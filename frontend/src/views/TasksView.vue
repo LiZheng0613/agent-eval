@@ -137,11 +137,13 @@ function applyProgress(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
   const index = tasks.value.findIndex((item) => item.id === event.task_id)
   if (index < 0) {
-    // 新派发的任务不在当前列表：节流补一次列表
-    scheduleListReload()
+    // 只有任务级事件（新任务/新轮次/状态变化）需要补列表；
+    // 用例开始/完成属于执行明细，不触发列表整体重拉。
+    if (!event.execution) scheduleListReload()
     return
   }
   const current = tasks.value[index]
+  const previousStatus = current.status
   tasks.value.splice(index, 1, {
     ...current,
     status: event.status ?? current.status,
@@ -152,7 +154,12 @@ function applyProgress(event: TaskProgressEvent): void {
     fail_count: event.fail_count ?? current.fail_count,
     error_count: event.error_count ?? current.error_count,
     max_turns_count: event.max_turns_count ?? current.max_turns_count,
+    schedule_active: event.schedule_active ?? current.schedule_active,
+    next_run_at: event.next_run_at !== undefined ? event.next_run_at : current.next_run_at,
+    last_run_at: event.last_run_at !== undefined ? event.last_run_at : current.last_run_at,
   })
+  // 任务级状态变化后补一次列表，刷新链状态的聚合字段（root 行自身可能已是 COMPLETED）。
+  if (event.status && event.status !== previousStatus) scheduleListReload()
 }
 
 // 列表更新完全由 WebSocket 事件驱动；连接建立后补一次对账。
@@ -244,8 +251,19 @@ function executedRunCount(task: BatchTask): number {
 }
 
 function progressOf(task: BatchTask): number {
+  // 连续多轮链：进度按「已收口轮次 / 计划轮数」展示，避免第 1 轮完成就显示 100%。
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return Math.min(
+      100,
+      Math.round(((task.chain_finished_rounds ?? 0) / (task.repeat_rounds ?? 1)) * 100),
+    )
+  }
   if (!task.total_cases) return 0
   return Math.min(100, Math.round((task.finished_cases / task.total_cases) * 100))
+}
+
+function displayStatus(task: BatchTask): string {
+  return task.chain_status ?? task.status
 }
 
 function passRateOf(task: BatchTask): number {
@@ -256,8 +274,9 @@ function passRateOf(task: BatchTask): number {
 function canRetry(task: BatchTask): boolean {
   return (
     !planWaiting(task) &&
-    ['COMPLETED', 'ABORTED', 'FAILED'].includes(task.status) &&
-    !isPlanTask(task)
+    !isPlanTask(task) &&
+    !isContinuousPlanTask(task) &&
+    ['COMPLETED', 'ABORTED', 'FAILED'].includes(task.status)
   )
 }
 
@@ -266,6 +285,7 @@ function canResume(task: BatchTask): boolean {
   return (
     !planWaiting(task) &&
     !isPlanTask(task) &&
+    !isContinuousPlanTask(task) &&
     ['ABORTED', 'FAILED'].includes(task.status) &&
     (task.unfinished_cases ?? 0) > 0
   )
@@ -536,7 +556,7 @@ onBeforeUnmount(() => {
               </td>
               <td class="td">
                 <StatusPill
-                  :status="item.status"
+                  :status="displayStatus(item)"
                   size="sm"
                   :label="
                     (planWaiting(item) && !planActive(item)) || isPlanStopped(item)

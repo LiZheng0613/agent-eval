@@ -145,16 +145,33 @@ def clone_next_round(previous: BatchTask, *, plan_id: int, round_index: int) -> 
     )
 
 
-async def _latest_run_status(db, plan_id: int) -> str | None:
+async def _latest_run_state(
+    db, plan_id: int
+) -> tuple[str, int, int] | None:
+    """返回最近一次派生批次的（状态、轮次、总轮数）。
+
+    周期计划不能只看最近一条 status：上一轮 COMPLETED、下一轮尚未创建时，
+    最近一条仍是 COMPLETED，但整条当天批次还没跑完，此时不能触发下一次。
+    """
     row = (
         await db.execute(
-            select(BatchTask.status)
+            select(
+                BatchTask.status,
+                BatchTask.round_index,
+                BatchTask.repeat_rounds,
+            )
             .where(BatchTask.schedule_source_id == plan_id)
             .order_by(BatchTask.id.desc())
             .limit(1)
         )
-    ).scalar_one_or_none()
-    return str(row) if row else None
+    ).one_or_none()
+    if row is None:
+        return None
+    return (
+        str(row.status),
+        max(1, int(row.round_index or 1)),
+        max(1, int(row.repeat_rounds or 1)),
+    )
 
 
 def _plan_trigger_lock_name(plan: BatchTask) -> str:
@@ -230,6 +247,7 @@ async def _dispatch_plan(
             plan.status = TaskStatus.COMPLETED
             plan.control_state = "FINISHED"
             await db.commit()
+            await scheduler.publish_status(plan.id)
             if await scheduler.start(run.id):
                 started.append(run.id)
                 logger.info(
@@ -247,9 +265,14 @@ async def _dispatch_plan(
             logger.info("定时任务已启动 task=%s(%s)", plan.id, plan.name)
         return
 
-    latest = await _latest_run_status(db, plan.id)
-    if latest in IN_FLIGHT_STATUSES:
-        # 上一轮还没跑完，跳过本次触发，避免周期任务堆叠
+    latest = await _latest_run_state(db, plan.id)
+    latest_status = latest[0] if latest else None
+    latest_round = latest[1] if latest else 0
+    latest_total = latest[2] if latest else 0
+    if latest_status in IN_FLIGHT_STATUSES or (
+        latest_status == TaskStatus.COMPLETED.value and latest_round < latest_total
+    ):
+        # 上一轮还没跑完，或当天多轮批次尚未跑满：跳过本次触发，避免周期任务堆叠。
         plan.next_run_at = compute_next_run(
             schedule_type=plan.schedule_type,
             schedule_time=plan.schedule_time or "00:00",
@@ -258,9 +281,11 @@ async def _dispatch_plan(
         )
         await db.commit()
         logger.warning(
-            "周期任务上一轮仍未结束，跳过本次触发 plan=%s status=%s next=%s",
+            "周期任务上一批次仍未结束，跳过本次触发 plan=%s status=%s round=%s/%s next=%s",
             plan.id,
-            latest,
+            latest_status,
+            latest_round,
+            latest_total,
             plan.next_run_at,
         )
         return
@@ -276,6 +301,7 @@ async def _dispatch_plan(
         base=current,
     )
     await db.commit()
+    await scheduler.publish_status(plan.id)
     if await scheduler.start(run.id):
         started.append(run.id)
         logger.info(
@@ -328,6 +354,8 @@ class ScheduleDispatcher:
                 await scheduler.resume_orphaned_plan_runs()
                 # 自愈：接管重启后无人推进的任务（锁过期后由本实例续做）
                 await scheduler.adopt_interrupted_tasks()
+                # 兜底：任务已结束但执行仍停在 RUNNING/PENDING 的孤儿记录
+                await scheduler.close_orphaned_executions()
             except asyncio.CancelledError:
                 raise
             except Exception:

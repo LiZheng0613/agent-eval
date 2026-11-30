@@ -20,6 +20,7 @@ from billing_qa.services.io.execution_jsonl import (
     JSONL_SCHEMA_VERSION,
     build_task_results_jsonl,
 )
+from billing_qa.services.io.streaming_excel import write_task_results_workbook
 
 
 def _task() -> BatchTask:
@@ -317,6 +318,53 @@ def test_annotation_fields_exported() -> None:
     assert record["manual_note"] == row["manual_note"]
     assert record["marked_by"] == "tester"
     assert record["marked_at"] == "2026-01-02 12:00:00"
+
+
+async def test_streaming_task_results_workbook(tmp_path) -> None:
+    """大数据量 write-only 导出仍保留核心工作表、列与序号。"""
+
+    async def rows():
+        yield _row()
+        yield _row(
+            execution_id=1002,
+            case_id=2,
+            case_code="DEMO-002",
+            status="失败",
+            status_code="FAIL",
+            pass_flag="否",
+        )
+
+    path = tmp_path / "stream.xlsx"
+    await write_task_results_workbook(
+        str(path),
+        _task(),
+        _metrics(),
+        rows(),
+        environment_name="QA 环境",
+        scope_label="用例最新",
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 2, 11, 0, 0),
+        include_raw=True,
+        total_rows=2,
+    )
+    workbook = load_workbook(path)
+    assert workbook.sheetnames == [
+        "执行概览",
+        "问题清单",
+        "用例结果",
+        "原始明细",
+        "口径说明",
+    ]
+    results = workbook["用例结果"]
+    headers = [cell.value for cell in results[1]]
+    assert results.max_row == 3
+    assert results.cell(row=3, column=headers.index("用例编号") + 1).value == "DEMO-002"
+    assert results["A2"].value == 1
+    assert results["A3"].value == 2
+
+    issues = workbook["问题清单"]
+    assert issues.max_row == 2
+    assert issues["A2"].value == 1
 
 
 def test_build_task_results_workbook_without_rows() -> None:

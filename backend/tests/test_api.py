@@ -460,6 +460,23 @@ async def test_task_lifecycle_with_metrics(client: httpx.AsyncClient) -> None:
     all_sheet = load_workbook(BytesIO(exported_all.content))["用例结果"]
     assert all_sheet.max_row == executions["total"] + 1
 
+    # JSONL 为流式响应：meta 行 + 逐行执行结果。
+    exported_jsonl = await client.get(
+        f"/tasks/{task_id}/export",
+        params={"latest_per_case": "true", "format": "jsonl"},
+    )
+    assert exported_jsonl.status_code == 200, exported_jsonl.text
+    jsonl_records = [
+        json.loads(line)
+        for line in exported_jsonl.content.decode("utf-8").splitlines()
+    ]
+    assert jsonl_records[0]["kind"] == "meta"
+    assert jsonl_records[0]["task_id"] == task_id
+    assert jsonl_records[0]["row_count"] == len(latest["items"])
+    assert [item["kind"] for item in jsonl_records[1:]] == ["row"] * len(
+        latest["items"]
+    )
+
     detail = (await client.get(f"/executions/{executions['items'][0]['id']}")).json()
     assert detail["turns"] and detail["case_snapshot"]
     assert detail["case_version"] == target["current_version"]
@@ -784,6 +801,29 @@ async def test_execution_environment_summary_aggregates(client: httpx.AsyncClien
     assert (
         await client.get("/executions/environment-summary", params={"days": 91})
     ).status_code == 422
+
+
+async def test_export_download_ticket(client: httpx.AsyncClient) -> None:
+    """浏览器原生下载用短时 ticket 鉴权，且只允许导出路径。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    issued = await client.post("/auth/download-ticket")
+    assert issued.status_code == 200, issued.text
+    ticket = issued.json()["ticket"]
+    assert issued.json()["expires_in"] == 60
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test/api/v1", timeout=30
+    ) as anon:
+        # 导出路径通过 ticket 鉴权；任务不存在返回 404 说明已越过鉴权。
+        exported = await anon.get(
+            "/tasks/999999/export", params={"ticket": ticket}
+        )
+        assert exported.status_code == 404
+        # 非导出路径不接受 ticket。
+        rejected = await anon.get("/auth/me", params={"ticket": ticket})
+        assert rejected.status_code == 401
 
 
 async def test_task_result_export_missing_task(client: httpx.AsyncClient) -> None:

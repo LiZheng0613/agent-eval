@@ -17,6 +17,7 @@ from billing_qa.services.io.case_history_report import (
     build_case_history_xlsx,
     summarize_case_history,
 )
+from billing_qa.services.io.streaming_excel import write_case_history_workbook
 
 
 def _case() -> CaseModel:
@@ -227,6 +228,29 @@ def test_build_case_history_workbook() -> None:
         for row in range(1, notes.max_row + 1)
     }
     assert "JSONL 不截断" in notes_map
+
+
+async def test_streaming_case_history_workbook(tmp_path) -> None:
+    async def rows():
+        yield _row()
+        yield _row(execution_id=1002, status="失败", status_code="FAIL", pass_flag="否")
+
+    path = tmp_path / "history.xlsx"
+    await write_case_history_workbook(
+        str(path),
+        _case(),
+        rows(),
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 6, 12, 0, 0),
+        include_sandbox=False,
+        total_rows=2,
+    )
+    workbook = load_workbook(path)
+    assert workbook.sheetnames == ["执行概览", "历史执行明细", "口径说明"]
+    detail = workbook["历史执行明细"]
+    assert detail.max_row == 3
+    assert detail["A2"].value == 1
+    assert detail["A3"].value == 2
 
 
 def test_build_case_history_jsonl() -> None:

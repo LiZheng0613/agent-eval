@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useConfirm } from '../composables/useConfirm'
+import { useTaskEventStream } from '../composables/useTaskEventStream'
 import { buildWebSocketUrl } from '../api/client'
 import EmptyState from '../components/EmptyState.vue'
 import MetricCard from '../components/MetricCard.vue'
@@ -81,6 +82,9 @@ let socket: WebSocket | null = null
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let candidateRefreshTimer: number | null = null
+let planReloadTimer: number | null = null
+let planReloadPreferLatest = false
+let lastExecutionLoadAt = 0
 let unmounted = false
 let detailSeq = 0
 
@@ -121,6 +125,8 @@ const planHeading = computed(() => {
   return '连续多轮任务'
 })
 const planRounds = computed(() => Math.max(1, plan.value?.repeat_rounds ?? 1))
+/** 链根展示状态：不能直接拿根行 status（第 1 轮结束根行会是 COMPLETED）。 */
+const planDisplayStatus = computed(() => plan.value?.chain_status ?? plan.value?.status ?? '')
 const planHint = computed(() => {
   const current = plan.value
   if (!current) return ''
@@ -262,6 +268,7 @@ async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void>
   metrics.value = taskMetrics
   executions.value = executionPageData.items
   executionTotal.value = executionPageData.total
+  lastExecutionLoadAt = Date.now()
   retryCandidates.value = candidates
   patchRun(detail)
   syncLive(detail)
@@ -336,16 +343,17 @@ function applyEvent(event: TaskProgressEvent): void {
   }
   if (event.execution) {
     const next = event.execution
+    const executionFinished = !['RUNNING', 'PENDING'].includes(next.status)
     // 单用例重试完成时后端会推送该用例的最新执行结果，同步移除「重试中」
-    // 标记，避免同一任务里其他已完成的用例仍显示禁用状态。
-    if (next.source === 'RETRY' && task.value?.retrying_cases?.length) {
+    // 标记；开始执行的 RUNNING 事件不能提前移除，否则按钮会误判为可再次重试。
+    if (next.source === 'RETRY' && executionFinished && task.value?.retrying_cases?.length) {
       task.value.retrying_cases = task.value.retrying_cases.filter(
         (id) => id !== next.case_id,
       )
       patchRun({ ...task.value })
     }
     // 用例重试结束后更新「按状态勾选」的候选清单（合并短时间内的多次完成事件）。
-    if (next.source === 'RETRY') scheduleCandidateRefresh()
+    if (next.source === 'RETRY' && executionFinished) scheduleCandidateRefresh()
     const visible = matchesExecutionFilters(next)
     if (latestPerCase.value) {
       const index = executions.value.findIndex((item) => item.case_id === next.case_id)
@@ -383,12 +391,134 @@ function applyEvent(event: TaskProgressEvent): void {
   }
   if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
     disconnectSocket()
-    window.setTimeout(() => {
-      if (isPeriodicPlan.value) void loadRuns()
-      else void loadRoot()
-    }, 500)
+    if (isPeriodicPlan.value) {
+      // 多轮/周期计划：切到下一轮（RUNNING/PENDING 优先），不能停在刚结束的这一轮。
+      schedulePlanReload(true)
+    } else {
+      window.setTimeout(() => {
+        void loadRoot()
+      }, 500)
+    }
   }
 }
+
+function applyTaskSummary(event: TaskProgressEvent): void {
+  const current = task.value
+  if (!current || event.task_id !== current.id) return
+  if (event.status) current.status = event.status
+  if (event.control_state) current.control_state = event.control_state
+  if (typeof event.finished_cases === 'number') current.finished_cases = event.finished_cases
+  if (typeof event.total_cases === 'number') current.total_cases = event.total_cases
+  if (typeof event.pass_count === 'number') current.pass_count = event.pass_count
+  if (typeof event.fail_count === 'number') current.fail_count = event.fail_count
+  if (typeof event.error_count === 'number') current.error_count = event.error_count
+  if (typeof event.max_turns_count === 'number') current.max_turns_count = event.max_turns_count
+  if (event.retrying_cases) current.retrying_cases = event.retrying_cases
+  if (event.schedule_active !== undefined && event.schedule_active !== null) {
+    current.schedule_active = event.schedule_active
+  }
+  if (event.next_run_at !== undefined) current.next_run_at = event.next_run_at
+  if (event.last_run_at !== undefined) current.last_run_at = event.last_run_at
+  patchRun({ ...current })
+}
+
+async function reloadPlanAndRuns(preferLatest: boolean): Promise<void> {
+  const current = plan.value
+  if (!current) return
+  try {
+    plan.value = await api.tasks.get(current.id)
+  } catch {
+    // 计划详情刷新失败不阻塞轮次列表；链状态保持上一次值
+  }
+  await loadRuns(preferLatest)
+}
+
+function schedulePlanReload(preferLatest = false): void {
+  if (unmounted) return
+  if (preferLatest) planReloadPreferLatest = true
+  if (planReloadTimer !== null) return
+  planReloadTimer = window.setTimeout(() => {
+    planReloadTimer = null
+    const prefer = planReloadPreferLatest
+    planReloadPreferLatest = false
+    void reloadPlanAndRuns(prefer)
+  }, 250)
+}
+
+/**
+ * 全局任务流：计划详情页常驻订阅，负责发现「新派生出的一轮」并把页面切过去。
+ * 单轮任务的明细仍由每任务 WS 推送；这里只做计划级聚合与再挂接。
+ */
+function applyPlanEvent(event: TaskProgressEvent): void {
+  if (!event || event.type === 'ping') return
+  const currentPlan = plan.value
+  if (!currentPlan) {
+    if (event.task_id !== task.value?.id) return
+    applyTaskSummary(event)
+    // 完成页没有每任务连接时，任务终态事件（含孤儿执行收口）也补一次详情对账。
+    if (
+      !socket &&
+      event.status &&
+      ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status) &&
+      task.value
+    ) {
+      void loadTaskDetail(task.value.id)
+    }
+    // 完成页被其他入口重新启动（续做 / 失败重跑 / 立即执行）时重新挂上每任务 WS
+    if (event.status && ['RUNNING', 'PENDING'].includes(event.status) && task.value) {
+      // 从结束态被重新拉起时，强制让建连后的执行列表对账生效。
+      lastExecutionLoadAt = 0
+      syncLive({ ...task.value, status: event.status })
+    }
+    return
+  }
+
+  const belongs =
+    event.task_id === currentPlan.id || event.schedule_source_id === currentPlan.id
+  if (!belongs) return
+
+  const index = runs.value.findIndex((run) => run.id === event.task_id)
+  if (index < 0) {
+    // 新派生的轮次会先来任务级事件；用例级事件可能来自分页外的轮次，不触发整体重拉。
+    if (!event.execution) schedulePlanReload(true)
+    return
+  }
+  const current = runs.value[index]
+  const nextStatus = event.status ?? current.status
+  const transition = nextStatus !== current.status
+  runs.value.splice(index, 1, {
+    ...current,
+    status: nextStatus,
+    control_state: event.control_state ?? current.control_state,
+    finished_cases: event.finished_cases ?? current.finished_cases,
+    total_cases: event.total_cases ?? current.total_cases,
+    pass_count: event.pass_count ?? current.pass_count,
+    fail_count: event.fail_count ?? current.fail_count,
+    error_count: event.error_count ?? current.error_count,
+    max_turns_count: event.max_turns_count ?? current.max_turns_count,
+    retrying_cases: event.retrying_cases ?? current.retrying_cases,
+  })
+  if (transition) schedulePlanReload(true)
+}
+
+useTaskEventStream(applyPlanEvent, {
+  onOpen: () => {
+    if (loading.value) return
+    // 连接建立 / 断线恢复后对账一次：期间可能已经派生或完成了轮次，
+    // 优先切到当前 RUNNING / PENDING 的轮次。
+    if (plan.value) {
+      schedulePlanReload(true)
+    } else if (
+      task.value &&
+      !socket &&
+      Date.now() - lastExecutionLoadAt > 1500
+    ) {
+      // 普通任务页若没有每任务连接（已结束 / 被重新拉起），由全局流补一次详情。
+      void loadTaskDetail(task.value.id)
+    }
+  },
+})
+
 
 function connectSocket(id: number): void {
   if (socket) return
@@ -398,6 +528,11 @@ function connectSocket(id: number): void {
     ws.onopen = () => {
       live.value = true
       reconnectAttempts = 0
+      // 建连/断线窗口内可能已经开始的新用例：补一次执行列表对账，
+      // 避免只看到完成事件、看不到「执行中」。
+      if (task.value?.id === id && Date.now() - lastExecutionLoadAt > 1500) {
+        void loadExecutions(id)
+      }
     }
     ws.onmessage = (message) => {
       try {
@@ -413,10 +548,19 @@ function connectSocket(id: number): void {
         // ignore
       }
     }
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (socket === ws) {
         socket = null
         live.value = false
+      }
+      if (event.code === 4401) {
+        window.dispatchEvent(new CustomEvent('auth:expired'))
+        return
+      }
+      if (event.code === 4404) {
+        // 任务被清理 / 删除：刷新根详情进入“不存在”态，不再重连。
+        void loadRoot()
+        return
       }
       scheduleReconnect()
     }
@@ -464,6 +608,7 @@ async function loadExecutions(id: number): Promise<void> {
     const pageData = await api.tasks.executions(id, executionQuery())
     executions.value = pageData.items
     executionTotal.value = pageData.total
+    lastExecutionLoadAt = Date.now()
   } catch (exc) {
     reportError(exc)
   }
@@ -825,6 +970,10 @@ watch(
 onBeforeUnmount(() => {
   unmounted = true
   disconnectSocket()
+  if (planReloadTimer !== null) {
+    window.clearTimeout(planReloadTimer)
+    planReloadTimer = null
+  }
 })
 </script>
 
@@ -893,8 +1042,14 @@ onBeforeUnmount(() => {
               >
                 连续 {{ planRounds }} 轮
               </span>
+              <span
+                v-if="plan.chain_status && planRounds > 1"
+                class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
+              >
+                轮次 {{ plan.chain_finished_rounds ?? 0 }}/{{ planRounds }}
+              </span>
               <StatusPill
-                :status="plan.status"
+                :status="planDisplayStatus"
                 :label="planStopped ? '已停止' : null"
               />
             </div>

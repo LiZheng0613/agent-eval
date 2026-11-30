@@ -110,11 +110,13 @@ function applyTaskEvent(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
   const index = tasks.value.findIndex((item) => item.id === event.task_id)
   if (index < 0) {
-    // 新任务或周期计划派生的 run 不在当前列表，节流拉一次完整数据
-    scheduleReload()
+    // 新任务或周期计划派生的 run 不在当前列表，节流拉一次完整数据；
+    // 用例级事件不改变列表行，忽略即可。
+    if (!event.execution) scheduleReload()
     return
   }
   const current = tasks.value[index]
+  const previousStatus = current.status
   tasks.value.splice(index, 1, {
     ...current,
     status: event.status ?? current.status,
@@ -125,9 +127,12 @@ function applyTaskEvent(event: TaskProgressEvent): void {
     fail_count: event.fail_count ?? current.fail_count,
     error_count: event.error_count ?? current.error_count,
     max_turns_count: event.max_turns_count ?? current.max_turns_count,
+    schedule_active: event.schedule_active ?? current.schedule_active,
+    next_run_at: event.next_run_at !== undefined ? event.next_run_at : current.next_run_at,
+    last_run_at: event.last_run_at !== undefined ? event.last_run_at : current.last_run_at,
   })
-  // 终态会改变通过率/近期执行等聚合卡片，事件驱动补一次全量刷新
-  if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
+  // 状态变化后补一次全量数据：链根的聚合状态（chain_status）不在事件里。
+  if (event.status && event.status !== previousStatus) {
     scheduleReload()
   }
 }
@@ -242,8 +247,12 @@ const volumeSegments = computed(() => {
   ].filter((segment) => segment.width > 0)
 })
 
-const runningTasks = computed(() => tasks.value.filter((item) => item.status === 'RUNNING'))
-const pendingTasks = computed(() => tasks.value.filter((item) => item.status === 'PENDING'))
+function effectiveStatus(task: BatchTask): string {
+  return task.chain_status ?? task.status
+}
+
+const runningTasks = computed(() => tasks.value.filter((item) => effectiveStatus(item) === 'RUNNING'))
+const pendingTasks = computed(() => tasks.value.filter((item) => effectiveStatus(item) === 'PENDING'))
 const scheduledTasks = computed(() =>
   tasks.value
     .filter((item) => item.status === 'SCHEDULED' && item.schedule_active)
@@ -261,7 +270,7 @@ const bandMeta = computed(() => {
 
 const endedTasks = computed(() =>
   tasks.value
-    .filter((item) => ['COMPLETED', 'ABORTED', 'FAILED'].includes(item.status))
+    .filter((item) => ['COMPLETED', 'ABORTED', 'FAILED'].includes(effectiveStatus(item)))
     .sort(
       (a, b) =>
         (Date.parse(b.finished_at ?? b.created_at) || 0) -
@@ -297,8 +306,8 @@ const sourceAlerts = computed(() =>
 
 const bannerItems = computed(() => {
   const items: string[] = []
-  envAlerts.value.slice(0, 2).forEach((item) => items.push(`${item.code} 探活失败`))
-  sourceAlerts.value.slice(0, 2).forEach((item) => items.push(`数据源 ${item.code} 异常`))
+  envAlerts.value.slice(0, 2).forEach((item) => items.push(`${item.name || item.code} 探活失败`))
+  sourceAlerts.value.slice(0, 2).forEach((item) => items.push(`数据源 ${item.name || item.code} 异常`))
   if (belowTarget.value) {
     items.push(`近 24h 通过率 ${formatPercent(passRate.value, 1)}（目标 95%）`)
   }
@@ -544,16 +553,18 @@ const sourceRows = computed(() =>
 const envTiles = computed(() => {
   if (!envAlerts.value.length) {
     return activeEnvironments.value.slice(0, 4).map((item) => ({
+      key: `env-${item.id}`,
       bad: false,
-      name: item.code,
+      name: item.name || item.code,
       metric: formatMs(item.last_health_latency_ms),
       dot: 'ok',
     }))
   }
-  const tiles: Array<{ bad: boolean; name: string; metric: string; dot: string }> =
+  const tiles: Array<{ key: string; bad: boolean; name: string; metric: string; dot: string }> =
     envAlerts.value.slice(0, 2).map((item) => ({
+      key: `env-${item.id}`,
       bad: true,
-      name: item.code,
+      name: item.name || item.code,
       metric:
         item.last_health_status === 'DOWN'
           ? '不可用'
@@ -563,6 +574,7 @@ const envTiles = computed(() => {
   const moreAlerts = envAlerts.value.length - tiles.length
   if (moreAlerts > 0 && tiles.length < 4) {
     tiles.push({
+      key: 'more-alerts',
       bad: true,
       name: `其余 ${moreAlerts} 个异常`,
       metric: '需处理',
@@ -571,6 +583,7 @@ const envTiles = computed(() => {
   }
   if (healthyCount.value > 0 && tiles.length < 4) {
     tiles.push({
+      key: 'more-healthy',
       bad: false,
       name: `其余 ${healthyCount.value} 个环境`,
       metric: '均正常',
@@ -599,7 +612,7 @@ const sourceLine = computed(() => {
     .slice(0, 3)
     .map((item) => {
       const suffix = item.last_probe_status && item.last_probe_status !== 'OK' ? '（异常）' : ''
-      return `${item.code} ${formatMs(item.last_probe_latency_ms)}${suffix}`
+      return `${item.name || item.code} ${formatMs(item.last_probe_latency_ms)}${suffix}`
     })
   if (list.length > 3) parts.push(`其余 ${list.length - 3} 个`)
   return parts.join(' · ')
@@ -718,23 +731,36 @@ function taskDuration(task: BatchTask): string {
 }
 
 function taskSub(task: BatchTask): string {
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return `${task.code} · 连续 ${task.repeat_rounds} 轮`
+  }
   const round = roundLabel(task)
-  if (task.status === 'SCHEDULED') {
+  if (effectiveStatus(task) === 'SCHEDULED') {
     return `${task.code}${round ? ` · ${round}` : ' · 计划任务'}`
   }
-  if (task.status === 'PENDING') return `${task.code} · 排队中`
+  if (effectiveStatus(task) === 'PENDING') return `${task.code} · 排队中`
   return `${task.code}${round ? ` · ${round}` : ''}`
 }
 
 function taskEta(task: BatchTask): { label: string; detail: string; bad: boolean } {
-  if (task.status === 'SCHEDULED') {
+  // 连续多轮链：用轮次进度代替单轮用例 ETA，避免第 1 轮完成后显示「收尾中」。
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    const total = Math.max(1, task.repeat_rounds ?? 1)
+    const finished = Math.min(total, task.chain_finished_rounds ?? 0)
+    return {
+      label: `${finished}/${total} 轮`,
+      detail: task.chain_status === 'COMPLETED' ? '轮次链已完成' : '轮次链执行中',
+      bad: false,
+    }
+  }
+  if (effectiveStatus(task) === 'SCHEDULED') {
     return {
       label: task.next_run_at ? formatShortDateTime(task.next_run_at) : '待触发',
       detail: '下次触发',
       bad: false,
     }
   }
-  if (task.status === 'PENDING') {
+  if (effectiveStatus(task) === 'PENDING') {
     return {
       label: '等待资源',
       detail: `并发 ${task.concurrency} · 排队中`,
@@ -756,8 +782,18 @@ function taskEta(task: BatchTask): { label: string; detail: string; bad: boolean
 }
 
 function taskTrack(task: BatchTask): Array<{ cls: string; width: number }> {
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    const pct = Math.min(
+      100,
+      ((task.chain_finished_rounds ?? 0) / Math.max(1, task.repeat_rounds ?? 1)) * 100,
+    )
+    return [
+      { cls: 'bg-indigo-500', width: pct },
+      { cls: 'bg-slate-200', width: 100 - pct },
+    ].filter((segment) => segment.width > 0)
+  }
   const total = Math.max(1, task.total_cases)
-  if (task.status !== 'RUNNING') return [{ cls: 'bg-slate-200', width: 100 }]
+  if (effectiveStatus(task) !== 'RUNNING') return [{ cls: 'bg-slate-200', width: 100 }]
   const pass = Math.max(0, task.pass_count)
   const fail = Math.max(0, task.fail_count)
   const error = Math.max(0, task.error_count)
@@ -771,15 +807,21 @@ function taskTrack(task: BatchTask): Array<{ cls: string; width: number }> {
 }
 
 function taskPct(task: BatchTask): string | null {
-  if (task.status !== 'RUNNING' || !task.total_cases) return null
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return `${Math.round(((task.chain_finished_rounds ?? 0) / Math.max(1, task.repeat_rounds ?? 1)) * 100)}%`
+  }
+  if (effectiveStatus(task) !== 'RUNNING' || !task.total_cases) return null
   return `${Math.round((task.finished_cases / task.total_cases) * 100)}%`
 }
 
 function taskCountText(task: BatchTask): string {
-  if (task.status === 'PENDING') {
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return `连续 ${task.repeat_rounds} 轮 · 已收口 ${task.chain_finished_rounds ?? 0} 轮`
+  }
+  if (effectiveStatus(task) === 'PENDING') {
     return `排队 · ${task.total_cases} 条用例 · 等待并发位`
   }
-  if (task.status === 'SCHEDULED') {
+  if (effectiveStatus(task) === 'SCHEDULED') {
     return `${task.total_cases} 条用例 · ${task.environment_name ?? '按用例绑定环境'}`
   }
   const rest = Math.max(0, task.total_cases - task.finished_cases)
@@ -808,7 +850,7 @@ function scoreTone(item: ExecutionListItem): string {
 }
 
 function bandPctTone(task: BatchTask): string {
-  if (task.status !== 'RUNNING') return 'text-slate-400'
+  if (effectiveStatus(task) !== 'RUNNING') return 'text-slate-400'
   return 'text-ink'
 }
 
@@ -1271,9 +1313,9 @@ onBeforeUnmount(() => {
               <i
                 class="h-1.5 w-1.5 flex-none rounded-full"
                 :class="
-                  task.status === 'RUNNING'
+                  effectiveStatus(task) === 'RUNNING'
                     ? 'bg-indigo-500 ring-[3px] ring-indigo-50'
-                    : task.status === 'PENDING'
+                    : effectiveStatus(task) === 'PENDING'
                       ? 'bg-slate-300 ring-[3px] ring-slate-100'
                       : 'bg-slate-200 ring-[3px] ring-slate-50'
                 "
@@ -1596,7 +1638,7 @@ onBeforeUnmount(() => {
             <div v-if="canEnvironment" class="grid grid-cols-2 gap-2">
               <div
                 v-for="tile in envTiles"
-                :key="tile.name"
+                :key="tile.key"
                 class="min-w-0 rounded-[10px] border px-2.5 py-2"
                 :class="tile.bad ? 'border-rose-200 bg-rose-50' : 'border-line-soft bg-[#fbfcff]'"
               >
@@ -1781,7 +1823,7 @@ onBeforeUnmount(() => {
                   </p>
                   <p class="mt-0.5 font-mono text-[9.5px] text-ink-faint">{{ task.code }}</p>
                 </td>
-                <td class="td"><StatusPill :status="task.status" size="sm" /></td>
+                <td class="td"><StatusPill :status="effectiveStatus(task)" size="sm" /></td>
                 <td class="td text-[11px] tabular-nums text-rose-600 max-[900px]:hidden">{{ taskFailures(task) }}</td>
                 <td class="td">
                   <span

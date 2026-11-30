@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -68,6 +68,35 @@ def create_access_token(
     }
     token = jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
     return token, minutes * 60
+
+
+DOWNLOAD_TICKET_SCOPE = "download"
+DOWNLOAD_TICKET_SECONDS = 60
+
+
+def create_download_ticket(
+    user_id: int,
+    username: str,
+    token_version: int,
+    expires_seconds: int = DOWNLOAD_TICKET_SECONDS,
+) -> tuple[str, int]:
+    """创建只能用于导出接口的短时下载凭证。
+
+    浏览器原生下载无法携带 Authorization 头，前端把该凭证拼到下载 URL；
+    凭证只允许访问 ``/export`` 路径，且 60 秒后失效。
+    """
+    expire = datetime.now(UTC) + timedelta(seconds=expires_seconds)
+    payload = {
+        "sub": str(user_id),
+        "username": username,
+        "ver": token_version,
+        "scope": DOWNLOAD_TICKET_SCOPE,
+        "jti": uuid.uuid4().hex,
+        "iat": datetime.now(UTC),
+        "exp": expire,
+    }
+    token = jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
+    return token, expires_seconds
 
 
 def create_legacy_access_token(
@@ -165,14 +194,25 @@ async def _load_user_from_db(db: AsyncSession, user_id: int, token_version: int 
 
 
 async def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    ticket: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
-    if credentials is None or not credentials.credentials:
-        raise _unauthorized("未登录或缺少访问令牌")
+    if credentials is not None and credentials.credentials:
+        payload = decode_access_token(credentials.credentials)
+        return await resolve_token_user(payload, db=db)
 
-    payload = decode_access_token(credentials.credentials)
-    return await resolve_token_user(payload, db=db)
+    if ticket:
+        # 浏览器原生下载无法设置 Authorization 头：只允许短时下载凭证访问导出接口。
+        if "/export" not in request.url.path:
+            raise _unauthorized("下载凭证仅用于导出接口")
+        payload = decode_access_token(ticket)
+        if payload.get("scope") != DOWNLOAD_TICKET_SCOPE:
+            raise _unauthorized("无效的下载凭证")
+        return await resolve_token_user(payload, db=db)
+
+    raise _unauthorized("未登录或缺少访问令牌")
 
 
 async def resolve_token_user(

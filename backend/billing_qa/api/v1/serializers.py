@@ -280,11 +280,17 @@ def task_to_out(
     run_count: int = 0,
     unfinished_cases: int = 0,
     retrying_cases: list[int] | None = None,
+    chain_status: str | None = None,
+    active_run_id: int | None = None,
+    chain_finished_rounds: int = 0,
 ) -> TaskOut:
     data = TaskOut.model_validate(task)
     data.environment_name = env_name
     data.run_count = run_count
     data.unfinished_cases = unfinished_cases
+    data.chain_status = chain_status
+    data.active_run_id = active_run_id
+    data.chain_finished_rounds = chain_finished_rounds
     if retrying_cases is not None:
         data.retrying_cases = retrying_cases
     return data

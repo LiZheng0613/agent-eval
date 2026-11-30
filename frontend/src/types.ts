@@ -1049,6 +1049,12 @@ export interface BatchTask {
   unfinished_cases?: number
   /** 正在排队或执行中的单用例重试（用例 id 列表） */
   retrying_cases?: number[]
+  /** 连续多轮/指定时间多轮计划的整条链聚合状态（非链根为 null） */
+  chain_status?: string | null
+  /** 当前正在执行 / 排队的轮次任务 id（用于挂实时连接） */
+  active_run_id?: number | null
+  /** 已收口的轮次数 */
+  chain_finished_rounds?: number
 }
 
 /** 按执行状态聚合的可重试用例（用于「按状态勾选」）。 */
@@ -1145,8 +1151,36 @@ export interface TaskProgressEvent {
   max_turns_count?: number
   metrics?: TaskMetrics | null
   execution?: CaseExecutionItem | null
+  /** 周期/多轮计划归属：新派生的轮次可挂回计划详情 */
+  schedule_source_id?: number | null
+  round_index?: number | null
+  repeat_rounds?: number | null
+  schedule_active?: boolean | null
+  next_run_at?: string | null
+  last_run_at?: string | null
   retrying_cases?: number[] | null
   message?: string | null
+  timestamp: string
+}
+
+/** 单笔执行详情页的实时事件：阶段提示 / 轮次增量 / 终态摘要 / 建连快照。 */
+export type ExecutionPhase = 'AGENT' | 'SIMULATOR' | 'JUDGING' | 'SELF_CHECK'
+
+export interface ExecutionProgressEvent {
+  type: 'snapshot' | 'phase' | 'turn' | 'status' | 'annotation' | 'ping'
+  execution_id: number
+  status?: string
+  phase?: ExecutionPhase | null
+  turn_index?: number | null
+  turns_used?: number | null
+  turn?: TurnTrace | null
+  pass_flag?: boolean | null
+  total_score?: number | null
+  termination_status?: string | null
+  error_message?: string | null
+  self_check_status?: string | null
+  max_turns?: number | null
+  turn_count?: number | null
   timestamp: string
 }
 

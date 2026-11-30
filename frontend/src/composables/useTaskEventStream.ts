@@ -62,9 +62,14 @@ function connect(): void {
         // ignore
       }
     }
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       connecting = false
       if (socket === ws) socket = null
+      // 鉴权失败不再无限重连；交给全局 401 流程回到登录页。
+      if (event.code === 4401) {
+        window.dispatchEvent(new CustomEvent('auth:expired'))
+        return
+      }
       scheduleReconnect()
     }
   } catch {

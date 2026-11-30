@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import statistics
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from io import BytesIO
@@ -1318,24 +1319,37 @@ def build_rounds_xlsx(
     return buffer.getvalue()
 
 
-def build_rounds_jsonl(
+def _round_row_record(rd: RoundData, row: dict[str, Any], index: int) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "kind": "row",
+        "seq": index,
+        "round_seq": rd.round_seq,
+        "chain_index": rd.chain_index,
+        "round_index": rd.task.round_index,
+        "task_id": rd.task.id,
+        "task_code": rd.task.code,
+    }
+    for key, _label, _width in TASK_RESULT_COLUMNS:
+        if key == "seq":
+            continue
+        record[key] = row.get(key)
+    for key, value in row.items():
+        if key not in record:
+            record[key] = value
+    return record
+
+
+def _rounds_jsonl_header(
     plan: BatchTask,
     rounds: list[RoundData],
+    aggregates: list[dict[str, Any]],
+    stabilities: Any,
     *,
-    environment_name: str | None = None,
-    scope_label: str = "最近一次轮次链",
-    exported_by: str | None = None,
-    exported_at: datetime | None = None,
-    borderline_score: float = 70.0,
-    history_rates: dict[int, str] | None = None,
-) -> bytes:
-    """生成计划多轮次 JSONL：meta / round_summary / case_stability / row。"""
-    if not rounds:
-        raise ValueError("rounds 不能为空")
-    exported_at = exported_at or datetime.now()
-    aggregates = round_aggregates(rounds)
-    stabilities = compute_case_stability(rounds, borderline_score=borderline_score)
-
+    environment_name: str | None,
+    scope_label: str,
+    exported_by: str | None,
+    exported_at: datetime,
+) -> list[str]:
     meta: dict[str, Any] = {
         "kind": "meta",
         "schema": ROUNDS_JSONL_SCHEMA_NAME,
@@ -1360,26 +1374,72 @@ def build_rounds_jsonl(
         payload["kind"] = "case_stability"
         payload["dispose_suggestion"] = dispose_suggestion(stability)
         lines.append(_dump_line(payload))
+    return lines
+
+
+def build_rounds_jsonl(
+    plan: BatchTask,
+    rounds: list[RoundData],
+    *,
+    environment_name: str | None = None,
+    scope_label: str = "最近一次轮次链",
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+    borderline_score: float = 70.0,
+    history_rates: dict[int, str] | None = None,
+) -> bytes:
+    """生成计划多轮次 JSONL：meta / round_summary / case_stability / row。"""
+    if not rounds:
+        raise ValueError("rounds 不能为空")
+    exported_at = exported_at or datetime.now()
+    aggregates = round_aggregates(rounds)
+    stabilities = compute_case_stability(rounds, borderline_score=borderline_score)
+    lines = _rounds_jsonl_header(
+        plan,
+        rounds,
+        aggregates,
+        stabilities,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=exported_by,
+        exported_at=exported_at,
+    )
     for rd in rounds:
         for index, row in enumerate(rd.rows, start=1):
-            record: dict[str, Any] = {
-                "kind": "row",
-                "seq": index,
-                "round_seq": rd.round_seq,
-                "chain_index": rd.chain_index,
-                "round_index": rd.task.round_index,
-                "task_id": rd.task.id,
-                "task_code": rd.task.code,
-            }
-            for key, _label, _width in TASK_RESULT_COLUMNS:
-                if key == "seq":
-                    continue
-                record[key] = row.get(key)
-            for key, value in row.items():
-                if key not in record:
-                    record[key] = value
-            lines.append(_dump_line(record))
+            lines.append(_dump_line(_round_row_record(rd, row, index)))
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+async def iter_rounds_jsonl(
+    plan: BatchTask,
+    rounds: list[RoundData],
+    aggregates: list[dict[str, Any]],
+    stabilities: Any,
+    rows: AsyncIterator[tuple[RoundData, dict[str, Any]]],
+    *,
+    environment_name: str | None = None,
+    scope_label: str = "最近一次轮次链",
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+) -> AsyncIterator[str]:
+    """多轮 JSONL 流式输出：头部聚合先行，row 行按轮次/游标逐行产出。"""
+    exported_at = exported_at or datetime.now()
+    for line in _rounds_jsonl_header(
+        plan,
+        rounds,
+        aggregates,
+        stabilities,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=exported_by,
+        exported_at=exported_at,
+    ):
+        yield line + "\n"
+    seq_by_round: dict[int, int] = {}
+    async for rd, row in rows:
+        index = seq_by_round.get(rd.round_seq, 0) + 1
+        seq_by_round[rd.round_seq] = index
+        yield _dump_line(_round_row_record(rd, row, index)) + "\n"
 
 
 def _dump_line(record: dict[str, Any]) -> str:

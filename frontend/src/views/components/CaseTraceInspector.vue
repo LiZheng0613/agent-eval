@@ -40,6 +40,8 @@ import JudgePanel from './case-trace/JudgePanel.vue'
 const props = defineProps<{
   detail: ExecutionDetail | null
   loading: boolean
+  /** 执行中：空态展示等待文案，避免把尚未到达的轮次误读成“没有轮次” */
+  running?: boolean
   /** 初始展示页签（调试完成跳转带 tab=selfcheck 时直接落在「追问自检」） */
   initialTab?: string | null
 }>()
@@ -385,6 +387,12 @@ const turnsUsed = computed(() => {
 /** 对话页空态：区分「真的没产生轮次」与「跑了但没留存逐轮明细」 */
 const turnEmptyCopy = computed(() => {
   const used = turnsUsed.value
+  if (props.running && !used) {
+    return {
+      title: '执行中',
+      description: '等待首轮结果，收到轮次后会实时追加到此处。',
+    }
+  }
   const title = used ? '逐轮明细未留存' : '没有对话轮次'
   if (judgeScore.value === null) {
     return {
@@ -998,15 +1006,18 @@ async function copyTraceUid(): Promise<void> {
                 </span>
               </p>
               <p v-if="!model.turns.length" class="truncate text-[10px] text-slate-500">
-                {{
-                  judgeScore !== null
-                    ? turnsUsed
-                      ? `执行记录只保留执行级结论，${turnsUsed} 轮的逐轮明细未留存`
-                      : '执行记录只保留执行级结论，没有逐轮明细'
-                    : turnsUsed
-                      ? `本次执行共 ${turnsUsed} 轮，但未留存逐轮明细，也没有执行级评分与结论`
-                      : '本次执行没有产生对话轮次，也没有执行级评分与结论'
-                }}
+                <template v-if="running">执行中，等待首轮结果…</template>
+                <template v-else>
+                  {{
+                    judgeScore !== null
+                      ? turnsUsed
+                        ? `执行记录只保留执行级结论，${turnsUsed} 轮的逐轮明细未留存`
+                        : '执行记录只保留执行级结论，没有逐轮明细'
+                      : turnsUsed
+                        ? `本次执行共 ${turnsUsed} 轮，但未留存逐轮明细，也没有执行级评分与结论`
+                        : '本次执行没有产生对话轮次，也没有执行级评分与结论'
+                  }}
+                </template>
               </p>
               <p v-else-if="noneJudged" class="truncate text-[10px] text-slate-500">
                 {{
@@ -1714,6 +1725,7 @@ async function copyTraceUid(): Promise<void> {
 
           <div v-else class="mb-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
             <template v-if="model.turns.length">{{ chainEmptyText }}</template>
+            <template v-else-if="running">执行中，收到轮次后会实时展示调用链。</template>
             <template v-else-if="turnsUsed">本次执行共 {{ turnsUsed }} 轮，但没有留存逐轮调用记录，页面不补造调用步骤。</template>
             <template v-else>本次执行没有产生对话轮次，页面不补造调用步骤。</template>
           </div>
@@ -1742,8 +1754,8 @@ async function copyTraceUid(): Promise<void> {
       <BaseModal
         v-model="annotationOpen"
         title="标记执行结果"
-        :subtitle="detail ? `执行 #${detail.id} · ${detail.case_code || detail.case_name || ''}` : ''"
-        width="sm"
+        :subtitle="detail ? `执行 #${detail.id} · ${detail.case_name || detail.case_code || ''}` : ''"
+        width="md"
       >
         <div v-if="detail" class="space-y-4">
           <div class="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-800">
@@ -1772,7 +1784,7 @@ async function copyTraceUid(): Promise<void> {
             <textarea
               v-model="annotationNote"
               class="input"
-              rows="4"
+              rows="6"
               maxlength="4000"
               placeholder="记录分析过程、影响范围、修复建议或缺陷单链接等"
             />

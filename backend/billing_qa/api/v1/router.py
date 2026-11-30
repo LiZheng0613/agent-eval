@@ -14,6 +14,7 @@ from billing_qa.api.v1 import (
     environments,
     executions,
     grader,
+    maintenance,
     models,
     notifications,
     prompts,
@@ -38,6 +39,7 @@ api_router.include_router(capabilities.router)
 api_router.include_router(candidates.router)
 api_router.include_router(calibers.router)
 api_router.include_router(grader.router)
+api_router.include_router(maintenance.router)
 api_router.include_router(stats.router)
 api_router.include_router(tasks.router)
 api_router.include_router(executions.router)

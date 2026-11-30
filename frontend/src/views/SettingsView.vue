@@ -1500,7 +1500,7 @@ onMounted(() => {
                 @change="runPreview"
               >
                 <option v-for="item in previewCases" :key="item.id" :value="item.id">
-                  {{ item.code }} · {{ item.name }}
+                  {{ item.name }} · {{ item.code }}
                 </option>
               </select>
               <button
@@ -1872,7 +1872,7 @@ onMounted(() => {
             <option v-if="debugLoadingCases" :value="null">加载用例中…</option>
             <option v-else-if="!debugCases.length" :value="null">暂无用例</option>
             <option v-for="item in debugCases" :key="item.id" :value="item.id">
-              {{ item.code }} · {{ item.name }}{{ debugCaseEnvSuffix(item) }}
+              {{ item.name }} · {{ item.code }}{{ debugCaseEnvSuffix(item) }}
             </option>
           </select>
           <p class="mt-1 text-[11px] leading-relaxed text-slate-500">

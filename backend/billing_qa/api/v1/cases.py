@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from copy import deepcopy
 from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
+from starlette.background import BackgroundTask
 
 from billing_qa.api.v1.serializers import (
     EXECUTION_ITEM_COLUMNS,
@@ -85,8 +89,8 @@ from billing_qa.services.facts import (
     iter_envelope_facts,
 )
 from billing_qa.services.io.case_history_report import (
-    build_case_history_jsonl,
     build_case_history_xlsx,
+    iter_case_history_jsonl,
 )
 from billing_qa.services.io.case_json import (
     build_export_payload,
@@ -108,6 +112,10 @@ from billing_qa.services.io.execution_excel import (
     self_check_status_label,
     source_label,
     status_label,
+)
+from billing_qa.services.io.streaming_excel import (
+    XLSX_STREAM_THRESHOLD,
+    write_case_history_workbook,
 )
 from billing_qa.services.revision.refs import refresh_template_refs
 from billing_qa.services.revision.snapshot import (
@@ -470,18 +478,53 @@ async def export_cases(
         await db.execute(select(TestCase).where(*conditions).order_by(TestCase.id.asc()))
     ).scalars().all()
 
-    env_map: dict[int, str] = {
-        row[0]: row[1]
-        for row in (await db.execute(select(Environment.id, Environment.code))).all()
-    }
-    template_map: dict[int, str] = {
-        row[0]: row[1]
-        for row in (await db.execute(select(PromptTemplate.id, PromptTemplate.code))).all()
-    }
-    model_map: dict[int, str] = {
-        row[0]: row[1]
-        for row in (await db.execute(select(ModelConfig.id, ModelConfig.code))).all()
-    }
+    # 导出只要解析本次选中用例实际引用的编码，不再整表加载环境 / 模板 / 模型。
+    env_ids = {case.environment_id for case in cases if case.environment_id}
+    template_ids: set[int] = set()
+    model_ids: set[int] = set()
+    for case in cases:
+        if case.simulator_template_id:
+            template_ids.add(int(case.simulator_template_id))
+        if case.judge_template_id:
+            template_ids.add(int(case.judge_template_id))
+        model_ids.update(int(model_id) for model_id in (case.judge_model_ids or []))
+
+    env_map: dict[int, str] = {}
+    if env_ids:
+        env_map = {
+            int(row[0]): str(row[1])
+            for row in (
+                await db.execute(
+                    select(Environment.id, Environment.code).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
+    template_map: dict[int, str] = {}
+    if template_ids:
+        template_map = {
+            int(row[0]): str(row[1])
+            for row in (
+                await db.execute(
+                    select(PromptTemplate.id, PromptTemplate.code).where(
+                        PromptTemplate.id.in_(template_ids)
+                    )
+                )
+            ).all()
+        }
+    model_map: dict[int, str] = {}
+    if model_ids:
+        model_map = {
+            int(row[0]): str(row[1])
+            for row in (
+                await db.execute(
+                    select(ModelConfig.id, ModelConfig.code).where(
+                        ModelConfig.id.in_(model_ids)
+                    )
+                )
+            ).all()
+        }
 
     if format == "xlsx":
         content = export_cases_xlsx(
@@ -551,20 +594,66 @@ async def import_cases(
     else:
         raise ValidationError("仅支持 .json 文件（.xlsx 仅作兼容）")
 
-    env_map = {
-        code: env_id
-        for env_id, code in (await db.execute(select(Environment.id, Environment.code))).all()
+    # 只解析文件里实际出现的编码，避免导入时把环境 / 模板 / 模型整表拉进内存。
+    env_codes = {
+        str(record.get("environment_code")).strip()
+        for record in records
+        if record.get("environment_code")
     }
-    template_map = {
-        code: template_id
-        for template_id, code in (
-            await db.execute(select(PromptTemplate.id, PromptTemplate.code))
-        ).all()
+    template_codes = {
+        str(record.get(key)).strip()
+        for record in records
+        for key in ("simulator_template_code", "judge_template_code")
+        if record.get(key)
     }
-    model_map = {
-        code: model_id
-        for model_id, code in (await db.execute(select(ModelConfig.id, ModelConfig.code))).all()
-    }
+    model_codes: set[str] = set()
+    for record in records:
+        codes = record.get("judge_model_codes")
+        if isinstance(codes, str):
+            model_codes.update(
+                part.strip()
+                for part in codes.replace("，", ",").split(",")
+                if part.strip()
+            )
+        elif isinstance(codes, (list, tuple, set)):
+            model_codes.update(str(item).strip() for item in codes if str(item).strip())
+
+    env_map: dict[str, int] = {}
+    if env_codes:
+        env_map = {
+            str(code): int(env_id)
+            for env_id, code in (
+                await db.execute(
+                    select(Environment.id, Environment.code).where(
+                        Environment.code.in_(env_codes)
+                    )
+                )
+            ).all()
+        }
+    template_map: dict[str, int] = {}
+    if template_codes:
+        template_map = {
+            str(code): int(template_id)
+            for template_id, code in (
+                await db.execute(
+                    select(PromptTemplate.id, PromptTemplate.code).where(
+                        PromptTemplate.code.in_(template_codes)
+                    )
+                )
+            ).all()
+        }
+    model_map: dict[str, int] = {}
+    if model_codes:
+        model_map = {
+            str(code): int(model_id)
+            for model_id, code in (
+                await db.execute(
+                    select(ModelConfig.id, ModelConfig.code).where(
+                        ModelConfig.code.in_(model_codes)
+                    )
+                )
+            ).all()
+        }
 
     created = 0
     updated = 0
@@ -1353,27 +1442,32 @@ async def debug_case(
 # 单用例历史执行导出（趋势报表）
 # ---------------------------------------------------------------------- #
 async def _collect_case_history_rows(
-    db: AsyncSession, case: TestCase, *, include_sandbox: bool
+    db: AsyncSession,
+    case: TestCase,
+    *,
+    include_sandbox: bool,
+    after_id: int = 0,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """收集单用例全部历史执行（时间升序），行结构与批次导出对齐。
+    """收集单用例历史执行，行结构与批次导出对齐。
 
-    行经 ``enrich_result_rows`` 补充派生字段，Excel 与 JSONL 共用；
+    通过 ``after_id`` / ``limit`` 游标分页，支持流式导出时逐批加载；
+    行经 ``enrich_result_rows`` 补充派生字段，Excel 与 JSONL 共用。
     用例维度字段优先取各次执行绑定的快照（能看到改版前后的差异）。
     """
     conditions = [ExecutionRecord.case_id == case.id]
     if not include_sandbox:
         conditions.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
-    records = list(
-        (
-            await db.execute(
-                select(ExecutionRecord)
-                .where(*conditions)
-                .order_by(ExecutionRecord.started_at.asc(), ExecutionRecord.id.asc())
-            )
-        )
-        .scalars()
-        .all()
+    if after_id:
+        conditions.append(ExecutionRecord.id > after_id)
+    query = (
+        select(ExecutionRecord)
+        .where(*conditions)
+        .order_by(ExecutionRecord.id.asc())
     )
+    if limit:
+        query = query.limit(limit)
+    records = list((await db.execute(query)).scalars().all())
     if not records:
         return []
 
@@ -1569,6 +1663,45 @@ async def _collect_case_history_rows(
     )
 
 
+async def iter_case_history_rows(
+    db: AsyncSession,
+    case: TestCase,
+    *,
+    include_sandbox: bool,
+    batch_size: int = 500,
+):
+    """按 id 游标分批产出单用例历史执行行，供 JSONL 流式导出使用。"""
+    after_id = 0
+    while True:
+        rows = await _collect_case_history_rows(
+            db,
+            case,
+            include_sandbox=include_sandbox,
+            after_id=after_id,
+            limit=batch_size,
+        )
+        if not rows:
+            return
+        for row in rows:
+            yield row
+        after_id = int(rows[-1]["execution_id"])
+        if len(rows) < batch_size:
+            return
+
+
+async def _count_case_history_rows(
+    db: AsyncSession, case: TestCase, *, include_sandbox: bool
+) -> int:
+    conditions = [ExecutionRecord.case_id == case.id]
+    if not include_sandbox:
+        conditions.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
+    return int(
+        await db.scalar(
+            select(func.count()).select_from(ExecutionRecord).where(*conditions)
+        )
+    )
+
+
 @router.get(
     "/{case_id}/export/executions",
     summary="导出用例历史执行记录（趋势报表 Excel / 完整 JSONL）",
@@ -1591,37 +1724,83 @@ async def export_case_executions(
     operator: str = Depends(get_current_operator),
 ) -> Response:
     case = await _get_case(db, case_id, include_deleted=True)
-    rows = await _collect_case_history_rows(db, case, include_sandbox=include_sandbox)
-    if not rows:
+    row_count = await _count_case_history_rows(
+        db, case, include_sandbox=include_sandbox
+    )
+    if not row_count:
         raise ValidationError("该用例暂无可导出的执行记录")
     exported_at = now()
     code_part = _safe_filename_part(case.code)
     if format == "jsonl":
-        content = build_case_history_jsonl(
-            case,
-            rows,
-            include_sandbox=include_sandbox,
-            exported_by=operator,
-            exported_at=exported_at,
+        return StreamingResponse(
+            iter_case_history_jsonl(
+                case,
+                iter_case_history_rows(
+                    db,
+                    case,
+                    include_sandbox=include_sandbox,
+                ),
+                include_sandbox=include_sandbox,
+                exported_by=operator,
+                exported_at=exported_at,
+                row_count=row_count,
+            ),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="case_{code_part}_history_'
+                    f'{exported_at:%Y%m%d_%H%M%S}.jsonl"'
+                ),
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
         )
-        filename = f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.jsonl"
-        media_type = "application/x-ndjson; charset=utf-8"
-    else:
-        content = build_case_history_xlsx(
-            case,
-            rows,
-            exported_by=operator,
-            exported_at=exported_at,
-            include_sandbox=include_sandbox,
-            base_url=settings.report_base_url,
+    if row_count > XLSX_STREAM_THRESHOLD:
+        fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+        os.close(fd)
+        try:
+            await write_case_history_workbook(
+                temp_path,
+                case,
+                iter_case_history_rows(
+                    db,
+                    case,
+                    include_sandbox=include_sandbox,
+                ),
+                exported_by=operator,
+                exported_at=exported_at,
+                include_sandbox=include_sandbox,
+                total_rows=row_count,
+                base_url=settings.report_base_url,
+            )
+        except Exception:
+            os.unlink(temp_path)
+            raise
+        return FileResponse(
+            temp_path,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=(
+                f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.xlsx"
+            ),
+            background=BackgroundTask(os.unlink, temp_path),
         )
-        filename = f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.xlsx"
-        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    rows = await _collect_case_history_rows(db, case, include_sandbox=include_sandbox)
+    content = build_case_history_xlsx(
+        case,
+        rows,
+        exported_by=operator,
+        exported_at=exported_at,
+        include_sandbox=include_sandbox,
+        base_url=settings.report_base_url,
+    )
     return Response(
         content=content,
-        media_type=media_type,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": (
+                f'attachment; filename="case_{code_part}_history_'
+                f'{exported_at:%Y%m%d_%H%M%S}.xlsx"'
+            ),
             "Access-Control-Expose-Headers": "Content-Disposition",
         },
     )

@@ -28,6 +28,8 @@ class BatchTask(Base, TimestampMixin):
     __table_args__ = (
         Index("ix_batch_task_status", "status"),
         Index("ix_batch_task_created", "created_at"),
+        # 数据清理按最近变更时间筛选已停止的历史计划
+        Index("ix_batch_task_updated", "updated_at"),
         Index("ix_batch_task_next_run", "schedule_type", "next_run_at"),
         # 周期计划的历次执行、派生统计与调度器派发前检查都按此列过滤
         Index("ix_batch_task_schedule_source", "schedule_source_id"),

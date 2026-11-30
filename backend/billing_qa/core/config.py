@@ -79,7 +79,22 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = 60.0
     max_turns_hard_limit: int = 20
     repetition_similarity_threshold: float = 0.9
+    # ---------- 数据保留与清理 ----------
+    # 调用链原始重字段（请求/响应/SSE/工具调用/取数证据）保留天数。
+    # 到期只清空重字段，保留每轮 query/final_answer 对话文本。
+    trace_retention_days: int = 14
+    # 执行记录 + 轻量对话 + 裁判/事实的保留天数。
+    execution_retention_days: int = 30
+    # 历史批量任务保留天数；仍在启用的周期计划/未来定时任务不受此限制。
     task_retention_days: int = 30
+    cleanup_enabled: bool = True
+    cleanup_dry_run: bool = True
+    # 每日自动清理时刻（服务器本地时间，HH:MM）；默认凌晨低峰。
+    cleanup_run_at: str = "03:00"
+    cleanup_batch_size: int = 500
+    cleanup_max_batches_per_cycle: int = 200
+    cleanup_sleep_ms: int = 50
+    cleanup_lock_ttl_seconds: float = 3600.0
     # 统计接口（/stats/facts、/stats/overview）默认时间窗（天）：不传时间参数时
     # 只统计近 N 天，避免全库无界聚合随执行量线性变慢；显式传 since/until
     # 或 all_time=true 可覆盖（前端提供「全部」选项）。
@@ -98,6 +113,8 @@ class Settings(BaseSettings):
     # ---------- Mock ----------
     mock_llm_base_url: str = "http://127.0.0.1:8001/v1"
     mock_target_base_url: str = "http://127.0.0.1:8002"
+    # 取数执行器 Mock（示范数据源 MOCK-CYPHER-TOOL 指向的地址）
+    mock_capability_base_url: str = "http://127.0.0.1:8003"
 
     # ---------- 报表导出 ----------
     # Excel 报表中「执行号 / Trace UID」超链接的平台基址（前端站点根地址）。

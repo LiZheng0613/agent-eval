@@ -136,6 +136,12 @@ class TaskOut(ORMModel):
     unfinished_cases: int = 0
     # 正在排队或执行中的单用例重试（用例 id 列表）
     retrying_cases: list[int] = Field(default_factory=list)
+    # 连续多轮/指定时间多轮计划的整条链聚合状态（非链根为 None）
+    chain_status: str | None = None
+    # 当前正在执行 / 排队的轮次任务 id（用于前端挂实时连接）
+    active_run_id: int | None = None
+    # 已收口（完成 / 失败 / 终止）的轮次数
+    chain_finished_rounds: int = 0
 
 
 class CaseRetryRequest(BaseModel):
@@ -247,6 +253,14 @@ class TaskProgressEvent(BaseModel):
     max_turns_count: int
     metrics: TaskMetrics | None = None
     execution: CaseExecutionItem | None = None
+    # 周期/多轮计划归属：前端可据此把新派生的轮次挂回计划详情
+    schedule_source_id: int | None = None
+    round_index: int | None = None
+    repeat_rounds: int | None = None
+    # 计划配置变化（启用 / 停用 / 调整时间 / 后台触发推进 next_run_at）
+    schedule_active: bool | None = None
+    next_run_at: datetime | None = None
+    last_run_at: datetime | None = None
     # 排队中或执行中的单用例重试（仅 status / snapshot 事件携带）
     retrying_cases: list[int] | None = None
     message: str | None = None
@@ -278,6 +292,35 @@ class TurnTraceOut(ORMModel):
     simulator_prompt_tokens: int
     simulator_completion_tokens: int
     created_at: datetime
+
+
+class ExecutionProgressEvent(BaseModel):
+    """单笔执行详情页的实时事件。
+
+    事件只携带页面增量所需的数据，避免每次刷新都重拉整份执行详情：
+
+    - ``snapshot``：建连快照，用于对账断线期间漏掉的轮次 / 终态；
+    - ``phase``：执行阶段（等待 Agent / 模拟用户 / 裁判 / 自检），只更新提示文案；
+    - ``turn``：新一轮已落库，携带完整轮次轨迹，前端直接追加；
+    - ``status``：执行进入终态，携带结果摘要，前端随后只做一次最终对账。
+    """
+
+    type: str
+    execution_id: int
+    status: str
+    phase: str | None = None
+    turn_index: int | None = None
+    turns_used: int | None = None
+    turn: TurnTraceOut | None = None
+    pass_flag: bool | None = None
+    total_score: float | None = None
+    termination_status: str | None = None
+    error_message: str | None = None
+    self_check_status: str | None = None
+    # 仅 snapshot 事件携带：用于判断断线期间是否漏了轮次
+    max_turns: int | None = None
+    turn_count: int | None = None
+    timestamp: datetime
 
 
 class JudgeResultOut(ORMModel):

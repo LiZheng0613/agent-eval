@@ -2707,7 +2707,7 @@ def _dedupe_hash(raw_question: str, context: dict | None) -> str:
 # ---------------------------------------------------------------------- #
 DEMO_DATA_SOURCE_CODE = "MOCK-CYPHER-TOOL"
 DEMO_DATA_SOURCE_LEGACY = "MOCK-CYPHER-LEGACY"
-DEMO_DSN = "http://127.0.0.1:8003"
+DEMO_DSN = settings.mock_capability_base_url
 
 _DEMO_PHONE_PARAM = {
     "name": "phone",

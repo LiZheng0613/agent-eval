@@ -17,6 +17,7 @@ from billing_qa.api.v1.serializers import (
     execution_to_item,
 )
 from billing_qa.core.authz import require_any, require_module_access
+from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import NotFoundError
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.security import get_current_operator
@@ -26,6 +27,7 @@ from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
+from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.common import Page
 from billing_qa.schemas.dashboard import (
     ExecutionDailyPoint,
@@ -813,7 +815,60 @@ async def annotate_execution(
         record.marked_by = None
         record.marked_at = None
     await db.commit()
-    return await _load_execution_detail(db, execution_id)
+    detail = await _load_execution_detail(db, execution_id)
+    # 人工标记也是执行状态的一部分：通知已打开的执行详情页即时刷新，
+    # 避免同一条执行在多个标签页 / 多人协作时显示不一致。
+    await event_bus.publish_execution(
+        execution_id,
+        {
+            "type": "annotation",
+            "execution_id": execution_id,
+            "status": record.status,
+            "timestamp": datetime.now().isoformat(),
+        },
+    )
+    # 批量任务详情 / 用例历史的执行行也展示标记徽标，同步推一条任务级事件。
+    if detail.task_id is not None:
+        item = CaseExecutionItem(
+            id=detail.id,
+            task_id=detail.task_id,
+            task_name=detail.task_name,
+            case_id=detail.case_id,
+            case_code=detail.case_code,
+            case_name=detail.case_name,
+            source=detail.source,
+            status=detail.status,
+            attempt_no=detail.attempt_no,
+            attempt_count=detail.attempt_count,
+            error_kind=detail.error_kind,
+            pass_flag=detail.pass_flag,
+            total_score=detail.total_score,
+            case_version=detail.case_version,
+            turns_used=detail.turns_used,
+            latency_ms=detail.latency_ms,
+            ttft_ms=detail.ttft_ms,
+            started_at=detail.started_at,
+            finished_at=detail.finished_at,
+            self_check_status=(
+                detail.self_check.get("status")
+                if isinstance(detail.self_check, dict)
+                else None
+            ),
+            manual_issue_type=detail.manual_issue_type,
+            manual_root_cause=detail.manual_root_cause,
+            marked_at=detail.marked_at,
+        )
+        await event_bus.publish(
+            detail.task_id,
+            {
+                "type": "execution_annotation",
+                "task_id": detail.task_id,
+                "status": detail.status,
+                "execution": item.model_dump(mode="json"),
+                "timestamp": datetime.now().isoformat(),
+            },
+        )
+    return detail
 
 
 @router.get("/{execution_id}/raw", summary="原始请求/响应报文")

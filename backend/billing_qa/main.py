@@ -14,11 +14,13 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from billing_qa.api.v1.router import api_router
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
+from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import AppError
 from billing_qa.core.logging import get_logger, setup_logging
 from billing_qa.db.session import dispose_engine
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.engine.scheduler import scheduler
+from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
 
 logger = get_logger(__name__)
 
@@ -28,19 +30,29 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("%s 启动中 (env=%s)", settings.app_name, settings.app_env)
     await control_store.connect()
-    recovered = await scheduler.recover_interrupted_tasks()
-    if recovered:
-        logger.warning(
-            "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
-            recovered,
-        )
+    await event_bus.start()
+    try:
+        recovered = await scheduler.recover_interrupted_tasks()
+        if recovered:
+            logger.warning(
+                "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
+                recovered,
+            )
+        # 兜底：进程被强杀时可能留下「任务已结束、执行仍 RUNNING」的孤儿记录
+        await scheduler.close_orphaned_executions()
+    except Exception:
+        # 启动恢复失败不能阻塞服务启动：后台轮询会继续接管中断任务。
+        logger.exception("启动恢复扫描失败，服务继续启动；后台轮询稍后重试")
     await schedule_dispatcher.start()
+    await cleanup_dispatcher.start()
     logger.info("服务已就绪: http://%s:%s%s/docs", settings.host, settings.port, settings.api_prefix)
     try:
         yield
     finally:
+        await cleanup_dispatcher.stop()
         await schedule_dispatcher.stop()
         await scheduler.shutdown()
+        await event_bus.stop()
         await control_store.close()
         await dispose_engine()
         logger.info("服务已关闭")

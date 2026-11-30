@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+from datetime import datetime
 from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Query, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
 from billing_qa.core.authz import require_module_access, require_permission
@@ -39,6 +44,7 @@ from billing_qa.schemas.task import (
     TaskRunSummary,
     TaskScheduleUpdate,
 )
+from billing_qa.services.engine.chain_state import ChainRound, ChainState, derive_chain_state
 from billing_qa.services.engine.metrics import (
     compute_task_metrics,
 )
@@ -72,12 +78,17 @@ from billing_qa.services.io.execution_excel import (
     source_label,
     status_label,
 )
-from billing_qa.services.io.execution_jsonl import build_task_results_jsonl
+from billing_qa.services.io.execution_jsonl import iter_task_results_jsonl
 from billing_qa.services.io.multi_round_report import (
-    EXCEL_MAX_ROWS,
     RoundData,
-    build_rounds_jsonl,
     build_rounds_xlsx,
+    compute_case_stability,
+    iter_rounds_jsonl,
+    round_aggregates,
+)
+from billing_qa.services.io.streaming_excel import (
+    XLSX_STREAM_THRESHOLD,
+    write_task_results_workbook,
 )
 
 router = APIRouter(
@@ -127,6 +138,18 @@ class LatestCaseStatus(NamedTuple):
 
     case_id: int
     status: str
+
+
+class ChainRootMeta(NamedTuple):
+    """任务列表聚合筛选用的轻量根任务字段。"""
+
+    id: int
+    status: str
+    schedule_source_id: int | None
+    schedule_type: str
+    repeat_rounds: int
+    schedule_active: bool
+    last_run_at: datetime | None
 
 
 async def _latest_by_case(db: AsyncSession, task_id: int) -> dict[int, LatestCaseStatus]:
@@ -201,6 +224,71 @@ async def _unfinished_counts(
     return counts
 
 
+def _is_chain_root(task: BatchTask) -> bool:
+    """连续多轮链的根任务：立即执行或指定时间的多轮计划。
+
+    周期计划（DAILY/WEEKLY）每次触发都是独立批次，不在这里做跨天聚合；
+    指定时间计划在首次触发前仍只是一条计划配置，也不参与链状态。
+    """
+    if task.schedule_source_id is not None:
+        return False
+    if max(1, int(task.repeat_rounds or 1)) <= 1:
+        return False
+    if task.schedule_type == TaskScheduleType.SCHEDULED.value:
+        return task.last_run_at is not None
+    return task.schedule_type == TaskScheduleType.IMMEDIATE.value
+
+
+async def _chain_states(
+    db: AsyncSession, roots: list[BatchTask]
+) -> dict[int, ChainState]:
+    """批量计算轮次链聚合状态；只查根任务及其派生轮次。"""
+    root_map = {task.id: task for task in roots if _is_chain_root(task)}
+    if not root_map:
+        return {}
+    root_ids = list(root_map)
+    rows = (
+        await db.execute(
+            select(
+                BatchTask.id,
+                BatchTask.schedule_source_id,
+                BatchTask.round_index,
+                BatchTask.status,
+            ).where(
+                or_(
+                    BatchTask.id.in_(root_ids),
+                    BatchTask.schedule_source_id.in_(root_ids),
+                )
+            )
+        )
+    ).all()
+    grouped: dict[int, list[ChainRound]] = {root_id: [] for root_id in root_ids}
+    for row in rows:
+        group_id = (
+            int(row.schedule_source_id)
+            if row.schedule_source_id is not None
+            else int(row.id)
+        )
+        root = root_map.get(group_id)
+        if root is None:
+            continue
+        # 指定时间多轮计划：根行只是计划配置，不是某一轮；
+        # 立即执行多轮：根行本身就是第 1 轮，需要纳入聚合。
+        if row.id == root.id and root.schedule_type != TaskScheduleType.IMMEDIATE.value:
+            continue
+        grouped[group_id].append(
+            ChainRound(int(row.id), row.round_index, str(row.status))
+        )
+    return {
+        root_id: derive_chain_state(
+            schedule_active=bool(root.schedule_active),
+            repeat_rounds=max(1, int(root.repeat_rounds or 1)),
+            rounds=grouped[root_id],
+        )
+        for root_id, root in root_map.items()
+    }
+
+
 # 可重试用例按此顺序分组展示，与前端状态标签顺序保持一致
 RETRY_STATUS_ORDER = (
     "FAIL",
@@ -234,12 +322,16 @@ def _case_retry_skip_reason(
 
 async def _task_out(db: AsyncSession, task: BatchTask, *, run_count: int = 0) -> TaskOut:
     unfinished = await _unfinished_counts(db, [task])
+    chain = (await _chain_states(db, [task])).get(task.id)
     return task_to_out(
         task,
         env_name=await _env_name(db, task.environment_id),
         run_count=run_count,
         unfinished_cases=unfinished.get(task.id, 0),
         retrying_cases=scheduler.retrying_case_ids(task.id),
+        chain_status=chain.status if chain else None,
+        active_run_id=chain.active_run_id if chain else None,
+        chain_finished_rounds=chain.finished_rounds if chain else 0,
     )
 
 
@@ -256,8 +348,6 @@ async def list_tasks(
     db: AsyncSession = Depends(get_db),
 ) -> Page[TaskOut]:
     conditions = []
-    if status:
-        conditions.append(BatchTask.status == status)
     if schedule_type:
         conditions.append(BatchTask.schedule_type == schedule_type.value)
     keyword_filter = keyword_condition((BatchTask.name, BatchTask.code), keyword)
@@ -266,9 +356,6 @@ async def list_tasks(
     if not include_runs:
         # 周期计划每次触发派生的子任务不再平铺在列表里，统一到计划详情的“历次执行”。
         conditions.append(BatchTask.schedule_source_id.is_(None))
-    total = (
-        await db.execute(select(func.count()).select_from(BatchTask).where(*conditions))
-    ).scalar_one()
     if include_runs:
         order_by = (BatchTask.id.desc(),)
     else:
@@ -277,19 +364,93 @@ async def list_tasks(
             func.coalesce(BatchTask.last_run_at, BatchTask.created_at).desc(),
             BatchTask.id.desc(),
         )
-    rows = (
-        await db.execute(
-            select(BatchTask)
-            .where(*conditions)
-            .order_by(*order_by)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).scalars().all()
-    env_names = {
-        env_id: name
-        for env_id, name in (await db.execute(select(Environment.id, Environment.name))).all()
-    }
+
+    if status is None:
+        total = (
+            await db.execute(select(func.count()).select_from(BatchTask).where(*conditions))
+        ).scalar_one()
+        rows = (
+            await db.execute(
+                select(BatchTask)
+                .where(*conditions)
+                .order_by(*order_by)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+    else:
+        # 状态筛选要按 chain_status 生效：根行 status 可能是 COMPLETED，
+        # 但仍有后续轮次在跑。先取轻量字段做聚合过滤，再回表当前页。
+        meta_rows = (
+            await db.execute(
+                select(
+                    BatchTask.id,
+                    BatchTask.status,
+                    BatchTask.schedule_source_id,
+                    BatchTask.schedule_type,
+                    BatchTask.repeat_rounds,
+                    BatchTask.schedule_active,
+                    BatchTask.last_run_at,
+                )
+                .where(*conditions)
+                .order_by(*order_by)
+            )
+        ).all()
+        metas = [
+            ChainRootMeta(
+                id=int(row.id),
+                status=str(row.status),
+                schedule_source_id=(
+                    int(row.schedule_source_id)
+                    if row.schedule_source_id is not None
+                    else None
+                ),
+                schedule_type=str(row.schedule_type),
+                repeat_rounds=max(1, int(row.repeat_rounds or 1)),
+                schedule_active=bool(row.schedule_active),
+                last_run_at=row.last_run_at,
+            )
+            for row in meta_rows
+        ]
+        chain_states_all = await _chain_states(db, metas)
+        target = status.value
+        filtered = [
+            meta
+            for meta in metas
+            if (
+                chain_states_all[meta.id].status
+                if meta.id in chain_states_all
+                else meta.status
+            )
+            == target
+        ]
+        total = len(filtered)
+        start = (page - 1) * page_size
+        page_ids = [meta.id for meta in filtered[start : start + page_size]]
+        if page_ids:
+            page_rows = (
+                await db.execute(
+                    select(BatchTask).where(BatchTask.id.in_(page_ids))
+                )
+            ).scalars().all()
+            row_by_id = {int(item.id): item for item in page_rows}
+            rows = [row_by_id[item_id] for item_id in page_ids if item_id in row_by_id]
+        else:
+            rows = []
+    # 只查当前页任务引用的环境，避免每次列表都整表加载 environment。
+    env_ids = {item.environment_id for item in rows if item.environment_id}
+    env_names: dict[int, str] = {}
+    if env_ids:
+        env_names = {
+            int(env_id): str(name)
+            for env_id, name in (
+                await db.execute(
+                    select(Environment.id, Environment.name).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
     run_counts: dict[int, int] = {}
     # 顶层任务可能派生出执行：周期计划每次触发一次，连续多轮任务每轮一次
     plan_ids = [item.id for item in rows]
@@ -307,6 +468,7 @@ async def list_tasks(
             if source_id is not None
         }
     unfinished_counts = await _unfinished_counts(db, list(rows))
+    chain_states = await _chain_states(db, list(rows))
     return Page[TaskOut](
         items=[
             task_to_out(
@@ -314,6 +476,19 @@ async def list_tasks(
                 env_name=env_names.get(item.environment_id or 0),
                 run_count=run_counts.get(item.id, 0),
                 unfinished_cases=unfinished_counts.get(item.id, 0),
+                chain_status=(
+                    chain_states[item.id].status if item.id in chain_states else None
+                ),
+                active_run_id=(
+                    chain_states[item.id].active_run_id
+                    if item.id in chain_states
+                    else None
+                ),
+                chain_finished_rounds=(
+                    chain_states[item.id].finished_rounds
+                    if item.id in chain_states
+                    else 0
+                ),
             )
             for item in rows
         ],
@@ -439,6 +614,8 @@ async def create_task(
     if payload.auto_start and payload.schedule_type == TaskScheduleType.IMMEDIATE:
         await scheduler.start(task.id)
         await db.refresh(task)
+    # 新任务（尤其是 PENDING / SCHEDULED）也广播一次，其他已打开的任务列表无需刷新即可出现。
+    await scheduler.publish_status(task.id)
     return await _task_out(db, task)
 
 
@@ -479,12 +656,21 @@ async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
     if not task.schedule_active or task.status == TaskStatus.ABORTED:
         raise ConflictError("计划已停止，请先启用计划再立即执行")
 
+    # 同一计划同时只允许一个执行链：周期计划 / 连续多轮都不能手动叠加批次。
+    inflight = await _plan_inflight_tasks(db, task.id)
+    if inflight:
+        raise ConflictError("该计划仍有排队/执行中的批次，请等待本次执行完成")
+
     if task.schedule_type == TaskScheduleType.SCHEDULED.value:
-        # 已跑完的一次性计划不允许重复执行。
-        if task.started_at is not None and task.status not in {
-            TaskStatus.PENDING,
-            TaskStatus.RUNNING,
-        }:
+        # 已跑完的一次性计划不允许重复执行（多轮计划的计划行本身没有 started_at，
+        # 需要以 last_run_at 判断是否已经触发过）。
+        if task.last_run_at is not None or (
+            task.started_at is not None
+            and task.status not in {
+                TaskStatus.PENDING,
+                TaskStatus.RUNNING,
+            }
+        ):
             raise ConflictError("该一次性计划已执行过，请重新创建或调整计划时间")
         total = max(1, int(task.repeat_rounds or 1))
         # 连续多轮：计划行保留为「轮次链是否继续」的开关，链跑满或手动停止后关闭；
@@ -501,6 +687,7 @@ async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
             task.control_state = "FINISHED"
             task.finished_at = now()
             await db.commit()
+            await scheduler.publish_status(task.id)
             await db.refresh(run)
             await scheduler.start(run.id)
             return run
@@ -515,6 +702,7 @@ async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
     await db.flush()
     task.last_run_at = now()
     await db.commit()
+    await scheduler.publish_status(task.id)
     await db.refresh(run)
     await scheduler.start(run.id)
     return run
@@ -633,6 +821,7 @@ async def update_schedule(
             task.control_state = "ABORTED"
     await db.commit()
     await db.refresh(task)
+    await scheduler.publish_status(task.id)
     return await _task_out(db, task)
 
 
@@ -652,6 +841,7 @@ async def abort_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messag
         task.control_state = "ABORTED"
         task.finished_at = now()
         await db.commit()
+        await scheduler.publish_status(task.id)
         return MessageResponse(message="定时计划已停止，不再触发后续执行")
     if task.status in {TaskStatus.COMPLETED, TaskStatus.ABORTED, TaskStatus.FAILED}:
         raise ConflictError("任务已结束，无需终止")
@@ -705,6 +895,7 @@ async def stop_plan(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut
         # 计划行本身已完成、轮次链仍在执行：保留历史状态，只标记链已停止。
         task.control_state = "ABORTED"
     await db.commit()
+    await scheduler.publish_status(task.id)
 
     for run in inflight:
         await scheduler.abort(run.id)
@@ -954,10 +1145,20 @@ async def list_task_runs(
         .scalars()
         .all()
     )
-    env_names = {
-        env_id: name
-        for env_id, name in (await db.execute(select(Environment.id, Environment.name))).all()
-    }
+    # 与任务列表同口径：只查当前页轮次实际引用的环境。
+    env_ids = {item.environment_id for item in rows if item.environment_id}
+    env_names: dict[int, str] = {}
+    if env_ids:
+        env_names = {
+            int(env_id): str(name)
+            for env_id, name in (
+                await db.execute(
+                    select(Environment.id, Environment.name).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
 
     status_rows = (
         await db.execute(
@@ -1234,10 +1435,38 @@ def _judge_payload(judge: Any) -> dict[str, Any]:
     }
 
 
+# 多轮 Excel 报表需要多工作表聚合，暂不做 write-only 流式；超过该行数直接引导 JSONL。
+ROUNDS_XLSX_MAX_ROWS = 50_000
+
+_HEAVY_RESULT_KEYS = (
+    "rule_result",
+    "judge_result",
+    "answer_grading",
+    "fact_results",
+    "diagnostics",
+    "judges",
+    "turns",
+    "case_snapshot",
+    "self_check_prompt",
+    "self_check_request",
+    "self_check_response",
+)
+
+
 async def _collect_task_results(
-    db: AsyncSession, task: BatchTask, *, latest_per_case: bool
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+    compact: bool = False,
 ) -> list[dict[str, Any]]:
-    """收集批次执行结果，并整理成 Excel 行数据。"""
+    """收集批次执行结果，并整理成 Excel / JSONL 行数据。
+
+    ``after_id`` + ``limit`` 用于游标分页：调用方按 id 递增逐批拉取，
+    避免一次把整批执行记录（含轮次 / 裁判大 JSON）加载进内存。
+    """
     attempt_counts: dict[int, int] = {}
     if latest_per_case:
         latest_ids = (
@@ -1249,22 +1478,17 @@ async def _collect_task_results(
         condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
     else:
         condition = ExecutionRecord.task_id == task.id
+    if after_id:
+        condition = condition & (ExecutionRecord.id > after_id)
 
-    records = list(
-        (
-            await db.execute(
-                select(ExecutionRecord)
-                .where(condition)
-                .order_by(
-                    ExecutionRecord.case_id.asc(),
-                    ExecutionRecord.attempt_no.asc(),
-                    ExecutionRecord.id.asc(),
-                )
-            )
-        )
-        .scalars()
-        .all()
+    query = (
+        select(ExecutionRecord)
+        .where(condition)
+        .order_by(ExecutionRecord.id.asc())
     )
+    if limit:
+        query = query.limit(limit)
+    records = list((await db.execute(query)).scalars().all())
     if not records:
         return []
 
@@ -1470,9 +1694,46 @@ async def _collect_task_results(
         )
     # 追加人读派生字段（裁判结论 / 事实命中 / 诊断摘要 / 建议排查方向等），
     # Excel 问题清单与多轮报表共用；JSONL 一并保留。
-    return enrich_result_rows(
-        rows, borderline_score=settings.report_borderline_score
-    )
+    rows = enrich_result_rows(rows, borderline_score=settings.report_borderline_score)
+    if compact:
+        # 多轮聚合只依赖派生字段与少量标量；丢弃轮次 / 裁判 / 快照等大 JSON，
+        # 避免跨轮报表把所有原文一次留在内存。
+        for row in rows:
+            for key in _HEAVY_RESULT_KEYS:
+                row.pop(key, None)
+    return rows
+
+
+async def iter_task_result_rows(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    batch_size: int = 500,
+    compact: bool = False,
+):
+    """按 id 游标分批产出任务结果行，供 JSONL / Excel 流式导出使用。
+
+    单批只加载 ``batch_size`` 条执行记录；轮次 / 裁判关系随该批 selectin
+    加载，写完一批再取下一批，内存占用与总结果量无关。
+    """
+    after_id = 0
+    while True:
+        rows = await _collect_task_results(
+            db,
+            task,
+            latest_per_case=latest_per_case,
+            after_id=after_id,
+            limit=batch_size,
+            compact=compact,
+        )
+        if not rows:
+            return
+        for row in rows:
+            yield row
+        after_id = int(rows[-1]["execution_id"])
+        if len(rows) < batch_size:
+            return
 
 
 def _safe_filename_part(value: str | None) -> str:
@@ -1590,10 +1851,13 @@ async def _plan_context(db: AsyncSession, task: BatchTask) -> dict[str, Any] | N
         if item.id == task.id:
             continue
         text = f"第 {item.round_index} 轮 {item.code}：{pass_rate}%"
-        if item.round_index is not None and task.round_index is not None:
-            if item.round_index < task.round_index:
-                previous.append(text)
-                continue
+        if (
+            item.round_index is not None
+            and task.round_index is not None
+            and item.round_index < task.round_index
+        ):
+            previous.append(text)
+            continue
         others.append(text)
     rows.append(
         (
@@ -1640,57 +1904,106 @@ async def export_task_results(
 ) -> Response:
     task = await _get_task(db, task_id)
     metrics = await compute_task_metrics(db, task)
-    rows = await _collect_task_results(db, task, latest_per_case=latest_per_case)
     exported_at = now()
     scope_label = (
         "用例最新（每用例只保留最新一次尝试）"
         if latest_per_case
         else "全部尝试（含失败重跑）"
     )
+    environment_name = await _env_name(db, task.environment_id)
+    row_count = await _count_task_results(
+        db, task, latest_per_case=latest_per_case
+    )
+    filename_part = (
+        f"task_{_safe_filename_part(task.code)}_results_"
+        f"{exported_at:%Y%m%d_%H%M%S}"
+    )
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename_part}.jsonl"',
+        "Access-Control-Expose-Headers": "Content-Disposition",
+    }
     if format == "jsonl":
-        content = build_task_results_jsonl(
-            task,
-            metrics,
-            rows,
-            environment_name=await _env_name(db, task.environment_id),
-            scope_label=scope_label,
-            exported_by=operator,
-            exported_at=exported_at,
-        )
-        filename = (
-            f"task_{_safe_filename_part(task.code)}_results_"
-            f"{exported_at:%Y%m%d_%H%M%S}.jsonl"
-        )
-        media_type = "application/x-ndjson; charset=utf-8"
-    else:
-        content = build_task_results_xlsx(
-            task,
-            metrics,
-            rows,
-            environment_name=await _env_name(db, task.environment_id),
-            scope_label=scope_label,
-            exported_by=operator,
-            exported_at=exported_at,
-            include_raw=include_raw,
-            plan_context=await _plan_context(db, task),
-            history_rates=await _case_history_rates(
-                db,
-                {row["case_id"] for row in rows if row.get("case_id") is not None},
-                limit=settings.report_near_history_count,
+        # 真流式：按 id 游标逐批查库、逐行下发，内存占用与导出总量无关。
+        return StreamingResponse(
+            iter_task_results_jsonl(
+                task,
+                metrics,
+                iter_task_result_rows(
+                    db,
+                    task,
+                    latest_per_case=latest_per_case,
+                ),
+                environment_name=environment_name,
+                scope_label=scope_label,
+                exported_by=operator,
+                exported_at=exported_at,
+                row_count=row_count,
             ),
-            base_url=settings.report_base_url,
-            borderline_score=settings.report_borderline_score,
+            media_type="application/x-ndjson; charset=utf-8",
+            headers=headers,
         )
-        filename = (
-            f"task_{_safe_filename_part(task.code)}_results_"
-            f"{exported_at:%Y%m%d_%H%M%S}.xlsx"
+
+    if row_count > XLSX_STREAM_THRESHOLD:
+        # 大数据量 Excel：write-only 逐行写临时文件，再由 FileResponse 流式回传。
+        history_rates = await _case_history_rates(
+            db,
+            {int(case_id) for case_id in (task.case_ids or [])},
+            limit=settings.report_near_history_count,
         )
-        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+        os.close(fd)
+        try:
+            await write_task_results_workbook(
+                temp_path,
+                task,
+                metrics,
+                iter_task_result_rows(
+                    db, task, latest_per_case=latest_per_case
+                ),
+                environment_name=environment_name,
+                scope_label=scope_label,
+                exported_by=operator,
+                exported_at=exported_at,
+                include_raw=include_raw,
+                total_rows=row_count,
+                borderline_score=settings.report_borderline_score,
+                history_rates=history_rates,
+                base_url=settings.report_base_url,
+            )
+        except Exception:
+            os.unlink(temp_path)
+            raise
+        return FileResponse(
+            temp_path,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=f"{filename_part}.xlsx",
+            background=BackgroundTask(os.unlink, temp_path),
+        )
+
+    rows = await _collect_task_results(db, task, latest_per_case=latest_per_case)
+    content = build_task_results_xlsx(
+        task,
+        metrics,
+        rows,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=operator,
+        exported_at=exported_at,
+        include_raw=include_raw,
+        plan_context=await _plan_context(db, task),
+        history_rates=await _case_history_rates(
+            db,
+            {row["case_id"] for row in rows if row.get("case_id") is not None},
+            limit=settings.report_near_history_count,
+        ),
+        base_url=settings.report_base_url,
+        borderline_score=settings.report_borderline_score,
+    )
     return Response(
         content=content,
-        media_type=media_type,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": f'attachment; filename="{filename_part}.xlsx"',
             "Access-Control-Expose-Headers": "Content-Disposition",
         },
     )
@@ -1795,23 +2108,28 @@ async def export_task_rounds(
 
     # 行数上限校验前移到全量加载之前：超限任务不再先把整批执行记录
     # （含轮次轨迹大 JSON）拉进内存后才报错。
-    if include_raw and format == "xlsx":
-        total_estimate = 0
-        for item in rounds:
-            total_estimate += await _count_task_results(
-                db, item, latest_per_case=not include_attempts
-            )
-        if total_estimate > EXCEL_MAX_ROWS:
-            raise ValidationError(
-                f"原始明细 {total_estimate} 行超过 Excel 上限，请关闭「包含原始明细」或改用 JSONL 导出"
-            )
+    total_estimate = 0
+    for item in rounds:
+        total_estimate += await _count_task_results(
+            db, item, latest_per_case=not include_attempts
+        )
+    if format == "xlsx" and total_estimate > ROUNDS_XLSX_MAX_ROWS:
+        raise ValidationError(
+            f"多轮 Excel 报表 {total_estimate} 行超过安全上限 "
+            f"{ROUNDS_XLSX_MAX_ROWS}，请改用 JSONL 流式导出"
+        )
+
 
     round_data: list[RoundData] = []
     case_ids: set[int] = set()
     for chain_index, group in _group_chains(rounds).items():
         for item in group:
             rows = await _collect_task_results(
-                db, item, latest_per_case=not include_attempts
+                db,
+                item,
+                latest_per_case=not include_attempts,
+                # JSONL 只需要聚合字段；行数据稍后按游标流式重读，避免跨轮常驻大 JSON。
+                compact=format == "jsonl",
             )
             if not rows and item.status in ("PENDING", "RUNNING"):
                 continue  # 尚未产生结果的轮次不进入报表
@@ -1827,11 +2145,6 @@ async def export_task_rounds(
             )
     if not round_data:
         raise ValidationError("该计划暂无执行结果，无法导出多轮报表")
-    total_rows = sum(len(rd.rows) for rd in round_data)
-    if include_raw and format == "xlsx" and total_rows > EXCEL_MAX_ROWS:
-        raise ValidationError(
-            f"原始明细 {total_rows} 行超过 Excel 上限，请关闭「包含原始明细」或改用 JSONL 导出"
-        )
 
     exported_at = now()
     scope_label = (
@@ -1843,45 +2156,61 @@ async def export_task_rounds(
     history_rates = await _case_history_rates(
         db, case_ids, limit=settings.report_near_history_count
     )
+    filename_part = (
+        f"task_{_safe_filename_part(root.code)}_rounds_"
+        f"{exported_at:%Y%m%d_%H%M%S}"
+    )
     if format == "jsonl":
-        content = build_rounds_jsonl(
-            root,
-            round_data,
-            environment_name=environment_name,
-            scope_label=scope_label,
-            exported_by=operator,
-            exported_at=exported_at,
-            borderline_score=settings.report_borderline_score,
-            history_rates=history_rates,
+        aggregates = round_aggregates(round_data)
+        stabilities = compute_case_stability(
+            round_data, borderline_score=settings.report_borderline_score
         )
-        filename = (
-            f"task_{_safe_filename_part(root.code)}_rounds_"
-            f"{exported_at:%Y%m%d_%H%M%S}.jsonl"
+
+        async def round_rows():
+            for rd in round_data:
+                async for row in iter_task_result_rows(
+                    db,
+                    rd.task,
+                    latest_per_case=not include_attempts,
+                ):
+                    yield rd, row
+
+        return StreamingResponse(
+            iter_rounds_jsonl(
+                root,
+                round_data,
+                aggregates,
+                stabilities,
+                round_rows(),
+                environment_name=environment_name,
+                scope_label=scope_label,
+                exported_by=operator,
+                exported_at=exported_at,
+            ),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename_part}.jsonl"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
         )
-        media_type = "application/x-ndjson; charset=utf-8"
-    else:
-        content = build_rounds_xlsx(
-            root,
-            round_data,
-            environment_name=environment_name,
-            scope_label=scope_label,
-            exported_by=operator,
-            exported_at=exported_at,
-            include_raw=include_raw,
-            base_url=settings.report_base_url,
-            borderline_score=settings.report_borderline_score,
-            history_rates=history_rates,
-        )
-        filename = (
-            f"task_{_safe_filename_part(root.code)}_rounds_"
-            f"{exported_at:%Y%m%d_%H%M%S}.xlsx"
-        )
-        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    content = build_rounds_xlsx(
+        root,
+        round_data,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=operator,
+        exported_at=exported_at,
+        include_raw=include_raw,
+        base_url=settings.report_base_url,
+        borderline_score=settings.report_borderline_score,
+        history_rates=history_rates,
+    )
     return Response(
         content=content,
-        media_type=media_type,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": f'attachment; filename="{filename_part}.xlsx"',
             "Access-Control-Expose-Headers": "Content-Disposition",
         },
     )

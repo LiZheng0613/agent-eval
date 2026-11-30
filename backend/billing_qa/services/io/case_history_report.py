@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import AsyncIterator
 from datetime import datetime
 from io import BytesIO
 from statistics import mean
@@ -30,7 +31,6 @@ from openpyxl import Workbook
 from billing_qa.models.test_case import TestCase
 from billing_qa.services.io.execution_excel import (
     apply_hyperlinks,
-    bool_text,
     case_status_label,
     case_type_label,
     exec_url_builder,
@@ -38,7 +38,6 @@ from billing_qa.services.io.execution_excel import (
     grading_mode_label,
     review_status_label,
     risk_level_label,
-    source_label,
     trace_url_builder,
     truncate_excerpt,
     write_overview,
@@ -380,18 +379,16 @@ def _dump_line(record: dict[str, Any]) -> str:
     return json.dumps(record, ensure_ascii=False, default=str)
 
 
-def build_case_history_jsonl(
+def _build_meta(
     case: TestCase,
-    rows: list[dict[str, Any]],
     *,
-    include_sandbox: bool = False,
-    exported_by: str | None = None,
-    exported_at: datetime | None = None,
-) -> bytes:
-    """生成单用例历史执行 JSONL 字节流，不做任何字段截断。"""
-    exported_at = exported_at or datetime.now()
-    stats = summarize_case_history(rows)
-    meta: dict[str, Any] = {
+    include_sandbox: bool,
+    exported_by: str | None,
+    exported_at: datetime,
+    row_count: int | None,
+    stats: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
         "kind": "meta",
         "schema": CASE_HISTORY_JSONL_SCHEMA_NAME,
         "schema_version": CASE_HISTORY_JSONL_SCHEMA_VERSION,
@@ -402,17 +399,76 @@ def build_case_history_jsonl(
         "include_sandbox": include_sandbox,
         "exported_by": exported_by,
         "exported_at": exported_at.strftime("%Y-%m-%d %H:%M:%S"),
-        "row_count": len(rows),
+        "row_count": row_count,
         "stats": stats,
     }
-    lines: list[str] = [_dump_line(meta)]
-    column_keys = [key for key, _label, _width in CASE_HISTORY_COLUMNS if key != "seq"]
+
+
+_COLUMN_KEYS = tuple(key for key, _label, _width in CASE_HISTORY_COLUMNS if key != "seq")
+
+
+def _row_record(item: dict[str, Any], index: int) -> dict[str, Any]:
+    record: dict[str, Any] = {"kind": "row", "seq": index}
+    for key in _COLUMN_KEYS:
+        record[key] = item.get(key)
+    for key, value in item.items():
+        if key not in record:
+            record[key] = value
+    return record
+
+
+def build_case_history_jsonl(
+    case: TestCase,
+    rows: list[dict[str, Any]],
+    *,
+    include_sandbox: bool = False,
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+) -> bytes:
+    """生成单用例历史执行 JSONL 字节流，不做任何字段截断。"""
+    exported_at = exported_at or datetime.now()
+    lines: list[str] = [
+        _dump_line(
+            _build_meta(
+                case,
+                include_sandbox=include_sandbox,
+                exported_by=exported_by,
+                exported_at=exported_at,
+                row_count=len(rows),
+                stats=summarize_case_history(rows),
+            )
+        )
+    ]
     for index, item in enumerate(rows, start=1):
-        record: dict[str, Any] = {"kind": "row", "seq": index}
-        for key in column_keys:
-            record[key] = item.get(key)
-        for key, value in item.items():
-            if key not in record:
-                record[key] = value
-        lines.append(_dump_line(record))
+        lines.append(_dump_line(_row_record(item, index)))
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+async def iter_case_history_jsonl(
+    case: TestCase,
+    rows: AsyncIterator[dict[str, Any]],
+    *,
+    include_sandbox: bool = False,
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+    row_count: int | None = None,
+) -> AsyncIterator[str]:
+    """逐行产出单用例历史执行 JSONL；meta 先行，行数据按游标批次生成。"""
+    exported_at = exported_at or datetime.now()
+    yield (
+        _dump_line(
+            _build_meta(
+                case,
+                include_sandbox=include_sandbox,
+                exported_by=exported_by,
+                exported_at=exported_at,
+                row_count=row_count,
+                stats=None,
+            )
+        )
+        + "\n"
+    )
+    index = 0
+    async for item in rows:
+        index += 1
+        yield _dump_line(_row_record(item, index)) + "\n"

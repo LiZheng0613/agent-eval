@@ -148,22 +148,28 @@ async def stats_overview(
         )
     ).one()
 
-    all_facts = (
+    # Top 失败事实直接在数据库完成「未全通过」过滤 + 通过率排序 + Top5，
+    # 不把时间窗内全部事实分组拉回 Python 再排序。
+    passed_expr = func.sum(case((FactResult.passed.is_(True), 1), else_=0))
+    total_expr = func.count(FactResult.id)
+    top_failed_rows = (
         await db.execute(
             select(
                 FactResult.fact_id.label("fact_id"),
                 FactResult.label.label("label"),
-                func.count(FactResult.id).label("total"),
-                func.sum(case((FactResult.passed.is_(True), 1), else_=0)).label("passed"),
+                total_expr.label("total"),
+                passed_expr.label("passed"),
                 func.max(FactResult.created_at).label("last_run_at"),
             )
             .join(ExecutionRecord, ExecutionRecord.id == FactResult.execution_id)
             .where(*fact_conditions)
             .group_by(FactResult.fact_id, FactResult.label)
+            .having(passed_expr < total_expr)
+            .order_by((passed_expr * 1.0 / total_expr).asc(), total_expr.desc())
+            .limit(5)
         )
     ).all()
-    ranked = _fact_rows(list(all_facts))
-    top_failed = [item for item in ranked if item.passed < item.total][:5]
+    top_failed = _fact_rows(list(top_failed_rows))
 
     execution_total = int(exec_row.total or 0)
     passed = int(exec_row.passed or 0)

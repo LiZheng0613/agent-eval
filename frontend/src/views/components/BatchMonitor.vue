@@ -1036,7 +1036,7 @@ onBeforeUnmount(clearFilterTimer)
                 <p class="mt-0.5 flex max-w-[240px] items-center gap-1 truncate text-[11px] text-slate-500">
                   <span class="truncate">{{ item.case_name || '—' }} · v{{ item.case_version }}</span>
                   <span
-                    v-if="item.manual_issue_type || item.manual_root_cause"
+                    v-if="item.manual_issue_type || item.manual_root_cause || item.marked_at"
                     class="flex-none rounded border border-amber-200 bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
                     :title="item.manual_root_cause || '已人工标记'"
                   >

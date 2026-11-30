@@ -397,6 +397,8 @@ Vite 已配置 `/api` 与 `/health` 反向代理到 `http://127.0.0.1:8000`，�
 ### 6.6 批量任务详情与单笔执行结果
 
 - **批量任务详情**（测试大盘选中任务）：展示该任务的通过分布（通过 / 失败 / 异常 / 轮次超限 / 复读熔断 / 执行中 / 等待中）、进度、TTFT/P95/Token 等指标，以及按用例汇总的最新一次执行结果（含尝试次数），支持分页，覆盖上百条用例。
+- **用例生命周期实时**：用例开始执行即推送 `case_started`，详情列表立即插入一条 RUNNING 记录；完成后再由 `progress` 事件替换为最终结果，不依赖页面刷新。WebSocket 建连/重连后会补一次执行列表对账，避免错过建连窗口内开始的用例。
+- **多轮链状态一致**：连续多轮 / 指定时间多轮计划的根行 `status` 只代表根行当前轮，`/tasks` 额外返回 `chain_status / active_run_id / chain_finished_rounds`；只有所有计划轮次都收口才显示 COMPLETED，轮次之间的派生窗口显示 PENDING，不会出现「第 1 轮完成、总任务已完成但下一轮还在跑」。计划详情页常驻订阅全局任务流，新派生的轮次会自动切换并继续实时推送。
 - **结果导出**：批量任务详情与周期计划的每次派生执行均可导出 Excel，包含「执行概览 + 用例结果」两个工作表；导出范围跟随页面当前模式（用例最新 / 全部尝试），用例结果覆盖执行状态、判分、失败原因、最终答案、裁判明细与完整轮次轨迹。
 - **单笔执行结果**（`/trace?execution=<id>`）：聚焦一次执行，展示对话轮次、裁判明细、规则校验、用例快照与原始报文；可返回所属批量任务详情，或跳转该用例全部历史。批量详情点击用例行、用例调试完成、趋势面板「查看 Trace」均复用此页面。
 - **用例历史**（`/trace?case=<id>`，或用例资产行内「历史」）：列出该用例全部批量 / 调试 / 重跑记录并分页；批量任务的「全部执行记录（含重试）」按任务列出每次尝试。用例级汇总统一取最新一次尝试，避免重试重复计数。
@@ -462,7 +464,7 @@ Vite 已配置 `/api` 与 `/health` 反向代理到 `http://127.0.0.1:8000`，�
 - **失败追问自检**：勾选「失败追问自检调试」后，LLM 裁决失败时在同一会话追问 Agent 自检原因；试运行卡片直接展示自检状态与结论，完整追问 Prompt / 请求响应可在 Trace「追问自检」页签查看。
 - **结果就地对照**：右侧展示执行状态、得分 / 通过线、耗时、TTFT、轮次、执行环境与模板、轮次摘要、事实判定、裁判理由与自检结论；多次试跑按时间堆叠、最新在前。
 - **轨迹往返保留现场**：「查看完整轨迹」在同标签页打开 Trace，浏览器返回键 / 鼠标侧键可直接回到当前工作台；KeepAlive 会保留草稿、试运行结果与展开状态，不会因往返丢失。
-- **离页气泡接力**：试运行期间切到其他页面，底部沿用单条调试的浮动胶囊展示进度；完成或失败后胶囊保留结果，点击「查看调试详情」进入该次执行的详情页（含运行中轮询刷新），继续查看 SQL / 取数 / 裁判过程。
+- **离页气泡接力**：试运行期间切到其他页面，底部沿用单条调试的浮动胶囊展示进度；完成或失败后胶囊保留结果，点击「查看调试详情」进入该次执行的详情页（执行中通过 WebSocket 增量追加轮次、提示模拟用户 / 裁判 / 自检阶段，终态只做一次对账），继续查看 SQL / 取数 / 裁判过程。
 - **草稿记录标记**：试跑记录 `source=SANDBOX`，执行记录与 Trace 显示「草稿试跑」徽标；用例趋势、执行通过率（`/executions/pass-rate`）与事实通过率 / 数据集分布统计（`/stats/overview`、`/stats/facts`）均自动排除这类记录；单条调试（`source=DEBUG`）属正式测试执行，保留统计。
 - **保存后流转**：保存成功后可直接跳转评审 / 冻结进数据集。
 
@@ -569,7 +571,7 @@ Vite 已配置 `/api` 与 `/health` 反向代理到 `http://127.0.0.1:8000`，�
 | 统计 | `GET /stats/overview`、`GET /stats/facts`、`GET /stats/datasets`（均排除 `SANDBOX` 草稿试跑） |
 | 任务 | `GET/POST /tasks`、`GET /tasks/{id}`、`POST /tasks/{id}/start`、`POST /tasks/{id}/abort`、`POST /tasks/{id}/resume`（终止后从未完成处续做）、`POST /tasks/{id}/stop-plan`（停止指定时间/每天/每周/连续多轮计划）、`POST /tasks/{id}/retry-failed`、`POST /tasks/{id}/cases/{case_id}/retry`（批次内单用例重试）、`POST /tasks/{id}/run-now`（立即执行一次定时计划）、`PUT /tasks/{id}/schedule`（编辑定时计划）、`GET /tasks/{id}/runs`（计划执行历史）、`GET /tasks/{id}/metrics`、`GET /tasks/{id}/executions`（`latest_per_case=true` 按用例取最新一次并返回尝试次数）、`GET /tasks/{id}/export`（单批次结果 Excel，`latest_per_case` 控制用例最新或全部尝试） |
 | 执行 | `GET /executions`、`GET /executions/pass-rate`（最近 N 小时通过率，排除 `SANDBOX`）、`GET /executions/{id}`、`GET /executions/{id}/raw` |
-| 实时 | `WS /ws/tasks/{task_id}?token=<jwt>`（建连时与 REST 同口径校验账号状态与 `token_version`，禁用 / 顶号后的旧 Token 无法建立长连接） |
+| 实时 | `WS /ws/tasks/{task_id}?token=<jwt>`（建连时与 REST 同口径校验账号状态与 `token_version`，禁用 / 顶号后的旧 Token 无法建立长连接；任务级事件含 `snapshot / status / case_started / progress` 与 `schedule_source_id / round_index / repeat_rounds`）；`WS /ws/executions/{execution_id}?token=<jwt>`（`snapshot / phase / turn / status` 事件：轮次增量追加、阶段提示、终态一次对账，替代详情页轮询） |
 
 ---
 

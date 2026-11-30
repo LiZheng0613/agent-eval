@@ -33,6 +33,8 @@ class ExecutionRecord(Base):
         Index("ix_execution_task_case", "task_id", "case_id", "id"),
         # 大盘通过率 / 时延 / 趋势等全窗口聚合按时间窗过滤
         Index("ix_execution_started", "started_at"),
+        # 数据清理按完成时间筛选过期执行
+        Index("ix_execution_finished", "finished_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
