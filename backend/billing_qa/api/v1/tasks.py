@@ -18,6 +18,7 @@ from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
 from billing_qa.core.authz import require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
+from billing_qa.core.logging import get_logger
 from billing_qa.core.schedule_time import normalize_local, normalize_weekdays, parse_time_text
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator
@@ -42,6 +43,7 @@ from billing_qa.schemas.task import (
     TaskRetryCandidates,
     TaskRunsPage,
     TaskRunSummary,
+    TaskRuntimeUpdate,
     TaskScheduleUpdate,
 )
 from billing_qa.services.engine.chain_state import ChainRound, ChainState, derive_chain_state
@@ -90,6 +92,8 @@ from billing_qa.services.io.streaming_excel import (
     XLSX_STREAM_THRESHOLD,
     write_task_results_workbook,
 )
+
+logger = get_logger(__name__)
 
 router = APIRouter(
     prefix="/tasks",
@@ -822,6 +826,68 @@ async def update_schedule(
     await db.commit()
     await db.refresh(task)
     await scheduler.publish_status(task.id)
+    return await _task_out(db, task)
+
+
+@router.put(
+    "/{task_id}/runtime-config",
+    response_model=TaskOut,
+    summary="调整任务运行态配置",
+    dependencies=[Depends(require_permission("task:stop"))],
+)
+async def update_runtime_config(
+    task_id: int,
+    payload: TaskRuntimeUpdate,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> TaskOut:
+    """执行中调整并发、QPS、重试与自检配置；调度器下个刷新周期生效。"""
+    task = await _get_task(db, task_id)
+    allowed = {
+        TaskStatus.RUNNING.value,
+        TaskStatus.PENDING.value,
+        TaskStatus.SCHEDULED.value,
+    }
+    if task.status not in allowed:
+        raise ConflictError("只有运行中/等待中的任务可以调整运行态配置")
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if not changes:
+        raise ValidationError("没有需要调整的运行态配置")
+
+    if "concurrency" in changes:
+        task.concurrency = int(changes["concurrency"])
+    if "qps_limit" in changes:
+        task.qps_limit = float(changes["qps_limit"])
+    if "retry_on_error" in changes:
+        value = bool(changes["retry_on_error"])
+        task.retry_on_error = value
+        task.retry_on_env_error = value
+    elif "retry_on_env_error" in changes:
+        value = bool(changes["retry_on_env_error"])
+        task.retry_on_error = value
+        task.retry_on_env_error = value
+    if "max_error_retries" in changes:
+        value = int(changes["max_error_retries"])
+        task.max_error_retries = value
+        task.max_env_retries = value
+    elif "max_env_retries" in changes:
+        value = int(changes["max_env_retries"])
+        task.max_error_retries = value
+        task.max_env_retries = value
+    if "retry_backoff_seconds" in changes:
+        task.retry_backoff_seconds = float(changes["retry_backoff_seconds"])
+    if "enable_self_check" in changes:
+        task.enable_self_check = bool(changes["enable_self_check"])
+
+    await db.commit()
+    await db.refresh(task)
+    await scheduler.publish_status(task.id)
+    logger.info(
+        "运行态配置调整 task=%s operator=%s changes=%s",
+        task_id,
+        operator,
+        changes,
+    )
     return await _task_out(db, task)
 
 

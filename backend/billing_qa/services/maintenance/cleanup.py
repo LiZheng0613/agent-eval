@@ -158,6 +158,17 @@ _TASK_VICTIM_WHERE = """
               OR e.status IN ('RUNNING', 'PENDING')
           )
     )
+    -- 计划根任务还挂着活跃/近期子批次时，不删计划根，避免把调度关系打断。
+    AND NOT EXISTS (
+        SELECT 1
+        FROM batch_task c
+        WHERE c.schedule_source_id = t.id
+          AND (
+              c.status IN ('RUNNING', 'PENDING', 'SCHEDULED')
+              OR c.finished_at IS NULL
+              OR c.finished_at >= :execution_cutoff
+          )
+    )
 """
 
 _TASK_COUNT_SQL = text(
@@ -248,43 +259,51 @@ class CleanupService:
 
     def __init__(self, policy: RetentionPolicy | None = None) -> None:
         self.policy = policy or RetentionPolicy.from_settings()
+        self.policy.validate()
 
     # ------------------------------------------------------------------ #
     # 预览
     # ------------------------------------------------------------------ #
-    async def preview(self) -> CleanupPreview:
+    async def preview(
+        self, categories: list[str] | set[str] | tuple[str, ...] | None = None
+    ) -> CleanupPreview:
+        selected = normalize_categories(categories)
         trace_cutoff = self.policy.cutoff(self.policy.trace_retention_days)
         execution_cutoff = self.policy.cutoff(self.policy.execution_retention_days)
         task_cutoff = self.policy.cutoff(self.policy.task_retention_days)
         reference = now()
+        trace_rows = execution_rows = task_rows = 0
         async with SessionLocal() as db:
-            trace_rows = int(
-                (
-                    await db.execute(
-                        _TRACE_COUNT_SQL, {"trace_cutoff": trace_cutoff}
-                    )
-                ).scalar_one()
-            )
-            execution_rows = int(
-                (
-                    await db.execute(
-                        _EXECUTION_COUNT_SQL,
-                        {"execution_cutoff": execution_cutoff},
-                    )
-                ).scalar_one()
-            )
-            task_rows = int(
-                (
-                    await db.execute(
-                        _TASK_COUNT_SQL,
-                        {
-                            "task_cutoff": task_cutoff,
-                            "execution_cutoff": execution_cutoff,
-                            "reference": reference,
-                        },
-                    )
-                ).scalar_one()
-            )
+            if CATEGORY_TRACE in selected:
+                trace_rows = int(
+                    (
+                        await db.execute(
+                            _TRACE_COUNT_SQL, {"trace_cutoff": trace_cutoff}
+                        )
+                    ).scalar_one()
+                )
+            if CATEGORY_EXECUTION in selected:
+                execution_rows = int(
+                    (
+                        await db.execute(
+                            _EXECUTION_COUNT_SQL,
+                            {"execution_cutoff": execution_cutoff},
+                        )
+                    ).scalar_one()
+                )
+            if CATEGORY_TASK in selected:
+                task_rows = int(
+                    (
+                        await db.execute(
+                            _TASK_COUNT_SQL,
+                            {
+                                "task_cutoff": task_cutoff,
+                                "execution_cutoff": execution_cutoff,
+                                "reference": reference,
+                            },
+                        )
+                    ).scalar_one()
+                )
         return CleanupPreview(
             trace_retention_days=self.policy.trace_retention_days,
             execution_retention_days=self.policy.execution_retention_days,
@@ -327,7 +346,7 @@ class CleanupService:
                 started_at=started_at,
             )
             if effective_dry_run:
-                preview = await self.preview()
+                preview = await self.preview(selected)
                 if CATEGORY_TRACE in selected:
                     stats[CATEGORY_TRACE] = preview.trace_rows
                 if CATEGORY_EXECUTION in selected:

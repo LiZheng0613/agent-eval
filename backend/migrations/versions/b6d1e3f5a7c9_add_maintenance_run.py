@@ -64,21 +64,34 @@ def upgrade() -> None:
         "maintenance_run",
         ["status", "started_at"],
     )
-    op.create_index(
-        "ix_execution_finished",
-        "execution_record",
-        ["finished_at"],
-    )
-    op.create_index(
-        "ix_batch_task_updated",
-        "batch_task",
-        ["updated_at"],
-    )
+    # 已存在的执行/任务表可能很大，生产环境用并发建索引避免阻塞写入。
+    with op.get_context().autocommit_block():
+        op.create_index(
+            "ix_execution_finished",
+            "execution_record",
+            ["finished_at"],
+            postgresql_concurrently=True,
+        )
+        op.create_index(
+            "ix_batch_task_updated",
+            "batch_task",
+            ["updated_at"],
+            postgresql_concurrently=True,
+        )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_batch_task_updated", table_name="batch_task")
-    op.drop_index("ix_execution_finished", table_name="execution_record")
+    with op.get_context().autocommit_block():
+        op.drop_index(
+            "ix_batch_task_updated",
+            table_name="batch_task",
+            postgresql_concurrently=True,
+        )
+        op.drop_index(
+            "ix_execution_finished",
+            table_name="execution_record",
+            postgresql_concurrently=True,
+        )
     op.drop_index("ix_maintenance_run_status", table_name="maintenance_run")
     op.drop_index("ix_maintenance_run_started", table_name="maintenance_run")
     op.drop_table("maintenance_run")

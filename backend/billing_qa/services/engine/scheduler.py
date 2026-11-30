@@ -38,6 +38,10 @@ from billing_qa.services.engine.metrics import (
     compute_task_metrics,
     latest_executions,
 )
+from billing_qa.services.engine.runtime_config import (
+    DynamicSemaphore,
+    TaskRuntimeConfig,
+)
 from billing_qa.services.revision.snapshot import build_snapshot
 
 logger = get_logger(__name__)
@@ -390,6 +394,7 @@ class BatchScheduler:
         run_token: str | None = None,
     ) -> None:
         heartbeat: asyncio.Task[None] | None = None
+        runtime_refresher: asyncio.Task[None] | None = None
         if run_token is not None:
             heartbeat = asyncio.create_task(self._heartbeat(task_id, run_token))
         worker_tasks: list[asyncio.Task[None]] = []
@@ -442,18 +447,10 @@ class BatchScheduler:
                 task.error_message = None
                 await db.commit()
                 environment_id = task.environment_id
-                concurrency = max(1, min(task.concurrency or 3, 20))
-                qps_limit = max(0.1, float(task.qps_limit or 5))
-                retry_on_error = bool(task.retry_on_error)
-                max_error_retries = max(0, min(int(task.max_error_retries or 0), 10))
-                # 兼容旧任务：迁移前只配置了环境类重试
-                retry_on_env_error = bool(task.retry_on_env_error)
-                max_env_retries = max(0, min(int(task.max_env_retries or 0), 10))
-                backoff_base = max(0.0, min(float(task.retry_backoff_seconds or 0), 60.0))
-                enable_self_check = bool(task.enable_self_check)
+                # 初始值从任务行读取；执行期间由 runtime_refresher 周期热更新。
+                runtime = TaskRuntimeConfig.from_task(task)
                 task_name = task.name
 
-            retry_enabled = retry_on_error or retry_on_env_error
             # 续做 / 失败重跑写入不同来源，Trace 与导出可区分本次补跑的性质；
             # 自动重试仍统一记为 RETRY。
             base_source = (
@@ -492,16 +489,19 @@ class BatchScheduler:
                 task_id,
                 task_name,
                 len(case_ids),
-                concurrency,
-                qps_limit,
-                retry_on_error,
-                max_error_retries,
-                retry_on_env_error,
-                max_env_retries,
+                runtime.concurrency,
+                runtime.qps_limit,
+                runtime.retry_on_error,
+                runtime.max_error_retries,
+                runtime.retry_on_env_error,
+                runtime.max_env_retries,
             )
 
-            semaphore = asyncio.Semaphore(concurrency)
-            limiter = QpsLimiter(qps_limit)
+            semaphore = DynamicSemaphore(runtime.concurrency)
+            limiter = QpsLimiter(runtime.qps_limit)
+            runtime_refresher = asyncio.create_task(
+                self._refresh_runtime_config(task_id, runtime, semaphore, limiter)
+            )
 
             async def worker(case_id: int) -> None:
                 async with semaphore:
@@ -532,29 +532,32 @@ class BatchScheduler:
                             source=source,
                             environment_id=environment_id,
                             attempt_no=attempt_base + attempt + 1,
-                            enable_self_check=enable_self_check,
+                            enable_self_check=runtime.enable_self_check,
                             on_started=on_started,
                         )
                         await self._publish_progress(
                             task_id, execution_id, case_id, version
                         )
-                        if not retry_enabled:
+                        if not (runtime.retry_on_error or runtime.retry_on_env_error):
                             return
                         error_kind = await self._load_error_kind(execution_id)
                         if error_kind is None:
                             return
-                        if retry_on_error:
+                        if runtime.retry_on_error:
                             if error_kind not in RETRYABLE_ERROR_KINDS:
                                 return
-                            retry_limit = max_error_retries
-                        elif retry_on_env_error and error_kind == ERROR_KIND_ENV:
-                            retry_limit = max_env_retries
+                            retry_limit = runtime.max_error_retries
+                        elif (
+                            runtime.retry_on_env_error
+                            and error_kind == ERROR_KIND_ENV
+                        ):
+                            retry_limit = runtime.max_env_retries
                         else:
                             return
                         if retry_limit <= 0 or attempt >= retry_limit:
                             return
                         attempt += 1
-                        delay = retry_delay(attempt, backoff_base)
+                        delay = retry_delay(attempt, runtime.retry_backoff_seconds)
                         logger.info(
                             "执行异常，准备第 %d/%d 次自动重试 case=%s kind=%s delay=%.1fs",
                             attempt,
@@ -564,6 +567,19 @@ class BatchScheduler:
                             delay,
                         )
                         if not await self._interruptible_sleep(task_id, delay):
+                            return
+                        # 退避期间配置可能已被调整：关闭重试或降低上限时停止后续尝试。
+                        if not (runtime.retry_on_error or runtime.retry_on_env_error):
+                            return
+                        if error_kind not in RETRYABLE_ERROR_KINDS:
+                            return
+                        if runtime.retry_on_error:
+                            if attempt > runtime.max_error_retries:
+                                return
+                        elif runtime.retry_on_env_error and error_kind == ERROR_KIND_ENV:
+                            if attempt > runtime.max_env_retries:
+                                return
+                        else:
                             return
 
             worker_tasks = [asyncio.create_task(worker(cid)) for cid in case_ids]
@@ -668,6 +684,9 @@ class BatchScheduler:
             await control_store.set_state(task_id, "FAILED")
         finally:
             await cancel_workers()
+            if runtime_refresher is not None:
+                runtime_refresher.cancel()
+                await asyncio.gather(runtime_refresher, return_exceptions=True)
             if heartbeat is not None:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)
@@ -676,6 +695,60 @@ class BatchScheduler:
                     self._task_lock_name(task_id), run_token
                 )
             self._workers.pop(task_id, None)
+
+    async def _refresh_runtime_config(
+        self,
+        task_id: int,
+        runtime: TaskRuntimeConfig,
+        semaphore: DynamicSemaphore,
+        limiter: QpsLimiter,
+    ) -> None:
+        """周期从 batch_task 刷新运行态配置，实现执行中动态调整。"""
+        interval = max(0.5, float(settings.task_runtime_refresh_seconds))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                async with SessionLocal() as db:
+                    row = (
+                        await db.execute(
+                            select(
+                                BatchTask.concurrency,
+                                BatchTask.qps_limit,
+                                BatchTask.retry_on_error,
+                                BatchTask.max_error_retries,
+                                BatchTask.retry_on_env_error,
+                                BatchTask.max_env_retries,
+                                BatchTask.retry_backoff_seconds,
+                                BatchTask.enable_self_check,
+                            ).where(BatchTask.id == task_id)
+                        )
+                    ).one_or_none()
+                if row is None:
+                    return
+                changed = runtime.update_from_values(tuple(row))
+                if not changed:
+                    continue
+                await semaphore.set_limit(runtime.concurrency)
+                limiter.set_qps(runtime.qps_limit)
+                logger.info(
+                    "运行态配置已更新 task=%s concurrency=%d qps=%.1f "
+                    "retry_on_error=%s max_error_retries=%d "
+                    "retry_on_env=%s max_env_retries=%d self_check=%s",
+                    task_id,
+                    runtime.concurrency,
+                    runtime.qps_limit,
+                    runtime.retry_on_error,
+                    runtime.max_error_retries,
+                    runtime.retry_on_env_error,
+                    runtime.max_env_retries,
+                    runtime.enable_self_check,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("刷新运行态配置失败 task=%s", task_id)
+                # DB 短暂不可用时退避，避免每个刷新周期都打完整异常栈。
+                await asyncio.sleep(min(30.0, interval * 5))
 
     async def _heartbeat(self, task_id: int, token: str) -> None:
         """持续续租任务运行锁；续租失败说明锁已易主，记录后停止续租。

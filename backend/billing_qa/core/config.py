@@ -100,6 +100,8 @@ class Settings(BaseSettings):
     # 或 all_time=true 可覆盖（前端提供「全部」选项）。
     stats_default_window_days: int = 30
     schedule_poll_interval_seconds: float = 15.0
+    # 运行中任务刷新并发/QPS/重试配置的间隔（秒）
+    task_runtime_refresh_seconds: float = 5.0
     # 任务运行锁 TTL：多实例下实例崩溃后锁自然过期，允许其他实例接管续做
     task_run_lock_ttl_seconds: float = 60.0
 

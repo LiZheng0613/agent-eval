@@ -394,6 +394,19 @@ export const api = {
         active?: boolean
       },
     ) => http.put<BatchTask>(`/tasks/${id}/schedule`, payload),
+    updateRuntime: (
+      id: number,
+      payload: {
+        concurrency?: number
+        qps_limit?: number
+        retry_on_error?: boolean
+        max_error_retries?: number
+        retry_on_env_error?: boolean
+        max_env_retries?: number
+        retry_backoff_seconds?: number
+        enable_self_check?: boolean
+      },
+    ) => http.put<BatchTask>(`/tasks/${id}/runtime-config`, payload),
     abort: (id: number) => http.post<MessageResponse>(`/tasks/${id}/abort`),
     stopPlan: (id: number) => http.post<BatchTask>(`/tasks/${id}/stop-plan`),
     retryFailed: (id: number) => http.post<MessageResponse>(`/tasks/${id}/retry-failed`),

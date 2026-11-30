@@ -90,6 +90,19 @@ class TaskScheduleUpdate(BaseModel):
     active: bool | None = None
 
 
+class TaskRuntimeUpdate(BaseModel):
+    """运行中任务的动态配置：下一轮/下一次尝试立即生效。"""
+
+    concurrency: int | None = Field(default=None, ge=1, le=20)
+    qps_limit: float | None = Field(default=None, gt=0, le=100)
+    retry_on_error: bool | None = None
+    max_error_retries: int | None = Field(default=None, ge=0, le=10)
+    retry_on_env_error: bool | None = None
+    max_env_retries: int | None = Field(default=None, ge=0, le=10)
+    retry_backoff_seconds: float | None = Field(default=None, ge=0, le=60)
+    enable_self_check: bool | None = None
+
+
 class TaskOut(ORMModel):
     id: int
     code: str

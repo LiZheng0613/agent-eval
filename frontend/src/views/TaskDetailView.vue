@@ -13,6 +13,7 @@ import StatusPill from '../components/StatusPill.vue'
 import BatchMonitor from './components/BatchMonitor.vue'
 import MultiRoundExportModal from './components/MultiRoundExportModal.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
+import TaskRuntimeConfigModal from './components/TaskRuntimeConfigModal.vue'
 import type {
   BatchTask,
   CaseExecutionItem,
@@ -45,6 +46,14 @@ const rootId = computed(() => Number(route.params.id))
 // 周期计划本身，以及当前展示的执行任务（普通任务就是自身，周期计划是选中的一次派生执行）
 const plan = ref<BatchTask | null>(null)
 const task = ref<BatchTask | null>(null)
+const RUNTIME_EDITABLE_STATUSES = new Set(['RUNNING', 'PENDING', 'SCHEDULED'])
+const runtimeConfigTarget = computed<BatchTask | null>(() => {
+  const current = task.value
+  if (current && RUNTIME_EDITABLE_STATUSES.has(current.status)) return current
+  const root = plan.value
+  if (root && RUNTIME_EDITABLE_STATUSES.has(root.status)) return root
+  return null
+})
 const metrics = ref<TaskMetrics | null>(null)
 const executions = ref<CaseExecutionItem[]>([])
 const retryCandidates = ref<TaskRetryCandidates | null>(null)
@@ -63,6 +72,7 @@ type ExecutionSort = '' | 'score_desc' | 'score_asc' | 'latency_desc' | 'latency
 const executionSort = ref<ExecutionSort>('')
 const live = ref(false)
 const showCopy = ref(false)
+const showRuntimeConfig = ref(false)
 const showRoundsExport = ref(false)
 const loading = ref(true)
 const notFound = ref(false)
@@ -645,6 +655,16 @@ function onCopied(created: BatchTask): void {
   void router.push({ name: 'task-detail', params: { id: String(created.id) } })
 }
 
+function openRuntimeConfig(): void {
+  if (!runtimeConfigTarget.value) return
+  showRuntimeConfig.value = true
+}
+
+function onRuntimeUpdated(updated: BatchTask): void {
+  if (task.value?.id === updated.id) task.value = updated
+  if (plan.value?.id === updated.id) plan.value = updated
+}
+
 async function refresh(): Promise<void> {
   if (plan.value) {
     try {
@@ -1006,6 +1026,14 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <button class="btn-ghost" :disabled="!plan && !task" @click="refresh">刷新</button>
+        <button
+          v-if="runtimeConfigTarget && auth.can('task:stop')"
+          class="btn-ghost"
+          title="运行中调整并发、QPS、重试次数与自检开关"
+          @click="openRuntimeConfig"
+        >
+          运行态调整
+        </button>
         <button v-if="auth.can('task:create')" class="btn-ghost" :disabled="!task" @click="openCopy">复制</button>
       </template>
     </PageHeader>
@@ -1338,6 +1366,11 @@ onBeforeUnmount(() => {
   </div>
 
   <TaskCreateModal v-model="showCopy" :copy-from="task" @created="onCopied" />
+  <TaskRuntimeConfigModal
+    v-model="showRuntimeConfig"
+    :task="runtimeConfigTarget"
+    @updated="onRuntimeUpdated"
+  />
   <!-- 多轮报表：计划视图用计划根，子批次视图由后端自动解析到所属计划 -->
   <MultiRoundExportModal v-model="showRoundsExport" :task="plan ?? task" />
 </template>

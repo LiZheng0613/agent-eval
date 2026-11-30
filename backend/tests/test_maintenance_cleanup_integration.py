@@ -120,6 +120,7 @@ async def _make_task(
     schedule_type: str = "IMMEDIATE",
     schedule_active: bool = True,
     next_run_at: datetime | None = None,
+    schedule_source_id: int | None = None,
     created_at: datetime = OLD,
     updated_at: datetime = OLD,
     finished_at: datetime | None = OLD,
@@ -136,6 +137,7 @@ async def _make_task(
             schedule_type=schedule_type,
             schedule_active=schedule_active,
             next_run_at=next_run_at,
+            schedule_source_id=schedule_source_id,
             created_at=created_at,
             updated_at=updated_at,
             started_at=created_at,
@@ -381,6 +383,36 @@ async def test_task_with_recent_execution_protected() -> None:
         async with SessionLocal() as db:
             assert await db.get(BatchTask, task_id) is not None
             assert await db.get(ExecutionRecord, recent_exec) is not None
+    finally:
+        await _purge()
+
+
+async def test_stopped_plan_with_active_child_protected() -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    case_id = await _case_id()
+    try:
+        plan_id = await _make_task(
+            case_id,
+            schedule_type="DAILY",
+            schedule_active=False,
+            next_run_at=None,
+        )
+        child_id = await _make_task(
+            case_id,
+            status="RUNNING",
+            control_state="RUNNING",
+            schedule_type="IMMEDIATE",
+            schedule_active=False,
+            schedule_source_id=plan_id,
+        )
+
+        await CleanupService(BASE_POLICY).run(
+            dry_run=False, categories=[CATEGORY_TASK], operator=OPERATOR
+        )
+        async with SessionLocal() as db:
+            assert await db.get(BatchTask, plan_id) is not None
+            assert await db.get(BatchTask, child_id) is not None
     finally:
         await _purge()
 
