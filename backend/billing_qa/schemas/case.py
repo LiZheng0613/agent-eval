@@ -601,6 +601,10 @@ class CaseExecutionItem(BaseModel):
     finished_at: datetime | None
     # 失败追问自检状态（DONE / SKIPPED / ERROR；未开启自检为 None）
     self_check_status: str | None = None
+    # 人工标记（问题归属 / 根因 / 标记时间），供列表显示「已标记」
+    manual_issue_type: str | None = None
+    manual_root_cause: str | None = None
+    marked_at: datetime | None = None
 
 
 class TrendPoint(BaseModel):

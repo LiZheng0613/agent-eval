@@ -103,6 +103,7 @@ from billing_qa.services.io.execution_excel import (
     error_kind_label,
     format_datetime,
     grading_mode_label,
+    manual_issue_type_label,
     root_cause_label,
     self_check_status_label,
     source_label,
@@ -1154,6 +1155,9 @@ async def case_executions(
                     if self_check and self_check.get("status")
                     else None
                 ),
+                manual_issue_type=row.manual_issue_type,
+                manual_root_cause=row.manual_root_cause,
+                marked_at=row.marked_at,
             )
         )
     return Page[CaseExecutionItem](
@@ -1507,6 +1511,11 @@ async def _collect_case_history_rows(
                 else 1,
                 "error_kind": error_kind_label(record.error_kind),
                 "root_cause": root_cause_label(record.root_cause),
+                "manual_issue_type": manual_issue_type_label(record.manual_issue_type),
+                "manual_root_cause": record.manual_root_cause,
+                "manual_note": record.manual_note,
+                "marked_by": record.marked_by,
+                "marked_at": format_datetime(record.marked_at),
                 "lucky_pass": bool_text(record.lucky_pass),
                 "turns_used": record.turns_used,
                 "max_turns": record.max_turns,

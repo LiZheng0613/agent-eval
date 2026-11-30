@@ -953,6 +953,10 @@ export interface CaseExecutionItem {
   finished_at: string | null
   /** 失败追问自检状态（DONE / SKIPPED / ERROR），未开启自检为 null */
   self_check_status?: string | null
+  /** 人工标记：问题归属 / 根因 / 标记时间 */
+  manual_issue_type?: string | null
+  manual_root_cause?: string | null
+  marked_at?: string | null
 }
 
 export interface TrendPoint {
@@ -1222,8 +1226,20 @@ export interface ExecutionListItem {
   grading_mode?: string | null
   lucky_pass?: boolean | null
   root_cause?: string | null
+  /** 人工标记：问题归属 / 根因 / 说明 / 标记人与时间 */
+  manual_issue_type?: string | null
+  manual_root_cause?: string | null
+  manual_note?: string | null
+  marked_by?: string | null
+  marked_at?: string | null
   started_at: string
   finished_at: string | null
+}
+
+export interface ExecutionAnnotationPayload {
+  manual_issue_type?: string | null
+  manual_root_cause?: string | null
+  manual_note?: string | null
 }
 
 export interface ExecutionPassRate {

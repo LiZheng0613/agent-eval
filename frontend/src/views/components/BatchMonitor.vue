@@ -1033,9 +1033,16 @@ onBeforeUnmount(clearFilterTimer)
                 <p v-else class="max-w-[240px] truncate font-mono text-xs text-slate-800">
                   {{ item.case_code || '—' }}
                 </p>
-                <p class="mt-0.5 max-w-[240px] truncate text-[11px] text-slate-500">
-                  {{ item.case_name || '—' }} · v{{ item.case_version }}
-                  <span v-if="item.attempt_no > 1" class="text-amber-700"> · 第 {{ item.attempt_no }} 次尝试</span>
+                <p class="mt-0.5 flex max-w-[240px] items-center gap-1 truncate text-[11px] text-slate-500">
+                  <span class="truncate">{{ item.case_name || '—' }} · v{{ item.case_version }}</span>
+                  <span
+                    v-if="item.manual_issue_type || item.manual_root_cause"
+                    class="flex-none rounded border border-amber-200 bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
+                    :title="item.manual_root_cause || '已人工标记'"
+                  >
+                    已标记
+                  </span>
+                  <span v-if="item.attempt_no > 1" class="flex-none text-amber-700">· 第 {{ item.attempt_no }} 次尝试</span>
                 </p>
               </td>
               <td class="td"><StatusPill :status="item.status" size="sm" /></td>

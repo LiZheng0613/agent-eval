@@ -16,8 +16,10 @@ from billing_qa.api.v1.serializers import (
     build_execution_detail,
     execution_to_item,
 )
-from billing_qa.core.authz import require_module_access
+from billing_qa.core.authz import require_any, require_module_access
 from billing_qa.core.exceptions import NotFoundError
+from billing_qa.core.permissions import PermissionCode
+from billing_qa.core.security import get_current_operator
 from billing_qa.db.session import get_db
 from billing_qa.models.enums import ExecutionSource
 from billing_qa.models.environment import Environment
@@ -37,7 +39,12 @@ from billing_qa.schemas.dashboard import (
     ExecutionTokenSummary,
     ExecutionWindowSummary,
 )
-from billing_qa.schemas.task import ExecutionDetail, ExecutionListItem, ExecutionPassRate
+from billing_qa.schemas.task import (
+    ExecutionAnnotationUpdate,
+    ExecutionDetail,
+    ExecutionListItem,
+    ExecutionPassRate,
+)
 
 router = APIRouter(
     prefix="/executions",
@@ -46,7 +53,10 @@ router = APIRouter(
         Depends(
             require_module_access(
                 "execution:read",
-                ("execution:retry",),
+                (
+                    "execution:retry",
+                    "execution:annotate",
+                ),
             )
         )
     ],
@@ -713,9 +723,8 @@ async def execution_environment_summary(
     return ExecutionEnvironmentSummary(days=days, since=since, environments=metrics)
 
 
-@router.get("/{execution_id}", response_model=ExecutionDetail, summary="执行全链路详情")
-async def get_execution(
-    execution_id: int, db: AsyncSession = Depends(get_db)
+async def _load_execution_detail(
+    db: AsyncSession, execution_id: int
 ) -> ExecutionDetail:
     record = (
         await db.execute(
@@ -748,6 +757,63 @@ async def get_execution(
         case_code=case_code,
         case_name=case_name,
     )
+
+
+@router.get("/{execution_id}", response_model=ExecutionDetail, summary="执行全链路详情")
+async def get_execution(
+    execution_id: int, db: AsyncSession = Depends(get_db)
+) -> ExecutionDetail:
+    return await _load_execution_detail(db, execution_id)
+
+
+@router.patch(
+    "/{execution_id}/annotation",
+    response_model=ExecutionDetail,
+    summary="标记执行结果（问题归属 / 根因 / 说明）",
+    dependencies=[
+        Depends(
+            require_any(
+                PermissionCode.EXECUTION_ANNOTATE.value,
+                PermissionCode.EXECUTION_RETRY.value,
+            )
+        )
+    ],
+)
+async def annotate_execution(
+    execution_id: int,
+    payload: ExecutionAnnotationUpdate,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> ExecutionDetail:
+    """人工标记一条执行结果；三项全部留空表示清除标记。
+
+    标记与自动判分结果并存：``root_cause`` 仍是判分器输出，人工结论写入
+    ``manual_*`` 字段，避免覆盖机器结论，导出口径也更清晰。
+    """
+    record = await db.get(ExecutionRecord, execution_id)
+    if record is None:
+        raise NotFoundError("执行记录不存在")
+
+    has_annotation = any(
+        (
+            payload.manual_issue_type,
+            payload.manual_root_cause,
+            payload.manual_note,
+        )
+    )
+    record.manual_issue_type = (
+        payload.manual_issue_type.value if payload.manual_issue_type else None
+    )
+    record.manual_root_cause = payload.manual_root_cause
+    record.manual_note = payload.manual_note
+    if has_annotation:
+        record.marked_by = operator
+        record.marked_at = datetime.now()
+    else:
+        record.marked_by = None
+        record.marked_at = None
+    await db.commit()
+    return await _load_execution_detail(db, execution_id)
 
 
 @router.get("/{execution_id}/raw", summary="原始请求/响应报文")

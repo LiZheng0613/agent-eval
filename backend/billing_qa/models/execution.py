@@ -86,6 +86,16 @@ class ExecutionRecord(Base):
     self_check: Mapped[dict | None] = mapped_column(
         JSON, comment="追问自检结果（状态/触发原因/会话/Prompt/结论）"
     )
+    # ---- 人工标记（执行完成后由人工补充根因 / 问题归属，供复盘与导出）----
+    manual_issue_type: Mapped[str | None] = mapped_column(
+        String(16), comment="人工问题归属：CASE/SYSTEM/ENVIRONMENT/DATA/PROMPT/UNKNOWN"
+    )
+    manual_root_cause: Mapped[str | None] = mapped_column(
+        String(300), comment="人工根因（自由文本）"
+    )
+    manual_note: Mapped[str | None] = mapped_column(Text, comment="人工标记说明")
+    marked_by: Mapped[str | None] = mapped_column(String(64), comment="最近标记人")
+    marked_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近标记时间")
 
     turns: Mapped[list[TurnTrace]] = relationship(
         back_populates="execution",

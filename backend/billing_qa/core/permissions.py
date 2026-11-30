@@ -33,6 +33,7 @@ class PermissionCode(StrEnum):
     EXECUTION_READ = "execution:read"
     EXECUTION_RETRY = "execution:retry"
     EXECUTION_EXPORT = "execution:export"
+    EXECUTION_ANNOTATE = "execution:annotate"
 
     PROMPT_READ = "prompt:read"
     PROMPT_WRITE = "prompt:write"
@@ -113,6 +114,14 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.EXECUTION_READ, "查看执行结果", "execution", "read", "查看执行追踪与 Trace", 300),
     _p(PermissionCode.EXECUTION_RETRY, "重试执行", "execution", "retry", "重试失败用例", 301),
     _p(PermissionCode.EXECUTION_EXPORT, "导出执行结果", "execution", "export", "导出执行明细", 302),
+    _p(
+        PermissionCode.EXECUTION_ANNOTATE,
+        "标记执行结果",
+        "execution",
+        "annotate",
+        "人工标记失败根因与问题归属",
+        303,
+    ),
     _p(PermissionCode.PROMPT_READ, "查看 Prompt", "prompt", "read", "查看模板与版本", 400),
     _p(PermissionCode.PROMPT_WRITE, "编辑 Prompt", "prompt", "write", "新建版本与修改模板", 401),
     _p(PermissionCode.PROMPT_ROLLBACK, "回滚 Prompt", "prompt", "rollback", "回滚模板版本", 402),
@@ -189,6 +198,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.EXECUTION_READ.value,
                 PermissionCode.EXECUTION_RETRY.value,
                 PermissionCode.EXECUTION_EXPORT.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
                 PermissionCode.PROMPT_READ.value,
                 PermissionCode.ENVIRONMENT_READ.value,
                 PermissionCode.MODEL_READ.value,
@@ -227,6 +237,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.EXECUTION_READ.value,
                 PermissionCode.EXECUTION_RETRY.value,
                 PermissionCode.EXECUTION_EXPORT.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
                 PermissionCode.PROMPT_READ.value,
                 PermissionCode.ENVIRONMENT_READ.value,
                 PermissionCode.MODEL_READ.value,
@@ -260,6 +271,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.EXECUTION_READ.value,
                 PermissionCode.EXECUTION_RETRY.value,
                 PermissionCode.EXECUTION_EXPORT.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
                 PermissionCode.PROMPT_READ.value,
                 PermissionCode.ENVIRONMENT_READ.value,
                 PermissionCode.MODEL_READ.value,

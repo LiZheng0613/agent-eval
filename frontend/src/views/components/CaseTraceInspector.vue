@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { api } from '../../api'
+import BaseModal from '../../components/BaseModal.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import JsonViewer from '../../components/JsonViewer.vue'
 import StatusPill from '../../components/StatusPill.vue'
-import type { ExecutionDetail } from '../../types'
+import type { ExecutionAnnotationPayload, ExecutionDetail } from '../../types'
 import {
   formatDateTime,
   formatMs,
@@ -13,6 +15,9 @@ import {
   sourceLabel,
 } from '../../utils/format'
 import { copyText } from '../../utils/clipboard'
+import { errorMessage } from '../../utils/errors'
+import { useConfirm } from '../../composables/useConfirm'
+import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
 import {
   buildTraceModel,
@@ -39,7 +44,11 @@ const props = defineProps<{
   initialTab?: string | null
 }>()
 
+const emit = defineEmits<{ (e: 'updated', detail: ExecutionDetail): void }>()
+
 const toast = useToastStore()
+const auth = useAuthStore()
+const confirm = useConfirm()
 const router = useRouter()
 
 /** 从执行详情直接跳转到该用例详情，复用用例资产的完整上下文。 */
@@ -93,6 +102,98 @@ function exportSnapshot(): void {
     toast.success('快照已导出（JSON）')
   } catch {
     toast.error('导出失败')
+  }
+}
+
+// ---- 人工标记：执行完成后补充问题归属 / 根因 / 说明 ----
+const ISSUE_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'CASE', label: '用例问题' },
+  { value: 'SYSTEM', label: '系统问题' },
+  { value: 'ENVIRONMENT', label: '环境问题' },
+  { value: 'DATA', label: '数据问题' },
+  { value: 'PROMPT', label: '提示词/模型问题' },
+  { value: 'UNKNOWN', label: '待定' },
+]
+
+const canAnnotate = computed(() =>
+  auth.canAny(['execution:annotate', 'execution:retry']),
+)
+const hasAnnotation = computed(
+  () =>
+    Boolean(props.detail?.manual_issue_type) ||
+    Boolean(props.detail?.manual_root_cause) ||
+    Boolean(props.detail?.manual_note),
+)
+const annotationIssueLabel = computed(() => {
+  const value = props.detail?.manual_issue_type
+  if (!value) return ''
+  return ISSUE_TYPE_OPTIONS.find((item) => item.value === value)?.label ?? value
+})
+
+const annotationOpen = ref(false)
+const annotationSaving = ref(false)
+const annotationIssueType = ref('')
+const annotationRootCause = ref('')
+const annotationNote = ref('')
+
+function openAnnotation(): void {
+  const data = props.detail
+  annotationIssueType.value = data?.manual_issue_type ?? ''
+  annotationRootCause.value = data?.manual_root_cause ?? ''
+  annotationNote.value = data?.manual_note ?? ''
+  annotationOpen.value = true
+}
+
+async function saveAnnotation(): Promise<void> {
+  const data = props.detail
+  if (!data || annotationSaving.value) return
+  const payload: ExecutionAnnotationPayload = {
+    manual_issue_type: annotationIssueType.value || null,
+    manual_root_cause: annotationRootCause.value.trim() || null,
+    manual_note: annotationNote.value.trim() || null,
+  }
+  if (!payload.manual_issue_type && !payload.manual_root_cause && !payload.manual_note) {
+    toast.error('请至少填写问题归属、根因或标记说明中的一项')
+    return
+  }
+  annotationSaving.value = true
+  try {
+    const updated = await api.executions.annotate(data.id, payload)
+    emit('updated', updated)
+    annotationOpen.value = false
+    toast.success('执行标记已保存')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    annotationSaving.value = false
+  }
+}
+
+async function clearAnnotation(): Promise<void> {
+  const data = props.detail
+  if (!data || annotationSaving.value) return
+  const ok = await confirm({
+    title: '清除执行标记',
+    message: `确定清除执行 #${data.id} 的人工标记吗？`,
+    detail: '清除后问题归属、人工根因、标记说明与标记人/时间都会删除；判分结果不受影响。',
+    confirmText: '清除标记',
+    tone: 'warning',
+  })
+  if (!ok) return
+  annotationSaving.value = true
+  try {
+    const updated = await api.executions.annotate(data.id, {
+      manual_issue_type: null,
+      manual_root_cause: null,
+      manual_note: null,
+    })
+    emit('updated', updated)
+    annotationOpen.value = false
+    toast.success('执行标记已清除')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    annotationSaving.value = false
   }
 }
 
@@ -383,7 +484,7 @@ const passHeadline = computed(() => {
   if (noneJudged.value) return '未判定'
   // 单轮时轮次结论就是这一轮的结论：达线但硬门槛未全过应显示「部分命中」，
   // 不能因为整通执行未通过就抹掉轮次的部分命中（900003 / 900006）。
-  if (model.value.turns.length === 1) {
+  if (model.value.singleCase) {
     return model.value.turns[0].verdict === 'warn' ? '部分命中' : '未通过'
   }
   // 多轮：没有任何一轮通过时不能说「部分通过」（900001 是 0 通过 / 1 未通过 / 2 未判定）
@@ -822,6 +923,20 @@ async function copyTraceUid(): Promise<void> {
               <span v-if="rootCauseText" class="tag border-rose-200 text-rose-700">
                 根因：{{ rootCauseText }}
               </span>
+              <span
+                v-if="annotationIssueLabel"
+                class="tag border-amber-200 bg-amber-50 text-amber-700"
+                title="人工标记的问题归属"
+              >
+                人工归属：{{ annotationIssueLabel }}
+              </span>
+              <span
+                v-if="detail.manual_root_cause"
+                class="tag border-amber-300 text-amber-700"
+                :title="detail.manual_root_cause"
+              >
+                人工根因：{{ detail.manual_root_cause }}
+              </span>
               <span v-if="detail.grader_version" class="tag">{{ detail.grader_version }}</span>
             </div>
             <p class="mt-1 truncate text-xs text-slate-500">{{ detail.case_name || '—' }}</p>
@@ -836,6 +951,17 @@ async function copyTraceUid(): Promise<void> {
             </button>
           </div>
           <div class="ml-auto flex flex-none flex-wrap items-center gap-2">
+            <button
+              v-if="canAnnotate"
+              type="button"
+              class="btn btn-xs"
+              :class="hasAnnotation ? 'border-amber-300 bg-amber-50 text-amber-700' : ''"
+              :title="hasAnnotation ? '编辑本次执行的人工标记' : '为本次执行补充问题归属、根因与说明'"
+              @click="openAnnotation"
+            >
+              <TraceIcon name="tag" :size="11" />
+              {{ hasAnnotation ? '编辑标记' : '标记' }}
+            </button>
             <button type="button" class="btn btn-xs" title="按当前执行详情导出 JSON 报告" @click="exportReport">
               <TraceIcon name="download" :size="11" />
               导出报告
@@ -884,7 +1010,7 @@ async function copyTraceUid(): Promise<void> {
               </p>
               <p v-else-if="noneJudged" class="truncate text-[10px] text-slate-500">
                 {{
-                  model.turns.length === 1
+                  model.singleCase
                     ? '本轮未判定 · 无轮次级分数与门槛'
                     : `${model.turns.length} 轮均未判定 · 无轮次级分数与门槛`
                 }}
@@ -973,6 +1099,52 @@ async function copyTraceUid(): Promise<void> {
               </p>
             </div>
           </div>
+        </div>
+
+        <div
+          v-if="hasAnnotation"
+          class="mt-3 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2"
+        >
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span class="inline-flex items-center gap-1 font-medium text-amber-800">
+              <TraceIcon name="tag" :size="12" />
+              人工标记
+            </span>
+            <span v-if="annotationIssueLabel" class="text-amber-800">
+              问题归属：<span class="font-medium">{{ annotationIssueLabel }}</span>
+            </span>
+            <span v-if="detail.manual_root_cause" class="min-w-0 text-amber-800">
+              根因：<span class="font-medium">{{ detail.manual_root_cause }}</span>
+            </span>
+            <span class="flex-1" />
+            <span v-if="detail.marked_by" class="text-[10px] text-amber-700">
+              {{ detail.marked_by }}
+              <template v-if="detail.marked_at"> · {{ formatDateTime(detail.marked_at) }}</template>
+            </span>
+            <button
+              v-if="canAnnotate"
+              type="button"
+              class="text-[11px] font-medium text-amber-700 underline decoration-dotted underline-offset-2 transition hover:text-amber-900"
+              @click="openAnnotation"
+            >
+              编辑
+            </button>
+            <button
+              v-if="canAnnotate"
+              type="button"
+              class="text-[11px] font-medium text-rose-600 underline decoration-dotted underline-offset-2 transition hover:text-rose-700"
+              :disabled="annotationSaving"
+              @click="clearAnnotation"
+            >
+              清除
+            </button>
+          </div>
+          <p
+            v-if="detail.manual_note"
+            class="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-amber-800"
+          >
+            {{ detail.manual_note }}
+          </p>
         </div>
 
         <p
@@ -1566,6 +1738,63 @@ async function copyTraceUid(): Promise<void> {
         @page="activeTab = 'selfcheck'"
         @focus-tag="focusTag"
       />
+
+      <BaseModal
+        v-model="annotationOpen"
+        title="标记执行结果"
+        :subtitle="detail ? `执行 #${detail.id} · ${detail.case_code || detail.case_name || ''}` : ''"
+        width="sm"
+      >
+        <div v-if="detail" class="space-y-4">
+          <div class="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-800">
+            人工标记用于复盘与结果导出，<span class="font-medium">不会覆盖</span>判分器自动产出的失败根因与判定结果。
+          </div>
+          <label class="block space-y-1">
+            <span class="text-[11px] text-slate-500">问题归属</span>
+            <select v-model="annotationIssueType" class="input">
+              <option value="">未选择</option>
+              <option v-for="option in ISSUE_TYPE_OPTIONS" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </label>
+          <label class="block space-y-1">
+            <span class="text-[11px] text-slate-500">人工根因</span>
+            <input
+              v-model="annotationRootCause"
+              class="input"
+              maxlength="300"
+              placeholder="如：取数工具缺表 / 口径理解错误 / 用例期望已过期"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-[11px] text-slate-500">标记说明</span>
+            <textarea
+              v-model="annotationNote"
+              class="input"
+              rows="4"
+              maxlength="4000"
+              placeholder="记录分析过程、影响范围、修复建议或缺陷单链接等"
+            />
+          </label>
+        </div>
+        <template #footer>
+          <button
+            v-if="hasAnnotation"
+            class="btn-ghost mr-auto text-rose-600"
+            :disabled="annotationSaving"
+            @click="clearAnnotation"
+          >
+            清除标记
+          </button>
+          <button class="btn-ghost" :disabled="annotationSaving" @click="annotationOpen = false">
+            取消
+          </button>
+          <button class="btn-primary" :disabled="annotationSaving" @click="saveAnnotation">
+            {{ annotationSaving ? '保存中…' : '保存标记' }}
+          </button>
+        </template>
+      </BaseModal>
     </template>
   </section>
 </template>

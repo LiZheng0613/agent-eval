@@ -120,6 +120,15 @@ ROOT_CAUSE_LABELS: dict[str, str] = {
     "UNKNOWN": "未知",
 }
 
+MANUAL_ISSUE_TYPE_LABELS: dict[str, str] = {
+    "CASE": "用例问题",
+    "SYSTEM": "系统问题",
+    "ENVIRONMENT": "环境问题",
+    "DATA": "数据问题",
+    "PROMPT": "提示词/模型问题",
+    "UNKNOWN": "待定",
+}
+
 # 问题清单 / 轮次排序：数字越小越靠前。
 ISSUE_SEVERITY: dict[str, int] = {
     "ERROR": 0,
@@ -203,6 +212,11 @@ TASK_RESULT_COLUMNS: list[tuple[str, str, int]] = [
     ("attempt_count", "用例总尝试次数", 14),
     ("error_kind", "错误分类", 10),
     ("root_cause", "失败根因", 12),
+    ("manual_issue_type", "人工问题归属", 12),
+    ("manual_root_cause", "人工根因", 18),
+    ("manual_note", "人工标记说明", 34),
+    ("marked_by", "标记人", 12),
+    ("marked_at", "标记时间", 20),
     ("lucky_pass", "幸运通过", 10),
     ("turns_used", "已用轮次", 9),
     ("max_turns", "最大轮次", 9),
@@ -270,6 +284,11 @@ RESULT_KEY_COLUMNS: list[tuple[str, str, int]] = [
     ("max_turns", "最大轮次", 9),
     ("error_kind", "错误分类", 10),
     ("root_cause", "失败根因", 12),
+    ("manual_issue_type", "人工问题归属", 11),
+    ("manual_root_cause", "人工根因", 16),
+    ("manual_note", "人工标记说明", 28),
+    ("marked_by", "标记人", 10),
+    ("marked_at", "标记时间", 17),
     ("error_tags", "裁判标签", 18),
     ("judge_notes", "裁判备注", 36),
     ("query", "固定输入", 28),
@@ -302,6 +321,11 @@ ISSUE_COLUMNS: list[tuple[str, str, int]] = [
     ("fail_turn", "失败发生轮次", 11),
     ("error_kind", "错误分类", 10),
     ("root_cause", "失败根因", 12),
+    ("manual_issue_type", "人工问题归属", 12),
+    ("manual_root_cause", "人工根因", 18),
+    ("manual_note", "人工标记说明", 30),
+    ("marked_by", "标记人", 10),
+    ("marked_at", "标记时间", 17),
     ("judge_conclusion", "裁判结论", 40),
     ("error_tags", "错误标签", 16),
     ("expected_answer", "期望答案", 36),
@@ -391,6 +415,12 @@ def root_cause_label(value: str | None) -> str | None:
     if not value:
         return None
     return ROOT_CAUSE_LABELS.get(value, value)
+
+
+def manual_issue_type_label(value: str | None) -> str | None:
+    if not value:
+        return None
+    return MANUAL_ISSUE_TYPE_LABELS.get(value, value)
 
 
 def self_check_status_label(value: str | None) -> str | None:
@@ -938,6 +968,17 @@ def _overview_sections(
             "质量辅助",
             [
                 ("幸运通过数", sum(1 for r in rows if r.get("lucky_pass") == "是")),
+                (
+                    "人工标记数",
+                    sum(
+                        1
+                        for r in rows
+                        if r.get("manual_issue_type")
+                        or r.get("manual_root_cause")
+                        or r.get("manual_note")
+                    ),
+                ),
+                ("人工问题归属分布", distribution_text(rows, "manual_issue_type", MANUAL_ISSUE_TYPE_LABELS)),
                 ("失败根因分布", distribution_text(rows, "root_cause", ROOT_CAUSE_LABELS)),
                 ("错误分类分布", distribution_text(rows, "error_kind", ERROR_KIND_LABELS)),
                 (
@@ -1049,6 +1090,11 @@ def build_issue_rows(
                 fail_turn,
                 row.get("error_kind"),
                 row.get("root_cause"),
+                row.get("manual_issue_type"),
+                row.get("manual_root_cause"),
+                row.get("manual_note"),
+                row.get("marked_by"),
+                row.get("marked_at"),
                 row.get("judge_conclusion"),
                 row.get("error_tags"),
                 row.get("expected_answer"),

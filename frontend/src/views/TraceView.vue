@@ -167,6 +167,12 @@ async function refreshDetail(): Promise<void> {
   if (await loadDetail(executionId.value)) toast.success('刷新成功')
 }
 
+/** 人工标记保存后后端会返回整份执行详情，直接替换当前快照即可。 */
+function onDetailUpdated(next: ExecutionDetail): void {
+  if (detail.value?.id && detail.value.id !== next.id) return
+  detail.value = next
+}
+
 watch(
   executionId,
   (id) => {
@@ -310,6 +316,7 @@ onBeforeUnmount(() => {
         :detail="detail"
         :loading="loadingDetail"
         :initial-tab="initialTab"
+        @updated="onDetailUpdated"
       />
     </template>
 

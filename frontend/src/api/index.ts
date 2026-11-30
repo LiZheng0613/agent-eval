@@ -29,6 +29,7 @@ import type {
   EnvPreviewResult,
   EnvVariable,
   EnvVariableInput,
+  ExecutionAnnotationPayload,
   ExecutionDetail,
   ExecutionListItem,
   ExecutionPassRate,
@@ -469,6 +470,8 @@ export const api = {
     environmentSummary: (query?: { days?: number }) =>
       http.get<ExecutionEnvironmentSummary>('/executions/environment-summary', query),
     get: (id: number) => http.get<ExecutionDetail>(`/executions/${id}`),
+    annotate: (id: number, payload: ExecutionAnnotationPayload) =>
+      http.patch<ExecutionDetail>(`/executions/${id}/annotation`, payload),
     raw: (id: number) => http.get<RawExecution>(`/executions/${id}/raw`),
   },
 

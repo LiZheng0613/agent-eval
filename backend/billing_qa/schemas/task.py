@@ -5,14 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from billing_qa.core.schedule_time import (
     normalize_local,
     normalize_weekdays,
     parse_time_text,
 )
-from billing_qa.models.enums import TaskScheduleType
+from billing_qa.models.enums import ExecutionIssueType, TaskScheduleType
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.common import ORMModel
 
@@ -296,6 +296,32 @@ class JudgeResultOut(ORMModel):
     created_at: datetime
 
 
+class ExecutionAnnotationUpdate(BaseModel):
+    """人工标记执行结果：问题归属 + 根因 + 说明。
+
+    三项全部留空表示清除标记（``marked_by`` / ``marked_at`` 一并清空）。
+    """
+
+    manual_issue_type: ExecutionIssueType | None = None
+    manual_root_cause: str | None = Field(default=None, max_length=300)
+    manual_note: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("manual_issue_type", mode="before")
+    @classmethod
+    def _normalize_issue_type(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("manual_root_cause", "manual_note", mode="before")
+    @classmethod
+    def _trim_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            text = value.strip()
+            return text or None
+        return value
+
+
 class ExecutionListItem(BaseModel):
     id: int
     task_id: int | None
@@ -320,6 +346,12 @@ class ExecutionListItem(BaseModel):
     grading_mode: str | None = None
     lucky_pass: bool | None = None
     root_cause: str | None = None
+    # 人工标记：问题归属 / 根因 / 说明 / 标记人和时间
+    manual_issue_type: str | None = None
+    manual_root_cause: str | None = None
+    manual_note: str | None = None
+    marked_by: str | None = None
+    marked_at: datetime | None = None
     started_at: datetime
     finished_at: datetime | None
 

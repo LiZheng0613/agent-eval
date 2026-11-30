@@ -159,6 +159,11 @@ def execution_to_item(
         grading_mode=record.grading_mode,
         lucky_pass=record.lucky_pass,
         root_cause=record.root_cause,
+        manual_issue_type=record.manual_issue_type,
+        manual_root_cause=record.manual_root_cause,
+        manual_note=record.manual_note,
+        marked_by=record.marked_by,
+        marked_at=record.marked_at,
         started_at=record.started_at,
         finished_at=record.finished_at,
     )
@@ -187,6 +192,11 @@ EXECUTION_ITEM_COLUMNS: tuple[ColumnElement[Any], ...] = (
     ExecutionRecord.grading_mode,
     ExecutionRecord.lucky_pass,
     ExecutionRecord.root_cause,
+    ExecutionRecord.manual_issue_type,
+    ExecutionRecord.manual_root_cause,
+    ExecutionRecord.manual_note,
+    ExecutionRecord.marked_by,
+    ExecutionRecord.marked_at,
     ExecutionRecord.started_at,
     ExecutionRecord.finished_at,
 )

@@ -533,6 +533,79 @@ async def test_task_execution_latency_sort(client: httpx.AsyncClient) -> None:
             await db.commit()
 
 
+async def test_execution_annotation_roundtrip(client: httpx.AsyncClient) -> None:
+    """执行详情人工标记可保存、在任务执行列表可见，并可整体清除。"""
+    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest 人工标记 {uuid.uuid4().hex[:6]}",
+            "case_ids": [target["id"]],
+            "concurrency": 1,
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    execution_id: int
+    async with SessionLocal() as db:
+        record = ExecutionRecord(
+            trace_uid=str(uuid.uuid4()),
+            task_id=task_id,
+            case_id=target["id"],
+            case_version=target["current_version"],
+            case_snapshot={},
+            status="FAIL",
+            pass_flag=False,
+            turns_used=1,
+            started_at=datetime.now(),
+        )
+        db.add(record)
+        await db.commit()
+        execution_id = record.id
+    try:
+        response = await client.patch(
+            f"/executions/{execution_id}/annotation",
+            json={
+                "manual_issue_type": "SYSTEM",
+                "manual_root_cause": "取数工具缺表",
+                "manual_note": "已提单 DEF-001",
+            },
+        )
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        assert detail["manual_issue_type"] == "SYSTEM"
+        assert detail["manual_root_cause"] == "取数工具缺表"
+        assert detail["manual_note"] == "已提单 DEF-001"
+        assert detail["marked_by"] == "admin"
+        assert detail["marked_at"]
+
+        listed = (await client.get(f"/tasks/{task_id}/executions")).json()
+        item = next(row for row in listed["items"] if row["id"] == execution_id)
+        assert item["manual_issue_type"] == "SYSTEM"
+        assert item["manual_root_cause"] == "取数工具缺表"
+
+        cleared = await client.patch(
+            f"/executions/{execution_id}/annotation",
+            json={
+                "manual_issue_type": None,
+                "manual_root_cause": None,
+                "manual_note": None,
+            },
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["manual_issue_type"] is None
+        assert cleared.json()["marked_by"] is None
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(
+                delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id)
+            )
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+
 async def test_execution_pass_rate_window(client: httpx.AsyncClient) -> None:
     """大盘最近执行通过率以时间窗内（默认 24 小时）的已判定执行为基准。"""
     payload = (await client.get("/executions/pass-rate")).json()

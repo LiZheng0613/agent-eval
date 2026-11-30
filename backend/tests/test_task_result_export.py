@@ -276,6 +276,49 @@ def test_self_check_fields_exported() -> None:
     assert overview_map["追问自检失败数"] == 0
 
 
+def test_annotation_fields_exported() -> None:
+    row = _row(
+        status="失败",
+        status_code="FAIL",
+        pass_flag="否",
+        manual_issue_type="系统问题",
+        manual_root_cause="取数工具缺表",
+        manual_note="已确认底层视图未同步，提单 DEF-001",
+        marked_by="tester",
+        marked_at="2026-01-02 12:00:00",
+    )
+    content = build_task_results_xlsx(
+        _task(), _metrics(), [row], include_raw=True
+    )
+    workbook = load_workbook(BytesIO(content))
+
+    results = workbook["用例结果"]
+    headers = [cell.value for cell in results[1]]
+    assert "人工问题归属" in headers
+    assert "人工根因" in headers
+    assert "人工标记说明" in headers
+    assert results.cell(row=2, column=headers.index("人工问题归属") + 1).value == "系统问题"
+    assert results.cell(row=2, column=headers.index("人工根因") + 1).value == "取数工具缺表"
+    assert results.cell(row=2, column=headers.index("标记人") + 1).value == "tester"
+
+    issues = workbook["问题清单"]
+    issue_headers = [cell.value for cell in issues[1]]
+    assert issue_headers.index("人工根因") == issue_headers.index("失败根因") + 2
+    assert issues.cell(row=2, column=issue_headers.index("人工根因") + 1).value == "取数工具缺表"
+
+    raw = workbook["原始明细"]
+    raw_headers = [cell.value for cell in raw[1]]
+    assert raw.cell(row=2, column=raw_headers.index("人工标记说明") + 1).value == row["manual_note"]
+
+    content_jsonl = build_task_results_jsonl(_task(), _metrics(), [row])
+    record = _parse_jsonl(content_jsonl)[1]
+    assert record["manual_issue_type"] == "系统问题"
+    assert record["manual_root_cause"] == "取数工具缺表"
+    assert record["manual_note"] == row["manual_note"]
+    assert record["marked_by"] == "tester"
+    assert record["marked_at"] == "2026-01-02 12:00:00"
+
+
 def test_build_task_results_workbook_without_rows() -> None:
     content = build_task_results_xlsx(
         _task(),

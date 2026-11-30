@@ -223,3 +223,14 @@ class RootCause(StrEnum):
     HALLUCINATION = "HALLUCINATION"
     BEHAVIOR = "BEHAVIOR"
     UNKNOWN = "UNKNOWN"
+
+
+class ExecutionIssueType(StrEnum):
+    """人工标记的执行结果问题归属。"""
+
+    CASE = "CASE"
+    SYSTEM = "SYSTEM"
+    ENVIRONMENT = "ENVIRONMENT"
+    DATA = "DATA"
+    PROMPT = "PROMPT"
+    UNKNOWN = "UNKNOWN"
