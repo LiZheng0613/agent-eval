@@ -30,6 +30,7 @@ import type {
   TurnItem,
 } from '../../types'
 import { caseTypeLabel } from '../../utils/format'
+import { useBackdropDismiss } from '../../composables/useBackdropDismiss'
 import { useConfirm } from '../../composables/useConfirm'
 import { useToastStore } from '../../stores/toast'
 import SelectButton from '../../components/SelectButton.vue'
@@ -1370,6 +1371,11 @@ watch(
 function close(): void {
   emit('update:modelValue', false)
 }
+
+const { onBackdropPointerDown, onBackdropClick } = useBackdropDismiss(
+  close,
+  () => !props.embedded,
+)
 
 function addAmount(): void {
   form.amounts.push({
@@ -3805,7 +3811,8 @@ function openDraftResult(): void {
             ? 'flex h-full min-h-0 w-full'
             : 'fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm'
         "
-        @click.self="!embedded && close()"
+        @pointerdown="onBackdropPointerDown"
+        @click="onBackdropClick"
       >
         <aside
           :class="

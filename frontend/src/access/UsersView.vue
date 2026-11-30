@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
+import { useBackdropDismiss } from '../composables/useBackdropDismiss'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import AccessTabs from './AccessTabs.vue'
@@ -197,6 +198,8 @@ function closeDrawer(): void {
   createMode.value = false
   tempPassword.value = null
 }
+
+const { onBackdropPointerDown, onBackdropClick } = useBackdropDismiss(closeDrawer)
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && drawerOpen.value) closeDrawer()
@@ -521,7 +524,11 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <Transition name="drawer">
       <div v-if="drawerOpen" class="fixed inset-0 z-50 pointer-events-none">
-        <div class="absolute inset-0 bg-slate-900/10 pointer-events-auto" @click="closeDrawer" />
+        <div
+          class="absolute inset-0 bg-slate-900/10 pointer-events-auto"
+          @pointerdown="onBackdropPointerDown"
+          @click="onBackdropClick"
+        />
         <aside class="pointer-events-auto absolute right-4 top-20 bottom-4 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-line bg-white shadow-2xl max-md:right-2 max-md:top-16">
           <div class="flex items-center justify-between border-b border-line-soft px-4 py-3">
             <div>

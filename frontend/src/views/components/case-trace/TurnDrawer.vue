@@ -20,6 +20,7 @@ import {
 } from './model'
 import { inputSourceText, pretty, statusText as statusLabelOf } from './format'
 import { copyText } from '../../../utils/clipboard'
+import { useBackdropDismiss } from '../../../composables/useBackdropDismiss'
 import { useToastStore } from '../../../stores/toast'
 import ChainList from './ChainList.vue'
 import CopyBox from './CopyBox.vue'
@@ -59,6 +60,10 @@ const hot = ref(false)
 let slideFrame = 0
 let hotTimer = 0
 let disposed = false
+
+const { onBackdropPointerDown, onBackdropClick } = useBackdropDismiss(() =>
+  emit('close'),
+)
 
 function cancelSlide(): void {
   if (slideFrame) {
@@ -551,7 +556,12 @@ const selfTriggerValue = computed(() => {
 
 <template>
   <Teleport to="body">
-    <div class="dimmer" :class="{ on: dimmed }" @click="emit('close')" />
+    <div
+      class="dimmer"
+      :class="{ on: dimmed }"
+      @pointerdown="onBackdropPointerDown"
+      @click="onBackdropClick"
+    />
     <aside
       class="drawer"
       :class="{ on: slid, hot }"

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import { useBackdropDismiss } from '../composables/useBackdropDismiss'
 import { isConfirmOpen } from '../composables/useConfirm'
 import { hasOpenEscLayer } from '../composables/useEscLayer'
 
@@ -38,6 +39,11 @@ function close(): void {
   emit('update:modelValue', false)
 }
 
+const { onBackdropPointerDown, onBackdropClick } = useBackdropDismiss(
+  close,
+  () => props.closeOnBackdrop,
+)
+
 function onKeydown(event: KeyboardEvent): void {
   // 确认弹窗叠在上层时，Esc 由 ConfirmDialog 处理，避免同时关闭两层弹窗
   if (isConfirmOpen()) return
@@ -72,7 +78,8 @@ onBeforeUnmount(() => {
       v-if="modelValue"
       ref="overlayRef"
       class="modal-overlay fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-900/40 p-3 backdrop-blur-sm sm:p-6"
-      @click.self="closeOnBackdrop && close()"
+      @pointerdown="onBackdropPointerDown"
+      @click="onBackdropClick"
     >
       <div class="card my-4 w-full animate-fade-up sm:my-8" :class="widthClass">
         <header class="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4">
