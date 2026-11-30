@@ -656,7 +656,7 @@ onBeforeUnmount(() => {
     <div v-else class="card">
       <EmptyState
         title="请选择一条执行记录"
-        description="执行记录入口已合并到批量任务详情与用例详情；在任务详情的用例结果或用例详情的历史记录中点击即可查看单笔执行。"
+        description="执行记录入口在批量任务详情与用例详情；在任务详情的用例结果或用例详情的执行记录中点击即可查看单笔结果。"
       >
         <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
           <button class="btn-primary btn-xs" @click="router.push({ name: 'tasks' })">前往批量任务</button>

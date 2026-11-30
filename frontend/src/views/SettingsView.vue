@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -42,9 +43,20 @@ import SelectButton from '../components/SelectButton.vue'
 const toast = useToastStore()
 const auth = useAuthStore()
 const confirm = useConfirm()
+const route = useRoute()
+const router = useRouter()
 
 type TabKey = 'environments' | 'models'
-const activeTab = ref<TabKey>('environments')
+function resolveTab(value: unknown): TabKey {
+  return value === 'models' ? 'models' : 'environments'
+}
+const activeTab = ref<TabKey>(resolveTab(route.query.tab))
+
+function switchTab(tab: TabKey): void {
+  activeTab.value = tab
+  const query = { ...route.query, tab }
+  void router.replace({ query })
+}
 
 // ------------------------------------------------------------------ 环境
 const environments = ref<Environment[]>([])
@@ -1069,14 +1081,14 @@ onMounted(() => {
       <button
         class="tab-btn"
         :class="activeTab === 'environments' ? 'tab-btn-active' : ''"
-        @click="activeTab = 'environments'"
+        @click="switchTab('environments')"
       >
         执行环境（{{ environments.length }}）
       </button>
       <button
         class="tab-btn"
         :class="activeTab === 'models' ? 'tab-btn-active' : ''"
-        @click="activeTab = 'models'"
+        @click="switchTab('models')"
       >
         模型注册（{{ models.length }}）
       </button>

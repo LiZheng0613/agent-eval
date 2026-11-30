@@ -1038,6 +1038,10 @@ function openExecution(executionId: number): void {
   })
 }
 
+function openCase(caseId: number): void {
+  void router.push({ name: 'case-detail', params: { id: String(caseId) } })
+}
+
 function onTaskCreated(): void {
   showCreate.value = false
   toast.success('批量任务已创建')
@@ -1466,12 +1470,6 @@ onBeforeUnmount(() => {
                 <p class="mt-0.5 text-[10.5px] text-ink-muted">失败原因分布与最需要复盘的用例、事实</p>
               </div>
             </div>
-            <RouterLink
-              :to="{ name: 'trace' }"
-              class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              全部执行记录 →
-            </RouterLink>
           </header>
           <div class="flex flex-1 flex-col px-4 py-3.5">
             <div class="grid grid-cols-1 gap-5 lg:grid-cols-[1fr_1.05fr]">
@@ -1517,10 +1515,13 @@ onBeforeUnmount(() => {
                   Top 失败用例
                   <span class="text-[9.5px] font-normal text-ink-faint">按失败次数排序</span>
                 </div>
-                <div
+                <button
                   v-for="(item, index) in topFailedCases"
                   :key="item.case_id"
-                  class="flex items-center gap-2.5 border-b border-dashed border-line-soft py-1.5 last:border-b-0"
+                  type="button"
+                  class="flex w-full items-center gap-2.5 border-b border-dashed border-line-soft py-1.5 text-left transition hover:bg-[#fafbff] last:border-b-0"
+                  :title="`查看用例 ${item.case_code || item.case_id} 的详情与历史执行`"
+                  @click="openCase(item.case_id)"
                 >
                   <span class="grid h-4 w-4 flex-none place-items-center rounded-[5px] bg-slate-100 text-[9px] font-bold text-slate-500">
                     {{ index + 1 }}
@@ -1536,7 +1537,7 @@ onBeforeUnmount(() => {
                   <span class="flex-none whitespace-nowrap rounded-full border border-rose-200 bg-rose-50 px-1.5 py-px text-[9.5px] font-semibold text-rose-700">
                     {{ item.failures }} 次
                   </span>
-                </div>
+                </button>
                 <p v-if="!topFailedCases.length" class="py-6 text-center text-[10px] text-ink-faint">
                   近 24 小时没有失败用例
                 </p>
@@ -1548,16 +1549,18 @@ onBeforeUnmount(() => {
               class="mt-auto flex flex-wrap items-center gap-1.5 border-t border-line-soft pt-2.5"
             >
               <span class="py-0.5 text-[9.5px] text-ink-faint">Top 失败事实</span>
-              <span
+              <RouterLink
                 v-for="fact in failedFacts"
                 :key="fact.fact_id"
-                class="whitespace-nowrap rounded-md border border-line bg-[#fbfcfe] px-1.5 py-0.5 text-[9.5px] text-slate-600"
+                to="/ops?tab=stats"
+                class="whitespace-nowrap rounded-md border border-line bg-[#fbfcfe] px-1.5 py-0.5 text-[9.5px] text-slate-600 transition hover:border-brand-edge hover:text-brand"
+                :title="`查看事实通过率统计：${fact.label || fact.fact_id}`"
               >
                 {{ fact.label || fact.fact_id }}
                 <b :class="fact.pass_rate < 90 ? 'text-rose-700' : 'text-emerald-700'">
                   {{ formatPercent(fact.pass_rate, 1) }}
                 </b>
-              </span>
+              </RouterLink>
             </div>
           </div>
         </section>
@@ -1577,12 +1580,6 @@ onBeforeUnmount(() => {
                 近 24h · 按 Execution.source，含样本数
               </p>
             </div>
-            <RouterLink
-              :to="{ name: 'trace' }"
-              class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              全部记录 →
-            </RouterLink>
           </header>
           <div class="flex flex-1 flex-col px-4 py-3">
             <div
@@ -1628,7 +1625,7 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <RouterLink
-              to="/settings"
+              to="/settings?tab=environments"
               class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
             >
               管理
@@ -1636,11 +1633,13 @@ onBeforeUnmount(() => {
           </header>
           <div class="flex flex-1 flex-col px-4 py-3">
             <div v-if="canEnvironment" class="grid grid-cols-2 gap-2">
-              <div
+              <RouterLink
                 v-for="tile in envTiles"
                 :key="tile.key"
-                class="min-w-0 rounded-[10px] border px-2.5 py-2"
+                to="/settings?tab=environments"
+                class="min-w-0 rounded-[10px] border px-2.5 py-2 transition hover:border-brand-edge hover:shadow-sm"
                 :class="tile.bad ? 'border-rose-200 bg-rose-50' : 'border-line-soft bg-[#fbfcff]'"
+                title="前往环境与模型管理"
               >
                 <b
                   class="block truncate text-[10px] font-semibold leading-snug"
@@ -1660,16 +1659,22 @@ onBeforeUnmount(() => {
                     :class="tile.dot === 'ok' ? 'bg-emerald-500 ring-[3px] ring-emerald-50' : 'bg-rose-500 ring-[3px] ring-rose-50'"
                   />
                 </span>
-              </div>
+              </RouterLink>
               <p v-if="!envTiles.length" class="col-span-2 py-3 text-center text-[10px] text-ink-faint">
                 暂无启用的执行环境
               </p>
             </div>
             <p
               v-if="canCapability"
-              class="mt-2 border-t border-line-soft pt-2 text-[9.5px] leading-relaxed text-ink-faint"
+              class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 border-t border-line-soft pt-2 text-[9.5px] leading-relaxed text-ink-faint"
             >
-              数据源 {{ sourceActive }}/{{ sourceTotal }} 启用 · {{ sourceLine }}
+              <span>数据源 {{ sourceActive }}/{{ sourceTotal }} 启用 · {{ sourceLine }}</span>
+              <RouterLink
+                to="/ops?tab=sources"
+                class="font-medium text-brand transition hover:text-brand-deep"
+              >
+                查看数据源 →
+              </RouterLink>
             </p>
           </div>
         </section>
@@ -1766,9 +1771,56 @@ onBeforeUnmount(() => {
             </RouterLink>
 
             <div class="-mx-4 -mb-3 mt-auto flex flex-wrap items-center gap-x-3.5 gap-y-1 rounded-b-2xl border-t border-line-soft bg-[#fbfcfe] px-4 py-2 text-[9px] text-ink-faint">
-              <span><b class="font-semibold text-slate-500">资产</b> 用例 {{ caseTotal }} · 启用 {{ activeCaseTotal }}</span>
-              <span>Prompt {{ promptTotal }} · 模型 {{ modelTotal }}</span>
-              <span>口径 {{ caliberTotal }} · 取数 {{ capabilityTotal }}</span>
+              <span class="inline-flex items-center gap-1">
+                <b class="font-semibold text-slate-500">资产</b>
+                <RouterLink
+                  v-if="auth.can('case:read')"
+                  to="/cases"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  用例 {{ caseTotal }}
+                </RouterLink>
+                <span v-else>用例 {{ caseTotal }}</span>
+                · 启用 {{ activeCaseTotal }}
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <RouterLink
+                  v-if="auth.can('prompt:read')"
+                  to="/prompts"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  Prompt {{ promptTotal }}
+                </RouterLink>
+                <span v-else>Prompt {{ promptTotal }}</span>
+                ·
+                <RouterLink
+                  v-if="auth.can('model:read')"
+                  to="/settings?tab=models"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  模型 {{ modelTotal }}
+                </RouterLink>
+                <span v-else>模型 {{ modelTotal }}</span>
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <RouterLink
+                  v-if="auth.can('caliber:read')"
+                  to="/ops?tab=calibers"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  口径 {{ caliberTotal }}
+                </RouterLink>
+                <span v-else>口径 {{ caliberTotal }}</span>
+                ·
+                <RouterLink
+                  v-if="auth.can('capability:read')"
+                  to="/ops?tab=capabilities"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  取数 {{ capabilityTotal }}
+                </RouterLink>
+                <span v-else>取数 {{ capabilityTotal }}</span>
+              </span>
               <span class="ml-auto">20s 刷新</span>
             </div>
           </div>
@@ -1875,12 +1927,6 @@ onBeforeUnmount(() => {
                 仅失败 {{ windowFailed }}
               </button>
             </div>
-            <RouterLink
-              :to="{ name: 'trace' }"
-              class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              全部记录 →
-            </RouterLink>
           </div>
         </header>
 
@@ -1967,7 +2013,14 @@ onBeforeUnmount(() => {
       <section v-else-if="!envMetrics.length" class="card px-4 py-12 text-center">
         <p class="text-[11.5px] font-medium text-ink-soft">还没有可对比的执行环境</p>
         <p class="mt-1 text-[10.5px] text-ink-faint">
-          到「设置 · 执行环境」接入被测 Agent 后，这里会按环境汇总正确率与稳定性。
+          到
+          <RouterLink
+            to="/settings?tab=environments"
+            class="font-medium text-brand transition hover:text-brand-deep"
+          >
+            设置 · 执行环境
+          </RouterLink>
+          接入被测 Agent 后，这里会按环境汇总正确率与稳定性。
         </p>
       </section>
 
