@@ -8,6 +8,7 @@ from io import BytesIO
 
 from openpyxl import load_workbook
 
+from billing_qa.api.v1 import tasks as tasks_api
 from billing_qa.models.task import BatchTask
 from billing_qa.schemas.task import StatusDistribution, TaskMetrics
 from billing_qa.services.io.execution_excel import (
@@ -318,6 +319,30 @@ def test_annotation_fields_exported() -> None:
     assert record["manual_note"] == row["manual_note"]
     assert record["marked_by"] == "tester"
     assert record["marked_at"] == "2026-01-02 12:00:00"
+
+
+async def test_task_result_rows_uses_cursor_pagination(monkeypatch) -> None:
+    """流式行生成器按 after_id + limit 分批取数，不会一次取全量。"""
+    calls: list[tuple[int, int | None]] = []
+
+    async def fake_collect(db, task, *, latest_per_case, after_id=0, limit=None, compact=False):
+        calls.append((after_id, limit))
+        if after_id == 0:
+            return [{"execution_id": 1}, {"execution_id": 2}]
+        if after_id == 2:
+            return [{"execution_id": 3}]
+        return []
+
+    monkeypatch.setattr(tasks_api, "_collect_task_results", fake_collect)
+    rows = [
+        row
+        async for row in tasks_api.iter_task_result_rows(
+            None, _task(), latest_per_case=True, batch_size=2
+        )
+    ]
+    assert [row["execution_id"] for row in rows] == [1, 2, 3]
+    # 第二批已不足 batch_size，生成器停止，不再发出空查询。
+    assert calls == [(0, 2), (2, 2)]
 
 
 async def test_streaming_task_results_workbook(tmp_path) -> None:

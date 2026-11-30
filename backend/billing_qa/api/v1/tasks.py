@@ -63,7 +63,6 @@ from billing_qa.services.engine.scheduler import (
 )
 from billing_qa.services.io.execution_excel import (
     bool_text,
-    build_task_results_xlsx,
     case_status_label,
     case_type_label,
     enrich_result_rows,
@@ -88,10 +87,7 @@ from billing_qa.services.io.multi_round_report import (
     iter_rounds_jsonl,
     round_aggregates,
 )
-from billing_qa.services.io.streaming_excel import (
-    XLSX_STREAM_THRESHOLD,
-    write_task_results_workbook,
-)
+from billing_qa.services.io.streaming_excel import write_task_results_workbook
 
 logger = get_logger(__name__)
 
@@ -2009,69 +2005,38 @@ async def export_task_results(
             headers=headers,
         )
 
-    if row_count > XLSX_STREAM_THRESHOLD:
-        # 大数据量 Excel：write-only 逐行写临时文件，再由 FileResponse 流式回传。
-        history_rates = await _case_history_rates(
-            db,
-            {int(case_id) for case_id in (task.case_ids or [])},
-            limit=settings.report_near_history_count,
-        )
-        fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
-        os.close(fd)
-        try:
-            await write_task_results_workbook(
-                temp_path,
-                task,
-                metrics,
-                iter_task_result_rows(
-                    db, task, latest_per_case=latest_per_case
-                ),
-                environment_name=environment_name,
-                scope_label=scope_label,
-                exported_by=operator,
-                exported_at=exported_at,
-                include_raw=include_raw,
-                total_rows=row_count,
-                borderline_score=settings.report_borderline_score,
-                history_rates=history_rates,
-                base_url=settings.report_base_url,
-            )
-        except Exception:
-            os.unlink(temp_path)
-            raise
-        return FileResponse(
-            temp_path,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename=f"{filename_part}.xlsx",
-            background=BackgroundTask(os.unlink, temp_path),
-        )
-
-    rows = await _collect_task_results(db, task, latest_per_case=latest_per_case)
-    content = build_task_results_xlsx(
-        task,
-        metrics,
-        rows,
-        environment_name=environment_name,
-        scope_label=scope_label,
-        exported_by=operator,
-        exported_at=exported_at,
-        include_raw=include_raw,
-        plan_context=await _plan_context(db, task),
-        history_rates=await _case_history_rates(
-            db,
-            {row["case_id"] for row in rows if row.get("case_id") is not None},
-            limit=settings.report_near_history_count,
-        ),
-        base_url=settings.report_base_url,
-        borderline_score=settings.report_borderline_score,
+    # XLSX 同样不先收集全量行：write-only 逐批写临时文件，响应再流式回传。
+    history_rates = await _case_history_rates(
+        db,
+        {int(case_id) for case_id in (task.case_ids or [])},
+        limit=settings.report_near_history_count,
     )
-    return Response(
-        content=content,
+    fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        await write_task_results_workbook(
+            temp_path,
+            task,
+            metrics,
+            iter_task_result_rows(db, task, latest_per_case=latest_per_case),
+            environment_name=environment_name,
+            scope_label=scope_label,
+            exported_by=operator,
+            exported_at=exported_at,
+            include_raw=include_raw,
+            total_rows=row_count,
+            borderline_score=settings.report_borderline_score,
+            history_rates=history_rates,
+            base_url=settings.report_base_url,
+        )
+    except Exception:
+        os.unlink(temp_path)
+        raise
+    return FileResponse(
+        temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename_part}.xlsx"',
-            "Access-Control-Expose-Headers": "Content-Disposition",
-        },
+        filename=f"{filename_part}.xlsx",
+        background=BackgroundTask(os.unlink, temp_path),
     )
 
 

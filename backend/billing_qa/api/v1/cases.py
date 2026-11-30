@@ -88,10 +88,7 @@ from billing_qa.services.facts import (
     find_fact,
     iter_envelope_facts,
 )
-from billing_qa.services.io.case_history_report import (
-    build_case_history_xlsx,
-    iter_case_history_jsonl,
-)
+from billing_qa.services.io.case_history_report import iter_case_history_jsonl
 from billing_qa.services.io.case_json import (
     build_export_payload,
     normalize_record,
@@ -113,10 +110,7 @@ from billing_qa.services.io.execution_excel import (
     source_label,
     status_label,
 )
-from billing_qa.services.io.streaming_excel import (
-    XLSX_STREAM_THRESHOLD,
-    write_case_history_workbook,
-)
+from billing_qa.services.io.streaming_excel import write_case_history_workbook
 from billing_qa.services.revision.refs import refresh_template_refs
 from billing_qa.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
@@ -1754,53 +1748,30 @@ async def export_case_executions(
                 "Access-Control-Expose-Headers": "Content-Disposition",
             },
         )
-    if row_count > XLSX_STREAM_THRESHOLD:
-        fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
-        os.close(fd)
-        try:
-            await write_case_history_workbook(
-                temp_path,
-                case,
-                iter_case_history_rows(
-                    db,
-                    case,
-                    include_sandbox=include_sandbox,
-                ),
-                exported_by=operator,
-                exported_at=exported_at,
-                include_sandbox=include_sandbox,
-                total_rows=row_count,
-                base_url=settings.report_base_url,
-            )
-        except Exception:
-            os.unlink(temp_path)
-            raise
-        return FileResponse(
+    # XLSX 也逐批写 write-only 临时文件，不再先收集全部历史行。
+    fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        await write_case_history_workbook(
             temp_path,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename=(
-                f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.xlsx"
+            case,
+            iter_case_history_rows(
+                db,
+                case,
+                include_sandbox=include_sandbox,
             ),
-            background=BackgroundTask(os.unlink, temp_path),
+            exported_by=operator,
+            exported_at=exported_at,
+            include_sandbox=include_sandbox,
+            total_rows=row_count,
+            base_url=settings.report_base_url,
         )
-
-    rows = await _collect_case_history_rows(db, case, include_sandbox=include_sandbox)
-    content = build_case_history_xlsx(
-        case,
-        rows,
-        exported_by=operator,
-        exported_at=exported_at,
-        include_sandbox=include_sandbox,
-        base_url=settings.report_base_url,
-    )
-    return Response(
-        content=content,
+    except Exception:
+        os.unlink(temp_path)
+        raise
+    return FileResponse(
+        temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition": (
-                f'attachment; filename="case_{code_part}_history_'
-                f'{exported_at:%Y%m%d_%H%M%S}.xlsx"'
-            ),
-            "Access-Control-Expose-Headers": "Content-Disposition",
-        },
+        filename=f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.xlsx",
+        background=BackgroundTask(os.unlink, temp_path),
     )

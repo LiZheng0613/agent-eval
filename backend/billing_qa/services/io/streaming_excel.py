@@ -42,8 +42,6 @@ from billing_qa.services.io.execution_excel import (
     trace_url_builder,
 )
 
-XLSX_STREAM_THRESHOLD = 5_000
-
 
 def _cell(
     worksheet: Any,
