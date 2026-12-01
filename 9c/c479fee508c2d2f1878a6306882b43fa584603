@@ -1,0 +1,47 @@
+frontend/src/types.ts
+  s_6fcc96de91c0e1::t_6dbf470ae82a84 1291,1305-1306
+frontend/src/views/TraceView.vue
+  s_6fcc96de91c0e1::t_e0dbdc2358ab11 290-295
+backend/billing_qa/services/io/execution_jsonl.py
+  s_6fcc96de91c0e1::t_243e7aa6651809 38-41
+backend/billing_qa/api/v1/executions.py
+  s_6fcc96de91c0e1::t_5ea18fa1775ac6 962-978
+  s_6fcc96de91c0e1::t_9cbac517327a2d 6
+  s_6fcc96de91c0e1::t_8a72a3b89317b2 55-56
+backend/billing_qa/services/engine/welink_notify.py
+  s_6fcc96de91c0e1::t_c2831f86f57646 38-64,83-84,94
+backend/tests/test_task_result_export.py
+  s_6fcc96de91c0e1::t_e6f519b310185f 244-250
+  s_6fcc96de91c0e1::t_3bb2f81e01d758 237-238,241-243
+  s_6fcc96de91c0e1::t_833e5845d9416c 512-513
+  s_6fcc96de91c0e1::t_e031eb4a15509a 133-137
+backend/billing_qa/api/v1/tasks.py
+  s_6fcc96de91c0e1::t_ba14d97b873403 1812-1830
+  s_6fcc96de91c0e1::t_38808218aba999 2001-2011
+backend/tests/test_welink_notify.py
+  s_6fcc96de91c0e1::t_77231f98186e80 1-71
+backend/billing_qa/services/io/execution_excel.py
+  s_6fcc96de91c0e1::t_5829c70c262ca0 229-233
+  s_6fcc96de91c0e1::t_1726f7a8fb60bb 310-311
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.6",
+  "base_commit_sha": "9cc479fee508c2d2f1878a6306882b43fa584603",
+  "prompts": {},
+  "humans": {
+    "h_23b9c39712c337": {
+      "author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  },
+  "sessions": {
+    "s_6fcc96de91c0e1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcfc0a7c6ffeEuKHTHiOiNQSPl",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  }
+}
