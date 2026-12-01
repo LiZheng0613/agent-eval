@@ -1,0 +1,49 @@
+frontend/src/views/components/CaseTraceInspector.vue
+  s_6fcc96de91c0e1::t_952e57d446f3df 1609
+  s_6fcc96de91c0e1::t_08d3afd2a05609 1593-1597
+backend/billing_qa/api/v1/tasks.py
+  s_6fcc96de91c0e1::t_eba6bb9dfd3edb 2336,2338-2339
+  s_6fcc96de91c0e1::t_27e70c0533533f 1130
+backend/billing_qa/api/v1/cases.py
+  s_6fcc96de91c0e1::t_8acfd64ff18ee1 107
+backend/billing_qa/models/execution.py
+  s_6fcc96de91c0e1::t_a6ec6c81a6bec4 91
+frontend/src/views/TraceView.vue
+  s_6fcc96de91c0e1::t_ec6125bbcb1fd5 650
+backend/billing_qa/core/config.py
+  s_6fcc96de91c0e1::t_575753c996c567 118
+frontend/src/views/TaskDetailView.vue
+  s_6fcc96de91c0e1::t_8b565ad4fcd37c 576
+frontend/src/views/components/case-trace/TraceWaterfall.vue
+  s_6fcc96de91c0e1::t_f19e08d4342bed 607-609
+  s_6fcc96de91c0e1::t_9cd26f9c646b6a 618-620
+  s_6fcc96de91c0e1::t_54bd46065e61a7 38-39
+frontend/src/composables/useTaskEventStream.ts
+  s_6fcc96de91c0e1::t_72b269bb4ccc92 68
+frontend/src/components/BaseModal.vue
+  s_6fcc96de91c0e1::t_b4cb2852ce00e2 94
+frontend/src/views/SettingsView.vue
+  s_6fcc96de91c0e1::t_552c63bf729442 63-71
+  s_6fcc96de91c0e1::t_b1f743c8b6c81c 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.6",
+  "base_commit_sha": "1372dba5466b5705356e267686a873a4d05f9df6",
+  "prompts": {},
+  "humans": {
+    "h_23b9c39712c337": {
+      "author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  },
+  "sessions": {
+    "s_6fcc96de91c0e1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcfc0a7c6ffeEuKHTHiOiNQSPl",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  }
+}
