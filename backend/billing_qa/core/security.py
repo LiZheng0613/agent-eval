@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -13,12 +14,13 @@ import bcrypt
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.control_store import control_store
 from billing_qa.core.permissions import ALL_PERMISSION_CODES, SYSTEM_ADMIN_CODE
 from billing_qa.db.session import get_db
 from billing_qa.models.enums import UserStatus
@@ -47,6 +49,16 @@ def verify_password(password: str, password_hash: str) -> bool:
         )
     except (ValueError, TypeError):
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    """将 CPU 密集的 bcrypt 哈希卸载到线程池，避免阻塞事件循环。"""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    """将 CPU 密集的 bcrypt 校验卸载到线程池，避免阻塞事件循环。"""
+    return await asyncio.to_thread(verify_password, password, password_hash)
 
 
 def create_access_token(
@@ -194,19 +206,33 @@ async def resolve_token_user(
         return await _resolve_token_user(session, payload)
 
 
+def _is_missing_user_table_error(exc: SQLAlchemyError) -> bool:
+    """仅当 sys_user 表尚未建表（空库迁移前）时允许引导兼容；其余 DB 异常一律 fail-closed。"""
+    text = str(exc).lower()
+    return "sys_user" in text and (
+        "does not exist" in text or "no such table" in text or "undefinedtable" in text
+    )
+
+
 async def _resolve_token_user(db: AsyncSession, payload: dict) -> CurrentUser:
+    jti = payload.get("jti")
+    if isinstance(jti, str) and jti and await control_store.is_jti_revoked(jti):
+        raise _unauthorized("登录状态已失效，请重新登录")
+
     subject = str(payload.get("sub") or "")
     if not subject:
         raise _unauthorized("访问令牌缺少主体信息")
 
-    # 新 Token：sub 为 user_id
-    if subject.isdigit():
+    # 新 Token：sub 为 ASCII 数字 user_id（避免 Unicode 数字导致 int() 异常）
+    if subject.isascii() and subject.isdigit():
         version = payload.get("ver")
-        return await _load_user_from_db(
-            db, int(subject), int(version) if version is not None else None
-        )
+        try:
+            ver_int = int(version) if version is not None else None
+        except (TypeError, ValueError) as exc:
+            raise _unauthorized("访问令牌版本信息无效") from exc
+        return await _load_user_from_db(db, int(subject), ver_int)
 
-    # 旧 Token / 引导管理员兼容
+    # 旧 Token / 引导管理员兼容（仅限 sys_user 尚未初始化时生效，严禁在 DB 故障时 fail-open）
     username = str(payload.get("username") or subject)
     try:
         row = (
@@ -214,11 +240,19 @@ async def _resolve_token_user(db: AsyncSession, payload: dict) -> CurrentUser:
                 select(SysUser).where(SysUser.username_lower == username.lower())
             )
         ).scalar_one_or_none()
-    except SQLAlchemyError:
-        row = None
+        user_total = (
+            await db.execute(select(func.count()).select_from(SysUser))
+        ).scalar_one()
+    except SQLAlchemyError as exc:
+        if _is_missing_user_table_error(exc) and username == settings.admin_username:
+            return _synthetic_admin(username)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="认证服务暂时不可用，请稍后重试",
+        ) from exc
 
-    if row is not None:
-        # 数据库已启用新 Token；旧格式 Token 不允许继续访问，强制重新登录。
+    if row is not None or int(user_total) > 0:
+        # 数据库已启用用户表与新 Token；旧格式 Token 不允许继续访问，强制重新登录。
         raise _unauthorized("登录状态已失效，请重新登录")
 
     if username == settings.admin_username:

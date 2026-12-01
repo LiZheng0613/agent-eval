@@ -79,15 +79,28 @@ async function loadAllCases(): Promise<TestCase[]> {
   return fetchAllPages((page) => api.cases.list({ page_size: 200, page }), 200)
 }
 
+let optionsSeq = 0
+
 async function loadOptions(): Promise<void> {
+  const seq = ++optionsSeq
   loadingOptions.value = true
   try {
     const [allCases, envPage] = await Promise.all([
       loadAllCases(),
       api.environments.list({ page_size: 200 }),
     ])
+    if (seq !== optionsSeq) return
     cases.value = allCases
-    environments.value = envPage.items
+    const activeEnvs = envPage.items.filter((env) => env.is_active)
+    environments.value = activeEnvs
+    // 复制模式：源任务绑定的环境若已停用或删除，清空环境绑定避免 422
+    if (
+      form.environment_id !== null &&
+      !activeEnvs.some((env) => env.id === form.environment_id)
+    ) {
+      form.environment_id = null
+      toast.info('源任务绑定的环境已停用或删除，已恢复为「沿用各用例自身绑定」')
+    }
     // 复制模式：源任务带入的用例可能已被停用或删除，
     // 选项加载完成后立即清理，避免提交时整单失败。
     if (props.copyFrom && form.case_scope === 'SELECTED') {
@@ -102,9 +115,9 @@ async function loadOptions(): Promise<void> {
       }
     }
   } catch (exc) {
-    toast.error(errorMessage(exc))
+    if (seq === optionsSeq) toast.error(errorMessage(exc))
   } finally {
-    loadingOptions.value = false
+    if (seq === optionsSeq) loadingOptions.value = false
   }
 }
 
@@ -408,7 +421,7 @@ watch(
             <input v-model="caseKeyword" class="input !py-1.5 text-xs" placeholder="搜索编号 / 名称 / 标签（分号分隔多词）" />
             <div class="flex gap-2">
               <button class="btn-ghost btn-xs" @click="selectAllFiltered">
-                全选筛选结果（{{ filteredCases.length }}）
+                全选筛选结果（{{ filteredCases.filter((item) => item.status === 'ACTIVE').length }}）
               </button>
               <button class="btn-ghost btn-xs" @click="clearSelected">清空</button>
             </div>
@@ -449,13 +462,17 @@ watch(
 
     <template #footer>
       <button class="btn-ghost" @click="close">取消</button>
-      <button class="btn-primary" :disabled="creating" @click="submitCreate">
+      <button class="btn-primary" :disabled="creating || loadingOptions" @click="submitCreate">
         {{
           creating
             ? '创建中…'
-            : form.schedule.type === 'IMMEDIATE'
-              ? `创建并执行（${scopeCount} 条）`
-              : `创建定时任务（${scopeCount} 条）`
+            : loadingOptions
+              ? '加载选项中…'
+              : form.schedule.type === 'IMMEDIATE'
+                ? form.auto_start
+                  ? `创建并执行（${scopeCount} 条）`
+                  : `创建任务（${scopeCount} 条）`
+                : `创建定时任务（${scopeCount} 条）`
         }}
       </button>
     </template>

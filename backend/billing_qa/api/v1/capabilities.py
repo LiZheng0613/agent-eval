@@ -202,7 +202,11 @@ async def probe_source(
     source_id: int, db: AsyncSession = Depends(get_db)
 ) -> ProbeResult:
     source = await _get_source(db, source_id)
+    # 先在会话内读取/解密配置并构造执行器，再释放 DB 事务执行外部网络探活
+    db.expunge(source)
+    await db.rollback()
     result = await probe_data_source(source)
+    source = await _get_source(db, source_id)
     source.last_probe_status = result["status"]
     source.last_probe_latency_ms = result["latency_ms"]
     source.last_probe_message = result["message"][:2000]
@@ -338,6 +342,8 @@ async def execute_evidence(
     db: AsyncSession = Depends(get_db),
 ) -> CapabilityExecuteResult:
     capability = await _get_capability(db, capability_id)
+    cap_id = capability.id
+    cap_key = capability.key
     case = await db.get(TestCase, payload.case_id)
     if case is None or case.deleted_at is not None:
         raise NotFoundError("用例不存在")
@@ -362,8 +368,8 @@ async def execute_evidence(
     await db.commit()
     await db.refresh(gold)
     return CapabilityExecuteResult(
-        capability_id=capability.id,
-        capability_key=capability.key,
+        capability_id=cap_id,
+        capability_key=cap_key,
         execution=result.to_dict(),
         gold_query=GoldQueryOut.model_validate(gold),
     )

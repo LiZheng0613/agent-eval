@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import defaultdict
 from typing import Any
 
@@ -49,7 +50,13 @@ class EventBus:
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
-                logger.debug("WS 队列已满，丢弃一条事件 task=%s", task_id)
+                # 淘汰最旧事件以确保最新进度与终态 status 事件永不丢失
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                try:
+                    queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    logger.debug("WS 队列仍满，丢弃一条事件 task=%s", task_id)
 
     def subscriber_count(self, task_id: int) -> int:
         return len(self._subscribers.get(task_id, ()))

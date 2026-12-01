@@ -17,6 +17,7 @@ import type {
 import { buildDebugSnapshotOverride } from '../utils/caseDebug'
 import { errorMessage } from '../utils/errors'
 import { formatMs, formatScore, sourceLabel, statusLabel } from '../utils/format'
+import { useAuthStore } from '../stores/auth'
 import { useDebugStore } from '../stores/debug'
 import { useToastStore } from '../stores/toast'
 
@@ -44,10 +45,15 @@ const SELF_CHECK_STATUS_META: Record<string, { label: string; className: string 
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const toast = useToastStore()
 const debugStore = useDebugStore()
 
-const caseId = computed(() => Number(route.params.id))
+// KeepAlive 保活期间若跳转到 /tasks/:id 或 /cases/:id 等其他带 :id 的路由，
+// 必须限定仅在 case-debug 路由下解析参数，防止后台误清空草稿并乱发请求。
+const caseId = computed(() =>
+  route.name === 'case-debug' ? Number(route.params.id) : Number.NaN,
+)
 
 const item = ref<TestCase | null>(null)
 const environments = ref<Environment[]>([])
@@ -75,6 +81,7 @@ const drawerRef = ref<InstanceType<typeof TestCaseDrawer> | null>(null)
 // KeepAlive 返回时 route.params.id 会短暂为空；只记录真正加载过的用例，
 // 避免离开轨迹页时清空草稿与试运行结果。
 let loadedCaseId: number | null = null
+let loadSeq = 0
 
 const canReview = computed(() => {
   const current = item.value
@@ -94,31 +101,35 @@ const selectedEnvironment = computed(
 )
 
 async function loadAll(): Promise<void> {
-  if (!Number.isFinite(caseId.value) || caseId.value <= 0) {
+  const id = caseId.value
+  if (!Number.isFinite(id) || id <= 0) {
     loading.value = false
     loadError.value = '用例不存在或已删除'
     return
   }
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
     const [caseData, envPage, templatePage, modelPage] = await Promise.all([
-      api.cases.get(caseId.value),
+      api.cases.get(id),
       api.environments.list({ page_size: 200 }),
       api.prompts.list({ page_size: 200 }),
       api.models.list({ page_size: 200 }),
     ])
+    if (seq !== loadSeq) return
     item.value = caseData
     environments.value = envPage.items
     templates.value = templatePage.items
     models.value = modelPage.items
     environmentId.value = caseData.environment_id ?? null
   } catch (exc) {
+    if (seq !== loadSeq) return
     item.value = null
     loadError.value = errorMessage(exc)
     toast.error(loadError.value)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -318,11 +329,13 @@ function openTrace(executionId: number, tab?: 'selfcheck'): void {
 }
 
 function goDetail(action?: 'review' | 'freeze'): void {
-  // 离开工作台时恢复内嵌表单的可见态，KeepAlive 再次进入时不会留下空白卡片。
+  const targetId = item.value?.id ?? loadedCaseId ?? caseId.value
+  // 主动离开/放弃修改时清空缓存 id，下次重新进入工作台会拉取最新用例版本（避免覆盖他人修改）
+  loadedCaseId = null
   drawerOpen.value = true
   void router.push({
     name: 'case-detail',
-    params: { id: String(caseId.value) },
+    params: { id: String(targetId) },
     query: action ? { action } : {},
   })
 }
@@ -777,10 +790,20 @@ watch(
               <button class="btn-ghost" :disabled="saving || running" @click="goDetail()">
                 放弃修改
               </button>
-              <button class="btn-ghost" :disabled="saving || running" @click="saveVersion">
+              <button
+                v-if="auth.can('case:update')"
+                class="btn-ghost"
+                :disabled="saving || running"
+                @click="saveVersion"
+              >
                 {{ saving ? '保存中…' : '保存为新版本' }}
               </button>
-              <button class="btn-primary" :disabled="saving || running" @click="tryRun">
+              <button
+                v-if="auth.can('case:debug')"
+                class="btn-primary"
+                :disabled="saving || running"
+                @click="tryRun"
+              >
                 {{
                   running
                     ? '试运行中…'

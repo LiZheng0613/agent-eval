@@ -39,30 +39,66 @@ ERROR_CODES: dict[str, dict[str, Any]] = {
     "INTERNAL_ERROR": {"status": 502, "retryable": True, "message": "执行器内部错误"},
 }
 
-#: 只读白名单：出现写语句直接拒绝（平台侧第一道防线）
+#: 只读白名单：出现写操作/DDL/管理语句直接拒绝（平台侧第一道防线）
 _WRITE_KEYWORDS = re.compile(
-    r"\b(CREATE|MERGE|DELETE|DETACH\s+DELETE|SET|REMOVE|DROP|LOAD\s+CSV|FOREACH|CALL\s+\{[^}]*\}\s*IN\s+TRANSACTIONS)\b",
+    r"\b("
+    r"CREATE|MERGE|DELETE|DETACH\s+DELETE|SET|REMOVE|DROP|"
+    r"ALTER|GRANT|REVOKE|DENY|TERMINATE|STOP|START|"
+    r"LOAD\s+CSV|FOREACH|IN\s+TRANSACTIONS"
+    r")\b",
+    re.IGNORECASE,
+)
+#: 禁止通过 CALL 调用可写、动态执行、外部加载或管理类过程
+_FORBIDDEN_CALL_PROC = re.compile(
+    r"\bCALL\s+(?:"
+    r"apoc\.(?:cypher|periodic|refactor|load|export|import|create|merge|atomic|trigger|ttl|schema|systemdb|custom|graph|nodes|path\.expandConfig)"
+    r"|dbms\."
+    r"|db\.(?:createLabel|createProperty|createRelationshipType|index\.fulltext\.(?:create|drop))"
+    r")",
     re.IGNORECASE,
 )
 _ALLOWED_STARTS = ("MATCH", "OPTIONAL MATCH", "RETURN", "WITH", "UNWIND", "CALL")
-_LITERAL = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`")
+_COMMENT_OR_LITERAL = re.compile(
+    r"/\*[\s\S]*?\*/"
+    r"|//[^\r\n]*"
+    r"|'(?:[^'\\]|\\.)*'"
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|`[^`]*`"
+)
 
 
-def _strip_literals(query: str) -> str:
-    """剔除字符串字面量与反引号标识符，避免误伤正常取值。"""
-    return _LITERAL.sub(" ", query)
+def _strip_literals_and_comments(query: str) -> str:
+    """剔除注释、字符串字面量与反引号标识符，防止注释拆词绕过与误伤正常取值。"""
+    return _COMMENT_OR_LITERAL.sub(" ", query)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
 
 
 def ensure_read_only(query: str) -> None:
-    """拒绝任何写操作，防止取证通道被滥用。"""
+    """拒绝任何写操作、管理语句与高危过程调用，防止取证通道被滥用。"""
     text = (query or "").strip()
     if not text:
         raise CapabilityExecutorError("查询语句为空", code="INVALID_REQUEST")
-    if _WRITE_KEYWORDS.search(_strip_literals(text)):
+    cleaned = _strip_literals_and_comments(text).strip()
+    if not cleaned:
+        raise CapabilityExecutorError("查询语句为空", code="INVALID_REQUEST")
+    if _WRITE_KEYWORDS.search(cleaned):
         raise CapabilityExecutorError(
             "查询包含写操作关键字，已按只读策略拒绝", code="QUERY_FORBIDDEN", status_code=403
         )
-    if not text.upper().startswith(_ALLOWED_STARTS):
+    if _FORBIDDEN_CALL_PROC.search(cleaned):
+        raise CapabilityExecutorError(
+            "查询包含禁止调用的高危过程，已按只读策略拒绝",
+            code="QUERY_FORBIDDEN",
+            status_code=403,
+        )
+    normalized_start = re.sub(r"\s+", " ", cleaned).upper()
+    if not normalized_start.startswith(_ALLOWED_STARTS):
         raise CapabilityExecutorError(
             "查询必须以 MATCH / RETURN / WITH / UNWIND / CALL 开头",
             code="QUERY_FORBIDDEN",
@@ -100,14 +136,17 @@ class CypherToolExecutor(BaseCapabilityExecutor):
         timeout_seconds: float | None = None,
     ) -> ExecutionResult:
         ensure_read_only(query)
+        effective_timeout = timeout_seconds or self.timeout_seconds
         payload = {
             "session_id": session_id,
             "query": query,
             "params": params or {},
             "max_rows": max_rows or self.max_rows,
-            "timeout_ms": int((timeout_seconds or self.timeout_seconds) * 1000),
+            "timeout_ms": int(effective_timeout * 1000),
         }
-        data = await self._request("POST", "/execute", json=payload)
+        data = await self._request(
+            "POST", "/execute", json=payload, timeout_seconds=effective_timeout
+        )
         return _to_result(data)
 
     async def health(self) -> dict[str, Any]:
@@ -133,13 +172,13 @@ class CypherToolExecutor(BaseCapabilityExecutor):
                 continue
             entries.append(
                 ToolLogEntry(
-                    seq=int(item.get("seq") or 0),
+                    seq=_safe_int(item.get("seq"), 0),
                     session_id=item.get("session_id"),
                     kind=str(item.get("kind") or "CYPHER"),
                     query=item.get("query"),
                     params=item.get("params"),
                     status=str(item.get("status") or "SUCCESS"),
-                    rows=int(item.get("rows") or 0),
+                    rows=_safe_int(item.get("rows"), 0),
                     elapsed_ms=item.get("elapsed_ms"),
                     error=item.get("error"),
                     created_at=item.get("created_at"),
@@ -154,8 +193,10 @@ class CypherToolExecutor(BaseCapabilityExecutor):
         *,
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
     ) -> Any:
-        timeout = httpx.Timeout(self.timeout_seconds)
+        # TODO(security): SSRF allowlist validation for capability endpoint deferred until target integration.
+        timeout = httpx.Timeout(timeout_seconds or self.timeout_seconds)
         try:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
@@ -227,7 +268,7 @@ def _to_result(data: Any) -> ExecutionResult:
     return ExecutionResult(
         columns=[item for item in columns if item],
         rows=[row for row in rows if isinstance(row, dict)],
-        row_count=int(data.get("row_count") or len(rows)),
+        row_count=_safe_int(data.get("row_count"), len(rows)),
         truncated=bool(data.get("truncated")),
         elapsed_ms=data.get("elapsed_ms"),
         query_id=data.get("query_id"),

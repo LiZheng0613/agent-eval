@@ -34,6 +34,9 @@ FULL_PLACEHOLDER = re.compile(r"^\s*\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}\s*$")
 _TEMPLATE_SEGMENT = re.compile(r"\{\{.*?\}\}", re.DOTALL)
 _IDENTIFIER = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 _REGISTRY_NAME = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_GUARDED_VAR_RE = re.compile(
+    r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\|\s*(?:default|d)\b|\bis\s+(?:not\s+)?(?:defined|undefined)\b)"
+)
 _MISSING_PREFIX = "__BTMISSING"
 
 
@@ -190,7 +193,12 @@ def render_text(
             errors.append(_syntax_message(exc))
         return template, missing
 
-    absent = {name for name in declared if variables.get(name) is None}
+    guarded = set(_GUARDED_VAR_RE.findall(template))
+    absent = {
+        name
+        for name in declared
+        if variables.get(name) is None and name not in guarded
+    }
     if absent:
         missing = _ordered_names(template, frozenset(absent))
         if "{%" in template:
@@ -207,7 +215,14 @@ def render_text(
         if errors is not None:
             errors.append(_syntax_message(exc))
         return template, missing
-    except jinja2.TemplateError as exc:
+    except (
+        jinja2.TemplateError,
+        ArithmeticError,
+        TypeError,
+        ValueError,
+        LookupError,
+        UnicodeError,
+    ) as exc:
         if errors is not None:
             errors.append(f"模板表达式渲染失败: {exc}")
         return template, missing

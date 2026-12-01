@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { api } from '../api'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { UserProfile } from '../types'
+import { useDebugStore } from './debug'
 
 const USER_KEY = 'billing_qa_user'
 
@@ -52,16 +53,19 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  // 并发去重：初始挂载（App.vue）与首个路由守卫可能在同一时刻各触发一次
-  // fetchProfile，复用在途 Promise 只发一个 /auth/me 请求。
+  // 并发去重与会话代次：防止 logout 后在途 /auth/me 响应把已登出状态回写覆盖
   let profileInFlight: Promise<void> | null = null
+  let sessionGen = 0
 
   async function fetchProfile(): Promise<void> {
     if (!token.value) return
     if (profileInFlight) return profileInFlight
-    const task = (async () => {
+    const gen = sessionGen
+    let task: Promise<void> | null = null
+    task = (async () => {
       try {
         const profile = await api.me()
+        if (gen !== sessionGen || !token.value) return
         user.value = {
           id: profile.id,
           username: profile.username,
@@ -74,10 +78,10 @@ export const useAuthStore = defineStore('auth', () => {
         localStorage.setItem(USER_KEY, profile.username)
         loaded.value = true
       } catch (exc) {
-        if (exc instanceof ApiError && exc.status === 401) logout()
+        if (gen === sessionGen && exc instanceof ApiError && exc.status === 401) logout()
         throw exc
       } finally {
-        profileInFlight = null
+        if (profileInFlight === task) profileInFlight = null
       }
     })()
     profileInFlight = task
@@ -92,12 +96,15 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function logout(): void {
+    sessionGen += 1
+    profileInFlight = null
     setToken(null)
     localStorage.removeItem(USER_KEY)
     token.value = null
     user.value = null
     username.value = ''
     loaded.value = false
+    useDebugStore().clear()
   }
 
   return {

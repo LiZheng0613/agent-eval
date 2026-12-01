@@ -2,7 +2,7 @@
 
 约定（与产品口径一致）：
 
-- ``SCHEDULED``：一次性计划，到点后**当前任务**直接开跑，跑完即为普通历史任务；
+- ``SCHEDULED``：一次性计划，单轮到点后**当前任务**直接开跑，多轮克隆第 1 轮开跑；
 - ``DAILY`` / ``WEEKLY``：周期计划，每次触发**克隆出一个新的批量任务**再启动，
   计划行本身只保留配置与下次触发时间，历史任务/指标/失败重跑互不干扰；
 - 所有时间都是服务器本地时间；
@@ -25,7 +25,7 @@ from billing_qa.core.logging import get_logger
 from billing_qa.core.schedule_time import compute_next_run
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal
-from billing_qa.models.enums import TaskScheduleType, TaskStatus
+from billing_qa.models.enums import ControlState, TaskScheduleType, TaskStatus
 from billing_qa.models.task import BatchTask
 from billing_qa.services.engine.scheduler import scheduler
 
@@ -39,8 +39,7 @@ IN_FLIGHT_STATUSES = {
     TaskStatus.RUNNING.value,
     TaskStatus.SCHEDULED.value,
 }
-# 同一计划同一触发时刻的派发互斥窗口：覆盖「读计划 → 克隆入库 → 推进 next_run_at」
-# 的整个事务过程即可，无需覆盖任务执行期（执行期由任务运行锁保护）。
+# 同一计划派发互斥窗口：覆盖「读计划 → 克隆入库 → 推进 next_run_at」事务过程。
 PLAN_TRIGGER_LOCK_SECONDS = 60.0
 
 
@@ -52,11 +51,7 @@ _ROUND_SUFFIX_RE = re.compile(r" · 第 \d+/\d+ 轮$")
 
 
 def round_task_name(name: str, round_index: int, total: int) -> str:
-    """给轮次任务名追加统一的「第 k/N 轮」标识。
-
-    - 总轮数为 1 时保持原名；
-    - 已带轮次后缀的名称先剥离再补充，避免「第 2/3 轮 · 第 3/3 轮」逐轮叠加。
-    """
+    """给轮次任务名追加统一的「第 k/N 轮」标识。"""
     base = _ROUND_SUFFIX_RE.sub("", (name or "").strip()) or (name or "").strip()
     if total > 1:
         return f"{base} · 第 {round_index}/{total} 轮"
@@ -85,7 +80,7 @@ def initial_next_run(
 
 
 def clone_for_run(plan: BatchTask, *, current: datetime | None = None) -> BatchTask:
-    """把周期计划克隆成一次独立执行的任务。"""
+    """把周期/多轮计划克隆成一次独立执行的任务。"""
     moment = current or now()
     total = max(1, int(plan.repeat_rounds or 1))
     name = round_task_name(f"{plan.name} · {moment:%m-%d %H:%M}", 1, total)
@@ -94,7 +89,7 @@ def clone_for_run(plan: BatchTask, *, current: datetime | None = None) -> BatchT
         name=name,
         description=plan.description,
         status=TaskStatus.PENDING,
-        control_state="RUNNING",
+        control_state=ControlState.RUNNING.value,
         environment_id=plan.environment_id,
         case_ids=list(plan.case_ids or []),
         total_cases=plan.total_cases,
@@ -109,7 +104,7 @@ def clone_for_run(plan: BatchTask, *, current: datetime | None = None) -> BatchT
         schedule_type=TaskScheduleType.IMMEDIATE.value,
         schedule_active=False,
         schedule_source_id=plan.id,
-        repeat_rounds=max(1, int(plan.repeat_rounds or 1)),
+        repeat_rounds=total,
         round_index=1,
         created_by=plan.created_by,
     )
@@ -123,7 +118,7 @@ def clone_next_round(previous: BatchTask, *, plan_id: int, round_index: int) -> 
         name=round_task_name(previous.name, round_index, total),
         description=previous.description,
         status=TaskStatus.PENDING,
-        control_state="RUNNING",
+        control_state=ControlState.RUNNING.value,
         environment_id=previous.environment_id,
         case_ids=list(previous.case_ids or []),
         total_cases=previous.total_cases,
@@ -165,70 +160,114 @@ def _plan_trigger_lock_name(plan: BatchTask) -> str:
     return f"{settings.redis_key_prefix}plan:{plan.id}:trigger:{moment}"
 
 
+def plan_dispatch_lock_name(plan_id: int) -> str:
+    """计划级派发互斥锁（覆盖定时触发与手动 run-now 的并发竞态）。"""
+    return f"{settings.redis_key_prefix}plan:{plan_id}:dispatch"
+
+
 async def run_due_tasks(reference: datetime | None = None) -> list[int]:
     """派发所有到期的定时计划，返回本次启动的任务 id。
 
-    多实例部署时，各实例的后台轮询会同时扫到同一条到期计划；派发前先按
-    「计划 + 触发时刻」抢锁，抢不到的实例跳过本次派发，避免同一触发被克隆
-    出多个重复批次（Redis 不可用时退化为进程内锁，仅保护单实例）。
+    每个计划在独立短事务内先抢分布式锁再 ``SELECT ... FOR UPDATE`` 重检
+    ``schedule_active`` 与 ``next_run_at <= current``，彻底消除陈旧 ORM 导致
+    的多实例重复派发、复活已停计划及单计划异常拖垮全轮询的问题。
     """
     current = reference or now()
     started: list[int] = []
     async with SessionLocal() as db:
-        rows = (
-            (
-                await db.execute(
-                    select(BatchTask)
-                    .where(
-                        BatchTask.schedule_type.in_(PLAN_TYPES),
-                        BatchTask.schedule_active.is_(True),
-                        BatchTask.next_run_at.is_not(None),
-                        BatchTask.next_run_at <= current,
-                    )
-                    .order_by(BatchTask.next_run_at)
+        due_rows = (
+            await db.execute(
+                select(BatchTask.id, BatchTask.next_run_at)
+                .where(
+                    BatchTask.schedule_type.in_(PLAN_TYPES),
+                    BatchTask.schedule_active.is_(True),
+                    BatchTask.next_run_at.is_not(None),
+                    BatchTask.next_run_at <= current,
                 )
+                .order_by(BatchTask.next_run_at, BatchTask.id)
             )
-            .scalars()
-            .all()
-        )
+        ).all()
 
-        for plan in rows:
-            lock_name = _plan_trigger_lock_name(plan)
-            lock_token = uuid.uuid4().hex
-            if not await control_store.acquire_lock(
-                lock_name, lock_token, PLAN_TRIGGER_LOCK_SECONDS
-            ):
-                logger.info(
-                    "计划触发锁被其他实例持有，跳过本次派发 plan=%s moment=%s",
-                    plan.id,
-                    plan.next_run_at,
-                )
-                continue
-            try:
-                await _dispatch_plan(db, plan, current, started)
-            finally:
-                await control_store.release_lock(lock_name, lock_token)
+    for plan_id, expected_next_run in due_rows:
+        # 兼容既有的触发时刻锁键名（单测依赖 _plan_trigger_lock_name）
+        moment_stub = BatchTask(id=int(plan_id), next_run_at=expected_next_run)
+        trigger_lock = _plan_trigger_lock_name(moment_stub)
+        dispatch_lock = plan_dispatch_lock_name(int(plan_id))
+        lock_token = uuid.uuid4().hex
+        if not await control_store.acquire_lock(
+            trigger_lock, lock_token, PLAN_TRIGGER_LOCK_SECONDS
+        ):
+            logger.info(
+                "计划触发锁被其他实例持有，跳过本次派发 plan=%s moment=%s",
+                plan_id,
+                expected_next_run,
+            )
+            continue
+        if not await control_store.acquire_lock(
+            dispatch_lock, lock_token, PLAN_TRIGGER_LOCK_SECONDS
+        ):
+            await control_store.release_lock(trigger_lock, lock_token)
+            logger.info("计划派发锁被占用，跳过本次派发 plan=%s", plan_id)
+            continue
+        try:
+            async with SessionLocal() as plan_db:
+                plan = (
+                    await plan_db.execute(
+                        select(BatchTask)
+                        .where(BatchTask.id == int(plan_id))
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if (
+                    plan is None
+                    or not plan.schedule_active
+                    or plan.next_run_at is None
+                    or plan.next_run_at > current
+                ):
+                    # 抢锁后重检：已被其他实例派发或被用户停用/改期，直接跳过
+                    continue
+                if plan.schedule_type == TaskScheduleType.SCHEDULED.value and (
+                    plan.status != TaskStatus.SCHEDULED.value
+                ):
+                    # 一次性计划已经离开 SCHEDULED（如已执行或已终止），清理触发点
+                    plan.next_run_at = None
+                    plan.schedule_active = False
+                    await plan_db.commit()
+                    continue
+                await _dispatch_plan(plan_db, plan, current, started)
+        except Exception:
+            logger.exception("派发到期计划失败 plan=%s", plan_id)
+        finally:
+            await control_store.release_lock(dispatch_lock, lock_token)
+            await control_store.release_lock(trigger_lock, lock_token)
     return started
 
 
 async def _dispatch_plan(
     db, plan: BatchTask, current: datetime, started: list[int]
 ) -> None:
-    """派发单个到期计划（调用方已持有该触发的派发锁）。"""
+    """派发单个到期计划（调用方已持有派发锁与行锁）。"""
     if plan.schedule_type == TaskScheduleType.SCHEDULED.value:
         total = max(1, int(plan.repeat_rounds or 1))
         plan.next_run_at = None
         plan.last_run_at = current
-        # 连续多轮计划保留 schedule_active 表示轮次链继续；
-        # 单轮计划触发后即收口，不再参与任何触发。
         plan.schedule_active = total > 1
         if total > 1:
-            # 连续多轮：计划行本身只保留配置，第一轮也克隆成独立执行
+            latest = await _latest_run_status(db, plan.id)
+            if latest in IN_FLIGHT_STATUSES:
+                await db.commit()
+                logger.warning(
+                    "多轮定时计划已有在途轮次，跳过重复派发 plan=%s status=%s",
+                    plan.id,
+                    latest,
+                )
+                return
             run = clone_for_run(plan, current=current)
             db.add(run)
             await db.flush()
             plan.status = TaskStatus.COMPLETED
-            plan.control_state = "FINISHED"
+            plan.control_state = ControlState.FINISHED.value
+            plan.finished_at = current
             await db.commit()
             if await scheduler.start(run.id):
                 started.append(run.id)
@@ -239,7 +278,6 @@ async def _dispatch_plan(
                     run.id,
                 )
             return
-        # 一次性计划：到点直接用当前任务执行，之后不再触发
         plan.status = TaskStatus.PENDING
         await db.commit()
         if await scheduler.start(plan.id):
@@ -249,7 +287,6 @@ async def _dispatch_plan(
 
     latest = await _latest_run_status(db, plan.id)
     if latest in IN_FLIGHT_STATUSES:
-        # 上一轮还没跑完，跳过本次触发，避免周期任务堆叠
         plan.next_run_at = compute_next_run(
             schedule_type=plan.schedule_type,
             schedule_time=plan.schedule_time or "00:00",
@@ -287,7 +324,7 @@ async def _dispatch_plan(
 
 
 class ScheduleDispatcher:
-    """后台轮询：到点即派发定时计划。"""
+    """后台轮询：到点即派发定时计划 + 自愈扫描。"""
 
     def __init__(self, interval_seconds: float | None = None) -> None:
         self._interval = interval_seconds
@@ -319,19 +356,20 @@ class ScheduleDispatcher:
         return await run_due_tasks(reference)
 
     async def _loop(self) -> None:
+        steps = (
+            ("定时派发", self.tick),
+            ("连续轮次链自愈", scheduler.resume_round_chains),
+            ("孤儿计划批次自愈", scheduler.resume_orphaned_plan_runs),
+            ("中断任务接管自愈", scheduler.adopt_interrupted_tasks),
+        )
         while True:
-            try:
-                await self.tick()
-                # 自愈：恢复中断/未启动的连续轮次链
-                await scheduler.resume_round_chains()
-                # 自愈：恢复派发后从未启动的计划批次（克隆入库与启动之间进程退出）
-                await scheduler.resume_orphaned_plan_runs()
-                # 自愈：接管重启后无人推进的任务（锁过期后由本实例续做）
-                await scheduler.adopt_interrupted_tasks()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("定时派发失败")
+            for label, action in steps:
+                try:
+                    await action()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("%s失败", label)
             await asyncio.sleep(self.interval)
 
 

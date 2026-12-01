@@ -42,6 +42,10 @@ _REFUSE_MARKERS = (
 )
 _PARTIAL_MARKERS = ("仅", "只查到", "部分", "暂时只能", "未能查询", "未能获取")
 _ASSUMPTION_MARKERS = ("按", "假设", "口径", "默认", "视为", "以账单", "按照")
+_POLITE_CLOSING_RE = re.compile(
+    r"[，,。!！\s]*(?:请问)?(?:(?:您)?还有(?:什么|其他)(?:可以|能|需要)?帮(?:助)?您(?:的)?|还有其他问题|"
+    r"(?:您)?还有其他需要(?:了解|查询|帮助)(?:的)?|需要(?:我)?进一步(?:说明|帮助|查询))吗?[?？]*\s*$"
+)
 _AMOUNT_PATTERN = re.compile(r"(?:¥|￥|RMB|人民币)?\s*-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?\s*(?:万元|万|元)")
 
 
@@ -71,9 +75,16 @@ def detect_behavior(
                     violations=violations,
                     detail="澄清未覆盖必须确认的槽位",
                 )
-            if "amount" in clarify.must_not_assert and _AMOUNT_PATTERN.search(text):
+            amount_asserted = (
+                "amount" in clarify.must_not_assert
+                and bool(_AMOUNT_PATTERN.search(text))
+            )
+            if amount_asserted:
                 violations.append("澄清时不应先给出金额")
-            if clarify.must_not_assert and _asserted_any(clarify.must_not_assert, text):
+            other_forbidden = [
+                name for name in (clarify.must_not_assert or []) if name != "amount"
+            ]
+            if other_forbidden and _asserted_any(other_forbidden, text):
                 violations.append("澄清时不应先给出结论")
     elif _looks_partial(text):
         detected = "partial"
@@ -97,9 +108,7 @@ def detect_behavior(
     matched_scenario, scenario_facts = _pick_scenario(
         contract, text, claims, detected=detected
     )
-    allowed = detected in _detected_to_allowed(detected) or _is_allowed_alias(
-        contract, detected
-    )
+    allowed = _is_allowed_alias(contract, detected)
     if not allowed:
         violations.append(f"行为 {detected} 不在允许集合 {contract.allowed} 内")
 
@@ -222,7 +231,7 @@ def _pick_scenario(
         return None, []
     best_name: str | None = None
     best_facts: list[dict[str, Any]] = []
-    best_score = -1
+    best_score = 0
     for scenario in spec.scenarios:
         facts = [FactAtom.model_validate(item) for item in build_scenario_facts(scenario)]
         score = sum(1 for fact in facts if match_fact(fact, answer, claims).passed)
@@ -230,19 +239,9 @@ def _pick_scenario(
             best_score = score
             best_name = scenario.assumption
             best_facts = [fact.model_dump() for fact in facts]
-    if detected != "assumption" and best_score <= 0:
+    if best_score <= 0:
         return None, []
     return best_name, best_facts
-
-
-def _detected_to_allowed(detected: str) -> set[str]:
-    return {
-        "answer": {"answer_with_assumption"} if detected == "assumption" else set(),
-        "clarify": {"clarify"},
-        "assumption": {"answer_with_assumption"},
-        "partial": {"partial"},
-        "refuse": {"refuse"},
-    }.get(detected, set())
 
 
 def _is_allowed_alias(contract: ResponseContract, detected: str) -> bool:
@@ -255,9 +254,13 @@ def _looks_clarify(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    if stripped.endswith(("?", "？")):
+    # 剔除正常答复尾部的礼貌追问（如「还有什么可以帮您？」），避免将正常答复误判为澄清
+    body = _POLITE_CLOSING_RE.sub("", stripped).strip()
+    if not body:
+        return False
+    if body.endswith(("?", "？")):
         return True
-    return any(marker in stripped for marker in _CLARIFY_MARKERS)
+    return any(marker in body for marker in _CLARIFY_MARKERS)
 
 
 def _looks_refuse(text: str) -> bool:

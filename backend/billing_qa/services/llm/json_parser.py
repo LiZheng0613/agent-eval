@@ -26,8 +26,7 @@ def parse_json_object(text: str) -> dict[str, Any]:
     if not raw:
         raise ValidationError("模型输出为空")
 
-    fenced = _FENCE.search(raw)
-    if fenced:
+    for fenced in _FENCE.finditer(raw):
         candidate = fenced.group(1).strip()
         loaded = _try_loads(candidate)
         if isinstance(loaded, dict):
@@ -44,7 +43,7 @@ def parse_json_object(text: str) -> dict[str, Any]:
         if char != "{":
             continue
         try:
-            obj, _ = decoder.raw_decode(raw[index:])
+            obj, _ = decoder.raw_decode(raw, index)
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):

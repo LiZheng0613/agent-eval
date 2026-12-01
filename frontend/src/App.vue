@@ -11,17 +11,26 @@ const router = useRouter()
 const auth = useAuthStore()
 const toast = useToastStore()
 
+let lastExpiredAt = 0
+
 function handleExpired(): void {
+  const now = Date.now()
+  if (now - lastExpiredAt < 1500) return
+  lastExpiredAt = now
   auth.logout()
   toast.error('登录状态已失效，请重新登录')
-  void router.push({ name: 'login' })
+  const current = router.currentRoute.value
+  if (current.name !== 'login') {
+    const redirect = current.fullPath && current.fullPath !== '/' ? current.fullPath : undefined
+    void router.push(redirect ? { name: 'login', query: { redirect } } : { name: 'login' })
+  }
 }
 
 onMounted(() => {
   window.addEventListener('auth:expired', handleExpired)
-  // 与首个路由守卫的 fetchProfile 并发触发：实际去重由 store 内的
-  // 在途 Promise 复用保证（同一时刻只发一个 /auth/me）。
-  if (auth.token && !auth.loaded) void auth.fetchProfile()
+  if (auth.token && !auth.loaded) {
+    void auth.fetchProfile().catch(() => undefined)
+  }
 })
 
 onBeforeUnmount(() => {

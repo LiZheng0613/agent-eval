@@ -82,11 +82,18 @@ def is_negated(text: str, phrase: str, window: int = 6) -> bool:
 
 
 def find_phrase_violation(text: str, phrases: list[str], window: int = 6) -> str | None:
-    """返回第一个未被否定的违规短语。"""
+    """返回第一个未被否定的违规短语（忽略大小写与标点/空白差异）。"""
+    raw = text or ""
+    normalized_text = normalize_text(raw)
     for phrase in phrases or []:
         if not phrase:
             continue
-        if phrase in text and not is_negated(text, phrase, window):
+        if phrase in raw and not is_negated(raw, phrase, window):
+            return phrase
+        norm_phrase = normalize_text(phrase)
+        if norm_phrase and norm_phrase in normalized_text and not is_negated(
+            normalized_text, norm_phrase, window
+        ):
             return phrase
     return None
 

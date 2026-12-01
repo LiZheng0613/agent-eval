@@ -91,23 +91,30 @@ function syncBreadcrumb(data: ExecutionDetail | null): void {
   breadcrumb.set(trail)
 }
 
+let loadDetailSeq = 0
+
 async function loadDetail(id: number, options: { silent?: boolean } = {}): Promise<boolean> {
   const { silent = false } = options
+  const seq = ++loadDetailSeq
   if (!silent) {
     loadingDetail.value = true
     loadError.value = ''
   }
   try {
     const data = await api.executions.get(id)
+    if (seq !== loadDetailSeq) return false
     detail.value = data
-    if (!silent || !relationTask.value) {
-      relationTask.value = data.task_id
+    if (!silent || !relationTask.value || relationTask.value.id !== data.task_id) {
+      const nextTask = data.task_id
         ? await api.tasks.get(data.task_id).catch(() => null)
         : null
+      if (seq !== loadDetailSeq) return false
+      relationTask.value = nextTask
     }
     if (!silent) syncBreadcrumb(data)
     return true
   } catch (exc) {
+    if (seq !== loadDetailSeq) return false
     // 自动刷新失败时保留上一次成功的数据，避免界面被清空
     if (!silent) {
       detail.value = null
@@ -118,7 +125,7 @@ async function loadDetail(id: number, options: { silent?: boolean } = {}): Promi
     }
     return false
   } finally {
-    if (!silent) loadingDetail.value = false
+    if (!silent && seq === loadDetailSeq) loadingDetail.value = false
   }
 }
 

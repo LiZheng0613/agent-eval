@@ -20,7 +20,9 @@ async function submit(): Promise<void> {
   }
   try {
     await auth.login(username.value.trim(), password.value)
-    const target = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+    const raw = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+    // 仅允许同源相对路径跳转，防止开放重定向
+    const target = raw.startsWith('/') && !raw.startsWith('//') ? raw : '/'
     await router.replace(target)
   } catch (exc) {
     localError.value = exc instanceof ApiError ? exc.message : '登录失败，请稍后重试'

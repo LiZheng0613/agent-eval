@@ -6,18 +6,21 @@ import hashlib
 import json
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.cases import (
     _add_revision,
+    _enforce_case_workflow_rbac,
     _validate_references,
     _validate_strategy,
 )
 from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.security import get_current_operator
+from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.candidate import CaseCandidate
 from billing_qa.models.enums import RevisionChangeType
@@ -31,6 +34,8 @@ from billing_qa.schemas.ops import (
     CandidatePromoteRequest,
     CandidateUpdate,
 )
+from billing_qa.services.facts import ensure_review_gate
+from billing_qa.services.revision.refs import refresh_template_refs
 
 router = APIRouter(
     prefix="/candidates",
@@ -191,9 +196,18 @@ async def promote_candidate(
     candidate_id: int,
     payload: CandidatePromoteRequest,
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CandidatePromoteOut:
-    candidate = await _get_candidate(db, candidate_id)
+    operator = user.username
+    candidate = (
+        await db.execute(
+            select(CaseCandidate)
+            .where(CaseCandidate.id == candidate_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if candidate is None:
+        raise NotFoundError("候选用例不存在")
     if candidate.status == "PROMOTED" and candidate.promoted_case_id:
         raise ConflictError("候选已转正，不能重复转正")
     if candidate.status == "REJECTED":
@@ -222,10 +236,15 @@ async def promote_candidate(
     if exists:
         raise ConflictError(f"用例编号 {data['code']} 已存在")
 
-    validated = CaseCreate(**data)
+    try:
+        validated = CaseCreate(**data)
+    except PydanticValidationError as exc:
+        raise ValidationError(f"转正用例字段校验失败: {exc.errors()[0].get('msg', exc)}") from exc
     case_data = validated.model_dump()
+    _enforce_case_workflow_rbac(user, case_data)
     await _validate_references(db, case_data)
     _validate_strategy(case_data)
+    ensure_review_gate(case_data)
     case = TestCase(**case_data)
     case.current_version = 1
     case.created_by = operator
@@ -233,6 +252,7 @@ async def promote_candidate(
     db.add(case)
     await db.flush()
     await _add_revision(db, case, RevisionChangeType.CREATE, operator, "候选转正创建")
+    await refresh_template_refs(db)
     candidate.status = "PROMOTED"
     candidate.promoted_case_id = case.id
     candidate.reviewed_by = operator

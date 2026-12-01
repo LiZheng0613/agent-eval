@@ -26,6 +26,7 @@ import statistics
 from dataclasses import dataclass, field
 from datetime import datetime
 from io import BytesIO
+from itertools import pairwise
 from typing import Any
 
 from openpyxl import Workbook
@@ -40,7 +41,6 @@ from billing_qa.services.io.execution_excel import (
     TASK_RESULT_COLUMNS,
     apply_dropdown,
     apply_hyperlinks,
-    bool_text,
     distribution_text,
     exec_url_builder,
     first_value,
@@ -162,7 +162,6 @@ def round_aggregates(rounds: list[RoundData]) -> list[dict[str, Any]]:
         pass_count = dist.PASS
         pass_rate = pass_count / measured * 100 if measured else None
         scores = [score for score in (_round_score(r) for r in rows) if score is not None]
-        latencies = [lat for lat in (_round_latency(r) for r in rows) if lat is not None]
         self_check_count = sum(
             1 for r in rows if r.get("self_check_status_code") == "DONE"
         )
@@ -365,7 +364,7 @@ class CaseStability:
     def fail_rounds_text(self) -> str:
         rounds = [
             f"第 {seq} 轮"
-            for seq, row in zip(self.round_seqs, self.per_round)
+            for seq, row in zip(self.round_seqs, self.per_round, strict=False)
             if row is not None and row.get("status_code") != "PASS"
         ]
         return "、".join(rounds) or "—"
@@ -373,7 +372,7 @@ class CaseStability:
     @property
     def root_rounds_text(self) -> str:
         parts = []
-        for seq, row in zip(self.round_seqs, self.per_round):
+        for seq, row in zip(self.round_seqs, self.per_round, strict=False):
             if row is None or row.get("status_code") == "PASS":
                 continue
             root = row.get("root_cause") or "未收敛"
@@ -450,12 +449,12 @@ def compute_case_stability(
         )
         stability.missing_rounds = [
             seq
-            for seq, row, rd in zip(sequences, per_round, rounds)
+            for seq, row, rd in zip(sequences, per_round, rounds, strict=False)
             if row is None and case_id in (rd.task_case_ids or rd.case_ids)
         ]
         stability.excluded_rounds = [
             seq
-            for seq, row, rd in zip(sequences, per_round, rounds)
+            for seq, row, rd in zip(sequences, per_round, rounds, strict=False)
             if row is None and case_id not in (rd.task_case_ids or rd.case_ids)
         ]
         stability.versions = [
@@ -485,7 +484,7 @@ def compute_case_stability(
         stability.flaky = 0 < stability.passed < stability.measured
 
         # 回归 / 恢复 / 连续失败 / 首末失败（按「全部轮次 × 行数据」顺序）。
-        entries = list(zip(sequences, per_round))
+        entries = list(zip(sequences, per_round, strict=False))
         measured_pairs = [
             (seq, row)
             for seq, row in entries
@@ -553,7 +552,7 @@ def compute_case_stability(
         )
 
         # 末次失败行 + 风险类型（含幸运通过 / 压线通过）。
-        for seq, row in zip(reversed(sequences), reversed(per_round)):
+        for seq, row in zip(reversed(sequences), reversed(per_round), strict=False):
             if row is not None and row.get("status_code") != "PASS":
                 stability.last_failure = row
                 stability.last_failure_round = seq
@@ -619,7 +618,7 @@ def _consistency_text(label: str, values: list[Any]) -> str:
     if len(distinct) == 1:
         return f"{label}：各轮一致（{distinct[0]}）"
     transitions: list[str] = []
-    for previous, current in zip(values, values[1:]):
+    for previous, current in pairwise(values):
         if previous not in (None, "") and current not in (None, "") and previous != current:
             transitions.append(f"{previous} → {current}")
     if transitions:
@@ -973,7 +972,7 @@ def raw_rows(rounds: list[RoundData]) -> list[list[Any]]:
                 sequence if key == "seq" else row.get(key)
                 for key, _label, _width in TASK_RESULT_COLUMNS
             ]
-            rows.append([rd.round_seq, rd.task.code] + values)
+            rows.append([rd.round_seq, rd.task.code, *values])
     return rows
 
 
@@ -1257,8 +1256,10 @@ def build_rounds_xlsx(
     columns = stability_columns(len(rounds))
     rows = stability_rows(stabilities, round_count=len(rounds))
     dynamic = min(len(rounds), MAX_DYNAMIC_ROUND_COLUMNS)
-    color_headers = ("稳定性分级", "执行期间用例变更") + tuple(
-        f"第 {index} 轮状态" for index in range(1, dynamic + 1)
+    color_headers = (
+        "稳定性分级",
+        "执行期间用例变更",
+        *(f"第 {index} 轮状态" for index in range(1, dynamic + 1)),
     )
     write_table(
         stability_sheet,
@@ -1291,7 +1292,8 @@ def build_rounds_xlsx(
         raw_columns = [
             ("全局轮次", "全局轮次", 8),
             ("批次编号", "批次编号", 21),
-        ] + list(TASK_RESULT_COLUMNS)
+            *TASK_RESULT_COLUMNS,
+        ]
         write_table(
             raw_sheet, raw_columns, raw, color_headers=("执行状态", "是否通过")
         )

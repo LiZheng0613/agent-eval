@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.control_store import control_store
+from billing_qa.core.permissions import SYSTEM_ADMIN_CODE
 from billing_qa.core.security import (
     create_access_token,
     create_legacy_access_token,
+    decode_access_token,
     get_current_user,
     load_user_auth,
 )
@@ -103,7 +108,7 @@ async def me(
         roles=sorted(user.roles),
         permissions=sorted(user.permissions),
         must_change_password=must_change,
-        role=min(user.roles) if user.roles else "",
+        role=SYSTEM_ADMIN_CODE if user.is_admin else (min(user.roles) if user.roles else ""),
     )
 
 
@@ -114,13 +119,15 @@ async def update_password(
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
-    _ip, _user_agent, path = _request_meta(request)
+    ip, user_agent, path = _request_meta(request)
     updated = await change_password(
         db,
         user_id=user.id,
         old_password=payload.old_password,
         new_password=payload.new_password,
         actor=user,
+        ip=ip,
+        user_agent=user_agent,
         path=path,
     )
     roles, permissions = await load_user_auth(db, updated.id)
@@ -149,6 +156,17 @@ async def logout(
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
     ip, user_agent, path = _request_meta(request)
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+        if raw_token:
+            token_payload = decode_access_token(raw_token)
+            jti = token_payload.get("jti")
+            exp = token_payload.get("exp")
+            if isinstance(jti, str) and jti:
+                now_ts = datetime.now(UTC).timestamp()
+                ttl = (float(exp) - now_ts) if isinstance(exp, (int, float)) else 3600.0
+                await control_store.revoke_jti(jti, max(60.0, ttl))
     add_audit(
         db,
         actor=user,

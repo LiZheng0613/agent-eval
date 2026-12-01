@@ -5,23 +5,22 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from datetime import datetime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
 from billing_qa.schemas.task import StatusDistribution, TaskMetrics
+from billing_qa.services.engine.state_machine import (
+    EXECUTION_FINISHED_STATUSES,
+    EXECUTION_TERMINAL_STATUSES,
+)
 
-TERMINAL_STATUSES = {
-    "PASS",
-    "FAIL",
-    "ERROR",
-    "MAX_TURNS_EXCEEDED",
-    "REPETITION_ABORT",
-    "ABORTED",
-}
+# 已完成判定状态（不含 ABORTED），与 unfinished_cases 严格互补
+FINISHED_STATUSES = set(EXECUTION_FINISHED_STATUSES)
+# 兼容导出：全部非运行终态（含 ABORTED）
+TERMINAL_STATUSES = set(EXECUTION_TERMINAL_STATUSES)
 
 
 class LatestExecutionSummary(NamedTuple):
@@ -100,34 +99,44 @@ def build_distribution(
     return distribution
 
 
-async def compute_task_metrics(db: AsyncSession, task: BatchTask) -> TaskMetrics:
-    records = await latest_executions(db, task.id)
-    total = task.total_cases or len(task.case_ids or [])
-    finished = len([r for r in records if r.status in TERMINAL_STATUSES])
+async def compute_task_metrics(db: AsyncSession, task: Any) -> TaskMetrics:
+    records = await latest_executions(db, int(task.id))
+    total = int(task.total_cases or len(task.case_ids or []))
+    finished_records = [r for r in records if r.status in FINISHED_STATUSES]
+    finished = len(finished_records)
     distribution = build_distribution(records, total)
 
-    latencies = [float(r.latency_ms) for r in records if r.latency_ms is not None]
-    ttfts = [float(r.ttft_ms) for r in records if r.ttft_ms is not None]
-    turns = [int(r.turns_used) for r in records]
-    scores = [float(r.total_score) for r in records if r.total_score is not None]
+    latencies = [float(r.latency_ms) for r in finished_records if r.latency_ms is not None]
+    ttfts = [float(r.ttft_ms) for r in finished_records if r.ttft_ms is not None]
+    turns = [int(r.turns_used) for r in finished_records if int(r.turns_used or 0) > 0]
+    scores = [float(r.total_score) for r in finished_records if r.total_score is not None]
     simulator_tokens = sum(int(r.simulator_tokens or 0) for r in records)
     judge_tokens = sum(int(r.judge_tokens or 0) for r in records)
     retry_count = len([r for r in records if int(r.attempt_no or 1) > 1])
     env_retry_count = retry_count
-    now = datetime.now()
-    started = task.started_at or task.created_at or now
-    ended = task.finished_at or now
-    elapsed = max((ended - started).total_seconds(), 0.0)
+
+    current_time = datetime.now()
+    started = getattr(task, "started_at", None)
+    if started is None:
+        elapsed = 0.0
+    else:
+        ended = (
+            current_time
+            if str(task.status) == "RUNNING"
+            else (getattr(task, "finished_at", None) or current_time)
+        )
+        elapsed = max((ended - started).total_seconds(), 0.0)
+
     eta: float | None = None
-    if task.status == "RUNNING" and finished > 0 and total > finished:
+    if str(task.status) == "RUNNING" and finished > 0 and total > finished and elapsed > 0:
         eta = round(elapsed / finished * (total - finished), 1)
     throughput = round(finished / elapsed * 60, 2) if elapsed > 0 and finished else 0.0
 
     passed = distribution.PASS
     return TaskMetrics(
-        task_id=task.id,
-        status=task.status,
-        control_state=task.control_state,
+        task_id=int(task.id),
+        status=str(task.status),
+        control_state=str(task.control_state),
         total_cases=total,
         finished_cases=finished,
         progress=round(finished / total * 100, 2) if total else 0.0,
@@ -149,7 +158,7 @@ async def compute_task_metrics(db: AsyncSession, task: BatchTask) -> TaskMetrics
     )
 
 
-def apply_metrics_to_task(task: BatchTask, metrics: TaskMetrics) -> None:
+def apply_metrics_to_task(task: Any, metrics: TaskMetrics) -> None:
     task.finished_cases = metrics.finished_cases
     task.pass_count = metrics.status_distribution.PASS
     task.fail_count = metrics.status_distribution.FAIL + metrics.status_distribution.REPETITION_ABORT

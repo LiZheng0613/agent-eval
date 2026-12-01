@@ -27,25 +27,34 @@ export function pretty(value: unknown): string {
   }
 }
 
-/** 极简 JSON 高亮：先转义再按 token 着色，输出可安全交给 v-html。 */
+/** 极简 JSON 高亮：先对原始 JSON 分词再逐段转义着色，避免 &quot; 破坏匹配且安全防 XSS。 */
 export function highlightJson(value: unknown): string {
   const raw = pretty(value)
   if (!raw) return '<span class="j-nul">—</span>'
-  const escaped = escapeHtml(raw)
-  return escaped.replace(
-    /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
-    (match) => {
-      if (match.startsWith('"')) {
-        if (match.trimEnd().endsWith(':')) {
-          return `<span class="j-key">${match}</span>`
-        }
-        return `<span class="j-str">${match}</span>`
-      }
-      if (match === 'true' || match === 'false') return `<span class="j-bool">${match}</span>`
-      if (match === 'null') return `<span class="j-nul">${match}</span>`
-      return `<span class="j-num">${match}</span>`
-    },
-  )
+  const tokenRe =
+    /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g
+  let out = ''
+  let lastIndex = 0
+  for (const m of raw.matchAll(tokenRe)) {
+    const idx = m.index ?? 0
+    if (idx > lastIndex) out += escapeHtml(raw.slice(lastIndex, idx))
+    const match = m[0]
+    const safe = escapeHtml(match)
+    if (match.startsWith('"')) {
+      out += match.trimEnd().endsWith(':')
+        ? `<span class="j-key">${safe}</span>`
+        : `<span class="j-str">${safe}</span>`
+    } else if (match === 'true' || match === 'false') {
+      out += `<span class="j-bool">${safe}</span>`
+    } else if (match === 'null') {
+      out += `<span class="j-nul">${safe}</span>`
+    } else {
+      out += `<span class="j-num">${safe}</span>`
+    }
+    lastIndex = idx + match.length
+  }
+  if (lastIndex < raw.length) out += escapeHtml(raw.slice(lastIndex))
+  return out
 }
 
 export function byteSize(value: unknown): string {

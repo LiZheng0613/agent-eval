@@ -17,14 +17,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
-from billing_qa.core.exceptions import AppError, ConflictError, NotFoundError, ValidationError
+from billing_qa.core.exceptions import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
     PERMISSION_BY_CODE,
     SYSTEM_ADMIN_CODE,
 )
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.security import hash_password, load_user_auth, verify_password
+from billing_qa.core.security import (
+    hash_password_async,
+    load_user_auth,
+    verify_password_async,
+)
 from billing_qa.models.enums import UserStatus
 from billing_qa.models.user import (
     SysAuditLog,
@@ -65,10 +75,16 @@ def _normalize_username(username: str) -> str:
 
 
 def _generate_temp_password() -> str:
+    """生成 14 位高熵临时密码，确保包含大小写字母与数字且位置随机。"""
     alphabet = string.ascii_letters + string.digits
-    value = "".join(secrets.choice(alphabet) for _ in range(14))
-    # 保证字母和数字同时存在
-    return value[:12] + "A1"
+    chars = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+        *(secrets.choice(alphabet) for _ in range(11)),
+    ]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
 
 
 def add_audit(
@@ -219,7 +235,7 @@ async def authenticate(
         await db.commit()
         raise AppError("账号不可用，请联系系统管理员", code="ACCOUNT_DISABLED", status_code=401)
 
-    if not verify_password(password, user.password_hash):
+    if not await verify_password_async(password, user.password_hash):
         user.failed_login_count += 1
         if user.failed_login_count >= MAX_FAILED_LOGINS:
             user.locked_until = _now() + timedelta(minutes=LOCK_MINUTES)
@@ -360,6 +376,50 @@ async def _viewer_role(db: AsyncSession) -> SysRole:
     return role
 
 
+async def _role_permission_codes(db: AsyncSession, role_ids: list[int]) -> set[str]:
+    if not role_ids:
+        return set()
+    rows = await db.execute(
+        select(SysPermission.code)
+        .join(sys_role_permission, sys_role_permission.c.permission_id == SysPermission.id)
+        .where(sys_role_permission.c.role_id.in_(role_ids))
+    )
+    return set(rows.scalars().all())
+
+
+async def _ensure_can_assign_roles(
+    db: AsyncSession, actor: CurrentUser | None, roles: list[SysRole]
+) -> None:
+    """禁止非系统管理员分配 SYSTEM_ADMIN 或超出自身权限集的角色（防水平/垂直提权）。"""
+    if actor is None or actor.is_admin:
+        return
+    if any(role.code == SYSTEM_ADMIN_CODE for role in roles):
+        raise ForbiddenError("非系统管理员不能分配系统管理员角色")
+    target_perms = await _role_permission_codes(db, [role.id for role in roles])
+    if not target_perms.issubset(actor.permissions):
+        raise ForbiddenError("不能分配超出自身权限范围的角色")
+
+
+def _ensure_can_grant_permissions(
+    actor: CurrentUser | None, permission_codes: list[str]
+) -> None:
+    """禁止非系统管理员向角色授予自身不具备的权限码（防角色提权）。"""
+    if actor is None or actor.is_admin:
+        return
+    if not set(permission_codes).issubset(actor.permissions):
+        raise ForbiddenError("不能授予超出自身权限范围的权限")
+
+
+async def _ensure_can_manage_target_user(
+    db: AsyncSession, actor: CurrentUser | None, target_user_id: int
+) -> None:
+    """非系统管理员不得修改、停用、重置或篡改系统管理员账号。"""
+    if actor is None or actor.is_admin:
+        return
+    if await _is_system_admin(db, target_user_id):
+        raise ForbiddenError("非系统管理员不能操作系管账号")
+
+
 async def create_user(
     db: AsyncSession,
     *,
@@ -387,13 +447,15 @@ async def create_user(
         if role_ids
         else [await _viewer_role(db)]
     )
+    if role_ids:
+        await _ensure_can_assign_roles(db, actor, roles)
     user = SysUser(
         username=username.strip(),
         username_lower=normalized,
         display_name=display_name.strip(),
         email=email,
         phone=phone,
-        password_hash=hash_password(password),
+        password_hash=await hash_password_async(password),
         status=UserStatus.ACTIVE.value,
         must_change_password=True,
         token_version=1,
@@ -439,19 +501,25 @@ async def _is_system_admin(db: AsyncSession, user_id: int) -> bool:
 
 
 async def _count_active_admins(db: AsyncSession, exclude_user_id: int | None = None) -> int:
-    stmt = (
-        select(func.count(func.distinct(SysUser.id)))
-        .select_from(SysUser)
-        .join(sys_user_role, sys_user_role.c.user_id == SysUser.id)
+    # 锁定相关启用状态的管理员行，防止并发禁用/降权把最后一个系统管理员锁死
+    admin_ids_subq = (
+        select(sys_user_role.c.user_id)
         .join(SysRole, SysRole.id == sys_user_role.c.role_id)
+        .where(SysRole.code == SYSTEM_ADMIN_CODE)
+    )
+    stmt = (
+        select(SysUser.id)
         .where(
-            SysRole.code == SYSTEM_ADMIN_CODE,
+            SysUser.id.in_(admin_ids_subq),
             SysUser.status == UserStatus.ACTIVE.value,
         )
+        .order_by(SysUser.id.asc())
+        .with_for_update()
     )
     if exclude_user_id is not None:
         stmt = stmt.where(SysUser.id != exclude_user_id)
-    return (await db.execute(stmt)).scalar_one()
+    rows = (await db.execute(stmt)).scalars().all()
+    return len(rows)
 
 
 async def update_user(
@@ -468,6 +536,7 @@ async def update_user(
     path: str | None = None,
 ) -> SysUser:
     user = await get_user(db, user_id)
+    await _ensure_can_manage_target_user(db, actor, user.id)
     before = {
         "display_name": user.display_name,
         "email": user.email,
@@ -476,9 +545,10 @@ async def update_user(
     }
     if status is not None and status not in {s.value for s in UserStatus}:
         raise ValidationError("无效的账号状态")
-    if status == UserStatus.DISABLED.value:
+    # 无论变更为 DISABLED 还是 LOCKED，都必须触发防自锁与最后一位管理员保护
+    if status is not None and status != UserStatus.ACTIVE.value:
         if actor and actor.id == user.id:
-            raise ConflictError("不能禁用当前登录账号")
+            raise ConflictError("不能停用或锁定当前登录账号")
         if await _is_system_admin(db, user.id) and await _count_active_admins(db, user.id) == 0:
             raise ConflictError("至少保留一个启用状态的系统管理员")
 
@@ -535,7 +605,9 @@ async def set_user_roles(
     user = await get_user(db, user_id)
     if actor and actor.id == user.id:
         raise ConflictError("不能修改自己的角色")
+    await _ensure_can_manage_target_user(db, actor, user.id)
     roles = await _validate_role_ids(db, role_ids)
+    await _ensure_can_assign_roles(db, actor, roles)
     was_admin = await _is_system_admin(db, user.id)
     will_admin = any(role.code == SYSTEM_ADMIN_CODE for role in roles)
     if was_admin and not will_admin and await _count_active_admins(db, user.id) == 0:
@@ -575,8 +647,9 @@ async def reset_password(
     path: str | None = None,
 ) -> str:
     user = await get_user(db, user_id)
+    await _ensure_can_manage_target_user(db, actor, user.id)
     temp = _generate_temp_password()
-    user.password_hash = hash_password(temp)
+    user.password_hash = await hash_password_async(temp)
     user.must_change_password = True
     user.failed_login_count = 0
     user.locked_until = None
@@ -608,6 +681,7 @@ async def unlock_user(
     path: str | None = None,
 ) -> SysUser:
     user = await get_user(db, user_id)
+    await _ensure_can_manage_target_user(db, actor, user.id)
     if user.status == UserStatus.DISABLED.value:
         # 解锁只恢复「锁定」语义；禁用是管理员的明确处置，需走「编辑账号
         # 状态」恢复，不能被解锁接口绕过复活。
@@ -639,12 +713,14 @@ async def change_password(
     old_password: str,
     new_password: str,
     actor: CurrentUser | None,
+    ip: str | None = None,
+    user_agent: str | None = None,
     path: str | None = None,
 ) -> SysUser:
     user = await get_user(db, user_id)
-    if not verify_password(old_password, user.password_hash):
+    if not await verify_password_async(old_password, user.password_hash):
         raise AppError("原密码错误", code="AUTH_FAILED", status_code=400)
-    user.password_hash = hash_password(new_password)
+    user.password_hash = await hash_password_async(new_password)
     user.must_change_password = False
     user.token_version += 1
     add_audit(
@@ -654,6 +730,9 @@ async def change_password(
         action="auth.change_password",
         resource="auth",
         resource_id=user.id,
+        ip=ip,
+        user_agent=user_agent,
+        method="POST",
         path=path,
         status_code=200,
     )
@@ -742,6 +821,7 @@ async def create_role(
         raise ConflictError("角色编码已存在")
     if data_scope not in {"ALL", "ENV", "OWN"}:
         raise ValidationError("无效的数据范围")
+    _ensure_can_grant_permissions(actor, permission_codes)
     permissions = await _validate_permission_codes(db, permission_codes)
     role = SysRole(
         code=code,
@@ -844,6 +924,7 @@ async def set_role_permissions(
         raise NotFoundError("角色不存在")
     if role.code == SYSTEM_ADMIN_CODE:
         raise ConflictError("系统管理员权限固定为全量，不能修改")
+    _ensure_can_grant_permissions(actor, permission_codes)
     permissions = await _validate_permission_codes(db, permission_codes)
     await db.execute(
         delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id)

@@ -1,10 +1,11 @@
-"""任务控制面：Redis 状态标志位（RUNNING / ABORTING / ABORTED），带进程内降级。"""
+"""任务控制面：Redis 状态标志位（RUNNING / ABORTING / ABORTED / FINISHED / FAILED），带进程内降级。"""
 
 from __future__ import annotations
 
 import contextlib
 import json
 import time
+from collections import OrderedDict
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -13,6 +14,9 @@ from billing_qa.core.config import settings
 from billing_qa.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+# 本地降级字典最大容量，防止长周期运行无界增长造成内存泄漏
+_LOCAL_MAX_ENTRIES = 2048
 
 # 只续租自己持有的锁（值等于 token 才 PEXPIRE）
 _RENEW_LOCK_SCRIPT = """
@@ -31,24 +35,46 @@ return 0
 """
 
 
+class ControlStoreError(RuntimeError):
+    """Redis 瞬时通信异常（用于区分「锁已易主」与「网络抖动」）。"""
+
+
 class ControlStore:
-    """Redis 优先；连不上时自动降级为进程内字典，保证单机可运行。"""
+    """Redis 优先；未配置或启动时连不上自动降级为进程内字典，保证单机可运行。
+
+    一旦成功连接 Redis，分布式运行锁操作在 Redis 瞬断时**fail-closed**，不再
+    静默降级为进程内锁，杜绝多实例部署下的脑裂双主。
+    """
 
     def __init__(self) -> None:
         self._redis: aioredis.Redis | None = None
-        self._local: dict[str, str] = {}
-        self._local_hash: dict[str, dict[str, str]] = {}
+        self._local: OrderedDict[str, str] = OrderedDict()
+        self._local_hash: OrderedDict[str, dict[str, str]] = OrderedDict()
         # 进程内运行锁：name -> (token, 过期时刻 monotonic 秒)
         self._local_locks: dict[str, tuple[str, float]] = {}
+        # 进程内已吊销 JWT jti -> 过期时刻 monotonic 秒
+        self._revoked_jtis: OrderedDict[str, float] = OrderedDict()
         self._connected = False
         self._checked = False
 
     @property
     def using_redis(self) -> bool:
-        return self._connected
+        return self._connected and self._redis is not None
+
+    async def ping(self) -> bool:
+        """探测 Redis 实时可用性（供健康检查使用，避免使用陈旧标志）。"""
+        if self._redis is None:
+            return False
+        try:
+            await self._redis.ping()
+            self._connected = True
+            return True
+        except Exception:
+            self._connected = False
+            return False
 
     async def connect(self) -> None:
-        if self._checked:
+        if self._redis is not None and self._connected:
             return
         self._checked = True
         try:
@@ -72,46 +98,67 @@ class ControlStore:
     def _key(self, task_id: int, suffix: str) -> str:
         return f"{settings.redis_key_prefix}task:{task_id}:{suffix}"
 
+    @staticmethod
+    def _bounded_set(store: OrderedDict[str, Any], key: str, value: Any) -> None:
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > _LOCAL_MAX_ENTRIES:
+            store.popitem(last=False)
+
     async def set_state(self, task_id: int, state: str) -> None:
         key = self._key(task_id, "control")
-        self._local[key] = state
         if self._redis is not None:
             try:
                 await self._redis.set(key, state, ex=7 * 24 * 3600)
+                self._connected = True
+                return
             except Exception as exc:
+                self._connected = False
                 logger.warning("写入 Redis 控制位失败: %s", exc)
+        self._bounded_set(self._local, key, state)
 
     async def get_state(self, task_id: int) -> str | None:
         key = self._key(task_id, "control")
         if self._redis is not None:
             try:
                 value = await self._redis.get(key)
-                if value is not None:
-                    return value
+                self._connected = True
+                return value
             except Exception as exc:
+                self._connected = False
                 logger.warning("读取 Redis 控制位失败: %s", exc)
+                # Redis 模式下瞬断时回退本地仅作为应急兜底
+                return self._local.get(key)
         return self._local.get(key)
 
     async def set_progress(self, task_id: int, payload: dict[str, Any]) -> None:
         key = self._key(task_id, "progress")
-        data = {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
-                for k, v in payload.items()}
-        self._local_hash[key] = data
+        data = {
+            k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            for k, v in payload.items()
+        }
         if self._redis is not None:
             try:
                 await self._redis.hset(key, mapping=data)
                 await self._redis.expire(key, 7 * 24 * 3600)
+                self._connected = True
+                return
             except Exception as exc:
+                self._connected = False
                 logger.warning("写入 Redis 进度失败: %s", exc)
+        self._bounded_set(self._local_hash, key, data)
 
     async def get_progress(self, task_id: int) -> dict[str, str]:
         key = self._key(task_id, "progress")
         if self._redis is not None:
             try:
                 data = await self._redis.hgetall(key)
+                self._connected = True
                 if data:
                     return data
+                return {}
             except Exception as exc:
+                self._connected = False
                 logger.warning("读取 Redis 进度失败: %s", exc)
         return self._local_hash.get(key, {})
 
@@ -125,23 +172,44 @@ class ControlStore:
 
     # ------------------------------------------------------------------ #
     # 分布式运行锁：多实例部署下同一任务只允许一个实例执行。
-    # Redis 不可用时降级为进程内锁（带 TTL 语义），单进程行为不变。
+    # Redis 未启用时使用进程内锁（带 TTL 语义），单进程行为不变；
+    # Redis 已启用但运行期瞬断时 fail-closed，避免跨实例脑裂。
     # ------------------------------------------------------------------ #
     def lock_key(self, task_id: int) -> str:
         """任务运行锁的键名。"""
         return f"{settings.redis_key_prefix}lock:task:{task_id}:run"
 
-    async def acquire_lock(self, name: str, token: str, ttl_seconds: float) -> bool:
-        """获取运行锁；已被其他持有者占用时返回 False。"""
+    async def is_locked(self, name: str) -> bool:
+        """判断运行锁当前是否被任意实例持有（供跨实例终止判定使用）。"""
         if self._redis is not None:
             try:
-                return bool(
+                exists = await self._redis.exists(name)
+                self._connected = True
+                return bool(exists)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("查询 Redis 运行锁状态失败: %s", exc)
+                # 保守判定为已持锁，避免跨实例错误覆盖在途任务
+                return True
+        current = time.monotonic()
+        held = self._local_locks.get(name)
+        return held is not None and held[1] > current
+
+    async def acquire_lock(self, name: str, token: str, ttl_seconds: float) -> bool:
+        """获取运行锁；已被其他持有者占用或 Redis 异常时返回 False。"""
+        if self._redis is not None:
+            try:
+                acquired = bool(
                     await self._redis.set(
                         name, token, nx=True, px=max(1, int(ttl_seconds * 1000))
                     )
                 )
+                self._connected = True
+                return acquired
             except Exception as exc:
-                logger.warning("获取 Redis 运行锁失败，降级为进程内锁: %s", exc)
+                self._connected = False
+                logger.warning("获取 Redis 运行锁失败（fail-closed）: %s", exc)
+                return False
         return self._acquire_local_lock(name, token, ttl_seconds)
 
     async def renew_lock(self, name: str, token: str, ttl_seconds: float) -> bool:
@@ -151,9 +219,12 @@ class ControlStore:
                 renewed = await self._redis.eval(
                     _RENEW_LOCK_SCRIPT, 1, name, token, max(1, int(ttl_seconds * 1000))
                 )
+                self._connected = True
                 return bool(renewed)
             except Exception as exc:
-                logger.warning("续租 Redis 运行锁失败，降级为进程内锁: %s", exc)
+                self._connected = False
+                logger.warning("续租 Redis 运行锁发生瞬时异常: %s", exc)
+                raise ControlStoreError(f"Redis renew_lock failed: {exc}") from exc
         return self._renew_local_lock(name, token, ttl_seconds)
 
     async def release_lock(self, name: str, token: str) -> None:
@@ -161,9 +232,12 @@ class ControlStore:
         if self._redis is not None:
             try:
                 await self._redis.eval(_RELEASE_LOCK_SCRIPT, 1, name, token)
+                self._connected = True
                 return
             except Exception as exc:
-                logger.warning("释放 Redis 运行锁失败，降级为进程内锁: %s", exc)
+                self._connected = False
+                logger.warning("释放 Redis 运行锁失败（将等待 TTL 过期）: %s", exc)
+                return
         self._release_local_lock(name, token)
 
     @staticmethod
@@ -193,6 +267,47 @@ class ControlStore:
         held = self._local_locks.get(name)
         if held is not None and held[0] == token:
             self._local_locks.pop(name, None)
+
+    # ------------------------------------------------------------------ #
+    # Token 吊销表（jti denylist）：用于退出登录立即令当前 Token 失效。
+    # ------------------------------------------------------------------ #
+    def _jti_key(self, jti: str) -> str:
+        return f"{settings.redis_key_prefix}auth:revoked:{jti}"
+
+    async def revoke_jti(self, jti: str, ttl_seconds: float) -> None:
+        if not jti:
+            return
+        ttl = max(1, int(ttl_seconds))
+        key = self._jti_key(jti)
+        if self._redis is not None:
+            try:
+                await self._redis.set(key, "1", ex=ttl)
+                self._connected = True
+            except Exception as exc:
+                self._connected = False
+                logger.warning("写入 Redis Token 吊销表失败，降级本地记录: %s", exc)
+        # 无论 Redis 是否成功，本地也保留一份短期吊销记录避免瞬断窗口回放
+        now_mono = time.monotonic()
+        self._bounded_set(self._revoked_jtis, jti, now_mono + ttl)
+
+    async def is_jti_revoked(self, jti: str) -> bool:
+        if not jti:
+            return False
+        now_mono = time.monotonic()
+        local_exp = self._revoked_jtis.get(jti)
+        if local_exp is not None:
+            if local_exp > now_mono:
+                return True
+            self._revoked_jtis.pop(jti, None)
+        if self._redis is not None:
+            try:
+                exists = await self._redis.exists(self._jti_key(jti))
+                self._connected = True
+                return bool(exists)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("查询 Redis Token 吊销表失败: %s", exc)
+        return False
 
 
 control_store = ControlStore()

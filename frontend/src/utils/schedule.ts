@@ -172,6 +172,30 @@ export function isPlanTask(task: BatchTask | null | undefined): boolean {
   return Boolean(task && task.schedule_type !== 'IMMEDIATE')
 }
 
+/** 计划模板容器行（周期计划或多轮定时计划），本身不承载直接执行。 */
+export function isPlanContainerTask(task: BatchTask | null | undefined): boolean {
+  if (!task) return false
+  if (task.schedule_type === 'DAILY' || task.schedule_type === 'WEEKLY') return true
+  return task.schedule_type === 'SCHEDULED' && (task.repeat_rounds ?? 1) > 1
+}
+
+/** 一次性单轮定时任务是否已进入或经历过实际执行（之后按普通执行批次对待）。 */
+export function isExecutedOneShotSchedule(task: BatchTask | null | undefined): boolean {
+  if (!task || task.schedule_type !== 'SCHEDULED') return false
+  if ((task.repeat_rounds ?? 1) > 1) return false
+  return (
+    Boolean(task.started_at) ||
+    ['RUNNING', 'COMPLETED', 'FAILED'].includes(task.status)
+  )
+}
+
+/** 是否仍处于「计划等待/已停计划卡片」视图（已执行过的一次性定时任务不再回退到等待卡片）。 */
+export function isPlanWaitingState(task: BatchTask | null | undefined): boolean {
+  if (!task || !isPlanTask(task)) return false
+  if (isExecutedOneShotSchedule(task)) return false
+  return ['SCHEDULED', 'ABORTED'].includes(task.status)
+}
+
 /** 立即执行的连续多轮同样是一条计划（轮次链）。 */
 export function isContinuousPlanTask(task: BatchTask | null | undefined): boolean {
   return Boolean(

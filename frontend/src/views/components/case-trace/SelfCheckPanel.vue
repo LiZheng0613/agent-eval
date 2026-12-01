@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { SelfCheckResult } from '../../../types'
 import { copyText } from '../../../utils/clipboard'
 import { useToastStore } from '../../../stores/toast'
@@ -41,12 +41,22 @@ function measurePrompt(): void {
   promptOverflow.value = el.scrollHeight > PROMPT_CLAMP + 4
 }
 
-onMounted(() => {
-  void nextTick(measurePrompt)
-  if (typeof ResizeObserver === 'undefined' || !promptBody.value) return
-  promptObserver = new ResizeObserver(() => measurePrompt())
-  promptObserver.observe(promptBody.value)
-})
+watch(
+  promptBody,
+  (el) => {
+    promptObserver?.disconnect()
+    promptObserver = null
+    if (!el) {
+      promptOverflow.value = false
+      return
+    }
+    void nextTick(measurePrompt)
+    if (typeof ResizeObserver === 'undefined') return
+    promptObserver = new ResizeObserver(() => measurePrompt())
+    promptObserver.observe(el)
+  },
+  { flush: 'post', immediate: true },
+)
 
 onBeforeUnmount(() => {
   promptObserver?.disconnect()

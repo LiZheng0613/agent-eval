@@ -25,6 +25,9 @@ const tone = computed(() => {
   if (['RUNNING', 'SANDBOX'].includes(value)) {
     return 'border-indigo-200 bg-indigo-50 text-indigo-700'
   }
+  if (['ABORTING'].includes(value)) {
+    return 'border-amber-200 bg-amber-50 text-amber-700'
+  }
   if (['SCHEDULED'].includes(value)) {
     return 'border-sky-200 bg-sky-50 text-sky-700'
   }
@@ -38,7 +41,7 @@ const dotTone = computed(() => {
   const value = (props.status ?? '').toUpperCase()
   if (['PASS', 'COMPLETED', 'ACTIVE', 'UP', 'GOAL_ACHIEVED'].includes(value)) return 'bg-emerald-500'
   if (['FAIL', 'ERROR', 'FAILED', 'DOWN', 'REPETITION_ABORT'].includes(value)) return 'bg-rose-500'
-  if (['MAX_TURNS_EXCEEDED', 'GIVE_UP'].includes(value)) return 'bg-amber-500'
+  if (['MAX_TURNS_EXCEEDED', 'GIVE_UP', 'ABORTING'].includes(value)) return 'bg-amber-500'
   if (['RUNNING', 'SANDBOX'].includes(value)) return 'bg-indigo-500 animate-pulse'
   return 'bg-slate-400'
 })

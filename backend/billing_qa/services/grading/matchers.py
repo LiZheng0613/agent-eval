@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from billing_qa.schemas.case import FactAtom
@@ -63,7 +64,7 @@ def match_fact(
     if kind == "scalar":
         return _match_scalar(fact, answer, claims, tolerances, is_gate, aliases, vocabulary)
     if kind in {"set", "topk"}:
-        return _match_set(fact, answer, is_gate)
+        return _match_set(fact, answer, is_gate, aliases=aliases)
     if kind == "date":
         return _match_date(fact, answer, claims, is_gate)
     if kind in {"boolean", "text"}:
@@ -136,12 +137,42 @@ def _match_scalar(
     )
 
 
-def _match_set(fact: FactAtom, answer: str, is_gate: bool) -> FactOutcome:
-    aliases = getattr(fact, "aliases", None) or {}
+def _value_variants(
+    value: str,
+    fact_aliases: Any,
+    envelope_aliases: dict[str, list[str]] | None,
+) -> list[str]:
+    """合并包络级别名映射与单条事实别名列表，避免 list 传入 dict.items() 崩溃。"""
+    alias_map: dict[str, list[str]] = {}
+    if isinstance(envelope_aliases, dict):
+        for canonical, alts in envelope_aliases.items():
+            alias_map[str(canonical)] = [str(item) for item in (alts or [])]
+    if isinstance(fact_aliases, dict):
+        for canonical, alts in fact_aliases.items():
+            alias_map.setdefault(str(canonical), []).extend(
+                str(item) for item in (alts or [])
+            )
+    candidates = variants(value, alias_map)
+    if isinstance(fact_aliases, list):
+        for item in fact_aliases:
+            text = str(item or "").strip()
+            if text and text not in candidates:
+                candidates.append(text)
+    return candidates
+
+
+def _match_set(
+    fact: FactAtom,
+    answer: str,
+    is_gate: bool,
+    *,
+    aliases: dict[str, list[str]] | None = None,
+) -> FactOutcome:
+    fact_aliases = getattr(fact, "aliases", None)
     matched: list[str] = []
     missing: list[str] = []
     for value in fact.values:
-        if contains_any(answer, variants(value, aliases)):
+        if contains_any(answer, _value_variants(value, fact_aliases, aliases)):
             matched.append(value)
         else:
             missing.append(value)
@@ -158,6 +189,20 @@ def _match_set(fact: FactAtom, answer: str, is_gate: bool) -> FactOutcome:
     )
 
 
+_DATE_YMD_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?")
+_DATE_YM_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*月?")
+
+
+def _canonical_dates(text: str) -> set[str]:
+    """把文本中的常见日期/账期写法（如 2025年3月5日 / 2025/3/5 / 2025-03-05）归一化为标准 ISO 串。"""
+    found: set[str] = set()
+    for y, m, d in _DATE_YMD_RE.findall(text):
+        found.add(f"{int(y):04d}-{int(m):02d}-{int(d):02d}")
+    for y, m in _DATE_YM_RE.findall(text):
+        found.add(f"{int(y):04d}-{int(m):02d}")
+    return found
+
+
 def _match_date(
     fact: FactAtom,
     answer: str,
@@ -166,7 +211,16 @@ def _match_date(
 ) -> FactOutcome:
     expected = str(fact.value)
     dates = [str(claim.value) for claim in claims if claim.kind == "date"]
-    hit = expected in dates or expected in normalize_text(answer)
+    normalized_expected = normalize_text(expected)
+    expected_canonical = _canonical_dates(expected)
+    answer_canonical = _canonical_dates(answer)
+    for item in dates:
+        answer_canonical.update(_canonical_dates(item))
+    hit = (
+        expected in dates
+        or (bool(normalized_expected) and normalized_expected in normalize_text(answer))
+        or bool(expected_canonical and expected_canonical.issubset(answer_canonical))
+    )
     return FactOutcome(
         fact_id=fact.id,
         kind="date",
@@ -177,6 +231,20 @@ def _match_date(
         reason="" if hit else f"未在答案中找到日期 {expected}",
         is_gate=is_gate,
     )
+
+
+def _as_bool_expectation(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"false", "0", "no", "否", "无", "不"}:
+            return False
+        if lowered in {"true", "1", "yes", "是", "有"}:
+            return True
+    return bool(value)
 
 
 def _match_keyword(fact: FactAtom, answer: str, is_gate: bool) -> FactOutcome:
@@ -195,7 +263,7 @@ def _match_keyword(fact: FactAtom, answer: str, is_gate: bool) -> FactOutcome:
         )
     normalized = normalize_text(answer)
     hits = [item for item in keywords if normalize_text(item) in normalized]
-    expect_present = bool(fact.value) if fact.value is not None else True
+    expect_present = _as_bool_expectation(fact.value)
     passed = bool(hits) == expect_present
     return FactOutcome(
         fact_id=fact.id,
@@ -209,19 +277,28 @@ def _match_keyword(fact: FactAtom, answer: str, is_gate: bool) -> FactOutcome:
     )
 
 
-def match_banned(fact: FactAtom, answer: str) -> str | None:
+def match_banned(
+    fact: FactAtom,
+    answer: str,
+    *,
+    aliases: dict[str, list[str]] | None = None,
+) -> str | None:
     """MustNot 事实：命中即返回被命中的期望值。"""
     if str(fact.kind) in {"set", "topk"}:
+        fact_aliases = getattr(fact, "aliases", None)
         for value in fact.values:
-            if contains_any(answer, variants(value, getattr(fact, "aliases", None) or {})):
+            if contains_any(answer, _value_variants(value, fact_aliases, aliases)):
                 return value
         return None
     if fact.value is None:
         return None
     text = answer or ""
+    fact_aliases = getattr(fact, "aliases", None)
     if str(fact.kind) in {"text", "boolean"}:
-        return find_phrase_violation(text, [str(fact.value)])
-    if contains_any(text, variants(str(fact.value), None)):
+        return find_phrase_violation(
+            text, _value_variants(str(fact.value), fact_aliases, aliases)
+        )
+    if contains_any(text, _value_variants(str(fact.value), fact_aliases, aliases)):
         return str(fact.value)
     return None
 

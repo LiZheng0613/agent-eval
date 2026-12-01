@@ -104,15 +104,25 @@ def build_judge_variables(
             raw_db_data.append(
                 {"turn": item.get("turn_index"), "raw_db_data": item.get("raw_db_data")}
             )
+    case_type = str(snapshot.get("case_type") or "SINGLE")
+    raw_max_turns = snapshot.get("max_turns")
+    if raw_max_turns:
+        effective_max_turns = int(raw_max_turns)
+    elif case_type == "DYNAMIC_MULTI":
+        effective_max_turns = 5
+    elif case_type == "STATIC_MULTI":
+        effective_max_turns = len(snapshot.get("turns") or []) or len(turn_records) or 1
+    else:
+        effective_max_turns = 1
     return {
-        "case_type": snapshot.get("case_type") or "SINGLE",
+        "case_type": case_type,
         "chat_history": format_history(history, style="text"),
         "raw_db_data": json.dumps(raw_db_data, ensure_ascii=False, default=str)
         if raw_db_data
         else "（本轮未采集到白盒取数明细）",
         "expected_answer": build_expected_text(snapshot),
         "actual_turns": len(turn_records),
-        "max_turns": snapshot.get("max_turns") or 1,
+        "max_turns": effective_max_turns,
         "termination_status": termination_status,
     }
 
@@ -286,9 +296,13 @@ async def run_judges(
     outcomes: list[JudgeOutcome] = []
     errors: list[str] = []
     for model, item in zip(models, settled, strict=False):
-        if isinstance(item, BaseException):
+        if isinstance(item, asyncio.CancelledError):
+            raise item
+        if isinstance(item, Exception):
             logger.warning("裁判 %s 调用失败: %s", model.name, item)
             errors.append(f"{model.name}: {item}")
+        elif isinstance(item, BaseException):
+            raise item
         else:
             outcomes.append(item)
     if not outcomes:
@@ -307,8 +321,11 @@ async def run_judges(
 
     if strategy == "VETO":
         passed = all(item.pass_flag for item in outcomes)
+    elif len(outcomes) == 1:
+        # 单裁判时直接尊重裁判自身结论，避免 JudgeResult.pass_flag=False 与聚合 pass=True 矛盾
+        passed = outcomes[0].pass_flag
     else:
-        passed = avg_total >= threshold
+        passed = avg_total >= threshold and any(item.pass_flag for item in outcomes)
 
     # 任一裁判命中数据红线则一票否决，避免平均分稀释严重错误
     if any(item.dimension_scores.get("data_accuracy", 0) <= 0 for item in outcomes):

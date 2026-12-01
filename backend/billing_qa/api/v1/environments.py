@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
@@ -15,10 +16,17 @@ from billing_qa.api.v1.serializers import env_to_out, env_variable_to_out
 from billing_qa.core.authz import require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
-from billing_qa.core.exceptions import ConflictError, NotFoundError, TargetApiError, ValidationError
+from billing_qa.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    TargetApiError,
+    ValidationError,
+)
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
+from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.task import BatchTask
@@ -74,6 +82,14 @@ router = APIRouter(
 def _can_read_secret(user: CurrentUser) -> bool:
     """拥有环境密钥读取权限时才回显明文。"""
     return PermissionCode.ENVIRONMENT_SECRET_READ.value in user.permissions
+
+
+def _url_origin(url: str | None) -> tuple[str, str, int | None]:
+    parsed = urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    return scheme, host, port
 
 
 async def _get_env(db: AsyncSession, env_id: int) -> Environment:
@@ -233,6 +249,32 @@ async def update_environment(
 ) -> EnvironmentOut:
     env = await _get_env(db, env_id)
     data = payload.model_dump(exclude_unset=True)
+    if (
+        "base_url" in data
+        and not _can_read_secret(user)
+        and _url_origin(data.get("base_url")) != _url_origin(env.base_url)
+    ):
+        reuses_basic = (
+            "basic_auth" not in data and bool(env.basic_auth)
+        ) or (
+            payload.basic_auth is not None
+            and not (payload.basic_auth.password or "").strip()
+            and bool(env.basic_auth)
+        )
+        reuses_mtls = (
+            "mtls" not in data and bool(env.mtls)
+        ) or (
+            payload.mtls is not None
+            and (
+                not (payload.mtls.client_cert_pem or "").strip()
+                or not (payload.mtls.client_key_pem or "").strip()
+            )
+            and bool(env.mtls)
+        )
+        if reuses_basic or reuses_mtls:
+            raise ForbiddenError(
+                "无环境密钥读取权限时修改目标地址须重新填写鉴权凭据或先清除原凭据"
+            )
     if "pre_hook" in data:
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
@@ -325,6 +367,7 @@ async def replace_variables(
         else:
             # 掩码值视为未修改，避免前端回写掩码覆盖真实密钥；
             # 已回显明文时按明文比较，允许保存包含 * 的真实值。
+            value_replaced = False
             if item.value is not None:
                 current_plain = decrypt_value(current.value_encrypted) or ""
                 if not (
@@ -332,6 +375,16 @@ async def replace_variables(
                     and item.value != current_plain
                 ):
                     current.value_encrypted = encrypt_value(item.value)
+                    value_replaced = True
+            if (
+                current.is_secret
+                and not item.is_secret
+                and not value_replaced
+                and not _can_read_secret(user)
+            ):
+                raise ForbiddenError(
+                    "无环境密钥读取权限时不能将已有密钥变量降级为明文变量"
+                )
             current.is_secret = item.is_secret
             current.description = item.description
     await db.commit()
@@ -347,14 +400,19 @@ async def replace_variables(
 )
 async def health_check(env_id: int, db: AsyncSession = Depends(get_db)) -> HealthCheckResult:
     env = await _get_env(db, env_id)
-    adapter = TargetApiAdapter(EnvContext.from_orm(env))
+    ctx = EnvContext.from_orm(env)
+    # 外部网络 I/O 前释放数据库只读事务，避免慢接口占满连接池。
+    await db.rollback()
+    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
+    adapter = TargetApiAdapter(ctx)
     try:
         ok, status_code, latency, message = await adapter.health_check()
     finally:
         adapter.close()
+    env = await _get_env(db, env_id)
     env.last_health_status = "UP" if ok else "DOWN"
     env.last_health_latency_ms = latency
-    env.last_health_at = __import__("datetime").datetime.now()
+    env.last_health_at = now()
     env.last_health_message = message[:1000]
     await db.commit()
     return HealthCheckResult(
@@ -451,9 +509,15 @@ def _render_preview_request(
     case_vars: dict[str, Any],
     query: str,
     session_id: str | None,
+    *,
+    mask_keys: set[str] | None = None,
 ) -> tuple[dict[str, Any], Any, list[str], list[str]]:
     """用环境模板 + 用例变量渲染一次请求（不发起真实前置接口）。"""
     variables: dict[str, Any] = dict(ctx.variables)
+    if mask_keys:
+        for key in mask_keys:
+            if key in variables and isinstance(variables[key], str):
+                variables[key] = mask_value(variables[key]) or "***"
     variables.update(case_vars)
     for name in _prehook_variables(ctx):
         # 预览不发起真实前置请求，用占位值让模板可完整渲染
@@ -497,6 +561,7 @@ async def preview_request(
     env_id: int,
     payload: EnvPreviewRequest,
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> EnvPreviewResponse:
     """只读预览：用示例用例的请求变量与会话绑定配置渲染一次请求报文。"""
     env = await _get_env(db, env_id)
@@ -505,11 +570,18 @@ async def preview_request(
         raise NotFoundError("示例用例不存在或已删除")
 
     ctx = EnvContext.from_orm(env)
+    secret_keys = (
+        {item.key for item in env.variables if item.is_secret}
+        if not _can_read_secret(user)
+        else None
+    )
     case_vars = normalize_request_variables(case.request_variables) or {}
     mode = resolve_session_mode(ctx.session_mode)
     query = _preview_query(case)
     session_id = init_session_id(mode, None)
-    headers, body, missing, errors = _render_preview_request(ctx, case_vars, query, session_id)
+    headers, body, missing, errors = _render_preview_request(
+        ctx, case_vars, query, session_id, mask_keys=secret_keys
+    )
 
     warnings: list[str] = []
     unique_errors = list(dict.fromkeys(errors))
@@ -543,6 +615,7 @@ async def debug_chat(
     env_id: int,
     payload: EnvDebugChatRequest,
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> EnvDebugChatResult:
     """探活调试：选一条用例把消息直发目标环境，仅回显报文，不写执行记录。"""
     env = await _get_env(db, env_id)
@@ -551,15 +624,24 @@ async def debug_chat(
         raise NotFoundError("调试用例不存在或已删除")
 
     ctx = EnvContext.from_orm(env)
+    secret_keys = (
+        {item.key for item in env.variables if item.is_secret}
+        if not _can_read_secret(user)
+        else None
+    )
     case_vars = normalize_request_variables(case.request_variables) or {}
     mode = resolve_session_mode(ctx.session_mode)
     query = (payload.query or "").strip() or _preview_query(case)
     if not query:
         raise ValidationError("调试消息内容不能为空")
     session_id = init_session_id(mode, None)
+    # 发起外部调试请求前释放数据库事务连接
+    await db.rollback()
 
     # 无论本次调用成败，都回显渲染后的请求报文，便于排查模板/鉴权/变量问题
-    headers, body, _, _ = _render_preview_request(ctx, case_vars, query, session_id)
+    headers, body, _, _ = _render_preview_request(
+        ctx, case_vars, query, session_id, mask_keys=secret_keys
+    )
     request_preview = {
         "method": ctx.api_method,
         "url": ctx.chat_url,
@@ -567,6 +649,7 @@ async def debug_chat(
         "body": body,
     }
 
+    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
     adapter = TargetApiAdapter(ctx)
     started = time.perf_counter()
     result: Any = None
@@ -590,8 +673,8 @@ async def debug_chat(
             await adapter.aclose()
         finally:
             adapter.close()
-    if result is not None and result.request_payload:
-        # 成功时用真实发送的报文（含前置接口注入的变量）覆盖预渲染结果
+    if result is not None and result.request_payload and not secret_keys:
+        # 仅在无敏感变量或具备密钥读取权限时，才用真实发送报文覆盖脱敏预览
         request_preview = result.request_payload
     latency = (
         result.latency_ms if result is not None else round((time.perf_counter() - started) * 1000, 2)

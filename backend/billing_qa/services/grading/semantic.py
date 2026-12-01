@@ -55,7 +55,11 @@ async def enhance_degraded_facts(
             outcome.reason = "语义等价判定通过"
             notes.append(f"事实 {outcome.fact_id} 经语义判定放行")
         else:
-            notes.append(f"事实 {outcome.fact_id} 语义判定不等价，仍按降级处理（不误杀）")
+            # 高置信度明确不等价时收敛为真实失败（模型不可用/低置信度已返回 None 保持降级）
+            outcome.passed = False
+            outcome.degraded = False
+            outcome.reason = "语义判定与期望不等价"
+            notes.append(f"事实 {outcome.fact_id} 语义判定不等价，判为未命中")
     return notes
 
 

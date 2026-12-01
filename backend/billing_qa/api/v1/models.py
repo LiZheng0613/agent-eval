@@ -14,7 +14,12 @@ from billing_qa.api.v1.serializers import model_to_out
 from billing_qa.core.authz import require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
-from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
+from billing_qa.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_user
@@ -53,9 +58,19 @@ router = APIRouter(
 )
 
 
-def _can_read_secret(user: CurrentUser) -> bool:
+def _can_read_secret(user: object) -> bool:
     """拥有模型密钥读取权限时才回显明文。"""
-    return PermissionCode.MODEL_SECRET_READ.value in user.permissions
+    return isinstance(user, CurrentUser) and (
+        PermissionCode.MODEL_SECRET_READ.value in user.permissions
+    )
+
+
+def _url_origin(url: str | None) -> tuple[str, str, int | None]:
+    parsed = urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    return scheme, host, port
 
 
 async def _get_model(db: AsyncSession, model_id: int) -> ModelConfig:
@@ -204,7 +219,9 @@ async def create_model(
     dependencies=[Depends(require_permission("model:write"))],
 )
 async def opencode_catalog(
-    payload: OpenCodeCatalogRequest, db: AsyncSession = Depends(get_db)
+    payload: OpenCodeCatalogRequest,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> OpenCodeCatalogOut:
     serve_url = payload.serve_url
     serve_port = payload.serve_port
@@ -212,20 +229,32 @@ async def opencode_catalog(
     password = payload.serve_password
     directory = payload.opencode_directory
 
-    # 编辑既有模型时允许留空密码，复用库中已加密的凭据。
+    # 编辑既有模型时允许留空密码，仅在目标地址源一致或具备密钥读权限时复用库中加密凭据，
+    # 防止无 secret_read 权限者通过替换 serve_url 将库内密码发送到受控主机。
     if payload.model_id is not None:
         stored = await db.get(ModelConfig, payload.model_id)
         if stored is not None and stored.connection_type == ModelConnectionType.OPENCODE_SERVE.value:
+            stored_base = _compose_serve_base(stored.serve_url or "", stored.serve_port or 4096)
             serve_url = serve_url or stored.serve_url
             serve_port = serve_port or stored.serve_port
             username = username or stored.serve_username
             directory = directory or stored.opencode_directory
+            target_base = _compose_serve_base(serve_url or "", serve_port or 4096)
             if not password:
-                password = decrypt_value(stored.serve_password_encrypted)
+                if _can_read_secret(user) or _url_origin(target_base) == _url_origin(stored_base):
+                    password = decrypt_value(stored.serve_password_encrypted)
+                elif stored.serve_password_encrypted:
+                    raise ForbiddenError(
+                        "无模型密钥读取权限时变更 OpenCode 地址须重新填写访问密码"
+                    )
 
     if not serve_url:
         raise ValidationError("请先填写 OpenCode Serve 地址")
 
+    # 外部 HTTP 请求前释放 DB 连接
+    if hasattr(db, "rollback"):
+        await db.rollback()
+    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
     base_url = _compose_serve_base(serve_url, serve_port or 4096)
     catalog = await fetch_opencode_catalog(
         base_url,
@@ -283,6 +312,12 @@ async def update_model(
     user: CurrentUser = Depends(get_current_user),
 ) -> ModelConfigOut:
     model = await _get_model(db, model_id)
+    old_base_url = model.base_url
+    old_serve_base = (
+        _compose_serve_base(model.serve_url, model.serve_port or 4096)
+        if model.serve_url
+        else None
+    )
     data = payload.model_dump(exclude_unset=True, exclude={"api_key", "serve_password"})
     final_role = data.get("role", model.role)
     if isinstance(final_role, ModelRole):
@@ -297,10 +332,14 @@ async def update_model(
     for key, value in data.items():
         setattr(model, key, value)
     _apply_connection_defaults(model)
+
+    api_key_replaced = False
     if payload.api_key is not None:
         current_key = decrypt_value(model.api_key_encrypted) or ""
         if not (payload.api_key == mask_value(current_key) and payload.api_key != current_key):
             model.api_key_encrypted = encrypt_value(payload.api_key)
+            api_key_replaced = True
+    serve_password_replaced = False
     if payload.serve_password is not None:
         current_password = decrypt_value(model.serve_password_encrypted) or ""
         if not (
@@ -308,6 +347,22 @@ async def update_model(
             and payload.serve_password != current_password
         ):
             model.serve_password_encrypted = encrypt_value(payload.serve_password)
+            serve_password_replaced = True
+
+    if not _can_read_secret(user):
+        new_serve_base = (
+            _compose_serve_base(model.serve_url, model.serve_port or 4096)
+            if model.serve_url
+            else None
+        )
+        base_changed = old_base_url and _url_origin(model.base_url) != _url_origin(old_base_url)
+        serve_changed = (
+            old_serve_base and new_serve_base and _url_origin(new_serve_base) != _url_origin(old_serve_base)
+        )
+        if base_changed and model.api_key_encrypted and not api_key_replaced:
+            raise ForbiddenError("无模型密钥读取权限时修改服务地址须重新填写 API Key")
+        if serve_changed and model.serve_password_encrypted and not serve_password_replaced:
+            raise ForbiddenError("无模型密钥读取权限时修改 OpenCode 地址须重新填写访问密码")
     await db.commit()
     await db.refresh(model)
     invalidate_model_cache()
@@ -361,14 +416,19 @@ async def delete_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Mes
 )
 async def test_model(model_id: int, db: AsyncSession = Depends(get_db)) -> ModelTestResult:
     model = await _get_model(db, model_id)
+    connection_type = model.connection_type
     context = ModelContext.from_orm(model)
+    # 发起外部 LLM 连通性测试前释放 DB 连接
+    if hasattr(db, "rollback"):
+        await db.rollback()
+    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
     started = time.perf_counter()
     try:
         async with LLMClient(context) as client:
             result = await client.ping()
         return ModelTestResult(
             ok=True,
-            connection_type=model.connection_type,
+            connection_type=connection_type,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             content=result.content[:500],
             prompt_tokens=result.prompt_tokens,
@@ -378,7 +438,7 @@ async def test_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Model
     except Exception as exc:
         return ModelTestResult(
             ok=False,
-            connection_type=model.connection_type,
+            connection_type=connection_type,
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             message=f"{type(exc).__name__}: {exc}",
         )

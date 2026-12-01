@@ -14,7 +14,8 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -28,8 +29,9 @@ logger = get_logger(__name__)
 
 
 class LLMError(AppError):
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, retryable: bool = True):
         super().__init__(message, code="LLM_ERROR", status_code=502)
+        self.retryable = retryable
 
 
 class _LegacyOpenCodeApi(Exception):
@@ -124,16 +126,42 @@ class _RpmLimiter:
             await asyncio.sleep(max(delay, 0.01))
 
 
-_LIMITERS: dict[tuple[str, str, int], _RpmLimiter] = {}
+_LOOP_LIMITERS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, int], _RpmLimiter]
+] = WeakKeyDictionary()
+_MAX_LIMITERS_PER_LOOP = 256
 
 
 def _get_limiter(model: ModelContext) -> _RpmLimiter:
-    key = (model.base_url, model.model_name, model.rpm_limit)
-    limiter = _LIMITERS.get(key)
+    endpoint = model.serve_url or model.base_url or ""
+    model_key = model.opencode_model or model.model_name or ""
+    key = (endpoint, model_key, int(model.rpm_limit or 1))
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _RpmLimiter(model.rpm_limit)
+    bucket = _LOOP_LIMITERS.get(loop)
+    if bucket is None:
+        bucket = {}
+        _LOOP_LIMITERS[loop] = bucket
+    limiter = bucket.get(key)
     if limiter is None:
+        if len(bucket) >= _MAX_LIMITERS_PER_LOOP:
+            bucket.clear()
         limiter = _RpmLimiter(model.rpm_limit)
-        _LIMITERS[key] = limiter
+        bucket[key] = limiter
     return limiter
+
+
+def _safe_json(response: httpx.Response, action: str) -> Any:
+    """安全解析 JSON，网关 HTML 错误页或截断响应转为可重试 LLMError。"""
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise LLMError(
+            f"{action}返回非合法 JSON（HTTP {response.status_code}）: {response.text[:200]}",
+            retryable=True,
+        ) from exc
 
 
 def _parse_sse_line(line: str) -> dict[str, Any] | None:
@@ -154,7 +182,11 @@ def _parse_sse_line(line: str) -> dict[str, Any] | None:
 def _ensure_ok(response: httpx.Response, action: str) -> None:
     if response.status_code < 400:
         return
-    raise LLMError(f"{action}失败 HTTP {response.status_code}: {response.text[:300]}")
+    retryable = response.status_code == 429 or response.status_code >= 500
+    raise LLMError(
+        f"{action}失败 HTTP {response.status_code}: {response.text[:300]}",
+        retryable=retryable,
+    )
 
 
 class LLMClient:
@@ -191,15 +223,18 @@ class LLMClient:
 
     @property
     def opencode_base_url(self) -> str:
-        """OpenCode Serve 根地址（地址 + 端口）。"""
+        """OpenCode Serve 根地址（地址 + 端口，正确保留子路径）。"""
         base = (self.model.serve_url or self.model.base_url or "").rstrip("/")
         if not base:
-            raise LLMError("OpenCode Serve 未配置地址")
+            raise LLMError("OpenCode Serve 未配置地址", retryable=False)
         if self.model.serve_port:
-            netloc = urlsplit(base).netloc
-            # 已是 host:port 形式时不再重复拼接（兼容 IPv6）
-            if ":" not in netloc.rsplit("]", 1)[-1]:
-                base = f"{base}:{self.model.serve_port}"
+            parts = urlsplit(base)
+            netloc = parts.netloc
+            if netloc and ":" not in netloc.rsplit("]", 1)[-1]:
+                new_netloc = f"{netloc}:{self.model.serve_port}"
+                base = urlunsplit(
+                    (parts.scheme, new_netloc, parts.path, parts.query, parts.fragment)
+                ).rstrip("/")
         return base
 
     def _http(self) -> httpx.AsyncClient:
@@ -289,28 +324,36 @@ class LLMClient:
                     logger.warning("LLM 可重试错误(第 %d 次): HTTP %s", attempt + 1, response.status_code)
                 elif response.status_code >= 400:
                     raise LLMError(
-                        f"模型服务返回 HTTP {response.status_code}: {response.text[:300]}"
+                        f"模型服务返回 HTTP {response.status_code}: {response.text[:300]}",
+                        retryable=False,
                     )
                 else:
-                    return self._parse_response(response, latency)
+                    try:
+                        return self._parse_response(response, latency)
+                    except LLMError as exc:
+                        if not exc.retryable:
+                            raise
+                        last_error = exc
+                        logger.warning("LLM 响应解析异常(第 %d 次): %s", attempt + 1, exc)
             if attempt < self.model.max_retries:
                 backoff = min(2**attempt, 8) * (1 + random.random() * 0.2)
                 await asyncio.sleep(backoff)
         raise LLMError(f"模型调用失败（已重试 {self.model.max_retries} 次）: {last_error}")
 
     def _parse_response(self, response: httpx.Response, latency: float) -> LLMResult:
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise LLMError("模型响应不是合法 JSON") from exc
+        data = _safe_json(response, "模型响应")
+        if not isinstance(data, dict):
+            raise LLMError(f"模型响应不是 JSON 对象: {str(data)[:300]}", retryable=True)
         choices = data.get("choices") or []
-        if not choices:
-            raise LLMError(f"模型响应缺少 choices: {str(data)[:300]}")
-        message = choices[0].get("message") or {}
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LLMError(f"模型响应缺少有效 choices: {str(data)[:300]}", retryable=True)
+        message = choices[0].get("message")
+        message = message if isinstance(message, dict) else {}
         content = message.get("content")
         if content is None:
             content = choices[0].get("text") or ""
-        usage = data.get("usage") or {}
+        usage = data.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
         return LLMResult(
             content=str(content),
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
@@ -358,6 +401,8 @@ class LLMClient:
                         logger.info("OpenCode Serve 不支持 v1 会话接口，回退旧版 SSE 流程")
                 return await self._opencode_once(prompt, use_json, started)
             except (httpx.HTTPError, LLMError) as exc:
+                if isinstance(exc, LLMError) and not exc.retryable:
+                    raise
                 last_error = exc
                 logger.warning("OpenCode 调用失败(第 %d 次): %s", attempt + 1, exc)
                 if attempt < self.model.max_retries:
@@ -444,7 +489,7 @@ class LLMClient:
             if created.status_code in (404, 405):
                 raise _LegacyOpenCodeApi()
             _ensure_ok(created, "创建 OpenCode 会话")
-            session = self._unwrap_data(created.json())
+            session = self._unwrap_data(_safe_json(created, "创建 OpenCode 会话"))
             session_id = str(session.get("id") or "")
             if not session_id:
                 raise LLMError(f"OpenCode 未返回 sessionID: {created.text[:300]}")
@@ -469,7 +514,7 @@ class LLMClient:
                     json=payload,
                 )
                 _ensure_ok(response, "发送 OpenCode 提示")
-                data = self._unwrap_data(response.json())
+                data = self._unwrap_data(_safe_json(response, "OpenCode 消息响应"))
             finally:
                 try:
                     await client.delete(f"{base}/session/{session_id}", params=params)
@@ -479,10 +524,9 @@ class LLMClient:
         info = data.get("info") or {}
         if isinstance(info, dict) and info.get("error"):
             error = info["error"]
+            err_data = error.get("data") if isinstance(error, dict) else None
             message = (
-                error.get("data", {}).get("message")
-                if isinstance(error, dict)
-                else None
+                err_data.get("message") if isinstance(err_data, dict) else None
             ) or str(error)
             raise LLMError(f"OpenCode 会话执行失败: {message}")
         parts = data.get("parts") or []
@@ -519,10 +563,16 @@ class LLMClient:
         if not raw:
             return None
         if "/" not in raw:
-            raise LLMError("opencode_model 需为 provider/model 格式，例如 anthropic/claude-sonnet-4")
+            raise LLMError(
+                "opencode_model 需为 provider/model 格式，例如 anthropic/claude-sonnet-4",
+                retryable=False,
+            )
         provider, model_id = raw.split("/", 1)
         if not provider or not model_id:
-            raise LLMError("opencode_model 需为 provider/model 格式，例如 anthropic/claude-sonnet-4")
+            raise LLMError(
+                "opencode_model 需为 provider/model 格式，例如 anthropic/claude-sonnet-4",
+                retryable=False,
+            )
         return {"providerID": provider, "id": model_id}
 
     async def _opencode_once(
@@ -533,7 +583,8 @@ class LLMClient:
         async with httpx.AsyncClient(timeout=timeout, auth=self._opencode_auth()) as client:
             created = await client.post(f"{base}/api/session", json=self._session_payload())
             _ensure_ok(created, "创建 OpenCode 会话")
-            session_id = created.json().get("id")
+            created_data = _safe_json(created, "创建 OpenCode 会话")
+            session_id = created_data.get("id") if isinstance(created_data, dict) else None
             if not session_id:
                 raise LLMError(f"OpenCode 未返回 sessionID: {created.text[:300]}")
 
@@ -631,8 +682,12 @@ class LLMClient:
 
                         if succeeded and ended_texts:
                             break
-        except TimeoutError:
+        except TimeoutError as exc:
             logger.warning("OpenCode 事件流等待超时: session=%s", session_id)
+            raise LLMError(
+                f"OpenCode 事件流等待超时（{self.model.timeout_seconds}s）",
+                retryable=True,
+            ) from exc
 
         if failed:
             raise LLMError(f"OpenCode 会话执行失败: {failed}")
@@ -667,7 +722,11 @@ class LLMClient:
             return "", 0, 0, ""
         if response.status_code >= 400:
             return "", 0, 0, ""
-        items = (response.json() or {}).get("data") or []
+        try:
+            body = response.json()
+        except ValueError:
+            return "", 0, 0, ""
+        items = (body if isinstance(body, dict) else {}).get("data") or []
         for item in reversed(items):
             if item.get("type") != "assistant":
                 continue

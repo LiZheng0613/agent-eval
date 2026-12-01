@@ -36,20 +36,25 @@ def split_keywords(keyword: str | None, *, limit: int = MAX_KEYWORD_TERMS) -> li
     return terms
 
 
+def _escape_like(term: str) -> str:
+    """转义 LIKE 通配符，避免用户输入 % / _ / \\ 触发全表通配或误匹配。"""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def keyword_condition(
     columns: Sequence[Any], keyword: str | None
 ) -> ColumnElement[bool] | None:
     """构造「任一分号分隔关键词命中任一列」的过滤条件。
 
     多个关键词之间是 OR 关系，便于一次性搜索多个目标；单个关键词内部仍按
-    ``LIKE %keyword%`` 做模糊匹配，与原有行为保持一致。
+    ``LIKE %keyword%`` 做模糊匹配，并转义通配符字面量。
     """
     terms = split_keywords(keyword)
     if not terms:
         return None
     return or_(
         *(
-            or_(*(column.ilike(f"%{term}%") for column in columns))
+            or_(*(column.ilike(f"%{_escape_like(term)}%", escape="\\") for column in columns))
             for term in terms
         )
     )

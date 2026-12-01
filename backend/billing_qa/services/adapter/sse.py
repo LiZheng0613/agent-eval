@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +13,8 @@ from billing_qa.core.logging import get_logger
 
 logger = get_logger(__name__)
 MAX_FRAMES = 300
+# 超长流式响应时保留头部元数据帧（如首帧 session_id/intent/sql）+ 最新尾部帧
+_HEAD_KEEP_FRAMES = 10
 
 
 @dataclass
@@ -23,11 +27,12 @@ class SseResult:
 
 
 def _deep_merge(base: dict[str, Any], other: dict[str, Any]) -> None:
+    """深拷贝合并元数据字典，避免原地修改历史 frames 中的嵌套 dict。"""
     for key, value in other.items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):
             _deep_merge(base[key], value)
         else:
-            base[key] = value
+            base[key] = copy.deepcopy(value)
 
 
 def _extract_delta_text(payload: Any) -> str | None:
@@ -38,15 +43,16 @@ def _extract_delta_text(payload: Any) -> str | None:
         return None
     choices = payload.get("choices")
     if isinstance(choices, list) and choices:
-        first = choices[0] or {}
-        for holder in ("delta", "message"):
-            node = first.get(holder)
-            if isinstance(node, dict):
-                content = node.get("content")
-                if isinstance(content, str) and content:
-                    return content
-        if isinstance(first.get("text"), str) and first["text"]:
-            return first["text"]
+        first = choices[0]
+        if isinstance(first, dict):
+            for holder in ("delta", "message"):
+                node = first.get(holder)
+                if isinstance(node, dict):
+                    content = node.get("content")
+                    if isinstance(content, str) and content:
+                        return content
+            if isinstance(first.get("text"), str) and first["text"]:
+                return first["text"]
     # 部分问账系统直接把增量放在 data.content / data.text
     data = payload.get("data")
     if isinstance(data, dict):
@@ -57,12 +63,26 @@ def _extract_delta_text(payload: Any) -> str | None:
     return None
 
 
-def _merge_frame(result: SseResult, payload: Any) -> None:
+def _merge_frame(
+    result: SseResult,
+    payload: Any,
+    *,
+    head_frames: list[Any] | None = None,
+    tail_frames: deque[Any] | None = None,
+) -> None:
     if not isinstance(payload, dict):
         return
-    result.frames.append(payload)
-    if len(result.frames) > MAX_FRAMES:
-        result.frames = result.frames[-MAX_FRAMES:]
+    if head_frames is not None and tail_frames is not None:
+        if len(head_frames) < _HEAD_KEEP_FRAMES:
+            head_frames.append(payload)
+        else:
+            tail_frames.append(payload)
+    else:
+        result.frames.append(payload)
+        if len(result.frames) > MAX_FRAMES:
+            result.frames = result.frames[:_HEAD_KEEP_FRAMES] + result.frames[
+                -(MAX_FRAMES - _HEAD_KEEP_FRAMES) :
+            ]
     _deep_merge(result.merged_metadata, payload)
 
 
@@ -75,31 +95,36 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
     data_buffer: list[str] = []
     event_name: str | None = None
     content_parts: list[str] = []
+    head_frames: list[Any] = []
+    tail_frames: deque[Any] = deque(maxlen=MAX_FRAMES - _HEAD_KEEP_FRAMES)
+    raw_lines_buf: deque[str] = deque(maxlen=MAX_FRAMES)
 
     def dispatch() -> None:
         nonlocal data_buffer, event_name
         if not data_buffer:
             event_name = None
             return
-        data_str = "\n".join(data_buffer).strip()
+        raw_joined = "\n".join(data_buffer)
         data_buffer = []
         current_event = event_name
         event_name = None
-        if not data_str or data_str == "[DONE]":
+        trimmed = raw_joined.strip()
+        if not trimmed or trimmed == "[DONE]":
             return
         payload: Any
         try:
-            payload = json.loads(data_str)
+            payload = json.loads(trimmed)
         except json.JSONDecodeError:
-            payload = data_str
+            # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
+            payload = raw_joined
         if not isinstance(payload, dict):
             text = payload if isinstance(payload, str) else str(payload)
             if text and current_event not in {"metadata", "meta"}:
                 _append_content(result, content_parts, text, started_at)
-            result.raw_lines.append(data_str)
+            raw_lines_buf.append(trimmed)
             return
-        result.raw_lines.append(data_str)
-        _merge_frame(result, payload)
+        raw_lines_buf.append(trimmed)
+        _merge_frame(result, payload, head_frames=head_frames, tail_frames=tail_frames)
         delta = _extract_delta_text(payload)
         if delta and current_event not in {"metadata", "meta"}:
             _append_content(result, content_parts, delta, started_at)
@@ -112,15 +137,24 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
             # 心跳/注释行
             continue
         if line.startswith("data:"):
-            data_buffer.append(line[5:].lstrip())
+            # WHATWG SSE 规范：仅剥离冒号后的至多一个空格，保留正文前导空白
+            value = line[6:] if line.startswith("data: ") else line[5:]
+            data_buffer.append(value)
         elif line.startswith("event:"):
             event_name = line[6:].strip()
         elif line.startswith(("id:", "retry:")):
             continue
         else:
-            # 容错：部分服务端直接返回裸 JSON 行
-            data_buffer.append(line.strip())
+            # 容错：部分服务端直接返回裸 NDJSON 行（无空行分隔）
+            stripped_line = line.strip()
+            if data_buffer and stripped_line.startswith("{"):
+                dispatch()
+            data_buffer.append(stripped_line)
+            if stripped_line.startswith("{") and stripped_line.endswith("}"):
+                dispatch()
     dispatch()
+    result.frames = [*head_frames, *tail_frames]
+    result.raw_lines = list(raw_lines_buf)
     result.content = "".join(content_parts).strip()
     return result
 

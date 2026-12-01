@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from copy import deepcopy
-from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
@@ -29,10 +29,17 @@ from billing_qa.api.v1.tasks import (
 )
 from billing_qa.core.authz import require_module_access, require_permission
 from billing_qa.core.config import settings
-from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
+from billing_qa.core.context import CurrentUser
+from billing_qa.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from billing_qa.core.logging import get_logger
+from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.security import get_current_operator
+from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.enums import (
@@ -140,6 +147,9 @@ router = APIRouter(
 
 logger = get_logger(__name__)
 
+# 批量导入单文件体积上限（20 MB），防止超大上传撑爆内存
+_MAX_IMPORT_BYTES = 20 * 1024 * 1024
+
 # 已评审通过后修改这些字段会让旧评审结论失效，需要自动退回待评审
 _AUTO_RETURN_FIELDS = {
     "grading_mode",
@@ -157,6 +167,29 @@ _AUTO_RETURN_FIELDS = {
     "response_contract",
     "plan_spec",
 }
+
+
+def _enforce_case_workflow_rbac(
+    user: CurrentUser,
+    data: dict[str, Any],
+    *,
+    existing: TestCase | None = None,
+) -> None:
+    """防止绕过 /review 与 /freeze 接口直接写入评审结论或数据集冻结版本。"""
+    if "review_status" in data and data["review_status"] is not None:
+        target_status = str(data["review_status"]).upper()
+        if (
+            target_status in {"APPROVED", "REJECTED"}
+            and PermissionCode.CASE_REVIEW.value not in user.permissions
+        ):
+            raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
+    if "dataset_version" in data and data["dataset_version"] is not None:
+        current_version = existing.dataset_version if existing is not None else None
+        if (
+            data["dataset_version"] != current_version
+            and PermissionCode.CASE_FREEZE.value not in user.permissions
+        ):
+            raise ForbiddenError("设置或修改数据集版本需要 case:freeze 权限")
 
 
 # ---------------------------------------------------------------------- #
@@ -382,14 +415,16 @@ async def list_cases(
 async def create_case(
     payload: CaseCreate,
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaseOut:
+    operator = user.username
     exists = (
         await db.execute(select(TestCase.id).where(TestCase.code == payload.code))
     ).scalar_one_or_none()
     if exists:
         raise ConflictError(f"用例编号 {payload.code} 已存在")
     data = payload.model_dump()
+    _enforce_case_workflow_rbac(user, data)
     await _validate_references(db, data)
     _validate_strategy(data)
     ensure_review_gate(data)
@@ -461,10 +496,13 @@ async def export_cases(
         keyword=keyword,
     )
     id_list: list[int] = []
-    if ids:
-        id_list = [int(item) for item in ids.split(",") if item.strip().isdigit()]
-        if id_list:
-            conditions.append(TestCase.id.in_(id_list))
+    if ids is not None and ids.strip():
+        parts = [item.strip() for item in ids.split(",") if item.strip()]
+        invalid = [item for item in parts if not (item.isascii() and item.isdigit()) or int(item) <= 0]
+        if invalid:
+            raise ValidationError(f"ids 参数包含非法编号: {', '.join(invalid[:5])}")
+        id_list = [int(item) for item in parts]
+        conditions.append(TestCase.id.in_(id_list))
     cases = (
         await db.execute(select(TestCase).where(*conditions).order_by(TestCase.id.asc()))
     ).scalars().all()
@@ -483,23 +521,22 @@ async def export_cases(
     }
 
     if format == "xlsx":
-        content = export_cases_xlsx(
-            _build_excel_rows(cases, env_map, template_map, model_map)
-        )
+        rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
+        content = await asyncio.to_thread(export_cases_xlsx, rows_for_xlsx)
         return Response(
             content=content,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": 'attachment; filename="test_cases.xlsx"'},
         )
 
-    now = datetime.now()
+    exported_at = now()
     payload = build_export_payload(
         cases,
         env_map=env_map,
         template_map=template_map,
         model_map=model_map,
         exported_by=operator,
-        exported_at=now.isoformat(timespec="seconds"),
+        exported_at=exported_at.isoformat(timespec="seconds"),
         filters={
             "case_type": case_type.value if case_type else None,
             "status": status,
@@ -512,7 +549,7 @@ async def export_cases(
         },
     )
     body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-    filename = f"test_cases_{now.strftime('%Y%m%d_%H%M')}.json"
+    filename = f"test_cases_{exported_at.strftime('%Y%m%d_%H%M')}.json"
     return Response(
         content=body,
         media_type="application/json",
@@ -533,18 +570,21 @@ async def import_cases(
         default="upsert", description="code 已存在时的处理策略"
     ),
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> ImportResult:
-    raw = await file.read()
+    operator = user.username
+    raw = await file.read(_MAX_IMPORT_BYTES + 1)
+    if len(raw) > _MAX_IMPORT_BYTES:
+        raise ValidationError("导入文件大小不能超过 20MB")
     filename = (file.filename or "").lower()
     warnings: list[str] = []
     if filename.endswith((".xlsx", ".xlsm")):
-        records = parse_excel(raw)
+        records = await asyncio.to_thread(parse_excel, raw)
         warnings.append(
             "已按 Excel 兼容模式导入；推荐使用 JSON 格式以获得版本化信封与逐条告警"
         )
     elif filename.endswith(".json"):
-        parsed = parse_case_file(raw)
+        parsed = await asyncio.to_thread(parse_case_file, raw)
         records = parsed.records
         warnings.extend(parsed.warnings)
     else:
@@ -611,6 +651,7 @@ async def import_cases(
 
             if existing is None:
                 data = CaseCreate(**cleaned).model_dump()
+                _enforce_case_workflow_rbac(user, data)
                 await _validate_references(db, data)
                 _validate_strategy(data)
                 ensure_review_gate(data)
@@ -651,6 +692,7 @@ async def import_cases(
                     )
                     await savepoint.rollback()
                     continue
+                _enforce_case_workflow_rbac(user, updates, existing=existing)
                 await _validate_references(db, updates)
                 merged = {field: getattr(existing, field) for field in SNAPSHOT_FIELDS}
                 merged.update(updates)
@@ -681,7 +723,7 @@ async def import_cases(
             await savepoint.rollback()
             message = (
                 str(exc)
-                if isinstance(exc, (ValidationError, ConflictError))
+                if isinstance(exc, (ValidationError, ConflictError, ForbiddenError))
                 else f"{type(exc).__name__}: {exc}"
             )
             errors.append(ImportRowError(row=row_no, message=message))
@@ -798,7 +840,7 @@ async def verify_case_fact(
         fact["evidence_ref"] = None
     else:
         fact["verified_by"] = operator
-        fact["verified_at"] = datetime.now().isoformat(timespec="seconds")
+        fact["verified_at"] = now().isoformat(timespec="seconds")
         if payload.evidence_ref is not None:
             fact["evidence_ref"] = payload.evidence_ref
     if payload.note is not None:
@@ -830,10 +872,18 @@ async def review_case(
     case_id: int,
     payload: CaseReviewRequest,
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaseOut:
+    operator = user.username
     case = await _get_case(db, case_id)
     review_status = str(payload.review_status).upper()
+    if (
+        review_status == "APPROVED"
+        and case.created_by
+        and case.created_by == operator
+        and not user.is_admin
+    ):
+        raise ForbiddenError("非系统管理员不能自审自己创建的用例")
     note = (payload.note or "").strip()
     if review_status == "REJECTED" and not note:
         raise ValidationError("驳回必须填写原因，便于用例负责人整改与追溯")
@@ -893,14 +943,16 @@ async def update_case(
     case_id: int,
     payload: CaseUpdate,
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaseOut:
+    operator = user.username
     case = await _get_case(db, case_id)
     updates = payload.model_dump(exclude_unset=True)
     summary = updates.pop("change_summary", None)
     if not updates:
         enriched = await _enrich_cases(db, [case])
         return enriched[0]
+    _enforce_case_workflow_rbac(user, updates, existing=case)
     await _validate_references(db, updates)
     merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
     merged.update(updates)
@@ -953,7 +1005,7 @@ async def delete_case(
     operator: str = Depends(get_current_operator),
 ) -> MessageResponse:
     case = await _get_case(db, case_id)
-    case.deleted_at = __import__("datetime").datetime.now()
+    case.deleted_at = now()
     case.status = "DISABLED"
     case.updated_by = operator
     await refresh_template_refs(db)
@@ -1068,6 +1120,8 @@ async def rollback_case(
     if target is None:
         raise NotFoundError(f"版本 v{payload.version} 不存在")
     snapshot = target.snapshot or {}
+    await _validate_references(db, snapshot)
+    _validate_strategy(snapshot)
     for field in SNAPSHOT_FIELDS:
         if field in snapshot:
             value = snapshot[field]

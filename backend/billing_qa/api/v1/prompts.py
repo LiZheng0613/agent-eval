@@ -385,6 +385,8 @@ async def sandbox_run(
         )
 
     model = await _pick_model(db, payload.model_id, payload.mode)
+    # 发起外部 LLM 调用前释放数据库事务连接
+    await db.rollback()
     started = time.perf_counter()
     async with LLMClient(model) as client:
         result = await client.chat(

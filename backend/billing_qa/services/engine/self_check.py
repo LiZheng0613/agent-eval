@@ -266,14 +266,25 @@ def build_self_check_variables(
             if text and text not in error_tags:
                 error_tags.append(text)
 
+    case_type = str(snapshot.get("case_type") or "SINGLE")
+    raw_max_turns = snapshot.get("max_turns")
+    if raw_max_turns:
+        effective_max_turns = int(raw_max_turns)
+    elif case_type == "DYNAMIC_MULTI":
+        effective_max_turns = 5
+    elif case_type == "STATIC_MULTI":
+        effective_max_turns = len(snapshot.get("turns") or []) or len(turn_records) or 1
+    else:
+        effective_max_turns = 1
+
     return {
         "case_name": snapshot.get("name") or snapshot.get("code") or "（未命名用例）",
-        "case_type": snapshot.get("case_type") or "SINGLE",
+        "case_type": case_type,
         "judge_total_score": total_score,
         "pass_threshold": pass_threshold,
         "termination_status": termination_status,
         "actual_turns": len(turn_records),
-        "max_turns": snapshot.get("max_turns") or 1,
+        "max_turns": effective_max_turns,
         "judge_error_tags": "、".join(error_tags) if error_tags else "（无）",
         "judge_reasons": format_judge_reasons(judge_result, judges, fact_results),
         "rule_failures": format_rule_failures(rule_result),

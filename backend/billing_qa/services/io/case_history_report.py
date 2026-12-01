@@ -30,7 +30,6 @@ from openpyxl import Workbook
 from billing_qa.models.test_case import TestCase
 from billing_qa.services.io.execution_excel import (
     apply_hyperlinks,
-    bool_text,
     case_status_label,
     case_type_label,
     exec_url_builder,
@@ -38,7 +37,6 @@ from billing_qa.services.io.execution_excel import (
     grading_mode_label,
     review_status_label,
     risk_level_label,
-    source_label,
     trace_url_builder,
     truncate_excerpt,
     write_overview,

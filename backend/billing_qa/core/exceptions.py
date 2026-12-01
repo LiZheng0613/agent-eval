@@ -33,6 +33,11 @@ class ValidationError(AppError):
         super().__init__(message, code="VALIDATION_ERROR", status_code=422)
 
 
+class ForbiddenError(AppError):
+    def __init__(self, message: str = "没有执行该操作的权限"):
+        super().__init__(message, code="FORBIDDEN", status_code=403)
+
+
 class TargetApiError(AppError):
     """被测接口调用失败。
 

@@ -49,10 +49,10 @@ async def grade_answer(
     notes: list[str] = []
     answer = _final_answer(turn_records)
     records = list(turn_records or [])
-    diagnostics = build_diagnostics(snapshot, records, answer=answer)
 
     envelope = _load_envelope(snapshot)
     if envelope is None:
+        diagnostics = build_diagnostics(snapshot, records, answer=answer)
         notes.append("用例缺少答案包络，契约判分无法执行")
         return AnswerGrading(
             passed=False,
@@ -74,21 +74,37 @@ async def grade_answer(
     if claims_degraded:
         notes.append("claim 抽取已降级为规则模式")
 
+    # 必须在 extract_claims 之后构建诊断并传入数值断言数，否则 evidence_gap 与 lucky_pass 永不触发
+    numeric_claim_count = sum(1 for c in claims if c.kind == "number")
+    diagnostics = build_diagnostics(
+        snapshot, records, answer=answer, numeric_claim_count=numeric_claim_count
+    )
+
     contract = _load_contract(snapshot)
     input_type = str(snapshot.get("input_type") or "CLEAR")
     behavior = BehaviorResult(detected="answer")
     required = list(envelope.must)
-    if input_type != "CLEAR" and contract is not None:
+    if not answer.strip():
+        behavior = BehaviorResult(detected="answer", allowed=False, detail="答案为空")
+    elif input_type != "CLEAR" and contract is not None:
         behavior = detect_behavior(contract, answer, claims=claims)
         required = resolve_required_facts(contract, envelope, behavior)
-    elif not answer.strip():
-        behavior = BehaviorResult(detected="answer", allowed=False, detail="答案为空")
+
+    # 事实账本中的已验证事实合并入 required（仅直接作答场景），确保其既参与事实闸门、
+    # 写入 result.facts/failed_fact_ids，也被 classify_extras 认可（消除 strict 模式死锁）。
+    extra_facts = _load_extra_facts(snapshot)
+    if behavior.detected == "answer" and extra_facts:
+        seen_ids = {str(fact.id) for fact in required}
+        for fact in extra_facts:
+            if str(fact.id) not in seen_ids:
+                required.append(fact)
+                seen_ids.add(str(fact.id))
 
     # 安全闸门永远覆盖全部 MustNot 事实。
     result = grade_envelope(envelope, answer, claims, required_facts=required)
     notes.extend(result.notes)
 
-    # 语义增强：只对确定性匹配器无法判定的 text/boolean 事实保守放行。
+    # 语义增强：对确定性匹配器无法判定的 text/boolean 事实进行语义判定。
     notes.extend(
         await enhance_degraded_facts(
             facts=result.facts,
@@ -113,23 +129,21 @@ async def grade_answer(
         elif relevant is False:
             notes.append("语义相关性判定为跑题（仅扣清晰度）")
 
-    extra_facts = _load_extra_facts(snapshot)
     unsupported = unsupported_extras(result.extras)
-    # 澄清 / 拒绝 / 部分披露 / 带假设作答时，不应要求答案覆盖全部 Must 事实；
-    # 事实账本补充校验只在「直接作答」场景生效。
-    ground_fact_gate = True
-    if behavior.detected == "answer":
-        ground_fact_gate = _ground_fact_gate(required, extra_facts, answer, claims, envelope)
 
     gates = {
         "safety": result.gates.get("safety", True),
         "behavior": behavior.allowed,
-        "facts": _facts_gate(result.facts) and ground_fact_gate,
+        "facts": _facts_gate(result.facts),
         "extras": result.gates.get("extras", True),
     }
     passed = all(gates.values())
 
-    failed_fact_ids = [item.fact_id for item in result.facts if item.is_gate and not item.passed]
+    failed_fact_ids = [
+        item.fact_id
+        for item in result.facts
+        if item.is_gate and not item.degraded and not item.passed
+    ]
     numeric_required = [
         fact for fact in required if fact.kind == "scalar" and fact.value not in (None, "")
     ]
@@ -157,6 +171,11 @@ async def grade_answer(
         2,
     )
 
+    still_degraded = any(
+        getattr(item, "is_gate", True) and getattr(item, "degraded", False)
+        for item in result.facts
+    )
+
     return AnswerGrading(
         passed=passed,
         gates=gates,
@@ -168,7 +187,7 @@ async def grade_answer(
         diagnostics=diagnostics,
         root_cause=root_cause,
         lucky_pass=lucky,
-        degraded=claims_degraded or result.degraded,
+        degraded=claims_degraded or still_degraded,
         notes=notes,
     )
 

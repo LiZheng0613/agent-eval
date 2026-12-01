@@ -138,6 +138,8 @@ const breadcrumbs = computed<BreadcrumbItem[]>(() => {
 })
 
 function logout(): void {
+  // 通知后端写入登出审计并吊销当前令牌（失败不阻塞前端清理）
+  void api.logout().catch(() => undefined)
   auth.logout()
   void router.push({ name: 'login' })
 }

@@ -56,6 +56,16 @@ class TaskStatus(StrEnum):
     SCHEDULED = "SCHEDULED"
 
 
+class ControlState(StrEnum):
+    """任务控制面状态（与 BatchTask.control_state 及 ControlStore 保持一致）。"""
+
+    RUNNING = "RUNNING"
+    ABORTING = "ABORTING"
+    ABORTED = "ABORTED"
+    FINISHED = "FINISHED"
+    FAILED = "FAILED"
+
+
 class TaskScheduleType(StrEnum):
     """批量任务的执行方式。"""
 
@@ -66,6 +76,8 @@ class TaskScheduleType(StrEnum):
 
 
 class ExecutionStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
     PASS = "PASS"
     FAIL = "FAIL"
     ERROR = "ERROR"

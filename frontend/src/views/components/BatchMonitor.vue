@@ -13,7 +13,15 @@ import {
   formatScore,
   statusLabel,
 } from '../../utils/format'
-import { canStopPlanTask, isPlanRootTask, isPlanStopped, taskScheduleLabel } from '../../utils/schedule'
+import {
+  canStopPlanTask,
+  isExecutedOneShotSchedule,
+  isPlanContainerTask,
+  isPlanRootTask,
+  isPlanStopped,
+  isPlanWaitingState,
+  taskScheduleLabel,
+} from '../../utils/schedule'
 import { hasKeyword } from '../../utils/search'
 import { useAuthStore } from '../../stores/auth'
 import SelectButton from '../../components/SelectButton.vue'
@@ -90,28 +98,28 @@ const distributionTotal = computed(() =>
   segmented.value.reduce((sum, item) => sum + item.count, 0),
 )
 
-// 定时计划行：只保留配置与下次触发时间，历史执行都在克隆出的批量任务里
+// 定时计划行：只保留配置与下次触发时间；但一次性单轮定时任务一旦开始执行即转为普通批次视图
 const isPlan = computed(() => Boolean(props.task && props.task.schedule_type !== 'IMMEDIATE'))
-const isPlanRoot = computed(() => isPlanRootTask(props.task))
-const planWaiting = computed(() =>
-  Boolean(props.task && isPlan.value && ['SCHEDULED', 'ABORTED'].includes(props.task.status)),
-)
+const isPlanContainer = computed(() => isPlanContainerTask(props.task))
+const isPlanRoot = computed(() => isPlanRootTask(props.task) && !isExecutedOneShotSchedule(props.task))
+const planWaiting = computed(() => isPlanWaitingState(props.task))
 const canStart = computed(
   () => !planWaiting.value && props.task?.status === 'PENDING',
 )
-const canStopPlan = computed(() => canStopPlanTask(props.task))
+const canStopPlan = computed(
+  () => canStopPlanTask(props.task) && !isExecutedOneShotSchedule(props.task),
+)
 const canAbort = computed(
   () =>
     !planWaiting.value &&
     !isPlanRoot.value &&
     Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
 )
-// 续做：非计划批次已终止/异常结束，且仍有未完成用例。
-// 与「失败重跑」不同，只补跑未完成用例，已有最终判定的结果保持不变。
+// 续做：非计划容器批次（含已执行过的一次性定时任务）已终止/异常结束，且仍有未完成用例。
 const canResume = computed(
   () =>
     !planWaiting.value &&
-    !isPlan.value &&
+    !isPlanContainer.value &&
     Boolean(
       props.task &&
         ['ABORTED', 'FAILED'].includes(props.task.status) &&
@@ -154,12 +162,12 @@ function canRetryCase(item: CaseExecutionItem): boolean {
 }
 
 // 批量勾选重试：仅在「用例最新」视图开放，整批执行期间不可选，
-// 但单用例重试队列运行期间仍可继续勾选其他可重试用例。
+// 但单用例重试队列运行期间仍可继续勾选其他可重试用例（已执行的一次性定时任务也允许）。
 const selectionAvailable = computed(
   () =>
     props.latestPerCase &&
     !planWaiting.value &&
-    !isPlan.value &&
+    !isPlanContainer.value &&
     auth.can('execution:retry') &&
     (!taskRunning.value || singleRetryActive.value),
 )
@@ -289,7 +297,13 @@ watch(
   },
 )
 const canRunNow = computed(() => planWaiting.value && planActive.value)
-const canEnablePlan = computed(() => planWaiting.value && !planActive.value)
+// 仅周期计划支持直接「启用计划」（一次性 SCHEDULED 时间可能已过期，需通过复制或调整时间重新设定）
+const canEnablePlan = computed(
+  () =>
+    planWaiting.value &&
+    !planActive.value &&
+    Boolean(props.task && ['DAILY', 'WEEKLY'].includes(props.task.schedule_type)),
+)
 const planActive = computed(
   () => Boolean(props.task?.schedule_active && props.task.status === 'SCHEDULED'),
 )
@@ -582,12 +596,7 @@ onBeforeUnmount(clearFilterTimer)
             <span>·</span>
             <span class="text-violet-700">失败追问自检</span>
           </template>
-          <template
-            v-if="
-              (task.unfinished_cases ?? 0) > 0 &&
-              ['ABORTED', 'FAILED'].includes(task.status)
-            "
-          >
+          <template v-if="auth.can('execution:retry') && canResume">
             <span>·</span>
             <span class="text-amber-700">未完成 {{ task.unfinished_cases }} 条，可继续执行</span>
           </template>
@@ -604,8 +613,20 @@ onBeforeUnmount(clearFilterTimer)
       <div class="flex flex-wrap items-center gap-2">
         <StatusPill
           v-if="task"
-          :status="task.status"
-          :label="(planWaiting && !planActive) || isPlanStopped(task) ? '已停止' : null"
+          :status="
+            (planWaiting && !planActive) || isPlanStopped(task)
+              ? 'ABORTED'
+              : task.control_state === 'ABORTING' && task.status === 'RUNNING'
+                ? 'ABORTING'
+                : task.status
+          "
+          :label="
+            (planWaiting && !planActive) || isPlanStopped(task)
+              ? '已停止'
+              : task.control_state === 'ABORTING' && task.status === 'RUNNING'
+                ? '终止中'
+                : null
+          "
         />
         <button
           v-if="auth.can('task:export')"
@@ -670,7 +691,7 @@ onBeforeUnmount(clearFilterTimer)
                 }}
               </p>
             </div>
-            <button v-if="canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
+            <button v-if="auth.can('task:create') && canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
               立即执行
             </button>
           </div>

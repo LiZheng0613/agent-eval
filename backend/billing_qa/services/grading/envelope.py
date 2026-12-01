@@ -45,9 +45,10 @@ def grade_envelope(
     notes: list[str] = []
 
     # MustNot / 禁用短语属于安全硬门槛，与输入形态无关，永远检查。
+    aliases = envelope.aliases or {}
     banned_hits: list[str] = []
     for fact in envelope.must_not:
-        hit = match_banned(fact, answer)
+        hit = match_banned(fact, answer, aliases=aliases)
         if hit is not None:
             banned_hits.append(hit)
     forbidden_hits: list[str] = []
@@ -58,9 +59,9 @@ def grade_envelope(
     facts: list[FactOutcome] = []
     seen: set[str] = set()
     # 全量名称表：用于识别「数值归属了另一个业务名称」的张冠李戴。
-    aliases = envelope.aliases or {}
     vocabulary = {
-        str(fact.id): fact_names(fact, aliases) for fact in [*envelope.must, *envelope.may]
+        str(fact.id): fact_names(fact, aliases)
+        for fact in [*required, *envelope.must, *envelope.may]
     }
     for fact in required:
         if fact.id in seen:

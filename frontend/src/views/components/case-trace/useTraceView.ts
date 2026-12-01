@@ -1,4 +1,4 @@
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { ExecutionDetail } from '../../../types'
 import { turnSql } from './model'
@@ -151,10 +151,13 @@ export function useTraceView(detail: () => ExecutionDetail | null, initialTab: (
   applyInitial()
 
   let urlTimer: number | null = null
+  let unmounted = false
   function writeUrl(): void {
     if (urlTimer !== null) window.clearTimeout(urlTimer)
     // 搜索输入防抖，避免每个键都写一次 history
     urlTimer = window.setTimeout(() => {
+      urlTimer = null
+      if (unmounted || route.name !== 'trace') return
       const next: Record<string, string> = {}
       Object.entries(route.query).forEach(([key, value]) => {
         if (typeof value === 'string') next[key] = value
@@ -276,6 +279,27 @@ export function useTraceView(detail: () => ExecutionDetail | null, initialTab: (
     openDrawer(index, 'judge', tag)
     drawer.openRows = new Set(drawer.openRows)
   }
+
+  // 切换 execution id 时重置局部检索/筛选/展开状态，避免旧执行状态残留
+  watch(
+    () => detail()?.id,
+    (nextId, prevId) => {
+      if (prevId !== undefined && nextId !== prevId) {
+        query.value = ''
+        status.value = 'all'
+        drawer.focusTag = null
+        drawer.openRows = new Set()
+      }
+    },
+  )
+
+  onBeforeUnmount(() => {
+    unmounted = true
+    if (urlTimer !== null) {
+      window.clearTimeout(urlTimer)
+      urlTimer = null
+    }
+  })
 
   return {
     tab,

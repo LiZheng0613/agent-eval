@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import require_permission
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.db.session import get_db
 from billing_qa.models.user import SysRole, SysUser
 from billing_qa.schemas.common import Page
@@ -100,6 +101,8 @@ async def create_user_api(
     actor: CurrentUser = Depends(require_permission("user:write")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
+    if payload.role_ids and not actor.is_admin and "role:assign" not in actor.permissions:
+        raise ForbiddenError("创建用户并指定角色需要 role:assign 权限")
     ip, user_agent, path = _request_meta(request)
     user, roles = await create_user(
         db,

@@ -33,7 +33,7 @@ logger = get_logger(__name__)
 @dataclass
 class ExecutionContext:
     env: EnvContext
-    simulator_model: ModelContext
+    simulator_model: ModelContext | None
     judge_models: list[ModelContext]
     simulator_prompt: str
     simulator_prompt_version: int | None
@@ -164,8 +164,13 @@ async def load_execution_context(
     if not env.is_active:
         raise ValidationError(f"环境 {env.name} 已停用")
 
-    # 模拟器模型由系统配置统一决定：取唯一启用的 SIMULATOR，不再按用例选择。
-    simulator_model = await resolve_unique_context(db, ModelRole.SIMULATOR)
+    case_type = str(snapshot.get("case_type") or "SINGLE")
+    needs_simulator = case_type == "DYNAMIC_MULTI"
+
+    # 模拟器模型与模板仅动态多轮用例需要，避免无模拟器配置时误阻塞单轮/静态多轮执行。
+    simulator_model: ModelContext | None = None
+    if needs_simulator:
+        simulator_model = await resolve_unique_context(db, ModelRole.SIMULATOR)
 
     judge_ids: list[int] = [
         int(item) for item in (snapshot.get("judge_model_ids") or []) if str(item).isdigit()
@@ -182,10 +187,11 @@ async def load_execution_context(
     simulator_override = (overrides.get("simulator") or "").strip()
     judge_override = (overrides.get("judge") or "").strip()
 
+    simulator_prompt = ""
     simulator_version: int | None = None
     if simulator_override:
         simulator_prompt = simulator_override
-    else:
+    elif needs_simulator:
         _, sim_row = await resolve_template(
             db,
             snapshot.get("simulator_template_id"),

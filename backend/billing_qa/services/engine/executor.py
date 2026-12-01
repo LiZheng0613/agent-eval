@@ -44,11 +44,29 @@ from billing_qa.services.engine.self_check import (
     run_self_check,
 )
 from billing_qa.services.llm.client import LLMClient
-from billing_qa.services.llm.json_parser import parse_structured
+from billing_qa.services.llm.retry import chat_json
 
 logger = get_logger(__name__)
 
 DEFAULT_PERSONA = "你是一名真实的企业财务人员，说话口语化，关注金额、笔数与账期明细。"
+
+
+def _validate_simulator_payload(data: dict[str, Any]) -> str | None:
+    """校验用户模拟器输出契约：终态（GOAL_ACHIEVED / GIVE_UP）不强制要求 query。"""
+    status = str(data.get("status") or "CONTINUE").upper()
+    if status not in {"CONTINUE", "GOAL_ACHIEVED", "GIVE_UP"}:
+        return f"status 非法: {status!r}（仅允许 CONTINUE / GOAL_ACHIEVED / GIVE_UP）"
+    if "thought" not in data and "status" not in data:
+        return "缺少 thought / status 字段"
+    return None
+
+
+@dataclass
+class _RunProgress:
+    """追踪执行过程中已落库的轮次与模拟器 token，便于异常/取消时一并持久化。"""
+
+    turns_used: int = 0
+    simulator_tokens: int = 0
 
 
 def _json_value(value: Any) -> Any:
@@ -138,6 +156,7 @@ class CaseExecutor:
         )
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
+        progress = _RunProgress()
         try:
             async with SessionLocal() as db:
                 ctx = await load_execution_context(
@@ -148,11 +167,17 @@ class CaseExecutor:
             case_type = snapshot.get("case_type") or "SINGLE"
 
             if case_type == "SINGLE":
-                conversation = await self._run_single(adapter, snapshot, execution_id)
+                conversation = await self._run_single(
+                    adapter, snapshot, execution_id, progress
+                )
             elif case_type == "STATIC_MULTI":
-                conversation = await self._run_static(adapter, snapshot, execution_id)
+                conversation = await self._run_static(
+                    adapter, snapshot, execution_id, progress
+                )
             elif case_type == "DYNAMIC_MULTI":
-                conversation = await self._run_dynamic(adapter, snapshot, execution_id, ctx)
+                conversation = await self._run_dynamic(
+                    adapter, snapshot, execution_id, ctx, progress
+                )
             else:
                 raise ValidationError(f"不支持的用例类型: {case_type}")
 
@@ -193,11 +218,29 @@ class CaseExecutor:
             await self._finalize(execution_id, outcome, ctx)
         except asyncio.CancelledError:
             logger.warning("执行被取消 execution=%s", execution_id)
-            await self._mark_aborted(execution_id)
+            wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
+            try:
+                await asyncio.shield(
+                    self._mark_aborted(
+                        execution_id,
+                        turns_used=progress.turns_used,
+                        latency_ms=wall_ms,
+                        simulator_tokens=progress.simulator_tokens,
+                    )
+                )
+            except Exception:
+                logger.exception("取消收口写库失败 execution=%s", execution_id)
             raise
         except Exception as exc:
             logger.exception("用例执行失败 execution=%s", execution_id)
-            await self._mark_error(execution_id, exc)
+            wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
+            await self._mark_error(
+                execution_id,
+                exc,
+                turns_used=progress.turns_used,
+                latency_ms=wall_ms,
+                simulator_tokens=progress.simulator_tokens,
+            )
         finally:
             if adapter is not None:
                 # aclose 可能被二次取消打断；mTLS 临时目录含私钥，必须
@@ -212,7 +255,11 @@ class CaseExecutor:
     # 三种用例形态
     # ------------------------------------------------------------------ #
     async def _run_single(
-        self, adapter: TargetApiAdapter, snapshot: dict[str, Any], execution_id: int
+        self,
+        adapter: TargetApiAdapter,
+        snapshot: dict[str, Any],
+        execution_id: int,
+        progress: _RunProgress | None = None,
     ) -> ConversationResult:
         query = (snapshot.get("query") or "").strip()
         if not query:
@@ -235,6 +282,8 @@ class CaseExecutor:
             1, query, "STATIC", response, rule, session_id=effective_session
         )
         await self._save_turn(execution_id, record)
+        if progress is not None:
+            progress.turns_used = 1
         return ConversationResult(
             records=[record],
             termination=TerminationStatus.COMPLETED,
@@ -242,7 +291,11 @@ class CaseExecutor:
         )
 
     async def _run_static(
-        self, adapter: TargetApiAdapter, snapshot: dict[str, Any], execution_id: int
+        self,
+        adapter: TargetApiAdapter,
+        snapshot: dict[str, Any],
+        execution_id: int,
+        progress: _RunProgress | None = None,
     ) -> ConversationResult:
         turns: list[dict[str, Any]] = snapshot.get("turns") or []
         if not turns:
@@ -280,6 +333,8 @@ class CaseExecutor:
             )
             await self._save_turn(execution_id, record)
             records.append(record)
+            if progress is not None:
+                progress.turns_used = len(records)
             if rule is not None:
                 rules.append(rule)
             history.append({"role": "user", "content": query})
@@ -302,7 +357,10 @@ class CaseExecutor:
         snapshot: dict[str, Any],
         execution_id: int,
         ctx: ExecutionContext,
+        progress: _RunProgress | None = None,
     ) -> ConversationResult:
+        if ctx.simulator_model is None:
+            raise ValidationError("动态多轮用例未配置可用的模拟器模型")
         max_turns = int(snapshot.get("max_turns") or 5)
         max_turns = max(1, min(max_turns, settings.max_turns_hard_limit))
         hidden_items: list[dict[str, Any]] = snapshot.get("hidden_context") or []
@@ -322,6 +380,31 @@ class CaseExecutor:
             str(item) for item in ((snapshot.get("terminate_conditions") or {}).get("keywords") or [])
         ]
 
+        async def _ask_simulator(turn_no: int) -> tuple[dict[str, Any], str, int, int]:
+            variables = {
+                "persona_description": snapshot.get("persona_description")
+                or DEFAULT_PERSONA,
+                "user_goal": snapshot.get("user_goal") or "",
+                "hidden_context": self._format_hidden(hidden_items, released_keys),
+                "current_turn": turn_no,
+                "max_turns": max_turns,
+                "chat_history": format_history(history, style="text"),
+            }
+            prompt_text = render_prompt(ctx.simulator_prompt, variables, strict=False)
+            chat = await chat_json(
+                simulator,
+                [
+                    {
+                        "role": "system",
+                        "content": "你是用户模拟器，必须严格按用户给定的模板输出合法 JSON，不得输出 Markdown。",
+                    },
+                    {"role": "user", "content": prompt_text},
+                ],
+                json_mode=True,
+                validator=_validate_simulator_payload,
+            )
+            return chat.data, prompt_text, chat.prompt_tokens, chat.completion_tokens
+
         async with LLMClient(ctx.simulator_model) as simulator:
             for turn_index in range(1, max_turns + 1):
                 thought: str | None = None
@@ -336,36 +419,12 @@ class CaseExecutor:
                     query = initial_query
                     input_source = "INITIAL"
                 else:
-                    variables = {
-                        "persona_description": snapshot.get("persona_description")
-                        or DEFAULT_PERSONA,
-                        "user_goal": snapshot.get("user_goal") or "",
-                        "hidden_context": self._format_hidden(hidden_items, released_keys),
-                        "current_turn": turn_index,
-                        "max_turns": max_turns,
-                        "chat_history": format_history(history, style="text"),
-                    }
-                    rendered_prompt = render_prompt(
-                        ctx.simulator_prompt, variables, strict=False
-                    )
-                    result = await simulator.chat(
-                        [
-                            {
-                                "role": "system",
-                                "content": "你是用户模拟器，必须严格按用户给定的模板输出合法 JSON，不得输出 Markdown。",
-                            },
-                            {"role": "user", "content": rendered_prompt},
-                        ],
-                        json_mode=True,
-                    )
-                    sim_prompt_tokens += result.prompt_tokens
-                    sim_completion_tokens += result.completion_tokens
-                    # 模拟器 token 立即计入总额：下方 GOAL_ACHIEVED / GIVE_UP / 复读机
-                    # 熔断等 break 路径会直接退出轮次循环，绕过循环尾部的累加。
-                    simulator_tokens += result.prompt_tokens + result.completion_tokens
-                    data = parse_structured(
-                        result.content, ["thought", "status", "query"]
-                    )
+                    data, rendered_prompt, p_tok, c_tok = await _ask_simulator(turn_index)
+                    sim_prompt_tokens += p_tok
+                    sim_completion_tokens += c_tok
+                    simulator_tokens += p_tok + c_tok
+                    if progress is not None:
+                        progress.simulator_tokens = simulator_tokens
                     thought = str(data.get("thought") or "")
                     sim_status = str(data.get("status") or "CONTINUE").upper()
                     if sim_status == "GOAL_ACHIEVED":
@@ -428,6 +487,8 @@ class CaseExecutor:
                 )
                 await self._save_turn(execution_id, record)
                 records.append(record)
+                if progress is not None:
+                    progress.turns_used = len(records)
                 if rule is not None:
                     rules.append(rule)
                 history.append({"role": "user", "content": query})
@@ -440,6 +501,21 @@ class CaseExecutor:
                     termination = TerminationStatus.GOAL_ACHIEVED
                     notes.append(f"第 {turn_index} 轮命中提前终止关键词")
                     break
+
+            # 修复边界差一：第 max_turns 轮拿到被测回复后，再请模拟器评估最后一轮是否已达成目标，
+            # 避免在最后一轮恰好答对（或 max_turns=1）时被 100% 误判为 MAX_TURNS_EXCEEDED。
+            if termination is None and records:
+                data, _, p_tok, c_tok = await _ask_simulator(max_turns)
+                simulator_tokens += p_tok + c_tok
+                if progress is not None:
+                    progress.simulator_tokens = simulator_tokens
+                final_sim_status = str(data.get("status") or "CONTINUE").upper()
+                if final_sim_status == "GOAL_ACHIEVED":
+                    termination = TerminationStatus.GOAL_ACHIEVED
+                    notes.append(f"第 {max_turns} 轮回复后模拟器判定目标已达成")
+                elif final_sim_status == "GIVE_UP":
+                    termination = TerminationStatus.GIVE_UP
+                    notes.append(f"第 {max_turns} 轮回复后模拟器放弃追问")
 
         if termination is None:
             termination = TerminationStatus.MAX_TURNS_EXCEEDED
@@ -612,7 +688,8 @@ class CaseExecutor:
         base.pass_flag = passed
         base.total_score = grading.total_score
         base.answer_grading = grading.to_dict()
-        # 阈值随执行落库：契约模式下判定由 gates 决定，但界面展示口径需要真实通过线
+        # 熔断覆盖 passed=False 时同步回写 answer_grading 与 judge_result，保证追问自检准确触发
+        base.answer_grading["passed"] = passed
         base.answer_grading["pass_threshold"] = ctx.pass_threshold
         base.fact_results = grading.fact_dicts()
         base.diagnostics = grading.diagnostics
@@ -624,7 +701,7 @@ class CaseExecutor:
         base.judges = outcomes
         base.judge_result = {
             "mode": "ANSWER_CONTRACT",
-            "passed": grading.passed,
+            "passed": passed,
             "gates": grading.gates,
             "scorecard": grading.scorecard,
             "root_cause": grading.root_cause,
@@ -774,30 +851,50 @@ class CaseExecutor:
                 )
             await db.commit()
 
-    async def _mark_error(self, execution_id: int, exc: Exception) -> None:
+    async def _mark_error(
+        self,
+        execution_id: int,
+        exc: Exception,
+        *,
+        turns_used: int = 0,
+        latency_ms: float | None = None,
+        simulator_tokens: int = 0,
+    ) -> None:
         message = f"{type(exc).__name__}: {exc}"
         async with SessionLocal() as db:
-            # 写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
-            # selectin 把已写完的大 JSON 报文再拉一遍。
             record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
             if record is None:
                 return
             record.status = ExecutionStatus.ERROR
             record.pass_flag = False
+            record.termination_status = TerminationStatus.ERROR
+            record.turns_used = turns_used
+            if latency_ms is not None:
+                record.latency_ms = latency_ms
+            record.simulator_tokens = simulator_tokens
             record.error_kind = classify_exception(exc)
             record.error_message = message[:4000]
             record.finished_at = now()
             await db.commit()
 
-    async def _mark_aborted(self, execution_id: int) -> None:
+    async def _mark_aborted(
+        self,
+        execution_id: int,
+        *,
+        turns_used: int = 0,
+        latency_ms: float | None = None,
+        simulator_tokens: int = 0,
+    ) -> None:
         async with SessionLocal() as db:
-            # 写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
-            # selectin 把已写完的大 JSON 报文再拉一遍。
             record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
             if record is None:
                 return
             record.status = ExecutionStatus.ABORTED
             record.pass_flag = False
+            record.turns_used = turns_used
+            if latency_ms is not None:
+                record.latency_ms = latency_ms
+            record.simulator_tokens = simulator_tokens
             record.error_message = "任务被终止"
             record.finished_at = now()
             await db.commit()

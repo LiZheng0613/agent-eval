@@ -1,4 +1,4 @@
-"""批量任务调度器：并发控制、QPS 限流、终止、断点重跑。"""
+"""批量任务调度器：并发控制、QPS 限流、终止、断点重跑与自愈。"""
 
 from __future__ import annotations
 
@@ -8,19 +8,25 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
+from billing_qa.core.control_store import ControlStoreError, control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
 from billing_qa.core.rate_limiter import QpsLimiter
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal
-from billing_qa.models.enums import ExecutionSource, ExecutionStatus, TaskScheduleType, TaskStatus
+from billing_qa.models.enums import (
+    ControlState,
+    ExecutionSource,
+    ExecutionStatus,
+    TaskScheduleType,
+    TaskStatus,
+)
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase, TestCaseRevision
@@ -38,31 +44,36 @@ from billing_qa.services.engine.metrics import (
     compute_task_metrics,
     latest_executions,
 )
+from billing_qa.services.engine.state_machine import (
+    EXECUTION_RETRYABLE_STATUSES,
+    EXECUTION_UNFINISHED_STATUSES,
+    PERIODIC_SCHEDULE_TYPES,
+    TASK_TERMINAL_STATUSES,
+    is_plan_container,
+    resolve_case_retry_outcome,
+)
 from billing_qa.services.revision.snapshot import build_snapshot
 
 logger = get_logger(__name__)
 
-RETRYABLE_STATUSES = {
-    ExecutionStatus.FAIL,
-    ExecutionStatus.ERROR,
-    ExecutionStatus.MAX_TURNS_EXCEEDED,
-    ExecutionStatus.REPETITION_ABORT,
-    ExecutionStatus.ABORTED,
-}
+RETRYABLE_STATUSES = set(EXECUTION_RETRYABLE_STATUSES)
 
 # 未完成状态：续做只补跑这些用例，已有最终判定的用例保持原结果。
-UNFINISHED_STATUSES = {"RUNNING", "PENDING", "ABORTED"}
+UNFINISHED_STATUSES = set(EXECUTION_UNFINISHED_STATUSES)
 
 
 class BatchScheduler:
     def __init__(self) -> None:
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._locks: dict[int, asyncio.Lock] = {}
+        self._progress_locks: dict[int, asyncio.Lock] = {}
         # 单用例重试队列：同一任务允许连续提交多条用例，由同一个 worker
         # 顺序执行，保持「同一任务同时只有一个执行 worker」的既有约束。
         self._retry_queues: dict[int, deque[int]] = {}
         self._retry_cases: dict[int, set[int]] = {}
         self._retry_mode: set[int] = set()
+        self._retry_prev_status: dict[int, str] = {}
+        self._shutting_down = False
 
     def _lock(self, task_id: int) -> asyncio.Lock:
         lock = self._locks.get(task_id)
@@ -70,6 +81,24 @@ class BatchScheduler:
             lock = asyncio.Lock()
             self._locks[task_id] = lock
         return lock
+
+    def _progress_lock(self, task_id: int) -> asyncio.Lock:
+        lock = self._progress_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._progress_locks[task_id] = lock
+        return lock
+
+    def _cleanup_locks(self, task_id: int) -> None:
+        """任务结束后清理空闲锁，防止长周期运行字典无界增长。"""
+        if self.is_running(task_id):
+            return
+        lock = self._locks.get(task_id)
+        if lock is not None and not lock.locked():
+            self._locks.pop(task_id, None)
+        plock = self._progress_locks.get(task_id)
+        if plock is not None and not plock.locked():
+            self._progress_locks.pop(task_id, None)
 
     def is_running(self, task_id: int) -> bool:
         worker = self._workers.get(task_id)
@@ -112,104 +141,172 @@ class BatchScheduler:
             self._workers[task_id] = worker
         return True
 
-    async def retry_case(self, task_id: int, case_id: int) -> bool:
-        """提交单用例重试；同一任务可连续提交多条用例。
+    async def retry_cases(self, task_id: int, case_ids: list[int]) -> list[int]:
+        """原子批量提交单用例重试，避免逐条入队时发生状态抖动。
 
-        与 :meth:`start` 互斥（整批执行期间不允许单用例重试），但多条单用例
-        重试互不阻塞：新提交的用例进入队列，由同一个 worker 顺序执行；全部
-        结束后按用例最新一次结果重算指标并收口为 COMPLETED。返回 False 表示
-        整批任务正在运行、该用例已提交，或任务已进入终止流程。
+        返回实际被受理的 case_id 列表；若整批执行中、任务为计划容器或已进入
+        终止流程，返回空列表。
         """
+        ordered = list(dict.fromkeys(int(cid) for cid in case_ids))
+        if not ordered:
+            return []
         async with self._lock(task_id):
             if self.is_batch_running(task_id):
-                return False
+                return []
             if task_id in self._retry_mode:
-                # 已有重试 worker 在消费队列：新用例直接入队，不打断当前执行。
                 if not await self._not_aborted(task_id):
-                    return False
-                if case_id in self._retry_cases.get(task_id, set()):
-                    return False
-                self._retry_cases.setdefault(task_id, set()).add(case_id)
-                self._retry_queues.setdefault(task_id, deque()).append(case_id)
-                logger.info("单用例重试已加入队列 task=%s case=%s", task_id, case_id)
-                return True
+                    return []
+                existing = self._retry_cases.setdefault(task_id, set())
+                queue = self._retry_queues.setdefault(task_id, deque())
+                accepted: list[int] = []
+                for cid in ordered:
+                    if cid in existing:
+                        continue
+                    existing.add(cid)
+                    queue.append(cid)
+                    accepted.append(cid)
+                if accepted:
+                    logger.info(
+                        "单用例重试已批量加入队列 task=%s cases=%s", task_id, accepted
+                    )
+                return accepted
+
             token = uuid.uuid4().hex
             if not await control_store.acquire_lock(
                 self._task_lock_name(task_id), token, settings.task_run_lock_ttl_seconds
             ):
                 logger.warning("任务已由其他实例执行，跳过单用例重试 task=%s", task_id)
-                return False
-            async with SessionLocal() as db:
-                task = await db.get(BatchTask, task_id)
-                if task is None:
-                    await control_store.release_lock(self._task_lock_name(task_id), token)
-                    return False
-                task.status = TaskStatus.RUNNING
-                task.control_state = "RUNNING"
-                task.started_at = task.started_at or now()
-                task.finished_at = None
-                if await control_store.get_state(task_id) == "ABORTING":
-                    # 与终止指令竞态：保持终止语义，回滚刚写入的 RUNNING
-                    # 并收口，不把控制面翻转回去。
-                    task.status = TaskStatus.ABORTED
-                    task.control_state = "ABORTED"
-                    task.finished_at = now()
+                return []
+
+            started_worker = False
+            try:
+                async with SessionLocal() as db:
+                    task = await db.get(BatchTask, task_id)
+                    if task is None or is_plan_container(task):
+                        return []
+                    prev_status = str(task.status)
+                    if await control_store.get_state(task_id) == ControlState.ABORTING.value:
+                        task.status = TaskStatus.ABORTED
+                        task.control_state = ControlState.ABORTED.value
+                        task.finished_at = now()
+                        metrics = await compute_task_metrics(db, task)
+                        apply_metrics_to_task(task, metrics)
+                        await db.commit()
+                        await control_store.set_state(task_id, ControlState.ABORTED.value)
+                        await self._publish_status(task)
+                        logger.info("单用例重试与终止指令竞态，保持终止 task=%s", task_id)
+                        return []
+                    task.status = TaskStatus.RUNNING
+                    task.control_state = ControlState.RUNNING.value
+                    task.started_at = task.started_at or now()
+                    task.finished_at = None
                     await db.commit()
-                    await control_store.set_state(task_id, "ABORTED")
+
+                await control_store.set_state(task_id, ControlState.RUNNING.value)
+                self._retry_prev_status[task_id] = prev_status
+                self._retry_mode.add(task_id)
+                self._retry_cases[task_id] = set(ordered)
+                self._retry_queues[task_id] = deque(ordered)
+                worker = asyncio.create_task(
+                    self._run_case_retries(task_id, run_token=token)
+                )
+                self._workers[task_id] = worker
+                started_worker = True
+                logger.info("单用例重试已启动 task=%s cases=%s", task_id, ordered)
+                return ordered
+            finally:
+                if not started_worker:
                     await control_store.release_lock(self._task_lock_name(task_id), token)
-                    logger.info("单用例重试与终止指令竞态，保持终止 task=%s", task_id)
-                    return False
-                await db.commit()
-            await control_store.set_state(task_id, "RUNNING")
-            self._retry_mode.add(task_id)
-            self._retry_cases[task_id] = {case_id}
-            self._retry_queues[task_id] = deque([case_id])
-            worker = asyncio.create_task(
-                self._run_case_retries(task_id, run_token=token)
-            )
-            self._workers[task_id] = worker
-        logger.info("单用例重试已启动 task=%s case=%s", task_id, case_id)
-        return True
+
+    async def retry_case(self, task_id: int, case_id: int) -> bool:
+        """提交单用例重试；与 :meth:`start` 互斥，多条单用例重试顺序排队。"""
+        accepted = await self.retry_cases(task_id, [case_id])
+        return bool(accepted)
 
     async def abort(self, task_id: int) -> None:
-        await control_store.set_state(task_id, "ABORTING")
-        if not self.is_running(task_id):
+        """下发任务终止指令：持任务锁避免与启动/重试状态翻转竞态。"""
+        async with self._lock(task_id):
+            await control_store.set_state(task_id, ControlState.ABORTING.value)
+            running_here = self.is_running(task_id)
+            locked_anywhere = running_here or await control_store.is_locked(
+                self._task_lock_name(task_id)
+            )
             async with SessionLocal() as db:
                 task = await db.get(BatchTask, task_id)
                 if task is None:
                     return
-                task.status = TaskStatus.ABORTED
-                task.control_state = "ABORTED"
-                task.finished_at = now()
-                await db.commit()
-                await self._close_running_executions(db, task_id)
-                await db.commit()
-                await self._publish_status(task)
-            # 落库完成后把控制面定稿为 ABORTED，避免 ABORTING 永久残留——
-            # ABORTING 只应表示「仍在下发的终止意图」。
-            await control_store.set_state(task_id, "ABORTED")
+                if str(task.status) in TASK_TERMINAL_STATUSES:
+                    if str(task.status) == TaskStatus.ABORTED.value:
+                        await control_store.set_state(task_id, ControlState.ABORTED.value)
+                    return
+
+                # 立即执行的多轮根任务被主动终止时同步关闭轮次链，避免 60s 后自愈复活
+                if (
+                    task.schedule_type == TaskScheduleType.IMMEDIATE.value
+                    and task.schedule_source_id is None
+                    and max(1, int(task.repeat_rounds or 1)) > 1
+                ):
+                    task.schedule_active = False
+
+                if locked_anywhere:
+                    # 有本机或远端 worker 持锁在途：落库 ABORTING 保留重启后的终止意图，
+                    # 由持锁 worker 取消子任务并统一收口指标，杜绝跨实例写冲突。
+                    task.control_state = ControlState.ABORTING.value
+                    await db.commit()
+                    await self._publish_status(task)
+                else:
+                    task.status = TaskStatus.ABORTED
+                    task.control_state = ControlState.ABORTED.value
+                    task.finished_at = now()
+                    await self._close_running_executions(db, task_id)
+                    metrics = await compute_task_metrics(db, task)
+                    apply_metrics_to_task(task, metrics)
+                    await db.commit()
+                    await control_store.set_state(task_id, ControlState.ABORTED.value)
+                    await self._publish_status(task)
+        self._cleanup_locks(task_id)
         logger.info("任务终止指令已下发 task=%s", task_id)
 
     async def shutdown(self) -> None:
-        workers = list(self._workers.values())
-        for worker in workers:
-            worker.cancel()
-        if workers:
-            await asyncio.gather(*workers, return_exceptions=True)
-        self._workers.clear()
+        self._shutting_down = True
+        try:
+            workers = list(self._workers.values())
+            for worker in workers:
+                worker.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
+            self._workers.clear()
+        finally:
+            self._shutting_down = False
 
     async def recover_interrupted_tasks(self) -> int:
-        """服务重启后恢复中断的任务。
+        """服务重启后恢复中断的任务，并收口孤儿独立执行记录。
 
-        - 用户已明确终止（控制面 ABORTING/ABORTED）的任务：保持终止语义，
-          连同历史 ``PAUSED`` 数据一并收口为已终止；
-        - 其余 RUNNING 任务：先收口在途执行记录（保留审计痕迹），再自动
-          续做；拿不到运行锁（其他实例持有 / 上个进程的锁尚未过期）时先
-          跳过，由后台轮询（:meth:`adopt_interrupted_tasks`）在锁过期后接管。
-
-        返回本次处理（续做 + 收口）的任务数。
+        - 用户已明确终止（控制面或 DB control_state 为 ABORTING/ABORTED）的任务：
+          保持终止语义，连同历史 ``PAUSED`` 数据一并收口为已终止；
+        - 其余 RUNNING 任务：先拿分布式运行锁，收口在途执行记录，再自动续做；
+        - 孤儿独立调试/沙盒记录（task_id IS NULL 且 status=RUNNING/PENDING）：
+          统一收口为 ABORTED，避免永久卡在执行中。
         """
         async with SessionLocal() as db:
+            # 收口服务异常退出遗留的独立 DEBUG / SANDBOX 在途记录
+            await db.execute(
+                update(ExecutionRecord)
+                .where(
+                    ExecutionRecord.task_id.is_(None),
+                    ExecutionRecord.status.in_(
+                        [ExecutionStatus.RUNNING.value, ExecutionStatus.PENDING.value]
+                    ),
+                )
+                .values(
+                    status=ExecutionStatus.ABORTED.value,
+                    pass_flag=False,
+                    error_message="服务重启导致执行中断",
+                    finished_at=now(),
+                )
+            )
+            await db.commit()
+
             rows = await db.execute(
                 select(BatchTask).where(
                     # "PAUSED" 仅用于清理历史数据：该状态已从产品中移除
@@ -217,6 +314,7 @@ class BatchScheduler:
                 )
             )
             tasks = list(rows.scalars().all())
+
         resumed = 0
         closed = 0
         for task in tasks:
@@ -224,7 +322,6 @@ class BatchScheduler:
                 if await self.adopt_interrupted_task(int(task.id)):
                     resumed += 1
                 else:
-                    # 未接管：区分「带终止意图被收口为 ABORTED」与「锁被其他实例持有跳过」
                     async with SessionLocal() as db:
                         fresh_status = await db.scalar(
                             select(BatchTask.status).where(BatchTask.id == task.id)
@@ -232,20 +329,21 @@ class BatchScheduler:
                     if fresh_status == TaskStatus.ABORTED.value:
                         closed += 1
                 continue
-            # 历史 PAUSED 数据：状态已从产品移除，直接收口
+            # 历史 PAUSED 数据：直接收口
             async with SessionLocal() as db:
                 fresh = await db.get(BatchTask, task.id)
                 if fresh is None or str(fresh.status) == TaskStatus.RUNNING.value:
                     continue
                 fresh.status = TaskStatus.ABORTED
-                fresh.control_state = "ABORTED"
+                fresh.control_state = ControlState.ABORTED.value
                 fresh.finished_at = fresh.finished_at or now()
                 fresh.error_message = "历史暂停任务已收口为终止"
                 await self._close_running_executions(db, fresh.id, "服务重启导致执行中断")
                 metrics = await compute_task_metrics(db, fresh)
                 apply_metrics_to_task(fresh, metrics)
                 await db.commit()
-            await control_store.set_state(task.id, "ABORTED")
+                await self._publish_status(fresh)
+            await control_store.set_state(task.id, ControlState.ABORTED.value)
             closed += 1
         if resumed or closed:
             logger.info(
@@ -256,9 +354,8 @@ class BatchScheduler:
     async def adopt_interrupted_task(self, task_id: int) -> bool:
         """接管一个被服务重启中断的 RUNNING 任务并自动续做。
 
-        顺序很关键：**先拿分布式运行锁，再收口在途记录**，避免把另一个
-        实例正在推进的执行误标为终止。返回 False 表示未接管（任务不存在 /
-        状态已变化 / 已有终止意图 / 锁被其他实例持有）。
+        顺序：**先拿分布式运行锁，再收口在途记录**，避免把另一个实例正在
+        推进的执行误标为终止。
         """
         lock_name = self._task_lock_name(task_id)
         async with self._lock(task_id):
@@ -277,10 +374,16 @@ class BatchScheduler:
                     task = await db.get(BatchTask, task_id)
                     if task is None or str(task.status) != TaskStatus.RUNNING.value:
                         return False
-                    if state in {"ABORTING", "ABORTED"}:
-                        # 用户在重启前已明确终止：保持终止语义，不自动拉起
+                    abort_intended = state in {
+                        ControlState.ABORTING.value,
+                        ControlState.ABORTED.value,
+                    } or str(task.control_state) in {
+                        ControlState.ABORTING.value,
+                        ControlState.ABORTED.value,
+                    }
+                    if abort_intended:
                         task.status = TaskStatus.ABORTED
-                        task.control_state = "ABORTED"
+                        task.control_state = ControlState.ABORTED.value
                         task.finished_at = task.finished_at or now()
                         task.error_message = "服务重启时任务正在终止，已保持终止状态"
                         await self._close_running_executions(
@@ -289,23 +392,22 @@ class BatchScheduler:
                         metrics = await compute_task_metrics(db, task)
                         apply_metrics_to_task(task, metrics)
                         await db.commit()
-                        await control_store.set_state(task_id, "ABORTED")
+                        await control_store.set_state(task_id, ControlState.ABORTED.value)
+                        await self._publish_status(task)
                         logger.info(
                             "重启恢复：任务带终止意图，已收口为已终止 task=%s", task_id
                         )
                         return False
-                    # 中断续做：把在途记录收口为 ABORTED（保留审计痕迹），
-                    # 续做时这些用例会被重新执行，最终结果不残留终止态。
                     await self._close_running_executions(
                         db, task_id, "服务重启导致执行中断"
                     )
-                    task.control_state = "RUNNING"
+                    task.control_state = ControlState.RUNNING.value
                     task.error_message = None
                     task.finished_at = None
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
-                await control_store.set_state(task_id, "RUNNING")
+                await control_store.set_state(task_id, ControlState.RUNNING.value)
                 worker = asyncio.create_task(
                     self._run(task_id, False, True, run_token=token)
                 )
@@ -315,26 +417,18 @@ class BatchScheduler:
                 return True
             finally:
                 if not adopted:
-                    # 未成功接管时归还锁（成功时锁移交 worker 心跳续租）
                     await control_store.release_lock(lock_name, token)
 
     async def adopt_interrupted_tasks(self, *, limit: int = 20) -> list[int]:
-        """周期自愈：接管无人推进的 RUNNING 任务。
-
-        覆盖启动恢复时锁尚未过期而跳过的任务；多实例下靠分布式运行锁
-        互斥，健康实例持有锁时自动跳过。
-        """
+        """周期自愈：接管无人推进的 RUNNING 任务（排除本机已在跑任务避免饥饿）。"""
         adopted: list[int] = []
+        running_local = [tid for tid, w in self._workers.items() if not w.done()]
         async with SessionLocal() as db:
+            stmt = select(BatchTask.id).where(BatchTask.status == TaskStatus.RUNNING.value)
+            if running_local:
+                stmt = stmt.where(BatchTask.id.not_in(running_local))
             rows = (
-                (
-                    await db.execute(
-                        select(BatchTask.id)
-                        .where(BatchTask.status == TaskStatus.RUNNING.value)
-                        .order_by(BatchTask.id)
-                        .limit(limit)
-                    )
-                )
+                (await db.execute(stmt.order_by(BatchTask.id).limit(limit)))
                 .scalars()
                 .all()
             )
@@ -357,14 +451,36 @@ class BatchScheduler:
         run_token: str | None = None,
     ) -> None:
         heartbeat: asyncio.Task[None] | None = None
+        pending: set[asyncio.Task[None]] = set()
         if run_token is not None:
             heartbeat = asyncio.create_task(self._heartbeat(task_id, run_token))
         try:
-            async with SessionLocal() as db:
+            # 启动阶段的终止检查与状态翻转在任务内锁保护下原子完成，
+            # 杜绝 abort() 落在「读 ABORTING」与「写 RUNNING」之间的竞态窗口。
+            async with self._lock(task_id), SessionLocal() as db:
                 task = await db.get(BatchTask, task_id)
                 if task is None:
                     logger.warning("任务不存在 task=%s", task_id)
                     return
+
+                if (
+                    await control_store.get_state(task_id)
+                    == ControlState.ABORTING.value
+                    or str(task.control_state) == ControlState.ABORTING.value
+                ):
+                    await self._close_running_executions(db, task_id)
+                    task.status = TaskStatus.ABORTED
+                    task.control_state = ControlState.ABORTED.value
+                    task.finished_at = now()
+                    task.error_message = "启动过程中收到终止指令，保持终止状态"
+                    metrics = await compute_task_metrics(db, task)
+                    apply_metrics_to_task(task, metrics)
+                    await db.commit()
+                    await control_store.set_state(task_id, ControlState.ABORTED.value)
+                    await self._publish_status(task)
+                    logger.info("任务启动过程中收到终止指令，保持终止 task=%s", task_id)
+                    return
+
                 case_ids = await self._select_case_ids(
                     db, task, retry_failed=retry_failed, resume=resume
                 )
@@ -372,36 +488,44 @@ class BatchScheduler:
                 task.total_cases = len(task.case_ids or [])
                 if not case_ids:
                     task.status = TaskStatus.COMPLETED
-                    task.control_state = "FINISHED"
+                    task.control_state = ControlState.FINISHED.value
                     task.finished_at = now()
                     task.error_message = None
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
-                    await control_store.set_state(task_id, "FINISHED")
+                    await control_store.set_state(task_id, ControlState.FINISHED.value)
                     await self._publish_status(task)
-                    return
-                task.status = TaskStatus.RUNNING
-                task.control_state = "RUNNING"
-                task.started_at = task.started_at or now()
-                task.finished_at = None
-                task.error_message = None
-                await db.commit()
+                    need_next_round = True
+                else:
+                    need_next_round = False
+                    task.status = TaskStatus.RUNNING
+                    task.control_state = ControlState.RUNNING.value
+                    task.started_at = task.started_at or now()
+                    task.finished_at = None
+                    task.error_message = None
+                    await db.commit()
+                    await control_store.set_state(task_id, ControlState.RUNNING.value)
+
                 environment_id = task.environment_id
                 concurrency = max(1, min(task.concurrency or 3, 20))
                 qps_limit = max(0.1, float(task.qps_limit or 5))
                 retry_on_error = bool(task.retry_on_error)
                 max_error_retries = max(0, min(int(task.max_error_retries or 0), 10))
-                # 兼容旧任务：迁移前只配置了环境类重试
                 retry_on_env_error = bool(task.retry_on_env_error)
                 max_env_retries = max(0, min(int(task.max_env_retries or 0), 10))
                 backoff_base = max(0.0, min(float(task.retry_backoff_seconds or 0), 60.0))
                 enable_self_check = bool(task.enable_self_check)
                 task_name = task.name
 
+            if need_next_round:
+                try:
+                    await self._start_next_round(task_id)
+                except Exception:
+                    logger.exception("连续轮次启动失败 task=%s", task_id)
+                return
+
             retry_enabled = retry_on_error or retry_on_env_error
-            # 续做 / 失败重跑写入不同来源，Trace 与导出可区分本次补跑的性质；
-            # 自动重试仍统一记为 RETRY。
             base_source = (
                 ExecutionSource.RESUME
                 if resume
@@ -410,26 +534,6 @@ class BatchScheduler:
                 else ExecutionSource.BATCH
             )
 
-            # 启动过程中可能到达终止指令（如恢复扫描与本轮启动竞态、或用户
-            # 对刚入队的任务点终止）：控制面出现 ABORTING 即保持终止语义，
-            # 收口退出，不把控制面翻转回 RUNNING 擦掉终止意图。
-            if await control_store.get_state(task_id) == "ABORTING":
-                async with SessionLocal() as db:
-                    task = await db.get(BatchTask, task_id)
-                    if task is not None:
-                        task.status = TaskStatus.ABORTED
-                        task.control_state = "ABORTED"
-                        task.finished_at = now()
-                        task.error_message = "启动过程中收到终止指令，保持终止状态"
-                        metrics = await compute_task_metrics(db, task)
-                        apply_metrics_to_task(task, metrics)
-                        await db.commit()
-                        await control_store.set_state(task_id, "ABORTED")
-                        await self._publish_status(task)
-                logger.info("任务启动过程中收到终止指令，保持终止 task=%s", task_id)
-                return
-
-            await control_store.set_state(task_id, "RUNNING")
             await self._publish_status_by_id(task_id)
             logger.info(
                 "任务开始 task=%s(%s) cases=%d concurrency=%d qps=%.1f "
@@ -454,42 +558,54 @@ class BatchScheduler:
                     attempt = 0
                     attempt_base = attempt_bases.get(case_id, 0)
                     while True:
-                        # 每一轮尝试都重新检查终止指令，避免重试绕过控制
                         if not await self._not_aborted(task_id):
                             return
                         await limiter.acquire()
-                        snapshot, version = await self._load_case_snapshot(case_id)
-                        if snapshot is None:
-                            logger.warning("用例不存在或已删除 case=%s", case_id)
+                        try:
+                            snapshot, version = await self._load_case_snapshot(case_id)
+                            if snapshot is None:
+                                logger.warning("用例不存在或已删除 case=%s", case_id)
+                                return
+                            source = (
+                                ExecutionSource.RETRY if attempt > 0 else base_source
+                            )
+                            executor = CaseExecutor()
+                            execution_id = await executor.execute(
+                                case_id=case_id,
+                                case_version=version,
+                                snapshot=snapshot,
+                                task_id=task_id,
+                                source=source,
+                                environment_id=environment_id,
+                                attempt_no=attempt_base + attempt + 1,
+                                enable_self_check=enable_self_check,
+                            )
+                            await self._publish_progress(
+                                task_id, execution_id, case_id, version
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception(
+                                "用例 worker 执行异常 task=%s case=%s attempt=%d",
+                                task_id,
+                                case_id,
+                                attempt + 1,
+                            )
                             return
-                        source = (
-                            ExecutionSource.RETRY if attempt > 0 else base_source
-                        )
-                        executor = CaseExecutor()
-                        execution_id = await executor.execute(
-                            case_id=case_id,
-                            case_version=version,
-                            snapshot=snapshot,
-                            task_id=task_id,
-                            source=source,
-                            environment_id=environment_id,
-                            attempt_no=attempt_base + attempt + 1,
-                            enable_self_check=enable_self_check,
-                        )
-                        await self._publish_progress(
-                            task_id, execution_id, case_id, version
-                        )
+
                         if not retry_enabled:
                             return
                         error_kind = await self._load_error_kind(execution_id)
                         if error_kind is None:
                             return
-                        if retry_on_error:
-                            if error_kind not in RETRYABLE_ERROR_KINDS:
-                                return
+                        if error_kind == ERROR_KIND_ENV:
+                            retry_limit = max(
+                                max_error_retries if retry_on_error else 0,
+                                max_env_retries if retry_on_env_error else 0,
+                            )
+                        elif retry_on_error and error_kind in RETRYABLE_ERROR_KINDS:
                             retry_limit = max_error_retries
-                        elif retry_on_env_error and error_kind == ERROR_KIND_ENV:
-                            retry_limit = max_env_retries
                         else:
                             return
                         if retry_limit <= 0 or attempt >= retry_limit:
@@ -508,14 +624,25 @@ class BatchScheduler:
                             return
 
             worker_tasks = [asyncio.create_task(worker(cid)) for cid in case_ids]
-            pending: set[asyncio.Task[None]] = set(worker_tasks)
+            pending = set(worker_tasks)
             aborted = False
             while pending:
-                _, pending = await asyncio.wait(
+                done, pending = await asyncio.wait(
                     pending, timeout=0.5, return_when=asyncio.FIRST_COMPLETED
                 )
+                for finished_task in done:
+                    if finished_task.cancelled():
+                        continue
+                    exc = finished_task.exception()
+                    if exc is not None:
+                        logger.error(
+                            "用例 worker 未捕获异常 task=%s: %s",
+                            task_id,
+                            exc,
+                            exc_info=exc,
+                        )
                 state = await control_store.get_state(task_id)
-                if state in {"ABORTING", "ABORTED"}:
+                if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
                     aborted = True
                     for worker_task in pending:
                         worker_task.cancel()
@@ -523,25 +650,32 @@ class BatchScheduler:
                     pending = set()
                     break
 
-            async with SessionLocal() as db:
-                task = await db.get(BatchTask, task_id)
-                if task is None:
-                    return
-                if aborted:
-                    await self._close_running_executions(db, task_id)
-                    task.status = TaskStatus.ABORTED
-                    task.control_state = "ABORTED"
-                else:
-                    task.status = TaskStatus.COMPLETED
-                    task.control_state = "FINISHED"
-                task.finished_at = now()
-                metrics = await compute_task_metrics(db, task)
-                apply_metrics_to_task(task, metrics)
-                await db.commit()
-                await control_store.set_state(
-                    task_id, "ABORTED" if aborted else "FINISHED"
-                )
-                await self._publish_status(task)
+            async with self._lock(task_id):
+                # 终态落库前再检查一次控制面，覆盖所有 worker 恰好完成瞬间的终止指令
+                if not aborted and not await self._not_aborted(task_id):
+                    aborted = True
+                async with SessionLocal() as db:
+                    task = await db.get(BatchTask, task_id)
+                    if task is None:
+                        return
+                    if aborted:
+                        await self._close_running_executions(db, task_id)
+                        task.status = TaskStatus.ABORTED
+                        task.control_state = ControlState.ABORTED.value
+                    else:
+                        task.status = TaskStatus.COMPLETED
+                        task.control_state = ControlState.FINISHED.value
+                    task.finished_at = now()
+                    metrics = await compute_task_metrics(db, task)
+                    apply_metrics_to_task(task, metrics)
+                    await db.commit()
+                    await control_store.set_state(
+                        task_id,
+                        ControlState.ABORTED.value
+                        if aborted
+                        else ControlState.FINISHED.value,
+                    )
+                    await self._publish_status(task)
             logger.info("任务结束 task=%s aborted=%s", task_id, aborted)
             if not aborted:
                 try:
@@ -553,17 +687,34 @@ class BatchScheduler:
             raise
         except Exception as exc:
             logger.exception("任务执行异常 task=%s", task_id)
+            if pending:
+                for worker_task in pending:
+                    worker_task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                pending = set()
             async with SessionLocal() as db:
                 task = await db.get(BatchTask, task_id)
                 if task is not None:
+                    await self._close_running_executions(
+                        db, task_id, f"任务异常终止: {type(exc).__name__}"
+                    )
                     task.status = TaskStatus.FAILED
-                    task.control_state = "FAILED"
+                    task.control_state = ControlState.FAILED.value
                     task.error_message = f"{type(exc).__name__}: {exc}"[:2000]
                     task.finished_at = now()
+                    metrics = await compute_task_metrics(db, task)
+                    apply_metrics_to_task(task, metrics)
                     await db.commit()
                     await self._publish_status(task)
-            await control_store.set_state(task_id, "FAILED")
+            await control_store.set_state(task_id, ControlState.FAILED.value)
         finally:
+            # 必须在释放分布式锁之前取消并排空所有子 worker，
+            # 防止进程关闭/多实例接管时产生孤儿并发执行与连接池异常。
+            if pending:
+                for worker_task in pending:
+                    worker_task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                pending = set()
             if heartbeat is not None:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)
@@ -571,21 +722,37 @@ class BatchScheduler:
                 await control_store.release_lock(
                     self._task_lock_name(task_id), run_token
                 )
-            self._workers.pop(task_id, None)
+            if self._workers.get(task_id) is asyncio.current_task():
+                self._workers.pop(task_id, None)
+            self._cleanup_locks(task_id)
 
     async def _heartbeat(self, task_id: int, token: str) -> None:
-        """持续续租任务运行锁；续租失败说明锁已易主，记录后停止续租。
-
-        不因此中断本地执行：出现双主的概率极低（需要 Redis 抖动叠加另一
-        实例恰好接管），任务最终由各实例自身的执行器收口。
-        """
+        """持续续租任务运行锁；区分「锁已易主」与「Redis 瞬断重试」。"""
         ttl = settings.task_run_lock_ttl_seconds
         interval = max(5.0, ttl / 3)
+        consecutive_errors = 0
         while True:
             await asyncio.sleep(interval)
-            if not await control_store.renew_lock(
-                self._task_lock_name(task_id), token, ttl
-            ):
+            try:
+                renewed = await control_store.renew_lock(
+                    self._task_lock_name(task_id), token, ttl
+                )
+            except ControlStoreError as exc:
+                consecutive_errors += 1
+                logger.warning(
+                    "任务运行锁续租遇到瞬时异常（第 %d/3 次）task=%s: %s",
+                    consecutive_errors,
+                    task_id,
+                    exc,
+                )
+                if consecutive_errors >= 3:
+                    logger.error(
+                        "任务运行锁连续续租失败，停止续租 task=%s", task_id
+                    )
+                    return
+                continue
+            consecutive_errors = 0
+            if not renewed:
                 logger.error(
                     "任务运行锁续租失败，可能已被其他实例接管 task=%s", task_id
                 )
@@ -597,21 +764,23 @@ class BatchScheduler:
     async def _run_case_retries(
         self, task_id: int, *, run_token: str | None = None
     ) -> None:
-        """顺序消费单用例重试队列，全部结束后统一收口任务状态。"""
+        """顺序消费单用例重试队列，支持在途终止并按实际完成度收口任务状态。"""
         heartbeat: asyncio.Task[None] | None = None
         if run_token is not None:
             heartbeat = asyncio.create_task(self._heartbeat(task_id, run_token))
         cancelled = False
+        shutting_down = False
         finalized = False
+        current_case_task: asyncio.Task[None] | None = None
         try:
             while True:
                 async with self._lock(task_id):
                     if not await self._not_aborted(task_id):
-                        # 终止指令已下发：丢弃尚未开始的排队用例
                         self._retry_queues.pop(task_id, None)
                         await self._close_case_retries(
                             task_id,
                             cancelled=cancelled,
+                            shutting_down=False,
                             run_token=run_token,
                             heartbeat=heartbeat,
                         )
@@ -619,11 +788,10 @@ class BatchScheduler:
                         break
                     queue = self._retry_queues.get(task_id)
                     if not queue:
-                        # 队列空判定与收口都在锁内完成，避免刚提交的用例
-                        # 在判定为空后入队却被丢弃。
                         await self._close_case_retries(
                             task_id,
                             cancelled=cancelled,
+                            shutting_down=False,
                             run_token=run_token,
                             heartbeat=heartbeat,
                         )
@@ -631,28 +799,63 @@ class BatchScheduler:
                         break
                     case_id = queue.popleft()
                 try:
-                    await self._retry_one_case(task_id, case_id)
+                    current_case_task = asyncio.create_task(
+                        self._retry_one_case(task_id, case_id)
+                    )
+                    while not current_case_task.done():
+                        done, _ = await asyncio.wait(
+                            {current_case_task}, timeout=0.5
+                        )
+                        if done:
+                            break
+                        if not await self._not_aborted(task_id):
+                            current_case_task.cancel()
+                            await asyncio.gather(
+                                current_case_task, return_exceptions=True
+                            )
+                            break
+                    if not current_case_task.cancelled():
+                        exc = current_case_task.exception()
+                        if exc is not None:
+                            logger.error(
+                                "单用例重试执行失败 task=%s case=%s: %s",
+                                task_id,
+                                case_id,
+                                exc,
+                                exc_info=exc,
+                            )
                 except asyncio.CancelledError:
+                    if current_case_task is not None and not current_case_task.done():
+                        current_case_task.cancel()
+                        await asyncio.gather(
+                            current_case_task, return_exceptions=True
+                        )
                     raise
                 except Exception:
                     logger.exception(
                         "单用例重试执行失败 task=%s case=%s", task_id, case_id
                     )
                 finally:
+                    current_case_task = None
                     async with self._lock(task_id):
                         cases = self._retry_cases.get(task_id)
                         if cases is not None:
                             cases.discard(case_id)
         except asyncio.CancelledError:
-            cancelled = True
+            shutting_down = self._shutting_down
+            cancelled = not shutting_down
             raise
         finally:
             try:
+                if current_case_task is not None and not current_case_task.done():
+                    current_case_task.cancel()
+                    await asyncio.gather(current_case_task, return_exceptions=True)
                 if not finalized:
                     async with self._lock(task_id):
                         await self._close_case_retries(
                             task_id,
                             cancelled=cancelled,
+                            shutting_down=shutting_down,
                             run_token=run_token,
                             heartbeat=heartbeat,
                         )
@@ -660,26 +863,31 @@ class BatchScheduler:
                 if heartbeat is not None:
                     heartbeat.cancel()
                     await asyncio.gather(heartbeat, return_exceptions=True)
+                self._cleanup_locks(task_id)
 
     async def _close_case_retries(
         self,
         task_id: int,
         *,
         cancelled: bool,
+        shutting_down: bool,
         run_token: str | None,
         heartbeat: asyncio.Task[None] | None = None,
     ) -> None:
         """收口单用例重试并清理队列状态；调用方需持有任务内锁。"""
-        # 先停续租再释放锁，避免释放后仍有一次续租把「续租失败」写进日志。
         if heartbeat is not None and not heartbeat.done():
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
-        # 先清空重试标记再收口：结束时推送的 status 事件不应再带「重试中」，
-        # 否则前端会残留一个永远禁用的按钮。
         self._retry_queues.pop(task_id, None)
         self._retry_cases.pop(task_id, None)
+        prev_status = self._retry_prev_status.pop(task_id, None)
         try:
-            await self._finish_case_retry(task_id, cancelled=cancelled)
+            await self._finish_case_retry(
+                task_id,
+                cancelled=cancelled,
+                shutting_down=shutting_down,
+                previous_status=prev_status,
+            )
         finally:
             if run_token is not None:
                 await control_store.release_lock(
@@ -698,8 +906,6 @@ class BatchScheduler:
                 return
             environment_id = task.environment_id
             enable_self_check = bool(task.enable_self_check)
-            # 只需要最新一次的 attempt_no（attempt_no 从 1 起且非空，`or 0`
-            # 与原「无记录则为 0」语义一致）。
             attempt_no = (
                 int(
                     await db.scalar(
@@ -733,44 +939,85 @@ class BatchScheduler:
         )
         await self._publish_progress(task_id, execution_id, case_id, version)
 
-    async def _finish_case_retry(self, task_id: int, *, cancelled: bool) -> None:
+    async def _finish_case_retry(
+        self,
+        task_id: int,
+        *,
+        cancelled: bool,
+        shutting_down: bool = False,
+        previous_status: str | None = None,
+    ) -> None:
         """单用例重试结束后收口任务状态并重算指标。"""
         state = await control_store.get_state(task_id)
-        aborted = cancelled or state in {"ABORTING", "ABORTED"}
+        aborted = cancelled or state in {
+            ControlState.ABORTING.value,
+            ControlState.ABORTED.value,
+        }
         async with SessionLocal() as db:
             task = await db.get(BatchTask, task_id)
             if task is None:
                 return
+            if aborted or shutting_down:
+                await self._close_running_executions(
+                    db,
+                    task_id,
+                    "服务关闭导致重试中断" if shutting_down else "任务被终止",
+                )
+            latest = {r.case_id: r for r in await latest_executions(db, task.id)}
+            unfinished = sum(
+                1
+                for raw in (task.case_ids or [])
+                if int(raw) not in latest or latest[int(raw)].status in UNFINISHED_STATUSES
+            )
             metrics = await compute_task_metrics(db, task)
             apply_metrics_to_task(task, metrics)
-            if aborted:
-                task.status = TaskStatus.ABORTED
-                task.control_state = "ABORTED"
+            if shutting_down and not aborted:
+                # 进程正常关闭时恢复原终态，不把已完成的批次误写为 ABORTED
+                if previous_status == TaskStatus.COMPLETED.value and unfinished == 0:
+                    target_status, target_control = (
+                        TaskStatus.COMPLETED,
+                        ControlState.FINISHED.value,
+                    )
+                elif previous_status == TaskStatus.FAILED.value:
+                    target_status, target_control = (
+                        TaskStatus.FAILED,
+                        ControlState.FAILED.value,
+                    )
+                else:
+                    target_status, target_control = (
+                        TaskStatus.ABORTED,
+                        ControlState.ABORTED.value,
+                    )
             else:
-                task.status = TaskStatus.COMPLETED
-                task.control_state = "FINISHED"
+                target_status, target_control = resolve_case_retry_outcome(
+                    aborted=aborted,
+                    unfinished_cases=unfinished,
+                    previous_status=previous_status,
+                )
+            task.status = target_status
+            task.control_state = target_control
+            if target_status == TaskStatus.COMPLETED:
                 task.error_message = None
             task.finished_at = now()
             await db.commit()
-            await control_store.set_state(task_id, "ABORTED" if aborted else "FINISHED")
+            await control_store.set_state(task_id, target_control)
             await self._publish_status(task)
         logger.info(
-            "单用例重试结束 task=%s aborted=%s", task_id, aborted
+            "单用例重试结束 task=%s status=%s aborted=%s shutting_down=%s",
+            task_id,
+            target_status,
+            aborted,
+            shutting_down,
         )
 
     # ------------------------------------------------------------------ #
-    # 数据加载与事件
+    # 连续轮次链与自愈
     # ------------------------------------------------------------------ #
     ROUND_CHAIN_ATTEMPTS = 3
-    # 恢复扫描只兜底「内联补链已失败且超过宽限期」的链，避免与刚完成的正常补链重复
     ROUND_CHAIN_GRACE_SECONDS = 60
 
     async def _start_next_round(self, task_id: int) -> None:
-        """正常完成后发起下一轮；创建/启动失败会退避重试。
-
-        重试仍失败时不丢链：下一轮任务已落库为 PENDING，由后台
-        :meth:`resume_round_chains` 继续自愈。
-        """
+        """正常完成后发起下一轮；创建/启动失败会退避重试。"""
         for attempt in range(1, self.ROUND_CHAIN_ATTEMPTS + 1):
             try:
                 run_id = await self._ensure_next_round(task_id)
@@ -786,7 +1033,6 @@ class BatchScheduler:
                     return
                 status = await self._round_status(run_id)
                 if status != TaskStatus.PENDING.value:
-                    # 下一轮已执行过（重跑/恢复扫描的重复触发），不重复拉起
                     return
                 if self.is_running(run_id) or await self.start(run_id):
                     logger.info("连续轮次已启动 task=%s", run_id)
@@ -802,13 +1048,15 @@ class BatchScheduler:
         logger.error("连续轮次自愈未成功，等待后台恢复扫描 task=%s", task_id)
 
     async def _ensure_next_round(self, task_id: int) -> int | None:
-        """幂等派生下一轮：已存在则直接复用；无需派生时返回 None。"""
-        # 延迟导入避免与 schedule 模块（其顶部导入 scheduler）形成循环依赖
+        """幂等派生下一轮：已存在则直接复用；无需派生或计划容器行返回 None。"""
         from billing_qa.services.engine.schedule import clone_next_round
 
         async with SessionLocal() as db:
             task = await db.get(BatchTask, task_id)
             if task is None or task.status != TaskStatus.COMPLETED:
+                return None
+            # 计划容器行本身不是执行轮次，绝不能直接派生下一轮（防止幽灵轮次链）
+            if is_plan_container(task):
                 return None
             total = max(1, int(task.repeat_rounds or 1))
             if total <= 1:
@@ -816,18 +1064,12 @@ class BatchScheduler:
             current_index = max(1, int(task.round_index or 1))
             plan_id = task.schedule_source_id or task.id
             root = task if plan_id == task.id else await db.get(BatchTask, plan_id)
-            # 周期计划停止只影响后续天的触发，当天已派生的轮次链应正常跑完；
-            # 指定时间/立即执行的连续多轮则用 schedule_active 表示链是否继续。
-            periodic = root is not None and root.schedule_type in {
-                TaskScheduleType.DAILY.value,
-                TaskScheduleType.WEEKLY.value,
-            }
+            periodic = root is not None and root.schedule_type in PERIODIC_SCHEDULE_TYPES
             if not periodic and root is not None and not root.schedule_active:
                 logger.info("计划已停止，不再派生下一轮 task=%s plan=%s", task_id, plan_id)
                 return None
             if current_index >= total:
                 if not periodic and root is not None and root.schedule_active:
-                    # 最后一轮正常跑完：轮次链收口，停止按钮随之消失。
                     root.schedule_active = False
                     await db.commit()
                 return None
@@ -838,13 +1080,11 @@ class BatchScheduler:
             ).scalar_one_or_none()
             if existing is not None:
                 return int(existing)
-            plan_id = task.schedule_source_id or task.id
             clone = clone_next_round(task, plan_id=plan_id, round_index=current_index + 1)
             db.add(clone)
             try:
                 await db.commit()
             except IntegrityError:
-                # 并发补链（重试/恢复扫描）已创建，复用已有记录
                 await db.rollback()
                 existing = (
                     await db.execute(
@@ -871,9 +1111,8 @@ class BatchScheduler:
     async def resume_round_chains(self, *, limit: int = 20) -> list[int]:
         """后台自愈：恢复中断的连续轮次链。
 
-        覆盖两类故障：
-        1. 下一轮已创建但启动失败 / 服务重启，任务停在 PENDING；
-        2. 上一轮已完成，但创建下一轮时进程异常退出，链中断。
+        仅扫描真实执行批次（``schedule_type == IMMEDIATE``），排除计划模板根行，
+        并在 SQL 中过滤已停链的根任务以防止历史记录占满 ``limit`` 导致饥饿。
         """
         started: list[int] = []
         async with SessionLocal() as db:
@@ -897,14 +1136,11 @@ class BatchScheduler:
             if self.is_running(run_id):
                 continue
             state = await control_store.get_state(run_id)
-            if state in {"ABORTING", "ABORTED"}:
-                # 用户已对该轮次明确终止（终止指令先写控制面再落库的窗口期），
-                # 保持终止语义，收口而不是拉起。
+            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
                 await self._abort_pending_run(run_id)
                 logger.info("恢复扫描：轮次带终止意图，收口待执行轮次 task=%s", run_id)
                 continue
             if not await self._chain_active(run):
-                # 计划已停止：作废待执行轮次，避免恢复扫描反复拉起。
                 await self._abort_pending_run(run_id)
                 logger.info("恢复扫描：计划已停止，跳过并作废待执行轮次 task=%s", run_id)
                 continue
@@ -913,18 +1149,36 @@ class BatchScheduler:
                 logger.info("恢复扫描：已启动待执行的轮次 task=%s", run_id)
 
         child_table = aliased(BatchTask)
+        root_table = aliased(BatchTask)
         child_exists = exists().where(child_table.round_prev_id == BatchTask.id)
         grace_deadline = datetime.now() - timedelta(seconds=self.ROUND_CHAIN_GRACE_SECONDS)
         async with SessionLocal() as db:
+            # 仅查仍可能继续的活跃轮次链：
+            # 1) 自身就是立即多轮根（schedule_source_id IS NULL 且 schedule_active=True）；
+            # 2) 由计划派生的子轮次（schedule_source_id 非空），且计划根为周期计划或仍处于激活态。
+            active_chain_filter = or_(
+                (BatchTask.schedule_source_id.is_(None))
+                & (BatchTask.schedule_active.is_(True)),
+                (BatchTask.schedule_source_id.is_not(None))
+                & (
+                    or_(
+                        root_table.schedule_type.in_(PERIODIC_SCHEDULE_TYPES),
+                        root_table.schedule_active.is_(True),
+                    )
+                ),
+            )
             stalled_ids = (
                 await db.execute(
                     select(BatchTask.id)
+                    .outerjoin(root_table, root_table.id == BatchTask.schedule_source_id)
                     .where(
+                        BatchTask.schedule_type == TaskScheduleType.IMMEDIATE.value,
                         BatchTask.status == TaskStatus.COMPLETED.value,
                         BatchTask.repeat_rounds > BatchTask.round_index,
                         BatchTask.finished_at.is_not(None),
                         BatchTask.finished_at < grace_deadline,
                         ~child_exists,
+                        active_chain_filter,
                     )
                     .order_by(BatchTask.id)
                     .limit(limit)
@@ -944,6 +1198,8 @@ class BatchScheduler:
     @staticmethod
     async def _chain_active(task: BatchTask) -> bool:
         """轮次链是否仍可继续：周期计划当天批次不受计划启停影响。"""
+        if is_plan_container(task):
+            return False
         total = max(1, int(task.repeat_rounds or 1))
         if total <= 1:
             return False
@@ -952,10 +1208,7 @@ class BatchScheduler:
             root = task if plan_id == task.id else await db.get(BatchTask, plan_id)
         if root is None:
             return False
-        if root.schedule_type in {
-            TaskScheduleType.DAILY.value,
-            TaskScheduleType.WEEKLY.value,
-        }:
+        if root.schedule_type in PERIODIC_SCHEDULE_TYPES:
             return True
         return bool(root.schedule_active)
 
@@ -966,20 +1219,16 @@ class BatchScheduler:
             if fresh is None or str(fresh.status) != TaskStatus.PENDING.value:
                 return
             fresh.status = TaskStatus.ABORTED
-            fresh.control_state = "ABORTED"
+            fresh.control_state = ControlState.ABORTED.value
             fresh.finished_at = now()
             fresh.error_message = "计划已停止或带终止意图，待执行批次自动收口"
             await db.commit()
-        await control_store.set_state(task_id, "ABORTED")
+            await self._publish_status(fresh)
+        await control_store.set_state(task_id, ControlState.ABORTED.value)
 
     @staticmethod
     async def _plan_batch_active(run: BatchTask) -> bool:
-        """派生批次所属的计划是否仍允许该批次执行。
-
-        与轮次链的 ``_chain_active`` 不同：周期计划每次触发的批次通常只有
-        1 轮，只要计划是 DAILY/WEEKLY 就应跑完当天批次；指定时间 / 连续多轮
-        计划则以 ``schedule_active`` 为准。
-        """
+        """派生批次所属的计划是否仍允许该批次执行。"""
         plan_id = run.schedule_source_id
         if plan_id is None:
             return False
@@ -987,26 +1236,12 @@ class BatchScheduler:
             root = await db.get(BatchTask, plan_id)
         if root is None:
             return False
-        if root.schedule_type in {
-            TaskScheduleType.DAILY.value,
-            TaskScheduleType.WEEKLY.value,
-        }:
+        if root.schedule_type in PERIODIC_SCHEDULE_TYPES:
             return True
         return bool(root.schedule_active)
 
     async def resume_orphaned_plan_runs(self, *, limit: int = 20) -> list[int]:
-        """后台自愈：恢复「已派发但从未启动」的计划批次。
-
-        ``run_due_tasks`` 在「克隆入库 / 置 PENDING」与 ``scheduler.start``
-        之间进程退出时，会留下永远无人拉起的孤儿任务；周期计划还会因为
-        ``_latest_run_status`` 一直看到 PENDING 而跳过所有后续触发。这里分两类恢复：
-
-        1. 周期 / 连续多轮计划派生的首轮批次：``round_prev_id`` 为空、
-           ``schedule_source_id`` 非空且仍为 PENDING；
-        2. 已到点的一次性定时计划本体：``last_run_at`` 已写（派发标记）但仍是 PENDING。
-
-        计划已停止或控制面带终止意图的批次收口为 ABORTED，不自动拉起。
-        """
+        """后台自愈：恢复「已派发但从未启动」的计划批次。"""
         started: list[int] = []
         async with SessionLocal() as db:
             orphans = (
@@ -1030,9 +1265,7 @@ class BatchScheduler:
             if self.is_running(run_id):
                 continue
             state = await control_store.get_state(run_id)
-            if state in {"ABORTING", "ABORTED"}:
-                # 用户已对该批次明确终止（终止指令先写控制面再落库的窗口期），
-                # 保持终止语义，收口而不是拉起。
+            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
                 await self._abort_pending_run(run_id)
                 logger.info("恢复扫描：批次带终止意图，收口派发未启动的批次 task=%s", run_id)
                 continue
@@ -1066,7 +1299,7 @@ class BatchScheduler:
             if self.is_running(task_id):
                 continue
             state = await control_store.get_state(task_id)
-            if state in {"ABORTING", "ABORTED"}:
+            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
                 await self._abort_pending_run(task_id)
                 logger.info(
                     "恢复扫描：一次性计划带终止意图，收口待执行计划 task=%s", task_id
@@ -1084,18 +1317,15 @@ class BatchScheduler:
         retry_failed: bool = False,
         resume: bool = False,
     ) -> list[int]:
-        """按本次启动的语义挑选要执行的用例。
-
-        - 首次/普通启动：只补没跑过的用例，避免重复覆盖已有结果；
-        - 失败重跑（retry_failed）：失败/异常/已终止与未跑过的用例全部重跑；
-        - 续做（resume）：只补未完成（未跑 / 执行中 / 已终止）的用例，
-          已有最终判定的用例保持原结果，不因续做被重跑。
-        """
+        """按本次启动的语义挑选要执行的用例。"""
         case_ids = [int(item) for item in (task.case_ids or [])]
         latest = {record.case_id: record for record in await latest_executions(db, task.id)}
 
         def needs_run(record: LatestExecutionSummary | None) -> bool:
-            if record is None or record.status in {"RUNNING", "PENDING"}:
+            if record is None or record.status in {
+                ExecutionStatus.RUNNING.value,
+                ExecutionStatus.PENDING.value,
+            }:
                 return True
             if resume:
                 return record.status in UNFINISHED_STATUSES
@@ -1123,8 +1353,6 @@ class BatchScheduler:
     @staticmethod
     async def _load_error_kind(execution_id: int) -> str | None:
         async with SessionLocal() as db:
-            # 只读一个标量；整行 db.get 会触发 selectin 把 turns/judges
-            # 的大 JSON payload 一并拉进内存，该函数在每次执行后都会调用。
             return await db.scalar(
                 select(ExecutionRecord.error_kind).where(
                     ExecutionRecord.id == execution_id
@@ -1135,7 +1363,7 @@ class BatchScheduler:
     async def _not_aborted(task_id: int) -> bool:
         """返回 False 表示任务已进入终止流程。"""
         state = await control_store.get_state(task_id)
-        return state not in {"ABORTING", "ABORTED"}
+        return state not in {ControlState.ABORTING.value, ControlState.ABORTED.value}
 
     @staticmethod
     async def _interruptible_sleep(task_id: int, seconds: float) -> bool:
@@ -1144,7 +1372,7 @@ class BatchScheduler:
         deadline = loop.time() + max(0.0, seconds)
         while True:
             state = await control_store.get_state(task_id)
-            if state in {"ABORTING", "ABORTED"}:
+            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
                 return False
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -1154,9 +1382,6 @@ class BatchScheduler:
     @staticmethod
     async def _load_case_snapshot(case_id: int) -> tuple[dict[str, Any] | None, int]:
         async with SessionLocal() as db:
-            # 常规路径只需要 deleted_at / current_version 两个标量；整行加载
-            # TestCase 会把 turns / hidden_context / answer_envelope 等大列
-            # 全部带进内存，而该函数每次尝试都会执行。
             case_row = (
                 await db.execute(
                     select(TestCase.deleted_at, TestCase.current_version).where(
@@ -1176,28 +1401,27 @@ class BatchScheduler:
             ).scalar_one_or_none()
             if revision is not None:
                 return revision.snapshot, revision.version
-            # 快照缺失的罕见兜底路径才需要整行用例重建快照。
             case = await db.get(TestCase, case_id)
             if case is None:
-                # 两次查询之间行被物理删除的极端竞态：按「用例不存在」处理，
-                # 避免 build_snapshot(None) 抛 AttributeError。
                 return None, 0
             return build_snapshot(case), case_row.current_version
 
     async def _publish_progress(
         self, task_id: int, execution_id: int, case_id: int, case_version: int
     ) -> None:
-        async with SessionLocal() as db:
+        # 按任务串行化进度回写与推送，避免高并发下进度回退或终态后推送陈旧 RUNNING。
+        async with self._progress_lock(task_id), SessionLocal() as db:
             task = await db.get(BatchTask, task_id)
             if task is None:
+                return
+            # 任务若已进入终态，跳过进度事件以免覆盖终态快照
+            if str(task.status) in TASK_TERMINAL_STATUSES:
                 return
             metrics = await compute_task_metrics(db, task)
             apply_metrics_to_task(task, metrics)
             await db.commit()
             record = (
                 await db.execute(
-                    # 事件组装只用标量列；整行 db.get 会附带 selectin 把
-                    # turns/judges 的大 JSON 一并拉进内存。
                     select(
                         ExecutionRecord.id,
                         ExecutionRecord.task_id,
@@ -1262,6 +1486,7 @@ class BatchScheduler:
                 error_count=metrics.status_distribution.ERROR,
                 max_turns_count=metrics.status_distribution.MAX_TURNS_EXCEEDED,
                 metrics=metrics,
+                retrying_cases=self.retrying_case_ids(task.id),
                 execution=item,
                 timestamp=datetime.now(),
             )
@@ -1306,8 +1531,6 @@ class BatchScheduler:
             await event_bus.publish(fresh.id, event.model_dump(mode="json"))
 
     async def _publish_status_by_id(self, task_id: int) -> None:
-        # 存在性探针：_publish_status_for 内部会按 id 重新整行读取，
-        # 这里只查主键避免同一任务整行加载两遍（case_ids/summary 大 JSON）。
         async with SessionLocal() as db:
             if (
                 await db.scalar(select(BatchTask.id).where(BatchTask.id == task_id))
@@ -1319,19 +1542,17 @@ class BatchScheduler:
     async def _close_running_executions(
         db: AsyncSession, task_id: int, message: str = "任务被终止"
     ) -> None:
-        """把未完成的执行记录（执行中/排队中）一并收口为已终止。
-
-        否则终止或重启后这些记录会永远停在 RUNNING/PENDING，
-        且「失败重跑」不会选中它们。
-        """
+        """把未完成的执行记录（执行中/排队中）一并收口为已终止。"""
         await db.execute(
             update(ExecutionRecord)
             .where(
                 ExecutionRecord.task_id == task_id,
-                ExecutionRecord.status.in_(["RUNNING", "PENDING"]),
+                ExecutionRecord.status.in_(
+                    [ExecutionStatus.RUNNING.value, ExecutionStatus.PENDING.value]
+                ),
             )
             .values(
-                status=ExecutionStatus.ABORTED,
+                status=ExecutionStatus.ABORTED.value,
                 pass_flag=False,
                 error_message=message,
                 finished_at=now(),

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
@@ -50,13 +51,23 @@ def _cache_hit(key: tuple[Any, ...]) -> ModelContext | None:
 
 
 def _cache_store(key: tuple[Any, ...], context: ModelContext) -> ModelContext:
-    _context_cache[key] = (time.monotonic(), context)
+    now_mono = time.monotonic()
+    # 顺带清理已过期条目，避免历史 key 长期驻留内存
+    if len(_context_cache) >= 128:
+        expired = [
+            cache_key
+            for cache_key, (ts, _) in _context_cache.items()
+            if now_mono - ts >= _CONTEXT_CACHE_TTL_SECONDS
+        ]
+        for cache_key in expired:
+            _context_cache.pop(cache_key, None)
+    _context_cache[key] = (now_mono, context)
     return context
 
 
 def _copy(context: ModelContext) -> ModelContext:
-    # 缓存中的实例是共享底本；对外一律返回副本，避免调用方修改串味。
-    return replace(context)
+    # 缓存中的实例是共享底本；深拷贝可变 dict 避免调用方修改串味。
+    return replace(context, extra_params=deepcopy(context.extra_params))
 
 
 async def get_model(db: AsyncSession, model_id: int) -> ModelConfig:

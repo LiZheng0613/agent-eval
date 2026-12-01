@@ -16,7 +16,7 @@ from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import AppError
 from billing_qa.core.logging import get_logger, setup_logging
-from billing_qa.db.session import dispose_engine
+from billing_qa.db.session import SessionLocal, dispose_engine
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.engine.scheduler import scheduler
 
@@ -27,16 +27,21 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("%s 启动中 (env=%s)", settings.app_name, settings.app_env)
-    await control_store.connect()
-    recovered = await scheduler.recover_interrupted_tasks()
-    if recovered:
-        logger.warning(
-            "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
-            recovered,
-        )
-    await schedule_dispatcher.start()
-    logger.info("服务已就绪: http://%s:%s%s/docs", settings.host, settings.port, settings.api_prefix)
     try:
+        await control_store.connect()
+        recovered = await scheduler.recover_interrupted_tasks()
+        if recovered:
+            logger.warning(
+                "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
+                recovered,
+            )
+        await schedule_dispatcher.start()
+        logger.info(
+            "服务已就绪: http://%s:%s%s/docs",
+            settings.host,
+            settings.port,
+            settings.api_prefix,
+        )
         yield
     finally:
         await schedule_dispatcher.stop()
@@ -56,10 +61,13 @@ app = FastAPI(
     openapi_url=f"{settings.api_prefix}/openapi.json",
 )
 
+_cors_origins = settings.cors_origin_list
+_cors_wildcard = "*" in _cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    # RFC / 浏览器规范禁止 allow_origins="*" 与 allow_credentials=True 同时启用
+    allow_credentials=not _cors_wildcard,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -107,9 +115,10 @@ async def validation_error_handler(
 @app.exception_handler(Exception)
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.exception("未处理异常: %s %s", request.method, request.url.path)
+    message = f"{type(exc).__name__}: {exc}" if settings.debug else "服务器内部错误"
     return JSONResponse(
         status_code=500,
-        content={"code": "INTERNAL_ERROR", "message": f"{type(exc).__name__}: {exc}"},
+        content={"code": "INTERNAL_ERROR", "message": message},
     )
 
 
@@ -130,10 +139,20 @@ async def redoc_redirect() -> RedirectResponse:
 
 @app.get("/health", tags=["系统"], summary="健康检查")
 async def health() -> dict:
+    from sqlalchemy import text
+
+    db_ok = True
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+    redis_ok = await control_store.ping()
     return {
-        "status": "ok",
+        "status": "ok" if db_ok else "degraded",
         "app": settings.app_name,
         "env": settings.app_env,
-        "redis": "up" if control_store.using_redis else "fallback",
+        "db": "up" if db_ok else "down",
+        "redis": "up" if redis_ok else "fallback",
         "logger": logging.getLevelName(logger.level),
     }

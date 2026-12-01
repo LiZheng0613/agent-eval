@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -12,13 +13,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
 from billing_qa.core.authz import require_module_access, require_permission
 from billing_qa.core.config import settings
+from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.schedule_time import normalize_local, normalize_weekdays, parse_time_text
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
-from billing_qa.models.enums import TaskScheduleType, TaskStatus
+from billing_qa.models.enums import (
+    ControlState,
+    ExecutionSource,
+    TaskScheduleType,
+    TaskStatus,
+)
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.prompt_template import PromptTemplate
@@ -43,15 +50,23 @@ from billing_qa.services.engine.metrics import (
     compute_task_metrics,
 )
 from billing_qa.services.engine.schedule import (
+    IN_FLIGHT_STATUSES,
+    PLAN_TRIGGER_LOCK_SECONDS,
+    _latest_run_status,
     clone_for_run,
     generate_task_code,
     initial_next_run,
+    plan_dispatch_lock_name,
     round_task_name,
 )
 from billing_qa.services.engine.scheduler import (
     RETRYABLE_STATUSES,
     UNFINISHED_STATUSES,
     scheduler,
+)
+from billing_qa.services.engine.state_machine import (
+    is_executed_one_shot_schedule,
+    is_plan_container,
 )
 from billing_qa.services.io.execution_excel import (
     bool_text,
@@ -313,6 +328,7 @@ async def list_tasks(
                 env_name=env_names.get(item.environment_id or 0),
                 run_count=run_counts.get(item.id, 0),
                 unfinished_cases=unfinished_counts.get(item.id, 0),
+                retrying_cases=scheduler.retrying_case_ids(item.id),
             )
             for item in rows
         ],
@@ -354,16 +370,16 @@ async def create_task(
 
     cases = (
         await db.execute(
-            select(TestCase).where(
+            select(TestCase.id, TestCase.code, TestCase.status).where(
                 TestCase.id.in_(case_ids), TestCase.deleted_at.is_(None)
             )
         )
-    ).scalars().all()
-    found = {case.id for case in cases}
+    ).all()
+    found = {int(row.id) for row in cases}
     missing = [case_id for case_id in case_ids if case_id not in found]
     if missing:
         raise ValidationError(f"以下用例不存在或已删除: {missing}")
-    disabled = [case.code for case in cases if case.status != "ACTIVE"]
+    disabled = [str(row.code) for row in cases if row.status != "ACTIVE"]
     if disabled:
         raise ValidationError(f"以下用例未启用: {', '.join(disabled)}")
 
@@ -420,7 +436,11 @@ async def create_task(
         scheduled_at=payload.scheduled_at,
         schedule_time=payload.schedule_time,
         schedule_weekdays=payload.schedule_weekdays or None,
-        schedule_active=True,
+        # 仅定时/周期计划或立即多轮需要激活标记；普通单轮 IMMEDIATE 保持 False
+        schedule_active=(
+            payload.schedule_type != TaskScheduleType.IMMEDIATE
+            or payload.repeat_rounds > 1
+        ),
         repeat_rounds=payload.repeat_rounds,
         round_index=1,
         next_run_at=initial_next_run(
@@ -473,50 +493,73 @@ async def _plan_inflight_tasks(db: AsyncSession, plan_id: int) -> list[BatchTask
 
 
 async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
-    """立即执行一次计划：一次性计划用自身，周期计划克隆新任务。"""
-    # 计划被停止后必须先重新启用，任何类型都不能绕过。
+    """立即执行一次计划：一次性单轮用自身，周期/多轮克隆新任务（加派发锁防并发重入）。"""
     if not task.schedule_active or task.status == TaskStatus.ABORTED:
         raise ConflictError("计划已停止，请先启用计划再立即执行")
 
-    if task.schedule_type == TaskScheduleType.SCHEDULED.value:
-        # 已跑完的一次性计划不允许重复执行。
-        if task.started_at is not None and task.status not in {
-            TaskStatus.PENDING,
-            TaskStatus.RUNNING,
-        }:
-            raise ConflictError("该一次性计划已执行过，请重新创建或调整计划时间")
-        total = max(1, int(task.repeat_rounds or 1))
-        # 连续多轮：计划行保留为「轮次链是否继续」的开关，链跑满或手动停止后关闭；
-        # 一次性单轮计划触发后即不再需要计划标记。
-        task.schedule_active = total > 1
-        task.next_run_at = None
-        task.last_run_at = now()
-        if total > 1:
-            # 连续多轮：计划行只保留配置，第一轮也克隆成独立执行
-            run = clone_for_run(task)
-            db.add(run)
-            await db.flush()
-            task.status = TaskStatus.COMPLETED
-            task.control_state = "FINISHED"
-            task.finished_at = now()
-            await db.commit()
-            await db.refresh(run)
-            await scheduler.start(run.id)
-            return run
-        task.status = TaskStatus.PENDING
-        task.control_state = "RUNNING"
-        await db.commit()
-        await scheduler.start(task.id)
-        return task
+    lock_name = plan_dispatch_lock_name(int(task.id))
+    lock_token = uuid.uuid4().hex
+    if not await control_store.acquire_lock(
+        lock_name, lock_token, PLAN_TRIGGER_LOCK_SECONDS
+    ):
+        raise ConflictError("该计划正在派发中，请勿重复点击")
+    try:
+        await db.refresh(task)
+        if not task.schedule_active or task.status == TaskStatus.ABORTED:
+            raise ConflictError("计划已停止，请先启用计划再立即执行")
 
-    run = clone_for_run(task)
-    db.add(run)
-    await db.flush()
-    task.last_run_at = now()
-    await db.commit()
-    await db.refresh(run)
-    await scheduler.start(run.id)
-    return run
+        if task.schedule_type == TaskScheduleType.SCHEDULED.value:
+            total = max(1, int(task.repeat_rounds or 1))
+            if total > 1:
+                if task.status == TaskStatus.COMPLETED:
+                    raise ConflictError("该多轮定时计划已触发执行，请勿重复触发")
+                latest = await _latest_run_status(db, task.id)
+                if latest in IN_FLIGHT_STATUSES:
+                    raise ConflictError("该计划已有在途轮次正在执行，请勿重复触发")
+                task.schedule_active = True
+                task.next_run_at = None
+                task.last_run_at = now()
+                run = clone_for_run(task)
+                db.add(run)
+                await db.flush()
+                task.status = TaskStatus.COMPLETED
+                task.control_state = ControlState.FINISHED.value
+                task.finished_at = now()
+                await db.commit()
+                await db.refresh(run)
+                await scheduler.start(run.id)
+                return run
+
+            # 已跑完的一次性单轮计划不允许重复触发
+            if task.started_at is not None and task.status not in {
+                TaskStatus.PENDING,
+                TaskStatus.RUNNING,
+            }:
+                raise ConflictError("该一次性计划已执行过，请重新创建或调整计划时间")
+            if task.status == TaskStatus.RUNNING or scheduler.is_running(task.id):
+                raise ConflictError("任务已在运行中")
+            task.schedule_active = False
+            task.next_run_at = None
+            task.last_run_at = now()
+            task.status = TaskStatus.PENDING
+            task.control_state = ControlState.RUNNING.value
+            await db.commit()
+            await scheduler.start(task.id)
+            return task
+
+        latest = await _latest_run_status(db, task.id)
+        if latest in IN_FLIGHT_STATUSES:
+            raise ConflictError("该周期计划上一轮尚未结束，请等待完成后再立即执行")
+        run = clone_for_run(task)
+        db.add(run)
+        await db.flush()
+        task.last_run_at = now()
+        await db.commit()
+        await db.refresh(run)
+        await scheduler.start(run.id)
+        return run
+    finally:
+        await control_store.release_lock(lock_name, lock_token)
 
 
 @router.post(
@@ -568,7 +611,11 @@ async def update_schedule(
     task = await _get_task(db, task_id)
     if not _is_plan(task):
         raise ConflictError("当前任务为立即执行，请新建任务时选择定时执行方式")
-    if scheduler.is_running(task.id):
+    if is_executed_one_shot_schedule(task):
+        raise ConflictError("该一次性定时任务已执行过，无法调整计划，请复制新建任务")
+    if scheduler.is_running(task.id) or await control_store.is_locked(
+        control_store.lock_key(task.id)
+    ):
         raise ConflictError("任务正在运行，无法调整计划")
 
     schedule_type = (
@@ -654,6 +701,15 @@ async def abort_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messag
         return MessageResponse(message="定时计划已停止，不再触发后续执行")
     if task.status in {TaskStatus.COMPLETED, TaskStatus.ABORTED, TaskStatus.FAILED}:
         raise ConflictError("任务已结束，无需终止")
+    # 立即执行的多轮根任务主动终止时同步关闭轮次链，避免自愈复活后续轮次
+    if (
+        task.schedule_type == TaskScheduleType.IMMEDIATE.value
+        and task.schedule_source_id is None
+        and max(1, int(task.repeat_rounds or 1)) > 1
+        and task.schedule_active
+    ):
+        task.schedule_active = False
+        await db.commit()
     await scheduler.abort(task_id)
     return MessageResponse(message="终止指令已下发")
 
@@ -692,19 +748,20 @@ async def stop_plan(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut
     if task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED} and not task.schedule_active:
         raise ConflictError("计划已结束，无需停止")
 
-    inflight = await _plan_inflight_tasks(db, task.id)
+    # 先持久化关闭 schedule_active 再查在途批次，避免查完与提交之间新派生出下一轮漏停
     task.schedule_active = False
     task.next_run_at = None
     if task.status == TaskStatus.SCHEDULED:
         # 指定时间计划尚未触发：直接作废，不再进入调度器。
         task.status = TaskStatus.ABORTED
-        task.control_state = "ABORTED"
+        task.control_state = ControlState.ABORTED.value
         task.finished_at = now()
     elif task.status == TaskStatus.COMPLETED:
         # 计划行本身已完成、轮次链仍在执行：保留历史状态，只标记链已停止。
-        task.control_state = "ABORTED"
+        task.control_state = ControlState.ABORTED.value
     await db.commit()
 
+    inflight = await _plan_inflight_tasks(db, task.id)
     for run in inflight:
         await scheduler.abort(run.id)
 
@@ -720,7 +777,11 @@ async def stop_plan(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut
 )
 async def retry_failed(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
     task = await _get_task(db, task_id)
-    if scheduler.is_running(task_id):
+    if is_plan_container(task):
+        raise ConflictError("周期或多轮定时计划不支持直接重跑，请在其历次执行中选择具体批次重跑")
+    if task.status == TaskStatus.SCHEDULED:
+        raise ConflictError("定时计划尚未执行，请使用「立即执行」")
+    if task.status in {TaskStatus.PENDING, TaskStatus.RUNNING} or scheduler.is_running(task_id):
         raise ConflictError("任务正在运行，无法发起重跑")
     latest = await _latest_by_case(db, task_id)
     targets: list[int] = []
@@ -759,7 +820,9 @@ async def resume_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messa
     已有最终判定的用例（含失败）保持原结果，不会被重新执行。
     """
     task = await _get_task(db, task_id)
-    if _is_plan(task):
+    if is_plan_container(task) or (
+        _is_plan(task) and not is_executed_one_shot_schedule(task)
+    ):
         raise ConflictError("定时/周期计划不支持整体续做，请在其历次执行中选择批次续做")
     if scheduler.is_running(task_id):
         raise ConflictError("任务正在运行，无法发起续做")
@@ -835,28 +898,32 @@ async def retry_cases(
     在 ``skipped`` 中返回原因，不影响同批其他用例。
     """
     task = await _get_task(db, task_id)
+    if is_plan_container(task):
+        raise ConflictError("周期或多轮定时计划不支持单用例重试，请在其历次执行中选择批次操作")
     if scheduler.is_batch_running(task_id):
         raise ConflictError("任务正在运行，无法发起单用例重试")
     task_case_ids = {int(item) for item in (task.case_ids or [])}
     latest = await _latest_by_case(db, task_id)
     retrying = set(scheduler.retrying_case_ids(task_id))
-    accepted: list[int] = []
+    candidates: list[int] = []
     skipped: list[CaseRetrySkipped] = []
     for case_id in dict.fromkeys(int(item) for item in payload.case_ids):
         reason = _case_retry_skip_reason(task_case_ids, latest, retrying, case_id)
         if reason is not None:
             skipped.append(CaseRetrySkipped(case_id=case_id, reason=reason))
             continue
-        if not await scheduler.retry_case(task_id, case_id):
+        candidates.append(case_id)
+
+    accepted = await scheduler.retry_cases(task_id, candidates) if candidates else []
+    accepted_set = set(accepted)
+    for case_id in candidates:
+        if case_id not in accepted_set:
             skipped.append(
                 CaseRetrySkipped(
                     case_id=case_id,
                     reason="任务正在运行或已终止，无法发起单用例重试",
                 )
             )
-            continue
-        accepted.append(case_id)
-        retrying.add(case_id)
     if not accepted:
         reason = skipped[0].reason if skipped else "没有可重试的用例"
         raise ConflictError(reason)
@@ -885,6 +952,8 @@ async def retry_case(
     仅当该用例最近一次执行为失败/异常类状态时允许。
     """
     task = await _get_task(db, task_id)
+    if is_plan_container(task):
+        raise ConflictError("周期或多轮定时计划不支持单用例重试，请在其历次执行中选择批次操作")
     if scheduler.is_batch_running(task_id):
         raise ConflictError("任务正在运行，无法发起单用例重试")
     if int(case_id) not in {int(item) for item in (task.case_ids or [])}:
@@ -999,6 +1068,7 @@ async def list_task_runs(
                 item,
                 env_name=env_names.get(item.environment_id or 0),
                 unfinished_cases=unfinished_counts.get(item.id, 0),
+                retrying_cases=scheduler.retrying_case_ids(item.id),
             )
             for item in rows
         ],
@@ -1492,7 +1562,11 @@ async def _case_history_rates(
             )
             .label("rn"),
         )
-        .where(ExecutionRecord.case_id.in_(case_ids))
+        .where(
+            ExecutionRecord.case_id.in_(case_ids),
+            ExecutionRecord.source != ExecutionSource.SANDBOX,
+            ExecutionRecord.pass_flag.is_not(None),
+        )
         .subquery()
     )
     rows = (
@@ -1580,11 +1654,15 @@ async def _plan_context(db: AsyncSession, task: BatchTask) -> dict[str, Any] | N
         total_finished += item.finished_cases
         if item.id == task.id:
             continue
-        text = f"第 {item.round_index} 轮 {item.code}：{pass_rate}%"
-        if item.round_index is not None and task.round_index is not None:
-            if item.round_index < task.round_index:
-                previous.append(text)
-                continue
+        rate_text = f"{pass_rate}%" if pass_rate is not None else "—"
+        text = f"第 {item.round_index} 轮 {item.code}：{rate_text}"
+        if (
+            item.round_index is not None
+            and task.round_index is not None
+            and item.round_index < task.round_index
+        ):
+            previous.append(text)
+            continue
         others.append(text)
     rows.append(
         (

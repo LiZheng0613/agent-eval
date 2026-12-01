@@ -83,11 +83,11 @@ def _repair_messages(
     parts.append("不要使用 Markdown 代码块，不要输出任何解释性文字。")
     if required_keys:
         parts.append(f"必须包含字段：{', '.join(required_keys)}。")
-    return [
-        *messages,
-        {"role": "assistant", "content": bad_output[:_BAD_OUTPUT_PREVIEW]},
-        {"role": "user", "content": "\n".join(parts)},
-    ]
+    result_messages = list(messages)
+    if preview.strip():
+        result_messages.append({"role": "assistant", "content": preview})
+    result_messages.append({"role": "user", "content": "\n".join(parts)})
+    return result_messages
 
 
 async def chat_json(
@@ -144,7 +144,10 @@ async def chat_json(
                 if missing:
                     error = f"缺少必需字段: {', '.join(missing)}"
             if error is None and validator is not None:
-                error = validator(data)
+                try:
+                    error = validator(data)
+                except Exception as exc:
+                    error = f"结构校验异常: {exc}"
         if error is None and data is not None:
             if attempt > 1:
                 logger.info(

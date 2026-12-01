@@ -108,10 +108,15 @@ function scheduleReload(): void {
 
 function applyTaskEvent(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
+  const terminal = Boolean(
+    event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status),
+  )
   const index = tasks.value.findIndex((item) => item.id === event.task_id)
   if (index < 0) {
-    // 新任务或周期计划派生的 run 不在当前列表，节流拉一次完整数据
-    scheduleReload()
+    // 仅在状态变更或终态事件时刷新大盘，避免非本页子批次每条 progress 引发 15+ 接口刷新风暴
+    if (event.type === 'status' || terminal) {
+      scheduleReload()
+    }
     return
   }
   const current = tasks.value[index]
@@ -798,7 +803,7 @@ function runSubtitle(item: ExecutionListItem): string {
     item.pass_flag === true
       ? '通过'
       : (REASON_META[item.status]?.label ?? statusLabel(item.status))
-  const retry = item.attempt_no > 0 ? ` · 重试 ${item.attempt_no} 次` : ''
+  const retry = item.attempt_no > 1 ? ` · 重试 ${item.attempt_no - 1} 次` : ''
   return `${sourceLabel(item.source)} · ${reason}${retry}`
 }
 
@@ -998,7 +1003,6 @@ function openExecution(executionId: number): void {
 
 function onTaskCreated(): void {
   showCreate.value = false
-  toast.success('批量任务已创建')
   void load(true)
 }
 
@@ -1040,7 +1044,7 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <button class="btn-ghost" @click="refreshData">刷新</button>
-        <button class="btn-primary" @click="showCreate = true">＋ 新建批量任务</button>
+        <button v-if="auth.can('task:create')" class="btn-primary" @click="showCreate = true">＋ 新建批量任务</button>
       </template>
     </PageHeader>
 

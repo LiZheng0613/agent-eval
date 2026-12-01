@@ -3,7 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useConfirm } from '../composables/useConfirm'
-import { buildWebSocketUrl } from '../api/client'
+import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
+import { matchesAnyKeyword } from '../utils/search'
 import EmptyState from '../components/EmptyState.vue'
 import MetricCard from '../components/MetricCard.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -78,11 +79,17 @@ const runsLoading = ref(false)
 const selectedRunId = ref<number | null>(null)
 
 let socket: WebSocket | null = null
+let socketTaskId: number | null = null
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let candidateRefreshTimer: number | null = null
+let terminalReloadTimer: number | null = null
+let pageReloadTimer: number | null = null
 let unmounted = false
 let detailSeq = 0
+let rootSeq = 0
+let execSeq = 0
+const actionBusy = ref(false)
 
 const isPeriodicPlan = computed(() => Boolean(plan.value))
 const runsPageCount = computed(() => Math.max(1, Math.ceil(runsTotal.value / runsPageSize.value)))
@@ -176,11 +183,8 @@ function matchesExecutionFilters(item: CaseExecutionItem): boolean {
   if (executionMaxScore.value !== null) {
     if (score === null || score === undefined || score > executionMaxScore.value) return false
   }
-  const keyword = executionKeyword.value.trim().toLowerCase()
-  if (!keyword) return true
-  return [item.case_code, item.case_name].some((value) =>
-    (value ?? '').toLowerCase().includes(keyword),
-  )
+  if (!executionKeyword.value.trim()) return true
+  return matchesAnyKeyword(executionKeyword.value, [item.case_code, item.case_name])
 }
 
 function sortExecutions(): void {
@@ -274,10 +278,12 @@ async function loadRoot(): Promise<void> {
     loading.value = false
     return
   }
+  const seq = ++rootSeq
   loading.value = true
   notFound.value = false
   try {
     const detail = await api.tasks.get(id)
+    if (seq !== rootSeq) return
     if (isMultiRunRoot(detail)) {
       plan.value = detail
       runsPage.value = 1
@@ -292,6 +298,7 @@ async function loadRoot(): Promise<void> {
       await loadTaskDetail(id, detail)
     }
   } catch (exc) {
+    if (seq !== rootSeq) return
     plan.value = null
     task.value = null
     metrics.value = null
@@ -302,7 +309,7 @@ async function loadRoot(): Promise<void> {
     notFound.value = true
     reportError(exc)
   } finally {
-    loading.value = false
+    if (seq === rootSeq) loading.value = false
   }
 }
 
@@ -319,35 +326,66 @@ function syncLive(detail: BatchTask): void {
   }
 }
 
+function schedulePageReload(taskId: number): void {
+  if (pageReloadTimer !== null) return
+  pageReloadTimer = window.setTimeout(() => {
+    pageReloadTimer = null
+    if (!unmounted && task.value?.id === taskId) {
+      void loadExecutions(taskId)
+    }
+  }, 500)
+}
+
 function applyEvent(event: TaskProgressEvent): void {
   if (event.type === 'ping') return
+  // 入口统一校验 task_id，彻底杜绝切换轮次瞬间旧连接残余帧污染新轮次
+  if (!task.value || event.task_id !== task.value.id) return
+  const currentTaskId = task.value.id
   if (event.metrics) metrics.value = event.metrics
-  if (task.value && event.task_id === task.value.id) {
-    if (event.status) task.value.status = event.status
-    if (event.control_state) task.value.control_state = event.control_state
-    if (typeof event.finished_cases === 'number') task.value.finished_cases = event.finished_cases
-    if (typeof event.total_cases === 'number') task.value.total_cases = event.total_cases
-    if (typeof event.pass_count === 'number') task.value.pass_count = event.pass_count
-    if (typeof event.fail_count === 'number') task.value.fail_count = event.fail_count
-    if (typeof event.error_count === 'number') task.value.error_count = event.error_count
-    if (typeof event.max_turns_count === 'number') task.value.max_turns_count = event.max_turns_count
-    if (event.retrying_cases) task.value.retrying_cases = event.retrying_cases
-    patchRun({ ...task.value })
+  if (event.status) task.value.status = event.status
+  if (event.control_state) task.value.control_state = event.control_state
+  if (typeof event.finished_cases === 'number') task.value.finished_cases = event.finished_cases
+  if (typeof event.total_cases === 'number') task.value.total_cases = event.total_cases
+  if (typeof event.finished_cases === 'number' || typeof event.total_cases === 'number') {
+    task.value.unfinished_cases = Math.max(
+      0,
+      task.value.total_cases - task.value.finished_cases,
+    )
   }
+  if (typeof event.pass_count === 'number') task.value.pass_count = event.pass_count
+  if (typeof event.fail_count === 'number') task.value.fail_count = event.fail_count
+  if (typeof event.error_count === 'number') task.value.error_count = event.error_count
+  if (typeof event.max_turns_count === 'number') task.value.max_turns_count = event.max_turns_count
+  if (event.retrying_cases) task.value.retrying_cases = event.retrying_cases
+  patchRun({ ...task.value })
+
   if (event.execution) {
     const next = event.execution
-    // 单用例重试完成时后端会推送该用例的最新执行结果，同步移除「重试中」
-    // 标记，避免同一任务里其他已完成的用例仍显示禁用状态。
-    if (next.source === 'RETRY' && task.value?.retrying_cases?.length) {
+    if (next.source === 'RETRY' && task.value.retrying_cases?.length) {
       task.value.retrying_cases = task.value.retrying_cases.filter(
         (id) => id !== next.case_id,
       )
       patchRun({ ...task.value })
     }
-    // 用例重试结束后更新「按状态勾选」的候选清单（合并短时间内的多次完成事件）。
     if (next.source === 'RETRY') scheduleCandidateRefresh()
     const visible = matchesExecutionFilters(next)
-    if (latestPerCase.value) {
+    if (executionPage.value > 1) {
+      // 非第 1 页不做头部强插（避免挤掉本页行并虚增 executionTotal），就地更新已在本页的行或节流重拉
+      const idx = latestPerCase.value
+        ? executions.value.findIndex((item) => item.case_id === next.case_id)
+        : executions.value.findIndex((item) => item.id === next.id)
+      if (idx >= 0 && visible) {
+        const prev = executions.value[idx]
+        executions.value.splice(idx, 1, {
+          ...next,
+          attempt_count: latestPerCase.value
+            ? Math.max(prev.attempt_count ?? 1, next.attempt_no)
+            : next.attempt_count,
+        })
+      } else if (idx >= 0 || visible) {
+        schedulePageReload(currentTaskId)
+      }
+    } else if (latestPerCase.value) {
       const index = executions.value.findIndex((item) => item.case_id === next.case_id)
       if (index >= 0) {
         if (visible) {
@@ -362,7 +400,12 @@ function applyEvent(event: TaskProgressEvent): void {
         }
       } else if (visible) {
         executions.value.unshift({ ...next, attempt_count: Math.max(1, next.attempt_no) })
-        executionTotal.value += 1
+        // 仅在首次尝试或总量未知时增量，避免重试已在其他页的用例导致 executionTotal > total_cases
+        if (next.attempt_no <= 1) {
+          executionTotal.value = Math.min(task.value.total_cases || executionTotal.value + 1, executionTotal.value + 1)
+        } else {
+          schedulePageReload(currentTaskId)
+        }
       }
       executions.value = executions.value.slice(0, executionPageSize.value)
     } else {
@@ -381,25 +424,41 @@ function applyEvent(event: TaskProgressEvent): void {
     }
     sortExecutions()
   }
+
   if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
     disconnectSocket()
-    window.setTimeout(() => {
-      if (isPeriodicPlan.value) void loadRuns()
-      else void loadRoot()
+    if (terminalReloadTimer !== null) window.clearTimeout(terminalReloadTimer)
+    terminalReloadTimer = window.setTimeout(() => {
+      terminalReloadTimer = null
+      if (unmounted) return
+      if (isPeriodicPlan.value) {
+        void loadRuns().then(() => {
+          if (!unmounted && task.value?.id === currentTaskId) {
+            void loadTaskDetail(currentTaskId)
+          }
+        })
+      } else {
+        void loadRoot()
+      }
     }, 500)
   }
 }
 
 function connectSocket(id: number): void {
-  if (socket) return
+  if (!getToken()) return
+  if (socket && socketTaskId === id) return
+  if (socket) disconnectSocket()
   try {
     const ws = new WebSocket(buildWebSocketUrl(`/ws/tasks/${id}`))
     socket = ws
+    socketTaskId = id
     ws.onopen = () => {
+      if (socket !== ws) return
       live.value = true
       reconnectAttempts = 0
     }
     ws.onmessage = (message) => {
+      if (socket !== ws) return
       try {
         applyEvent(JSON.parse(String(message.data)) as TaskProgressEvent)
       } catch {
@@ -413,11 +472,17 @@ function connectSocket(id: number): void {
         // ignore
       }
     }
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (socket === ws) {
         socket = null
+        socketTaskId = null
         live.value = false
       }
+      if (event.code === 4401) {
+        notifyAuthExpired()
+        return
+      }
+      if (event.code === 4403 || event.code === 4404) return
       scheduleReconnect()
     }
   } catch {
@@ -427,10 +492,9 @@ function connectSocket(id: number): void {
 }
 
 function scheduleReconnect(): void {
-  if (unmounted || reconnectTimer !== null) return
+  if (unmounted || reconnectTimer !== null || !getToken()) return
   const current = task.value
   if (!current || !['RUNNING', 'PENDING'].includes(current.status)) return
-  // 指数退避：与全局事件流同口径，避免后端重启期间固定 3s 重连风暴。
   const delay = Math.min(1_000 * 2 ** reconnectAttempts, 30_000)
   reconnectAttempts += 1
   reconnectTimer = window.setTimeout(() => {
@@ -450,22 +514,35 @@ function disconnectSocket(): void {
     window.clearTimeout(candidateRefreshTimer)
     candidateRefreshTimer = null
   }
+  if (terminalReloadTimer !== null) {
+    window.clearTimeout(terminalReloadTimer)
+    terminalReloadTimer = null
+  }
+  if (pageReloadTimer !== null) {
+    window.clearTimeout(pageReloadTimer)
+    pageReloadTimer = null
+  }
   if (socket) {
+    socket.onopen = null
+    socket.onmessage = null
     socket.onclose = null
     socket.onerror = null
     socket.close()
     socket = null
   }
+  socketTaskId = null
   live.value = false
 }
 
 async function loadExecutions(id: number): Promise<void> {
+  const seq = ++execSeq
   try {
     const pageData = await api.tasks.executions(id, executionQuery())
+    if (seq !== execSeq || task.value?.id !== id) return
     executions.value = pageData.items
     executionTotal.value = pageData.total
   } catch (exc) {
-    reportError(exc)
+    if (seq === execSeq) reportError(exc)
   }
 }
 
@@ -492,7 +569,7 @@ function scheduleCandidateRefresh(): void {
 
 // ---------------------------------------------------------- 交互
 function openCopy(): void {
-  if (!task.value) return
+  if (!plan.value && !task.value) return
   showCopy.value = true
 }
 
@@ -713,7 +790,7 @@ async function exportResults(format: 'xlsx' | 'jsonl' = 'xlsx'): Promise<void> {
 
 async function runPlanNow(): Promise<void> {
   const target = plan.value ?? task.value
-  if (!target) return
+  if (!target || actionBusy.value) return
   const active = plan.value
     ? planActive.value
     : Boolean(target.schedule_active && target.status === 'SCHEDULED')
@@ -721,6 +798,7 @@ async function runPlanNow(): Promise<void> {
     toast.error('计划已停止，请先启用计划再立即执行')
     return
   }
+  actionBusy.value = true
   try {
     const run = await api.tasks.runNow(target.id)
     toast.success(`已按计划立即执行一次：${run.code}`)
@@ -732,11 +810,14 @@ async function runPlanNow(): Promise<void> {
     }
   } catch (exc) {
     reportError(exc)
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function startRootTask(): Promise<void> {
-  if (!plan.value) return
+  if (!plan.value || actionBusy.value) return
+  actionBusy.value = true
   try {
     await api.tasks.start(plan.value.id)
     toast.success('任务已启动')
@@ -745,12 +826,15 @@ async function startRootTask(): Promise<void> {
     await loadRuns(true)
   } catch (exc) {
     reportError(exc)
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function togglePlan(active: boolean): Promise<void> {
   const target = plan.value ?? task.value
-  if (!target) return
+  if (!target || actionBusy.value) return
+  actionBusy.value = true
   try {
     const updated = await api.tasks.updateSchedule(target.id, { active })
     if (plan.value) plan.value = updated
@@ -758,12 +842,14 @@ async function togglePlan(active: boolean): Promise<void> {
     toast.success(active ? '计划已启用' : '计划已停用')
   } catch (exc) {
     reportError(exc)
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function stopPlan(): Promise<void> {
   const target = plan.value ?? task.value
-  if (!target) return
+  if (!target || actionBusy.value) return
   const ok = await confirm({
     title: '停止计划',
     message: `确定停止计划「${target.name}」吗？`,
@@ -772,17 +858,23 @@ async function stopPlan(): Promise<void> {
     tone: 'warning',
   })
   if (!ok) return
+  actionBusy.value = true
   try {
     const updated = await api.tasks.stopPlan(target.id)
     if (plan.value) {
       plan.value = updated
-      if (isPeriodicPlan.value) await loadRuns()
+      if (isPeriodicPlan.value) {
+        await loadRuns()
+        if (selectedRunId.value) await loadTaskDetail(selectedRunId.value)
+      }
     } else {
       await loadTaskDetail(updated.id)
     }
     toast.success('计划已停止')
   } catch (exc) {
     reportError(exc)
+  } finally {
+    actionBusy.value = false
   }
 }
 
@@ -857,7 +949,14 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <button class="btn-ghost" :disabled="!plan && !task" @click="refresh">刷新</button>
-        <button v-if="auth.can('task:create')" class="btn-ghost" :disabled="!task" @click="openCopy">复制</button>
+        <button
+          v-if="auth.can('task:create')"
+          class="btn-ghost"
+          :disabled="!plan && !task"
+          @click="openCopy"
+        >
+          复制
+        </button>
       </template>
     </PageHeader>
 
@@ -894,7 +993,7 @@ onBeforeUnmount(() => {
                 连续 {{ planRounds }} 轮
               </span>
               <StatusPill
-                :status="plan.status"
+                :status="planStopped ? 'ABORTED' : plan.status"
                 :label="planStopped ? '已停止' : null"
               />
             </div>
@@ -1175,6 +1274,7 @@ onBeforeUnmount(() => {
         @retry-case="retryCase"
         @retry-cases="retryCases"
         @page-change="changeExecutionPage"
+        @page-size-change="changeExecutionPageSize"
         @mode-change="changeMode"
         @filter-change="applyExecutionFilters"
         @export="exportResults"
@@ -1182,7 +1282,7 @@ onBeforeUnmount(() => {
     </template>
   </div>
 
-  <TaskCreateModal v-model="showCopy" :copy-from="task" @created="onCopied" />
+  <TaskCreateModal v-model="showCopy" :copy-from="plan ?? task" @created="onCopied" />
   <!-- 多轮报表：计划视图用计划根，子批次视图由后端自动解析到所属计划 -->
   <MultiRoundExportModal v-model="showRoundsExport" :task="plan ?? task" />
 </template>

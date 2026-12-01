@@ -77,6 +77,10 @@ export const useDebugStore = defineStore('debug', () => {
     tasks.value = tasks.value.filter((task) => task.id !== id)
   }
 
+  function clear(): void {
+    tasks.value = []
+  }
+
   function patch(id: number, changes: Partial<DebugTask>): void {
     tasks.value = tasks.value.map((task) => (task.id === id ? { ...task, ...changes } : task))
   }
@@ -214,5 +218,5 @@ export const useDebugStore = defineStore('debug', () => {
     }
   }
 
-  return { tasks, isRunning, isOnOrigin, dismissRunning, bindExecution, remove, run }
+  return { tasks, isRunning, isOnOrigin, dismissRunning, bindExecution, remove, clear, run }
 })

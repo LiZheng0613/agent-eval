@@ -1866,35 +1866,55 @@ async def generate_case_drafts(
     # EDIT 不生成建议编号：改写的是既有用例，不应诱导用户另建一条。
     codes = [] if payload.mode == "EDIT" else await _next_ai_codes(db, target)
 
+    # 在进入耗时的外部 LLM 循环前预组装各次尝试的 Prompt 并释放数据库连接池连接。
+    model_ctx = ModelContext.from_orm(model)
+    model_id = model.id
+    model_code = model.code
+    model_name = model.name
+    base_temp = min(model.effective_temperature or 0.2, 0.3)
+    base_case_id = base.id if base is not None else None
+    base_case_code = base.code if base is not None else None
+    caliber_count = len(calibers)
+    similar_count = len(similar)
+    prompts: list[str] = []
+    for attempt in range(attempts):
+        variant = (
+            _variant_hint(
+                min(attempt + 1, target),
+                target,
+                retry=attempt + 1 > target,
+            )
+            if target > 1
+            else None
+        )
+        prompts.append(
+            await _build_prompt(
+                db,
+                payload,
+                calibers=calibers,
+                similar=similar,
+                capabilities=capabilities,
+                base=base,
+                variant_hint=variant,
+            )
+        )
+    if db is not None:
+        if base is not None and hasattr(db, "expunge"):
+            db.expunge(base)
+        if hasattr(db, "rollback"):
+            await db.rollback()
+
     drafts: list[CaseAIDraft] = []
     seen: set[str] = set()
     response_warnings: list[str] = []
     last_error: str | None = None
 
     try:
-        async with LLMClient(ModelContext.from_orm(model)) as client:
-            for attempt in range(attempts):
+        async with LLMClient(model_ctx) as client:
+            for attempt, prompt in enumerate(prompts):
                 if len(drafts) >= target:
                     break
-                variant = (
-                    _variant_hint(
-                        min(attempt + 1, target),
-                        target,
-                        retry=attempt + 1 > target,
-                    )
-                    if target > 1
-                    else None
-                )
-                prompt = await _build_prompt(
-                    db,
-                    payload,
-                    calibers=calibers,
-                    similar=similar,
-                    capabilities=capabilities,
-                    base=base,
-                    variant_hint=variant,
-                )
-                temperature = min(model.effective_temperature or 0.2, 0.3)
+                temperature = base_temp
                 if attempt:
                     temperature = min(temperature + 0.08 * attempt, 0.5)
                 result = await client.chat(
@@ -1948,12 +1968,12 @@ async def generate_case_drafts(
     return CaseAIDraftResponse(
         drafts=drafts,
         mode=payload.mode,
-        base_case_id=base.id if base is not None else None,
-        base_case_code=base.code if base is not None else None,
-        model_id=model.id,
-        model_code=model.code,
-        model_name=model.name,
+        base_case_id=base_case_id,
+        base_case_code=base_case_code,
+        model_id=model_id,
+        model_code=model_code,
+        model_name=model_name,
         elapsed_ms=elapsed,
-        context=CaseAIDraftContext(calibers=len(calibers), similar_cases=len(similar)),
+        context=CaseAIDraftContext(calibers=caliber_count, similar_cases=similar_count),
         warnings=response_warnings,
     )

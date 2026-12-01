@@ -26,8 +26,8 @@ config = context.config
 if config.config_file_name is not None and not config.attributes.get("skip_logging_config"):
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-# 数据库 URL 的唯一来源：应用配置（同步 psycopg 驱动）
-config.set_main_option("sqlalchemy.url", settings.sync_database_url)
+# 数据库 URL 的唯一来源：应用配置（同步 psycopg 驱动；对 % 做 ConfigParser 转义）
+config.set_main_option("sqlalchemy.url", settings.sync_database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

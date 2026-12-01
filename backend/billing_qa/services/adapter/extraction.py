@@ -365,10 +365,10 @@ def validate_extractors(mapping: Any) -> Any:
                     raise ValueError(f"{join_where}.fields 需为非空字符串数组")
                 for item in join_fields:
                     is_parent, relative = _split_parent_prefix(item)
-                    where = f"{join_where}.fields"
+                    field_where = f"{join_where}.fields"
                     if is_parent:
-                        where += "（parent:: 前缀）"
-                    _validate_relative(relative, where)
+                        field_where += "（parent:: 前缀）"
+                    _validate_relative(relative, field_where)
                 separator = join_spec.get("separator")
                 if separator is not None and not isinstance(separator, str):
                     raise ValueError(f"{join_where}.separator 需为字符串")

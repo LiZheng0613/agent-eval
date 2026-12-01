@@ -17,8 +17,11 @@ import { hasKeyword } from '../utils/search'
 import {
   canStopPlanTask,
   isContinuousPlanTask,
+  isExecutedOneShotSchedule,
+  isPlanContainerTask,
   isPlanStopped,
   isPlanTask,
+  isPlanWaitingState,
   taskScheduleLabel,
 } from '../utils/schedule'
 import { useAuthStore } from '../stores/auth'
@@ -70,7 +73,10 @@ const scheduleFilter = ref<'' | TaskScheduleType>(
     ? (initialSchedule as TaskScheduleType)
     : '',
 )
-const busyId = ref<number | null>(null)
+const busyIds = ref<Set<number>>(new Set())
+function isBusy(id: number): boolean {
+  return busyIds.value.has(id)
+}
 const showCreate = ref(false)
 const copySource = ref<BatchTask | null>(null)
 
@@ -135,24 +141,38 @@ function scheduleListReload(): void {
 
 function applyProgress(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
+  const terminal = Boolean(
+    event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status),
+  )
   const index = tasks.value.findIndex((item) => item.id === event.task_id)
   if (index < 0) {
-    // 新派发的任务不在当前列表：节流补一次列表
-    scheduleListReload()
+    // 仅在状态变更事件（新任务启动/终态收口）时节流刷新列表，
+    // 避免周期/多轮子批次或跨页任务的每条 progress 事件引发 500ms 全量重载风暴。
+    if (event.type === 'status' || terminal) {
+      scheduleListReload()
+    }
     return
   }
   const current = tasks.value[index]
+  const totalCases = event.total_cases ?? current.total_cases
+  const finishedCases = event.finished_cases ?? current.finished_cases
   tasks.value.splice(index, 1, {
     ...current,
     status: event.status ?? current.status,
     control_state: event.control_state ?? current.control_state,
-    finished_cases: event.finished_cases ?? current.finished_cases,
-    total_cases: event.total_cases ?? current.total_cases,
+    finished_cases: finishedCases,
+    total_cases: totalCases,
+    unfinished_cases: Math.max(0, totalCases - finishedCases),
     pass_count: event.pass_count ?? current.pass_count,
     fail_count: event.fail_count ?? current.fail_count,
     error_count: event.error_count ?? current.error_count,
     max_turns_count: event.max_turns_count ?? current.max_turns_count,
+    error_message: event.message ?? current.error_message,
   })
+  // 终态到达时补拉一次精准字段（finished_at / unfinished_cases / 状态筛选一致性）
+  if (terminal) {
+    scheduleListReload()
+  }
 }
 
 // 列表更新完全由 WebSocket 事件驱动；连接建立后补一次对账。
@@ -191,6 +211,10 @@ function onKeywordInput(): void {
 }
 
 function resetFilters(): void {
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer)
+    searchTimer = null
+  }
   keyword.value = ''
   statusFilter.value = ''
   scheduleFilter.value = ''
@@ -214,7 +238,11 @@ function changePageSize(size: number): void {
 
 // ------------------------------------------------------------------ 行内判断
 function planWaiting(task: BatchTask): boolean {
-  return isPlanTask(task) && ['SCHEDULED', 'ABORTED'].includes(task.status)
+  return isPlanWaitingState(task)
+}
+
+function canEnablePlanRow(task: BatchTask): boolean {
+  return planWaiting(task) && !planActive(task) && isRecurring(task)
 }
 
 function planActive(task: BatchTask): boolean {
@@ -257,15 +285,15 @@ function canRetry(task: BatchTask): boolean {
   return (
     !planWaiting(task) &&
     ['COMPLETED', 'ABORTED', 'FAILED'].includes(task.status) &&
-    !isPlanTask(task)
+    !isPlanContainerTask(task)
   )
 }
 
-/** 可续做：非计划批次已终止/异常结束，且仍有未完成用例。 */
+/** 可续做：非计划容器批次（含已执行过的一次性定时任务）已终止/异常结束，且仍有未完成用例。 */
 function canResume(task: BatchTask): boolean {
   return (
     !planWaiting(task) &&
-    !isPlanTask(task) &&
+    !isPlanContainerTask(task) &&
     ['ABORTED', 'FAILED'].includes(task.status) &&
     (task.unfinished_cases ?? 0) > 0
   )
@@ -277,15 +305,17 @@ async function withAction(
   action: () => Promise<void>,
   options: { refresh?: boolean } = {},
 ): Promise<void> {
-  if (busyId.value === task.id) return
-  busyId.value = task.id
+  if (busyIds.value.has(task.id)) return
+  busyIds.value = new Set([...busyIds.value, task.id])
   try {
     await action()
   } catch (exc) {
     // 动作失败（例如任务已被其它入口启动导致 409）时也要同步一次，避免列表停在旧状态。
     toast.error(errorMessage(exc))
   } finally {
-    busyId.value = null
+    const next = new Set(busyIds.value)
+    next.delete(task.id)
+    busyIds.value = next
     if (options.refresh !== false) {
       await load(true)
       scheduleFollowUpReload()
@@ -536,12 +566,20 @@ onBeforeUnmount(() => {
               </td>
               <td class="td">
                 <StatusPill
-                  :status="item.status"
+                  :status="
+                    (planWaiting(item) && !planActive(item)) || isPlanStopped(item)
+                      ? 'ABORTED'
+                      : item.control_state === 'ABORTING' && item.status === 'RUNNING'
+                        ? 'ABORTING'
+                        : item.status
+                  "
                   size="sm"
                   :label="
                     (planWaiting(item) && !planActive(item)) || isPlanStopped(item)
                       ? '已停止'
-                      : null
+                      : item.control_state === 'ABORTING' && item.status === 'RUNNING'
+                        ? '终止中'
+                        : null
                   "
                 />
                 <p v-if="item.error_message" class="mt-1 max-w-[200px] truncate text-[10px] text-rose-600">
@@ -622,23 +660,23 @@ onBeforeUnmount(() => {
                   <button
                     v-if="auth.can('task:create') && planWaiting(item) && planActive(item)"
                     class="btn-primary btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     @click="runNow(item)"
                   >
                     立即执行
                   </button>
                   <button
-                    v-if="auth.can('task:stop') && canStopPlanTask(item)"
+                    v-if="auth.can('task:stop') && canStopPlanTask(item) && !isExecutedOneShotSchedule(item)"
                     class="btn-ghost btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     @click="stopPlan(item)"
                   >
                     停止计划
                   </button>
                   <button
-                    v-if="auth.can('task:create') && planWaiting(item) && !planActive(item)"
+                    v-if="auth.can('task:create') && canEnablePlanRow(item)"
                     class="btn-ghost btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     @click="enablePlan(item)"
                   >
                     启用计划
@@ -646,7 +684,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="auth.can('task:create') && item.status === 'PENDING' && !isPlanTask(item)"
                     class="btn-primary btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     @click="startTask(item)"
                   >
                     启动
@@ -655,11 +693,11 @@ onBeforeUnmount(() => {
                     v-if="
                       auth.can('task:stop') &&
                       ['RUNNING', 'PENDING'].includes(item.status) &&
-                      !isPlanTask(item) &&
+                      (!isPlanTask(item) || isExecutedOneShotSchedule(item)) &&
                       !isContinuousPlanTask(item)
                     "
                     class="btn-danger btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     @click="abortTask(item)"
                   >
                     终止
@@ -667,7 +705,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="auth.can('execution:retry') && canResume(item)"
                     class="btn-primary btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     title="只补跑未完成的用例，已有结果保持不动"
                     @click="resumeTask(item)"
                   >
@@ -676,7 +714,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="auth.can('execution:retry') && canRetry(item)"
                     class="btn-ghost btn-xs"
-                    :disabled="busyId === item.id"
+                    :disabled="isBusy(item.id)"
                     @click="retryFailed(item)"
                   >
                     失败重跑

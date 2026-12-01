@@ -87,26 +87,35 @@ async def execute_capability(
 
     executor = build_executor(source)
     bound = bind_params(capability, params, context)
+    cap_id = capability.id
+    cap_version = capability.version
+    cap_query = capability.query_text
+    effective_max_rows = max_rows or source.max_rows
+    effective_timeout = timeout_seconds or source.timeout_seconds
+    source_tool_version = source.tool_version
+    # 发起外部取数网络 I/O 前释放数据库连接
+    if hasattr(db, "rollback"):
+        await db.rollback()
     result = await executor.execute(
-        capability.query_text,
+        cap_query,
         bound,
         session_id=session_id,
-        max_rows=max_rows or source.max_rows,
-        timeout_seconds=timeout_seconds or source.timeout_seconds,
+        max_rows=effective_max_rows,
+        timeout_seconds=effective_timeout,
     )
     gold = GoldQuery(
         case_id=case_id,
-        capability_id=capability.id,
-        capability_version=capability.version,
+        capability_id=cap_id,
+        capability_version=cap_version,
         origin="CAPABILITY",
         fact_ids=list(fact_ids or []),
         template_params=bound,
-        query_text=capability.query_text,
+        query_text=cap_query,
         columns=list(result.columns),
         rows=list(result.rows),
         row_count=int(result.row_count or len(result.rows)),
         truncated=bool(result.truncated),
-        executor_version=result.executor_version or source.tool_version,
+        executor_version=result.executor_version or source_tool_version,
     )
     db.add(gold)
     await db.flush()

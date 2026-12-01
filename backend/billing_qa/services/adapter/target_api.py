@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import os
@@ -20,7 +21,7 @@ from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.exceptions import TargetApiError
 from billing_qa.core.logging import get_logger
 from billing_qa.models.environment import Environment
-from billing_qa.services.adapter.extraction import ExtractionContext
+from billing_qa.services.adapter.extraction import ExtractionContext, is_extraction_spec
 from billing_qa.services.adapter.extractor import (
     DEFAULT_EXTRACTORS,
     extract_all_traced,
@@ -133,6 +134,9 @@ class TargetApiAdapter:
     def __init__(self, env: EnvContext):
         self.env = env
         self._token_loaded = False
+        self._hook_variables: dict[str, str] = {}
+        self._token_lock = asyncio.Lock()
+        self._client_lock = asyncio.Lock()
         self._mtls_dir: str | None = None
         self._mtls_files: tuple[str, str, str | None, str | None] | None = None
         # 多轮对话复用的 HTTP 客户端（懒加载）：避免每轮重新建立 TCP/TLS 连接。
@@ -212,18 +216,23 @@ class TargetApiAdapter:
 
     @contextlib.asynccontextmanager
     async def _reused_client(self) -> AsyncIterator[httpx.AsyncClient]:
-        """多轮对话复用同一连接池：进入时懒加载，退出时不关闭。
+        """多轮对话复用同一连接池：进入时懒加载，退出时不关闭。"""
+        async with self._client_lock:
+            if self._shared_client is None:
+                self._shared_client = self._client()
+            client = self._shared_client
+        yield client
 
-        单次执行的各轮对话（以及失败追问自检）共用一个适配器实例，
-        复用客户端可省去每轮的 TCP/TLS 握手；连接池最终由 ``aclose()``
-        在适配器生命周期结束时统一关闭。
-        """
-        if self._shared_client is None:
-            self._shared_client = self._client()
-        yield self._shared_client
+    def _join_url(self, path: str | None) -> str:
+        raw = str(path or "")
+        if raw.startswith(("http://", "https://")):
+            return raw
+        if raw and not raw.startswith("/"):
+            raw = "/" + raw
+        return f"{self.env.base_url}{raw}"
 
     async def health_check(self) -> tuple[bool, int | None, float | None, str]:
-        url = f"{self.env.base_url}{self.env.health_path or ''}"
+        url = self._join_url(self.env.health_path)
         started = time.perf_counter()
         try:
             async with self._client() as client:
@@ -235,80 +244,88 @@ class TargetApiAdapter:
             latency = round((time.perf_counter() - started) * 1000, 2)
             return False, None, latency, f"{type(exc).__name__}: {exc}"
 
-    async def _ensure_token(self, client: httpx.AsyncClient, extra_variables: dict[str, Any] | None = None) -> None:
+    async def _ensure_token(
+        self, client: httpx.AsyncClient, extra_variables: dict[str, Any] | None = None
+    ) -> None:
         """执行前置接口钩子（每次执行一次），提取变量注入运行时变量池。
 
-        前缀配置的 headers/body 可用环境变量池与用例级请求变量渲染；
-        ``extract`` 配置为「变量名 -> JSONPath」映射，提取结果后续轮次复用。
+        仅在成功提取后才置 ``_token_loaded = True``，避免瞬时网络/5xx 失败
+        后永久毒化同实例后续调用；提取变量写入适配器实例字段而非原地修改
+        ``self.env.variables``。
         """
         if self._token_loaded:
             return
-        self._token_loaded = True
-        hook = self.env.pre_hook or {}
-        if not hook.get("enabled"):
-            return
-        # 前置请求变量优先级：用例级 > 环境变量池
-        variables: dict[str, Any] = dict(self.env.variables)
-        variables.update(extra_variables or {})
-        missing: list[str] = []
-        errors: list[str] = []
-        headers = render_structure(hook.get("headers") or {}, variables, missing, errors)
-        body = render_structure(hook.get("body"), variables, missing, errors)
-        if errors:
-            unique_errors = list(dict.fromkeys(errors))
-            raise TargetApiError("前置接口模板表达式错误: " + "; ".join(unique_errors))
-        if missing:
-            unique = list(dict.fromkeys(missing))
-            raise TargetApiError(f"前置接口变量缺失: {', '.join(unique)}")
-        final_headers = {str(k): str(v) for k, v in (headers or {}).items()}
-        auth_header = basic_auth_header(self.env.basic_username, self.env.basic_password)
-        if auth_header and not any(key.lower() == "authorization" for key in final_headers):
-            final_headers["Authorization"] = auth_header
-        path = hook.get("path") or ""
-        url = path if str(path).startswith("http") else f"{self.env.base_url}{path}"
-        method = str(hook.get("method") or "POST").upper()
-        try:
-            if method == "GET":
-                response = await client.request(
-                    method, url, headers=final_headers or None, params=body or None
-                )
-            else:
-                response = await client.request(
-                    method, url, headers=final_headers or None, json=body
-                )
-        except httpx.HTTPError as exc:
-            # 前置接口网络不可达属于环境故障，可自动重试
-            raise TargetApiError(f"前置接口调用失败: {exc}", retryable=True) from exc
-        if response.status_code >= 400:
-            raise TargetApiError(
-                f"前置接口失败 HTTP {response.status_code}: {response.text[:300]}",
-                retryable=is_retryable_status(response.status_code),
+        async with self._token_lock:
+            if self._token_loaded:
+                return
+            hook = self.env.pre_hook or {}
+            if not hook.get("enabled"):
+                self._token_loaded = True
+                return
+            variables: dict[str, Any] = dict(self.env.variables)
+            variables.update(extra_variables or {})
+            missing: list[str] = []
+            errors: list[str] = []
+            headers = render_structure(hook.get("headers") or {}, variables, missing, errors)
+            body = render_structure(hook.get("body"), variables, missing, errors)
+            if errors:
+                unique_errors = list(dict.fromkeys(errors))
+                raise TargetApiError("前置接口模板表达式错误: " + "; ".join(unique_errors))
+            if missing:
+                unique = list(dict.fromkeys(missing))
+                raise TargetApiError(f"前置接口变量缺失: {', '.join(unique)}")
+            final_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+            auth_header = basic_auth_header(
+                self.env.basic_username, self.env.basic_password
             )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            # 网关错误页 / 截断响应，视为环境异常
-            raise TargetApiError("前置接口响应不是合法 JSON", retryable=True) from exc
-        extractions = hook.get("extract") or {}
-        if extractions:
-            extracted: dict[str, Any] = {}
-            for name, expression in extractions.items():
-                value = extract_value(payload, str(expression))
-                if value not in (None, ""):
-                    extracted[str(name)] = value
-            empty = [str(name) for name in extractions if str(name) not in extracted]
-            if empty:
+            if auth_header and not any(
+                key.lower() == "authorization" for key in final_headers
+            ):
+                final_headers["Authorization"] = auth_header
+            url = self._join_url(hook.get("path"))
+            method = str(hook.get("method") or "POST").upper()
+            try:
+                if method == "GET":
+                    response = await client.request(
+                        method, url, headers=final_headers or None, params=body or None
+                    )
+                else:
+                    response = await client.request(
+                        method, url, headers=final_headers or None, json=body
+                    )
+            except httpx.HTTPError as exc:
+                raise TargetApiError(f"前置接口调用失败: {exc}", retryable=True) from exc
+            if response.status_code >= 400:
                 raise TargetApiError(
-                    f"前置接口未提取到字段: {', '.join(empty)}，请检查 extract 配置"
+                    f"前置接口失败 HTTP {response.status_code}: {response.text[:300]}",
+                    retryable=is_retryable_status(response.status_code),
                 )
-            for name, value in extracted.items():
-                self.env.variables[name] = str(value)
-            return
-        token = extract_value(payload, hook.get("token_jsonpath") or "$.data.token")
-        if token in (None, ""):
-            raise TargetApiError("前置接口未提取到 Token，请检查 token_jsonpath 配置")
-        token_var = hook.get("token_var") or "auth_token"
-        self.env.variables[token_var] = str(token)
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise TargetApiError("前置接口响应不是合法 JSON", retryable=True) from exc
+            extractions = hook.get("extract") or {}
+            if extractions:
+                extracted: dict[str, Any] = {}
+                for name, expression in extractions.items():
+                    value = extract_value(payload, str(expression))
+                    if value not in (None, ""):
+                        extracted[str(name)] = value
+                empty = [str(name) for name in extractions if str(name) not in extracted]
+                if empty:
+                    raise TargetApiError(
+                        f"前置接口未提取到字段: {', '.join(empty)}，请检查 extract 配置"
+                    )
+                for name, value in extracted.items():
+                    self._hook_variables[name] = str(value)
+                self._token_loaded = True
+                return
+            token = extract_value(payload, hook.get("token_jsonpath") or "$.data.token")
+            if token in (None, ""):
+                raise TargetApiError("前置接口未提取到 Token，请检查 token_jsonpath 配置")
+            token_var = hook.get("token_var") or "auth_token"
+            self._hook_variables[token_var] = str(token)
+            self._token_loaded = True
 
     # ------------------------------------------------------------------ #
     # 对话调用
@@ -323,8 +340,9 @@ class TargetApiAdapter:
         history = history or []
         async with self._reused_client() as client:
             await self._ensure_token(client, extra_variables)
-            # 变量合并优先级：运行时 > 用例级 > 环境变量池
+            # 变量合并优先级：运行时 > 用例级 > 前置钩子提取 > 环境变量池
             variables: dict[str, Any] = dict(self.env.variables)
+            variables.update(self._hook_variables)
             variables.update(extra_variables or {})
             variables.update(
                 {
@@ -371,48 +389,98 @@ class TargetApiAdapter:
             }
             started = time.perf_counter()
             try:
-                if self.env.api_method == "GET":
-                    response = await client.request(
-                        "GET", self.env.chat_url, headers=final_headers, params=body
-                    )
-                else:
-                    response = await client.request(
-                        self.env.api_method,
-                        self.env.chat_url,
-                        headers=final_headers,
-                        json=body,
-                    )
-                if response.status_code >= 400:
-                    text = await response.aread()
-                    raise TargetApiError(
-                        f"被测接口返回 HTTP {response.status_code}: "
-                        f"{text.decode('utf-8', 'ignore')[:300]}",
-                        retryable=is_retryable_status(response.status_code),
-                    )
-                content_type = response.headers.get("content-type", "")
-                if self.env.is_stream or "text/event-stream" in content_type:
-                    sse_result = await consume_sse(response, started)
-                    latency = round((time.perf_counter() - started) * 1000, 2)
-                    if not sse_result.frames and not sse_result.content:
-                        # 流式接口返回空帧，通常是上游网关/服务异常，可重试
+                stream_kwargs: dict[str, Any] = (
+                    {"params": body}
+                    if self.env.api_method == "GET"
+                    else {"json": body}
+                )
+                # 统一使用 client.stream() 避免 SSE 响应被整包缓冲导致 TTFT 等于总耗时
+                async with client.stream(
+                    self.env.api_method,
+                    self.env.chat_url,
+                    headers=final_headers,
+                    **stream_kwargs,
+                ) as response:
+                    if response.status_code >= 400:
+                        text = await response.aread()
                         raise TargetApiError(
-                            f"SSE 响应为空：status={response.status_code}，未解析到任何数据帧",
-                            retryable=True,
+                            f"被测接口返回 HTTP {response.status_code}: "
+                            f"{text.decode('utf-8', 'ignore')[:300]}",
+                            retryable=is_retryable_status(response.status_code),
                         )
-                    # 条件解析上下文：_frames 置前保证文档序 = 流序（first/last 语义）
-                    extraction_context = ExtractionContext(
-                        payload=sse_result.merged_metadata,
-                        frames=sse_result.frames,
-                        content=sse_result.content,
-                    )
-                    final_answer = extract_final_answer(extraction_context, self.env.extractors)
+                    content_type = response.headers.get("content-type", "")
+                    if self.env.is_stream or "text/event-stream" in content_type:
+                        sse_result = await consume_sse(response, started)
+                        latency = round((time.perf_counter() - started) * 1000, 2)
+                        if not sse_result.frames and not sse_result.content:
+                            raise TargetApiError(
+                                f"SSE 响应为空：status={response.status_code}，未解析到任何数据帧",
+                                retryable=True,
+                            )
+                        extraction_context = ExtractionContext(
+                            payload=sse_result.merged_metadata,
+                            frames=sse_result.frames,
+                            content=sse_result.content,
+                        )
+                        final_answer = extract_final_answer(
+                            extraction_context, self.env.extractors
+                        )
+                        extracted, extraction_trace = extract_all_traced(
+                            extraction_context, self.env.extractors
+                        )
+                        return TargetResponse(
+                            final_answer=final_answer or "",
+                            latency_ms=latency,
+                            ttft_ms=sse_result.ttft_ms
+                            if sse_result.ttft_ms is not None
+                            else latency,
+                            session_id=extracted.get("session_id") or session_id,
+                            intent=extracted.get("intent"),
+                            generated_sql=extracted.get("generated_sql"),
+                            api_params=extracted.get("api_params"),
+                            raw_db_data=extracted.get("raw_db_data"),
+                            tool_calls=extracted.get("tool_calls"),
+                            status_code=response.status_code,
+                            request_payload=request_payload,
+                            response_payload={
+                                "mode": "sse",
+                                "status_code": response.status_code,
+                                "headers": _sanitize_headers(dict(response.headers)),
+                                "frame_count": len(sse_result.frames),
+                                "metadata": sse_result.merged_metadata,
+                                "frames": sse_result.frames[-50:],
+                                "content": sse_result.content,
+                                "extraction": extraction_trace or None,
+                            },
+                        )
+                    text = await response.aread()
+                    latency = round((time.perf_counter() - started) * 1000, 2)
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        decoded = text.decode("utf-8", "ignore")
+                        if decoded.lstrip().lower().startswith(("<!doctype", "<html")):
+                            raise TargetApiError(
+                                f"被测接口返回 HTML 错误页（HTTP {response.status_code}），"
+                                "通常是网关或上游服务异常",
+                                retryable=True,
+                            ) from None
+                        payload = {"content": decoded}
+                    final_answer = extract_final_answer(payload, self.env.extractors)
                     extracted, extraction_trace = extract_all_traced(
-                        extraction_context, self.env.extractors
+                        payload, self.env.extractors
                     )
+                    answer_spec = (self.env.extractors or {}).get("final_answer")
+                    allow_content_fallback = not (
+                        is_extraction_spec(answer_spec)
+                        and answer_spec.get("fallback_content") is False
+                    )
+                    if not final_answer and allow_content_fallback and isinstance(payload, dict):
+                        final_answer = str(payload.get("content") or "")
                     return TargetResponse(
                         final_answer=final_answer or "",
                         latency_ms=latency,
-                        ttft_ms=sse_result.ttft_ms if sse_result.ttft_ms is not None else latency,
+                        ttft_ms=latency,
                         session_id=extracted.get("session_id") or session_id,
                         intent=extracted.get("intent"),
                         generated_sql=extracted.get("generated_sql"),
@@ -422,53 +490,13 @@ class TargetApiAdapter:
                         status_code=response.status_code,
                         request_payload=request_payload,
                         response_payload={
-                            "mode": "sse",
+                            "mode": "json",
                             "status_code": response.status_code,
                             "headers": _sanitize_headers(dict(response.headers)),
-                            "frame_count": len(sse_result.frames),
-                            "metadata": sse_result.merged_metadata,
-                            "frames": sse_result.frames[-50:],
-                            "content": sse_result.content,
+                            "body": payload,
                             "extraction": extraction_trace or None,
                         },
                     )
-                latency = round((time.perf_counter() - started) * 1000, 2)
-                text = await response.aread()
-                try:
-                    payload = response.json()
-                except ValueError:
-                    decoded = text.decode("utf-8", "ignore")
-                    if decoded.lstrip().lower().startswith(("<!doctype", "<html")):
-                        raise TargetApiError(
-                            f"被测接口返回 HTML 错误页（HTTP {response.status_code}），"
-                            "通常是网关或上游服务异常",
-                            retryable=True,
-                        ) from None
-                    payload = {"content": decoded}
-                final_answer = extract_final_answer(payload, self.env.extractors)
-                extracted, extraction_trace = extract_all_traced(payload, self.env.extractors)
-                if not final_answer and isinstance(payload, dict):
-                    final_answer = str(payload.get("content") or "")
-                return TargetResponse(
-                    final_answer=final_answer or "",
-                    latency_ms=latency,
-                    ttft_ms=latency,
-                    session_id=extracted.get("session_id") or session_id,
-                    intent=extracted.get("intent"),
-                    generated_sql=extracted.get("generated_sql"),
-                    api_params=extracted.get("api_params"),
-                    raw_db_data=extracted.get("raw_db_data"),
-                    tool_calls=extracted.get("tool_calls"),
-                    status_code=response.status_code,
-                    request_payload=request_payload,
-                    response_payload={
-                        "mode": "json",
-                        "status_code": response.status_code,
-                        "headers": _sanitize_headers(dict(response.headers)),
-                        "body": payload,
-                        "extraction": extraction_trace or None,
-                    },
-                )
             except httpx.TimeoutException as exc:
                 raise TargetApiError(
                     f"被测接口超时（{self.env.timeout_seconds}s）", retryable=True

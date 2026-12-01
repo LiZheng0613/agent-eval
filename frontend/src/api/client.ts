@@ -41,6 +41,15 @@ export function setToken(token: string | null): void {
   }
 }
 
+/** 清理本地令牌并去重派发登录失效事件（并发 401 只通知一次）。 */
+export function notifyAuthExpired(): void {
+  const hadToken = Boolean(getToken())
+  setToken(null)
+  if (hadToken) {
+    window.dispatchEvent(new CustomEvent('auth:expired'))
+  }
+}
+
 function buildUrl(path: string, query?: Record<string, QueryValue>): string {
   const normalized = path.startsWith('/') ? path : `/${path}`
   const url = `${BASE_URL}${normalized}`
@@ -118,8 +127,7 @@ export async function request<T>(
   const payload = response.status === 204 ? null : await parseBody(response)
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login') {
-      setToken(null)
-      window.dispatchEvent(new CustomEvent('auth:expired'))
+      notifyAuthExpired()
     }
     throw extractError(response.status, payload)
   }
@@ -152,10 +160,17 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
 /** 下载导出文件（带鉴权头，无法直接用 a[href]）。 */
 export async function downloadFile(path: string, filename: string, query?: Record<string, QueryValue>): Promise<void> {
   const token = getToken()
-  const response = await fetch(buildUrl(path, query), {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  })
+  let response: Response
+  try {
+    response = await fetch(buildUrl(path, query), {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    throw new ApiError(0, 'NETWORK_ERROR', '无法连接后端服务，请确认 API 已启动')
+  }
   if (!response.ok) {
+    if (response.status === 401) notifyAuthExpired()
     const payload = await parseBody(response)
     throw extractError(response.status, payload)
   }

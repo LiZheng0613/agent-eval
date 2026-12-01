@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -10,6 +11,7 @@ from sqlalchemy import select
 
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
+from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.security import decode_access_token, resolve_token_user
 from billing_qa.db.session import SessionLocal
 from billing_qa.models.task import BatchTask
@@ -21,10 +23,38 @@ logger = get_logger(__name__)
 router = APIRouter(tags=["实时推送"])
 
 
+async def _authenticate_ws(token: str | None) -> tuple[dict, int]:
+    """校验 WS 连接的 JWT、账号状态与 task:read 权限；返回 (payload, close_code=0)。"""
+    try:
+        payload = decode_access_token(token or "")
+        user = await resolve_token_user(payload)
+    except HTTPException:
+        return {}, 4401
+    if not user.is_admin and PermissionCode.TASK_READ.value not in user.permissions:
+        return {}, 4403
+    return payload, 0
+
+
+async def _revalidate_ws(payload: dict) -> bool:
+    """长连接心跳期间复验账号状态 / token_version / 权限，防停用/顶号绕过。"""
+    try:
+        user = await resolve_token_user(payload)
+    except HTTPException:
+        return False
+    return user.is_admin or PermissionCode.TASK_READ.value in user.permissions
+
+
+async def _drain_client_disconnect(websocket: WebSocket) -> None:
+    """监听客户端帧以便及时感知断开（而不是等 20s 心跳超时）。"""
+    try:
+        while True:
+            await websocket.receive()
+    except (WebSocketDisconnect, RuntimeError):
+        return
+
+
 async def _initial_event(task_id: int) -> dict | None:
     async with SessionLocal() as db:
-        # 每次建立 WS 连接都会执行初始快照：只取事件与指标计算所需的列，
-        # 避免整行加载 summary/case_ids 等大 JSON（ALL_ACTIVE 任务可达数十 KB）。
         task = (
             await db.execute(
                 select(
@@ -69,31 +99,48 @@ async def task_list_socket(
     websocket: WebSocket, token: str | None = Query(default=None)
 ) -> None:
     """批量任务列表实时事件流：一条连接接收所有任务的状态/进度。"""
-    try:
-        # 与 REST 同一套校验：不只解码 JWT，还要确认账号仍可用且
-        # token_version 未被顶号 / 禁用 / 改角色刷新，防止长连接绕过。
-        await resolve_token_user(decode_access_token(token or ""))
-    except HTTPException:
-        await websocket.close(code=4401)
+    payload, error_code = await _authenticate_ws(token)
+    if error_code:
+        # 先 accept 再以自定义关闭码关闭，确保浏览器收到精确的 4401/4403 而不是 1006
+        await websocket.accept()
+        await websocket.close(code=error_code)
         return
 
     await websocket.accept()
     queue = await event_bus.subscribe_all()
+    reader = asyncio.create_task(_drain_client_disconnect(websocket))
     try:
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=20)
-            except TimeoutError:
+        while not reader.done():
+            get_task = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait(
+                {get_task, reader}, timeout=20, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader in done:
+                get_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await get_task
+                break
+            if get_task in done:
+                event = get_task.result()
+                await websocket.send_json(event)
+            else:
+                get_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await get_task
+                if not await _revalidate_ws(payload):
+                    await websocket.close(code=4401)
+                    break
                 await websocket.send_json(
                     {"type": "ping", "timestamp": datetime.now().isoformat()}
                 )
-                continue
-            await websocket.send_json(event)
     except WebSocketDisconnect:
         logger.debug("任务列表 WS 客户端断开")
     except Exception as exc:
         logger.debug("任务列表 WS 会话结束: %s", exc)
     finally:
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await reader
         await event_bus.unsubscribe_all(queue)
 
 
@@ -103,31 +150,56 @@ async def task_progress_socket(
     task_id: int,
     token: str | None = Query(default=None),
 ) -> None:
-    try:
-        # 同 REST 的完整校验（账号状态 / token_version），防长连接绕过。
-        await resolve_token_user(decode_access_token(token or ""))
-    except HTTPException:
-        await websocket.close(code=4401)
+    payload, error_code = await _authenticate_ws(token)
+    if error_code:
+        await websocket.accept()
+        await websocket.close(code=error_code)
         return
 
-    initial = await _initial_event(task_id)
-    if initial is None:
-        await websocket.close(code=4404)
-        return
-
-    await websocket.accept()
+    # 先订阅再查初始快照，彻底消除「查完快照到完成订阅之间终态事件丢失」的竞态
     queue = await event_bus.subscribe(task_id)
     try:
+        initial = await _initial_event(task_id)
+        if initial is None:
+            await websocket.accept()
+            await websocket.close(code=4404)
+            return
+
+        await websocket.accept()
         await websocket.send_json(initial)
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=20)
-            except TimeoutError:
-                await websocket.send_json(
-                    {"type": "ping", "task_id": task_id, "timestamp": datetime.now().isoformat()}
+        reader = asyncio.create_task(_drain_client_disconnect(websocket))
+        try:
+            while not reader.done():
+                get_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    {get_task, reader}, timeout=20, return_when=asyncio.FIRST_COMPLETED
                 )
-                continue
-            await websocket.send_json(event)
+                if reader in done:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    break
+                if get_task in done:
+                    event = get_task.result()
+                    await websocket.send_json(event)
+                else:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    if not await _revalidate_ws(payload):
+                        await websocket.close(code=4401)
+                        break
+                    await websocket.send_json(
+                        {
+                            "type": "ping",
+                            "task_id": task_id,
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                    )
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
     except WebSocketDisconnect:
         logger.debug("WS 客户端断开 task=%s", task_id)
     except Exception as exc:

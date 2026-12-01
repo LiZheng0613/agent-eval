@@ -72,8 +72,24 @@ JSON_FIELDS = {
 }
 LIST_FIELDS = {"tags", "judge_model_codes"}
 BOOL_FIELDS = {"fail_fast"}
-INT_FIELDS = {"max_turns"}
-FLOAT_FIELDS = {"pass_threshold", "simulator_template_version", "judge_template_version"}
+INT_FIELDS = {"max_turns", "simulator_template_version", "judge_template_version"}
+FLOAT_FIELDS = {"pass_threshold"}
+MAX_CELL_LENGTH = 32000
+
+
+def _safe_excel_value(value: Any) -> Any:
+    """序列化并防护 Excel 公式注入与超长单元格截断。"""
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
+    if isinstance(value, str):
+        if len(value) > MAX_CELL_LENGTH:
+            suffix = "…(已截断)"
+            value = value[: MAX_CELL_LENGTH - len(suffix)] + suffix
+        if value.startswith(("\t", "\r")) or value.lstrip(" \t\r\n").startswith(
+            ("=", "+", "-", "@")
+        ):
+            return f"'{value}"
+    return value
 
 
 def _parse_cell(key: str, value: Any) -> Any:
@@ -91,9 +107,15 @@ def _parse_cell(key: str, value: Any) -> Any:
             return value
         return str(value).strip().upper() in {"TRUE", "1", "是", "YES"}
     if key in INT_FIELDS:
-        return int(float(value))
+        try:
+            return int(float(value))
+        except (ValueError, TypeError) as exc:
+            raise ValidationError(f"字段 {key} 不是合法整数: {value!r}") from exc
     if key in FLOAT_FIELDS:
-        return float(value)
+        try:
+            return float(value)
+        except (ValueError, TypeError) as exc:
+            raise ValidationError(f"字段 {key} 不是合法数值: {value!r}") from exc
     if key in LIST_FIELDS:
         if isinstance(value, list):
             return value
@@ -174,9 +196,7 @@ def export_cases_xlsx(cases: list[dict[str, Any]]) -> bytes:
 
     for row_index, item in enumerate(cases, start=2):
         for column_index, (key, _) in enumerate(EXCEL_COLUMNS, start=1):
-            value = item.get(key)
-            if isinstance(value, (dict, list)):
-                value = json.dumps(value, ensure_ascii=False)
+            value = _safe_excel_value(item.get(key))
             sheet.cell(row=row_index, column=column_index, value=value)
     sheet.freeze_panes = "A2"
 

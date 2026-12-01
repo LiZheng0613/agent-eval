@@ -12,6 +12,8 @@ export type JudgeStrategy = 'AVG' | 'VETO'
 export type TaskStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'ABORTED' | 'FAILED' | 'SCHEDULED'
 
 export type ExecutionStatus =
+  | 'PENDING'
+  | 'RUNNING'
   | 'PASS'
   | 'FAIL'
   | 'ERROR'

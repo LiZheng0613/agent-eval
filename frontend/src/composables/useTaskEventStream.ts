@@ -8,7 +8,7 @@
 
 import { onBeforeUnmount, onMounted } from 'vue'
 
-import { buildWebSocketUrl } from '../api/client'
+import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
 import type { TaskProgressEvent } from '../types'
 
 type EventHandler = (event: TaskProgressEvent) => void
@@ -37,17 +37,19 @@ function scheduleReconnect(): void {
 }
 
 function connect(): void {
-  if (socket || connecting || handlers.size === 0) return
+  if (socket || connecting || handlers.size === 0 || !getToken()) return
   connecting = true
   try {
     const ws = new WebSocket(buildWebSocketUrl('/ws/tasks'))
     socket = ws
     ws.onopen = () => {
+      if (socket !== ws) return
       connecting = false
       reconnectAttempts = 0
       openHandlers.forEach((handler) => handler())
     }
     ws.onmessage = (message) => {
+      if (socket !== ws) return
       try {
         const event = JSON.parse(String(message.data)) as TaskProgressEvent
         handlers.forEach((handler) => handler(event))
@@ -62,9 +64,17 @@ function connect(): void {
         // ignore
       }
     }
-    ws.onclose = () => {
-      connecting = false
-      if (socket === ws) socket = null
+    ws.onclose = (event) => {
+      if (socket === ws) {
+        connecting = false
+        socket = null
+      }
+      // 4401=鉴权失效（触发登出不再死循环重连），4403=无任务读权限（停止重连）
+      if (event.code === 4401) {
+        notifyAuthExpired()
+        return
+      }
+      if (event.code === 4403) return
       scheduleReconnect()
     }
   } catch {
@@ -81,6 +91,8 @@ function closeIfIdle(): void {
   }
   reconnectAttempts = 0
   if (socket) {
+    socket.onopen = null
+    socket.onmessage = null
     socket.onclose = null
     socket.onerror = null
     socket.close()

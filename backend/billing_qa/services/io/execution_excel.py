@@ -445,8 +445,10 @@ def cell_text(value: Any) -> Any:
         value = format_json(value)
     if isinstance(value, str):
         text = truncate_cell(value)
-        # 防止用户内容被 Excel 识别为公式（CSV/Excel 注入防护）。
-        if text.startswith(("=", "+", "-", "@")):
+        # 防止用户内容被 Excel 识别为公式（CSV/Excel 注入防护，覆盖前导空白与制表符绕过）。
+        if text.startswith(("\t", "\r")) or text.lstrip(" \t\r\n").startswith(
+            ("=", "+", "-", "@")
+        ):
             return f"'{text}"
         return text
     return value
@@ -1014,7 +1016,7 @@ def build_issue_rows(
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
 
     issue_rows: list[list[Any]] = []
-    for severity, _priority, _code, row, risk in candidates:
+    for _severity, _priority, _code, row, risk in candidates:
         turns_used = row.get("turns_used")
         max_turns = row.get("max_turns")
         turns_ratio = (

@@ -14,8 +14,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from jsonpath_ng import parse as jsonpath_parse
 from jsonpath_ng.exceptions import JsonPathParserError
+from jsonpath_ng.ext import parse as jsonpath_parse
 
 from billing_qa.core.logging import get_logger
 from billing_qa.services.adapter.extraction import (
