@@ -1,0 +1,315 @@
+frontend/src/views/TaskDetailView.vue
+  s_1ca8669ebdbabd::t_f8e6201d99c303 576
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 6,16,31,50-57,76,96-98,122,139-140,145,243-251,291,366,368-369,376,414-504,506-521,524-542,551-555,577-585,632,669-678,838-879,988,1046-1049,1082-1089,1126-1135,1137,1146,1160,1281,1307-1310,1326,1349-1393,1417-1418,1435-1439
+backend/billing_qa/services/maintenance/cleanup.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-540
+backend/billing_qa/core/permissions.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 36,75-77,120-127,155-156,206,245,279
+backend/tests/test_chain_state.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-109
+backend/billing_qa/services/engine/task_state.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-159
+backend/billing_qa/services/io/execution_excel.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 124-132,216-220,289-293,326-330,422-427,975-985,1097-1101
+backend/billing_qa/services/maintenance/retention.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-79
+backend/migrations/versions/b6d1e3f5a7c9_add_maintenance_run.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-97
+frontend/src/components/BaseModal.vue
+  s_1ca8669ebdbabd::t_cdb4ba6dbbff5c 94
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 4,46-50,96-97
+backend/tests/test_case_history_export.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 11,21,234-278
+frontend/src/views/SettingsView.vue
+  s_1ca8669ebdbabd::t_7e82fe1c977e7f 57-59
+  h_23b9c39712c337 1632
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 3,52-53,56,60-67,1618,1625,2162,2551
+frontend/e2e/copy.spec.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 62
+backend/tests/test_mcp_http.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-401
+backend/billing_qa/core/security.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 14,73-101,197,199,202-215
+frontend/src/views/CaseDebugWorkbench.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 750-756
+backend/billing_qa/mcp/tools/dashboard.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-213
+design/task-progress-motion.md
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-79
+backend/tests/test_task_case_retry.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 365-372
+backend/billing_qa/core/event_bus.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-5,10-12,16-18,29-30,32-124,126-154,179-200,209-245
+backend/billing_qa/api/v1/cases.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 6-7,13,18,91,116,478-524,594-598,600-604,606-653,1244-1246,1442-1447,1449,1451-1452,1458-1463,1465-1467,1618-1622,1692-1730,1753-1756,1761-1781,1783-1788,1790-1794,1798,1801-1808
+  s_38ac7762ff55ce::t_460c9fece6d887 107-108
+backend/billing_qa/services/engine/runtime_config.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-153
+backend/billing_qa/services/engine/chain_state.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-104
+design/task-progress-final-design.md
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-60
+frontend/src/types.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1071-1074,1126-1129,1171-1178,1275-1281,1287-1307,1385-1390,1395-1400
+backend/billing_qa/api/v1/auth.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 9,12,112-126
+backend/billing_qa/mcp/tools/tasks.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-540
+docs/MCP_DESIGN.md
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-406
+backend/billing_qa/models/enums.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 68-94,96-97,255-265
+backend/migrations/versions/4a52d8e0c0c5_merge_run_lease_and_gde_trace_clock_.py
+  s_38ac7762ff55ce::t_fbdc223fb5e223 1-27
+frontend/src/style.css
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 64-89,312-454,467-516
+backend/tests/test_api.py
+  s_38ac7762ff55ce::t_36162e53fff8a4 467
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 575-647,828-850,1471-1565
+backend/billing_qa/api/v1/stats.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 151-155,160-161,167-169,172
+backend/billing_qa/schemas/task.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 8,15,93-105,112-113,154-161,276-283,318-346,363-388,413-418
+backend/billing_qa/schemas/maintenance.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-10
+design/task-progress-smooth-motion.md
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-70
+backend/pyproject.toml
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 27-28
+frontend/src/views/TasksView.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 143-145,149,160-162,164-165,257-263,268-271,278,281-283,289,293,382,545,550,553,564,648-653,669-674
+backend/billing_qa/mcp/__init__.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-23
+frontend/src/api/index.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 32,438-450,454,528-529
+backend/migrations/versions/f3a1c9d6b2e7_add_task_role_and_retry_queue.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-126
+backend/tests/conftest.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 6,12-16,73-90
+backend/tests/test_maintenance_cleanup_integration.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-551
+frontend/src/composables/useBackdropDismiss.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-47
+backend/billing_qa/api/v1/router.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 18,44
+backend/billing_qa/core/config.py
+  s_38ac7762ff55ce::t_626619497c1f96 118
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 82-88,90-97,103-107,130-146,150-151
+backend/billing_qa/mcp/prompts.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-117
+backend/billing_qa/models/__init__.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 11,15,28,42
+frontend/src/views/components/case-trace/model.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 241-242,1027-1039,1245
+frontend/src/views/components/TestCaseDrawer.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 33,1375-1379,3814-3815
+backend/tests/test_task_runtime_api.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-166
+design/task-progress-final-design.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1400
+backend/migrations/versions/a7d2e9c4b1f6_add_run_lease.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-36
+backend/billing_qa/mcp/schemas.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-61
+frontend/src/composables/useProgressTween.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-101
+backend/billing_qa/models/execution.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 36-37,104-113
+  s_38ac7762ff55ce::t_4fccb163282dda 91
+backend/billing_qa/core/rate_limiter.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 17-20
+backend/billing_qa/mcp/tools/ops.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-521
+backend/tests/test_task_result_export.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 11,24,296-409
+backend/tests/test_maintenance_retention.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-99
+backend/billing_qa/mcp/tools/infra.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-497
+backend/billing_qa/services/engine/scheduler.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 11,28,31,45-49,66-76,80-82,89-91,114,117-197,201-260,275-302,309-316,340-341,352-358,360-364,368-369,376,381-389,391-399,411-431,433-437,440-451,455-456,458,460,466-467,471,477-480,526-528,532,561-565,568-583,590,596,602-614,617,626,628-635,669,687-701,703,706-715,732-742,747-750,761-762,804-809,812-816,822-825,847-848,853,858,861-866,872,883-895,900,902,905-911,921-926,928-932,935-939,941,944-953,955,958,963-969,971,992,1002,1006-1008,1013-1014,1016,1021-1024,1032-1090,1177,1179-1180,1182-1186,1228-1230,1232-1250,1262-1267,1295-1306,1358-1361,1371,1377,1379-1383,1386-1388,1394-1403,1410,1414-1417,1427-1451,1456-1457,1461,1489,1495-1506,1513-1520,1525-1526,1647,1673,1675-1676,1687-1831,1837,2025-2119,2130,2146-2148,2165-2168,2189-2195,2211-2263,2267,2271-2272,2274,2286,2288-2312
+  s_38ac7762ff55ce::t_bf0f4d6141ba2e 974-979
+backend/billing_qa/api/v1/serializers.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 29,226-230,259-263,348-349,351-354,357-368,372-375
+backend/tests/test_schedule.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 768-770,773-776,778,780-782,784
+backend/tests/test_orphaned_executions.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-97
+design/case-status-insertion-variants.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1049
+backend/tests/test_mcp_tools_logic.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-209
+design/case-status-transition-designs.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1080
+frontend/src/access/UsersView.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 5,202-203,527-531
+frontend/src/utils/schedule.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 172-174,209
+backend/billing_qa/models/maintenance.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-39
+frontend/src/components/StatusPill.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 2,14-71,73,96,107-112,115
+backend/billing_qa/services/engine/schedule.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 97,99,128,130,152-159,162-166,171-178,217,230,237-242,244-262,265-268,272-274,276-284,287-294,303,305-307,323,374-377,380-381
+frontend/src/views/components/TaskCreateModal.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 133-143,145-146
+backend/billing_qa/db/seed_demo.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 2715
+backend/billing_qa/services/io/execution_jsonl.py
+  s_38ac7762ff55ce::t_26f13febfe75b8 14-15,21,35-37,44-45,116-122,127,131-138,154-156,160-161,171,174,183-206,208,210-211,213-214,217,223-230,232-244,246-251
+backend/billing_qa/services/maintenance/dispatcher.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-88
+backend/tests/test_execution_events.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-74
+frontend/src/views/components/CaseTraceInspector.vue
+  s_1ca8669ebdbabd::t_a5bc16d781a693 55
+  s_1ca8669ebdbabd::t_893524e02b70d7 1597
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 4-5,9,18-20,46-47,59-60,117-208,397-402,552,943-956,971-981,1018-1029,1033,1127-1172,1629-1685
+frontend/src/views/components/case-trace/TurnDrawer.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 23,72-75,878-883
+frontend/src/views/components/TaskRuntimeConfigModal.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-152
+frontend/src/views/OpsView.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1038
+backend/tests/test_task_runtime_config.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-182
+backend/billing_qa/api/v1/maintenance.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-83
+design/case-status-single-table.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-881
+backend/migrations/versions/f2c8d6a4b9e1_add_execution_annotation.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-83
+backend/scripts/cleanup_data.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-71
+frontend/src/views/components/BatchMonitor.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 6-7,18,25-29,58-59,83-173,194,196-201,206-210,215-220,226-234,237-238,409-412,417-459,464,813-828,851,887-896,899,901,904-908,1145-1154,1201,1203,1233-1242,1291
+backend/tests/test_event_bus.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 5-8,28-88
+backend/billing_qa/mcp/resources.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-187
+README.md
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 402-403,469,592
+backend/tests/test_task_state_actions.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-122
+backend/billing_qa/api/v1/tasks.py
+  s_38ac7762ff55ce::t_fb7038b476f808 2207-2208,2223-2225
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 5,7-8,12,15,21,46,49,73,86-88,90-92,143-154,189-195,197-198,221-222,225-244,249-338,371-391,396-403,436-451,453-526,543-544,551-573,665,667-672,706-707,718-724,728-731,733,736-738,753-764,768-774,776-779,781-783,786-794,796,802,814-817,835-838,860-868,871-879,942-1004,1016-1021,1034,1036-1037,1040-1048,1054-1057,1067-1068,1071,1073,1075-1078,1099-1106,1141-1165,1179-1180,1212,1259,1284,1309,1373-1386,1422,1428-1436,1579-1581,1674-1691,1693-1699,1701-1705,1717-1718,1720-1723,1725-1727,1918-1922,1987-2018,2134-2140,2193-2204,2206,2209-2222,2226-2228,2230-2241,2244-2245,2250,2252-2262,2399-2409,2416-2420,2447-2450,2452-2454,2456-2482,2484-2496,2499,2501
+  s_38ac7762ff55ce::t_63e7a23af21cdb 82
+  s_38ac7762ff55ce::t_5739c939b26a51 1983
+  s_38ac7762ff55ce::t_c7c09fbbe1e731 26
+  s_38ac7762ff55ce::t_937165010cbae6 1800,1803-1809
+  s_38ac7762ff55ce::t_19b9af45a9407f 2333-2340,2348-2352,2356,2360-2362
+frontend/src/composables/useTaskEventStream.ts
+  s_1ca8669ebdbabd::t_b6288608fffec8 68-69
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 70-73
+backend/billing_qa/models/task_retry.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-47
+backend/billing_qa/services/io/case_history_report.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 23,77-81,388,391-397,408,411-447,449,451-480
+docs/DATA_RETENTION_AND_CLEANUP_DESIGN.md
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-680
+backend/billing_qa/mcp/tools/__init__.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-72
+design/case-status-concurrency-grouping.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-972
+backend/billing_qa/api/v1/executions.py
+  s_38ac7762ff55ce::t_3a0a75224e01cd 798-877
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 19-20,22-23,31,46-51,61-64,731-732,767-797,973-974
+backend/billing_qa/services/engine/executor.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 9,18,27,78-109,161,192-200,241-246,248-255,358-364,414-420,512-518,571-577,887-899,901-908,1208-1220,1236-1242,1256-1262
+frontend/src/api/client.ts
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 152-157,159-164,166
+backend/scripts/mcp_selftest.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1181
+backend/billing_qa/api/v1/ws.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 9,15,17,41-46,67-73,80-91,107,113-116,150,157-160,172-265
+backend/billing_qa/mcp/tools/executions.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-435
+frontend/src/views/CaseDetailView.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 606-622,627-628,636-641,694-697,1124-1140
+design/task-progress-motion-mockup.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1567
+opencode.json
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-10
+frontend/src/components/RollingNumber.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-62
+backend/tests/test_mcp_client.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-127
+frontend/src/views/components/case-trace/TraceIcon.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 15
+backend/tests/test_mcp_formatter.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-189
+backend/billing_qa/main.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 17,21,24,34-51,54-55,57,60,157-161
+backend/billing_qa/services/io/multi_round_report.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 26,384,545-548,699-700,730-733,847-851,968-972,1326-1346,1349-1350,1352-1356,1381-1410,1413,1417-1448
+backend/billing_qa/services/io/streaming_excel.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-328
+backend/billing_qa/mcp/client.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-340
+design/task-progress-smooth-motion.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1775
+backend/billing_qa/mcp/formatter.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-295
+frontend/src/components/PaginationBar.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 114
+frontend/src/views/DashboardView.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 113-115,119,130-132,134-135,250-286,288-305,317-318,354-355,601,603,608,610,612,622,631,660,779-781,783,786,791-801,808,830-839,841,855-858,863-866,869,898,1086-1089,1365,1367,1563,1566-1569,1585,1597,1600-1602,1608,1673,1681,1683-1685,1687,1707,1714,1716-1722,1819-1868,1923,2061-2068
+backend/billing_qa/services/maintenance/__init__.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-29
+backend/billing_qa/mcp/tools/admin.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-304
+frontend/src/components/RollingDigit.vue
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-113
+design/task-result-effects-v2.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1237
+frontend/src/views/TraceView.vue
+  s_1ca8669ebdbabd::t_ccb6bc58da8d74 650-651
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 2,5,10-16,32-50,57-58,63-85,144-145,152,155,158-159,164,175,224-481,484-488,496-500,505-511,514-516,519-527,611-637,653,660
+backend/billing_qa/models/task.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 17,24-25,34-35,54-58,62-66,135-141
+backend/billing_qa/core/control_store.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 33-52,115-154
+backend/billing_qa/mcp/server.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-189
+backend/billing_qa/mcp/tools/cases.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-588
+design/case-status-flip-insertion.html
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 1-1009
+backend/billing_qa/schemas/case.py
+  s_6fcc96de91c0e1::t_6f61da2e24daa4 604-607
+backend/.env.example
+  s_6fcc96de91c0e1::t_560287ff00b219 40-41,46-52,54-60,81-101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.6",
+  "base_commit_sha": "916f2cd3f08396b8fff60d775dcce7c0e03ce01b",
+  "prompts": {},
+  "sessions": {
+    "s_1ca8669ebdbabd": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcfbe1961ffd1w1BUon6qh7c2g",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    },
+    "s_38ac7762ff55ce": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcfbe1961ffe0oo0ehOEMNK9wI",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    },
+    "s_6fcc96de91c0e1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcfc0a7c6ffeEuKHTHiOiNQSPl",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  }
+}
