@@ -359,6 +359,14 @@ async def test_retry_case_rejected_while_batch_running(
 
     monkeypatch.setattr(scheduler_module.CaseExecutor, "execute", slow_execute)
     try:
+        # 新语义：start 只接受 PENDING；先模拟一个等待启动的批次。
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None
+            task.status = "PENDING"
+            task.control_state = "RUNNING"
+            task.finished_at = None
+            await db.commit()
         assert await scheduler.start(task_id) is True
         await asyncio.wait_for(started.wait(), timeout=10)
         assert scheduler.is_batch_running(task_id) is True

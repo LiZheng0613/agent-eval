@@ -1430,3 +1430,98 @@ async def test_case_history_export_xlsx_and_jsonl(client: httpx.AsyncClient) -> 
                     delete(TestCase).where(TestCase.id.in_(case_ids))
                 )
                 await db.commit()
+
+async def test_start_rejects_terminal_task(client: httpx.AsyncClient) -> None:
+    """新语义：只有 PENDING 任务允许启动，FAILED 不能被静默洗成 COMPLETED。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest start guard {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "IMMEDIATE",
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None
+            task.status = "FAILED"
+            task.control_state = "FAILED"
+            task.finished_at = datetime.now()
+            await db.commit()
+        response = await client.post(f"/tasks/{task_id}/start")
+        assert response.status_code == 409, response.text
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "FAILED"
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+
+async def test_retry_failed_rejects_plan_row(client: httpx.AsyncClient) -> None:
+    """计划配置行不能被失败重跑接口直接拉起。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+    moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest retry plan guard {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "SCHEDULED",
+            "scheduled_at": moment.isoformat(),
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        response = await client.post(f"/tasks/{task_id}/retry-failed")
+        assert response.status_code == 409, response.text
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "SCHEDULED"
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+async def test_abort_chain_root_delegates_to_stop_plan(client: httpx.AsyncClient) -> None:
+    """连续多轮链根的 /abort 应等同停止计划，取消后续轮次。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest abort chain {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "IMMEDIATE",
+            "repeat_rounds": 3,
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        response = await client.post(f"/tasks/{task_id}/abort")
+        assert response.status_code == 200, response.text
+        detail = (await client.get(f"/tasks/{task_id}")).json()
+        assert detail["status"] == "ABORTED"
+        assert detail["schedule_active"] is False
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()

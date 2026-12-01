@@ -64,7 +64,7 @@ async def _initial_event(task_id: int) -> dict | None:
             error_count=metrics.status_distribution.ERROR,
             max_turns_count=metrics.status_distribution.MAX_TURNS_EXCEEDED,
             metrics=metrics,
-            retrying_cases=scheduler.retrying_case_ids(task.id),
+            retrying_cases=await scheduler.retrying_case_ids_db(task.id),
             schedule_source_id=task.schedule_source_id,
             round_index=task.round_index,
             repeat_rounds=task.repeat_rounds,

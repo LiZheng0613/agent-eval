@@ -91,3 +91,19 @@ def test_no_rounds_with_active_chain_is_pending() -> None:
     )
 
     assert state.status == "PENDING"
+
+
+def test_duplicate_round_does_not_fake_completion() -> None:
+    """重复的第 1 轮不能凑满轮数，链必须仍等待第 3 轮。"""
+    state = derive_chain_state(
+        schedule_active=True,
+        repeat_rounds=3,
+        rounds=[
+            ChainRound(1, 1, "COMPLETED"),
+            ChainRound(2, 1, "COMPLETED"),
+            ChainRound(3, 2, "COMPLETED"),
+        ],
+    )
+
+    assert state.status == "PENDING"
+    assert state.finished_rounds == 2

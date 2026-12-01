@@ -248,16 +248,61 @@ const volumeSegments = computed(() => {
 })
 
 function effectiveStatus(task: BatchTask): string {
-  return task.chain_status ?? task.status
+  return task.chain_status ?? task.active_run_status ?? task.status
 }
 
-const runningTasks = computed(() => tasks.value.filter((item) => effectiveStatus(item) === 'RUNNING'))
-const pendingTasks = computed(() => tasks.value.filter((item) => effectiveStatus(item) === 'PENDING'))
-const scheduledTasks = computed(() =>
-  tasks.value
-    .filter((item) => item.status === 'SCHEDULED' && item.schedule_active)
-    .sort((a, b) => (Date.parse(a.next_run_at ?? '') || 0) - (Date.parse(b.next_run_at ?? '') || 0)),
+/** 同一计划/链只保留一条代表行，避免链根与当前轮重复计数。 */
+function taskGroupKey(task: BatchTask): number {
+  return task.schedule_source_id ?? task.id
+}
+
+const dedupedTasks = computed<BatchTask[]>(() => {
+  const byGroup = new Map<number, BatchTask>()
+  const rank = (task: BatchTask): number => {
+    const status = effectiveStatus(task)
+    if (status === 'RUNNING') return 4
+    if (status === 'PENDING') return 3
+    if (status === 'SCHEDULED') return 2
+    return 1
+  }
+  for (const task of tasks.value) {
+    const key = taskGroupKey(task)
+    const existing = byGroup.get(key)
+    if (
+      !existing ||
+      rank(task) > rank(existing) ||
+      (rank(task) === rank(existing) && task.id > existing.id)
+    ) {
+      byGroup.set(key, task)
+    }
+  }
+  return [...byGroup.values()]
+})
+
+const runningTasks = computed(() =>
+  dedupedTasks.value.filter((item) => effectiveStatus(item) === 'RUNNING'),
 )
+const pendingTasks = computed(() =>
+  dedupedTasks.value.filter((item) => effectiveStatus(item) === 'PENDING'),
+)
+const scheduledTasks = computed(() => {
+  const activeGroups = new Set(
+    [...runningTasks.value, ...pendingTasks.value].map(taskGroupKey),
+  )
+  return tasks.value
+    .filter((item) => {
+      const isPlan = item.task_role
+        ? item.task_role === 'PLAN'
+        : item.schedule_type !== 'IMMEDIATE'
+      return (
+        isPlan &&
+        item.status === 'SCHEDULED' &&
+        item.schedule_active &&
+        !activeGroups.has(taskGroupKey(item))
+      )
+    })
+    .sort((a, b) => (Date.parse(a.next_run_at ?? '') || 0) - (Date.parse(b.next_run_at ?? '') || 0))
+})
 const bandTasks = computed(() =>
   [...runningTasks.value, ...pendingTasks.value, ...scheduledTasks.value].slice(0, 4),
 )
@@ -269,7 +314,7 @@ const bandMeta = computed(() => {
 })
 
 const endedTasks = computed(() =>
-  tasks.value
+  dedupedTasks.value
     .filter((item) => ['COMPLETED', 'ABORTED', 'FAILED'].includes(effectiveStatus(item)))
     .sort(
       (a, b) =>

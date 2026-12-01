@@ -1008,6 +1008,10 @@ export interface BatchTask {
   name: string
   description: string | null
   status: string
+  /** PLAN：计划配置行；RUN：可执行批次 */
+  task_role?: 'PLAN' | 'RUN'
+  /** 后端下发的可用动作，前端不再自行推导 */
+  available_actions?: string[]
   control_state: string
   environment_id: number | null
   case_ids: number[]
@@ -1053,6 +1057,8 @@ export interface BatchTask {
   chain_status?: string | null
   /** 当前正在执行 / 排队的轮次任务 id（用于挂实时连接） */
   active_run_id?: number | null
+  /** 计划行当前派生批次的 PENDING/RUNNING 状态 */
+  active_run_status?: string | null
   /** 已收口的轮次数 */
   chain_finished_rounds?: number
 }

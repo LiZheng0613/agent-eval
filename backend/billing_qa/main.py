@@ -32,6 +32,8 @@ async def lifespan(app: FastAPI):
     await control_store.connect()
     await event_bus.start()
     try:
+        # 恢复扫描：先恢复持久化的单用例重试队列，再处理普通中断任务
+        await scheduler.resume_case_retries(reset_running=True)
         recovered = await scheduler.recover_interrupted_tasks()
         if recovered:
             logger.warning(
@@ -43,7 +45,8 @@ async def lifespan(app: FastAPI):
     except Exception:
         # 启动恢复失败不能阻塞服务启动：后台轮询会继续接管中断任务。
         logger.exception("启动恢复扫描失败，服务继续启动；后台轮询稍后重试")
-    await schedule_dispatcher.start()
+    if settings.schedule_dispatcher_enabled:
+        await schedule_dispatcher.start()
     await cleanup_dispatcher.start()
     logger.info("服务已就绪: http://%s:%s%s/docs", settings.host, settings.port, settings.api_prefix)
     try:

@@ -30,6 +30,26 @@ end
 return 0
 """
 
+# 条件写：仅当当前值在允许集合内时写入新值。
+_TRANSITION_SCRIPT = """
+local current = redis.call('get', KEYS[1])
+local allowed = ARGV[1]
+if allowed ~= '*' then
+    local matched = false
+    for token in string.gmatch(allowed, '([^,]+)') do
+        if (not current and token == 'NULL') or current == token then
+            matched = true
+            break
+        end
+    end
+    if not matched then
+        return 0
+    end
+end
+redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+"""
+
 
 class ControlStore:
     """Redis 优先；连不上时自动降级为进程内字典，保证单机可运行。"""
@@ -91,6 +111,46 @@ class ControlStore:
             except Exception as exc:
                 logger.warning("读取 Redis 控制位失败: %s", exc)
         return self._local.get(key)
+
+    async def transition(
+        self,
+        task_id: int,
+        new: str,
+        *,
+        expected: set[str] | None = None,
+        ttl_seconds: float = 7 * 24 * 3600,
+    ) -> bool:
+        """仅当当前控制位在 ``expected`` 内时写入 ``new``。
+
+        ``expected=None`` 表示不限制旧值。空状态用 ``None`` 表示，内部映射为
+        Redis 的 ``NULL`` 标记。返回是否真正写入。
+        """
+        key = self._key(task_id, "control")
+        allowed = (
+            "*"
+            if expected is None
+            else ",".join("NULL" if item is None else str(item) for item in expected)
+        )
+        if self._redis is not None:
+            try:
+                changed = await self._redis.eval(
+                    _TRANSITION_SCRIPT,
+                    1,
+                    key,
+                    allowed,
+                    new,
+                    max(1, int(ttl_seconds)),
+                )
+                if changed:
+                    self._local[key] = new
+                return bool(changed)
+            except Exception as exc:
+                logger.warning("条件写 Redis 控制位失败，降级为进程内判断: %s", exc)
+        current = self._local.get(key)
+        if expected is not None and current not in expected:
+            return False
+        self._local[key] = new
+        return True
 
     async def set_progress(self, task_id: int, payload: dict[str, Any]) -> None:
         key = self._key(task_id, "progress")

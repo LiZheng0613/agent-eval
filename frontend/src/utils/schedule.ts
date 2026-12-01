@@ -169,7 +169,9 @@ export function taskScheduleLabel(task: BatchTask): string {
 }
 
 export function isPlanTask(task: BatchTask | null | undefined): boolean {
-  return Boolean(task && task.schedule_type !== 'IMMEDIATE')
+  if (!task) return false
+  if (task.task_role) return task.task_role === 'PLAN'
+  return task.schedule_type !== 'IMMEDIATE'
 }
 
 /** 立即执行的连续多轮同样是一条计划（轮次链）。 */
@@ -204,6 +206,7 @@ export function isPlanStopped(task: BatchTask | null | undefined): boolean {
 /** 计划是否仍有可停止的内容：等待触发、执行中，或轮次链继续。 */
 export function canStopPlanTask(task: BatchTask | null | undefined): boolean {
   if (!task || !isPlanRootTask(task)) return false
+  if (task.available_actions) return task.available_actions.includes('stop_plan')
   if (task.schedule_type === 'DAILY' || task.schedule_type === 'WEEKLY') {
     return Boolean(task.schedule_active && task.status === 'SCHEDULED')
   }

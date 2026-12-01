@@ -13,7 +13,7 @@ import {
   formatScore,
   statusLabel,
 } from '../../utils/format'
-import { canStopPlanTask, isPlanRootTask, isPlanStopped, taskScheduleLabel } from '../../utils/schedule'
+import { canStopPlanTask, isPlanRootTask, isPlanStopped, isPlanTask, taskScheduleLabel } from '../../utils/schedule'
 import { hasKeyword } from '../../utils/search'
 import { useAuthStore } from '../../stores/auth'
 import SelectButton from '../../components/SelectButton.vue'
@@ -48,6 +48,8 @@ const emit = defineEmits<{
   (e: 'start'): void
   (e: 'abort'): void
   (e: 'resume'): void
+  (e: 'retry-failed'): void
+  (e: 'continue-rounds'): void
   (e: 'run-now'): void
   (e: 'stop-plan'): void
   (e: 'toggle-plan', active: boolean): void
@@ -91,33 +93,51 @@ const distributionTotal = computed(() =>
 )
 
 // 定时计划行：只保留配置与下次触发时间，历史执行都在克隆出的批量任务里
-const isPlan = computed(() => Boolean(props.task && props.task.schedule_type !== 'IMMEDIATE'))
+const isPlan = computed(() => isPlanTask(props.task))
 const isPlanRoot = computed(() => isPlanRootTask(props.task))
+const actionSet = computed(() =>
+  props.task?.available_actions ? new Set(props.task.available_actions) : null,
+)
+function hasAction(action: string, fallback: boolean): boolean {
+  return actionSet.value ? actionSet.value.has(action) : fallback
+}
 const planWaiting = computed(() =>
   Boolean(props.task && isPlan.value && ['SCHEDULED', 'ABORTED'].includes(props.task.status)),
 )
 const canStart = computed(
-  () => !planWaiting.value && props.task?.status === 'PENDING',
+  () =>
+    hasAction(
+      'start',
+      !planWaiting.value && props.task?.status === 'PENDING',
+    ),
 )
 const canStopPlan = computed(() => canStopPlanTask(props.task))
 const canAbort = computed(
   () =>
-    !planWaiting.value &&
-    !isPlanRoot.value &&
-    Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
+    hasAction(
+      'abort',
+      !planWaiting.value &&
+        !isPlanRoot.value &&
+        Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
+    ),
 )
 // 续做：非计划批次已终止/异常结束，且仍有未完成用例。
 // 与「失败重跑」不同，只补跑未完成用例，已有最终判定的结果保持不变。
 const canResume = computed(
   () =>
-    !planWaiting.value &&
-    !isPlan.value &&
-    Boolean(
-      props.task &&
-        ['ABORTED', 'FAILED'].includes(props.task.status) &&
-        (props.task.unfinished_cases ?? 0) > 0,
+    hasAction(
+      'resume',
+      !planWaiting.value &&
+        !isPlan.value &&
+        Boolean(
+          props.task &&
+            ['ABORTED', 'FAILED'].includes(props.task.status) &&
+            (props.task.unfinished_cases ?? 0) > 0,
+        ),
     ),
 )
+const canRetryFailed = computed(() => hasAction('retry_failed', false))
+const canContinueRounds = computed(() => hasAction('continue_rounds', false))
 
 // 单用例重试：仅「用例最新」视图下展示，避免对历史尝试行误操作；
 // 整批执行期间禁止单用例重试，避免与批次执行并发写入同一用例结果。
@@ -288,8 +308,10 @@ watch(
     selectedCaseIds.value = []
   },
 )
-const canRunNow = computed(() => planWaiting.value && planActive.value)
-const canEnablePlan = computed(() => planWaiting.value && !planActive.value)
+const canRunNow = computed(() => hasAction('run_now', planWaiting.value && planActive.value))
+const canEnablePlan = computed(() =>
+  hasAction('enable_plan', planWaiting.value && !planActive.value),
+)
 const planActive = computed(
   () => Boolean(props.task?.schedule_active && props.task.status === 'SCHEDULED'),
 )
@@ -648,6 +670,22 @@ onBeforeUnmount(clearFilterTimer)
         >
           继续执行
         </button>
+        <button
+          v-if="auth.can('execution:retry') && canRetryFailed"
+          class="btn-ghost btn-xs"
+          title="重跑失败/异常/已终止的用例，已通过结果保留"
+          @click="emit('retry-failed')"
+        >
+          失败重跑
+        </button>
+        <button
+          v-if="auth.can('execution:retry') && canContinueRounds"
+          class="btn-ghost btn-xs"
+          title="保留失败轮结果，从下一轮继续执行"
+          @click="emit('continue-rounds')"
+        >
+          继续剩余轮次
+        </button>
       </div>
     </header>
 
@@ -670,7 +708,7 @@ onBeforeUnmount(clearFilterTimer)
                 }}
               </p>
             </div>
-            <button v-if="canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
+            <button v-if="auth.can('task:create') && canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
               立即执行
             </button>
           </div>

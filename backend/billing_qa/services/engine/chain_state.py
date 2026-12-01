@@ -50,10 +50,22 @@ def derive_chain_state(
     5. 计划仍有效但下一轮尚未创建 → PENDING；
     6. 计划已停止且未跑满 → ABORTED。
     """
-    ordered = sorted(rounds, key=lambda item: (item.round_index or 0, item.id))
+    ordered_by_index: dict[int, ChainRound] = {}
+    for item in rounds:
+        index = max(1, int(item.round_index or 1))
+        existing = ordered_by_index.get(index)
+        # 同一轮次出现重复记录时保留最新一条，避免重复派发把条数凑够。
+        if existing is None or int(item.id or 0) >= int(existing.id or 0):
+            ordered_by_index[index] = item
+    ordered = [ordered_by_index[index] for index in sorted(ordered_by_index)]
     statuses = [str(item.status).upper() for item in ordered]
     total_rounds = max(1, int(repeat_rounds or 1))
-    finished_rounds = sum(1 for status in statuses if status in TERMINAL_ROUND_STATUSES)
+    finished_rounds = sum(
+        1
+        for index in range(1, total_rounds + 1)
+        if index in ordered_by_index
+        and str(ordered_by_index[index].status).upper() in TERMINAL_ROUND_STATUSES
+    )
 
     running = next(
         (
@@ -84,7 +96,7 @@ def derive_chain_state(
         return ChainState("ABORTED", None, finished_rounds)
     if len(ordered) >= total_rounds and all(
         status in TERMINAL_ROUND_STATUSES for status in statuses
-    ):
+    ) and all(index in ordered_by_index for index in range(1, total_rounds + 1)):
         return ChainState("COMPLETED", None, finished_rounds)
     if not schedule_active:
         return ChainState("ABORTED", None, finished_rounds)

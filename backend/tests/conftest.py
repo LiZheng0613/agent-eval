@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# 测试内不依赖后台定时轮询：避免多个测试模块的 app lifespan 共用全局
+# ScheduleDispatcher 时，后台 tick 与用例手工启动/恢复产生时序干扰。
+os.environ.setdefault("SCHEDULE_POLL_INTERVAL_SECONDS", "3600")
+os.environ.setdefault("SCHEDULE_DISPATCHER_ENABLED", "false")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -22,3 +28,21 @@ def _fresh_model_cache():
     registry.invalidate_model_cache()
     yield
     registry.invalidate_model_cache()
+
+
+@pytest.fixture(autouse=True)
+async def _reset_scheduler_between_tests():
+    """测试间清理全局 scheduler 的 worker 与进程内队列。
+
+    scheduler 是模块级单例，多个测试/多个 app lifespan 共用；不清理时，
+    上一测试遗留的 worker/token/重试队列会干扰下一测试的状态断言。
+    """
+    yield
+    from billing_qa.services.engine.scheduler import scheduler
+
+    await scheduler.shutdown()
+    scheduler._run_tokens.clear()
+    scheduler._retry_mode.clear()
+    scheduler._retry_cases.clear()
+    scheduler._retry_queues.clear()
+    scheduler._retry_origin.clear()

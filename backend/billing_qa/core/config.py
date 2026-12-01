@@ -100,6 +100,9 @@ class Settings(BaseSettings):
     # 或 all_time=true 可覆盖（前端提供「全部」选项）。
     stats_default_window_days: int = 30
     schedule_poll_interval_seconds: float = 15.0
+    # 是否启动后台定时派发循环。测试环境可关闭，避免跨测试 app 生命周期的
+    # 全局调度器 tick 干扰手工启动/恢复断言。
+    schedule_dispatcher_enabled: bool = True
     # 运行中任务刷新并发/QPS/重试配置的间隔（秒）
     task_runtime_refresh_seconds: float = 5.0
     # 任务运行锁 TTL：多实例下实例崩溃后锁自然过期，允许其他实例接管续做

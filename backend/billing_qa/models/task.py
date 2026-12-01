@@ -14,11 +14,14 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    event,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from billing_qa.db.base import Base, TimestampMixin
+
+PLAN_SCHEDULE_TYPES = {"SCHEDULED", "DAILY", "WEEKLY"}
 
 
 class BatchTask(Base, TimestampMixin):
@@ -48,9 +51,19 @@ class BatchTask(Base, TimestampMixin):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    # PLAN：调度配置行，永不执行；RUN：可执行批次（含计划派生批次与每一轮）。
+    task_role: Mapped[str] = mapped_column(
+        String(8), default="RUN", server_default="RUN", nullable=False,
+        comment="PLAN / RUN",
+    )
     control_state: Mapped[str] = mapped_column(
         String(16), default="RUNNING", comment="RUNNING/ABORTING/ABORTED"
     )
+    # 已请求启动的时间：用于区分「用户故意暂不启动」与「启动请求已发出但进程崩溃」。
+    start_requested_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # 数据库级运行租约：防止多 loop/多实例同时进入同一任务的执行器。
+    run_token: Mapped[str | None] = mapped_column(String(32))
+    run_lease_until: Mapped[datetime | None] = mapped_column(DateTime)
     environment_id: Mapped[int | None] = mapped_column(
         ForeignKey("environment.id", ondelete="SET NULL"), nullable=True
     )
@@ -119,3 +132,10 @@ class BatchTask(Base, TimestampMixin):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     summary: Mapped[dict | None] = mapped_column(JSON, comment="指标汇总快照")
     error_message: Mapped[str | None] = mapped_column(Text)
+
+
+@event.listens_for(BatchTask, "before_insert")
+def _derive_task_role(mapper, connection, target: BatchTask) -> None:
+    """插入前按执行方式兜底推导身份，避免历史/测试写入 NULL 或错误角色。"""
+    schedule_type = str(target.schedule_type or "IMMEDIATE")
+    target.task_role = "PLAN" if schedule_type in PLAN_SCHEDULE_TYPES else "RUN"

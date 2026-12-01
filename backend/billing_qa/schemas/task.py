@@ -109,6 +109,8 @@ class TaskOut(ORMModel):
     name: str
     description: str | None
     status: str
+    task_role: str = "RUN"
+    available_actions: list[str] = Field(default_factory=list)
     control_state: str
     environment_id: int | None
     case_ids: list
@@ -153,6 +155,8 @@ class TaskOut(ORMModel):
     chain_status: str | None = None
     # 当前正在执行 / 排队的轮次任务 id（用于前端挂实时连接）
     active_run_id: int | None = None
+    # 计划行当前正在执行/排队的派生批次状态（用于列表“运行中”口径）
+    active_run_status: str | None = None
     # 已收口（完成 / 失败 / 终止）的轮次数
     chain_finished_rounds: int = 0
 

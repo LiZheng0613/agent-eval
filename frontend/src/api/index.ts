@@ -410,6 +410,7 @@ export const api = {
     abort: (id: number) => http.post<MessageResponse>(`/tasks/${id}/abort`),
     stopPlan: (id: number) => http.post<BatchTask>(`/tasks/${id}/stop-plan`),
     retryFailed: (id: number) => http.post<MessageResponse>(`/tasks/${id}/retry-failed`),
+    continueRounds: (id: number) => http.post<BatchTask>(`/tasks/${id}/continue-rounds`),
     resume: (id: number) => http.post<MessageResponse>(`/tasks/${id}/resume`),
     retryCase: (taskId: number, caseId: number) =>
       http.post<MessageResponse>(`/tasks/${taskId}/cases/${caseId}/retry`),

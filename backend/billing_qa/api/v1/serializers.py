@@ -24,6 +24,7 @@ from billing_qa.schemas.environment import (
 )
 from billing_qa.schemas.model_config import ModelConfigOut
 from billing_qa.schemas.task import ExecutionDetail, ExecutionListItem, TaskOut
+from billing_qa.services.engine.task_state import available_actions as task_available_actions
 
 
 def env_variable_to_out(variable: Any, *, reveal: bool = False) -> EnvVariableOut:
@@ -279,17 +280,33 @@ def task_to_out(
     env_name: str | None = None,
     run_count: int = 0,
     unfinished_cases: int = 0,
+    retry_failed_targets: int = 0,
+    retry_case_targets: int = 0,
     retrying_cases: list[int] | None = None,
     chain_status: str | None = None,
     active_run_id: int | None = None,
+    active_run_status: str | None = None,
     chain_finished_rounds: int = 0,
 ) -> TaskOut:
     data = TaskOut.model_validate(task)
+    data.task_role = getattr(task, "task_role", None) or "RUN"
+    data.available_actions = task_available_actions(
+        task,
+        unfinished_cases=unfinished_cases,
+        retry_failed_targets=retry_failed_targets,
+        retry_case_targets=retry_case_targets,
+        retrying_cases=len(retrying_cases or []),
+    )
+    if active_run_status in {"PENDING", "RUNNING"} and data.available_actions:
+        data.available_actions = [
+            action for action in data.available_actions if action != "run_now"
+        ]
     data.environment_name = env_name
     data.run_count = run_count
     data.unfinished_cases = unfinished_cases
     data.chain_status = chain_status
     data.active_run_id = active_run_id
+    data.active_run_status = active_run_status
     data.chain_finished_rounds = chain_finished_rounds
     if retrying_cases is not None:
         data.retrying_cases = retrying_cases

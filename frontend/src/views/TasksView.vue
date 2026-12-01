@@ -263,7 +263,7 @@ function progressOf(task: BatchTask): number {
 }
 
 function displayStatus(task: BatchTask): string {
-  return task.chain_status ?? task.status
+  return task.chain_status ?? task.active_run_status ?? task.status
 }
 
 function passRateOf(task: BatchTask): number {
@@ -272,6 +272,7 @@ function passRateOf(task: BatchTask): number {
 }
 
 function canRetry(task: BatchTask): boolean {
+  if (task.available_actions) return task.available_actions.includes('retry_failed')
   return (
     !planWaiting(task) &&
     !isPlanTask(task) &&
@@ -282,6 +283,7 @@ function canRetry(task: BatchTask): boolean {
 
 /** 可续做：非计划批次已终止/异常结束，且仍有未完成用例。 */
 function canResume(task: BatchTask): boolean {
+  if (task.available_actions) return task.available_actions.includes('resume')
   return (
     !planWaiting(task) &&
     !isPlanTask(task) &&
@@ -374,7 +376,7 @@ async function stopPlan(task: BatchTask): Promise<void> {
   const ok = await confirm({
     title: '停止计划',
     message: `确定停止计划「${task.name}」吗？`,
-    detail: '停止后不再自动触发；连续多轮计划会同时终止尚未完成的轮次，已生成的执行记录保留。',
+    detail: '停止后将不再触发后续批次，并终止当前正在执行/排队的批次；已生成的执行记录保留。',
     confirmText: '停止',
     tone: 'warning',
   })
@@ -537,15 +539,15 @@ onBeforeUnmount(() => {
                 <span
                   class="inline-flex rounded-full border px-2 py-0.5 text-[10px]"
                   :class="
-                    item.schedule_type === 'IMMEDIATE'
+                    !isPlanTask(item)
                       ? 'border-slate-200 bg-slate-50 text-slate-600'
                       : 'border-sky-200 bg-sky-50 text-sky-700'
                   "
                 >
-                  {{ statusLabel(item.schedule_type) }}
+                  {{ statusLabel(isPlanTask(item) ? item.schedule_type : 'IMMEDIATE') }}
                 </span>
                 <p
-                  v-if="item.schedule_type !== 'IMMEDIATE'"
+                  v-if="isPlanTask(item)"
                   class="mt-1 max-w-[200px] truncate text-[10px] text-slate-500"
                 >
                   {{ taskScheduleLabel(item) }}
@@ -640,7 +642,12 @@ onBeforeUnmount(() => {
                     复制
                   </button>
                   <button
-                    v-if="auth.can('task:create') && planWaiting(item) && planActive(item)"
+                    v-if="
+                      auth.can('task:create') &&
+                      (item.available_actions
+                        ? item.available_actions.includes('run_now')
+                        : planWaiting(item) && planActive(item))
+                    "
                     class="btn-primary btn-xs"
                     :disabled="busyId === item.id"
                     @click="runNow(item)"
@@ -656,7 +663,12 @@ onBeforeUnmount(() => {
                     停止计划
                   </button>
                   <button
-                    v-if="auth.can('task:create') && planWaiting(item) && !planActive(item)"
+                    v-if="
+                      auth.can('task:create') &&
+                      (item.available_actions
+                        ? item.available_actions.includes('enable_plan')
+                        : planWaiting(item) && !planActive(item))
+                    "
                     class="btn-ghost btn-xs"
                     :disabled="busyId === item.id"
                     @click="enablePlan(item)"

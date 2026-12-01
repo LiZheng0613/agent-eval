@@ -28,6 +28,7 @@ import { readPageSize, savePageSize } from '../utils/pagination'
 import {
   canStopPlanTask,
   isPlanStopped,
+  isPlanTask,
   roundLabel,
   stripRoundSuffix,
   taskScheduleLabel,
@@ -118,7 +119,7 @@ function isPeriodic(task: BatchTask): boolean {
 function isMultiRunRoot(task: BatchTask): boolean {
   return (
     task.schedule_source_id == null &&
-    (isPeriodic(task) || (task.repeat_rounds ?? 1) > 1)
+    (isPlanTask(task) || (task.repeat_rounds ?? 1) > 1)
   )
 }
 
@@ -141,7 +142,7 @@ const planHint = computed(() => {
   const current = plan.value
   if (!current) return ''
   if (planStopped.value) {
-    return '计划已停止，不再自动触发或继续轮次；已生成的执行记录不受影响。'
+    return '计划已停止，后续触发已取消，当前批次已终止；已生成的执行记录保留。'
   }
   if (!isSchedulePlan.value) {
     return planRounds.value > 1
@@ -239,6 +240,15 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
     runs.value = data.items
     runsTotal.value = data.total
     runsSummary.value = data.summary
+    const hasActiveOnPage = data.items.some((item) =>
+      ['RUNNING', 'PENDING'].includes(item.status),
+    )
+    if (preferLatest && !hasActiveOnPage && runsPage.value !== 1) {
+      // 当前页没有活动轮次：回到第一页再找一次，避免新轮次开始后页面不跟随。
+      runsPage.value = 1
+      runsLoading.value = false
+      return await loadRuns(true)
+    }
     const onPage = data.items.some((item) => item.id === selectedRunId.value)
     if (preferLatest || !onPage) {
       const preferred =
@@ -824,6 +834,48 @@ async function retryCases(caseIds: number[]): Promise<void> {
   }
 }
 
+async function retryFailedTask(): Promise<void> {
+  if (!task.value) return
+  const ok = await confirm({
+    title: '失败重跑',
+    message: '确定重跑当前批次中失败/异常/已终止的用例吗？',
+    detail: '已通过的结果会保留；重跑完成后按最新结果重新计算指标。',
+    confirmText: '开始重跑',
+  })
+  if (!ok) return
+  try {
+    const result = await api.tasks.retryFailed(task.value.id)
+    toast.success(result.message)
+    await loadTaskDetail(task.value.id)
+    if (isPeriodicPlan.value) void loadRuns()
+  } catch (exc) {
+    reportError(exc)
+  }
+}
+
+async function continueRoundsTask(): Promise<void> {
+  if (!task.value) return
+  const ok = await confirm({
+    title: '继续剩余轮次',
+    message: '确定跳过当前失败轮，继续执行剩余轮次吗？',
+    detail: '失败轮的结果会保留，不会重跑；后续轮次从下一轮开始。',
+    confirmText: '继续',
+    tone: 'warning',
+  })
+  if (!ok) return
+  try {
+    const next = await api.tasks.continueRounds(task.value.id)
+    toast.success(`已继续执行：${next.code}`)
+    if (plan.value) {
+      await loadRuns(true)
+    } else {
+      await loadTaskDetail(next.id)
+    }
+  } catch (exc) {
+    reportError(exc)
+  }
+}
+
 async function resumeTask(): Promise<void> {
   if (!task.value) return
   const unfinished = task.value.unfinished_cases ?? 0
@@ -932,7 +984,7 @@ async function stopPlan(): Promise<void> {
   const ok = await confirm({
     title: '停止计划',
     message: `确定停止计划「${target.name}」吗？`,
-    detail: '停止后不再自动触发；连续多轮计划会同时终止尚未完成的轮次，已生成的执行记录保留。',
+    detail: '停止后将不再触发后续批次，并终止当前正在执行/排队的批次；已生成的执行记录保留。',
     confirmText: '停止',
     tone: 'warning',
   })
@@ -1086,7 +1138,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
-              v-if="auth.can('task:create') && isSchedulePlan && planActive"
+              v-if="auth.can('task:create') && isSchedulePlan && (plan.available_actions ? plan.available_actions.includes('run_now') : planActive)"
               class="btn-primary btn-xs"
               @click="runPlanNow"
             >
@@ -1100,7 +1152,7 @@ onBeforeUnmount(() => {
               启动
             </button>
             <button
-              v-if="auth.can('task:create') && isSchedulePlan && !planActive && plan.status === 'ABORTED'"
+              v-if="auth.can('task:create') && isSchedulePlan && !planActive && plan.available_actions?.includes('enable_plan')"
               class="btn-ghost btn-xs"
               @click="togglePlan(true)"
             >
@@ -1313,6 +1365,8 @@ onBeforeUnmount(() => {
           @start="startTask"
           @abort="abortTask"
           @resume="resumeTask"
+          @retry-failed="retryFailedTask"
+          @continue-rounds="continueRoundsTask"
           @run-now="runPlanNow"
           @stop-plan="stopPlan"
           @toggle-plan="togglePlan"
@@ -1350,6 +1404,8 @@ onBeforeUnmount(() => {
         @start="startTask"
         @abort="abortTask"
         @resume="resumeTask"
+        @retry-failed="retryFailedTask"
+        @continue-rounds="continueRoundsTask"
         @run-now="runPlanNow"
         @stop-plan="stopPlan"
         @toggle-plan="togglePlan"

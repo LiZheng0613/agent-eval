@@ -11,6 +11,7 @@ from billing_qa.models.maintenance import MaintenanceRun
 from billing_qa.models.model_config import ModelConfig
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from billing_qa.models.task import BatchTask
+from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.user import (
     SysAuditLog,
@@ -23,6 +24,7 @@ from billing_qa.models.user import (
 
 __all__ = [
     "BatchTask",
+    "CaseRetryRequest",
     "Caliber",
     "Capability",
     "CaseCandidate",

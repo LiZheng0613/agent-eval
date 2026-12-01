@@ -157,3 +157,26 @@ async def test_refresh_runtime_config_applies_changes(monkeypatch) -> None:
     assert runtime.enable_self_check is True
     assert semaphore.limit == 7
     assert limiter.interval == pytest.approx(0.05)
+
+async def test_control_store_transition_guard() -> None:
+    """ABORTING 一旦写入，不能被陈旧 RUNNING 覆盖。"""
+    from billing_qa.core.control_store import control_store
+
+    task_id = 987654321
+    await control_store.clear(task_id)
+    try:
+        assert await control_store.transition(
+            task_id, "RUNNING", expected={None}
+        ) is True
+        assert await control_store.transition(
+            task_id, "ABORTING", expected={"RUNNING"}
+        ) is True
+        assert await control_store.transition(
+            task_id, "RUNNING", expected={"RUNNING"}
+        ) is False
+        assert await control_store.get_state(task_id) == "ABORTING"
+        assert await control_store.transition(
+            task_id, "ABORTED", expected={"ABORTING"}
+        ) is True
+    finally:
+        await control_store.clear(task_id)

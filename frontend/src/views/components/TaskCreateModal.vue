@@ -130,11 +130,20 @@ function resetForm(): void {
     form.case_scope = 'SELECTED'
     form.case_ids = Array.isArray(source.case_ids) ? [...source.case_ids] : []
     form.auto_start = true
+    const sourceType =
+      source.task_role === 'RUN' && source.schedule_type !== 'IMMEDIATE'
+        ? 'IMMEDIATE'
+        : (source.schedule_type ?? 'IMMEDIATE')
+    const copiedMoment = source.scheduled_at ? new Date(source.scheduled_at) : null
+    const copiedAt =
+      copiedMoment &&
+      !Number.isNaN(copiedMoment.getTime()) &&
+      copiedMoment.getTime() > Date.now()
+        ? toDatetimeLocal(copiedMoment)
+        : defaultSchedule().scheduledAt
     form.schedule = normalizeSchedule({
-      type: source.schedule_type ?? 'IMMEDIATE',
-      scheduledAt: source.scheduled_at
-        ? toDatetimeLocal(new Date(source.scheduled_at))
-        : defaultSchedule().scheduledAt,
+      type: sourceType,
+      scheduledAt: copiedAt,
       time: source.schedule_time || '09:00',
       weekdays: (source.schedule_weekdays ?? []).slice(),
       repeatRounds: source.repeat_rounds ?? 1,

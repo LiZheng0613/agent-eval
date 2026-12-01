@@ -186,10 +186,16 @@ async def _unfinished_case_ids(db: AsyncSession, task: BatchTask) -> list[int]:
     return unfinished
 
 
-async def _unfinished_counts(
+class CaseStatusCounts(NamedTuple):
+    unfinished: int
+    retry_failed: int
+    retry_case: int
+
+
+async def _case_status_counts(
     db: AsyncSession, tasks: list[BatchTask]
-) -> dict[int, int]:
-    """批量计算任务列表页的未完成用例数，避免逐条查询。"""
+) -> dict[int, CaseStatusCounts]:
+    """批量计算未完成/可重跑用例数，避免逐条查询。"""
     if not tasks:
         return {}
     task_by_id = {task.id: task for task in tasks}
@@ -212,14 +218,30 @@ async def _unfinished_counts(
     statuses: dict[int, dict[int, str]] = {task_id: {} for task_id in task_ids}
     for task_id, case_id, status in rows:
         statuses[int(task_id)][int(case_id)] = status
-    counts: dict[int, int] = {}
+
+    counts: dict[int, CaseStatusCounts] = {}
     for task_id, task in task_by_id.items():
         latest = statuses.get(task_id, {})
-        counts[task_id] = sum(
-            1
-            for case_id in (task.case_ids or [])
-            if int(case_id) not in latest
-            or latest[int(case_id)] in UNFINISHED_STATUSES
+        unfinished = 0
+        retry_failed = 0
+        retry_case = 0
+        for raw_case_id in task.case_ids or []:
+            case_id = int(raw_case_id)
+            status = latest.get(case_id)
+            if status is None or status in UNFINISHED_STATUSES:
+                unfinished += 1
+            if (
+                status is None
+                or status in {"RUNNING", "PENDING"}
+                or status in RETRYABLE_STATUSES
+            ):
+                retry_failed += 1
+            if status is not None and status in RETRYABLE_STATUSES:
+                retry_case += 1
+        counts[task_id] = CaseStatusCounts(
+            unfinished=unfinished,
+            retry_failed=retry_failed,
+            retry_case=retry_case,
         )
     return counts
 
@@ -289,6 +311,31 @@ async def _chain_states(
     }
 
 
+async def _active_run_statuses(
+    db: AsyncSession, plan_ids: list[int]
+) -> dict[int, str]:
+    """计划行当前是否有运行中的派生批次（取最近一条 PENDING/RUNNING）。"""
+    if not plan_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(BatchTask.schedule_source_id, BatchTask.status)
+            .where(
+                BatchTask.schedule_source_id.in_(plan_ids),
+                BatchTask.status.in_(
+                    [TaskStatus.PENDING.value, TaskStatus.RUNNING.value]
+                ),
+            )
+            .order_by(BatchTask.id)
+        )
+    ).all()
+    return {
+        int(source_id): str(status)
+        for source_id, status in rows
+        if source_id is not None
+    }
+
+
 # 可重试用例按此顺序分组展示，与前端状态标签顺序保持一致
 RETRY_STATUS_ORDER = (
     "FAIL",
@@ -321,16 +368,38 @@ def _case_retry_skip_reason(
 
 
 async def _task_out(db: AsyncSession, task: BatchTask, *, run_count: int = 0) -> TaskOut:
-    unfinished = await _unfinished_counts(db, [task])
+    counts = (await _case_status_counts(db, [task])).get(
+        task.id, CaseStatusCounts(0, 0, 0)
+    )
     chain = (await _chain_states(db, [task])).get(task.id)
+    active_run_status: str | None = None
+    is_plan = getattr(task, "task_role", None) == "PLAN" or (
+        getattr(task, "task_role", None) is None
+        and task.schedule_type != TaskScheduleType.IMMEDIATE.value
+    )
+    if is_plan and chain is None:
+        active_run_status = await db.scalar(
+            select(BatchTask.status)
+            .where(
+                BatchTask.schedule_source_id == task.id,
+                BatchTask.status.in_(
+                    [TaskStatus.PENDING.value, TaskStatus.RUNNING.value]
+                ),
+            )
+            .order_by(BatchTask.id.desc())
+            .limit(1)
+        )
     return task_to_out(
         task,
         env_name=await _env_name(db, task.environment_id),
         run_count=run_count,
-        unfinished_cases=unfinished.get(task.id, 0),
-        retrying_cases=scheduler.retrying_case_ids(task.id),
+        unfinished_cases=counts.unfinished,
+        retry_failed_targets=counts.retry_failed,
+        retry_case_targets=counts.retry_case,
+        retrying_cases=await scheduler.retrying_case_ids_db(task.id),
         chain_status=chain.status if chain else None,
         active_run_id=chain.active_run_id if chain else None,
+        active_run_status=active_run_status,
         chain_finished_rounds=chain.finished_rounds if chain else 0,
     )
 
@@ -378,6 +447,9 @@ async def list_tasks(
                 .limit(page_size)
             )
         ).scalars().all()
+        active_run_statuses = await _active_run_statuses(
+            db, [int(item.id) for item in rows]
+        )
     else:
         # 状态筛选要按 chain_status 生效：根行 status 可能是 COMPLETED，
         # 但仍有后续轮次在跑。先取轻量字段做聚合过滤，再回表当前页。
@@ -413,6 +485,7 @@ async def list_tasks(
             for row in meta_rows
         ]
         chain_states_all = await _chain_states(db, metas)
+        active_run_statuses = await _active_run_statuses(db, [meta.id for meta in metas])
         target = status.value
         filtered = [
             meta
@@ -420,7 +493,7 @@ async def list_tasks(
             if (
                 chain_states_all[meta.id].status
                 if meta.id in chain_states_all
-                else meta.status
+                else active_run_statuses.get(meta.id, meta.status)
             )
             == target
         ]
@@ -467,7 +540,7 @@ async def list_tasks(
             for source_id, count in count_rows
             if source_id is not None
         }
-    unfinished_counts = await _unfinished_counts(db, list(rows))
+    status_counts = await _case_status_counts(db, list(rows))
     chain_states = await _chain_states(db, list(rows))
     return Page[TaskOut](
         items=[
@@ -475,7 +548,15 @@ async def list_tasks(
                 item,
                 env_name=env_names.get(item.environment_id or 0),
                 run_count=run_counts.get(item.id, 0),
-                unfinished_cases=unfinished_counts.get(item.id, 0),
+                unfinished_cases=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).unfinished,
+                retry_failed_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_failed,
+                retry_case_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_case,
                 chain_status=(
                     chain_states[item.id].status if item.id in chain_states else None
                 ),
@@ -489,6 +570,7 @@ async def list_tasks(
                     if item.id in chain_states
                     else 0
                 ),
+                active_run_status=active_run_statuses.get(item.id),
             )
             for item in rows
         ],
@@ -580,7 +662,14 @@ async def create_task(
             if payload.schedule_type == TaskScheduleType.IMMEDIATE
             else TaskStatus.SCHEDULED
         ),
+        task_role="RUN" if payload.schedule_type == TaskScheduleType.IMMEDIATE else "PLAN",
         control_state="RUNNING",
+        start_requested_at=(
+            now()
+            if payload.auto_start
+            and payload.schedule_type == TaskScheduleType.IMMEDIATE
+            else None
+        ),
         environment_id=environment_id,
         case_ids=case_ids,
         total_cases=len(case_ids),
@@ -625,18 +714,28 @@ async def get_task(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
     return await _task_out(db, task)
 
 
-PERIODIC_PLAN_TYPES = {TaskScheduleType.DAILY.value, TaskScheduleType.WEEKLY.value}
-
-
 def _is_plan(task: BatchTask) -> bool:
+    """计划配置行：只保存调度配置，永不执行。
+
+    历史数据在迁移中已回填 task_role；若遇到未回填的行，按旧语义兜底。
+    """
+    role = getattr(task, "task_role", None)
+    if role:
+        return role == "PLAN"
     return task.schedule_type != TaskScheduleType.IMMEDIATE.value
 
 
+def _is_run(task: BatchTask) -> bool:
+    return not _is_plan(task)
+
+
 def _is_plan_root(task: BatchTask) -> bool:
-    """计划根任务：定时/周期计划，或立即执行的连续多轮任务。"""
+    """可停止的计划根：PLAN 行，或立即执行的连续多轮链根。"""
     if task.schedule_source_id is not None:
         return False
-    return _is_plan(task) or max(1, int(task.repeat_rounds or 1)) > 1
+    if _is_plan(task):
+        return True
+    return max(1, int(task.repeat_rounds or 1)) > 1
 
 
 async def _plan_inflight_tasks(db: AsyncSession, plan_id: int) -> list[BatchTask]:
@@ -651,61 +750,54 @@ async def _plan_inflight_tasks(db: AsyncSession, plan_id: int) -> list[BatchTask
 
 
 async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
-    """立即执行一次计划：一次性计划用自身，周期计划克隆新任务。"""
+    """立即执行一次计划：任何计划都克隆独立执行行，计划行永不执行。"""
+    # 与后台派发、停止计划共用行锁，避免并发手动触发/派发重复克隆。
+    task = await db.scalar(
+        select(BatchTask)
+        .where(BatchTask.id == task.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        raise NotFoundError("批量任务不存在")
+    if not _is_plan(task):
+        raise ConflictError("当前任务不是计划任务")
     # 计划被停止后必须先重新启用，任何类型都不能绕过。
     if not task.schedule_active or task.status == TaskStatus.ABORTED:
         raise ConflictError("计划已停止，请先启用计划再立即执行")
+    # 一次性/指定时间计划只允许在待触发状态手动执行一次；周期计划可重复。
+    if (
+        task.schedule_type != TaskScheduleType.DAILY.value
+        and task.schedule_type != TaskScheduleType.WEEKLY.value
+        and task.status != TaskStatus.SCHEDULED
+    ):
+        raise ConflictError("该一次性计划已执行过，请重新创建或调整计划时间")
 
     # 同一计划同时只允许一个执行链：周期计划 / 连续多轮都不能手动叠加批次。
     inflight = await _plan_inflight_tasks(db, task.id)
     if inflight:
         raise ConflictError("该计划仍有排队/执行中的批次，请等待本次执行完成")
 
-    if task.schedule_type == TaskScheduleType.SCHEDULED.value:
-        # 已跑完的一次性计划不允许重复执行（多轮计划的计划行本身没有 started_at，
-        # 需要以 last_run_at 判断是否已经触发过）。
-        if task.last_run_at is not None or (
-            task.started_at is not None
-            and task.status not in {
-                TaskStatus.PENDING,
-                TaskStatus.RUNNING,
-            }
-        ):
-            raise ConflictError("该一次性计划已执行过，请重新创建或调整计划时间")
-        total = max(1, int(task.repeat_rounds or 1))
-        # 连续多轮：计划行保留为「轮次链是否继续」的开关，链跑满或手动停止后关闭；
-        # 一次性单轮计划触发后即不再需要计划标记。
-        task.schedule_active = total > 1
-        task.next_run_at = None
-        task.last_run_at = now()
-        if total > 1:
-            # 连续多轮：计划行只保留配置，第一轮也克隆成独立执行
-            run = clone_for_run(task)
-            db.add(run)
-            await db.flush()
-            task.status = TaskStatus.COMPLETED
-            task.control_state = "FINISHED"
-            task.finished_at = now()
-            await db.commit()
-            await scheduler.publish_status(task.id)
-            await db.refresh(run)
-            await scheduler.start(run.id)
-            return run
-        task.status = TaskStatus.PENDING
-        task.control_state = "RUNNING"
-        await db.commit()
-        await scheduler.start(task.id)
-        return task
-
-    run = clone_for_run(task)
+    total = max(1, int(task.repeat_rounds or 1))
+    current = now()
+    run = clone_for_run(task, current=current)
     db.add(run)
     await db.flush()
-    task.last_run_at = now()
+    task.last_run_at = current
+    if task.schedule_type == TaskScheduleType.SCHEDULED.value:
+        # 指定时间计划触发后收口为配置行；多轮链由派生批次继续表达。
+        task.next_run_at = None
+        task.schedule_active = total > 1
+        task.status = TaskStatus.COMPLETED
+        task.control_state = "FINISHED"
+        task.finished_at = current
+    # DAILY/WEEKLY：计划行继续保持在 SCHEDULED，next_run_at 不因手动执行而推进。
     await db.commit()
     await scheduler.publish_status(task.id)
     await db.refresh(run)
     await scheduler.start(run.id)
     return run
+
 
 
 @router.post(
@@ -719,6 +811,10 @@ async def start_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messag
     if _is_plan(task):
         run = await _trigger_plan(db, task)
         return MessageResponse(message=f"已按计划立即执行一次：{run.code}")
+    if task.status != TaskStatus.PENDING:
+        raise ConflictError("只有等待中的任务可以启动；已完成/已终止任务请使用重跑或续做")
+    task.start_requested_at = now()
+    await db.commit()
     started = await scheduler.start(task_id)
     if not started:
         raise ConflictError("任务已在运行中")
@@ -736,6 +832,10 @@ async def run_task_now(task_id: int, db: AsyncSession = Depends(get_db)) -> Task
     if _is_plan(task):
         run = await _trigger_plan(db, task)
     else:
+        if task.status != TaskStatus.PENDING:
+            raise ConflictError("只有等待中的任务可以立即执行；已完成/已终止任务请使用重跑或续做")
+        task.start_requested_at = now()
+        await db.commit()
         if not await scheduler.start(task.id):
             raise ConflictError("任务已在运行中")
         run = task
@@ -757,8 +857,26 @@ async def update_schedule(
     task = await _get_task(db, task_id)
     if not _is_plan(task):
         raise ConflictError("当前任务为立即执行，请新建任务时选择定时执行方式")
+    # 与派发共用行锁，避免“调整计划”和“到点派发”交叉。
+    task = await db.scalar(
+        select(BatchTask)
+        .where(BatchTask.id == task.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        raise NotFoundError("批量任务不存在")
     if scheduler.is_running(task.id):
         raise ConflictError("任务正在运行，无法调整计划")
+    inflight = await _plan_inflight_tasks(db, task.id)
+    if inflight:
+        raise ConflictError("该计划仍有排队/执行中的批次，请先停止计划再调整")
+    if (
+        payload.active is True
+        and task.status == TaskStatus.COMPLETED
+        and task.last_run_at is not None
+    ):
+        raise ConflictError("该计划已触发过，请复制任务新建，不支持原地重新排期")
 
     schedule_type = (
         payload.schedule_type.value if payload.schedule_type else task.schedule_type
@@ -895,17 +1013,12 @@ async def update_runtime_config(
 )
 async def abort_task(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
     task = await _get_task(db, task_id)
-    # 定时计划：还没开跑时直接停掉后续触发，不进入调度器
-    if _is_plan(task) and task.status == TaskStatus.SCHEDULED:
-        task.schedule_active = False
-        task.next_run_at = None
-        task.status = TaskStatus.ABORTED
-        task.control_state = "ABORTED"
-        task.finished_at = now()
-        await db.commit()
-        await scheduler.publish_status(task.id)
-        return MessageResponse(message="定时计划已停止，不再触发后续执行")
-    if task.status in {TaskStatus.COMPLETED, TaskStatus.ABORTED, TaskStatus.FAILED}:
+    if _is_plan_root(task):
+        # 计划行或连续多轮链根：终止等同于“停止计划”，同时取消后续轮次，
+        # 避免出现“当前轮终止但链仍继续”的半停止状态。
+        await stop_plan(task_id, db)
+        return MessageResponse(message="计划/链已停止，当前批次已终止")
+    if task.status not in {TaskStatus.PENDING, TaskStatus.RUNNING}:
         raise ConflictError("任务已结束，无需终止")
     await scheduler.abort(task_id)
     return MessageResponse(message="终止指令已下发")
@@ -918,49 +1031,51 @@ async def abort_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messag
     dependencies=[Depends(require_permission("task:stop"))],
 )
 async def stop_plan(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
-    """停止计划的后续触发；连续多轮计划同时终止当前/待执行的轮次。
+    """停止计划：终止当前批次，并取消后续触发/剩余轮次。
 
-    与「终止」的区别：终止针对一次正在跑的批次；停止计划针对计划本身，
-    周期计划停止后续每天的触发，指定时间/连续多轮计划则收口整条轮次链。
+    计划行或链根会被标记为停止；所有在途（PENDING/RUNNING）派生批次
+    都会下发终止指令，避免出现“计划已停止但批次仍在跑”的矛盾。
     """
     task = await _get_task(db, task_id)
+    # 与派发共用行锁：先锁计划行，再读在途批次，避免停止与派发交叉。
+    task = await db.scalar(
+        select(BatchTask)
+        .where(BatchTask.id == task.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        raise NotFoundError("批量任务不存在")
     if not _is_plan_root(task):
         raise ConflictError("当前任务不是计划任务，请在任务运行中使用终止")
 
-    if task.schedule_type in PERIODIC_PLAN_TYPES:
-        if not task.schedule_active:
-            raise ConflictError("计划已停止")
-        task.schedule_active = False
-        task.next_run_at = None
-        if task.status == TaskStatus.SCHEDULED:
-            task.status = TaskStatus.ABORTED
-            task.control_state = "ABORTED"
-            task.finished_at = now()
-        await db.commit()
-        await db.refresh(task)
-        return await _task_out(db, task)
-
     if not task.schedule_active and task.status == TaskStatus.ABORTED:
         raise ConflictError("计划已停止")
-    if task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED} and not task.schedule_active:
+    if (
+        task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}
+        and not task.schedule_active
+    ):
         raise ConflictError("计划已结束，无需停止")
 
     inflight = await _plan_inflight_tasks(db, task.id)
     task.schedule_active = False
     task.next_run_at = None
     if task.status == TaskStatus.SCHEDULED:
-        # 指定时间计划尚未触发：直接作废，不再进入调度器。
         task.status = TaskStatus.ABORTED
         task.control_state = "ABORTED"
         task.finished_at = now()
-    elif task.status == TaskStatus.COMPLETED:
-        # 计划行本身已完成、轮次链仍在执行：保留历史状态，只标记链已停止。
+    elif task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}:
+        # 计划行本身已完成/异常、链仍在跑：保留历史状态，标记链已停止。
         task.control_state = "ABORTED"
     await db.commit()
     await scheduler.publish_status(task.id)
 
+    # D1：停止计划级联终止当前/待执行的批次（含 RUN 链根自身）。
     for run in inflight:
-        await scheduler.abort(run.id)
+        try:
+            await scheduler.abort(run.id)
+        except Exception:
+            logger.exception("停止计划时终止派生批次失败 task=%s plan=%s", run.id, task.id)
 
     await db.refresh(task)
     return await _task_out(db, task)
@@ -974,6 +1089,14 @@ async def stop_plan(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut
 )
 async def retry_failed(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
     task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("计划配置行不支持失败重跑，请在其历次执行中选择批次")
+    if task.status not in {
+        TaskStatus.COMPLETED,
+        TaskStatus.ABORTED,
+        TaskStatus.FAILED,
+    }:
+        raise ConflictError("仅已结束/已终止/异常结束的任务支持失败重跑")
     if scheduler.is_running(task_id):
         raise ConflictError("任务正在运行，无法发起重跑")
     latest = await _latest_by_case(db, task_id)
@@ -1001,6 +1124,31 @@ async def retry_failed(task_id: int, db: AsyncSession = Depends(get_db)) -> Mess
 
 
 @router.post(
+    "/{task_id}/continue-rounds",
+    response_model=TaskOut,
+    summary="跳过失败轮，继续剩余轮次",
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def continue_rounds(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
+    """用户显式跳过一次 FAILED 轮，派生并启动后续轮次。
+
+    失败轮的结果保留，不重跑；这是 D3 的“默认失败即停 + 显式继续”动作。
+    """
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("请选择失败的具体执行轮次再继续剩余轮次")
+    if task.status != TaskStatus.FAILED:
+        raise ConflictError("只有 FAILED 轮次支持跳过并继续剩余轮次")
+    if max(1, int(task.round_index or 1)) >= max(1, int(task.repeat_rounds or 1)):
+        raise ConflictError("已经是最后一轮，没有剩余轮次")
+    run_id = await scheduler.continue_failed_round(task_id)
+    if run_id is None:
+        raise ConflictError("无法继续剩余轮次，请检查计划是否已停止")
+    run = await _get_task(db, run_id)
+    return await _task_out(db, run)
+
+
+@router.post(
     "/{task_id}/resume",
     response_model=MessageResponse,
     summary="续做未完成用例",
@@ -1013,8 +1161,8 @@ async def resume_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messa
     已有最终判定的用例（含失败）保持原结果，不会被重新执行。
     """
     task = await _get_task(db, task_id)
-    if _is_plan(task):
-        raise ConflictError("定时/周期计划不支持整体续做，请在其历次执行中选择批次续做")
+    if not _is_run(task):
+        raise ConflictError("计划配置行不支持整体续做，请在其历次执行中选择批次续做")
     if scheduler.is_running(task_id):
         raise ConflictError("任务正在运行，无法发起续做")
     if task.status not in {TaskStatus.ABORTED, TaskStatus.FAILED}:
@@ -1046,7 +1194,7 @@ async def retry_candidates(
     """汇总当前批次中可单用例重试的条目，供前端「按状态勾选」。"""
     task = await _get_task(db, task_id)
     latest = await _latest_by_case(db, task_id)
-    retrying = set(scheduler.retrying_case_ids(task_id))
+    retrying = set(await scheduler.retrying_case_ids_db(task_id))
     buckets: dict[str, list[int]] = {}
     for raw in task.case_ids or []:
         case_id = int(raw)
@@ -1093,7 +1241,7 @@ async def retry_cases(
         raise ConflictError("任务正在运行，无法发起单用例重试")
     task_case_ids = {int(item) for item in (task.case_ids or [])}
     latest = await _latest_by_case(db, task_id)
-    retrying = set(scheduler.retrying_case_ids(task_id))
+    retrying = set(await scheduler.retrying_case_ids_db(task_id))
     accepted: list[int] = []
     skipped: list[CaseRetrySkipped] = []
     for case_id in dict.fromkeys(int(item) for item in payload.case_ids):
@@ -1118,7 +1266,7 @@ async def retry_cases(
     return CaseRetryResult(
         accepted=accepted,
         skipped=skipped,
-        retrying_cases=scheduler.retrying_case_ids(task_id),
+        retrying_cases=await scheduler.retrying_case_ids_db(task_id),
         message=f"已提交 {len(accepted)} 条用例重试{suffix}",
     )
 
@@ -1143,7 +1291,7 @@ async def retry_case(
         raise ConflictError("任务正在运行，无法发起单用例重试")
     if int(case_id) not in {int(item) for item in (task.case_ids or [])}:
         raise NotFoundError("该用例不在当前批次中")
-    if int(case_id) in scheduler.retrying_case_ids(task_id):
+    if int(case_id) in set(await scheduler.retrying_case_ids_db(task_id)):
         raise ConflictError("该用例已提交重试，请等待执行完成")
     # 只需要最新一次的状态判定；整行加载会附带 selectin 拉取
     # turns/judges 大 JSON，且该查询可走 ix_execution_task_case 索引。
@@ -1256,13 +1404,21 @@ async def list_task_runs(
             summary.pass_count / summary.finished_cases * 100, 2
         )
 
-    unfinished_counts = await _unfinished_counts(db, list(rows))
+    status_counts = await _case_status_counts(db, list(rows))
     return TaskRunsPage(
         items=[
             task_to_out(
                 item,
                 env_name=env_names.get(item.environment_id or 0),
-                unfinished_cases=unfinished_counts.get(item.id, 0),
+                unfinished_cases=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).unfinished,
+                retry_failed_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_failed,
+                retry_case_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_case,
             )
             for item in rows
         ],

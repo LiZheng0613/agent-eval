@@ -65,7 +65,36 @@ class TaskScheduleType(StrEnum):
     WEEKLY = "WEEKLY"
 
 
+class TaskRole(StrEnum):
+    """批次行的身份：计划配置行或可执行批次行。
+
+    PLAN 只保存调度配置，永不执行；所有触发都克隆出 RUN。
+    RUN 是可执行批次，包含立即执行任务、计划派生批次与轮次链中的每一轮。
+    """
+
+    PLAN = "PLAN"
+    RUN = "RUN"
+
+
+class TaskAction(StrEnum):
+    """任务详情/列表向用户暴露的动作。"""
+
+    START = "start"
+    ABORT = "abort"
+    RUN_NOW = "run_now"
+    STOP_PLAN = "stop_plan"
+    ENABLE_PLAN = "enable_plan"
+    EDIT_PLAN = "edit_plan"
+    RESUME = "resume"
+    RETRY_FAILED = "retry_failed"
+    RETRY_CASES = "retry_cases"
+    CONTINUE_ROUNDS = "continue_rounds"
+    EDIT_RUNTIME = "edit_runtime"
+
+
 class ExecutionStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
     PASS = "PASS"
     FAIL = "FAIL"
     ERROR = "ERROR"
