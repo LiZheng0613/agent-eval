@@ -111,7 +111,7 @@ function onPageSizeChange(event: Event): void {
           <!-- 复用项目统一下拉样式（select.input）：同一套箭头、展开面板与选中态，仅收窄尺寸适配分页条 -->
           <select
             :value="pageSize"
-            class="input !h-7 !w-[74px] !py-0 !pl-2.5 !pr-7 text-[11px]"
+            class="input !h-7 !w-[74px] !py-0 !pl-2.5 !pr-7 !leading-[26px] text-[11px]"
             :disabled="loading"
             aria-label="每页条数"
             @change="onPageSizeChange"
