@@ -16,7 +16,7 @@
 | MCP 原语 | 控制权模型 | 本项目规模 | 设计要点 |
 | --- | --- | --- | --- |
 | **Tools** | **Model-controlled**（模型自主决策调用） | **33 个**（覆盖全部 17 个模块） | 使用 Pydantic `BaseModel` 返回类型自动生成 **`outputSchema`** 并返回 **`structuredContent`**；配置中文 `title` 与 `ToolAnnotations`；大列表/大报文附带 **`ResourceLink`** 引用 |
-| **Resources & Resource Templates** | **Application-controlled**（客户端/用户挂载只读上下文） | **8 个** `billing-qa://` URI 与模板 | 覆盖大盘、环境、模型、Prompt、口径、能力、任务与 Trace，供 OpenCode 或 `ResourceLink` 直接读取 |
+| **Resources & Resource Templates** | **Application-controlled**（客户端/用户挂载只读上下文） | **9 个** `billing-qa://` URI 与模板（8 个基线 + 1 个用例详情扩展） | 覆盖大盘、环境、模型、Prompt、口径、能力、用例、任务与 Trace，供 OpenCode 或 `ResourceLink` 直接读取 |
 | **Prompts** | **User-controlled**（用户显式触发 SOP / 斜杠命令） | **5 个**标准 QA 工作流模板 | 固化失败根因分析、发布门禁报告、用例起草与验证、Prompt 迭代调优、数据治理巡检 |
 
 ### 1.2 采用的最新 MCP 协议特性
@@ -110,7 +110,7 @@ backend/
 │       │   ├── infra.py                   # 域 5：被测环境、模型注册与 Prompt 资产（4 个）
 │       │   ├── ops.py                     # 域 6：口径、候选池、取数能力与判分自检（4 个）
 │       │   └── admin.py                   # 域 7：数据治理与用户/角色/审计管理（2 个）
-│       ├── resources.py                   # 8 个只读 billing-qa:// Resource 与模板
+│       ├── resources.py                   # 9 个只读 billing-qa:// Resource 与模板
 │       └── prompts.py                     # 5 个标准 QA SOP Prompt
 └── tests/
     ├── test_mcp_client.py                 # 自动登录、401 续期、文件/JSON 请求与错误归一单测
@@ -275,7 +275,10 @@ class McpToolResult(BaseModel):
 
 ---
 
-### 5.2 Resources & Resource Templates 规格（8 个只读 URI）
+### 5.2 Resources & Resource Templates 规格（9 个只读 URI）
+
+> 说明：设计基线为 8 个；实现时为消除工具返回的 `billing-qa://cases/{case_id}`
+> ResourceLink 死链，额外注册了 1 个用例详情模板（共 9 个）。
 
 均提供 `name`、`title`、`description` 与 `mimeType="application/json"`：
 
@@ -288,6 +291,7 @@ class McpToolResult(BaseModel):
 | `billing-qa://calibers` | Static Resource | `GET /calibers?page=1&page_size=50` | 业务口径字典摘要 |
 | `billing-qa://capabilities` | Static Resource | `GET /capabilities?is_active=true&page=1&page_size=50` | 取数能力编码清单 |
 | `billing-qa://tasks/{task_id}` | Resource Template | 复用 `get_task_progress(task_id)` | 按 ID 引用任务进度与指标 |
+| `billing-qa://cases/{case_id}` | Resource Template | 复用 `get_case_detail(case_id)` | 按 ID 引用用例完整配置与事实 |
 | `billing-qa://executions/{execution_id}/trace` | Resource Template | 复用 `get_execution_trace(execution_id)` | 按 ID 引用全链路 Trace |
 
 ### 5.3 Prompts 规格（5 个标准 SOP 工作流）
@@ -385,7 +389,7 @@ ssh -N -L 8000:127.0.0.1:8000 <user>@<服务器IP>
 - [ ] `POST /mcp`（无尾斜杠）发送 `initialize` 直接返回 `200`（无 `307` 重定向、无 `Task group is not initialized`）。
 - [ ] `tools/list` 精确返回第 5.1 节全部 **33 个工具**，覆盖平台全部 17 个业务模块，每个工具均具备 `title`、`inputSchema`、`outputSchema`（JSON Schema Draft 2020-12）与 `annotations`。
 - [ ] `tools/call` 返回结果包含符合 `outputSchema` 的 **`structuredContent`** 与兼容文本 `content`。
-- [ ] `resources/list` / `resources/templates/list` 返回 **8 个资源**，`prompts/list` 返回 **5 个模板**，模板 URI 可正确读取。
+- [ ] `resources/list` / `resources/templates/list` 返回 **9 个资源**（8 个基线 + 用例详情扩展），`prompts/list` 返回 **5 个模板**，模板 URI 可正确读取。
 - [ ] 服务端重启后客户端无需重连初始化即可继续调用（`stateless_http=True` 生效）。
 - [ ] `InternalBackendClient` 支持 JSON / multipart 导入 / JSONL 导出与 401 自动续期。
 - [ ] `export_results(format="xlsx")` 可生成有效下载链接，`get_execution_raw_excerpt` 对超长报文正确 UTF-8 截断并标记 `truncated=true`。

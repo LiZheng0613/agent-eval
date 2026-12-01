@@ -18,6 +18,7 @@ from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import AppError
 from billing_qa.core.logging import get_logger, setup_logging
 from billing_qa.db.session import dispose_engine
+from billing_qa.mcp import mcp_lifespan, mount_mcp
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.engine.scheduler import scheduler
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
@@ -50,7 +51,8 @@ async def lifespan(app: FastAPI):
     await cleanup_dispatcher.start()
     logger.info("服务已就绪: http://%s:%s%s/docs", settings.host, settings.port, settings.api_prefix)
     try:
-        yield
+        async with mcp_lifespan():
+            yield
     finally:
         await cleanup_dispatcher.stop()
         await schedule_dispatcher.stop()
@@ -152,3 +154,8 @@ async def health() -> dict:
         "redis": "up" if control_store.using_redis else "fallback",
         "logger": logging.getLevelName(logger.level),
     }
+
+
+# MCP Streamable HTTP 端点（/mcp）。必须放在其余路由之后，内部子应用挂在
+# 根路径以避免 Mount 尾斜杠导致的 307 重定向。
+mount_mcp(app)

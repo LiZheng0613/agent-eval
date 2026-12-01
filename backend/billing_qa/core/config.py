@@ -115,6 +115,23 @@ class Settings(BaseSettings):
     # 每次重试前的基准退避秒数（指数递增并带随机抖动，上限 8s）
     llm_json_retry_backoff_seconds: float = 1.0
 
+    # ---------- MCP（个人自用 Streamable HTTP 接入）----------
+    # 是否启用并挂载 /mcp 端点
+    mcp_enabled: bool = True
+    # Streamable HTTP 端点路径（无尾斜杠，避免 POST /mcp 被 307 重定向）
+    mcp_path: str = "/mcp"
+    # 内部调用 /api/v1 的账号；留空回退 admin_username（严禁日志打印密码）
+    mcp_username: str = ""
+    mcp_password: str = ""
+    # 内部调用超时（兼容沙盒试跑、判分自检、数据清理与 AI 草稿）
+    mcp_internal_timeout_seconds: float = 120.0
+    # 原始报文与 JSONL 导出片段单次返回上限（字节）
+    mcp_raw_max_bytes: int = 16384
+    # xlsx 下载链接基址（可选）：留空回退 report_base_url。
+    # 无 Nginx 反代时建议填后端可达地址（如 http://<服务器内网IP>:8000），
+    # 否则纯静态前端地址下的 /api/v1/... 链接可能无法落到后端。
+    mcp_download_base_url: str = ""
+
     # ---------- Mock ----------
     mock_llm_base_url: str = "http://127.0.0.1:8001/v1"
     mock_target_base_url: str = "http://127.0.0.1:8002"

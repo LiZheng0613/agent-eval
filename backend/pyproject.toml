@@ -24,6 +24,8 @@ dependencies = [
     "python-multipart>=0.0.12,<0.1.0",
     "openpyxl>=3.1.5,<4.0.0",
     "python-dateutil>=2.9.0,<3.0.0",
+    # FastMCP 在 mcp 2.x 改名为 MCPServer 且 API 不兼容，先锁定 1.x。
+    "mcp>=1.20.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
