@@ -157,30 +157,23 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
   return `${protocol}//${window.location.host}/api/v1${normalized}?${search.toString()}`
 }
 
-/** 下载导出文件（带鉴权头，无法直接用 a[href]）。 */
+/**
+ * 下载导出文件：先换取 60 秒下载凭证，再交给浏览器原生下载。
+ *
+ * 浏览器下载管理器会边收响应边写磁盘，不需要前端把几个 G 的文件
+ * 读成 Blob；也不弹出额外的保存位置选择框。
+ */
 export async function downloadFile(path: string, filename: string, query?: Record<string, QueryValue>): Promise<void> {
-  const token = getToken()
-  let response: Response
-  try {
-    response = await fetch(buildUrl(path, query), {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    })
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') throw error
-    throw new ApiError(0, 'NETWORK_ERROR', '无法连接后端服务，请确认 API 已启动')
-  }
-  if (!response.ok) {
-    if (response.status === 401) notifyAuthExpired()
-    const payload = await parseBody(response)
-    throw extractError(response.status, payload)
-  }
-  const blob = await response.blob()
-  const url = URL.createObjectURL(blob)
+  const ticket = await request<{ ticket: string; expires_in: number }>(
+    'POST',
+    '/auth/download-ticket',
+  )
+  const url = new URL(buildUrl(path, query), window.location.origin)
+  url.searchParams.set('ticket', ticket.ticket)
   const anchor = document.createElement('a')
-  anchor.href = url
+  anchor.href = url.toString()
   anchor.download = filename
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
-  URL.revokeObjectURL(url)
 }

@@ -460,6 +460,23 @@ async def test_task_lifecycle_with_metrics(client: httpx.AsyncClient) -> None:
     all_sheet = load_workbook(BytesIO(exported_all.content))["用例结果"]
     assert all_sheet.max_row == executions["total"] + 1
 
+    # JSONL 为流式响应：meta 行 + 逐行执行结果。
+    exported_jsonl = await client.get(
+        f"/tasks/{task_id}/export",
+        params={"latest_per_case": "true", "format": "jsonl"},
+    )
+    assert exported_jsonl.status_code == 200, exported_jsonl.text
+    jsonl_records = [
+        json.loads(line)
+        for line in exported_jsonl.content.decode("utf-8").splitlines()
+    ]
+    assert jsonl_records[0]["kind"] == "meta"
+    assert jsonl_records[0]["task_id"] == task_id
+    assert jsonl_records[0]["row_count"] == len(latest["items"])
+    assert [item["kind"] for item in jsonl_records[1:]] == ["row"] * len(
+        latest["items"]
+    )
+
     detail = (await client.get(f"/executions/{executions['items'][0]['id']}")).json()
     assert detail["turns"] and detail["case_snapshot"]
     assert detail["case_version"] == target["current_version"]
@@ -529,6 +546,79 @@ async def test_task_execution_latency_sort(client: httpx.AsyncClient) -> None:
     finally:
         async with SessionLocal() as db:
             await db.execute(delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id))
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+
+async def test_execution_annotation_roundtrip(client: httpx.AsyncClient) -> None:
+    """执行详情人工标记可保存、在任务执行列表可见，并可整体清除。"""
+    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest 人工标记 {uuid.uuid4().hex[:6]}",
+            "case_ids": [target["id"]],
+            "concurrency": 1,
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    execution_id: int
+    async with SessionLocal() as db:
+        record = ExecutionRecord(
+            trace_uid=str(uuid.uuid4()),
+            task_id=task_id,
+            case_id=target["id"],
+            case_version=target["current_version"],
+            case_snapshot={},
+            status="FAIL",
+            pass_flag=False,
+            turns_used=1,
+            started_at=datetime.now(),
+        )
+        db.add(record)
+        await db.commit()
+        execution_id = record.id
+    try:
+        response = await client.patch(
+            f"/executions/{execution_id}/annotation",
+            json={
+                "manual_issue_type": "SYSTEM",
+                "manual_root_cause": "取数工具缺表",
+                "manual_note": "已提单 DEF-001",
+            },
+        )
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        assert detail["manual_issue_type"] == "SYSTEM"
+        assert detail["manual_root_cause"] == "取数工具缺表"
+        assert detail["manual_note"] == "已提单 DEF-001"
+        assert detail["marked_by"] == "admin"
+        assert detail["marked_at"]
+
+        listed = (await client.get(f"/tasks/{task_id}/executions")).json()
+        item = next(row for row in listed["items"] if row["id"] == execution_id)
+        assert item["manual_issue_type"] == "SYSTEM"
+        assert item["manual_root_cause"] == "取数工具缺表"
+
+        cleared = await client.patch(
+            f"/executions/{execution_id}/annotation",
+            json={
+                "manual_issue_type": None,
+                "manual_root_cause": None,
+                "manual_note": None,
+            },
+        )
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["manual_issue_type"] is None
+        assert cleared.json()["marked_by"] is None
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(
+                delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id)
+            )
             await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
             await db.commit()
 
@@ -711,6 +801,29 @@ async def test_execution_environment_summary_aggregates(client: httpx.AsyncClien
     assert (
         await client.get("/executions/environment-summary", params={"days": 91})
     ).status_code == 422
+
+
+async def test_export_download_ticket(client: httpx.AsyncClient) -> None:
+    """浏览器原生下载用短时 ticket 鉴权，且只允许导出路径。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    issued = await client.post("/auth/download-ticket")
+    assert issued.status_code == 200, issued.text
+    ticket = issued.json()["ticket"]
+    assert issued.json()["expires_in"] == 60
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test/api/v1", timeout=30
+    ) as anon:
+        # 导出路径通过 ticket 鉴权；任务不存在返回 404 说明已越过鉴权。
+        exported = await anon.get(
+            "/tasks/999999/export", params={"ticket": ticket}
+        )
+        assert exported.status_code == 404
+        # 非导出路径不接受 ticket。
+        rejected = await anon.get("/auth/me", params={"ticket": ticket})
+        assert rejected.status_code == 401
 
 
 async def test_task_result_export_missing_task(client: httpx.AsyncClient) -> None:
@@ -1317,3 +1430,98 @@ async def test_case_history_export_xlsx_and_jsonl(client: httpx.AsyncClient) -> 
                     delete(TestCase).where(TestCase.id.in_(case_ids))
                 )
                 await db.commit()
+
+async def test_start_rejects_terminal_task(client: httpx.AsyncClient) -> None:
+    """新语义：只有 PENDING 任务允许启动，FAILED 不能被静默洗成 COMPLETED。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest start guard {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "IMMEDIATE",
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None
+            task.status = "FAILED"
+            task.control_state = "FAILED"
+            task.finished_at = datetime.now()
+            await db.commit()
+        response = await client.post(f"/tasks/{task_id}/start")
+        assert response.status_code == 409, response.text
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "FAILED"
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+
+async def test_retry_failed_rejects_plan_row(client: httpx.AsyncClient) -> None:
+    """计划配置行不能被失败重跑接口直接拉起。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+    moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest retry plan guard {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "SCHEDULED",
+            "scheduled_at": moment.isoformat(),
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        response = await client.post(f"/tasks/{task_id}/retry-failed")
+        assert response.status_code == 409, response.text
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "SCHEDULED"
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+async def test_abort_chain_root_delegates_to_stop_plan(client: httpx.AsyncClient) -> None:
+    """连续多轮链根的 /abort 应等同停止计划，取消后续轮次。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest abort chain {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "IMMEDIATE",
+            "repeat_rounds": 3,
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        response = await client.post(f"/tasks/{task_id}/abort")
+        assert response.status_code == 200, response.text
+        detail = (await client.get(f"/tasks/{task_id}")).json()
+        assert detail["status"] == "ABORTED"
+        assert detail["schedule_active"] is False
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()

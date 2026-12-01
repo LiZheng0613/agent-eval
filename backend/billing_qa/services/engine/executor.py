@@ -6,12 +6,15 @@ import asyncio
 import difflib
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import noload
 
 from billing_qa.core.config import settings
+from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
 from billing_qa.db.base import now
@@ -20,6 +23,7 @@ from billing_qa.models.enums import ExecutionSource, ExecutionStatus, Terminatio
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult
 from billing_qa.schemas.case import normalize_request_variables
+from billing_qa.schemas.task import ExecutionProgressEvent, TurnTraceOut
 from billing_qa.services.adapter.renderer import format_history, render_prompt
 from billing_qa.services.adapter.session import (
     init_session_id,
@@ -81,6 +85,38 @@ def _legacy_rules_enabled(snapshot: dict[str, Any]) -> bool:
     return str(snapshot.get("grading_mode") or "LEGACY") != "ANSWER_CONTRACT"
 
 
+# 执行阶段：前端据此展示「等待 Agent / 模拟用户 / 裁判 / 自检」，不触发数据拉取。
+PHASE_AGENT = "AGENT"
+PHASE_SIMULATOR = "SIMULATOR"
+PHASE_JUDGING = "JUDGING"
+PHASE_SELF_CHECK = "SELF_CHECK"
+
+
+async def _publish_execution_event(
+    execution_id: int,
+    *,
+    event_type: str,
+    status: str,
+    **fields: Any,
+) -> None:
+    """向执行详情页推送增量事件。
+
+    事件推送失败只记日志，不能影响用例执行本身；事件总线没有订阅者时
+    也几乎零成本，因此调试/脚本执行可以无脑调用。
+    """
+    try:
+        payload = ExecutionProgressEvent(
+            type=event_type,
+            execution_id=execution_id,
+            status=status,
+            timestamp=datetime.now(),
+            **fields,
+        ).model_dump(mode="json", exclude_none=True)
+        await event_bus.publish_execution(execution_id, payload)
+    except Exception:
+        logger.debug("执行事件推送失败 execution=%s", execution_id, exc_info=True)
+
+
 @dataclass
 class ConversationResult:
     records: list[dict[str, Any]] = field(default_factory=list)
@@ -132,6 +168,7 @@ class CaseExecutor:
         environment_id: int | None = None,
         attempt_no: int = 1,
         enable_self_check: bool = False,
+        on_started: Callable[[int], Awaitable[None]] | None = None,
     ) -> int:
         # 任务显式指定环境时，把它固化进本次执行快照，确保快照/轨迹与实际请求一致；
         # 未指定时保留用例自身绑定，由用例快照决定。
@@ -163,6 +200,15 @@ class CaseExecutor:
                     db, snapshot, default_environment_id=environment_id
                 )
             await self._bind_environment(execution_id, ctx.env.id)
+            if on_started is not None:
+                # 执行记录已落库、环境已绑定：此刻推送「开始执行」事件，
+                # 批量任务详情页可以立刻插入一条 RUNNING 用例。
+                try:
+                    await on_started(execution_id)
+                except Exception:
+                    logger.debug(
+                        "执行开始事件回调失败 execution=%s", execution_id, exc_info=True
+                    )
             adapter = TargetApiAdapter(ctx.env)
             case_type = snapshot.get("case_type") or "SINGLE"
 
@@ -182,8 +228,21 @@ class CaseExecutor:
                 raise ValidationError(f"不支持的用例类型: {case_type}")
 
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
+            await _publish_execution_event(
+                execution_id,
+                event_type="phase",
+                status="RUNNING",
+                phase=PHASE_JUDGING,
+            )
             outcome = await self._complete(ctx, snapshot, conversation, wall_ms)
-            if enable_self_check:
+            if enable_self_check and outcome.pass_flag is False:
+                # 只有判失败才会追问；先推阶段提示，避免页面在自检期间像卡住。
+                await _publish_execution_event(
+                    execution_id,
+                    event_type="phase",
+                    status="RUNNING",
+                    phase=PHASE_SELF_CHECK,
+                )
                 # 失败追问自检：LLM 裁决判失败时在同一会话追问被测 Agent。
                 # 自检自身的异常不回滚执行结果，仅记录为自检失败。
                 try:
@@ -267,6 +326,13 @@ class CaseExecutor:
         case_vars = snapshot.get("request_variables") or {}
         mode = resolve_session_mode(adapter.env.session_mode)
         session_id = init_session_id(mode, execution_id)
+        await _publish_execution_event(
+            execution_id,
+            event_type="phase",
+            status="RUNNING",
+            phase=PHASE_AGENT,
+            turn_index=1,
+        )
         response = await adapter.chat(
             query, session_id=session_id, extra_variables=case_vars
         )
@@ -314,6 +380,13 @@ class CaseExecutor:
             query = (turn.get("query") or "").strip()
             if not query:
                 raise ValidationError(f"第 {index} 轮缺少 query")
+            await _publish_execution_event(
+                execution_id,
+                event_type="phase",
+                status="RUNNING",
+                phase=PHASE_AGENT,
+                turn_index=index,
+            )
             response = await adapter.chat(
                 query,
                 session_id=session_id,
@@ -419,9 +492,18 @@ class CaseExecutor:
                     query = initial_query
                     input_source = "INITIAL"
                 else:
+                    await _publish_execution_event(
+                        execution_id,
+                        event_type="phase",
+                        status="RUNNING",
+                        phase=PHASE_SIMULATOR,
+                        turn_index=turn_index,
+                    )
                     data, rendered_prompt, p_tok, c_tok = await _ask_simulator(turn_index)
                     sim_prompt_tokens += p_tok
                     sim_completion_tokens += c_tok
+                    # 模拟器 token 立即计入总额：下方 GOAL_ACHIEVED / GIVE_UP / 复读机
+                    # 熔断等 break 路径会直接退出轮次循环，绕过循环尾部的累加。
                     simulator_tokens += p_tok + c_tok
                     if progress is not None:
                         progress.simulator_tokens = simulator_tokens
@@ -458,6 +540,13 @@ class CaseExecutor:
                     for item in released_this_turn:
                         released_keys.add(str(item["key"]))
 
+                await _publish_execution_event(
+                    execution_id,
+                    event_type="phase",
+                    status="RUNNING",
+                    phase=PHASE_AGENT,
+                    turn_index=turn_index,
+                )
                 response = await adapter.chat(
                     query,
                     session_id=session_id,
@@ -775,8 +864,28 @@ class CaseExecutor:
 
     async def _save_turn(self, execution_id: int, data: dict[str, Any]) -> None:
         async with SessionLocal() as db:
-            db.add(TurnTrace(execution_id=execution_id, **data))
+            row = TurnTrace(execution_id=execution_id, **data)
+            db.add(row)
+            # 先 flush 拿到主键与 created_at，再在 commit 前序列化：
+            # commit 默认会过期对象，之后再读属性会触发异步懒加载。
+            await db.flush()
+            turn_index = int(row.turn_index)
+            try:
+                turn_payload: TurnTraceOut | None = TurnTraceOut.model_validate(row)
+            except Exception:
+                # 事件序列化失败不能影响用例落库；前端收到无载荷的 turn
+                # 事件时会自动回退到一次详情对账。
+                logger.debug("轮次事件序列化失败 execution=%s", execution_id, exc_info=True)
+                turn_payload = None
             await db.commit()
+        await _publish_execution_event(
+            execution_id,
+            event_type="turn",
+            status="RUNNING",
+            turn_index=turn_index,
+            turns_used=turn_index,
+            turn=turn_payload,
+        )
 
     async def _finalize(
         self, execution_id: int, outcome: RunOutcome, ctx: ExecutionContext
@@ -850,6 +959,19 @@ class CaseExecutor:
                     )
                 )
             await db.commit()
+        await _publish_execution_event(
+            execution_id,
+            event_type="status",
+            status=outcome.status,
+            turns_used=outcome.turns_used,
+            pass_flag=outcome.pass_flag,
+            total_score=outcome.total_score,
+            termination_status=outcome.termination_status,
+            error_message=outcome.error_message,
+            self_check_status=(
+                outcome.self_check.status if outcome.self_check is not None else None
+            ),
+        )
 
     async def _mark_error(
         self,
@@ -876,6 +998,13 @@ class CaseExecutor:
             record.error_message = message[:4000]
             record.finished_at = now()
             await db.commit()
+        await _publish_execution_event(
+            execution_id,
+            event_type="status",
+            status=ExecutionStatus.ERROR.value,
+            pass_flag=False,
+            error_message=message[:4000],
+        )
 
     async def _mark_aborted(
         self,
@@ -898,6 +1027,13 @@ class CaseExecutor:
             record.error_message = "任务被终止"
             record.finished_at = now()
             await db.commit()
+        await _publish_execution_event(
+            execution_id,
+            event_type="status",
+            status=ExecutionStatus.ABORTED.value,
+            pass_flag=False,
+            error_message="任务被终止",
+        )
 
     # ------------------------------------------------------------------ #
     # 工具

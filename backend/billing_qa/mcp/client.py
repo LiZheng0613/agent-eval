@@ -1,0 +1,340 @@
+"""进程内后端客户端：MCP 工具通过它调用现有 ``/api/v1`` REST 接口。
+
+设计要点（与 MCP_DESIGN.md 第 2.2 / 4.3 节一致）：
+
+* 使用 ``httpx.ASGITransport(app=app)`` 进程内调用，零网络开销、零新增端口；
+* 首次调用自动用 ``MCP_USERNAME`` / ``MCP_PASSWORD``（留空回退管理员账号）
+  登录并缓存 JWT，过期前 60 秒或遇 ``401`` 自动重新登录；
+* 支持普通 JSON、multipart 文件上传（用例导入）与纯文本（JSONL 导出）；
+* 统一把后端错误归一为 :class:`BackendError`，由工具层包装成
+  ``ok=False`` 的结构化结果，绝不把 traceback / SQL 暴露给模型。
+
+TODO(security) — 当前按「个人自用、全能力开放、无 MCP 侧鉴权」模式实现，
+仅适用于个人内网 / 受控网络环境。禁止把无鉴权的 ``/mcp`` 暴露到公网；
+若未来扩展为团队共享或公网访问，需补齐 HTTPS、MCP OAuth 2.1
+(RFC 9728 + RFC 8707) / 最小权限 PAT、按角色裁剪 ``tools/list`` 与独立限流。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+
+from billing_qa.core.config import settings
+
+# 进程内调用的虚拟主机名，仅用于 httpx 组装 URL，不会发起真实网络请求。
+_INTERNAL_BASE_URL = "http://mcp-internal"
+
+# 提前刷新 JWT 的缓冲时间，避免请求途中恰好过期。
+_TOKEN_REFRESH_MARGIN_SECONDS = 60
+
+
+class BackendError(Exception):
+    """归一化的后端错误。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> BackendError:
+        """把 FastAPI 的错误响应体转换成统一错误。"""
+        code = "HTTP_ERROR"
+        message = f"后端返回 HTTP {response.status_code}"
+        hint: str | None = None
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            raw_code = payload.get("code")
+            if isinstance(raw_code, str) and raw_code:
+                code = raw_code
+            elif isinstance(payload.get("detail"), str):
+                code = payload["detail"]
+            raw_message = payload.get("message")
+            if isinstance(raw_message, str) and raw_message:
+                message = raw_message
+            elif isinstance(payload.get("detail"), str):
+                message = str(payload["detail"])
+            # FastAPI 422：把逐条校验错误拼成可读信息，便于 Agent 自我修正。
+            detail_items = payload.get("detail")
+            if isinstance(detail_items, list):
+                details: list[str] = []
+                for item in detail_items:
+                    if isinstance(item, dict):
+                        loc = ".".join(str(part) for part in item.get("loc") or [])
+                        msg = str(item.get("msg") or "")
+                        details.append(f"{loc}: {msg}" if loc else msg)
+                    else:
+                        details.append(str(item))
+                if details:
+                    message = f"{message}：{'；'.join(details[:5])}"
+            elif detail_items is not None and not isinstance(detail_items, str):
+                message = json.dumps(detail_items, ensure_ascii=False)
+        if response.status_code == 401:
+            code = "UNAUTHORIZED"
+            hint = "内部账号登录已失效，请检查 MCP_USERNAME / MCP_PASSWORD 配置"
+        elif response.status_code == 404:
+            code = "NOT_FOUND"
+            hint = "请确认资源 ID 是否存在或已被删除"
+        elif response.status_code in (409, 422):
+            hint = "请检查入参约束或当前资源状态是否允许该操作"
+        return cls(response.status_code, code, message, hint)
+
+    @property
+    def status_code_safe(self) -> int:
+        return self.status_code
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "status_code": self.status_code,
+            "message": self.message,
+            "hint": self.hint,
+        }
+
+
+class InternalBackendClient:
+    """基于 ASGITransport 的进程内 REST 客户端。"""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        base_url: str = _INTERNAL_BASE_URL,
+        timeout: float | None = None,
+    ) -> None:
+        self._app = app
+        self._base_url = base_url
+        self._timeout = timeout or settings.mcp_internal_timeout_seconds
+        self._http: httpx.AsyncClient | None = None
+        self._token: str | None = None
+        self._token_expires_at: datetime | None = None
+        self._lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self._app),
+                base_url=self._base_url,
+                timeout=self._timeout,
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        """关闭底层 HTTP 客户端；关闭后下次请求会自动重建。"""
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+        self._token = None
+        self._token_expires_at = None
+
+    # ------------------------------------------------------------------
+    # 登录与续期
+    # ------------------------------------------------------------------
+    @property
+    def username(self) -> str:
+        return (settings.mcp_username or settings.admin_username).strip()
+
+    @property
+    def password(self) -> str:
+        return settings.mcp_password or settings.admin_password
+
+    def _token_valid(self) -> bool:
+        if not self._token or self._token_expires_at is None:
+            return False
+        return datetime.now(UTC) + timedelta(
+            seconds=_TOKEN_REFRESH_MARGIN_SECONDS
+        ) < self._token_expires_at
+
+    async def login(self, *, force: bool = False) -> str:
+        """登录并缓存 JWT；并发调用只登录一次。"""
+        async with self._lock:
+            if self._token_valid() and not force:
+                assert self._token is not None
+                return self._token
+            self._token = None
+            self._token_expires_at = None
+            try:
+                response = await self._client().post(
+                    f"{settings.api_prefix}/auth/login",
+                    json={"username": self.username, "password": self.password},
+                )
+            except httpx.HTTPError as exc:  # pragma: no cover - 极端环境
+                raise BackendError(
+                    503,
+                    "LOGIN_UNAVAILABLE",
+                    "无法连接内部后端完成登录",
+                    hint="请确认应用已正常启动且数据库可用",
+                ) from exc
+            if response.status_code != 200:
+                raise BackendError(
+                    401,
+                    "LOGIN_FAILED",
+                    "MCP 内部账号登录失败，请检查账号密码配置",
+                    hint="核对 MCP_USERNAME / MCP_PASSWORD 或 ADMIN_USERNAME / ADMIN_PASSWORD",
+                )
+            payload = response.json()
+            token = str(payload.get("access_token") or "")
+            if not token:
+                raise BackendError(
+                    500,
+                    "LOGIN_INVALID",
+                    "登录成功但响应缺少访问令牌",
+                )
+            expires_in = int(payload.get("expires_in") or 0)
+            self._token = token
+            self._token_expires_at = datetime.now(UTC) + timedelta(seconds=expires_in)
+            return token
+
+    async def ensure_authenticated(self) -> str:
+        """公开的登录入口，供资源 / 健康自检复用。"""
+        return await self.login()
+
+    # ------------------------------------------------------------------
+    # 请求封装
+    # ------------------------------------------------------------------
+    def _url(self, path: str) -> str:
+        if path.startswith(settings.api_prefix):
+            return path
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return f"{settings.api_prefix}{path}"
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        files: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        authenticated: bool = True,
+        retry_on_401: bool = True,
+    ) -> httpx.Response:
+        url = self._url(path)
+        headers: dict[str, str] = {}
+        if authenticated:
+            token = await self.login()
+            headers["Authorization"] = f"Bearer {token}"
+        # httpx 会丢弃值为 None 的 query 参数，这里显式清理避免误传。
+        clean_params = {
+            key: value
+            for key, value in (params or {}).items()
+            if value is not None
+        } or None
+        response = await self._client().request(
+            method,
+            url,
+            params=clean_params,
+            json=json_body,
+            files=files,
+            headers=headers,
+            timeout=timeout or self._timeout,
+        )
+        if response.status_code == 401 and authenticated and retry_on_401:
+            # 令牌可能被改密 / 重置密码吊销：强制重登并重试一次。
+            token = await self.login(force=True)
+            headers["Authorization"] = f"Bearer {token}"
+            response = await self._client().request(
+                method,
+                url,
+                params=clean_params,
+                json=json_body,
+                files=files,
+                headers=headers,
+                timeout=timeout or self._timeout,
+            )
+        return response
+
+    async def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """普通 JSON 读写；非 2xx 统一抛 BackendError。"""
+        response = await self._request(
+            method.upper(),
+            path,
+            params=params,
+            json_body=json_body,
+            timeout=timeout,
+        )
+        if response.status_code >= 400:
+            raise BackendError.from_response(response)
+        if not response.content:
+            return None
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise BackendError(
+                500,
+                "INVALID_JSON",
+                "后端返回了非 JSON 响应",
+            ) from exc
+
+    async def request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        """读取 JSONL / 文本导出内容；非 2xx 统一抛 BackendError。"""
+        response = await self._request(
+            method.upper(), path, params=params, timeout=timeout
+        )
+        if response.status_code >= 400:
+            raise BackendError.from_response(response)
+        return response.text
+
+    async def request_multipart(
+        self,
+        method: str,
+        path: str,
+        *,
+        files: dict[str, Any],
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """multipart 上传（用例 JSON 导入）；非 2xx 统一抛 BackendError。"""
+        response = await self._request(
+            method.upper(),
+            path,
+            files=files,
+            params=params,
+            timeout=timeout,
+        )
+        if response.status_code >= 400:
+            raise BackendError.from_response(response)
+        if not response.content:
+            return None
+        return response.json()
+
+    async def download_ticket(self) -> dict[str, Any]:
+        """签发 60 秒下载凭证，用于生成浏览器可直点的 Excel 导出链接。"""
+        result = await self.request_json("POST", "/auth/download-ticket")
+        return dict(result or {})

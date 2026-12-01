@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
+from billing_qa.core.exceptions import NotFoundError
 from billing_qa.core.permissions import SYSTEM_ADMIN_CODE
 from billing_qa.core.security import (
     create_access_token,
+    create_download_ticket,
     create_legacy_access_token,
     decode_access_token,
     get_current_user,
@@ -110,6 +112,21 @@ async def me(
         must_change_password=must_change,
         role=SYSTEM_ADMIN_CODE if user.is_admin else (min(user.roles) if user.roles else ""),
     )
+
+
+@router.post("/download-ticket", summary="创建导出下载凭证")
+async def download_ticket(
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """给浏览器原生下载签发 60 秒短时凭证，避免把访问令牌放进 URL。"""
+    row = await db.get(SysUser, user.id)
+    if row is None:
+        raise NotFoundError("账号不存在")
+    ticket, expires_in = create_download_ticket(
+        row.id, row.username, row.token_version
+    )
+    return {"ticket": ticket, "expires_in": expires_in}
 
 
 @router.post("/change-password", response_model=TokenResponse, summary="修改密码")

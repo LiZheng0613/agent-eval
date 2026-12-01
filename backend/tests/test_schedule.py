@@ -765,15 +765,23 @@ async def test_run_due_tasks_fires_one_off_plan(monkeypatch: pytest.MonkeyPatch)
         problem_id = problem.id
     try:
         await run_due_tasks(reference)
-        assert started == [problem_id]
+        assert len(started) == 1
+        assert started[0] != problem_id
+        run_id = started[0]
         async with SessionLocal() as db:
             plan = await db.get(BatchTask, problem_id)
-            assert plan is not None
-            assert plan.next_run_at is None
+            run = await db.get(BatchTask, run_id)
+            assert plan is not None and run is not None
+            # 指定时间单轮计划也克隆独立执行行，计划行只保留配置。
+            assert plan.status == TaskStatus.COMPLETED
             assert plan.schedule_active is False
+            assert plan.next_run_at is None
             assert plan.last_run_at is not None
+            assert plan.finished_at is not None
+            assert run.schedule_source_id == problem_id
+            assert run.round_index == 1
     finally:
-        await _cleanup(problem_id)
+        await _cleanup(problem_id, *started)
 
 
 @pytest.mark.asyncio

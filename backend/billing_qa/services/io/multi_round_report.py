@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import statistics
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from io import BytesIO
@@ -375,7 +376,7 @@ class CaseStability:
         for seq, row in zip(self.round_seqs, self.per_round, strict=False):
             if row is None or row.get("status_code") == "PASS":
                 continue
-            root = row.get("root_cause") or "未收敛"
+            root = row.get("manual_root_cause") or row.get("root_cause") or "未收敛"
             parts.append(f"第 {seq} 轮：{root}")
         return "；".join(parts) or "—"
 
@@ -536,8 +537,10 @@ def compute_case_stability(
         for row in measured_rows:
             if row.get("status_code") == "PASS":
                 continue
-            if row.get("root_cause"):
-                roots.append(str(row["root_cause"]))
+            # 人工根因优先：复盘结论比判分器的自动根因更贴近实际处置。
+            root = row.get("manual_root_cause") or row.get("root_cause")
+            if root:
+                roots.append(str(root))
             for tag in str(row.get("error_tags") or "").split("、"):
                 text = tag.strip()
                 if text:
@@ -688,6 +691,8 @@ CROSS_ISSUE_COLUMNS: list[tuple[str, int]] = [
     ("序号", 6), ("优先级", 8), ("用例编号", 18), ("用例名称", 22), ("用例类型", 10),
     ("业务域标签", 14), ("用例负责人", 10), ("风险类型", 16), ("失败轮次", 14),
     ("已测/通过轮次", 11), ("通过率(%)", 10), ("各轮失败根因", 34), ("高频错误标签", 22),
+    ("最近人工问题归属", 14), ("最近人工根因", 20), ("最近人工标记说明", 28),
+    ("标记人", 10), ("标记时间", 17),
     ("末次失败轮次", 10), ("末次失败裁判结论", 40), ("末次失败期望答案", 36),
     ("末次失败实际答案", 36), ("未命中事实", 28), ("末次轨迹诊断摘要", 32),
     ("关键 SQL/接口摘录", 34), ("末轮问答摘录", 36), ("追问自检结论", 32),
@@ -717,7 +722,10 @@ STABILITY_TAIL_COLUMNS: list[tuple[str, int]] = [
 DETAIL_COLUMNS: list[tuple[str, int]] = [
     ("全局轮次", 8), ("轮次链", 12), ("批次编号", 21), ("用例编号", 18),
     ("用例名称", 22), ("用例类型", 10), ("优先级", 8), ("执行状态", 10),
-    ("是否通过", 9), ("总分", 8), ("失败根因", 12), ("裁判标签", 16),
+    ("是否通过", 9), ("总分", 8), ("失败根因", 12),
+    ("人工问题归属", 12), ("人工根因", 16), ("人工标记说明", 28),
+    ("标记人", 10), ("标记时间", 17),
+    ("裁判标签", 16),
     ("裁判备注", 36), ("已用轮次", 9), ("耗时(ms)", 10), ("总 Tokens", 10),
     ("最终答案", 40), ("追问自检结论", 30), ("建议排查方向", 36),
     ("执行号", 9), ("Trace UID", 20),
@@ -831,6 +839,11 @@ def cross_issue_rows(
                 round(stability.rate, 1) if stability.rate is not None else None,
                 stability.root_rounds_text,
                 stability.top_tags,
+                failure.get("manual_issue_type"),
+                failure.get("manual_root_cause"),
+                failure.get("manual_note"),
+                failure.get("marked_by"),
+                failure.get("marked_at"),
                 (
                     f"第 {stability.last_failure_round} 轮"
                     if stability.last_failure_round
@@ -947,6 +960,11 @@ def detail_rows(rounds: list[RoundData]) -> list[list[Any]]:
                     row.get("pass_flag"),
                     row.get("total_score"),
                     row.get("root_cause"),
+                    row.get("manual_issue_type"),
+                    row.get("manual_root_cause"),
+                    row.get("manual_note"),
+                    row.get("marked_by"),
+                    row.get("marked_at"),
                     row.get("error_tags"),
                     row.get("judge_conclusion"),
                     row.get("turns_used"),
@@ -1303,24 +1321,37 @@ def build_rounds_xlsx(
     return buffer.getvalue()
 
 
-def build_rounds_jsonl(
+def _round_row_record(rd: RoundData, row: dict[str, Any], index: int) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "kind": "row",
+        "seq": index,
+        "round_seq": rd.round_seq,
+        "chain_index": rd.chain_index,
+        "round_index": rd.task.round_index,
+        "task_id": rd.task.id,
+        "task_code": rd.task.code,
+    }
+    for key, _label, _width in TASK_RESULT_COLUMNS:
+        if key == "seq":
+            continue
+        record[key] = row.get(key)
+    for key, value in row.items():
+        if key not in record:
+            record[key] = value
+    return record
+
+
+def _rounds_jsonl_header(
     plan: BatchTask,
     rounds: list[RoundData],
+    aggregates: list[dict[str, Any]],
+    stabilities: Any,
     *,
-    environment_name: str | None = None,
-    scope_label: str = "最近一次轮次链",
-    exported_by: str | None = None,
-    exported_at: datetime | None = None,
-    borderline_score: float = 70.0,
-    history_rates: dict[int, str] | None = None,
-) -> bytes:
-    """生成计划多轮次 JSONL：meta / round_summary / case_stability / row。"""
-    if not rounds:
-        raise ValueError("rounds 不能为空")
-    exported_at = exported_at or datetime.now()
-    aggregates = round_aggregates(rounds)
-    stabilities = compute_case_stability(rounds, borderline_score=borderline_score)
-
+    environment_name: str | None,
+    scope_label: str,
+    exported_by: str | None,
+    exported_at: datetime,
+) -> list[str]:
     meta: dict[str, Any] = {
         "kind": "meta",
         "schema": ROUNDS_JSONL_SCHEMA_NAME,
@@ -1345,26 +1376,72 @@ def build_rounds_jsonl(
         payload["kind"] = "case_stability"
         payload["dispose_suggestion"] = dispose_suggestion(stability)
         lines.append(_dump_line(payload))
+    return lines
+
+
+def build_rounds_jsonl(
+    plan: BatchTask,
+    rounds: list[RoundData],
+    *,
+    environment_name: str | None = None,
+    scope_label: str = "最近一次轮次链",
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+    borderline_score: float = 70.0,
+    history_rates: dict[int, str] | None = None,
+) -> bytes:
+    """生成计划多轮次 JSONL：meta / round_summary / case_stability / row。"""
+    if not rounds:
+        raise ValueError("rounds 不能为空")
+    exported_at = exported_at or datetime.now()
+    aggregates = round_aggregates(rounds)
+    stabilities = compute_case_stability(rounds, borderline_score=borderline_score)
+    lines = _rounds_jsonl_header(
+        plan,
+        rounds,
+        aggregates,
+        stabilities,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=exported_by,
+        exported_at=exported_at,
+    )
     for rd in rounds:
         for index, row in enumerate(rd.rows, start=1):
-            record: dict[str, Any] = {
-                "kind": "row",
-                "seq": index,
-                "round_seq": rd.round_seq,
-                "chain_index": rd.chain_index,
-                "round_index": rd.task.round_index,
-                "task_id": rd.task.id,
-                "task_code": rd.task.code,
-            }
-            for key, _label, _width in TASK_RESULT_COLUMNS:
-                if key == "seq":
-                    continue
-                record[key] = row.get(key)
-            for key, value in row.items():
-                if key not in record:
-                    record[key] = value
-            lines.append(_dump_line(record))
+            lines.append(_dump_line(_round_row_record(rd, row, index)))
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+async def iter_rounds_jsonl(
+    plan: BatchTask,
+    rounds: list[RoundData],
+    aggregates: list[dict[str, Any]],
+    stabilities: Any,
+    rows: AsyncIterator[tuple[RoundData, dict[str, Any]]],
+    *,
+    environment_name: str | None = None,
+    scope_label: str = "最近一次轮次链",
+    exported_by: str | None = None,
+    exported_at: datetime | None = None,
+) -> AsyncIterator[str]:
+    """多轮 JSONL 流式输出：头部聚合先行，row 行按轮次/游标逐行产出。"""
+    exported_at = exported_at or datetime.now()
+    for line in _rounds_jsonl_header(
+        plan,
+        rounds,
+        aggregates,
+        stabilities,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=exported_by,
+        exported_at=exported_at,
+    ):
+        yield line + "\n"
+    seq_by_round: dict[int, int] = {}
+    async for rd, row in rows:
+        index = seq_by_round.get(rd.round_seq, 0) + 1
+        seq_by_round[rd.round_seq] = index
+        yield _dump_line(_round_row_record(rd, row, index)) + "\n"
 
 
 def _dump_line(record: dict[str, Any]) -> str:

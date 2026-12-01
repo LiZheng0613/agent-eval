@@ -1,0 +1,1080 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>用例状态切换 · 过渡动效方向</title>
+<style>
+  * { box-sizing: border-box; }
+  :root {
+    --canvas: #f5f5f7;
+    --ink: #111827;
+    --ink-soft: #374151;
+    --muted: #64748b;
+    --faint: #94a3b8;
+    --line: #e8e8ed;
+    --line-soft: #f0f0f4;
+    --brand: #4f46e5;
+    --brand-deep: #4338ca;
+    --brand-soft: #eef2ff;
+    --brand-edge: #e0e7ff;
+    --track: #f1f5f9;
+    --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+    --tile-shadow:
+      0 1px 2px rgba(17, 24, 39, 0.04),
+      0 18px 40px -36px rgba(17, 24, 39, 0.55);
+  }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0;
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  button { font: inherit; }
+  .page { width: min(1180px, 100%); margin: 0 auto; padding: 40px 24px 56px; }
+
+  /* ---------------------------------------------------------------- 页头 */
+  .page-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 18px;
+  }
+  .eyebrow {
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+  }
+  .page-head h1 {
+    margin: 6px 0 0;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .lead {
+    max-width: 780px;
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.75;
+  }
+  .lead b { color: var(--brand-deep); font-weight: 600; }
+  .head-side { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; flex: none; }
+  .direction {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 11px;
+    border: 1px solid var(--brand-edge);
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand-deep);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .direction i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--brand);
+    box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+  }
+  .version { color: var(--faint); font-size: 10.5px; }
+
+  /* ---------------------------------------------------------------- 工具条 */
+  .toolbar {
+    position: sticky;
+    top: 12px;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 22px;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.93);
+    box-shadow: 0 12px 30px -30px rgba(15, 23, 39, 0.6);
+    backdrop-filter: blur(10px);
+  }
+  .btn {
+    appearance: none;
+    padding: 6px 10px;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #fff;
+    color: var(--ink-soft);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  }
+  .btn:hover { border-color: #c7d2fe; background: var(--brand-soft); color: var(--brand-deep); }
+  .btn.is-active {
+    border-color: var(--brand-edge);
+    background: var(--brand-soft);
+    color: var(--brand-deep);
+    font-weight: 600;
+  }
+  .btn:disabled { cursor: not-allowed; opacity: 0.45; }
+  .result-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #f8fafc;
+  }
+  .result-group > span { padding: 0 6px; color: var(--faint); font-size: 9.5px; }
+  .result-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 7px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .result-btn i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #cbd5e1;
+  }
+  .result-btn.is-active {
+    background: #fff;
+    color: var(--ink-soft);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(17, 24, 39, 0.06);
+  }
+  .result-btn[data-result="pass"].is-active i { background: #10b981; }
+  .result-btn[data-result="fail"].is-active i { background: #f43f5e; }
+  .result-btn[data-result="error"].is-active i { background: #f59e0b; }
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .switch input { accent-color: var(--brand); margin: 0; }
+  .readout {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+  .readout b { color: var(--ink-soft); font-weight: 600; }
+  .readout .now { display: inline-flex; align-items: center; gap: 5px; }
+  .readout .now i { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+  .reduce-hint {
+    padding: 4px 8px;
+    border: 1px solid #fde68a;
+    border-radius: 8px;
+    background: #fffbeb;
+    color: #b45309;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  /* ---------------------------------------------------------------- 方案网格 */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .variant-card {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: #fff;
+    box-shadow: var(--tile-shadow);
+  }
+  .variant-card.is-recommended {
+    border-color: #c7d2fe;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.07), var(--tile-shadow);
+  }
+  .variant-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 16px 18px 12px;
+  }
+  .variant-no {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    background: var(--brand-soft);
+    color: var(--brand-deep);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .variant-title h2 { margin: 0; font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+  .variant-title p { margin: 3px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.6; }
+  .variant-badge {
+    margin-left: auto;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #f1f5f9;
+    color: #64748b;
+    font-size: 9px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .variant-badge.is-rec { background: var(--brand); color: #fff; }
+  .variant-badge.is-warm { background: #ecfdf5; color: #047857; }
+  .variant-badge.is-rose { background: #fff1f2; color: #be123c; }
+
+  /* ---------------------------------------------------------------- 迷你表格 */
+  .mini-table {
+    margin: 0 18px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: #fff;
+  }
+  .mini-head,
+  .exec-row {
+    display: grid;
+    grid-template-columns: 62px minmax(0, 1fr) 96px 46px;
+    align-items: center;
+    gap: 10px;
+  }
+  .mini-head {
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--line-soft);
+    background: #f8fafc;
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .exec-row {
+    position: relative;
+    min-height: 50px;
+    padding: 8px 12px;
+    overflow: hidden;
+    background: #fff;
+    --tone: #6366f1;
+    --wash: rgba(99, 102, 241, 0.1);
+  }
+  .exec-row > * { position: relative; z-index: 1; }
+  .exec-row.row-pass { --tone: #10b981; --wash: rgba(16, 185, 129, 0.14); }
+  .exec-row.row-fail { --tone: #f43f5e; --wash: rgba(244, 63, 94, 0.12); }
+  .exec-row.row-error { --tone: #f59e0b; --wash: rgba(245, 158, 11, 0.14); }
+  .exec-row.row-running { --tone: #6366f1; --wash: rgba(99, 102, 241, 0.1); }
+  .exec-id {
+    color: var(--muted);
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 10.5px;
+  }
+  .exec-case { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+  .exec-case b {
+    overflow: hidden;
+    color: var(--ink-soft);
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .exec-case em {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 10px;
+    font-style: normal;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .status-cell { display: flex; align-items: center; }
+  .exec-score {
+    color: var(--muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    transition: color 0.25s ease;
+  }
+  .exec-score.score-pass { color: #047857; font-weight: 600; }
+  .exec-score.score-fail { color: #be123c; font-weight: 600; }
+  .exec-score.score-error { color: #b45309; font-weight: 600; }
+  .exec-score.is-revealing { animation: score-in 0.3s ease-out; }
+  .exec-score.is-counting { animation: score-pop 0.4s cubic-bezier(0.2, 0.8, 0.3, 1.2); }
+  @keyframes score-in {
+    0% { opacity: 0; transform: translateY(3px); }
+    100% { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes score-pop {
+    0% { transform: scale(0.92); }
+    55% { transform: scale(1.06); }
+    100% { transform: scale(1); }
+  }
+
+  /* 行结果扫光 / 左侧短轨 */
+  .exec-row::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      var(--wash) 24%,
+      var(--wash) 62%,
+      transparent 100%
+    );
+    opacity: 0;
+    transform: translateX(-100%);
+    pointer-events: none;
+  }
+  .exec-row.is-flushing::before {
+    animation: row-wash 0.95s cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+  .exec-row::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 2;
+    width: 2px;
+    background: var(--tone);
+    opacity: 0;
+    transform: scaleY(0.25);
+    transform-origin: center;
+    pointer-events: none;
+  }
+  .exec-row.is-flushing::after {
+    animation: row-accent 1.1s ease-out;
+  }
+  @keyframes row-wash {
+    0% { opacity: 0; transform: translateX(-100%); }
+    12% { opacity: 1; }
+    68% { opacity: 0.9; }
+    100% { opacity: 0; transform: translateX(100%); }
+  }
+  @keyframes row-accent {
+    0% { opacity: 0; transform: scaleY(0.25); }
+    12% { opacity: 0.75; transform: scaleY(1); }
+    72% { opacity: 0.75; }
+    100% { opacity: 0; }
+  }
+
+  /* ---------------------------------------------------------------- 状态胶囊 */
+  .status-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 80px;
+    height: 20px;
+    padding: 0 7px;
+    border: 1px solid #c7d2fe;
+    border-radius: 999px;
+    background: #eef2ff;
+    color: #4338ca;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    --tone: #6366f1;
+    --ring: rgba(99, 102, 241, 0.32);
+    transition:
+      background-color 0.28s var(--ease),
+      border-color 0.28s var(--ease),
+      color 0.28s var(--ease);
+  }
+  .status-pill.tone-running { --tone: #6366f1; --ring: rgba(99, 102, 241, 0.32); }
+  .status-pill.tone-pass {
+    border-color: #a7f3d0;
+    background: #ecfdf5;
+    color: #047857;
+    --tone: #10b981;
+    --ring: rgba(16, 185, 129, 0.34);
+  }
+  .status-pill.tone-fail {
+    border-color: #fecdd3;
+    background: #fff1f2;
+    color: #be123c;
+    --tone: #f43f5e;
+    --ring: rgba(244, 63, 94, 0.3);
+  }
+  .status-pill.tone-error {
+    border-color: #fde68a;
+    background: #fffbeb;
+    color: #b45309;
+    --tone: #f59e0b;
+    --ring: rgba(245, 158, 11, 0.34);
+  }
+  .status-dot {
+    flex: none;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--tone);
+    transition: background-color 0.28s var(--ease);
+  }
+  .status-dot.is-pulsing { animation: dot-pop 0.4s var(--ease); }
+  @keyframes dot-pop {
+    0% { transform: scale(1); }
+    40% { transform: scale(1.35); }
+    100% { transform: scale(1); }
+  }
+  .status-label {
+    position: relative;
+    display: inline-block;
+    overflow: hidden;
+    min-width: 3em;
+    height: 1.25em;
+    text-align: center;
+  }
+  .status-label .label-current {
+    display: block;
+    transition: transform 0.28s var(--ease), opacity 0.18s ease;
+  }
+  .status-label .label-next {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    transform: translateY(7px);
+    opacity: 0;
+    transition: transform 0.28s var(--ease), opacity 0.18s ease;
+  }
+  .status-pill.is-switching .label-current { transform: translateY(-7px); opacity: 0; }
+  .status-pill.is-switching .label-next { transform: translateY(0); opacity: 1; }
+  .status-pill::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    box-shadow: 0 0 0 0 var(--ring);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .status-pill.is-settling::after { animation: pill-ring 0.7s ease-out; }
+  @keyframes pill-ring {
+    0% { opacity: 0.9; box-shadow: 0 0 0 0 var(--ring); }
+    100% { opacity: 0; box-shadow: 0 0 0 7px transparent; }
+  }
+  .result-mark {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--tone);
+    color: #fff;
+    font-size: 8.5px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  .status-pill.mark-show .result-mark {
+    display: inline-flex;
+    animation: mark-pop 0.35s cubic-bezier(0.2, 0.8, 0.3, 1.4);
+  }
+  @keyframes mark-pop {
+    0% { transform: scale(0.2); opacity: 0; }
+    60% { transform: scale(1.18); opacity: 1; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+  .exec-row.is-stamping .status-pill {
+    animation: pill-stamp 0.38s cubic-bezier(0.2, 0.8, 0.3, 1.2);
+  }
+  @keyframes pill-stamp {
+    0% { transform: scale(0.86); opacity: 0.45; }
+    55% { transform: scale(1.05); opacity: 1; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+  .exec-row.is-flipping .status-pill {
+    animation: pill-flip 0.42s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  @keyframes pill-flip {
+    0% { transform: perspective(120px) rotateX(0deg); }
+    45% { transform: perspective(120px) rotateX(90deg); }
+    55% { transform: perspective(120px) rotateX(-90deg); }
+    100% { transform: perspective(120px) rotateX(0deg); }
+  }
+
+  /* ---------------------------------------------------------------- 卡片底部 */
+  .variant-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 12px;
+    padding: 10px 18px 12px;
+    border-top: 1px solid var(--line-soft);
+    background: #fcfcfd;
+    color: var(--faint);
+    font-size: 9.5px;
+  }
+  .timing { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  .timing b { color: var(--ink-soft); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .timing span { color: var(--muted); }
+
+  /* ---------------------------------------------------------------- 设计说明 */
+  .notes {
+    display: grid;
+    grid-template-columns: 1.2fr 0.8fr;
+    gap: 16px;
+    margin-top: 18px;
+  }
+  .note-card {
+    padding: 16px 18px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: #fff;
+    box-shadow: var(--tile-shadow);
+  }
+  .note-card h3 { margin: 0; font-size: 12px; font-weight: 600; }
+  .note-card p { margin: 7px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.75; }
+  .note-card p b { color: var(--ink-soft); font-weight: 600; }
+  .note-list { margin: 9px 0 0; padding: 0; list-style: none; }
+  .note-list li { position: relative; margin: 5px 0; padding-left: 12px; color: var(--muted); font-size: 10.5px; line-height: 1.65; }
+  .note-list li::before { content: ""; position: absolute; left: 0; top: 0.55em; width: 4px; height: 4px; border-radius: 50%; background: #cbd5e1; }
+  .swatches { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .swatch {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: #fff;
+    color: var(--muted);
+    font-size: 9.5px;
+  }
+  .swatch i { width: 6px; height: 6px; border-radius: 50%; }
+  .swatch.pass i { background: #10b981; }
+  .swatch.fail i { background: #f43f5e; }
+  .swatch.error i { background: #f59e0b; }
+  .swatch.running i { background: #6366f1; }
+  .page-foot { margin-top: 22px; color: var(--faint); font-size: 10px; text-align: center; }
+
+  /* ---------------------------------------------------------------- 降级 */
+  .force-reduce *,
+  .force-reduce *::before,
+  .force-reduce *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html:not(.force-motion) *,
+    html:not(.force-motion) *::before,
+    html:not(.force-motion) *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .grid, .notes { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 620px) {
+    .page { padding: 28px 16px 44px; }
+    .head-side { align-items: flex-start; }
+    .readout { width: 100%; margin-left: 0; order: 10; }
+    .mini-head, .exec-row { grid-template-columns: 54px minmax(0, 1fr) 92px 42px; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">Design · Case Status Motion</div>
+      <h1>用例状态切换 · 过渡动效方向</h1>
+      <p class="lead">
+        现在用例从「执行中」变成「通过 / 失败 / 异常」时，状态胶囊瞬间换色换字，比较突兀。
+        以下四版都围绕同一件事：让一次结果落地有 300–900ms 的<b>可感知收尾</b>，同时不让整张表持续闪。
+      </p>
+    </div>
+    <div class="head-side">
+      <span class="direction"><i></i>状态语义 · 一行一反馈 · 可降级</span>
+      <span class="version">Prototype v1 · 2026-12-01</span>
+    </div>
+  </header>
+
+  <div class="toolbar" role="toolbar" aria-label="状态切换演示控制">
+    <label class="switch">
+      <input type="checkbox" id="autoPlay" checked />
+      自动演示
+    </label>
+    <div class="result-group" role="group" aria-label="目标结果">
+      <span>结果</span>
+      <button class="result-btn is-active" data-result="pass" type="button"><i></i>通过</button>
+      <button class="result-btn" data-result="fail" type="button"><i></i>失败</button>
+      <button class="result-btn" data-result="error" type="button"><i></i>异常</button>
+    </div>
+    <button id="play" class="btn" type="button">播放切换</button>
+    <button id="reset" class="btn" type="button">重置</button>
+    <label class="switch">
+      <input type="checkbox" id="reduceMotion" />
+      减少动效预览
+    </label>
+    <span class="reduce-hint" id="reduceHint" hidden>系统已开启减少动效，原型已强制播放</span>
+    <div class="readout" id="readout"></div>
+  </div>
+
+  <div class="grid" id="grid"></div>
+
+  <section class="notes">
+    <article class="note-card">
+      <h3>推荐与降级</h3>
+      <p>
+        默认推荐 <b>B · 行结果扫光</b>：胶囊渐变 + 一次结果色扫光 + 2px 左侧短轨，收尾明确但只持续约 1s。
+        如果一屏同时完成很多条，降级为 <b>A · 胶囊渐变</b>，只换状态不扫行，避免整屏闪烁；
+        C 用于需要强调单条结果的场景，D 只建议在低频或演示场景使用。
+      </p>
+      <ul class="note-list">
+        <li>同一帧超过 3 条完成时，只对当前视口内前 3 条播放行扫光，其余只做胶囊渐变。</li>
+        <li>状态列固定宽度，文案从「执行中」变成「通过」时不推动其他列。</li>
+        <li>行扫光使用低透明度 + 单次动画，不做循环、不做整行位移动画。</li>
+      </ul>
+    </article>
+    <article class="note-card">
+      <h3>状态色与动效时长</h3>
+      <p>建议把 <b>ERROR 统一为 amber</b>，与堆叠分布条保持一致；PASS 绿、FAIL 玫红、RUNNING 靛蓝。</p>
+      <div class="swatches">
+        <span class="swatch running"><i></i>执行中</span>
+        <span class="swatch pass"><i></i>通过</span>
+        <span class="swatch fail"><i></i>失败</span>
+        <span class="swatch error"><i></i>异常</span>
+      </div>
+      <ul class="note-list">
+        <li>胶囊颜色 / 文字 280ms；光环 650ms。</li>
+        <li>行扫光 950ms；左侧短轨 1100ms。</li>
+        <li>减少动效：即时换色换字，无位移、无扫光、无光环。</li>
+      </ul>
+    </article>
+  </section>
+
+  <footer class="page-foot">设计稿 · 数据为前端模拟 · 仅用于动效方向评审</footer>
+</div>
+
+<script>
+  const VARIANTS = [
+    {
+      id: 'A',
+      name: '胶囊渐变',
+      badge: '克制',
+      badgeClass: '',
+      desc: '状态色与文字交叉淡入，结束时光环轻收；行保持安静。',
+      timing: ['280ms 颜色', '650ms 光环'],
+      note: '一屏很多行时最稳',
+    },
+    {
+      id: 'B',
+      name: '行结果扫光',
+      badge: '推荐',
+      badgeClass: 'is-rec',
+      desc: '胶囊渐变 + 结果色从左向右扫过整行 + 2px 左侧短轨。',
+      timing: ['280ms 颜色', '950ms 扫光'],
+      note: '结果落地最明确',
+    },
+    {
+      id: 'C',
+      name: '结果贴片',
+      badge: '强调',
+      badgeClass: 'is-warm',
+      desc: '胶囊带弹性落位，结果符号弹出，分数从 0 计数到位。',
+      timing: ['380ms 胶囊', '480ms 分数'],
+      note: '适合强调单条结果',
+    },
+    {
+      id: 'D',
+      name: '状态翻转',
+      badge: '演示',
+      badgeClass: 'is-rose',
+      desc: '胶囊 3D 翻转换面，配极轻行光；换面感最强。',
+      timing: ['420ms 翻转', '210ms 换面'],
+      note: '低频 / 演示场景',
+    },
+  ];
+
+  const META = {
+    running: { label: '执行中', tone: 'tone-running', row: 'row-running', score: null, mark: '' },
+    pass: { label: '通过', tone: 'tone-pass', row: 'row-pass', score: 94.0, mark: '✓' },
+    fail: { label: '失败', tone: 'tone-fail', row: 'row-fail', score: 18.0, mark: '×' },
+    error: { label: '异常', tone: 'tone-error', row: 'row-error', score: 0.0, mark: '!' },
+  };
+
+  const ORDER = ['pass', 'fail', 'error'];
+  const state = { auto: true, reduce: false, result: 'pass', autoIndex: 0 };
+  const reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const cardTimers = new Map();
+  const scoreRafs = new WeakMap();
+  let autoTimer = 0;
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+  function cardMarkup(config) {
+    const recommended = config.id === 'B';
+    return `
+      <article class="variant-card${recommended ? ' is-recommended' : ''}" data-variant="${config.id}">
+        <header class="variant-head">
+          <span class="variant-no">${config.id}</span>
+          <div class="variant-title">
+            <h2>${config.name}</h2>
+            <p>${config.desc}</p>
+          </div>
+          <span class="variant-badge ${config.badgeClass}">${config.badge}</span>
+        </header>
+
+        <div class="mini-table">
+          <div class="mini-head">
+            <span>执行号</span>
+            <span>用例</span>
+            <span>状态</span>
+            <span>得分</span>
+          </div>
+          <div class="exec-row row-running" data-row>
+            <span class="exec-id">#12133</span>
+            <span class="exec-case">
+              <b>CHX-44c85a</b>
+              <em>契约 · 报价冻结</em>
+            </span>
+            <span class="status-cell">
+              <span class="status-pill tone-running" data-pill>
+                <span class="status-dot" data-dot></span>
+                <span class="status-label">
+                  <span class="label-current" data-current>执行中</span>
+                  <span class="label-next" data-next></span>
+                </span>
+                <span class="result-mark" data-mark></span>
+              </span>
+            </span>
+            <span class="exec-score" data-score>—</span>
+          </div>
+        </div>
+
+        <footer class="variant-foot">
+          <span class="timing">
+            ${config.timing.map((item) => `<b>${item}</b>`).join('<span>·</span>')}
+            <span>${config.note}</span>
+          </span>
+          <span>${config.id === 'B' ? '默认' : ''}</span>
+        </footer>
+      </article>
+    `;
+  }
+
+  function clearCardTimers(card) {
+    const timers = cardTimers.get(card) || [];
+    timers.forEach((timer) => window.clearTimeout(timer));
+    cardTimers.set(card, []);
+  }
+
+  function later(card, fn, delay) {
+    const timer = window.setTimeout(fn, delay);
+    const timers = cardTimers.get(card) || [];
+    timers.push(timer);
+    cardTimers.set(card, timers);
+  }
+
+  function setScore(row, meta, effect) {
+    const el = $('[data-score]', row);
+    const existing = scoreRafs.get(el);
+    if (existing) window.cancelAnimationFrame(existing);
+    scoreRafs.delete(el);
+    el.classList.remove('score-pass', 'score-fail', 'score-error', 'is-revealing', 'is-counting');
+    if (meta.score === null) {
+      el.textContent = '—';
+      return;
+    }
+    el.classList.add(meta.row.replace('row-', 'score-'));
+    if (effect === 'C' && !state.reduce) {
+      const to = meta.score;
+      const elapsed = 480;
+      const start = performance.now();
+      el.classList.add('is-counting');
+      const tick = (now) => {
+        const progress = Math.min(1, (now - start) / elapsed);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        el.textContent = (to * eased).toFixed(1);
+        if (progress < 1) {
+          scoreRafs.set(el, window.requestAnimationFrame(tick));
+        } else {
+          el.textContent = to.toFixed(1);
+          el.classList.remove('is-counting');
+          scoreRafs.delete(el);
+        }
+      };
+      scoreRafs.set(el, window.requestAnimationFrame(tick));
+    } else {
+      el.textContent = meta.score.toFixed(1);
+      if (!state.reduce) {
+        el.classList.add('is-revealing');
+        later(row.closest('.variant-card'), () => el.classList.remove('is-revealing'), 360);
+      }
+    }
+  }
+
+  function applyPill(card, mode) {
+    const row = $('[data-row]', card);
+    const pill = $('[data-pill]', row);
+    const dot = $('[data-dot]', row);
+    const current = $('[data-current]', row);
+    const next = $('[data-next]', row);
+    const mark = $('[data-mark]', row);
+    const meta = META[mode];
+
+    pill.classList.remove('tone-running', 'tone-pass', 'tone-fail', 'tone-error', 'is-settling', 'mark-show');
+    pill.classList.add(meta.tone);
+    dot.classList.remove('is-pulsing');
+    void dot.offsetWidth;
+    if (!state.reduce) dot.classList.add('is-pulsing');
+
+    mark.textContent = meta.mark;
+    if (card.dataset.variant === 'C' && meta.mark) {
+      pill.classList.add('mark-show');
+    }
+
+    if (card.dataset.variant === 'D') {
+      // 翻转在 90° 时直接换字换色，避免看到换面过程
+      current.textContent = meta.label;
+      next.textContent = '';
+      pill.classList.remove('is-switching');
+    } else if (!state.reduce) {
+      next.textContent = meta.label;
+      void pill.offsetWidth;
+      pill.classList.add('is-switching');
+      later(card, () => {
+        current.textContent = meta.label;
+        next.textContent = '';
+        pill.classList.remove('is-switching');
+      }, 290);
+    } else {
+      current.textContent = meta.label;
+      next.textContent = '';
+    }
+
+    if (!state.reduce && card.dataset.variant !== 'D') {
+      pill.classList.add('is-settling');
+      later(card, () => pill.classList.remove('is-settling'), 720);
+    }
+  }
+
+  function transitionRow(card, mode) {
+    clearCardTimers(card);
+    const row = $('[data-row]', card);
+    const pill = $('[data-pill]', row);
+    const meta = META[mode];
+    const variant = card.dataset.variant;
+
+    row.classList.remove('row-running', 'row-pass', 'row-fail', 'row-error', 'is-flushing', 'is-stamping', 'is-flipping');
+    row.classList.add(meta.row);
+
+    if (state.reduce) {
+      applyPill(card, mode);
+      setScore(row, meta, variant);
+      return;
+    }
+
+    if (variant === 'D') {
+      row.classList.add('is-flipping');
+      row.classList.add('is-flushing');
+      later(card, () => applyPill(card, mode), 200);
+      later(card, () => {
+        row.classList.remove('is-flipping');
+        row.classList.remove('is-flushing');
+      }, 440);
+      later(card, () => setScore(row, meta, variant), 210);
+      return;
+    }
+
+    applyPill(card, mode);
+    setScore(row, meta, variant);
+
+    if (variant === 'C') {
+      row.classList.add('is-stamping');
+      later(card, () => row.classList.remove('is-stamping'), 400);
+    }
+
+    if (variant === 'B') {
+      row.classList.add('is-flushing');
+      later(card, () => row.classList.remove('is-flushing'), 1000);
+    }
+  }
+
+  function resetRow(card, instant = false) {
+    clearCardTimers(card);
+    const row = $('[data-row]', card);
+    const pill = $('[data-pill]', row);
+    const current = $('[data-current]', row);
+    const next = $('[data-next]', row);
+    const mark = $('[data-mark]', row);
+    const score = $('[data-score]', row);
+    const meta = META.running;
+
+    const scoreRaf = scoreRafs.get(score);
+    if (scoreRaf) window.cancelAnimationFrame(scoreRaf);
+    scoreRafs.delete(score);
+
+    row.classList.remove('row-running', 'row-pass', 'row-fail', 'row-error', 'is-flushing', 'is-stamping', 'is-flipping');
+    row.classList.add('row-running');
+    pill.classList.remove('tone-running', 'tone-pass', 'tone-fail', 'tone-error', 'is-switching', 'is-settling', 'mark-show');
+    pill.classList.add('tone-running');
+    current.textContent = meta.label;
+    next.textContent = '';
+    mark.textContent = '';
+    score.textContent = '—';
+    score.classList.remove('score-pass', 'score-fail', 'score-error', 'is-revealing', 'is-counting');
+    $('[data-dot]', row).classList.remove('is-pulsing');
+  }
+
+  function resetAll(instant = false) {
+    $$('.variant-card').forEach((card) => resetRow(card, instant));
+    updateReadout('running');
+  }
+
+  function updateReadout(mode) {
+    const readout = $('#readout');
+    if (!readout) return;
+    const meta = META[mode];
+    const label = mode === 'running' ? '等待下一次结果' : `执行中 → ${meta.label}`;
+    readout.innerHTML = `
+      <span class="now"><i style="background:${mode === 'running' ? '#6366f1' : mode === 'pass' ? '#10b981' : mode === 'fail' ? '#f43f5e' : '#f59e0b'}"></i>${label}</span>
+    `;
+  }
+
+  function play(mode, fromAuto = false) {
+    if (!fromAuto) stopAuto();
+    state.result = mode;
+    updateResultButtons();
+    $$('.variant-card').forEach((card) => transitionRow(card, mode));
+    updateReadout(mode);
+  }
+
+  function stopAuto() {
+    state.auto = false;
+    window.clearTimeout(autoTimer);
+    const checkbox = $('#autoPlay');
+    if (checkbox) checkbox.checked = false;
+  }
+
+  function scheduleAuto() {
+    window.clearTimeout(autoTimer);
+    if (!state.auto) return;
+    autoTimer = window.setTimeout(() => {
+      if (!state.auto) return;
+      resetAll(true);
+      autoTimer = window.setTimeout(() => {
+        if (!state.auto) return;
+        const mode = ORDER[state.autoIndex % ORDER.length];
+        state.autoIndex += 1;
+        play(mode, true);
+        autoTimer = window.setTimeout(() => {
+          if (!state.auto) return;
+          resetAll(true);
+          scheduleAuto();
+        }, 2250);
+      }, 650);
+    }, 250);
+  }
+
+  function updateResultButtons() {
+    $$('.result-btn').forEach((button) => {
+      button.classList.toggle('is-active', button.dataset.result === state.result);
+    });
+  }
+
+  function setupToolbar() {
+    $('#autoPlay').addEventListener('change', (event) => {
+      state.auto = event.target.checked;
+      if (state.auto) {
+        state.autoIndex = Math.max(0, ORDER.indexOf(state.result));
+        resetAll(true);
+        scheduleAuto();
+      } else {
+        window.clearTimeout(autoTimer);
+      }
+    });
+
+    $$('.result-btn').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.result = button.dataset.result;
+        updateResultButtons();
+        play(state.result);
+      });
+    });
+
+    $('#play').addEventListener('click', () => play(state.result));
+    $('#reset').addEventListener('click', () => {
+      stopAuto();
+      resetAll(true);
+    });
+
+    $('#reduceMotion').addEventListener('change', (event) => {
+      state.reduce = event.target.checked;
+      document.documentElement.classList.toggle('force-reduce', state.reduce);
+      document.documentElement.classList.toggle('force-motion', !state.reduce);
+      const hint = $('#reduceHint');
+      if (hint && reduceQuery.matches) {
+        hint.textContent = state.reduce
+          ? '已预览减少动效：只换色换字'
+          : '系统已开启减少动效，原型已强制播放';
+      }
+      if (state.reduce) resetAll(true);
+    });
+  }
+
+  function boot() {
+    const grid = $('#grid');
+    grid.innerHTML = VARIANTS.map(cardMarkup).join('');
+    setupToolbar();
+
+    const hint = $('#reduceHint');
+    if (reduceQuery.matches) {
+      document.documentElement.classList.add('force-motion');
+      if (hint) hint.hidden = false;
+    }
+
+    resetAll(true);
+    updateResultButtons();
+    state.auto = true;
+    state.autoIndex = 0;
+    scheduleAuto();
+  }
+
+  boot();
+</script>
+</body>
+</html>

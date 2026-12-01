@@ -29,6 +29,7 @@ import type {
   EnvPreviewResult,
   EnvVariable,
   EnvVariableInput,
+  ExecutionAnnotationPayload,
   ExecutionDetail,
   ExecutionListItem,
   ExecutionPassRate,
@@ -393,9 +394,23 @@ export const api = {
         active?: boolean
       },
     ) => http.put<BatchTask>(`/tasks/${id}/schedule`, payload),
+    updateRuntime: (
+      id: number,
+      payload: {
+        concurrency?: number
+        qps_limit?: number
+        retry_on_error?: boolean
+        max_error_retries?: number
+        retry_on_env_error?: boolean
+        max_env_retries?: number
+        retry_backoff_seconds?: number
+        enable_self_check?: boolean
+      },
+    ) => http.put<BatchTask>(`/tasks/${id}/runtime-config`, payload),
     abort: (id: number) => http.post<MessageResponse>(`/tasks/${id}/abort`),
     stopPlan: (id: number) => http.post<BatchTask>(`/tasks/${id}/stop-plan`),
     retryFailed: (id: number) => http.post<MessageResponse>(`/tasks/${id}/retry-failed`),
+    continueRounds: (id: number) => http.post<BatchTask>(`/tasks/${id}/continue-rounds`),
     resume: (id: number) => http.post<MessageResponse>(`/tasks/${id}/resume`),
     retryCase: (taskId: number, caseId: number) =>
       http.post<MessageResponse>(`/tasks/${taskId}/cases/${caseId}/retry`),
@@ -469,6 +484,8 @@ export const api = {
     environmentSummary: (query?: { days?: number }) =>
       http.get<ExecutionEnvironmentSummary>('/executions/environment-summary', query),
     get: (id: number) => http.get<ExecutionDetail>(`/executions/${id}`),
+    annotate: (id: number, payload: ExecutionAnnotationPayload) =>
+      http.patch<ExecutionDetail>(`/executions/${id}/annotation`, payload),
     raw: (id: number) => http.get<RawExecution>(`/executions/${id}/raw`),
   },
 

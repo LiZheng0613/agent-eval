@@ -8,6 +8,7 @@ from io import BytesIO
 
 from openpyxl import load_workbook
 
+from billing_qa.api.v1 import cases as cases_api
 from billing_qa.models.test_case import TestCase as CaseModel
 from billing_qa.services.io.case_history_report import (
     CASE_HISTORY_COLUMNS,
@@ -17,6 +18,7 @@ from billing_qa.services.io.case_history_report import (
     build_case_history_xlsx,
     summarize_case_history,
 )
+from billing_qa.services.io.streaming_excel import write_case_history_workbook
 
 
 def _case() -> CaseModel:
@@ -227,6 +229,51 @@ def test_build_case_history_workbook() -> None:
         for row in range(1, notes.max_row + 1)
     }
     assert "JSONL 不截断" in notes_map
+
+
+async def test_case_history_rows_uses_cursor_pagination(monkeypatch) -> None:
+    calls: list[tuple[int, int | None]] = []
+
+    async def fake_collect(db, case, *, include_sandbox, after_id=0, limit=None):
+        calls.append((after_id, limit))
+        if after_id == 0:
+            return [{"execution_id": 11}, {"execution_id": 12}]
+        if after_id == 12:
+            return [{"execution_id": 13}]
+        return []
+
+    monkeypatch.setattr(cases_api, "_collect_case_history_rows", fake_collect)
+    rows = [
+        row
+        async for row in cases_api.iter_case_history_rows(
+            None, _case(), include_sandbox=False, batch_size=2
+        )
+    ]
+    assert [row["execution_id"] for row in rows] == [11, 12, 13]
+    assert calls == [(0, 2), (12, 2)]
+
+
+async def test_streaming_case_history_workbook(tmp_path) -> None:
+    async def rows():
+        yield _row()
+        yield _row(execution_id=1002, status="失败", status_code="FAIL", pass_flag="否")
+
+    path = tmp_path / "history.xlsx"
+    await write_case_history_workbook(
+        str(path),
+        _case(),
+        rows(),
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 6, 12, 0, 0),
+        include_sandbox=False,
+        total_rows=2,
+    )
+    workbook = load_workbook(path)
+    assert workbook.sheetnames == ["执行概览", "历史执行明细", "口径说明"]
+    detail = workbook["历史执行明细"]
+    assert detail.max_row == 3
+    assert detail["A2"].value == 1
+    assert detail["A3"].value == 2
 
 
 def test_build_case_history_jsonl() -> None:

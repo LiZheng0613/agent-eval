@@ -79,12 +79,32 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = 60.0
     max_turns_hard_limit: int = 20
     repetition_similarity_threshold: float = 0.9
+    # ---------- 数据保留与清理 ----------
+    # 调用链原始重字段（请求/响应/SSE/工具调用/取数证据）保留天数。
+    # 到期只清空重字段，保留每轮 query/final_answer 对话文本。
+    trace_retention_days: int = 14
+    # 执行记录 + 轻量对话 + 裁判/事实的保留天数。
+    execution_retention_days: int = 30
+    # 历史批量任务保留天数；仍在启用的周期计划/未来定时任务不受此限制。
     task_retention_days: int = 30
+    cleanup_enabled: bool = True
+    cleanup_dry_run: bool = True
+    # 每日自动清理时刻（服务器本地时间，HH:MM）；默认凌晨低峰。
+    cleanup_run_at: str = "03:00"
+    cleanup_batch_size: int = 500
+    cleanup_max_batches_per_cycle: int = 200
+    cleanup_sleep_ms: int = 50
+    cleanup_lock_ttl_seconds: float = 3600.0
     # 统计接口（/stats/facts、/stats/overview）默认时间窗（天）：不传时间参数时
     # 只统计近 N 天，避免全库无界聚合随执行量线性变慢；显式传 since/until
     # 或 all_time=true 可覆盖（前端提供「全部」选项）。
     stats_default_window_days: int = 30
     schedule_poll_interval_seconds: float = 15.0
+    # 是否启动后台定时派发循环。测试环境可关闭，避免跨测试 app 生命周期的
+    # 全局调度器 tick 干扰手工启动/恢复断言。
+    schedule_dispatcher_enabled: bool = True
+    # 运行中任务刷新并发/QPS/重试配置的间隔（秒）
+    task_runtime_refresh_seconds: float = 5.0
     # 任务运行锁 TTL：多实例下实例崩溃后锁自然过期，允许其他实例接管续做
     task_run_lock_ttl_seconds: float = 60.0
 
@@ -95,9 +115,28 @@ class Settings(BaseSettings):
     # 每次重试前的基准退避秒数（指数递增并带随机抖动，上限 8s）
     llm_json_retry_backoff_seconds: float = 1.0
 
+    # ---------- MCP（个人自用 Streamable HTTP 接入）----------
+    # 是否启用并挂载 /mcp 端点
+    mcp_enabled: bool = True
+    # Streamable HTTP 端点路径（无尾斜杠，避免 POST /mcp 被 307 重定向）
+    mcp_path: str = "/mcp"
+    # 内部调用 /api/v1 的账号；留空回退 admin_username（严禁日志打印密码）
+    mcp_username: str = ""
+    mcp_password: str = ""
+    # 内部调用超时（兼容沙盒试跑、判分自检、数据清理与 AI 草稿）
+    mcp_internal_timeout_seconds: float = 120.0
+    # 原始报文与 JSONL 导出片段单次返回上限（字节）
+    mcp_raw_max_bytes: int = 16384
+    # xlsx 下载链接基址（可选）：留空回退 report_base_url。
+    # 无 Nginx 反代时建议填后端可达地址（如 http://<服务器内网IP>:8000），
+    # 否则纯静态前端地址下的 /api/v1/... 链接可能无法落到后端。
+    mcp_download_base_url: str = ""
+
     # ---------- Mock ----------
     mock_llm_base_url: str = "http://127.0.0.1:8001/v1"
     mock_target_base_url: str = "http://127.0.0.1:8002"
+    # 取数执行器 Mock（示范数据源 MOCK-CYPHER-TOOL 指向的地址）
+    mock_capability_base_url: str = "http://127.0.0.1:8003"
 
     # ---------- 报表导出 ----------
     # Excel 报表中「执行号 / Trace UID」超链接的平台基址（前端站点根地址）。

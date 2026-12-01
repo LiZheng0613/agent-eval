@@ -7,9 +7,11 @@ from billing_qa.models.capability import Capability, DataSource
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult, GoldQuery
+from billing_qa.models.maintenance import MaintenanceRun
 from billing_qa.models.model_config import ModelConfig
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from billing_qa.models.task import BatchTask
+from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.user import (
     SysAuditLog,
@@ -22,6 +24,7 @@ from billing_qa.models.user import (
 
 __all__ = [
     "BatchTask",
+    "CaseRetryRequest",
     "Caliber",
     "Capability",
     "CaseCandidate",
@@ -33,6 +36,7 @@ __all__ = [
     "GoldQuery",
     "GraderEval",
     "JudgeResult",
+    "MaintenanceRun",
     "ModelConfig",
     "PromptTemplate",
     "PromptTemplateVersion",

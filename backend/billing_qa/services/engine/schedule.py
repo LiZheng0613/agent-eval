@@ -89,7 +89,9 @@ def clone_for_run(plan: BatchTask, *, current: datetime | None = None) -> BatchT
         name=name,
         description=plan.description,
         status=TaskStatus.PENDING,
+        task_role="RUN",
         control_state=ControlState.RUNNING.value,
+        start_requested_at=now(),
         environment_id=plan.environment_id,
         case_ids=list(plan.case_ids or []),
         total_cases=plan.total_cases,
@@ -118,7 +120,9 @@ def clone_next_round(previous: BatchTask, *, plan_id: int, round_index: int) -> 
         name=round_task_name(previous.name, round_index, total),
         description=previous.description,
         status=TaskStatus.PENDING,
+        task_role="RUN",
         control_state=ControlState.RUNNING.value,
+        start_requested_at=now(),
         environment_id=previous.environment_id,
         case_ids=list(previous.case_ids or []),
         total_cases=previous.total_cases,
@@ -140,16 +144,33 @@ def clone_next_round(previous: BatchTask, *, plan_id: int, round_index: int) -> 
     )
 
 
-async def _latest_run_status(db, plan_id: int) -> str | None:
+async def _latest_run_state(
+    db, plan_id: int
+) -> tuple[str, int, int] | None:
+    """返回最近一次派生批次的（状态、轮次、总轮数）。
+
+    周期计划不能只看最近一条 status：上一轮 COMPLETED、下一轮尚未创建时，
+    最近一条仍是 COMPLETED，但整条当天批次还没跑完，此时不能触发下一次。
+    """
     row = (
         await db.execute(
-            select(BatchTask.status)
+            select(
+                BatchTask.status,
+                BatchTask.round_index,
+                BatchTask.repeat_rounds,
+            )
             .where(BatchTask.schedule_source_id == plan_id)
             .order_by(BatchTask.id.desc())
             .limit(1)
         )
-    ).scalar_one_or_none()
-    return str(row) if row else None
+    ).one_or_none()
+    if row is None:
+        return None
+    return (
+        str(row.status),
+        max(1, int(row.round_index or 1)),
+        max(1, int(row.repeat_rounds or 1)),
+    )
 
 
 def _plan_trigger_lock_name(plan: BatchTask) -> str:
@@ -211,30 +232,13 @@ async def run_due_tasks(reference: datetime | None = None) -> list[int]:
             continue
         try:
             async with SessionLocal() as plan_db:
-                plan = (
-                    await plan_db.execute(
-                        select(BatchTask)
-                        .where(BatchTask.id == int(plan_id))
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
-                if (
-                    plan is None
-                    or not plan.schedule_active
-                    or plan.next_run_at is None
-                    or plan.next_run_at > current
-                ):
-                    # 抢锁后重检：已被其他实例派发或被用户停用/改期，直接跳过
-                    continue
-                if plan.schedule_type == TaskScheduleType.SCHEDULED.value and (
-                    plan.status != TaskStatus.SCHEDULED.value
-                ):
-                    # 一次性计划已经离开 SCHEDULED（如已执行或已终止），清理触发点
-                    plan.next_run_at = None
-                    plan.schedule_active = False
-                    await plan_db.commit()
-                    continue
-                await _dispatch_plan(plan_db, plan, current, started)
+                await _dispatch_plan(
+                    plan_db,
+                    moment_stub,
+                    current,
+                    started,
+                    moment=expected_next_run,
+                )
         except Exception:
             logger.exception("派发到期计划失败 plan=%s", plan_id)
         finally:
@@ -244,49 +248,64 @@ async def run_due_tasks(reference: datetime | None = None) -> list[int]:
 
 
 async def _dispatch_plan(
-    db, plan: BatchTask, current: datetime, started: list[int]
+    db,
+    plan: BatchTask,
+    current: datetime,
+    started: list[int],
+    *,
+    moment: datetime | None = None,
 ) -> None:
-    """派发单个到期计划（调用方已持有派发锁与行锁）。"""
+    """派发单个到期计划（锁内重读并校验，保证多实例幂等）。"""
+    plan = await db.scalar(
+        select(BatchTask)
+        .where(BatchTask.id == plan.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if plan is None or moment is None:
+        return
+    if (
+        plan.next_run_at != moment
+        or not plan.schedule_active
+        or plan.status != TaskStatus.SCHEDULED.value
+    ):
+        # 其他实例已派发/计划已停止/触发时刻已推进：本次直接跳过。
+        return
+    if plan.schedule_type in PLAN_TYPES and getattr(plan, "task_role", None) == "RUN":
+        # 兼容测试/历史脏数据：计划类型行不应以 RUN 身份参与派发。
+        plan.task_role = "PLAN"
     if plan.schedule_type == TaskScheduleType.SCHEDULED.value:
         total = max(1, int(plan.repeat_rounds or 1))
+        # 指定时间计划：始终克隆独立执行行，计划行只保留配置。
+        run = clone_for_run(plan, current=current)
+        db.add(run)
+        await db.flush()
         plan.next_run_at = None
         plan.last_run_at = current
         plan.schedule_active = total > 1
-        if total > 1:
-            latest = await _latest_run_status(db, plan.id)
-            if latest in IN_FLIGHT_STATUSES:
-                await db.commit()
-                logger.warning(
-                    "多轮定时计划已有在途轮次，跳过重复派发 plan=%s status=%s",
-                    plan.id,
-                    latest,
-                )
-                return
-            run = clone_for_run(plan, current=current)
-            db.add(run)
-            await db.flush()
-            plan.status = TaskStatus.COMPLETED
-            plan.control_state = ControlState.FINISHED.value
-            plan.finished_at = current
-            await db.commit()
-            if await scheduler.start(run.id):
-                started.append(run.id)
-                logger.info(
-                    "连续多轮计划已启动第 1/%d 轮 plan=%s run=%s",
-                    total,
-                    plan.id,
-                    run.id,
-                )
-            return
-        plan.status = TaskStatus.PENDING
+        plan.status = TaskStatus.COMPLETED
+        plan.control_state = ControlState.FINISHED.value
+        plan.finished_at = current
         await db.commit()
-        if await scheduler.start(plan.id):
-            started.append(plan.id)
-            logger.info("定时任务已启动 task=%s(%s)", plan.id, plan.name)
+        await scheduler.publish_status(plan.id)
+        if await scheduler.start(run.id):
+            started.append(run.id)
+            logger.info(
+                "指定时间计划已启动第 1/%d 轮 plan=%s run=%s",
+                total,
+                plan.id,
+                run.id,
+            )
         return
 
-    latest = await _latest_run_status(db, plan.id)
-    if latest in IN_FLIGHT_STATUSES:
+    latest = await _latest_run_state(db, plan.id)
+    latest_status = latest[0] if latest else None
+    latest_round = latest[1] if latest else 0
+    latest_total = latest[2] if latest else 0
+    if latest_status in IN_FLIGHT_STATUSES or (
+        latest_status == TaskStatus.COMPLETED.value and latest_round < latest_total
+    ):
+        # 上一轮还没跑完，或当天多轮批次尚未跑满：跳过本次触发，避免周期任务堆叠。
         plan.next_run_at = compute_next_run(
             schedule_type=plan.schedule_type,
             schedule_time=plan.schedule_time or "00:00",
@@ -295,9 +314,11 @@ async def _dispatch_plan(
         )
         await db.commit()
         logger.warning(
-            "周期任务上一轮仍未结束，跳过本次触发 plan=%s status=%s next=%s",
+            "周期任务上一批次仍未结束，跳过本次触发 plan=%s status=%s round=%s/%s next=%s",
             plan.id,
-            latest,
+            latest_status,
+            latest_round,
+            latest_total,
             plan.next_run_at,
         )
         return
@@ -313,6 +334,7 @@ async def _dispatch_plan(
         base=current,
     )
     await db.commit()
+    await scheduler.publish_status(plan.id)
     if await scheduler.start(run.id):
         started.append(run.id)
         logger.info(
@@ -360,7 +382,10 @@ class ScheduleDispatcher:
             ("定时派发", self.tick),
             ("连续轮次链自愈", scheduler.resume_round_chains),
             ("孤儿计划批次自愈", scheduler.resume_orphaned_plan_runs),
+            ("待启动批次自愈", scheduler.resume_start_requested_runs),
+            ("单用例重试队列自愈", scheduler.resume_case_retries),
             ("中断任务接管自愈", scheduler.adopt_interrupted_tasks),
+            ("孤儿执行记录收口", scheduler.close_orphaned_executions),
         )
         while True:
             for label, action in steps:

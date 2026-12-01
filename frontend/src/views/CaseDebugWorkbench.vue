@@ -760,8 +760,13 @@ watch(
                 :title="selectedEnvironment?.name ?? '未绑定环境'"
               >
                 <option :value="null">未绑定</option>
-                <option v-for="env in environments" :key="env.id" :value="env.id" :title="env.name">
-                  {{ env.code }}
+                <option
+                  v-for="env in environments"
+                  :key="env.id"
+                  :value="env.id"
+                  :title="env.name"
+                >
+                  {{ env.name }}
                 </option>
               </select>
             </label>

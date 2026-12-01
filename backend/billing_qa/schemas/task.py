@@ -5,14 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from billing_qa.core.schedule_time import (
     normalize_local,
     normalize_weekdays,
     parse_time_text,
 )
-from billing_qa.models.enums import TaskScheduleType
+from billing_qa.models.enums import ExecutionIssueType, TaskScheduleType
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.common import ORMModel
 
@@ -90,12 +90,27 @@ class TaskScheduleUpdate(BaseModel):
     active: bool | None = None
 
 
+class TaskRuntimeUpdate(BaseModel):
+    """运行中任务的动态配置：下一轮/下一次尝试立即生效。"""
+
+    concurrency: int | None = Field(default=None, ge=1, le=20)
+    qps_limit: float | None = Field(default=None, gt=0, le=100)
+    retry_on_error: bool | None = None
+    max_error_retries: int | None = Field(default=None, ge=0, le=10)
+    retry_on_env_error: bool | None = None
+    max_env_retries: int | None = Field(default=None, ge=0, le=10)
+    retry_backoff_seconds: float | None = Field(default=None, ge=0, le=60)
+    enable_self_check: bool | None = None
+
+
 class TaskOut(ORMModel):
     id: int
     code: str
     name: str
     description: str | None
     status: str
+    task_role: str = "RUN"
+    available_actions: list[str] = Field(default_factory=list)
     control_state: str
     environment_id: int | None
     case_ids: list
@@ -136,6 +151,14 @@ class TaskOut(ORMModel):
     unfinished_cases: int = 0
     # 正在排队或执行中的单用例重试（用例 id 列表）
     retrying_cases: list[int] = Field(default_factory=list)
+    # 连续多轮/指定时间多轮计划的整条链聚合状态（非链根为 None）
+    chain_status: str | None = None
+    # 当前正在执行 / 排队的轮次任务 id（用于前端挂实时连接）
+    active_run_id: int | None = None
+    # 计划行当前正在执行/排队的派生批次状态（用于列表“运行中”口径）
+    active_run_status: str | None = None
+    # 已收口（完成 / 失败 / 终止）的轮次数
+    chain_finished_rounds: int = 0
 
 
 class CaseRetryRequest(BaseModel):
@@ -247,6 +270,14 @@ class TaskProgressEvent(BaseModel):
     max_turns_count: int
     metrics: TaskMetrics | None = None
     execution: CaseExecutionItem | None = None
+    # 周期/多轮计划归属：前端可据此把新派生的轮次挂回计划详情
+    schedule_source_id: int | None = None
+    round_index: int | None = None
+    repeat_rounds: int | None = None
+    # 计划配置变化（启用 / 停用 / 调整时间 / 后台触发推进 next_run_at）
+    schedule_active: bool | None = None
+    next_run_at: datetime | None = None
+    last_run_at: datetime | None = None
     # 排队中或执行中的单用例重试（仅 status / snapshot 事件携带）
     retrying_cases: list[int] | None = None
     message: str | None = None
@@ -280,6 +311,35 @@ class TurnTraceOut(ORMModel):
     created_at: datetime
 
 
+class ExecutionProgressEvent(BaseModel):
+    """单笔执行详情页的实时事件。
+
+    事件只携带页面增量所需的数据，避免每次刷新都重拉整份执行详情：
+
+    - ``snapshot``：建连快照，用于对账断线期间漏掉的轮次 / 终态；
+    - ``phase``：执行阶段（等待 Agent / 模拟用户 / 裁判 / 自检），只更新提示文案；
+    - ``turn``：新一轮已落库，携带完整轮次轨迹，前端直接追加；
+    - ``status``：执行进入终态，携带结果摘要，前端随后只做一次最终对账。
+    """
+
+    type: str
+    execution_id: int
+    status: str
+    phase: str | None = None
+    turn_index: int | None = None
+    turns_used: int | None = None
+    turn: TurnTraceOut | None = None
+    pass_flag: bool | None = None
+    total_score: float | None = None
+    termination_status: str | None = None
+    error_message: str | None = None
+    self_check_status: str | None = None
+    # 仅 snapshot 事件携带：用于判断断线期间是否漏了轮次
+    max_turns: int | None = None
+    turn_count: int | None = None
+    timestamp: datetime
+
+
 class JudgeResultOut(ORMModel):
     id: int
     model_config_id: int | None
@@ -294,6 +354,32 @@ class JudgeResultOut(ORMModel):
     prompt_tokens: int
     completion_tokens: int
     created_at: datetime
+
+
+class ExecutionAnnotationUpdate(BaseModel):
+    """人工标记执行结果：问题归属 + 根因 + 说明。
+
+    三项全部留空表示清除标记（``marked_by`` / ``marked_at`` 一并清空）。
+    """
+
+    manual_issue_type: ExecutionIssueType | None = None
+    manual_root_cause: str | None = Field(default=None, max_length=300)
+    manual_note: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("manual_issue_type", mode="before")
+    @classmethod
+    def _normalize_issue_type(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("manual_root_cause", "manual_note", mode="before")
+    @classmethod
+    def _trim_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            text = value.strip()
+            return text or None
+        return value
 
 
 class ExecutionListItem(BaseModel):
@@ -320,6 +406,12 @@ class ExecutionListItem(BaseModel):
     grading_mode: str | None = None
     lucky_pass: bool | None = None
     root_cause: str | None = None
+    # 人工标记：问题归属 / 根因 / 说明 / 标记人和时间
+    manual_issue_type: str | None = None
+    manual_root_cause: str | None = None
+    manual_note: str | None = None
+    marked_by: str | None = None
+    marked_at: datetime | None = None
     started_at: datetime
     finished_at: datetime | None
 

@@ -14,6 +14,10 @@ class QpsLimiter:
         self._next_at = 0.0
         self._lock = asyncio.Lock()
 
+    def set_qps(self, qps: float) -> None:
+        """运行态调整速率；已排队的等待不受影响，后续令牌按新间隔发放。"""
+        self.interval = 1.0 / max(qps, 0.001)
+
     async def acquire(self) -> None:
         async with self._lock:
             now = time.monotonic()

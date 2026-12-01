@@ -603,10 +603,29 @@ async function loadExecutions(silent = false): Promise<void> {
 
 // 历史记录由 WebSocket 事件驱动刷新：只处理当前用例的执行事件，并做节流。
 let liveReloadTimer: number | null = null
+let trendReloadTimer: number | null = null
+
+/** 用例终态会影响通过率 / 平均分 / 稳定性，完成事件后同步刷新趋势卡片。 */
+function scheduleTrendReload(): void {
+  const currentId = item.value?.id
+  if (!currentId || trendReloadTimer !== null) return
+  trendReloadTimer = window.setTimeout(async () => {
+    trendReloadTimer = null
+    if (item.value?.id !== currentId) return
+    try {
+      trend.value = await api.cases.trend(currentId)
+    } catch {
+      // 趋势是增强信息，失败时保留旧数据，由手动刷新兜底
+    }
+  }, 700)
+}
+
 function applyExecutionEvent(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
   const execution = event.execution
   if (!execution || execution.case_id !== item.value?.id) return
+  // 开始 / 完成都刷新历史列表；只有终态才影响趋势与通过率。
+  if (!['RUNNING', 'PENDING'].includes(execution.status)) scheduleTrendReload()
   if (liveReloadTimer !== null) return
   liveReloadTimer = window.setTimeout(() => {
     liveReloadTimer = null
@@ -614,7 +633,12 @@ function applyExecutionEvent(event: TaskProgressEvent): void {
   }, 600)
 }
 
-useTaskEventStream(applyExecutionEvent, { onOpen: () => void loadExecutions(true) })
+useTaskEventStream(applyExecutionEvent, {
+  onOpen: () => {
+    void loadExecutions(true)
+    scheduleTrendReload()
+  },
+})
 
 function changeExecutionPage(next: number): void {
   if (next < 1 || next > executionPageCount.value || next === executionPage.value) return
@@ -666,6 +690,10 @@ onBeforeUnmount(() => {
   if (liveReloadTimer !== null) {
     window.clearTimeout(liveReloadTimer)
     liveReloadTimer = null
+  }
+  if (trendReloadTimer !== null) {
+    window.clearTimeout(trendReloadTimer)
+    trendReloadTimer = null
   }
 })
 </script>
@@ -1093,14 +1121,23 @@ onBeforeUnmount(() => {
                 <tbody>
                   <tr v-for="run in executions" :key="run.id">
                     <td class="td">
-                      <button
-                        type="button"
-                        class="font-mono text-xs text-indigo-600 transition hover:text-indigo-800 hover:underline"
-                        title="查看执行详情"
-                        @click="openTrace(run.id)"
-                      >
-                        #{{ run.id }}
-                      </button>
+                      <div class="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="font-mono text-xs text-indigo-600 transition hover:text-indigo-800 hover:underline"
+                          title="查看执行详情"
+                          @click="openTrace(run.id)"
+                        >
+                          #{{ run.id }}
+                        </button>
+                        <span
+                          v-if="run.manual_issue_type || run.manual_root_cause || run.marked_at"
+                          class="flex-none rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[9px] font-medium text-amber-700"
+                          :title="run.manual_root_cause || '已人工标记'"
+                        >
+                          已标记
+                        </span>
+                      </div>
                       <p v-if="run.task_name" class="mt-0.5 max-w-[160px] truncate text-[11px] text-slate-500">
                         {{ truncate(run.task_name, 20) }}
                       </p>

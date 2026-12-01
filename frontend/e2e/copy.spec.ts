@@ -59,6 +59,7 @@ const TASK_RESET_FIELDS = new Set([
   'environment_name',
   'run_count',
   'unfinished_cases',
+  'available_actions',
 ])
 
 async function seedAuth(page: Page): Promise<void> {

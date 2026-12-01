@@ -226,6 +226,8 @@ export interface SessionStats {
 
 export interface TraceModel {
   turns: TurnVM[]
+  /** 用例类型是否为单轮（来自执行快照，运行中不会因轮次尚未到达而跳变） */
+  singleCase: boolean
   session: SessionStats
   selfCheck: SelfCheckResult | null
   /** 失败执行里 self_check = SKIPPED 的后端跳过原因；通过用例恒为 null，界面不展示自检内容 */
@@ -636,7 +638,19 @@ export function finishReasonOf(turn: TurnTrace | null | undefined): string {
 
 export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
   const turns = (detail?.turns ?? []).slice().sort((a, b) => a.turn_index - b.turn_index)
-  const single = turns.length === 1
+  // 用例类型必须来自执行时冻结的快照，不能只看 turns.length：
+  // 多轮用例执行到第 1 轮时只有一个 turn，按 turns.length 会被误判成单轮，
+  // 导致布局、规则归属和结论口径在后续轮次到达时发生跳变。
+  const caseType = str(detail?.case_snapshot?.case_type).toUpperCase()
+  const multiCase = caseType === 'STATIC_MULTI' || caseType === 'DYNAMIC_MULTI'
+  const snapshotTurnCount = Array.isArray(detail?.case_snapshot?.turns)
+    ? detail.case_snapshot.turns.length
+    : 0
+  const single =
+    caseType === 'SINGLE' ||
+    (!multiCase &&
+      snapshotTurnCount <= 1 &&
+      (turns.length === 1 || (turns.length === 0 && (detail?.max_turns ?? 1) <= 1)))
   const score = detail ? totalScoreOf(detail) : null
   const passLine = passLineOf(detail)
   const dimensions = detail ? dimensionsOf(detail) : []
@@ -833,6 +847,7 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
 
   return {
     turns: turnVMs,
+    singleCase: single,
     session,
     selfCheck,
     selfCheckSkipReason,

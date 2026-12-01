@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useConfirm } from '../composables/useConfirm'
+import { useTaskEventStream } from '../composables/useTaskEventStream'
 import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
 import { matchesAnyKeyword } from '../utils/search'
 import EmptyState from '../components/EmptyState.vue'
@@ -13,6 +14,7 @@ import StatusPill from '../components/StatusPill.vue'
 import BatchMonitor from './components/BatchMonitor.vue'
 import MultiRoundExportModal from './components/MultiRoundExportModal.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
+import TaskRuntimeConfigModal from './components/TaskRuntimeConfigModal.vue'
 import type {
   BatchTask,
   CaseExecutionItem,
@@ -27,6 +29,7 @@ import { readPageSize, savePageSize } from '../utils/pagination'
 import {
   canStopPlanTask,
   isPlanStopped,
+  isPlanTask,
   roundLabel,
   stripRoundSuffix,
   taskScheduleLabel,
@@ -45,6 +48,14 @@ const rootId = computed(() => Number(route.params.id))
 // 周期计划本身，以及当前展示的执行任务（普通任务就是自身，周期计划是选中的一次派生执行）
 const plan = ref<BatchTask | null>(null)
 const task = ref<BatchTask | null>(null)
+const RUNTIME_EDITABLE_STATUSES = new Set(['RUNNING', 'PENDING', 'SCHEDULED'])
+const runtimeConfigTarget = computed<BatchTask | null>(() => {
+  const current = task.value
+  if (current && RUNTIME_EDITABLE_STATUSES.has(current.status)) return current
+  const root = plan.value
+  if (root && RUNTIME_EDITABLE_STATUSES.has(root.status)) return root
+  return null
+})
 const metrics = ref<TaskMetrics | null>(null)
 const executions = ref<CaseExecutionItem[]>([])
 const retryCandidates = ref<TaskRetryCandidates | null>(null)
@@ -63,6 +74,7 @@ type ExecutionSort = '' | 'score_desc' | 'score_asc' | 'latency_desc' | 'latency
 const executionSort = ref<ExecutionSort>('')
 const live = ref(false)
 const showCopy = ref(false)
+const showRuntimeConfig = ref(false)
 const showRoundsExport = ref(false)
 const loading = ref(true)
 const notFound = ref(false)
@@ -85,6 +97,9 @@ let reconnectAttempts = 0
 let candidateRefreshTimer: number | null = null
 let terminalReloadTimer: number | null = null
 let pageReloadTimer: number | null = null
+let planReloadTimer: number | null = null
+let planReloadPreferLatest = false
+let lastExecutionLoadAt = 0
 let unmounted = false
 let detailSeq = 0
 let rootSeq = 0
@@ -111,7 +126,7 @@ function isPeriodic(task: BatchTask): boolean {
 function isMultiRunRoot(task: BatchTask): boolean {
   return (
     task.schedule_source_id == null &&
-    (isPeriodic(task) || (task.repeat_rounds ?? 1) > 1)
+    (isPlanTask(task) || (task.repeat_rounds ?? 1) > 1)
   )
 }
 
@@ -128,11 +143,13 @@ const planHeading = computed(() => {
   return '连续多轮任务'
 })
 const planRounds = computed(() => Math.max(1, plan.value?.repeat_rounds ?? 1))
+/** 链根展示状态：不能直接拿根行 status（第 1 轮结束根行会是 COMPLETED）。 */
+const planDisplayStatus = computed(() => plan.value?.chain_status ?? plan.value?.status ?? '')
 const planHint = computed(() => {
   const current = plan.value
   if (!current) return ''
   if (planStopped.value) {
-    return '计划已停止，不再自动触发或继续轮次；已生成的执行记录不受影响。'
+    return '计划已停止，后续触发已取消，当前批次已终止；已生成的执行记录保留。'
   }
   if (!isSchedulePlan.value) {
     return planRounds.value > 1
@@ -227,6 +244,15 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
     runs.value = data.items
     runsTotal.value = data.total
     runsSummary.value = data.summary
+    const hasActiveOnPage = data.items.some((item) =>
+      ['RUNNING', 'PENDING'].includes(item.status),
+    )
+    if (preferLatest && !hasActiveOnPage && runsPage.value !== 1) {
+      // 当前页没有活动轮次：回到第一页再找一次，避免新轮次开始后页面不跟随。
+      runsPage.value = 1
+      runsLoading.value = false
+      return await loadRuns(true)
+    }
     const onPage = data.items.some((item) => item.id === selectedRunId.value)
     if (preferLatest || !onPage) {
       const preferred =
@@ -266,6 +292,7 @@ async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void>
   metrics.value = taskMetrics
   executions.value = executionPageData.items
   executionTotal.value = executionPageData.total
+  lastExecutionLoadAt = Date.now()
   retryCandidates.value = candidates
   patchRun(detail)
   syncLive(detail)
@@ -361,13 +388,17 @@ function applyEvent(event: TaskProgressEvent): void {
 
   if (event.execution) {
     const next = event.execution
-    if (next.source === 'RETRY' && task.value.retrying_cases?.length) {
+    const executionFinished = !['RUNNING', 'PENDING'].includes(next.status)
+    // 单用例重试完成时后端会推送该用例的最新执行结果，同步移除「重试中」
+    // 标记；开始执行的 RUNNING 事件不能提前移除，否则按钮会误判为可再次重试。
+    if (next.source === 'RETRY' && executionFinished && task.value?.retrying_cases?.length) {
       task.value.retrying_cases = task.value.retrying_cases.filter(
         (id) => id !== next.case_id,
       )
       patchRun({ ...task.value })
     }
-    if (next.source === 'RETRY') scheduleCandidateRefresh()
+    // 用例重试结束后更新「按状态勾选」的候选清单（合并短时间内的多次完成事件）。
+    if (next.source === 'RETRY' && executionFinished) scheduleCandidateRefresh()
     const visible = matchesExecutionFilters(next)
     if (executionPage.value > 1) {
       // 非第 1 页不做头部强插（避免挤掉本页行并虚增 executionTotal），就地更新已在本页的行或节流重拉
@@ -427,22 +458,137 @@ function applyEvent(event: TaskProgressEvent): void {
 
   if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
     disconnectSocket()
-    if (terminalReloadTimer !== null) window.clearTimeout(terminalReloadTimer)
-    terminalReloadTimer = window.setTimeout(() => {
-      terminalReloadTimer = null
-      if (unmounted) return
-      if (isPeriodicPlan.value) {
-        void loadRuns().then(() => {
-          if (!unmounted && task.value?.id === currentTaskId) {
-            void loadTaskDetail(currentTaskId)
-          }
-        })
-      } else {
+    if (isPeriodicPlan.value) {
+      // 多轮/周期计划：切到下一轮（RUNNING/PENDING 优先），不能停在刚结束的这一轮。
+      schedulePlanReload(true)
+    } else {
+      if (terminalReloadTimer !== null) window.clearTimeout(terminalReloadTimer)
+      terminalReloadTimer = window.setTimeout(() => {
+        terminalReloadTimer = null
+        if (unmounted) return
         void loadRoot()
-      }
-    }, 500)
+      }, 500)
+    }
   }
 }
+
+function applyTaskSummary(event: TaskProgressEvent): void {
+  const current = task.value
+  if (!current || event.task_id !== current.id) return
+  if (event.status) current.status = event.status
+  if (event.control_state) current.control_state = event.control_state
+  if (typeof event.finished_cases === 'number') current.finished_cases = event.finished_cases
+  if (typeof event.total_cases === 'number') current.total_cases = event.total_cases
+  if (typeof event.pass_count === 'number') current.pass_count = event.pass_count
+  if (typeof event.fail_count === 'number') current.fail_count = event.fail_count
+  if (typeof event.error_count === 'number') current.error_count = event.error_count
+  if (typeof event.max_turns_count === 'number') current.max_turns_count = event.max_turns_count
+  if (event.retrying_cases) current.retrying_cases = event.retrying_cases
+  if (event.schedule_active !== undefined && event.schedule_active !== null) {
+    current.schedule_active = event.schedule_active
+  }
+  if (event.next_run_at !== undefined) current.next_run_at = event.next_run_at
+  if (event.last_run_at !== undefined) current.last_run_at = event.last_run_at
+  patchRun({ ...current })
+}
+
+async function reloadPlanAndRuns(preferLatest: boolean): Promise<void> {
+  const current = plan.value
+  if (!current) return
+  try {
+    plan.value = await api.tasks.get(current.id)
+  } catch {
+    // 计划详情刷新失败不阻塞轮次列表；链状态保持上一次值
+  }
+  await loadRuns(preferLatest)
+}
+
+function schedulePlanReload(preferLatest = false): void {
+  if (unmounted) return
+  if (preferLatest) planReloadPreferLatest = true
+  if (planReloadTimer !== null) return
+  planReloadTimer = window.setTimeout(() => {
+    planReloadTimer = null
+    const prefer = planReloadPreferLatest
+    planReloadPreferLatest = false
+    void reloadPlanAndRuns(prefer)
+  }, 250)
+}
+
+/**
+ * 全局任务流：计划详情页常驻订阅，负责发现「新派生出的一轮」并把页面切过去。
+ * 单轮任务的明细仍由每任务 WS 推送；这里只做计划级聚合与再挂接。
+ */
+function applyPlanEvent(event: TaskProgressEvent): void {
+  if (!event || event.type === 'ping') return
+  const currentPlan = plan.value
+  if (!currentPlan) {
+    if (event.task_id !== task.value?.id) return
+    applyTaskSummary(event)
+    // 完成页没有每任务连接时，任务终态事件（含孤儿执行收口）也补一次详情对账。
+    if (
+      !socket &&
+      event.status &&
+      ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status) &&
+      task.value
+    ) {
+      void loadTaskDetail(task.value.id)
+    }
+    // 完成页被其他入口重新启动（续做 / 失败重跑 / 立即执行）时重新挂上每任务 WS
+    if (event.status && ['RUNNING', 'PENDING'].includes(event.status) && task.value) {
+      // 从结束态被重新拉起时，强制让建连后的执行列表对账生效。
+      lastExecutionLoadAt = 0
+      syncLive({ ...task.value, status: event.status })
+    }
+    return
+  }
+
+  const belongs =
+    event.task_id === currentPlan.id || event.schedule_source_id === currentPlan.id
+  if (!belongs) return
+
+  const index = runs.value.findIndex((run) => run.id === event.task_id)
+  if (index < 0) {
+    // 新派生的轮次会先来任务级事件；用例级事件可能来自分页外的轮次，不触发整体重拉。
+    if (!event.execution) schedulePlanReload(true)
+    return
+  }
+  const current = runs.value[index]
+  const nextStatus = event.status ?? current.status
+  const transition = nextStatus !== current.status
+  runs.value.splice(index, 1, {
+    ...current,
+    status: nextStatus,
+    control_state: event.control_state ?? current.control_state,
+    finished_cases: event.finished_cases ?? current.finished_cases,
+    total_cases: event.total_cases ?? current.total_cases,
+    pass_count: event.pass_count ?? current.pass_count,
+    fail_count: event.fail_count ?? current.fail_count,
+    error_count: event.error_count ?? current.error_count,
+    max_turns_count: event.max_turns_count ?? current.max_turns_count,
+    retrying_cases: event.retrying_cases ?? current.retrying_cases,
+  })
+  if (transition) schedulePlanReload(true)
+}
+
+useTaskEventStream(applyPlanEvent, {
+  onOpen: () => {
+    if (loading.value) return
+    // 连接建立 / 断线恢复后对账一次：期间可能已经派生或完成了轮次，
+    // 优先切到当前 RUNNING / PENDING 的轮次。
+    if (plan.value) {
+      schedulePlanReload(true)
+    } else if (
+      task.value &&
+      !socket &&
+      Date.now() - lastExecutionLoadAt > 1500
+    ) {
+      // 普通任务页若没有每任务连接（已结束 / 被重新拉起），由全局流补一次详情。
+      void loadTaskDetail(task.value.id)
+    }
+  },
+})
+
 
 function connectSocket(id: number): void {
   if (!getToken()) return
@@ -456,6 +602,11 @@ function connectSocket(id: number): void {
       if (socket !== ws) return
       live.value = true
       reconnectAttempts = 0
+      // 建连/断线窗口内可能已经开始的新用例：补一次执行列表对账，
+      // 避免只看到完成事件、看不到「执行中」。
+      if (task.value?.id === id && Date.now() - lastExecutionLoadAt > 1500) {
+        void loadExecutions(id)
+      }
     }
     ws.onmessage = (message) => {
       if (socket !== ws) return
@@ -482,7 +633,12 @@ function connectSocket(id: number): void {
         notifyAuthExpired()
         return
       }
-      if (event.code === 4403 || event.code === 4404) return
+      if (event.code === 4403) return
+      if (event.code === 4404) {
+        // 任务被清理 / 删除：刷新根详情进入“不存在”态，不再重连。
+        void loadRoot()
+        return
+      }
       scheduleReconnect()
     }
   } catch {
@@ -541,6 +697,7 @@ async function loadExecutions(id: number): Promise<void> {
     if (seq !== execSeq || task.value?.id !== id) return
     executions.value = pageData.items
     executionTotal.value = pageData.total
+    lastExecutionLoadAt = Date.now()
   } catch (exc) {
     if (seq === execSeq) reportError(exc)
   }
@@ -575,6 +732,16 @@ function openCopy(): void {
 
 function onCopied(created: BatchTask): void {
   void router.push({ name: 'task-detail', params: { id: String(created.id) } })
+}
+
+function openRuntimeConfig(): void {
+  if (!runtimeConfigTarget.value) return
+  showRuntimeConfig.value = true
+}
+
+function onRuntimeUpdated(updated: BatchTask): void {
+  if (task.value?.id === updated.id) task.value = updated
+  if (plan.value?.id === updated.id) plan.value = updated
 }
 
 async function refresh(): Promise<void> {
@@ -736,6 +903,48 @@ async function retryCases(caseIds: number[]): Promise<void> {
   }
 }
 
+async function retryFailedTask(): Promise<void> {
+  if (!task.value) return
+  const ok = await confirm({
+    title: '失败重跑',
+    message: '确定重跑当前批次中失败/异常/已终止的用例吗？',
+    detail: '已通过的结果会保留；重跑完成后按最新结果重新计算指标。',
+    confirmText: '开始重跑',
+  })
+  if (!ok) return
+  try {
+    const result = await api.tasks.retryFailed(task.value.id)
+    toast.success(result.message)
+    await loadTaskDetail(task.value.id)
+    if (isPeriodicPlan.value) void loadRuns()
+  } catch (exc) {
+    reportError(exc)
+  }
+}
+
+async function continueRoundsTask(): Promise<void> {
+  if (!task.value) return
+  const ok = await confirm({
+    title: '继续剩余轮次',
+    message: '确定跳过当前失败轮，继续执行剩余轮次吗？',
+    detail: '失败轮的结果会保留，不会重跑；后续轮次从下一轮开始。',
+    confirmText: '继续',
+    tone: 'warning',
+  })
+  if (!ok) return
+  try {
+    const next = await api.tasks.continueRounds(task.value.id)
+    toast.success(`已继续执行：${next.code}`)
+    if (plan.value) {
+      await loadRuns(true)
+    } else {
+      await loadTaskDetail(next.id)
+    }
+  } catch (exc) {
+    reportError(exc)
+  }
+}
+
 async function resumeTask(): Promise<void> {
   if (!task.value) return
   const unfinished = task.value.unfinished_cases ?? 0
@@ -853,7 +1062,7 @@ async function stopPlan(): Promise<void> {
   const ok = await confirm({
     title: '停止计划',
     message: `确定停止计划「${target.name}」吗？`,
-    detail: '停止后不再自动触发；连续多轮计划会同时终止尚未完成的轮次，已生成的执行记录保留。',
+    detail: '停止后将不再触发后续批次，并终止当前正在执行/排队的批次；已生成的执行记录保留。',
     confirmText: '停止',
     tone: 'warning',
   })
@@ -917,6 +1126,10 @@ watch(
 onBeforeUnmount(() => {
   unmounted = true
   disconnectSocket()
+  if (planReloadTimer !== null) {
+    window.clearTimeout(planReloadTimer)
+    planReloadTimer = null
+  }
 })
 </script>
 
@@ -949,6 +1162,14 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <button class="btn-ghost" :disabled="!plan && !task" @click="refresh">刷新</button>
+        <button
+          v-if="runtimeConfigTarget && auth.can('task:stop')"
+          class="btn-ghost"
+          title="运行中调整并发、QPS、重试次数与自检开关"
+          @click="openRuntimeConfig"
+        >
+          运行态调整
+        </button>
         <button
           v-if="auth.can('task:create')"
           class="btn-ghost"
@@ -992,8 +1213,18 @@ onBeforeUnmount(() => {
               >
                 连续 {{ planRounds }} 轮
               </span>
+              <span
+                v-if="plan.chain_status && planRounds > 1"
+                class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] tabular-nums text-slate-600"
+              >
+                <Transition name="round-value" mode="out-in">
+                  <span :key="`${plan.chain_finished_rounds ?? 0}/${planRounds}`">
+                    轮次 {{ plan.chain_finished_rounds ?? 0 }}/{{ planRounds }}
+                  </span>
+                </Transition>
+              </span>
               <StatusPill
-                :status="planStopped ? 'ABORTED' : plan.status"
+                :status="planDisplayStatus"
                 :label="planStopped ? '已停止' : null"
               />
             </div>
@@ -1002,7 +1233,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
-              v-if="auth.can('task:create') && isSchedulePlan && planActive"
+              v-if="auth.can('task:create') && isSchedulePlan && (plan.available_actions ? plan.available_actions.includes('run_now') : planActive)"
               class="btn-primary btn-xs"
               @click="runPlanNow"
             >
@@ -1016,7 +1247,7 @@ onBeforeUnmount(() => {
               启动
             </button>
             <button
-              v-if="auth.can('task:create') && isSchedulePlan && !planActive && plan.status === 'ABORTED'"
+              v-if="auth.can('task:create') && isSchedulePlan && !planActive && plan.available_actions?.includes('enable_plan')"
               class="btn-ghost btn-xs"
               @click="togglePlan(true)"
             >
@@ -1137,7 +1368,7 @@ onBeforeUnmount(() => {
                 <th class="th text-right">操作</th>
               </tr>
             </thead>
-            <tbody>
+            <TransitionGroup tag="tbody" name="run-list">
               <tr
                 v-for="run in runs"
                 :key="run.id"
@@ -1163,7 +1394,10 @@ onBeforeUnmount(() => {
                 <td class="td">
                   <div class="flex items-center gap-2">
                     <div class="h-1.5 w-20 overflow-hidden rounded-full bg-slate-100">
-                      <div class="h-full rounded-full bg-indigo-500" :style="{ width: `${runProgress(run)}%` }" />
+                      <div
+                        class="h-full rounded-full bg-indigo-500 transition-[width] duration-300 ease-out"
+                        :style="{ width: `${runProgress(run)}%` }"
+                      />
                     </div>
                     <span class="text-[11px] tabular-nums text-slate-600">
                       {{ run.finished_cases }}/{{ run.total_cases }}
@@ -1179,7 +1413,7 @@ onBeforeUnmount(() => {
                   </button>
                 </td>
               </tr>
-            </tbody>
+            </TransitionGroup>
           </table>
           <EmptyState
             v-if="!runsLoading && runs.length === 0"
@@ -1202,47 +1436,51 @@ onBeforeUnmount(() => {
         />
       </section>
 
-      <!-- 选中批次的逐用例结果 -->
-      <div v-if="task" class="space-y-2">
-        <p class="text-[11px] text-slate-500">
-          当前查看：
-          <span class="font-mono text-slate-700">{{ task.code }}</span>
-          <span class="ml-1">{{ task.name }}</span>
-        </p>
-        <BatchMonitor
-          :task="task"
-          :metrics="metrics"
-          :executions="executions"
-          :live="live"
-          :execution-total="executionTotal"
-          :execution-page="executionPage"
-          :execution-page-size="executionPageSize"
-          :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
-          :latest-per-case="latestPerCase"
-          :execution-status="executionStatus"
-          :execution-keyword="executionKeyword"
-          :execution-min-score="executionMinScore"
-          :execution-max-score="executionMaxScore"
-          :execution-sort="executionSort"
-          :exporting="exporting"
-          :retry-candidates="retryCandidates"
-          @start="startTask"
-          @abort="abortTask"
-          @resume="resumeTask"
-          @run-now="runPlanNow"
-          @stop-plan="stopPlan"
-          @toggle-plan="togglePlan"
-          @select-execution="openExecution"
-          @open-case="openCaseDetail"
-          @retry-case="retryCase"
-          @retry-cases="retryCases"
-          @page-change="changeExecutionPage"
-          @page-size-change="changeExecutionPageSize"
-          @mode-change="changeMode"
-          @filter-change="applyExecutionFilters"
-          @export="exportResults"
-        />
-      </div>
+      <!-- 选中批次的逐用例结果：切换轮次时轻微淡入 -->
+      <Transition name="run-switch" mode="out-in">
+        <div v-if="task" :key="task.id" class="space-y-2">
+          <p class="text-[11px] text-slate-500">
+            当前查看：
+            <span class="font-mono text-slate-700">{{ task.code }}</span>
+            <span class="ml-1">{{ task.name }}</span>
+          </p>
+          <BatchMonitor
+            :task="task"
+            :metrics="metrics"
+            :executions="executions"
+            :live="live"
+            :execution-total="executionTotal"
+            :execution-page="executionPage"
+            :execution-page-size="executionPageSize"
+            :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
+            :latest-per-case="latestPerCase"
+            :execution-status="executionStatus"
+            :execution-keyword="executionKeyword"
+            :execution-min-score="executionMinScore"
+            :execution-max-score="executionMaxScore"
+            :execution-sort="executionSort"
+            :exporting="exporting"
+            :retry-candidates="retryCandidates"
+            @start="startTask"
+            @abort="abortTask"
+            @resume="resumeTask"
+            @retry-failed="retryFailedTask"
+            @continue-rounds="continueRoundsTask"
+            @run-now="runPlanNow"
+            @stop-plan="stopPlan"
+            @toggle-plan="togglePlan"
+            @select-execution="openExecution"
+            @open-case="openCaseDetail"
+            @retry-case="retryCase"
+            @retry-cases="retryCases"
+            @page-change="changeExecutionPage"
+            @page-size-change="changeExecutionPageSize"
+            @mode-change="changeMode"
+            @filter-change="applyExecutionFilters"
+            @export="exportResults"
+          />
+        </div>
+      </Transition>
     </template>
 
     <template v-else-if="task">
@@ -1266,6 +1504,8 @@ onBeforeUnmount(() => {
         @start="startTask"
         @abort="abortTask"
         @resume="resumeTask"
+        @retry-failed="retryFailedTask"
+        @continue-rounds="continueRoundsTask"
         @run-now="runPlanNow"
         @stop-plan="stopPlan"
         @toggle-plan="togglePlan"
@@ -1283,6 +1523,11 @@ onBeforeUnmount(() => {
   </div>
 
   <TaskCreateModal v-model="showCopy" :copy-from="plan ?? task" @created="onCopied" />
+  <TaskRuntimeConfigModal
+    v-model="showRuntimeConfig"
+    :task="runtimeConfigTarget"
+    @updated="onRuntimeUpdated"
+  />
   <!-- 多轮报表：计划视图用计划根，子批次视图由后端自动解析到所属计划 -->
   <MultiRoundExportModal v-model="showRoundsExport" :task="plan ?? task" />
 </template>

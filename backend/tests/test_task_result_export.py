@@ -8,6 +8,7 @@ from io import BytesIO
 
 from openpyxl import load_workbook
 
+from billing_qa.api.v1 import tasks as tasks_api
 from billing_qa.models.task import BatchTask
 from billing_qa.schemas.task import StatusDistribution, TaskMetrics
 from billing_qa.services.io.execution_excel import (
@@ -20,6 +21,7 @@ from billing_qa.services.io.execution_jsonl import (
     JSONL_SCHEMA_VERSION,
     build_task_results_jsonl,
 )
+from billing_qa.services.io.streaming_excel import write_task_results_workbook
 
 
 def _task() -> BatchTask:
@@ -274,6 +276,120 @@ def test_self_check_fields_exported() -> None:
     assert overview_map["追问自检已追问数"] == 1
     assert overview_map["追问自检未触发数"] == 0
     assert overview_map["追问自检失败数"] == 0
+
+
+def test_annotation_fields_exported() -> None:
+    row = _row(
+        status="失败",
+        status_code="FAIL",
+        pass_flag="否",
+        manual_issue_type="系统问题",
+        manual_root_cause="取数工具缺表",
+        manual_note="已确认底层视图未同步，提单 DEF-001",
+        marked_by="tester",
+        marked_at="2026-01-02 12:00:00",
+    )
+    content = build_task_results_xlsx(
+        _task(), _metrics(), [row], include_raw=True
+    )
+    workbook = load_workbook(BytesIO(content))
+
+    results = workbook["用例结果"]
+    headers = [cell.value for cell in results[1]]
+    assert "人工问题归属" in headers
+    assert "人工根因" in headers
+    assert "人工标记说明" in headers
+    assert results.cell(row=2, column=headers.index("人工问题归属") + 1).value == "系统问题"
+    assert results.cell(row=2, column=headers.index("人工根因") + 1).value == "取数工具缺表"
+    assert results.cell(row=2, column=headers.index("标记人") + 1).value == "tester"
+
+    issues = workbook["问题清单"]
+    issue_headers = [cell.value for cell in issues[1]]
+    assert issue_headers.index("人工根因") == issue_headers.index("失败根因") + 2
+    assert issues.cell(row=2, column=issue_headers.index("人工根因") + 1).value == "取数工具缺表"
+
+    raw = workbook["原始明细"]
+    raw_headers = [cell.value for cell in raw[1]]
+    assert raw.cell(row=2, column=raw_headers.index("人工标记说明") + 1).value == row["manual_note"]
+
+    content_jsonl = build_task_results_jsonl(_task(), _metrics(), [row])
+    record = _parse_jsonl(content_jsonl)[1]
+    assert record["manual_issue_type"] == "系统问题"
+    assert record["manual_root_cause"] == "取数工具缺表"
+    assert record["manual_note"] == row["manual_note"]
+    assert record["marked_by"] == "tester"
+    assert record["marked_at"] == "2026-01-02 12:00:00"
+
+
+async def test_task_result_rows_uses_cursor_pagination(monkeypatch) -> None:
+    """流式行生成器按 after_id + limit 分批取数，不会一次取全量。"""
+    calls: list[tuple[int, int | None]] = []
+
+    async def fake_collect(db, task, *, latest_per_case, after_id=0, limit=None, compact=False):
+        calls.append((after_id, limit))
+        if after_id == 0:
+            return [{"execution_id": 1}, {"execution_id": 2}]
+        if after_id == 2:
+            return [{"execution_id": 3}]
+        return []
+
+    monkeypatch.setattr(tasks_api, "_collect_task_results", fake_collect)
+    rows = [
+        row
+        async for row in tasks_api.iter_task_result_rows(
+            None, _task(), latest_per_case=True, batch_size=2
+        )
+    ]
+    assert [row["execution_id"] for row in rows] == [1, 2, 3]
+    # 第二批已不足 batch_size，生成器停止，不再发出空查询。
+    assert calls == [(0, 2), (2, 2)]
+
+
+async def test_streaming_task_results_workbook(tmp_path) -> None:
+    """大数据量 write-only 导出仍保留核心工作表、列与序号。"""
+
+    async def rows():
+        yield _row()
+        yield _row(
+            execution_id=1002,
+            case_id=2,
+            case_code="DEMO-002",
+            status="失败",
+            status_code="FAIL",
+            pass_flag="否",
+        )
+
+    path = tmp_path / "stream.xlsx"
+    await write_task_results_workbook(
+        str(path),
+        _task(),
+        _metrics(),
+        rows(),
+        environment_name="QA 环境",
+        scope_label="用例最新",
+        exported_by="admin",
+        exported_at=datetime(2026, 1, 2, 11, 0, 0),
+        include_raw=True,
+        total_rows=2,
+    )
+    workbook = load_workbook(path)
+    assert workbook.sheetnames == [
+        "执行概览",
+        "问题清单",
+        "用例结果",
+        "原始明细",
+        "口径说明",
+    ]
+    results = workbook["用例结果"]
+    headers = [cell.value for cell in results[1]]
+    assert results.max_row == 3
+    assert results.cell(row=3, column=headers.index("用例编号") + 1).value == "DEMO-002"
+    assert results["A2"].value == 1
+    assert results["A3"].value == 2
+
+    issues = workbook["问题清单"]
+    assert issues.max_row == 2
+    assert issues["A2"].value == 1
 
 
 def test_build_task_results_workbook_without_rows() -> None:

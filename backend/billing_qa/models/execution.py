@@ -33,6 +33,8 @@ class ExecutionRecord(Base):
         Index("ix_execution_task_case", "task_id", "case_id", "id"),
         # 大盘通过率 / 时延 / 趋势等全窗口聚合按时间窗过滤
         Index("ix_execution_started", "started_at"),
+        # 数据清理按完成时间筛选过期执行
+        Index("ix_execution_finished", "finished_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -86,6 +88,16 @@ class ExecutionRecord(Base):
     self_check: Mapped[dict | None] = mapped_column(
         JSON, comment="追问自检结果（状态/触发原因/会话/Prompt/结论）"
     )
+    # ---- 人工标记（执行完成后由人工补充根因 / 问题归属，供复盘与导出）----
+    manual_issue_type: Mapped[str | None] = mapped_column(
+        String(16), comment="人工问题归属：CASE/SYSTEM/ENVIRONMENT/DATA/PROMPT/UNKNOWN"
+    )
+    manual_root_cause: Mapped[str | None] = mapped_column(
+        String(300), comment="人工根因（自由文本）"
+    )
+    manual_note: Mapped[str | None] = mapped_column(Text, comment="人工标记说明")
+    marked_by: Mapped[str | None] = mapped_column(String(64), comment="最近标记人")
+    marked_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近标记时间")
 
     turns: Mapped[list[TurnTrace]] = relationship(
         back_populates="execution",

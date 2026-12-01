@@ -1035,7 +1035,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <SelectButton />
               <option :value="null">选择契约用例</option>
               <option v-for="item in factCases" :key="item.id" :value="item.id">
-                {{ item.code }} · {{ item.name }}
+                {{ item.name }} · {{ item.code }}
               </option>
             </select>
           </div>

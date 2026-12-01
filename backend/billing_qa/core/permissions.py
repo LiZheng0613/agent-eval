@@ -33,6 +33,7 @@ class PermissionCode(StrEnum):
     EXECUTION_READ = "execution:read"
     EXECUTION_RETRY = "execution:retry"
     EXECUTION_EXPORT = "execution:export"
+    EXECUTION_ANNOTATE = "execution:annotate"
 
     PROMPT_READ = "prompt:read"
     PROMPT_WRITE = "prompt:write"
@@ -70,6 +71,9 @@ class PermissionCode(StrEnum):
     ROLE_ASSIGN = "role:assign"
 
     AUDIT_READ = "audit:read"
+
+    MAINTENANCE_READ = "maintenance:read"
+    MAINTENANCE_WRITE = "maintenance:write"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +117,14 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.EXECUTION_READ, "查看执行结果", "execution", "read", "查看执行追踪与 Trace", 300),
     _p(PermissionCode.EXECUTION_RETRY, "重试执行", "execution", "retry", "重试失败用例", 301),
     _p(PermissionCode.EXECUTION_EXPORT, "导出执行结果", "execution", "export", "导出执行明细", 302),
+    _p(
+        PermissionCode.EXECUTION_ANNOTATE,
+        "标记执行结果",
+        "execution",
+        "annotate",
+        "人工标记失败根因与问题归属",
+        303,
+    ),
     _p(PermissionCode.PROMPT_READ, "查看 Prompt", "prompt", "read", "查看模板与版本", 400),
     _p(PermissionCode.PROMPT_WRITE, "编辑 Prompt", "prompt", "write", "新建版本与修改模板", 401),
     _p(PermissionCode.PROMPT_ROLLBACK, "回滚 Prompt", "prompt", "rollback", "回滚模板版本", 402),
@@ -140,6 +152,8 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.ROLE_WRITE, "管理角色", "role", "write", "创建、修改角色与权限", 1301),
     _p(PermissionCode.ROLE_ASSIGN, "分配角色", "role", "assign", "给用户分配角色", 1302),
     _p(PermissionCode.AUDIT_READ, "查看审计日志", "audit", "read", "查看登录与操作审计", 1400),
+    _p(PermissionCode.MAINTENANCE_READ, "查看数据治理", "maintenance", "read", "查看库容、保留策略与清理记录", 1500),
+    _p(PermissionCode.MAINTENANCE_WRITE, "执行数据清理", "maintenance", "write", "预览或执行数据清理", 1501),
 )
 
 
@@ -189,6 +203,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.EXECUTION_READ.value,
                 PermissionCode.EXECUTION_RETRY.value,
                 PermissionCode.EXECUTION_EXPORT.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
                 PermissionCode.PROMPT_READ.value,
                 PermissionCode.ENVIRONMENT_READ.value,
                 PermissionCode.MODEL_READ.value,
@@ -227,6 +242,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.EXECUTION_READ.value,
                 PermissionCode.EXECUTION_RETRY.value,
                 PermissionCode.EXECUTION_EXPORT.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
                 PermissionCode.PROMPT_READ.value,
                 PermissionCode.ENVIRONMENT_READ.value,
                 PermissionCode.MODEL_READ.value,
@@ -260,6 +276,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.EXECUTION_READ.value,
                 PermissionCode.EXECUTION_RETRY.value,
                 PermissionCode.EXECUTION_EXPORT.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
                 PermissionCode.PROMPT_READ.value,
                 PermissionCode.ENVIRONMENT_READ.value,
                 PermissionCode.MODEL_READ.value,

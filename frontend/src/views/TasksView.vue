@@ -18,7 +18,6 @@ import {
   canStopPlanTask,
   isContinuousPlanTask,
   isExecutedOneShotSchedule,
-  isPlanContainerTask,
   isPlanStopped,
   isPlanTask,
   isPlanWaitingState,
@@ -146,14 +145,15 @@ function applyProgress(event: TaskProgressEvent): void {
   )
   const index = tasks.value.findIndex((item) => item.id === event.task_id)
   if (index < 0) {
-    // 仅在状态变更事件（新任务启动/终态收口）时节流刷新列表，
-    // 避免周期/多轮子批次或跨页任务的每条 progress 事件引发 500ms 全量重载风暴。
-    if (event.type === 'status' || terminal) {
+    // 只有任务级事件（新任务/新轮次/状态变化或终态收口）需要补列表；
+    // 用例开始/完成属于执行明细，不触发列表整体重拉。
+    if (!event.execution && (event.type === 'status' || terminal)) {
       scheduleListReload()
     }
     return
   }
   const current = tasks.value[index]
+  const previousStatus = current.status
   const totalCases = event.total_cases ?? current.total_cases
   const finishedCases = event.finished_cases ?? current.finished_cases
   tasks.value.splice(index, 1, {
@@ -168,9 +168,12 @@ function applyProgress(event: TaskProgressEvent): void {
     error_count: event.error_count ?? current.error_count,
     max_turns_count: event.max_turns_count ?? current.max_turns_count,
     error_message: event.message ?? current.error_message,
+    schedule_active: event.schedule_active ?? current.schedule_active,
+    next_run_at: event.next_run_at !== undefined ? event.next_run_at : current.next_run_at,
+    last_run_at: event.last_run_at !== undefined ? event.last_run_at : current.last_run_at,
   })
-  // 终态到达时补拉一次精准字段（finished_at / unfinished_cases / 状态筛选一致性）
-  if (terminal) {
+  // 任务级状态变化或终态到达后补一次列表，刷新链状态聚合与精确字段。
+  if (terminal || (event.status && event.status !== previousStatus)) {
     scheduleListReload()
   }
 }
@@ -272,8 +275,19 @@ function executedRunCount(task: BatchTask): number {
 }
 
 function progressOf(task: BatchTask): number {
+  // 连续多轮链：进度按「已收口轮次 / 计划轮数」展示，避免第 1 轮完成就显示 100%。
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return Math.min(
+      100,
+      Math.round(((task.chain_finished_rounds ?? 0) / (task.repeat_rounds ?? 1)) * 100),
+    )
+  }
   if (!task.total_cases) return 0
   return Math.min(100, Math.round((task.finished_cases / task.total_cases) * 100))
+}
+
+function displayStatus(task: BatchTask): string {
+  return task.chain_status ?? task.active_run_status ?? task.status
 }
 
 function passRateOf(task: BatchTask): number {
@@ -282,18 +296,22 @@ function passRateOf(task: BatchTask): number {
 }
 
 function canRetry(task: BatchTask): boolean {
+  if (task.available_actions) return task.available_actions.includes('retry_failed')
   return (
     !planWaiting(task) &&
-    ['COMPLETED', 'ABORTED', 'FAILED'].includes(task.status) &&
-    !isPlanContainerTask(task)
+    !isPlanTask(task) &&
+    !isContinuousPlanTask(task) &&
+    ['COMPLETED', 'ABORTED', 'FAILED'].includes(task.status)
   )
 }
 
-/** 可续做：非计划容器批次（含已执行过的一次性定时任务）已终止/异常结束，且仍有未完成用例。 */
+/** 可续做：非计划批次已终止/异常结束，且仍有未完成用例。 */
 function canResume(task: BatchTask): boolean {
+  if (task.available_actions) return task.available_actions.includes('resume')
   return (
     !planWaiting(task) &&
-    !isPlanContainerTask(task) &&
+    !isPlanTask(task) &&
+    !isContinuousPlanTask(task) &&
     ['ABORTED', 'FAILED'].includes(task.status) &&
     (task.unfinished_cases ?? 0) > 0
   )
@@ -384,7 +402,7 @@ async function stopPlan(task: BatchTask): Promise<void> {
   const ok = await confirm({
     title: '停止计划',
     message: `确定停止计划「${task.name}」吗？`,
-    detail: '停止后不再自动触发；连续多轮计划会同时终止尚未完成的轮次，已生成的执行记录保留。',
+    detail: '停止后将不再触发后续批次，并终止当前正在执行/排队的批次；已生成的执行记录保留。',
     confirmText: '停止',
     tone: 'warning',
   })
@@ -547,15 +565,15 @@ onBeforeUnmount(() => {
                 <span
                   class="inline-flex rounded-full border px-2 py-0.5 text-[10px]"
                   :class="
-                    item.schedule_type === 'IMMEDIATE'
+                    !isPlanTask(item)
                       ? 'border-slate-200 bg-slate-50 text-slate-600'
                       : 'border-sky-200 bg-sky-50 text-sky-700'
                   "
                 >
-                  {{ statusLabel(item.schedule_type) }}
+                  {{ statusLabel(isPlanTask(item) ? item.schedule_type : 'IMMEDIATE') }}
                 </span>
                 <p
-                  v-if="item.schedule_type !== 'IMMEDIATE'"
+                  v-if="isPlanTask(item)"
                   class="mt-1 max-w-[200px] truncate text-[10px] text-slate-500"
                 >
                   {{ taskScheduleLabel(item) }}
@@ -567,11 +585,9 @@ onBeforeUnmount(() => {
               <td class="td">
                 <StatusPill
                   :status="
-                    (planWaiting(item) && !planActive(item)) || isPlanStopped(item)
-                      ? 'ABORTED'
-                      : item.control_state === 'ABORTING' && item.status === 'RUNNING'
-                        ? 'ABORTING'
-                        : item.status
+                    item.control_state === 'ABORTING' && item.status === 'RUNNING'
+                      ? 'ABORTING'
+                      : displayStatus(item)
                   "
                   size="sm"
                   :label="
@@ -658,7 +674,12 @@ onBeforeUnmount(() => {
                     复制
                   </button>
                   <button
-                    v-if="auth.can('task:create') && planWaiting(item) && planActive(item)"
+                    v-if="
+                      auth.can('task:create') &&
+                      (item.available_actions
+                        ? item.available_actions.includes('run_now')
+                        : planWaiting(item) && planActive(item))
+                    "
                     class="btn-primary btn-xs"
                     :disabled="isBusy(item.id)"
                     @click="runNow(item)"
@@ -674,7 +695,12 @@ onBeforeUnmount(() => {
                     停止计划
                   </button>
                   <button
-                    v-if="auth.can('task:create') && canEnablePlanRow(item)"
+                    v-if="
+                      auth.can('task:create') &&
+                      (item.available_actions
+                        ? item.available_actions.includes('enable_plan')
+                        : canEnablePlanRow(item))
+                    "
                     class="btn-ghost btn-xs"
                     :disabled="isBusy(item.id)"
                     @click="enablePlan(item)"

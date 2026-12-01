@@ -1,0 +1,497 @@
+"""域 5：被测环境、模型注册与 Prompt 资产（4 个工具）。"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+from billing_qa.mcp.client import InternalBackendClient
+from billing_qa.mcp.formatter import mask_payload, pagination, web_url
+from billing_qa.mcp.schemas import McpToolResult
+from billing_qa.mcp.tools import guarded, page_params, require
+
+_MANAGE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+
+
+def _maybe_mask(data: Any, mask_secrets: bool) -> Any:
+    return mask_payload(data, mask=mask_secrets)
+
+
+async def manage_environment(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    env_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+    keyword: str | None = None,
+    is_active: bool | None = None,
+    mask_secrets: bool = True,
+    page: int = 1,
+    page_size: int = 20,
+) -> McpToolResult:
+    if action == "list":
+        safe_page, safe_size = page_params(page, page_size, max_page_size=50)
+        data = await client.request_json(
+            "GET",
+            "/environments",
+            params={
+                "keyword": keyword,
+                "is_active": is_active,
+                "page": safe_page,
+                "page_size": safe_size,
+            },
+        )
+        items = (data or {}).get("items", [])
+        total = int((data or {}).get("total", 0))
+        return McpToolResult(
+            summary=f"共 {total} 个被测环境，本页 {len(items)} 个"
+            + ("（密钥已掩码）" if mask_secrets else ""),
+            data={"items": _maybe_mask(items, mask_secrets)},
+            pagination=pagination(safe_page, safe_size, total),
+            web_url=web_url("/settings"),
+        )
+    if action == "get":
+        require(env_id, "get 需要 env_id")
+        data = await client.request_json("GET", f"/environments/{env_id}")
+        return McpToolResult(
+            summary=f"环境 {data.get('code')} 详情"
+            + ("（密钥已掩码）" if mask_secrets else ""),
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "create":
+        require(payload, "create 需要 payload（EnvironmentCreate 字段）")
+        data = await client.request_json("POST", "/environments", json_body=payload)
+        return McpToolResult(
+            summary=f"已创建环境 {data.get('code')}",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "update":
+        require(env_id, "update 需要 env_id")
+        require(payload, "update 需要 payload（EnvironmentUpdate 字段）")
+        data = await client.request_json(
+            "PUT", f"/environments/{env_id}", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已更新环境 {env_id}",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "delete":
+        require(env_id, "delete 需要 env_id")
+        data = await client.request_json("DELETE", f"/environments/{env_id}")
+        return McpToolResult(
+            summary=f"已删除环境 {env_id}",
+            data={"result": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "usage":
+        require(env_id, "usage 需要 env_id")
+        data = await client.request_json("GET", f"/environments/{env_id}/usage")
+        return McpToolResult(
+            summary=f"环境 {env_id} 的引用影响面",
+            data={"usage": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "health_check":
+        require(env_id, "health_check 需要 env_id")
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/health-check"
+        )
+        return McpToolResult(
+            summary=(
+                f"环境 {env_id} 探活{'成功' if (data or {}).get('ok') else '失败'}"
+                if isinstance(data, dict)
+                else f"环境 {env_id} 探活完成"
+            ),
+            data={"health": data},
+            web_url=web_url("/settings"),
+        )
+    raise ValueError(f"未知 action: {action}")
+
+
+async def environment_variables_and_debug(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    env_id: int,
+    payload: dict[str, Any] | None = None,
+    mask_secrets: bool = True,
+) -> McpToolResult:
+    if action == "list_variables":
+        data = await client.request_json("GET", f"/environments/{env_id}/variables")
+        return McpToolResult(
+            summary=f"环境 {env_id} 变量池"
+            + ("（敏感值已掩码）" if mask_secrets else "（明文）"),
+            data={"variables": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "replace_variables":
+        require(payload, "replace_variables 需要 payload（variables 列表）")
+        data = await client.request_json(
+            "PUT", f"/environments/{env_id}/variables", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已覆盖环境 {env_id} 的变量池",
+            data={"variables": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "preview":
+        require(payload, "preview 需要 payload（至少包含 case_id）")
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/preview", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已生成环境 {env_id} 的 Jinja2 报文预览",
+            data={"preview": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "debug_chat":
+        require(payload, "debug_chat 需要 payload（至少包含 case_id）")
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/debug-chat", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已向环境 {env_id} 直发调试请求（不落库）",
+            data={"result": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    raise ValueError(f"未知 action: {action}")
+
+
+async def manage_model(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    model_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+    keyword: str | None = None,
+    mask_secrets: bool = True,
+    page: int = 1,
+    page_size: int = 20,
+) -> McpToolResult:
+    if action == "list":
+        safe_page, safe_size = page_params(page, page_size, max_page_size=50)
+        params: dict[str, Any] = {
+            "keyword": keyword,
+            "page": safe_page,
+            "page_size": safe_size,
+        }
+        if payload:
+            for key in ("role", "connection_type", "is_active"):
+                if payload.get(key) is not None:
+                    params[key] = payload[key]
+        data = await client.request_json("GET", "/models", params=params)
+        items = (data or {}).get("items", [])
+        total = int((data or {}).get("total", 0))
+        return McpToolResult(
+            summary=f"共 {total} 个已注册模型，本页 {len(items)} 个"
+            + ("（API Key 已掩码）" if mask_secrets else ""),
+            data={"items": _maybe_mask(items, mask_secrets)},
+            pagination=pagination(safe_page, safe_size, total),
+            web_url=web_url("/settings"),
+        )
+    if action == "get":
+        require(model_id, "get 需要 model_id")
+        data = await client.request_json("GET", f"/models/{model_id}")
+        return McpToolResult(
+            summary=f"模型 {data.get('code')} 详情"
+            + ("（API Key 已掩码）" if mask_secrets else ""),
+            data={"model": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "create":
+        require(payload, "create 需要 payload（ModelConfigCreate 字段）")
+        data = await client.request_json("POST", "/models", json_body=payload)
+        return McpToolResult(
+            summary=f"已注册模型 {data.get('code')}",
+            data={"model": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "update":
+        require(model_id, "update 需要 model_id")
+        require(payload, "update 需要 payload（ModelConfigUpdate 字段）")
+        data = await client.request_json(
+            "PUT", f"/models/{model_id}", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已更新模型 {model_id}",
+            data={"model": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "delete":
+        require(model_id, "delete 需要 model_id")
+        data = await client.request_json("DELETE", f"/models/{model_id}")
+        return McpToolResult(
+            summary=f"已删除模型 {model_id}",
+            data={"result": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "test":
+        require(model_id, "test 需要 model_id")
+        data = await client.request_json("POST", f"/models/{model_id}/test")
+        return McpToolResult(
+            summary=f"模型 {model_id} 连通性测试完成",
+            data={"test": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "opencode_catalog":
+        data = await client.request_json(
+            "POST", "/models/opencode/catalog", json_body=payload or {}
+        )
+        return McpToolResult(
+            summary="已拉取 OpenCode 模型与 Agent 目录",
+            data={"catalog": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    raise ValueError(f"未知 action: {action}")
+
+
+async def manage_prompt(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    template_id: int | None = None,
+    version: int | None = None,
+    payload: dict[str, Any] | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> McpToolResult:
+    if action == "list":
+        safe_page, safe_size = page_params(page, page_size, max_page_size=50)
+        params: dict[str, Any] = {
+            "keyword": keyword,
+            "page": safe_page,
+            "page_size": safe_size,
+        }
+        if payload:
+            for key in ("template_type", "is_active"):
+                if payload.get(key) is not None:
+                    params[key] = payload[key]
+        data = await client.request_json("GET", "/prompts", params=params)
+        items = (data or {}).get("items", [])
+        total = int((data or {}).get("total", 0))
+        return McpToolResult(
+            summary=f"共 {total} 个 Prompt 模板，本页 {len(items)} 个",
+            data={"items": items},
+            pagination=pagination(safe_page, safe_size, total),
+            web_url=web_url("/prompts"),
+        )
+    if action == "get":
+        require(template_id, "get 需要 template_id")
+        data = await client.request_json("GET", f"/prompts/{template_id}")
+        return McpToolResult(
+            summary=f"模板 {data.get('code')} 详情（含全部版本）",
+            data={"template": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "create":
+        require(payload, "create 需要 payload（PromptCreate 字段）")
+        data = await client.request_json("POST", "/prompts", json_body=payload)
+        return McpToolResult(
+            summary=f"已创建 Prompt 模板 {data.get('code')}",
+            data={"template": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "update":
+        require(template_id, "update 需要 template_id")
+        require(payload, "update 需要 payload（PromptUpdate 字段）")
+        data = await client.request_json(
+            "PUT", f"/prompts/{template_id}", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已更新 Prompt 模板 {template_id}",
+            data={"template": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "delete":
+        require(template_id, "delete 需要 template_id")
+        data = await client.request_json("DELETE", f"/prompts/{template_id}")
+        return McpToolResult(
+            summary=f"已删除 Prompt 模板 {template_id}",
+            data={"result": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "create_version":
+        require(template_id, "create_version 需要 template_id")
+        require(payload, "create_version 需要 payload（至少包含 content）")
+        data = await client.request_json(
+            "POST", f"/prompts/{template_id}/versions", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已为模板 {template_id} 创建新版本",
+            data={"version": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "get_version":
+        require(template_id, "get_version 需要 template_id")
+        require(version, "get_version 需要 version")
+        data = await client.request_json(
+            "GET", f"/prompts/{template_id}/versions/{version}"
+        )
+        return McpToolResult(
+            summary=f"模板 {template_id} 的 v{version} 内容",
+            data={"version": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "usage":
+        require(template_id, "usage 需要 template_id")
+        data = await client.request_json("GET", f"/prompts/{template_id}/usage")
+        return McpToolResult(
+            summary=f"模板 {template_id} 被 {data.get('ref_count', 0)} 处引用"
+            if isinstance(data, dict)
+            else f"模板 {template_id} 引用影响面",
+            data={"usage": data},
+            web_url=web_url("/prompts"),
+        )
+    if action == "sandbox":
+        require(template_id, "sandbox 需要 template_id")
+        require(payload, "sandbox 需要 payload（至少包含 mode）")
+        data = await client.request_json(
+            "POST", f"/prompts/{template_id}/sandbox", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"模板 {template_id} 沙盒试跑完成",
+            data={"sandbox": data},
+            web_url=web_url("/prompts"),
+        )
+    raise ValueError(f"未知 action: {action}")
+
+
+def register(mcp: FastMCP, client: InternalBackendClient) -> None:
+    @mcp.tool(
+        name="manage_environment",
+        title="被测环境 CRUD、影响面与探活",
+        annotations=_MANAGE,
+    )
+    async def manage_environment_tool(
+        action: Literal[
+            "list", "get", "create", "update", "delete", "usage", "health_check"
+        ],
+        env_id: int | None = None,
+        payload: dict[str, Any] | None = None,
+        keyword: str | None = None,
+        is_active: bool | None = None,
+        mask_secrets: bool = True,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> McpToolResult:
+        """全覆盖环境管理与探活；默认掩码密码字段。"""
+        return await guarded(
+            lambda: manage_environment(
+                client,
+                action=action,
+                env_id=env_id,
+                payload=payload,
+                keyword=keyword,
+                is_active=is_active,
+                mask_secrets=mask_secrets,
+                page=page,
+                page_size=page_size,
+            ),
+            summary="环境管理操作",
+        )
+
+    @mcp.tool(
+        name="manage_environment_variables_and_debug",
+        title="环境变量池、报文预览与直发调试",
+        annotations=_MANAGE,
+    )
+    async def manage_environment_variables_and_debug(
+        action: Literal[
+            "list_variables", "replace_variables", "preview", "debug_chat"
+        ],
+        env_id: int,
+        payload: dict[str, Any] | None = None,
+        mask_secrets: bool = True,
+    ) -> McpToolResult:
+        """管理环境变量池、预览 Jinja2 报文与不落库直发调试。"""
+        return await guarded(
+            lambda: environment_variables_and_debug(
+                client,
+                action=action,
+                env_id=env_id,
+                payload=payload,
+                mask_secrets=mask_secrets,
+            ),
+            summary="环境变量/调试操作",
+        )
+
+    @mcp.tool(
+        name="manage_model",
+        title="LLM 模型注册、测通与 OpenCode 目录",
+        annotations=_MANAGE,
+    )
+    async def manage_model_tool(
+        action: Literal[
+            "list", "get", "create", "update", "delete", "test", "opencode_catalog"
+        ],
+        model_id: int | None = None,
+        payload: dict[str, Any] | None = None,
+        keyword: str | None = None,
+        mask_secrets: bool = True,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> McpToolResult:
+        """管理模拟器/裁判/用例编写模型、连通性测试及 OpenCode 目录。"""
+        return await guarded(
+            lambda: manage_model(
+                client,
+                action=action,
+                model_id=model_id,
+                payload=payload,
+                keyword=keyword,
+                mask_secrets=mask_secrets,
+                page=page,
+                page_size=page_size,
+            ),
+            summary="模型管理操作",
+        )
+
+    @mcp.tool(
+        name="manage_prompt",
+        title="Prompt 模板、版本管理与沙盒试跑",
+        annotations=_MANAGE,
+    )
+    async def manage_prompt_tool(
+        action: Literal[
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "create_version",
+            "get_version",
+            "usage",
+            "sandbox",
+        ],
+        template_id: int | None = None,
+        version: int | None = None,
+        payload: dict[str, Any] | None = None,
+        keyword: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> McpToolResult:
+        """完整覆盖 Prompt 全生命周期、引用影响面分析与在线沙盒试跑。"""
+        return await guarded(
+            lambda: manage_prompt(
+                client,
+                action=action,
+                template_id=template_id,
+                version=version,
+                payload=payload,
+                keyword=keyword,
+                page=page,
+                page_size=page_size,
+            ),
+            summary="Prompt 管理操作",
+        )

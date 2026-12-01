@@ -113,13 +113,14 @@ function applyTaskEvent(event: TaskProgressEvent): void {
   )
   const index = tasks.value.findIndex((item) => item.id === event.task_id)
   if (index < 0) {
-    // 仅在状态变更或终态事件时刷新大盘，避免非本页子批次每条 progress 引发 15+ 接口刷新风暴
-    if (event.type === 'status' || terminal) {
+    // 仅在非用例级的状态变更或终态事件时刷新大盘，避免非本页子批次每条 progress 引发刷新风暴
+    if (!event.execution && (event.type === 'status' || terminal)) {
       scheduleReload()
     }
     return
   }
   const current = tasks.value[index]
+  const previousStatus = current.status
   tasks.value.splice(index, 1, {
     ...current,
     status: event.status ?? current.status,
@@ -130,9 +131,12 @@ function applyTaskEvent(event: TaskProgressEvent): void {
     fail_count: event.fail_count ?? current.fail_count,
     error_count: event.error_count ?? current.error_count,
     max_turns_count: event.max_turns_count ?? current.max_turns_count,
+    schedule_active: event.schedule_active ?? current.schedule_active,
+    next_run_at: event.next_run_at !== undefined ? event.next_run_at : current.next_run_at,
+    last_run_at: event.last_run_at !== undefined ? event.last_run_at : current.last_run_at,
   })
-  // 终态会改变通过率/近期执行等聚合卡片，事件驱动补一次全量刷新
-  if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
+  // 状态变化后补一次全量数据：链根的聚合状态（chain_status）不在事件里。
+  if (event.status && event.status !== previousStatus) {
     scheduleReload()
   }
 }
@@ -247,13 +251,62 @@ const volumeSegments = computed(() => {
   ].filter((segment) => segment.width > 0)
 })
 
-const runningTasks = computed(() => tasks.value.filter((item) => item.status === 'RUNNING'))
-const pendingTasks = computed(() => tasks.value.filter((item) => item.status === 'PENDING'))
-const scheduledTasks = computed(() =>
-  tasks.value
-    .filter((item) => item.status === 'SCHEDULED' && item.schedule_active)
-    .sort((a, b) => (Date.parse(a.next_run_at ?? '') || 0) - (Date.parse(b.next_run_at ?? '') || 0)),
+function effectiveStatus(task: BatchTask): string {
+  return task.chain_status ?? task.active_run_status ?? task.status
+}
+
+/** 同一计划/链只保留一条代表行，避免链根与当前轮重复计数。 */
+function taskGroupKey(task: BatchTask): number {
+  return task.schedule_source_id ?? task.id
+}
+
+const dedupedTasks = computed<BatchTask[]>(() => {
+  const byGroup = new Map<number, BatchTask>()
+  const rank = (task: BatchTask): number => {
+    const status = effectiveStatus(task)
+    if (status === 'RUNNING') return 4
+    if (status === 'PENDING') return 3
+    if (status === 'SCHEDULED') return 2
+    return 1
+  }
+  for (const task of tasks.value) {
+    const key = taskGroupKey(task)
+    const existing = byGroup.get(key)
+    if (
+      !existing ||
+      rank(task) > rank(existing) ||
+      (rank(task) === rank(existing) && task.id > existing.id)
+    ) {
+      byGroup.set(key, task)
+    }
+  }
+  return [...byGroup.values()]
+})
+
+const runningTasks = computed(() =>
+  dedupedTasks.value.filter((item) => effectiveStatus(item) === 'RUNNING'),
 )
+const pendingTasks = computed(() =>
+  dedupedTasks.value.filter((item) => effectiveStatus(item) === 'PENDING'),
+)
+const scheduledTasks = computed(() => {
+  const activeGroups = new Set(
+    [...runningTasks.value, ...pendingTasks.value].map(taskGroupKey),
+  )
+  return tasks.value
+    .filter((item) => {
+      const isPlan = item.task_role
+        ? item.task_role === 'PLAN'
+        : item.schedule_type !== 'IMMEDIATE'
+      return (
+        isPlan &&
+        item.status === 'SCHEDULED' &&
+        item.schedule_active &&
+        !activeGroups.has(taskGroupKey(item))
+      )
+    })
+    .sort((a, b) => (Date.parse(a.next_run_at ?? '') || 0) - (Date.parse(b.next_run_at ?? '') || 0))
+})
 const bandTasks = computed(() =>
   [...runningTasks.value, ...pendingTasks.value, ...scheduledTasks.value].slice(0, 4),
 )
@@ -265,8 +318,8 @@ const bandMeta = computed(() => {
 })
 
 const endedTasks = computed(() =>
-  tasks.value
-    .filter((item) => ['COMPLETED', 'ABORTED', 'FAILED'].includes(item.status))
+  dedupedTasks.value
+    .filter((item) => ['COMPLETED', 'ABORTED', 'FAILED'].includes(effectiveStatus(item)))
     .sort(
       (a, b) =>
         (Date.parse(b.finished_at ?? b.created_at) || 0) -
@@ -302,8 +355,8 @@ const sourceAlerts = computed(() =>
 
 const bannerItems = computed(() => {
   const items: string[] = []
-  envAlerts.value.slice(0, 2).forEach((item) => items.push(`${item.code} 探活失败`))
-  sourceAlerts.value.slice(0, 2).forEach((item) => items.push(`数据源 ${item.code} 异常`))
+  envAlerts.value.slice(0, 2).forEach((item) => items.push(`${item.name || item.code} 探活失败`))
+  sourceAlerts.value.slice(0, 2).forEach((item) => items.push(`数据源 ${item.name || item.code} 异常`))
   if (belowTarget.value) {
     items.push(`近 24h 通过率 ${formatPercent(passRate.value, 1)}（目标 95%）`)
   }
@@ -549,16 +602,18 @@ const sourceRows = computed(() =>
 const envTiles = computed(() => {
   if (!envAlerts.value.length) {
     return activeEnvironments.value.slice(0, 4).map((item) => ({
+      key: `env-${item.id}`,
       bad: false,
-      name: item.code,
+      name: item.name || item.code,
       metric: formatMs(item.last_health_latency_ms),
       dot: 'ok',
     }))
   }
-  const tiles: Array<{ bad: boolean; name: string; metric: string; dot: string }> =
+  const tiles: Array<{ key: string; bad: boolean; name: string; metric: string; dot: string }> =
     envAlerts.value.slice(0, 2).map((item) => ({
+      key: `env-${item.id}`,
       bad: true,
-      name: item.code,
+      name: item.name || item.code,
       metric:
         item.last_health_status === 'DOWN'
           ? '不可用'
@@ -568,6 +623,7 @@ const envTiles = computed(() => {
   const moreAlerts = envAlerts.value.length - tiles.length
   if (moreAlerts > 0 && tiles.length < 4) {
     tiles.push({
+      key: 'more-alerts',
       bad: true,
       name: `其余 ${moreAlerts} 个异常`,
       metric: '需处理',
@@ -576,6 +632,7 @@ const envTiles = computed(() => {
   }
   if (healthyCount.value > 0 && tiles.length < 4) {
     tiles.push({
+      key: 'more-healthy',
       bad: false,
       name: `其余 ${healthyCount.value} 个环境`,
       metric: '均正常',
@@ -604,7 +661,7 @@ const sourceLine = computed(() => {
     .slice(0, 3)
     .map((item) => {
       const suffix = item.last_probe_status && item.last_probe_status !== 'OK' ? '（异常）' : ''
-      return `${item.code} ${formatMs(item.last_probe_latency_ms)}${suffix}`
+      return `${item.name || item.code} ${formatMs(item.last_probe_latency_ms)}${suffix}`
     })
   if (list.length > 3) parts.push(`其余 ${list.length - 3} 个`)
   return parts.join(' · ')
@@ -723,23 +780,36 @@ function taskDuration(task: BatchTask): string {
 }
 
 function taskSub(task: BatchTask): string {
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return `${task.code} · 连续 ${task.repeat_rounds} 轮`
+  }
   const round = roundLabel(task)
-  if (task.status === 'SCHEDULED') {
+  if (effectiveStatus(task) === 'SCHEDULED') {
     return `${task.code}${round ? ` · ${round}` : ' · 计划任务'}`
   }
-  if (task.status === 'PENDING') return `${task.code} · 排队中`
+  if (effectiveStatus(task) === 'PENDING') return `${task.code} · 排队中`
   return `${task.code}${round ? ` · ${round}` : ''}`
 }
 
 function taskEta(task: BatchTask): { label: string; detail: string; bad: boolean } {
-  if (task.status === 'SCHEDULED') {
+  // 连续多轮链：用轮次进度代替单轮用例 ETA，避免第 1 轮完成后显示「收尾中」。
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    const total = Math.max(1, task.repeat_rounds ?? 1)
+    const finished = Math.min(total, task.chain_finished_rounds ?? 0)
+    return {
+      label: `${finished}/${total} 轮`,
+      detail: task.chain_status === 'COMPLETED' ? '轮次链已完成' : '轮次链执行中',
+      bad: false,
+    }
+  }
+  if (effectiveStatus(task) === 'SCHEDULED') {
     return {
       label: task.next_run_at ? formatShortDateTime(task.next_run_at) : '待触发',
       detail: '下次触发',
       bad: false,
     }
   }
-  if (task.status === 'PENDING') {
+  if (effectiveStatus(task) === 'PENDING') {
     return {
       label: '等待资源',
       detail: `并发 ${task.concurrency} · 排队中`,
@@ -761,8 +831,18 @@ function taskEta(task: BatchTask): { label: string; detail: string; bad: boolean
 }
 
 function taskTrack(task: BatchTask): Array<{ cls: string; width: number }> {
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    const pct = Math.min(
+      100,
+      ((task.chain_finished_rounds ?? 0) / Math.max(1, task.repeat_rounds ?? 1)) * 100,
+    )
+    return [
+      { cls: 'bg-indigo-500', width: pct },
+      { cls: 'bg-slate-200', width: 100 - pct },
+    ].filter((segment) => segment.width > 0)
+  }
   const total = Math.max(1, task.total_cases)
-  if (task.status !== 'RUNNING') return [{ cls: 'bg-slate-200', width: 100 }]
+  if (effectiveStatus(task) !== 'RUNNING') return [{ cls: 'bg-slate-200', width: 100 }]
   const pass = Math.max(0, task.pass_count)
   const fail = Math.max(0, task.fail_count)
   const error = Math.max(0, task.error_count)
@@ -776,15 +856,21 @@ function taskTrack(task: BatchTask): Array<{ cls: string; width: number }> {
 }
 
 function taskPct(task: BatchTask): string | null {
-  if (task.status !== 'RUNNING' || !task.total_cases) return null
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return `${Math.round(((task.chain_finished_rounds ?? 0) / Math.max(1, task.repeat_rounds ?? 1)) * 100)}%`
+  }
+  if (effectiveStatus(task) !== 'RUNNING' || !task.total_cases) return null
   return `${Math.round((task.finished_cases / task.total_cases) * 100)}%`
 }
 
 function taskCountText(task: BatchTask): string {
-  if (task.status === 'PENDING') {
+  if (task.chain_status && (task.repeat_rounds ?? 1) > 1) {
+    return `连续 ${task.repeat_rounds} 轮 · 已收口 ${task.chain_finished_rounds ?? 0} 轮`
+  }
+  if (effectiveStatus(task) === 'PENDING') {
     return `排队 · ${task.total_cases} 条用例 · 等待并发位`
   }
-  if (task.status === 'SCHEDULED') {
+  if (effectiveStatus(task) === 'SCHEDULED') {
     return `${task.total_cases} 条用例 · ${task.environment_name ?? '按用例绑定环境'}`
   }
   const rest = Math.max(0, task.total_cases - task.finished_cases)
@@ -813,7 +899,7 @@ function scoreTone(item: ExecutionListItem): string {
 }
 
 function bandPctTone(task: BatchTask): string {
-  if (task.status !== 'RUNNING') return 'text-slate-400'
+  if (effectiveStatus(task) !== 'RUNNING') return 'text-slate-400'
   return 'text-ink'
 }
 
@@ -999,6 +1085,10 @@ function openExecution(executionId: number): void {
     name: 'trace',
     query: { execution: String(executionId), from: 'dashboard' },
   })
+}
+
+function openCase(caseId: number): void {
+  void router.push({ name: 'case-detail', params: { id: String(caseId) } })
 }
 
 function onTaskCreated(): void {
@@ -1275,9 +1365,9 @@ onBeforeUnmount(() => {
               <i
                 class="h-1.5 w-1.5 flex-none rounded-full"
                 :class="
-                  task.status === 'RUNNING'
+                  effectiveStatus(task) === 'RUNNING'
                     ? 'bg-indigo-500 ring-[3px] ring-indigo-50'
-                    : task.status === 'PENDING'
+                    : effectiveStatus(task) === 'PENDING'
                       ? 'bg-slate-300 ring-[3px] ring-slate-100'
                       : 'bg-slate-200 ring-[3px] ring-slate-50'
                 "
@@ -1428,12 +1518,6 @@ onBeforeUnmount(() => {
                 <p class="mt-0.5 text-[10.5px] text-ink-muted">失败原因分布与最需要复盘的用例、事实</p>
               </div>
             </div>
-            <RouterLink
-              :to="{ name: 'trace' }"
-              class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              全部执行记录 →
-            </RouterLink>
           </header>
           <div class="flex flex-1 flex-col px-4 py-3.5">
             <div class="grid grid-cols-1 gap-5 lg:grid-cols-[1fr_1.05fr]">
@@ -1479,10 +1563,13 @@ onBeforeUnmount(() => {
                   Top 失败用例
                   <span class="text-[9.5px] font-normal text-ink-faint">按失败次数排序</span>
                 </div>
-                <div
+                <button
                   v-for="(item, index) in topFailedCases"
                   :key="item.case_id"
-                  class="flex items-center gap-2.5 border-b border-dashed border-line-soft py-1.5 last:border-b-0"
+                  type="button"
+                  class="flex w-full items-center gap-2.5 border-b border-dashed border-line-soft py-1.5 text-left transition hover:bg-[#fafbff] last:border-b-0"
+                  :title="`查看用例 ${item.case_code || item.case_id} 的详情与历史执行`"
+                  @click="openCase(item.case_id)"
                 >
                   <span class="grid h-4 w-4 flex-none place-items-center rounded-[5px] bg-slate-100 text-[9px] font-bold text-slate-500">
                     {{ index + 1 }}
@@ -1498,7 +1585,7 @@ onBeforeUnmount(() => {
                   <span class="flex-none whitespace-nowrap rounded-full border border-rose-200 bg-rose-50 px-1.5 py-px text-[9.5px] font-semibold text-rose-700">
                     {{ item.failures }} 次
                   </span>
-                </div>
+                </button>
                 <p v-if="!topFailedCases.length" class="py-6 text-center text-[10px] text-ink-faint">
                   近 24 小时没有失败用例
                 </p>
@@ -1510,16 +1597,18 @@ onBeforeUnmount(() => {
               class="mt-auto flex flex-wrap items-center gap-1.5 border-t border-line-soft pt-2.5"
             >
               <span class="py-0.5 text-[9.5px] text-ink-faint">Top 失败事实</span>
-              <span
+              <RouterLink
                 v-for="fact in failedFacts"
                 :key="fact.fact_id"
-                class="whitespace-nowrap rounded-md border border-line bg-[#fbfcfe] px-1.5 py-0.5 text-[9.5px] text-slate-600"
+                to="/ops?tab=stats"
+                class="whitespace-nowrap rounded-md border border-line bg-[#fbfcfe] px-1.5 py-0.5 text-[9.5px] text-slate-600 transition hover:border-brand-edge hover:text-brand"
+                :title="`查看事实通过率统计：${fact.label || fact.fact_id}`"
               >
                 {{ fact.label || fact.fact_id }}
                 <b :class="fact.pass_rate < 90 ? 'text-rose-700' : 'text-emerald-700'">
                   {{ formatPercent(fact.pass_rate, 1) }}
                 </b>
-              </span>
+              </RouterLink>
             </div>
           </div>
         </section>
@@ -1539,12 +1628,6 @@ onBeforeUnmount(() => {
                 近 24h · 按 Execution.source，含样本数
               </p>
             </div>
-            <RouterLink
-              :to="{ name: 'trace' }"
-              class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              全部记录 →
-            </RouterLink>
           </header>
           <div class="flex flex-1 flex-col px-4 py-3">
             <div
@@ -1590,7 +1673,7 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <RouterLink
-              to="/settings"
+              to="/settings?tab=environments"
               class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
             >
               管理
@@ -1598,11 +1681,13 @@ onBeforeUnmount(() => {
           </header>
           <div class="flex flex-1 flex-col px-4 py-3">
             <div v-if="canEnvironment" class="grid grid-cols-2 gap-2">
-              <div
+              <RouterLink
                 v-for="tile in envTiles"
-                :key="tile.name"
-                class="min-w-0 rounded-[10px] border px-2.5 py-2"
+                :key="tile.key"
+                to="/settings?tab=environments"
+                class="min-w-0 rounded-[10px] border px-2.5 py-2 transition hover:border-brand-edge hover:shadow-sm"
                 :class="tile.bad ? 'border-rose-200 bg-rose-50' : 'border-line-soft bg-[#fbfcff]'"
+                title="前往环境与模型管理"
               >
                 <b
                   class="block truncate text-[10px] font-semibold leading-snug"
@@ -1622,16 +1707,22 @@ onBeforeUnmount(() => {
                     :class="tile.dot === 'ok' ? 'bg-emerald-500 ring-[3px] ring-emerald-50' : 'bg-rose-500 ring-[3px] ring-rose-50'"
                   />
                 </span>
-              </div>
+              </RouterLink>
               <p v-if="!envTiles.length" class="col-span-2 py-3 text-center text-[10px] text-ink-faint">
                 暂无启用的执行环境
               </p>
             </div>
             <p
               v-if="canCapability"
-              class="mt-2 border-t border-line-soft pt-2 text-[9.5px] leading-relaxed text-ink-faint"
+              class="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 border-t border-line-soft pt-2 text-[9.5px] leading-relaxed text-ink-faint"
             >
-              数据源 {{ sourceActive }}/{{ sourceTotal }} 启用 · {{ sourceLine }}
+              <span>数据源 {{ sourceActive }}/{{ sourceTotal }} 启用 · {{ sourceLine }}</span>
+              <RouterLink
+                to="/ops?tab=sources"
+                class="font-medium text-brand transition hover:text-brand-deep"
+              >
+                查看数据源 →
+              </RouterLink>
             </p>
           </div>
         </section>
@@ -1728,9 +1819,56 @@ onBeforeUnmount(() => {
             </RouterLink>
 
             <div class="-mx-4 -mb-3 mt-auto flex flex-wrap items-center gap-x-3.5 gap-y-1 rounded-b-2xl border-t border-line-soft bg-[#fbfcfe] px-4 py-2 text-[9px] text-ink-faint">
-              <span><b class="font-semibold text-slate-500">资产</b> 用例 {{ caseTotal }} · 启用 {{ activeCaseTotal }}</span>
-              <span>Prompt {{ promptTotal }} · 模型 {{ modelTotal }}</span>
-              <span>口径 {{ caliberTotal }} · 取数 {{ capabilityTotal }}</span>
+              <span class="inline-flex items-center gap-1">
+                <b class="font-semibold text-slate-500">资产</b>
+                <RouterLink
+                  v-if="auth.can('case:read')"
+                  to="/cases"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  用例 {{ caseTotal }}
+                </RouterLink>
+                <span v-else>用例 {{ caseTotal }}</span>
+                · 启用 {{ activeCaseTotal }}
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <RouterLink
+                  v-if="auth.can('prompt:read')"
+                  to="/prompts"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  Prompt {{ promptTotal }}
+                </RouterLink>
+                <span v-else>Prompt {{ promptTotal }}</span>
+                ·
+                <RouterLink
+                  v-if="auth.can('model:read')"
+                  to="/settings?tab=models"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  模型 {{ modelTotal }}
+                </RouterLink>
+                <span v-else>模型 {{ modelTotal }}</span>
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <RouterLink
+                  v-if="auth.can('caliber:read')"
+                  to="/ops?tab=calibers"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  口径 {{ caliberTotal }}
+                </RouterLink>
+                <span v-else>口径 {{ caliberTotal }}</span>
+                ·
+                <RouterLink
+                  v-if="auth.can('capability:read')"
+                  to="/ops?tab=capabilities"
+                  class="transition hover:text-brand hover:underline"
+                >
+                  取数 {{ capabilityTotal }}
+                </RouterLink>
+                <span v-else>取数 {{ capabilityTotal }}</span>
+              </span>
               <span class="ml-auto">20s 刷新</span>
             </div>
           </div>
@@ -1785,7 +1923,7 @@ onBeforeUnmount(() => {
                   </p>
                   <p class="mt-0.5 font-mono text-[9.5px] text-ink-faint">{{ task.code }}</p>
                 </td>
-                <td class="td"><StatusPill :status="task.status" size="sm" /></td>
+                <td class="td"><StatusPill :status="effectiveStatus(task)" size="sm" /></td>
                 <td class="td text-[11px] tabular-nums text-rose-600 max-[900px]:hidden">{{ taskFailures(task) }}</td>
                 <td class="td">
                   <span
@@ -1837,12 +1975,6 @@ onBeforeUnmount(() => {
                 仅失败 {{ windowFailed }}
               </button>
             </div>
-            <RouterLink
-              :to="{ name: 'trace' }"
-              class="whitespace-nowrap text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              全部记录 →
-            </RouterLink>
           </div>
         </header>
 
@@ -1929,7 +2061,14 @@ onBeforeUnmount(() => {
       <section v-else-if="!envMetrics.length" class="card px-4 py-12 text-center">
         <p class="text-[11.5px] font-medium text-ink-soft">还没有可对比的执行环境</p>
         <p class="mt-1 text-[10.5px] text-ink-faint">
-          到「设置 · 执行环境」接入被测 Agent 后，这里会按环境汇总正确率与稳定性。
+          到
+          <RouterLink
+            to="/settings?tab=environments"
+            class="font-medium text-brand transition hover:text-brand-deep"
+          >
+            设置 · 执行环境
+          </RouterLink>
+          接入被测 Agent 后，这里会按环境汇总正确率与稳定性。
         </p>
       </section>
 

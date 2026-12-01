@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import StatusPill from '../../components/StatusPill.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import PaginationBar from '../../components/PaginationBar.vue'
+import RollingNumber from '../../components/RollingNumber.vue'
+import { useProgressTween } from '../../composables/useProgressTween'
 import type { BatchTask, CaseExecutionItem, TaskMetrics, TaskRetryCandidates } from '../../types'
 import {
   formatDateTime,
@@ -13,20 +15,17 @@ import {
   formatScore,
   statusLabel,
 } from '../../utils/format'
-import {
-  canStopPlanTask,
-  isExecutedOneShotSchedule,
-  isPlanContainerTask,
-  isPlanRootTask,
-  isPlanStopped,
-  isPlanWaitingState,
-  taskScheduleLabel,
-} from '../../utils/schedule'
+import { canStopPlanTask, isPlanRootTask, isPlanStopped, isPlanTask, taskScheduleLabel } from '../../utils/schedule'
 import { hasKeyword } from '../../utils/search'
 import { useAuthStore } from '../../stores/auth'
 import SelectButton from '../../components/SelectButton.vue'
 
 const auth = useAuthStore()
+
+const reduceMotionQuery =
+  typeof window !== 'undefined'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null
 
 type ExecutionSort = '' | 'score_desc' | 'score_asc' | 'latency_desc' | 'latency_asc'
 
@@ -56,6 +55,8 @@ const emit = defineEmits<{
   (e: 'start'): void
   (e: 'abort'): void
   (e: 'resume'): void
+  (e: 'retry-failed'): void
+  (e: 'continue-rounds'): void
   (e: 'run-now'): void
   (e: 'stop-plan'): void
   (e: 'toggle-plan', active: boolean): void
@@ -79,6 +80,97 @@ const emit = defineEmits<{
   (e: 'export', format: 'xlsx' | 'jsonl'): void
 }>()
 
+/**
+ * 单表「执行中优先」排序：
+ * - 运行中 / 等待中在前，已完成在后；同组按执行 id 倒序。
+ * - 完成行的布局状态延迟 620ms 更新：先让 StatusPill 翻转完成，
+ *   再让行在 TransitionGroup 中下沉到结果位置，避免边翻边被推走。
+ * - 手动排序（得分 / 时延）时保持服务端顺序，不做自动归档。
+ */
+const layoutStatuses = ref(new Map<number, string>())
+const layoutTimers = new Map<number, number>()
+
+function statusPriority(status?: string | null): number {
+  const value = (status ?? '').toUpperCase()
+  if (value === 'RUNNING' || value === 'SANDBOX') return 0
+  if (value === 'PENDING') return 1
+  return 2
+}
+
+function layoutStatus(item: CaseExecutionItem): string {
+  return layoutStatuses.value.get(item.id) ?? item.status
+}
+
+const sortedExecutions = computed(() => {
+  if (props.executionSort) return props.executions
+  return [...props.executions].sort((left, right) => {
+    const priorityDiff = statusPriority(layoutStatus(left)) - statusPriority(layoutStatus(right))
+    if (priorityDiff !== 0) return priorityDiff
+    return right.id - left.id
+  })
+})
+
+function clearLayoutTimers(): void {
+  layoutTimers.forEach((timer) => window.clearTimeout(timer))
+  layoutTimers.clear()
+}
+
+watch(
+  () => props.executions.map((item) => `${item.id}:${item.status}`).join('|'),
+  () => {
+    const presentIds = new Set(props.executions.map((item) => item.id))
+    layoutTimers.forEach((timer, id) => {
+      if (!presentIds.has(id)) {
+        window.clearTimeout(timer)
+        layoutTimers.delete(id)
+      }
+    })
+    layoutStatuses.value.forEach((_, id) => {
+      if (!presentIds.has(id)) layoutStatuses.value.delete(id)
+    })
+
+    for (const item of props.executions) {
+      const current = layoutStatuses.value.get(item.id)
+      if (current === undefined) {
+        layoutStatuses.value.set(item.id, item.status)
+        continue
+      }
+      if (current === item.status) continue
+
+      const wasRunning = statusPriority(current) < 2
+      const isTerminal = statusPriority(item.status) >= 2
+      const existing = layoutTimers.get(item.id)
+      if (existing !== undefined) {
+        window.clearTimeout(existing)
+        layoutTimers.delete(item.id)
+      }
+
+      if (!props.executionSort && !reduceMotionQuery?.matches && wasRunning && isTerminal) {
+        const timer = window.setTimeout(() => {
+          layoutStatuses.value.set(item.id, item.status)
+          layoutStatuses.value = new Map(layoutStatuses.value)
+          layoutTimers.delete(item.id)
+        }, 620)
+        layoutTimers.set(item.id, timer)
+      } else {
+        layoutStatuses.value.set(item.id, item.status)
+      }
+    }
+    layoutStatuses.value = new Map(layoutStatuses.value)
+  },
+  { immediate: true, flush: 'post' },
+)
+
+watch(
+  () => props.task?.id,
+  () => {
+    clearLayoutTimers()
+    layoutStatuses.value = new Map()
+  },
+)
+
+onBeforeUnmount(clearLayoutTimers)
+
 const segmented = computed(() => {
   const dist = props.metrics?.status_distribution
   if (!dist) return []
@@ -98,34 +190,51 @@ const distributionTotal = computed(() =>
   segmented.value.reduce((sum, item) => sum + item.count, 0),
 )
 
-// 定时计划行：只保留配置与下次触发时间；但一次性单轮定时任务一旦开始执行即转为普通批次视图
-const isPlan = computed(() => Boolean(props.task && props.task.schedule_type !== 'IMMEDIATE'))
-const isPlanContainer = computed(() => isPlanContainerTask(props.task))
-const isPlanRoot = computed(() => isPlanRootTask(props.task) && !isExecutedOneShotSchedule(props.task))
-const planWaiting = computed(() => isPlanWaitingState(props.task))
+// 定时计划行：只保留配置与下次触发时间，历史执行都在克隆出的批量任务里
+const isPlan = computed(() => isPlanTask(props.task))
+const isPlanRoot = computed(() => isPlanRootTask(props.task))
+const actionSet = computed(() =>
+  props.task?.available_actions ? new Set(props.task.available_actions) : null,
+)
+function hasAction(action: string, fallback: boolean): boolean {
+  return actionSet.value ? actionSet.value.has(action) : fallback
+}
+const planWaiting = computed(() =>
+  Boolean(props.task && isPlan.value && ['SCHEDULED', 'ABORTED'].includes(props.task.status)),
+)
 const canStart = computed(
-  () => !planWaiting.value && props.task?.status === 'PENDING',
-)
-const canStopPlan = computed(
-  () => canStopPlanTask(props.task) && !isExecutedOneShotSchedule(props.task),
-)
-const canAbort = computed(
   () =>
-    !planWaiting.value &&
-    !isPlanRoot.value &&
-    Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
-)
-// 续做：非计划容器批次（含已执行过的一次性定时任务）已终止/异常结束，且仍有未完成用例。
-const canResume = computed(
-  () =>
-    !planWaiting.value &&
-    !isPlanContainer.value &&
-    Boolean(
-      props.task &&
-        ['ABORTED', 'FAILED'].includes(props.task.status) &&
-        (props.task.unfinished_cases ?? 0) > 0,
+    hasAction(
+      'start',
+      !planWaiting.value && props.task?.status === 'PENDING',
     ),
 )
+const canStopPlan = computed(() => canStopPlanTask(props.task))
+const canAbort = computed(
+  () =>
+    hasAction(
+      'abort',
+      !planWaiting.value &&
+        !isPlanRoot.value &&
+        Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
+    ),
+)
+// 续做：非计划批次已终止/异常结束，且仍有未完成用例。
+const canResume = computed(
+  () =>
+    hasAction(
+      'resume',
+      !planWaiting.value &&
+        !isPlan.value &&
+        Boolean(
+          props.task &&
+            ['ABORTED', 'FAILED'].includes(props.task.status) &&
+            (props.task.unfinished_cases ?? 0) > 0,
+        ),
+    ),
+)
+const canRetryFailed = computed(() => hasAction('retry_failed', false))
+const canContinueRounds = computed(() => hasAction('continue_rounds', false))
 
 // 单用例重试：仅「用例最新」视图下展示，避免对历史尝试行误操作；
 // 整批执行期间禁止单用例重试，避免与批次执行并发写入同一用例结果。
@@ -167,7 +276,7 @@ const selectionAvailable = computed(
   () =>
     props.latestPerCase &&
     !planWaiting.value &&
-    !isPlanContainer.value &&
+    !isPlan.value &&
     auth.can('execution:retry') &&
     (!taskRunning.value || singleRetryActive.value),
 )
@@ -296,24 +405,62 @@ watch(
     selectedCaseIds.value = []
   },
 )
-const canRunNow = computed(() => planWaiting.value && planActive.value)
-// 仅周期计划支持直接「启用计划」（一次性 SCHEDULED 时间可能已过期，需通过复制或调整时间重新设定）
-const canEnablePlan = computed(
-  () =>
-    planWaiting.value &&
-    !planActive.value &&
-    Boolean(props.task && ['DAILY', 'WEEKLY'].includes(props.task.schedule_type)),
+const canRunNow = computed(() => hasAction('run_now', planWaiting.value && planActive.value))
+const canEnablePlan = computed(() =>
+  hasAction('enable_plan', planWaiting.value && !planActive.value),
 )
 const planActive = computed(
   () => Boolean(props.task?.schedule_active && props.task.status === 'SCHEDULED'),
 )
 
-const progress = computed(() => props.metrics?.progress ?? 0)
+const totalCases = computed(() => props.metrics?.total_cases ?? props.task?.total_cases ?? 0)
+const targetFinished = computed(() => {
+  const finished = props.metrics?.finished_cases ?? props.task?.finished_cases ?? 0
+  const value = Number.isFinite(finished) ? finished : 0
+  const total = totalCases.value
+  return total > 0 ? Math.max(0, Math.min(total, value)) : Math.max(0, value)
+})
+
+const { shown: shownFinished, reset: resetProgressTween } = useProgressTween(targetFinished, {
+  tau: 220,
+  regressionGrace: 900,
+  regressionTau: 420,
+  snapDrop: 12,
+})
+
+watch([() => props.task?.id, () => props.metrics?.task_id], () => {
+  resetProgressTween(targetFinished.value)
+})
+
+const displayCount = computed(() => {
+  const total = totalCases.value
+  const count = Math.floor(shownFinished.value + 1e-6)
+  return total > 0 ? Math.max(0, Math.min(total, count)) : Math.max(0, count)
+})
+
+const shownPercent = computed(() => {
+  const total = totalCases.value
+  if (!total) return 0
+  return Math.min(100, Math.max(0, (shownFinished.value / total) * 100))
+})
+
+/** 只有真正完成全部用例才显示 100.0，避免四舍五入提前满格。 */
+const displayPercent = computed(() => {
+  const total = totalCases.value
+  if (!total) return 0
+  if (displayCount.value >= total) return 100
+  return Math.min(99.9, Number(shownPercent.value.toFixed(1)))
+})
+
+const percentInteger = computed(() => Math.floor(displayPercent.value))
+const percentTenths = computed(() => Math.round(displayPercent.value * 10) % 10)
+const countDigits = computed(() => String(Math.max(1, totalCases.value)).length)
+const progress = computed(() => shownPercent.value)
 
 const stats = computed<Array<{ label: string; value: string; hint?: string }>>(() => [
   {
     label: '进度',
-    value: formatPercent(props.metrics?.progress, 1),
+    value: formatPercent(progress.value, 1),
     hint: (props.metrics?.retry_count ?? props.metrics?.env_retry_count)
       ? `已自动重试 ${props.metrics?.retry_count ?? props.metrics?.env_retry_count} 条用例`
       : '',
@@ -669,6 +816,22 @@ onBeforeUnmount(clearFilterTimer)
         >
           继续执行
         </button>
+        <button
+          v-if="auth.can('execution:retry') && canRetryFailed"
+          class="btn-ghost btn-xs"
+          title="重跑失败/异常/已终止的用例，已通过结果保留"
+          @click="emit('retry-failed')"
+        >
+          失败重跑
+        </button>
+        <button
+          v-if="auth.can('execution:retry') && canContinueRounds"
+          class="btn-ghost btn-xs"
+          title="保留失败轮结果，从下一轮继续执行"
+          @click="emit('continue-rounds')"
+        >
+          继续剩余轮次
+        </button>
       </div>
     </header>
 
@@ -727,17 +890,27 @@ onBeforeUnmount(clearFilterTimer)
 
       <template v-else>
       <div class="border-b border-slate-200 px-5 py-4">
-        <div class="flex items-center justify-between text-xs text-slate-600">
-          <span>
-            {{ metrics ? `${metrics.finished_cases} / ${metrics.total_cases}` : `${task.finished_cases} / ${task.total_cases}` }}
-            条已完成
+        <div class="flex items-center justify-between gap-3 text-xs text-slate-600">
+          <span class="flex min-w-0 items-center gap-1.5">
+            <RollingNumber :value="displayCount" :max-digits="countDigits" class="task-progress-count" />
+            <span class="text-[11px] text-slate-500">/ {{ totalCases }} 条已完成</span>
           </span>
-          <span class="tabular-nums">{{ progress.toFixed(1) }}%</span>
+          <span class="task-progress-percent">
+            <RollingNumber :value="percentInteger" :max-digits="3" />
+            <span class="task-progress-pct-dot">.</span>
+            <span class="task-progress-pct-tenths">{{ percentTenths }}</span>
+            <span class="task-progress-pct-sign">%</span>
+          </span>
         </div>
-        <div class="mt-2 h-2 overflow-hidden rounded-full bg-slate-100">
+        <div class="task-progress-track mt-2" :class="{ 'is-running': taskRunning }">
           <div
-            class="h-full rounded-full bg-gradient-to-r from-indigo-500 to-indigo-600 transition-all duration-500"
+            class="task-progress-fill"
             :style="{ width: `${Math.min(100, Math.max(0, progress))}%` }"
+          />
+          <span
+            v-if="taskRunning && progress > 0"
+            class="task-progress-head"
+            :style="{ left: `${Math.min(100, Math.max(0, progress))}%` }"
           />
         </div>
         <div v-if="segmented.length" class="mt-3 flex h-2 overflow-hidden rounded-full bg-slate-100">
@@ -975,7 +1148,16 @@ onBeforeUnmount(clearFilterTimer)
               </th>
               <th class="th">执行号</th>
               <th class="th">用例</th>
-              <th class="th">状态</th>
+              <th class="th">
+                状态
+                <span
+                  v-if="!executionSort"
+                  class="ml-1 rounded bg-indigo-50 px-1 py-0.5 text-[9px] font-medium normal-case tracking-normal text-indigo-600"
+                  title="默认按执行中优先排序：运行中/等待中在前，已完成在后"
+                >
+                  执行中优先
+                </span>
+              </th>
               <th class="th">
                 <button
                   class="inline-flex items-center gap-1 transition"
@@ -1022,9 +1204,9 @@ onBeforeUnmount(clearFilterTimer)
               <th class="th text-right">结果</th>
             </tr>
           </thead>
-          <tbody>
+          <TransitionGroup tag="tbody" name="exec-list">
             <tr
-              v-for="item in executions"
+              v-for="item in sortedExecutions"
               :key="item.id"
               class="cursor-pointer"
               @click="emit('select-execution', item.id)"
@@ -1054,9 +1236,16 @@ onBeforeUnmount(clearFilterTimer)
                 <p v-else class="max-w-[240px] truncate font-mono text-xs text-slate-800">
                   {{ item.case_code || '—' }}
                 </p>
-                <p class="mt-0.5 max-w-[240px] truncate text-[11px] text-slate-500">
-                  {{ item.case_name || '—' }} · v{{ item.case_version }}
-                  <span v-if="item.attempt_no > 1" class="text-amber-700"> · 第 {{ item.attempt_no }} 次尝试</span>
+                <p class="mt-0.5 flex max-w-[240px] items-center gap-1 truncate text-[11px] text-slate-500">
+                  <span class="truncate">{{ item.case_name || '—' }} · v{{ item.case_version }}</span>
+                  <span
+                    v-if="item.manual_issue_type || item.manual_root_cause || item.marked_at"
+                    class="flex-none rounded border border-amber-200 bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
+                    :title="item.manual_root_cause || '已人工标记'"
+                  >
+                    已标记
+                  </span>
+                  <span v-if="item.attempt_no > 1" class="flex-none text-amber-700">· 第 {{ item.attempt_no }} 次尝试</span>
                 </p>
               </td>
               <td class="td"><StatusPill :status="item.status" size="sm" /></td>
@@ -1105,7 +1294,7 @@ onBeforeUnmount(clearFilterTimer)
                 </div>
               </td>
             </tr>
-          </tbody>
+          </TransitionGroup>
         </table>
         <EmptyState
           v-if="executions.length === 0"
