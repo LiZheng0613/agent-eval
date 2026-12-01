@@ -1124,9 +1124,13 @@ onBeforeUnmount(() => {
               </span>
               <span
                 v-if="plan.chain_status && planRounds > 1"
-                class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-600"
+                class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] tabular-nums text-slate-600"
               >
-                轮次 {{ plan.chain_finished_rounds ?? 0 }}/{{ planRounds }}
+                <Transition name="round-value" mode="out-in">
+                  <span :key="`${plan.chain_finished_rounds ?? 0}/${planRounds}`">
+                    轮次 {{ plan.chain_finished_rounds ?? 0 }}/{{ planRounds }}
+                  </span>
+                </Transition>
               </span>
               <StatusPill
                 :status="planDisplayStatus"
@@ -1273,7 +1277,7 @@ onBeforeUnmount(() => {
                 <th class="th text-right">操作</th>
               </tr>
             </thead>
-            <tbody>
+            <TransitionGroup tag="tbody" name="run-list">
               <tr
                 v-for="run in runs"
                 :key="run.id"
@@ -1299,7 +1303,10 @@ onBeforeUnmount(() => {
                 <td class="td">
                   <div class="flex items-center gap-2">
                     <div class="h-1.5 w-20 overflow-hidden rounded-full bg-slate-100">
-                      <div class="h-full rounded-full bg-indigo-500" :style="{ width: `${runProgress(run)}%` }" />
+                      <div
+                        class="h-full rounded-full bg-indigo-500 transition-[width] duration-300 ease-out"
+                        :style="{ width: `${runProgress(run)}%` }"
+                      />
                     </div>
                     <span class="text-[11px] tabular-nums text-slate-600">
                       {{ run.finished_cases }}/{{ run.total_cases }}
@@ -1315,7 +1322,7 @@ onBeforeUnmount(() => {
                   </button>
                 </td>
               </tr>
-            </tbody>
+            </TransitionGroup>
           </table>
           <EmptyState
             v-if="!runsLoading && runs.length === 0"
@@ -1338,49 +1345,51 @@ onBeforeUnmount(() => {
         />
       </section>
 
-      <!-- 选中批次的逐用例结果 -->
-      <div v-if="task" class="space-y-2">
-        <p class="text-[11px] text-slate-500">
-          当前查看：
-          <span class="font-mono text-slate-700">{{ task.code }}</span>
-          <span class="ml-1">{{ task.name }}</span>
-        </p>
-        <BatchMonitor
-          :task="task"
-          :metrics="metrics"
-          :executions="executions"
-          :live="live"
-          :execution-total="executionTotal"
-          :execution-page="executionPage"
-          :execution-page-size="executionPageSize"
-          :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
-          :latest-per-case="latestPerCase"
-          :execution-status="executionStatus"
-          :execution-keyword="executionKeyword"
-          :execution-min-score="executionMinScore"
-          :execution-max-score="executionMaxScore"
-          :execution-sort="executionSort"
-          :exporting="exporting"
-          :retry-candidates="retryCandidates"
-          @start="startTask"
-          @abort="abortTask"
-          @resume="resumeTask"
-          @retry-failed="retryFailedTask"
-          @continue-rounds="continueRoundsTask"
-          @run-now="runPlanNow"
-          @stop-plan="stopPlan"
-          @toggle-plan="togglePlan"
-          @select-execution="openExecution"
-          @open-case="openCaseDetail"
-          @retry-case="retryCase"
-          @retry-cases="retryCases"
-          @page-change="changeExecutionPage"
-          @page-size-change="changeExecutionPageSize"
-          @mode-change="changeMode"
-          @filter-change="applyExecutionFilters"
-          @export="exportResults"
-        />
-      </div>
+      <!-- 选中批次的逐用例结果：切换轮次时轻微淡入 -->
+      <Transition name="run-switch" mode="out-in">
+        <div v-if="task" :key="task.id" class="space-y-2">
+          <p class="text-[11px] text-slate-500">
+            当前查看：
+            <span class="font-mono text-slate-700">{{ task.code }}</span>
+            <span class="ml-1">{{ task.name }}</span>
+          </p>
+          <BatchMonitor
+            :task="task"
+            :metrics="metrics"
+            :executions="executions"
+            :live="live"
+            :execution-total="executionTotal"
+            :execution-page="executionPage"
+            :execution-page-size="executionPageSize"
+            :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
+            :latest-per-case="latestPerCase"
+            :execution-status="executionStatus"
+            :execution-keyword="executionKeyword"
+            :execution-min-score="executionMinScore"
+            :execution-max-score="executionMaxScore"
+            :execution-sort="executionSort"
+            :exporting="exporting"
+            :retry-candidates="retryCandidates"
+            @start="startTask"
+            @abort="abortTask"
+            @resume="resumeTask"
+            @retry-failed="retryFailedTask"
+            @continue-rounds="continueRoundsTask"
+            @run-now="runPlanNow"
+            @stop-plan="stopPlan"
+            @toggle-plan="togglePlan"
+            @select-execution="openExecution"
+            @open-case="openCaseDetail"
+            @retry-case="retryCase"
+            @retry-cases="retryCases"
+            @page-change="changeExecutionPage"
+            @page-size-change="changeExecutionPageSize"
+            @mode-change="changeMode"
+            @filter-change="applyExecutionFilters"
+            @export="exportResults"
+          />
+        </div>
+      </Transition>
     </template>
 
     <template v-else-if="task">

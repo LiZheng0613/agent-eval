@@ -1,0 +1,1400 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>批量任务详情 · 流光平滑 + 数字滚轮 · 最终设计</title>
+<style>
+  * { box-sizing: border-box; }
+  :root {
+    --canvas: #f5f5f7;
+    --ink: #111827;
+    --ink-soft: #374151;
+    --muted: #64748b;
+    --faint: #94a3b8;
+    --line: #e8e8ed;
+    --line-soft: #f0f0f4;
+    --brand: #4f46e5;
+    --brand-deep: #4338ca;
+    --brand-soft: #eef2ff;
+    --brand-edge: #e0e7ff;
+    --track: #f1f5f9;
+    --ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+    --tile-shadow:
+      0 1px 2px rgba(17, 24, 39, 0.04),
+      0 18px 40px -36px rgba(17, 24, 39, 0.55);
+  }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0;
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  button { font: inherit; }
+  .page { width: min(1180px, 100%); margin: 0 auto; padding: 40px 24px 56px; }
+
+  /* ---------------------------------------------------------------- 页头 */
+  .page-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 18px;
+  }
+  .eyebrow {
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+  }
+  .page-head h1 {
+    margin: 6px 0 0;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .lead {
+    max-width: 760px;
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.75;
+  }
+  .lead b { color: var(--brand-deep); font-weight: 600; }
+  .head-side { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; flex: none; }
+  .direction {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 11px;
+    border: 1px solid var(--brand-edge);
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand-deep);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .direction i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--brand);
+    box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+  }
+  .version { color: var(--faint); font-size: 10.5px; }
+
+  /* ---------------------------------------------------------------- 评审工具条 */
+  .toolbar {
+    position: sticky;
+    top: 12px;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 22px;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.93);
+    box-shadow: 0 12px 30px -30px rgba(15, 23, 39, 0.6);
+    backdrop-filter: blur(10px);
+  }
+  .btn {
+    appearance: none;
+    padding: 6px 10px;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #fff;
+    color: var(--ink-soft);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  }
+  .btn:hover { border-color: #c7d2fe; background: var(--brand-soft); color: var(--brand-deep); }
+  .btn.is-active {
+    border-color: var(--brand-edge);
+    background: var(--brand-soft);
+    color: var(--brand-deep);
+    font-weight: 600;
+  }
+  .btn:disabled { cursor: not-allowed; opacity: 0.45; }
+  .btn.is-danger { border-color: #fecdd3; color: #be123c; }
+  .btn.is-danger:hover { background: #fff1f2; border-color: #fda4af; }
+  .speed-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #f8fafc;
+  }
+  .speed-group > span {
+    padding: 0 6px;
+    color: var(--faint);
+    font-size: 9.5px;
+    white-space: nowrap;
+  }
+  .speed-btn {
+    padding: 4px 7px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .speed-btn.is-active {
+    background: #fff;
+    color: var(--brand-deep);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(17, 24, 39, 0.06);
+  }
+  .readout {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    color: var(--muted);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .readout b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .readout span { color: #cbd5e1; }
+  .readout .stale-tag {
+    padding: 2px 6px;
+    border: 1px solid #fde68a;
+    border-radius: 999px;
+    background: #fffbeb;
+    color: #b45309;
+    font-size: 9.5px;
+    font-weight: 500;
+  }
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .switch input { accent-color: var(--brand); margin: 0; }
+  .reduce-hint {
+    padding: 4px 8px;
+    border: 1px solid #fde68a;
+    border-radius: 8px;
+    background: #fffbeb;
+    color: #b45309;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  /* ---------------------------------------------------------------- 主区 */
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 350px;
+    gap: 18px;
+    align-items: start;
+  }
+
+  .task-card {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: #fff;
+    box-shadow: var(--tile-shadow);
+  }
+  .task-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 18px 20px 14px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .title-line h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+  .task-meta {
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 10.5px;
+    line-height: 1.6;
+  }
+  .mono {
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 0.96em;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .pill-brand { border-color: var(--brand-edge); background: var(--brand-soft); color: var(--brand); }
+  .pill-live { border-color: #a7f3d0; background: #ecfdf5; color: #047857; }
+  .pill-live i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #34d399;
+    animation: live-dot 1.8s ease-in-out infinite;
+  }
+  @keyframes live-dot {
+    0%, 100% { opacity: 0.45; box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.35); }
+    50%      { opacity: 1; box-shadow: 0 0 0 3px rgba(52, 211, 153, 0); }
+  }
+  .pill-indigo { border-color: var(--brand-edge); background: var(--brand-soft); color: var(--brand-deep); }
+  .pill-emerald { border-color: #a7f3d0; background: #ecfdf5; color: #047857; }
+  .head-actions { display: flex; align-items: center; gap: 8px; }
+
+  .task-progress { padding: 18px 20px 16px; }
+  .progress-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .count-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .count-total { color: var(--faint); font-size: 11px; white-space: nowrap; }
+  .pct-group { display: flex; align-items: baseline; justify-content: flex-end; white-space: nowrap; font-size: 22px; }
+  .pct-dot { color: var(--ink-soft); font-size: 0.7em; padding: 0 1px; }
+  .pct-sign { color: var(--muted); font-size: 0.78em; padding-left: 2px; }
+  .pct-tenths {
+    display: inline-block;
+    width: 0.62em;
+    color: var(--ink-soft);
+    font-size: 1em;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+
+  /* ---------------------------------------------------------------- 进度条 */
+  .track {
+    position: relative;
+    height: 8px;
+    margin-top: 10px;
+    border-radius: 999px;
+    background: var(--track);
+  }
+  .fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 43.3%;
+    overflow: hidden;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #6366f1, #4f46e5);
+    box-shadow: 0 0 14px -6px rgba(79, 70, 229, 0.55);
+  }
+  .fill--sheen::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 55%;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.18) 18%,
+      rgba(255, 255, 255, 0.62) 50%,
+      rgba(255, 255, 255, 0.18) 82%,
+      transparent 100%
+    );
+    opacity: 0;
+    transform: translateX(-160%);
+    pointer-events: none;
+  }
+  .is-running .fill--sheen::after {
+    opacity: 1;
+    animation: sheen var(--sheen-duration, 8s) cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  @keyframes sheen {
+    0%        { transform: translateX(-160%); }
+    50%, 100% { transform: translateX(340%); }
+  }
+  .capture-sheen .fill--sheen::after {
+    animation: none !important;
+    opacity: 0.9;
+    transform: translateX(55%);
+  }
+  .head-dot {
+    position: absolute;
+    top: 50%;
+    left: 43.3%;
+    width: 10px;
+    height: 10px;
+    margin-left: -5px;
+    border-radius: 50%;
+    background: #fff;
+    transform: translateY(-50%);
+    box-shadow:
+      0 0 0 3px rgba(99, 102, 241, 0.16),
+      0 0 10px 2px rgba(99, 102, 241, 0.5);
+    pointer-events: none;
+  }
+  .is-running .head-dot { animation: head-breathe 2.4s ease-in-out infinite; }
+  .is-complete .head-dot { display: none; }
+  @keyframes head-breathe {
+    0%, 100% {
+      box-shadow:
+        0 0 0 3px rgba(99, 102, 241, 0.12),
+        0 0 8px 1px rgba(99, 102, 241, 0.35);
+    }
+    50% {
+      box-shadow:
+        0 0 0 5px rgba(99, 102, 241, 0.06),
+        0 0 15px 3px rgba(99, 102, 241, 0.55);
+    }
+  }
+
+  .dist {
+    display: flex;
+    height: 8px;
+    margin-top: 10px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--track);
+  }
+  .dist i { height: 100%; min-width: 0; }
+  .seg-pass { background: #10b981; }
+  .seg-fail { background: #f43f5e; }
+  .seg-error { background: #f59e0b; }
+  .seg-running { background: #6366f1; }
+  .seg-pending { background: #334155; }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 10px;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .legend i { width: 5px; height: 5px; border-radius: 50%; flex: none; }
+  .legend b { color: #475569; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .run-stats {
+    display: flex;
+    gap: 0;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+  }
+  .run-stats > div { flex: 1; min-width: 0; }
+  .run-stats > div + div {
+    padding-left: 14px;
+    border-left: 1px solid var(--line-soft);
+  }
+  .run-stats span {
+    display: block;
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .run-stats b {
+    display: block;
+    margin-top: 2px;
+    color: var(--ink-soft);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .dot-pass { background: #10b981; }
+  .dot-fail { background: #f43f5e; }
+  .dot-error { background: #f59e0b; }
+  .dot-running { background: #6366f1; }
+  .dot-pending { background: #334155; }
+
+  .task-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: auto;
+    padding: 10px 20px;
+    border-top: 1px solid var(--line-soft);
+    background: #fcfcfd;
+    color: var(--faint);
+    font-size: 10px;
+  }
+  .foot-live { display: inline-flex; align-items: center; gap: 6px; color: #047857; }
+  .foot-live i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #34d399;
+    animation: live-dot 1.8s ease-in-out infinite;
+  }
+
+  /* ---------------------------------------------------------------- 数字滚轮 */
+  .odometer {
+    display: inline-flex;
+    align-items: flex-start;
+    height: 1em;
+    overflow: hidden;
+    vertical-align: -0.06em;
+    color: var(--ink);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .odo-window {
+    position: relative;
+    display: block;
+    width: 0.62em;
+    height: 1em;
+    overflow: hidden;
+  }
+  .odo-strip {
+    display: flex;
+    flex-direction: column;
+    will-change: transform;
+    transition: transform 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+  .odo-digit {
+    display: block;
+    height: 1em;
+    line-height: 1;
+    text-align: center;
+  }
+  .count-odo { font-size: 20px; }
+  .pct-odo { font-size: inherit; }
+  .pct-group .pct-odo { color: var(--brand-deep); }
+  .pct-group .pct-dot,
+  .pct-group .pct-tenths,
+  .pct-group .pct-sign { color: var(--brand-deep); }
+  .pct-group .pct-sign { color: var(--muted); }
+
+  /* ---------------------------------------------------------------- 右侧参数 */
+  .side { display: flex; flex-direction: column; gap: 14px; }
+  .spec-card {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    padding: 18px 20px;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: #fff;
+    box-shadow: var(--tile-shadow);
+  }
+  .spec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .spec-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
+  .spec-head span { color: var(--faint); font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase; }
+  .spec-list { margin: 14px 0 0; padding: 0; list-style: none; }
+  .spec-list li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-top: 1px solid var(--line-soft);
+  }
+  .spec-list li:first-child { border-top: 0; padding-top: 0; }
+  .spec-list .k { color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+  .spec-list .v { color: var(--ink-soft); font-size: 11px; text-align: right; }
+  .spec-list .v b { color: var(--brand-deep); font-weight: 600; }
+  .default-chip {
+    display: inline-flex;
+    margin-left: 4px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--brand);
+    color: #fff;
+    font-size: 8.5px;
+    font-weight: 600;
+    vertical-align: 1px;
+  }
+  .spec-note {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.65;
+  }
+  .spec-note b { color: var(--brand-deep); font-weight: 600; }
+  .gradient-swatch {
+    height: 8px;
+    margin-top: 12px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #6366f1, #4f46e5);
+    box-shadow: 0 0 14px -6px rgba(79, 70, 229, 0.55);
+  }
+  .swatch-meta {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 6px;
+    color: var(--faint);
+    font-size: 9.5px;
+  }
+
+  /* ---------------------------------------------------------------- 细节卡 */
+  .detail-grid {
+    display: grid;
+    grid-template-columns: 1.1fr 1fr 1fr;
+    gap: 16px;
+    margin-top: 18px;
+    align-items: stretch;
+  }
+  .detail-card {
+    padding: 18px;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: #fff;
+    box-shadow: var(--tile-shadow);
+  }
+  .detail-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .detail-head h3 { margin: 0; font-size: 12.5px; font-weight: 600; }
+  .detail-head span { color: var(--faint); font-size: 9.5px; }
+  .detail-card > p { margin: 10px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.65; }
+
+  .rhythm-track {
+    display: flex;
+    height: 28px;
+    margin-top: 16px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #f8fafc;
+  }
+  .rhythm-sweep {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(90deg, rgba(99, 102, 241, 0.14), rgba(99, 102, 241, 0.7), rgba(99, 102, 241, 0.14));
+    color: #fff;
+    font-size: 9.5px;
+    font-weight: 500;
+    text-shadow: 0 1px 2px rgba(30, 27, 75, 0.25);
+  }
+  .rhythm-rest {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    color: var(--faint);
+    font-size: 9.5px;
+  }
+  .rhythm-axis {
+    position: relative;
+    height: 16px;
+    margin-top: 4px;
+    color: var(--faint);
+    font-size: 9px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rhythm-axis span { position: absolute; top: 2px; }
+  .rhythm-axis span:nth-child(1) { left: 0; }
+  .rhythm-axis span:nth-child(2) { left: 50%; transform: translateX(-50%); }
+  .rhythm-axis span:nth-child(3) { right: 0; }
+  .speed-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 10px;
+    padding: 3px 7px;
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand-deep);
+    font-size: 9.5px;
+  }
+  .speed-badge b { font-weight: 600; }
+
+  .zoom-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 18px; margin-top: 18px; }
+  .zoom-block { display: flex; flex-direction: column; gap: 7px; }
+  .zoom-label { color: var(--faint); font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase; }
+  .zoom-odo { font-size: 30px; }
+  .zoom-odo .odo-window {
+    outline: 1px dashed #dbe3ee;
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+  .zoom-pct { font-size: 30px; }
+  .zoom-pct .pct-tenths,
+  .zoom-pct .pct-dot,
+  .zoom-pct .pct-sign { font-size: 1em; }
+  .zoom-pct .pct-sign { font-size: 0.68em; }
+  .zoom-pct .pct-dot { font-size: 0.7em; }
+  .zoom-note { margin-top: 13px; color: var(--muted); font-size: 10px; line-height: 1.65; }
+
+  .done-card {
+    display: flex;
+    flex-direction: column;
+    padding: 18px;
+    border: 1px solid #a7f3d0;
+    border-radius: 18px;
+    background: linear-gradient(180deg, #ffffff, #f7fffb);
+    box-shadow: var(--tile-shadow);
+  }
+  .done-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .done-head h3 { margin: 0; font-size: 12.5px; font-weight: 600; }
+  .done-sub { margin: 4px 0 0; color: var(--muted); font-size: 10px; }
+  .done-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-top: 16px; }
+  .done-meta .count-odo { font-size: 17px; }
+  .done-meta .count-total { font-size: 10px; }
+  .done-meta .pct-group { font-size: 19px; }
+  .done-meta .pct-odo { font-size: inherit; }
+  .done-meta .pct-tenths { font-size: 1em; }
+  .done-card .track { margin-top: 8px; }
+  .done-card .dist { margin-top: 8px; }
+  .done-note { margin: auto 0 0; padding-top: 12px; color: var(--faint); font-size: 9.5px; line-height: 1.6; }
+  .done-note b { color: #047857; font-weight: 600; }
+
+  /* ---------------------------------------------------------------- 落地说明 */
+  .impl-note {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 20px;
+    margin-top: 18px;
+    padding: 14px 18px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: #fff;
+    color: var(--muted);
+    font-size: 10.5px;
+  }
+  .impl-note > span:first-child { color: var(--faint); font-size: 9.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+  .impl-note b { color: var(--ink-soft); font-weight: 600; }
+  .impl-note code {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #f8fafc;
+    color: var(--brand-deep);
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 9.5px;
+  }
+  .page-foot { margin-top: 22px; color: var(--faint); font-size: 10px; text-align: center; }
+
+  /* ---------------------------------------------------------------- 降级 */
+  .no-motion .fill,
+  .no-motion .odo-strip { transition: none !important; }
+  .force-reduce .fill--sheen::after,
+  .force-reduce .head-dot,
+  .force-reduce .pill-live i,
+  .force-reduce .foot-live i {
+    animation: none !important;
+  }
+  .force-reduce .odo-strip { transition: none !important; }
+  .force-reduce .fill,
+  .force-reduce .head-dot { transition: none !important; }
+
+  @media (prefers-reduced-motion: reduce) {
+    html:not(.force-motion) .fill--sheen::after,
+    html:not(.force-motion) .head-dot,
+    html:not(.force-motion) .pill-live i,
+    html:not(.force-motion) .foot-live i {
+      animation: none !important;
+    }
+    html:not(.force-motion) .odo-strip { transition: none !important; }
+  }
+
+  @media (max-width: 1050px) {
+    .hero-grid { grid-template-columns: 1fr; }
+    .side { display: grid; grid-template-columns: 1fr; }
+    .detail-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 720px) {
+    .page { padding: 28px 16px 44px; }
+    .side, .detail-grid { grid-template-columns: 1fr; }
+    .head-side { align-items: flex-start; }
+    .readout { width: 100%; margin-left: 0; order: 10; }
+    .speed-group { order: 9; }
+  }
+</style>
+</head>
+<body class="no-motion">
+<div class="page">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">Design · Final · Batch Task Detail</div>
+      <h1>批量任务详情 · 流光平滑 + 数字滚轮</h1>
+      <p class="lead">
+        最终落地版：进度条用<b>慢速柔光</b>表达持续运行，条数和百分比用里程表滚轮逐位增长；
+        所有数值由同一个显示值驱动，分段推送时不再跳闪，短暂回退也不会让进度倒退。
+      </p>
+    </div>
+    <div class="head-side">
+      <span class="direction"><i></i>慢流光 8s · 单值插值 · 数字滚轮</span>
+      <span class="version">Final v1 · 2026-11-30</span>
+    </div>
+  </header>
+
+  <div class="toolbar" role="toolbar" aria-label="设计评审控制">
+    <button id="toggleAuto" class="btn is-active" aria-pressed="true" type="button">暂停推送</button>
+    <button id="burst" class="btn" type="button">突发 +6</button>
+    <button id="regress" class="btn is-danger" type="button">回退注入 -4</button>
+    <button id="replay" class="btn" type="button">回放动效</button>
+    <button id="reset" class="btn" type="button">重置</button>
+    <div class="speed-group" role="group" aria-label="流光速度">
+      <span>流光</span>
+      <button class="speed-btn is-active" data-sheen="8" type="button">慢 8s</button>
+      <button class="speed-btn" data-sheen="6" type="button">中 6s</button>
+      <button class="speed-btn" data-sheen="4.5" type="button">快 4.5s</button>
+    </div>
+    <label class="switch">
+      <input type="checkbox" id="reduceMotion" />
+      减少动效预览
+    </label>
+    <span class="reduce-hint" id="reduceHint" hidden>系统已开启减少动效，原型已强制播放</span>
+    <div class="readout" id="readout"></div>
+  </div>
+
+  <div class="hero-grid">
+    <article class="task-card is-running" id="mainCard" style="--sheen-duration: 8s">
+      <header class="task-head">
+        <div>
+          <div class="title-line">
+            <h2>批量任务详情</h2>
+            <span class="pill pill-brand">批量</span>
+            <span class="pill pill-live" id="livePill"><i></i>实时</span>
+            <span class="pill pill-indigo" id="statusPill">运行中</span>
+          </div>
+          <p class="task-meta">
+            <span class="mono">BT-20261130-014</span> · 账单回归 · 240 条用例 · 预发环境 · 并发 8 / QPS 12
+          </p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" type="button">刷新</button>
+        </div>
+      </header>
+
+      <div class="task-progress">
+        <div class="progress-meta">
+          <div class="count-group">
+            <span class="count-odo odometer" id="countOdo" aria-label="已完成条数"></span>
+            <span class="count-total">/ 240 条已完成</span>
+          </div>
+          <div class="pct-group" id="pctGroup" aria-label="进度百分比">
+            <span class="pct-odo odometer" id="pctOdo"></span>
+            <span class="pct-dot">.</span>
+            <span class="pct-tenths" id="pctTenths">3</span>
+            <span class="pct-sign">%</span>
+          </div>
+        </div>
+
+        <div class="track">
+          <div class="fill fill--sheen" id="fill"></div>
+          <div class="head-dot" id="head"></div>
+        </div>
+
+        <div class="dist" aria-hidden="true">
+          <i class="seg-pass" data-seg="pass"></i>
+          <i class="seg-fail" data-seg="fail"></i>
+          <i class="seg-error" data-seg="error"></i>
+          <i class="seg-running" data-seg="running"></i>
+          <i class="seg-pending" data-seg="pending"></i>
+        </div>
+
+        <div class="legend">
+          <span><i class="dot-pass"></i>通过 <b data-legend="pass">0</b></span>
+          <span><i class="dot-fail"></i>失败 <b data-legend="fail">0</b></span>
+          <span><i class="dot-error"></i>异常 <b data-legend="error">0</b></span>
+          <span><i class="dot-running"></i>执行中 <b data-legend="running">0</b></span>
+          <span><i class="dot-pending"></i>等待中 <b data-legend="pending">0</b></span>
+        </div>
+
+        <div class="run-stats">
+          <div><span>已耗时</span><b>4m 12s</b></div>
+          <div><span>预计剩余</span><b>6m 08s</b></div>
+          <div><span>吞吐</span><b>18.2 条/分</b></div>
+        </div>
+      </div>
+
+      <footer class="task-foot">
+        <span class="foot-live"><i></i>实时推送 · 平滑插值 τ 220ms</span>
+        <span>慢速流光 8s · 数字逐位滚动</span>
+      </footer>
+    </article>
+
+    <aside class="side">
+      <section class="spec-card">
+        <div class="spec-head">
+          <h2>动效参数</h2>
+          <span>Motion spec</span>
+        </div>
+        <ul class="spec-list">
+          <li>
+            <span class="k">流光周期</span>
+            <span class="v"><b>8.0s</b> / 循环<span class="default-chip">默认</span></span>
+          </li>
+          <li>
+            <span class="k">扫过 / 停留</span>
+            <span class="v">4.0s / 4.0s</span>
+          </li>
+          <li>
+            <span class="k">柔光</span>
+            <span class="v">55% 宽 · 62% 白</span>
+          </li>
+          <li>
+            <span class="k">数字滚轮</span>
+            <span class="v">240ms / 位</span>
+          </li>
+          <li>
+            <span class="k">显示值插值</span>
+            <span class="v">τ 220ms</span>
+          </li>
+          <li>
+            <span class="k">回退护栏</span>
+            <span class="v">900ms 保持</span>
+          </li>
+        </ul>
+        <div class="gradient-swatch"></div>
+        <div class="swatch-meta"><span>indigo-500 → 600</span><span>8px track</span></div>
+        <p class="spec-note">
+          流光比上一版 2.6s <b>慢约三倍</b>；默认 8s 慢速，评审可切中 / 快。减少动效下关闭流光与呼吸，数字直接吸附。
+        </p>
+      </section>
+    </aside>
+  </div>
+
+  <div class="detail-grid">
+    <section class="detail-card rhythm-card">
+      <div class="detail-head">
+        <h3>流光节奏</h3>
+        <span>8.0s / 循环</span>
+      </div>
+      <div class="rhythm-track">
+        <div class="rhythm-sweep" style="width: 50%">扫过 4.0s</div>
+        <div class="rhythm-rest">停留 4.0s</div>
+      </div>
+      <div class="rhythm-axis">
+        <span>0s</span>
+        <span>4.0s</span>
+        <span>8.0s</span>
+      </div>
+      <span class="speed-badge">50% 扫过 · 50% 留白 <b>慢约三倍</b></span>
+      <p>只在前 50% 扫过，余下 50% 留白；柔光更宽更亮，但单次扫过约 4s，长看更安静。</p>
+    </section>
+
+    <section class="detail-card zoom-card">
+      <div class="detail-head">
+        <h3>数字滚轮</h3>
+        <span>240ms / 位</span>
+      </div>
+      <div class="zoom-row">
+        <div class="zoom-block">
+          <span class="zoom-label">已完成条数</span>
+          <span class="zoom-odo odometer" id="zoomCount" aria-label="已完成条数示例"></span>
+        </div>
+        <div class="zoom-block">
+          <span class="zoom-label">进度</span>
+          <div class="pct-group zoom-pct" id="zoomPct">
+            <span class="pct-odo odometer"></span>
+            <span class="pct-dot">.</span>
+            <span class="pct-tenths">3</span>
+            <span class="pct-sign">%</span>
+          </div>
+        </div>
+      </div>
+      <p class="zoom-note">只对变化位滚动，窗口宽度固定；百分比整数位滚动，0.1% 位平滑更新，避免高频滚成噪点。</p>
+    </section>
+
+    <article class="done-card">
+      <div class="done-head">
+        <h3>完成态</h3>
+        <span class="pill pill-emerald">已完成</span>
+      </div>
+      <p class="done-sub">流光停止，数字停在终点</p>
+      <div class="done-meta">
+        <div class="count-group">
+          <span class="count-odo odometer" id="doneCount" aria-label="已完成 240 条"></span>
+          <span class="count-total">/ 240 条</span>
+        </div>
+        <div class="pct-group">
+          <span class="pct-odo odometer" id="donePct"></span>
+          <span class="pct-dot">.</span>
+          <span class="pct-tenths">0</span>
+          <span class="pct-sign">%</span>
+        </div>
+      </div>
+      <div class="track">
+        <div class="fill" style="width: 100%"></div>
+      </div>
+      <div class="dist" aria-hidden="true">
+        <i class="seg-pass" style="width: 85.8%"></i>
+        <i class="seg-fail" style="width: 8.8%"></i>
+        <i class="seg-error" style="width: 5.4%"></i>
+      </div>
+      <p class="done-note"><b>100.0</b> 时百位滚轮出现；柔光、呼吸点停止，完成态不再有循环动画。</p>
+    </article>
+  </div>
+
+  <div class="impl-note">
+    <span>实现要点</span>
+    <span><b>单值</b> 条数 / 百分比 / 宽度同源</span>
+    <span><b>慢流光</b> <code>--sheen-duration: 8s</code></span>
+    <span><b>滚轮</b> 每位 240ms · 固定窗口</span>
+    <span><b>降级</b> <code>prefers-reduced-motion</code></span>
+  </div>
+
+  <footer class="page-foot">最终设计稿 · 数据为前端模拟 · 未改动生产代码</footer>
+</div>
+
+<script>
+  const TOTAL = 240;
+  const START = 104;
+  const TAU = 220;
+  const REGRESSION_GRACE = 900;
+
+  const state = {
+    target: START,
+    staleValue: START,
+    staleUntil: 0,
+    auto: true,
+    reduce: false,
+    sheen: 8,
+  };
+
+  const reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let autoTimer = null;
+  let resetTimer = null;
+  let replayTimers = [];
+  let replaying = false;
+  let completeScheduled = false;
+  let shown = START;
+  let lastFrame = performance.now();
+  let lastReadout = 0;
+  let lastDone = -1;
+  let lastPct = -1;
+  let lastTenths = -1;
+  let lastLegend = -1;
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+  const countOdo = {
+    hundreds: null,
+    tens: null,
+    ones: null,
+  };
+  const pctOdo = {
+    hundreds: null,
+    tens: null,
+    ones: null,
+  };
+
+  function buildStrip(root, length, initialIndex, hidden = false) {
+    const windowEl = document.createElement('span');
+    windowEl.className = 'odo-window';
+    windowEl.style.visibility = hidden ? 'hidden' : 'visible';
+    const strip = document.createElement('span');
+    strip.className = 'odo-strip';
+    strip.setAttribute('aria-hidden', 'true');
+    for (let index = 0; index < length; index += 1) {
+      const digit = document.createElement('span');
+      digit.className = 'odo-digit';
+      digit.textContent = String(index % 10);
+      strip.appendChild(digit);
+    }
+    windowEl.appendChild(strip);
+    root.appendChild(windowEl);
+    strip.style.transform = `translateY(-${initialIndex}em)`;
+    return { root, windowEl, strip, index: initialIndex };
+  }
+
+  function setStrip(strip, index) {
+    if (!strip || index === strip.index) return;
+    strip.index = index;
+    strip.strip.style.transform = `translateY(-${index}em)`;
+  }
+
+  function buildCountOdo(root, count = START) {
+    root.innerHTML = '';
+    return {
+      hundreds: buildStrip(root, 3, Math.floor(count / 100)),
+      tens: buildStrip(root, 25, Math.floor(count / 10)),
+      ones: buildStrip(root, 241, count),
+    };
+  }
+
+  function buildPctOdo(root, integerPct = 43, tenths = 3) {
+    root.innerHTML = '';
+    const hundreds = buildStrip(root, 2, Math.floor(integerPct / 100), integerPct < 100);
+    const tens = buildStrip(root, 11, Math.floor(integerPct / 10));
+    const ones = buildStrip(root, 101, integerPct);
+    return { hundreds, tens, ones };
+  }
+
+  function setCountOdo(odo, count) {
+    if (!odo) return;
+    setStrip(odo.hundreds, Math.floor(count / 100));
+    setStrip(odo.tens, Math.floor(count / 10));
+    setStrip(odo.ones, count);
+  }
+
+  function setPctOdo(odo, integerPct) {
+    if (!odo) return;
+    const hundreds = Math.floor(integerPct / 100);
+    odo.hundreds.windowEl.style.visibility = hundreds > 0 ? 'visible' : 'hidden';
+    setStrip(odo.hundreds, hundreds);
+    setStrip(odo.tens, Math.floor(integerPct / 10));
+    setStrip(odo.ones, integerPct);
+  }
+
+  function derivedCounts(done) {
+    const safe = Math.max(0, Math.min(TOTAL, Math.floor(done + 1e-6)));
+    const pass = Math.floor(safe * 0.86);
+    const fail = Math.floor(safe * 0.09);
+    const error = safe - pass - fail;
+    const running = Math.min(2, TOTAL - safe);
+    const pending = TOTAL - safe - running;
+    return { done: safe, pass, fail, error, running, pending };
+  }
+
+  function updateLegend(done) {
+    if (done === lastLegend) return;
+    lastLegend = done;
+    const counts = derivedCounts(done);
+    $$('[data-legend]').forEach((el) => {
+      el.textContent = counts[el.dataset.legend] || 0;
+    });
+    $$('[data-seg]').forEach((el) => {
+      const count = counts[el.dataset.seg] || 0;
+      el.style.width = `${(count / TOTAL) * 100}%`;
+    });
+  }
+
+  function setText(el, value) {
+    if (el && el.textContent !== String(value)) el.textContent = String(value);
+  }
+
+  function displayPercent(done, value) {
+    if (done >= TOTAL) return 100;
+    return Math.min(99.9, Number(((value / TOTAL) * 100).toFixed(1)));
+  }
+
+  function updateMain() {
+    const value = shown;
+    const done = Math.floor(value + 1e-6);
+    const percent = displayPercent(done, value);
+    const integerPct = Math.floor(percent);
+    const tenths = Math.round(percent * 10) % 10;
+
+    const fill = $('#fill');
+    const head = $('#head');
+    fill.style.width = `${(value / TOTAL) * 100}%`;
+    head.style.left = `${(value / TOTAL) * 100}%`;
+
+    if (done !== lastDone) {
+      lastDone = done;
+      setCountOdo(countOdo, done);
+      updateLegend(done);
+    }
+    if (integerPct !== lastPct) {
+      lastPct = integerPct;
+      setPctOdo(pctOdo, integerPct);
+    }
+    if (tenths !== lastTenths) {
+      lastTenths = tenths;
+      setText($('#pctTenths'), tenths);
+    }
+
+    const finished = done >= TOTAL;
+    const card = $('#mainCard');
+    card.classList.toggle('is-running', !finished);
+    card.classList.toggle('is-complete', finished);
+    $('#livePill').style.display = finished ? 'none' : '';
+    const status = $('#statusPill');
+    const statusText = finished ? '已完成' : '运行中';
+    if (status.textContent !== statusText) status.textContent = statusText;
+    status.className = `pill ${finished ? 'pill-emerald' : 'pill-indigo'}`;
+
+    if (finished && !completeScheduled) {
+      completeScheduled = true;
+      if (state.auto) {
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(() => {
+          if (state.auto) resetAll({ keepAuto: true });
+        }, 5000);
+      }
+    } else if (!finished) {
+      completeScheduled = false;
+    }
+  }
+
+  function frame(now) {
+    const dt = Math.min(64, Math.max(0, now - lastFrame));
+    lastFrame = now;
+
+    const goalRaw = now < state.staleUntil ? state.staleValue : state.target;
+    if (state.reduce) {
+      shown = goalRaw;
+    } else {
+      let goal = goalRaw;
+      if (goal < shown) {
+        if (!state.regressionAt) state.regressionAt = now;
+        if (now - state.regressionAt < REGRESSION_GRACE) goal = shown;
+      } else {
+        state.regressionAt = 0;
+      }
+      const tau = goal < shown ? 420 : TAU;
+      shown += (goal - shown) * (1 - Math.exp(-dt / tau));
+      if (Math.abs(goal - shown) < 0.02) shown = goal;
+    }
+
+    updateMain();
+    updateReadout(now);
+    requestAnimationFrame(frame);
+  }
+
+  function updateReadout(now, force = false) {
+    if (!force && now - lastReadout < 120) return;
+    lastReadout = now;
+    const readout = $('#readout');
+    if (!readout) return;
+    const stale = now < state.staleUntil;
+    readout.innerHTML = `
+      <b>目标 ${state.target}</b>
+      <span>/</span>
+      ${TOTAL} 条
+      <span>·</span>
+      <b>${((state.target / TOTAL) * 100).toFixed(1)}%</b>
+      ${stale ? '<span class="stale-tag">回退快照</span>' : ''}
+    `;
+  }
+
+  function push(amount) {
+    const before = state.target;
+    state.target = Math.min(TOTAL, before + amount);
+    if (state.target !== before) lastLegend = -1;
+  }
+
+  function injectRegression(amount = 4) {
+    state.staleValue = Math.max(START, state.target - amount);
+    state.staleUntil = performance.now() + 950;
+    updateReadout(performance.now(), true);
+  }
+
+  function resetAll(options = {}) {
+    const { keepAuto = state.auto, silent = false } = options;
+    window.clearTimeout(autoTimer);
+    window.clearTimeout(resetTimer);
+    clearReplayTimers();
+    state.target = START;
+    state.staleValue = START;
+    state.staleUntil = 0;
+    state.regressionAt = 0;
+    state.auto = keepAuto;
+    completeScheduled = false;
+    shown = START;
+    lastDone = -1;
+    lastPct = -1;
+    lastTenths = -1;
+    lastLegend = -1;
+    lastFrame = performance.now();
+    lastReadout = 0;
+
+    document.body.classList.add('no-motion');
+    setCountOdo(countOdo, START);
+    setPctOdo(pctOdo, 43);
+    setText($('#pctTenths'), 3);
+    const fill = $('#fill');
+    const head = $('#head');
+    fill.style.width = `${(START / TOTAL) * 100}%`;
+    head.style.left = `${(START / TOTAL) * 100}%`;
+    updateLegend(START);
+    const card = $('#mainCard');
+    card.classList.add('is-running');
+    card.classList.remove('is-complete');
+    card.classList.remove('capture-sheen');
+    $('#livePill').style.display = '';
+    const status = $('#statusPill');
+    status.textContent = '运行中';
+    status.className = 'pill pill-indigo';
+    updateReadout(performance.now(), true);
+    updateAutoButton();
+    updateReplayButton();
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => document.body.classList.remove('no-motion'));
+    });
+
+    if (!silent && state.auto) scheduleAuto();
+  }
+
+  function scheduleAuto() {
+    window.clearTimeout(autoTimer);
+    if (!state.auto) return;
+    if (state.target >= TOTAL) return;
+    autoTimer = window.setTimeout(() => {
+      if (!state.auto) return;
+      const burst = Math.random() < 0.2;
+      push(burst ? 5 + Math.floor(Math.random() * 3) : 1 + Math.floor(Math.random() * 3));
+      scheduleAuto();
+    }, 1400 + Math.random() * 600);
+  }
+
+  function stopAuto() {
+    state.auto = false;
+    window.clearTimeout(autoTimer);
+    window.clearTimeout(resetTimer);
+    updateAutoButton();
+  }
+
+  function startAuto() {
+    if (state.auto) return;
+    if (state.target >= TOTAL) {
+      resetAll({ keepAuto: true });
+      return;
+    }
+    state.auto = true;
+    scheduleAuto();
+    updateAutoButton();
+  }
+
+  function updateAutoButton() {
+    const button = $('#toggleAuto');
+    if (!button) return;
+    button.textContent = state.auto ? '暂停推送' : '继续推送';
+    button.classList.toggle('is-active', state.auto);
+    button.setAttribute('aria-pressed', String(state.auto));
+  }
+
+  function clearReplayTimers() {
+    replayTimers.forEach((timer) => window.clearTimeout(timer));
+    replayTimers = [];
+    replaying = false;
+    updateReplayButton();
+  }
+
+  function updateReplayButton() {
+    const button = $('#replay');
+    if (!button) return;
+    button.textContent = replaying ? '回放中…' : '回放动效';
+    button.classList.toggle('is-active', replaying);
+  }
+
+  function replaySequence() {
+    clearReplayTimers();
+    stopAuto();
+    resetAll({ keepAuto: false, silent: true });
+    replaying = true;
+    updateReplayButton();
+
+    const steps = [
+      [500, () => push(1)],
+      [1300, () => push(2)],
+      [2200, () => push(6)],
+      [3400, () => injectRegression(4)],
+      [4600, () => push(1)],
+      [5700, () => push(6)],
+      [7000, () => {
+        replaying = false;
+        updateReplayButton();
+        updateAutoButton();
+      }],
+    ];
+    steps.forEach(([delay, action]) => {
+      replayTimers.push(window.setTimeout(action, delay));
+    });
+  }
+
+  function setupToolbar() {
+    $('#toggleAuto').addEventListener('click', () => {
+      if (state.auto) stopAuto();
+      else startAuto();
+    });
+    $('#burst').addEventListener('click', () => {
+      clearReplayTimers();
+      push(6);
+      if (state.auto) scheduleAuto();
+    });
+    $('#regress').addEventListener('click', () => injectRegression(4));
+    $('#replay').addEventListener('click', replaySequence);
+    $('#reset').addEventListener('click', () => {
+      clearReplayTimers();
+      resetAll({ keepAuto: state.auto });
+    });
+    $$('.speed-btn').forEach((button) => {
+      button.addEventListener('click', () => {
+        $$('.speed-btn').forEach((item) => item.classList.remove('is-active'));
+        button.classList.add('is-active');
+        state.sheen = Number(button.dataset.sheen);
+        $('#mainCard').style.setProperty('--sheen-duration', `${state.sheen}s`);
+        document.querySelector('.task-foot span:last-child').textContent =
+          `流光 ${state.sheen}s · 数字逐位滚动`;
+      });
+    });
+    $('#reduceMotion').addEventListener('change', (event) => {
+      state.reduce = event.target.checked;
+      document.documentElement.classList.toggle('force-reduce', state.reduce);
+      document.documentElement.classList.toggle('force-motion', !state.reduce);
+      const hint = $('#reduceHint');
+      if (hint && reduceQuery.matches) {
+        hint.textContent = state.reduce
+          ? '已预览减少动效：流光与滚轮关闭'
+          : '系统已开启减少动效，原型已强制播放';
+      }
+    });
+  }
+
+  function setupStaticCards() {
+    const doneCount = buildCountOdo($('#doneCount'), TOTAL);
+    setCountOdo(doneCount, TOTAL);
+    const donePct = buildPctOdo($('#donePct'), 100);
+    setPctOdo(donePct, 100);
+    $$('#donePct ~ .pct-tenths').forEach((el) => setText(el, 0));
+
+    const zoomCount = buildCountOdo($('#zoomCount'), START);
+    setCountOdo(zoomCount, START);
+    const zoomPct = buildPctOdo($('#zoomPct .pct-odo'), 43);
+    setPctOdo(zoomPct, 43);
+  }
+
+  function boot() {
+    countOdo.hundreds = buildStrip($('#countOdo'), 3, 1);
+    countOdo.tens = buildStrip($('#countOdo'), 25, 10);
+    countOdo.ones = buildStrip($('#countOdo'), 241, 104);
+    pctOdo.hundreds = buildStrip($('#pctOdo'), 2, 0, true);
+    pctOdo.tens = buildStrip($('#pctOdo'), 11, 4);
+    pctOdo.ones = buildStrip($('#pctOdo'), 101, 43);
+
+    setupStaticCards();
+    setupToolbar();
+
+    const hint = $('#reduceHint');
+    if (reduceQuery.matches) {
+      document.documentElement.classList.add('force-motion');
+      if (hint) hint.hidden = false;
+    }
+
+    resetAll({ keepAuto: true, silent: true });
+    requestAnimationFrame(frame);
+    scheduleAuto();
+  }
+
+  boot();
+</script>
+</body>
+</html>

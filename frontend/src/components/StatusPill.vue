@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { statusLabel } from '../utils/format'
 
 const props = withDefaults(
@@ -11,8 +11,66 @@ const props = withDefaults(
   },
 )
 
+function effectiveLabel(status?: string | null, label?: string | null): string {
+  return label ?? statusLabel(status)
+}
+
+const displayStatus = ref<string | null>(props.status ?? null)
+const displayLabel = ref(effectiveLabel(props.status, props.label))
+const flipping = ref(false)
+
+const reduceQuery =
+  typeof window !== 'undefined'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null
+
+let swapTimer: number | null = null
+let endTimer: number | null = null
+
+function clearTimers(): void {
+  if (swapTimer !== null) {
+    window.clearTimeout(swapTimer)
+    swapTimer = null
+  }
+  if (endTimer !== null) {
+    window.clearTimeout(endTimer)
+    endTimer = null
+  }
+}
+
+watch(
+  () => [props.status, props.label] as const,
+  () => {
+    const nextStatus = props.status ?? null
+    const nextLabel = effectiveLabel(props.status, props.label)
+    if (nextStatus === displayStatus.value && nextLabel === displayLabel.value) return
+
+    clearTimers()
+    if (reduceQuery?.matches) {
+      displayStatus.value = nextStatus
+      displayLabel.value = nextLabel
+      flipping.value = false
+      return
+    }
+
+    flipping.value = true
+    // 翻转 90° 时换面：此刻不可见，避免看到文字/颜色的跳变
+    swapTimer = window.setTimeout(() => {
+      displayStatus.value = nextStatus
+      displayLabel.value = nextLabel
+      swapTimer = null
+    }, 200)
+    endTimer = window.setTimeout(() => {
+      flipping.value = false
+      endTimer = null
+    }, 430)
+  },
+)
+
+onBeforeUnmount(clearTimers)
+
 const tone = computed(() => {
-  const value = (props.status ?? '').toUpperCase()
+  const value = (displayStatus.value ?? '').toUpperCase()
   if (['PASS', 'COMPLETED', 'ACTIVE', 'UP', 'GOAL_ACHIEVED', 'SUCCESS'].includes(value)) {
     return 'border-emerald-200 bg-emerald-50 text-emerald-700'
   }
@@ -35,7 +93,7 @@ const tone = computed(() => {
 })
 
 const dotTone = computed(() => {
-  const value = (props.status ?? '').toUpperCase()
+  const value = (displayStatus.value ?? '').toUpperCase()
   if (['PASS', 'COMPLETED', 'ACTIVE', 'UP', 'GOAL_ACHIEVED'].includes(value)) return 'bg-emerald-500'
   if (['FAIL', 'ERROR', 'FAILED', 'DOWN', 'REPETITION_ABORT'].includes(value)) return 'bg-rose-500'
   if (['MAX_TURNS_EXCEEDED', 'GIVE_UP'].includes(value)) return 'bg-amber-500'
@@ -46,10 +104,14 @@ const dotTone = computed(() => {
 
 <template>
   <span
-    class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border font-medium"
-    :class="[tone, size === 'sm' ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-0.5 text-[11px]']"
+    class="status-pill inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border font-medium"
+    :class="[
+      tone,
+      size === 'sm' ? 'min-w-[74px] justify-center px-2 py-0.5 text-[10px]' : 'px-2.5 py-0.5 text-[11px]',
+      flipping ? 'is-flipping' : '',
+    ]"
   >
     <span class="h-1.5 w-1.5 rounded-full" :class="dotTone" aria-hidden="true" />
-    {{ label ?? statusLabel(status) }}
+    {{ displayLabel }}
   </span>
 </template>

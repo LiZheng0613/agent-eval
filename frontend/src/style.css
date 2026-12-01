@@ -61,6 +61,32 @@
     .tile-hover:hover {
       transform: none;
     }
+
+    .task-progress-head {
+      animation: none !important;
+    }
+
+    .task-progress-track.is-running .task-progress-fill::after {
+      animation: none !important;
+      opacity: 0;
+    }
+
+    .rolling-digit__strip {
+      transition: none !important;
+    }
+
+    .status-pill.is-flipping {
+      animation: none !important;
+    }
+
+    .exec-list-move,
+    .run-list-move,
+    .run-switch-enter-active,
+    .run-switch-leave-active,
+    .round-value-enter-active,
+    .round-value-leave-active {
+      transition-duration: 0.001ms !important;
+    }
   }
 }
 
@@ -283,6 +309,149 @@
     @apply inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600;
   }
 
+  /*
+   * 批量任务主进度条：
+   * - 条宽由 useProgressTween 的 shown 值逐帧驱动，不写 CSS width transition，
+   *   避免分段推送时反复重启过渡造成跳闪。
+   * - 柔光 5.4s 一次（42% 扫过 / 58% 停留），只在运行态循环。
+   * - 端点呼吸 2.4s，只作为“仍在执行”的低干扰信号。
+   */
+  .task-progress-track {
+    @apply relative h-2 rounded-full bg-slate-100;
+  }
+
+  .task-progress-fill {
+    @apply absolute inset-y-0 left-0 overflow-hidden rounded-full;
+    background-image: linear-gradient(90deg, #6366f1, #4f46e5);
+    box-shadow: 0 0 14px -6px rgba(79, 70, 229, 0.55);
+  }
+
+  .task-progress-fill::after {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 55%;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.18) 18%,
+      rgba(255, 255, 255, 0.62) 50%,
+      rgba(255, 255, 255, 0.18) 82%,
+      transparent 100%
+    );
+    opacity: 0;
+    transform: translateX(-160%);
+    pointer-events: none;
+  }
+
+  .task-progress-track.is-running .task-progress-fill::after {
+    opacity: 1;
+    animation: task-progress-sheen 8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  .task-progress-head {
+    @apply absolute top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-full bg-white;
+    margin-left: -5px;
+    box-shadow:
+      0 0 0 3px rgba(99, 102, 241, 0.16),
+      0 0 10px 2px rgba(99, 102, 241, 0.5);
+    animation: task-progress-head-breathe 2.4s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  .task-progress-count {
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1;
+    color: #374151;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .task-progress-percent {
+    @apply flex items-end;
+    color: #4338ca;
+    white-space: nowrap;
+    line-height: 1;
+  }
+
+  .task-progress-percent .rolling-number {
+    font-size: 22px;
+    font-weight: 600;
+  }
+
+  .task-progress-pct-dot {
+    padding: 0 1px;
+    font-size: 15px;
+    line-height: 1;
+  }
+
+  .task-progress-pct-tenths {
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .task-progress-pct-sign {
+    padding-left: 2px;
+    font-size: 17px;
+    line-height: 1;
+    color: #64748b;
+  }
+
+  /* 状态胶囊翻转：90° 时由 StatusPill 完成换字换色 */
+  .status-pill.is-flipping {
+    animation: status-pill-flip 420ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  /* 用例表 / 轮次表：排序变化时整行移动，新行淡入 */
+  .exec-list-move,
+  .run-list-move {
+    transition: transform 320ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+
+  .exec-list-enter-active,
+  .run-list-enter-active {
+    animation: status-row-enter 220ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+
+  .exec-list-leave-active,
+  .run-list-leave-active {
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+
+  .exec-list-leave-to,
+  .run-list-leave-to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+
+  .run-switch-enter-active,
+  .run-switch-leave-active {
+    transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+
+  .run-switch-enter-from,
+  .run-switch-leave-to {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  .round-value-enter-active,
+  .round-value-leave-active {
+    transition: opacity 140ms ease, transform 140ms ease;
+  }
+
+  .round-value-enter-from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+
+  .round-value-leave-to {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+
   .tab-btn {
     @apply rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:text-ink;
   }
@@ -293,5 +462,55 @@
 
   .mono {
     @apply font-mono text-[12px] leading-relaxed;
+  }
+}
+
+@keyframes task-progress-sheen {
+  0% {
+    transform: translateX(-160%);
+  }
+  50%,
+  100% {
+    transform: translateX(340%);
+  }
+}
+
+@keyframes task-progress-head-breathe {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 3px rgba(99, 102, 241, 0.12),
+      0 0 8px 1px rgba(99, 102, 241, 0.35);
+  }
+  50% {
+    box-shadow:
+      0 0 0 5px rgba(99, 102, 241, 0.06),
+      0 0 15px 3px rgba(99, 102, 241, 0.55);
+  }
+}
+
+@keyframes status-pill-flip {
+  0% {
+    transform: perspective(120px) rotateX(0deg);
+  }
+  45% {
+    transform: perspective(120px) rotateX(90deg);
+  }
+  55% {
+    transform: perspective(120px) rotateX(-90deg);
+  }
+  100% {
+    transform: perspective(120px) rotateX(0deg);
+  }
+}
+
+@keyframes status-row-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
