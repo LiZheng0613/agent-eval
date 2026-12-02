@@ -58,6 +58,7 @@ function reconnectWithFreshToken(): void {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('auth:token-rotated', reconnectWithFreshToken)
+  window.addEventListener('workspace:changed', reconnectWithFreshToken)
 }
 
 function connect(): void {

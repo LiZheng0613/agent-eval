@@ -313,6 +313,10 @@ export interface Environment {
   timeout_seconds: number
   verify_ssl: boolean
   is_active: boolean
+  visibility: 'SHARED' | 'PERSONAL'
+  owner_user_id: number | null
+  last_used_at: string | null
+  is_archived: boolean
   last_health_status: string | null
   last_health_latency_ms: number | null
   last_health_at: string | null
@@ -1679,4 +1683,54 @@ export interface MaintenanceRunItem {
   started_at: string
   finished_at: string | null
   error_message: string | null
+}
+
+// ------------------------------------------------------------------ 工作空间
+export interface WorkspaceDomain {
+  id: number
+  code: string
+  name: string
+  description: string | null
+  is_active: boolean
+}
+
+export interface WorkspaceProject {
+  id: number
+  domain_id: number
+  code: string
+  name: string
+  stage: 'DEV' | 'QA'
+  description: string | null
+  max_concurrency: number
+  trace_retention_days: number
+  execution_retention_days: number
+  task_retention_days: number
+  is_active: boolean
+  role: string | null
+}
+
+export interface WorkspaceTree {
+  domains: Array<{ domain: WorkspaceDomain; projects: WorkspaceProject[] }>
+  current_project_id: number | null
+}
+
+export interface ProjectMemberItem {
+  id: number
+  user_id: number
+  username: string
+  display_name: string
+  role_code: string
+  role_name: string
+  created_at: string
+}
+
+export interface ProjectTokenItem {
+  id: number
+  name: string
+  token_prefix: string
+  scopes: string[] | null
+  expires_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+  created_at: string
 }

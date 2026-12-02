@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import mcp_project_id_var, mcp_token_var
 
 # 进程内调用的虚拟主机名，仅用于 httpx 组装 URL，不会发起真实网络请求。
 _INTERNAL_BASE_URL = "http://mcp-internal"
@@ -210,6 +211,9 @@ class InternalBackendClient:
 
     async def ensure_authenticated(self) -> str:
         """公开的登录入口，供资源 / 健康自检复用。"""
+        pat = mcp_token_var.get()
+        if pat:
+            return pat
         return await self.login()
 
     # ------------------------------------------------------------------
@@ -238,8 +242,30 @@ class InternalBackendClient:
         headers: dict[str, str] = {}
         token = ""
         if authenticated:
-            token = await self.login()
-            headers["Authorization"] = f"Bearer {token}"
+            pat = mcp_token_var.get()
+            project_id = mcp_project_id_var.get()
+            if pat:
+                if path.startswith(
+                    (
+                        f"{settings.api_prefix}/users",
+                        f"{settings.api_prefix}/roles",
+                        f"{settings.api_prefix}/audit",
+                        f"{settings.api_prefix}/workspaces",
+                        f"{settings.api_prefix}/maintenance",
+                        f"{settings.api_prefix}/grader",
+                    )
+                ):
+                    raise BackendError(
+                        403,
+                        "MCP_PLATFORM_FORBIDDEN",
+                        "项目级 PAT 不能调用平台管理员接口",
+                    )
+                headers["Authorization"] = f"Bearer {pat}"
+                if project_id is not None:
+                    headers["X-Project-Id"] = str(project_id)
+            else:
+                token = await self.login()
+                headers["Authorization"] = f"Bearer {token}"
         # httpx 会丢弃值为 None 的 query 参数，这里显式清理避免误传。
         clean_params = {
             key: value

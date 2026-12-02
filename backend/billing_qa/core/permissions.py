@@ -75,6 +75,19 @@ class PermissionCode(StrEnum):
     MAINTENANCE_READ = "maintenance:read"
     MAINTENANCE_WRITE = "maintenance:write"
 
+    # ---- 项目级（两级 RBAC）----
+    PROJECT_READ = "project:read"
+    PROJECT_MANAGE = "project:manage"
+    PROJECT_MEMBERS_MANAGE = "project:members:manage"
+    PROJECT_TOKENS_MANAGE = "project:tokens:manage"
+    ENV_MANAGE_SHARED = "env:manage_shared"
+    CASE_FLOW_PULL = "case_flow:pull"
+    CASE_FLOW_PROMOTE_SUBMIT = "case_flow:promote_submit"
+    CASE_FLOW_PROMOTE_APPROVE = "case_flow:promote_approve"
+    CASE_TIER_GOLDEN = "case:tier_golden"
+    OPS_WORKERS_READ = "ops:workers:read"
+    OPS_WORKERS_DRAIN = "ops:workers:drain"
+
 
 @dataclass(frozen=True, slots=True)
 class PermissionDef:
@@ -154,6 +167,73 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.AUDIT_READ, "查看审计日志", "audit", "read", "查看登录与操作审计", 1400),
     _p(PermissionCode.MAINTENANCE_READ, "查看数据治理", "maintenance", "read", "查看库容、保留策略与清理记录", 1500),
     _p(PermissionCode.MAINTENANCE_WRITE, "执行数据清理", "maintenance", "write", "预览或执行数据清理", 1501),
+    _p(PermissionCode.PROJECT_READ, "查看项目", "project", "read", "查看所属项目与项目内资源", 1600),
+    _p(PermissionCode.PROJECT_MANAGE, "管理项目", "project", "manage", "修改项目配额、留存与启停", 1601),
+    _p(
+        PermissionCode.PROJECT_MEMBERS_MANAGE,
+        "管理项目成员",
+        "project",
+        "members:manage",
+        "增删项目成员与项目角色",
+        1602,
+    ),
+    _p(
+        PermissionCode.PROJECT_TOKENS_MANAGE,
+        "管理项目令牌",
+        "project",
+        "tokens:manage",
+        "签发与吊销项目级 API Token",
+        1603,
+    ),
+    _p(
+        PermissionCode.ENV_MANAGE_SHARED,
+        "管理共享环境",
+        "environment",
+        "manage_shared",
+        "创建/修改 QA 共享基准环境",
+        1604,
+    ),
+    _p(PermissionCode.CASE_FLOW_PULL, "拉取测试用例", "case_flow", "pull", "从同域 QA 拉取用例子集", 1605),
+    _p(
+        PermissionCode.CASE_FLOW_PROMOTE_SUBMIT,
+        "提交用例晋级",
+        "case_flow",
+        "promote_submit",
+        "向同域 QA 提交用例晋级",
+        1606,
+    ),
+    _p(
+        PermissionCode.CASE_FLOW_PROMOTE_APPROVE,
+        "审核用例晋级",
+        "case_flow",
+        "promote_approve",
+        "审核并合入用例晋级单",
+        1607,
+    ),
+    _p(
+        PermissionCode.CASE_TIER_GOLDEN,
+        "标记黄金用例",
+        "case",
+        "tier_golden",
+        "在 QA 空间标记/取消黄金用例",
+        1608,
+    ),
+    _p(
+        PermissionCode.OPS_WORKERS_READ,
+        "查看 Worker 池",
+        "ops",
+        "workers:read",
+        "查看在线与排空中 Worker",
+        1609,
+    ),
+    _p(
+        PermissionCode.OPS_WORKERS_DRAIN,
+        "排空 Worker",
+        "ops",
+        "workers:drain",
+        "触发 Worker 软排空",
+        1610,
+    ),
 )
 
 
@@ -169,6 +249,7 @@ class BuiltinRole:
     data_scope: str
     is_system: bool
     permissions: frozenset[str]
+    scope: str = "PLATFORM"
 
 
 _ALL = ALL_PERMISSION_CODES
@@ -307,9 +388,124 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
     ),
 )
 
+_PROJECT_READ_PERMS = frozenset(
+    {
+        PermissionCode.PROJECT_READ.value,
+        PermissionCode.DASHBOARD_READ.value,
+        PermissionCode.CASE_READ.value,
+        PermissionCode.TASK_READ.value,
+        PermissionCode.EXECUTION_READ.value,
+        PermissionCode.PROMPT_READ.value,
+        PermissionCode.ENVIRONMENT_READ.value,
+        PermissionCode.MODEL_READ.value,
+        PermissionCode.CAPABILITY_READ.value,
+        PermissionCode.CALIBER_READ.value,
+        PermissionCode.CANDIDATE_READ.value,
+        PermissionCode.STATS_READ.value,
+        PermissionCode.MAINTENANCE_READ.value,
+    }
+)
+
+_PROJECT_RUNNER_PERMS = _PROJECT_READ_PERMS | frozenset(
+    {
+        PermissionCode.CASE_CREATE.value,
+        PermissionCode.CASE_UPDATE.value,
+        PermissionCode.CASE_IMPORT.value,
+        PermissionCode.CASE_EXPORT.value,
+        PermissionCode.CASE_DEBUG.value,
+        PermissionCode.TASK_CREATE.value,
+        PermissionCode.TASK_STOP.value,
+        PermissionCode.TASK_EXPORT.value,
+        PermissionCode.EXECUTION_RETRY.value,
+        PermissionCode.EXECUTION_EXPORT.value,
+        PermissionCode.EXECUTION_ANNOTATE.value,
+        PermissionCode.PROMPT_WRITE.value,
+        PermissionCode.ENVIRONMENT_WRITE.value,
+        PermissionCode.CAPABILITY_EXECUTE.value,
+        PermissionCode.CANDIDATE_TRIAGE.value,
+        PermissionCode.CANDIDATE_PROMOTE.value,
+        PermissionCode.PROJECT_TOKENS_MANAGE.value,
+        PermissionCode.CASE_FLOW_PULL.value,
+        PermissionCode.CASE_FLOW_PROMOTE_SUBMIT.value,
+    }
+)
+
+_PROJECT_MAINTAINER_PERMS = _PROJECT_RUNNER_PERMS | frozenset(
+    {
+        PermissionCode.CASE_REVIEW.value,
+        PermissionCode.CASE_FREEZE.value,
+        PermissionCode.CASE_ROLLBACK.value,
+        PermissionCode.PROMPT_ROLLBACK.value,
+        PermissionCode.ENVIRONMENT_SECRET_READ.value,
+        PermissionCode.MODEL_SECRET_READ.value,
+        PermissionCode.CAPABILITY_WRITE.value,
+        PermissionCode.CALIBER_WRITE.value,
+        PermissionCode.MAINTENANCE_WRITE.value,
+        PermissionCode.ENV_MANAGE_SHARED.value,
+        PermissionCode.CASE_FLOW_PROMOTE_APPROVE.value,
+        PermissionCode.CASE_TIER_GOLDEN.value,
+    }
+)
+
+_PROJECT_OWNER_PERMS = _PROJECT_MAINTAINER_PERMS | frozenset(
+    {
+        PermissionCode.PROJECT_MANAGE.value,
+        PermissionCode.PROJECT_MEMBERS_MANAGE.value,
+        PermissionCode.PROJECT_TOKENS_MANAGE.value,
+        PermissionCode.ENV_MANAGE_SHARED.value,
+        PermissionCode.CASE_FLOW_PROMOTE_APPROVE.value,
+        PermissionCode.CASE_TIER_GOLDEN.value,
+    }
+)
+
+_PROJECT_ROLES: tuple[BuiltinRole, ...] = (
+    BuiltinRole(
+        code="PROJECT_OWNER",
+        name="项目负责人",
+        description="项目全部权限，含成员、令牌与项目配置管理",
+        data_scope="ALL",
+        is_system=True,
+        permissions=_PROJECT_OWNER_PERMS,
+        scope="PROJECT",
+    ),
+    BuiltinRole(
+        code="PROJECT_MAINTAINER",
+        name="项目维护者",
+        description="业务与环境管理、晋级审核与黄金用例维护",
+        data_scope="ALL",
+        is_system=True,
+        permissions=_PROJECT_MAINTAINER_PERMS,
+        scope="PROJECT",
+    ),
+    BuiltinRole(
+        code="PROJECT_RUNNER",
+        name="项目执行者",
+        description="用例/环境/任务/执行读写运行与晋级提交",
+        data_scope="ALL",
+        is_system=True,
+        permissions=_PROJECT_RUNNER_PERMS,
+        scope="PROJECT",
+    ),
+    BuiltinRole(
+        code="PROJECT_VIEWER",
+        name="项目观察者",
+        description="项目内全量只读",
+        data_scope="ALL",
+        is_system=True,
+        permissions=_PROJECT_READ_PERMS,
+        scope="PROJECT",
+    ),
+)
+
+_BUILTIN_ROLES = (*_BUILTIN_ROLES, *_PROJECT_ROLES)
+
 BUILTIN_ROLES: tuple[BuiltinRole, ...] = _BUILTIN_ROLES
 BUILTIN_ROLE_CODES: frozenset[str] = frozenset(r.code for r in BUILTIN_ROLES)
 SYSTEM_ADMIN_CODE = "SYSTEM_ADMIN"
+PROJECT_ROLE_CODES: frozenset[str] = frozenset(r.code for r in _PROJECT_ROLES)
+PROJECT_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    r.code: r.permissions for r in _PROJECT_ROLES
+}
 
 
 def role_default_permissions(code: str) -> frozenset[str]:

@@ -10,7 +10,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
-from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import (
@@ -69,6 +69,7 @@ router = APIRouter(
     prefix="/prompts",
     tags=["Prompt 资产"],
     dependencies=[
+        Depends(get_current_project),
         Depends(require_module_access("prompt:read", ("prompt:write", "prompt:rollback")))
     ],
 )

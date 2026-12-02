@@ -129,15 +129,20 @@ def _project(row: SysAuditLog) -> NotificationOut | None:
 
 
 async def list_notifications(
-    db: AsyncSession, limit: int = 5
+    db: AsyncSession, limit: int = 5, project_id: int | None = None
 ) -> list[NotificationOut]:
+    conditions = [
+        not_(SysAuditLog.action.like("auth.%")),
+        SysAuditLog.action.in_(sorted(_NOTIFICATION_ACTIONS)),
+    ]
+    if project_id is not None:
+        conditions.append(
+            (SysAuditLog.project_id.is_(None)) | (SysAuditLog.project_id == project_id)
+        )
     rows = (
         await db.execute(
             select(SysAuditLog)
-            .where(
-                not_(SysAuditLog.action.like("auth.%")),
-                SysAuditLog.action.in_(sorted(_NOTIFICATION_ACTIONS)),
-            )
+            .where(*conditions)
             .order_by(SysAuditLog.created_at.desc(), SysAuditLog.id.desc())
             .limit(max(limit * 6, 30))
         )

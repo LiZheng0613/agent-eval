@@ -7,10 +7,16 @@ from datetime import datetime
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, TimestampMixin, now
+from billing_qa.db.base import (
+    Base,
+    HybridProjectScopedMixin,
+    StrictProjectScopedMixin,
+    TimestampMixin,
+    now,
+)
 
 
-class CaseCandidate(Base, TimestampMixin):
+class CaseCandidate(Base, TimestampMixin, StrictProjectScopedMixin):
     """待转正的用例候选（生产日志 / 轨迹 / 手工）。"""
 
     __tablename__ = "case_candidate"
@@ -60,7 +66,7 @@ class GraderEval(Base):
     details: Mapped[dict | None] = mapped_column(JSON)
 
 
-class Caliber(Base, TimestampMixin):
+class Caliber(Base, TimestampMixin, HybridProjectScopedMixin):
     """业务口径字典：每次口径裁定沉淀一条，缺省以业务系统 UI 为准。"""
 
     __tablename__ = "caliber"

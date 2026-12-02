@@ -11,7 +11,7 @@ from billing_qa.db.migrations import BACKEND_ROOT, alembic_config
 def test_alembic_config_has_single_source() -> None:
     config = alembic_config()
     assert Path(config.get_main_option("script_location")) == BACKEND_ROOT / "migrations"
-    assert config.get_main_option("sqlalchemy.url") == settings.sync_database_url
+    assert config.get_main_option("sqlalchemy.url") == settings.sync_migration_database_url
 
 
 def test_init_db_uses_alembic_only() -> None:

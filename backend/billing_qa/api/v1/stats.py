@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_module_access
+from billing_qa.core.authz import get_current_project, require_module_access
 from billing_qa.core.config import settings
 from billing_qa.core.schedule_time import normalize_local
 from billing_qa.db.session import get_db
@@ -22,7 +22,7 @@ from billing_qa.schemas.ops import DatasetStatItem, FactStatItem, FactStatsOverv
 router = APIRouter(
     prefix="/stats",
     tags=["统计"],
-    dependencies=[Depends(require_module_access("stats:read", ("stats:read",)))],
+    dependencies=[Depends(get_current_project), Depends(require_module_access("stats:read", ("stats:read",)))],
 )
 
 

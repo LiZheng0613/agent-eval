@@ -7,10 +7,10 @@ from datetime import datetime
 from sqlalchemy import JSON, Boolean, DateTime, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, now
+from billing_qa.db.base import Base, StrictProjectScopedMixin, now
 
 
-class MaintenanceRun(Base):
+class MaintenanceRun(Base, StrictProjectScopedMixin):
     """一次数据清理/预览运行的审计记录。
 
     只记录运行元数据与统计，不保存被清理的数据本身。

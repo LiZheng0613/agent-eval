@@ -19,7 +19,7 @@ from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
 from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
-from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -106,6 +106,7 @@ router = APIRouter(
     prefix="/tasks",
     tags=["批量任务"],
     dependencies=[
+        Depends(get_current_project),
         Depends(
             require_module_access(
                 "task:read",

@@ -7,6 +7,7 @@ import BaseModal from './BaseModal.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
+import { useWorkspaceStore } from '../stores/workspace'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationItem } from '../types'
 
@@ -15,6 +16,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const breadcrumbStore = useBreadcrumbStore()
 const toast = useToastStore()
+const workspace = useWorkspaceStore()
 
 const notifyOpen = ref(false)
 const notifications = ref<NotificationItem[]>([])
@@ -105,6 +107,7 @@ interface NavItem {
   icon: string
   permission?: string
   anyPermissions?: string[]
+  adminOnly?: boolean
 }
 
 const navItems: NavItem[] = [
@@ -137,6 +140,13 @@ const navItems: NavItem[] = [
     permission: 'prompt:read',
   },
   {
+    name: 'project-settings',
+    label: '项目设置',
+    path: '/settings/project',
+    icon: 'M12 4v16m8-8H4',
+    permission: 'project:read',
+  },
+  {
     name: 'ops',
     label: '运营后台',
     path: '/ops',
@@ -153,22 +163,33 @@ const navItems: NavItem[] = [
   {
     name: 'access',
     label: '用户与权限',
-    path: '/access',
+    path: '/admin/users',
     icon: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
     anyPermissions: ['user:read', 'role:read', 'audit:read'],
+  },
+  {
+    name: 'admin-domains',
+    label: '业务域管理',
+    path: '/admin/domains',
+    icon: 'M3 12h18M12 3v18M5 5h14v14H5z',
+    adminOnly: true,
   },
 ]
 
 const visibleNavItems = computed(() =>
   navItems.filter((item) => {
-    if (item.anyPermissions && !auth.canAny(item.anyPermissions)) return false
-    if (item.permission && !auth.can(item.permission)) return false
+    if (item.adminOnly && !auth.isAdmin) return false
+    const has = (code: string) => auth.can(code) || workspace.can(code)
+    if (item.anyPermissions && !item.anyPermissions.some(has)) return false
+    if (item.permission && !has(item.permission)) return false
     return true
   }),
 )
 
-const canSettings = computed(() =>
-  auth.canAny(['environment:read', 'model:read', 'maintenance:read']),
+const canSettings = computed(
+  () =>
+    auth.canAny(['environment:read', 'model:read', 'maintenance:read']) ||
+    workspace.can('project:read'),
 )
 
 const roleLabel = computed(() => {
@@ -206,6 +227,22 @@ function logout(): void {
   void api.logout().catch(() => undefined)
   auth.logout()
   void router.push({ name: 'login' })
+}
+
+const DETAIL_PARENT_PATH: Record<string, string> = {
+  'task-detail': '/tasks',
+  'case-detail': '/cases',
+  'case-debug': '/cases',
+  trace: '/dashboard',
+}
+
+function switchProject(code: string): void {
+  const project = workspace.projects.find((item) => item.code === code)
+  if (!project || project.code === workspace.currentProject?.code) return
+  workspace.selectProjectByCode(code)
+  const parent = DETAIL_PARENT_PATH[String(route.name ?? '')]
+  const suffix = parent ?? (route.path.replace(/^\/p\/[^/]+/, '') || '/dashboard')
+  window.location.assign(`/p/${code}${suffix}`)
 }
 </script>
 
@@ -404,6 +441,38 @@ function logout(): void {
           class="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 bg-canvas/85 px-6 backdrop-blur max-md:px-4"
         >
           <div class="flex min-w-0 items-center gap-2 text-[11px] text-slate-600">
+            <select
+              v-if="workspace.projects.length > 0"
+              class="h-8 max-w-[260px] rounded-lg border border-line bg-white px-2 text-[12px] font-medium text-ink shadow-sm"
+              :value="workspace.currentProject?.code ?? ''"
+              title="切换项目"
+              @change="switchProject(($event.target as HTMLSelectElement).value)"
+            >
+              <optgroup
+                v-for="group in workspace.domains"
+                :key="group.domain.id"
+                :label="group.domain.name"
+              >
+                <option
+                  v-for="project in group.projects"
+                  :key="project.id"
+                  :value="project.code"
+                >
+                  {{ project.name }} · {{ project.stage }}
+                </option>
+              </optgroup>
+            </select>
+            <span
+              v-if="workspace.currentProject"
+              class="rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+              :class="
+                workspace.currentProject.stage === 'QA'
+                  ? 'border-violet-200 bg-violet-50 text-violet-700'
+                  : 'border-sky-200 bg-sky-50 text-sky-700'
+              "
+            >
+              {{ workspace.currentProject.stage }}
+            </span>
             <RouterLink
               to="/"
               class="hidden shrink-0 transition hover:text-ink sm:inline"

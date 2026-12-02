@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.serializers import model_to_out
-from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
 from billing_qa.core.exceptions import (
@@ -46,6 +46,7 @@ router = APIRouter(
     prefix="/models",
     tags=["模型注册"],
     dependencies=[
+        Depends(get_current_project),
         Depends(
             require_module_access(
                 "model:read",

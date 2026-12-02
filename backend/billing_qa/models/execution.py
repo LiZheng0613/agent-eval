@@ -17,10 +17,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from billing_qa.db.base import Base, now
+from billing_qa.db.base import Base, StrictProjectScopedMixin, now
 
 
-class ExecutionRecord(Base):
+class ExecutionRecord(Base, StrictProjectScopedMixin):
     """单条用例的一次执行（绑定执行时的 case_version 快照）。"""
 
     __tablename__ = "execution_record"
@@ -113,7 +113,7 @@ class ExecutionRecord(Base):
     )
 
 
-class TurnTrace(Base):
+class TurnTrace(Base, StrictProjectScopedMixin):
     """轮次级全链路轨迹（输入/白盒/回复/校验）。"""
 
     __tablename__ = "turn_trace"
@@ -164,7 +164,7 @@ class TurnTrace(Base):
     execution: Mapped[ExecutionRecord] = relationship(back_populates="turns")
 
 
-class JudgeResult(Base):
+class JudgeResult(Base, StrictProjectScopedMixin):
     """单裁判评分明细（支持多裁判交叉裁决）。"""
 
     __tablename__ = "judge_result"

@@ -24,7 +24,7 @@ from billing_qa.core.config import settings
 from billing_qa.core.logging import get_logger
 from billing_qa.db.migrations import upgrade_schema
 from billing_qa.db.seed import seed_builtin_prompts
-from billing_qa.db.session import SessionLocal, engine
+from billing_qa.db.session import SessionLocal, engine, open_bypass_session
 from billing_qa.services.auth.seed import sync_auth_seed
 
 logger = get_logger(__name__)
@@ -32,7 +32,7 @@ logger = get_logger(__name__)
 
 def ensure_database() -> None:
     """连接维护库，创建目标数据库（若不存在）。"""
-    target = make_url(settings.sync_database_url)
+    target = make_url(settings.sync_migration_database_url)
     target_db = target.database or settings.postgres_db
     maintenance = target.set(
         drivername="postgresql", database=settings.postgres_maintenance_db
@@ -74,10 +74,77 @@ async def upgrade_database() -> None:
     logger.info("数据表已就绪，共 %d 张", len(Base.metadata.tables))
 
 
+def ensure_app_role() -> None:
+    """幂等创建低权限运行账号并授予 DML 权限（老数据卷同样生效）。"""
+    app_user = settings.db_app_user.strip()
+    app_password = settings.db_app_password
+    if not app_user or not app_password:
+        logger.info("未配置 DB_APP_USER/DB_APP_PASSWORD，跳过运行时低权限账号初始化")
+        return
+
+    target = make_url(settings.sync_migration_database_url)
+    migration_user = target.username or ""
+    if app_user == migration_user:
+        logger.info("DB_APP_USER 与迁移账号相同，跳过双角色初始化")
+        return
+
+    db_name = target.database or settings.postgres_db
+    conn_str = target.set(drivername="postgresql").render_as_string(hide_password=False)
+    with psycopg.connect(conn_str, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (app_user,))
+        exists = cur.fetchone() is not None
+        if exists:
+            cur.execute(
+                sql.SQL(
+                    "ALTER ROLE {} WITH LOGIN PASSWORD {} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
+                ).format(sql.Identifier(app_user), sql.Literal(app_password))
+            )
+        else:
+            cur.execute(
+                sql.SQL(
+                    "CREATE ROLE {} LOGIN PASSWORD {} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
+                ).format(sql.Identifier(app_user), sql.Literal(app_password))
+            )
+        cur.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(db_name), sql.Identifier(app_user)
+            )
+        )
+        cur.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(app_user))
+        )
+        cur.execute(
+            sql.SQL(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}"
+            ).format(sql.Identifier(app_user))
+        )
+        cur.execute(
+            sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}").format(
+                sql.Identifier(app_user)
+            )
+        )
+        cur.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {}"
+            ).format(sql.Identifier(app_user))
+        )
+        cur.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+                "GRANT USAGE, SELECT ON SEQUENCES TO {}"
+            ).format(sql.Identifier(app_user))
+        )
+    logger.info("运行时低权限账号已就绪: %s", app_user)
+
+
 async def init_database(with_demo: bool = False, reset: bool = False) -> None:
     ensure_database()
     await upgrade_database()
-    async with SessionLocal() as db:
+    await asyncio.to_thread(ensure_app_role)
+    async with open_bypass_session() as db:
         created = await seed_builtin_prompts(db)
         if created:
             logger.info("已写入内置 Prompt 模板: %s", ", ".join(created))
@@ -85,11 +152,32 @@ async def init_database(with_demo: bool = False, reset: bool = False) -> None:
             logger.info("内置 Prompt 模板已存在，跳过")
         await sync_auth_seed(db)
         logger.info("权限目录、内置角色与引导管理员已同步")
-        if with_demo:
-            from billing_qa.db.seed_demo import seed_demo_data
+        from billing_qa.db.seed import seed_workspaces
 
-            await seed_demo_data(db, reset=reset)
-            logger.info("演示数据已就绪%s", "（已先清空全部用例）" if reset else "")
+        await seed_workspaces(db)
+        logger.info("默认业务域、项目与项目成员已同步")
+
+    if with_demo:
+        from sqlalchemy import select
+
+        from billing_qa.db.seed_demo import seed_demo_data
+        from billing_qa.models.workspace import Project
+
+        async with open_bypass_session() as db:
+            dev_project_id = await db.scalar(
+                select(Project.id).where(Project.code == "ask-bill-dev")
+            )
+        if dev_project_id is None:
+            raise RuntimeError("演示数据初始化失败：默认项目 ask-bill-dev 不存在")
+        from billing_qa.core.context import project_context
+
+        with project_context(dev_project_id, "DEV", bypass_rls=True):
+            async with SessionLocal() as db:
+                # 演示数据：L2 资产保持公共池；L3 严格对象按 seed_mode 回填项目。
+                db.info["hybrid_scoped"] = False
+                db.info["seed_mode"] = True
+                await seed_demo_data(db, reset=reset)
+        logger.info("演示数据已就绪%s", "（已先清空全部用例）" if reset else "")
 
 
 async def _main() -> None:

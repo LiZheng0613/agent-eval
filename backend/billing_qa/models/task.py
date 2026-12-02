@@ -19,12 +19,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, TimestampMixin
+from billing_qa.db.base import Base, StrictProjectScopedMixin, TimestampMixin
 
 PLAN_SCHEDULE_TYPES = {"SCHEDULED", "DAILY", "WEEKLY"}
 
 
-class BatchTask(Base, TimestampMixin):
+class BatchTask(Base, TimestampMixin, StrictProjectScopedMixin):
     """一次批量回归任务。"""
 
     __tablename__ = "batch_task"

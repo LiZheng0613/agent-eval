@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_permission
+from billing_qa.core.authz import get_current_project, require_permission
 from billing_qa.core.security import get_current_operator
 from billing_qa.db.session import get_db
 from billing_qa.models.maintenance import MaintenanceRun
@@ -16,7 +16,7 @@ from billing_qa.schemas.maintenance import CleanupRunRequest
 from billing_qa.services.maintenance.cleanup import CleanupService
 from billing_qa.services.maintenance.retention import RetentionPolicy
 
-router = APIRouter(prefix="/maintenance", tags=["数据治理"])
+router = APIRouter(prefix="/maintenance", tags=["数据治理"], dependencies=[Depends(get_current_project)])
 
 
 def _policy() -> RetentionPolicy:

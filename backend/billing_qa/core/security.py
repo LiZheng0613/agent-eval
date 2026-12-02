@@ -7,15 +7,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import bcrypt
 import jwt
 from fastapi import Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +25,8 @@ from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
 from billing_qa.core.permissions import ALL_PERMISSION_CODES, SYSTEM_ADMIN_CODE
-from billing_qa.db.session import get_db
+from billing_qa.db.base import now as db_now
+from billing_qa.db.session import SessionLocal, get_db
 from billing_qa.models.enums import UserStatus
 from billing_qa.models.user import (
     SysPermission,
@@ -32,8 +35,14 @@ from billing_qa.models.user import (
     sys_role_permission,
     sys_user_role,
 )
+from billing_qa.models.workspace import SysApiToken
 
 _bearer = HTTPBearer(auto_error=False)
+PAT_PREFIX = "bqb_pat_"
+
+
+def hash_api_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def hash_password(password: str) -> str:
@@ -211,6 +220,68 @@ _EXPORT_TICKET_PATH_RE = re.compile(
 )
 
 
+async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
+    token_hash = hash_api_token(raw_token)
+    row = (
+        await db.execute(select(SysApiToken).where(SysApiToken.token_hash == token_hash))
+    ).scalar_one_or_none()
+    if row is None or row.revoked_at is not None:
+        raise _unauthorized("无效或已吊销的项目令牌")
+    if row.expires_at is not None and row.expires_at <= db_now():
+        raise _unauthorized("项目令牌已过期")
+    user = await db.get(SysUser, row.user_id)
+    if user is None or user.status != UserStatus.ACTIVE.value:
+        raise _unauthorized("令牌所属账号不可用")
+    roles, permissions = await load_user_auth(db, user.id)
+    async with SessionLocal() as audit_db:
+        await audit_db.execute(
+            update(SysApiToken)
+            .where(SysApiToken.id == row.id)
+            .values(last_used_at=db_now())
+        )
+        await audit_db.commit()
+    scopes = frozenset(str(s) for s in (row.scopes or ()))
+    return CurrentUser(
+        id=user.id,
+        username=user.username,
+        display_name=user.display_name,
+        roles=roles,
+        permissions=permissions,
+        is_admin=SYSTEM_ADMIN_CODE in roles,
+        project_id=row.project_id,
+        token_scopes=scopes,
+        is_pat=True,
+    )
+
+
+async def _bind_request_project(
+    request: Request, user: CurrentUser, db: AsyncSession
+) -> CurrentUser:
+    from billing_qa.core.project_scope import resolve_project_for_user
+
+    project_id_header = request.headers.get("X-Project-Id")
+    project_code_header = request.headers.get("X-Project-Code")
+    if not (
+        project_id_header
+        or project_code_header
+        or user.is_pat
+        or settings.default_project_code
+    ):
+        return user
+    resolution = await resolve_project_for_user(
+        db,
+        user,
+        project_id_header=project_id_header,
+        project_code_header=project_code_header,
+    )
+    return replace(
+        user,
+        project_id=resolution.project.id,
+        project_stage=resolution.project.stage,
+        permissions=resolution.permissions,
+    )
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -218,11 +289,16 @@ async def get_current_user(
     db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
     if credentials is not None and credentials.credentials:
-        payload = decode_access_token(credentials.credentials)
+        raw = credentials.credentials
+        if raw.startswith(PAT_PREFIX):
+            return await _bind_request_project(request, await _load_pat_user(db, raw), db)
+        payload = decode_access_token(raw)
         # 下载票据仅允许作为 GET 导出接口的 query ticket，严禁当作普通 Bearer 令牌使用
         if payload.get("scope") == DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("下载凭证不能作为普通访问令牌使用")
-        return await resolve_token_user(payload, db=db)
+        return await _bind_request_project(
+            request, await resolve_token_user(payload, db=db), db
+        )
 
     if ticket:
         # 浏览器原生下载无法设置 Authorization 头：仅允许 GET 访问白名单导出接口。
@@ -231,7 +307,11 @@ async def get_current_user(
         payload = decode_access_token(ticket)
         if payload.get("scope") != DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("无效的下载凭证")
-        return await resolve_token_user(payload, db=db, allow_download_scope=True)
+        return await _bind_request_project(
+            request,
+            await resolve_token_user(payload, db=db, allow_download_scope=True),
+            db,
+        )
 
     raise _unauthorized("未登录或缺少访问令牌")
 

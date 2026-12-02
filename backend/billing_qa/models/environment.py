@@ -15,13 +15,14 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from billing_qa.db.base import Base, TimestampMixin
+from billing_qa.db.base import Base, StrictProjectScopedMixin, TimestampMixin
 
 
-class Environment(Base, TimestampMixin):
+class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
     """被测问账系统环境实例。"""
 
     __tablename__ = "environment"
@@ -57,6 +58,21 @@ class Environment(Base, TimestampMixin):
     timeout_seconds: Mapped[float] = mapped_column(Float, default=60.0, comment="接口超时")
     verify_ssl: Mapped[bool] = mapped_column(Boolean, default=True, comment="校验 TLS")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, comment="是否启用")
+    # ---- 开发环境防膨胀（Phase 1）----
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="SHARED",
+        server_default="SHARED",
+        comment="SHARED / PERSONAL",
+    )
+    owner_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sys_user.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    is_archived: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     last_health_status: Mapped[str | None] = mapped_column(String(16), comment="最近探活状态")
     last_health_latency_ms: Mapped[float | None] = mapped_column(Float, comment="最近探活耗时")
     last_health_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近探活时间")
@@ -70,7 +86,7 @@ class Environment(Base, TimestampMixin):
     )
 
 
-class EnvironmentVariable(Base, TimestampMixin):
+class EnvironmentVariable(Base, TimestampMixin, StrictProjectScopedMixin):
     """环境级全局变量池（敏感值加密存储）。"""
 
     __tablename__ = "environment_variable"

@@ -91,6 +91,8 @@ function switchTab(tab: TabKey): void {
 // ------------------------------------------------------------------ 环境
 const environments = ref<Environment[]>([])
 const envLoading = ref(false)
+const envVisibility = ref<'ALL' | 'SHARED' | 'PERSONAL'>('ALL')
+const includeArchived = ref(false)
 const envSaving = ref(false)
 const envCreating = ref(false)
 const envModalOpen = ref(false)
@@ -243,7 +245,11 @@ async function loadEnvironments(): Promise<boolean> {
   if (!auth.can('environment:read')) return true
   envLoading.value = true
   try {
-    const page = await api.environments.list({ page_size: 200 })
+    const page = await api.environments.list({
+      page_size: 200,
+      visibility: envVisibility.value,
+      include_archived: includeArchived.value,
+    })
     environments.value = page.items
     return true
   } catch (exc) {
@@ -1229,6 +1235,24 @@ onMounted(() => {
 
     <!-- ---------------------------------------------------------- 环境 -->
     <section v-if="activeTab === 'environments'" class="card overflow-hidden">
+      <div class="flex flex-wrap items-center gap-3 border-b border-line-soft px-4 py-3 text-[12px] text-slate-600">
+        <label class="flex items-center gap-2">
+          环境范围
+          <select
+            v-model="envVisibility"
+            class="input h-8 py-1"
+            @change="loadEnvironments"
+          >
+            <option value="ALL">全部</option>
+            <option value="SHARED">团队共享</option>
+            <option value="PERSONAL">我的环境</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-2">
+          <input v-model="includeArchived" type="checkbox" @change="loadEnvironments" />
+          显示已归档
+        </label>
+      </div>
       <div class="overflow-x-auto">
         <table class="table-shell">
           <thead>
@@ -1249,6 +1273,27 @@ onMounted(() => {
                 <p class="mt-0.5 font-mono text-[11px] text-indigo-600">{{ item.code }}</p>
                 <p class="mt-0.5 truncate text-[11px] text-slate-500" :title="item.description ?? ''">
                   {{ item.description || '—' }}
+                </p>
+                <p class="mt-1 flex flex-wrap items-center gap-1">
+                  <span
+                    class="rounded-full border px-1.5 py-0.5 text-[10px]"
+                    :class="
+                      item.visibility === 'PERSONAL'
+                        ? 'border-sky-100 bg-sky-50 text-sky-700'
+                        : 'border-emerald-100 bg-emerald-50 text-emerald-700'
+                    "
+                  >
+                    {{ item.visibility === 'PERSONAL' ? '个人调测' : '团队共享' }}
+                  </span>
+                  <span
+                    v-if="item.is_archived"
+                    class="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500"
+                  >
+                    已归档
+                  </span>
+                  <span v-if="item.last_used_at" class="text-[10px] text-slate-400">
+                    最近使用 {{ new Date(item.last_used_at).toLocaleString('zh-CN') }}
+                  </span>
                 </p>
               </td>
               <td class="td max-w-[260px] text-[11px] text-slate-600">

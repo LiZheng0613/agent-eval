@@ -7,10 +7,10 @@ from datetime import datetime
 from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, now
+from billing_qa.db.base import Base, StrictProjectScopedMixin, now
 
 
-class GoldQuery(Base):
+class GoldQuery(Base, StrictProjectScopedMixin):
     """一次取证执行的结果快照，`rows` 即用例事实的轻量快照。"""
 
     __tablename__ = "gold_query"
@@ -42,7 +42,7 @@ class GoldQuery(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
-class FactResult(Base):
+class FactResult(Base, StrictProjectScopedMixin):
     """单条事实的判分结果，支撑事实级统计与判分器自检。"""
 
     __tablename__ = "fact_result"

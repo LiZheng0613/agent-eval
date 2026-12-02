@@ -13,8 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from billing_qa.api.v1.serializers import env_to_out, env_variable_to_out
-from billing_qa.core.authz import require_module_access, require_permission
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
+from billing_qa.core.context import CurrentUser, current_project_stage_var
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
 from billing_qa.core.exceptions import (
     ConflictError,
@@ -67,6 +67,7 @@ router = APIRouter(
     prefix="/environments",
     tags=["环境配置"],
     dependencies=[
+        Depends(get_current_project),
         Depends(
             require_module_access(
                 "environment:read",
@@ -158,6 +159,8 @@ def _encode_mtls(config: MtlsAuthIn | None, existing: dict | None) -> dict | Non
 async def list_environments(
     keyword: str | None = None,
     is_active: bool | None = None,
+    visibility: str | None = Query(default=None, pattern="^(ALL|SHARED|PERSONAL)$"),
+    include_archived: bool = False,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -169,6 +172,21 @@ async def list_environments(
         conditions.append(keyword_filter)
     if is_active is not None:
         conditions.append(Environment.is_active.is_(is_active))
+    if not include_archived:
+        conditions.append(Environment.is_archived.is_(False))
+    if visibility == "SHARED":
+        conditions.append(Environment.visibility == "SHARED")
+    elif visibility == "PERSONAL":
+        conditions.append(Environment.visibility == "PERSONAL")
+        if not user.is_admin:
+            conditions.append(Environment.owner_user_id == user.id)
+    elif not user.is_admin:
+        # DEV 默认只看「我的个人环境 + 团队共享」
+        conditions.append(
+            (Environment.visibility == "SHARED")
+            | (Environment.owner_user_id == user.id)
+            | (Environment.owner_user_id.is_(None))
+        )
     total = (
         await db.execute(select(func.count()).select_from(Environment).where(*conditions))
     ).scalar_one()
@@ -207,10 +225,20 @@ async def create_environment(
     ).scalar_one_or_none()
     if exists:
         raise ConflictError(f"环境编码 {payload.code} 已存在")
-    data = payload.model_dump(exclude={"variables", "basic_auth", "mtls"})
+    data = payload.model_dump(exclude={"variables", "basic_auth", "mtls", "visibility"})
     data["pre_hook"] = payload.pre_hook.model_dump() if payload.pre_hook else None
     data["basic_auth"] = _encode_basic_auth(payload.basic_auth, None)
     data["mtls"] = _encode_mtls(payload.mtls, None)
+    stage = current_project_stage_var.get()
+    visibility = payload.visibility or ("PERSONAL" if stage == "DEV" else "SHARED")
+    if (
+        stage == "QA"
+        and visibility == "SHARED"
+        and "env:manage_shared" not in user.permissions
+    ):
+        raise ForbiddenError("QA 共享环境仅允许项目维护者及以上创建")
+    data["visibility"] = visibility
+    data["owner_user_id"] = user.id if visibility == "PERSONAL" else None
     env = Environment(**data)
     for item in payload.variables:
         env.variables.append(
@@ -735,3 +763,40 @@ async def debug_chat(
         request_preview=request_preview,
         response=dict(result.response_payload or {}) if result is not None else {},
     )
+
+@router.post(
+    "/{env_id}/archive",
+    response_model=EnvironmentOut,
+    summary="归档环境",
+    dependencies=[Depends(require_permission("environment:write"))],
+)
+async def archive_environment(
+    env_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> EnvironmentOut:
+    env = await _get_env(db, env_id)
+    if env.visibility == "PERSONAL" and not user.is_admin and env.owner_user_id != user.id:
+        raise ForbiddenError("只能归档本人创建的个人环境")
+    env.is_archived = True
+    await db.commit()
+    return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))
+
+
+@router.post(
+    "/{env_id}/unarchive",
+    response_model=EnvironmentOut,
+    summary="取消归档环境",
+    dependencies=[Depends(require_permission("environment:write"))],
+)
+async def unarchive_environment(
+    env_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> EnvironmentOut:
+    env = await _get_env(db, env_id)
+    if env.visibility == "PERSONAL" and not user.is_admin and env.owner_user_id != user.id:
+        raise ForbiddenError("只能恢复本人创建的个人环境")
+    env.is_archived = False
+    await db.commit()
+    return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))

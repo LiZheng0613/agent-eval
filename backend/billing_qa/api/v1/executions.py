@@ -16,7 +16,7 @@ from billing_qa.api.v1.serializers import (
     build_execution_detail,
     execution_to_item,
 )
-from billing_qa.core.authz import require_any, require_module_access
+from billing_qa.core.authz import get_current_project, require_any, require_module_access
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import NotFoundError
 from billing_qa.core.permissions import PermissionCode
@@ -52,6 +52,7 @@ router = APIRouter(
     prefix="/executions",
     tags=["执行追踪"],
     dependencies=[
+        Depends(get_current_project),
         Depends(
             require_module_access(
                 "execution:read",

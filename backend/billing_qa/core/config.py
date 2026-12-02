@@ -91,6 +91,15 @@ class Settings(BaseSettings):
     postgres_pool_size: int = 20
     postgres_pool_recycle: int = 1800
     database_url: str | None = None
+    # 迁移专用连接（billingqa_migrator / postgres）；为空时回退 DATABASE_URL。
+    migration_database_url: str = ""
+    # 运行时低权限业务账号（NOSUPERUSER NOBYPASSRLS），由 db-init 幂等创建并授权。
+    db_app_user: str = "billingqa_app"
+    db_app_password: str = ""
+    # 启动期强制校验运行时账号不得为 superuser / BYPASSRLS。
+    enforce_rls_runtime_check: bool = True
+    # 仅本地开发/测试允许无 X-Project-Id 的回退项目（生产必须为空）。
+    default_project_code: str = ""
 
     # ---------- Redis ----------
     redis_url: str = "redis://127.0.0.1:6379/1"
@@ -153,6 +162,8 @@ class Settings(BaseSettings):
     mcp_path: str = "/mcp"
     # 可选静态鉴权令牌（非空时 /mcp 强制校验 Authorization: Bearer <token>）
     mcp_auth_token: str = ""
+    # 本地开发兼容：允许无 PAT 的受控内网调用（生产必须 false）
+    mcp_allow_dev_bypass: bool = False
     # 内部调用 /api/v1 的账号；留空回退 admin_username（严禁日志打印密码）
     mcp_username: str = ""
     mcp_password: str = ""
@@ -212,6 +223,13 @@ class Settings(BaseSettings):
             f"postgresql+psycopg://{user}:{password}@{self.postgres_host}:{self.postgres_port}"
             f"/{self.postgres_db}"
         )
+
+    @property
+    def sync_migration_database_url(self) -> str:
+        """迁移专用同步 URL：优先 MIGRATION_DATABASE_URL，未配置回退运行时 URL。"""
+        if self.migration_database_url.strip():
+            return _with_driver(self.migration_database_url.strip(), "psycopg")
+        return self.sync_database_url
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

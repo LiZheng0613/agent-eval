@@ -13,11 +13,20 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from billing_qa.api.v1.router import api_router
 from billing_qa.core.config import settings
+from billing_qa.core.context import (
+    current_permissions_var,
+    current_project_id_var,
+    current_project_stage_var,
+    current_project_var,
+    project_context,
+    rls_bypass_var,
+)
 from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import AppError
 from billing_qa.core.logging import get_logger, setup_logging
-from billing_qa.db.session import SessionLocal, dispose_engine
+from billing_qa.db.rls import verify_rls_runtime_role
+from billing_qa.db.session import SessionLocal, dispose_engine, engine
 from billing_qa.mcp import mcp_lifespan, mount_mcp
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.engine.scheduler import scheduler
@@ -30,20 +39,32 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("%s 启动中 (env=%s)", settings.app_name, settings.app_env)
+    # 生产防呆硬拦截：任何“无项目上下文回退 / MCP 无 PAT 放行”的开关都必须为空。
+    if settings.is_production:
+        if settings.default_project_code.strip():
+            raise RuntimeError(
+                "生产环境禁止配置 DEFAULT_PROJECT_CODE：会导致缺 Header 请求回退到默认项目"
+            )
+        if settings.mcp_allow_dev_bypass:
+            raise RuntimeError(
+                "生产环境禁止开启 MCP_ALLOW_DEV_BYPASS：MCP 必须使用项目级 PAT"
+            )
     try:
+        await verify_rls_runtime_role(engine)
         await control_store.connect()
         await event_bus.start()
         try:
             # 恢复扫描：先恢复持久化的单用例重试队列，再处理普通中断任务
-            await scheduler.resume_case_retries(reset_running=True)
-            recovered = await scheduler.recover_interrupted_tasks()
-            if recovered:
-                logger.warning(
-                    "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
-                    recovered,
-                )
-            # 兜底：进程被强杀时可能留下「任务已结束、执行仍 RUNNING」的孤儿记录
-            await scheduler.close_orphaned_executions()
+            with project_context(None, None, True):
+                await scheduler.resume_case_retries(reset_running=True)
+                recovered = await scheduler.recover_interrupted_tasks()
+                if recovered:
+                    logger.warning(
+                        "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
+                        recovered,
+                    )
+                # 兜底：进程被强杀时可能留下「任务已结束、执行仍 RUNNING」的孤儿记录
+                await scheduler.close_orphaned_executions()
         except Exception:
             # 启动恢复失败不能阻塞服务启动：后台轮询会继续接管中断任务。
             logger.exception("启动恢复扫描失败，服务继续启动；后台轮询稍后重试")
@@ -88,6 +109,26 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def tenant_context_middleware(request: Request, call_next):
+    """每个 HTTP 请求独立租户上下文，响应后严格复位，防止连接复用串项目。"""
+    tokens = (
+        current_project_id_var.set(None),
+        current_project_stage_var.set(None),
+        current_project_var.set(None),
+        current_permissions_var.set(None),
+        rls_bypass_var.set(False),
+    )
+    try:
+        return await call_next(request)
+    finally:
+        rls_bypass_var.reset(tokens[4])
+        current_permissions_var.reset(tokens[3])
+        current_project_var.reset(tokens[2])
+        current_project_stage_var.reset(tokens[1])
+        current_project_id_var.reset(tokens[0])
 
 
 @app.exception_handler(AppError)

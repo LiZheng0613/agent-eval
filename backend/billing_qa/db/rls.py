@@ -1,0 +1,127 @@
+"""PostgreSQL 行级安全（RLS）迁移工具与运行时权限守卫。"""
+
+from __future__ import annotations
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from billing_qa.core.config import settings
+from billing_qa.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+STRICT_POLICY = "p_tenant_isolation"
+HYBRID_SELECT_POLICY = "p_hybrid_select"
+HYBRID_WRITE_POLICY = "p_hybrid_write"
+
+
+def _is_postgresql(op) -> bool:
+    return op.get_bind().dialect.name == "postgresql"
+
+
+def enable_strict_rls(op, table_name: str) -> None:
+    """L3 强隔离表：ENABLE + FORCE，读写都必须匹配当前项目。"""
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {STRICT_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {STRICT_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            """
+        )
+    )
+
+
+def enable_hybrid_rls(op, table_name: str) -> None:
+    """L2 混合共享表：可读公共行，写仅允许当前项目（公共行需 bypass）。"""
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {HYBRID_SELECT_POLICY} ON {table_name}"))
+    op.execute(text(f"DROP POLICY IF EXISTS {HYBRID_WRITE_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {HYBRID_SELECT_POLICY} ON {table_name}
+            FOR SELECT
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR project_id IS NULL
+                OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            """
+        )
+    )
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {HYBRID_WRITE_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            """
+        )
+    )
+
+
+def disable_rls(op, table_name: str) -> None:
+    """可逆关闭 RLS（downgrade 用）。"""
+    if not _is_postgresql(op):
+        return
+    for policy in (STRICT_POLICY, HYBRID_SELECT_POLICY, HYBRID_WRITE_POLICY):
+        op.execute(text(f"DROP POLICY IF EXISTS {policy} ON {table_name}"))
+    op.execute(text(f"ALTER TABLE {table_name} DISABLE ROW LEVEL SECURITY"))
+
+
+async def verify_rls_runtime_role(engine: AsyncEngine) -> None:
+    """启动期校验：运行时账号不得为 SUPERUSER 或 BYPASSRLS。
+
+    生产环境强制开启；开发环境由 ``ENFORCE_RLS_RUNTIME_CHECK`` 控制。
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    if not (settings.enforce_rls_runtime_check or settings.is_production):
+        return
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT current_user, rolsuper, rolbypassrls "
+                    "FROM pg_roles WHERE rolname = current_user"
+                )
+            )
+        ).first()
+        await conn.rollback()
+    if row is None:
+        raise RuntimeError("无法识别当前 PostgreSQL 运行时账号，拒绝启动")
+    user, is_super, bypass_rls = row
+    if is_super or bypass_rls:
+        logger.error(
+            "RLS 运行时守卫失败：current_user=%s rolsuper=%s rolbypassrls=%s",
+            user,
+            is_super,
+            bypass_rls,
+        )
+        raise RuntimeError(
+            f"运行时数据库账号 {user!r} 具备 SUPERUSER/BYPASSRLS 权限，"
+            "会绕过行级安全，拒绝启动。请改用低权限业务账号。"
+        )

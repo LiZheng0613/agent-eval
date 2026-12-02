@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy.orm import noload
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import current_project_id_var
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
@@ -113,7 +114,9 @@ async def _publish_execution_event(
             timestamp=datetime.now(),
             **fields,
         ).model_dump(mode="json", exclude_none=True)
-        await event_bus.publish_execution(execution_id, payload)
+        await event_bus.publish_execution(
+            execution_id, payload, project_id=current_project_id_var.get()
+        )
     except Exception:
         logger.debug("执行事件推送失败 execution=%s", execution_id, exc_info=True)
 

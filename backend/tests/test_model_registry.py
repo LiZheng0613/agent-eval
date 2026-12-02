@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from billing_qa.api.v1.models import _ensure_single_active
 from billing_qa.api.v1.prompts import _build_sandbox_variables, _pick_model
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
-from billing_qa.db.session import SessionLocal
+from billing_qa.db.session import open_bypass_session as SessionLocal
 from billing_qa.models.enums import ModelRole
 from billing_qa.models.model_config import ModelConfig
 from billing_qa.schemas.prompt import SandboxRequest

@@ -16,7 +16,7 @@ from billing_qa.api.v1.cases import (
     _validate_references,
     _validate_strategy,
 )
-from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.search import keyword_condition
@@ -41,6 +41,7 @@ router = APIRouter(
     prefix="/candidates",
     tags=["用例候选池"],
     dependencies=[
+        Depends(get_current_project),
         Depends(require_module_access("candidate:read", ("candidate:triage", "candidate:promote")))
     ],
 )

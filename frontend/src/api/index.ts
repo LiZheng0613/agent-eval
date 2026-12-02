@@ -202,7 +202,14 @@ export const api = {
 
   // ---------------------------------------------------------------- 环境
   environments: {
-    list: (query?: { keyword?: string; is_active?: boolean; page?: number; page_size?: number }) =>
+    list: (query?: {
+      keyword?: string
+      is_active?: boolean
+      visibility?: 'ALL' | 'SHARED' | 'PERSONAL'
+      include_archived?: boolean
+      page?: number
+      page_size?: number
+    }) =>
       http.get<Page<Environment>>('/environments', query),
     get: (id: number) => http.get<Environment>(`/environments/${id}`),
     create: (payload: EnvironmentPayload) => http.post<Environment>('/environments', payload),
@@ -688,4 +695,32 @@ export const api = {
 export type {
   JudgeStrategy,
   TemplateStrategy,
+}
+
+// ------------------------------------------------------------------ 工作空间
+export const workspaceApi = {
+  my: () => http.get<import('../types').WorkspaceTree>('/workspaces/my'),
+  createDomain: (payload: {
+    code: string
+    name: string
+    description?: string
+    provision_default_projects?: boolean
+  }) => http.post('/workspaces/domains', payload),
+  listProjects: () => http.get<import('../types').WorkspaceProject[]>('/workspaces/projects'),
+  updateProject: (projectId: number, payload: Record<string, unknown>) =>
+    http.patch(`/workspaces/projects/${projectId}`, payload),
+  members: (projectId: number) =>
+    http.get<import('../types').ProjectMemberItem[]>(`/workspaces/projects/${projectId}/members`),
+  addMember: (projectId: number, payload: { user_id: number; role_code: string }) =>
+    http.post(`/workspaces/projects/${projectId}/members`, payload),
+  updateMember: (projectId: number, memberId: number, roleCode: string) =>
+    http.patch(`/workspaces/projects/${projectId}/members/${memberId}`, { role_code: roleCode }),
+  removeMember: (projectId: number, memberId: number) =>
+    http.delete(`/workspaces/projects/${projectId}/members/${memberId}`),
+  tokens: (projectId: number) =>
+    http.get<import('../types').ProjectTokenItem[]>(`/workspaces/projects/${projectId}/tokens`),
+  createToken: (projectId: number, payload: { name: string; scopes?: string[] }) =>
+    http.post(`/workspaces/projects/${projectId}/tokens`, payload),
+  revokeToken: (projectId: number, tokenId: number) =>
+    http.delete(`/workspaces/projects/${projectId}/tokens/${tokenId}`),
 }

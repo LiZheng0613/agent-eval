@@ -12,8 +12,55 @@ import pytest
 # ScheduleDispatcher 时，后台 tick 与用例手工启动/恢复产生时序干扰。
 os.environ.setdefault("SCHEDULE_POLL_INTERVAL_SECONDS", "3600")
 os.environ.setdefault("SCHEDULE_DISPATCHER_ENABLED", "false")
+# 非 postgres_rls 的存量测试默认绑定到开发项目上下文（R2）。
+os.environ.setdefault("DEFAULT_PROJECT_CODE", "ask-bill-dev")
+# 测试内允许无 PAT 的 MCP 调用（生产默认关闭）。
+os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+_DEFAULT_PROJECT_ID: int | None = None
+
+
+def _resolve_default_project_id() -> int | None:
+    global _DEFAULT_PROJECT_ID
+    if _DEFAULT_PROJECT_ID is not None:
+        return _DEFAULT_PROJECT_ID
+    try:
+        import psycopg
+        from sqlalchemy.engine import make_url
+
+        from billing_qa.core.config import settings
+
+        url = make_url(settings.sync_database_url).set(drivername="postgresql")
+        with psycopg.connect(url.render_as_string(hide_password=False)) as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM project WHERE code = %s", (settings.default_project_code,))
+            row = cur.fetchone()
+            if row:
+                _DEFAULT_PROJECT_ID = int(row[0])
+    except Exception:
+        return None
+    return _DEFAULT_PROJECT_ID
+
+
+@pytest.fixture(autouse=True)
+def _bind_tenant_context(request):
+    """存量测试绑定默认项目；postgres_rls 用例必须无任何默认上下文。"""
+    from billing_qa.core.config import settings as app_settings
+    from billing_qa.db.session import set_test_default_project_id
+
+    if request.node.get_closest_marker("postgres_rls"):
+        previous_default = app_settings.default_project_code
+        app_settings.default_project_code = ""
+        set_test_default_project_id(None)
+        try:
+            yield
+        finally:
+            app_settings.default_project_code = previous_default
+            set_test_default_project_id(_resolve_default_project_id())
+        return
+    set_test_default_project_id(_resolve_default_project_id())
+    yield
 
 
 @pytest.fixture(autouse=True)

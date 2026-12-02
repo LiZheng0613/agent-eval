@@ -265,6 +265,7 @@ class TaskMetrics(BaseModel):
 class TaskProgressEvent(BaseModel):
     type: str = "progress"
     task_id: int
+    project_id: int | None = None
     status: str
     control_state: str
     progress: float
@@ -330,6 +331,7 @@ class ExecutionProgressEvent(BaseModel):
 
     type: str
     execution_id: int
+    project_id: int | None = None
     status: str
     phase: str | None = None
     turn_index: int | None = None

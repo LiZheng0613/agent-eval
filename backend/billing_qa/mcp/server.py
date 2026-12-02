@@ -29,8 +29,14 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from sqlalchemy import select
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import (
+    mcp_project_id_var,
+    mcp_scopes_var,
+    mcp_token_var,
+)
 from billing_qa.core.logging import get_logger
 from billing_qa.mcp.client import InternalBackendClient
 from billing_qa.mcp.prompts import register_prompts
@@ -108,22 +114,36 @@ def install_origin_guard(app: FastAPI) -> None:
                         },
                     )
             expected_token = (settings.mcp_auth_token or "").strip()
-            if not expected_token and settings.is_production:
-                logger.warning("生产环境未配置 MCP_AUTH_TOKEN，拒绝无鉴权 MCP 请求")
-                return JSONResponse(
-                    status_code=401,
-                    content={
-                        "code": "MCP_TOKEN_REQUIRED",
-                        "message": "生产环境访问 MCP 必须配置 MCP_AUTH_TOKEN",
-                    },
+            auth_header = (request.headers.get("authorization") or "").strip()
+            provided = (
+                auth_header[7:].strip()
+                if auth_header.lower().startswith("bearer ")
+                else ""
+            )
+            tokens = None
+            if provided.startswith("bqb_pat_"):
+                info = await _resolve_pat(provided)
+                if info is None:
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "code": "MCP_PAT_INVALID",
+                            "message": "项目令牌无效、已过期或已吊销",
+                        },
+                    )
+                _user_id, project_id, scopes = info
+                tokens = (
+                    mcp_token_var.set(provided),
+                    mcp_project_id_var.set(project_id),
+                    mcp_scopes_var.set(scopes),
                 )
+                try:
+                    return await call_next(request)
+                finally:
+                    mcp_scopes_var.reset(tokens[2])
+                    mcp_project_id_var.reset(tokens[1])
+                    mcp_token_var.reset(tokens[0])
             if expected_token:
-                auth_header = (request.headers.get("authorization") or "").strip()
-                provided = (
-                    auth_header[7:].strip()
-                    if auth_header.lower().startswith("bearer ")
-                    else ""
-                )
                 if not provided or not hmac.compare_digest(provided, expected_token):
                     return JSONResponse(
                         status_code=401,
@@ -132,7 +152,50 @@ def install_origin_guard(app: FastAPI) -> None:
                             "message": "缺少或无效的 MCP 访问令牌",
                         },
                     )
+            elif settings.is_production or not settings.mcp_allow_dev_bypass:
+                logger.warning("MCP 未携带 PAT 且未启用开发兼容，拒绝请求")
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "code": "MCP_PAT_REQUIRED",
+                        "message": "MCP 必须使用项目级 PAT（Authorization: Bearer bqb_pat_...）",
+                    },
+                )
         return await call_next(request)
+
+
+async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None:
+    """校验项目 PAT，返回 (user_id, project_id, scopes)。"""
+    from billing_qa.core.security import hash_api_token
+    from billing_qa.db.base import now
+    from billing_qa.db.session import SessionLocal
+    from billing_qa.models.enums import UserStatus
+    from billing_qa.models.user import SysUser
+    from billing_qa.models.workspace import Project, SysApiToken
+
+    async with SessionLocal() as db:
+        token = (
+            await db.execute(
+                select(SysApiToken).where(SysApiToken.token_hash == hash_api_token(raw_token))
+            )
+        ).scalar_one_or_none()
+        if token is None or token.revoked_at is not None:
+            return None
+        if token.expires_at is not None and token.expires_at <= now():
+            return None
+        user = await db.get(SysUser, token.user_id)
+        project = await db.get(Project, token.project_id)
+        if (
+            user is None
+            or user.status != UserStatus.ACTIVE.value
+            or project is None
+            or not project.is_active
+        ):
+            return None
+        token.last_used_at = now()
+        await db.commit()
+        scopes = frozenset(str(item) for item in (token.scopes or ()))
+        return user.id, token.project_id, scopes
 
 
 def mount_mcp(app: FastAPI) -> _McpState | None:

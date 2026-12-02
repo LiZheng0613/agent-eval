@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_module_access
+from billing_qa.core.authz import get_current_project, require_module_access
 from billing_qa.core.exceptions import ConflictError, NotFoundError
 from billing_qa.core.search import keyword_condition
 from billing_qa.db.session import get_db
@@ -17,7 +17,7 @@ from billing_qa.schemas.ops import CaliberCreate, CaliberOut, CaliberUpdate
 router = APIRouter(
     prefix="/calibers",
     tags=["业务口径"],
-    dependencies=[Depends(require_module_access("caliber:read", ("caliber:write",)))],
+    dependencies=[Depends(get_current_project), Depends(require_module_access("caliber:read", ("caliber:write",)))],
 )
 
 

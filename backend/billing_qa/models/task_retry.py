@@ -7,10 +7,10 @@ from datetime import datetime
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, TimestampMixin
+from billing_qa.db.base import Base, StrictProjectScopedMixin, TimestampMixin
 
 
-class CaseRetryRequest(Base, TimestampMixin):
+class CaseRetryRequest(Base, TimestampMixin, StrictProjectScopedMixin):
     """一条单用例重试请求。
 
     status:

@@ -66,6 +66,13 @@ class SysRole(Base, TimestampMixin):
     code: Mapped[str] = mapped_column(String(64), nullable=False, comment="角色编码")
     name: Mapped[str] = mapped_column(String(64), nullable=False, comment="角色名称")
     description: Mapped[str | None] = mapped_column(Text, comment="角色说明")
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="PLATFORM",
+        server_default="PLATFORM",
+        comment="PLATFORM / PROJECT",
+    )
     data_scope: Mapped[str] = mapped_column(
         String(16), default="ALL", nullable=False, comment="ALL / ENV / OWN（预留）"
     )
@@ -135,9 +142,13 @@ class SysAuditLog(Base):
         Index("ix_sys_audit_actor", "actor_id", "created_at"),
         Index("ix_sys_audit_action", "action", "created_at"),
         Index("ix_sys_audit_resource", "resource", "resource_id"),
+        Index("ix_sys_audit_project_created", "project_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int | None] = mapped_column(
+        ForeignKey("project.id", ondelete="SET NULL"), nullable=True, comment="所属项目"
+    )
     request_id: Mapped[str | None] = mapped_column(String(64))
     actor_id: Mapped[int | None] = mapped_column(
         ForeignKey("sys_user.id", ondelete="SET NULL"), comment="操作人 user_id"

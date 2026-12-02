@@ -1,13 +1,21 @@
-"""权限依赖：默认拒绝，缺少权限返回 403。"""
+"""权限依赖：平台级 + 项目级，默认拒绝。"""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
 from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import (
+    CurrentUser,
+    ProjectInfo,
+    current_permissions_var,
+    current_project_var,
+)
+from billing_qa.core.project_scope import resolve_project_for_user
 from billing_qa.core.security import get_current_user
+from billing_qa.db.session import get_db
 
 _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -19,9 +27,21 @@ def _forbidden() -> HTTPException:
     )
 
 
+def _context_required() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="缺少项目上下文，请通过 X-Project-Id 或 X-Project-Code 指定项目",
+    )
+
+
+def effective_permissions(user: CurrentUser) -> frozenset[str]:
+    scoped = current_permissions_var.get()
+    return scoped if scoped is not None else user.permissions
+
+
 def require_permission(code: str) -> Callable[..., Awaitable[CurrentUser]]:
     async def _checker(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
-        if code not in user.permissions:
+        if code not in effective_permissions(user):
             raise _forbidden()
         return user
 
@@ -30,7 +50,7 @@ def require_permission(code: str) -> Callable[..., Awaitable[CurrentUser]]:
 
 def require_any(*codes: str) -> Callable[..., Awaitable[CurrentUser]]:
     async def _checker(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
-        if not user.permissions.intersection(codes):
+        if not effective_permissions(user).intersection(codes):
             raise _forbidden()
         return user
 
@@ -50,10 +70,67 @@ def require_module_access(
         request: Request,
         user: CurrentUser = Depends(get_current_user),
     ) -> CurrentUser:
+        perms = effective_permissions(user)
         if request.method in _READ_METHODS:
-            if read not in user.permissions:
+            if read not in perms:
                 raise _forbidden()
-        elif not user.permissions.intersection(write):
+        elif not perms.intersection(write):
+            raise _forbidden()
+        return user
+
+    return _checker
+
+
+async def get_current_project(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectInfo:
+    """项目级路由强制依赖：解析 Header / PAT 锁定并激活 RLS 上下文。"""
+    info = current_project_var.get()
+    if info is not None:
+        return info
+    project_id_header = request.headers.get("X-Project-Id")
+    project_code_header = request.headers.get("X-Project-Code")
+    if not (project_id_header or project_code_header or user.is_pat):
+        from billing_qa.core.config import settings
+
+        if not settings.default_project_code:
+            raise _context_required()
+    resolution = await resolve_project_for_user(
+        db,
+        user,
+        project_id_header=project_id_header,
+        project_code_header=project_code_header,
+    )
+    return resolution.project
+
+
+def require_project_permission(code: str) -> Callable[..., Awaitable[CurrentUser]]:
+    async def _checker(
+        project: ProjectInfo = Depends(get_current_project),
+        user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        if code not in effective_permissions(user):
+            raise _forbidden()
+        return user
+
+    return _checker
+
+
+def require_project_module_access(
+    read: str, write: tuple[str, ...]
+) -> Callable[..., Awaitable[CurrentUser]]:
+    async def _checker(
+        request: Request,
+        project: ProjectInfo = Depends(get_current_project),
+        user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        perms = effective_permissions(user)
+        if request.method in _READ_METHODS:
+            if read not in perms:
+                raise _forbidden()
+        elif not perms.intersection(write):
             raise _forbidden()
         return user
 

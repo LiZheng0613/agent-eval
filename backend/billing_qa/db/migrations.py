@@ -25,7 +25,7 @@ def alembic_config() -> Config:
     config = Config(str(BACKEND_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(BACKEND_ROOT / "migrations"))
     # ConfigParser 会解析 % 占位符，密码中含 URL 编码的 %xx 时必须先转义为 %%
-    config.set_main_option("sqlalchemy.url", settings.sync_database_url.replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", settings.sync_migration_database_url.replace("%", "%%"))
     # 程序内调用不覆写应用日志配置，env.py 会读取该标记
     config.attributes["skip_logging_config"] = True
     return config

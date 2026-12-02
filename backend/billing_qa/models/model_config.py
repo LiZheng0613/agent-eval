@@ -5,11 +5,11 @@ from __future__ import annotations
 from sqlalchemy import JSON, Boolean, Float, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, TimestampMixin
+from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin
 from billing_qa.models.enums import ModelConnectionType
 
 
-class ModelConfig(Base, TimestampMixin):
+class ModelConfig(Base, TimestampMixin, HybridProjectScopedMixin):
     """模型配置，支持 OpenAI 兼容直连与 OpenCode Serve 两种接入方式。"""
 
     __tablename__ = "model_config"

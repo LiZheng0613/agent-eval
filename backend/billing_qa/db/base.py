@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, MetaData
+from sqlalchemy import DateTime, ForeignKey, Integer, MetaData
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 NAMING_CONVENTION = {
@@ -31,4 +31,28 @@ class TimestampMixin:
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=now, onupdate=now, nullable=False, comment="更新时间"
+    )
+
+
+class StrictProjectScopedMixin:
+    """L3 强隔离业务模型：project_id NOT NULL，受 PG FORCE RLS 约束。"""
+
+    project_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("project.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="所属项目",
+    )
+
+
+class HybridProjectScopedMixin:
+    """L2 混合共享模型：project_id 为空表示平台公共资产，否则为项目私有。"""
+
+    project_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("project.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        comment="为空=平台公共；非空=项目私有",
     )

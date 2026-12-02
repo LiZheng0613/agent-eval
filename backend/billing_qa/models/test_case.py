@@ -18,10 +18,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from billing_qa.db.base import Base, TimestampMixin, now
+from billing_qa.db.base import Base, StrictProjectScopedMixin, TimestampMixin, now
 
 
-class TestCase(Base, TimestampMixin):
+class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
     """多形态测试用例。"""
 
     __tablename__ = "test_case"
@@ -136,7 +136,7 @@ class TestCase(Base, TimestampMixin):
     )
 
 
-class TestCaseRevision(Base):
+class TestCaseRevision(Base, StrictProjectScopedMixin):
     """用例不可变版本快照（创建/编辑/导入/回滚）。"""
 
     __tablename__ = "test_case_revision"

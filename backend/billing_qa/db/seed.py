@@ -246,3 +246,86 @@ async def seed_builtin_prompts(db: AsyncSession) -> list[str]:
         created.append(spec["code"])
     await db.commit()
     return created
+
+
+async def seed_workspaces(db: AsyncSession) -> None:
+    """幂等初始化 3 个业务域、6 个项目，并把引导管理员绑定为项目负责人。"""
+    from billing_qa.core.config import settings
+    from billing_qa.models.user import SysRole, SysUser
+    from billing_qa.models.workspace import AgentDomain, Project, ProjectMember
+
+    domain_specs = (
+        ("ask-bill", "问账", "账单、套餐、余额与费用类问账业务"),
+        ("ask-plan", "问计", "用量、预测与规划类问计业务"),
+        ("ask-cause", "问因", "故障、差异与归因类问因业务"),
+    )
+    domain_by_code: dict[str, AgentDomain] = {}
+    for code, name, description in domain_specs:
+        domain = (
+            await db.execute(select(AgentDomain).where(AgentDomain.code == code))
+        ).scalar_one_or_none()
+        if domain is None:
+            domain = AgentDomain(code=code, name=name, description=description, is_active=True)
+            db.add(domain)
+            await db.flush()
+        domain_by_code[code] = domain
+
+    for code, name, description in domain_specs:
+        domain = domain_by_code[code]
+        for stage, suffix, label in (("DEV", "dev", "开发"), ("QA", "qa", "测试")):
+            project_code = f"{code}-{suffix}"
+            project = (
+                await db.execute(select(Project).where(Project.code == project_code))
+            ).scalar_one_or_none()
+            if project is not None:
+                continue
+            is_qa = stage == "QA"
+            db.add(
+                Project(
+                    domain_id=domain.id,
+                    code=project_code,
+                    name=f"{name}{label}",
+                    stage=stage,
+                    description=description,
+                    max_concurrency=5,
+                    trace_retention_days=180 if is_qa else 14,
+                    execution_retention_days=180 if is_qa else 30,
+                    task_retention_days=180 if is_qa else 30,
+                    is_active=True,
+                )
+            )
+    await db.flush()
+
+    admin = (
+        await db.execute(
+            select(SysUser).where(
+                SysUser.username_lower == settings.admin_username.lower()
+            )
+        )
+    ).scalar_one_or_none()
+    owner_role = (
+        await db.execute(select(SysRole).where(SysRole.code == "PROJECT_OWNER"))
+    ).scalar_one_or_none()
+    if admin is None or owner_role is None:
+        await db.commit()
+        return
+
+    project_ids = (await db.execute(select(Project.id))).scalars().all()
+    existing = set(
+        (
+            await db.execute(
+                select(ProjectMember.project_id).where(ProjectMember.user_id == admin.id)
+            )
+        ).scalars().all()
+    )
+    for project_id in project_ids:
+        if project_id in existing:
+            continue
+        db.add(
+            ProjectMember(
+                project_id=project_id,
+                user_id=admin.id,
+                role_id=owner_role.id,
+            )
+        )
+    await db.commit()

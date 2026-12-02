@@ -17,10 +17,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from billing_qa.db.base import Base, TimestampMixin, now
+from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin, now
 
 
-class PromptTemplate(Base, TimestampMixin):
+class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
     """模板主体，指向当前最新版本。"""
 
     __tablename__ = "prompt_template"
@@ -51,7 +51,7 @@ class PromptTemplate(Base, TimestampMixin):
     )
 
 
-class PromptTemplateVersion(Base):
+class PromptTemplateVersion(Base, HybridProjectScopedMixin):
     """不可变版本内容。"""
 
     __tablename__ = "prompt_template_version"

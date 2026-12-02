@@ -15,6 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import (
+    current_project_id_var,
+    current_project_stage_var,
+    project_context,
+    rls_bypass_var,
+)
 from billing_qa.core.control_store import ControlStoreError, control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
@@ -32,6 +38,7 @@ from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
 from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase, TestCaseRevision
+from billing_qa.models.workspace import Project
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.task import ExecutionProgressEvent, TaskProgressEvent
 from billing_qa.services.engine.error_policy import (
@@ -413,6 +420,11 @@ class BatchScheduler:
                     ControlState.RUNNING.value,
                     expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
                 )
+                async with SessionLocal() as db:
+                    row = await db.get(BatchTask, task_id)
+                    if row is not None and str(row.control_state) != ControlState.RUNNING.value:
+                        row.control_state = ControlState.RUNNING.value
+                        await db.commit()
             else:
                 await control_store.transition(
                     task_id,
@@ -964,13 +976,19 @@ class BatchScheduler:
                 self._run_tokens.get(task_id),
             )
             return
-        if not await self._owns_run_lease(task_id, run_token):
+        with project_context(None, None, True):
+            lease_ok = await self._owns_run_lease(task_id, run_token)
+        if not lease_ok:
             logger.warning("运行租约不匹配，忽略执行 task=%s", task_id)
             if self._run_tokens.get(task_id) == run_token:
                 self._run_tokens.pop(task_id, None)
             if self._workers.get(task_id) is asyncio.current_task():
                 self._workers.pop(task_id, None)
             return
+        project_id, project_stage = await self._load_task_project(task_id)
+        pid_token = current_project_id_var.set(project_id)
+        stage_token = current_project_stage_var.set(project_stage)
+        bypass_token = rls_bypass_var.set(False)
         heartbeat: asyncio.Task[None] | None = None
         runtime_refresher: asyncio.Task[None] | None = None
         if run_token is not None:
@@ -1387,6 +1405,23 @@ class BatchScheduler:
             if self._workers.get(task_id) is asyncio.current_task():
                 self._workers.pop(task_id, None)
             self._cleanup_locks(task_id)
+            rls_bypass_var.reset(bypass_token)
+            current_project_stage_var.reset(stage_token)
+            current_project_id_var.reset(pid_token)
+
+    async def _load_task_project(self, task_id: int) -> tuple[int | None, str | None]:
+        """跨项目读取任务所属项目（执行器启动前一次性解析）。"""
+        with project_context(None, None, True):
+            async with SessionLocal() as db:
+                project_id = await db.scalar(
+                    select(BatchTask.project_id).where(BatchTask.id == task_id)
+                )
+                stage = (
+                    await db.scalar(select(Project.stage).where(Project.id == project_id))
+                    if project_id is not None
+                    else None
+                )
+        return project_id, stage
 
     async def _refresh_runtime_config(
         self,
@@ -2655,7 +2690,7 @@ class BatchScheduler:
                 repeat_rounds=task.repeat_rounds,
                 timestamp=datetime.now(),
             )
-            await event_bus.publish(task.id, event.model_dump(mode="json"))
+            await event_bus.publish(task.id, event.model_dump(mode="json"), project_id=task.project_id)
 
     async def _publish_progress(
         self, task_id: int, execution_id: int, case_id: int, case_version: int
@@ -2702,7 +2737,7 @@ class BatchScheduler:
                     "status": task.status,
                 },
             )
-            await event_bus.publish(task_id, event.model_dump(mode="json"))
+            await event_bus.publish(task_id, event.model_dump(mode="json"), project_id=task.project_id)
 
     async def _publish_status(self, task: BatchTask) -> None:
         await self._publish_status_for(task.id)
@@ -2741,7 +2776,7 @@ class BatchScheduler:
                 message=fresh.error_message,
                 timestamp=datetime.now(),
             )
-            await event_bus.publish(fresh.id, event.model_dump(mode="json"))
+            await event_bus.publish(fresh.id, event.model_dump(mode="json"), project_id=fresh.project_id)
 
     async def _publish_status_by_id(self, task_id: int) -> None:
         async with SessionLocal() as db:

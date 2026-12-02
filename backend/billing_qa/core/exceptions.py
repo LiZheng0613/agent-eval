@@ -38,6 +38,13 @@ class ForbiddenError(AppError):
         super().__init__(message, code="FORBIDDEN", status_code=403)
 
 
+class TenantIsolationError(AppError):
+    """ORM 层租户越界写入/读取的 fail-closed 异常。"""
+
+    def __init__(self, message: str = "租户隔离校验失败"):
+        super().__init__(message, code="TENANT_ISOLATION_VIOLATION", status_code=403)
+
+
 class TargetApiError(AppError):
     """被测接口调用失败。
 

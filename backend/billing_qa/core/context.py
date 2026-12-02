@@ -1,7 +1,10 @@
-"""请求级当前用户上下文。"""
+"""请求级当前用户与项目租户上下文。"""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
 
@@ -13,3 +16,56 @@ class CurrentUser:
     roles: frozenset[str]
     permissions: frozenset[str]
     is_admin: bool
+    project_id: int | None = None
+    project_stage: str | None = None
+    token_scopes: frozenset[str] | None = None
+    is_pat: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectContext:
+    project_id: int
+    stage: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectInfo:
+    id: int
+    code: str
+    stage: str
+    domain_id: int
+
+
+current_project_id_var: ContextVar[int | None] = ContextVar("current_project_id", default=None)
+current_project_stage_var: ContextVar[str | None] = ContextVar("current_project_stage", default=None)
+current_project_var: ContextVar[ProjectInfo | None] = ContextVar("current_project", default=None)
+current_permissions_var: ContextVar[frozenset[str] | None] = ContextVar(
+    "current_permissions", default=None
+)
+rls_bypass_var: ContextVar[bool] = ContextVar("rls_bypass", default=False)
+# MCP 项目级 PAT 透传上下文
+mcp_token_var: ContextVar[str | None] = ContextVar("mcp_token", default=None)
+mcp_project_id_var: ContextVar[int | None] = ContextVar("mcp_project_id", default=None)
+mcp_scopes_var: ContextVar[frozenset[str] | None] = ContextVar("mcp_scopes", default=None)
+
+
+@contextmanager
+def project_context(
+    project_id: int | None,
+    stage: str | None = None,
+    bypass_rls: bool = False,
+) -> Iterator[ProjectContext]:
+    """严格成对 reset 的事务上下文，避免协程复用导致租户串扰。"""
+    pid_token: Token = current_project_id_var.set(project_id)
+    stage_token: Token = current_project_stage_var.set(stage)
+    project_token: Token = current_project_var.set(None)
+    perms_token: Token = current_permissions_var.set(None)
+    bypass_token: Token = rls_bypass_var.set(bypass_rls)
+    try:
+        yield ProjectContext(project_id=project_id or 0, stage=stage)
+    finally:
+        rls_bypass_var.reset(bypass_token)
+        current_permissions_var.reset(perms_token)
+        current_project_var.reset(project_token)
+        current_project_stage_var.reset(stage_token)
+        current_project_id_var.reset(pid_token)

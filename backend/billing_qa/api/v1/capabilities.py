@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import decrypt_value, encrypt_value
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -39,6 +39,7 @@ from billing_qa.services.facts import iter_envelope_facts
 router = APIRouter(
     tags=["取数资产"],
     dependencies=[
+        Depends(get_current_project),
         Depends(
             require_module_access(
                 "capability:read",

@@ -20,6 +20,7 @@ from datetime import datetime
 from sqlalchemy import select
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import project_context
 from billing_qa.core.control_store import control_store
 from billing_qa.core.logging import get_logger
 from billing_qa.core.schedule_time import compute_next_run
@@ -85,6 +86,7 @@ def clone_for_run(plan: BatchTask, *, current: datetime | None = None) -> BatchT
     total = max(1, int(plan.repeat_rounds or 1))
     name = round_task_name(f"{plan.name} · {moment:%m-%d %H:%M}", 1, total)
     return BatchTask(
+        project_id=plan.project_id,
         code=generate_task_code(),
         name=name,
         description=plan.description,
@@ -116,6 +118,7 @@ def clone_next_round(previous: BatchTask, *, plan_id: int, round_index: int) -> 
     """把已完成的轮次克隆为下一轮，紧随其后串行执行。"""
     total = max(1, int(previous.repeat_rounds or 1))
     return BatchTask(
+        project_id=previous.project_id,
         code=generate_task_code(),
         name=round_task_name(previous.name, round_index, total),
         description=previous.description,
@@ -390,7 +393,8 @@ class ScheduleDispatcher:
         while True:
             for label, action in steps:
                 try:
-                    await action()
+                    with project_context(None, None, True):
+                        await action()
                 except asyncio.CancelledError:
                     raise
                 except Exception:

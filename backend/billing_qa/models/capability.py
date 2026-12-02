@@ -7,10 +7,10 @@ from datetime import datetime
 from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, TimestampMixin
+from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin
 
 
-class DataSource(Base, TimestampMixin):
+class DataSource(Base, TimestampMixin, HybridProjectScopedMixin):
     """取数通道：Cypher 执行器工具 / 只读 SQL / 业务系统查询接口。"""
 
     __tablename__ = "data_source"
@@ -39,7 +39,7 @@ class DataSource(Base, TimestampMixin):
     last_probe_message: Mapped[str | None] = mapped_column(Text)
 
 
-class Capability(Base, TimestampMixin):
+class Capability(Base, TimestampMixin, HybridProjectScopedMixin):
     """参数化的取数能力模板，对录用例的人员完全不可见。"""
 
     __tablename__ = "capability"

@@ -21,6 +21,11 @@ x-backend-env: &backend-env
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
   POSTGRES_DB: ${POSTGRES_DB:-batch_test}
   POSTGRES_MAINTENANCE_DB: ${POSTGRES_MAINTENANCE_DB:-postgres}
+  # 迁移专用账号（表所有者）与运行时低权限账号（NOSUPERUSER NOBYPASSRLS）
+  MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+  DB_APP_USER: ${DB_APP_USER:-billingqa_app}
+  DB_APP_PASSWORD: ${DB_APP_PASSWORD:-}
+  ENFORCE_RLS_RUNTIME_CHECK: ${ENFORCE_RLS_RUNTIME_CHECK:-true}
   POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-20}
   POSTGRES_POOL_RECYCLE: ${POSTGRES_POOL_RECYCLE:-1800}
   DATABASE_URL: ${DATABASE_URL:-}
@@ -114,6 +119,7 @@ services:
     environment:
       <<: *backend-env
       WAIT_FOR_DB: "true"
+      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-billingqa}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
     depends_on:
       postgres:
         condition: service_healthy
@@ -135,6 +141,7 @@ services:
       <<: *backend-env
       WAIT_FOR_DB: "true"
       AUTO_MIGRATE: "false"
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
     depends_on:
       postgres:
         condition: service_healthy

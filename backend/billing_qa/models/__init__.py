@@ -21,8 +21,15 @@ from billing_qa.models.user import (
     sys_role_permission,
     sys_user_role,
 )
+from billing_qa.models.workspace import (
+    AgentDomain,
+    Project,
+    ProjectMember,
+    SysApiToken,
+)
 
 __all__ = [
+    "AgentDomain",
     "BatchTask",
     "Caliber",
     "Capability",
@@ -38,8 +45,11 @@ __all__ = [
     "JudgeResult",
     "MaintenanceRun",
     "ModelConfig",
+    "Project",
+    "ProjectMember",
     "PromptTemplate",
     "PromptTemplateVersion",
+    "SysApiToken",
     "SysAuditLog",
     "SysPermission",
     "SysRole",

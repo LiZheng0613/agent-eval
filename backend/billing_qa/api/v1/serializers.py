@@ -47,6 +47,10 @@ def env_to_out(env: Environment, *, reveal: bool = False) -> EnvironmentOut:
         for name in EnvironmentOut.model_fields
         if name not in {"variables", "basic_auth", "mtls"} and hasattr(env, name)
     }
+    if fields.get("visibility") is None:
+        fields["visibility"] = "SHARED"
+    if fields.get("is_archived") is None:
+        fields["is_archived"] = False
     basic = env.basic_auth or {}
     basic_out = (
         BasicAuthOut(

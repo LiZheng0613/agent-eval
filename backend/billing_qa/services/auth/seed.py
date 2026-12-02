@@ -59,6 +59,7 @@ async def sync_auth_seed(db: AsyncSession) -> None:
                 data_scope=spec.data_scope,
                 is_system=spec.is_system,
                 status="ACTIVE",
+                scope=spec.scope,
             )
             db.add(role)
             await db.flush()
@@ -68,8 +69,9 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             role.description = spec.description
             role.data_scope = spec.data_scope
             role.is_system = spec.is_system
+            role.scope = spec.scope
 
-        if not created and spec.code != SYSTEM_ADMIN_CODE:
+        if not created and spec.code != SYSTEM_ADMIN_CODE and spec.scope != "PROJECT":
             continue
 
         existing_permission_ids = set(

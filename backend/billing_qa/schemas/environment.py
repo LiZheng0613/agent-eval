@@ -190,6 +190,7 @@ class EnvironmentBase(BaseModel):
 
 class EnvironmentCreate(EnvironmentBase):
     variables: list[EnvVariableIn] = Field(default_factory=list)
+    visibility: Literal["SHARED", "PERSONAL"] | None = None
 
     @field_validator("variables")
     @classmethod
@@ -246,6 +247,7 @@ class EnvironmentUpdate(BaseModel):
     timeout_seconds: float | None = Field(default=None, gt=0, le=600)
     verify_ssl: bool | None = None
     is_active: bool | None = None
+    visibility: Literal["SHARED", "PERSONAL"] | None = None
 
 
 class EnvironmentOut(ORMModel):
@@ -268,6 +270,10 @@ class EnvironmentOut(ORMModel):
     timeout_seconds: float
     verify_ssl: bool
     is_active: bool
+    visibility: str
+    owner_user_id: int | None = None
+    last_used_at: datetime | None = None
+    is_archived: bool = False
     last_health_status: str | None
     last_health_latency_ms: float | None
     last_health_at: datetime | None

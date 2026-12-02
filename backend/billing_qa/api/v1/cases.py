@@ -32,7 +32,7 @@ from billing_qa.api.v1.tasks import (
     _snapshot_value,
     _turn_payload,
 )
-from billing_qa.core.authz import require_module_access, require_permission
+from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import (
@@ -132,6 +132,7 @@ router = APIRouter(
     prefix="/cases",
     tags=["测试用例"],
     dependencies=[
+        Depends(get_current_project),
         Depends(
             require_module_access(
                 "case:read",

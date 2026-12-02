@@ -75,6 +75,29 @@ function buildUrl(path: string, query?: Record<string, QueryValue>): string {
   return qs ? `${url}?${qs}` : url
 }
 
+const PLATFORM_PATH_PREFIXES = [
+  '/auth',
+  '/users',
+  '/roles',
+  '/audit',
+  '/grader',
+  '/workspaces/my',
+  '/workspaces/domains',
+]
+
+export function currentProjectId(): number | null {
+  const raw = localStorage.getItem('billing_qa_current_project_id')
+  if (!raw || !/^\d+$/.test(raw)) return null
+  return Number(raw)
+}
+
+function projectHeader(path: string): Record<string, string> {
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  if (PLATFORM_PATH_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return {}
+  const id = currentProjectId()
+  return id ? { 'X-Project-Id': String(id) } : {}
+}
+
 async function parseBody(response: Response): Promise<unknown> {
   const contentType = response.headers.get('content-type') ?? ''
   if (contentType.includes('application/json')) {
@@ -111,7 +134,7 @@ export async function request<T>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' }
+  const headers: Record<string, string> = { Accept: 'application/json', ...projectHeader(path) }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
 
@@ -165,6 +188,8 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
   for (const [key, value] of Object.entries(params)) search.append(key, String(value))
   const token = getToken()
   if (token) search.append('token', token)
+  const projectId = currentProjectId()
+  if (projectId) search.append('project_id', String(projectId))
   const normalized = path.startsWith('/') ? path : `/${path}`
   return `${protocol}//${window.location.host}/api/v1${normalized}?${search.toString()}`
 }
@@ -174,7 +199,7 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
  * 成功后再触发浏览器下载保存，避免 422/403 错误被静默保存为损坏文件并误报成功。
  */
 export async function downloadFile(path: string, filename: string, query?: Record<string, QueryValue>): Promise<void> {
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = { ...projectHeader(path) }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
 

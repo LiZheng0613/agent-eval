@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.exceptions import (
     AppError,
     ConflictError,
@@ -112,6 +112,7 @@ def add_audit(
     )
     db.add(
         SysAuditLog(
+            project_id=current_project_id_var.get(),
             actor_id=resolved_actor_id,
             actor_username=actor_username or (actor.username if actor else "unknown"),
             action=action,

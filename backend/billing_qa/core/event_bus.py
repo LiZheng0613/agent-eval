@@ -28,6 +28,8 @@ class EventBus:
         self._all_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         # 单笔执行订阅：执行详情页只关心当前执行的轮次/状态变化
         self._execution_subscribers: dict[int, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
+        # 队列 → 订阅项目（None 表示不过滤）
+        self._queue_projects: dict[asyncio.Queue[dict[str, Any]], int | None] = {}
         self._lock = asyncio.Lock()
         # 跨实例广播：origin 用于忽略 Redis 回环到本实例的消息
         self._instance_id = uuid.uuid4().hex
@@ -180,9 +182,16 @@ class EventBus:
             self._all_subscribers.add(queue)
         return queue
 
+    async def subscribe_project(self, project_id: int) -> asyncio.Queue[dict[str, Any]]:
+        """按项目订阅批量任务事件；只转发 payload.project_id 匹配的消息。"""
+        queue = await self.subscribe_all()
+        self._queue_projects[queue] = project_id
+        return queue
+
     async def unsubscribe_all(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         async with self._lock:
             self._all_subscribers.discard(queue)
+            self._queue_projects.pop(queue, None)
 
     async def subscribe_execution(
         self, execution_id: int
@@ -209,6 +218,9 @@ class EventBus:
         async with self._lock:
             queues = [*self._subscribers.get(task_id, ()), *self._all_subscribers]
         for queue in queues:
+            allowed_project = self._queue_projects.get(queue)
+            if allowed_project is not None and event.get("project_id") not in (None, allowed_project):
+                continue
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
@@ -247,13 +259,21 @@ class EventBus:
                     "执行 WS 队列已满，终态事件仍无法入队 execution=%s", execution_id
                 )
 
-    async def publish_execution(self, execution_id: int, event: dict[str, Any]) -> None:
+    async def publish_execution(
+        self, execution_id: int, event: dict[str, Any], project_id: int | None = None
+    ) -> None:
         """推送单笔执行事件：本地投递 + Redis 跨实例广播。"""
+        if project_id is not None:
+            event.setdefault("project_id", project_id)
         await self._deliver_execution(execution_id, event)
         await self._publish_remote("execution", execution_id, event)
 
-    async def publish(self, task_id: int, event: dict[str, Any]) -> None:
+    async def publish(
+        self, task_id: int, event: dict[str, Any], project_id: int | None = None
+    ) -> None:
         """推送任务事件：本地投递 + Redis 跨实例广播。"""
+        if project_id is not None:
+            event.setdefault("project_id", project_id)
         await self._deliver_task(task_id, event)
         await self._publish_remote("task", task_id, event)
 
