@@ -4,6 +4,8 @@ import StatusPill from '../../components/StatusPill.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import PaginationBar from '../../components/PaginationBar.vue'
 import RollingNumber from '../../components/RollingNumber.vue'
+import MetricValue from '../../components/MetricValue.vue'
+import SwapText from '../../components/SwapText.vue'
 import { useProgressTween } from '../../composables/useProgressTween'
 import type { BatchTask, CaseExecutionItem, TaskMetrics, TaskRetryCandidates } from '../../types'
 import {
@@ -479,31 +481,48 @@ const percentTenths = computed(() => Math.round(displayPercent.value * 10) % 10)
 const countDigits = computed(() => String(Math.max(1, totalCases.value)).length)
 const progress = computed(() => shownPercent.value)
 
-const stats = computed<Array<{ label: string; value: string; hint?: string }>>(() => [
+interface StatItem {
+  label: string
+  hint?: string
+  /** 纯文本项（已经由进度插值驱动，不再二次补间）。 */
+  text?: string
+  /** 需要做数值补间的项。 */
+  value?: number | null
+  format?: 'percent' | 'score' | 'ms' | 'number' | 'seconds'
+}
+
+const stats = computed<StatItem[]>(() => [
   {
     label: '进度',
-    value: formatPercent(displayPercent.value, 1),
+    text: formatPercent(displayPercent.value, 1),
     hint: (props.metrics?.retry_count ?? props.metrics?.env_retry_count)
       ? `已自动重试 ${props.metrics?.retry_count ?? props.metrics?.env_retry_count} 条用例`
       : '',
   },
-  { label: '通过率', value: formatPercent(props.metrics?.pass_rate, 1) },
+  {
+    label: '通过率',
+    value: props.metrics?.pass_rate ?? null,
+    format: 'percent',
+  },
   {
     label: '本批次平均分',
-    value: formatScore(props.metrics?.avg_score),
+    value: props.metrics?.avg_score ?? null,
+    format: 'score',
   },
-  { label: '平均 TTFT', value: formatMs(props.metrics?.avg_ttft_ms) },
-  { label: 'P95 时延', value: formatMs(props.metrics?.p95_latency_ms) },
+  { label: '平均 TTFT', value: props.metrics?.avg_ttft_ms ?? null, format: 'ms' },
+  { label: 'P95 时延', value: props.metrics?.p95_latency_ms ?? null, format: 'ms' },
   {
     label: 'Tokens',
-    value: formatNumber(props.metrics?.total_tokens),
+    value: props.metrics?.total_tokens ?? null,
+    format: 'number',
     hint: props.metrics
       ? `模拟 ${formatNumber(props.metrics.simulator_tokens)} / 裁判 ${formatNumber(props.metrics.judge_tokens)}`
       : '',
   },
   {
     label: '预计剩余',
-    value: props.metrics?.eta_seconds === null ? '—' : formatSeconds(props.metrics?.eta_seconds),
+    value: props.metrics?.eta_seconds ?? null,
+    format: 'seconds',
     hint: props.metrics
       ? `已耗时 ${formatSeconds(props.metrics.elapsed_seconds)} · ${props.metrics.throughput_per_minute.toFixed(1)} 条/分`
       : '',
@@ -948,7 +967,8 @@ onBeforeUnmount(clearFilterTimer)
         <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
           <span v-for="segment in segmented" :key="segment.key" class="inline-flex items-center gap-1.5">
             <span class="h-1.5 w-1.5 rounded-full" :class="segment.color" />
-            {{ segment.label }} {{ segment.count }}
+            {{ segment.label }}
+            <MetricValue :value="segment.count" format="number" :duration="320" />
           </span>
         </div>
       </div>
@@ -958,13 +978,18 @@ onBeforeUnmount(clearFilterTimer)
           <p class="text-[10px] uppercase tracking-wider text-slate-500">
             {{ item.label }}
           </p>
-          <p
-            class="mt-0.5 text-xl font-semibold leading-tight tracking-[-0.02em] tabular-nums text-slate-900"
+          <div
+            class="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xl font-semibold leading-tight tracking-[-0.02em] tabular-nums text-slate-900"
           >
-            {{ item.value }}
-          </p>
+            <MetricValue
+              v-if="!item.text"
+              :value="item.value ?? null"
+              :format="item.format ?? 'number'"
+            />
+            <span v-else>{{ item.text }}</span>
+          </div>
           <p v-if="item.hint" class="mt-0.5 text-[10px] text-slate-500">
-            {{ item.hint }}
+            <SwapText :text="item.hint" />
           </p>
         </div>
       </div>
@@ -1003,7 +1028,7 @@ onBeforeUnmount(clearFilterTimer)
               </button>
             </div>
             <span class="text-[11px] text-slate-500">
-              共 {{ executionTotal }} {{ latestPerCase ? '条用例' : '次执行' }}
+              共 <MetricValue :value="executionTotal" format="number" :duration="320" /> {{ latestPerCase ? '条用例' : '次执行' }}
             </span>
           </div>
         </div>
@@ -1267,7 +1292,7 @@ onBeforeUnmount(clearFilterTimer)
                   >
                     已标记
                   </span>
-                  <span v-if="item.attempt_no > 1" class="flex-none text-amber-700">· 第 {{ item.attempt_no }} 次尝试</span>
+                  <span v-if="item.attempt_no > 1" class="flex-none text-amber-700">· 第 <SwapText :text="item.attempt_no" /> 次尝试</span>
                 </p>
               </td>
               <td class="td"><StatusPill :status="item.status" size="sm" /></td>
@@ -1284,14 +1309,16 @@ onBeforeUnmount(clearFilterTimer)
                     class="tabular-nums"
                     :class="isLowScore(item.total_score) ? 'font-medium text-rose-600' : ''"
                   >
-                    {{ formatScore(item.total_score) }}
+                    <SwapText :text="formatScore(item.total_score)" />
                   </span>
                 </div>
               </td>
-              <td class="td tabular-nums">{{ item.turns_used }}</td>
-              <td class="td tabular-nums">{{ item.attempt_no }}</td>
-              <td class="td tabular-nums">{{ formatMs(item.latency_ms) }}</td>
-              <td class="td text-xs text-slate-500">{{ formatDateTime(item.started_at) }}</td>
+              <td class="td tabular-nums"><SwapText :text="item.turns_used" /></td>
+              <td class="td tabular-nums"><SwapText :text="item.attempt_no" /></td>
+              <td class="td tabular-nums"><SwapText :text="formatMs(item.latency_ms)" /></td>
+              <td class="td text-xs text-slate-500">
+                <SwapText :text="formatDateTime(item.started_at)" />
+              </td>
               <td class="td text-right">
                 <div class="inline-flex items-center gap-1">
                   <button

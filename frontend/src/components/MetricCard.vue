@@ -1,13 +1,20 @@
 <script setup lang="ts">
+import MetricValue from './MetricValue.vue'
+import SwapText from './SwapText.vue'
+
+type MetricFormat = 'percent' | 'score' | 'ms' | 'number' | 'seconds'
+
 withDefaults(
   defineProps<{
     label: string
-    value: string | number
+    value: string | number | null
+    /** 数值型 value 的格式化方式；字符串 value 原样输出。 */
+    format?: MetricFormat
     hint?: string
     accent?: 'indigo' | 'emerald' | 'amber' | 'rose' | 'sky'
     progress?: number | null
   }>(),
-  { hint: '', accent: 'indigo', progress: null },
+  { format: 'number', hint: '', accent: 'indigo', progress: null },
 )
 
 const accentMap = {
@@ -26,7 +33,8 @@ const accentMap = {
       {{ label }}
     </p>
     <p class="mt-2 text-[28px] font-semibold leading-none tracking-[-0.03em] tabular-nums" :class="accentMap[accent].text">
-      {{ value }}
+      <MetricValue v-if="typeof value === 'number'" :value="value" :format="format" />
+      <template v-else>{{ value ?? '—' }}</template>
     </p>
     <div
       v-if="progress !== null"
@@ -43,6 +51,8 @@ const accentMap = {
         :style="{ width: `${Math.min(100, Math.max(0, progress ?? 0))}%` }"
       />
     </div>
-    <p v-if="hint" class="mt-2 truncate text-[11px] text-slate-500">{{ hint }}</p>
+    <p v-if="hint" class="mt-2 truncate text-[11px] text-slate-500">
+      <SwapText :text="hint" />
+    </p>
   </div>
 </template>

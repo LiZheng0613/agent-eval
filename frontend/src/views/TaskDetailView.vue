@@ -11,6 +11,7 @@ import MetricCard from '../components/MetricCard.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import StatusPill from '../components/StatusPill.vue'
+import SwapText from '../components/SwapText.vue'
 import BatchMonitor from './components/BatchMonitor.vue'
 import MultiRoundExportModal from './components/MultiRoundExportModal.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
@@ -1327,7 +1328,9 @@ onBeforeUnmount(() => {
               />
             </div>
             <p class="mt-1 text-xs text-slate-600">{{ taskScheduleLabel(plan) }}</p>
-            <p class="mt-0.5 text-[11px] text-slate-500">{{ planHint }}</p>
+            <p class="mt-0.5 text-[11px] text-slate-500">
+              <SwapText :text="planHint" />
+            </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
@@ -1439,7 +1442,8 @@ onBeforeUnmount(() => {
         />
         <MetricCard
           label="聚合通过率"
-          :value="formatPercent(runsSummary?.pass_rate, 1)"
+          :value="runsSummary?.pass_rate ?? null"
+          format="percent"
           :hint="`累计完成 ${runsSummary?.finished_cases ?? 0} 条用例执行`"
           accent="sky"
           :progress="runsSummary?.pass_rate ?? null"
@@ -1452,7 +1456,7 @@ onBeforeUnmount(() => {
           <div>
             <h2 class="panel-title">历次执行</h2>
             <p class="mt-0.5 text-[11px] text-slate-500">
-              共 {{ runsTotal }} 次执行；选择一次执行查看该批次的逐用例结果
+              共 <SwapText :text="runsTotal" /> 次执行；选择一次执行查看该批次的逐用例结果
             </p>
           </div>
           <span v-if="runsLoading" class="text-[11px] text-slate-500">加载中…</span>
@@ -1508,13 +1512,19 @@ onBeforeUnmount(() => {
                       />
                     </div>
                     <span class="text-[11px] tabular-nums text-slate-600">
-                      {{ run.finished_cases }}/{{ run.total_cases }}
+                      <SwapText :text="`${run.finished_cases}/${run.total_cases}`" />
                     </span>
                   </div>
                 </td>
-                <td class="td text-xs tabular-nums text-slate-700">{{ runPassRate(run) }}</td>
-                <td class="td text-xs text-slate-500">{{ formatDateTime(run.started_at) }}</td>
-                <td class="td text-xs text-slate-500">{{ formatDateTime(run.finished_at) }}</td>
+                <td class="td text-xs tabular-nums text-slate-700">
+                  <SwapText :text="runPassRate(run)" />
+                </td>
+                <td class="td text-xs text-slate-500">
+                  <SwapText :text="formatDateTime(run.started_at)" />
+                </td>
+                <td class="td text-xs text-slate-500">
+                  <SwapText :text="formatDateTime(run.finished_at)" />
+                </td>
                 <td class="td text-right">
                   <button class="btn-ghost btn-xs" @click.stop="selectRun(run.id)">
                     {{ run.id === selectedRunId ? '查看中' : '查看结果' }}

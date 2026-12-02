@@ -452,6 +452,11 @@
     transform: translateY(-3px);
   }
 
+  /* 指标数值：位数等宽，避免补间时左右抖动 */
+  .metric-value {
+    font-variant-numeric: tabular-nums;
+  }
+
   .tab-btn {
     @apply rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:text-ink;
   }
