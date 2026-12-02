@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# 镜像构建与打包脚本（支持私有仓库推送与离线内网 tar.gz 交付）
+#
+# 用法：
+#   ./deploy/scripts/build.sh --tag v1.0.0
+#   ./deploy/scripts/build.sh --tag v1.0.0 --registry registry.corp.local/qa --push
+#   ./deploy/scripts/build.sh --tag v1.0.0 --export deploy/dist
+# ==============================================================================
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REGISTRY="${IMAGE_REGISTRY:-billing-qa}"
+TAG="${APP_VERSION:-}"
+PUSH="false"
+EXPORT_DIR=""
+PLATFORM=""
+
+usage() {
+    cat <<'EOF'
+用法: deploy/scripts/build.sh [选项]
+
+选项:
+  --tag <version>        镜像版本标签（默认取 git describe / 短 SHA）
+  --registry <prefix>    镜像仓库前缀（默认: billing-qa 或环境变量 IMAGE_REGISTRY）
+  --platform <arch>      目标架构（例如 linux/amd64，可选）
+  --push                 构建后推送至镜像仓库
+  --export <dir>         构建后导出离线交付包 (<dir>/billing-qa-<tag>.tar.gz + .sha256)
+  -h, --help             显示帮助
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tag)
+            TAG="$2"
+            shift 2
+            ;;
+        --registry)
+            REGISTRY="$2"
+            shift 2
+            ;;
+        --platform)
+            PLATFORM="$2"
+            shift 2
+            ;;
+        --push)
+            PUSH="true"
+            shift
+            ;;
+        --export)
+            EXPORT_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] 未知参数: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+VCS_REF="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [[ -z "${TAG}" ]]; then
+    TAG="$(git -C "${ROOT_DIR}" describe --tags --exact-match 2>/dev/null || echo "sha-${VCS_REF}")"
+fi
+
+BACKEND_IMAGE="${REGISTRY}/backend:${TAG}"
+FRONTEND_IMAGE="${REGISTRY}/frontend:${TAG}"
+
+BUILD_ARGS=(
+    --build-arg "APP_VERSION=${TAG}"
+    --build-arg "VCS_REF=${VCS_REF}"
+)
+if [[ -n "${PLATFORM}" ]]; then
+    BUILD_ARGS+=(--platform "${PLATFORM}")
+fi
+
+echo "[INFO] 开始构建镜像 (version=${TAG}, rev=${VCS_REF})"
+echo "[INFO]   backend : ${BACKEND_IMAGE}"
+echo "[INFO]   frontend: ${FRONTEND_IMAGE}"
+
+docker build "${BUILD_ARGS[@]}" \
+    -t "${BACKEND_IMAGE}" \
+    -f "${ROOT_DIR}/backend/Dockerfile" \
+    "${ROOT_DIR}/backend"
+
+docker build "${BUILD_ARGS[@]}" \
+    -t "${FRONTEND_IMAGE}" \
+    -f "${ROOT_DIR}/frontend/Dockerfile" \
+    "${ROOT_DIR}/frontend"
+
+if [[ "${PUSH}" == "true" ]]; then
+    echo "[INFO] 推送镜像至仓库..."
+    docker push "${BACKEND_IMAGE}"
+    docker push "${FRONTEND_IMAGE}"
+fi
+
+if [[ -n "${EXPORT_DIR}" ]]; then
+    mkdir -p "${EXPORT_DIR}"
+    BUNDLE="${EXPORT_DIR}/billing-qa-${TAG}.tar.gz"
+    echo "[INFO] 导出离线镜像包: ${BUNDLE}"
+    docker save "${BACKEND_IMAGE}" "${FRONTEND_IMAGE}" | gzip -c > "${BUNDLE}"
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "${EXPORT_DIR}" && sha256sum "$(basename "${BUNDLE}")" > "$(basename "${BUNDLE}").sha256")
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "${EXPORT_DIR}" && shasum -a 256 "$(basename "${BUNDLE}")" > "$(basename "${BUNDLE}").sha256")
+    fi
+    echo "[INFO] 离线镜像包已生成: ${BUNDLE}"
+fi
+
+echo "[INFO] 构建完成。"

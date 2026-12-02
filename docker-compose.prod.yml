@@ -1,0 +1,54 @@
+# 生产安全加固与镜像发布叠加编排（从镜像仓库或离线导入包运行，不触发本机构建）
+# 用法：docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
+
+services:
+  db-init:
+    build: !reset null
+    environment:
+      APP_ENV: prod
+      DEBUG: "false"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  backend:
+    build: !reset null
+    environment:
+      APP_ENV: prod
+      DEBUG: "false"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "${BACKEND_CPU_LIMIT:-2.0}"
+          memory: "${BACKEND_MEM_LIMIT:-2G}"
+        reservations:
+          cpus: "0.5"
+          memory: "512M"
+
+  frontend:
+    build: !reset null
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /var/cache/nginx:size=64m
+      - /etc/nginx/conf.d:size=4m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "${FRONTEND_CPU_LIMIT:-1.0}"
+          memory: "${FRONTEND_MEM_LIMIT:-256M}"
+        reservations:
+          cpus: "0.1"
+          memory: "64M"

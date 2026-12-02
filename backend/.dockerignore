@@ -1,0 +1,26 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets & local runtime files
+.env
+.env.*
+!.env.example
+*.dump
+*.sql
+*.log
+
+# Tests & editor metadata
+tests/
+.idea/
+.vscode/
+.DS_Store

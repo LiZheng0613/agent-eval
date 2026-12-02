@@ -416,7 +416,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page: int = 1,
         page_size: int = 20,
     ) -> McpToolResult:
-        """支持多条件与分页检索用例，返回紧凑用例摘要。"""
+        """支持多条件与分页检索用例，返回紧凑用例摘要；tag 与 keyword 均支持标签模糊匹配及分号多词 OR 筛选。"""
         return await guarded(
             lambda: search_cases(
                 client,

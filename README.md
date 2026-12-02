@@ -628,7 +628,7 @@ npm run test:e2e    # 「AI 帮我填」主链路回归
 
 ## 12. 部署
 
-生产部署（Linux + systemd + Nginx，或容器化）与安全加固清单见 [`docs/deployment.md`](docs/deployment.md)。
+生产部署（Linux + systemd + Nginx）与安全加固清单见 [`docs/deployment.md`](docs/deployment.md)；容器化构建、编排、离线交付与发布回滚方案见 [`docs/CONTAINER_RELEASE_GUIDE.md`](docs/CONTAINER_RELEASE_GUIDE.md)。
 
 对接真实 Agent 系统（Basic 鉴权、前置取 `conversationId`、会话回填、时间戳）的配置指导见 [`docs/AGENT_INTEGRATION_GUIDE.md`](docs/AGENT_INTEGRATION_GUIDE.md)。
 
@@ -672,5 +672,6 @@ npm run test:e2e    # 「AI 帮我填」主链路回归
 | [`docs/DEMO_DATASET.md`](docs/DEMO_DATASET.md) | 演示数据集：环境绑定、Mock 数据口径、72 条用例清单与预期结果、取数能力与演示历史任务构成 |
 | [`docs/CASE_JSON_FORMAT.md`](docs/CASE_JSON_FORMAT.md) | 用例 JSON 导入导出格式、字段清单与 dry-run 说明 |
 | [`docs/ANSWER_CONTRACT_OPERATIONS.md`](docs/ANSWER_CONTRACT_OPERATIONS.md) | 答案契约判分的通俗操作手册 |
-| [`docs/deployment.md`](docs/deployment.md) | 生产部署（systemd / Nginx / 容器化）、安全加固与 MySQL 迁移 |
+| [`docs/deployment.md`](docs/deployment.md) | 生产部署（systemd / Nginx）、安全加固与 MySQL 迁移 |
+| [`docs/CONTAINER_RELEASE_GUIDE.md`](docs/CONTAINER_RELEASE_GUIDE.md) | 容器化发布方案：多阶段 Dockerfile、Compose 分层编排、在线/离线交付、升级回滚与安全加固 |
 | [`docs/EXTERNAL_INTEGRATION_QUESTIONS.md`](docs/EXTERNAL_INTEGRATION_QUESTIONS.md) | 外部系统对接待确认事项（Cypher 执行器、数据源、鉴权、快照口径等） |

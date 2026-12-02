@@ -16,7 +16,14 @@ dist/
 
 # Env / secrets
 .env
+.env.docker
 !.env.example
+!deploy/.env.docker.example
+
+# Container release artifacts & local backups
+deploy/.release-history
+deploy/backups/
+deploy/dist/
 
 # Runtime
 logs/

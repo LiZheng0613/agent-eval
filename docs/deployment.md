@@ -262,44 +262,22 @@ sudo systemctl reload nginx
 2. 若已执行不可逆迁移，需用备份恢复数据库；
 3. 重启服务并验证 `/health`、登录、一次小批量任务。
 
-## 9. 容器化（参考）
+## 9. 容器化发布
 
-仓库未内置 Dockerfile，可按以下片段自行封装（**本次验证未使用容器环境**）：
+仓库已内置完整的容器化构建、编排与发布脚本，详见 [`docs/CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md)：
 
-后端：
+- 镜像定义：`backend/Dockerfile`（多阶段 `python:3.12-slim`、非 root `billingqa`、`--workers 1`）与 `frontend/Dockerfile`（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 托管与反代）；
+- 编排文件：`docker-compose.yml`（标准栈）、`docker-compose.prod.yml`（生产安全加固）、`docker-compose.external-db.yml`（对接外部托管 PostgreSQL / Redis）、`docker-compose.demo.yml`（离线三 Mock 演示栈）；
+- 交付与运维脚本：`deploy/scripts/build.sh`（版本化构建 / 推仓 / 离线 `.tar.gz` 导出）、`deploy/scripts/release.sh`（前置安全校验 / 发版前自动备份 / `db-init` 迁移 / 探活 / 一键回滚）、`deploy/scripts/backup-db.sh`（PostgreSQL 备份与恢复）。
 
-```dockerfile
-FROM python:3.12-slim
-WORKDIR /app
-COPY backend/pyproject.toml /app/
-COPY backend/billing_qa /app/billing_qa
-COPY backend/migrations /app/migrations
-COPY backend/alembic.ini /app/alembic.ini
-RUN pip install --no-cache-dir -e .
-EXPOSE 8000
-CMD ["python", "-m", "uvicorn", "billing_qa.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+快速启动示例：
+
+```bash
+cp deploy/.env.docker.example .env.docker
+chmod 600 .env.docker
+# 编辑 .env.docker，替换全部密钥与密码
+./deploy/scripts/release.sh deploy --version v1.0.0 --build
 ```
-
-前端：
-
-```dockerfile
-FROM node:22-alpine AS build
-WORKDIR /app
-COPY frontend/package*.json ./
-RUN npm ci
-COPY frontend ./
-RUN npm run build
-
-FROM nginx:1.27-alpine
-COPY --from=build /app/dist /usr/share/nginx/html
-COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
-```
-
-容器部署时需注意：
-
-- `HOST=0.0.0.0`，`--workers 1`（调度单实例）；
-- 数据库与 Redis 通过环境变量指向外部服务；
-- 首次启动前执行 `python -m billing_qa.db.init_db`。
 
 ## 10. 部署后验收
 

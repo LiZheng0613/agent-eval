@@ -13,8 +13,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import cast, func, select
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 from starlette.background import BackgroundTask
@@ -44,7 +43,7 @@ from billing_qa.core.exceptions import (
 )
 from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.search import keyword_condition
+from billing_qa.core.search import json_array_keyword_condition, keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal, get_db
@@ -391,15 +390,19 @@ def _case_conditions(
         conditions.append(TestCase.grading_mode == grading_mode)
     if review_status:
         conditions.append(TestCase.review_status == review_status)
-    keyword_filter = keyword_condition(
-        (TestCase.name, TestCase.code, TestCase.description), keyword
-    )
-    if keyword_filter is not None:
-        conditions.append(keyword_filter)
-    if tag:
-        # tags 为 JSON 数组：PostgreSQL 下用 JSONB 包含判断，
-        # 避免依赖 json::text 的转义形式（中文在库里存为 \uXXXX，文本 LIKE 匹配不到）
-        conditions.append(cast(TestCase.tags, JSONB).contains([tag]))
+    keyword_clauses = [
+        clause
+        for clause in (
+            keyword_condition((TestCase.name, TestCase.code, TestCase.description), keyword),
+            json_array_keyword_condition(TestCase.tags, keyword),
+        )
+        if clause is not None
+    ]
+    if keyword_clauses:
+        conditions.append(or_(*keyword_clauses))
+    tag_filter = json_array_keyword_condition(TestCase.tags, tag)
+    if tag_filter is not None:
+        conditions.append(tag_filter)
     return conditions
 
 
@@ -410,11 +413,15 @@ def _case_conditions(
 async def list_cases(
     case_type: CaseType | None = None,
     status: str | None = None,
-    tag: str | None = None,
+    tag: str | None = Query(
+        default=None, description="用例标签模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
+    ),
     environment_id: int | None = None,
     grading_mode: GradingMode | None = None,
     review_status: str | None = None,
-    keyword: str | None = None,
+    keyword: str | None = Query(
+        default=None, description="搜索编号 / 名称 / 描述 / 标签（支持分号分隔多个关键词）"
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -519,11 +526,15 @@ async def export_cases(
     format: str = Query(default="json", pattern="^(json|xlsx)$"),
     case_type: CaseType | None = None,
     status: str | None = None,
-    tag: str | None = None,
+    tag: str | None = Query(
+        default=None, description="用例标签模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
+    ),
     environment_id: int | None = None,
     grading_mode: GradingMode | None = None,
     review_status: str | None = None,
-    keyword: str | None = None,
+    keyword: str | None = Query(
+        default=None, description="搜索编号 / 名称 / 描述 / 标签（支持分号分隔多个关键词）"
+    ),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),

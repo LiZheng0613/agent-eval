@@ -47,6 +47,7 @@ const page = ref(1)
 const PAGE_SIZE_OPTIONS = [20, 50, 100]
 const pageSize = ref(readPageSize('cases.pageSize', 20, PAGE_SIZE_OPTIONS))
 const keyword = ref('')
+const tag = ref('')
 const caseType = ref('')
 const status = ref('')
 const gradingMode = ref('')
@@ -189,6 +190,7 @@ async function loadCases(): Promise<boolean> {
       page: page.value,
       page_size: pageSize.value,
       keyword: keyword.value.trim() || undefined,
+      tag: tag.value.trim() || undefined,
       case_type: caseType.value || undefined,
       status: status.value || undefined,
       grading_mode: gradingMode.value || undefined,
@@ -218,8 +220,15 @@ function applyFilters(): void {
   void loadCases()
 }
 
+function filterByTag(value: string): void {
+  tag.value = value
+  page.value = 1
+  void loadCases()
+}
+
 function resetFilters(): void {
   keyword.value = ''
+  tag.value = ''
   caseType.value = ''
   status.value = ''
   gradingMode.value = ''
@@ -346,6 +355,7 @@ async function exportCases(): Promise<void> {
     await api.cases.export('json', {
       case_type: caseType.value || undefined,
       status: status.value || undefined,
+      tag: tag.value.trim() || undefined,
       grading_mode: gradingMode.value || undefined,
       review_status: reviewStatus.value || undefined,
       keyword: keyword.value.trim() || undefined,
@@ -381,6 +391,7 @@ async function selectAllFiltered(): Promise<void> {
     const batchSize = 200
     const query = {
       keyword: keyword.value.trim() || undefined,
+      tag: tag.value.trim() || undefined,
       case_type: caseType.value || undefined,
       status: status.value || undefined,
       grading_mode: gradingMode.value || undefined,
@@ -544,7 +555,16 @@ onMounted(() => {
         <input
           v-model="keyword"
           class="input"
-          placeholder="搜索编号 / 名称 / 描述（分号分隔多词）"
+          placeholder="搜索编号 / 名称 / 描述 / 标签（分号分隔多词）"
+          @keyup.enter="applyFilters"
+        />
+      </div>
+      <div class="w-44 sm:w-52">
+        <label class="label">用例标签</label>
+        <input
+          v-model="tag"
+          class="input"
+          placeholder="模糊匹配标签（分号分隔）"
           @keyup.enter="applyFilters"
         />
       </div>
@@ -669,7 +689,16 @@ onMounted(() => {
                   {{ truncate(item.description, 48) }}
                 </p>
                 <div class="mt-1 flex flex-wrap items-center gap-1">
-                  <span v-for="tag in item.tags ?? []" :key="tag" class="tag">{{ tag }}</span>
+                  <button
+                    v-for="itemTag in item.tags ?? []"
+                    :key="itemTag"
+                    type="button"
+                    class="tag cursor-pointer transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                    :title="`按标签「${itemTag}」筛选`"
+                    @click="filterByTag(itemTag)"
+                  >
+                    {{ itemTag }}
+                  </button>
                 </div>
                 <div class="mt-1 flex flex-wrap items-center gap-1">
                   <span

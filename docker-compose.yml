@@ -1,0 +1,191 @@
+name: billing-qa
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-backend-env: &backend-env
+  TZ: ${TZ:-Asia/Shanghai}
+  APP_NAME: ${APP_NAME:-问账智能客服批量测试平台}
+  APP_ENV: ${APP_ENV:-prod}
+  DEBUG: ${DEBUG:-false}
+  HOST: "0.0.0.0"
+  PORT: "8000"
+  API_PREFIX: ${API_PREFIX:-/api/v1}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+  POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  POSTGRES_USER: ${POSTGRES_USER:-billingqa}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env.docker 中设置 POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB:-batch_test}
+  POSTGRES_MAINTENANCE_DB: ${POSTGRES_MAINTENANCE_DB:-postgres}
+  POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-20}
+  POSTGRES_POOL_RECYCLE: ${POSTGRES_POOL_RECYCLE:-1800}
+  DATABASE_URL: ${DATABASE_URL:-}
+  REDIS_URL: "redis://:${REDIS_PASSWORD:?请在 .env.docker 中设置 REDIS_PASSWORD}@redis:6379/1"
+  REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-batchtest:}
+  SECRET_KEY: ${SECRET_KEY:?请在 .env.docker 中设置强随机 SECRET_KEY}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-720}
+  ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 .env.docker 中设置初始 ADMIN_PASSWORD}
+  DEFAULT_CONCURRENCY: ${DEFAULT_CONCURRENCY:-3}
+  DEFAULT_QPS_LIMIT: ${DEFAULT_QPS_LIMIT:-5}
+  SCHEDULE_POLL_INTERVAL_SECONDS: ${SCHEDULE_POLL_INTERVAL_SECONDS:-15}
+  TASK_RUNTIME_REFRESH_SECONDS: ${TASK_RUNTIME_REFRESH_SECONDS:-5.0}
+  TASK_RUN_LOCK_TTL_SECONDS: ${TASK_RUN_LOCK_TTL_SECONDS:-60}
+  PASS_THRESHOLD: ${PASS_THRESHOLD:-60}
+  HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-60}
+  MAX_TURNS_HARD_LIMIT: ${MAX_TURNS_HARD_LIMIT:-20}
+  REPETITION_SIMILARITY_THRESHOLD: ${REPETITION_SIMILARITY_THRESHOLD:-0.9}
+  LLM_JSON_RETRY_ATTEMPTS: ${LLM_JSON_RETRY_ATTEMPTS:-2}
+  LLM_JSON_RETRY_BACKOFF_SECONDS: ${LLM_JSON_RETRY_BACKOFF_SECONDS:-1.0}
+  TRACE_RETENTION_DAYS: ${TRACE_RETENTION_DAYS:-14}
+  EXECUTION_RETENTION_DAYS: ${EXECUTION_RETENTION_DAYS:-30}
+  TASK_RETENTION_DAYS: ${TASK_RETENTION_DAYS:-30}
+  CLEANUP_ENABLED: ${CLEANUP_ENABLED:-true}
+  CLEANUP_DRY_RUN: ${CLEANUP_DRY_RUN:-true}
+  CLEANUP_RUN_AT: ${CLEANUP_RUN_AT:-03:00}
+  REPORT_BASE_URL: ${REPORT_BASE_URL:-http://127.0.0.1:8080}
+  MCP_ENABLED: ${MCP_ENABLED:-true}
+  MCP_PATH: ${MCP_PATH:-/mcp}
+  MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+  MCP_USERNAME: ${MCP_USERNAME:-}
+  MCP_PASSWORD: ${MCP_PASSWORD:-}
+  MCP_INTERNAL_TIMEOUT_SECONDS: ${MCP_INTERNAL_TIMEOUT_SECONDS:-120}
+  MCP_RAW_MAX_BYTES: ${MCP_RAW_MAX_BYTES:-16384}
+  MCP_DOWNLOAD_BASE_URL: ${MCP_DOWNLOAD_BASE_URL:-}
+  FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_USER: ${POSTGRES_USER:-billingqa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env.docker 中设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-batch_test}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - internal
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?请在 .env.docker 中设置 REDIS_PASSWORD}
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly no --save "" --requirepass "$${REDISCLI_AUTH}"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks:
+      - internal
+    logging: *default-logging
+
+  # 一次性数据库初始化与 Alembic 迁移容器：升级完成后退出，backend 再启动
+  db-init:
+    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
+        VCS_REF: ${VCS_REF:-unknown}
+    restart: "no"
+    command: ["init-db"]
+    environment:
+      <<: *backend-env
+      WAIT_FOR_DB: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    logging: *default-logging
+
+  backend:
+    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
+        VCS_REF: ${VCS_REF:-unknown}
+    restart: unless-stopped
+    command: ["api"]
+    environment:
+      <<: *backend-env
+      WAIT_FOR_DB: "true"
+      AUTO_MIGRATE: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); d = json.loads(r.read()); sys.exit(0 if r.status == 200 and d.get('status') == 'ok' else 1)"
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    networks:
+      - internal
+    logging: *default-logging
+
+  frontend:
+    image: ${IMAGE_REGISTRY:-billing-qa}/frontend:${APP_VERSION:-latest}
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
+        VCS_REF: ${VCS_REF:-unknown}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      BACKEND_UPSTREAM: backend:8000
+    ports:
+      - "${WEB_BIND_HOST:-127.0.0.1}:${WEB_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health || exit 1"]
+      interval: 20s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      - internal
+    logging: *default-logging
+
+volumes:
+  pg_data:
+
+networks:
+  internal:
+    driver: bridge

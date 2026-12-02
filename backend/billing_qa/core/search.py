@@ -10,7 +10,8 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import ColumnElement, or_
+from sqlalchemy import ColumnElement, and_, case, cast, exists, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 
 _KEYWORD_SEPARATOR = re.compile(r"[;；]+")
 MAX_KEYWORD_TERMS = 20
@@ -58,3 +59,31 @@ def keyword_condition(
             for term in terms
         )
     )
+
+
+def json_array_keyword_condition(
+    column: Any, keyword: str | None
+) -> ColumnElement[bool] | None:
+    """构造「JSON 数组列中任一元素模糊命中任一分号分隔关键词」的过滤条件。
+
+    PostgreSQL 下先转换为 ``JSONB`` 以解码 ``\\uXXXX`` 形式存储的中文文本，
+    再通过 ``jsonb_array_elements_text`` 展开数组元素并执行大小写不敏感的
+    ``ILIKE`` 子串匹配（已转义 ``%`` / ``_`` / ``\\`` 通配符）。对 NULL 或非数组
+    JSON 安全回退为空数组，避免查询时触发类型错误。
+    """
+    terms = split_keywords(keyword)
+    if not terms:
+        return None
+    jsonb_col = cast(column, JSONB)
+    safe_array = case(
+        (func.jsonb_typeof(jsonb_col) == "array", jsonb_col),
+        else_=cast(literal("[]"), JSONB),
+    )
+    elem = func.jsonb_array_elements_text(safe_array).table_valued("value")
+    term_match = or_(
+        *(elem.c.value.ilike(f"%{_escape_like(term)}%", escape="\\") for term in terms)
+    )
+    subquery = select(literal(1)).select_from(elem).where(term_match)
+    if getattr(column, "table", None) is not None:
+        subquery = subquery.correlate(column.table)
+    return and_(column.is_not(None), exists(subquery))
