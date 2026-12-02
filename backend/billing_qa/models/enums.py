@@ -104,6 +104,9 @@ class TaskAction(StrEnum):
 
 class ExecutionStatus(StrEnum):
     PENDING = "PENDING"
+    # Phase 3 用例级抢占队列：由 API 入队、Worker 原子抢占。
+    # 不复用 PENDING（PENDING 是历史「未开始」占位语义）。
+    QUEUED = "QUEUED"
     RUNNING = "RUNNING"
     PASS = "PASS"
     FAIL = "FAIL"

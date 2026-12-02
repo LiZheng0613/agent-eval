@@ -690,6 +690,15 @@ export const api = {
       http.post<MaintenanceCleanupResult>('/maintenance/cleanup/run', payload),
     runs: (limit = 20) => http.get<MaintenanceRunItem[]>('/maintenance/runs', { limit }),
   },
+
+  // ---------------------------------------------------------------- Phase 3 运维
+  ops: {
+    workers: () => http.get<import('../types').WorkerPoolSummary>('/ops/workers'),
+    drainWorker: (workerId: string) =>
+      http.post(`/ops/workers/${encodeURIComponent(workerId)}/drain`),
+    drainOld: (keepVersion: string) =>
+      http.post('/ops/workers/drain-old', { keep_version: keepVersion }),
+  },
 }
 
 export type {

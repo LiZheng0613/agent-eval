@@ -49,28 +49,41 @@ async def lifespan(app: FastAPI):
             raise RuntimeError(
                 "生产环境禁止开启 MCP_ALLOW_DEV_BYPASS：MCP 必须使用项目级 PAT"
             )
+        if settings.api_workers > 1 and settings.inline_worker_enabled:
+            raise RuntimeError(
+                "生产环境 API_WORKERS>1 时禁止 INLINE_WORKER_ENABLED=true："
+                "多进程内联消费会绕过 Worker 池配额与软排空"
+            )
     try:
         await verify_rls_runtime_role(engine)
         await control_store.connect()
         await event_bus.start()
-        try:
-            # 恢复扫描：先恢复持久化的单用例重试队列，再处理普通中断任务
-            with project_context(None, None, True):
-                await scheduler.resume_case_retries(reset_running=True)
-                recovered = await scheduler.recover_interrupted_tasks()
-                if recovered:
-                    logger.warning(
-                        "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
-                        recovered,
-                    )
-                # 兜底：进程被强杀时可能留下「任务已结束、执行仍 RUNNING」的孤儿记录
-                await scheduler.close_orphaned_executions()
-        except Exception:
-            # 启动恢复失败不能阻塞服务启动：后台轮询会继续接管中断任务。
-            logger.exception("启动恢复扫描失败，服务继续启动；后台轮询稍后重试")
-        if settings.schedule_dispatcher_enabled:
+        # Phase 3：生产 API 角色不再承载任何后台调度/清理/进程内执行；
+        # 本地开发与测试（inline_worker_enabled=true）保留既有恢复扫描，
+        # 保证单机即可运行且存量测试基座不变。
+        run_in_process_background = not (
+            settings.is_api_role and not settings.inline_worker_enabled
+        )
+        if run_in_process_background:
+            try:
+                # 恢复扫描：先恢复持久化的单用例重试队列，再处理普通中断任务
+                with project_context(None, None, True):
+                    await scheduler.resume_case_retries(reset_running=True)
+                    recovered = await scheduler.recover_interrupted_tasks()
+                    if recovered:
+                        logger.warning(
+                            "检测到 %d 个中断任务：执行中的已自动续做，终止中的已收口为已终止",
+                            recovered,
+                        )
+                    # 兜底：进程被强杀时可能留下「任务已结束、执行仍 RUNNING」的孤儿记录
+                    await scheduler.close_orphaned_executions()
+            except Exception:
+                # 启动恢复失败不能阻塞服务启动：后台轮询会继续接管中断任务。
+                logger.exception("启动恢复扫描失败，服务继续启动；后台轮询稍后重试")
+        if run_in_process_background and settings.schedule_dispatcher_enabled:
             await schedule_dispatcher.start()
-        await cleanup_dispatcher.start()
+        if run_in_process_background:
+            await cleanup_dispatcher.start()
         logger.info(
             "服务已就绪: http://%s:%s%s/docs",
             settings.host,

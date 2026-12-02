@@ -92,6 +92,10 @@ def build_distribution(
 ) -> StatusDistribution:
     distribution = StatusDistribution()
     for record in records:
+        # 排队中的用例在指标上归入 PENDING，避免运行期状态分布出现空洞。
+        if record.status == "QUEUED":
+            distribution.PENDING += 1
+            continue
         if hasattr(distribution, record.status):
             setattr(distribution, record.status, getattr(distribution, record.status) + 1)
     executed = len(records)

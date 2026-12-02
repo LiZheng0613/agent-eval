@@ -24,10 +24,12 @@ import type {
   GoldQuery,
   GraderEval,
   TestCase,
+  WorkerInfo,
 } from '../types'
 import SelectButton from '../components/SelectButton.vue'
 
 type TabKey =
+  | 'workers'
   | 'stats'
   | 'facts'
   | 'candidates'
@@ -37,6 +39,7 @@ type TabKey =
   | 'capabilities'
 
 const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
+  { value: 'workers', label: 'Worker 算力池', permission: '__admin__' },
   { value: 'stats', label: '事实统计', permission: 'stats:read' },
   { value: 'facts', label: '事实验收', permission: 'case:read' },
   { value: 'candidates', label: '候选池', permission: 'candidate:read' },
@@ -52,7 +55,11 @@ const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
 
-const TABS = computed(() => ALL_TABS.filter((item) => auth.can(item.permission)))
+const TABS = computed(() =>
+  ALL_TABS.filter((item) =>
+    item.permission === '__admin__' ? auth.isAdmin : auth.can(item.permission),
+  ),
+)
 
 function resolveTab(value: unknown): TabKey {
   const key = String(value ?? '')
@@ -867,11 +874,53 @@ async function runEvidence(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- Worker 算力池
+const workers = ref<WorkerInfo[]>([])
+const workerPool = reactive({ online: 0, draining: 0, app_version: '' })
+const workerLoading = ref(false)
+
+async function loadWorkers(): Promise<void> {
+  workerLoading.value = true
+  try {
+    const data = await api.ops.workers()
+    workers.value = data.items ?? []
+    workerPool.online = data.online
+    workerPool.draining = data.draining
+    workerPool.app_version = data.app_version
+  } finally {
+    workerLoading.value = false
+  }
+}
+
+async function drainWorker(workerId: string): Promise<void> {
+  if (!(await confirm({ title: '软排空 Worker', message: `确认让 ${workerId} 停止抢占并等待在途用例自然结束？` }))) return
+  try {
+    await api.ops.drainWorker(workerId)
+    toast.success('已写入 DRAINING 信号')
+    await loadWorkers()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function drainOldWorkers(): Promise<void> {
+  if (!workerPool.app_version) return
+  if (!(await confirm({ title: '排空旧版本 Worker', message: `将排空所有版本不等于 ${workerPool.app_version} 的 Worker？` }))) return
+  try {
+    const result = await api.ops.drainOld(workerPool.app_version)
+    toast.success(`已排空 ${(result as { drained?: string[] }).drained?.length ?? 0} 个旧 Worker`)
+    await loadWorkers()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
 // ---------------------------------------------------------------- 加载调度
 async function loadActive(): Promise<boolean> {
   loading.value = true
   try {
-    if (tab.value === 'stats') await loadStats()
+    if (tab.value === 'workers') await loadWorkers()
+    else if (tab.value === 'stats') await loadStats()
     else if (tab.value === 'facts') await loadFactCases()
     else if (tab.value === 'candidates') await loadCandidates()
     else if (tab.value === 'grader') await loadEvals()
@@ -941,6 +990,72 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         {{ item.label }}
       </button>
       <span v-if="loading" class="text-[11px] text-slate-500">加载中…</span>
+    </div>
+
+    <!-- ------------------------------------------------------- Worker 算力池 -->
+    <div v-if="tab === 'workers'" class="space-y-4">
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="card flex-1 p-4">
+          <p class="text-xs text-slate-500">在线 Worker</p>
+          <p class="mt-1 text-2xl font-semibold text-slate-900">{{ workerPool.online }}</p>
+        </div>
+        <div class="card flex-1 p-4">
+          <p class="text-xs text-slate-500">排空中</p>
+          <p class="mt-1 text-2xl font-semibold text-amber-600">{{ workerPool.draining }}</p>
+        </div>
+        <div class="card flex-1 p-4">
+          <p class="text-xs text-slate-500">当前版本</p>
+          <p class="mt-1 text-sm font-medium text-slate-900">{{ workerPool.app_version || '—' }}</p>
+        </div>
+        <button class="btn-ghost btn-xs" :disabled="workerLoading" @click="loadWorkers">刷新</button>
+        <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版本</button>
+      </div>
+      <div class="card overflow-hidden">
+        <table class="min-w-full text-left text-sm">
+          <thead>
+            <tr>
+              <th>Worker</th>
+              <th>状态</th>
+              <th>池</th>
+              <th>版本</th>
+              <th>在途</th>
+              <th>最后心跳</th>
+              <th class="text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in workers" :key="item.worker_id">
+              <td class="font-mono text-xs">{{ item.worker_id }}</td>
+              <td>
+                <span
+                  class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  :class="item.status === 'DRAINING' ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700'"
+                >
+                  {{ item.status === 'DRAINING' ? '排空中' : '运行中' }}
+                </span>
+              </td>
+              <td>{{ item.stage === 'QA' ? '测试' : item.stage === 'DEV' ? '开发' : '全部' }}</td>
+              <td class="text-xs">{{ item.version || '—' }}</td>
+              <td>{{ item.in_flight }}</td>
+              <td class="text-xs text-slate-500">{{ item.heartbeat_at || '—' }}</td>
+              <td class="text-right">
+                <button
+                  class="btn-ghost btn-xs"
+                  :disabled="item.status === 'DRAINING'"
+                  @click="drainWorker(item.worker_id)"
+                >
+                  手动排空
+                </button>
+              </td>
+            </tr>
+            <tr v-if="!workers.length">
+              <td colspan="7" class="py-8 text-center text-xs text-slate-400">
+                暂无在线 Worker（注册表 TTL 45s，进程退出后自动消失）
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- ------------------------------------------------------- 事实统计 -->

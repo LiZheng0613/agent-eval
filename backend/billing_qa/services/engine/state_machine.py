@@ -63,6 +63,7 @@ EXECUTION_FINISHED_STATUSES: frozenset[str] = frozenset(
 )
 EXECUTION_UNFINISHED_STATUSES: frozenset[str] = frozenset(
     {
+        ExecutionStatus.QUEUED.value,
         ExecutionStatus.PENDING.value,
         ExecutionStatus.RUNNING.value,
         ExecutionStatus.ABORTED.value,

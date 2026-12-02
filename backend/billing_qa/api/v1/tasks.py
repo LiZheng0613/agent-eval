@@ -60,6 +60,7 @@ from billing_qa.services.engine.chain_state import ChainRound, ChainState, deriv
 from billing_qa.services.engine.metrics import (
     compute_task_metrics,
 )
+from billing_qa.services.engine.queue import request_task_start
 from billing_qa.services.engine.schedule import (
     PLAN_TRIGGER_LOCK_SECONDS,
     clone_for_run,
@@ -249,7 +250,7 @@ async def _case_status_counts(
                 unfinished += 1
             if (
                 status is None
-                or status in {"RUNNING", "PENDING"}
+                or status in {"RUNNING", "PENDING", "QUEUED"}
                 or status in RETRYABLE_STATUSES
             ):
                 retry_failed += 1
@@ -377,7 +378,7 @@ def _case_retry_skip_reason(
     record = latest.get(case_id)
     if record is None:
         return "该用例在当前批次尚无执行记录"
-    if record.status in {"RUNNING", "PENDING"}:
+    if record.status in {"RUNNING", "PENDING", "QUEUED"}:
         return "该用例正在执行中，请稍后再试"
     if record.status not in RETRYABLE_STATUSES:
         return "该用例最近一次执行不处于可重试状态"
@@ -750,9 +751,9 @@ async def create_task(
     db.add(task)
     await db.commit()
     await db.refresh(task)
-    # 定时/周期计划注册后由后台派发；只有立即执行才在创建时启动
+    # 定时/周期计划注册后由后台派发；只有立即执行才在创建时入队
     if payload.auto_start and payload.schedule_type == TaskScheduleType.IMMEDIATE:
-        await scheduler.start(task.id)
+        await request_task_start(task.id)
         await db.refresh(task)
     # 新任务（尤其是 PENDING / SCHEDULED）也广播一次，其他已打开的任务列表无需刷新即可出现。
     await scheduler.publish_status(task.id)
@@ -869,7 +870,7 @@ async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
         await db.commit()
         await scheduler.publish_status(task.id)
         await db.refresh(run)
-        await scheduler.start(run.id)
+        await request_task_start(run.id)
         return run
     finally:
         await control_store.release_lock(lock_name, lock_token)
@@ -889,9 +890,7 @@ async def start_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messag
         return MessageResponse(message=f"已按计划立即执行一次：{run.code}")
     if task.status != TaskStatus.PENDING:
         raise ConflictError("只有等待中的任务可以启动；已完成/已终止任务请使用重跑或续做")
-    task.start_requested_at = now()
-    await db.commit()
-    started = await scheduler.start(task_id)
+    started = await request_task_start(task_id)
     if not started:
         raise ConflictError("任务已在运行中")
     return MessageResponse(message="任务已启动")
@@ -910,9 +909,7 @@ async def run_task_now(task_id: int, db: AsyncSession = Depends(get_db)) -> Task
     else:
         if task.status != TaskStatus.PENDING:
             raise ConflictError("只有等待中的任务可以立即执行；已完成/已终止任务请使用重跑或续做")
-        task.start_requested_at = now()
-        await db.commit()
-        if not await scheduler.start(task.id):
+        if not await request_task_start(task.id):
             raise ConflictError("任务已在运行中")
         run = task
     await db.refresh(run)
@@ -1231,7 +1228,7 @@ async def retry_failed(task_id: int, db: AsyncSession = Depends(get_db)) -> Mess
         # 没跑过、卡在执行中，以及失败/异常/熔断/已终止的用例都纳入重跑。
         if (
             record is None
-            or record.status in {"RUNNING", "PENDING"}
+            or record.status in {"RUNNING", "PENDING", "QUEUED"}
             or record.status in RETRYABLE_STATUSES
         ):
             targets.append(int(case_id))
@@ -1241,7 +1238,7 @@ async def retry_failed(task_id: int, db: AsyncSession = Depends(get_db)) -> Mess
     # start，并发终止会落在两者之间（终止端点看到 RUNNING 会放行，而 worker
     # 只拦 ABORTING），导致终止意图丢失、任务照跑；交由 worker 翻转后，
     # 终止端点对「已结束任务」的守卫在所有时序下都成立。
-    if not await scheduler.start(task_id, retry_failed=True):
+    if not await request_task_start(task_id, retry_failed=True):
         raise ConflictError("任务已在运行中")
     return MessageResponse(
         message=f"已提交 {len(targets)} 条失败/未完成用例的重跑（按用例取最新一次）"
@@ -1298,7 +1295,7 @@ async def resume_task(task_id: int, db: AsyncSession = Depends(get_db)) -> Messa
             "所有用例都已有最终结果，无需续做；如需重跑失败用例请使用「失败重跑」"
         )
     # 同「失败重跑」：不预写 RUNNING，由 worker 统一翻转，保证并发终止意图不丢。
-    if not await scheduler.start(task_id, resume=True):
+    if not await request_task_start(task_id, resume=True):
         raise ConflictError("任务已在运行中")
     return MessageResponse(
         message=(
@@ -1458,7 +1455,7 @@ async def retry_case(
     )
     if latest_status is None:
         raise NotFoundError("该用例在当前批次尚无执行记录")
-    if latest_status in {"RUNNING", "PENDING"}:
+    if latest_status in {"RUNNING", "PENDING", "QUEUED"}:
         raise ConflictError("该用例正在执行中，请稍后再试")
     if latest_status not in RETRYABLE_STATUSES:
         raise ConflictError("该用例最近一次执行不处于可重试状态")

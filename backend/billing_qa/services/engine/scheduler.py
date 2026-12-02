@@ -26,7 +26,7 @@ from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
 from billing_qa.core.rate_limiter import QpsLimiter
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal
+from billing_qa.db.session import SessionLocal, open_bypass_session
 from billing_qa.models.enums import (
     ControlState,
     ExecutionSource,
@@ -140,16 +140,25 @@ class BatchScheduler:
 
     def is_running(self, task_id: int) -> bool:
         worker = self._workers.get(task_id)
-        return worker is not None and not worker.done()
+        if worker is not None and not worker.done():
+            return True
+        # Phase 3：QUEUED 队列的内联消费者同样视为「任务运行中」。
+        from billing_qa.services.engine.queue import inline_runner
+
+        return inline_runner.is_running(task_id)
 
     def is_batch_running(self, task_id: int) -> bool:
         """是否有整批执行 worker 在运行（不含单用例重试队列）。"""
         worker = self._workers.get(task_id)
-        return (
+        if (
             worker is not None
             and not worker.done()
             and task_id not in self._retry_mode
-        )
+        ):
+            return True
+        from billing_qa.services.engine.queue import inline_runner
+
+        return inline_runner.is_running(task_id) and task_id not in self._retry_mode
 
     def retrying_case_ids(self, task_id: int) -> list[int]:
         """当前排队中或执行中的单用例重试 id（只反映本进程缓存）。"""
@@ -438,6 +447,79 @@ class BatchScheduler:
             self._workers[task_id] = worker
         return True
 
+    async def _enqueue_retry_requests_no_inline(
+        self,
+        task_id: int,
+        case_ids: list[int],
+        *,
+        requested_by: str | None,
+    ) -> list[int]:
+        """生产分离模式：只持久化重试请求，绝不在 API 进程启动执行器。"""
+        accepted: list[int] = []
+        stage: str | None = None
+        async with open_bypass_session() as db:
+            task = await db.scalar(
+                select(BatchTask)
+                .where(BatchTask.id == task_id)
+                .with_for_update()
+            )
+            if task is None or not task_is_run(task):
+                return []
+            state = await control_store.get_state(task_id)
+            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
+                return []
+            status = str(task.status)
+            if status == TaskStatus.RUNNING.value:
+                has_active = await db.scalar(
+                    select(CaseRetryRequest.id)
+                    .where(
+                        CaseRetryRequest.task_id == task_id,
+                        CaseRetryRequest.status.in_(["QUEUED", "RUNNING"]),
+                    )
+                    .limit(1)
+                )
+                if has_active is None:
+                    return []
+            elif status not in TASK_TERMINAL_STATUSES:
+                return []
+            for cid in case_ids:
+                try:
+                    async with db.begin_nested():
+                        db.add(
+                            CaseRetryRequest(
+                                project_id=task.project_id,
+                                task_id=task_id,
+                                case_id=cid,
+                                status="QUEUED",
+                                requested_by=requested_by,
+                            )
+                        )
+                        await db.flush()
+                except IntegrityError:
+                    continue
+                accepted.append(cid)
+            if not accepted:
+                await db.rollback()
+                return []
+            if status != TaskStatus.RUNNING.value:
+                task.status = TaskStatus.RUNNING.value
+                task.control_state = ControlState.RUNNING.value
+                task.started_at = task.started_at or now()
+                task.finished_at = None
+                task.error_message = None
+            stage = await db.scalar(
+                select(Project.stage).where(Project.id == task.project_id)
+            )
+            await db.commit()
+        if accepted:
+            await control_store.wake_stage(stage or "ALL")
+            logger.info(
+                "单用例重试已写入持久化队列，等待 Worker 消费 task=%s cases=%s",
+                task_id,
+                accepted,
+            )
+        return accepted
+
     async def retry_cases(
         self,
         task_id: int,
@@ -453,6 +535,10 @@ class BatchScheduler:
         ordered = list(dict.fromkeys(int(cid) for cid in case_ids))
         if not ordered:
             return []
+        if not settings.inline_worker_enabled:
+            return await self._enqueue_retry_requests_no_inline(
+                task_id, ordered, requested_by=requested_by
+            )
         async with self._lock(task_id):
             if self.is_batch_running(task_id):
                 return []
@@ -721,6 +807,9 @@ class BatchScheduler:
     async def shutdown(self) -> None:
         self._shutting_down = True
         try:
+            from billing_qa.services.engine.queue import inline_runner
+
+            await inline_runner.shutdown()
             tokens = dict(self._run_tokens)
             workers = list(self._workers.values())
             for worker in workers:
@@ -2801,7 +2890,7 @@ class BatchScheduler:
                         ExecutionRecord.task_id == BatchTask.id,
                     )
                     .where(
-                        ExecutionRecord.status.in_(["RUNNING", "PENDING"]),
+                        ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
                         BatchTask.status.in_(
                             [
                                 TaskStatus.COMPLETED.value,
@@ -2864,7 +2953,11 @@ class BatchScheduler:
             .where(
                 ExecutionRecord.task_id == task_id,
                 ExecutionRecord.status.in_(
-                    [ExecutionStatus.RUNNING.value, ExecutionStatus.PENDING.value]
+                    [
+                        ExecutionStatus.QUEUED.value,
+                        ExecutionStatus.RUNNING.value,
+                        ExecutionStatus.PENDING.value,
+                    ]
                 ),
             )
             .values(
@@ -2874,6 +2967,18 @@ class BatchScheduler:
                 finished_at=now(),
             )
             .returning(ExecutionRecord.id)
+        )
+        await db.execute(
+            update(CaseRetryRequest)
+            .where(
+                CaseRetryRequest.task_id == task_id,
+                CaseRetryRequest.status.in_(["QUEUED", "RUNNING"]),
+            )
+            .values(
+                status="ABORTED",
+                error_message=message,
+                finished_at=now(),
+            )
         )
         return [int(row[0]) for row in rows.all()]
 

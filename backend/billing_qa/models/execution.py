@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -36,6 +37,19 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         Index("ix_execution_started", "started_at"),
         # 数据清理按完成时间筛选过期执行
         Index("ix_execution_finished", "finished_at"),
+        # Phase 3：用例级抢占队列与租约扫描（部分索引，避免整表膨胀）
+        Index(
+            "ix_exec_claim_queue",
+            "project_stage",
+            "id",
+            postgresql_where=text("status = 'QUEUED'"),
+        ),
+        Index(
+            "ix_exec_lease_scan",
+            "status",
+            "lease_until",
+            postgresql_where=text("status = 'RUNNING'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -105,6 +119,23 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
     marked_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近标记时间")
     trace_blob_ref: Mapped[str | None] = mapped_column(
         String(512), comment="执行轨迹 .json.zst 相对路径（冷数据）"
+    )
+    # ---- Phase 3 用例级抢占与租约（R13：与 batch_task.run_token 解耦叠加）----
+    claimed_by_worker_id: Mapped[str | None] = mapped_column(
+        String(64), comment="当前抢占该用例的 Worker ID"
+    )
+    lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="用例级租约到期时间（naive，R14）"
+    )
+    reclaim_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+        comment="孤儿回收次数；达到上限收口 WORKER_LOST",
+    )
+    project_stage: Mapped[str | None] = mapped_column(
+        String(16), comment="冗余项目阶段 DEV/QA，支持单表抢占免 JOIN"
     )
 
     turns: Mapped[list[TurnTrace]] = relationship(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import time
@@ -54,6 +55,45 @@ redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
 return 1
 """
 
+# 并发槽位使用 ZSET：member=持有者(worker:execution)，score=过期时间。
+# 这样长耗时用例可续期，崩溃遗留成员会在下一次抢占时按 score 剪除，
+# 不会因为其他 Worker 续期而永久占用配额。
+_ACQUIRE_SLOT_SCRIPT = """
+local now = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local member = ARGV[4]
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local count = redis.call('ZCARD', KEYS[1])
+if count >= limit then
+    return 0
+end
+redis.call('ZADD', KEYS[1], now + ttl, member)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return 1
+"""
+
+_RENEW_SLOT_SCRIPT = """
+local now = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local member = ARGV[3]
+if not redis.call('ZSCORE', KEYS[1], member) then
+    return 0
+end
+redis.call('ZADD', KEYS[1], now + ttl, member)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return 1
+"""
+
+_RELEASE_SLOT_SCRIPT = """
+local member = ARGV[1]
+redis.call('ZREM', KEYS[1], member)
+if redis.call('ZCARD', KEYS[1]) == 0 then
+    redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
 
 class ControlStoreError(RuntimeError):
     """Redis 瞬时通信异常（用于区分「锁已易主」与「网络抖动」）。"""
@@ -74,6 +114,10 @@ class ControlStore:
         self._local_locks: dict[str, tuple[str, float]] = {}
         # 进程内已吊销 JWT jti -> 过期时刻 monotonic 秒
         self._revoked_jtis: OrderedDict[str, float] = OrderedDict()
+        # 进程内并发槽位：slot_key -> {holder: 过期 monotonic 秒}
+        self._local_slots: dict[str, dict[str, float]] = {}
+        # 进程内唤醒信号计数（Redis 不可用时的兜底）
+        self._local_wakes: dict[str, int] = {}
         self._connected = False
         self._checked = False
 
@@ -339,6 +383,222 @@ class ControlStore:
         held = self._local_locks.get(name)
         if held is not None and held[0] == token:
             self._local_locks.pop(name, None)
+
+    # ------------------------------------------------------------------ #
+    # Worker 注册表 / 唤醒信号 / 并发槽位（Phase 3）
+    # ------------------------------------------------------------------ #
+    def worker_key(self, worker_id: str) -> str:
+        return f"{settings.redis_key_prefix}workers:{worker_id}"
+
+    def _wake_key(self, stage: str) -> str:
+        return f"{settings.redis_key_prefix}wake:{(stage or 'ALL').upper()}"
+
+    def _slot_key(self, scope: str, key: int | str) -> str:
+        return f"{settings.redis_key_prefix}slot:{scope}:{key}"
+
+    async def register_worker(
+        self, worker_id: str, fields: dict[str, Any], ttl_seconds: float
+    ) -> None:
+        """写入/刷新 Worker 心跳 Hash（TTL 到期自动消失）。"""
+        key = self.worker_key(worker_id)
+        data = {
+            k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            for k, v in fields.items()
+        }
+        ttl = max(1, int(ttl_seconds))
+        if self._redis is not None:
+            try:
+                await self._redis.hset(key, mapping=data)
+                await self._redis.expire(key, ttl)
+                self._connected = True
+                return
+            except Exception as exc:
+                self._connected = False
+                logger.warning("写入 Redis Worker 注册表失败: %s", exc)
+        existing = dict(self._local_hash.get(key, {}))
+        existing.update(data)
+        self._bounded_set(self._local_hash, key, existing)
+
+    async def set_worker_status(
+        self, worker_id: str, status: str, ttl_seconds: float
+    ) -> None:
+        await self.register_worker(
+            worker_id, {"status": status, "status_changed_at": time.time()}, ttl_seconds
+        )
+
+    async def get_worker(self, worker_id: str) -> dict[str, str]:
+        key = self.worker_key(worker_id)
+        if self._redis is not None:
+            try:
+                data = await self._redis.hgetall(key)
+                self._connected = True
+                return data
+            except Exception as exc:
+                self._connected = False
+                logger.warning("读取 Redis Worker 注册表失败: %s", exc)
+        return dict(self._local_hash.get(key, {}))
+
+    async def list_workers(self) -> list[dict[str, str]]:
+        """列出在线 Worker（注册表 Hash 自带 TTL，过期即视为离线）。"""
+        if self._redis is not None:
+            try:
+                pattern = f"{settings.redis_key_prefix}workers:*"
+                workers: list[dict[str, str]] = []
+                async for key in self._redis.scan_iter(match=pattern, count=100):
+                    data = await self._redis.hgetall(key)
+                    if data:
+                        data.setdefault("worker_id", key.rsplit(":", 1)[-1])
+                        workers.append(data)
+                self._connected = True
+                return workers
+            except Exception as exc:
+                self._connected = False
+                logger.warning("扫描 Redis Worker 注册表失败: %s", exc)
+        prefix = f"{settings.redis_key_prefix}workers:"
+        return [
+            {**data, "worker_id": key[len(prefix) :]}
+            for key, data in self._local_hash.items()
+            if key.startswith(prefix)
+        ]
+
+    async def unregister_worker(self, worker_id: str) -> None:
+        key = self.worker_key(worker_id)
+        self._local_hash.pop(key, None)
+        if self._redis is not None:
+            with contextlib.suppress(Exception):
+                await self._redis.delete(key)
+
+    async def wake_stage(self, stage: str) -> None:
+        """发布队列唤醒信号；Worker 用阻塞弹出消费，避免空转轮询。"""
+        key = self._wake_key(stage)
+        if self._redis is not None:
+            try:
+                await self._redis.lpush(key, "1")
+                await self._redis.ltrim(key, 0, 999)
+                await self._redis.expire(key, 300)
+                self._connected = True
+                return
+            except Exception as exc:
+                self._connected = False
+                logger.warning("发布 Redis 队列唤醒失败: %s", exc)
+        self._local_wakes[key] = self._local_wakes.get(key, 0) + 1
+
+    async def consume_wake(self, stage: str, timeout: float) -> bool:
+        """等待唤醒信号；超时返回 False（调用方继续兜底轮询）。"""
+        key = self._wake_key(stage)
+        if self._redis is not None:
+            try:
+                result = await self._redis.brpop(key, timeout=max(1, int(timeout)))
+                self._connected = True
+                return result is not None
+            except Exception as exc:
+                self._connected = False
+                logger.warning("等待 Redis 队列唤醒失败: %s", exc)
+                return False
+        if self._local_wakes.get(key, 0) > 0:
+            self._local_wakes[key] -= 1
+            return True
+        await asyncio.sleep(min(max(timeout, 0.05), 1.0))
+        return False
+
+    async def acquire_concurrency_slot(
+        self,
+        scope: str,
+        key: int | str,
+        limit: int,
+        ttl_seconds: float,
+        holder: str,
+    ) -> bool:
+        """借出 project/environment 级并发槽位；超限返回 False。
+
+        ``holder`` 必须全局唯一（worker_id:execution_id），续期/归还原位操作，
+        崩溃遗留成员由 ZSET score 在下一次抢占时自动剪除。
+        """
+        if limit <= 0 or not holder:
+            return False
+        slot_key = self._slot_key(scope, key)
+        ttl_ms = max(1000, int(ttl_seconds * 1000))
+        if self._redis is not None:
+            try:
+                acquired = await self._redis.eval(
+                    _ACQUIRE_SLOT_SCRIPT,
+                    1,
+                    slot_key,
+                    int(time.time() * 1000),
+                    int(limit),
+                    ttl_ms,
+                    holder,
+                )
+                self._connected = True
+                return bool(acquired)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("借出 Redis 并发槽位失败（fail-closed）: %s", exc)
+                return False
+        members = self._local_slots.setdefault(slot_key, {})
+        current = time.monotonic()
+        for member, expires in list(members.items()):
+            if expires <= current:
+                members.pop(member, None)
+        if len(members) >= limit:
+            if not members:
+                self._local_slots.pop(slot_key, None)
+            return False
+        members[holder] = current + ttl_seconds
+        return True
+
+    async def renew_concurrency_slot(
+        self, scope: str, key: int | str, ttl_seconds: float, holder: str
+    ) -> bool:
+        """续期并发槽位；成员已被剪除/过期时返回 False。"""
+        if not holder:
+            return False
+        slot_key = self._slot_key(scope, key)
+        ttl_ms = max(1000, int(ttl_seconds * 1000))
+        if self._redis is not None:
+            try:
+                renewed = await self._redis.eval(
+                    _RENEW_SLOT_SCRIPT,
+                    1,
+                    slot_key,
+                    int(time.time() * 1000),
+                    ttl_ms,
+                    holder,
+                )
+                self._connected = True
+                return bool(renewed)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("续期 Redis 并发槽位失败: %s", exc)
+                return False
+        members = self._local_slots.get(slot_key, {})
+        current = time.monotonic()
+        if holder not in members or members[holder] <= current:
+            return False
+        members[holder] = current + ttl_seconds
+        return True
+
+    async def release_concurrency_slot(
+        self, scope: str, key: int | str, holder: str
+    ) -> None:
+        if not holder:
+            return
+        slot_key = self._slot_key(scope, key)
+        if self._redis is not None:
+            try:
+                await self._redis.eval(
+                    _RELEASE_SLOT_SCRIPT, 1, slot_key, holder
+                )
+                self._connected = True
+                return
+            except Exception as exc:
+                self._connected = False
+                logger.warning("归还 Redis 并发槽位失败（等待 TTL 释放）: %s", exc)
+                return
+        members = self._local_slots.get(slot_key, {})
+        members.pop(holder, None)
+        if not members:
+            self._local_slots.pop(slot_key, None)
 
     # ------------------------------------------------------------------ #
     # Token 吊销表（jti denylist）：用于退出登录立即令当前 Token 失效。

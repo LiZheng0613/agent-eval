@@ -13,6 +13,10 @@ validate_prod_security() {
         if [ "${ADMIN_PASSWORD:-}" = "admin123" ]; then
             echo "[WARN] 检测到生产环境仍配置了默认 ADMIN_PASSWORD，请尽快修改管理员密码。" >&2
         fi
+        if [ "${INLINE_WORKER_ENABLED:-false}" = "true" ] && [ "${API_WORKERS:-1}" -gt 1 ] 2>/dev/null; then
+            echo "[ERROR] 生产环境 API_WORKERS>1 时禁止 INLINE_WORKER_ENABLED=true：会绕过 Worker 池配额与软排空。" >&2
+            exit 1
+        fi
     fi
 }
 
@@ -77,13 +81,23 @@ case "${MODE}" in
                 alembic upgrade head
             fi
         fi
-        # 架构约束：任务调度器为进程内 asyncio 模型，单容器固定 --workers 1
+        # Phase 3：API 进程只承载 HTTP/MCP，多 worker 并发；执行由 worker-qa/dev 消费 QUEUED。
         exec python -m uvicorn billing_qa.main:app \
             --host "${HOST:-0.0.0.0}" \
             --port "${PORT:-8000}" \
-            --workers 1 \
+            --workers "${API_WORKERS:-2}" \
             --proxy-headers \
             --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+        ;;
+    worker)
+        validate_prod_security
+        wait_for_db target
+        exec python -m billing_qa.worker_main
+        ;;
+    cron)
+        validate_prod_security
+        wait_for_db target
+        exec python -m billing_qa.cron_main
         ;;
     init-db)
         validate_prod_security

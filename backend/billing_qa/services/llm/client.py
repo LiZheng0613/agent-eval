@@ -240,7 +240,10 @@ class LLMClient:
     def _http(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.model.timeout_seconds, connect=15.0)
+                timeout=httpx.Timeout(self.model.timeout_seconds, connect=15.0),
+                limits=httpx.Limits(
+                    max_connections=500, max_keepalive_connections=100
+                ),
             )
         return self._client
 

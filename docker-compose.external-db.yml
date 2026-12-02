@@ -13,7 +13,31 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?使用外部数据库时必须在 .env.docker 中配置 DATABASE_URL}
 
-  backend:
+  api:
+    depends_on: !reset
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?使用外部数据库时必须在 .env.docker 中配置 DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?使用外部 Redis 时必须在 .env.docker 中配置 REDIS_URL}
+
+  worker-qa:
+    depends_on: !reset
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?使用外部数据库时必须在 .env.docker 中配置 DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?使用外部 Redis 时必须在 .env.docker 中配置 REDIS_URL}
+
+  worker-dev:
+    depends_on: !reset
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?使用外部数据库时必须在 .env.docker 中配置 DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?使用外部 Redis 时必须在 .env.docker 中配置 REDIS_URL}
+
+  cron:
     depends_on: !reset
       db-init:
         condition: service_completed_successfully

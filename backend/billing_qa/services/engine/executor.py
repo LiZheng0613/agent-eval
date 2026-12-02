@@ -180,6 +180,7 @@ class CaseExecutor:
         attempt_no: int = 1,
         enable_self_check: bool = False,
         on_started: Callable[[int], Awaitable[None]] | None = None,
+        execution_id: int | None = None,
     ) -> int:
         # 任务显式指定环境时，把它固化进本次执行快照，确保快照/轨迹与实际请求一致；
         # 未指定时保留用例自身绑定，由用例快照决定。
@@ -193,15 +194,26 @@ class CaseExecutor:
                     snapshot.get("request_variables")
                 ),
             }
-        execution_id, trace_ref = await self._create_execution(
-            case_id=case_id,
-            case_version=case_version,
-            snapshot=snapshot,
-            task_id=task_id,
-            source=source,
-            environment_id=environment_id,
-            attempt_no=attempt_no,
-        )
+        if execution_id is None:
+            execution_id, trace_ref = await self._create_execution(
+                case_id=case_id,
+                case_version=case_version,
+                snapshot=snapshot,
+                task_id=task_id,
+                source=source,
+                environment_id=environment_id,
+                attempt_no=attempt_no,
+            )
+        else:
+            trace_ref = await self._adopt_execution(
+                execution_id=execution_id,
+                case_version=case_version,
+                snapshot=snapshot,
+                task_id=task_id,
+                source=source,
+                environment_id=environment_id,
+                attempt_no=attempt_no,
+            )
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
         progress = _RunProgress(task_id=task_id, trace_ref=trace_ref)
@@ -906,6 +918,85 @@ class CaseExecutor:
             # 主键在 INSERT 时已回填，无需 refresh——那会额外触发一次整行
             # SELECT 外加 turns/judges 的 selectin 空查询往返。
             return int(record.id), trace_ref
+
+    async def _adopt_execution(
+        self,
+        *,
+        execution_id: int,
+        case_version: int,
+        snapshot: dict[str, Any],
+        task_id: int | None,
+        source: str,
+        environment_id: int | None,
+        attempt_no: int,
+    ) -> str | None:
+        """接管 Worker 已抢占的 QUEUED 占位行（Phase 3）。
+
+        不新建执行记录：复用队列行主键，把它推进为 RUNNING 并写入
+        冻结快照/轨迹文件，确保一条用例只有一个执行号、批次计数不重复。
+        """
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
+            if record is None:
+                raise ValidationError(f"待执行记录不存在: {execution_id}")
+            if str(record.status) not in {
+                ExecutionStatus.QUEUED.value,
+                ExecutionStatus.RUNNING.value,
+            }:
+                raise ValidationError(
+                    f"执行记录状态不可执行: {execution_id} status={record.status}"
+                )
+            record.status = ExecutionStatus.RUNNING.value
+            record.started_at = now()
+            record.finished_at = None
+            record.error_kind = None
+            record.error_message = None
+            record.source = source
+            record.task_id = task_id
+            record.case_version = int(case_version)
+            record.attempt_no = max(1, int(attempt_no))
+            record.environment_id = environment_id or snapshot.get("environment_id")
+            record.grading_mode = str(snapshot.get("grading_mode") or "LEGACY")
+            max_turns_raw = snapshot.get("max_turns")
+            if max_turns_raw:
+                try:
+                    record.max_turns = max(
+                        1, min(int(max_turns_raw), settings.max_turns_hard_limit)
+                    )
+                except (TypeError, ValueError):
+                    record.max_turns = None
+            trace_ref: str | None = record.trace_blob_ref
+            project_id = current_project_id()
+            if project_id is None:
+                if not settings.trace_inline_fallback:
+                    raise TraceStorageError("缺少项目上下文，无法写入 Trace 冷数据")
+                record.case_snapshot = snapshot
+            else:
+                try:
+                    ref = await trace_store.save_execution_trace(
+                        project_id=int(project_id),
+                        execution_id=int(record.id),
+                        task_id=task_id,
+                        payload={
+                            "case_snapshot": snapshot,
+                            "case_version": int(case_version),
+                            "source": str(source),
+                            "created_at": now().isoformat(timespec="seconds"),
+                        },
+                        merge=False,
+                    )
+                    trace_ref = ref.ref
+                    record.trace_blob_ref = ref.ref
+                    record.case_snapshot = None
+                except TraceStorageError:
+                    if not settings.trace_inline_fallback:
+                        raise
+                    logger.warning(
+                        "Trace 落盘不可用，回退 PG 内联 execution=%s", record.id
+                    )
+                    record.case_snapshot = snapshot
+            await db.commit()
+            return trace_ref
 
     async def _bind_environment(self, execution_id: int, environment_id: int | None) -> None:
         if environment_id is None:

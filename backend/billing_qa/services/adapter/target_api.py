@@ -214,7 +214,13 @@ class TargetApiAdapter:
         mtls = self._prepare_mtls()
         if mtls:
             verify = self._build_ssl_context(mtls)
-        return httpx.AsyncClient(timeout=timeout, verify=verify)
+        return httpx.AsyncClient(
+            timeout=timeout,
+            verify=verify,
+            limits=httpx.Limits(
+                max_connections=500, max_keepalive_connections=100
+            ),
+        )
 
     @contextlib.asynccontextmanager
     async def _reused_client(self) -> AsyncIterator[httpx.AsyncClient]:

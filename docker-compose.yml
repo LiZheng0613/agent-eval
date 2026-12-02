@@ -66,6 +66,51 @@ x-backend-env: &backend-env
   MCP_RAW_MAX_BYTES: ${MCP_RAW_MAX_BYTES:-16384}
   MCP_DOWNLOAD_BASE_URL: ${MCP_DOWNLOAD_BASE_URL:-}
   FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+  # ---------- Phase 3：进程角色 / 用例级抢占 / 软排空 ----------
+  APP_ROLE: ${APP_ROLE:-api}
+  APP_VERSION: ${APP_VERSION:-dev}
+  API_WORKERS: ${API_WORKERS:-2}
+  INLINE_WORKER_ENABLED: ${INLINE_WORKER_ENABLED:-false}
+  WORKER_MAX_CONCURRENCY: ${WORKER_MAX_CONCURRENCY:-20}
+  WORKER_HEARTBEAT_TTL_SECONDS: ${WORKER_HEARTBEAT_TTL_SECONDS:-45}
+  CASE_LEASE_SECONDS: ${CASE_LEASE_SECONDS:-60}
+  CASE_LEASE_RENEW_SECONDS: ${CASE_LEASE_RENEW_SECONDS:-15}
+  CASE_HARD_TIMEOUT_SECONDS: ${CASE_HARD_TIMEOUT_SECONDS:-1200}
+  CASE_MAX_RECLAIMS: ${CASE_MAX_RECLAIMS:-2}
+  WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS:-2}
+  ENVIRONMENT_CONCURRENCY_LIMIT: ${ENVIRONMENT_CONCURRENCY_LIMIT:-10}
+  CONCURRENCY_SLOT_TTL_SECONDS: ${CONCURRENCY_SLOT_TTL_SECONDS:-90}
+
+# 四角色共享的镜像、环境与卷；各服务仅覆盖 command / 角色 / 池类型。
+x-backend-service: &backend-service
+  image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+    args:
+      APP_VERSION: ${APP_VERSION:-dev}
+      VCS_REF: ${VCS_REF:-unknown}
+  environment:
+    <<: *backend-env
+    WAIT_FOR_DB: "true"
+    AUTO_MIGRATE: "false"
+    DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    db-init:
+      condition: service_completed_successfully
+  ulimits:
+    nofile:
+      soft: 65535
+      hard: 65535
+  volumes:
+    - trace_data:/data/traces
+  networks:
+    - internal
+  logging: *default-logging
 
 services:
   postgres:
@@ -108,7 +153,7 @@ services:
       - internal
     logging: *default-logging
 
-  # 一次性数据库初始化与 Alembic 迁移容器：升级完成后退出，backend 再启动
+  # 一次性数据库初始化与 Alembic 迁移容器：升级完成后退出，API/Worker 再启动
   db-init:
     image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
     build:
@@ -130,14 +175,9 @@ services:
       - internal
     logging: *default-logging
 
-  backend:
-    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-      args:
-        APP_VERSION: ${APP_VERSION:-dev}
-        VCS_REF: ${VCS_REF:-unknown}
+  # API：只承载 HTTP / MCP，多进程并发；不启动进程内调度器与 QUEUED 消费者。
+  api:
+    <<: *backend-service
     restart: unless-stopped
     command: ["api"]
     environment:
@@ -145,15 +185,8 @@ services:
       WAIT_FOR_DB: "true"
       AUTO_MIGRATE: "false"
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      db-init:
-        condition: service_completed_successfully
-    volumes:
-      - trace_data:/data/traces
+      APP_ROLE: api
+      INLINE_WORKER_ENABLED: "false"
     healthcheck:
       test:
         - CMD
@@ -164,9 +197,53 @@ services:
       timeout: 5s
       retries: 5
       start_period: 25s
-    networks:
-      - internal
-    logging: *default-logging
+
+  # QA 池 Worker：仅抢占 project.stage=QA 的 QUEUED 用例；排空后自然退出。
+  worker-qa:
+    <<: *backend-service
+    restart: on-failure
+    command: ["worker"]
+    environment:
+      <<: *backend-env
+      WAIT_FOR_DB: "true"
+      AUTO_MIGRATE: "false"
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      APP_ROLE: worker
+      WORKER_STAGE_FILTER: QA
+      INLINE_WORKER_ENABLED: "false"
+    healthcheck:
+      disable: true
+
+  # DEV 池 Worker：仅抢占 project.stage=DEV 的 QUEUED 用例。
+  worker-dev:
+    <<: *backend-service
+    restart: on-failure
+    command: ["worker"]
+    environment:
+      <<: *backend-env
+      WAIT_FOR_DB: "true"
+      AUTO_MIGRATE: "false"
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      APP_ROLE: worker
+      WORKER_STAGE_FILTER: DEV
+      INLINE_WORKER_ENABLED: "false"
+    healthcheck:
+      disable: true
+
+  # Cron：定时派发、按项目 TTL 清理与孤儿租约回收（Redis 锁防重）。
+  cron:
+    <<: *backend-service
+    restart: unless-stopped
+    command: ["cron"]
+    environment:
+      <<: *backend-env
+      WAIT_FOR_DB: "true"
+      AUTO_MIGRATE: "false"
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      APP_ROLE: cron
+      INLINE_WORKER_ENABLED: "false"
+    healthcheck:
+      disable: true
 
   frontend:
     image: ${IMAGE_REGISTRY:-billing-qa}/frontend:${APP_VERSION:-latest}
@@ -179,11 +256,14 @@ services:
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      BACKEND_UPSTREAM: backend:8000
+      BACKEND_UPSTREAM: api:8000
     ports:
       - "${WEB_BIND_HOST:-127.0.0.1}:${WEB_PORT:-8080}:8080"
+    volumes:
+      # 零停机发布时由 release.sh 原子改写 upstream 并 nginx -s reload
+      - ./deploy/nginx/upstream_api.inc:/etc/nginx/upstreams/api_upstream.inc:ro
     depends_on:
-      backend:
+      api:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health || exit 1"]

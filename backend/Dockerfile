@@ -5,8 +5,11 @@
 # ==============================================================================
 FROM python:3.12-slim AS builder
 
+# 国内构建可通过 --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple 切换镜像源
+ARG PIP_INDEX_URL=https://pypi.org/simple
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
     PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /build
@@ -25,6 +28,8 @@ FROM python:3.12-slim AS runtime
 
 ARG APP_VERSION=dev
 ARG VCS_REF=unknown
+# 国内构建可通过 --build-arg APT_MIRROR=mirrors.tencent.com 切换 Debian 镜像源
+ARG APT_MIRROR=deb.debian.org
 
 LABEL org.opencontainers.image.title="billing-qa-backend" \
       org.opencontainers.image.description="问账智能客服批量测试平台 - 后端服务" \
@@ -38,7 +43,8 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     HOST=0.0.0.0 \
     PORT=8000
 
-RUN apt-get update && \
+RUN sed -i "s@deb.debian.org@${APT_MIRROR}@g; s@security.debian.org@${APT_MIRROR}@g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    apt-get update && \
     apt-get install -y --no-install-recommends tzdata && \
     ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime && \
     echo "${TZ}" > /etc/timezone && \

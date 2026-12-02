@@ -1,0 +1,1260 @@
+"""Phase 3：用例级抢占队列、租约续期、孤儿回收与批次原子收口。
+
+设计要点（R13 叠加、R4 QUEUED、R14 naive DateTime）：
+
+* API 只负责把待执行用例批量写成 ``execution_record.status = 'QUEUED'`` 并
+  发布 Redis 唤醒信号，不再在请求进程内启动长任务；
+* Worker 用 ``FOR UPDATE SKIP LOCKED`` 单表原子抢占，抢占成功后立即提交释放
+  连接，再切项目上下文执行；
+* 每条在途用例由后台协程每 15s 续租 60s；硬超时 1200s 落
+  ``ERROR(HARD_TIMEOUT)``；
+* 最后一条用例进入终态时按 ``task_id`` 加行锁原子收口 ``batch_task``，
+  并复用既有 ``_ensure_next_round`` 派发连续轮次。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import uuid
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from billing_qa.core.config import settings
+from billing_qa.core.context import current_project_id_var, project_context
+from billing_qa.core.control_store import control_store
+from billing_qa.core.logging import get_logger
+from billing_qa.db.base import now
+from billing_qa.db.session import open_bypass_session
+from billing_qa.models.enums import (
+    ControlState,
+    ExecutionSource,
+    ExecutionStatus,
+    TaskStatus,
+)
+from billing_qa.models.environment import Environment
+from billing_qa.models.execution import ExecutionRecord
+from billing_qa.models.task import BatchTask
+from billing_qa.models.task_retry import CaseRetryRequest
+from billing_qa.models.test_case import TestCase
+from billing_qa.models.workspace import Project
+from billing_qa.services.engine.error_policy import (
+    ERROR_KIND_ENV,
+    RETRYABLE_ERROR_KINDS,
+)
+from billing_qa.services.engine.executor import CaseExecutor
+from billing_qa.services.engine.metrics import (
+    apply_metrics_to_task,
+    compute_task_metrics,
+)
+from billing_qa.services.engine.task_state import is_run as task_is_run
+
+logger = get_logger(__name__)
+
+ACTIVE_EXEC_STATUSES = (
+    ExecutionStatus.QUEUED.value,
+    ExecutionStatus.RUNNING.value,
+    ExecutionStatus.PENDING.value,
+)
+
+
+@dataclass(slots=True)
+class ClaimedCase:
+    """Worker 原子抢占到的一条待执行用例。"""
+
+    id: int
+    project_id: int
+    task_id: int | None
+    case_id: int
+    case_version: int
+    environment_id: int | None
+    attempt_no: int
+    source: str
+    project_stage: str | None
+    project_limit: int = 1
+    environment_limit: int = 1
+
+
+def _stage_for_filter(stage_filter: str) -> str:
+    value = (stage_filter or "ALL").strip().upper()
+    return value if value in {"QA", "DEV", "ALL"} else "ALL"
+
+
+# ---------------------------------------------------------------------- #
+# 入队
+# ---------------------------------------------------------------------- #
+async def _locked_task(
+    db: AsyncSession, task_id: int
+) -> BatchTask | None:
+    return await db.scalar(
+        select(BatchTask).where(BatchTask.id == task_id).with_for_update()
+    )
+
+
+def _allowed_statuses(retry_failed: bool, resume: bool) -> set[str]:
+    if retry_failed:
+        return {
+            TaskStatus.COMPLETED.value,
+            TaskStatus.ABORTED.value,
+            TaskStatus.FAILED.value,
+        }
+    if resume:
+        return {TaskStatus.ABORTED.value, TaskStatus.FAILED.value}
+    # PENDING：普通启动；RUNNING：连续轮次/恢复重入（幂等）。
+    return {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}
+
+
+async def _enqueue_locked(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    retry_failed: bool,
+    resume: bool,
+    source: str | None,
+) -> int:
+    """在已持有任务行锁的会话内创建 QUEUED 占位行。"""
+    # 延迟导入避免 scheduler ↔ queue 的循环依赖。
+    from billing_qa.services.engine.scheduler import scheduler
+
+    case_ids = await scheduler._select_case_ids(
+        db, task, retry_failed=retry_failed, resume=resume
+    )
+    if not case_ids:
+        return 0
+
+    attempt_bases = await scheduler._attempt_bases(db, task.id)
+    versions = dict(
+        (
+            await db.execute(
+                select(TestCase.id, TestCase.current_version).where(
+                    TestCase.id.in_(case_ids)
+                )
+            )
+        ).all()
+    )
+    stage = await db.scalar(select(Project.stage).where(Project.id == task.project_id))
+
+    # 重新入队前收口上一次中断遗留的在途占位（RUNNING/PENDING），
+    # 避免新 QUEUED 与永远 RUNNING 的旧行并存导致批次无法收口。
+    await db.execute(
+        update(ExecutionRecord)
+        .where(
+            ExecutionRecord.task_id == task.id,
+            ExecutionRecord.status.in_(
+                [
+                    ExecutionStatus.RUNNING.value,
+                    ExecutionStatus.PENDING.value,
+                    ExecutionStatus.QUEUED.value,
+                ]
+            ),
+        )
+        .values(
+            status=ExecutionStatus.ABORTED.value,
+            finished_at=now(),
+            error_message="重新入队前收口在途占位",
+        )
+    )
+
+    base_source = source or (
+        ExecutionSource.RESUME.value
+        if resume
+        else ExecutionSource.RETRY.value
+        if retry_failed
+        else ExecutionSource.BATCH.value
+    )
+    queue_source = (
+        ExecutionSource.RESUME.value
+        if resume
+        else ExecutionSource.RETRY.value
+        if retry_failed
+        else base_source
+    )
+    for case_id in case_ids:
+        version = int(versions.get(case_id) or 1)
+        db.add(
+            ExecutionRecord(
+                project_id=task.project_id,
+                project_stage=stage,
+                trace_uid=str(uuid.uuid4()),
+                task_id=task.id,
+                case_id=int(case_id),
+                case_version=version,
+                case_snapshot=None,
+                environment_id=task.environment_id,
+                source=queue_source,
+                status=ExecutionStatus.QUEUED.value,
+                attempt_no=attempt_bases.get(int(case_id), 0) + 1,
+                started_at=now(),
+            )
+        )
+
+    task.status = TaskStatus.RUNNING.value
+    task.control_state = ControlState.RUNNING.value
+    task.started_at = task.started_at or now()
+    task.finished_at = None
+    task.error_message = None
+    task.total_cases = len(task.case_ids or [])
+    return len(case_ids)
+
+
+async def request_task_start(
+    task_id: int,
+    *,
+    retry_failed: bool = False,
+    resume: bool = False,
+    source: str | None = None,
+) -> bool:
+    """API 启动入口：生产走 QUEUED 队列，单机/测试复用进程内调度器。
+
+    生产 compose 将 ``INLINE_WORKER_ENABLED=false``，此时只写 QUEUED 并发布
+    Redis 唤醒，由 worker-qa/dev 抢占；本地开发与存量测试没有独立 Worker 进程，
+    复用既有进程内执行器，保证单机行为与历史断言语义完全一致。
+    """
+    if settings.inline_worker_enabled:
+        from billing_qa.services.engine.scheduler import scheduler
+
+        return await scheduler.start(
+            task_id, retry_failed=retry_failed, resume=resume
+        )
+
+    queued = 0
+    stage: str | None = None
+    async with open_bypass_session() as db:
+        task = await _locked_task(db, task_id)
+        if task is None or not task_is_run(task):
+            return False
+        if str(task.status) not in _allowed_statuses(retry_failed, resume):
+            return False
+        state = await control_store.get_state(task_id)
+        if state == ControlState.ABORTED.value:
+            return False
+        if task.start_requested_at is None:
+            task.start_requested_at = now()
+        queued = await _enqueue_locked(
+            db, task, retry_failed=retry_failed, resume=resume, source=source
+        )
+        stage = await db.scalar(
+            select(Project.stage).where(Project.id == task.project_id)
+        )
+        await db.commit()
+
+    if queued:
+        await control_store.wake_stage(stage or "ALL")
+        # 本地开发/测试没有独立 Worker 进程时，允许 API 进程内联消费；
+        # 生产 compose 将 INLINE_WORKER_ENABLED=false，仅由 worker-qa/dev 消费。
+        if settings.inline_worker_enabled:
+            inline_runner.start(task_id, stage or "ALL")
+    return bool(queued)
+
+
+async def promote_retry_requests(
+    *,
+    stage_filter: str = "ALL",
+    task_ids: list[int] | None = None,
+    limit: int = 50,
+) -> int:
+    """把持久化 ``case_retry_request`` 转成 QUEUED 用例，供任意 Worker 抢占。
+
+    生产 API 不启动进程内调度器，单用例重试只落请求行；Worker 在本函数中
+    原子领取请求并生成执行占位，随后走同一套 claim/lease/软排空链路。
+    """
+    stage = _stage_for_filter(stage_filter)
+    promoted = 0
+    stages: set[str] = set()
+    async with open_bypass_session() as db:
+        stmt = (
+            select(
+                CaseRetryRequest.id,
+                CaseRetryRequest.task_id,
+                CaseRetryRequest.case_id,
+                CaseRetryRequest.requested_by,
+                BatchTask.project_id,
+                Project.stage,
+            )
+            .join(BatchTask, CaseRetryRequest.task_id == BatchTask.id)
+            .join(Project, BatchTask.project_id == Project.id)
+            .where(
+                CaseRetryRequest.status == "QUEUED",
+                BatchTask.status == TaskStatus.RUNNING.value,
+                BatchTask.control_state != ControlState.ABORTING.value,
+            )
+            .order_by(CaseRetryRequest.id.asc())
+            .with_for_update(of=CaseRetryRequest, skip_locked=True)
+            .limit(limit)
+        )
+        if stage != "ALL":
+            stmt = stmt.where(Project.stage == stage)
+        if task_ids:
+            stmt = stmt.where(CaseRetryRequest.task_id.in_(task_ids))
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return 0
+
+        for request_id, task_id, case_id, _requested_by, project_id, _stage in rows:
+            state = await control_store.get_state(int(task_id))
+            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
+                await db.execute(
+                    update(CaseRetryRequest)
+                    .where(CaseRetryRequest.id == request_id)
+                    .values(
+                        status="ABORTED",
+                        finished_at=now(),
+                        error_message="任务终止，重试请求未执行",
+                    )
+                )
+                continue
+            active = await db.scalar(
+                select(ExecutionRecord.id)
+                .where(
+                    ExecutionRecord.task_id == task_id,
+                    ExecutionRecord.case_id == case_id,
+                    ExecutionRecord.status.in_(ACTIVE_EXEC_STATUSES),
+                )
+                .limit(1)
+            )
+            if active is not None:
+                continue
+            base = int(
+                await db.scalar(
+                    select(func.max(ExecutionRecord.attempt_no)).where(
+                        ExecutionRecord.task_id == task_id,
+                        ExecutionRecord.case_id == case_id,
+                    )
+                )
+                or 0
+            )
+            version = int(
+                await db.scalar(
+                    select(TestCase.current_version).where(TestCase.id == case_id)
+                )
+                or 1
+            )
+            await db.execute(
+                update(CaseRetryRequest)
+                .where(CaseRetryRequest.id == request_id)
+                .values(status="RUNNING", started_at=now())
+            )
+            db.add(
+                ExecutionRecord(
+                    project_id=int(project_id),
+                    project_stage=str(_stage) if _stage else None,
+                    trace_uid=str(uuid.uuid4()),
+                    task_id=int(task_id),
+                    case_id=int(case_id),
+                    case_version=version,
+                    case_snapshot=None,
+                    environment_id=await db.scalar(
+                        select(BatchTask.environment_id).where(
+                            BatchTask.id == task_id
+                        )
+                    ),
+                    source=ExecutionSource.RETRY.value,
+                    status=ExecutionStatus.QUEUED.value,
+                    attempt_no=base + 1,
+                    started_at=now(),
+                )
+            )
+            promoted += 1
+            stages.add(str(_stage or "ALL"))
+        await db.commit()
+
+    for item in stages:
+        await control_store.wake_stage(item)
+    if promoted:
+        logger.info("单用例重试请求已转 QUEUED count=%d", promoted)
+    return promoted
+
+
+async def complete_retry_request(
+    task_id: int | None, case_id: int, execution_id: int
+) -> None:
+    """执行完成后按执行终态收口对应的 RUNNING 重试请求。"""
+    if task_id is None:
+        return
+    async with open_bypass_session() as db:
+        execution_status = await db.scalar(
+            select(ExecutionRecord.status).where(ExecutionRecord.id == execution_id)
+        )
+        final = "ABORTED" if execution_status == "ABORTED" else "DONE"
+        await db.execute(
+            update(CaseRetryRequest)
+            .where(
+                CaseRetryRequest.task_id == task_id,
+                CaseRetryRequest.case_id == case_id,
+                CaseRetryRequest.status == "RUNNING",
+            )
+            .values(
+                status=final,
+                finished_at=now(),
+                error_message=None if final == "DONE" else "用例执行被终止",
+            )
+        )
+        await db.commit()
+
+
+async def abort_retry_requests(task_id: int) -> None:
+    """终止任务时一并收口尚未执行/执行中的单用例重试请求。"""
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(CaseRetryRequest)
+            .where(
+                CaseRetryRequest.task_id == task_id,
+                CaseRetryRequest.status.in_(["QUEUED", "RUNNING"]),
+            )
+            .values(
+                status="ABORTED",
+                finished_at=now(),
+                error_message="任务终止，重试请求未完成",
+            )
+        )
+        await db.commit()
+
+
+async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
+    """按 batch_task 的重试配置决定是否为 ERROR 用例再入队一次 RETRY。"""
+    async with open_bypass_session() as db:
+        record = await db.scalar(
+            select(ExecutionRecord).where(ExecutionRecord.id == claim.id)
+        )
+        if record is None or claim.task_id is None:
+            return False
+        if str(record.status) != ExecutionStatus.ERROR.value:
+            return False
+        task = await db.get(BatchTask, claim.task_id)
+        if task is None:
+            return False
+        state = await control_store.get_state(task.id)
+        if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
+            return False
+        error_kind = str(record.error_kind or "")
+        if error_kind == ERROR_KIND_ENV:
+            limit = max(
+                int(task.max_error_retries or 0) if task.retry_on_error else 0,
+                int(task.max_env_retries or 0) if task.retry_on_env_error else 0,
+            )
+        elif task.retry_on_error and error_kind in RETRYABLE_ERROR_KINDS:
+            limit = int(task.max_error_retries or 0)
+        else:
+            limit = 0
+        if limit <= 0 or int(claim.attempt_no) > limit:
+            return False
+
+        stage = await db.scalar(
+            select(Project.stage).where(Project.id == claim.project_id)
+        )
+        db.add(
+            ExecutionRecord(
+                project_id=claim.project_id,
+                project_stage=stage,
+                trace_uid=str(uuid.uuid4()),
+                task_id=claim.task_id,
+                case_id=claim.case_id,
+                case_version=claim.case_version,
+                case_snapshot=None,
+                environment_id=claim.environment_id,
+                source=ExecutionSource.RETRY.value,
+                status=ExecutionStatus.QUEUED.value,
+                attempt_no=int(claim.attempt_no) + 1,
+                started_at=now(),
+            )
+        )
+        await db.commit()
+    await control_store.wake_stage(stage or "ALL")
+    if settings.inline_worker_enabled:
+        inline_runner.start(claim.task_id, stage or "ALL")
+    return True
+
+
+# ---------------------------------------------------------------------- #
+# 抢占
+# ---------------------------------------------------------------------- #
+async def _eligible_projects(
+    db: AsyncSession, stage_filter: str, task_ids: list[int] | None
+) -> list[tuple[int, str, int]]:
+    """返回 (project_id, stage, max_concurrency)，并按当前 RUNNING 数过滤配额。"""
+    stmt = select(Project.id, Project.stage, Project.max_concurrency).where(
+        Project.is_active.is_(True)
+    )
+    if stage_filter != "ALL":
+        stmt = stmt.where(Project.stage == stage_filter)
+    projects = (await db.execute(stmt)).all()
+    if not projects:
+        return []
+    project_ids = [int(row[0]) for row in projects]
+    running_stmt = (
+        select(ExecutionRecord.project_id, func.count(ExecutionRecord.id))
+        .where(
+            ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+            ExecutionRecord.project_id.in_(project_ids),
+        )
+        .group_by(ExecutionRecord.project_id)
+    )
+    if task_ids:
+        running_stmt = running_stmt.where(ExecutionRecord.task_id.in_(task_ids))
+    running = {
+        int(project_id): int(count)
+        for project_id, count in (await db.execute(running_stmt)).all()
+    }
+    return [
+        (int(pid), str(stage or "DEV"), int(max_conc or 1))
+        for pid, stage, max_conc in projects
+        if running.get(int(pid), 0) < int(max_conc or 1)
+    ]
+
+
+async def _eligible_environments(
+    db: AsyncSession, project_ids: list[int], limit: int
+) -> set[int]:
+    if limit <= 0:
+        return set()
+    rows = (
+        await db.execute(
+            select(ExecutionRecord.environment_id, func.count(ExecutionRecord.id))
+            .where(
+                ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                ExecutionRecord.environment_id.is_not(None),
+                ExecutionRecord.project_id.in_(project_ids),
+            )
+            .group_by(ExecutionRecord.environment_id)
+        )
+    ).all()
+    used = {int(env_id): int(count) for env_id, count in rows if env_id is not None}
+    env_ids = (
+        await db.execute(
+            select(Environment.id).where(Environment.project_id.in_(project_ids))
+        )
+    ).scalars().all()
+    return {int(env_id) for env_id in env_ids if used.get(int(env_id), 0) < limit}
+
+
+async def claim_batch(
+    worker_id: str,
+    *,
+    stage_filter: str = "ALL",
+    limit: int = 1,
+    task_ids: list[int] | None = None,
+) -> list[ClaimedCase]:
+    """原子抢占 QUEUED 用例；抢占后立即提交，执行阶段使用项目作用域会话。"""
+    if limit <= 0:
+        return []
+    stage = _stage_for_filter(stage_filter)
+    async with open_bypass_session() as db:
+        projects = await _eligible_projects(db, stage, task_ids)
+        if not projects:
+            return []
+        project_ids = [pid for pid, _, _ in projects]
+        env_ids = await _eligible_environments(
+            db, project_ids, settings.environment_concurrency_limit
+        )
+        stmt = (
+            select(
+                ExecutionRecord.id,
+                ExecutionRecord.project_id,
+                ExecutionRecord.task_id,
+                ExecutionRecord.case_id,
+                ExecutionRecord.case_version,
+                ExecutionRecord.environment_id,
+                ExecutionRecord.attempt_no,
+                ExecutionRecord.source,
+                ExecutionRecord.project_stage,
+            )
+            .where(
+                ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                ExecutionRecord.project_id.in_(project_ids),
+            )
+            .order_by(ExecutionRecord.id.asc())
+            .with_for_update(skip_locked=True)
+            .limit(max(limit * 4, 8))
+        )
+        if stage != "ALL":
+            stmt = stmt.where(ExecutionRecord.project_stage == stage)
+        if task_ids:
+            stmt = stmt.where(ExecutionRecord.task_id.in_(task_ids))
+        if env_ids:
+            stmt = stmt.where(
+                (ExecutionRecord.environment_id.is_(None))
+                | (ExecutionRecord.environment_id.in_(env_ids))
+            )
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return []
+
+        claimed: list[ClaimedCase] = []
+        acquired: list[tuple[str, int]] = []
+        lease_until = now() + timedelta(seconds=max(5, settings.case_lease_seconds))
+        for row in rows:
+            if len(claimed) >= limit:
+                break
+            pid = int(row.project_id)
+            env_id = int(row.environment_id) if row.environment_id is not None else None
+            project_limit = next(
+                (max_conc for p, _, max_conc in projects if p == pid), 1
+            )
+            holder = f"{worker_id}:{row.id}"
+            if not await control_store.acquire_concurrency_slot(
+                "project",
+                pid,
+                project_limit,
+                settings.concurrency_slot_ttl_seconds,
+                holder,
+            ):
+                continue
+            acquired.append(("project", pid))
+            if env_id is not None and not await control_store.acquire_concurrency_slot(
+                "environment",
+                env_id,
+                settings.environment_concurrency_limit,
+                settings.concurrency_slot_ttl_seconds,
+                holder,
+            ):
+                await control_store.release_concurrency_slot("project", pid, holder)
+                acquired.pop()
+                continue
+            if env_id is not None:
+                acquired.append(("environment", env_id))
+            claimed.append(
+                ClaimedCase(
+                    id=int(row.id),
+                    project_id=pid,
+                    task_id=int(row.task_id) if row.task_id is not None else None,
+                    case_id=int(row.case_id),
+                    case_version=int(row.case_version),
+                    environment_id=env_id,
+                    attempt_no=int(row.attempt_no or 1),
+                    source=str(row.source or ExecutionSource.BATCH.value),
+                    project_stage=str(row.project_stage) if row.project_stage else None,
+                    project_limit=project_limit,
+                    environment_limit=settings.environment_concurrency_limit,
+                )
+            )
+
+        if not claimed:
+            return []
+        ids = [item.id for item in claimed]
+        await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id.in_(ids),
+                ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+            )
+            .values(
+                status=ExecutionStatus.RUNNING.value,
+                claimed_by_worker_id=worker_id,
+                lease_until=lease_until,
+                started_at=now(),
+            )
+        )
+        await db.commit()
+
+    for item in claimed:
+        logger.info(
+            "Worker 抢占用例 worker=%s exec=%s project=%s case=%s",
+            worker_id,
+            item.id,
+            item.project_id,
+            item.case_id,
+        )
+    return claimed
+
+
+async def renew_lease(execution_id: int, worker_id: str) -> bool:
+    async with open_bypass_session() as db:
+        result = await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id == execution_id,
+                ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                ExecutionRecord.claimed_by_worker_id == worker_id,
+            )
+            .values(
+                lease_until=now()
+                + timedelta(seconds=max(5, settings.case_lease_seconds))
+            )
+        )
+        await db.commit()
+        return bool(result.rowcount)
+
+
+async def release_slots(claim: ClaimedCase, worker_id: str) -> None:
+    holder = f"{worker_id}:{claim.id}"
+    await control_store.release_concurrency_slot(
+        "project", claim.project_id, holder
+    )
+    if claim.environment_id is not None:
+        await control_store.release_concurrency_slot(
+            "environment", claim.environment_id, holder
+        )
+
+
+async def _mark_execution_error(
+    execution_id: int, *, kind: str, message: str
+) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id == execution_id,
+                ExecutionRecord.status.in_(ACTIVE_EXEC_STATUSES),
+            )
+            .values(
+                status=ExecutionStatus.ERROR.value,
+                error_kind=kind,
+                error_message=message[:2000],
+                finished_at=now(),
+            )
+        )
+        await db.commit()
+
+
+async def _mark_hard_timeout(execution_id: int) -> None:
+    await _mark_execution_error(
+        execution_id,
+        kind="HARD_TIMEOUT",
+        message=(
+            f"用例执行超过硬超时 {settings.case_hard_timeout_seconds}s，"
+            "已保留全部已完成轮次 Trace"
+        ),
+    )
+
+
+async def _mark_missing_case(claim: ClaimedCase) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(ExecutionRecord)
+            .where(ExecutionRecord.id == claim.id)
+            .values(
+                status=ExecutionStatus.ERROR.value,
+                error_kind="BUSINESS",
+                error_message="用例不存在或已删除",
+                finished_at=now(),
+            )
+        )
+        await db.commit()
+
+
+async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
+    """执行单条已抢占用例：续租、硬超时、自动重试与终态收口。"""
+    from billing_qa.services.engine.scheduler import scheduler
+
+    stop_renew = asyncio.Event()
+
+    async def _renew_loop() -> None:
+        interval = max(1.0, float(settings.case_lease_renew_seconds))
+        holder = f"{worker_id}:{claim.id}"
+        while not stop_renew.is_set():
+            try:
+                await asyncio.wait_for(stop_renew.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            try:
+                if not await renew_lease(claim.id, worker_id):
+                    logger.warning(
+                        "用例租约续期失败（可能已被回收） exec=%s worker=%s",
+                        claim.id,
+                        worker_id,
+                    )
+                    return
+                # 并发槽位与数据库租约同步续期：长耗时用例不会跑过槽位 TTL；
+                # 进程崩溃后成员按 score 过期，由下一次抢占自动剪除。
+                renewed = await control_store.renew_concurrency_slot(
+                    "project",
+                    claim.project_id,
+                    settings.concurrency_slot_ttl_seconds,
+                    holder,
+                )
+                if not renewed:
+                    renewed = await control_store.acquire_concurrency_slot(
+                        "project",
+                        claim.project_id,
+                        claim.project_limit,
+                        settings.concurrency_slot_ttl_seconds,
+                        holder,
+                    )
+                if not renewed:
+                    logger.error(
+                        "项目并发槽位丢失且无法重新获取 project=%s exec=%s",
+                        claim.project_id,
+                        claim.id,
+                    )
+                if claim.environment_id is not None:
+                    env_renewed = await control_store.renew_concurrency_slot(
+                        "environment",
+                        claim.environment_id,
+                        settings.concurrency_slot_ttl_seconds,
+                        holder,
+                    )
+                    if not env_renewed:
+                        env_renewed = await control_store.acquire_concurrency_slot(
+                            "environment",
+                            claim.environment_id,
+                            claim.environment_limit,
+                            settings.concurrency_slot_ttl_seconds,
+                            holder,
+                        )
+                    if not env_renewed:
+                        logger.error(
+                            "环境并发槽位丢失且无法重新获取 env=%s exec=%s",
+                            claim.environment_id,
+                            claim.id,
+                        )
+            except Exception:
+                logger.exception("用例租约续期异常 exec=%s", claim.id)
+
+    renew_task = asyncio.create_task(_renew_loop())
+    with project_context(claim.project_id, claim.project_stage, False):
+        token = current_project_id_var.set(claim.project_id)
+        try:
+            snapshot, version = await scheduler._load_case_snapshot(claim.case_id)
+            if snapshot is None:
+                await _mark_missing_case(claim)
+            else:
+                executor = CaseExecutor()
+                exec_task = asyncio.create_task(
+                    executor.execute(
+                        execution_id=claim.id,
+                        case_id=claim.case_id,
+                        case_version=version or claim.case_version,
+                        snapshot=snapshot,
+                        task_id=claim.task_id,
+                        source=claim.source,
+                        environment_id=claim.environment_id,
+                        attempt_no=claim.attempt_no,
+                    )
+                )
+                done, _ = await asyncio.wait(
+                    {exec_task},
+                    timeout=max(1, int(settings.case_hard_timeout_seconds)),
+                )
+                if not done:
+                    logger.error(
+                        "用例硬超时 exec=%s timeout=%ss",
+                        claim.id,
+                        settings.case_hard_timeout_seconds,
+                    )
+                    await _mark_hard_timeout(claim.id)
+                    exec_task.cancel()
+                    await asyncio.gather(exec_task, return_exceptions=True)
+                    # CancelledError 分支会写 ABORTED；硬超时语义必须最终是 ERROR。
+                    await _mark_hard_timeout(claim.id)
+                else:
+                    exc = exec_task.exception()
+                    if exc is not None:
+                        logger.exception("用例执行任务异常 exec=%s", claim.id, exc_info=exc)
+                        await _mark_execution_error(
+                            claim.id,
+                            kind="BUSINESS",
+                            message=f"{type(exc).__name__}: {exc}",
+                        )
+        except asyncio.CancelledError:
+            # 进程退出/外部取消：尽力把占位收口为 ABORTED，避免永久 RUNNING。
+            await _mark_execution_error(
+                claim.id, kind="ABORTED", message="Worker 进程取消在途用例"
+            )
+            raise
+        except Exception as exc:
+            logger.exception("用例执行异常 exec=%s", claim.id)
+            await _mark_execution_error(
+                claim.id, kind="BUSINESS", message=f"{type(exc).__name__}: {exc}"
+            )
+        finally:
+            stop_renew.set()
+            renew_task.cancel()
+            await asyncio.gather(renew_task, return_exceptions=True)
+            await release_slots(claim, worker_id)
+            current_project_id_var.reset(token)
+
+    try:
+        await enqueue_retry_if_needed(claim)
+    except Exception:
+        logger.exception("自动重试入队失败 exec=%s", claim.id)
+    try:
+        await complete_retry_request(claim.task_id, claim.case_id, claim.id)
+    except Exception:
+        logger.exception("重试请求收口失败 exec=%s", claim.id)
+    if claim.task_id is not None:
+        try:
+            await finalize_task(claim.task_id)
+        except Exception:
+            logger.exception("批次原子收口失败 task=%s", claim.task_id)
+
+
+# ---------------------------------------------------------------------- #
+# 批次原子收口与孤儿回收
+# ---------------------------------------------------------------------- #
+async def abort_queued(task_id: int) -> int:
+    """终止流程：把尚未被抢占的 QUEUED 行收口为 ABORTED。"""
+    async with open_bypass_session() as db:
+        result = await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.task_id == task_id,
+                ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+            )
+            .values(
+                status=ExecutionStatus.ABORTED.value,
+                error_message="任务终止，排队用例未执行",
+                finished_at=now(),
+            )
+        )
+        await db.commit()
+        await abort_retry_requests(task_id)
+        return int(result.rowcount or 0)
+
+
+async def finalize_task(task_id: int) -> str | None:
+    """最后一条用例完成后原子推进 batch_task 终态（行锁 + 无活跃行）。"""
+    from billing_qa.services.engine.scheduler import scheduler
+
+    async with open_bypass_session() as db:
+        task = await _locked_task(db, task_id)
+        if task is None or not task_is_run(task):
+            return None
+        if str(task.status) != TaskStatus.RUNNING.value:
+            return str(task.status)
+        state = await control_store.get_state(task_id)
+        aborted = (
+            state in {ControlState.ABORTING.value, ControlState.ABORTED.value}
+            or str(task.control_state) == ControlState.ABORTING.value
+        )
+        if aborted:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(
+                    ExecutionRecord.task_id == task_id,
+                    ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                )
+                .values(
+                    status=ExecutionStatus.ABORTED.value,
+                    error_message="任务终止，排队用例未执行",
+                    finished_at=now(),
+                )
+            )
+        remaining = await db.scalar(
+            select(func.count(ExecutionRecord.id)).where(
+                ExecutionRecord.task_id == task_id,
+                ExecutionRecord.status.in_(ACTIVE_EXEC_STATUSES),
+            )
+        )
+        if int(remaining or 0) > 0:
+            await db.commit()
+            if aborted:
+                await abort_retry_requests(task_id)
+            return None
+
+        task.status = (
+            TaskStatus.ABORTED.value if aborted else TaskStatus.COMPLETED.value
+        )
+        task.control_state = (
+            ControlState.ABORTED.value if aborted else ControlState.FINISHED.value
+        )
+        task.finished_at = now()
+        task.error_message = None
+        metrics = await compute_task_metrics(db, task)
+        apply_metrics_to_task(task, metrics)
+        await db.commit()
+        await control_store.set_state(
+            task_id,
+            ControlState.ABORTED.value if aborted else ControlState.FINISHED.value,
+        )
+        if aborted:
+            await abort_retry_requests(task_id)
+        # 事件发布使用非 bypass 会话，必须显式带项目上下文，否则 RLS 读不到任务。
+        with project_context(task.project_id, None, False):
+            await scheduler._publish_status(task)
+
+    if not aborted:
+        try:
+            next_id = await scheduler._ensure_next_round(task_id)
+        except Exception:
+            logger.exception("连续轮次派生失败 task=%s", task_id)
+            next_id = None
+        if next_id is not None:
+            await request_task_start(next_id)
+    return task.status
+
+
+async def reclaim_orphans(
+    *, limit: int = 200, max_reclaims: int | None = None
+) -> list[int]:
+    """回收过期 RUNNING 租约：重排 QUEUED 或收口 ERROR(WORKER_LOST)。"""
+    max_reclaims = (
+        settings.case_max_reclaims if max_reclaims is None else max_reclaims
+    )
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(
+                    ExecutionRecord.id,
+                    ExecutionRecord.task_id,
+                    ExecutionRecord.reclaim_count,
+                )
+                .where(
+                    ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                    ExecutionRecord.lease_until.is_not(None),
+                    ExecutionRecord.lease_until < now(),
+                )
+                .order_by(ExecutionRecord.id.asc())
+                .with_for_update(skip_locked=True)
+                .limit(limit)
+            )
+        ).all()
+        reclaimed: list[int] = []
+        task_ids: set[int] = set()
+        for execution_id, task_id, reclaim_count in rows:
+            count = int(reclaim_count or 0)
+            if task_id is not None:
+                task_ids.add(int(task_id))
+            if count < max_reclaims:
+                await db.execute(
+                    update(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .values(
+                        status=ExecutionStatus.QUEUED.value,
+                        claimed_by_worker_id=None,
+                        lease_until=None,
+                        reclaim_count=count + 1,
+                    )
+                )
+            else:
+                await db.execute(
+                    update(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .values(
+                        status=ExecutionStatus.ERROR.value,
+                        error_kind="WORKER_LOST",
+                        error_message=(
+                            f"Worker 租约过期且已回收 {count} 次，判定 Worker 丢失"
+                        ),
+                        claimed_by_worker_id=None,
+                        lease_until=None,
+                        finished_at=now(),
+                    )
+                )
+            reclaimed.append(int(execution_id))
+        if reclaimed:
+            await db.commit()
+        else:
+            await db.rollback()
+
+    for task_id in task_ids:
+        with contextlib.suppress(Exception):
+            await finalize_task(task_id)
+    if reclaimed:
+        logger.warning("孤儿租约回收 %d 条执行记录", len(reclaimed))
+    return reclaimed
+
+
+# ---------------------------------------------------------------------- #
+# Worker 主循环：注册心跳、并发抢占、软排空
+# ---------------------------------------------------------------------- #
+class WorkerRunner:
+    """单进程 Worker：抢占 → 并发执行 → 续租 → 软排空退出。"""
+
+    def __init__(
+        self,
+        *,
+        worker_id: str | None = None,
+        stage_filter: str | None = None,
+        max_concurrency: int | None = None,
+        task_ids: list[int] | None = None,
+        register: bool = True,
+    ) -> None:
+        self.worker_id = worker_id or settings.worker_id or (
+            f"worker-{uuid.uuid4().hex[:12]}"
+        )
+        self.stage_filter = _stage_for_filter(
+            stage_filter or settings.worker_stage_filter
+        )
+        self.max_concurrency = max(
+            1, int(max_concurrency or settings.worker_max_concurrency)
+        )
+        self.task_ids = list(task_ids) if task_ids else None
+        self.register = register
+        self._in_flight: dict[int, asyncio.Task[None]] = {}
+        self._drain = asyncio.Event()
+        self._stopped = False
+        self._started_at = now().isoformat(timespec="seconds")
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self.exit_code: int | None = None
+
+    # -- 生命周期 ------------------------------------------------------ #
+    def request_drain(self) -> None:
+        """进入软排空：停止抢占，但绝不 cancel 在途用例。"""
+        if not self._drain.is_set():
+            logger.info("Worker %s 收到排空指令，等待在途用例自然终态", self.worker_id)
+            self._drain.set()
+
+    @property
+    def draining(self) -> bool:
+        return self._drain.is_set()
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._in_flight)
+
+    def _registry_payload(self, status: str) -> dict[str, Any]:
+        return {
+            "status": status,
+            "stage": self.stage_filter,
+            "version": settings.app_version,
+            "in_flight": len(self._in_flight),
+            "started_at": self._started_at,
+            "worker_id": self.worker_id,
+            "heartbeat_at": now().isoformat(timespec="seconds"),
+        }
+
+    async def _heartbeat_loop(self) -> None:
+        interval = max(2.0, float(settings.worker_heartbeat_interval_seconds))
+        while not self._stopped:
+            try:
+                # 先读远端指令再写心跳：否则本轮 ACTIVE 会覆盖 ops 刚写入的
+                # DRAINING，Worker 永远收不到排空信号。
+                if not self._drain.is_set():
+                    remote = await control_store.get_worker(self.worker_id)
+                    if str(remote.get("status") or "").upper() == "DRAINING":
+                        self.request_drain()
+                status = "DRAINING" if self._drain.is_set() else "ACTIVE"
+                await control_store.register_worker(
+                    self.worker_id,
+                    self._registry_payload(status),
+                    settings.worker_heartbeat_ttl_seconds,
+                )
+            except Exception:
+                logger.exception("Worker 心跳写入失败 worker=%s", self.worker_id)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stopped_event.wait(), timeout=interval)
+
+    async def run(self, *, once: bool = False) -> None:
+        self._stopped_event = asyncio.Event()
+        if self.register:
+            await control_store.register_worker(
+                self.worker_id,
+                self._registry_payload("ACTIVE"),
+                settings.worker_heartbeat_ttl_seconds,
+            )
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        try:
+            while True:
+                if self._stopped or (self._drain.is_set() and not self._in_flight):
+                    break
+                if self._drain.is_set():
+                    await asyncio.sleep(0.05)
+                    continue
+                capacity = self.max_concurrency - len(self._in_flight)
+                claims: list[ClaimedCase] = []
+                if capacity > 0:
+                    try:
+                        await promote_retry_requests(
+                            stage_filter=self.stage_filter,
+                            task_ids=self.task_ids,
+                            limit=max(1, capacity * 2),
+                        )
+                    except Exception:
+                        logger.exception("单用例重试请求转队列失败")
+                    claims = await claim_batch(
+                        self.worker_id,
+                        stage_filter=self.stage_filter,
+                        limit=capacity,
+                        task_ids=self.task_ids,
+                    )
+                for claim in claims:
+                    task = asyncio.create_task(
+                        _run_claimed_case(claim, self.worker_id)
+                    )
+                    self._in_flight[claim.id] = task
+                    task.add_done_callback(
+                        lambda _t, exec_id=claim.id: self._in_flight.pop(exec_id, None)
+                    )
+                if claims:
+                    await asyncio.sleep(0)
+                    continue
+                if once and not self._in_flight:
+                    break
+                if not self._in_flight and not self._drain.is_set():
+                    try:
+                        await reclaim_orphans(limit=50)
+                    except Exception:
+                        logger.exception("空闲 Worker 孤儿回收失败")
+                # 等待唤醒信号；超时后兜底轮询数据库。
+                if not self._drain.is_set():
+                    await control_store.consume_wake(
+                        self.stage_filter,
+                        max(0.2, float(settings.worker_poll_interval_seconds)),
+                    )
+                await asyncio.sleep(0)
+            if self._in_flight:
+                logger.info(
+                    "Worker %s 排空中：等待 %d 条在途用例自然终态",
+                    self.worker_id,
+                    len(self._in_flight),
+                )
+                await asyncio.gather(*self._in_flight.values(), return_exceptions=True)
+        finally:
+            self._stopped = True
+            if self._heartbeat_task is not None:
+                self._heartbeat_task.cancel()
+                await asyncio.gather(self._heartbeat_task, return_exceptions=True)
+            if self.register:
+                await control_store.unregister_worker(self.worker_id)
+            if self.task_ids:
+                for task_id in self.task_ids:
+                    with contextlib.suppress(Exception):
+                        await finalize_task(task_id)
+            # 正常排空（无论是否曾有在途用例）统一以 0 退出。
+            self.exit_code = 0
+            logger.info("Worker %s 已退出（in_flight=0）", self.worker_id)
+
+    async def stop(self) -> None:
+        self._stopped = True
+        if hasattr(self, "_stopped_event"):
+            self._stopped_event.set()
+
+
+class InlineTaskRunner:
+    """API/测试进程内的轻量消费者：仅用于本地开发与兼容存量测试。"""
+
+    def __init__(self) -> None:
+        self._tasks: dict[int, asyncio.Task[None]] = {}
+        self._runners: dict[int, WorkerRunner] = {}
+
+    def start(self, task_id: int, stage: str) -> None:
+        current = self._tasks.get(task_id)
+        if current is not None and not current.done():
+            return
+        runner = WorkerRunner(
+            stage_filter=stage,
+            task_ids=[task_id],
+            register=False,
+        )
+        self._runners[task_id] = runner
+        task = asyncio.create_task(runner.run(once=True))
+        self._tasks[task_id] = task
+
+        def _done(_t: asyncio.Task[None], tid: int = task_id) -> None:
+            self._tasks.pop(tid, None)
+            self._runners.pop(tid, None)
+
+        task.add_done_callback(_done)
+
+    def is_running(self, task_id: int) -> bool:
+        task = self._tasks.get(task_id)
+        return task is not None and not task.done()
+
+    async def shutdown(self) -> None:
+        for runner in list(self._runners.values()):
+            runner.request_drain()
+        for task in list(self._tasks.values()):
+            if not task.done():
+                task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        self._tasks.clear()
+        self._runners.clear()
+
+
+inline_runner = InlineTaskRunner()

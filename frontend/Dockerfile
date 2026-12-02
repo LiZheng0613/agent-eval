@@ -7,8 +7,10 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 
+# 国内构建可通过 --build-arg NPM_REGISTRY=https://mirrors.cloud.tencent.com/npm/ 切换镜像源
+ARG NPM_REGISTRY=https://registry.npmjs.org
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm config set registry "${NPM_REGISTRY}" && npm ci
 
 COPY . ./
 RUN npm run build
@@ -20,6 +22,8 @@ FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
 
 ARG APP_VERSION=dev
 ARG VCS_REF=unknown
+# 国内构建可通过 --build-arg APK_MIRROR=mirrors.tencent.com 切换 Alpine 镜像源
+ARG APK_MIRROR=dl-cdn.alpinelinux.org
 
 LABEL org.opencontainers.image.title="billing-qa-frontend" \
       org.opencontainers.image.description="问账智能客服批量测试平台 - 前端与反向代理" \
@@ -31,13 +35,16 @@ ENV TZ=Asia/Shanghai \
     NGINX_ENVSUBST_FILTER=BACKEND_UPSTREAM
 
 USER root
-RUN apk add --no-cache tzdata && \
+RUN sed -i "s@dl-cdn.alpinelinux.org@${APK_MIRROR}@g" /etc/apk/repositories && \
+    apk add --no-cache tzdata && \
     cp "/usr/share/zoneinfo/${TZ}" /etc/localtime && \
     echo "${TZ}" > /etc/timezone
 USER nginx
 
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
+# 默认上游；生产由 release.sh 挂载覆盖并 reload 实现蓝绿切换
+COPY nginx/upstream_api.inc /etc/nginx/upstreams/api_upstream.inc
 
 EXPOSE 8080
 

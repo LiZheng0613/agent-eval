@@ -1734,3 +1734,21 @@ export interface ProjectTokenItem {
   revoked_at: string | null
   created_at: string
 }
+
+// ---------------------------------------------------------------- Phase 3 Worker 池
+export interface WorkerInfo {
+  worker_id: string
+  status: string
+  stage: string | null
+  version: string | null
+  in_flight: number
+  started_at: string | null
+  heartbeat_at: string | null
+}
+
+export interface WorkerPoolSummary {
+  items: WorkerInfo[]
+  online: number
+  draining: number
+  app_version: string
+}

@@ -156,6 +156,33 @@ class Settings(BaseSettings):
     # 任务运行锁 TTL：多实例下实例崩溃后锁自然过期，允许其他实例接管续做
     task_run_lock_ttl_seconds: float = 60.0
 
+    # ---------- Phase 3：进程角色、用例级抢占与软排空 ----------
+    # 同一镜像四角色：api / worker / cron / init-db（由 docker-entrypoint.sh 映射）
+    app_role: str = "api"
+    app_version: str = "dev"
+    api_workers: int = 2
+    # 仅开发/测试/单机演示允许 API 进程内联消费 QUEUED；生产 compose 显式关闭。
+    inline_worker_enabled: bool = True
+    # Worker 身份与池类型：QA / DEV / ALL
+    worker_id: str = ""
+    worker_stage_filter: str = "ALL"
+    worker_max_concurrency: int = 20
+    worker_heartbeat_ttl_seconds: float = 45.0
+    worker_heartbeat_interval_seconds: float = 10.0
+    # 用例级租约：抢占后 60s 到期，后台每 15s 续租一次。
+    case_lease_seconds: int = 60
+    case_lease_renew_seconds: float = 15.0
+    # 单用例硬超时：超时落 ERROR(HARD_TIMEOUT)，保留已完成轮次 Trace。
+    case_hard_timeout_seconds: int = 1200
+    # 孤儿租约回收：最多重排 2 次，超过收口 ERROR(WORKER_LOST)。
+    case_max_reclaims: int = 2
+    # 空闲 Worker 轮询 QUEUED 的间隔（Redis 唤醒缺失时的兜底）。
+    worker_poll_interval_seconds: float = 2.0
+    # 环境级并发上限（项目级上限取 project.max_concurrency）。
+    environment_concurrency_limit: int = 10
+    # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
+    concurrency_slot_ttl_seconds: int = 90
+
     # ---------- LLM JSON 输出修复重试 ----------
     # 模型返回 200 但内容不是约定的标准化 JSON（Markdown 代码块 / 噪声 / 缺字段）时，
     # 额外携带纠错反馈重试的次数；总调用次数 = 1 + llm_json_retry_attempts。
@@ -203,6 +230,19 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in {"prod", "production"}
+
+    @property
+    def normalized_stage_filter(self) -> str:
+        value = (self.worker_stage_filter or "ALL").strip().upper()
+        return value if value in {"QA", "DEV", "ALL"} else "ALL"
+
+    @property
+    def is_api_role(self) -> bool:
+        return (self.app_role or "api").strip().lower() == "api"
+
+    @property
+    def is_worker_role(self) -> bool:
+        return (self.app_role or "").strip().lower() == "worker"
 
     @property
     def cors_origin_list(self) -> list[str]:

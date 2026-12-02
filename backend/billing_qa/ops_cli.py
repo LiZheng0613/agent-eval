@@ -1,0 +1,77 @@
+"""运维 CLI：供零停机发布脚本在 API 容器内调用。
+
+用法：
+
+    python -m billing_qa.ops_cli list
+    python -m billing_qa.ops_cli drain-old --keep-version v1.3.0
+    python -m billing_qa.ops_cli drain --worker-id worker-qa-1
+
+只操作 Redis Worker 注册表（写 DRAINING），不直接触碰在途用例。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+
+from billing_qa.core.config import settings
+from billing_qa.core.control_store import control_store
+
+
+async def _run(args: argparse.Namespace) -> int:
+    await control_store.connect()
+    try:
+        if args.command == "list":
+            for worker in await control_store.list_workers():
+                print(
+                    "\t".join(
+                        [
+                            str(worker.get("worker_id") or ""),
+                            str(worker.get("status") or ""),
+                            str(worker.get("stage") or ""),
+                            str(worker.get("version") or ""),
+                            str(worker.get("in_flight") or 0),
+                        ]
+                    )
+                )
+            return 0
+        if args.command == "drain":
+            await control_store.set_worker_status(
+                args.worker_id, "DRAINING", settings.worker_heartbeat_ttl_seconds
+            )
+            print(f"draining {args.worker_id}")
+            return 0
+        drained: list[str] = []
+        for worker in await control_store.list_workers():
+            worker_id = str(worker.get("worker_id") or "")
+            if not worker_id:
+                continue
+            if str(worker.get("version") or "") == args.keep_version:
+                continue
+            if str(worker.get("status") or "").upper() == "DRAINING":
+                continue
+            await control_store.set_worker_status(
+                worker_id, "DRAINING", settings.worker_heartbeat_ttl_seconds
+            )
+            drained.append(worker_id)
+            print(f"draining {worker_id}")
+        print(f"drained={len(drained)}")
+        return 0
+    finally:
+        await control_store.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="billing-qa 运维 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("list", help="列出在线 Worker")
+    drain = sub.add_parser("drain", help="排空指定 Worker")
+    drain.add_argument("--worker-id", required=True)
+    drain_old = sub.add_parser("drain-old", help="排空版本不等于 keep-version 的 Worker")
+    drain_old.add_argument("--keep-version", required=True)
+    args = parser.parse_args()
+    return asyncio.run(_run(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
