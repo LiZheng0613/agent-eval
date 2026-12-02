@@ -90,6 +90,10 @@ x-backend-service: &backend-service
     args:
       APP_VERSION: ${APP_VERSION:-dev}
       VCS_REF: ${VCS_REF:-unknown}
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+      APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
+      NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+      APK_MIRROR: ${APK_MIRROR:-dl-cdn.alpinelinux.org}
   environment:
     <<: *backend-env
     WAIT_FOR_DB: "true"
@@ -162,6 +166,8 @@ services:
       args:
         APP_VERSION: ${APP_VERSION:-dev}
         VCS_REF: ${VCS_REF:-unknown}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
     restart: "no"
     command: ["init-db"]
     environment:
@@ -211,8 +217,13 @@ services:
       APP_ROLE: worker
       WORKER_STAGE_FILTER: QA
       INLINE_WORKER_ENABLED: "false"
+    # worker 不暴露 HTTP，镜像级 /health 探测永远失败；用 PID 1 存活探针。
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   # DEV 池 Worker：仅抢占 project.stage=DEV 的 QUEUED 用例。
   worker-dev:
@@ -227,8 +238,13 @@ services:
       APP_ROLE: worker
       WORKER_STAGE_FILTER: DEV
       INLINE_WORKER_ENABLED: "false"
+    # worker 不暴露 HTTP，镜像级 /health 探测永远失败；用 PID 1 存活探针。
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   # Cron：定时派发、按项目 TTL 清理与孤儿租约回收（Redis 锁防重）。
   cron:
@@ -242,8 +258,13 @@ services:
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: cron
       INLINE_WORKER_ENABLED: "false"
+    # cron 不暴露 HTTP，镜像级 /health 探测永远失败；用 PID 1 存活探针。
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   frontend:
     image: ${IMAGE_REGISTRY:-billing-qa}/frontend:${APP_VERSION:-latest}
@@ -253,6 +274,8 @@ services:
       args:
         APP_VERSION: ${APP_VERSION:-dev}
         VCS_REF: ${VCS_REF:-unknown}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        APK_MIRROR: ${APK_MIRROR:-dl-cdn.alpinelinux.org}
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Asia/Shanghai}

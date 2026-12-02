@@ -1,0 +1,6 @@
+# Shell scripts must stay LF even when the repo is checked out on Windows.
+*.sh text eol=lf
+*.inc text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

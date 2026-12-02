@@ -242,6 +242,11 @@ run_worker_container() {
         --read-only \
         --tmpfs /tmp:rw,size=512m,mode=1777 \
         --ulimit nofile=65535:65535 \
+        --health-cmd "python -c 'import os; os.kill(1, 0)'" \
+        --health-interval 15s \
+        --health-timeout 5s \
+        --health-retries 3 \
+        --health-start-period 20s \
         -v "${TRACE_VOLUME}:/data/traces" \
         "${IMAGE_PREFIX}/backend:${tag}" worker
 }
