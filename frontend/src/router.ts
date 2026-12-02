@@ -7,6 +7,10 @@ import { useWorkspaceStore } from './stores/workspace'
 const projectRoutes: RouteRecordRaw[] = [
   {
     path: '',
+    redirect: { name: 'dashboard' },
+  },
+  {
+    path: 'dashboard',
     name: 'dashboard',
     component: () => import('./views/DashboardView.vue'),
     meta: { title: '测试大盘', permission: 'dashboard:read' },
