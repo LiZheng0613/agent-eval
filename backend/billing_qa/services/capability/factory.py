@@ -23,13 +23,20 @@ def build_executor(source: Any, *, transport: Any = None) -> BaseCapabilityExecu
             "数据源未配置 endpoint_url", code="INVALID_REQUEST", status_code=422
         )
     auth = _decode_auth(_field(source, "auth_config"))
-    headers = auth.get("headers") if isinstance(auth, dict) else None
+    headers: dict[str, str] | None = None
+    if isinstance(auth, dict):
+        raw_headers = auth.get("headers")
+        if isinstance(raw_headers, dict):
+            headers = {str(k): str(v) for k, v in raw_headers.items() if k}
+        elif auth.get("header") and auth.get("value") is not None:
+            # 兼容运营台提示格式 {"header": "X-API-Key", "value": "..."}
+            headers = {str(auth["header"]).strip(): str(auth["value"])}
     if kind == DataSourceKind.CYPHER_TOOL or kind == "CYPHER_TOOL":
         return CypherToolExecutor(
             endpoint,
             timeout_seconds=float(_field(source, "timeout_seconds") or 10.0),
             max_rows=int(_field(source, "max_rows") or 200),
-            headers=headers if isinstance(headers, dict) else None,
+            headers=headers,
             transport=transport,
         )
     raise CapabilityExecutorError(

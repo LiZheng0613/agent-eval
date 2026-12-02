@@ -14,7 +14,7 @@ from billing_qa.core.crypto import decrypt_value, encrypt_value
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.security import get_current_user
+from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.capability import Capability, DataSource
@@ -298,16 +298,32 @@ async def get_capability(
     dependencies=[Depends(require_permission("capability:write"))],
 )
 async def update_capability(
-    capability_id: int, payload: CapabilityUpdate, db: AsyncSession = Depends(get_db)
+    capability_id: int,
+    payload: CapabilityUpdate,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
 ) -> CapabilityOut:
     capability = await _get_capability(db, capability_id)
     updates = payload.model_dump(exclude_unset=True)
     await _ensure_source(db, updates.get("source_id"))
     versioned_fields = {"query_text", "params_schema", "param_binding", "source_id", "kind"}
-    if versioned_fields & set(updates):
+    versioned_changed = any(
+        getattr(capability, key) != updates[key]
+        for key in (versioned_fields & set(updates))
+    )
+    if versioned_changed:
         capability.version += 1
-    if updates.get("status") == "CERTIFIED":
+        # 已认证能力变更查询逻辑/数据源/参数绑定后，若未显式重认证则自动退回草稿。
+        if (
+            str(capability.status).upper() == "CERTIFIED"
+            and updates.get("status") in (None, "CERTIFIED")
+        ):
+            updates["status"] = "DRAFT"
+            capability.certified_at = None
+            capability.certified_by = None
+    if updates.get("status") == "CERTIFIED" and str(capability.status).upper() != "CERTIFIED":
         capability.certified_at = now()
+        capability.certified_by = operator
     for key, value in updates.items():
         setattr(capability, key, value)
     await db.commit()

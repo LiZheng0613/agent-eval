@@ -108,6 +108,10 @@ async function load(silent = false): Promise<boolean> {
     if (seq !== requestSeq) return false
     tasks.value = data.items
     total.value = data.total
+    if (page.value > 1 && data.items.length === 0 && data.total > 0) {
+      page.value = Math.max(1, Math.ceil(data.total / pageSize.value))
+      return await load(silent)
+    }
     return true
   } catch (exc) {
     if (seq === requestSeq && !silent) toast.error(errorMessage(exc))
@@ -139,7 +143,7 @@ function scheduleListReload(): void {
 }
 
 function applyProgress(event: TaskProgressEvent): void {
-  if (!event || event.type === 'ping') return
+  if (!event || event.type === 'ping' || event.type === 'execution_annotation') return
   const terminal = Boolean(
     event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status),
   )
@@ -256,9 +260,9 @@ function isRecurring(task: BatchTask): boolean {
   return task.schedule_type === 'DAILY' || task.schedule_type === 'WEEKLY'
 }
 
-/** 是否会派生独立执行批次：周期计划，或连续多轮任务。 */
+/** 是否会派生独立执行批次：计划类任务（含单次指定时间计划），或连续多轮任务。 */
 function hasDerivedRuns(task: BatchTask): boolean {
-  return isRecurring(task) || (task.repeat_rounds ?? 1) > 1
+  return isPlanTask(task) || (task.repeat_rounds ?? 1) > 1
 }
 
 /** 已执行批次数量：立即执行的多轮任务，首轮即任务自身，需要额外 +1。 */
@@ -585,9 +589,11 @@ onBeforeUnmount(() => {
               <td class="td">
                 <StatusPill
                   :status="
-                    item.control_state === 'ABORTING' && item.status === 'RUNNING'
-                      ? 'ABORTING'
-                      : displayStatus(item)
+                    (planWaiting(item) && !planActive(item)) || isPlanStopped(item)
+                      ? 'ABORTED'
+                      : item.control_state === 'ABORTING' && item.status === 'RUNNING'
+                        ? 'ABORTING'
+                        : displayStatus(item)
                   "
                   size="sm"
                   :label="
@@ -687,7 +693,12 @@ onBeforeUnmount(() => {
                     立即执行
                   </button>
                   <button
-                    v-if="auth.can('task:stop') && canStopPlanTask(item) && !isExecutedOneShotSchedule(item)"
+                    v-if="
+                      auth.can('task:stop') &&
+                      (item.available_actions
+                        ? item.available_actions.includes('stop_plan')
+                        : canStopPlanTask(item) && !isExecutedOneShotSchedule(item))
+                    "
                     class="btn-ghost btn-xs"
                     :disabled="isBusy(item.id)"
                     @click="stopPlan(item)"
@@ -708,7 +719,12 @@ onBeforeUnmount(() => {
                     启用计划
                   </button>
                   <button
-                    v-if="auth.can('task:create') && item.status === 'PENDING' && !isPlanTask(item)"
+                    v-if="
+                      auth.can('task:create') &&
+                      (item.available_actions
+                        ? item.available_actions.includes('start')
+                        : item.status === 'PENDING' && !isPlanTask(item))
+                    "
                     class="btn-primary btn-xs"
                     :disabled="isBusy(item.id)"
                     @click="startTask(item)"
@@ -718,9 +734,11 @@ onBeforeUnmount(() => {
                   <button
                     v-if="
                       auth.can('task:stop') &&
-                      ['RUNNING', 'PENDING'].includes(item.status) &&
-                      (!isPlanTask(item) || isExecutedOneShotSchedule(item)) &&
-                      !isContinuousPlanTask(item)
+                      (item.available_actions
+                        ? item.available_actions.includes('abort')
+                        : ['RUNNING', 'PENDING'].includes(item.status) &&
+                          (!isPlanTask(item) || isExecutedOneShotSchedule(item)) &&
+                          !isContinuousPlanTask(item))
                     "
                     class="btn-danger btn-xs"
                     :disabled="isBusy(item.id)"

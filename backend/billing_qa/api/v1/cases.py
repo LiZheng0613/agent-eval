@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -11,6 +12,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,7 +47,7 @@ from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
-from billing_qa.db.session import get_db
+from billing_qa.db.session import SessionLocal, get_db
 from billing_qa.models.enums import (
     CaseType,
     ExecutionSource,
@@ -91,6 +93,7 @@ from billing_qa.services.author import generate_case_drafts
 from billing_qa.services.engine.executor import CaseExecutor
 from billing_qa.services.facts import (
     VERIFIED_STATUSES,
+    build_verified_ledger,
     ensure_review_gate,
     find_fact,
     iter_envelope_facts,
@@ -178,14 +181,24 @@ def _enforce_case_workflow_rbac(
     *,
     existing: TestCase | None = None,
 ) -> None:
-    """防止绕过 /review 与 /freeze 接口直接写入评审结论或数据集冻结版本。"""
+    """防止绕过 /review 与 /freeze 接口直接写入评审结论、自审通过或篡改冻结版本。"""
     if "review_status" in data and data["review_status"] is not None:
         target_status = str(data["review_status"]).upper()
-        if (
-            target_status in {"APPROVED", "REJECTED"}
-            and PermissionCode.CASE_REVIEW.value not in user.permissions
-        ):
-            raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
+        current_status = (
+            str(existing.review_status or "").upper() if existing is not None else None
+        )
+        if existing is None or target_status != current_status:
+            if (
+                target_status in {"APPROVED", "REJECTED"}
+                and PermissionCode.CASE_REVIEW.value not in user.permissions
+            ):
+                raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
+            if (
+                target_status == "APPROVED"
+                and not user.is_admin
+                and (existing is None or existing.created_by == user.username)
+            ):
+                raise ForbiddenError("非系统管理员不能自审自己创建的用例")
     if "dataset_version" in data and data["dataset_version"] is not None:
         current_version = existing.dataset_version if existing is not None else None
         if (
@@ -193,6 +206,32 @@ def _enforce_case_workflow_rbac(
             and PermissionCode.CASE_FREEZE.value not in user.permissions
         ):
             raise ForbiddenError("设置或修改数据集版本需要 case:freeze 权限")
+
+
+def _validate_merged_case(
+    case: TestCase,
+    merged: dict[str, Any],
+    updates: dict[str, Any],
+) -> None:
+    """用 CaseCreate 校验更新/导入合并后的完整用例不变量，并回写归一化结果。"""
+    candidate = {**merged, "code": case.code, "case_type": case.case_type}
+    try:
+        validated = CaseCreate.model_validate(candidate)
+    except PydanticValidationError as exc:
+        first = exc.errors()[0]
+        msg = first.get("msg") or str(exc)
+        raise ValidationError(f"用例字段校验失败: {msg}") from exc
+    normalized = validated.model_dump()
+    if "turns" in updates and normalized.get("turns") is not None:
+        updates["turns"] = normalized["turns"]
+        merged["turns"] = normalized["turns"]
+    # 风险等级升高为 HIGH 或切换至契约模式时，同步自动提升 NOT_REQUIRED -> PENDING
+    if (
+        normalized.get("review_status") == "PENDING"
+        and str(merged.get("review_status") or "").upper() == "NOT_REQUIRED"
+    ):
+        updates["review_status"] = "PENDING"
+        merged["review_status"] = "PENDING"
 
 
 # ---------------------------------------------------------------------- #
@@ -699,22 +738,18 @@ async def import_cases(
 
     for record in records:
         row_no = int(record.get("__row__") or 0)
-        cleaned, row_warnings = normalize_record(record)
-        warnings.extend(row_warnings)
-        code = str(cleaned.get("code") or "").strip() or None
-
-        if code and code in seen_codes:
-            message = f"文件内用例编号重复: {code}"
-            errors.append(ImportRowError(row=row_no, message=message))
-            items.append(
-                ImportItemResult(row=row_no, code=code, action="failed", message=message)
-            )
-            continue
-        if code:
-            seen_codes.add(code)
-
+        code: str | None = None
         savepoint = await db.begin_nested()
         try:
+            cleaned, row_warnings = normalize_record(record)
+            warnings.extend(row_warnings)
+            code = str(cleaned.get("code") or "").strip() or None
+
+            if code and code in seen_codes:
+                raise ValidationError(f"文件内用例编号重复: {code}")
+            if code:
+                seen_codes.add(code)
+
             if not code:
                 raise ValidationError("缺少用例编号 code")
             cleaned = resolve_references(
@@ -726,12 +761,10 @@ async def import_cases(
             cleaned.setdefault("status", "ACTIVE")
             cleaned.setdefault("priority", "P1")
             existing = (
-                await db.execute(
-                    select(TestCase).where(
-                        TestCase.code == code, TestCase.deleted_at.is_(None)
-                    )
-                )
+                await db.execute(select(TestCase).where(TestCase.code == code))
             ).scalar_one_or_none()
+            if existing is not None and existing.deleted_at is not None:
+                raise ConflictError(f"用例编号 {code} 已被已删除的历史用例占用，请更换编号")
 
             if existing is None:
                 data = CaseCreate(**cleaned).model_dump()
@@ -743,6 +776,8 @@ async def import_cases(
                 case.current_version = 1
                 case.created_by = operator
                 case.updated_by = operator
+                if str(case.review_status).upper() == "APPROVED":
+                    case.reviewed_by = operator
                 db.add(case)
                 await db.flush()
                 await _add_revision(
@@ -780,11 +815,16 @@ async def import_cases(
                 await _validate_references(db, updates)
                 merged = {field: getattr(existing, field) for field in SNAPSHOT_FIELDS}
                 merged.update(updates)
+                _validate_merged_case(existing, merged, updates)
                 _validate_strategy(merged)
+                content_changed = any(
+                    getattr(existing, field) != updates[field]
+                    for field in (_AUTO_RETURN_FIELDS & set(updates))
+                )
                 if (
-                    "review_status" not in updates
-                    and str(existing.review_status).upper() == "APPROVED"
-                    and (_AUTO_RETURN_FIELDS & set(updates))
+                    str(existing.review_status).upper() == "APPROVED"
+                    and content_changed
+                    and str(updates.get("review_status") or "APPROVED").upper() == "APPROVED"
                 ):
                     updates["review_status"] = "PENDING"
                     updates["reviewed_by"] = None
@@ -792,6 +832,17 @@ async def import_cases(
                 ensure_review_gate(merged)
                 for key, value in updates.items():
                     setattr(existing, key, value)
+                if (
+                    "review_status" in updates
+                    and str(existing.review_status).upper() == "APPROVED"
+                    and existing.reviewed_by is None
+                ):
+                    existing.reviewed_by = operator
+                elif (
+                    "review_status" in updates
+                    and str(existing.review_status).upper() != "APPROVED"
+                ):
+                    existing.reviewed_by = None
                 existing.updated_by = operator
                 existing.current_version += 1
                 await db.flush()
@@ -1008,10 +1059,11 @@ async def freeze_case(
             "answer_envelope": case.answer_envelope,
         }
     )
-    if payload.dataset_version:
-        case.dataset_version = payload.dataset_version
+    case.dataset_version = (
+        (payload.dataset_version or "").strip() or case.dataset_version or "v1"
+    )
     case.status = "ACTIVE"
-    summary = f"冻结进数据集 {case.dataset_version or 'v1'}"
+    summary = f"冻结进数据集 {case.dataset_version}"
     if payload.note:
         summary += f"：{payload.note}"
     return await _commit_case_change(db, case, operator, summary)
@@ -1040,25 +1092,33 @@ async def update_case(
     await _validate_references(db, updates)
     merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
     merged.update(updates)
+    _validate_merged_case(case, merged, updates)
     _validate_strategy(merged)
 
-    # 已评审通过后修改契约内容（事实值、响应契约、取数计划等）时，旧评审结论失效，
-    # 自动退回待评审，避免"旧审批背书新内容"；人工显式传 review_status 时以显式值为准。
-    content_fields = _AUTO_RETURN_FIELDS
+    # 先采旧快照，确保自动退回 review_status 的变化被版本 Diff 准确记录。
+    old_snapshot = build_snapshot(case)
+    previous_review_status = str(case.review_status or "").upper()
+
+    # 仅在契约/内容字段值真正发生变化时才自动退回待评审，避免仅改名称/标签/优先级也撤销审批。
+    content_changed = any(
+        getattr(case, field) != updates[field]
+        for field in (_AUTO_RETURN_FIELDS & set(updates))
+    )
     if (
-        "review_status" not in updates
-        and str(case.review_status).upper() == "APPROVED"
-        and (content_fields & set(updates))
+        previous_review_status == "APPROVED"
+        and content_changed
+        and str(updates.get("review_status") or "APPROVED").upper() == "APPROVED"
     ):
-        case.review_status = "PENDING"
-        case.reviewed_by = None
+        updates["review_status"] = "PENDING"
         merged["review_status"] = "PENDING"
         summary = (summary + "；" if summary else "") + "内容变更，评审结论自动退回待评审"
     ensure_review_gate(merged)
 
-    old_snapshot = build_snapshot(case)
     for key, value in updates.items():
         setattr(case, key, value)
+    next_review_status = str(case.review_status or "").upper()
+    if next_review_status != previous_review_status:
+        case.reviewed_by = operator if next_review_status == "APPROVED" else None
     case.updated_by = operator
     case.current_version += 1
     new_snapshot = build_snapshot(case)
@@ -1206,13 +1266,23 @@ async def rollback_case(
     snapshot = target.snapshot or {}
     await _validate_references(db, snapshot)
     _validate_strategy(snapshot)
+    # 治理字段（review_status / dataset_version）不随回滚覆盖，防止绕过评审与冻结权限；
+    # 若回滚改变了已审批用例的内容字段，自动退回待评审并清空评审人。
+    governance_fields = {"review_status", "dataset_version"}
+    content_changed = False
     for field in SNAPSHOT_FIELDS:
-        if field in snapshot:
-            value = snapshot[field]
-            if field == "request_variables":
-                # 历史版本可能把数字存成 JSON number，回滚时统一转回字符串。
-                value = normalize_request_variables(value)
-            setattr(case, field, value)
+        if field in governance_fields or field not in snapshot:
+            continue
+        value = snapshot[field]
+        if field == "request_variables":
+            # 历史版本可能把数字存成 JSON number，回滚时统一转回字符串。
+            value = normalize_request_variables(value)
+        if field in _AUTO_RETURN_FIELDS and getattr(case, field) != value:
+            content_changed = True
+        setattr(case, field, value)
+    if content_changed and str(case.review_status or "").upper() == "APPROVED":
+        case.review_status = "PENDING"
+        case.reviewed_by = None
     case.updated_by = operator
     case.current_version += 1
     await db.flush()
@@ -1412,13 +1482,19 @@ async def compare_runs(
 
     def _cmp(path: str, label: str, old: Any, new: Any) -> None:
         if old != new:
+            if old is None:
+                change_type = "added"
+            elif new is None:
+                change_type = "removed"
+            else:
+                change_type = "modified"
             diffs.append(
                 DiffChange(
                     path=path,
                     label=label,
                     old=old,
                     new=new,
-                    change_type="modified" if old is not None and new is not None else "added",
+                    change_type=change_type,
                 )
             )
 
@@ -1466,6 +1542,12 @@ async def debug_case(
             snapshot["request_variables"] = normalize_request_variables(
                 snapshot.get("request_variables")
             )
+        # 草稿覆盖后必须重算 verified_facts，防止已删除/替换的 Must 事实从旧快照复活。
+        snapshot["verified_facts"] = (
+            build_verified_ledger(snapshot.get("answer_envelope"))
+            if str(snapshot.get("grading_mode") or "LEGACY") == "ANSWER_CONTRACT"
+            else []
+        )
     executor = CaseExecutor()
     # 先结束当前事务，避免旧快照看不到执行器新写入的记录
     await db.commit()
@@ -1532,13 +1614,26 @@ async def _collect_case_history_rows(
                 )
             ).all()
         }
-    # 同一批次内该用例的总尝试次数（含环境类自动重试）。
+    # 同一批次内该用例的总尝试次数（按 DB 全量 GROUP BY，避免 500 行分页截断偏差）。
     attempts_by_task: dict[int, int] = {}
-    for record in records:
-        if record.task_id:
-            attempts_by_task[int(record.task_id)] = (
-                attempts_by_task.get(int(record.task_id), 0) + 1
-            )
+    if task_ids:
+        attempt_conds = [
+            ExecutionRecord.case_id == case.id,
+            ExecutionRecord.task_id.in_(task_ids),
+        ]
+        if not include_sandbox:
+            attempt_conds.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
+        attempts_by_task = {
+            int(tid): int(cnt)
+            for tid, cnt in (
+                await db.execute(
+                    select(ExecutionRecord.task_id, func.count(ExecutionRecord.id))
+                    .where(*attempt_conds)
+                    .group_by(ExecutionRecord.task_id)
+                )
+            ).all()
+            if tid is not None
+        }
 
     env_ids = {record.environment_id for record in records if record.environment_id}
     env_names: dict[int, str] = {}
@@ -1712,22 +1807,35 @@ async def _collect_case_history_rows(
 
 
 async def iter_case_history_rows(
-    db: AsyncSession,
+    db: AsyncSession | None,
     case: TestCase,
     *,
     include_sandbox: bool,
     batch_size: int = 500,
 ):
-    """按 id 游标分批产出单用例历史执行行，供 JSONL 流式导出使用。"""
+    """按 id 游标分批产出单用例历史执行行，供 JSONL 流式导出使用。
+
+    ``db is None`` 时每批使用短生命周期 ``SessionLocal``，避免慢下载长时间占用连接池。
+    """
     after_id = 0
     while True:
-        rows = await _collect_case_history_rows(
-            db,
-            case,
-            include_sandbox=include_sandbox,
-            after_id=after_id,
-            limit=batch_size,
-        )
+        if db is None:
+            async with SessionLocal() as batch_db:
+                rows = await _collect_case_history_rows(
+                    batch_db,
+                    case,
+                    include_sandbox=include_sandbox,
+                    after_id=after_id,
+                    limit=batch_size,
+                )
+        else:
+            rows = await _collect_case_history_rows(
+                db,
+                case,
+                include_sandbox=include_sandbox,
+                after_id=after_id,
+                limit=batch_size,
+            )
         if not rows:
             return
         for row in rows:
@@ -1780,11 +1888,13 @@ async def export_case_executions(
     exported_at = now()
     code_part = _safe_filename_part(case.code)
     if format == "jsonl":
+        db.expunge_all()
+        await db.rollback()
         return StreamingResponse(
             iter_case_history_jsonl(
                 case,
                 iter_case_history_rows(
-                    db,
+                    None,
                     case,
                     include_sandbox=include_sandbox,
                 ),
@@ -1820,12 +1930,15 @@ async def export_case_executions(
             total_rows=row_count,
             base_url=settings.report_base_url,
         )
-    except Exception:
-        os.unlink(temp_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
         raise
+    await db.rollback()
     return FileResponse(
         temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.xlsx",
+        headers={"Access-Control-Expose-Headers": "Content-Disposition"},
         background=BackgroundTask(os.unlink, temp_path),
     )

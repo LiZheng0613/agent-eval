@@ -158,22 +158,48 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
 }
 
 /**
- * 下载导出文件：先换取 60 秒下载凭证，再交给浏览器原生下载。
- *
- * 浏览器下载管理器会边收响应边写磁盘，不需要前端把几个 G 的文件
- * 读成 Blob；也不弹出额外的保存位置选择框。
+ * 下载导出文件：带 Bearer 令牌发起 fetch，先校验 HTTP 状态并透传 4xx/5xx 业务错误，
+ * 成功后再触发浏览器下载保存，避免 422/403 错误被静默保存为损坏文件并误报成功。
  */
 export async function downloadFile(path: string, filename: string, query?: Record<string, QueryValue>): Promise<void> {
-  const ticket = await request<{ ticket: string; expires_in: number }>(
-    'POST',
-    '/auth/download-ticket',
-  )
-  const url = new URL(buildUrl(path, query), window.location.origin)
-  url.searchParams.set('ticket', ticket.ticket)
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  let response: Response
+  try {
+    response = await fetch(buildUrl(path, query), { method: 'GET', headers })
+  } catch {
+    throw new ApiError(0, 'NETWORK_ERROR', '无法连接后端服务，请确认 API 已启动')
+  }
+
+  if (!response.ok) {
+    const payload = await parseBody(response)
+    if (response.status === 401) notifyAuthExpired()
+    throw extractError(response.status, payload)
+  }
+
+  let resolvedName = filename
+  const disposition = response.headers.get('content-disposition') ?? ''
+  const utf8Match = /filename\*=UTF-8''([^;\n]+)/i.exec(disposition)
+  const plainMatch = /filename="?([^";\n]+)"?/i.exec(disposition)
+  if (utf8Match?.[1]) {
+    try {
+      resolvedName = decodeURIComponent(utf8Match[1])
+    } catch {
+      resolvedName = filename
+    }
+  } else if (plainMatch?.[1]) {
+    resolvedName = plainMatch[1]
+  }
+
+  const blob = await response.blob()
+  const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
-  anchor.href = url.toString()
-  anchor.download = filename
+  anchor.href = objectUrl
+  anchor.download = resolvedName
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
 }

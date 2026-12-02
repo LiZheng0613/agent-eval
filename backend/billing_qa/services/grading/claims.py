@@ -36,6 +36,7 @@ async def extract_claims(
     model: ModelContext | None = None,
     *,
     temperature: float = 0.0,
+    token_counter: list[int] | None = None,
 ) -> tuple[list[Claim], bool, list[str]]:
     """返回 (claims, degraded, notes)。
 
@@ -57,6 +58,8 @@ async def extract_claims(
                 json_mode=True,
                 temperature=temperature,
             )
+        if token_counter is not None:
+            token_counter.append(int(result.prompt_tokens or 0) + int(result.completion_tokens or 0))
         data = parse_json_object(result.content)
         llm_claims = _coerce_claims(data.get("claims"))
     except Exception as exc:

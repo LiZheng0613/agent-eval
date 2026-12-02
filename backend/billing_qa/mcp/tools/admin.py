@@ -55,7 +55,9 @@ async def manage_maintenance(
         data = await client.request_json(
             "POST", "/maintenance/cleanup/run", json_body=payload or {}
         )
-        dry_run = bool((payload or {}).get("dry_run", False))
+        dry_run = bool(
+            (data or {}).get("dry_run", (payload or {}).get("dry_run", False))
+        )
         return McpToolResult(
             summary=("数据清理预演完成" if dry_run else "数据清理已执行"),
             data={"cleanup": data},

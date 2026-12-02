@@ -21,6 +21,7 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.formatting.rule import ColorScaleRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -461,8 +462,10 @@ def truncate_cell(text: str) -> str:
     return text[: MAX_CELL_LENGTH - len(suffix)] + suffix
 
 
-def truncate_excerpt(text: str, limit: int = EXCERPT_LENGTH) -> str:
+def truncate_excerpt(text: str | None, limit: int = EXCERPT_LENGTH) -> str:
     """问题清单等关键页的摘录截断：短于单元格上限，保持一页可读。"""
+    if not text:
+        return ""
     if len(text) <= limit:
         return text
     suffix = "…(截断，见原始明细/JSONL)"
@@ -470,11 +473,12 @@ def truncate_excerpt(text: str, limit: int = EXCERPT_LENGTH) -> str:
 
 
 def cell_text(value: Any) -> Any:
-    """任意值 → 可安全写入单元格的值（JSON 文本化 + 截断 + 公式注入防护）。"""
+    """任意值 → 可安全写入单元格的值（JSON 文本化 + 剔除 XML 非法控制字符 + 截断 + 公式注入防护）。"""
     if isinstance(value, (dict, list)):
         value = format_json(value)
     if isinstance(value, str):
-        text = truncate_cell(value)
+        cleaned = ILLEGAL_CHARACTERS_RE.sub("", value)
+        text = truncate_cell(cleaned)
         # 防止用户内容被 Excel 识别为公式（CSV/Excel 注入防护，覆盖前导空白与制表符绕过）。
         if text.startswith(("\t", "\r")) or text.lstrip(" \t\r\n").startswith(
             ("=", "+", "-", "@")

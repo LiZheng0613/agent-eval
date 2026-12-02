@@ -174,16 +174,10 @@ export function isPlanTask(task: BatchTask | null | undefined): boolean {
   return task.schedule_type !== 'IMMEDIATE'
 }
 
-/** 计划模板容器行（周期计划或多轮定时计划），本身不承载直接执行。 */
-export function isPlanContainerTask(task: BatchTask | null | undefined): boolean {
-  if (!task) return false
-  if (task.schedule_type === 'DAILY' || task.schedule_type === 'WEEKLY') return true
-  return task.schedule_type === 'SCHEDULED' && (task.repeat_rounds ?? 1) > 1
-}
-
-/** 一次性单轮定时任务是否已进入或经历过实际执行（之后按普通执行批次对待）。 */
+/** 历史迁移前原地执行过的一次性单轮定时任务（新版本统一以 task_role=PLAN 克隆子批次）。 */
 export function isExecutedOneShotSchedule(task: BatchTask | null | undefined): boolean {
   if (!task || task.schedule_type !== 'SCHEDULED') return false
+  if (task.task_role === 'PLAN') return false
   if ((task.repeat_rounds ?? 1) > 1) return false
   return (
     Boolean(task.started_at) ||

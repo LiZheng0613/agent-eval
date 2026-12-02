@@ -8,7 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from billing_qa.mcp.client import InternalBackendClient
-from billing_qa.mcp.formatter import pagination, resource_ref, web_url
+from billing_qa.mcp.formatter import mask_payload, pagination, resource_ref, web_url
 from billing_qa.mcp.schemas import McpToolResult
 from billing_qa.mcp.tools import guarded, page_params, require
 
@@ -207,7 +207,7 @@ async def capability_and_datasource(
                 "page_size": safe_size,
             },
         )
-        items = (data or {}).get("items", [])
+        items = [mask_payload(item) for item in (data or {}).get("items", [])]
         total = int((data or {}).get("total", 0))
         return McpToolResult(
             summary=f"共 {total} 个数据源，本页 {len(items)} 个",
@@ -220,7 +220,7 @@ async def capability_and_datasource(
         data = await client.request_json("GET", f"/data-sources/{source_id}")
         return McpToolResult(
             summary=f"数据源 {data.get('code')} 详情",
-            data={"source": data},
+            data={"source": mask_payload(data)},
             web_url=web_url("/ops"),
         )
     if action == "create_source":
@@ -228,7 +228,7 @@ async def capability_and_datasource(
         data = await client.request_json("POST", "/data-sources", json_body=payload)
         return McpToolResult(
             summary=f"已创建数据源 {data.get('code')}",
-            data={"source": data},
+            data={"source": mask_payload(data)},
             web_url=web_url("/ops"),
         )
     if action == "update_source":
@@ -239,7 +239,7 @@ async def capability_and_datasource(
         )
         return McpToolResult(
             summary=f"已更新数据源 {source_id}",
-            data={"source": data},
+            data={"source": mask_payload(data)},
             web_url=web_url("/ops"),
         )
     if action == "delete_source":

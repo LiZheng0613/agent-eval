@@ -84,15 +84,37 @@ const routes: RouteRecordRaw[] = [
         path: 'settings',
         name: 'settings',
         component: () => import('./views/SettingsView.vue'),
-        meta: { title: '环境与模型', permission: 'environment:read' },
+        meta: {
+          title: '环境与模型',
+          anyPermissions: ['environment:read', 'model:read', 'maintenance:read'],
+        },
       },
       {
         path: 'ops',
         name: 'ops',
         component: () => import('./views/OpsView.vue'),
-        meta: { title: '运营后台', permission: 'stats:read' },
+        meta: {
+          title: '运营后台',
+          anyPermissions: [
+            'stats:read',
+            'case:read',
+            'candidate:read',
+            'grader:run',
+            'caliber:read',
+            'capability:read',
+          ],
+        },
       },
-      { path: 'access', redirect: '/access/users' },
+      {
+        path: 'access',
+        redirect: () => {
+          const auth = useAuthStore()
+          if (auth.can('user:read')) return '/access/users'
+          if (auth.can('role:read')) return '/access/roles'
+          if (auth.can('audit:read')) return '/access/audit'
+          return '/403'
+        },
+      },
       {
         path: 'access/users',
         name: 'access-users',
@@ -100,10 +122,9 @@ const routes: RouteRecordRaw[] = [
         meta: {
           title: '用户管理',
           nav: 'access',
-          requiresAdmin: true,
           permission: 'user:read',
           accessTab: 'users',
-          breadcrumb: [{ label: '用户与权限', to: '/access/users' }],
+          breadcrumb: [{ label: '用户与权限', to: '/access' }],
         },
       },
       {
@@ -113,10 +134,9 @@ const routes: RouteRecordRaw[] = [
         meta: {
           title: '角色权限',
           nav: 'access',
-          requiresAdmin: true,
           permission: 'role:read',
           accessTab: 'roles',
-          breadcrumb: [{ label: '用户与权限', to: '/access/users' }],
+          breadcrumb: [{ label: '用户与权限', to: '/access' }],
         },
       },
       {
@@ -126,10 +146,9 @@ const routes: RouteRecordRaw[] = [
         meta: {
           title: '审计日志',
           nav: 'access',
-          requiresAdmin: true,
           permission: 'audit:read',
           accessTab: 'audit',
-          breadcrumb: [{ label: '用户与权限', to: '/access/users' }],
+          breadcrumb: [{ label: '用户与权限', to: '/access' }],
         },
       },
     ],
@@ -155,6 +174,29 @@ export const router = createRouter({
   },
 })
 
+export function firstAccessiblePath(auth: ReturnType<typeof useAuthStore>): string {
+  if (auth.can('dashboard:read')) return '/'
+  if (auth.can('task:read')) return '/tasks'
+  if (auth.can('case:read')) return '/cases'
+  if (auth.can('prompt:read')) return '/prompts'
+  if (
+    auth.canAny([
+      'stats:read',
+      'candidate:read',
+      'grader:run',
+      'caliber:read',
+      'capability:read',
+    ])
+  ) {
+    return '/ops'
+  }
+  if (auth.can('user:read')) return '/access/users'
+  if (auth.can('role:read')) return '/access/roles'
+  if (auth.can('audit:read')) return '/access/audit'
+  if (auth.canAny(['environment:read', 'model:read', 'maintenance:read'])) return '/settings'
+  return '/403'
+}
+
 router.beforeEach(async (to) => {
   if (to.meta.public) return true
   if (!getToken()) {
@@ -176,6 +218,15 @@ router.beforeEach(async (to) => {
 
   const requiredPermission = to.meta.permission
   if (typeof requiredPermission === 'string' && !auth.can(requiredPermission)) {
+    if (to.path === '/') {
+      const fallback = firstAccessiblePath(auth)
+      if (fallback !== '/') return fallback
+    }
+    return { name: 'forbidden' }
+  }
+
+  const anyPermissions = to.meta.anyPermissions
+  if (Array.isArray(anyPermissions) && !auth.canAny(anyPermissions as string[])) {
     return { name: 'forbidden' }
   }
   return true

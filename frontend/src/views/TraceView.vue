@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
-import { buildWebSocketUrl } from '../api/client'
+import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusPill from '../components/StatusPill.vue'
@@ -396,11 +396,12 @@ function onVisibilityChange(): void {
 }
 
 function connectSocket(id: number): void {
-  if (socket || unmounted) return
+  if (socket || unmounted || !getToken()) return
   try {
     const ws = new WebSocket(buildWebSocketUrl(`/ws/executions/${id}`))
     socket = ws
     ws.onopen = () => {
+      if (socket !== ws) return
       live.value = true
       reconnectAttempts = 0
       livePhase.value = { phase: null, turnIndex: null }
@@ -409,6 +410,7 @@ function connectSocket(id: number): void {
       // 服务端会立即发送 snapshot；按快照差异决定是否补拉，正常情况省一次全量请求。
     }
     ws.onmessage = (message) => {
+      if (socket !== ws) return
       lastMessageAt = Date.now()
       try {
         const event = JSON.parse(String(message.data)) as ExecutionProgressEvent
@@ -418,6 +420,7 @@ function connectSocket(id: number): void {
       }
     }
     ws.onerror = () => {
+      if (socket !== ws) return
       try {
         ws.close()
       } catch {
@@ -425,14 +428,13 @@ function connectSocket(id: number): void {
       }
     }
     ws.onclose = (event) => {
+      if (socket !== ws) return
       clearWatchdog()
-      if (socket === ws) {
-        socket = null
-        live.value = false
-      }
+      socket = null
+      live.value = false
       // 鉴权失败 / 无权限 / 执行不存在时重连也不会成功，交给页面手动刷新或重新登录。
       if (event.code === 4401) {
-        window.dispatchEvent(new CustomEvent('auth:expired'))
+        notifyAuthExpired()
         clearFallback()
         return
       }
@@ -451,7 +453,7 @@ function connectSocket(id: number): void {
 }
 
 function scheduleReconnect(): void {
-  if (unmounted || reconnectTimer !== null) return
+  if (unmounted || reconnectTimer !== null || !getToken()) return
   if (!executionActive.value) return
   // 与任务详情同口径的指数退避，避免后端重启期间固定频率重连。
   const delay = Math.min(1_000 * 2 ** reconnectAttempts, 30_000)
@@ -471,6 +473,8 @@ function disconnectSocket(): void {
   }
   reconnectAttempts = 0
   if (socket) {
+    socket.onopen = null
+    socket.onmessage = null
     socket.onclose = null
     socket.onerror = null
     socket.close()

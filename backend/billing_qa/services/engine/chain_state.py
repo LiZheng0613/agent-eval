@@ -13,8 +13,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import NamedTuple
 
+from billing_qa.services.engine.state_machine import TASK_TERMINAL_STATUSES
+
 # 轮次终态（含失败 / 终止），用于统计已收口轮次
-TERMINAL_ROUND_STATUSES = frozenset({"COMPLETED", "FAILED", "ABORTED"})
+TERMINAL_ROUND_STATUSES = TASK_TERMINAL_STATUSES
 
 
 class ChainRound(NamedTuple):

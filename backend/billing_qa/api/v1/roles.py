@@ -65,6 +65,11 @@ async def get_role_api(
     )
 
 
+def _request_meta(request: Request) -> tuple[str | None, str | None]:
+    ip = request.client.host if request.client else None
+    return ip, request.headers.get("user-agent")
+
+
 @router.post("", response_model=RoleDetail, status_code=201, summary="创建角色")
 async def create_role_api(
     payload: RoleCreate,
@@ -72,6 +77,7 @@ async def create_role_api(
     actor: CurrentUser = Depends(require_permission("role:write")),
     db: AsyncSession = Depends(get_db),
 ) -> RoleDetail:
+    ip, user_agent = _request_meta(request)
     role = await create_role(
         db,
         code=payload.code,
@@ -80,6 +86,8 @@ async def create_role_api(
         data_scope=payload.data_scope,
         permission_codes=payload.permission_codes,
         actor=actor,
+        ip=ip,
+        user_agent=user_agent,
         path=request.url.path,
     )
     detail = await get_role_detail(db, role.id)
@@ -97,6 +105,7 @@ async def update_role_api(
     actor: CurrentUser = Depends(require_permission("role:write")),
     db: AsyncSession = Depends(get_db),
 ) -> RoleDetail:
+    ip, user_agent = _request_meta(request)
     await update_role(
         db,
         role_id=role_id,
@@ -105,6 +114,8 @@ async def update_role_api(
         data_scope=payload.data_scope,
         status=payload.status,
         actor=actor,
+        ip=ip,
+        user_agent=user_agent,
         path=request.url.path,
     )
     detail = await get_role_detail(db, role_id)
@@ -122,11 +133,14 @@ async def set_role_permissions_api(
     actor: CurrentUser = Depends(require_permission("role:write")),
     db: AsyncSession = Depends(get_db),
 ) -> RoleDetail:
+    ip, user_agent = _request_meta(request)
     await set_role_permissions(
         db,
         role_id=role_id,
         permission_codes=payload.permission_codes,
         actor=actor,
+        ip=ip,
+        user_agent=user_agent,
         path=request.url.path,
     )
     detail = await get_role_detail(db, role_id)
@@ -143,7 +157,15 @@ async def delete_role_api(
     actor: CurrentUser = Depends(require_permission("role:write")),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    await delete_role(db, role_id=role_id, actor=actor, path=request.url.path)
+    ip, user_agent = _request_meta(request)
+    await delete_role(
+        db,
+        role_id=role_id,
+        actor=actor,
+        ip=ip,
+        user_agent=user_agent,
+        path=request.url.path,
+    )
 
 
 @router.get("/permissions/catalog", response_model=list[PermissionOut], summary="权限目录")

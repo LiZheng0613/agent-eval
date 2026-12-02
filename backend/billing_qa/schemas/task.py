@@ -89,6 +89,12 @@ class TaskScheduleUpdate(BaseModel):
     schedule_weekdays: list[int] | None = None
     active: bool | None = None
 
+    @model_validator(mode="after")
+    def _validate_plan_schedule_type(self) -> TaskScheduleUpdate:
+        if self.schedule_type == TaskScheduleType.IMMEDIATE:
+            raise ValueError("定时计划不支持调整为立即执行（IMMEDIATE）")
+        return self
+
 
 class TaskRuntimeUpdate(BaseModel):
     """运行中任务的动态配置：下一轮/下一次尝试立即生效。"""

@@ -3128,12 +3128,14 @@ async def _seed_audit_logs(
     for index, spec in enumerate(specs):
         exists = (
             await db.execute(
-                select(SysAuditLog.id).where(
+                select(SysAuditLog.id)
+                .where(
                     SysAuditLog.actor_username == spec["actor"],
                     SysAuditLog.action == spec["action"],
                     SysAuditLog.resource == spec["resource"],
                     SysAuditLog.resource_id == spec["resource_id"],
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if exists is not None:

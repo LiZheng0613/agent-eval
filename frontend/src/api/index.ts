@@ -44,9 +44,15 @@ import type {
   HealthCheckResult,
   JudgeStrategy,
   LoginResponse,
+  MaintenanceCleanupPreview,
+  MaintenanceCleanupResult,
+  MaintenanceRetentionPolicy,
+  MaintenanceRunItem,
   MessageResponse,
   ModelConfig,
+  ModelConnectionType,
   ModelPayload,
+  ModelRole,
   ModelTestResult,
   NotificationItem,
   OpenCodeCatalog,
@@ -218,7 +224,8 @@ export const api = {
   // ---------------------------------------------------------------- 模型
   models: {
     list: (query?: {
-      role?: 'SIMULATOR' | 'JUDGE'
+      role?: ModelRole
+      connection_type?: ModelConnectionType
       is_active?: boolean
       keyword?: string
       page?: number
@@ -666,6 +673,15 @@ export const api = {
     facts: (query?: { case_id?: number; since?: string; until?: string; all_time?: boolean }) =>
       http.get<FactStatItem[]>('/stats/facts', query),
     datasets: () => http.get<DatasetStatItem[]>('/stats/datasets'),
+  },
+
+  // ---------------------------------------------------------------- 数据治理
+  maintenance: {
+    retention: () => http.get<MaintenanceRetentionPolicy>('/maintenance/retention'),
+    previewCleanup: () => http.post<MaintenanceCleanupPreview>('/maintenance/cleanup/preview'),
+    runCleanup: (payload: { dry_run?: boolean; categories?: string[] | null }) =>
+      http.post<MaintenanceCleanupResult>('/maintenance/cleanup/run', payload),
+    runs: (limit = 20) => http.get<MaintenanceRunItem[]>('/maintenance/runs', { limit }),
   },
 }
 

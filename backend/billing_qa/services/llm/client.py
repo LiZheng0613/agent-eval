@@ -517,8 +517,14 @@ class LLMClient:
                 data = self._unwrap_data(_safe_json(response, "OpenCode 消息响应"))
             finally:
                 try:
-                    await client.delete(f"{base}/session/{session_id}", params=params)
-                except httpx.HTTPError:
+                    await asyncio.wait_for(
+                        client.delete(
+                            f"{base}/session/{session_id}",
+                            params=params,
+                        ),
+                        timeout=3.0,
+                    )
+                except (TimeoutError, httpx.HTTPError):
                     logger.debug("清理 OpenCode session 失败: %s", session_id)
 
         info = data.get("info") or {}
@@ -595,8 +601,8 @@ class LLMClient:
             finally:
                 # 裁判调用是一次性的，尽量清理 session，避免 serve 侧堆积。
                 try:
-                    await client.delete(f"{base}/api/session/{session_id}")
-                except httpx.HTTPError:
+                    await client.delete(f"{base}/api/session/{session_id}", timeout=3.0)
+                except (TimeoutError, httpx.HTTPError):
                     logger.debug("清理 OpenCode session 失败: %s", session_id)
 
         if not content.strip():

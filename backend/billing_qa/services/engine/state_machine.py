@@ -1,4 +1,14 @@
-"""端到端任务与执行状态机：集中维护状态集合、计划/批次边界与合法跃迁口径。"""
+"""端到端任务与执行状态机：集中维护角色口径、状态集合与收口规则。
+
+所有模块（models / task_state / chain_state / metrics / scheduler / schedule / tasks）
+统一从本模块读取状态常量与公共收口函数，避免多处维护产生漂移。
+
+角色约定（与数据库 ``batch_task.task_role`` 一致）：
+- ``PLAN``（``SCHEDULED`` / ``DAILY`` / ``WEEKLY``）：计划配置行，永不原地执行，
+  每次触发均克隆独立 ``RUN`` 子批次（1 轮 ``SCHEDULED`` 亦克隆子批次，并在派发后
+  标记计划行为 ``COMPLETED``）。
+- ``RUN``（``IMMEDIATE`` 及计划克隆出的子批次）：实际执行批次。
+"""
 
 from __future__ import annotations
 
@@ -7,8 +17,26 @@ from typing import Any
 from billing_qa.models.enums import (
     ControlState,
     ExecutionStatus,
+    TaskRole,
     TaskScheduleType,
     TaskStatus,
+)
+
+# ------------------------------------------------------------------ #
+# 角色与调度类型集合
+# ------------------------------------------------------------------ #
+PLAN_SCHEDULE_TYPES: frozenset[str] = frozenset(
+    {
+        TaskScheduleType.SCHEDULED.value,
+        TaskScheduleType.DAILY.value,
+        TaskScheduleType.WEEKLY.value,
+    }
+)
+PERIODIC_SCHEDULE_TYPES: frozenset[str] = frozenset(
+    {TaskScheduleType.DAILY.value, TaskScheduleType.WEEKLY.value}
+)
+CHAIN_ROOT_SCHEDULE_TYPES: frozenset[str] = frozenset(
+    {TaskScheduleType.IMMEDIATE.value, TaskScheduleType.SCHEDULED.value}
 )
 
 # ------------------------------------------------------------------ #
@@ -20,54 +48,6 @@ TASK_ACTIVE_STATUSES: frozenset[str] = frozenset(
 TASK_TERMINAL_STATUSES: frozenset[str] = frozenset(
     {TaskStatus.COMPLETED.value, TaskStatus.ABORTED.value, TaskStatus.FAILED.value}
 )
-TASK_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
-    TaskStatus.SCHEDULED.value: frozenset(
-        {
-            TaskStatus.SCHEDULED.value,
-            TaskStatus.PENDING.value,
-            TaskStatus.COMPLETED.value,
-            TaskStatus.ABORTED.value,
-        }
-    ),
-    TaskStatus.PENDING.value: frozenset(
-        {
-            TaskStatus.PENDING.value,
-            TaskStatus.RUNNING.value,
-            TaskStatus.COMPLETED.value,
-            TaskStatus.ABORTED.value,
-            TaskStatus.FAILED.value,
-        }
-    ),
-    TaskStatus.RUNNING.value: frozenset(
-        {
-            TaskStatus.RUNNING.value,
-            TaskStatus.COMPLETED.value,
-            TaskStatus.ABORTED.value,
-            TaskStatus.FAILED.value,
-        }
-    ),
-    TaskStatus.COMPLETED.value: frozenset(
-        {
-            TaskStatus.COMPLETED.value,
-            TaskStatus.RUNNING.value,  # 失败重跑 / 单用例重试
-            TaskStatus.SCHEDULED.value,  # 周期计划重新激活
-        }
-    ),
-    TaskStatus.ABORTED.value: frozenset(
-        {
-            TaskStatus.ABORTED.value,
-            TaskStatus.RUNNING.value,  # 续做 / 失败重跑 / 单用例重试
-            TaskStatus.SCHEDULED.value,  # 定时计划重新激活
-        }
-    ),
-    TaskStatus.FAILED.value: frozenset(
-        {
-            TaskStatus.FAILED.value,
-            TaskStatus.RUNNING.value,  # 续做 / 失败重跑 / 单用例重试
-            TaskStatus.SCHEDULED.value,  # 定时计划重新激活
-        }
-    ),
-}
 
 # ------------------------------------------------------------------ #
 # 执行记录状态集合（finished 与 unfinished 严格互补）
@@ -101,46 +81,45 @@ EXECUTION_RETRYABLE_STATUSES: frozenset[str] = frozenset(
     }
 )
 
-PERIODIC_SCHEDULE_TYPES: frozenset[str] = frozenset(
-    {TaskScheduleType.DAILY.value, TaskScheduleType.WEEKLY.value}
-)
 
-
-def is_plan_container(task: Any) -> bool:
-    """是否为「计划模板容器行」（本身不直接承载用例执行）。
-
-    - ``DAILY`` / ``WEEKLY``：永远是计划容器，每次触发克隆子批次；
-    - ``SCHEDULED`` 且 ``repeat_rounds > 1``：多轮定时计划的根行同样只做配置容器，
-      第 1 轮起克隆独立子批次；
-    - ``SCHEDULED`` 且 ``repeat_rounds <= 1``：一次性单轮计划到点原地执行，不是容器；
-    - ``IMMEDIATE``：立即执行批次（含立即多轮第 1 轮），不是容器。
-    """
+def task_role_of(task: Any) -> str:
+    """推导任务角色：显式 ``task_role`` 优先，否则按调度类型回退。"""
+    role = getattr(task, "task_role", None)
+    if role in {TaskRole.PLAN.value, TaskRole.RUN.value}:
+        return str(role)
     schedule_type = str(getattr(task, "schedule_type", "") or TaskScheduleType.IMMEDIATE.value)
-    if schedule_type in PERIODIC_SCHEDULE_TYPES:
-        return True
-    if schedule_type == TaskScheduleType.SCHEDULED.value:
-        return max(1, int(getattr(task, "repeat_rounds", 1) or 1)) > 1
-    return False
+    return TaskRole.PLAN.value if schedule_type in PLAN_SCHEDULE_TYPES else TaskRole.RUN.value
 
 
-def is_executed_one_shot_schedule(task: Any) -> bool:
-    """一次性单轮定时任务是否已进入或经历过实际执行。"""
-    schedule_type = str(getattr(task, "schedule_type", "") or "")
-    if schedule_type != TaskScheduleType.SCHEDULED.value:
+def is_plan_task(task: Any) -> bool:
+    """是否为计划配置行（PLAN，不直接承载用例执行）。"""
+    return task_role_of(task) == TaskRole.PLAN.value
+
+
+def is_run_task(task: Any) -> bool:
+    """是否为可执行批次行（RUN）。"""
+    return not is_plan_task(task)
+
+
+def is_chain_root_task(task: Any) -> bool:
+    """连续多轮链的根：立即执行多轮任务或指定时间多轮计划行（不含周期计划）。"""
+    if getattr(task, "schedule_source_id", None) is not None:
         return False
-    if max(1, int(getattr(task, "repeat_rounds", 1) or 1)) > 1:
+    schedule_type = str(getattr(task, "schedule_type", "") or TaskScheduleType.IMMEDIATE.value)
+    if schedule_type not in CHAIN_ROOT_SCHEDULE_TYPES:
         return False
-    return getattr(task, "started_at", None) is not None or str(
-        getattr(task, "status", "") or ""
-    ) in {TaskStatus.RUNNING.value, TaskStatus.COMPLETED.value, TaskStatus.FAILED.value}
+    return max(1, int(getattr(task, "repeat_rounds", 1) or 1)) > 1
 
 
-def can_transition_task_status(current: str, target: str) -> bool:
-    """判断任务状态跃迁是否在状态机允许集合内。"""
-    allowed = TASK_ALLOWED_TRANSITIONS.get(str(current))
-    if allowed is None:
-        return True
-    return str(target) in allowed
+def control_state_for_status(status: str) -> str:
+    """把任务终态/运行态映射为对应的 control_state。"""
+    if status == TaskStatus.COMPLETED.value:
+        return ControlState.FINISHED.value
+    if status == TaskStatus.ABORTED.value:
+        return ControlState.ABORTED.value
+    if status == TaskStatus.FAILED.value:
+        return ControlState.FAILED.value
+    return ControlState.RUNNING.value
 
 
 def resolve_case_retry_outcome(

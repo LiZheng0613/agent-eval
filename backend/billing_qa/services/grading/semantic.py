@@ -34,6 +34,7 @@ async def enhance_degraded_facts(
     answer: str,
     model: ModelContext | None,
     confidence_threshold: float = DEFAULT_CONFIDENCE,
+    token_counter: list[int] | None = None,
 ) -> list[str]:
     """只对 degraded 的 text/boolean 事实做保守语义判定；返回诊断备注。"""
     notes: list[str] = []
@@ -46,7 +47,9 @@ async def enhance_degraded_facts(
         factor = expected_map.get(str(outcome.fact_id))
         if factor is None:
             continue
-        verdict = await _equivalence(factor, answer, model, confidence_threshold)
+        verdict = await _equivalence(
+            factor, answer, model, confidence_threshold, token_counter=token_counter
+        )
         if verdict is None:
             continue
         if verdict:
@@ -70,6 +73,7 @@ async def judge_relevance(
     facts: list[FactAtom],
     model: ModelContext | None,
     confidence_threshold: float = DEFAULT_CONFIDENCE,
+    token_counter: list[int] | None = None,
 ) -> bool | None:
     """返回 True/False；无法判断或置信度不足时返回 None。"""
     if model is None or not (answer or "").strip():
@@ -78,7 +82,7 @@ async def judge_relevance(
     prompt = RELEVANCE_USER.format(
         question=question or "（未提供）", answer=answer, facts=fact_lines
     )
-    data = await _chat_json(model, RELEVANCE_SYSTEM, prompt)
+    data = await _chat_json(model, RELEVANCE_SYSTEM, prompt, token_counter=token_counter)
     if data is None:
         return None
     value = data.get("relevant")
@@ -95,6 +99,8 @@ async def _equivalence(
     answer: str,
     model: ModelContext,
     confidence_threshold: float,
+    *,
+    token_counter: list[int] | None = None,
 ) -> bool | None:
     prompt = SEMANTIC_EQUIVALENCE_USER.format(
         label=fact.label or fact.id,
@@ -102,7 +108,9 @@ async def _equivalence(
         expected=_expected_text(fact),
         answer=answer,
     )
-    data = await _chat_json(model, SEMANTIC_EQUIVALENCE_SYSTEM, prompt)
+    data = await _chat_json(
+        model, SEMANTIC_EQUIVALENCE_SYSTEM, prompt, token_counter=token_counter
+    )
     if data is None:
         return None
     value = data.get("equivalent")
@@ -114,7 +122,13 @@ async def _equivalence(
     return value
 
 
-async def _chat_json(model: ModelContext, system: str, user: str) -> dict[str, Any] | None:
+async def _chat_json(
+    model: ModelContext,
+    system: str,
+    user: str,
+    *,
+    token_counter: list[int] | None = None,
+) -> dict[str, Any] | None:
     try:
         async with LLMClient(model) as client:
             result = await client.chat(
@@ -125,6 +139,8 @@ async def _chat_json(model: ModelContext, system: str, user: str) -> dict[str, A
                 json_mode=True,
                 temperature=0.0,
             )
+        if token_counter is not None:
+            token_counter.append(int(result.prompt_tokens or 0) + int(result.completion_tokens or 0))
         data = parse_json_object(result.content)
     except Exception as exc:
         logger.warning("语义判定降级: %s", exc)

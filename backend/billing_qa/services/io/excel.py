@@ -7,6 +7,7 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -78,10 +79,11 @@ MAX_CELL_LENGTH = 32000
 
 
 def _safe_excel_value(value: Any) -> Any:
-    """序列化并防护 Excel 公式注入与超长单元格截断。"""
+    """序列化并防护 XML 非法控制字符、Excel 公式注入与超长单元格截断。"""
     if isinstance(value, (dict, list)):
         value = json.dumps(value, ensure_ascii=False)
     if isinstance(value, str):
+        value = ILLEGAL_CHARACTERS_RE.sub("", value)
         if len(value) > MAX_CELL_LENGTH:
             suffix = "…(已截断)"
             value = value[: MAX_CELL_LENGTH - len(suffix)] + suffix

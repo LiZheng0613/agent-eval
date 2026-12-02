@@ -2,12 +2,14 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
+import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { matchesAnyKeyword } from '../utils/search'
 import AccessTabs from './AccessTabs.vue'
 import type { Permission, Role, RoleDetail } from '../types'
 
 const toast = useToastStore()
+const auth = useAuthStore()
 
 const roles = ref<Role[]>([])
 const permissions = ref<Permission[]>([])
@@ -35,8 +37,10 @@ const GROUP_DEFS = [
       'stats',
     ],
   },
-  { key: 'system', label: '用户与系统', modules: ['user', 'role', 'audit'] },
+  { key: 'system', label: '用户与系统', modules: ['user', 'role', 'audit', 'maintenance'] },
 ]
+
+const KNOWN_MODULES = new Set(GROUP_DEFS.flatMap((g) => g.modules))
 
 const roleIcons: Record<string, string> = {
   SYSTEM_ADMIN: 'M12 3l7 4v5c0 4.4-3 8.4-7 9-4-.6-7-4.6-7-9V7l7-4Z',
@@ -50,8 +54,8 @@ function errorMessage(exc: unknown): string {
   return exc instanceof ApiError ? exc.message : '操作失败，请稍后重试'
 }
 
-const groups = computed(() =>
-  GROUP_DEFS.map((group) => {
+const groups = computed(() => {
+  const mapped = GROUP_DEFS.map((group) => {
     const items = permissions.value.filter(
       (item) =>
         group.modules.includes(item.module) &&
@@ -59,8 +63,36 @@ const groups = computed(() =>
     )
     const selected = items.filter((item) => selectedCodes.value.includes(item.code)).length
     return { ...group, items, selected, total: items.length }
-  }).filter((group) => group.items.length > 0),
-)
+  }).filter((group) => group.items.length > 0)
+
+  const extraItems = permissions.value.filter(
+    (item) =>
+      !KNOWN_MODULES.has(item.module) &&
+      matchesAnyKeyword(search.value, [item.name, item.code]),
+  )
+  if (extraItems.length > 0) {
+    const selected = extraItems.filter((item) => selectedCodes.value.includes(item.code)).length
+    mapped.push({
+      key: 'other',
+      label: '其他权限',
+      modules: [...new Set(extraItems.map((item) => item.module))],
+      items: extraItems,
+      selected,
+      total: extraItems.length,
+    })
+  }
+  return mapped
+})
+
+const canWriteRole = computed(() => auth.can('role:write'))
+const isReadOnly = computed(() => isAdminRole.value || !canWriteRole.value)
+const hasUnsavedChanges = computed(() => {
+  if (!selectedRole.value) return false
+  const orig = [...selectedRole.value.permission_codes].sort()
+  const curr = [...selectedCodes.value].sort()
+  if (orig.length !== curr.length) return true
+  return orig.some((code, idx) => code !== curr[idx])
+})
 
 const totalSelected = computed(() => selectedCodes.value.length)
 const progress = computed(() =>
@@ -221,7 +253,14 @@ onMounted(async () => {
     <div class="min-w-0">
       <div class="flex flex-wrap items-center gap-1.5">
         <p class="text-[14px] font-semibold text-ink">{{ selectedRole.name }}</p>
-        <span class="rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[8px] font-semibold text-indigo-700">内置</span>
+        <span
+          v-if="selectedRole.is_system"
+          class="rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[8px] font-semibold text-indigo-700"
+        >内置</span>
+        <span
+          v-else
+          class="rounded-full border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[8px] font-semibold text-slate-600"
+        >自定义</span>
         <span class="rounded-full border border-line bg-slate-50 px-1.5 py-0.5 text-[8px] text-slate-500">{{ selectedRole.user_count }} 个用户</span>
       </div>
       <p class="mt-0.5 font-mono text-[9px] text-slate-400">{{ selectedRole.code }}</p>
@@ -239,7 +278,7 @@ onMounted(async () => {
     </div>
     <div class="flex flex-none items-center gap-1.5">
       <button class="btn btn-xs btn-ghost" @click="selectRole(selectedRole.id)">重置</button>
-      <button class="btn btn-xs btn-primary" :disabled="saving || isAdminRole" @click="save">保存</button>
+      <button v-if="canWriteRole" class="btn btn-xs btn-primary" :disabled="saving || isReadOnly" @click="save">保存</button>
     </div>
   </div>
 
@@ -264,7 +303,7 @@ onMounted(async () => {
           <p class="text-[11px] font-semibold text-ink">{{ group.label }}</p>
           <p class="text-[8.5px] text-slate-400">{{ group.selected }} / {{ group.total }} 项</p>
         </div>
-        <button class="ml-auto text-[9px] font-semibold text-slate-400 hover:text-indigo-600" :disabled="isAdminRole" @click="toggleGroup(group.modules)">全选</button>
+        <button class="ml-auto text-[9px] font-semibold text-slate-400 hover:text-indigo-600" :disabled="isReadOnly" @click="toggleGroup(group.modules)">全选</button>
       </div>
       <div class="mt-2 h-[3px] overflow-hidden rounded-full bg-slate-100">
         <div class="h-full rounded-full bg-indigo-400" :style="{ width: group.total ? `${(group.selected / group.total) * 100}%` : '0%' }" />
@@ -284,7 +323,7 @@ onMounted(async () => {
               type="checkbox"
               class="peer sr-only"
               :checked="isChecked(item.code)"
-              :disabled="isAdminRole"
+              :disabled="isReadOnly"
               @change="toggleCode(item.code)"
             />
             <span class="h-4 w-7 rounded-full bg-slate-200 transition peer-checked:bg-indigo-600 peer-disabled:opacity-50" />
@@ -297,12 +336,12 @@ onMounted(async () => {
 
   <div class="mt-2.5 flex items-center justify-between rounded-xl border border-line bg-white px-3 py-2.5 shadow-panel">
     <div class="flex items-center gap-1.5 text-[9px] text-slate-400">
-      <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-      已保存 · 权限变更后关联用户会话立即失效
+      <span class="h-1.5 w-1.5 rounded-full" :class="hasUnsavedChanges ? 'bg-amber-500' : 'bg-emerald-500'" />
+      {{ hasUnsavedChanges ? '有未保存的权限变更' : '已保存' }} · 权限变更后关联用户会话立即失效
     </div>
-    <div class="flex gap-1.5">
-      <button class="btn btn-xs btn-ghost" @click="selectedRole && selectRole(selectedRole.id)">取消</button>
-      <button class="btn btn-xs btn-primary" :disabled="saving || !selectedRole || isAdminRole" @click="save">保存权限</button>
+    <div v-if="canWriteRole" class="flex gap-1.5">
+      <button class="btn btn-xs btn-ghost" :disabled="!hasUnsavedChanges" @click="selectedRole && selectRole(selectedRole.id)">取消</button>
+      <button class="btn btn-xs btn-primary" :disabled="saving || !selectedRole || isReadOnly || !hasUnsavedChanges" @click="save">保存权限</button>
     </div>
   </div>
 </template>

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -129,7 +130,7 @@ _EXECUTION_VICTIM_SQL = text(
     """
 )
 
-_TASK_VICTIM_WHERE = """
+_TASK_BASE_WHERE = """
     t.status NOT IN ('RUNNING', 'PENDING', 'SCHEDULED')
     AND t.control_state NOT IN ('RUNNING', 'ABORTING')
     AND NOT (t.schedule_type IN ('DAILY', 'WEEKLY') AND t.schedule_active = true)
@@ -148,6 +149,30 @@ _TASK_VICTIM_WHERE = """
             AND t.finished_at IS NOT NULL
             AND t.finished_at < :task_cutoff)
     )
+    -- 仍有活跃单用例重试排队/执行中的任务不可清理。
+    AND NOT EXISTS (
+        SELECT 1
+        FROM case_retry_request r
+        WHERE r.task_id = t.id
+          AND r.status IN ('QUEUED', 'RUNNING')
+    )
+    -- 计划根任务或上游轮次还挂着活跃/在保留期内的子批次或后续轮次时，不删上游行。
+    AND NOT EXISTS (
+        SELECT 1
+        FROM batch_task c
+        WHERE (c.schedule_source_id = t.id OR c.round_prev_id = t.id)
+          AND (
+              c.status IN ('RUNNING', 'PENDING', 'SCHEDULED')
+              OR c.finished_at IS NULL
+              OR c.finished_at >= :task_cutoff
+          )
+    )
+"""
+
+# 预览统计口径：允许预测「先清 execution 再清 task」后的待清理任务量
+_TASK_PREVIEW_WHERE = (
+    _TASK_BASE_WHERE
+    + """
     AND NOT EXISTS (
         SELECT 1
         FROM execution_record e
@@ -158,28 +183,31 @@ _TASK_VICTIM_WHERE = """
               OR e.status IN ('RUNNING', 'PENDING')
           )
     )
-    -- 计划根任务还挂着活跃/近期子批次时，不删计划根，避免把调度关系打断。
+"""
+)
+
+# 实际删除口径：必须等该任务下所有 execution_record 均已分批清理完毕再删任务，
+# 杜绝单独运行 task_delete 或 execution_delete 触及批次上限时触发无界 ON DELETE CASCADE。
+_TASK_DELETE_WHERE = (
+    _TASK_BASE_WHERE
+    + """
     AND NOT EXISTS (
         SELECT 1
-        FROM batch_task c
-        WHERE c.schedule_source_id = t.id
-          AND (
-              c.status IN ('RUNNING', 'PENDING', 'SCHEDULED')
-              OR c.finished_at IS NULL
-              OR c.finished_at >= :execution_cutoff
-          )
+        FROM execution_record e
+        WHERE e.task_id = t.id
     )
 """
+)
 
 _TASK_COUNT_SQL = text(
-    f"SELECT count(*) FROM batch_task t WHERE {_TASK_VICTIM_WHERE}"
+    f"SELECT count(*) FROM batch_task t WHERE {_TASK_PREVIEW_WHERE}"
 )
 
 _TASK_VICTIM_SQL = text(
     f"""
     SELECT t.id
     FROM batch_task t
-    WHERE {_TASK_VICTIM_WHERE}
+    WHERE {_TASK_DELETE_WHERE}
     ORDER BY (t.schedule_source_id IS NOT NULL) DESC,
              (t.round_prev_id IS NOT NULL) DESC,
              t.id
@@ -360,6 +388,11 @@ class CleanupService:
                     stats[CATEGORY_EXECUTION] = await self._run_execution(token)
                 if CATEGORY_TASK in selected:
                     stats[CATEGORY_TASK] = await self._run_task(token)
+        except asyncio.CancelledError:
+            status = "FAILED"
+            error_message = "数据清理任务被取消"
+            logger.warning("数据清理任务被取消 run=%s", run_id)
+            raise
         except Exception as exc:
             status = "FAILED"
             error_message = f"{type(exc).__name__}: {exc}"
@@ -368,14 +401,24 @@ class CleanupService:
         finally:
             finished_at = now()
             if run_id is not None:
-                await self._finish_run(
-                    run_id,
-                    status=status,
-                    stats=stats,
-                    error_message=error_message,
-                    finished_at=finished_at,
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.shield(
+                            self._finish_run(
+                                run_id,
+                                status=status,
+                                stats=stats,
+                                error_message=error_message,
+                                finished_at=finished_at,
+                            )
+                        ),
+                        timeout=5.0,
+                    )
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(
+                    asyncio.shield(control_store.release_lock(CLEANUP_LOCK_NAME, token)),
+                    timeout=5.0,
                 )
-            await control_store.release_lock(CLEANUP_LOCK_NAME, token)
         return CleanupResult(
             run_id=run_id,
             dry_run=effective_dry_run,

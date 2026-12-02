@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -205,6 +206,11 @@ async def _load_user_from_db(db: AsyncSession, user_id: int, token_version: int 
     )
 
 
+_EXPORT_TICKET_PATH_RE = re.compile(
+    r"^/api/v1/(?:tasks/\d+/export(?:/rounds)?|cases/export|cases/\d+/export/executions)$"
+)
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -213,16 +219,19 @@ async def get_current_user(
 ) -> CurrentUser:
     if credentials is not None and credentials.credentials:
         payload = decode_access_token(credentials.credentials)
+        # 下载票据仅允许作为 GET 导出接口的 query ticket，严禁当作普通 Bearer 令牌使用
+        if payload.get("scope") == DOWNLOAD_TICKET_SCOPE:
+            raise _unauthorized("下载凭证不能作为普通访问令牌使用")
         return await resolve_token_user(payload, db=db)
 
     if ticket:
-        # 浏览器原生下载无法设置 Authorization 头：只允许短时下载凭证访问导出接口。
-        if "/export" not in request.url.path:
-            raise _unauthorized("下载凭证仅用于导出接口")
+        # 浏览器原生下载无法设置 Authorization 头：仅允许 GET 访问白名单导出接口。
+        if request.method != "GET" or not _EXPORT_TICKET_PATH_RE.match(request.url.path):
+            raise _unauthorized("下载凭证仅用于 GET 导出接口")
         payload = decode_access_token(ticket)
         if payload.get("scope") != DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("无效的下载凭证")
-        return await resolve_token_user(payload, db=db)
+        return await resolve_token_user(payload, db=db, allow_download_scope=True)
 
     raise _unauthorized("未登录或缺少访问令牌")
 
@@ -231,13 +240,16 @@ async def resolve_token_user(
     payload: dict,
     *,
     db: AsyncSession | None = None,
+    allow_download_scope: bool = False,
 ) -> CurrentUser:
     """按解码后的 Token 载荷解析当前用户。
 
     与 :func:`get_current_user` 同一套校验（账号状态、``token_version``、
-    旧 Token 兼容规则），供 WebSocket 等非 HTTP 依赖场景复用——避免 WS
-    只解码 JWT 而不校验账号已被禁用 / 角色已回收的长连接漏洞。
+    旧 Token 兼容规则、scope 边界），供 WebSocket 等非 HTTP 依赖场景复用——避免 WS
+    只解码 JWT 而不校验账号已被禁用 / 角色已回收 / 下载票据越权。
     """
+    if not allow_download_scope and payload.get("scope") == DOWNLOAD_TICKET_SCOPE:
+        raise _unauthorized("下载凭证不能用于当前访问通道")
     if db is not None:
         return await _resolve_token_user(db, payload)
     from billing_qa.db.session import SessionLocal

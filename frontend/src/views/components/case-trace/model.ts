@@ -656,8 +656,20 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
   const dimensions = detail ? dimensionsOf(detail) : []
   const judges = detail?.judges ?? []
   const judgeTags = errorTagsOf(judges)
-  // 执行级裁判结论：整通会话汇总；多轮时不归属单轮
-  const executionJudgeReason = judges[0]?.reason ?? ''
+  // 执行级裁判结论：多裁判场景优先展示聚合理由或合并全部裁判结论，避免遗漏第 2+ 裁判的否决原因
+  const judgeResultObj = detail ? obj(detail.judge_result) : null
+  const aggregateReason =
+    typeof judgeResultObj?.reason === 'string' && judgeResultObj.reason.trim()
+      ? judgeResultObj.reason.trim()
+      : ''
+  const multiJudgeReason =
+    judges.length > 1
+      ? judges
+          .filter((j) => j.reason && j.reason.trim())
+          .map((j, idx) => `[${j.model_name || `裁判 ${idx + 1}`} · ${j.pass_flag ? '通过' : '不通过'}] ${j.reason!.trim()}`)
+          .join('\n')
+      : ''
+  const executionJudgeReason = aggregateReason || multiJudgeReason || judges[0]?.reason || ''
   const facts = detail ? factsOf(detail) : []
   const grading = detail ? obj(detail.answer_grading) : null
   const contractGates = Object.entries(obj(grading?.gates) ?? {}).map(([key, passed]) => ({

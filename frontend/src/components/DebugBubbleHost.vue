@@ -206,7 +206,11 @@ async function openExecutionDetail(task: DebugTask): Promise<void> {
   if (task.executionId !== executionId) debug.bindExecution(task.id, executionId)
   void router.push({
     name: 'trace',
-    query: { execution: String(executionId), from: 'workbench' },
+    query: {
+      execution: String(executionId),
+      from: 'workbench',
+      ...(task.selfCheckStatus === 'DONE' ? { tab: 'selfcheck' } : {}),
+    },
   })
 }
 
@@ -229,7 +233,11 @@ function viewResult(task: DebugTask): void {
   // 「查看结果」与 × 等价：跳转 trace 的同时关闭该胶囊（带淡出）
   void router.push({
     name: 'trace',
-    query: { execution: String(task.executionId), from: 'case' },
+    query: {
+      execution: String(task.executionId),
+      from: 'case',
+      ...(task.selfCheckStatus === 'DONE' ? { tab: 'selfcheck' } : {}),
+    },
   })
   closeTask(task)
 }

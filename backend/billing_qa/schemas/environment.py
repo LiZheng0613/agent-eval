@@ -162,7 +162,7 @@ class EnvironmentBase(BaseModel):
     basic_auth: BasicAuthIn | None = None
     mtls: MtlsAuthIn | None = None
     session_mode: Literal["SERVER_RETURNED", "CLIENT_GENERATED"] = "SERVER_RETURNED"
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = Field(default=60.0, gt=0, le=600)
     verify_ssl: bool = True
     is_active: bool = True
 
@@ -204,6 +204,25 @@ class EnvironmentUpdate(BaseModel):
     is_stream: bool | None = None
     extractors: dict | None = None
 
+    @field_validator("base_url")
+    @classmethod
+    def _check_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("base_url 必须以 http:// 或 https:// 开头")
+        return value.rstrip("/")
+
+    @field_validator("api_method")
+    @classmethod
+    def _check_method(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        method = value.upper()
+        if method not in {"GET", "POST", "PUT", "PATCH"}:
+            raise ValueError("仅支持 GET/POST/PUT/PATCH")
+        return method
+
     @field_validator("extractors")
     @classmethod
     def _check_extractors(cls, value: dict | None) -> dict | None:
@@ -214,7 +233,7 @@ class EnvironmentUpdate(BaseModel):
     basic_auth: BasicAuthIn | None = None
     mtls: MtlsAuthIn | None = None
     session_mode: Literal["SERVER_RETURNED", "CLIENT_GENERATED"] | None = None
-    timeout_seconds: float | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
     verify_ssl: bool | None = None
     is_active: bool | None = None
 

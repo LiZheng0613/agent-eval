@@ -45,9 +45,13 @@ async function loadExecutions(): Promise<void> {
     const page = await api.cases.executions(props.caseData.id, { page_size: 100 })
     executions.value = page.items.filter((item) => item.pass_flag !== null || item.status !== 'RUNNING')
     if (executions.value.length >= 2) {
-      runA.value = executions.value[1].id
-      runB.value = executions.value[0].id
-      await loadCompare()
+      const nextA = executions.value[1].id
+      const nextB = executions.value[0].id
+      const changed = runA.value !== nextA || runB.value !== nextB
+      runA.value = nextA
+      runB.value = nextB
+      // 若值有变化，由 watch([runA, runB]) 触发一次 loadCompare，避免重复请求两次
+      if (!changed) await loadCompare()
     } else if (executions.value.length === 1) {
       runA.value = executions.value[0].id
       runB.value = executions.value[0].id
@@ -185,7 +189,7 @@ watch([runA, runB], () => {
               </div>
             </dl>
             <div class="mt-3">
-              <JsonViewer label="底线取数 raw_db_data" :value="side.raw_db_data" max-height="160px" />
+              <JsonViewer label="底层取数 raw_db_data" :value="side.raw_db_data" max-height="160px" />
             </div>
             <details class="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-2">
               <summary class="cursor-pointer text-[11px] text-slate-600">

@@ -107,7 +107,7 @@ function scheduleReload(): void {
 }
 
 function applyTaskEvent(event: TaskProgressEvent): void {
-  if (!event || event.type === 'ping') return
+  if (!event || event.type === 'ping' || event.type === 'execution_annotation') return
   const terminal = Boolean(
     event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status),
   )
@@ -1416,7 +1416,11 @@ onBeforeUnmount(() => {
       >
         <b class="text-[11.5px] font-semibold text-ink-soft">系统空闲</b>
         <span class="min-w-0">{{ idleText() }}</span>
-        <button class="btn-primary ml-auto !px-2.5 !py-1.5 !text-[10.5px]" @click="showCreate = true">
+        <button
+          v-if="auth.can('task:create')"
+          class="btn-primary ml-auto !px-2.5 !py-1.5 !text-[10.5px]"
+          @click="showCreate = true"
+        >
           ＋ 新建批量任务
         </button>
       </div>

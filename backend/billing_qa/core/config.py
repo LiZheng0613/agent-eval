@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     mcp_enabled: bool = True
     # Streamable HTTP 端点路径（无尾斜杠，避免 POST /mcp 被 307 重定向）
     mcp_path: str = "/mcp"
+    # 可选静态鉴权令牌（非空时 /mcp 强制校验 Authorization: Bearer <token>）
+    mcp_auth_token: str = ""
     # 内部调用 /api/v1 的账号；留空回退 admin_username（严禁日志打印密码）
     mcp_username: str = ""
     mcp_password: str = ""

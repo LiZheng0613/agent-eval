@@ -69,7 +69,10 @@ async def grade_answer(
             notes=notes,
         )
 
-    claims, claims_degraded, claim_notes = await extract_claims(answer, judge_model)
+    token_counter: list[int] = []
+    claims, claims_degraded, claim_notes = await extract_claims(
+        answer, judge_model, token_counter=token_counter
+    )
     notes.extend(claim_notes)
     if claims_degraded:
         notes.append("claim 抽取已降级为规则模式")
@@ -111,6 +114,7 @@ async def grade_answer(
             expected=required,
             answer=answer,
             model=judge_model,
+            token_counter=token_counter,
         )
     )
     result.scorecard["fact_completeness"] = _completeness_score(result.facts)
@@ -122,6 +126,7 @@ async def grade_answer(
             answer=answer,
             facts=required,
             model=judge_model,
+            token_counter=token_counter,
         )
         if relevant is True:
             result.extras = [item for item in result.extras if item.kind != "off_topic"]
@@ -189,6 +194,7 @@ async def grade_answer(
         lucky_pass=lucky,
         degraded=claims_degraded or still_degraded,
         notes=notes,
+        judge_tokens=sum(token_counter),
     )
 
 

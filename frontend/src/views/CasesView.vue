@@ -383,6 +383,8 @@ async function selectAllFiltered(): Promise<void> {
       keyword: keyword.value.trim() || undefined,
       case_type: caseType.value || undefined,
       status: status.value || undefined,
+      grading_mode: gradingMode.value || undefined,
+      review_status: reviewStatus.value || undefined,
     }
     // 剩余页分批并行拉取（原先 while 循环逐页串行）。
     const all = await fetchAllPages(
@@ -452,6 +454,7 @@ async function submitBatch(): Promise<void> {
   }
   batchCreating.value = true
   try {
+    const normalizedSchedule = normalizeSchedule(batchForm.schedule)
     const created = await api.tasks.create({
       name: batchForm.name.trim(),
       environment_id: batchForm.environment_id,
@@ -465,13 +468,14 @@ async function submitBatch(): Promise<void> {
       max_error_retries: batchForm.max_error_retries,
       retry_backoff_seconds: batchForm.retry_backoff_seconds,
       enable_self_check: batchForm.enable_self_check,
-      ...schedulePayload(normalizeSchedule(batchForm.schedule)),
-      auto_start: batchForm.schedule.type === 'IMMEDIATE' && batchForm.auto_start,
+      repeat_rounds: normalizedSchedule.repeatRounds,
+      ...schedulePayload(normalizedSchedule),
+      auto_start: normalizedSchedule.type === 'IMMEDIATE' && batchForm.auto_start,
     })
     const scheduled = created.schedule_type !== 'IMMEDIATE'
     toast.success(
       scheduled
-        ? `定时任务 ${created.code} 已登记：${scheduleSummary(normalizeSchedule(batchForm.schedule))}，共 ${created.total_cases} 条用例`
+        ? `定时任务 ${created.code} 已登记：${scheduleSummary(normalizedSchedule)}，共 ${created.total_cases} 条用例`
         : `批量任务 ${created.code} 已创建，共 ${created.total_cases} 条用例`,
     )
     batchOpen.value = false

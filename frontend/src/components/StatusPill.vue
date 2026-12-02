@@ -43,9 +43,13 @@ watch(
   () => {
     const nextStatus = props.status ?? null
     const nextLabel = effectiveLabel(props.status, props.label)
-    if (nextStatus === displayStatus.value && nextLabel === displayLabel.value) return
-
+    // 先清理旧定时器，防止 200ms 内 A → B → A 往返时残留 swapTimer 把展示状态覆写成 B
     clearTimers()
+    if (nextStatus === displayStatus.value && nextLabel === displayLabel.value) {
+      flipping.value = false
+      return
+    }
+
     if (reduceQuery?.matches) {
       displayStatus.value = nextStatus
       displayLabel.value = nextLabel

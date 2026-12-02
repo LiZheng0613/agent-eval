@@ -129,6 +129,7 @@ class AnswerGrading:
     grader_version: str = GRADER_VERSION
     degraded: bool = False
     notes: list[str] = field(default_factory=list)
+    judge_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {

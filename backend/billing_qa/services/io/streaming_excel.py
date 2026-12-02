@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
@@ -81,7 +83,11 @@ def _append_row(
     cells: list[WriteOnlyCell] = []
     for index, (_key, label, _width) in enumerate(columns):
         value = values[index] if index < len(values) else None
-        fill = STATUS_FILLS.get(value) if label in {"执行状态", "是否通过"} and isinstance(value, str) else None
+        fill = None
+        if label in {"执行状态", "是否通过", "风险类型"} and isinstance(value, str):
+            fill = STATUS_FILLS.get(value)
+            if fill is None and value.startswith(("幸运通过", "压线通过")):
+                fill = STATUS_FILLS.get("幸运通过")
         link = None
         if hyperlinks and label in hyperlinks and value not in (None, "", "—"):
             link = hyperlinks[label](value)
@@ -256,7 +262,11 @@ async def write_task_results_workbook(
             )
         ],
     )
-    workbook.save(path)
+    try:
+        await asyncio.to_thread(workbook.save, path)
+    finally:
+        with contextlib.suppress(Exception):
+            workbook.close()
 
 
 async def write_case_history_workbook(
@@ -325,4 +335,8 @@ async def write_case_history_workbook(
             )
         ],
     )
-    workbook.save(path)
+    try:
+        await asyncio.to_thread(workbook.save, path)
+    finally:
+        with contextlib.suppress(Exception):
+            workbook.close()

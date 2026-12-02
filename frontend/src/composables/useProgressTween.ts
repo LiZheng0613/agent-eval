@@ -1,4 +1,4 @@
-import { onBeforeUnmount, ref, type Ref } from 'vue'
+import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
 
 type NumberSource = Ref<number> | (() => number)
 
@@ -54,13 +54,28 @@ export function useProgressTween(
   let last = typeof performance !== 'undefined' ? performance.now() : 0
   let regressionAt = 0
 
+  function stop(): void {
+    if (frame) {
+      window.cancelAnimationFrame(frame)
+      frame = 0
+    }
+  }
+
+  function ensureRunning(): void {
+    if (typeof window === 'undefined' || frame) return
+    last = typeof performance !== 'undefined' ? performance.now() : 0
+    frame = window.requestAnimationFrame(tick)
+  }
+
   function reset(value = read()): void {
+    stop()
     shown.value = Number.isFinite(value) ? value : 0
     regressionAt = 0
     last = typeof performance !== 'undefined' ? performance.now() : 0
   }
 
   function tick(now: number): void {
+    frame = 0
     const dt = Math.min(64, Math.max(0, now - last))
     last = now
     const rawGoal = read()
@@ -68,7 +83,10 @@ export function useProgressTween(
 
     if (reduceQuery?.matches) {
       shown.value = goal
-    } else if (goal < shown.value) {
+      regressionAt = 0
+      return
+    }
+    if (goal < shown.value) {
       if (shown.value - goal >= snapDrop) {
         // 重新执行 / 切换任务：避免从 100% 慢慢倒退回 0
         shown.value = goal
@@ -86,16 +104,28 @@ export function useProgressTween(
       shown.value += (goal - shown.value) * factor
     }
 
-    if (Math.abs(goal - shown.value) < snapThreshold) shown.value = goal
+    if (Math.abs(goal - shown.value) < snapThreshold) {
+      shown.value = goal
+      regressionAt = 0
+      return
+    }
     frame = window.requestAnimationFrame(tick)
   }
 
-  if (typeof window !== 'undefined') {
-    frame = window.requestAnimationFrame(tick)
-  }
-  onBeforeUnmount(() => {
-    if (frame) window.cancelAnimationFrame(frame)
+  watch(read, (next) => {
+    const goal = Number.isFinite(next) ? next : 0
+    if (reduceQuery?.matches) {
+      stop()
+      shown.value = goal
+      regressionAt = 0
+      return
+    }
+    if (goal !== shown.value) {
+      ensureRunning()
+    }
   })
+
+  onBeforeUnmount(stop)
 
   return { shown, reset }
 }

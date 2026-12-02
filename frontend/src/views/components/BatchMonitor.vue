@@ -110,9 +110,12 @@ const sortedExecutions = computed(() => {
   })
 })
 
+const layoutPendingTargets = new Map<number, string>()
+
 function clearLayoutTimers(): void {
   layoutTimers.forEach((timer) => window.clearTimeout(timer))
   layoutTimers.clear()
+  layoutPendingTargets.clear()
 }
 
 watch(
@@ -123,6 +126,7 @@ watch(
       if (!presentIds.has(id)) {
         window.clearTimeout(timer)
         layoutTimers.delete(id)
+        layoutPendingTargets.delete(id)
       }
     })
     layoutStatuses.value.forEach((_, id) => {
@@ -137,19 +141,27 @@ watch(
       }
       if (current === item.status) continue
 
+      // 已有同一目标终态的下沉计时器在途时不要重置，避免高并发下其他行事件饿死当前行下沉
+      if (layoutTimers.has(item.id) && layoutPendingTargets.get(item.id) === item.status) {
+        continue
+      }
+
       const wasRunning = statusPriority(current) < 2
       const isTerminal = statusPriority(item.status) >= 2
       const existing = layoutTimers.get(item.id)
       if (existing !== undefined) {
         window.clearTimeout(existing)
         layoutTimers.delete(item.id)
+        layoutPendingTargets.delete(item.id)
       }
 
       if (!props.executionSort && !reduceMotionQuery?.matches && wasRunning && isTerminal) {
+        layoutPendingTargets.set(item.id, item.status)
         const timer = window.setTimeout(() => {
           layoutStatuses.value.set(item.id, item.status)
           layoutStatuses.value = new Map(layoutStatuses.value)
           layoutTimers.delete(item.id)
+          layoutPendingTargets.delete(item.id)
         }, 620)
         layoutTimers.set(item.id, timer)
       } else {
@@ -432,6 +444,16 @@ watch([() => props.task?.id, () => props.metrics?.task_id], () => {
   resetProgressTween(targetFinished.value)
 })
 
+watch(
+  () => props.task?.status,
+  (next, prev) => {
+    // 终态重新进入 RUNNING（失败重跑/续做）时立即对齐，避免小任务进度条滞留 900ms 倒退
+    if (next === 'RUNNING' && prev && ['COMPLETED', 'ABORTED', 'FAILED'].includes(prev)) {
+      resetProgressTween(targetFinished.value)
+    }
+  },
+)
+
 const displayCount = computed(() => {
   const total = totalCases.value
   const count = Math.floor(shownFinished.value + 1e-6)
@@ -460,7 +482,7 @@ const progress = computed(() => shownPercent.value)
 const stats = computed<Array<{ label: string; value: string; hint?: string }>>(() => [
   {
     label: '进度',
-    value: formatPercent(progress.value, 1),
+    value: formatPercent(displayPercent.value, 1),
     hint: (props.metrics?.retry_count ?? props.metrics?.env_retry_count)
       ? `已自动重试 ${props.metrics?.retry_count ?? props.metrics?.env_retry_count} 条用例`
       : '',

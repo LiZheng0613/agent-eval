@@ -155,8 +155,11 @@ async def update_candidate(
 ) -> CandidateOut:
     candidate = await _get_candidate(db, candidate_id)
     updates = payload.model_dump(exclude_unset=True)
-    if "status" in updates and updates["status"] == "PROMOTED":
-        raise ValidationError("转正请使用 /candidates/{id}/promote 接口")
+    if "status" in updates:
+        if updates["status"] == "PROMOTED":
+            raise ValidationError("转正请使用 /candidates/{id}/promote 接口")
+        if candidate.status == "PROMOTED" or candidate.promoted_case_id is not None:
+            raise ConflictError("已转正的候选不可修改状态")
     for key, value in updates.items():
         setattr(candidate, key, value)
     candidate.reviewed_by = operator
@@ -178,6 +181,8 @@ async def reject_candidate(
     operator: str = Depends(get_current_operator),
 ) -> CandidateOut:
     candidate = await _get_candidate(db, candidate_id)
+    if candidate.status == "PROMOTED" or candidate.promoted_case_id is not None:
+        raise ConflictError("已转正的候选不能拒绝")
     candidate.status = "REJECTED"
     candidate.note = note or candidate.note
     candidate.reviewed_by = operator
@@ -208,7 +213,7 @@ async def promote_candidate(
     ).scalar_one_or_none()
     if candidate is None:
         raise NotFoundError("候选用例不存在")
-    if candidate.status == "PROMOTED" and candidate.promoted_case_id:
+    if candidate.status == "PROMOTED" or candidate.promoted_case_id is not None:
         raise ConflictError("候选已转正，不能重复转正")
     if candidate.status == "REJECTED":
         raise ValidationError("已拒绝的候选不能转正")

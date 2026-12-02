@@ -67,10 +67,11 @@ def _validate_simulator_payload(data: dict[str, Any]) -> str | None:
 
 @dataclass
 class _RunProgress:
-    """追踪执行过程中已落库的轮次与模拟器 token，便于异常/取消时一并持久化。"""
+    """追踪执行过程中已落库的轮次与已消耗 token，便于异常/取消时一并持久化。"""
 
     turns_used: int = 0
     simulator_tokens: int = 0
+    judge_tokens: int = 0
 
 
 def _json_value(value: Any) -> Any:
@@ -235,6 +236,7 @@ class CaseExecutor:
                 phase=PHASE_JUDGING,
             )
             outcome = await self._complete(ctx, snapshot, conversation, wall_ms)
+            progress.judge_tokens = outcome.judge_tokens
             if enable_self_check and outcome.pass_flag is False:
                 # 只有判失败才会追问；先推阶段提示，避免页面在自检期间像卡住。
                 await _publish_execution_event(
@@ -285,6 +287,7 @@ class CaseExecutor:
                         turns_used=progress.turns_used,
                         latency_ms=wall_ms,
                         simulator_tokens=progress.simulator_tokens,
+                        judge_tokens=progress.judge_tokens,
                     )
                 )
             except Exception:
@@ -299,6 +302,7 @@ class CaseExecutor:
                 turns_used=progress.turns_used,
                 latency_ms=wall_ms,
                 simulator_tokens=progress.simulator_tokens,
+                judge_tokens=progress.judge_tokens,
             )
         finally:
             if adapter is not None:
@@ -594,6 +598,13 @@ class CaseExecutor:
             # 修复边界差一：第 max_turns 轮拿到被测回复后，再请模拟器评估最后一轮是否已达成目标，
             # 避免在最后一轮恰好答对（或 max_turns=1）时被 100% 误判为 MAX_TURNS_EXCEEDED。
             if termination is None and records:
+                await _publish_execution_event(
+                    execution_id,
+                    event_type="phase",
+                    status="RUNNING",
+                    phase=PHASE_SIMULATOR,
+                    turn_index=max_turns,
+                )
                 data, _, p_tok, c_tok = await _ask_simulator(max_turns)
                 simulator_tokens += p_tok + c_tok
                 if progress is not None:
@@ -786,7 +797,9 @@ class CaseExecutor:
         base.root_cause = grading.root_cause
         base.grader_version = grading.grader_version
         base.as_of = str(snapshot.get("as_of") or "") or None
-        base.judge_tokens = int((quality or {}).get("judge_tokens") or 0)
+        base.judge_tokens = int((quality or {}).get("judge_tokens") or 0) + int(
+            grading.judge_tokens or 0
+        )
         base.judges = outcomes
         base.judge_result = {
             "mode": "ANSWER_CONTRACT",
@@ -981,11 +994,17 @@ class CaseExecutor:
         turns_used: int = 0,
         latency_ms: float | None = None,
         simulator_tokens: int = 0,
+        judge_tokens: int = 0,
     ) -> None:
         message = f"{type(exc).__name__}: {exc}"
         async with SessionLocal() as db:
             record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
             if record is None:
+                return
+            if str(record.status) not in {
+                ExecutionStatus.RUNNING.value,
+                ExecutionStatus.PENDING.value,
+            }:
                 return
             record.status = ExecutionStatus.ERROR
             record.pass_flag = False
@@ -994,6 +1013,8 @@ class CaseExecutor:
             if latency_ms is not None:
                 record.latency_ms = latency_ms
             record.simulator_tokens = simulator_tokens
+            if judge_tokens:
+                record.judge_tokens = judge_tokens
             record.error_kind = classify_exception(exc)
             record.error_message = message[:4000]
             record.finished_at = now()
@@ -1013,10 +1034,16 @@ class CaseExecutor:
         turns_used: int = 0,
         latency_ms: float | None = None,
         simulator_tokens: int = 0,
+        judge_tokens: int = 0,
     ) -> None:
         async with SessionLocal() as db:
             record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
             if record is None:
+                return
+            if str(record.status) not in {
+                ExecutionStatus.RUNNING.value,
+                ExecutionStatus.PENDING.value,
+            }:
                 return
             record.status = ExecutionStatus.ABORTED
             record.pass_flag = False
@@ -1024,6 +1051,8 @@ class CaseExecutor:
             if latency_ms is not None:
                 record.latency_ms = latency_ms
             record.simulator_tokens = simulator_tokens
+            if judge_tokens:
+                record.judge_tokens = judge_tokens
             record.error_message = "任务被终止"
             record.finished_at = now()
             await db.commit()

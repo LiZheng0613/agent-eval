@@ -108,6 +108,7 @@ function dayLabel(value: string | null): string {
 }
 
 async function loadRoles(): Promise<void> {
+  if (!auth.can('role:read')) return
   try {
     roles.value = await api.roles.list()
   } catch (exc) {
@@ -116,6 +117,7 @@ async function loadRoles(): Promise<void> {
 }
 
 async function loadPermissions(): Promise<void> {
+  if (!auth.can('role:read')) return
   try {
     permissions.value = await api.roles.permissions()
   } catch (exc) {
@@ -146,7 +148,7 @@ async function loadUsers(): Promise<void> {
 }
 
 async function loadEffectivePermissions(): Promise<void> {
-  if (!selectedRoleIds.value.length) {
+  if (!selectedRoleIds.value.length || !auth.can('role:read')) {
     effectiveCodes.value = []
     return
   }
@@ -154,7 +156,14 @@ async function loadEffectivePermissions(): Promise<void> {
     const details = await Promise.all(
       selectedRoleIds.value.map((id) => api.roles.get(id)),
     )
-    effectiveCodes.value = [...new Set(details.flatMap((item) => item.permission_codes))]
+    // 与后端 security.py 口径一致：仅汇总启用状态（ACTIVE）角色的权限
+    effectiveCodes.value = [
+      ...new Set(
+        details
+          .filter((item) => item.status === 'ACTIVE')
+          .flatMap((item) => item.permission_codes),
+      ),
+    ]
   } catch {
     effectiveCodes.value = []
   }
@@ -170,7 +179,6 @@ async function openUser(user: SystemUser): Promise<void> {
     const detail = await api.users.get(user.id)
     selected.value = detail
     selectedRoleIds.value = detail.roles.map((role) => role.id)
-    if (!selectedIds.value.includes(user.id)) selectedIds.value.push(user.id)
     await loadEffectivePermissions()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -189,7 +197,9 @@ function openCreate(): void {
   createForm.email = ''
   createForm.phone = ''
   createForm.password = ''
-  const defaultRole = roles.value.find((role) => role.code === 'CASE_OPERATOR')
+  const defaultRole = auth.can('role:assign')
+    ? roles.value.find((role) => role.code === 'CASE_OPERATOR' && role.status === 'ACTIVE')
+    : undefined
   createForm.role_ids = defaultRole ? [defaultRole.id] : []
 }
 
@@ -314,14 +324,20 @@ async function bulkDisable(): Promise<void> {
   }
   saving.value = true
   try {
-    await Promise.all(ids.map((id) => api.users.update(id, { status: 'DISABLED' })))
-    toast.success(`已禁用 ${ids.length} 个账号`)
+    const results = await Promise.allSettled(
+      ids.map((id) => api.users.update(id, { status: 'DISABLED' })),
+    )
+    const okCount = results.filter((r) => r.status === 'fulfilled').length
+    const failed = results.filter((r) => r.status === 'rejected')
+    if (okCount > 0) toast.success(`已禁用 ${okCount} 个账号`)
+    if (failed.length > 0) {
+      const firstReason = failed[0].status === 'rejected' ? failed[0].reason : null
+      toast.error(`${failed.length} 个账号禁用失败：${errorMessage(firstReason)}`)
+    }
     selectedIds.value = []
-    await loadUsers()
-  } catch (exc) {
-    toast.error(errorMessage(exc))
   } finally {
     saving.value = false
+    await loadUsers()
   }
 }
 
@@ -381,13 +397,7 @@ onBeforeUnmount(() => {
       </p>
     </div>
     <div class="flex items-center gap-2 max-md:w-full">
-      <button class="btn" @click="toast.info('导出功能待接入')">
-        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14" />
-        </svg>
-        导出
-      </button>
-      <button class="btn-primary max-md:ml-auto" @click="openCreate">
+      <button v-if="auth.can('user:write')" class="btn-primary max-md:ml-auto" @click="openCreate">
         <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" d="M12 5v14M5 12h14" />
         </svg>

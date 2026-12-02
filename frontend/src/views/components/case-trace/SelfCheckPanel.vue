@@ -86,11 +86,13 @@ const triggerText = computed(() => {
   return base ? `${base} —— ${tail}` : `后端未记录触发原因（self_check.trigger 为空）—— ${tail}`
 })
 
-/** 自检回答正文：SSE 聚合内容（与轮次 response_raw.content 同链，target_api.py:384-385） */
+/** 自检回答正文：SSE 聚合内容；若与 conclusion 完全重复则只展示结论块，避免重复渲染。 */
 const answerText = computed(() => {
   const raw = props.record.response_raw as Record<string, unknown> | null | undefined
-  const content = raw?.content
-  return typeof content === 'string' ? content : ''
+  const content = typeof raw?.content === 'string' ? raw.content.trim() : ''
+  const conclusion = (props.record.conclusion ?? '').trim()
+  if (content && conclusion && content === conclusion) return ''
+  return content
 })
 const answerParagraphs = computed(() =>
   answerText.value

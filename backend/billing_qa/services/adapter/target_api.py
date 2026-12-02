@@ -233,10 +233,14 @@ class TargetApiAdapter:
 
     async def health_check(self) -> tuple[bool, int | None, float | None, str]:
         url = self._join_url(self.env.health_path)
+        headers: dict[str, str] = {}
+        auth_header = basic_auth_header(self.env.basic_username, self.env.basic_password)
+        if auth_header:
+            headers["Authorization"] = auth_header
         started = time.perf_counter()
         try:
             async with self._client() as client:
-                response = await client.get(url)
+                response = await client.get(url, headers=headers or None)
             latency = round((time.perf_counter() - started) * 1000, 2)
             ok = response.status_code < 500
             return ok, response.status_code, latency, f"HTTP {response.status_code}"

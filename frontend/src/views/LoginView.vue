@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
+import { firstAccessiblePath } from '../router'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -20,9 +21,11 @@ async function submit(): Promise<void> {
   }
   try {
     await auth.login(username.value.trim(), password.value)
-    const raw = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
-    // 仅允许同源相对路径跳转，防止开放重定向
-    const target = raw.startsWith('/') && !raw.startsWith('//') ? raw : '/'
+    const raw = typeof route.query.redirect === 'string' ? route.query.redirect : ''
+    // 仅允许同源相对路径跳转，防止开放重定向；未指定或根路径无权时落到首个有权限页面
+    const safeRedirect = raw.startsWith('/') && !raw.startsWith('//') ? raw : ''
+    const target =
+      safeRedirect && safeRedirect !== '/' ? safeRedirect : firstAccessiblePath(auth)
     await router.replace(target)
   } catch (exc) {
     localError.value = exc instanceof ApiError ? exc.message : '登录失败，请稍后重试'

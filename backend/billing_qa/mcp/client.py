@@ -164,10 +164,14 @@ class InternalBackendClient:
             seconds=_TOKEN_REFRESH_MARGIN_SECONDS
         ) < self._token_expires_at
 
-    async def login(self, *, force: bool = False) -> str:
-        """登录并缓存 JWT；并发调用只登录一次。"""
+    async def login(
+        self, *, force: bool = False, failed_token: str | None = None
+    ) -> str:
+        """登录并缓存 JWT；并发 401 重试若已有协程刷新了新令牌则直接复用，只登录一次。"""
         async with self._lock:
-            if self._token_valid() and not force:
+            if self._token_valid() and (
+                not force or (failed_token is not None and self._token != failed_token)
+            ):
                 assert self._token is not None
                 return self._token
             self._token = None
@@ -232,6 +236,7 @@ class InternalBackendClient:
     ) -> httpx.Response:
         url = self._url(path)
         headers: dict[str, str] = {}
+        token = ""
         if authenticated:
             token = await self.login()
             headers["Authorization"] = f"Bearer {token}"
@@ -251,8 +256,8 @@ class InternalBackendClient:
             timeout=timeout or self._timeout,
         )
         if response.status_code == 401 and authenticated and retry_on_401:
-            # 令牌可能被改密 / 重置密码吊销：强制重登并重试一次。
-            token = await self.login(force=True)
+            # 令牌可能被改密 / 重置密码吊销：强制重登并重试一次（复用并发刷新结果）。
+            token = await self.login(force=True, failed_token=token)
             headers["Authorization"] = f"Bearer {token}"
             response = await self._client().request(
                 method,

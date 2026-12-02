@@ -21,6 +21,48 @@ const dateFrom = ref('')
 const dateTo = ref('')
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const expandedId = ref<number | null>(null)
+
+function toggleDetail(id: number): void {
+  expandedId.value = expandedId.value === id ? null : id
+}
+
+function csvCell(value: unknown): string {
+  const raw = value === null || value === undefined ? '' : String(value)
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+  return `"${safe.replace(/"/g, '""')}"`
+}
+
+function exportCsv(): void {
+  if (!logs.value.length) {
+    toast.info('当前筛选条件下没有可导出的审计日志')
+    return
+  }
+  const header = ['时间', '操作人', '操作人ID', '动作', '资源', '资源ID', '路径', '结果', 'IP', '详情']
+  const rows = logs.value.map((log) => [
+    log.created_at,
+    log.actor_username,
+    log.actor_id ?? '',
+    log.action,
+    log.resource,
+    log.resource_id ?? '',
+    log.path ?? '',
+    log.success ? '成功' : '失败',
+    log.ip ?? '',
+    log.detail ? JSON.stringify(log.detail) : '',
+  ])
+  const content = `\uFEFF${[header, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n')}`
+  const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `audit_logs_page${page.value}.csv`
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000)
+  toast.success(`已导出当前页 ${logs.value.length} 条审计日志`)
+}
 
 function errorMessage(exc: unknown): string {
   return exc instanceof ApiError ? exc.message : '加载失败，请稍后重试'
@@ -125,10 +167,10 @@ onMounted(() => {
       </div>
       <h1 class="text-[23px] font-semibold leading-tight tracking-[-0.035em] text-ink">访问审计</h1>
       <p class="mt-1.5 max-w-xl text-[11.5px] leading-relaxed text-slate-500">
-        查看登录、授权与关键业务操作。审计日志只追加，默认保留 180 天。
+        查看登录、授权与关键系统操作审计记录；点击任意记录行可展开查看变更详情。
       </p>
     </div>
-    <button class="btn" @click="toast.info('导出审计日志：CSV')">导出</button>
+    <button class="btn" @click="exportCsv">导出当前页 CSV</button>
   </section>
 
   <AccessTabs class="mb-4" />
@@ -159,9 +201,9 @@ onMounted(() => {
     <div class="flex items-center justify-between border-b border-line-soft px-3.5 py-2.5">
       <div>
         <p class="text-[12px] font-semibold text-ink">访问审计</p>
-        <p class="mt-0.5 text-[9px] text-slate-400">只追加记录 · 默认保留 180 天</p>
+        <p class="mt-0.5 text-[9px] text-slate-400">只追加记录 · 点击行可展开详情 JSON</p>
       </div>
-      <button class="btn btn-xs" @click="toast.info('导出当前筛选结果：CSV')">导出 CSV</button>
+      <button class="btn btn-xs" @click="exportCsv">导出 CSV</button>
     </div>
 
     <div class="overflow-x-auto">
@@ -177,41 +219,51 @@ onMounted(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="log in logs" :key="log.id" class="border-b border-line-soft last:border-0 hover:bg-[#fafaff]">
-            <td class="truncate px-3 py-2.5 font-mono text-[9px] text-slate-500">{{ dateLabel(log.created_at) }}</td>
-            <td class="px-3 py-2.5">
-              <div class="flex items-center gap-2">
-                <span class="grid h-6 w-6 place-items-center rounded-md bg-indigo-50 text-[9px] font-bold text-indigo-700">{{ log.actor_username.slice(0, 1) }}</span>
-                <span>
-                  <span class="block text-[10px] font-semibold text-ink-soft">{{ log.actor_username }}</span>
-                  <span class="block text-[8.5px] text-slate-400">用户 #{{ log.actor_id ?? '—' }}</span>
+          <template v-for="log in logs" :key="log.id">
+            <tr
+              class="cursor-pointer border-b border-line-soft last:border-0 hover:bg-[#fafaff]"
+              @click="toggleDetail(log.id)"
+            >
+              <td class="truncate px-3 py-2.5 font-mono text-[9px] text-slate-500">{{ dateLabel(log.created_at) }}</td>
+              <td class="px-3 py-2.5">
+                <div class="flex items-center gap-2">
+                  <span class="grid h-6 w-6 place-items-center rounded-md bg-indigo-50 text-[9px] font-bold text-indigo-700">{{ log.actor_username.slice(0, 1) }}</span>
+                  <span>
+                    <span class="block text-[10px] font-semibold text-ink-soft">{{ log.actor_username }}</span>
+                    <span class="block text-[8.5px] text-slate-400">用户 #{{ log.actor_id ?? '—' }}</span>
+                  </span>
+                </div>
+              </td>
+              <td class="px-3 py-2.5">
+                <span
+                  class="inline-flex rounded-md px-1.5 py-0.5 text-[8.5px] font-semibold"
+                  :class="{
+                    'bg-indigo-50 text-indigo-700': actionTone(log.action) === 'indigo',
+                    'bg-emerald-50 text-emerald-700': actionTone(log.action) === 'green',
+                    'bg-amber-50 text-amber-700': actionTone(log.action) === 'amber',
+                    'bg-rose-50 text-rose-700': actionTone(log.action) === 'rose',
+                  }"
+                >
+                  {{ actionLabel(log.action) }}
                 </span>
-              </div>
-            </td>
-            <td class="px-3 py-2.5">
-              <span
-                class="inline-flex rounded-md px-1.5 py-0.5 text-[8.5px] font-semibold"
-                :class="{
-                  'bg-indigo-50 text-indigo-700': actionTone(log.action) === 'indigo',
-                  'bg-emerald-50 text-emerald-700': actionTone(log.action) === 'green',
-                  'bg-amber-50 text-amber-700': actionTone(log.action) === 'amber',
-                  'bg-rose-50 text-rose-700': actionTone(log.action) === 'rose',
-                }"
-              >
-                {{ actionLabel(log.action) }}
-              </span>
-            </td>
-            <td class="truncate px-3 py-2.5 text-[9.5px] text-slate-600">
-              {{ log.resource }}<span v-if="log.resource_id" class="font-mono text-slate-400"> #{{ log.resource_id }}</span>
-              <span v-if="log.path" class="ml-1 text-[8.5px] text-slate-400">{{ log.path }}</span>
-            </td>
-            <td class="px-3 py-2.5">
-              <span class="inline-flex items-center gap-1 text-[9px] font-semibold" :class="log.success ? 'text-emerald-600' : 'text-rose-600'">
-                <span class="h-1.5 w-1.5 rounded-full bg-current" />{{ log.success ? '成功' : '失败' }}
-              </span>
-            </td>
-            <td class="truncate px-3 py-2.5 font-mono text-[9px] text-slate-500 max-lg:hidden">{{ log.ip || '—' }}</td>
-          </tr>
+              </td>
+              <td class="truncate px-3 py-2.5 text-[9.5px] text-slate-600">
+                {{ log.resource }}<span v-if="log.resource_id" class="font-mono text-slate-400"> #{{ log.resource_id }}</span>
+                <span v-if="log.path" class="ml-1 text-[8.5px] text-slate-400">{{ log.path }}</span>
+              </td>
+              <td class="px-3 py-2.5">
+                <span class="inline-flex items-center gap-1 text-[9px] font-semibold" :class="log.success ? 'text-emerald-600' : 'text-rose-600'">
+                  <span class="h-1.5 w-1.5 rounded-full bg-current" />{{ log.success ? '成功' : '失败' }}
+                </span>
+              </td>
+              <td class="truncate px-3 py-2.5 font-mono text-[9px] text-slate-500 max-lg:hidden">{{ log.ip || '—' }}</td>
+            </tr>
+            <tr v-if="expandedId === log.id" class="border-b border-line-soft bg-slate-50/70">
+              <td colspan="6" class="px-4 py-2.5">
+                <pre class="max-h-48 overflow-auto rounded-lg border border-line bg-white p-2 font-mono text-[10px] text-slate-600">{{ log.detail ? JSON.stringify(log.detail, null, 2) : '（无附加详情）' }}</pre>
+              </td>
+            </tr>
+          </template>
           <tr v-if="!logs.length">
             <td colspan="6" class="px-3 py-12 text-center text-[11px] text-slate-400">{{ loading ? '加载中…' : '暂无审计记录' }}</td>
           </tr>

@@ -36,14 +36,14 @@ type TabKey =
   | 'sources'
   | 'capabilities'
 
-const TABS: Array<{ value: TabKey; label: string }> = [
-  { value: 'stats', label: '事实统计' },
-  { value: 'facts', label: '事实验收' },
-  { value: 'candidates', label: '候选池' },
-  { value: 'grader', label: '判分器自检' },
-  { value: 'calibers', label: '业务口径' },
-  { value: 'sources', label: '数据源' },
-  { value: 'capabilities', label: '取数能力' },
+const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
+  { value: 'stats', label: '事实统计', permission: 'stats:read' },
+  { value: 'facts', label: '事实验收', permission: 'case:read' },
+  { value: 'candidates', label: '候选池', permission: 'candidate:read' },
+  { value: 'grader', label: '判分器自检', permission: 'grader:run' },
+  { value: 'calibers', label: '业务口径', permission: 'caliber:read' },
+  { value: 'sources', label: '数据源', permission: 'capability:read' },
+  { value: 'capabilities', label: '取数能力', permission: 'capability:read' },
 ]
 
 const toast = useToastStore()
@@ -52,9 +52,13 @@ const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
 
+const TABS = computed(() => ALL_TABS.filter((item) => auth.can(item.permission)))
+
 function resolveTab(value: unknown): TabKey {
   const key = String(value ?? '')
-  return TABS.some((item) => item.value === key) ? (key as TabKey) : 'stats'
+  const visible = TABS.value
+  if (visible.some((item) => item.value === key)) return key as TabKey
+  return visible[0]?.value ?? 'stats'
 }
 
 const tab = ref<TabKey>(resolveTab(route.query.tab))
@@ -169,8 +173,17 @@ async function loadStats(): Promise<void> {
 }
 
 watch(statsWindow, () => {
-  void loadStats()
+  void loadStats().catch((exc) => toast.error(errorMessage(exc)))
 })
+
+function factStatusMeta(status: string): { label: string; className: string } {
+  return (
+    FACT_STATUS_META[status] ?? {
+      label: status || '未知',
+      className: 'bg-slate-100 text-slate-600',
+    }
+  )
+}
 
 // ---------------------------------------------------------------- 事实验收
 const factCases = ref<TestCase[]>([])
@@ -550,7 +563,8 @@ const sourceForm = reactive({
 })
 
 async function loadSources(): Promise<void> {
-  const pageData = await api.dataSources.list({ page_size: 100, is_active: true })
+  // 加载全部数据源（含已停用），确保停用后可在界面重新启用
+  const pageData = await api.dataSources.list({ page_size: 100 })
   sources.value = pageData.items
 }
 
@@ -1096,9 +1110,9 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td">
                 <span
                   class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                  :class="FACT_STATUS_META[factStatus(item)].className"
+                  :class="factStatusMeta(factStatus(item)).className"
                 >
-                  {{ FACT_STATUS_META[factStatus(item)].label }}
+                  {{ factStatusMeta(factStatus(item)).label }}
                 </span>
               </td>
               <td class="td max-w-[260px] text-[11px] text-slate-600">
@@ -1243,7 +1257,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   <button
                     v-if="auth.can('candidate:triage')"
                     class="btn-ghost btn-xs"
-                    :disabled="loading || item.status === 'REJECTED'"
+                    :disabled="loading || item.status === 'REJECTED' || item.status === 'PROMOTED'"
                     @click="rejectCandidate(item)"
                   >
                     拒绝
@@ -1463,7 +1477,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               ? sourceForm.authText
                 ? '鉴权配置 JSON（已回显原值，可直接修改）'
                 : '鉴权配置 JSON（留空则保持不变）'
-              : '鉴权配置 JSON（可选），支持 header / value 字段'
+              : '鉴权配置 JSON（可选），如 {&quot;headers&quot;: {&quot;Authorization&quot;: &quot;Bearer ...&quot;}}'
           "
         />
         <div class="flex justify-end gap-2">
@@ -1825,7 +1839,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         </label>
         <div class="rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
           当前状态：
-          <span class="font-medium">{{ factStatus(factTarget ?? ({} as FactAtomView)) }}</span>
+          <span class="font-medium">{{ factStatusMeta(factStatus(factTarget ?? ({} as FactAtomView))).label }}</span>
           · 操作人将记录为当前登录账号，并写入用例修改历史。
         </div>
       </div>

@@ -1,12 +1,16 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+import { useAuthStore } from '../stores/auth'
 
 const route = useRoute()
-const tabs = [
-  { name: 'access-users', label: '用户管理', tab: 'users' },
-  { name: 'access-roles', label: '角色权限', tab: 'roles' },
-  { name: 'access-audit', label: '审计日志', tab: 'audit' },
+const auth = useAuthStore()
+const ALL_TABS = [
+  { name: 'access-users', label: '用户管理', tab: 'users', permission: 'user:read' },
+  { name: 'access-roles', label: '角色权限', tab: 'roles', permission: 'role:read' },
+  { name: 'access-audit', label: '审计日志', tab: 'audit', permission: 'audit:read' },
 ]
+const tabs = computed(() => ALL_TABS.filter((item) => auth.can(item.permission)))
 </script>
 
 <template>

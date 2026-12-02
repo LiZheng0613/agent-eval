@@ -79,6 +79,8 @@ async def resolve_template(
         ).scalar_one_or_none()
     if template is None:
         raise ValidationError(f"未找到可用的 Prompt 模板（默认编码 {default_code}）")
+    if not template.is_active:
+        raise ValidationError(f"Prompt 模板 {template.code} 已停用，请启用或更换模板")
     if template.template_type != expected_type:
         raise ValidationError(
             f"模板 {template.code} 类型为 {template.template_type}，期望 {expected_type}"

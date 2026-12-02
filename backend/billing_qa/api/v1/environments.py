@@ -564,6 +564,8 @@ async def preview_request(
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvPreviewResponse:
     """只读预览：用示例用例的请求变量与会话绑定配置渲染一次请求报文。"""
+    if PermissionCode.CASE_READ.value not in user.permissions:
+        raise ForbiddenError("使用示例用例预览请求报文需要 case:read 权限")
     env = await _get_env(db, env_id)
     case = await db.get(TestCase, payload.case_id)
     if case is None or case.deleted_at is not None:
@@ -618,6 +620,8 @@ async def debug_chat(
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvDebugChatResult:
     """探活调试：选一条用例把消息直发目标环境，仅回显报文，不写执行记录。"""
+    if PermissionCode.CASE_READ.value not in user.permissions:
+        raise ForbiddenError("使用示例用例调试发送消息需要 case:read 权限")
     env = await _get_env(db, env_id)
     case = await db.get(TestCase, payload.case_id)
     if case is None or case.deleted_at is not None:

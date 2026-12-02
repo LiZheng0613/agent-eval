@@ -75,6 +75,7 @@ const executionSort = ref<ExecutionSort>('')
 const live = ref(false)
 const showCopy = ref(false)
 const showRuntimeConfig = ref(false)
+const runtimeModalTask = ref<BatchTask | null>(null)
 const showRoundsExport = ref(false)
 const loading = ref(true)
 const notFound = ref(false)
@@ -144,7 +145,9 @@ const planHeading = computed(() => {
 })
 const planRounds = computed(() => Math.max(1, plan.value?.repeat_rounds ?? 1))
 /** 链根展示状态：不能直接拿根行 status（第 1 轮结束根行会是 COMPLETED）。 */
-const planDisplayStatus = computed(() => plan.value?.chain_status ?? plan.value?.status ?? '')
+const planDisplayStatus = computed(
+  () => plan.value?.chain_status ?? plan.value?.active_run_status ?? plan.value?.status ?? '',
+)
 const planHint = computed(() => {
   const current = plan.value
   if (!current) return ''
@@ -157,9 +160,14 @@ const planHint = computed(() => {
       : '创建后立即开始执行。'
   }
   if (planActive.value) {
+    if (planRounds.value > 1) {
+      return isPeriodic(current)
+        ? `计划生效中，到点会连续执行 ${planRounds.value} 轮：上一轮结束后立即开始下一轮。`
+        : `计划生效中，到点后自动连续执行 ${planRounds.value} 轮：上一轮结束后立即开始下一轮。`
+    }
     return isPeriodic(current)
-      ? `计划生效中，到点会连续执行 ${planRounds.value} 轮：上一轮结束后立即开始下一轮。`
-      : `计划生效中，到点后自动连续执行 ${planRounds.value} 轮：上一轮结束后立即开始下一轮。`
+      ? '计划生效中，按周期到点自动触发执行。'
+      : '计划生效中，到点后自动触发执行一次。'
   }
   if (current.last_run_at) {
     return `计划已触发${planRounds.value > 1 ? `，连续执行 ${planRounds.value} 轮` : ''}；历史执行见下方列表，可查看每一轮结果。`
@@ -259,7 +267,11 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
         data.items.find((item) => ['RUNNING', 'PENDING'].includes(item.status)) ??
         data.items[0]
       if (preferred) {
-        await selectRun(preferred.id, false)
+        const needsForce =
+          selectedRunId.value === preferred.id &&
+          (task.value?.status !== preferred.status ||
+            (['RUNNING', 'PENDING'].includes(preferred.status) && !socket))
+        await selectRun(preferred.id, false, needsForce)
         return true
       }
       selectedRunId.value = null
@@ -363,10 +375,37 @@ function schedulePageReload(taskId: number): void {
   }, 500)
 }
 
+function patchExecutionAnnotation(next: CaseExecutionItem): void {
+  const idx = executions.value.findIndex((item) => item.id === next.id)
+  if (idx < 0) return
+  const prev = executions.value[idx]
+  executions.value.splice(idx, 1, {
+    ...prev,
+    ...next,
+    attempt_count: Math.max(prev.attempt_count ?? 1, next.attempt_count ?? next.attempt_no ?? 1),
+  })
+}
+
+function trimExecutionPage(): void {
+  if (executions.value.length <= executionPageSize.value) return
+  if (!executionSort.value) {
+    const active = executions.value.filter((item) => ['RUNNING', 'PENDING'].includes(item.status))
+    const settled = executions.value.filter((item) => !['RUNNING', 'PENDING'].includes(item.status))
+    executions.value = [...active, ...settled].slice(0, executionPageSize.value)
+    return
+  }
+  executions.value = executions.value.slice(0, executionPageSize.value)
+}
+
 function applyEvent(event: TaskProgressEvent): void {
   if (event.type === 'ping') return
   // 入口统一校验 task_id，彻底杜绝切换轮次瞬间旧连接残余帧污染新轮次
   if (!task.value || event.task_id !== task.value.id) return
+  // 人工标记事件仅更新对应执行记录行，绝不污染任务状态或触发断连/切轮
+  if (event.type === 'execution_annotation') {
+    if (event.execution) patchExecutionAnnotation(event.execution)
+    return
+  }
   const currentTaskId = task.value.id
   if (event.metrics) metrics.value = event.metrics
   if (event.status) task.value.status = event.status
@@ -438,7 +477,7 @@ function applyEvent(event: TaskProgressEvent): void {
           schedulePageReload(currentTaskId)
         }
       }
-      executions.value = executions.value.slice(0, executionPageSize.value)
+      trimExecutionPage()
     } else {
       const index = executions.value.findIndex((item) => item.id === next.id)
       if (index >= 0) {
@@ -451,7 +490,7 @@ function applyEvent(event: TaskProgressEvent): void {
         executions.value.unshift(next)
         executionTotal.value += 1
       }
-      executions.value = executions.value.slice(0, executionPageSize.value)
+      trimExecutionPage()
     }
     sortExecutions()
   }
@@ -521,6 +560,13 @@ function schedulePlanReload(preferLatest = false): void {
  */
 function applyPlanEvent(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
+  // 人工标记事件只就地更新当前展示批次的执行行，不改任务/轮次状态也不触发整页切轮。
+  if (event.type === 'execution_annotation') {
+    if (event.execution && task.value?.id === event.task_id) {
+      patchExecutionAnnotation(event.execution)
+    }
+    return
+  }
   const currentPlan = plan.value
   if (!currentPlan) {
     if (event.task_id !== task.value?.id) return
@@ -695,6 +741,11 @@ async function loadExecutions(id: number): Promise<void> {
   try {
     const pageData = await api.tasks.executions(id, executionQuery())
     if (seq !== execSeq || task.value?.id !== id) return
+    if (executionPage.value > 1 && pageData.items.length === 0 && pageData.total > 0) {
+      executionPage.value = Math.max(1, Math.ceil(pageData.total / executionPageSize.value))
+      await loadExecutions(id)
+      return
+    }
     executions.value = pageData.items
     executionTotal.value = pageData.total
     lastExecutionLoadAt = Date.now()
@@ -736,22 +787,43 @@ function onCopied(created: BatchTask): void {
 
 function openRuntimeConfig(): void {
   if (!runtimeConfigTarget.value) return
+  runtimeModalTask.value = runtimeConfigTarget.value
   showRuntimeConfig.value = true
 }
+
+watch(showRuntimeConfig, (open) => {
+  if (!open) runtimeModalTask.value = null
+})
 
 function onRuntimeUpdated(updated: BatchTask): void {
   if (task.value?.id === updated.id) task.value = updated
   if (plan.value?.id === updated.id) plan.value = updated
+  patchRun(updated)
+}
+
+async function syncPlanSnapshot(): Promise<void> {
+  if (!plan.value) return
+  try {
+    plan.value = await api.tasks.get(plan.value.id)
+  } catch {
+    // 忽略计划快照刷新失败
+  }
 }
 
 async function refresh(): Promise<void> {
   if (plan.value) {
+    const prevSelected = selectedRunId.value
     try {
       plan.value = await api.tasks.get(plan.value.id)
     } catch {
       // 计划刷新失败时保留原展示，由 runs 请求给出错误
     }
-    if (await loadRuns()) toast.success('刷新成功')
+    if (await loadRuns()) {
+      if (selectedRunId.value && selectedRunId.value === prevSelected) {
+        await loadTaskDetail(selectedRunId.value).catch(reportError)
+      }
+      toast.success('刷新成功')
+    }
     return
   }
   if (!task.value) return
@@ -763,8 +835,8 @@ async function refresh(): Promise<void> {
   }
 }
 
-async function selectRun(runId: number, resetPage = true): Promise<void> {
-  if (selectedRunId.value === runId && task.value?.id === runId) return
+async function selectRun(runId: number, resetPage = true, force = false): Promise<void> {
+  if (!force && selectedRunId.value === runId && task.value?.id === runId) return
   disconnectSocket()
   selectedRunId.value = runId
   if (resetPage) executionPage.value = 1
@@ -834,7 +906,10 @@ async function startTask(): Promise<void> {
     await api.tasks.start(task.value.id)
     toast.success('任务已启动')
     await loadTaskDetail(task.value.id)
-    if (isPeriodicPlan.value) void loadRuns()
+    if (isPeriodicPlan.value) {
+      await syncPlanSnapshot()
+      void loadRuns()
+    }
   } catch (exc) {
     reportError(exc)
   }
@@ -854,7 +929,10 @@ async function abortTask(): Promise<void> {
     await api.tasks.abort(task.value.id)
     toast.success('终止指令已下发')
     await loadTaskDetail(task.value.id)
-    if (isPeriodicPlan.value) void loadRuns()
+    if (isPeriodicPlan.value) {
+      await syncPlanSnapshot()
+      void loadRuns()
+    }
   } catch (exc) {
     reportError(exc)
   }
@@ -916,7 +994,10 @@ async function retryFailedTask(): Promise<void> {
     const result = await api.tasks.retryFailed(task.value.id)
     toast.success(result.message)
     await loadTaskDetail(task.value.id)
-    if (isPeriodicPlan.value) void loadRuns()
+    if (isPeriodicPlan.value) {
+      await syncPlanSnapshot()
+      void loadRuns()
+    }
   } catch (exc) {
     reportError(exc)
   }
@@ -936,6 +1017,7 @@ async function continueRoundsTask(): Promise<void> {
     const next = await api.tasks.continueRounds(task.value.id)
     toast.success(`已继续执行：${next.code}`)
     if (plan.value) {
+      await syncPlanSnapshot()
       await loadRuns(true)
     } else {
       await loadTaskDetail(next.id)
@@ -959,7 +1041,10 @@ async function resumeTask(): Promise<void> {
     const result = await api.tasks.resume(task.value.id)
     toast.success(result.message)
     await loadTaskDetail(task.value.id)
-    if (isPeriodicPlan.value) void loadRuns()
+    if (isPeriodicPlan.value) {
+      await syncPlanSnapshot()
+      void loadRuns()
+    }
   } catch (exc) {
     reportError(exc)
   }
@@ -1012,6 +1097,7 @@ async function runPlanNow(): Promise<void> {
     const run = await api.tasks.runNow(target.id)
     toast.success(`已按计划立即执行一次：${run.code}`)
     if (plan.value) {
+      await syncPlanSnapshot()
       runsPage.value = 1
       await loadRuns(true)
     } else {
@@ -1108,6 +1194,11 @@ watch(
   (id, previous) => {
     if (id === previous) return
     disconnectSocket()
+    if (planReloadTimer !== null) {
+      window.clearTimeout(planReloadTimer)
+      planReloadTimer = null
+    }
+    planReloadPreferLatest = false
     notFound.value = false
     runsPage.value = 1
     selectedRunId.value = null
@@ -1224,7 +1315,7 @@ onBeforeUnmount(() => {
                 </Transition>
               </span>
               <StatusPill
-                :status="planDisplayStatus"
+                :status="planStopped ? 'ABORTED' : planDisplayStatus"
                 :label="planStopped ? '已停止' : null"
               />
             </div>
@@ -1235,6 +1326,7 @@ onBeforeUnmount(() => {
             <button
               v-if="auth.can('task:create') && isSchedulePlan && (plan.available_actions ? plan.available_actions.includes('run_now') : planActive)"
               class="btn-primary btn-xs"
+              :disabled="actionBusy"
               @click="runPlanNow"
             >
               立即执行
@@ -1242,6 +1334,7 @@ onBeforeUnmount(() => {
             <button
               v-if="auth.can('task:create') && !isSchedulePlan && plan.status === 'PENDING'"
               class="btn-primary btn-xs"
+              :disabled="actionBusy"
               @click="startRootTask"
             >
               启动
@@ -1249,6 +1342,7 @@ onBeforeUnmount(() => {
             <button
               v-if="auth.can('task:create') && isSchedulePlan && !planActive && plan.available_actions?.includes('enable_plan')"
               class="btn-ghost btn-xs"
+              :disabled="actionBusy"
               @click="togglePlan(true)"
             >
               启用计划
@@ -1256,6 +1350,7 @@ onBeforeUnmount(() => {
             <button
               v-if="auth.can('task:stop') && planStoppable"
               class="btn-danger btn-xs"
+              :disabled="actionBusy"
               @click="stopPlan"
             >
               停止计划
@@ -1390,7 +1485,13 @@ onBeforeUnmount(() => {
                   </div>
                   <p class="mt-0.5 font-mono text-[11px] text-slate-500">{{ run.code }}</p>
                 </td>
-                <td class="td"><StatusPill :status="run.status" size="sm" /></td>
+                <td class="td">
+                  <StatusPill
+                    :status="run.control_state === 'ABORTING' && run.status === 'RUNNING' ? 'ABORTING' : run.status"
+                    :label="run.control_state === 'ABORTING' && run.status === 'RUNNING' ? '终止中' : null"
+                    size="sm"
+                  />
+                </td>
                 <td class="td">
                   <div class="flex items-center gap-2">
                     <div class="h-1.5 w-20 overflow-hidden rounded-full bg-slate-100">
@@ -1525,7 +1626,7 @@ onBeforeUnmount(() => {
   <TaskCreateModal v-model="showCopy" :copy-from="plan ?? task" @created="onCopied" />
   <TaskRuntimeConfigModal
     v-model="showRuntimeConfig"
-    :task="runtimeConfigTarget"
+    :task="runtimeModalTask"
     @updated="onRuntimeUpdated"
   />
   <!-- 多轮报表：计划视图用计划根，子批次视图由后端自动解析到所属计划 -->

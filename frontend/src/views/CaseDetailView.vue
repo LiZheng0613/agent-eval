@@ -82,6 +82,7 @@ const loadError = ref('')
 const saving = ref(false)
 // 刷新序号：快速切换用例时丢弃过期响应，避免旧数据覆盖新用例。
 let refreshSeq = 0
+let lastLoadAt = 0
 
 const drawerOpen = ref(false)
 const copying = ref(false)
@@ -337,6 +338,7 @@ async function refresh(): Promise<void> {
     return
   }
   const seq = ++refreshSeq
+  lastLoadAt = Date.now()
   loading.value = true
   loadError.value = ''
   try {
@@ -410,8 +412,8 @@ function applyRouteAction(): void {
   const nextQuery = { ...route.query }
   delete nextQuery.action
   void router.replace({ query: nextQuery })
-  if (action === 'review' && canReview(item.value)) openReview()
-  else if (action === 'freeze' && canFreeze.value) openFreeze()
+  if (action === 'review' && auth.can('case:review') && canReview(item.value)) openReview()
+  else if (action === 'freeze' && auth.can('case:freeze') && canFreeze.value) openFreeze()
 }
 
 function openCopy(): void {
@@ -482,7 +484,11 @@ async function submitReview(targetStatus: 'APPROVED' | 'REJECTED' | 'PENDING'): 
     toast.error('驳回必须填写原因，便于用例负责人整改与追溯')
     return
   }
-  if (targetStatus === 'APPROVED' && pendingFacts.value.length > 0) {
+  if (
+    targetStatus === 'APPROVED' &&
+    current.grading_mode === 'ANSWER_CONTRACT' &&
+    pendingFacts.value.length > 0
+  ) {
     toast.error(`仍有 ${pendingFacts.value.length} 条 Must 事实未取证，无法评审通过`)
     return
   }
@@ -586,6 +592,7 @@ async function exportHistory(format: 'xlsx' | 'jsonl'): Promise<void> {
 
 async function loadExecutions(silent = false): Promise<void> {
   if (!item.value) return
+  lastLoadAt = Date.now()
   if (!silent) executionLoading.value = true
   try {
     const pageData = await api.cases.executions(item.value.id, {
@@ -624,8 +631,10 @@ function applyExecutionEvent(event: TaskProgressEvent): void {
   if (!event || event.type === 'ping') return
   const execution = event.execution
   if (!execution || execution.case_id !== item.value?.id) return
-  // 开始 / 完成都刷新历史列表；只有终态才影响趋势与通过率。
-  if (!['RUNNING', 'PENDING'].includes(execution.status)) scheduleTrendReload()
+  // 开始 / 完成都刷新历史列表；人工标记不影响趋势，只有终态执行才刷新趋势与通过率。
+  if (event.type !== 'execution_annotation' && !['RUNNING', 'PENDING'].includes(execution.status)) {
+    scheduleTrendReload()
+  }
   if (liveReloadTimer !== null) return
   liveReloadTimer = window.setTimeout(() => {
     liveReloadTimer = null
@@ -635,6 +644,7 @@ function applyExecutionEvent(event: TaskProgressEvent): void {
 
 useTaskEventStream(applyExecutionEvent, {
   onOpen: () => {
+    if (Date.now() - lastLoadAt <= 1200) return
     void loadExecutions(true)
     scheduleTrendReload()
   },
@@ -1086,6 +1096,7 @@ onBeforeUnmount(() => {
                   含草稿试跑
                 </label>
                 <button
+                  v-if="auth.can('case:export')"
                   class="btn-ghost btn-xs"
                   :disabled="historyExporting || !executionTotal"
                   title="导出该用例全部历史执行的 Excel 趋势报表（概览 / 明细 / 口径说明）"
@@ -1094,6 +1105,7 @@ onBeforeUnmount(() => {
                   导出趋势 Excel
                 </button>
                 <button
+                  v-if="auth.can('case:export')"
                   class="btn-ghost btn-xs"
                   :disabled="historyExporting || !executionTotal"
                   title="导出完整字段（轮次轨迹 / 裁决明细），不做任何截断，供程序消费"

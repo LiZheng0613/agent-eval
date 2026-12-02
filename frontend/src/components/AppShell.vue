@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import { ApiError, setToken } from '../api/client'
+import BaseModal from './BaseModal.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
+import { useToastStore } from '../stores/toast'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationItem } from '../types'
 
@@ -11,10 +14,58 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const breadcrumbStore = useBreadcrumbStore()
+const toast = useToastStore()
 
 const notifyOpen = ref(false)
 const notifications = ref<NotificationItem[]>([])
 const badgeCount = computed(() => Math.min(notifications.value.length, 9))
+
+const pwdModalOpen = ref(false)
+const pwdSaving = ref(false)
+const pwdForm = reactive({
+  oldPassword: '',
+  newPassword: '',
+  confirmPassword: '',
+})
+
+function openChangePassword(): void {
+  pwdForm.oldPassword = ''
+  pwdForm.newPassword = ''
+  pwdForm.confirmPassword = ''
+  pwdModalOpen.value = true
+}
+
+async function submitChangePassword(): Promise<void> {
+  if (!pwdForm.oldPassword || !pwdForm.newPassword) {
+    toast.error('请填写原密码与新密码')
+    return
+  }
+  if (pwdForm.newPassword.length < 8) {
+    toast.error('新密码长度至少为 8 位')
+    return
+  }
+  if (pwdForm.newPassword === pwdForm.oldPassword) {
+    toast.error('新密码不能与原密码相同')
+    return
+  }
+  if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+    toast.error('两次输入的新密码不一致')
+    return
+  }
+  pwdSaving.value = true
+  try {
+    const res = await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword)
+    setToken(res.access_token)
+    auth.token = res.access_token
+    auth.applyProfile(res.user)
+    pwdModalOpen.value = false
+    toast.success('密码修改成功')
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '修改密码失败，请稍后重试')
+  } finally {
+    pwdSaving.value = false
+  }
+}
 
 function notifyTime(value: string): string {
   const date = new Date(value)
@@ -52,7 +103,7 @@ interface NavItem {
   path: string
   icon: string
   permission?: string
-  adminOnly?: boolean
+  anyPermissions?: string[]
 }
 
 const navItems: NavItem[] = [
@@ -89,23 +140,34 @@ const navItems: NavItem[] = [
     label: '运营后台',
     path: '/ops',
     icon: 'M4 19V9m5 10V5m5 14v-7m5 7V8M3 21h18',
-    permission: 'stats:read',
+    anyPermissions: [
+      'stats:read',
+      'case:read',
+      'candidate:read',
+      'grader:run',
+      'caliber:read',
+      'capability:read',
+    ],
   },
   {
     name: 'access',
     label: '用户与权限',
-    path: '/access/users',
+    path: '/access',
     icon: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
-    adminOnly: true,
+    anyPermissions: ['user:read', 'role:read', 'audit:read'],
   },
 ]
 
 const visibleNavItems = computed(() =>
   navItems.filter((item) => {
-    if (item.adminOnly && !auth.isAdmin) return false
+    if (item.anyPermissions && !auth.canAny(item.anyPermissions)) return false
     if (item.permission && !auth.can(item.permission)) return false
     return true
   }),
+)
+
+const canSettings = computed(() =>
+  auth.canAny(['environment:read', 'model:read', 'maintenance:read']),
 )
 
 const roleLabel = computed(() => {
@@ -116,7 +178,8 @@ const roleLabel = computed(() => {
     TEST_OPERATOR: '测试执行员',
     VIEWER: '只读观察员',
   }
-  return labels[auth.roles[0] ?? ''] ?? '操作员'
+  const primary = auth.roles[0] ?? ''
+  return labels[primary] ?? (primary || '成员')
 })
 
 const activeName = computed(
@@ -285,7 +348,7 @@ function logout(): void {
                 </div>
                 <p v-else class="py-5 text-center text-[10px] text-slate-400">暂无通知</p>
                 <RouterLink
-                  v-if="auth.isAdmin"
+                  v-if="auth.can('audit:read')"
                   to="/access/audit"
                   class="mt-1 block border-t border-line-soft pt-2 text-[9.5px] font-semibold text-brand"
                   @click="notifyOpen = false"
@@ -295,6 +358,7 @@ function logout(): void {
               </div>
             </div>
             <RouterLink
+              v-if="canSettings"
               to="/settings"
               class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition"
               :class="
@@ -302,13 +366,24 @@ function logout(): void {
                   ? 'bg-brand-soft text-brand'
                   : 'text-slate-500 hover:bg-canvas hover:text-ink'
               "
-              title="环境与模型"
-              aria-label="环境与模型"
+              title="环境、模型与数据治理"
+              aria-label="环境、模型与数据治理"
             >
               <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3c0-.34-.03-.67-.1-1l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-1.7-1L14.8 3h-4l-.4 2.6a7.5 7.5 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.5 7.5 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.07-.33.1-.66.1-1Z" />
               </svg>
             </RouterLink>
+            <button
+              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-brand"
+              title="修改密码"
+              aria-label="修改密码"
+              @click="openChangePassword"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="5" y="11" width="14" height="10" rx="2" />
+                <path stroke-linecap="round" d="M8 11V7a4 4 0 1 1 8 0v4" />
+              </svg>
+            </button>
             <button
               class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-rose-500"
               title="退出登录"
@@ -357,6 +432,14 @@ function logout(): void {
           </div>
         </header>
 
+        <div
+          v-if="auth.mustChangePassword"
+          class="mx-6 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 max-md:mx-4"
+        >
+          <span>当前账号正在使用初始或重置临时密码，请尽快完成首次修改密码以保障账号安全。</span>
+          <button class="btn-primary btn-xs" @click="openChangePassword">立即修改密码</button>
+        </div>
+
         <main
           class="mx-auto w-full max-w-[1460px] flex-1 px-6 max-md:px-4"
           :class="isWorkbench ? 'min-h-0 overflow-hidden pb-0' : 'pb-8'"
@@ -377,5 +460,46 @@ function logout(): void {
         </footer>
       </div>
     </div>
+
+    <BaseModal v-model="pwdModalOpen" title="修改密码" max-width="max-w-md">
+      <form class="space-y-3" @submit.prevent="submitChangePassword">
+        <div>
+          <label class="label">原密码</label>
+          <input
+            v-model="pwdForm.oldPassword"
+            type="password"
+            class="input"
+            autocomplete="current-password"
+            placeholder="请输入当前密码"
+          />
+        </div>
+        <div>
+          <label class="label">新密码</label>
+          <input
+            v-model="pwdForm.newPassword"
+            type="password"
+            class="input"
+            autocomplete="new-password"
+            placeholder="至少 8 位，且不能与原密码相同"
+          />
+        </div>
+        <div>
+          <label class="label">确认新密码</label>
+          <input
+            v-model="pwdForm.confirmPassword"
+            type="password"
+            class="input"
+            autocomplete="new-password"
+            placeholder="再次输入新密码"
+          />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="btn-ghost" @click="pwdModalOpen = false">取消</button>
+          <button type="submit" class="btn-primary" :disabled="pwdSaving">
+            {{ pwdSaving ? '提交中…' : '保存新密码' }}
+          </button>
+        </div>
+      </form>
+    </BaseModal>
   </div>
 </template>

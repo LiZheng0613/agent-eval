@@ -40,7 +40,13 @@ _RUNTIME_UPDATE = ToolAnnotations(
     openWorldHint=True,
 )
 _TERMINAL_STATUSES = {"COMPLETED", "ABORTED", "FAILED"}
-_ERROR_STATUSES = {"ERROR", "FAILED", "ABORTED"}
+_ERROR_STATUSES = {
+    "ERROR",
+    "FAILED",
+    "ABORTED",
+    "MAX_TURNS_EXCEEDED",
+    "REPETITION_ABORT",
+}
 
 ProgressReporter = Callable[[float, str | None], Awaitable[None]]
 

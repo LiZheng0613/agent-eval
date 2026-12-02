@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -94,17 +95,34 @@ def install_origin_guard(app: FastAPI) -> None:
     @app.middleware("http")
     async def _mcp_origin_guard(request: Any, call_next: Any) -> Any:
         path = request.url.path.rstrip("/") or "/"
-        if path == mcp_path and "origin" in request.headers:
-            origin = (request.headers.get("origin") or "").strip().rstrip("/")
-            if origin not in allowed:
-                logger.warning("拒绝非法 Origin 的 MCP 请求: %s", origin)
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "code": "FORBIDDEN_ORIGIN",
-                        "message": "MCP Origin 不在允许列表内",
-                    },
+        if path == mcp_path:
+            if "origin" in request.headers:
+                origin = (request.headers.get("origin") or "").strip().rstrip("/")
+                if origin not in allowed:
+                    logger.warning("拒绝非法 Origin 的 MCP 请求: %s", origin)
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "code": "FORBIDDEN_ORIGIN",
+                            "message": "MCP Origin 不在允许列表内",
+                        },
+                    )
+            expected_token = (settings.mcp_auth_token or "").strip()
+            if expected_token:
+                auth_header = (request.headers.get("authorization") or "").strip()
+                provided = (
+                    auth_header[7:].strip()
+                    if auth_header.lower().startswith("bearer ")
+                    else ""
                 )
+                if not provided or not hmac.compare_digest(provided, expected_token):
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "code": "MCP_UNAUTHORIZED",
+                            "message": "缺少或无效的 MCP 访问令牌",
+                        },
+                    )
         return await call_next(request)
 
 

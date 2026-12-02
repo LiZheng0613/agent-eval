@@ -102,10 +102,16 @@ def add_audit(
     path: str | None = None,
     success: bool = True,
     status_code: int | None = None,
+    actor_id: int | None = None,
 ) -> None:
+    resolved_actor_id = (
+        actor_id
+        if actor_id is not None
+        else (actor.id if actor and actor.id else None)
+    )
     db.add(
         SysAuditLog(
-            actor_id=actor.id if actor and actor.id else None,
+            actor_id=resolved_actor_id,
             actor_username=actor_username or (actor.username if actor else "unknown"),
             action=action,
             resource=resource,
@@ -194,6 +200,7 @@ async def authenticate(
         add_audit(
             db,
             actor=None,
+            actor_id=user.id,
             actor_username=user.username,
             action="auth.login_failed",
             resource="auth",
@@ -221,6 +228,7 @@ async def authenticate(
         add_audit(
             db,
             actor=None,
+            actor_id=user.id,
             actor_username=user.username,
             action="auth.login_failed",
             resource="auth",
@@ -243,6 +251,7 @@ async def authenticate(
         add_audit(
             db,
             actor=None,
+            actor_id=user.id,
             actor_username=user.username,
             action="auth.login_failed",
             resource="auth",
@@ -265,6 +274,7 @@ async def authenticate(
     add_audit(
         db,
         actor=None,
+        actor_id=user.id,
         actor_username=user.username,
         action="auth.login",
         resource="auth",
@@ -364,6 +374,9 @@ async def _validate_role_ids(db: AsyncSession, role_ids: list[int]) -> list[SysR
     roles = list(rows.scalars().all())
     if len({r.id for r in roles}) != len(set(role_ids)):
         raise ValidationError("包含不存在的角色")
+    disabled = [r.code for r in roles if r.status != "ACTIVE"]
+    if disabled:
+        raise ValidationError(f"包含已禁用的角色，无法分配: {', '.join(disabled)}")
     return roles
 
 
@@ -653,6 +666,8 @@ async def reset_password(
     user.must_change_password = True
     user.failed_login_count = 0
     user.locked_until = None
+    if user.status == UserStatus.LOCKED.value:
+        user.status = UserStatus.ACTIVE.value
     user.token_version += 1
     add_audit(
         db,
@@ -720,6 +735,10 @@ async def change_password(
     user = await get_user(db, user_id)
     if not await verify_password_async(old_password, user.password_hash):
         raise AppError("原密码错误", code="AUTH_FAILED", status_code=400)
+    if len(new_password) < 8:
+        raise ValidationError("新密码长度至少为 8 位")
+    if new_password == old_password:
+        raise ValidationError("新密码不能与原密码相同")
     user.password_hash = await hash_password_async(new_password)
     user.must_change_password = False
     user.token_version += 1
@@ -802,6 +821,19 @@ async def _validate_permission_codes(db: AsyncSession, codes: list[str]) -> list
     return permissions
 
 
+async def _ensure_can_manage_role(
+    db: AsyncSession, actor: CurrentUser | None, role: SysRole
+) -> None:
+    """非系统管理员不得修改/停用/启用/删除系统管理员角色或权限高于自身的角色。"""
+    if actor is None or actor.is_admin:
+        return
+    if role.code == SYSTEM_ADMIN_CODE:
+        raise ForbiddenError("非系统管理员不能修改系统管理员角色")
+    existing_perms = await _role_permission_codes(db, [role.id])
+    if not existing_perms.issubset(actor.permissions):
+        raise ForbiddenError("不能管理权限范围超过自身的更高权限角色")
+
+
 async def create_role(
     db: AsyncSession,
     *,
@@ -811,6 +843,8 @@ async def create_role(
     data_scope: str,
     permission_codes: list[str],
     actor: CurrentUser | None,
+    ip: str | None = None,
+    user_agent: str | None = None,
     path: str | None = None,
 ) -> SysRole:
     code = code.strip()
@@ -819,8 +853,8 @@ async def create_role(
     exists = (await db.execute(select(SysRole).where(SysRole.code == code))).scalar_one_or_none()
     if exists is not None:
         raise ConflictError("角色编码已存在")
-    if data_scope not in {"ALL", "ENV", "OWN"}:
-        raise ValidationError("无效的数据范围")
+    if data_scope != "ALL":
+        raise ValidationError("当前版本暂仅支持 ALL 数据范围，ENV/OWN 尚未开放")
     _ensure_can_grant_permissions(actor, permission_codes)
     permissions = await _validate_permission_codes(db, permission_codes)
     role = SysRole(
@@ -847,6 +881,8 @@ async def create_role(
         resource="role",
         resource_id=role.id,
         detail={"code": role.code, "permissions": permission_codes},
+        ip=ip,
+        user_agent=user_agent,
         method="POST",
         path=path,
         status_code=201,
@@ -864,13 +900,16 @@ async def update_role(
     data_scope: str | None,
     status: str | None,
     actor: CurrentUser | None,
+    ip: str | None = None,
+    user_agent: str | None = None,
     path: str | None = None,
 ) -> SysRole:
     role = await db.get(SysRole, role_id)
     if role is None:
         raise NotFoundError("角色不存在")
-    if data_scope is not None and data_scope not in {"ALL", "ENV", "OWN"}:
-        raise ValidationError("无效的数据范围")
+    await _ensure_can_manage_role(db, actor, role)
+    if data_scope is not None and data_scope != "ALL":
+        raise ValidationError("当前版本暂仅支持 ALL 数据范围，ENV/OWN 尚未开放")
     if status is not None and status not in {"ACTIVE", "DISABLED"}:
         raise ValidationError("无效的角色状态")
     if role.code == SYSTEM_ADMIN_CODE and status == "DISABLED":
@@ -903,6 +942,8 @@ async def update_role(
         resource="role",
         resource_id=role.id,
         detail={"name": role.name, "data_scope": role.data_scope, "status": role.status},
+        ip=ip,
+        user_agent=user_agent,
         method="PATCH",
         path=path,
         status_code=200,
@@ -917,6 +958,8 @@ async def set_role_permissions(
     role_id: int,
     permission_codes: list[str],
     actor: CurrentUser | None,
+    ip: str | None = None,
+    user_agent: str | None = None,
     path: str | None = None,
 ) -> list[str]:
     role = await db.get(SysRole, role_id)
@@ -924,6 +967,7 @@ async def set_role_permissions(
         raise NotFoundError("角色不存在")
     if role.code == SYSTEM_ADMIN_CODE:
         raise ConflictError("系统管理员权限固定为全量，不能修改")
+    await _ensure_can_manage_role(db, actor, role)
     _ensure_can_grant_permissions(actor, permission_codes)
     permissions = await _validate_permission_codes(db, permission_codes)
     await db.execute(
@@ -952,6 +996,8 @@ async def set_role_permissions(
         resource="role",
         resource_id=role.id,
         detail={"permissions": sorted(set(permission_codes))},
+        ip=ip,
+        user_agent=user_agent,
         method="PUT",
         path=path,
         status_code=200,
@@ -965,6 +1011,8 @@ async def delete_role(
     *,
     role_id: int,
     actor: CurrentUser | None,
+    ip: str | None = None,
+    user_agent: str | None = None,
     path: str | None = None,
 ) -> None:
     role = await db.get(SysRole, role_id)
@@ -972,6 +1020,7 @@ async def delete_role(
         raise NotFoundError("角色不存在")
     if role.is_system:
         raise ConflictError("内置角色不能删除")
+    await _ensure_can_manage_role(db, actor, role)
     user_count = (
         await db.execute(
             select(func.count()).select_from(sys_user_role).where(
@@ -990,6 +1039,8 @@ async def delete_role(
         action="role.delete",
         resource="role",
         resource_id=role_id,
+        ip=ip,
+        user_agent=user_agent,
         method="DELETE",
         path=path,
         status_code=204,

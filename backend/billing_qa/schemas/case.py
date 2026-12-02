@@ -432,6 +432,27 @@ class CaseUpdate(BaseModel):
     def _check_request_variables(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         return validate_request_variables(value)
 
+    @model_validator(mode="after")
+    def _reject_null_non_nullable(self) -> CaseUpdate:
+        non_nullable = (
+            "name",
+            "status",
+            "priority",
+            "fail_fast",
+            "max_turns",
+            "grading_mode",
+            "input_type",
+            "risk_level",
+            "review_status",
+            "simulator_template_strategy",
+            "judge_template_strategy",
+            "judge_strategy",
+        )
+        for field_name in self.model_fields_set:
+            if field_name in non_nullable and getattr(self, field_name) is None:
+                raise ValueError(f"字段 {field_name} 不允许设置为 null")
+        return self
+
 
 class FactVerifyRequest(BaseModel):
     """单条事实的取证结论。"""

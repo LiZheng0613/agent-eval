@@ -745,8 +745,14 @@ const aggregate = computed(() => {
 })
 
 const policyNotes = computed<string[]>(() => {
-  const notes = aggregate.value?.policy_notes
-  return Array.isArray(notes) ? notes.map(String) : []
+  const top = aggregate.value?.policy_notes
+  if (Array.isArray(top)) return top.map(String)
+  const quality = aggregate.value?.quality
+  if (quality && typeof quality === 'object') {
+    const qNotes = (quality as Record<string, unknown>).policy_notes
+    if (Array.isArray(qNotes)) return qNotes.map(String)
+  }
+  return []
 })
 
 const dims = computed(() => {
@@ -974,7 +980,13 @@ async function copyTraceUid(): Promise<void> {
               <TraceIcon name="download" :size="11" />
               导出报告
             </button>
-            <button type="button" class="btn-primary btn-xs" title="回到调试工作台重新执行" @click="rerun">
+            <button
+              v-if="auth.can('case:debug') && auth.can('case:read')"
+              type="button"
+              class="btn-primary btn-xs"
+              title="回到调试工作台重新执行"
+              @click="rerun"
+            >
               <TraceIcon name="refresh" :size="11" />
               重新执行
             </button>

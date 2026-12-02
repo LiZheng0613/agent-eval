@@ -238,12 +238,11 @@ function judgeReason(detail: ExecutionDetail): string {
   return ''
 }
 
-function factRows(detail: ExecutionDetail): FactRow[] {
+function allFactRows(detail: ExecutionDetail): FactRow[] {
   const raw = detail.fact_results
   if (!Array.isArray(raw)) return []
   return raw
     .filter((entry) => entry && typeof entry === 'object')
-    .slice(0, 8)
     .map((entry) => {
       const fact = entry as Record<string, unknown>
       return {
@@ -255,10 +254,19 @@ function factRows(detail: ExecutionDetail): FactRow[] {
     })
 }
 
+function factRows(detail: ExecutionDetail): FactRow[] {
+  // 失败事实优先展示，避免截断时漏看失败项
+  return allFactRows(detail)
+    .sort((a, b) => Number(a.passed) - Number(b.passed))
+    .slice(0, 8)
+}
+
 function factSummary(detail: ExecutionDetail): string {
-  const rows = factRows(detail)
+  const rows = allFactRows(detail)
   if (!rows.length) return ''
-  return `${rows.filter((fact) => fact.passed).length} / ${rows.length} 命中`
+  const hit = rows.filter((fact) => fact.passed).length
+  const extra = rows.length > 8 ? `（仅展示前 8 条，失败优先）` : ''
+  return `${hit} / ${rows.length} 命中${extra}`
 }
 
 function formatFactValue(value: unknown): string {
@@ -726,10 +734,18 @@ watch(
                   本次试运行内容已固化为版本；如需继续流转，可直接评审或冻结。
                 </p>
                 <div class="mt-2 flex gap-2">
-                  <button v-if="canReview" class="btn-ghost btn-xs flex-1 !border !border-emerald-200 !bg-white" @click="goDetail('review')">
+                  <button
+                    v-if="auth.can('case:review') && canReview"
+                    class="btn-ghost btn-xs flex-1 !border !border-emerald-200 !bg-white"
+                    @click="goDetail('review')"
+                  >
                     评审
                   </button>
-                  <button v-if="canFreeze" class="btn-ghost btn-xs flex-1 !border !border-emerald-200 !bg-white" @click="goDetail('freeze')">
+                  <button
+                    v-if="auth.can('case:freeze') && canFreeze"
+                    class="btn-ghost btn-xs flex-1 !border !border-emerald-200 !bg-white"
+                    @click="goDetail('freeze')"
+                  >
                     冻结进数据集
                   </button>
                 </div>

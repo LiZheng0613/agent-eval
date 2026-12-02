@@ -80,7 +80,7 @@ async def environment_comparison(
     data = await client.request_json(
         "GET", "/executions/environment-summary", params={"days": safe_days}
     )
-    rows = data if isinstance(data, list) else (data or {}).get("items", [])
+    rows = data if isinstance(data, list) else (data or {}).get("environments", [])
     return McpToolResult(
         summary=f"已返回近 {safe_days} 天 {len(rows)} 个执行环境的质量对比",
         data={"days": safe_days, "environments": rows},

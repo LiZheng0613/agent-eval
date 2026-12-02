@@ -72,7 +72,7 @@ class ModelConfigCreate(ModelConfigBase):
 
 
 class ModelConfigUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=128)
     role: ModelRole | None = None
     connection_type: ModelConnectionType | None = None
     provider: str | None = None
@@ -87,11 +87,11 @@ class ModelConfigUpdate(BaseModel):
     model_name: str | None = None
     api_key: str | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
-    top_p: float | None = None
+    top_p: float | None = Field(default=None, gt=0, le=1)
     max_tokens: int | None = Field(default=None, ge=1, le=131072)
-    timeout_seconds: float | None = None
-    rpm_limit: int | None = None
-    max_retries: int | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
+    rpm_limit: int | None = Field(default=None, ge=1, le=6000)
+    max_retries: int | None = Field(default=None, ge=0, le=10)
     response_format_json: bool | None = None
     extra_params: dict | None = None
     is_active: bool | None = None

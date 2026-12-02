@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import types
 import uuid
 from io import BytesIO
@@ -10,33 +12,53 @@ from typing import Any
 import httpx
 import pytest
 from openpyxl import load_workbook
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Column, MetaData, String, Table, delete, select
 from sqlalchemy.dialects import postgresql
 
-from billing_qa.core.control_store import ControlStore
+from billing_qa.core.config import settings
+from billing_qa.core.control_store import ControlStore, control_store
 from billing_qa.core.event_bus import EventBus
+from billing_qa.core.exceptions import ValidationError as AppValidationError
+from billing_qa.core.rate_limiter import QpsLimiter
 from billing_qa.core.search import keyword_condition
 from billing_qa.db.session import SessionLocal
 from billing_qa.main import app
-from billing_qa.models.enums import TaskScheduleType, TaskStatus
+from billing_qa.mcp.formatter import mask_payload
+from billing_qa.mcp.tools.admin import manage_maintenance
+from billing_qa.mcp.tools.dashboard import environment_comparison
+from billing_qa.models.enums import TaskRole, TaskScheduleType, TaskStatus, TemplateType
 from billing_qa.models.user import SysRole, SysUser
-from billing_qa.schemas.case import FactAtom, ResponseContract
+from billing_qa.schemas.case import CaseUpdate, FactAtom, ResponseContract
+from billing_qa.schemas.environment import EnvironmentUpdate
+from billing_qa.schemas.model_config import ModelConfigUpdate
+from billing_qa.schemas.task import TaskScheduleUpdate
 from billing_qa.services.adapter.sse import SseResult, _merge_frame
 from billing_qa.services.auth.service import create_user
 from billing_qa.services.capability.executors.base import CapabilityExecutorError
 from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+from billing_qa.services.capability.factory import build_executor
 from billing_qa.services.engine import metrics as metrics_mod
-from billing_qa.services.engine.metrics import LatestExecutionSummary, compute_task_metrics
-from billing_qa.services.engine.state_machine import (
-    is_executed_one_shot_schedule,
-    is_plan_container,
-    resolve_case_retry_outcome,
+from billing_qa.services.engine.context import resolve_template
+from billing_qa.services.engine.metrics import (
+    LatestExecutionSummary,
+    build_distribution,
+    compute_task_metrics,
 )
+from billing_qa.services.engine.scheduler import BatchScheduler
+from billing_qa.services.engine.state_machine import (
+    is_chain_root_task,
+    is_plan_task,
+    is_run_task,
+    resolve_case_retry_outcome,
+    task_role_of,
+)
+from billing_qa.services.engine.task_state import available_actions
 from billing_qa.services.grading.answer_grader import grade_answer
 from billing_qa.services.grading.behavior import detect_behavior
 from billing_qa.services.grading.matchers import match_banned, match_fact
 from billing_qa.services.io.excel import export_cases_xlsx, parse_excel
-from billing_qa.services.io.execution_excel import cell_text
+from billing_qa.services.io.execution_excel import cell_text, truncate_excerpt
 from billing_qa.services.llm.json_parser import parse_json_object
 from billing_qa.services.templating.engine import render_text
 
@@ -71,34 +93,221 @@ def test_state_machine_resolve_case_retry_outcome() -> None:
     assert ctrl_done == "FINISHED"
 
 
-def test_state_machine_plan_container_and_one_shot_schedule() -> None:
-    """区分周期计划容器、多轮定时计划容器与已执行的单次定时任务。"""
-    daily_plan = types.SimpleNamespace(
+def test_state_machine_task_role_chain_root_and_available_actions() -> None:
+    """统一 PLAN/RUN 角色判定、链根判定（排除 DAILY/WEEKLY）与动作集合。"""
+    daily_multi = types.SimpleNamespace(
+        task_role=TaskRole.PLAN,
         schedule_type=TaskScheduleType.DAILY,
-        repeat_rounds=1,
-        status=TaskStatus.SCHEDULED,
-        started_at=None,
-    )
-    assert is_plan_container(daily_plan) is True
-    assert is_executed_one_shot_schedule(daily_plan) is False
-
-    multi_round_scheduled = types.SimpleNamespace(
-        schedule_type=TaskScheduleType.SCHEDULED,
+        schedule_source_id=None,
         repeat_rounds=3,
         status=TaskStatus.SCHEDULED,
-        started_at=None,
+        schedule_active=True,
+        control_state="SCHEDULED",
+        unfinished_cases=0,
     )
-    assert is_plan_container(multi_round_scheduled) is True
-    assert is_executed_one_shot_schedule(multi_round_scheduled) is False
+    assert task_role_of(daily_multi) == TaskRole.PLAN
+    assert is_plan_task(daily_multi) is True
+    assert is_run_task(daily_multi) is False
+    # 周期计划每次触发自成一链，计划本体不应被当作单条轮次链根
+    assert is_chain_root_task(daily_multi) is False
 
-    executed_one_shot = types.SimpleNamespace(
+    one_shot_scheduled_plan = types.SimpleNamespace(
+        task_role=TaskRole.PLAN,
+        schedule_type=TaskScheduleType.SCHEDULED,
+        schedule_source_id=None,
+        repeat_rounds=1,
+        status=TaskStatus.COMPLETED,
+        schedule_active=False,
+        control_state="FINISHED",
+        unfinished_cases=0,
+    )
+    assert is_plan_task(one_shot_scheduled_plan) is True
+    assert is_chain_root_task(one_shot_scheduled_plan) is False
+    # 1 轮 SCHEDULED 计划触发后，派生批次仍在执行时应允许 stop_plan
+    assert "stop_plan" in available_actions(
+        one_shot_scheduled_plan, active_run_status=TaskStatus.RUNNING
+    )
+    assert "stop_plan" not in available_actions(
+        one_shot_scheduled_plan, active_run_status=None
+    )
+
+    immediate_chain_root = types.SimpleNamespace(
+        task_role=TaskRole.RUN,
+        schedule_type=TaskScheduleType.IMMEDIATE,
+        schedule_source_id=None,
+        repeat_rounds=3,
+        status=TaskStatus.COMPLETED,
+        schedule_active=True,
+        control_state="FINISHED",
+        unfinished_cases=0,
+    )
+    assert is_run_task(immediate_chain_root) is True
+    assert is_chain_root_task(immediate_chain_root) is True
+    # 整链已收口时不再暴露 stop_plan；链仍在执行时暴露 stop_plan
+    assert "stop_plan" not in available_actions(
+        immediate_chain_root, chain_status=TaskStatus.COMPLETED
+    )
+    assert "stop_plan" in available_actions(
+        immediate_chain_root, chain_status=TaskStatus.RUNNING
+    )
+
+
+def test_metrics_build_distribution_preserves_pending_records() -> None:
+    """build_distribution 不应覆盖已有 PENDING 记录数，而应累加未开始用例数。"""
+    records = [
+        LatestExecutionSummary(1, "PASS", 100.0, 20.0, 1, 90.0, 10, 20, 1),
+        LatestExecutionSummary(2, "PENDING", None, None, 1, None, 0, 0, 1),
+    ]
+    dist = build_distribution(records, total_cases=4)
+    assert dist.PASS == 1
+    assert dist.PENDING == 3
+
+
+def test_qps_limiter_set_qps_clamps_next_at() -> None:
+    """调高 QPS 时必须收敛 _next_at，不能残留旧低速率的长等待窗口。"""
+    limiter = QpsLimiter(0.1)  # 10 秒间隔
+    now = time.monotonic()
+    limiter._next_at = now + 10.0
+    limiter.set_qps(10.0)  # 0.1 秒间隔
+    assert limiter._next_at <= time.monotonic() + 0.25
+
+
+@pytest.mark.asyncio
+async def test_control_store_transition_and_fail_closed() -> None:
+    """transition 在本地模式正常校验 CAS，在 Redis 异常时严格 fail-closed。"""
+    store = ControlStore()
+    await store.set_state(999, "RUNNING")
+    assert await store.transition(999, "ABORTING", expected={"RUNNING"}) is True
+    assert await store.get_state(999) == "ABORTING"
+    assert await store.transition(999, "FINISHED", expected={"RUNNING"}) is False
+
+    class _BrokenRedis:
+        async def eval(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("redis down")
+
+    store._redis = _BrokenRedis()
+    store._connected = True
+    assert await store.transition(999, "ABORTED", expected={"ABORTING"}) is False
+    assert store.using_redis is False
+
+
+@pytest.mark.asyncio
+async def test_scheduler_plan_batch_active_and_step_down_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单轮 SCHEDULED 计划正常触发后 _plan_batch_active 为 True；_step_down_local 不写全局中止态。"""
+    sched = BatchScheduler()
+
+    class _FakeDb:
+        def __init__(self, parent: Any) -> None:
+            self._parent = parent
+
+        async def get(self, _model: Any, _id: int) -> Any:
+            return self._parent
+
+    class _SessionCtx:
+        def __init__(self, parent: Any) -> None:
+            self._db = _FakeDb(parent)
+
+        async def __aenter__(self) -> _FakeDb:
+            return self._db
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+    normal_one_shot_plan = types.SimpleNamespace(
+        id=10,
+        schedule_type=TaskScheduleType.SCHEDULED,
+        repeat_rounds=1,
+        status=TaskStatus.COMPLETED,
+        schedule_active=False,
+        control_state="FINISHED",
+    )
+    stopped_one_shot_plan = types.SimpleNamespace(
+        id=11,
         schedule_type=TaskScheduleType.SCHEDULED,
         repeat_rounds=1,
         status=TaskStatus.ABORTED,
-        started_at="2026-01-01T00:00:00",
+        schedule_active=False,
+        control_state="ABORTED",
     )
-    assert is_plan_container(executed_one_shot) is False
-    assert is_executed_one_shot_schedule(executed_one_shot) is True
+    monkeypatch.setattr(
+        "billing_qa.services.engine.scheduler.SessionLocal",
+        lambda: _SessionCtx(normal_one_shot_plan),
+    )
+    assert await sched._plan_batch_active(types.SimpleNamespace(schedule_source_id=10)) is True
+
+    monkeypatch.setattr(
+        "billing_qa.services.engine.scheduler.SessionLocal",
+        lambda: _SessionCtx(stopped_one_shot_plan),
+    )
+    assert await sched._plan_batch_active(types.SimpleNamespace(schedule_source_id=11)) is False
+
+    # _step_down_local 只取消本机 worker，不改写 control_store
+    await control_store.set_state(42, "RUNNING")
+    dummy_worker = asyncio.create_task(asyncio.sleep(60))
+    sched._workers[42] = dummy_worker
+    sched._run_tokens[42] = "tok-old"
+    await sched._step_down_local(42, "tok-old")
+    await asyncio.sleep(0)
+    assert dummy_worker.cancelled() is True
+    assert await control_store.get_state(42) == "RUNNING"
+
+
+def test_excel_strips_illegal_xml_control_chars_and_truncate_excerpt_none() -> None:
+    """Excel 导出剥离 XML 非法控制字符，且 truncate_excerpt(None) 安全返回空串。"""
+    assert cell_text("ok\x00\x1btext") == "oktext"
+    assert truncate_excerpt(None) == ""
+    raw = export_cases_xlsx(
+        [
+            {
+                "code": "C-CTRL",
+                "name": "bad\x00name\x07",
+                "case_type": "SINGLE",
+                "query": "hello\x0bworld",
+            }
+        ]
+    )
+    wb = load_workbook(BytesIO(raw))
+    sheet = wb.active
+    assert sheet.cell(row=2, column=2).value == "badname"
+
+
+@pytest.mark.asyncio
+async def test_mcp_dashboard_admin_and_mask_fixes() -> None:
+    """验证 MCP compare_environments 字段键、run_cleanup dry_run 解析与密钥脱敏。"""
+
+    class _StubClient:
+        async def request_json(
+            self, method: str, path: str, **kwargs: Any
+        ) -> Any:
+            if path == "/executions/environment-summary":
+                return {"environments": [{"code": "env-a", "pass_rate": 98.0}]}
+            if path == "/maintenance/cleanup/run":
+                return {"dry_run": True, "deleted_total": 0}
+            return {}
+
+    client = _StubClient()
+    env_res = await environment_comparison(client, days=7)  # type: ignore[arg-type]
+    assert len(env_res.data["environments"]) == 1
+    assert "1 个执行环境" in env_res.summary
+
+    cleanup_res = await manage_maintenance(
+        client, action="run_cleanup", payload={}  # type: ignore[arg-type]
+    )
+    assert "预演完成" in cleanup_res.summary
+
+    masked = mask_payload(
+        {
+            "name": "ds1",
+            "auth_config": {"api_key": "sk-secret", "token": "tok-123"},
+            "password": "pwd",
+        }
+    )
+    assert masked["name"] == "ds1"
+    assert masked["password"] == "******"
+    assert masked["auth_config"]["api_key"] == "******"
+    assert masked["auth_config"]["token"] == "******"
 
 
 @pytest.mark.asyncio
@@ -469,6 +678,39 @@ async def test_rbac_privilege_escalation_lock_and_logout_revocation() -> None:
                 bad_export = await http.get("/cases/export?ids=abc", headers=admin_headers)
                 assert bad_export.status_code == 422
 
+                # 3.5 下载票据只能用于导出 GET 路径，不能当 Bearer Token 或用于其它接口
+                ticket_resp = await http.post("/auth/download-ticket", headers=admin_headers)
+                assert ticket_resp.status_code == 200
+                ticket = ticket_resp.json()["ticket"]
+                assert (
+                    await http.get("/auth/me", headers={"Authorization": f"Bearer {ticket}"})
+                ).status_code == 401
+                assert (await http.get(f"/auth/me?ticket={ticket}")).status_code == 401
+
+                # 3.6 可选 MCP Token 鉴权开启时拒绝未授权调用，匹配 Token 放行
+                prev_mcp_token = settings.mcp_auth_token
+                try:
+                    settings.mcp_auth_token = "mcp-secret-test-token"
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://test", timeout=30
+                    ) as raw_http:
+                        denied = await raw_http.post(
+                            "/mcp",
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        )
+                        assert denied.status_code == 401
+                        allowed = await raw_http.post(
+                            "/mcp",
+                            headers={
+                                "Authorization": "Bearer mcp-secret-test-token",
+                                "Accept": "application/json, text/event-stream",
+                            },
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        )
+                        assert allowed.status_code == 200
+                finally:
+                    settings.mcp_auth_token = prev_mcp_token
+
                 # 4. 非管理员拥有 user:write 但无 role:assign 时，创建用户指定 SYSTEM_ADMIN 被 403 拒绝
                 role_resp = await http.post(
                     "/roles",
@@ -525,6 +767,338 @@ async def test_rbac_privilege_escalation_lock_and_logout_revocation() -> None:
                     await http.delete(f"/roles/{mgr_role_id}", headers=admin_headers)
             finally:
                 async with SessionLocal() as db:
+                    for uid in created_user_ids:
+                        await db.execute(
+                            delete(sys_user_role).where(sys_user_role.c.user_id == uid)
+                        )
+                        await db.execute(delete(SysUser).where(SysUser.id == uid))
+                    await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# Phase 5: 全链路闭环修复回归测试
+# ---------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_qps_limiter_wakes_sleeping_acquire_immediately() -> None:
+    """运行中调高 QPS 时，正在等待令牌的协程应立即被唤醒，而非继续睡满旧间隔。"""
+    limiter = QpsLimiter(0.1)  # 10s 间隔
+    await limiter.acquire()  # 消耗首个令牌，下一次需等待 ~10s
+
+    started = time.monotonic()
+    waiter = asyncio.create_task(limiter.acquire())
+    await asyncio.sleep(0.05)
+    assert not waiter.done()
+
+    limiter.set_qps(50.0)  # 调高到 50 QPS（20ms 间隔）
+    await asyncio.wait_for(waiter, timeout=1.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.8
+
+
+def test_available_actions_immediate_chain_abort_and_failed_stop_plan() -> None:
+    """已停链的 IMMEDIATE 多轮根任务重跑中可中止；FAILED 链根仅当子轮在途时才暴露停止计划。"""
+    resumed_stopped_root = types.SimpleNamespace(
+        task_role=TaskRole.RUN,
+        schedule_type=TaskScheduleType.IMMEDIATE,
+        schedule_source_id=None,
+        repeat_rounds=3,
+        round_index=1,
+        status=TaskStatus.RUNNING,
+        schedule_active=False,
+        control_state="RUNNING",
+        unfinished_cases=2,
+    )
+    actions_resumed = available_actions(resumed_stopped_root)
+    assert "abort" in actions_resumed
+    assert "stop_plan" not in actions_resumed
+
+    failed_active_root = types.SimpleNamespace(
+        task_role=TaskRole.RUN,
+        schedule_type=TaskScheduleType.IMMEDIATE,
+        schedule_source_id=None,
+        repeat_rounds=3,
+        round_index=1,
+        status=TaskStatus.FAILED,
+        schedule_active=True,
+        control_state="FAILED",
+        unfinished_cases=1,
+    )
+    assert "stop_plan" not in available_actions(
+        failed_active_root, chain_status=TaskStatus.FAILED
+    )
+    assert "stop_plan" in available_actions(
+        failed_active_root, chain_status=TaskStatus.RUNNING
+    )
+
+
+def test_schema_validators_schedule_case_env_model() -> None:
+    """校验 TaskScheduleUpdate/CaseUpdate/EnvironmentUpdate/ModelConfigUpdate 边界约束。"""
+    with pytest.raises(PydanticValidationError):
+        TaskScheduleUpdate(schedule_type=TaskScheduleType.IMMEDIATE)
+
+    with pytest.raises(PydanticValidationError):
+        CaseUpdate(status=None)  # type: ignore[arg-type]
+
+    with pytest.raises(PydanticValidationError):
+        CaseUpdate(priority=None)  # type: ignore[arg-type]
+
+    with pytest.raises(PydanticValidationError):
+        EnvironmentUpdate(timeout_seconds=0)
+
+    with pytest.raises(PydanticValidationError):
+        EnvironmentUpdate(api_method="INVALID_METHOD")
+
+    with pytest.raises(PydanticValidationError):
+        ModelConfigUpdate(top_p=1.5)
+
+    with pytest.raises(PydanticValidationError):
+        ModelConfigUpdate(timeout_seconds=-5)
+
+
+def test_capability_factory_auth_config_shapes() -> None:
+    """build_executor 同时支持 headers 字典与 {header, value} 单头格式。"""
+    exec_dict = build_executor(
+        {
+            "kind": "CYPHER_TOOL",
+            "endpoint_url": "http://127.0.0.1:9000/cypher",
+            "auth_config": {"headers": {"X-Api-Key": "k1"}},
+        }
+    )
+    assert getattr(exec_dict, "headers", None) == {"X-Api-Key": "k1"}
+
+    exec_pair = build_executor(
+        {
+            "kind": "CYPHER_TOOL",
+            "endpoint_url": "http://127.0.0.1:9000/cypher",
+            "auth_config": {"header": "X-Custom-Auth", "value": "secret-2"},
+        }
+    )
+    assert getattr(exec_pair, "headers", None) == {"X-Custom-Auth": "secret-2"}
+
+
+@pytest.mark.asyncio
+async def test_resolve_template_rejects_inactive_prompt() -> None:
+    """已停用的 Prompt 模板在执行解析时必须显式拒绝。"""
+
+    class _StubDb:
+        async def get(self, _model: Any, _pk: int, **_kwargs: Any) -> Any:
+            return types.SimpleNamespace(
+                id=1,
+                code="DISABLED_TPL",
+                is_active=False,
+                template_type=TemplateType.LLM_JUDGE,
+            )
+
+    with pytest.raises(AppValidationError, match="已停用"):
+        await resolve_template(
+            _StubDb(),  # type: ignore[arg-type]
+            template_id=1,
+            strategy="LATEST",
+            pinned_version=None,
+            expected_type=TemplateType.LLM_JUDGE,
+            default_code="JUDGE_DEFAULT_ZERO_TOLERANCE",
+        )
+
+
+@pytest.mark.asyncio
+async def test_closed_loop_api_invariants() -> None:
+    """验证角色 data_scope 校验、密码规则、重置解锁、用例元信息编辑/回滚不变量与已晋升候选保护。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用，跳过闭环 API 集成测试")
+
+    from billing_qa.models.candidate import CaseCandidate
+    from billing_qa.models.user import sys_user_role
+
+    stamp = uuid.uuid4().hex[:6]
+    created_user_ids: list[int] = []
+    created_case_ids: list[int] = []
+    created_candidate_ids: list[int] = []
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1", timeout=60
+        ) as http:
+            admin_login = await http.post(
+                "/auth/login", json={"username": "admin", "password": "admin123"}
+            )
+            assert admin_login.status_code == 200
+            admin_headers = {
+                "Authorization": f"Bearer {admin_login.json()['access_token']}"
+            }
+
+            try:
+                # 1. 创建非 ALL data_scope 的角色应返回 422
+                bad_scope = await http.post(
+                    "/roles",
+                    json={
+                        "code": f"OWN_ROLE_{stamp.upper()}",
+                        "name": "不支持范围",
+                        "data_scope": "OWN",
+                        "permission_codes": ["case:read"],
+                    },
+                    headers=admin_headers,
+                )
+                assert bad_scope.status_code == 422
+
+                # 2. 创建测试用户 -> 修改密码校验（过短/与原密码相同）-> 锁定后重置密码恢复 ACTIVE
+                async with SessionLocal() as db:
+                    viewer_role = (
+                        await db.execute(select(SysRole).where(SysRole.code == "VIEWER"))
+                    ).scalar_one()
+                    u_pwd, _ = await create_user(
+                        db,
+                        username=f"pwd_{stamp}",
+                        display_name="Pwd User",
+                        email=None,
+                        phone=None,
+                        password="InitPass#123",
+                        role_ids=[int(viewer_role.id)],
+                        actor=None,
+                    )
+                    created_user_ids.append(int(u_pwd.id))
+
+                u_login = await http.post(
+                    "/auth/login",
+                    json={"username": f"pwd_{stamp}", "password": "InitPass#123"},
+                )
+                assert u_login.status_code == 200
+                u_headers = {
+                    "Authorization": f"Bearer {u_login.json()['access_token']}"
+                }
+                short_pwd = await http.post(
+                    "/auth/change-password",
+                    json={"old_password": "InitPass#123", "new_password": "short"},
+                    headers=u_headers,
+                )
+                assert short_pwd.status_code == 422
+                same_pwd = await http.post(
+                    "/auth/change-password",
+                    json={"old_password": "InitPass#123", "new_password": "InitPass#123"},
+                    headers=u_headers,
+                )
+                assert same_pwd.status_code == 422
+
+                lock_resp = await http.patch(
+                    f"/users/{u_pwd.id}",
+                    json={"status": "LOCKED"},
+                    headers=admin_headers,
+                )
+                assert lock_resp.status_code == 200
+                assert lock_resp.json()["status"] == "LOCKED"
+
+                reset_resp = await http.post(
+                    f"/users/{u_pwd.id}/reset-password",
+                    json={"new_password": "ResetPass#456"},
+                    headers=admin_headers,
+                )
+                assert reset_resp.status_code == 200
+                u_after = await http.get(f"/users/{u_pwd.id}", headers=admin_headers)
+                assert u_after.status_code == 200
+                assert u_after.json()["status"] == "ACTIVE"
+
+                # 3. 用例审核态保护：改 description 不降级 APPROVED；改 query 降级为 PENDING；rollback 不恢复 review_status/dataset_version
+                case_resp = await http.post(
+                    "/cases",
+                    json={
+                        "code": f"CL-{stamp.upper()}",
+                        "name": "闭环回归用例",
+                        "description": "初始描述",
+                        "case_type": "SINGLE",
+                        "query": "查本月账单金额",
+                        "expected_answer": "本月账单 100 元",
+                    },
+                    headers=admin_headers,
+                )
+                assert case_resp.status_code in (200, 201)
+                case_id = case_resp.json()["id"]
+                created_case_ids.append(case_id)
+
+                rev_resp = await http.post(
+                    f"/cases/{case_id}/review",
+                    json={"review_status": "APPROVED"},
+                    headers=admin_headers,
+                )
+                assert rev_resp.status_code == 200
+                assert rev_resp.json()["review_status"] == "APPROVED"
+
+                frz_resp = await http.post(
+                    f"/cases/{case_id}/freeze",
+                    json={"dataset_version": "v-closed-loop"},
+                    headers=admin_headers,
+                )
+                assert frz_resp.status_code == 200
+                assert frz_resp.json()["dataset_version"] == "v-closed-loop"
+
+                meta_edit = await http.put(
+                    f"/cases/{case_id}",
+                    json={"description": "仅更新元信息描述"},
+                    headers=admin_headers,
+                )
+                assert meta_edit.status_code == 200
+                assert meta_edit.json()["review_status"] == "APPROVED"
+
+                content_edit = await http.put(
+                    f"/cases/{case_id}",
+                    json={"query": "查上月账单明细"},
+                    headers=admin_headers,
+                )
+                assert content_edit.status_code == 200
+                assert content_edit.json()["review_status"] == "PENDING"
+
+                # 回滚到版本 1：内容恢复，但 review_status 不应被回滚篡改回旧态，dataset_version 保持不变
+                rb_resp = await http.post(
+                    f"/cases/{case_id}/rollback",
+                    json={"version": 1},
+                    headers=admin_headers,
+                )
+                assert rb_resp.status_code == 200
+                assert rb_resp.json()["query"] == "查本月账单金额"
+                assert rb_resp.json()["review_status"] == "PENDING"
+                assert rb_resp.json()["dataset_version"] == "v-closed-loop"
+
+                # 4. 候选晋升后禁止再修改或拒绝
+                cand_resp = await http.post(
+                    "/candidates",
+                    json={
+                        "raw_question": f"如何查欠费？({stamp})",
+                        "source": "MANUAL",
+                    },
+                    headers=admin_headers,
+                )
+                assert cand_resp.status_code in (200, 201)
+                cand_id = cand_resp.json()["id"]
+                created_candidate_ids.append(cand_id)
+
+                promo_resp = await http.post(
+                    f"/candidates/{cand_id}/promote",
+                    json={"code": f"PR-{stamp.upper()}"},
+                    headers=admin_headers,
+                )
+                assert promo_resp.status_code == 200
+                created_case_ids.append(promo_resp.json()["case_id"])
+
+                reject_after = await http.post(
+                    f"/candidates/{cand_id}/reject",
+                    params={"note": "不应成功"},
+                    headers=admin_headers,
+                )
+                assert reject_after.status_code == 409
+
+                patch_after = await http.patch(
+                    f"/candidates/{cand_id}",
+                    json={"status": "NEW"},
+                    headers=admin_headers,
+                )
+                assert patch_after.status_code == 409
+            finally:
+                for cid in created_case_ids:
+                    await http.delete(f"/cases/{cid}", headers=admin_headers)
+                async with SessionLocal() as db:
+                    for cand_id in created_candidate_ids:
+                        await db.execute(
+                            delete(CaseCandidate).where(CaseCandidate.id == cand_id)
+                        )
                     for uid in created_user_ids:
                         await db.execute(
                             delete(sys_user_role).where(sys_user_role.c.user_id == uid)

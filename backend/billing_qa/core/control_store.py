@@ -131,6 +131,7 @@ class ControlStore:
             try:
                 await self._redis.set(key, state, ex=7 * 24 * 3600)
                 self._connected = True
+                self._bounded_set(self._local, key, state)
                 return
             except Exception as exc:
                 self._connected = False
@@ -143,6 +144,8 @@ class ControlStore:
             try:
                 value = await self._redis.get(key)
                 self._connected = True
+                if value is not None:
+                    self._bounded_set(self._local, key, value)
                 return value
             except Exception as exc:
                 self._connected = False
@@ -156,7 +159,7 @@ class ControlStore:
         task_id: int,
         new: str,
         *,
-        expected: set[str] | None = None,
+        expected: set[str | None] | None = None,
         ttl_seconds: float = 7 * 24 * 3600,
     ) -> bool:
         """仅当当前控制位在 ``expected`` 内时写入 ``new``。
@@ -180,15 +183,19 @@ class ControlStore:
                     new,
                     max(1, int(ttl_seconds)),
                 )
+                self._connected = True
                 if changed:
-                    self._local[key] = new
+                    self._bounded_set(self._local, key, new)
                 return bool(changed)
             except Exception as exc:
-                logger.warning("条件写 Redis 控制位失败，降级为进程内判断: %s", exc)
+                self._connected = False
+                logger.warning("条件写 Redis 控制位失败（fail-closed）: %s", exc)
+                # 已接入 Redis 却发生瞬断时 fail-closed，避免基于陈旧 _local 误判状态跃迁
+                return False
         current = self._local.get(key)
         if expected is not None and current not in expected:
             return False
-        self._local[key] = new
+        self._bounded_set(self._local, key, new)
         return True
 
     async def set_progress(self, task_id: int, payload: dict[str, Any]) -> None:

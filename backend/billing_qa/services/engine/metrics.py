@@ -95,7 +95,7 @@ def build_distribution(
         if hasattr(distribution, record.status):
             setattr(distribution, record.status, getattr(distribution, record.status) + 1)
     executed = len(records)
-    distribution.PENDING = max(total_cases - executed, 0)
+    distribution.PENDING += max(total_cases - executed, 0)
     return distribution
 
 

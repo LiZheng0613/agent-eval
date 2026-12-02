@@ -1256,6 +1256,7 @@ export interface ExecutionListItem {
   source: string
   status: string
   attempt_no: number
+  attempt_count?: number
   error_kind: string | null
   pass_flag: boolean | null
   total_score: number | null
@@ -1633,4 +1634,49 @@ export interface DatasetStatItem {
   grading_mode: string
   review_status: string
   total: number
+}
+
+// ------------------------------------------------------- 数据治理
+export interface MaintenanceRetentionPolicy {
+  trace_retention_days: number
+  execution_retention_days: number
+  task_retention_days: number
+  batch_size: number
+  max_batches_per_cycle: number
+  sleep_ms: number
+}
+
+export interface MaintenanceCleanupPreview {
+  trace_retention_days: number
+  execution_retention_days: number
+  task_retention_days: number
+  trace_rows: number
+  execution_rows: number
+  task_rows: number
+  generated_at: string
+}
+
+export interface MaintenanceCleanupResult {
+  run_id: number | null
+  dry_run: boolean
+  categories: string[]
+  stats: Record<string, number>
+  status: string
+  started_at: string
+  finished_at: string
+  error_message: string | null
+}
+
+export interface MaintenanceRunItem {
+  id: number
+  job_name: string
+  trigger_type: string
+  operator: string
+  dry_run: boolean
+  status: string
+  categories: string[] | null
+  stats: Record<string, number> | null
+  started_at: string
+  finished_at: string | null
+  error_message: string | null
 }

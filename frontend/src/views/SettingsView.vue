@@ -14,6 +14,10 @@ import type {
   EnvPreviewResult,
   EnvVariableInput,
   ExtractorValue,
+  MaintenanceCleanupPreview,
+  MaintenanceCleanupResult,
+  MaintenanceRetentionPolicy,
+  MaintenanceRunItem,
   ModelConfig,
   ModelConnectionType,
   ModelPayload,
@@ -46,9 +50,32 @@ const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
 
-type TabKey = 'environments' | 'models'
+type TabKey = 'environments' | 'models' | 'maintenance'
+
+const TAB_PERMS: Array<{ key: TabKey; perm: string }> = [
+  { key: 'environments', perm: 'environment:read' },
+  { key: 'models', perm: 'model:read' },
+  { key: 'maintenance', perm: 'maintenance:read' },
+]
+
+function permittedTabKeys(): TabKey[] {
+  return TAB_PERMS.filter((tab) => auth.can(tab.perm)).map((tab) => tab.key)
+}
+
+const availableTabs = computed<Array<{ key: TabKey; label: string }>>(() =>
+  permittedTabKeys().map((key) => {
+    if (key === 'environments') return { key, label: `执行环境（${environments.value.length}）` }
+    if (key === 'models') return { key, label: `模型注册（${models.value.length}）` }
+    return { key, label: '数据治理' }
+  }),
+)
+
 function resolveTab(value: unknown): TabKey {
-  return value === 'models' ? 'models' : 'environments'
+  const allowed = permittedTabKeys()
+  if (typeof value === 'string' && allowed.includes(value as TabKey)) {
+    return value as TabKey
+  }
+  return allowed[0] ?? 'environments'
 }
 const activeTab = ref<TabKey>(resolveTab(route.query.tab))
 
@@ -56,6 +83,9 @@ function switchTab(tab: TabKey): void {
   activeTab.value = tab
   const query = { ...route.query, tab }
   void router.replace({ query })
+  if (tab === 'maintenance' && !retentionPolicy.value && auth.can('maintenance:read')) {
+    void loadMaintenance()
+  }
 }
 
 // ------------------------------------------------------------------ 环境
@@ -65,6 +95,7 @@ const envSaving = ref(false)
 const envCreating = ref(false)
 const envModalOpen = ref(false)
 const editingEnv = ref<Environment | null>(null)
+const healthCheckingId = ref<number | null>(null)
 // 敏感字段默认以密码框展示，勾选后在表单中明文显示明文。
 const showSecrets = ref(false)
 
@@ -209,6 +240,7 @@ function parseOptionalObject(text: string, label: string): Record<string, unknow
 }
 
 async function loadEnvironments(): Promise<boolean> {
+  if (!auth.can('environment:read')) return true
   envLoading.value = true
   try {
     const page = await api.environments.list({ page_size: 200 })
@@ -219,6 +251,24 @@ async function loadEnvironments(): Promise<boolean> {
     return false
   } finally {
     envLoading.value = false
+  }
+}
+
+async function healthCheckEnv(item: Environment): Promise<void> {
+  healthCheckingId.value = item.id
+  try {
+    const result = await api.environments.healthCheck(item.id)
+    if (result.ok) {
+      toast.success(`探活成功：${formatMs(result.latency_ms)} · ${result.message}`)
+    } else {
+      const code = result.status_code ? `HTTP ${result.status_code}` : '异常'
+      toast.error(`探活失败（${code}）：${result.message}`)
+    }
+    await loadEnvironments()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    healthCheckingId.value = null
   }
 }
 
@@ -400,7 +450,6 @@ async function submitEnv(): Promise<void> {
     if (envForm.preHookEnabled) {
       const parsedPreHook = parseOptionalObject(envForm.preHookText, '前置接口钩子')
       preHook = {
-        enabled: true,
         method: 'POST',
         path: '/api/auth/token',
         headers: {},
@@ -409,6 +458,7 @@ async function submitEnv(): Promise<void> {
         token_var: 'auth_token',
         cache_seconds: 300,
         ...(parsedPreHook ?? {}),
+        enabled: true,
       } as unknown as PreHookConfig
     }
   } catch (exc) {
@@ -799,6 +849,7 @@ const modelTitle = computed(() =>
 )
 
 async function loadModels(): Promise<boolean> {
+  if (!auth.can('model:read')) return true
   modelLoading.value = true
   try {
     const page = await api.models.list({ page_size: 200 })
@@ -812,8 +863,83 @@ async function loadModels(): Promise<boolean> {
   }
 }
 
+// ------------------------------------------------------------------ 数据治理
+const retentionPolicy = ref<MaintenanceRetentionPolicy | null>(null)
+const cleanupPreview = ref<MaintenanceCleanupPreview | null>(null)
+const lastCleanupResult = ref<MaintenanceCleanupResult | null>(null)
+const maintenanceRuns = ref<MaintenanceRunItem[]>([])
+const maintenanceLoading = ref(false)
+const previewCleanupLoading = ref(false)
+const cleanupRunning = ref(false)
+
+async function loadMaintenance(): Promise<boolean> {
+  if (!auth.can('maintenance:read')) return true
+  maintenanceLoading.value = true
+  try {
+    const [policy, runs] = await Promise.all([
+      api.maintenance.retention(),
+      api.maintenance.runs(20),
+    ])
+    retentionPolicy.value = policy
+    maintenanceRuns.value = runs
+    return true
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+    return false
+  } finally {
+    maintenanceLoading.value = false
+  }
+}
+
+async function runPreviewCleanup(): Promise<void> {
+  previewCleanupLoading.value = true
+  try {
+    cleanupPreview.value = await api.maintenance.previewCleanup()
+    toast.success('已完成待清理数据预览')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    previewCleanupLoading.value = false
+  }
+}
+
+async function executeCleanup(dryRun: boolean): Promise<void> {
+  if (!dryRun) {
+    const ok = await confirm({
+      title: '执行数据清理',
+      message: '确定按当前保留策略清理过期调用链、执行记录与历史任务吗？',
+      detail: '清理操作不可撤销，运行中/等待中任务及启用中的周期计划会被自动跳过。',
+      confirmText: '确认清理',
+      icon: 'trash',
+    })
+    if (!ok) return
+  }
+  cleanupRunning.value = true
+  try {
+    const result = await api.maintenance.runCleanup({ dry_run: dryRun })
+    lastCleanupResult.value = result
+    toast.success(dryRun ? '预演清理完成（未删除数据）' : '数据清理已完成')
+    await loadMaintenance()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    cleanupRunning.value = false
+  }
+}
+
+function formatCleanupStats(stats: Record<string, number> | null | undefined): string {
+  if (!stats) return '—'
+  const entries = Object.entries(stats)
+  if (!entries.length) return '—'
+  return entries.map(([k, v]) => `${k}: ${v}`).join(' · ')
+}
+
 async function refreshConfig(): Promise<void> {
-  const results = await Promise.all([loadEnvironments(), loadModels()])
+  const tasks: Array<Promise<boolean>> = []
+  if (auth.can('environment:read')) tasks.push(loadEnvironments())
+  if (auth.can('model:read')) tasks.push(loadModels())
+  if (auth.can('maintenance:read')) tasks.push(loadMaintenance())
+  const results = await Promise.all(tasks)
   if (results.every(Boolean)) toast.success('刷新成功')
 }
 
@@ -1044,8 +1170,12 @@ const modelRoleCount = computed(() => ({
 }))
 
 onMounted(() => {
-  void loadEnvironments()
-  void loadModels()
+  activeTab.value = resolveTab(route.query.tab)
+  if (auth.can('environment:read')) void loadEnvironments()
+  if (auth.can('model:read')) void loadModels()
+  if (activeTab.value === 'maintenance' && auth.can('maintenance:read')) {
+    void loadMaintenance()
+  }
 })
 </script>
 
@@ -1079,20 +1209,15 @@ onMounted(() => {
 
     <div class="flex flex-wrap items-center gap-1 rounded-tile border border-line bg-slate-100/70 p-1">
       <button
+        v-for="tab in availableTabs"
+        :key="tab.key"
         class="tab-btn"
-        :class="activeTab === 'environments' ? 'tab-btn-active' : ''"
-        @click="switchTab('environments')"
+        :class="activeTab === tab.key ? 'tab-btn-active' : ''"
+        @click="switchTab(tab.key)"
       >
-        执行环境（{{ environments.length }}）
+        {{ tab.label }}
       </button>
-      <button
-        class="tab-btn"
-        :class="activeTab === 'models' ? 'tab-btn-active' : ''"
-        @click="switchTab('models')"
-      >
-        模型注册（{{ models.length }}）
-      </button>
-      <span class="ml-auto px-2 text-[11px] text-slate-600">
+      <span v-if="auth.can('model:read')" class="ml-auto px-2 text-[11px] text-slate-600">
         模拟器 {{ modelRoleCount.simulator }} · 裁判 {{ modelRoleCount.judge }}
       </span>
     </div>
@@ -1176,6 +1301,14 @@ onMounted(() => {
                   <button
                     v-if="auth.can('environment:write')"
                     class="btn-ghost btn-xs"
+                    :disabled="healthCheckingId === item.id"
+                    @click="healthCheckEnv(item)"
+                  >
+                    {{ healthCheckingId === item.id ? '探活中…' : '探活' }}
+                  </button>
+                  <button
+                    v-if="auth.can('environment:write')"
+                    class="btn-ghost btn-xs"
                     @click="openVariables(item)"
                   >
                     变量
@@ -1216,7 +1349,7 @@ onMounted(() => {
     </section>
 
     <!-- ---------------------------------------------------------- 模型 -->
-    <section v-else class="card overflow-hidden">
+    <section v-else-if="activeTab === 'models'" class="card overflow-hidden">
       <div class="overflow-x-auto">
         <table class="table-shell">
           <thead>
@@ -1263,7 +1396,12 @@ onMounted(() => {
               </td>
               <td class="td max-w-[260px] text-[11px] text-slate-600">
                 <template v-if="item.connection_type === 'OPENCODE_SERVE'">
-                  <p class="truncate font-mono">{{ item.serve_url }}:{{ item.serve_port }}</p>
+                  <p class="truncate font-mono">
+                    {{
+                      item.base_url ||
+                      (item.serve_port ? `${item.serve_url}:${item.serve_port}` : item.serve_url)
+                    }}
+                  </p>
                   <p class="mt-0.5 truncate font-mono text-slate-500">
                     Agent {{ item.opencode_agent || '默认' }} · Model {{ item.opencode_model || '默认' }}
                   </p>
@@ -1339,6 +1477,169 @@ onMounted(() => {
             注册模型
           </button>
         </EmptyState>
+      </div>
+    </section>
+
+    <!-- ---------------------------------------------------------- 数据治理 -->
+    <section v-else-if="activeTab === 'maintenance'" class="space-y-4">
+      <div class="card p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-slate-900">数据保留策略与按批清理</h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              分阶段瘦身历史调用链重字段、删除过期执行记录及已结束且未在调度中的历史任务。
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              v-if="auth.can('maintenance:read')"
+              class="btn-ghost btn-xs"
+              :disabled="previewCleanupLoading"
+              @click="runPreviewCleanup"
+            >
+              {{ previewCleanupLoading ? '统计中…' : '预览待清理' }}
+            </button>
+            <button
+              v-if="auth.can('maintenance:write')"
+              class="btn-ghost btn-xs"
+              :disabled="cleanupRunning"
+              @click="executeCleanup(true)"
+            >
+              {{ cleanupRunning ? '运行中…' : '预演清理 (Dry Run)' }}
+            </button>
+            <button
+              v-if="auth.can('maintenance:write')"
+              class="btn-danger btn-xs"
+              :disabled="cleanupRunning"
+              @click="executeCleanup(false)"
+            >
+              {{ cleanupRunning ? '清理中…' : '执行清理' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="retentionPolicy" class="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div class="rounded-tile border border-line bg-slate-50 p-3">
+            <p class="text-[11px] text-slate-500">调用链重字段保留</p>
+            <p class="mt-1 text-lg font-semibold text-slate-900">
+              {{ retentionPolicy.trace_retention_days }} 天
+            </p>
+          </div>
+          <div class="rounded-tile border border-line bg-slate-50 p-3">
+            <p class="text-[11px] text-slate-500">执行记录保留</p>
+            <p class="mt-1 text-lg font-semibold text-slate-900">
+              {{ retentionPolicy.execution_retention_days }} 天
+            </p>
+          </div>
+          <div class="rounded-tile border border-line bg-slate-50 p-3">
+            <p class="text-[11px] text-slate-500">历史任务保留</p>
+            <p class="mt-1 text-lg font-semibold text-slate-900">
+              {{ retentionPolicy.task_retention_days }} 天
+            </p>
+          </div>
+          <div class="rounded-tile border border-line bg-slate-50 p-3">
+            <p class="text-[11px] text-slate-500">单批条数</p>
+            <p class="mt-1 text-lg font-semibold text-slate-900">{{ retentionPolicy.batch_size }}</p>
+          </div>
+          <div class="rounded-tile border border-line bg-slate-50 p-3">
+            <p class="text-[11px] text-slate-500">单轮最大批次</p>
+            <p class="mt-1 text-lg font-semibold text-slate-900">
+              {{ retentionPolicy.max_batches_per_cycle }}
+            </p>
+          </div>
+          <div class="rounded-tile border border-line bg-slate-50 p-3">
+            <p class="text-[11px] text-slate-500">批间休眠</p>
+            <p class="mt-1 text-lg font-semibold text-slate-900">
+              {{ retentionPolicy.sleep_ms }} ms
+            </p>
+          </div>
+        </div>
+
+        <div
+          v-if="cleanupPreview"
+          class="rounded-tile border border-indigo-100 bg-indigo-50/50 p-3 text-xs text-slate-700"
+        >
+          <p class="font-medium text-indigo-800">
+            待清理预览（{{ formatDateTime(cleanupPreview.generated_at) }}）
+          </p>
+          <p class="mt-1">
+            待瘦身调用链 <strong class="text-slate-900">{{ cleanupPreview.trace_rows }}</strong> 条 ·
+            待删执行记录 <strong class="text-slate-900">{{ cleanupPreview.execution_rows }}</strong> 条 ·
+            待删历史任务 <strong class="text-slate-900">{{ cleanupPreview.task_rows }}</strong> 条
+          </p>
+        </div>
+
+        <div
+          v-if="lastCleanupResult"
+          class="rounded-tile border border-emerald-100 bg-emerald-50/50 p-3 text-xs text-slate-700"
+        >
+          <p class="font-medium text-emerald-800">
+            最近一次{{ lastCleanupResult.dry_run ? '预演' : '清理' }}结果 · {{ lastCleanupResult.status }}
+          </p>
+          <p class="mt-1 font-mono text-[11px]">
+            {{ formatCleanupStats(lastCleanupResult.stats) }}
+          </p>
+          <p v-if="lastCleanupResult.error_message" class="mt-1 text-rose-700">
+            {{ lastCleanupResult.error_message }}
+          </p>
+        </div>
+      </div>
+
+      <div class="card overflow-hidden">
+        <div class="border-b border-line px-4 py-2.5 flex items-center justify-between">
+          <h3 class="text-xs font-semibold text-slate-700">最近清理运行记录</h3>
+          <span class="text-[11px] text-slate-500">共 {{ maintenanceRuns.length }} 条</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="table-shell">
+            <thead>
+              <tr>
+                <th class="th">ID</th>
+                <th class="th">触发方式</th>
+                <th class="th">模式</th>
+                <th class="th">状态</th>
+                <th class="th">统计</th>
+                <th class="th">操作人</th>
+                <th class="th">开始 / 结束</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="run in maintenanceRuns" :key="run.id">
+                <td class="td font-mono text-xs text-slate-700">#{{ run.id }}</td>
+                <td class="td text-xs text-slate-600">{{ run.trigger_type }}</td>
+                <td class="td text-xs">
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px]"
+                    :class="run.dry_run ? 'bg-slate-100 text-slate-600' : 'bg-amber-50 text-amber-700'"
+                  >
+                    {{ run.dry_run ? '预演' : '实删' }}
+                  </span>
+                </td>
+                <td class="td">
+                  <StatusPill :status="run.status" size="sm" />
+                </td>
+                <td class="td max-w-[300px] font-mono text-[11px] text-slate-600">
+                  <p class="truncate" :title="formatCleanupStats(run.stats)">
+                    {{ formatCleanupStats(run.stats) }}
+                  </p>
+                  <p v-if="run.error_message" class="mt-0.5 truncate text-rose-600" :title="run.error_message">
+                    {{ run.error_message }}
+                  </p>
+                </td>
+                <td class="td text-xs text-slate-600">{{ run.operator }}</td>
+                <td class="td text-[11px] text-slate-500">
+                  <p>{{ formatDateTime(run.started_at) }}</p>
+                  <p v-if="run.finished_at">{{ formatDateTime(run.finished_at) }}</p>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <EmptyState
+            v-if="!maintenanceLoading && maintenanceRuns.length === 0"
+            title="暂无清理运行记录"
+            description="点击上方「预演清理」或「执行清理」后将在此展示运行历史。"
+          />
+        </div>
       </div>
     </section>
 

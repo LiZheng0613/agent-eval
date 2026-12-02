@@ -10,35 +10,35 @@ from datetime import datetime
 
 from billing_qa.models.enums import TaskAction, TaskRole, TaskStatus
 from billing_qa.models.task import BatchTask
+from billing_qa.services.engine.state_machine import (
+    PERIODIC_SCHEDULE_TYPES,
+    PLAN_SCHEDULE_TYPES,
+    TASK_ACTIVE_STATUSES,
+    TASK_TERMINAL_STATUSES,
+    is_chain_root_task,
+    is_plan_task,
+    is_run_task,
+    task_role_of,
+)
 
-PLAN_SCHEDULE_TYPES = {"SCHEDULED", "DAILY", "WEEKLY"}
-TERMINAL_STATUSES = {TaskStatus.COMPLETED.value, TaskStatus.ABORTED.value, TaskStatus.FAILED.value}
+TERMINAL_STATUSES = set(TASK_TERMINAL_STATUSES)
 
 
 def task_role(task: BatchTask) -> str:
-    role = getattr(task, "task_role", None)
-    if role in {TaskRole.PLAN.value, TaskRole.RUN.value}:
-        return str(role)
-    return (
-        TaskRole.PLAN.value
-        if str(task.schedule_type) in PLAN_SCHEDULE_TYPES
-        else TaskRole.RUN.value
-    )
+    return task_role_of(task)
 
 
 def is_plan(task: BatchTask) -> bool:
-    return task_role(task) == TaskRole.PLAN.value
+    return is_plan_task(task)
 
 
 def is_run(task: BatchTask) -> bool:
-    return not is_plan(task)
+    return is_run_task(task)
 
 
 def is_chain_root(task: BatchTask) -> bool:
-    """连续多轮链的根：立即执行多轮任务或指定时间多轮计划行。"""
-    if task.schedule_source_id is not None:
-        return False
-    return max(1, int(task.repeat_rounds or 1)) > 1
+    """连续多轮链的根：立即执行多轮任务或指定时间多轮计划行（不含周期计划）。"""
+    return is_chain_root_task(task)
 
 
 def available_actions(
@@ -48,6 +48,8 @@ def available_actions(
     retry_failed_targets: int = 0,
     retry_case_targets: int = 0,
     retrying_cases: int = 0,
+    active_run_status: str | None = None,
+    chain_status: str | None = None,
 ) -> list[str]:
     """按当前状态给出用户可执行动作；后端接口使用同一套前置条件校验。"""
     role = task_role(task)
@@ -65,7 +67,7 @@ def available_actions(
                 ]
             )
         elif status == TaskStatus.ABORTED.value:
-            periodic = str(task.schedule_type) in {"DAILY", "WEEKLY"}
+            periodic = str(task.schedule_type) in PERIODIC_SCHEDULE_TYPES
             periodic_ready = periodic and bool(getattr(task, "schedule_time", None))
             scheduled_at = getattr(task, "scheduled_at", None)
             # 指定时间计划必须有未来的 scheduled_at 才能原地启用；缺失时
@@ -74,22 +76,26 @@ def available_actions(
                 scheduled_at is not None and scheduled_at > datetime.now()
             ):
                 actions.append(TaskAction.ENABLE_PLAN.value)
-        elif (
-            status == TaskStatus.COMPLETED.value
-            and active
-            and is_chain_root(task)
-        ):
-            actions.append(TaskAction.STOP_PLAN.value)
-        return actions
+        elif status == TaskStatus.COMPLETED.value:
+            # 1 轮 SCHEDULED 计划触发后进入 COMPLETED 但派生子批次仍在途时，
+            # 或连续多轮定时计划链仍在运行/待续跑（非整链 COMPLETED）时，允许从计划行直接停止。
+            chain_done = chain_status == TaskStatus.COMPLETED.value
+            if active_run_status in TASK_ACTIVE_STATUSES or (
+                active and is_chain_root(task) and not chain_done
+            ):
+                actions.append(TaskAction.STOP_PLAN.value)
+        if active_run_status in TASK_ACTIVE_STATUSES:
+            actions = [a for a in actions if a != TaskAction.RUN_NOW.value]
+        return list(dict.fromkeys(actions))
 
     # RUN：可执行批次
     if status == TaskStatus.PENDING.value:
         actions.append(TaskAction.START.value)
-        if not is_chain_root(task):
+        if not is_chain_root(task) or not bool(task.schedule_active):
             actions.append(TaskAction.ABORT.value)
         actions.append(TaskAction.EDIT_RUNTIME.value)
     elif status == TaskStatus.RUNNING.value:
-        if not is_chain_root(task):
+        if not is_chain_root(task) or not bool(task.schedule_active):
             actions.append(TaskAction.ABORT.value)
         actions.append(TaskAction.EDIT_RUNTIME.value)
         # 单用例重试队列运行期间任务也是 RUNNING，但允许继续追加用例。
@@ -108,17 +114,23 @@ def available_actions(
         if status == TaskStatus.FAILED.value and can_continue_rounds(task):
             actions.append(TaskAction.CONTINUE_ROUNDS.value)
 
-    # 连续多轮链根仍可停止后续轮次（不随批次状态消失）。
-    # FAILED/ABORTED 的链已经停止，不再下发无实际效果的“停止计划”。
+    # 连续多轮链根仍可停止后续轮次（整链已 COMPLETED 时不再下发无实际效果的“停止计划”；
+    # 自身 FAILED/ABORTED 且整链已无在途轮次时不暴露无意义的停止计划，仅当用户续跑出运行中子轮时允许停止）。
+    chain_done = chain_status == TaskStatus.COMPLETED.value
+    chain_running = chain_status in TASK_ACTIVE_STATUSES
     if (
         is_chain_root(task)
         and bool(task.schedule_active)
-        and status
-        in {
-            TaskStatus.PENDING.value,
-            TaskStatus.RUNNING.value,
-            TaskStatus.COMPLETED.value,
-        }
+        and not chain_done
+        and (
+            status
+            in {
+                TaskStatus.PENDING.value,
+                TaskStatus.RUNNING.value,
+                TaskStatus.COMPLETED.value,
+            }
+            or chain_running
+        )
     ):
         actions.append(TaskAction.STOP_PLAN.value)
 
@@ -132,28 +144,13 @@ def can_continue_rounds(task: BatchTask) -> bool:
     return current < total
 
 
-# 允许的迁移：动作 -> (RUN 前置状态, PLAN 前置状态)
-# 仅供文档与接口守卫使用；真正的条件更新由数据库行锁保证。
-RUN_ACTION_SOURCE: dict[str, set[str]] = {
-    TaskAction.START.value: {TaskStatus.PENDING.value},
-    TaskAction.ABORT.value: {TaskStatus.PENDING.value, TaskStatus.RUNNING.value},
-    TaskAction.RESUME.value: {TaskStatus.ABORTED.value, TaskStatus.FAILED.value},
-    TaskAction.RETRY_FAILED.value: {
-        TaskStatus.COMPLETED.value,
-        TaskStatus.ABORTED.value,
-        TaskStatus.FAILED.value,
-    },
-    TaskAction.RETRY_CASES.value: {
-        TaskStatus.COMPLETED.value,
-        TaskStatus.ABORTED.value,
-        TaskStatus.FAILED.value,
-    },
-    TaskAction.CONTINUE_ROUNDS.value: {TaskStatus.FAILED.value},
-    TaskAction.STOP_PLAN.value: {
-        TaskStatus.PENDING.value,
-        TaskStatus.RUNNING.value,
-        TaskStatus.COMPLETED.value,
-        TaskStatus.FAILED.value,
-        TaskStatus.ABORTED.value,
-    },
-}
+__all__ = [
+    "PLAN_SCHEDULE_TYPES",
+    "TERMINAL_STATUSES",
+    "available_actions",
+    "can_continue_rounds",
+    "is_chain_root",
+    "is_plan",
+    "is_run",
+    "task_role",
+]

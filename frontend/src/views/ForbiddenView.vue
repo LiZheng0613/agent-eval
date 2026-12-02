@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
+import { api } from '../api'
+import { firstAccessiblePath } from '../router'
 import { useAuthStore } from '../stores/auth'
 
 const router = useRouter()
 const auth = useAuthStore()
 
 const roles = computed(() => (auth.roles.length ? auth.roles.join(' / ') : '未加载'))
+const homePath = computed(() => firstAccessiblePath(auth))
 
 function relogin(): void {
+  void api.logout().catch(() => undefined)
   auth.logout()
   void router.push({ name: 'login' })
 }
@@ -34,7 +38,7 @@ function relogin(): void {
       </div>
       <div class="mt-6 flex flex-wrap justify-center gap-2">
         <button class="btn" @click="router.back()">返回上一页</button>
-        <button class="btn" @click="router.push('/')">回到工作台</button>
+        <button v-if="homePath !== '/403'" class="btn" @click="router.push(homePath)">回到工作台</button>
         <button class="btn-primary" @click="relogin">退出并重新登录</button>
       </div>
     </div>

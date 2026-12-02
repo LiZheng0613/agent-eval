@@ -289,18 +289,18 @@ def task_to_out(
     chain_finished_rounds: int = 0,
 ) -> TaskOut:
     data = TaskOut.model_validate(task)
-    data.task_role = getattr(task, "task_role", None) or "RUN"
+    from billing_qa.services.engine.task_state import task_role as resolve_task_role
+
+    data.task_role = resolve_task_role(task)
     data.available_actions = task_available_actions(
         task,
         unfinished_cases=unfinished_cases,
         retry_failed_targets=retry_failed_targets,
         retry_case_targets=retry_case_targets,
         retrying_cases=len(retrying_cases or []),
+        active_run_status=active_run_status,
+        chain_status=chain_status,
     )
-    if active_run_status in {"PENDING", "RUNNING"} and data.available_actions:
-        data.available_actions = [
-            action for action in data.available_actions if action != "run_now"
-        ]
     data.environment_name = env_name
     data.run_count = run_count
     data.unfinished_cases = unfinished_cases

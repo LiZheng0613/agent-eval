@@ -12,10 +12,16 @@ from sqlalchemy.orm import noload
 
 from billing_qa.core.authz import require_module_access, require_permission
 from billing_qa.core.config import settings
-from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
+from billing_qa.core.context import CurrentUser
+from billing_qa.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
+from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.security import get_current_operator
-from billing_qa.db.seed import extract_variables
+from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.enums import ModelRole, TemplateType
 from billing_qa.models.execution import ExecutionRecord
@@ -40,6 +46,7 @@ from billing_qa.services.engine.self_check import build_self_check_variables
 from billing_qa.services.llm.client import LLMClient, ModelContext
 from billing_qa.services.llm.json_parser import parse_json_object
 from billing_qa.services.llm.registry import resolve_context
+from billing_qa.services.templating.engine import find_variables
 
 # 沙盒试跑模式 → 模板类型 / 模型角色：三种 Prompt 资产各自只允许对应角色试跑，
 # 避免把模拟器模板当裁判（或编写助手）模板跑出误导性结果。
@@ -182,7 +189,7 @@ async def create_template(
             template_id=template.id,
             version=1,
             content=payload.content,
-            variables=extract_variables(payload.content),
+            variables=find_variables(payload.content),
             changelog=payload.changelog,
             created_by=operator,
         )
@@ -257,7 +264,7 @@ async def create_version(
             template_id=template.id,
             version=next_version,
             content=payload.content,
-            variables=extract_variables(payload.content),
+            variables=find_variables(payload.content),
             changelog=payload.changelog,
             created_by=operator,
         )
@@ -311,32 +318,31 @@ async def template_usage(
         )
     ).all()
     usage_cases: list[PromptUsageCase] = []
+    seen_case_ids: set[int] = set()
     for case in rows:
+        if case.id in seen_case_ids:
+            continue
+        seen_case_ids.add(case.id)
         if case.simulator_template_id == template_id:
-            usage_cases.append(
-                PromptUsageCase(
-                    id=case.id,
-                    code=case.code,
-                    name=case.name,
-                    strategy=case.simulator_template_strategy,
-                    pinned_version=case.simulator_template_version,
-                )
+            strategy = case.simulator_template_strategy
+            pinned_version = case.simulator_template_version
+        else:
+            strategy = case.judge_template_strategy
+            pinned_version = case.judge_template_version
+        usage_cases.append(
+            PromptUsageCase(
+                id=case.id,
+                code=case.code,
+                name=case.name,
+                strategy=strategy,
+                pinned_version=pinned_version,
             )
-        if case.judge_template_id == template_id:
-            usage_cases.append(
-                PromptUsageCase(
-                    id=case.id,
-                    code=case.code,
-                    name=case.name,
-                    strategy=case.judge_template_strategy,
-                    pinned_version=case.judge_template_version,
-                )
-            )
+        )
     blockers: list[str] = []
     if template.is_builtin:
         blockers.append("内置模板不允许删除")
     if usage_cases:
-        blockers.append(f"被 {len(usage_cases)} 处用例引用")
+        blockers.append(f"被 {len(usage_cases)} 条用例引用")
     return PromptUsage(
         template_id=template_id,
         ref_count=len(usage_cases),
@@ -356,7 +362,13 @@ async def sandbox_run(
     template_id: int,
     payload: SandboxRequest,
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> SandboxResponse:
+    if (
+        payload.execution_id is not None
+        and PermissionCode.EXECUTION_READ.value not in user.permissions
+    ):
+        raise ForbiddenError("在沙盒中回放历史执行记录需要 execution:read 权限")
     template = await _get_template(db, template_id)
     expected_type = _SANDBOX_TEMPLATE_TYPES[payload.mode]
     if template.template_type != expected_type:

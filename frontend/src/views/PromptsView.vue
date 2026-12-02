@@ -399,7 +399,11 @@ function openSandbox(version?: number): void {
 async function runSandbox(): Promise<void> {
   if (!detail.value) return
   let variables: Record<string, unknown> = {}
-  if (sandboxForm.variablesText.trim()) {
+  const trimmedVars = sandboxForm.variablesText.trim()
+  const isUneditedPlaceholder =
+    Boolean(sandboxForm.execution_id) && trimmedVars === defaultVariables(sandboxForm.mode).trim()
+  // 当用户填写了 execution_id 且未修改默认占位变量时，不传占位 JSON，避免覆盖真实历史执行上下文
+  if (trimmedVars && !isUneditedPlaceholder) {
     try {
       variables = parseJsonObject(sandboxForm.variablesText)
     } catch (exc) {
@@ -413,7 +417,7 @@ async function runSandbox(): Promise<void> {
       mode: sandboxForm.mode,
       execution_id: sandboxForm.execution_id,
       model_id: sandboxForm.model_id,
-      variables,
+      variables: Object.keys(variables).length > 0 ? variables : undefined,
       content_override: sandboxForm.contentOverride.trim() || null,
       temperature: sandboxForm.temperature,
     })
@@ -426,7 +430,7 @@ async function runSandbox(): Promise<void> {
 }
 
 onMounted(() => {
-  void loadModels()
+  if (auth.can('model:read')) void loadModels()
   void loadTemplates()
 })
 </script>
@@ -605,7 +609,7 @@ onMounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="item in usage.cases" :key="`${item.id}-${item.strategy}`">
+              <tr v-for="(item, idx) in usage.cases" :key="`${item.id}-${item.strategy}-${idx}`">
                 <td class="td">
                   <p class="font-mono text-xs text-slate-700">{{ item.code }}</p>
                   <p class="text-[11px] text-slate-500">{{ item.name }}</p>
@@ -655,8 +659,8 @@ onMounted(() => {
         <div class="space-y-3">
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
-              <label class="label">执行角色</label>
-              <select v-model="sandboxForm.mode" class="input">
+              <label class="label">执行角色（由模板类型决定）</label>
+              <select v-model="sandboxForm.mode" class="input bg-slate-50" disabled>
                 <SelectButton />
                 <option value="SIMULATOR">用户模拟器</option>
                 <option value="JUDGE">LLM 裁判</option>

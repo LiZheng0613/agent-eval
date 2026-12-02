@@ -638,6 +638,15 @@ function buildFacts(
   originals: FactAtom[] = [],
 ): FactAtom[] | null {
   const facts: FactAtom[] = []
+  const usedIds = new Set(rows.map((r) => r.id).filter(Boolean))
+  let nextNum = 1
+  const allocateId = (): string => {
+    while (usedIds.has(`${prefix}-${nextNum}`)) nextNum += 1
+    const candidate = `${prefix}-${nextNum}`
+    usedIds.add(candidate)
+    nextNum += 1
+    return candidate
+  }
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index]
     const label = row.label.trim()
@@ -648,7 +657,7 @@ function buildFacts(
       toast.error(`第 ${index + 1} 条事实缺少业务名称`)
       return null
     }
-    const id = row.id || `${prefix}-${index + 1}`
+    const id = row.id || allocateId()
     // 保留界面未暴露的字段（time_scope / matcher / formula / aliases 等），
     // 避免每次保存都静默丢失取证以外的契约语义。
     const original = row.id ? originals.find((item) => item.id === row.id) : undefined
@@ -840,7 +849,10 @@ function buildContract(mustFacts: FactAtom[]): ResponseContract | null {
     const labels = splitList(form.partialFactsText)
     const required = labels.length
       ? mustFacts
-          .filter((fact) => labels.includes(fact.label ?? ''))
+          .filter(
+            (fact) =>
+              labels.includes(fact.label ?? '') || labels.includes(String(fact.id ?? '')),
+          )
           .map((fact) => String(fact.id))
       : mustFacts.slice(0, 1).map((fact) => String(fact.id))
     contract.partial = {

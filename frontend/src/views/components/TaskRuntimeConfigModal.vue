@@ -47,16 +47,46 @@ watch(
 
 async function save(): Promise<void> {
   if (!props.task) return
+  const concurrency = Number(form.concurrency)
+  const qps = Number(form.qps_limit)
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 20) {
+    toast.error('并发数需为 1–20 的整数')
+    return
+  }
+  if (!Number.isFinite(qps) || qps < 0.1 || qps > 100) {
+    toast.error('QPS 上限需在 0.1–100 之间')
+    return
+  }
+  const payload: {
+    concurrency: number
+    qps_limit: number
+    retry_on_error: boolean
+    max_error_retries?: number
+    retry_backoff_seconds?: number
+    enable_self_check: boolean
+  } = {
+    concurrency,
+    qps_limit: qps,
+    retry_on_error: Boolean(form.retry_on_error),
+    enable_self_check: Boolean(form.enable_self_check),
+  }
+  if (form.retry_on_error) {
+    const retries = Number(form.max_error_retries)
+    const backoff = Number(form.retry_backoff_seconds)
+    if (!Number.isInteger(retries) || retries < 0 || retries > 10) {
+      toast.error('最大重试次数需为 0–10 的整数')
+      return
+    }
+    if (!Number.isFinite(backoff) || backoff < 0 || backoff > 60) {
+      toast.error('基础退避时间需在 0–60 秒之间')
+      return
+    }
+    payload.max_error_retries = retries
+    payload.retry_backoff_seconds = backoff
+  }
   saving.value = true
   try {
-    const updated = await api.tasks.updateRuntime(props.task.id, {
-      concurrency: form.concurrency,
-      qps_limit: form.qps_limit,
-      retry_on_error: form.retry_on_error,
-      max_error_retries: form.max_error_retries,
-      retry_backoff_seconds: form.retry_backoff_seconds,
-      enable_self_check: form.enable_self_check,
-    })
+    const updated = await api.tasks.updateRuntime(props.task.id, payload)
     emit('updated', updated)
     emit('update:modelValue', false)
     toast.success('运行态配置已更新，下一轮/下一次尝试生效')

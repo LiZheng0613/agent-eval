@@ -828,7 +828,19 @@ async def annotate_execution(
         },
     )
     # 批量任务详情 / 用例历史的执行行也展示标记徽标，同步推一条任务级事件。
+    # 注意：不要把单条执行的 status（PASS/FAIL/ABORTED）塞到任务事件的顶层 status 字段，
+    # 避免污染前端任务状态胶囊或误触发任务 WS 断连。
     if detail.task_id is not None:
+        attempt_count = int(
+            await db.scalar(
+                select(func.count(ExecutionRecord.id)).where(
+                    ExecutionRecord.task_id == detail.task_id,
+                    ExecutionRecord.case_id == detail.case_id,
+                )
+            )
+            or detail.attempt_count
+            or 1
+        )
         item = CaseExecutionItem(
             id=detail.id,
             task_id=detail.task_id,
@@ -839,7 +851,7 @@ async def annotate_execution(
             source=detail.source,
             status=detail.status,
             attempt_no=detail.attempt_no,
-            attempt_count=detail.attempt_count,
+            attempt_count=attempt_count,
             error_kind=detail.error_kind,
             pass_flag=detail.pass_flag,
             total_score=detail.total_score,
@@ -863,7 +875,6 @@ async def annotate_execution(
             {
                 "type": "execution_annotation",
                 "task_id": detail.task_id,
-                "status": detail.status,
                 "execution": item.model_dump(mode="json"),
                 "timestamp": datetime.now().isoformat(),
             },
