@@ -1,0 +1,25 @@
+backend/tests/test_state_machine_and_audit_fixes.py
+  s_d5d89c5f26e8e3::t_dcd59b7f89f6cd 158-159
+  h_23b9c39712c337 321-323
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.6",
+  "base_commit_sha": "59a4a1ceac840ba697e87b2e00cee862ce02b01c",
+  "prompts": {},
+  "humans": {
+    "h_23b9c39712c337": {
+      "author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  },
+  "sessions": {
+    "s_d5d89c5f26e8e3": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcb5edcf7ffepe7uaxKQMnV5Ug",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  }
+}
