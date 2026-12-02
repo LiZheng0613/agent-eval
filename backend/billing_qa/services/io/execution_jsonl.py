@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+import zlib
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime
 from typing import Any
 
@@ -34,6 +35,118 @@ JSONL_SCHEMA_VERSION = 2
 # 行字段输出顺序：与 TASK_RESULT_COLUMNS 保持一致，便于人工阅读与 Excel 对照；
 # 行 dict 里额外的调试字段（如 self_check_status_code）追加在末尾，不丢弃。
 _ROW_KEYS: tuple[str, ...] = tuple(key for key, _label, _width in TASK_RESULT_COLUMNS)
+
+# ---- 面向 Agent 的按需裁剪 -------------------------------------------------
+# 模块：summary（标量/派生字段）、turns（对话轮次）、tools（工具/SQL/入参）、
+# judge（裁判/事实/诊断）、raw（原始 SSE 报文、完整快照等极重字段）。
+EXPORT_MODULE_NAMES: tuple[str, ...] = ("summary", "turns", "tools", "judge", "raw")
+DEFAULT_EXPORT_MODULES: frozenset[str] = frozenset(
+    {"summary", "turns", "tools", "judge"}
+)
+_TURN_TOOL_FIELDS = frozenset({"tool_calls", "generated_sql", "api_params"})
+_TURN_RAW_FIELDS = frozenset(
+    {
+        "request_payload",
+        "response_raw",
+        "raw_db_data",
+        "simulator_thought",
+        "rendered_prompt",
+        "hidden_context_released",
+        "evidence",
+    }
+)
+_TOP_JUDGE_FIELDS = frozenset(
+    {
+        "rule_result",
+        "judge_result",
+        "answer_grading",
+        "fact_results",
+        "diagnostics",
+        "judges",
+        "self_check_prompt",
+        "self_check_request",
+        "self_check_response",
+    }
+)
+_TOP_RAW_FIELDS = frozenset({"case_snapshot"})
+
+
+def parse_include_modules(value: str | None) -> frozenset[str]:
+    """解析 ``include=summary,turns,tools,judge,raw``；空值走默认裁剪。"""
+    if value is None or not str(value).strip():
+        return DEFAULT_EXPORT_MODULES
+    tokens = {item.strip().lower() for item in str(value).split(",") if item.strip()}
+    if not tokens:
+        return DEFAULT_EXPORT_MODULES
+    if "all" in tokens:
+        return frozenset(EXPORT_MODULE_NAMES)
+    unknown = tokens - set(EXPORT_MODULE_NAMES)
+    if unknown:
+        raise ValueError(f"未知导出模块: {', '.join(sorted(unknown))}")
+    return frozenset(tokens)
+
+
+def _prune_turn(turn: dict[str, Any], modules: frozenset[str]) -> dict[str, Any]:
+    if "raw" in modules:
+        return dict(turn)
+    allowed = set(turn)
+    for key in _TURN_RAW_FIELDS:
+        allowed.discard(key)
+    if "tools" not in modules:
+        for key in _TURN_TOOL_FIELDS:
+            allowed.discard(key)
+    return {key: value for key, value in turn.items() if key in allowed}
+
+
+def prune_result_row(
+    record: dict[str, Any], modules: Iterable[str]
+) -> dict[str, Any]:
+    """按模块裁剪单行导出数据；``meta`` 行保持完整。"""
+    if record.get("kind") == "meta":
+        return record
+    allowed = frozenset(modules)
+    if "all" in allowed:
+        return record
+    result: dict[str, Any] = {
+        "kind": record.get("kind", "row"),
+        "seq": record.get("seq"),
+    }
+    for key, value in record.items():
+        if key in {"kind", "seq"}:
+            continue
+        if key == "turns":
+            if "turns" in allowed or "tools" in allowed or "raw" in allowed:
+                result[key] = [
+                    _prune_turn(turn, allowed)
+                    for turn in (value or [])
+                    if isinstance(turn, dict)
+                ]
+            continue
+        if key in _TOP_JUDGE_FIELDS:
+            if "judge" in allowed:
+                result[key] = value
+            continue
+        if key in _TOP_RAW_FIELDS:
+            if "raw" in allowed:
+                result[key] = value
+            continue
+        if "summary" in allowed:
+            result[key] = value
+    return result
+
+
+async def gzip_jsonl_stream(source: AsyncIterator[str]) -> AsyncIterator[bytes]:
+    """把文本 JSONL 边产出边 gzip 压缩，内存占用恒定。"""
+    compressor = zlib.compressobj(
+        level=6, method=zlib.DEFLATED, wbits=16 + zlib.MAX_WBITS
+    )
+    async for line in source:
+        chunk = compressor.compress(line.encode("utf-8"))
+        if chunk:
+            yield chunk
+    tail = compressor.flush()
+    if tail:
+        yield tail
 
 
 def _dump_line(record: dict[str, Any]) -> str:
@@ -122,11 +235,14 @@ async def iter_task_results_jsonl(
     exported_by: str | None = None,
     exported_at: datetime | None = None,
     row_count: int | None = None,
+    include: Iterable[str] | None = None,
 ) -> AsyncIterator[str]:
     """逐行产出任务结果 JSONL，不把整批结果聚合到内存。
 
     meta 行先发，后续每行一个 JSON 对象；``row_count`` 由调用方用
     count 查询预计算，避免为了写 meta 把全部行加载一遍。
+    ``include`` 为空表示不裁剪（兼容旧调用）；API 默认传
+    ``summary,turns,tools,judge`` 裁剪原始 SSE 帧。
     """
     exported_at = exported_at or datetime.now()
     yield (
@@ -146,4 +262,7 @@ async def iter_task_results_jsonl(
     index = 0
     async for item in rows:
         index += 1
-        yield _dump_line(_row_record(item, index)) + "\n"
+        record = _row_record(item, index)
+        if include is not None:
+            record = prune_result_row(record, include)
+        yield _dump_line(record) + "\n"

@@ -20,6 +20,9 @@ from billing_qa.services.io.execution_jsonl import (
     JSONL_SCHEMA_NAME,
     JSONL_SCHEMA_VERSION,
     build_task_results_jsonl,
+    gzip_jsonl_stream,
+    parse_include_modules,
+    prune_result_row,
 )
 from billing_qa.services.io.streaming_excel import write_task_results_workbook
 
@@ -325,7 +328,9 @@ async def test_task_result_rows_uses_cursor_pagination(monkeypatch) -> None:
     """流式行生成器按 after_id + limit 分批取数，不会一次取全量。"""
     calls: list[tuple[int, int | None]] = []
 
-    async def fake_collect(db, task, *, latest_per_case, after_id=0, limit=None, compact=False):
+    async def fake_collect(
+        db, task, *, latest_per_case, after_id=0, limit=None, compact=False, verdict=None
+    ):
         calls.append((after_id, limit))
         if after_id == 0:
             return [{"execution_id": 1}, {"execution_id": 2}]
@@ -557,3 +562,61 @@ def test_build_task_results_jsonl_no_mojibake() -> None:
     assert row["final_answer"] == "您本月合计 100 元。"
     assert row["case_name"] == "账单查询-中文用例"
     assert records[0]["exported_by"] == "管理员"
+
+
+
+def test_parse_include_modules_and_prune_raw_sse_frames() -> None:
+    modules = parse_include_modules(None)
+    assert modules == frozenset({"summary", "turns", "tools", "judge"})
+    assert parse_include_modules("all") == frozenset(
+        {"summary", "turns", "tools", "judge", "raw"}
+    )
+    row = {
+        "kind": "row",
+        "seq": 1,
+        "execution_id": 1001,
+        "final_answer": "ok",
+        "judge_result": {"pass": True},
+        "case_snapshot": {"big": "x"},
+        "turns": [
+            {
+                "turn": 1,
+                "query": "q",
+                "tool_calls": [{"kind": "SQL"}],
+                "request_payload": {"raw": 1},
+                "response_raw": {"raw": 2},
+            }
+        ],
+    }
+    pruned = prune_result_row(row, modules)
+    assert pruned["execution_id"] == 1001
+    assert pruned["judge_result"] == {"pass": True}
+    assert "case_snapshot" not in pruned
+    assert pruned["turns"][0]["tool_calls"] == [{"kind": "SQL"}]
+    assert "request_payload" not in pruned["turns"][0]
+    assert "response_raw" not in pruned["turns"][0]
+
+    raw = prune_result_row(row, parse_include_modules("raw"))
+    assert raw["case_snapshot"] == {"big": "x"}
+    assert raw["turns"][0]["request_payload"] == {"raw": 1}
+
+
+def test_gzip_jsonl_stream_roundtrip() -> None:
+    import asyncio
+    import gzip
+
+    async def source():
+        yield '{"kind": "meta"}\n'
+        yield '{"kind": "row", "seq": 1}\n'
+
+    async def collect():
+        chunks = []
+        async for chunk in gzip_jsonl_stream(source()):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    compressed = asyncio.run(collect())
+    assert compressed.startswith(b"\x1f\x8b")
+    text = gzip.decompress(compressed).decode("utf-8")
+    assert text.splitlines()[0] == '{"kind": "meta"}'
+    assert len(text.splitlines()) == 2

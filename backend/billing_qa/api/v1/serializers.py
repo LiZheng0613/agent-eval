@@ -25,6 +25,7 @@ from billing_qa.schemas.environment import (
 from billing_qa.schemas.model_config import ModelConfigOut
 from billing_qa.schemas.task import ExecutionDetail, ExecutionListItem, TaskOut
 from billing_qa.services.engine.task_state import available_actions as task_available_actions
+from billing_qa.services.storage.hydrate import hydrate_execution_detail
 
 
 def env_variable_to_out(variable: Any, *, reveal: bool = False) -> EnvVariableOut:
@@ -238,6 +239,8 @@ async def build_execution_detail(
     case_code: str | None = None,
     case_name: str | None = None,
 ) -> ExecutionDetail:
+    # 冷热分离透明读取：先还原轮次重型字段与用例快照，再按原结构序列化。
+    await hydrate_execution_detail(db, record, record.turns)
     base = execution_to_item(
         record, task_name=task_name, case_code=case_code, case_name=case_name
     )
@@ -264,7 +267,7 @@ async def build_execution_detail(
         rule_result=record.rule_result,
         judge_result=record.judge_result,
         error_message=record.error_message,
-        case_snapshot=record.case_snapshot,
+        case_snapshot=record.case_snapshot or {},
         trace_uid=record.trace_uid,
         turns=record.turns,
         judges=record.judges,

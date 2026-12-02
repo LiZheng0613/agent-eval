@@ -135,6 +135,14 @@ class Settings(BaseSettings):
     cleanup_max_batches_per_cycle: int = 200
     cleanup_sleep_ms: int = 50
     cleanup_lock_ttl_seconds: float = 3600.0
+    # ---------- Trace 冷热剥离（Zstd 落盘） ----------
+    # 单执行一个 .json.zst 文件；容器内由命名卷 trace_data 挂载并保持只读根文件系统。
+    trace_storage_dir: str = "/data/traces"
+    trace_zstd_level: int = 3
+    # 落盘不可用时是否回退到 PostgreSQL 内联列（本地开发/测试容错，生产建议 true）。
+    trace_inline_fallback: bool = True
+    # DEV 项目 PERSONAL 环境超过该天数未使用则自动归档。
+    dev_env_archive_days: int = 14
     # 统计接口（/stats/facts、/stats/overview）默认时间窗（天）：不传时间参数时
     # 只统计近 N 天，避免全库无界聚合随执行量线性变慢；显式传 since/until
     # 或 all_time=true 可覆盖（前端提供「全部」选项）。

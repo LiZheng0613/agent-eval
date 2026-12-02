@@ -23,6 +23,10 @@ from billing_qa.services.engine.metrics import compute_task_metrics
 from billing_qa.services.engine.scheduler import scheduler
 from billing_qa.services.llm.client import LLMError
 from billing_qa.services.revision.snapshot import build_snapshot
+from billing_qa.services.storage.hydrate import (
+    hydrate_turns,
+    load_case_snapshot,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -95,7 +99,6 @@ async def test_demo_case_execution(case_code: str, expected_status: str) -> None
         assert record is not None
         assert record.status == expected_status, record.error_message
         assert record.case_version == version
-        assert record.case_snapshot["code"] == case_code
         assert record.finished_at is not None
         assert record.latency_ms is not None and record.latency_ms > 0
 
@@ -106,6 +109,14 @@ async def test_demo_case_execution(case_code: str, expected_status: str) -> None
                 .order_by(TurnTrace.turn_index)
             )
         ).scalars().all()
+        assert record.trace_blob_ref
+        assert record.case_snapshot is None
+        assert turns[0].trace_blob_ref
+        assert turns[0].payload_size_bytes
+        assert turns[0].request_payload is None
+        frozen_snapshot = await load_case_snapshot(db, record)
+        assert frozen_snapshot["code"] == case_code
+        await hydrate_turns(turns)
         assert 1 <= len(turns) <= int(snapshot.get("max_turns") or 1) or len(turns) >= 1
         assert turns[0].query
         assert turns[0].request_payload is not None
@@ -182,7 +193,8 @@ async def test_task_environment_overrides_case_snapshot() -> None:
             assert record is not None
             assert record.environment_id == override_id
             # 执行快照也应固化为任务指定环境，避免轨迹里仍显示用例原环境
-            assert record.case_snapshot["environment_id"] == override_id
+            override_snapshot = await load_case_snapshot(db, record)
+            assert override_snapshot["environment_id"] == override_id
             turns = (
                 (
                     await db.execute(
@@ -194,6 +206,7 @@ async def test_task_environment_overrides_case_snapshot() -> None:
                 .scalars()
                 .all()
             )
+            await hydrate_turns(turns)
             assert turns
             for turn in turns:
                 assert (turn.request_payload or {}).get("url") == (
@@ -230,6 +243,7 @@ async def test_dynamic_hidden_context_release() -> None:
                 .order_by(TurnTrace.turn_index)
             )
         ).scalars().all()
+        await hydrate_turns(turns)
     sources = [turn.input_source for turn in turns]
     assert sources[0] == "INITIAL"
     assert any(source == "SIMULATOR" for source in sources)

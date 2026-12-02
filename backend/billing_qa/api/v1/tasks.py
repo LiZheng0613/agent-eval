@@ -13,7 +13,7 @@ from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
@@ -90,7 +90,11 @@ from billing_qa.services.io.execution_excel import (
     source_label,
     status_label,
 )
-from billing_qa.services.io.execution_jsonl import iter_task_results_jsonl
+from billing_qa.services.io.execution_jsonl import (
+    gzip_jsonl_stream,
+    iter_task_results_jsonl,
+    parse_include_modules,
+)
 from billing_qa.services.io.multi_round_report import (
     RoundData,
     build_rounds_xlsx,
@@ -99,6 +103,7 @@ from billing_qa.services.io.multi_round_report import (
     round_aggregates,
 )
 from billing_qa.services.io.streaming_excel import write_task_results_workbook
+from billing_qa.services.storage.hydrate import hydrate_execution_records
 
 logger = get_logger(__name__)
 
@@ -1822,22 +1827,58 @@ _HEAVY_RESULT_KEYS = (
     "self_check_response",
 )
 
+_VERDICT_STATUSES = {
+    "PASS",
+    "FAIL",
+    "ERROR",
+    "ABORTED",
+    "MAX_TURNS_EXCEEDED",
+    "REPETITION_ABORT",
+    "RUNNING",
+    "PENDING",
+}
+_VERDICT_ALIASES = {
+    "lucky_pass": "lucky_pass",
+    "lucky-pass": "lucky_pass",
+    "lucky": "lucky_pass",
+}
 
-async def _collect_task_results(
+
+def parse_verdict_filter(value: str | None):
+    """解析 ``verdict=FAIL,ERROR,lucky_pass`` 并下推到 PG 窄表。"""
+    if value is None or not str(value).strip():
+        return None
+    conditions = []
+    unknown: list[str] = []
+    for token in str(value).split(","):
+        key = token.strip()
+        if not key:
+            continue
+        lowered = key.lower()
+        if lowered in _VERDICT_ALIASES:
+            conditions.append(ExecutionRecord.lucky_pass.is_(True))
+            continue
+        status = key.upper()
+        if status not in _VERDICT_STATUSES:
+            unknown.append(key)
+            continue
+        conditions.append(ExecutionRecord.status == status)
+    if unknown:
+        raise ValidationError(f"未知执行结论过滤值: {', '.join(sorted(unknown))}")
+    if not conditions:
+        return None
+    return conditions[0] if len(conditions) == 1 else or_(*conditions)
+
+
+async def _load_task_records(
     db: AsyncSession,
     task: BatchTask,
     *,
     latest_per_case: bool,
     after_id: int = 0,
     limit: int | None = None,
-    compact: bool = False,
-) -> list[dict[str, Any]]:
-    """收集批次执行结果，并整理成 Excel / JSONL 行数据。
-
-    ``after_id`` + ``limit`` 用于游标分页：调用方按 id 递增逐批拉取，
-    避免一次把整批执行记录（含轮次 / 裁判大 JSON）加载进内存。
-    """
-    attempt_counts: dict[int, int] = {}
+    verdict_condition: Any = None,
+) -> list[ExecutionRecord]:
     if latest_per_case:
         latest_ids = (
             select(func.max(ExecutionRecord.id).label("max_id"))
@@ -1850,7 +1891,8 @@ async def _collect_task_results(
         condition = ExecutionRecord.task_id == task.id
     if after_id:
         condition = condition & (ExecutionRecord.id > after_id)
-
+    if verdict_condition is not None:
+        condition = condition & verdict_condition
     query = (
         select(ExecutionRecord)
         .where(condition)
@@ -1858,10 +1900,38 @@ async def _collect_task_results(
     )
     if limit:
         query = query.limit(limit)
-    records = list((await db.execute(query)).scalars().all())
+    return list((await db.execute(query)).scalars().all())
+
+
+async def _collect_task_results(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+    compact: bool = False,
+    verdict: str | None = None,
+) -> list[dict[str, Any]]:
+    """收集批次执行结果，并整理成 Excel / JSONL 行数据。
+
+    ``after_id`` + ``limit`` 用于游标分页：调用方按 id 递增逐批拉取，
+    避免一次把整批执行记录（含轮次 / 裁判大 JSON）加载进内存。
+    ``verdict`` 先在 PG 窄表过滤目标执行，再回捞 .json.zst 冷数据。
+    """
+    verdict_condition = parse_verdict_filter(verdict)
+    records = await _load_task_records(
+        db,
+        task,
+        latest_per_case=latest_per_case,
+        after_id=after_id,
+        limit=limit,
+        verdict_condition=verdict_condition,
+    )
     if not records:
         return []
-
+    # 冷热分离透明读取：新执行的重字段在 .json.zst，旧执行回退内联列。
+    await hydrate_execution_records(db, records)
     case_ids = {record.case_id for record in records}
     case_map = {
         case.id: case
@@ -2081,6 +2151,7 @@ async def iter_task_result_rows(
     latest_per_case: bool,
     batch_size: int = 500,
     compact: bool = False,
+    verdict: str | None = None,
 ):
     """按 id 游标分批产出任务结果行，供 JSONL / Excel 流式导出使用。
 
@@ -2098,6 +2169,7 @@ async def iter_task_result_rows(
                     after_id=after_id,
                     limit=batch_size,
                     compact=compact,
+                    verdict=verdict,
                 )
         else:
             rows = await _collect_task_results(
@@ -2107,6 +2179,7 @@ async def iter_task_result_rows(
                 after_id=after_id,
                 limit=batch_size,
                 compact=compact,
+                verdict=verdict,
             )
         if not rows:
             return
@@ -2181,6 +2254,104 @@ def _round_conditions(root: BatchTask) -> list:
 
 
 @router.get(
+    "/{task_id}/failure-summary",
+    summary="批次失败聚合摘要（面向分析 Agent 的轻量入口）",
+)
+async def task_failure_summary(
+    task_id: int,
+    latest_per_case: bool = Query(
+        default=True, description="是否按用例只统计最新一次尝试"
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只返回聚合计数，不加载轮次 / 原始报文，供 MCP 两段式分析先查摘要。"""
+    task = await _get_task(db, task_id)
+    if latest_per_case:
+        latest_ids = (
+            select(func.max(ExecutionRecord.id).label("max_id"))
+            .where(ExecutionRecord.task_id == task.id)
+            .group_by(ExecutionRecord.case_id)
+            .subquery()
+        )
+        base_condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
+    else:
+        base_condition = ExecutionRecord.task_id == task.id
+
+    total_row = (
+        await db.execute(
+            select(
+                func.count(ExecutionRecord.id).label("total"),
+                func.count(ExecutionRecord.pass_flag).label("measured"),
+                func.sum(
+                    case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)
+                ).label("passed"),
+                func.sum(
+                    case((ExecutionRecord.pass_flag.is_(False), 1), else_=0)
+                ).label("failed"),
+                func.sum(
+                    case((ExecutionRecord.lucky_pass.is_(True), 1), else_=0)
+                ).label("lucky_pass"),
+            ).where(base_condition)
+        )
+    ).one()
+
+    async def _group_counts(column: Any) -> dict[str, int]:
+        rows = (
+            await db.execute(
+                select(column, func.count(ExecutionRecord.id))
+                .where(base_condition, ExecutionRecord.pass_flag.is_(False))
+                .group_by(column)
+                .order_by(func.count(ExecutionRecord.id).desc())
+            )
+        ).all()
+        return {str(value or "UNKNOWN"): int(count) for value, count in rows}
+
+    top_rows = (
+        await db.execute(
+            select(
+                ExecutionRecord.case_id,
+                TestCase.code,
+                TestCase.name,
+                func.count(ExecutionRecord.id).label("failures"),
+            )
+            .join(TestCase, TestCase.id == ExecutionRecord.case_id)
+            .where(base_condition, ExecutionRecord.pass_flag.is_(False))
+            .group_by(ExecutionRecord.case_id, TestCase.code, TestCase.name)
+            .order_by(func.count(ExecutionRecord.id).desc())
+            .limit(10)
+        )
+    ).all()
+
+    total = int(total_row.total or 0)
+    measured = int(total_row.measured or 0)
+    passed = int(total_row.passed or 0)
+    return {
+        "task_id": task.id,
+        "task_code": task.code,
+        "task_name": task.name,
+        "latest_per_case": latest_per_case,
+        "total": total,
+        "measured": measured,
+        "passed": passed,
+        "failed": int(total_row.failed or 0),
+        "lucky_pass": int(total_row.lucky_pass or 0),
+        "pass_rate": round(passed / measured * 100, 2) if measured else None,
+        "status_counts": await _group_counts(ExecutionRecord.status),
+        "error_kind_counts": await _group_counts(ExecutionRecord.error_kind),
+        "root_cause_counts": await _group_counts(ExecutionRecord.root_cause),
+        "top_failed_cases": [
+            {
+                "case_id": int(row.case_id),
+                "case_code": row.code,
+                "case_name": row.name,
+                "failures": int(row.failures or 0),
+            }
+            for row in top_rows
+        ],
+    }
+
+
+@router.get(
     "/{task_id}/export",
     summary="导出本次批量执行结果（Excel / JSONL）",
     dependencies=[Depends(require_permission("task:export"))],
@@ -2201,9 +2372,30 @@ async def export_task_results(
         default=False,
         description="xlsx 是否附加「原始明细」页（完整字段 + JSON，含超长文本）",
     ),
+    compress: Literal["none", "gzip"] = Query(
+        default="none",
+        description="JSONL 是否边产出边 gzip 压缩（内存恒定，返回 .jsonl.gz）",
+    ),
+    verdict: str | None = Query(
+        default=None,
+        description="逗号分隔过滤执行结论，如 FAIL,ERROR 或 lucky_pass",
+    ),
+    include: str | None = Query(
+        default=None,
+        description=(
+            "JSONL 按模块裁剪：summary,turns,tools,judge,raw；"
+            "默认 summary,turns,tools,judge（不含原始 SSE 帧）"
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
 ) -> Response:
+    if compress == "gzip" and format != "jsonl":
+        raise ValidationError("仅 JSONL 导出支持 gzip 压缩")
+    try:
+        include_modules = parse_include_modules(include)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     task = await _get_task(db, task_id)
     metrics = await compute_task_metrics(db, task)
     exported_at = now()
@@ -2214,7 +2406,7 @@ async def export_task_results(
     )
     environment_name = await _env_name(db, task.environment_id)
     row_count = await _count_task_results(
-        db, task, latest_per_case=latest_per_case
+        db, task, latest_per_case=latest_per_case, verdict=verdict
     )
     filename_part = (
         f"task_{_safe_filename_part(task.code)}_results_"
@@ -2228,22 +2420,34 @@ async def export_task_results(
         # 剥离 ORM 快照并提前释放请求级事务，流式下载期间每批使用短生命周期连接。
         db.expunge_all()
         await db.rollback()
-        return StreamingResponse(
-            iter_task_results_jsonl(
+        lines = iter_task_results_jsonl(
+            task,
+            metrics,
+            iter_task_result_rows(
+                None,
                 task,
-                metrics,
-                iter_task_result_rows(
-                    None,
-                    task,
-                    latest_per_case=latest_per_case,
-                ),
-                environment_name=environment_name,
-                scope_label=scope_label,
-                exported_by=operator,
-                exported_at=exported_at,
-                row_count=row_count,
+                latest_per_case=latest_per_case,
+                verdict=verdict,
             ),
-            media_type="application/x-ndjson; charset=utf-8",
+            environment_name=environment_name,
+            scope_label=scope_label,
+            exported_by=operator,
+            exported_at=exported_at,
+            row_count=row_count,
+            include=include_modules,
+        )
+        suffix = ".jsonl.gz" if compress == "gzip" else ".jsonl"
+        headers["Content-Disposition"] = (
+            f'attachment; filename="{filename_part}{suffix}"'
+        )
+        body = gzip_jsonl_stream(lines) if compress == "gzip" else lines
+        return StreamingResponse(
+            body,
+            media_type=(
+                "application/gzip"
+                if compress == "gzip"
+                else "application/x-ndjson; charset=utf-8"
+            ),
             headers=headers,
         )
 
@@ -2264,7 +2468,9 @@ async def export_task_results(
             temp_path,
             task,
             metrics,
-            iter_task_result_rows(None, task, latest_per_case=latest_per_case),
+            iter_task_result_rows(
+                None, task, latest_per_case=latest_per_case, verdict=verdict
+            ),
             environment_name=environment_name,
             scope_label=scope_label,
             exported_by=operator,
@@ -2335,7 +2541,11 @@ async def _resolve_plan_rounds(
 
 
 async def _count_task_results(
-    db: AsyncSession, task: BatchTask, *, latest_per_case: bool
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    verdict: str | None = None,
 ) -> int:
     """按 _collect_task_results 同一口径统计批次导出行数（只计数，不加载行）。"""
     if latest_per_case:
@@ -2348,6 +2558,9 @@ async def _count_task_results(
         condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
     else:
         condition = ExecutionRecord.task_id == task.id
+    verdict_condition = parse_verdict_filter(verdict)
+    if verdict_condition is not None:
+        condition = condition & verdict_condition
     return int(
         await db.scalar(
             select(func.count()).select_from(ExecutionRecord).where(condition)

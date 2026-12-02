@@ -207,3 +207,61 @@ async def test_export_xlsx_falls_back_to_report_base_url(monkeypatch) -> None:
     assert result.web_url.startswith(
         "http://frontend:5173/api/v1/cases/9/export/executions?"
     )
+
+
+
+class _FailureSummaryClient:
+    def __init__(self):
+        self.params = None
+
+    async def request_json(self, method, path, params=None, **kwargs):
+        self.params = params
+        return {
+            "task_id": 7,
+            "total": 10,
+            "measured": 10,
+            "passed": 6,
+            "failed": 4,
+            "lucky_pass": 1,
+            "pass_rate": 60.0,
+            "status_counts": {"FAIL": 3, "ERROR": 1},
+            "error_kind_counts": {"ENV": 1},
+            "root_cause_counts": {"CASE": 3},
+            "top_failed_cases": [
+                {"case_id": 1, "case_code": "C-1", "failures": 2}
+            ],
+        }
+
+
+@pytest.mark.asyncio
+async def test_task_failure_summary_uses_lightweight_endpoint() -> None:
+    client = _FailureSummaryClient()
+    result = await executions_tool.task_failure_summary(
+        client, task_id=7, latest_per_case=True
+    )
+    assert client.params == {"latest_per_case": True}
+    assert "失败 4 次" in result.summary
+    assert result.data["status_counts"]["FAIL"] == 3
+    assert result.web_url and result.web_url.endswith("/tasks/7")
+
+
+@pytest.mark.asyncio
+async def test_task_export_info_builds_pruned_download_url(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "mcp_download_base_url", "http://backend:8000")
+    result = await executions_tool.task_export_info(
+        _TicketClient(),
+        task_id=7,
+        format="jsonl",
+        compress="gzip",
+        verdict="FAIL,ERROR",
+        include="summary,turns",
+        latest_per_case=True,
+    )
+    assert result.web_url is not None
+    assert result.web_url.startswith(
+        "http://backend:8000/api/v1/tasks/7/export?"
+    )
+    assert "compress=gzip" in result.web_url
+    assert "verdict=fail%2Cerror" in result.web_url
+    assert "include=summary%2Cturns" in result.web_url
+    assert "ticket=ticket-123" in result.web_url

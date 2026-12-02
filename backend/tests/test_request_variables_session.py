@@ -24,6 +24,7 @@ from billing_qa.services.adapter.session import (
     session_updates_from_response,
 )
 from billing_qa.services.engine.executor import CaseExecutor
+from billing_qa.services.storage.hydrate import hydrate_turns
 
 
 # ---------------------------------------------------------------------- #
@@ -303,6 +304,7 @@ async def test_executor_injects_case_variables_and_client_session() -> None:
                 )
             ).scalars().all()
             assert turns, "执行器应至少落库一轮对话轨迹"
+            await hydrate_turns(turns)
             turn = turns[0]
             assert turn.session_id is not None
             assert turn.session_id.startswith(f"exec-{execution_id}-")

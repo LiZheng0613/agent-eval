@@ -26,6 +26,7 @@ from billing_qa.services.adapter.target_api import (
     basic_auth_header,
 )
 from billing_qa.services.engine.executor import CaseExecutor
+from billing_qa.services.storage.hydrate import hydrate_turns
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$")
 STAMP = f"pytest-{uuid.uuid4().hex[:10]}"
@@ -372,6 +373,7 @@ async def test_executor_agent_flow_two_turns() -> None:
                 .all()
             )
             assert len(turns) == 2, f"应产生两轮轨迹，实际 {len(turns)}"
+            await hydrate_turns(turns)
 
             first, second = turns
             first_body = (first.request_payload or {}).get("body") or {}

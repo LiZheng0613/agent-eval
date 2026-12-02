@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from billing_qa.core.config import settings
 from billing_qa.core.exceptions import ValidationError
@@ -55,6 +56,24 @@ class RetentionPolicy:
 
     def cutoff(self, days: int, reference: datetime | None = None) -> datetime:
         return (reference or now()) - timedelta(days=days)
+
+    def for_project(self, project: Any) -> RetentionPolicy:
+        """按项目自身的三类留存窗口派生策略，批次参数沿用全局配置。"""
+        trace_days = int(getattr(project, "trace_retention_days", self.trace_retention_days))
+        execution_days = int(
+            getattr(project, "execution_retention_days", self.execution_retention_days)
+        )
+        task_days = int(getattr(project, "task_retention_days", self.task_retention_days))
+        policy = RetentionPolicy(
+            trace_retention_days=trace_days,
+            execution_retention_days=execution_days,
+            task_retention_days=task_days,
+            batch_size=self.batch_size,
+            max_batches_per_cycle=self.max_batches_per_cycle,
+            sleep_ms=self.sleep_ms,
+        )
+        policy.validate()
+        return policy
 
     @property
     def trace_cutoff(self) -> datetime:

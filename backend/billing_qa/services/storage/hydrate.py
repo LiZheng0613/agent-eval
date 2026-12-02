@@ -1,0 +1,181 @@
+"""Trace 冷热分离读取辅助：透明向后兼容旧内联数据。
+
+读取顺序：
+
+1. ``turn_trace.trace_blob_ref`` 指向的 ``.json.zst``；
+2. 旧数据回退到 PostgreSQL ``turn_trace`` 内联重字段；
+
+用例快照读取顺序：
+
+1. ``execution_record.case_snapshot``（旧数据/落盘回退）；
+2. 执行轨迹文件中的 ``case_snapshot``（新数据，避免 PG 500× 冗余）；
+3. ``test_case_revision`` 按 ``(case_id, case_version)`` 回查。
+
+前端 Trace 页面无需感知冷热布局。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from billing_qa.core.logging import get_logger
+from billing_qa.models.execution import ExecutionRecord, TurnTrace
+from billing_qa.models.test_case import TestCaseRevision
+from billing_qa.services.storage.trace_store import (
+    HEAVY_TRACE_FIELDS,
+    TraceStorageError,
+    trace_store,
+)
+
+logger = get_logger(__name__)
+
+
+async def _read_blob(project_id: int, ref: str) -> dict[str, Any] | None:
+    try:
+        return await trace_store.read_execution_trace(project_id=project_id, ref=ref)
+    except TraceStorageError:
+        logger.warning(
+            "Trace 文件读取失败，回退内联列 project=%s ref=%s",
+            project_id,
+            ref,
+            exc_info=True,
+        )
+        return None
+
+
+def _apply_turn_payloads(
+    turns: Iterable[TurnTrace], data: dict[str, Any] | None
+) -> int:
+    if not data:
+        return 0
+    turn_map = data.get("turns") or {}
+    hydrated = 0
+    for turn in turns:
+        payload = turn_map.get(str(turn.turn_index))
+        if not isinstance(payload, dict):
+            continue
+        for field in HEAVY_TRACE_FIELDS:
+            if field in payload:
+                setattr(turn, field, payload.get(field))
+        if "final_answer" in payload:
+            turn.final_answer = payload.get("final_answer")
+        hydrated += 1
+    return hydrated
+
+
+async def hydrate_turns(turns: Iterable[TurnTrace] | None) -> int:
+    """把轨迹文件中的重型字段回填到 TurnTrace ORM 对象，返回成功回填的轮次数。
+
+    同一执行的多轮共用一个 ``.json.zst``，按 ``(project_id, ref)`` 分组只读一次。
+    """
+    if not turns:
+        return 0
+    grouped: dict[tuple[int, str], list[TurnTrace]] = {}
+    for turn in turns:
+        ref = getattr(turn, "trace_blob_ref", None)
+        project_id = getattr(turn, "project_id", None)
+        if not ref:
+            continue
+        if project_id is None:
+            logger.debug(
+                "Trace 缺少 project_id，跳过 hydration execution=%s turn=%s",
+                getattr(turn, "execution_id", None),
+                getattr(turn, "turn_index", None),
+            )
+            continue
+        grouped.setdefault((int(project_id), str(ref)), []).append(turn)
+
+    hydrated = 0
+    for (project_id, ref), items in grouped.items():
+        data = await _read_blob(project_id, ref)
+        hydrated += _apply_turn_payloads(items, data)
+    return hydrated
+
+
+async def _load_revision_snapshot(
+    db: AsyncSession, record: ExecutionRecord
+) -> dict[str, Any]:
+    case_id = getattr(record, "case_id", None)
+    case_version = getattr(record, "case_version", None)
+    if case_id is not None and case_version is not None:
+        snapshot = await db.scalar(
+            select(TestCaseRevision.snapshot).where(
+                TestCaseRevision.case_id == int(case_id),
+                TestCaseRevision.version == int(case_version),
+            )
+        )
+        if isinstance(snapshot, dict) and snapshot:
+            record.case_snapshot = snapshot
+            return snapshot
+    return {}
+
+
+async def load_case_snapshot(
+    db: AsyncSession,
+    record: ExecutionRecord,
+) -> dict[str, Any]:
+    """加载执行时冻结的用例快照，兼容旧内联 / 新轨迹文件 / 版本表三种来源。"""
+    current = getattr(record, "case_snapshot", None)
+    if current:
+        return current
+
+    ref = getattr(record, "trace_blob_ref", None)
+    project_id = getattr(record, "project_id", None)
+    if ref and project_id is not None:
+        data = await _read_blob(int(project_id), str(ref))
+        snapshot = (data or {}).get("case_snapshot")
+        if isinstance(snapshot, dict) and snapshot:
+            record.case_snapshot = snapshot
+            return snapshot
+    return await _load_revision_snapshot(db, record)
+
+
+async def hydrate_execution_detail(
+    db: AsyncSession,
+    record: ExecutionRecord,
+    turns: Iterable[TurnTrace] | None = None,
+) -> ExecutionRecord:
+    """统一读辅助：还原轮次重型字段与用例快照（原地修改 ORM 对象）。"""
+    turn_list = list(turns if turns is not None else record.turns)
+    record_ref = getattr(record, "trace_blob_ref", None)
+    record_project_id = getattr(record, "project_id", None)
+
+    # 记录级引用与轮次引用通常相同：只解压一次，同时还原轮次与快照。
+    if record_ref and record_project_id is not None:
+        data = await _read_blob(int(record_project_id), str(record_ref))
+        if data:
+            same_ref_turns = [
+                turn
+                for turn in turn_list
+                if getattr(turn, "trace_blob_ref", None) == record_ref
+            ]
+            _apply_turn_payloads(same_ref_turns, data)
+            snapshot = data.get("case_snapshot")
+            if isinstance(snapshot, dict) and snapshot:
+                record.case_snapshot = snapshot
+
+    other_turns = [
+        turn
+        for turn in turn_list
+        if getattr(turn, "trace_blob_ref", None)
+        and getattr(turn, "trace_blob_ref", None) != record_ref
+    ]
+    if other_turns:
+        await hydrate_turns(other_turns)
+
+    if not getattr(record, "case_snapshot", None):
+        await _load_revision_snapshot(db, record)
+    return record
+
+
+async def hydrate_execution_records(
+    db: AsyncSession,
+    records: Iterable[ExecutionRecord],
+) -> None:
+    """批量 hydrate（导出/列表场景）。"""
+    for record in records:
+        await hydrate_execution_detail(db, record, record.turns)

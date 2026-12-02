@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import time
 import uuid
@@ -476,6 +477,75 @@ async def test_task_lifecycle_with_metrics(client: httpx.AsyncClient) -> None:
     assert [item["kind"] for item in jsonl_records[1:]] == ["row"] * len(
         latest["items"]
     )
+
+    # Phase 2：gzip 流式压缩 + include 裁剪 + verdict 过滤。
+    gzip_export = await client.get(
+        f"/tasks/{task_id}/export",
+        params={
+            "latest_per_case": "true",
+            "format": "jsonl",
+            "compress": "gzip",
+            "include": "summary,turns",
+        },
+    )
+    assert gzip_export.status_code == 200, gzip_export.text
+    assert gzip_export.headers["content-type"] == "application/gzip"
+    assert ".jsonl.gz" in gzip_export.headers["content-disposition"]
+    gzip_records = [
+        json.loads(line)
+        for line in gzip.decompress(gzip_export.content).decode("utf-8").splitlines()
+    ]
+    assert gzip_records[0]["kind"] == "meta"
+    first_turn = (gzip_records[1].get("turns") or [{}])[0]
+    assert "request_payload" not in first_turn
+    assert "case_snapshot" not in gzip_records[1]
+    assert "tool_calls" not in first_turn  # tools 模块未包含
+
+    raw_export = await client.get(
+        f"/tasks/{task_id}/export",
+        params={
+            "latest_per_case": "true",
+            "format": "jsonl",
+            "include": "summary,raw",
+        },
+    )
+    assert raw_export.status_code == 200, raw_export.text
+    raw_records = [
+        json.loads(line)
+        for line in raw_export.content.decode("utf-8").splitlines()
+    ]
+    assert "case_snapshot" in raw_records[1]
+    assert "request_payload" in (raw_records[1].get("turns") or [{}])[0]
+
+    target_status = latest["items"][0]["status"]
+    verdict_export = await client.get(
+        f"/tasks/{task_id}/export",
+        params={
+            "latest_per_case": "true",
+            "format": "jsonl",
+            "verdict": target_status,
+            "include": "summary",
+        },
+    )
+    assert verdict_export.status_code == 200, verdict_export.text
+    verdict_rows = [
+        json.loads(line)
+        for line in verdict_export.content.decode("utf-8").splitlines()
+        if line.strip()
+    ][1:]
+    assert verdict_rows
+    assert all(row["status_code"] == target_status for row in verdict_rows)
+
+    invalid_include = await client.get(
+        f"/tasks/{task_id}/export",
+        params={"format": "jsonl", "include": "unknown-module"},
+    )
+    assert invalid_include.status_code == 422
+    invalid_compress = await client.get(
+        f"/tasks/{task_id}/export",
+        params={"format": "xlsx", "compress": "gzip"},
+    )
+    assert invalid_compress.status_code == 422
 
     detail = (await client.get(f"/executions/{executions['items'][0]['id']}")).json()
     assert detail["turns"] and detail["case_snapshot"]

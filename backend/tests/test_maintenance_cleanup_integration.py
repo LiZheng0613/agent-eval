@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -17,13 +18,16 @@ from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import ConflictError
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal
+from billing_qa.db.session import SessionLocal, current_project_id, open_bypass_session
+from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult
 from billing_qa.models.maintenance import MaintenanceRun
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
+from billing_qa.models.workspace import Project
 from billing_qa.services.maintenance.cleanup import (
+    CATEGORY_ENV_ARCHIVE,
     CATEGORY_EXECUTION,
     CATEGORY_TASK,
     CATEGORY_TRACE,
@@ -32,6 +36,7 @@ from billing_qa.services.maintenance.cleanup import (
 )
 from billing_qa.services.maintenance.dispatcher import CleanupDispatcher
 from billing_qa.services.maintenance.retention import RetentionPolicy
+from billing_qa.services.storage.trace_store import trace_store
 
 pytestmark = pytest.mark.asyncio
 
@@ -68,7 +73,7 @@ async def _case_id() -> int:
 
 async def _purge() -> None:
     """只清理本测试创建的记录，绝不碰其他任务。"""
-    async with SessionLocal() as db:
+    async with open_bypass_session() as db:
         task_ids = list(
             (
                 await db.execute(
@@ -504,7 +509,7 @@ async def test_failed_run_is_recorded(monkeypatch) -> None:
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用")
     try:
-        async def _boom(self, db, execution_cutoff):
+        async def _boom(self, db, execution_cutoff, batch_size=None):
             raise RuntimeError("pytest injected failure")
 
         monkeypatch.setattr(CleanupService, "_delete_execution_batch", _boom)
@@ -512,7 +517,7 @@ async def test_failed_run_is_recorded(monkeypatch) -> None:
             await CleanupService(BASE_POLICY).run(
                 dry_run=False, categories=[CATEGORY_EXECUTION], operator=OPERATOR
             )
-        async with SessionLocal() as db:
+        async with open_bypass_session() as db:
             row = (
                 await db.execute(
                     select(MaintenanceRun)
@@ -548,4 +553,73 @@ async def test_second_run_is_idempotent() -> None:
         assert second.stats[CATEGORY_EXECUTION] == 0
         assert second.stats[CATEGORY_TASK] == 0
     finally:
+        await _purge()
+
+
+
+# --------------------------------------------------------------------- Phase 2 冷热剥离 / 环境归档
+async def test_trace_file_cleanup_removes_expired_zstd_files() -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    project_id = current_project_id()
+    assert project_id is not None
+    ref = await trace_store.write_turn_payload(
+        project_id=int(project_id),
+        execution_id=999_999,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "old trace"},
+    )
+    trace_path = trace_store.root / ref.ref
+    assert trace_path.exists()
+    old_ts = (now() - timedelta(days=4000)).timestamp()
+    os.utime(trace_path, (old_ts, old_ts))
+    try:
+        result = await CleanupService(BASE_POLICY).run(
+            dry_run=False, categories=[CATEGORY_TRACE], operator=OPERATOR
+        )
+        assert result.stats[CATEGORY_TRACE] >= 1
+        assert not trace_path.exists()
+    finally:
+        await _purge()
+
+
+async def test_dev_personal_environment_is_auto_archived() -> None:
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    project_id = current_project_id()
+    assert project_id is not None
+    async with open_bypass_session() as db:
+        stage = await db.scalar(select(Project.stage).where(Project.id == int(project_id)))
+    if stage != "DEV":
+        pytest.skip("默认项目不是 DEV，跳过开发环境归档用例")
+
+    env_id: int | None = None
+    async with SessionLocal() as db:
+        env = Environment(
+            code=f"{PREFIX}ENV-{uuid.uuid4().hex[:8]}",
+            name="pytest personal env",
+            base_url="http://127.0.0.1:9",
+            visibility="PERSONAL",
+            last_used_at=now() - timedelta(days=30),
+            is_archived=False,
+            is_active=True,
+        )
+        db.add(env)
+        await db.commit()
+        env_id = int(env.id)
+    assert env_id is not None
+    try:
+        result = await CleanupService(BASE_POLICY).run(
+            dry_run=False, categories=[CATEGORY_ENV_ARCHIVE], operator=OPERATOR
+        )
+        assert result.stats[CATEGORY_ENV_ARCHIVE] >= 1
+        async with SessionLocal() as db:
+            refreshed = await db.get(Environment, env_id)
+            assert refreshed is not None
+            assert refreshed.is_archived is True
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(Environment).where(Environment.id == env_id))
+            await db.commit()
         await _purge()

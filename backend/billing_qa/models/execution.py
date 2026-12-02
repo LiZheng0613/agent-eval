@@ -47,7 +47,11 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         ForeignKey("test_case.id", ondelete="CASCADE"), nullable=False
     )
     case_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="执行时的用例版本")
-    case_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, comment="执行时用例全量快照")
+    case_snapshot: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="执行时用例全量快照（新数据落 .json.zst，PG 保留 NULL 供版本表回查）",
+    )
     environment_id: Mapped[int | None] = mapped_column(
         ForeignKey("environment.id", ondelete="SET NULL"), nullable=True
     )
@@ -99,6 +103,9 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
     manual_note: Mapped[str | None] = mapped_column(Text, comment="人工标记说明")
     marked_by: Mapped[str | None] = mapped_column(String(64), comment="最近标记人")
     marked_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近标记时间")
+    trace_blob_ref: Mapped[str | None] = mapped_column(
+        String(512), comment="执行轨迹 .json.zst 相对路径（冷数据）"
+    )
 
     turns: Mapped[list[TurnTrace]] = relationship(
         back_populates="execution",
@@ -159,6 +166,13 @@ class TurnTrace(Base, StrictProjectScopedMixin):
     rule_check: Mapped[dict | None] = mapped_column(JSON, comment="单轮规则校验结果")
     simulator_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     simulator_completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    # ---- 冷热剥离（Phase 2）：重型字段落 .json.zst，PG 仅保留轻量检索列 ----
+    trace_blob_ref: Mapped[str | None] = mapped_column(
+        String(512), comment="轮次重型字段所在执行轨迹相对路径"
+    )
+    payload_size_bytes: Mapped[int | None] = mapped_column(
+        Integer, comment="执行轨迹压缩文件字节数"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
 
     execution: Mapped[ExecutionRecord] = relationship(back_populates="turns")

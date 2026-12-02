@@ -28,6 +28,9 @@ x-backend-env: &backend-env
   ENFORCE_RLS_RUNTIME_CHECK: ${ENFORCE_RLS_RUNTIME_CHECK:-true}
   POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-20}
   POSTGRES_POOL_RECYCLE: ${POSTGRES_POOL_RECYCLE:-1800}
+  TRACE_STORAGE_DIR: ${TRACE_STORAGE_DIR:-/data/traces}
+  TRACE_ZSTD_LEVEL: ${TRACE_ZSTD_LEVEL:-3}
+  TRACE_INLINE_FALLBACK: ${TRACE_INLINE_FALLBACK:-true}
   DATABASE_URL: ${DATABASE_URL:-}
   REDIS_URL: "redis://:${REDIS_PASSWORD:-}@redis:6379/1"
   REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-batchtest:}
@@ -149,6 +152,8 @@ services:
         condition: service_healthy
       db-init:
         condition: service_completed_successfully
+    volumes:
+      - trace_data:/data/traces
     healthcheck:
       test:
         - CMD
@@ -192,6 +197,7 @@ services:
 
 volumes:
   pg_data:
+  trace_data:
 
 networks:
   internal:

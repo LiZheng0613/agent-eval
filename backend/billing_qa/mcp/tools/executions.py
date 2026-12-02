@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Literal
+from urllib.parse import urlencode
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -236,18 +237,16 @@ def _export_path(target: str, target_id: int) -> str:
     raise ValueError(f"未知 target: {target}")
 
 
-async def export_results(
-    client: InternalBackendClient,
-    *,
+def _export_params(
     target: str,
-    target_id: int,
-    format: str = "jsonl",
-    latest_per_case: bool = True,
-    include_raw: bool = False,
-    max_bytes: int = 16384,
-) -> McpToolResult:
-    path = _export_path(target, target_id)
-    require(target_id, "target_id 不能为空")
+    *,
+    format: str,
+    latest_per_case: bool,
+    include_raw: bool,
+    compress: str,
+    verdict: str | None,
+    include: str | None,
+) -> dict[str, Any]:
     params: dict[str, Any] = {}
     if target == "task_results":
         params.update(
@@ -257,10 +256,151 @@ async def export_results(
                 "include_raw": include_raw,
             }
         )
+        if verdict:
+            params["verdict"] = verdict
+        if format == "jsonl":
+            params.update({"compress": compress})
+            if include:
+                params["include"] = include
     elif target == "task_rounds":
         params.update({"format": format, "include_raw": include_raw})
     else:
         params.update({"format": format, "include_sandbox": False})
+    return params
+
+
+async def task_failure_summary(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    latest_per_case: bool = True,
+) -> McpToolResult:
+    """轻量批次失败聚合：只查 PG 计数，不加载 Trace 原始报文。"""
+    require(task_id, "task_id 不能为空")
+    data = await client.request_json(
+        "GET",
+        f"/tasks/{task_id}/failure-summary",
+        params={"latest_per_case": latest_per_case},
+    )
+    if not isinstance(data, dict):
+        raise BackendError(500, "INVALID_RESPONSE", "失败聚合摘要响应格式异常")
+    top = data.get("top_failed_cases") or []
+    return McpToolResult(
+        summary=(
+            f"任务 {task_id} 共 {data.get('total', 0)} 次执行，"
+            f"失败 {data.get('failed', 0)} 次，通过率 {data.get('pass_rate')}"
+        ),
+        data=data,
+        web_url=web_url(f"/tasks/{task_id}"),
+        hints=[
+            "先看 status_counts / error_kind_counts 定位失败类型",
+            "需要逐条明细时用 get_task_export_info 获取裁剪后的 .jsonl.gz 下载信息",
+        ],
+        resource_links=(
+            [
+                resource_ref(
+                    f"billing-qa://tasks/{task_id}/failure-summary",
+                    f"任务 {task_id} 失败聚合",
+                )
+            ]
+            if top
+            else []
+        ),
+    )
+
+
+async def task_export_info(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    format: Literal["jsonl", "xlsx"] = "jsonl",
+    compress: Literal["none", "gzip"] = "gzip",
+    verdict: str | None = None,
+    include: str | None = None,
+    latest_per_case: bool = True,
+) -> McpToolResult:
+    """返回带裁剪参数的导出下载信息（不拉取正文，适合先看 URL 再按需下载）。"""
+    require(task_id, "task_id 不能为空")
+    if compress == "gzip" and format != "jsonl":
+        raise BackendError(422, "VALIDATION_ERROR", "仅 JSONL 支持 gzip 压缩")
+    params = _export_params(
+        "task_results",
+        format=format,
+        latest_per_case=latest_per_case,
+        include_raw=False,
+        compress=compress,
+        verdict=verdict,
+        include=include,
+    )
+    base = (settings.mcp_download_base_url or settings.report_base_url or "").strip().rstrip("/")
+    if not base:
+        raise BackendError(
+            500,
+            "REPORT_BASE_URL_MISSING",
+            "未配置 REPORT_BASE_URL / MCP_DOWNLOAD_BASE_URL，无法生成下载链接",
+            hint="请在 backend/.env 中配置 MCP_DOWNLOAD_BASE_URL 为后端可达地址",
+        )
+    ticket_payload = await client.download_ticket()
+    ticket = str(ticket_payload.get("ticket") or "")
+    query = urlencode(
+        {**{key: str(value).lower() for key, value in params.items()}, "ticket": ticket}
+    )
+    url = f"{base}{settings.api_prefix}/tasks/{task_id}/export?{query}"
+    suffix = (
+        ".xlsx"
+        if format == "xlsx"
+        else (".jsonl.gz" if compress == "gzip" else ".jsonl")
+    )
+    return McpToolResult(
+        summary=f"任务 {task_id} 导出信息已生成（{format}{suffix}，60 秒内有效）",
+        data={
+            "format": format,
+            "compress": compress,
+            "verdict": verdict,
+            "include": include,
+            "expires_in": ticket_payload.get("expires_in"),
+        },
+        web_url=url,
+        hints=["链接含 60 秒短时凭证；下载后可流式解析 JSONL", "先查失败聚合摘要再决定 verdict 过滤"],
+    )
+
+
+async def export_results(
+    client: InternalBackendClient,
+    *,
+    target: str,
+    target_id: int,
+    format: str = "jsonl",
+    latest_per_case: bool = True,
+    include_raw: bool = False,
+    compress: str = "none",
+    verdict: str | None = None,
+    include: str | None = None,
+    max_bytes: int = 16384,
+) -> McpToolResult:
+    path = _export_path(target, target_id)
+    require(target_id, "target_id 不能为空")
+    params = _export_params(
+        target,
+        format=format,
+        latest_per_case=latest_per_case,
+        include_raw=include_raw,
+        compress=compress,
+        verdict=verdict,
+        include=include,
+    )
+
+    if target == "task_results" and format == "jsonl" and compress == "gzip":
+        # 压缩流不适合直接转文本返回，改为返回带裁剪参数的下载链接。
+        return await task_export_info(
+            client,
+            task_id=target_id,
+            format="jsonl",
+            compress="gzip",
+            verdict=verdict,
+            include=include,
+            latest_per_case=latest_per_case,
+        )
 
     if format == "xlsx":
         base = (
@@ -418,6 +558,9 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         format: Literal["jsonl", "xlsx"] = "jsonl",
         latest_per_case: bool = True,
         include_raw: bool = False,
+        compress: Literal["none", "gzip"] = "none",
+        verdict: str | None = None,
+        include: str | None = None,
         max_bytes: int = 16384,
     ) -> McpToolResult:
         """jsonl 直接返回截断内容；xlsx 返回 60 秒可直点下载链接。"""
@@ -429,7 +572,56 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                 format=format,
                 latest_per_case=latest_per_case,
                 include_raw=include_raw,
+                compress=compress,
+                verdict=verdict,
+                include=include,
                 max_bytes=max_bytes,
             ),
             summary="导出报表",
+        )
+
+    @mcp.tool(
+        name="get_task_failure_summary",
+        title="批次失败聚合摘要",
+        annotations=_READ,
+    )
+    async def get_task_failure_summary_tool(
+        task_id: int,
+        latest_per_case: bool = True,
+    ) -> McpToolResult:
+        """只返回状态/根因计数与 Top 失败用例，不加载 Trace 原文。"""
+        return await guarded(
+            lambda: task_failure_summary(
+                client,
+                task_id=task_id,
+                latest_per_case=latest_per_case,
+            ),
+            summary="获取批次失败聚合",
+        )
+
+    @mcp.tool(
+        name="get_task_export_info",
+        title="获取批次导出下载信息",
+        annotations=_EXPORT,
+    )
+    async def get_task_export_info_tool(
+        task_id: int,
+        format: Literal["jsonl", "xlsx"] = "jsonl",
+        compress: Literal["none", "gzip"] = "gzip",
+        verdict: str | None = None,
+        include: str | None = None,
+        latest_per_case: bool = True,
+    ) -> McpToolResult:
+        """返回带 verdict/include/compress 的 60 秒下载链接，不拉取正文。"""
+        return await guarded(
+            lambda: task_export_info(
+                client,
+                task_id=task_id,
+                format=format,
+                compress=compress,
+                verdict=verdict,
+                include=include,
+                latest_per_case=latest_per_case,
+            ),
+            summary="获取导出下载信息",
         )

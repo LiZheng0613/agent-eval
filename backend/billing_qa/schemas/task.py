@@ -444,7 +444,7 @@ class ExecutionDetail(ExecutionListItem):
     rule_result: dict | None
     judge_result: dict | None
     error_message: str | None
-    case_snapshot: dict
+    case_snapshot: dict | None = None
     trace_uid: str
     turns: list[TurnTraceOut]
     judges: list[JudgeResultOut]

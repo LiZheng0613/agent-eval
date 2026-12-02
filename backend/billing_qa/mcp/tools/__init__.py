@@ -49,7 +49,7 @@ def page_params(
 
 
 def register_all_tools(mcp: Any, client: InternalBackendClient) -> None:
-    """注册全部 33 个工具（7 个业务域）。"""
+    """注册全部 35 个工具（7 个业务域）。"""
     from billing_qa.mcp.tools import (
         admin,
         cases,

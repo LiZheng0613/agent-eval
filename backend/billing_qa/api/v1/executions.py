@@ -47,6 +47,7 @@ from billing_qa.schemas.task import (
     ExecutionListItem,
     ExecutionPassRate,
 )
+from billing_qa.services.storage.hydrate import hydrate_execution_detail
 
 router = APIRouter(
     prefix="/executions",
@@ -902,10 +903,11 @@ async def get_execution_raw(
     ).scalar_one_or_none()
     if record is None:
         raise NotFoundError("执行记录不存在")
+    await hydrate_execution_detail(db, record, record.turns)
     return {
         "execution_id": record.id,
         "trace_uid": record.trace_uid,
-        "case_snapshot": record.case_snapshot,
+        "case_snapshot": record.case_snapshot or {},
         "turns": [
             {
                 "turn": turn.turn_index,

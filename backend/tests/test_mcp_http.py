@@ -55,6 +55,8 @@ EXPECTED_TOOLS = {
     "get_execution_raw_excerpt",
     "annotate_execution",
     "export_results",
+    "get_task_failure_summary",
+    "get_task_export_info",
     "manage_environment",
     "manage_environment_variables_and_debug",
     "manage_model",
@@ -188,7 +190,7 @@ async def test_tools_list_contract(mcp_client: httpx.AsyncClient) -> None:
     tools = response.json()["result"]["tools"]
     names = {tool["name"] for tool in tools}
     assert names == EXPECTED_TOOLS
-    assert len(tools) == 33
+    assert len(tools) == 35
     for tool in tools:
         assert tool.get("title"), f"{tool['name']} 缺少中文 title"
         assert tool.get("inputSchema", {}).get("type") == "object"

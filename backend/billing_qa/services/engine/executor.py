@@ -19,7 +19,7 @@ from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal
+from billing_qa.db.session import SessionLocal, current_project_id
 from billing_qa.models.enums import ExecutionSource, ExecutionStatus, TerminationStatus
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult
@@ -50,6 +50,11 @@ from billing_qa.services.engine.self_check import (
 )
 from billing_qa.services.llm.client import LLMClient
 from billing_qa.services.llm.retry import chat_json
+from billing_qa.services.storage.trace_store import (
+    HEAVY_TRACE_FIELDS,
+    TraceStorageError,
+    trace_store,
+)
 
 logger = get_logger(__name__)
 
@@ -73,6 +78,8 @@ class _RunProgress:
     turns_used: int = 0
     simulator_tokens: int = 0
     judge_tokens: int = 0
+    task_id: int | None = None
+    trace_ref: str | None = None
 
 
 def _json_value(value: Any) -> Any:
@@ -186,7 +193,7 @@ class CaseExecutor:
                     snapshot.get("request_variables")
                 ),
             }
-        execution_id = await self._create_execution(
+        execution_id, trace_ref = await self._create_execution(
             case_id=case_id,
             case_version=case_version,
             snapshot=snapshot,
@@ -197,7 +204,7 @@ class CaseExecutor:
         )
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
-        progress = _RunProgress()
+        progress = _RunProgress(task_id=task_id, trace_ref=trace_ref)
         try:
             async with SessionLocal() as db:
                 ctx = await load_execution_context(
@@ -279,7 +286,7 @@ class CaseExecutor:
                         template_name=ctx.self_check_template_name,
                         template_version=ctx.self_check_prompt_version,
                     )
-            await self._finalize(execution_id, outcome, ctx)
+            await self._finalize(execution_id, outcome, ctx, progress=progress)
         except asyncio.CancelledError:
             logger.warning("执行被取消 execution=%s", execution_id)
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
@@ -354,7 +361,7 @@ class CaseExecutor:
         record = self._build_record(
             1, query, "STATIC", response, rule, session_id=effective_session
         )
-        await self._save_turn(execution_id, record)
+        await self._save_turn(execution_id, record, progress=progress)
         if progress is not None:
             progress.turns_used = 1
         return ConversationResult(
@@ -411,7 +418,7 @@ class CaseExecutor:
             record = self._build_record(
                 index, query, "STATIC", response, rule, session_id=session_id
             )
-            await self._save_turn(execution_id, record)
+            await self._save_turn(execution_id, record, progress=progress)
             records.append(record)
             if progress is not None:
                 progress.turns_used = len(records)
@@ -581,7 +588,7 @@ class CaseExecutor:
                         "simulator_completion_tokens": sim_completion_tokens,
                     }
                 )
-                await self._save_turn(execution_id, record)
+                await self._save_turn(execution_id, record, progress=progress)
                 records.append(record)
                 if progress is not None:
                     progress.turns_used = len(records)
@@ -837,14 +844,16 @@ class CaseExecutor:
         source: str,
         environment_id: int | None,
         attempt_no: int,
-    ) -> int:
+    ) -> tuple[int, str | None]:
+        trace_ref: str | None = None
         async with SessionLocal() as db:
             record = ExecutionRecord(
                 trace_uid=str(uuid.uuid4()),
                 task_id=task_id,
                 case_id=case_id,
                 case_version=case_version,
-                case_snapshot=snapshot,
+                # 新执行默认不再把整份快照写进 PG；落盘失败时回退内联。
+                case_snapshot=None,
                 environment_id=environment_id or snapshot.get("environment_id"),
                 source=source,
                 status="RUNNING",
@@ -862,10 +871,41 @@ class CaseExecutor:
                 except (TypeError, ValueError):
                     record.max_turns = None
             db.add(record)
+            # 先 flush 拿到主键，再按执行号写轨迹文件。
+            await db.flush()
+            project_id = current_project_id()
+            if project_id is None:
+                if not settings.trace_inline_fallback:
+                    raise TraceStorageError("缺少项目上下文，无法写入 Trace 冷数据")
+                record.case_snapshot = snapshot
+            else:
+                try:
+                    ref = await trace_store.save_execution_trace(
+                        project_id=int(project_id),
+                        execution_id=int(record.id),
+                        task_id=task_id,
+                        payload={
+                            "case_snapshot": snapshot,
+                            "case_version": int(case_version),
+                            "source": str(source),
+                            "created_at": now().isoformat(timespec="seconds"),
+                        },
+                        merge=False,
+                    )
+                    trace_ref = ref.ref
+                    record.trace_blob_ref = ref.ref
+                    record.case_snapshot = None
+                except TraceStorageError:
+                    if not settings.trace_inline_fallback:
+                        raise
+                    logger.warning(
+                        "Trace 落盘不可用，回退 PG 内联 execution=%s", record.id
+                    )
+                    record.case_snapshot = snapshot
             await db.commit()
             # 主键在 INSERT 时已回填，无需 refresh——那会额外触发一次整行
             # SELECT 外加 turns/judges 的 selectin 空查询往返。
-            return int(record.id)
+            return int(record.id), trace_ref
 
     async def _bind_environment(self, execution_id: int, environment_id: int | None) -> None:
         if environment_id is None:
@@ -878,16 +918,76 @@ class CaseExecutor:
                 record.environment_id = environment_id
                 await db.commit()
 
-    async def _save_turn(self, execution_id: int, data: dict[str, Any]) -> None:
+    async def _save_turn(
+        self,
+        execution_id: int,
+        data: dict[str, Any],
+        *,
+        progress: _RunProgress | None = None,
+    ) -> None:
+        heavy_payload = {field: data.get(field) for field in HEAVY_TRACE_FIELDS}
+        # final_answer 在 PG 只保留前 1000 字检索摘要，完整文本随 .json.zst 落盘。
+        full_final_answer = data.get("final_answer")
+        heavy_payload["final_answer"] = full_final_answer
+        light_data = {
+            key: value for key, value in data.items() if key not in HEAVY_TRACE_FIELDS
+        }
+        if isinstance(light_data.get("final_answer"), str):
+            light_data["final_answer"] = light_data["final_answer"][:1000]
+        trace_ref = progress.trace_ref if progress is not None else None
+        task_id = progress.task_id if progress is not None else None
+        project_id = current_project_id()
+        stored = False
+        payload_size: int | None = None
+        if project_id is not None:
+            try:
+                ref = await trace_store.write_turn_payload(
+                    project_id=int(project_id),
+                    execution_id=int(execution_id),
+                    task_id=task_id,
+                    turn_index=int(data.get("turn_index") or 0),
+                    payload=heavy_payload,
+                    trace_ref=trace_ref,
+                )
+                trace_ref = ref.ref
+                payload_size = ref.size_bytes
+                stored = True
+                if progress is not None:
+                    progress.trace_ref = ref.ref
+            except TraceStorageError:
+                if not settings.trace_inline_fallback:
+                    raise
+                logger.warning(
+                    "Trace 轮次落盘不可用，回退 PG 内联 execution=%s turn=%s",
+                    execution_id,
+                    data.get("turn_index"),
+                )
+        elif not settings.trace_inline_fallback:
+            raise TraceStorageError("缺少项目上下文，无法写入 Trace 轮次")
+
+        if not stored:
+            # 回退：重型字段仍写 PG，保持旧读路径可用。
+            light_data.update(heavy_payload)
         async with SessionLocal() as db:
-            row = TurnTrace(execution_id=execution_id, **data)
+            row = TurnTrace(execution_id=execution_id, **light_data)
+            if stored and trace_ref:
+                row.trace_blob_ref = trace_ref
+                row.payload_size_bytes = payload_size
             db.add(row)
             # 先 flush 拿到主键与 created_at，再在 commit 前序列化：
             # commit 默认会过期对象，之后再读属性会触发异步懒加载。
             await db.flush()
             turn_index = int(row.turn_index)
             try:
-                turn_payload: TurnTraceOut | None = TurnTraceOut.model_validate(row)
+                event_data = {
+                    field: getattr(row, field)
+                    for field in TurnTraceOut.model_fields
+                    if hasattr(row, field)
+                }
+                event_data.update(heavy_payload)
+                turn_payload: TurnTraceOut | None = TurnTraceOut.model_validate(
+                    event_data
+                )
             except Exception:
                 # 事件序列化失败不能影响用例落库；前端收到无载荷的 turn
                 # 事件时会自动回退到一次详情对账。
@@ -904,8 +1004,15 @@ class CaseExecutor:
         )
 
     async def _finalize(
-        self, execution_id: int, outcome: RunOutcome, ctx: ExecutionContext
+        self,
+        execution_id: int,
+        outcome: RunOutcome,
+        ctx: ExecutionContext,
+        *,
+        progress: _RunProgress | None = None,
     ) -> None:
+        trace_ref = progress.trace_ref if progress is not None else None
+        task_id = progress.task_id if progress is not None else None
         async with SessionLocal() as db:
             # 写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
             # selectin 把已写完的大 JSON 报文再拉一遍。
@@ -938,6 +1045,36 @@ class CaseExecutor:
                 outcome.self_check.to_dict() if outcome.self_check is not None else None
             )
             record.finished_at = now()
+            if trace_ref:
+                project_id = current_project_id() or getattr(record, "project_id", None)
+                if project_id is not None:
+                    try:
+                        ref = await trace_store.append_or_save_execution_trace(
+                            project_id=int(project_id),
+                            execution_id=int(execution_id),
+                            task_id=task_id if task_id is not None else record.task_id,
+                            trace_ref=trace_ref,
+                            payload={
+                                "status": outcome.status,
+                                "pass_flag": outcome.pass_flag,
+                                "total_score": outcome.total_score,
+                                "finished_at": now().isoformat(timespec="seconds"),
+                                "meta": {
+                                    "status": outcome.status,
+                                    "turns_used": outcome.turns_used,
+                                    "latency_ms": outcome.latency_ms,
+                                    "error_message": outcome.error_message,
+                                },
+                            },
+                        )
+                        record.trace_blob_ref = ref.ref
+                        trace_ref = ref.ref
+                    except TraceStorageError:
+                        if not settings.trace_inline_fallback:
+                            raise
+                        logger.warning(
+                            "执行轨迹收口写盘失败 execution=%s", execution_id
+                        )
             for item in outcome.fact_results or []:
                 db.add(
                     FactResult(

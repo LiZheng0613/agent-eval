@@ -17,10 +17,10 @@ import asyncio
 import contextlib
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import bindparam, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
@@ -28,22 +28,34 @@ from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import ConflictError, ValidationError
 from billing_qa.core.logging import get_logger
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal
+from billing_qa.db.session import open_bypass_session, open_scoped_session
+from billing_qa.models.environment import Environment
 from billing_qa.models.maintenance import MaintenanceRun
+from billing_qa.models.workspace import Project, ProjectStage
 from billing_qa.services.maintenance.retention import RetentionPolicy
+from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
 logger = get_logger(__name__)
 
 CATEGORY_TRACE = "trace_compaction"
 CATEGORY_EXECUTION = "execution_delete"
 CATEGORY_TASK = "task_delete"
-ALL_CATEGORIES = (CATEGORY_TRACE, CATEGORY_EXECUTION, CATEGORY_TASK)
+CATEGORY_ENV_ARCHIVE = "env_archive"
+ALL_CATEGORIES = (
+    CATEGORY_TRACE,
+    CATEGORY_EXECUTION,
+    CATEGORY_TASK,
+    CATEGORY_ENV_ARCHIVE,
+)
 _CATEGORY_ALIASES = {
     "trace": CATEGORY_TRACE,
     "turn": CATEGORY_TRACE,
     "execution": CATEGORY_EXECUTION,
     "task": CATEGORY_TASK,
     "batch_task": CATEGORY_TASK,
+    "env": CATEGORY_ENV_ARCHIVE,
+    "environment": CATEGORY_ENV_ARCHIVE,
+    "archive": CATEGORY_ENV_ARCHIVE,
 }
 CLEANUP_LOCK_NAME = f"{settings.redis_key_prefix}lock:maintenance:cleanup"
 
@@ -277,6 +289,8 @@ class CleanupResult:
     started_at: datetime
     finished_at: datetime
     error_message: str | None = None
+    run_ids: list[int] = field(default_factory=list)
+    projects: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -292,26 +306,46 @@ class CleanupService:
     # ------------------------------------------------------------------ #
     # 预览
     # ------------------------------------------------------------------ #
-    async def preview(
-        self, categories: list[str] | set[str] | tuple[str, ...] | None = None
-    ) -> CleanupPreview:
-        selected = normalize_categories(categories)
-        trace_cutoff = self.policy.cutoff(self.policy.trace_retention_days)
-        execution_cutoff = self.policy.cutoff(self.policy.execution_retention_days)
-        task_cutoff = self.policy.cutoff(self.policy.task_retention_days)
+    async def _active_projects(self) -> list[Project]:
+        async with open_bypass_session() as db:
+            rows = (
+                await db.execute(
+                    select(Project)
+                    .where(Project.is_active.is_(True))
+                    .order_by(Project.id.asc())
+                )
+            ).scalars().all()
+            return list(rows)
+
+    async def _preview_project(
+        self,
+        project: Project,
+        selected: set[str],
+        policy: RetentionPolicy,
+    ) -> dict[str, int]:
+        trace_cutoff = policy.cutoff(policy.trace_retention_days)
+        execution_cutoff = policy.cutoff(policy.execution_retention_days)
+        task_cutoff = policy.cutoff(policy.task_retention_days)
         reference = now()
-        trace_rows = execution_rows = task_rows = 0
-        async with SessionLocal() as db:
+        stats = {category: 0 for category in selected}
+        async with open_scoped_session(project.id) as db:
             if CATEGORY_TRACE in selected:
-                trace_rows = int(
+                db_rows = int(
                     (
                         await db.execute(
                             _TRACE_COUNT_SQL, {"trace_cutoff": trace_cutoff}
                         )
                     ).scalar_one()
                 )
+                try:
+                    file_rows = await trace_store.count_expired(
+                        project_id=project.id, cutoff=trace_cutoff
+                    )
+                except TraceStorageError:
+                    file_rows = 0
+                stats[CATEGORY_TRACE] = db_rows + file_rows
             if CATEGORY_EXECUTION in selected:
-                execution_rows = int(
+                stats[CATEGORY_EXECUTION] = int(
                     (
                         await db.execute(
                             _EXECUTION_COUNT_SQL,
@@ -320,7 +354,7 @@ class CleanupService:
                     ).scalar_one()
                 )
             if CATEGORY_TASK in selected:
-                task_rows = int(
+                stats[CATEGORY_TASK] = int(
                     (
                         await db.execute(
                             _TASK_COUNT_SQL,
@@ -332,6 +366,24 @@ class CleanupService:
                         )
                     ).scalar_one()
                 )
+            if CATEGORY_ENV_ARCHIVE in selected:
+                stats[CATEGORY_ENV_ARCHIVE] = await self._count_env_archive(
+                    db, project
+                )
+        return stats
+
+    async def preview(
+        self, categories: list[str] | set[str] | tuple[str, ...] | None = None
+    ) -> CleanupPreview:
+        selected = normalize_categories(categories)
+        projects = await self._active_projects()
+        trace_rows = execution_rows = task_rows = 0
+        for project in projects:
+            policy = self.policy.for_project(project)
+            stats = await self._preview_project(project, selected, policy)
+            trace_rows += stats.get(CATEGORY_TRACE, 0)
+            execution_rows += stats.get(CATEGORY_EXECUTION, 0)
+            task_rows += stats.get(CATEGORY_TASK, 0)
         return CleanupPreview(
             trace_retention_days=self.policy.trace_retention_days,
             execution_retention_days=self.policy.execution_retention_days,
@@ -361,91 +413,125 @@ class CleanupService:
             raise ConflictError("数据清理任务正在执行，请稍后再试")
 
         started_at = now()
-        run_id: int | None = None
-        stats: dict[str, int] = {}
-        error_message: str | None = None
-        status = "SUCCESS"
+        stats: dict[str, int] = {category: 0 for category in selected}
+        run_ids: list[int] = []
+        first_error: Exception | None = None
+        projects: list[Project] = []
         try:
-            run_id = await self._start_run(
-                dry_run=effective_dry_run,
-                categories=selected,
-                operator=operator,
-                trigger=trigger,
-                started_at=started_at,
-            )
-            if effective_dry_run:
-                preview = await self.preview(selected)
-                if CATEGORY_TRACE in selected:
-                    stats[CATEGORY_TRACE] = preview.trace_rows
-                if CATEGORY_EXECUTION in selected:
-                    stats[CATEGORY_EXECUTION] = preview.execution_rows
-                if CATEGORY_TASK in selected:
-                    stats[CATEGORY_TASK] = preview.task_rows
-            else:
-                if CATEGORY_TRACE in selected:
-                    stats[CATEGORY_TRACE] = await self._run_trace(token)
-                if CATEGORY_EXECUTION in selected:
-                    stats[CATEGORY_EXECUTION] = await self._run_execution(token)
-                if CATEGORY_TASK in selected:
-                    stats[CATEGORY_TASK] = await self._run_task(token)
-        except asyncio.CancelledError:
-            status = "FAILED"
-            error_message = "数据清理任务被取消"
-            logger.warning("数据清理任务被取消 run=%s", run_id)
-            raise
-        except Exception as exc:
-            status = "FAILED"
-            error_message = f"{type(exc).__name__}: {exc}"
-            logger.exception("数据清理失败 run=%s", run_id)
-            raise
+            projects = await self._active_projects()
+            for project in projects:
+                policy = self.policy.for_project(project)
+                run_id: int | None = None
+                project_started = now()
+                project_status = "SUCCESS"
+                project_error: str | None = None
+                project_stats: dict[str, int] = {}
+                try:
+                    run_id = await self._start_run(
+                        project_id=project.id,
+                        dry_run=effective_dry_run,
+                        categories=selected,
+                        operator=operator,
+                        trigger=trigger,
+                        started_at=project_started,
+                    )
+                    run_ids.append(run_id)
+                    if effective_dry_run:
+                        project_stats = await self._preview_project(
+                            project, selected, policy
+                        )
+                    else:
+                        if CATEGORY_TRACE in selected:
+                            project_stats[CATEGORY_TRACE] = await self._run_trace(
+                                project, policy, token
+                            )
+                        if CATEGORY_EXECUTION in selected:
+                            project_stats[CATEGORY_EXECUTION] = await self._run_execution(
+                                project, policy, token
+                            )
+                        if CATEGORY_TASK in selected:
+                            project_stats[CATEGORY_TASK] = await self._run_task(
+                                project, policy, token
+                            )
+                        if CATEGORY_ENV_ARCHIVE in selected:
+                            project_stats[CATEGORY_ENV_ARCHIVE] = (
+                                await self._run_env_archive(project)
+                            )
+                except asyncio.CancelledError:
+                    project_status = "FAILED"
+                    project_error = "数据清理任务被取消"
+                    logger.warning("数据清理任务被取消 project=%s", project.id)
+                    raise
+                except Exception as exc:
+                    project_status = "FAILED"
+                    project_error = f"{type(exc).__name__}: {exc}"
+                    if first_error is None:
+                        first_error = exc
+                    logger.exception(
+                        "数据清理失败 project=%s run=%s", project.id, run_id
+                    )
+                finally:
+                    for category, value in project_stats.items():
+                        stats[category] = stats.get(category, 0) + int(value)
+                    if run_id is not None:
+                        with contextlib.suppress(BaseException):
+                            await asyncio.wait_for(
+                                asyncio.shield(
+                                    self._finish_run(
+                                        project.id,
+                                        run_id,
+                                        status=project_status,
+                                        stats=project_stats,
+                                        error_message=project_error,
+                                        finished_at=now(),
+                                    )
+                                ),
+                                timeout=5.0,
+                            )
+            if first_error is not None:
+                raise first_error
         finally:
             finished_at = now()
-            if run_id is not None:
-                with contextlib.suppress(BaseException):
-                    await asyncio.wait_for(
-                        asyncio.shield(
-                            self._finish_run(
-                                run_id,
-                                status=status,
-                                stats=stats,
-                                error_message=error_message,
-                                finished_at=finished_at,
-                            )
-                        ),
-                        timeout=5.0,
-                    )
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(
                     asyncio.shield(control_store.release_lock(CLEANUP_LOCK_NAME, token)),
                     timeout=5.0,
                 )
         return CleanupResult(
-            run_id=run_id,
+            run_id=run_ids[-1] if run_ids else None,
             dry_run=effective_dry_run,
             categories=sorted(selected),
             stats=stats,
-            status=status,
+            status="SUCCESS",
             started_at=started_at,
             finished_at=finished_at,
-            error_message=error_message,
+            run_ids=run_ids,
+            projects=len(projects),
         )
 
     # ------------------------------------------------------------------ #
     # 批次
     # ------------------------------------------------------------------ #
-    async def _run_trace(self, lock_token: str) -> int:
+    async def _run_trace(
+        self, project: Project, policy: RetentionPolicy, lock_token: str
+    ) -> int:
+        trace_cutoff = policy.cutoff(policy.trace_retention_days)
         total = 0
-        for _ in range(self.policy.max_batches_per_cycle):
+        try:
+            total += await trace_store.delete_expired(
+                project_id=project.id, cutoff=trace_cutoff
+            )
+        except TraceStorageError:
+            logger.warning("Trace 文件清理失败 project=%s", project.id, exc_info=True)
+        for _ in range(policy.max_batches_per_cycle):
             await self._renew_lock(lock_token)
-            async with SessionLocal() as db:
+            async with open_scoped_session(project.id) as db:
                 rows = (
                     await db.execute(
                         _TRACE_COMPACT_SQL,
                         {
-                            "trace_cutoff": self.policy.cutoff(
-                                self.policy.trace_retention_days
-                            ),
-                            "batch_size": self.policy.batch_size,
+                            "trace_cutoff": trace_cutoff,
+                            "batch_size": policy.batch_size,
                         },
                     )
                 ).fetchall()
@@ -453,30 +539,36 @@ class CleanupService:
             if not rows:
                 break
             total += len(rows)
-            await self._pause()
+            await self._pause(policy)
         return total
 
-    async def _run_execution(self, lock_token: str) -> int:
+    async def _run_execution(
+        self, project: Project, policy: RetentionPolicy, lock_token: str
+    ) -> int:
         total = 0
-        execution_cutoff = self.policy.cutoff(self.policy.execution_retention_days)
-        for _ in range(self.policy.max_batches_per_cycle):
+        execution_cutoff = policy.cutoff(policy.execution_retention_days)
+        for _ in range(policy.max_batches_per_cycle):
             await self._renew_lock(lock_token)
-            async with SessionLocal() as db:
-                deleted = await self._delete_execution_batch(db, execution_cutoff)
+            async with open_scoped_session(project.id) as db:
+                deleted = await self._delete_execution_batch(
+                    db, execution_cutoff, policy.batch_size
+                )
             if deleted == 0:
                 break
             total += deleted
-            await self._pause()
+            await self._pause(policy)
         return total
 
-    async def _run_task(self, lock_token: str) -> int:
+    async def _run_task(
+        self, project: Project, policy: RetentionPolicy, lock_token: str
+    ) -> int:
         total = 0
-        execution_cutoff = self.policy.cutoff(self.policy.execution_retention_days)
-        task_cutoff = self.policy.cutoff(self.policy.task_retention_days)
+        execution_cutoff = policy.cutoff(policy.execution_retention_days)
+        task_cutoff = policy.cutoff(policy.task_retention_days)
         reference = now()
-        for _ in range(self.policy.max_batches_per_cycle):
+        for _ in range(policy.max_batches_per_cycle):
             await self._renew_lock(lock_token)
-            async with SessionLocal() as db:
+            async with open_scoped_session(project.id) as db:
                 rows = (
                     await db.execute(
                         _TASK_VICTIM_SQL,
@@ -484,7 +576,7 @@ class CleanupService:
                             "task_cutoff": task_cutoff,
                             "execution_cutoff": execution_cutoff,
                             "reference": reference,
-                            "batch_size": self.policy.batch_size,
+                            "batch_size": policy.batch_size,
                         },
                     )
                 ).fetchall()
@@ -495,18 +587,21 @@ class CleanupService:
                 await db.execute(_DELETE_TASKS_SQL, {"ids": ids})
                 await db.commit()
             total += len(ids)
-            await self._pause()
+            await self._pause(policy)
         return total
 
     async def _delete_execution_batch(
-        self, db: AsyncSession, execution_cutoff: datetime
+        self,
+        db: AsyncSession,
+        execution_cutoff: datetime,
+        batch_size: int | None = None,
     ) -> int:
         rows = (
             await db.execute(
                 _EXECUTION_VICTIM_SQL,
                 {
                     "execution_cutoff": execution_cutoff,
-                    "batch_size": self.policy.batch_size,
+                    "batch_size": batch_size or self.policy.batch_size,
                 },
             )
         ).fetchall()
@@ -522,6 +617,48 @@ class CleanupService:
         await db.commit()
         return len(ids)
 
+    # ------------------------------------------------------------------ #
+    # 开发环境自动归档
+    # ------------------------------------------------------------------ #
+    def _env_archive_cutoff(self) -> datetime:
+        return now() - timedelta(days=max(1, int(settings.dev_env_archive_days)))
+
+    def _env_archive_condition(self) -> list[Any]:
+        cutoff = self._env_archive_cutoff()
+        return [
+            Environment.visibility == "PERSONAL",
+            Environment.is_archived.is_(False),
+            func.coalesce(
+                Environment.last_used_at, Environment.created_at
+            ) < cutoff,
+        ]
+
+    async def _count_env_archive(
+        self, db: AsyncSession, project: Project
+    ) -> int:
+        if project.stage != ProjectStage.DEV:
+            return 0
+        return int(
+            await db.scalar(
+                select(func.count())
+                .select_from(Environment)
+                .where(*self._env_archive_condition())
+            )
+            or 0
+        )
+
+    async def _run_env_archive(self, project: Project) -> int:
+        if project.stage != ProjectStage.DEV:
+            return 0
+        async with open_scoped_session(project.id) as db:
+            result = await db.execute(
+                update(Environment)
+                .where(*self._env_archive_condition())
+                .values(is_archived=True, updated_at=now())
+            )
+            await db.commit()
+            return int(result.rowcount or 0)
+
     async def _renew_lock(self, token: str) -> None:
         renewed = await control_store.renew_lock(
             CLEANUP_LOCK_NAME, token, settings.cleanup_lock_ttl_seconds
@@ -529,9 +666,10 @@ class CleanupService:
         if not renewed:
             raise ConflictError("数据清理运行锁已失效，已停止后续批次")
 
-    async def _pause(self) -> None:
-        if self.policy.sleep_ms > 0:
-            await asyncio.sleep(self.policy.sleep_ms / 1000)
+    async def _pause(self, policy: RetentionPolicy | None = None) -> None:
+        sleep_ms = (policy or self.policy).sleep_ms
+        if sleep_ms > 0:
+            await asyncio.sleep(sleep_ms / 1000)
 
     # ------------------------------------------------------------------ #
     # 审计
@@ -539,13 +677,14 @@ class CleanupService:
     async def _start_run(
         self,
         *,
+        project_id: int,
         dry_run: bool,
         categories: set[str],
         operator: str | None,
         trigger: str,
         started_at: datetime,
     ) -> int:
-        async with SessionLocal() as db:
+        async with open_scoped_session(project_id) as db:
             row = MaintenanceRun(
                 job_name="data_cleanup",
                 trigger_type=trigger,
@@ -562,6 +701,7 @@ class CleanupService:
 
     async def _finish_run(
         self,
+        project_id: int,
         run_id: int,
         *,
         status: str,
@@ -570,7 +710,7 @@ class CleanupService:
         finished_at: datetime,
     ) -> None:
         try:
-            async with SessionLocal() as db:
+            async with open_scoped_session(project_id) as db:
                 row = await db.get(MaintenanceRun, run_id)
                 if row is None:
                     return

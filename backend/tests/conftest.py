@@ -64,6 +64,16 @@ def _bind_tenant_context(request):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_trace_storage(tmp_path, monkeypatch):
+    """所有测试把 Trace 冷数据写到临时目录，避免触碰 /data/traces。"""
+    from billing_qa.core.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "trace_storage_dir", str(tmp_path / "traces"))
+    monkeypatch.setattr(app_settings, "trace_inline_fallback", True)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _fresh_model_cache():
     """每个测试前后清空模型注册的执行期快照缓存。
 
