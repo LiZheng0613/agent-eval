@@ -194,7 +194,13 @@ export interface TurnVM {
   expectedScope: 'turn' | 'session' | 'none'
   sql: string
   request: TurnRequestVM
+  /** 落库的完整请求报文（method / url / headers / body），用于复制原始报文 */
+  requestRaw: Record<string, unknown> | null
   responseBody: unknown
+  /** 落库的完整响应报文（status_code / headers / body / frames ...） */
+  responseRaw: Record<string, unknown> | null
+  /** 流式响应落库的原始帧（后端只保留最后 50 帧） */
+  responseFrameList: unknown[]
   responseMode: string
   responseFrames: number | null
   /** 响应状态码：新执行随 response_payload.status_code 落库；历史执行为 null */
@@ -809,8 +815,12 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
       expectedScope: expected.scope,
       sql,
       request: requestOf(turn),
+      // 原始报文：整份 request_payload / response_raw 原样交给抽屉，供「复制原始报文」使用
+      requestRaw: obj(turn.request_payload),
       // SSE 落库没有 body（只有 frames/content），响应体回落到聚合内容；JSON 模式读 body
       responseBody: response?.body ?? response?.content ?? null,
+      responseRaw: response,
+      responseFrameList: list(response?.frames),
       responseMode: str(response?.mode) || (response ? 'json' : ''),
       responseFrames: num(response?.frame_count),
       responseStatus: num(response?.status_code),

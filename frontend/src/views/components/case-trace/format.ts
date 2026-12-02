@@ -103,3 +103,96 @@ export function inputSourceText(source: string | null | undefined): string {
   if (!source) return '—'
   return map[source] ?? source
 }
+
+// ---------------------------------------------------------------- 原始报文
+
+type Json = Record<string, unknown>
+
+function asRecord(value: unknown): Json | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : null
+}
+
+function headerPairs(payload: Json | null): Array<[string, string]> {
+  const headers = asRecord(payload?.headers)
+  if (!headers) return []
+  return Object.entries(headers).map(([key, value]) => [key, String(value)] as [string, string])
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+/** 请求体既可能是对象也可能是已渲染好的字符串，统一按原文输出。 */
+function bodyText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  return typeof value === 'string' ? value : textOf(value)
+}
+
+function splitUrl(url: string): { host: string; target: string } {
+  try {
+    const parsed = new URL(url)
+    return { host: parsed.host, target: `${parsed.pathname}${parsed.search}` }
+  } catch {
+    return { host: '', target: url }
+  }
+}
+
+/** 生成可直接粘到终端跑的 cURL，包含方法、地址、请求头与请求体。 */
+export function buildCurl(payload: Json | null | undefined): string {
+  if (!payload) return ''
+  const method = String(payload.method || 'POST').toUpperCase()
+  let url = String(payload.url || '')
+  if (!url) return ''
+  const body = payload.body
+  const search = new URLSearchParams()
+  if (method === 'GET' && asRecord(body)) {
+    for (const [key, value] of Object.entries(asRecord(body) ?? {})) {
+      if (value === null || value === undefined) continue
+      search.append(key, typeof value === 'object' ? textOf(value) : String(value))
+    }
+    if (search.toString()) url += `${url.includes('?') ? '&' : '?'}${search.toString()}`
+  }
+  const lines = [`curl -X ${method} ${shellQuote(url)}`]
+  for (const [key, value] of headerPairs(payload)) {
+    lines.push(`  -H ${shellQuote(`${key}: ${value}`)}`)
+  }
+  if (method !== 'GET') {
+    const text = bodyText(body)
+    if (text) lines.push(`  --data-raw ${shellQuote(text)}`)
+  }
+  return lines.join(' \\\n')
+}
+
+/** 原始 HTTP 请求报文：请求行 + Host + 请求头 + 空行 + body。 */
+export function buildHttpRequest(payload: Json | null | undefined): string {
+  if (!payload) return ''
+  const method = String(payload.method || 'POST').toUpperCase()
+  const url = String(payload.url || '')
+  const { host, target } = splitUrl(url)
+  const lines = [`${method} ${target || '/'} HTTP/1.1`]
+  if (host) lines.push(`Host: ${host}`)
+  for (const [key, value] of headerPairs(payload)) lines.push(`${key}: ${value}`)
+  const text = bodyText(payload.body)
+  if (text) lines.push('', text)
+  return lines.join('\n')
+}
+
+/** 原始 HTTP 响应报文：状态行 + 响应头 + 空行 + body（SSE 用聚合内容）。 */
+export function buildHttpResponse(payload: Json | null | undefined): string {
+  if (!payload) return ''
+  const status = payload.status_code ?? payload.status ?? '—'
+  const lines = [`HTTP/1.1 ${status}`]
+  for (const [key, value] of headerPairs(payload)) lines.push(`${key}: ${value}`)
+  const text =
+    String(payload.mode ?? '') === 'sse'
+      ? bodyText(payload.content)
+      : bodyText(payload.body ?? payload.content)
+  if (text) lines.push('', text)
+  return lines.join('\n')
+}
+
+/** 流式响应只落库最后若干帧，这里按原始顺序拼接，供复制到其他工具比对。 */
+export function buildFrames(frames: unknown[] | null | undefined): string {
+  if (!frames?.length) return ''
+  return frames.map((frame) => bodyText(frame)).filter(Boolean).join('\n\n')
+}

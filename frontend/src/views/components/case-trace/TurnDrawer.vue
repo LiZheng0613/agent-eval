@@ -18,7 +18,7 @@ import {
   type TurnVM,
   type TraceModel,
 } from './model'
-import { inputSourceText, pretty, statusText as statusLabelOf } from './format'
+import { inputSourceText, pretty, statusText as statusLabelOf, buildCurl, buildFrames, buildHttpRequest, buildHttpResponse } from './format'
 import { copyText } from '../../../utils/clipboard'
 import { useBackdropDismiss } from '../../../composables/useBackdropDismiss'
 import { useToastStore } from '../../../stores/toast'
@@ -485,6 +485,30 @@ function toggleRow(key: string): void {
 }
 
 const toast = useToastStore()
+
+/** 原始报文：整份落库 JSON，以及由它派生的 cURL / HTTP 文本，供复制到其他工具复现。 */
+const rawRequest = computed(() => props.turn?.requestRaw ?? null)
+const rawResponse = computed(() => props.turn?.responseRaw ?? null)
+const rawFrames = computed(() => props.turn?.responseFrameList ?? [])
+const requestCurl = computed(() => buildCurl(rawRequest.value))
+const requestHttp = computed(() => buildHttpRequest(rawRequest.value))
+const responseHttp = computed(() => buildHttpResponse(rawResponse.value))
+const framesText = computed(() => buildFrames(rawFrames.value))
+/** 落库只保留最后 50 帧：总数大于落库数才算被截断，否则别说成「只保留」。 */
+const framesTrimmed = computed(() => (props.turn?.responseFrames ?? 0) > rawFrames.value.length)
+const framesLabel = computed(() =>
+  framesTrimmed.value ? `最后 ${rawFrames.value.length} 帧` : `${rawFrames.value.length} 帧`,
+)
+
+async function copyRaw(text: string, message: string): Promise<void> {
+  if (!text) {
+    toast.info('没有可复制的报文')
+    return
+  }
+  const ok = await copyText(text)
+  if (ok) toast.success(message)
+  else toast.error('复制失败')
+}
 
 /** 复制「流程裁决」整段叙述（与原型顶部「复制」一致），原始报文另有各自复制 */
 async function copyJudgeFlow(): Promise<void> {
@@ -1135,6 +1159,23 @@ const selfTriggerValue = computed(() => {
               :value="turn.request.body"
               :empty="'执行记录未保存请求体（request_payload.body 为空）'"
             />
+            <div class="rawtools">
+              <span class="rt-t"><TraceIcon name="code" :size="10" />原始报文</span>
+              <span class="rt-h">落库原样，可直接复制到其他工具复现</span>
+              <span class="sp" />
+              <button type="button" class="rawbtn" :disabled="!requestCurl" @click="copyRaw(requestCurl, '已复制 cURL')">
+                <TraceIcon name="copy" :size="10" />复制 cURL
+              </button>
+              <button type="button" class="rawbtn" :disabled="!requestHttp" @click="copyRaw(requestHttp, '已复制原始请求报文')">
+                <TraceIcon name="copy" :size="10" />复制 HTTP
+              </button>
+            </div>
+            <CopyBox
+              title="原始请求报文 · request_payload"
+              :value="rawRequest"
+              :empty="'执行记录未保存 request_payload'"
+              :max-height="'28vh'"
+            />
             <div class="dnote">
               <TraceIcon name="info" :size="11" />
               <span>
@@ -1170,10 +1211,35 @@ const selfTriggerValue = computed(() => {
               :value="turn.responseBody"
               :empty="'执行记录未保存响应体（response_raw 为空）'"
             />
+            <div class="rawtools">
+              <span class="rt-t"><TraceIcon name="code" :size="10" />原始报文</span>
+              <span class="rt-h">落库原样 · 状态行 + 响应头 + 原始内容</span>
+              <span class="sp" />
+              <button type="button" class="rawbtn" :disabled="!responseHttp" @click="copyRaw(responseHttp, '已复制原始响应报文')">
+                <TraceIcon name="copy" :size="10" />复制 HTTP 响应
+              </button>
+              <button v-if="framesText" type="button" class="rawbtn" @click="copyRaw(framesText, `已复制 ${rawFrames.length} 帧原始数据`)">
+                <TraceIcon name="copy" :size="10" />复制原始帧
+              </button>
+            </div>
+            <CopyBox
+              title="原始响应报文 · response_raw"
+              :value="rawResponse"
+              :empty="'执行记录未保存 response_raw'"
+              :max-height="'28vh'"
+            />
+            <CopyBox
+              v-if="framesText"
+              title="原始数据帧"
+              kind="text"
+              :value="framesText"
+              :note="framesLabel"
+              :max-height="'28vh'"
+            />
             <div class="dnote">
               <TraceIcon name="info" :size="11" />
               <span v-if="turn.responseMode === 'sse'">
-                流式响应：共 {{ turn.responseFrames ?? '—' }} 帧，这里展示的是聚合后的内容。
+                流式响应：共 {{ turn.responseFrames ?? '—' }} 帧<template v-if="framesTrimmed">；落库只保留最后 {{ rawFrames.length }} 帧原始数据</template>，响应体是聚合后的内容。
               </span>
               <span v-else-if="turn.responseMode === 'json'">
                 响应体来自执行记录；<code>answer</code> 字段保留原始标记，界面按行渲染，不修改原文。
@@ -2132,6 +2198,44 @@ const selfTriggerValue = computed(() => {
 }
 .dnote :deep(svg) { margin-top: 1px; flex: none; color: #4f46e5; }
 .dnote code { font-family: Consolas, monospace; font-size: 9px; }
+/* 原始报文工具条：标题 + 说明 + 复制动作，和数据来源保持同一行 */
+.rawtools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 16px 0 -2px;
+  padding-top: 10px;
+  border-top: 1px dashed #e8e8ed;
+  font-size: 9.5px;
+  color: #9ca3af;
+}
+.rawtools .sp { flex: 1; }
+.rawtools .rt-t {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #6b7280;
+}
+.rawtools .rt-h { font-size: 9px; color: #b0b6c1; }
+.rawbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid #e8e8ed;
+  background: #fff;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 9px;
+  font-weight: 500;
+  color: #6b7280;
+  cursor: pointer;
+}
+.rawbtn:hover:not(:disabled) { border-color: #e0e7ff; color: #4f46e5; }
+.rawbtn:disabled { opacity: 0.45; cursor: not-allowed; }
 /* 与原型 .dnote2 一致：异常提示用琥珀色描边块，普通说明保持无边框 */
 .dnote2 {
   margin-top: 7px;
