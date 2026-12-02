@@ -905,6 +905,31 @@ class BatchScheduler:
         顺序：**先拿分布式运行锁，再收口在途记录**，避免把另一个实例正在
         推进的执行误标为终止。
         """
+        # Worker 队列模式：RUNNING 任务的在途/排队 ExecutionRecord 由 worker
+        # 用例租约驱动，调度器不能把它当成"无人推进"而收口重跑。否则 cron
+        # 的周期自愈会在 15s 后把长耗时任务误杀为 ABORTED。
+        if not settings.inline_worker_enabled:
+            async with SessionLocal() as db:
+                active_execution = await db.scalar(
+                    select(ExecutionRecord.id)
+                    .where(
+                        ExecutionRecord.task_id == task_id,
+                        ExecutionRecord.status.in_(
+                            [
+                                ExecutionStatus.RUNNING.value,
+                                ExecutionStatus.QUEUED.value,
+                            ]
+                        ),
+                    )
+                    .limit(1)
+                )
+            if active_execution is not None:
+                logger.info(
+                    "Worker 队列模式存在在途/排队执行，跳过调度器接管 task=%s",
+                    task_id,
+                )
+                return False
+
         lock_name = self._task_lock_name(task_id)
         async with self._lock(task_id):
             if self.is_running(task_id):

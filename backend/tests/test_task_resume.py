@@ -20,6 +20,7 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
+from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal
@@ -424,6 +425,37 @@ async def test_recover_keeps_abort_intent() -> None:
             assert task is not None
             assert task.status == "ABORTED"
             assert task.control_state == "ABORTED"
+    finally:
+        await _cleanup(task_id)
+
+
+async def test_adopt_skips_worker_queue_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker 队列模式：存在 RUNNING/QUEUED 执行时，调度器不得误接管重跑。"""
+    if not await _dependencies_ready():
+        pytest.skip("PostgreSQL 或 Mock 服务不可用")
+    loaded = await _load_demo_case("DEMO-SINGLE-001")
+    if loaded is None:
+        pytest.skip("演示用例缺失")
+    case_id, version, snapshot = loaded
+    task_id = await _create_task(
+        [case_id],
+        status="RUNNING",
+        control_state="RUNNING",
+        records=[(case_id, version, snapshot, "RUNNING", 1)],
+    )
+    await control_store.set_state(task_id, "RUNNING")
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        assert await scheduler.adopt_interrupted_task(task_id) is False
+        assert not scheduler.is_running(task_id)
+        records = await _records(task_id)
+        assert len(records) == 1
+        assert records[0].status == "RUNNING"
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None
+            assert task.status == "RUNNING"
+            assert task.control_state == "RUNNING"
     finally:
         await _cleanup(task_id)
 
