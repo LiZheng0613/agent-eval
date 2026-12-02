@@ -1,0 +1,330 @@
+backend/billing_qa/services/grading/answer_grader.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 55,72-75,80-85,90-92,95-104,110,117,129,142,147-151,179-183,195,197
+backend/billing_qa/services/io/streaming_excel.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 12-13,86-90,210-241,243-249,278-282,310-324,326-332,365-369
+backend/billing_qa/services/capability/service.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 90-98,100,103-104,108-109,113,118
+frontend/src/utils/schedule.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 177-194
+backend/billing_qa/api/v1/prompts.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 15-22,24,49,192,260-266,273,327,329-331,333-344,346,351,371,373-377,406-407
+frontend/src/access/UsersView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 111,120,151,159-166,200-202,327-336,340,356-363,366,369,379,403
+backend/billing_qa/core/security.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 9-10,18,24,55-64,209-213,222-224,228-230,234,243,248-249,251-252,261-268,270-283,288-289,291-295,297,305-317
+backend/billing_qa/services/engine/state_machine.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-144
+backend/billing_qa/api/v1/roles.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 68-72,80,89-90,108,117-118,136,142-143,159-168
+backend/billing_qa/mcp/tools/ops.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 11,210,223,231,242
+backend/billing_qa/schemas/environment.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 167,196-205,220-238,250
+backend/tests/test_search.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1,5-9,12-19,45-205
+docs/deployment.md
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 265,267,269-271,273,275-280
+backend/billing_qa/core/control_store.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1,8,18-20,58-61,63-67,71-72,75-76,82-94,97,101-106,126-132,138-140,142,144,151,153-154,156,158-159,167,191,193,196-199,203,208-211,216-217,219,221,228,231,233,247-248,254-269,271,274,279-280,282-284,294,297-299,307,310-312,343-387
+backend/billing_qa/api/v1/serializers.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 357-359,366-367
+backend/billing_qa/models/test_case.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 33-35
+frontend/src/views/TraceView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5,154-155,159,175,405-406,411,420,430,438,440-441,444-450,469,489-490
+frontend/src/components/AppShell.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 2,5-6,9,17,23-70,107,144-151,156,158,164,170-173,182-183,205-206,352,362,370-371,377-387,436-443,464-504
+README.md
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 649,697-698
+backend/billing_qa/api/v1/auth.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5-6,11,13,18,113,139,146-147,176-186
+backend/billing_qa/services/llm/json_parser.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 29,46
+frontend/src/api/client.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 44-64,142,173-174,177-209,211-212,216
+docker-compose.demo.yml
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-65
+frontend/nginx/default.conf.template
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-134
+frontend/src/composables/useTaskEventStream.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 11,39-62,64-65,71,77,93-97,99-105,108,125-126
+backend/billing_qa/core/event_bus.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 59-64,136-147,149,215-221
+backend/billing_qa/core/config.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 7,18-45,47,49,51-60,166-167,196-199
+backend/billing_qa/services/grading/types.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 132
+frontend/src/views/components/TaskCreateModal.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 20,34,80-85,90-91,93,98-100,102,104-113,128,130,443,464,484,488-494
+backend/billing_qa/mcp/tools/tasks.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 43-49
+backend/billing_qa/api/v1/capabilities.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 17,205-207,209,301-304,310-314,316-324,326,361-362,387-388
+backend/docker-entrypoint.sh
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-114
+backend/billing_qa/services/auth/service.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 20-26,33-38,79,81-88,106,108-112,115,147-151,154-159,170-171,177-181,184-199,222,250,265,273,296,396-398,411-454,482-483,490,536-538,540-543,545,548-549,553-554,571,580-581,583,640,642,682,684,688-689,718,750-751,755,757-761,771-773,843-855,865-866,875-877,903-904,922-923,929-931,964-965,980-981,989-990,1018-1019,1033-1034,1042,1061-1062
+docker-compose.prod.yml
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-54
+backend/billing_qa/services/engine/context.py
+  s_ed90795808fdcd::t_787d5ff88924ef 176
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 38,89-90,201-207,224,228
+deploy/nginx/tls-gateway.conf.example
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-46
+deploy/scripts/backup-db.sh
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-67
+frontend/src/App.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 14-15,17-19,22-26,31-33
+backend/migrations/env.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 29-30
+backend/billing_qa/api/v1/models.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 17-22,61,63-73,222-224,232-233,237,242,244-249,254-257,315-320,335-336,341-342,350-365,419,421-424,431,441
+backend/billing_qa/services/engine/chain_state.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 16-17,19
+frontend/src/views/components/case-trace/useTraceView.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1,154,159-160,298-318
+frontend/src/views/TaskDetailView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 7-8,78,95,99-100,106-108,148-150,163-167,169-170,211-212,270-274,320,325,340,351,368-399,402-409,411-419,421-427,442-458,473-478,480,493,497,504-507,563-569,640-643,647,649,659,676,681-687,690,705,727-734,736-737,743,748,751-756,761,788,798,802-805,809-818,823,829-834,846-847,917-920,940-943,1005-1008,1028,1052-1055,1078,1095,1103,1108,1116-1117,1122-1123,1132-1133,1139-1140,1148-1149,1155,1164,1169-1172,1179-1180,1205-1209,1272-1279,1326,1337,1345,1353,1361,1496-1502,1626,1634,1637
+frontend/src/views/components/MultiRoundExportModal.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 52
+backend/billing_qa/services/adapter/target_api.py
+  s_ed90795808fdcd::t_fc74ca6627cb30 525
+  s_ed90795808fdcd::t_1b2e524e47ffb9 651,653
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5,8,22,27,256-258,338-351,354-358,362,370-372,375-377,381-402,404-421,423-424,426-451,466,468,526-540,542-544,546-553,557-563,565-568,570-576,593-603,605,607-644,648,658,661,694-718
+  s_ed90795808fdcd::t_21464561a8f58d 554-556,564,569,578-585,587-592,604,606
+frontend/src/views/PromptsView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 220-221,223,226-228,230,234,408-412,426,439,618,668-669
+backend/billing_qa/services/engine/task_state.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 13-22,24,28,32,36,40-41,51-52,70,79-89,94,98,117-120,124-133,147-156
+backend/billing_qa/mcp/formatter.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 42-44,46-47,53,56
+backend/billing_qa/mcp/tools/cases.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 419
+backend/billing_qa/services/grading/claims.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 39,61-62
+backend/tests/test_config.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 48-61
+frontend/src/views/CaseDetailView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 85,316-324,347,421-422,493-497,582,601,640-643,653,1105,1114
+frontend/src/views/components/case-trace/SelfCheckBlock.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 2,44-59
+backend/tests/test_cypher_tool_contract.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 80-89
+frontend/src/views/components/TaskRuntimeConfigModal.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 50-86,89
+frontend/src/views/TasksView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 20,23,75-78,111-114,149-152,155,157-159,164-165,170-172,177,182-185,224-227,251-255,266,268,333-334,341-343,594-600,605-607,693,699-704,706,716,719,725-730,732,740-744,747,755,764
+backend/billing_qa/core/exceptions.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 36-40
+backend/billing_qa/services/engine/self_check.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 270-280,283,288
+backend/billing_qa/services/maintenance/cleanup.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 17,133,152-175,186-193,196-197,200,203,210,391-395,404-420
+backend/billing_qa/schemas/case.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 435-455
+frontend/src/views/CaseDebugWorkbench.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 20,48,52-56,84,104-105,110,115-124,126,133,138,247,263-269,271,273-275,346-348,352,743-747,750-754,820-825,828-833
+backend/billing_qa/schemas/task.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 92-97
+deploy/scripts/build.sh
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-117
+backend/billing_qa/services/io/multi_round_report.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 30,372,380,457,462,492,562,628,997,1281-1284,1317-1318
+backend/billing_qa/services/adapter/sse.py
+  s_ed90795808fdcd::t_be5a5156e81389 321
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5,8,16-17,35,40,51-60,92-98,101-111,226-227,233-244,247,251,253,256-257,261,263-264,268-269,300-304,310-318
+  s_ed90795808fdcd::t_84646e3ce13537 272,281,290
+  s_ed90795808fdcd::t_538001cb5c5ed7 320
+  s_ed90795808fdcd::t_a8eb223807b66d 271
+  s_ed90795808fdcd::t_0b9e2a36e6b3a8 207-210
+.gitignore
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 19,21-26
+backend/billing_qa/mcp/tools/admin.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 58-60
+frontend/src/router.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 87-90,96-112,123,135,147,173-195,211-217,224-232
+backend/billing_qa/mcp/tools/dashboard.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 83
+backend/billing_qa/services/grading/semantic.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 37,50-52,61-65,76,85,102-103,111-113,125-131,142-143
+backend/billing_qa/services/llm/client.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 17-18,32,34,129-132,136-147,149-150,152,156-166,185-189,226,229,231-237,327-328,331-337,344-346,348-351,355-356,404-405,492,517,520-527,533,535,572-575,578-581,592-593,604-605,691,693-696,731-735
+backend/billing_qa/services/grading/normalize.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 85-87,91-96
+backend/billing_qa/mcp/client.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 167-170,172-174,239,259-260
+backend/billing_qa/services/engine/executor.py
+  s_ed90795808fdcd::t_4d61e4c34c717e 225
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 53,66-84,205,227,229,231,233-235,274,353-365,369-377,397,431-432,445,495-496,519,521-522,542-566,588-590,593-595,670-671,685-706,884-885,893-895,899,1308-1317,1323-1327,1330-1336,1349-1357,1362-1366,1369-1374
+  s_ed90795808fdcd::t_393d417197c44f 226,230
+backend/billing_qa/services/llm/retry.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 86-90,147-150
+backend/billing_qa/services/adapter/extractor.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 18
+frontend/src/components/DebugBubbleHost.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 2,27-28,30-43,46,221-225,248-252
+backend/billing_qa/services/engine/scheduler.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 6,18,24-30,56-64,70,73,83,93,95-98,100-102,111-119,121-126,128-136,154-156,158-170,174-176,178-202,204-220,225,229,231,235-236,238-249,418-429,437-443,449-451,454,457-472,474-476,482-507,509-512,514-516,519-540,542-551,553-554,557-580,582-588,590-591,593-597,599-601,603-604,606,608,610-611,614-624,626-634,636-637,640-641,643-647,650-669,672-678,680-685,687-708,712-715,719-726,728-733,746-756,758-762,770,791,801-802,828-829,831,858-865,868,878-879,886,891,894,896-898,900-902,909,916-920,922,934,940,942-944,946,1001-1006,1010-1022,1024-1029,1031-1032,1044,1048,1052,1060-1063,1068-1077,1079-1084,1086-1094,1100-1104,1106-1107,1141-1150,1166-1175,1200,1216-1217,1221,1236-1243,1246,1248,1250-1258,1260-1261,1263-1267,1270-1280,1283-1286,1288-1297,1300-1327,1329-1330,1360-1365,1367-1368,1370-1376,1379-1381,1383,1385-1394,1420,1431-1471,1473-1486,1489-1492,1576,1578-1580,1583-1592,1594-1599,1601-1607,1613,1627,1629-1630,1636,1639,1646-1648,1650-1662,1665-1668,1670,1673,1676-1691,1693-1697,1699-1704,1711,1718-1731,1733,1735,1739-1741,1744,1747,1752,1756-1760,1768,1771,1774-1785,1802,1804-1811,1815,1819-1820,1824,1873-1879,1882-1883,1891,1893-1901,1903-1910,1913,1918-1921,1924-1930,1932-1942,1944,1946-1952,1954-1959,1962,1969,1971-1972,1974,2063-2064,2078,2087,2152,2165,2170-2175,2179,2181,2187,2207-2208,2226,2230-2231,2249-2256,2271-2273,2276,2288-2295,2317,2337,2342-2353,2356-2376,2378-2392,2402-2427,2429-2431,2433,2436-2449,2451-2455,2499,2533,2565-2568,2606,2615,2708-2716,2718-2730,2732-2738,2744,2746,2778,2783-2784,2803,2910-2918,2945-2947,2950
+  s_ed90795808fdcd::t_923b209d57b1b9 709,1085,1328,1402
+  s_ed90795808fdcd::t_b9aea5e23bf7d2 1067
+  s_ed90795808fdcd::t_b951ea71bdd0d3 1,92,94,99,120,127,157,177,237,416-417,444,446-447,473,481,508,518,541,552,555-556,592,602,609,612-613,625,635,638-639,648-649,670,686,710-711,727,736,738-742,745,757,785,813-814,826-827,830,895,938,999-1000,1023,1030,1078,1105,1215,1244-1245,1259,1262,1268-1269,1281-1282,1287,1298-1299,1369,1377,1382,1384,1429,1472,1487-1488,1567-1574,1577,1593,1600,1609,1612,1622,1649,1664,1692,1716-1717,1734,1761,1772-1773,1812,1880,1902,1914,1931,1967,1977,2044,2062,2127-2128,2169,2237-2240,2261,2306,2308-2309,2312-2313,2354-2355,2377,2393,2432,2434,2717,2731,2742,2777,2782,2909
+frontend/src/views/components/BatchMonitor.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 113-114,118,129,144-148,155,159,164,286,447-456,485,768,785-798
+backend/billing_qa/services/author/service.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1869-1906,1913-1914,1917,1971-1975,1977
+frontend/src/views/components/CaseTraceInspector.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 757-764,992-998
+backend/billing_qa/models/execution.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 29
+backend/migrations/versions/c8f4a2d9e1b3_add_query_perf_indexes_and_sync_defaults.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-74
+frontend/.dockerignore
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-15
+backend/billing_qa/api/v1/candidates.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 9,15,20,23,37-38,158-162,184-185,204,206-216,244-247,249,252,260
+frontend/src/views/components/case-trace/model.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1045-1058
+frontend/src/views/components/case-trace/format.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 30,34-57
+frontend/src/views/DashboardView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 110-113,116-119,892,1041-1042,1047,1050-1052,1057,1062,1143,1425-1429
+backend/billing_qa/core/search.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 13-14,40-44,51,58,62-89
+frontend/src/views/SettingsView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 23-26,60-63,65-75,77-80,82-86,103-105,115,339,353-370,559,682-683,685,696,708,711,1393,1407-1477,1479,1484-1486,1717,1722-1725,1765-1766,1768-1769,1771,1773,1863-1870,1961-1966,2045-2204
+  s_ed90795808fdcd::t_8ceeea33354cb0 1480-1483
+  s_ed90795808fdcd::t_2c11b6bf6155fb 59,64,76
+  s_ed90795808fdcd::t_5c70134ca5bf88 1718-1721
+  s_ed90795808fdcd::t_c0ff812ceb541f 2205-2207,2209
+frontend/src/access/RolesView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5,12,40,43-44,57-58,66-95,138,145,155,205,256-263,281,306,326,339-340,342-344
+backend/billing_qa/api/v1/cases.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5-6,15-16,37-43,45-47,49,95,158-160,180-238,242-253,260-266,270-277,280-287,290-301,304-315,317-324,436-448,459-461,465-467,510,512,519,572-574,578-580,595-601,655-656,663,670,682-685,706,708-711,715,720,751,753-771,773,775-777,779,781-801,803-806,808,810-813,815-848,861,864-872,883-889,893-900,907-908,915,943-950,953,955-958,960-962,970-980,996,1113,1145,1147,1150-1156,1197-1199,1201,1217,1219-1220,1226,1230,1233-1241,1243-1245,1247,1254-1256,1287,1390,1402-1407,1409-1420,1620-1625,1632,1680-1685,1752,1754-1771,1974,1980-1983,1986-2002,2055-2056,2061,2079-2081,2089,2099-2101,2107
+backend/billing_qa/services/templating/engine.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 37-39,43-53,64,208-213,230-237
+backend/billing_qa/models/task.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 33
+frontend/src/types.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 15-16,1377,1761-1805
+backend/billing_qa/mcp/server.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 23,98-112,114,116-117,120-134
+frontend/src/views/components/case-trace/SelfCheckPanel.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 2,45-60,90,93-96
+backend/.dockerignore
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-26
+backend/billing_qa/core/rate_limiter.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 6,11,17,20,22-25,28-37
+backend/tests/test_state_machine_and_audit_fixes.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-1107
+frontend/src/views/components/RunComparePanel.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 49-55
+  s_ed90795808fdcd::t_a74f79b4737658 193
+backend/billing_qa/models/gold_query.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 52
+backend/billing_qa/services/engine/metrics.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 8,15-18,20-23,100,104-108,111-114,126-138,140,146-148,176
+backend/billing_qa/api/v1/tasks.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5-6,10,16,18,24,31-34,36-38,65,69,328-329,334,345-346,387,389-400,402-405,413,415,510-514,561-575,591,598-602,609-615,657,661-662,666,730-734,799-803,805-870,940-942,948-949,956-957,1016,1040-1045,1051-1085,1089-1091,1093,1095,1146-1147,1152,1156,1161,1164-1187,1189,1193,1332,1368,1376-1377,1380-1386,1389,1396-1405,1419,1431-1434,1443-1444,1449-1456,1475,1494,1496-1497,1571-1573,1588,2170,2179-2180,2184-2202,2238-2242,2323-2325,2331,2354-2357,2365,2376-2378,2384,2538-2548,2583-2585,2590,2615-2618
+  s_ed90795808fdcd::t_0ba82803bd3ae7 35
+backend/billing_qa/api/v1/ws.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1,6-8,16,28-71,113,131-135,140-141,143-167,169,178-180,190-193,196,199-205,207-213,215-247,268-272,289,300,316-322,324-361
+backend/billing_qa/services/engine/judge.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 110-119,121,128,305-307,310-311,330-332,334
+backend/billing_qa/api/v1/users.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 10,104-105
+backend/billing_qa/services/llm/registry.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 13,54-64,69-70
+backend/billing_qa/models/__init__.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 31
+docker-compose.yml
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-191
+frontend/src/views/components/TestCaseDrawer.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 641-649,660,852-855
+frontend/src/views/CasesView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 50,174-182,192-193,195,202,208,217,221,234-239,242,369,400-401,403-404,409,412-413,427-428,485,499-501,506,575-584,709-718
+backend/billing_qa/api/v1/environments.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 8,19-25,29,88-95,249-270,289-321,412,420-429,445-449,454,457,554-555,559-562,606,609-610,617-621,626-628,662,665-666,673-677,684-685,688-690,698,722-723
+backend/billing_qa/services/engine/schedule.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5,28,42,54,83,93,109,124,184-188,192-194,199-206,208,210-240,242-246,287,349,381-389,391-397
+backend/billing_qa/services/grading/behavior.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 45-48,78-82,84-87,111,234,242,257-261,263
+frontend/src/access/AuditView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 24-65,170,173,204,206,222-247,249-266
+backend/billing_qa/services/capability/executors/cypher_tool.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 42,44-57,61-68,70-73,75-80,84,88-91,95-102,140,146,148-150,176,182,197,199-200,272
+frontend/src/stores/auth.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 6,56,58,63-65,68,81,84,99-100,107
+deploy/.env.docker.example
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-97
+backend/billing_qa/db/migrations.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 27-28
+backend/billing_qa/services/grading/matchers.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 8,67,140-171,175,192-205,214-223,236-249,266,280-285,288,290,296,298-301
+docker-compose.external-db.yml
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-22
+frontend/src/api/index.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 51-54,57,59,268-269,720-728
+backend/billing_qa/services/grading/envelope.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 48,51,63-64
+backend/billing_qa/models/enums.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 59-68
+frontend/src/views/LoginView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 5,24-28
+frontend/Dockerfile
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-45
+frontend/src/access/AccessTabs.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 2,4,7-11,13
+frontend/src/views/ForbiddenView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 4-5,12,15,41
+frontend/src/stores/debug.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 80-83,221
+frontend/src/views/OpsView.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 39-46,55-56,59-61,163-164,166,173,180,183-191,266-267,269-271,275-277,576-577,1123,1125,1270,1490,1852
+backend/billing_qa/services/io/execution_excel.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 24,475,477-478,486,490-495,1074
+deploy/scripts/release.sh
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-285
+frontend/src/components/StatusPill.vue
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 46,48-52,90-92,106
+frontend/src/composables/useProgressTween.ts
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1,57-69,71,78,86-89,107-111,115-125,128-129
+backend/billing_qa/services/io/excel.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 22,88-106,124-127,129-132,150,153-186
+  s_ed90795808fdcd::t_8f821b58e5135b 217
+docs/CONTAINER_RELEASE_GUIDE.md
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-262
+backend/billing_qa/services/capability/factory.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 26-33,39
+backend/billing_qa/api/v1/executions.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 363-373,376-377,382,844-845,847-856,867
+backend/Dockerfile
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 1-74
+backend/billing_qa/schemas/model_config.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 75,90,92-94
+backend/billing_qa/main.py
+  s_d5d89c5f26e8e3::t_93bcb1aaee4ea8 20,34-58,81-82,85-87,135,138,159-167,169,172-173
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.6",
+  "base_commit_sha": "4778803b148b6e7b91c1a4d86ab80a3fe07d6437",
+  "prompts": {},
+  "sessions": {
+    "s_d5d89c5f26e8e3": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcb5edcf7ffepe7uaxKQMnV5Ug",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    },
+    "s_ed90795808fdcd": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcb49429fffeSnyZh6oOdY0lcK",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  }
+}
