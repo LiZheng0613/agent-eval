@@ -191,6 +191,16 @@ class EnvironmentBase(BaseModel):
 class EnvironmentCreate(EnvironmentBase):
     variables: list[EnvVariableIn] = Field(default_factory=list)
 
+    @field_validator("variables")
+    @classmethod
+    def _unique_variable_keys(cls, items: list[EnvVariableIn]) -> list[EnvVariableIn]:
+        seen: set[str] = set()
+        for item in items:
+            if item.key in seen:
+                raise ValueError(f"环境变量名重复: {item.key}")
+            seen.add(item.key)
+        return items
+
 
 class EnvironmentUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)

@@ -257,7 +257,13 @@ async def create_version(
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
 ) -> PromptOut:
-    template = await _get_template(db, template_id)
+    template = (
+        await db.execute(
+            select(PromptTemplate).where(PromptTemplate.id == template_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if template is None:
+        raise NotFoundError("Prompt 模板不存在")
     next_version = template.current_version + 1
     db.add(
         PromptTemplateVersion(

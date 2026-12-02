@@ -3,12 +3,22 @@ map $http_upgrade $connection_upgrade {
     ''      close;
 }
 
+# 保留上游 TLS 网关传入的 X-Forwarded-Proto，未传入时回退为当前连接协议
+map $http_x_forwarded_proto $forwarded_proto {
+    default $http_x_forwarded_proto;
+    ''      $scheme;
+}
+
 server {
     listen 8080;
     server_name _;
 
     server_tokens off;
     client_max_body_size 25m;
+
+    # 使用 Docker 内置 DNS 动态解析上游，避免 backend 重建后 Nginx 缓存旧 IP 报 502
+    resolver 127.0.0.11 valid=30s ipv6=off;
+    set $backend_upstream "http://${BACKEND_UPSTREAM}";
 
     root /usr/share/nginx/html;
     index index.html;
@@ -42,11 +52,14 @@ server {
         add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'self'; object-src 'none'; base-uri 'self';" always;
     }
 
-    # Vite 构建产物含内容哈希，允许长期缓存
+    # Vite 构建产物含内容哈希，允许长期缓存（显式重复安全头，避免覆盖 server 级配置）
     location /assets/ {
         expires 30d;
         add_header Cache-Control "public, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
     }
 
     # SPA 路由回退
@@ -61,13 +74,13 @@ server {
     }
 
     # 后端 REST API 与 WebSocket 实时推送（/api/v1/ws/...）
-    location /api/ {
-        proxy_pass http://${BACKEND_UPSTREAM};
+    location ^~ /api/ {
+        proxy_pass $backend_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
 
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -78,14 +91,29 @@ server {
         proxy_buffering off;
     }
 
-    # MCP Streamable HTTP 端点（支持 SSE 长连接）
-    location /mcp {
-        proxy_pass http://${BACKEND_UPSTREAM};
+    # MCP Streamable HTTP 端点（精确匹配 /mcp 与 /mcp/ 前缀，支持 SSE 长连接）
+    location = /mcp {
+        proxy_pass $backend_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header Connection "";
+
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
+    location ^~ /mcp/ {
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
         proxy_set_header Connection "";
 
         proxy_connect_timeout 10s;
@@ -96,11 +124,11 @@ server {
 
     # 后端健康检查
     location = /health {
-        proxy_pass http://${BACKEND_UPSTREAM};
+        proxy_pass $backend_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
     }
 }

@@ -171,9 +171,15 @@ const typeCount = computed(() => ({
 async function loadOptions(): Promise<void> {
   try {
     const [envPage, templatePage, modelPage] = await Promise.all([
-      api.environments.list({ page_size: 200 }),
-      api.prompts.list({ page_size: 200 }),
-      api.models.list({ page_size: 200 }),
+      auth.can('environment:read')
+        ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
+        : Promise.resolve({ items: [] as Environment[] }),
+      auth.can('prompt:read')
+        ? api.prompts.list({ page_size: 200 }).catch(() => ({ items: [] as PromptListItem[] }))
+        : Promise.resolve({ items: [] as PromptListItem[] }),
+      auth.can('model:read')
+        ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
+        : Promise.resolve({ items: [] as ModelConfig[] }),
     ])
     environments.value = envPage.items
     templates.value = templatePage.items
@@ -183,7 +189,10 @@ async function loadOptions(): Promise<void> {
   }
 }
 
+let casesLoadSeq = 0
+
 async function loadCases(): Promise<boolean> {
+  const seq = ++casesLoadSeq
   loading.value = true
   try {
     const pageData = await api.cases.list({
@@ -196,6 +205,7 @@ async function loadCases(): Promise<boolean> {
       grading_mode: gradingMode.value || undefined,
       review_status: reviewStatus.value || undefined,
     })
+    if (seq !== casesLoadSeq) return false
     cases.value = pageData.items
     total.value = pageData.total
     if (cases.value.length === 0 && page.value > 1) {
@@ -204,10 +214,11 @@ async function loadCases(): Promise<boolean> {
     }
     return true
   } catch (exc) {
+    if (seq !== casesLoadSeq) return false
     toast.error(errorMessage(exc))
     return false
   } finally {
-    loading.value = false
+    if (seq === casesLoadSeq) loading.value = false
   }
 }
 
@@ -386,7 +397,11 @@ function togglePageSelection(): void {
   selectedIds.value = Array.from(new Set([...selectedIds.value, ...ids]))
 }
 
+const selectingAll = ref(false)
+
 async function selectAllFiltered(): Promise<void> {
+  if (selectingAll.value) return
+  selectingAll.value = true
   try {
     const batchSize = 200
     const query = {
@@ -409,6 +424,8 @@ async function selectAllFiltered(): Promise<void> {
     toast.success(`已选中 ${ids.length} 条筛选结果（仅启用用例可执行）`)
   } catch (exc) {
     toast.error(errorMessage(exc))
+  } finally {
+    selectingAll.value = false
   }
 }
 

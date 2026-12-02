@@ -31,6 +31,7 @@ from billing_qa.core.permissions import (
 )
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import (
+    _is_missing_user_table_error,
     hash_password_async,
     load_user_auth,
     verify_password_async,
@@ -143,11 +144,19 @@ async def authenticate(
 
     try:
         user = (
-            await db.execute(select(SysUser).where(SysUser.username_lower == normalized))
+            await db.execute(
+                select(SysUser)
+                .where(SysUser.username_lower == normalized)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
     except SQLAlchemyError as exc:
-        logger.warning("认证查询失败，尝试引导管理员兼容: %s", exc)
-        if username.strip() == settings.admin_username and password == settings.admin_password:
+        if (
+            _is_missing_user_table_error(exc)
+            and username.strip() == settings.admin_username
+            and password == settings.admin_password
+        ):
+            logger.warning("sys_user 表尚未初始化，启用引导管理员兼容登录")
             return AuthResult(
                 id=0,
                 username=settings.admin_username,
@@ -158,26 +167,36 @@ async def authenticate(
                 must_change_password=False,
                 legacy=True,
             )
-        raise AppError("用户名或密码错误", code="AUTH_FAILED", status_code=401) from exc
+        logger.error("认证数据库查询失败（fail-closed）: %s", exc)
+        raise AppError("认证服务暂时不可用，请稍后重试", code="AUTH_UNAVAILABLE", status_code=503) from exc
 
     if user is None and username.strip() == settings.admin_username and password == settings.admin_password:
         try:
             await sync_auth_seed(db)
             user = (
-                await db.execute(select(SysUser).where(SysUser.username_lower == normalized))
+                await db.execute(
+                    select(SysUser)
+                    .where(SysUser.username_lower == normalized)
+                    .with_for_update()
+                )
             ).scalar_one_or_none()
         except SQLAlchemyError as exc:
-            logger.warning("引导管理员写入失败，退回环境变量登录: %s", exc)
-            return AuthResult(
-                id=0,
-                username=settings.admin_username,
-                display_name="管理员",
-                token_version=0,
-                roles=frozenset({SYSTEM_ADMIN_CODE}),
-                permissions=ALL_PERMISSION_CODES,
-                must_change_password=False,
-                legacy=True,
-            )
+            if _is_missing_user_table_error(exc):
+                logger.warning("引导管理员表未就绪，退回环境变量登录: %s", exc)
+                return AuthResult(
+                    id=0,
+                    username=settings.admin_username,
+                    display_name="管理员",
+                    token_version=0,
+                    roles=frozenset({SYSTEM_ADMIN_CODE}),
+                    permissions=ALL_PERMISSION_CODES,
+                    must_change_password=False,
+                    legacy=True,
+                )
+            logger.error("引导管理员初始化失败（fail-closed）: %s", exc)
+            raise AppError(
+                "认证服务暂时不可用，请稍后重试", code="AUTH_UNAVAILABLE", status_code=503
+            ) from exc
 
     if user is None:
         add_audit(

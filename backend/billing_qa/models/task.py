@@ -30,6 +30,7 @@ class BatchTask(Base, TimestampMixin):
     __tablename__ = "batch_task"
     __table_args__ = (
         Index("ix_batch_task_status", "status"),
+        Index("ix_batch_task_role_status", "task_role", "status"),
         Index("ix_batch_task_created", "created_at"),
         # 数据清理按最近变更时间筛选已停止的历史计划
         Index("ix_batch_task_updated", "updated_at"),

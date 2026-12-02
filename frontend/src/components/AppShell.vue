@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
-import { ApiError, setToken } from '../api/client'
+import { ApiError, notifyTokenRotated, setToken } from '../api/client'
 import BaseModal from './BaseModal.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
@@ -58,6 +58,7 @@ async function submitChangePassword(): Promise<void> {
     setToken(res.access_token)
     auth.token = res.access_token
     auth.applyProfile(res.user)
+    notifyTokenRotated()
     pwdModalOpen.value = false
     toast.success('密码修改成功')
   } catch (exc) {
@@ -461,7 +462,7 @@ function logout(): void {
       </div>
     </div>
 
-    <BaseModal v-model="pwdModalOpen" title="修改密码" max-width="max-w-md">
+    <BaseModal v-model="pwdModalOpen" title="修改密码" width="sm">
       <form class="space-y-3" @submit.prevent="submitChangePassword">
         <div>
           <label class="label">原密码</label>

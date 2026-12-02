@@ -396,7 +396,8 @@ function onVisibilityChange(): void {
 }
 
 function connectSocket(id: number): void {
-  if (socket || unmounted || !getToken()) return
+  const wsToken = getToken()
+  if (socket || unmounted || !wsToken) return
   try {
     const ws = new WebSocket(buildWebSocketUrl(`/ws/executions/${id}`))
     socket = ws
@@ -434,7 +435,13 @@ function connectSocket(id: number): void {
       live.value = false
       // 鉴权失败 / 无权限 / 执行不存在时重连也不会成功，交给页面手动刷新或重新登录。
       if (event.code === 4401) {
-        notifyAuthExpired()
+        const latest = getToken()
+        if (latest && latest !== wsToken) {
+          reconnectAttempts = 0
+          connectSocket(id)
+          return
+        }
+        notifyAuthExpired(wsToken)
         clearFallback()
         return
       }

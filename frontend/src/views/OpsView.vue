@@ -160,13 +160,17 @@ function statsQuery(): { since?: string; all_time?: boolean } {
   return { since: new Date(Date.now() - days * 86_400_000).toISOString() }
 }
 
+let statsLoadSeq = 0
+
 async function loadStats(): Promise<void> {
+  const seq = ++statsLoadSeq
   const query = statsQuery()
   const [overviewData, factsData, datasetData] = await Promise.all([
     api.stats.overview(query),
     api.stats.facts(query),
     api.stats.datasets(),
   ])
+  if (seq !== statsLoadSeq) return
   overview.value = overviewData
   factStats.value = factsData
   datasets.value = datasetData
@@ -259,12 +263,18 @@ async function refreshFactCases(): Promise<void> {
   }
 }
 
+let caseFactsSeq = 0
+
 async function loadCaseFacts(): Promise<void> {
-  if (factCaseId.value === null) {
+  const seq = ++caseFactsSeq
+  const targetId = factCaseId.value
+  if (targetId === null) {
     factRows.value = []
     return
   }
-  factRows.value = await api.cases.facts(factCaseId.value)
+  const rows = await api.cases.facts(targetId)
+  if (seq !== caseFactsSeq || factCaseId.value !== targetId) return
+  factRows.value = rows
 }
 
 const factDialogOpen = ref(false)

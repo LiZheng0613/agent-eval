@@ -217,15 +217,21 @@ async function refreshTemplates(): Promise<void> {
   if (await loadTemplates()) toast.success('刷新成功')
 }
 
+let detailLoadSeq = 0
+
 async function loadDetail(templateId: number): Promise<void> {
+  const seq = ++detailLoadSeq
   loadingDetail.value = true
   try {
-    detail.value = await api.prompts.get(templateId)
+    const fetched = await api.prompts.get(templateId)
+    if (seq !== detailLoadSeq) return
+    detail.value = fetched
   } catch (exc) {
+    if (seq !== detailLoadSeq) return
     toast.error(errorMessage(exc))
     detail.value = null
   } finally {
-    loadingDetail.value = false
+    if (seq === detailLoadSeq) loadingDetail.value = false
   }
 }
 

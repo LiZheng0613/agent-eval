@@ -579,7 +579,10 @@ async function loadAllCasesForDebug(): Promise<TestCase[]> {
   return fetchAllPages((page) => api.cases.list({ page, page_size: 200 }), 200)
 }
 
+let debugOpenSeq = 0
+
 async function openDebug(item: Environment): Promise<void> {
+  const seq = ++debugOpenSeq
   debugEnv.value = item
   debugCases.value = []
   debugCaseId.value = null
@@ -590,6 +593,7 @@ async function openDebug(item: Environment): Promise<void> {
   debugLoadingCases.value = true
   try {
     const all = await loadAllCasesForDebug()
+    if (seq !== debugOpenSeq) return
     debugCases.value = all.sort((a, b) => {
       // 绑定当前环境的用例排前面作为默认首选，其余用例仍全部可选
       const aBound = a.environment_id === item.id ? 0 : 1
@@ -601,9 +605,10 @@ async function openDebug(item: Environment): Promise<void> {
       applyDebugCase()
     }
   } catch (exc) {
+    if (seq !== debugOpenSeq) return
     debugError.value = errorMessage(exc)
   } finally {
-    debugLoadingCases.value = false
+    if (seq === debugOpenSeq) debugLoadingCases.value = false
   }
 }
 

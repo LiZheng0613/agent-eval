@@ -108,6 +108,15 @@ def install_origin_guard(app: FastAPI) -> None:
                         },
                     )
             expected_token = (settings.mcp_auth_token or "").strip()
+            if not expected_token and settings.is_production:
+                logger.warning("生产环境未配置 MCP_AUTH_TOKEN，拒绝无鉴权 MCP 请求")
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "code": "MCP_TOKEN_REQUIRED",
+                        "message": "生产环境访问 MCP 必须配置 MCP_AUTH_TOKEN",
+                    },
+                )
             if expected_token:
                 auth_header = (request.headers.get("authorization") or "").strip()
                 provided = (

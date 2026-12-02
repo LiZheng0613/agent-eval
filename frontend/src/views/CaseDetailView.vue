@@ -313,9 +313,15 @@ const reviewActionLabel = computed(() => {
 async function loadOptions(): Promise<void> {
   try {
     const [envPage, templatePage, modelPage] = await Promise.all([
-      api.environments.list({ page_size: 200 }),
-      api.prompts.list({ page_size: 200 }),
-      api.models.list({ page_size: 200 }),
+      auth.can('environment:read')
+        ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
+        : Promise.resolve({ items: [] as Environment[] }),
+      auth.can('prompt:read')
+        ? api.prompts.list({ page_size: 200 }).catch(() => ({ items: [] as PromptListItem[] }))
+        : Promise.resolve({ items: [] as PromptListItem[] }),
+      auth.can('model:read')
+        ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
+        : Promise.resolve({ items: [] as ModelConfig[] }),
     ])
     environments.value = envPage.items
     templates.value = templatePage.items
@@ -573,7 +579,7 @@ async function exportHistory(format: 'xlsx' | 'jsonl'): Promise<void> {
   if (!current || historyExporting.value) return
   historyExporting.value = true
   try {
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[T:-]/g, '')
     await api.cases.exportHistory(current.id, `case_${current.code}_history_${stamp}.${format}`, {
       format,
       include_sandbox: historyIncludeSandbox.value,

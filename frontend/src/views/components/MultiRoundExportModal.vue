@@ -49,7 +49,7 @@ async function exportRounds(): Promise<void> {
   if (!task || exporting.value) return
   exporting.value = true
   try {
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[T:-]/g, '')
     await api.tasks.exportRounds(task.id, `${task.code}_rounds_${stamp}.${form.format}`, {
       format: form.format,
       round_scope: form.round_scope,

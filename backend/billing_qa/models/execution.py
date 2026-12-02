@@ -26,6 +26,7 @@ class ExecutionRecord(Base):
     __tablename__ = "execution_record"
     __table_args__ = (
         Index("ix_execution_case_started", "case_id", "started_at"),
+        Index("ix_execution_case_id", "case_id", "id"),
         Index("ix_execution_task_status", "task_id", "status"),
         Index("ix_execution_trace_uid", "trace_uid", unique=True),
         # 「每用例最新一次」（max(id) GROUP BY case_id）与单用例 top-1 的

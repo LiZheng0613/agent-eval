@@ -86,6 +86,10 @@ def _merge_frame(
     _deep_merge(result.merged_metadata, payload)
 
 
+_MAX_CONTENT_CHARS = 2_000_000
+_MAX_EVENT_BUFFER_CHARS = 4_000_000
+
+
 async def consume_sse(response: Any, started_at: float) -> SseResult:
     """消费 httpx 流式响应。
 
@@ -93,19 +97,31 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
     """
     result = SseResult()
     data_buffer: list[str] = []
+    data_buffer_chars = 0
+    content_chars = 0
     event_name: str | None = None
     content_parts: list[str] = []
     head_frames: list[Any] = []
     tail_frames: deque[Any] = deque(maxlen=MAX_FRAMES - _HEAD_KEEP_FRAMES)
     raw_lines_buf: deque[str] = deque(maxlen=MAX_FRAMES)
 
+    def append_content(text: str) -> None:
+        nonlocal content_chars
+        if content_chars >= _MAX_CONTENT_CHARS:
+            return
+        remaining = _MAX_CONTENT_CHARS - content_chars
+        piece = text[:remaining] if len(text) > remaining else text
+        content_chars += len(piece)
+        _append_content(result, content_parts, piece, started_at)
+
     def dispatch() -> None:
-        nonlocal data_buffer, event_name
+        nonlocal data_buffer, data_buffer_chars, event_name
         if not data_buffer:
             event_name = None
             return
         raw_joined = "\n".join(data_buffer)
         data_buffer = []
+        data_buffer_chars = 0
         current_event = event_name
         event_name = None
         trimmed = raw_joined.strip()
@@ -120,14 +136,14 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
         if not isinstance(payload, dict):
             text = payload if isinstance(payload, str) else str(payload)
             if text and current_event not in {"metadata", "meta"}:
-                _append_content(result, content_parts, text, started_at)
+                append_content(text)
             raw_lines_buf.append(trimmed)
             return
         raw_lines_buf.append(trimmed)
         _merge_frame(result, payload, head_frames=head_frames, tail_frames=tail_frames)
         delta = _extract_delta_text(payload)
         if delta and current_event not in {"metadata", "meta"}:
-            _append_content(result, content_parts, delta, started_at)
+            append_content(delta)
 
     async for line in response.aiter_lines():
         if line == "":
@@ -139,7 +155,9 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
         if line.startswith("data:"):
             # WHATWG SSE 规范：仅剥离冒号后的至多一个空格，保留正文前导空白
             value = line[6:] if line.startswith("data: ") else line[5:]
-            data_buffer.append(value)
+            if data_buffer_chars < _MAX_EVENT_BUFFER_CHARS:
+                data_buffer.append(value)
+                data_buffer_chars += len(value)
         elif line.startswith("event:"):
             event_name = line[6:].strip()
         elif line.startswith(("id:", "retry:")):
@@ -149,7 +167,9 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
             stripped_line = line.strip()
             if data_buffer and stripped_line.startswith("{"):
                 dispatch()
-            data_buffer.append(stripped_line)
+            if data_buffer_chars < _MAX_EVENT_BUFFER_CHARS:
+                data_buffer.append(stripped_line)
+                data_buffer_chars += len(stripped_line)
             if stripped_line.startswith("{") and stripped_line.endswith("}"):
                 dispatch()
     dispatch()

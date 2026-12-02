@@ -135,9 +135,20 @@ preflight_check() {
             echo "[ERROR] 生产环境拒绝使用默认 SECRET_KEY，请先在 ${ENV_FILE} 中生成强随机密钥。" >&2
             exit 1
         fi
-        if [[ "${POSTGRES_PASSWORD:-}" == CHANGE_ME* || "${REDIS_PASSWORD:-}" == CHANGE_ME* || "${ADMIN_PASSWORD:-}" == CHANGE_ME* ]]; then
-            echo "[ERROR] 检测到 ${ENV_FILE} 中仍存在 CHANGE_ME_* 占位密码，请全部替换后再发布。" >&2
+        if [[ "${ADMIN_PASSWORD:-}" == CHANGE_ME* ]]; then
+            echo "[ERROR] 检测到 ${ENV_FILE} 中 ADMIN_PASSWORD 仍为占位值，请替换后再发布。" >&2
             exit 1
+        fi
+        if [[ "${EXTERNAL_DB}" == "true" ]]; then
+            if [[ -z "${DATABASE_URL:-}" || -z "${REDIS_URL:-}" ]]; then
+                echo "[ERROR] --external-db 模式下必须在 ${ENV_FILE} 中配置 DATABASE_URL 与 REDIS_URL。" >&2
+                exit 1
+            fi
+        else
+            if [[ -z "${POSTGRES_PASSWORD:-}" || "${POSTGRES_PASSWORD}" == CHANGE_ME* || -z "${REDIS_PASSWORD:-}" || "${REDIS_PASSWORD}" == CHANGE_ME* ]]; then
+                echo "[ERROR] 内置数据库模式下必须设置非占位的 POSTGRES_PASSWORD 与 REDIS_PASSWORD。" >&2
+                exit 1
+            fi
         fi
     fi
     "${COMPOSE[@]}" config --quiet

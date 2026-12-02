@@ -135,39 +135,43 @@ def _parse_cell(key: str, value: Any) -> Any:
 
 def parse_excel(content: bytes) -> list[dict[str, Any]]:
     try:
-        workbook = load_workbook(BytesIO(content), data_only=True)
+        workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
     except Exception as exc:
         raise ValidationError(f"无法解析 Excel 文件: {exc}") from exc
-    sheet = workbook.active
-    rows = list(sheet.iter_rows(values_only=True))
-    if not rows:
-        raise ValidationError("Excel 内容为空")
-    header = [str(cell).strip() if cell is not None else "" for cell in rows[0]]
-    label_to_key = {label: key for key, label in EXCEL_COLUMNS}
-    key_to_index: dict[str, int] = {}
-    for index, label in enumerate(header):
-        key = label_to_key.get(label)
-        if key is None:
-            # 允许直接使用英文字段名
-            key = label if label in {item[0] for item in EXCEL_COLUMNS} else None
-        if key:
-            key_to_index[key] = index
-    if "code" not in key_to_index or "case_type" not in key_to_index:
-        raise ValidationError("Excel 缺少必需列：用例编号 / 用例类型")
+    try:
+        sheet = workbook.active
+        row_iter = sheet.iter_rows(values_only=True)
+        first_row = next(row_iter, None)
+        if first_row is None:
+            raise ValidationError("Excel 内容为空")
+        header = [str(cell).strip() if cell is not None else "" for cell in first_row]
+        label_to_key = {label: key for key, label in EXCEL_COLUMNS}
+        key_to_index: dict[str, int] = {}
+        for index, label in enumerate(header):
+            key = label_to_key.get(label)
+            if key is None:
+                # 允许直接使用英文字段名
+                key = label if label in {item[0] for item in EXCEL_COLUMNS} else None
+            if key:
+                key_to_index[key] = index
+        if "code" not in key_to_index or "case_type" not in key_to_index:
+            raise ValidationError("Excel 缺少必需列：用例编号 / 用例类型")
 
-    records: list[dict[str, Any]] = []
-    for row_index, row in enumerate(rows[1:], start=2):
-        if not any(cell is not None and str(cell).strip() for cell in row):
-            continue
-        item: dict[str, Any] = {}
-        for key, index in key_to_index.items():
-            if index < len(row):
-                value = _parse_cell(key, row[index])
-                if value is not None:
-                    item[key] = value
-        item["__row__"] = row_index
-        records.append(item)
-    return records
+        records: list[dict[str, Any]] = []
+        for row_index, row in enumerate(row_iter, start=2):
+            if not any(cell is not None and str(cell).strip() for cell in row):
+                continue
+            item: dict[str, Any] = {}
+            for key, index in key_to_index.items():
+                if index < len(row):
+                    value = _parse_cell(key, row[index])
+                    if value is not None:
+                        item[key] = value
+            item["__row__"] = row_index
+            records.append(item)
+        return records
+    finally:
+        workbook.close()
 
 
 def parse_json(content: bytes) -> list[dict[str, Any]]:

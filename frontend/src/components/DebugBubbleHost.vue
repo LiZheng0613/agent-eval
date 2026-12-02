@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AnimatedNumber from './AnimatedNumber.vue'
 import { api } from '../api'
 import { router } from '../router'
@@ -24,14 +24,26 @@ const expanded = ref(false)
 const now = ref(Date.now())
 let timer: number | null = null
 
-onMounted(() => {
-  timer = window.setInterval(() => {
+function syncTicker(active: boolean): void {
+  if (active && timer === null) {
     now.value = Date.now()
-  }, 1000)
-})
+    timer = window.setInterval(() => {
+      now.value = Date.now()
+    }, 1000)
+  } else if (!active && timer !== null) {
+    window.clearInterval(timer)
+    timer = null
+  }
+}
+
+watch(
+  () => debug.tasks.length > 0,
+  (active) => syncTicker(active),
+  { immediate: true },
+)
 
 onBeforeUnmount(() => {
-  if (timer !== null) window.clearInterval(timer)
+  syncTicker(false)
 })
 
 /**

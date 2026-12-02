@@ -27,6 +27,9 @@ services:
 
   mock-llm:
     image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
     restart: unless-stopped
     command: ["mock-llm"]
     environment:
@@ -37,6 +40,9 @@ services:
 
   mock-target:
     image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
     restart: unless-stopped
     command: ["mock-target"]
     environment:
@@ -47,6 +53,9 @@ services:
 
   mock-capability:
     image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
     restart: unless-stopped
     command: ["mock-capability"]
     environment:

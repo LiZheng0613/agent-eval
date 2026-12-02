@@ -135,14 +135,14 @@ async function selectRole(roleId: number): Promise<void> {
 }
 
 function toggleCode(code: string): void {
-  if (isAdminRole.value) return
+  if (isReadOnly.value) return
   selectedCodes.value = isChecked(code)
     ? selectedCodes.value.filter((item) => item !== code)
     : [...selectedCodes.value, code]
 }
 
 function toggleGroup(modules: string[]): void {
-  if (isAdminRole.value) return
+  if (isReadOnly.value) return
   const items = permissions.value.filter((item) => modules.includes(item.module))
   const allChecked = items.every((item) => selectedCodes.value.includes(item.code))
   const codes = new Set(items.map((item) => item.code))
@@ -152,7 +152,7 @@ function toggleGroup(modules: string[]): void {
 }
 
 async function save(): Promise<void> {
-  if (!selectedRole.value || isAdminRole.value) return
+  if (!selectedRole.value || isReadOnly.value) return
   saving.value = true
   try {
     const detail = await api.roles.setPermissions(
@@ -202,7 +202,7 @@ onMounted(async () => {
         配置内置角色的权限边界。保存后，关联用户的现有会话立即失效。
       </p>
     </div>
-    <div class="flex items-center gap-2">
+    <div v-if="canWriteRole" class="flex items-center gap-2">
       <button class="btn" @click="copyRole">复制角色</button>
       <button class="btn-primary" @click="toast.info('新建角色：后续可接入创建表单')">新建角色</button>
     </div>

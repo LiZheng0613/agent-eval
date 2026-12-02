@@ -88,6 +88,8 @@ class BatchScheduler:
         self._retry_origin: dict[int, tuple[str, str, str | None]] = {}
         # 运行态配置热更新唤醒事件：接口改库后立即触发本机刷新，不等 5s 轮询周期。
         self._runtime_wake_events: dict[int, asyncio.Event] = {}
+        # 标记由失锁退让主动取消的任务，避免与人工终止混淆而误杀共享状态与重试队列。
+        self._stepping_down: set[int] = set()
         self._shutting_down = False
 
     def notify_runtime_config(self, task_id: int) -> None:
@@ -110,15 +112,23 @@ class BatchScheduler:
             self._progress_locks[task_id] = lock
         return lock
 
+    @staticmethod
+    def _is_lock_idle(lock: asyncio.Lock) -> bool:
+        """锁未持有且无排队等待者时才可视为空闲，避免并发等待者持有旧锁引用导致互斥失效。"""
+        if lock.locked():
+            return False
+        waiters = getattr(lock, "_waiters", None)
+        return not waiters
+
     def _cleanup_locks(self, task_id: int) -> None:
         """任务结束后清理空闲锁，防止长周期运行字典无界增长。"""
         if self.is_running(task_id):
             return
         lock = self._locks.get(task_id)
-        if lock is not None and not lock.locked():
+        if lock is not None and self._is_lock_idle(lock):
             self._locks.pop(task_id, None)
         plock = self._progress_locks.get(task_id)
-        if plock is not None and not plock.locked():
+        if plock is not None and self._is_lock_idle(plock):
             self._progress_locks.pop(task_id, None)
 
     def is_running(self, task_id: int) -> bool:
@@ -138,19 +148,23 @@ class BatchScheduler:
         """当前排队中或执行中的单用例重试 id（只反映本进程缓存）。"""
         return sorted(self._retry_cases.get(task_id, set()))
 
-    async def retrying_case_ids_db(self, task_id: int) -> list[int]:
-        """从持久化队列读取活跃重试（跨实例可见）。"""
-        async with SessionLocal() as db:
-            rows = (
-                await db.execute(
-                    select(CaseRetryRequest.case_id)
-                    .where(
-                        CaseRetryRequest.task_id == task_id,
-                        CaseRetryRequest.status.in_(["QUEUED", "RUNNING"]),
-                    )
-                    .order_by(CaseRetryRequest.case_id)
-                )
-            ).scalars().all()
+    async def retrying_case_ids_db(
+        self, task_id: int, db: AsyncSession | None = None
+    ) -> list[int]:
+        """从持久化队列读取活跃重试（跨实例可见）；优先复用调用方已持有的 db 会话避免连接池死锁。"""
+        stmt = (
+            select(CaseRetryRequest.case_id)
+            .where(
+                CaseRetryRequest.task_id == task_id,
+                CaseRetryRequest.status.in_(["QUEUED", "RUNNING"]),
+            )
+            .order_by(CaseRetryRequest.case_id)
+        )
+        if db is not None:
+            rows = (await db.execute(stmt)).scalars().all()
+            return [int(item) for item in rows]
+        async with SessionLocal() as session:
+            rows = (await session.execute(stmt)).scalars().all()
         return [int(item) for item in rows]
 
     @staticmethod
@@ -1450,14 +1464,15 @@ class BatchScheduler:
         """运行锁/租约丢失时的本地安全退让：只取消本机 worker，不污染共享控制面或 DB 状态。"""
         if self._run_tokens.get(task_id) != token:
             return
+        self._stepping_down.add(task_id)
         worker = self._workers.get(task_id)
         if worker is not None and not worker.done():
             worker.cancel()
 
     async def _heartbeat(self, task_id: int, token: str) -> None:
         """持续续租任务运行锁与数据库租约；失锁时仅本机退让，绝不误杀新持有方。"""
-        ttl = settings.task_run_lock_ttl_seconds
-        interval = max(5.0, ttl / 3)
+        ttl = max(3.0, float(settings.task_run_lock_ttl_seconds))
+        interval = max(1.0, ttl / 3.0)
         consecutive_errors = 0
         while True:
             await asyncio.sleep(interval)
@@ -1465,24 +1480,26 @@ class BatchScheduler:
                 renewed = await control_store.renew_lock(
                     self._task_lock_name(task_id), token, ttl
                 )
-            except ControlStoreError as exc:
+                lease_ok = await self._renew_run_lease(task_id, token)
+            except (ControlStoreError, Exception) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 consecutive_errors += 1
                 logger.warning(
-                    "任务运行锁续租遇到瞬时异常（第 %d/3 次）task=%s: %s",
+                    "任务运行锁/租约续租遇到瞬时异常（第 %d/3 次）task=%s: %s",
                     consecutive_errors,
                     task_id,
                     exc,
                 )
                 if consecutive_errors >= 3:
                     logger.error(
-                        "任务运行锁连续 3 次续租失败，本机安全退让以防脑裂 task=%s",
+                        "任务运行锁/租约连续 3 次续租失败，本机安全退让以防脑裂 task=%s",
                         task_id,
                     )
                     await self._step_down_local(task_id, token)
                     return
                 continue
             consecutive_errors = 0
-            lease_ok = await self._renew_run_lease(task_id, token)
             if not renewed or not lease_ok:
                 logger.error(
                     "任务运行锁/租约已易主或失效，本机安全退让 task=%s",
@@ -1594,7 +1611,8 @@ class BatchScheduler:
                             cases.discard(case_id)
                     # 进程优雅停机或失锁退让导致的取消不得改写共享队列状态：
                     # 确保重启或新持有方可继续/重新消费。
-                    if not (case_cancelled and self._shutting_down):
+                    stepping_down = task_id in self._stepping_down
+                    if not (case_cancelled and (self._shutting_down or stepping_down)):
                         lease_ours = run_token is None or await self._owns_run_lease(
                             task_id, run_token
                         )
@@ -1608,8 +1626,8 @@ class BatchScheduler:
                                 task_id, case_id, request_status
                             )
         except asyncio.CancelledError:
-            shutting_down = self._shutting_down
-            # 失锁退让（run_token 不匹配）时不向共享状态写 ABORTED
+            shutting_down = self._shutting_down or (task_id in self._stepping_down)
+            # 失锁退让或停机时不向共享状态写 ABORTED
             cancelled = not shutting_down
             raise
         finally:
@@ -1622,11 +1640,12 @@ class BatchScheduler:
                         need_next_round = await self._close_case_retries(
                             task_id,
                             cancelled=cancelled,
-                            shutting_down=shutting_down,
+                            shutting_down=shutting_down or (task_id in self._stepping_down),
                             run_token=run_token,
                             heartbeat=heartbeat,
                         )
             finally:
+                self._stepping_down.discard(task_id)
                 if heartbeat is not None:
                     heartbeat.cancel()
                     await asyncio.gather(heartbeat, return_exceptions=True)

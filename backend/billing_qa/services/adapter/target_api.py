@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import os
 import shutil
 import ssl
@@ -17,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from billing_qa.core.config import settings
 from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.exceptions import TargetApiError
 from billing_qa.core.logging import get_logger
@@ -406,7 +408,9 @@ class TargetApiAdapter:
                     **stream_kwargs,
                 ) as response:
                     if response.status_code >= 400:
-                        text = await response.aread()
+                        text = await _read_bounded(
+                            response, _MAX_ERROR_SNIPPET_BYTES, truncate=True
+                        )
                         raise TargetApiError(
                             f"被测接口返回 HTTP {response.status_code}: "
                             f"{text.decode('utf-8', 'ignore')[:300]}",
@@ -414,7 +418,18 @@ class TargetApiAdapter:
                         )
                     content_type = response.headers.get("content-type", "")
                     if self.env.is_stream or "text/event-stream" in content_type:
-                        sse_result = await consume_sse(response, started)
+                        total_stream_timeout = max(
+                            float(self.env.timeout_seconds or settings.http_timeout_seconds) * 4.0,
+                            180.0,
+                        )
+                        try:
+                            async with asyncio.timeout(total_stream_timeout):
+                                sse_result = await consume_sse(response, started)
+                        except TimeoutError:
+                            raise TargetApiError(
+                                f"SSE 流式响应总耗时超过上限 ({int(total_stream_timeout)}s)",
+                                retryable=True,
+                            ) from None
                         latency = round((time.perf_counter() - started) * 1000, 2)
                         if not sse_result.frames and not sse_result.content:
                             raise TargetApiError(
@@ -457,10 +472,10 @@ class TargetApiAdapter:
                                 "extraction": extraction_trace or None,
                             },
                         )
-                    text = await response.aread()
+                    text = await _read_bounded(response, _MAX_RESPONSE_BYTES)
                     latency = round((time.perf_counter() - started) * 1000, 2)
                     try:
-                        payload = response.json()
+                        payload = json.loads(text)
                     except ValueError:
                         decoded = text.decode("utf-8", "ignore")
                         if decoded.lstrip().lower().startswith(("<!doctype", "<html")):
@@ -528,6 +543,31 @@ def basic_auth_header(username: str | None, password: str | None) -> str | None:
         return None
     raw = f"{username}:{password or ''}".encode()
     return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+_MAX_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MB 单次响应上限，防止异常大报文 OOM
+_MAX_ERROR_SNIPPET_BYTES = 64 * 1024
+
+
+async def _read_bounded(response: httpx.Response, max_bytes: int, *, truncate: bool = False) -> bytes:
+    """按字节上限流式读取响应体，防止畸形或超大报文撑爆内存。"""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        remaining = max_bytes - total
+        if len(chunk) > remaining:
+            if truncate:
+                chunks.append(chunk[: max(0, remaining)])
+                break
+            raise TargetApiError(
+                f"被测接口响应体超过上限（>{max_bytes // (1024 * 1024)} MB）",
+                retryable=False,
+            )
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:

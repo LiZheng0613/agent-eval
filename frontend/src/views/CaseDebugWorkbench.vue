@@ -113,9 +113,15 @@ async function loadAll(): Promise<void> {
   try {
     const [caseData, envPage, templatePage, modelPage] = await Promise.all([
       api.cases.get(id),
-      api.environments.list({ page_size: 200 }),
-      api.prompts.list({ page_size: 200 }),
-      api.models.list({ page_size: 200 }),
+      auth.can('environment:read')
+        ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
+        : Promise.resolve({ items: [] as Environment[] }),
+      auth.can('prompt:read')
+        ? api.prompts.list({ page_size: 200 }).catch(() => ({ items: [] as PromptListItem[] }))
+        : Promise.resolve({ items: [] as PromptListItem[] }),
+      auth.can('model:read')
+        ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
+        : Promise.resolve({ items: [] as ModelConfig[] }),
     ])
     if (seq !== loadSeq) return
     item.value = caseData

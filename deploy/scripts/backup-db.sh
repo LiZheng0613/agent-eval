@@ -50,10 +50,14 @@ case "${ACTION}" in
         fi
         echo "[WARN] 即将使用 ${DUMP_FILE} 覆盖恢复数据库 ${PG_DB}，先停止 backend 写入..."
         "${COMPOSE[@]}" stop backend || true
+        # 无论 pg_restore 成功与否，退出前都保证拉起 backend，避免服务长期停机
+        trap 'echo "[INFO] 重新启动 backend..."; "${COMPOSE[@]}" start backend || true' EXIT
+        restore_rc=0
         "${COMPOSE[@]}" exec -T postgres pg_restore \
-            -U "${PG_USER}" -d "${PG_DB}" --clean --if-exists --no-owner --no-privileges < "${DUMP_FILE}"
-        echo "[INFO] 数据库已恢复，重新启动 backend..."
-        "${COMPOSE[@]}" start backend
+            -U "${PG_USER}" -d "${PG_DB}" --clean --if-exists --no-owner --no-privileges < "${DUMP_FILE}" || restore_rc=$?
+        if [[ "${restore_rc}" -ne 0 ]]; then
+            echo "[WARN] pg_restore 退出码为 ${restore_rc}（部分场景为对象不存在或注释权限的良性警告），请结合上方输出确认恢复结果。" >&2
+        fi
         echo "[INFO] 恢复流程完成。"
         ;;
     *)

@@ -56,7 +56,12 @@ class EventBus:
         self._started = True
         client: aioredis.Redis | None = None
         try:
-            client = aioredis.from_url(settings.redis_url, decode_responses=True)
+            client = aioredis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=3.0,
+                health_check_interval=30,
+            )
             await client.ping()
         except Exception as exc:
             if client is not None:
@@ -128,17 +133,20 @@ class EventBus:
         if client is None:
             return
         try:
-            await client.publish(
-                self._channel,
-                json.dumps(
-                    {
-                        "origin": self._instance_id,
-                        "kind": kind,
-                        "key": key,
-                        "event": event,
-                    },
-                    ensure_ascii=False,
+            await asyncio.wait_for(
+                client.publish(
+                    self._channel,
+                    json.dumps(
+                        {
+                            "origin": self._instance_id,
+                            "kind": kind,
+                            "key": key,
+                            "event": event,
+                        },
+                        ensure_ascii=False,
+                    ),
                 ),
+                timeout=3.0,
             )
         except Exception as exc:
             logger.debug("事件总线 Redis 发布失败 kind=%s key=%s: %s", kind, key, exc)

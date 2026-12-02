@@ -98,7 +98,12 @@ class ControlStore:
             return
         self._checked = True
         try:
-            client = aioredis.from_url(settings.redis_url, decode_responses=True)
+            client = aioredis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=3.0,
+                socket_timeout=5.0,
+            )
             await client.ping()
             self._redis = client
             self._connected = True
@@ -353,8 +358,12 @@ class ControlStore:
             except Exception as exc:
                 self._connected = False
                 logger.warning("写入 Redis Token 吊销表失败，降级本地记录: %s", exc)
-        # 无论 Redis 是否成功，本地也保留一份短期吊销记录避免瞬断窗口回放
+        # 无论 Redis 是否成功，本地也保留一份短期吊销记录避免瞬断窗口回放；
+        # 先清理已过期条目，避免未过期的吊销 jti 被上限淘汰。
         now_mono = time.monotonic()
+        expired = [key for key, exp in self._revoked_jtis.items() if exp <= now_mono]
+        for key in expired:
+            self._revoked_jtis.pop(key, None)
         self._bounded_set(self._revoked_jtis, jti, now_mono + ttl)
 
     async def is_jti_revoked(self, jti: str) -> bool:

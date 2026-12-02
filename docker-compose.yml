@@ -18,13 +18,13 @@ x-backend-env: &backend-env
   POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
   POSTGRES_USER: ${POSTGRES_USER:-billingqa}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env.docker 中设置 POSTGRES_PASSWORD}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
   POSTGRES_DB: ${POSTGRES_DB:-batch_test}
   POSTGRES_MAINTENANCE_DB: ${POSTGRES_MAINTENANCE_DB:-postgres}
   POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-20}
   POSTGRES_POOL_RECYCLE: ${POSTGRES_POOL_RECYCLE:-1800}
   DATABASE_URL: ${DATABASE_URL:-}
-  REDIS_URL: "redis://:${REDIS_PASSWORD:?请在 .env.docker 中设置 REDIS_PASSWORD}@redis:6379/1"
+  REDIS_URL: "redis://:${REDIS_PASSWORD:-}@redis:6379/1"
   REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-batchtest:}
   SECRET_KEY: ${SECRET_KEY:?请在 .env.docker 中设置强随机 SECRET_KEY}
   JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
@@ -66,7 +66,7 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       POSTGRES_USER: ${POSTGRES_USER:-billingqa}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env.docker 中设置 POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: ${POSTGRES_DB:-batch_test}
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
     volumes:
@@ -86,11 +86,11 @@ services:
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      REDISCLI_AUTH: ${REDIS_PASSWORD:?请在 .env.docker 中设置 REDIS_PASSWORD}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
     command:
       - sh
       - -c
-      - exec redis-server --appendonly no --save "" --requirepass "$${REDISCLI_AUTH}"
+      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly no --save "" --requirepass "$${REDISCLI_AUTH}"'
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s

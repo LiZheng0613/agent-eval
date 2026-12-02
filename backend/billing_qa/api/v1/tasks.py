@@ -324,13 +324,13 @@ async def _chain_states(
 
 async def _active_run_statuses(
     db: AsyncSession, plan_ids: list[int]
-) -> dict[int, str]:
-    """计划行当前是否有运行中的派生批次（取最近一条 PENDING/RUNNING）。"""
+) -> dict[int, tuple[int, str]]:
+    """计划行当前是否有运行中的派生批次（取最近一条 PENDING/RUNNING 的 (run_id, status)）。"""
     if not plan_ids:
         return {}
     rows = (
         await db.execute(
-            select(BatchTask.schedule_source_id, BatchTask.status)
+            select(BatchTask.schedule_source_id, BatchTask.id, BatchTask.status)
             .where(
                 BatchTask.schedule_source_id.in_(plan_ids),
                 BatchTask.status.in_(
@@ -341,8 +341,8 @@ async def _active_run_statuses(
         )
     ).all()
     return {
-        int(source_id): str(status)
-        for source_id, status in rows
+        int(source_id): (int(run_id), str(status))
+        for source_id, run_id, status in rows
         if source_id is not None
     }
 
@@ -409,7 +409,7 @@ async def _task_out(db: AsyncSession, task: BatchTask, *, run_count: int = 0) ->
         unfinished_cases=counts.unfinished,
         retry_failed_targets=counts.retry_failed,
         retry_case_targets=counts.retry_case,
-        retrying_cases=await scheduler.retrying_case_ids_db(task.id),
+        retrying_cases=await scheduler.retrying_case_ids_db(task.id, db=db),
         chain_status=chain.status if chain else None,
         active_run_id=active_run_id,
         active_run_status=active_run_status,
@@ -506,7 +506,11 @@ async def list_tasks(
             if (
                 chain_states_all[meta.id].status
                 if meta.id in chain_states_all
-                else active_run_statuses.get(meta.id, meta.status)
+                else (
+                    active_run_statuses[meta.id][1]
+                    if meta.id in active_run_statuses
+                    else meta.status
+                )
             )
             == target
         ]
@@ -553,8 +557,18 @@ async def list_tasks(
             for source_id, count in count_rows
             if source_id is not None
         }
-    status_counts = await _case_status_counts(db, list(rows))
-    chain_states = await _chain_states(db, list(rows))
+    status_counts = await _case_status_counts(
+        db, [item for item in rows if not _is_plan(item)]
+    )
+    chain_states = (
+        {
+            int(item.id): chain_states_all[int(item.id)]
+            for item in rows
+            if int(item.id) in chain_states_all
+        }
+        if status is not None
+        else await _chain_states(db, list(rows))
+    )
     retrying_map = await scheduler.retrying_case_ids_map_db(
         db, [int(item.id) for item in rows]
     )
@@ -580,7 +594,11 @@ async def list_tasks(
                 active_run_id=(
                     chain_states[item.id].active_run_id
                     if item.id in chain_states
-                    else None
+                    else (
+                        active_run_statuses[item.id][0]
+                        if _is_plan(item) and item.id in active_run_statuses
+                        else None
+                    )
                 ),
                 chain_finished_rounds=(
                     chain_states[item.id].finished_rounds
@@ -588,8 +606,10 @@ async def list_tasks(
                     else 0
                 ),
                 active_run_status=(
-                    active_run_statuses.get(item.id)
-                    if _is_plan(item) and item.id not in chain_states
+                    active_run_statuses[item.id][1]
+                    if _is_plan(item)
+                    and item.id not in chain_states
+                    and item.id in active_run_statuses
                     else None
                 ),
             )
@@ -1016,7 +1036,12 @@ async def update_runtime_config(
         TaskStatus.PENDING.value,
         TaskStatus.SCHEDULED.value,
     }
-    if task.status not in allowed:
+    active_oneshot_multiround = (
+        task.schedule_type == TaskScheduleType.SCHEDULED.value
+        and bool(task.schedule_active)
+        and max(1, int(task.repeat_rounds or 1)) > 1
+    )
+    if task.status not in allowed and not active_oneshot_multiround:
         raise ConflictError("只有运行中/等待中的任务可以调整运行态配置")
     changes = payload.model_dump(exclude_unset=True, exclude_none=True)
     if not changes:
@@ -1288,7 +1313,7 @@ async def retry_candidates(
     """汇总当前批次中可单用例重试的条目，供前端「按状态勾选」。"""
     task = await _get_task(db, task_id)
     latest = await _latest_by_case(db, task_id)
-    retrying = set(await scheduler.retrying_case_ids_db(task_id))
+    retrying = set(await scheduler.retrying_case_ids_db(task_id, db=db))
     buckets: dict[str, list[int]] = {}
     for raw in task.case_ids or []:
         case_id = int(raw)
@@ -1336,7 +1361,7 @@ async def retry_cases(
         raise ConflictError("计划配置行不支持单用例重试，请在其历次执行中选择批次操作")
     if scheduler.is_batch_running(task_id):
         raise ConflictError("任务正在运行，无法发起单用例重试")
-    retrying = set(await scheduler.retrying_case_ids_db(task_id))
+    retrying = set(await scheduler.retrying_case_ids_db(task_id, db=db))
     if str(task.status) not in {
         TaskStatus.COMPLETED.value,
         TaskStatus.ABORTED.value,
@@ -1375,7 +1400,7 @@ async def retry_cases(
     return CaseRetryResult(
         accepted=accepted,
         skipped=skipped,
-        retrying_cases=await scheduler.retrying_case_ids_db(task_id),
+        retrying_cases=await scheduler.retrying_case_ids_db(task_id, db=db),
         message=f"已提交 {len(accepted)} 条用例重试{suffix}",
     )
 
@@ -1405,7 +1430,7 @@ async def retry_case(
         raise ConflictError("任务正在运行，无法发起单用例重试")
     if int(case_id) not in {int(item) for item in (task.case_ids or [])}:
         raise NotFoundError("该用例不在当前批次中")
-    retrying = set(await scheduler.retrying_case_ids_db(task_id))
+    retrying = set(await scheduler.retrying_case_ids_db(task_id, db=db))
     if str(task.status) not in {
         TaskStatus.COMPLETED.value,
         TaskStatus.ABORTED.value,
@@ -2227,6 +2252,10 @@ async def export_task_results(
         {int(case_id) for case_id in (task.case_ids or [])},
         limit=settings.report_near_history_count,
     )
+    # 释放请求级数据库事务，write_task_results_workbook 内部按游标短会话分批拉取，
+    # 避免长时间 Excel 生成占用连接池。
+    db.expunge_all()
+    await db.rollback()
     fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
     os.close(fd)
     try:
@@ -2234,7 +2263,7 @@ async def export_task_results(
             temp_path,
             task,
             metrics,
-            iter_task_result_rows(db, task, latest_per_case=latest_per_case),
+            iter_task_result_rows(None, task, latest_per_case=latest_per_case),
             environment_name=environment_name,
             scope_label=scope_label,
             exported_by=operator,
@@ -2249,7 +2278,6 @@ async def export_task_results(
         with contextlib.suppress(OSError):
             os.unlink(temp_path)
         raise
-    await db.rollback()
     return FileResponse(
         temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2374,13 +2402,17 @@ async def export_task_rounds(
     case_ids: set[int] = set()
     for chain_index, group in _group_chains(rounds).items():
         for item in group:
-            rows = await _collect_task_results(
-                db,
-                item,
-                latest_per_case=not include_attempts,
-                # JSONL 只需要聚合字段；行数据稍后按游标流式重读，避免跨轮常驻大 JSON。
-                compact=format == "jsonl",
-            )
+            # 按游标分批收集单轮结果，避免整轮 turns/judges 大 JSON 一次性拉入内存
+            rows = [
+                row
+                async for row in iter_task_result_rows(
+                    db,
+                    item,
+                    latest_per_case=not include_attempts,
+                    # JSONL 汇总阶段仅取聚合所需字段，随后的流式输出按游标输出完整不裁剪 JSON 行
+                    compact=format == "jsonl",
+                )
+            ]
             if not rows and item.status in ("PENDING", "RUNNING"):
                 continue  # 尚未产生结果的轮次不进入报表
             case_ids.update(row["case_id"] for row in rows if row.get("case_id") is not None)

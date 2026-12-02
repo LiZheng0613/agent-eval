@@ -41,13 +41,25 @@ export function setToken(token: string | null): void {
   }
 }
 
-/** 清理本地令牌并去重派发登录失效事件（并发 401 只通知一次）。 */
-export function notifyAuthExpired(): void {
-  const hadToken = Boolean(getToken())
+/**
+ * 清理本地令牌并去重派发登录失效事件（并发 401 只通知一次）。
+ * 若传入触发 401/4401 时的旧令牌，且当前已轮换为新令牌（如刚修改密码），则忽略过期通知。
+ */
+export function notifyAuthExpired(failedToken?: string | null): void {
+  const current = getToken()
+  if (failedToken && current && current !== failedToken) {
+    return
+  }
+  const hadToken = Boolean(current)
   setToken(null)
   if (hadToken) {
     window.dispatchEvent(new CustomEvent('auth:expired'))
   }
+}
+
+/** 令牌轮换（例如修改密码签发新 JWT）后通知在途 WebSocket 立即用新令牌重连。 */
+export function notifyTokenRotated(): void {
+  window.dispatchEvent(new CustomEvent('auth:token-rotated'))
 }
 
 function buildUrl(path: string, query?: Record<string, QueryValue>): string {
@@ -127,7 +139,7 @@ export async function request<T>(
   const payload = response.status === 204 ? null : await parseBody(response)
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login') {
-      notifyAuthExpired()
+      notifyAuthExpired(token)
     }
     throw extractError(response.status, payload)
   }

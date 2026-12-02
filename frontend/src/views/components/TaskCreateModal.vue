@@ -17,6 +17,7 @@ import {
   scheduleValidationError,
   toDatetimeLocal,
 } from '../../utils/schedule'
+import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
 import SelectButton from '../../components/SelectButton.vue'
 
@@ -30,6 +31,7 @@ const emit = defineEmits<{
   (e: 'created', task: BatchTask): void
 }>()
 
+const auth = useAuthStore()
 const toast = useToastStore()
 
 const cases = ref<TestCase[]>([])
@@ -75,6 +77,12 @@ const filteredCases = computed(() =>
   ),
 )
 
+const filteredActiveCount = computed(
+  () => filteredCases.value.filter((item) => item.status === 'ACTIVE').length,
+)
+
+const selectedCaseIdSet = computed(() => new Set(form.case_ids))
+
 async function loadAllCases(): Promise<TestCase[]> {
   return fetchAllPages((page) => api.cases.list({ page_size: 200, page }), 200)
 }
@@ -87,7 +95,9 @@ async function loadOptions(): Promise<void> {
   try {
     const [allCases, envPage] = await Promise.all([
       loadAllCases(),
-      api.environments.list({ page_size: 200 }),
+      auth.can('environment:read')
+        ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
+        : Promise.resolve({ items: [] as Environment[] }),
     ])
     if (seq !== optionsSeq) return
     cases.value = allCases
@@ -430,7 +440,7 @@ watch(
             <input v-model="caseKeyword" class="input !py-1.5 text-xs" placeholder="搜索编号 / 名称 / 标签（分号分隔多词）" />
             <div class="flex gap-2">
               <button class="btn-ghost btn-xs" @click="selectAllFiltered">
-                全选筛选结果（{{ filteredCases.filter((item) => item.status === 'ACTIVE').length }}）
+                全选筛选结果（{{ filteredActiveCount }}）
               </button>
               <button class="btn-ghost btn-xs" @click="clearSelected">清空</button>
             </div>
@@ -451,7 +461,7 @@ watch(
             <input
               type="checkbox"
               class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
-              :checked="form.case_ids.includes(item.id)"
+              :checked="selectedCaseIdSet.has(item.id)"
               :disabled="item.status !== 'ACTIVE'"
               :title="item.status === 'ACTIVE' ? '选择该用例' : '仅启用用例可批量执行'"
               @change="toggleCase(item)"

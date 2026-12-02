@@ -36,8 +36,33 @@ function scheduleReconnect(): void {
   }, delay)
 }
 
+function reconnectWithFreshToken(): void {
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  reconnectAttempts = 0
+  if (socket) {
+    socket.onopen = null
+    socket.onmessage = null
+    socket.onclose = null
+    socket.onerror = null
+    socket.close()
+    socket = null
+  }
+  connecting = false
+  if (handlers.size > 0 && getToken()) {
+    connect()
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('auth:token-rotated', reconnectWithFreshToken)
+}
+
 function connect(): void {
-  if (socket || connecting || handlers.size === 0 || !getToken()) return
+  const wsToken = getToken()
+  if (socket || connecting || handlers.size === 0 || !wsToken) return
   connecting = true
   try {
     const ws = new WebSocket(buildWebSocketUrl('/ws/tasks'))
@@ -69,9 +94,15 @@ function connect(): void {
         connecting = false
         socket = null
       }
-      // 4401=鉴权失效（触发登出不再死循环重连），4403=无任务读权限（停止重连）
+      // 4401=鉴权失效（若是旧令牌被改密轮换则用新令牌重连，否则触发登出），4403=无任务读权限
       if (event.code === 4401) {
-        notifyAuthExpired()
+        const latest = getToken()
+        if (latest && latest !== wsToken) {
+          reconnectAttempts = 0
+          connect()
+          return
+        }
+        notifyAuthExpired(wsToken)
         return
       }
       if (event.code === 4403) return

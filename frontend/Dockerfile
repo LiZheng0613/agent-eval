@@ -30,6 +30,12 @@ ENV TZ=Asia/Shanghai \
     BACKEND_UPSTREAM=backend:8000 \
     NGINX_ENVSUBST_FILTER=BACKEND_UPSTREAM
 
+USER root
+RUN apk add --no-cache tzdata && \
+    cp "/usr/share/zoneinfo/${TZ}" /etc/localtime && \
+    echo "${TZ}" > /etc/timezone
+USER nginx
+
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
 

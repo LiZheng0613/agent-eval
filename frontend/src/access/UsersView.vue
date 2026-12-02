@@ -353,18 +353,20 @@ async function copyTempPassword(): Promise<void> {
 
 let searchTimer: number | undefined
 
+function reloadFromFirstPage(): void {
+  if (page.value !== 1) {
+    page.value = 1
+    return
+  }
+  void loadUsers()
+}
+
 watch(keyword, () => {
   window.clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => {
-    page.value = 1
-    void loadUsers()
-  }, 300)
+  searchTimer = window.setTimeout(reloadFromFirstPage, 300)
 })
 
-watch([statusFilter, roleFilter], () => {
-  page.value = 1
-  void loadUsers()
-})
+watch([statusFilter, roleFilter], reloadFromFirstPage)
 
 watch(page, () => void loadUsers())
 
@@ -374,6 +376,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.clearTimeout(searchTimer)
   document.removeEventListener('keydown', onKeydown)
 })
 </script>

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,18 +15,49 @@ _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ENV_FILES = (str(_BACKEND_DIR / ".env"), ".env")
 
 
-def _with_driver(url: str, driver: str) -> str:
-    """把 PostgreSQL 连接串统一成指定驱动的形式。"""
-    target = f"postgresql+{driver}://"
-    if url.startswith(target):
+def _normalize_ssl_query(url: str, driver: str) -> str:
+    """在 asyncpg (ssl=) 与 psycopg/libpq (sslmode=) 之间自动转换 TLS 查询参数。"""
+    parts = urlsplit(url)
+    if not parts.query:
         return url
-    if url.startswith("postgresql://"):
-        return target + url[len("postgresql://") :]
-    for current in ("asyncpg", "psycopg", "psycopg2"):
-        prefix = f"postgresql+{current}://"
-        if url.startswith(prefix):
-            return target + url[len(prefix) :]
-    return url
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    keys = {k.lower() for k, _ in pairs}
+    changed = False
+    new_pairs: list[tuple[str, str]] = []
+    for k, v in pairs:
+        kl = k.lower()
+        if driver == "asyncpg" and kl == "sslmode":
+            changed = True
+            if "ssl" not in keys:
+                new_pairs.append(("ssl", v))
+                keys.add("ssl")
+        elif driver in {"psycopg", "psycopg2"} and kl == "ssl":
+            changed = True
+            if "sslmode" not in keys:
+                new_pairs.append(("sslmode", v))
+                keys.add("sslmode")
+        else:
+            new_pairs.append((k, v))
+    if not changed:
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(new_pairs), parts.fragment))
+
+
+def _with_driver(url: str, driver: str) -> str:
+    """把 PostgreSQL 连接串统一成指定驱动的形式，并兼容 SSL 参数差异。"""
+    target = f"postgresql+{driver}://"
+    rewritten = url
+    if url.startswith(target):
+        rewritten = url
+    elif url.startswith("postgresql://"):
+        rewritten = target + url[len("postgresql://") :]
+    else:
+        for current in ("asyncpg", "psycopg", "psycopg2"):
+            prefix = f"postgresql+{current}://"
+            if url.startswith(prefix):
+                rewritten = target + url[len(prefix) :]
+                break
+    return _normalize_ssl_query(rewritten, driver)
 
 
 class Settings(BaseSettings):
@@ -150,6 +181,10 @@ class Settings(BaseSettings):
     report_near_history_count: int = 10
 
     # ---------- 派生属性 ----------
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() in {"prod", "production"}
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]

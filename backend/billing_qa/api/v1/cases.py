@@ -236,49 +236,89 @@ def _validate_merged_case(
 # ---------------------------------------------------------------------- #
 # 基础工具
 # ---------------------------------------------------------------------- #
-async def _get_case(db: AsyncSession, case_id: int, *, include_deleted: bool = False) -> TestCase:
-    case = await db.get(TestCase, case_id)
+async def _get_case(
+    db: AsyncSession,
+    case_id: int,
+    *,
+    include_deleted: bool = False,
+    for_update: bool = False,
+) -> TestCase:
+    if for_update:
+        stmt = select(TestCase).where(TestCase.id == case_id).with_for_update()
+        case = (await db.execute(stmt)).scalar_one_or_none()
+    else:
+        case = await db.get(TestCase, case_id)
     if case is None or (case.deleted_at is not None and not include_deleted):
         raise NotFoundError("测试用例不存在或已删除")
     return case
 
 
 async def _ensure_case_exists(db: AsyncSession, case_id: int) -> None:
-    """存在性探针：分页/趋势等只判存在的端点避免整行加载大 JSON 列。"""
-    if await db.scalar(select(TestCase.id).where(TestCase.id == case_id)) is None:
+    """存在性探针：分页/趋势等只判存在的端点避免整行加载大 JSON 列，同时严格排除软删除记录。"""
+    exists_id = await db.scalar(
+        select(TestCase.id).where(
+            TestCase.id == case_id, TestCase.deleted_at.is_(None)
+        )
+    )
+    if exists_id is None:
         raise NotFoundError("测试用例不存在或已删除")
 
 
-async def _validate_references(db: AsyncSession, data: dict[str, Any]) -> None:
+async def _validate_references(
+    db: AsyncSession,
+    data: dict[str, Any],
+    *,
+    valid_env_ids: set[int] | None = None,
+    template_types: dict[int, str] | None = None,
+    model_roles: dict[int, str] | None = None,
+) -> None:
     environment_id = data.get("environment_id")
     if environment_id:
-        env = await db.get(Environment, environment_id)
-        if env is None:
-            raise ValidationError("指定的执行环境不存在")
+        env_id = int(environment_id)
+        if valid_env_ids is not None:
+            if env_id not in valid_env_ids:
+                raise ValidationError("指定的执行环境不存在")
+        else:
+            env_exists = await db.scalar(select(Environment.id).where(Environment.id == env_id))
+            if env_exists is None:
+                raise ValidationError("指定的执行环境不存在")
     simulator_id = data.get("simulator_template_id")
     if simulator_id:
-        # 只校验类型；noload 避免 selectin 拉取模板全部历史版本 content
-        # （该函数也运行在批量导入循环内，模板分散时会逐个放大）。
-        template = await db.get(
-            PromptTemplate,
-            simulator_id,
-            options=[noload(PromptTemplate.versions)],
-        )
-        if template is None or template.template_type != TemplateType.USER_SIMULATOR:
-            raise ValidationError("模拟器模板不存在或类型不匹配")
+        sim_id = int(simulator_id)
+        if template_types is not None:
+            if template_types.get(sim_id) != TemplateType.USER_SIMULATOR:
+                raise ValidationError("模拟器模板不存在或类型不匹配")
+        else:
+            template = await db.get(
+                PromptTemplate,
+                sim_id,
+                options=[noload(PromptTemplate.versions)],
+            )
+            if template is None or template.template_type != TemplateType.USER_SIMULATOR:
+                raise ValidationError("模拟器模板不存在或类型不匹配")
     judge_id = data.get("judge_template_id")
     if judge_id:
-        template = await db.get(
-            PromptTemplate,
-            judge_id,
-            options=[noload(PromptTemplate.versions)],
-        )
-        if template is None or template.template_type != TemplateType.LLM_JUDGE:
-            raise ValidationError("裁判模板不存在或类型不匹配")
+        jdg_id = int(judge_id)
+        if template_types is not None:
+            if template_types.get(jdg_id) != TemplateType.LLM_JUDGE:
+                raise ValidationError("裁判模板不存在或类型不匹配")
+        else:
+            template = await db.get(
+                PromptTemplate,
+                jdg_id,
+                options=[noload(PromptTemplate.versions)],
+            )
+            if template is None or template.template_type != TemplateType.LLM_JUDGE:
+                raise ValidationError("裁判模板不存在或类型不匹配")
     for model_id in data.get("judge_model_ids") or []:
-        model = await db.get(ModelConfig, int(model_id))
-        if model is None or model.role != ModelRole.JUDGE:
-            raise ValidationError(f"裁判模型 {model_id} 不存在或角色不匹配")
+        mid = int(model_id)
+        if model_roles is not None:
+            if model_roles.get(mid) != ModelRole.JUDGE:
+                raise ValidationError(f"裁判模型 {model_id} 不存在或角色不匹配")
+        else:
+            model = await db.get(ModelConfig, mid)
+            if model is None or model.role != ModelRole.JUDGE:
+                raise ValidationError(f"裁判模型 {model_id} 不存在或角色不匹配")
 
 
 def _validate_strategy(data: dict[str, Any]) -> None:
@@ -636,7 +676,9 @@ async def export_cases(
             "ids": id_list or None,
         },
     )
-    body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    body = await asyncio.to_thread(
+        json.dumps, payload, ensure_ascii=False, indent=2, default=str
+    )
     filename = f"test_cases_{exported_at.strftime('%Y%m%d_%H%M')}.json"
     return Response(
         content=body,
@@ -703,40 +745,104 @@ async def import_cases(
             model_codes.update(str(item).strip() for item in codes if str(item).strip())
 
     env_map: dict[str, int] = {}
+    valid_env_ids: set[int] = set()
     if env_codes:
-        env_map = {
-            str(code): int(env_id)
-            for env_id, code in (
-                await db.execute(
-                    select(Environment.id, Environment.code).where(
-                        Environment.code.in_(env_codes)
-                    )
+        for env_id, code in (
+            await db.execute(
+                select(Environment.id, Environment.code).where(
+                    Environment.code.in_(env_codes)
                 )
-            ).all()
-        }
+            )
+        ).all():
+            env_map[str(code)] = int(env_id)
+            valid_env_ids.add(int(env_id))
+    # 兼容直接按数字 ID 引用：收集文件里出现的显式 ID 并一次性预加载校验元数据
+    explicit_env_ids = {
+        int(rec["environment_id"])
+        for rec in records
+        if isinstance(rec.get("environment_id"), int) and rec["environment_id"] > 0
+    }
+    if explicit_env_ids - valid_env_ids:
+        valid_env_ids.update(
+            int(row_id)
+            for row_id in (
+                await db.execute(
+                    select(Environment.id).where(Environment.id.in_(explicit_env_ids))
+                )
+            ).scalars().all()
+        )
+
     template_map: dict[str, int] = {}
+    template_types: dict[int, str] = {}
     if template_codes:
-        template_map = {
-            str(code): int(template_id)
-            for template_id, code in (
-                await db.execute(
-                    select(PromptTemplate.id, PromptTemplate.code).where(
-                        PromptTemplate.code.in_(template_codes)
-                    )
+        for template_id, code, tpl_type in (
+            await db.execute(
+                select(
+                    PromptTemplate.id, PromptTemplate.code, PromptTemplate.template_type
+                ).where(PromptTemplate.code.in_(template_codes))
+            )
+        ).all():
+            tid = int(template_id)
+            template_map[str(code)] = tid
+            template_types[tid] = str(tpl_type)
+    explicit_tpl_ids = {
+        int(rec[field])
+        for rec in records
+        for field in ("simulator_template_id", "judge_template_id")
+        if isinstance(rec.get(field), int) and rec[field] > 0
+    }
+    if explicit_tpl_ids - set(template_types):
+        for tid, tpl_type in (
+            await db.execute(
+                select(PromptTemplate.id, PromptTemplate.template_type).where(
+                    PromptTemplate.id.in_(explicit_tpl_ids)
                 )
-            ).all()
-        }
+            )
+        ).all():
+            template_types[int(tid)] = str(tpl_type)
+
     model_map: dict[str, int] = {}
+    model_roles: dict[int, str] = {}
     if model_codes:
-        model_map = {
-            str(code): int(model_id)
-            for model_id, code in (
-                await db.execute(
-                    select(ModelConfig.id, ModelConfig.code).where(
-                        ModelConfig.code.in_(model_codes)
-                    )
+        for model_id, code, role in (
+            await db.execute(
+                select(ModelConfig.id, ModelConfig.code, ModelConfig.role).where(
+                    ModelConfig.code.in_(model_codes)
                 )
-            ).all()
+            )
+        ).all():
+            mid = int(model_id)
+            model_map[str(code)] = mid
+            model_roles[mid] = str(role)
+    explicit_model_ids = {
+        int(mid)
+        for rec in records
+        for mid in (rec.get("judge_model_ids") or [])
+        if isinstance(mid, int) and mid > 0
+    }
+    if explicit_model_ids - set(model_roles):
+        for mid, role in (
+            await db.execute(
+                select(ModelConfig.id, ModelConfig.role).where(
+                    ModelConfig.id.in_(explicit_model_ids)
+                )
+            )
+        ).all():
+            model_roles[int(mid)] = str(role)
+
+    # 一次性批量预加载已存在的用例，消除逐行查询 TestCase 的 N+1 瓶颈
+    file_codes = {
+        str(rec.get("code") or "").strip()
+        for rec in records
+        if str(rec.get("code") or "").strip()
+    }
+    existing_by_code: dict[str, TestCase] = {}
+    if file_codes:
+        existing_by_code = {
+            item.code: item
+            for item in (
+                await db.execute(select(TestCase).where(TestCase.code.in_(file_codes)))
+            ).scalars().all()
         }
 
     created = 0
@@ -771,16 +877,24 @@ async def import_cases(
             )
             cleaned.setdefault("status", "ACTIVE")
             cleaned.setdefault("priority", "P1")
-            existing = (
-                await db.execute(select(TestCase).where(TestCase.code == code))
-            ).scalar_one_or_none()
+            existing = existing_by_code.get(code)
+            if existing is None and code not in file_codes:
+                existing = (
+                    await db.execute(select(TestCase).where(TestCase.code == code))
+                ).scalar_one_or_none()
             if existing is not None and existing.deleted_at is not None:
                 raise ConflictError(f"用例编号 {code} 已被已删除的历史用例占用，请更换编号")
 
             if existing is None:
                 data = CaseCreate(**cleaned).model_dump()
                 _enforce_case_workflow_rbac(user, data)
-                await _validate_references(db, data)
+                await _validate_references(
+                    db,
+                    data,
+                    valid_env_ids=valid_env_ids,
+                    template_types=template_types,
+                    model_roles=model_roles,
+                )
                 _validate_strategy(data)
                 ensure_review_gate(data)
                 case = TestCase(**data)
@@ -795,6 +909,7 @@ async def import_cases(
                     db, case, RevisionChangeType.IMPORT, operator, "批量导入创建"
                 )
                 await db.flush()
+                existing_by_code[code] = case
                 imported_ids.append(int(case.id))
                 created += 1
                 items.append(ImportItemResult(row=row_no, code=code, action="created"))
@@ -823,7 +938,13 @@ async def import_cases(
                     await savepoint.rollback()
                     continue
                 _enforce_case_workflow_rbac(user, updates, existing=existing)
-                await _validate_references(db, updates)
+                await _validate_references(
+                    db,
+                    updates,
+                    valid_env_ids=valid_env_ids,
+                    template_types=template_types,
+                    model_roles=model_roles,
+                )
                 merged = {field: getattr(existing, field) for field in SNAPSHOT_FIELDS}
                 merged.update(updates)
                 _validate_merged_case(existing, merged, updates)
@@ -1093,7 +1214,7 @@ async def update_case(
     user: CurrentUser = Depends(get_current_user),
 ) -> CaseOut:
     operator = user.username
-    case = await _get_case(db, case_id)
+    case = await _get_case(db, case_id, for_update=True)
     updates = payload.model_dump(exclude_unset=True)
     summary = updates.pop("change_summary", None)
     if not updates:
@@ -1263,7 +1384,7 @@ async def rollback_case(
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
 ) -> CaseOut:
-    case = await _get_case(db, case_id)
+    case = await _get_case(db, case_id, for_update=True)
     target = (
         await db.execute(
             select(TestCaseRevision).where(
@@ -1923,7 +2044,9 @@ async def export_case_executions(
                 "Access-Control-Expose-Headers": "Content-Disposition",
             },
         )
-    # XLSX 也逐批写 write-only 临时文件，不再先收集全部历史行。
+    # XLSX 同样提前释放请求级事务，内部按游标短会话分批拉取，避免长时间写盘占连接池。
+    db.expunge_all()
+    await db.rollback()
     fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
     os.close(fd)
     try:
@@ -1931,7 +2054,7 @@ async def export_case_executions(
             temp_path,
             case,
             iter_case_history_rows(
-                db,
+                None,
                 case,
                 include_sandbox=include_sandbox,
             ),
@@ -1945,7 +2068,6 @@ async def export_case_executions(
         with contextlib.suppress(OSError):
             os.unlink(temp_path)
         raise
-    await db.rollback()
     return FileResponse(
         temp_path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

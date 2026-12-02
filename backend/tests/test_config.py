@@ -45,3 +45,17 @@ def test_password_is_url_encoded() -> None:
     assert settings.async_database_url.startswith(
         "postgresql+asyncpg://user:p%40ss%2Fword@"
     )
+
+
+def test_database_url_normalizes_ssl_query_between_drivers() -> None:
+    from_async = Settings(
+        database_url="postgresql+asyncpg://u:p@db.example:5432/qa?ssl=require"
+    )
+    assert from_async.async_database_url == "postgresql+asyncpg://u:p@db.example:5432/qa?ssl=require"
+    assert from_async.sync_database_url == "postgresql+psycopg://u:p@db.example:5432/qa?sslmode=require"
+
+    from_sync = Settings(
+        database_url="postgresql://u:p@db.example:5432/qa?sslmode=verify-full"
+    )
+    assert from_sync.async_database_url == "postgresql+asyncpg://u:p@db.example:5432/qa?ssl=verify-full"
+    assert from_sync.sync_database_url == "postgresql+psycopg://u:p@db.example:5432/qa?sslmode=verify-full"

@@ -48,12 +48,12 @@ _WRITE_KEYWORDS = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-#: 禁止通过 CALL 调用可写、动态执行、外部加载或管理类过程
+#: 禁止通过 CALL 调用可写、动态执行、外部加载或管理类过程（兼容点号两侧空白与反引号解包后形式）
 _FORBIDDEN_CALL_PROC = re.compile(
     r"\bCALL\s+(?:"
-    r"apoc\.(?:cypher|periodic|refactor|load|export|import|create|merge|atomic|trigger|ttl|schema|systemdb|custom|graph|nodes|path\.expandConfig)"
-    r"|dbms\."
-    r"|db\.(?:createLabel|createProperty|createRelationshipType|index\.fulltext\.(?:create|drop))"
+    r"apoc\s*\.\s*(?:cypher|do|when|case|periodic|refactor|load|export|import|create|merge|atomic|trigger|ttl|schema|systemdb|custom|graph|nodes|path\s*\.\s*expandConfig)"
+    r"|dbms\s*\."
+    r"|db\s*\.\s*(?:createLabel|createProperty|createRelationshipType|index\s*\.\s*fulltext\s*\.\s*(?:create|drop))"
     r")",
     re.IGNORECASE,
 )
@@ -63,13 +63,14 @@ _COMMENT_OR_LITERAL = re.compile(
     r"|//[^\r\n]*"
     r"|'(?:[^'\\]|\\.)*'"
     r'|"(?:[^"\\]|\\.)*"'
-    r"|`[^`]*`"
 )
+_BACKTICK_IDENT = re.compile(r"`((?:[^`]|``)*)`")
 
 
 def _strip_literals_and_comments(query: str) -> str:
-    """剔除注释、字符串字面量与反引号标识符，防止注释拆词绕过与误伤正常取值。"""
-    return _COMMENT_OR_LITERAL.sub(" ", query)
+    """剔除注释与字符串字面量，并解包反引号标识符（不剔除），防止 `apoc`.`cypher`.`run` 绕过检测。"""
+    without_comments = _COMMENT_OR_LITERAL.sub(" ", query)
+    return _BACKTICK_IDENT.sub(lambda m: m.group(1).replace("``", "`"), without_comments)
 
 
 def _safe_int(value: Any, default: int = 0) -> int:

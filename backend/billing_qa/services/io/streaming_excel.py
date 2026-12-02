@@ -207,33 +207,46 @@ async def write_task_results_workbook(
     }
     row_count = 0
     issue_count = 0
-    async for row in rows:
-        row_count += 1
-        if row.get("manual_issue_type") or row.get("manual_root_cause") or row.get("manual_note"):
-            counters["manual"] += 1
-        if row.get("lucky_pass") == "是":
-            counters["lucky"] += 1
-        if row.get("status_code") != "PASS":
-            if row.get("manual_issue_type"):
-                counters["issue_types"][str(row["manual_issue_type"])] += 1
-            if row.get("root_cause"):
-                counters["root_causes"][str(row["root_cause"])] += 1
-            if row.get("error_kind"):
-                counters["error_kinds"][str(row["error_kind"])] += 1
 
-        result_values = _result_key_rows([row])[0]
-        result_values[0] = row_count
-        _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
-        for issue_row in build_issue_rows(
-            [row], borderline_score=borderline_score, history_rates=history_rates
-        ):
-            issue_count += 1
-            issue_row[0] = issue_count
-            _append_row(issue_sheet, ISSUE_COLUMNS, issue_row, hyperlinks=issue_links)
-        if raw_sheet is not None:
-            raw_values = _raw_rows([row])[0]
-            raw_values[0] = row_count
-            _append_row(raw_sheet, TASK_RESULT_COLUMNS, raw_values)
+    def _flush_batch(batch: list[dict[str, Any]]) -> None:
+        nonlocal row_count, issue_count
+        for row in batch:
+            row_count += 1
+            if row.get("manual_issue_type") or row.get("manual_root_cause") or row.get("manual_note"):
+                counters["manual"] += 1
+            if row.get("lucky_pass") == "是":
+                counters["lucky"] += 1
+            if row.get("status_code") != "PASS":
+                if row.get("manual_issue_type"):
+                    counters["issue_types"][str(row["manual_issue_type"])] += 1
+                if row.get("root_cause"):
+                    counters["root_causes"][str(row["root_cause"])] += 1
+                if row.get("error_kind"):
+                    counters["error_kinds"][str(row["error_kind"])] += 1
+
+            result_values = _result_key_rows([row])[0]
+            result_values[0] = row_count
+            _append_row(result_sheet, RESULT_KEY_COLUMNS, result_values, hyperlinks=result_links)
+            for issue_row in build_issue_rows(
+                [row], borderline_score=borderline_score, history_rates=history_rates
+            ):
+                issue_count += 1
+                issue_row[0] = issue_count
+                _append_row(issue_sheet, ISSUE_COLUMNS, issue_row, hyperlinks=issue_links)
+            if raw_sheet is not None:
+                raw_values = _raw_rows([row])[0]
+                raw_values[0] = row_count
+                _append_row(raw_sheet, TASK_RESULT_COLUMNS, raw_values)
+
+    pending: list[dict[str, Any]] = []
+    async for row in rows:
+        pending.append(row)
+        if len(pending) >= 200:
+            batch = pending
+            pending = []
+            await asyncio.to_thread(_flush_batch, batch)
+    if pending:
+        await asyncio.to_thread(_flush_batch, pending)
 
     _append_overview(
         overview,
@@ -294,15 +307,29 @@ async def write_case_history_workbook(
     links = {key: value for key, value in hyperlinks.items() if value}
 
     row_count = 0
+    history_columns = list(CASE_HISTORY_COLUMNS)
+
+    def _flush_history_batch(batch: list[dict[str, Any]]) -> None:
+        nonlocal row_count
+        for row in batch:
+            row_count += 1
+            # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
+            values = [
+                index if key == "seq" else row.get(key)
+                for index, (key, _label, _width) in enumerate(history_columns, start=1)
+            ]
+            values[0] = row_count
+            _append_row(detail, history_columns, values, hyperlinks=links)
+
+    pending: list[dict[str, Any]] = []
     async for row in rows:
-        row_count += 1
-        # 列顺序与 CASE_HISTORY_COLUMNS 一致；序号由导出位置生成。
-        values = [
-            index if key == "seq" else row.get(key)
-            for index, (key, _label, _width) in enumerate(CASE_HISTORY_COLUMNS, start=1)
-        ]
-        values[0] = row_count
-        _append_row(detail, list(CASE_HISTORY_COLUMNS), values, hyperlinks=links)
+        pending.append(row)
+        if len(pending) >= 200:
+            batch = pending
+            pending = []
+            await asyncio.to_thread(_flush_history_batch, batch)
+    if pending:
+        await asyncio.to_thread(_flush_history_batch, pending)
 
     _append_overview(
         overview,

@@ -21,30 +21,38 @@ wait_for_db() {
         return 0
     fi
     timeout_sec="${WAIT_FOR_DB_TIMEOUT:-60}"
-    echo "[INFO] 等待 PostgreSQL 就绪（最长 ${timeout_sec}s）..."
-    python - "${timeout_sec}" <<'PY'
+    probe_mode="${1:-target}"
+    echo "[INFO] 等待 PostgreSQL 就绪（mode=${probe_mode}, 最长 ${timeout_sec}s）..."
+    python - "${timeout_sec}" "${probe_mode}" <<'PY'
 import sys, time
 import psycopg
 from sqlalchemy.engine import make_url
 from billing_qa.core.config import settings
 
 timeout = int(sys.argv[1])
-target = make_url(settings.sync_database_url)
-probe = target.set(drivername="postgresql", database=settings.postgres_maintenance_db)
-conn_str = probe.render_as_string(hide_password=False)
+probe_mode = sys.argv[2]
+target = make_url(settings.sync_database_url).set(drivername="postgresql")
+candidates = [target.render_as_string(hide_password=False)]
+if probe_mode == "init":
+    # init-db / init-demo 阶段目标库可能尚未创建，允许回退探测维护库
+    maint = target.set(database=settings.postgres_maintenance_db)
+    maint_str = maint.render_as_string(hide_password=False)
+    if maint_str not in candidates:
+        candidates.append(maint_str)
 
 deadline = time.monotonic() + timeout
 last_err = None
 while time.monotonic() < deadline:
-    try:
-        with psycopg.connect(conn_str, connect_timeout=3) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-        print("[INFO] PostgreSQL 已就绪")
-        sys.exit(0)
-    except Exception as exc:
-        last_err = exc
-        time.sleep(2)
+    for conn_str in candidates:
+        try:
+            with psycopg.connect(conn_str, connect_timeout=3) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+            print("[INFO] PostgreSQL 已就绪")
+            sys.exit(0)
+        except Exception as exc:
+            last_err = exc
+    time.sleep(2)
 
 print(f"[ERROR] 等待 PostgreSQL 超时 ({timeout}s): {last_err}", file=sys.stderr)
 sys.exit(1)
@@ -54,17 +62,20 @@ PY
 case "${MODE}" in
     api)
         validate_prod_security
-        wait_for_db
         if [ "${AUTO_INIT_DB:-false}" = "true" ]; then
+            wait_for_db init
             echo "[INFO] AUTO_INIT_DB=true，执行数据库初始化与迁移..."
             if [ "${INIT_DEMO_DATA:-false}" = "true" ]; then
                 python -m billing_qa.db.init_db --demo
             else
                 python -m billing_qa.db.init_db
             fi
-        elif [ "${AUTO_MIGRATE:-false}" = "true" ]; then
-            echo "[INFO] AUTO_MIGRATE=true，执行 Alembic 迁移..."
-            alembic upgrade head
+        else
+            wait_for_db target
+            if [ "${AUTO_MIGRATE:-false}" = "true" ]; then
+                echo "[INFO] AUTO_MIGRATE=true，执行 Alembic 迁移..."
+                alembic upgrade head
+            fi
         fi
         # 架构约束：任务调度器为进程内 asyncio 模型，单容器固定 --workers 1
         exec python -m uvicorn billing_qa.main:app \
@@ -76,16 +87,16 @@ case "${MODE}" in
         ;;
     init-db)
         validate_prod_security
-        wait_for_db
+        wait_for_db init
         exec python -m billing_qa.db.init_db
         ;;
     init-demo)
-        wait_for_db
+        wait_for_db init
         exec python -m billing_qa.db.init_db --demo
         ;;
     migrate)
         validate_prod_security
-        wait_for_db
+        wait_for_db target
         exec alembic upgrade head
         ;;
     mock-llm)

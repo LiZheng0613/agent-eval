@@ -1038,22 +1038,28 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
   }
 }
 
+let envSummarySeq = 0
+
 async function loadEnvironmentSummary(force = false): Promise<boolean> {
   if (!canExecution.value) return true
   const key = String(envDays.value)
   if (!force && envLoadedKey === key && envSummary.value) return true
+  const seq = ++envSummarySeq
   envLoading.value = true
   try {
-    envSummary.value = await api.executions.environmentSummary({ days: envDays.value })
+    const summary = await api.executions.environmentSummary({ days: envDays.value })
+    if (seq !== envSummarySeq) return false
+    envSummary.value = summary
     envError.value = false
     envLoadedKey = key
     return true
   } catch {
+    if (seq !== envSummarySeq) return false
     // 环境对比是独立板块，失败只降级本视图，不影响质量总览。
     envError.value = true
     return false
   } finally {
-    envLoading.value = false
+    if (seq === envSummarySeq) envLoading.value = false
   }
 }
 

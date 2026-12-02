@@ -49,6 +49,7 @@ class FactResult(Base):
     __table_args__ = (
         Index("ix_fact_result_execution", "execution_id"),
         Index("ix_fact_result_fact", "fact_id", "passed"),
+        Index("ix_fact_result_created", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

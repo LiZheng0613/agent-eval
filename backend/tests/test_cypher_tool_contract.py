@@ -77,10 +77,16 @@ async def test_all_contract_error_codes_are_mapped(code: str) -> None:
 
 async def test_platform_side_read_only_guard() -> None:
     executor = _executor()
-    with pytest.raises(CapabilityExecutorError) as captured:
-        # 平台侧第一道防线，不会发出 HTTP 请求
-        await executor.execute("CREATE (n:Bill) RETURN n")
-    assert captured.value.code == "QUERY_FORBIDDEN"
+    for forbidden_query in (
+        "CREATE (n:Bill) RETURN n",
+        "CALL `apoc`.`cypher`.`run`('CREATE (n)', {})",
+        "CALL apoc . do . when(true, 'CREATE (n)', '', {})",
+        "CALL `dbms`.`security`.`createUser`('x', 'y')",
+    ):
+        with pytest.raises(CapabilityExecutorError) as captured:
+            # 平台侧第一道防线，不会发出 HTTP 请求
+            await executor.execute(forbidden_query)
+        assert captured.value.code == "QUERY_FORBIDDEN", forbidden_query
 
 
 async def test_read_only_guard_allows_match_with_write_word_in_string() -> None:

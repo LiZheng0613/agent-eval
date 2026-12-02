@@ -354,20 +354,26 @@ async def execution_summary(
     case_ids = [int(item.case_id) for item in failed_case_rows]
     last_status: dict[int, str] = {}
     if case_ids:
+        latest_failed_sub = (
+            select(func.max(ExecutionRecord.id).label("max_id"))
+            .where(
+                ExecutionRecord.case_id.in_(case_ids),
+                ExecutionRecord.pass_flag.is_(False),
+                ExecutionRecord.source != ExecutionSource.SANDBOX,
+                ExecutionRecord.started_at >= since,
+            )
+            .group_by(ExecutionRecord.case_id)
+            .subquery()
+        )
         status_rows = (
             await db.execute(
-                select(ExecutionRecord.case_id, ExecutionRecord.status)
-                .where(
-                    ExecutionRecord.case_id.in_(case_ids),
-                    ExecutionRecord.pass_flag.is_(False),
-                    ExecutionRecord.source != ExecutionSource.SANDBOX,
-                    ExecutionRecord.started_at >= since,
+                select(ExecutionRecord.case_id, ExecutionRecord.status).where(
+                    ExecutionRecord.id.in_(select(latest_failed_sub.c.max_id))
                 )
-                .order_by(ExecutionRecord.started_at.desc())
             )
         ).all()
         for item in status_rows:
-            last_status.setdefault(int(item.case_id), str(item.status))
+            last_status[int(item.case_id)] = str(item.status)
     top_failed_cases = [
         ExecutionFailedCase(
             case_id=int(item.case_id),

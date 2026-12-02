@@ -30,6 +30,9 @@ class TestCase(Base, TimestampMixin):
         Index("ix_test_case_type_status", "case_type", "status"),
         Index("ix_test_case_env", "environment_id"),
         Index("ix_test_case_grading", "grading_mode", "input_type", "review_status"),
+        Index("ix_test_case_active_updated", "deleted_at", "updated_at", "id"),
+        Index("ix_test_case_sim_tpl", "simulator_template_id"),
+        Index("ix_test_case_judge_tpl", "judge_template_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

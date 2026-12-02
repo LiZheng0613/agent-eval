@@ -235,6 +235,28 @@ async def get_environment(
     return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))
 
 
+def _effective_target_origins(
+    base_url: str | None,
+    api_path: str | None,
+    health_path: str | None,
+    pre_hook: dict[str, Any] | None,
+) -> set[tuple[str, str, int]]:
+    """收集环境所有可能发出的外发目标 origin（包含绝对 URL 形式的 path/pre_hook）。"""
+    origins: set[tuple[str, str, int]] = set()
+    base_origin = _url_origin(base_url)
+    if base_origin[1]:
+        origins.add(base_origin)
+    candidates = [api_path, health_path]
+    if isinstance(pre_hook, dict):
+        candidates.append(pre_hook.get("path"))
+    for raw in candidates:
+        if isinstance(raw, str) and raw.strip().lower().startswith(("http://", "https://")):
+            origin = _url_origin(raw)
+            if origin[1]:
+                origins.add(origin)
+    return origins
+
+
 @router.put(
     "/{env_id}",
     response_model=EnvironmentOut,
@@ -249,36 +271,43 @@ async def update_environment(
 ) -> EnvironmentOut:
     env = await _get_env(db, env_id)
     data = payload.model_dump(exclude_unset=True)
-    if (
-        "base_url" in data
-        and not _can_read_secret(user)
-        and _url_origin(data.get("base_url")) != _url_origin(env.base_url)
-    ):
-        reuses_basic = (
-            "basic_auth" not in data and bool(env.basic_auth)
-        ) or (
-            payload.basic_auth is not None
-            and not (payload.basic_auth.password or "").strip()
-            and bool(env.basic_auth)
-        )
-        reuses_mtls = (
-            "mtls" not in data and bool(env.mtls)
-        ) or (
-            payload.mtls is not None
-            and (
-                not (payload.mtls.client_cert_pem or "").strip()
-                or not (payload.mtls.client_key_pem or "").strip()
-            )
-            and bool(env.mtls)
-        )
-        if reuses_basic or reuses_mtls:
-            raise ForbiddenError(
-                "无环境密钥读取权限时修改目标地址须重新填写鉴权凭据或先清除原凭据"
-            )
     if "pre_hook" in data:
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
         )
+    if not _can_read_secret(user):
+        old_origins = _effective_target_origins(
+            env.base_url, env.api_path, env.health_path, env.pre_hook
+        )
+        new_origins = _effective_target_origins(
+            data.get("base_url", env.base_url),
+            data.get("api_path", env.api_path),
+            data.get("health_path", env.health_path),
+            data.get("pre_hook", env.pre_hook),
+        )
+        if not new_origins.issubset(old_origins):
+            reuses_basic = (
+                "basic_auth" not in data and bool(env.basic_auth)
+            ) or (
+                payload.basic_auth is not None
+                and not (payload.basic_auth.password or "").strip()
+                and bool(env.basic_auth)
+            )
+            reuses_mtls = (
+                "mtls" not in data and bool(env.mtls)
+            ) or (
+                payload.mtls is not None
+                and (
+                    not (payload.mtls.client_cert_pem or "").strip()
+                    or not (payload.mtls.client_key_pem or "").strip()
+                )
+                and bool(env.mtls)
+            )
+            has_secret_vars = any(var.is_secret for var in (env.variables or []))
+            if reuses_basic or reuses_mtls or has_secret_vars:
+                raise ForbiddenError(
+                    "无环境密钥读取权限时修改目标地址须重新填写鉴权凭据或先清除原凭据及加密变量"
+                )
     if "basic_auth" in data:
         data["basic_auth"] = _encode_basic_auth(payload.basic_auth, env.basic_auth)
     if "mtls" in data:

@@ -40,6 +40,17 @@ _GUARDED_VAR_RE = re.compile(
 _MISSING_PREFIX = "__BTMISSING"
 
 
+_MAX_SAFE_RANGE = 1000
+
+
+def _safe_range(*args: Any) -> range:
+    """限制模板内 range 上界，防止恶意大循环阻塞异步事件循环。"""
+    r = range(*args)
+    if len(r) > _MAX_SAFE_RANGE:
+        raise ValueError(f"模板 range 迭代次数超过安全上限 ({_MAX_SAFE_RANGE})")
+    return r
+
+
 def _build_env() -> SandboxedEnvironment:
     """构建沙箱渲染环境：禁止属性逃逸，按 JSON 口径输出值，不做 HTML 转义。"""
     env = SandboxedEnvironment(
@@ -50,6 +61,7 @@ def _build_env() -> SandboxedEnvironment:
     )
     env.filters.update(BUILTIN_FILTERS)
     env.globals.update(BUILTIN_GLOBALS)
+    env.globals["range"] = _safe_range
     return env
 
 

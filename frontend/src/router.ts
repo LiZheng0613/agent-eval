@@ -107,13 +107,9 @@ const routes: RouteRecordRaw[] = [
       },
       {
         path: 'access',
-        redirect: () => {
-          const auth = useAuthStore()
-          if (auth.can('user:read')) return '/access/users'
-          if (auth.can('role:read')) return '/access/roles'
-          if (auth.can('audit:read')) return '/access/audit'
-          return '/403'
-        },
+        name: 'access-index',
+        // 重定向延迟到 beforeEach 中等待 auth.fetchProfile() 完成后执行，避免冷刷新误跳 /403
+        component: () => import('./access/UsersView.vue'),
       },
       {
         path: 'access/users',
@@ -210,6 +206,13 @@ router.beforeEach(async (to) => {
     } catch {
       return { name: 'login', query: { redirect: to.fullPath } }
     }
+  }
+
+  if (to.name === 'access-index') {
+    if (auth.can('user:read')) return '/access/users'
+    if (auth.can('role:read')) return '/access/roles'
+    if (auth.can('audit:read')) return '/access/audit'
+    return { name: 'forbidden' }
   }
 
   if (to.meta.requiresAdmin && !auth.isAdmin) {

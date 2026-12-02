@@ -637,7 +637,8 @@ useTaskEventStream(applyPlanEvent, {
 
 
 function connectSocket(id: number): void {
-  if (!getToken()) return
+  const wsToken = getToken()
+  if (!wsToken) return
   if (socket && socketTaskId === id) return
   if (socket) disconnectSocket()
   try {
@@ -676,7 +677,13 @@ function connectSocket(id: number): void {
         live.value = false
       }
       if (event.code === 4401) {
-        notifyAuthExpired()
+        const latest = getToken()
+        if (latest && latest !== wsToken) {
+          reconnectAttempts = 0
+          connectSocket(id)
+          return
+        }
+        notifyAuthExpired(wsToken)
         return
       }
       if (event.code === 4403) return
@@ -1067,7 +1074,7 @@ async function exportResults(format: 'xlsx' | 'jsonl' = 'xlsx'): Promise<void> {
   if (!task.value || exporting.value) return
   exporting.value = true
   try {
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[T:-]/g, '')
     await api.tasks.exportResults(
       task.value.id,
       latestPerCase.value,

@@ -267,6 +267,16 @@ def _is_missing_user_table_error(exc: SQLAlchemyError) -> bool:
 
 
 async def _resolve_token_user(db: AsyncSession, payload: dict) -> CurrentUser:
+    # 周期复验（如 WebSocket 心跳）复用已解码 payload，此处必须复核 exp 防止过期长连接永不回收
+    exp = payload.get("exp")
+    if exp is not None:
+        try:
+            exp_ts = float(exp)
+        except (TypeError, ValueError) as exc:
+            raise _unauthorized("访问令牌过期时间无效") from exc
+        if exp_ts <= datetime.now(UTC).timestamp():
+            raise _unauthorized("访问令牌已过期，请重新登录")
+
     jti = payload.get("jti")
     if isinstance(jti, str) and jti and await control_store.is_jti_revoked(jti):
         raise _unauthorized("登录状态已失效，请重新登录")
