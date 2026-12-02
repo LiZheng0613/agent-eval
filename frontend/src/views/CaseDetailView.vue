@@ -22,6 +22,7 @@ import type {
   PromptListItem,
   TaskProgressEvent,
   TestCase,
+  UpstreamDiffResult,
 } from '../types'
 import { useConfirm } from '../composables/useConfirm'
 import { useTaskEventStream } from '../composables/useTaskEventStream'
@@ -40,6 +41,7 @@ import {
 } from '../utils/format'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
+import { useWorkspaceStore } from '../stores/workspace'
 
 interface StatCard {
   label: string
@@ -59,6 +61,25 @@ const router = useRouter()
 const toast = useToastStore()
 const auth = useAuthStore()
 const confirm = useConfirm()
+const workspace = useWorkspaceStore()
+
+const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
+const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
+const canMarkGolden = computed(
+  () => auth.can('case:tier_golden') || workspace.can('case:tier_golden'),
+)
+const canSubmitPromotion = computed(
+  () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
+)
+const canPullUpstream = computed(
+  () => auth.can('case_flow:pull') || workspace.can('case_flow:pull'),
+)
+
+const upstreamDiffOpen = ref(false)
+const upstreamDiffLoading = ref(false)
+const upstreamDiff = ref<UpstreamDiffResult | null>(null)
+const upstreamSyncing = ref(false)
+const promotionSubmitting = ref(false)
 
 const caseId = computed(() => Number(route.params.id))
 
@@ -309,6 +330,84 @@ const reviewActionLabel = computed(() => {
   if (item.value?.review_status === 'REJECTED') return '重新评审'
   return '评审'
 })
+
+const tierLabel = computed(() => {
+  if (item.value?.case_tier === 'QA_GOLDEN') return '黄金集'
+  if (item.value?.case_tier === 'QA_BASELINE') return '基准集'
+  return '开发稿'
+})
+
+async function toggleGolden(): Promise<void> {
+  if (!item.value) return
+  const target = item.value.case_tier === 'QA_GOLDEN' ? 'QA_BASELINE' : 'QA_GOLDEN'
+  try {
+    item.value = await api.cases.setTier(item.value.id, target)
+    toast.success(target === 'QA_GOLDEN' ? '已标记为黄金集' : '已恢复为基准集')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function openUpstreamDiff(): Promise<void> {
+  if (!item.value) return
+  upstreamDiffOpen.value = true
+  upstreamDiffLoading.value = true
+  upstreamDiff.value = null
+  try {
+    upstreamDiff.value = await api.caseFlow.upstreamDiff(item.value.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    upstreamDiffLoading.value = false
+  }
+}
+
+async function syncUpstream(): Promise<void> {
+  if (!upstreamDiff.value) return
+  upstreamSyncing.value = true
+  try {
+    await api.caseFlow.syncUpstream(upstreamDiff.value.dev_case_id)
+    upstreamDiffOpen.value = false
+    toast.success('已同步 QA 最新快照')
+    await refresh()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    upstreamSyncing.value = false
+  }
+}
+
+async function submitPromotion(): Promise<void> {
+  if (!item.value) return
+  const ok = await confirm({
+    title: '申请晋级到 QA',
+    message: `将用例 ${item.value.code} 提交 QA 评审，提交时立即运行四道门禁。`,
+    confirmText: '提交晋级',
+    tone: 'primary',
+    icon: 'warning',
+  })
+  if (!ok) return
+  promotionSubmitting.value = true
+  try {
+    const results = await api.caseFlow.submitPromotions({
+      source_case_ids: [item.value.id],
+      note: `从用例详情发起晋级：${item.value.code}`,
+    })
+    const failed = results.filter((row) => row.status === 'GATE_FAILED')
+    if (failed.length) {
+      const issues = failed[0].gate_report?.gates
+        .filter((gate) => !gate.passed)
+        .flatMap((gate) => gate.issues) ?? []
+      toast.error(`门禁未通过：${issues.slice(0, 2).join('；')}`)
+    } else {
+      toast.success('已提交 QA 评审队列')
+    }
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    promotionSubmitting.value = false
+  }
+}
 
 async function loadOptions(): Promise<void> {
   try {
@@ -739,6 +838,13 @@ onBeforeUnmount(() => {
           >
             {{ reviewMeta(item.review_status).label }}
           </span>
+          <span
+            v-if="item && isQaProject"
+            class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+            :class="item.case_tier === 'QA_GOLDEN' ? 'bg-amber-50 text-amber-700' : 'bg-sky-50 text-sky-700'"
+          >
+            {{ tierLabel }}
+          </span>
         </div>
       </template>
 
@@ -754,6 +860,28 @@ onBeforeUnmount(() => {
 
       <template #actions>
         <button class="btn-ghost" :disabled="!item" @click="refreshFromButton">刷新</button>
+        <button
+          v-if="item && isDevProject && canPullUpstream && item.upstream_case_id"
+          class="btn-ghost"
+          @click="openUpstreamDiff"
+        >
+          上游 Diff
+        </button>
+        <button
+          v-if="item && isDevProject && canSubmitPromotion"
+          class="btn-ghost"
+          :disabled="promotionSubmitting"
+          @click="submitPromotion"
+        >
+          {{ promotionSubmitting ? '提交中…' : '申请晋级' }}
+        </button>
+        <button
+          v-if="item && isQaProject && canMarkGolden"
+          class="btn-ghost"
+          @click="toggleGolden"
+        >
+          {{ item.case_tier === 'QA_GOLDEN' ? '恢复基准集' : '标记为黄金集' }}
+        </button>
         <button
           v-if="auth.can('case:update')"
           class="btn-ghost"
@@ -1463,6 +1591,53 @@ onBeforeUnmount(() => {
     />
 
     <RunComparePanel v-model="compareOpen" :case-data="item" />
+
+    <BaseModal
+      v-model="upstreamDiffOpen"
+      title="上游字段级 Diff"
+      :subtitle="upstreamDiff ? `QA 上游 v${upstreamDiff.upstream_version}` : ''"
+      width="xl"
+    >
+      <div v-if="upstreamDiffLoading" class="py-10 text-center text-sm text-slate-500">
+        正在比对上游版本…
+      </div>
+      <EmptyState
+        v-else-if="!upstreamDiff || upstreamDiff.changes.length === 0"
+        title="没有字段差异"
+        description="本地用例已与 QA 最新版本一致。"
+      />
+      <div v-else class="max-h-[480px] overflow-auto rounded-xl border border-line">
+        <table class="table-shell">
+          <thead>
+            <tr>
+              <th class="th w-48">字段</th>
+              <th class="th">本地当前值</th>
+              <th class="th">QA 最新值</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="change in upstreamDiff.changes" :key="change.path">
+              <td class="td text-xs">
+                <p class="font-medium text-slate-700">{{ change.label }}</p>
+                <p class="font-mono text-[10px] text-slate-400">{{ change.path }}</p>
+              </td>
+              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-rose-700">
+                {{ change.old == null ? '—' : JSON.stringify(change.old, null, 2) }}
+              </td>
+              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-emerald-700">
+                {{ change.new == null ? '—' : JSON.stringify(change.new, null, 2) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="upstreamDiffOpen = false">关闭</button>
+        <button class="btn-primary" :disabled="upstreamSyncing" @click="syncUpstream">
+          {{ upstreamSyncing ? '同步中…' : '用 QA 最新快照覆盖本地' }}
+        </button>
+      </template>
+    </BaseModal>
   </div>
 </template>
 

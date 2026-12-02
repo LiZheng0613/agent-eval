@@ -755,6 +755,11 @@ export interface TestCase {
   reviewed_by?: string | null
   dataset_version?: string | null
   dedupe_hash?: string | null
+  case_tier?: string
+  origin_type?: string
+  lineage_key?: string | null
+  upstream_case_id?: number | null
+  upstream_revision_version?: number | null
   current_version: number
   created_by: string | null
   updated_by: string | null
@@ -935,6 +940,131 @@ export interface RevisionDiff {
   to_version: number
   changes: DiffChange[]
   total: number
+}
+
+export type CaseTier = 'DEV_WORKING' | 'QA_BASELINE' | 'QA_GOLDEN'
+
+export interface UpstreamCaseItem {
+  id: number
+  code: string
+  name: string
+  description: string | null
+  case_type: string
+  priority: string | null
+  tags: unknown[] | null
+  case_tier: string
+  current_version: number
+  updated_at: string | null
+  dedupe_hash: string | null
+  paired_dev_case_id: number | null
+  paired_dev_case_code: string | null
+}
+
+export interface UpstreamCaseList {
+  items: UpstreamCaseItem[]
+  total: number
+  page: number
+  page_size: number
+  project_id: number
+  project_code: string
+}
+
+export interface PullItemResult {
+  qa_case_id: number
+  status: 'created' | 'updated' | 'skipped' | 'failed'
+  dev_case_id: number | null
+  dev_case_code: string | null
+  message: string | null
+}
+
+export interface PullResult {
+  created: number
+  updated: number
+  skipped: number
+  failed: number
+  items: PullItemResult[]
+}
+
+export interface UpstreamUpdateItem {
+  dev_case_id: number
+  dev_case_code: string
+  dev_case_name: string
+  upstream_case_id: number
+  upstream_case_code: string
+  local_version: number
+  upstream_version: number
+  upstream_updated_at: string | null
+}
+
+export interface UpstreamDiffResult {
+  dev_case_id: number
+  dev_case_code: string
+  upstream_case_id: number
+  local_version: number
+  upstream_version: number
+  changes: DiffChange[]
+  total: number
+}
+
+export interface SyncUpstreamResult {
+  dev_case_id: number
+  dev_case_code: string
+  version: number
+  upstream_revision_version: number
+  changes: DiffChange[]
+}
+
+export interface PromotionGate {
+  index: number
+  key: string
+  name: string
+  passed: boolean
+  issues: string[]
+  details: Record<string, unknown>
+}
+
+export interface PromotionGateReport {
+  passed: boolean
+  action_type: 'CREATE' | 'UPDATE'
+  target_case_id: number | null
+  target_version_at_submit: number | null
+  gates: PromotionGate[]
+  warnings: string[]
+}
+
+export interface CasePromotion {
+  id: number
+  domain_id: number
+  source_project_id: number
+  target_project_id: number
+  source_case_id: number
+  source_revision_version: number
+  target_case_id: number | null
+  action_type: string
+  status: string
+  submit_note: string | null
+  submitted_by: string
+  reviewer_id: number | null
+  reviewed_by: string | null
+  review_comment: string | null
+  reviewed_at: string | null
+  created_at: string
+  updated_at: string
+  gate_report: PromotionGateReport | null
+  evidence_snapshot: Record<string, unknown> | null
+}
+
+export interface CasePromotionDetail extends CasePromotion {
+  source_snapshot: Record<string, unknown>
+  target_snapshot: Record<string, unknown> | null
+  diff: DiffChange[]
+}
+
+export interface PromotionList {
+  items: CasePromotion[]
+  total: number
+  page: number
+  page_size: number
 }
 
 export interface CaseExecutionItem {

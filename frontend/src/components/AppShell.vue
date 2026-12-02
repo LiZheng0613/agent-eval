@@ -133,6 +133,17 @@ const navItems: NavItem[] = [
     permission: 'case:read',
   },
   {
+    name: 'promotions',
+    label: '晋级评审',
+    path: '/promotions',
+    icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
+    anyPermissions: [
+      'case_flow:pull',
+      'case_flow:promote_submit',
+      'case_flow:promote_approve',
+    ],
+  },
+  {
     name: 'prompts',
     label: 'Prompt 资产',
     path: '/prompts',

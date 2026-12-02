@@ -14,7 +14,10 @@ import type {
   CaseAIDraftRequest,
   CaseAIDraftResponse,
   CasePayload,
+  CasePromotion,
+  CasePromotionDetail,
   CaseReviewPayload,
+  CaseTier,
   CaseRetryResult,
   CaseRevision,
   CaseTrend,
@@ -60,10 +63,12 @@ import type {
   Page,
   Permission,
   ProbeResult,
+  PromotionList,
   PromptListItem,
   PromptTemplate,
   PromptUsage,
   PromptVersion,
+  PullResult,
   RawExecution,
   RevisionDiff,
   Role,
@@ -71,6 +76,7 @@ import type {
   RunCompare,
   SandboxRequest,
   SandboxResponse,
+  SyncUpstreamResult,
   SystemUser,
   SystemUserDetail,
   TaskMetrics,
@@ -80,6 +86,9 @@ import type {
   TemplateStrategy,
   TemplateType,
   TestCase,
+  UpstreamCaseList,
+  UpstreamDiffResult,
+  UpstreamUpdateItem,
   UserInfo,
 } from '../types'
 
@@ -332,6 +341,8 @@ export const api = {
       http.post<TestCase>(`/cases/${id}/review`, payload),
     freeze: (id: number, payload: CaseFreezePayload) =>
       http.post<TestCase>(`/cases/${id}/freeze`, payload),
+    setTier: (id: number, tier: CaseTier) =>
+      http.patch<TestCase>(`/cases/${id}/tier`, { tier }),
     export: (format: 'json' | 'xlsx', query: CaseExportQuery = {}) =>
       downloadFile('/cases/export', `test_cases.${format}`, {
         format,
@@ -362,6 +373,48 @@ export const api = {
         format: options.format ?? 'xlsx',
         include_sandbox: options.include_sandbox ?? false,
       }),
+  },
+
+  // ---------------------------------------------------------------- 用例流转
+  caseFlow: {
+    upstreamCases: (query?: {
+      tag?: string
+      caliber?: string
+      module?: string
+      keyword?: string
+      page?: number
+      page_size?: number
+    }) => http.get<UpstreamCaseList>('/case-flow/upstream-cases', query),
+    pull: (payload: {
+      qa_case_ids: number[]
+      conflict_policy?: 'skip' | 'overwrite' | 'new_lineage'
+    }) => http.post<PullResult>('/case-flow/pull', payload),
+    upstreamUpdates: () =>
+      http.get<UpstreamUpdateItem[]>('/case-flow/upstream-updates'),
+    upstreamDiff: (caseId: number) =>
+      http.get<UpstreamDiffResult>(`/case-flow/cases/${caseId}/upstream-diff`),
+    syncUpstream: (caseId: number) =>
+      http.post<SyncUpstreamResult>(`/case-flow/cases/${caseId}/sync-upstream`),
+    ignoreUpstream: (caseId: number) =>
+      http.post<{ dev_case_id: number; ignored_upstream_version: number }>(
+        `/case-flow/cases/${caseId}/ignore-upstream`,
+      ),
+    submitPromotions: (payload: { source_case_ids: number[]; note?: string | null }) =>
+      http.post<CasePromotion[]>('/case-flow/promotions', payload),
+    promotions: (query?: {
+      status?: string
+      direction?: 'submitted' | 'review'
+      page?: number
+      page_size?: number
+    }) => http.get<PromotionList>('/case-flow/promotions', query),
+    promotion: (id: number) =>
+      http.get<CasePromotionDetail>(`/case-flow/promotions/${id}`),
+    approve: (id: number, comment?: string | null) =>
+      http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment }),
+    requestChanges: (id: number, comment: string) =>
+      http.post<CasePromotion>(`/case-flow/promotions/${id}/request-changes`, { comment }),
+    reject: (id: number, comment?: string | null) =>
+      http.post<CasePromotion>(`/case-flow/promotions/${id}/reject`, { comment }),
   },
 
   // ---------------------------------------------------------------- 批量任务

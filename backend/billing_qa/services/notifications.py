@@ -18,6 +18,11 @@ _NOTIFICATION_ACTIONS = {
     "role.update",
     "role.update_permissions",
     "role.delete",
+    "case_promotion:submitted",
+    "case_promotion:approved",
+    "case_promotion:changes_requested",
+    "case_promotion:rejected",
+    "case_promotion:tier_changed",
 }
 
 
@@ -120,6 +125,40 @@ def _project(row: SysAuditLog) -> NotificationOut | None:
             title="权限变更",
             message=f"{actor} 更新了角色 #{resource_id or '-'} 的权限（{count} 项）",
             level="info",
+            actor=actor,
+            resource=row.resource,
+            resource_id=resource_id,
+            created_at=row.created_at,
+        )
+    if action.startswith("case_promotion:"):
+        case_code = detail.get("source_case_code") or detail.get("target_case_code") or resource_id
+        if action == "case_promotion:submitted":
+            title = "收到用例晋级申请"
+            message = f"{actor} 提交了用例 {case_code} 的晋级申请，等待评审"
+            level = "info"
+        elif action == "case_promotion:approved":
+            title = "用例晋级已通过"
+            message = f"{actor} 已批准用例 {case_code} 晋级"
+            level = "success"
+        elif action == "case_promotion:changes_requested":
+            title = "用例晋级退回修改"
+            message = f"{actor} 退回了用例 {case_code} 的晋级申请"
+            level = "warning"
+        elif action == "case_promotion:rejected":
+            title = "用例晋级被拒绝"
+            message = f"{actor} 拒绝了用例 {case_code} 的晋级申请"
+            level = "error"
+        else:
+            title = "用例层级变更"
+            target_tier = detail.get("to")
+            tier_text = "黄金集" if target_tier == "QA_GOLDEN" else "基准集"
+            message = f"{actor} 将用例 {case_code} 标记为{tier_text}"
+            level = "info"
+        return NotificationOut(
+            id=row.id,
+            title=title,
+            message=message,
+            level=level,
             actor=actor,
             resource=row.resource,
             resource_id=resource_id,

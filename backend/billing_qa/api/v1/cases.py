@@ -34,7 +34,7 @@ from billing_qa.api.v1.tasks import (
 )
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, ProjectInfo, current_project_stage_var
 from billing_qa.core.exceptions import (
     ConflictError,
     ForbiddenError,
@@ -62,6 +62,7 @@ from billing_qa.models.model_config import ModelConfig
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase, TestCaseRevision
+from billing_qa.models.user import SysAuditLog
 from billing_qa.schemas.case import (
     CaseCreate,
     CaseDebugRequest,
@@ -69,6 +70,7 @@ from billing_qa.schemas.case import (
     CaseFreezeRequest,
     CaseOut,
     CaseReviewRequest,
+    CaseTierUpdate,
     CaseTrend,
     CaseUpdate,
     DiffChange,
@@ -522,6 +524,9 @@ async def create_case(
     case.current_version = 1
     case.created_by = operator
     case.updated_by = operator
+    case.case_tier = (
+        "QA_BASELINE" if current_project_stage_var.get() == "QA" else "DEV_WORKING"
+    )
     db.add(case)
     await db.flush()
     await _add_revision(db, case, RevisionChangeType.CREATE, operator, "创建用例")
@@ -1200,6 +1205,50 @@ async def freeze_case(
     if payload.note:
         summary += f"：{payload.note}"
     return await _commit_case_change(db, case, operator, summary)
+
+
+@router.patch(
+    "/{case_id}/tier",
+    response_model=CaseOut,
+    summary="标记 QA 基准集 / 黄金集",
+    dependencies=[Depends(require_permission("case:tier_golden"))],
+)
+async def set_case_tier(
+    case_id: int,
+    payload: CaseTierUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> CaseOut:
+    if project.stage != "QA":
+        raise ValidationError("仅 QA 项目可以标记基准集 / 黄金集")
+    case = await _get_case(db, case_id)
+    previous = case.case_tier or "QA_BASELINE"
+    if previous == payload.tier:
+        enriched = await _enrich_cases(db, [case])
+        return enriched[0]
+    case.case_tier = payload.tier
+    case.updated_by = user.username
+    db.add(
+        SysAuditLog(
+            project_id=project.id,
+            actor_id=user.id,
+            actor_username=user.username,
+            action="case_promotion:tier_changed",
+            resource="test_case",
+            resource_id=str(case.id),
+            success=True,
+            detail={
+                "case_id": case.id,
+                "case_code": case.code,
+                "from": previous,
+                "to": payload.tier,
+            },
+        )
+    )
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
 
 
 @router.put(

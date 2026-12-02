@@ -35,7 +35,7 @@ from billing_qa.models.user import (
     sys_role_permission,
     sys_user_role,
 )
-from billing_qa.models.workspace import SysApiToken
+from billing_qa.models.workspace import Project, SysApiToken
 
 _bearer = HTTPBearer(auto_error=False)
 PAT_PREFIX = "bqb_pat_"
@@ -100,12 +100,15 @@ def create_download_ticket(
     user_id: int,
     username: str,
     token_version: int,
+    *,
+    project_id: int,
     expires_seconds: int = DOWNLOAD_TICKET_SECONDS,
 ) -> tuple[str, int]:
     """创建只能用于导出接口的短时下载凭证。
 
     浏览器原生下载无法携带 Authorization 头，前端把该凭证拼到下载 URL；
-    凭证只允许访问 ``/export`` 路径，且 60 秒后失效。
+    凭证只允许访问 ``/export`` 路径，60 秒后失效，并**锁定签发时的项目**，
+    下载端无需再传 ``X-Project-Id`` 也不会串租户。
     """
     expire = datetime.now(UTC) + timedelta(seconds=expires_seconds)
     payload = {
@@ -113,6 +116,7 @@ def create_download_ticket(
         "username": username,
         "ver": token_version,
         "scope": DOWNLOAD_TICKET_SCOPE,
+        "project_id": int(project_id),
         "jti": uuid.uuid4().hex,
         "iat": datetime.now(UTC),
         "exp": expire,
@@ -282,6 +286,49 @@ async def _bind_request_project(
     )
 
 
+async def _bind_ticket_project(
+    request: Request,
+    payload: dict,
+    user: CurrentUser,
+    db: AsyncSession,
+) -> CurrentUser:
+    """下载票据项目锁定：票据自带 project_id，Header 只能一致不能覆盖。"""
+    from billing_qa.core.project_scope import resolve_project_for_user
+
+    ticket_project_id = payload.get("project_id")
+    if ticket_project_id is None:
+        # 兼容上线前已签发且尚未过期的旧票据；新票据必须携带 project_id。
+        return await _bind_request_project(request, user, db)
+
+    project_id_header = (request.headers.get("X-Project-Id") or "").strip()
+    project_code_header = (request.headers.get("X-Project-Code") or "").strip()
+    ticket_project_id = int(ticket_project_id)
+    if project_id_header and project_id_header != str(ticket_project_id):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "下载凭证已锁定其他项目，禁止跨项目下载"
+        )
+    if project_code_header:
+        code_project_id = await db.scalar(
+            select(Project.id).where(Project.code == project_code_header)
+        )
+        if code_project_id != ticket_project_id:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, "下载凭证已锁定其他项目，禁止跨项目下载"
+            )
+    resolution = await resolve_project_for_user(
+        db,
+        user,
+        project_id_header=str(ticket_project_id),
+        allow_default=False,
+    )
+    return replace(
+        user,
+        project_id=resolution.project.id,
+        project_stage=resolution.project.stage,
+        permissions=resolution.permissions,
+    )
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -307,11 +354,8 @@ async def get_current_user(
         payload = decode_access_token(ticket)
         if payload.get("scope") != DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("无效的下载凭证")
-        return await _bind_request_project(
-            request,
-            await resolve_token_user(payload, db=db, allow_download_scope=True),
-            db,
-        )
+        user = await resolve_token_user(payload, db=db, allow_download_scope=True)
+        return await _bind_ticket_project(request, payload, user, db)
 
     raise _unauthorized("未登录或缺少访问令牌")
 

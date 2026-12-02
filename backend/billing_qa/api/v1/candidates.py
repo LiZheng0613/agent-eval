@@ -17,7 +17,7 @@ from billing_qa.api.v1.cases import (
     _validate_strategy,
 )
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_stage_var
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
@@ -255,6 +255,10 @@ async def promote_candidate(
     case.current_version = 1
     case.created_by = operator
     case.updated_by = operator
+    case.origin_type = "MINED_FROM_TRACE"
+    case.case_tier = (
+        "QA_BASELINE" if current_project_stage_var.get() == "QA" else "DEV_WORKING"
+    )
     db.add(case)
     await db.flush()
     await _add_revision(db, case, RevisionChangeType.CREATE, operator, "候选转正创建")

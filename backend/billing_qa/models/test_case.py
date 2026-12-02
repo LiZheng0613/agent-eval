@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 
 from sqlalchemy import (
@@ -33,6 +34,8 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
         Index("ix_test_case_active_updated", "deleted_at", "updated_at", "id"),
         Index("ix_test_case_sim_tpl", "simulator_template_id"),
         Index("ix_test_case_judge_tpl", "judge_template_id"),
+        # Phase 4：同域 Dev/QA 配对锚点；按项目内唯一性检索。
+        Index("ix_test_case_project_lineage", "project_id", "lineage_key"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -130,6 +133,36 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
     reviewed_by: Mapped[str | None] = mapped_column(String(64))
     dataset_version: Mapped[str | None] = mapped_column(String(32), default="v1")
     dedupe_hash: Mapped[str | None] = mapped_column(String(64), comment="去重指纹")
+
+    # ---- Phase 4：开发/测试用例血缘与层级 ----
+    lineage_key: Mapped[str] = mapped_column(
+        String(36),
+        nullable=False,
+        default=lambda: uuid.uuid4().hex,
+        comment="同 AgentDomain 内 Dev/QA 配对锚点（UUIDv4）",
+    )
+    upstream_case_id: Mapped[int | None] = mapped_column(
+        ForeignKey("test_case.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Dev 用例指向的 QA 对应用例 ID",
+    )
+    upstream_revision_version: Mapped[int | None] = mapped_column(
+        Integer, comment="已同步/晋级对齐的 QA TestCaseRevision.version"
+    )
+    case_tier: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="DEV_WORKING",
+        server_default="DEV_WORKING",
+        comment="DEV_WORKING / QA_BASELINE / QA_GOLDEN",
+    )
+    origin_type: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="MANUAL",
+        server_default="MANUAL",
+        comment="MANUAL / PULLED_FROM_QA / PROMOTED_FROM_DEV / MINED_FROM_TRACE",
+    )
 
     revisions: Mapped[list[TestCaseRevision]] = relationship(
         back_populates="case", cascade="all, delete-orphan", lazy="noload"

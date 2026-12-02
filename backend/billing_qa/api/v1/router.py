@@ -10,6 +10,7 @@ from billing_qa.api.v1 import (
     calibers,
     candidates,
     capabilities,
+    case_flow,
     cases,
     environments,
     executions,
@@ -40,6 +41,7 @@ api_router.include_router(prompts.router)
 api_router.include_router(cases.router)
 api_router.include_router(capabilities.router)
 api_router.include_router(candidates.router)
+api_router.include_router(case_flow.router)
 api_router.include_router(calibers.router)
 api_router.include_router(grader.router)
 api_router.include_router(maintenance.router)

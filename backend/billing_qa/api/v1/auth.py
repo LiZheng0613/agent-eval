@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import NotFoundError
 from billing_qa.core.permissions import SYSTEM_ADMIN_CODE
@@ -123,10 +123,16 @@ async def download_ticket(
     row = await db.get(SysUser, user.id)
     if row is None:
         raise NotFoundError("账号不存在")
+    project_id = current_project_id_var.get()
+    if project_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="签发下载凭证必须指定项目上下文（X-Project-Id）",
+        )
     ticket, expires_in = create_download_ticket(
-        row.id, row.username, row.token_version
+        row.id, row.username, row.token_version, project_id=project_id
     )
-    return {"ticket": ticket, "expires_in": expires_in}
+    return {"ticket": ticket, "expires_in": expires_in, "project_id": project_id}
 
 
 @router.post("/change-password", response_model=TokenResponse, summary="修改密码")

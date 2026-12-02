@@ -12,10 +12,14 @@ import StatusPill from '../components/StatusPill.vue'
 import TestCaseDrawer from './components/TestCaseDrawer.vue'
 import type {
   CasePayload,
+  CasePromotion,
   Environment,
   ModelConfig,
   PromptListItem,
   TestCase,
+  UpstreamCaseItem,
+  UpstreamDiffResult,
+  UpstreamUpdateItem,
 } from '../types'
 import { errorMessage } from '../utils/errors'
 import { fetchAllPages, readPageSize, savePageSize } from '../utils/pagination'
@@ -34,12 +38,27 @@ import {
 import { useDebugStore } from '../stores/debug'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
+import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
 
 const router = useRouter()
 const toast = useToastStore()
 const auth = useAuthStore()
 const debugStore = useDebugStore()
+const workspace = useWorkspaceStore()
+
+const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
+const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
+const canPull = computed(() => auth.can('case_flow:pull') || workspace.can('case_flow:pull'))
+const canSubmitPromotion = computed(
+  () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
+)
+const canApprovePromotion = computed(
+  () => auth.can('case_flow:promote_approve') || workspace.can('case_flow:promote_approve'),
+)
+const canMarkGolden = computed(
+  () => auth.can('case:tier_golden') || workspace.can('case:tier_golden'),
+)
 
 const cases = ref<TestCase[]>([])
 const total = ref(0)
@@ -126,6 +145,197 @@ const importHasWrites = computed(() => {
   const preview = importPreview.value
   return !!preview && preview.created + preview.updated > 0
 })
+
+// ---------------------------------------------------------------- Phase 4 流转
+const upstreamUpdates = ref<Record<number, UpstreamUpdateItem>>({})
+const pullOpen = ref(false)
+const upstreamLoading = ref(false)
+const upstreamCases = ref<UpstreamCaseItem[]>([])
+const upstreamTotal = ref(0)
+const selectedUpstreamIds = ref<number[]>([])
+const pullConflict = ref<'skip' | 'overwrite' | 'new_lineage'>('skip')
+const pulling = ref(false)
+const upstreamFilters = reactive({ tag: '', caliber: '', module: '', keyword: '' })
+
+const diffOpen = ref(false)
+const diffLoading = ref(false)
+const diffData = ref<UpstreamDiffResult | null>(null)
+const diffSyncing = ref(false)
+
+const promotionOpen = ref(false)
+const promotionSubmitting = ref(false)
+const promotionNote = ref('')
+const promotionTargetIds = ref<number[]>([])
+const promotionResultOpen = ref(false)
+const promotionResults = ref<CasePromotion[]>([])
+
+function hasUpstreamUpdate(item: TestCase): boolean {
+  return !!upstreamUpdates.value[item.id]
+}
+
+async function loadUpstreamUpdates(): Promise<void> {
+  upstreamUpdates.value = {}
+  if (!isDevProject.value || !canPull.value) return
+  try {
+    const rows = await api.caseFlow.upstreamUpdates()
+    upstreamUpdates.value = Object.fromEntries(rows.map((row) => [row.dev_case_id, row]))
+  } catch {
+    // 上游版本检查失败不阻塞用例列表。
+  }
+}
+
+async function openPull(): Promise<void> {
+  pullOpen.value = true
+  selectedUpstreamIds.value = []
+  await loadUpstreamCases()
+}
+
+async function loadUpstreamCases(): Promise<void> {
+  upstreamLoading.value = true
+  try {
+    const data = await api.caseFlow.upstreamCases({
+      tag: upstreamFilters.tag.trim() || undefined,
+      caliber: upstreamFilters.caliber.trim() || undefined,
+      module: upstreamFilters.module.trim() || undefined,
+      keyword: upstreamFilters.keyword.trim() || undefined,
+      page: 1,
+      page_size: 100,
+    })
+    upstreamCases.value = data.items
+    upstreamTotal.value = data.total
+  } catch (exc) {
+    upstreamCases.value = []
+    upstreamTotal.value = 0
+    toast.error(errorMessage(exc))
+  } finally {
+    upstreamLoading.value = false
+  }
+}
+
+function toggleUpstream(id: number): void {
+  const index = selectedUpstreamIds.value.indexOf(id)
+  if (index >= 0) selectedUpstreamIds.value.splice(index, 1)
+  else selectedUpstreamIds.value.push(id)
+}
+
+async function submitPull(): Promise<void> {
+  if (!selectedUpstreamIds.value.length) {
+    toast.error('请先选择要拉取的 QA 用例')
+    return
+  }
+  pulling.value = true
+  try {
+    const result = await api.caseFlow.pull({
+      qa_case_ids: [...selectedUpstreamIds.value],
+      conflict_policy: pullConflict.value,
+    })
+    const summary = [`新增 ${result.created}`, `更新 ${result.updated}`]
+    if (result.skipped) summary.push(`跳过 ${result.skipped}`)
+    if (result.failed) summary.push(`失败 ${result.failed}`)
+    toast.success(`拉取完成：${summary.join('，')}`)
+    pullOpen.value = false
+    await Promise.all([loadCases(), loadUpstreamUpdates()])
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    pulling.value = false
+  }
+}
+
+async function openUpstreamDiff(item: TestCase): Promise<void> {
+  diffOpen.value = true
+  diffLoading.value = true
+  diffData.value = null
+  try {
+    diffData.value = await api.caseFlow.upstreamDiff(item.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    diffLoading.value = false
+  }
+}
+
+async function syncFromUpstream(): Promise<void> {
+  const data = diffData.value
+  if (!data) return
+  diffSyncing.value = true
+  try {
+    await api.caseFlow.syncUpstream(data.dev_case_id)
+    toast.success('已用 QA 最新快照覆盖本地用例')
+    diffOpen.value = false
+    await Promise.all([loadCases(), loadUpstreamUpdates()])
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    diffSyncing.value = false
+  }
+}
+
+async function ignoreUpstreamVersion(): Promise<void> {
+  const data = diffData.value
+  if (!data) return
+  try {
+    await api.caseFlow.ignoreUpstream(data.dev_case_id)
+    toast.success('已忽略该上游版本，本地调测稿保持不变')
+    diffOpen.value = false
+    await loadUpstreamUpdates()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function openPromotion(item?: TestCase): void {
+  const ids = item ? [item.id] : [...selectedIds.value]
+  if (!ids.length) {
+    toast.error('请先勾选要申请晋级的 Dev 用例')
+    return
+  }
+  promotionTargetIds.value = ids
+  promotionNote.value = ''
+  promotionResults.value = []
+  promotionOpen.value = true
+}
+
+async function submitPromotion(): Promise<void> {
+  promotionSubmitting.value = true
+  try {
+    const results = await api.caseFlow.submitPromotions({
+      source_case_ids: promotionTargetIds.value,
+      note: promotionNote.value.trim() || null,
+    })
+    promotionResults.value = results
+    promotionOpen.value = false
+    promotionResultOpen.value = true
+    await Promise.all([loadCases(), loadUpstreamUpdates()])
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    promotionSubmitting.value = false
+  }
+}
+
+async function toggleGolden(item: TestCase): Promise<void> {
+  const target = item.case_tier === 'QA_GOLDEN' ? 'QA_BASELINE' : 'QA_GOLDEN'
+  try {
+    await api.cases.setTier(item.id, target)
+    toast.success(target === 'QA_GOLDEN' ? '已标记为黄金集' : '已恢复为基准集')
+    await loadCases()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function tierLabel(tier?: string | null): string {
+  if (tier === 'QA_GOLDEN') return '黄金集'
+  if (tier === 'QA_BASELINE') return '基准集'
+  return '开发稿'
+}
+
+function tierClass(tier?: string | null): string {
+  if (tier === 'QA_GOLDEN') return 'bg-amber-50 text-amber-700'
+  if (tier === 'QA_BASELINE') return 'bg-sky-50 text-sky-700'
+  return 'bg-slate-100 text-slate-600'
+}
 
 const selectedIds = ref<number[]>([])
 const batchOpen = ref(false)
@@ -532,6 +742,7 @@ function changePageSize(size: number): void {
 onMounted(() => {
   void loadOptions()
   void loadCases()
+  void loadUpstreamUpdates()
 })
 </script>
 
@@ -544,6 +755,29 @@ onMounted(() => {
     >
       <template #actions>
         <input ref="importInput" type="file" accept=".json" class="hidden" @change="onImport" />
+        <button
+          v-if="isDevProject && canPull"
+          class="btn-ghost"
+          title="从同域 QA 用例全集按需拉取子集"
+          @click="openPull"
+        >
+          从测试基线拉取
+        </button>
+        <button
+          v-if="isDevProject && canSubmitPromotion"
+          class="btn-ghost"
+          title="将选中的 Dev 用例提交 QA 评审（先跑四道门禁）"
+          @click="openPromotion()"
+        >
+          申请晋级<span v-if="selectedIds.length">（{{ selectedIds.length }}）</span>
+        </button>
+        <button
+          v-if="isQaProject && canApprovePromotion"
+          class="btn-ghost"
+          @click="router.push({ name: 'promotions' })"
+        >
+          晋级评审工作台
+        </button>
         <button v-if="auth.can('case:import')" class="btn-ghost" @click="triggerImport">导入 JSON</button>
         <button v-if="auth.can('case:export')" class="btn-ghost" @click="exportCases">导出 JSON</button>
         <button
@@ -694,6 +928,20 @@ onMounted(() => {
                   <StatusPill :status="item.status" size="sm" />
                   <span class="font-mono text-[10px] text-slate-500">v{{ item.current_version }}</span>
                   <span class="rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-500">{{ item.priority }}</span>
+                  <span
+                    v-if="isQaProject"
+                    class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="tierClass(item.case_tier)"
+                  >
+                    {{ tierLabel(item.case_tier) }}
+                  </span>
+                  <span
+                    v-if="hasUpstreamUpdate(item)"
+                    class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                    title="QA 上游已有新版本，可查看字段级 Diff 后同步"
+                  >
+                    上游有更新
+                  </span>
                 </div>
                 <button
                   class="mt-1 block max-w-full truncate text-left text-sm text-slate-800 transition hover:text-brand"
@@ -747,6 +995,27 @@ onMounted(() => {
               <td class="td sticky right-0 z-10 bg-white">
                 <div class="flex flex-wrap justify-end gap-1">
                   <button class="btn-ghost btn-xs" @click="openDetail(item)">详情</button>
+                  <button
+                    v-if="isDevProject && canPull && item.upstream_case_id"
+                    class="btn-ghost btn-xs"
+                    @click="openUpstreamDiff(item)"
+                  >
+                    上游 Diff
+                  </button>
+                  <button
+                    v-if="isDevProject && canSubmitPromotion"
+                    class="btn-ghost btn-xs"
+                    @click="openPromotion(item)"
+                  >
+                    申请晋级
+                  </button>
+                  <button
+                    v-if="isQaProject && canMarkGolden"
+                    class="btn-ghost btn-xs"
+                    @click="toggleGolden(item)"
+                  >
+                    {{ item.case_tier === 'QA_GOLDEN' ? '取消黄金' : '标记黄金' }}
+                  </button>
                   <button v-if="auth.can('case:create')" class="btn-ghost btn-xs" @click="openCopy(item)">复制</button>
                   <button
                     v-if="auth.can('case:debug')"
@@ -1072,6 +1341,207 @@ onMounted(() => {
         >
           {{ importRunning ? '导入中…' : `确认导入（${importPreview?.created ?? 0} 新增 / ${importPreview?.updated ?? 0} 更新）` }}
         </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="pullOpen"
+      title="从测试基线拉取用例"
+      subtitle="按标签 / 业务口径 / 模块 / 关键词筛选同域 QA 用例，拉取到当前 Dev 空间"
+      width="xl"
+    >
+      <div class="space-y-4">
+        <div class="grid gap-2 sm:grid-cols-4">
+          <input v-model="upstreamFilters.keyword" class="input" placeholder="关键词" @keyup.enter="loadUpstreamCases" />
+          <input v-model="upstreamFilters.tag" class="input" placeholder="标签" @keyup.enter="loadUpstreamCases" />
+          <input v-model="upstreamFilters.module" class="input" placeholder="模块标签" @keyup.enter="loadUpstreamCases" />
+          <input v-model="upstreamFilters.caliber" class="input" placeholder="业务口径关键词" @keyup.enter="loadUpstreamCases" />
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="btn-ghost btn-xs" :disabled="upstreamLoading" @click="loadUpstreamCases">查询</button>
+          <span class="text-[11px] text-slate-500">共 {{ upstreamTotal }} 条 QA 用例</span>
+          <span class="ml-auto text-[11px] text-indigo-600">已选 {{ selectedUpstreamIds.length }} 条</span>
+        </div>
+        <div class="max-h-[420px] overflow-auto rounded-xl border border-line">
+          <table class="table-shell">
+            <thead>
+              <tr>
+                <th class="th w-10"></th>
+                <th class="th">QA 用例</th>
+                <th class="th w-28">层级</th>
+                <th class="th w-32">Dev 配对</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in upstreamCases" :key="item.id">
+                <td class="td">
+                  <input
+                    type="checkbox"
+                    class="h-4 w-4 rounded border-slate-300 bg-white"
+                    :checked="selectedUpstreamIds.includes(item.id)"
+                    @change="toggleUpstream(item.id)"
+                  />
+                </td>
+                <td class="td">
+                  <p class="font-mono text-xs text-indigo-600">{{ item.code }} · v{{ item.current_version }}</p>
+                  <p class="text-sm text-slate-800">{{ item.name }}</p>
+                  <div class="mt-1 flex flex-wrap gap-1">
+                    <span v-for="tag in item.tags ?? []" :key="String(tag)" class="tag">{{ tag }}</span>
+                  </div>
+                </td>
+                <td class="td">
+                  <span class="rounded-full px-1.5 py-0.5 text-[10px]" :class="tierClass(item.case_tier)">
+                    {{ tierLabel(item.case_tier) }}
+                  </span>
+                </td>
+                <td class="td text-xs text-slate-500">
+                  <span v-if="item.paired_dev_case_code" class="text-emerald-600">{{ item.paired_dev_case_code }}</span>
+                  <span v-else>未拉取</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <EmptyState
+            v-if="!upstreamLoading && upstreamCases.length === 0"
+            title="没有匹配的 QA 用例"
+            description="调整筛选条件后重试。"
+          />
+        </div>
+        <div>
+          <label class="label">已存在配对时的处理策略</label>
+          <select v-model="pullConflict" class="input">
+            <SelectButton />
+            <option value="skip">跳过已配对用例（推荐）</option>
+            <option value="overwrite">覆盖 Dev 本地内容并生成新版本</option>
+            <option value="new_lineage">作为全新血缘副本另存</option>
+          </select>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="pullOpen = false">取消</button>
+        <button class="btn-primary" :disabled="pulling || !selectedUpstreamIds.length" @click="submitPull">
+          {{ pulling ? '拉取中…' : `拉取 ${selectedUpstreamIds.length} 条到 Dev` }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="diffOpen"
+      title="上游字段级 Diff"
+      :subtitle="diffData ? `${diffData.dev_case_code} ← QA ${diffData.upstream_case_id} v${diffData.upstream_version}` : ''"
+      width="xl"
+    >
+      <div v-if="diffLoading" class="py-10 text-center text-sm text-slate-500">正在比对上游版本…</div>
+      <EmptyState
+        v-else-if="!diffData || diffData.changes.length === 0"
+        title="没有字段差异"
+        description="本地用例已与 QA 最新版本一致。"
+      />
+      <div v-else class="max-h-[480px] overflow-auto rounded-xl border border-line">
+        <table class="table-shell">
+          <thead>
+            <tr>
+              <th class="th w-48">字段</th>
+              <th class="th">本地当前值</th>
+              <th class="th">QA 最新值</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="change in diffData.changes" :key="change.path">
+              <td class="td text-xs">
+                <p class="font-medium text-slate-700">{{ change.label }}</p>
+                <p class="font-mono text-[10px] text-slate-400">{{ change.path }}</p>
+              </td>
+              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-rose-700">
+                {{ change.old == null ? '—' : JSON.stringify(change.old, null, 2) }}
+              </td>
+              <td class="td max-w-[260px] whitespace-pre-wrap break-all text-xs text-emerald-700">
+                {{ change.new == null ? '—' : JSON.stringify(change.new, null, 2) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="diffOpen = false">关闭</button>
+        <button class="btn-ghost" :disabled="diffSyncing || !diffData" @click="ignoreUpstreamVersion">
+          保留本地调测稿
+        </button>
+        <button class="btn-primary" :disabled="diffSyncing || !diffData" @click="syncFromUpstream">
+          {{ diffSyncing ? '同步中…' : '用 QA 最新快照覆盖本地' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="promotionOpen"
+      title="申请晋级到 QA"
+      subtitle="提交时立即运行四道门禁：契约完整性 / 模板规则 / 执行实证 / 血缘查重"
+      width="lg"
+    >
+      <div class="space-y-3">
+        <div class="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
+          本次将提交 <span class="font-semibold">{{ promotionTargetIds.length }}</span> 条 Dev 用例；门禁失败会直接退回，不会产生测试通知。
+        </div>
+        <div>
+          <label class="label">提交说明（可选）</label>
+          <textarea v-model="promotionNote" class="input min-h-24" placeholder="说明本次晋级的业务背景、口径变更或联调结论" />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="promotionOpen = false">取消</button>
+        <button class="btn-primary" :disabled="promotionSubmitting" @click="submitPromotion">
+          {{ promotionSubmitting ? '门禁检查中…' : '提交晋级' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="promotionResultOpen"
+      title="四道门禁体检结果"
+      subtitle="逐条查看通过 / 失败原因；通过的门禁单已进入 QA 评审队列"
+      width="xl"
+    >
+      <div class="max-h-[520px] space-y-3 overflow-auto">
+        <div
+          v-for="item in promotionResults"
+          :key="item.id"
+          class="rounded-xl border p-3"
+          :class="item.status === 'PENDING_REVIEW' ? 'border-emerald-200 bg-emerald-50/40' : 'border-rose-200 bg-rose-50/40'"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-mono text-xs text-indigo-600">晋级单 #{{ item.id }}</span>
+            <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="item.status === 'PENDING_REVIEW' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'">
+              {{ item.status === 'PENDING_REVIEW' ? '已进入评审' : '门禁未通过' }}
+            </span>
+            <span class="text-[11px] text-slate-500">{{ item.action_type === 'UPDATE' ? '更新已有 QA 用例' : '新建 QA 用例' }}</span>
+            <button
+              v-if="item.status === 'PENDING_REVIEW' && canApprovePromotion"
+              class="btn-ghost btn-xs ml-auto"
+              @click="router.push({ name: 'promotions' })"
+            >
+              去评审
+            </button>
+          </div>
+          <div class="mt-2 grid gap-2 sm:grid-cols-2">
+            <div
+              v-for="gate in item.gate_report?.gates ?? []"
+              :key="gate.key"
+              class="rounded-lg border bg-white px-2.5 py-2 text-[11px]"
+              :class="gate.passed ? 'border-emerald-200' : 'border-rose-200'"
+            >
+              <p class="font-medium" :class="gate.passed ? 'text-emerald-700' : 'text-rose-700'">
+                Gate {{ gate.index }} · {{ gate.name }} · {{ gate.passed ? '通过' : '失败' }}
+              </p>
+              <ul v-if="gate.issues.length" class="mt-1 list-disc space-y-0.5 pl-4 text-rose-600">
+                <li v-for="(issue, index) in gate.issues" :key="index">{{ issue }}</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-primary" @click="promotionResultOpen = false">知道了</button>
       </template>
     </BaseModal>
 

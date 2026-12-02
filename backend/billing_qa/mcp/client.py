@@ -266,6 +266,8 @@ class InternalBackendClient:
             else:
                 token = await self.login()
                 headers["Authorization"] = f"Bearer {token}"
+                if project_id is not None:
+                    headers["X-Project-Id"] = str(project_id)
         # httpx 会丢弃值为 None 的 query 参数，这里显式清理避免误传。
         clean_params = {
             key: value

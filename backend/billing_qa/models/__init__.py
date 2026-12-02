@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from billing_qa.models.candidate import Caliber, CaseCandidate, GraderEval
 from billing_qa.models.capability import Capability, DataSource
+from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult, GoldQuery
@@ -34,6 +35,7 @@ __all__ = [
     "Caliber",
     "Capability",
     "CaseCandidate",
+    "CasePromotion",
     "CaseRetryRequest",
     "DataSource",
     "Environment",

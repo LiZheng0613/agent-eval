@@ -60,6 +60,19 @@ const projectRoutes: RouteRecordRaw[] = [
     },
   },
   {
+    path: 'promotions',
+    name: 'promotions',
+    component: () => import('./views/PromotionsView.vue'),
+    meta: {
+      title: '晋级评审',
+      anyPermissions: [
+        'case_flow:pull',
+        'case_flow:promote_submit',
+        'case_flow:promote_approve',
+      ],
+    },
+  },
+  {
     path: 'prompts',
     name: 'prompts',
     component: () => import('./views/PromptsView.vue'),

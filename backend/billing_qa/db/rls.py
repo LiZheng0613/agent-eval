@@ -13,6 +13,7 @@ logger = get_logger(__name__)
 STRICT_POLICY = "p_tenant_isolation"
 HYBRID_SELECT_POLICY = "p_hybrid_select"
 HYBRID_WRITE_POLICY = "p_hybrid_write"
+CASE_FLOW_POLICY = "p_case_flow_participant"
 
 
 def _is_postgresql(op) -> bool:
@@ -87,9 +88,41 @@ def disable_rls(op, table_name: str) -> None:
     """可逆关闭 RLS（downgrade 用）。"""
     if not _is_postgresql(op):
         return
-    for policy in (STRICT_POLICY, HYBRID_SELECT_POLICY, HYBRID_WRITE_POLICY):
+    for policy in (
+        STRICT_POLICY,
+        HYBRID_SELECT_POLICY,
+        HYBRID_WRITE_POLICY,
+        CASE_FLOW_POLICY,
+    ):
         op.execute(text(f"DROP POLICY IF EXISTS {policy} ON {table_name}"))
     op.execute(text(f"ALTER TABLE {table_name} DISABLE ROW LEVEL SECURITY"))
+
+
+def enable_case_promotion_rls(op, table_name: str = "case_promotion") -> None:
+    """域级晋级单：源项目与目标项目双方都可读写同一条流转记录。"""
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {CASE_FLOW_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {CASE_FLOW_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+            )
+            """
+        )
+    )
 
 
 async def verify_rls_runtime_role(engine: AsyncEngine) -> None:

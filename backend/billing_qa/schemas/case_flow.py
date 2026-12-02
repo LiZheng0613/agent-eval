@@ -1,0 +1,129 @@
+"""Phase 4 用例流转（拉取 / Diff / 晋级 / 评审）Schema。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from billing_qa.schemas.common import ORMModel
+
+
+class UpstreamCaseItem(BaseModel):
+    id: int
+    code: str
+    name: str
+    description: str | None = None
+    case_type: str
+    priority: str | None = None
+    tags: list[Any] | None = None
+    case_tier: str
+    current_version: int
+    updated_at: datetime | None = None
+    dedupe_hash: str | None = None
+    paired_dev_case_id: int | None = None
+    paired_dev_case_code: str | None = None
+
+
+class UpstreamCaseList(BaseModel):
+    items: list[UpstreamCaseItem]
+    total: int
+    page: int = 1
+    page_size: int = 20
+    project_id: int
+    project_code: str
+
+
+class PullRequest(BaseModel):
+    qa_case_ids: list[int] = Field(min_length=1)
+    conflict_policy: Literal["skip", "overwrite", "new_lineage"] = "skip"
+
+
+class PullItemResult(BaseModel):
+    qa_case_id: int
+    status: Literal["created", "updated", "skipped", "failed"]
+    dev_case_id: int | None = None
+    dev_case_code: str | None = None
+    message: str | None = None
+
+
+class PullResult(BaseModel):
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+    failed: int = 0
+    items: list[PullItemResult] = Field(default_factory=list)
+
+
+class UpstreamUpdateItem(BaseModel):
+    dev_case_id: int
+    dev_case_code: str
+    dev_case_name: str
+    upstream_case_id: int
+    upstream_case_code: str
+    local_version: int
+    upstream_version: int
+    upstream_updated_at: datetime | None = None
+
+
+class UpstreamDiff(BaseModel):
+    dev_case_id: int
+    dev_case_code: str
+    upstream_case_id: int
+    local_version: int
+    upstream_version: int
+    changes: list[dict[str, Any]] = Field(default_factory=list)
+    total: int = 0
+
+
+class SyncUpstreamResult(BaseModel):
+    dev_case_id: int
+    dev_case_code: str
+    version: int
+    upstream_revision_version: int
+    changes: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PromotionSubmitRequest(BaseModel):
+    source_case_ids: list[int] = Field(min_length=1)
+    note: str | None = Field(default=None, max_length=4000)
+
+
+class PromotionReviewRequest(BaseModel):
+    comment: str | None = Field(default=None, max_length=4000)
+
+
+class PromotionOut(ORMModel):
+    id: int
+    domain_id: int
+    source_project_id: int
+    target_project_id: int
+    source_case_id: int
+    source_revision_version: int
+    target_case_id: int | None
+    action_type: str
+    status: str
+    submit_note: str | None
+    submitted_by: str
+    reviewer_id: int | None
+    reviewed_by: str | None
+    review_comment: str | None
+    reviewed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    gate_report: dict[str, Any] | None = None
+    evidence_snapshot: dict[str, Any] | None = None
+
+
+class PromotionDetail(PromotionOut):
+    source_snapshot: dict[str, Any]
+    target_snapshot: dict[str, Any] | None = None
+    diff: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PromotionList(BaseModel):
+    items: list[PromotionOut]
+    total: int
+    page: int = 1
+    page_size: int = 20

@@ -472,6 +472,10 @@ class CaseFreezeRequest(BaseModel):
     note: str | None = Field(default=None, max_length=512)
 
 
+class CaseTierUpdate(BaseModel):
+    tier: Literal["QA_BASELINE", "QA_GOLDEN"] = Field(description="基准集 / 黄金集")
+
+
 class FactAtomView(FactAtom):
     section: Literal["must", "may", "must_not"]
 
@@ -527,6 +531,11 @@ class CaseOut(ORMModel):
     reviewed_by: str | None = None
     dataset_version: str | None = None
     dedupe_hash: str | None = None
+    case_tier: str = "DEV_WORKING"
+    origin_type: str = "MANUAL"
+    lineage_key: str | None = None
+    upstream_case_id: int | None = None
+    upstream_revision_version: int | None = None
     simulator_template_code: str | None = None
     judge_template_code: str | None = None
     simulator_template_name: str | None = None

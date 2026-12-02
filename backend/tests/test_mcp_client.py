@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import mcp_project_id_var
 from billing_qa.mcp.client import BackendError, InternalBackendClient
 
 
@@ -44,7 +45,8 @@ def build_fake_app(state: dict) -> FastAPI:
         return {"filename": file.filename, "size": len(content)}
 
     @app.post(f"{settings.api_prefix}/auth/download-ticket")
-    async def download_ticket() -> dict:
+    async def download_ticket(request: Request) -> dict:
+        state["ticket_project_header"] = request.headers.get("X-Project-Id")
         return {"ticket": "ticket-abc", "expires_in": 60}
 
     @app.get(f"{settings.api_prefix}/text")
@@ -125,3 +127,18 @@ async def test_aclose_recreates_http_client_on_next_call():
     assert (await client.request_json("GET", "/items/4")) == {"id": 4}
     assert state["logins"] == 2
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_download_ticket_forwards_bound_project_header():
+    """MCP 登录模式签发下载票据时同样透传 PAT/请求锁定的项目。"""
+    state = {"logins": 0, "valid_token": None, "flaky": False}
+    client = InternalBackendClient(build_fake_app(state))
+    token = mcp_project_id_var.set(42)
+    try:
+        ticket = await client.download_ticket()
+    finally:
+        mcp_project_id_var.reset(token)
+        await client.aclose()
+    assert ticket == {"ticket": "ticket-abc", "expires_in": 60}
+    assert state["ticket_project_header"] == "42"
