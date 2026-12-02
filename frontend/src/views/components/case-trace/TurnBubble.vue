@@ -71,6 +71,7 @@ const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) 
 
     <div v-show="!collapsed" class="brow user">
       <div class="bbubble-user">{{ turn.query || '（本轮没有提问记录）' }}</div>
+      <div class="bava user" aria-hidden="true"><TraceIcon name="user" :size="13" /></div>
     </div>
 
     <div v-show="!collapsed" class="brow ai">
@@ -182,7 +183,7 @@ const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) 
 .bdivider .intent { color: #6b7280; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bdivider .met { display: inline-flex; align-items: center; gap: 3px; font-family: Consolas, monospace; }
 .bdivider .dot { color: #d4d4d8; }
-.brow.user { display: flex; justify-content: flex-end; }
+.brow.user { display: flex; justify-content: flex-end; align-items: flex-start; gap: 9px; }
 .bbubble-user {
   max-width: 62%;
   background: linear-gradient(135deg, #6366f1, #4f46e5);
@@ -207,6 +208,14 @@ const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) 
   color: #fff;
   display: grid;
   place-items: center;
+}
+/* 用户头像：白底浮起 + 靛蓝图标，和 Agent 的实心渐变区分，也不与用户气泡撞色 */
+.bava.user {
+  background: #ffffff;
+  color: #4f46e5;
+  box-shadow:
+    inset 0 0 0 1px #e8e8ed,
+    0 2px 6px -2px rgba(17, 24, 39, 0.18);
 }
 .bwrap { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .bwrap.rich { flex: 1 1 auto; max-width: 92%; }
@@ -313,7 +322,7 @@ const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) 
 .lk .to { color: #c3c9d4; margin-left: 1px; }
 .evsep { width: 1px; height: 12px; background: #dcdfe6; opacity: 0.7; }
 @media (max-width: 980px) {
-  .bbubble-user { max-width: 80%; }
+  .bbubble-user { max-width: 72%; }
   .bwrap.rich { max-width: 100%; }
 }
 </style>
