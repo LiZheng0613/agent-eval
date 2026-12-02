@@ -372,7 +372,9 @@ case "${ACTION}" in
         fi
 
         if [[ "${DEMO_MODE}" == "true" ]]; then
-            "${COMPOSE[@]}" up -d mock-llm mock-target mock-capability
+            # 演示 Mock 仅补齐缺失实例：发版重建会瞬时打断旧 Worker 的在途请求，
+            # 造成 ERROR / 提前退出，破坏零停机软排空验收。
+            "${COMPOSE[@]}" up -d --no-recreate mock-llm mock-target mock-capability
         fi
 
         echo "[INFO] 执行前向兼容迁移 (db-init)..."
