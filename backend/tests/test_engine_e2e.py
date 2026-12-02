@@ -111,6 +111,31 @@ async def test_demo_case_execution(case_code: str, expected_status: str) -> None
         ).scalars().all()
         assert record.trace_blob_ref
         assert record.case_snapshot is None
+        # SQLAlchemy 的 JSON 默认 none_as_null=False 会把 None 写成 JSON null；
+        # 必须在 SQL 层确认是真正的 NULL，避免冷热剥离被 JSON null 掩盖。
+        sql_nulls = (
+            await db.execute(
+                text(
+                    "SELECT case_snapshot IS NULL, trace_blob_ref IS NOT NULL "
+                    "FROM execution_record WHERE id = :id"
+                ),
+                {"id": execution_id},
+            )
+        ).one()
+        assert sql_nulls[0] is True, "execution_record.case_snapshot 必须是 SQL NULL"
+        assert sql_nulls[1] is True
+        heavy_turns = (
+            await db.execute(
+                text(
+                    "SELECT count(*) FILTER (WHERE request_payload IS NOT NULL), "
+                    "count(*) FILTER (WHERE response_raw IS NOT NULL) "
+                    "FROM turn_trace WHERE execution_id = :id"
+                ),
+                {"id": execution_id},
+            )
+        ).one()
+        assert heavy_turns[0] == 0, "turn_trace.request_payload 必须是 SQL NULL"
+        assert heavy_turns[1] == 0, "turn_trace.response_raw 必须是 SQL NULL"
         assert turns[0].trace_blob_ref
         assert turns[0].payload_size_bytes
         assert turns[0].request_payload is None

@@ -62,7 +62,7 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
     )
     case_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="执行时的用例版本")
     case_snapshot: Mapped[dict | None] = mapped_column(
-        JSON,
+        JSON(none_as_null=True),
         nullable=True,
         comment="执行时用例全量快照（新数据落 .json.zst，PG 保留 NULL 供版本表回查）",
     )
