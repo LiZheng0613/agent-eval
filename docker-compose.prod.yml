@@ -18,6 +18,8 @@ services:
       APP_ENV: prod
       DEBUG: "false"
     read_only: true
+    volumes:
+      - trace_data:/data/traces
     tmpfs:
       - /tmp:size=512m,mode=1777
     security_opt:
