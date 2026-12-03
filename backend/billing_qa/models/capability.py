@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -48,6 +49,10 @@ class DataSource(Base, TimestampMixin, HybridProjectScopedMixin):
         ),
         Index("ix_data_source_scope", "project_id", "domain_id"),
         Index("ix_data_source_kind", "kind", "is_active"),
+        CheckConstraint(
+            "project_id IS NULL OR domain_id IS NULL",
+            name="scope_exclusive",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -97,6 +102,10 @@ class Capability(Base, TimestampMixin, HybridProjectScopedMixin):
         ),
         Index("ix_capability_scope", "project_id", "domain_id"),
         Index("ix_capability_status", "status", "is_active"),
+        CheckConstraint(
+            "project_id IS NULL OR domain_id IS NULL",
+            name="scope_exclusive",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -6,7 +6,12 @@ from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
-from billing_qa.core.permissions import BUILTIN_ROLES, PERMISSION_CATALOG, SYSTEM_ADMIN_CODE
+from billing_qa.core.permissions import (
+    BUILTIN_ROLES,
+    DEFAULT_PLATFORM_ROLE_CODE,
+    PERMISSION_CATALOG,
+    SYSTEM_ADMIN_CODE,
+)
 from billing_qa.core.security import hash_password
 from billing_qa.db.base import now
 from billing_qa.models.user import (
@@ -71,7 +76,12 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             role.is_system = spec.is_system
             role.scope = spec.scope
 
-        if not created and spec.code != SYSTEM_ADMIN_CODE and spec.scope != "PROJECT":
+        if (
+            not created
+            and spec.code != SYSTEM_ADMIN_CODE
+            and spec.scope != "PROJECT"
+            and spec.code not in {"PLATFORM_AUDITOR", DEFAULT_PLATFORM_ROLE_CODE}
+        ):
             continue
 
         existing_permission_ids = set(

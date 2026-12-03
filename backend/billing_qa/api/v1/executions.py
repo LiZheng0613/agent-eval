@@ -886,6 +886,7 @@ async def annotate_execution(
                 "execution": item.model_dump(mode="json"),
                 "timestamp": datetime.now().isoformat(),
             },
+            project_id=record.project_id,
         )
     return detail
 

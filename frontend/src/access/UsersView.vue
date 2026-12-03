@@ -67,14 +67,15 @@ function errorMessage(exc: unknown): string {
 function roleTone(code: string): string {
   const map: Record<string, string> = {
     SYSTEM_ADMIN: 'indigo',
-    CASE_OPERATOR: 'violet',
-    CASE_REVIEWER: 'amber',
-    TEST_EXECUTOR: 'emerald',
-    TEST_OPERATOR: 'emerald',
-    VIEWER: 'slate',
+    PLATFORM_AUDITOR: 'amber',
+    PLATFORM_MEMBER: 'slate',
   }
   return map[code] ?? 'slate'
 }
+
+const platformRoles = computed(() =>
+  roles.value.filter((role) => role.scope === 'PLATFORM'),
+)
 
 function statusTone(status: string): string {
   if (status === 'ACTIVE') return 'text-emerald-700 bg-emerald-50 border-emerald-200'
@@ -173,12 +174,16 @@ async function openUser(user: SystemUser): Promise<void> {
   createMode.value = false
   drawerOpen.value = true
   selected.value = null
-  selectedRoleIds.value = user.roles.map((role) => role.id)
+  selectedRoleIds.value = user.roles
+    .filter((role) => role.scope === 'PLATFORM')
+    .map((role) => role.id)
   tempPassword.value = null
   try {
     const detail = await api.users.get(user.id)
     selected.value = detail
-    selectedRoleIds.value = detail.roles.map((role) => role.id)
+    selectedRoleIds.value = detail.roles
+      .filter((role) => role.scope === 'PLATFORM')
+      .map((role) => role.id)
     await loadEffectivePermissions()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -198,7 +203,7 @@ function openCreate(): void {
   createForm.phone = ''
   createForm.password = ''
   const defaultRole = auth.can('role:assign')
-    ? roles.value.find((role) => role.code === 'CASE_OPERATOR' && role.status === 'ACTIVE')
+    ? roles.value.find((role) => role.code === 'PLATFORM_MEMBER' && role.status === 'ACTIVE')
     : undefined
   createForm.role_ids = defaultRole ? [defaultRole.id] : []
 }
@@ -426,7 +431,7 @@ onBeforeUnmount(() => {
       </label>
       <select v-model="roleFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-none">
         <option value="all">全部角色</option>
-        <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
+        <option v-for="role in platformRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
       </select>
       <select v-model="statusFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-none">
         <option value="all">全部状态</option>
@@ -590,7 +595,7 @@ onBeforeUnmount(() => {
               <div>
                 <span class="label">角色</span>
                 <div class="mt-1 space-y-1">
-                  <label v-for="role in roles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
+                  <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
                     <input v-model="createForm.role_ids" type="checkbox" :value="role.id" class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
                     <span><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[9px] text-slate-400">{{ role.description || role.code }}</span></span>
                   </label>
@@ -646,7 +651,7 @@ onBeforeUnmount(() => {
                 <span class="text-[8.5px] text-slate-400">已选 {{ selectedRoleIds.length }} 个</span>
               </div>
               <div class="space-y-0.5">
-                <label v-for="role in roles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
+                <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
                   <input
                     type="checkbox"
                     class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"

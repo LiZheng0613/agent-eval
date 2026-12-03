@@ -9,7 +9,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.api.v1.environments import assert_environment_access
+from billing_qa.core.asset_scope import (
+    resolve_scope_target,
+    scope_unique_conditions,
+    scope_write_context,
+)
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser, current_project_var
@@ -183,13 +188,14 @@ async def create_data_source(
     auth = data.pop("auth_config", None)
     source = DataSource(**data, auth_config=_encode_auth(auth))
     target.apply(source)
-    db.add(source)
-    await db.flush()
-    _audit_domain_asset(
-        db, target, user, "asset:domain_created", "data_source", source.id, source.code
-    )
-    await db.commit()
-    await db.refresh(source)
+    async with scope_write_context(db, target):
+        db.add(source)
+        await db.flush()
+        _audit_domain_asset(
+            db, target, user, "asset:domain_created", "data_source", source.id, source.code
+        )
+        await db.commit()
+        await db.refresh(source)
     return _source_out(source, reveal=_can_read_auth(user))
 
 
@@ -216,19 +222,20 @@ async def update_data_source(
 ) -> DataSourceOut:
     source = await _get_source(db, source_id)
     target = await resolve_scope_target(
-        db, payload.scope or source.scope_type, user
+        db, payload.scope, user, existing_scope=source.scope_type
     )
     target.apply(source)
-    updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
-    if "auth_config" in updates:
-        updates["auth_config"] = _encode_auth(updates["auth_config"])
-    for key, value in updates.items():
-        setattr(source, key, value)
-    _audit_domain_asset(
-        db, target, user, "asset:domain_updated", "data_source", source.id, source.code
-    )
-    await db.commit()
-    await db.refresh(source)
+    async with scope_write_context(db, target):
+        updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
+        if "auth_config" in updates:
+            updates["auth_config"] = _encode_auth(updates["auth_config"])
+        for key, value in updates.items():
+            setattr(source, key, value)
+        _audit_domain_asset(
+            db, target, user, "asset:domain_updated", "data_source", source.id, source.code
+        )
+        await db.commit()
+        await db.refresh(source)
     return _source_out(source, reveal=_can_read_auth(user))
 
 
@@ -245,7 +252,9 @@ async def delete_data_source(
 ) -> MessageResponse:
     source = await _get_source(db, source_id)
     # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享数据源。
-    target = await resolve_scope_target(db, source.scope_type, user)
+    target = await resolve_scope_target(
+        db, source.scope_type, user, existing_scope=source.scope_type
+    )
     referenced = await db.scalar(
         select(Capability.key)
         .where(
@@ -258,11 +267,12 @@ async def delete_data_source(
         raise ConflictError(
             f"数据源仍被启用能力 {referenced} 引用，请先停用能力后再停用数据源"
         )
-    source.is_active = False
-    _audit_domain_asset(
-        db, target, user, "asset:domain_deleted", "data_source", source.id, source.code
-    )
-    await db.commit()
+    async with scope_write_context(db, target):
+        source.is_active = False
+        _audit_domain_asset(
+            db, target, user, "asset:domain_deleted", "data_source", source.id, source.code
+        )
+        await db.commit()
     return MessageResponse(message=f"数据源 {source.code} 已停用")
 
 
@@ -276,24 +286,30 @@ async def probe_source(
     source_id: int,
     payload: DataSourceProbeRequest | None = None,
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> ProbeResult:
     source = await _get_source(db, source_id)
+    target = await resolve_scope_target(
+        db, source.scope_type, user, existing_scope=source.scope_type
+    )
     env_vars: dict[str, str] = {}
     if payload and payload.environment_id is not None:
         env = await db.get(Environment, int(payload.environment_id))
         if env is None or not env.is_active:
             raise NotFoundError("试跑环境不存在或已停用")
+        assert_environment_access(env, user)
         env_vars = EnvContext.from_orm(env).variables
     # 先在会话内读取/解密配置并构造执行器，再释放 DB 事务执行外部网络探活
     db.expunge(source)
     await db.rollback()
     result = await probe_data_source(source, env_vars=env_vars)
     source = await _get_source(db, source_id)
-    source.last_probe_status = result["status"]
-    source.last_probe_latency_ms = result["latency_ms"]
-    source.last_probe_message = result["message"][:2000]
-    source.last_probe_at = now()
-    await db.commit()
+    async with scope_write_context(db, target):
+        source.last_probe_status = result["status"]
+        source.last_probe_latency_ms = result["latency_ms"]
+        source.last_probe_message = result["message"][:2000]
+        source.last_probe_at = now()
+        await db.commit()
     return ProbeResult(**result)
 
 
@@ -374,19 +390,20 @@ async def create_capability(
     await _ensure_source(db, payload.source_id)
     capability = Capability(**payload.model_dump(exclude={"scope"}))
     target.apply(capability)
-    db.add(capability)
-    await db.flush()
-    _audit_domain_asset(
-        db,
-        target,
-        user,
-        "asset:domain_created",
-        "capability",
-        capability.id,
-        capability.key,
-    )
-    await db.commit()
-    await db.refresh(capability)
+    async with scope_write_context(db, target):
+        db.add(capability)
+        await db.flush()
+        _audit_domain_asset(
+            db,
+            target,
+            user,
+            "asset:domain_created",
+            "capability",
+            capability.id,
+            capability.key,
+        )
+        await db.commit()
+        await db.refresh(capability)
     return CapabilityOut.model_validate(capability)
 
 
@@ -412,42 +429,52 @@ async def update_capability(
 ) -> CapabilityOut:
     capability = await _get_capability(db, capability_id)
     target = await resolve_scope_target(
-        db, payload.scope or capability.scope_type, user
+        db, payload.scope, user, existing_scope=capability.scope_type
     )
     target.apply(capability)
-    updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
-    await _ensure_source(db, updates.get("source_id"))
-    versioned_fields = {"query_text", "params_schema", "param_binding", "source_id", "kind"}
-    versioned_changed = any(
-        getattr(capability, key) != updates[key]
-        for key in (versioned_fields & set(updates))
-    )
-    if versioned_changed:
-        capability.version += 1
-        # 已认证能力变更查询逻辑/数据源/参数绑定后，若未显式重认证则自动退回草稿。
+    async with scope_write_context(db, target):
+        updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
+        await _ensure_source(db, updates.get("source_id"))
+        versioned_fields = {
+            "query_text",
+            "params_schema",
+            "param_binding",
+            "source_id",
+            "kind",
+        }
+        versioned_changed = any(
+            getattr(capability, key) != updates[key]
+            for key in (versioned_fields & set(updates))
+        )
+        if versioned_changed:
+            capability.version += 1
+            # 已认证能力变更查询逻辑/数据源/参数绑定后，若未显式重认证则自动退回草稿。
+            if (
+                str(capability.status).upper() == "CERTIFIED"
+                and updates.get("status") in (None, "CERTIFIED")
+            ):
+                updates["status"] = "DRAFT"
+                capability.certified_at = None
+                capability.certified_by = None
         if (
-            str(capability.status).upper() == "CERTIFIED"
-            and updates.get("status") in (None, "CERTIFIED")
+            updates.get("status") == "CERTIFIED"
+            and str(capability.status).upper() != "CERTIFIED"
         ):
-            updates["status"] = "DRAFT"
-            capability.certified_at = None
-            capability.certified_by = None
-    if updates.get("status") == "CERTIFIED" and str(capability.status).upper() != "CERTIFIED":
-        capability.certified_at = now()
-        capability.certified_by = operator
-    for key, value in updates.items():
-        setattr(capability, key, value)
-    _audit_domain_asset(
-        db,
-        target,
-        user,
-        "asset:domain_updated",
-        "capability",
-        capability.id,
-        capability.key,
-    )
-    await db.commit()
-    await db.refresh(capability)
+            capability.certified_at = now()
+            capability.certified_by = operator
+        for key, value in updates.items():
+            setattr(capability, key, value)
+        _audit_domain_asset(
+            db,
+            target,
+            user,
+            "asset:domain_updated",
+            "capability",
+            capability.id,
+            capability.key,
+        )
+        await db.commit()
+        await db.refresh(capability)
     return CapabilityOut.model_validate(capability)
 
 
@@ -464,18 +491,21 @@ async def delete_capability(
 ) -> MessageResponse:
     capability = await _get_capability(db, capability_id)
     # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享能力。
-    target = await resolve_scope_target(db, capability.scope_type, user)
-    capability.is_active = False
-    _audit_domain_asset(
-        db,
-        target,
-        user,
-        "asset:domain_deleted",
-        "capability",
-        capability.id,
-        capability.key,
+    target = await resolve_scope_target(
+        db, capability.scope_type, user, existing_scope=capability.scope_type
     )
-    await db.commit()
+    async with scope_write_context(db, target):
+        capability.is_active = False
+        _audit_domain_asset(
+            db,
+            target,
+            user,
+            "asset:domain_deleted",
+            "capability",
+            capability.id,
+            capability.key,
+        )
+        await db.commit()
     return MessageResponse(message=f"能力 {capability.key} 已停用")
 
 
@@ -489,6 +519,7 @@ async def execute_evidence(
     capability_id: int,
     payload: CapabilityExecuteRequest,
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CapabilityExecuteResult:
     capability = await _get_capability(db, capability_id)
     cap_id = capability.id
@@ -509,6 +540,7 @@ async def execute_evidence(
     if environment_id is not None:
         env = await db.get(Environment, int(environment_id))
         if env is not None:
+            assert_environment_access(env, user)
             env_ctx = EnvContext.from_orm(env)
             env_vars = env_ctx.variables
             secret_values = env_ctx.secret_values

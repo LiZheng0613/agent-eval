@@ -113,7 +113,9 @@ def install_origin_guard(app: FastAPI) -> None:
                             "message": "MCP Origin 不在允许列表内",
                         },
                     )
-            expected_token = (settings.mcp_auth_token or "").strip()
+            expected_token = (
+                "" if settings.is_production else (settings.mcp_auth_token or "").strip()
+            )
             auth_header = (request.headers.get("authorization") or "").strip()
             provided = (
                 auth_header[7:].strip()
@@ -170,8 +172,13 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None
     from billing_qa.db.base import now
     from billing_qa.db.session import SessionLocal
     from billing_qa.models.enums import UserStatus
-    from billing_qa.models.user import SysUser
-    from billing_qa.models.workspace import Project, SysApiToken
+    from billing_qa.models.user import SysRole, SysUser
+    from billing_qa.models.workspace import (
+        AgentDomain,
+        Project,
+        ProjectMember,
+        SysApiToken,
+    )
 
     async with SessionLocal() as db:
         token = (
@@ -191,6 +198,24 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None
             or project is None
             or not project.is_active
         ):
+            return None
+        domain = await db.get(AgentDomain, project.domain_id)
+        if domain is None or not domain.is_active:
+            return None
+        # 人走失效：成员关系或项目角色被移除后 PAT 立即不可用。
+        member_role = (
+            await db.execute(
+                select(SysRole.id)
+                .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+                .where(
+                    ProjectMember.project_id == token.project_id,
+                    ProjectMember.user_id == token.user_id,
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "PROJECT",
+                )
+            )
+        ).scalar_one_or_none()
+        if member_role is None:
             return None
         token.last_used_at = now()
         await db.commit()

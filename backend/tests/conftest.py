@@ -20,12 +20,14 @@ os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _DEFAULT_PROJECT_ID: int | None = None
+_DEFAULT_PROJECT_RESOLVED = False
 
 
 def _resolve_default_project_id() -> int | None:
-    global _DEFAULT_PROJECT_ID
-    if _DEFAULT_PROJECT_ID is not None:
+    global _DEFAULT_PROJECT_ID, _DEFAULT_PROJECT_RESOLVED
+    if _DEFAULT_PROJECT_RESOLVED:
         return _DEFAULT_PROJECT_ID
+    _DEFAULT_PROJECT_RESOLVED = True
     try:
         import psycopg
         from sqlalchemy.engine import make_url
@@ -33,7 +35,9 @@ def _resolve_default_project_id() -> int | None:
         from billing_qa.core.config import settings
 
         url = make_url(settings.sync_database_url).set(drivername="postgresql")
-        with psycopg.connect(url.render_as_string(hide_password=False)) as conn, conn.cursor() as cur:
+        with psycopg.connect(
+            url.render_as_string(hide_password=False), connect_timeout=2
+        ) as conn, conn.cursor() as cur:
             cur.execute("SELECT id FROM project WHERE code = %s", (settings.default_project_code,))
             row = cur.fetchone()
             if row:

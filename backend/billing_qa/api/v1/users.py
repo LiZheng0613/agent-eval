@@ -38,7 +38,7 @@ router = APIRouter(
 
 
 def _role_brief(role: SysRole) -> RoleBrief:
-    return RoleBrief(id=role.id, code=role.code, name=role.name)
+    return RoleBrief(id=role.id, code=role.code, name=role.name, scope=role.scope)
 
 
 def _user_out(user: SysUser, roles: list[SysRole], detail: bool = False) -> UserOut:

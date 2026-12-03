@@ -12,7 +12,11 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.serializers import model_to_out
-from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.core.asset_scope import (
+    resolve_scope_target,
+    scope_unique_conditions,
+    scope_write_context,
+)
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser, current_project_var
@@ -255,16 +259,17 @@ async def create_model(
         domain_id=target.domain_id,
     )
     data = payload.model_dump(exclude={"api_key", "serve_password", "scope"})
-    model = ModelConfig(**data)
-    target.apply(model)
-    _apply_connection_defaults(model)
-    model.api_key_encrypted = encrypt_value(payload.api_key)
-    model.serve_password_encrypted = encrypt_value(payload.serve_password)
-    db.add(model)
-    await db.flush()
-    _audit_domain_model(db, target, user, "asset:domain_created", model)
-    await db.commit()
-    await db.refresh(model)
+    async with scope_write_context(db, target):
+        model = ModelConfig(**data)
+        target.apply(model)
+        _apply_connection_defaults(model)
+        model.api_key_encrypted = encrypt_value(payload.api_key)
+        model.serve_password_encrypted = encrypt_value(payload.serve_password)
+        db.add(model)
+        await db.flush()
+        _audit_domain_model(db, target, user, "asset:domain_created", model)
+        await db.commit()
+        await db.refresh(model)
     invalidate_model_cache()
     return model_to_out(model, reveal=_can_read_secret(user))
 
@@ -370,67 +375,84 @@ async def update_model(
 ) -> ModelConfigOut:
     model = await _get_model(db, model_id)
     target = await resolve_scope_target(
-        db, payload.scope or model.scope_type, user
+        db,
+        payload.scope,
+        user,
+        existing_scope=model.scope_type,
     )
     target.apply(model)
-    old_base_url = model.base_url
-    old_serve_base = (
-        _compose_serve_base(model.serve_url, model.serve_port or 4096)
-        if model.serve_url
-        else None
-    )
-    data = payload.model_dump(
-        exclude_unset=True, exclude={"api_key", "serve_password", "scope"}
-    )
-    final_role = data.get("role", model.role)
-    if isinstance(final_role, ModelRole):
-        final_role = final_role.value
-    final_active = data.get("is_active", model.is_active)
-    await _ensure_single_active(
-        db,
-        role=str(final_role),
-        is_active=bool(final_active),
-        exclude_id=model.id,
-        project_id=target.project_id,
-        domain_id=target.domain_id,
-    )
-    for key, value in data.items():
-        setattr(model, key, value)
-    _apply_connection_defaults(model)
-
-    api_key_replaced = False
-    if payload.api_key is not None:
-        current_key = decrypt_value(model.api_key_encrypted) or ""
-        if not (payload.api_key == mask_value(current_key) and payload.api_key != current_key):
-            model.api_key_encrypted = encrypt_value(payload.api_key)
-            api_key_replaced = True
-    serve_password_replaced = False
-    if payload.serve_password is not None:
-        current_password = decrypt_value(model.serve_password_encrypted) or ""
-        if not (
-            payload.serve_password == mask_value(current_password)
-            and payload.serve_password != current_password
-        ):
-            model.serve_password_encrypted = encrypt_value(payload.serve_password)
-            serve_password_replaced = True
-
-    if not _can_read_secret(user):
-        new_serve_base = (
+    async with scope_write_context(db, target):
+        old_base_url = model.base_url
+        old_serve_base = (
             _compose_serve_base(model.serve_url, model.serve_port or 4096)
             if model.serve_url
             else None
         )
-        base_changed = old_base_url and _url_origin(model.base_url) != _url_origin(old_base_url)
-        serve_changed = (
-            old_serve_base and new_serve_base and _url_origin(new_serve_base) != _url_origin(old_serve_base)
+        data = payload.model_dump(
+            exclude_unset=True, exclude={"api_key", "serve_password", "scope"}
         )
-        if base_changed and model.api_key_encrypted and not api_key_replaced:
-            raise ForbiddenError("无模型密钥读取权限时修改服务地址须重新填写 API Key")
-        if serve_changed and model.serve_password_encrypted and not serve_password_replaced:
-            raise ForbiddenError("无模型密钥读取权限时修改 OpenCode 地址须重新填写访问密码")
-    _audit_domain_model(db, target, user, "asset:domain_updated", model)
-    await db.commit()
-    await db.refresh(model)
+        final_role = data.get("role", model.role)
+        if isinstance(final_role, ModelRole):
+            final_role = final_role.value
+        final_active = data.get("is_active", model.is_active)
+        await _ensure_single_active(
+            db,
+            role=str(final_role),
+            is_active=bool(final_active),
+            exclude_id=model.id,
+            project_id=target.project_id,
+            domain_id=target.domain_id,
+        )
+        for key, value in data.items():
+            setattr(model, key, value)
+        _apply_connection_defaults(model)
+
+        api_key_replaced = False
+        if payload.api_key is not None:
+            current_key = decrypt_value(model.api_key_encrypted) or ""
+            if not (
+                payload.api_key == mask_value(current_key)
+                and payload.api_key != current_key
+            ):
+                model.api_key_encrypted = encrypt_value(payload.api_key)
+                api_key_replaced = True
+        serve_password_replaced = False
+        if payload.serve_password is not None:
+            current_password = decrypt_value(model.serve_password_encrypted) or ""
+            if not (
+                payload.serve_password == mask_value(current_password)
+                and payload.serve_password != current_password
+            ):
+                model.serve_password_encrypted = encrypt_value(payload.serve_password)
+                serve_password_replaced = True
+
+        if not _can_read_secret(user):
+            new_serve_base = (
+                _compose_serve_base(model.serve_url, model.serve_port or 4096)
+                if model.serve_url
+                else None
+            )
+            base_changed = old_base_url and _url_origin(model.base_url) != _url_origin(
+                old_base_url
+            )
+            serve_changed = (
+                old_serve_base
+                and new_serve_base
+                and _url_origin(new_serve_base) != _url_origin(old_serve_base)
+            )
+            if base_changed and model.api_key_encrypted and not api_key_replaced:
+                raise ForbiddenError("无模型密钥读取权限时修改服务地址须重新填写 API Key")
+            if (
+                serve_changed
+                and model.serve_password_encrypted
+                and not serve_password_replaced
+            ):
+                raise ForbiddenError(
+                    "无模型密钥读取权限时修改 OpenCode 地址须重新填写访问密码"
+                )
+        _audit_domain_model(db, target, user, "asset:domain_updated", model)
+        await db.commit()
+        await db.refresh(model)
     invalidate_model_cache()
     return model_to_out(model, reveal=_can_read_secret(user))
 
@@ -448,7 +470,9 @@ async def delete_model(
 ) -> MessageResponse:
     model = await _get_model(db, model_id)
     # 非对称 DOMAIN 治理：阶段用户即使具备 model:write 也不能停用/删除业务域共享模型。
-    target = await resolve_scope_target(db, model.scope_type, user)
+    target = await resolve_scope_target(
+        db, model.scope_type, user, existing_scope=model.scope_type
+    )
     # 引用保护 1：启用的模拟器 / 用例编写模型是执行引擎的全局默认配置，
     # 删除会让后续执行直接失败；请先停用或切换到其他模型。
     if model.is_active and model.role in {
@@ -474,9 +498,10 @@ async def delete_model(
             f"模型 {model.code} 已被用例（id={referencing}）的裁判模型列表引用，无法删除"
         )
     code = model.code
-    _audit_domain_model(db, target, user, "asset:domain_deleted", model)
-    await db.delete(model)
-    await db.commit()
+    async with scope_write_context(db, target):
+        _audit_domain_model(db, target, user, "asset:domain_deleted", model)
+        await db.delete(model)
+        await db.commit()
     invalidate_model_cache()
     return MessageResponse(message=f"模型 {code} 已删除")
 

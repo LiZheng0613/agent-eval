@@ -26,6 +26,7 @@ from billing_qa.core.exceptions import (
 )
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
+    DEFAULT_PLATFORM_ROLE_CODE,
     PERMISSION_BY_CODE,
     SYSTEM_ADMIN_CODE,
 )
@@ -397,15 +398,22 @@ async def _validate_role_ids(db: AsyncSession, role_ids: list[int]) -> list[SysR
     disabled = [r.code for r in roles if r.status != "ACTIVE"]
     if disabled:
         raise ValidationError(f"包含已禁用的角色，无法分配: {', '.join(disabled)}")
+    non_platform = [r.code for r in roles if r.scope != "PLATFORM"]
+    if non_platform:
+        raise ValidationError(
+            "平台全局角色只能分配 PLATFORM 级角色，项目权限请通过项目成员管理"
+        )
     return roles
 
 
-async def _viewer_role(db: AsyncSession) -> SysRole:
+async def _default_platform_role(db: AsyncSession) -> SysRole:
     role = (
-        await db.execute(select(SysRole).where(SysRole.code == "VIEWER"))
+        await db.execute(
+            select(SysRole).where(SysRole.code == DEFAULT_PLATFORM_ROLE_CODE)
+        )
     ).scalar_one_or_none()
     if role is None:
-        raise ValidationError("默认只读角色不存在，请先初始化权限数据")
+        raise ValidationError("默认平台成员角色不存在，请先初始化权限数据")
     return role
 
 
@@ -478,7 +486,7 @@ async def create_user(
     roles = (
         await _validate_role_ids(db, role_ids)
         if role_ids
-        else [await _viewer_role(db)]
+        else [await _default_platform_role(db)]
     )
     if role_ids:
         await _ensure_can_assign_roles(db, actor, roles)
@@ -932,8 +940,8 @@ async def update_role(
         raise ValidationError("当前版本暂仅支持 ALL 数据范围，ENV/OWN 尚未开放")
     if status is not None and status not in {"ACTIVE", "DISABLED"}:
         raise ValidationError("无效的角色状态")
-    if role.code == SYSTEM_ADMIN_CODE and status == "DISABLED":
-        raise ConflictError("系统管理员角色不能禁用")
+    if role.is_system and status == "DISABLED":
+        raise ConflictError("内置角色不能禁用")
     if name is not None:
         role.name = name.strip()
     if description is not None:

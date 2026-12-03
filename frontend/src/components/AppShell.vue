@@ -262,11 +262,17 @@ const canSettings = computed(
 
 const roleLabel = computed(() => {
   if (auth.isAdmin) return '系统管理员'
+  const projectLabels: Record<string, string> = {
+    PROJECT_OWNER: '项目负责人',
+    PROJECT_MAINTAINER: '项目维护者',
+    PROJECT_RUNNER: '项目执行者',
+    PROJECT_VIEWER: '项目观察者',
+  }
+  const projectRole = workspace.currentProject?.role ?? ''
+  if (projectLabels[projectRole]) return projectLabels[projectRole]
   const labels: Record<string, string> = {
-    CASE_OPERATOR: '用例操作员',
-    CASE_REVIEWER: '用例审核员',
-    TEST_OPERATOR: '测试执行员',
-    VIEWER: '只读观察员',
+    PLATFORM_AUDITOR: '平台审计员',
+    PLATFORM_MEMBER: '平台成员',
   }
   const primary = auth.roles[0] ?? ''
   return labels[primary] ?? (primary || '成员')

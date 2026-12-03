@@ -52,12 +52,47 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
             yield http
 
 
-async def _create_user_with_role(username: str, password: str, role_code: str) -> int:
+_LEGACY_PLATFORM_ROLE_MAP = {
+    "VIEWER": "PLATFORM_MEMBER",
+    "CASE_OPERATOR": "PLATFORM_MEMBER",
+    "CASE_REVIEWER": "PLATFORM_MEMBER",
+    "TEST_OPERATOR": "PLATFORM_MEMBER",
+}
+
+
+async def _add_project_member(user_id: int, role_code: str) -> None:
+    from billing_qa.core.config import settings
+    from billing_qa.models.workspace import Project, ProjectMember
+
+    async with SessionLocal() as db:
+        project_id = await db.scalar(
+            select(Project.id).where(Project.code == settings.default_project_code)
+        )
+        role_id = await db.scalar(select(SysRole.id).where(SysRole.code == role_code))
+        assert project_id is not None and role_id is not None
+        db.add(
+            ProjectMember(
+                project_id=int(project_id),
+                user_id=user_id,
+                role_id=int(role_id),
+            )
+        )
+        await db.commit()
+
+
+async def _create_user_with_role(
+    username: str,
+    password: str,
+    role_code: str,
+    *,
+    project_role: str | None = None,
+) -> int:
+    platform_code = _LEGACY_PLATFORM_ROLE_MAP.get(role_code, role_code)
     async with SessionLocal() as db:
         role = (
-            await db.execute(select(SysRole).where(SysRole.code == role_code))
+            await db.execute(select(SysRole).where(SysRole.code == platform_code))
         ).scalar_one_or_none()
-        assert role is not None, f"内置角色 {role_code} 未初始化"
+        assert role is not None, f"内置角色 {platform_code} 未初始化"
         user, _ = await create_user(
             db,
             username=username,
@@ -69,7 +104,10 @@ async def _create_user_with_role(username: str, password: str, role_code: str) -
             actor=None,
         )
         await db.commit()
-        return int(user.id)
+        user_id = int(user.id)
+    if project_role is not None:
+        await _add_project_member(user_id, project_role)
+    return user_id
 
 
 async def _login_token(
@@ -95,10 +133,12 @@ async def _cleanup_user(user_id: int) -> None:
 
 # --------------------------------------------------------------------- RBAC
 async def test_viewer_read_allowed_write_forbidden(client: httpx.AsyncClient) -> None:
-    """VIEWER 可读模块，但所有写端点与导出端点都返回 403。"""
+    """PROJECT_VIEWER 可读模块，但所有写端点与导出端点都返回 403。"""
     stamp = uuid.uuid4().hex[:6]
     username = f"viewer_{stamp}"
-    user_id = await _create_user_with_role(username, "Viewer#12345", "VIEWER")
+    user_id = await _create_user_with_role(
+        username, "Viewer#12345", "VIEWER", project_role="PROJECT_VIEWER"
+    )
     token = await _login_token(client, username, "Viewer#12345")
     headers = {"Authorization": f"Bearer {token}"}
     try:
@@ -148,10 +188,12 @@ async def test_viewer_read_allowed_write_forbidden(client: httpx.AsyncClient) ->
 
 
 async def test_case_operator_cannot_write_capabilities(client: httpx.AsyncClient) -> None:
-    """CASE_OPERATOR 只有 capability:execute：可读取数资产，但不能新增数据源。"""
+    """PROJECT_RUNNER 只有 capability:execute：可读取数资产，但不能新增数据源。"""
     stamp = uuid.uuid4().hex[:6]
     username = f"caseop_{stamp}"
-    user_id = await _create_user_with_role(username, "Caseop#12345", "CASE_OPERATOR")
+    user_id = await _create_user_with_role(
+        username, "Caseop#12345", "CASE_OPERATOR", project_role="PROJECT_RUNNER"
+    )
     token = await _login_token(client, username, "Caseop#12345")
     headers = {"Authorization": f"Bearer {token}"}
     try:

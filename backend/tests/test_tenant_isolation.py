@@ -14,20 +14,22 @@ import uuid
 
 import httpx
 import pytest
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import ProgrammingError
 
 from billing_qa.api.v1.ws import _authenticate_ws, _authorize_ws_project
 from billing_qa.core.config import settings
 from billing_qa.core.context import project_context
+from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.security import create_access_token, hash_password
 from billing_qa.db.session import SessionLocal, engine
 from billing_qa.main import app
 from billing_qa.models.enums import UserStatus
+from billing_qa.models.environment import Environment
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
-from billing_qa.models.user import SysRole, SysUser, sys_user_role
+from billing_qa.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
 from billing_qa.models.workspace import Project, ProjectMember, SysApiToken
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
@@ -131,6 +133,35 @@ async def tenant_fixture() -> dict:
                 sys_user_role.insert().values(user_id=user.id, role_id=role.id)
             )
             db.add(ProjectMember(project_id=project_a, user_id=user.id, role_id=role.id))
+            owner_role = (
+                await db.execute(
+                    select(SysRole).where(SysRole.code == "PROJECT_OWNER")
+                )
+            ).scalar_one()
+            admin_user = (
+                await db.execute(
+                    select(SysUser).where(
+                        SysUser.username_lower == settings.admin_username.lower()
+                    )
+                )
+            ).scalar_one_or_none()
+            if admin_user is not None:
+                admin_member = (
+                    await db.execute(
+                        select(ProjectMember.id).where(
+                            ProjectMember.project_id == project_a,
+                            ProjectMember.user_id == admin_user.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if admin_member is None:
+                    db.add(
+                        ProjectMember(
+                            project_id=project_a,
+                            user_id=admin_user.id,
+                            role_id=owner_role.id,
+                        )
+                    )
             db.add(
                 SysApiToken(
                     user_id=user.id,
@@ -138,13 +169,17 @@ async def tenant_fixture() -> dict:
                     name="tenant-pat",
                     token_prefix=raw_token[:16],
                     token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
-                    scopes=[],
+                    scopes=["case:read", "task:read", "execution:read"],
                 )
             )
             await db.commit()
+            domain_id = await db.scalar(
+                select(Project.domain_id).where(Project.id == project_a)
+            )
             data = {
                 "project_a": project_a,
                 "project_b": project_b,
+                "domain_id": int(domain_id) if domain_id is not None else None,
                 "case_a": case_a.id,
                 "case_b": case_b.id,
                 "task_b": task_b.id,
@@ -282,8 +317,15 @@ async def test_ws_project_handshake_rejects_cross_project(
     token, _ = create_access_token(user.id, user.username, user.token_version)
     payload, code, current = await _authenticate_ws(token)
     assert code == 0 and current is not None
-    assert await _authorize_ws_project(current, tenant_fixture["project_b"]) == 4403
-    assert await _authorize_ws_project(current, tenant_fixture["project_a"]) == 0
+    task_read = (PermissionCode.TASK_READ.value,)
+    cross_code, _ = await _authorize_ws_project(
+        current, tenant_fixture["project_b"], task_read
+    )
+    own_code, _ = await _authorize_ws_project(
+        current, tenant_fixture["project_a"], task_read
+    )
+    assert cross_code == 4403
+    assert own_code == 0
 
 
 async def test_mcp_pat_locked_to_project(tenant_fixture: dict, monkeypatch) -> None:
@@ -359,3 +401,422 @@ async def test_mcp_pat_locked_to_project(tenant_fixture: dict, monkeypatch) -> N
                 "/api/v1/cases", headers={"Authorization": f"Bearer {pat}"}
             )
             assert rest_own.status_code == 200, rest_own.text
+
+
+async def _login(client: httpx.AsyncClient, username: str, password: str) -> dict:
+    response = await client.post(
+        "/auth/login", json={"username": username, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+async def _make_project_user(
+    username: str, project_id: int, role_code: str
+) -> tuple[int, str]:
+    async with project_context(None, None, True), SessionLocal() as db:
+        role = (
+            await db.execute(select(SysRole).where(SysRole.code == role_code))
+        ).scalar_one()
+        user = SysUser(
+            username=username,
+            username_lower=username,
+            display_name=username,
+            password_hash=hash_password("TenantPass123"),
+            status=UserStatus.ACTIVE.value,
+            must_change_password=False,
+            token_version=1,
+        )
+        db.add(user)
+        await db.flush()
+        db.add(
+            ProjectMember(
+                project_id=project_id, user_id=user.id, role_id=role.id
+            )
+        )
+        await db.commit()
+        return int(user.id), username
+
+
+async def test_viewer_cannot_create_or_update_cases(tenant_fixture: dict) -> None:
+    suffix = uuid.uuid4().hex[:8]
+    user_id, username = await _make_project_user(
+        f"tenant_viewer_{suffix}", tenant_fixture["project_a"], "PROJECT_VIEWER"
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                headers = {
+                    **await _login(client, username, "TenantPass123"),
+                    "X-Project-Id": str(tenant_fixture["project_a"]),
+                }
+                created = await client.post(
+                    "/cases",
+                    headers=headers,
+                    json={
+                        "code": f"VIEWER-DENY-{suffix}",
+                        "name": "观察者越权新建",
+                        "case_type": "SINGLE",
+                        "query": "q",
+                        "expected_answer": "a",
+                    },
+                )
+                assert created.status_code == 403, created.text
+                updated = await client.put(
+                    f"/cases/{tenant_fixture['case_a']}",
+                    headers=headers,
+                    json={"name": "观察者越权修改"},
+                )
+                assert updated.status_code == 403, updated.text
+    finally:
+        async with project_context(None, None, True), SessionLocal() as db:
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == user_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()
+
+
+async def test_maintainer_cannot_escalate_project_members() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    project_a, _project_b = await _project_ids()
+    user_id, username = await _make_project_user(
+        f"tenant_maint_{suffix}", project_a, "PROJECT_MAINTAINER"
+    )
+    try:
+        async with project_context(None, None, True), SessionLocal() as db:
+            member_id = await db.scalar(
+                select(ProjectMember.id).where(
+                    ProjectMember.project_id == project_a,
+                    ProjectMember.user_id == user_id,
+                )
+            )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                headers = await _login(client, username, "TenantPass123")
+                resp = await client.patch(
+                    f"/workspaces/projects/{project_a}/members/{member_id}",
+                    headers=headers,
+                    json={"role_code": "PROJECT_OWNER"},
+                )
+                assert resp.status_code == 403, resp.text
+    finally:
+        async with project_context(None, None, True), SessionLocal() as db:
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == user_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()
+
+
+async def test_duplicate_domain_stage_project_rejected() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    project_a, _project_b = await _project_ids()
+    async with project_context(None, None, True), SessionLocal() as db:
+        domain_id = await db.scalar(
+            select(Project.domain_id).where(Project.id == project_a)
+        )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1"
+        ) as client:
+            headers = await _login(
+                client, settings.admin_username, settings.admin_password
+            )
+            resp = await client.post(
+                "/workspaces/projects",
+                headers=headers,
+                json={
+                    "domain_id": int(domain_id),
+                    "code": f"dup-{suffix}",
+                    "name": "重复 DEV",
+                    "stage": "DEV",
+                },
+            )
+            assert resp.status_code == 409, resp.text
+
+
+async def test_pat_scope_validation_and_timezone(tenant_fixture: dict) -> None:
+    project_a, _project_b = await _project_ids()
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1"
+        ) as client:
+            headers = await _login(
+                client, settings.admin_username, settings.admin_password
+            )
+            empty = await client.post(
+                f"/workspaces/projects/{project_a}/tokens",
+                headers=headers,
+                json={"name": "空 scopes", "scopes": []},
+            )
+            assert empty.status_code == 422, empty.text
+
+            created = await client.post(
+                f"/workspaces/projects/{project_a}/tokens",
+                headers=headers,
+                json={
+                    "name": "带时区过期",
+                    "scopes": ["case:read"],
+                    "expires_at": "2030-01-01T00:00:00Z",
+                },
+            )
+            assert created.status_code == 201, created.text
+            token_id = created.json()["id"]
+            await client.delete(
+                f"/workspaces/projects/{project_a}/tokens/{token_id}",
+                headers=headers,
+            )
+
+
+async def test_pat_cannot_touch_platform_or_cross_project(tenant_fixture: dict) -> None:
+    pat = tenant_fixture["pat"]
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1"
+        ) as client:
+            auth = {"Authorization": f"Bearer {pat}"}
+            cross = await client.get(
+                f"/workspaces/projects/{tenant_fixture['project_b']}/members",
+                headers=auth,
+            )
+            assert cross.status_code in {401, 403, 404}, cross.text
+
+            domain = await client.patch(
+                "/workspaces/domains/1",
+                headers=auth,
+                json={"is_active": True},
+            )
+            assert domain.status_code == 403, domain.text
+
+            platform_asset = await client.put(
+                f"/prompts/{tenant_fixture['public_template']}",
+                headers={**auth, "X-Project-Id": str(tenant_fixture["project_a"])},
+                json={"scope": "STAGE", "name": "PAT 越权"},
+            )
+            assert platform_asset.status_code in {400, 403}, platform_asset.text
+
+
+async def test_domain_deactivation_blocks_project_and_pat(
+    tenant_fixture: dict,
+) -> None:
+    project_a, _project_b = await _project_ids()
+    async with project_context(None, None, True), SessionLocal() as db:
+        domain_id = await db.scalar(
+            select(Project.domain_id).where(Project.id == project_a)
+        )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1"
+        ) as client:
+            admin = await _login(
+                client, settings.admin_username, settings.admin_password
+            )
+            try:
+                disabled = await client.patch(
+                    f"/workspaces/domains/{int(domain_id)}",
+                    headers=admin,
+                    json={"is_active": False},
+                )
+                assert disabled.status_code == 200, disabled.text
+
+                user_headers = await _login(
+                    client, tenant_fixture["username"], "TenantPass123"
+                )
+                denied = await client.get(
+                    "/cases",
+                    headers={
+                        **user_headers,
+                        "X-Project-Id": str(tenant_fixture["project_a"]),
+                    },
+                )
+                assert denied.status_code == 403, denied.text
+
+                pat = await client.get(
+                    "/cases",
+                    headers={"Authorization": f"Bearer {tenant_fixture['pat']}"},
+                )
+                assert pat.status_code == 401, pat.text
+            finally:
+                await client.patch(
+                    f"/workspaces/domains/{int(domain_id)}",
+                    headers=admin,
+                    json={"is_active": True},
+                )
+
+
+async def test_member_removal_revokes_pat(tenant_fixture: dict) -> None:
+    """移出成员后其项目 PAT 立即被吊销并返回 401。"""
+    project_a, _project_b = await _project_ids()
+    suffix = uuid.uuid4().hex[:8]
+    owner_id, owner_name = await _make_project_user(
+        f"tenant_pat_owner_{suffix}", project_a, "PROJECT_OWNER"
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                owner_headers = await _login(client, owner_name, "TenantPass123")
+                minted = await client.post(
+                    f"/workspaces/projects/{project_a}/tokens",
+                    headers={**owner_headers, "X-Project-Id": str(project_a)},
+                    json={"name": "人走失效", "scopes": ["case:read"]},
+                )
+                assert minted.status_code == 201, minted.text
+                raw = minted.json()["token"]
+
+                admin = await _login(
+                    client, settings.admin_username, settings.admin_password
+                )
+                async with project_context(None, None, True), SessionLocal() as db:
+                    member_id = await db.scalar(
+                        select(ProjectMember.id).where(
+                            ProjectMember.project_id == project_a,
+                            ProjectMember.user_id == owner_id,
+                        )
+                    )
+                removed = await client.delete(
+                    f"/workspaces/projects/{project_a}/members/{member_id}",
+                    headers=admin,
+                )
+                assert removed.status_code == 200, removed.text
+
+                rejected = await client.get(
+                    "/cases", headers={"Authorization": f"Bearer {raw}"}
+                )
+                assert rejected.status_code == 401, rejected.text
+
+                async with project_context(None, None, True), SessionLocal() as db:
+                    revoked = await db.scalar(
+                        select(SysApiToken.revoked_at).where(
+                            SysApiToken.user_id == owner_id,
+                            SysApiToken.project_id == project_a,
+                        )
+                    )
+                    assert revoked is not None
+    finally:
+        async with project_context(None, None, True), SessionLocal() as db:
+            await db.execute(
+                delete(SysApiToken).where(SysApiToken.user_id == owner_id)
+            )
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == owner_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == owner_id))
+            await db.commit()
+
+
+async def test_personal_environment_idor(tenant_fixture: dict) -> None:
+    project_a = tenant_fixture["project_a"]
+    suffix = uuid.uuid4().hex[:8]
+    other_id, other_name = await _make_project_user(
+        f"tenant_env_other_{suffix}", project_a, "PROJECT_VIEWER"
+    )
+    async with project_context(None, None, True), SessionLocal() as db:
+        env = Environment(
+            project_id=project_a,
+            code=f"TENANT-PERSONAL-{suffix}",
+            name="他人个人环境",
+            base_url="http://127.0.0.1:9",
+            visibility="PERSONAL",
+            owner_user_id=tenant_fixture["user_id"],
+        )
+        db.add(env)
+        await db.commit()
+        env_id = env.id
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                headers = {
+                    **await _login(client, other_name, "TenantPass123"),
+                    "X-Project-Id": str(project_a),
+                }
+                for method, path in (
+                    ("GET", f"/environments/{env_id}"),
+                    ("DELETE", f"/environments/{env_id}"),
+                ):
+                    response = await client.request(method, path, headers=headers)
+                    assert response.status_code == 403, response.text
+    finally:
+        async with project_context(None, None, True), SessionLocal() as db:
+            await db.execute(delete(Environment).where(Environment.id == env_id))
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == other_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == other_id))
+            await db.commit()
+
+
+async def test_notifications_hide_platform_admin_events(
+    tenant_fixture: dict,
+) -> None:
+    project_a = tenant_fixture["project_a"]
+    suffix = uuid.uuid4().hex[:8]
+    platform_resource = f"platform-only-{suffix}"
+    project_resource = f"project-only-{suffix}"
+    async with project_context(None, None, True), SessionLocal() as db:
+        db.add_all(
+            [
+                SysAuditLog(
+                    project_id=None,
+                    domain_id=None,
+                    actor_username="admin",
+                    action="user.create",
+                    resource="user",
+                    resource_id=platform_resource,
+                ),
+                SysAuditLog(
+                    project_id=project_a,
+                    domain_id=tenant_fixture.get("domain_id"),
+                    actor_username="member",
+                    action="prompt:publish_domain",
+                    resource="prompt_template",
+                    resource_id=project_resource,
+                ),
+            ]
+        )
+        await db.commit()
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                headers = {
+                    **await _login(
+                        client, tenant_fixture["username"], "TenantPass123"
+                    ),
+                    "X-Project-Id": str(project_a),
+                }
+                resp = await client.get(
+                    "/notifications", headers=headers, params={"limit": 20}
+                )
+                assert resp.status_code == 200, resp.text
+                resource_ids = {row["resource_id"] for row in resp.json()}
+                assert platform_resource not in resource_ids
+                assert project_resource in resource_ids
+    finally:
+        async with project_context(None, None, True), SessionLocal() as db:
+            await db.execute(
+                delete(SysAuditLog).where(
+                    SysAuditLog.resource_id.in_(
+                        [platform_resource, project_resource]
+                    )
+                )
+            )
+            await db.commit()

@@ -15,6 +15,7 @@ class RoleBrief(BaseModel):
     id: int
     code: str
     name: str
+    scope: str = "PLATFORM"
 
 
 class UserOut(BaseModel):

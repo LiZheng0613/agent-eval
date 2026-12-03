@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import get_current_project, require_permission
+from billing_qa.core.context import current_project_var
 from billing_qa.core.security import get_current_operator
 from billing_qa.db.session import get_db
 from billing_qa.models.maintenance import MaintenanceRun
+from billing_qa.models.workspace import Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
 from billing_qa.services.maintenance.cleanup import CleanupService
 from billing_qa.services.maintenance.retention import RetentionPolicy
@@ -28,15 +30,28 @@ def _policy() -> RetentionPolicy:
 @router.get("/retention", summary="当前数据保留策略")
 async def get_retention(
     _: Any = Depends(require_permission("maintenance:read")),
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    return _policy().to_dict()
+    policy = _policy()
+    info = current_project_var.get()
+    project = await db.get(Project, info.id) if info is not None else None
+    if project is None:
+        return policy.to_dict()
+    return policy.for_project(project).to_dict()
 
 
 @router.post("/cleanup/preview", summary="预览待清理数据")
 async def preview_cleanup(
     _: Any = Depends(require_permission("maintenance:read")),
 ) -> dict[str, Any]:
-    return (await CleanupService(_policy()).preview()).to_dict()
+    info = current_project_var.get()
+    if info is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="缺少项目上下文"
+        )
+    return (
+        await CleanupService(_policy()).preview(project_id=info.id)
+    ).to_dict()
 
 
 @router.post("/cleanup/run", summary="执行数据清理")
@@ -45,11 +60,17 @@ async def run_cleanup(
     operator: str = Depends(get_current_operator),
     _: Any = Depends(require_permission("maintenance:write")),
 ) -> dict[str, Any]:
+    info = current_project_var.get()
+    if info is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="缺少项目上下文"
+        )
     result = await CleanupService(_policy()).run(
         dry_run=payload.dry_run,
         categories=payload.categories,
         operator=operator,
         trigger="MANUAL",
+        project_id=info.id,
     )
     return result.to_dict()
 

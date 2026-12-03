@@ -628,7 +628,9 @@ async def test_rbac_privilege_escalation_lock_and_logout_revocation() -> None:
             # 1. 创建普通账号并登录后退出，验证退出后旧 Token 立即 401
             async with SessionLocal() as db:
                 viewer_role = (
-                    await db.execute(select(SysRole).where(SysRole.code == "VIEWER"))
+                    await db.execute(
+                        select(SysRole).where(SysRole.code == "PLATFORM_MEMBER")
+                    )
                 ).scalar_one()
                 admin_role = (
                     await db.execute(select(SysRole).where(SysRole.code == "SYSTEM_ADMIN"))
@@ -944,7 +946,9 @@ async def test_closed_loop_api_invariants() -> None:
                 # 2. 创建测试用户 -> 修改密码校验（过短/与原密码相同）-> 锁定后重置密码恢复 ACTIVE
                 async with SessionLocal() as db:
                     viewer_role = (
-                        await db.execute(select(SysRole).where(SysRole.code == "VIEWER"))
+                        await db.execute(
+                            select(SysRole).where(SysRole.code == "PLATFORM_MEMBER")
+                        )
                     ).scalar_one()
                     u_pwd, _ = await create_user(
                         db,

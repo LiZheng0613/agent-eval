@@ -239,7 +239,8 @@ export function firstAccessiblePath(auth: ReturnType<typeof useAuthStore>): stri
   if (auth.can('role:read')) return '/admin/roles'
   if (auth.can('audit:read')) return '/admin/audit'
   if (auth.canAny(['environment:read', 'model:read', 'maintenance:read'])) return '/settings'
-  return '/403'
+  // 纯项目成员可能只有项目级权限：交给根路由按当前项目重定向，而不是直接 403。
+  return '/'
 }
 
 router.beforeEach(async (to) => {
@@ -286,7 +287,10 @@ router.beforeEach(async (to) => {
     return { name: 'forbidden' }
   }
 
-  const hasPermission = (code: string) => auth.can(code) || workspace.can(code)
+  const isPlatformRoute = to.path.startsWith('/admin')
+  const hasPermission = isPlatformRoute
+    ? (code: string) => auth.can(code)
+    : (code: string) => auth.isAdmin || workspace.can(code)
   const requiredPermission = to.meta.permission
   if (typeof requiredPermission === 'string' && !hasPermission(requiredPermission)) {
     return { name: 'forbidden' }

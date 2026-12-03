@@ -1590,7 +1590,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             <option value="DATA_WAREHOUSE">数据仓库</option>
           </select>
           <input v-model="caliberForm.owner" class="input" placeholder="责任人（可留空）" />
-          <ScopeSelect v-model="caliberForm.scope" />
+          <ScopeSelect v-if="editingCaliberId === null" v-model="caliberForm.scope" />
+          <div v-else class="flex items-center gap-2">
+            <ScopeBadge :scope="caliberForm.scope" />
+            <span class="text-[10px] text-slate-500">作用域创建后不可更改</span>
+          </div>
         </div>
         <textarea
           v-model="caliberForm.definition"
@@ -1700,7 +1704,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             step="1"
             placeholder="最大返回行数"
           />
-          <ScopeSelect v-model="sourceForm.scope" />
+          <ScopeSelect v-if="editingSourceId === null" v-model="sourceForm.scope" />
+          <div v-else class="flex items-center gap-2">
+            <ScopeBadge :scope="sourceForm.scope" />
+            <span class="text-[10px] text-slate-500">作用域创建后不可更改</span>
+          </div>
         </div>
         <input v-model="sourceForm.description" class="input" placeholder="说明（可选）" />
         <textarea
@@ -1850,7 +1858,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             class="input"
             placeholder='参数映射 JSON，如 {"order_no":"order_no"}'
           />
-          <ScopeSelect v-model="capabilityForm.scope" />
+          <ScopeSelect v-if="editingCapabilityId === null" v-model="capabilityForm.scope" />
+          <div v-else class="flex items-center gap-2">
+            <ScopeBadge :scope="capabilityForm.scope" />
+            <span class="text-[10px] text-slate-500">作用域创建后不可更改</span>
+          </div>
         </div>
         <textarea
           v-model="capabilityForm.query_text"

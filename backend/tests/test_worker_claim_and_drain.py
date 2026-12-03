@@ -593,3 +593,264 @@ async def test_concurrency_slot_renews_and_prunes_expired_members(
     finally:
         await control_store.release_concurrency_slot("verify", key, holder_a)
         await control_store.release_concurrency_slot("verify", key, holder_b)
+
+
+async def test_fair_claim_skips_saturated_project_head_of_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """项目 A 占满并发且排队大量用例时，项目 B 仍能在同批次被抢占。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    from billing_qa.models.workspace import Project
+
+    monkeypatch.setattr(control_store, "_redis", None)
+    monkeypatch.setattr(control_store, "_connected", False)
+    project_a_id: int | None = None
+    project_b_id: int | None = None
+    case_id: int | None = None
+    execution_ids: list[int] = []
+    holders = ["other-worker:1", "other-worker:2"]
+    try:
+        async with open_bypass_session() as db:
+            project_a = (
+                await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+            ).scalar_one()
+            project_b = (
+                await db.execute(select(Project).where(Project.code == "ask-bill-qa"))
+            ).scalar_one()
+            project_a_id, project_b_id = int(project_a.id), int(project_b.id)
+            case = TestCase(
+                project_id=project_a_id,
+                code=f"FAIR-{uuid.uuid4().hex[:8]}",
+                name="公平抢占用例",
+                case_type="SINGLE",
+                status="ACTIVE",
+                current_version=1,
+            )
+            db.add(case)
+            await db.flush()
+            case_id = int(case.id)
+            for _ in range(12):
+                record = ExecutionRecord(
+                    project_id=project_a_id,
+                    project_stage="DEV",
+                    trace_uid=str(uuid.uuid4()),
+                    case_id=case_id,
+                    case_version=1,
+                    source="BATCH",
+                    status="QUEUED",
+                    attempt_no=1,
+                    started_at=now(),
+                )
+                db.add(record)
+                execution_ids.append(record)
+            b_record = ExecutionRecord(
+                project_id=project_b_id,
+                project_stage="QA",
+                trace_uid=str(uuid.uuid4()),
+                case_id=case_id,
+                case_version=1,
+                source="BATCH",
+                status="QUEUED",
+                attempt_no=1,
+                started_at=now(),
+            )
+            db.add(b_record)
+            execution_ids.append(b_record)
+            project_a.max_concurrency = 2
+            await db.commit()
+            b_execution_id = int(b_record.id)
+
+        # 模拟项目 A 的两个并发槽位已被其他 Worker 占满。
+        for holder in holders:
+            assert await control_store.acquire_concurrency_slot(
+                "project", project_a_id, 2, 60, holder
+            )
+        claims = await claim_batch("fair-worker", stage_filter="ALL", limit=1)
+        assert [item.id for item in claims] == [b_execution_id]
+    finally:
+        for holder in holders:
+            if project_a_id is not None:
+                await control_store.release_concurrency_slot(
+                    "project", project_a_id, holder
+                )
+        async with open_bypass_session() as db:
+            if execution_ids:
+                await db.execute(
+                    delete(ExecutionRecord).where(
+                        ExecutionRecord.id.in_(
+                            [int(item.id) for item in execution_ids]
+                        )
+                    )
+                )
+            if case_id is not None:
+                await db.execute(delete(TestCase).where(TestCase.id == case_id))
+            await db.commit()
+
+
+async def test_claim_batch_commit_error_releases_redis_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DB 提交异常时必须归还已借出的 Redis 并发槽位，避免永久泄漏。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from billing_qa.models.workspace import Project
+
+    monkeypatch.setattr(control_store, "_redis", None)
+    monkeypatch.setattr(control_store, "_connected", False)
+    project_id: int | None = None
+    execution_id: int | None = None
+    case_id: int | None = None
+    original_commit = AsyncSession.commit
+    try:
+        async with open_bypass_session() as db:
+            project = (
+                await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+            ).scalar_one()
+            project_id = int(project.id)
+            case = TestCase(
+                project_id=project_id,
+                code=f"LEAK-{uuid.uuid4().hex[:8]}",
+                name="槽位泄漏用例",
+                case_type="SINGLE",
+                status="ACTIVE",
+                current_version=1,
+            )
+            db.add(case)
+            await db.flush()
+            case_id = int(case.id)
+            record = ExecutionRecord(
+                project_id=project_id,
+                project_stage="DEV",
+                trace_uid=str(uuid.uuid4()),
+                case_id=case_id,
+                case_version=1,
+                source="BATCH",
+                status="QUEUED",
+                attempt_no=1,
+                started_at=now(),
+            )
+            db.add(record)
+            await db.commit()
+            execution_id = int(record.id)
+
+        async def _boom(self: AsyncSession) -> None:
+            raise RuntimeError("simulated commit failure")
+
+        monkeypatch.setattr(AsyncSession, "commit", _boom)
+        with pytest.raises(RuntimeError):
+            await claim_batch("leak-worker", stage_filter="DEV", limit=1)
+        monkeypatch.setattr(AsyncSession, "commit", original_commit)
+
+        slot_key = control_store._slot_key("project", project_id)
+        assert not control_store._local_slots.get(slot_key)
+    finally:
+        monkeypatch.setattr(AsyncSession, "commit", original_commit)
+        async with open_bypass_session() as db:
+            if execution_id is not None:
+                await db.execute(
+                    delete(ExecutionRecord).where(ExecutionRecord.id == execution_id)
+                )
+            if case_id is not None:
+                await db.execute(delete(TestCase).where(TestCase.id == case_id))
+            await db.commit()
+
+
+async def test_dispatch_plan_enqueues_instead_of_inline_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INLINE=false 时到期计划只写 QUEUED，不在 cron 进程内直接执行。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    from billing_qa.models.workspace import Project
+    from billing_qa.services.engine.schedule import _dispatch_plan
+
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    plan_id: int | None = None
+    case_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            project = (
+                await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+            ).scalar_one()
+            project_id = int(project.id)
+            case = TestCase(
+                project_id=project_id,
+                code=f"SCHED-{uuid.uuid4().hex[:8]}",
+                name="定时派发用例",
+                case_type="SINGLE",
+                status="ACTIVE",
+                current_version=1,
+            )
+            db.add(case)
+            await db.flush()
+            case_id = int(case.id)
+            now_value = now()
+            plan = BatchTask(
+                project_id=project_id,
+                code=f"SCHED-T-{uuid.uuid4().hex[:8]}",
+                name="定时派发计划",
+                status="SCHEDULED",
+                task_role="PLAN",
+                control_state="RUNNING",
+                case_ids=[int(case.id)],
+                total_cases=1,
+                concurrency=1,
+                schedule_type="SCHEDULED",
+                schedule_active=True,
+                scheduled_at=now_value,
+                next_run_at=now_value,
+            )
+            db.add(plan)
+            await db.commit()
+            plan_id = int(plan.id)
+            moment = plan.next_run_at
+            started: list[int] = []
+            await _dispatch_plan(db, plan, now_value, started, moment=moment)
+            assert started, "应派生出可入队的执行批次"
+
+        async with open_bypass_session() as db:
+            runs = (
+                await db.execute(
+                    select(BatchTask).where(BatchTask.schedule_source_id == plan_id)
+                )
+            ).scalars().all()
+            assert runs
+            run_ids = [int(item.id) for item in runs]
+            statuses = list(
+                (
+                    await db.execute(
+                        select(ExecutionRecord.status).where(
+                            ExecutionRecord.task_id.in_(run_ids)
+                        )
+                    )
+                ).scalars()
+            )
+            assert statuses == ["QUEUED"]
+    finally:
+        async with open_bypass_session() as db:
+            if plan_id is not None:
+                run_ids = list(
+                    (
+                        await db.execute(
+                            select(BatchTask.id).where(
+                                BatchTask.schedule_source_id == plan_id
+                            )
+                        )
+                    ).scalars()
+                )
+                if run_ids:
+                    await db.execute(
+                        delete(ExecutionRecord).where(
+                            ExecutionRecord.task_id.in_(run_ids)
+                        )
+                    )
+                    await db.execute(
+                        delete(BatchTask).where(BatchTask.id.in_(run_ids))
+                    )
+                await db.execute(delete(BatchTask).where(BatchTask.id == plan_id))
+                if case_id is not None:
+                    await db.execute(delete(TestCase).where(TestCase.id == case_id))
+                await db.commit()

@@ -2958,37 +2958,42 @@ DEMO_GOLD_QUERY_SPECS: list[dict[str, Any]] = [
 DEMO_USERS: list[dict[str, Any]] = [
     {
         "username": "qa_viewer",
-        "display_name": "只读观察员（演示）",
+        "display_name": "项目观察者（演示）",
         "password": "Viewer#12345",
-        "role": "VIEWER",
+        "role": "PLATFORM_MEMBER",
+        "project_role": "PROJECT_VIEWER",
         "email": "qa_viewer@example.com",
     },
     {
         "username": "qa_owner",
-        "display_name": "用例编写员（演示）",
+        "display_name": "项目执行者（演示）",
         "password": "CaseOwner#12345",
-        "role": "CASE_OPERATOR",
+        "role": "PLATFORM_MEMBER",
+        "project_role": "PROJECT_RUNNER",
         "email": "qa_owner@example.com",
     },
     {
         "username": "qa_reviewer",
-        "display_name": "用例评审员（演示）",
+        "display_name": "项目维护者（演示）",
         "password": "Reviewer#12345",
-        "role": "CASE_REVIEWER",
+        "role": "PLATFORM_MEMBER",
+        "project_role": "PROJECT_MAINTAINER",
         "email": "qa_reviewer@example.com",
     },
     {
         "username": "qa_runner",
         "display_name": "测试执行员（演示）",
         "password": "Runner#12345",
-        "role": "TEST_OPERATOR",
+        "role": "PLATFORM_MEMBER",
+        "project_role": "PROJECT_RUNNER",
         "email": "qa_runner@example.com",
     },
     {
         "username": "qa_locked",
         "display_name": "被锁定账号（演示）",
         "password": "Locked#12345",
-        "role": "VIEWER",
+        "role": "PLATFORM_MEMBER",
+        "project_role": "PROJECT_VIEWER",
         "email": "qa_locked@example.com",
         "status": "LOCKED",
     },
@@ -2996,7 +3001,8 @@ DEMO_USERS: list[dict[str, Any]] = [
         "username": "qa_disabled",
         "display_name": "已停用账号（演示）",
         "password": "Disabled#12345",
-        "role": "CASE_OPERATOR",
+        "role": "PLATFORM_MEMBER",
+        "project_role": "PROJECT_RUNNER",
         "email": "qa_disabled@example.com",
         "status": "DISABLED",
     },
@@ -3086,7 +3092,7 @@ async def _seed_audit_logs(
             "resource": "user",
             "resource_id": str(users["qa_viewer"].id) if "qa_viewer" in users else None,
             "path": "/api/v1/users",
-            "detail": {"username": "qa_viewer", "roles": ["VIEWER"]},
+            "detail": {"username": "qa_viewer", "roles": ["PLATFORM_MEMBER"]},
         },
         {
             "actor": "admin",
@@ -3094,7 +3100,7 @@ async def _seed_audit_logs(
             "resource": "user",
             "resource_id": str(users["qa_owner"].id) if "qa_owner" in users else None,
             "path": "/api/v1/users",
-            "detail": {"username": "qa_owner", "roles": ["CASE_OPERATOR"]},
+            "detail": {"username": "qa_owner", "roles": ["PLATFORM_MEMBER"]},
         },
         {
             "actor": "admin",
@@ -3553,10 +3559,15 @@ async def _seed_prompt_versions(db: AsyncSession) -> None:
 
 
 async def _seed_demo_users(db: AsyncSession) -> None:
-    """内置角色各配一个演示账号，完整展示 RBAC 与审计。"""
+    """内置平台成员 + 项目角色各配一个演示账号，完整展示两级 RBAC 与审计。"""
+    from billing_qa.models.workspace import Project, ProjectMember
+
     roles = {
         role.code: role for role in (await db.execute(select(SysRole))).scalars().all()
     }
+    project = (
+        await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+    ).scalar_one_or_none()
     for spec in DEMO_USERS:
         role = roles.get(spec["role"])
         if role is None:
@@ -3565,38 +3576,56 @@ async def _seed_demo_users(db: AsyncSession) -> None:
         status = spec.get("status", "ACTIVE")
         # LOCKED 账号需要未来的解锁时间，否则会被登录逻辑视为可自动解锁。
         locked_until = datetime(2026, 12, 31, 9, 0, 0) if status == "LOCKED" else None
-        existing = (
+        user = (
             await db.execute(
                 select(SysUser).where(SysUser.username_lower == username_lower)
             )
         ).scalar_one_or_none()
-        if existing is not None:
+        if user is not None:
             # 演示账号状态每次 seed 对齐，保证锁定 / 停用样例可复现。
-            existing.status = status
-            existing.locked_until = locked_until
-            continue
-        user = SysUser(
-            username=spec["username"],
-            username_lower=username_lower,
-            display_name=spec["display_name"],
-            email=spec["email"],
-            phone=None,
-            password_hash=hash_password(spec["password"]),
-            status=status,
-            locked_until=locked_until,
-            must_change_password=False,
-            token_version=1,
-            created_by=None,
-        )
-        db.add(user)
-        await db.flush()
-        await db.execute(
-            sys_user_role.insert().values(
-                user_id=user.id,
-                role_id=role.id,
-                created_at=now(),
+            user.status = status
+            user.locked_until = locked_until
+        else:
+            user = SysUser(
+                username=spec["username"],
+                username_lower=username_lower,
+                display_name=spec["display_name"],
+                email=spec["email"],
+                phone=None,
+                password_hash=hash_password(spec["password"]),
+                status=status,
+                locked_until=locked_until,
+                must_change_password=False,
+                token_version=1,
+                created_by=None,
             )
-        )
+            db.add(user)
+            await db.flush()
+            await db.execute(
+                sys_user_role.insert().values(
+                    user_id=user.id,
+                    role_id=role.id,
+                    created_at=now(),
+                )
+            )
+        project_role = roles.get(spec.get("project_role", ""))
+        if project is not None and project_role is not None:
+            membership = (
+                await db.execute(
+                    select(ProjectMember.id).where(
+                        ProjectMember.project_id == project.id,
+                        ProjectMember.user_id == user.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if membership is None:
+                db.add(
+                    ProjectMember(
+                        project_id=project.id,
+                        user_id=user.id,
+                        role_id=project_role.id,
+                    )
+                )
     await db.flush()
 
 

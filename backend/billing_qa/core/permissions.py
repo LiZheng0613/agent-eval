@@ -263,128 +263,27 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
         permissions=_ALL,
     ),
     BuiltinRole(
-        code="CASE_OPERATOR",
-        name="用例操作员",
-        description="编写、导入、调试用例，创建并执行任务",
+        code="PLATFORM_AUDITOR",
+        name="平台审计员",
+        description="只读查看审计日志、账号与角色、Worker 池状态",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(
             {
-                PermissionCode.DASHBOARD_READ.value,
-                PermissionCode.CASE_READ.value,
-                PermissionCode.CASE_CREATE.value,
-                PermissionCode.CASE_UPDATE.value,
-                PermissionCode.CASE_IMPORT.value,
-                PermissionCode.CASE_EXPORT.value,
-                PermissionCode.CASE_DEBUG.value,
-                PermissionCode.TASK_READ.value,
-                PermissionCode.TASK_CREATE.value,
-                PermissionCode.TASK_STOP.value,
-                PermissionCode.TASK_EXPORT.value,
-                PermissionCode.EXECUTION_READ.value,
-                PermissionCode.EXECUTION_RETRY.value,
-                PermissionCode.EXECUTION_EXPORT.value,
-                PermissionCode.EXECUTION_ANNOTATE.value,
-                PermissionCode.PROMPT_READ.value,
-                PermissionCode.ENVIRONMENT_READ.value,
-                PermissionCode.MODEL_READ.value,
-                PermissionCode.CAPABILITY_READ.value,
-                PermissionCode.CAPABILITY_EXECUTE.value,
-                PermissionCode.CALIBER_READ.value,
-                PermissionCode.CANDIDATE_READ.value,
-                PermissionCode.CANDIDATE_TRIAGE.value,
-                PermissionCode.GRADER_RUN.value,
-                PermissionCode.STATS_READ.value,
+                PermissionCode.AUDIT_READ.value,
+                PermissionCode.USER_READ.value,
+                PermissionCode.ROLE_READ.value,
+                PermissionCode.OPS_WORKERS_READ.value,
             }
         ),
     ),
     BuiltinRole(
-        code="CASE_REVIEWER",
-        name="用例审核员",
-        description="审核、冻结、回滚用例，维护取数资产与口径",
+        code="PLATFORM_MEMBER",
+        name="普通平台成员",
+        description="新建账号默认角色；业务权限完全来源于项目成员角色",
         data_scope="ALL",
         is_system=True,
-        permissions=frozenset(
-            {
-                PermissionCode.DASHBOARD_READ.value,
-                PermissionCode.CASE_READ.value,
-                PermissionCode.CASE_CREATE.value,
-                PermissionCode.CASE_UPDATE.value,
-                PermissionCode.CASE_IMPORT.value,
-                PermissionCode.CASE_EXPORT.value,
-                PermissionCode.CASE_REVIEW.value,
-                PermissionCode.CASE_FREEZE.value,
-                PermissionCode.CASE_ROLLBACK.value,
-                PermissionCode.CASE_DEBUG.value,
-                PermissionCode.TASK_READ.value,
-                PermissionCode.TASK_CREATE.value,
-                PermissionCode.TASK_STOP.value,
-                PermissionCode.TASK_EXPORT.value,
-                PermissionCode.EXECUTION_READ.value,
-                PermissionCode.EXECUTION_RETRY.value,
-                PermissionCode.EXECUTION_EXPORT.value,
-                PermissionCode.EXECUTION_ANNOTATE.value,
-                PermissionCode.PROMPT_READ.value,
-                PermissionCode.ENVIRONMENT_READ.value,
-                PermissionCode.MODEL_READ.value,
-                PermissionCode.CAPABILITY_READ.value,
-                PermissionCode.CAPABILITY_WRITE.value,
-                PermissionCode.CAPABILITY_EXECUTE.value,
-                PermissionCode.CALIBER_READ.value,
-                PermissionCode.CALIBER_WRITE.value,
-                PermissionCode.CANDIDATE_READ.value,
-                PermissionCode.CANDIDATE_TRIAGE.value,
-                PermissionCode.CANDIDATE_PROMOTE.value,
-                PermissionCode.GRADER_RUN.value,
-                PermissionCode.STATS_READ.value,
-            }
-        ),
-    ),
-    BuiltinRole(
-        code="TEST_OPERATOR",
-        name="测试执行员",
-        description="执行批量任务、查看 Trace、导出结果",
-        data_scope="ALL",
-        is_system=True,
-        permissions=frozenset(
-            {
-                PermissionCode.DASHBOARD_READ.value,
-                PermissionCode.CASE_READ.value,
-                PermissionCode.TASK_READ.value,
-                PermissionCode.TASK_CREATE.value,
-                PermissionCode.TASK_STOP.value,
-                PermissionCode.TASK_EXPORT.value,
-                PermissionCode.EXECUTION_READ.value,
-                PermissionCode.EXECUTION_RETRY.value,
-                PermissionCode.EXECUTION_EXPORT.value,
-                PermissionCode.EXECUTION_ANNOTATE.value,
-                PermissionCode.PROMPT_READ.value,
-                PermissionCode.ENVIRONMENT_READ.value,
-                PermissionCode.MODEL_READ.value,
-                PermissionCode.STATS_READ.value,
-            }
-        ),
-    ),
-    BuiltinRole(
-        code="VIEWER",
-        name="只读观察员",
-        description="只读查看看板、用例与执行结果",
-        data_scope="ALL",
-        is_system=True,
-        permissions=frozenset(
-            {
-                PermissionCode.DASHBOARD_READ.value,
-                PermissionCode.CASE_READ.value,
-                PermissionCode.TASK_READ.value,
-                PermissionCode.EXECUTION_READ.value,
-                PermissionCode.PROMPT_READ.value,
-                PermissionCode.ENVIRONMENT_READ.value,
-                PermissionCode.MODEL_READ.value,
-                PermissionCode.CAPABILITY_READ.value,
-                PermissionCode.CALIBER_READ.value,
-                PermissionCode.STATS_READ.value,
-            }
-        ),
+        permissions=frozenset(),
     ),
 )
 
@@ -410,6 +309,7 @@ _PROJECT_RUNNER_PERMS = _PROJECT_READ_PERMS | frozenset(
     {
         PermissionCode.CASE_CREATE.value,
         PermissionCode.CASE_UPDATE.value,
+        PermissionCode.CASE_DELETE.value,
         PermissionCode.CASE_IMPORT.value,
         PermissionCode.CASE_EXPORT.value,
         PermissionCode.CASE_DEBUG.value,
@@ -435,9 +335,12 @@ _PROJECT_MAINTAINER_PERMS = _PROJECT_RUNNER_PERMS | frozenset(
         PermissionCode.CASE_REVIEW.value,
         PermissionCode.CASE_FREEZE.value,
         PermissionCode.CASE_ROLLBACK.value,
+        PermissionCode.TASK_DELETE.value,
         PermissionCode.PROMPT_ROLLBACK.value,
         PermissionCode.ENVIRONMENT_SECRET_READ.value,
         PermissionCode.MODEL_SECRET_READ.value,
+        PermissionCode.MODEL_WRITE.value,
+        PermissionCode.MODEL_TEST.value,
         PermissionCode.CAPABILITY_WRITE.value,
         PermissionCode.CALIBER_WRITE.value,
         PermissionCode.MAINTENANCE_WRITE.value,
@@ -502,7 +405,25 @@ _BUILTIN_ROLES = (*_BUILTIN_ROLES, *_PROJECT_ROLES)
 BUILTIN_ROLES: tuple[BuiltinRole, ...] = _BUILTIN_ROLES
 BUILTIN_ROLE_CODES: frozenset[str] = frozenset(r.code for r in BUILTIN_ROLES)
 SYSTEM_ADMIN_CODE = "SYSTEM_ADMIN"
+DEFAULT_PLATFORM_ROLE_CODE = "PLATFORM_MEMBER"
 PROJECT_ROLE_CODES: frozenset[str] = frozenset(r.code for r in _PROJECT_ROLES)
+PLATFORM_ONLY_PERMISSIONS: frozenset[str] = frozenset(
+    {
+        "user:read",
+        "user:write",
+        "user:reset_password",
+        "role:read",
+        "role:write",
+        "role:assign",
+        "audit:read",
+        "grader:run",
+        "ops:workers:read",
+        "ops:workers:drain",
+    }
+)
+PAT_FORBIDDEN_PERMISSIONS: frozenset[str] = PLATFORM_ONLY_PERMISSIONS | frozenset(
+    {"project:manage", "project:members:manage", "project:tokens:manage"}
+)
 PROJECT_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     r.code: r.permissions for r in _PROJECT_ROLES
 }

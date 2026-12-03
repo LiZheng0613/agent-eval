@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, not_, or_, select
+from sqlalchemy import and_, false, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.models.user import SysAuditLog
 from billing_qa.schemas.notification import NotificationOut
 
-_NOTIFICATION_ACTIONS = {
+_PLATFORM_ADMIN_ACTIONS = {
     "user.create",
     "user.update",
     "user.assign_roles",
@@ -18,6 +18,9 @@ _NOTIFICATION_ACTIONS = {
     "role.update",
     "role.update_permissions",
     "role.delete",
+}
+
+_PROJECT_DOMAIN_ACTIONS = {
     "case_promotion:submitted",
     "case_promotion:approved",
     "case_promotion:changes_requested",
@@ -30,10 +33,13 @@ _NOTIFICATION_ACTIONS = {
     "case_transfer:candidate_submitted",
     "prompt:publish_domain",
     "prompt:publish_requested",
+    "prompt:version_created",
     "asset:domain_created",
     "asset:domain_updated",
     "asset:domain_deleted",
 }
+
+_NOTIFICATION_ACTIONS = _PLATFORM_ADMIN_ACTIONS | _PROJECT_DOMAIN_ACTIONS
 
 
 def _user_ref(row: SysAuditLog) -> str:
@@ -194,6 +200,20 @@ def _project(row: SysAuditLog) -> NotificationOut | None:
             resource_id=resource_id,
             created_at=row.created_at,
         )
+    if action == "prompt:version_created":
+        return NotificationOut(
+            id=row.id,
+            title="Prompt 新版本已发布",
+            message=(
+                f"{actor} 发布了 Prompt "
+                f"{detail.get('code') or resource_id} v{detail.get('version', 1)}"
+            ),
+            level="info",
+            actor=actor,
+            resource=row.resource,
+            resource_id=resource_id,
+            created_at=row.created_at,
+        )
     if action == "prompt:publish_domain":
         return NotificationOut(
             id=row.id,
@@ -235,24 +255,28 @@ async def list_notifications(
     limit: int = 5,
     project_id: int | None = None,
     domain_id: int | None = None,
+    include_platform: bool = False,
 ) -> list[NotificationOut]:
     conditions = [
         not_(SysAuditLog.action.like("auth.%")),
-        SysAuditLog.action.in_(sorted(_NOTIFICATION_ACTIONS)),
+        SysAuditLog.action.in_(
+            sorted(_NOTIFICATION_ACTIONS if include_platform else _PROJECT_DOMAIN_ACTIONS)
+        ),
     ]
-    if project_id is not None or domain_id is not None:
-        visibility = []
-        if project_id is not None:
-            visibility.append(SysAuditLog.project_id == project_id)
-        if domain_id is not None:
-            visibility.append(SysAuditLog.domain_id == domain_id)
+    visibility = []
+    if project_id is not None:
+        visibility.append(SysAuditLog.project_id == project_id)
+    if domain_id is not None:
+        visibility.append(SysAuditLog.domain_id == domain_id)
+    if include_platform:
+        # 仅在平台视角才合并全平台账号/角色管理事件。
         visibility.append(
             and_(
                 SysAuditLog.project_id.is_(None),
                 SysAuditLog.domain_id.is_(None),
             )
         )
-        conditions.append(or_(*visibility))
+    conditions.append(or_(*visibility) if visibility else false())
     rows = (
         await db.execute(
             select(SysAuditLog)

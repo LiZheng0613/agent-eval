@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Float,
     Index,
     Integer,
@@ -45,6 +46,10 @@ class ModelConfig(Base, TimestampMixin, HybridProjectScopedMixin):
         ),
         Index("ix_model_config_scope", "project_id", "domain_id"),
         Index("ix_model_config_role", "role"),
+        CheckConstraint(
+            "project_id IS NULL OR domain_id IS NULL",
+            name="scope_exclusive",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

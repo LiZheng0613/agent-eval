@@ -86,6 +86,7 @@ def enable_hybrid_rls(op, table_name: str) -> None:
                 OR (
                     project_id IS NULL
                     AND domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                    AND current_setting('app.can_write_domain', true) = 'on'
                 )
             )
             WITH CHECK (
@@ -94,6 +95,7 @@ def enable_hybrid_rls(op, table_name: str) -> None:
                 OR (
                     project_id IS NULL
                     AND domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                    AND current_setting('app.can_write_domain', true) = 'on'
                 )
             )
             """
@@ -129,13 +131,23 @@ def enable_case_promotion_rls(op, table_name: str = "case_promotion") -> None:
             FOR ALL
             USING (
                 current_setting('app.bypass_rls', true) = 'on'
-                OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
-                OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                    AND (
+                        source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                        OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                    )
+                )
             )
             WITH CHECK (
                 current_setting('app.bypass_rls', true) = 'on'
-                OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
-                OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                    AND (
+                        source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                        OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                    )
+                )
             )
             """
         )

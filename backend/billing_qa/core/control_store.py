@@ -468,12 +468,14 @@ class ControlStore:
             with contextlib.suppress(Exception):
                 await self._redis.delete(key)
 
-    async def wake_stage(self, stage: str) -> None:
-        """发布队列唤醒信号；Worker 用阻塞弹出消费，避免空转轮询。"""
+    async def wake_stage(self, stage: str, count: int = 1) -> None:
+        """发布队列唤醒信号；count 控制唤醒条数，便于多 Worker 并发苏醒。"""
         key = self._wake_key(stage)
+        signals = min(max(1, int(count)), 16)
         if self._redis is not None:
             try:
-                await self._redis.lpush(key, "1")
+                for _ in range(signals):
+                    await self._redis.lpush(key, "1")
                 await self._redis.ltrim(key, 0, 999)
                 await self._redis.expire(key, 300)
                 self._connected = True
@@ -481,7 +483,7 @@ class ControlStore:
             except Exception as exc:
                 self._connected = False
                 logger.warning("发布 Redis 队列唤醒失败: %s", exc)
-        self._local_wakes[key] = self._local_wakes.get(key, 0) + 1
+        self._local_wakes[key] = self._local_wakes.get(key, 0) + signals
 
     async def consume_wake(self, stage: str, timeout: float) -> bool:
         """等待唤醒信号；超时返回 False（调用方继续兜底轮询）。"""

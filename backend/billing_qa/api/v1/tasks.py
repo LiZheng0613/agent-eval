@@ -18,16 +18,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
+from billing_qa.api.v1.environments import assert_environment_access
 from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
 from billing_qa.core.asset_scope import resolve_l2_map_by_codes
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
+from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.logging import get_logger
 from billing_qa.core.schedule_time import normalize_local, normalize_weekdays, parse_time_text
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.security import get_current_operator
+from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import (
     SessionLocal,
@@ -644,6 +646,7 @@ async def create_task(
     payload: TaskCreate,
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> TaskOut:
     if payload.case_scope == "ALL_ACTIVE":
         case_ids = list(
@@ -684,6 +687,7 @@ async def create_task(
         env = await db.get(Environment, environment_id)
         if env is None or not env.is_active:
             raise ValidationError("指定环境不存在或已停用")
+        assert_environment_access(env, user)
 
     # 新字段未传时沿用旧的环境重试配置，保证旧客户端行为不变；
     # 旧字段同步写入，便于旧版本接口与历史导出继续读取。

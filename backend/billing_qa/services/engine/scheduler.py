@@ -378,6 +378,14 @@ class BatchScheduler:
     # ------------------------------------------------------------------ #
     # 生命周期
     # ------------------------------------------------------------------ #
+    async def _start_or_enqueue(self, task_id: int) -> bool:
+        """生产模式统一入队交给 Worker 池；单机/测试保持进程内启动。"""
+        if settings.inline_worker_enabled:
+            return await self.start(task_id)
+        from billing_qa.services.engine.queue import request_task_start
+
+        return await request_task_start(task_id)
+
     async def start(
         self, task_id: int, *, retry_failed: bool = False, resume: bool = False
     ) -> bool:
@@ -2230,7 +2238,7 @@ class BatchScheduler:
                 await self._abort_pending_run(run_id)
                 logger.info("恢复扫描：计划已停止，跳过并作废待执行轮次 task=%s", run_id)
                 continue
-            if await self.start(run_id):
+            if await self._start_or_enqueue(run_id):
                 started.append(run_id)
                 logger.info("恢复扫描：已启动待执行的轮次 task=%s", run_id)
 
@@ -2368,7 +2376,7 @@ class BatchScheduler:
             }:
                 await self._abort_pending_run(task_id)
                 continue
-            if await self.start(task_id):
+            if await self._start_or_enqueue(task_id):
                 started.append(task_id)
                 logger.warning("恢复扫描：已启动请求后未启动的批次 task=%s", task_id)
         return started
@@ -2577,7 +2585,7 @@ class BatchScheduler:
                 await self._abort_pending_run(run_id)
                 logger.info("恢复扫描：计划已停止，收口派发未启动的批次 task=%s", run_id)
                 continue
-            if await self.start(run_id):
+            if await self._start_or_enqueue(run_id):
                 started.append(run_id)
                 logger.warning("恢复扫描：已启动派发后未启动的计划首轮 task=%s", run_id)
 
@@ -2609,7 +2617,7 @@ class BatchScheduler:
                     "恢复扫描：一次性计划带终止意图，收口待执行计划 task=%s", task_id
                 )
                 continue
-            if await self.start(task_id):
+            if await self._start_or_enqueue(task_id):
                 started.append(task_id)
                 logger.warning("恢复扫描：已启动派发后未启动的一次性定时计划 task=%s", task_id)
         return started

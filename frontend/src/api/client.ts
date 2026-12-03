@@ -76,24 +76,34 @@ function buildUrl(path: string, query?: Record<string, QueryValue>): string {
 }
 
 const PLATFORM_PATH_PREFIXES = [
-  '/auth',
+  '/auth/login',
+  '/auth/me',
+  '/auth/change-password',
+  '/auth/logout',
   '/users',
   '/roles',
-  '/audit',
   '/grader',
+  '/ops',
   '/workspaces/my',
   '/workspaces/domains',
 ]
 
-export function currentProjectId(): number | null {
-  const raw = localStorage.getItem('billing_qa_current_project_id')
-  if (!raw || !/^\d+$/.test(raw)) return null
-  return Number(raw)
+// 每个 Tab 独立的内存态，彻底杜绝 localStorage 多标签页互相覆写导致串租户。
+let activeProjectId: number | null = null
+
+export function setActiveProjectId(id: number | null): void {
+  activeProjectId = id
 }
 
-function projectHeader(path: string): Record<string, string> {
+export function currentProjectId(): number | null {
+  return activeProjectId
+}
+
+function projectHeader(path: string, query?: Record<string, QueryValue>): Record<string, string> {
   const normalized = path.startsWith('/') ? path : `/${path}`
   if (PLATFORM_PATH_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return {}
+  // 全平台审计视图由平台管理员跨项目查询，不携带当前项目头。
+  if (normalized.startsWith('/audit-logs') && query?.scope === 'all') return {}
   const id = currentProjectId()
   return id ? { 'X-Project-Id': String(id) } : {}
 }
@@ -134,7 +144,10 @@ export async function request<T>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json', ...projectHeader(path) }
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...projectHeader(path, options.query),
+  }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
 

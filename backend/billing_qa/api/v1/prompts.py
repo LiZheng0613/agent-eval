@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
@@ -15,6 +15,7 @@ from billing_qa.core.asset_scope import (
     resolve_default_prompt_by_type,
     resolve_scope_target,
     scope_unique_conditions,
+    scope_write_context,
 )
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
@@ -389,32 +390,33 @@ async def create_template(
         updated_by=operator,
     )
     target.apply(template)
-    db.add(template)
-    await db.flush()
-    if target.scope == "DOMAIN":
-        write_audit(
-            db,
-            project_id=current_project_var.get().id if current_project_var.get() else None,
-            domain_id=target.domain_id,
-            user=user,
-            action="asset:domain_created",
-            resource="prompt_template",
-            resource_id=template.id,
-            detail={"code": template.code, "scope": target.scope},
+    async with scope_write_context(db, target):
+        db.add(template)
+        await db.flush()
+        if target.scope == "DOMAIN":
+            write_audit(
+                db,
+                project_id=current_project_var.get().id if current_project_var.get() else None,
+                domain_id=target.domain_id,
+                user=user,
+                action="asset:domain_created",
+                resource="prompt_template",
+                resource_id=template.id,
+                detail={"code": template.code, "scope": target.scope},
+            )
+        db.add(
+            PromptTemplateVersion(
+                template_id=template.id,
+                version=1,
+                content=payload.content,
+                variables=find_variables(payload.content),
+                changelog=payload.changelog,
+                created_by=operator,
+                project_id=target.project_id,
+                domain_id=target.domain_id,
+            )
         )
-    db.add(
-        PromptTemplateVersion(
-            template_id=template.id,
-            version=1,
-            content=payload.content,
-            variables=find_variables(payload.content),
-            changelog=payload.changelog,
-            created_by=operator,
-            project_id=target.project_id,
-            domain_id=target.domain_id,
-        )
-    )
-    await db.commit()
+        await db.commit()
     return PromptOut.model_validate(await _reload_template(db, template.id))
 
 
@@ -740,34 +742,29 @@ async def update_template(
 ) -> PromptOut:
     template = await _get_template(db, template_id)
     target = await resolve_scope_target(
-        db, payload.scope or template.scope_type, user
+        db,
+        payload.scope,
+        user,
+        existing_scope=template.scope_type,
     )
-    scope_changed = (
-        template.project_id != target.project_id
-        or template.domain_id != target.domain_id
-    )
-    target.apply(template)
-    for key, value in payload.model_dump(exclude_unset=True, exclude={"scope"}).items():
-        setattr(template, key, value)
-    template.updated_by = operator
-    if scope_changed:
-        await db.execute(
-            update(PromptTemplateVersion)
-            .where(PromptTemplateVersion.template_id == template_id)
-            .values(project_id=target.project_id, domain_id=target.domain_id)
-        )
-    if target.scope == "DOMAIN":
-        write_audit(
-            db,
-            project_id=current_project_var.get().id if current_project_var.get() else None,
-            domain_id=target.domain_id,
-            user=user,
-            action="asset:domain_updated",
-            resource="prompt_template",
-            resource_id=template.id,
-            detail={"code": template.code, "scope": target.scope},
-        )
-    await db.commit()
+    async with scope_write_context(db, target):
+        for key, value in payload.model_dump(
+            exclude_unset=True, exclude={"scope"}
+        ).items():
+            setattr(template, key, value)
+        template.updated_by = operator
+        if target.scope == "DOMAIN":
+            write_audit(
+                db,
+                project_id=current_project_var.get().id if current_project_var.get() else None,
+                domain_id=target.domain_id,
+                user=user,
+                action="asset:domain_updated",
+                resource="prompt_template",
+                resource_id=template.id,
+                detail={"code": template.code, "scope": target.scope},
+            )
+        await db.commit()
     return PromptOut.model_validate(await _get_template(db, template_id))
 
 
@@ -783,7 +780,9 @@ async def delete_template(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     template = await _get_template(db, template_id)
-    target = await resolve_scope_target(db, template.scope_type, user)
+    target = await resolve_scope_target(
+        db, template.scope_type, user, existing_scope=template.scope_type
+    )
     if template.is_builtin:
         raise ConflictError("内置模板不允许删除")
     if template.ref_count > 0:
@@ -791,19 +790,20 @@ async def delete_template(
             f"模板仍被 {template.ref_count} 条用例引用，请先解除引用后再删除"
         )
     code = template.code
-    if target.scope == "DOMAIN":
-        write_audit(
-            db,
-            project_id=current_project_var.get().id if current_project_var.get() else None,
-            domain_id=target.domain_id,
-            user=user,
-            action="asset:domain_deleted",
-            resource="prompt_template",
-            resource_id=template.id,
-            detail={"code": code, "scope": target.scope},
-        )
-    await db.delete(template)
-    await db.commit()
+    async with scope_write_context(db, target):
+        if target.scope == "DOMAIN":
+            write_audit(
+                db,
+                project_id=current_project_var.get().id if current_project_var.get() else None,
+                domain_id=target.domain_id,
+                user=user,
+                action="asset:domain_deleted",
+                resource="prompt_template",
+                resource_id=template.id,
+                detail={"code": code, "scope": target.scope},
+            )
+        await db.delete(template)
+        await db.commit()
     return MessageResponse(message=f"模板 {code} 已删除")
 
 
@@ -820,50 +820,55 @@ async def create_version(
     operator: str = Depends(get_current_operator),
     user: CurrentUser = Depends(get_current_user),
 ) -> PromptOut:
-    template = (
-        await db.execute(
-            select(PromptTemplate).where(PromptTemplate.id == template_id).with_for_update()
-        )
-    ).scalar_one_or_none()
-    if template is None:
-        raise NotFoundError("Prompt 模板不存在")
+    template = await _get_template(db, template_id)
     # 非对称 DOMAIN 治理：阶段用户即使具备 prompt:write，也不能改业务域共享模板。
-    target = await resolve_scope_target(db, template.scope_type, user)
-    target.apply(template)
-    next_version = template.current_version + 1
-    db.add(
-        PromptTemplateVersion(
-            template_id=template.id,
-            version=next_version,
-            content=payload.content,
-            variables=find_variables(payload.content),
-            changelog=payload.changelog,
-            created_by=operator,
-            project_id=template.project_id,
-            domain_id=template.domain_id,
-        )
+    target = await resolve_scope_target(
+        db, template.scope_type, user, existing_scope=template.scope_type
     )
-    template.current_version = next_version
-    template.updated_by = operator
-    if target.scope == "DOMAIN":
-        info = current_project_var.get()
-        write_audit(
-            db,
-            project_id=info.id if info is not None else None,
-            domain_id=target.domain_id,
-            user=user,
-            action="prompt:version_created",
-            resource="prompt_template",
-            resource_id=template.id,
-            method="POST",
-            path=f"/api/v1/prompts/{template_id}/versions",
-            detail={
-                "code": template.code,
-                "scope": target.scope,
-                "version": next_version,
-            },
+    async with scope_write_context(db, target):
+        locked = (
+            await db.execute(
+                select(PromptTemplate)
+                .where(PromptTemplate.id == template_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if locked is None:
+            raise NotFoundError("Prompt 模板不存在")
+        next_version = locked.current_version + 1
+        db.add(
+            PromptTemplateVersion(
+                template_id=locked.id,
+                version=next_version,
+                content=payload.content,
+                variables=find_variables(payload.content),
+                changelog=payload.changelog,
+                created_by=operator,
+                project_id=locked.project_id,
+                domain_id=locked.domain_id,
+            )
         )
-    await db.commit()
+        locked.current_version = next_version
+        locked.updated_by = operator
+        if target.scope == "DOMAIN":
+            info = current_project_var.get()
+            write_audit(
+                db,
+                project_id=info.id if info is not None else None,
+                domain_id=target.domain_id,
+                user=user,
+                action="prompt:version_created",
+                resource="prompt_template",
+                resource_id=locked.id,
+                method="POST",
+                path=f"/api/v1/prompts/{template_id}/versions",
+                detail={
+                    "code": locked.code,
+                    "scope": target.scope,
+                    "version": next_version,
+                },
+            )
+        await db.commit()
     # versions 关系在插入新版本前已随模板加载，需强制重新查询以带回最新版本列表
     return PromptOut.model_validate(await _reload_template(db, template_id))
 

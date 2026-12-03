@@ -78,7 +78,7 @@ _TRACE_VICTIM_FROM = f"""
     FROM turn_trace t
     JOIN execution_record e ON e.id = t.execution_id
     WHERE e.finished_at < :trace_cutoff
-      AND e.status NOT IN ('RUNNING', 'PENDING')
+      AND e.status NOT IN ('QUEUED', 'RUNNING', 'PENDING')
       {_TRACE_HEAVY_CONDITION}
 """
 
@@ -112,7 +112,7 @@ _TRACE_COMPACT_SQL = text(
 
 _EXECUTION_VICTIM_WHERE = """
     e.finished_at < :execution_cutoff
-    AND e.status NOT IN ('RUNNING', 'PENDING')
+    AND e.status NOT IN ('QUEUED', 'RUNNING', 'PENDING')
     AND (
         e.task_id IS NULL
         OR NOT EXISTS (
@@ -192,7 +192,7 @@ _TASK_PREVIEW_WHERE = (
           AND (
               e.finished_at IS NULL
               OR e.finished_at >= :execution_cutoff
-              OR e.status IN ('RUNNING', 'PENDING')
+              OR e.status IN ('QUEUED', 'RUNNING', 'PENDING')
           )
     )
 """
@@ -306,14 +306,14 @@ class CleanupService:
     # ------------------------------------------------------------------ #
     # 预览
     # ------------------------------------------------------------------ #
-    async def _active_projects(self) -> list[Project]:
+    async def _target_projects(self, project_id: int | None = None) -> list[Project]:
+        """清理目标项目：指定项目时仅该租户；全平台时包含已停用项目。"""
         async with open_bypass_session() as db:
+            stmt = select(Project)
+            if project_id is not None:
+                stmt = stmt.where(Project.id == project_id)
             rows = (
-                await db.execute(
-                    select(Project)
-                    .where(Project.is_active.is_(True))
-                    .order_by(Project.id.asc())
-                )
+                await db.execute(stmt.order_by(Project.id.asc()))
             ).scalars().all()
             return list(rows)
 
@@ -382,10 +382,13 @@ class CleanupService:
         return stats
 
     async def preview(
-        self, categories: list[str] | set[str] | tuple[str, ...] | None = None
+        self,
+        categories: list[str] | set[str] | tuple[str, ...] | None = None,
+        *,
+        project_id: int | None = None,
     ) -> CleanupPreview:
         selected = normalize_categories(categories)
-        projects = await self._active_projects()
+        projects = await self._target_projects(project_id)
         trace_rows = execution_rows = task_rows = 0
         for project in projects:
             policy = self.policy.for_project(project)
@@ -393,10 +396,15 @@ class CleanupService:
             trace_rows += stats.get(CATEGORY_TRACE, 0)
             execution_rows += stats.get(CATEGORY_EXECUTION, 0)
             task_rows += stats.get(CATEGORY_TASK, 0)
+        effective = (
+            self.policy
+            if project_id is None or not projects
+            else self.policy.for_project(projects[0])
+        )
         return CleanupPreview(
-            trace_retention_days=self.policy.trace_retention_days,
-            execution_retention_days=self.policy.execution_retention_days,
-            task_retention_days=self.policy.task_retention_days,
+            trace_retention_days=effective.trace_retention_days,
+            execution_retention_days=effective.execution_retention_days,
+            task_retention_days=effective.task_retention_days,
             trace_rows=trace_rows,
             execution_rows=execution_rows,
             task_rows=task_rows,
@@ -412,12 +420,18 @@ class CleanupService:
         categories: list[str] | set[str] | tuple[str, ...] | None = None,
         operator: str | None = None,
         trigger: str = "MANUAL",
+        project_id: int | None = None,
     ) -> CleanupResult:
         selected = normalize_categories(categories)
         effective_dry_run = settings.cleanup_dry_run if dry_run is None else bool(dry_run)
         token = uuid.uuid4().hex
+        lock_name = (
+            f"{CLEANUP_LOCK_NAME}:p_{project_id}"
+            if project_id is not None
+            else CLEANUP_LOCK_NAME
+        )
         if not await control_store.acquire_lock(
-            CLEANUP_LOCK_NAME, token, settings.cleanup_lock_ttl_seconds
+            lock_name, token, settings.cleanup_lock_ttl_seconds
         ):
             raise ConflictError("数据清理任务正在执行，请稍后再试")
 
@@ -427,7 +441,7 @@ class CleanupService:
         first_error: Exception | None = None
         projects: list[Project] = []
         try:
-            projects = await self._active_projects()
+            projects = await self._target_projects(project_id)
             for project in projects:
                 policy = self.policy.for_project(project)
                 run_id: int | None = None
@@ -452,15 +466,15 @@ class CleanupService:
                     else:
                         if CATEGORY_TRACE in selected:
                             project_stats[CATEGORY_TRACE] = await self._run_trace(
-                                project, policy, token
+                                project, policy, token, lock_name
                             )
                         if CATEGORY_EXECUTION in selected:
                             project_stats[CATEGORY_EXECUTION] = await self._run_execution(
-                                project, policy, token
+                                project, policy, token, lock_name
                             )
                         if CATEGORY_TASK in selected:
                             project_stats[CATEGORY_TASK] = await self._run_task(
-                                project, policy, token
+                                project, policy, token, lock_name
                             )
                         if CATEGORY_ENV_ARCHIVE in selected:
                             project_stats[CATEGORY_ENV_ARCHIVE] = (
@@ -503,7 +517,7 @@ class CleanupService:
             finished_at = now()
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(
-                    asyncio.shield(control_store.release_lock(CLEANUP_LOCK_NAME, token)),
+                    asyncio.shield(control_store.release_lock(lock_name, token)),
                     timeout=5.0,
                 )
         return CleanupResult(
@@ -522,7 +536,11 @@ class CleanupService:
     # 批次
     # ------------------------------------------------------------------ #
     async def _run_trace(
-        self, project: Project, policy: RetentionPolicy, lock_token: str
+        self,
+        project: Project,
+        policy: RetentionPolicy,
+        lock_token: str,
+        lock_name: str = CLEANUP_LOCK_NAME,
     ) -> int:
         trace_cutoff = policy.cutoff(policy.trace_retention_days)
         total = 0
@@ -536,7 +554,7 @@ class CleanupService:
         except TraceStorageError:
             logger.warning("Trace 文件清理失败 project=%s", project.id, exc_info=True)
         for _ in range(policy.max_batches_per_cycle):
-            await self._renew_lock(lock_token)
+            await self._renew_lock(lock_name, lock_token)
             async with open_scoped_session(project.id) as db:
                 rows = (
                     await db.execute(
@@ -555,12 +573,16 @@ class CleanupService:
         return total
 
     async def _run_execution(
-        self, project: Project, policy: RetentionPolicy, lock_token: str
+        self,
+        project: Project,
+        policy: RetentionPolicy,
+        lock_token: str,
+        lock_name: str = CLEANUP_LOCK_NAME,
     ) -> int:
         total = 0
         execution_cutoff = policy.cutoff(policy.execution_retention_days)
         for _ in range(policy.max_batches_per_cycle):
-            await self._renew_lock(lock_token)
+            await self._renew_lock(lock_name, lock_token)
             async with open_scoped_session(project.id) as db:
                 deleted = await self._delete_execution_batch(
                     db, execution_cutoff, policy.batch_size
@@ -572,14 +594,18 @@ class CleanupService:
         return total
 
     async def _run_task(
-        self, project: Project, policy: RetentionPolicy, lock_token: str
+        self,
+        project: Project,
+        policy: RetentionPolicy,
+        lock_token: str,
+        lock_name: str = CLEANUP_LOCK_NAME,
     ) -> int:
         total = 0
         execution_cutoff = policy.cutoff(policy.execution_retention_days)
         task_cutoff = policy.cutoff(policy.task_retention_days)
         reference = now()
         for _ in range(policy.max_batches_per_cycle):
-            await self._renew_lock(lock_token)
+            await self._renew_lock(lock_name, lock_token)
             async with open_scoped_session(project.id) as db:
                 rows = (
                     await db.execute(
@@ -671,9 +697,11 @@ class CleanupService:
             await db.commit()
             return int(result.rowcount or 0)
 
-    async def _renew_lock(self, token: str) -> None:
+    async def _renew_lock(
+        self, lock_name: str, token: str
+    ) -> None:
         renewed = await control_store.renew_lock(
-            CLEANUP_LOCK_NAME, token, settings.cleanup_lock_ttl_seconds
+            lock_name, token, settings.cleanup_lock_ttl_seconds
         )
         if not renewed:
             raise ConflictError("数据清理运行锁已失效，已停止后续批次")

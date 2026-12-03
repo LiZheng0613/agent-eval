@@ -8,12 +8,9 @@ const model = defineModel<AssetScope>({ required: true })
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
 
-// 与后端一致：平台共享仅平台管理员；业务域共享仅同域 QA OWNER/MAINTAINER。
+// 与后端一致：平台共享仅平台管理员；业务域共享由后端 can_manage_domain 计算。
 const canDomain = computed(
-  () =>
-    auth.isAdmin ||
-    (workspace.currentProject?.stage === 'QA' &&
-      (auth.can('project:manage') || auth.can('case_flow:promote_approve'))),
+  () => auth.isAdmin || Boolean(workspace.currentProject?.can_manage_domain),
 )
 </script>
 

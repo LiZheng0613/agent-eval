@@ -1,71 +1,9 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { http } from '../api/client'
+import { http, setActiveProjectId } from '../api/client'
 import type { WorkspaceProject, WorkspaceTree } from '../types'
 
 const LAST_PROJECT_KEY = 'billing_qa_last_project'
-const CURRENT_PROJECT_ID_KEY = 'billing_qa_current_project_id'
-
-const READ_PERMS = [
-  'dashboard:read',
-  'case:read',
-  'task:read',
-  'execution:read',
-  'prompt:read',
-  'environment:read',
-  'model:read',
-  'capability:read',
-  'caliber:read',
-  'candidate:read',
-  'stats:read',
-  'maintenance:read',
-  'project:read',
-]
-const RUNNER_PERMS = [
-  ...READ_PERMS,
-  'case:create',
-  'case:update',
-  'case:import',
-  'case:export',
-  'case:debug',
-  'task:create',
-  'task:stop',
-  'task:export',
-  'execution:retry',
-  'execution:export',
-  'execution:annotate',
-  'prompt:write',
-  'environment:write',
-  'capability:execute',
-  'candidate:triage',
-  'candidate:promote',
-  'case_flow:pull',
-  'case_flow:promote_submit',
-  'project:tokens:manage',
-]
-const MAINTAINER_PERMS = [
-  ...RUNNER_PERMS,
-  'case:review',
-  'case:freeze',
-  'case:rollback',
-  'prompt:rollback',
-  'environment:secret_read',
-  'model:secret_read',
-  'capability:write',
-  'caliber:write',
-  'maintenance:write',
-  'env:manage_shared',
-  'case_flow:promote_approve',
-  'case:tier_golden',
-]
-const OWNER_PERMS = [...MAINTAINER_PERMS, 'project:manage', 'project:members:manage']
-
-const ROLE_PERMS: Record<string, string[]> = {
-  PROJECT_VIEWER: READ_PERMS,
-  PROJECT_RUNNER: RUNNER_PERMS,
-  PROJECT_MAINTAINER: MAINTAINER_PERMS,
-  PROJECT_OWNER: OWNER_PERMS,
-}
 
 export const useWorkspaceStore = defineStore('workspace', () => {
   const domains = ref<WorkspaceTree['domains']>([])
@@ -77,11 +15,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     domains.value.flatMap((group) => group.projects),
   )
   const currentRole = computed(() => currentProject.value?.role ?? null)
-  const projectPermissions = computed<Set<string>>(() => {
-    const role = currentRole.value
-    if (!role) return new Set<string>()
-    return new Set(ROLE_PERMS[role] ?? [])
-  })
+  // 权限完全来自后端 /workspaces/my 的真实计算结果，前端不再维护硬编码角色表。
+  const projectPermissions = computed<Set<string>>(
+    () => new Set(currentProject.value?.permissions ?? []),
+  )
 
   function can(code: string): boolean {
     return projectPermissions.value.has(code)
@@ -94,13 +31,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function applyProject(project: WorkspaceProject): void {
     currentProject.value = project
     localStorage.setItem(LAST_PROJECT_KEY, project.code)
-    localStorage.setItem(CURRENT_PROJECT_ID_KEY, String(project.id))
+    setActiveProjectId(project.id)
+    window.dispatchEvent(new CustomEvent('workspace:changed', { detail: project.id }))
   }
 
-  async function loadWorkspaces(): Promise<void> {
+  async function loadWorkspaces(includeInactive = false): Promise<void> {
     loading.value = true
     try {
-      const data = await http.get<WorkspaceTree>('/workspaces/my')
+      const data = await http.get<WorkspaceTree>('/workspaces/my', {
+        include_inactive: includeInactive,
+      })
       domains.value = data.domains
       loaded.value = true
       const last = restoreLastProjectCode()
@@ -111,10 +51,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         projects.value[0] ??
         null
       if (target) applyProject(target)
-      else {
-        currentProject.value = null
-        localStorage.removeItem(CURRENT_PROJECT_ID_KEY)
-      }
+      else reset()
     } finally {
       loading.value = false
     }
@@ -123,17 +60,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function selectProjectByCode(code: string): boolean {
     const project = projects.value.find((item) => item.code === code)
     if (!project) return false
-    if (currentProject.value?.id !== project.id) {
-      applyProject(project)
-      window.dispatchEvent(new CustomEvent('workspace:changed', { detail: project.id }))
-    }
+    if (currentProject.value?.id !== project.id) applyProject(project)
     return true
   }
 
   function currentProjectId(): number | undefined {
-    if (currentProject.value) return currentProject.value.id
-    const raw = localStorage.getItem(CURRENT_PROJECT_ID_KEY)
-    return raw ? Number(raw) : undefined
+    return currentProject.value?.id
+  }
+
+  function reset(): void {
+    domains.value = []
+    currentProject.value = null
+    loaded.value = false
+    loading.value = false
+    setActiveProjectId(null)
+    window.dispatchEvent(new CustomEvent('workspace:changed', { detail: null }))
   }
 
   return {
@@ -148,5 +89,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     loadWorkspaces,
     selectProjectByCode,
     currentProjectId,
+    reset,
   }
 })

@@ -22,6 +22,7 @@ from sqlalchemy.orm import selectinload
 
 from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.audit import write_audit
+from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.context import (
     CurrentUser,
     current_domain_code_var,
@@ -30,6 +31,7 @@ from billing_qa.core.context import (
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
+    PAT_FORBIDDEN_PERMISSIONS,
     PermissionCode,
     role_default_permissions,
 )
@@ -83,8 +85,9 @@ _SIMILAR_THRESHOLD = 0.62
 # 权限与项目边界
 # ---------------------------------------------------------------------- #
 def _scope_allows(scopes: frozenset[str] | None, permission: str) -> bool:
+    # Fail-Closed：空 scopes 不授予任何权限。
     if not scopes or "*" in scopes:
-        return True
+        return False
     return any(
         scope == permission or (scope.endswith(":*") and permission.startswith(scope[:-1]))
         for scope in scopes
@@ -94,7 +97,7 @@ def _scope_allows(scopes: frozenset[str] | None, permission: str) -> bool:
 async def _project_permissions(
     db: AsyncSession, user: CurrentUser, project_id: int
 ) -> frozenset[str]:
-    if user.is_admin:
+    if is_platform_admin(user):
         return frozenset(ALL_PERMISSION_CODES)
     row = (
         await db.execute(
@@ -103,6 +106,7 @@ async def _project_permissions(
             .where(
                 ProjectMember.project_id == project_id,
                 ProjectMember.user_id == user.id,
+                SysRole.scope == "PROJECT",
             )
         )
     ).first()
@@ -119,9 +123,16 @@ async def _project_permissions(
         )
     ).scalars().all()
     perms = set(codes) if codes else set(role_default_permissions(row.code))
-    perms |= set(user.permissions)
-    if user.token_scopes is not None:
-        perms = {item for item in perms if _scope_allows(user.token_scopes, item)}
+    # 纯项目权限口径：绝不并入平台角色权限，杜绝平台角色击穿项目边界。
+    if user.is_pat:
+        if not user.token_scopes:
+            return frozenset()
+        perms = {
+            item
+            for item in perms
+            if item not in PAT_FORBIDDEN_PERMISSIONS
+            and _scope_allows(user.token_scopes, item)
+        }
     return frozenset(perms)
 
 
@@ -167,6 +178,9 @@ async def _require_domain_pair(
         raise NotFoundError("源项目或目标项目不存在")
     if source.domain_id != target.domain_id:
         raise ForbiddenError("仅允许同一 AgentDomain 内的跨空间用例流转")
+    domain = await db.get(AgentDomain, source.domain_id)
+    if domain is None or not domain.is_active:
+        raise ForbiddenError("项目或所属业务域已停用")
     return source, target
 
 

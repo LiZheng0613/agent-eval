@@ -241,17 +241,19 @@ class InternalBackendClient:
         url = self._url(path)
         headers: dict[str, str] = {}
         token = ""
+        pat: str | None = None
         if authenticated:
             pat = mcp_token_var.get()
             project_id = mcp_project_id_var.get()
             if pat:
-                if path.startswith(
+                # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
+                if url.startswith(
                     (
                         f"{settings.api_prefix}/users",
                         f"{settings.api_prefix}/roles",
                         f"{settings.api_prefix}/audit",
                         f"{settings.api_prefix}/workspaces",
-                        f"{settings.api_prefix}/maintenance",
+                        f"{settings.api_prefix}/ops",
                         f"{settings.api_prefix}/grader",
                     )
                 ):
@@ -283,8 +285,14 @@ class InternalBackendClient:
             headers=headers,
             timeout=timeout or self._timeout,
         )
-        if response.status_code == 401 and authenticated and retry_on_401:
+        if (
+            response.status_code == 401
+            and authenticated
+            and retry_on_401
+            and not pat
+        ):
             # 令牌可能被改密 / 重置密码吊销：强制重登并重试一次（复用并发刷新结果）。
+            # 严禁 PAT 遇 401 时切换为全局超管 JWT 提权重试。
             token = await self.login(force=True, failed_token=token)
             headers["Authorization"] = f"Bearer {token}"
             response = await self._client().request(

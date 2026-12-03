@@ -16,13 +16,90 @@ const saving = ref(false)
 const issuedToken = ref('')
 
 const memberForm = reactive({ user_id: 0, role_code: 'PROJECT_RUNNER' })
-const tokenForm = reactive({ name: '', scopes: '' })
+const tokenForm = reactive({ name: '', tier: 'viewer', scopes: ['project:read'] })
 const configForm = reactive({
   max_concurrency: 5,
   trace_retention_days: 14,
   execution_retention_days: 30,
   task_retention_days: 30,
 })
+
+const READ_SCOPES = [
+  'project:read',
+  'dashboard:read',
+  'case:read',
+  'task:read',
+  'execution:read',
+  'prompt:read',
+  'environment:read',
+  'model:read',
+  'capability:read',
+  'caliber:read',
+  'candidate:read',
+  'stats:read',
+  'maintenance:read',
+]
+const RUNNER_SCOPES = [
+  ...READ_SCOPES,
+  'case:create',
+  'case:update',
+  'case:delete',
+  'case:import',
+  'case:export',
+  'case:debug',
+  'task:create',
+  'task:stop',
+  'task:export',
+  'execution:retry',
+  'execution:export',
+  'execution:annotate',
+  'prompt:write',
+  'environment:write',
+  'capability:execute',
+  'candidate:triage',
+  'candidate:promote',
+  'case_flow:pull',
+  'case_flow:promote_submit',
+]
+const MAINTAINER_SCOPES = [
+  ...RUNNER_SCOPES,
+  'case:review',
+  'case:freeze',
+  'case:rollback',
+  'case:tier_golden',
+  'task:delete',
+  'prompt:rollback',
+  'environment:secret_read',
+  'model:secret_read',
+  'model:write',
+  'model:test',
+  'env:manage_shared',
+  'capability:write',
+  'caliber:write',
+  'maintenance:write',
+  'case_flow:promote_approve',
+]
+const TIER_SCOPES: Record<string, string[]> = {
+  viewer: READ_SCOPES,
+  runner: RUNNER_SCOPES,
+  maintainer: MAINTAINER_SCOPES,
+}
+const TIER_OPTIONS = [
+  { value: 'viewer', label: '只读查询' },
+  { value: 'runner', label: '运行与调试' },
+  { value: 'maintainer', label: '维护管理' },
+]
+const SCOPES = MAINTAINER_SCOPES
+
+function applyTier(): void {
+  tokenForm.scopes = [...(TIER_SCOPES[tokenForm.tier] ?? READ_SCOPES)]
+}
+
+function toggleScope(code: string): void {
+  tokenForm.scopes = tokenForm.scopes.includes(code)
+    ? tokenForm.scopes.filter((item) => item !== code)
+    : [...tokenForm.scopes, code]
+}
 
 const project = computed(() => workspace.currentProject)
 const canManage = computed(() => workspace.can('project:manage'))
@@ -46,8 +123,8 @@ async function load(): Promise<void> {
     configForm.execution_retention_days = project.value.execution_retention_days
     configForm.task_retention_days = project.value.task_retention_days
     const [memberRows, tokenRows] = await Promise.all([
-      workspaceApi.members(id),
-      workspaceApi.tokens(id),
+      canMembers.value ? workspaceApi.members(id) : Promise.resolve([]),
+      canTokens.value ? workspaceApi.tokens(id) : Promise.resolve([]),
     ])
     members.value = memberRows
     tokens.value = tokenRows
@@ -105,18 +182,19 @@ async function createToken(): Promise<void> {
     toast.error('请填写令牌名称')
     return
   }
+  if (tokenForm.scopes.length === 0) {
+    toast.error('请至少选择一项令牌权限（禁止空 scopes）')
+    return
+  }
   try {
-    const scopes = tokenForm.scopes
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean)
     const result = await workspaceApi.createToken(project.value.id, {
       name: tokenForm.name.trim(),
-      scopes,
+      scopes: [...tokenForm.scopes],
     })
     issuedToken.value = String((result as { token?: string }).token ?? '')
     tokenForm.name = ''
-    tokenForm.scopes = ''
+    tokenForm.tier = 'viewer'
+    applyTier()
     await load()
     toast.success('令牌已签发，请立即保存明文')
   } catch (exc) {
@@ -216,16 +294,47 @@ onMounted(load)
 
       <div class="rounded-tile border border-line bg-white p-5 shadow-rail xl:col-span-2">
         <h2 class="text-[14px] font-semibold text-ink">API Token</h2>
-        <div v-if="canTokens" class="mt-3 flex flex-wrap items-end gap-2">
-          <label class="text-[12px] text-slate-600">
-            名称
-            <input v-model="tokenForm.name" class="input mt-1 w-52" placeholder="如 ci-pipeline" />
-          </label>
-          <label class="text-[12px] text-slate-600">
-            Scopes（逗号分隔，留空=项目内全部）
-            <input v-model="tokenForm.scopes" class="input mt-1 w-72" placeholder="mcp:read,task:run" />
-          </label>
-          <button class="btn-primary btn-sm" @click="createToken">签发令牌</button>
+        <div v-if="canTokens" class="mt-3 space-y-3">
+          <div class="flex flex-wrap items-end gap-2">
+            <label class="text-[12px] text-slate-600">
+              名称
+              <input v-model="tokenForm.name" class="input mt-1 w-52" placeholder="如 ci-pipeline" />
+            </label>
+            <label class="text-[12px] text-slate-600">
+              权限档位
+              <select v-model="tokenForm.tier" class="input mt-1 w-40" @change="applyTier">
+                <option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">
+                  {{ tier.label }}
+                </option>
+              </select>
+            </label>
+            <button
+              class="btn-primary btn-sm"
+              :disabled="tokenForm.scopes.length === 0"
+              @click="createToken"
+            >
+              签发令牌
+            </button>
+          </div>
+          <details class="rounded-lg border border-line-soft px-3 py-2">
+            <summary class="cursor-pointer text-[11px] text-slate-600">
+              细粒度权限（已选 {{ tokenForm.scopes.length }} 项，至少 1 项）
+            </summary>
+            <div class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 md:grid-cols-3">
+              <label
+                v-for="code in SCOPES"
+                :key="code"
+                class="flex items-center gap-2 text-[11px] text-slate-600"
+              >
+                <input
+                  type="checkbox"
+                  :checked="tokenForm.scopes.includes(code)"
+                  @change="toggleScope(code)"
+                />
+                <span class="font-mono">{{ code }}</span>
+              </label>
+            </div>
+          </details>
         </div>
         <div
           v-if="issuedToken"

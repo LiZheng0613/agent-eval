@@ -6,12 +6,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.workspace import AgentDomain, Project
+from billing_qa.schemas.maintenance import CleanupRunRequest
+from billing_qa.services.maintenance.cleanup import CleanupService
+from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
 router = APIRouter(prefix="/ops", tags=["运维"])
@@ -32,7 +36,7 @@ class DrainOldResponse(BaseModel):
 
 
 def _require_platform_admin(user: CurrentUser) -> None:
-    if not user.is_admin:
+    if not is_platform_admin(user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="需要平台管理员权限"
         )
@@ -82,7 +86,6 @@ async def storage_summary(
             await db.execute(
                 select(Project, AgentDomain.code)
                 .join(AgentDomain, AgentDomain.id == Project.domain_id)
-                .where(Project.is_active.is_(True))
                 .order_by(AgentDomain.code.asc(), Project.stage.asc(), Project.id.asc())
             )
         ).all()
@@ -101,6 +104,7 @@ async def storage_summary(
                 "domain_code": domain_code,
                 "stage": project.stage,
                 "trace_retention_days": project.trace_retention_days,
+                "is_active": project.is_active,
                 "files": stats["files"],
                 "size_bytes": stats["size_bytes"],
             }
@@ -158,6 +162,28 @@ async def drain_old_workers(
         )
         drained.append(worker_id)
     return DrainOldResponse(keep_version=keep_version, drained=drained)
+
+
+@router.post(
+    "/maintenance/cleanup/run",
+    summary="全平台数据清理（仅平台管理员）",
+)
+async def run_platform_cleanup(
+    payload: CleanupRunRequest | None = None,
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """全平台批量清理入口：覆盖已停用项目，防止磁盘孤儿。"""
+    _require_platform_admin(user)
+    policy = RetentionPolicy.from_settings()
+    policy.validate()
+    result = await CleanupService(policy).run(
+        dry_run=payload.dry_run if payload is not None else None,
+        categories=payload.categories if payload is not None else None,
+        operator=user.username,
+        trigger="OPS",
+        project_id=None,
+    )
+    return result.to_dict()
 
 
 @router.get("/workers/health", summary="Worker 池健康摘要")

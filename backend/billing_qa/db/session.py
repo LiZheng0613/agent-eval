@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from sqlalchemy import and_, event, false, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, with_loader_criteria
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
+    can_write_domain_var,
     current_domain_id_var,
     current_project_id_var,
     project_context,
@@ -61,6 +62,10 @@ def _bypass() -> bool:
     return bool(rls_bypass_var.get())
 
 
+def _can_write_domain() -> bool:
+    return bool(can_write_domain_var.get())
+
+
 def _apply_rls(connection) -> None:
     if connection.dialect.name != "postgresql":
         return
@@ -77,6 +82,10 @@ def _apply_rls(connection) -> None:
     connection.execute(
         text("SELECT set_config('app.current_domain_id', :did, true)"),
         {"did": "" if did is None else str(did)},
+    )
+    connection.execute(
+        text("SELECT set_config('app.can_write_domain', :cwd, true)"),
+        {"cwd": "on" if _can_write_domain() else "off"},
     )
 
 
@@ -142,7 +151,7 @@ def _apply_tenant_before_flush(session, flush_context, instances) -> None:
     hybrid_scoped = bool(session.info.get("hybrid_scoped", True))
     seed_mode = bool(session.info.get("seed_mode", False))
     new_objects = set(session.new)
-    for obj in [*session.new, *session.dirty]:
+    for obj in [*session.new, *session.dirty, *session.deleted]:
         if isinstance(obj, StrictProjectScopedMixin):
             obj_pid = getattr(obj, "project_id", None)
             if obj_pid is None and pid is not None and (not bypass or seed_mode):
@@ -157,6 +166,10 @@ def _apply_tenant_before_flush(session, flush_context, instances) -> None:
             is_new = obj in new_objects
             if bypass or seed_mode:
                 continue
+            if obj_did is not None and not _can_write_domain():
+                raise TenantIsolationError(
+                    f"{type(obj).__name__} 为业务域共享资产，当前上下文无业务域写权限"
+                )
             if is_new and obj_pid is None and obj_did is None:
                 # 未显式声明作用域的新资产默认落在当前阶段空间（保持既有行为）。
                 if pid is not None and hybrid_scoped:
@@ -185,25 +198,65 @@ async def apply_rls_context(
     project_id: int | None = None,
     bypass_rls: bool = False,
     domain_id: int | None = None,
+    can_write_domain: bool | None = None,
 ) -> None:
     """在已存在的请求会话中立即刷新 PG 事务级变量。"""
     if session.bind is not None and session.bind.dialect.name != "postgresql":
         return
+    resolved_cwd = _can_write_domain() if can_write_domain is None else bool(can_write_domain)
     current_project_id_var.set(project_id)
     current_domain_id_var.set(domain_id)
     rls_bypass_var.set(bypass_rls)
+    can_write_domain_var.set(resolved_cwd)
     await session.execute(
         text(
             "SELECT set_config('app.bypass_rls', :bypass, true), "
             "set_config('app.current_project_id', :pid, true), "
-            "set_config('app.current_domain_id', :did, true)"
+            "set_config('app.current_domain_id', :did, true), "
+            "set_config('app.can_write_domain', :cwd, true)"
         ),
         {
             "bypass": "on" if bypass_rls else "off",
             "pid": "" if project_id is None else str(project_id),
             "did": "" if domain_id is None else str(domain_id),
+            "cwd": "on" if resolved_cwd else "off",
         },
     )
+
+
+@asynccontextmanager
+async def temporary_bypass_rls(session: AsyncSession) -> AsyncIterator[None]:
+    """受控短作用域 bypass：进入即临时开启，退出立即复位当前上下文。"""
+    prev_bypass = bool(rls_bypass_var.get())
+    prev_pid = current_project_id_var.get()
+    prev_did = current_domain_id_var.get()
+    prev_cwd = bool(can_write_domain_var.get())
+    await apply_rls_context(
+        session,
+        project_id=prev_pid,
+        bypass_rls=True,
+        domain_id=prev_did,
+        can_write_domain=prev_cwd,
+    )
+    try:
+        yield
+    finally:
+        # 先无条件复位 ContextVar：即便块内 SQL 异常导致事务进入 aborted，
+        # 也不要把临时 bypass 状态泄漏给后续协程。
+        current_project_id_var.set(prev_pid)
+        current_domain_id_var.set(prev_did)
+        rls_bypass_var.set(prev_bypass)
+        can_write_domain_var.set(prev_cwd)
+        with suppress(Exception):
+            # 事务已中止（如唯一键冲突）时 set_config 必然失败；事务级 GUC
+            # 会随 get_db()/会话退出的 rollback 一并清除，无需覆盖原始异常。
+            await apply_rls_context(
+                session,
+                project_id=prev_pid,
+                bypass_rls=prev_bypass,
+                domain_id=prev_did,
+                can_write_domain=prev_cwd,
+            )
 
 
 @asynccontextmanager
@@ -211,9 +264,16 @@ async def open_scoped_session(
     project_id: int,
     stage: str | None = None,
     domain_id: int | None = None,
+    can_write_domain: bool = False,
 ) -> AsyncIterator[AsyncSession]:
     """绑定项目上下文的短会话（Worker / Cron / 领域服务使用）。"""
-    with project_context(project_id, stage=stage, bypass_rls=False, domain_id=domain_id):
+    with project_context(
+        project_id,
+        stage=stage,
+        bypass_rls=False,
+        domain_id=domain_id,
+        can_write_domain=can_write_domain,
+    ):
         async with SessionLocal() as session:
             try:
                 yield session

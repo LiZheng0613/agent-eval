@@ -27,6 +27,19 @@ async def test_global_subscriber_receives_all_tasks() -> None:
         await bus.unsubscribe_all(global_queue)
 
 
+async def test_project_subscriber_drops_events_without_project_id() -> None:
+    """Fail-Closed：缺少 project_id 的事件不得投递给项目订阅者。"""
+    bus = EventBus()
+    queue = await bus.subscribe_project(77)
+    try:
+        await bus.publish(1, {"task_id": 1, "status": "RUNNING"})
+        assert queue.empty()
+        await bus.publish(1, {"task_id": 1, "status": "RUNNING", "project_id": 77})
+        assert (await queue.get())["project_id"] == 77
+    finally:
+        await bus.unsubscribe_all(queue)
+
+
 async def test_execution_subscriber_is_isolated() -> None:
     bus = EventBus()
     execution_queue = await bus.subscribe_execution(11)

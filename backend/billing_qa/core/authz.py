@@ -39,6 +39,11 @@ def effective_permissions(user: CurrentUser) -> frozenset[str]:
     return scoped if scoped is not None else user.permissions
 
 
+def is_platform_admin(user: CurrentUser) -> bool:
+    """平台管理员：SYSTEM_ADMIN 且非 PAT（PAT 永远不具备平台管理身份）。"""
+    return bool(user.is_admin and not user.is_pat)
+
+
 def require_permission(code: str) -> Callable[..., Awaitable[CurrentUser]]:
     async def _checker(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
         if code not in effective_permissions(user):

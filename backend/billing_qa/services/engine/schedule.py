@@ -28,6 +28,7 @@ from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal
 from billing_qa.models.enums import ControlState, TaskScheduleType, TaskStatus
 from billing_qa.models.task import BatchTask
+from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.services.engine.scheduler import scheduler
 
 logger = get_logger(__name__)
@@ -202,11 +203,15 @@ async def run_due_tasks(reference: datetime | None = None) -> list[int]:
         due_rows = (
             await db.execute(
                 select(BatchTask.id, BatchTask.next_run_at)
+                .join(Project, Project.id == BatchTask.project_id)
+                .join(AgentDomain, AgentDomain.id == Project.domain_id)
                 .where(
                     BatchTask.schedule_type.in_(PLAN_TYPES),
                     BatchTask.schedule_active.is_(True),
                     BatchTask.next_run_at.is_not(None),
                     BatchTask.next_run_at <= current,
+                    Project.is_active.is_(True),
+                    AgentDomain.is_active.is_(True),
                 )
                 .order_by(BatchTask.next_run_at, BatchTask.id)
             )
@@ -259,6 +264,8 @@ async def _dispatch_plan(
     moment: datetime | None = None,
 ) -> None:
     """派发单个到期计划（锁内重读并校验，保证多实例幂等）。"""
+    from billing_qa.services.engine.queue import request_task_start
+
     plan = await db.scalar(
         select(BatchTask)
         .where(BatchTask.id == plan.id)
@@ -291,7 +298,7 @@ async def _dispatch_plan(
         plan.finished_at = current
         await db.commit()
         await scheduler.publish_status(plan.id)
-        if await scheduler.start(run.id):
+        if await request_task_start(run.id):
             started.append(run.id)
             logger.info(
                 "指定时间计划已启动第 1/%d 轮 plan=%s run=%s",
@@ -338,7 +345,7 @@ async def _dispatch_plan(
     )
     await db.commit()
     await scheduler.publish_status(plan.id)
-    if await scheduler.start(run.id):
+    if await request_task_start(run.id):
         started.append(run.id)
         logger.info(
             "周期任务已生成并启动 plan=%s run=%s next=%s",

@@ -46,7 +46,9 @@ class Project(Base, TimestampMixin):
     """域下的开发/测试空间。"""
 
     __tablename__ = "project"
-    __table_args__ = (Index("ix_project_domain_stage", "domain_id", "stage"),)
+    __table_args__ = (
+        UniqueConstraint("domain_id", "stage", name="uq_project_domain_stage"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     domain_id: Mapped[int] = mapped_column(

@@ -2390,7 +2390,13 @@ onMounted(() => {
           </div>
           <div>
             <label class="label">资产作用域</label>
-            <ScopeSelect v-model="modelForm.scope" />
+            <ScopeSelect v-if="!editingModel" v-model="modelForm.scope" />
+            <div v-else class="flex items-center gap-2">
+              <ScopeBadge :scope="modelForm.scope" />
+              <span class="text-[11px] text-slate-500">
+                作用域创建后不可更改，请通过派生副本 / 发布至业务域流转
+              </span>
+            </div>
           </div>
         </div>
         <template v-if="!isOpencodeModel">

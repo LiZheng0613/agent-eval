@@ -13,7 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from billing_qa.api.v1.serializers import env_to_out, env_variable_to_out
-from billing_qa.core.authz import get_current_project, require_module_access, require_permission
+from billing_qa.core.authz import (
+    effective_permissions,
+    get_current_project,
+    is_platform_admin,
+    require_module_access,
+    require_permission,
+)
 from billing_qa.core.context import CurrentUser, current_project_stage_var
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
 from billing_qa.core.exceptions import (
@@ -93,7 +99,13 @@ def _url_origin(url: str | None) -> tuple[str, str, int | None]:
     return scheme, host, port
 
 
-async def _get_env(db: AsyncSession, env_id: int) -> Environment:
+async def _get_env(
+    db: AsyncSession,
+    env_id: int,
+    user: CurrentUser,
+    *,
+    write: bool = False,
+) -> Environment:
     env = (
         await db.execute(
             select(Environment)
@@ -103,7 +115,29 @@ async def _get_env(db: AsyncSession, env_id: int) -> Environment:
     ).scalar_one_or_none()
     if env is None:
         raise NotFoundError("环境不存在")
+    assert_environment_access(env, user, write=write)
     return env
+
+
+def assert_environment_access(
+    env: Environment, user: CurrentUser, *, write: bool = False
+) -> None:
+    """对象级环境归属校验，防止 PERSONAL 环境 IDOR 与 QA 共享环境越权修改。"""
+    if env.visibility == "PERSONAL":
+        if env.owner_user_id == user.id:
+            return
+        if is_platform_admin(user):
+            return
+        if "project:manage" in effective_permissions(user):
+            return
+        raise ForbiddenError("无权访问他人的个人调测环境")
+    if (
+        write
+        and env.visibility == "SHARED"
+        and current_project_stage_var.get() == "QA"
+        and "env:manage_shared" not in effective_permissions(user)
+    ):
+        raise ForbiddenError("QA 共享环境仅允许项目维护者及以上修改")
 
 
 def _encode_basic_auth(config: BasicAuthIn | None, existing: dict | None) -> dict | None:
@@ -167,6 +201,9 @@ async def list_environments(
     user: CurrentUser = Depends(get_current_user),
 ) -> Page[EnvironmentOut]:
     conditions = []
+    is_owner_or_admin = is_platform_admin(user) or (
+        "project:manage" in effective_permissions(user)
+    )
     keyword_filter = keyword_condition((Environment.name, Environment.code), keyword)
     if keyword_filter is not None:
         conditions.append(keyword_filter)
@@ -178,14 +215,16 @@ async def list_environments(
         conditions.append(Environment.visibility == "SHARED")
     elif visibility == "PERSONAL":
         conditions.append(Environment.visibility == "PERSONAL")
-        if not user.is_admin:
+        if not is_owner_or_admin:
             conditions.append(Environment.owner_user_id == user.id)
-    elif not user.is_admin:
-        # DEV 默认只看「我的个人环境 + 团队共享」
+    elif not is_owner_or_admin:
+        # 非负责人默认只看「我的个人环境 + 团队共享」
         conditions.append(
             (Environment.visibility == "SHARED")
-            | (Environment.owner_user_id == user.id)
-            | (Environment.owner_user_id.is_(None))
+            | (
+                (Environment.visibility == "PERSONAL")
+                & (Environment.owner_user_id == user.id)
+            )
         )
     total = (
         await db.execute(select(func.count()).select_from(Environment).where(*conditions))
@@ -234,7 +273,7 @@ async def create_environment(
     if (
         stage == "QA"
         and visibility == "SHARED"
-        and "env:manage_shared" not in user.permissions
+        and "env:manage_shared" not in effective_permissions(user)
     ):
         raise ForbiddenError("QA 共享环境仅允许项目维护者及以上创建")
     data["visibility"] = visibility
@@ -251,7 +290,7 @@ async def create_environment(
         )
     db.add(env)
     await db.commit()
-    return env_to_out(await _get_env(db, env.id), reveal=_can_read_secret(user))
+    return env_to_out(await _get_env(db, env.id, user), reveal=_can_read_secret(user))
 
 
 @router.get("/{env_id}", response_model=EnvironmentOut, summary="环境详情")
@@ -260,7 +299,7 @@ async def get_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))
+    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
 
 
 def _effective_target_origins(
@@ -297,7 +336,7 @@ async def update_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user, write=True)
     data = payload.model_dump(exclude_unset=True)
     if "pre_hook" in data:
         data["pre_hook"] = (
@@ -343,7 +382,7 @@ async def update_environment(
     for key, value in data.items():
         setattr(env, key, value)
     await db.commit()
-    return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))
+    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
 
 
 @router.delete(
@@ -352,8 +391,12 @@ async def update_environment(
     summary="删除环境",
     dependencies=[Depends(require_permission("environment:write"))],
 )
-async def delete_environment(env_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
-    env = await _get_env(db, env_id)
+async def delete_environment(
+    env_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> MessageResponse:
+    env = await _get_env(db, env_id, user, write=True)
     # 引用保护：被用例或任务引用的环境不能物理删除，否则历史任务与环境变量
     # 将无法解析；如需下线请改用「更新环境」调整配置。
     case_count = (
@@ -387,7 +430,7 @@ async def list_variables(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[EnvVariableOut]:
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user)
     reveal = _can_read_secret(user)
     return [env_variable_to_out(item, reveal=reveal) for item in env.variables]
 
@@ -404,7 +447,7 @@ async def replace_variables(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[EnvVariableOut]:
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user, write=True)
     existing = {item.key: item for item in env.variables}
     incoming_keys = {item.key for item in payload.variables}
     for key, item in existing.items():
@@ -448,15 +491,19 @@ async def replace_variables(
     reveal = _can_read_secret(user)
     return [
         env_variable_to_out(item, reveal=reveal)
-        for item in (await _get_env(db, env_id)).variables
+        for item in (await _get_env(db, env_id, user)).variables
     ]
 
 
 @router.post(
     "/{env_id}/health-check", response_model=HealthCheckResult, summary="接口连通性探活"
 )
-async def health_check(env_id: int, db: AsyncSession = Depends(get_db)) -> HealthCheckResult:
-    env = await _get_env(db, env_id)
+async def health_check(
+    env_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> HealthCheckResult:
+    env = await _get_env(db, env_id, user)
     ctx = EnvContext.from_orm(env)
     # 外部网络 I/O 前释放数据库只读事务，避免慢接口占满连接池。
     await db.rollback()
@@ -466,7 +513,7 @@ async def health_check(env_id: int, db: AsyncSession = Depends(get_db)) -> Healt
         ok, status_code, latency, message = await adapter.health_check()
     finally:
         adapter.close()
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user)
     env.last_health_status = "UP" if ok else "DOWN"
     env.last_health_latency_ms = latency
     env.last_health_at = now()
@@ -483,9 +530,11 @@ async def health_check(env_id: int, db: AsyncSession = Depends(get_db)) -> Healt
 
 @router.get("/{env_id}/usage", response_model=EnvironmentUsage, summary="环境引用影响面")
 async def environment_usage(
-    env_id: int, db: AsyncSession = Depends(get_db)
+    env_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentUsage:
-    await _get_env(db, env_id)
+    await _get_env(db, env_id, user)
     case_count = (
         await db.execute(
             select(func.count())
@@ -623,7 +672,7 @@ async def preview_request(
     """只读预览：用示例用例的请求变量与会话绑定配置渲染一次请求报文。"""
     if PermissionCode.CASE_READ.value not in user.permissions:
         raise ForbiddenError("使用示例用例预览请求报文需要 case:read 权限")
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user)
     case = await db.get(TestCase, payload.case_id)
     if case is None or case.deleted_at is not None:
         raise NotFoundError("示例用例不存在或已删除")
@@ -679,7 +728,7 @@ async def debug_chat(
     """探活调试：选一条用例把消息直发目标环境，仅回显报文，不写执行记录。"""
     if PermissionCode.CASE_READ.value not in user.permissions:
         raise ForbiddenError("使用示例用例调试发送消息需要 case:read 权限")
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user)
     case = await db.get(TestCase, payload.case_id)
     if case is None or case.deleted_at is not None:
         raise NotFoundError("调试用例不存在或已删除")
@@ -775,12 +824,12 @@ async def archive_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user, write=True)
     if env.visibility == "PERSONAL" and not user.is_admin and env.owner_user_id != user.id:
         raise ForbiddenError("只能归档本人创建的个人环境")
     env.is_archived = True
     await db.commit()
-    return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))
+    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
 
 
 @router.post(
@@ -794,9 +843,9 @@ async def unarchive_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    env = await _get_env(db, env_id)
+    env = await _get_env(db, env_id, user, write=True)
     if env.visibility == "PERSONAL" and not user.is_admin and env.owner_user_id != user.id:
         raise ForbiddenError("只能恢复本人创建的个人环境")
     env.is_archived = False
     await db.commit()
-    return env_to_out(await _get_env(db, env_id), reveal=_can_read_secret(user))
+    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))

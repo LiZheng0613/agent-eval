@@ -219,7 +219,7 @@ class EventBus:
             queues = [*self._subscribers.get(task_id, ()), *self._all_subscribers]
         for queue in queues:
             allowed_project = self._queue_projects.get(queue)
-            if allowed_project is not None and event.get("project_id") not in (None, allowed_project):
+            if allowed_project is not None and event.get("project_id") != allowed_project:
                 continue
             try:
                 queue.put_nowait(event)

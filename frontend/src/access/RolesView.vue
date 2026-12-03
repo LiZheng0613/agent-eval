@@ -44,10 +44,12 @@ const KNOWN_MODULES = new Set(GROUP_DEFS.flatMap((g) => g.modules))
 
 const roleIcons: Record<string, string> = {
   SYSTEM_ADMIN: 'M12 3l7 4v5c0 4.4-3 8.4-7 9-4-.6-7-4.6-7-9V7l7-4Z',
-  CASE_OPERATOR: 'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2',
-  CASE_REVIEWER: 'm9 12 2 2 4-4M12 3l7 4v5c0 4.4-3 8.4-7 9-4-.6-7-4.6-7-9V7l7-4Z',
-  TEST_OPERATOR: 'M5 3v4M3 5h4M6 17v4m-2-2h4M13 3l2.5 6.5L22 12l-6.5 2.5L13 21l-2.5-6.5L4 12l6.5-2.5L13 3Z',
-  VIEWER: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z',
+  PLATFORM_AUDITOR: 'm9 12 2 2 4-4M12 3l7 4v5c0 4.4-3 8.4-7 9-4-.6-7-4.6-7-9V7l7-4Z',
+  PLATFORM_MEMBER: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 9a7 7 0 0 1 14 0',
+  PROJECT_OWNER: 'M12 3l7 4v5c0 4.4-3 8.4-7 9-4-.6-7-4.6-7-9V7l7-4Z',
+  PROJECT_MAINTAINER: 'm9 12 2 2 4-4M5 5h14v14H5z',
+  PROJECT_RUNNER: 'M5 3v4M3 5h4M6 17v4m-2-2h4M13 3l2.5 6.5L22 12l-6.5 2.5L13 21l-2.5-6.5L4 12l6.5-2.5L13 3Z',
+  PROJECT_VIEWER: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z',
 }
 
 function errorMessage(exc: unknown): string {
@@ -103,8 +105,11 @@ const progress = computed(() =>
 const isAdminRole = computed(() => selectedRole.value?.code === 'SYSTEM_ADMIN')
 
 function roleIcon(code: string): string {
-  return roleIcons[code] ?? roleIcons.VIEWER
+  return roleIcons[code] ?? 'M4 7h16M4 12h10M4 17h7'
 }
+
+const platformRoles = computed(() => roles.value.filter((role) => role.scope !== 'PROJECT'))
+const projectRoles = computed(() => roles.value.filter((role) => role.scope === 'PROJECT'))
 
 function isChecked(code: string): boolean {
   return selectedCodes.value.includes(code)
@@ -114,7 +119,7 @@ async function loadRoles(): Promise<void> {
   try {
     roles.value = await api.roles.list()
     const preferred =
-      roles.value.find((role) => role.code === 'CASE_REVIEWER') ?? roles.value[0]
+      roles.value.find((role) => role.code === 'SYSTEM_ADMIN') ?? roles.value[0]
     if (preferred) await selectRole(preferred.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -210,38 +215,48 @@ onMounted(async () => {
 
   <AccessTabs class="mb-4" />
 
-  <div class="card mb-2.5 flex gap-1.5 overflow-x-auto p-1.5">
-    <button
-      v-for="role in roles"
-      :key="role.id"
-      class="group flex min-w-[112px] flex-none items-center gap-1.5 rounded-[11px] border p-1.5 text-left transition-colors duration-150"
-      :class="selectedRole?.id === role.id
-        ? 'border-brand-edge bg-brand-soft/60 shadow-[0_1px_2px_rgba(79,70,229,0.08)]'
-        : 'border-transparent hover:border-brand-edge/70 hover:bg-[#fafaff]'"
-      :aria-pressed="selectedRole?.id === role.id"
-      @click="selectRole(role.id)"
-    >
-      <span
-        class="grid h-7 w-7 flex-none place-items-center rounded-lg transition-colors duration-150"
-        :class="selectedRole?.id === role.id
-          ? 'bg-brand text-white shadow-sm'
-          : 'bg-brand-soft text-brand group-hover:bg-brand-edge'"
-      >
-        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path stroke-linecap="round" stroke-linejoin="round" :d="roleIcon(role.code)" />
-        </svg>
-      </span>
-      <span class="min-w-0 flex-1">
-        <span
-          class="block truncate text-[10.5px] font-semibold transition-colors"
-          :class="selectedRole?.id === role.id ? 'text-brand-deep' : 'text-ink-soft'"
-        >{{ role.name }}</span>
-        <span
-          class="block text-[8.5px] transition-colors"
-          :class="selectedRole?.id === role.id ? 'text-brand/70' : 'text-slate-400'"
-        >{{ role.user_count }} 人 · {{ role.permission_count }} 项</span>
-      </span>
-    </button>
+  <div class="card mb-2.5 p-1.5">
+    <div v-for="section in [
+      { label: '平台级角色', items: platformRoles },
+      { label: '项目级角色', items: projectRoles },
+    ]" :key="section.label" class="py-1">
+      <p class="px-1.5 pb-1 text-[9px] font-semibold uppercase tracking-wide text-slate-400">
+        {{ section.label }}
+      </p>
+      <div class="flex gap-1.5 overflow-x-auto">
+        <button
+          v-for="role in section.items"
+          :key="role.id"
+          class="group flex min-w-[112px] flex-none items-center gap-1.5 rounded-[11px] border p-1.5 text-left transition-colors duration-150"
+          :class="selectedRole?.id === role.id
+            ? 'border-brand-edge bg-brand-soft/60 shadow-[0_1px_2px_rgba(79,70,229,0.08)]'
+            : 'border-transparent hover:border-brand-edge/70 hover:bg-[#fafaff]'"
+          :aria-pressed="selectedRole?.id === role.id"
+          @click="selectRole(role.id)"
+        >
+          <span
+            class="grid h-7 w-7 flex-none place-items-center rounded-lg transition-colors duration-150"
+            :class="selectedRole?.id === role.id
+              ? 'bg-brand text-white shadow-sm'
+              : 'bg-brand-soft text-brand group-hover:bg-brand-edge'"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path stroke-linecap="round" stroke-linejoin="round" :d="roleIcon(role.code)" />
+            </svg>
+          </span>
+          <span class="min-w-0 flex-1">
+            <span
+              class="block truncate text-[10.5px] font-semibold transition-colors"
+              :class="selectedRole?.id === role.id ? 'text-brand-deep' : 'text-ink-soft'"
+            >{{ role.name }}</span>
+            <span
+              class="block text-[8.5px] transition-colors"
+              :class="selectedRole?.id === role.id ? 'text-brand/70' : 'text-slate-400'"
+            >{{ role.user_count }} 人 · {{ role.permission_count }} 项</span>
+          </span>
+        </button>
+      </div>
+    </div>
   </div>
 
   <div v-if="selectedRole" class="card mb-2.5 flex items-center gap-3 p-3.5">

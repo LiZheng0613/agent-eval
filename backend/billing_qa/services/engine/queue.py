@@ -84,6 +84,7 @@ class ClaimedCase:
     domain_code: str | None = None
     project_limit: int = 1
     environment_limit: int = 1
+    task_limit: int = 0
 
 
 def _stage_for_filter(stage_filter: str) -> str:
@@ -250,7 +251,7 @@ async def request_task_start(
         await db.commit()
 
     if queued:
-        await control_store.wake_stage(stage or "ALL")
+        await control_store.wake_stage(stage or "ALL", count=queued)
         # 本地开发/测试没有独立 Worker 进程时，允许 API 进程内联消费；
         # 生产 compose 将 INLINE_WORKER_ENABLED=false，仅由 worker-qa/dev 消费。
         if settings.inline_worker_enabled:
@@ -271,7 +272,7 @@ async def promote_retry_requests(
     """
     stage = _stage_for_filter(stage_filter)
     promoted = 0
-    stages: set[str] = set()
+    stage_counts: dict[str, int] = {}
     async with open_bypass_session() as db:
         stmt = (
             select(
@@ -366,11 +367,12 @@ async def promote_retry_requests(
                 )
             )
             promoted += 1
-            stages.add(str(_stage or "ALL"))
+            stage_key = str(_stage or "ALL")
+            stage_counts[stage_key] = stage_counts.get(stage_key, 0) + 1
         await db.commit()
 
-    for item in stages:
-        await control_store.wake_stage(item)
+    for item, count in stage_counts.items():
+        await control_store.wake_stage(item, count=count)
     if promoted:
         logger.info("单用例重试请求已转 QUEUED count=%d", promoted)
     return promoted
@@ -492,7 +494,10 @@ async def _eligible_projects(
             AgentDomain.code,
         )
         .join(AgentDomain, AgentDomain.id == Project.domain_id)
-        .where(Project.is_active.is_(True))
+        .where(
+            Project.is_active.is_(True),
+            AgentDomain.is_active.is_(True),
+        )
     )
     if stage_filter != "ALL":
         stmt = stmt.where(Project.stage == stage_filter)
@@ -552,6 +557,18 @@ async def _eligible_environments(
     return {int(env_id) for env_id in env_ids if used.get(int(env_id), 0) < limit}
 
 
+async def _release_holder_slots(
+    slots: list[tuple[str, int, str]], holder: str
+) -> None:
+    """释放某持有者已借出的全部并发槽位（用于抢占中途放弃）。"""
+    for item in list(slots):
+        scope, key, slot_holder = item
+        if slot_holder != holder:
+            continue
+        await control_store.release_concurrency_slot(scope, key, holder)
+        slots.remove(item)
+
+
 async def claim_batch(
     worker_id: str,
     *,
@@ -573,50 +590,113 @@ async def claim_batch(
         env_ids = await _eligible_environments(
             db, project_ids, settings.environment_concurrency_limit
         )
-        stmt = (
-            select(
-                ExecutionRecord.id,
-                ExecutionRecord.project_id,
-                ExecutionRecord.task_id,
-                ExecutionRecord.case_id,
-                ExecutionRecord.case_version,
-                ExecutionRecord.environment_id,
-                ExecutionRecord.attempt_no,
-                ExecutionRecord.source,
-                ExecutionRecord.project_stage,
-            )
-            .where(
-                ExecutionRecord.status == ExecutionStatus.QUEUED.value,
-                ExecutionRecord.project_id.in_(project_ids),
-            )
-            .order_by(ExecutionRecord.id.asc())
-            .with_for_update(skip_locked=True)
-            .limit(max(limit * 4, 8))
-        )
+        filters = [
+            ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+            ExecutionRecord.project_id.in_(project_ids),
+        ]
         if stage != "ALL":
-            stmt = stmt.where(ExecutionRecord.project_stage == stage)
+            filters.append(ExecutionRecord.project_stage == stage)
         if task_ids:
-            stmt = stmt.where(ExecutionRecord.task_id.in_(task_ids))
+            filters.append(ExecutionRecord.task_id.in_(task_ids))
         if env_ids:
-            stmt = stmt.where(
+            filters.append(
                 (ExecutionRecord.environment_id.is_(None))
                 | (ExecutionRecord.environment_id.in_(env_ids))
             )
-        rows = (await db.execute(stmt)).all()
+        else:
+            filters.append(ExecutionRecord.environment_id.is_(None))
+
+        # 按项目公平抢占：先用窗口函数为每个活跃项目取前 N 条，再对候选 ID 加锁，
+        # 消除单租户大批量入队造成的队头阻塞。
+        per_project_cap = max(2, limit)
+        scan_limit = max(limit * 4, 8)
+        ranked = (
+            select(
+                ExecutionRecord.id.label("id"),
+                func.row_number()
+                .over(
+                    partition_by=ExecutionRecord.project_id,
+                    order_by=ExecutionRecord.id.asc(),
+                )
+                .label("rn"),
+            )
+            .where(*filters)
+            .subquery()
+        )
+        candidate_ids = [
+            int(value)
+            for value in (
+                await db.execute(
+                    select(ranked.c.id)
+                    .where(ranked.c.rn <= per_project_cap)
+                    .order_by(ranked.c.rn.asc(), ranked.c.id.asc())
+                    .limit(scan_limit)
+                )
+            ).scalars().all()
+        ]
+        if not candidate_ids:
+            return []
+        rows = (
+            await db.execute(
+                select(
+                    ExecutionRecord.id,
+                    ExecutionRecord.project_id,
+                    ExecutionRecord.task_id,
+                    ExecutionRecord.case_id,
+                    ExecutionRecord.case_version,
+                    ExecutionRecord.environment_id,
+                    ExecutionRecord.attempt_no,
+                    ExecutionRecord.source,
+                    ExecutionRecord.project_stage,
+                )
+                .where(
+                    ExecutionRecord.id.in_(candidate_ids),
+                    ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                )
+                .order_by(ExecutionRecord.id.asc())
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
         if not rows:
             return []
 
+        # FOR UPDATE 查询为了稳定加锁使用了 id 顺序；这里按窗口函数的跨项目
+        # 轮询顺序重排，保证单批 limit 不会再次退化为「先到项目吃满」。
+        poll_order = {
+            int(execution_id): index
+            for index, execution_id in enumerate(candidate_ids)
+        }
+        rows.sort(key=lambda row: poll_order.get(int(row.id), len(poll_order)))
+
+        row_task_ids = {
+            int(row.task_id) for row in rows if row.task_id is not None
+        }
+        task_limits: dict[int, int] = {}
+        if row_task_ids:
+            task_limits = {
+                int(tid): int(conc or 0)
+                for tid, conc in (
+                    await db.execute(
+                        select(BatchTask.id, BatchTask.concurrency).where(
+                            BatchTask.id.in_(row_task_ids)
+                        )
+                    )
+                ).all()
+            }
+
         claimed: list[ClaimedCase] = []
-        acquired: list[tuple[str, int]] = []
+        acquired_slots: list[tuple[str, int, str]] = []
         lease_until = now() + timedelta(seconds=max(5, settings.case_lease_seconds))
         for row in rows:
             if len(claimed) >= limit:
                 break
             pid = int(row.project_id)
             env_id = int(row.environment_id) if row.environment_id is not None else None
+            task_id = int(row.task_id) if row.task_id is not None else None
             project_limit = next(
                 (max_conc for p, _, max_conc, _, _ in projects if p == pid), 1
             )
+            task_limit = int(task_limits.get(task_id, 0)) if task_id is not None else 0
             holder = f"{worker_id}:{row.id}"
             if not await control_store.acquire_concurrency_slot(
                 "project",
@@ -626,7 +706,7 @@ async def claim_batch(
                 holder,
             ):
                 continue
-            acquired.append(("project", pid))
+            acquired_slots.append(("project", pid, holder))
             if env_id is not None and not await control_store.acquire_concurrency_slot(
                 "environment",
                 env_id,
@@ -634,16 +714,30 @@ async def claim_batch(
                 settings.concurrency_slot_ttl_seconds,
                 holder,
             ):
-                await control_store.release_concurrency_slot("project", pid, holder)
-                acquired.pop()
+                await _release_holder_slots(acquired_slots, holder)
                 continue
             if env_id is not None:
-                acquired.append(("environment", env_id))
+                acquired_slots.append(("environment", env_id, holder))
+            if (
+                task_id is not None
+                and task_limit > 0
+                and not await control_store.acquire_concurrency_slot(
+                    "task",
+                    task_id,
+                    task_limit,
+                    settings.concurrency_slot_ttl_seconds,
+                    holder,
+                )
+            ):
+                await _release_holder_slots(acquired_slots, holder)
+                continue
+            if task_id is not None and task_limit > 0:
+                acquired_slots.append(("task", task_id, holder))
             claimed.append(
                 ClaimedCase(
                     id=int(row.id),
                     project_id=pid,
-                    task_id=int(row.task_id) if row.task_id is not None else None,
+                    task_id=task_id,
                     case_id=int(row.case_id),
                     case_version=int(row.case_version),
                     environment_id=env_id,
@@ -654,26 +748,34 @@ async def claim_batch(
                     domain_code=code_by_project.get(pid),
                     project_limit=project_limit,
                     environment_limit=settings.environment_concurrency_limit,
+                    task_limit=task_limit,
                 )
             )
 
         if not claimed:
             return []
         ids = [item.id for item in claimed]
-        await db.execute(
-            update(ExecutionRecord)
-            .where(
-                ExecutionRecord.id.in_(ids),
-                ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+        try:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(
+                    ExecutionRecord.id.in_(ids),
+                    ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                )
+                .values(
+                    status=ExecutionStatus.RUNNING.value,
+                    claimed_by_worker_id=worker_id,
+                    lease_until=lease_until,
+                    started_at=now(),
+                )
             )
-            .values(
-                status=ExecutionStatus.RUNNING.value,
-                claimed_by_worker_id=worker_id,
-                lease_until=lease_until,
-                started_at=now(),
-            )
-        )
-        await db.commit()
+            await db.commit()
+        except Exception:
+            # 提交失败必须释放已借出的 Redis 槽位，避免永久泄漏。
+            await db.rollback()
+            for scope, key, holder in acquired_slots:
+                await control_store.release_concurrency_slot(scope, key, holder)
+            raise
 
     for item in claimed:
         logger.info(
@@ -712,6 +814,10 @@ async def release_slots(claim: ClaimedCase, worker_id: str) -> None:
     if claim.environment_id is not None:
         await control_store.release_concurrency_slot(
             "environment", claim.environment_id, holder
+        )
+    if claim.task_id is not None and claim.task_limit > 0:
+        await control_store.release_concurrency_slot(
+            "task", claim.task_id, holder
         )
 
 
@@ -826,6 +932,27 @@ async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
                         logger.error(
                             "环境并发槽位丢失且无法重新获取 env=%s exec=%s",
                             claim.environment_id,
+                            claim.id,
+                        )
+                if claim.task_id is not None and claim.task_limit > 0:
+                    task_renewed = await control_store.renew_concurrency_slot(
+                        "task",
+                        claim.task_id,
+                        settings.concurrency_slot_ttl_seconds,
+                        holder,
+                    )
+                    if not task_renewed:
+                        task_renewed = await control_store.acquire_concurrency_slot(
+                            "task",
+                            claim.task_id,
+                            claim.task_limit,
+                            settings.concurrency_slot_ttl_seconds,
+                            holder,
+                        )
+                    if not task_renewed:
+                        logger.error(
+                            "任务并发槽位丢失且无法重新获取 task=%s exec=%s",
+                            claim.task_id,
                             claim.id,
                         )
             except Exception:
@@ -1038,6 +1165,7 @@ async def reclaim_orphans(
                     ExecutionRecord.id,
                     ExecutionRecord.task_id,
                     ExecutionRecord.reclaim_count,
+                    ExecutionRecord.project_stage,
                 )
                 .where(
                     ExecutionRecord.status == ExecutionStatus.RUNNING.value,
@@ -1051,7 +1179,8 @@ async def reclaim_orphans(
         ).all()
         reclaimed: list[int] = []
         task_ids: set[int] = set()
-        for execution_id, task_id, reclaim_count in rows:
+        stage_counts: dict[str, int] = {}
+        for execution_id, task_id, reclaim_count, project_stage in rows:
             count = int(reclaim_count or 0)
             if task_id is not None:
                 task_ids.add(int(task_id))
@@ -1066,6 +1195,8 @@ async def reclaim_orphans(
                         reclaim_count=count + 1,
                     )
                 )
+                stage_key = str(project_stage or "ALL")
+                stage_counts[stage_key] = stage_counts.get(stage_key, 0) + 1
             else:
                 await db.execute(
                     update(ExecutionRecord)
@@ -1090,6 +1221,8 @@ async def reclaim_orphans(
     for task_id in task_ids:
         with contextlib.suppress(Exception):
             await finalize_task(task_id)
+    for stage_key, count in stage_counts.items():
+        await control_store.wake_stage(stage_key, count=count)
     if reclaimed:
         logger.warning("孤儿租约回收 %d 条执行记录", len(reclaimed))
     return reclaimed

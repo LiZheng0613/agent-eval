@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -48,6 +49,10 @@ class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
         ),
         Index("ix_prompt_template_scope", "project_id", "domain_id"),
         Index("ix_prompt_template_type", "template_type"),
+        CheckConstraint(
+            "project_id IS NULL OR domain_id IS NULL",
+            name="scope_exclusive",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -87,6 +92,10 @@ class PromptTemplateVersion(Base, HybridProjectScopedMixin):
         UniqueConstraint("template_id", "version", name="uq_prompt_template_version"),
         Index("ix_prompt_template_version_project_tpl", "project_id", "template_id"),
         Index("ix_prompt_template_version_domain_tpl", "domain_id", "template_id"),
+        CheckConstraint(
+            "project_id IS NULL OR domain_id IS NULL",
+            name="scope_exclusive",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

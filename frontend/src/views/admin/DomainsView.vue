@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { workspaceApi } from '../../api'
 import { ApiError } from '../../api/client'
 import { useToastStore } from '../../stores/toast'
@@ -15,8 +15,26 @@ const form = reactive({
   provision_default_projects: true,
 })
 const saving = ref(false)
+const toggling = ref<number | null>(null)
 
 const groups = computed(() => workspace.domains)
+
+async function toggleDomain(domain: { id: number; is_active: boolean }): Promise<void> {
+  toggling.value = domain.id
+  try {
+    await workspaceApi.updateDomain(domain.id, { is_active: !domain.is_active })
+    await workspace.loadWorkspaces(true)
+    toast.success(domain.is_active ? '业务域已停用' : '业务域已启用')
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '更新业务域失败')
+  } finally {
+    toggling.value = null
+  }
+}
+
+onMounted(() => {
+  void workspace.loadWorkspaces(true)
+})
 
 async function createDomain(): Promise<void> {
   if (!form.code.trim() || !form.name.trim()) {
@@ -88,12 +106,29 @@ async function createDomain(): Promise<void> {
       >
         <div class="flex items-center justify-between">
           <div>
-            <h3 class="text-[15px] font-semibold text-ink">{{ group.domain.name }}</h3>
+            <h3 class="text-[15px] font-semibold text-ink">
+              {{ group.domain.name }}
+              <span
+                v-if="!group.domain.is_active"
+                class="ml-2 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700"
+              >
+                已停用
+              </span>
+            </h3>
             <p class="font-mono text-[11px] text-slate-500">{{ group.domain.code }}</p>
           </div>
-          <span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
-            {{ group.projects.length }} 个项目
-          </span>
+          <div class="flex items-center gap-2">
+            <span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+              {{ group.projects.length }} 个项目
+            </span>
+            <button
+              class="btn btn-xs"
+              :disabled="toggling === group.domain.id"
+              @click="toggleDomain(group.domain)"
+            >
+              {{ group.domain.is_active ? '停用' : '启用' }}
+            </button>
+          </div>
         </div>
         <ul class="mt-3 space-y-2 text-[12px]">
           <li

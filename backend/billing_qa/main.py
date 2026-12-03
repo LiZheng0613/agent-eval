@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from billing_qa.api.v1.router import api_router
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
+    can_write_domain_var,
     current_domain_code_var,
     current_domain_id_var,
     current_permissions_var,
@@ -137,10 +138,12 @@ async def tenant_context_middleware(request: Request, call_next):
         current_project_var.set(None),
         current_permissions_var.set(None),
         rls_bypass_var.set(False),
+        can_write_domain_var.set(False),
     )
     try:
         return await call_next(request)
     finally:
+        can_write_domain_var.reset(tokens[7])
         rls_bypass_var.reset(tokens[6])
         current_permissions_var.reset(tokens[5])
         current_project_var.reset(tokens[4])

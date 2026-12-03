@@ -6,7 +6,11 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.core.asset_scope import (
+    resolve_scope_target,
+    scope_unique_conditions,
+    scope_write_context,
+)
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access
 from billing_qa.core.context import CurrentUser, current_project_var
@@ -105,11 +109,12 @@ async def create_caliber(
         raise ConflictError(f"口径键 {payload.key} 在当前作用域已存在")
     caliber = Caliber(**payload.model_dump(exclude={"scope"}))
     target.apply(caliber)
-    db.add(caliber)
-    await db.flush()
-    _audit_caliber(db, target, user, "asset:domain_created", caliber)
-    await db.commit()
-    await db.refresh(caliber)
+    async with scope_write_context(db, target):
+        db.add(caliber)
+        await db.flush()
+        _audit_caliber(db, target, user, "asset:domain_created", caliber)
+        await db.commit()
+        await db.refresh(caliber)
     return CaliberOut.model_validate(caliber)
 
 
@@ -127,14 +132,20 @@ async def update_caliber(
 ) -> CaliberOut:
     caliber = await _get_caliber(db, caliber_id)
     target = await resolve_scope_target(
-        db, payload.scope or caliber.scope_type, user
+        db,
+        payload.scope,
+        user,
+        existing_scope=caliber.scope_type,
     )
     target.apply(caliber)
-    for key, value in payload.model_dump(exclude_unset=True, exclude={"scope"}).items():
-        setattr(caliber, key, value)
-    _audit_caliber(db, target, user, "asset:domain_updated", caliber)
-    await db.commit()
-    await db.refresh(caliber)
+    async with scope_write_context(db, target):
+        for key, value in payload.model_dump(
+            exclude_unset=True, exclude={"scope"}
+        ).items():
+            setattr(caliber, key, value)
+        _audit_caliber(db, target, user, "asset:domain_updated", caliber)
+        await db.commit()
+        await db.refresh(caliber)
     return CaliberOut.model_validate(caliber)
 
 
@@ -145,9 +156,12 @@ async def delete_caliber(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     caliber = await _get_caliber(db, caliber_id)
-    target = await resolve_scope_target(db, caliber.scope_type, user)
+    target = await resolve_scope_target(
+        db, caliber.scope_type, user, existing_scope=caliber.scope_type
+    )
     key = caliber.key
-    _audit_caliber(db, target, user, "asset:domain_deleted", caliber)
-    await db.delete(caliber)
-    await db.commit()
+    async with scope_write_context(db, target):
+        _audit_caliber(db, target, user, "asset:domain_deleted", caliber)
+        await db.delete(caliber)
+        await db.commit()
     return MessageResponse(message=f"口径 {key} 已删除")

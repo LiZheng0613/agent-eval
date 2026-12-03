@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 from starlette.background import BackgroundTask
 
+from billing_qa.api.v1.environments import assert_environment_access
 from billing_qa.api.v1.serializers import (
     EXECUTION_ITEM_COLUMNS,
     build_execution_detail,
@@ -1713,6 +1714,7 @@ async def debug_case(
     case_id: int,
     payload: CaseDebugRequest,
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> ExecutionDetail:
     case = await _get_case(db, case_id)
     revision = (
@@ -1743,13 +1745,19 @@ async def debug_case(
     executor = CaseExecutor()
     # 先结束当前事务，避免旧快照看不到执行器新写入的记录
     await db.commit()
+    effective_env_id = payload.environment_id or case.environment_id
+    if effective_env_id:
+        env = await db.get(Environment, effective_env_id)
+        if env is None or not env.is_active:
+            raise ValidationError("指定环境不存在或已停用")
+        assert_environment_access(env, user)
     execution_id = await executor.execute(
         case_id=case.id,
         case_version=case.current_version,
         snapshot=snapshot,
         # 草稿试跑标记为 SANDBOX：保留执行轨迹，但排除在趋势 / 通过率统计之外
         source=ExecutionSource.SANDBOX if payload.draft else ExecutionSource.DEBUG,
-        environment_id=payload.environment_id or case.environment_id,
+        environment_id=effective_env_id,
         enable_self_check=payload.enable_self_check,
     )
     record = await db.get(ExecutionRecord, execution_id)

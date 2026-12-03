@@ -35,7 +35,12 @@ from billing_qa.models.user import (
     sys_role_permission,
     sys_user_role,
 )
-from billing_qa.models.workspace import Project, SysApiToken
+from billing_qa.models.workspace import (
+    AgentDomain,
+    Project,
+    ProjectMember,
+    SysApiToken,
+)
 
 _bearer = HTTPBearer(auto_error=False)
 PAT_PREFIX = "bqb_pat_"
@@ -179,6 +184,8 @@ async def load_user_auth(
         .where(
             sys_user_role.c.user_id == user_id,
             SysRole.status == "ACTIVE",
+            # 项目级角色只能绑定 ProjectMember，绝不参与平台全局身份计算。
+            SysRole.scope == "PLATFORM",
         )
     )
     roles = frozenset(role_rows.scalars().all())
@@ -191,6 +198,7 @@ async def load_user_auth(
         .where(
             sys_user_role.c.user_id == user_id,
             SysRole.status == "ACTIVE",
+            SysRole.scope == "PLATFORM",
         )
     )
     permissions = frozenset(perm_rows.scalars().all())
@@ -236,6 +244,29 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
     user = await db.get(SysUser, row.user_id)
     if user is None or user.status != UserStatus.ACTIVE.value:
         raise _unauthorized("令牌所属账号不可用")
+
+    # 实时核验项目/业务域活跃态与成员关系：人走或域停用立即失效。
+    project = await db.get(Project, row.project_id)
+    if project is None or not project.is_active:
+        raise _unauthorized("令牌所属项目不存在或已停用")
+    domain = await db.get(AgentDomain, project.domain_id)
+    if domain is None or not domain.is_active:
+        raise _unauthorized("令牌所属业务域不存在或已停用")
+    member_role = (
+        await db.execute(
+            select(SysRole.id)
+            .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+            .where(
+                ProjectMember.project_id == row.project_id,
+                ProjectMember.user_id == row.user_id,
+                SysRole.status == "ACTIVE",
+                SysRole.scope == "PROJECT",
+            )
+        )
+    ).scalar_one_or_none()
+    if member_role is None:
+        raise _unauthorized("令牌所属成员已移出项目，令牌已失效")
+
     roles, permissions = await load_user_auth(db, user.id)
     async with SessionLocal() as audit_db:
         await audit_db.execute(
@@ -251,7 +282,8 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         display_name=user.display_name,
         roles=roles,
         permissions=permissions,
-        is_admin=SYSTEM_ADMIN_CODE in roles,
+        # 彻底剥离管理员身份：PAT 永远不能触碰任何平台管理接口或 L1/L2 写权。
+        is_admin=False,
         project_id=row.project_id,
         token_scopes=scopes,
         is_pat=True,

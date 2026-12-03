@@ -4,6 +4,7 @@ import { api } from '../api'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { UserProfile } from '../types'
 import { useDebugStore } from './debug'
+import { useWorkspaceStore } from './workspace'
 
 const USER_KEY = 'billing_qa_user'
 
@@ -105,6 +106,7 @@ export const useAuthStore = defineStore('auth', () => {
     username.value = ''
     loaded.value = false
     useDebugStore().clear()
+    useWorkspaceStore().reset()
   }
 
   return {

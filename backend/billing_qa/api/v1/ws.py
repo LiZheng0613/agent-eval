@@ -7,6 +7,7 @@ import contextlib
 import time
 from collections.abc import Iterable
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy import func, select
@@ -15,9 +16,8 @@ from billing_qa.core.context import CurrentUser
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.project_scope import resolve_project_for_user
 from billing_qa.core.security import decode_access_token, resolve_token_user
-from billing_qa.db.session import SessionLocal, open_bypass_session
+from billing_qa.db.session import SessionLocal, open_bypass_session, open_scoped_session
 from billing_qa.models.execution import ExecutionRecord, TurnTrace
 from billing_qa.models.task import BatchTask
 from billing_qa.schemas.task import ExecutionProgressEvent, TaskProgressEvent
@@ -37,45 +37,51 @@ _EXECUTION_WS_PERMS = (
 
 
 async def _authenticate_ws(
-    token: str | None, required_any: Iterable[str] = _TASK_WS_PERMS
+    token: str | None,
 ) -> tuple[dict, int, CurrentUser | None]:
-    """校验 WS 连接的 JWT、scope、账号状态与权限；返回 (payload, close_code, user)。"""
+    """校验 WS 连接的 JWT、账号状态与 token_version；返回 (payload, close_code, user)。
+
+    平台级权限不在此处校验：纯项目成员应在绑定项目后再按项目角色授权。
+    """
     try:
         payload = decode_access_token(token or "")
         user = await resolve_token_user(payload)
     except HTTPException:
         return {}, 4401, None
-    required = set(required_any)
-    if not user.is_admin and not (required & user.permissions):
-        return {}, 4403, None
     return payload, 0, user
 
 
-async def _authorize_ws_project(user, project_id: int) -> int:
-    """握手校验项目读权限；返回 0 表示通过，否则为 WS 关闭码。"""
+async def _authorize_ws_project(
+    user: CurrentUser, project_id: int, required_any: Iterable[str]
+) -> tuple[int, Any | None]:
+    """在独立会话中解析项目权限；返回 (0, ProjectInfo) 或 (关闭码, None)。"""
+    from billing_qa.core.project_scope import resolve_project_for_user
+
     try:
         async with SessionLocal() as db:
-            await resolve_project_for_user(
+            resolution = await resolve_project_for_user(
                 db,
                 user,
                 project_id_header=str(project_id),
                 allow_default=False,
             )
     except HTTPException as exc:
-        return 4403 if exc.status_code in {403, 400, 404} else 4401
-    return 0
+        return (4403 if exc.status_code in {403, 400, 404} else 4401), None
+    if not (set(required_any) & resolution.permissions):
+        return 4403, None
+    return 0, resolution.project
 
 
 async def _revalidate_ws(
-    payload: dict, required_any: Iterable[str] = _TASK_WS_PERMS
+    payload: dict, project_id: int, required_any: Iterable[str]
 ) -> bool:
-    """长连接周期复验账号状态 / token_version / JTI / 权限，防停用/退登/降权绕过（fail-closed）。"""
+    """周期复验账号状态 / token_version / JTI / 项目成员与角色（fail-closed）。"""
     try:
         user = await resolve_token_user(payload)
     except Exception:
         return False
-    required = set(required_any)
-    return user.is_admin or bool(required & user.permissions)
+    code, _project = await _authorize_ws_project(user, project_id, required_any)
+    return code == 0
 
 
 async def _drain_client_disconnect(websocket: WebSocket) -> None:
@@ -87,8 +93,10 @@ async def _drain_client_disconnect(websocket: WebSocket) -> None:
         return
 
 
-async def _initial_event(task_id: int) -> dict | None:
-    async with SessionLocal() as db:
+async def _initial_event(
+    task_id: int, project_id: int, domain_id: int | None
+) -> dict | None:
+    async with open_scoped_session(project_id, domain_id=domain_id) as db:
         task = (
             await db.execute(
                 select(
@@ -147,7 +155,7 @@ async def task_list_socket(
     project_id: int | None = Query(default=None),
 ) -> None:
     """批量任务列表实时事件流：按项目隔离。"""
-    payload, error_code, user = await _authenticate_ws(token, _TASK_WS_PERMS)
+    payload, error_code, user = await _authenticate_ws(token)
     if error_code:
         # 先 accept 再以自定义关闭码关闭，确保浏览器收到精确的 4401/4403 而不是 1006
         await websocket.accept()
@@ -157,9 +165,12 @@ async def task_list_socket(
         await websocket.accept()
         await websocket.close(code=4403)
         return
-    if await _authorize_ws_project(user, project_id):
+    auth_code, _project = await _authorize_ws_project(
+        user, project_id, _TASK_WS_PERMS
+    )
+    if auth_code:
         await websocket.accept()
-        await websocket.close(code=4403)
+        await websocket.close(code=auth_code)
         return
 
     await websocket.accept()
@@ -182,7 +193,7 @@ async def task_list_socket(
                 event = get_task.result()
                 if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
                     last_revalidated = now_mono
-                    if not await _revalidate_ws(payload, _TASK_WS_PERMS):
+                    if not await _revalidate_ws(payload, project_id, _TASK_WS_PERMS):
                         await websocket.close(code=4401)
                         break
                 await websocket.send_json(event)
@@ -191,7 +202,7 @@ async def task_list_socket(
                 with contextlib.suppress(asyncio.CancelledError):
                     await get_task
                 last_revalidated = now_mono
-                if not await _revalidate_ws(payload, _TASK_WS_PERMS):
+                if not await _revalidate_ws(payload, project_id, _TASK_WS_PERMS):
                     await websocket.close(code=4401)
                     break
                 await websocket.send_json(
@@ -214,7 +225,7 @@ async def task_progress_socket(
     task_id: int,
     token: str | None = Query(default=None),
 ) -> None:
-    payload, error_code, user = await _authenticate_ws(token, _TASK_WS_PERMS)
+    payload, error_code, user = await _authenticate_ws(token)
     if error_code:
         await websocket.accept()
         await websocket.close(code=error_code)
@@ -224,15 +235,22 @@ async def task_progress_socket(
         owner_project_id = await db.scalar(
             select(BatchTask.project_id).where(BatchTask.id == task_id)
         )
-    if owner_project_id is None or user is None or await _authorize_ws_project(user, owner_project_id):
+    if owner_project_id is None or user is None:
         await websocket.accept()
         await websocket.close(code=4403)
+        return
+    auth_code, project = await _authorize_ws_project(
+        user, int(owner_project_id), _TASK_WS_PERMS
+    )
+    if auth_code or project is None:
+        await websocket.accept()
+        await websocket.close(code=auth_code or 4403)
         return
 
     # 先订阅再查初始快照，彻底消除「查完快照到完成订阅之间终态事件丢失」的竞态
     queue = await event_bus.subscribe(task_id)
     try:
-        initial = await _initial_event(task_id)
+        initial = await _initial_event(task_id, project.id, project.domain_id)
         if initial is None:
             await websocket.accept()
             await websocket.close(code=4404)
@@ -258,7 +276,9 @@ async def task_progress_socket(
                     event = get_task.result()
                     if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
                         last_revalidated = now_mono
-                        if not await _revalidate_ws(payload, _TASK_WS_PERMS):
+                        if not await _revalidate_ws(
+                            payload, project.id, _TASK_WS_PERMS
+                        ):
                             await websocket.close(code=4401)
                             break
                     await websocket.send_json(event)
@@ -267,7 +287,7 @@ async def task_progress_socket(
                     with contextlib.suppress(asyncio.CancelledError):
                         await get_task
                     last_revalidated = now_mono
-                    if not await _revalidate_ws(payload, _TASK_WS_PERMS):
+                    if not await _revalidate_ws(payload, project.id, _TASK_WS_PERMS):
                         await websocket.close(code=4401)
                         break
                     await websocket.send_json(
@@ -301,7 +321,7 @@ async def execution_progress_socket(
     轮次增量，前端直接追加，不再为每一轮重拉整份执行详情。终态事件只携带
     结果摘要，详情页随后做一次最终对账补齐裁判 / 自检等大字段。
     """
-    payload, error_code, user = await _authenticate_ws(token, _EXECUTION_WS_PERMS)
+    payload, error_code, user = await _authenticate_ws(token)
     if error_code:
         # 先 accept 再关闭，确保浏览器收到精确 4401/4403 而不是 1006
         await websocket.accept()
@@ -312,15 +332,24 @@ async def execution_progress_socket(
         owner_project_id = await db.scalar(
             select(ExecutionRecord.project_id).where(ExecutionRecord.id == execution_id)
         )
-    if owner_project_id is None or user is None or await _authorize_ws_project(user, owner_project_id):
+    if owner_project_id is None or user is None:
         await websocket.accept()
         await websocket.close(code=4403)
+        return
+    auth_code, project = await _authorize_ws_project(
+        user, int(owner_project_id), _EXECUTION_WS_PERMS
+    )
+    if auth_code or project is None:
+        await websocket.accept()
+        await websocket.close(code=auth_code or 4403)
         return
 
     queue = await event_bus.subscribe_execution(execution_id)
     try:
         # 先订阅再查快照：查询期间产生的事件会进入队列，避免漏掉轮次。
-        async with SessionLocal() as db:
+        async with open_scoped_session(
+            project.id, domain_id=project.domain_id
+        ) as db:
             row = (
                 await db.execute(
                     select(
@@ -355,7 +384,7 @@ async def execution_progress_socket(
         await websocket.send_json(snapshot.model_dump(mode="json", exclude_none=True))
         # 建连时执行已经结束（打开页面与建连之间恰好完成）：发完快照就断开，
         # 不保留一条永远不会有事件的空闲连接。
-        if snapshot.status not in {"PENDING", "RUNNING"}:
+        if snapshot.status not in {"QUEUED", "PENDING", "RUNNING"}:
             await websocket.close()
             return
         reader = asyncio.create_task(_drain_client_disconnect(websocket))
@@ -376,7 +405,9 @@ async def execution_progress_socket(
                     event = get_task.result()
                     if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
                         last_revalidated = now_mono
-                        if not await _revalidate_ws(payload, _EXECUTION_WS_PERMS):
+                        if not await _revalidate_ws(
+                            payload, project.id, _EXECUTION_WS_PERMS
+                        ):
                             await websocket.close(code=4401)
                             break
                     await websocket.send_json(event)
@@ -390,7 +421,9 @@ async def execution_progress_socket(
                     with contextlib.suppress(asyncio.CancelledError):
                         await get_task
                     last_revalidated = now_mono
-                    if not await _revalidate_ws(payload, _EXECUTION_WS_PERMS):
+                    if not await _revalidate_ws(
+                        payload, project.id, _EXECUTION_WS_PERMS
+                    ):
                         await websocket.close(code=4401)
                         break
                     await websocket.send_json(

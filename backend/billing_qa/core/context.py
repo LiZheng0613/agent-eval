@@ -48,6 +48,8 @@ current_permissions_var: ContextVar[frozenset[str] | None] = ContextVar(
     "current_permissions", default=None
 )
 rls_bypass_var: ContextVar[bool] = ContextVar("rls_bypass", default=False)
+# 当前请求是否具备对业务域（DOMAIN）共享资产的写权；由 PG RLS 与 ORM before_flush 共同校验。
+can_write_domain_var: ContextVar[bool] = ContextVar("can_write_domain", default=False)
 # MCP 项目级 PAT 透传上下文
 mcp_token_var: ContextVar[str | None] = ContextVar("mcp_token", default=None)
 mcp_project_id_var: ContextVar[int | None] = ContextVar("mcp_project_id", default=None)
@@ -61,6 +63,7 @@ def project_context(
     bypass_rls: bool = False,
     domain_id: int | None = None,
     domain_code: str | None = None,
+    can_write_domain: bool = False,
 ) -> Iterator[ProjectContext]:
     """严格成对 reset 的事务上下文，避免协程复用导致租户串扰。"""
     pid_token: Token = current_project_id_var.set(project_id)
@@ -70,9 +73,11 @@ def project_context(
     project_token: Token = current_project_var.set(None)
     perms_token: Token = current_permissions_var.set(None)
     bypass_token: Token = rls_bypass_var.set(bypass_rls)
+    cwd_token: Token = can_write_domain_var.set(can_write_domain)
     try:
         yield ProjectContext(project_id=project_id or 0, stage=stage)
     finally:
+        can_write_domain_var.reset(cwd_token)
         rls_bypass_var.reset(bypass_token)
         current_permissions_var.reset(perms_token)
         current_project_var.reset(project_token)

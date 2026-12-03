@@ -41,6 +41,7 @@ def _role_out(role: SysRole, user_count: int, permission_count: int) -> RoleOut:
         name=role.name,
         description=role.description,
         data_scope=role.data_scope,
+        scope=role.scope,
         is_system=role.is_system,
         status=role.status,
         user_count=user_count,

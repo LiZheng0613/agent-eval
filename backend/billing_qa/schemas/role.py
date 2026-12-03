@@ -21,6 +21,7 @@ class RoleOut(BaseModel):
     name: str
     description: str | None = None
     data_scope: str = "ALL"
+    scope: str = "PLATFORM"
     is_system: bool = False
     status: str = "ACTIVE"
     user_count: int = 0

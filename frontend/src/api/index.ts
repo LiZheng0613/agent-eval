@@ -811,13 +811,16 @@ export type {
 
 // ------------------------------------------------------------------ 工作空间
 export const workspaceApi = {
-  my: () => http.get<import('../types').WorkspaceTree>('/workspaces/my'),
+  my: (includeInactive = false) =>
+    http.get<import('../types').WorkspaceTree>('/workspaces/my', { include_inactive: includeInactive }),
   createDomain: (payload: {
     code: string
     name: string
     description?: string
     provision_default_projects?: boolean
   }) => http.post('/workspaces/domains', payload),
+  updateDomain: (domainId: number, payload: Record<string, unknown>) =>
+    http.patch(`/workspaces/domains/${domainId}`, payload),
   listProjects: () => http.get<import('../types').WorkspaceProject[]>('/workspaces/projects'),
   updateProject: (projectId: number, payload: Record<string, unknown>) =>
     http.patch(`/workspaces/projects/${projectId}`, payload),
@@ -831,7 +834,7 @@ export const workspaceApi = {
     http.delete(`/workspaces/projects/${projectId}/members/${memberId}`),
   tokens: (projectId: number) =>
     http.get<import('../types').ProjectTokenItem[]>(`/workspaces/projects/${projectId}/tokens`),
-  createToken: (projectId: number, payload: { name: string; scopes?: string[] }) =>
+  createToken: (projectId: number, payload: { name: string; scopes: string[] }) =>
     http.post(`/workspaces/projects/${projectId}/tokens`, payload),
   revokeToken: (projectId: number, tokenId: number) =>
     http.delete(`/workspaces/projects/${projectId}/tokens/${tokenId}`),

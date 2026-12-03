@@ -19,7 +19,12 @@ from billing_qa.core.asset_scope import (
 from billing_qa.core.config import settings
 from billing_qa.core.context import project_context
 from billing_qa.core.security import hash_password
-from billing_qa.db.session import SessionLocal, open_bypass_session
+from billing_qa.db.session import (
+    SessionLocal,
+    apply_rls_context,
+    open_bypass_session,
+    temporary_bypass_rls,
+)
 from billing_qa.main import app
 from billing_qa.models.candidate import Caliber
 from billing_qa.models.enums import TemplateType, UserStatus
@@ -133,12 +138,29 @@ async def test_visibility_matrix(scoped_assets: dict) -> None:
     assert plan == {k["platform"]}
 
 
-async def test_domain_asset_writable_from_any_stage_in_same_domain(
+async def test_domain_asset_write_requires_can_write_domain(
     scoped_assets: dict,
 ) -> None:
     key = scoped_assets["keys"]["domain"]
+    # 未开启 can_write_domain（如 DEV 阶段普通上下文）时，PG RLS 内核直接拦截。
     with project_context(
-        scoped_assets["qa_id"], "QA", domain_id=scoped_assets["domain_id"]
+        scoped_assets["qa_id"],
+        "QA",
+        domain_id=scoped_assets["domain_id"],
+        can_write_domain=False,
+    ):
+        async with SessionLocal() as db:
+            result = await db.execute(
+                update(Caliber).where(Caliber.key == key).values(name="越权业务域写")
+            )
+            assert result.rowcount == 0
+            await db.rollback()
+    # 获得业务域写权（QA OWNER/MAINTAINER）后才允许写入。
+    with project_context(
+        scoped_assets["qa_id"],
+        "QA",
+        domain_id=scoped_assets["domain_id"],
+        can_write_domain=True,
     ):
         async with SessionLocal() as db:
             result = await db.execute(
@@ -190,6 +212,76 @@ async def test_platform_asset_requires_bypass(scoped_assets: dict) -> None:
             )
             assert result.rowcount == 0
             await db.rollback()
+
+
+async def test_put_cannot_change_asset_scope(scoped_assets: dict) -> None:
+    """DEV 成员对 DOMAIN 资产 PUT 改 scope 必须返回 400 SCOPE_IMMUTABLE。"""
+    suffix = uuid.uuid4().hex[:8]
+    projects = await _projects()
+    dev = projects[DEV_CODE]
+    dev_user_id, dev_username = await _make_project_user(
+        f"scope_immutable_{suffix}", dev.id, "PROJECT_OWNER"
+    )
+    key = scoped_assets["keys"]["domain"]
+    async with open_bypass_session() as db:
+        caliber_id = await db.scalar(select(Caliber.id).where(Caliber.key == key))
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login",
+                    json={"username": dev_username, "password": "Phase5Pass123"},
+                )
+                assert login.status_code == 200, login.text
+                resp = await client.put(
+                    f"/calibers/{caliber_id}",
+                    headers={
+                        "Authorization": f"Bearer {login.json()['access_token']}",
+                        "X-Project-Id": str(dev.id),
+                    },
+                    json={"name": "试图劫持为 DEV 私有", "scope": "STAGE"},
+                )
+                assert resp.status_code == 400, resp.text
+                assert resp.json()["code"] == "SCOPE_IMMUTABLE"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == dev_user_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == dev_user_id))
+            await db.commit()
+
+
+async def test_temporary_bypass_resets_for_next_query(scoped_assets: dict) -> None:
+    """PLATFORM 短作用域 bypass 退出后，下一条无条件查询仍受项目 RLS 约束。"""
+    key = f"SCOPE-TMPBYPASS-{scoped_assets['suffix']}"
+    with project_context(
+        scoped_assets["dev_id"], "DEV", domain_id=scoped_assets["domain_id"]
+    ):
+        async with SessionLocal() as db:
+            await apply_rls_context(
+                db,
+                scoped_assets["dev_id"],
+                bypass_rls=False,
+                domain_id=scoped_assets["domain_id"],
+            )
+            async with temporary_bypass_rls(db):
+                db.add(Caliber(key=key, name="平台共享临时写入", project_id=None, domain_id=None))
+                await db.commit()
+            # 退出短作用域后，普通项目上下文写平台行必须被拒绝。
+            result = await db.execute(
+                update(Caliber).where(Caliber.key == key).values(name="退出后篡改")
+            )
+            assert result.rowcount == 0
+            await db.rollback()
+    async with open_bypass_session() as db:
+        row = await db.scalar(select(Caliber).where(Caliber.key == key))
+        assert row is not None and row.name == "平台共享临时写入"
+        await db.delete(row)
+        await db.commit()
 
 
 async def test_unique_key_is_scoped(scoped_assets: dict) -> None:

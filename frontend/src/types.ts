@@ -81,6 +81,7 @@ export interface RoleBrief {
   id: number
   code: string
   name: string
+  scope?: string
 }
 
 export interface SystemUser {
@@ -108,6 +109,7 @@ export interface Role {
   name: string
   description: string | null
   data_scope: string
+  scope: string
   is_system: boolean
   status: string
   user_count: number
@@ -1894,6 +1896,8 @@ export interface WorkspaceProject {
   task_retention_days: number
   is_active: boolean
   role: string | null
+  permissions?: string[]
+  can_manage_domain?: boolean
 }
 
 export interface WorkspaceTree {
