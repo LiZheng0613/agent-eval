@@ -939,3 +939,150 @@ async def test_all_four_prompt_types_use_stage_domain_platform_priority() -> Non
                 )
             )
             await db.commit()
+
+async def test_qa_owner_can_adopt_dev_stage_prompt_to_domain() -> None:
+    """P0-1：QA 负责人可直接采纳同域 DEV 调优稿，DEV 自己仍不能写 DOMAIN。"""
+    suffix = uuid.uuid4().hex[:8]
+    projects = await _projects()
+    dev, qa = projects[DEV_CODE], projects[QA_CODE]
+    code = f"P5-ADOPT-{suffix}"
+    qa_user_id, qa_username = await _make_project_user(
+        f"p5_adopt_qa_{suffix}", qa.id, "PROJECT_OWNER"
+    )
+    dev_user_id, dev_username = await _make_project_user(
+        f"p5_adopt_dev_{suffix}", dev.id, "PROJECT_OWNER"
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                dev_login = await client.post(
+                    "/auth/login",
+                    json={"username": dev_username, "password": "Phase5Pass123"},
+                )
+                assert dev_login.status_code == 200, dev_login.text
+                dev_headers = {
+                    "Authorization": f"Bearer {dev_login.json()['access_token']}",
+                    "X-Project-Id": str(dev.id),
+                }
+                qa_login = await client.post(
+                    "/auth/login",
+                    json={"username": qa_username, "password": "Phase5Pass123"},
+                )
+                assert qa_login.status_code == 200, qa_login.text
+                qa_headers = {
+                    "Authorization": f"Bearer {qa_login.json()['access_token']}",
+                    "X-Project-Id": str(qa.id),
+                }
+
+                created = await client.post(
+                    "/prompts",
+                    headers=dev_headers,
+                    json={
+                        "code": code,
+                        "name": "DEV 调优稿",
+                        "template_type": "LLM_JUDGE",
+                        "content": "DEV stage tuned judge content ",
+                        "scope": "STAGE",
+                    },
+                )
+                assert created.status_code == 200, created.text
+                stage_prompt_id = created.json()["id"]
+
+                # DEV 负责人仍不能直接写 DOMAIN，避免非对称治理被绕过。
+                denied = await client.post(
+                    f"/prompts/{stage_prompt_id}/publish-to-domain",
+                    headers=dev_headers,
+                    json={"overwrite_existing": True},
+                )
+                assert denied.status_code == 403, denied.text
+
+                candidates = await client.get(
+                    "/prompts/domain-candidates", headers=qa_headers
+                )
+                assert candidates.status_code == 200, candidates.text
+                candidate = next(
+                    (row for row in candidates.json() if row["id"] == stage_prompt_id),
+                    None,
+                )
+                assert candidate is not None
+                assert candidate["project_stage"] == "DEV"
+                assert candidate["project_code"] == dev.code
+
+                adopted = await client.post(
+                    f"/prompts/{stage_prompt_id}/publish-to-domain",
+                    headers=qa_headers,
+                    json={"overwrite_existing": True},
+                )
+                assert adopted.status_code == 200, adopted.text
+                body = adopted.json()
+                assert body["scope_type"] == "DOMAIN"
+                assert body["code"] == code
+                assert body["forked_from_id"] == stage_prompt_id
+
+                # 域级审计必须在同域 DEV 的审计页可见（P0-4）。
+                admin_login = await client.post(
+                    "/auth/login",
+                    json={
+                        "username": settings.admin_username,
+                        "password": settings.admin_password,
+                    },
+                )
+                assert admin_login.status_code == 200, admin_login.text
+                admin_headers = {
+                    "Authorization": f"Bearer {admin_login.json()['access_token']}",
+                    "X-Project-Id": str(dev.id),
+                }
+                audit_api = await client.get(
+                    "/audit-logs",
+                    headers=admin_headers,
+                    params={
+                        "action": "prompt:publish_domain",
+                        "resource": "prompt_template",
+                        "page_size": 100,
+                    },
+                )
+                assert audit_api.status_code == 200, audit_api.text
+                assert any(
+                    str(row["resource_id"]) == str(body["id"])
+                    for row in audit_api.json()["items"]
+                )
+
+        async with open_bypass_session() as db:
+            audit = (
+                await db.execute(
+                    select(SysAuditLog)
+                    .where(
+                        SysAuditLog.action == "prompt:publish_domain",
+                        SysAuditLog.resource_id == str(body["id"]),
+                    )
+                    .order_by(SysAuditLog.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            assert audit is not None
+            assert audit.domain_id == dev.domain_id
+            assert (audit.detail or {}).get("source_project_id") == dev.id
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(PromptTemplate).where(PromptTemplate.code == code)
+            )
+            await db.execute(
+                delete(ProjectMember).where(
+                    ProjectMember.user_id.in_([qa_user_id, dev_user_id])
+                )
+            )
+            await db.execute(
+                delete(SysUser).where(SysUser.id.in_([qa_user_id, dev_user_id]))
+            )
+            await db.execute(
+                delete(SysAuditLog).where(
+                    SysAuditLog.domain_id == dev.domain_id,
+                    SysAuditLog.resource == "prompt_template",
+                    SysAuditLog.created_at >= datetime.now() - timedelta(hours=1),
+                )
+            )
+            await db.commit()

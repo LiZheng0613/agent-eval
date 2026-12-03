@@ -181,6 +181,12 @@ class ProbeResult(BaseModel):
     meta: dict[str, Any] | None = None
 
 
+class DataSourceProbeRequest(BaseModel):
+    """探活可选环境；数据源 endpoint/auth 中的 {{VAR}} 由此环境变量渲染。"""
+
+    environment_id: int | None = None
+
+
 # ---------------------------------------------------------------------- #
 # 数据能力
 # ---------------------------------------------------------------------- #

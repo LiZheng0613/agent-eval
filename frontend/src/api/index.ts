@@ -65,6 +65,8 @@ import type {
   Permission,
   ProbeResult,
   PromotionList,
+  PromotionEvidenceTrace,
+  PromptDomainCandidate,
   PromptListItem,
   PromptTemplate,
   PromptUsage,
@@ -286,6 +288,8 @@ export const api = {
       http.post<PromptTemplate>(`/prompts/${id}/fork`, payload ?? {}),
     publishToDomain: (id: number, payload?: { overwrite_existing?: boolean; changelog?: string | null }) =>
       http.post<PromptTemplate>(`/prompts/${id}/publish-to-domain`, payload ?? {}),
+    domainCandidates: (query?: { keyword?: string }) =>
+      http.get<PromptDomainCandidate[]>('/prompts/domain-candidates', query),
     resolveDefault: (templateType: TemplateType) =>
       http.get<{
         template_type: string
@@ -434,6 +438,10 @@ export const api = {
     }) => http.get<PromotionList>('/case-flow/promotions', query),
     promotion: (id: number) =>
       http.get<CasePromotionDetail>(`/case-flow/promotions/${id}`),
+    promotionEvidenceTrace: (id: number) =>
+      http.get<PromotionEvidenceTrace>(`/case-flow/promotions/${id}/evidence-trace`),
+    withdraw: (id: number) =>
+      http.post<CasePromotion>(`/case-flow/promotions/${id}/withdraw`, {}),
     approve: (id: number, comment?: string | null) =>
       http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment }),
     requestChanges: (id: number, comment: string) =>
@@ -692,7 +700,8 @@ export const api = {
       }>,
     ) => http.put<DataSource>(`/data-sources/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/data-sources/${id}`),
-    probe: (id: number) => http.post<ProbeResult>(`/data-sources/${id}/probe`),
+    probe: (id: number, payload?: { environment_id?: number | null }) =>
+      http.post<ProbeResult>(`/data-sources/${id}/probe`, payload ?? {}),
   },
 
   // ---------------------------------------------------------------- 运营：取数能力

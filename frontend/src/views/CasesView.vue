@@ -17,7 +17,6 @@ import type {
   ModelConfig,
   PromptListItem,
   TestCase,
-  UpstreamCaseItem,
   UpstreamDiffResult,
   UpstreamUpdateItem,
 } from '../types'
@@ -148,14 +147,6 @@ const importHasWrites = computed(() => {
 
 // ---------------------------------------------------------------- Phase 4 流转
 const upstreamUpdates = ref<Record<number, UpstreamUpdateItem>>({})
-const pullOpen = ref(false)
-const upstreamLoading = ref(false)
-const upstreamCases = ref<UpstreamCaseItem[]>([])
-const upstreamTotal = ref(0)
-const selectedUpstreamIds = ref<number[]>([])
-const pullConflict = ref<'skip' | 'overwrite' | 'new_lineage'>('skip')
-const pulling = ref(false)
-const upstreamFilters = reactive({ tag: '', caliber: '', module: '', keyword: '' })
 
 const diffOpen = ref(false)
 const diffLoading = ref(false)
@@ -188,58 +179,6 @@ async function openPull(): Promise<void> {
   toast.error('直接拉取已停用，请由 QA 在用例库发起「下发用例给开发」')
 }
 
-async function loadUpstreamCases(): Promise<void> {
-  upstreamLoading.value = true
-  try {
-    const data = await api.caseFlow.upstreamCases({
-      tag: upstreamFilters.tag.trim() || undefined,
-      caliber: upstreamFilters.caliber.trim() || undefined,
-      module: upstreamFilters.module.trim() || undefined,
-      keyword: upstreamFilters.keyword.trim() || undefined,
-      page: 1,
-      page_size: 100,
-    })
-    upstreamCases.value = data.items
-    upstreamTotal.value = data.total
-  } catch (exc) {
-    upstreamCases.value = []
-    upstreamTotal.value = 0
-    toast.error(errorMessage(exc))
-  } finally {
-    upstreamLoading.value = false
-  }
-}
-
-function toggleUpstream(id: number): void {
-  const index = selectedUpstreamIds.value.indexOf(id)
-  if (index >= 0) selectedUpstreamIds.value.splice(index, 1)
-  else selectedUpstreamIds.value.push(id)
-}
-
-async function submitPull(): Promise<void> {
-  if (!selectedUpstreamIds.value.length) {
-    toast.error('请先选择要拉取的 QA 用例')
-    return
-  }
-  pulling.value = true
-  try {
-    const result = await api.caseFlow.pull({
-      qa_case_ids: [...selectedUpstreamIds.value],
-      conflict_policy: pullConflict.value,
-    })
-    const summary = [`新增 ${result.created}`, `更新 ${result.updated}`]
-    if (result.skipped) summary.push(`跳过 ${result.skipped}`)
-    if (result.failed) summary.push(`失败 ${result.failed}`)
-    toast.success(`拉取完成：${summary.join('，')}`)
-    pullOpen.value = false
-    await Promise.all([loadCases(), loadUpstreamUpdates()])
-  } catch (exc) {
-    toast.error(errorMessage(exc))
-  } finally {
-    pulling.value = false
-  }
-}
-
 async function openUpstreamDiff(item: TestCase): Promise<void> {
   diffOpen.value = true
   diffLoading.value = true
@@ -250,22 +189,6 @@ async function openUpstreamDiff(item: TestCase): Promise<void> {
     toast.error(errorMessage(exc))
   } finally {
     diffLoading.value = false
-  }
-}
-
-async function syncFromUpstream(): Promise<void> {
-  const data = diffData.value
-  if (!data) return
-  diffSyncing.value = true
-  try {
-    await api.caseFlow.syncUpstream(data.dev_case_id)
-    toast.success('已用 QA 最新快照覆盖本地用例')
-    diffOpen.value = false
-    await Promise.all([loadCases(), loadUpstreamUpdates()])
-  } catch (exc) {
-    toast.error(errorMessage(exc))
-  } finally {
-    diffSyncing.value = false
   }
 }
 
@@ -1368,87 +1291,6 @@ onMounted(() => {
     </BaseModal>
 
     <BaseModal
-      v-model="pullOpen"
-      title="从测试基线拉取用例"
-      subtitle="按标签 / 业务口径 / 模块 / 关键词筛选同域 QA 用例，拉取到当前 Dev 空间"
-      width="xl"
-    >
-      <div class="space-y-4">
-        <div class="grid gap-2 sm:grid-cols-4">
-          <input v-model="upstreamFilters.keyword" class="input" placeholder="关键词" @keyup.enter="loadUpstreamCases" />
-          <input v-model="upstreamFilters.tag" class="input" placeholder="标签" @keyup.enter="loadUpstreamCases" />
-          <input v-model="upstreamFilters.module" class="input" placeholder="模块标签" @keyup.enter="loadUpstreamCases" />
-          <input v-model="upstreamFilters.caliber" class="input" placeholder="业务口径关键词" @keyup.enter="loadUpstreamCases" />
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button class="btn-ghost btn-xs" :disabled="upstreamLoading" @click="loadUpstreamCases">查询</button>
-          <span class="text-[11px] text-slate-500">共 {{ upstreamTotal }} 条 QA 用例</span>
-          <span class="ml-auto text-[11px] text-indigo-600">已选 {{ selectedUpstreamIds.length }} 条</span>
-        </div>
-        <div class="max-h-[420px] overflow-auto rounded-xl border border-line">
-          <table class="table-shell">
-            <thead>
-              <tr>
-                <th class="th w-10"></th>
-                <th class="th">QA 用例</th>
-                <th class="th w-28">层级</th>
-                <th class="th w-32">Dev 配对</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="item in upstreamCases" :key="item.id">
-                <td class="td">
-                  <input
-                    type="checkbox"
-                    class="h-4 w-4 rounded border-slate-300 bg-white"
-                    :checked="selectedUpstreamIds.includes(item.id)"
-                    @change="toggleUpstream(item.id)"
-                  />
-                </td>
-                <td class="td">
-                  <p class="font-mono text-xs text-indigo-600">{{ item.code }} · v{{ item.current_version }}</p>
-                  <p class="text-sm text-slate-800">{{ item.name }}</p>
-                  <div class="mt-1 flex flex-wrap gap-1">
-                    <span v-for="tag in item.tags ?? []" :key="String(tag)" class="tag">{{ tag }}</span>
-                  </div>
-                </td>
-                <td class="td">
-                  <span class="rounded-full px-1.5 py-0.5 text-[10px]" :class="tierClass(item.case_tier)">
-                    {{ tierLabel(item.case_tier) }}
-                  </span>
-                </td>
-                <td class="td text-xs text-slate-500">
-                  <span v-if="item.paired_dev_case_code" class="text-emerald-600">{{ item.paired_dev_case_code }}</span>
-                  <span v-else>未拉取</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <EmptyState
-            v-if="!upstreamLoading && upstreamCases.length === 0"
-            title="没有匹配的 QA 用例"
-            description="调整筛选条件后重试。"
-          />
-        </div>
-        <div>
-          <label class="label">已存在配对时的处理策略</label>
-          <select v-model="pullConflict" class="input">
-            <SelectButton />
-            <option value="skip">跳过已配对用例（推荐）</option>
-            <option value="overwrite">覆盖 Dev 本地内容并生成新版本</option>
-            <option value="new_lineage">作为全新血缘副本另存</option>
-          </select>
-        </div>
-      </div>
-      <template #footer>
-        <button class="btn-ghost" @click="pullOpen = false">取消</button>
-        <button class="btn-primary" :disabled="pulling || !selectedUpstreamIds.length" @click="submitPull">
-          {{ pulling ? '拉取中…' : `拉取 ${selectedUpstreamIds.length} 条到 Dev` }}
-        </button>
-      </template>
-    </BaseModal>
-
-    <BaseModal
       v-model="diffOpen"
       title="上游字段级 Diff"
       :subtitle="diffData ? `${diffData.dev_case_code} ← QA ${diffData.upstream_case_id} v${diffData.upstream_version}` : ''"
@@ -1490,9 +1332,7 @@ onMounted(() => {
         <button class="btn-ghost" :disabled="diffSyncing || !diffData" @click="ignoreUpstreamVersion">
           保留本地调测稿
         </button>
-        <button class="btn-primary" :disabled="diffSyncing || !diffData" @click="syncFromUpstream">
-          {{ diffSyncing ? '同步中…' : '用 QA 最新快照覆盖本地' }}
-        </button>
+        <span class="text-[11px] text-slate-500">直接覆盖已停用，请由 QA 发起「下发用例给开发」。</span>
       </template>
     </BaseModal>
 

@@ -139,6 +139,25 @@ class PromotionDetail(PromotionOut):
     diff: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class PromotionEvidenceTrace(BaseModel):
+    """受控代理回读的流转单附带 Trace（跨阶段审批人无需对方空间权限）。"""
+
+    promotion_id: int
+    execution_id: int | None = None
+    project_id: int | None = None
+    project_code: str | None = None
+    trace_uid: str | None = None
+    trace_expired: bool = False
+    case_code: str | None = None
+    case_name: str | None = None
+    status: str | None = None
+    pass_flag: bool | None = None
+    total_score: float | None = None
+    error_message: str | None = None
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    note: str | None = None
+
+
 class PromotionList(BaseModel):
     items: list[PromotionOut]
     total: int

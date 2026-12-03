@@ -72,7 +72,7 @@ class CasePromotion(Base, TimestampMixin):
         String(24),
         nullable=False,
         default="PENDING_REVIEW",
-        comment="GATE_FAILED / PENDING_REVIEW / APPROVED / CHANGES_REQUESTED / REJECTED",
+        comment="GATE_FAILED / PENDING_REVIEW / APPROVED / CHANGES_REQUESTED / REJECTED / WITHDRAWN",
     )
     gate_report: Mapped[dict | None] = mapped_column(JSON, comment="四道门禁结构化报告")
     evidence_snapshot: Mapped[dict | None] = mapped_column(

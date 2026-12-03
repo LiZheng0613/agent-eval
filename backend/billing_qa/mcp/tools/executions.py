@@ -140,6 +140,7 @@ async def raw_excerpt(
     if not isinstance(raw, dict):
         raise BackendError(500, "INVALID_RESPONSE", "原始报文响应格式异常")
     turns = raw.get("turns") or []
+    trace_expired = bool(raw.get("trace_expired"))
     target = next(
         (
             turn
@@ -154,7 +155,11 @@ async def raw_excerpt(
             404,
             "TURN_NOT_FOUND",
             f"执行 {execution_id} 不存在第 {turn_index} 轮",
-            hint=f"可用轮次：{available or '无'}",
+            hint=(
+                "该执行的 Trace 文件已过保留期清理，仅剩 PG 热数据"
+                if trace_expired
+                else f"可用轮次：{available or '无'}"
+            ),
         )
     if section == "request":
         payload: Any = target.get("request")
@@ -176,6 +181,7 @@ async def raw_excerpt(
             f"读取 {len(fragment.encode('utf-8'))} / {total_bytes} 字节"
             + ("（已截断）" if truncated else "")
             + ("，敏感信息已掩码" if mask_secrets else "，明文返回")
+            + ("；Trace 文件已过期，仅 PG 热数据" if trace_expired else "")
         ),
         data={
             "execution_id": execution_id,
@@ -184,6 +190,7 @@ async def raw_excerpt(
             "offset": int(offset),
             "max_bytes": safe_max,
             "total_bytes": total_bytes,
+            "trace_expired": trace_expired,
             "content": fragment,
         },
         truncated=truncated,

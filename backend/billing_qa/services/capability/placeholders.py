@@ -29,6 +29,24 @@ def render_env_placeholders(value: Any, env_vars: dict[str, str]) -> Any:
     return value
 
 
+def find_placeholder_names(value: Any) -> set[str]:
+    """递归收集 ``{{VAR_NAME}}`` 中出现的变量名。"""
+    if isinstance(value, str):
+        return set(_PLACEHOLDER_RE.findall(value))
+    if isinstance(value, dict):
+        names: set[str] = set()
+        for key, item in value.items():
+            names |= find_placeholder_names(key)
+            names |= find_placeholder_names(item)
+        return names
+    if isinstance(value, (list, tuple)):
+        names: set[str] = set()
+        for item in value:
+            names |= find_placeholder_names(item)
+        return names
+    return set()
+
+
 def redact_secrets(value: Any, secrets: set[str] | frozenset[str]) -> Any:
     """递归把已知密钥值替换为 ``***REDACTED***``，用于 Trace/日志落盘。"""
     cleaned = {str(item) for item in secrets if item and len(str(item)) >= 4}

@@ -8,6 +8,7 @@ import PageHeader from '../components/PageHeader.vue'
 import type {
   CasePromotion,
   CasePromotionDetail,
+  PromotionEvidenceTrace,
   PromotionGateReport,
 } from '../types'
 import { errorMessage } from '../utils/errors'
@@ -15,11 +16,13 @@ import { formatDateTime } from '../utils/format'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
+import { useConfirm } from '../composables/useConfirm'
 
 const router = useRouter()
 const toast = useToastStore()
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
+const confirm = useConfirm()
 
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
 const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
@@ -33,6 +36,7 @@ const STATUS_META: Record<string, { label: string; className: string }> = {
   APPROVED: { label: '已批准', className: 'bg-emerald-50 text-emerald-700' },
   CHANGES_REQUESTED: { label: '退回修改', className: 'bg-orange-50 text-orange-700' },
   REJECTED: { label: '已拒绝', className: 'bg-slate-200 text-slate-600' },
+  WITHDRAWN: { label: '已撤回', className: 'bg-slate-100 text-slate-600' },
 }
 
 const ACTION_META: Record<string, string> = {
@@ -58,6 +62,15 @@ const detailLoading = ref(false)
 const detail = ref<CasePromotionDetail | null>(null)
 const reviewComment = ref('')
 const reviewSubmitting = ref(false)
+const traceOpen = ref(false)
+const traceLoading = ref(false)
+const evidenceTrace = ref<PromotionEvidenceTrace | null>(null)
+
+const hasEvidenceTrace = computed(
+  () =>
+    Boolean(detail.value?.attached_trace_uid) ||
+    Boolean(detail.value?.evidence_snapshot?.trace_uid),
+)
 
 const selectedSnapshot = computed(() => detail.value?.source_snapshot ?? {})
 const targetSnapshot = computed(() => detail.value?.target_snapshot ?? {})
@@ -154,6 +167,39 @@ async function reloadDetail(): Promise<void> {
   }
 }
 
+async function openEvidenceTrace(): Promise<void> {
+  if (!detail.value) return
+  traceOpen.value = true
+  traceLoading.value = true
+  evidenceTrace.value = null
+  try {
+    evidenceTrace.value = await api.caseFlow.promotionEvidenceTrace(detail.value.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    traceLoading.value = false
+  }
+}
+
+async function withdrawPromotion(): Promise<void> {
+  if (!detail.value) return
+  const ok = await confirm({
+    title: '撤回流转单',
+    message: `确认撤回流转单 #${detail.value.id}？`,
+    detail: '撤回后该单据不再等待对方审批，可修改后重新提交。',
+    confirmText: '确认撤回',
+    tone: 'danger',
+  })
+  if (!ok) return
+  try {
+    await api.caseFlow.withdraw(detail.value.id)
+    toast.success('已撤回流转单')
+    await Promise.all([loadPromotions(), reloadDetail()])
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
 function changePage(next: number): void {
   if (next < 1) return
   page.value = next
@@ -201,6 +247,7 @@ onMounted(() => {
           <option value="APPROVED">已批准</option>
           <option value="CHANGES_REQUESTED">退回修改</option>
           <option value="REJECTED">已拒绝</option>
+          <option value="WITHDRAWN">已撤回</option>
         </select>
       </div>
       <span class="text-xs text-slate-500">共 {{ total }} 条</span>
@@ -274,6 +321,16 @@ onMounted(() => {
           <span class="text-xs text-slate-500">提交人：{{ detail.submitted_by }}</span>
           <span class="text-xs text-slate-500">源版本：v{{ detail.source_revision_version }}</span>
           <span v-if="detail.attached_trace_uid" class="text-xs text-slate-500">失败 Trace：<span class="font-mono">{{ detail.attached_trace_uid }}</span></span>
+          <button v-if="hasEvidenceTrace" class="btn-ghost btn-xs" @click="openEvidenceTrace">
+            查看附带 Trace
+          </button>
+          <button
+            v-if="box === 'outgoing' && detail.status === 'PENDING_REVIEW'"
+            class="btn-ghost btn-xs"
+            @click="withdrawPromotion"
+          >
+            撤回流转单
+          </button>
           <span v-if="detail.reviewed_by" class="text-xs text-slate-500">评审人：{{ detail.reviewed_by }}</span>
         </div>
 
@@ -388,6 +445,57 @@ onMounted(() => {
       </div>
       <template #footer>
         <button class="btn-ghost" @click="detailOpen = false">关闭</button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="traceOpen"
+      title="流转单附带 Trace"
+      :subtitle="evidenceTrace ? `执行 #${evidenceTrace.execution_id} · ${evidenceTrace.project_code || ''}` : ''"
+      width="xl"
+    >
+      <div v-if="traceLoading" class="py-10 text-center text-sm text-slate-500">正在读取跨阶段 Trace…</div>
+      <div v-else-if="!evidenceTrace" class="py-8 text-center text-sm text-slate-500">
+        暂无可展示的 Trace。
+      </div>
+      <div v-else class="space-y-3">
+        <div class="grid gap-2 rounded-xl border border-line p-3 text-xs text-slate-700 sm:grid-cols-3">
+          <p>用例：<span class="font-mono">{{ evidenceTrace.case_code || '—' }}</span></p>
+          <p>状态：{{ evidenceTrace.status || '—' }}</p>
+          <p>判定：{{ evidenceTrace.pass_flag === true ? '通过' : evidenceTrace.pass_flag === false ? '未通过' : '未判定' }}</p>
+          <p>总分：{{ evidenceTrace.total_score ?? '—' }}</p>
+          <p>Trace：<span class="font-mono text-[11px]">{{ evidenceTrace.trace_uid || '—' }}</span></p>
+          <p>来源项目：{{ evidenceTrace.project_code || '—' }}</p>
+        </div>
+        <div v-if="evidenceTrace.note" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+          {{ evidenceTrace.note }}
+        </div>
+        <div v-if="evidenceTrace.error_message" class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          {{ evidenceTrace.error_message }}
+        </div>
+        <div class="max-h-[420px] space-y-2 overflow-auto">
+          <div
+            v-for="turn in evidenceTrace.turns"
+            :key="turn.turn"
+            class="rounded-xl border border-line bg-slate-50/60 p-3 text-xs"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-slate-700">第 {{ turn.turn }} 轮</span>
+              <span class="font-mono text-[10px] text-slate-500">{{ turn.query }}</span>
+            </div>
+            <p class="mt-2 whitespace-pre-wrap break-all text-slate-700">{{ turn.final_answer || '（无最终回复）' }}</p>
+            <details v-if="turn.request || turn.response" class="mt-2">
+              <summary class="cursor-pointer text-[11px] text-slate-500">查看原始请求 / 响应</summary>
+              <pre class="mono mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-white p-2 text-[10px] text-slate-600">{{ JSON.stringify({ request: turn.request, response: turn.response }, null, 2) }}</pre>
+            </details>
+          </div>
+          <p v-if="!evidenceTrace.turns.length" class="py-6 text-center text-xs text-slate-500">
+            该执行没有可回放的对话轮次。
+          </p>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="traceOpen = false">关闭</button>
       </template>
     </BaseModal>
   </div>

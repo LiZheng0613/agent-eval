@@ -106,6 +106,18 @@ class PromptListItem(ORMModel):
     updated_at: datetime
 
 
+class PromptDomainCandidate(PromptListItem):
+    """同业务域其他阶段（通常是 DEV）的私有模板，供 QA 采纳沉淀。
+
+    跨阶段候选不在当前项目的 RLS 可见范围内，由服务端在受控 bypass 下读取，
+    因此额外回传来源项目信息，方便前端明确「采纳的是哪个团队调优稿」。
+    """
+
+    project_code: str | None = None
+    project_name: str | None = None
+    project_stage: str | None = None
+
+
 class PromptUsageCase(BaseModel):
     id: int
     code: str

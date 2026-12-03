@@ -21,11 +21,17 @@ from billing_qa.services.capability.placeholders import (
 )
 
 
-async def probe_data_source(source: DataSource) -> dict[str, Any]:
-    """探活并返回可落库的探测结果。"""
+async def probe_data_source(
+    source: DataSource, *, env_vars: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """探活并返回可落库的探测结果（支持环境变量占位符渲染）。"""
     started = perf_counter()
     try:
-        executor = build_executor(source)
+        executor = (
+            build_executor(source, env_vars=env_vars)
+            if env_vars
+            else build_executor(source)
+        )
         health = await executor.health()
         meta = await executor.meta()
     except CapabilityExecutorError as exc:

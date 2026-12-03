@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
 from billing_qa.core.asset_scope import (
+    can_manage_domain_assets,
     resolve_default_prompt_by_type,
     resolve_scope_target,
     scope_unique_conditions,
@@ -29,16 +30,23 @@ from billing_qa.core.exceptions import (
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
-from billing_qa.db.session import current_domain_id, current_project_id, get_db
+from billing_qa.db.session import (
+    apply_rls_context,
+    current_domain_id,
+    current_project_id,
+    get_db,
+)
 from billing_qa.models.enums import ModelRole, TemplateType
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from billing_qa.models.test_case import TestCase
 from billing_qa.models.user import SysAuditLog
+from billing_qa.models.workspace import Project
 from billing_qa.schemas.common import MessageResponse, Page
 from billing_qa.schemas.prompt import (
     PromptCreate,
     PromptDefaultOut,
+    PromptDomainCandidate,
     PromptForkRequest,
     PromptListItem,
     PromptOut,
@@ -126,6 +134,180 @@ async def _get_version(
     if row is None:
         raise NotFoundError(f"模板版本 v{version} 不存在")
     return row
+
+
+async def _sibling_stage_projects(db: AsyncSession, project: Any) -> list[Project]:
+    """读取同业务域的其他阶段项目（DEV/QA 对侧）。
+
+    Project 受项目级 RLS 约束，同域对侧项目不在当前会话可见范围内，
+    因此这里连同候选模板一起在受控 bypass 事务中读取，调用方负责恢复上下文。
+    """
+    return list(
+        (
+            await db.execute(
+                select(Project).where(
+                    Project.domain_id == project.domain_id,
+                    Project.id != project.id,
+                    Project.is_active.is_(True),
+                )
+            )
+        ).scalars().all()
+    )
+
+
+async def _load_publish_source(
+    db: AsyncSession,
+    template_id: int,
+    project: Any,
+    user: CurrentUser,
+) -> PromptTemplate:
+    """加载可沉淀的 STAGE 模板：优先当前项目，其次同域对侧阶段。
+
+    QA 负责人通常不是 DEV 项目成员，受 RLS 限制看不到 DEV 的调优稿；
+    这里在「管理员或同域 QA OWNER/MAINTAINER」前提下显式放开只读，
+    让 QA 能一键采纳 DEV 调优稿并发布到 DOMAIN，避免 Prompt 沉淀死锁。
+    """
+    visible = (
+        await db.execute(
+            select(PromptTemplate)
+            .options(noload(PromptTemplate.versions))
+            .where(PromptTemplate.id == template_id)
+        )
+    ).scalar_one_or_none()
+    if visible is not None:
+        return visible
+
+    if not await can_manage_domain_assets(db, user, project.domain_id):
+        raise NotFoundError("Prompt 模板不存在")
+
+    await apply_rls_context(
+        db,
+        project_id=project.id,
+        bypass_rls=True,
+        domain_id=project.domain_id,
+    )
+    try:
+        source = (
+            await db.execute(
+                select(PromptTemplate)
+                .options(noload(PromptTemplate.versions))
+                .where(PromptTemplate.id == template_id)
+            )
+        ).scalar_one_or_none()
+        if source is None or source.project_id is None:
+            raise NotFoundError("Prompt 模板不存在")
+        source_project = await db.get(Project, int(source.project_id))
+        if source_project is None or source_project.domain_id != project.domain_id:
+            raise NotFoundError("Prompt 模板不属于当前业务域")
+    finally:
+        await apply_rls_context(
+            db,
+            project_id=project.id,
+            bypass_rls=False,
+            domain_id=project.domain_id,
+        )
+    return source
+
+
+async def _get_publish_version(
+    db: AsyncSession,
+    source: PromptTemplate,
+    version: int,
+    project: Any,
+    user: CurrentUser,
+) -> PromptTemplateVersion:
+    try:
+        return await _get_version(db, source.id, version)
+    except NotFoundError:
+        if not await can_manage_domain_assets(db, user, project.domain_id):
+            raise
+        await apply_rls_context(
+            db,
+            project_id=project.id,
+            bypass_rls=True,
+            domain_id=project.domain_id,
+        )
+        try:
+            row = (
+                await db.execute(
+                    select(PromptTemplateVersion).where(
+                        PromptTemplateVersion.template_id == source.id,
+                        PromptTemplateVersion.version == version,
+                    )
+                )
+            ).scalar_one_or_none()
+        finally:
+            await apply_rls_context(
+                db,
+                project_id=project.id,
+                bypass_rls=False,
+                domain_id=project.domain_id,
+            )
+        if row is None:
+            raise NotFoundError(f"模板版本 v{version} 不存在") from None
+        return row
+
+
+@router.get(
+    "/domain-candidates",
+    response_model=list[PromptDomainCandidate],
+    summary="同域其他阶段的私有模板（供 QA 采纳沉淀至业务域）",
+)
+async def list_domain_candidates(
+    keyword: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[PromptDomainCandidate]:
+    project = current_project_var.get()
+    if project is None:
+        raise ValidationError("缺少项目上下文，无法读取同域待沉淀模板")
+    if not await can_manage_domain_assets(db, user, project.domain_id):
+        raise ForbiddenError("仅同域 QA 负责人或平台管理员可查看待沉淀模板")
+
+    await apply_rls_context(
+        db,
+        project_id=project.id,
+        bypass_rls=True,
+        domain_id=project.domain_id,
+    )
+    try:
+        siblings = await _sibling_stage_projects(db, project)
+        project_map = {item.id: item for item in siblings}
+        if not project_map:
+            return []
+        conditions = [
+            PromptTemplate.project_id.in_(list(project_map)),
+            PromptTemplate.is_active.is_(True),
+        ]
+        keyword_filter = keyword_condition(
+            (PromptTemplate.name, PromptTemplate.code), keyword
+        )
+        if keyword_filter is not None:
+            conditions.append(keyword_filter)
+        rows = (
+            await db.execute(
+                select(PromptTemplate)
+                .options(noload(PromptTemplate.versions))
+                .where(*conditions)
+                .order_by(PromptTemplate.updated_at.desc(), PromptTemplate.id.desc())
+            )
+        ).scalars().all()
+        items: list[PromptDomainCandidate] = []
+        for row in rows:
+            owner = project_map.get(int(row.project_id or 0))
+            item = PromptDomainCandidate.model_validate(row)
+            item.project_code = owner.code if owner is not None else None
+            item.project_name = owner.name if owner is not None else None
+            item.project_stage = owner.stage if owner is not None else None
+            items.append(item)
+        return items
+    finally:
+        await apply_rls_context(
+            db,
+            project_id=project.id,
+            bypass_rls=False,
+            domain_id=project.domain_id,
+        )
 
 
 @router.get("", response_model=Page[PromptListItem], summary="模板列表")
@@ -388,7 +570,7 @@ async def publish_template_to_domain(
     project = current_project_var.get()
     if project is None:
         raise ValidationError("缺少项目上下文，无法发布业务域共享模板")
-    source = await _get_template(db, template_id)
+    source = await _load_publish_source(db, template_id, project, user)
     if source.project_id is None:
         raise AppError(
             "仅本团队私有 STAGE 模板可发布至业务域共享",
@@ -426,7 +608,9 @@ async def publish_template_to_domain(
             "业务域已存在同编码共享模板，请显式 overwrite_existing=true 后发布新版本"
         )
 
-    source_ver = await _get_version(db, source.id, source.current_version)
+    source_ver = await _get_publish_version(
+        db, source, source.current_version, project, user
+    )
     if target is None:
         target = PromptTemplate(
             code=source.code,
@@ -483,6 +667,7 @@ async def publish_template_to_domain(
             "source_template_id": source.id,
             "source_code": source.code,
             "source_version": source_ver.version,
+            "source_project_id": source.project_id,
             "target_code": target.code,
             "target_version": next_version,
             "action": action,
@@ -590,6 +775,7 @@ async def create_version(
     payload: PromptVersionCreate,
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> PromptOut:
     template = (
         await db.execute(
@@ -598,6 +784,9 @@ async def create_version(
     ).scalar_one_or_none()
     if template is None:
         raise NotFoundError("Prompt 模板不存在")
+    # 非对称 DOMAIN 治理：阶段用户即使具备 prompt:write，也不能改业务域共享模板。
+    target = await resolve_scope_target(db, template.scope_type, user)
+    target.apply(template)
     next_version = template.current_version + 1
     db.add(
         PromptTemplateVersion(

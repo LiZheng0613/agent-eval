@@ -18,10 +18,15 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.audit import write_audit
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import (
+    CurrentUser,
+    current_domain_code_var,
+    current_project_stage_var,
+)
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
@@ -44,9 +49,10 @@ from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.user import SysPermission, SysRole, sys_role_permission
-from billing_qa.models.workspace import Project, ProjectMember
+from billing_qa.models.workspace import AgentDomain, Project, ProjectMember
 from billing_qa.schemas.case_flow import (
     PromotionDetail,
+    PromotionEvidenceTrace,
     PromotionList,
     PromotionOut,
     PullItemResult,
@@ -61,6 +67,7 @@ from billing_qa.services.revision.snapshot import (
     build_snapshot,
     diff_snapshots,
 )
+from billing_qa.services.storage.hydrate import hydrate_execution_detail
 from billing_qa.services.templating.engine import render_text
 
 CASE_FLOW_PULL = PermissionCode.CASE_FLOW_PULL.value
@@ -1403,6 +1410,23 @@ async def submit_promotion(
         await _require_project_permission(
             db, operator, source.id, CASE_FLOW_PROMOTE_SUBMIT
         )
+        pending_case_ids = set(
+            (
+                await db.execute(
+                    select(CasePromotion.source_case_id).where(
+                        CasePromotion.source_project_id == source.id,
+                        CasePromotion.target_project_id == target.id,
+                        CasePromotion.status == "PENDING_REVIEW",
+                        CasePromotion.source_case_id.in_(ordered),
+                    )
+                )
+            ).scalars().all()
+        )
+        if pending_case_ids:
+            raise ConflictError(
+                "以下用例已有待审批流转单，请等待审批或先撤回："
+                + "、".join(str(item) for item in sorted(pending_case_ids))
+            )
         for case_id in ordered:
             case = await db.get(TestCase, case_id)
             if (
@@ -1528,6 +1552,15 @@ async def transfer_candidate_to_dev(
         )
         target = await _dev_project_for(db, source.domain_id)
         await _require_domain_pair(db, source.id, target.id)
+
+        pending = await db.scalar(
+            select(CasePromotion.id).where(
+                CasePromotion.source_candidate_id == candidate.id,
+                CasePromotion.status == "PENDING_REVIEW",
+            )
+        )
+        if pending is not None:
+            raise ConflictError("该候选已转交开发审批中，请等待审批或先撤回")
 
         source_case: TestCase | None = None
         if candidate.promoted_case_id is not None:
@@ -2020,6 +2053,60 @@ async def _review_decision(
         return PromotionOut.model_validate(promotion)
 
 
+async def withdraw_promotion(
+    promotion_id: int, *, project_id: int, operator: CurrentUser
+) -> PromotionOut:
+    """发起方撤回待审批流转单；仅源项目负责人/维护者或提交本人可操作。"""
+    async with open_bypass_session() as db:
+        promotion = await _load_promotion_for_update(db, promotion_id)
+        if int(project_id) != promotion.source_project_id:
+            raise ForbiddenError("只能在流转发起项目内撤回该流转单")
+        if promotion.status != "PENDING_REVIEW":
+            raise ConflictError("仅待审批的流转单可以撤回")
+
+        role_code = await db.scalar(
+            select(SysRole.code)
+            .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+            .where(
+                ProjectMember.project_id == promotion.source_project_id,
+                ProjectMember.user_id == operator.id,
+            )
+        )
+        if (
+            not operator.is_admin
+            and promotion.submitted_by != operator.username
+            and role_code not in {"PROJECT_OWNER", "PROJECT_MAINTAINER"}
+        ):
+            raise ForbiddenError("仅提交人或发起项目负责人可以撤回流转单")
+
+        promotion.status = "WITHDRAWN"
+        promotion.reviewer_id = operator.id
+        promotion.reviewed_by = operator.username
+        promotion.review_comment = "发起方撤回"
+        promotion.reviewed_at = now()
+        _audit(
+            db,
+            project_id=promotion.source_project_id,
+            domain_id=promotion.domain_id,
+            user=operator,
+            action=(
+                "case_promotion:withdrawn"
+                if promotion.direction == "DEV_TO_QA"
+                else "case_transfer:withdrawn"
+            ),
+            resource="case_promotion",
+            resource_id=promotion.id,
+            detail={
+                "promotion_id": promotion.id,
+                "direction": promotion.direction,
+                "source_case_id": promotion.source_case_id,
+                "source_candidate_id": promotion.source_candidate_id,
+            },
+        )
+        await db.commit()
+        return PromotionOut.model_validate(promotion)
+
+
 async def request_changes_promotion(
     promotion_id: int, *, project_id: int, reviewer: CurrentUser, comment: str
 ) -> PromotionOut:
@@ -2131,3 +2218,102 @@ async def get_promotion_detail(
         detail.target_snapshot = target_snapshot
         detail.diff = diff
         return detail
+
+
+async def get_promotion_evidence_trace(
+    promotion_id: int, *, project_id: int
+) -> PromotionEvidenceTrace:
+    """审批人受控查看流转单附带的对方空间 Trace。
+
+    不要求审批人在对方项目具备成员权限：先校验其能访问该流转单，再在
+    bypass 短事务内按单据绑定的 trace_uid 定向读取一条执行记录，并复用
+    冷热分离读取逻辑（trace_expired 时优雅降级到 PG 热数据）。
+    """
+    async with open_bypass_session() as db:
+        promotion = await db.get(CasePromotion, promotion_id)
+        if promotion is None:
+            raise NotFoundError("晋级单不存在")
+        if project_id not in (
+            promotion.source_project_id,
+            promotion.target_project_id,
+        ):
+            raise ForbiddenError("无权查看该晋级单")
+
+        evidence = promotion.evidence_snapshot or {}
+        trace_uid = promotion.attached_trace_uid or (
+            str(evidence.get("trace_uid")) if evidence.get("trace_uid") else None
+        )
+        if not trace_uid:
+            raise NotFoundError("该流转单未附带可查看的 Trace")
+
+        record = (
+            await db.execute(
+                select(ExecutionRecord)
+                .options(selectinload(ExecutionRecord.turns))
+                .where(
+                    ExecutionRecord.trace_uid == trace_uid,
+                    ExecutionRecord.project_id.in_(
+                        [promotion.source_project_id, promotion.target_project_id]
+                    ),
+                )
+                .order_by(ExecutionRecord.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if record is None:
+            raise NotFoundError("流转单绑定的执行记录不存在或已过保留期")
+
+        owner = await db.get(Project, int(record.project_id))
+        if owner is None:
+            raise NotFoundError("Trace 所属项目不存在")
+        domain_code = await db.scalar(
+            select(AgentDomain.code).where(AgentDomain.id == owner.domain_id)
+        )
+
+        stage_token = current_project_stage_var.set(owner.stage)
+        domain_token = current_domain_code_var.set(
+            str(domain_code) if domain_code else None
+        )
+        try:
+            await hydrate_execution_detail(db, record, record.turns)
+        finally:
+            current_domain_code_var.reset(domain_token)
+            current_project_stage_var.reset(stage_token)
+
+        turns = [
+            {
+                "turn": turn.turn_index,
+                "query": turn.query,
+                "final_answer": turn.final_answer,
+                "request": turn.request_payload,
+                "response": turn.response_raw,
+            }
+            for turn in sorted(record.turns, key=lambda item: item.turn_index)
+        ]
+        snapshot = record.case_snapshot if isinstance(record.case_snapshot, dict) else {}
+        return PromotionEvidenceTrace(
+            promotion_id=promotion.id,
+            execution_id=record.id,
+            project_id=owner.id,
+            project_code=owner.code,
+            trace_uid=trace_uid,
+            trace_expired=bool(getattr(record, "trace_expired", False)),
+            case_code=str(snapshot.get("code")) if snapshot.get("code") else None,
+            case_name=str(snapshot.get("name")) if snapshot.get("name") else None,
+            status=(
+                record.status.value
+                if hasattr(record.status, "value")
+                else str(record.status)
+                if record.status
+                else None
+            ),
+            pass_flag=record.pass_flag,
+            total_score=record.total_score,
+            error_message=record.error_message,
+            turns=turns,
+            note=(
+                "Trace 文件已过保留期，当前仅展示 PG 热数据"
+                if getattr(record, "trace_expired", False)
+                else None
+            ),
+        )

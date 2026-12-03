@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.crypto import decrypt_value, encrypt_value
 from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
 from billing_qa.core.permissions import PermissionCode
@@ -31,6 +33,7 @@ from billing_qa.schemas.ops import (
     CapabilityUpdate,
     DataSourceCreate,
     DataSourceOut,
+    DataSourceProbeRequest,
     DataSourceUpdate,
     GoldQueryOut,
     ProbeResult,
@@ -56,6 +59,31 @@ router = APIRouter(
 # ---------------------------------------------------------------------- #
 # 数据源
 # ---------------------------------------------------------------------- #
+def _audit_domain_asset(
+    db: AsyncSession,
+    target: Any,
+    user: CurrentUser,
+    action: str,
+    resource: str,
+    resource_id: int | str,
+    code: str,
+) -> None:
+    """DOMAIN 级数据源/能力变更写入域级审计，阶段私有资产不重复记录。"""
+    if target.scope != "DOMAIN":
+        return
+    info = current_project_var.get()
+    write_audit(
+        db,
+        project_id=info.id if info is not None else None,
+        domain_id=target.domain_id,
+        user=user,
+        action=action,
+        resource=resource,
+        resource_id=resource_id,
+        detail={"code": code, "scope": target.scope},
+    )
+
+
 async def _get_source(db: AsyncSession, source_id: int) -> DataSource:
     source = await db.get(DataSource, source_id)
     if source is None:
@@ -156,6 +184,10 @@ async def create_data_source(
     source = DataSource(**data, auth_config=_encode_auth(auth))
     target.apply(source)
     db.add(source)
+    await db.flush()
+    _audit_domain_asset(
+        db, target, user, "asset:domain_created", "data_source", source.id, source.code
+    )
     await db.commit()
     await db.refresh(source)
     return _source_out(source, reveal=_can_read_auth(user))
@@ -192,6 +224,9 @@ async def update_data_source(
         updates["auth_config"] = _encode_auth(updates["auth_config"])
     for key, value in updates.items():
         setattr(source, key, value)
+    _audit_domain_asset(
+        db, target, user, "asset:domain_updated", "data_source", source.id, source.code
+    )
     await db.commit()
     await db.refresh(source)
     return _source_out(source, reveal=_can_read_auth(user))
@@ -204,10 +239,29 @@ async def update_data_source(
     dependencies=[Depends(require_permission("capability:write"))],
 )
 async def delete_data_source(
-    source_id: int, db: AsyncSession = Depends(get_db)
+    source_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     source = await _get_source(db, source_id)
+    # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享数据源。
+    target = await resolve_scope_target(db, source.scope_type, user)
+    referenced = await db.scalar(
+        select(Capability.key)
+        .where(
+            Capability.source_id == source_id,
+            Capability.is_active.is_(True),
+        )
+        .limit(1)
+    )
+    if referenced is not None:
+        raise ConflictError(
+            f"数据源仍被启用能力 {referenced} 引用，请先停用能力后再停用数据源"
+        )
     source.is_active = False
+    _audit_domain_asset(
+        db, target, user, "asset:domain_deleted", "data_source", source.id, source.code
+    )
     await db.commit()
     return MessageResponse(message=f"数据源 {source.code} 已停用")
 
@@ -219,13 +273,21 @@ async def delete_data_source(
     dependencies=[Depends(require_permission("capability:execute"))],
 )
 async def probe_source(
-    source_id: int, db: AsyncSession = Depends(get_db)
+    source_id: int,
+    payload: DataSourceProbeRequest | None = None,
+    db: AsyncSession = Depends(get_db),
 ) -> ProbeResult:
     source = await _get_source(db, source_id)
+    env_vars: dict[str, str] = {}
+    if payload and payload.environment_id is not None:
+        env = await db.get(Environment, int(payload.environment_id))
+        if env is None or not env.is_active:
+            raise NotFoundError("试跑环境不存在或已停用")
+        env_vars = EnvContext.from_orm(env).variables
     # 先在会话内读取/解密配置并构造执行器，再释放 DB 事务执行外部网络探活
     db.expunge(source)
     await db.rollback()
-    result = await probe_data_source(source)
+    result = await probe_data_source(source, env_vars=env_vars)
     source = await _get_source(db, source_id)
     source.last_probe_status = result["status"]
     source.last_probe_latency_ms = result["latency_ms"]
@@ -313,6 +375,16 @@ async def create_capability(
     capability = Capability(**payload.model_dump(exclude={"scope"}))
     target.apply(capability)
     db.add(capability)
+    await db.flush()
+    _audit_domain_asset(
+        db,
+        target,
+        user,
+        "asset:domain_created",
+        "capability",
+        capability.id,
+        capability.key,
+    )
     await db.commit()
     await db.refresh(capability)
     return CapabilityOut.model_validate(capability)
@@ -365,6 +437,15 @@ async def update_capability(
         capability.certified_by = operator
     for key, value in updates.items():
         setattr(capability, key, value)
+    _audit_domain_asset(
+        db,
+        target,
+        user,
+        "asset:domain_updated",
+        "capability",
+        capability.id,
+        capability.key,
+    )
     await db.commit()
     await db.refresh(capability)
     return CapabilityOut.model_validate(capability)
@@ -377,10 +458,23 @@ async def update_capability(
     dependencies=[Depends(require_permission("capability:write"))],
 )
 async def delete_capability(
-    capability_id: int, db: AsyncSession = Depends(get_db)
+    capability_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     capability = await _get_capability(db, capability_id)
+    # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享能力。
+    target = await resolve_scope_target(db, capability.scope_type, user)
     capability.is_active = False
+    _audit_domain_asset(
+        db,
+        target,
+        user,
+        "asset:domain_deleted",
+        "capability",
+        capability.id,
+        capability.key,
+    )
     await db.commit()
     return MessageResponse(message=f"能力 {capability.key} 已停用")
 

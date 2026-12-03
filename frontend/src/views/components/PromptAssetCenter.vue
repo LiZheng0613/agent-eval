@@ -23,8 +23,13 @@ const auth = useAuthStore()
 const workspace = useWorkspaceStore()
 const canPublishDomain = computed(() => {
   if (auth.isAdmin) return true
-  return workspace.currentProject?.stage === 'QA' &&
-    (auth.can('project:manage') || auth.can('case_flow:promote_approve'))
+  return (
+    workspace.currentProject?.stage === 'QA' &&
+    (auth.can('project:manage') ||
+      workspace.can('project:manage') ||
+      auth.can('case_flow:promote_approve') ||
+      workspace.can('case_flow:promote_approve'))
+  )
 })
 
 const versions = computed(() =>

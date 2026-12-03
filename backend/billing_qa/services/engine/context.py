@@ -5,11 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import case, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
-from billing_qa.core.asset_scope import resolve_l2_by_code
+from billing_qa.core.asset_scope import resolve_default_prompt_by_type, resolve_l2_by_code
 from billing_qa.core.config import settings
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
@@ -50,15 +50,6 @@ class ExecutionContext:
     self_check_template_code: str | None = None
     self_check_template_name: str | None = None
     warnings: list[str] = field(default_factory=list)
-
-
-def _prompt_scope_rank():
-    """Prompt 资产优先级：阶段私有 > 业务域共享 > 平台共享。"""
-    return case(
-        (PromptTemplate.project_id.is_not(None), 0),
-        (PromptTemplate.domain_id.is_not(None), 1),
-        else_=2,
-    )
 
 
 async def resolve_template(
@@ -127,22 +118,20 @@ async def resolve_template(
 
 
 async def _default_self_check_template_id(db: AsyncSession) -> int | None:
-    """未显式指定模板时，自动选择最近更新的启用「失败追问自检」模板。
+    """未显式指定模板时，自动选择当前团队可见的启用「失败追问自检」模板。
 
+    统一走 ``resolve_default_prompt_by_type``，保证 STAGE > DOMAIN > PLATFORM
+    的可见范围与三层优先级一致，避免直接扫全表误选其他团队的私有模板。
     自检模板没有用例级绑定入口：执行时按类型自动取资产，保证用户新建/更新的
     SELF_CHECK 模板无需额外配置即可生效；没有启用模板时回退内置默认编码。
     """
-    return (
-        await db.execute(
-            select(PromptTemplate.id)
-            .where(
-                PromptTemplate.template_type == TemplateType.SELF_CHECK,
-                PromptTemplate.is_active.is_(True),
-            )
-            .order_by(_prompt_scope_rank(), PromptTemplate.updated_at.desc(), PromptTemplate.id.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    template = await resolve_default_prompt_by_type(
+        db,
+        TemplateType.SELF_CHECK,
+        project_id=current_project_id(),
+        domain_id=current_domain_id(),
+    )
+    return int(template.id) if template is not None else None
 
 
 async def _load_model(

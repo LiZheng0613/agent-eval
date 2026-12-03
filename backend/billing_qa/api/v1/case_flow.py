@@ -13,6 +13,7 @@ from billing_qa.db.session import get_db
 from billing_qa.schemas.case_flow import (
     CandidateTransferRequest,
     PromotionDetail,
+    PromotionEvidenceTrace,
     PromotionList,
     PromotionOut,
     PromotionReviewRequest,
@@ -215,6 +216,35 @@ async def promotion_detail(
     project: ProjectInfo = Depends(get_current_project),
 ) -> PromotionDetail:
     return await service.get_promotion_detail(promotion_id, project_id=project.id)
+
+
+@router.get(
+    "/promotions/{promotion_id}/evidence-trace",
+    response_model=PromotionEvidenceTrace,
+    summary="受控查看流转单附带的对方空间 Trace",
+)
+async def promotion_evidence_trace(
+    promotion_id: int,
+    project: ProjectInfo = Depends(get_current_project),
+) -> PromotionEvidenceTrace:
+    return await service.get_promotion_evidence_trace(
+        promotion_id, project_id=project.id
+    )
+
+
+@router.post(
+    "/promotions/{promotion_id}/withdraw",
+    response_model=PromotionOut,
+    summary="发起方撤回待审批流转单",
+)
+async def withdraw_promotion(
+    promotion_id: int,
+    project: ProjectInfo = Depends(get_current_project),
+    user: CurrentUser = Depends(get_current_user),
+) -> PromotionOut:
+    return await service.withdraw_promotion(
+        promotion_id, project_id=project.id, operator=user
+    )
 
 
 @router.post(

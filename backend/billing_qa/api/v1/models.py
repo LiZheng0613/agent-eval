@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query
@@ -12,8 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.serializers import model_to_out
 from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
 from billing_qa.core.exceptions import (
     ConflictError,
@@ -80,6 +82,29 @@ async def _get_model(db: AsyncSession, model_id: int) -> ModelConfig:
     if model is None:
         raise NotFoundError("模型不存在")
     return model
+
+
+def _audit_domain_model(
+    db: AsyncSession,
+    target: Any,
+    user: CurrentUser,
+    action: str,
+    model: ModelConfig,
+) -> None:
+    """仅对 DOMAIN 级模型配置写域级审计，阶段私有/平台资产不重复记录。"""
+    if target.scope != "DOMAIN":
+        return
+    info = current_project_var.get()
+    write_audit(
+        db,
+        project_id=info.id if info is not None else None,
+        domain_id=target.domain_id,
+        user=user,
+        action=action,
+        resource="model_config",
+        resource_id=model.id or model.code,
+        detail={"code": model.code, "scope": target.scope},
+    )
 
 
 # 只允许一个启用项的角色：用例编写与动态模拟器由系统配置统一决定，
@@ -236,6 +261,8 @@ async def create_model(
     model.api_key_encrypted = encrypt_value(payload.api_key)
     model.serve_password_encrypted = encrypt_value(payload.serve_password)
     db.add(model)
+    await db.flush()
+    _audit_domain_model(db, target, user, "asset:domain_created", model)
     await db.commit()
     await db.refresh(model)
     invalidate_model_cache()
@@ -401,6 +428,7 @@ async def update_model(
             raise ForbiddenError("无模型密钥读取权限时修改服务地址须重新填写 API Key")
         if serve_changed and model.serve_password_encrypted and not serve_password_replaced:
             raise ForbiddenError("无模型密钥读取权限时修改 OpenCode 地址须重新填写访问密码")
+    _audit_domain_model(db, target, user, "asset:domain_updated", model)
     await db.commit()
     await db.refresh(model)
     invalidate_model_cache()
@@ -413,8 +441,14 @@ async def update_model(
     summary="删除模型",
     dependencies=[Depends(require_permission("model:write"))],
 )
-async def delete_model(model_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
+async def delete_model(
+    model_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> MessageResponse:
     model = await _get_model(db, model_id)
+    # 非对称 DOMAIN 治理：阶段用户即使具备 model:write 也不能停用/删除业务域共享模型。
+    target = await resolve_scope_target(db, model.scope_type, user)
     # 引用保护 1：启用的模拟器 / 用例编写模型是执行引擎的全局默认配置，
     # 删除会让后续执行直接失败；请先停用或切换到其他模型。
     if model.is_active and model.role in {
@@ -440,6 +474,7 @@ async def delete_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Mes
             f"模型 {model.code} 已被用例（id={referencing}）的裁判模型列表引用，无法删除"
         )
     code = model.code
+    _audit_domain_model(db, target, user, "asset:domain_deleted", model)
     await db.delete(model)
     await db.commit()
     invalidate_model_cache()

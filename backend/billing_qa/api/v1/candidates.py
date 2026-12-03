@@ -23,6 +23,7 @@ from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.candidate import CaseCandidate
+from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.enums import RevisionChangeType
 from billing_qa.models.test_case import TestCase
 from billing_qa.schemas.case import CaseCreate
@@ -218,6 +219,14 @@ async def promote_candidate(
         raise ConflictError("候选已转正，不能重复转正")
     if candidate.status == "REJECTED":
         raise ValidationError("已拒绝的候选不能转正")
+    pending_transfer = await db.scalar(
+        select(CasePromotion.id).where(
+            CasePromotion.source_candidate_id == candidate.id,
+            CasePromotion.status == "PENDING_REVIEW",
+        )
+    )
+    if pending_transfer is not None:
+        raise ConflictError("该候选已转交开发审批中，不能同时在 QA 转正")
 
     data = dict(candidate.draft or {})
     data.update(payload.case or {})

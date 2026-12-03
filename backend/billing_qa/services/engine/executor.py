@@ -37,6 +37,7 @@ from billing_qa.services.adapter.session import (
     session_updates_from_response,
 )
 from billing_qa.services.adapter.target_api import TargetApiAdapter, TargetResponse
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.context import ExecutionContext, load_execution_context
 from billing_qa.services.engine.error_policy import classify_exception
 from billing_qa.services.engine.judge import (
@@ -1031,12 +1032,22 @@ class CaseExecutor:
         *,
         progress: _RunProgress | None = None,
     ) -> None:
-        heavy_payload = {field: data.get(field) for field in HEAVY_TRACE_FIELDS}
+        heavy_payload = {
+            field: data.get(field) for field in HEAVY_TRACE_FIELDS
+        }
         # final_answer 在 PG 只保留前 1000 字检索摘要，完整文本随 .json.zst 落盘。
-        full_final_answer = data.get("final_answer")
+        # 落盘前统一用当前环境密钥做脱敏，避免 PG 摘要/错误堆栈泄露明文密钥。
+        secrets = current_secret_values_var.get()
+        heavy_payload = {
+            field: redact_secrets(value, secrets)
+            for field, value in heavy_payload.items()
+        }
+        full_final_answer = redact_secrets(data.get("final_answer"), secrets)
         heavy_payload["final_answer"] = full_final_answer
         light_data = {
-            key: value for key, value in data.items() if key not in HEAVY_TRACE_FIELDS
+            key: redact_secrets(value, secrets)
+            for key, value in data.items()
+            if key not in HEAVY_TRACE_FIELDS
         }
         if isinstance(light_data.get("final_answer"), str):
             light_data["final_answer"] = light_data["final_answer"][:1000]
@@ -1121,6 +1132,9 @@ class CaseExecutor:
     ) -> None:
         trace_ref = progress.trace_ref if progress is not None else None
         task_id = progress.task_id if progress is not None else None
+        # 错误堆栈/自检信息可能包含被测接口回显的密钥，落 PG 与推送前统一脱敏。
+        secrets = current_secret_values_var.get()
+        error_message = redact_secrets(outcome.error_message, secrets)
         async with SessionLocal() as db:
             # 写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
             # selectin 把已写完的大 JSON 报文再拉一遍。
@@ -1140,7 +1154,7 @@ class CaseExecutor:
             record.judge_result = outcome.judge_result
             record.simulator_template_version = ctx.simulator_prompt_version
             record.judge_template_version = ctx.judge_prompt_version
-            record.error_message = outcome.error_message
+            record.error_message = error_message
             record.grading_mode = outcome.grading_mode
             record.answer_grading = outcome.answer_grading
             record.fact_results = outcome.fact_results
@@ -1173,7 +1187,7 @@ class CaseExecutor:
                                     "status": outcome.status,
                                     "turns_used": outcome.turns_used,
                                     "latency_ms": outcome.latency_ms,
-                                    "error_message": outcome.error_message,
+                                    "error_message": error_message,
                                 },
                             },
                         )
@@ -1230,7 +1244,7 @@ class CaseExecutor:
             pass_flag=outcome.pass_flag,
             total_score=outcome.total_score,
             termination_status=outcome.termination_status,
-            error_message=outcome.error_message,
+            error_message=error_message,
             self_check_status=(
                 outcome.self_check.status if outcome.self_check is not None else None
             ),
@@ -1246,7 +1260,9 @@ class CaseExecutor:
         simulator_tokens: int = 0,
         judge_tokens: int = 0,
     ) -> None:
-        message = f"{type(exc).__name__}: {exc}"
+        message = redact_secrets(
+            f"{type(exc).__name__}: {exc}", current_secret_values_var.get()
+        )
         async with SessionLocal() as db:
             record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
             if record is None:

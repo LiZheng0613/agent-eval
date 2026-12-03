@@ -21,6 +21,7 @@ import type {
   DataSource,
   DataSourceKind,
   DatasetStatItem,
+  Environment,
   FactAtomView,
   FactStatItem,
   FactStatsOverview,
@@ -590,6 +591,8 @@ async function removeCaliber(item: Caliber): Promise<void> {
 
 // ---------------------------------------------------------------- 数据源
 const sources = ref<DataSource[]>([])
+const probeEnvironmentId = ref<number | null>(null)
+const probeEnvironments = ref<Environment[]>([])
 const editingSourceId = ref<number | null>(null)
 const sourceForm = reactive({
   code: '',
@@ -680,7 +683,9 @@ async function submitSource(): Promise<void> {
 async function probeSource(item: DataSource): Promise<void> {
   loading.value = true
   try {
-    const result = await api.dataSources.probe(item.id)
+    const result = await api.dataSources.probe(item.id, {
+      environment_id: probeEnvironmentId.value,
+    })
     if (result.ok) toast.success(`探活成功：${result.latency_ms ?? '—'} ms`)
     else toast.error(`探活失败：${result.message}`)
     await loadSources()
@@ -688,6 +693,15 @@ async function probeSource(item: DataSource): Promise<void> {
     toast.error(errorMessage(exc))
   } finally {
     loading.value = false
+  }
+}
+
+async function loadProbeEnvironments(): Promise<void> {
+  try {
+    const page = await api.environments.list({ is_active: true, page_size: 200 })
+    probeEnvironments.value = page.items
+  } catch {
+    probeEnvironments.value = []
   }
 }
 
@@ -1015,6 +1029,7 @@ watch(
 
 onMounted(() => {
   void loadActive()
+  void loadProbeEnvironments()
 })
 
 const topFacts = computed(() => factStats.value.filter((item) => item.passed < item.total).slice(0, 8))
@@ -1715,6 +1730,20 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             {{ editingSourceId !== null ? '保存修改' : '新增数据源' }}
           </button>
         </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-white px-3 py-2 text-xs text-slate-600">
+        <span class="font-medium text-slate-700">探活环境</span>
+        <select v-model.number="probeEnvironmentId" class="input !w-64 !py-1 text-xs">
+          <SelectButton />
+          <option :value="null">不注入环境变量</option>
+          <option v-for="env in probeEnvironments" :key="env.id" :value="env.id">
+            {{ env.name }}（{{ env.code }}）
+          </option>
+        </select>
+        <span class="text-[11px] text-slate-500">
+          数据源地址/鉴权含 <code v-pre>{{VAR}}</code> 时，用所选环境变量渲染后再探活。
+        </span>
       </div>
 
       <div class="card overflow-hidden">

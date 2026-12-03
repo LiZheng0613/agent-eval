@@ -907,6 +907,7 @@ async def get_execution_raw(
     return {
         "execution_id": record.id,
         "trace_uid": record.trace_uid,
+        "trace_expired": bool(getattr(record, "trace_expired", False)),
         "case_snapshot": record.case_snapshot or {},
         "turns": [
             {

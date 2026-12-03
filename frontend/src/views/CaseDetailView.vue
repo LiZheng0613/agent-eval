@@ -71,6 +71,9 @@ const canMarkGolden = computed(
 const canSubmitPromotion = computed(
   () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
 )
+const canSubmitTransfer = computed(
+  () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
+)
 const canPullUpstream = computed(
   () => auth.can('case_flow:pull') || workspace.can('case_flow:pull'),
 )
@@ -78,8 +81,8 @@ const canPullUpstream = computed(
 const upstreamDiffOpen = ref(false)
 const upstreamDiffLoading = ref(false)
 const upstreamDiff = ref<UpstreamDiffResult | null>(null)
-const upstreamSyncing = ref(false)
 const promotionSubmitting = ref(false)
+const transferSubmitting = ref(false)
 
 const caseId = computed(() => Number(route.params.id))
 
@@ -362,18 +365,24 @@ async function openUpstreamDiff(): Promise<void> {
   }
 }
 
-async function syncUpstream(): Promise<void> {
-  if (!upstreamDiff.value) return
-  upstreamSyncing.value = true
+async function submitTransferToDev(): Promise<void> {
+  if (!item.value) return
+  const ok = await confirm({
+    title: '下发用例给开发',
+    message: `将用例 ${item.value.code} 下发至 DEV，等待开发审批合入。`,
+    detail: '开发可在流转工作台查看字段 Diff、附加失败 Trace 并决定是否合入。',
+    confirmText: '提交下发',
+  })
+  if (!ok) return
+  transferSubmitting.value = true
   try {
-    await api.caseFlow.syncUpstream(upstreamDiff.value.dev_case_id)
-    upstreamDiffOpen.value = false
-    toast.success('已同步 QA 最新快照')
-    await refresh()
+    await api.caseFlow.submitTransfer({ source_case_ids: [item.value.id] })
+    toast.success('已提交 QA→DEV 下发单，等待开发审批')
+    await router.push({ name: 'promotions' })
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
-    upstreamSyncing.value = false
+    transferSubmitting.value = false
   }
 }
 
@@ -874,6 +883,14 @@ onBeforeUnmount(() => {
           @click="submitPromotion"
         >
           {{ promotionSubmitting ? '提交中…' : '申请晋级' }}
+        </button>
+        <button
+          v-if="item && isQaProject && canSubmitTransfer"
+          class="btn-ghost"
+          :disabled="transferSubmitting"
+          @click="submitTransferToDev"
+        >
+          {{ transferSubmitting ? '提交中…' : '下发用例给开发' }}
         </button>
         <button
           v-if="item && isQaProject && canMarkGolden"
@@ -1633,9 +1650,7 @@ onBeforeUnmount(() => {
       </div>
       <template #footer>
         <button class="btn-ghost" @click="upstreamDiffOpen = false">关闭</button>
-        <button class="btn-primary" :disabled="upstreamSyncing" @click="syncUpstream">
-          {{ upstreamSyncing ? '同步中…' : '用 QA 最新快照覆盖本地' }}
-        </button>
+        <span class="text-[11px] text-slate-500">直接覆盖已停用，请由 QA 在用例库发起「下发用例给开发」。</span>
       </template>
     </BaseModal>
   </div>

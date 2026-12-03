@@ -13,6 +13,7 @@ import type {
   AssetScope,
   ModelConfig,
   ModelRole,
+  PromptDomainCandidate,
   PromptListItem,
   PromptTemplate,
   PromptUsage,
@@ -25,10 +26,12 @@ import { parseJsonObject, templateTypeLabel } from '../utils/format'
 import { matchesAnyKeyword } from '../utils/search'
 import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
+import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
 
 const toast = useToastStore()
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 const confirm = useConfirm()
 
 const templates = ref<PromptListItem[]>([])
@@ -68,6 +71,25 @@ const forkOpen = ref(false)
 const forking = ref(false)
 const forkTarget = ref<PromptTemplate | PromptListItem | null>(null)
 const forkForm = reactive({ code: '', name: '', version: '' })
+
+const candidateOpen = ref(false)
+const candidatesLoading = ref(false)
+const candidates = ref<PromptDomainCandidate[]>([])
+const candidateKeyword = ref('')
+const adoptingId = ref<number | null>(null)
+
+// 与 PromptAssetCenter 的按钮可见性保持一致：QA 负责人或平台管理员可维护业务域共享层。
+const canManageDomain = computed(() => {
+  if (auth.isAdmin) return true
+  const stage = workspace.currentProject?.stage
+  return (
+    stage === 'QA' &&
+    (auth.can('project:manage') ||
+      workspace.can('project:manage') ||
+      auth.can('case_flow:promote_approve') ||
+      workspace.can('case_flow:promote_approve'))
+  )
+})
 
 const sandboxOpen = ref(false)
 const runningSandbox = ref(false)
@@ -310,6 +332,47 @@ async function publishToDomain(): Promise<void> {
   }
 }
 
+async function loadDomainCandidates(): Promise<void> {
+  candidatesLoading.value = true
+  try {
+    candidates.value = await api.prompts.domainCandidates({
+      keyword: candidateKeyword.value.trim() || undefined,
+    })
+  } catch (exc) {
+    candidates.value = []
+    toast.error(errorMessage(exc))
+  } finally {
+    candidatesLoading.value = false
+  }
+}
+
+function openDomainCandidates(): void {
+  candidateOpen.value = true
+  candidateKeyword.value = ''
+  void loadDomainCandidates()
+}
+
+async function adoptCandidate(candidate: PromptDomainCandidate): Promise<void> {
+  const ok = await confirm({
+    title: '采纳并发布至业务域共享',
+    message: `确认采纳 ${candidate.project_name || candidate.project_code || '对侧阶段'} 的「${candidate.name}」？`,
+    detail: '将把该调优稿作为新的业务域共享版本，DEV/QA 同域团队均可见。',
+    confirmText: '采纳发布',
+  })
+  if (!ok) return
+  adoptingId.value = candidate.id
+  try {
+    await api.prompts.publishToDomain(candidate.id, { overwrite_existing: true })
+    toast.success('已采纳并发布至业务域共享')
+    candidateOpen.value = false
+    await loadTemplates()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    adoptingId.value = null
+  }
+}
+
 async function submitCreate(): Promise<void> {
   if (!/^[A-Za-z0-9_-]+$/.test(createForm.code.trim())) {
     toast.error('模板编码只能包含字母、数字、下划线与短横线')
@@ -510,6 +573,9 @@ onMounted(() => {
       description="用户模拟器、LLM 裁判、AI 用例编写与失败追问自检模板的版本管理、引用影响分析与沙盒试跑。"
     >
       <template #actions>
+        <button v-if="canManageDomain" class="btn-ghost" @click="openDomainCandidates">
+          同域待沉淀
+        </button>
         <button v-if="auth.can('prompt:write')" class="btn-primary" @click="openCreate">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" d="M12 5v14M5 12h14" />
@@ -649,6 +715,69 @@ onMounted(() => {
         <button class="btn-primary" :disabled="forking" @click="submitFork">
           {{ forking ? '派生中…' : '确认派生' }}
         </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="candidateOpen"
+      title="同域待沉淀模板"
+      subtitle="同业务域 DEV 阶段的私有调优稿；采纳后写入 DOMAIN 共享层"
+      width="xl"
+    >
+      <div class="space-y-3">
+        <div class="flex gap-2">
+          <input
+            v-model="candidateKeyword"
+            class="input !py-1.5 text-xs"
+            placeholder="搜索编码 / 名称"
+            @keyup.enter="loadDomainCandidates"
+          />
+          <button class="btn-ghost btn-xs shrink-0" :disabled="candidatesLoading" @click="loadDomainCandidates">
+            查询
+          </button>
+        </div>
+        <div v-if="candidatesLoading" class="py-10 text-center text-sm text-slate-500">正在读取同域调优稿…</div>
+        <div v-else-if="candidates.length === 0" class="py-10 text-center text-sm text-slate-500">
+          暂无同域其他阶段可采纳的私有模板。
+        </div>
+        <div v-else class="max-h-[480px] overflow-auto rounded-xl border border-line">
+          <table class="table-shell">
+            <thead>
+              <tr>
+                <th class="th">模板</th>
+                <th class="th w-32">来源阶段</th>
+                <th class="th w-24">版本</th>
+                <th class="th w-32">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in candidates" :key="item.id">
+                <td class="td">
+                  <p class="font-mono text-xs text-indigo-600">{{ item.code }}</p>
+                  <p class="text-sm text-slate-800">{{ item.name }}</p>
+                  <p v-if="item.description" class="mt-0.5 text-[11px] text-slate-500">{{ item.description }}</p>
+                </td>
+                <td class="td text-xs text-slate-600">
+                  <span class="tag">{{ item.project_stage || '—' }}</span>
+                  <p class="mt-1 font-mono text-[10px] text-slate-500">{{ item.project_code || '—' }}</p>
+                </td>
+                <td class="td text-xs text-slate-600">v{{ item.current_version }}</td>
+                <td class="td">
+                  <button
+                    class="btn-primary btn-xs"
+                    :disabled="adoptingId === item.id"
+                    @click="adoptCandidate(item)"
+                  >
+                    {{ adoptingId === item.id ? '发布中…' : '采纳发布' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="candidateOpen = false">关闭</button>
       </template>
     </BaseModal>
 

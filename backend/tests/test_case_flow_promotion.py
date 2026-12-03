@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, project_context
-from billing_qa.core.exceptions import ForbiddenError
+from billing_qa.core.exceptions import ConflictError, ForbiddenError
 from billing_qa.core.permissions import ALL_PERMISSION_CODES
 from billing_qa.core.security import decode_access_token, hash_password
 from billing_qa.db.base import now
@@ -1062,3 +1062,155 @@ async def test_qa_to_dev_transfer_and_candidate_flow(projects: dict[str, int]) -
             await db.commit()
 
 
+
+async def test_promotion_withdraw_and_duplicate_guard(projects: dict[str, int]) -> None:
+    """B6：同一源用例禁止并发重复提单；发起方可撤回待审单。"""
+    suffix = uuid.uuid4().hex[:8]
+    dev_id = projects[DEV_CODE]
+    qa_id = projects[QA_CODE]
+    qa_owner_id, qa_owner = await _make_member_user(
+        f"qa_withdraw_{suffix}", qa_id, "PROJECT_OWNER"
+    )
+    case_ids: set[int] = set()
+    promotion_ids: set[int] = set()
+    try:
+        qa_case_id, _ = await _create_case(
+            qa_id,
+            code=f"QA-WITHDRAW-{suffix}",
+            name="撤回校验用例",
+            case_tier="QA_BASELINE",
+        )
+        case_ids.add(qa_case_id)
+
+        promotion = (
+            await service.submit_promotion(
+                qa_id, [qa_case_id], operator=qa_owner, note="待撤回"
+            )
+        )[0]
+        promotion_ids.add(promotion.id)
+
+        with pytest.raises(ConflictError):
+            await service.submit_promotion(
+                qa_id, [qa_case_id], operator=qa_owner, note="重复提交"
+            )
+
+        withdrawn = await service.withdraw_promotion(
+            promotion.id, project_id=qa_id, operator=qa_owner
+        )
+        assert withdrawn.status == "WITHDRAWN"
+
+        with pytest.raises(ConflictError):
+            await service.approve_promotion(
+                promotion.id,
+                project_id=dev_id,
+                reviewer=qa_owner,
+                comment="撤回后不应再可审批",
+            )
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(CasePromotion).where(CasePromotion.id.in_(promotion_ids))
+            )
+            await db.execute(
+                delete(CaseModel).where(CaseModel.id.in_(case_ids))
+            )
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == qa_owner_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == qa_owner_id))
+            await db.commit()
+
+
+async def test_promotion_evidence_trace_reads_cross_stage_by_uid(
+    projects: dict[str, int],
+) -> None:
+    """B5：目标项目审批人可按流转单受控读取对方空间 Trace，过期时优雅降级。"""
+    suffix = uuid.uuid4().hex[:8]
+    dev_id = projects[DEV_CODE]
+    qa_id = projects[QA_CODE]
+    trace_uid = f"trace-adopt-{suffix}"
+    qa_domain_id: int | None = None
+    case_id: int | None = None
+    promotion_id: int | None = None
+    execution_id: int | None = None
+    try:
+        case_id, case_code = await _create_case(
+            qa_id, code=f"QA-TRACE-{suffix}", name="跨阶段 Trace 用例"
+        )
+        async with open_bypass_session() as db:
+            qa_project = await db.get(Project, qa_id)
+            assert qa_project is not None
+            qa_domain_id = int(qa_project.domain_id)
+            missing_ref = f"p_{qa_id}/2026-01/t_adhoc/exec_999999999.json.zst"
+            record = ExecutionRecord(
+                project_id=qa_id,
+                trace_uid=trace_uid,
+                task_id=None,
+                case_id=case_id,
+                case_version=1,
+                case_snapshot={"code": case_code, "name": "跨阶段 Trace 用例"},
+                source="DEBUG",
+                status="FAIL",
+                pass_flag=False,
+                total_score=42.0,
+                attempt_no=1,
+                started_at=now(),
+                finished_at=now(),
+                trace_blob_ref=missing_ref,
+            )
+            db.add(record)
+            await db.flush()
+            db.add(
+                TurnTrace(
+                    project_id=qa_id,
+                    execution_id=record.id,
+                    turn_index=1,
+                    query="跨阶段问题",
+                    final_answer="跨阶段回答",
+                    trace_blob_ref=missing_ref,
+                )
+            )
+            promotion = CasePromotion(
+                domain_id=qa_domain_id,
+                source_project_id=qa_id,
+                target_project_id=dev_id,
+                source_case_id=case_id,
+                direction="QA_TO_DEV",
+                attached_trace_uid=trace_uid,
+                source_revision_version=1,
+                source_snapshot={"code": case_code, "name": "跨阶段 Trace 用例"},
+                action_type="UPDATE",
+                status="PENDING_REVIEW",
+                submitted_by="qa_owner",
+            )
+            db.add(promotion)
+            await db.flush()
+            execution_id = record.id
+            promotion_id = promotion.id
+            await db.commit()
+
+        evidence = await service.get_promotion_evidence_trace(
+            promotion_id, project_id=dev_id
+        )
+        assert evidence.project_code == QA_CODE
+        assert evidence.trace_uid == trace_uid
+        assert evidence.trace_expired is True
+        assert evidence.case_code == case_code
+        assert evidence.turns and evidence.turns[0]["query"] == "跨阶段问题"
+        assert evidence.turns[0]["final_answer"] == "跨阶段回答"
+    finally:
+        async with open_bypass_session() as db:
+            if promotion_id is not None:
+                await db.execute(
+                    delete(CasePromotion).where(CasePromotion.id == promotion_id)
+                )
+            if execution_id is not None:
+                await db.execute(
+                    delete(TurnTrace).where(TurnTrace.execution_id == execution_id)
+                )
+                await db.execute(
+                    delete(ExecutionRecord).where(ExecutionRecord.id == execution_id)
+                )
+            if case_id is not None:
+                await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()

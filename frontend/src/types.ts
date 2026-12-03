@@ -528,6 +528,12 @@ export interface PromptListItem {
   updated_at: string
 }
 
+export interface PromptDomainCandidate extends PromptListItem {
+  project_code: string | null
+  project_name: string | null
+  project_stage: string | null
+}
+
 export interface PromptUsageCase {
   id: number
   code: string
@@ -1076,6 +1082,29 @@ export interface CasePromotionDetail extends CasePromotion {
   source_snapshot: Record<string, unknown>
   target_snapshot: Record<string, unknown> | null
   diff: DiffChange[]
+}
+
+export interface PromotionEvidenceTrace {
+  promotion_id: number
+  execution_id: number | null
+  project_id: number | null
+  project_code: string | null
+  trace_uid: string | null
+  trace_expired: boolean
+  case_code: string | null
+  case_name: string | null
+  status: string | null
+  pass_flag: boolean | null
+  total_score: number | null
+  error_message: string | null
+  turns: Array<{
+    turn: number
+    query: string
+    final_answer: string | null
+    request: Record<string, unknown> | null
+    response: Record<string, unknown> | null
+  }>
+  note: string | null
 }
 
 export interface PromotionList {

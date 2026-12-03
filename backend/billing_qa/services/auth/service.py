@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1084,6 +1084,8 @@ async def list_audit_logs(
     success: bool | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
+    project_id: int | None = None,
+    domain_id: int | None = None,
 ) -> tuple[list[SysAuditLog], int]:
     filters = []
     if actor_id is not None:
@@ -1099,6 +1101,20 @@ async def list_audit_logs(
         filters.append(SysAuditLog.created_at >= date_from)
     if date_to is not None:
         filters.append(SysAuditLog.created_at <= date_to)
+    if project_id is not None or domain_id is not None:
+        # 与通知口径一致：当前项目流水 + 同业务域共享事件 + 平台级事件。
+        visibility = []
+        if project_id is not None:
+            visibility.append(SysAuditLog.project_id == project_id)
+        if domain_id is not None:
+            visibility.append(SysAuditLog.domain_id == domain_id)
+        visibility.append(
+            and_(
+                SysAuditLog.project_id.is_(None),
+                SysAuditLog.domain_id.is_(None),
+            )
+        )
+        filters.append(or_(*visibility))
 
     count_stmt = select(func.count()).select_from(SysAuditLog)
     stmt = select(SysAuditLog)

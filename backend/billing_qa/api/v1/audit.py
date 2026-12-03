@@ -7,7 +7,8 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_permission
+from billing_qa.core.authz import get_current_project, require_permission
+from billing_qa.core.context import current_domain_id_var, current_project_id_var
 from billing_qa.core.schedule_time import normalize_local
 from billing_qa.db.session import get_db
 from billing_qa.schemas.audit import AuditLogOut
@@ -17,7 +18,7 @@ from billing_qa.services.auth.service import list_audit_logs
 router = APIRouter(
     prefix="/audit-logs",
     tags=["审计日志"],
-    dependencies=[Depends(require_permission("audit:read"))],
+    dependencies=[Depends(get_current_project), Depends(require_permission("audit:read"))],
 )
 
 
@@ -43,6 +44,8 @@ async def list_audit_logs_api(
         success=success,
         date_from=normalize_local(date_from),
         date_to=normalize_local(date_to),
+        project_id=current_project_id_var.get(),
+        domain_id=current_domain_id_var.get(),
     )
     return Page(
         items=[AuditLogOut.model_validate(row, from_attributes=True) for row in rows],
