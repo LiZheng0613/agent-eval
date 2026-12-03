@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from billing_qa.core.crypto import decrypt_value
+from billing_qa.core.net_guard import assert_url_syntax
 from billing_qa.models.enums import DataSourceKind
 from billing_qa.services.capability.executors.base import (
     BaseCapabilityExecutor,
@@ -39,6 +40,8 @@ def build_executor(
         raise CapabilityExecutorError(
             "数据源未配置 endpoint_url", code="INVALID_REQUEST", status_code=422
         )
+    # P0-04：保存 / 执行前同步快速校验（非法 scheme、嵌入凭据、IP 字面量命中禁网段）
+    assert_url_syntax(endpoint, field="endpoint_url")
     auth = render_env_placeholders(raw_auth, variables)
     headers: dict[str, str] | None = None
     if isinstance(auth, dict):

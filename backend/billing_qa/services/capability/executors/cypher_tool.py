@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from billing_qa.core.logging import get_logger
+from billing_qa.core.net_guard import assert_url_allowed
 from billing_qa.services.capability.executors.base import (
     BaseCapabilityExecutor,
     CapabilityExecutorError,
@@ -48,29 +49,244 @@ _WRITE_KEYWORDS = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-#: 禁止通过 CALL 调用可写、动态执行、外部加载或管理类过程（兼容点号两侧空白与反引号解包后形式）
-_FORBIDDEN_CALL_PROC = re.compile(
-    r"\bCALL\s+(?:"
-    r"apoc\s*\.\s*(?:cypher|do|when|case|periodic|refactor|load|export|import|create|merge|atomic|trigger|ttl|schema|systemdb|custom|graph|nodes|path\s*\.\s*expandConfig)"
-    r"|dbms\s*\."
-    r"|db\s*\.\s*(?:createLabel|createProperty|createRelationshipType|index\s*\.\s*fulltext\s*\.\s*(?:create|drop))"
-    r")",
-    re.IGNORECASE,
-)
 _ALLOWED_STARTS = ("MATCH", "OPTIONAL MATCH", "RETURN", "WITH", "UNWIND", "CALL")
-_COMMENT_OR_LITERAL = re.compile(
-    r"/\*[\s\S]*?\*/"
-    r"|//[^\r\n]*"
-    r"|'(?:[^'\\]|\\.)*'"
-    r'|"(?:[^"\\]|\\.)*"'
+
+#: 查询文本长度上限（防止超大输入拖垮分词器与工具侧解析）
+MAX_QUERY_CHARS = 32 * 1024
+#: `CALL { ... }` 子查询最大嵌套深度
+MAX_CALL_SUBQUERY_DEPTH = 3
+
+#: 允许通过 CALL 调用的只读过程命名空间（默认拒绝：不在白名单内的一律 QUERY_FORBIDDEN）。
+#: 每项为「点分命名空间前缀」，匹配时忽略大小写与点两侧空白。
+_READONLY_PROCEDURE_NAMESPACES: tuple[str, ...] = (
+    # 内建只读过程
+    "db.index.query",
+    "db.index.fulltext.querynodes",
+    "db.index.fulltext.queryrelationships",
+    "db.index.vector.querynodes",
+    "db.index.vector.queryrelationships",
+    "db.index.list",
+    "db.labels",
+    "db.relationshipTypes",
+    "db.propertyKeys",
+    "dbms.components",
+    # 图遍历 / 路径（纯读）
+    "apoc.path.subgraphall",
+    "apoc.path.subgraphnodes",
+    "apoc.path.expandconfig",
+    "apoc.path.spanningtree",
+    "apoc.path.spanningtreeminmax",
+    "apoc.path.combine",
+    "apoc.path.resolve",
+    # 算法（纯计算，不写图）
+    "apoc.algo",
+    # 元数据读取（apoc.meta.nodes.* 为写操作，单独在下方阻断）
+    "apoc.meta",
+    # 纯函数工具（无副作用）
+    "apoc.text",
+    "apoc.number",
+    "apoc.date",
+    "apoc.time",
+    "apoc.temporal",
+    "apoc.map",
+    "apoc.coll",
+    "apoc.math",
+    "apoc.convert",
+    "apoc.hash",
+    "apoc.json",
+    "apoc.any",
+    "apoc.scoring",
+    "apoc.spatial",
+    "apoc.label",
+    "apoc.rel",
+    "apoc.node",
+    "apoc.version",
+    "apoc.help",
 )
-_BACKTICK_IDENT = re.compile(r"`((?:[^`]|``)*)`")
+#: 即使命中上述命名空间也必须阻断的高危子命名空间 / 过程
+_BLOCKED_PROCEDURE_NAMESPACES: tuple[str, ...] = (
+    "apoc.util",
+    "apoc.log",
+    "apoc.monitor",
+    "apoc.stats",
+    "apoc.cypher",
+    "apoc.do",
+    "apoc.when",
+    "apoc.case",
+    "apoc.periodic",
+    "apoc.export",
+    "apoc.load",
+    "apoc.import",
+    "apoc.create",
+    "apoc.merge",
+    "apoc.atomic",
+    "apoc.trigger",
+    "apoc.ttl",
+    "apoc.schema",
+    "apoc.systemdb",
+    "apoc.custom",
+    "apoc.graph",
+    "apoc.nodes",
+    "apoc.relationships",
+    "apoc.refactor",
+    "apoc.meta.nodes",
+    "apoc.path.create",
+    "apoc.path.createall",
+    "dbms.security",
+    "dbms.procedures",
+    "dbms.functions",
+    "db.index.fulltext.create",
+    "db.index.fulltext.drop",
+    "db.index.vector.create",
+    "db.index.vector.drop",
+    "db.index.create",
+    "db.index.drop",
+)
+_PROCEDURE_NAME_TOKEN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CALL_KEYWORD = re.compile(r"\bCALL\b", re.IGNORECASE)
+
+
+class _UnbalancedQueryError(ValueError):
+    """查询中存在未闭合的引号 / 反引号 / 块注释。"""
+
+
+def _scan_query(query: str) -> tuple[str, list[tuple[int, int]]]:
+    """单遍左到右状态机分词器（P0-02）。
+
+    一次遍历内按当前位置统一识别五类 token：
+
+    * ``/* ... *`` 块注释、``// ...`` 行注释 → 替换为空格；
+    * ``'...'`` / ``"..."`` 字符串（处理 ``\\'`` 转义与 ``''`` 双写）→ 替换为空格；
+    * `` `...` `` 反引号标识符（处理 ```` `` ```` 双写）→ 替换为安全占位符 ``_bt_``，
+      其内部字符绝不被视为注释 / 引号起点；同时记录原文区间供过程名校验解包。
+
+    未闭合的引号 / 反引号 / 块注释直接抛出 :class:`_UnbalancedQueryError`（fail-closed）。
+    """
+    out: list[str] = []
+    identifiers: list[tuple[int, int]] = []
+    i, n = 0, len(query)
+    while i < n:
+        ch = query[i]
+        nxt = query[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "*":
+            end = query.find("*/", i + 2)
+            if end == -1:
+                raise _UnbalancedQueryError("块注释 /* 未闭合")
+            out.append(" ")
+            i = end + 2
+            continue
+        if ch == "/" and nxt == "/":
+            newline = query.find("\n", i + 2)
+            out.append(" ")
+            i = n if newline == -1 else newline
+            continue
+        if ch in ("'", '"'):
+            j = i + 1
+            while True:
+                if j >= n:
+                    raise _UnbalancedQueryError("字符串字面量未闭合")
+                c = query[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == ch:
+                    if j + 1 < n and query[j + 1] == ch:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(" ")
+            i = j + 1
+            continue
+        if ch == "`":
+            j = i + 1
+            while True:
+                if j >= n:
+                    raise _UnbalancedQueryError("反引号标识符未闭合")
+                if query[j] == "`":
+                    if j + 1 < n and query[j + 1] == "`":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            identifiers.append((i + 1, j))
+            out.append(" _bt_ ")
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), identifiers
 
 
 def _strip_literals_and_comments(query: str) -> str:
-    """剔除注释与字符串字面量，并解包反引号标识符（不剔除），防止 `apoc`.`cypher`.`run` 绕过检测。"""
-    without_comments = _COMMENT_OR_LITERAL.sub(" ", query)
-    return _BACKTICK_IDENT.sub(lambda m: m.group(1).replace("``", "`"), without_comments)
+    """剔除注释与字符串字面量，反引号标识符替换为占位符（内容另行记录），防止绕过检测。"""
+    cleaned, _identifiers = _scan_query(query)
+    return cleaned
+
+
+def _resolve_call_procedure_names(query: str) -> list[str]:
+    """返回查询中所有 ``CALL <proc>`` 的过程名（反引号解包、小写、去空白），子查询 ``CALL {`` 记为空串。"""
+    cleaned, identifiers = _scan_query(query)
+    names: list[str] = []
+    # 清洗文本中的占位符按出现顺序对应 identifiers；建立占位符序号 → 内容
+    def _original_identifier(placeholder_ordinal: int) -> str:
+        start, end = identifiers[placeholder_ordinal]
+        return query[start:end].replace("``", "`")
+
+    for match in _CALL_KEYWORD.finditer(cleaned):
+        pos = match.end()
+        # 跳过空白
+        while pos < len(cleaned) and cleaned[pos].isspace():
+            pos += 1
+        if pos < len(cleaned) and cleaned[pos] == "{":
+            names.append("")  # CALL { ... } 子查询
+            continue
+        parts: list[str] = []
+        placeholder_ordinal = cleaned.count("_bt_", 0, pos)
+        try:
+            while True:
+                if cleaned.startswith("_bt_", pos):
+                    part = _original_identifier(placeholder_ordinal)
+                    placeholder_ordinal += 1
+                    pos += 4
+                else:
+                    token_match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", cleaned[pos:])
+                    if token_match is None:
+                        break
+                    part = token_match.group(0)
+                    pos += len(part)
+                parts.append(part)
+                # 允许点两侧空白
+                probe = pos
+                while probe < len(cleaned) and cleaned[probe].isspace():
+                    probe += 1
+                if probe < len(cleaned) and cleaned[probe] == ".":
+                    pos = probe + 1
+                    while pos < len(cleaned) and cleaned[pos].isspace():
+                        pos += 1
+                    continue
+                break
+        except IndexError as exc:
+            raise _forbidden("CALL 过程名包含无法解析的标识符") from exc
+        if not parts:
+            raise _forbidden("CALL 语句缺少过程名")
+        names.append(".".join(parts))
+    return names
+
+
+def _call_subquery_depth(cleaned: str) -> int:
+    """统计 `CALL {` 子查询的最大嵌套深度（近似：按花括号配对回退）。"""
+    depth = 0
+    max_depth = 0
+    for index, ch in enumerate(cleaned):
+        if ch == "{":
+            prefix = cleaned[max(0, index - 16) : index]
+            if re.search(r"\bCALL\s*$", prefix, re.IGNORECASE):
+                depth += 1
+                max_depth = max(max_depth, depth)
+        elif ch == "}" and depth > 0:
+            depth -= 1
+    return max_depth
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -80,31 +296,53 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _forbidden(
+    message: str,
+) -> CapabilityExecutorError:
+    return CapabilityExecutorError(message, code="QUERY_FORBIDDEN", status_code=403)
+
+
 def ensure_read_only(query: str) -> None:
     """拒绝任何写操作、管理语句与高危过程调用，防止取证通道被滥用。"""
     text = (query or "").strip()
     if not text:
         raise CapabilityExecutorError("查询语句为空", code="INVALID_REQUEST")
-    cleaned = _strip_literals_and_comments(text).strip()
+    if len(text) > MAX_QUERY_CHARS:
+        raise CapabilityExecutorError(
+            f"查询语句超过长度上限 {MAX_QUERY_CHARS} 字符", code="INVALID_REQUEST"
+        )
+    try:
+        cleaned, _identifiers = _scan_query(text)
+    except _UnbalancedQueryError as exc:
+        raise _forbidden(f"查询包含未闭合的引号 / 反引号 / 块注释: {exc}") from exc
+    cleaned = cleaned.strip()
     if not cleaned:
         raise CapabilityExecutorError("查询语句为空", code="INVALID_REQUEST")
     if _WRITE_KEYWORDS.search(cleaned):
-        raise CapabilityExecutorError(
-            "查询包含写操作关键字，已按只读策略拒绝", code="QUERY_FORBIDDEN", status_code=403
-        )
-    if _FORBIDDEN_CALL_PROC.search(cleaned):
-        raise CapabilityExecutorError(
-            "查询包含禁止调用的高危过程，已按只读策略拒绝",
-            code="QUERY_FORBIDDEN",
-            status_code=403,
-        )
+        raise _forbidden("查询包含写操作关键字，已按只读策略拒绝")
+    if _CALL_KEYWORD.search(cleaned):
+        depth = _call_subquery_depth(cleaned)
+        if depth > MAX_CALL_SUBQUERY_DEPTH:
+            raise _forbidden(
+                f"CALL {{ ... }} 子查询嵌套深度超过 {MAX_CALL_SUBQUERY_DEPTH} 层"
+            )
+        for name in _resolve_call_procedure_names(text):
+            if not name:
+                continue
+            lowered = name.lower()
+            if any(
+                lowered == blocked or lowered.startswith(blocked + ".")
+                for blocked in _BLOCKED_PROCEDURE_NAMESPACES
+            ):
+                raise _forbidden(f"禁止调用高危过程: {name}")
+            if not any(
+                lowered == allowed or lowered.startswith(allowed + ".")
+                for allowed in _READONLY_PROCEDURE_NAMESPACES
+            ):
+                raise _forbidden(f"过程 {name} 不在只读白名单内，已按只读策略拒绝")
     normalized_start = re.sub(r"\s+", " ", cleaned).upper()
     if not normalized_start.startswith(_ALLOWED_STARTS):
-        raise CapabilityExecutorError(
-            "查询必须以 MATCH / RETURN / WITH / UNWIND / CALL 开头",
-            code="QUERY_FORBIDDEN",
-            status_code=403,
-        )
+        raise _forbidden("查询必须以 MATCH / RETURN / WITH / UNWIND / CALL 开头")
 
 
 class CypherToolExecutor(BaseCapabilityExecutor):
@@ -196,7 +434,11 @@ class CypherToolExecutor(BaseCapabilityExecutor):
         params: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
     ) -> Any:
-        # TODO(security): SSRF allowlist validation for capability endpoint deferred until target integration.
+        # P0-04：真正发起网络请求前完整校验数据源目标（scheme / DNS / 放行网段）。
+        # 注入了自定义 transport（进程内 ASGITransport / MockTransport）时不产生真实网络
+        # 出口，跳过 DNS 校验；保存配置时的同步校验仍由 build_executor 负责。
+        if self.transport is None:
+            await assert_url_allowed(self.base_url, field="endpoint_url")
         timeout = httpx.Timeout(timeout_seconds or self.timeout_seconds)
         try:
             async with httpx.AsyncClient(
@@ -205,6 +447,8 @@ class CypherToolExecutor(BaseCapabilityExecutor):
                 timeout=timeout,
                 transport=self.transport,
                 verify=self.verify_ssl,
+                # 禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址
+                follow_redirects=False,
             ) as client:
                 response = await client.request(method, path, json=json, params=params)
         except httpx.TimeoutException as exc:

@@ -183,6 +183,12 @@ class Settings(BaseSettings):
     # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
     concurrency_slot_ttl_seconds: int = 90
 
+    # ---------- SSRF 防护（P0-04）----------
+    # 显式放行的内网网段 / 主机名（逗号分隔）。生产默认空 = 禁止一切 loopback/private/
+    # link-local 目标；开发/测试环境用于放行本地 mock server 或合法内网被测环境。
+    ssrf_allowlist_cidrs: str = ""
+    ssrf_allowlist_hosts: str = ""
+
     # ---------- LLM JSON 输出修复重试 ----------
     # 模型返回 200 但内容不是约定的标准化 JSON（Markdown 代码块 / 噪声 / 缺字段）时，
     # 额外携带纠错反馈重试的次数；总调用次数 = 1 + llm_json_retry_attempts。

@@ -244,6 +244,8 @@ class LLMClient:
                 limits=httpx.Limits(
                     max_connections=500, max_keepalive_connections=100
                 ),
+                # P0-04：禁止自动跟随重定向，避免请求被带到未校验的内网地址
+                follow_redirects=False,
             )
         return self._client
 
@@ -485,7 +487,9 @@ class LLMClient:
         base = self.opencode_base_url
         timeout = httpx.Timeout(max(self.model.timeout_seconds, 10.0), connect=15.0)
         params = self._opencode_params()
-        async with httpx.AsyncClient(timeout=timeout, auth=self._opencode_auth()) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout, auth=self._opencode_auth(), follow_redirects=False
+        ) as client:
             created = await client.post(
                 f"{base}/session", params=params, json=self._session_payload_v1()
             )
@@ -589,7 +593,9 @@ class LLMClient:
     ) -> LLMResult:
         base = self.opencode_base_url
         timeout = httpx.Timeout(max(self.model.timeout_seconds, 10.0), connect=15.0)
-        async with httpx.AsyncClient(timeout=timeout, auth=self._opencode_auth()) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout, auth=self._opencode_auth(), follow_redirects=False
+        ) as client:
             created = await client.post(f"{base}/api/session", json=self._session_payload())
             _ensure_ok(created, "创建 OpenCode 会话")
             created_data = _safe_json(created, "创建 OpenCode 会话")
@@ -758,7 +764,9 @@ class LLMClient:
     async def _opencode_health(self) -> None:
         base = self.opencode_base_url
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(10.0, connect=5.0), auth=self._opencode_auth()
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            auth=self._opencode_auth(),
+            follow_redirects=False,
         ) as client:
             errors: list[str] = []
             for path in ("/global/health", "/api/info"):

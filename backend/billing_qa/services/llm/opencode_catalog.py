@@ -175,7 +175,9 @@ async def fetch_opencode_catalog(
     params = {"location[directory]": directory} if directory else None
     timeout = httpx.Timeout(max(timeout_seconds, 5.0), connect=10.0)
 
-    async with httpx.AsyncClient(timeout=timeout, auth=_auth(username, password)) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout, auth=_auth(username, password), follow_redirects=False
+    ) as client:
         models_payload = await _get_json(
             client, f"{base}/api/model", params=params, action="读取模型列表"
         )

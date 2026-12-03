@@ -22,6 +22,12 @@ from billing_qa.core.config import settings
 from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.exceptions import TargetApiError
 from billing_qa.core.logging import get_logger
+from billing_qa.core.net_guard import (
+    assert_relative_path,
+    assert_url_allowed,
+    assert_url_syntax,
+    join_environment_url,
+)
 from billing_qa.models.environment import Environment
 from billing_qa.services.adapter.extraction import ExtractionContext, is_extraction_spec
 from billing_qa.services.adapter.extractor import (
@@ -135,12 +141,8 @@ class EnvContext:
 
     @property
     def chat_url(self) -> str:
-        path = self.api_path or ""
-        if path.startswith("http"):
-            return path
-        if path and not path.startswith("/"):
-            path = "/" + path
-        return f"{self.base_url}{path}"
+        # P0-04：api_path 只能是相对路径，禁止借绝对 URL 覆盖 base_url 的域名
+        return join_environment_url(self.base_url, self.api_path, field="api_path")
 
 
 class TargetApiAdapter:
@@ -148,6 +150,14 @@ class TargetApiAdapter:
 
     def __init__(self, env: EnvContext):
         self.env = env
+        # P0-04：构造即做同步快速校验（scheme / 嵌入凭据 / IP 字面量 / 相对路径），
+        # 完整 DNS 校验在真正发起请求前由 ensure_target_allowed() 完成。
+        assert_url_syntax(env.base_url, field="base_url")
+        assert_relative_path(env.health_path, field="health_path")
+        assert_relative_path(env.api_path, field="api_path")
+        if isinstance(env.pre_hook, dict):
+            assert_relative_path(env.pre_hook.get("path"), field="pre_hook.path")
+        self._target_checked = False
         self._token_loaded = False
         self._hook_variables: dict[str, str] = {}
         self._token_lock = asyncio.Lock()
@@ -230,30 +240,37 @@ class TargetApiAdapter:
         return httpx.AsyncClient(
             timeout=timeout,
             verify=verify,
+            # P0-04：禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址
+            follow_redirects=False,
             limits=httpx.Limits(
                 max_connections=500, max_keepalive_connections=100
             ),
         )
 
+    async def ensure_target_allowed(self) -> None:
+        """发起任何外发请求前完整校验目标主机（含 DNS 解析出的全部 IP）。"""
+        if self._target_checked:
+            return
+        await assert_url_allowed(self.env.base_url, field="base_url")
+        self._target_checked = True
+
     @contextlib.asynccontextmanager
     async def _reused_client(self) -> AsyncIterator[httpx.AsyncClient]:
         """多轮对话复用同一连接池：进入时懒加载，退出时不关闭。"""
+        await self.ensure_target_allowed()
         async with self._client_lock:
             if self._shared_client is None:
                 self._shared_client = self._client()
             client = self._shared_client
         yield client
 
-    def _join_url(self, path: str | None) -> str:
-        raw = str(path or "")
-        if raw.startswith(("http://", "https://")):
-            return raw
-        if raw and not raw.startswith("/"):
-            raw = "/" + raw
-        return f"{self.env.base_url}{raw}"
+    def _join_url(self, path: str | None, *, field: str = "path") -> str:
+        return join_environment_url(self.env.base_url, path, field=field)
 
     async def health_check(self) -> tuple[bool, int | None, float | None, str]:
-        url = self._join_url(self.env.health_path)
+        # 校验失败直接抛出 SSRFBlockedError（422），而不是被下方兜底成「探活失败」
+        await self.ensure_target_allowed()
+        url = self._join_url(self.env.health_path, field="health_path")
         headers: dict[str, str] = {}
         auth_header = basic_auth_header(self.env.basic_username, self.env.basic_password)
         if auth_header:
@@ -307,7 +324,7 @@ class TargetApiAdapter:
                 key.lower() == "authorization" for key in final_headers
             ):
                 final_headers["Authorization"] = auth_header
-            url = self._join_url(hook.get("path"))
+            url = self._join_url(hook.get("path"), field="pre_hook.path")
             method = str(hook.get("method") or "POST").upper()
             try:
                 if method == "GET":

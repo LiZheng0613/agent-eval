@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from billing_qa.core.net_guard import assert_relative_path, assert_url_syntax
 from billing_qa.schemas.common import ORMModel
 from billing_qa.services.adapter.extraction import validate_extractors
 
@@ -50,6 +51,12 @@ class PreHookConfig(BaseModel):
     token_jsonpath: str = "$.data.token"
     token_var: str = "auth_token"
     cache_seconds: int = 300
+
+    @field_validator("path")
+    @classmethod
+    def _check_path(cls, value: str) -> str:
+        # P0-04：前置接口路径只能是相对路径，禁止借绝对 URL 把鉴权请求发往其他主机
+        return str(assert_relative_path(value, field="pre_hook.path") or "")
 
     @field_validator("extract")
     @classmethod
@@ -171,7 +178,16 @@ class EnvironmentBase(BaseModel):
     def _check_url(cls, value: str) -> str:
         if not value.startswith(("http://", "https://")):
             raise ValueError("base_url 必须以 http:// 或 https:// 开头")
-        return value.rstrip("/")
+        normalized = value.rstrip("/")
+        # P0-04：保存时即拒绝非法 scheme / 嵌入凭据 / IP 字面量与 localhost 命中禁网段
+        assert_url_syntax(normalized, field="base_url")
+        return normalized
+
+    @field_validator("health_path", "api_path")
+    @classmethod
+    def _check_relative_path(cls, value: str) -> str:
+        # P0-04：路径字段只能是相对路径，禁止借绝对 URL 把请求发往其他主机
+        return str(assert_relative_path(value, field="路径字段") or "")
 
     @field_validator("extractors")
     @classmethod
@@ -222,7 +238,16 @@ class EnvironmentUpdate(BaseModel):
             return None
         if not value.startswith(("http://", "https://")):
             raise ValueError("base_url 必须以 http:// 或 https:// 开头")
-        return value.rstrip("/")
+        normalized = value.rstrip("/")
+        assert_url_syntax(normalized, field="base_url")
+        return normalized
+
+    @field_validator("health_path", "api_path")
+    @classmethod
+    def _check_relative_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return assert_relative_path(value, field="路径字段")
 
     @field_validator("api_method")
     @classmethod
