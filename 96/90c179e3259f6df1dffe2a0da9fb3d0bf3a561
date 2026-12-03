@@ -1,0 +1,54 @@
+docs/BENCH_DEPLOYMENT_PLAYBOOK.md
+  s_68c438536674ae::t_ed82de630bab7d 1-2,5-8,167,170-179,184-337,340-344
+  s_68c438536674ae::t_85123491707e86 338-339
+  s_68c438536674ae::t_d0f17710237744 166,168-169,180-183
+  s_68c438536674ae::t_f7e8917b97781f 3-4,9-165
+backend/serve_spa.py
+  s_bf76b7b35489dd::t_c2bfef0cdb8f08 1-51
+.gitignore
+  s_ec50df80702d03::t_55ef51d0907893 53-55
+backend/migrations/versions/ba49570acfbe_merge_query_perf_branch_into_mainline.py
+  s_bf76b7b35489dd::t_928d06bf7e8a07 1-27
+docs/MCP_DESIGN.md
+  s_d5d89c5f26e8e3::t_87ae41a2f2d128 355-413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.6",
+  "base_commit_sha": "9690c179e3259f6df1dffe2a0da9fb3d0bf3a561",
+  "prompts": {},
+  "sessions": {
+    "s_68c438536674ae": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dce8d36e2ffeJxO0JmLrqXGtS5",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    },
+    "s_bf76b7b35489dd": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dca8fa787ffeyxAAwGgVdr4yee",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    },
+    "s_d5d89c5f26e8e3": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dcb5edcf7ffepe7uaxKQMnV5Ug",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    },
+    "s_ec50df80702d03": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dc629c4e4ffdTIeOECmEF6avyc",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "l30013931 <lizheng123@h-partners.com>"
+    }
+  }
+}
