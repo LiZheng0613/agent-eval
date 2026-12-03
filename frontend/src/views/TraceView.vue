@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
-import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
+import { getToken, notifyAuthExpired, openWebSocket } from '../api/client'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusPill from '../components/StatusPill.vue'
@@ -398,65 +398,71 @@ function onVisibilityChange(): void {
 function connectSocket(id: number): void {
   const wsToken = getToken()
   if (socket || unmounted || !wsToken) return
-  try {
-    const ws = new WebSocket(buildWebSocketUrl(`/ws/executions/${id}`))
-    socket = ws
-    ws.onopen = () => {
-      if (socket !== ws) return
-      live.value = true
-      reconnectAttempts = 0
-      livePhase.value = { phase: null, turnIndex: null }
-      clearFallback()
-      startWatchdog()
-      // 服务端会立即发送 snapshot；按快照差异决定是否补拉，正常情况省一次全量请求。
-    }
-    ws.onmessage = (message) => {
-      if (socket !== ws) return
-      lastMessageAt = Date.now()
-      try {
-        const event = JSON.parse(String(message.data)) as ExecutionProgressEvent
-        applyExecutionEvent(event)
-      } catch {
-        // 忽略非 JSON 帧
-      }
-    }
-    ws.onerror = () => {
-      if (socket !== ws) return
-      try {
+  // P2-11：先申请一次性票据再握手，JWT 不再出现在 URL 中
+  void openWebSocket(`/ws/executions/${id}`)
+    .then((ws) => {
+      if (unmounted) {
         ws.close()
-      } catch {
-        // ignore
+        return
       }
-    }
-    ws.onclose = (event) => {
-      if (socket !== ws) return
-      clearWatchdog()
-      socket = null
-      live.value = false
-      // 鉴权失败 / 无权限 / 执行不存在时重连也不会成功，交给页面手动刷新或重新登录。
-      if (event.code === 4401) {
-        const latest = getToken()
-        if (latest && latest !== wsToken) {
-          reconnectAttempts = 0
-          connectSocket(id)
+      socket = ws
+      ws.onopen = () => {
+        if (socket !== ws) return
+        live.value = true
+        reconnectAttempts = 0
+        livePhase.value = { phase: null, turnIndex: null }
+        clearFallback()
+        startWatchdog()
+        // 服务端会立即发送 snapshot；按快照差异决定是否补拉，正常情况省一次全量请求。
+      }
+      ws.onmessage = (message) => {
+        if (socket !== ws) return
+        lastMessageAt = Date.now()
+        try {
+          const event = JSON.parse(String(message.data)) as ExecutionProgressEvent
+          applyExecutionEvent(event)
+        } catch {
+          // 忽略非 JSON 帧
+        }
+      }
+      ws.onerror = () => {
+        if (socket !== ws) return
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+      }
+      ws.onclose = (event) => {
+        if (socket !== ws) return
+        clearWatchdog()
+        socket = null
+        live.value = false
+        // 鉴权失败 / 无权限 / 执行不存在时重连也不会成功，交给页面手动刷新或重新登录。
+        if (event.code === 4401) {
+          const latest = getToken()
+          if (latest && latest !== wsToken) {
+            reconnectAttempts = 0
+            connectSocket(id)
+            return
+          }
+          notifyAuthExpired(wsToken)
+          clearFallback()
           return
         }
-        notifyAuthExpired(wsToken)
-        clearFallback()
-        return
+        if (event.code === 4403 || event.code === 4404) {
+          clearFallback()
+          return
+        }
+        scheduleReconnect()
+        scheduleFallback()
       }
-      if (event.code === 4403 || event.code === 4404) {
-        clearFallback()
-        return
-      }
+    })
+    .catch(() => {
+      live.value = false
       scheduleReconnect()
       scheduleFallback()
-    }
-  } catch {
-    live.value = false
-    scheduleReconnect()
-    scheduleFallback()
-  }
+    })
 }
 
 function scheduleReconnect(): void {

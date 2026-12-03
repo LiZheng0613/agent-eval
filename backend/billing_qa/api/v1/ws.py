@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconn
 from sqlalchemy import func, select
 
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import PermissionCode
@@ -34,6 +35,17 @@ _EXECUTION_WS_PERMS = (
     PermissionCode.EXECUTION_RETRY.value,
     PermissionCode.EXECUTION_ANNOTATE.value,
 )
+
+
+async def _resolve_ws_token(token: str | None, ticket: str | None) -> str | None:
+    """P2-11：优先用一次性票据兑换 JWT（票据消费即失效），过渡期仍兼容直接传 token。"""
+    if ticket:
+        exchanged = await control_store.consume_ws_ticket(ticket)
+        if exchanged:
+            return exchanged
+        # 提供了票据但无效：按无效凭证处理，不回退到 query token（避免降级绕过）
+        return None
+    return token
 
 
 async def _authenticate_ws(
@@ -152,10 +164,11 @@ async def _initial_event(
 async def task_list_socket(
     websocket: WebSocket,
     token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
     project_id: int | None = Query(default=None),
 ) -> None:
     """批量任务列表实时事件流：按项目隔离。"""
-    payload, error_code, user = await _authenticate_ws(token)
+    payload, error_code, user = await _authenticate_ws(await _resolve_ws_token(token, ticket))
     if error_code:
         # 先 accept 再以自定义关闭码关闭，确保浏览器收到精确的 4401/4403 而不是 1006
         await websocket.accept()
@@ -224,8 +237,9 @@ async def task_progress_socket(
     websocket: WebSocket,
     task_id: int,
     token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
 ) -> None:
-    payload, error_code, user = await _authenticate_ws(token)
+    payload, error_code, user = await _authenticate_ws(await _resolve_ws_token(token, ticket))
     if error_code:
         await websocket.accept()
         await websocket.close(code=error_code)
@@ -314,6 +328,7 @@ async def execution_progress_socket(
     websocket: WebSocket,
     execution_id: int,
     token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
 ) -> None:
     """单笔执行详情实时事件流。
 
@@ -321,7 +336,7 @@ async def execution_progress_socket(
     轮次增量，前端直接追加，不再为每一轮重拉整份执行详情。终态事件只携带
     结果摘要，详情页随后做一次最终对账补齐裁判 / 自检等大字段。
     """
-    payload, error_code, user = await _authenticate_ws(token)
+    payload, error_code, user = await _authenticate_ws(await _resolve_ws_token(token, ticket))
     if error_code:
         # 先 accept 再关闭，确保浏览器收到精确 4401/4403 而不是 1006
         await websocket.accept()

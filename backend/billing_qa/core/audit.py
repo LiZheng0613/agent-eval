@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.logging import get_logger
+from billing_qa.db.session import current_project_id, open_bypass_session
 from billing_qa.models.user import SysAuditLog
+
+logger = get_logger(__name__)
 
 
 def write_audit(
@@ -23,12 +30,16 @@ def write_audit(
     method: str | None = None,
     path: str | None = None,
     success: bool = True,
+    actor_id: int | None = None,
+    actor_username: str | None = None,
 ) -> SysAuditLog:
     row = SysAuditLog(
         project_id=project_id,
         domain_id=domain_id,
-        actor_id=user.id if user is not None else None,
-        actor_username=user.username if user is not None else "system",
+        actor_id=(user.id if user is not None else actor_id),
+        actor_username=(
+            user.username if user is not None else (actor_username or "system")
+        ),
         action=action,
         resource=resource,
         resource_id=str(resource_id),
@@ -39,3 +50,141 @@ def write_audit(
     )
     db.add(row)
     return row
+
+
+# ---------------------------------------------------------------------- #
+# 声明式写操作审计（P2-15）：任务 / 环境 / 工作空间的关键写接口统一落审计
+# ---------------------------------------------------------------------- #
+#: (路径正则, resource, action)。按顺序首个命中生效；未命中的写请求不审计。
+AUDITED_MUTATION_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"^/tasks/?$"), "task", "task.create"),
+    (re.compile(r"^/tasks/(\d+)/start$"), "task", "task.start"),
+    (re.compile(r"^/tasks/(\d+)/run-now$"), "task", "task.run_now"),
+    (re.compile(r"^/tasks/(\d+)/schedule$"), "task", "task.update_schedule"),
+    (re.compile(r"^/tasks/(\d+)/runtime-config$"), "task", "task.update_runtime_config"),
+    (re.compile(r"^/tasks/(\d+)/abort$"), "task", "task.abort"),
+    (re.compile(r"^/tasks/(\d+)/stop-plan$"), "task", "task.stop_plan"),
+    (re.compile(r"^/tasks/(\d+)/retry-failed$"), "task", "task.retry_failed"),
+    (re.compile(r"^/tasks/(\d+)/continue-rounds$"), "task", "task.continue_rounds"),
+    (re.compile(r"^/tasks/(\d+)/resume$"), "task", "task.resume"),
+    (re.compile(r"^/tasks/(\d+)/cases/retry$"), "task", "task.retry_cases"),
+    (re.compile(r"^/tasks/(\d+)/cases/\d+/retry$"), "task", "task.retry_case"),
+    (re.compile(r"^/tasks/(\d+)/?$"), "task", "task.write"),
+    (re.compile(r"^/environments/?$"), "environment", "environment.create"),
+    (re.compile(r"^/environments/(\d+)/variables$"), "environment", "environment.replace_variables"),
+    (re.compile(r"^/environments/(\d+)/archive$"), "environment", "environment.archive"),
+    (re.compile(r"^/environments/(\d+)/unarchive$"), "environment", "environment.unarchive"),
+    (re.compile(r"^/environments/(\d+)/?$"), "environment", "environment.write"),
+    (re.compile(r"^/workspaces/domains/?$"), "domain", "domain.create"),
+    (re.compile(r"^/workspaces/domains/(\d+)/?$"), "domain", "domain.write"),
+    (re.compile(r"^/workspaces/projects/?$"), "project", "project.create"),
+    (re.compile(r"^/workspaces/projects/(\d+)/?$"), "project", "project.write"),
+    (re.compile(r"^/workspaces/projects/(\d+)/members/?$"), "project_member", "project.member_add"),
+    (re.compile(r"^/workspaces/projects/(\d+)/members/\d+/?$"), "project_member", "project.member_write"),
+    (re.compile(r"^/workspaces/projects/(\d+)/tokens/?$"), "project_token", "project.token_create"),
+    (re.compile(r"^/workspaces/projects/(\d+)/tokens/\d+/?$"), "project_token", "project.token_revoke"),
+)
+
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def match_mutation_rule(method: str, path: str) -> tuple[str, str, str] | None:
+    """返回 (resource, resource_id, action)；非写请求或未登记路径返回 None。"""
+    if method.upper() not in MUTATING_METHODS:
+        return None
+    normalized = "/" + path.strip("/")
+    for pattern, resource, action in AUDITED_MUTATION_RULES:
+        match = pattern.match(normalized)
+        if match is None:
+            continue
+        resource_id = match.group(1) if match.lastindex else "-"
+        return resource, resource_id, action
+    return None
+
+
+async def record_mutation_audit(
+    *,
+    actor_id: int | None,
+    actor_username: str,
+    project_id: int | None,
+    resource: str,
+    resource_id: str,
+    action: str,
+    method: str,
+    path: str,
+    status_code: int,
+) -> None:
+    """独立事务写入审计；审计失败只记日志，绝不影响业务请求。"""
+    try:
+        async with open_bypass_session() as db:
+            write_audit(
+                db,
+                project_id=project_id,
+                user=None,
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                resource=resource,
+                resource_id=resource_id,
+                detail={"method": method, "status_code": status_code},
+                method=method,
+                path=path,
+                success=200 <= status_code < 400,
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("写操作审计落库失败 action=%s path=%s", action, path)
+
+
+def _actor_from_request(request: Any) -> tuple[int | None, str]:
+    """从 Bearer 令牌解析操作者（仅解码载荷，不做吊销 / DB 校验）。"""
+    header = str(request.headers.get("authorization") or "")
+    token = header[7:] if header.lower().startswith("bearer ") else ""
+    if not token:
+        return None, "anonymous"
+    payload_raw = token
+    try:
+        from billing_qa.core.security import decode_access_token
+
+        payload = decode_access_token(payload_raw)
+    except Exception:
+        return None, "anonymous"
+    subject = str(payload.get("sub") or "")
+    username = str(payload.get("username") or subject or "unknown")
+    actor_id = int(subject) if subject.isascii() and subject.isdigit() else None
+    return actor_id, username
+
+
+def _project_id_from_request(request: Any) -> int | None:
+    raw = str(request.headers.get("x-project-id") or "").strip()
+    return int(raw) if raw.isdigit() else None
+
+
+async def audit_mutation_middleware(request: Any, call_next: Any) -> Any:
+    """声明式写操作审计中间件：命中的写请求在响应后异步落一条 audit_log。"""
+    response = await call_next(request)
+    path = str(getattr(request.url, "path", "") or "")
+    method = str(request.method or "")
+    prefix = settings.api_prefix
+    if not path.startswith(prefix):
+        return response
+    relative = path[len(prefix) :]
+    rule = match_mutation_rule(method, relative)
+    if rule is None:
+        return response
+    resource, resource_id, action = rule
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    actor_id, actor_username = await asyncio.to_thread(_actor_from_request, request)
+    project_id = current_project_id() or _project_id_from_request(request)
+    await record_mutation_audit(
+        actor_id=actor_id,
+        actor_username=actor_username,
+        project_id=project_id,
+        resource=resource,
+        resource_id=resource_id,
+        action=action,
+        method=method,
+        path=relative,
+        status_code=status_code,
+    )
+    return response

@@ -9,9 +9,10 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from billing_qa.api.v1.router import api_router
+from billing_qa.core.audit import audit_mutation_middleware
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
     can_write_domain_var,
@@ -105,14 +106,21 @@ async def lifespan(app: FastAPI):
         logger.info("服务已关闭")
 
 
+def docs_urls_enabled() -> bool:
+    """P3-07：生产默认关闭匿名文档，可用 API_DOCS_ENABLED=true 显式开启；非生产始终开放。"""
+    return (not settings.is_production) or settings.api_docs_enabled
+
+
+_docs_enabled = docs_urls_enabled()
 app = FastAPI(
     title=settings.app_name,
     version="0.1.0",
     description="问账智能客服批量测试平台：批量回归、多轮对话模拟、白盒链路追踪与混合裁决。",
     lifespan=lifespan,
-    docs_url=f"{settings.api_prefix}/docs",
-    redoc_url=f"{settings.api_prefix}/redoc",
-    openapi_url=f"{settings.api_prefix}/openapi.json",
+    # P3-07：生产默认关闭匿名文档（可用 API_DOCS_ENABLED=true 显式开启）
+    docs_url=f"{settings.api_prefix}/docs" if _docs_enabled else None,
+    redoc_url=f"{settings.api_prefix}/redoc" if _docs_enabled else None,
+    openapi_url=f"{settings.api_prefix}/openapi.json" if _docs_enabled else None,
 )
 
 _cors_origins = settings.cors_origin_list
@@ -125,6 +133,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# P2-15：任务 / 环境 / 工作空间的关键写接口声明式审计（响应后独立事务落 audit_log）
+app.middleware("http")(audit_mutation_middleware)
 
 
 @app.middleware("http")
@@ -206,19 +216,24 @@ app.include_router(api_router, prefix=settings.api_prefix)
 
 
 @app.get("/docs", include_in_schema=False)
-async def docs_redirect() -> RedirectResponse:
-    """兼容旧链接：Swagger 文档已迁移到 /api/v1/docs。"""
+async def docs_redirect() -> Response:
+    """兼容旧链接：Swagger 文档已迁移到 /api/v1/docs（生产默认关闭）。"""
+    if not _docs_enabled:
+        return JSONResponse(status_code=404, content={"code": "NOT_FOUND", "message": "Not Found"})
     return RedirectResponse(url=f"{settings.api_prefix}/docs")
 
 
 @app.get("/redoc", include_in_schema=False)
-async def redoc_redirect() -> RedirectResponse:
-    """兼容旧链接：ReDoc 文档已迁移到 /api/v1/redoc。"""
+async def redoc_redirect() -> Response:
+    """兼容旧链接：ReDoc 文档已迁移到 /api/v1/redoc（生产默认关闭）。"""
+    if not _docs_enabled:
+        return JSONResponse(status_code=404, content={"code": "NOT_FOUND", "message": "Not Found"})
     return RedirectResponse(url=f"{settings.api_prefix}/redoc")
 
 
 @app.get("/health", tags=["系统"], summary="健康检查")
 async def health() -> dict:
+    """公开存活探针：仅返回 status，不暴露内部组件细节（详情见需鉴权的 /api/v1/ops/health）。"""
     from sqlalchemy import text
 
     db_ok = True
@@ -227,15 +242,7 @@ async def health() -> dict:
             await db.execute(text("SELECT 1"))
     except Exception:
         db_ok = False
-    redis_ok = await control_store.ping()
-    return {
-        "status": "ok" if db_ok else "degraded",
-        "app": settings.app_name,
-        "env": settings.app_env,
-        "db": "up" if db_ok else "down",
-        "redis": "up" if redis_ok else "fallback",
-        "logger": logging.getLevelName(logger.level),
-    }
+    return {"status": "ok" if db_ok else "degraded"}
 
 
 # MCP Streamable HTTP 端点（/mcp）。必须放在其余路由之后，内部子应用挂在

@@ -147,7 +147,10 @@ services:
     command:
       - sh
       - -c
-      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly no --save "" --requirepass "$${REDISCLI_AUTH}"'
+      # P2-09：开启 AOF 持久化并挂载数据卷，避免 Redis 重启丢失运行锁 / 控制位 / JWT 吊销表
+      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -301,6 +304,7 @@ services:
 volumes:
   pg_data:
   trace_data:
+  redis_data:
 
 networks:
   internal:

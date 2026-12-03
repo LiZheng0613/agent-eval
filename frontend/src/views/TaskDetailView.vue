@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useConfirm } from '../composables/useConfirm'
 import { useTaskEventStream } from '../composables/useTaskEventStream'
-import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
+import { getToken, notifyAuthExpired, openWebSocket } from '../api/client'
 import { matchesAnyKeyword } from '../utils/search'
 import EmptyState from '../components/EmptyState.vue'
 import MetricCard from '../components/MetricCard.vue'
@@ -642,63 +642,74 @@ function connectSocket(id: number): void {
   if (!wsToken) return
   if (socket && socketTaskId === id) return
   if (socket) disconnectSocket()
-  try {
-    const ws = new WebSocket(buildWebSocketUrl(`/ws/tasks/${id}`))
-    socket = ws
-    socketTaskId = id
-    ws.onopen = () => {
-      if (socket !== ws) return
-      live.value = true
-      reconnectAttempts = 0
-      // 建连/断线窗口内可能已经开始的新用例：补一次执行列表对账，
-      // 避免只看到完成事件、看不到「执行中」。
-      if (task.value?.id === id && Date.now() - lastExecutionLoadAt > 1500) {
-        void loadExecutions(id)
-      }
-    }
-    ws.onmessage = (message) => {
-      if (socket !== ws) return
-      try {
-        applyEvent(JSON.parse(String(message.data)) as TaskProgressEvent)
-      } catch {
-        // 忽略非 JSON 帧
-      }
-    }
-    ws.onerror = () => {
-      try {
+  // P2-11：先申请一次性票据再握手，JWT 不再出现在 URL 中
+  void openWebSocket(`/ws/tasks/${id}`)
+    .then((ws) => {
+      if (unmounted) {
         ws.close()
-      } catch {
-        // ignore
+        return
       }
-    }
-    ws.onclose = (event) => {
-      if (socket === ws) {
-        socket = null
-        socketTaskId = null
-        live.value = false
+      if (socket && socketTaskId === id) {
+        ws.close()
+        return
       }
-      if (event.code === 4401) {
-        const latest = getToken()
-        if (latest && latest !== wsToken) {
-          reconnectAttempts = 0
-          connectSocket(id)
+      if (socket) disconnectSocket()
+      socket = ws
+      socketTaskId = id
+      ws.onopen = () => {
+        if (socket !== ws) return
+        live.value = true
+        reconnectAttempts = 0
+        // 建连/断线窗口内可能已经开始的新用例：补一次执行列表对账，
+        // 避免只看到完成事件、看不到「执行中」。
+        if (task.value?.id === id && Date.now() - lastExecutionLoadAt > 1500) {
+          void loadExecutions(id)
+        }
+      }
+      ws.onmessage = (message) => {
+        if (socket !== ws) return
+        try {
+          applyEvent(JSON.parse(String(message.data)) as TaskProgressEvent)
+        } catch {
+          // 忽略非 JSON 帧
+        }
+      }
+      ws.onerror = () => {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+      }
+      ws.onclose = (event) => {
+        if (socket === ws) {
+          socket = null
+          socketTaskId = null
+          live.value = false
+        }
+        if (event.code === 4401) {
+          const latest = getToken()
+          if (latest && latest !== wsToken) {
+            reconnectAttempts = 0
+            connectSocket(id)
+            return
+          }
+          notifyAuthExpired(wsToken)
           return
         }
-        notifyAuthExpired(wsToken)
-        return
+        if (event.code === 4403) return
+        if (event.code === 4404) {
+          // 任务被清理 / 删除：刷新根详情进入“不存在”态，不再重连。
+          void loadRoot()
+          return
+        }
+        scheduleReconnect()
       }
-      if (event.code === 4403) return
-      if (event.code === 4404) {
-        // 任务被清理 / 删除：刷新根详情进入“不存在”态，不再重连。
-        void loadRoot()
-        return
-      }
+    })
+    .catch(() => {
+      live.value = false
       scheduleReconnect()
-    }
-  } catch {
-    live.value = false
-    scheduleReconnect()
-  }
+    })
 }
 
 function scheduleReconnect(): void {

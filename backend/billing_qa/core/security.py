@@ -23,7 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
-from billing_qa.core.control_store import control_store
+from billing_qa.core.control_store import ControlStoreError, control_store
+from billing_qa.core.exceptions import AppError
 from billing_qa.core.permissions import ALL_PERMISSION_CODES, SYSTEM_ADMIN_CODE
 from billing_qa.db.base import now as db_now
 from billing_qa.db.session import SessionLocal, get_db
@@ -50,9 +51,28 @@ def hash_api_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+#: 密码策略：最小长度与 bcrypt 最大字节数（超过 72 字节会被 bcrypt 静默截断，必须显式拒绝）
+PASSWORD_MIN_LENGTH = 8
+PASSWORD_MAX_BYTES = 72
+
+
+def validate_password_strength(password: str) -> str:
+    """校验密码策略：长度 ≥ 8 且 UTF-8 字节数 ≤ 72；不满足抛 ValueError（Schema 层转 422）。"""
+    value = (password or "").strip()
+    if len(value) < PASSWORD_MIN_LENGTH:
+        raise ValueError(f"密码长度不能少于 {PASSWORD_MIN_LENGTH} 位")
+    if len(value.encode("utf-8")) > PASSWORD_MAX_BYTES:
+        raise ValueError(
+            f"密码过长：UTF-8 编码后不能超过 {PASSWORD_MAX_BYTES} 字节（约 {PASSWORD_MAX_BYTES // 3} 个汉字）"
+        )
+    return value
+
+
 def hash_password(password: str) -> str:
-    """bcrypt 哈希；调用方应限制密码长度不超过 72 字节。"""
-    return bcrypt.hashpw(password.encode("utf-8")[:72], bcrypt.gensalt(rounds=12)).decode(
+    """bcrypt 哈希；超过 72 字节直接拒绝，避免静默截断。"""
+    if len(password.encode("utf-8")) > PASSWORD_MAX_BYTES:
+        raise ValueError("密码超过 bcrypt 72 字节上限")
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode(
         "utf-8"
     )
 
@@ -434,8 +454,16 @@ async def _resolve_token_user(db: AsyncSession, payload: dict) -> CurrentUser:
             raise _unauthorized("访问令牌已过期，请重新登录")
 
     jti = payload.get("jti")
-    if isinstance(jti, str) and jti and await control_store.is_jti_revoked(jti):
-        raise _unauthorized("登录状态已失效，请重新登录")
+    if isinstance(jti, str) and jti:
+        try:
+            revoked = await control_store.is_jti_revoked(jti)
+        except ControlStoreError as exc:
+            # P2-09：生产环境 Redis 不可用时 fail-closed（503），不得放行已吊销 Token
+            raise AppError(
+                "认证服务暂不可用，请稍后重试", code="AUTH_STORE_UNAVAILABLE", status_code=503
+            ) from exc
+        if revoked:
+            raise _unauthorized("登录状态已失效，请重新登录")
 
     subject = str(payload.get("sub") or "")
     if not subject:
