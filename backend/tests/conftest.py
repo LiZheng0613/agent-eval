@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -18,6 +19,27 @@ os.environ.setdefault("DEFAULT_PROJECT_CODE", "ask-bill-dev")
 os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# pytest-asyncio 使用 session 级事件循环，但不少同步测试通过 asyncio.run 跑协程；
+# asyncio.run 退出时会把当前事件循环置空，导致后续异步测试/会话级 fixture 跨 loop。
+# 这里包装 asyncio.run，在调用结束后恢复调用前的事件循环。
+_ORIGINAL_ASYNCIO_RUN = asyncio.run
+
+
+def _run_preserving_event_loop(coro, **kwargs):
+    policy = asyncio.get_event_loop_policy()
+    try:
+        current = policy.get_event_loop()
+    except RuntimeError:
+        current = None
+    try:
+        return _ORIGINAL_ASYNCIO_RUN(coro, **kwargs)
+    finally:
+        if current is not None and not current.is_closed():
+            asyncio.set_event_loop(current)
+
+
+asyncio.run = _run_preserving_event_loop
 
 _DEFAULT_PROJECT_ID: int | None = None
 _DEFAULT_PROJECT_RESOLVED = False

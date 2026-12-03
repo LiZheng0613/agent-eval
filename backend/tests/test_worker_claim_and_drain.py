@@ -608,15 +608,17 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
     project_a_id: int | None = None
     project_b_id: int | None = None
     case_id: int | None = None
+    task_ids: list[int] = []
+    original_limit: int | None = None
     execution_ids: list[int] = []
     holders = ["other-worker:1", "other-worker:2"]
     try:
         async with open_bypass_session() as db:
             project_a = (
-                await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+                await db.execute(select(Project).where(Project.code == "ask-cause-dev"))
             ).scalar_one()
             project_b = (
-                await db.execute(select(Project).where(Project.code == "ask-bill-qa"))
+                await db.execute(select(Project).where(Project.code == "ask-cause-qa"))
             ).scalar_one()
             project_a_id, project_b_id = int(project_a.id), int(project_b.id)
             case = TestCase(
@@ -630,11 +632,35 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
             db.add(case)
             await db.flush()
             case_id = int(case.id)
+            task_a = BatchTask(
+                project_id=project_a_id,
+                code=f"FAIR-A-{uuid.uuid4().hex[:8]}",
+                name="公平抢占任务 A",
+                status="RUNNING",
+                control_state="RUNNING",
+                case_ids=[case_id],
+                total_cases=12,
+                concurrency=20,
+            )
+            task_b = BatchTask(
+                project_id=project_b_id,
+                code=f"FAIR-B-{uuid.uuid4().hex[:8]}",
+                name="公平抢占任务 B",
+                status="RUNNING",
+                control_state="RUNNING",
+                case_ids=[case_id],
+                total_cases=1,
+                concurrency=20,
+            )
+            db.add_all([task_a, task_b])
+            await db.flush()
+            task_ids = [int(task_a.id), int(task_b.id)]
             for _ in range(12):
                 record = ExecutionRecord(
                     project_id=project_a_id,
                     project_stage="DEV",
                     trace_uid=str(uuid.uuid4()),
+                    task_id=int(task_a.id),
                     case_id=case_id,
                     case_version=1,
                     source="BATCH",
@@ -648,6 +674,7 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
                 project_id=project_b_id,
                 project_stage="QA",
                 trace_uid=str(uuid.uuid4()),
+                task_id=int(task_b.id),
                 case_id=case_id,
                 case_version=1,
                 source="BATCH",
@@ -657,6 +684,7 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
             )
             db.add(b_record)
             execution_ids.append(b_record)
+            original_limit = int(project_a.max_concurrency)
             project_a.max_concurrency = 2
             await db.commit()
             b_execution_id = int(b_record.id)
@@ -666,7 +694,9 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
             assert await control_store.acquire_concurrency_slot(
                 "project", project_a_id, 2, 60, holder
             )
-        claims = await claim_batch("fair-worker", stage_filter="ALL", limit=1)
+        claims = await claim_batch(
+            "fair-worker", stage_filter="ALL", limit=1, task_ids=task_ids
+        )
         assert [item.id for item in claims] == [b_execution_id]
     finally:
         for holder in holders:
@@ -675,6 +705,10 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
                     "project", project_a_id, holder
                 )
         async with open_bypass_session() as db:
+            if original_limit is not None and project_a_id is not None:
+                project = await db.get(Project, project_a_id)
+                if project is not None:
+                    project.max_concurrency = original_limit
             if execution_ids:
                 await db.execute(
                     delete(ExecutionRecord).where(
@@ -682,6 +716,10 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
                             [int(item.id) for item in execution_ids]
                         )
                     )
+                )
+            if task_ids:
+                await db.execute(
+                    delete(BatchTask).where(BatchTask.id.in_(task_ids))
                 )
             if case_id is not None:
                 await db.execute(delete(TestCase).where(TestCase.id == case_id))
@@ -703,11 +741,12 @@ async def test_claim_batch_commit_error_releases_redis_slots(
     project_id: int | None = None
     execution_id: int | None = None
     case_id: int | None = None
+    task_id: int | None = None
     original_commit = AsyncSession.commit
     try:
         async with open_bypass_session() as db:
             project = (
-                await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+                await db.execute(select(Project).where(Project.code == "ask-cause-dev"))
             ).scalar_one()
             project_id = int(project.id)
             case = TestCase(
@@ -721,10 +760,24 @@ async def test_claim_batch_commit_error_releases_redis_slots(
             db.add(case)
             await db.flush()
             case_id = int(case.id)
+            task = BatchTask(
+                project_id=project_id,
+                code=f"LEAK-T-{uuid.uuid4().hex[:8]}",
+                name="槽位泄漏任务",
+                status="RUNNING",
+                control_state="RUNNING",
+                case_ids=[case_id],
+                total_cases=1,
+                concurrency=10,
+            )
+            db.add(task)
+            await db.flush()
+            task_id = int(task.id)
             record = ExecutionRecord(
                 project_id=project_id,
                 project_stage="DEV",
                 trace_uid=str(uuid.uuid4()),
+                task_id=task_id,
                 case_id=case_id,
                 case_version=1,
                 source="BATCH",
@@ -741,11 +794,18 @@ async def test_claim_batch_commit_error_releases_redis_slots(
 
         monkeypatch.setattr(AsyncSession, "commit", _boom)
         with pytest.raises(RuntimeError):
-            await claim_batch("leak-worker", stage_filter="DEV", limit=1)
+            await claim_batch(
+                "leak-worker",
+                stage_filter="DEV",
+                limit=1,
+                task_ids=[task_id] if task_id is not None else None,
+            )
         monkeypatch.setattr(AsyncSession, "commit", original_commit)
 
+        # 只校验本 Worker 借出的槽位已归还；项目可能还有其它测试遗留的 holder。
         slot_key = control_store._slot_key("project", project_id)
-        assert not control_store._local_slots.get(slot_key)
+        holders = control_store._local_slots.get(slot_key, {})
+        assert not any(holder.startswith("leak-worker:") for holder in holders)
     finally:
         monkeypatch.setattr(AsyncSession, "commit", original_commit)
         async with open_bypass_session() as db:
@@ -753,6 +813,8 @@ async def test_claim_batch_commit_error_releases_redis_slots(
                 await db.execute(
                     delete(ExecutionRecord).where(ExecutionRecord.id == execution_id)
                 )
+            if task_id is not None:
+                await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
             if case_id is not None:
                 await db.execute(delete(TestCase).where(TestCase.id == case_id))
             await db.commit()

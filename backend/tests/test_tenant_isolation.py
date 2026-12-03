@@ -11,11 +11,14 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 import pytest
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.ws import _authenticate_ws, _authorize_ws_project
 from billing_qa.core.config import settings
@@ -60,6 +63,18 @@ async def _project_ids() -> tuple[int, int]:
         b = await db.scalar(select(Project.id).where(Project.code == PROJECT_B))
     assert a and b
     return int(a), int(b)
+
+
+@asynccontextmanager
+async def _bypass_db() -> AsyncIterator[AsyncSession]:
+    """受控 bypass 会话：同步 project_context + 异步 SessionLocal。"""
+    stack = AsyncExitStack()
+    stack.enter_context(project_context(None, None, True))
+    db = await stack.enter_async_context(SessionLocal())
+    try:
+        yield db
+    finally:
+        await stack.aclose()
 
 
 @pytest.fixture(scope="module")
@@ -414,7 +429,7 @@ async def _login(client: httpx.AsyncClient, username: str, password: str) -> dic
 async def _make_project_user(
     username: str, project_id: int, role_code: str
 ) -> tuple[int, str]:
-    async with project_context(None, None, True), SessionLocal() as db:
+    async with _bypass_db() as db:
         role = (
             await db.execute(select(SysRole).where(SysRole.code == role_code))
         ).scalar_one()
@@ -472,7 +487,7 @@ async def test_viewer_cannot_create_or_update_cases(tenant_fixture: dict) -> Non
                 )
                 assert updated.status_code == 403, updated.text
     finally:
-        async with project_context(None, None, True), SessionLocal() as db:
+        async with _bypass_db() as db:
             await db.execute(
                 delete(ProjectMember).where(ProjectMember.user_id == user_id)
             )
@@ -487,7 +502,7 @@ async def test_maintainer_cannot_escalate_project_members() -> None:
         f"tenant_maint_{suffix}", project_a, "PROJECT_MAINTAINER"
     )
     try:
-        async with project_context(None, None, True), SessionLocal() as db:
+        async with _bypass_db() as db:
             member_id = await db.scalar(
                 select(ProjectMember.id).where(
                     ProjectMember.project_id == project_a,
@@ -507,7 +522,7 @@ async def test_maintainer_cannot_escalate_project_members() -> None:
                 )
                 assert resp.status_code == 403, resp.text
     finally:
-        async with project_context(None, None, True), SessionLocal() as db:
+        async with _bypass_db() as db:
             await db.execute(
                 delete(ProjectMember).where(ProjectMember.user_id == user_id)
             )
@@ -518,7 +533,7 @@ async def test_maintainer_cannot_escalate_project_members() -> None:
 async def test_duplicate_domain_stage_project_rejected() -> None:
     suffix = uuid.uuid4().hex[:8]
     project_a, _project_b = await _project_ids()
-    async with project_context(None, None, True), SessionLocal() as db:
+    async with _bypass_db() as db:
         domain_id = await db.scalar(
             select(Project.domain_id).where(Project.id == project_a)
         )
@@ -610,7 +625,7 @@ async def test_domain_deactivation_blocks_project_and_pat(
     tenant_fixture: dict,
 ) -> None:
     project_a, _project_b = await _project_ids()
-    async with project_context(None, None, True), SessionLocal() as db:
+    async with _bypass_db() as db:
         domain_id = await db.scalar(
             select(Project.domain_id).where(Project.id == project_a)
         )
@@ -680,7 +695,7 @@ async def test_member_removal_revokes_pat(tenant_fixture: dict) -> None:
                 admin = await _login(
                     client, settings.admin_username, settings.admin_password
                 )
-                async with project_context(None, None, True), SessionLocal() as db:
+                async with _bypass_db() as db:
                     member_id = await db.scalar(
                         select(ProjectMember.id).where(
                             ProjectMember.project_id == project_a,
@@ -698,7 +713,7 @@ async def test_member_removal_revokes_pat(tenant_fixture: dict) -> None:
                 )
                 assert rejected.status_code == 401, rejected.text
 
-                async with project_context(None, None, True), SessionLocal() as db:
+                async with _bypass_db() as db:
                     revoked = await db.scalar(
                         select(SysApiToken.revoked_at).where(
                             SysApiToken.user_id == owner_id,
@@ -707,7 +722,7 @@ async def test_member_removal_revokes_pat(tenant_fixture: dict) -> None:
                     )
                     assert revoked is not None
     finally:
-        async with project_context(None, None, True), SessionLocal() as db:
+        async with _bypass_db() as db:
             await db.execute(
                 delete(SysApiToken).where(SysApiToken.user_id == owner_id)
             )
@@ -724,7 +739,7 @@ async def test_personal_environment_idor(tenant_fixture: dict) -> None:
     other_id, other_name = await _make_project_user(
         f"tenant_env_other_{suffix}", project_a, "PROJECT_VIEWER"
     )
-    async with project_context(None, None, True), SessionLocal() as db:
+    async with _bypass_db() as db:
         env = Environment(
             project_id=project_a,
             code=f"TENANT-PERSONAL-{suffix}",
@@ -753,7 +768,7 @@ async def test_personal_environment_idor(tenant_fixture: dict) -> None:
                     response = await client.request(method, path, headers=headers)
                     assert response.status_code == 403, response.text
     finally:
-        async with project_context(None, None, True), SessionLocal() as db:
+        async with _bypass_db() as db:
             await db.execute(delete(Environment).where(Environment.id == env_id))
             await db.execute(
                 delete(ProjectMember).where(ProjectMember.user_id == other_id)
@@ -769,7 +784,7 @@ async def test_notifications_hide_platform_admin_events(
     suffix = uuid.uuid4().hex[:8]
     platform_resource = f"platform-only-{suffix}"
     project_resource = f"project-only-{suffix}"
-    async with project_context(None, None, True), SessionLocal() as db:
+    async with _bypass_db() as db:
         db.add_all(
             [
                 SysAuditLog(
@@ -811,7 +826,7 @@ async def test_notifications_hide_platform_admin_events(
                 assert platform_resource not in resource_ids
                 assert project_resource in resource_ids
     finally:
-        async with project_context(None, None, True), SessionLocal() as db:
+        async with _bypass_db() as db:
             await db.execute(
                 delete(SysAuditLog).where(
                     SysAuditLog.resource_id.in_(

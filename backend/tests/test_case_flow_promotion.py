@@ -512,9 +512,22 @@ async def test_case_promotion_rls_visible_to_both_projects(
     promotion_id = promotions[0].id
     promotion_ids.add(promotion_id)
 
+    async with open_bypass_session() as db:
+        domain_map = {
+            int(row[0]): int(row[1])
+            for row in (
+                await db.execute(
+                    select(Project.id, Project.domain_id).where(
+                        Project.id.in_([dev_id, qa_id, other_id])
+                    )
+                )
+            ).all()
+        }
     for project_id, expected in ((dev_id, 1), (qa_id, 1), (other_id, 0)):
         stage = "QA" if project_id == qa_id else "DEV"
-        with project_context(project_id, stage):
+        with project_context(
+            project_id, stage, domain_id=domain_map[project_id]
+        ):
             async with SessionLocal() as db:
                 count = await db.scalar(
                     select(func.count())
