@@ -311,9 +311,15 @@ function switchProject(code: string): void {
               @click.stop="projectMenuOpen = !projectMenuOpen"
             >
               <div
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-[13px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(79,70,229,0.9)]"
+                class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-[13px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(79,70,229,0.9)]"
               >
                 A
+                <span
+                  v-if="workspace.currentProject"
+                  class="absolute -bottom-1 -right-1 rounded-full border border-white bg-white px-1 text-[7px] font-bold leading-[11px] text-slate-600 shadow-sm"
+                >
+                  {{ workspace.currentProject.stage === 'QA' ? 'Q' : 'D' }}
+                </span>
               </div>
               <div class="min-w-0 flex-1 max-xl:hidden">
                 <p class="truncate text-[13px] font-semibold leading-tight tracking-[-0.02em] text-ink">
