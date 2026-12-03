@@ -134,6 +134,10 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         nullable=False,
         comment="孤儿回收次数；达到上限收口 WORKER_LOST",
     )
+    not_before: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        comment="最早可认领时间（自动重试退避），NULL 表示立即可认领",
+    )
     project_stage: Mapped[str | None] = mapped_column(
         String(16), comment="冗余项目阶段 DEV/QA，支持单表抢占免 JOIN"
     )

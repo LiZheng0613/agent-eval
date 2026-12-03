@@ -13,6 +13,7 @@ import redis.asyncio as aioredis
 
 from billing_qa.core.config import settings
 from billing_qa.core.logging import get_logger
+from billing_qa.core.rate_limiter import QpsLimiter
 
 logger = get_logger(__name__)
 
@@ -94,6 +95,31 @@ end
 return 0
 """
 
+# 任务级令牌桶（P1-03）：HASH 保存剩余令牌与上次补充时刻，按 rate 匀速补充、burst 封顶。
+_QPS_TOKEN_SCRIPT = """
+local now = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local burst = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(data[1])
+local ts = tonumber(data[2])
+if tokens == nil or ts == nil then
+    tokens = burst
+    ts = now
+end
+local delta = math.max(0, now - ts) / 1000.0
+tokens = math.min(burst, tokens + delta * rate)
+local allowed = 0
+if tokens >= 1 then
+    tokens = tokens - 1
+    allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return allowed
+"""
+
 
 class ControlStoreError(RuntimeError):
     """Redis 瞬时通信异常（用于区分「锁已易主」与「网络抖动」）。"""
@@ -116,6 +142,8 @@ class ControlStore:
         self._revoked_jtis: OrderedDict[str, float] = OrderedDict()
         # 进程内并发槽位：slot_key -> {holder: 过期 monotonic 秒}
         self._local_slots: dict[str, dict[str, float]] = {}
+        # 进程内任务级 QPS 令牌桶（Redis 不可用时的降级）：task_id -> QpsLimiter
+        self._local_qps: dict[int, Any] = {}
         # 进程内唤醒信号计数（Redis 不可用时的兜底）
         self._local_wakes: dict[str, int] = {}
         self._connected = False
@@ -484,6 +512,33 @@ class ControlStore:
                 self._connected = False
                 logger.warning("发布 Redis 队列唤醒失败: %s", exc)
         self._local_wakes[key] = self._local_wakes.get(key, 0) + signals
+
+    async def acquire_qps_token(self, task_id: int, qps_limit: float) -> bool:
+        """任务级令牌桶：拿到令牌返回 True，否则 False（调用方稍后重试）。
+
+        Redis 模式用 Lua 原子补充 / 扣减；burst=1 保证任务整体 QPS 不超过配置值。
+        Redis 不可用时降级为进程内 ``QpsLimiter``（按 task_id 隔离）。
+        """
+        if qps_limit is None or float(qps_limit) <= 0:
+            return True
+        rate = max(float(qps_limit), 0.001)
+        key = self._key(int(task_id), "qps")
+        if self._redis is not None:
+            try:
+                allowed = await self._redis.eval(
+                    _QPS_TOKEN_SCRIPT, 1, key, int(time.time() * 1000), rate, 1, 60_000
+                )
+                self._connected = True
+                return bool(allowed)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("Redis QPS 令牌桶不可用，降级进程内限流: %s", exc)
+        limiter = self._local_qps.get(int(task_id))
+        if limiter is None or limiter.interval != 1.0 / rate:
+            limiter = QpsLimiter(rate)
+            self._local_qps[int(task_id)] = limiter
+        await limiter.acquire()
+        return True
 
     async def consume_wake(self, stage: str, timeout: float) -> bool:
         """等待唤醒信号；超时返回 False（调用方继续兜底轮询）。"""

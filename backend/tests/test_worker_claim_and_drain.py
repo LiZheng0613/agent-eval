@@ -1834,3 +1834,197 @@ async def test_p1_01_claim_batch_skips_tasks_with_abort_intent(
         assert statuses == ["QUEUED", "QUEUED"]
     finally:
         await _cleanup(task_id, case_ids)
+
+# ---------------------------------------------------------------------- #
+# WP-05：生产 Worker 队列模式下 self_check / retry_backoff / qps_limit 生效（P1-03）
+# ---------------------------------------------------------------------- #
+
+
+async def _claim_all(task_id: int, worker_id: str, limit: int = 5) -> list[Any]:
+    return await claim_batch(worker_id, stage_filter="DEV", limit=limit, task_ids=[task_id])
+
+
+async def test_p1_03_enable_self_check_is_forwarded_from_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    """任务开启自检时，队列路径调用 executor.execute 必须传 enable_self_check=True。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+    captured: list[bool] = []
+
+    async def _fake_snapshot(case_id: int) -> tuple[dict[str, Any], int]:
+        return {"case_type": "SINGLE", "query": "q", "case_id": case_id}, 1
+
+    async def fake_execute(self: Any, **kwargs: Any) -> int:
+        captured.append(bool(kwargs.get("enable_self_check")))
+        await _mark_pass_record(int(kwargs["execution_id"]))
+        return int(kwargs["execution_id"])
+
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    monkeypatch.setattr(scheduler_module.scheduler, "_load_case_snapshot", _fake_snapshot)
+    monkeypatch.setattr(queue_module.CaseExecutor, "execute", fake_execute)
+    restored: list[tuple[int, int]] = []
+    created: list[tuple[int, list[int]]] = []
+    try:
+        for flag, worker in ((True, "selfcheck-on"), (False, "selfcheck-off")):
+            task_id, case_ids = await _create_case_and_task(1)
+            created.append((task_id, case_ids))
+            original_limit = await _bump_project_concurrency(task_id)
+            restored.append((task_id, original_limit))
+            await _set_task(task_id, enable_self_check=flag, retry_on_error=False, max_error_retries=0)
+            assert await request_task_start(task_id) is True
+            (claim,) = await _claim_all(task_id, worker)
+            assert claim.enable_self_check is flag
+            await queue_module._run_claimed_case(claim, worker)
+        assert captured == [True, False]
+    finally:
+        for restored_task_id, limit in restored:
+            await _restore_project_concurrency(restored_task_id, limit)
+        for created_task_id, created_cases in created:
+            await _cleanup(created_task_id, created_cases)
+
+
+async def _mark_pass_record(execution_id: int) -> None:
+    async with open_bypass_session() as db:
+        record = await db.get(ExecutionRecord, execution_id)
+        if record is not None:
+            record.status = ExecutionStatus.PASS.value
+            record.pass_flag = True
+            record.finished_at = now()
+            await db.commit()
+
+
+async def test_p1_03_retry_backoff_delays_claim_via_not_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """设置退避后，自动重试行在 not_before 之前不被认领。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+
+    async def _fake_snapshot(case_id: int) -> tuple[dict[str, Any], int]:
+        return {"case_type": "SINGLE", "query": "q", "case_id": case_id}, 1
+
+    async def failing_execute(self: Any, **kwargs: Any) -> int:
+        execution_id = int(kwargs["execution_id"])
+        async with open_bypass_session() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            record.status = ExecutionStatus.ERROR.value
+            record.error_kind = "LLM"
+            record.finished_at = now()
+            await db.commit()
+        return execution_id
+
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    monkeypatch.setattr(scheduler_module.scheduler, "_load_case_snapshot", _fake_snapshot)
+    monkeypatch.setattr(queue_module.CaseExecutor, "execute", failing_execute)
+    try:
+        task_id, case_ids = await _create_case_and_task(1)
+        original_limit = await _bump_project_concurrency(task_id)
+        await _set_task(
+            task_id,
+            retry_on_error=True,
+            max_error_retries=2,
+            retry_backoff_seconds=600,
+            qps_limit=0,
+        )
+        assert await request_task_start(task_id) is True
+        (claim,) = await _claim_all(task_id, "backoff-worker")
+        await queue_module._run_claimed_case(claim, "backoff-worker")
+
+        async with open_bypass_session() as db:
+            retry_rows = (
+                await db.execute(
+                    select(ExecutionRecord).where(
+                        ExecutionRecord.task_id == task_id,
+                        ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                    )
+                )
+            ).scalars().all()
+            assert len(retry_rows) == 1
+            assert retry_rows[0].attempt_no == 2
+            assert retry_rows[0].not_before is not None
+            assert retry_rows[0].not_before > now() + timedelta(seconds=500)
+
+        # 退避未到期：不可认领
+        assert await _claim_all(task_id, "backoff-worker-2") == []
+        # 到期后可认领
+        async with open_bypass_session() as db:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == retry_rows[0].id)
+                .values(not_before=now() - timedelta(seconds=1))
+            )
+            await db.commit()
+        (retry_claim,) = await _claim_all(task_id, "backoff-worker-2")
+        assert retry_claim.id == retry_rows[0].id
+        await release_slots(retry_claim, "backoff-worker-2")
+    finally:
+        if task_id is not None and original_limit is not None:
+            await _restore_project_concurrency(task_id, original_limit)
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_03_qps_limit_throttles_execution_start_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """qps_limit=4 时，同一 Worker 并发执行 3 条用例的启动间隔受令牌桶控制。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+    starts: list[float] = []
+
+    async def _fake_snapshot(case_id: int) -> tuple[dict[str, Any], int]:
+        return {"case_type": "SINGLE", "query": "q", "case_id": case_id}, 1
+
+    async def fake_execute(self: Any, **kwargs: Any) -> int:
+        starts.append(time.monotonic())
+        await _mark_pass_record(int(kwargs["execution_id"]))
+        return int(kwargs["execution_id"])
+
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    monkeypatch.setattr(scheduler_module.scheduler, "_load_case_snapshot", _fake_snapshot)
+    monkeypatch.setattr(queue_module.CaseExecutor, "execute", fake_execute)
+    try:
+        task_id, case_ids = await _create_case_and_task(3)
+        original_limit = await _bump_project_concurrency(task_id)
+        await _set_task(task_id, qps_limit=4, concurrency=3)
+        assert await request_task_start(task_id) is True
+        claims = await _claim_all(task_id, "qps-worker", limit=3)
+        assert len(claims) == 3
+        # 令牌桶按任务维度共享：第一次放行后需间隔 1/qps 才有下一个令牌
+        await control_store.acquire_qps_token(task_id, 4)
+        await asyncio.gather(
+            *(queue_module._run_claimed_case(claim, "qps-worker") for claim in claims)
+        )
+        assert len(starts) == 3
+        ordered = sorted(starts)
+        gaps = [round(ordered[i + 1] - ordered[i], 2) for i in range(len(ordered) - 1)]
+        # 至少存在一个 >= 1/qps（0.25s）量级的间隔
+        assert max(gaps) >= 0.2, gaps
+    finally:
+        if task_id is not None and original_limit is not None:
+            await _restore_project_concurrency(task_id, original_limit)
+        await _cleanup(task_id, case_ids)
+
+
+async def test_qps_token_bucket_rejects_burst_above_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """令牌桶：首个令牌立即放行，第二个需等待 1/qps。"""
+    task_id = 987654321
+    await control_store.set_state(task_id, "RUNNING")  # 确保控制面可用
+    first = await control_store.acquire_qps_token(task_id, 2.0)
+    assert first is True
+    if control_store.using_redis:
+        assert await control_store.acquire_qps_token(task_id, 2.0) is False
+        await asyncio.sleep(0.55)
+        assert await control_store.acquire_qps_token(task_id, 2.0) is True
+    else:
+        started = time.monotonic()
+        await control_store.acquire_qps_token(task_id, 2.0)  # 进程内降级：阻塞等待令牌
+        assert time.monotonic() - started >= 0.3
+    assert await control_store.acquire_qps_token(task_id, 0) is True
+    assert await control_store.acquire_qps_token(task_id, None) is True  # type: ignore[arg-type]

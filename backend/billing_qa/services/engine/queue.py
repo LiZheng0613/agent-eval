@@ -110,6 +110,8 @@ class ClaimedCase:
     task_limit: int = 0
     # 抢占时的孤儿回收次数：作为用例级围栏 token（P0-03），回收重排后单调递增。
     reclaim_count: int = 0
+    # 任务级开关：是否在判失败后追问自检（P1-03）
+    enable_self_check: bool = False
 
 
 def _stage_for_filter(stage_filter: str) -> str:
@@ -600,6 +602,8 @@ async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
         stage = await db.scalar(
             select(Project.stage).where(Project.id == claim.project_id)
         )
+        # P1-03：退避生效——未到 not_before 的重试行不会被 claim_batch 认领
+        backoff_seconds = max(0.0, float(getattr(task, "retry_backoff_seconds", 0) or 0))
         db.add(
             ExecutionRecord(
                 project_id=claim.project_id,
@@ -614,6 +618,7 @@ async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
                 status=ExecutionStatus.QUEUED.value,
                 attempt_no=int(claim.attempt_no) + 1,
                 started_at=now(),
+                not_before=(now() + timedelta(seconds=backoff_seconds)) if backoff_seconds > 0 else None,
             )
         )
         await db.commit()
@@ -738,6 +743,11 @@ async def claim_batch(
         filters = [
             ExecutionRecord.status == ExecutionStatus.QUEUED.value,
             ExecutionRecord.project_id.in_(project_ids),
+            # P1-03：自动重试退避，未到 not_before 的行不可认领
+            or_(
+                ExecutionRecord.not_before.is_(None),
+                ExecutionRecord.not_before <= now(),
+            ),
             # P1-01：只抢占「任务仍在运行且未带终止意图」的用例；调试执行（task_id 为空）不受限。
             or_(
                 ExecutionRecord.task_id.is_(None),
@@ -832,17 +842,17 @@ async def claim_batch(
             int(row.task_id) for row in rows if row.task_id is not None
         }
         task_limits: dict[int, int] = {}
+        task_self_check: dict[int, bool] = {}
         if row_task_ids:
-            task_limits = {
-                int(tid): int(conc or 0)
-                for tid, conc in (
-                    await db.execute(
-                        select(BatchTask.id, BatchTask.concurrency).where(
-                            BatchTask.id.in_(row_task_ids)
-                        )
+            rows_limits = (
+                await db.execute(
+                    select(BatchTask.id, BatchTask.concurrency, BatchTask.enable_self_check).where(
+                        BatchTask.id.in_(row_task_ids)
                     )
-                ).all()
-            }
+                )
+            ).all()
+            task_limits = {int(tid): int(conc or 0) for tid, conc, _ in rows_limits}
+            task_self_check = {int(tid): bool(flag) for tid, _, flag in rows_limits}
 
         claimed: list[ClaimedCase] = []
         acquired_slots: list[tuple[str, int, str]] = []
@@ -918,6 +928,9 @@ async def claim_batch(
                     environment_limit=settings.environment_concurrency_limit,
                     task_limit=task_limit,
                     reclaim_count=int(row.reclaim_count or 0),
+                    enable_self_check=task_self_check.get(task_id, False)
+                    if task_id is not None
+                    else False,
                 )
             )
 
@@ -1067,6 +1080,32 @@ async def _mark_missing_case(claim: ClaimedCase, worker_id: str) -> None:
             )
 
 
+class _ExecutionSkipped(Exception):
+    """任务在限流等待期间被终止：本次执行跳过，由终止流程收口记录。"""
+
+
+async def _acquire_task_qps_token(task_id: int | None) -> bool:
+    """按任务最新 qps_limit 获取令牌（感知运行态 update_runtime_config）。
+
+    拿不到令牌时按 ``1/qps`` 间隔重试，直到成功；任务已终止时返回 False（放弃本次执行）。
+    """
+    if task_id is None:
+        return True
+    async with open_bypass_session() as db:
+        qps_limit = await db.scalar(select(BatchTask.qps_limit).where(BatchTask.id == task_id))
+    if not qps_limit or float(qps_limit) <= 0:
+        return True
+    interval = 1.0 / max(float(qps_limit), 0.001)
+    while True:
+        if await control_store.acquire_qps_token(task_id, float(qps_limit)):
+            return True
+        # 限流等待期间任务可能被终止：终止后放弃本次执行，由终止流程收口
+        if not await _task_still_active(task_id):
+            logger.warning("任务已终止，放弃等待 QPS 令牌 task=%s", task_id)
+            return False
+        await asyncio.sleep(min(interval, 0.5))
+
+
 async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
     """执行单条已抢占用例：续租、硬超时、自动重试与终态收口。
 
@@ -1207,6 +1246,8 @@ async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
             if snapshot is None:
                 await _mark_missing_case(claim, worker_id)
             else:
+                if not await _acquire_task_qps_token(claim.task_id):
+                    raise _ExecutionSkipped("任务已终止，跳过本次执行")
                 executor = CaseExecutor()
                 exec_task = asyncio.create_task(
                     executor.execute(
@@ -1219,6 +1260,8 @@ async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
                         environment_id=claim.environment_id,
                         attempt_no=claim.attempt_no,
                         claimed_worker_id=worker_id,
+                        # P1-03：任务级自检开关在队列路径同样生效
+                        enable_self_check=claim.enable_self_check,
                     )
                 )
                 done, _ = await asyncio.wait(
@@ -1253,6 +1296,8 @@ async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
                             claim=claim,
                             worker_id=worker_id,
                         )
+        except _ExecutionSkipped as skipped:
+            logger.info("跳过用例执行 exec=%s task=%s: %s", claim.id, claim.task_id, skipped)
         except asyncio.CancelledError:
             # 进程退出/外部取消：尽力把占位收口为 ERROR（围栏内），避免永久 RUNNING。
             await _mark_execution_error(
