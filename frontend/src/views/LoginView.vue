@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import { firstAccessiblePath } from '../router'
 import { useAuthStore } from '../stores/auth'
+import { APP_DESCRIPTION, APP_NAME, APP_SUBTITLE } from '../utils/branding'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -44,20 +45,21 @@ async function submit(): Promise<void> {
           <div
             class="flex h-11 w-11 items-center justify-center rounded-[13px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-lg font-bold text-white shadow-[0_12px_28px_-16px_rgba(79,70,229,0.9)]"
           >
-            问
+            A
           </div>
           <div>
-            <p class="text-sm font-semibold leading-tight text-ink">问账 QA</p>
-            <p class="text-[9.5px] font-medium uppercase tracking-[0.14em] text-slate-600">Billing QA Console</p>
+            <p class="text-sm font-semibold leading-tight text-ink">{{ APP_NAME }}</p>
+            <p class="text-[9.5px] font-medium uppercase tracking-[0.14em] text-slate-600">
+              {{ APP_SUBTITLE }}
+            </p>
           </div>
         </div>
 
         <h1 class="mt-8 text-[34px] font-semibold leading-[1.18] tracking-[-0.03em] text-ink">
-          问账智能客服<br />批量测试平台
+          Agent 评测<br />自动化回归平台
         </h1>
         <p class="mt-4 max-w-md text-[13px] leading-relaxed text-slate-500">
-          面向账单问答场景的自动化回归工作台：版本快照绑定、静态/动态多轮模拟、三重熔断、
-          多裁判混合裁决与全链路 Trace 追踪。
+          {{ APP_DESCRIPTION }}
         </p>
 
         <ul class="mt-7 grid gap-2.5 text-xs text-slate-600">
@@ -75,8 +77,8 @@ async function submit(): Promise<void> {
 
       <div class="card w-full p-6 sm:p-7">
         <p class="eyebrow">Sign in · 控制台</p>
-        <h2 class="mt-2 text-xl font-semibold tracking-[-0.02em] text-ink">管理员登录</h2>
-        <p class="mt-1 text-xs text-slate-500">使用平台账号进入测试控制台</p>
+        <h2 class="mt-2 text-xl font-semibold tracking-[-0.02em] text-ink">登录 {{ APP_NAME }}</h2>
+        <p class="mt-1 text-xs text-slate-500">使用平台账号进入评测控制台</p>
 
         <form class="mt-6 space-y-4" @submit.prevent="submit">
           <div>

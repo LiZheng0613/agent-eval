@@ -3,6 +3,7 @@ import type { RouteRecordRaw } from 'vue-router'
 import { getToken } from './api/client'
 import { useAuthStore } from './stores/auth'
 import { useWorkspaceStore } from './stores/workspace'
+import { APP_NAME, buildDocumentTitle } from './utils/branding'
 
 const projectRoutes: RouteRecordRaw[] = [
   {
@@ -132,7 +133,7 @@ const routes: RouteRecordRaw[] = [
     path: '/',
     name: 'root',
     component: { template: '<div />' },
-    meta: { title: '测试平台' },
+    meta: { title: APP_NAME },
   },
   {
     path: '/p/:projectCode',
@@ -301,6 +302,11 @@ router.beforeEach(async (to) => {
 })
 
 router.afterEach((to) => {
-  const title = typeof to.meta.title === 'string' ? to.meta.title : '测试平台'
-  document.title = `${title} · 问账批量测试平台`
+  const title = typeof to.meta.title === 'string' ? to.meta.title : APP_NAME
+  const workspace = useWorkspaceStore()
+  document.title = buildDocumentTitle(
+    title,
+    workspace.domains,
+    workspace.currentProject,
+  )
 })

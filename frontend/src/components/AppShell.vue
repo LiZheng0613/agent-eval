@@ -10,6 +10,7 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationItem } from '../types'
+import { APP_NAME, buildDocumentTitle } from '../utils/branding'
 
 const route = useRoute()
 const router = useRouter()
@@ -17,6 +18,19 @@ const auth = useAuthStore()
 const breadcrumbStore = useBreadcrumbStore()
 const toast = useToastStore()
 const workspace = useWorkspaceStore()
+
+const projectMenuOpen = ref(false)
+const currentAgentName = computed(() => {
+  const project = workspace.currentProject
+  if (!project) return APP_NAME
+  const group = workspace.domains.find((item) => item.domain.id === project.domain_id)
+  return group?.domain.name ?? project.name
+})
+const brandContext = computed(() =>
+  workspace.currentProject
+    ? `${currentAgentName.value} · ${workspace.currentProject.stage}`
+    : '选择 Agent 与阶段',
+)
 
 const notifyOpen = ref(false)
 const notifications = ref<NotificationItem[]>([])
@@ -94,10 +108,24 @@ onMounted(() => {
 })
 
 watch(
-  () => route.fullPath,
+  [
+    () => route.fullPath,
+    () => route.meta.title,
+    () => workspace.currentProject?.id,
+    () => workspace.domains,
+  ],
   () => {
+    projectMenuOpen.value = false
     notifyOpen.value = false
+    const title =
+      typeof route.meta.title === 'string' ? route.meta.title : APP_NAME
+    document.title = buildDocumentTitle(
+      title,
+      workspace.domains,
+      workspace.currentProject,
+    )
   },
+  { immediate: true, deep: true },
 )
 
 interface NavItem {
@@ -219,7 +247,7 @@ const activeName = computed(
   () => (route.meta.nav as string | undefined) ?? (route.name as string) ?? 'dashboard',
 )
 const pageTitle = computed(() =>
-  typeof route.meta.title === 'string' ? route.meta.title : '测试平台',
+  typeof route.meta.title === 'string' ? route.meta.title : APP_NAME,
 )
 // 调试工作台是满屏工作区：不展示全局页脚，避免占用浮窗操作栏的空间。
 const isWorkbench = computed(() => route.name === 'case-debug')
@@ -248,6 +276,7 @@ const DETAIL_PARENT_PATH: Record<string, string> = {
 }
 
 function switchProject(code: string): void {
+  projectMenuOpen.value = false
   const project = workspace.projects.find((item) => item.code === code)
   if (!project || project.code === workspace.currentProject?.code) return
   workspace.selectProjectByCode(code)
@@ -260,25 +289,122 @@ function switchProject(code: string): void {
 <template>
   <div class="min-h-screen bg-canvas">
     <div class="flex" :class="isWorkbench ? 'h-screen overflow-hidden' : 'min-h-screen'">
+      <div
+        v-if="projectMenuOpen"
+        class="fixed inset-0 z-30"
+        aria-hidden="true"
+        @click="projectMenuOpen = false"
+      />
       <aside
         class="sticky top-0 z-40 h-screen w-[252px] shrink-0 py-4 pl-4 max-xl:w-[96px] max-xl:py-3 max-xl:pl-3 max-md:w-[80px] max-md:pl-2"
       >
         <div
           class="flex h-full flex-col gap-3 rounded-tile border border-line bg-white px-3 pb-3 pt-4 shadow-rail max-xl:items-center max-xl:px-2"
         >
-          <div class="flex items-center gap-2.5 px-1.5 max-xl:px-0">
-            <div
-              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-[13px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(79,70,229,0.9)]"
+          <div class="relative">
+            <button
+              type="button"
+              class="flex w-full items-center gap-2.5 rounded-xl px-1.5 py-1 text-left transition hover:bg-canvas max-xl:justify-center max-xl:px-0"
+              title="切换 Agent / 阶段"
+              aria-haspopup="menu"
+              :aria-expanded="projectMenuOpen"
+              @click.stop="projectMenuOpen = !projectMenuOpen"
             >
-              问
-            </div>
-            <div class="min-w-0 max-xl:hidden">
-              <p class="truncate text-[13px] font-semibold leading-tight tracking-[-0.02em] text-ink">
-                问账 QA
-              </p>
-              <p class="truncate text-[9px] font-medium uppercase tracking-[0.12em] text-slate-600">
-                Billing QA
-              </p>
+              <div
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-[13px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(79,70,229,0.9)]"
+              >
+                A
+              </div>
+              <div class="min-w-0 flex-1 max-xl:hidden">
+                <p class="truncate text-[13px] font-semibold leading-tight tracking-[-0.02em] text-ink">
+                  {{ APP_NAME }}
+                </p>
+                <p class="truncate text-[9px] font-medium uppercase tracking-[0.12em] text-slate-600">
+                  {{ brandContext }}
+                </p>
+              </div>
+              <svg
+                class="h-3.5 w-3.5 shrink-0 text-slate-400 transition max-xl:hidden"
+                :class="projectMenuOpen ? 'rotate-180' : ''"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+
+            <div
+              v-if="projectMenuOpen"
+              class="absolute left-0 top-full z-50 mt-2 w-[280px] overflow-hidden rounded-2xl border border-line bg-white p-1.5 shadow-2xl max-xl:left-0"
+              role="menu"
+              @click.stop
+            >
+              <div class="flex items-center justify-between border-b border-line-soft px-2.5 py-2">
+                <div>
+                  <p class="text-[11.5px] font-semibold text-ink">切换 Agent / 阶段</p>
+                  <p class="mt-0.5 text-[9px] text-slate-500">{{ brandContext }}</p>
+                </div>
+                <button
+                  type="button"
+                  class="rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 transition hover:bg-canvas hover:text-ink"
+                  aria-label="关闭切换菜单"
+                  @click="projectMenuOpen = false"
+                >
+                  ×
+                </button>
+              </div>
+              <div class="max-h-[380px] overflow-y-auto py-1">
+                <div
+                  v-for="group in workspace.domains"
+                  :key="group.domain.id"
+                  class="mb-1 last:mb-0"
+                >
+                  <div class="flex items-center gap-1.5 px-2.5 pb-1 pt-2">
+                    <span class="text-[10px] font-semibold text-slate-700">
+                      {{ group.domain.name }}
+                    </span>
+                    <span class="font-mono text-[9px] text-slate-400">{{ group.domain.code }}</span>
+                  </div>
+                  <button
+                    v-for="project in group.projects"
+                    :key="project.id"
+                    type="button"
+                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition"
+                    :class="
+                      project.id === workspace.currentProject?.id
+                        ? 'bg-brand-soft text-brand'
+                        : 'text-slate-600 hover:bg-canvas hover:text-ink'
+                    "
+                    @click="switchProject(project.code)"
+                  >
+                    <span
+                      class="w-8 shrink-0 rounded-full px-1.5 py-0.5 text-center text-[9px] font-semibold"
+                      :class="
+                        project.stage === 'QA'
+                          ? 'bg-violet-50 text-violet-700'
+                          : 'bg-sky-50 text-sky-700'
+                      "
+                    >
+                      {{ project.stage }}
+                    </span>
+                    <span class="min-w-0 flex-1 truncate text-[11.5px]">{{ project.name }}</span>
+                    <svg
+                      v-if="project.id === workspace.currentProject?.id"
+                      class="h-3.5 w-3.5 shrink-0"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2.4"
+                      aria-hidden="true"
+                    >
+                      <path stroke-linecap="round" stroke-linejoin="round" d="m5 12 4 4L19 6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -452,27 +578,14 @@ function switchProject(code: string): void {
           class="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 bg-canvas/85 px-6 backdrop-blur max-md:px-4"
         >
           <div class="flex min-w-0 items-center gap-2 text-[11px] text-slate-600">
-            <select
-              v-if="workspace.projects.length > 0"
-              class="h-8 max-w-[260px] rounded-lg border border-line bg-white px-2 text-[12px] font-medium text-ink shadow-sm"
-              :value="workspace.currentProject?.code ?? ''"
-              title="切换项目"
-              @change="switchProject(($event.target as HTMLSelectElement).value)"
+            <span
+              v-if="workspace.currentProject"
+              class="hidden shrink-0 items-center gap-1.5 rounded-full border border-line-soft bg-white px-2.5 py-1 text-[10.5px] font-medium text-ink-soft shadow-[0_1px_2px_rgba(15,23,42,0.03)] sm:inline-flex"
+              title="当前 Agent 与阶段"
             >
-              <optgroup
-                v-for="group in workspace.domains"
-                :key="group.domain.id"
-                :label="group.domain.name"
-              >
-                <option
-                  v-for="project in group.projects"
-                  :key="project.id"
-                  :value="project.code"
-                >
-                  {{ project.name }} · {{ project.stage }}
-                </option>
-              </optgroup>
-            </select>
+              <span class="h-1.5 w-1.5 rounded-full bg-indigo-500" aria-hidden="true" />
+              {{ currentAgentName }}
+            </span>
             <span
               v-if="workspace.currentProject"
               class="rounded-full border px-2 py-0.5 text-[10px] font-semibold"
@@ -484,12 +597,6 @@ function switchProject(code: string): void {
             >
               {{ workspace.currentProject.stage }}
             </span>
-            <RouterLink
-              to="/"
-              class="hidden shrink-0 transition hover:text-ink sm:inline"
-            >
-              问账 QA
-            </RouterLink>
             <template v-for="(crumb, index) in breadcrumbs" :key="`${index}-${crumb.label}`">
               <span class="hidden shrink-0 text-slate-300 sm:inline" aria-hidden="true">/</span>
               <RouterLink
@@ -537,7 +644,7 @@ function switchProject(code: string): void {
           v-if="!isWorkbench"
           class="px-6 pb-6 text-center text-[10.5px] text-slate-600 max-md:px-4"
         >
-          问账智能客服批量测试平台 · FastAPI + Vue3 · 本地部署版
+           {{ APP_NAME }} · FastAPI + Vue3 · 本地部署版
         </footer>
       </div>
     </div>
