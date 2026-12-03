@@ -3056,7 +3056,11 @@ async def _seed_audit_logs(
     }
     prompt = (
         await db.execute(
-            select(PromptTemplate).where(PromptTemplate.code == "SIM_DEFAULT_BILLING_USER")
+            select(PromptTemplate).where(
+                PromptTemplate.code == "SIM_DEFAULT_BILLING_USER",
+                PromptTemplate.project_id.is_(None),
+                PromptTemplate.domain_id.is_(None),
+            )
         )
     ).scalar_one_or_none()
     bill_cap = capabilities.get("bill_current")

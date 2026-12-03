@@ -216,7 +216,15 @@ async def seed_builtin_prompts(db: AsyncSession) -> list[str]:
     created: list[str] = []
     for spec in specs:
         exists = (
-            await db.execute(select(PromptTemplate.id).where(PromptTemplate.code == spec["code"]))
+            await db.execute(
+                select(PromptTemplate.id)
+                .where(
+                    PromptTemplate.code == spec["code"],
+                    PromptTemplate.project_id.is_(None),
+                    PromptTemplate.domain_id.is_(None),
+                )
+                .limit(1)
+            )
         ).scalar_one_or_none()
         if exists:
             continue
