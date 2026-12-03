@@ -1,3 +1,4 @@
+> **文档状态**：历史阶段报告，仅用于追溯当时交付。当前实现、版本与部署状态以 [`CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md) 为准。
 # Phase 4 交付报告：用例血缘打通与四道门禁晋级工作台
 
 > 阶段：Phase 4（对应 `docs/MULTI_TENANT_AGENT_PROMPT.md` v2.0 Task 4.1–4.4）

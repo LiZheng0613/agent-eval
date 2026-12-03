@@ -1,7 +1,7 @@
 # L2 业务域级共享资产交付报告
 
-> 版本：v2.1.0（Phase 4 之后的能力增量）
-> 迁移版本：`f4c9d2a7b6e1`
+> 版本：v2.3.0（Phase 5 最终收口）
+> 迁移版本：`f4c9d2a7b6e1`（L2 起）→ `c1a2b3d4e5f6`（当前 head）
 > 适用范围：`model_config`、`prompt_template`、`prompt_template_version`、
 > `data_source`、`capability`、`caliber` 六张 L2 资产表。
 
@@ -13,7 +13,7 @@
 | 作用域 | `project_id` | `domain_id` | 可见范围 | 写入权限 |
 | :--- | :--- | :--- | :--- | :--- |
 | `PLATFORM` | `NULL` | `NULL` | 全平台所有业务域、所有阶段 | 平台管理员（bypass） |
-| `DOMAIN` | `NULL` | 非空 | 同一业务域下的 DEV / QA 阶段 | 平台管理员或项目 Owner（`project:manage`） |
+| `DOMAIN` | `NULL` | 非空 | 同一业务域下的 DEV / QA 阶段 | 平台管理员，或同域 QA 的 `PROJECT_OWNER` / `PROJECT_MAINTAINER` |
 | `STAGE` | 非空 | `NULL` | 仅该阶段空间 | 模块写权限（沿用原逻辑） |
 
 典型效果：
@@ -102,7 +102,7 @@ POST /api/v1/calibers
 
 - `frontend/src/components/ScopeBadge.vue`：展示「平台共享 / 业务域共享 / 仅本阶段」；
 - `frontend/src/components/ScopeSelect.vue`：按权限展示可选作用域（平台共享仅管理员，
-  业务域共享仅管理员或项目 Owner）。
+  业务域共享仅同域 QA 的 Owner / Maintainer）。
 
 接入页面：
 
@@ -120,10 +120,13 @@ cd backend && python -m billing_qa.db.init_db
 # 数据库结构已升级到 head；角色、Prompt、工作区同步通过
 
 cd backend && python -m pytest -q -m postgres_rls tests/test_tenant_isolation.py tests/test_domain_asset_scope.py
-# 16 passed
+# 23 passed
+
+cd backend && python -m pytest -q tests/test_trace_storage.py tests/test_case_flow_promotion.py tests/test_snapshot_diff.py
+# 32 passed
 
 cd backend && python -m pytest -q
-# 691 passed
+# 711 passed
 
 cd backend && ruff check .
 # All checks passed!
@@ -140,13 +143,14 @@ cd frontend && npm run build
 4. 其它业务域不可写本域资产；
 5. 平台资产必须 bypass 才能写；
 6. 同名 key 可在三种作用域并存，同阶段重复被唯一索引拒绝；
-7. API 层：项目 Owner 可建 `DOMAIN` / `STAGE`，建 `PLATFORM` 返回 403；
+7. API 层：同域 QA Owner / Maintainer 可建或发布 `DOMAIN`，DEV 建 `PLATFORM` 或写 `DOMAIN` 返回 403；
 8. API 层：DEV 建的 `DOMAIN` 口径在 QA 可见，在其它业务域不可见。
 
 ## 7. 已知边界
 
-- `DOMAIN` 资产写权限当前收敛到「平台管理员或项目 Owner」；`PROJECT_MAINTAINER`
-  可维护阶段资产，但不能提升为业务域共享，避免越权扩大可见范围。
+- `DOMAIN` 资产写权限为非对称治理：平台管理员，或同域 QA 项目的 `PROJECT_OWNER` /
+  `PROJECT_MAINTAINER`。DEV 阶段即使拥有 `prompt:write` / `capability:write` 也不能直接改写
+  `DOMAIN` 共享资产；DEV 可 Fork 调优后通过 `request-publish` 提醒 QA 采纳。
 - 本增量不引入新的中间件、缓存或消息队列，仍只依赖 PostgreSQL 16 + Redis 7 + Nginx。
 - 旧的全局唯一索引已由迁移替换；如从本版本回滚，需要先处理跨作用域同名数据，
   否则旧全局唯一索引可能创建失败。
@@ -201,13 +205,13 @@ await resolve_l2_map_by_codes(db, Model, Model.code, codes,
 
 ```text
 cd backend && python -m pytest -q -m postgres_rls tests/test_tenant_isolation.py tests/test_domain_asset_scope.py
-→ 18 passed
+→ 23 passed
 
 cd backend && python -m pytest -q tests/test_case_flow_promotion.py
-→ 10 passed
+→ 15 passed
 
 cd backend && python -m pytest -q
-→ 694 passed
+→ 711 passed
 
 cd backend && ruff check .
 → All checks passed!
@@ -219,3 +223,59 @@ cd frontend && npm run build
 新增用例覆盖：Fork 隔离与同编码覆盖、Fork 重复 409、Fork STAGE 源 400、
 三级模板在 DEV/QA/PLAN 的解析矩阵、三种阶段下的 JSON 导入绑定、
 共享模板晋级重映射保留原 ID。
+
+---
+
+## 9. Phase 5 最终收口（v2.3.0）
+
+### 9.1 新增能力
+
+- `GET /api/v1/prompts/domain-candidates`：同域 QA 只读查看 DEV 阶段私有模板。
+- `POST /api/v1/prompts/{id}/publish-to-domain`：QA Owner / Maintainer 可采纳 DEV 调优稿并发布至 `DOMAIN`；DEV 直接调用仍返回 403。
+- `POST /api/v1/prompts/{id}/request-publish`：DEV 发起「提醒测试采纳发布」，写 `prompt:publish_requested` 域级审计通知。
+- `POST /prompts/{id}/versions`：DOMAIN 模板版本变更写 `prompt:version_created` 域级审计。
+- 前端 Prompt 选择器接入 `resolve-default` 与 `ScopeBadge`：区分「全局 / 域共享 / 本阶段」。
+- Capability 取证与 DataSource 探活支持 `environment_id`，用于渲染 `{{VAR}}` 环境变量；缺少变量时返回明确缺失项。
+- Audit：管理员可 `scope=all` 查看全平台日志；普通成员仍按当前项目 + 当前域 + 平台级过滤。
+- 用例流转：支持发起方撤回、同源 pending 去重、防自批、候选坏例转交闭环。
+- `GoldQuery` 随流转快照迁移，UPDATE 时刷新取证结果并停用已移除记录。
+- Trace 跨阶段审批读取：`GET /case-flow/promotions/{id}/evidence-trace`。
+
+### 9.2 迁移与索引
+
+- 当前迁移 head：`c1a2b3d4e5f6`
+- 新增部分唯一索引：
+  - `uq_case_promotion_pending_case`
+  - `uq_case_promotion_pending_candidate`
+- `case_promotion.status` 增加 `WITHDRAWN` 语义。
+
+### 9.3 当前验收基线
+
+```text
+python -m billing_qa.db.init_db
+→ head = c1a2b3d4e5f6，31 张表
+
+pytest -q -m postgres_rls tests/test_tenant_isolation.py tests/test_domain_asset_scope.py
+→ 23 passed
+
+pytest -q tests/test_trace_storage.py tests/test_case_flow_promotion.py tests/test_snapshot_diff.py
+→ 32 passed
+
+pytest -q
+→ 711 passed
+
+ruff check .
+→ All checks passed
+
+npm run build
+→ 通过
+```
+
+### 9.4 当前部署
+
+```text
+版本：v2.3.0
+提交：4b70873
+地址：http://42.192.113.96/
+健康检查：{"status":"ok","app":"BillQABench","env":"prod","db":"up","redis":"up"}
+```

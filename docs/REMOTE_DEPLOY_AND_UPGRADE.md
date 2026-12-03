@@ -11,9 +11,13 @@
 | :--- | :--- |
 | 远程主机 | `42.192.113.96` |
 | 部署目录 | `/opt/billing-qa-e2e` |
-| 运行版本 | `v2.0.0-rc4` |
+| 运行版本 | `v2.3.0` |
+| 迁移 head | `c1a2b3d4e5f6` |
+| 当前提交基线 | `4b70873` |
 | 公网访问 | `http://42.192.113.96/`（前端绑定 `0.0.0.0:80`） |
 | 健康检查 | `GET http://42.192.113.96/health` |
+
+> 当前为 Phase 5 最终收口版本：`v2.3.0`，迁移 head `c1a2b3d4e5f6`。发布采用 API 蓝绿切换 + QA/DEV Worker 软排空，旧 Worker 自然退出。
 
 如需仅本机安全访问，可走 SSH 隧道（远端前端端口为 80）：
 
@@ -44,7 +48,7 @@ git switch -c feat/e2e-acceptance
 # 只提交代码/文档，不要提交 .env.docker
 git status
 git add .
-git commit -m "feat: 多租户 Phase 1-4 与 E2E 验收修复"
+git commit -m "feat: 多租户 Phase 1-5 与最终收口"
 
 git push -u origin feat/e2e-acceptance
 ```
@@ -52,7 +56,7 @@ git push -u origin feat/e2e-acceptance
 发布标签（建议对最终 HEAD 打一个新标签，避免与历史 rc 标签混淆）：
 
 ```bash
-git tag -a v2.0.0-rc5 -m "多租户 Phase 1-4 + E2E 验收修复"
+git tag -a v2.3.0 -m "多租户 Phase 1-5 + 最终收口"
 git push origin v2.0.0-rc5
 ```
 
@@ -103,7 +107,7 @@ cd /opt/billing-qa-e2e
 ### 3.3 回滚
 
 ```bash
-./deploy/scripts/release.sh rollback --version v2.0.0-rc4 --demo
+./deploy/scripts/release.sh rollback --version v2.2.3 --demo
 ```
 
 回滚同样走蓝绿 API + Worker 软排空；需要目标版本镜像已存在。

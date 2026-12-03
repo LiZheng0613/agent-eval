@@ -12,6 +12,8 @@
 
 问账智能客服批量测试平台是面向对话式 AI 客服的**自动化回归与质量评估平台**，聚焦「精确数值 + 固定口径」类问答场景（演示域：电信计费问账——查话费、账单、套餐、余额）。它把上线与迭代前的**多轮对话回归、数值准确性校验、口径一致性验证**做成一条流水线，并内置 OpenAI 兼容 Mock LLM 与 Mock 被测系统——**本机即可离线走通全链路**，不依赖任何真实大模型与业务系统。
 
+> **当前版本**：`v2.3.0`（Phase 5 最终收口） · **迁移 head**：`c1a2b3d4e5f6` · 详细状态见 [`docs/CURRENT_PROJECT_STATUS.md`](docs/CURRENT_PROJECT_STATUS.md)。
+
 **为谁解决什么问题：**
 
 - **测试 / QA 团队**——人工评测慢、主观、不可复现；平台用批量任务 + 规则硬校验 + LLM 多裁判混合裁决替代人工抽检
@@ -123,7 +125,18 @@
 | 多用户 RBAC | JWT 认证；46 个权限码、5 个内置角色（系统管理员 / 用例操作员 / 用例审核员 / 测试执行员 / 只读观察员），模块级 + 动作级双重权限校验，操作按钮按权限渲染 |
 | 密钥保护 | 环境变量与模型 Key Fernet 加密落库，默认接口返回掩码；拥有 `environment:secret_read` / `model:secret_read` 的账号在配置页可查看明文原值 |
 | 账号安全 | 登录连续 5 次失败锁定 15 分钟（到期自动恢复、可手动解锁）；管理员重置密码后强制改密 |
-| 操作审计 | 关键操作写审计日志（操作人、动作、资源、IP、状态码） |
+| 操作审计 | 关键操作写审计日志（操作人、动作、资源、IP、状态码）；支持项目 + 业务域 + 平台级可见性，管理员可切换全平台视图 |
+
+### 2.9 多租户与跨阶段协作
+
+| 能力 | 说明 |
+| :--- | :--- |
+| 业务域 / 项目两级空间 | `AgentDomain` 下挂 DEV / QA 项目；请求通过 `X-Project-Id` / `X-Project-Code` 激活项目上下文 |
+| PostgreSQL RLS | 运行时低权限账号 + 事务级 `set_config`；L3 强隔离、L2 三级共享、流转单单据双读 |
+| L2 共享资产 | 模型、Prompt、数据源、能力、口径支持 `PLATFORM / DOMAIN / STAGE` 三级作用域，按 `STAGE > DOMAIN > PLATFORM` 就近解析 |
+| 双向用例流转 | DEV→QA 晋级与 QA→DEV 下发均走门禁 + 对方审批；支持撤回、防重复提单、防自批、附带 Trace 查看 |
+| Trace 团队分治 | 冷数据按 `{domain}/{stage}/p_{project_id}` 物理分治，DEV / QA 独立 TTL，支持过期降级 |
+| 域级审计 | DOMAIN 资产变更与流转审批写 `domain_id`，同域 DEV / QA 双侧可见 |
 
 ---
 
@@ -136,7 +149,7 @@ batch_test/
 │   │   ├── api/v1/            # auth / users / roles / audit / notifications / environments / models / prompts / cases / tasks / executions / ws / calibers / candidates / capabilities / grader / stats
 │   │   ├── core/              # 配置、日志、安全、异常、加密、任务控制面
 │   │   ├── db/                # 引擎/会话、建库初始化、种子数据、演示数据
-│   │   ├── models/            # 22 张 ORM 表（18 业务 + 用户 / 角色 / 权限 / 审计）
+│   │   ├── models/            # 31 张 ORM 表（含多租户、L2 共享资产、流转单与执行链）
 │   │   ├── schemas/           # Pydantic 请求/响应模型
 │   │   └── services/
 │   │       ├── adapter/       # 被测系统适配（SSE / JSON、JSONPath 提取、Basic 鉴权、前置接口钩子）
@@ -151,7 +164,7 @@ batch_test/
 │   ├── migrations/            # Alembic 迁移脚本
 │   ├── mock_servers/          # 内置 Mock：LLM(8001)、被测客服系统(8002) 与取数执行器(8003)
 │   ├── scripts/               # api_smoke.py / e2e_smoke.py / seed_demo_history.py / seed_environment_runs.py / migrate_mysql_to_postgres.py
-│   ├── tests/                 # 508 项 pytest
+│   ├── tests/                 # 711 项 pytest
 │   ├── alembic.ini
 │   ├── pyproject.toml
 │   └── .env.example
@@ -508,15 +521,22 @@ Vite 已配置 `/api` 与 `/health` 反向代理到 `http://127.0.0.1:8000`，�
 
 ---
 
-## 8. 数据模型（22 张表：18 业务 + 4 系统权限）
+## 8. 数据模型（31 张表）
+
+> 分层：L1 目录表 / L2 混合共享表 / L3 强隔离表 / 域级跨项目流转表。L2 六张表统一带 `project_id` + `domain_id` 与 `ck_*_scope_exclusive` 约束；L3 表由 PostgreSQL RLS 按当前项目隔离。
 
 | 表 | 作用 |
 | --- | --- |
+| `agent_domain` | 业务域（Agent 维度），如 `ask-bill` / `ask-plan` |
+| `project` | 业务域下的 DEV / QA 阶段项目 |
+| `project_member` | 用户与项目的角色绑定 |
+| `sys_api_token` | 项目级 PAT（锁定单项目，可限定 scopes） |
+| `case_promotion` | 跨项目流转单（双向、快照、门禁、附带 Trace、审批状态） |
 | `environment` | 被测系统环境（Base URL、方法、路径、流式开关、超时、SSL、请求头/体模板、提取器、Basic 鉴权、前置接口钩子、多轮会话绑定方式） |
 | `environment_variable` | 环境变量池，敏感值 Fernet 加密、接口默认返回掩码；有 `environment:secret_read` 时额外返回明文供编辑回显 |
-| `model_config` | 模型注册（模拟器 / 裁判、OpenAI 兼容参数、限流与重试、加密 Key） |
-| `prompt_template` | Prompt 模板主表（类型、当前版本、引用计数、是否内置） |
-| `prompt_template_version` | 模板版本快照（内容、变量列表、变更说明） |
+| `model_config` | 模型注册（模拟器 / 裁判 / 编写，OpenAI 兼容参数、限流与重试、加密 Key；支持 PLATFORM / DOMAIN / STAGE 作用域） |
+| `prompt_template` | Prompt 模板主表（四类模板、作用域、当前版本、引用计数、Fork 谱系） |
+| `prompt_template_version` | 模板版本快照（内容、变量列表、变更说明；域级版本变更写审计） |
 | `test_case` | 用例主表（三类配置、规则、模板引用策略、模型与裁判策略、当前版本、判分方式、答案契约、请求变量） |
 | `test_case_revision` | 用例版本快照（全字段快照、变更类型、变更说明、操作人） |
 | `batch_task` | 批量任务（并发、QPS、执行异常重试策略、状态、统计、控制标志） |
@@ -528,12 +548,16 @@ Vite 已配置 `/api` 与 `/health` 反向代理到 `http://127.0.0.1:8000`，�
 | `data_source` | 取数通道（Cypher 执行器工具 / 只读 SQL / HTTP 查询接口，含地址与鉴权配置） |
 | `capability` | 取数能力模板（能力编码、查询模板、参数定义、版本与启用状态） |
 | `case_candidate` | 候选问题池（生产日志 / 执行轨迹 / 手工录入，分诊、转正、拒绝与去重） |
+| `case_retry_request` | 批次内单用例重试请求（排队 / 执行 / 终态） |
+| `maintenance_run` | 数据保留与清理任务执行记录 |
 | `caliber` | 业务口径字典（指标定义、权威来源、负责人） |
 | `grader_eval` | 判分器自检（变异样本、检出数、误杀数、版本与详情） |
 | `sys_user` | 平台账号（密码哈希、状态、登录失败计数与锁定、强制改密标记） |
 | `sys_role` | 角色及角色-权限关联（内置角色不可删除） |
+| `sys_role_permission` | 角色与权限码关联 |
+| `sys_user_role` | 用户与系统角色关联 |
 | `sys_permission` | 权限码目录（46 项，模块 + 动作两级） |
-| `sys_audit_log` | 审计日志（操作人、动作、资源、IP、状态码） |
+| `sys_audit_log` | 审计日志（项目 / 业务域 / 操作人 / 动作 / 资源 / IP / 状态码） |
 
 ---
 
@@ -559,13 +583,14 @@ Vite 已配置 `/api` 与 `/health` 反向代理到 `http://127.0.0.1:8000`，�
 | 认证 | `POST /auth/login`、`GET /auth/me`、`POST /auth/change-password`、`POST /auth/logout` |
 | 用户 | `GET/POST /users`、`GET/PATCH /users/{id}`、`PUT /users/{id}/roles`（分配角色）、`POST /users/{id}/reset-password`、`POST /users/{id}/unlock` |
 | 角色与权限 | `GET/POST /roles`、`GET/PATCH /roles/{id}`、`PUT /roles/{id}/permissions`、`DELETE /roles/{id}`、`GET /roles/permissions/catalog`（46 个权限码目录） |
-| 审计与通知 | `GET /audit-logs`（操作审计日志）、`GET /notifications` |
+| 审计与通知 | `GET /audit-logs`（项目 + 域 + 平台可见；管理员可 `scope=all`）、`GET /notifications` |
 | 环境 | `GET/POST /environments`、`PUT/DELETE /environments/{id}`（删除带引用保护，被用例 / 任务引用时 409）、`GET/PUT /environments/{id}/variables`、`POST /environments/{id}/health-check`、`GET /environments/{id}/usage`、`POST /environments/{id}/preview`（选示例用例渲染报文）、`POST /environments/{id}/debug-chat`（探活调试：选用例直发消息，不落库） |
 | 模型 | `GET/POST /models`、`PUT/DELETE /models/{id}`（删除带引用保护：启用中的模拟器 / 编写模型、被用例裁判列表引用时 409）、`POST /models/{id}/test`、`POST /models/opencode/catalog`（拉取 OpenCode Serve 可用模型与 Agent） |
-| Prompt | `GET/POST /prompts`、`GET/PUT/DELETE /prompts/{id}`、`POST /prompts/{id}/versions`、`GET /prompts/{id}/versions/{version}`、`GET /prompts/{id}/usage`、`POST /prompts/{id}/sandbox` |
+| Prompt | `GET/POST /prompts`、`GET/PUT/DELETE /prompts/{id}`、`POST /prompts/{id}/versions`、`GET /prompts/{id}/versions/{version}`、`GET /prompts/{id}/usage`、`POST /prompts/{id}/sandbox`、`POST /prompts/{id}/fork`、`POST /prompts/{id}/publish-to-domain`、`GET /prompts/domain-candidates`、`POST /prompts/{id}/request-publish`、`GET /prompts/resolve-default` |
 | 用例 | `GET/POST /cases`、`GET/PUT/DELETE /cases/{id}`、`POST /cases/{id}/debug`、`POST /cases/ai-draft`（AI 草稿）、`GET /cases/{id}/facts`、`POST /cases/{id}/facts/{fact_id}/verify`、`POST /cases/{id}/review`、`POST /cases/{id}/freeze`、`GET /cases/{id}/revisions`、`GET /cases/{id}/revisions/diff`、`POST /cases/{id}/rollback`、`GET /cases/{id}/trend`、`GET /cases/{id}/executions`、`GET /cases/compare/runs`、`POST /cases/import`、`GET /cases/export` |
-| 取数资产 | `GET/POST /data-sources`、`GET/PUT/DELETE /data-sources/{id}`、`POST /data-sources/{id}/probe`（探活）、`GET/POST /capabilities`、`GET/PUT/DELETE /capabilities/{id}`、`POST /capabilities/{id}/evidence`（执行取证生成 GoldQuery） |
+| 取数资产 | `GET/POST /data-sources`、`GET/PUT/DELETE /data-sources/{id}`、`POST /data-sources/{id}/probe`（可选 `environment_id` 渲染环境变量）、`GET/POST /capabilities`、`GET/PUT/DELETE /capabilities/{id}`、`POST /capabilities/{id}/evidence`（执行取证生成 GoldQuery，可选 `environment_id`） |
 | 候选池 | `GET/POST /candidates`、`GET/PATCH /candidates/{id}`、`POST /candidates/{id}/reject`、`POST /candidates/{id}/promote`（转正为测试用例） |
+| 用例流转 | `GET /case-flow/upstream-cases`、`GET /case-flow/upstream-updates`、`GET /case-flow/cases/{id}/upstream-diff`、`POST /case-flow/cases/{id}/ignore-upstream`、`POST /case-flow/promotions`、`POST /case-flow/transfers`、`POST /case-flow/candidates/{id}/transfer-to-dev`、`GET /case-flow/promotions`、`GET /case-flow/promotions/{id}`、`GET /case-flow/promotions/{id}/evidence-trace`、`POST /case-flow/promotions/{id}/withdraw`、`POST /case-flow/promotions/{id}/approve`、`POST /case-flow/promotions/{id}/request-changes`、`POST /case-flow/promotions/{id}/reject`；`/case-flow/pull` 与 `/sync-upstream` 已停用 |
 | 业务口径 | `GET/POST /calibers`、`GET/PUT/DELETE /calibers/{id}` |
 | 判分器自检 | `GET /grader/mutants`、`POST /grader/evals/run`、`GET /grader/evals` |
 | 统计 | `GET /stats/overview`、`GET /stats/facts`、`GET /stats/datasets`（均排除 `SANDBOX` 草稿试跑） |
@@ -638,7 +663,8 @@ npm run test:e2e    # 「AI 帮我填」主链路回归
 
 ## 13. 已知限制
 
-- RBAC 为单租户模型：支持多用户、多角色与 46 项权限码的完整权限体系，但不做多租户（组织 / 空间）隔离；数据不分归属，所有有读权限的账号看到同一份数据。
+- 多租户隔离基于 PostgreSQL 事务级 RLS：普通请求必须携带项目上下文（`X-Project-Id` / `X-Project-Code`）；平台管理员可在审计页切换全平台视图。PAT 锁定单项目，禁止跨项目访问。
+- L2 共享资产的 `DOMAIN` 写权采用非对称治理：仅同域 QA 的 `PROJECT_OWNER` / `PROJECT_MAINTAINER` 或平台管理员可维护；DEV 可 Fork 调优并通过 `request-publish` 提醒 QA 采纳。
 - 任务执行器为进程内 asyncio 调度；服务重启后执行中的任务会自动续做（在途尝试收口为 `ABORTED` 留审计，未完成用例以 `RESUME` 来源补跑）。多实例部署依赖 Redis 互斥（任务运行锁 + 计划触发锁）；Redis 不可用且多实例同时运行时存在重复执行的可能（单实例不受影响）。
 - 动态多轮的「目标达成」判定依赖模拟器输出与裁判结论，Mock 场景下由注入指令确定。
 - 前端 ECharts 全量包约 1.0 MB（gzip 343 KB），已拆分为独立 vendor chunk；如需进一步瘦身可改为按需引入。
@@ -675,3 +701,8 @@ npm run test:e2e    # 「AI 帮我填」主链路回归
 | [`docs/deployment.md`](docs/deployment.md) | 生产部署（systemd / Nginx）、安全加固与 MySQL 迁移 |
 | [`docs/CONTAINER_RELEASE_GUIDE.md`](docs/CONTAINER_RELEASE_GUIDE.md) | 容器化发布方案：多阶段 Dockerfile、Compose 分层编排、在线/离线交付、升级回滚与安全加固 |
 | [`docs/EXTERNAL_INTEGRATION_QUESTIONS.md`](docs/EXTERNAL_INTEGRATION_QUESTIONS.md) | 外部系统对接待确认事项（Cypher 执行器、数据源、鉴权、快照口径等） |
+| [`docs/CURRENT_PROJECT_STATUS.md`](docs/CURRENT_PROJECT_STATUS.md) | **当前项目权威状态**：版本、迁移、能力、验收与部署 |
+| [`docs/L2_DOMAIN_SCOPE_DELIVERY.md`](docs/L2_DOMAIN_SCOPE_DELIVERY.md) | L2 业务域共享资产、权限边界与解析优先级 |
+| [`docs/PHASE5_GOVERNANCE_DELIVERY_REPORT.md`](docs/PHASE5_GOVERNANCE_DELIVERY_REPORT.md) | Phase 5 数据治理、双向流转、Trace 分治与最终收口 |
+| [`docs/REMOTE_DEPLOY_AND_UPGRADE.md`](docs/REMOTE_DEPLOY_AND_UPGRADE.md) | 腾讯云远程演示环境、版本与一键升级 |
+| [`docs/Billing QA Bench 总体架构与详细设计汇总方案.md`](docs/Billing%20QA%20Bench%20总体架构与详细设计汇总方案.md) | 总体架构与详细设计汇总 |

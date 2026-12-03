@@ -1,3 +1,4 @@
+> **文档状态**：历史阶段报告，仅用于追溯当时交付。当前实现、版本与部署状态以 [`CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md) 为准。
 # Phase 3 交付报告：进程解耦、高并发流控与零停机热发布
 
 > 阶段：Phase 3（对应 `docs/MULTI_TENANT_AGENT_PROMPT.md` v2.0 Task 3.1–3.4）

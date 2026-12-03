@@ -225,3 +225,67 @@ cd frontend && npm run build
 - `pull_subset_from_qa` / `sync_from_upstream` 领域函数仍保留供内部兼容与历史测试使用，但 HTTP 直写入口已禁用，必须走审批流转单。
 - `DOMAIN` 写权限按「同域 QA OWNER/MAINTAINER」执行；DEV Owner 只能 Fork 后调优，不能直接修改共享标准。
 - 本阶段未新增任何中间件，仍为 FastAPI + PostgreSQL + Redis + Nginx + Vue 3。
+
+---
+
+## 10. v2.3.0 最终收口（2026-12-03）
+
+本节覆盖 Phase 5 交付后的安全审查与上线前收口，当前以本节为准。
+
+### 10.1 安全与隔离
+
+- 通知可见性收紧为「当前项目 + 当前业务域 + 平台级事件」，杜绝跨业务域 DOMAIN 通知泄露。
+- 双向流转增加防自批：`approve` / `request-changes` / `reject` 均校验
+  `promotion.submitted_by == reviewer.username`，命中返回 `403 SELF_APPROVAL_FORBIDDEN`。
+- 队列与调度器异常兜底写入 `execution_record.error_message` 前统一调用 `redact_secrets`。
+- 管理员审计支持 `scope=all`；普通成员仍强制项目上下文并严格隔离。
+
+### 10.2 业务闭环
+
+- 候选坏例转交审批通过后，源候选状态更新为 `PROMOTED`；Trace 被 TTL 清理时不阻断转交。
+- `GoldQuery` 随用例流转快照迁移；UPDATE 时刷新 `rows / columns / row_count / fact_ids /
+  template_params / capability_id`，源侧已移除记录在目标侧置 `is_active=False`。
+- DOMAIN Prompt 新增版本写 `prompt:version_created` 域级审计。
+- 新增 `POST /prompts/{id}/request-publish`，DEV 可提醒 QA 采纳发布。
+- Capability 取证与 DataSource 探活支持 `environment_id`，MCP 同步透传。
+- 前端用例编辑仅在新建态填充默认 Prompt，避免覆盖存量绑定；模板下拉显示作用域徽标。
+
+### 10.3 并发与迁移
+
+- 当前迁移 head：`c1a2b3d4e5f6`
+- 新增两个部分唯一索引：
+  - `uq_case_promotion_pending_case`
+  - `uq_case_promotion_pending_candidate`
+- 服务层捕获 `IntegrityError` 转 `409`。
+- 提单时校验 `attached_trace_uid` 属于源项目；历史候选 Trace 已清理时优雅跳过。
+
+### 10.4 当前验收
+
+```text
+python -m billing_qa.db.init_db
+→ b5e2f8c1d7a3 -> c1a2b3d4e5f6，31 张表
+
+pytest -q -m postgres_rls tests/test_tenant_isolation.py tests/test_domain_asset_scope.py
+→ 23 passed
+
+pytest -q tests/test_trace_storage.py tests/test_case_flow_promotion.py tests/test_snapshot_diff.py
+→ 32 passed
+
+pytest -q
+→ 711 passed
+
+ruff check .
+→ All checks passed
+
+npm run build
+→ 通过
+```
+
+### 10.5 当前部署
+
+```text
+版本：v2.3.0
+提交：4b70873
+地址：http://42.192.113.96/
+健康检查：{"status":"ok","app":"BillQABench","env":"prod","db":"up","redis":"up"}
+```

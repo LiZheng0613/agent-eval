@@ -1,3 +1,4 @@
+> **文档状态**：历史阶段报告，仅用于追溯当时交付。当前实现、版本与部署状态以 [`docs/CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md) 为准。
 # Billing QA Bench — 全链路端到端功能验收报告
 
 - 验收对象：`billing-qa-bench` v2.0.0-rc 系列（Phase 1–4 全部功能）
@@ -492,3 +493,56 @@ bqb-worker-qa-v2.0.0-rc4       Up (healthy)  billing-qa/backend:rc4
 
 验收结论：**Phase 0–3、5 全量通过；Phase 4 的 B/C/D 零停机硬断言全部通过，
 A 项在 `--build` 模式下受镜像构建耗时影响未达 25s，预构建部署路径 16.6s 通过。**
+
+---
+
+## 附录：v2.3.0 Phase 5 最终部署复验（2026-12-03）
+
+本附录补充 Phase 5 治理与双向流转上线后的远程复验结果；正文 rc4 章节保留为历史记录。
+
+### 部署
+
+```text
+版本：v2.3.0
+提交：4b70873
+远程目录：/opt/billing-qa-e2e
+迁移：b5e2f8c1d7a3 -> c1a2b3d4e5f6
+```
+
+### 容器状态
+
+```text
+billing-qa-cron-1          billing-qa/backend:v2.3.0    healthy
+billing-qa-frontend-1      billing-qa/frontend:v2.3.0   healthy
+bqb-worker-dev-v2.3.0      billing-qa/backend:v2.3.0    healthy
+bqb-worker-qa-v2.3.0       billing-qa/backend:v2.3.0    healthy
+bqb-api-v2.3.0             billing-qa/backend:v2.3.0    healthy
+billing-qa-postgres-1      postgres:16-alpine           healthy
+billing-qa-redis-1         redis:7-alpine               healthy
+```
+
+### 健康检查
+
+```json
+{"status":"ok","app":"BillQABench","env":"prod","db":"up","redis":"up"}
+```
+
+### 发布行为
+
+- API 蓝绿切换成功，旧 `bqb-api-v2.2.3` 自然 `Exited (0)`。
+- QA / DEV 两个旧 Worker 已写入 DRAINING，`drained=2`。
+- 发布前数据库备份：`deploy/backups/batch_test_20261203_172156.dump`。
+- 管理员全平台审计接口实测可用：`GET /api/v1/audit-logs?scope=all`。
+
+### 验收
+
+```text
+pytest -q
+→ 711 passed
+
+ruff check .
+→ All checks passed
+
+npm run build
+→ 通过
+```

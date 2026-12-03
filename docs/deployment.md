@@ -2,6 +2,8 @@
 
 本文面向单机/单节点生产部署（Linux）。开发环境（Windows + 双 Mock 服务 + Vite）的启动方式见根目录 `README.md`。
 
+> **当前推荐**：生产与远程演示环境使用容器化四角色部署（api / worker-qa / worker-dev / cron），支持 PG RLS、蓝绿 API 与 Worker 软排空。部署细节以 [`CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md) 和 [`REMOTE_DEPLOY_AND_UPGRADE.md`](REMOTE_DEPLOY_AND_UPGRADE.md) 为准；本文的 systemd 方式保留为无 Docker 环境的备选方案。当前版本基线见 [`CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md)。
+
 ## 1. 部署拓扑
 
 ```

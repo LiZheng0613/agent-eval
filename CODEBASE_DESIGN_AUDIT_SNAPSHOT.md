@@ -1,3 +1,4 @@
+> **文档状态**：`98add3b` 工作树只读审计快照，部分结论已被后续提交修复。当前实现以 [`docs/CURRENT_PROJECT_STATUS.md`](docs/CURRENT_PROJECT_STATUS.md) 为准。
 # CODEBASE_DESIGN_AUDIT_SNAPSHOT
 
 > 审计对象：`C:/Users/l30013931/.local/share/opencode/worktree/498247/brave-cabin`

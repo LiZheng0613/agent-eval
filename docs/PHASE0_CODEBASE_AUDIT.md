@@ -1,3 +1,4 @@
+> **文档状态**：历史阶段报告，仅用于追溯当时交付。当前实现、版本与部署状态以 [`CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md) 为准。
 # Phase 0 代码仓核对表
 
 > 项目：`billing-qa-bench`（问账智能客服批量测试平台）

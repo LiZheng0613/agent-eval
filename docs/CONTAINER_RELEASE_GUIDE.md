@@ -7,6 +7,8 @@
 3. **企业生产发布（私有镜像仓库 / 外部托管库）**：只拉取版本化镜像，不触发本机构建；支持直连企业 RDS / Redis，启用只读根文件系统、能力裁剪与资源限额
 4. **内网隔离（Air-Gapped）交付**：构建机导出 `.tar.gz` + `.sha256` 校验包，目标机离线 `docker load` 发布
 
+> 当前发布基线：`v2.3.0`，Git 提交 `4b70873`，迁移 head `c1a2b3d4e5f6`。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后自然退出。
+
 ---
 
 ## 1. 架构与容器拓扑
@@ -201,7 +203,7 @@ chmod +x deploy/scripts/*.sh
 2. 执行升级发布（脚本会在迁移前自动对内置 PostgreSQL 做 `pg_dump -Fc` 快照；使用外部数据库时请先通过云平台或 DBA 完成快照备份）：
 
 ```bash
-./deploy/scripts/release.sh deploy --version v1.1.0 --pull
+./deploy/scripts/release.sh deploy --version v2.3.0 --build --demo
 ```
 
 3. 升级完成后运行冒烟校验：
@@ -215,7 +217,7 @@ curl -fsS http://127.0.0.1:8080/health
 - **兼容型迁移 / 纯代码变更回滚**（一键切回上一版本镜像）：
 
 ```bash
-./deploy/scripts/release.sh rollback --version v1.0.0
+./deploy/scripts/release.sh rollback --version v2.2.3
 ```
 
 - **不可逆表结构变更回滚**：
@@ -225,7 +227,7 @@ curl -fsS http://127.0.0.1:8080/health
 ./deploy/scripts/backup-db.sh restore deploy/backups/batch_test_YYYYMMDD_HHMMSS.dump
 
 # 2) 回滚应用镜像至上一版本
-./deploy/scripts/release.sh rollback --version v1.0.0
+./deploy/scripts/release.sh rollback --version v2.2.3
 ```
 
 ### 6.4 数据库定时备份（crontab 示例）

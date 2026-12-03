@@ -392,3 +392,31 @@ DEV_ENV_ARCHIVE_DAYS=14
 1. **单宿主机 vs 多宿主机 Trace 共享存储**：当前单台云主机通过 Docker 命名卷 `trace_data:/data/traces` 实现零中间件高吞吐落盘；未来若需将 `worker-qa`/`worker-dev` 横向扩容至多台宿主机，将 `trace_data` 切换挂载至腾讯云 CFS（NFS）即可无缝扩展，应用代码零改造。
 2. **PG RLS 纵深加固（可选演进）**：当前 `DOMAIN` 非对称写权限已在应用层 `core/asset_scope.py` 强制收口；后续可在 `set_config` 注入 `app.current_project_stage` 进一步将非对称写策略下沉至 PostgreSQL RLS 策略层形成双保险。
 3. **删任务/删项目的磁盘即时回收（可选演进）**：当前过期文件由按项目独立 TTL 清理任务兜底回收；后续可在物理删除任务或项目接口中增加异步 `unlink` 加速磁盘空间即时释放。
+---
+
+## 附录：Phase 5 当前落地状态（2026-12-03）
+
+- 当前版本：`v2.3.0`
+- 当前提交：`4b70873`
+- 迁移 head：`c1a2b3d4e5f6`
+- 运行地址：`http://42.192.113.96/`
+
+已落地能力：
+
+- L2 三级共享资产：`PLATFORM / DOMAIN / STAGE`，按 `STAGE > DOMAIN > PLATFORM` 就近解析。
+- `DOMAIN` 非对称写权：平台管理员或同域 QA `PROJECT_OWNER` / `PROJECT_MAINTAINER`。
+- 四类 Prompt：`USER_SIMULATOR / LLM_JUDGE / CASE_AUTHOR / SELF_CHECK`。
+- DEV ↔ QA 双向流转：门禁、审批、撤回、防重、防自批、附带 Trace 代理查看。
+- Trace 团队物理分治：`{domain}/{stage}/p_{project_id}/...`，DEV / QA 独立 TTL。
+- 审计：项目 + 业务域 + 平台级可见；管理员支持 `scope=all`。
+- 容器发布：API 蓝绿 + Worker 软排空 + Nginx upstream 原子切换。
+
+当前验收：
+
+```text
+pytest -q → 711 passed
+ruff check . → All checks passed
+npm run build → 通过
+```
+
+> 详细状态与文档索引见 `docs/CURRENT_PROJECT_STATUS.md`。

@@ -1,3 +1,4 @@
+> **文档状态**：历史阶段报告，仅用于追溯当时交付。当前实现、版本与部署状态以 [`CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md) 为准。
 # Phase 1 交付报告：两级空间建模、PG RLS 与 Vue 3 租户化
 
 > 日期：2026-12-02
