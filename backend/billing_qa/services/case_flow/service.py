@@ -15,10 +15,12 @@ import uuid
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.asset_scope import resolve_l2_by_code
+from billing_qa.core.audit import write_audit
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from billing_qa.core.permissions import (
@@ -33,13 +35,15 @@ from billing_qa.core.search import (
 )
 from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session
+from billing_qa.models.candidate import CaseCandidate
+from billing_qa.models.capability import Capability
 from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.enums import ExecutionStatus
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.models.user import SysAuditLog, SysPermission, SysRole, sys_role_permission
+from billing_qa.models.user import SysPermission, SysRole, sys_role_permission
 from billing_qa.models.workspace import Project, ProjectMember
 from billing_qa.schemas.case_flow import (
     PromotionDetail,
@@ -122,9 +126,13 @@ async def _require_project_permission(
 
 
 async def _require_target_maintainer(
-    db: AsyncSession, user: CurrentUser, target_project_id: int
+    db: AsyncSession,
+    user: CurrentUser,
+    target_project_id: int,
+    *,
+    label: str = "目标项目",
 ) -> None:
-    """晋级评审必须发生在目标 QA 项目，且角色为 PROJECT_MAINTAINER 及以上。"""
+    """评审必须发生在流转目标项目，且角色为 PROJECT_MAINTAINER 及以上。"""
     await _require_project_permission(
         db, user, target_project_id, CASE_FLOW_PROMOTE_APPROVE
     )
@@ -139,7 +147,7 @@ async def _require_target_maintainer(
         )
     )
     if role_code not in {"PROJECT_OWNER", "PROJECT_MAINTAINER"}:
-        raise ForbiddenError("仅目标 QA 项目维护者及以上可以评审用例晋级")
+        raise ForbiddenError(f"仅{label}维护者及以上可以评审用例流转单")
 
 
 async def _require_domain_pair(
@@ -170,6 +178,43 @@ async def _qa_project_for(db: AsyncSession, domain_id: int) -> Project:
     if project is None:
         raise ValidationError("当前业务域缺少可用的 QA 项目")
     return project
+
+
+async def _dev_project_for(db: AsyncSession, domain_id: int) -> Project:
+    project = (
+        await db.execute(
+            select(Project)
+            .where(
+                Project.domain_id == domain_id,
+                Project.stage == "DEV",
+                Project.is_active.is_(True),
+            )
+            .order_by(Project.id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if project is None:
+        raise ValidationError("当前业务域缺少可用的 DEV 项目")
+    return project
+
+
+async def _load_transfer_pair(
+    db: AsyncSession, source_project_id: int
+) -> tuple[Project, Project, str]:
+    """返回 (source, target, direction)，按源项目阶段自动判定目标。"""
+    source = await db.get(Project, source_project_id)
+    if source is None:
+        raise NotFoundError("源项目不存在")
+    if source.stage == "DEV":
+        target = await _qa_project_for(db, source.domain_id)
+        direction = "DEV_TO_QA"
+    elif source.stage == "QA":
+        target = await _dev_project_for(db, source.domain_id)
+        direction = "QA_TO_DEV"
+    else:
+        raise ValidationError("仅 DEV / QA 项目可以发起用例流转")
+    await _require_domain_pair(db, source.id, target.id)
+    return source, target, direction
 
 
 async def _load_dev_scope(
@@ -235,6 +280,9 @@ async def _remap_references(
 ) -> dict[str, Any]:
     """把快照中的环境 / Prompt 引用映射到目标空间同 code 资产。"""
     data = dict(snapshot)
+    target_domain_id = await db.scalar(
+        select(Project.domain_id).where(Project.id == target_project_id)
+    )
     env_id = data.get("environment_id")
     if env_id is not None:
         env = await db.get(Environment, int(env_id))
@@ -263,37 +311,19 @@ async def _remap_references(
         template = await db.get(PromptTemplate, int(template_id))
         target_template = None
         if template is not None:
-            target_template = (
-                await db.execute(
-                    select(PromptTemplate)
-                    .where(
-                        PromptTemplate.code == template.code,
-                        or_(
-                            PromptTemplate.project_id == target_project_id,
-                            and_(
-                                PromptTemplate.project_id.is_(None),
-                                PromptTemplate.domain_id.is_(None),
-                            ),
-                            and_(
-                                PromptTemplate.project_id.is_(None),
-                                PromptTemplate.domain_id
-                                == select(Project.domain_id)
-                                .where(Project.id == target_project_id)
-                                .scalar_subquery(),
-                            ),
-                        ),
-                    )
-                    .order_by(
-                        case(
-                            (PromptTemplate.project_id.is_not(None), 0),
-                            (PromptTemplate.domain_id.is_not(None), 1),
-                            else_=2,
-                        ),
-                        PromptTemplate.id.asc(),
-                    )
-                    .limit(1)
+            if template.project_id is None:
+                # DOMAIN / PLATFORM 共享模板跨阶段保持原引用，避免目标阶段
+                # 同名私有模板抢占共享语义。
+                target_template = template
+            else:
+                target_template = await resolve_l2_by_code(
+                    db,
+                    PromptTemplate,
+                    PromptTemplate.code,
+                    template.code,
+                    project_id=target_project_id,
+                    domain_id=target_domain_id,
                 )
-            ).scalar_one_or_none()
         if target_template is None:
             data[field] = None
             data[strategy_field] = "LATEST"
@@ -322,6 +352,7 @@ def _gate(
     name: str,
     issues: list[str],
     *,
+    warnings: list[str] | None = None,
     details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -330,6 +361,7 @@ def _gate(
         "name": name,
         "passed": not issues,
         "issues": issues,
+        "warnings": list(warnings or []),
         "details": details or {},
     }
 
@@ -382,9 +414,15 @@ def _gate_contract(case: TestCase) -> dict[str, Any]:
 
 
 async def _gate_template_rules(
-    db: AsyncSession, case: TestCase, source_project_id: int
+    db: AsyncSession,
+    case: TestCase,
+    source_project_id: int,
+    *,
+    target_project_id: int | None = None,
+    target_domain_id: int | None = None,
 ) -> dict[str, Any]:
     issues: list[str] = []
+    warnings: list[str] = []
     details: dict[str, Any] = {}
 
     for field, label in (
@@ -415,7 +453,35 @@ async def _gate_template_rules(
         )
         if strategy == "PINNED" and not version:
             issues.append(f"{label}选择 PINNED 策略时必须指定版本号")
-        details[label] = {"id": template.id, "code": template.code}
+        details[label] = {
+            "id": template.id,
+            "code": template.code,
+            "scope": "STAGE"
+            if template.project_id is not None
+            else ("DOMAIN" if template.domain_id is not None else "PLATFORM"),
+        }
+        # DEV_TO_QA Gate 2：DEV 独有 STAGE 模板必须在 QA 空间可解析到同 code。
+        if (
+            target_project_id is not None
+            and template.project_id == source_project_id
+        ):
+            resolved = await resolve_l2_by_code(
+                db,
+                PromptTemplate,
+                PromptTemplate.code,
+                template.code,
+                project_id=target_project_id,
+                domain_id=target_domain_id,
+            )
+            if resolved is None:
+                issues.append(
+                    f"{label} {template.code} 为 DEV 独有模板，QA 空间无法按 code 解析到同编码模板"
+                )
+            else:
+                warnings.append(
+                    f"{label} {template.code} 将在 QA 空间解析为 {resolved.name}（id={resolved.id}），请确认内容对齐"
+                )
+                details[label]["target_template_id"] = resolved.id
 
     overrides = case.prompt_overrides
     if overrides is not None:
@@ -462,7 +528,14 @@ async def _gate_template_rules(
                     issues.append(f"expected_rules.{key} 必须是数组")
             details["expected_rules_keys"] = sorted(rules)
 
-    return _gate(2, "TEMPLATE_RULES", "模板与规则静态自检", issues, details=details)
+    return _gate(
+        2,
+        "TEMPLATE_RULES",
+        "模板与规则静态自检",
+        issues,
+        warnings=warnings,
+        details=details,
+    )
 
 
 async def _gate_execution_evidence(
@@ -538,6 +611,7 @@ async def _gate_lineage_dedupe(
     target_project_id: int,
     *,
     source_project_id: int,
+    target_label: str = "QA",
 ) -> dict[str, Any]:
     await _require_domain_pair(db, source_project_id, target_project_id)
     lineage = _ensure_lineage(case)
@@ -563,7 +637,17 @@ async def _gate_lineage_dedupe(
         "target_version_at_submit": paired.current_version if paired is not None else None,
     }
     if paired is not None:
-        return _gate(4, "LINEAGE_DEDUPE", "血缘定位与查重预警", issues, details=details)
+        details["target_snapshot_version"] = paired.current_version
+        details["diff"] = diff_snapshots(
+            await _latest_snapshot(db, paired), await _latest_snapshot(db, case)
+        )
+        return _gate(
+            4 if target_label == "QA" else 3,
+            "LINEAGE_DEDUPE",
+            "血缘定位与查重预警",
+            issues,
+            details=details,
+        )
 
     exact = None
     if case.dedupe_hash:
@@ -580,7 +664,7 @@ async def _gate_lineage_dedupe(
             )
         ).scalar_one_or_none()
     if exact is not None:
-        issues.append(f"QA 空间已存在同 dedupe_hash 用例 {exact.code}，禁止重复导入")
+        issues.append(f"{target_label} 空间已存在同 dedupe_hash 用例 {exact.code}，禁止重复导入")
         details["exact_duplicate"] = {"id": exact.id, "code": exact.code}
     else:
         code_case = (
@@ -596,7 +680,7 @@ async def _gate_lineage_dedupe(
         ).scalar_one_or_none()
         if code_case is not None:
             issues.append(
-                f"QA 空间已存在同编号用例 {code_case.code}，请调整编号或先建立血缘配对"
+                f"{target_label} 空间已存在同编号用例 {code_case.code}，请调整编号或先建立血缘配对"
             )
             details["code_duplicate"] = {"id": code_case.id, "code": code_case.code}
 
@@ -638,7 +722,7 @@ async def _gate_lineage_dedupe(
         similar = similar[:5]
     if similar:
         warnings.append(
-            "QA 空间存在相似用例，评审时请确认是否应改为 UPDATE：" + "、".join(
+            f"{target_label} 空间存在相似用例，评审时请确认是否应改为 UPDATE：" + "、".join(
                 f"{item['code']}({item['score']})" for item in similar
             )
         )
@@ -647,12 +731,22 @@ async def _gate_lineage_dedupe(
 
 
 async def _run_gates(
-    db: AsyncSession, case: TestCase, target_project_id: int
+    db: AsyncSession,
+    case: TestCase,
+    target_project_id: int,
+    *,
+    target_domain_id: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     evidence_gate, evidence = await _gate_execution_evidence(db, case)
     gates = [
         _gate_contract(case),
-        await _gate_template_rules(db, case, case.project_id),
+        await _gate_template_rules(
+            db,
+            case,
+            case.project_id,
+            target_project_id=target_project_id,
+            target_domain_id=target_domain_id,
+        ),
         evidence_gate,
     ]
     lineage_gate = await _gate_lineage_dedupe(
@@ -662,11 +756,17 @@ async def _run_gates(
     passed = all(gate["passed"] for gate in gates)
     details = lineage_gate["details"]
     warnings = [
+        item
+        for gate in gates
+        for item in (gate.get("warnings") or [])
+    ]
+    warnings.extend(
         f"相似用例 {item['code']}（相似度 {item['score']}）"
         for item in details.get("similar_cases") or []
-    ]
+    )
     report = {
         "passed": passed,
+        "direction": "DEV_TO_QA",
         "action_type": details.get("action_type", "CREATE"),
         "target_case_id": details.get("target_case_id"),
         "target_version_at_submit": details.get("target_version_at_submit"),
@@ -676,6 +776,184 @@ async def _run_gates(
     return report, evidence
 
 
+async def _gate_transfer_asset_integrity(
+    db: AsyncSession, case: TestCase, source_project: Project, target_project: Project
+) -> dict[str, Any]:
+    """QA_TO_DEV Gate 1：契约 + 域共享资产完整性。"""
+    issues: list[str] = []
+    warnings: list[str] = []
+    details: dict[str, Any] = {}
+
+    case_type = str(case.case_type or "SINGLE")
+    if case_type == "SINGLE" and not (case.query or "").strip():
+        issues.append("单轮用例必须填写 query")
+    elif case_type in {"STATIC_MULTI", "DYNAMIC_MULTI"} and not (
+        case.turns or case.user_goal
+    ):
+        issues.append("多轮用例必须填写 turns 或 user_goal")
+
+    for field, label, expected in (
+        ("simulator_template_id", "模拟器模板", "USER_SIMULATOR"),
+        ("judge_template_id", "裁判模板", "LLM_JUDGE"),
+    ):
+        template_id = getattr(case, field, None)
+        if template_id is None:
+            continue
+        template = await db.get(PromptTemplate, int(template_id))
+        if template is None:
+            issues.append(f"{label}不存在")
+            continue
+        if template.template_type != expected:
+            issues.append(f"{label}类型不匹配（应为 {expected}）")
+        if template.project_id not in (None, source_project.id):
+            issues.append(f"{label}不属于当前空间")
+        resolved = await resolve_l2_by_code(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template.code,
+            project_id=target_project.id,
+            domain_id=target_project.domain_id,
+        )
+        if resolved is None:
+            warnings.append(
+                f"{label} {template.code} 在 DEV 空间暂无同编码模板，开发审批时需先准备"
+            )
+        details[label] = {"id": template.id, "code": template.code}
+
+    plan = case.plan_spec if isinstance(case.plan_spec, dict) else {}
+    required = plan.get("required_capabilities")
+    if isinstance(required, list):
+        for key in required:
+            text = str(key or "").strip()
+            if not text:
+                continue
+            capability = await resolve_l2_by_code(
+                db,
+                Capability,
+                Capability.key,
+                text,
+                project_id=source_project.id,
+                domain_id=source_project.domain_id,
+            )
+            if capability is None:
+                issues.append(f"取数能力 {text} 在业务域共享资产中不存在")
+            else:
+                details.setdefault("capabilities", []).append(text)
+    return _gate(
+        1,
+        "CONTRACT_AND_DOMAIN_ASSETS",
+        "契约与域共享资产完整性",
+        issues,
+        warnings=warnings,
+        details=details,
+    )
+
+
+async def _gate_transfer_target_alignment(
+    db: AsyncSession, case: TestCase, target_project: Project
+) -> dict[str, Any]:
+    """QA_TO_DEV Gate 2：目标环境与模板对齐预检（只告警，不阻断）。"""
+    warnings: list[str] = []
+    details: dict[str, Any] = {}
+    env_id = case.environment_id
+    if env_id is not None:
+        env = await db.get(Environment, int(env_id))
+        if env is not None:
+            target_env = (
+                await db.execute(
+                    select(Environment)
+                    .where(
+                        Environment.project_id == target_project.id,
+                        Environment.code == env.code,
+                        Environment.is_archived.is_(False),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            details["environment"] = {
+                "source_code": env.code,
+                "target_env_id": target_env.id if target_env else None,
+            }
+            if target_env is None:
+                warnings.append(
+                    f"DEV 空间缺少同名调测环境 {env.code}，审批合入时需人工确认"
+                )
+    for field, label in (
+        ("simulator_template_id", "模拟器模板"),
+        ("judge_template_id", "裁判模板"),
+    ):
+        template_id = getattr(case, field, None)
+        if template_id is None:
+            continue
+        template = await db.get(PromptTemplate, int(template_id))
+        if template is None:
+            continue
+        resolved = await resolve_l2_by_code(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template.code,
+            project_id=target_project.id,
+            domain_id=target_project.domain_id,
+        )
+        details[label] = {
+            "source_id": template.id,
+            "source_code": template.code,
+            "target_id": resolved.id if resolved else None,
+        }
+        if resolved is None:
+            warnings.append(
+                f"DEV 空间暂无同编码{label} {template.code}，审批时需关注"
+            )
+        elif template.project_id is not None and resolved.id != template.id:
+            warnings.append(
+                f"{label} {template.code} 将使用 DEV 同编码模板 {resolved.name}"
+            )
+    return _gate(
+        2,
+        "TARGET_ALIGNMENT",
+        "目标环境与模板对齐预检",
+        [],
+        warnings=warnings,
+        details=details,
+    )
+
+
+async def _run_transfer_gates(
+    db: AsyncSession, case: TestCase, target_project: Project
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """QA_TO_DEV 三道前置体检（不要求 PASS，允许失败复现用例）。"""
+    source_project = await db.get(Project, case.project_id)
+    if source_project is None:
+        raise NotFoundError("源 QA 项目不存在")
+    gates = [
+        await _gate_transfer_asset_integrity(db, case, source_project, target_project),
+        await _gate_transfer_target_alignment(db, case, target_project),
+        await _gate_lineage_dedupe(
+            db,
+            case,
+            target_project.id,
+            source_project_id=source_project.id,
+            target_label="DEV",
+        ),
+    ]
+    passed = all(gate["passed"] for gate in gates)
+    lineage = gates[-1]["details"]
+    warnings = [item for gate in gates for item in (gate.get("warnings") or [])]
+    report = {
+        "passed": passed,
+        "direction": "QA_TO_DEV",
+        "action_type": lineage.get("action_type", "CREATE"),
+        "target_case_id": lineage.get("target_case_id"),
+        "target_version_at_submit": lineage.get("target_version_at_submit"),
+        "diff": lineage.get("diff") or [],
+        "gates": gates,
+        "warnings": warnings,
+    }
+    return report, None
+
+
 # ---------------------------------------------------------------------- #
 # 审计
 # ---------------------------------------------------------------------- #
@@ -683,23 +961,22 @@ def _audit(
     db: AsyncSession,
     *,
     project_id: int,
+    domain_id: int | None = None,
     user: CurrentUser | None,
     action: str,
     resource: str,
     resource_id: int | str,
     detail: dict[str, Any] | None = None,
 ) -> None:
-    db.add(
-        SysAuditLog(
-            project_id=project_id,
-            actor_id=user.id if user is not None else None,
-            actor_username=user.username if user is not None else "system",
-            action=action,
-            resource=resource,
-            resource_id=str(resource_id),
-            success=True,
-            detail=detail,
-        )
+    write_audit(
+        db,
+        project_id=project_id,
+        domain_id=domain_id,
+        user=user,
+        action=action,
+        resource=resource,
+        resource_id=resource_id,
+        detail=detail,
     )
 
 
@@ -1110,35 +1387,45 @@ async def ignore_upstream_version(
 # 链路 B：Dev → QA 四道门禁晋级
 # ---------------------------------------------------------------------- #
 async def submit_promotion(
-    dev_project_id: int,
+    source_project_id: int,
     source_case_ids: list[int],
     *,
     operator: CurrentUser,
     note: str | None = None,
+    attached_trace_uid: str | None = None,
 ) -> list[PromotionOut]:
     ordered = list(dict.fromkeys(int(cid) for cid in source_case_ids))
     if not ordered:
-        raise ValidationError("至少选择一条 Dev 用例")
+        raise ValidationError("至少选择一条用例")
     created: list[CasePromotion] = []
     async with open_bypass_session() as db:
-        dev, qa = await _load_dev_scope(db, dev_project_id)
-        await _require_project_permission(db, operator, dev.id, CASE_FLOW_PROMOTE_SUBMIT)
+        source, target, direction = await _load_transfer_pair(db, source_project_id)
+        await _require_project_permission(
+            db, operator, source.id, CASE_FLOW_PROMOTE_SUBMIT
+        )
         for case_id in ordered:
             case = await db.get(TestCase, case_id)
             if (
                 case is None
-                or case.project_id != dev.id
+                or case.project_id != source.id
                 or case.deleted_at is not None
             ):
-                raise NotFoundError(f"Dev 用例 {case_id} 不存在或不属于当前项目")
+                raise NotFoundError(f"用例 {case_id} 不存在或不属于当前项目")
             _ensure_lineage(case)
             snapshot = await _latest_snapshot(db, case)
-            report, evidence = await _run_gates(db, case, qa.id)
+            if direction == "DEV_TO_QA":
+                report, evidence = await _run_gates(
+                    db, case, target.id, target_domain_id=target.domain_id
+                )
+            else:
+                report, evidence = await _run_transfer_gates(db, case, target)
             promotion = CasePromotion(
-                domain_id=dev.domain_id,
-                source_project_id=dev.id,
-                target_project_id=qa.id,
+                domain_id=source.domain_id,
+                source_project_id=source.id,
+                target_project_id=target.id,
                 source_case_id=case.id,
+                direction=direction,
+                attached_trace_uid=attached_trace_uid,
                 source_revision_version=case.current_version,
                 source_snapshot=snapshot,
                 target_case_id=report.get("target_case_id"),
@@ -1155,13 +1442,19 @@ async def submit_promotion(
             if report["passed"]:
                 _audit(
                     db,
-                    project_id=qa.id,
+                    project_id=target.id,
+                    domain_id=source.domain_id,
                     user=operator,
-                    action="case_promotion:submitted",
+                    action=(
+                        "case_promotion:submitted"
+                        if direction == "DEV_TO_QA"
+                        else "case_transfer:submitted"
+                    ),
                     resource="case_promotion",
                     resource_id=promotion.id,
                     detail={
-                        "source_project_id": dev.id,
+                        "direction": direction,
+                        "source_project_id": source.id,
                         "source_case_id": case.id,
                         "source_case_code": case.code,
                         "action_type": report["action_type"],
@@ -1170,6 +1463,130 @@ async def submit_promotion(
                 )
         await db.commit()
         return [PromotionOut.model_validate(item) for item in created]
+
+
+async def submit_transfer_to_dev(
+    qa_project_id: int,
+    source_case_ids: list[int],
+    *,
+    operator: CurrentUser,
+    note: str | None = None,
+    attached_trace_uid: str | None = None,
+) -> list[PromotionOut]:
+    """QA → DEV 测试主动下发（走三道体检 + 开发审批）。"""
+    return await submit_promotion(
+        qa_project_id,
+        source_case_ids,
+        operator=operator,
+        note=note,
+        attached_trace_uid=attached_trace_uid,
+    )
+
+
+def _probe_case_from_snapshot(snapshot: dict[str, Any], project_id: int) -> TestCase:
+    fields = {
+        key: value
+        for key, value in snapshot.items()
+        if key in TestCase.__table__.columns
+        and key
+        not in {
+            "id",
+            "project_id",
+            "current_version",
+            "deleted_at",
+            "created_at",
+            "updated_at",
+        }
+    }
+    fields.setdefault("code", f"CANDIDATE-{uuid.uuid4().hex[:8]}")
+    fields.setdefault("name", str(fields.get("query") or "候选坏例")[:80])
+    fields.setdefault("case_type", "SINGLE")
+    fields.setdefault("status", "ACTIVE")
+    fields.setdefault("tags", [])
+    probe = TestCase(**fields, project_id=project_id, current_version=0)
+    probe.lineage_key = str(snapshot.get("lineage_key") or uuid.uuid4().hex)
+    return probe
+
+
+async def transfer_candidate_to_dev(
+    candidate_id: int,
+    *,
+    operator: CurrentUser,
+    note: str | None = None,
+    attached_trace_uid: str | None = None,
+) -> PromotionOut:
+    """QA 候选坏例一键转交 DEV 审批。"""
+    async with open_bypass_session() as db:
+        candidate = await db.get(CaseCandidate, candidate_id)
+        if candidate is None:
+            raise NotFoundError("候选用例不存在")
+        source = await db.get(Project, candidate.project_id)
+        if source is None or source.stage != "QA":
+            raise ValidationError("仅 QA 候选池可以转交开发")
+        await _require_project_permission(
+            db, operator, source.id, CASE_FLOW_PROMOTE_SUBMIT
+        )
+        target = await _dev_project_for(db, source.domain_id)
+        await _require_domain_pair(db, source.id, target.id)
+
+        source_case: TestCase | None = None
+        if candidate.promoted_case_id is not None:
+            source_case = await db.get(TestCase, candidate.promoted_case_id)
+        if source_case is not None and source_case.deleted_at is None:
+            snapshot = await _latest_snapshot(db, source_case)
+            probe = source_case
+            source_revision_version = source_case.current_version
+        else:
+            draft = candidate.draft if isinstance(candidate.draft, dict) else {}
+            snapshot = dict(draft)
+            snapshot.setdefault("query", candidate.raw_question)
+            snapshot.setdefault("code", f"CANDIDATE-{candidate.id}")
+            snapshot.setdefault("name", candidate.raw_question[:80])
+            snapshot.setdefault("case_type", "SINGLE")
+            probe = _probe_case_from_snapshot(snapshot, source.id)
+            source_revision_version = 0
+
+        report, _ = await _run_transfer_gates(db, probe, target)
+        promotion = CasePromotion(
+            domain_id=source.domain_id,
+            source_project_id=source.id,
+            target_project_id=target.id,
+            source_case_id=source_case.id if source_case is not None else None,
+            source_candidate_id=candidate.id,
+            direction="QA_TO_DEV",
+            attached_trace_uid=attached_trace_uid or candidate.trace_uid,
+            source_revision_version=source_revision_version,
+            source_snapshot=snapshot,
+            target_case_id=report.get("target_case_id"),
+            action_type=report["action_type"],
+            status="PENDING_REVIEW" if report["passed"] else "GATE_FAILED",
+            gate_report=report,
+            evidence_snapshot=None,
+            submit_note=note,
+            submitted_by=operator.username,
+        )
+        db.add(promotion)
+        candidate.status = "TRIAGED"
+        await db.flush()
+        if report["passed"]:
+            _audit(
+                db,
+                project_id=target.id,
+                domain_id=source.domain_id,
+                user=operator,
+                action="case_transfer:candidate_submitted",
+                resource="case_promotion",
+                resource_id=promotion.id,
+                detail={
+                    "direction": "QA_TO_DEV",
+                    "source_candidate_id": candidate.id,
+                    "source_case_id": promotion.source_case_id,
+                    "attached_trace_uid": promotion.attached_trace_uid,
+                    "gate_report": report,
+                },
+            )
+        await db.commit()
+        return PromotionOut.model_validate(promotion)
 
 
 async def _load_promotion_for_update(
@@ -1187,6 +1604,192 @@ async def _load_promotion_for_update(
     return promotion
 
 
+async def _approve_qa_to_dev(
+    db: AsyncSession,
+    promotion: CasePromotion,
+    *,
+    reviewer: CurrentUser,
+    comment: str | None,
+) -> PromotionOut:
+    """QA → DEV 审批合入：写入 DEV 空间并建立反向血缘。"""
+    await _require_target_maintainer(
+        db, reviewer, promotion.target_project_id, label="DEV 项目"
+    )
+    target_project = await db.get(Project, promotion.target_project_id)
+    if target_project is None:
+        raise NotFoundError("目标 DEV 项目不存在")
+    await _require_domain_pair(
+        db, promotion.source_project_id, promotion.target_project_id
+    )
+    source_case = (
+        await db.get(TestCase, promotion.source_case_id)
+        if promotion.source_case_id is not None
+        else None
+    )
+    snapshot = await _remap_references(
+        db, promotion.source_snapshot, promotion.target_project_id
+    )
+    lineage_key = (
+        source_case.lineage_key
+        if source_case is not None and source_case.lineage_key
+        else str(snapshot.get("lineage_key") or uuid.uuid4().hex)
+    )
+    origin_type = (
+        "MINED_FROM_TRACE"
+        if promotion.source_candidate_id is not None
+        else "PULLED_FROM_QA"
+    )
+    upstream_case_id = source_case.id if source_case is not None else None
+    upstream_revision_version = (
+        promotion.source_revision_version if source_case is not None else None
+    )
+
+    if promotion.action_type == "CREATE":
+        desired_code = str(snapshot.get("code") or f"TRANSFER-{promotion.id}")
+        exists = await db.scalar(
+            select(TestCase.id).where(
+                TestCase.project_id == promotion.target_project_id,
+                TestCase.code == desired_code,
+            )
+        )
+        if exists is not None:
+            raise ConflictError(
+                f"DEV 空间已存在编号 {desired_code}，请退回测试调整编号后重新提交"
+            )
+        fields = {
+            key: value
+            for key, value in snapshot.items()
+            if key in TestCase.__table__.columns
+            and key
+            not in {
+                "id",
+                "project_id",
+                "code",
+                "current_version",
+                "deleted_at",
+            }
+        }
+        target_case = TestCase(
+            **fields,
+            project_id=promotion.target_project_id,
+            code=desired_code,
+            current_version=1,
+            lineage_key=lineage_key,
+            upstream_case_id=upstream_case_id,
+            upstream_revision_version=upstream_revision_version,
+            origin_type=origin_type,
+            case_tier="DEV_WORKING",
+            created_by=reviewer.username,
+            updated_by=reviewer.username,
+        )
+        db.add(target_case)
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            raise ConflictError(
+                f"DEV 空间已存在编号 {desired_code}，请退回测试调整编号后重新提交"
+            ) from exc
+        db.add(
+            TestCaseRevision(
+                case_id=target_case.id,
+                project_id=promotion.target_project_id,
+                version=1,
+                change_type="CREATE",
+                operator=reviewer.username,
+                summary=f"由 QA 用例流转创建（{promotion.submitted_by}）",
+                snapshot=build_snapshot(target_case),
+            )
+        )
+    else:
+        target_case = (
+            await db.get(TestCase, promotion.target_case_id)
+            if promotion.target_case_id is not None
+            else None
+        )
+        if target_case is None or target_case.project_id != promotion.target_project_id:
+            target_case = (
+                await db.execute(
+                    select(TestCase)
+                    .where(
+                        TestCase.project_id == promotion.target_project_id,
+                        TestCase.lineage_key == lineage_key,
+                        TestCase.deleted_at.is_(None),
+                    )
+                    .order_by(TestCase.id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if target_case is None or target_case.deleted_at is not None:
+            raise ConflictError("DEV 目标用例已不存在，请退回测试后重新提交")
+        baseline = (promotion.gate_report or {}).get("target_version_at_submit")
+        if baseline is not None and int(target_case.current_version) != int(baseline):
+            raise ConflictError(
+                "DEV 用例在审批期间已产生新版本（基线冲突），请退回测试重新提交"
+            )
+        _apply_snapshot(target_case, snapshot, include_code=False)
+        target_case.origin_type = origin_type
+        target_case.case_tier = "DEV_WORKING"
+        target_case.upstream_case_id = upstream_case_id
+        target_case.upstream_revision_version = upstream_revision_version
+        target_case.lineage_key = lineage_key
+        target_case.updated_by = reviewer.username
+        target_case.current_version += 1
+        await db.flush()
+        db.add(
+            TestCaseRevision(
+                case_id=target_case.id,
+                project_id=promotion.target_project_id,
+                version=target_case.current_version,
+                change_type="UPDATE",
+                operator=reviewer.username,
+                summary=f"由 QA 用例流转更新 v{promotion.source_revision_version}",
+                snapshot=build_snapshot(target_case),
+            )
+        )
+
+    promotion.target_case_id = target_case.id
+    promotion.status = "APPROVED"
+    promotion.reviewer_id = reviewer.id
+    promotion.reviewed_by = reviewer.username
+    promotion.review_comment = comment
+    promotion.reviewed_at = now()
+
+    detail = {
+        "promotion_id": promotion.id,
+        "direction": "QA_TO_DEV",
+        "action_type": promotion.action_type,
+        "target_case_id": target_case.id,
+        "target_case_code": target_case.code,
+        "target_version": target_case.current_version,
+        "source_case_id": promotion.source_case_id,
+        "review_comment": comment,
+    }
+    _audit(
+        db,
+        project_id=promotion.target_project_id,
+        domain_id=promotion.domain_id,
+        user=reviewer,
+        action="case_transfer:approved",
+        resource="case_promotion",
+        resource_id=promotion.id,
+        detail=detail,
+    )
+    _audit(
+        db,
+        project_id=promotion.source_project_id,
+        domain_id=promotion.domain_id,
+        user=reviewer,
+        action="case_transfer:approved",
+        resource="case_promotion",
+        resource_id=promotion.id,
+        detail=detail,
+    )
+    if source_case is not None:
+        source_case.updated_by = reviewer.username
+    await db.commit()
+    return PromotionOut.model_validate(promotion)
+
+
 async def approve_promotion(
     promotion_id: int,
     *,
@@ -1197,9 +1800,13 @@ async def approve_promotion(
     async with open_bypass_session() as db:
         promotion = await _load_promotion_for_update(db, promotion_id)
         if int(project_id) != promotion.target_project_id:
-            raise ForbiddenError("只能在目标 QA 项目内评审该晋级单")
+            raise ForbiddenError("只能在流转目标项目内评审该流转单")
         if promotion.status != "PENDING_REVIEW":
-            raise ConflictError("仅待评审的晋级单可以批准")
+            raise ConflictError("仅待评审的流转单可以批准")
+        if promotion.direction == "QA_TO_DEV":
+            return await _approve_qa_to_dev(
+                db, promotion, reviewer=reviewer, comment=comment
+            )
         await _require_target_maintainer(db, reviewer, promotion.target_project_id)
         source_case = await db.get(TestCase, promotion.source_case_id)
         if source_case is None or source_case.deleted_at is not None:
@@ -1344,6 +1951,7 @@ async def approve_promotion(
         _audit(
             db,
             project_id=promotion.target_project_id,
+            domain_id=promotion.domain_id,
             user=reviewer,
             action="case_promotion:approved",
             resource="case_promotion",
@@ -1353,6 +1961,7 @@ async def approve_promotion(
         _audit(
             db,
             project_id=promotion.source_project_id,
+            domain_id=promotion.domain_id,
             user=reviewer,
             action="case_promotion:approved",
             resource="case_promotion",
@@ -1377,10 +1986,15 @@ async def _review_decision(
     async with open_bypass_session() as db:
         promotion = await _load_promotion_for_update(db, promotion_id)
         if int(project_id) != promotion.target_project_id:
-            raise ForbiddenError("只能在目标 QA 项目内评审该晋级单")
+            raise ForbiddenError("只能在流转目标项目内评审该流转单")
         if promotion.status != "PENDING_REVIEW":
-            raise ConflictError("仅待评审的晋级单可以评审")
-        await _require_target_maintainer(db, reviewer, promotion.target_project_id)
+            raise ConflictError("仅待评审的流转单可以评审")
+        await _require_target_maintainer(
+            db,
+            reviewer,
+            promotion.target_project_id,
+            label="DEV 项目" if promotion.direction == "QA_TO_DEV" else "QA 项目",
+        )
         promotion.status = status
         promotion.reviewer_id = reviewer.id
         promotion.reviewed_by = reviewer.username
@@ -1389,12 +2003,14 @@ async def _review_decision(
         _audit(
             db,
             project_id=promotion.source_project_id,
+            domain_id=promotion.domain_id,
             user=reviewer,
             action=action,
             resource="case_promotion",
             resource_id=promotion.id,
             detail={
                 "promotion_id": promotion.id,
+                "direction": promotion.direction,
                 "source_case_id": promotion.source_case_id,
                 "review_comment": comment,
                 "status": status,
@@ -1443,6 +2059,7 @@ async def list_promotions(
     *,
     status: str | None = None,
     direction: str | None = None,
+    box: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PromotionList:
@@ -1454,10 +2071,19 @@ async def list_promotions(
     ]
     if status:
         conditions.append(CasePromotion.status == status)
-    if direction == "submitted":
-        conditions.append(CasePromotion.source_project_id == project_id)
-    elif direction == "review":
+    if box == "incoming":
         conditions.append(CasePromotion.target_project_id == project_id)
+    elif box == "outgoing":
+        conditions.append(CasePromotion.source_project_id == project_id)
+    elif direction in {"submitted", "review"}:
+        # 兼容旧前端：submitted=我发起的，review=待我审批
+        conditions.append(
+            CasePromotion.source_project_id == project_id
+            if direction == "submitted"
+            else CasePromotion.target_project_id == project_id
+        )
+    elif direction in {"DEV_TO_QA", "QA_TO_DEV"}:
+        conditions.append(CasePromotion.direction == direction)
     total = int(
         (
             await db.execute(

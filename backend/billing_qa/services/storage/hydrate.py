@@ -22,6 +22,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.context import current_domain_code_var, current_project_stage_var
 from billing_qa.core.logging import get_logger
 from billing_qa.models.execution import ExecutionRecord, TurnTrace
 from billing_qa.models.test_case import TestCaseRevision
@@ -36,7 +37,12 @@ logger = get_logger(__name__)
 
 async def _read_blob(project_id: int, ref: str) -> dict[str, Any] | None:
     try:
-        return await trace_store.read_execution_trace(project_id=project_id, ref=ref)
+        return await trace_store.read_execution_trace(
+            project_id=project_id,
+            ref=ref,
+            domain_code=current_domain_code_var.get(),
+            stage=current_project_stage_var.get(),
+        )
     except TraceStorageError:
         logger.warning(
             "Trace 文件读取失败，回退内联列 project=%s ref=%s",
@@ -143,6 +149,7 @@ async def hydrate_execution_detail(
     turn_list = list(turns if turns is not None else record.turns)
     record_ref = getattr(record, "trace_blob_ref", None)
     record_project_id = getattr(record, "project_id", None)
+    record.trace_expired = False
 
     # 记录级引用与轮次引用通常相同：只解压一次，同时还原轮次与快照。
     if record_ref and record_project_id is not None:
@@ -157,6 +164,9 @@ async def hydrate_execution_detail(
             snapshot = data.get("case_snapshot")
             if isinstance(snapshot, dict) and snapshot:
                 record.case_snapshot = snapshot
+        else:
+            # ref 仍存在但文件已被 TTL 清理：优雅降级为 PG 热数据 + 版本快照。
+            record.trace_expired = True
 
     other_turns = [
         turn

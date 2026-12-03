@@ -61,6 +61,11 @@ class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
     ref_count: Mapped[int] = mapped_column(Integer, default=0, comment="被用例引用计数")
     is_builtin: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否内置模板")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    forked_from_id: Mapped[int | None] = mapped_column(
+        ForeignKey("prompt_template.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="派生来源模板（向下 Fork 谱系）",
+    )
     created_by: Mapped[str | None] = mapped_column(String(64))
     updated_by: Mapped[str | None] = mapped_column(String(64))
 

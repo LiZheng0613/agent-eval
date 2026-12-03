@@ -8,8 +8,10 @@ from datetime import datetime, timedelta
 import pytest
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import project_context
 from billing_qa.models.execution import ExecutionRecord, TurnTrace
 from billing_qa.services.storage.hydrate import (
+    hydrate_execution_detail,
     hydrate_turns,
     load_case_snapshot,
 )
@@ -197,3 +199,128 @@ async def test_hydrate_restores_full_final_answer() -> None:
 
 async def test_trace_storage_uses_settings_root() -> None:
     assert str(trace_store.root) == str(settings.trace_storage_dir)
+
+
+async def test_team_physical_partition_and_cross_team_read_rejected() -> None:
+    dev_ref = await trace_store.write_turn_payload(
+        project_id=1001,
+        execution_id=1,
+        task_id=1,
+        turn_index=1,
+        payload={"query": "dev"},
+        domain_code="ask-bill",
+        stage="DEV",
+    )
+    qa_ref = await trace_store.write_turn_payload(
+        project_id=1002,
+        execution_id=2,
+        task_id=2,
+        turn_index=1,
+        payload={"query": "qa"},
+        domain_code="ask-bill",
+        stage="QA",
+    )
+    assert dev_ref.ref.startswith("ask-bill/dev/p_1001/")
+    assert qa_ref.ref.startswith("ask-bill/qa/p_1002/")
+
+    with pytest.raises(TraceStorageError):
+        await trace_store.read_execution_trace(
+            project_id=1002,
+            ref=dev_ref.ref,
+            domain_code="ask-bill",
+            stage="QA",
+        )
+    with pytest.raises(TraceStorageError):
+        await trace_store.read_execution_trace(
+            project_id=1001,
+            ref=dev_ref.ref,
+            domain_code="ask-bill",
+            stage="QA",
+        )
+
+
+async def test_legacy_ref_remains_readable_under_team_context() -> None:
+    legacy = await trace_store.write_turn_payload(
+        project_id=1003,
+        execution_id=3,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "legacy"},
+    )
+    assert legacy.ref.startswith("p_1003/")
+    data = await trace_store.read_execution_trace(
+        project_id=1003,
+        ref=legacy.ref,
+        domain_code="ask-plan",
+        stage="DEV",
+    )
+    assert data is not None
+    assert data["turns"]["1"]["query"] == "legacy"
+
+
+async def test_team_ttl_cleanup_does_not_touch_sibling_stage() -> None:
+    dev_ref = await trace_store.write_turn_payload(
+        project_id=2001,
+        execution_id=1,
+        task_id=1,
+        turn_index=1,
+        payload={"query": "dev-old"},
+        domain_code="ask-bill",
+        stage="DEV",
+    )
+    qa_ref = await trace_store.write_turn_payload(
+        project_id=2002,
+        execution_id=2,
+        task_id=2,
+        turn_index=1,
+        payload={"query": "qa-old"},
+        domain_code="ask-bill",
+        stage="QA",
+    )
+    old = (datetime.now() - timedelta(days=15)).timestamp()
+    dev_path = trace_store.root / dev_ref.ref
+    qa_path = trace_store.root / qa_ref.ref
+    os.utime(dev_path, (old, old))
+    os.utime(qa_path, (old, old))
+
+    removed = await trace_store.delete_expired(
+        project_id=2001,
+        cutoff=datetime.now() - timedelta(days=14),
+        domain_code="ask-bill",
+        stage="DEV",
+    )
+    assert removed == 1
+    assert not dev_path.exists()
+    assert qa_path.exists()
+
+
+async def test_expired_trace_degrades_without_error() -> None:
+    ref = await trace_store.write_turn_payload(
+        project_id=3001,
+        execution_id=4,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "expired"},
+        domain_code="ask-bill",
+        stage="DEV",
+    )
+    path = trace_store.root / ref.ref
+    path.unlink()
+    record = ExecutionRecord(
+        project_id=3001,
+        trace_uid="trace-expired",
+        case_id=None,
+        case_version=None,
+        case_snapshot=None,
+        trace_blob_ref=ref.ref,
+        status="PASS",
+        total_score=88.0,
+        started_at=datetime.now(),
+    )
+    with project_context(
+        3001, "DEV", domain_id=1, domain_code="ask-bill"
+    ):
+        await hydrate_execution_detail(None, record)  # type: ignore[arg-type]
+    assert record.trace_expired is True
+    assert record.status == "PASS"
+    assert record.total_score == 88.0

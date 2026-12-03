@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import get_current_project
-from billing_qa.core.context import current_project_id_var
+from billing_qa.core.context import current_domain_id_var, current_project_id_var
 from billing_qa.db.session import get_db
 from billing_qa.schemas.notification import NotificationOut
 from billing_qa.services.notifications import list_notifications
@@ -23,4 +23,9 @@ async def list_notifications_api(
     limit: int = Query(default=5, ge=1, le=20),
     db: AsyncSession = Depends(get_db),
 ) -> list[NotificationOut]:
-    return await list_notifications(db, limit=limit, project_id=current_project_id_var.get())
+    return await list_notifications(
+        db,
+        limit=limit,
+        project_id=current_project_id_var.get(),
+        domain_id=current_domain_id_var.get(),
+    )

@@ -12,6 +12,7 @@ from billing_qa.core.config import settings
 from billing_qa.core.context import (
     CurrentUser,
     ProjectInfo,
+    current_domain_code_var,
     current_domain_id_var,
     current_permissions_var,
     current_project_id_var,
@@ -21,7 +22,7 @@ from billing_qa.core.context import (
 from billing_qa.core.permissions import PROJECT_ROLE_PERMISSIONS, SYSTEM_ADMIN_CODE
 from billing_qa.db.session import apply_rls_context
 from billing_qa.models.user import SysPermission, SysRole, sys_role_permission
-from billing_qa.models.workspace import Project, ProjectMember
+from billing_qa.models.workspace import AgentDomain, Project, ProjectMember
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,9 +148,13 @@ async def resolve_project_for_user(
         stage=project.stage,
         domain_id=project.domain_id,
     )
+    domain_code = await db.scalar(
+        select(AgentDomain.code).where(AgentDomain.id == project.domain_id)
+    )
     current_project_id_var.set(project.id)
     current_project_stage_var.set(project.stage)
     current_domain_id_var.set(project.domain_id)
+    current_domain_code_var.set(str(domain_code) if domain_code else None)
     current_project_var.set(info)
     current_permissions_var.set(merged)
     await apply_rls_context(

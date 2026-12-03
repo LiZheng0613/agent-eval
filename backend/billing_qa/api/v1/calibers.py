@@ -7,8 +7,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import ConflictError, NotFoundError
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_user
@@ -29,6 +30,24 @@ async def _get_caliber(db: AsyncSession, caliber_id: int) -> Caliber:
     if caliber is None:
         raise NotFoundError("业务口径不存在")
     return caliber
+
+
+def _audit_caliber(
+    db: AsyncSession, target, user: CurrentUser, action: str, caliber: Caliber
+) -> None:
+    if target.scope != "DOMAIN":
+        return
+    info = current_project_var.get()
+    write_audit(
+        db,
+        project_id=info.id if info is not None else None,
+        domain_id=target.domain_id,
+        user=user,
+        action=action,
+        resource="caliber",
+        resource_id=caliber.id or caliber.key,
+        detail={"key": caliber.key, "scope": target.scope},
+    )
 
 
 @router.get("", response_model=Page[CaliberOut], summary="口径列表")
@@ -87,6 +106,8 @@ async def create_caliber(
     caliber = Caliber(**payload.model_dump(exclude={"scope"}))
     target.apply(caliber)
     db.add(caliber)
+    await db.flush()
+    _audit_caliber(db, target, user, "asset:domain_created", caliber)
     await db.commit()
     await db.refresh(caliber)
     return CaliberOut.model_validate(caliber)
@@ -111,6 +132,7 @@ async def update_caliber(
     target.apply(caliber)
     for key, value in payload.model_dump(exclude_unset=True, exclude={"scope"}).items():
         setattr(caliber, key, value)
+    _audit_caliber(db, target, user, "asset:domain_updated", caliber)
     await db.commit()
     await db.refresh(caliber)
     return CaliberOut.model_validate(caliber)
@@ -118,10 +140,14 @@ async def update_caliber(
 
 @router.delete("/{caliber_id}", response_model=MessageResponse, summary="删除口径")
 async def delete_caliber(
-    caliber_id: int, db: AsyncSession = Depends(get_db)
+    caliber_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     caliber = await _get_caliber(db, caliber_id)
+    target = await resolve_scope_target(db, caliber.scope_type, user)
     key = caliber.key
+    _audit_caliber(db, target, user, "asset:domain_deleted", caliber)
     await db.delete(caliber)
     await db.commit()
     return MessageResponse(message=f"口径 {key} 已删除")

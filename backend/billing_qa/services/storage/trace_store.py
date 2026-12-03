@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,7 +27,9 @@ from typing import Any
 import zstandard as zstd
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
+from billing_qa.services.capability.placeholders import redact_secrets
 
 logger = get_logger(__name__)
 
@@ -47,6 +50,21 @@ HEAVY_TRACE_FIELDS: tuple[str, ...] = (
 TRACE_SCHEMA_NAME = "billing-qa/execution-trace"
 TRACE_SCHEMA_VERSION = 1
 TRACE_SUFFIX = ".json.zst"
+
+_DOMAIN_CODE_RE = re.compile(r"^[a-z0-9_-]+$")
+_ALLOWED_STAGES = {"dev", "qa"}
+
+
+def _validate_team(domain_code: str | None, stage: str | None) -> tuple[str, str] | None:
+    if not domain_code or not stage:
+        return None
+    code = str(domain_code).strip().lower()
+    stage_lower = str(stage).strip().lower()
+    if not _DOMAIN_CODE_RE.fullmatch(code):
+        raise TraceStorageError("Trace 业务域编码非法")
+    if stage_lower not in _ALLOWED_STAGES:
+        raise TraceStorageError("Trace 团队阶段只能是 dev / qa")
+    return code, stage_lower
 
 
 class TraceStorageError(RuntimeError):
@@ -74,6 +92,8 @@ class TraceFileStore:
         project_id: int,
         execution_id: int,
         *,
+        domain_code: str | None = None,
+        stage: str | None = None,
         task_id: int | None = None,
         month: str | None = None,
     ) -> str:
@@ -81,16 +101,48 @@ class TraceFileStore:
         project_part = f"p_{int(project_id)}"
         month_part = month or datetime.now().strftime("%Y-%m")
         task_part = f"t_{int(task_id)}" if task_id is not None else "t_adhoc"
+        team = _validate_team(domain_code, stage)
+        prefix = f"{team[0]}/{team[1]}/" if team else ""
         return (
-            f"{project_part}/{month_part}/{task_part}/"
+            f"{prefix}{project_part}/{month_part}/{task_part}/"
             f"exec_{int(execution_id)}{TRACE_SUFFIX}"
         )
 
-    def _project_root(self, project_id: int) -> Path:
+    def _project_root(
+        self,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> Path:
+        team = _validate_team(domain_code, stage)
+        if team:
+            return self.root / team[0] / team[1] / f"p_{int(project_id)}"
         return self.root / f"p_{int(project_id)}"
 
-    def _resolve(self, ref: str, project_id: int) -> Path:
-        """把相对引用解析为绝对路径，并校验目录前缀。"""
+    def _project_roots(
+        self,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> list[Path]:
+        roots: list[Path] = []
+        team = _validate_team(domain_code, stage)
+        if team:
+            roots.append(self.root / team[0] / team[1] / f"p_{int(project_id)}")
+        roots.append(self.root / f"p_{int(project_id)}")
+        return roots
+
+    def _resolve(
+        self,
+        ref: str,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> Path:
+        """把相对引用解析为绝对路径，并校验目录前缀与团队边界。"""
         if not ref or not str(ref).strip():
             raise TraceStorageError("Trace 引用为空")
         raw = str(ref).replace("\\", "/").strip()
@@ -107,9 +159,18 @@ class TraceFileStore:
             relative = candidate.relative_to(root)
         except ValueError as exc:
             raise TraceStorageError("Trace 路径越界") from exc
-        expected = f"p_{int(project_id)}"
-        if not relative.parts or relative.parts[0] != expected:
-            raise TraceStorageError("Trace 路径项目前缀不匹配")
+        expected_project = f"p_{int(project_id)}"
+        team = _validate_team(domain_code, stage)
+        is_legacy = bool(relative.parts) and relative.parts[0] == expected_project
+        is_team = (
+            team is not None
+            and len(relative.parts) >= 4
+            and relative.parts[0] == team[0]
+            and relative.parts[1] == team[1]
+            and relative.parts[2] == expected_project
+        )
+        if not (is_legacy or is_team):
+            raise TraceStorageError("Trace 路径项目/团队前缀不匹配")
         return candidate
 
     # ---------------------------------------------------------------- 写入
@@ -122,10 +183,20 @@ class TraceFileStore:
         payload: dict[str, Any],
         trace_ref: str | None = None,
         merge: bool = True,
+        domain_code: str | None = None,
+        stage: str | None = None,
     ) -> TraceFileRef:
         """写入/合并一份执行轨迹，返回相对引用与文件大小。"""
-        ref = trace_ref or self.build_ref(project_id, execution_id, task_id=task_id)
-        path = self._resolve(ref, project_id)
+        ref = trace_ref or self.build_ref(
+            project_id,
+            execution_id,
+            domain_code=domain_code,
+            stage=stage,
+            task_id=task_id,
+        )
+        path = self._resolve(
+            ref, project_id, domain_code=domain_code, stage=stage
+        )
         size = await asyncio.to_thread(
             self._save_sync,
             path,
@@ -146,6 +217,8 @@ class TraceFileStore:
         turn_index: int,
         payload: dict[str, Any],
         trace_ref: str | None = None,
+        domain_code: str | None = None,
+        stage: str | None = None,
     ) -> TraceFileRef:
         """把单轮重型字段合并进执行轨迹文件。"""
         patch = {
@@ -161,6 +234,8 @@ class TraceFileStore:
             payload=patch,
             trace_ref=trace_ref,
             merge=True,
+            domain_code=domain_code,
+            stage=stage,
         )
 
     async def append_or_save_execution_trace(
@@ -171,6 +246,8 @@ class TraceFileStore:
         task_id: int | None,
         payload: dict[str, Any],
         trace_ref: str | None = None,
+        domain_code: str | None = None,
+        stage: str | None = None,
     ) -> TraceFileRef:
         """兼容命名：合并写入执行级元数据 / 轮次载荷。"""
         return await self.save_execution_trace(
@@ -180,6 +257,8 @@ class TraceFileStore:
             payload=payload,
             trace_ref=trace_ref,
             merge=True,
+            domain_code=domain_code,
+            stage=stage,
         )
 
     def _save_sync(
@@ -201,6 +280,7 @@ class TraceFileStore:
             data.setdefault("project_id", project_id)
             data.setdefault("execution_id", execution_id)
             data.setdefault("task_id", task_id)
+            data = redact_secrets(data, current_secret_values_var.get())
             raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
             compressor = zstd.ZstdCompressor(level=int(settings.trace_zstd_level))
             compressed = compressor.compress(raw)
@@ -241,9 +321,13 @@ class TraceFileStore:
         project_id: int,
         ref: str,
         missing_ok: bool = True,
+        domain_code: str | None = None,
+        stage: str | None = None,
     ) -> dict[str, Any] | None:
         """读取并解压执行轨迹；文件不存在时可返回 ``None``。"""
-        path = self._resolve(ref, project_id)
+        path = self._resolve(
+            ref, project_id, domain_code=domain_code, stage=stage
+        )
         try:
             return await asyncio.to_thread(self._read_sync, path)
         except FileNotFoundError:
@@ -268,27 +352,51 @@ class TraceFileStore:
         return data
 
     # ---------------------------------------------------------------- 清理
-    async def delete_expired(self, *, project_id: int, cutoff: datetime) -> int:
-        """删除项目目录下 mtime 早于 cutoff 的轨迹文件与空目录。"""
-        project_root = self._project_root(project_id)
-        return await asyncio.to_thread(self._delete_expired_sync, project_root, cutoff)
+    async def delete_expired(
+        self,
+        *,
+        project_id: int,
+        cutoff: datetime,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> int:
+        """删除该项目团队目录与历史目录中过期轨迹文件与空目录。"""
+        roots = self._project_roots(
+            project_id, domain_code=domain_code, stage=stage
+        )
+        return await asyncio.to_thread(self._delete_expired_sync, roots, cutoff)
 
-    async def count_expired(self, *, project_id: int, cutoff: datetime) -> int:
-        """统计项目目录下过期轨迹文件数（只读，供 dry-run 预览）。"""
-        project_root = self._project_root(project_id)
-        return await asyncio.to_thread(self._count_expired_sync, project_root, cutoff)
+    async def count_expired(
+        self,
+        *,
+        project_id: int,
+        cutoff: datetime,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> int:
+        """统计该项目团队目录与历史目录下过期轨迹文件数。"""
+        roots = self._project_roots(
+            project_id, domain_code=domain_code, stage=stage
+        )
+        return await asyncio.to_thread(self._count_expired_sync, roots, cutoff)
 
     @staticmethod
-    def _count_expired_sync(project_root: Path, cutoff: datetime) -> int:
-        if not project_root.exists():
-            return 0
+    def _iter_trace_files(roots: list[Path]):
+        for project_root in roots:
+            if not project_root.exists():
+                continue
+            for path in project_root.rglob("*"):
+                if path.is_file() and (
+                    path.name.endswith(TRACE_SUFFIX)
+                    or path.name.startswith(".tmp.")
+                ):
+                    yield path
+
+    @classmethod
+    def _count_expired_sync(cls, roots: list[Path], cutoff: datetime) -> int:
         cutoff_ts = cutoff.timestamp()
         total = 0
-        for path in project_root.rglob("*"):
-            if not path.is_file():
-                continue
-            if not (path.name.endswith(TRACE_SUFFIX) or path.name.startswith(".tmp.")):
-                continue
+        for path in cls._iter_trace_files(roots):
             try:
                 if path.stat().st_mtime < cutoff_ts:
                     total += 1
@@ -296,40 +404,56 @@ class TraceFileStore:
                 continue
         return total
 
-    def _delete_expired_sync(self, project_root: Path, cutoff: datetime) -> int:
-        if not project_root.exists():
-            return 0
+    @classmethod
+    def _delete_expired_sync(cls, roots: list[Path], cutoff: datetime) -> int:
         removed = 0
         cutoff_ts = cutoff.timestamp()
-        for path in project_root.rglob("*"):
-            if not path.is_file():
+        for project_root in roots:
+            if not project_root.exists():
                 continue
-            if not (path.name.endswith(TRACE_SUFFIX) or path.name.startswith(".tmp.")):
-                continue
-            try:
-                if path.stat().st_mtime >= cutoff_ts:
+            for path in project_root.rglob("*"):
+                if not path.is_file():
                     continue
-                path.unlink(missing_ok=True)
-                removed += 1
-            except FileNotFoundError:
-                continue
-            except OSError:
-                logger.warning("删除过期 Trace 文件失败: %s", path, exc_info=True)
-        # 自底向上删除空目录，保留项目根。
-        for directory in sorted(
-            (item for item in project_root.rglob("*") if item.is_dir()),
-            key=lambda item: len(item.parts),
-            reverse=True,
-        ):
+                if not (
+                    path.name.endswith(TRACE_SUFFIX)
+                    or path.name.startswith(".tmp.")
+                ):
+                    continue
+                try:
+                    if path.stat().st_mtime >= cutoff_ts:
+                        continue
+                    path.unlink(missing_ok=True)
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    logger.warning(
+                        "删除过期 Trace 文件失败: %s", path, exc_info=True
+                    )
+            # 自底向上删除空目录，但只删到本团队/项目根，不碰父级域目录。
+            for directory in sorted(
+                (item for item in project_root.rglob("*") if item.is_dir()),
+                key=lambda item: len(item.parts),
+                reverse=True,
+            ):
+                with contextlib.suppress(OSError):
+                    directory.rmdir()
             with contextlib.suppress(OSError):
-                directory.rmdir()
-        with contextlib.suppress(OSError):
-            project_root.rmdir()
+                project_root.rmdir()
         return removed
 
-    async def delete_execution_trace(self, *, project_id: int, ref: str) -> bool:
+    async def delete_execution_trace(
+        self,
+        *,
+        project_id: int,
+        ref: str,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> bool:
         """删除单份执行轨迹（幂等）。"""
-        path = self._resolve(ref, project_id)
+        path = self._resolve(
+            ref, project_id, domain_code=domain_code, stage=stage
+        )
         return await asyncio.to_thread(self._unlink_sync, path)
 
     @staticmethod
@@ -340,9 +464,42 @@ class TraceFileStore:
         except FileNotFoundError:
             return False
 
-    def ensure_project_dir(self, project_id: int) -> Path:
+    async def get_project_storage_stats(
+        self,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> dict[str, int]:
+        """统计该团队目录（含历史兼容目录）的文件数与总字节数。"""
+        roots = self._project_roots(
+            project_id, domain_code=domain_code, stage=stage
+        )
+        return await asyncio.to_thread(self._storage_stats_sync, roots)
+
+    @classmethod
+    def _storage_stats_sync(cls, roots: list[Path]) -> dict[str, int]:
+        files = 0
+        size_bytes = 0
+        for path in cls._iter_trace_files(roots):
+            try:
+                size_bytes += int(path.stat().st_size)
+                files += 1
+            except OSError:
+                continue
+        return {"files": files, "size_bytes": size_bytes}
+
+    def ensure_project_dir(
+        self,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> Path:
         """确保项目目录存在（测试/运维辅助）。"""
-        path = self._project_root(project_id)
+        path = self._project_root(
+            project_id, domain_code=domain_code, stage=stage
+        )
         path.mkdir(parents=True, exist_ok=True)
         return path
 

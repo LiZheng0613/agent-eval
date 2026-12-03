@@ -11,6 +11,7 @@ import { errorMessage } from '../utils/errors'
 import { formatDateTime } from '../utils/format'
 import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
+import { useWorkspaceStore } from '../stores/workspace'
 import type {
   AssetScope,
   Caliber,
@@ -53,6 +54,7 @@ const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
 ]
 
 const toast = useToastStore()
+const workspace = useWorkspaceStore()
 const auth = useAuthStore()
 const confirm = useConfirm()
 const route = useRoute()
@@ -406,6 +408,19 @@ async function promoteCandidate(item: CaseCandidate): Promise<void> {
   try {
     const result = await api.candidates.promote(item.id)
     toast.success(`已转正为用例 ${result.case_code}`)
+    await loadCandidates()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    loading.value = false
+  }
+}
+
+async function transferCandidateToDev(item: CaseCandidate): Promise<void> {
+  loading.value = true
+  try {
+    await api.caseFlow.transferCandidate(item.id)
+    toast.success('已转交开发审批，请到用例流转工作台查看')
     await loadCandidates()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -895,6 +910,26 @@ async function runEvidence(): Promise<void> {
 const workers = ref<WorkerInfo[]>([])
 const workerPool = reactive({ online: 0, draining: 0, app_version: '' })
 const workerLoading = ref(false)
+const traceStorage = ref<
+  Array<{
+    project_id: number
+    project_code: string
+    domain_code: string
+    stage: string
+    trace_retention_days: number
+    files: number
+    size_bytes: number
+  }>
+>([])
+
+async function loadTraceStorage(): Promise<void> {
+  try {
+    const data = await api.ops.storageSummary()
+    traceStorage.value = data.items ?? []
+  } catch {
+    traceStorage.value = []
+  }
+}
 
 async function loadWorkers(): Promise<void> {
   workerLoading.value = true
@@ -904,6 +939,7 @@ async function loadWorkers(): Promise<void> {
     workerPool.online = data.online
     workerPool.draining = data.draining
     workerPool.app_version = data.app_version
+    await loadTraceStorage()
   } finally {
     workerLoading.value = false
   }
@@ -1026,6 +1062,34 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         </div>
         <button class="btn-ghost btn-xs" :disabled="workerLoading" @click="loadWorkers">刷新</button>
         <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版本</button>
+      </div>
+      <div class="card overflow-hidden">
+        <div class="border-b border-line px-4 py-2 text-sm font-medium text-slate-800">
+          团队级 Trace 磁盘与留存策略
+        </div>
+        <table class="table-shell">
+          <thead>
+            <tr>
+              <th class="th">业务域 / 团队</th>
+              <th class="th">阶段</th>
+              <th class="th">留存天数</th>
+              <th class="th">文件数</th>
+              <th class="th">占用</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in traceStorage" :key="item.project_id">
+              <td class="td text-xs">{{ item.domain_code }} / {{ item.project_code }}</td>
+              <td class="td text-xs">{{ item.stage }}</td>
+              <td class="td text-xs">{{ item.trace_retention_days }} 天</td>
+              <td class="td text-xs">{{ item.files }}</td>
+              <td class="td text-xs">{{ (item.size_bytes / 1024 / 1024).toFixed(2) }} MB</td>
+            </tr>
+            <tr v-if="!traceStorage.length">
+              <td class="td text-xs text-slate-500" colspan="5">暂无 Trace 存储数据</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
       <div class="card overflow-hidden">
         <table class="min-w-full text-left text-sm">
@@ -1395,6 +1459,14 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     @click="promoteCandidate(item)"
                   >
                     转正
+                  </button>
+                  <button
+                    v-if="workspace.currentProject?.stage === 'QA' && auth.can('candidate:promote')"
+                    class="btn-ghost btn-xs"
+                    :disabled="loading || item.status === 'REJECTED'"
+                    @click="transferCandidateToDev(item)"
+                  >
+                    转交开发调试
                   </button>
                   <button
                     v-if="auth.can('candidate:triage')"

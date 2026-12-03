@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
+from billing_qa.db.session import current_domain_id, current_project_id
 from billing_qa.models.candidate import Caliber
 from billing_qa.models.capability import Capability
 from billing_qa.models.enums import (
@@ -119,8 +120,23 @@ async def select_author_model(db: AsyncSession) -> ModelConfig:
 # 资产召回
 # ---------------------------------------------------------------------- #
 async def _load_calibers(db: AsyncSession, limit: int = 40) -> list[Caliber]:
-    rows = await db.execute(select(Caliber).order_by(Caliber.id.asc()).limit(limit))
-    return list(rows.scalars().all())
+    rows = await db.execute(select(Caliber).order_by(Caliber.id.asc()))
+    best: dict[str, tuple[int, Caliber]] = {}
+    pid = current_project_id()
+    did = current_domain_id()
+    for caliber in rows.scalars().all():
+        rank = 3
+        if pid is not None and caliber.project_id == pid:
+            rank = 1
+        elif caliber.project_id is None and did is not None and caliber.domain_id == did:
+            rank = 2
+        current = best.get(caliber.key)
+        if current is None or rank < current[0] or (
+            rank == current[0] and caliber.id > current[1].id
+        ):
+            best[caliber.key] = (rank, caliber)
+    ordered = [item for _, item in sorted(best.values(), key=lambda row: row[1].id)]
+    return ordered[:limit]
 
 
 def _caliber_brief(caliber: Caliber) -> str:
@@ -137,11 +153,31 @@ async def _load_capabilities(db: AsyncSession) -> list[tuple[str, str]]:
     保证 plan_spec.required_capabilities 只能落在真实存在的编码上。
     """
     rows = await db.execute(
-        select(Capability.key, Capability.name)
-        .where(Capability.is_active.is_(True))
-        .order_by(Capability.key.asc())
+        select(Capability).where(Capability.is_active.is_(True)).order_by(Capability.id.asc())
     )
-    items = [(str(key), str(name or key)) for key, name in rows.all() if key]
+    best: dict[str, tuple[int, Capability]] = {}
+    pid = current_project_id()
+    did = current_domain_id()
+    for capability in rows.scalars().all():
+        rank = 3
+        if pid is not None and capability.project_id == pid:
+            rank = 1
+        elif (
+            capability.project_id is None
+            and did is not None
+            and capability.domain_id == did
+        ):
+            rank = 2
+        current = best.get(capability.key)
+        if current is None or rank < current[0] or (
+            rank == current[0] and capability.id > current[1].id
+        ):
+            best[capability.key] = (rank, capability)
+    items = [
+        (str(capability.key), str(capability.name or capability.key))
+        for _, capability in sorted(best.values(), key=lambda row: row[1].id)
+        if capability.key
+    ]
     if items:
         return items
 

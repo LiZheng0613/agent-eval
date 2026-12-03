@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
+    current_domain_code_var,
     current_domain_id_var,
     current_project_id_var,
     current_project_stage_var,
@@ -39,7 +40,7 @@ from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
 from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.models.workspace import Project
+from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.task import ExecutionProgressEvent, TaskProgressEvent
 from billing_qa.services.engine.error_policy import (
@@ -1100,12 +1101,13 @@ class BatchScheduler:
             if self._workers.get(task_id) is asyncio.current_task():
                 self._workers.pop(task_id, None)
             return
-        project_id, project_stage, project_domain_id = await self._load_task_project(
-            task_id
+        project_id, project_stage, project_domain_id, project_domain_code = (
+            await self._load_task_project(task_id)
         )
         pid_token = current_project_id_var.set(project_id)
         stage_token = current_project_stage_var.set(project_stage)
         domain_token = current_domain_id_var.set(project_domain_id)
+        domain_code_token = current_domain_code_var.set(project_domain_code)
         bypass_token = rls_bypass_var.set(False)
         heartbeat: asyncio.Task[None] | None = None
         runtime_refresher: asyncio.Task[None] | None = None
@@ -1524,13 +1526,14 @@ class BatchScheduler:
                 self._workers.pop(task_id, None)
             self._cleanup_locks(task_id)
             rls_bypass_var.reset(bypass_token)
+            current_domain_code_var.reset(domain_code_token)
             current_domain_id_var.reset(domain_token)
             current_project_stage_var.reset(stage_token)
             current_project_id_var.reset(pid_token)
 
     async def _load_task_project(
         self, task_id: int
-    ) -> tuple[int | None, str | None, int | None]:
+    ) -> tuple[int | None, str | None, int | None, str | None]:
         """跨项目读取任务所属项目（执行器启动前一次性解析）。"""
         with project_context(None, None, True):
             async with SessionLocal() as db:
@@ -1539,17 +1542,22 @@ class BatchScheduler:
                 )
                 stage = None
                 domain_id = None
+                domain_code = None
                 if project_id is not None:
                     row = (
                         await db.execute(
-                            select(Project.stage, Project.domain_id).where(
-                                Project.id == project_id
+                            select(
+                                Project.stage,
+                                Project.domain_id,
+                                AgentDomain.code,
                             )
+                            .join(AgentDomain, AgentDomain.id == Project.domain_id)
+                            .where(Project.id == project_id)
                         )
                     ).first()
                     if row is not None:
-                        stage, domain_id = row
-        return project_id, stage, domain_id
+                        stage, domain_id, domain_code = row
+        return project_id, stage, domain_id, domain_code
 
     async def _refresh_runtime_config(
         self,

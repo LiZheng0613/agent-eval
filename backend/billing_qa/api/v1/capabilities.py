@@ -19,6 +19,7 @@ from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.capability import Capability, DataSource
+from billing_qa.models.environment import Environment
 from billing_qa.models.gold_query import GoldQuery
 from billing_qa.models.test_case import TestCase
 from billing_qa.schemas.common import MessageResponse, Page
@@ -34,6 +35,7 @@ from billing_qa.schemas.ops import (
     GoldQueryOut,
     ProbeResult,
 )
+from billing_qa.services.adapter.target_api import EnvContext
 from billing_qa.services.capability.service import execute_capability, probe_data_source
 from billing_qa.services.facts import iter_envelope_facts
 
@@ -407,6 +409,14 @@ async def execute_evidence(
             for section, fact in iter_envelope_facts(case.answer_envelope)
             if section == "must" and fact.get("id")
         ]
+    env_vars: dict[str, str] = {}
+    secret_values: set[str] = set()
+    if case.environment_id is not None:
+        env = await db.get(Environment, int(case.environment_id))
+        if env is not None:
+            env_ctx = EnvContext.from_orm(env)
+            env_vars = env_ctx.variables
+            secret_values = env_ctx.secret_values
     result, gold = await execute_capability(
         db,
         capability,
@@ -417,6 +427,8 @@ async def execute_evidence(
         session_id=payload.session_id,
         max_rows=payload.max_rows,
         timeout_seconds=payload.timeout_seconds,
+        env_vars=env_vars,
+        secret_values=secret_values,
     )
     await db.commit()
     await db.refresh(gold)

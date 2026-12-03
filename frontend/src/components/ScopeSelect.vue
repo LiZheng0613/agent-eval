@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useAuthStore } from '../stores/auth'
+import { useWorkspaceStore } from '../stores/workspace'
 import type { AssetScope } from '../types'
 
 const model = defineModel<AssetScope>({ required: true })
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 
-// 与后端一致：平台共享仅平台管理员；业务域共享需平台管理员或项目 Owner。
+// 与后端一致：平台共享仅平台管理员；业务域共享仅同域 QA OWNER/MAINTAINER。
 const canDomain = computed(
-  () => auth.isAdmin || auth.permissions.has('project:manage'),
+  () =>
+    auth.isAdmin ||
+    (workspace.currentProject?.stage === 'QA' &&
+      (auth.can('project:manage') || auth.can('case_flow:promote_approve'))),
 )
 </script>
 

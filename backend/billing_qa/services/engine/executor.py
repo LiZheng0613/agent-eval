@@ -14,7 +14,12 @@ from typing import Any
 from sqlalchemy.orm import noload
 
 from billing_qa.core.config import settings
-from billing_qa.core.context import current_project_id_var
+from billing_qa.core.context import (
+    current_domain_code_var,
+    current_project_id_var,
+    current_project_stage_var,
+    current_secret_values_var,
+)
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
@@ -216,12 +221,16 @@ class CaseExecutor:
             )
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
+        secret_token = None
         progress = _RunProgress(task_id=task_id, trace_ref=trace_ref)
         try:
             async with SessionLocal() as db:
                 ctx = await load_execution_context(
                     db, snapshot, default_environment_id=environment_id
                 )
+            secret_token = current_secret_values_var.set(
+                frozenset(ctx.env.secret_values)
+            )
             await self._bind_environment(execution_id, ctx.env.id)
             if on_started is not None:
                 # 执行记录已落库、环境已绑定：此刻推送「开始执行」事件，
@@ -327,6 +336,8 @@ class CaseExecutor:
                 judge_tokens=progress.judge_tokens,
             )
         finally:
+            if secret_token is not None:
+                current_secret_values_var.reset(secret_token)
             if adapter is not None:
                 # aclose 可能被二次取消打断；mTLS 临时目录含私钥，必须
                 # 无条件清理，用 try/finally 保证 close() 不被跳过。
@@ -903,6 +914,8 @@ class CaseExecutor:
                             "created_at": now().isoformat(timespec="seconds"),
                         },
                         merge=False,
+                        domain_code=current_domain_code_var.get(),
+                        stage=current_project_stage_var.get(),
                     )
                     trace_ref = ref.ref
                     record.trace_blob_ref = ref.ref
@@ -984,6 +997,8 @@ class CaseExecutor:
                             "created_at": now().isoformat(timespec="seconds"),
                         },
                         merge=False,
+                        domain_code=current_domain_code_var.get(),
+                        stage=current_project_stage_var.get(),
                     )
                     trace_ref = ref.ref
                     record.trace_blob_ref = ref.ref
@@ -1039,6 +1054,8 @@ class CaseExecutor:
                     turn_index=int(data.get("turn_index") or 0),
                     payload=heavy_payload,
                     trace_ref=trace_ref,
+                    domain_code=current_domain_code_var.get(),
+                    stage=current_project_stage_var.get(),
                 )
                 trace_ref = ref.ref
                 payload_size = ref.size_bytes
@@ -1145,6 +1162,8 @@ class CaseExecutor:
                             execution_id=int(execution_id),
                             task_id=task_id if task_id is not None else record.task_id,
                             trace_ref=trace_ref,
+                            domain_code=current_domain_code_var.get(),
+                            stage=current_project_stage_var.get(),
                             payload={
                                 "status": outcome.status,
                                 "pass_flag": outcome.pass_flag,

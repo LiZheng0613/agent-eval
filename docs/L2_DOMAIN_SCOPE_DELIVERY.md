@@ -150,3 +150,72 @@ cd frontend && npm run build
 - 本增量不引入新的中间件、缓存或消息队列，仍只依赖 PostgreSQL 16 + Redis 7 + Nginx。
 - 旧的全局唯一索引已由迁移替换；如从本版本回滚，需要先处理跨作用域同名数据，
   否则旧全局唯一索引可能创建失败。
+
+## 8. v2.2.0 增量：Prompt 一键派生与全仓就近优先级
+
+### 8.1 共享 Prompt 派生（Fork）
+
+新增 `POST /api/v1/prompts/{template_id}/fork`：
+
+- 源模板必须是当前上下文可见的 `DOMAIN` 或 `PLATFORM` 共享模板；
+- 源模板已是 `STAGE` 私有模板时返回 `400`；
+- 默认沿用源 `code`，在当前阶段生成同编码 `STAGE` 私有副本，
+  利用局部唯一索引实现「本阶段就近覆盖」；
+- 默认名称为 `f"{source.name}（{project.stage}私有）"`，可自定义 `code`/`name`/`version`；
+- 同阶段同编码已存在时返回 `409`；
+- 写入 `SysAuditLog(action="prompt:fork")`，记录源模板、源版本与目标编码；
+- 返回 `201 Created` 及新模板详情（`scope_type == "STAGE"`）。
+
+前端：
+
+- `api.prompts.fork(templateId, payload?)`；
+- `PromptsView.vue` 列表行与 `PromptAssetCenter.vue` 详情头部提供「派生私有副本」入口；
+- 派生弹窗支持自定义编码/名称/源版本，成功后刷新列表并自动打开新模板。
+
+### 8.2 全仓 L2 就近优先级解析
+
+`core/asset_scope.py` 新增：
+
+```python
+await resolve_l2_by_code(db, Model, Model.code, code_value,
+                         project_id=..., domain_id=..., active_only=True)
+await resolve_l2_map_by_codes(db, Model, Model.code, codes,
+                              project_id=..., domain_id=..., active_only=True)
+```
+
+优先级严格为 `STAGE(1) > DOMAIN(2) > PLATFORM(3)`，同优先级按 `id` 最大者取一条，
+彻底消除同编码多级并存时的 `MultipleResultsFound`。
+
+已收口路径：
+
+| 路径 | 改造 |
+| :--- | :--- |
+| 用例 JSON/Excel 导入的 `simulator_template_code` / `judge_template_code` / `judge_model_codes` | `api/v1/cases.py` 使用批量解析器构建 code→id 映射 |
+| 任务/用例列表的历史自检模板名称 | `cases.py`、`tasks.py` 使用批量解析器 |
+| 执行详情自检模板名称 | `api/v1/serializers.py` 使用单条解析器 |
+| 执行期默认 Prompt 解析 | `services/engine/context.py` 使用单条解析器 |
+| 跨空间拉取/晋级快照重映射 | `services/case_flow/service.py`：共享模板保留原 ID，STAGE 私有模板按目标优先级重解析 |
+| AI 用例编写资产召回 | `services/author/service.py` 对 Caliber/Capability 按就近优先级去重 |
+
+### 8.3 增量验收结果
+
+```text
+cd backend && python -m pytest -q -m postgres_rls tests/test_tenant_isolation.py tests/test_domain_asset_scope.py
+→ 18 passed
+
+cd backend && python -m pytest -q tests/test_case_flow_promotion.py
+→ 10 passed
+
+cd backend && python -m pytest -q
+→ 694 passed
+
+cd backend && ruff check .
+→ All checks passed!
+
+cd frontend && npm run build
+→ 通过
+```
+
+新增用例覆盖：Fork 隔离与同编码覆盖、Fork 重复 409、Fork STAGE 源 400、
+三级模板在 DEV/QA/PLAN 的解析矩阵、三种阶段下的 JSON 导入绑定、
+共享模板晋级重映射保留原 ID。

@@ -282,6 +282,16 @@ export const api = {
     remove: (id: number) => http.delete<MessageResponse>(`/prompts/${id}`),
     createVersion: (id: number, content: string, changelog?: string | null) =>
       http.post<PromptTemplate>(`/prompts/${id}/versions`, { content, changelog }),
+    fork: (id: number, payload?: { code?: string; name?: string; version?: number }) =>
+      http.post<PromptTemplate>(`/prompts/${id}/fork`, payload ?? {}),
+    publishToDomain: (id: number, payload?: { overwrite_existing?: boolean; changelog?: string | null }) =>
+      http.post<PromptTemplate>(`/prompts/${id}/publish-to-domain`, payload ?? {}),
+    resolveDefault: (templateType: TemplateType) =>
+      http.get<{
+        template_type: string
+        default: PromptListItem | null
+        candidates: PromptListItem[]
+      }>('/prompts/resolve-default', { template_type: templateType }),
     getVersion: (id: number, version: number) =>
       http.get<PromptVersion>(`/prompts/${id}/versions/${version}`),
     usage: (id: number) => http.get<PromptUsage>(`/prompts/${id}/usage`),
@@ -401,11 +411,24 @@ export const api = {
       http.post<{ dev_case_id: number; ignored_upstream_version: number }>(
         `/case-flow/cases/${caseId}/ignore-upstream`,
       ),
-    submitPromotions: (payload: { source_case_ids: number[]; note?: string | null }) =>
-      http.post<CasePromotion[]>('/case-flow/promotions', payload),
+    submitPromotions: (payload: {
+      source_case_ids: number[]
+      note?: string | null
+      attached_trace_uid?: string | null
+    }) => http.post<CasePromotion[]>('/case-flow/promotions', payload),
+    submitTransfer: (payload: {
+      source_case_ids: number[]
+      note?: string | null
+      attached_trace_uid?: string | null
+    }) => http.post<CasePromotion[]>('/case-flow/transfers', payload),
+    transferCandidate: (
+      candidateId: number,
+      payload?: { note?: string | null; attached_trace_uid?: string | null },
+    ) => http.post<CasePromotion>(`/case-flow/candidates/${candidateId}/transfer-to-dev`, payload ?? {}),
     promotions: (query?: {
       status?: string
-      direction?: 'submitted' | 'review'
+      direction?: 'submitted' | 'review' | 'DEV_TO_QA' | 'QA_TO_DEV'
+      box?: 'incoming' | 'outgoing' | 'all'
       page?: number
       page_size?: number
     }) => http.get<PromotionList>('/case-flow/promotions', query),
@@ -759,6 +782,20 @@ export const api = {
       http.post(`/ops/workers/${encodeURIComponent(workerId)}/drain`),
     drainOld: (keepVersion: string) =>
       http.post('/ops/workers/drain-old', { keep_version: keepVersion }),
+    storageSummary: () =>
+      http.get<{
+        items: Array<{
+          project_id: number
+          project_code: string
+          domain_code: string
+          stage: string
+          trace_retention_days: number
+          files: number
+          size_bytes: number
+        }>
+        total_files: number
+        total_size_bytes: number
+      }>('/ops/storage-summary'),
   },
 }
 

@@ -41,7 +41,7 @@ from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
 from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase
-from billing_qa.models.workspace import Project
+from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.services.engine.error_policy import (
     ERROR_KIND_ENV,
     RETRYABLE_ERROR_KINDS,
@@ -76,6 +76,7 @@ class ClaimedCase:
     source: str
     project_stage: str | None
     domain_id: int | None = None
+    domain_code: str | None = None
     project_limit: int = 1
     environment_limit: int = 1
 
@@ -475,11 +476,19 @@ async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
 # ---------------------------------------------------------------------- #
 async def _eligible_projects(
     db: AsyncSession, stage_filter: str, task_ids: list[int] | None
-) -> list[tuple[int, str, int, int | None]]:
-    """返回 (project_id, stage, max_concurrency, domain_id)，并按当前 RUNNING 数过滤配额。"""
-    stmt = select(
-        Project.id, Project.stage, Project.max_concurrency, Project.domain_id
-    ).where(Project.is_active.is_(True))
+) -> list[tuple[int, str, int, int | None, str | None]]:
+    """返回 (project_id, stage, max_concurrency, domain_id, domain_code)。"""
+    stmt = (
+        select(
+            Project.id,
+            Project.stage,
+            Project.max_concurrency,
+            Project.domain_id,
+            AgentDomain.code,
+        )
+        .join(AgentDomain, AgentDomain.id == Project.domain_id)
+        .where(Project.is_active.is_(True))
+    )
     if stage_filter != "ALL":
         stmt = stmt.where(Project.stage == stage_filter)
     projects = (await db.execute(stmt)).all()
@@ -506,8 +515,9 @@ async def _eligible_projects(
             str(stage or "DEV"),
             int(max_conc or 1),
             int(domain_id) if domain_id is not None else None,
+            str(domain_code) if domain_code is not None else None,
         )
-        for pid, stage, max_conc, domain_id in projects
+        for pid, stage, max_conc, domain_id, domain_code in projects
         if running.get(int(pid), 0) < int(max_conc or 1)
     ]
 
@@ -552,8 +562,9 @@ async def claim_batch(
         projects = await _eligible_projects(db, stage, task_ids)
         if not projects:
             return []
-        project_ids = [pid for pid, _, _, _ in projects]
-        domain_by_project = {pid: did for pid, _, _, did in projects}
+        project_ids = [pid for pid, _, _, _, _ in projects]
+        domain_by_project = {pid: did for pid, _, _, did, _ in projects}
+        code_by_project = {pid: code for pid, _, _, _, code in projects}
         env_ids = await _eligible_environments(
             db, project_ids, settings.environment_concurrency_limit
         )
@@ -599,7 +610,7 @@ async def claim_batch(
             pid = int(row.project_id)
             env_id = int(row.environment_id) if row.environment_id is not None else None
             project_limit = next(
-                (max_conc for p, _, max_conc, _ in projects if p == pid), 1
+                (max_conc for p, _, max_conc, _, _ in projects if p == pid), 1
             )
             holder = f"{worker_id}:{row.id}"
             if not await control_store.acquire_concurrency_slot(
@@ -635,6 +646,7 @@ async def claim_batch(
                     source=str(row.source or ExecutionSource.BATCH.value),
                     project_stage=str(row.project_stage) if row.project_stage else None,
                     domain_id=domain_by_project.get(pid),
+                    domain_code=code_by_project.get(pid),
                     project_limit=project_limit,
                     environment_limit=settings.environment_concurrency_limit,
                 )
@@ -815,7 +827,11 @@ async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
 
     renew_task = asyncio.create_task(_renew_loop())
     with project_context(
-        claim.project_id, claim.project_stage, False, domain_id=claim.domain_id
+        claim.project_id,
+        claim.project_stage,
+        False,
+        domain_id=claim.domain_id,
+        domain_code=claim.domain_code,
     ):
         token = current_project_id_var.set(claim.project_id)
         try:
@@ -977,8 +993,17 @@ async def finalize_task(task_id: int) -> str | None:
         task_domain_id = await db.scalar(
             select(Project.domain_id).where(Project.id == task.project_id)
         )
+        task_domain_code = await db.scalar(
+            select(AgentDomain.code)
+            .join(Project, Project.domain_id == AgentDomain.id)
+            .where(Project.id == task.project_id)
+        )
         with project_context(
-            task.project_id, None, False, domain_id=task_domain_id
+            task.project_id,
+            None,
+            False,
+            domain_id=task_domain_id,
+            domain_code=task_domain_code,
         ):
             await scheduler._publish_status(task)
 

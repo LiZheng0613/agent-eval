@@ -10,11 +10,17 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
-from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
+from billing_qa.core.asset_scope import (
+    resolve_default_prompt_by_type,
+    resolve_scope_target,
+    scope_unique_conditions,
+)
+from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import (
+    AppError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -23,16 +29,20 @@ from billing_qa.core.exceptions import (
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
-from billing_qa.db.session import get_db
+from billing_qa.db.session import current_domain_id, current_project_id, get_db
 from billing_qa.models.enums import ModelRole, TemplateType
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from billing_qa.models.test_case import TestCase
+from billing_qa.models.user import SysAuditLog
 from billing_qa.schemas.common import MessageResponse, Page
 from billing_qa.schemas.prompt import (
     PromptCreate,
+    PromptDefaultOut,
+    PromptForkRequest,
     PromptListItem,
     PromptOut,
+    PromptPublishRequest,
     PromptUpdate,
     PromptUsage,
     PromptUsageCase,
@@ -199,6 +209,17 @@ async def create_template(
     target.apply(template)
     db.add(template)
     await db.flush()
+    if target.scope == "DOMAIN":
+        write_audit(
+            db,
+            project_id=current_project_var.get().id if current_project_var.get() else None,
+            domain_id=target.domain_id,
+            user=user,
+            action="asset:domain_created",
+            resource="prompt_template",
+            resource_id=template.id,
+            detail={"code": template.code, "scope": target.scope},
+        )
     db.add(
         PromptTemplateVersion(
             template_id=template.id,
@@ -213,6 +234,262 @@ async def create_template(
     )
     await db.commit()
     return PromptOut.model_validate(await _reload_template(db, template.id))
+
+
+@router.get(
+    "/resolve-default",
+    response_model=PromptDefaultOut,
+    summary="按类型解析当前团队默认 Prompt（STAGE > DOMAIN > PLATFORM）",
+)
+async def resolve_default_prompt(
+    template_type: TemplateType,
+    db: AsyncSession = Depends(get_db),
+) -> PromptDefaultOut:
+    pid = current_project_id()
+    did = current_domain_id()
+    default = await resolve_default_prompt_by_type(
+        db, template_type, project_id=pid, domain_id=did
+    )
+    rows = (
+        await db.execute(
+            select(PromptTemplate)
+            .where(
+                PromptTemplate.template_type == template_type,
+                PromptTemplate.is_active.is_(True),
+            )
+        )
+    ).scalars().all()
+
+    def _rank(item: PromptTemplate) -> int:
+        if pid is not None and item.project_id == pid:
+            return 1
+        if item.project_id is None and did is not None and item.domain_id == did:
+            return 2
+        return 3
+
+    ordered = sorted(rows, key=lambda item: (_rank(item), -int(item.id)))
+    return PromptDefaultOut(
+        template_type=str(template_type),
+        default=PromptListItem.model_validate(default) if default is not None else None,
+        candidates=[PromptListItem.model_validate(item) for item in ordered],
+    )
+
+
+@router.post(
+    "/{template_id}/fork",
+    response_model=PromptOut,
+    status_code=201,
+    summary="派生为当前阶段私有副本",
+    dependencies=[Depends(require_permission("prompt:write"))],
+)
+async def fork_template(
+    template_id: int,
+    payload: PromptForkRequest,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> PromptOut:
+    project = current_project_var.get()
+    if project is None:
+        raise ValidationError("缺少项目上下文，无法派生私有模板")
+    source = await _get_template(db, template_id)
+    if source.project_id is not None:
+        raise AppError(
+            "当前模板已是本阶段私有模板，可直接编辑",
+            code="INVALID_FORK_SOURCE",
+            status_code=400,
+        )
+
+    target_code = (payload.code or source.code).strip()
+    target_name = (
+        payload.name
+        or f"{source.name}（{project.stage or 'STAGE'}私有）"
+    ).strip()[:128]
+    exists = (
+        await db.execute(
+            select(PromptTemplate.id).where(
+                PromptTemplate.project_id == project.id,
+                PromptTemplate.code == target_code,
+            )
+        )
+    ).scalar_one_or_none()
+    if exists is not None:
+        raise ConflictError(
+            "当前阶段已存在同编码的私有模板，请直接编辑或指定新编码"
+        )
+
+    source_version = payload.version or source.current_version
+    source_ver = await _get_version(db, source.id, source_version)
+
+    template = PromptTemplate(
+        code=target_code,
+        name=target_name,
+        template_type=source.template_type,
+        description=source.description,
+        current_version=1,
+        ref_count=0,
+        is_builtin=False,
+        is_active=True,
+        project_id=project.id,
+        domain_id=None,
+        forked_from_id=source.id,
+        created_by=user.username,
+        updated_by=user.username,
+    )
+    db.add(template)
+    await db.flush()
+    db.add(
+        PromptTemplateVersion(
+            template_id=template.id,
+            version=1,
+            content=source_ver.content,
+            variables=source_ver.variables,
+            changelog=f"派生自 {source.code} v{source_ver.version}",
+            created_by=user.username,
+            project_id=project.id,
+            domain_id=None,
+        )
+    )
+    db.add(
+        SysAuditLog(
+            project_id=project.id,
+            actor_id=user.id,
+            actor_username=user.username,
+            action="prompt:fork",
+            resource="prompt_template",
+            resource_id=str(template.id),
+            method="POST",
+            path=f"/api/v1/prompts/{template_id}/fork",
+            success=True,
+            detail={
+                "source_template_id": source.id,
+                "source_code": source.code,
+                "source_version": source_ver.version,
+                "target_code": target_code,
+                "target_scope": "STAGE",
+            },
+        )
+    )
+    await db.commit()
+    return PromptOut.model_validate(await _reload_template(db, template.id))
+
+
+@router.post(
+    "/{template_id}/publish-to-domain",
+    response_model=PromptOut,
+    summary="将本团队私有 Prompt 沉淀发布至业务域共享",
+    dependencies=[Depends(require_permission("prompt:write"))],
+)
+async def publish_template_to_domain(
+    template_id: int,
+    payload: PromptPublishRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> PromptOut:
+    project = current_project_var.get()
+    if project is None:
+        raise ValidationError("缺少项目上下文，无法发布业务域共享模板")
+    source = await _get_template(db, template_id)
+    if source.project_id is None:
+        raise AppError(
+            "仅本团队私有 STAGE 模板可发布至业务域共享",
+            code="INVALID_PUBLISH_SOURCE",
+            status_code=400,
+        )
+    # 权限与 DOMAIN 写入口保持一致：管理员或同域 QA OWNER/MAINTAINER。
+    await resolve_scope_target(db, "DOMAIN", user)
+    overwrite = bool(payload.overwrite_existing) if payload else False
+
+    parent = (
+        await db.get(PromptTemplate, source.forked_from_id)
+        if source.forked_from_id is not None
+        else None
+    )
+    if (
+        (parent is not None
+        and parent.project_id is not None)
+        or (parent is not None and parent.domain_id != project.domain_id)
+    ):
+        parent = None
+    target = parent
+    if target is None:
+        target = (
+            await db.execute(
+                select(PromptTemplate).where(
+                    PromptTemplate.project_id.is_(None),
+                    PromptTemplate.domain_id == project.domain_id,
+                    PromptTemplate.code == source.code,
+                )
+            )
+        ).scalar_one_or_none()
+    if target is not None and target.id != (parent.id if parent else None) and not overwrite:
+        raise ConflictError(
+            "业务域已存在同编码共享模板，请显式 overwrite_existing=true 后发布新版本"
+        )
+
+    source_ver = await _get_version(db, source.id, source.current_version)
+    if target is None:
+        target = PromptTemplate(
+            code=source.code,
+            name=source.name,
+            template_type=source.template_type,
+            description=source.description,
+            current_version=1,
+            ref_count=0,
+            is_builtin=False,
+            is_active=True,
+            project_id=None,
+            domain_id=project.domain_id,
+            forked_from_id=source.forked_from_id or source.id,
+            created_by=user.username,
+            updated_by=user.username,
+        )
+        db.add(target)
+        await db.flush()
+        next_version = 1
+        action = "created"
+    else:
+        next_version = int(target.current_version) + 1
+        target.current_version = next_version
+        target.updated_by = user.username
+        action = "version_added"
+
+    db.add(
+        PromptTemplateVersion(
+            template_id=target.id,
+            version=next_version,
+            content=source_ver.content,
+            variables=source_ver.variables,
+            changelog=(
+                payload.changelog
+                if payload and payload.changelog
+                else f"发布自 {source.code} v{source_ver.version}"
+            ),
+            created_by=user.username,
+            project_id=None,
+            domain_id=project.domain_id,
+        )
+    )
+    write_audit(
+        db,
+        project_id=project.id,
+        domain_id=project.domain_id,
+        user=user,
+        action="prompt:publish_domain",
+        resource="prompt_template",
+        resource_id=target.id,
+        method="POST",
+        path=f"/api/v1/prompts/{template_id}/publish-to-domain",
+        detail={
+            "source_template_id": source.id,
+            "source_code": source.code,
+            "source_version": source_ver.version,
+            "target_code": target.code,
+            "target_version": next_version,
+            "action": action,
+        },
+    )
+    await db.commit()
+    return PromptOut.model_validate(await _reload_template(db, target.id))
 
 
 @router.get("/{template_id}", response_model=PromptOut, summary="模板详情（含全部版本）")
@@ -251,6 +528,17 @@ async def update_template(
             .where(PromptTemplateVersion.template_id == template_id)
             .values(project_id=target.project_id, domain_id=target.domain_id)
         )
+    if target.scope == "DOMAIN":
+        write_audit(
+            db,
+            project_id=current_project_var.get().id if current_project_var.get() else None,
+            domain_id=target.domain_id,
+            user=user,
+            action="asset:domain_updated",
+            resource="prompt_template",
+            resource_id=template.id,
+            detail={"code": template.code, "scope": target.scope},
+        )
     await db.commit()
     return PromptOut.model_validate(await _get_template(db, template_id))
 
@@ -262,9 +550,12 @@ async def update_template(
     dependencies=[Depends(require_permission("prompt:write"))],
 )
 async def delete_template(
-    template_id: int, db: AsyncSession = Depends(get_db)
+    template_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     template = await _get_template(db, template_id)
+    target = await resolve_scope_target(db, template.scope_type, user)
     if template.is_builtin:
         raise ConflictError("内置模板不允许删除")
     if template.ref_count > 0:
@@ -272,6 +563,17 @@ async def delete_template(
             f"模板仍被 {template.ref_count} 条用例引用，请先解除引用后再删除"
         )
     code = template.code
+    if target.scope == "DOMAIN":
+        write_audit(
+            db,
+            project_id=current_project_var.get().id if current_project_var.get() else None,
+            domain_id=target.domain_id,
+            user=user,
+            action="asset:domain_deleted",
+            resource="prompt_template",
+            resource_id=template.id,
+            detail={"code": code, "scope": target.scope},
+        )
     await db.delete(template)
     await db.commit()
     return MessageResponse(message=f"模板 {code} 已删除")

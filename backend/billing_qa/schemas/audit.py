@@ -13,6 +13,8 @@ class AuditLogOut(BaseModel):
     created_at: datetime
     actor_id: int | None = None
     actor_username: str
+    project_id: int | None = None
+    domain_id: int | None = None
     action: str
     resource: str
     resource_id: str | None = None

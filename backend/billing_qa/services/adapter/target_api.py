@@ -77,6 +77,7 @@ class EnvContext:
     timeout_seconds: float
     verify_ssl: bool
     variables: dict[str, str] = field(default_factory=dict)
+    secret_keys: set[str] = field(default_factory=set)
     session_mode: str = "SERVER_RETURNED"
     basic_username: str | None = None
     basic_password: str | None = None
@@ -88,8 +89,11 @@ class EnvContext:
     @classmethod
     def from_orm(cls, env: Environment) -> EnvContext:
         variables: dict[str, str] = {}
+        secret_keys: set[str] = set()
         for item in env.variables:
             variables[item.key] = decrypt_value(item.value_encrypted) or ""
+            if item.is_secret:
+                secret_keys.add(item.key)
         basic = env.basic_auth or {}
         mtls = env.mtls or {}
         return cls(
@@ -106,6 +110,7 @@ class EnvContext:
             timeout_seconds=env.timeout_seconds or 60.0,
             verify_ssl=env.verify_ssl,
             variables=variables,
+            secret_keys=secret_keys,
             session_mode=env.session_mode or "SERVER_RETURNED",
             basic_username=(str(basic.get("username") or "") or None),
             basic_password=(decrypt_value(basic.get("password_encrypted")) or None),
@@ -114,6 +119,14 @@ class EnvContext:
             mtls_key_password=(decrypt_value(mtls.get("key_password_encrypted")) or None),
             mtls_ca_cert=(decrypt_value(mtls.get("ca_cert_encrypted")) or None),
         )
+
+    @property
+    def secret_values(self) -> set[str]:
+        return {
+            self.variables[key]
+            for key in self.secret_keys
+            if self.variables.get(key)
+        }
 
     @property
     def mtls_enabled(self) -> bool:

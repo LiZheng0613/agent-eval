@@ -31,7 +31,7 @@ from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session, open_scoped_session
 from billing_qa.models.environment import Environment
 from billing_qa.models.maintenance import MaintenanceRun
-from billing_qa.models.workspace import Project, ProjectStage
+from billing_qa.models.workspace import AgentDomain, Project, ProjectStage
 from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
@@ -317,6 +317,12 @@ class CleanupService:
             ).scalars().all()
             return list(rows)
 
+    async def _domain_code(self, domain_id: int) -> str | None:
+        async with open_bypass_session() as db:
+            return await db.scalar(
+                select(AgentDomain.code).where(AgentDomain.id == domain_id)
+            )
+
     async def _preview_project(
         self,
         project: Project,
@@ -339,7 +345,10 @@ class CleanupService:
                 )
                 try:
                     file_rows = await trace_store.count_expired(
-                        project_id=project.id, cutoff=trace_cutoff
+                        project_id=project.id,
+                        cutoff=trace_cutoff,
+                        domain_code=await self._domain_code(project.domain_id),
+                        stage=project.stage,
                     )
                 except TraceStorageError:
                     file_rows = 0
@@ -519,7 +528,10 @@ class CleanupService:
         total = 0
         try:
             total += await trace_store.delete_expired(
-                project_id=project.id, cutoff=trace_cutoff
+                project_id=project.id,
+                cutoff=trace_cutoff,
+                domain_code=await self._domain_code(project.domain_id),
+                stage=project.stage,
             )
         except TraceStorageError:
             logger.warning("Trace 文件清理失败 project=%s", project.id, exc_info=True)

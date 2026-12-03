@@ -502,6 +502,7 @@ export interface PromptTemplate {
   scope_type: AssetScope
   project_id: number | null
   domain_id: number | null
+  forked_from_id?: number | null
   created_by?: string | null
   updated_by?: string | null
   created_at: string
@@ -522,6 +523,7 @@ export interface PromptListItem {
   scope_type: AssetScope
   project_id: number | null
   domain_id: number | null
+  forked_from_id?: number | null
   created_at: string
   updated_at: string
 }
@@ -1050,7 +1052,10 @@ export interface CasePromotion {
   domain_id: number
   source_project_id: number
   target_project_id: number
-  source_case_id: number
+  source_case_id: number | null
+  source_candidate_id: number | null
+  direction: 'DEV_TO_QA' | 'QA_TO_DEV'
+  attached_trace_uid: string | null
   source_revision_version: number
   target_case_id: number | null
   action_type: string
@@ -1563,6 +1568,7 @@ export interface ExecutionDetail extends ExecutionListItem {
   error_message: string | null
   case_snapshot: CaseSnapshot
   trace_uid: string
+  trace_expired: boolean
   turns: TurnTrace[]
   judges: JudgeResult[]
   answer_grading?: Record<string, unknown> | null

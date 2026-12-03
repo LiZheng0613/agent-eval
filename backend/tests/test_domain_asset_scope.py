@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
+from billing_qa.core.asset_scope import (
+    resolve_default_prompt_by_type,
+    resolve_l2_by_code,
+    resolve_l2_map_by_codes,
+)
 from billing_qa.core.config import settings
 from billing_qa.core.context import project_context
 from billing_qa.core.security import hash_password
 from billing_qa.db.session import SessionLocal, open_bypass_session
 from billing_qa.main import app
 from billing_qa.models.candidate import Caliber
-from billing_qa.models.enums import UserStatus
-from billing_qa.models.user import SysRole, SysUser
+from billing_qa.models.enums import TemplateType, UserStatus
+from billing_qa.models.prompt_template import PromptTemplate
+from billing_qa.models.test_case import TestCase
+from billing_qa.models.user import SysAuditLog, SysRole, SysUser
 from billing_qa.models.workspace import Project, ProjectMember
+from billing_qa.services.capability.placeholders import (
+    REDACTED,
+    redact_secrets,
+    render_env_placeholders,
+)
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 
@@ -267,9 +281,7 @@ async def test_api_scope_permissions(scoped_assets: dict) -> None:
                         "scope": "DOMAIN",
                     },
                 )
-                assert domain_resp.status_code == 200, domain_resp.text
-                assert domain_resp.json()["scope_type"] == "DOMAIN"
-                assert domain_resp.json()["domain_id"] == scoped_assets["domain_id"]
+                assert domain_resp.status_code == 403, domain_resp.text
 
                 stage_resp = await client.post(
                     "/calibers",
@@ -343,3 +355,587 @@ async def test_api_domain_asset_visible_across_stages(scoped_assets: dict) -> No
     async with open_bypass_session() as db:
         await db.execute(delete(Caliber).where(Caliber.key == key))
         await db.commit()
+
+
+async def test_prompt_fork_isolation_and_override() -> None:
+    """DOMAIN Prompt 在 DEV 派生为 STAGE 私有副本，不影响 QA 共享版。"""
+    suffix = uuid.uuid4().hex[:8]
+    domain_code = f"FORK-DOMAIN-{suffix}"
+    new_code = f"FORK-EXP-{suffix}"
+    projects = await _projects()
+    dev, qa = projects[DEV_CODE], projects[QA_CODE]
+
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login",
+                    json={
+                        "username": settings.admin_username,
+                        "password": settings.admin_password,
+                    },
+                )
+                assert login.status_code == 200, login.text
+                client.headers["Authorization"] = (
+                    f"Bearer {login.json()['access_token']}"
+                )
+                dev_headers = {"X-Project-Id": str(dev.id)}
+                qa_headers = {"X-Project-Id": str(qa.id)}
+
+                created = await client.post(
+                    "/prompts",
+                    headers=dev_headers,
+                    json={
+                        "code": domain_code,
+                        "name": "业务域裁判模板",
+                        "template_type": "LLM_JUDGE",
+                        "content": "DOMAIN original judge content",
+                        "scope": "DOMAIN",
+                    },
+                )
+                assert created.status_code == 200, created.text
+                source = created.json()
+                assert source["scope_type"] == "DOMAIN"
+
+                forked = await client.post(
+                    f"/prompts/{source['id']}/fork",
+                    headers=dev_headers,
+                    json={},
+                )
+                assert forked.status_code == 201, forked.text
+                fork = forked.json()
+                assert fork["scope_type"] == "STAGE"
+                assert fork["code"] == domain_code
+                assert fork["project_id"] == dev.id
+                assert fork["domain_id"] is None
+                assert fork["versions"][0]["content"] == "DOMAIN original judge content"
+
+                changed = await client.post(
+                    f"/prompts/{fork['id']}/versions",
+                    headers=dev_headers,
+                    json={
+                        "content": "STAGE private changed judge content",
+                        "changelog": "仅本阶段调优",
+                    },
+                )
+                assert changed.status_code == 200, changed.text
+                assert (
+                    changed.json()["versions"][0]["content"]
+                    == "STAGE private changed judge content"
+                )
+
+                qa_domain = await client.get(
+                    f"/prompts/{source['id']}", headers=qa_headers
+                )
+                assert qa_domain.status_code == 200, qa_domain.text
+                qa_current = next(
+                    item
+                    for item in qa_domain.json()["versions"]
+                    if item["version"] == qa_domain.json()["current_version"]
+                )
+                assert qa_current["content"] == "DOMAIN original judge content"
+
+                qa_stage = await client.get(
+                    f"/prompts/{fork['id']}", headers=qa_headers
+                )
+                assert qa_stage.status_code == 404, qa_stage.text
+
+                qa_list = await client.get(
+                    "/prompts",
+                    headers=qa_headers,
+                    params={"keyword": domain_code, "page_size": 50},
+                )
+                assert qa_list.status_code == 200, qa_list.text
+                assert [item["code"] for item in qa_list.json()["items"]] == [
+                    domain_code
+                ]
+
+                duplicate = await client.post(
+                    f"/prompts/{source['id']}/fork",
+                    headers=dev_headers,
+                    json={},
+                )
+                assert duplicate.status_code == 409, duplicate.text
+
+                fork_of_stage = await client.post(
+                    f"/prompts/{fork['id']}/fork",
+                    headers=dev_headers,
+                    json={},
+                )
+                assert fork_of_stage.status_code == 400, fork_of_stage.text
+
+                renamed = await client.post(
+                    f"/prompts/{source['id']}/fork",
+                    headers=dev_headers,
+                    json={"code": new_code},
+                )
+                assert renamed.status_code == 201, renamed.text
+                assert renamed.json()["code"] == new_code
+                assert renamed.json()["scope_type"] == "STAGE"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(PromptTemplate).where(
+                    PromptTemplate.code.in_([domain_code, new_code])
+                )
+            )
+            await db.commit()
+
+
+async def test_l2_priority_resolution_and_case_import() -> None:
+    """STAGE > DOMAIN > PLATFORM：直接解析与用例 JSON 导入均命中就近层级。"""
+    suffix = uuid.uuid4().hex[:8]
+    code = f"SHARED-JUDGE-{suffix}"
+    projects = await _projects()
+    dev, qa, plan = projects[DEV_CODE], projects[QA_CODE], projects[PLAN_CODE]
+    ids: dict[str, int] = {}
+
+    async with open_bypass_session() as db:
+        rows = [
+            PromptTemplate(
+                code=code,
+                name="平台裁判",
+                template_type="LLM_JUDGE",
+                project_id=None,
+                domain_id=None,
+            ),
+            PromptTemplate(
+                code=code,
+                name="业务域裁判",
+                template_type="LLM_JUDGE",
+                project_id=None,
+                domain_id=dev.domain_id,
+            ),
+            PromptTemplate(
+                code=code,
+                name="DEV 阶段裁判",
+                template_type="LLM_JUDGE",
+                project_id=dev.id,
+                domain_id=None,
+            ),
+        ]
+        db.add_all(rows)
+        await db.commit()
+        ids = {
+            "PLATFORM": rows[0].id,
+            "DOMAIN": rows[1].id,
+            "STAGE": rows[2].id,
+        }
+
+    try:
+        with project_context(dev.id, "DEV", domain_id=dev.domain_id):
+            async with SessionLocal() as db:
+                single = await resolve_l2_by_code(
+                    db,
+                    PromptTemplate,
+                    PromptTemplate.code,
+                    code,
+                    project_id=dev.id,
+                    domain_id=dev.domain_id,
+                )
+                mapping = await resolve_l2_map_by_codes(
+                    db,
+                    PromptTemplate,
+                    PromptTemplate.code,
+                    [code],
+                    project_id=dev.id,
+                    domain_id=dev.domain_id,
+                )
+                assert single is not None and single.id == ids["STAGE"]
+                assert mapping[code].id == ids["STAGE"]
+
+        with project_context(qa.id, "QA", domain_id=qa.domain_id):
+            async with SessionLocal() as db:
+                single = await resolve_l2_by_code(
+                    db,
+                    PromptTemplate,
+                    PromptTemplate.code,
+                    code,
+                    project_id=qa.id,
+                    domain_id=qa.domain_id,
+                )
+                assert single is not None and single.id == ids["DOMAIN"]
+
+        with project_context(plan.id, "DEV", domain_id=plan.domain_id):
+            async with SessionLocal() as db:
+                single = await resolve_l2_by_code(
+                    db,
+                    PromptTemplate,
+                    PromptTemplate.code,
+                    code,
+                    project_id=plan.id,
+                    domain_id=plan.domain_id,
+                )
+                assert single is not None and single.id == ids["PLATFORM"]
+
+        case_codes = [f"PRIO-DEV-{suffix}", f"PRIO-QA-{suffix}", f"PRIO-PLAN-{suffix}"]
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login",
+                    json={
+                        "username": settings.admin_username,
+                        "password": settings.admin_password,
+                    },
+                )
+                assert login.status_code == 200, login.text
+                client.headers["Authorization"] = (
+                    f"Bearer {login.json()['access_token']}"
+                )
+
+                expectations = (
+                    (dev, case_codes[0], ids["STAGE"]),
+                    (qa, case_codes[1], ids["DOMAIN"]),
+                    (plan, case_codes[2], ids["PLATFORM"]),
+                )
+                for project, case_code, expected_template_id in expectations:
+                    payload = [
+                        {
+                            "code": case_code,
+                            "name": "优先级导入用例",
+                            "case_type": "SINGLE",
+                            "query": "本月账单总额是多少？",
+                            "expected_answer": "100.00",
+                            "judge_template_code": code,
+                        }
+                    ]
+                    imported = await client.post(
+                        "/cases/import",
+                        headers={"X-Project-Id": str(project.id)},
+                        files={
+                            "file": (
+                                "cases.json",
+                                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                "application/json",
+                            )
+                        },
+                    )
+                    assert imported.status_code == 200, imported.text
+                    assert imported.json()["failed"] == 0, imported.json()
+
+                    listed = await client.get(
+                        "/cases",
+                        headers={"X-Project-Id": str(project.id)},
+                        params={"keyword": case_code},
+                    )
+                    assert listed.status_code == 200, listed.text
+                    items = listed.json()["items"]
+                    assert items, listed.text
+                    assert items[0]["judge_template_id"] == expected_template_id
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(TestCase).where(TestCase.code.in_(case_codes)))
+            await db.execute(delete(PromptTemplate).where(PromptTemplate.code == code))
+            await db.commit()
+
+
+async def _make_project_user(
+    username: str, project_id: int, role_code: str
+) -> tuple[int, str]:
+    async with open_bypass_session() as db:
+        role = (
+            await db.execute(select(SysRole).where(SysRole.code == role_code))
+        ).scalar_one()
+        user = SysUser(
+            username=username,
+            username_lower=username,
+            display_name=username,
+            password_hash=hash_password("Phase5Pass123"),
+            status=UserStatus.ACTIVE.value,
+            must_change_password=False,
+            token_version=1,
+        )
+        db.add(user)
+        await db.flush()
+        db.add(
+            ProjectMember(project_id=project_id, user_id=user.id, role_id=role.id)
+        )
+        await db.commit()
+        return user.id, username
+
+
+async def test_domain_governance_requires_qa_maintainer_and_audits_domain_id() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    projects = await _projects()
+    dev, qa = projects[DEV_CODE], projects[QA_CODE]
+    qa_user_id, qa_username = await _make_project_user(
+        f"p5_qa_owner_{suffix}", qa.id, "PROJECT_OWNER"
+    )
+    dev_user_id, dev_username = await _make_project_user(
+        f"p5_dev_owner_{suffix}", dev.id, "PROJECT_OWNER"
+    )
+    domain_prompt_id = None
+    stage_prompt_id = None
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                qa_login = await client.post(
+                    "/auth/login",
+                    json={"username": qa_username, "password": "Phase5Pass123"},
+                )
+                assert qa_login.status_code == 200, qa_login.text
+                qa_headers = {
+                    "Authorization": f"Bearer {qa_login.json()['access_token']}",
+                    "X-Project-Id": str(qa.id),
+                }
+                created = await client.post(
+                    "/calibers",
+                    headers=qa_headers,
+                    json={
+                        "key": f"P5-ASSET-{suffix}",
+                        "name": "QA 维护的业务域口径",
+                        "scope": "DOMAIN",
+                    },
+                )
+                assert created.status_code == 200, created.text
+                assert created.json()["scope_type"] == "DOMAIN"
+
+                prompt = await client.post(
+                    "/prompts",
+                    headers=qa_headers,
+                    json={
+                        "code": f"P5-DOMAIN-PROMPT-{suffix}",
+                        "name": "业务域裁判标准",
+                        "template_type": "LLM_JUDGE",
+                        "content": "DOMAIN shared judge content ",
+                        "scope": "DOMAIN",
+                    },
+                )
+                assert prompt.status_code == 200, prompt.text
+                domain_prompt_id = prompt.json()["id"]
+
+                stage_prompt = await client.post(
+                    "/prompts",
+                    headers=qa_headers,
+                    json={
+                        "code": f"P5-STAGE-PROMPT-{suffix}",
+                        "name": "QA 私有调优稿",
+                        "template_type": "LLM_JUDGE",
+                        "content": "QA stage private content ",
+                        "scope": "STAGE",
+                    },
+                )
+                assert stage_prompt.status_code == 200, stage_prompt.text
+                stage_prompt_id = stage_prompt.json()["id"]
+
+                published = await client.post(
+                    f"/prompts/{stage_prompt_id}/publish-to-domain",
+                    headers=qa_headers,
+                    json={"overwrite_existing": True},
+                )
+                assert published.status_code == 200, published.text
+                assert published.json()["scope_type"] == "DOMAIN"
+
+                dev_login = await client.post(
+                    "/auth/login",
+                    json={"username": dev_username, "password": "Phase5Pass123"},
+                )
+                assert dev_login.status_code == 200, dev_login.text
+                dev_headers = {
+                    "Authorization": f"Bearer {dev_login.json()['access_token']}",
+                    "X-Project-Id": str(dev.id),
+                }
+                denied = await client.put(
+                    f"/prompts/{domain_prompt_id}",
+                    headers=dev_headers,
+                    json={"description": "DEV owner 越权修改"},
+                )
+                assert denied.status_code == 403, denied.text
+
+                forked = await client.post(
+                    f"/prompts/{domain_prompt_id}/fork",
+                    headers=dev_headers,
+                    json={},
+                )
+                assert forked.status_code == 201, forked.text
+                assert forked.json()["scope_type"] == "STAGE"
+                assert forked.json()["domain_id"] is None
+
+        async with open_bypass_session() as db:
+            audit = (
+                await db.execute(
+                    select(SysAuditLog)
+                    .where(
+                        SysAuditLog.domain_id == dev.domain_id,
+                        SysAuditLog.action.in_(
+                            ["asset:domain_created", "prompt:publish_domain"]
+                        ),
+                    )
+                    .order_by(SysAuditLog.id.desc())
+                    .limit(10)
+                )
+            ).scalars().all()
+            actions = {item.action for item in audit}
+            assert "asset:domain_created" in actions
+            assert "prompt:publish_domain" in actions
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(PromptTemplate).where(
+                    PromptTemplate.code.like(f"P5-%-{suffix}")
+                )
+            )
+            await db.execute(
+                delete(Caliber).where(Caliber.key == f"P5-ASSET-{suffix}")
+            )
+            await db.execute(
+                delete(ProjectMember).where(
+                    ProjectMember.user_id.in_([qa_user_id, dev_user_id])
+                )
+            )
+            await db.execute(
+                delete(SysUser).where(SysUser.id.in_([qa_user_id, dev_user_id]))
+            )
+            await db.execute(
+                delete(SysAuditLog).where(
+                    SysAuditLog.domain_id == dev.domain_id,
+                    SysAuditLog.resource.in_(["caliber", "prompt_template"]),
+                    SysAuditLog.created_at >= datetime.now() - timedelta(hours=1),
+                )
+            )
+            await db.commit()
+
+
+async def test_env_placeholders_render_and_redact() -> None:
+    payload = {
+        "url": "{{EVIDENCE_URL}}/query",
+        "headers": {"Authorization": "Bearer {{SECRET_KEY}}"},
+        "items": ["{{EVIDENCE_URL}}/a", "{{MISSING}}"],
+    }
+    rendered = render_env_placeholders(
+        payload,
+        {"EVIDENCE_URL": "http://dev-evidence", "SECRET_KEY": "dev-secret"},
+    )
+    assert rendered["url"] == "http://dev-evidence/query"
+    assert rendered["headers"]["Authorization"] == "Bearer dev-secret"
+    assert rendered["items"][0] == "http://dev-evidence/a"
+    assert rendered["items"][1] == "{{MISSING}}"
+
+    redacted = redact_secrets(rendered, {"dev-secret"})
+    assert redacted["headers"]["Authorization"] == f"Bearer {REDACTED}"
+    assert "dev-secret" not in str(redacted)
+
+
+async def test_all_four_prompt_types_use_stage_domain_platform_priority() -> None:
+    """SIMULATOR / JUDGE / SELF_CHECK / CASE_AUTHOR 四类 Prompt 共用就近解析。"""
+    suffix = uuid.uuid4().hex[:8]
+    projects = await _projects()
+    dev, qa, plan = projects[DEV_CODE], projects[QA_CODE], projects[PLAN_CODE]
+    try:
+        async with open_bypass_session() as db:
+            for template_type in (
+                TemplateType.USER_SIMULATOR,
+                TemplateType.LLM_JUDGE,
+                TemplateType.SELF_CHECK,
+                TemplateType.CASE_AUTHOR,
+            ):
+                code = f"P5-{template_type.value}-{suffix}"
+                rows = [
+                    PromptTemplate(
+                        code=code,
+                        name=f"{template_type.value} platform",
+                        template_type=template_type.value,
+                        project_id=None,
+                        domain_id=None,
+                    ),
+                    PromptTemplate(
+                        code=code,
+                        name=f"{template_type.value} domain",
+                        template_type=template_type.value,
+                        project_id=None,
+                        domain_id=dev.domain_id,
+                    ),
+                    PromptTemplate(
+                        code=code,
+                        name=f"{template_type.value} dev",
+                        template_type=template_type.value,
+                        project_id=dev.id,
+                        domain_id=None,
+                    ),
+                    PromptTemplate(
+                        code=code,
+                        name=f"{template_type.value} qa",
+                        template_type=template_type.value,
+                        project_id=qa.id,
+                        domain_id=None,
+                    ),
+                ]
+                db.add_all(rows)
+            await db.commit()
+
+        async with open_bypass_session() as db:
+            for template_type in (
+                TemplateType.USER_SIMULATOR,
+                TemplateType.LLM_JUDGE,
+                TemplateType.SELF_CHECK,
+                TemplateType.CASE_AUTHOR,
+            ):
+                code = f"P5-{template_type.value}-{suffix}"
+                dev_hit = await resolve_default_prompt_by_type(
+                    db,
+                    template_type,
+                    project_id=dev.id,
+                    domain_id=dev.domain_id,
+                )
+                qa_hit = await resolve_default_prompt_by_type(
+                    db,
+                    template_type,
+                    project_id=qa.id,
+                    domain_id=qa.domain_id,
+                )
+                plan_hit = await resolve_default_prompt_by_type(
+                    db,
+                    template_type,
+                    project_id=plan.id,
+                    domain_id=plan.domain_id,
+                )
+                assert dev_hit is not None and dev_hit.code == code
+                assert dev_hit.project_id == dev.id
+                assert qa_hit is not None and qa_hit.code == code
+                assert qa_hit.project_id == qa.id
+                assert plan_hit is not None and plan_hit.code == code
+                assert plan_hit.project_id is None and plan_hit.domain_id is None
+
+            # 删除 QA 独有副本后回落 DOMAIN
+            qa_stage = (
+                await db.execute(
+                    select(PromptTemplate).where(
+                        PromptTemplate.project_id == qa.id,
+                        PromptTemplate.template_type == TemplateType.LLM_JUDGE.value,
+                        PromptTemplate.code.like(f"P5-%-{suffix}"),
+                    )
+                )
+            ).scalars().all()
+            assert qa_stage, "expected QA stage prompts to delete"
+            for row in qa_stage:
+                await db.delete(row)
+            await db.commit()
+        async with open_bypass_session() as db:
+            fallback = await resolve_l2_by_code(
+                db,
+                PromptTemplate,
+                PromptTemplate.code,
+                f"P5-{TemplateType.LLM_JUDGE.value}-{suffix}",
+                project_id=qa.id,
+                domain_id=qa.domain_id,
+            )
+            assert fallback is not None
+            assert fallback.project_id is None
+            assert fallback.domain_id == qa.domain_id
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(PromptTemplate).where(
+                    PromptTemplate.code.like(f"P5-%-{suffix}")
+                )
+            )
+            await db.commit()

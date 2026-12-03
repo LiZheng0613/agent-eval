@@ -39,6 +39,10 @@ class ProjectInfo:
 current_project_id_var: ContextVar[int | None] = ContextVar("current_project_id", default=None)
 current_project_stage_var: ContextVar[str | None] = ContextVar("current_project_stage", default=None)
 current_domain_id_var: ContextVar[int | None] = ContextVar("current_domain_id", default=None)
+current_domain_code_var: ContextVar[str | None] = ContextVar("current_domain_code", default=None)
+current_secret_values_var: ContextVar[frozenset[str]] = ContextVar(
+    "current_secret_values", default=frozenset()
+)
 current_project_var: ContextVar[ProjectInfo | None] = ContextVar("current_project", default=None)
 current_permissions_var: ContextVar[frozenset[str] | None] = ContextVar(
     "current_permissions", default=None
@@ -56,11 +60,13 @@ def project_context(
     stage: str | None = None,
     bypass_rls: bool = False,
     domain_id: int | None = None,
+    domain_code: str | None = None,
 ) -> Iterator[ProjectContext]:
     """严格成对 reset 的事务上下文，避免协程复用导致租户串扰。"""
     pid_token: Token = current_project_id_var.set(project_id)
     stage_token: Token = current_project_stage_var.set(stage)
     domain_token: Token = current_domain_id_var.set(domain_id)
+    domain_code_token: Token = current_domain_code_var.set(domain_code)
     project_token: Token = current_project_var.set(None)
     perms_token: Token = current_permissions_var.set(None)
     bypass_token: Token = rls_bypass_var.set(bypass_rls)
@@ -70,6 +76,7 @@ def project_context(
         rls_bypass_var.reset(bypass_token)
         current_permissions_var.reset(perms_token)
         current_project_var.reset(project_token)
+        current_domain_code_var.reset(domain_code_token)
         current_domain_id_var.reset(domain_token)
         current_project_stage_var.reset(stage_token)
         current_project_id_var.reset(pid_token)

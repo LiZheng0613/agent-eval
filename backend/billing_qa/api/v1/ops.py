@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
 from billing_qa.core.security import get_current_user
+from billing_qa.db.session import open_bypass_session
+from billing_qa.models.workspace import AgentDomain, Project
+from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
 router = APIRouter(prefix="/ops", tags=["运维"])
 
@@ -65,6 +69,46 @@ async def list_workers(
         "online": sum(1 for item in workers if item["status"] == "ACTIVE"),
         "draining": sum(1 for item in workers if item["status"] == "DRAINING"),
         "app_version": settings.app_version,
+    }
+
+
+@router.get("/storage-summary", summary="按业务域 + 团队统计 Trace 磁盘占用")
+async def storage_summary(
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    _require_platform_admin(user)
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(Project, AgentDomain.code)
+                .join(AgentDomain, AgentDomain.id == Project.domain_id)
+                .where(Project.is_active.is_(True))
+                .order_by(AgentDomain.code.asc(), Project.stage.asc(), Project.id.asc())
+            )
+        ).all()
+    items = []
+    for project, domain_code in rows:
+        try:
+            stats = await trace_store.get_project_storage_stats(
+                project.id, domain_code=domain_code, stage=project.stage
+            )
+        except TraceStorageError:
+            stats = {"files": 0, "size_bytes": 0}
+        items.append(
+            {
+                "project_id": project.id,
+                "project_code": project.code,
+                "domain_code": domain_code,
+                "stage": project.stage,
+                "trace_retention_days": project.trace_retention_days,
+                "files": stats["files"],
+                "size_bytes": stats["size_bytes"],
+            }
+        )
+    return {
+        "items": items,
+        "total_files": sum(item["files"] for item in items),
+        "total_size_bytes": sum(item["size_bytes"] for item in items),
     }
 
 

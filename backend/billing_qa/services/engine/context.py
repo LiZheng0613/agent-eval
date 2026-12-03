@@ -9,9 +9,11 @@ from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
+from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.config import settings
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
+from billing_qa.db.session import current_domain_id, current_project_id
 from billing_qa.models.enums import ModelRole, TemplateStrategy, TemplateType
 from billing_qa.models.environment import Environment
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
@@ -79,15 +81,14 @@ async def resolve_template(
             options=[noload(PromptTemplate.versions)],
         )
     if template is None:
-        template = (
-            await db.execute(
-                select(PromptTemplate)
-                .options(noload(PromptTemplate.versions))
-                .where(PromptTemplate.code == default_code)
-                .order_by(_prompt_scope_rank(), PromptTemplate.id.asc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
+        template = await resolve_l2_by_code(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            default_code,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
     if template is None:
         raise ValidationError(f"未找到可用的 Prompt 模板（默认编码 {default_code}）")
     if not template.is_active:

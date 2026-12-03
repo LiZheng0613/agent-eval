@@ -11,13 +11,16 @@ from sqlalchemy import delete, func, select
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, project_context
+from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.core.permissions import ALL_PERMISSION_CODES
 from billing_qa.core.security import decode_access_token, hash_password
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal, open_bypass_session
 from billing_qa.main import app
+from billing_qa.models.candidate import CaseCandidate
 from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.execution import ExecutionRecord, TurnTrace
+from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase as CaseModel
 from billing_qa.models.test_case import TestCaseRevision as RevisionModel
@@ -826,6 +829,236 @@ async def test_download_ticket_locks_project_and_blocks_cross_project(
     finally:
         async with open_bypass_session() as db:
             await db.execute(delete(BatchTask).where(BatchTask.id.in_(task_ids)))
+            await db.commit()
+
+
+async def test_remap_references_keeps_shared_and_resolves_stage_by_code(
+    projects: dict[str, int],
+) -> None:
+    """跨空间重映射：共享模板保留原 ID，STAGE 私有模板按目标就近优先级重解析。"""
+    suffix = uuid.uuid4().hex[:8]
+    code = f"REMAP-JUDGE-{suffix}"
+    dev_id = projects[DEV_CODE]
+    qa_id = projects[QA_CODE]
+
+    async with open_bypass_session() as db:
+        dev = await db.get(Project, dev_id)
+        assert dev is not None
+        domain_tpl = PromptTemplate(
+            code=code,
+            name="业务域裁判",
+            template_type="LLM_JUDGE",
+            project_id=None,
+            domain_id=dev.domain_id,
+        )
+        platform_tpl = PromptTemplate(
+            code=code,
+            name="平台裁判",
+            template_type="LLM_JUDGE",
+            project_id=None,
+            domain_id=None,
+        )
+        dev_stage_tpl = PromptTemplate(
+            code=code,
+            name="DEV 阶段裁判",
+            template_type="LLM_JUDGE",
+            project_id=dev_id,
+            domain_id=None,
+        )
+        qa_stage_tpl = PromptTemplate(
+            code=code,
+            name="QA 阶段裁判",
+            template_type="LLM_JUDGE",
+            project_id=qa_id,
+            domain_id=None,
+        )
+        db.add_all([domain_tpl, platform_tpl, dev_stage_tpl, qa_stage_tpl])
+        await db.commit()
+        ids = {
+            "domain": domain_tpl.id,
+            "platform": platform_tpl.id,
+            "dev_stage": dev_stage_tpl.id,
+            "qa_stage": qa_stage_tpl.id,
+        }
+
+    try:
+        async with open_bypass_session() as db:
+            kept_domain = await service._remap_references(
+                db, {"judge_template_id": ids["domain"]}, qa_id
+            )
+            assert kept_domain["judge_template_id"] == ids["domain"]
+
+            kept_platform = await service._remap_references(
+                db, {"judge_template_id": ids["platform"]}, qa_id
+            )
+            assert kept_platform["judge_template_id"] == ids["platform"]
+
+            remapped_stage = await service._remap_references(
+                db, {"judge_template_id": ids["dev_stage"]}, qa_id
+            )
+            assert remapped_stage["judge_template_id"] == ids["qa_stage"]
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(PromptTemplate).where(PromptTemplate.id.in_(ids.values()))
+            )
+            await db.commit()
+
+
+async def _make_member_user(
+    username: str, project_id: int, role_code: str
+) -> tuple[int, CurrentUser]:
+    async with open_bypass_session() as db:
+        role = (
+            await db.execute(select(SysRole).where(SysRole.code == role_code))
+        ).scalar_one()
+        user = SysUser(
+            username=username,
+            username_lower=username,
+            display_name=username,
+            password_hash=hash_password("TransferPass123"),
+            status="ACTIVE",
+            must_change_password=False,
+            token_version=1,
+        )
+        db.add(user)
+        await db.flush()
+        db.add(
+            ProjectMember(project_id=project_id, user_id=user.id, role_id=role.id)
+        )
+        await db.commit()
+        return user.id, CurrentUser(
+            id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            roles=frozenset({role_code}),
+            permissions=ALL_PERMISSION_CODES,
+            is_admin=False,
+        )
+
+
+async def test_qa_to_dev_transfer_and_candidate_flow(projects: dict[str, int]) -> None:
+    """QA→DEV 下发、禁止自批、DEV 审批合入与候选坏例转交。"""
+    suffix = uuid.uuid4().hex[:8]
+    dev_id = projects[DEV_CODE]
+    qa_id = projects[QA_CODE]
+    qa_owner_id, qa_owner = await _make_member_user(
+        f"qa_owner_{suffix}", qa_id, "PROJECT_OWNER"
+    )
+    dev_owner_id, dev_owner = await _make_member_user(
+        f"dev_owner_{suffix}", dev_id, "PROJECT_OWNER"
+    )
+    case_ids: set[int] = set()
+    promotion_ids: set[int] = set()
+    candidate_ids: set[int] = set()
+    try:
+        qa_case_id, qa_case_code = await _create_case(
+            qa_id,
+            code=f"QA-SEND-{suffix}",
+            name="QA 下发用例",
+            case_tier="QA_BASELINE",
+        )
+        case_ids.add(qa_case_id)
+        promotions = await service.submit_promotion(
+            qa_id,
+            [qa_case_id],
+            operator=qa_owner,
+            note="测试主动下发",
+            attached_trace_uid="trace-failed-qa",
+        )
+        promotion = promotions[0]
+        promotion_ids.add(promotion.id)
+        assert promotion.direction == "QA_TO_DEV"
+        assert promotion.status == "PENDING_REVIEW"
+        assert promotion.attached_trace_uid == "trace-failed-qa"
+
+        with pytest.raises(ForbiddenError):
+            await service.approve_promotion(
+                promotion.id,
+                project_id=qa_id,
+                reviewer=qa_owner,
+                comment="测试自批",
+            )
+
+        approved = await service.approve_promotion(
+            promotion.id,
+            project_id=dev_id,
+            reviewer=dev_owner,
+            comment="开发接收",
+        )
+        assert approved.status == "APPROVED"
+        assert approved.target_case_id is not None
+        async with open_bypass_session() as db:
+            target = await db.get(CaseModel, approved.target_case_id)
+            assert target is not None
+            assert target.project_id == dev_id
+            assert target.case_tier == "DEV_WORKING"
+            assert target.origin_type == "PULLED_FROM_QA"
+            assert target.upstream_case_id == qa_case_id
+            assert target.lineage_key is not None
+
+        # 候选坏例转交
+        async with open_bypass_session() as db:
+            candidate = CaseCandidate(
+                project_id=qa_id,
+                source="TRACE",
+                raw_question="为什么账单金额不一致？",
+                trace_uid="trace-candidate-qa",
+                draft={
+                    "code": f"QA-CAND-{suffix}",
+                    "name": "候选坏例",
+                    "case_type": "SINGLE",
+                    "query": "为什么账单金额不一致？",
+                    "expected_answer": "待开发确认",
+                },
+                status="NEW",
+            )
+            db.add(candidate)
+            await db.commit()
+            candidate_id = candidate.id
+            candidate_ids.add(candidate_id)
+        transferred = await service.transfer_candidate_to_dev(
+            candidate_id, operator=qa_owner, note="请开发复现"
+        )
+        promotion_ids.add(transferred.id)
+        assert transferred.direction == "QA_TO_DEV"
+        assert transferred.source_candidate_id == candidate_id
+        assert transferred.attached_trace_uid == "trace-candidate-qa"
+
+        accepted = await service.approve_promotion(
+            transferred.id,
+            project_id=dev_id,
+            reviewer=dev_owner,
+            comment="已复现并接收",
+        )
+        assert accepted.status == "APPROVED"
+        async with open_bypass_session() as db:
+            target = await db.get(CaseModel, accepted.target_case_id)
+            assert target is not None
+            assert target.origin_type == "MINED_FROM_TRACE"
+            assert target.case_tier == "DEV_WORKING"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(CasePromotion).where(CasePromotion.id.in_(promotion_ids))
+            )
+            await db.execute(
+                delete(CaseModel).where(
+                    CaseModel.project_id.in_([dev_id, qa_id]),
+                    CaseModel.code.like(f"%-{suffix}"),
+                )
+            )
+            await db.execute(
+                delete(CaseCandidate).where(CaseCandidate.id.in_(candidate_ids))
+            )
+            await db.execute(
+                delete(ProjectMember).where(
+                    ProjectMember.user_id.in_([qa_owner_id, dev_owner_id])
+                )
+            )
+            await db.execute(
+                delete(SysUser).where(SysUser.id.in_([qa_owner_id, dev_owner_id]))
+            )
             await db.commit()
 
 

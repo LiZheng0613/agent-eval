@@ -7,9 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import get_current_project
 from billing_qa.core.context import CurrentUser, ProjectInfo
+from billing_qa.core.exceptions import AppError
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.schemas.case_flow import (
+    CandidateTransferRequest,
     PromotionDetail,
     PromotionList,
     PromotionOut,
@@ -58,17 +60,16 @@ async def list_upstream_cases(
     )
 
 
-@router.post("/pull", response_model=PullResult, summary="批量拉取 QA 子集到 Dev")
+@router.post("/pull", response_model=PullResult, summary="直接拉取已停用，请走审批流转单")
 async def pull_cases(
     payload: PullRequest,
     project: ProjectInfo = Depends(get_current_project),
     user: CurrentUser = Depends(get_current_user),
 ) -> PullResult:
-    return await service.pull_subset_from_qa(
-        project.id,
-        payload.qa_case_ids,
-        operator=user,
-        conflict_policy=payload.conflict_policy,
+    raise AppError(
+        "直接拉取已停用；请由 QA 发起 QA→DEV 流转单（POST /api/v1/case-flow/transfers），由开发审批后合入",
+        code="DIRECT_PULL_DISABLED",
+        status_code=400,
     )
 
 
@@ -99,14 +100,17 @@ async def case_upstream_diff(
 @router.post(
     "/cases/{case_id}/sync-upstream",
     response_model=SyncUpstreamResult,
-    summary="用 QA 最新快照覆盖 Dev 用例",
+    summary="直接覆盖已停用，请走审批流转单",
 )
 async def sync_case_upstream(
     case_id: int,
     user: CurrentUser = Depends(get_current_user),
 ) -> SyncUpstreamResult:
-    result = await service.sync_from_upstream(case_id, operator=user)
-    return SyncUpstreamResult(**result)
+    raise AppError(
+        "直接同步覆盖已停用；请由 QA 发起 QA→DEV 流转单，由开发审批后合入",
+        code="DIRECT_SYNC_DISABLED",
+        status_code=400,
+    )
 
 
 @router.post(
@@ -123,7 +127,7 @@ async def ignore_case_upstream(
 @router.post(
     "/promotions",
     response_model=list[PromotionOut],
-    summary="发起用例晋级（立即返回四道门禁报告）",
+    summary="发起用例流转（按当前项目阶段自动判定方向）",
 )
 async def submit_promotion(
     payload: PromotionSubmitRequest,
@@ -135,6 +139,45 @@ async def submit_promotion(
         payload.source_case_ids,
         operator=user,
         note=payload.note,
+        attached_trace_uid=payload.attached_trace_uid,
+    )
+
+
+@router.post(
+    "/transfers",
+    response_model=list[PromotionOut],
+    summary="统一用例流转入口（兼容 promotions 别名）",
+)
+async def submit_transfer(
+    payload: PromotionSubmitRequest,
+    project: ProjectInfo = Depends(get_current_project),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[PromotionOut]:
+    return await service.submit_promotion(
+        project.id,
+        payload.source_case_ids,
+        operator=user,
+        note=payload.note,
+        attached_trace_uid=payload.attached_trace_uid,
+    )
+
+
+@router.post(
+    "/candidates/{candidate_id}/transfer-to-dev",
+    response_model=PromotionOut,
+    summary="QA 候选坏例一键转交 DEV 审批",
+)
+async def transfer_candidate_to_dev(
+    candidate_id: int,
+    payload: CandidateTransferRequest | None = None,
+    project: ProjectInfo = Depends(get_current_project),
+    user: CurrentUser = Depends(get_current_user),
+) -> PromotionOut:
+    return await service.transfer_candidate_to_dev(
+        candidate_id,
+        operator=user,
+        note=payload.note if payload else None,
+        attached_trace_uid=payload.attached_trace_uid if payload else None,
     )
 
 
@@ -142,7 +185,11 @@ async def submit_promotion(
 async def list_promotions(
     project: ProjectInfo = Depends(get_current_project),
     status: str | None = Query(default=None),
-    direction: str | None = Query(default=None, pattern="^(submitted|review)$"),
+    direction: str | None = Query(
+        default=None,
+        pattern="^(submitted|review|DEV_TO_QA|QA_TO_DEV)$",
+    ),
+    box: str | None = Query(default=None, pattern="^(incoming|outgoing|all)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -152,6 +199,7 @@ async def list_promotions(
         project.id,
         status=status,
         direction=direction,
+        box=None if box in (None, "all") else box,
         page=page,
         page_size=page_size,
     )

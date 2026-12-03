@@ -64,6 +64,11 @@ const metaOpen = ref(false)
 const savingMeta = ref(false)
 const metaForm = reactive({ name: '', description: '', is_active: true })
 
+const forkOpen = ref(false)
+const forking = ref(false)
+const forkTarget = ref<PromptTemplate | PromptListItem | null>(null)
+const forkForm = reactive({ code: '', name: '', version: '' })
+
 const sandboxOpen = ref(false)
 const runningSandbox = ref(false)
 const sandboxResult = ref<SandboxResponse | null>(null)
@@ -253,6 +258,56 @@ function openCreate(): void {
   createForm.changelog = '初始版本'
   createForm.scope = 'STAGE'
   createOpen.value = true
+}
+
+function openFork(template: PromptTemplate | PromptListItem): void {
+  forkTarget.value = template
+  forkForm.code = ''
+  forkForm.name = ''
+  forkForm.version = ''
+  forkOpen.value = true
+}
+
+async function submitFork(): Promise<void> {
+  const target = forkTarget.value
+  if (!target) return
+  forking.value = true
+  try {
+    const created = await api.prompts.fork(target.id, {
+      code: forkForm.code.trim() || undefined,
+      name: forkForm.name.trim() || undefined,
+      version: forkForm.version.trim() ? Number(forkForm.version) : undefined,
+    })
+    toast.success('已派生为当前阶段私有模板')
+    forkOpen.value = false
+    await loadTemplates()
+    await selectTemplate(created.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    forking.value = false
+  }
+}
+
+async function publishToDomain(): Promise<void> {
+  if (!detail.value) return
+  const ok = await confirm({
+    title: '发布至业务域共享',
+    message: `确认将 ${detail.value.name} 发布为业务域共享模板？`,
+    detail: '若业务域已存在同编码共享模板，将新增一个递增版本；DEV/QA 同域团队均可见。',
+    confirmText: '发布',
+  })
+  if (!ok) return
+  try {
+    const updated = await api.prompts.publishToDomain(detail.value.id, {
+      overwrite_existing: true,
+    })
+    toast.success('已发布至业务域共享')
+    detail.value = updated
+    await loadTemplates()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
 }
 
 async function submitCreate(): Promise<void> {
@@ -494,6 +549,7 @@ onMounted(() => {
               <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
             </div>
             <p class="mt-1 font-mono text-[10px] text-slate-600">{{ item.code }}</p>
+            <span v-if="item.scope_type !== 'STAGE'" class="mt-1 inline-block cursor-pointer text-[10px] text-indigo-600 hover:underline" @click.stop="openFork(item)">派生私有副本</span>
             <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
             <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
               <span class="tag">{{ templateTypeLabel(item.template_type) }}</span>
@@ -517,6 +573,8 @@ onMounted(() => {
         @create-version="openVersion"
         @view-usage="openUsage"
         @sandbox="openSandbox"
+        @fork="detail && openFork(detail)"
+        @publish-domain="publishToDomain"
         @edit-meta="openMeta"
         @delete="removeTemplate"
       />
@@ -563,6 +621,33 @@ onMounted(() => {
         <button class="btn-ghost" @click="createOpen = false">取消</button>
         <button class="btn-primary" :disabled="creating" @click="submitCreate">
           {{ creating ? '创建中…' : '创建模板' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal v-model="forkOpen" title="派生为当前阶段私有模板" width="md">
+      <div class="space-y-3">
+        <p class="text-xs leading-relaxed text-slate-500">
+          默认保留同编码 code，将在当前阶段优先覆盖同域 DOMAIN 或 PLATFORM 共享模板；
+          目标阶段以外完全不受影响。留空则沿用源模板编码/名称。
+        </p>
+        <div>
+          <label class="label">新编码（可选）</label>
+          <input v-model="forkForm.code" class="input font-mono" :placeholder="forkTarget?.code" />
+        </div>
+        <div>
+          <label class="label">新名称（可选）</label>
+          <input v-model="forkForm.name" class="input" :placeholder="forkTarget?.name" />
+        </div>
+        <div>
+          <label class="label">源版本（可选，默认当前版本）</label>
+          <input v-model="forkForm.version" class="input" type="number" min="1" :placeholder="String(forkTarget?.current_version ?? 1)" />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="forkOpen = false">取消</button>
+        <button class="btn-primary" :disabled="forking" @click="submitFork">
+          {{ forking ? '派生中…' : '确认派生' }}
         </button>
       </template>
     </BaseModal>

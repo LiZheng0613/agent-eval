@@ -22,6 +22,12 @@ class CasePromotion(Base, TimestampMixin):
         Index("ix_case_promotion_source_status", "source_project_id", "status", "created_at"),
         Index("ix_case_promotion_target_status", "target_project_id", "status", "created_at"),
         Index("ix_case_promotion_source_case", "source_case_id"),
+        Index(
+            "ix_case_promotion_domain_dir_status",
+            "domain_id",
+            "direction",
+            "status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -34,11 +40,24 @@ class CasePromotion(Base, TimestampMixin):
     target_project_id: Mapped[int] = mapped_column(
         ForeignKey("project.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    source_case_id: Mapped[int] = mapped_column(
-        ForeignKey("test_case.id", ondelete="CASCADE"), nullable=False
+    source_case_id: Mapped[int | None] = mapped_column(
+        ForeignKey("test_case.id", ondelete="CASCADE"), nullable=True
+    )
+    source_candidate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("case_candidate.id", ondelete="SET NULL"), nullable=True
+    )
+    direction: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="DEV_TO_QA",
+        server_default="DEV_TO_QA",
+        comment="DEV_TO_QA / QA_TO_DEV",
+    )
+    attached_trace_uid: Mapped[str | None] = mapped_column(
+        String(64), comment="QA_TO_DEV 附带的失败调用链 trace_uid"
     )
     source_revision_version: Mapped[int] = mapped_column(
-        Integer, nullable=False, comment="提单时锁死的 Dev 版本号"
+        Integer, nullable=False, comment="提单时锁死的源版本号"
     )
     source_snapshot: Mapped[dict] = mapped_column(
         JSON, nullable=False, comment="提单瞬间完整用例快照（不可变）"

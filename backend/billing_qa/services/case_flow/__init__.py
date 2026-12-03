@@ -14,7 +14,9 @@ from billing_qa.services.case_flow.service import (
     reject_promotion,
     request_changes_promotion,
     submit_promotion,
+    submit_transfer_to_dev,
     sync_from_upstream,
+    transfer_candidate_to_dev,
 )
 
 __all__ = [
@@ -29,5 +31,7 @@ __all__ = [
     "reject_promotion",
     "request_changes_promotion",
     "submit_promotion",
+    "submit_transfer_to_dev",
     "sync_from_upstream",
+    "transfer_candidate_to_dev",
 ]

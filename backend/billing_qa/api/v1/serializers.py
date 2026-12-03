@@ -8,7 +8,9 @@ from sqlalchemy import ColumnElement, select
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.crypto import decrypt_value, mask_value
+from billing_qa.db.session import current_domain_id, current_project_id
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.model_config import ModelConfig
@@ -221,13 +223,16 @@ async def _self_check_with_template_name(
     if str(code) == "PROMPT_OVERRIDE":
         data["template_name"] = "用例自定义覆写"
         return data
-    name = (
-        await db.execute(
-            select(PromptTemplate.name).where(PromptTemplate.code == str(code))
-        )
-    ).scalar_one_or_none()
-    if name:
-        data["template_name"] = name
+    template = await resolve_l2_by_code(
+        db,
+        PromptTemplate,
+        PromptTemplate.code,
+        str(code),
+        project_id=current_project_id(),
+        domain_id=current_domain_id(),
+    )
+    if template is not None:
+        data["template_name"] = template.name
     return data
 
 
@@ -269,6 +274,7 @@ async def build_execution_detail(
         error_message=record.error_message,
         case_snapshot=record.case_snapshot or {},
         trace_uid=record.trace_uid,
+        trace_expired=bool(getattr(record, "trace_expired", False)),
         turns=record.turns,
         judges=record.judges,
         answer_grading=record.answer_grading,

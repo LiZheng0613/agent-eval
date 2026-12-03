@@ -149,6 +149,11 @@ class SysAuditLog(Base):
     project_id: Mapped[int | None] = mapped_column(
         ForeignKey("project.id", ondelete="SET NULL"), nullable=True, comment="所属项目"
     )
+    domain_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_domain.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="所属业务域（域级共享事件）",
+    )
     request_id: Mapped[str | None] = mapped_column(String(64))
     actor_id: Mapped[int | None] = mapped_column(
         ForeignKey("sys_user.id", ondelete="SET NULL"), comment="操作人 user_id"

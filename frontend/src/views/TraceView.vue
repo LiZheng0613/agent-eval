@@ -620,6 +620,13 @@ onBeforeUnmount(() => {
       </PageHeader>
 
       <div
+        v-if="detail?.trace_expired"
+        class="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700"
+      >
+        原始调用链已按本团队留存策略归档清理，当前展示核心执行摘要与用例快照。
+      </div>
+
+      <div
         v-if="executionActive && detail"
         class="card flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3 text-xs text-slate-600"
       >

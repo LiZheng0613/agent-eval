@@ -36,11 +36,16 @@ const STATUS_META: Record<string, { label: string; className: string }> = {
 }
 
 const ACTION_META: Record<string, string> = {
-  CREATE: '新建 QA 用例',
-  UPDATE: '更新 QA 用例',
+  CREATE: '新建用例',
+  UPDATE: '更新用例',
 }
 
-const direction = ref<'review' | 'submitted'>('review')
+const DIRECTION_META: Record<string, { label: string; className: string }> = {
+  DEV_TO_QA: { label: '开发 → 测试晋级', className: 'bg-indigo-50 text-indigo-700' },
+  QA_TO_DEV: { label: '测试 → 开发下发', className: 'bg-sky-50 text-sky-700' },
+}
+
+const box = ref<'incoming' | 'outgoing'>('incoming')
 const statusFilter = ref('')
 const loading = ref(false)
 const rows = ref<CasePromotion[]>([])
@@ -87,7 +92,7 @@ async function loadPromotions(): Promise<void> {
   try {
     const data = await api.caseFlow.promotions({
       status: statusFilter.value || undefined,
-      direction: direction.value,
+      box: box.value,
       page: page.value,
       page_size: PAGE_SIZE,
     })
@@ -124,13 +129,13 @@ async function decide(action: 'approve' | 'changes' | 'reject'): Promise<void> {
   try {
     if (action === 'approve') {
       await api.caseFlow.approve(detail.value.id, reviewComment.value.trim() || null)
-      toast.success('已批准并合入 QA')
+      toast.success(detail.value.direction === 'QA_TO_DEV' ? '已批准并合入 DEV' : '已批准并合入 QA')
     } else if (action === 'changes') {
       await api.caseFlow.requestChanges(detail.value.id, reviewComment.value.trim())
-      toast.success('已退回开发修改')
+      toast.success(detail.value.direction === 'QA_TO_DEV' ? '已退回测试修改' : '已退回开发修改')
     } else {
       await api.caseFlow.reject(detail.value.id, reviewComment.value.trim() || null)
-      toast.success('已拒绝该晋级单')
+      toast.success('已拒绝该流转单')
     }
     await Promise.all([loadPromotions(), reloadDetail()])
   } catch (exc) {
@@ -156,7 +161,7 @@ function changePage(next: number): void {
 }
 
 onMounted(() => {
-  direction.value = isQaProject.value ? 'review' : 'submitted'
+  box.value = 'incoming'
   void loadPromotions()
 })
 </script>
@@ -182,16 +187,16 @@ onMounted(() => {
     <div class="card flex flex-wrap items-end gap-3 px-4 py-3">
       <div class="w-44">
         <label class="label">视角</label>
-        <select v-model="direction" class="input" @change="page = 1; loadPromotions()">
-          <option value="review" :disabled="!isQaProject">待我评审（QA）</option>
-          <option value="submitted" :disabled="!isDevProject">我提交的（Dev）</option>
+        <select v-model="box" class="input" @change="page = 1; loadPromotions()">
+          <option value="incoming">待我审批</option>
+          <option value="outgoing">我发起的</option>
         </select>
       </div>
       <div class="w-44">
         <label class="label">状态</label>
         <select v-model="statusFilter" class="input" @change="page = 1; loadPromotions()">
           <option value="">全部</option>
-          <option value="PENDING_REVIEW">待评审</option>
+          <option value="PENDING_REVIEW">待审批</option>
           <option value="GATE_FAILED">门禁未通过</option>
           <option value="APPROVED">已批准</option>
           <option value="CHANGES_REQUESTED">退回修改</option>
@@ -206,7 +211,8 @@ onMounted(() => {
         <table class="table-shell">
           <thead>
             <tr>
-              <th class="th w-24">晋级单</th>
+              <th class="th w-24">流转单</th>
+              <th class="th">方向</th>
               <th class="th">状态</th>
               <th class="th">动作</th>
               <th class="th">提交人</th>
@@ -218,6 +224,11 @@ onMounted(() => {
           <tbody>
             <tr v-for="row in rows" :key="row.id">
               <td class="td font-mono text-xs">#{{ row.id }}</td>
+              <td class="td text-xs">
+                <span class="rounded-full px-2 py-0.5 text-[10px] font-medium" :class="DIRECTION_META[row.direction]?.className">
+                  {{ DIRECTION_META[row.direction]?.label || row.direction }}
+                </span>
+              </td>
               <td class="td">
                 <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="statusMeta(row.status).className">
                   {{ statusMeta(row.status).label }}
@@ -235,8 +246,8 @@ onMounted(() => {
         </table>
         <EmptyState
           v-if="!loading && rows.length === 0"
-          title="暂无晋级单"
-          description="Dev 用例提交晋级后，会先经过四道门禁再进入这里。"
+          title="暂无用例流转单"
+          description="DEV ↔ QA 双向流转均需先体检、再由目标团队审批合入。"
         />
       </div>
       <div class="flex items-center justify-between border-t border-line px-4 py-2 text-xs text-slate-500">
@@ -250,8 +261,8 @@ onMounted(() => {
 
     <BaseModal
       v-model="detailOpen"
-      title="晋级单评审"
-      :subtitle="detail ? `#${detail.id} · ${detail.action_type === 'UPDATE' ? '更新 QA 用例' : '新建 QA 用例'}` : ''"
+      title="用例流转单审批"
+      :subtitle="detail ? `#${detail.id} · ${DIRECTION_META[detail.direction]?.label || detail.direction} · ${ACTION_META[detail.action_type] || detail.action_type}` : ''"
       width="xl"
     >
       <div v-if="detailLoading" class="py-10 text-center text-sm text-slate-500">加载评审详情…</div>
@@ -261,7 +272,8 @@ onMounted(() => {
             {{ statusMeta(detail.status).label }}
           </span>
           <span class="text-xs text-slate-500">提交人：{{ detail.submitted_by }}</span>
-          <span class="text-xs text-slate-500">Dev 版本：v{{ detail.source_revision_version }}</span>
+          <span class="text-xs text-slate-500">源版本：v{{ detail.source_revision_version }}</span>
+          <span v-if="detail.attached_trace_uid" class="text-xs text-slate-500">失败 Trace：<span class="font-mono">{{ detail.attached_trace_uid }}</span></span>
           <span v-if="detail.reviewed_by" class="text-xs text-slate-500">评审人：{{ detail.reviewed_by }}</span>
         </div>
 
@@ -271,7 +283,7 @@ onMounted(() => {
 
         <div v-if="gateReport" class="rounded-xl border border-line p-3">
           <div class="flex items-center justify-between">
-            <p class="text-sm font-medium text-slate-800">四道门禁报告</p>
+            <p class="text-sm font-medium text-slate-800">门禁体检报告</p>
             <span class="text-xs" :class="gateReport.passed ? 'text-emerald-600' : 'text-rose-600'">
               {{ gateReport.passed ? '全部通过' : '存在失败项' }}
             </span>
@@ -311,7 +323,7 @@ onMounted(() => {
 
         <div class="grid gap-3 lg:grid-cols-2">
           <div class="rounded-xl border border-line p-3">
-            <p class="text-sm font-medium text-slate-800">Dev 提交快照</p>
+            <p class="text-sm font-medium text-slate-800">源项目提交快照</p>
             <dl class="mt-2 space-y-1 text-[11px] text-slate-600">
               <div v-for="key in ['code', 'name', 'case_type', 'query', 'expected_answer', 'tags']" :key="key">
                 <dt class="font-medium text-slate-500">{{ key }}</dt>
@@ -320,14 +332,14 @@ onMounted(() => {
             </dl>
           </div>
           <div class="rounded-xl border border-line p-3">
-            <p class="text-sm font-medium text-slate-800">QA 当前快照</p>
+            <p class="text-sm font-medium text-slate-800">目标项目当前快照</p>
             <dl v-if="detail.target_snapshot" class="mt-2 space-y-1 text-[11px] text-slate-600">
               <div v-for="key in ['code', 'name', 'case_type', 'query', 'expected_answer', 'tags']" :key="key">
                 <dt class="font-medium text-slate-500">{{ key }}</dt>
                 <dd class="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono">{{ snapshotValue(targetSnapshot, key) }}</dd>
               </div>
             </dl>
-            <p v-else class="mt-2 text-xs text-slate-500">本次为新建用例，QA 侧暂无基线。</p>
+            <p v-else class="mt-2 text-xs text-slate-500">本次为新建用例，目标侧暂无基线。</p>
           </div>
         </div>
 

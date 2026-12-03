@@ -15,6 +15,10 @@ from billing_qa.services.capability.executors.base import (
     ExecutionResult,
 )
 from billing_qa.services.capability.factory import build_executor
+from billing_qa.services.capability.placeholders import (
+    redact_secrets,
+    render_env_placeholders,
+)
 
 
 async def probe_data_source(source: DataSource) -> dict[str, Any]:
@@ -73,6 +77,8 @@ async def execute_capability(
     session_id: str | None = None,
     max_rows: int | None = None,
     timeout_seconds: float | None = None,
+    env_vars: dict[str, str] | None = None,
+    secret_values: set[str] | None = None,
 ) -> tuple[ExecutionResult, GoldQuery]:
     """执行能力模板并生成一条可审计的 GoldQuery。"""
     if not capability.is_active:
@@ -85,11 +91,16 @@ async def execute_capability(
     if not source.is_active:
         raise ValidationError("数据源已停用")
 
-    executor = build_executor(source)
+    executor = (
+        build_executor(source, env_vars=env_vars)
+        if env_vars
+        else build_executor(source)
+    )
     bound = bind_params(capability, params, context)
     cap_id = capability.id
     cap_version = capability.version
-    cap_query = capability.query_text
+    cap_query = render_env_placeholders(capability.query_text, env_vars or {})
+    redacted_bound = redact_secrets(bound, secret_values or set())
     effective_max_rows = max_rows or source.max_rows
     effective_timeout = timeout_seconds or source.timeout_seconds
     source_tool_version = source.tool_version
@@ -109,10 +120,10 @@ async def execute_capability(
         capability_version=cap_version,
         origin="CAPABILITY",
         fact_ids=list(fact_ids or []),
-        template_params=bound,
+        template_params=redacted_bound,
         query_text=cap_query,
         columns=list(result.columns),
-        rows=list(result.rows),
+        rows=redact_secrets(list(result.rows), secret_values or set()),
         row_count=int(result.row_count or len(result.rows)),
         truncated=bool(result.truncated),
         executor_version=result.executor_version or source_tool_version,

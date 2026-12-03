@@ -185,9 +185,7 @@ async function loadUpstreamUpdates(): Promise<void> {
 }
 
 async function openPull(): Promise<void> {
-  pullOpen.value = true
-  selectedUpstreamIds.value = []
-  await loadUpstreamCases()
+  toast.error('直接拉取已停用，请由 QA 在用例库发起「下发用例给开发」')
 }
 
 async function loadUpstreamCases(): Promise<void> {
@@ -311,6 +309,23 @@ async function submitPromotion(): Promise<void> {
     toast.error(errorMessage(exc))
   } finally {
     promotionSubmitting.value = false
+  }
+}
+
+async function submitTransferToDev(): Promise<void> {
+  if (!selectedIds.value.length) {
+    toast.error('请先勾选要下发给开发的 QA 用例')
+    return
+  }
+  try {
+    const results = await api.caseFlow.submitTransfer({
+      source_case_ids: [...selectedIds.value],
+    })
+    toast.success(`已提交 ${results.length} 条 QA→DEV 下发单，等待开发审批`)
+    selectedIds.value = []
+    await router.push({ name: 'promotions' })
+  } catch (exc) {
+    toast.error(errorMessage(exc))
   }
 }
 
@@ -758,10 +773,18 @@ onMounted(() => {
         <button
           v-if="isDevProject && canPull"
           class="btn-ghost"
-          title="从同域 QA 用例全集按需拉取子集"
+          title="直接拉取已停用，请由 QA 发起下发流转单"
           @click="openPull"
         >
-          从测试基线拉取
+          等待测试下发
+        </button>
+        <button
+          v-if="isQaProject && canSubmitPromotion"
+          class="btn-ghost"
+          title="将选中的 QA 用例下发至 DEV，等待开发审批合入"
+          @click="submitTransferToDev"
+        >
+          下发用例给开发<span v-if="selectedIds.length">（{{ selectedIds.length }}）</span>
         </button>
         <button
           v-if="isDevProject && canSubmitPromotion"

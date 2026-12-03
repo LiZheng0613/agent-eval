@@ -88,6 +88,20 @@ class SyncUpstreamResult(BaseModel):
 class PromotionSubmitRequest(BaseModel):
     source_case_ids: list[int] = Field(min_length=1)
     note: str | None = Field(default=None, max_length=4000)
+    attached_trace_uid: str | None = Field(default=None, max_length=64)
+
+
+class CandidateTransferRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=4000)
+    attached_trace_uid: str | None = Field(default=None, max_length=64)
+
+
+class CandidateTransferResult(BaseModel):
+    promotion_id: int
+    direction: str
+    status: str
+    target_project_id: int
+    source_candidate_id: int
 
 
 class PromotionReviewRequest(BaseModel):
@@ -99,7 +113,10 @@ class PromotionOut(ORMModel):
     domain_id: int
     source_project_id: int
     target_project_id: int
-    source_case_id: int
+    source_case_id: int | None
+    source_candidate_id: int | None = None
+    direction: str = "DEV_TO_QA"
+    attached_trace_uid: str | None = None
     source_revision_version: int
     target_case_id: int | None
     action_type: str

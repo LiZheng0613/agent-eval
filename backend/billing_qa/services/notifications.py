@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import not_, select
+from sqlalchemy import not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.models.user import SysAuditLog
@@ -23,6 +23,15 @@ _NOTIFICATION_ACTIONS = {
     "case_promotion:changes_requested",
     "case_promotion:rejected",
     "case_promotion:tier_changed",
+    "case_transfer:submitted",
+    "case_transfer:approved",
+    "case_transfer:changes_requested",
+    "case_transfer:rejected",
+    "case_transfer:candidate_submitted",
+    "prompt:publish_domain",
+    "asset:domain_created",
+    "asset:domain_updated",
+    "asset:domain_deleted",
 }
 
 
@@ -164,20 +173,69 @@ def _project(row: SysAuditLog) -> NotificationOut | None:
             resource_id=resource_id,
             created_at=row.created_at,
         )
+    if action.startswith("case_transfer:"):
+        case_code = detail.get("source_case_code") or detail.get("target_case_code") or resource_id
+        titles = {
+            "case_transfer:submitted": ("收到测试下发用例", "info"),
+            "case_transfer:candidate_submitted": ("收到测试坏例转交", "info"),
+            "case_transfer:approved": ("测试下发用例已接收", "success"),
+            "case_transfer:changes_requested": ("测试下发用例被退回", "warning"),
+            "case_transfer:rejected": ("测试下发用例被拒绝", "error"),
+        }
+        title, level = titles.get(action, ("用例流转更新", "info"))
+        return NotificationOut(
+            id=row.id,
+            title=title,
+            message=f"{actor} 处理了用例 {case_code} 的流转",
+            level=level,
+            actor=actor,
+            resource=row.resource,
+            resource_id=resource_id,
+            created_at=row.created_at,
+        )
+    if action == "prompt:publish_domain":
+        return NotificationOut(
+            id=row.id,
+            title="业务域共享 Prompt 已更新",
+            message=f"{actor} 发布了业务域共享 Prompt {detail.get('target_code') or resource_id} v{detail.get('target_version', 1)}",
+            level="info",
+            actor=actor,
+            resource=row.resource,
+            resource_id=resource_id,
+            created_at=row.created_at,
+        )
+    if action.startswith("asset:domain_"):
+        return NotificationOut(
+            id=row.id,
+            title="业务域共享资产变更",
+            message=f"{actor} 变更了业务域共享资产 #{resource_id}",
+            level="info",
+            actor=actor,
+            resource=row.resource,
+            resource_id=resource_id,
+            created_at=row.created_at,
+        )
     return None
 
 
 async def list_notifications(
-    db: AsyncSession, limit: int = 5, project_id: int | None = None
+    db: AsyncSession,
+    limit: int = 5,
+    project_id: int | None = None,
+    domain_id: int | None = None,
 ) -> list[NotificationOut]:
     conditions = [
         not_(SysAuditLog.action.like("auth.%")),
         SysAuditLog.action.in_(sorted(_NOTIFICATION_ACTIONS)),
     ]
-    if project_id is not None:
-        conditions.append(
-            (SysAuditLog.project_id.is_(None)) | (SysAuditLog.project_id == project_id)
-        )
+    if project_id is not None or domain_id is not None:
+        visibility = []
+        if project_id is not None:
+            visibility.append(SysAuditLog.project_id == project_id)
+        if domain_id is not None:
+            visibility.append(SysAuditLog.domain_id == domain_id)
+        visibility.append(SysAuditLog.project_id.is_(None))
+        conditions.append(or_(*visibility))
     rows = (
         await db.execute(
             select(SysAuditLog)

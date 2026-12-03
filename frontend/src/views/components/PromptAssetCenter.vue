@@ -6,10 +6,13 @@ import ScopeBadge from '../../components/ScopeBadge.vue'
 import type { PromptTemplate } from '../../types'
 import { formatDateTime, statusLabel, templateTypeLabel } from '../../utils/format'
 import { useAuthStore } from '../../stores/auth'
+import { useWorkspaceStore } from '../../stores/workspace'
 
 const props = defineProps<{ template: PromptTemplate | null; loading: boolean }>()
 const emit = defineEmits<{
   (e: 'create-version'): void
+  (e: 'fork'): void
+  (e: 'publish-domain'): void
   (e: 'view-usage'): void
   (e: 'sandbox', version?: number): void
   (e: 'edit-meta'): void
@@ -17,6 +20,12 @@ const emit = defineEmits<{
 }>()
 
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
+const canPublishDomain = computed(() => {
+  if (auth.isAdmin) return true
+  return workspace.currentProject?.stage === 'QA' &&
+    (auth.can('project:manage') || auth.can('case_flow:promote_approve'))
+})
 
 const versions = computed(() =>
   [...(props.template?.versions ?? [])].sort((a, b) => b.version - a.version),
@@ -49,6 +58,20 @@ const versions = computed(() =>
         <div class="flex flex-wrap gap-2">
           <button v-if="auth.can('prompt:write')" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
           <button v-if="auth.can('prompt:write')" class="btn-ghost btn-xs" @click="emit('create-version')">发布新版本</button>
+          <button
+            v-if="template.scope_type !== 'STAGE' && auth.can('prompt:write')"
+            class="btn-ghost btn-xs"
+            @click="emit('fork')"
+          >
+            派生私有副本
+          </button>
+          <button
+            v-if="template.scope_type === 'STAGE' && canPublishDomain"
+            class="btn-ghost btn-xs"
+            @click="emit('publish-domain')"
+          >
+            发布至业务域共享
+          </button>
           <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用影响</button>
           <button v-if="auth.can('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑信息</button>
           <button

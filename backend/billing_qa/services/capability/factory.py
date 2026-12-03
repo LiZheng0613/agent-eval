@@ -12,17 +12,23 @@ from billing_qa.services.capability.executors.base import (
     CapabilityExecutorError,
 )
 from billing_qa.services.capability.executors.cypher_tool import CypherToolExecutor
+from billing_qa.services.capability.placeholders import render_env_placeholders
 
 
-def build_executor(source: Any, *, transport: Any = None) -> BaseCapabilityExecutor:
+def build_executor(
+    source: Any, *, transport: Any = None, env_vars: dict[str, str] | None = None
+) -> BaseCapabilityExecutor:
     """``source`` 可以是 DataSource ORM 对象或等价 dict。"""
+    variables = env_vars or {}
     kind = str(_field(source, "kind") or DataSourceKind.CYPHER_TOOL)
-    endpoint = str(_field(source, "endpoint_url") or "").strip()
+    endpoint = render_env_placeholders(
+        str(_field(source, "endpoint_url") or "").strip(), variables
+    )
     if not endpoint:
         raise CapabilityExecutorError(
             "数据源未配置 endpoint_url", code="INVALID_REQUEST", status_code=422
         )
-    auth = _decode_auth(_field(source, "auth_config"))
+    auth = render_env_placeholders(_decode_auth(_field(source, "auth_config")), variables)
     headers: dict[str, str] | None = None
     if isinstance(auth, dict):
         raw_headers = auth.get("headers")

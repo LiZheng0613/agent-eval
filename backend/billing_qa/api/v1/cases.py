@@ -32,6 +32,7 @@ from billing_qa.api.v1.tasks import (
     _snapshot_value,
     _turn_payload,
 )
+from billing_qa.core.asset_scope import resolve_l2_map_by_codes
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, ProjectInfo, current_project_stage_var
@@ -46,7 +47,12 @@ from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import json_array_keyword_condition, keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, get_db
+from billing_qa.db.session import (
+    SessionLocal,
+    current_domain_id,
+    current_project_id,
+    get_db,
+)
 from billing_qa.models.enums import (
     CaseType,
     ExecutionSource,
@@ -781,16 +787,18 @@ async def import_cases(
     template_map: dict[str, int] = {}
     template_types: dict[int, str] = {}
     if template_codes:
-        for template_id, code, tpl_type in (
-            await db.execute(
-                select(
-                    PromptTemplate.id, PromptTemplate.code, PromptTemplate.template_type
-                ).where(PromptTemplate.code.in_(template_codes))
-            )
-        ).all():
-            tid = int(template_id)
+        resolved_templates = await resolve_l2_map_by_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        for code, template in resolved_templates.items():
+            tid = int(template.id)
             template_map[str(code)] = tid
-            template_types[tid] = str(tpl_type)
+            template_types[tid] = str(template.template_type)
     explicit_tpl_ids = {
         int(rec[field])
         for rec in records
@@ -810,16 +818,18 @@ async def import_cases(
     model_map: dict[str, int] = {}
     model_roles: dict[int, str] = {}
     if model_codes:
-        for model_id, code, role in (
-            await db.execute(
-                select(ModelConfig.id, ModelConfig.code, ModelConfig.role).where(
-                    ModelConfig.code.in_(model_codes)
-                )
-            )
-        ).all():
-            mid = int(model_id)
+        resolved_models = await resolve_l2_map_by_codes(
+            db,
+            ModelConfig,
+            ModelConfig.code,
+            model_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        for code, model in resolved_models.items():
+            mid = int(model.id)
             model_map[str(code)] = mid
-            model_roles[mid] = str(role)
+            model_roles[mid] = str(model.role)
     explicit_model_ids = {
         int(mid)
         for rec in records
@@ -1839,15 +1849,17 @@ async def _collect_case_history_rows(
     }
     template_names: dict[str, str] = {}
     if template_codes:
+        resolved_templates = await resolve_l2_map_by_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
         template_names = {
-            str(code): str(name)
-            for code, name in (
-                await db.execute(
-                    select(PromptTemplate.code, PromptTemplate.name).where(
-                        PromptTemplate.code.in_(template_codes)
-                    )
-                )
-            ).all()
+            str(code): str(template.name)
+            for code, template in resolved_templates.items()
         }
 
     rows: list[dict[str, Any]] = []

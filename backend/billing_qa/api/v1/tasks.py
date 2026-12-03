@@ -19,6 +19,7 @@ from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 
 from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
+from billing_qa.core.asset_scope import resolve_l2_map_by_codes
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
@@ -28,7 +29,12 @@ from billing_qa.core.schedule_time import normalize_local, normalize_weekdays, p
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, get_db
+from billing_qa.db.session import (
+    SessionLocal,
+    current_domain_id,
+    current_project_id,
+    get_db,
+)
 from billing_qa.models.enums import (
     ControlState,
     ExecutionSource,
@@ -1974,15 +1980,17 @@ async def _collect_task_results(
     }
     template_names: dict[str, str] = {}
     if template_codes:
+        resolved_templates = await resolve_l2_map_by_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
         template_names = {
-            str(code): str(name)
-            for code, name in (
-                await db.execute(
-                    select(PromptTemplate.code, PromptTemplate.name).where(
-                        PromptTemplate.code.in_(template_codes)
-                    )
-                )
-            ).all()
+            str(code): str(template.name)
+            for code, template in resolved_templates.items()
         }
 
     rows: list[dict[str, Any]] = []

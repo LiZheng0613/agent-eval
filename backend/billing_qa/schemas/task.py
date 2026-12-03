@@ -446,6 +446,7 @@ class ExecutionDetail(ExecutionListItem):
     error_message: str | None
     case_snapshot: dict | None = None
     trace_uid: str
+    trace_expired: bool = False
     turns: list[TurnTraceOut]
     judges: list[JudgeResultOut]
     answer_grading: dict | None = None

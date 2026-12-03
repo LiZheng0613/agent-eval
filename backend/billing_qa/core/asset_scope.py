@@ -16,15 +16,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
-from sqlalchemy import ColumnElement
+from sqlalchemy import ColumnElement, and_, case, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import effective_permissions
 from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import ForbiddenError, ValidationError
 from billing_qa.db.session import apply_rls_context
+from billing_qa.models.user import SysRole
+from billing_qa.models.workspace import Project, ProjectMember
 
 AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
 VALID_SCOPES: frozenset[str] = frozenset({"STAGE", "DOMAIN", "PLATFORM"})
@@ -53,6 +54,28 @@ def normalize_scope(scope: str | None) -> str:
     return value
 
 
+async def can_manage_domain_assets(
+    db: AsyncSession, user: CurrentUser, domain_id: int
+) -> bool:
+    """DOMAIN 资产写权限：平台管理员或同域 QA 阶段的 OWNER / MAINTAINER。"""
+    if user.is_admin:
+        return True
+    rows = (
+        await db.execute(
+            select(SysRole.code)
+            .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+            .join(Project, Project.id == ProjectMember.project_id)
+            .where(
+                Project.domain_id == domain_id,
+                Project.stage == "QA",
+                Project.is_active.is_(True),
+                ProjectMember.user_id == user.id,
+            )
+        )
+    ).scalars().all()
+    return any(code in {"PROJECT_OWNER", "PROJECT_MAINTAINER"} for code in rows)
+
+
 async def resolve_scope_target(
     db: AsyncSession,
     scope: str | None,
@@ -72,8 +95,10 @@ async def resolve_scope_target(
         return ScopeTarget(scope=value, project_id=info.id, domain_id=None)
 
     if value == "DOMAIN":
-        if not user.is_admin and "project:manage" not in effective_permissions(user):
-            raise ForbiddenError("仅业务域管理员（项目 Owner）可维护业务域共享资产")
+        if not await can_manage_domain_assets(db, user, info.domain_id):
+            raise ForbiddenError(
+                "业务域共享标准由测试负责人或平台管理员维护，请先派生为本团队独有副本进行调试"
+            )
         return ScopeTarget(scope=value, project_id=None, domain_id=info.domain_id)
 
     if not user.is_admin:
@@ -109,3 +134,142 @@ def scope_unique_conditions(
         project_column.is_(None),
         domain_column.is_(None),
     ]
+
+
+def _l2_priority_expr(model: type, project_id: int | None, domain_id: int | None):
+    """L2 就近优先级：STAGE(1) > DOMAIN(2) > PLATFORM(3)。"""
+    stage_condition = (
+        model.project_id == project_id if project_id is not None else false()
+    )
+    domain_condition = (
+        and_(model.project_id.is_(None), model.domain_id == domain_id)
+        if domain_id is not None
+        else false()
+    )
+    return case(
+        (stage_condition, 1),
+        (domain_condition, 2),
+        else_=3,
+    )
+
+
+def _l2_priority_value(
+    asset: Any, project_id: int | None, domain_id: int | None
+) -> int:
+    if project_id is not None and asset.project_id == project_id:
+        return 1
+    if (
+        asset.project_id is None
+        and domain_id is not None
+        and asset.domain_id == domain_id
+    ):
+        return 2
+    return 3
+
+
+def _l2_visibility_condition(
+    model: type, project_id: int | None, domain_id: int | None
+):
+    conditions = [and_(model.project_id.is_(None), model.domain_id.is_(None))]
+    if project_id is not None:
+        conditions.append(model.project_id == project_id)
+    if domain_id is not None:
+        conditions.append(
+            and_(model.project_id.is_(None), model.domain_id == domain_id)
+        )
+    return or_(*conditions)
+
+
+async def resolve_l2_by_code(
+    db: AsyncSession,
+    model: type[AssetT],
+    code_column: Any,
+    code_value: str,
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+    active_only: bool = True,
+) -> AssetT | None:
+    """按 code/key 解析唯一 L2 资产，严格遵循 STAGE > DOMAIN > PLATFORM。
+
+    同优先级命中多条时取 ``id`` 最大者，避免 ``MultipleResultsFound``。
+    """
+    stmt = select(model).where(
+        code_column == code_value,
+        _l2_visibility_condition(model, project_id, domain_id),
+    )
+    if active_only and hasattr(model, "is_active"):
+        stmt = stmt.where(model.is_active.is_(True))
+    stmt = (
+        stmt.order_by(
+            _l2_priority_expr(model, project_id, domain_id).asc(),
+            model.id.desc(),  # type: ignore[attr-defined]
+        )
+        .limit(1)
+    )
+    return (await db.execute(stmt)).scalars().first()
+
+
+async def resolve_l2_map_by_codes(
+    db: AsyncSession,
+    model: type[AssetT],
+    code_column: Any,
+    codes: Any,
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+    active_only: bool = True,
+) -> dict[str, AssetT]:
+    """批量解析 code/key → L2 资产，按 STAGE > DOMAIN > PLATFORM 去重。"""
+    wanted = {str(code) for code in codes if code}
+    if not wanted:
+        return {}
+    stmt = select(model).where(
+        code_column.in_(wanted),
+        _l2_visibility_condition(model, project_id, domain_id),
+    )
+    if active_only and hasattr(model, "is_active"):
+        stmt = stmt.where(model.is_active.is_(True))
+    rows = (await db.execute(stmt)).scalars().all()
+    code_attr = code_column.key
+    best: dict[str, AssetT] = {}
+    best_rank: dict[str, int] = {}
+    for row in rows:
+        code = str(getattr(row, code_attr))
+        rank = _l2_priority_value(row, project_id, domain_id)
+        current = best.get(code)
+        if (
+            current is None
+            or rank < best_rank[code]
+            or (rank == best_rank[code] and int(row.id) > int(current.id))
+        ):
+            best[code] = row
+            best_rank[code] = rank
+    return best
+
+
+async def resolve_default_prompt_by_type(
+    db: AsyncSession,
+    template_type: Any,
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+    active_only: bool = True,
+) -> Any | None:
+    """按模板类型解析当前团队默认 Prompt（STAGE > DOMAIN > PLATFORM）。"""
+    from billing_qa.models.prompt_template import PromptTemplate
+
+    stmt = select(PromptTemplate).where(
+        PromptTemplate.template_type == str(template_type),
+        _l2_visibility_condition(PromptTemplate, project_id, domain_id),
+    )
+    if active_only:
+        stmt = stmt.where(PromptTemplate.is_active.is_(True))
+    stmt = (
+        stmt.order_by(
+            _l2_priority_expr(PromptTemplate, project_id, domain_id).asc(),
+            PromptTemplate.id.desc(),
+        )
+        .limit(1)
+    )
+    return (await db.execute(stmt)).scalars().first()

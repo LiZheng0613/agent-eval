@@ -27,6 +27,29 @@ class PromptCreate(BaseModel):
     scope: AssetScope = "STAGE"
 
 
+class PromptForkRequest(BaseModel):
+    """共享 Prompt 派生为本阶段私有副本。"""
+
+    code: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_\-]+$"
+    )
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    version: int | None = Field(default=None, ge=1)
+
+
+class PromptPublishRequest(BaseModel):
+    """STAGE 私有 Prompt 沉淀发布至 DOMAIN 共享层。"""
+
+    overwrite_existing: bool = False
+    changelog: str | None = Field(default=None, max_length=512)
+
+
+class PromptDefaultOut(BaseModel):
+    template_type: str
+    default: PromptListItem | None = None
+    candidates: list[PromptListItem] = Field(default_factory=list)
+
+
 class PromptUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
@@ -57,6 +80,7 @@ class PromptOut(ORMModel):
     scope_type: str
     project_id: int | None
     domain_id: int | None
+    forked_from_id: int | None = None
     created_by: str | None
     updated_by: str | None
     created_at: datetime
@@ -77,6 +101,7 @@ class PromptListItem(ORMModel):
     scope_type: str
     project_id: int | None
     domain_id: int | None
+    forked_from_id: int | None = None
     created_at: datetime
     updated_at: datetime
 
