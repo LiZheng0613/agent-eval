@@ -2954,6 +2954,7 @@ class BatchScheduler:
                 schedule_source_id=task.schedule_source_id,
                 round_index=task.round_index,
                 repeat_rounds=task.repeat_rounds,
+                project_id=task.project_id,
                 timestamp=datetime.now(),
             )
             await event_bus.publish(task.id, event.model_dump(mode="json"), project_id=task.project_id)
@@ -2992,6 +2993,7 @@ class BatchScheduler:
                 schedule_source_id=task.schedule_source_id,
                 round_index=task.round_index,
                 repeat_rounds=task.repeat_rounds,
+                project_id=task.project_id,
                 timestamp=datetime.now(),
             )
             await control_store.set_progress(
@@ -3040,6 +3042,7 @@ class BatchScheduler:
                 next_run_at=fresh.next_run_at,
                 last_run_at=fresh.last_run_at,
                 message=fresh.error_message,
+                project_id=fresh.project_id,
                 timestamp=datetime.now(),
             )
             await event_bus.publish(fresh.id, event.model_dump(mode="json"), project_id=fresh.project_id)

@@ -35,28 +35,28 @@ import {
   scheduleValidationError,
 } from '../utils/schedule'
 import { useDebugStore } from '../stores/debug'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
+import { usePermissions } from '../composables/usePermissions'
 
 const router = useRouter()
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const debugStore = useDebugStore()
 const workspace = useWorkspaceStore()
 
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
 const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
-const canPull = computed(() => auth.can('case_flow:pull') || workspace.can('case_flow:pull'))
+const canPull = computed(() => canInProject('case_flow:pull') || workspace.can('case_flow:pull'))
 const canSubmitPromotion = computed(
-  () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
+  () => canInProject('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
 )
 const canApprovePromotion = computed(
-  () => auth.can('case_flow:promote_approve') || workspace.can('case_flow:promote_approve'),
+  () => canInProject('case_flow:promote_approve') || workspace.can('case_flow:promote_approve'),
 )
 const canMarkGolden = computed(
-  () => auth.can('case:tier_golden') || workspace.can('case:tier_golden'),
+  () => canInProject('case:tier_golden') || workspace.can('case:tier_golden'),
 )
 
 const cases = ref<TestCase[]>([])
@@ -319,13 +319,13 @@ const typeCount = computed(() => ({
 async function loadOptions(): Promise<void> {
   try {
     const [envPage, templatePage, modelPage] = await Promise.all([
-      auth.can('environment:read')
+      canInProject('environment:read')
         ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
         : Promise.resolve({ items: [] as Environment[] }),
-      auth.can('prompt:read')
+      canInProject('prompt:read')
         ? api.prompts.list({ page_size: 200 }).catch(() => ({ items: [] as PromptListItem[] }))
         : Promise.resolve({ items: [] as PromptListItem[] }),
-      auth.can('model:read')
+      canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
     ])
@@ -724,10 +724,10 @@ onMounted(() => {
         >
           晋级评审工作台
         </button>
-        <button v-if="auth.can('case:import')" class="btn-ghost" @click="triggerImport">导入 JSON</button>
-        <button v-if="auth.can('case:export')" class="btn-ghost" @click="exportCases">导出 JSON</button>
+        <button v-if="canInProject('case:import')" class="btn-ghost" @click="triggerImport">导入 JSON</button>
+        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases">导出 JSON</button>
         <button
-          v-if="auth.can('task:create')"
+          v-if="canInProject('task:create')"
           class="btn-ghost"
           title="选择当前页、跨页筛选结果或全部启用用例执行"
           @click="openBatch"
@@ -737,7 +737,7 @@ onMounted(() => {
           </svg>
           批量执行<span v-if="selectedIds.length">（{{ selectedIds.length }}）</span>
         </button>
-        <button v-if="auth.can('case:create')" class="btn-primary" @click="openCreate">
+        <button v-if="canInProject('case:create')" class="btn-primary" @click="openCreate">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" d="M12 5v14M5 12h14" />
           </svg>
@@ -962,9 +962,9 @@ onMounted(() => {
                   >
                     {{ item.case_tier === 'QA_GOLDEN' ? '取消黄金' : '标记黄金' }}
                   </button>
-                  <button v-if="auth.can('case:create')" class="btn-ghost btn-xs" @click="openCopy(item)">复制</button>
+                  <button v-if="canInProject('case:create')" class="btn-ghost btn-xs" @click="openCopy(item)">复制</button>
                   <button
-                    v-if="auth.can('case:debug')"
+                    v-if="canInProject('case:debug')"
                     class="btn-ghost btn-xs"
                     :disabled="debugStore.isRunning(item.id)"
                     @click="debugCase(item)"
@@ -982,7 +982,7 @@ onMounted(() => {
           description="调整筛选条件，或新建一条用例开始测试。"
         >
           <button
-            v-if="auth.can('case:create')"
+            v-if="canInProject('case:create')"
             class="btn-primary btn-xs mt-2"
             @click="openCreate"
           >

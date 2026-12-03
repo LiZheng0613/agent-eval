@@ -17,9 +17,9 @@ import {
   scheduleValidationError,
   toDatetimeLocal,
 } from '../../utils/schedule'
-import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
 import SelectButton from '../../components/SelectButton.vue'
+import { usePermissions } from '../../composables/usePermissions'
 
 const props = defineProps<{
   modelValue: boolean
@@ -31,7 +31,7 @@ const emit = defineEmits<{
   (e: 'created', task: BatchTask): void
 }>()
 
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const toast = useToastStore()
 
 const cases = ref<TestCase[]>([])
@@ -95,7 +95,7 @@ async function loadOptions(): Promise<void> {
   try {
     const [allCases, envPage] = await Promise.all([
       loadAllCases(),
-      auth.can('environment:read')
+      canInProject('environment:read')
         ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
         : Promise.resolve({ items: [] as Environment[] }),
     ])

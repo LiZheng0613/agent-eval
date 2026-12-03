@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -30,6 +31,7 @@ from billing_qa.core.exceptions import (
 from billing_qa.core.net_guard import assert_url_allowed, assert_url_syntax
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
+from billing_qa.core.secret_masker import merge_placeholders
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.enums import ModelConnectionType, ModelRole
@@ -416,10 +418,14 @@ async def update_model(
             project_id=target.project_id,
             domain_id=target.domain_id,
         )
+        old_extra_params = copy.deepcopy(model.extra_params)
         for key, value in data.items():
             setattr(model, key, value)
         _apply_connection_defaults(model)
         _assert_model_targets_allowed(model)
+        # P2-12：extra_params 中的 *** 占位符保留库中原值
+        if "extra_params" in data:
+            model.extra_params = merge_placeholders(payload.extra_params, old_extra_params)
 
         api_key_replaced = False
         if payload.api_key is not None:

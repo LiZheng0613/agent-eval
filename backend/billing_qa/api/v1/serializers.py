@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.crypto import decrypt_value, mask_value
+from billing_qa.core.secret_masker import mask_mapping, mask_nested, mask_pre_hook
 from billing_qa.db.session import current_domain_id, current_project_id
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
@@ -50,6 +51,10 @@ def env_to_out(env: Environment, *, reveal: bool = False) -> EnvironmentOut:
         for name in EnvironmentOut.model_fields
         if name not in {"variables", "basic_auth", "mtls"} and hasattr(env, name)
     }
+    if not reveal:
+        # P1-05：无 environment:secret_read 时，headers_template / pre_hook 中的凭据明文必须脱敏
+        fields["headers_template"] = mask_mapping(fields.get("headers_template"))
+        fields["pre_hook"] = mask_pre_hook(fields.get("pre_hook"))
     if fields.get("visibility") is None:
         fields["visibility"] = "SHARED"
     if fields.get("is_archived") is None:
@@ -111,6 +116,9 @@ def model_to_out(model: ModelConfig, *, reveal: bool = False) -> ModelConfigOut:
     if reveal:
         data.api_key = raw_key or None
         data.serve_password = raw_serve_password or None
+    else:
+        # P2-12：extra_params 可能承载 api_key / authorization 等自定义请求头，递归脱敏
+        data.extra_params = mask_nested(model.extra_params)
     return data
 
 

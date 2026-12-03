@@ -35,13 +35,13 @@ import {
   stripRoundSuffix,
   taskScheduleLabel,
 } from '../utils/schedule'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
+import { usePermissions } from '../composables/usePermissions'
 
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 
 const rootId = computed(() => Number(route.params.id))
@@ -1262,7 +1262,7 @@ onBeforeUnmount(() => {
       <template #actions>
         <button class="btn-ghost" :disabled="!plan && !task" @click="refresh">刷新</button>
         <button
-          v-if="runtimeConfigTarget && auth.can('task:stop')"
+          v-if="runtimeConfigTarget && canInProject('task:stop')"
           class="btn-ghost"
           title="运行中调整并发、QPS、重试次数与自检开关"
           @click="openRuntimeConfig"
@@ -1270,7 +1270,7 @@ onBeforeUnmount(() => {
           运行态调整
         </button>
         <button
-          v-if="auth.can('task:create')"
+          v-if="canInProject('task:create')"
           class="btn-ghost"
           :disabled="!plan && !task"
           @click="openCopy"
@@ -1334,7 +1334,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
-              v-if="auth.can('task:create') && isSchedulePlan && (plan.available_actions ? plan.available_actions.includes('run_now') : planActive)"
+              v-if="canInProject('task:create') && isSchedulePlan && (plan.available_actions ? plan.available_actions.includes('run_now') : planActive)"
               class="btn-primary btn-xs"
               :disabled="actionBusy"
               @click="runPlanNow"
@@ -1342,7 +1342,7 @@ onBeforeUnmount(() => {
               立即执行
             </button>
             <button
-              v-if="auth.can('task:create') && !isSchedulePlan && plan.status === 'PENDING'"
+              v-if="canInProject('task:create') && !isSchedulePlan && plan.status === 'PENDING'"
               class="btn-primary btn-xs"
               :disabled="actionBusy"
               @click="startRootTask"
@@ -1350,7 +1350,7 @@ onBeforeUnmount(() => {
               启动
             </button>
             <button
-              v-if="auth.can('task:create') && isSchedulePlan && !planActive && plan.available_actions?.includes('enable_plan')"
+              v-if="canInProject('task:create') && isSchedulePlan && !planActive && plan.available_actions?.includes('enable_plan')"
               class="btn-ghost btn-xs"
               :disabled="actionBusy"
               @click="togglePlan(true)"
@@ -1358,7 +1358,7 @@ onBeforeUnmount(() => {
               启用计划
             </button>
             <button
-              v-if="auth.can('task:stop') && planStoppable"
+              v-if="canInProject('task:stop') && planStoppable"
               class="btn-danger btn-xs"
               :disabled="actionBusy"
               @click="stopPlan"
@@ -1366,7 +1366,7 @@ onBeforeUnmount(() => {
               停止计划
             </button>
             <button
-              v-if="auth.can('task:export')"
+              v-if="canInProject('task:export')"
               class="btn-ghost btn-xs"
               :disabled="runsTotal === 0"
               title="聚合本计划各轮次：轮次对比、用例稳定性、跨轮问题清单与多轮明细"

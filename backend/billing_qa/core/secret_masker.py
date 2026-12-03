@@ -1,0 +1,140 @@
+"""统一脱敏器：响应 / 审计 / Trace 中敏感键名的统一识别与掩码（P1-05 / P2-12）。
+
+- 键名大小写不敏感，忽略 ``-`` / ``_`` 差异，按子串匹配敏感标记；
+- 纯模板变量引用（``{{ var }}``）不含明文，不脱敏；
+- 支持 ``***`` 占位符「保留原值」语义：更新接口收到占位符时不覆盖库中原值。
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from collections.abc import Iterable
+from typing import Any
+
+MASK = "***"
+
+#: 敏感键名标记（小写、去掉 - 与 _ 之后做子串匹配）
+SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
+    "authorization",
+    "proxyauthorization",
+    "cookie",
+    "xapikey",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "credential",
+    "privatekey",
+    "accesskey",
+    "secretkey",
+    "clientsecret",
+    "signature",
+    "sessionkey",
+)
+
+_VARIABLE_REFERENCE = re.compile(r"^\s*\{\{\s*[^{}]+\s*\}\}\s*$")
+
+
+def _normalize_key(key: Any) -> str:
+    return re.sub(r"[-_\s]", "", str(key or "")).lower()
+
+
+def is_sensitive_key(key: Any) -> bool:
+    normalized = _normalize_key(key)
+    return bool(normalized) and any(marker in normalized for marker in SENSITIVE_KEY_MARKERS)
+
+
+def is_placeholder(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() == MASK
+
+
+def is_template_reference(value: Any) -> bool:
+    return isinstance(value, str) and _VARIABLE_REFERENCE.match(value) is not None
+
+
+def mask_value(value: Any) -> Any:
+    return MASK if isinstance(value, str) else MASK
+
+
+def mask_mapping(
+    mapping: dict[str, Any] | None,
+    *,
+    skip_keys: Iterable[str] = (),
+) -> dict[str, Any] | None:
+    """对一维字典中命中敏感键名、且值不是纯变量引用的明文值脱敏为 ``***``。"""
+    if not isinstance(mapping, dict):
+        return mapping
+    skipped = {_normalize_key(item) for item in skip_keys}
+    masked: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if _normalize_key(key) in skipped:
+            masked[key] = value
+        elif is_sensitive_key(key) and not is_template_reference(value) and value not in (None, ""):
+            masked[key] = MASK
+        else:
+            masked[key] = value
+    return masked
+
+
+def mask_nested(value: Any, *, depth: int = 0) -> Any:
+    """递归脱敏任意嵌套的 dict / list（用于 pre_hook.body、模型 extra_params 等）。"""
+    if depth > 16:
+        return copy.deepcopy(value)
+    if isinstance(value, dict):
+        masked = mask_mapping(value)
+        return {key: mask_nested(item, depth=depth + 1) for key, item in masked.items()}
+    if isinstance(value, list):
+        return [mask_nested(item, depth=depth + 1) for item in value]
+    return copy.deepcopy(value)
+
+
+def merge_placeholders(
+    incoming: Any,
+    existing: Any,
+    *,
+    depth: int = 0,
+) -> Any:
+    """更新载荷中的 ``***`` 占位符不覆盖库中原值（与 basic_auth 保留语义一致）。"""
+    if depth > 16:
+        return incoming
+    if isinstance(incoming, dict):
+        merged = dict(incoming)
+        base = existing if isinstance(existing, dict) else {}
+        for key, value in incoming.items():
+            if is_placeholder(value) and key in base:
+                merged[key] = copy.deepcopy(base[key])
+            else:
+                merged[key] = merge_placeholders(value, base.get(key), depth=depth + 1)
+        return merged
+    if isinstance(incoming, list) and isinstance(existing, list):
+        return [
+            merge_placeholders(item, existing[index] if index < len(existing) else None, depth=depth + 1)
+            for index, item in enumerate(incoming)
+        ]
+    return incoming
+
+
+def mask_pre_hook(pre_hook: Any) -> Any:
+    """脱敏前置接口配置中的 headers / body 敏感字段。"""
+    if isinstance(pre_hook, dict):
+        masked = dict(pre_hook)
+        masked["headers"] = mask_mapping(pre_hook.get("headers") or {})
+        masked["body"] = mask_nested(pre_hook.get("body"))
+        return masked
+    return pre_hook
+
+
+__all__ = (
+    "MASK",
+    "SENSITIVE_KEY_MARKERS",
+    "is_placeholder",
+    "is_sensitive_key",
+    "mask_mapping",
+    "mask_nested",
+    "mask_pre_hook",
+    "mask_value",
+    "merge_placeholders",
+)

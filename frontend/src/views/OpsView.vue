@@ -32,6 +32,7 @@ import type {
   WorkerInfo,
 } from '../types'
 import SelectButton from '../components/SelectButton.vue'
+import { usePermissions } from '../composables/usePermissions'
 
 type TabKey =
   | 'workers'
@@ -57,13 +58,14 @@ const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
 const toast = useToastStore()
 const workspace = useWorkspaceStore()
 const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
 
 const TABS = computed(() =>
   ALL_TABS.filter((item) =>
-    item.permission === '__admin__' ? auth.isAdmin : auth.can(item.permission),
+    item.permission === '__admin__' ? auth.isAdmin : canInProject(item.permission),
   ),
 )
 
@@ -1353,7 +1355,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td">
                 <div class="flex justify-end gap-1">
                   <button
-                    v-if="auth.can('case:update')"
+                    v-if="canInProject('case:update')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || factStatus(item) === 'VERIFIED'"
                     @click="openFactDialog(item, 'VERIFIED')"
@@ -1361,7 +1363,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     通过
                   </button>
                   <button
-                    v-if="auth.can('case:update')"
+                    v-if="canInProject('case:update')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || factStatus(item) === 'WAIVED'"
                     @click="openFactDialog(item, 'WAIVED')"
@@ -1369,7 +1371,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     豁免
                   </button>
                   <button
-                    v-if="auth.can('case:update')"
+                    v-if="canInProject('case:update')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || factStatus(item) === 'PENDING'"
                     @click="openFactDialog(item, 'PENDING')"
@@ -1391,7 +1393,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
     <!-- ------------------------------------------------------- 候选池 -->
     <div v-if="tab === 'candidates'" class="space-y-4">
-      <div v-if="auth.can('candidate:triage')" class="card space-y-3 p-4">
+      <div v-if="canInProject('candidate:triage')" class="card space-y-3 p-4">
         <div class="grid gap-2 sm:grid-cols-2">
           <input v-model="candidateForm.raw_question" class="input" placeholder="候选问题原文" />
           <select v-model="candidateForm.source" class="input">
@@ -1462,7 +1464,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td">
                 <div class="flex justify-end gap-1">
                   <button
-                    v-if="auth.can('candidate:triage')"
+                    v-if="canInProject('candidate:triage')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || item.status !== 'NEW'"
                     @click="triageCandidate(item)"
@@ -1470,7 +1472,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     分诊
                   </button>
                   <button
-                    v-if="auth.can('candidate:promote')"
+                    v-if="canInProject('candidate:promote')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || item.status === 'PROMOTED' || item.status === 'REJECTED'"
                     @click="promoteCandidate(item)"
@@ -1478,7 +1480,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     转正
                   </button>
                   <button
-                    v-if="workspace.currentProject?.stage === 'QA' && auth.can('candidate:promote')"
+                    v-if="workspace.currentProject?.stage === 'QA' && canInProject('candidate:promote')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || item.status === 'REJECTED'"
                     @click="transferCandidateToDev(item)"
@@ -1486,7 +1488,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     转交开发调试
                   </button>
                   <button
-                    v-if="auth.can('candidate:triage')"
+                    v-if="canInProject('candidate:triage')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || item.status === 'REJECTED' || item.status === 'PROMOTED'"
                     @click="rejectCandidate(item)"
@@ -1514,7 +1516,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           </p>
         </div>
         <button
-          v-if="auth.can('grader:run')"
+          v-if="canInProject('grader:run')"
           class="btn-primary btn-xs"
           :disabled="loading"
           @click="runEvals"
@@ -1611,7 +1613,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             取消编辑
           </button>
           <button
-            v-if="auth.can('caliber:write')"
+            v-if="canInProject('caliber:write')"
             class="btn-primary btn-xs"
             :disabled="loading"
             @click="submitCaliber"
@@ -1646,7 +1648,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-right">
                 <div class="flex justify-end gap-1">
                   <button
-                    v-if="auth.can('caliber:write')"
+                    v-if="canInProject('caliber:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="startEditCaliber(item)"
@@ -1654,7 +1656,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     编辑
                   </button>
                   <button
-                    v-if="auth.can('caliber:write')"
+                    v-if="canInProject('caliber:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="removeCaliber(item)"
@@ -1732,7 +1734,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             取消编辑
           </button>
           <button
-            v-if="auth.can('capability:write')"
+            v-if="canInProject('capability:write')"
             class="btn-primary btn-xs"
             :disabled="loading"
             @click="submitSource"
@@ -1801,7 +1803,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td">
                 <div class="flex justify-end gap-1">
                   <button
-                    v-if="auth.can('capability:write')"
+                    v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="startEditSource(item)"
@@ -1809,7 +1811,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     编辑
                   </button>
                   <button
-                    v-if="auth.can('capability:execute')"
+                    v-if="canInProject('capability:execute')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="probeSource(item)"
@@ -1817,7 +1819,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     探活
                   </button>
                   <button
-                    v-if="auth.can('capability:write')"
+                    v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="toggleSource(item)"
@@ -1880,7 +1882,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             取消编辑
           </button>
           <button
-            v-if="auth.can('capability:write')"
+            v-if="canInProject('capability:write')"
             class="btn-primary btn-xs"
             :disabled="loading"
             @click="submitCapability"
@@ -1926,7 +1928,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-right">
                 <div class="flex justify-end gap-1">
                   <button
-                    v-if="auth.can('capability:write')"
+                    v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="startEditCapability(item)"
@@ -1934,7 +1936,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     编辑
                   </button>
                   <button
-                    v-if="auth.can('capability:write')"
+                    v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading || item.status === 'CERTIFIED'"
                     @click="certifyCapability(item)"
@@ -1942,7 +1944,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                     认证
                   </button>
                   <button
-                    v-if="auth.can('capability:write')"
+                    v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"
                     :disabled="loading"
                     @click="removeCapability(item)"
@@ -1984,7 +1986,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           </select>
           <input v-model="evidenceForm.factIdsText" class="input" placeholder="事实 ID，逗号分隔" />
           <button
-            v-if="auth.can('capability:execute')"
+            v-if="canInProject('capability:execute')"
             class="btn-primary btn-xs"
             :disabled="loading"
             @click="runEvidence"
@@ -2118,7 +2120,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           取消
         </button>
         <button
-          v-if="auth.can('case:update')"
+          v-if="canInProject('case:update')"
           class="btn-primary btn-sm"
           :disabled="loading"
           @click="submitFactDialog"

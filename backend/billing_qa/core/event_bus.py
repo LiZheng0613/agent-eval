@@ -263,8 +263,7 @@ class EventBus:
         self, execution_id: int, event: dict[str, Any], project_id: int | None = None
     ) -> None:
         """推送单笔执行事件：本地投递 + Redis 跨实例广播。"""
-        if project_id is not None:
-            event.setdefault("project_id", project_id)
+        _stamp_project(event, project_id)
         await self._deliver_execution(execution_id, event)
         await self._publish_remote("execution", execution_id, event)
 
@@ -272,13 +271,22 @@ class EventBus:
         self, task_id: int, event: dict[str, Any], project_id: int | None = None
     ) -> None:
         """推送任务事件：本地投递 + Redis 跨实例广播。"""
-        if project_id is not None:
-            event.setdefault("project_id", project_id)
+        _stamp_project(event, project_id)
         await self._deliver_task(task_id, event)
         await self._publish_remote("task", task_id, event)
 
     def subscriber_count(self, task_id: int) -> int:
         return len(self._subscribers.get(task_id, ()))
+
+
+def _stamp_project(event: dict[str, Any], project_id: int | None) -> None:
+    """用发布方传入的 project_id 覆盖事件中的空值（P1-06）。
+
+    ``TaskProgressEvent.model_dump()`` 默认带 ``project_id=None``，旧的 ``setdefault``
+    不会覆盖已有的 None，导致按项目订阅的 WS 监听器把事件全部过滤掉。
+    """
+    if project_id is not None and not event.get("project_id"):
+        event["project_id"] = project_id
 
 
 event_bus = EventBus()

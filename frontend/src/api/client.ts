@@ -213,8 +213,10 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
  */
 export async function downloadFile(path: string, filename: string, query?: Record<string, QueryValue>): Promise<void> {
   const headers: Record<string, string> = { ...projectHeader(path) }
-  const token = getToken()
-  if (token) headers.Authorization = `Bearer ${token}`
+  // P2-17：快照发起请求时的令牌；401 时仅在令牌未轮换的情况下才判定登录失效，
+  // 与常规 request() 对齐，避免修改密码后在途的旧下载 401 误登出。
+  const requestToken = getToken()
+  if (requestToken) headers.Authorization = `Bearer ${requestToken}`
 
   let response: Response
   try {
@@ -225,7 +227,7 @@ export async function downloadFile(path: string, filename: string, query?: Recor
 
   if (!response.ok) {
     const payload = await parseBody(response)
-    if (response.status === 401) notifyAuthExpired()
+    if (response.status === 401) notifyAuthExpired(requestToken)
     throw extractError(response.status, payload)
   }
 

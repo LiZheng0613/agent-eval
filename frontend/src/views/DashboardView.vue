@@ -27,16 +27,16 @@ import {
   sourceLabel,
   statusLabel,
 } from '../utils/format'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { roundLabel, stripRoundSuffix } from '../utils/schedule'
 import DashboardTrendChart from './components/DashboardTrendChart.vue'
 import DashboardEnvTrendChart from './components/DashboardEnvTrendChart.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
+import { usePermissions } from '../composables/usePermissions'
 
 const router = useRouter()
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 
 const caseTotal = ref(0)
 const activeCaseTotal = ref(0)
@@ -86,13 +86,13 @@ const DICT_REFRESH_MS = 5 * 60_000
 // 避免慢响应堆叠与乱序覆盖；手动刷新不受限。
 let loadInFlight = false
 
-const canTask = computed(() => auth.can('task:read'))
-const canExecution = computed(() => auth.can('execution:read'))
-const canEnvironment = computed(() => auth.can('environment:read'))
-const canStats = computed(() => auth.can('stats:read'))
-const canCandidate = computed(() => auth.can('candidate:read'))
-const canCapability = computed(() => auth.can('capability:read'))
-const canGrader = computed(() => auth.can('grader:run'))
+const canTask = computed(() => canInProject('task:read'))
+const canExecution = computed(() => canInProject('execution:read'))
+const canEnvironment = computed(() => canInProject('environment:read'))
+const canStats = computed(() => canInProject('stats:read'))
+const canCandidate = computed(() => canInProject('candidate:read'))
+const canCapability = computed(() => canInProject('capability:read'))
+const canGrader = computed(() => canInProject('grader:run'))
 const canOpsCard = computed(
   () => canCandidate.value || canCapability.value || canGrader.value || canStats.value,
 )
@@ -940,7 +940,7 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
       apply: () => Promise<void>,
       options: { skipOnAutoRefresh?: boolean } = {},
     ): void => {
-      if (!auth.can(perm)) return
+      if (!canInProject(perm)) return
       if (options.skipOnAutoRefresh && !refreshDicts) return
       jobs.push(apply())
     }
@@ -1140,7 +1140,7 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <button class="btn-ghost" @click="refreshData">刷新</button>
-        <button v-if="auth.can('task:create')" class="btn-primary" @click="showCreate = true">＋ 新建批量任务</button>
+        <button v-if="canInProject('task:create')" class="btn-primary" @click="showCreate = true">＋ 新建批量任务</button>
       </template>
     </PageHeader>
 
@@ -1423,7 +1423,7 @@ onBeforeUnmount(() => {
         <b class="text-[11.5px] font-semibold text-ink-soft">系统空闲</b>
         <span class="min-w-0">{{ idleText() }}</span>
         <button
-          v-if="auth.can('task:create')"
+          v-if="canInProject('task:create')"
           class="btn-primary ml-auto !px-2.5 !py-1.5 !text-[10.5px]"
           @click="showCreate = true"
         >
@@ -1832,7 +1832,7 @@ onBeforeUnmount(() => {
               <span class="inline-flex items-center gap-1">
                 <b class="font-semibold text-slate-500">资产</b>
                 <RouterLink
-                  v-if="auth.can('case:read')"
+                  v-if="canInProject('case:read')"
                   to="/cases"
                   class="transition hover:text-brand hover:underline"
                 >
@@ -1843,7 +1843,7 @@ onBeforeUnmount(() => {
               </span>
               <span class="inline-flex items-center gap-1">
                 <RouterLink
-                  v-if="auth.can('prompt:read')"
+                  v-if="canInProject('prompt:read')"
                   to="/prompts"
                   class="transition hover:text-brand hover:underline"
                 >
@@ -1852,7 +1852,7 @@ onBeforeUnmount(() => {
                 <span v-else>Prompt {{ promptTotal }}</span>
                 ·
                 <RouterLink
-                  v-if="auth.can('model:read')"
+                  v-if="canInProject('model:read')"
                   to="/settings?tab=models"
                   class="transition hover:text-brand hover:underline"
                 >
@@ -1862,7 +1862,7 @@ onBeforeUnmount(() => {
               </span>
               <span class="inline-flex items-center gap-1">
                 <RouterLink
-                  v-if="auth.can('caliber:read')"
+                  v-if="canInProject('caliber:read')"
                   to="/ops?tab=calibers"
                   class="transition hover:text-brand hover:underline"
                 >
@@ -1871,7 +1871,7 @@ onBeforeUnmount(() => {
                 <span v-else>口径 {{ caliberTotal }}</span>
                 ·
                 <RouterLink
-                  v-if="auth.can('capability:read')"
+                  v-if="canInProject('capability:read')"
                   to="/ops?tab=capabilities"
                   class="transition hover:text-brand hover:underline"
                 >

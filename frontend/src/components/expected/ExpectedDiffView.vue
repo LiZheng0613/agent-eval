@@ -356,6 +356,9 @@ function summaryClass(): string {
           <div>期望答案 <span class="src">· 用例快照 v{{ resolved.version }}</span></div>
           <div>实际回复 <span class="src">· 执行 #{{ detail.id }}</span></div>
         </div>
+        <p v-if="singleDiff.degraded" class="px-3 text-[11px] text-amber-700">
+          文本过长，已降级为公共前后缀 + 块级摘要差异（未执行逐句对齐）
+        </p>
         <div v-if="singleRows.length" class="diff-body" :class="{ 'diff-scroll': syncScroll }">
           <div
             v-for="(row, index) in singleRows"
@@ -658,6 +661,9 @@ function summaryClass(): string {
             <span class="src">· T{{ finalTurn?.turn_index ?? '—' }} · 执行 #{{ detail.id }}</span>
           </div>
         </div>
+        <p v-if="finalDiff.degraded" class="px-3 text-[11px] text-amber-700">
+          文本过长，已降级为公共前后缀 + 块级摘要差异（未执行逐句对齐）
+        </p>
         <div v-if="finalRows.length" class="diff-body">
           <div
             v-for="(row, index) in finalRows"
