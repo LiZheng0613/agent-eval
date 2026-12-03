@@ -3,10 +3,12 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
 import { useToastStore } from '../stores/toast'
+import { useAuthStore } from '../stores/auth'
 import AccessTabs from './AccessTabs.vue'
 import type { AuditLog } from '../types'
 
 const toast = useToastStore()
+const auth = useAuthStore()
 
 const logs = ref<AuditLog[]>([])
 const total = ref(0)
@@ -17,6 +19,7 @@ const loading = ref(false)
 const action = ref('')
 const resource = ref('all')
 const result = ref('all')
+const scopeMode = ref<'project' | 'all'>('project')
 const dateFrom = ref('')
 const dateTo = ref('')
 
@@ -115,6 +118,7 @@ async function load(): Promise<void> {
       action: action.value || undefined,
       resource: resource.value === 'all' ? undefined : resource.value,
       success: result.value === 'all' ? undefined : result.value === 'success',
+      scope: auth.isAdmin ? scopeMode.value : undefined,
       date_from: dateFrom.value ? `${dateFrom.value}T00:00:00` : undefined,
       date_to: dateTo.value ? `${dateTo.value}T23:59:59` : undefined,
     })
@@ -136,6 +140,7 @@ function reset(): void {
   action.value = ''
   resource.value = 'all'
   result.value = 'all'
+  scopeMode.value = 'project'
   dateFrom.value = ''
   dateTo.value = ''
   page.value = 1
@@ -180,6 +185,10 @@ onMounted(() => {
     <span class="text-[9px] text-slate-400">至</span>
     <input v-model="dateTo" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none" />
     <input v-model="action" class="h-[30px] w-36 rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink outline-none" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
+    <select v-if="auth.isAdmin" v-model="scopeMode" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
+      <option value="project">当前项目</option>
+      <option value="all">全平台</option>
+    </select>
     <select v-model="resource" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
       <option value="all">全部资源</option>
       <option value="user">用户</option>

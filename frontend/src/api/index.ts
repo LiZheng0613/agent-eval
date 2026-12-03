@@ -204,6 +204,7 @@ export const api = {
       success?: boolean
       date_from?: string
       date_to?: string
+      scope?: 'all' | 'project'
     }) => http.get<Page<AuditLog>>('/audit-logs', query),
   },
   notifications: {

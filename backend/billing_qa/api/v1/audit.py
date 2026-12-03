@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import get_current_project, require_permission
-from billing_qa.core.context import current_domain_id_var, current_project_id_var
+from billing_qa.core.context import (
+    CurrentUser,
+    current_domain_id_var,
+    current_project_id_var,
+)
+from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.core.schedule_time import normalize_local
+from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.schemas.audit import AuditLogOut
 from billing_qa.schemas.common import Page
@@ -18,12 +24,14 @@ from billing_qa.services.auth.service import list_audit_logs
 router = APIRouter(
     prefix="/audit-logs",
     tags=["审计日志"],
-    dependencies=[Depends(get_current_project), Depends(require_permission("audit:read"))],
+    dependencies=[Depends(require_permission("audit:read"))],
 )
 
 
 @router.get("", response_model=Page[AuditLogOut], summary="审计日志列表")
 async def list_audit_logs_api(
+    request: Request,
+    scope: str | None = Query(default=None, pattern="^(all|project)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     actor_id: int | None = Query(default=None),
@@ -33,7 +41,27 @@ async def list_audit_logs_api(
     date_from: datetime | None = Query(default=None),
     date_to: datetime | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> Page[AuditLogOut]:
+    has_project_header = bool(
+        request.headers.get("X-Project-Id")
+        or request.headers.get("X-Project-Code")
+    )
+    if scope == "all":
+        if not user.is_admin:
+            raise ForbiddenError("仅平台管理员可以查看全平台审计日志")
+        project_id = None
+        domain_id = None
+    elif user.is_admin and scope is None and not has_project_header:
+        # 平台管理员未显式指定项目时，默认查看全平台审计。
+        project_id = None
+        domain_id = None
+    else:
+        # 普通成员必须携带有效项目上下文；管理员带项目头时按项目 + 域过滤。
+        await get_current_project(request, user=user, db=db)
+        project_id = current_project_id_var.get()
+        domain_id = current_domain_id_var.get()
+
     rows, total = await list_audit_logs(
         db,
         page=page,
@@ -44,8 +72,8 @@ async def list_audit_logs_api(
         success=success,
         date_from=normalize_local(date_from),
         date_to=normalize_local(date_to),
-        project_id=current_project_id_var.get(),
-        domain_id=current_domain_id_var.get(),
+        project_id=project_id,
+        domain_id=domain_id,
     )
     return Page(
         items=[AuditLogOut.model_validate(row, from_attributes=True) for row in rows],

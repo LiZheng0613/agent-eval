@@ -1154,3 +1154,56 @@ async def test_notifications_do_not_leak_cross_domain_events() -> None:
                 )
             )
             await db.commit()
+
+async def test_audit_logs_admin_global_scope_and_member_restriction() -> None:
+    """管理员可看全平台审计；非管理员不得使用 scope=all。"""
+    suffix = uuid.uuid4().hex[:8]
+    projects = await _projects()
+    qa = projects[QA_CODE]
+    qa_user_id, qa_username = await _make_project_user(
+        f"audit_member_{suffix}", qa.id, "PROJECT_OWNER"
+    )
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                admin_login = await client.post(
+                    "/auth/login",
+                    json={
+                        "username": settings.admin_username,
+                        "password": settings.admin_password,
+                    },
+                )
+                assert admin_login.status_code == 200, admin_login.text
+                admin = await client.get(
+                    "/audit-logs",
+                    headers={
+                        "Authorization": f"Bearer {admin_login.json()['access_token']}"
+                    },
+                    params={"scope": "all", "page_size": 5},
+                )
+                assert admin.status_code == 200, admin.text
+
+                member_login = await client.post(
+                    "/auth/login",
+                    json={"username": qa_username, "password": "Phase5Pass123"},
+                )
+                assert member_login.status_code == 200, member_login.text
+                denied = await client.get(
+                    "/audit-logs",
+                    headers={
+                        "Authorization": f"Bearer {member_login.json()['access_token']}",
+                        "X-Project-Id": str(qa.id),
+                    },
+                    params={"scope": "all"},
+                )
+                assert denied.status_code == 403, denied.text
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == qa_user_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == qa_user_id))
+            await db.commit()

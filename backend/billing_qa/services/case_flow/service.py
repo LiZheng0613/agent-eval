@@ -314,18 +314,27 @@ async def _sync_transferred_gold_queries(
     target_case: TestCase,
     target_project: Project,
 ) -> None:
-    """审批合入时在目标项目重建源用例的 GoldQuery 证据，避免事实核查 SQL 丢失。"""
+    """审批合入时在目标项目对齐源用例的 GoldQuery 证据。
+
+    - 仅以目标空间 active 记录作为去重基线；
+    - 同签名命中时刷新 rows/columns/fact_ids 等取证结果；
+    - 源快照中已不存在的旧记录在目标空间置为 inactive。
+    """
     items = snapshot.get("gold_queries")
-    if not isinstance(items, list) or not items:
+    if not isinstance(items, list):
         return
     existing = (
         await db.execute(
-            select(GoldQuery).where(GoldQuery.case_id == target_case.id)
+            select(GoldQuery).where(
+                GoldQuery.case_id == target_case.id,
+                GoldQuery.is_active.is_(True),
+            )
         )
     ).scalars().all()
-    seen = {
-        (row.origin, row.query_text, row.capability_version) for row in existing
+    by_signature = {
+        (row.origin, row.query_text, row.capability_version): row for row in existing
     }
+    kept_signatures: set[tuple[Any, Any, Any]] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -333,8 +342,8 @@ async def _sync_transferred_gold_queries(
         query_text = item.get("query_text")
         capability_version = item.get("capability_version")
         signature = (origin, query_text, capability_version)
-        if signature in seen:
-            continue
+        kept_signatures.add(signature)
+
         capability_id = None
         capability_key = item.get("capability_key")
         if capability_key:
@@ -347,6 +356,19 @@ async def _sync_transferred_gold_queries(
                 domain_id=target_project.domain_id,
             )
             capability_id = capability.id if capability is not None else None
+
+        row = by_signature.get(signature)
+        if row is not None:
+            row.capability_id = capability_id
+            row.fact_ids = item.get("fact_ids")
+            row.template_params = item.get("template_params")
+            row.columns = item.get("columns")
+            row.rows = item.get("rows")
+            row.row_count = int(item.get("row_count") or 0)
+            row.truncated = bool(item.get("truncated"))
+            row.executor_version = item.get("executor_version")
+            row.is_active = True
+            continue
         db.add(
             GoldQuery(
                 project_id=target_project.id,
@@ -365,7 +387,9 @@ async def _sync_transferred_gold_queries(
                 is_active=True,
             )
         )
-        seen.add(signature)
+    for signature, row in by_signature.items():
+        if signature not in kept_signatures:
+            row.is_active = False
 
 
 def _ensure_lineage(case: TestCase) -> str:
@@ -1672,9 +1696,16 @@ async def transfer_candidate_to_dev(
         )
         target = await _dev_project_for(db, source.domain_id)
         await _require_domain_pair(db, source.id, target.id)
-        await _validate_attached_trace(
-            db, attached_trace_uid or candidate.trace_uid, source.id
-        )
+        resolved_trace_uid = attached_trace_uid or candidate.trace_uid
+        if attached_trace_uid:
+            # 用户显式指定时必须严格校验，避免填错 UID 直到审批才报错。
+            await _validate_attached_trace(db, attached_trace_uid, source.id)
+        elif resolved_trace_uid:
+            # 历史候选的 trace 可能已被 TTL 清理：优雅跳过，不阻断转交。
+            try:
+                await _validate_attached_trace(db, resolved_trace_uid, source.id)
+            except ValidationError:
+                resolved_trace_uid = None
 
         pending = await db.scalar(
             select(CasePromotion.id).where(
@@ -1710,7 +1741,7 @@ async def transfer_candidate_to_dev(
             source_case_id=source_case.id if source_case is not None else None,
             source_candidate_id=candidate.id,
             direction="QA_TO_DEV",
-            attached_trace_uid=attached_trace_uid or candidate.trace_uid,
+            attached_trace_uid=resolved_trace_uid,
             source_revision_version=source_revision_version,
             source_snapshot=snapshot,
             target_case_id=report.get("target_case_id"),

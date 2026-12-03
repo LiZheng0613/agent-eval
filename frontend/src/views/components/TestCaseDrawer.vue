@@ -338,16 +338,27 @@ const selectedJudgeScope = computed(
 )
 
 async function applyResolvedPromptDefaults(): Promise<void> {
-  if (copySource.value) return
+  // 仅新建用例时补默认模板；编辑/复制已有用例必须保留其原有绑定。
+  if (isEdit.value || copySource.value) return
   try {
     const [simulator, judge] = await Promise.all([
       api.prompts.resolveDefault('USER_SIMULATOR'),
       api.prompts.resolveDefault('LLM_JUDGE'),
     ])
-    if (simulator.default) form.simulator_template_id = simulator.default.id
-    if (judge.default) form.judge_template_id = judge.default.id
+    if (form.simulator_template_id == null && simulator.default) {
+      form.simulator_template_id = simulator.default.id
+    }
+    if (form.judge_template_id == null && judge.default) {
+      form.judge_template_id = judge.default.id
+    }
   } catch {
-    // 默认模板解析失败时保留列表首个模板，不阻塞编辑。
+    // 默认模板解析失败时回退列表首个模板，不阻塞编辑。
+    if (form.simulator_template_id == null) {
+      form.simulator_template_id = simulatorTemplates.value[0]?.id ?? null
+    }
+    if (form.judge_template_id == null) {
+      form.judge_template_id = judgeTemplates.value[0]?.id ?? null
+    }
   }
 }
 
@@ -1235,12 +1246,12 @@ function resetForm(): void {
   form.terminateKeywordsText = Array.isArray(keywords) ? keywords.map(String).join(', ') : ''
   form.simulator_template_id = source
     ? source.simulator_template_id ?? null
-    : simulatorTemplates.value[0]?.id ?? null
+    : null
   form.simulatorStrategy = (source?.simulator_template_strategy as TemplateStrategy) ?? 'LATEST'
   form.simulatorVersion = source?.simulator_template_version ?? null
   form.judge_template_id = source
     ? source.judge_template_id ?? null
-    : judgeTemplates.value[0]?.id ?? null
+    : null
   form.judgeTemplateStrategy = (source?.judge_template_strategy as TemplateStrategy) ?? 'LATEST'
   form.judgeVersion = source?.judge_template_version ?? null
   form.judge_model_ids = source

@@ -129,6 +129,14 @@ onMounted(() => {
 })
 
 watch(
+  () => workspace.currentProject?.id,
+  () => {
+    void loadNotifications()
+    void loadPendingApprovals()
+  },
+)
+
+watch(
   [
     () => route.fullPath,
     () => route.meta.title,

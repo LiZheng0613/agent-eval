@@ -1455,3 +1455,136 @@ async def test_gold_query_follows_qa_to_dev_transfer(
                 delete(SysUser).where(SysUser.id.in_([qa_user_id, dev_user_id]))
             )
             await db.commit()
+
+async def test_gold_query_sync_updates_rows_and_deactivates_removed(
+    projects: dict[str, int],
+) -> None:
+    """P1：同签名 GoldQuery 刷新取证结果；源侧移除后目标侧置 inactive。"""
+    suffix = uuid.uuid4().hex[:8]
+    dev_id = projects[DEV_CODE]
+    case_id, _ = await _create_case(
+        dev_id, code=f"DEV-GOLD-SYNC-{suffix}", name="目标取证对齐用例"
+    )
+    try:
+        async with open_bypass_session() as db:
+            target_project = await db.get(Project, dev_id)
+            assert target_project is not None
+            target_case = await db.get(CaseModel, case_id)
+            assert target_case is not None
+            db.add(
+                GoldQuery(
+                    project_id=dev_id,
+                    case_id=case_id,
+                    origin="CAPABILITY",
+                    fact_ids=["old"],
+                    query_text="MATCH (b:Bill) RETURN b.amount AS amount",
+                    columns=["amount"],
+                    rows=[{"amount": 1.0}],
+                    row_count=1,
+                    is_active=True,
+                )
+            )
+            await db.commit()
+
+        snapshot = {
+            "gold_queries": [
+                {
+                    "origin": "CAPABILITY",
+                    "query_text": "MATCH (b:Bill) RETURN b.amount AS amount",
+                    "capability_version": None,
+                    "fact_ids": ["amount"],
+                    "columns": ["amount"],
+                    "rows": [{"amount": 123.45}],
+                    "row_count": 1,
+                    "truncated": False,
+                }
+            ]
+        }
+        async with open_bypass_session() as db:
+            target_project = await db.get(Project, dev_id)
+            target_case = await db.get(CaseModel, case_id)
+            assert target_project is not None and target_case is not None
+            await service._sync_transferred_gold_queries(
+                db, snapshot, target_case, target_project
+            )
+            await db.commit()
+        async with open_bypass_session() as db:
+            gold = (
+                await db.execute(
+                    select(GoldQuery).where(GoldQuery.case_id == case_id)
+                )
+            ).scalar_one()
+            assert gold.is_active is True
+            assert gold.rows == [{"amount": 123.45}]
+            assert gold.fact_ids == ["amount"]
+
+        async with open_bypass_session() as db:
+            target_project = await db.get(Project, dev_id)
+            target_case = await db.get(CaseModel, case_id)
+            assert target_project is not None and target_case is not None
+            await service._sync_transferred_gold_queries(
+                db, {"gold_queries": []}, target_case, target_project
+            )
+            await db.commit()
+        async with open_bypass_session() as db:
+            gold = (
+                await db.execute(
+                    select(GoldQuery).where(GoldQuery.case_id == case_id)
+                )
+            ).scalar_one()
+            assert gold.is_active is False
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(GoldQuery).where(GoldQuery.case_id == case_id))
+            await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+
+async def test_candidate_missing_trace_does_not_block_transfer(
+    projects: dict[str, int],
+) -> None:
+    """P1：历史候选的 trace 已被清理时，不应阻断转交。"""
+    suffix = uuid.uuid4().hex[:8]
+    qa_id = projects[QA_CODE]
+    qa_user_id, qa_owner = await _make_member_user(
+        f"cand_trace_{suffix}", qa_id, "PROJECT_OWNER"
+    )
+    candidate_id: int | None = None
+    promotion_ids: set[int] = set()
+    try:
+        async with open_bypass_session() as db:
+            candidate = CaseCandidate(
+                project_id=qa_id,
+                source="TRACE",
+                raw_question="历史 Trace 已清理的候选",
+                trace_uid=f"missing-trace-{suffix}",
+                draft={
+                    "code": f"QA-MISSING-TRACE-{suffix}",
+                    "name": "历史 Trace 已清理的候选",
+                    "case_type": "SINGLE",
+                    "query": "历史 Trace 已清理的候选",
+                },
+                status="NEW",
+            )
+            db.add(candidate)
+            await db.commit()
+            candidate_id = candidate.id
+        promotion = await service.transfer_candidate_to_dev(
+            candidate_id, operator=qa_owner, note="Trace 已清理仍可转交"
+        )
+        promotion_ids.add(promotion.id)
+        assert promotion.attached_trace_uid is None
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(CasePromotion).where(CasePromotion.id.in_(promotion_ids))
+            )
+            if candidate_id is not None:
+                await db.execute(
+                    delete(CaseCandidate).where(CaseCandidate.id == candidate_id)
+                )
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == qa_user_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == qa_user_id))
+            await db.commit()
