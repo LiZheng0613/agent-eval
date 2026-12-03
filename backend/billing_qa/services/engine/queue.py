@@ -75,6 +75,7 @@ class ClaimedCase:
     attempt_no: int
     source: str
     project_stage: str | None
+    domain_id: int | None = None
     project_limit: int = 1
     environment_limit: int = 1
 
@@ -474,11 +475,11 @@ async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
 # ---------------------------------------------------------------------- #
 async def _eligible_projects(
     db: AsyncSession, stage_filter: str, task_ids: list[int] | None
-) -> list[tuple[int, str, int]]:
-    """返回 (project_id, stage, max_concurrency)，并按当前 RUNNING 数过滤配额。"""
-    stmt = select(Project.id, Project.stage, Project.max_concurrency).where(
-        Project.is_active.is_(True)
-    )
+) -> list[tuple[int, str, int, int | None]]:
+    """返回 (project_id, stage, max_concurrency, domain_id)，并按当前 RUNNING 数过滤配额。"""
+    stmt = select(
+        Project.id, Project.stage, Project.max_concurrency, Project.domain_id
+    ).where(Project.is_active.is_(True))
     if stage_filter != "ALL":
         stmt = stmt.where(Project.stage == stage_filter)
     projects = (await db.execute(stmt)).all()
@@ -500,8 +501,13 @@ async def _eligible_projects(
         for project_id, count in (await db.execute(running_stmt)).all()
     }
     return [
-        (int(pid), str(stage or "DEV"), int(max_conc or 1))
-        for pid, stage, max_conc in projects
+        (
+            int(pid),
+            str(stage or "DEV"),
+            int(max_conc or 1),
+            int(domain_id) if domain_id is not None else None,
+        )
+        for pid, stage, max_conc, domain_id in projects
         if running.get(int(pid), 0) < int(max_conc or 1)
     ]
 
@@ -546,7 +552,8 @@ async def claim_batch(
         projects = await _eligible_projects(db, stage, task_ids)
         if not projects:
             return []
-        project_ids = [pid for pid, _, _ in projects]
+        project_ids = [pid for pid, _, _, _ in projects]
+        domain_by_project = {pid: did for pid, _, _, did in projects}
         env_ids = await _eligible_environments(
             db, project_ids, settings.environment_concurrency_limit
         )
@@ -592,7 +599,7 @@ async def claim_batch(
             pid = int(row.project_id)
             env_id = int(row.environment_id) if row.environment_id is not None else None
             project_limit = next(
-                (max_conc for p, _, max_conc in projects if p == pid), 1
+                (max_conc for p, _, max_conc, _ in projects if p == pid), 1
             )
             holder = f"{worker_id}:{row.id}"
             if not await control_store.acquire_concurrency_slot(
@@ -627,6 +634,7 @@ async def claim_batch(
                     attempt_no=int(row.attempt_no or 1),
                     source=str(row.source or ExecutionSource.BATCH.value),
                     project_stage=str(row.project_stage) if row.project_stage else None,
+                    domain_id=domain_by_project.get(pid),
                     project_limit=project_limit,
                     environment_limit=settings.environment_concurrency_limit,
                 )
@@ -806,7 +814,9 @@ async def _run_claimed_case(claim: ClaimedCase, worker_id: str) -> None:
                 logger.exception("用例租约续期异常 exec=%s", claim.id)
 
     renew_task = asyncio.create_task(_renew_loop())
-    with project_context(claim.project_id, claim.project_stage, False):
+    with project_context(
+        claim.project_id, claim.project_stage, False, domain_id=claim.domain_id
+    ):
         token = current_project_id_var.set(claim.project_id)
         try:
             snapshot, version = await scheduler._load_case_snapshot(claim.case_id)
@@ -964,7 +974,12 @@ async def finalize_task(task_id: int) -> str | None:
         if aborted:
             await abort_retry_requests(task_id)
         # 事件发布使用非 bypass 会话，必须显式带项目上下文，否则 RLS 读不到任务。
-        with project_context(task.project_id, None, False):
+        task_domain_id = await db.scalar(
+            select(Project.domain_id).where(Project.id == task.project_id)
+        )
+        with project_context(
+            task.project_id, None, False, domain_id=task_domain_id
+        ):
             await scheduler._publish_status(task)
 
     if not aborted:

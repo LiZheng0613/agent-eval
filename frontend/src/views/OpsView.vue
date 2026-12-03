@@ -3,6 +3,8 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import BaseModal from '../components/BaseModal.vue'
+import ScopeBadge from '../components/ScopeBadge.vue'
+import ScopeSelect from '../components/ScopeSelect.vue'
 import { useConfirm } from '../composables/useConfirm'
 import { api } from '../api'
 import { errorMessage } from '../utils/errors'
@@ -10,6 +12,7 @@ import { formatDateTime } from '../utils/format'
 import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
 import type {
+  AssetScope,
   Caliber,
   CandidateSource,
   Capability,
@@ -482,6 +485,7 @@ const caliberForm = reactive({
   definition: '',
   canonical_source: 'BUSINESS_UI',
   owner: '',
+  scope: 'STAGE' as AssetScope,
 })
 
 async function loadCalibers(): Promise<void> {
@@ -496,6 +500,7 @@ function resetCaliberForm(): void {
   caliberForm.definition = ''
   caliberForm.canonical_source = 'BUSINESS_UI'
   caliberForm.owner = ''
+  caliberForm.scope = 'STAGE'
 }
 
 function startEditCaliber(item: Caliber): void {
@@ -505,6 +510,7 @@ function startEditCaliber(item: Caliber): void {
   caliberForm.definition = item.definition ?? ''
   caliberForm.canonical_source = item.canonical_source
   caliberForm.owner = item.owner ?? ''
+  caliberForm.scope = item.scope_type
 }
 
 async function submitCaliber(): Promise<void> {
@@ -524,6 +530,7 @@ async function submitCaliber(): Promise<void> {
         definition: caliberForm.definition.trim() || null,
         canonical_source: caliberForm.canonical_source,
         owner: caliberForm.owner.trim() || null,
+        scope: caliberForm.scope,
       })
       toast.success('口径已更新')
     } else {
@@ -533,6 +540,7 @@ async function submitCaliber(): Promise<void> {
         definition: caliberForm.definition.trim() || null,
         canonical_source: caliberForm.canonical_source,
         owner: caliberForm.owner.trim() || null,
+        scope: caliberForm.scope,
       })
       toast.success('口径已新增')
     }
@@ -577,6 +585,7 @@ const sourceForm = reactive({
   authText: '',
   timeout_seconds: 10,
   max_rows: 200,
+  scope: 'STAGE' as AssetScope,
 })
 
 async function loadSources(): Promise<void> {
@@ -595,6 +604,7 @@ function resetSourceForm(): void {
   sourceForm.authText = ''
   sourceForm.timeout_seconds = 10
   sourceForm.max_rows = 200
+  sourceForm.scope = 'STAGE'
 }
 
 function startEditSource(item: DataSource): void {
@@ -609,6 +619,7 @@ function startEditSource(item: DataSource): void {
     : ''
   sourceForm.timeout_seconds = item.timeout_seconds
   sourceForm.max_rows = item.max_rows
+  sourceForm.scope = item.scope_type
 }
 
 async function submitSource(): Promise<void> {
@@ -632,6 +643,7 @@ async function submitSource(): Promise<void> {
       description: sourceForm.description.trim() || null,
       timeout_seconds: sourceForm.timeout_seconds,
       max_rows: sourceForm.max_rows,
+      scope: sourceForm.scope,
       ...(authConfig !== undefined ? { auth_config: authConfig } : {}),
     }
     if (editingSourceId.value) {
@@ -699,6 +711,7 @@ const capabilityForm = reactive({
   source_id: null as number | null,
   query_text: '',
   param_binding: '',
+  scope: 'STAGE' as AssetScope,
 })
 const evidenceForm = reactive({
   capability_id: null as number | null,
@@ -752,6 +765,7 @@ function resetCapabilityForm(): void {
   capabilityForm.query_text = ''
   capabilityForm.param_binding = ''
   capabilityForm.source_id = sources.value[0]?.id ?? null
+  capabilityForm.scope = 'STAGE'
 }
 
 function startEditCapability(item: Capability): void {
@@ -764,6 +778,7 @@ function startEditCapability(item: Capability): void {
   capabilityForm.param_binding = item.param_binding
     ? JSON.stringify(item.param_binding, null, 2)
     : ''
+  capabilityForm.scope = item.scope_type
 }
 
 async function submitCapability(): Promise<void> {
@@ -790,6 +805,7 @@ async function submitCapability(): Promise<void> {
         source_id: capabilityForm.source_id,
         query_text: capabilityForm.query_text.trim() || null,
         param_binding: binding,
+        scope: capabilityForm.scope,
       })
       toast.success('能力已更新')
     } else {
@@ -800,6 +816,7 @@ async function submitCapability(): Promise<void> {
         source_id: capabilityForm.source_id,
         query_text: capabilityForm.query_text.trim() || null,
         param_binding: binding,
+        scope: capabilityForm.scope,
       })
       toast.success('能力已新增')
     }
@@ -1484,6 +1501,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             <option value="DATA_WAREHOUSE">数据仓库</option>
           </select>
           <input v-model="caliberForm.owner" class="input" placeholder="责任人（可留空）" />
+          <ScopeSelect v-model="caliberForm.scope" />
         </div>
         <textarea
           v-model="caliberForm.definition"
@@ -1525,6 +1543,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td">
                 <p class="text-sm text-slate-800">{{ item.name }}</p>
                 <p class="font-mono text-[11px] text-slate-500">{{ item.key }}</p>
+                <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
                 <p v-if="item.definition" class="text-[11px] text-slate-500">
                   {{ item.definition }}
                 </p>
@@ -1592,6 +1611,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             step="1"
             placeholder="最大返回行数"
           />
+          <ScopeSelect v-model="sourceForm.scope" />
         </div>
         <input v-model="sourceForm.description" class="input" placeholder="说明（可选）" />
         <textarea
@@ -1640,6 +1660,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td max-w-[360px]">
                 <p class="text-sm text-slate-800">{{ item.name }}</p>
                 <p class="font-mono text-[11px] text-slate-500">{{ item.code }}</p>
+                <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
                 <p class="truncate text-[11px] text-slate-500">{{ item.endpoint_url || '未配置地址' }}</p>
                 <span
                   v-if="item.has_auth"
@@ -1726,6 +1747,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             class="input"
             placeholder='参数映射 JSON，如 {"order_no":"order_no"}'
           />
+          <ScopeSelect v-model="capabilityForm.scope" />
         </div>
         <textarea
           v-model="capabilityForm.query_text"
@@ -1768,6 +1790,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td max-w-[420px]">
                 <p class="text-sm text-slate-800">{{ item.name }}</p>
                 <p class="font-mono text-[11px] text-slate-500">{{ item.key }}</p>
+                <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
                 <p class="truncate font-mono text-[11px] text-slate-500">
                   {{ item.query_text || '未配置查询模板' }}
                 </p>

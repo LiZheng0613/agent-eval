@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field
 
 from billing_qa.schemas.common import ORMModel
 
+AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
+
 
 # ---------------------------------------------------------------------- #
 # 候选池
@@ -91,6 +93,7 @@ class CaliberCreate(BaseModel):
         "BUSINESS_UI"
     )
     owner: str | None = Field(default=None, max_length=64)
+    scope: AssetScope = "STAGE"
 
 
 class CaliberUpdate(BaseModel):
@@ -98,6 +101,7 @@ class CaliberUpdate(BaseModel):
     definition: str | None = None
     canonical_source: str | None = None
     owner: str | None = None
+    scope: AssetScope | None = None
 
 
 class CaliberOut(ORMModel):
@@ -107,6 +111,9 @@ class CaliberOut(ORMModel):
     definition: str | None
     canonical_source: str
     owner: str | None
+    scope_type: str
+    project_id: int | None
+    domain_id: int | None
     created_at: datetime
     updated_at: datetime
 
@@ -125,6 +132,7 @@ class DataSourceCreate(BaseModel):
     max_rows: int = Field(default=200, ge=1, le=10000)
     tool_version: str | None = Field(default=None, max_length=32)
     is_active: bool = True
+    scope: AssetScope = "STAGE"
 
 
 class DataSourceUpdate(BaseModel):
@@ -137,6 +145,7 @@ class DataSourceUpdate(BaseModel):
     max_rows: int | None = Field(default=None, ge=1, le=10000)
     tool_version: str | None = Field(default=None, max_length=32)
     is_active: bool | None = None
+    scope: AssetScope | None = None
 
 
 class DataSourceOut(ORMModel):
@@ -157,6 +166,9 @@ class DataSourceOut(ORMModel):
     last_probe_latency_ms: float | None
     last_probe_at: datetime | None
     last_probe_message: str | None
+    scope_type: str
+    project_id: int | None
+    domain_id: int | None
     created_at: datetime
     updated_at: datetime
 
@@ -183,6 +195,7 @@ class CapabilityCreate(BaseModel):
     param_binding: dict[str, str] | None = None
     intent_patterns: list[str] | None = None
     lookup_queries: dict[str, str] | None = None
+    scope: AssetScope = "STAGE"
 
 
 class CapabilityUpdate(BaseModel):
@@ -197,6 +210,7 @@ class CapabilityUpdate(BaseModel):
     lookup_queries: dict[str, str] | None = None
     status: Literal["DRAFT", "CERTIFIED", "DEPRECATED"] | None = None
     is_active: bool | None = None
+    scope: AssetScope | None = None
 
 
 class CapabilityOut(ORMModel):
@@ -217,6 +231,9 @@ class CapabilityOut(ORMModel):
     certified_at: datetime | None
     certified_by: str | None
     is_active: bool
+    scope_type: str
+    project_id: int | None
+    domain_id: int | None
     created_at: datetime
     updated_at: datetime
 

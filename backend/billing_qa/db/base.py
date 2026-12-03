@@ -47,12 +47,35 @@ class StrictProjectScopedMixin:
 
 
 class HybridProjectScopedMixin:
-    """L2 混合共享模型：project_id 为空表示平台公共资产，否则为项目私有。"""
+    """L2 三级共享模型：平台 / 业务域 / 阶段空间。
+
+    作用域判定（三者互斥）：
+    - ``project_id`` 非空 → ``STAGE``，仅所属阶段空间（如 ask-bill-dev）可见；
+    - ``project_id`` 为空且 ``domain_id`` 非空 → ``DOMAIN``，同一业务域
+      （如 ask-bill）下的 DEV/QA 阶段共享；
+    - 两者皆空 → ``PLATFORM``，全平台共享。
+    """
 
     project_id: Mapped[int | None] = mapped_column(
         Integer,
         ForeignKey("project.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
-        comment="为空=平台公共；非空=项目私有",
+        comment="为空=平台/业务域共享；非空=阶段私有",
     )
+    domain_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("agent_domain.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        comment="非空且 project_id 为空=业务域共享",
+    )
+
+    @property
+    def scope_type(self) -> str:
+        """派生作用域类型，供 API 序列化与前端展示。"""
+        if self.project_id is not None:
+            return "STAGE"
+        if self.domain_id is not None:
+            return "DOMAIN"
+        return "PLATFORM"

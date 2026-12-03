@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from sqlalchemy import JSON, Boolean, Float, Index, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Float,
+    Index,
+    Integer,
+    String,
+    Text,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin
@@ -14,7 +23,27 @@ class ModelConfig(Base, TimestampMixin, HybridProjectScopedMixin):
 
     __tablename__ = "model_config"
     __table_args__ = (
-        Index("ix_model_config_code", "code", unique=True),
+        Index(
+            "uq_model_config_code_platform",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NULL"),
+        ),
+        Index(
+            "uq_model_config_code_domain",
+            "domain_id",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_model_config_code_project",
+            "project_id",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+        Index("ix_model_config_scope", "project_id", "domain_id"),
         Index("ix_model_config_role", "role"),
     )
 

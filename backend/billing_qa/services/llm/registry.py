@@ -14,10 +14,11 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.exceptions import NotFoundError, ValidationError
+from billing_qa.db.session import current_domain_id, current_project_id
 from billing_qa.models.enums import ModelRole
 from billing_qa.models.model_config import ModelConfig
 from billing_qa.services.llm.client import ModelContext
@@ -25,6 +26,20 @@ from billing_qa.services.llm.client import ModelContext
 
 def _role_value(role: ModelRole | str) -> str:
     return role.value if isinstance(role, ModelRole) else str(role)
+
+
+def _scope_cache_key() -> tuple[int | None, int | None]:
+    """缓存 key 必须带租户作用域，避免阶段/业务域私有模型跨项目命中。"""
+    return (current_project_id(), current_domain_id())
+
+
+def _scope_rank():
+    """作用域优先级：阶段私有 > 业务域共享 > 平台共享。"""
+    return case(
+        (ModelConfig.project_id.is_not(None), 0),
+        (ModelConfig.domain_id.is_not(None), 1),
+        else_=2,
+    )
 
 
 # ------------------------------------------------------------------ #
@@ -110,7 +125,7 @@ async def resolve_model(
             await db.execute(
                 select(ModelConfig)
                 .where(ModelConfig.role == role, ModelConfig.is_active.is_(True))
-                .order_by(ModelConfig.id.asc())
+                .order_by(_scope_rank(), ModelConfig.id.asc())
                 .limit(1)
             )
         ).scalar_one_or_none()
@@ -129,7 +144,7 @@ async def resolve_context(
     roles: Sequence[ModelRole | str] = (),
 ) -> ModelContext:
     """解析模型并转成执行期快照（短 TTL 缓存），供 LLMClient 直接使用。"""
-    key = ("ctx", model_id, tuple(_role_value(role) for role in roles))
+    key = ("ctx", model_id, tuple(_role_value(role) for role in roles), *_scope_cache_key())
     hit = _cache_hit(key)
     if hit is not None:
         return _copy(hit)
@@ -152,7 +167,7 @@ async def resolve_unique_active(db: AsyncSession, role: ModelRole | str) -> Mode
         await db.execute(
             select(ModelConfig)
             .where(ModelConfig.role == role_value, ModelConfig.is_active.is_(True))
-            .order_by(ModelConfig.id.asc())
+            .order_by(_scope_rank(), ModelConfig.id.asc())
         )
     ).scalars().all()
 
@@ -160,18 +175,28 @@ async def resolve_unique_active(db: AsyncSession, role: ModelRole | str) -> Mode
         raise ValidationError(
             f"未配置启用的 {role_value} 模型，请先在模型注册中新增并启用"
         )
-    if len(rows) > 1:
-        names = "、".join(f"{item.name}(id={item.id})" for item in rows)
+
+    def _rank(item: ModelConfig) -> int:
+        if item.project_id is not None:
+            return 0
+        if item.domain_id is not None:
+            return 1
+        return 2
+
+    top_rank = min(_rank(item) for item in rows)
+    candidates = [item for item in rows if _rank(item) == top_rank]
+    if len(candidates) > 1:
+        names = "、".join(f"{item.name}(id={item.id})" for item in candidates)
         raise ValidationError(
-            f"{role_value} 角色启用了 {len(rows)} 个模型（{names}），"
+            f"{role_value} 角色在同一作用域启用了 {len(candidates)} 个模型（{names}），"
             "请只保留一个启用状态"
         )
-    return rows[0]
+    return candidates[0]
 
 
 async def resolve_unique_context(db: AsyncSession, role: ModelRole | str) -> ModelContext:
     """唯一启用模型的执行期快照（短 TTL 缓存），供模拟器等固定角色使用。"""
-    key = ("unique", _role_value(role))
+    key = ("unique", _role_value(role), *_scope_cache_key())
     hit = _cache_hit(key)
     if hit is not None:
         return _copy(hit)
@@ -196,7 +221,7 @@ async def resolve_contexts(
     resolved: dict[int, ModelContext] = {}
     missing: list[int] = []
     for model_id in dict.fromkeys(ordered):
-        hit = _cache_hit(("ctx", model_id, tuple(allowed)))
+        hit = _cache_hit(("ctx", model_id, tuple(allowed), *_scope_cache_key()))
         if hit is not None:
             resolved[model_id] = hit
         else:
@@ -222,7 +247,8 @@ async def resolve_contexts(
                     f"当前场景需要 {' / '.join(allowed)}"
                 )
             resolved[model_id] = _cache_store(
-                ("ctx", model_id, tuple(allowed)), ModelContext.from_orm(model)
+                ("ctx", model_id, tuple(allowed), *_scope_cache_key()),
+                ModelContext.from_orm(model),
             )
     return [_copy(resolved[model_id]) for model_id in ordered]
 

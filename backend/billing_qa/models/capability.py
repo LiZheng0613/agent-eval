@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin
@@ -15,7 +26,27 @@ class DataSource(Base, TimestampMixin, HybridProjectScopedMixin):
 
     __tablename__ = "data_source"
     __table_args__ = (
-        Index("ix_data_source_code", "code", unique=True),
+        Index(
+            "uq_data_source_code_platform",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NULL"),
+        ),
+        Index(
+            "uq_data_source_code_domain",
+            "domain_id",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_data_source_code_project",
+            "project_id",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+        Index("ix_data_source_scope", "project_id", "domain_id"),
         Index("ix_data_source_kind", "kind", "is_active"),
     )
 
@@ -44,7 +75,27 @@ class Capability(Base, TimestampMixin, HybridProjectScopedMixin):
 
     __tablename__ = "capability"
     __table_args__ = (
-        Index("ix_capability_key", "key", unique=True),
+        Index(
+            "uq_capability_key_platform",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NULL"),
+        ),
+        Index(
+            "uq_capability_key_domain",
+            "domain_id",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_capability_key_project",
+            "project_id",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+        Index("ix_capability_scope", "project_id", "domain_id"),
         Index("ix_capability_status", "status", "is_active"),
     )
 

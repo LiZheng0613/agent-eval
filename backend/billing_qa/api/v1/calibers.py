@@ -6,9 +6,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
 from billing_qa.core.authz import get_current_project, require_module_access
+from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ConflictError, NotFoundError
 from billing_qa.core.search import keyword_condition
+from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.candidate import Caliber
 from billing_qa.schemas.common import MessageResponse, Page
@@ -61,14 +64,28 @@ async def list_calibers(
 
 @router.post("", response_model=CaliberOut, summary="新增口径")
 async def create_caliber(
-    payload: CaliberCreate, db: AsyncSession = Depends(get_db)
+    payload: CaliberCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaliberOut:
+    target = await resolve_scope_target(db, payload.scope, user)
     exists = (
-        await db.execute(select(Caliber.id).where(Caliber.key == payload.key))
+        await db.execute(
+            select(Caliber.id).where(
+                *scope_unique_conditions(
+                    value_column=Caliber.key,
+                    value=payload.key,
+                    target=target,
+                    project_column=Caliber.project_id,
+                    domain_column=Caliber.domain_id,
+                )
+            )
+        )
     ).scalar_one_or_none()
     if exists:
-        raise ConflictError(f"口径键 {payload.key} 已存在")
-    caliber = Caliber(**payload.model_dump())
+        raise ConflictError(f"口径键 {payload.key} 在当前作用域已存在")
+    caliber = Caliber(**payload.model_dump(exclude={"scope"}))
+    target.apply(caliber)
     db.add(caliber)
     await db.commit()
     await db.refresh(caliber)
@@ -82,10 +99,17 @@ async def get_caliber(caliber_id: int, db: AsyncSession = Depends(get_db)) -> Ca
 
 @router.put("/{caliber_id}", response_model=CaliberOut, summary="编辑口径")
 async def update_caliber(
-    caliber_id: int, payload: CaliberUpdate, db: AsyncSession = Depends(get_db)
+    caliber_id: int,
+    payload: CaliberUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaliberOut:
     caliber = await _get_caliber(db, caliber_id)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    target = await resolve_scope_target(
+        db, payload.scope or caliber.scope_type, user
+    )
+    target.apply(caliber)
+    for key, value in payload.model_dump(exclude_unset=True, exclude={"scope"}).items():
         setattr(caliber, key, value)
     await db.commit()
     await db.refresh(caliber)

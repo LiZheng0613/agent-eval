@@ -6,12 +6,13 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import event, false, text
+from sqlalchemy import and_, event, false, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, with_loader_criteria
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
+    current_domain_id_var,
     current_project_id_var,
     project_context,
     rls_bypass_var,
@@ -52,6 +53,10 @@ def current_project_id() -> int | None:
     return pid if pid is not None else _test_default_project_id
 
 
+def current_domain_id() -> int | None:
+    return current_domain_id_var.get()
+
+
 def _bypass() -> bool:
     return bool(rls_bypass_var.get())
 
@@ -60,6 +65,7 @@ def _apply_rls(connection) -> None:
     if connection.dialect.name != "postgresql":
         return
     pid = current_project_id()
+    did = current_domain_id()
     connection.execute(
         text("SELECT set_config('app.bypass_rls', :bypass, true)"),
         {"bypass": "on" if _bypass() else "off"},
@@ -67,6 +73,10 @@ def _apply_rls(connection) -> None:
     connection.execute(
         text("SELECT set_config('app.current_project_id', :pid, true)"),
         {"pid": "" if pid is None else str(pid)},
+    )
+    connection.execute(
+        text("SELECT set_config('app.current_domain_id', :did, true)"),
+        {"did": "" if did is None else str(did)},
     )
 
 
@@ -101,16 +111,23 @@ def _apply_orm_tenant_guard(execute_state) -> None:
     if _bypass() or not execute_state.is_select or execute_state.is_column_load:
         return
     pid = current_project_id()
+    did = current_domain_id()
     criterion = (lambda cls: cls.project_id == pid) if pid is not None else (lambda cls: false())
     for cls in _strict_classes():
         execute_state.statement = execute_state.statement.options(
             with_loader_criteria(cls, criterion, include_aliases=True)
         )
-    hybrid_criterion = (
-        (lambda cls: (cls.project_id.is_(None)) | (cls.project_id == pid))
-        if pid is not None
-        else (lambda cls: cls.project_id.is_(None))
-    )
+
+    def hybrid_criterion(cls):
+        conditions = [and_(cls.project_id.is_(None), cls.domain_id.is_(None))]
+        if pid is not None:
+            conditions.append(cls.project_id == pid)
+        if did is not None:
+            conditions.append(
+                and_(cls.project_id.is_(None), cls.domain_id == did)
+            )
+        return or_(*conditions)
+
     for cls in _hybrid_classes():
         execute_state.statement = execute_state.statement.options(
             with_loader_criteria(cls, hybrid_criterion, include_aliases=True)
@@ -120,9 +137,11 @@ def _apply_orm_tenant_guard(execute_state) -> None:
 @event.listens_for(Session, "before_flush")
 def _apply_tenant_before_flush(session, flush_context, instances) -> None:
     pid = current_project_id()
+    did = current_domain_id()
     bypass = _bypass()
     hybrid_scoped = bool(session.info.get("hybrid_scoped", True))
     seed_mode = bool(session.info.get("seed_mode", False))
+    new_objects = set(session.new)
     for obj in [*session.new, *session.dirty]:
         if isinstance(obj, StrictProjectScopedMixin):
             obj_pid = getattr(obj, "project_id", None)
@@ -134,19 +153,30 @@ def _apply_tenant_before_flush(session, flush_context, instances) -> None:
                 )
         elif isinstance(obj, HybridProjectScopedMixin):
             obj_pid = getattr(obj, "project_id", None)
-            if (
-                obj_pid is None
-                and pid is not None
-                and not bypass
-                and not seed_mode
-                and hybrid_scoped
-            ):
-                obj.project_id = pid
-            elif not bypass and not seed_mode and obj_pid is not None and (
-                pid is None or obj_pid != pid
-            ):
+            obj_did = getattr(obj, "domain_id", None)
+            is_new = obj in new_objects
+            if bypass or seed_mode:
+                continue
+            if is_new and obj_pid is None and obj_did is None:
+                # 未显式声明作用域的新资产默认落在当前阶段空间（保持既有行为）。
+                if pid is not None and hybrid_scoped:
+                    obj.project_id = pid
+                continue
+            if obj_pid is not None and obj_did is not None:
+                raise TenantIsolationError(
+                    f"{type(obj).__name__} 不能同时属于阶段空间与业务域"
+                )
+            if obj_pid is not None and (pid is None or obj_pid != pid):
                 raise TenantIsolationError(
                     f"{type(obj).__name__} 的 project_id={obj_pid} 与当前项目 {pid} 不一致"
+                )
+            if obj_did is not None and (did is None or obj_did != did):
+                raise TenantIsolationError(
+                    f"{type(obj).__name__} 的 domain_id={obj_did} 与当前业务域 {did} 不一致"
+                )
+            if obj_pid is None and obj_did is None:
+                raise TenantIsolationError(
+                    f"{type(obj).__name__} 为平台共享资产，仅允许平台管理员写入"
                 )
 
 
@@ -154,27 +184,36 @@ async def apply_rls_context(
     session: AsyncSession,
     project_id: int | None = None,
     bypass_rls: bool = False,
+    domain_id: int | None = None,
 ) -> None:
     """在已存在的请求会话中立即刷新 PG 事务级变量。"""
     if session.bind is not None and session.bind.dialect.name != "postgresql":
         return
     current_project_id_var.set(project_id)
+    current_domain_id_var.set(domain_id)
     rls_bypass_var.set(bypass_rls)
     await session.execute(
         text(
             "SELECT set_config('app.bypass_rls', :bypass, true), "
-            "set_config('app.current_project_id', :pid, true)"
+            "set_config('app.current_project_id', :pid, true), "
+            "set_config('app.current_domain_id', :did, true)"
         ),
-        {"bypass": "on" if bypass_rls else "off", "pid": "" if project_id is None else str(project_id)},
+        {
+            "bypass": "on" if bypass_rls else "off",
+            "pid": "" if project_id is None else str(project_id),
+            "did": "" if domain_id is None else str(domain_id),
+        },
     )
 
 
 @asynccontextmanager
 async def open_scoped_session(
-    project_id: int, stage: str | None = None
+    project_id: int,
+    stage: str | None = None,
+    domain_id: int | None = None,
 ) -> AsyncIterator[AsyncSession]:
     """绑定项目上下文的短会话（Worker / Cron / 领域服务使用）。"""
-    with project_context(project_id, stage=stage, bypass_rls=False):
+    with project_context(project_id, stage=stage, bypass_rls=False, domain_id=domain_id):
         async with SessionLocal() as session:
             try:
                 yield session

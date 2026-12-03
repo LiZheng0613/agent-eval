@@ -21,6 +21,7 @@ import type {
   CaseRetryResult,
   CaseRevision,
   CaseTrend,
+  AssetScope,
   DataSource,
   DataSourceKind,
   DatasetStatItem,
@@ -274,8 +275,9 @@ export const api = {
       description?: string | null
       content: string
       changelog?: string | null
+      scope?: AssetScope
     }) => http.post<PromptTemplate>('/prompts', payload),
-    update: (id: number, payload: { name?: string; description?: string | null; is_active?: boolean }) =>
+    update: (id: number, payload: { name?: string; description?: string | null; is_active?: boolean; scope?: AssetScope }) =>
       http.put<PromptTemplate>(`/prompts/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/prompts/${id}`),
     createVersion: (id: number, content: string, changelog?: string | null) =>
@@ -614,6 +616,7 @@ export const api = {
       definition?: string | null
       canonical_source?: string
       owner?: string | null
+      scope?: AssetScope
     }) => http.post<Caliber>('/calibers', payload),
     update: (
       id: number,
@@ -622,6 +625,7 @@ export const api = {
         definition?: string | null
         canonical_source?: string
         owner?: string | null
+        scope?: AssetScope
       },
     ) => http.put<Caliber>(`/calibers/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/calibers/${id}`),
@@ -647,6 +651,7 @@ export const api = {
       max_rows?: number
       tool_version?: string | null
       is_active?: boolean
+      scope?: AssetScope
     }) => http.post<DataSource>('/data-sources', payload),
     update: (
       id: number,
@@ -660,6 +665,7 @@ export const api = {
         max_rows: number
         tool_version: string | null
         is_active: boolean
+        scope: AssetScope
       }>,
     ) => http.put<DataSource>(`/data-sources/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/data-sources/${id}`),
@@ -687,6 +693,7 @@ export const api = {
       param_binding?: Record<string, string> | null
       intent_patterns?: string[] | null
       lookup_queries?: Record<string, string> | null
+      scope?: AssetScope
     }) => http.post<Capability>('/capabilities', payload),
     update: (
       id: number,
@@ -702,6 +709,7 @@ export const api = {
         lookup_queries: Record<string, string> | null
         status: 'DRAFT' | 'CERTIFIED' | 'DEPRECATED'
         is_active: boolean
+        scope: AssetScope
       }>,
     ) => http.put<Capability>(`/capabilities/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/capabilities/${id}`),

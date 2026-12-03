@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from billing_qa.models.enums import ModelConnectionType, ModelRole
 from billing_qa.schemas.common import ORMModel
+from billing_qa.schemas.ops import AssetScope
 
 
 def normalize_http_url(value: str | None) -> str | None:
@@ -45,6 +46,7 @@ class ModelConfigBase(BaseModel):
     response_format_json: bool = True
     extra_params: dict | None = None
     is_active: bool = True
+    scope: AssetScope = "STAGE"
 
     @field_validator("base_url", "serve_url")
     @classmethod
@@ -95,6 +97,7 @@ class ModelConfigUpdate(BaseModel):
     response_format_json: bool | None = None
     extra_params: dict | None = None
     is_active: bool | None = None
+    scope: AssetScope | None = None
 
     @field_validator("base_url", "serve_url")
     @classmethod
@@ -132,6 +135,9 @@ class ModelConfigOut(ORMModel):
     response_format_json: bool
     extra_params: dict | None
     is_active: bool
+    scope_type: str
+    project_id: int | None
+    domain_id: int | None
     created_at: datetime
     updated_at: datetime
 

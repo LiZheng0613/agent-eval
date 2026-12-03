@@ -6,10 +6,11 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
+from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
@@ -167,12 +168,24 @@ async def create_template(
     payload: PromptCreate,
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> PromptOut:
+    target = await resolve_scope_target(db, payload.scope, user)
     exists = (
-        await db.execute(select(PromptTemplate.id).where(PromptTemplate.code == payload.code))
+        await db.execute(
+            select(PromptTemplate.id).where(
+                *scope_unique_conditions(
+                    value_column=PromptTemplate.code,
+                    value=payload.code,
+                    target=target,
+                    project_column=PromptTemplate.project_id,
+                    domain_column=PromptTemplate.domain_id,
+                )
+            )
+        )
     ).scalar_one_or_none()
     if exists:
-        raise ConflictError(f"模板编码 {payload.code} 已存在")
+        raise ConflictError(f"模板编码 {payload.code} 在当前作用域已存在")
     template = PromptTemplate(
         code=payload.code,
         name=payload.name,
@@ -183,6 +196,7 @@ async def create_template(
         created_by=operator,
         updated_by=operator,
     )
+    target.apply(template)
     db.add(template)
     await db.flush()
     db.add(
@@ -193,6 +207,8 @@ async def create_template(
             variables=find_variables(payload.content),
             changelog=payload.changelog,
             created_by=operator,
+            project_id=target.project_id,
+            domain_id=target.domain_id,
         )
     )
     await db.commit()
@@ -215,11 +231,26 @@ async def update_template(
     payload: PromptUpdate,
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> PromptOut:
     template = await _get_template(db, template_id)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    target = await resolve_scope_target(
+        db, payload.scope or template.scope_type, user
+    )
+    scope_changed = (
+        template.project_id != target.project_id
+        or template.domain_id != target.domain_id
+    )
+    target.apply(template)
+    for key, value in payload.model_dump(exclude_unset=True, exclude={"scope"}).items():
         setattr(template, key, value)
     template.updated_by = operator
+    if scope_changed:
+        await db.execute(
+            update(PromptTemplateVersion)
+            .where(PromptTemplateVersion.template_id == template_id)
+            .values(project_id=target.project_id, domain_id=target.domain_id)
+        )
     await db.commit()
     return PromptOut.model_validate(await _get_template(db, template_id))
 
@@ -274,6 +305,8 @@ async def create_version(
             variables=find_variables(payload.content),
             changelog=payload.changelog,
             created_by=operator,
+            project_id=template.project_id,
+            domain_id=template.domain_id,
         )
     )
     template.current_version = next_version

@@ -5,8 +5,11 @@ import { api } from '../api'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
+import ScopeBadge from '../components/ScopeBadge.vue'
+import ScopeSelect from '../components/ScopeSelect.vue'
 import StatusPill from '../components/StatusPill.vue'
 import type {
+  AssetScope,
   BasicAuthInput,
   Environment,
   EnvironmentPayload,
@@ -758,6 +761,7 @@ const modelForm = reactive({
   response_format_json: true,
   is_active: true,
   extraText: '',
+  scope: 'STAGE' as AssetScope,
 })
 
 const isOpencodeModel = computed(() => modelForm.connection_type === 'OPENCODE_SERVE')
@@ -982,6 +986,7 @@ function resetModelForm(): void {
   modelForm.response_format_json = source?.response_format_json ?? true
   modelForm.is_active = source?.is_active ?? true
   modelForm.extraText = prettyJson(source?.extra_params)
+  modelForm.scope = source?.scope_type ?? 'STAGE'
   showSecrets.value = Boolean(source)
 }
 
@@ -1109,6 +1114,7 @@ async function submitModel(): Promise<void> {
     response_format_json: modelForm.response_format_json,
     extra_params: extraParams,
     is_active: modelForm.is_active,
+    scope: modelForm.scope,
   }
   if (isOpencodeModel.value) {
     payload.serve_url = modelForm.serve_url.trim()
@@ -1418,6 +1424,7 @@ onMounted(() => {
               <td class="td max-w-[220px]">
                 <p class="text-sm font-medium text-slate-900">{{ item.name }}</p>
                 <p class="mt-0.5 font-mono text-[11px] text-indigo-600">{{ item.code }}</p>
+                <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
                 <p class="mt-0.5 truncate text-[11px] text-slate-500">{{ item.provider }}</p>
                 <span
                   class="mt-1 inline-flex rounded-md px-1.5 py-0.5 text-[10px]"
@@ -2380,6 +2387,10 @@ onMounted(() => {
               <option value="JUDGE">裁判模型（JUDGE）</option>
               <option value="CASE_AUTHOR">用例编写模型（CASE_AUTHOR）</option>
             </select>
+          </div>
+          <div>
+            <label class="label">资产作用域</label>
+            <ScopeSelect v-model="modelForm.scope" />
           </div>
         </div>
         <template v-if="!isOpencodeModel">

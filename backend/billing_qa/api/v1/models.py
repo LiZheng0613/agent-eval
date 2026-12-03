@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.serializers import model_to_out
+from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
@@ -92,13 +93,25 @@ async def _ensure_single_active(
     role: str,
     is_active: bool,
     exclude_id: int | None = None,
+    project_id: int | None = None,
+    domain_id: int | None = None,
 ) -> None:
-    """同一角色只允许一个启用项，避免「配了多个、实际用哪个不确定」。"""
+    """同一作用域内同一角色只允许一个启用项，避免「配了多个、实际用哪个不确定」。"""
     if not is_active or role not in _SINGLE_ACTIVE_ROLES:
         return
     query = select(ModelConfig).where(
         ModelConfig.role == role, ModelConfig.is_active.is_(True)
     )
+    if project_id is not None:
+        query = query.where(ModelConfig.project_id == project_id)
+    elif domain_id is not None:
+        query = query.where(
+            ModelConfig.project_id.is_(None), ModelConfig.domain_id == domain_id
+        )
+    else:
+        query = query.where(
+            ModelConfig.project_id.is_(None), ModelConfig.domain_id.is_(None)
+        )
     if exclude_id is not None:
         query = query.where(ModelConfig.id != exclude_id)
     existing = (
@@ -193,16 +206,32 @@ async def create_model(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> ModelConfigOut:
+    target = await resolve_scope_target(db, payload.scope, user)
     exists = (
-        await db.execute(select(ModelConfig.id).where(ModelConfig.code == payload.code))
+        await db.execute(
+            select(ModelConfig.id).where(
+                *scope_unique_conditions(
+                    value_column=ModelConfig.code,
+                    value=payload.code,
+                    target=target,
+                    project_column=ModelConfig.project_id,
+                    domain_column=ModelConfig.domain_id,
+                )
+            )
+        )
     ).scalar_one_or_none()
     if exists:
-        raise ConflictError(f"模型编码 {payload.code} 已存在")
+        raise ConflictError(f"模型编码 {payload.code} 在当前作用域已存在")
     await _ensure_single_active(
-        db, role=payload.role.value, is_active=payload.is_active
+        db,
+        role=payload.role.value,
+        is_active=payload.is_active,
+        project_id=target.project_id,
+        domain_id=target.domain_id,
     )
-    data = payload.model_dump(exclude={"api_key", "serve_password"})
+    data = payload.model_dump(exclude={"api_key", "serve_password", "scope"})
     model = ModelConfig(**data)
+    target.apply(model)
     _apply_connection_defaults(model)
     model.api_key_encrypted = encrypt_value(payload.api_key)
     model.serve_password_encrypted = encrypt_value(payload.serve_password)
@@ -313,13 +342,19 @@ async def update_model(
     user: CurrentUser = Depends(get_current_user),
 ) -> ModelConfigOut:
     model = await _get_model(db, model_id)
+    target = await resolve_scope_target(
+        db, payload.scope or model.scope_type, user
+    )
+    target.apply(model)
     old_base_url = model.base_url
     old_serve_base = (
         _compose_serve_base(model.serve_url, model.serve_port or 4096)
         if model.serve_url
         else None
     )
-    data = payload.model_dump(exclude_unset=True, exclude={"api_key", "serve_password"})
+    data = payload.model_dump(
+        exclude_unset=True, exclude={"api_key", "serve_password", "scope"}
+    )
     final_role = data.get("role", model.role)
     if isinstance(final_role, ModelRole):
         final_role = final_role.value
@@ -329,6 +364,8 @@ async def update_model(
         role=str(final_role),
         is_active=bool(final_active),
         exclude_id=model.id,
+        project_id=target.project_id,
+        domain_id=target.domain_id,
     )
     for key, value in data.items():
         setattr(model, key, value)

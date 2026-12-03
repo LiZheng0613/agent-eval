@@ -5,9 +5,12 @@ import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import JsonViewer from '../components/JsonViewer.vue'
 import PageHeader from '../components/PageHeader.vue'
+import ScopeBadge from '../components/ScopeBadge.vue'
+import ScopeSelect from '../components/ScopeSelect.vue'
 import StatusPill from '../components/StatusPill.vue'
 import PromptAssetCenter from './components/PromptAssetCenter.vue'
 import type {
+  AssetScope,
   ModelConfig,
   ModelRole,
   PromptListItem,
@@ -46,6 +49,7 @@ const createForm = reactive({
   description: '',
   content: '',
   changelog: '初始版本',
+  scope: 'STAGE' as AssetScope,
 })
 
 const versionOpen = ref(false)
@@ -247,6 +251,7 @@ function openCreate(): void {
   createForm.description = ''
   createForm.content = ''
   createForm.changelog = '初始版本'
+  createForm.scope = 'STAGE'
   createOpen.value = true
 }
 
@@ -272,6 +277,7 @@ async function submitCreate(): Promise<void> {
       description: createForm.description.trim() || null,
       content: createForm.content,
       changelog: createForm.changelog.trim() || null,
+      scope: createForm.scope,
     })
     toast.success(`模板 ${created.code} 已创建`)
     createOpen.value = false
@@ -488,6 +494,7 @@ onMounted(() => {
               <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
             </div>
             <p class="mt-1 font-mono text-[10px] text-slate-600">{{ item.code }}</p>
+            <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
             <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
               <span class="tag">{{ templateTypeLabel(item.template_type) }}</span>
               <span>v{{ item.current_version }}</span>
@@ -549,6 +556,8 @@ onMounted(() => {
           <label class="label">变更说明</label>
           <input v-model="createForm.changelog" class="input" placeholder="初始版本" />
         </div>
+        <label class="label">资产作用域</label>
+        <ScopeSelect v-model="createForm.scope" />
       </div>
       <template #footer>
         <button class="btn-ghost" @click="createOpen = false">取消</button>

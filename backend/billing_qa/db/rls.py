@@ -46,7 +46,12 @@ def enable_strict_rls(op, table_name: str) -> None:
 
 
 def enable_hybrid_rls(op, table_name: str) -> None:
-    """L2 混合共享表：可读公共行，写仅允许当前项目（公共行需 bypass）。"""
+    """L2 三级共享：平台 / 业务域 / 阶段空间。
+
+    - 读：平台共享 + 当前业务域共享 + 当前阶段私有；
+    - 写：平台共享仅 allow bypass（平台管理员），业务域共享需匹配当前域，
+      阶段私有需匹配当前项目。
+    """
     if not _is_postgresql(op):
         return
     op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
@@ -60,8 +65,12 @@ def enable_hybrid_rls(op, table_name: str) -> None:
             FOR SELECT
             USING (
                 current_setting('app.bypass_rls', true) = 'on'
-                OR project_id IS NULL
+                OR (project_id IS NULL AND domain_id IS NULL)
                 OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    project_id IS NULL
+                    AND domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                )
             )
             """
         )
@@ -74,10 +83,18 @@ def enable_hybrid_rls(op, table_name: str) -> None:
             USING (
                 current_setting('app.bypass_rls', true) = 'on'
                 OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    project_id IS NULL
+                    AND domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                )
             )
             WITH CHECK (
                 current_setting('app.bypass_rls', true) = 'on'
                 OR project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    project_id IS NULL
+                    AND domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                )
             )
             """
         )

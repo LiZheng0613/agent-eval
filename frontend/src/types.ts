@@ -6,6 +6,9 @@
 export type CaseType = 'SINGLE' | 'STATIC_MULTI' | 'DYNAMIC_MULTI'
 export type CaseStatus = 'ACTIVE' | 'DISABLED' | 'DRAFT'
 export type TemplateType = 'USER_SIMULATOR' | 'LLM_JUDGE' | 'CASE_AUTHOR' | 'SELF_CHECK'
+
+/** L2 共享资产作用域：阶段私有 / 业务域共享 / 平台共享 */
+export type AssetScope = 'STAGE' | 'DOMAIN' | 'PLATFORM'
 export type TemplateStrategy = 'LATEST' | 'PINNED'
 export type ModelRole = 'SIMULATOR' | 'JUDGE' | 'CASE_AUTHOR'
 export type JudgeStrategy = 'AVG' | 'VETO'
@@ -396,6 +399,9 @@ export interface ModelConfig {
   response_format_json: boolean
   extra_params: Record<string, unknown> | null
   is_active: boolean
+  scope_type: AssetScope
+  project_id: number | null
+  domain_id: number | null
   created_at: string
   updated_at: string
 }
@@ -425,6 +431,7 @@ export interface ModelPayload {
   response_format_json?: boolean
   extra_params?: Record<string, unknown> | null
   is_active?: boolean
+  scope?: AssetScope
 }
 
 export interface ModelTestResult {
@@ -492,6 +499,9 @@ export interface PromptTemplate {
   ref_count: number
   is_builtin: boolean
   is_active: boolean
+  scope_type: AssetScope
+  project_id: number | null
+  domain_id: number | null
   created_by?: string | null
   updated_by?: string | null
   created_at: string
@@ -509,6 +519,9 @@ export interface PromptListItem {
   ref_count: number
   is_builtin: boolean
   is_active: boolean
+  scope_type: AssetScope
+  project_id: number | null
+  domain_id: number | null
   created_at: string
   updated_at: string
 }
@@ -1656,6 +1669,9 @@ export interface Caliber {
   definition: string | null
   canonical_source: string
   owner: string | null
+  scope_type: AssetScope
+  project_id: number | null
+  domain_id: number | null
   created_at: string
   updated_at: string
 }
@@ -1681,6 +1697,9 @@ export interface DataSource {
   last_probe_latency_ms: number | null
   last_probe_at: string | null
   last_probe_message: string | null
+  scope_type: AssetScope
+  project_id: number | null
+  domain_id: number | null
   created_at: string
   updated_at: string
 }
@@ -1712,6 +1731,9 @@ export interface Capability {
   certified_at: string | null
   certified_by: string | null
   is_active: boolean
+  scope_type: AssetScope
+  project_id: number | null
+  domain_id: number | null
   created_at: string
   updated_at: string
 }

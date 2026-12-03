@@ -15,7 +15,7 @@ import uuid
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -269,11 +269,28 @@ async def _remap_references(
                     .where(
                         PromptTemplate.code == template.code,
                         or_(
-                            PromptTemplate.project_id.is_(None),
                             PromptTemplate.project_id == target_project_id,
+                            and_(
+                                PromptTemplate.project_id.is_(None),
+                                PromptTemplate.domain_id.is_(None),
+                            ),
+                            and_(
+                                PromptTemplate.project_id.is_(None),
+                                PromptTemplate.domain_id
+                                == select(Project.domain_id)
+                                .where(Project.id == target_project_id)
+                                .scalar_subquery(),
+                            ),
                         ),
                     )
-                    .order_by(PromptTemplate.project_id.desc())
+                    .order_by(
+                        case(
+                            (PromptTemplate.project_id.is_not(None), 0),
+                            (PromptTemplate.domain_id.is_not(None), 1),
+                            else_=2,
+                        ),
+                        PromptTemplate.id.asc(),
+                    )
                     .limit(1)
                 )
             ).scalar_one_or_none()

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.asset_scope import resolve_scope_target, scope_unique_conditions
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import decrypt_value, encrypt_value
@@ -132,14 +133,26 @@ async def create_data_source(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> DataSourceOut:
+    target = await resolve_scope_target(db, payload.scope, user)
     exists = (
-        await db.execute(select(DataSource.id).where(DataSource.code == payload.code))
+        await db.execute(
+            select(DataSource.id).where(
+                *scope_unique_conditions(
+                    value_column=DataSource.code,
+                    value=payload.code,
+                    target=target,
+                    project_column=DataSource.project_id,
+                    domain_column=DataSource.domain_id,
+                )
+            )
+        )
     ).scalar_one_or_none()
     if exists:
-        raise ConflictError(f"数据源编码 {payload.code} 已存在")
-    data = payload.model_dump()
+        raise ConflictError(f"数据源编码 {payload.code} 在当前作用域已存在")
+    data = payload.model_dump(exclude={"scope"})
     auth = data.pop("auth_config", None)
     source = DataSource(**data, auth_config=_encode_auth(auth))
+    target.apply(source)
     db.add(source)
     await db.commit()
     await db.refresh(source)
@@ -168,7 +181,11 @@ async def update_data_source(
     user: CurrentUser = Depends(get_current_user),
 ) -> DataSourceOut:
     source = await _get_source(db, source_id)
-    updates = payload.model_dump(exclude_unset=True)
+    target = await resolve_scope_target(
+        db, payload.scope or source.scope_type, user
+    )
+    target.apply(source)
+    updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
     if "auth_config" in updates:
         updates["auth_config"] = _encode_auth(updates["auth_config"])
     for key, value in updates.items():
@@ -270,15 +287,29 @@ async def list_capabilities(
     dependencies=[Depends(require_permission("capability:write"))],
 )
 async def create_capability(
-    payload: CapabilityCreate, db: AsyncSession = Depends(get_db)
+    payload: CapabilityCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CapabilityOut:
+    target = await resolve_scope_target(db, payload.scope, user)
     exists = (
-        await db.execute(select(Capability.id).where(Capability.key == payload.key))
+        await db.execute(
+            select(Capability.id).where(
+                *scope_unique_conditions(
+                    value_column=Capability.key,
+                    value=payload.key,
+                    target=target,
+                    project_column=Capability.project_id,
+                    domain_column=Capability.domain_id,
+                )
+            )
+        )
     ).scalar_one_or_none()
     if exists:
-        raise ConflictError(f"能力键 {payload.key} 已存在")
+        raise ConflictError(f"能力键 {payload.key} 在当前作用域已存在")
     await _ensure_source(db, payload.source_id)
-    capability = Capability(**payload.model_dump())
+    capability = Capability(**payload.model_dump(exclude={"scope"}))
+    target.apply(capability)
     db.add(capability)
     await db.commit()
     await db.refresh(capability)
@@ -303,9 +334,14 @@ async def update_capability(
     payload: CapabilityUpdate,
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CapabilityOut:
     capability = await _get_capability(db, capability_id)
-    updates = payload.model_dump(exclude_unset=True)
+    target = await resolve_scope_target(
+        db, payload.scope or capability.scope_type, user
+    )
+    target.apply(capability)
+    updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
     await _ensure_source(db, updates.get("source_id"))
     versioned_fields = {"query_text", "params_schema", "param_binding", "source_id", "kind"}
     versioned_changed = any(

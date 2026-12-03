@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import EmptyState from '../../components/EmptyState.vue'
 import StatusPill from '../../components/StatusPill.vue'
+import ScopeBadge from '../../components/ScopeBadge.vue'
 import type { PromptTemplate } from '../../types'
 import { formatDateTime, statusLabel, templateTypeLabel } from '../../utils/format'
 import { useAuthStore } from '../../stores/auth'
@@ -42,6 +43,7 @@ const versions = computed(() =>
             <StatusPill :status="template.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
           </div>
           <p class="mt-1 font-mono text-[11px] text-slate-500">{{ template.code }}</p>
+          <div class="mt-1"><ScopeBadge :scope="template.scope_type" /></div>
           <p v-if="template.description" class="mt-1 text-xs text-slate-500">{{ template.description }}</p>
         </div>
         <div class="flex flex-wrap gap-2">

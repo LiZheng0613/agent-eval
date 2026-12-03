@@ -12,6 +12,7 @@ from billing_qa.core.config import settings
 from billing_qa.core.context import (
     CurrentUser,
     ProjectInfo,
+    current_domain_id_var,
     current_permissions_var,
     current_project_id_var,
     current_project_stage_var,
@@ -148,7 +149,10 @@ async def resolve_project_for_user(
     )
     current_project_id_var.set(project.id)
     current_project_stage_var.set(project.stage)
+    current_domain_id_var.set(project.domain_id)
     current_project_var.set(info)
     current_permissions_var.set(merged)
-    await apply_rls_context(db, project.id, bypass_rls=False)
+    await apply_rls_context(
+        db, project.id, bypass_rls=False, domain_id=project.domain_id
+    )
     return ProjectResolution(project=info, permissions=merged)

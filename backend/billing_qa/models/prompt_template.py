@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -25,7 +26,27 @@ class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
 
     __tablename__ = "prompt_template"
     __table_args__ = (
-        Index("ix_prompt_template_code", "code", unique=True),
+        Index(
+            "uq_prompt_template_code_platform",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NULL"),
+        ),
+        Index(
+            "uq_prompt_template_code_domain",
+            "domain_id",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_prompt_template_code_project",
+            "project_id",
+            "code",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+        Index("ix_prompt_template_scope", "project_id", "domain_id"),
         Index("ix_prompt_template_type", "template_type"),
     )
 
@@ -57,6 +78,8 @@ class PromptTemplateVersion(Base, HybridProjectScopedMixin):
     __tablename__ = "prompt_template_version"
     __table_args__ = (
         UniqueConstraint("template_id", "version", name="uq_prompt_template_version"),
+        Index("ix_prompt_template_version_project_tpl", "project_id", "template_id"),
+        Index("ix_prompt_template_version_domain_tpl", "domain_id", "template_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from billing_qa.db.base import (
@@ -71,7 +71,27 @@ class Caliber(Base, TimestampMixin, HybridProjectScopedMixin):
 
     __tablename__ = "caliber"
     __table_args__ = (
-        Index("ix_caliber_key", "key", unique=True),
+        Index(
+            "uq_caliber_key_platform",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NULL"),
+        ),
+        Index(
+            "uq_caliber_key_domain",
+            "domain_id",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NULL AND domain_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_caliber_key_project",
+            "project_id",
+            "key",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+        Index("ix_caliber_scope", "project_id", "domain_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

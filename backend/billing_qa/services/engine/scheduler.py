@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
+    current_domain_id_var,
     current_project_id_var,
     current_project_stage_var,
     project_context,
@@ -1099,9 +1100,12 @@ class BatchScheduler:
             if self._workers.get(task_id) is asyncio.current_task():
                 self._workers.pop(task_id, None)
             return
-        project_id, project_stage = await self._load_task_project(task_id)
+        project_id, project_stage, project_domain_id = await self._load_task_project(
+            task_id
+        )
         pid_token = current_project_id_var.set(project_id)
         stage_token = current_project_stage_var.set(project_stage)
+        domain_token = current_domain_id_var.set(project_domain_id)
         bypass_token = rls_bypass_var.set(False)
         heartbeat: asyncio.Task[None] | None = None
         runtime_refresher: asyncio.Task[None] | None = None
@@ -1520,22 +1524,32 @@ class BatchScheduler:
                 self._workers.pop(task_id, None)
             self._cleanup_locks(task_id)
             rls_bypass_var.reset(bypass_token)
+            current_domain_id_var.reset(domain_token)
             current_project_stage_var.reset(stage_token)
             current_project_id_var.reset(pid_token)
 
-    async def _load_task_project(self, task_id: int) -> tuple[int | None, str | None]:
+    async def _load_task_project(
+        self, task_id: int
+    ) -> tuple[int | None, str | None, int | None]:
         """跨项目读取任务所属项目（执行器启动前一次性解析）。"""
         with project_context(None, None, True):
             async with SessionLocal() as db:
                 project_id = await db.scalar(
                     select(BatchTask.project_id).where(BatchTask.id == task_id)
                 )
-                stage = (
-                    await db.scalar(select(Project.stage).where(Project.id == project_id))
-                    if project_id is not None
-                    else None
-                )
-        return project_id, stage
+                stage = None
+                domain_id = None
+                if project_id is not None:
+                    row = (
+                        await db.execute(
+                            select(Project.stage, Project.domain_id).where(
+                                Project.id == project_id
+                            )
+                        )
+                    ).first()
+                    if row is not None:
+                        stage, domain_id = row
+        return project_id, stage, domain_id
 
     async def _refresh_runtime_config(
         self,

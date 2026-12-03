@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from billing_qa.models.enums import TemplateType
 from billing_qa.schemas.common import ORMModel
+from billing_qa.schemas.ops import AssetScope
 
 
 class PromptVersionCreate(BaseModel):
@@ -23,12 +24,14 @@ class PromptCreate(BaseModel):
     description: str | None = None
     content: str = Field(min_length=10)
     changelog: str | None = "初始版本"
+    scope: AssetScope = "STAGE"
 
 
 class PromptUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
     is_active: bool | None = None
+    scope: AssetScope | None = None
 
 
 class PromptVersionOut(ORMModel):
@@ -51,6 +54,9 @@ class PromptOut(ORMModel):
     ref_count: int
     is_builtin: bool
     is_active: bool
+    scope_type: str
+    project_id: int | None
+    domain_id: int | None
     created_by: str | None
     updated_by: str | None
     created_at: datetime
@@ -68,6 +74,9 @@ class PromptListItem(ORMModel):
     ref_count: int
     is_builtin: bool
     is_active: bool
+    scope_type: str
+    project_id: int | None
+    domain_id: int | None
     created_at: datetime
     updated_at: datetime
 

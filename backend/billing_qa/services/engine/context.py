@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload, selectinload
 
@@ -50,6 +50,15 @@ class ExecutionContext:
     warnings: list[str] = field(default_factory=list)
 
 
+def _prompt_scope_rank():
+    """Prompt 资产优先级：阶段私有 > 业务域共享 > 平台共享。"""
+    return case(
+        (PromptTemplate.project_id.is_not(None), 0),
+        (PromptTemplate.domain_id.is_not(None), 1),
+        else_=2,
+    )
+
+
 async def resolve_template(
     db: AsyncSession,
     template_id: int | None,
@@ -75,6 +84,8 @@ async def resolve_template(
                 select(PromptTemplate)
                 .options(noload(PromptTemplate.versions))
                 .where(PromptTemplate.code == default_code)
+                .order_by(_prompt_scope_rank(), PromptTemplate.id.asc())
+                .limit(1)
             )
         ).scalar_one_or_none()
     if template is None:
@@ -127,7 +138,7 @@ async def _default_self_check_template_id(db: AsyncSession) -> int | None:
                 PromptTemplate.template_type == TemplateType.SELF_CHECK,
                 PromptTemplate.is_active.is_(True),
             )
-            .order_by(PromptTemplate.updated_at.desc(), PromptTemplate.id.desc())
+            .order_by(_prompt_scope_rank(), PromptTemplate.updated_at.desc(), PromptTemplate.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
