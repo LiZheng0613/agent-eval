@@ -321,6 +321,9 @@ deploy_api_blue_green() {
     echo "[INFO] API 蓝绿切换: ${NEW_API_CONTAINER}"
     run_api_container "${CURRENT_VERSION}" "${network}" "${NEW_API_CONTAINER}"
     write_upstream "${NEW_API_CONTAINER}"
+    # 源码包解包可能替换 upstream_api.inc 的 inode，导致运行中的 frontend
+    # bind mount 仍指向旧文件；强制重建 frontend，确保读取最新 upstream。
+    "${COMPOSE[@]}" up -d --no-deps --force-recreate frontend
     reload_frontend
     # 旧 API 容器现在没有流量，优雅停止。
     local old
@@ -417,9 +420,9 @@ case "${ACTION}" in
 
         echo "[INFO] 更新 cron 与 frontend..."
         "${COMPOSE[@]}" up -d --no-deps cron frontend
-        if [[ "${DEMO_MODE}" != "true" ]]; then
-            wait_healthy
-        fi
+        # 无论 demo 还是生产，都必须等前端/Nginx 真正就绪再返回，
+        # 否则发布会刚返回就出现短暂 502。
+        wait_healthy
         record_history "${ACTION}"
         echo "[INFO] ===== 版本 ${CURRENT_VERSION} ${ACTION} 成功（脚本返回 < 20s，旧 Worker 后台软排空）====="
         ;;
