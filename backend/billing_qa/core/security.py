@@ -51,6 +51,19 @@ def hash_api_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+#: PAT last_used_at 节流间隔（P3-09）：高频 MCP 请求不应每次都落库
+PAT_LAST_USED_THROTTLE_SECONDS = 300
+
+
+def pat_last_used_due(last_used_at: datetime | None, reference: datetime | None = None) -> bool:
+    """判断是否需要更新 PAT 的 last_used_at：从未记录或距上次超过节流间隔。"""
+    if last_used_at is None:
+        return True
+    current = reference or datetime.now(UTC)
+    last = last_used_at if last_used_at.tzinfo is not None else last_used_at.replace(tzinfo=UTC)
+    return (current - last).total_seconds() >= PAT_LAST_USED_THROTTLE_SECONDS
+
+
 #: 密码策略：最小长度与 bcrypt 最大字节数（超过 72 字节会被 bcrypt 静默截断，必须显式拒绝）
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_BYTES = 72
@@ -288,13 +301,15 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         raise _unauthorized("令牌所属成员已移出项目，令牌已失效")
 
     roles, permissions = await load_user_auth(db, user.id)
-    async with SessionLocal() as audit_db:
-        await audit_db.execute(
-            update(SysApiToken)
-            .where(SysApiToken.id == row.id)
-            .values(last_used_at=db_now())
-        )
-        await audit_db.commit()
+    # P3-09：last_used_at 节流更新——距上次落库超过 5 分钟才写，避免高频 MCP 请求放大写事务
+    if pat_last_used_due(row.last_used_at):
+        async with SessionLocal() as audit_db:
+            await audit_db.execute(
+                update(SysApiToken)
+                .where(SysApiToken.id == row.id)
+                .values(last_used_at=db_now())
+            )
+            await audit_db.commit()
     scopes = frozenset(str(s) for s in (row.scopes or ()))
     return CurrentUser(
         id=user.id,

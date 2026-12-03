@@ -168,7 +168,7 @@ def install_origin_guard(app: FastAPI) -> None:
 
 async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None:
     """校验项目 PAT，返回 (user_id, project_id, scopes)。"""
-    from billing_qa.core.security import hash_api_token
+    from billing_qa.core.security import hash_api_token, pat_last_used_due
     from billing_qa.db.base import now
     from billing_qa.db.session import SessionLocal
     from billing_qa.models.enums import UserStatus
@@ -217,8 +217,10 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None
         ).scalar_one_or_none()
         if member_role is None:
             return None
-        token.last_used_at = now()
-        await db.commit()
+        # P3-09：last_used_at 节流更新，避免每次 MCP 请求都写库
+        if pat_last_used_due(token.last_used_at):
+            token.last_used_at = now()
+            await db.commit()
         scopes = frozenset(str(item) for item in (token.scopes or ()))
         return user.id, token.project_id, scopes
 

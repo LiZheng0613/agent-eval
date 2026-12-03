@@ -65,6 +65,12 @@ async def fact_stats(
     all_time: bool = Query(
         default=False, description="忽略默认时间窗，统计全部历史"
     ),
+    limit: int = Query(
+        default=200, ge=1, le=1000, description="最多返回的事实条数（P3-08）"
+    ),
+    min_total: int = Query(
+        default=0, ge=0, description="仅返回累计出现次数不少于该值的事实"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> list[FactStatItem]:
     conditions = [
@@ -79,17 +85,27 @@ async def fact_stats(
         conditions.append(FactResult.created_at >= since)
     if until:
         conditions.append(FactResult.created_at <= until)
+    total_expr = func.count(FactResult.id).label("total")
     stmt = (
         select(
             FactResult.fact_id.label("fact_id"),
             FactResult.label.label("label"),
-            func.count(FactResult.id).label("total"),
+            total_expr,
             func.sum(case((FactResult.passed.is_(True), 1), else_=0)).label("passed"),
             func.max(FactResult.created_at).label("last_run_at"),
         )
         .join(ExecutionRecord, ExecutionRecord.id == FactResult.execution_id)
         .where(*conditions)
         .group_by(FactResult.fact_id, FactResult.label)
+        .having(total_expr >= min_total)
+        # 先按通过率升序取最薄弱的 limit 条，再在 Python 内按 (pass_rate, -total) 精排
+        .order_by(
+            func.sum(case((FactResult.passed.is_(True), 1), else_=0))
+            * 1.0
+            / func.count(FactResult.id),
+            func.count(FactResult.id).desc(),
+        )
+        .limit(limit)
     )
     rows = (await db.execute(stmt)).all()
     return _fact_rows(list(rows))

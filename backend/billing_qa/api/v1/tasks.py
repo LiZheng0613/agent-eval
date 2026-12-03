@@ -13,7 +13,8 @@ from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import and_, case, column, exists, func, literal, not_, or_, select, union_all, values, Integer
+from sqlalchemy import Integer, and_, case, column, exists, func, literal, not_, or_, select, union_all, values
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
@@ -818,7 +819,17 @@ async def create_task(
         created_by=operator,
     )
     db.add(task)
-    await db.commit()
+    # P3-05：编码唯一键碰撞（极端并发）时自动重试，最多 3 次
+    for attempt in range(3):
+        try:
+            await db.commit()
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            if attempt == 2:
+                raise ConflictError("任务编码生成冲突，请重试") from exc
+            task.code = _generate_code()
+            db.add(task)
     await db.refresh(task)
     # 定时/周期计划注册后由后台派发；只有立即执行才在创建时入队
     if payload.auto_start and payload.schedule_type == TaskScheduleType.IMMEDIATE:

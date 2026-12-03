@@ -208,6 +208,8 @@ services:
       start_period: 25s
 
   # QA 池 Worker：仅抢占 project.stage=QA 的 QUEUED 用例；排空后自然退出。
+  # 退出码约定（P3-10）：显式停机（SIGTERM）→ 0 不再拉起；排空重启（SIGUSR1 / 运维 DRAINING）
+  # → 75，restart: on-failure 会重新拉起新实例，避免算力池被永久缩减。
   worker-qa:
     <<: *backend-service
     restart: on-failure
@@ -228,7 +230,7 @@ services:
       retries: 3
       start_period: 20s
 
-  # DEV 池 Worker：仅抢占 project.stage=DEV 的 QUEUED 用例。
+  # DEV 池 Worker：仅抢占 project.stage=DEV 的 QUEUED 用例（退出码约定同 worker-qa）。
   worker-dev:
     <<: *backend-service
     restart: on-failure

@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import asyncio
-import random
+import secrets
 import re
 import uuid
 from datetime import datetime
@@ -46,7 +46,8 @@ PLAN_TRIGGER_LOCK_SECONDS = 60.0
 
 
 def generate_task_code() -> str:
-    return f"BATCH{datetime.now():%Y%m%d%H%M%S}{random.randint(100, 999)}"
+    """任务编码：秒级时间戳 + 8 位安全随机十六进制，降低高并发创建时的唯一键碰撞概率（P3-05）。"""
+    return f"BATCH{datetime.now():%Y%m%d%H%M%S}{secrets.token_hex(4).upper()}"
 
 
 _ROUND_SUFFIX_RE = re.compile(r" · 第 \d+/\d+ 轮$")

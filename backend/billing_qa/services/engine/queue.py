@@ -71,6 +71,8 @@ ACTIVE_EXEC_STATUSES = (
 
 # P1-01：在途用例每 2s 复核一次任务控制面 / 状态，终止后至多 2s 内取消在途执行。
 ABORT_POLL_SECONDS = 2.0
+#: P3-10：排空重启退出码（区别于显式停机的 0），配合 restart: on-failure 让编排器重新拉起
+WORKER_DRAIN_RESTART_EXIT_CODE = 75
 
 
 async def _task_still_active(task_id: int) -> bool:
@@ -1640,17 +1642,31 @@ class WorkerRunner:
         self.register = register
         self._in_flight: dict[int, asyncio.Task[None]] = {}
         self._drain = asyncio.Event()
+        self._drain_reason = "stop"
         self._stopped = False
         self._started_at = now().isoformat(timespec="seconds")
         self._heartbeat_task: asyncio.Task[None] | None = None
         self.exit_code: int | None = None
 
     # -- 生命周期 ------------------------------------------------------ #
-    def request_drain(self) -> None:
-        """进入软排空：停止抢占，但绝不 cancel 在途用例。"""
+    def request_drain(self, reason: str = "stop") -> None:
+        """进入软排空：停止抢占，但绝不 cancel 在途用例。
+
+        ``reason`` 决定排空后的退出码（P3-10）：
+        - ``stop``（默认，SIGTERM/SIGINT）：显式停机，以 0 退出，编排器不再拉起；
+        - ``restart``（SIGUSR1 / 运维 DRAINING）：排空后以 75 退出，配合
+          ``restart: on-failure`` 让编排器重新拉起实例，避免算力池被永久缩减。
+        """
         if not self._drain.is_set():
-            logger.info("Worker %s 收到排空指令，等待在途用例自然终态", self.worker_id)
+            self._drain_reason = reason
+            logger.info(
+                "Worker %s 收到排空指令（%s），等待在途用例自然终态", self.worker_id, reason
+            )
             self._drain.set()
+
+    @property
+    def drain_reason(self) -> str:
+        return self._drain_reason
 
     @property
     def draining(self) -> bool:
@@ -1680,7 +1696,7 @@ class WorkerRunner:
                 if not self._drain.is_set():
                     remote = await control_store.get_worker(self.worker_id)
                     if str(remote.get("status") or "").upper() == "DRAINING":
-                        self.request_drain()
+                        self.request_drain("restart")
                 status = "DRAINING" if self._drain.is_set() else "ACTIVE"
                 await control_store.register_worker(
                     self.worker_id,
@@ -1769,8 +1785,8 @@ class WorkerRunner:
                 for task_id in self.task_ids:
                     with contextlib.suppress(Exception):
                         await finalize_task(task_id)
-            # 正常排空（无论是否曾有在途用例）统一以 0 退出。
-            self.exit_code = 0
+            # 排空退出码：显式停机 0；运维 / 信号触发的排空重启 75（on-failure 会重新拉起）。
+            self.exit_code = WORKER_DRAIN_RESTART_EXIT_CODE if self._drain_reason == "restart" else 0
             logger.info("Worker %s 已退出（in_flight=0）", self.worker_id)
 
     async def stop(self) -> None:
