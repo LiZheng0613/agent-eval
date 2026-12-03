@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
 from billing_qa.core.config import settings
@@ -20,12 +22,18 @@ from billing_qa.core.context import (
     current_project_stage_var,
     current_secret_values_var,
 )
+from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import ValidationError
 from billing_qa.core.logging import get_logger
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal, current_project_id
-from billing_qa.models.enums import ExecutionSource, ExecutionStatus, TerminationStatus
+from billing_qa.models.enums import (
+    ControlState,
+    ExecutionSource,
+    ExecutionStatus,
+    TerminationStatus,
+)
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult
 from billing_qa.schemas.case import normalize_request_variables
@@ -77,6 +85,18 @@ def _validate_simulator_payload(data: dict[str, Any]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _ExecutionFence:
+    """用例级租约围栏（P0-03）。"""
+
+    worker_id: str
+    reclaim_count: int
+
+
+class LeaseLostError(RuntimeError):
+    """用例级租约已易主 / 任务已终止：当前执行的所有结果必须丢弃（STALE_RESULT_DISCARDED）。"""
+
+
 @dataclass
 class _RunProgress:
     """追踪执行过程中已落库的轮次与已消耗 token，便于异常/取消时一并持久化。"""
@@ -86,6 +106,30 @@ class _RunProgress:
     judge_tokens: int = 0
     task_id: int | None = None
     trace_ref: str | None = None
+    # 用例级围栏：Worker 队列模式下由抢占时写入的 (claimed_by_worker_id, reclaim_count)
+    # 构成；reclaim_count 每次孤儿回收单调递增，天然充当 fencing token。
+    fence: _ExecutionFence | None = None
+
+
+_INLINE_FENCE_STATUSES = frozenset(
+    {ExecutionStatus.RUNNING.value, ExecutionStatus.PENDING.value}
+)
+
+
+def _fence_holds(record: ExecutionRecord, fence: _ExecutionFence | None) -> bool:
+    """判断当前执行是否仍有权写入该执行记录。
+
+    * 队列模式：必须是 RUNNING、同一 Worker 且 ``reclaim_count`` 未变（未被回收重排）；
+    * 内联模式：仅要求仍处于 RUNNING/PENDING（ABORTED 为不可逆终态）。
+    """
+    status = str(record.status)
+    if fence is None:
+        return status in _INLINE_FENCE_STATUSES
+    return (
+        status == ExecutionStatus.RUNNING.value
+        and str(record.claimed_by_worker_id or "") == fence.worker_id
+        and int(record.reclaim_count or 0) == fence.reclaim_count
+    )
 
 
 def _json_value(value: Any) -> Any:
@@ -187,7 +231,14 @@ class CaseExecutor:
         enable_self_check: bool = False,
         on_started: Callable[[int], Awaitable[None]] | None = None,
         execution_id: int | None = None,
+        claimed_worker_id: str | None = None,
     ) -> int:
+        """执行单条用例。
+
+        ``execution_id`` / ``claimed_worker_id`` 由 Worker 队列路径传入：复用抢占的
+        QUEUED 占位行，并以 ``(claimed_by_worker_id, reclaim_count)`` 作为围栏；
+        租约被回收或任务已终止后，晚到的结果一律丢弃（``LeaseLostError``）。
+        """
         # 任务显式指定环境时，把它固化进本次执行快照，确保快照/轨迹与实际请求一致；
         # 未指定时保留用例自身绑定，由用例快照决定。
         if environment_id is not None:
@@ -200,6 +251,7 @@ class CaseExecutor:
                     snapshot.get("request_variables")
                 ),
             }
+        progress = _RunProgress(task_id=task_id, trace_ref=None)
         if execution_id is None:
             execution_id, trace_ref = await self._create_execution(
                 case_id=case_id,
@@ -219,11 +271,13 @@ class CaseExecutor:
                 source=source,
                 environment_id=environment_id,
                 attempt_no=attempt_no,
+                claimed_worker_id=claimed_worker_id,
+                progress=progress,
             )
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
         secret_token = None
-        progress = _RunProgress(task_id=task_id, trace_ref=trace_ref)
+        progress.trace_ref = trace_ref
         try:
             async with SessionLocal() as db:
                 ctx = await load_execution_context(
@@ -320,11 +374,19 @@ class CaseExecutor:
                         latency_ms=wall_ms,
                         simulator_tokens=progress.simulator_tokens,
                         judge_tokens=progress.judge_tokens,
+                        progress=progress,
                     )
                 )
             except Exception:
                 logger.exception("取消收口写库失败 execution=%s", execution_id)
             raise
+        except LeaseLostError:
+            # 租约已回收 / 任务已终止：不写终态、不推事件，结果直接丢弃。
+            logger.warning(
+                "STALE_RESULT_DISCARDED execution=%s worker=%s",
+                execution_id,
+                claimed_worker_id,
+            )
         except Exception as exc:
             logger.exception("用例执行失败 execution=%s", execution_id)
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
@@ -335,6 +397,7 @@ class CaseExecutor:
                 latency_ms=wall_ms,
                 simulator_tokens=progress.simulator_tokens,
                 judge_tokens=progress.judge_tokens,
+                progress=progress,
             )
         finally:
             if secret_token is not None:
@@ -943,16 +1006,37 @@ class CaseExecutor:
         source: str,
         environment_id: int | None,
         attempt_no: int,
+        claimed_worker_id: str | None = None,
+        progress: _RunProgress | None = None,
     ) -> str | None:
         """接管 Worker 已抢占的 QUEUED 占位行（Phase 3）。
 
         不新建执行记录：复用队列行主键，把它推进为 RUNNING 并写入
         冻结快照/轨迹文件，确保一条用例只有一个执行号、批次计数不重复。
+
+        队列模式下以行锁复核围栏：占位行必须仍由 ``claimed_worker_id`` 持有，
+        否则说明已被回收重排或被其他 Worker 接管，立即放弃本次执行。
         """
         async with SessionLocal() as db:
-            record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
+            record = await db.scalar(
+                select(ExecutionRecord)
+                .where(ExecutionRecord.id == execution_id)
+                .with_for_update()
+                .options(noload("*"))
+            )
             if record is None:
                 raise ValidationError(f"待执行记录不存在: {execution_id}")
+            if claimed_worker_id is not None:
+                if str(record.claimed_by_worker_id or "") != claimed_worker_id:
+                    await db.rollback()
+                    raise LeaseLostError(
+                        f"执行记录 {execution_id} 已不由 Worker {claimed_worker_id} 持有"
+                    )
+                if progress is not None:
+                    progress.fence = _ExecutionFence(
+                        worker_id=claimed_worker_id,
+                        reclaim_count=int(record.reclaim_count or 0),
+                    )
             if str(record.status) not in {
                 ExecutionStatus.QUEUED.value,
                 ExecutionStatus.RUNNING.value,
@@ -1025,6 +1109,32 @@ class CaseExecutor:
                 record.environment_id = environment_id
                 await db.commit()
 
+    @staticmethod
+    async def _lock_fenced_record(
+        db: AsyncSession, execution_id: int, fence: _ExecutionFence | None
+    ) -> ExecutionRecord | None:
+        """行锁内读取执行记录并校验围栏；失配返回 None，调用方必须丢弃本次写入。"""
+        record = await db.scalar(
+            select(ExecutionRecord)
+            .where(ExecutionRecord.id == execution_id)
+            .with_for_update()
+            .options(noload("*"))
+        )
+        if record is None or not _fence_holds(record, fence):
+            return None
+        return record
+
+    @staticmethod
+    async def _task_abort_intended(task_id: int | None) -> bool:
+        """队列模式下任务已带终止意图：即使执行行尚未被收口也不得再写入结果。"""
+        if task_id is None:
+            return False
+        try:
+            state = await control_store.get_state(task_id)
+        except Exception:
+            return False
+        return state in {ControlState.ABORTING.value, ControlState.ABORTED.value}
+
     async def _save_turn(
         self,
         execution_id: int,
@@ -1051,43 +1161,72 @@ class CaseExecutor:
         }
         if isinstance(light_data.get("final_answer"), str):
             light_data["final_answer"] = light_data["final_answer"][:1000]
-        trace_ref = progress.trace_ref if progress is not None else None
-        task_id = progress.task_id if progress is not None else None
-        project_id = current_project_id()
-        stored = False
-        payload_size: int | None = None
-        if project_id is not None:
-            try:
-                ref = await trace_store.write_turn_payload(
-                    project_id=int(project_id),
-                    execution_id=int(execution_id),
-                    task_id=task_id,
-                    turn_index=int(data.get("turn_index") or 0),
-                    payload=heavy_payload,
-                    trace_ref=trace_ref,
-                    domain_code=current_domain_code_var.get(),
-                    stage=current_project_stage_var.get(),
-                )
-                trace_ref = ref.ref
-                payload_size = ref.size_bytes
-                stored = True
-                if progress is not None:
-                    progress.trace_ref = ref.ref
-            except TraceStorageError:
-                if not settings.trace_inline_fallback:
-                    raise
-                logger.warning(
-                    "Trace 轮次落盘不可用，回退 PG 内联 execution=%s turn=%s",
-                    execution_id,
-                    data.get("turn_index"),
-                )
-        elif not settings.trace_inline_fallback:
-            raise TraceStorageError("缺少项目上下文，无法写入 Trace 轮次")
-
-        if not stored:
-            # 回退：重型字段仍写 PG，保持旧读路径可用。
-            light_data.update(heavy_payload)
+        turn_index = int(data.get("turn_index") or 0)
         async with SessionLocal() as db:
+            # 围栏校验必须在写 Trace 文件之前：租约已易主时绝不能覆盖新持有方的轨迹。
+            fence = progress.fence if progress is not None else None
+            record = await self._lock_fenced_record(db, execution_id, fence)
+            if record is None:
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED turn=%s execution=%s reason=fence_mismatch",
+                    turn_index,
+                    execution_id,
+                )
+                raise LeaseLostError(f"执行记录 {execution_id} 租约已易主，丢弃第 {turn_index} 轮")
+            if fence is not None and await self._task_abort_intended(
+                progress.task_id if progress else None
+            ):
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED turn=%s execution=%s reason=task_aborted",
+                    turn_index,
+                    execution_id,
+                )
+                raise LeaseLostError(f"任务已终止，丢弃执行 {execution_id} 的第 {turn_index} 轮")
+            trace_ref = progress.trace_ref if progress is not None else None
+            task_id = progress.task_id if progress is not None else None
+            project_id = current_project_id()
+            stored = False
+            payload_size: int | None = None
+            if project_id is not None:
+                try:
+                    ref = await trace_store.write_turn_payload(
+                        project_id=int(project_id),
+                        execution_id=int(execution_id),
+                        task_id=task_id,
+                        turn_index=turn_index,
+                        payload=heavy_payload,
+                        trace_ref=trace_ref,
+                        domain_code=current_domain_code_var.get(),
+                        stage=current_project_stage_var.get(),
+                    )
+                    trace_ref = ref.ref
+                    payload_size = ref.size_bytes
+                    stored = True
+                    if progress is not None:
+                        progress.trace_ref = ref.ref
+                except TraceStorageError:
+                    if not settings.trace_inline_fallback:
+                        raise
+                    logger.warning(
+                        "Trace 轮次落盘不可用，回退 PG 内联 execution=%s turn=%s",
+                        execution_id,
+                        turn_index,
+                    )
+            elif not settings.trace_inline_fallback:
+                raise TraceStorageError("缺少项目上下文，无法写入 Trace 轮次")
+
+            if not stored:
+                # 回退：重型字段仍写 PG，保持旧读路径可用。
+                light_data.update(heavy_payload)
+            # 幂等替换：同一执行的同一轮次只保留一行，杜绝旧尝试残留重复写入。
+            await db.execute(
+                delete(TurnTrace).where(
+                    TurnTrace.execution_id == execution_id,
+                    TurnTrace.turn_index == turn_index,
+                )
+            )
             row = TurnTrace(execution_id=execution_id, **light_data)
             if stored and trace_ref:
                 row.trace_blob_ref = trace_ref
@@ -1096,7 +1235,6 @@ class CaseExecutor:
             # 先 flush 拿到主键与 created_at，再在 commit 前序列化：
             # commit 默认会过期对象，之后再读属性会触发异步懒加载。
             await db.flush()
-            turn_index = int(row.turn_index)
             try:
                 event_data = {
                     field: getattr(row, field)
@@ -1129,18 +1267,29 @@ class CaseExecutor:
         ctx: ExecutionContext,
         *,
         progress: _RunProgress | None = None,
-    ) -> None:
+    ) -> bool:
+        """落库终态与子表；围栏失配时丢弃结果并返回 False（STALE_RESULT_DISCARDED）。"""
         trace_ref = progress.trace_ref if progress is not None else None
         task_id = progress.task_id if progress is not None else None
+        fence = progress.fence if progress is not None else None
         # 错误堆栈/自检信息可能包含被测接口回显的密钥，落 PG 与推送前统一脱敏。
         secrets = current_secret_values_var.get()
         error_message = redact_secrets(outcome.error_message, secrets)
         async with SessionLocal() as db:
-            # 写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
+            # 行锁内校验围栏：写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
             # selectin 把已写完的大 JSON 报文再拉一遍。
-            record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
-            if record is None:
-                return
+            record = await self._lock_fenced_record(db, execution_id, fence)
+            if record is None or (
+                fence is not None and await self._task_abort_intended(task_id)
+            ):
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED execution=%s status=%s reason=%s",
+                    execution_id,
+                    outcome.status,
+                    "fence_mismatch" if record is None else "task_aborted",
+                )
+                return False
             record.status = outcome.status
             record.pass_flag = outcome.pass_flag
             record.total_score = outcome.total_score
@@ -1199,6 +1348,14 @@ class CaseExecutor:
                         logger.warning(
                             "执行轨迹收口写盘失败 execution=%s", execution_id
                         )
+            # 子表幂等替换：同一事务内先清理旧尝试残留行，再写入本次结果，
+            # 避免租约回收后新旧 Worker 各写一份 FactResult / JudgeResult。
+            await db.execute(
+                delete(FactResult).where(FactResult.execution_id == execution_id)
+            )
+            await db.execute(
+                delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
+            )
             for item in outcome.fact_results or []:
                 db.add(
                     FactResult(
@@ -1249,6 +1406,7 @@ class CaseExecutor:
                 outcome.self_check.status if outcome.self_check is not None else None
             ),
         )
+        return True
 
     async def _mark_error(
         self,
@@ -1259,18 +1417,22 @@ class CaseExecutor:
         latency_ms: float | None = None,
         simulator_tokens: int = 0,
         judge_tokens: int = 0,
+        progress: _RunProgress | None = None,
     ) -> None:
         message = redact_secrets(
             f"{type(exc).__name__}: {exc}", current_secret_values_var.get()
         )
         async with SessionLocal() as db:
-            record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
+            record = await self._lock_fenced_record(
+                db, execution_id, progress.fence if progress is not None else None
+            )
             if record is None:
-                return
-            if str(record.status) not in {
-                ExecutionStatus.RUNNING.value,
-                ExecutionStatus.PENDING.value,
-            }:
+                # 已被回收重排 / 已终止 / 租约易主：晚到的错误不得覆盖新持有方状态。
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED execution=%s reason=error_after_fence_loss",
+                    execution_id,
+                )
                 return
             record.status = ExecutionStatus.ERROR
             record.pass_flag = False
@@ -1301,15 +1463,18 @@ class CaseExecutor:
         latency_ms: float | None = None,
         simulator_tokens: int = 0,
         judge_tokens: int = 0,
+        progress: _RunProgress | None = None,
     ) -> None:
         async with SessionLocal() as db:
-            record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
+            record = await self._lock_fenced_record(
+                db, execution_id, progress.fence if progress is not None else None
+            )
             if record is None:
-                return
-            if str(record.status) not in {
-                ExecutionStatus.RUNNING.value,
-                ExecutionStatus.PENDING.value,
-            }:
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED execution=%s reason=abort_after_fence_loss",
+                    execution_id,
+                )
                 return
             record.status = ExecutionStatus.ABORTED
             record.pass_flag = False

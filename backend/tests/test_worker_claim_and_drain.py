@@ -13,22 +13,31 @@ import asyncio
 import time
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text, update
 
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal, open_bypass_session
 from billing_qa.models.enums import ExecutionStatus
-from billing_qa.models.execution import ExecutionRecord
+from billing_qa.models.execution import ExecutionRecord, JudgeResult
 from billing_qa.models.task import BatchTask
 from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase
 from billing_qa.services.engine import queue as queue_module
 from billing_qa.services.engine import scheduler as scheduler_module
+from billing_qa.services.engine.executor import (
+    CaseExecutor,
+    LeaseLostError,
+    RunOutcome,
+    _ExecutionFence,
+    _RunProgress,
+)
+from billing_qa.services.engine.judge import JudgeOutcome
 from billing_qa.services.engine.queue import (
     WorkerRunner,
     claim_batch,
@@ -980,6 +989,38 @@ async def _set_task(task_id: int, **values: Any) -> None:
         await db.commit()
 
 
+async def _bump_project_concurrency(task_id: int, limit: int = 20) -> int:
+    """临时抬高项目并发上限并返回原值。
+
+    同文件中部分存量用例会留下 90s TTL 的并发槽位成员；多 Worker 并行的围栏用例
+    需要足够槽位，避免被前序用例的残留槽位误伤。
+    """
+    from billing_qa.models.workspace import Project
+
+    async with open_bypass_session() as db:
+        task = await db.get(BatchTask, task_id)
+        assert task is not None
+        project = await db.get(Project, task.project_id)
+        assert project is not None
+        original = int(project.max_concurrency or 1)
+        project.max_concurrency = max(original, limit)
+        await db.commit()
+        return original
+
+
+async def _restore_project_concurrency(task_id: int, original: int) -> None:
+    from billing_qa.models.workspace import Project
+
+    async with open_bypass_session() as db:
+        task = await db.get(BatchTask, task_id)
+        if task is None:
+            return
+        project = await db.get(Project, task.project_id)
+        if project is not None:
+            project.max_concurrency = original
+            await db.commit()
+
+
 async def test_p0_01_resume_case_retries_is_noop_in_worker_queue_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1398,5 +1439,398 @@ async def test_p1_02_partial_case_retry_on_aborted_task_keeps_aborted_and_no_nex
                 ).scalars()
             )
             assert queued == [still_aborted_case]
+    finally:
+        await _cleanup(task_id, case_ids)
+
+# ---------------------------------------------------------------------- #
+# WP-02：用例级 Fencing 与远端 Abort（P0-03 / P1-01）
+# ---------------------------------------------------------------------- #
+
+
+def _outcome(status: str, *, score: float, judge_name: str) -> RunOutcome:
+    return RunOutcome(
+        status=status,
+        pass_flag=status == "PASS",
+        total_score=score,
+        termination_status="COMPLETED",
+        turns_used=1,
+        latency_ms=10.0,
+        ttft_ms=5.0,
+        simulator_tokens=1,
+        judge_tokens=1,
+        rule_result={"ok": True},
+        judge_result={"passed": status == "PASS"},
+        judges=[
+            JudgeOutcome(
+                model_id=None,
+                model_name=judge_name,
+                pass_flag=status == "PASS",
+                total_score=score,
+                dimension_scores={"accuracy": score},
+                error_tags=[],
+                reason=f"{judge_name} verdict",
+                raw_response={"score": score},
+                judge_prompt="prompt",
+            )
+        ],
+        fact_results=[
+            {
+                "fact_id": "amount",
+                "kind": "scalar",
+                "label": "金额",
+                "expected": 100,
+                "actual": 100,
+                "passed": True,
+                "is_gate": True,
+            }
+        ],
+    )
+
+
+async def _child_counts(execution_id: int) -> dict[str, int]:
+    from billing_qa.models.gold_query import FactResult
+    from billing_qa.models.execution import JudgeResult, TurnTrace
+
+    async with open_bypass_session() as db:
+        return {
+            "judge": int(
+                await db.scalar(
+                    select(func.count(JudgeResult.id)).where(
+                        JudgeResult.execution_id == execution_id
+                    )
+                )
+                or 0
+            ),
+            "fact": int(
+                await db.scalar(
+                    select(func.count(FactResult.id)).where(
+                        FactResult.execution_id == execution_id
+                    )
+                )
+                or 0
+            ),
+            "turn": int(
+                await db.scalar(
+                    select(func.count(TurnTrace.id)).where(
+                        TurnTrace.execution_id == execution_id
+                    )
+                )
+                or 0
+            ),
+        }
+
+
+async def _expire_lease(execution_id: int) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(ExecutionRecord)
+            .where(ExecutionRecord.id == execution_id)
+            .values(lease_until=now() - timedelta(seconds=1))
+        )
+        await db.commit()
+
+
+async def test_p0_03_late_writes_from_reclaimed_worker_are_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """租约过期被回收并由 Worker B 接管完成后，Worker A 晚到的回写必须被围栏丢弃。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(1)
+        original_limit = await _bump_project_concurrency(task_id)
+        assert await request_task_start(task_id) is True
+        (claim_a,) = await claim_batch("worker-A", stage_filter="DEV", limit=1, task_ids=[task_id])
+        assert claim_a.reclaim_count == 0
+        execution_id = claim_a.id
+
+        # A 卡顿超过租约 → cron/Worker 回收重排 → B 抢占（reclaim_count 递增为新 token）。
+        await _expire_lease(execution_id)
+        # A 的 Redis 槽位由 TTL 过期；这里模拟其已释放，避免占用项目配额。
+        await release_slots(claim_a, "worker-A")
+        assert await reclaim_orphans(limit=10) == [execution_id]
+        (claim_b,) = await claim_batch("worker-B", stage_filter="DEV", limit=1, task_ids=[task_id])
+        assert claim_b.reclaim_count == 1
+
+        ctx = SimpleNamespace(simulator_prompt_version=1, judge_prompt_version=1)
+        progress_b = _RunProgress(
+            task_id=task_id, fence=_ExecutionFence(worker_id="worker-B", reclaim_count=1)
+        )
+        progress_a = _RunProgress(
+            task_id=task_id, fence=_ExecutionFence(worker_id="worker-A", reclaim_count=0)
+        )
+        executor = CaseExecutor()
+        assert (
+            await executor._finalize(
+                execution_id, _outcome("PASS", score=95, judge_name="judge-B"), ctx, progress=progress_b
+            )
+            is True
+        )
+        assert await _child_counts(execution_id) == {"judge": 1, "fact": 1, "turn": 0}
+
+        # Worker A 晚到：终态回写、错误回写、轮次写入全部被拒绝。
+        assert (
+            await executor._finalize(
+                execution_id, _outcome("FAIL", score=10, judge_name="judge-A"), ctx, progress=progress_a
+            )
+            is False
+        )
+        await executor._mark_error(
+            execution_id, RuntimeError("A late failure"), progress=progress_a
+        )
+        with pytest.raises(LeaseLostError):
+            await executor._save_turn(
+                execution_id,
+                {"turn_index": 0, "query": "q", "input_source": "STATIC", "final_answer": "a"},
+                progress=progress_a,
+            )
+
+        async with open_bypass_session() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record is not None
+            assert record.status == ExecutionStatus.PASS.value
+            assert record.pass_flag is True
+            assert record.total_score == 95
+            assert record.claimed_by_worker_id == "worker-B"
+            assert record.error_message is None
+        assert await _child_counts(execution_id) == {"judge": 1, "fact": 1, "turn": 0}
+        async with open_bypass_session() as db:
+            judge_rows = (
+                await db.execute(
+                    select(JudgeResult.model_name).where(
+                        JudgeResult.execution_id == execution_id
+                    )
+                )
+            ).scalars().all()
+        assert judge_rows == ["judge-B"]
+        await release_slots(claim_b, "worker-B")
+    finally:
+        if task_id is not None and original_limit is not None:
+            await _restore_project_concurrency(task_id, original_limit)
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p0_03_aborted_execution_is_final_and_cannot_be_overwritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ABORTED 为不可逆终态：队列围栏与内联围栏下 _finalize / _mark_error 均无法覆写。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(1)
+        original_limit = await _bump_project_concurrency(task_id)
+        assert await request_task_start(task_id) is True
+        (claim,) = await claim_batch("worker-A", stage_filter="DEV", limit=1, task_ids=[task_id])
+        execution_id = claim.id
+        await scheduler_module.scheduler.abort(task_id)
+        async with open_bypass_session() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record is not None and record.status == ExecutionStatus.ABORTED.value
+
+        ctx = SimpleNamespace(simulator_prompt_version=1, judge_prompt_version=1)
+        executor = CaseExecutor()
+        fenced = _RunProgress(
+            task_id=task_id, fence=_ExecutionFence(worker_id="worker-A", reclaim_count=0)
+        )
+        assert (
+            await executor._finalize(
+                execution_id, _outcome("PASS", score=100, judge_name="judge-A"), ctx, progress=fenced
+            )
+            is False
+        )
+        # 内联路径（无围栏）同样不得把 ABORTED 覆写回 PASS。
+        assert (
+            await executor._finalize(
+                execution_id, _outcome("PASS", score=100, judge_name="judge-inline"), ctx
+            )
+            is False
+        )
+        await executor._mark_error(execution_id, RuntimeError("boom"), progress=fenced)
+        async with open_bypass_session() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record is not None
+            assert record.status == ExecutionStatus.ABORTED.value
+            assert record.pass_flag is not True
+        assert await _child_counts(execution_id) == {"judge": 0, "fact": 0, "turn": 0}
+        await release_slots(claim, "worker-A")
+    finally:
+        if task_id is not None and original_limit is not None:
+            await _restore_project_concurrency(task_id, original_limit)
+        await _cleanup(task_id, case_ids)
+
+
+async def _run_with_fake_execute(
+    monkeypatch: pytest.MonkeyPatch,
+    task_id: int,
+    *,
+    worker_id: str,
+    sleep_seconds: float = 30.0,
+) -> tuple[WorkerRunner, asyncio.Task[None], dict[str, float]]:
+    """启动一个 Worker 抢占并「长时间执行」用例，记录执行协程被取消的时刻。"""
+    async def _fake_snapshot(case_id: int) -> tuple[dict[str, Any], int]:
+        return {"case_type": "SINGLE", "query": f"wp02-{case_id}", "case_id": case_id}, 1
+
+    monkeypatch.setattr(scheduler_module.scheduler, "_load_case_snapshot", _fake_snapshot)
+    timeline: dict[str, float] = {}
+
+    async def fake_execute(self: Any, **kwargs: Any) -> int:
+        timeline["started"] = time.monotonic()
+        try:
+            await asyncio.sleep(sleep_seconds)
+        except asyncio.CancelledError:
+            timeline["cancelled_at"] = time.monotonic()
+            raise
+        return int(kwargs["execution_id"])
+
+    monkeypatch.setattr(queue_module.CaseExecutor, "execute", fake_execute)
+    runner = WorkerRunner(worker_id=worker_id, stage_filter="DEV", max_concurrency=1, register=False)
+    wait = asyncio.create_task(runner.run())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "started" not in timeline:
+        await asyncio.sleep(0.05)
+    assert "started" in timeline, "Worker 未在 10s 内开始执行用例"
+    return runner, wait, timeline
+
+
+async def test_p1_01_abort_cancels_inflight_execution_within_3s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """生产模式 abort 后 3s 内取消在途执行协程，执行终态保持 ABORTED，汇总与明细一致。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+    runner: WorkerRunner | None = None
+    wait: asyncio.Task[None] | None = None
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(1)
+        original_limit = await _bump_project_concurrency(task_id)
+        assert await request_task_start(task_id) is True
+        runner, wait, timeline = await _run_with_fake_execute(
+            monkeypatch, task_id, worker_id="slow-worker"
+        )
+        records = await _executions(task_id)
+        assert records[0].status == ExecutionStatus.RUNNING.value
+        assert records[0].claimed_by_worker_id == "slow-worker"
+
+        abort_at = time.monotonic()
+        await scheduler_module.scheduler.abort(task_id)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and "cancelled_at" not in timeline:
+            await asyncio.sleep(0.05)
+        assert "cancelled_at" in timeline, "abort 后 3s 内未取消在途执行协程"
+        assert timeline["cancelled_at"] - abort_at < 3.0
+
+        # Worker 收口：执行终态保持 ABORTED，不被晚到的 _mark_* 覆盖。
+        task = await _wait_task_status(task_id, "ABORTED", timeout=10)
+        assert task.control_state == "ABORTED"
+        assert await control_store.get_state(task_id) == "ABORTED"
+        async with SessionLocal() as db:
+            fresh = await db.get(BatchTask, task_id)
+            assert fresh is not None
+            assert fresh.finished_at is not None
+            assert int(fresh.pass_count or 0) == 0
+            assert int(fresh.fail_count or 0) == 0
+            assert int(fresh.total_cases or 0) == 1
+        records = await _executions(task_id)
+        assert [record.status for record in records] == [ExecutionStatus.ABORTED.value]
+        assert records[0].pass_flag is not True
+    finally:
+        if runner is not None:
+            await runner.stop()
+        if wait is not None:
+            await asyncio.wait_for(asyncio.shield(wait), timeout=15)
+        if task_id is not None and original_limit is not None:
+            await _restore_project_concurrency(task_id, original_limit)
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p0_03_lease_renew_failure_cancels_inflight_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """续租失败（租约已被回收）时立即取消在途执行，而非仅打 warning 后继续跑。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_limit: int | None = None
+    runner: WorkerRunner | None = None
+    wait: asyncio.Task[None] | None = None
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    monkeypatch.setattr(settings, "case_lease_renew_seconds", 1.0)
+
+    async def fake_renew(_execution_id: int, _worker_id: str) -> bool:
+        return False
+
+    monkeypatch.setattr(queue_module, "renew_lease", fake_renew)
+    try:
+        task_id, case_ids = await _create_case_and_task(1)
+        original_limit = await _bump_project_concurrency(task_id)
+        assert await request_task_start(task_id) is True
+        runner, wait, timeline = await _run_with_fake_execute(
+            monkeypatch, task_id, worker_id="lost-worker"
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "cancelled_at" not in timeline:
+            await asyncio.sleep(0.05)
+        assert "cancelled_at" in timeline, "续租失败后未取消在途执行协程"
+        # 被取消的执行不得被 Worker 改写为 ERROR/ABORTED：仍由租约回收方决定其去向。
+        await asyncio.sleep(0.3)
+        records = await _executions(task_id)
+        assert records[0].status == ExecutionStatus.RUNNING.value
+        assert records[0].claimed_by_worker_id == "lost-worker"
+    finally:
+        if runner is not None:
+            await runner.stop()
+        if wait is not None:
+            await asyncio.wait_for(asyncio.shield(wait), timeout=15)
+        if task_id is not None and original_limit is not None:
+            await _restore_project_concurrency(task_id, original_limit)
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_01_claim_batch_skips_tasks_with_abort_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """claim_batch 不再抢占已 ABORTING / ABORTED 任务的 QUEUED 用例。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(2)
+        assert await request_task_start(task_id) is True
+
+        # DB 控制位 ABORTING
+        await _set_task(task_id, control_state="ABORTING")
+        assert await claim_batch("abort-skim", stage_filter="DEV", limit=5, task_ids=[task_id]) == []
+        # DB 仍 RUNNING，但控制位（Redis）已带终止意图
+        await _set_task(task_id, control_state="RUNNING")
+        await control_store.set_state(task_id, "ABORTING")
+        assert await claim_batch("abort-skim", stage_filter="DEV", limit=5, task_ids=[task_id]) == []
+        # 任务已终止
+        await control_store.set_state(task_id, "RUNNING")
+        await _set_task(task_id, status="ABORTED", control_state="ABORTED")
+        assert await claim_batch("abort-skim", stage_filter="DEV", limit=5, task_ids=[task_id]) == []
+
+        statuses = [record.status for record in await _executions(task_id)]
+        assert statuses == ["QUEUED", "QUEUED"]
     finally:
         await _cleanup(task_id, case_ids)
