@@ -9,16 +9,17 @@
 
 | 项 | 值 |
 | :--- | :--- |
-| 远程主机 | `42.192.113.96`（SSH 端口 `443`） |
+| 远程主机 | `42.192.113.96` |
 | 部署目录 | `/opt/billing-qa-e2e` |
 | 运行版本 | `v2.0.0-rc4` |
-| 访问方式 | 本地 SSH 隧道：`http://127.0.0.1:18080` |
-| 健康检查 | `GET http://127.0.0.1:18080/health` |
+| 公网访问 | `http://42.192.113.96/`（前端绑定 `0.0.0.0:80`） |
+| 健康检查 | `GET http://42.192.113.96/health` |
 
-本地隧道（如已断开）：
+如需仅本机安全访问，可走 SSH 隧道（远端前端端口为 80）：
 
 ```powershell
-python C:\Users\l30013931\AppData\Local\Temp\opencode\tunnel.py 18080 8080
+python C:\Users\l30013931\AppData\Local\Temp\opencode\tunnel.py 18080 80
+# 然后访问 http://127.0.0.1:18080
 ```
 
 演示账号由验收环境创建，**不要把生产密码写进仓库或镜像**；请向部署负责人获取。
@@ -155,7 +156,7 @@ ssh -p 443 -i $env:USERPROFILE\.ssh\id_rsa root@42.192.113.96 "echo OK"
 1. 校验 Git 工作区干净；
 2. `git archive` 打包当前 HEAD（不含 `.env.docker`）；
 3. `scp` 上传到远端部署目录；
-4. 远端备份并恢复 `.env.docker`，解包源码；
+4. 远端备份并恢复 `.env.docker` 与 `deploy/nginx/upstream_api.inc`，解包源码；
 5. 执行 `bash -n deploy/scripts/release.sh`；
 6. 执行 `release.sh deploy`；
 7. `curl /health` 验证。
@@ -172,6 +173,7 @@ ssh -p 443 -i $env:USERPROFILE\.ssh\id_rsa root@42.192.113.96 "echo OK"
 | `-IdentityFile` | `~/.ssh/id_rsa` | 私钥 |
 | `-Build` | 关闭 | 是否远端构建镜像 |
 | `-Demo` | 开启 | 是否叠加 demo compose |
+| `-HealthUrl` | `http://127.0.0.1/health` | 发布后健康检查地址 |
 | `-NoDeploy` | 关闭 | 只校验不部署 |
 
 ### 4.3 生产建议

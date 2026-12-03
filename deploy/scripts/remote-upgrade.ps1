@@ -25,6 +25,7 @@ param(
     [string]$IdentityFile = (Join-Path $HOME ".ssh\id_rsa"),
     [switch]$Build,
     [bool]$Demo = $true,
+    [string]$HealthUrl = "http://127.0.0.1/health",
     [switch]$NoDeploy
 )
 
@@ -80,13 +81,15 @@ $remoteScript = @"
 set -euo pipefail
 cd "$RemoteDir"
 cp .env.docker /tmp/bqb-env.backup
+cp deploy/nginx/upstream_api.inc /tmp/bqb-upstream.backup
 tar xzf src.tar.gz
 rm -f src.tar.gz
 cp /tmp/bqb-env.backup .env.docker
+cp /tmp/bqb-upstream.backup deploy/nginx/upstream_api.inc
 chmod 600 .env.docker
 bash -n deploy/scripts/release.sh
 $deployLine
-curl -fsS http://127.0.0.1:8080/health
+curl -fsS "$HealthUrl"
 "@
 
 Write-Host "[INFO] 远端解包并执行..."
