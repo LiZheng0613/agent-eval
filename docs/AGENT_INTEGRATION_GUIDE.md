@@ -1,7 +1,7 @@
 # Agent 真实报文对接配置指南
 
 > 适用场景：被测 Agent 平台「先取 conversationId → 首轮对话 → 回填 sessionid → 后续多轮」的对接方式。
-> 平台版本：包含 `timestamp_iso` 运行时变量、环境级 Basic 鉴权、前置接口 `extract` 多字段提取（迁移 `a6c9e3f8b2d5`）。
+> 平台版本：包含 `timestamp_iso` 运行时变量、环境级 Basic 鉴权、mTLS（`c5d9e2f7a1b3`）、前置接口 `extract` 多字段提取（Basic 鉴权迁移 `a6c9e3f8b2d5`）。
 > 本地 Mock 已内置等价接口，可按本文先离线跑通再切换真实环境。
 
 ---
@@ -50,7 +50,7 @@
 
 ## 2. 环境配置
 
-进入「设置 → 环境」，新建或编辑环境。
+进入「环境与模型 → 执行环境」，新建或编辑环境。
 
 ### 2.1 基础字段
 
@@ -264,7 +264,7 @@ SSE 帧序保留（`$._frames`）；命中轨迹写入执行记录「原始报�
 
 - 用例抽屉「请求变量」支持按行或 JSON 编辑；
 - **会话方式由执行环境统一决定**，用例上不再提供选择项；
-- 运行时保留字（`query` / `session_id` / `history` / `history_text` / `turn` / `timestamp_iso`）不能出现在请求变量里。
+- 运行时保留字（`query` / `history` / `history_text` / `turn` / `timestamp_iso`）不能出现在请求变量里；`session_id` 不是保留字，但运行时会用会话实际值覆盖同名变量。
 
 ---
 
@@ -304,7 +304,7 @@ Mock 已内置等价接口（启动 `uvicorn mock_servers.target_api:app --port 
 | `POST /api/v1/agent/chat` | 校验 Basic 头；`message.sessionid` 为空视为首轮并生成 `sessionid`；回显 `received` |
 
 > 内置演示环境 **`QA-MOCK-JSON`** 已按本文配置好（Agent 报文、Basic 鉴权、前置 `conversationId`、时间戳），
-> 61 条演示用例默认绑定该环境，可直接执行或调试验证。
+> 68 条 `ACTIVE` 演示用例默认绑定该环境（另有 1 条绑定已停用环境），可直接执行或调试验证。
 
 手工验证命令（PowerShell）：
 
@@ -361,4 +361,4 @@ Mock 环境下：
 - mTLS 客户端证书、私钥与私钥口令同样加密存储，接口只返回布尔标记，临时文件在适配器关闭后清理；
 - Trace 与预览中的 `Authorization` 头均按敏感头掩码为 `***`；
 - 前置接口每次执行调用一次；批量任务并发执行时，每条执行互相独立，`conversationId` 不共享；
-- 其他部署环境升级后需执行一次 `alembic upgrade head`（新增 `environment.basic_auth`、`environment.mtls`）。
+- 其他部署环境升级后需执行一次 `alembic upgrade head`（会应用 `environment.basic_auth`、`environment.mtls` 及后续迁移）。

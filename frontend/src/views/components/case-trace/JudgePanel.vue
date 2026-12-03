@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 判分页：与 design/case-turn-flow-final.html 的 renderJudge 一一对应。
+ * 判分页：与 docs/design/case-trace/case-turn-flow-final.html 的 renderJudge 一一对应。
  *
  * 数据口径：
  * - 轮次级分数 / 四维 / 归因 / 契约命中若后端提供（judge_score 等可选字段）则逐轮展示；

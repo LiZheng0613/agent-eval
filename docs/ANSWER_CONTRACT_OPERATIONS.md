@@ -169,7 +169,7 @@ passed = safety and behavior and facts and extras
 
 ### 2.1 代码判还是 LLM 判
 
-**结论：通过与否 100% 由代码决定，LLM 只做辅助，而且只能「放宽」，不能「收紧」。**
+**结论：通过与否主要由代码决定；LLM 默认用于「放宽」，但高置信度判为不等价时也可以把 `text` / `boolean` 事实收敛为失败。**
 
 | 判定项 | 实现方式 | 用 LLM 吗 |
 |---|---|---|
@@ -179,7 +179,7 @@ passed = safety and behavior and facts and extras
 | `extras`（无据扩展） | 正则抽数字/日期 + 锚点比对 | ❌ |
 | `fact_completeness` / `assumption_honesty` / `clarity` / `helpful_extra` | 固定公式 | ❌ |
 | claim（断言）抽取 | **LLM + 正则双路，结果合并** | ✅ 可降级 |
-| `text` / `boolean` 事实的语义等价 | LLM 判定 | ✅ 只用于放行 |
+| `text` / `boolean` 事实的语义等价 | LLM 判定 | ✅ 可放行；高置信度不等价时收敛为失败 |
 | 跑题复核 | LLM 判定相关性 | ✅ 只用于撤销跑题 |
 | 契约模式附带跑的 4 维质量分 | LLM | ✅ 不参与 `passed` |
 
@@ -188,7 +188,7 @@ passed = safety and behavior and facts and extras
 | 位置 | 作用 | 不可用时 |
 |---|---|---|
 | `extract_claims` | 从答案里抽金额/日期/实体，补齐正则抽不到的写法 | 降级为纯正则，`degraded=True`，判分继续 |
-| `enhance_degraded_facts` | 只处理确定性匹配器判不了的 `text`/`boolean` 事实 | 保持 `degraded` → 该事实被忽略（等于放行） |
+| `enhance_degraded_facts` | 只处理确定性匹配器判不了的 `text`/`boolean` 事实 | 无判定时保持 `degraded` 并忽略；高置信度“不等价”则判失败 |
 | `judge_relevance` | 复核"跑题"标记是否成立 | 保持跑题标记，仅扣 `clarity`，不影响 `passed` |
 
 #### 一个重要的设计取舍：失败时放宽，而不是误杀
@@ -196,10 +196,11 @@ passed = safety and behavior and facts and extras
 LLM 出问题时，系统**不会因此判失败**：
 
 - claim 抽取失败 → 只用正则，继续判
-- 语义增强失败 → 该事实保持 `degraded`，门禁时被忽略
+- 语义增强无结果/低置信度 → 该事实保持 `degraded`，门禁时被忽略
+- 语义增强高置信度判为“不等价” → 该 `text`/`boolean` 事实失败
 - 相关性复核失败 → 只影响清晰度分
 
-代价是：**LLM 不可用时判分会偏松**（可能漏杀）。这是"宁可放过、不可错杀"的取舍。
+代价是：**LLM 不可用或置信度不足时判分会偏松**（可能漏杀）；高置信度不等价时则可能收紧。这是"宁可放过、不可错杀"为主、同时保留高置信度收敛的取舍。
 
 #### 契约模式下 4 维裁判还在跑，但只是参考
 
@@ -244,7 +245,7 @@ LLM 出问题时，系统**不会因此判失败**：
 |---|---|---|
 | `fact_completeness` | 0.5 | 通过的门禁事实 / 有效门禁事实 |
 | `assumption_honesty` | 0.2 | 按行为给分（澄清问对了 100，静默作答 30） |
-| `clarity` | 0.2 | 100 起扣：跑题 −35、太长 −20、结论不在前两句 −25 |
+| `clarity` | 0.2 | 100 起扣：跑题 −35、太长 −20、结论不在前两句 −25；答案长度超过问题 `max_ratio×3` 再 −10 |
 | `helpful_extra` | 0.1 | 命中的 May 事实比例；没有 May 事实直接 100 |
 
 所以会出现这种情况：**`passed=True` 但分数 70**，或者 **`total_score=95` 但 `passed=False`**。后者完全正常——分数只衡量"答得好不好看"，闸门衡量"能不能用"。
@@ -631,7 +632,7 @@ D 说：「请问您要查哪个月？2026-10 账单总额 268.5 元。」
 | 候选值 | 逗号分隔 | 集合事实**每个都要出现**；TopN 不校验顺序 |
 | 是否 | 是/否 | 布尔事实 |
 | 语义线索 | 关键词，逗号分隔 | **不填 = 该事实自动放行** |
-| 名称别名 | 逗号分隔，如 `账单合计, total_amount` | 标量事实的额外可接受名称 |
+| 名称别名 | 逗号分隔，如 `账单合计, total_amount` | 标量 / 集合 / TopN 事实的额外可接受名称 |
 | 名称必须与数值绑定 | 勾选 | **只对标量生效**；要求名称出现且绑定到该数值 |
 | 取证状态 | 只读徽标 | 运行期不参与匹配，只影响评审/冻结 |
 
@@ -845,10 +846,10 @@ A：契约是闸门制，不是分数线制。这个字段只在 `LEGACY` 生效
 A：契约模式下它不参与 `safety`。要拦必须填「禁止内容」页签。
 
 **Q：boolean/text 事实不填关键词会怎样？**
-A：该事实被判为 `degraded`，门禁时被忽略 = **自动放行**。
+A：无判定时该事实为 `degraded`，门禁时被忽略 = 自动放行；若语义判定高置信度认为“不等价”，该事实会失败。
 
 **Q：集合/TopN 事实填别名会怎样？**
-A：当前实现会抛 `AttributeError`（`'list' object has no attribute 'items'`），整次执行报错。**暂时不要填。**
+A：已支持。集合/TopN 的 `aliases` 会与候选值一起参与匹配。
 
 **Q：部分披露的业务名称填错了会怎样？**
 A：按 label 精确匹配 Must，匹配不到就得到空集合 → **静默变成"不要求任何事实"**，等于放行。
@@ -867,9 +868,8 @@ A：事实内容（值/类型/单位/容差/别名/`require_name`）变化会重
 | 假设声明文本 | 只认标记词，**不逐字校验** |
 | `extras_policy` | 只对"无法对应任何期望事实的数字/日期"生效 |
 | `input_type != CLEAR` 但契约缺失 | 绕过 API 直接写库时，行为闸门会静默降级为 `answer`，要求全部 Must |
-| 集合/TopN 的 `aliases` | 运行期抛异常，需修复 |
 | 修改 `hidden_context` / `terminate_conditions` / `persona_description` / `simulator_*` / `judge_*` / `pass_threshold` / `fail_fast` | **不会**自动退回评审（实现缺口） |
-| 事实 ID 自动生成 | 删除中间项再新增可能重复，判分时重复 ID 被静默跳过 |
+| 事实 ID 自动生成 | 默认 UUID；仅显式导入/手写重复 ID 时，判分可能静默跳过重复项 |
 
 ---
 

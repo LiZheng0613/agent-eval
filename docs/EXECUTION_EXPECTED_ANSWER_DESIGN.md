@@ -2,11 +2,11 @@
 
 > 关联页面：`/trace?execution=<id>`（`frontend/src/views/TraceView.vue` → `frontend/src/views/components/CaseTraceInspector.vue`）
 >
-> 设计稿：`docs/design/expected-answer/`（方案 C 三张分类型设计 + 可交互 HTML；A/B/D 备选保留）
+> 设计稿：`docs/design/expected-answer/`（方案 C 的 C1/C2/C3 可交互 HTML；A/B/D 旧备选稿已清理）
 >
 > 结论：**采用方案 C「对照模式」**，按单轮 / 静态多轮 / 动态多轮分别设计。**不需要改后端**：执行详情接口已经返回执行时的 `case_snapshot`，期望答案、Must/May 事实、判分规则、隐藏信息与轮次规则都在里面，缺的是前端的解析与呈现。
 >
-> 实现状态：C1 / C2 / C3 前端已落地（`ExpectedDiffView.vue` + `expectation.ts` + `textDiff.ts`），进入「对话轮次」时默认展示**对话流**，需要比对时手动切到「对照模式」。效果截图见 `impl-c1-single-turn.png`、`impl-c2-static-multi.png`、`impl-c3-dynamic-multi.png`；回归用例见 `frontend/e2e/expected-answer*.spec.ts`。
+> 实现状态：当前页面通过 `TurnCompare.vue` 提供「对话 / 对照」切换，已支持单轮/多轮期望与事实对照；`ExpectedDiffView.vue` 及其 C1/C2/C3 分屏组件是未接入的完整设计稿，C2 轮次导航/折叠与 C3 释放进度/终止诊断尚未按本设计落地。回归用例见 `frontend/e2e/expected-answer*.spec.ts`。
 
 ---
 
@@ -95,69 +95,9 @@ response_contract, as_of, grading_mode, ...
 
 ---
 
-## 4. 四版方案
-
-### 方案 A · 轮次内嵌对照（成本最低）
-
-![方案 A](design/expected-answer/a-turn-inline.png)
-
-**交互**
-
-- 每轮对话下方新增一张浅靛色「期望答案」卡片。
-- 卡片包含：来源徽标（用例快照 v12）、期望文本、差异数量、Must 事实 chips、复制按钮。
-- 期望文本里与回复不一致的金额用琥珀色标出；右侧回复里错误值用红色标出。
-- 点击「在回复中定位差异」滚动并聚焦对应文本。
-
-**优点**
-
-- 零学习成本，打开页面即可看到。
-- 不改页面结构，只扩展轮次卡片，移动端同样成立。
-- 多轮用例天然一轮一张，不需要额外的轮次切换器。
-
-**缺点**
-
-- 长对话/长答案会把页面拉长。
-- 期望与回复是上下两块，严格来说不是逐句 diff，仍需眼球来回扫。
-- 多轮期望与回复错位时，阅读负担比左右分栏大。
-
-**成本**：前端约 1 人日（卡片组件 + 快照解析 + 复制）。
-
-**适用**：第一期快速止血；或者作为「对照模式」之外的默认阅读视图。
-
----
-
-### 方案 B · 顶部常驻预期条
-
-![方案 B](design/expected-answer/b-sticky-banner.png)
-
-**交互**
-
-- 在对话区顶部（页签下方）固定一条期望答案，滚动时吸顶。
-- 右侧同步展示 Must 事实命中情况。
-- 多轮用例提供 T1 / T2 / T3 切换；点击轮次内的「该轮预期」可定位。
-- 轮次卡片本身保持现状，不重复长文本。
-
-**优点**
-
-- 长对话下始终可见，不用来回滚动。
-- 只维护一份期望，避免多轮重复。
-- 吸顶条实现独立，容易与方案 A 组合。
-
-**缺点**
-
-- 期望在顶部、回复在下方，视线跨度大。
-- 一次只能看一轮的期望，多轮并排比较较弱。
-- 吸顶会占用垂直空间，屏幕小时压迫内容。
-
-**成本**：前端约 1.5 人日（吸顶 + 轮次切换 + 多轮映射）。
-
-**适用**：长对话巡检；不建议作为唯一方案。
-
----
+## 4. 方案选择
 
 ### 方案 C · 左右分栏差异对照（已选定）
-
-![方案 C · 单轮](design/expected-answer/c1-single-turn.png)
 
 **交互**
 
@@ -188,36 +128,7 @@ response_contract, as_of, grading_mode, ...
 
 ---
 
-### 方案 D · 右侧预期侧栏
-
-![方案 D](design/expected-answer/d-side-panel.png)
-
-**交互**
-
-- 页面右侧固定 320–340px 侧栏，包含：期望答案、Must 事实、May 事实、判分规则、复制。
-- 切换「裁判明细 / 契约判分 / 用例快照」时侧栏保持展开。
-- 对话中的「期望」徽标可把侧栏定位到对应轮次。
-- 窄屏折叠为抽屉，由右侧悬浮「期望」按钮唤出。
-
-**优点**
-
-- 不打断现有对话布局，改动集中在布局层。
-- 跨页签常驻：看裁判理由时仍能对照期望，这是 A/B/C 不具备的。
-- 结构化事实与规则有足够纵向空间展示。
-
-**缺点**
-
-- 挤压主内容宽度；1280 及以下屏幕会明显局促。
-- 期望与实际仍是左右远距离，不是逐句 diff。
-- 侧栏与「契约判分」页签内容有重复，需要明确分工。
-
-**成本**：前端约 2 人日（布局 + 折叠 + 跨页签状态）。
-
-**适用**：宽屏（≥1440）、以事实核查为主的评审场景。
-
----
-
-### 4.5 方案 C 分类型设计（已选定）
+### 4.1 方案 C 分类型设计（已选定）
 
 三种用例共用同一套外壳，只在「对照范围」和「主视图」上分叉：
 
@@ -230,8 +141,6 @@ response_contract, as_of, grading_mode, ...
 
 #### C1 · 单轮（SINGLE）
 
-![C1 单轮](design/expected-answer/c1-single-turn.png)
-
 - **对照范围**：唯一一轮，不需要轮次导航。
 - **主视图**：期望答案 ↔ 客服最终回复，逐句对齐；金额/日期/手机号按 token 高亮。
 - **期望来源**：`expected_answer`；缺失时用 `answer_envelope.must` 生成事实清单。
@@ -241,8 +150,6 @@ response_contract, as_of, grading_mode, ...
 - **适用**：SINGLE 用例、答案契约用例。
 
 #### C2 · 静态多轮（STATIC_MULTI）
-
-![C2 静态多轮](design/expected-answer/c2-static-multi.png)
 
 - **对照范围**：一轮一个期望，按 `turn_index` 对齐。
 - **轮次导航**：顶部 `T1 / T2 / T3` + 状态点 + 规则通过数；当前轮高亮。轮次多时横向滚动，支持键盘 `←/→` 切换。
@@ -258,8 +165,6 @@ response_contract, as_of, grading_mode, ...
 - **实现依据**：运行时每轮已有 `turn.rule_check.checks`（期望/实际/是否通过），优先直接消费，避免前端重算规则。
 
 #### C3 · 动态多轮（DYNAMIC_MULTI）
-
-![C3 动态多轮](design/expected-answer/c3-dynamic-multi.png)
 
 - **核心判断**：动态多轮没有固定逐轮答案，**不能做逐字 diff**，否则会把「合理的追问」误判成差异。改为「测试设计 ↔ 执行轨迹」的过程对照。
 - **左栏 · 测试设计（期望）**：
@@ -311,19 +216,10 @@ response_contract, as_of, grading_mode, ...
 1. 只有 C 能直接回答「具体差在哪」，而不是把两段文字摆在一起。
 2. 三种用例共用外壳，交互一致；差异点集中在「对照范围」与「主视图」，维护成本可控。
 3. 静态多轮有明确的逐轮期望，动态多轮没有；C 用「轮次导航」和「设计/轨迹对照」分别处理，避免用一种 diff 硬套所有类型。
-4. A/B/D 仍有价值，但不作为主路径：
+4. A/B/D 仍有参考价值，但不作为主路径：
    - A 可作为「对话流」默认视图的轻量补充（后续可选）。
    - B 的吸顶行为可并入 C 的摘要条。
    - D 的侧栏可作为 ≥1440 宽屏的增强，不阻塞 C。
-
-**落地节奏**
-
-| 阶段 | 内容 | 验收 |
-| --- | --- | --- |
-| P1 | C1 单轮：对照模式 + 逐句 diff + 事实表 | 单轮失败用例 1 屏内说清差异 |
-| P2 | C2 静态多轮：轮次导航 + 折叠 + 会话级期望 + 规则生成 | 多轮可逐轮切换，不丢会话级口径 |
-| P3 | C3 动态多轮：设计/轨迹对照 + 释放进度 + 终止诊断 + 最终答案 diff | 能区分「目标未达成」与「目标达成但数值错」 |
-| P4（可选） | C 的窄屏适配（上下堆叠）、D 的宽屏侧栏 | 1280 及以下可用 |
 
 > 不建议只做 B：它把期望和回复拉得太远，无法回答「具体差在哪」。
 
@@ -447,96 +343,28 @@ Must 事实 2/3 命中
 
 ---
 
-## 8. 落地计划
+## 8. 前端实现映射
 
-### 8.1 组件拆分
+当前实际接入：
 
 | 文件 | 职责 |
 | --- | --- |
-| `frontend/src/utils/expectation.ts` | 快照解析、类型分派（SINGLE / STATIC / DYNAMIC）、轮次匹配、空状态 |
-| `frontend/src/utils/textDiff.ts` | 实体抽取、句子对齐、字符级高亮、差异摘要 |
-| `frontend/src/components/expected/ExpectedDiffShell.vue` | 共用外壳：工具栏、摘要条、图例、复制 |
-| `frontend/src/components/expected/SingleTurnDiff.vue` | C1：单轮逐句对照 + 事实表 |
-| `frontend/src/components/expected/StaticMultiDiff.vue` | C2：轮次导航、折叠、规则生成、会话级期望 |
-| `frontend/src/components/expected/DynamicMultiDiff.vue` | C3：测试设计/执行轨迹、释放进度、终止诊断、最终答案 diff |
-| `frontend/src/views/components/CaseTraceInspector.vue` | 接入视图切换与三类分派 |
+| `frontend/src/views/components/CaseTraceInspector.vue` | 「对话 / 对照」切换与渲染入口 |
+| `frontend/src/views/components/case-trace/TurnCompare.vue` | 实际对照卡片：逐轮展示期望数值/事实与实际值差异 |
+| `frontend/src/views/components/case-trace/model.ts` | 轮次视图模型、期望/实际值、判分与阈值解析 |
 
-### 8.2 改动点
+设计稿但未接入：
 
-1. `CaseTraceInspector.vue` 的「对话轮次」工具栏增加 `对话流 / 对照模式` 分段控件；只在 `turns` 页签生效。
-2. 对照模式内按 `case_type` 分派：
-   - `SINGLE` → `SingleTurnDiff`
-   - `STATIC_MULTI` → `StaticMultiDiff`
-   - `DYNAMIC_MULTI` → `DynamicMultiDiff`
-3. 静态多轮：
-   - 用 `turn.turn_index` 匹配 `snapshot.turns`；
-   - 优先读取每轮 `rule_check.checks`，不重复计算规则；
-   - 无自然语言期望时，用 `turns[i].expected_rules` 生成，并带 `规则生成` 来源；
-   - 已通过轮次折叠；`fail_fast` 未执行轮次显示「未执行」。
-4. 动态多轮：
-   - `hidden_context` 与 `turn.hidden_context_released` 按 `key` 匹配，计算释放进度；
-   - 读取 `simulator_status` / `termination_status` 做终止诊断；
-   - 只对最后 / 终止轮做实体级文本 diff；
-   - 复用现有 `sessionChain` 做会话一致性提示。
-5. `src/types.ts` 增加 `CaseSnapshot` 窄类型（含 `turns`、`hidden_context`、`answer_envelope`），替换 `Record<string, unknown>` 的直接取值。
-6. 不新增依赖；沿用 Tailwind 主题（`brand` / `line` / `canvas` / `tile`）。
-7. 不改后端、不改判分：全部数据来自现有 `ExecutionDetail.case_snapshot` 与 `turns[].rule_check` / `hidden_context_released`。
-
-### 8.3 测试
-
-- 纯函数单测（建议引入 Vitest，或先用 Playwright 页面断言）：
-  - 三类用例的期望解析（`TURN` / `TURN_SET` / `SESSION`）
-  - 静态多轮：`turn_index` 越界 / 缺省 / 轮次数不一致 / `fail_fast` 未执行
-  - 静态多轮：仅有 `expected_rules` 时的规则生成结果与来源标记
-  - 动态多轮：`hidden_context` 与 `hidden_context_released` 的 key 匹配、漏释放、重复释放
-  - 金额容差、千分位、`¥` / `元`、全角数字
-  - 空 `expected_answer` + 有 Must 事实
-  - 长文本截断
-- Playwright：
-  - 单轮：打开失败执行，断言差异数量、`≠` 行、事实表
-  - 静态多轮：切换 T1/T2，断言折叠摘要与当前轮差异；规则生成徽标可见
-  - 动态多轮：断言释放进度（1/2）、`GIVE_UP`、最终答案差异、事实 0/3
-  - 复制按钮内容等于快照文本
-- 无障碍：Tab 可切换视图；轮次导航可用 `←/→`；差异摘要 `aria-live="polite"`；颜色 + 符号双编码。
-
-**已补充的回归用例**
-
-| 文件 | 覆盖 |
+| 文件 | 职责 |
 | --- | --- |
-| `frontend/e2e/expected-answer.spec.ts` | 默认对话流、单轮对照、静态多轮轮次切换/只看差异、动态多轮释放进度与实体级 diff |
-| `frontend/e2e/expected-answer-utils.spec.ts` | `diffText` 句子对齐与扩展行、`entityDiff` 账期/金额/项数/手机号、只看差异过滤 |
-| `frontend/e2e/expected-answer.fixtures.ts` | 三类执行的固定响应；通过 `page.route` 拦截 API，不依赖后端 |
+| `frontend/src/components/expected/ExpectedDiffView.vue` | C1/C2/C3 分屏外壳与分派 |
+| `frontend/src/components/expected/ExpectedFactTable.vue` | 事实对照表 |
+| `frontend/src/components/expected/ExpectedRuleTable.vue` | 规则对照表 |
+| `frontend/src/utils/expectation.ts` | 快照解析、类型分派、轮次匹配、事实与规则行生成 |
+| `frontend/src/utils/textDiff.ts` | 实体抽取、句子对齐、字符级高亮、只看差异过滤 |
 
-运行方式（只需前端 dev server）：
+关键约束：
 
-```powershell
-cd frontend
-npx playwright test e2e/expected-answer-utils.spec.ts e2e/expected-answer.spec.ts
-```
-
-### 8.4 上线顺序
-
-| 阶段 | 内容 | 验收 |
-| --- | --- | --- |
-| P1（1–1.5 天） | C1 单轮：对照模式 + 逐句 diff + 事实表 | 单轮失败用例 1 屏内说清差异 |
-| P2（1.5–2 天） | C2 静态多轮：轮次导航 + 折叠 + 规则生成 + 会话级期望 | 多轮可逐轮切换，不丢会话级口径 |
-| P3（2 天） | C3 动态多轮：设计/轨迹对照 + 释放进度 + 终止诊断 + 最终答案 diff | 能区分「目标未达成」与「目标达成但数值错」 |
-| P4（可选） | 窄屏上下堆叠、D 宽屏侧栏、A 轻量内嵌 | 1280 及以下可用；宽屏增强 |
-
-### 8.5 衡量指标
-
-- 从进入执行详情到看见期望答案的点击数：目标 0 次（当前 ≥2 次）。
-- 期望答案曝光率：执行详情 PV 中展示到期望卡片的比例。
-- 失败用例复盘时长（可用页面停留 + 跳转次数估算）。
-- 用户反馈：「还需要回用例详情比对」的反馈数降到 0。
-
----
-
-## 9. 待确认
-
-1. **默认视图（已确认）**：进入「对话轮次」默认停在「对话流」，需要时手动切到「对照模式」；切换执行记录时也回到对话流。
-2. **静态多轮的规则生成**：演示数据里多轮 `turns[]` 只有 `expected_rules`、没有 `expected_answer`。是否接受「由规则生成期望并标注来源」作为默认降级？（建议接受；否则需补用例数据）
-3. **动态多轮的展示密度**：左栏已展示完整「用户目标 + 人设」，是否需要默认折叠人设与初始提问，只留目标/隐藏信息/终止条件？
-4. **扩展内容**：实际回复中期望之外的内容，是否默认计入差异？（建议按 `extras_policy`：`strict` 标黄计数，`lenient` 仅展示不计数）
-5. **是否复用 Excel 导出**：本期只做页面；后续可把同一份 diff 结果复用到执行结果导出。
-6. **历史数据**：极老执行若 `case_snapshot` 为空，是否回退读当前用例？（建议不读，明确提示「快照缺失」，避免误判）
+- 不改后端判分；全部数据来自现有 `ExecutionDetail.case_snapshot` 与 `turns[].rule_check` / `hidden_context_released`。
+- 缺失字段显示 `—` 或明确降级说明，不伪造逐轮分数与事实。
+- E2E：`frontend/e2e/expected-answer.spec.ts`、`expected-answer-utils.spec.ts`、`expected-answer.fixtures.ts`。

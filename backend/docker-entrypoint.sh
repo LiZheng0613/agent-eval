@@ -17,6 +17,14 @@ validate_prod_security() {
             echo "[ERROR] 生产环境 API_WORKERS>1 时禁止 INLINE_WORKER_ENABLED=true：会绕过 Worker 池配额与软排空。" >&2
             exit 1
         fi
+        if [ -n "${DEFAULT_PROJECT_CODE:-}" ]; then
+            echo "[ERROR] 生产环境禁止配置 DEFAULT_PROJECT_CODE：会导致缺 Header 请求回退到默认项目。" >&2
+            exit 1
+        fi
+        if [ "${MCP_ALLOW_DEV_BYPASS:-false}" = "true" ]; then
+            echo "[ERROR] 生产环境禁止开启 MCP_ALLOW_DEV_BYPASS：MCP 必须使用项目级 PAT。" >&2
+            exit 1
+        fi
     fi
 }
 
@@ -35,7 +43,12 @@ from billing_qa.core.config import settings
 
 timeout = int(sys.argv[1])
 probe_mode = sys.argv[2]
-target = make_url(settings.sync_database_url).set(drivername="postgresql")
+raw_url = (
+    settings.sync_migration_database_url
+    if probe_mode == "init"
+    else settings.sync_database_url
+)
+target = make_url(raw_url).set(drivername="postgresql")
 candidates = [target.render_as_string(hide_password=False)]
 if probe_mode == "init":
     # init-db / init-demo 阶段目标库可能尚未创建，允许回退探测维护库

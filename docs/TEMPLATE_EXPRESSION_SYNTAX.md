@@ -25,7 +25,7 @@
 - 变量名规则：`[A-Za-z_][A-Za-z0-9_]*`
 - 花括号内允许空白：`{{ userid }}` 与 `{{userid}}` 等价
 - **整值占位符保留原始类型**：值恰好是 `{{history}}` 时，得到的是对象 / 数组 / 数字本身，而不是字符串
-- 变量优先级：运行时变量 > 用例 `request_variables` > 环境变量池（前置接口注入的变量与两者合并）
+- 变量优先级：运行时变量 > 用例 `request_variables` > 前置接口提取变量 > 环境变量池
 
 运行时保留变量：
 
@@ -153,7 +153,7 @@
 | `sha256` | 64 位小写 SHA-256（UTF-8） | `{{ token \| sha256 }}` |
 | `base64` | Base64 编码（UTF-8 → ASCII） | `{{ secret \| base64 }}` |
 | `base64_encode` | 同 `base64` | `{{ secret \| base64_encode }}` |
-| `base64_decode` | Base64 解码，非法输入按替换字符处理 | `{{ encoded \| base64_decode }}` |
+| `base64_decode` | Base64 解码；解码后的非法 UTF-8 按替换字符处理，非法 Base64 字符串会触发模板表达式渲染失败 | `{{ encoded \| base64_decode }}` |
 | `url_encode` | URL 百分号编码（`/` 也编码） | `{{ q \| url_encode }}` |
 | `url_decode` | URL 百分号解码 | `{{ q \| url_decode }}` |
 
@@ -247,8 +247,8 @@
 
 接口配置页的「报文预览」不会中断，而是把缺失变量与表达式错误写入 `warnings`，便于在保存前发现模板问题。
 
-> **关于 `default()`**：由于平台严格校验变量是否存在，`{{ var | default('x') }}` 中的 `default`
-> 不会为「缺失变量」兜底（缺失时整段保留原文并报错）。需要兜底值时，请在用例变量或环境变量池中显式定义。
+> **关于 `default()`**：平台会把使用 `default` / `d` / `is defined` 的变量排除出“缺失变量”集合，因此
+> `{{ var | default('x') }}` 在变量缺失时会渲染为 `x`。若希望缺失时保留原文并报错，不要使用这些过滤器/测试。
 
 ---
 

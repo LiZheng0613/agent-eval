@@ -103,10 +103,12 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "[INFO] 远端解包并执行..."
-& ssh -p $Port -i $IdentityFile -o StrictHostKeyChecking=accept-new `
-    -o ConnectTimeout=20 "${User}@${RemoteHost}" "bash ${RemoteDir}/remote-upgrade.sh"
-if ($LASTEXITCODE -ne 0) {
-    throw "远端执行失败，请查看上面的日志。"
+$remoteOutput = & ssh -p $Port -i $IdentityFile -o StrictHostKeyChecking=accept-new `
+    -o ConnectTimeout=20 "${User}@${RemoteHost}" "bash ${RemoteDir}/remote-upgrade.sh" 2>&1
+$remoteCode = $LASTEXITCODE
+$remoteOutput | ForEach-Object { Write-Host $_ }
+if ($remoteCode -ne 0) {
+    throw "远端执行失败（exit=$remoteCode），请查看上面的日志。"
 }
 
 Write-Host "[INFO] 完成：$Version"

@@ -12,7 +12,7 @@
 
 问账智能客服批量测试平台是面向对话式 AI 客服的**自动化回归与质量评估平台**，聚焦「精确数值 + 固定口径」类问答场景（演示域：电信计费问账——查话费、账单、套餐、余额）。它把上线与迭代前的**多轮对话回归、数值准确性校验、口径一致性验证**做成一条流水线，并内置 OpenAI 兼容 Mock LLM 与 Mock 被测系统——**本机即可离线走通全链路**，不依赖任何真实大模型与业务系统。
 
-> **当前版本**：`v2.3.0`（Phase 5 最终收口） · **迁移 head**：`c1a2b3d4e5f6` · 详细状态见 [`docs/CURRENT_PROJECT_STATUS.md`](docs/CURRENT_PROJECT_STATUS.md)。
+> **代码基线**：`8252c95` · **Alembic head**：`d8e4a1f2c9b0` · **镜像版本**：由 `APP_VERSION` 注入（示例 `v1.2.0`） · 详细索引见 [`docs/README.md`](docs/README.md)。
 
 **为谁解决什么问题：**
 
@@ -149,7 +149,7 @@ batch_test/
 │   │   ├── api/v1/            # auth / users / roles / audit / notifications / environments / models / prompts / cases / tasks / executions / ws / calibers / candidates / capabilities / grader / stats
 │   │   ├── core/              # 配置、日志、安全、异常、加密、任务控制面
 │   │   ├── db/                # 引擎/会话、建库初始化、种子数据、演示数据
-│   │   ├── models/            # 31 张 ORM 表（含多租户、L2 共享资产、流转单与执行链）
+│   │   ├── models/            # 31 张表（29 个 ORM 模型 + 2 张关联表）
 │   │   ├── schemas/           # Pydantic 请求/响应模型
 │   │   └── services/
 │   │       ├── adapter/       # 被测系统适配（SSE / JSON、JSONPath 提取、Basic 鉴权、前置接口钩子）
@@ -178,7 +178,12 @@ batch_test/
 │       ├── access/            # 访问管理：用户 / 角色与权限 / 审计日志
 │       ├── views/             # 登录 / 测试大盘 / 批量任务与详情 / 用例与详情 / Prompt / 单笔执行结果 / 环境与模型 / 运营后台
 │       └── utils/
-├── docs/                      # 部署、用例 JSON 格式、Agent 对接、模板表达式语法、答案契约操作手册、演示数据集等
+├── deploy/                    # 容器发布：compose 叠加层、Nginx 示例、构建/发布/备份脚本
+│   └── compose/               # docker-compose.demo / prod / external-db 叠加编排
+├── docs/                      # 当前状态、部署运维、对接手册与关键设计
+│   ├── design/                # 已采纳的界面与数据契约设计（含可交互原型）
+│   └── user-management/       # 用户与权限设计、设计图、界面与实现说明
+├── docker-compose.yml         # 标准全栈编排入口
 └── README.md
 ```
 
@@ -701,8 +706,14 @@ npm run test:e2e    # 「AI 帮我填」主链路回归
 | [`docs/deployment.md`](docs/deployment.md) | 生产部署（systemd / Nginx）、安全加固与 MySQL 迁移 |
 | [`docs/CONTAINER_RELEASE_GUIDE.md`](docs/CONTAINER_RELEASE_GUIDE.md) | 容器化发布方案：多阶段 Dockerfile、Compose 分层编排、在线/离线交付、升级回滚与安全加固 |
 | [`docs/EXTERNAL_INTEGRATION_QUESTIONS.md`](docs/EXTERNAL_INTEGRATION_QUESTIONS.md) | 外部系统对接待确认事项（Cypher 执行器、数据源、鉴权、快照口径等） |
-| [`docs/CURRENT_PROJECT_STATUS.md`](docs/CURRENT_PROJECT_STATUS.md) | **当前项目权威状态**：版本、迁移、能力、验收与部署 |
-| [`docs/L2_DOMAIN_SCOPE_DELIVERY.md`](docs/L2_DOMAIN_SCOPE_DELIVERY.md) | L2 业务域共享资产、权限边界与解析优先级 |
-| [`docs/PHASE5_GOVERNANCE_DELIVERY_REPORT.md`](docs/PHASE5_GOVERNANCE_DELIVERY_REPORT.md) | Phase 5 数据治理、双向流转、Trace 分治与最终收口 |
+| [`docs/README.md`](docs/README.md) | **文档导航与代码基线**：当前提交、迁移 head、表数量、设计/帮助/运维文档索引 |
 | [`docs/REMOTE_DEPLOY_AND_UPGRADE.md`](docs/REMOTE_DEPLOY_AND_UPGRADE.md) | 腾讯云远程演示环境、版本与一键升级 |
-| [`docs/Billing QA Bench 总体架构与详细设计汇总方案.md`](docs/Billing%20QA%20Bench%20总体架构与详细设计汇总方案.md) | 总体架构与详细设计汇总 |
+| [`docs/MULTI_TENANT_AND_CONTAINER_DESIGN.md`](docs/MULTI_TENANT_AND_CONTAINER_DESIGN.md) | 多租户、容器化与全链路数据治理权威架构设计（与当前代码对齐） |
+| [`docs/MCP_DESIGN.md`](docs/MCP_DESIGN.md) | MCP 接入设计：工具/资源划分、鉴权与部署形态 |
+| [`docs/DATA_RETENTION_AND_CLEANUP_DESIGN.md`](docs/DATA_RETENTION_AND_CLEANUP_DESIGN.md) | Trace、执行记录与批量任务的保留期和清理策略 |
+| [`docs/TEMPLATE_EXPRESSION_SYNTAX.md`](docs/TEMPLATE_EXPRESSION_SYNTAX.md) | 环境模板与 Prompt 中的变量/表达式语法 |
+| [`docs/RESPONSE_EXTRACTION.md`](docs/RESPONSE_EXTRACTION.md) | 响应字段提取器（JSONPath 与条件规则）配置手册 |
+| [`docs/EXECUTION_EXPECTED_ANSWER_DESIGN.md`](docs/EXECUTION_EXPECTED_ANSWER_DESIGN.md) | 用例执行详情「对照模式」的期望答案展示设计 |
+| [`docs/user-management/DESIGN.md`](docs/user-management/DESIGN.md) | 用户与权限系统关键设计（RBAC、审计与安全边界） |
+| [`docs/design/case-trace/data-contract.md`](docs/design/case-trace/data-contract.md) | 用例执行详情对话轮次的数据契约与降级口径 |
+| [`docs/design/task-progress/final-design.md`](docs/design/task-progress/final-design.md) | 批量任务进度条最终动效设计 |

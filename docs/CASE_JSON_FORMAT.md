@@ -11,7 +11,7 @@
 | 目标 | 做法 |
 | --- | --- |
 | 换环境可复用 | 不导出数据库自增 `id`，环境 / 模板 / 模型一律导出**业务编码** |
-| 不丢字段 | 字段清单与版本快照 `SNAPSHOT_FIELDS` 对齐，新增字段自动进入导出 |
+| 不丢字段 | 字段清单与版本快照 `SNAPSHOT_FIELDS` 对齐；新增字段需同步加入 `EXPORT_ORDER` 才会导出 |
 | 人来可读、Git 可比 | 固定字段顺序、`indent=2`、中文不转义 |
 | 导错了能撤回 | 导入前先 dry-run 预览，确认后才落库；冲突策略可选 |
 | 旧文件不报废 | 兼容旧版扁平数组、单对象、Excel（仅 API 兼容） |
@@ -64,12 +64,16 @@
         "extras_policy": "lenient"
       },
       "response_contract": {
-        "allowed": ["answer_with_assumption"],
+        "allowed": ["answer_with_assumption", "clarify"],
         "answer_with_assumption": {
           "must_state_assumption": true,
           "scenarios": [
             { "assumption": "按最近一期账期 2026-10 口径", "must": { "amount": 268.5 } }
           ]
+        },
+        "clarify": {
+          "must_ask_slot": ["time_range"],
+          "must_not_assert": ["amount"]
         }
       },
       "plan_spec": { "required_capabilities": ["bill_current"], "max_tool_calls": 3 },
@@ -103,7 +107,7 @@
 | `priority` | string | 新建缺省 `P1` |
 | `tags` | string[] | 业务域标签 |
 | `owner` | string | 负责人 |
-| `risk_level` | enum | `LOW` / `HIGH`；`HIGH` 会要求评审 |
+| `risk_level` | enum | `LOW` / `HIGH`；契约模式下 `HIGH` 自动进入待评审，LEGACY 不自动 |
 
 ### 3.2 执行配置
 
@@ -136,7 +140,7 @@
 | `judge_template_version` | int | `PINNED` 时必填 |
 | `prompt_overrides` | object | 局部 Prompt 覆写 `{judge: "...", simulator: "..."}` |
 | `judge_model_codes` | string[] | 裁判模型编码列表 |
-| `judge_strategy` | enum | `AVG` / `VETO` 等 |
+| `judge_strategy` | enum | `AVG` / `VETO` |
 | `pass_threshold` | number | 4 维评分通过线；契约模式不参与通过判定 |
 
 ### 3.4 答案契约
@@ -157,13 +161,16 @@
 
 ### 3.5 请求变量与多轮会话绑定
 
-执行器渲染请求报文时按三层优先级合并变量：
+执行器渲染请求报文时按四层优先级合并变量：
 
 ```
-运行时变量（query / session_id / history / history_text / turn / timestamp_iso）
+运行时变量（query / history / history_text / turn / timestamp_iso，以及会话实际 session_id）
   > 用例 request_variables
-    > 环境变量池
+    > 前置接口提取变量
+      > 环境变量池
 ```
+
+- `session_id` 不是请求变量保留字；若用例变量同名，运行时会用会话实际值覆盖。
 
 - 占位符写法为 `{{variable}}`，可出现在环境 `headers_template` 与 `body_template` 的任意位置；
 - `timestamp_iso` 为请求时刻的 ISO 8601 字符串（`2026-11-17T18:00:00.123`），每轮刷新；
@@ -265,7 +272,7 @@
 
 - 文件里出现的字段 → 覆盖数据库值；
 - 文件里没出现的字段 → 保持数据库原值；
-- 文件里显式写 `null` → 覆盖为空。
+- 文件里显式写 `null` → 可空字段覆盖为空；`name` / `status` / `priority` / `fail_fast` / `max_turns` / `grading_mode` / `input_type` / `risk_level` / `review_status` 等非空字段写 `null` 会校验失败。
 
 因此可以只导入 `{"code": "X", "priority": "P0"}` 做局部修改。
 
@@ -275,8 +282,7 @@
 
 - 已 `APPROVED` 的契约用例，若本次触及契约内容字段（`answer_envelope`、`response_contract`、
   `plan_spec`、`query`、`as_of` 等）且文件未显式写 `review_status`，自动退回 `PENDING`；
-- 文件要求 `review_status = APPROVED`，但 Must 事实仍有未 `VERIFIED` / `WAIVED` 的，
-  该条直接失败（与其他写入口径一致）。
+- 文件要求 `review_status = APPROVED`，但契约用例的 Must 事实仍有未 `VERIFIED` / `WAIVED` 的，该条直接失败（与其他写入口径一致）。
 
 ### 5.5 默认值
 
@@ -374,7 +380,7 @@ Excel 兼容路径的列集合已与 JSON 字段对齐：包含 `description`、
 | `文件中没有用例` | `items` 为空数组 | 至少放一条用例 |
 | `缺少用例编号 code` | 记录无 `code` | 补 `code` |
 | `文件内用例编号重复: X` | 同一文件两条同 `code` | 合并或改名 |
-| `环境编码不存在: X` / `模板编码不存在` / `模型编码不存在` | 目标库没有对应编码 | 先建引用对象，或改成目标环境已有编码 |
+| `环境编码不存在: X` / `模拟器模板编码不存在` / `裁判模板编码不存在` / `裁判模型编码不存在` | 目标库没有对应编码 | 先建引用对象，或改成目标环境已有编码 |
 | `第 N 条：忽略未知字段 ...`（warning） | 文件含当前版本不认识的字段 | 一般可忽略；如为必要字段请升级后端 |
 
 ---

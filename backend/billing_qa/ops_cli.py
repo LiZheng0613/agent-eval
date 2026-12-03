@@ -42,11 +42,19 @@ async def _run(args: argparse.Namespace) -> int:
             print(f"draining {args.worker_id}")
             return 0
         drained: list[str] = []
+        keep_ids = {
+            str(item).strip()
+            for item in (getattr(args, "keep_worker_id", None) or [])
+            if str(item).strip()
+        }
         for worker in await control_store.list_workers():
             worker_id = str(worker.get("worker_id") or "")
             if not worker_id:
                 continue
-            if str(worker.get("version") or "") == args.keep_version:
+            if keep_ids:
+                if worker_id in keep_ids:
+                    continue
+            elif str(worker.get("version") or "") == args.keep_version:
                 continue
             if str(worker.get("status") or "").upper() == "DRAINING":
                 continue
@@ -67,8 +75,14 @@ def main() -> int:
     sub.add_parser("list", help="列出在线 Worker")
     drain = sub.add_parser("drain", help="排空指定 Worker")
     drain.add_argument("--worker-id", required=True)
-    drain_old = sub.add_parser("drain-old", help="排空版本不等于 keep-version 的 Worker")
+    drain_old = sub.add_parser("drain-old", help="排空旧版或非保留列表的 Worker")
     drain_old.add_argument("--keep-version", required=True)
+    drain_old.add_argument(
+        "--keep-worker-id",
+        action="append",
+        default=[],
+        help="保留不排空的 Worker ID（可多次传入，支持同 TAG 重发软排空）",
+    )
     args = parser.parse_args()
     return asyncio.run(_run(args))
 

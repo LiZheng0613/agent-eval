@@ -1,8 +1,8 @@
 # 部署说明
 
-本文面向单机/单节点生产部署（Linux）。开发环境（Windows + 双 Mock 服务 + Vite）的启动方式见根目录 `README.md`。
+本文面向单机/单节点生产部署（Linux）。开发环境（Windows + 三套 Mock 服务 + Vite）的启动方式见根目录 `README.md`。
 
-> **当前推荐**：生产与远程演示环境使用容器化四角色部署（api / worker-qa / worker-dev / cron），支持 PG RLS、蓝绿 API 与 Worker 软排空。部署细节以 [`CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md) 和 [`REMOTE_DEPLOY_AND_UPGRADE.md`](REMOTE_DEPLOY_AND_UPGRADE.md) 为准；本文的 systemd 方式保留为无 Docker 环境的备选方案。当前版本基线见 [`CURRENT_PROJECT_STATUS.md`](CURRENT_PROJECT_STATUS.md)。
+> **当前推荐**：生产与远程演示环境使用容器化四角色部署（api / worker-qa / worker-dev / cron），支持 PG RLS、蓝绿 API 与 Worker 软排空。部署细节以 [`CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md) 和 [`REMOTE_DEPLOY_AND_UPGRADE.md`](REMOTE_DEPLOY_AND_UPGRADE.md) 为准；本文的 systemd 方式保留为无 Docker 环境的备选方案。当前代码基线见 [`README.md`](README.md)。
 
 ## 1. 部署拓扑
 
@@ -11,14 +11,16 @@ Browser ──HTTPS──> Nginx ──┬── /                     -> fronte
                            ├── /api/                 -> 127.0.0.1:8000（含 WebSocket Upgrade）
                            └── /health               -> 127.0.0.1:8000
                                    │
-                               FastAPI（uvicorn）
-                                   ├── PostgreSQL 15+
-                                   └── Redis（控制面 / 进度事件）
+                               FastAPI（uvicorn api）
+                                   ├── worker-qa / worker-dev（队列消费）
+                                   ├── cron（定时派发 / 清理 / 孤儿回收）
+                                   ├── PostgreSQL 16
+                                   └── Redis 7（控制面 / 进度事件）
 ```
 
 - 前端为纯静态 SPA，构建后由 Nginx 托管。
-- 后端为单进程 asyncio 调度模型：**同一时间只应运行一个 API 实例承担任务调度**，避免重复执行；如使用多 worker，任务调度仍由每个 worker 各自持有，务必仅保留 1 个 worker 或后续引入独立 worker 进程。
-- 若部署多实例，必须共享 Redis，并保证只有调度实例处理任务。
+- 后端按四角色运行：`api` 只承载 HTTP / WebSocket / MCP，可启动多个 uvicorn worker；`worker-qa` / `worker-dev` 消费 `QUEUED` 执行；`cron` 负责定时计划、平台清理与孤儿租约回收。
+- 多实例部署时必须共享同一个 PostgreSQL 与 Redis，Worker 通过用例级租约、Cron 通过 Redis 分布式锁防重。
 
 ## 2. 前置检查
 
@@ -26,8 +28,8 @@ Browser ──HTTPS──> Nginx ──┬── /                     -> fronte
 | --- | --- |
 | Python | 3.11+ |
 | Node.js | 18+（仅构建阶段需要） |
-| PostgreSQL | 15+，UTF-8 编码 |
-| Redis | 6.0+ |
+| PostgreSQL | 16，UTF-8 编码 |
+| Redis | 7 |
 | 系统 | Linux（systemd），2 vCPU / 4 GB 起；按并发与用例规模上调 |
 | 网络 | 后端需可访问被测系统与 LLM 服务；浏览器需可访问 Nginx |
 
@@ -119,7 +121,7 @@ Group=billingqa
 WorkingDirectory=/opt/billing-qa/app/backend
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/billing-qa/app/backend/.venv/bin/python -m uvicorn billing_qa.main:app \
-    --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+    --host 127.0.0.1 --port 8000 --workers ${API_WORKERS:-2} --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
@@ -134,6 +136,19 @@ sudo systemctl enable --now billing-qa
 sudo systemctl status billing-qa
 curl -s http://127.0.0.1:8000/health
 ```
+
+> **systemd 备选方案必须同时启动 Worker 与 Cron**，否则 API 只接收请求、`QUEUED` 执行不会运行。最小配置：
+>
+> ```bash
+> # QA / DEV Worker 各一个进程（或按并发拆多个）
+> WORKER_STAGE_FILTER=QA  .venv/bin/python -m billing_qa.worker_main
+> WORKER_STAGE_FILTER=DEV .venv/bin/python -m billing_qa.worker_main
+>
+> # 定时计划、数据清理、孤儿租约回收
+> .venv/bin/python -m billing_qa.cron_main
+> ```
+>
+> 生产推荐直接使用容器编排 `api / worker-qa / worker-dev / cron`，避免自建 systemd 漏进程。
 
 日志通过 stdout 交给 journald：
 
@@ -268,8 +283,8 @@ sudo systemctl reload nginx
 
 仓库已内置完整的容器化构建、编排与发布脚本，详见 [`docs/CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md)：
 
-- 镜像定义：`backend/Dockerfile`（多阶段 `python:3.12-slim`、非 root `billingqa`、`--workers 1`）与 `frontend/Dockerfile`（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 托管与反代）；
-- 编排文件：`docker-compose.yml`（标准栈）、`docker-compose.prod.yml`（生产安全加固）、`docker-compose.external-db.yml`（对接外部托管 PostgreSQL / Redis）、`docker-compose.demo.yml`（离线三 Mock 演示栈）；
+- 镜像定义：`backend/Dockerfile`（多阶段 `python:3.12-slim`、非 root `billingqa`、入口按 `api / worker / cron / init-db` 拆分）与 `frontend/Dockerfile`（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 托管与反代）；
+- 编排文件：`docker-compose.yml`（标准栈）、`deploy/compose/docker-compose.prod.yml`（生产安全加固）、`deploy/compose/docker-compose.external-db.yml`（对接外部托管 PostgreSQL / Redis）、`deploy/compose/docker-compose.demo.yml`（离线三 Mock 演示栈）；
 - 交付与运维脚本：`deploy/scripts/build.sh`（版本化构建 / 推仓 / 离线 `.tar.gz` 导出）、`deploy/scripts/release.sh`（前置安全校验 / 发版前自动备份 / `db-init` 迁移 / 探活 / 一键回滚）、`deploy/scripts/backup-db.sh`（PostgreSQL 备份与恢复）。
 
 快速启动示例：
@@ -286,7 +301,7 @@ chmod 600 .env.docker
 ```bash
 curl -s https://qa.example.com/health
 cd /opt/billing-qa/app/backend
-.venv/bin/python scripts/api_smoke.py     # 43 项
+.venv/bin/python scripts/api_smoke.py
 ```
 
 再通过浏览器完成一次登录 + 新建批量任务 + 打开 Trace，确认 WebSocket 与静态资源均正常。

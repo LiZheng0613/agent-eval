@@ -2,12 +2,12 @@
 
 本文档定义「问账智能客服批量测试平台」的标准容器化构建、交付、发布、升级、回滚与安全加固方案，覆盖以下四类典型场景：
 
-1. **单机一键交付（标准栈）**：`frontend` + `backend` + `db-init` + 内置 `postgres` + 内置 `redis`
+1. **单机一键交付（标准栈）**：`frontend` + `api` + `worker-qa` + `worker-dev` + `cron` + `db-init` + 内置 `postgres` + 内置 `redis`
 2. **离线演示 / 自测环境**：在上述基础上叠加 3 套内置 Mock 服务并初始化演示数据集
 3. **企业生产发布（私有镜像仓库 / 外部托管库）**：只拉取版本化镜像，不触发本机构建；支持直连企业 RDS / Redis，启用只读根文件系统、能力裁剪与资源限额
 4. **内网隔离（Air-Gapped）交付**：构建机导出 `.tar.gz` + `.sha256` 校验包，目标机离线 `docker load` 发布
 
-> 当前发布基线：`v2.3.0`，Git 提交 `4b70873`，迁移 head `c1a2b3d4e5f6`。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后自然退出。
+> 当前代码基线：`8252c95`，Alembic head `d8e4a1f2c9b0`。镜像版本由 `--version` / `APP_VERSION` 注入（示例 `v1.2.0`）。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后自然退出。
 
 ---
 
@@ -25,17 +25,16 @@
 │  ┌───────────────────────────────────────┐                                 │
 │  │ frontend (nginx-unprivileged:1.27)    │  UID 101 · 仅暴露 :8080          │
 │  │  • /             -> Vue 3 静态 SPA    │                                 │
-│  │  • /api/         -> backend:8000 (WS) │                                 │
-│  │  • /mcp          -> backend:8000 (SSE)│                                 │
-│  │  • /health       -> backend:8000      │                                 │
-│  │  • /nginx-health -> 自身探活           │                                 │
+│  │  • /api/         -> api:8000 (WS)     │                                 │
+│  │  • /mcp          -> api:8000 (SSE)    │                                 │
+│  │  • /health       -> api:8000           │                                 │
 │  └───────────────────┬───────────────────┘                                 │
 │                      │                                                     │
 │                      ▼                                                     │
 │  ┌───────────────────────────────────────┐     ┌────────────────────────┐  │
-│  │ backend (python:3.12-slim)            │     │ db-init (一次性任务容器) │  │
+│  │ api (python:3.12-slim)                │     │ db-init (一次性任务容器) │  │
 │  │  • UID 10001 (billingqa 非 root)       │     │  • 建库 + alembic head │  │
-│  │  • uvicorn --workers 1（调度单实例约束）│     │  • 内置 Prompt / RBAC  │  │
+│  │  • uvicorn --workers ${API_WORKERS:-2} │     │  • 内置 Prompt / RBAC  │  │
 │  │  • GET /health (校验 DB + Redis)       │     │  • 完成后自动退出       │  │
 │  └─────────┬─────────────────┬───────────┘     └───────────┬────────────┘  │
 │            │                 │                             │               │
@@ -44,14 +43,17 @@
 │  │ postgres:16      │  │ redis:7          │  (不暴露宿主机端口；支持切换    │
 │  │  volume: pg_data │  │  requirepass     │   为企业外部托管 PG / Redis)    │
 │  └──────────────────┘  └──────────────────┘                                │
+│                                                                            │
+│  worker-qa / worker-dev：独立 Worker 进程，消费 QUEUED 执行并支持软排空     │
+│  cron：定时计划派发、平台级清理与巡检                                       │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 核心架构约束
 
-- **单进程调度约束（`--workers 1`）**：后端任务调度与定时计划派发运行在进程内 `asyncio` 事件循环中，`backend/docker-entrypoint.sh` 强制固定 `--workers 1`。多实例水平扩展时必须共享同一套 Redis（通过 `TASK_RUN_LOCK_TTL_SECONDS` 与计划触发锁防重），切勿在单容器内调大 uvicorn worker 数。
-- **迁移与运行解耦**：数据库建库、Alembic 升级与内置模板 / RBAC 同步由一次性容器 `db-init` 承担，`backend` 通过 `service_completed_successfully` 在迁移完成后启动，避免多实例并发执行 DDL 或在业务容器内混杂迁移职责。
-- **统一时区**：`backend`、`postgres`、`redis`、`frontend` 统一使用 `TZ=Asia/Shanghai`（可通过环境变量覆盖），保证 `TimestampMixin`、每日/每周定时计划与凌晨数据清理任务时间一致。
+- **四角色拆分**：同一后端镜像通过入口模式拆为 `api`、`worker-qa`、`worker-dev`、`cron` 四个服务。API 无状态，可多 worker（`API_WORKERS`）；调度与定时派发在 `cron`，用例执行在 Worker。
+- **迁移与运行解耦**：数据库建库、Alembic 升级与内置模板 / RBAC 同步由一次性容器 `db-init` 承担，`api` 通过 `service_completed_successfully` 在迁移完成后启动，避免多实例并发执行 DDL。
+- **统一时区**：`api`、`worker-*`、`cron`、`postgres`、`redis`、`frontend` 统一使用 `TZ=Asia/Shanghai`（可通过环境变量覆盖），保证 `TimestampMixin`、每日/每周定时计划与凌晨数据清理任务时间一致。
 
 ---
 
@@ -61,14 +63,14 @@
 | --- | --- |
 | `backend/Dockerfile` | 后端多阶段构建（`python:3.12-slim`、依赖层缓存、非 root `billingqa`、内置 `/health` 健康检查） |
 | `backend/.dockerignore` | 排除 `.venv`、`.env`、测试与缓存，防止密钥泄漏与构建膨胀 |
-| `backend/docker-entrypoint.sh` | 统一入口：生产密钥前置校验、PostgreSQL 就绪等待、`api / init-db / init-demo / migrate / mock-*` 模式切换 |
+| `backend/docker-entrypoint.sh` | 统一入口：生产密钥前置校验、PostgreSQL 就绪等待、`api / worker / cron / init-db / init-demo / migrate / mock-*` 模式切换 |
 | `frontend/Dockerfile` | 前端多阶段构建（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 非 root 运行） |
 | `frontend/.dockerignore` | 排除 `node_modules`、`dist`、Playwright 产物 |
 | `frontend/nginx/default.conf.template` | SPA 回退、静态资源分层缓存、`/api/` WebSocket 透传、`/mcp` SSE 透传、安全响应头与 CSP |
-| `docker-compose.yml` | 标准全栈编排（`postgres` + `redis` + `db-init` + `backend` + `frontend`） |
-| `docker-compose.prod.yml` | 生产加固叠加层（禁用本机构建、只读根文件系统、`no-new-privileges`、`cap_drop: ALL`、资源限额） |
-| `docker-compose.external-db.yml` | 外部托管 PostgreSQL / Redis 叠加层（禁用内置 PG / Redis 容器，强制使用 `DATABASE_URL` 与 `REDIS_URL`） |
-| `docker-compose.demo.yml` | 离线演示叠加层（拉起 `mock-llm` / `mock-target` / `mock-capability` 并执行 `init-demo`） |
+| `docker-compose.yml` | 标准全栈编排（`postgres` + `redis` + `db-init` + `api` + `worker-qa` + `worker-dev` + `cron` + `frontend`） |
+| `deploy/compose/docker-compose.prod.yml` | 生产加固叠加层（禁用本机构建、只读根文件系统、`no-new-privileges`、`cap_drop: ALL`、资源限额） |
+| `deploy/compose/docker-compose.external-db.yml` | 外部托管 PostgreSQL / Redis 叠加层（禁用内置 PG / Redis 容器，强制使用 `DATABASE_URL` 与 `REDIS_URL`） |
+| `deploy/compose/docker-compose.demo.yml` | 离线演示叠加层（拉起 `mock-llm` / `mock-target` / `mock-capability` 并执行 `init-demo`） |
 | `deploy/.env.docker.example` | 容器化环境变量模板 |
 | `deploy/nginx/tls-gateway.conf.example` | 宿主机 / 边缘 HTTPS（TLS 1.2/1.3 + HSTS）反代配置示例 |
 | `deploy/scripts/build.sh` | 版本化镜像构建、私有仓库推送、内网离线 `.tar.gz` + `.sha256` 打包 |
@@ -96,7 +98,7 @@ python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(18))
 - `CORS_ORIGINS`：填写正式前端域名（如 `https://qa.example.com`），禁止使用 `*`
 - `REPORT_BASE_URL`：填写正式前端根地址，用于 Excel 报表中 Trace 跳转链接
 - `WEB_BIND_HOST` / `WEB_PORT`：前置宿主机 Nginx / LB 时保持 `127.0.0.1:8080`；直接对外提供服务时可调整为内网监听地址
-- `MCP_AUTH_TOKEN`：对外暴露 `/mcp` 时建议配置静态 Bearer 令牌
+- `MCP_AUTH_TOKEN`：仅非生产环境的静态 Bearer 令牌；生产环境 `/mcp` 必须使用项目级 PAT `bqb_pat_*`，静态令牌会被忽略
 
 > **重要**：`SECRET_KEY` 同时用于 JWT 签发与环境/模型密钥 Fernet 加密。首次上线后请妥善保管并纳入密钥管理，随意变更会导致已落库的加密环境变量和模型 Key 无法解密。
 
@@ -132,7 +134,7 @@ chmod +x deploy/scripts/*.sh
 
 - `deploy/dist/billing-qa-v1.0.0.tar.gz`
 - `deploy/dist/billing-qa-v1.0.0.tar.gz.sha256`
-- 仓库中的 `docker-compose*.yml` 与 `deploy/` 目录
+- 仓库中的根 `docker-compose.yml`、`deploy/compose/` 与 `deploy/` 目录
 
 > 如需全栈完全离线，请同步在有网环境导出基础依赖镜像：`postgres:16-alpine`、`redis:7-alpine`。
 
@@ -152,8 +154,8 @@ chmod +x deploy/scripts/*.sh
 2. 拉取指定版本镜像；
 3. 启动并等待 `postgres`、`redis` 健康；如为升级发版，自动先执行 `backup-db.sh backup`；
 4. 运行一次性 `db-init` 容器执行建库、Alembic 迁移与内置数据同步；
-5. 依次重建 `backend` 与 `frontend`；
-6. 轮询 `GET /health`，确认返回 `{"status":"ok","db":"up",...}` 后写入 `deploy/.release-history`。
+5. 启动/切换蓝绿 `api`，再启动 QA/DEV Worker 并软排空旧 Worker；
+6. 启动 `cron` 与 `frontend`，轮询 `GET /health`，确认返回 `{"status":"ok","db":"up",...}` 后写入 `deploy/.release-history`。
 
 ### 场景 B：生产发布（企业外部托管 PostgreSQL + Redis）
 
@@ -203,7 +205,7 @@ chmod +x deploy/scripts/*.sh
 2. 执行升级发布（脚本会在迁移前自动对内置 PostgreSQL 做 `pg_dump -Fc` 快照；使用外部数据库时请先通过云平台或 DBA 完成快照备份）：
 
 ```bash
-./deploy/scripts/release.sh deploy --version v2.3.0 --build --demo
+./deploy/scripts/release.sh deploy --version v1.2.0 --build --demo
 ```
 
 3. 升级完成后运行冒烟校验：
@@ -217,7 +219,7 @@ curl -fsS http://127.0.0.1:8080/health
 - **兼容型迁移 / 纯代码变更回滚**（一键切回上一版本镜像）：
 
 ```bash
-./deploy/scripts/release.sh rollback --version v2.2.3
+./deploy/scripts/release.sh rollback --version v1.1.0
 ```
 
 - **不可逆表结构变更回滚**：
@@ -227,7 +229,7 @@ curl -fsS http://127.0.0.1:8080/health
 ./deploy/scripts/backup-db.sh restore deploy/backups/batch_test_YYYYMMDD_HHMMSS.dump
 
 # 2) 回滚应用镜像至上一版本
-./deploy/scripts/release.sh rollback --version v2.2.3
+./deploy/scripts/release.sh rollback --version v1.1.0
 ```
 
 ### 6.4 数据库定时备份（crontab 示例）
@@ -247,9 +249,9 @@ curl -fsS http://127.0.0.1:8080/health
 - [ ] `.env.docker` 权限为 `600`，且未纳入版本控制
 - [ ] `SECRET_KEY`、`POSTGRES_PASSWORD`、`REDIS_PASSWORD`、`ADMIN_PASSWORD` 均已替换为高强度随机值
 - [ ] `APP_ENV=prod`、`DEBUG=false`、`CORS_ORIGINS` 仅列出正式域名（非 `*`）
-- [ ] 容器以非 root 运行（`backend` UID 10001、`frontend` UID 101），生产叠加 `docker-compose.prod.yml` 开启 `read_only`、`cap_drop: ALL`、`no-new-privileges`
+- [ ] 容器以非 root 运行（后端镜像 UID 10001、frontend UID 101），生产叠加 `deploy/compose/docker-compose.prod.yml` 开启 `read_only`、`cap_drop: ALL`、`no-new-privileges`
 - [ ] `postgres` 与 `redis` 不对外映射宿主机端口；若使用外部数据库，启用 TLS（`?ssl=require` / `rediss://`）并遵循最小权限数据库账号
-- [ ] 边缘网关启用 TLS 1.2/1.3 与 HSTS；如暴露 `/mcp`，已配置 `MCP_AUTH_TOKEN`
+- [ ] 边缘网关启用 TLS 1.2/1.3 与 HSTS；如暴露 `/mcp`，生产必须要求项目 PAT（`Authorization: Bearer bqb_pat_*`）
 - [ ] 已配置定期 PostgreSQL 备份并完成至少一次 `backup-db.sh restore` 演练
 
 ---
@@ -259,6 +261,6 @@ curl -fsS http://127.0.0.1:8080/health
 当前镜像与启动契约已按云原生无状态实践拆分，后续迁移到 Kubernetes 可直接复用同一套镜像：
 
 - **Migration Job / Helm `pre-upgrade` Hook**：运行 `backend` 镜像，args 为 `["init-db"]`（或 `["migrate"]`）；
-- **Backend Deployment**：`replicas: 1`（或共享外部 Redis 后按需扩展），挂载 `livenessProbe` / `readinessProbe` 指向 `GET /health`；
+- **Backend Deployment**：`api` 无状态，可按 `API_WORKERS` / 副本数扩展；`worker-qa` / `worker-dev` 用独立 Deployment，依赖共享 Redis 的用例级租约；`cron` 为单副本；探针指向 `GET /health`；
 - **Frontend Deployment**：无状态多副本，通过 `BACKEND_UPSTREAM` 指向 Backend Service（如 `billing-qa-backend:8000`），探针指向 `GET /nginx-health`；
-- **ConfigMap / Secret**：非敏感配置入 ConfigMap，`SECRET_KEY`、`DATABASE_URL`、`REDIS_URL`、`ADMIN_PASSWORD`、`MCP_AUTH_TOKEN` 经 Secret / External Secrets 注入。
+- **ConfigMap / Secret**：非敏感配置入 ConfigMap，`SECRET_KEY`、`DATABASE_URL`、`REDIS_URL`、`ADMIN_PASSWORD` 经 Secret / External Secrets 注入；`MCP_AUTH_TOKEN` 仅用于非生产开发环境，生产 PAT 存数据库。

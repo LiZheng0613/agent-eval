@@ -11,13 +11,12 @@
 | :--- | :--- |
 | 远程主机 | `42.192.113.96` |
 | 部署目录 | `/opt/billing-qa-e2e` |
-| 运行版本 | `v2.3.0` |
-| 迁移 head | `c1a2b3d4e5f6` |
-| 当前提交基线 | `4b70873` |
-| 公网访问 | `http://42.192.113.96/`（前端绑定 `0.0.0.0:80`） |
+| 代码基线 | `8252c95` |
+| 迁移 head | `d8e4a1f2c9b0` |
+| 公网访问 | `http://42.192.113.96/`（远端 `.env.docker` 的 `WEB_BIND_HOST:WEB_PORT` 决定） |
 | 健康检查 | `GET http://42.192.113.96/health` |
 
-> 当前为 Phase 5 最终收口版本：`v2.3.0`，迁移 head `c1a2b3d4e5f6`。发布采用 API 蓝绿切换 + QA/DEV Worker 软排空，旧 Worker 自然退出。
+> 镜像版本由发布命令的 `--version` 指定，示例使用 `v1.2.0`；发布采用 API 蓝绿切换 + QA/DEV Worker 软排空。
 
 如需仅本机安全访问，可走 SSH 隧道（远端前端端口为 80）：
 
@@ -26,8 +25,7 @@ python C:\Users\l30013931\AppData\Local\Temp\opencode\tunnel.py 18080 80
 # 然后访问 http://127.0.0.1:18080
 ```
 
-演示账号由验收环境创建，**不要把生产密码写进仓库或镜像**；请向部署负责人获取。
-`dev_alice` / `qa_bob` 分别用于 DEV 与 QA 视角演示。
+演示账号由演示环境创建，**不要把生产密码写进仓库或镜像**；请向部署负责人获取。演示数据内置 `qa_viewer` / `qa_owner` / `qa_reviewer` / `qa_runner` 等角色样例（详见 [`DEMO_DATASET.md`](DEMO_DATASET.md)）。
 
 ---
 
@@ -39,32 +37,31 @@ python C:\Users\l30013931\AppData\Local\Temp\opencode\tunnel.py 18080 80
 origin  https://github.com/LiZheng0613/billing-qa-bench.git
 ```
 
-当前验收工作在独立 worktree 的 detached HEAD 上。发布前先创建分支：
+发布到远程仓库前先确认分支与提交：
 
 ```bash
 cd <当前 worktree>
-git switch -c feat/e2e-acceptance
+git status
 
 # 只提交代码/文档，不要提交 .env.docker
-git status
 git add .
-git commit -m "feat: 多租户 Phase 1-5 与最终收口"
+git commit -m "chore: release"
 
-git push -u origin feat/e2e-acceptance
+git push -u origin <branch>
 ```
 
-发布标签（建议对最终 HEAD 打一个新标签，避免与历史 rc 标签混淆）：
+发布标签（按实际发布版本创建）：
 
 ```bash
-git tag -a v2.3.0 -m "多租户 Phase 1-5 + 最终收口"
-git push origin v2.0.0-rc5
+git tag -a v1.2.0 -m "release v1.2.0"
+git push origin v1.2.0
 ```
 
 注意事项：
 
 - `.env.docker`、`backend/.env` 已在 `.gitignore` 中，禁止提交。
 - GitHub 推送需要 PAT 或已配置的 SSH key；不要使用账号密码明文。
-- 如需合并到 `master`，通过 Pull Request 审核后合并；验收阶段不要直接改主仓。
+- 如需合并到 `master`，通过 Pull Request 审核后合并。
 - 远程仓库只存代码与文档，不存演示数据库、Trace 文件、镜像 tar 包。
 
 ---
@@ -76,7 +73,8 @@ git push origin v2.0.0-rc5
 ```text
 /opt/billing-qa-e2e
 ├── .env.docker            # 生产/demo 环境变量（不随源码覆盖）
-├── docker-compose*.yml
+├── docker-compose.yml
+├── deploy/compose/        # demo / prod / external-db 叠加层
 ├── deploy/scripts/release.sh
 ├── backend/ frontend/
 └── release-*.log          # 发布日志
@@ -87,7 +85,7 @@ git push origin v2.0.0-rc5
 ```bash
 ssh -p 443 root@42.192.113.96
 cd /opt/billing-qa-e2e
-./deploy/scripts/release.sh deploy --version v2.0.0-rc5 --build --demo
+./deploy/scripts/release.sh deploy --version v1.2.0 --build --demo
 ```
 
 - `--build` 会在远端重新构建 backend / frontend。
@@ -99,15 +97,15 @@ cd /opt/billing-qa-e2e
 生产不建议在发布脚本中构建镜像。CI 完成镜像构建/推送后，远端只做部署：
 
 ```bash
-./deploy/scripts/release.sh deploy --version v2.0.0-rc5
+./deploy/scripts/release.sh deploy --version v1.2.0
 ```
 
-实测部署临界路径约 **16.6s**，满足 25 秒零停机要求。
+部署脚本会在 25 秒内返回，旧 Worker 后台软排空。
 
 ### 3.3 回滚
 
 ```bash
-./deploy/scripts/release.sh rollback --version v2.2.3 --demo
+./deploy/scripts/release.sh rollback --version v1.1.0 --demo
 ```
 
 回滚同样走蓝绿 API + Worker 软排空；需要目标版本镜像已存在。
@@ -115,8 +113,9 @@ cd /opt/billing-qa-e2e
 ### 3.4 健康检查
 
 ```bash
-curl -fsS http://127.0.0.1:8080/health
-curl -fsS http://127.0.0.1:8080/api/v1/ops/workers   # 需管理员 Token
+# 默认 127.0.0.1:8080；如远端 .env.docker 改为 0.0.0.0:80，则替换端口
+curl -fsS http://127.0.0.1:${WEB_PORT:-8080}/health
+curl -fsS http://127.0.0.1:${WEB_PORT:-8080}/api/v1/ops/workers   # 需管理员 Token
 ```
 
 ---
@@ -146,14 +145,16 @@ ssh -p 443 -i $env:USERPROFILE\.ssh\id_rsa root@42.192.113.96 "echo OK"
 
 ```powershell
 # 源码构建并发布（首次/代码变更）
-.\deploy\scripts\remote-upgrade.ps1 -Version v2.0.0-rc5 -Build -Demo
+.\deploy\scripts\remote-upgrade.ps1 -Version v1.2.0 -Build -Demo
 
 # 使用 CI 预构建镜像（推荐，秒级）
-.\deploy\scripts\remote-upgrade.ps1 -Version v2.0.0-rc5 -Demo
+.\deploy\scripts\remote-upgrade.ps1 -Version v1.2.0 -Demo
 
 # 只校验源码包、上传、解包和 release.sh 语法，不重启服务
 .\deploy\scripts\remote-upgrade.ps1 -NoDeploy
 ```
+
+> `remote-upgrade.ps1` 使用 `git archive HEAD` 打包，因此必须先提交代码；未提交的 Compose 目录调整不会进入远端包。
 
 脚本行为：
 
@@ -197,5 +198,5 @@ ssh -p 443 -i $env:USERPROFILE\.ssh\id_rsa root@42.192.113.96 "echo OK"
 | `Permission denied (publickey)` | 重新执行 4.1 安装公钥 |
 | 发布脚本超过 25s | 多为 `--build` 镜像导出耗时；改用预构建镜像，不带 `--build` |
 | 旧 Worker 未退出 | 查看 `docker logs bqb-worker-dev-<old>`，确认 `in_flight=0` 后自动退出 |
-| 端口 8080 外部不可达 | 当前仅绑定 `127.0.0.1`，使用 SSH 隧道；如需公网访问需调整绑定并确认云安全组 |
+| 端口 8080 外部不可达 | 默认仅绑定 `127.0.0.1`，使用 SSH 隧道；如需公网访问，在 `.env.docker` 调整 `WEB_BIND_HOST` / `WEB_PORT` 并确认云安全组 |
 | 演示数据需要重置 | `docker compose ... run --rm --entrypoint /opt/venv/bin/python db-init -m billing_qa.db.init_db --demo --reset` |

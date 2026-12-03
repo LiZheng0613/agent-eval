@@ -81,7 +81,7 @@
 
 | 保留键 | 含义 |
 | --- | --- |
-| `_frames` | SSE 按到达顺序保留的帧（最多 300 帧，非流式为空数组）。`$._frames[?(@.type=='chart')]` 可只扫帧 |
+| `_frames` | SSE 按到达顺序保留的帧（最多 300 帧；超出时保留前 10 + 最新 290，中间帧丢弃）。`$._frames[?(@.type=='chart')]` 可只扫帧 |
 | `_content` | SSE 聚合文本增量 |
 
 `_frames` 在文档中排在最前，因此 `$..` 递归时**帧先于合并元数据**、帧与帧之间保持到达顺序——`first` / `last` 即流上的第一次 / 最后一次出现。
@@ -269,7 +269,7 @@ else:
 ## 6. 兼容性说明
 
 - 字符串 JSONPath 的提取行为（单命中标量、多命中列表、内置兜底路径、SSE 聚合文本兜底）**与升级前一致**；
-- `DEFAULT_EXTRACTORS`、`FALLBACK_ANSWER_PATHS` 未变；存量环境零迁移；
+- `DEFAULT_EXTRACTORS` 当前包含 `final_answer` / `session_id` / `intent` / `generated_sql` / `api_params` / `raw_db_data` / `tool_calls`；`FALLBACK_ANSWER_PATHS` 未改，存量环境零迁移；
 - 条件规则是「整体权威」：配置了 `rules` 就按规则链走，不再隐式套用内置兜底路径（除非显式 `legacy_fallback: true`）；
 - `final_answer` 之外的任意白盒字段（`session_id` / `intent` / `generated_sql` / `api_params` / `raw_db_data` / `tool_calls`）同样支持条件规则。
 

@@ -15,10 +15,10 @@ python scripts/seed_demo_history.py                 # 重建 9 条演示任务 +
 python scripts/seed_environment_runs.py --env-code QA-MOCK   # 真实引擎补 67 条 SSE 环境执行
 ```
 
-- `seed_demo.py` 幂等：每次执行都会把环境配置、用例绑定、请求变量、数据源、取数能力、取证记录、用例版本与演示账号对齐当前代码口径；
+- `seed_demo.py` 幂等：环境、数据源、取数能力与演示账号会 upsert；用例、业务口径、候选池、取证记录与用例版本仅在缺失时创建。要完全对齐当前代码口径请使用 `--reset`；
 - `--reset` 清空 `test_case` / `test_case_revision` / `execution_record` / `turn_trace` / `judge_result` / `fact_result` / `gold_query` / `batch_task` / `case_candidate` / `grader_eval` / `capability` / `data_source` / `sys_audit_log`，重建后保留 `QA-MOCK` / `QA-MOCK-JSON` / `QA-MOCK-OFFLINE` 三个环境、模型、Prompt、内置角色与管理员；
 - `seed_demo_history.py` 通过真实引擎在 `QA-MOCK-JSON` 上生成 137 条任务内执行（含 1 条自动重试）、1 条草稿沙箱试跑；`seed_environment_runs.py` 再在 `QA-MOCK`（SSE）上生成 67 条调试执行，两者都只依赖 Mock 8001 / 8002，脚本本身不构造判分字段、不改写时间；
-- 当前 `GradingMode` 只有 `LEGACY` / `ANSWER_CONTRACT`，重建数据中没有 RUBRIC 记录；旧 `seed_environment_demo.py` 会写入 RUBRIC，仅保留作历史参考，不参与本次重建；
+- 当前 `GradingMode` 只有 `LEGACY` / `ANSWER_CONTRACT`，演示数据中没有 RUBRIC 记录；旧 `seed_environment_demo.py` 会写入 RUBRIC，仅保留作历史参考，不参与演示重建；
 - 在演示库上运行 pytest / 冒烟脚本会产生 `PYTEST-*`、`BATCH20*` 等临时数据（用例、任务、执行、轮次、裁判各若干）；正式演示前重置即可恢复本页所述基线；
 - 若只是临时验证、不想重跑种子，可跑前 `pg_dump -F c` 备份、跑后 `drop schema public cascade; create schema public;` + `pg_restore` 还原：库规模、时间戳与环境探活结果原样保留（本页数据即按此方式还原后核对）。
 
@@ -150,7 +150,7 @@ Mock 注入指令（触发失败 / 熔断 / 异常等质量场景，写在用例
 | 取证记录 | 13 条 GoldQuery（12 条 `CAPABILITY` + 1 条 `AGENT_TRACE`，含事实 ID、入参、列与结果行） |
 | 用例版本 | 72 条创建记录 + `DEMO-SINGLE-001` 的 1 条 `UPDATE`（v2）+ 1 条 `ROLLBACK`（v3，快照回到 v1） |
 | 判分器自检 | 1 条内置变异集结果（5/5 识别、0 误杀） |
-| 演示账号 | 7 个（管理员 + 只读 / 编写 / 评审 / 执行各 1 个 + 锁定 `qa_locked` + 停用 `qa_disabled`） |
+| 演示账号 | 7 个（管理员 + 项目观察者 / 执行者 / 维护者 / 执行者样例 + 锁定 `qa_locked` + 停用 `qa_disabled`） |
 | 审计日志 | 7 条演示种子（登录、建用户、探活、能力认证、用例更新、Prompt 发布等）；后续登录会正常追加 |
 | 历史任务 | 9 条（4 条已完成，含 1 条错误策略 + 2 条中断 + 2 条已停止的每日 / 每周计划 + 1 条远期一次性计划） |
 
@@ -174,7 +174,7 @@ Mock 注入指令（触发失败 / 熔断 / 异常等质量场景，写在用例
 
 `seed_environment_runs.py` 在 `QA-MOCK`（SSE）上追加 67 条真实调试执行，与上述任务内执行一起构成近 7 天的环境对比数据：
 
-| 环境 | 报文形态 | 执行量 | 通过率（本次重建后，重跑会变动） |
+| 环境 | 报文形态 | 执行量 | 通过率（样例基线，重跑会变动） |
 | --- | --- | --- | --- |
 | `QA-MOCK-JSON` | 非流式 Agent 报文 | 137（任务内执行） | 77.4%（106 / 137） |
 | `QA-MOCK` | SSE 流式 | 67（单笔调试） | 79.1%（53 / 67） |
@@ -190,9 +190,9 @@ Mock 注入指令（触发失败 / 熔断 / 异常等质量场景，写在用例
 - 多步用例 `DEMO-SINGLE-MULTI-STEP`（`[MOCK:MULTISTEP]` / 话术含「分两步」）一轮回传 **2 条** `db_query`：先 `bill_current` 再 `usage_current`，用例的 `max_tool_calls=2`，`diagnostics.over_budget` 仍为 false。
 - 澄清与拒答（`CLARIFY` / `REFUSE`）回传空数组 `[]`，表示「确实没有取数」，不是「未记录」。
 - 其余用例每轮只回传 1 条：`max_tool_calls` 为 1 / 2 / 3，规划与组织回复各算一步会让 `diagnostics.over_budget` 在多数契约用例上恒为 true，读起来像 Agent 一直超预算。
-- 本次重建后 227/227 轮 `tool_calls` 均为数组（191 轮 1 条、3 轮 2 条、33 轮空数组，没有 `null`），`lucky_pass` 0 条，`over_budget` 0 条；15 条契约执行带 `missing_capabilities`，全部是澄清 / 拒答用例按契约声明了 `bill_current` 却按预期不取数。`response_raw.usage` 仍未补，页面按「Agent 用量未记录」展示。
+- 当前引擎生成的演示数据中，`turn_trace.tool_calls` 均为数组（取数轮有记录、澄清/拒答为空数组），不会出现 `null`；具体轮数与执行数会随种子脚本重跑变化。
 
-原先用于演示「幸运通过」的用例已更名为 `DEMO-CONTRACT-BALANCE-EVIDENCE`（`plan_spec` 要求 `balance_account`）：答案正确且带取数证据，`lucky_pass` 诊断保持 false；「幸运通过」逻辑本身仍在代码里，由 `backend/tests/test_grading_answer_grader.py` 覆盖。
+`DEMO-CONTRACT-BALANCE-EVIDENCE` 用于演示「答案正确且带取数证据」：`plan_spec` 要求 `balance_account`，`lucky_pass` 诊断保持 false；「幸运通过」逻辑本身由 `backend/tests/test_grading_answer_grader.py` 覆盖。
 
 ## 6. 取数资产与 Mock 能力
 
@@ -207,9 +207,9 @@ python -m uvicorn mock_servers.capability_api:app --host 127.0.0.1 --port 8003
 
 | 接口 | 说明 |
 | --- | --- |
-| `POST /execute` | 执行参数化查询，返回 `columns / rows / row_count / truncated / executor_version` |
+| `POST /execute` | 执行参数化查询，`data` 下返回 `columns / rows / row_count / truncated / executor_version` |
 | `GET /health` | 探活 |
-| `GET /meta` | 返回工具版本、只读标记、限额与支持的能力清单 |
+| `GET /meta` | 返回 `tool_version`、只读标记、限额与支持的能力清单 |
 | `GET /logs` | 按 `session_id` / `since_seq` 增量返回工具调用日志 |
 
 能力清单：
@@ -240,11 +240,11 @@ Mock 执行器同时提供可复现的失败样本：未知能力或缺少 `capa
 | 账号 | 密码 | 角色 | 用途 |
 | --- | --- | --- | --- |
 | `admin` | `admin123` | 系统管理员 | 全功能演示 |
-| `qa_viewer` | `Viewer#12345` | 只读观察员 | 查看大盘 / 用例 / Trace，写操作返回 403 |
-| `qa_owner` | `CaseOwner#12345` | 用例编写员 | 写用例、执行调试与批量任务 |
-| `qa_reviewer` | `Reviewer#12345` | 用例评审员 | 评审 / 冻结 / 回滚与取数资产 |
-| `qa_runner` | `Runner#12345` | 测试执行员 | 执行任务、查看 Trace、导出结果 |
-| `qa_locked` | `Locked#12345` | 只读观察员 | `LOCKED` 且 `locked_until=2026-12-31 09:00`，演示账号锁定与「解锁」操作 |
-| `qa_disabled` | `Disabled#12345` | 只读观察员 | `DISABLED`，演示停用账号无法登录 |
+| `qa_viewer` | `Viewer#12345` | 项目观察者 | 查看大盘 / 用例 / Trace，写操作返回 403 |
+| `qa_owner` | `CaseOwner#12345` | 项目执行者 | 编写用例、调试、批量任务与流转发起 |
+| `qa_reviewer` | `Reviewer#12345` | 项目维护者 | 用例审核 / 冻结 / 回滚、资产维护与流转审批 |
+| `qa_runner` | `Runner#12345` | 项目执行者 | 执行任务、查看 Trace、导出结果 |
+| `qa_locked` | `Locked#12345` | 项目观察者 | `LOCKED` 且 `locked_until=2026-12-31 09:00`，演示账号锁定与「解锁」操作 |
+| `qa_disabled` | `Disabled#12345` | 项目执行者 | `DISABLED`，演示停用账号无法登录 |
 
 > 演示账号默认不强制改密，便于直接登录体验；正式环境请删除或重置。

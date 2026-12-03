@@ -87,6 +87,10 @@ if [[ -n "${TARGET_VERSION}" ]]; then
     export APP_VERSION="${TARGET_VERSION}"
 fi
 CURRENT_VERSION="${APP_VERSION:-latest}"
+RELEASE_SUFFIX="${RELEASE_SUFFIX:-$(date +%Y%m%d%H%M%S)}"
+NEW_API_CONTAINER="bqb-api-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
+NEW_WORKER_QA_CONTAINER="bqb-worker-qa-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
+NEW_WORKER_DEV_CONTAINER="bqb-worker-dev-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
 COMPOSE_PROJECT="${COMPOSE_PROJECT_NAME:-billing-qa}"
 TRACE_VOLUME="${COMPOSE_PROJECT}_trace_data"
 IMAGE_PREFIX="${IMAGE_REGISTRY:-billing-qa}"
@@ -97,12 +101,12 @@ RUNTIME_REDIS_URL="${REDIS_URL:-redis://:${REDIS_PASSWORD:-}@redis:6379/1}"
 
 COMPOSE_FILES=(-f "${ROOT_DIR}/docker-compose.yml")
 if [[ "${DEMO_MODE}" == "true" ]]; then
-    COMPOSE_FILES+=(-f "${ROOT_DIR}/docker-compose.demo.yml")
+    COMPOSE_FILES+=(-f "${ROOT_DIR}/deploy/compose/docker-compose.demo.yml")
 elif [[ "${BUILD_LOCAL}" != "true" ]]; then
-    COMPOSE_FILES+=(-f "${ROOT_DIR}/docker-compose.prod.yml")
+    COMPOSE_FILES+=(-f "${ROOT_DIR}/deploy/compose/docker-compose.prod.yml")
 fi
 if [[ "${EXTERNAL_DB}" == "true" ]]; then
-    COMPOSE_FILES+=(-f "${ROOT_DIR}/docker-compose.external-db.yml")
+    COMPOSE_FILES+=(-f "${ROOT_DIR}/deploy/compose/docker-compose.external-db.yml")
 fi
 COMPOSE=(docker compose --env-file "${ENV_FILE}" "${COMPOSE_FILES[@]}")
 
@@ -118,14 +122,22 @@ preflight_check() {
             echo "[ERROR] ADMIN_PASSWORD 仍为占位值，请替换后再发布。" >&2
             exit 1
         fi
+        if [[ -n "${DEFAULT_PROJECT_CODE:-}" ]]; then
+            echo "[ERROR] 生产环境禁止配置 DEFAULT_PROJECT_CODE。" >&2
+            exit 1
+        fi
+        if [[ "${MCP_ALLOW_DEV_BYPASS:-false}" == "true" ]]; then
+            echo "[ERROR] 生产环境禁止开启 MCP_ALLOW_DEV_BYPASS。" >&2
+            exit 1
+        fi
         if [[ "${EXTERNAL_DB}" == "true" ]]; then
-            if [[ -z "${DATABASE_URL:-}" || -z "${REDIS_URL:-}" ]]; then
-                echo "[ERROR] --external-db 模式必须配置 DATABASE_URL 与 REDIS_URL。" >&2
+            if [[ -z "${DATABASE_URL:-}" || -z "${MIGRATION_DATABASE_URL:-}" || -z "${REDIS_URL:-}" ]]; then
+                echo "[ERROR] --external-db 模式必须配置 DATABASE_URL、MIGRATION_DATABASE_URL 与 REDIS_URL。" >&2
                 exit 1
             fi
         else
-            if [[ -z "${POSTGRES_PASSWORD:-}" || "${POSTGRES_PASSWORD}" == CHANGE_ME* || -z "${REDIS_PASSWORD:-}" || "${REDIS_PASSWORD}" == CHANGE_ME* ]]; then
-                echo "[ERROR] 内置数据库模式必须设置非占位的 POSTGRES_PASSWORD 与 REDIS_PASSWORD。" >&2
+            if [[ -z "${POSTGRES_PASSWORD:-}" || "${POSTGRES_PASSWORD}" == CHANGE_ME* || -z "${DB_APP_PASSWORD:-}" || "${DB_APP_PASSWORD}" == CHANGE_ME* || -z "${REDIS_PASSWORD:-}" || "${REDIS_PASSWORD}" == CHANGE_ME* ]]; then
+                echo "[ERROR] 内置数据库模式必须设置非占位的 POSTGRES_PASSWORD、DB_APP_PASSWORD 与 REDIS_PASSWORD。" >&2
                 exit 1
             fi
         fi
@@ -202,8 +214,7 @@ reload_frontend() {
 }
 
 run_api_container() {
-    local tag="$1" network="$2" container="bqb-api-$1"
-    docker rm -f "${container}" >/dev/null 2>&1 || true
+    local tag="$1" network="$2" container="$3"
     docker run -d \
         --name "${container}" \
         --restart unless-stopped \
@@ -217,6 +228,13 @@ run_api_container() {
         -e REDIS_URL="${RUNTIME_REDIS_URL}" \
         --read-only \
         --tmpfs /tmp:rw,size=512m,mode=1777 \
+        --security-opt no-new-privileges:true \
+        --cap-drop ALL \
+        --cpus "${BACKEND_CPU_LIMIT:-2.0}" \
+        --memory "${BACKEND_MEM_LIMIT:-2G}" \
+        --log-driver json-file \
+        --log-opt max-size=20m \
+        --log-opt max-file=5 \
         --ulimit nofile=65535:65535 \
         -v "${TRACE_VOLUME}:/data/traces" \
         "${IMAGE_PREFIX}/backend:${tag}" api
@@ -224,9 +242,7 @@ run_api_container() {
 }
 
 run_worker_container() {
-    local stage="$1" tag="$2" network="$3"
-    local container="bqb-worker-$(printf '%s' "${stage}" | tr '[:upper:]' '[:lower:]')-${tag}"
-    docker rm -f "${container}" >/dev/null 2>&1 || true
+    local stage="$1" tag="$2" network="$3" container="$4"
     docker run -d \
         --name "${container}" \
         --restart on-failure \
@@ -234,6 +250,7 @@ run_worker_container() {
         --env-file "${ENV_FILE}" \
         -e APP_ENV="${APP_ENV:-prod}" \
         -e APP_ROLE=worker \
+        -e WORKER_ID="${container}" \
         -e WORKER_STAGE_FILTER="${stage}" \
         -e INLINE_WORKER_ENABLED=false \
         -e APP_VERSION="${tag}" \
@@ -241,6 +258,13 @@ run_worker_container() {
         -e REDIS_URL="${RUNTIME_REDIS_URL}" \
         --read-only \
         --tmpfs /tmp:rw,size=512m,mode=1777 \
+        --security-opt no-new-privileges:true \
+        --cap-drop ALL \
+        --cpus "${WORKER_CPU_LIMIT:-2.0}" \
+        --memory "${WORKER_MEM_LIMIT:-2G}" \
+        --log-driver json-file \
+        --log-opt max-size=20m \
+        --log-opt max-file=5 \
         --ulimit nofile=65535:65535 \
         --health-cmd "python -c 'import os; os.kill(1, 0)'" \
         --health-interval 15s \
@@ -252,11 +276,11 @@ run_worker_container() {
 }
 
 wait_workers_registered() {
-    local api_container="$1" tag="$2" deadline
+    local api_container="$1" qa_id="$2" dev_id="$3" deadline
     deadline=$(( $(date +%s) + WORKER_READY_TIMEOUT ))
     while [[ $(date +%s) -lt ${deadline} ]]; do
         if docker exec "${api_container}" python -m billing_qa.ops_cli list 2>/dev/null \
-            | awk -v tag="${tag}" '$4 == tag && ($3 == "QA" || $3 == "DEV") { found++ } END { exit(found >= 2 ? 0 : 1) }'; then
+            | awk -v qa="${qa_id}" -v dev="${dev_id}" '$1 == qa || $1 == dev { found++ } END { exit(found >= 2 ? 0 : 1) }'; then
             return 0
         fi
         sleep 1
@@ -294,29 +318,36 @@ record_history() {
 
 deploy_api_blue_green() {
     local network="$1"
-    echo "[INFO] API 蓝绿切换: bqb-api-${CURRENT_VERSION}"
-    run_api_container "${CURRENT_VERSION}" "${network}"
-    write_upstream "bqb-api-${CURRENT_VERSION}"
+    echo "[INFO] API 蓝绿切换: ${NEW_API_CONTAINER}"
+    run_api_container "${CURRENT_VERSION}" "${network}" "${NEW_API_CONTAINER}"
+    write_upstream "${NEW_API_CONTAINER}"
     reload_frontend
     # 旧 API 容器现在没有流量，优雅停止。
     local old
     for old in $(docker ps --filter 'name=bqb-api-' --format '{{.Names}}'); do
-        if [[ "${old}" != "bqb-api-${CURRENT_VERSION}" ]]; then
+        if [[ "${old}" != "${NEW_API_CONTAINER}" ]]; then
             echo "[INFO] 停止旧 API 容器 ${old}"
             docker stop "${old}" >/dev/null || true
         fi
     done
+    # 清理历史上已退出的旧 API 容器，避免残留堆积。
+    local stale_api
+    for stale_api in $(docker ps -a --filter 'name=bqb-api-' --filter 'status=exited' --format '{{.Names}}'); do
+        docker rm "${stale_api}" >/dev/null 2>&1 || true
+    done
 }
 
 deploy_workers_soft_drain() {
-    local network="$1" api_container="bqb-api-${CURRENT_VERSION}"
-    echo "[INFO] 启动新版 Worker（QA / DEV）"
-    run_worker_container QA "${CURRENT_VERSION}" "${network}"
-    run_worker_container DEV "${CURRENT_VERSION}" "${network}"
-    wait_workers_registered "${api_container}" "${CURRENT_VERSION}"
-    echo "[INFO] 向旧版本 Worker 写 DRAINING（并行软排空，不等待长用例）"
+    local network="$1" api_container="${NEW_API_CONTAINER}"
+    echo "[INFO] 启动新版 Worker: ${NEW_WORKER_QA_CONTAINER} / ${NEW_WORKER_DEV_CONTAINER}"
+    run_worker_container QA "${CURRENT_VERSION}" "${network}" "${NEW_WORKER_QA_CONTAINER}"
+    run_worker_container DEV "${CURRENT_VERSION}" "${network}" "${NEW_WORKER_DEV_CONTAINER}"
+    wait_workers_registered "${api_container}" "${NEW_WORKER_QA_CONTAINER}" "${NEW_WORKER_DEV_CONTAINER}"
+    echo "[INFO] 向旧 Worker 写 DRAINING（支持同 TAG 重发软排空，绝不强杀在途长用例）"
     docker exec "${api_container}" python -m billing_qa.ops_cli drain-old \
-        --keep-version "${CURRENT_VERSION}"
+        --keep-version "${CURRENT_VERSION}" \
+        --keep-worker-id "${NEW_WORKER_QA_CONTAINER}" \
+        --keep-worker-id "${NEW_WORKER_DEV_CONTAINER}"
     # 清理历史上已经自然退出（Exited 0）的残余容器，不影响在途旧 Worker。
     local stale
     for stale in $(docker ps -a --filter 'name=bqb-worker-' --filter 'status=exited' --format '{{.Names}}'); do

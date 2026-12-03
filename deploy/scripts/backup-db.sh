@@ -48,10 +48,46 @@ case "${ACTION}" in
             echo "[ERROR] 请提供有效的备份文件路径: backup-db.sh restore <file.dump>" >&2
             exit 1
         fi
-        echo "[WARN] 即将使用 ${DUMP_FILE} 覆盖恢复数据库 ${PG_DB}，先停止 backend 写入..."
-        "${COMPOSE[@]}" stop backend || true
-        # 无论 pg_restore 成功与否，退出前都保证拉起 backend，避免服务长期停机
-        trap 'echo "[INFO] 重新启动 backend..."; "${COMPOSE[@]}" start backend || true' EXIT
+        echo "[WARN] 即将使用 ${DUMP_FILE} 覆盖恢复数据库 ${PG_DB}，先停止蓝绿 API / Worker / cron 写入..."
+        # 蓝绿 API 与 Worker 是 release.sh 通过 docker run 启动的独立容器，
+        # 并不在 compose 服务中；必须直接按容器名停止，不能用 compose stop。
+        RESTORE_CONTAINERS=()
+        while IFS= read -r name; do
+            [[ -n "${name}" ]] && RESTORE_CONTAINERS+=("${name}")
+        done < <(
+            docker ps \
+                --filter 'name=bqb-api-' \
+                --filter 'name=bqb-worker-' \
+                --filter 'name=billing-qa-cron-' \
+                --format '{{.Names}}'
+        )
+        if [[ ${#RESTORE_CONTAINERS[@]} -gt 0 ]]; then
+            docker stop "${RESTORE_CONTAINERS[@]}" >/dev/null || true
+        fi
+        restore_containers_start() {
+            if [[ ${#RESTORE_CONTAINERS[@]} -eq 0 ]]; then
+                return
+            fi
+            echo "[INFO] 重新启动 API / Worker / cron 容器..."
+            local name
+            for name in "${RESTORE_CONTAINERS[@]}"; do
+                if ! docker start "${name}" >/dev/null 2>&1; then
+                    sleep 1
+                    if ! docker start "${name}" >/dev/null 2>&1; then
+                        echo "[WARN] 容器 ${name} 启动失败，请手动检查" >&2
+                    fi
+                fi
+            done
+            # API 容器重启后 Docker 可能分配新 IP；reload nginx 重新解析 upstream，
+            # 避免前端持续 502。
+            local frontend
+            frontend=$(docker ps --filter 'name=billing-qa-frontend-' --format '{{.Names}}' | head -n 1)
+            if [[ -n "${frontend}" ]]; then
+                docker exec "${frontend}" nginx -s reload >/dev/null 2>&1 || true
+            fi
+        }
+        # 无论 pg_restore 成功与否，退出前都保证拉起已停止的容器，避免服务长期停机
+        trap restore_containers_start EXIT
         restore_rc=0
         "${COMPOSE[@]}" exec -T postgres pg_restore \
             -U "${PG_USER}" -d "${PG_DB}" --clean --if-exists --no-owner --no-privileges < "${DUMP_FILE}" || restore_rc=$?
