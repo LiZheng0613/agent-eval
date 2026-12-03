@@ -146,7 +146,8 @@ class FactAtom(BaseModel):
     value: float | str | bool | None = None
     values: list[str] = Field(default_factory=list)
     unit: str | None = Field(default=None, max_length=16)
-    tolerance: float = Field(default=0.0, ge=0)
+    # None = 未设置（按单位取默认容差：金额 0.01 / 百分比 0.1）；显式 0 表示精确匹配
+    tolerance: float | None = Field(default=None, ge=0)
     time_scope: str | None = None
     matcher: str | None = None
     evidence_required: bool = True

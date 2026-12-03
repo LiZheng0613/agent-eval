@@ -74,11 +74,25 @@ def test_lenient_extras_allow_grounded_extension() -> None:
     assert result.gates["extras"]
 
 
-def test_all_degraded_facts_do_not_kill() -> None:
+def test_all_degraded_must_facts_do_not_fail_open() -> None:
+    """P0-05：声明了 Must 事实但全部无法验证时，事实闸门不得放行（旧用例断言的是 fail-open 缺陷行为）。"""
     envelope = AnswerEnvelope(
         must=[FactAtom(id="tone", kind="text", value="服务态度")]
     )
     answer = "我们非常重视您的体验。"
     result = grade_envelope(envelope, answer, [])
-    assert result.gates["facts"]
+    assert not result.gates["facts"]
     assert result.degraded
+    assert result.all_must_unverified is True
+    # 全部 Must 未验证时完整性无意义（None），而不是 100
+    assert result.scorecard["fact_completeness"] is None
+    assert any("不放行" in note for note in result.notes)
+
+
+def test_no_must_facts_keeps_fact_gate_open() -> None:
+    """无 Must 事实的纯行为契约不受 P0-05 影响。"""
+    envelope = AnswerEnvelope(must=[])
+    result = grade_envelope(envelope, "我们非常重视您的体验。", [])
+    assert result.gates["facts"]
+    assert result.all_must_unverified is False
+    assert result.scorecard["fact_completeness"] == 100.0

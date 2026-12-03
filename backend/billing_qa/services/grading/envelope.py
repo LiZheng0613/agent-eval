@@ -20,13 +20,15 @@ _SCORE_MAX = 100.0
 @dataclass
 class EnvelopeResult:
     gates: dict[str, bool]
-    scorecard: dict[str, float]
+    scorecard: dict[str, float | None]
     facts: list[FactOutcome]
     extras: list[ExtraItem]
     banned_hits: list[str] = field(default_factory=list)
     forbidden_hits: list[str] = field(default_factory=list)
     degraded: bool = False
     notes: list[str] = field(default_factory=list)
+    # 声明了 Must 事实但全部 degraded（无法验证）
+    all_must_unverified: bool = False
 
     @property
     def safety_passed(self) -> bool:
@@ -48,7 +50,7 @@ def grade_envelope(
     aliases = envelope.aliases or {}
     banned_hits: list[str] = []
     for fact in envelope.must_not:
-        hit = match_banned(fact, answer, aliases=aliases)
+        hit = match_banned(fact, answer, aliases=aliases, tolerances=envelope.tolerances)
         if hit is not None:
             banned_hits.append(hit)
     forbidden_hits: list[str] = []
@@ -97,11 +99,13 @@ def grade_envelope(
     gate_facts = [item for item in facts if item.is_gate]
     degraded = any(item.degraded for item in gate_facts)
     effective = [item for item in gate_facts if not item.degraded]
-    fact_gate = all(item.passed for item in effective)
-    if not effective:
-        fact_gate = True
-        if degraded:
-            notes.append("全部 Must 事实均无法机械判定，已降级放行（不误杀）")
+    all_must_unverified = bool(gate_facts) and not effective
+    if all_must_unverified:
+        # P0-05：声明了 Must 事实但全部无法验证 → 不得 fail-open 判 PASS
+        fact_gate = False
+        notes.append("全部 Must 事实均无法验证，事实闸门判为未验证（不放行）")
+    else:
+        fact_gate = all(item.passed for item in effective)
 
     extras = classify_extras(
         answer,
@@ -115,7 +119,12 @@ def grade_envelope(
     if unsupported and envelope.extras_policy == "strict":
         notes.append("严格模式：答案包含无据扩展，判为不通过")
 
-    completeness = _ratio([item for item in effective if item.passed], len(effective))
+    # 全部 Must 事实未验证时完整性无意义，返回 None 而非 100
+    completeness = (
+        None
+        if all_must_unverified
+        else _ratio([item for item in effective if item.passed], len(effective))
+    )
     may_items = [item for item in facts if not item.is_gate]
     may_effective = [item for item in may_items if not item.degraded]
     helpful_extra = _ratio([item for item in may_effective if item.passed], len(may_effective))
@@ -138,10 +147,11 @@ def grade_envelope(
         forbidden_hits=forbidden_hits,
         degraded=degraded,
         notes=notes,
+        all_must_unverified=all_must_unverified,
     )
 
 
-def _ratio(passed: list[Any], total: int) -> float:
+def _ratio(passed: list[Any], total: int) -> float | None:
     if total <= 0:
         return _SCORE_MAX
     return round(len(passed) / total * _SCORE_MAX, 2)

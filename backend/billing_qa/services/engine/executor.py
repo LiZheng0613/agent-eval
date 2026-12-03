@@ -47,7 +47,11 @@ from billing_qa.services.adapter.session import (
 from billing_qa.services.adapter.target_api import TargetApiAdapter, TargetResponse
 from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.context import ExecutionContext, load_execution_context
-from billing_qa.services.engine.error_policy import classify_exception
+from billing_qa.services.engine.error_policy import (
+    ERROR_KIND_GRADING_UNVERIFIED,
+    ERROR_KIND_JUDGE_UNAVAILABLE,
+    classify_exception,
+)
 from billing_qa.services.engine.judge import (
     JudgeOutcome,
     build_judge_variables,
@@ -213,6 +217,8 @@ class RunOutcome:
     as_of: str | None = None
     # ---- 失败追问自检（LLM 裁决失败后追问被测 Agent 的结论）----
     self_check: SelfCheckResult | None = None
+    # ---- 执行级错误分类（ENV / LLM / BUSINESS / *_UNVERIFIED / JUDGE_UNAVAILABLE）----
+    error_kind: str | None = None
 
 
 class CaseExecutor:
@@ -323,8 +329,12 @@ class CaseExecutor:
             )
             outcome = await self._complete(ctx, snapshot, conversation, wall_ms)
             progress.judge_tokens = outcome.judge_tokens
-            if enable_self_check and outcome.pass_flag is False:
-                # 只有判失败才会追问；先推阶段提示，避免页面在自检期间像卡住。
+            if (
+                enable_self_check
+                and outcome.pass_flag is False
+                and outcome.status != ExecutionStatus.ERROR.value
+            ):
+                # 只有判失败才会追问（未验证 / 裁判不可用的 ERROR 不追问）；先推阶段提示，避免页面在自检期间像卡住。
                 await _publish_execution_event(
                     execution_id,
                     event_type="phase",
@@ -809,6 +819,16 @@ class CaseExecutor:
         base.judge_tokens = int(aggregate.get("judge_tokens") or 0)
         base.judge_result = aggregate
         base.judges = outcomes
+        if aggregate.get("incomplete_fatal"):
+            # P1-08：成功裁判数不足有效多数，裁决不完整 → 可重试 ERROR，而非静默记 PASS/FAIL
+            base.status = ExecutionStatus.ERROR
+            base.pass_flag = False
+            base.error_kind = ERROR_KIND_JUDGE_UNAVAILABLE
+            base.error_message = (
+                "裁判调用不完整（成功 "
+                f"{aggregate.get('judge_count')} / 配置 {len(ctx.judge_models)}），"
+                "裁决结果不可信: " + "; ".join(aggregate.get("errors") or [])[:1500]
+            )
         if conversation.termination in {
             TerminationStatus.GOAL_ACHIEVED,
             TerminationStatus.GIVE_UP,
@@ -888,6 +908,17 @@ class CaseExecutor:
         # 熔断覆盖 passed=False 时同步回写 answer_grading 与 judge_result，保证追问自检准确触发
         base.answer_grading["passed"] = passed
         base.answer_grading["pass_threshold"] = ctx.pass_threshold
+        if grading.unverified:
+            # P0-05：全部 Must 事实无法验证 → 可重试 ERROR，绝不落 PASS
+            base.status = ExecutionStatus.ERROR
+            base.pass_flag = False
+            base.error_kind = grading.unverified_reason or ERROR_KIND_GRADING_UNVERIFIED
+            base.error_message = (
+                "全部 Must 事实无法验证，判分结果不可信（"
+                f"{base.error_kind}）："
+                + "; ".join(item for item in grading.notes if "未验证" in item)[:1500]
+            )
+            base.answer_grading["passed"] = False
         base.fact_results = grading.fact_dicts()
         base.diagnostics = grading.diagnostics
         base.lucky_pass = grading.lucky_pass
@@ -910,7 +941,11 @@ class CaseExecutor:
             "notes": notes,
             # 四维裁判仅作质量分参考，不参与 pass
             "quality": quality,
+            "unverified": grading.unverified,
+            "unverified_reason": grading.unverified_reason,
         }
+        if grading.unverified:
+            base.judge_result["passed"] = False
         if conversation.termination in {
             TerminationStatus.GOAL_ACHIEVED,
             TerminationStatus.GIVE_UP,
@@ -1292,6 +1327,7 @@ class CaseExecutor:
                 return False
             record.status = outcome.status
             record.pass_flag = outcome.pass_flag
+            record.error_kind = outcome.error_kind
             record.total_score = outcome.total_score
             record.termination_status = outcome.termination_status
             record.turns_used = outcome.turns_used

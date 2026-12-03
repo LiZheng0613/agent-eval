@@ -30,14 +30,44 @@ def variants(term: str, aliases: dict[str, list[str]] | None) -> list[str]:
     return result
 
 
+_NUMERIC_TOKEN = re.compile(r"^[0-9A-Za-z_.\-]+$")
+
+
 def contains_any(text: str, terms: list[str]) -> str | None:
-    """返回首个在文本中命中的写法。"""
+    """返回首个在文本中命中的写法。
+
+    纯数字 / ASCII 字母数字 token 必须整词命中（边界校验），避免 ``10`` 命中 ``共100笔``、
+    ``10.5`` 或 ``210``；中文及混合词保持子串匹配。
+    """
     normalized = normalize_text(text)
     for term in terms:
-        candidate = normalize_text(term)
-        if candidate and candidate in normalized:
+        if candidate_in(normalize_text(term), normalized, raw_text=text):
             return term
     return None
+
+
+def candidate_in(candidate: str, normalized_text: str, *, raw_text: str | None = None) -> bool:
+    """单个写法是否命中文本。
+
+    数字 / ASCII token 在**保留标点的原文**上做边界匹配（``(?<![0-9A-Za-z_.])token(?![0-9A-Za-z_.])``），
+    这样 ``A2024001（2026-10）`` 仍能命中 ``A2024001``，而 ``10`` 不会命中 ``100`` / ``10.5`` / ``210``。
+    """
+    if not candidate:
+        return False
+    if _NUMERIC_TOKEN.match(candidate):
+        lowered = str(raw_text if raw_text is not None else normalized_text).lower()
+        if _token_boundary_match(lowered, candidate.lower()):
+            return True
+        # 千分位金额：1,234.50 需能命中 1234.50
+        if "," in lowered:
+            return _token_boundary_match(lowered.replace(",", ""), candidate.lower())
+        return False
+    return candidate in normalized_text
+
+
+def _token_boundary_match(text: str, token: str) -> bool:
+    pattern = re.compile(r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])")
+    return pattern.search(text) is not None
 
 
 def to_decimal(value: Any) -> Decimal | None:
@@ -56,11 +86,11 @@ def close_enough(actual: Any, expected: Any, tolerance: float) -> bool:
 
 
 def money_tolerance(
-    unit: str | None, tolerance: float, tolerances: dict[str, float] | None
+    unit: str | None, tolerance: float | None, tolerances: dict[str, float] | None
 ) -> float:
-    """按单位取默认容差：金额 0.01，百分比 0.1。"""
-    if tolerance:
-        return tolerance
+    """按单位取默认容差：金额 0.01，百分比 0.1；显式 ``tolerance=0`` 表示精确匹配（P2-02）。"""
+    if tolerance is not None:
+        return float(tolerance)
     table = tolerances or {}
     if (unit or "CNY").upper() in {"CNY", "RMB", "元", "YUAN"}:
         return float(table.get("money", 0.01))

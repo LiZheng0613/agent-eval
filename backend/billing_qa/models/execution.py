@@ -75,7 +75,7 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         Integer, default=1, comment="第几次尝试（环境类失败自动重试时递增）"
     )
     error_kind: Mapped[str | None] = mapped_column(
-        String(16), comment="错误分类：ENV/BUSINESS，空表示无异常"
+        String(64), comment="错误分类：ENV/LLM/BUSINESS/GRADING_UNVERIFIED/CONTRACT_UNVERIFIED/JUDGE_UNAVAILABLE，空表示无异常"
     )
     pass_flag: Mapped[bool | None] = mapped_column(Boolean)
     total_score: Mapped[float | None] = mapped_column(Float)

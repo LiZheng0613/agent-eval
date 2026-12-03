@@ -345,3 +345,91 @@ def test_run_judges_avg_strategy(monkeypatch: Any) -> None:
     assert aggregate["total_score"] == 80
     assert aggregate["pass"] is True
     assert aggregate["judge_count"] == 2
+
+
+# ---------------------------------------------------------------------- #
+# WP-04 / P1-08：多裁判部分失败时不得静默按成功子集聚合
+# ---------------------------------------------------------------------- #
+def _run_judges_with_failures(monkeypatch: Any, failures: set[str], strategy: str) -> dict[str, Any]:
+    async def fake_judge_one(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+        if model.name in failures:
+            raise LLMError(f"{model.name} down")
+        return _outcome(90, True)
+
+    monkeypatch.setattr("billing_qa.services.engine.judge._judge_one", fake_judge_one)
+    models = [
+        SimpleNamespace(id=1, name="A", model_name="m1"),
+        SimpleNamespace(id=2, name="B", model_name="m2"),
+        SimpleNamespace(id=3, name="C", model_name="m3"),
+    ]
+    aggregate, outcomes = asyncio.run(
+        run_judges(
+            models=models,  # type: ignore[arg-type]
+            prompt_template="评分 {{case_type}}",
+            variables={"case_type": "SINGLE"},
+            strategy=strategy,
+            threshold=60,
+            termination_status="COMPLETED",
+        )
+    )
+    aggregate["_outcomes"] = outcomes
+    return aggregate
+
+
+def test_veto_with_partial_failures_forces_fail_and_marks_incomplete(monkeypatch: Any) -> None:
+    """2 裁判 VETO：1 PASS + 1 LLMError → passed=False、incomplete_fatal=True、degraded=True。"""
+    async def fake_judge_one(model: Any, prompt: str, **kwargs: Any) -> JudgeOutcome:
+        if model.name == "B":
+            raise LLMError("B down")
+        return _outcome(90, True)
+
+    monkeypatch.setattr("billing_qa.services.engine.judge._judge_one", fake_judge_one)
+    models = [
+        SimpleNamespace(id=1, name="A", model_name="m1"),
+        SimpleNamespace(id=2, name="B", model_name="m2"),
+    ]
+    aggregate, outcomes = asyncio.run(
+        run_judges(
+            models=models,  # type: ignore[arg-type]
+            prompt_template="评分",
+            variables={},
+            strategy="VETO",
+            threshold=60,
+            termination_status="COMPLETED",
+        )
+    )
+    assert len(outcomes) == 1
+    assert aggregate["pass"] is False
+    assert aggregate["incomplete_fatal"] is True
+    assert aggregate["judge_incomplete"] is True
+    assert aggregate["degraded"] is True
+    assert aggregate["judge_count"] == 1
+    assert aggregate["judge_total"] == 2
+    assert aggregate["policy_notes"][0].startswith("裁判不完整：1 个裁判调用失败")
+    assert any("调用失败" in part for part in aggregate["reason"].split("\n"))
+
+
+def test_majority_below_half_is_incomplete_fatal(monkeypatch: Any) -> None:
+    """3 裁判：1 PASS + 2 LLMError → 成功数不足半数 → incomplete_fatal=True，passed=False。"""
+    aggregate = _run_judges_with_failures(monkeypatch, {"B", "C"}, "AVG")
+    assert aggregate["judge_count"] == 1
+    assert aggregate["incomplete_fatal"] is True
+    assert aggregate["pass"] is False
+
+
+def test_majority_at_or_above_half_is_degraded_but_not_fatal(monkeypatch: Any) -> None:
+    """3 裁判：2 PASS + 1 LLMError → 结论降级标记但仍可按多数意见判定。"""
+    aggregate = _run_judges_with_failures(monkeypatch, {"C"}, "AVG")
+    assert aggregate["judge_count"] == 2
+    assert aggregate["incomplete_fatal"] is False
+    assert aggregate["judge_incomplete"] is True
+    assert aggregate["pass"] is True
+
+
+def test_all_judge_failures_still_raise(monkeypatch: Any) -> None:
+    aggregate = None
+    try:
+        aggregate = _run_judges_with_failures(monkeypatch, {"A", "B", "C"}, "AVG")
+    except LLMError:
+        pass
+    assert aggregate is None

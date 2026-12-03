@@ -164,3 +164,108 @@ def test_diagnostics_flags_missing_capabilities() -> None:
     assert diagnostics["missing_capabilities"] == ["order_detail"]
     assert diagnostics["repeated_queries"] == []
     assert diagnostics["evidence_rows"] == 2
+
+# ---------------------------------------------------------------------- #
+# WP-04 / P0-05：全部 Must 事实无法验证时禁止 fail-open
+# ---------------------------------------------------------------------- #
+_TEXT_ONLY_SNAPSHOT = {
+    "grading_mode": "ANSWER_CONTRACT",
+    "input_type": "CLEAR",
+    "as_of": "2026-10",
+    "answer_envelope": {
+        # 全 text 无 keywords：确定性匹配器无法判定
+        "must": [
+            {"id": "tone", "kind": "text", "value": "服务态度"},
+            {"id": "channel", "kind": "boolean", "value": True},
+        ],
+        "extras_policy": "lenient",
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_all_must_degraded_without_judge_is_unverified_contract_not_pass() -> None:
+    """未配置裁判 + 全 Must 无法机械判定 → passed=False、completeness=None、CONTRACT_UNVERIFIED。"""
+    records = [{"query": "服务态度如何？", "final_answer": "我们非常重视您的体验。"}]
+    grading = await grade_answer(snapshot=_TEXT_ONLY_SNAPSHOT, turn_records=records)
+    assert grading.passed is False
+    assert grading.gates["facts"] is False
+    assert grading.unverified is True
+    assert grading.unverified_reason == "CONTRACT_UNVERIFIED"
+    assert grading.scorecard["fact_completeness"] is None
+    assert grading.degraded is True
+    assert grading.to_dict()["unverified"] is True
+
+
+@pytest.mark.asyncio
+async def test_all_must_degraded_with_unavailable_judge_is_unverified_grading() -> None:
+    """配置了裁判但语义模型不可用（调用异常）→ GRADING_UNVERIFIED（可重试）。"""
+
+    class _FailingClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FailingClient":
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+        async def chat(self, *args: object, **kwargs: object) -> None:
+            from billing_qa.services.llm.client import LLMError
+
+            raise LLMError("judge model down")
+
+    import billing_qa.services.grading.semantic as semantic_module
+
+    original_client = semantic_module.LLMClient
+    semantic_module.LLMClient = _FailingClient  # type: ignore[misc]
+    try:
+        judge = {
+            "id": 1,
+            "code": "JUDGE",
+            "name": "judge",
+            "role": "JUDGE",
+            "base_url": "http://127.0.0.1:1/v1",
+            "api_key": None,
+            "model_name": "mock",
+            "temperature": 0.0,
+            "top_p": None,
+            "max_tokens": 10,
+            "timeout_seconds": 1.0,
+            "rpm_limit": 0,
+            "max_retries": 0,
+            "response_format_json": True,
+        }
+        from billing_qa.services.llm.client import ModelContext
+
+        records = [{"query": "服务态度如何？", "final_answer": "我们非常重视您的体验。"}]
+        grading = await grade_answer(
+            snapshot=_TEXT_ONLY_SNAPSHOT,
+            turn_records=records,
+            judge_model=ModelContext(**judge),
+        )
+    finally:
+        semantic_module.LLMClient = original_client  # type: ignore[misc]
+    assert grading.passed is False
+    assert grading.gates["facts"] is False
+    assert grading.unverified is True
+    assert grading.unverified_reason == "GRADING_UNVERIFIED"
+    assert grading.scorecard["fact_completeness"] is None
+
+
+@pytest.mark.asyncio
+async def test_pure_behavior_contract_without_must_facts_is_unaffected() -> None:
+    """无 Must 事实的纯行为契约不受 P0-05 影响。"""
+    snapshot = {
+        "grading_mode": "ANSWER_CONTRACT",
+        "input_type": "CLEAR",
+        "as_of": "2026-10",
+        "answer_envelope": {"must": [], "extras_policy": "lenient"},
+    }
+    records = [{"query": "你好", "final_answer": "您好，请问有什么可以帮您？"}]
+    grading = await grade_answer(snapshot=snapshot, turn_records=records)
+    assert grading.gates["facts"] is True
+    assert grading.unverified is False
+    assert grading.scorecard["fact_completeness"] == 100.0
+    assert grading.passed is True
