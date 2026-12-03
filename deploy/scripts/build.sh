@@ -11,11 +11,12 @@ set -euo pipefail
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-REGISTRY="${IMAGE_REGISTRY:-billing-qa}"
-TAG="${APP_VERSION:-}"
+REGISTRY=""
+TAG=""
 PUSH="false"
 EXPORT_DIR=""
 PLATFORM=""
+ENV_FILE="${ENV_FILE:-${ROOT_DIR}/.env.docker}"
 
 usage() {
     cat <<'EOF'
@@ -66,6 +67,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 VCS_REF="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [[ -f "${ENV_FILE}" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${ENV_FILE}"
+    set +a
+fi
+REGISTRY="${REGISTRY:-${IMAGE_REGISTRY:-billing-qa}}"
+TAG="${TAG:-${APP_VERSION:-}}"
 if [[ -z "${TAG}" ]]; then
     TAG="$(git -C "${ROOT_DIR}" describe --tags --exact-match 2>/dev/null || echo "sha-${VCS_REF}")"
 fi
@@ -77,6 +86,11 @@ BUILD_ARGS=(
     --build-arg "APP_VERSION=${TAG}"
     --build-arg "VCS_REF=${VCS_REF}"
 )
+# 构建源镜像地址：与 compose 构建保持一致，避免服务器访问 pypi/npm 官方源超时
+[[ -n "${PIP_INDEX_URL:-}" ]] && BUILD_ARGS+=(--build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}")
+[[ -n "${NPM_REGISTRY:-}" ]] && BUILD_ARGS+=(--build-arg "NPM_REGISTRY=${NPM_REGISTRY}")
+[[ -n "${APT_MIRROR:-}" ]] && BUILD_ARGS+=(--build-arg "APT_MIRROR=${APT_MIRROR}")
+[[ -n "${APK_MIRROR:-}" ]] && BUILD_ARGS+=(--build-arg "APK_MIRROR=${APK_MIRROR}")
 if [[ -n "${PLATFORM}" ]]; then
     BUILD_ARGS+=(--platform "${PLATFORM}")
 fi
