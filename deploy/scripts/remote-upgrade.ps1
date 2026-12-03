@@ -82,7 +82,7 @@ set -euo pipefail
 cd "$RemoteDir"
 cp .env.docker /tmp/bqb-env.backup
 cp deploy/nginx/upstream_api.inc /tmp/bqb-upstream.backup
-tar xzf src.tar.gz
+tar xzf src.tar.gz --warning=no-timestamp
 rm -f src.tar.gz
 cp /tmp/bqb-env.backup .env.docker
 cp /tmp/bqb-upstream.backup deploy/nginx/upstream_api.inc
@@ -92,9 +92,19 @@ $deployLine
 curl -fsS "$HealthUrl"
 "@
 
+# 通过 scp 上传脚本再执行，避免 PowerShell 管道编码/BOM 导致远端 bash 失败。
+$remoteScriptFile = Join-Path $env:TEMP ("bqb-remote-" + $Version + ".sh")
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($remoteScriptFile, ($remoteScript -replace "`r`n", "`n"), $utf8NoBom)
+& scp -P $Port -i $IdentityFile -o StrictHostKeyChecking=accept-new `
+    -o ConnectTimeout=20 $remoteScriptFile "${User}@${RemoteHost}:${RemoteDir}/remote-upgrade.sh"
+if ($LASTEXITCODE -ne 0) {
+    throw "scp 上传远端脚本失败"
+}
+
 Write-Host "[INFO] 远端解包并执行..."
-$remoteScript | & ssh -p $Port -i $IdentityFile -o StrictHostKeyChecking=accept-new `
-    -o ConnectTimeout=20 "${User}@${RemoteHost}" "bash -s"
+& ssh -p $Port -i $IdentityFile -o StrictHostKeyChecking=accept-new `
+    -o ConnectTimeout=20 "${User}@${RemoteHost}" "bash ${RemoteDir}/remote-upgrade.sh"
 if ($LASTEXITCODE -ne 0) {
     throw "远端执行失败，请查看上面的日志。"
 }
