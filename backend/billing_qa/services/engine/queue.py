@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
@@ -55,7 +55,9 @@ from billing_qa.services.engine.executor import CaseExecutor
 from billing_qa.services.engine.metrics import (
     apply_metrics_to_task,
     compute_task_metrics,
+    latest_executions,
 )
+from billing_qa.services.engine.state_machine import EXECUTION_UNFINISHED_STATUSES
 from billing_qa.services.engine.task_state import is_run as task_is_run
 
 logger = get_logger(__name__)
@@ -103,7 +105,9 @@ async def _locked_task(
     )
 
 
-def _allowed_statuses(retry_failed: bool, resume: bool) -> set[str]:
+def _allowed_statuses(
+    retry_failed: bool, resume: bool, allow_running: bool = False
+) -> set[str]:
     if retry_failed:
         return {
             TaskStatus.COMPLETED.value,
@@ -111,7 +115,12 @@ def _allowed_statuses(retry_failed: bool, resume: bool) -> set[str]:
             TaskStatus.FAILED.value,
         }
     if resume:
-        return {TaskStatus.ABORTED.value, TaskStatus.FAILED.value}
+        allowed = {TaskStatus.ABORTED.value, TaskStatus.FAILED.value}
+        if allow_running:
+            # 仅供队列侧恢复重入（无活跃执行的 RUNNING 任务）：只重新入队未完成用例。
+            # API 入口不传此开关，保持「运行中任务不可续做」的既有语义。
+            allowed.add(TaskStatus.RUNNING.value)
+        return allowed
     # PENDING：普通启动；RUNNING：连续轮次/恢复重入（幂等）。
     return {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}
 
@@ -215,12 +224,16 @@ async def request_task_start(
     retry_failed: bool = False,
     resume: bool = False,
     source: str | None = None,
+    allow_running: bool = False,
 ) -> bool:
     """API 启动入口：生产走 QUEUED 队列，单机/测试复用进程内调度器。
 
     生产 compose 将 ``INLINE_WORKER_ENABLED=false``，此时只写 QUEUED 并发布
     Redis 唤醒，由 worker-qa/dev 抢占；本地开发与存量测试没有独立 Worker 进程，
     复用既有进程内执行器，保证单机行为与历史断言语义完全一致。
+
+    ``allow_running`` 仅由队列侧恢复（无活跃执行的 RUNNING 任务）使用，允许对
+    RUNNING 任务以 ``resume`` 语义重新入队未完成用例；API 入口不应传此开关。
     """
     if settings.inline_worker_enabled:
         from billing_qa.services.engine.scheduler import scheduler
@@ -235,10 +248,14 @@ async def request_task_start(
         task = await _locked_task(db, task_id)
         if task is None or not task_is_run(task):
             return False
-        if str(task.status) not in _allowed_statuses(retry_failed, resume):
+        if str(task.status) not in _allowed_statuses(
+            retry_failed, resume, allow_running
+        ):
             return False
         state = await control_store.get_state(task_id)
-        if state == ControlState.ABORTED.value:
+        # 与内联 ``scheduler.start`` 同口径：普通启动不接受已终止的控制位；
+        # 续做 / 失败重跑正是用户在终止后的显式动作，允许从 ABORTED 拉起。
+        if state == ControlState.ABORTED.value and not (retry_failed or resume):
             return False
         if task.start_requested_at is None:
             task.start_requested_at = now()
@@ -251,6 +268,14 @@ async def request_task_start(
         await db.commit()
 
     if queued:
+        if retry_failed or resume:
+            # 控制位同步翻转为 RUNNING，否则 Worker 的 promote / finalize 会把
+            # 残留的 ABORTED 当成终止意图直接收口。
+            await control_store.transition(
+                task_id,
+                ControlState.RUNNING.value,
+                expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
+            )
         await control_store.wake_stage(stage or "ALL", count=queued)
         # 本地开发/测试没有独立 Worker 进程时，允许 API 进程内联消费；
         # 生产 compose 将 INLINE_WORKER_ENABLED=false，仅由 worker-qa/dev 消费。
@@ -421,6 +446,103 @@ async def abort_retry_requests(task_id: int) -> None:
             )
         )
         await db.commit()
+
+
+async def reconcile_stale_retry_requests(*, limit: int = 200) -> int:
+    """队列侧收口僵死的 ``RUNNING`` 单用例重试请求（不依赖任务级锁）。
+
+    生产模式下 cron / API 不再持有任务级 Redis 锁与 DB ``run_token``，
+    「能否拿到任务锁」不能作为无人执行的判据。这里只看用例级事实：
+
+    * 该请求对应的 ``(task_id, case_id)`` 已没有任何活跃执行记录
+      （QUEUED/RUNNING/PENDING）时，视为 Worker 已完成或丢失；
+    * 若最新一次执行已有终态，则按 ``complete_retry_request`` 同口径收口为
+      DONE / ABORTED；若从未产生执行记录且已超过宽限期，则重置为 QUEUED
+      等待重新 promote。
+    """
+    stale_grace_seconds = max(60.0, float(settings.case_lease_seconds) * 2)
+    reconciled = 0
+    task_ids: set[int] = set()
+    async with open_bypass_session() as db:
+        active_execution_exists = (
+            select(ExecutionRecord.id)
+            .where(
+                ExecutionRecord.task_id == CaseRetryRequest.task_id,
+                ExecutionRecord.case_id == CaseRetryRequest.case_id,
+                ExecutionRecord.status.in_(ACTIVE_EXEC_STATUSES),
+            )
+            .correlate(CaseRetryRequest)
+            .exists()
+        )
+        rows = (
+            await db.execute(
+                select(
+                    CaseRetryRequest.id,
+                    CaseRetryRequest.task_id,
+                    CaseRetryRequest.case_id,
+                    CaseRetryRequest.started_at,
+                )
+                .where(
+                    CaseRetryRequest.status == "RUNNING",
+                    ~active_execution_exists,
+                )
+                .order_by(CaseRetryRequest.id.asc())
+                .with_for_update(skip_locked=True)
+                .limit(limit)
+            )
+        ).all()
+        for request_id, task_id, case_id, started_at in rows:
+            latest_status = await db.scalar(
+                select(ExecutionRecord.status)
+                .where(
+                    ExecutionRecord.task_id == task_id,
+                    ExecutionRecord.case_id == case_id,
+                )
+                .order_by(ExecutionRecord.id.desc())
+                .limit(1)
+            )
+            if latest_status is not None:
+                # 最新一次执行已有终态：按执行终态收口请求。
+                final = (
+                    "ABORTED"
+                    if str(latest_status) == ExecutionStatus.ABORTED.value
+                    else "DONE"
+                )
+                await db.execute(
+                    update(CaseRetryRequest)
+                    .where(CaseRetryRequest.id == request_id)
+                    .values(
+                        status=final,
+                        finished_at=now(),
+                        error_message=(
+                            None if final == "DONE" else "用例执行被终止"
+                        ),
+                    )
+                )
+            elif started_at is not None and started_at < now() - timedelta(
+                seconds=stale_grace_seconds
+            ):
+                # 从未产生执行记录（promote 事务丢失或记录已被清理）：放回队列重新领取。
+                await db.execute(
+                    update(CaseRetryRequest)
+                    .where(CaseRetryRequest.id == request_id)
+                    .values(status="QUEUED", started_at=None)
+                )
+            else:
+                continue
+            task_ids.add(int(task_id))
+            reconciled += 1
+        if reconciled:
+            await db.commit()
+        else:
+            await db.rollback()
+
+    for stale_task_id in task_ids:
+        with contextlib.suppress(Exception):
+            await finalize_task(stale_task_id)
+    if reconciled:
+        logger.warning("队列侧收口僵死单用例重试请求 count=%d", reconciled)
+    return reconciled
 
 
 async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
@@ -1065,9 +1187,43 @@ async def abort_queued(task_id: int) -> int:
         return int(result.rowcount or 0)
 
 
+async def _case_retry_origin_status(
+    db: AsyncSession, task_id: int
+) -> str | None:
+    """返回该任务最近一条单用例重试请求记录的「重试前任务状态」。"""
+    return await db.scalar(
+        select(CaseRetryRequest.origin_task_status)
+        .where(
+            CaseRetryRequest.task_id == task_id,
+            CaseRetryRequest.origin_task_status.is_not(None),
+        )
+        .order_by(CaseRetryRequest.id.desc())
+        .limit(1)
+    )
+
+
+async def _unfinished_case_count(db: AsyncSession, task: BatchTask) -> int:
+    """按「每用例最新一次执行」统计仍未有最终判定的用例数（与内联路径同口径）。"""
+    latest = {
+        int(record.case_id): str(record.status)
+        for record in await latest_executions(db, task.id)
+    }
+    return sum(
+        1
+        for raw in (task.case_ids or [])
+        if int(raw) not in latest or latest[int(raw)] in EXECUTION_UNFINISHED_STATUSES
+    )
+
+
 async def finalize_task(task_id: int) -> str | None:
-    """最后一条用例完成后原子推进 batch_task 终态（行锁 + 无活跃行）。"""
+    """最后一条用例完成后原子推进 batch_task 终态（行锁 + 无活跃行）。
+
+    与内联路径共享 ``resolve_case_retry_outcome``：若仍有未完成用例（如对
+    ABORTED 任务只重试了其中 1 条），保留重试触发前的任务终态，禁止伪造
+    COMPLETED 锁死「续做/重试失败」按钮或误派生下一轮。
+    """
     from billing_qa.services.engine.scheduler import scheduler
+    from billing_qa.services.engine.state_machine import resolve_case_retry_outcome
 
     async with open_bypass_session() as db:
         task = await _locked_task(db, task_id)
@@ -1105,21 +1261,33 @@ async def finalize_task(task_id: int) -> str | None:
                 await abort_retry_requests(task_id)
             return None
 
-        task.status = (
-            TaskStatus.ABORTED.value if aborted else TaskStatus.COMPLETED.value
-        )
-        task.control_state = (
-            ControlState.ABORTED.value if aborted else ControlState.FINISHED.value
-        )
+        unfinished_cases = 0
+        if aborted:
+            task.status = TaskStatus.ABORTED.value
+            task.control_state = ControlState.ABORTED.value
+            task.error_message = None
+        else:
+            unfinished_cases = await _unfinished_case_count(db, task)
+            previous_status = await _case_retry_origin_status(db, task_id)
+            if unfinished_cases > 0 or previous_status is not None:
+                task.status, task.control_state = resolve_case_retry_outcome(
+                    aborted=False,
+                    unfinished_cases=unfinished_cases,
+                    previous_status=previous_status,
+                )
+            else:
+                task.status = TaskStatus.COMPLETED.value
+                task.control_state = ControlState.FINISHED.value
+            task.error_message = (
+                "单用例重试后仍有未完成用例，请继续执行"
+                if unfinished_cases > 0
+                else None
+            )
         task.finished_at = now()
-        task.error_message = None
         metrics = await compute_task_metrics(db, task)
         apply_metrics_to_task(task, metrics)
         await db.commit()
-        await control_store.set_state(
-            task_id,
-            ControlState.ABORTED.value if aborted else ControlState.FINISHED.value,
-        )
+        await control_store.set_state(task_id, str(task.control_state))
         if aborted:
             await abort_retry_requests(task_id)
         # 事件发布使用非 bypass 会话，必须显式带项目上下文，否则 RLS 读不到任务。
@@ -1140,7 +1308,14 @@ async def finalize_task(task_id: int) -> str | None:
         ):
             await scheduler._publish_status(task)
 
-    if not aborted:
+    if not aborted and unfinished_cases == 0:
+        if str(task.status) != TaskStatus.COMPLETED.value:
+            logger.warning(
+                "任务未以 COMPLETED 收口，不派生连续轮次 task=%s status=%s",
+                task_id,
+                task.status,
+            )
+            return task.status
         try:
             next_id = await scheduler._ensure_next_round(task_id)
         except Exception:
@@ -1154,10 +1329,25 @@ async def finalize_task(task_id: int) -> str | None:
 async def reclaim_orphans(
     *, limit: int = 200, max_reclaims: int | None = None
 ) -> list[int]:
-    """回收过期 RUNNING 租约：重排 QUEUED 或收口 ERROR(WORKER_LOST)。"""
+    """回收过期 RUNNING 租约：重排 QUEUED 或收口 ERROR(WORKER_LOST)。
+
+    Worker 队列模式额外兜底 ``lease_until IS NULL`` 的异常遗留记录（历史上由
+    API/cron 进程内联执行产生，重启后无人推进）：超过硬超时仍 RUNNING 的，
+    按同样的回收计数重排 QUEUED，由 Worker 重新领取，避免任务永久卡死。
+    """
     max_reclaims = (
         settings.case_max_reclaims if max_reclaims is None else max_reclaims
     )
+    expired_lease = ExecutionRecord.lease_until < now()
+    if not settings.inline_worker_enabled:
+        expired_lease = or_(
+            expired_lease,
+            and_(
+                ExecutionRecord.lease_until.is_(None),
+                ExecutionRecord.started_at
+                < now() - timedelta(seconds=max(1, int(settings.case_hard_timeout_seconds))),
+            ),
+        )
     async with open_bypass_session() as db:
         rows = (
             await db.execute(
@@ -1169,8 +1359,7 @@ async def reclaim_orphans(
                 )
                 .where(
                     ExecutionRecord.status == ExecutionStatus.RUNNING.value,
-                    ExecutionRecord.lease_until.is_not(None),
-                    ExecutionRecord.lease_until < now(),
+                    expired_lease,
                 )
                 .order_by(ExecutionRecord.id.asc())
                 .with_for_update(skip_locked=True)
@@ -1357,6 +1546,7 @@ class WorkerRunner:
                 if not self._in_flight and not self._drain.is_set():
                     try:
                         await reclaim_orphans(limit=50)
+                        await reconcile_stale_retry_requests()
                     except Exception:
                         logger.exception("空闲 Worker 孤儿回收失败")
                 # 等待唤醒信号；超时后兜底轮询数据库。

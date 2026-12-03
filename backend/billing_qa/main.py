@@ -71,7 +71,7 @@ async def lifespan(app: FastAPI):
             try:
                 # 恢复扫描：先恢复持久化的单用例重试队列，再处理普通中断任务
                 with project_context(None, None, True):
-                    await scheduler.resume_case_retries(reset_running=True)
+                    await scheduler.resume_case_retries()
                     recovered = await scheduler.recover_interrupted_tasks()
                     if recovered:
                         logger.warning(

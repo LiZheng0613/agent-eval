@@ -9,7 +9,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -216,6 +216,7 @@ class BatchScheduler:
         *,
         requested_by: str | None = None,
         db: AsyncSession | None = None,
+        origin_task_status: str | None = None,
     ) -> bool:
         """写入持久化重试请求；已有同用例活跃请求时返回 False。"""
         if db is not None:
@@ -227,6 +228,7 @@ class BatchScheduler:
                             case_id=case_id,
                             status="QUEUED",
                             requested_by=requested_by,
+                            origin_task_status=origin_task_status,
                         )
                     )
                     await db.flush()
@@ -240,6 +242,7 @@ class BatchScheduler:
                     case_id=case_id,
                     status="QUEUED",
                     requested_by=requested_by,
+                    origin_task_status=origin_task_status,
                 )
             )
             try:
@@ -478,9 +481,16 @@ class BatchScheduler:
             if task is None or not task_is_run(task):
                 return []
             state = await control_store.get_state(task_id)
-            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
+            aborting = (
+                state == ControlState.ABORTING.value
+                or str(task.control_state or "") == ControlState.ABORTING.value
+            )
+            if aborting:
                 return []
             status = str(task.status)
+            if state == ControlState.ABORTED.value and status == TaskStatus.RUNNING.value:
+                # 运行中的任务控制位却已终止：处于终止收口窗口，不再追加。
+                return []
             if status == TaskStatus.RUNNING.value:
                 has_active = await db.scalar(
                     select(CaseRetryRequest.id)
@@ -504,6 +514,8 @@ class BatchScheduler:
                                 case_id=cid,
                                 status="QUEUED",
                                 requested_by=requested_by,
+                                # 记录重试触发前的任务状态：队列收口时据此保留原终态
+                                origin_task_status=status,
                             )
                         )
                         await db.flush()
@@ -523,6 +535,31 @@ class BatchScheduler:
                 select(Project.stage).where(Project.id == task.project_id)
             )
             await db.commit()
+        # 控制位同步翻转为 RUNNING：Worker 的 promote / finalize 均以控制位为准，
+        # 否则已终止任务上的重试会被误判为终止意图而直接收口为 ABORTED。
+        # 若在受理窗口内到达终止意图（ABORTING），放弃本批受理保持终止语义。
+        if not await control_store.transition(
+            task_id,
+            ControlState.RUNNING.value,
+            expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
+        ):
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(CaseRetryRequest).where(
+                        CaseRetryRequest.task_id == task_id,
+                        CaseRetryRequest.status == "QUEUED",
+                        CaseRetryRequest.case_id.in_(accepted),
+                    )
+                )
+                task = await db.scalar(
+                    select(BatchTask).where(BatchTask.id == task_id).with_for_update()
+                )
+                if task is not None and status != TaskStatus.RUNNING.value:
+                    task.status = status
+                    task.control_state = control_state_for_status(status)
+                    task.finished_at = now()
+                await db.commit()
+            return []
         if accepted:
             await control_store.wake_stage(stage or "ALL")
             logger.info(
@@ -658,7 +695,11 @@ class BatchScheduler:
                     # 避免全部重复跳过时把 control_store 误置为 RUNNING 且不额外开连接。
                     for cid in ordered:
                         if await self._enqueue_retry_request(
-                            task_id, cid, requested_by=requested_by, db=db
+                            task_id,
+                            cid,
+                            requested_by=requested_by,
+                            db=db,
+                            origin_task_status=str(task.status),
                         ):
                             enqueued.append(cid)
                     if not enqueued:
@@ -916,11 +957,17 @@ class BatchScheduler:
 
         顺序：**先拿分布式运行锁，再收口在途记录**，避免把另一个实例正在
         推进的执行误标为终止。
+
+        Worker 队列模式（``inline_worker_enabled=False``）下**禁止**在本进程调用
+        ``_run``：无活跃执行的 RUNNING 任务要么全部用例已有终态（交 ``finalize_task``
+        收口），要么仍有未完成用例（交 ``request_task_start(resume=True)`` 重新入队，
+        由 Worker 池执行）。内联执行产生的记录无租约，重启后会永久卡死。
         """
+        inline = settings.inline_worker_enabled
         # Worker 队列模式：RUNNING 任务的在途/排队 ExecutionRecord 由 worker
         # 用例租约驱动，调度器不能把它当成"无人推进"而收口重跑。否则 cron
         # 的周期自愈会在 15s 后把长耗时任务误杀为 ABORTED。
-        if not settings.inline_worker_enabled:
+        if not inline:
             async with SessionLocal() as db:
                 active_execution = await db.scalar(
                     select(ExecutionRecord.id)
@@ -1030,6 +1077,49 @@ class BatchScheduler:
                         await control_store.set_state(task_id, ControlState.ABORTED.value)
                         await self._publish_status(task)
                         return False
+                    if not inline:
+                        # Worker 队列模式：绝不在本进程内联 _run。无活跃执行时按
+                        # 用例终态二分处理，锁与租约在 finally 中统一释放。
+                        latest = {
+                            record.case_id: record
+                            for record in await latest_executions(db, task.id)
+                        }
+                        unfinished = sum(
+                            1
+                            for raw in (task.case_ids or [])
+                            if int(raw) not in latest
+                            or latest[int(raw)].status in UNFINISHED_STATUSES
+                        )
+                        task.control_state = ControlState.RUNNING.value
+                        task.error_message = None
+                        task.finished_at = None
+                        await db.commit()
+                        from billing_qa.services.engine.queue import (
+                            finalize_task,
+                            request_task_start,
+                        )
+
+                        # 必须先释放行锁，否则 request_task_start/finalize_task 对
+                        # 同一任务行加锁会与本会话互相等待。
+                        if unfinished > 0:
+                            recovered = await request_task_start(
+                                task_id, resume=True, allow_running=True
+                            )
+                            if recovered:
+                                logger.warning(
+                                    "重启恢复：已把 %d 条未完成用例重新入队交由 Worker 执行 task=%s",
+                                    unfinished,
+                                    task_id,
+                                )
+                            return recovered
+                        final_status = await finalize_task(task_id)
+                        if final_status is not None:
+                            logger.warning(
+                                "重启恢复：全部用例已有终态，已收口任务 task=%s status=%s",
+                                task_id,
+                                final_status,
+                            )
+                        return final_status is not None
                     # 中断续做：把在途记录收口为 ABORTED（保留审计痕迹），
                     # 续做时这些用例会被重新执行，最终结果不残留终止态。
                     closed = await self._close_running_executions(
@@ -2081,7 +2171,9 @@ class BatchScheduler:
             return None
         status = await self._round_status(run_id)
         if status == TaskStatus.PENDING.value:
-            await self.start(run_id)
+            # 生产模式必须交给 Worker 池：直接 self.start 会在 API 进程内联跑完整轮，
+            # 产生的执行记录无租约，进程重启后永久卡死在 RUNNING。
+            await self._start_or_enqueue(run_id)
         return run_id
 
     async def _start_next_round(self, task_id: int, *, force: bool = False) -> None:
@@ -2143,6 +2235,23 @@ class BatchScheduler:
             # 计划配置行本身不是执行轮次，绝不能直接派生下一轮（防止幽灵轮次链）
             if not task_is_run(task):
                 return None
+            if not force:
+                # 硬守卫：自动派生仅允许「不存在未完成执行」的 COMPLETED 轮次。
+                # 仅重试了部分用例的 ABORTED 任务（其余用例最新执行仍为
+                # QUEUED/RUNNING/ABORTED）不得被误拉起下一轮；force=True（用户
+                # 显式跳过 FAILED 轮）不受此限制。
+                unfinished = sum(
+                    1
+                    for record in await latest_executions(db, task.id)
+                    if str(record.status) in UNFINISHED_STATUSES
+                )
+                if unfinished > 0:
+                    logger.warning(
+                        "仍有 %d 条用例未完成，禁止自动派生下一轮 task=%s",
+                        unfinished,
+                        task_id,
+                    )
+                    return None
             total = max(1, int(task.repeat_rounds or 1))
             if total <= 1:
                 return None
@@ -2381,16 +2490,22 @@ class BatchScheduler:
                 logger.warning("恢复扫描：已启动请求后未启动的批次 task=%s", task_id)
         return started
 
-    async def resume_case_retries(
-        self, *, limit: int = 20, reset_running: bool = False
-    ) -> list[int]:
+    async def resume_case_retries(self, *, limit: int = 20) -> list[int]:
         """恢复消费持久化的单用例重试请求（同时支持启动恢复与多实例崩溃接管）。
 
         始终先持有任务的 Redis 分布式锁 + DB 运行租约后，才重置崩溃遗留的 RUNNING
         请求并收口残留执行记录，从而在不打断健康实例的前提下消除多实例接管死锁。
+
+        角色守卫：Worker 队列模式（``inline_worker_enabled=False``）下重试请求由
+        Worker 的 ``promote_retry_requests`` 领取并以用例级租约驱动；此时任务级
+        Redis 锁 / DB ``run_token`` 无人持有，若继续走下方「拿锁 → 重置 RUNNING →
+        收口在途执行 → 进程内重跑」会打断在途 Worker 并造成重复执行。僵死请求改由
+        队列侧 ``reconcile_stale_retry_requests`` 基于用例租约收口。
         """
+        if not settings.inline_worker_enabled:
+            return []
         async with SessionLocal() as db:
-            # 无论 reset_running 与否均扫描 QUEUED 与 RUNNING：健康实例已持锁/租约，
+            # 扫描 QUEUED 与 RUNNING：健康实例已持锁/租约，
             # 崩溃实例锁过期后可由任意存活实例自动接管，不再永久卡死。
             task_ids = (
                 await db.execute(

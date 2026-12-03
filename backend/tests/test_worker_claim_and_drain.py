@@ -36,6 +36,7 @@ from billing_qa.services.engine.queue import (
     finalize_task,
     promote_retry_requests,
     reclaim_orphans,
+    release_slots,
     request_task_start,
 )
 
@@ -916,3 +917,486 @@ async def test_dispatch_plan_enqueues_instead_of_inline_execution(
                 if case_id is not None:
                     await db.execute(delete(TestCase).where(TestCase.id == case_id))
                 await db.commit()
+
+# ---------------------------------------------------------------------- #
+# WP-01：生产角色隔离与队列防重复（P0-01 / P1-04 / P1-02）
+# ---------------------------------------------------------------------- #
+
+
+async def _seed_execution(
+    task_id: int,
+    case_id: int,
+    *,
+    status: str,
+    source: str = "BATCH",
+    attempt_no: int = 1,
+    claimed_by: str | None = None,
+    lease_delta: timedelta | None = None,
+    started_delta: timedelta | None = None,
+) -> int:
+    # SessionLocal 会按默认项目自动注入 project_id（bypass 会话不会）。
+    async with SessionLocal() as db:
+        record = ExecutionRecord(
+            trace_uid=str(uuid.uuid4()),
+            task_id=task_id,
+            case_id=case_id,
+            case_version=1,
+            source=source,
+            status=status,
+            attempt_no=attempt_no,
+            claimed_by_worker_id=claimed_by,
+            lease_until=(now() + lease_delta) if lease_delta is not None else None,
+            started_at=now() + (started_delta or timedelta(0)),
+            finished_at=None
+            if status in {"QUEUED", "RUNNING", "PENDING"}
+            else now(),
+        )
+        db.add(record)
+        await db.commit()
+        return int(record.id)
+
+
+async def _retry_requests(task_id: int) -> list[CaseRetryRequest]:
+    async with open_bypass_session() as db:
+        return list(
+            (
+                await db.execute(
+                    select(CaseRetryRequest)
+                    .where(CaseRetryRequest.task_id == task_id)
+                    .order_by(CaseRetryRequest.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+
+async def _set_task(task_id: int, **values: Any) -> None:
+    async with open_bypass_session() as db:
+        task = await db.get(BatchTask, task_id)
+        assert task is not None
+        for key, value in values.items():
+            setattr(task, key, value)
+        await db.commit()
+
+
+async def test_p0_01_resume_case_retries_is_noop_in_worker_queue_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INLINE=false 时 cron 的 resume_case_retries 不得重置请求、收口在途执行或内联重跑。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    inline_runs = 0
+
+    async def _spy_run(self: Any, *_args: Any, **_kwargs: Any) -> None:
+        nonlocal inline_runs
+        inline_runs += 1
+
+    monkeypatch.setattr(scheduler_module.BatchScheduler, "_run", _spy_run)
+    monkeypatch.setattr(scheduler_module.BatchScheduler, "_run_case_retries", _spy_run)
+    try:
+        task_id, case_ids = await _create_case_and_task(3)
+        running_case, queued_case, other_case = case_ids
+        await _set_task(task_id, status="RUNNING", control_state="RUNNING")
+        # Worker 在途：请求 RUNNING + 对应执行 RUNNING（租约未过期）
+        await _seed_execution(
+            task_id,
+            running_case,
+            status="RUNNING",
+            source="RETRY",
+            claimed_by="live-worker",
+            lease_delta=timedelta(seconds=60),
+        )
+        await _seed_execution(task_id, other_case, status="PASS")
+        async with SessionLocal() as db:
+            db.add_all(
+                [
+                    CaseRetryRequest(
+                        task_id=task_id,
+                        case_id=running_case,
+                        status="RUNNING",
+                        started_at=now() - timedelta(seconds=5),
+                        origin_task_status="ABORTED",
+                    ),
+                    CaseRetryRequest(
+                        task_id=task_id,
+                        case_id=queued_case,
+                        status="QUEUED",
+                        origin_task_status="ABORTED",
+                    ),
+                ]
+            )
+            await db.commit()
+
+        monkeypatch.setattr(settings, "inline_worker_enabled", False)
+        # 生产模式下任务级锁 / DB run_token 均无人持有：这正是缺陷触发条件。
+        assert await scheduler_module.scheduler.resume_case_retries() == []
+
+        requests = await _retry_requests(task_id)
+        assert [(item.case_id, item.status) for item in requests] == [
+            (running_case, "RUNNING"),
+            (queued_case, "QUEUED"),
+        ]
+        executions = {record.case_id: record for record in await _executions(task_id)}
+        assert executions[running_case].status == ExecutionStatus.RUNNING.value
+        assert executions[running_case].claimed_by_worker_id == "live-worker"
+        assert executions[other_case].status == ExecutionStatus.PASS.value
+        assert not scheduler_module.scheduler._workers
+        assert scheduler_module.scheduler.is_running(task_id) is False
+        assert inline_runs == 0
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "RUNNING"
+    finally:
+        await scheduler_module.scheduler.shutdown()
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_04_reconcile_stale_retry_requests_uses_execution_lease_not_task_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """队列侧按用例级事实收口僵死 RUNNING 重试请求，而不是靠任务锁判定。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    try:
+        task_id, case_ids = await _create_case_and_task(3)
+        done_case, requeue_case, active_case = case_ids
+        await _set_task(task_id, status="RUNNING", control_state="RUNNING")
+        # 1) Worker 已跑完但 complete_retry_request 未执行（崩溃窗口）
+        await _seed_execution(
+            task_id, done_case, status="PASS", source="RETRY", attempt_no=2
+        )
+        # 2) 从未产生执行记录且已超过宽限期
+        # 3) 仍有活跃执行：必须保持不动
+        await _seed_execution(
+            task_id,
+            active_case,
+            status="RUNNING",
+            source="RETRY",
+            claimed_by="live-worker",
+            lease_delta=timedelta(seconds=60),
+        )
+        async with SessionLocal() as db:
+            db.add_all(
+                [
+                    CaseRetryRequest(
+                        task_id=task_id,
+                        case_id=done_case,
+                        status="RUNNING",
+                        started_at=now() - timedelta(minutes=30),
+                    ),
+                    CaseRetryRequest(
+                        task_id=task_id,
+                        case_id=requeue_case,
+                        status="RUNNING",
+                        started_at=now() - timedelta(minutes=30),
+                    ),
+                    CaseRetryRequest(
+                        task_id=task_id,
+                        case_id=active_case,
+                        status="RUNNING",
+                        started_at=now() - timedelta(minutes=30),
+                    ),
+                ]
+            )
+            await db.commit()
+
+        monkeypatch.setattr(settings, "inline_worker_enabled", False)
+        reconciled = await queue_module.reconcile_stale_retry_requests()
+        assert reconciled == 2
+
+        requests = {item.case_id: item for item in await _retry_requests(task_id)}
+        assert requests[done_case].status == "DONE"
+        assert requests[done_case].finished_at is not None
+        assert requests[requeue_case].status == "QUEUED"
+        assert requests[requeue_case].started_at is None
+        assert requests[active_case].status == "RUNNING"
+        executions = {record.case_id: record for record in await _executions(task_id)}
+        assert executions[active_case].status == ExecutionStatus.RUNNING.value
+        assert executions[active_case].claimed_by_worker_id == "live-worker"
+    finally:
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_04_reclaim_orphans_covers_leaseless_leftover_in_queue_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """队列模式回收 lease_until IS NULL 且超过硬超时的遗留 RUNNING 记录。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    original_timeout = settings.case_hard_timeout_seconds
+    try:
+        task_id, case_ids = await _create_case_and_task(2)
+        stale_case, fresh_case = case_ids
+        await _set_task(task_id, status="RUNNING", control_state="RUNNING")
+        stale_id = await _seed_execution(
+            task_id,
+            stale_case,
+            status="RUNNING",
+            started_delta=timedelta(hours=-2),
+        )
+        fresh_id = await _seed_execution(
+            task_id, fresh_case, status="RUNNING", started_delta=timedelta(seconds=-1)
+        )
+        monkeypatch.setattr(settings, "inline_worker_enabled", False)
+        monkeypatch.setattr(settings, "case_hard_timeout_seconds", 60)
+
+        assert await reclaim_orphans(limit=10, max_reclaims=2) == [stale_id]
+
+        async with open_bypass_session() as db:
+            stale = await db.get(ExecutionRecord, stale_id)
+            fresh = await db.get(ExecutionRecord, fresh_id)
+            assert stale is not None and stale.status == ExecutionStatus.QUEUED.value
+            assert stale.reclaim_count == 1
+            assert fresh is not None and fresh.status == ExecutionStatus.RUNNING.value
+    finally:
+        monkeypatch.setattr(settings, "case_hard_timeout_seconds", original_timeout)
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_04_continue_failed_round_enqueues_instead_of_inline_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INLINE=false 时「跳过失败轮」只入队，不在 API 进程内联跑下一轮。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    inline_runs = 0
+
+    async def _spy_run(self: Any, *_args: Any, **_kwargs: Any) -> None:
+        nonlocal inline_runs
+        inline_runs += 1
+
+    monkeypatch.setattr(scheduler_module.BatchScheduler, "_run", _spy_run)
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(1)
+        await _seed_execution(task_id, case_ids[0], status="ERROR", attempt_no=1)
+        await _set_task(
+            task_id,
+            status="FAILED",
+            control_state="FAILED",
+            repeat_rounds=2,
+            round_index=1,
+            schedule_active=True,
+            finished_at=now(),
+        )
+
+        next_id = await scheduler_module.scheduler.continue_failed_round(task_id)
+        assert next_id is not None and next_id != task_id
+
+        async with SessionLocal() as db:
+            nxt = await db.get(BatchTask, next_id)
+            assert nxt is not None and nxt.round_prev_id == task_id
+            assert str(nxt.status) == "RUNNING"
+            statuses = list(
+                (
+                    await db.execute(
+                        select(ExecutionRecord.status).where(
+                            ExecutionRecord.task_id == next_id
+                        )
+                    )
+                ).scalars()
+            )
+            assert statuses == ["QUEUED"]
+        assert inline_runs == 0
+        assert not scheduler_module.scheduler._workers
+        assert scheduler_module.scheduler.is_running(next_id) is False
+    finally:
+        await scheduler_module.scheduler.shutdown()
+        if task_id is not None:
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(ExecutionRecord).where(
+                        ExecutionRecord.task_id.in_(
+                            select(BatchTask.id).where(
+                                BatchTask.schedule_source_id == task_id
+                            )
+                        )
+                    )
+                )
+                await db.execute(
+                    delete(BatchTask).where(
+                        BatchTask.schedule_source_id == task_id
+                    )
+                )
+                await db.commit()
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_04_adopt_running_task_without_active_execution_enqueues_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INLINE=false 时无活跃执行的 RUNNING 任务：只生成 QUEUED，不内联 _run。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    inline_runs = 0
+
+    async def _spy_run(self: Any, *_args: Any, **_kwargs: Any) -> None:
+        nonlocal inline_runs
+        inline_runs += 1
+
+    monkeypatch.setattr(scheduler_module.BatchScheduler, "_run", _spy_run)
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(2)
+        passed_case, aborted_case = case_ids
+        await _seed_execution(task_id, passed_case, status="PASS")
+        await _seed_execution(task_id, aborted_case, status="ABORTED")
+        await _set_task(task_id, status="RUNNING", control_state="RUNNING")
+        await control_store.set_state(task_id, "RUNNING")
+
+        adopted = await scheduler_module.scheduler.adopt_interrupted_tasks()
+        assert adopted == [task_id]
+
+        executions = {record.case_id: record for record in await _executions(task_id)}
+        # 已通过的用例保持原结果；未完成用例被重新入队交由 Worker 执行。
+        assert executions[passed_case].status == ExecutionStatus.PASS.value
+        requeued = [r for r in executions.values() if r.source == "RESUME"]
+        assert len(requeued) == 1 and requeued[0].case_id == aborted_case
+        assert requeued[0].status == ExecutionStatus.QUEUED.value
+        assert inline_runs == 0
+        assert not scheduler_module.scheduler._workers
+        assert scheduler_module.scheduler.is_running(task_id) is False
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "RUNNING"
+            # 接管后任务级锁与 DB 运行租约必须已释放，否则后续无法启动。
+            assert task.run_token is None
+    finally:
+        await scheduler_module.scheduler.shutdown()
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_04_adopt_running_task_all_finished_closes_without_inline_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INLINE=false 时全部用例已有终态的 RUNNING 任务：finalize 收口，不内联。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    inline_runs = 0
+
+    async def _spy_run(self: Any, *_args: Any, **_kwargs: Any) -> None:
+        nonlocal inline_runs
+        inline_runs += 1
+
+    monkeypatch.setattr(scheduler_module.BatchScheduler, "_run", _spy_run)
+    monkeypatch.setattr(settings, "inline_worker_enabled", False)
+    try:
+        task_id, case_ids = await _create_case_and_task(2)
+        for case_id in case_ids:
+            await _seed_execution(task_id, case_id, status="PASS")
+        await _set_task(task_id, status="RUNNING", control_state="RUNNING", finished_at=None)
+        await control_store.set_state(task_id, "RUNNING")
+
+        adopted = await scheduler_module.scheduler.adopt_interrupted_tasks()
+        assert adopted == [task_id]
+        assert inline_runs == 0
+        assert not scheduler_module.scheduler._workers
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "COMPLETED"
+            assert task.control_state == "FINISHED"
+            assert task.run_token is None
+        assert await control_store.get_state(task_id) == "FINISHED"
+    finally:
+        await scheduler_module.scheduler.shutdown()
+        await _cleanup(task_id, case_ids)
+
+
+async def test_p1_02_partial_case_retry_on_aborted_task_keeps_aborted_and_no_next_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ABORTED 任务有 2 条 ABORTED 用例、仅重试 1 条：收口后仍 ABORTED、不派生下一轮、可续做。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+
+    task_id: int | None = None
+    case_ids: list[int] | None = None
+    try:
+        task_id, case_ids = await _create_case_and_task(3)
+        passed_case, retry_case, still_aborted_case = case_ids
+        await _seed_execution(task_id, passed_case, status="PASS")
+        await _seed_execution(task_id, retry_case, status="ABORTED")
+        await _seed_execution(task_id, still_aborted_case, status="ABORTED")
+        await _set_task(
+            task_id,
+            status="ABORTED",
+            control_state="ABORTED",
+            repeat_rounds=2,
+            round_index=1,
+            schedule_active=True,
+            finished_at=now(),
+        )
+        await control_store.set_state(task_id, "ABORTED")
+
+        monkeypatch.setattr(settings, "inline_worker_enabled", False)
+        accepted = await scheduler_module.scheduler.retry_cases(
+            task_id, [retry_case], requested_by="pytest"
+        )
+        assert accepted == [retry_case]
+        requests = await _retry_requests(task_id)
+        assert len(requests) == 1 and requests[0].origin_task_status == "ABORTED"
+
+        assert await promote_retry_requests(stage_filter="DEV", task_ids=[task_id]) == 1
+        claims = await claim_batch("retry-p1-02", stage_filter="DEV", limit=5, task_ids=[task_id])
+        claim = next(item for item in claims if item.case_id == retry_case)
+        async with open_bypass_session() as db:
+            record = await db.get(ExecutionRecord, claim.id)
+            assert record is not None
+            record.status = "PASS"
+            record.pass_flag = True
+            record.finished_at = now()
+            await db.commit()
+        await complete_retry_request(task_id, retry_case, claim.id)
+        await release_slots(claim, "retry-p1-02")
+        final_status = await finalize_task(task_id)
+
+        assert final_status == "ABORTED"
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None
+            assert task.status == "ABORTED"
+            assert task.control_state == "ABORTED"
+            assert task.finished_at is not None
+            nxt = await db.scalar(
+                select(BatchTask.id).where(BatchTask.round_prev_id == task_id)
+            )
+            assert nxt is None, "未完成任务不得派生下一轮"
+        assert await control_store.get_state(task_id) == "ABORTED"
+        assert (await _retry_requests(task_id))[0].status == "DONE"
+        # 任务保持可续做：resume 入队仍未完成的 1 条 ABORTED 用例，已判定的保持不变。
+        assert await request_task_start(task_id, resume=True) is True
+        async with SessionLocal() as db:
+            task = await db.get(BatchTask, task_id)
+            assert task is not None and task.status == "RUNNING"
+            queued = list(
+                (
+                    await db.execute(
+                        select(ExecutionRecord.case_id).where(
+                            ExecutionRecord.task_id == task_id,
+                            ExecutionRecord.status == "QUEUED",
+                        )
+                    )
+                ).scalars()
+            )
+            assert queued == [still_aborted_case]
+    finally:
+        await _cleanup(task_id, case_ids)

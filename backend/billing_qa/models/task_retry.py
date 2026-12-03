@@ -42,6 +42,11 @@ class CaseRetryRequest(Base, TimestampMixin, StrictProjectScopedMixin):
         String(16), default="QUEUED", nullable=False, comment="QUEUED/RUNNING/DONE/ABORTED"
     )
     requested_by: Mapped[str | None] = mapped_column(String(64))
+    # 重试触发前的任务状态：队列路径收口时据此保留原终态（如仅重试 ABORTED 任务
+    # 的部分用例后仍保持 ABORTED），避免伪造 COMPLETED 并误拉起下一轮。
+    origin_task_status: Mapped[str | None] = mapped_column(
+        String(16), comment="重试触发前的 batch_task.status"
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     error_message: Mapped[str | None] = mapped_column(Text)
