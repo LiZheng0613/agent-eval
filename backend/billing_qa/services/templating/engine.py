@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any
 
@@ -41,19 +42,123 @@ _MISSING_PREFIX = "__BTMISSING"
 
 
 _MAX_SAFE_RANGE = 1000
+#: 模板源码长度上限（P2-01）
+MAX_TEMPLATE_CHARS = 64 * 1024
+#: 单次渲染的全局循环总步数上限（嵌套 range 的累计迭代次数）
+MAX_RENDER_LOOP_STEPS = 10_000
+#: 单次渲染输出最大字符数
+MAX_RENDER_OUTPUT_CHARS = 2 * 1024 * 1024
+#: 乘法 / 幂运算的安全上限（常量折叠与运行期均生效）
+MAX_MULTIPLIER = 20_000
+MAX_POW_EXPONENT = 256
+
+_loop_budget: ContextVar[list[int] | None] = ContextVar("template_loop_budget", default=None)
 
 
-def _safe_range(*args: Any) -> range:
+class _TemplateBudgetError(ValueError):
+    """模板超出资源预算（循环步数 / 乘法 / 幂 / 输出大小）。"""
+
+
+def _check_binop_operands(operator: str, left: Any, right: Any) -> None:
+    """乘法：仅当一侧为序列 / 字符串时按长度预算拦截；幂运算：指数封顶。"""
+    if operator == "**":
+        if isinstance(right, (int, float)) and not isinstance(right, bool):
+            if abs(right) > MAX_POW_EXPONENT:
+                raise _TemplateBudgetError(f"模板幂运算指数超过安全上限 ({MAX_POW_EXPONENT})")
+        return
+    if operator != "*":
+        return
+    sequence, count = (
+        (left, right) if isinstance(left, (str, bytes, list, tuple, dict)) else (right, left)
+    )
+    if not isinstance(sequence, (str, bytes, list, tuple, dict)):
+        return  # 纯数值乘法（如 万元 → 元）不受限制
+    if isinstance(count, bool) or not isinstance(count, int):
+        return
+    if abs(count) > MAX_MULTIPLIER or abs(count) * len(sequence) > MAX_RENDER_OUTPUT_CHARS:
+        raise _TemplateBudgetError(f"模板乘法倍数超过安全上限 ({MAX_MULTIPLIER})")
+
+
+class _BudgetedCodeGen(jinja2.compiler.CodeGenerator):
+    """乘法 / 幂运算一律经 environment.call_binop 执行（禁用编译期常量折叠）。"""
+
+    def _guarded_binop(self, node: Any, frame: Any, op: str) -> None:
+        self.write(f"environment.call_binop(context, {op!r}, ")
+        self.visit(node.left, frame)
+        self.write(", ")
+        self.visit(node.right, frame)
+        self.write(")")
+
+    def visit_Mul(self, node: Any, frame: Any) -> None:
+        self._guarded_binop(node, frame, "*")
+
+    def visit_Pow(self, node: Any, frame: Any) -> None:
+        self._guarded_binop(node, frame, "**")
+
+    @staticmethod
+    def _contains_guarded_binop(node: Any) -> bool:
+        if isinstance(node, jinja2.nodes.BinExpr) and node.operator in {"*", "**"}:
+            return True
+        return any(
+            _BudgetedCodeGen._contains_guarded_binop(child)
+            for child in getattr(node, "iter_child_nodes", lambda: [])()
+        )
+
+    def _output_child_to_const(self, node: Any, frame: Any, finalize: Any) -> Any:
+        # 含乘法 / 幂运算的表达式不做编译期折叠，交给运行期 call_binop 校验
+        if self._contains_guarded_binop(node):
+            raise jinja2.nodes.Impossible()
+        return super()._output_child_to_const(node, frame, finalize)
+
+
+_original_binexpr_as_const = jinja2.nodes.BinExpr.as_const
+
+
+def _guarded_binexpr_as_const(self: jinja2.nodes.BinExpr, eval_ctx: jinja2.nodes.EvalContext) -> Any:
+    """全局禁止 Jinja 在编译期折叠 ``*`` / ``**``（{% if %} 等语句也会触发 as_const）。"""
+    if self.operator in {"*", "**"}:
+        raise jinja2.nodes.Impossible()
+    return _original_binexpr_as_const(self, eval_ctx)
+
+
+jinja2.nodes.BinExpr.as_const = _guarded_binexpr_as_const  # type: ignore[method-assign]
+
+
+class _BudgetedSandbox(SandboxedEnvironment):
+    """带资源预算的沙箱：拦截超长乘法 / 大幂运算。"""
+
+    code_generator_class = _BudgetedCodeGen
+
+    def call_binop(self, context: Any, operator: str, left: Any, right: Any) -> Any:
+        _check_binop_operands(operator, left, right)
+        return super().call_binop(context, operator, left, right)
+
+
+def _counted_range(r: range):
+    """带全局步数计数的 range 迭代器：嵌套循环累计超过上限立即中止。
+
+    预算用可变持有对象共享（Python 3.14 起生成器拥有独立上下文，直接 set 不会跨生成器传递）。
+    """
+    budget = _loop_budget.get()
+    for item in r:
+        if budget is not None:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _TemplateBudgetError(f"模板循环总步数超过安全上限 ({MAX_RENDER_LOOP_STEPS})")
+        yield item
+
+
+def _safe_range(*args: Any) -> Any:
     """限制模板内 range 上界，防止恶意大循环阻塞异步事件循环。"""
     r = range(*args)
     if len(r) > _MAX_SAFE_RANGE:
         raise ValueError(f"模板 range 迭代次数超过安全上限 ({_MAX_SAFE_RANGE})")
-    return r
+    return _counted_range(r)
 
 
 def _build_env() -> SandboxedEnvironment:
     """构建沙箱渲染环境：禁止属性逃逸，按 JSON 口径输出值，不做 HTML 转义。"""
-    env = SandboxedEnvironment(
+    env = _BudgetedSandbox(
         autoescape=False,
         undefined=jinja2.StrictUndefined,
         finalize=to_text,
@@ -196,8 +301,11 @@ def render_text(
     """
     missing: list[str] = []
     if "{{" not in template and "{%" not in template:
+        if len(template) > MAX_TEMPLATE_CHARS:
+            raise ValidationError(f"模板长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
         return template, missing
-
+    if len(template) > MAX_TEMPLATE_CHARS:
+        raise ValidationError(f"模板长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
     try:
         declared = _template_names(template)
     except jinja2.TemplateSyntaxError as exc:
@@ -221,8 +329,13 @@ def render_text(
     render_variables = {
         name: value for name, value in variables.items() if value is not None
     }
+    budget_token = _loop_budget.set([MAX_RENDER_LOOP_STEPS])
     try:
         rendered = _compile(protected).render(render_variables)
+        if len(rendered) > MAX_RENDER_OUTPUT_CHARS:
+            raise _TemplateBudgetError(
+                f"模板渲染输出超过上限 {MAX_RENDER_OUTPUT_CHARS} 字符"
+            )
     except jinja2.TemplateSyntaxError as exc:
         if errors is not None:
             errors.append(_syntax_message(exc))
@@ -238,6 +351,8 @@ def render_text(
         if errors is not None:
             errors.append(f"模板表达式渲染失败: {exc}")
         return template, missing
+    finally:
+        _loop_budget.reset(budget_token)
 
     for token, original in originals.items():
         rendered = rendered.replace(token, original)

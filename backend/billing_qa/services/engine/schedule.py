@@ -66,6 +66,7 @@ def initial_next_run(
     scheduled_at: datetime | None = None,
     schedule_time: str | None = None,
     schedule_weekdays: list[int] | None = None,
+    schedule_timezone: str | None = None,
     base: datetime | None = None,
 ) -> datetime | None:
     """创建计划时的首次触发时间；立即执行返回 ``None``。"""
@@ -77,6 +78,7 @@ def initial_next_run(
             schedule_time=schedule_time or "00:00",
             weekdays=schedule_weekdays,
             base=base,
+            timezone=schedule_timezone,
         )
     return None
 
@@ -321,6 +323,7 @@ async def _dispatch_plan(
             schedule_time=plan.schedule_time or "00:00",
             weekdays=plan.schedule_weekdays,
             base=current,
+            timezone=plan.schedule_timezone,
         )
         await db.commit()
         logger.warning(
@@ -342,6 +345,7 @@ async def _dispatch_plan(
         schedule_time=plan.schedule_time or "00:00",
         weekdays=plan.schedule_weekdays,
         base=current,
+        timezone=plan.schedule_timezone,
     )
     await db.commit()
     await scheduler.publish_status(plan.id)

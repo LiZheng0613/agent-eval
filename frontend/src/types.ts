@@ -1220,6 +1220,8 @@ export interface BatchTask {
   scheduled_at: string | null
   schedule_time: string | null
   schedule_weekdays: number[] | null
+  /** 周期时刻所在的 IANA 时区（P2-18）；为空按服务器本地时间 */
+  schedule_timezone?: string | null
   next_run_at: string | null
   last_run_at: string | null
   schedule_active: boolean

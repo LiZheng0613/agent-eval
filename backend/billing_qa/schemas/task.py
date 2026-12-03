@@ -11,10 +11,20 @@ from billing_qa.core.schedule_time import (
     normalize_local,
     normalize_weekdays,
     parse_time_text,
+    resolve_timezone,
 )
 from billing_qa.models.enums import ExecutionIssueType, TaskScheduleType
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.common import ORMModel
+
+
+def _normalize_timezone(value: str | None) -> str | None:
+    """校验并规范化 IANA 时区名（P2-18）；为空返回 None。"""
+    text = (value or "").strip()
+    if not text:
+        return None
+    resolve_timezone(text)
+    return text
 
 
 class TaskCreate(BaseModel):
@@ -46,6 +56,8 @@ class TaskCreate(BaseModel):
         default=1, ge=1, le=20, description="连续执行轮数（含第一轮），上一轮结束后自动开始下一轮"
     )
     auto_start: bool = True
+    # P2-18：周期时刻所在的 IANA 时区（如 Asia/Shanghai）；为空按服务器本地时间
+    schedule_timezone: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def _validate_schedule(self) -> TaskCreate:
@@ -58,6 +70,7 @@ class TaskCreate(BaseModel):
             self.scheduled_at = moment
             self.schedule_time = None
             self.schedule_weekdays = []
+            self.schedule_timezone = None
         elif self.schedule_type in {TaskScheduleType.DAILY, TaskScheduleType.WEEKLY}:
             if not self.schedule_time:
                 raise ValueError("周期执行必须填写执行时刻")
@@ -66,6 +79,10 @@ class TaskCreate(BaseModel):
             except ValueError as exc:
                 raise ValueError(str(exc)) from exc
             self.scheduled_at = None
+            try:
+                self.schedule_timezone = _normalize_timezone(self.schedule_timezone)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
             if self.schedule_type == TaskScheduleType.WEEKLY:
                 try:
                     self.schedule_weekdays = normalize_weekdays(self.schedule_weekdays)
@@ -77,6 +94,7 @@ class TaskCreate(BaseModel):
             self.scheduled_at = None
             self.schedule_time = None
             self.schedule_weekdays = []
+            self.schedule_timezone = None
         return self
 
 
@@ -87,12 +105,18 @@ class TaskScheduleUpdate(BaseModel):
     scheduled_at: datetime | None = None
     schedule_time: str | None = Field(default=None, max_length=5)
     schedule_weekdays: list[int] | None = None
+    schedule_timezone: str | None = Field(default=None, max_length=64)
     active: bool | None = None
 
     @model_validator(mode="after")
     def _validate_plan_schedule_type(self) -> TaskScheduleUpdate:
         if self.schedule_type == TaskScheduleType.IMMEDIATE:
             raise ValueError("定时计划不支持调整为立即执行（IMMEDIATE）")
+        if self.schedule_timezone is not None:
+            try:
+                self.schedule_timezone = _normalize_timezone(self.schedule_timezone)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
         return self
 
 
@@ -138,6 +162,7 @@ class TaskOut(ORMModel):
     scheduled_at: datetime | None
     schedule_time: str | None
     schedule_weekdays: list | None
+    schedule_timezone: str | None = None
     next_run_at: datetime | None
     last_run_at: datetime | None
     schedule_active: bool

@@ -3083,12 +3083,41 @@ class BatchScheduler:
                     .limit(limit)
                 )
             ).all()
-            ids = [int(row.id) for row in rows]
-            task_ids = {int(row.task_id) for row in rows}
-            if ids:
+            task_bound_ids = [int(row.id) for row in rows]
+            ids = list(task_bound_ids)
+            task_ids = {int(row.task_id) for row in rows if row.task_id is not None}
+            # P2-06：单用例调试产生的孤儿记录（task_id 为空、无租约、无人收口）
+            # 超过 1 小时仍 RUNNING/PENDING/QUEUED 的，收口为 ERROR(HARD_TIMEOUT)。
+            orphan_rows = (
+                await db.execute(
+                    select(ExecutionRecord.id)
+                    .where(
+                        ExecutionRecord.task_id.is_(None),
+                        ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
+                        ExecutionRecord.started_at < now() - timedelta(hours=1),
+                    )
+                    .order_by(ExecutionRecord.id)
+                    .limit(limit)
+                )
+            ).scalars().all()
+            orphan_ids = [int(value) for value in orphan_rows]
+            if orphan_ids:
                 await db.execute(
                     update(ExecutionRecord)
-                    .where(ExecutionRecord.id.in_(ids))
+                    .where(ExecutionRecord.id.in_(orphan_ids))
+                    .values(
+                        status=ExecutionStatus.ERROR,
+                        error_kind="HARD_TIMEOUT",
+                        pass_flag=False,
+                        error_message="调试执行超过 1 小时未收口，已自动关闭",
+                        finished_at=now(),
+                    )
+                )
+            ids = [*ids, *orphan_ids]
+            if task_bound_ids:
+                await db.execute(
+                    update(ExecutionRecord)
+                    .where(ExecutionRecord.id.in_(task_bound_ids))
                     .values(
                         status=ExecutionStatus.ABORTED,
                         pass_flag=False,
@@ -3106,6 +3135,7 @@ class BatchScheduler:
                     if task_obj is not None:
                         metrics = await compute_task_metrics(db, task_obj)
                         apply_metrics_to_task(task_obj, metrics)
+            if ids:
                 await db.commit()
         if ids:
             await self._publish_aborted_executions(

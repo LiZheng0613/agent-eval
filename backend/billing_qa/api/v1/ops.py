@@ -15,7 +15,7 @@ from billing_qa.core.security import get_current_user
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
-from billing_qa.services.maintenance.cleanup import CleanupService
+from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
 from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
@@ -174,23 +174,31 @@ async def drain_old_workers(
 @router.post(
     "/maintenance/cleanup/run",
     summary="全平台数据清理（仅平台管理员）",
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def run_platform_cleanup(
     payload: CleanupRunRequest | None = None,
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    """全平台批量清理入口：覆盖已停用项目，防止磁盘孤儿。"""
+    """全平台批量清理入口：覆盖已停用项目，防止磁盘孤儿。
+
+    P2-07：写入 PENDING 运行记录后立即返回 202，由后台协程异步执行。
+    """
     _require_ops_permission(user, PermissionCode.MAINTENANCE_WRITE)
     policy = RetentionPolicy.from_settings()
     policy.validate()
-    result = await CleanupService(policy).run(
+    run_id = await submit_manual_cleanup(
         dry_run=payload.dry_run if payload is not None else None,
         categories=payload.categories if payload is not None else None,
         operator=user.username,
         trigger="OPS",
         project_id=None,
     )
-    return result.to_dict()
+    return {
+        "run_id": run_id,
+        "status": "PENDING",
+        "message": "清理请求已受理，正在后台执行，请稍后通过 /maintenance/runs 查看结果",
+    }
 
 
 @router.get("/health", summary="平台组件健康详情（需鉴权）")

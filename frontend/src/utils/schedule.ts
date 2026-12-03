@@ -127,13 +127,18 @@ export function schedulePayload(value: ScheduleFormValue): {
   scheduled_at: string | null
   schedule_time: string | null
   schedule_weekdays: number[]
+  schedule_timezone: string | null
 } {
+  const browserTz = browserTimeZone()
   if (value.type === 'SCHEDULED') {
     return {
       schedule_type: value.type,
-      scheduled_at: value.scheduledAt,
+      // P2-18：datetime-local 是浏览器本地墙钟，转成 ISO-8601 带偏移再提交，
+      // 后端按偏移归一化，避免跨时区浏览器触发偏移
+      scheduled_at: toIsoWithOffset(value.scheduledAt),
       schedule_time: null,
       schedule_weekdays: [],
+      schedule_timezone: null,
     }
   }
   if (value.type === 'DAILY' || value.type === 'WEEKLY') {
@@ -142,6 +147,8 @@ export function schedulePayload(value: ScheduleFormValue): {
       scheduled_at: null,
       schedule_time: value.time,
       schedule_weekdays: value.type === 'WEEKLY' ? [...value.weekdays].sort((a, b) => a - b) : [],
+      // 周期时刻按浏览器所在 IANA 时区解释
+      schedule_timezone: browserTz,
     }
   }
   return {
@@ -149,20 +156,44 @@ export function schedulePayload(value: ScheduleFormValue): {
     scheduled_at: null,
     schedule_time: null,
     schedule_weekdays: [],
+    schedule_timezone: null,
   }
+}
+
+/** 浏览器所在 IANA 时区（如 Asia/Shanghai）；不可用时返回 null。 */
+export function browserTimeZone(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null
+  } catch {
+    return null
+  }
+}
+
+/** datetime-local（YYYY-MM-DDTHH:mm，浏览器本地墙钟）→ ISO-8601 带偏移。 */
+export function toIsoWithOffset(localValue: string): string | null {
+  if (!localValue) return null
+  const moment = new Date(localValue)
+  if (Number.isNaN(moment.getTime())) return null
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const offsetMinutes = -moment.getTimezoneOffset()
+  const sign = offsetMinutes >= 0 ? '+' : '-'
+  const abs = Math.abs(offsetMinutes)
+  const offset = `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+  return `${moment.getFullYear()}-${pad(moment.getMonth() + 1)}-${pad(moment.getDate())}T${pad(moment.getHours())}:${pad(moment.getMinutes())}:00${offset}`
 }
 
 /** 任务行上展示的执行方式描述。 */
 export function taskScheduleLabel(task: BatchTask): string {
+  const tz = task.schedule_timezone && task.schedule_timezone !== browserTimeZone() ? ` (${task.schedule_timezone})` : ''
   switch (task.schedule_type) {
     case 'SCHEDULED':
       return task.scheduled_at
         ? `指定时间 ${task.scheduled_at.slice(0, 16).replace('T', ' ')}`
         : '指定时间'
     case 'DAILY':
-      return `每天 ${task.schedule_time ?? '--:--'}`
+      return `每天 ${task.schedule_time ?? '--:--'}${tz}`
     case 'WEEKLY':
-      return `每${weekdayLabels(task.schedule_weekdays)} ${task.schedule_time ?? '--:--'}`
+      return `每${weekdayLabels(task.schedule_weekdays)} ${task.schedule_time ?? '--:--'}${tz}`
     default:
       return '立即执行'
   }

@@ -10,10 +10,10 @@ import tempfile
 from copy import deepcopy
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 from starlette.background import BackgroundTask
@@ -53,10 +53,12 @@ from billing_qa.db.session import (
     current_domain_id,
     current_project_id,
     get_db,
+    open_bypass_session,
 )
 from billing_qa.models.enums import (
     CaseType,
     ExecutionSource,
+    ExecutionStatus,
     GradingMode,
     ModelRole,
     RevisionChangeType,
@@ -113,7 +115,12 @@ from billing_qa.services.io.case_json import (
     parse_case_file,
     resolve_references,
 )
-from billing_qa.services.io.excel import EXCEL_COLUMNS, export_cases_xlsx, parse_excel
+from billing_qa.services.io.excel import (
+    EXCEL_COLUMNS,
+    assert_import_row_count,
+    export_cases_xlsx,
+    parse_excel,
+)
 from billing_qa.services.io.execution_excel import (
     bool_text,
     case_status_label,
@@ -732,6 +739,8 @@ async def import_cases(
         warnings.extend(parsed.warnings)
     else:
         raise ValidationError("仅支持 .json 文件（.xlsx 仅作兼容）")
+    # P2-05：无论 Excel 还是 JSON，单次导入行数封顶
+    assert_import_row_count(records)
 
     # 只解析文件里实际出现的编码，避免导入时把环境 / 模板 / 模型整表拉进内存。
     env_codes = {
@@ -1713,6 +1722,7 @@ async def compare_runs(
 async def debug_case(
     case_id: int,
     payload: CaseDebugRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> ExecutionDetail:
@@ -1751,21 +1761,90 @@ async def debug_case(
         if env is None or not env.is_active:
             raise ValidationError("指定环境不存在或已停用")
         assert_environment_access(env, user)
-    execution_id = await executor.execute(
-        case_id=case.id,
-        case_version=case.current_version,
-        snapshot=snapshot,
-        # 草稿试跑标记为 SANDBOX：保留执行轨迹，但排除在趋势 / 通过率统计之外
-        source=ExecutionSource.SANDBOX if payload.draft else ExecutionSource.DEBUG,
-        environment_id=effective_env_id,
-        enable_self_check=payload.enable_self_check,
+
+    # P2-06：调试执行加硬超时，并监听客户端断开；超时 / 断连后取消执行并落 ERROR(HARD_TIMEOUT)
+    started_execution_id: int | None = None
+
+    async def _on_started(execution_id: int) -> None:
+        nonlocal started_execution_id
+        started_execution_id = execution_id
+
+    execution_task = asyncio.create_task(
+        executor.execute(
+            case_id=case.id,
+            case_version=case.current_version,
+            snapshot=snapshot,
+            # 草稿试跑标记为 SANDBOX：保留执行轨迹，但排除在趋势 / 通过率统计之外
+            source=ExecutionSource.SANDBOX if payload.draft else ExecutionSource.DEBUG,
+            environment_id=effective_env_id,
+            enable_self_check=payload.enable_self_check,
+            on_started=_on_started,
+        )
     )
+    disconnect_task = asyncio.create_task(_wait_client_disconnect(request))
+    try:
+        done, _ = await asyncio.wait(
+            {execution_task, disconnect_task},
+            timeout=max(1, int(settings.case_hard_timeout_seconds)),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        cancelled_reason: str | None = None
+        if execution_task not in done:
+            cancelled_reason = (
+                "客户端已断开" if disconnect_task in done else "调试执行超过硬超时"
+            )
+            execution_task.cancel()
+            await asyncio.gather(execution_task, return_exceptions=True)
+        else:
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
+        if cancelled_reason is not None:
+            if started_execution_id is not None:
+                await _mark_debug_execution_timeout(started_execution_id, cancelled_reason)
+                record = await db.get(ExecutionRecord, started_execution_id)
+                if record is not None:
+                    return await build_execution_detail(
+                        db, record, case_code=case.code, case_name=case.name
+                    )
+            raise ValidationError(f"{cancelled_reason}（{settings.case_hard_timeout_seconds}s）")
+    finally:
+        disconnect_task.cancel()
+        await asyncio.gather(disconnect_task, return_exceptions=True)
+    execution_id = await execution_task
     record = await db.get(ExecutionRecord, execution_id)
     if record is None:
         raise NotFoundError("调试执行记录生成失败")
     return await build_execution_detail(
         db, record, case_code=case.code, case_name=case.name
     )
+
+
+async def _wait_client_disconnect(request: Request) -> None:
+    """客户端断开时返回；否则一直等待直到被取消。"""
+    while True:
+        if await request.is_disconnected():
+            return
+        await asyncio.sleep(1.0)
+
+
+async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
+    """调试执行被取消后，把占位收口为 ERROR(HARD_TIMEOUT)，避免永久 RUNNING。"""
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id == execution_id,
+                ExecutionRecord.status.in_(["RUNNING", "PENDING", "ABORTED"]),
+            )
+            .values(
+                status=ExecutionStatus.ERROR,
+                error_kind="HARD_TIMEOUT",
+                pass_flag=False,
+                error_message=f"{reason}，已自动收口",
+                finished_at=now(),
+            )
+        )
+        await db.commit()
 
 
 # ---------------------------------------------------------------------- #

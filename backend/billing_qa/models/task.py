@@ -108,6 +108,9 @@ class BatchTask(Base, TimestampMixin, StrictProjectScopedMixin):
     schedule_weekdays: Mapped[list | None] = mapped_column(
         JSON, comment="每周执行的星期（1=周一 … 7=周日）"
     )
+    schedule_timezone: Mapped[str | None] = mapped_column(
+        String(64), comment="schedule_time 所在的 IANA 时区；为空按服务器本地时间"
+    )
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime, comment="下次触发时间")
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近一次触发时间")
     schedule_active: Mapped[bool] = mapped_column(
