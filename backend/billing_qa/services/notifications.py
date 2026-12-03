@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import not_, or_, select
+from sqlalchemy import and_, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.models.user import SysAuditLog
@@ -29,6 +29,7 @@ _NOTIFICATION_ACTIONS = {
     "case_transfer:rejected",
     "case_transfer:candidate_submitted",
     "prompt:publish_domain",
+    "prompt:publish_requested",
     "asset:domain_created",
     "asset:domain_updated",
     "asset:domain_deleted",
@@ -204,6 +205,17 @@ def _project(row: SysAuditLog) -> NotificationOut | None:
             resource_id=resource_id,
             created_at=row.created_at,
         )
+    if action == "prompt:publish_requested":
+        return NotificationOut(
+            id=row.id,
+            title="开发请求采纳 Prompt",
+            message=f"{actor} 请求将 Prompt {detail.get('code') or resource_id} 采纳发布至业务域共享",
+            level="info",
+            actor=actor,
+            resource=row.resource,
+            resource_id=resource_id,
+            created_at=row.created_at,
+        )
     if action.startswith("asset:domain_"):
         return NotificationOut(
             id=row.id,
@@ -234,7 +246,12 @@ async def list_notifications(
             visibility.append(SysAuditLog.project_id == project_id)
         if domain_id is not None:
             visibility.append(SysAuditLog.domain_id == domain_id)
-        visibility.append(SysAuditLog.project_id.is_(None))
+        visibility.append(
+            and_(
+                SysAuditLog.project_id.is_(None),
+                SysAuditLog.domain_id.is_(None),
+            )
+        )
         conditions.append(or_(*visibility))
     rows = (
         await db.execute(

@@ -505,8 +505,9 @@ async def execute_evidence(
         ]
     env_vars: dict[str, str] = {}
     secret_values: set[str] = set()
-    if case.environment_id is not None:
-        env = await db.get(Environment, int(case.environment_id))
+    environment_id = payload.environment_id or case.environment_id
+    if environment_id is not None:
+        env = await db.get(Environment, int(environment_id))
         if env is not None:
             env_ctx = EnvContext.from_orm(env)
             env_vars = env_ctx.variables

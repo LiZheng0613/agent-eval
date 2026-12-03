@@ -99,6 +99,7 @@ FIELD_LABELS: dict[str, str] = {
     "review_status": "审核状态",
     "dataset_version": "数据集版本",
     "dedupe_hash": "去重指纹",
+    "gold_queries": "取证 SQL 证据",
 }
 
 

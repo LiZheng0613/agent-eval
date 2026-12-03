@@ -2034,6 +2034,7 @@ async def _collect_task_results(
             {
                 "execution_id": record.id,
                 "trace_uid": record.trace_uid,
+                "trace_expired": bool(getattr(record, "trace_expired", False)),
                 "case_id": record.case_id,
                 "case_version": record.case_version,
                 "case_code": _snapshot_value(snapshot, "code", case.code if case else None),

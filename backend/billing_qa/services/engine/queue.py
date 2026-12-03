@@ -25,7 +25,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
-from billing_qa.core.context import current_project_id_var, project_context
+from billing_qa.core.context import (
+    current_project_id_var,
+    current_secret_values_var,
+    project_context,
+)
 from billing_qa.core.control_store import control_store
 from billing_qa.core.logging import get_logger
 from billing_qa.db.base import now
@@ -42,6 +46,7 @@ from billing_qa.models.task import BatchTask
 from billing_qa.models.task_retry import CaseRetryRequest
 from billing_qa.models.test_case import TestCase
 from billing_qa.models.workspace import AgentDomain, Project
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.error_policy import (
     ERROR_KIND_ENV,
     RETRYABLE_ERROR_KINDS,
@@ -713,6 +718,7 @@ async def release_slots(claim: ClaimedCase, worker_id: str) -> None:
 async def _mark_execution_error(
     execution_id: int, *, kind: str, message: str
 ) -> None:
+    safe_message = redact_secrets(message, current_secret_values_var.get())
     async with open_bypass_session() as db:
         await db.execute(
             update(ExecutionRecord)
@@ -723,7 +729,7 @@ async def _mark_execution_error(
             .values(
                 status=ExecutionStatus.ERROR.value,
                 error_kind=kind,
-                error_message=message[:2000],
+                error_message=str(safe_message)[:2000],
                 finished_at=now(),
             )
         )

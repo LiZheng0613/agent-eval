@@ -745,6 +745,7 @@ const capabilityForm = reactive({
 const evidenceForm = reactive({
   capability_id: null as number | null,
   case_id: null as number | null,
+  environment_id: null as number | null,
   paramsText: '{}',
   factIdsText: '',
 })
@@ -907,6 +908,7 @@ async function runEvidence(): Promise<void> {
       .filter(Boolean)
     const result = await api.capabilities.evidence(evidenceForm.capability_id, {
       case_id: evidenceForm.case_id,
+      environment_id: evidenceForm.environment_id,
       params,
       fact_ids: factIds,
     })
@@ -1961,6 +1963,13 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             type="number"
             placeholder="用例 ID"
           />
+          <select v-model.number="evidenceForm.environment_id" class="input">
+            <SelectButton />
+            <option :value="null">沿用用例环境</option>
+            <option v-for="env in probeEnvironments" :key="env.id" :value="env.id">
+              {{ env.name }}（{{ env.code }}）
+            </option>
+          </select>
           <input v-model="evidenceForm.factIdsText" class="input" placeholder="事实 ID，逗号分隔" />
           <button
             v-if="auth.can('capability:execute')"

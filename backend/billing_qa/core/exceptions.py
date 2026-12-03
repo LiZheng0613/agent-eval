@@ -34,8 +34,10 @@ class ValidationError(AppError):
 
 
 class ForbiddenError(AppError):
-    def __init__(self, message: str = "没有执行该操作的权限"):
-        super().__init__(message, code="FORBIDDEN", status_code=403)
+    def __init__(
+        self, message: str = "没有执行该操作的权限", *, code: str = "FORBIDDEN"
+    ):
+        super().__init__(message, code=code, status_code=403)
 
 
 class TenantIsolationError(AppError):

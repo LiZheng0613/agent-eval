@@ -332,6 +332,16 @@ async function publishToDomain(): Promise<void> {
   }
 }
 
+async function requestPublish(): Promise<void> {
+  if (!detail.value) return
+  try {
+    await api.prompts.requestPublish(detail.value.id)
+    toast.success('已提醒同域测试负责人采纳发布')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
 async function loadDomainCandidates(): Promise<void> {
   candidatesLoading.value = true
   try {
@@ -346,7 +356,7 @@ async function loadDomainCandidates(): Promise<void> {
   }
 }
 
-function openDomainCandidates(): void {
+async function openDomainCandidates(): Promise<void> {
   candidateOpen.value = true
   candidateKeyword.value = ''
   void loadDomainCandidates()
@@ -641,6 +651,7 @@ onMounted(() => {
         @sandbox="openSandbox"
         @fork="detail && openFork(detail)"
         @publish-domain="publishToDomain"
+        @request-publish="requestPublish"
         @edit-meta="openMeta"
         @delete="removeTemplate"
       />

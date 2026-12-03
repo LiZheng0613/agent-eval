@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from '../../api'
+import ScopeBadge from '../../components/ScopeBadge.vue'
 import type {
   AnswerEnvelope,
   CaseAIDraft,
@@ -320,6 +321,35 @@ const judgeTemplates = computed(() =>
   props.templates.filter((item) => item.template_type === 'LLM_JUDGE'),
 )
 const judgeModels = computed(() => props.models.filter((item) => item.role === 'JUDGE'))
+
+const SIM_SCOPE_LABELS: Record<string, string> = {
+  PLATFORM: '全局',
+  DOMAIN: '域共享',
+  STAGE: '本阶段',
+}
+function templateScopeLabel(scope?: string | null): string {
+  return SIM_SCOPE_LABELS[scope ?? ''] ?? scope ?? '未知'
+}
+const selectedSimulatorScope = computed(
+  () => simulatorTemplates.value.find((item) => item.id === form.simulator_template_id)?.scope_type,
+)
+const selectedJudgeScope = computed(
+  () => judgeTemplates.value.find((item) => item.id === form.judge_template_id)?.scope_type,
+)
+
+async function applyResolvedPromptDefaults(): Promise<void> {
+  if (copySource.value) return
+  try {
+    const [simulator, judge] = await Promise.all([
+      api.prompts.resolveDefault('USER_SIMULATOR'),
+      api.prompts.resolveDefault('LLM_JUDGE'),
+    ])
+    if (simulator.default) form.simulator_template_id = simulator.default.id
+    if (judge.default) form.judge_template_id = judge.default.id
+  } catch {
+    // 默认模板解析失败时保留列表首个模板，不阻塞编辑。
+  }
+}
 
 // ------------------------------------------------------- 工作台内嵌折叠
 const STATUS_LABELS: Record<string, string> = { ACTIVE: '启用', DRAFT: '草稿', DISABLED: '停用' }
@@ -1347,6 +1377,7 @@ watch(
   ([open]) => {
     if (open) {
       resetForm()
+      void applyResolvedPromptDefaults()
       resetAiState()
       restoreAiDraft()
       if (!props.embedded) document.body.style.overflow = 'hidden'
@@ -5141,13 +5172,16 @@ function openDraftResult(): void {
               <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <label class="label">用户模拟器模板（USER_SIMULATOR）</label>
                 <div class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_130px_130px]">
-                  <select v-model="form.simulator_template_id" class="input">
-                    <SelectButton />
-                    <option :value="null">未指定</option>
-                    <option v-for="item in simulatorTemplates" :key="item.id" :value="item.id">
-                      {{ item.name }} · v{{ item.current_version }}
-                    </option>
-                  </select>
+                  <div class="flex min-w-0 items-center gap-2">
+                    <select v-model="form.simulator_template_id" class="input min-w-0 flex-1">
+                      <SelectButton />
+                      <option :value="null">未指定</option>
+                      <option v-for="item in simulatorTemplates" :key="item.id" :value="item.id">
+                        [{{ templateScopeLabel(item.scope_type) }}] {{ item.name }} · v{{ item.current_version }}
+                      </option>
+                    </select>
+                    <ScopeBadge v-if="selectedSimulatorScope" :scope="selectedSimulatorScope" />
+                  </div>
                   <select v-model="form.simulatorStrategy" class="input">
                     <SelectButton />
                     <option value="LATEST">跟随最新</option>
@@ -5170,13 +5204,16 @@ function openDraftResult(): void {
               <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <label class="label">LLM 裁判模板（LLM_JUDGE）</label>
                 <div class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_130px_130px]">
-                  <select v-model="form.judge_template_id" class="input">
-                    <SelectButton />
-                    <option :value="null">未指定</option>
-                    <option v-for="item in judgeTemplates" :key="item.id" :value="item.id">
-                      {{ item.name }} · v{{ item.current_version }}
-                    </option>
-                  </select>
+                  <div class="flex min-w-0 items-center gap-2">
+                    <select v-model="form.judge_template_id" class="input min-w-0 flex-1">
+                      <SelectButton />
+                      <option :value="null">未指定</option>
+                      <option v-for="item in judgeTemplates" :key="item.id" :value="item.id">
+                        [{{ templateScopeLabel(item.scope_type) }}] {{ item.name }} · v{{ item.current_version }}
+                      </option>
+                    </select>
+                    <ScopeBadge v-if="selectedJudgeScope" :scope="selectedJudgeScope" />
+                  </div>
                   <select v-model="form.judgeTemplateStrategy" class="input">
                     <SelectButton />
                     <option value="LATEST">跟随最新</option>

@@ -35,6 +35,7 @@ const brandContext = computed(() =>
 const notifyOpen = ref(false)
 const notifications = ref<NotificationItem[]>([])
 const badgeCount = computed(() => Math.min(notifications.value.length, 9))
+const pendingApprovals = ref(0)
 
 const pwdModalOpen = ref(false)
 const pwdSaving = ref(false)
@@ -103,8 +104,28 @@ async function loadNotifications(): Promise<void> {
   }
 }
 
+async function loadPendingApprovals(): Promise<void> {
+  const canApprove =
+    auth.can('case_flow:promote_approve') || workspace.can('case_flow:promote_approve')
+  if (!canApprove) {
+    pendingApprovals.value = 0
+    return
+  }
+  try {
+    const page = await api.caseFlow.promotions({
+      box: 'incoming',
+      status: 'PENDING_REVIEW',
+      page_size: 1,
+    })
+    pendingApprovals.value = page.total
+  } catch {
+    pendingApprovals.value = 0
+  }
+}
+
 onMounted(() => {
   void loadNotifications()
+  void loadPendingApprovals()
 })
 
 watch(
@@ -162,7 +183,7 @@ const navItems: NavItem[] = [
   },
   {
     name: 'promotions',
-    label: '晋级评审',
+    label: '用例流转',
     path: '/promotions',
     icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
     anyPermissions: [
@@ -442,6 +463,12 @@ function switchProject(code: string): void {
                 <path stroke-linecap="round" stroke-linejoin="round" :d="item.icon" />
               </svg>
               <span class="truncate max-xl:hidden">{{ item.label }}</span>
+              <span
+                v-if="item.name === 'promotions' && pendingApprovals"
+                class="ml-auto rounded-full bg-rose-50 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-rose-600 max-xl:absolute max-xl:right-1 max-xl:top-1"
+              >
+                {{ pendingApprovals > 99 ? '99+' : pendingApprovals }}
+              </span>
             </RouterLink>
           </nav>
 

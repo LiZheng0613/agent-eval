@@ -71,7 +71,6 @@ import type {
   PromptTemplate,
   PromptUsage,
   PromptVersion,
-  PullResult,
   RawExecution,
   RevisionDiff,
   Role,
@@ -79,7 +78,6 @@ import type {
   RunCompare,
   SandboxRequest,
   SandboxResponse,
-  SyncUpstreamResult,
   SystemUser,
   SystemUserDetail,
   TaskMetrics,
@@ -288,6 +286,8 @@ export const api = {
       http.post<PromptTemplate>(`/prompts/${id}/fork`, payload ?? {}),
     publishToDomain: (id: number, payload?: { overwrite_existing?: boolean; changelog?: string | null }) =>
       http.post<PromptTemplate>(`/prompts/${id}/publish-to-domain`, payload ?? {}),
+    requestPublish: (id: number) =>
+      http.post<MessageResponse>(`/prompts/${id}/request-publish`, {}),
     domainCandidates: (query?: { keyword?: string }) =>
       http.get<PromptDomainCandidate[]>('/prompts/domain-candidates', query),
     resolveDefault: (templateType: TemplateType) =>
@@ -401,16 +401,10 @@ export const api = {
       page?: number
       page_size?: number
     }) => http.get<UpstreamCaseList>('/case-flow/upstream-cases', query),
-    pull: (payload: {
-      qa_case_ids: number[]
-      conflict_policy?: 'skip' | 'overwrite' | 'new_lineage'
-    }) => http.post<PullResult>('/case-flow/pull', payload),
     upstreamUpdates: () =>
       http.get<UpstreamUpdateItem[]>('/case-flow/upstream-updates'),
     upstreamDiff: (caseId: number) =>
       http.get<UpstreamDiffResult>(`/case-flow/cases/${caseId}/upstream-diff`),
-    syncUpstream: (caseId: number) =>
-      http.post<SyncUpstreamResult>(`/case-flow/cases/${caseId}/sync-upstream`),
     ignoreUpstream: (caseId: number) =>
       http.post<{ dev_case_id: number; ignored_upstream_version: number }>(
         `/case-flow/cases/${caseId}/ignore-upstream`,
@@ -749,6 +743,7 @@ export const api = {
       id: number,
       payload: {
         case_id: number
+        environment_id?: number | null
         params?: Record<string, unknown>
         context?: Record<string, unknown>
         fact_ids?: string[]

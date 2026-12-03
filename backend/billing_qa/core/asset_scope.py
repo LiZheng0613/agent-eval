@@ -9,7 +9,8 @@
 写入权限：
 
 - ``PLATFORM``：仅平台管理员（进入 bypass 上下文以绕过 L2 写策略）；
-- ``DOMAIN``：平台管理员或当前项目的 ``PROJECT_OWNER``（拥有 ``project:manage``）；
+- ``DOMAIN``：平台管理员或同业务域 QA 项目的 ``PROJECT_OWNER`` /
+  ``PROJECT_MAINTAINER``；
 - ``STAGE``：沿用模块写权限（由路由依赖 ``require_module_access`` 保证）。
 """
 

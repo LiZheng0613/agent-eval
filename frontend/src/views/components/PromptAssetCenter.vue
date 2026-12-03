@@ -13,6 +13,7 @@ const emit = defineEmits<{
   (e: 'create-version'): void
   (e: 'fork'): void
   (e: 'publish-domain'): void
+  (e: 'request-publish'): void
   (e: 'view-usage'): void
   (e: 'sandbox', version?: number): void
   (e: 'edit-meta'): void
@@ -76,6 +77,13 @@ const versions = computed(() =>
             @click="emit('publish-domain')"
           >
             发布至业务域共享
+          </button>
+          <button
+            v-else-if="template.scope_type === 'STAGE' && auth.can('prompt:write')"
+            class="btn-ghost btn-xs"
+            @click="emit('request-publish')"
+          >
+            提醒测试采纳发布
           </button>
           <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用影响</button>
           <button v-if="auth.can('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑信息</button>

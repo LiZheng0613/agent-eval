@@ -246,6 +246,7 @@ class CapabilityOut(ORMModel):
 
 class CapabilityExecuteRequest(BaseModel):
     case_id: int
+    environment_id: int | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     context: dict[str, Any] = Field(default_factory=dict)
     fact_ids: list[str] = Field(default_factory=list)

@@ -46,6 +46,7 @@ from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.enums import ExecutionStatus
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
+from billing_qa.models.gold_query import GoldQuery
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.user import SysPermission, SysRole, sys_role_permission
@@ -250,8 +251,121 @@ async def _latest_snapshot(db: AsyncSession, case: TestCase) -> dict[str, Any]:
         )
     ).scalar_one_or_none()
     if revision is not None and isinstance(revision.snapshot, dict):
-        return dict(revision.snapshot)
-    return build_snapshot(case)
+        snapshot = dict(revision.snapshot)
+    else:
+        snapshot = build_snapshot(case)
+    snapshot["gold_queries"] = await _portable_gold_queries(db, case.id)
+    return snapshot
+
+
+async def _portable_gold_queries(
+    db: AsyncSession, case_id: int
+) -> list[dict[str, Any]]:
+    """把源用例的取证 SQL 结果转成可跨项目迁移的便携结构（剔除自增 ID/项目 ID）。"""
+    rows = (
+        await db.execute(
+            select(GoldQuery)
+            .where(GoldQuery.case_id == case_id, GoldQuery.is_active.is_(True))
+            .order_by(GoldQuery.id)
+        )
+    ).scalars().all()
+    if not rows:
+        return []
+    capability_ids = {int(row.capability_id) for row in rows if row.capability_id}
+    capabilities: dict[int, Capability] = {}
+    if capability_ids:
+        capabilities = {
+            int(item.id): item
+            for item in (
+                await db.execute(
+                    select(Capability).where(Capability.id.in_(capability_ids))
+                )
+            ).scalars().all()
+        }
+    portable: list[dict[str, Any]] = []
+    for row in rows:
+        capability = capabilities.get(int(row.capability_id)) if row.capability_id else None
+        portable.append(
+            {
+                "capability_key": capability.key if capability is not None else None,
+                "capability_version": row.capability_version,
+                "origin": row.origin,
+                "fact_ids": row.fact_ids,
+                "template_params": row.template_params,
+                "query_text": row.query_text,
+                "columns": row.columns,
+                "rows": row.rows,
+                "row_count": int(row.row_count or 0),
+                "truncated": bool(row.truncated),
+                "executor_version": row.executor_version,
+                "executed_at": (
+                    row.executed_at.isoformat(timespec="seconds")
+                    if row.executed_at is not None
+                    else None
+                ),
+            }
+        )
+    return portable
+
+
+async def _sync_transferred_gold_queries(
+    db: AsyncSession,
+    snapshot: dict[str, Any],
+    target_case: TestCase,
+    target_project: Project,
+) -> None:
+    """审批合入时在目标项目重建源用例的 GoldQuery 证据，避免事实核查 SQL 丢失。"""
+    items = snapshot.get("gold_queries")
+    if not isinstance(items, list) or not items:
+        return
+    existing = (
+        await db.execute(
+            select(GoldQuery).where(GoldQuery.case_id == target_case.id)
+        )
+    ).scalars().all()
+    seen = {
+        (row.origin, row.query_text, row.capability_version) for row in existing
+    }
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        origin = str(item.get("origin") or "CAPABILITY")
+        query_text = item.get("query_text")
+        capability_version = item.get("capability_version")
+        signature = (origin, query_text, capability_version)
+        if signature in seen:
+            continue
+        capability_id = None
+        capability_key = item.get("capability_key")
+        if capability_key:
+            capability = await resolve_l2_by_code(
+                db,
+                Capability,
+                Capability.key,
+                str(capability_key),
+                project_id=target_project.id,
+                domain_id=target_project.domain_id,
+            )
+            capability_id = capability.id if capability is not None else None
+        db.add(
+            GoldQuery(
+                project_id=target_project.id,
+                case_id=target_case.id,
+                capability_id=capability_id,
+                capability_version=capability_version,
+                origin=origin,
+                fact_ids=item.get("fact_ids"),
+                template_params=item.get("template_params"),
+                query_text=query_text,
+                columns=item.get("columns"),
+                rows=item.get("rows"),
+                row_count=int(item.get("row_count") or 0),
+                truncated=bool(item.get("truncated")),
+                executor_version=item.get("executor_version"),
+                is_active=True,
+            )
+        )
+        seen.add(signature)
 
 
 def _ensure_lineage(case: TestCase) -> str:
@@ -1410,6 +1524,7 @@ async def submit_promotion(
         await _require_project_permission(
             db, operator, source.id, CASE_FLOW_PROMOTE_SUBMIT
         )
+        await _validate_attached_trace(db, attached_trace_uid, source.id)
         pending_case_ids = set(
             (
                 await db.execute(
@@ -1461,7 +1576,12 @@ async def submit_promotion(
                 submitted_by=operator.username,
             )
             db.add(promotion)
-            await db.flush()
+            try:
+                await db.flush()
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "该用例已有待审批流转单，请等待审批或先撤回"
+                ) from exc
             created.append(promotion)
             if report["passed"]:
                 _audit(
@@ -1552,6 +1672,9 @@ async def transfer_candidate_to_dev(
         )
         target = await _dev_project_for(db, source.domain_id)
         await _require_domain_pair(db, source.id, target.id)
+        await _validate_attached_trace(
+            db, attached_trace_uid or candidate.trace_uid, source.id
+        )
 
         pending = await db.scalar(
             select(CasePromotion.id).where(
@@ -1600,7 +1723,10 @@ async def transfer_candidate_to_dev(
         )
         db.add(promotion)
         candidate.status = "TRIAGED"
-        await db.flush()
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            raise ConflictError("该候选已有待审批转交单") from exc
         if report["passed"]:
             _audit(
                 db,
@@ -1620,6 +1746,32 @@ async def transfer_candidate_to_dev(
             )
         await db.commit()
         return PromotionOut.model_validate(promotion)
+
+
+def _forbid_self_review(promotion: CasePromotion, reviewer: CurrentUser) -> None:
+    """同一用户不得审批自己发起的流转单（双向都适用）。"""
+    if promotion.submitted_by == reviewer.username:
+        raise ForbiddenError(
+            "禁止审批自己发起的流转单", code="SELF_APPROVAL_FORBIDDEN"
+        )
+
+
+async def _validate_attached_trace(
+    db: AsyncSession, trace_uid: str | None, project_id: int
+) -> None:
+    """提单时校验附带 Trace 确实属于源项目，避免审批人点开才发现 UID 填错。"""
+    if not trace_uid:
+        return
+    exists = await db.scalar(
+        select(ExecutionRecord.id)
+        .where(
+            ExecutionRecord.trace_uid == trace_uid,
+            ExecutionRecord.project_id == project_id,
+        )
+        .limit(1)
+    )
+    if exists is None:
+        raise ValidationError("附带的 trace_uid 不属于当前源项目")
 
 
 async def _load_promotion_for_update(
@@ -1779,6 +1931,14 @@ async def _approve_qa_to_dev(
                 snapshot=build_snapshot(target_case),
             )
         )
+    await _sync_transferred_gold_queries(db, snapshot, target_case, target_project)
+
+    if promotion.source_candidate_id is not None:
+        candidate = await db.get(CaseCandidate, promotion.source_candidate_id)
+        if candidate is not None:
+            # 候选坏例转交审批通过后，源候选池同步转正，避免永久停留 TRIAGED。
+            candidate.status = "PROMOTED"
+            candidate.reviewed_by = reviewer.username
 
     promotion.target_case_id = target_case.id
     promotion.status = "APPROVED"
@@ -1836,6 +1996,7 @@ async def approve_promotion(
             raise ForbiddenError("只能在流转目标项目内评审该流转单")
         if promotion.status != "PENDING_REVIEW":
             raise ConflictError("仅待评审的流转单可以批准")
+        _forbid_self_review(promotion, reviewer)
         if promotion.direction == "QA_TO_DEV":
             return await _approve_qa_to_dev(
                 db, promotion, reviewer=reviewer, comment=comment
@@ -1961,6 +2122,7 @@ async def approve_promotion(
             )
             promotion.target_case_id = target_case.id
 
+        await _sync_transferred_gold_queries(db, snapshot, target_case, target_project)
         source_case.upstream_case_id = target_case.id
         source_case.upstream_revision_version = target_case.current_version
         source_case.updated_by = reviewer.username
@@ -2022,6 +2184,7 @@ async def _review_decision(
             raise ForbiddenError("只能在流转目标项目内评审该流转单")
         if promotion.status != "PENDING_REVIEW":
             raise ConflictError("仅待评审的流转单可以评审")
+        _forbid_self_review(promotion, reviewer)
         await _require_target_maintainer(
             db,
             reviewer,

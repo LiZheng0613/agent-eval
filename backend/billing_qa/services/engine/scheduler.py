@@ -20,6 +20,7 @@ from billing_qa.core.context import (
     current_domain_id_var,
     current_project_id_var,
     current_project_stage_var,
+    current_secret_values_var,
     project_context,
     rls_bypass_var,
 )
@@ -43,6 +44,7 @@ from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.task import ExecutionProgressEvent, TaskProgressEvent
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.error_policy import (
     ERROR_KIND_ENV,
     RETRYABLE_ERROR_KINDS,
@@ -1498,7 +1500,12 @@ class BatchScheduler:
                     else:
                         task.status = TaskStatus.FAILED
                         task.control_state = ControlState.FAILED.value
-                        task.error_message = f"{type(exc).__name__}: {exc}"[:2000]
+                        task.error_message = str(
+                            redact_secrets(
+                                f"{type(exc).__name__}: {exc}",
+                                current_secret_values_var.get(),
+                            )
+                        )[:2000]
                         final_err_state = ControlState.FAILED.value
                     task.finished_at = now()
                     metrics = await compute_task_metrics(db, task)
@@ -2995,6 +3002,9 @@ class BatchScheduler:
         且「失败重跑」不会选中它们。返回被收口的执行 ID，供提交后
         向执行详情页补发终态事件。
         """
+        message = str(
+            redact_secrets(message, current_secret_values_var.get())
+        )
         rows = await db.execute(
             update(ExecutionRecord)
             .where(

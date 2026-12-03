@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from billing_qa.db.base import Base, TimestampMixin
@@ -27,6 +27,26 @@ class CasePromotion(Base, TimestampMixin):
             "domain_id",
             "direction",
             "status",
+        ),
+        Index(
+            "uq_case_promotion_pending_case",
+            "source_project_id",
+            "target_project_id",
+            "source_case_id",
+            unique=True,
+            postgresql_where=text(
+                "status = 'PENDING_REVIEW' AND source_case_id IS NOT NULL"
+            ),
+        ),
+        Index(
+            "uq_case_promotion_pending_candidate",
+            "source_project_id",
+            "target_project_id",
+            "source_candidate_id",
+            unique=True,
+            postgresql_where=text(
+                "status = 'PENDING_REVIEW' AND source_candidate_id IS NOT NULL"
+            ),
         ),
     )
 

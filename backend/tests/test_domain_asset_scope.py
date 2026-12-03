@@ -713,6 +713,16 @@ async def test_domain_governance_requires_qa_maintainer_and_audits_domain_id() -
                 assert prompt.status_code == 200, prompt.text
                 domain_prompt_id = prompt.json()["id"]
 
+                version = await client.post(
+                    f"/prompts/{domain_prompt_id}/versions",
+                    headers=qa_headers,
+                    json={
+                        "content": "DOMAIN shared judge content v2 ",
+                        "changelog": "业务域共享标准升级",
+                    },
+                )
+                assert version.status_code == 200, version.text
+
                 stage_prompt = await client.post(
                     "/prompts",
                     headers=qa_headers,
@@ -767,7 +777,11 @@ async def test_domain_governance_requires_qa_maintainer_and_audits_domain_id() -
                     .where(
                         SysAuditLog.domain_id == dev.domain_id,
                         SysAuditLog.action.in_(
-                            ["asset:domain_created", "prompt:publish_domain"]
+                            [
+                                "asset:domain_created",
+                                "prompt:publish_domain",
+                                "prompt:version_created",
+                            ]
                         ),
                     )
                     .order_by(SysAuditLog.id.desc())
@@ -777,6 +791,7 @@ async def test_domain_governance_requires_qa_maintainer_and_audits_domain_id() -
             actions = {item.action for item in audit}
             assert "asset:domain_created" in actions
             assert "prompt:publish_domain" in actions
+            assert "prompt:version_created" in actions
     finally:
         async with open_bypass_session() as db:
             await db.execute(
@@ -1083,6 +1098,59 @@ async def test_qa_owner_can_adopt_dev_stage_prompt_to_domain() -> None:
                     SysAuditLog.domain_id == dev.domain_id,
                     SysAuditLog.resource == "prompt_template",
                     SysAuditLog.created_at >= datetime.now() - timedelta(hours=1),
+                )
+            )
+            await db.commit()
+
+async def test_notifications_do_not_leak_cross_domain_events() -> None:
+    """P0-1：ask-bill 通知列表不能看到 ask-plan 的 DOMAIN 级事件。"""
+    from billing_qa.services.notifications import list_notifications
+
+    suffix = uuid.uuid4().hex[:8]
+    projects = await _projects()
+    bill = projects[DEV_CODE]
+    plan = projects[PLAN_CODE]
+    bill_action = "asset:domain_created"
+    plan_resource = f"plan-only-{suffix}"
+    bill_resource = f"bill-only-{suffix}"
+    try:
+        async with open_bypass_session() as db:
+            db.add_all(
+                [
+                    SysAuditLog(
+                        project_id=None,
+                        domain_id=plan.domain_id,
+                        actor_username="plan_admin",
+                        action=bill_action,
+                        resource="caliber",
+                        resource_id=plan_resource,
+                        detail={"key": plan_resource},
+                    ),
+                    SysAuditLog(
+                        project_id=None,
+                        domain_id=bill.domain_id,
+                        actor_username="bill_admin",
+                        action=bill_action,
+                        resource="caliber",
+                        resource_id=bill_resource,
+                        detail={"key": bill_resource},
+                    ),
+                ]
+            )
+            await db.commit()
+
+        async with open_bypass_session() as db:
+            items = await list_notifications(
+                db, limit=50, project_id=bill.id, domain_id=bill.domain_id
+            )
+        resource_ids = {item.resource_id for item in items}
+        assert bill_resource in resource_ids
+        assert plan_resource not in resource_ids
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(SysAuditLog).where(
+                    SysAuditLog.resource_id.in_([plan_resource, bill_resource])
                 )
             )
             await db.commit()

@@ -158,6 +158,19 @@ async def manage_candidate(
             data={"candidate": data},
             web_url=web_url("/cases"),
         )
+    if action == "transfer_to_dev":
+        require(candidate_id, "transfer_to_dev 需要 candidate_id")
+        data = await client.request_json(
+            "POST",
+            f"/case-flow/candidates/{candidate_id}/transfer-to-dev",
+            json_body=payload or {},
+        )
+        return McpToolResult(
+            summary=f"候选 {candidate_id} 已转交开发审批",
+            data={"promotion": data},
+            web_url=web_url("/promotions"),
+            hints=["开发审批通过后候选池会自动转正；审批仍仅限 Web 人工操作"],
+        )
     if action == "promote":
         require(candidate_id, "promote 需要 candidate_id")
         data = await client.request_json(
@@ -188,6 +201,7 @@ async def capability_and_datasource(
     source_id: int | None = None,
     capability_id: int | None = None,
     case_id: int | None = None,
+    environment_id: int | None = None,
     payload: dict[str, Any] | None = None,
     keyword: str | None = None,
     status: str | None = None,
@@ -253,7 +267,9 @@ async def capability_and_datasource(
     if action == "probe_source":
         require(source_id, "probe_source 需要 source_id")
         data = await client.request_json(
-            "POST", f"/data-sources/{source_id}/probe"
+            "POST",
+            f"/data-sources/{source_id}/probe",
+            json_body={"environment_id": environment_id},
         )
         return McpToolResult(
             summary=f"数据源 {source_id} 探活完成",
@@ -320,8 +336,11 @@ async def capability_and_datasource(
     if action == "execute_evidence":
         require(capability_id, "execute_evidence 需要 capability_id")
         require(payload, "execute_evidence 需要 payload（至少包含 case_id/params/context）")
+        body = dict(payload)
+        if environment_id is not None:
+            body["environment_id"] = environment_id
         data = await client.request_json(
-            "POST", f"/capabilities/{capability_id}/evidence", json_body=payload
+            "POST", f"/capabilities/{capability_id}/evidence", json_body=body
         )
         return McpToolResult(
             summary=f"取数能力 {capability_id} 已执行取证并生成 GoldQuery",
@@ -429,7 +448,9 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         name="manage_candidate", title="候选用例池分诊与转正", annotations=_BENIGN
     )
     async def manage_candidate_tool(
-        action: Literal["list", "get", "create", "triage", "reject", "promote"],
+        action: Literal[
+            "list", "get", "create", "triage", "reject", "promote", "transfer_to_dev"
+        ],
         candidate_id: int | None = None,
         payload: dict[str, Any] | None = None,
         status: str | None = None,
@@ -474,6 +495,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         source_id: int | None = None,
         capability_id: int | None = None,
         case_id: int | None = None,
+        environment_id: int | None = None,
         payload: dict[str, Any] | None = None,
         keyword: str | None = None,
         status: str | None = None,
@@ -489,6 +511,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                 source_id=source_id,
                 capability_id=capability_id,
                 case_id=case_id,
+                environment_id=environment_id,
                 payload=payload,
                 keyword=keyword,
                 status=status,

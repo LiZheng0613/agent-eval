@@ -728,7 +728,7 @@ DETAIL_COLUMNS: list[tuple[str, int]] = [
     ("裁判标签", 16),
     ("裁判备注", 36), ("已用轮次", 9), ("耗时(ms)", 10), ("总 Tokens", 10),
     ("最终答案", 40), ("追问自检结论", 30), ("建议排查方向", 36),
-    ("执行号", 9), ("Trace UID", 20),
+    ("执行号", 9), ("Trace UID", 20), ("Trace 已过期", 12),
 ]
 
 
@@ -975,6 +975,7 @@ def detail_rows(rounds: list[RoundData]) -> list[list[Any]]:
                     row.get("suggest_action"),
                     row.get("execution_id"),
                     row.get("trace_uid"),
+                    row.get("trace_expired"),
                 ]
             )
     return rows

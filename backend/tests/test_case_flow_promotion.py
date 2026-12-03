@@ -20,11 +20,12 @@ from billing_qa.main import app
 from billing_qa.models.candidate import CaseCandidate
 from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.execution import ExecutionRecord, TurnTrace
+from billing_qa.models.gold_query import GoldQuery
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase as CaseModel
 from billing_qa.models.test_case import TestCaseRevision as RevisionModel
-from billing_qa.models.user import SysAuditLog, SysRole, SysUser
+from billing_qa.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
 from billing_qa.models.workspace import Project, ProjectMember
 from billing_qa.services.case_flow import service
 from billing_qa.services.revision.snapshot import build_snapshot
@@ -67,6 +68,53 @@ async def operator() -> CurrentUser:
         permissions=frozenset(ALL_PERMISSION_CODES),
         is_admin=True,
     )
+
+
+@pytest.fixture
+async def reviewer() -> CurrentUser:
+    """独立审批账号，避免与提交人相同触发防自批校验。"""
+    async with open_bypass_session() as db:
+        user = SysUser(
+            username=f"pytest_reviewer_{uuid.uuid4().hex[:8]}",
+            username_lower=f"pytest_reviewer_{uuid.uuid4().hex[:8]}",
+            display_name="独立评审员",
+            password_hash=hash_password("TransferPass123"),
+            status="ACTIVE",
+            must_change_password=False,
+            token_version=1,
+        )
+        user.username_lower = user.username.lower()
+        db.add(user)
+        await db.flush()
+        admin_role = (
+            await db.execute(
+                select(SysRole).where(SysRole.code == "SYSTEM_ADMIN")
+            )
+        ).scalar_one()
+        await db.execute(
+            sys_user_role.insert().values(
+                user_id=user.id, role_id=admin_role.id
+            )
+        )
+        await db.commit()
+        user_id = user.id
+        username = user.username
+    try:
+        yield CurrentUser(
+            id=int(user_id),
+            username=username,
+            display_name="独立评审员",
+            roles=frozenset({"SYSTEM_ADMIN"}),
+            permissions=frozenset(ALL_PERMISSION_CODES),
+            is_admin=True,
+        )
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                sys_user_role.delete().where(sys_user_role.c.user_id == int(user_id))
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == int(user_id)))
+            await db.commit()
 
 
 @pytest.fixture
@@ -158,11 +206,12 @@ async def _add_execution(
     status: str,
     case_version: int = 1,
     finished_at: datetime | None = None,
+    trace_uid: str | None = None,
 ) -> int:
     async with open_bypass_session() as db:
         record = ExecutionRecord(
             project_id=project_id,
-            trace_uid=str(uuid.uuid4()),
+            trace_uid=trace_uid or str(uuid.uuid4()),
             task_id=None,
             case_id=case_id,
             case_version=case_version,
@@ -303,6 +352,7 @@ async def test_pull_diff_sync_roundtrip(
 async def test_gate3_only_accepts_pass_and_approve_creates_qa_case(
     projects: dict[str, int],
     operator: CurrentUser,
+    reviewer: CurrentUser,
     cleanup,
 ) -> None:
     case_ids, promotion_ids = cleanup
@@ -344,7 +394,7 @@ async def test_gate3_only_accepts_pass_and_approve_creates_qa_case(
     approved = await service.approve_promotion(
         promotion.id,
         project_id=qa_id,
-        reviewer=operator,
+        reviewer=reviewer,
         comment="基线口径正确，准予合入",
     )
     assert approved.status == "APPROVED"
@@ -391,6 +441,7 @@ async def test_gate3_only_accepts_pass_and_approve_creates_qa_case(
 async def test_request_changes_and_reject_write_source_audit(
     projects: dict[str, int],
     operator: CurrentUser,
+    reviewer: CurrentUser,
     cleanup,
 ) -> None:
     case_ids, promotion_ids = cleanup
@@ -416,7 +467,7 @@ async def test_request_changes_and_reject_write_source_audit(
             reviewed = await service.request_changes_promotion(
                 promotion.id,
                 project_id=projects[QA_CODE],
-                reviewer=operator,
+                reviewer=reviewer,
                 comment="请补充明细口径",
             )
             assert reviewed.status == "CHANGES_REQUESTED"
@@ -425,7 +476,7 @@ async def test_request_changes_and_reject_write_source_audit(
             reviewed = await service.reject_promotion(
                 promotion.id,
                 project_id=projects[QA_CODE],
-                reviewer=operator,
+                reviewer=reviewer,
                 comment="与现有基线重复",
             )
             assert reviewed.status == "REJECTED"
@@ -475,6 +526,7 @@ async def test_case_promotion_rls_visible_to_both_projects(
 
 async def test_case_flow_api_roundtrip(
     projects: dict[str, int],
+    reviewer: CurrentUser,
     cleanup,
 ) -> None:
     """API 层：Dev 提交 → QA 列表/详情 → 批准合入。"""
@@ -495,8 +547,16 @@ async def test_case_flow_api_roundtrip(
             )
             assert login.status_code == 200, login.text
             client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+            reviewer_login = await client.post(
+                "/auth/login",
+                json={"username": reviewer.username, "password": "TransferPass123"},
+            )
+            assert reviewer_login.status_code == 200, reviewer_login.text
+            reviewer_headers = {
+                "Authorization": f"Bearer {reviewer_login.json()['access_token']}",
+                "X-Project-Id": str(qa_id),
+            }
             dev_headers = {"X-Project-Id": str(dev_id)}
-            qa_headers = {"X-Project-Id": str(qa_id)}
 
             created = await client.post(
                 "/cases",
@@ -540,7 +600,7 @@ async def test_case_flow_api_roundtrip(
 
             approved = await client.post(
                 f"/case-flow/promotions/{promotion['id']}/approve",
-                headers=qa_headers,
+                headers=reviewer_headers,
                 json={"comment": "API 评审通过"},
             )
             assert approved.status_code == 200, approved.text
@@ -642,6 +702,7 @@ async def test_reviewer_must_be_target_qa_maintainer(
 async def test_promotion_create_code_collision_is_conflict_not_500(
     projects: dict[str, int],
     operator: CurrentUser,
+    reviewer: CurrentUser,
     cleanup,
 ) -> None:
     """提交后 QA 期间出现同 code 不同血缘用例，审批必须 409 而非 IntegrityError 500。"""
@@ -683,9 +744,17 @@ async def test_promotion_create_code_collision_is_conflict_not_500(
             )
             assert login.status_code == 200, login.text
             client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+            reviewer_login = await client.post(
+                "/auth/login",
+                json={"username": reviewer.username, "password": "TransferPass123"},
+            )
+            assert reviewer_login.status_code == 200, reviewer_login.text
             response = await client.post(
                 f"/case-flow/promotions/{promotion.id}/approve",
-                headers={"X-Project-Id": str(qa_id)},
+                headers={
+                    "Authorization": f"Bearer {reviewer_login.json()['access_token']}",
+                    "X-Project-Id": str(qa_id),
+                },
                 json={"comment": "撞名场景"},
             )
     assert response.status_code == 409, response.text
@@ -959,6 +1028,12 @@ async def test_qa_to_dev_transfer_and_candidate_flow(projects: dict[str, int]) -
             case_tier="QA_BASELINE",
         )
         case_ids.add(qa_case_id)
+        await _add_execution(
+            qa_id, qa_case_id, status="PASS", trace_uid="trace-failed-qa"
+        )
+        await _add_execution(
+            qa_id, qa_case_id, status="FAIL", trace_uid="trace-candidate-qa"
+        )
         promotions = await service.submit_promotion(
             qa_id,
             [qa_case_id],
@@ -1037,6 +1112,9 @@ async def test_qa_to_dev_transfer_and_candidate_flow(projects: dict[str, int]) -
             assert target is not None
             assert target.origin_type == "MINED_FROM_TRACE"
             assert target.case_tier == "DEV_WORKING"
+            candidate_row = await db.get(CaseCandidate, candidate_id)
+            assert candidate_row is not None
+            assert candidate_row.status == "PROMOTED"
     finally:
         async with open_bypass_session() as db:
             await db.execute(
@@ -1213,4 +1291,167 @@ async def test_promotion_evidence_trace_reads_cross_stage_by_uid(
                 )
             if case_id is not None:
                 await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+async def test_self_approval_forbidden_for_dual_project_member(
+    projects: dict[str, int],
+) -> None:
+    """P0-2：同一用户同时属于 DEV/QA 时，也不能审批自己发起的流转单。"""
+    suffix = uuid.uuid4().hex[:8]
+    dev_id = projects[DEV_CODE]
+    qa_id = projects[QA_CODE]
+    user_id: int | None = None
+    case_ids: set[int] = set()
+    promotion_ids: set[int] = set()
+    try:
+        async with open_bypass_session() as db:
+            qa_role = (
+                await db.execute(
+                    select(SysRole).where(SysRole.code == "PROJECT_OWNER")
+                )
+            ).scalar_one()
+            user = SysUser(
+                username=f"dual_owner_{suffix}",
+                username_lower=f"dual_owner_{suffix}",
+                display_name=f"dual_owner_{suffix}",
+                password_hash=hash_password("TransferPass123"),
+                status="ACTIVE",
+                must_change_password=False,
+                token_version=1,
+            )
+            db.add(user)
+            await db.flush()
+            for project_id in (qa_id, dev_id):
+                db.add(
+                    ProjectMember(
+                        project_id=project_id, user_id=user.id, role_id=qa_role.id
+                    )
+                )
+            await db.commit()
+            user_id = user.id
+            operator = CurrentUser(
+                id=user.id,
+                username=user.username,
+                display_name=user.display_name,
+                roles=frozenset({"PROJECT_OWNER"}),
+                permissions=ALL_PERMISSION_CODES,
+                is_admin=False,
+            )
+
+        qa_case_id, _ = await _create_case(
+            qa_id, code=f"QA-SELF-{suffix}", name="防自批用例", case_tier="QA_BASELINE"
+        )
+        case_ids.add(qa_case_id)
+        promotion = (
+            await service.submit_promotion(
+                qa_id, [qa_case_id], operator=operator, note="同一账号提交"
+            )
+        )[0]
+        promotion_ids.add(promotion.id)
+
+        with pytest.raises(ForbiddenError) as exc_info:
+            await service.approve_promotion(
+                promotion.id,
+                project_id=dev_id,
+                reviewer=operator,
+                comment="自己批自己",
+            )
+        assert exc_info.value.code == "SELF_APPROVAL_FORBIDDEN"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(CasePromotion).where(CasePromotion.id.in_(promotion_ids))
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id.in_(case_ids)))
+            if user_id is not None:
+                await db.execute(
+                    delete(ProjectMember).where(ProjectMember.user_id == user_id)
+                )
+                await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()
+
+
+async def test_gold_query_follows_qa_to_dev_transfer(
+    projects: dict[str, int],
+) -> None:
+    """P1-2：取证 SQL 证据随用例流转在目标空间重建。"""
+    suffix = uuid.uuid4().hex[:8]
+    qa_id = projects[QA_CODE]
+    dev_id = projects[DEV_CODE]
+    qa_user_id, qa_owner = await _make_member_user(
+        f"gold_qa_{suffix}", qa_id, "PROJECT_OWNER"
+    )
+    dev_user_id, dev_owner = await _make_member_user(
+        f"gold_dev_{suffix}", dev_id, "PROJECT_OWNER"
+    )
+    case_ids: set[int] = set()
+    promotion_ids: set[int] = set()
+    try:
+        qa_case_id, _ = await _create_case(
+            qa_id, code=f"QA-GOLD-{suffix}", name="取证 SQL 随行用例"
+        )
+        case_ids.add(qa_case_id)
+        async with open_bypass_session() as db:
+            db.add(
+                GoldQuery(
+                    project_id=qa_id,
+                    case_id=qa_case_id,
+                    origin="CAPABILITY",
+                    fact_ids=["amount"],
+                    query_text="MATCH (b:Bill) RETURN b.amount AS amount",
+                    columns=["amount"],
+                    rows=[{"amount": 123.45}],
+                    row_count=1,
+                    is_active=True,
+                )
+            )
+            await db.commit()
+
+        promotion = (
+            await service.submit_promotion(
+                qa_id, [qa_case_id], operator=qa_owner, note="带取证证据下发"
+            )
+        )[0]
+        promotion_ids.add(promotion.id)
+        accepted = await service.approve_promotion(
+            promotion.id,
+            project_id=dev_id,
+            reviewer=dev_owner,
+            comment="接收取证证据",
+        )
+        async with open_bypass_session() as db:
+            target = await db.get(CaseModel, accepted.target_case_id)
+            assert target is not None
+            gold = (
+                await db.execute(
+                    select(GoldQuery).where(GoldQuery.case_id == target.id)
+                )
+            ).scalar_one_or_none()
+            assert gold is not None
+            assert gold.project_id == dev_id
+            assert gold.query_text == "MATCH (b:Bill) RETURN b.amount AS amount"
+            assert gold.rows == [{"amount": 123.45}]
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(GoldQuery).where(GoldQuery.case_id.in_(case_ids))
+            )
+            await db.execute(
+                delete(CasePromotion).where(CasePromotion.id.in_(promotion_ids))
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id.in_(case_ids)))
+            await db.execute(
+                delete(CaseModel).where(
+                    CaseModel.project_id == dev_id,
+                    CaseModel.code.like(f"%-{suffix}"),
+                )
+            )
+            await db.execute(
+                delete(ProjectMember).where(
+                    ProjectMember.user_id.in_([qa_user_id, dev_user_id])
+                )
+            )
+            await db.execute(
+                delete(SysUser).where(SysUser.id.in_([qa_user_id, dev_user_id]))
+            )
             await db.commit()

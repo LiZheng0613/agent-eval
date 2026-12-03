@@ -54,7 +54,9 @@ class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
     code: Mapped[str] = mapped_column(String(64), nullable=False, comment="模板编码")
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="模板名称")
     template_type: Mapped[str] = mapped_column(
-        String(32), nullable=False, comment="USER_SIMULATOR / LLM_JUDGE"
+        String(32),
+        nullable=False,
+        comment="USER_SIMULATOR / LLM_JUDGE / CASE_AUTHOR / SELF_CHECK",
     )
     description: Mapped[str | None] = mapped_column(Text, comment="模板说明")
     current_version: Mapped[int] = mapped_column(Integer, default=1, comment="当前最新版本号")
