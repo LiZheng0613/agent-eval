@@ -513,6 +513,9 @@ async def get_current_user(
     ticket: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
+    # TODO(security): 浏览器端会话现沿用全站统一的 Bearer JWT + jti 吊销 + token_version 体系；
+    #  如需整体迁移至 HttpOnly Cookie + CSRF Token，将在 API / WebSocket / MCP 统一认证演进中评估实施
+    #  （ARCH-001 §11 显式延后项）。
     if credentials is not None and credentials.credentials:
         raw = credentials.credentials
         if raw.startswith(_TOKEN_PREFIXES):

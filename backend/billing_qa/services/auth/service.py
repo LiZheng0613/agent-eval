@@ -402,6 +402,9 @@ async def register_user(
     """
     from billing_qa.services.workspaces.onboarding import redeem_invite_code
 
+    # TODO(security): 邮箱所有权验证、OAuth 2.0/OIDC SSO、MFA 双因素认证与泄露密码库检测
+    #  （ARCH-001 §11 显式延后项）将在接入企业 SMTP / IdP 基础设施后专项补齐；
+    #  当前仅校验密码长度与 bcrypt 72 字节上限，邮箱字段不参与任何信任判定。
     mode = normalized_registration_mode()
     if mode == "DISABLED":
         raise AppError("自助注册已关闭，请联系管理员建号", code="REGISTRATION_DISABLED", status_code=403)
