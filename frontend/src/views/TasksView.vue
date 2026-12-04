@@ -354,8 +354,14 @@ function openCreate(): void {
   showCreate.value = true
 }
 
-function openCopy(task: BatchTask): void {
-  copySource.value = task
+async function openCopy(task: BatchTask): Promise<void> {
+  // R2 FINAL-20：列表接口默认不再返回完整 case_ids（载荷瘦身），复制任务前拉取详情
+  try {
+    copySource.value = await api.tasks.get(task.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+    return
+  }
   showCreate.value = true
 }
 

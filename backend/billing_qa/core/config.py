@@ -157,6 +157,8 @@ class Settings(BaseSettings):
     trace_zstd_level: int = 3
     # 落盘不可用时是否回退到 PostgreSQL 内联列（本地开发/测试容错，生产建议 true）。
     trace_inline_fallback: bool = True
+    # R2 FINAL-25：读取解压硬上限（字节），超过即中止并抛 TraceStorageError，防止解压炸弹打爆内存
+    trace_max_decompressed_bytes: int = 64 * 1024 * 1024
     # DEV 项目 PERSONAL 环境超过该天数未使用则自动归档。
     dev_env_archive_days: int = 14
     # 统计接口（/stats/facts、/stats/overview）默认时间窗（天）：不传时间参数时

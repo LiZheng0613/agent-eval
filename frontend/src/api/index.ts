@@ -452,6 +452,7 @@ export const api = {
       keyword?: string
       schedule_type?: TaskScheduleType
       include_runs?: boolean
+      include_case_ids?: boolean
       page?: number
       page_size?: number
     }) => http.get<Page<BatchTask>>('/tasks', query),

@@ -442,6 +442,10 @@ async def list_tasks(
     include_runs: bool = Query(
         default=False, description="是否包含周期计划派生出的执行任务（默认只列顶层任务）"
     ),
+    include_case_ids: bool = Query(
+        default=False,
+        description="是否在列表项中返回完整 case_ids（默认 False，仅返回 total_cases；详情接口始终返回）",
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -685,6 +689,7 @@ async def list_tasks(
                     and item.id in active_run_statuses
                     else None
                 ),
+                include_case_ids=include_case_ids,
             )
             for item in rows
         ],

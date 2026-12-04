@@ -308,8 +308,13 @@ def task_to_out(
     active_run_id: int | None = None,
     active_run_status: str | None = None,
     chain_finished_rounds: int = 0,
+    include_case_ids: bool = True,
 ) -> TaskOut:
     data = TaskOut.model_validate(task)
+    if not include_case_ids:
+        # R2 FINAL-20：列表接口瘦身——case_ids 可能长达数千个，列表只给 total_cases；
+        # 详情 / 复制等需要完整 ID 列表的场景仍默认返回。
+        data.case_ids = []
     from billing_qa.services.engine.task_state import task_role as resolve_task_role
 
     data.task_role = resolve_task_role(task)
