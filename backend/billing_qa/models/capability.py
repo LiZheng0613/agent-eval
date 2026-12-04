@@ -19,7 +19,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin
+from billing_qa.db.base import (
+    Base,
+    HybridProjectScopedMixin,
+    TimestampMixin,
+    deprecated_at_column,
+    forked_from_column,
+    forked_from_version_column,
+)
 
 
 class DataSource(Base, TimestampMixin, HybridProjectScopedMixin):
@@ -73,6 +80,13 @@ class DataSource(Base, TimestampMixin, HybridProjectScopedMixin):
     last_probe_latency_ms: Mapped[float | None] = mapped_column(Float)
     last_probe_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_probe_message: Mapped[str | None] = mapped_column(Text)
+    # ---- ARCH-001 §4.2 统一协作字段 ----
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1"), comment="数据源配置版本号"
+    )
+    forked_from_id: Mapped[int | None] = forked_from_column("data_source", "派生来源数据源")
+    forked_from_version: Mapped[int | None] = forked_from_version_column()
+    deprecated_at: Mapped[datetime | None] = deprecated_at_column()
 
 
 class Capability(Base, TimestampMixin, HybridProjectScopedMixin):
@@ -137,3 +151,11 @@ class Capability(Base, TimestampMixin, HybridProjectScopedMixin):
     certified_at: Mapped[datetime | None] = mapped_column(DateTime)
     certified_by: Mapped[str | None] = mapped_column(String(64))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # ---- ARCH-001 §4.1 / §4.2：逻辑编码路由 + 统一协作字段 ----
+    # 逻辑数据源编码（如 BILLING_DB）：执行时按 STAGE > DOMAIN > PLATFORM 就近路由到当前阶段同名 DataSource
+    source_code: Mapped[str | None] = mapped_column(
+        String(64), comment="逻辑数据源编码；配置后按阶段就近路由，与物理连接解耦"
+    )
+    forked_from_id: Mapped[int | None] = forked_from_column("capability", "派生来源取数能力")
+    forked_from_version: Mapped[int | None] = forked_from_version_column()
+    deprecated_at: Mapped[datetime | None] = deprecated_at_column()

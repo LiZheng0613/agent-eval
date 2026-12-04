@@ -79,3 +79,30 @@ class HybridProjectScopedMixin:
         if self.domain_id is not None:
             return "DOMAIN"
         return "PLATFORM"
+
+
+def forked_from_column(table_name: str, comment: str = "派生来源资产（向下 Fork 谱系）"):
+    """L2 资产统一的 ``forked_from_id`` 自关联外键列（ARCH-001 §4.2）。"""
+    return mapped_column(
+        ForeignKey(f"{table_name}.id", ondelete="SET NULL"),
+        nullable=True,
+        comment=comment,
+    )
+
+
+def forked_from_version_column():
+    """L2 资产统一的派生基线版本列：记录 Fork 时上游版本，用于「上游已更新」遮蔽告警。"""
+    return mapped_column(
+        Integer,
+        nullable=True,
+        comment="Fork 时锁定的上游版本号（用于上游更新遮蔽告警与 Diff 吸收）",
+    )
+
+
+def deprecated_at_column():
+    """L2 资产统一的软废弃时间列：存在活跃引用时禁止物理删除，仅允许软废弃。"""
+    return mapped_column(
+        DateTime,
+        nullable=True,
+        comment="软废弃时间；非空表示已废弃但保留供历史引用",
+    )

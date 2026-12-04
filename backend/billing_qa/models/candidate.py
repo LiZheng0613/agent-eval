@@ -22,6 +22,9 @@ from billing_qa.db.base import (
     HybridProjectScopedMixin,
     StrictProjectScopedMixin,
     TimestampMixin,
+    deprecated_at_column,
+    forked_from_column,
+    forked_from_version_column,
     now,
 )
 
@@ -116,3 +119,10 @@ class Caliber(Base, TimestampMixin, HybridProjectScopedMixin):
         String(32), default="BUSINESS_UI", comment="缺省基准来源"
     )
     owner: Mapped[str | None] = mapped_column(String(64))
+    # ---- ARCH-001 §4.2 统一协作字段 ----
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1"), comment="口径版本号，发布入域时递增"
+    )
+    forked_from_id: Mapped[int | None] = forked_from_column("caliber", "派生来源口径")
+    forked_from_version: Mapped[int | None] = forked_from_version_column()
+    deprecated_at: Mapped[datetime | None] = deprecated_at_column()

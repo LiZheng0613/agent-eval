@@ -71,13 +71,24 @@ class SysRole(Base, TimestampMixin):
         nullable=False,
         default="PLATFORM",
         server_default="PLATFORM",
-        comment="PLATFORM / PROJECT",
+        comment="PLATFORM / DOMAIN / PROJECT",
     )
     data_scope: Mapped[str] = mapped_column(
         String(16), default="ALL", nullable=False, comment="ALL / ENV / OWN（预留）"
     )
     is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, comment="内置角色")
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE", nullable=False)
+    # ARCH-001 §3.2：仅 scope='DOMAIN' 使用；派生 DEV / QA 阶段的项目角色，NULL 表示无权进入该阶段
+    dev_role_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sys_role.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="业务域角色派生的 DEV 阶段项目角色",
+    )
+    qa_role_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sys_role.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="业务域角色派生的 QA 阶段项目角色",
+    )
 
 
 class SysPermission(Base):
@@ -93,6 +104,14 @@ class SysPermission(Base):
     action: Mapped[str] = mapped_column(String(32), nullable=False, comment="动作")
     description: Mapped[str | None] = mapped_column(String(255), comment="说明")
     sort: Mapped[int] = mapped_column(Integer, default=0, nullable=False, comment="排序")
+    # ARCH-001 §3.1：权限作用域，三类互斥，角色编辑时由服务端硬校验
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="PROJECT",
+        server_default="PROJECT",
+        comment="PLATFORM / DOMAIN / PROJECT",
+    )
 
 
 sys_user_role = Table(

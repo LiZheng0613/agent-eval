@@ -19,7 +19,15 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin, now
+from billing_qa.db.base import (
+    Base,
+    HybridProjectScopedMixin,
+    TimestampMixin,
+    deprecated_at_column,
+    forked_from_column,
+    forked_from_version_column,
+    now,
+)
 
 
 class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
@@ -68,11 +76,9 @@ class PromptTemplate(Base, TimestampMixin, HybridProjectScopedMixin):
     ref_count: Mapped[int] = mapped_column(Integer, default=0, comment="被用例引用计数")
     is_builtin: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否内置模板")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    forked_from_id: Mapped[int | None] = mapped_column(
-        ForeignKey("prompt_template.id", ondelete="SET NULL"),
-        nullable=True,
-        comment="派生来源模板（向下 Fork 谱系）",
-    )
+    forked_from_id: Mapped[int | None] = forked_from_column("prompt_template", "派生来源模板（向下 Fork 谱系）")
+    forked_from_version: Mapped[int | None] = forked_from_version_column()
+    deprecated_at: Mapped[datetime | None] = deprecated_at_column()
     created_by: Mapped[str | None] = mapped_column(String(64))
     updated_by: Mapped[str | None] = mapped_column(String(64))
 

@@ -24,7 +24,11 @@ from billing_qa.models.user import (
 )
 from billing_qa.models.workspace import (
     AgentDomain,
+    DomainMember,
+    DomainRegistrationRequest,
     Project,
+    ProjectInvite,
+    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
@@ -38,6 +42,8 @@ __all__ = [
     "CasePromotion",
     "CaseRetryRequest",
     "DataSource",
+    "DomainMember",
+    "DomainRegistrationRequest",
     "Environment",
     "EnvironmentVariable",
     "ExecutionRecord",
@@ -48,6 +54,8 @@ __all__ = [
     "MaintenanceRun",
     "ModelConfig",
     "Project",
+    "ProjectInvite",
+    "ProjectJoinRequest",
     "ProjectMember",
     "PromptTemplate",
     "PromptTemplateVersion",
