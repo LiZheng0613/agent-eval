@@ -95,12 +95,14 @@ case "${MODE}" in
             fi
         fi
         # Phase 3：API 进程只承载 HTTP/MCP，多 worker 并发；执行由 worker-qa/dev 消费 QUEUED。
+        # R2 FINAL-32：优雅停机等待在途请求完成（默认 45s，需小于 compose stop_grace_period=60s）。
         exec python -m uvicorn billing_qa.main:app \
             --host "${HOST:-0.0.0.0}" \
             --port "${PORT:-8000}" \
             --workers "${API_WORKERS:-2}" \
             --proxy-headers \
-            --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+            --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}" \
+            --timeout-graceful-shutdown "${UVICORN_GRACEFUL_SHUTDOWN:-45}"
         ;;
     worker)
         validate_prod_security

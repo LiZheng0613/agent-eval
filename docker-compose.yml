@@ -26,8 +26,34 @@ x-backend-env: &backend-env
   DB_APP_USER: ${DB_APP_USER:-billingqa_app}
   DB_APP_PASSWORD: ${DB_APP_PASSWORD:-}
   ENFORCE_RLS_RUNTIME_CHECK: ${ENFORCE_RLS_RUNTIME_CHECK:-true}
-  POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-20}
+  # R2 FINAL-06 连接池预算：单进程峰值 = POOL_SIZE + MAX_OVERFLOW（默认 8 + 8 = 16）。
+  # 进程数 = api×API_WORKERS(2) + worker-qa + worker-dev + cron + db-init = 6，常驻峰值 96；
+  # 蓝绿双倍期 192 < POSTGRES_MAX_CONNECTIONS(300)。按角色覆盖见各服务 WORKER_/CRON_ 变量。
+  POSTGRES_POOL_SIZE: ${POSTGRES_POOL_SIZE:-8}
+  # -1 表示自动取 min(POOL_SIZE, 10)
+  POSTGRES_MAX_OVERFLOW: ${POSTGRES_MAX_OVERFLOW:--1}
   POSTGRES_POOL_RECYCLE: ${POSTGRES_POOL_RECYCLE:-1800}
+  # PostgreSQL 服务端 max_connections（R2 FINAL-06，默认 300，需 ≥ 蓝绿双倍期连接池峰值）
+  POSTGRES_MAX_CONNECTIONS: ${POSTGRES_MAX_CONNECTIONS:-300}
+  # Uvicorn 优雅停机等待秒数（需 < api 服务 stop_grace_period）
+  UVICORN_GRACEFUL_SHUTDOWN: ${UVICORN_GRACEFUL_SHUTDOWN:-45}
+  # ---------- 安全加固新增（R2 FINAL-08 / FINAL-13）----------
+  # SSRF 防护显式放行网段/主机（逗号分隔）；生产保持为空 = 禁止 loopback/private/link-local
+  SSRF_ALLOWLIST_CIDRS: ${SSRF_ALLOWLIST_CIDRS:-}
+  SSRF_ALLOWLIST_HOSTS: ${SSRF_ALLOWLIST_HOSTS:-}
+  # 历史 Fernet 旧密钥（逗号分隔），用于不停机密钥轮换；为空表示未轮换
+  SECRET_KEY_PREVIOUS: ${SECRET_KEY_PREVIOUS:-}
+  # 演示账号统一口令覆盖（仅演示模式；生产禁止创建演示账号）
+  DEMO_ACCOUNTS_PASSWORD: ${DEMO_ACCOUNTS_PASSWORD:-}
+  # 登录防爆破（P2-14）：同 IP 窗口限频 / 同 IP+账号失败计数
+  LOGIN_IP_RATE_LIMIT: ${LOGIN_IP_RATE_LIMIT:-20}
+  LOGIN_IP_WINDOW_SECONDS: ${LOGIN_IP_WINDOW_SECONDS:-60}
+  LOGIN_IP_USER_FAILURES: ${LOGIN_IP_USER_FAILURES:-5}
+  LOGIN_IP_USER_WINDOW_SECONDS: ${LOGIN_IP_USER_WINDOW_SECONDS:-600}
+  # 可信反代网段（逗号分隔 CIDR）；为空则不信任 X-Forwarded-For / X-Real-IP
+  TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+  # 生产是否开放 /api/v1/docs（默认关闭）
+  API_DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
   TRACE_STORAGE_DIR: ${TRACE_STORAGE_DIR:-/data/traces}
   TRACE_ZSTD_LEVEL: ${TRACE_ZSTD_LEVEL:-3}
   TRACE_INLINE_FALLBACK: ${TRACE_INLINE_FALLBACK:-true}
@@ -120,6 +146,8 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    # R2 FINAL-06：显式对齐 max_connections 与连接池预算（release.sh preflight 会校验蓝绿双倍期峰值）
+    command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-300}"]
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       POSTGRES_USER: ${POSTGRES_USER:-billingqa}
@@ -196,6 +224,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: api
       INLINE_WORKER_ENABLED: "false"
+      POSTGRES_POOL_SIZE: ${API_POSTGRES_POOL_SIZE:-8}
+    # R2 FINAL-32：与 Uvicorn --timeout-graceful-shutdown(45s) 对齐，留 15s 余量
+    stop_grace_period: 60s
     healthcheck:
       test:
         - CMD
@@ -222,6 +253,10 @@ services:
       APP_ROLE: worker
       WORKER_STAGE_FILTER: QA
       INLINE_WORKER_ENABLED: "false"
+      POSTGRES_POOL_SIZE: ${WORKER_POSTGRES_POOL_SIZE:-6}
+    # R2 FINAL-32：Worker 收到 SIGTERM 后软排空在途长用例（单用例硬超时 1200s），须大于该值，
+    # 否则 Docker 默认 10s 后 SIGKILL 会把正在跑的用例直接杀掉。
+    stop_grace_period: 1300s
     # worker 不暴露 HTTP，镜像级 /health 探测永远失败；用 PID 1 存活探针。
     healthcheck:
       test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
@@ -243,6 +278,9 @@ services:
       APP_ROLE: worker
       WORKER_STAGE_FILTER: DEV
       INLINE_WORKER_ENABLED: "false"
+      POSTGRES_POOL_SIZE: ${WORKER_POSTGRES_POOL_SIZE:-6}
+    # R2 FINAL-32：同 worker-qa，软排空在途长用例需要足够宽限期。
+    stop_grace_period: 1300s
     # worker 不暴露 HTTP，镜像级 /health 探测永远失败；用 PID 1 存活探针。
     healthcheck:
       test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
@@ -263,6 +301,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: cron
       INLINE_WORKER_ENABLED: "false"
+      POSTGRES_POOL_SIZE: ${CRON_POSTGRES_POOL_SIZE:-4}
+    # R2 FINAL-32：Cron 收到 SIGTERM 后等待当前清理/派发批次收口（WP-08 已注册信号处理）
+    stop_grace_period: 60s
     # cron 不暴露 HTTP，镜像级 /health 探测永远失败；用 PID 1 存活探针。
     healthcheck:
       test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]

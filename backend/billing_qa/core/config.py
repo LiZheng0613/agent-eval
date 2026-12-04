@@ -90,9 +90,14 @@ class Settings(BaseSettings):
     postgres_password: str = "postgres"
     postgres_db: str = "batch_test"
     postgres_maintenance_db: str = "postgres"
-    # 连接池默认 20（峰值 20+40=60，仍低于 PG 默认 max_connections=100）：
-    # 除页面请求外还有自动化平台经 API 调用、调度器 worker 的短会话借还。
+    # ---------- 连接池预算（R2 FINAL-06 对账）----------
+    # 单进程峰值 = POOL_SIZE + MAX_OVERFLOW。容器默认 8 + 8 = 16；
+    # 进程数 = api×API_WORKERS(2) + worker-qa + worker-dev + cron + db-init = 6 → 常驻峰值 96，
+    # 蓝绿双倍发布期 192，均低于 compose 显式配置的 PG max_connections=300（PG 默认 100 已不够！）。
+    # 本地开发默认 20 + 10 = 30。
     postgres_pool_size: int = 20
+    # 溢出连接数；-1 表示自动取 min(pool_size, 10)
+    postgres_max_overflow: int = -1
     postgres_pool_recycle: int = 1800
     database_url: str | None = None
     # 迁移专用连接（billingqa_migrator / postgres）；为空时回退 DATABASE_URL。
@@ -282,6 +287,13 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in {"prod", "production"}
+
+    @property
+    def resolved_postgres_max_overflow(self) -> int:
+        """实际生效的溢出连接数：``POSTGRES_MAX_OVERFLOW=-1`` 时取 min(pool_size, 10)。"""
+        if self.postgres_max_overflow < 0:
+            return min(self.postgres_pool_size, 10)
+        return self.postgres_max_overflow
 
     @property
     def normalized_stage_filter(self) -> str:
