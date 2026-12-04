@@ -191,7 +191,8 @@ async def run_platform_cleanup(
         ),
         categories=normalize_categories(payload.categories if payload is not None else None),
         trigger="OPS",
-        path="/ops/cleanup/run",
+        # 与实际路由一致（审计中间件规则同样匹配 /ops/maintenance/cleanup/run）
+        path="/ops/maintenance/cleanup/run",
     )
     return {
         "run_id": run_id,

@@ -63,11 +63,19 @@ def test_mutation_rules_cover_cleanup_endpoints() -> None:
         "-",
         "maintenance.cleanup",
     )
-    assert match_mutation_rule("POST", "/ops/cleanup/run") == (
+    # ARCH-001 审计修复 P0-07：全平台清理审计规则必须匹配 api/v1/ops.py 实际注册的路由
+    # ``/ops/maintenance/cleanup/run``；历史占位路径 ``/ops/cleanup/run`` 并不存在，不得再被规则命中。
+    from billing_qa.api.v1 import ops
+
+    registered = {getattr(route, "path", "") for route in ops.router.routes}
+    assert "/ops/maintenance/cleanup/run" in registered
+    assert "/ops/cleanup/run" not in registered
+    assert match_mutation_rule("POST", "/ops/maintenance/cleanup/run") == (
         "maintenance_run",
         "-",
         "ops.cleanup",
     )
+    assert match_mutation_rule("POST", "/ops/cleanup/run") is None
     assert match_mutation_rule("GET", "/maintenance/cleanup/run") is None
     assert match_mutation_rule("POST", "/maintenance/cleanup/preview") is None
 
