@@ -431,6 +431,16 @@ deploy_workers_soft_drain() {
     run_worker_container QA "${CURRENT_VERSION}" "${network}" "${NEW_WORKER_QA_CONTAINER}"
     run_worker_container DEV "${CURRENT_VERSION}" "${network}" "${NEW_WORKER_DEV_CONTAINER}"
     wait_workers_registered "${api_container}" "${NEW_WORKER_QA_CONTAINER}" "${NEW_WORKER_DEV_CONTAINER}"
+    # 旧 Worker 排空后以 75（on-failure 语义）退出，会被 --restart on-failure 自动拉起，
+    # 导致旧版本继续注册为 ACTIVE、与新版本混跑。发版时先关闭旧 Worker 的重启策略，
+    # 使其在途用例跑完后真正下线；新 Worker 仍保留 on-failure 以应对异常退出。
+    local old_worker
+    for old_worker in $(docker ps --filter 'name=bqb-worker-' --format '{{.Names}}'); do
+        if [[ "${old_worker}" != "${NEW_WORKER_QA_CONTAINER}" && "${old_worker}" != "${NEW_WORKER_DEV_CONTAINER}" ]]; then
+            echo "[INFO] 关闭旧 Worker 重启策略 ${old_worker}"
+            docker update --restart=no "${old_worker}" >/dev/null || true
+        fi
+    done
     echo "[INFO] 向旧 Worker 写 DRAINING（支持同 TAG 重发软排空，绝不强杀在途长用例）"
     docker exec "${api_container}" python -m billing_qa.ops_cli drain-old \
         --keep-version "${CURRENT_VERSION}" \
