@@ -48,7 +48,7 @@ from billing_qa.schemas.model_config import (
     OpenCodeCatalogOut,
     OpenCodeCatalogRequest,
 )
-from billing_qa.services.llm.client import LLMClient, ModelContext
+from billing_qa.services.llm.client import LLMClient, LLMError, ModelContext, validate_opencode_directory
 from billing_qa.services.llm.opencode_catalog import fetch_opencode_catalog
 from billing_qa.services.llm.registry import invalidate_model_cache
 
@@ -326,6 +326,11 @@ async def opencode_catalog(
 
     if not serve_url:
         raise ValidationError("请先填写 OpenCode Serve 地址")
+    # R2 FINAL-30：工作目录必须为规范化绝对路径且落在允许范围内
+    try:
+        directory = validate_opencode_directory(directory)
+    except LLMError as exc:
+        raise ValidationError(str(exc)) from exc
 
     # 外部 HTTP 请求前释放 DB 连接
     if hasattr(db, "rollback"):

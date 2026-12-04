@@ -41,8 +41,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from jsonpath_ng import parse as jsonpath_parse
@@ -51,6 +53,37 @@ from jsonpath_ng.ext import parse as jsonpath_ext_parse
 from billing_qa.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+# R2 FINAL-23：JSONPath 语法树解析结果按表达式缓存，避免每次请求重复解析
+# （解析后的 AST 无状态、可重复 find，线程安全）。
+_JSONPATH_CACHE_SIZE = 512
+
+
+@lru_cache(maxsize=_JSONPATH_CACHE_SIZE)
+def compile_jsonpath(expression: str, *, extended: bool = False) -> Any:
+    """编译并缓存 JSONPath 表达式（非法表达式抛出的异常不会被缓存）。"""
+    return (jsonpath_ext_parse if extended else jsonpath_parse)(expression)
+
+
+def clear_jsonpath_cache() -> None:
+    """清空表达式缓存（测试用）。"""
+    compile_jsonpath.cache_clear()
+
+
+def document_weight(context: "ExtractionContext") -> int:
+    """粗略估算提取文档的字节量（聚合文本 + 帧 JSON），用于决定是否卸载到线程池。"""
+    size = len(context.content or "")
+    if context.frames:
+        try:
+            size += len(json.dumps(context.frames, ensure_ascii=False, default=str))
+        except (TypeError, ValueError):
+            size += 64 * len(context.frames)
+    elif isinstance(context.payload, (dict, list)):
+        try:
+            size += len(json.dumps(context.payload, ensure_ascii=False, default=str))
+        except (TypeError, ValueError):
+            pass
+    return size
 
 # 规格级允许的键
 _SPEC_KEYS = {"rules", "fallback_content", "legacy_fallback"}
@@ -126,7 +159,7 @@ def _relative_value(root: Any, expression: str) -> Any:
     if root is None:
         return None
     try:
-        matches = jsonpath_parse(expression).find(root)
+        matches = compile_jsonpath(expression).find(root)
     except Exception as exc:  # jsonpath_ng 抛多种异常，统一降级
         logger.warning("条件解析 take 表达式非法 %s: %s", expression, exc)
         return None
@@ -209,7 +242,7 @@ def evaluate_rules(
             logger.warning("条件解析规则 #%d 缺少 path，已跳过", position)
             continue
         try:
-            matches = jsonpath_ext_parse(path).find(doc)
+            matches = compile_jsonpath(path, extended=True).find(doc)
         except Exception as exc:
             logger.warning("条件解析规则 path 非法 %s: %s", path, exc)
             continue
@@ -273,7 +306,7 @@ def evaluate_spec(context: ExtractionContext, spec: Any) -> tuple[Any, dict[str,
 # --------------------------------------------------------------------- #
 def _validate_expression(expression: str, where: str) -> None:
     try:
-        jsonpath_ext_parse(expression)
+        compile_jsonpath(expression, extended=True)
     except Exception as exc:
         raise ValueError(f"{where} 表达式非法: {expression}（{exc}）") from exc
 
@@ -282,7 +315,7 @@ def _validate_relative(expression: str, where: str) -> None:
     if not expression.startswith("$"):
         raise ValueError(f"{where} 相对路径需以 $ 开头: {expression}")
     try:
-        jsonpath_parse(expression)
+        compile_jsonpath(expression)
     except Exception as exc:
         raise ValueError(f"{where} 相对路径非法: {expression}（{exc}）") from exc
 
@@ -302,7 +335,7 @@ def validate_extractors(mapping: Any) -> Any:
         where = f"extractors.{field_name}"
         if isinstance(value, str):
             try:
-                jsonpath_ext_parse(value)
+                compile_jsonpath(value, extended=True)
             except Exception as exc:
                 # 与历史兼容：字符串路径不在保存期阻断，运行期按未命中降级
                 logger.warning("%s JSONPath 表达式非法（保存不阻断）: %s", where, exc)

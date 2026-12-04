@@ -222,6 +222,17 @@ class Settings(BaseSettings):
     llm_json_retry_attempts: int = 2
     # 每次重试前的基准退避秒数（指数递增并带随机抖动，上限 8s）
     llm_json_retry_backoff_seconds: float = 1.0
+    # ---------- LLM 熔断与调用上限（R2 FINAL-16）----------
+    # 按 (base_url, model_name) 维度的进程级熔断器：连续 N 次传输/5xx 失败后熔断，快速失败
+    llm_circuit_failure_threshold: int = 5
+    # 熔断冷却秒数，到期后半开探测恢复
+    llm_circuit_cooldown_seconds: float = 60.0
+    # 单次 LLM 调用传输层重试上限（模型配置 max_retries 超过该值按该值截断），消除三层重试雪崩
+    llm_max_retries_cap: int = 3
+    # 发往模型的历史总字符上限：超长对话按「保留 system + 最近消息」裁剪
+    llm_max_prompt_chars: int = 120_000
+    # OpenCode Serve 允许访问的工作目录白名单（逗号分隔绝对路径）；为空表示不限制目录范围（仍校验规范化）
+    opencode_allowed_directories: str = ""
 
     # ---------- MCP（个人自用 Streamable HTTP 接入）----------
     # 是否启用并挂载 /mcp 端点

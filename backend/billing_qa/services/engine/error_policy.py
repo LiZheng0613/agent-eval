@@ -38,11 +38,15 @@ RETRY_MAX_DELAY_SECONDS = 60.0
 
 
 def classify_exception(exc: BaseException) -> str:
-    """把执行期异常归类为 ENV / LLM / BUSINESS。"""
+    """把执行期异常归类为 ENV / LLM / BUSINESS。
+
+    R2 FINAL-16：``LLMError.retryable=False``（400/401/403/404/422 鉴权或参数错、
+    模型配置非法）重跑也不会变好，归类为 BUSINESS，禁止白白触发任务级重跑。
+    """
     if isinstance(exc, TargetApiError) and exc.retryable:
         return ERROR_KIND_ENV
     if isinstance(exc, LLMError):
-        return ERROR_KIND_LLM
+        return ERROR_KIND_LLM if exc.retryable else ERROR_KIND_BUSINESS
     return ERROR_KIND_BUSINESS
 
 

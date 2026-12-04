@@ -11,20 +11,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 from jsonpath_ng.exceptions import JsonPathParserError
-from jsonpath_ng.ext import parse as jsonpath_parse
 
 from billing_qa.core.logging import get_logger
 from billing_qa.services.adapter.extraction import (
     ExtractionContext,
+    compile_jsonpath,
+    document_weight,
     evaluate_spec,
     is_extraction_spec,
 )
 
 logger = get_logger(__name__)
+
+#: 报文超过该字节数时，JSONPath 提取卸载到线程池执行，避免同步递归求值阻塞事件循环（R2 FINAL-23）
+EXTRACT_OFFLOAD_THRESHOLD_BYTES = 32 * 1024
+#: 超过该字节数的报文跳过 JSONPath 提取（尤其 ``$..`` 全局递归），直接回退聚合文本，防止秒级 CPU 卡死
+EXTRACT_MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
 
 DEFAULT_EXTRACTORS: dict[str, str] = {
     "final_answer": "$.data.answer",
@@ -57,7 +64,7 @@ def extract_value(payload: Any, expression: str, occurrence: Any = "first") -> A
     if payload is None or not expression:
         return None
     try:
-        matches = jsonpath_parse(expression).find(payload)
+        matches = compile_jsonpath(expression, extended=True).find(payload)
     except (JsonPathParserError, Exception) as exc:
         logger.warning("JSONPath 解析失败 %s: %s", expression, exc)
         return None
@@ -151,6 +158,36 @@ def extract_final_answer(payload: Any, mapping: dict[str, Any] | None = None) ->
     if context.content:
         return _as_text(context.content)
     return None
+
+
+async def extract_response(
+    payload: Any, mapping: dict[str, Any] | None
+) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
+    """异步调用路径的统一提取入口（R2 FINAL-23）。
+
+    * 报文超过 ``EXTRACT_MAX_DOCUMENT_BYTES``：跳过 JSONPath 提取（尤其 ``$..`` 全局递归），
+      直接回退聚合文本，防止秒级 CPU 卡死事件循环；
+    * 报文超过 ``EXTRACT_OFFLOAD_THRESHOLD_BYTES``：提取卸载到线程池，不阻塞事件循环；
+    * 其余同步执行。返回 ``(final_answer, extracted, extraction_trace)``。
+    """
+    context = _as_context(payload)
+    weight = document_weight(context)
+    if weight > EXTRACT_MAX_DOCUMENT_BYTES:
+        logger.warning(
+            "响应报文过大（约 %d 字节），跳过 JSONPath 提取直接回退聚合文本 max=%d",
+            weight,
+            EXTRACT_MAX_DOCUMENT_BYTES,
+        )
+        return (_as_text(context.content) if context.content else None), {}, {}
+    if weight >= EXTRACT_OFFLOAD_THRESHOLD_BYTES:
+        final_answer, (extracted, extraction_trace) = await asyncio.gather(
+            asyncio.to_thread(extract_final_answer, context, mapping),
+            asyncio.to_thread(extract_all_traced, context, mapping),
+        )
+        return final_answer, extracted, extraction_trace
+    final_answer = extract_final_answer(context, mapping)
+    extracted, extraction_trace = extract_all_traced(context, mapping)
+    return final_answer, extracted, extraction_trace
 
 
 def _as_text(value: Any) -> str:
