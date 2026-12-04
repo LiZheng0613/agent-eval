@@ -96,6 +96,28 @@ async def test_normal_sse_stream_still_parses_across_chunk_boundaries() -> None:
     assert result.ttft_ms is not None
 
 
+async def test_truncated_line_resets_decoder_before_next_line() -> None:
+    """n-01：超长行在半个中文字符处截断后，下一行的首字符不得被残留字节污染。"""
+    prefix = b"data: "
+    # 保留的前 MAX 字节以「账」的首字节结尾，多出的 1 字节触发整行丢弃
+    oversized = (
+        prefix
+        + b"x" * (MAX_SSE_LINE_BYTES - len(prefix) - 1)
+        + "账".encode("utf-8")[:1]
+        + b"x"
+    )
+    following = (
+        b"data: "
+        + json.dumps(
+            {"choices": [{"delta": {"content": "下一行正常"}}]}, ensure_ascii=False
+        ).encode("utf-8")
+        + b"\n\n"
+    )
+    result = await consume_sse(_FakeResponse([oversized + b"\n", following]), time.perf_counter())
+    assert result.line_truncated is True
+    assert "下一行正常" in result.content
+
+
 async def test_string_leaf_is_truncated_when_byte_budget_exceeded() -> None:
     frames = [
         b"data: " + json.dumps({"blob": "y" * 200_000, "i": i}).encode() + b"\n\n"

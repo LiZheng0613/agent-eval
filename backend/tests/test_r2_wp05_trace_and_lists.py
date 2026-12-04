@@ -205,11 +205,53 @@ async def test_journal_files_are_covered_by_ttl_cleanup() -> None:
         project_id=project_id, execution_id=15, task_id=None, turn_index=1, payload=_payload(),
         trace_ref=ref.ref,
     )
+    main_path = trace_store.root / ref.ref
+    journal = trace_store._journal_path(main_path)
     old = time.time() - 40 * 24 * 3600
-    for path in (trace_store.root / ref.ref, trace_store._journal_path(trace_store.root / ref.ref)):
+    for path in (main_path, journal):
         os.utime(path, (old, old))
-    assert await trace_store.count_expired(project_id=project_id, cutoff=datetime.now()) == 2
-    assert await trace_store.delete_expired(project_id=project_id, cutoff=datetime.now()) == 2
+    # R3 m-08：journal 与主文件属同一份轨迹，统计不得重复计数
+    assert await trace_store.count_expired(project_id=project_id, cutoff=datetime.now()) == 1
+    assert await trace_store.delete_expired(project_id=project_id, cutoff=datetime.now()) == 1
+    assert not main_path.exists() and not journal.exists(), "删除主文件时 journal 必须一并清理"
+
+
+async def test_newer_journal_is_removed_with_expired_main() -> None:
+    """journal mtime 比主文件新时，主文件过期清理仍须删除 journal，杜绝孤儿残留。"""
+    project_id = 4208
+    ref = await trace_store.save_execution_trace(
+        project_id=project_id, execution_id=17, task_id=None, payload={"a": 1}, merge=False
+    )
+    await trace_store.write_turn_payload(
+        project_id=project_id, execution_id=17, task_id=None, turn_index=1, payload=_payload(),
+        trace_ref=ref.ref,
+    )
+    main_path = trace_store.root / ref.ref
+    journal = trace_store._journal_path(main_path)
+    old = time.time() - 40 * 24 * 3600
+    os.utime(main_path, (old, old))
+    os.utime(journal, None)  # journal 保持最新 mtime
+    assert await trace_store.count_expired(project_id=project_id, cutoff=datetime.now()) == 1
+    assert await trace_store.delete_expired(project_id=project_id, cutoff=datetime.now()) == 1
+    assert not main_path.exists() and not journal.exists()
+
+
+async def test_orphan_journal_without_main_is_cleaned() -> None:
+    """主文件已不存在的历史孤儿 journal：清理时直接删除，不再残留。"""
+    project_id = 4209
+    ref = await trace_store.save_execution_trace(
+        project_id=project_id, execution_id=18, task_id=None, payload={"a": 1}, merge=False
+    )
+    await trace_store.write_turn_payload(
+        project_id=project_id, execution_id=18, task_id=None, turn_index=1, payload=_payload(),
+        trace_ref=ref.ref,
+    )
+    main_path = trace_store.root / ref.ref
+    journal = trace_store._journal_path(main_path)
+    main_path.unlink()
+    assert journal.exists()
+    await trace_store.delete_expired(project_id=project_id, cutoff=datetime.now())
+    assert not journal.exists()
 
 
 async def test_hydrate_reads_journal_turns() -> None:

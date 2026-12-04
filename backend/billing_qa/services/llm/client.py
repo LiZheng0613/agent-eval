@@ -230,6 +230,22 @@ class _CircuitBreaker:
                     )
                 self._opened_at = time.monotonic()
 
+    async def release_probe(self) -> None:
+        """幂等释放半开探测槽（R3 M-02）。
+
+        ``before_call()`` 占用探测槽后，正常路径由 ``record_success`` /
+        ``record_failure`` 收口；但 4xx 非重试错误、``asyncio.CancelledError``
+        或任意未捕获异常会绕过收口，导致 ``_half_open_probe`` 永久为 ``True``
+        而卡死整个熔断器。调用方在 ``finally`` 中调用本方法兜底：
+
+        * 已由 success/failure 收口时为空操作（标记已复位或已闭合）；
+        * 仍处于半开且探测在途时仅复位标记、保持半开状态，让下一次调用可再次探测；
+        * 熔断器已重新进入 open/closed 时同样为空操作，不破坏既有状态。
+        """
+        async with self._lock:
+            if self._half_open_probe and self.state == "half_open":
+                self._half_open_probe = False
+
 
 _BREAKERS: dict[tuple[str, str], _CircuitBreaker] = {}
 _MAX_BREAKERS = 1024
@@ -277,7 +293,10 @@ def fence_untrusted(content: str, nonce: str) -> str:
 
 
 def _directory_within(path: str, root: str) -> bool:
-    normalize = lambda value: value.replace("\\", "/").rstrip("/").lower()  # noqa: E731
+    # R3 m-05：对两侧都先 realpath，消解符号链接后再做包含判断
+    def normalize(value: str) -> str:
+        return os.path.realpath(value).replace("\\", "/").rstrip("/").lower()
+
     target, base = normalize(path), normalize(root)
     return target == base or target.startswith(base + "/")
 
@@ -290,10 +309,13 @@ def validate_opencode_directory(directory: str | None) -> str | None:
     raw_segments = re.split(r"[\\/]", raw)
     if ".." in raw_segments:
         raise LLMError("opencode_directory 不得包含相对路径片段（..）", retryable=False)
-    normalized = os.path.normpath(raw).replace("\\", "/")
-    is_absolute = normalized.startswith("/") or re.match(r"^[A-Za-z]:/", normalized) is not None
+    # 绝对路径判断必须用未解析的原始路径：realpath 会把相对路径补成 cwd 绝对路径
+    raw_normalized = os.path.normpath(raw).replace("\\", "/")
+    is_absolute = raw_normalized.startswith("/") or re.match(r"^[A-Za-z]:/", raw_normalized) is not None
     if not is_absolute:
         raise LLMError("opencode_directory 必须为绝对路径", retryable=False)
+    # R3 m-05：先 realpath 消解符号链接，再做允许目录包含校验，防止经由软链逃逸
+    normalized = os.path.realpath(raw).replace("\\", "/")
     allowed = [item.strip() for item in (settings.opencode_allowed_directories or "").split(",") if item.strip()]
     if allowed and not any(_directory_within(normalized, root) for root in allowed):
         raise LLMError(
@@ -342,11 +364,33 @@ def _message_chars(message: dict[str, str]) -> int:
     return len(str(message.get("content") or ""))
 
 
+def _trim_systems(systems: list[dict[str, str]], budget: int) -> list[dict[str, str]]:
+    """把 system 指令总长度压到 ``budget`` 内（保留头部，超出部分截断）。"""
+    if budget <= 0:
+        return []
+    result: list[dict[str, str]] = []
+    remaining = budget
+    for message in systems:
+        if remaining <= 0:
+            break
+        content = str(message.get("content") or "")
+        if len(content) <= remaining:
+            result.append(message)
+            remaining -= len(content)
+        else:
+            result.append({**message, "content": content[:remaining]})
+            remaining = 0
+    return result
+
+
 def trim_messages(messages: list[dict[str, str]], max_chars: int) -> list[dict[str, str]]:
     """超长对话历史安全裁剪（R2 FINAL-16）：保留全部 system 指令与最近的消息。
 
     超出 ``max_chars`` 时从最新消息向前保留；第一条放不下的消息只保留其尾部
     （最新信息在尾部），更早的消息丢弃。总量未超限时原样返回。
+
+    R3 m-06：即使 system prompt 很长挤占全部预算，也必须保留最后一条 user
+    消息（当前待评问题）；必要时截断 system/历史，而不是把当前问题丢掉。
     """
     if max_chars <= 0:
         return messages
@@ -355,17 +399,37 @@ def trim_messages(messages: list[dict[str, str]], max_chars: int) -> list[dict[s
         return messages
     systems = [message for message in messages if message.get("role") == "system"]
     rest = [message for message in messages if message.get("role") != "system"]
+    last_user = next(
+        (message for message in reversed(rest) if message.get("role") == "user"), None
+    )
     budget = max(0, max_chars - sum(_message_chars(message) for message in systems))
     kept: list[dict[str, str]] = []
+    retained_last_user = last_user is None
     for message in reversed(rest):
         size = _message_chars(message)
         if size > budget:
             if budget > 0:
                 content = str(message.get("content") or "")
                 kept.append({**message, "content": content[-budget:]})
+                if message is last_user:
+                    retained_last_user = True
             break
         kept.append(message)
         budget -= size
+        if message is last_user:
+            retained_last_user = True
+
+    if not retained_last_user and last_user is not None:
+        # 当前待评问题被 system/历史挤掉：丢弃可再生的历史消息，优先保留 user 提问，
+        # 必要时截断 system 尾部，确保最终仍含最后一条 user 消息。
+        kept = []
+        user_size = _message_chars(last_user)
+        systems = _trim_systems(systems, max(0, max_chars - user_size))
+        used = sum(_message_chars(message) for message in systems)
+        user_budget = max(0, max_chars - used)
+        content = str(last_user.get("content") or "")
+        kept.append({**last_user, "content": content[-user_budget:] if user_budget < len(content) else content})
+
     trimmed = systems + list(reversed(kept))
     logger.warning(
         "LLM 对话历史超长已裁剪 messages=%d->%d chars=%d->%d limit=%d",
@@ -517,43 +581,47 @@ class LLMClient:
         for attempt in range(self._max_attempts):
             # 熔断优先于限流：熔断期间不再排队等待令牌，直接快速失败
             await self._breaker.before_call()
-            await self._limiter.acquire()
-            started = time.perf_counter()
             try:
-                response = await self._http().post(self.chat_url, headers=headers, json=payload)
-            except httpx.HTTPError as exc:
-                last_error = exc
-                await self._breaker.record_failure()
-                logger.warning("LLM 网络异常(第 %d 次): %s", attempt + 1, exc)
-            else:
-                latency = round((time.perf_counter() - started) * 1000, 2)
-                if response.status_code == 429 or response.status_code >= 500:
-                    last_error = LLMError(
-                        f"模型服务返回 HTTP {response.status_code}: {response.text[:200]}"
-                    )
+                await self._limiter.acquire()
+                started = time.perf_counter()
+                try:
+                    response = await self._http().post(self.chat_url, headers=headers, json=payload)
+                except httpx.HTTPError as exc:
+                    last_error = exc
                     await self._breaker.record_failure()
-                    logger.warning("LLM 可重试错误(第 %d 次): HTTP %s", attempt + 1, response.status_code)
-                elif response.status_code >= 400:
-                    # 鉴权 / 参数 / 模型不存在等不可重试错误：不计入熔断，直接向上抛出
-                    raise LLMError(
-                        f"模型服务返回 HTTP {response.status_code}: {response.text[:300]}",
-                        retryable=False,
-                    )
+                    logger.warning("LLM 网络异常(第 %d 次): %s", attempt + 1, exc)
                 else:
-                    try:
-                        result = self._parse_response(response, latency)
-                    except LLMError as exc:
-                        if not exc.retryable:
-                            raise
-                        last_error = exc
+                    latency = round((time.perf_counter() - started) * 1000, 2)
+                    if response.status_code == 429 or response.status_code >= 500:
+                        last_error = LLMError(
+                            f"模型服务返回 HTTP {response.status_code}: {response.text[:200]}"
+                        )
                         await self._breaker.record_failure()
-                        logger.warning("LLM 响应解析异常(第 %d 次): %s", attempt + 1, exc)
+                        logger.warning("LLM 可重试错误(第 %d 次): HTTP %s", attempt + 1, response.status_code)
+                    elif response.status_code >= 400:
+                        # 鉴权 / 参数 / 模型不存在等不可重试错误：不计入熔断，直接向上抛出
+                        raise LLMError(
+                            f"模型服务返回 HTTP {response.status_code}: {response.text[:300]}",
+                            retryable=False,
+                        )
                     else:
-                        await self._breaker.record_success()
-                        return result
-            if attempt < self._max_attempts - 1:
-                backoff = min(2**attempt, 8) * (1 + random.random() * 0.2)
-                await asyncio.sleep(backoff)
+                        try:
+                            result = self._parse_response(response, latency)
+                        except LLMError as exc:
+                            if not exc.retryable:
+                                raise
+                            last_error = exc
+                            await self._breaker.record_failure()
+                            logger.warning("LLM 响应解析异常(第 %d 次): %s", attempt + 1, exc)
+                        else:
+                            await self._breaker.record_success()
+                            return result
+                if attempt < self._max_attempts - 1:
+                    backoff = min(2**attempt, 8) * (1 + random.random() * 0.2)
+                    await asyncio.sleep(backoff)
+            finally:
+                # R3 M-02：4xx 非重试错误 / CancelledError / 未捕获异常也必须释放探测槽
+                await self._breaker.release_probe()
         raise LLMError(f"模型调用失败（已重试 {self._max_attempts - 1} 次）: {last_error}")
 
     def _parse_response(self, response: httpx.Response, latency: float) -> LLMResult:
@@ -611,33 +679,37 @@ class LLMClient:
         legacy = False
         for attempt in range(self._max_attempts):
             await self._breaker.before_call()
-            await self._limiter.acquire()
-            started = time.perf_counter()
             try:
-                if not legacy:
-                    try:
-                        result = await self._opencode_send_message(
-                            system_text, user_text, started
-                        )
-                    except _LegacyOpenCodeApi:
-                        legacy = True
-                        logger.info("OpenCode Serve 不支持 v1 会话接口，回退旧版 SSE 流程")
-                    else:
-                        await self._breaker.record_success()
-                        return result
-                result = await self._opencode_once(prompt, use_json, started)
-            except (httpx.HTTPError, LLMError) as exc:
-                if isinstance(exc, LLMError) and not exc.retryable:
-                    raise
-                last_error = exc
-                await self._breaker.record_failure()
-                logger.warning("OpenCode 调用失败(第 %d 次): %s", attempt + 1, exc)
-                if attempt < self._max_attempts - 1:
-                    backoff = min(2**attempt, 8) * (1 + random.random() * 0.2)
-                    await asyncio.sleep(backoff)
-                continue
-            await self._breaker.record_success()
-            return result
+                await self._limiter.acquire()
+                started = time.perf_counter()
+                try:
+                    if not legacy:
+                        try:
+                            result = await self._opencode_send_message(
+                                system_text, user_text, started
+                            )
+                        except _LegacyOpenCodeApi:
+                            legacy = True
+                            logger.info("OpenCode Serve 不支持 v1 会话接口，回退旧版 SSE 流程")
+                        else:
+                            await self._breaker.record_success()
+                            return result
+                    result = await self._opencode_once(prompt, use_json, started)
+                except (httpx.HTTPError, LLMError) as exc:
+                    if isinstance(exc, LLMError) and not exc.retryable:
+                        raise
+                    last_error = exc
+                    await self._breaker.record_failure()
+                    logger.warning("OpenCode 调用失败(第 %d 次): %s", attempt + 1, exc)
+                    if attempt < self._max_attempts - 1:
+                        backoff = min(2**attempt, 8) * (1 + random.random() * 0.2)
+                        await asyncio.sleep(backoff)
+                    continue
+                await self._breaker.record_success()
+                return result
+            finally:
+                # R3 M-02：不可重试错误 / CancelledError / 未捕获异常也必须释放探测槽
+                await self._breaker.release_probe()
         raise LLMError(f"OpenCode 调用失败（已重试 {self._max_attempts - 1} 次）: {last_error}")
 
     def _split_messages(

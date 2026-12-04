@@ -260,6 +260,8 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
         if line_dropped:
             result.line_truncated = True
             line_dropped = False
+            # R3 n-01：截断行可能停在半个 UTF-8 序列上，复位解码器避免残留字节污染下一行
+            decoder.reset()
         line_buffer.clear()
         handle_line(line)
 

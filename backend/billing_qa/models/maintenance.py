@@ -30,7 +30,7 @@ class MaintenanceRun(Base, StrictProjectScopedMixin):
     operator: Mapped[str | None] = mapped_column(String(64))
     dry_run: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="RUNNING", comment="RUNNING / SUCCESS / FAILED"
+        String(16), nullable=False, default="RUNNING", comment="PENDING / RUNNING / COMPLETED / FAILED"
     )
     categories: Mapped[list | None] = mapped_column(JSON, comment="本次处理的类别")
     stats: Mapped[dict | None] = mapped_column(JSON, comment="各类别处理行数")

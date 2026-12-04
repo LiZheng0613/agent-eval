@@ -454,7 +454,7 @@ class CleanupService:
                 policy = self.policy.for_project(project)
                 run_id: int | None = None
                 project_started = now()
-                project_status = "SUCCESS"
+                project_status = "COMPLETED"
                 project_error: str | None = None
                 project_stats: dict[str, int] = {}
                 try:
@@ -536,7 +536,7 @@ class CleanupService:
             dry_run=effective_dry_run,
             categories=sorted(selected),
             stats=stats,
-            status="SUCCESS",
+            status="COMPLETED",
             started_at=started_at,
             finished_at=finished_at,
             run_ids=run_ids,

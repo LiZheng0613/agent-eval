@@ -50,6 +50,8 @@ HEAVY_TRACE_FIELDS: tuple[str, ...] = (
 TRACE_SCHEMA_NAME = "billing-qa/execution-trace"
 TRACE_SCHEMA_VERSION = 1
 TRACE_SUFFIX = ".json.zst"
+#: journal 文件后缀（``exec_{id}.journal.json.zst``）：与主文件同目录追加重放轮次
+JOURNAL_SUFFIX = ".journal" + TRACE_SUFFIX
 
 _DOMAIN_CODE_RE = re.compile(r"^[a-z0-9_-]+$")
 _ALLOWED_STAGES = {"dev", "qa"}
@@ -500,21 +502,24 @@ class TraceFileStore:
         return await asyncio.to_thread(self._count_expired_sync, roots, cutoff)
 
     @staticmethod
-    def _iter_trace_files(roots: list[Path]):
+    def _iter_trace_files(roots: list[Path], *, include_journals: bool = False):
         for project_root in roots:
             if not project_root.exists():
                 continue
             for path in project_root.rglob("*"):
-                if path.is_file() and (
-                    path.name.endswith(TRACE_SUFFIX)
-                    or path.name.startswith(".tmp.")
-                ):
+                if not path.is_file():
+                    continue
+                is_journal = path.name.endswith(JOURNAL_SUFFIX)
+                if is_journal and not include_journals:
+                    continue
+                if path.name.endswith(TRACE_SUFFIX) or path.name.startswith(".tmp."):
                     yield path
 
     @classmethod
     def _count_expired_sync(cls, roots: list[Path], cutoff: datetime) -> int:
         cutoff_ts = cutoff.timestamp()
         total = 0
+        # R3 m-08：journal 与主文件是同一份轨迹，统计时排除避免重复计数
         for path in cls._iter_trace_files(roots):
             try:
                 if path.stat().st_mtime < cutoff_ts:
@@ -533,14 +538,29 @@ class TraceFileStore:
             for path in project_root.rglob("*"):
                 if not path.is_file():
                     continue
-                if not (
-                    path.name.endswith(TRACE_SUFFIX)
-                    or path.name.startswith(".tmp.")
-                ):
+                name = path.name
+                is_journal = name.endswith(JOURNAL_SUFFIX)
+                is_trace = name.endswith(TRACE_SUFFIX) and not is_journal
+                is_tmp = name.startswith(".tmp.")
+                if not (is_journal or is_trace or is_tmp):
                     continue
                 try:
-                    if path.stat().st_mtime >= cutoff_ts:
-                        continue
+                    expired = path.stat().st_mtime < cutoff_ts
+                except OSError:
+                    continue
+                if is_journal:
+                    # 主文件已不存在：journal 无法单独读取（必为历史遗留孤儿），直接清理
+                    main_name = name[: -len(JOURNAL_SUFFIX)] + TRACE_SUFFIX
+                    if not (path.parent / main_name).exists() and path.exists():
+                        try:
+                            path.unlink(missing_ok=True)
+                            removed += 1
+                        except OSError:
+                            logger.warning("删除孤儿 Trace journal 失败: %s", path, exc_info=True)
+                    continue
+                if not expired:
+                    continue
+                try:
                     path.unlink(missing_ok=True)
                     removed += 1
                 except FileNotFoundError:
@@ -549,6 +569,11 @@ class TraceFileStore:
                     logger.warning(
                         "删除过期 Trace 文件失败: %s", path, exc_info=True
                     )
+                    continue
+                if is_trace:
+                    # R3 m-08：主文件过期删除时同步删除 journal，无论其 mtime 是否更晚
+                    with contextlib.suppress(OSError):
+                        cls._journal_path(path).unlink(missing_ok=True)
             # 自底向上删除空目录，但只删到本团队/项目根，不碰父级域目录。
             for directory in sorted(
                 (item for item in project_root.rglob("*") if item.is_dir()),
