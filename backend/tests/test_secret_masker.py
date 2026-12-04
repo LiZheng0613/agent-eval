@@ -15,6 +15,7 @@ from billing_qa.core.secret_masker import (
     mask_mapping,
     mask_nested,
     mask_pre_hook,
+    mask_url_credentials,
     merge_placeholders,
 )
 from billing_qa.models.environment import Environment
@@ -207,3 +208,52 @@ def test_model_to_out_masks_extra_params_without_secret_read() -> None:
     shown = model_to_out(model, reveal=True)
     assert shown.extra_params["api_key"] == "extra-key"
     assert shown.api_key == "sk-real"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("redis://:s3cr3t-pass@redis:6379/0", "redis://:***@redis:6379/0"),
+        ("rediss://default:p@ss@redis.corp.local:6379/1", "rediss://default:***@redis.corp.local:6379/1"),
+        ("postgresql+asyncpg://billingqa:topsecret@10.0.0.5:5432/batch_test", "postgresql+asyncpg://billingqa:***@10.0.0.5:5432/batch_test"),
+        ("redis://:pw@[::1]:6379/0", "redis://:***@[::1]:6379/0"),
+        ("redis://redis:6379/0", "redis://redis:6379/0"),
+        ("https://api.example.com/v1?token=abc123&page=2", "https://api.example.com/v1?token=%2A%2A%2A&page=2"),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_mask_url_credentials(raw: str | None, expected: str) -> None:
+    masked = mask_url_credentials(raw)
+    assert masked == expected
+    if raw and "s3cr3t-pass" in raw:
+        assert "s3cr3t-pass" not in masked
+
+
+@pytest.mark.asyncio
+async def test_control_store_connect_logs_masked_redis_url(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from billing_qa.core.config import settings
+    from billing_qa.core.control_store import ControlStore
+
+    secret = "SuperSecretRedisPwd999"
+
+    class _FakeRedis:
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    store = ControlStore()
+    monkeypatch.setattr(settings, "redis_url", f"redis://:{secret}@redis:6379/0")
+    monkeypatch.setattr(store, "_new_client", lambda: _FakeRedis())
+
+    with caplog.at_level("INFO", logger="billing_qa.core.control_store"):
+        await store.connect()
+        await store.close()
+
+    joined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret not in joined
+    assert "redis://:***@redis:6379/0" in joined

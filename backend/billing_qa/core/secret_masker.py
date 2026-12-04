@@ -11,6 +11,7 @@ import copy
 import re
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 MASK = "***"
 
@@ -127,6 +128,42 @@ def mask_pre_hook(pre_hook: Any) -> Any:
     return pre_hook
 
 
+_URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(@)")
+
+
+def mask_url_credentials(url: str | None) -> str:
+    """脱敏连接串（Redis / PostgreSQL / HTTP 等）中的明文密码与敏感查询参数，避免落盘日志泄漏。"""
+    if not url:
+        return ""
+    raw = str(url)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
+
+    if not parsed.scheme or not parsed.netloc:
+        return _URL_CREDENTIAL_RE.sub(r"\1" + MASK + r"\2", raw)
+
+    netloc = parsed.netloc
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            netloc = f"{user}:{MASK}@{hostport}"
+        elif userinfo:
+            netloc = f"{MASK}@{hostport}"
+
+    query = parsed.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        masked_pairs = [
+            (k, MASK if is_sensitive_key(k) and v != "" else v) for k, v in pairs
+        ]
+        query = urlencode(masked_pairs)
+
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+
+
 __all__ = (
     "MASK",
     "SENSITIVE_KEY_MARKERS",
@@ -135,6 +172,7 @@ __all__ = (
     "mask_mapping",
     "mask_nested",
     "mask_pre_hook",
+    "mask_url_credentials",
     "mask_value",
     "merge_placeholders",
 )

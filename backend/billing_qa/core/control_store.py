@@ -16,6 +16,7 @@ import redis.asyncio as aioredis
 from billing_qa.core.config import settings
 from billing_qa.core.logging import get_logger
 from billing_qa.core.rate_limiter import QpsLimiter
+from billing_qa.core.secret_masker import mask_url_credentials
 
 logger = get_logger(__name__)
 
@@ -245,7 +246,7 @@ class ControlStore:
             logger.info(
                 "Redis 控制面重连成功（此前降级 %d 次）: %s",
                 self._reconnect_attempts,
-                self._redis_url,
+                mask_url_credentials(self._redis_url),
             )
             self._reconnect_attempts = 0
             self._reconnect_task = None
@@ -276,7 +277,7 @@ class ControlStore:
             self._connected = True
             self._reconnect_attempts = 0
             self._cancel_reconnect()
-            logger.info("Redis 控制面已连接: %s", self._redis_url)
+            logger.info("Redis 控制面已连接: %s", mask_url_credentials(self._redis_url))
         except Exception as exc:
             logger.warning("Redis 不可用，降级为进程内控制面并启动后台重连: %s", exc)
             if client is not None:
