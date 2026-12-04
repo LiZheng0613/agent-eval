@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
@@ -292,7 +292,9 @@ class CaseExecutor:
             secret_token = current_secret_values_var.set(
                 frozenset(ctx.env.secret_values)
             )
-            await self._bind_environment(execution_id, ctx.env.id)
+            await self._bind_environment(
+                execution_id, ctx.env.id, fence=progress.fence
+            )
             if on_started is not None:
                 # 执行记录已落库、环境已绑定：此刻推送「开始执行」事件，
                 # 批量任务详情页可以立刻插入一条 RUNNING 用例。
@@ -1133,16 +1135,33 @@ class CaseExecutor:
             await db.commit()
             return trace_ref
 
-    async def _bind_environment(self, execution_id: int, environment_id: int | None) -> None:
+    async def _bind_environment(
+        self,
+        execution_id: int,
+        environment_id: int | None,
+        *,
+        fence: _ExecutionFence | None = None,
+    ) -> None:
         if environment_id is None:
             return
+        # m-01：队列模式复用 (claimed_by_worker_id, reclaim_count) 围栏，
+        # 已被回收重排的旧 Worker 不得把环境写回新租约的执行行。
+        conditions = [ExecutionRecord.id == execution_id]
+        if fence is not None:
+            conditions.extend(
+                [
+                    ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                    ExecutionRecord.claimed_by_worker_id == fence.worker_id,
+                    ExecutionRecord.reclaim_count == fence.reclaim_count,
+                ]
+            )
         async with SessionLocal() as db:
-            # 写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
-            # selectin 把已写完的大 JSON 报文再拉一遍。
-            record = await db.get(ExecutionRecord, execution_id, options=[noload("*")])
-            if record is not None:
-                record.environment_id = environment_id
-                await db.commit()
+            await db.execute(
+                update(ExecutionRecord)
+                .where(*conditions)
+                .values(environment_id=environment_id)
+            )
+            await db.commit()
 
     @staticmethod
     async def _lock_fenced_record(

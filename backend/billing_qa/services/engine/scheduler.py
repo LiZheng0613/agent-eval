@@ -775,6 +775,9 @@ class BatchScheduler:
                         task.control_state = ControlState.ABORTING.value
                         await db.commit()
                         await self._publish_status(task)
+                # M-06：拿到任务锁并落库终止意图后，幂等补写一次控制面，
+                # 覆盖 _reopen_if_active_rows 等并发路径在窗口期内写入的旧 RUNNING。
+                await control_store.set_state(task_id, ControlState.ABORTING.value)
                 logger.info("任务终止指令已下发 task=%s", task_id)
                 return
 
@@ -3086,6 +3089,15 @@ class BatchScheduler:
             task_bound_ids = [int(row.id) for row in rows]
             ids = list(task_bound_ids)
             task_ids = {int(row.task_id) for row in rows if row.task_id is not None}
+            # M-01：全仓统一加锁顺序 BatchTask（按 id 升序）→ ExecutionRecord，
+            # 避免本路径的 Exec→Task 与 finalize_task 的 Task→Exec 构成 AB-BA 死锁。
+            if task_ids:
+                await db.execute(
+                    select(BatchTask.id)
+                    .where(BatchTask.id.in_(task_ids))
+                    .order_by(BatchTask.id.asc())
+                    .with_for_update()
+                )
             # P2-06：单用例调试产生的孤儿记录（task_id 为空、无租约、无人收口）
             # 超过 1 小时仍 RUNNING/PENDING/QUEUED 的，收口为 ERROR(HARD_TIMEOUT)。
             orphan_rows = (
@@ -3127,10 +3139,9 @@ class BatchScheduler:
                 )
                 # 同步重算受影响任务的汇总指标，避免 BatchTask.summary 残留陈旧统计。
                 for task_id in sorted(task_ids):
+                    # 行锁已在更新执行行之前按 id 升序统一获取，这里只读即可。
                     task_obj = await db.scalar(
-                        select(BatchTask)
-                        .where(BatchTask.id == task_id)
-                        .with_for_update()
+                        select(BatchTask).where(BatchTask.id == task_id)
                     )
                     if task_obj is not None:
                         metrics = await compute_task_metrics(db, task_obj)
