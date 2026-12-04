@@ -50,7 +50,9 @@ from billing_qa.models.user import (
     sys_user_role,
 )
 from billing_qa.models.workspace import (
+    AgentDomain,
     DomainMember,
+    Project,
     ProjectInvite,
     ProjectJoinRequest,
     ProjectMember,
@@ -280,6 +282,23 @@ async def authenticate(
         await db.flush()
         logger.info("账号锁定已到期，自动恢复 username=%s", user.username)
 
+    if user.status == UserStatus.PENDING.value:
+        await _commit_login_outcome(
+            db,
+            actor_id=user.id,
+            actor_username=user.username,
+            action="auth.login_failed",
+            resource="auth",
+            detail={"reason": user.status},
+            success=False,
+            ip=ip,
+            user_agent=user_agent,
+            method="POST",
+            path=path,
+            status_code=403,
+        )
+        raise AppError("账号正在等待管理员审批，请稍后再试", code="ACCOUNT_PENDING", status_code=403)
+
     if user.status != UserStatus.ACTIVE.value:
         await _commit_login_outcome(
             db,
@@ -353,6 +372,284 @@ async def get_user(db: AsyncSession, user_id: int) -> SysUser:
     if user is None:
         raise NotFoundError("用户不存在")
     return user
+
+
+def normalized_registration_mode() -> str:
+    from billing_qa.models.enums import RegistrationMode
+
+    value = (settings.registration_mode or "OPEN").strip().upper()
+    return value if value in {item.value for item in RegistrationMode} else "OPEN"
+
+
+async def register_user(
+    db: AsyncSession,
+    *,
+    username: str,
+    display_name: str,
+    email: str | None,
+    phone: str | None,
+    password: str,
+    invite_code: str | None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+    path: str | None = None,
+) -> tuple[SysUser, list[SysRole], bool]:
+    """自助注册（ARCH-001 §6.1）。返回 (user, roles, pending)。
+
+    - ``DISABLED``：403；``INVITE_ONLY`` 且无邀请码：403；``APPROVAL`` 且无邀请码：账号 ``PENDING``；
+    - 携带有效邀请码：注册与入组在同一事务内原子完成（核销失败整体回滚）；
+    - 服务端强绑 ``PLATFORM_MEMBER``，不接受任何客户端传入的角色 / 状态字段。
+    """
+    from billing_qa.services.workspaces.onboarding import redeem_invite_code
+
+    mode = normalized_registration_mode()
+    if mode == "DISABLED":
+        raise AppError("自助注册已关闭，请联系管理员建号", code="REGISTRATION_DISABLED", status_code=403)
+    normalized = _normalize_username(username)
+    if not _USERNAME_RE.match(username.strip()):
+        raise ValidationError("用户名只能包含字母、数字、下划线、点和短横线，长度 3–32")
+    code = (invite_code or "").strip()
+    if mode == "INVITE_ONLY" and not code:
+        raise AppError("当前仅限邀请码注册", code="INVITE_REQUIRED", status_code=403)
+    exists = (
+        await db.execute(select(SysUser).where(SysUser.username_lower == normalized))
+    ).scalar_one_or_none()
+    if exists is not None:
+        raise ConflictError("用户名已存在")
+    role = await _default_platform_role(db)
+    pending = mode == "APPROVAL" and not code
+    user = SysUser(
+        username=username.strip(),
+        username_lower=normalized,
+        display_name=display_name.strip(),
+        email=email,
+        phone=phone,
+        password_hash=await hash_password_async(password),
+        status=UserStatus.PENDING.value if pending else UserStatus.ACTIVE.value,
+        must_change_password=False,
+        token_version=1,
+    )
+    db.add(user)
+    await db.flush()
+    await db.execute(sys_user_role.insert().values(user_id=user.id, role_id=role.id))
+    joined: dict[str, Any] | None = None
+    if code:
+        # 同事务原子入组：任何核销失败（无效 / 过期 / 吊销 / 超发）都回滚账号创建
+        joined = await redeem_invite_code(
+            db, raw_code=code, user_id=user.id, actor_username=user.username
+        )
+    add_audit(
+        db,
+        actor=None,
+        actor_id=user.id,
+        actor_username=user.username,
+        action="auth.register",
+        resource="user",
+        resource_id=user.id,
+        # 审计不落明文密码 / 邀请码
+        detail={"mode": mode, "pending": pending, "invited": bool(joined)},
+        ip=ip,
+        user_agent=user_agent,
+        method="POST",
+        path=path,
+        status_code=200 if not pending else 201,
+    )
+    await db.commit()
+    return user, [role], pending
+
+
+async def approve_registration(db: AsyncSession, *, user_id: int, actor: CurrentUser, ip=None, user_agent=None, path=None) -> SysUser:
+    """批准 PENDING 自助注册账号：激活且不强制改密（用户已自行设置密码）。"""
+    user = await get_user(db, user_id)
+    if user.status != UserStatus.PENDING.value:
+        raise ConflictError("仅待审批账号可以批准")
+    user.status = UserStatus.ACTIVE.value
+    user.locked_until = None
+    user.failed_login_count = 0
+    add_audit(
+        db,
+        actor=actor,
+        actor_username=actor.username if actor else None,
+        action="user.approve",
+        resource="user",
+        resource_id=user.id,
+        ip=ip,
+        user_agent=user_agent,
+        method="POST",
+        path=path,
+        status_code=200,
+    )
+    await db.commit()
+    return user
+
+
+async def reject_registration(db: AsyncSession, *, user_id: int, actor: CurrentUser, ip=None, user_agent=None, path=None) -> SysUser:
+    """拒绝 PENDING 自助注册账号：置为 DISABLED 并递增 token_version。"""
+    user = await get_user(db, user_id)
+    if user.status != UserStatus.PENDING.value:
+        raise ConflictError("仅待审批账号可以拒绝")
+    user.status = UserStatus.DISABLED.value
+    user.token_version += 1
+    add_audit(
+        db,
+        actor=actor,
+        actor_username=actor.username if actor else None,
+        action="user.reject",
+        resource="user",
+        resource_id=user.id,
+        ip=ip,
+        user_agent=user_agent,
+        method="POST",
+        path=path,
+        status_code=200,
+    )
+    await db.commit()
+    return user
+
+
+async def user_domain_assignments(db: AsyncSession, user_id: int) -> list[tuple[DomainMember, AgentDomain, SysRole]]:
+    rows = (
+        await db.execute(
+            select(DomainMember, AgentDomain, SysRole)
+            .join(AgentDomain, AgentDomain.id == DomainMember.domain_id)
+            .join(SysRole, SysRole.id == DomainMember.role_id)
+            .where(DomainMember.user_id == user_id)
+            .order_by(AgentDomain.id)
+        )
+    ).all()
+    return [(member, domain, role) for member, domain, role in rows]
+
+
+async def user_project_assignments(db: AsyncSession, user_id: int) -> list[tuple[ProjectMember, Project, SysRole]]:
+    rows = (
+        await db.execute(
+            select(ProjectMember, Project, SysRole)
+            .join(Project, Project.id == ProjectMember.project_id)
+            .join(SysRole, SysRole.id == ProjectMember.role_id)
+            .where(ProjectMember.user_id == user_id)
+            .order_by(Project.id)
+        )
+    ).all()
+    return [(member, project, role) for member, project, role in rows]
+
+
+async def membership_counts_for_users(db: AsyncSession, user_ids: list[int]) -> dict[int, tuple[int, int]]:
+    """批量统计用户领域数 / 直属项目数。"""
+    if not user_ids:
+        return {}
+    domain_counts = dict(
+        (
+            await db.execute(
+                select(DomainMember.user_id, func.count(func.distinct(DomainMember.domain_id)))
+                .where(DomainMember.user_id.in_(user_ids))
+                .group_by(DomainMember.user_id)
+            )
+        ).all()
+    )
+    project_counts = dict(
+        (
+            await db.execute(
+                select(ProjectMember.user_id, func.count(func.distinct(ProjectMember.project_id)))
+                .where(ProjectMember.user_id.in_(user_ids))
+                .group_by(ProjectMember.user_id)
+            )
+        ).all()
+    )
+    return {uid: (int(domain_counts.get(uid, 0)), int(project_counts.get(uid, 0))) for uid in user_ids}
+
+
+async def set_user_domain_roles(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    assignments: list[tuple[int, int]],
+    actor: CurrentUser,
+    ip: str | None = None,
+    user_agent: str | None = None,
+    path: str | None = None,
+) -> list[tuple[DomainMember, AgentDomain, SysRole]]:
+    """一键批量设置用户的多业务域角色（员工 → 主管自上而下提拔通道）。
+
+    ``assignments`` 为 (domain_id, role_id) 全量列表；不在列表中的既有领域成员关系将被移除。
+    升权零中断；降权 / 移除递增 ``token_version`` 并吊销失去资格项目的 PAT。
+    """
+    from billing_qa.services.workspaces.onboarding import sync_tokens_after_membership_change
+
+    user = await get_user(db, user_id)
+    before = {int(member.domain_id): (member, domain, role) for member, domain, role in await user_domain_assignments(db, user_id)}
+    target: dict[int, int] = {}
+    for raw_domain_id, raw_role_id in assignments:
+        domain_id, role_id = int(raw_domain_id), int(raw_role_id)
+        domain = await db.get(AgentDomain, domain_id)
+        if domain is None or not domain.is_active:
+            raise ValidationError(f"业务域 #{domain_id} 不存在或已停用")
+        role = await _active_domain_role(db, role_id)
+        target[domain_id] = role_id
+    before_project_ids = await _accessible_project_ids(db, user_id)
+    removed_any = False
+    for domain_id in list(before):
+        if domain_id not in target:
+            await db.delete(before[domain_id][0])
+            removed_any = True
+    result: list[tuple[DomainMember, AgentDomain, SysRole]] = []
+    for domain_id, role_id in target.items():
+        member = await upsert_domain_member_internal(db, domain_id=domain_id, user_id=user_id, role_id=role_id)
+        domain = await db.get(AgentDomain, domain_id)
+        role = await db.get(SysRole, role_id)
+        result.append((member, domain, role))  # type: ignore[arg-type]
+    await db.flush()
+    after_project_ids = await _accessible_project_ids(db, user_id)
+    downgraded = removed_any or bool(before_project_ids - after_project_ids)
+    if downgraded:
+        user.token_version += 1
+    # 任何成员关系变更后都重新收敛令牌（幂等）：失去资格项目的 PAT 立即吊销
+    await sync_tokens_after_membership_change(db, user_id, reason="domain_roles_changed")
+    add_audit(
+        db,
+        actor=actor,
+        actor_username=actor.username if actor else None,
+        action="user.set_domain_roles",
+        resource="user",
+        resource_id=user_id,
+        detail={
+            "domains": {str(did): (await db.get(SysRole, rid)).code for did, rid in target.items()},
+            "downgraded": downgraded,
+        },
+        ip=ip,
+        user_agent=user_agent,
+        method="PUT",
+        path=path,
+        status_code=200,
+    )
+    await db.commit()
+    return result
+
+
+async def _active_domain_role(db: AsyncSession, role_id: int) -> SysRole:
+    role = await db.get(SysRole, role_id)
+    if role is None or role.scope != "DOMAIN" or role.status != "ACTIVE":
+        raise ValidationError("业务域角色不存在、已禁用或作用域不正确")
+    return role
+
+
+async def upsert_domain_member_internal(db: AsyncSession, *, domain_id: int, user_id: int, role_id: int) -> DomainMember:
+    member = (
+        await db.execute(
+            select(DomainMember).where(DomainMember.domain_id == domain_id, DomainMember.user_id == user_id)
+        )
+    ).scalar_one_or_none()
+    if member is None:
+        member = DomainMember(domain_id=domain_id, user_id=user_id, role_id=role_id)
+        db.add(member)
+    else:
+        member.role_id = role_id
+    return member
+
+
+async def _accessible_project_ids(db: AsyncSession, user_id: int) -> set[int]:
+    from billing_qa.services.workspaces.onboarding import accessible_project_ids_for_user
+
+    return await accessible_project_ids_for_user(db, user_id)
 
 
 async def roles_for_users(

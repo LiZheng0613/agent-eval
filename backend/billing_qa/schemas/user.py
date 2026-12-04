@@ -31,12 +31,36 @@ class UserOut(BaseModel):
     last_login_at: datetime | None = None
     created_at: datetime | None = None
     must_change_password: bool = False
+    # ARCH-001 §9.2：领域 / 项目数（直属项目数）
+    domain_count: int = 0
+    project_count: int = 0
+
+
+class DomainMembership(BaseModel):
+    domain_id: int
+    domain_code: str
+    domain_name: str
+    role_id: int
+    role_code: str
+    role_name: str
+
+
+class ProjectMembership(BaseModel):
+    project_id: int
+    project_code: str
+    project_name: str
+    stage: str
+    role_id: int
+    role_code: str
+    role_name: str
 
 
 class UserDetail(UserOut):
     last_login_ip: str | None = None
     created_by: int | None = None
     updated_at: datetime | None = None
+    domains: list[DomainMembership] = Field(default_factory=list)
+    projects: list[ProjectMembership] = Field(default_factory=list)
 
 
 class UserCreate(BaseModel):
@@ -71,6 +95,17 @@ class UserUpdate(BaseModel):
 
 class RoleAssignment(BaseModel):
     role_ids: list[int] = Field(default_factory=list)
+
+
+class DomainRoleAssignment(BaseModel):
+    domain_id: int
+    role_id: int
+
+
+class UserDomainRolesPayload(BaseModel):
+    """全量设置用户的多业务域角色；空列表表示移除全部领域角色。"""
+
+    assignments: list[DomainRoleAssignment] = Field(default_factory=list)
 
 
 class ResetPasswordOut(BaseModel):

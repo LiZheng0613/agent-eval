@@ -12,22 +12,31 @@ from billing_qa.db.session import get_db
 from billing_qa.models.user import SysRole, SysUser
 from billing_qa.schemas.common import Page
 from billing_qa.schemas.user import (
+    DomainMembership,
+    ProjectMembership,
     ResetPasswordOut,
     RoleAssignment,
     RoleBrief,
     UserCreate,
     UserDetail,
+    UserDomainRolesPayload,
     UserOut,
     UserUpdate,
 )
 from billing_qa.services.auth.service import (
+    approve_registration,
     create_user,
     get_user_detail,
     list_users,
+    membership_counts_for_users,
+    reject_registration,
     reset_password,
+    set_user_domain_roles,
     set_user_roles,
     unlock_user,
     update_user,
+    user_domain_assignments,
+    user_project_assignments,
 )
 
 router = APIRouter(
@@ -41,7 +50,16 @@ def _role_brief(role: SysRole) -> RoleBrief:
     return RoleBrief(id=role.id, code=role.code, name=role.name, scope=role.scope)
 
 
-def _user_out(user: SysUser, roles: list[SysRole], detail: bool = False) -> UserOut:
+def _user_out(
+    user: SysUser,
+    roles: list[SysRole],
+    detail: bool = False,
+    *,
+    domain_count: int = 0,
+    project_count: int = 0,
+    domains: list[DomainMembership] | None = None,
+    projects: list[ProjectMembership] | None = None,
+) -> UserOut:
     payload = {
         "id": user.id,
         "username": user.username,
@@ -53,6 +71,8 @@ def _user_out(user: SysUser, roles: list[SysRole], detail: bool = False) -> User
         "last_login_at": user.last_login_at,
         "created_at": user.created_at,
         "must_change_password": user.must_change_password,
+        "domain_count": domain_count,
+        "project_count": project_count,
     }
     if detail:
         return UserDetail(
@@ -60,8 +80,37 @@ def _user_out(user: SysUser, roles: list[SysRole], detail: bool = False) -> User
             last_login_ip=user.last_login_ip,
             created_by=user.created_by,
             updated_at=user.updated_at,
+            domains=domains or [],
+            projects=projects or [],
         )
     return UserOut(**payload)
+
+
+async def _memberships(db: AsyncSession, user_id: int) -> tuple[list[DomainMembership], list[ProjectMembership]]:
+    domains = [
+        DomainMembership(
+            domain_id=int(domain.id),
+            domain_code=str(domain.code),
+            domain_name=str(domain.name),
+            role_id=int(role.id),
+            role_code=str(role.code),
+            role_name=str(role.name),
+        )
+        for _member, domain, role in await user_domain_assignments(db, user_id)
+    ]
+    projects = [
+        ProjectMembership(
+            project_id=int(project.id),
+            project_code=str(project.code),
+            project_name=str(project.name),
+            stage=str(project.stage),
+            role_id=int(role.id),
+            role_code=str(role.code),
+            role_name=str(role.name),
+        )
+        for _member, project, role in await user_project_assignments(db, user_id)
+    ]
+    return domains, projects
 
 
 def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
@@ -86,8 +135,12 @@ async def list_users_api(
         status=status or None,
         role_id=role_id,
     )
+    counts = await membership_counts_for_users(db, [user.id for user, _ in rows])
     return Page(
-        items=[_user_out(user, roles) for user, roles in rows],
+        items=[
+            _user_out(user, roles, domain_count=counts.get(user.id, (0, 0))[0], project_count=counts.get(user.id, (0, 0))[1])
+            for user, roles in rows
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -101,7 +154,7 @@ async def create_user_api(
     actor: CurrentUser = Depends(require_platform_permission("user:write")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
-    if payload.role_ids and not actor.is_admin and "role:assign" not in actor.permissions:
+    if payload.role_ids and not actor.is_admin and "role:assign" not in actor.platform_permissions:
         raise ForbiddenError("创建用户并指定角色需要 role:assign 权限")
     ip, user_agent, path = _request_meta(request)
     user, roles = await create_user(
@@ -117,16 +170,26 @@ async def create_user_api(
         user_agent=user_agent,
         path=path,
     )
-    return _user_out(user, roles, detail=True)
+    domains, projects = await _memberships(db, user.id)
+    return _user_out(user, roles, detail=True, domains=domains, projects=projects)
 
 
-@router.get("/{user_id}", response_model=UserDetail, summary="用户详情")
+@router.get("/{user_id}", response_model=UserDetail, summary="用户详情（含领域 / 直属项目归属）")
 async def get_user_api(
     user_id: int,
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
     user, roles = await get_user_detail(db, user_id)
-    return _user_out(user, roles, detail=True)
+    domains, projects = await _memberships(db, user_id)
+    return _user_out(
+        user,
+        roles,
+        detail=True,
+        domain_count=len(domains),
+        project_count=len(projects),
+        domains=domains,
+        projects=projects,
+    )
 
 
 @router.patch("/{user_id}", response_model=UserDetail, summary="更新用户")
@@ -151,10 +214,11 @@ async def update_user_api(
         path=path,
     )
     roles = await _roles_for_user(db, user.id)
-    return _user_out(user, roles, detail=True)
+    domains, projects = await _memberships(db, user.id)
+    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
 
 
-@router.put("/{user_id}/roles", response_model=UserDetail, summary="分配角色")
+@router.put("/{user_id}/roles", response_model=UserDetail, summary="分配平台角色")
 async def set_roles_api(
     user_id: int,
     payload: RoleAssignment,
@@ -173,7 +237,71 @@ async def set_roles_api(
         path=path,
     )
     user, _ = await get_user_detail(db, user_id)
-    return _user_out(user, roles, detail=True)
+    domains, projects = await _memberships(db, user_id)
+    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
+
+
+@router.post(
+    "/{user_id}/approve",
+    response_model=UserDetail,
+    summary="批准待审批的自助注册账号",
+)
+async def approve_user_api(
+    user_id: int,
+    request: Request,
+    actor: CurrentUser = Depends(require_platform_permission("user:write")),
+    db: AsyncSession = Depends(get_db),
+) -> UserDetail:
+    ip, user_agent, path = _request_meta(request)
+    user = await approve_registration(db, user_id=user_id, actor=actor, ip=ip, user_agent=user_agent, path=path)
+    roles = await _roles_for_user(db, user.id)
+    domains, projects = await _memberships(db, user.id)
+    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
+
+
+@router.post(
+    "/{user_id}/reject",
+    response_model=UserDetail,
+    summary="拒绝待审批的自助注册账号",
+)
+async def reject_user_api(
+    user_id: int,
+    request: Request,
+    actor: CurrentUser = Depends(require_platform_permission("user:write")),
+    db: AsyncSession = Depends(get_db),
+) -> UserDetail:
+    ip, user_agent, path = _request_meta(request)
+    user = await reject_registration(db, user_id=user_id, actor=actor, ip=ip, user_agent=user_agent, path=path)
+    roles = await _roles_for_user(db, user.id)
+    domains, projects = await _memberships(db, user.id)
+    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
+
+
+@router.put(
+    "/{user_id}/domain-roles",
+    response_model=UserDetail,
+    summary="一键批量设置用户的多业务域角色（员工 → 主管提拔通道）",
+)
+async def set_domain_roles_api(
+    user_id: int,
+    payload: UserDomainRolesPayload,
+    request: Request,
+    actor: CurrentUser = Depends(require_platform_permission("domain:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> UserDetail:
+    ip, user_agent, path = _request_meta(request)
+    await set_user_domain_roles(
+        db,
+        user_id=user_id,
+        assignments=[(item.domain_id, item.role_id) for item in payload.assignments],
+        actor=actor,
+        ip=ip,
+        user_agent=user_agent,
+        path=path,
+    )
+    user, roles = await get_user_detail(db, user_id)
+    domains, projects = await _memberships(db, user_id)
+    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
 
 
 @router.post(
@@ -216,7 +344,8 @@ async def unlock_user_api(
         path=path,
     )
     roles = await _roles_for_user(db, user.id)
-    return _user_out(user, roles, detail=True)
+    domains, projects = await _memberships(db, user.id)
+    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
 
 
 async def _roles_for_user(db: AsyncSession, user_id: int) -> list[SysRole]:

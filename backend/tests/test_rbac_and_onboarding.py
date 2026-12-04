@@ -46,6 +46,7 @@ from billing_qa.models.workspace import (
     AgentDomain,
     DomainMember,
     Project,
+    ProjectInvite,
     ProjectMember,
     SysApiToken,
 )
@@ -841,4 +842,290 @@ async def test_vuln4_project_audit_never_mixes_platform_logs(rbac_world: dict) -
                 )
                 await db.execute(delete(ProjectMember).where(ProjectMember.user_id == auditor_id))
                 await db.execute(delete(SysUser).where(SysUser.id == auditor_id))
+                await db.commit()
+# --------------------------------------------------------------------------- #
+# WP-04：自助注册 4 种模式 / IP 限流 / 防提权伪造 / 一键多域提拔与降权失效
+# --------------------------------------------------------------------------- #
+async def _register(client: httpx.AsyncClient, ip: str, **payload) -> httpx.Response:
+    body = {"display_name": "Self Registered", "password": PASSWORD, **payload}
+    return await client.post("/auth/register", json=body, headers={"X-Forwarded-For": ip})
+
+
+@pytest.fixture
+async def trusted_proxy(monkeypatch: pytest.MonkeyPatch):
+    """让测试可以通过 X-Forwarded-For 指定客户端 IP，便于隔离限流窗口。"""
+    monkeypatch.setattr(settings, "trusted_proxy_cidrs", "127.0.0.0/8")
+    monkeypatch.setattr(settings, "register_ip_rate_limit", 1000)
+    yield
+
+
+async def test_registration_config_is_public_and_minimal(trusted_proxy) -> None:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t/api/v1") as client:
+        resp = await client.get("/auth/registration-config")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert set(body) == {"mode", "password_min_length", "password_max_bytes", "invite_required"}
+        assert body["password_min_length"] == 8 and body["password_max_bytes"] == 72
+
+
+async def test_registration_open_mode_binds_only_platform_member(trusted_proxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "registration_mode", "OPEN")
+    sfx = uuid.uuid4().hex[:6]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t/api/v1") as client:
+        async with open_bypass_session() as db:
+            admin_role_id = (await _role(db, "SYSTEM_ADMIN")).id
+        resp = await _register(
+            client,
+            f"10.9.{int(sfx[:2], 16) % 250 + 1}.{int(sfx[2:4], 16) % 250 + 1}",
+            username=f"open_{sfx}",
+            # 伪造角色 / 状态 / 管理员字段必须被服务端忽略
+            role_ids=[admin_role_id],
+            status="ACTIVE",
+            is_admin=True,
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["status"] == "ACTIVE" and body["access_token"]
+        assert [r for r in body["user"]["roles"]] == ["PLATFORM_MEMBER"]
+        assert body["user"]["permissions"] == []
+        # 新账号可用返回的 JWT 登录，且不具备任何平台权限
+        headers = {"Authorization": f"Bearer {body['access_token']}"}
+        me = await client.get("/auth/me", headers=headers)
+        assert me.status_code == 200 and me.json()["permissions"] == []
+        assert (await client.get("/users", headers=headers)).status_code == 403
+        async with open_bypass_session() as db:
+            row = (await db.execute(select(SysUser).where(SysUser.username == f"open_{sfx}"))).scalar_one()
+            assert row.status == "ACTIVE" and row.must_change_password is False
+            audit = (
+                await db.execute(
+                    select(SysAuditLog).where(SysAuditLog.action == "auth.register", SysAuditLog.actor_id == row.id)
+                )
+            ).scalars().all()
+            assert audit and set(audit[0].detail or {}) == {"mode", "pending", "invited"}
+            await db.execute(delete(SysUser).where(SysUser.id == row.id))
+            await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == row.id))
+            await db.commit()
+
+
+async def test_registration_disabled_and_invite_only(trusted_proxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    sfx = uuid.uuid4().hex[:6]
+    ip = f"10.10.{int(sfx[:2], 16) % 250 + 1}.{int(sfx[2:4], 16) % 250 + 1}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t/api/v1") as client:
+        monkeypatch.setattr(settings, "registration_mode", "DISABLED")
+        resp = await _register(client, ip, username=f"dis_{sfx}")
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "REGISTRATION_DISABLED"
+
+        monkeypatch.setattr(settings, "registration_mode", "INVITE_ONLY")
+        resp = await _register(client, ip, username=f"inv_{sfx}")
+        assert resp.status_code == 403 and resp.json()["code"] == "INVITE_REQUIRED"
+        # 无效邀请码：注册整体回滚，不创建账号
+        resp = await _register(client, ip, username=f"inv_{sfx}", invite_code="NOPE-NOPE-99")
+        assert resp.status_code == 404, resp.text
+        async with open_bypass_session() as db:
+            assert (
+                await db.execute(select(SysUser.id).where(SysUser.username == f"inv_{sfx}"))
+            ).scalar_one_or_none() is None
+            # 管理员签发项目邀请码（哈希落库）
+            bill_dev = await _project(db, "ask-bill-dev")
+            runner = await _role(db, "PROJECT_RUNNER")
+            admin = (await db.execute(select(SysUser).where(SysUser.username == settings.admin_username))).scalar_one()
+            invite = ProjectInvite(
+                target_type="PROJECT",
+                project_id=bill_dev.id,
+                role_id=runner.id,
+                code_prefix="TEST",
+                code_hash=hashlib.sha256(f"invite-{sfx}".upper().encode()).hexdigest(),
+                max_uses=2,
+                used_count=0,
+                created_by=admin.id,
+            )
+            db.add(invite)
+            await db.commit()
+        try:
+            resp = await _register(client, ip, username=f"inv_{sfx}", invite_code=f"invite-{sfx}")
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["status"] == "ACTIVE"
+            async with open_bypass_session() as db:
+                user_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"inv_{sfx}"))).scalar_one()
+                member = (
+                    await db.execute(
+                        select(ProjectMember).where(ProjectMember.user_id == user_id, ProjectMember.project_id == bill_dev.id)
+                    )
+                ).scalar_one_or_none()
+                assert member is not None and member.role_id == runner.id
+                assert (await db.execute(select(ProjectInvite.code_hash).where(ProjectInvite.id == invite.id))).scalar_one() == hashlib.sha256(f"invite-{sfx}".upper().encode()).hexdigest()
+                # 已是成员：再次用同码注册其他账号仍可（max_uses=2），但已是成员的用户兑换同码应冲突
+                await db.execute(delete(ProjectMember).where(ProjectMember.user_id == user_id))
+                await db.execute(delete(ProjectInvite).where(ProjectInvite.id == invite.id))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == user_id))
+                await db.execute(delete(SysUser).where(SysUser.id == user_id))
+                await db.commit()
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(ProjectInvite).where(ProjectInvite.code_prefix == "TEST", ProjectInvite.code_hash == hashlib.sha256(f"invite-{sfx}".upper().encode()).hexdigest()))
+                await db.commit()
+
+
+async def test_registration_approval_mode_pending_then_approve(trusted_proxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "registration_mode", "APPROVAL")
+    sfx = uuid.uuid4().hex[:6]
+    ip = f"10.11.{int(sfx[:2], 16) % 250 + 1}.{int(sfx[2:4], 16) % 250 + 1}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t/api/v1") as client:
+        resp = await _register(client, ip, username=f"pend_{sfx}")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["status"] == "PENDING" and body["access_token"] is None
+        # PENDING 登录返回 403 ACCOUNT_PENDING
+        login = await client.post("/auth/login", json={"username": f"pend_{sfx}", "password": PASSWORD})
+        assert login.status_code == 403, login.text
+        assert login.json()["code"] == "ACCOUNT_PENDING"
+        admin = await _admin_headers(client)
+        async with open_bypass_session() as db:
+            user_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"pend_{sfx}"))).scalar_one()
+        try:
+            # 批准后激活，不强制改密
+            resp = await client.post(f"/users/{user_id}/approve", headers=admin)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["status"] == "ACTIVE"
+            login = await client.post("/auth/login", json={"username": f"pend_{sfx}", "password": PASSWORD})
+            assert login.status_code == 200 and login.json()["user"]["must_change_password"] is False
+            # 拒绝路径：另一个 PENDING 账号
+            resp = await _register(client, ip, username=f"rej_{sfx}")
+            assert resp.status_code == 200 and resp.json()["status"] == "PENDING"
+            async with open_bypass_session() as db:
+                rej_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"rej_{sfx}"))).scalar_one()
+            resp = await client.post(f"/users/{rej_id}/reject", headers=admin)
+            assert resp.status_code == 200 and resp.json()["status"] == "DISABLED"
+            login = await client.post("/auth/login", json={"username": f"rej_{sfx}", "password": PASSWORD})
+            assert login.status_code == 401
+            # 非待审批账号不能重复批准
+            resp = await client.post(f"/users/{user_id}/approve", headers=admin)
+            assert resp.status_code == 409
+            # 用户列表带领域 / 项目数
+            resp = await client.get("/users", headers=admin, params={"keyword": f"pend_{sfx}"})
+            assert resp.status_code == 200 and resp.json()["items"][0]["project_count"] == 0
+            detail = await client.get(f"/users/{user_id}", headers=admin)
+            assert detail.status_code == 200 and detail.json()["domains"] == [] and detail.json()["projects"] == []
+        finally:
+            async with open_bypass_session() as db:
+                ids = [user_id]
+                rej = (await db.execute(select(SysUser.id).where(SysUser.username == f"rej_{sfx}"))).scalar_one_or_none()
+                if rej:
+                    ids.append(rej)
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(ids)))
+                await db.execute(delete(SysUser).where(SysUser.id.in_(ids)))
+                await db.commit()
+
+
+async def test_registration_ip_rate_limit_429(trusted_proxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "registration_mode", "OPEN")
+    monkeypatch.setattr(settings, "register_ip_rate_limit", 2)
+    sfx = uuid.uuid4().hex[:6]
+    ip = f"10.12.{int(sfx[:2], 16) % 250 + 1}.{int(sfx[2:4], 16) % 250 + 1}"
+    created: list[int] = []
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t/api/v1") as client:
+        try:
+            for i in range(2):
+                resp = await _register(client, ip, username=f"rl{i}_{sfx}")
+                assert resp.status_code == 200, resp.text
+            resp = await _register(client, ip, username=f"rl2_{sfx}")
+            assert resp.status_code == 429, resp.text
+            assert resp.json()["code"] == "REGISTER_RATE_LIMITED"
+            async with open_bypass_session() as db:
+                assert (await db.execute(select(SysUser.id).where(SysUser.username == f"rl2_{sfx}"))).scalar_one_or_none() is None
+                created = list((await db.execute(select(SysUser.id).where(SysUser.username.like(f"rl%_{sfx}")))).scalars().all())
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(created)))
+                await db.execute(delete(SysUser).where(SysUser.username.like(f"rl%_{sfx}")))
+                await db.commit()
+
+
+async def test_admin_promotes_to_multi_domain_and_downgrade_invalidates() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        await _make_user(db, f"promo_{sfx}", project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"), ("ask-plan-qa", "PROJECT_RUNNER")))
+        promo_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"promo_{sfx}"))).scalar_one()
+        bill = await _domain(db, "ask-bill")
+        plan = await _domain(db, "ask-plan")
+        qa_lead = await _role(db, "DOMAIN_QA_LEAD")
+        dev_lead = await _role(db, "DOMAIN_DEV_LEAD")
+        plan_qa = await _project(db, "ask-plan-qa")
+        # 预置一把锁 ask-plan-qa 的项目 PAT，降权后应被吊销
+        raw_pat = "bqb_pat_" + secrets.token_urlsafe(24)
+        db.add(
+            SysApiToken(
+                user_id=promo_id,
+                project_id=plan_qa.id,
+                name="plan-qa",
+                token_prefix=raw_pat[:16],
+                token_hash=hash_api_token(raw_pat),
+                scopes=["case:read"],
+                scope_type="PROJECT",
+            )
+        )
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        token, headers = await _login(client, f"promo_{sfx}")
+        try:
+            admin = await _admin_headers(client)
+            # 一键批量任命为两个业务域的主管
+            resp = await client.put(
+                f"/users/{promo_id}/domain-roles",
+                headers=admin,
+                json={
+                    "assignments": [
+                        {"domain_id": bill.id, "role_id": qa_lead.id},
+                        {"domain_id": plan.id, "role_id": dev_lead.id},
+                    ]
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            detail = resp.json()
+            assert detail["domain_count"] == 2 and detail["project_count"] == 2
+            assert {(d["domain_code"], d["role_code"]) for d in detail["domains"]} == {("ask-bill", "DOMAIN_QA_LEAD"), ("ask-plan", "DOMAIN_DEV_LEAD")}
+            # 升权零中断：旧 JWT 仍有效，并立即解锁多项目总览视角
+            me = await client.get("/auth/me", headers=headers)
+            assert me.status_code == 200
+            ws = await client.get("/workspaces/my", headers=headers)
+            assert ws.status_code == 200
+            assert {d["domain"]["code"] for d in ws.json()["domains"]} == {"ask-bill", "ask-plan"}
+            assert ws.json()["has_domain_role"] is True
+            # 无 domain:manage 权限者不能提拔
+            _, plain = await _login(client, f"promo_{sfx}")
+            resp = await client.put(f"/users/{promo_id}/domain-roles", headers=plain, json={"assignments": []})
+            assert resp.status_code == 403
+            # 降权：移除 ask-plan 域角色 → token_version 递增（旧 JWT 401）+ 失效项目 PAT 吊销
+            resp = await client.put(
+                f"/users/{promo_id}/domain-roles",
+                headers=admin,
+                json={"assignments": [{"domain_id": bill.id, "role_id": qa_lead.id}]},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["domain_count"] == 1
+            assert (await client.get("/auth/me", headers=headers)).status_code == 401
+            async with open_bypass_session() as db:
+                pat = (await db.execute(select(SysApiToken).where(SysApiToken.user_id == promo_id))).scalar_one()
+                # ask-plan-qa 仍是直属成员（RUNNER），因此 PAT 仍有效；移除直属成员后应被吊销
+                assert pat.revoked_at is None
+                await db.execute(delete(ProjectMember).where(ProjectMember.user_id == promo_id, ProjectMember.project_id == plan_qa.id))
+                await db.commit()
+            resp = await client.put(
+                f"/users/{promo_id}/domain-roles",
+                headers=admin,
+                json={"assignments": [{"domain_id": bill.id, "role_id": qa_lead.id}]},
+            )
+            assert resp.status_code == 200
+            async with open_bypass_session() as db:
+                pat = (await db.execute(select(SysApiToken).where(SysApiToken.user_id == promo_id))).scalar_one()
+                assert pat.revoked_at is not None
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(SysApiToken).where(SysApiToken.user_id == promo_id))
+                await db.execute(delete(ProjectMember).where(ProjectMember.user_id == promo_id))
+                await db.execute(delete(DomainMember).where(DomainMember.user_id == promo_id))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == promo_id))
+                await db.execute(delete(SysUser).where(SysUser.id == promo_id))
                 await db.commit()

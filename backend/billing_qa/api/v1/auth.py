@@ -26,6 +26,9 @@ from billing_qa.models.user import SysUser
 from billing_qa.schemas.auth import (
     ChangePasswordRequest,
     LoginRequest,
+    RegisterRequest,
+    RegisterResponse,
+    RegistrationConfigOut,
     TokenResponse,
     UserInfo,
     UserProfile,
@@ -161,6 +164,89 @@ async def login(
             result.permissions,
             result.must_change_password,
         ),
+    )
+
+
+@router.get("/registration-config", response_model=RegistrationConfigOut, summary="自助注册配置（公开）")
+async def registration_config() -> RegistrationConfigOut:
+    """ARCH-001 §6.1：仅返回注册模式与密码规则，绝不暴露敏感配置。"""
+    from billing_qa.core.security import PASSWORD_MAX_BYTES, PASSWORD_MIN_LENGTH
+    from billing_qa.services.auth.service import normalized_registration_mode
+
+    mode = normalized_registration_mode()
+    return RegistrationConfigOut(
+        mode=mode,
+        password_min_length=PASSWORD_MIN_LENGTH,
+        password_max_bytes=PASSWORD_MAX_BYTES,
+        invite_required=mode == "INVITE_ONLY",
+    )
+
+
+@router.post("/register", response_model=RegisterResponse, summary="自助注册（IP 限流）")
+async def register(
+    payload: RegisterRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> RegisterResponse:
+    """自助注册：强绑 PLATFORM_MEMBER；支持携带邀请码同事务原子入组；审计不落明文密码 / 邀请码。"""
+    from billing_qa.core.security import PASSWORD_MIN_LENGTH
+    from billing_qa.services.auth.service import register_user
+
+    ip, user_agent, path = _request_meta(request)
+    if not await control_store.rate_limit_allowed(
+        "register",
+        ip,
+        limit=settings.register_ip_rate_limit,
+        window_seconds=settings.register_ip_window_seconds,
+    ):
+        add_audit(
+            db,
+            actor=None,
+            actor_username=payload.username,
+            action="auth.register_rate_limited",
+            resource="auth",
+            detail={"ip": ip},
+            success=False,
+            ip=ip,
+            user_agent=user_agent,
+            method="POST",
+            path=path,
+            status_code=429,
+        )
+        await db.commit()
+        raise AppError("注册请求过于频繁，请稍后再试", code="REGISTER_RATE_LIMITED", status_code=429)
+    await control_store.rate_limit_hit(
+        "register", ip, window_seconds=settings.register_ip_window_seconds
+    )
+    user, roles, pending = await register_user(
+        db,
+        username=payload.username,
+        display_name=payload.display_name,
+        email=payload.email,
+        phone=payload.phone,
+        password=payload.password,
+        invite_code=payload.invite_code,
+        ip=ip,
+        user_agent=user_agent,
+        path=path,
+    )
+    if pending:
+        return RegisterResponse(
+            status="PENDING",
+            username=user.username,
+            message="账号已创建，等待管理员审批后方可登录",
+        )
+    role_codes = frozenset(role.code for role in roles)
+    token, expires_in = create_access_token(user.id, user.username, user.token_version)
+    return RegisterResponse(
+        status="ACTIVE",
+        access_token=token,
+        expires_in=expires_in,
+        username=user.username,
+        user=_profile(
+            user.id, user.username, user.display_name, role_codes, frozenset(), False
+        ),
+        message="注册成功",
     )
 
 
