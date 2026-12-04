@@ -27,8 +27,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import AppError, ForbiddenError, ValidationError
 from billing_qa.db.session import temporary_bypass_rls
-from billing_qa.models.user import SysRole
-from billing_qa.models.workspace import AgentDomain, Project, ProjectMember
+from billing_qa.models.user import SysPermission, SysRole, sys_role_permission
+from billing_qa.models.workspace import AgentDomain, DomainMember, Project, ProjectMember
 
 AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
 VALID_SCOPES: frozenset[str] = frozenset({"STAGE", "DOMAIN", "PLATFORM"})
@@ -70,19 +70,64 @@ async def scope_write_context(
     yield
 
 
+_QA_MAINTENANCE_PERMS: frozenset[str] = frozenset(
+    {"env:manage_shared", "capability:write", "caliber:write"}
+)
+
+
+async def _role_permission_codes(db: AsyncSession, role_id: int, role_code: str) -> frozenset[str]:
+    from billing_qa.core.permissions import PROJECT_ROLE_PERMISSIONS
+
+    codes = (
+        await db.execute(
+            select(SysPermission.code)
+            .join(sys_role_permission, sys_role_permission.c.permission_id == SysPermission.id)
+            .where(sys_role_permission.c.role_id == role_id)
+        )
+    ).scalars().all()
+    if codes:
+        return frozenset(codes)
+    return PROJECT_ROLE_PERMISSIONS.get(role_code, frozenset())
+
+
 async def can_manage_domain_assets(
     db: AsyncSession, user: CurrentUser, domain_id: int
 ) -> bool:
-    """DOMAIN 资产写权限：平台管理员或同域 QA 阶段的 OWNER / MAINTAINER。"""
+    """DOMAIN 资产写权限（ARCH-001 §3.3，彻底清除角色名硬编码）。
+
+    满足任一即可：
+    1. 平台管理员（非 PAT）；
+    2. 在该业务域持有 ``domain:asset_write`` 的活跃 ``DomainMember``（含自定义域角色）；
+    3. 在该域 QA 阶段项目持有「QA 维护权限集合」的活跃项目角色
+       （``env:manage_shared`` + ``capability:write`` + ``caliber:write``，内置 OWNER/MAINTAINER 及
+       等价自定义角色均满足）。
+    """
     from billing_qa.core.authz import is_platform_admin
 
     if user.is_pat:
         return False
     if is_platform_admin(user):
         return True
-    rows = (
+
+    membership = (
         await db.execute(
-            select(SysRole.code)
+            select(SysRole.id, SysRole.code, SysRole.status)
+            .join(DomainMember, DomainMember.role_id == SysRole.id)
+            .where(
+                DomainMember.domain_id == domain_id,
+                DomainMember.user_id == user.id,
+                SysRole.scope == "DOMAIN",
+            )
+        )
+    ).first()
+    if membership is not None and membership[2] == "ACTIVE":
+        domain_perms = await _role_permission_codes(db, int(membership[0]), str(membership[1]))
+        if "domain:asset_write" in domain_perms:
+            return True
+
+    qa_rows = (
+        await db.execute(
+            select(SysRole.id, SysRole.code, SysRole.status)
             .join(ProjectMember, ProjectMember.role_id == SysRole.id)
             .join(Project, Project.id == ProjectMember.project_id)
             .join(AgentDomain, AgentDomain.id == Project.domain_id)
@@ -91,12 +136,63 @@ async def can_manage_domain_assets(
                 Project.stage == "QA",
                 Project.is_active.is_(True),
                 AgentDomain.is_active.is_(True),
-                SysRole.status == "ACTIVE",
                 ProjectMember.user_id == user.id,
+                SysRole.scope == "PROJECT",
             )
         )
-    ).scalars().all()
-    return any(code in {"PROJECT_OWNER", "PROJECT_MAINTAINER"} for code in rows)
+    ).all()
+    for role_id, role_code, status in qa_rows:
+        if status != "ACTIVE":
+            continue
+        perms = await _role_permission_codes(db, int(role_id), str(role_code))
+        if _QA_MAINTENANCE_PERMS.issubset(perms):
+            return True
+    return False
+
+
+async def can_reveal_asset_secret_async(
+    db: AsyncSession, user: CurrentUser, asset: Any, required_perm: str
+) -> bool:
+    """:func:`can_reveal_asset_secret` 的异步封装：自动预计算本域 ``domain:asset_write``。"""
+    domain_can_write: bool | None = None
+    if getattr(asset, "scope_type", None) == "DOMAIN" and asset.domain_id is not None:
+        domain_can_write = await can_manage_domain_assets(db, user, int(asset.domain_id))
+    return can_reveal_asset_secret(
+        user, asset, required_perm, domain_can_write=domain_can_write
+    )
+
+
+def can_reveal_asset_secret(
+    user: CurrentUser,
+    asset: Any,
+    required_perm: str,
+    *,
+    domain_can_write: bool | None = None,
+) -> bool:
+    """作用域感知的敏感字段解密门禁（ARCH-001 §5.2 第 1/2 处漏洞根治）。
+
+    - ``PLATFORM`` 资产密钥：仅 ``SYSTEM_ADMIN``（非令牌）可解密；
+    - ``DOMAIN`` 资产密钥：仅 ``SYSTEM_ADMIN`` 或本域 ``domain:asset_write`` 持有者（且持 ``required_perm``）；
+    - ``STAGE`` 资产密钥：按项目权限控制（持 ``required_perm``）。
+
+    ``domain_can_write`` 为可选的预计算结果（避免重复查库）；为 ``None`` 时仅凭调用方
+    已校验的 ``required_perm`` 与作用域判定，``DOMAIN`` 需要显式传入 ``True`` 才放行。
+    任何令牌（PROJECT / USER / GLOBAL）一律不得解密密钥。
+    """
+    if user.is_pat:
+        return False
+    from billing_qa.core.authz import effective_permissions, is_platform_admin
+
+    if is_platform_admin(user):
+        return True
+    if required_perm not in effective_permissions(user):
+        return False
+    scope = getattr(asset, "scope_type", None)
+    if scope == "PLATFORM":
+        return False
+    if scope == "DOMAIN":
+        return bool(domain_can_write)
+    return scope != "PLATFORM"
 
 
 async def _ensure_existing_scope_writable(

@@ -80,6 +80,7 @@ class PermissionCode(StrEnum):
     PROJECT_MANAGE = "project:manage"
     PROJECT_MEMBERS_MANAGE = "project:members:manage"
     PROJECT_TOKENS_MANAGE = "project:tokens:manage"
+    PROJECT_TOKENS_SELF = "project:tokens:self"
     ENV_MANAGE_SHARED = "env:manage_shared"
     CASE_FLOW_PULL = "case_flow:pull"
     CASE_FLOW_PROMOTE_SUBMIT = "case_flow:promote_submit"
@@ -87,6 +88,21 @@ class PermissionCode(StrEnum):
     CASE_TIER_GOLDEN = "case:tier_golden"
     OPS_WORKERS_READ = "ops:workers:read"
     OPS_WORKERS_DRAIN = "ops:workers:drain"
+    # ---- ARCH-001 §3.1 平台级新增 ----
+    DOMAIN_MANAGE = "domain:manage"
+    OPS_PLATFORM_READ = "ops:platform:read"
+    OPS_CLEANUP = "ops:cleanup"
+    # ---- ARCH-001 §3.1 业务域级 ----
+    DOMAIN_READ = "domain:read"
+    DOMAIN_MEMBERS_MANAGE = "domain:members:manage"
+    DOMAIN_PROJECTS_MANAGE = "domain:projects:manage"
+    DOMAIN_ASSET_WRITE = "domain:asset_write"
+
+
+#: 权限作用域常量（与 models.enums.PermissionScope 对齐，避免 core 依赖 models）
+SCOPE_PLATFORM = "PLATFORM"
+SCOPE_DOMAIN = "DOMAIN"
+SCOPE_PROJECT = "PROJECT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +113,7 @@ class PermissionDef:
     action: str
     description: str
     sort: int
+    scope: str = SCOPE_PROJECT
 
 
 def _p(
@@ -106,8 +123,9 @@ def _p(
     action: str,
     description: str,
     sort: int,
+    scope: str = SCOPE_PROJECT,
 ) -> PermissionDef:
-    return PermissionDef(code.value, name, module, action, description, sort)
+    return PermissionDef(code.value, name, module, action, description, sort, scope)
 
 
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
@@ -156,15 +174,15 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.CANDIDATE_READ, "查看候选池", "candidate", "read", "查看用例候选", 900),
     _p(PermissionCode.CANDIDATE_TRIAGE, "候选池分诊", "candidate", "triage", "标记候选状态", 901),
     _p(PermissionCode.CANDIDATE_PROMOTE, "候选转正", "candidate", "promote", "将候选转成正式用例", 902),
-    _p(PermissionCode.GRADER_RUN, "判分器自检", "grader", "run", "执行判分器自检", 1000),
+    _p(PermissionCode.GRADER_RUN, "判分器自检", "grader", "run", "执行判分器自检", 1000, SCOPE_PLATFORM),
     _p(PermissionCode.STATS_READ, "查看运营统计", "stats", "read", "查看看板与统计", 1100),
-    _p(PermissionCode.USER_READ, "查看用户", "user", "read", "查看账号列表与详情", 1200),
-    _p(PermissionCode.USER_WRITE, "管理用户", "user", "write", "创建、编辑、禁用账号", 1201),
-    _p(PermissionCode.USER_RESET_PASSWORD, "重置密码", "user", "reset_password", "重置用户密码", 1202),
-    _p(PermissionCode.ROLE_READ, "查看角色", "role", "read", "查看角色与权限", 1300),
-    _p(PermissionCode.ROLE_WRITE, "管理角色", "role", "write", "创建、修改角色与权限", 1301),
-    _p(PermissionCode.ROLE_ASSIGN, "分配角色", "role", "assign", "给用户分配角色", 1302),
-    _p(PermissionCode.AUDIT_READ, "查看审计日志", "audit", "read", "查看登录与操作审计", 1400),
+    _p(PermissionCode.USER_READ, "查看用户", "user", "read", "查看账号列表与详情", 1200, SCOPE_PLATFORM),
+    _p(PermissionCode.USER_WRITE, "管理用户", "user", "write", "创建、编辑、禁用账号", 1201, SCOPE_PLATFORM),
+    _p(PermissionCode.USER_RESET_PASSWORD, "重置密码", "user", "reset_password", "重置用户密码", 1202, SCOPE_PLATFORM),
+    _p(PermissionCode.ROLE_READ, "查看角色", "role", "read", "查看角色与权限", 1300, SCOPE_PLATFORM),
+    _p(PermissionCode.ROLE_WRITE, "管理角色", "role", "write", "创建、修改角色与权限", 1301, SCOPE_PLATFORM),
+    _p(PermissionCode.ROLE_ASSIGN, "分配角色", "role", "assign", "给用户分配角色", 1302, SCOPE_PLATFORM),
+    _p(PermissionCode.AUDIT_READ, "查看审计日志", "audit", "read", "查看登录与操作审计", 1400, SCOPE_PLATFORM),
     _p(PermissionCode.MAINTENANCE_READ, "查看数据治理", "maintenance", "read", "查看库容、保留策略与清理记录", 1500),
     _p(PermissionCode.MAINTENANCE_WRITE, "执行数据清理", "maintenance", "write", "预览或执行数据清理", 1501),
     _p(PermissionCode.PROJECT_READ, "查看项目", "project", "read", "查看所属项目与项目内资源", 1600),
@@ -182,8 +200,16 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "管理项目令牌",
         "project",
         "tokens:manage",
-        "签发与吊销项目级 API Token",
+        "签发与吊销项目全员 API Token",
         1603,
+    ),
+    _p(
+        PermissionCode.PROJECT_TOKENS_SELF,
+        "签发本人令牌",
+        "project",
+        "tokens:self",
+        "签发与吊销本人单项目 / 个人多项目 API Token",
+        1604,
     ),
     _p(
         PermissionCode.ENV_MANAGE_SHARED,
@@ -191,16 +217,16 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "environment",
         "manage_shared",
         "创建/修改 QA 共享基准环境",
-        1604,
+        1605,
     ),
-    _p(PermissionCode.CASE_FLOW_PULL, "拉取测试用例", "case_flow", "pull", "从同域 QA 拉取用例子集", 1605),
+    _p(PermissionCode.CASE_FLOW_PULL, "拉取测试用例", "case_flow", "pull", "从同域 QA 拉取用例子集", 1606),
     _p(
         PermissionCode.CASE_FLOW_PROMOTE_SUBMIT,
         "提交用例晋级",
         "case_flow",
         "promote_submit",
         "向同域 QA 提交用例晋级",
-        1606,
+        1607,
     ),
     _p(
         PermissionCode.CASE_FLOW_PROMOTE_APPROVE,
@@ -208,7 +234,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "case_flow",
         "promote_approve",
         "审核并合入用例晋级单",
-        1607,
+        1608,
     ),
     _p(
         PermissionCode.CASE_TIER_GOLDEN,
@@ -216,7 +242,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "case",
         "tier_golden",
         "在 QA 空间标记/取消黄金用例",
-        1608,
+        1609,
     ),
     _p(
         PermissionCode.OPS_WORKERS_READ,
@@ -224,7 +250,8 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "ops",
         "workers:read",
         "查看在线与排空中 Worker",
-        1609,
+        1610,
+        SCOPE_PLATFORM,
     ),
     _p(
         PermissionCode.OPS_WORKERS_DRAIN,
@@ -232,7 +259,73 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "ops",
         "workers:drain",
         "触发 Worker 软排空",
-        1610,
+        1611,
+        SCOPE_PLATFORM,
+    ),
+    # ---- ARCH-001 §3.1 平台级新增 ----
+    _p(
+        PermissionCode.DOMAIN_MANAGE,
+        "全局领域治理",
+        "domain",
+        "manage",
+        "全平台业务域管理、审批新业务域注册申请、跨用户一键分配多领域角色",
+        1700,
+        SCOPE_PLATFORM,
+    ),
+    _p(
+        PermissionCode.OPS_PLATFORM_READ,
+        "平台运维观测",
+        "ops",
+        "platform:read",
+        "全平台健康 / 存储总览等平台级只读运维观测",
+        1701,
+        SCOPE_PLATFORM,
+    ),
+    _p(
+        PermissionCode.OPS_CLEANUP,
+        "全平台清理",
+        "ops",
+        "cleanup",
+        "全平台跨租户数据清理",
+        1702,
+        SCOPE_PLATFORM,
+    ),
+    # ---- ARCH-001 §3.1 业务域级 ----
+    _p(
+        PermissionCode.DOMAIN_READ,
+        "查看所属业务域",
+        "domain",
+        "read",
+        "查看所负责业务域的元信息、成员与项目",
+        1800,
+        SCOPE_DOMAIN,
+    ),
+    _p(
+        PermissionCode.DOMAIN_MEMBERS_MANAGE,
+        "管理域成员",
+        "domain",
+        "members:manage",
+        "管理本域成员、审批入组/晋升申请、签发域邀请码",
+        1801,
+        SCOPE_DOMAIN,
+    ),
+    _p(
+        PermissionCode.DOMAIN_PROJECTS_MANAGE,
+        "管理域项目",
+        "domain",
+        "projects:manage",
+        "调整本域 DEV/QA 项目配置",
+        1802,
+        SCOPE_DOMAIN,
+    ),
+    _p(
+        PermissionCode.DOMAIN_ASSET_WRITE,
+        "维护域共享资产",
+        "domain",
+        "asset_write",
+        "维护本域 L2 共享资产（Prompt / 口径 / 模型 / 数据源 / 能力）",
+        1803,
+        SCOPE_DOMAIN,
     ),
 )
 
@@ -250,6 +343,9 @@ class BuiltinRole:
     is_system: bool
     permissions: frozenset[str]
     scope: str = "PLATFORM"
+    # 仅 scope='DOMAIN' 使用：派生 DEV / QA 阶段的项目角色编码；None 表示无权进入该阶段
+    dev_role_code: str | None = None
+    qa_role_code: str | None = None
 
 
 _ALL = ALL_PERMISSION_CODES
@@ -265,7 +361,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="PLATFORM_AUDITOR",
         name="平台审计员",
-        description="只读查看审计日志、账号与角色、Worker 池状态",
+        description="只读查看全平台审计日志、账号与角色、Worker 池与平台运维观测",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(
@@ -274,13 +370,14 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.USER_READ.value,
                 PermissionCode.ROLE_READ.value,
                 PermissionCode.OPS_WORKERS_READ.value,
+                PermissionCode.OPS_PLATFORM_READ.value,
             }
         ),
     ),
     BuiltinRole(
         code="PLATFORM_MEMBER",
         name="普通平台成员",
-        description="新建账号默认角色；业务权限完全来源于项目成员角色",
+        description="新建账号默认角色；内置锁定为空权限底座，业务权限完全来源于领域/项目成员角色",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(),
@@ -324,7 +421,7 @@ _PROJECT_RUNNER_PERMS = _PROJECT_READ_PERMS | frozenset(
         PermissionCode.CAPABILITY_EXECUTE.value,
         PermissionCode.CANDIDATE_TRIAGE.value,
         PermissionCode.CANDIDATE_PROMOTE.value,
-        PermissionCode.PROJECT_TOKENS_MANAGE.value,
+        PermissionCode.PROJECT_TOKENS_SELF.value,
         PermissionCode.CASE_FLOW_PULL.value,
         PermissionCode.CASE_FLOW_PROMOTE_SUBMIT.value,
     }
@@ -383,7 +480,7 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="PROJECT_RUNNER",
         name="项目执行者",
-        description="用例/环境/任务/执行读写运行与晋级提交",
+        description="用例/环境/任务/执行读写运行与晋级提交，仅可签发本人令牌",
         data_scope="ALL",
         is_system=True,
         permissions=_PROJECT_RUNNER_PERMS,
@@ -400,33 +497,104 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
 )
 
-_BUILTIN_ROLES = (*_BUILTIN_ROLES, *_PROJECT_ROLES)
+_DOMAIN_ROLES: tuple[BuiltinRole, ...] = (
+    BuiltinRole(
+        code="DOMAIN_OWNER",
+        name="领域负责人",
+        description="所辖业务域治理：成员、项目、共享资产；DEV/QA 均派生为项目负责人",
+        data_scope="ALL",
+        is_system=True,
+        permissions=frozenset(
+            {
+                PermissionCode.DOMAIN_READ.value,
+                PermissionCode.DOMAIN_MEMBERS_MANAGE.value,
+                PermissionCode.DOMAIN_PROJECTS_MANAGE.value,
+                PermissionCode.DOMAIN_ASSET_WRITE.value,
+            }
+        ),
+        scope=SCOPE_DOMAIN,
+        dev_role_code="PROJECT_OWNER",
+        qa_role_code="PROJECT_OWNER",
+    ),
+    BuiltinRole(
+        code="DOMAIN_QA_LEAD",
+        name="测试主管",
+        description="所辖多域 QA 全权 + 域共享标准维护 + DEV 只读观测",
+        data_scope="ALL",
+        is_system=True,
+        permissions=frozenset(
+            {
+                PermissionCode.DOMAIN_READ.value,
+                PermissionCode.DOMAIN_ASSET_WRITE.value,
+            }
+        ),
+        scope=SCOPE_DOMAIN,
+        dev_role_code="PROJECT_VIEWER",
+        qa_role_code="PROJECT_OWNER",
+    ),
+    BuiltinRole(
+        code="DOMAIN_DEV_LEAD",
+        name="开发主管",
+        description="所辖多域 DEV 全权 + QA 回归报告只读观测",
+        data_scope="ALL",
+        is_system=True,
+        permissions=frozenset({PermissionCode.DOMAIN_READ.value}),
+        scope=SCOPE_DOMAIN,
+        dev_role_code="PROJECT_OWNER",
+        qa_role_code="PROJECT_VIEWER",
+    ),
+    BuiltinRole(
+        code="DOMAIN_VIEWER",
+        name="领域观察者",
+        description="跨关注领域只读看数",
+        data_scope="ALL",
+        is_system=True,
+        permissions=frozenset({PermissionCode.DOMAIN_READ.value}),
+        scope=SCOPE_DOMAIN,
+        dev_role_code="PROJECT_VIEWER",
+        qa_role_code="PROJECT_VIEWER",
+    ),
+)
+
+_BUILTIN_ROLES = (*_BUILTIN_ROLES, *_PROJECT_ROLES, *_DOMAIN_ROLES)
 
 BUILTIN_ROLES: tuple[BuiltinRole, ...] = _BUILTIN_ROLES
 BUILTIN_ROLE_CODES: frozenset[str] = frozenset(r.code for r in BUILTIN_ROLES)
 SYSTEM_ADMIN_CODE = "SYSTEM_ADMIN"
 DEFAULT_PLATFORM_ROLE_CODE = "PLATFORM_MEMBER"
+PLATFORM_AUDITOR_CODE = "PLATFORM_AUDITOR"
 PROJECT_ROLE_CODES: frozenset[str] = frozenset(r.code for r in _PROJECT_ROLES)
-PLATFORM_ONLY_PERMISSIONS: frozenset[str] = frozenset(
-    {
-        "user:read",
-        "user:write",
-        "user:reset_password",
-        "role:read",
-        "role:write",
-        "role:assign",
-        "audit:read",
-        "grader:run",
-        "ops:workers:read",
-        "ops:workers:drain",
-    }
+DOMAIN_ROLE_CODES: frozenset[str] = frozenset(r.code for r in _DOMAIN_ROLES)
+#: 三层作用域权限码（互斥）
+PLATFORM_PERMISSION_CODES: frozenset[str] = frozenset(
+    p.code for p in PERMISSION_CATALOG if p.scope == SCOPE_PLATFORM
 )
-PAT_FORBIDDEN_PERMISSIONS: frozenset[str] = PLATFORM_ONLY_PERMISSIONS | frozenset(
+DOMAIN_PERMISSION_CODES: frozenset[str] = frozenset(
+    p.code for p in PERMISSION_CATALOG if p.scope == SCOPE_DOMAIN
+)
+PROJECT_PERMISSION_CODES: frozenset[str] = frozenset(
+    p.code for p in PERMISSION_CATALOG if p.scope == SCOPE_PROJECT
+)
+SCOPE_PERMISSION_CODES: dict[str, frozenset[str]] = {
+    SCOPE_PLATFORM: PLATFORM_PERMISSION_CODES,
+    SCOPE_DOMAIN: DOMAIN_PERMISSION_CODES,
+    SCOPE_PROJECT: PROJECT_PERMISSION_CODES,
+}
+PLATFORM_ONLY_PERMISSIONS: frozenset[str] = PLATFORM_PERMISSION_CODES
+#: 任何 PAT / USER 令牌都绝不可携带的权限：全部平台级 + 全部业务域级治理 + 项目管理特权
+PAT_FORBIDDEN_PERMISSIONS: frozenset[str] = PLATFORM_PERMISSION_CODES | DOMAIN_PERMISSION_CODES | frozenset(
     {"project:manage", "project:members:manage", "project:tokens:manage"}
 )
+#: 兼容旧引用：平台接口需独立保留在 CurrentUser.platform_permissions 中的权限集合
 PROJECT_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     r.code: r.permissions for r in _PROJECT_ROLES
 }
+DOMAIN_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    r.code: r.permissions for r in _DOMAIN_ROLES
+}
+DOMAIN_ROLE_CODES_REQUIRING_APPROVAL: frozenset[str] = frozenset(
+    {"DOMAIN_OWNER", "DOMAIN_QA_LEAD", "DOMAIN_DEV_LEAD"}
+)
 
 
 def role_default_permissions(code: str) -> frozenset[str]:
@@ -434,6 +602,13 @@ def role_default_permissions(code: str) -> frozenset[str]:
         if role.code == code:
             return role.permissions
     return frozenset()
+
+
+def builtin_role(code: str) -> BuiltinRole | None:
+    for role in BUILTIN_ROLES:
+        if role.code == code:
+            return role
+    return None
 
 
 def permission_modules() -> list[str]:

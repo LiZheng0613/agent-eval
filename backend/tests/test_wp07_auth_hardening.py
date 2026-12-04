@@ -370,17 +370,45 @@ async def test_record_mutation_audit_writes_row(monkeypatch: pytest.MonkeyPatch)
 # P3-06 运维权限码 / P3-07 健康与文档
 # ---------------------------------------------------------------------- #
 def test_ops_permission_helper_honours_permission_codes() -> None:
-    from billing_qa.core.permissions import PermissionCode
+    """ARCH-001 §5.2：平台运维接口改用 require_platform_permission（仅看 platform_permissions，PAT 恒拒绝）。"""
+    from billing_qa.core.authz import has_platform_permission
+    from billing_qa.core.context import CurrentUser
 
-    admin = SimpleNamespace(roles=["SYSTEM_ADMIN"], permissions=frozenset(), is_admin=True, is_pat=False)
-    assert ops_api._require_ops_permission(admin, PermissionCode.OPS_WORKERS_READ) is None
-    auditor = SimpleNamespace(
-        roles=["PLATFORM_AUDITOR"], permissions={"ops:workers:read"}, is_admin=False, is_pat=False
+    admin = CurrentUser(
+        id=1, username="admin", display_name="admin", roles=frozenset({"SYSTEM_ADMIN"}),
+        permissions=frozenset(), platform_permissions=frozenset({"ops:workers:read", "ops:workers:drain"}),
+        is_admin=True, is_pat=False,
     )
-    assert ops_api._require_ops_permission(auditor, PermissionCode.OPS_WORKERS_READ) is None
-    with pytest.raises(Exception) as captured:
-        ops_api._require_ops_permission(auditor, PermissionCode.OPS_WORKERS_DRAIN)
-    assert getattr(captured.value, "status_code", None) == 403
+    assert has_platform_permission(admin, "ops:workers:read") is True
+    auditor = CurrentUser(
+        id=2, username="auditor", display_name="auditor", roles=frozenset({"PLATFORM_AUDITOR"}),
+        permissions=frozenset({"ops:workers:read", "ops:platform:read"}),
+        platform_permissions=frozenset({"ops:workers:read", "ops:platform:read"}),
+        is_admin=False, is_pat=False,
+    )
+    assert has_platform_permission(auditor, "ops:workers:read") is True
+    assert has_platform_permission(auditor, "ops:workers:drain") is False
+    # 项目成员即便在项目上下文拿到 maintenance:* 权限，也不在 platform_permissions 中，恒拒绝
+    project_member = CurrentUser(
+        id=3, username="pm", display_name="pm", roles=frozenset({"PLATFORM_MEMBER"}),
+        permissions=frozenset({"maintenance:read", "maintenance:write", "ops:platform:read"}),
+        platform_permissions=frozenset(),
+        is_admin=False, is_pat=False,
+    )
+    assert has_platform_permission(project_member, "ops:platform:read") is False
+    # PROJECT / USER 令牌恒拒绝；超管全局令牌按 scopes 收敛后的平台权限放行
+    pat = CurrentUser(
+        id=4, username="pat", display_name="pat", roles=frozenset(), permissions=frozenset({"ops:workers:read"}),
+        platform_permissions=frozenset({"ops:workers:read"}), is_admin=False, is_pat=True,
+    )
+    assert has_platform_permission(pat, "ops:workers:read") is False
+    adm = CurrentUser(
+        id=5, username="adm", display_name="adm", roles=frozenset({"SYSTEM_ADMIN"}), permissions=frozenset(),
+        platform_permissions=frozenset({"ops:workers:read"}), is_admin=True, is_pat=True,
+        is_global_admin_token=True, token_scopes=frozenset({"ops:workers:read"}),
+    )
+    assert has_platform_permission(adm, "ops:workers:read") is True
+    assert has_platform_permission(adm, "ops:cleanup") is False
 
 
 async def test_public_health_hides_component_details(monkeypatch: pytest.MonkeyPatch) -> None:

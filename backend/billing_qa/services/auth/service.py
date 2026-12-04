@@ -29,6 +29,7 @@ from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
     DEFAULT_PLATFORM_ROLE_CODE,
     PERMISSION_BY_CODE,
+    PLATFORM_AUDITOR_CODE,
     SYSTEM_ADMIN_CODE,
 )
 from billing_qa.core.search import keyword_condition
@@ -47,6 +48,12 @@ from billing_qa.models.user import (
     SysUser,
     sys_role_permission,
     sys_user_role,
+)
+from billing_qa.models.workspace import (
+    DomainMember,
+    ProjectInvite,
+    ProjectJoinRequest,
+    ProjectMember,
 )
 from billing_qa.services.auth.seed import sync_auth_seed
 
@@ -810,16 +817,58 @@ async def change_password(
     return user
 
 
-async def role_counts(db: AsyncSession) -> tuple[dict[int, int], dict[int, int]]:
-    user_counts = dict(
+@dataclass(slots=True)
+class RoleUsage:
+    """角色真实人数统计（ARCH-001 §3.3）：按作用域分表统计。"""
+
+    user_counts: dict[int, int]
+    seat_counts: dict[int, int]
+    permission_counts: dict[int, int]
+
+    def of(self, role: SysRole) -> tuple[int, int, int]:
+        return (
+            self.user_counts.get(role.id, 0),
+            self.seat_counts.get(role.id, 0),
+            self.permission_counts.get(role.id, 0),
+        )
+
+
+async def role_usage(db: AsyncSession) -> RoleUsage:
+    """PLATFORM 查 sys_user_role；DOMAIN 查 domain_member；PROJECT 查 project_member。
+
+    ``user_counts`` 为去重人数，``seat_counts`` 为席位数（同一用户可在多个项目/领域占席）。
+    """
+    platform_counts = dict(
         (
             await db.execute(
-                select(sys_user_role.c.role_id, func.count()).group_by(
-                    sys_user_role.c.role_id
-                )
+                select(sys_user_role.c.role_id, func.count(func.distinct(sys_user_role.c.user_id)))
+                .group_by(sys_user_role.c.role_id)
             )
         ).all()
     )
+    domain_rows = (
+        await db.execute(
+            select(
+                DomainMember.role_id,
+                func.count(func.distinct(DomainMember.user_id)),
+                func.count(DomainMember.id),
+            ).group_by(DomainMember.role_id)
+        )
+    ).all()
+    project_rows = (
+        await db.execute(
+            select(
+                ProjectMember.role_id,
+                func.count(func.distinct(ProjectMember.user_id)),
+                func.count(ProjectMember.id),
+            ).group_by(ProjectMember.role_id)
+        )
+    ).all()
+    user_counts: dict[int, int] = dict(platform_counts)
+    seat_counts: dict[int, int] = dict(platform_counts)
+    for role_id, users, seats in (*domain_rows, *project_rows):
+        user_counts[int(role_id)] = int(users)
+        seat_counts[int(role_id)] = int(seats)
     permission_counts = dict(
         (
             await db.execute(
@@ -829,16 +878,19 @@ async def role_counts(db: AsyncSession) -> tuple[dict[int, int], dict[int, int]]
             )
         ).all()
     )
-    return user_counts, permission_counts
+    return RoleUsage(user_counts, seat_counts, permission_counts)
 
 
-async def list_roles(db: AsyncSession) -> list[tuple[SysRole, int, int]]:
+async def role_counts(db: AsyncSession) -> tuple[dict[int, int], dict[int, int]]:
+    """兼容旧调用：返回 (真实人数, 权限数)。"""
+    usage = await role_usage(db)
+    return usage.user_counts, usage.permission_counts
+
+
+async def list_roles(db: AsyncSession) -> list[tuple[SysRole, int, int, int]]:
     roles = (await db.execute(select(SysRole).order_by(SysRole.id))).scalars().all()
-    user_counts, permission_counts = await role_counts(db)
-    return [
-        (role, user_counts.get(role.id, 0), permission_counts.get(role.id, 0))
-        for role in roles
-    ]
+    usage = await role_usage(db)
+    return [(role, *usage.of(role)) for role in roles]
 
 
 async def role_permission_codes(db: AsyncSession, role_id: int) -> list[str]:
@@ -853,23 +905,75 @@ async def role_permission_codes(db: AsyncSession, role_id: int) -> list[str]:
 
 async def get_role_detail(
     db: AsyncSession, role_id: int
-) -> tuple[SysRole, int, int, list[str]]:
+) -> tuple[SysRole, int, int, int, list[str]]:
     role = await db.get(SysRole, role_id)
     if role is None:
         raise NotFoundError("角色不存在")
-    user_counts, permission_counts = await role_counts(db)
+    usage = await role_usage(db)
     codes = await role_permission_codes(db, role.id)
-    return role, user_counts.get(role.id, 0), permission_counts.get(role.id, 0), codes
+    return role, *usage.of(role), codes
 
 
-async def _validate_permission_codes(db: AsyncSession, codes: list[str]) -> list[SysPermission]:
+async def _validate_permission_codes(
+    db: AsyncSession, codes: list[str], *, scope: str
+) -> list[SysPermission]:
+    """校验权限码存在且全部属于角色作用域（ARCH-001 §3.1 作用域严格隔离）。"""
     if not codes:
         return []
     rows = await db.execute(select(SysPermission).where(SysPermission.code.in_(codes)))
     permissions = list(rows.scalars().all())
     if len({p.code for p in permissions}) != len(set(codes)):
         raise ValidationError("包含不存在的权限码")
+    foreign = sorted(p.code for p in permissions if (p.scope or "PROJECT") != scope)
+    if foreign:
+        raise ValidationError(
+            f"{scope} 作用域的角色不能勾选其他作用域的权限码: {', '.join(foreign)}"
+        )
     return permissions
+
+
+def _normalize_scope(scope: str | None, *, default: str = "PLATFORM") -> str:
+    value = (scope or default).strip().upper()
+    if value not in {"PLATFORM", "DOMAIN", "PROJECT"}:
+        raise ValidationError("角色作用域只能是 PLATFORM / DOMAIN / PROJECT")
+    return value
+
+
+async def _validate_derived_roles(
+    db: AsyncSession, *, scope: str, dev_role_id: int | None, qa_role_id: int | None
+) -> tuple[int | None, int | None]:
+    """仅 DOMAIN 角色可配置派生角色；派生角色必须是活跃的 PROJECT 角色。"""
+    if scope != "DOMAIN":
+        if dev_role_id is not None or qa_role_id is not None:
+            raise ValidationError("仅业务域（DOMAIN）角色可配置 DEV / QA 派生角色")
+        return None, None
+    for label, role_id in (("DEV", dev_role_id), ("QA", qa_role_id)):
+        if role_id is None:
+            continue
+        role = await db.get(SysRole, role_id)
+        if role is None or role.scope != "PROJECT" or role.status != "ACTIVE":
+            raise ValidationError(f"{label} 派生角色必须是活跃的项目（PROJECT）角色")
+    return dev_role_id, qa_role_id
+
+
+async def _bump_token_version_for_role_users(db: AsyncSession, role_id: int) -> None:
+    """降权 / 禁用角色：同步递增持有该角色的全部用户 token_version（三层成员表）。"""
+    affected = select(sys_user_role.c.user_id).where(sys_user_role.c.role_id == role_id)
+    await db.execute(
+        SysUser.__table__.update()
+        .where(SysUser.id.in_(affected))
+        .values(token_version=SysUser.token_version + 1)
+    )
+    for member_model in (DomainMember, ProjectMember):
+        await db.execute(
+            SysUser.__table__.update()
+            .where(
+                SysUser.id.in_(
+                    select(member_model.user_id).where(member_model.role_id == role_id)
+                )
+            )
+            .values(token_version=SysUser.token_version + 1)
+        )
 
 
 async def _ensure_can_manage_role(
@@ -885,6 +989,14 @@ async def _ensure_can_manage_role(
         raise ForbiddenError("不能管理权限范围超过自身的更高权限角色")
 
 
+def _ensure_role_not_locked(role: SysRole, *, action: str) -> None:
+    """锁定内置角色：SYSTEM_ADMIN 不可修改/禁用/删除；PLATFORM_MEMBER 恒为空权限底座。"""
+    if role.code == SYSTEM_ADMIN_CODE and action in {"update", "disable", "delete", "permissions"}:
+        raise ConflictError("系统管理员为内置锁定角色，不能修改、禁用或删除")
+    if role.code == DEFAULT_PLATFORM_ROLE_CODE and action in {"disable", "delete"}:
+        raise ConflictError("普通平台成员为内置锁定角色，不能禁用或删除")
+
+
 async def create_role(
     db: AsyncSession,
     *,
@@ -894,6 +1006,9 @@ async def create_role(
     data_scope: str,
     permission_codes: list[str],
     actor: CurrentUser | None,
+    scope: str | None = None,
+    dev_role_id: int | None = None,
+    qa_role_id: int | None = None,
     ip: str | None = None,
     user_agent: str | None = None,
     path: str | None = None,
@@ -906,8 +1021,16 @@ async def create_role(
         raise ConflictError("角色编码已存在")
     if data_scope != "ALL":
         raise ValidationError("当前版本暂仅支持 ALL 数据范围，ENV/OWN 尚未开放")
+    if code in {SYSTEM_ADMIN_CODE, DEFAULT_PLATFORM_ROLE_CODE, PLATFORM_AUDITOR_CODE}:
+        raise ConflictError("不能创建与内置锁定角色同编码的角色")
+    scope_value = _normalize_scope(scope)
+    dev_id, qa_id = await _validate_derived_roles(
+        db, scope=scope_value, dev_role_id=dev_role_id, qa_role_id=qa_role_id
+    )
     _ensure_can_grant_permissions(actor, permission_codes)
-    permissions = await _validate_permission_codes(db, permission_codes)
+    permissions = await _validate_permission_codes(db, permission_codes, scope=scope_value)
+    if scope_value == "DOMAIN" and dev_id is None and qa_id is None:
+        raise ValidationError("业务域角色至少需要配置一个 DEV 或 QA 派生角色")
     role = SysRole(
         code=code,
         name=name.strip(),
@@ -915,6 +1038,9 @@ async def create_role(
         data_scope=data_scope,
         is_system=False,
         status="ACTIVE",
+        scope=scope_value,
+        dev_role_id=dev_id,
+        qa_role_id=qa_id,
     )
     db.add(role)
     await db.flush()
@@ -931,7 +1057,13 @@ async def create_role(
         action="role.create",
         resource="role",
         resource_id=role.id,
-        detail={"code": role.code, "permissions": permission_codes},
+        detail={
+            "code": role.code,
+            "scope": scope_value,
+            "permissions": permission_codes,
+            "dev_role_id": dev_id,
+            "qa_role_id": qa_id,
+        },
         ip=ip,
         user_agent=user_agent,
         method="POST",
@@ -951,6 +1083,8 @@ async def update_role(
     data_scope: str | None,
     status: str | None,
     actor: CurrentUser | None,
+    dev_role_id: int | None = None,
+    qa_role_id: int | None = None,
     ip: str | None = None,
     user_agent: str | None = None,
     path: str | None = None,
@@ -965,6 +1099,15 @@ async def update_role(
         raise ValidationError("无效的角色状态")
     if role.is_system and status == "DISABLED":
         raise ConflictError("内置角色不能禁用")
+    _ensure_role_not_locked(role, action="disable" if status == "DISABLED" else "update")
+    if (dev_role_id is not None or qa_role_id is not None) and role.scope != "DOMAIN":
+        raise ValidationError("仅业务域（DOMAIN）角色可配置 DEV / QA 派生角色")
+    if role.scope == "DOMAIN" and (dev_role_id is not None or qa_role_id is not None):
+        dev_id, qa_id = await _validate_derived_roles(
+            db, scope="DOMAIN", dev_role_id=dev_role_id, qa_role_id=qa_role_id
+        )
+        role.dev_role_id = dev_id
+        role.qa_role_id = qa_id
     if name is not None:
         role.name = name.strip()
     if description is not None:
@@ -974,17 +1117,7 @@ async def update_role(
     if status is not None:
         role.status = status
         if status == "DISABLED":
-            await db.execute(
-                SysUser.__table__.update()
-                .where(
-                    SysUser.id.in_(
-                        select(sys_user_role.c.user_id).where(
-                            sys_user_role.c.role_id == role.id
-                        )
-                    )
-                )
-                .values(token_version=SysUser.token_version + 1)
-            )
+            await _bump_token_version_for_role_users(db, role.id)
     add_audit(
         db,
         actor=actor,
@@ -992,7 +1125,13 @@ async def update_role(
         action="role.update",
         resource="role",
         resource_id=role.id,
-        detail={"name": role.name, "data_scope": role.data_scope, "status": role.status},
+        detail={
+            "name": role.name,
+            "data_scope": role.data_scope,
+            "status": role.status,
+            "dev_role_id": role.dev_role_id,
+            "qa_role_id": role.qa_role_id,
+        },
         ip=ip,
         user_agent=user_agent,
         method="PATCH",
@@ -1016,11 +1155,17 @@ async def set_role_permissions(
     role = await db.get(SysRole, role_id)
     if role is None:
         raise NotFoundError("角色不存在")
-    if role.code == SYSTEM_ADMIN_CODE:
-        raise ConflictError("系统管理员权限固定为全量，不能修改")
+    _ensure_role_not_locked(role, action="permissions")
+    if role.code == DEFAULT_PLATFORM_ROLE_CODE and permission_codes:
+        raise ConflictError("普通平台成员为内置空权限底座，不能授予业务权限")
     await _ensure_can_manage_role(db, actor, role)
     _ensure_can_grant_permissions(actor, permission_codes)
-    permissions = await _validate_permission_codes(db, permission_codes)
+    permissions = await _validate_permission_codes(
+        db, permission_codes, scope=role.scope or "PLATFORM"
+    )
+    before = set(await role_permission_codes(db, role.id))
+    after = set(permission_codes)
+    downgraded = bool(before - after)
     await db.execute(
         delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id)
     )
@@ -1030,15 +1175,8 @@ async def set_role_permissions(
                 role_id=role.id, permission_id=permission.id
             )
         )
-    await db.execute(
-        SysUser.__table__.update()
-        .where(
-            SysUser.id.in_(
-                select(sys_user_role.c.user_id).where(sys_user_role.c.role_id == role.id)
-            )
-        )
-        .values(token_version=SysUser.token_version + 1)
-    )
+    if downgraded:
+        await _bump_token_version_for_role_users(db, role.id)
     add_audit(
         db,
         actor=actor,
@@ -1046,7 +1184,7 @@ async def set_role_permissions(
         action="role.update_permissions",
         resource="role",
         resource_id=role.id,
-        detail={"permissions": sorted(set(permission_codes))},
+        detail={"permissions": sorted(after), "removed": sorted(before - after)},
         ip=ip,
         user_agent=user_agent,
         method="PUT",
@@ -1054,7 +1192,62 @@ async def set_role_permissions(
         status_code=200,
     )
     await db.commit()
-    return sorted(set(permission_codes))
+    return sorted(after)
+
+
+async def role_reference_summary(db: AsyncSession, role_id: int) -> dict[str, int]:
+    """删除自定义角色前的 6 处引用综合校验（ARCH-001 §3.3）。"""
+    platform_users = (
+        await db.execute(
+            select(func.count()).select_from(sys_user_role).where(
+                sys_user_role.c.role_id == role_id
+            )
+        )
+    ).scalar_one()
+    domain_members = (
+        await db.execute(
+            select(func.count()).select_from(DomainMember).where(DomainMember.role_id == role_id)
+        )
+    ).scalar_one()
+    project_members = (
+        await db.execute(
+            select(func.count()).select_from(ProjectMember).where(
+                ProjectMember.role_id == role_id
+            )
+        )
+    ).scalar_one()
+    derived_by = (
+        await db.execute(
+            select(func.count())
+            .select_from(SysRole)
+            .where(
+                or_(SysRole.dev_role_id == role_id, SysRole.qa_role_id == role_id)
+            )
+        )
+    ).scalar_one()
+    invites = (
+        await db.execute(
+            select(func.count()).select_from(ProjectInvite).where(
+                ProjectInvite.role_id == role_id, ProjectInvite.revoked_at.is_(None)
+            )
+        )
+    ).scalar_one()
+    pending_requests = (
+        await db.execute(
+            select(func.count()).select_from(ProjectJoinRequest).where(
+                ProjectJoinRequest.requested_role_id == role_id,
+                ProjectJoinRequest.status == "PENDING",
+            )
+        )
+    ).scalar_one()
+    return {
+        "platform_users": int(platform_users),
+        "domain_members": int(domain_members),
+        "project_members": int(project_members),
+        "derived_by_roles": int(derived_by),
+        "active_invites": int(invites),
+        "pending_requests": int(pending_requests),
+    }
 
 
 async def delete_role(
@@ -1072,15 +1265,12 @@ async def delete_role(
     if role.is_system:
         raise ConflictError("内置角色不能删除")
     await _ensure_can_manage_role(db, actor, role)
-    user_count = (
-        await db.execute(
-            select(func.count()).select_from(sys_user_role).where(
-                sys_user_role.c.role_id == role.id
-            )
+    references = await role_reference_summary(db, role.id)
+    if any(references.values()):
+        raise ConflictError(
+            "角色仍被引用，不能删除: "
+            + ", ".join(f"{key}={value}" for key, value in references.items() if value)
         )
-    ).scalar_one()
-    if user_count:
-        raise ConflictError("角色仍有关联用户，不能删除")
     await db.execute(delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id))
     await db.delete(role)
     add_audit(
@@ -1133,18 +1323,14 @@ async def list_audit_logs(
     if date_to is not None:
         filters.append(SysAuditLog.created_at <= date_to)
     if project_id is not None or domain_id is not None:
-        # 与通知口径一致：当前项目流水 + 同业务域共享事件 + 平台级事件。
+        # ARCH-001 §5.2 第 4 处漏洞：项目审计只返回「当前项目流水 + 同业务域共享事件」，
+        # 彻底移除无条件混入平台全局日志（project_id IS NULL AND domain_id IS NULL）的越权逻辑。
         visibility = []
         if project_id is not None:
             visibility.append(SysAuditLog.project_id == project_id)
         if domain_id is not None:
+            # 同业务域共享事件（含 QA → DEV 发布等跨阶段治理动作）对同域各阶段可见（P0-4）
             visibility.append(SysAuditLog.domain_id == domain_id)
-        visibility.append(
-            and_(
-                SysAuditLog.project_id.is_(None),
-                SysAuditLog.domain_id.is_(None),
-            )
-        )
         filters.append(or_(*visibility))
 
     count_stmt = select(func.count()).select_from(SysAuditLog)
@@ -1170,6 +1356,7 @@ def permission_catalog_rows() -> list[dict[str, Any]]:
             "action": item.action,
             "description": item.description,
             "sort": item.sort,
+            "scope": item.scope,
         }
         for item in PERMISSION_BY_CODE.values()
     ]

@@ -25,7 +25,12 @@ from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import ControlStoreError, control_store
 from billing_qa.core.exceptions import AppError
-from billing_qa.core.permissions import ALL_PERMISSION_CODES, SYSTEM_ADMIN_CODE
+from billing_qa.core.permissions import (
+    ALL_PERMISSION_CODES,
+    PAT_FORBIDDEN_PERMISSIONS,
+    PLATFORM_PERMISSION_CODES,
+    SYSTEM_ADMIN_CODE,
+)
 from billing_qa.db.base import now as db_now
 from billing_qa.db.session import SessionLocal, get_db
 from billing_qa.models.enums import UserStatus
@@ -45,10 +50,35 @@ from billing_qa.models.workspace import (
 
 _bearer = HTTPBearer(auto_error=False)
 PAT_PREFIX = "bqb_pat_"
+#: ARCH-001 §7：超管全局令牌前缀（仅 SYSTEM_ADMIN 可签发）
+ADMIN_TOKEN_PREFIX = "bqb_adm_"
+_TOKEN_PREFIXES: tuple[str, ...] = (PAT_PREFIX, ADMIN_TOKEN_PREFIX)
 
 
 def hash_api_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def normalize_token_scopes(raw_scopes: object) -> frozenset[str]:
+    """令牌 scopes 统一为去空白字符串集合；空集合表示 Fail-Closed 不授予任何权限。"""
+    if not isinstance(raw_scopes, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(str(item).strip() for item in raw_scopes if str(item).strip())
+
+
+def normalize_allowed_project_ids(raw: object) -> frozenset[int] | None:
+    """USER 令牌的项目白名单：``None`` / 空列表表示不限制（跟随本人全部有权项目）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple, set, frozenset)) or not raw:
+        return None
+    ids: set[int] = set()
+    for item in raw:
+        try:
+            ids.add(int(item))
+        except (TypeError, ValueError):
+            continue
+    return frozenset(ids) if ids else None
 
 
 #: PAT last_used_at 节流间隔（P3-09）：高频 MCP 请求不应每次都落库
@@ -204,6 +234,9 @@ def _synthetic_admin(username: str) -> CurrentUser:
         display_name="管理员",
         roles=frozenset({SYSTEM_ADMIN_CODE}),
         permissions=ALL_PERMISSION_CODES,
+        platform_permissions=frozenset(
+            p for p in ALL_PERMISSION_CODES if p in PLATFORM_PERMISSION_CODES
+        ),
         is_admin=True,
     )
 
@@ -256,6 +289,9 @@ async def _load_user_from_db(db: AsyncSession, user_id: int, token_version: int 
         display_name=user.display_name,
         roles=roles,
         permissions=permissions,
+        platform_permissions=frozenset(
+            p for p in permissions if p in PLATFORM_PERMISSION_CODES
+        ),
         is_admin=SYSTEM_ADMIN_CODE in roles,
     )
 
@@ -265,21 +301,90 @@ _EXPORT_TICKET_PATH_RE = re.compile(
 )
 
 
+async def _touch_token_last_used(token_id: int, last_used_at: datetime | None) -> None:
+    """P3-09：last_used_at 节流更新——距上次落库超过 5 分钟才写，避免高频 MCP 请求放大写事务。"""
+    if not pat_last_used_due(last_used_at):
+        return
+    async with SessionLocal() as audit_db:
+        await audit_db.execute(
+            update(SysApiToken)
+            .where(SysApiToken.id == token_id)
+            .values(last_used_at=db_now())
+        )
+        await audit_db.commit()
+
+
 async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
+    """统一解析 ``bqb_pat_``（PROJECT / USER）与 ``bqb_adm_``（GLOBAL）三档令牌（ARCH-001 §7）。"""
     token_hash = hash_api_token(raw_token)
     row = (
         await db.execute(select(SysApiToken).where(SysApiToken.token_hash == token_hash))
     ).scalar_one_or_none()
     if row is None or row.revoked_at is not None:
-        raise _unauthorized("无效或已吊销的项目令牌")
+        raise _unauthorized("无效或已吊销的令牌")
     if row.expires_at is not None and row.expires_at <= db_now():
-        raise _unauthorized("项目令牌已过期")
+        raise _unauthorized("令牌已过期")
     user = await db.get(SysUser, row.user_id)
     if user is None or user.status != UserStatus.ACTIVE.value:
         raise _unauthorized("令牌所属账号不可用")
+    scopes = normalize_token_scopes(row.scopes)
+    scope_type = (row.scope_type or "PROJECT").upper()
 
-    # 实时核验项目/业务域活跃态与成员关系：人走或域停用立即失效。
-    project = await db.get(Project, row.project_id)
+    roles, permissions = await load_user_auth(db, user.id)
+
+    if scope_type == "GLOBAL":
+        if not raw_token.startswith(ADMIN_TOKEN_PREFIX) or raw_token.startswith(PAT_PREFIX):
+            raise _unauthorized("全局令牌格式无效")
+        # 实时核验持有人仍是活跃 SYSTEM_ADMIN；降权 / 禁用立即 401
+        if SYSTEM_ADMIN_CODE not in roles:
+            raise _unauthorized("全局令牌持有人不再是系统管理员，令牌已失效")
+        if not scopes:
+            raise _unauthorized("全局令牌必须声明显式 scopes")
+        await _touch_token_last_used(row.id, row.last_used_at)
+        platform = frozenset(
+            p
+            for p in permissions
+            if p in PLATFORM_PERMISSION_CODES and _token_scope_allows(scopes, p)
+        )
+        return CurrentUser(
+            id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            roles=roles,
+            permissions=frozenset(
+                p for p in ALL_PERMISSION_CODES if _token_scope_allows(scopes, p)
+            ),
+            platform_permissions=platform,
+            is_admin=True,
+            token_scopes=scopes,
+            is_pat=True,
+            is_global_admin_token=True,
+        )
+
+    if raw_token.startswith(ADMIN_TOKEN_PREFIX):
+        raise _unauthorized("令牌类型与作用域不匹配")
+    if not scopes:
+        # Fail-Closed：PROJECT / USER 令牌必须显式声明 scopes
+        raise _unauthorized("令牌未声明任何权限范围")
+
+    if scope_type == "USER":
+        # 个人多项目令牌：不锁定项目，目标项目在请求解析时按实时三层 RBAC 校验
+        await _touch_token_last_used(row.id, row.last_used_at)
+        return CurrentUser(
+            id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            roles=roles,
+            permissions=permissions,
+            is_admin=False,
+            project_id=None,
+            token_scopes=frozenset(p for p in scopes if p not in PAT_FORBIDDEN_PERMISSIONS),
+            is_pat=True,
+            allowed_project_ids=normalize_allowed_project_ids(row.allowed_project_ids),
+        )
+
+    # PROJECT：锁死单项目，实时核验 ProjectMember 或有效 DomainMember（派生角色非空）
+    project = await db.get(Project, row.project_id) if row.project_id is not None else None
     if project is None or not project.is_active:
         raise _unauthorized("令牌所属项目不存在或已停用")
     domain = await db.get(AgentDomain, project.domain_id)
@@ -290,7 +395,7 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             select(SysRole.id)
             .join(ProjectMember, ProjectMember.role_id == SysRole.id)
             .where(
-                ProjectMember.project_id == row.project_id,
+                ProjectMember.project_id == project.id,
                 ProjectMember.user_id == row.user_id,
                 SysRole.status == "ACTIVE",
                 SysRole.scope == "PROJECT",
@@ -298,19 +403,12 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         )
     ).scalar_one_or_none()
     if member_role is None:
-        raise _unauthorized("令牌所属成员已移出项目，令牌已失效")
+        from billing_qa.core.project_scope import domain_derived_role_ids
 
-    roles, permissions = await load_user_auth(db, user.id)
-    # P3-09：last_used_at 节流更新——距上次落库超过 5 分钟才写，避免高频 MCP 请求放大写事务
-    if pat_last_used_due(row.last_used_at):
-        async with SessionLocal() as audit_db:
-            await audit_db.execute(
-                update(SysApiToken)
-                .where(SysApiToken.id == row.id)
-                .values(last_used_at=db_now())
-            )
-            await audit_db.commit()
-    scopes = frozenset(str(s) for s in (row.scopes or ()))
+        derived = await domain_derived_role_ids(db, row.user_id, project.domain_id, project.stage)
+        if not derived:
+            raise _unauthorized("令牌所属成员已移出项目，令牌已失效")
+    await _touch_token_last_used(row.id, row.last_used_at)
     return CurrentUser(
         id=user.id,
         username=user.username,
@@ -319,10 +417,22 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         permissions=permissions,
         # 彻底剥离管理员身份：PAT 永远不能触碰任何平台管理接口或 L1/L2 写权。
         is_admin=False,
-        project_id=row.project_id,
+        project_id=project.id,
         token_scopes=scopes,
         is_pat=True,
+        platform_permissions=frozenset(),
     )
+
+
+def _token_scope_allows(scopes: frozenset[str], permission: str) -> bool:
+    if not scopes:
+        return False
+    for scope in scopes:
+        if scope == permission:
+            return True
+        if scope.endswith(":*") and permission.startswith(scope[:-1]):
+            return True
+    return False
 
 
 async def _bind_request_project(
@@ -404,7 +514,7 @@ async def get_current_user(
 ) -> CurrentUser:
     if credentials is not None and credentials.credentials:
         raw = credentials.credentials
-        if raw.startswith(PAT_PREFIX):
+        if raw.startswith(_TOKEN_PREFIXES):
             return await _bind_request_project(request, await _load_pat_user(db, raw), db)
         payload = decode_access_token(raw)
         # 下载票据仅允许作为 GET 导出接口的 query ticket，严禁当作普通 Bearer 令牌使用

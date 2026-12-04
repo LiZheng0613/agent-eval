@@ -336,4 +336,30 @@ async def seed_workspaces(db: AsyncSession) -> None:
                 role_id=owner_role.id,
             )
         )
+
+    # ARCH-001 §12.1：引导管理员同步绑定为默认业务域的 DOMAIN_OWNER（三层 RBAC 顶层打通）
+    domain_owner_role = (
+        await db.execute(select(SysRole).where(SysRole.code == "DOMAIN_OWNER"))
+    ).scalar_one_or_none()
+    if domain_owner_role is not None:
+        from billing_qa.models.workspace import DomainMember
+
+        domain_ids = (await db.execute(select(AgentDomain.id))).scalars().all()
+        existing_domains = set(
+            (
+                await db.execute(
+                    select(DomainMember.domain_id).where(DomainMember.user_id == admin.id)
+                )
+            ).scalars().all()
+        )
+        for domain_id in domain_ids:
+            if domain_id in existing_domains:
+                continue
+            db.add(
+                DomainMember(
+                    domain_id=domain_id,
+                    user_id=admin.id,
+                    role_id=domain_owner_role.id,
+                )
+            )
     await db.commit()

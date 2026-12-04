@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_permission
+from billing_qa.core.authz import require_platform_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.db.session import get_db
@@ -33,7 +33,7 @@ from billing_qa.services.auth.service import (
 router = APIRouter(
     prefix="/users",
     tags=["用户管理"],
-    dependencies=[Depends(require_permission("user:read"))],
+    dependencies=[Depends(require_platform_permission("user:read"))],
 )
 
 
@@ -98,7 +98,7 @@ async def list_users_api(
 async def create_user_api(
     payload: UserCreate,
     request: Request,
-    actor: CurrentUser = Depends(require_permission("user:write")),
+    actor: CurrentUser = Depends(require_platform_permission("user:write")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
     if payload.role_ids and not actor.is_admin and "role:assign" not in actor.permissions:
@@ -134,7 +134,7 @@ async def update_user_api(
     user_id: int,
     payload: UserUpdate,
     request: Request,
-    actor: CurrentUser = Depends(require_permission("user:write")),
+    actor: CurrentUser = Depends(require_platform_permission("user:write")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
     ip, user_agent, path = _request_meta(request)
@@ -159,7 +159,7 @@ async def set_roles_api(
     user_id: int,
     payload: RoleAssignment,
     request: Request,
-    actor: CurrentUser = Depends(require_permission("role:assign")),
+    actor: CurrentUser = Depends(require_platform_permission("role:assign")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
     ip, user_agent, path = _request_meta(request)
@@ -184,7 +184,7 @@ async def set_roles_api(
 async def reset_password_api(
     user_id: int,
     request: Request,
-    actor: CurrentUser = Depends(require_permission("user:reset_password")),
+    actor: CurrentUser = Depends(require_platform_permission("user:reset_password")),
     db: AsyncSession = Depends(get_db),
 ) -> ResetPasswordOut:
     ip, user_agent, path = _request_meta(request)
@@ -203,7 +203,7 @@ async def reset_password_api(
 async def unlock_user_api(
     user_id: int,
     request: Request,
-    actor: CurrentUser = Depends(require_permission("user:write")),
+    actor: CurrentUser = Depends(require_platform_permission("user:write")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
     ip, user_agent, path = _request_meta(request)

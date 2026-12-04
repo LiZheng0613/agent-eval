@@ -25,7 +25,8 @@ from billing_qa.core.security import get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.user import SysRole, SysUser
-from billing_qa.models.workspace import AgentDomain, Project, ProjectMember, SysApiToken
+from billing_qa.models.workspace import AgentDomain, DomainMember, Project, ProjectMember, SysApiToken
+from billing_qa.services.workspaces.access import resolve_workspace_access
 
 router = APIRouter(prefix="/workspaces", tags=["工作空间"])
 
@@ -102,6 +103,9 @@ def _project_out(
     role_code: str | None = None,
     permissions: list[str] | None = None,
     can_manage_domain: bool | None = None,
+    *,
+    role_name: str | None = None,
+    role_source: str | None = None,
 ) -> dict:
     return {
         "id": project.id,
@@ -116,6 +120,8 @@ def _project_out(
         "task_retention_days": project.task_retention_days,
         "is_active": project.is_active,
         "role": role_code,
+        "role_name": role_name,
+        "role_source": role_source,
         "permissions": sorted(permissions) if permissions is not None else None,
         "can_manage_domain": can_manage_domain,
     }
@@ -170,50 +176,23 @@ async def _count_owners(db: AsyncSession, project_id: int) -> int:
     )
 
 
-@router.get("/my", summary="我的业务域与项目")
+@router.get("/my", summary="我的业务域与项目（三层合并）")
 async def my_workspaces(
     include_inactive: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
+    """ARCH-001 §9.3：返回三层合并后的可见领域与项目（含 ``role_source`` / ``role_name`` / 域治理权限）。"""
     admin = is_platform_admin(user)
     if include_inactive and not admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="仅平台管理员可查看已停用业务域与项目",
         )
-    if admin:
-        stmt = select(Project, AgentDomain).join(
-            AgentDomain, AgentDomain.id == Project.domain_id
-        )
-        if not include_inactive:
-            stmt = stmt.where(
-                AgentDomain.is_active.is_(True), Project.is_active.is_(True)
-            )
-        rows = (await db.execute(stmt.order_by(AgentDomain.id, Project.id))).all()
-        role_map: dict[int, str] = {}
-    else:
-        stmt = (
-            select(Project, AgentDomain, SysRole.code)
-            .join(AgentDomain, AgentDomain.id == Project.domain_id)
-            .join(ProjectMember, ProjectMember.project_id == Project.id)
-            .join(SysRole, SysRole.id == ProjectMember.role_id)
-            .where(
-                ProjectMember.user_id == user.id,
-                AgentDomain.is_active.is_(True),
-                Project.is_active.is_(True),
-            )
-            .order_by(AgentDomain.id, Project.id)
-        )
-        if user.is_pat and user.project_id is not None:
-            # PAT 锁定唯一项目，禁止枚举操作员名下其他项目元信息。
-            stmt = stmt.where(Project.id == user.project_id)
-        rows = (await db.execute(stmt)).all()
-        role_map = {project.id: role_code for project, _domain, role_code in rows}
-
+    access = await resolve_workspace_access(db, user, include_inactive=include_inactive)
     domains: dict[int, dict] = {}
-    for row in rows:
-        project, domain = row[0], row[1]
+    for row in access.rows:
+        project, domain = row.project, row.domain
         if admin:
             permissions: frozenset[str] = ALL_PERMISSION_CODES
             can_manage_domain = True
@@ -225,20 +204,30 @@ async def my_workspaces(
             except HTTPException:
                 permissions = frozenset({"project:read"})
                 can_manage_domain = False
-        entry = domains.setdefault(
-            domain.id, {"domain": _domain_out(domain), "projects": []}
-        )
+        entry = domains.get(domain.id)
+        if entry is None:
+            entry = {
+                "domain": _domain_out(domain),
+                "projects": [],
+                "domain_role": row.domain_role_code,
+                "domain_role_name": row.domain_role_name,
+                "domain_permissions": sorted(row.domain_permissions),
+            }
+            domains[domain.id] = entry
         entry["projects"].append(
             _project_out(
                 project,
-                role_map.get(project.id),
+                row.role_code,
                 permissions=permissions,
                 can_manage_domain=can_manage_domain,
+                role_name=row.role_name,
+                role_source=row.role_source,
             )
         )
     return {
         "domains": list(domains.values()),
         "current_project_id": user.project_id,
+        "has_domain_role": bool(access.domain_role_codes),
     }
 
 
@@ -262,6 +251,12 @@ async def create_domain(
     )
     db.add(domain)
     await db.flush()
+    # ARCH-001 §6.2：创建人自动绑定为该业务域 DOMAIN_OWNER（平台管理员创建时同样绑定，便于治理）
+    owner_role = (
+        await db.execute(select(SysRole).where(SysRole.code == "DOMAIN_OWNER"))
+    ).scalar_one_or_none()
+    if owner_role is not None:
+        db.add(DomainMember(domain_id=domain.id, user_id=user.id, role_id=owner_role.id))
     projects: list[Project] = []
     if payload.provision_default_projects:
         for stage, suffix, label in (("DEV", "dev", "开发"), ("QA", "qa", "测试")):
@@ -306,33 +301,16 @@ async def update_domain(
     return _domain_out(domain)
 
 
-@router.get("/projects", summary="项目列表")
+@router.get("/projects", summary="项目列表（三层合并）")
 async def list_projects(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[dict]:
-    if is_platform_admin(user):
-        projects = (
-            await db.execute(select(Project).order_by(Project.id))
-        ).scalars().all()
-        return [_project_out(item) for item in projects]
-    stmt = (
-        select(Project, SysRole.code)
-        .join(ProjectMember, ProjectMember.project_id == Project.id)
-        .join(SysRole, SysRole.id == ProjectMember.role_id)
-        .join(AgentDomain, AgentDomain.id == Project.domain_id)
-        .where(
-            ProjectMember.user_id == user.id,
-            AgentDomain.is_active.is_(True),
-            Project.is_active.is_(True),
-        )
-        .order_by(Project.id)
-    )
-    if user.is_pat and user.project_id is not None:
-        # PAT 锁定唯一项目，禁止枚举操作员名下其他项目元信息。
-        stmt = stmt.where(Project.id == user.project_id)
-    rows = (await db.execute(stmt)).all()
-    return [_project_out(project, role) for project, role in rows]
+    access = await resolve_workspace_access(db, user)
+    return [
+        _project_out(row.project, row.role_code, role_name=row.role_name, role_source=row.role_source)
+        for row in access.rows
+    ]
 
 
 @router.post("/projects", status_code=201, summary="新建项目")

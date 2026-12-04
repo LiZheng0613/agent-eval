@@ -736,5 +736,7 @@ async def test_alembic_single_head_includes_new_migration() -> None:
 
     script = ScriptDirectory.from_config(alembic_config())
     heads = script.get_heads()
-    assert heads == ["c3f7a9e1d5b2"]
+    # ARCH-001: single linear head extended by e5f7a9c3b1d2 (three-layer RBAC migration)
+    assert heads == ["e5f7a9c3b1d2"]
+    assert script.get_revision("e5f7a9c3b1d2").down_revision == "c3f7a9e1d5b2"
     assert script.get_revision("c3f7a9e1d5b2").down_revision == "b7d2e9f4a1c8"

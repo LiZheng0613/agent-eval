@@ -40,8 +40,34 @@ def effective_permissions(user: CurrentUser) -> frozenset[str]:
 
 
 def is_platform_admin(user: CurrentUser) -> bool:
-    """平台管理员：SYSTEM_ADMIN 且非 PAT（PAT 永远不具备平台管理身份）。"""
+    """平台管理员：SYSTEM_ADMIN 且非 PAT（PAT 永远不具备平台管理身份）。
+
+    超管全局令牌 ``bqb_adm_`` 也不走本判定：其平台权限由
+    :func:`require_platform_permission` 按 ``platform_permissions ∩ token.scopes`` 收敛校验。
+    """
     return bool(user.is_admin and not user.is_pat)
+
+
+def has_platform_permission(user: CurrentUser, code: str) -> bool:
+    """平台权限唯一真相源：仅看 ``platform_permissions``；PROJECT/USER 令牌恒拒绝。"""
+    if user.is_pat and not user.is_global_admin_token:
+        return False
+    return code in user.platform_permissions
+
+
+def require_platform_permission(code: str) -> Callable[..., Awaitable[CurrentUser]]:
+    """平台级接口依赖（ARCH-001 §5.2）。
+
+    不受 ``X-Project-Id`` 项目上下文覆盖（项目成员带项目权限也无法穿透）；
+    PROJECT / USER 令牌恒拒绝；GLOBAL 超管令牌按 ``token.scopes`` 收敛后的平台权限校验。
+    """
+
+    async def _checker(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if not has_platform_permission(user, code):
+            raise _forbidden()
+        return user
+
+    return _checker
 
 
 def require_permission(code: str) -> Callable[..., Awaitable[CurrentUser]]:
