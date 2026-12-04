@@ -52,12 +52,23 @@ class CleanupDispatcher:
         if self.running or not settings.cleanup_enabled:
             return
         self._worker = asyncio.create_task(self._loop())
+        # R2 FINAL-27：启动时对账僵死的 PENDING / RUNNING 清理记录（失败不阻塞启动）
+        self._manual_tasks.add(asyncio.create_task(self._reconcile_stale()))
         mode = "dry-run" if settings.cleanup_dry_run else "真实清理"
         logger.info(
             "数据清理定时任务已启动：每天 %s 执行（%s）",
             settings.cleanup_run_at,
             mode,
         )
+
+    @staticmethod
+    async def _reconcile_stale() -> None:
+        from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
+
+        try:
+            await reconcile_stale_maintenance_runs()
+        except Exception:
+            logger.exception("启动对账僵死清理记录失败，将在定时巡检中重试")
 
     async def stop(self) -> None:
         worker = self._worker
@@ -116,6 +127,8 @@ class CleanupDispatcher:
                 operator=operator,
                 trigger=trigger,
                 project_id=project_id,
+                # R2 FINAL-27：项目级清理原地接管预创建的 PENDING 记录，消除双记录
+                existing_run_id=run_id if project_id is not None else None,
             )
         except asyncio.CancelledError:
             await _finish_pending_run(
@@ -157,6 +170,7 @@ class CleanupDispatcher:
                 await asyncio.sleep(delay)
                 if settings.cleanup_enabled:
                     await self.tick()
+                    await self._reconcile_stale()
             except asyncio.CancelledError:
                 raise
             except Exception:

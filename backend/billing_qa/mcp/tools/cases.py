@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from billing_qa.mcp.client import InternalBackendClient
+from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
 from billing_qa.mcp.formatter import pagination, resource_ref, web_url
 from billing_qa.mcp.schemas import McpToolResult
 from billing_qa.mcp.tools import guarded, page_params, require
@@ -195,6 +196,7 @@ async def case_governance(
     case_id: int,
     fact_id: str | None = None,
     payload: dict[str, Any] | None = None,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     body = payload or {}
     if action == "verify_fact":
@@ -216,6 +218,23 @@ async def case_governance(
         )
         summary = f"已冻结用例 {case_id} 进数据集"
     elif action == "rollback":
+        # R2 FINAL-29：回滚会改写用例当前版本且影响后续执行，必须两阶段确认
+        params = {"case_id": case_id, "action": action, "body": body}
+        if not await consume_confirm_token(
+            confirm_token, tool_name="manage_case_governance", action=action, params=params
+        ):
+            preview = await client.request_json(
+                "GET", f"/cases/{case_id}/revisions", params={"limit": 10}
+            )
+            return await issue_confirm_token(
+                tool_name="manage_case_governance",
+                action=action,
+                params=params,
+                preview=preview,
+                summary=f"回滚用例 {case_id} 到历史版本",
+                web_url=web_url(f"/cases/{case_id}"),
+                hints=["预览为最近版本历史；确认目标版本无误后再携带 confirm_token 执行"],
+            )
         data = await client.request_json(
             "POST", f"/cases/{case_id}/rollback", json_body=body
         )
@@ -469,8 +488,13 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         case_id: int,
         fact_id: str | None = None,
         payload: dict[str, Any] | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """覆盖事实取证登记、评审、冻结进数据集与回滚历史版本。"""
+        """覆盖事实取证登记、评审、冻结进数据集与回滚历史版本。
+
+        ``rollback`` 为两阶段确认：首次调用只返回版本历史与 ``confirm_token``，
+        需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正回滚。
+        """
         return await guarded(
             lambda: case_governance(
                 client,
@@ -478,6 +502,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                 case_id=case_id,
                 fact_id=fact_id,
                 payload=payload,
+                confirm_token=confirm_token,
             ),
             summary="用例治理操作",
         )

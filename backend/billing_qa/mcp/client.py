@@ -136,6 +136,8 @@ class InternalBackendClient:
                 transport=httpx.ASGITransport(app=self._app),
                 base_url=self._base_url,
                 timeout=self._timeout,
+                # 进程内 ASGI 调用同样显式禁止跟随重定向（P0-04 口径一致）
+                follow_redirects=False,
             )
         return self._http
 
@@ -226,6 +228,38 @@ class InternalBackendClient:
             path = f"/{path}"
         return f"{settings.api_prefix}{path}"
 
+    async def _auth_headers(self, url: str) -> tuple[dict[str, str], str | None, str]:
+        """构造鉴权头；返回 (headers, 本次使用的 PAT, 本次使用的 JWT)。PAT 无权调用平台管理员接口。"""
+        headers: dict[str, str] = {}
+        pat = mcp_token_var.get()
+        project_id = mcp_project_id_var.get()
+        if pat:
+            # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
+            if url.startswith(
+                (
+                    f"{settings.api_prefix}/users",
+                    f"{settings.api_prefix}/roles",
+                    f"{settings.api_prefix}/audit",
+                    f"{settings.api_prefix}/workspaces",
+                    f"{settings.api_prefix}/ops",
+                    f"{settings.api_prefix}/grader",
+                )
+            ):
+                raise BackendError(
+                    403,
+                    "MCP_PLATFORM_FORBIDDEN",
+                    "项目级 PAT 不能调用平台管理员接口",
+                )
+            headers["Authorization"] = f"Bearer {pat}"
+            if project_id is not None:
+                headers["X-Project-Id"] = str(project_id)
+            return headers, pat, ""
+        token = await self.login()
+        headers["Authorization"] = f"Bearer {token}"
+        if project_id is not None:
+            headers["X-Project-Id"] = str(project_id)
+        return headers, None, token
+
     async def _request(
         self,
         method: str,
@@ -240,36 +274,10 @@ class InternalBackendClient:
     ) -> httpx.Response:
         url = self._url(path)
         headers: dict[str, str] = {}
-        token = ""
         pat: str | None = None
+        token = ""
         if authenticated:
-            pat = mcp_token_var.get()
-            project_id = mcp_project_id_var.get()
-            if pat:
-                # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
-                if url.startswith(
-                    (
-                        f"{settings.api_prefix}/users",
-                        f"{settings.api_prefix}/roles",
-                        f"{settings.api_prefix}/audit",
-                        f"{settings.api_prefix}/workspaces",
-                        f"{settings.api_prefix}/ops",
-                        f"{settings.api_prefix}/grader",
-                    )
-                ):
-                    raise BackendError(
-                        403,
-                        "MCP_PLATFORM_FORBIDDEN",
-                        "项目级 PAT 不能调用平台管理员接口",
-                    )
-                headers["Authorization"] = f"Bearer {pat}"
-                if project_id is not None:
-                    headers["X-Project-Id"] = str(project_id)
-            else:
-                token = await self.login()
-                headers["Authorization"] = f"Bearer {token}"
-                if project_id is not None:
-                    headers["X-Project-Id"] = str(project_id)
+            headers, pat, token = await self._auth_headers(url)
         # httpx 会丢弃值为 None 的 query 参数，这里显式清理避免误传。
         clean_params = {
             key: value
@@ -343,14 +351,60 @@ class InternalBackendClient:
         *,
         params: dict[str, Any] | None = None,
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> str:
-        """读取 JSONL / 文本导出内容；非 2xx 统一抛 BackendError。"""
-        response = await self._request(
-            method.upper(), path, params=params, timeout=timeout
-        )
-        if response.status_code >= 400:
-            raise BackendError.from_response(response)
-        return response.text
+        """流式读取 JSONL / 文本导出内容（R2 FINAL-31）。
+
+        以 ``client.stream`` 分块消费响应体，累计字节超过 ``max_bytes``
+        （默认 ``settings.mcp_raw_max_bytes``）即停止读取并追加截断标注，
+        避免大导出整包读入内存把 API 进程打爆；非 2xx 统一抛 BackendError。
+        """
+        limit = max(1, int(max_bytes if max_bytes is not None else settings.mcp_raw_max_bytes))
+        url = self._url(path)
+        clean_params = {
+            key: value for key, value in (params or {}).items() if value is not None
+        } or None
+        headers, pat, token = await self._auth_headers(url)
+        attempts = 0
+        while True:
+            attempts += 1
+            truncated = False
+            chunks: list[bytes] = []
+            total = 0
+            async with self._client().stream(
+                method.upper(),
+                url,
+                params=clean_params,
+                headers=headers,
+                timeout=timeout or self._timeout,
+            ) as response:
+                if response.status_code == 401 and attempts == 1 and not pat:
+                    # JWT 可能被改密 / 重置密码吊销：强制重登并重试一次。
+                    # 严禁 PAT 遇 401 时切换为全局超管 JWT 提权重试。
+                    token = await self.login(force=True, failed_token=token)
+                    headers["Authorization"] = f"Bearer {token}"
+                    continue
+                if response.status_code >= 400:
+                    await response.aread()
+                    raise BackendError.from_response(response)
+                async for chunk in response.aiter_bytes():
+                    if not chunk:
+                        continue
+                    remaining = limit - total
+                    if remaining <= 0:
+                        truncated = True
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(chunk[:remaining])
+                        total += remaining
+                        truncated = True
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+            text = b"".join(chunks).decode("utf-8", "replace")
+            if truncated:
+                text += f"\n...[已截断：响应体超过 {limit} 字节上限，请缩小导出范围或分页获取]"
+            return text
 
     async def request_multipart(
         self,

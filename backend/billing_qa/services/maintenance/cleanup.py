@@ -421,7 +421,15 @@ class CleanupService:
         operator: str | None = None,
         trigger: str = "MANUAL",
         project_id: int | None = None,
+        existing_run_id: int | None = None,
     ) -> CleanupResult:
+        """执行清理。
+
+        R2 FINAL-27：``existing_run_id`` 用于项目级手动清理——调度器已先落了一条
+        ``PENDING`` 请求记录，这里直接**原地接管**同一条 ``MaintenanceRun``
+        （PENDING → RUNNING → 终态），不再额外新建一条记录造成「双记录」。
+        平台级清理（project_id=None）按项目逐个记录，请求记录作为汇总行保留。
+        """
         selected = normalize_categories(categories)
         effective_dry_run = settings.cleanup_dry_run if dry_run is None else bool(dry_run)
         token = uuid.uuid4().hex
@@ -457,6 +465,9 @@ class CleanupService:
                         operator=operator,
                         trigger=trigger,
                         started_at=project_started,
+                        existing_run_id=(
+                            existing_run_id if project_id is not None and project.id == project_id else None
+                        ),
                     )
                     run_ids.append(run_id)
                     if effective_dry_run:
@@ -723,8 +734,27 @@ class CleanupService:
         operator: str | None,
         trigger: str,
         started_at: datetime,
+        existing_run_id: int | None = None,
     ) -> int:
         async with open_scoped_session(project_id) as db:
+            if existing_run_id is not None:
+                # R2 FINAL-27：原地接管调度器预创建的 PENDING 请求记录，避免双记录
+                row = await db.get(MaintenanceRun, existing_run_id)
+                if (
+                    row is not None
+                    and int(row.project_id or 0) == int(project_id)
+                    and str(row.status) == "PENDING"
+                ):
+                    row.status = "RUNNING"
+                    row.dry_run = dry_run
+                    row.categories = sorted(categories)
+                    row.operator = operator
+                    row.trigger_type = trigger
+                    row.started_at = started_at
+                    row.error_message = None
+                    row.finished_at = None
+                    await db.commit()
+                    return int(row.id)
             row = MaintenanceRun(
                 job_name="data_cleanup",
                 trigger_type=trigger,
@@ -761,3 +791,65 @@ class CleanupService:
                 await db.commit()
         except Exception:
             logger.exception("写入清理运行结果失败 run=%s", run_id)
+
+# ---------------------------------------------------------------------- #
+# 僵死清理记录自愈（R2 FINAL-27）
+# ---------------------------------------------------------------------- #
+async def reconcile_stale_maintenance_runs(
+    *, stale_minutes: float | None = None, limit: int = 500
+) -> int:
+    """把超过阈值且无清理锁持有的陈旧 ``PENDING`` / ``RUNNING`` 记录收口为 ``FAILED``。
+
+    进程异常中断（强杀 / OOM）会留下永久 ``PENDING`` / ``RUNNING`` 的记录；
+    启动与定时巡检时调用本函数对账：仍在持锁的记录视为真实在跑，跳过不碰。
+    """
+    threshold_minutes = (
+        float(stale_minutes)
+        if stale_minutes is not None
+        else max(30.0, float(settings.cleanup_lock_ttl_seconds) / 60.0 * 2)
+    )
+    threshold = now() - timedelta(minutes=threshold_minutes)
+    reconciled = 0
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(
+                    MaintenanceRun.id,
+                    MaintenanceRun.project_id,
+                    MaintenanceRun.status,
+                    MaintenanceRun.started_at,
+                )
+                .where(
+                    MaintenanceRun.status.in_(["PENDING", "RUNNING"]),
+                    MaintenanceRun.started_at < threshold,
+                )
+                .order_by(MaintenanceRun.id.asc())
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        platform_locked = await control_store.is_locked(CLEANUP_LOCK_NAME)
+        for run_id, project_id, _status, _started_at in rows:
+            if platform_locked:
+                continue
+            if project_id is not None and await control_store.is_locked(
+                f"{CLEANUP_LOCK_NAME}:p_{int(project_id)}"
+            ):
+                continue
+            await db.execute(
+                update(MaintenanceRun)
+                .where(MaintenanceRun.id == run_id)
+                .values(
+                    status="FAILED",
+                    error_message="进程异常中断未收口，已由启动自愈/定时巡检标记为失败",
+                    finished_at=now(),
+                )
+            )
+            reconciled += 1
+        if reconciled:
+            await db.commit()
+        else:
+            await db.rollback()
+    if reconciled:
+        logger.warning("收口僵死数据清理记录 count=%d", reconciled)
+    return reconciled

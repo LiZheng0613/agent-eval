@@ -7,7 +7,9 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from billing_qa.core.config import settings
 from billing_qa.mcp.client import InternalBackendClient
+from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
 from billing_qa.mcp.formatter import pagination, web_url
 from billing_qa.mcp.schemas import McpToolResult
 from billing_qa.mcp.tools import guarded, page_params, require
@@ -28,6 +30,64 @@ _AUDIT_FILTERS = (
     "date_from",
     "date_to",
 )
+
+
+async def _run_cleanup(client: InternalBackendClient, body: dict[str, Any]) -> McpToolResult:
+    """``POST /maintenance/cleanup/run``：适配 202 异步受理 + 真实清理两阶段确认（R2 FINAL-29/31）。
+
+    * ``dry_run`` 缺省时沿用服务端 ``CLEANUP_DRY_RUN``；仅「真实删除」需要二次确认；
+    * 第一次调用返回清理预览 + 一次性 ``confirm_token``（120s），不执行任何删除；
+    * 携带有效 ``confirm_token`` 再次调用才真正提交；token 永不透传给后端 API；
+    * 后端返回 202（run_id / PENDING），这里不再同步死等清理完成。
+    """
+    params = {key: value for key, value in body.items() if key != "confirm_token"}
+    raw_dry_run = params.get("dry_run")
+    effective_dry_run = (
+        settings.cleanup_dry_run if raw_dry_run is None else bool(raw_dry_run)
+    )
+    if not effective_dry_run:
+        if not await consume_confirm_token(
+            body.get("confirm_token"),
+            tool_name="manage_maintenance",
+            action="run_cleanup",
+            params=params,
+        ):
+            preview = await client.request_json(
+                "POST", "/maintenance/cleanup/preview", json_body=params
+            )
+            return await issue_confirm_token(
+                tool_name="manage_maintenance",
+                action="run_cleanup",
+                params=params,
+                preview=preview,
+                summary="真实数据清理（dry_run=false）",
+                web_url=web_url("/settings"),
+                hints=["可先调用 preview_cleanup 查看待清理数据规模"],
+            )
+    data = await client.request_json(
+        "POST", "/maintenance/cleanup/run", json_body=params
+    )
+    payload = data if isinstance(data, dict) else {}
+    run_id = payload.get("run_id")
+    return McpToolResult(
+        summary=(
+            "数据清理预演已受理，后台执行中"
+            if effective_dry_run
+            else "数据清理已受理，后台执行中"
+        ),
+        data={
+            "cleanup": {
+                **payload,
+                "run_id": run_id,
+                "status": payload.get("status") or "PENDING",
+                "dry_run": effective_dry_run,
+            }
+        },
+        web_url=web_url("/settings"),
+        hints=[
+            "清理为异步执行（202 Accepted），请稍后调用 manage_maintenance(action=\"list_runs\") 查看 run_id 对应的运行状态",
+        ],
+    )
 
 
 async def manage_maintenance(
@@ -52,17 +112,7 @@ async def manage_maintenance(
             hints=["确认预览规模后，再调用 run_cleanup 执行清理"],
         )
     if action == "run_cleanup":
-        data = await client.request_json(
-            "POST", "/maintenance/cleanup/run", json_body=payload or {}
-        )
-        dry_run = bool(
-            (data or {}).get("dry_run", (payload or {}).get("dry_run", False))
-        )
-        return McpToolResult(
-            summary=("数据清理预演完成" if dry_run else "数据清理已执行"),
-            data={"cleanup": data},
-            web_url=web_url("/settings"),
-        )
+        return await _run_cleanup(client, payload or {})
     if action == "list_runs":
         limit = int((payload or {}).get("limit", 20))
         data = await client.request_json(
@@ -253,10 +303,18 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "get_retention", "preview_cleanup", "run_cleanup", "list_runs"
         ],
         payload: dict[str, Any] | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """查看保留策略、预览待清理数据、执行清理与查历史清理记录。"""
+        """查看保留策略、预览待清理数据、执行清理与查历史清理记录。
+
+        ``run_cleanup`` 真实清理（dry_run=false）为两阶段确认：首次调用只返回预览与
+        ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+        """
+        merged = dict(payload or {})
+        if confirm_token is not None:
+            merged["confirm_token"] = confirm_token
         return await guarded(
-            lambda: manage_maintenance(client, action=action, payload=payload),
+            lambda: manage_maintenance(client, action=action, payload=merged),
             summary="数据治理操作",
         )
 

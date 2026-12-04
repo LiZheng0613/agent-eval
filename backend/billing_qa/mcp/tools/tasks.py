@@ -11,10 +11,13 @@ from mcp.types import ToolAnnotations
 
 from billing_qa.core.config import settings
 from billing_qa.mcp.client import InternalBackendClient
+from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
 from billing_qa.mcp.formatter import pagination, resource_ref, web_url
 from billing_qa.mcp.schemas import McpToolResult
 from billing_qa.mcp.tools import guarded, page_params, require
 
+#: 需要服务端两阶段确认的破坏性动作（R2 FINAL-29）
+_CONFIRM_REQUIRED_ACTIONS = frozenset({"abort"})
 _READ = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
@@ -325,6 +328,7 @@ async def control_task(
     action: str,
     case_ids: list[int] | None = None,
     case_id: int | None = None,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     if action == "retry_cases":
         require(case_ids, "retry_cases 需要 case_ids")
@@ -349,6 +353,25 @@ async def control_task(
         suffix = path_map.get(action)
         if suffix is None:
             raise ValueError(f"未知 action: {action}")
+        if action in _CONFIRM_REQUIRED_ACTIONS:
+            # R2 FINAL-29：终止任务会取消全部在途用例且不可撤销，必须两阶段确认
+            params = {"task_id": task_id, "action": action}
+            if not await consume_confirm_token(
+                confirm_token,
+                tool_name="control_task",
+                action=action,
+                params=params,
+            ):
+                preview = await client.request_json("GET", f"/tasks/{task_id}")
+                return await issue_confirm_token(
+                    tool_name="control_task",
+                    action=action,
+                    params=params,
+                    preview=preview,
+                    summary=f"终止任务 {task_id}（在途用例将被取消，不可撤销）",
+                    web_url=web_url(f"/tasks/{task_id}"),
+                    hints=["可用 get_task_progress 查看任务当前进度后再确认"],
+                )
         data = await client.request_json("POST", f"/tasks/{task_id}/{suffix}")
     return McpToolResult(
         summary=f"任务 {task_id} 已执行 {action} 操作",
@@ -516,8 +539,13 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         ],
         case_ids: list[int] | None = None,
         case_id: int | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """覆盖启动、立即触发、终止、停计划、续做、失败重跑与用例重试。"""
+        """覆盖启动、立即触发、终止、停计划、续做、失败重跑与用例重试。
+
+        ``abort`` 为两阶段确认：首次调用只返回任务快照与 ``confirm_token``，
+        需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正终止。
+        """
         return await guarded(
             lambda: control_task(
                 client,
@@ -525,6 +553,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                 action=action,
                 case_ids=case_ids,
                 case_id=case_id,
+                confirm_token=confirm_token,
             ),
             summary="任务控制",
         )

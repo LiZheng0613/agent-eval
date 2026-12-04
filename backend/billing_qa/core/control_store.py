@@ -178,6 +178,8 @@ class ControlStore:
         self._local_login_failures: OrderedDict[str, int] = OrderedDict()
         # 进程内唤醒信号计数（Redis 不可用时的兜底）
         self._local_wakes: dict[str, int] = {}
+        # 进程内通用短时键值（Redis 不可用时的降级）：key -> (value, 过期 monotonic 秒)
+        self._local_transient: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._connected = False
         self._checked = False
 
@@ -778,6 +780,48 @@ class ControlStore:
             return True
         await asyncio.sleep(min(max(timeout, 0.05), 1.0))
         return False
+
+    # ------------------------------------------------------------------ #
+    # 通用短时键值（R2 FINAL-29：MCP 破坏性工具两阶段确认 token）
+    # ------------------------------------------------------------------ #
+    def transient_key(self, namespace: str, token: str) -> str:
+        return f"{settings.redis_key_prefix}{namespace}:{token}"
+
+    async def set_transient(self, namespace: str, token: str, value: str, ttl_seconds: int) -> None:
+        """写入短时键值（带 TTL）；Redis 不可用时降级进程内（同样带过期）。"""
+        key = self.transient_key(namespace, token)
+        ttl = max(1, int(ttl_seconds))
+        if self._redis is not None:
+            try:
+                await self._redis.set(key, value, ex=ttl)
+                self._connected = True
+                return
+            except Exception as exc:
+                self._connected = False
+                logger.warning("写入 Redis 短时键值失败，降级进程内: %s", exc)
+        self._bounded_set(self._local_transient, key, (value, time.monotonic() + ttl))
+
+    async def take_transient(self, namespace: str, token: str) -> str | None:
+        """读取并删除（一次性）；不存在或已过期返回 None。"""
+        if not token:
+            return None
+        key = self.transient_key(namespace, token)
+        if self._redis is not None:
+            try:
+                value = await self._redis.getdel(key)
+                self._connected = True
+                return value
+            except Exception as exc:
+                self._connected = False
+                logger.warning("读取 Redis 短时键值失败（fail-closed）: %s", exc)
+                return None
+        entry = self._local_transient.pop(key, None)
+        if entry is None:
+            return None
+        value, expires = entry
+        if expires <= time.monotonic():
+            return None
+        return value
 
     async def acquire_concurrency_slot(
         self,

@@ -8,14 +8,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.audit import record_cleanup_audit
 from billing_qa.core.authz import get_current_project, require_permission
+from billing_qa.core.config import settings
 from billing_qa.core.context import current_project_var
 from billing_qa.core.security import get_current_operator
 from billing_qa.db.session import get_db
 from billing_qa.models.maintenance import MaintenanceRun
 from billing_qa.models.workspace import Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
-from billing_qa.services.maintenance.cleanup import CleanupService
+from billing_qa.services.maintenance.cleanup import CleanupService, normalize_categories
 from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
 from billing_qa.services.maintenance.retention import RetentionPolicy
 
@@ -74,6 +76,18 @@ async def run_cleanup(
         operator=operator,
         trigger="MANUAL",
         project_id=info.id,
+    )
+    # R2 FINAL-28：手动清理写详尽审计（run_id / dry_run / categories / project_id）
+    await record_cleanup_audit(
+        actor_id=None,
+        actor_username=str(operator or ""),
+        project_id=info.id,
+        scope="project",
+        run_id=run_id,
+        dry_run=settings.cleanup_dry_run if payload.dry_run is None else bool(payload.dry_run),
+        categories=normalize_categories(payload.categories),
+        trigger="MANUAL",
+        path="/maintenance/cleanup/run",
     )
     return {
         "run_id": run_id,

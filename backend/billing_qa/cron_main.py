@@ -15,6 +15,7 @@ from billing_qa.db.rls import verify_rls_runtime_role
 from billing_qa.db.session import dispose_engine, engine
 from billing_qa.services.engine.queue import reclaim_orphans, reconcile_stale_retry_requests
 from billing_qa.services.engine.schedule import schedule_dispatcher
+from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
 
 logger = get_logger(__name__)
@@ -42,6 +43,8 @@ async def _orphan_loop(stop_event: asyncio.Event) -> None:
                 # Worker 队列模式下 cron 不再接管单用例重试队列（P0-01），
                 # 僵死的 RUNNING 重试请求改由队列侧基于用例租约收口。
                 await reconcile_stale_retry_requests()
+                # R2 FINAL-27：收口进程异常中断遗留的 PENDING / RUNNING 数据清理记录
+                await reconcile_stale_maintenance_runs()
         except asyncio.CancelledError:
             raise
         except Exception:

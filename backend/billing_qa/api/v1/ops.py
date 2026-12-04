@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from billing_qa.core.authz import is_platform_admin
+from billing_qa.core.audit import record_cleanup_audit
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.permissions import PermissionCode
@@ -15,6 +16,7 @@ from billing_qa.core.security import get_current_user
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
+from billing_qa.services.maintenance.cleanup import normalize_categories
 from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
 from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
@@ -193,6 +195,22 @@ async def run_platform_cleanup(
         operator=user.username,
         trigger="OPS",
         project_id=None,
+    )
+    # R2 FINAL-28：全平台清理写详尽审计（scope=platform）
+    await record_cleanup_audit(
+        actor_id=user.id,
+        actor_username=user.username,
+        project_id=None,
+        scope="platform",
+        run_id=run_id,
+        dry_run=(
+            settings.cleanup_dry_run
+            if payload is None or payload.dry_run is None
+            else bool(payload.dry_run)
+        ),
+        categories=normalize_categories(payload.categories if payload is not None else None),
+        trigger="OPS",
+        path="/ops/cleanup/run",
     )
     return {
         "run_id": run_id,
