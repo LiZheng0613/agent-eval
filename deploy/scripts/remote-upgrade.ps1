@@ -109,11 +109,11 @@ test -d .upgrade_tmp/backend
 bash -n .upgrade_tmp/deploy/scripts/release.sh
 # 校验通过后按顶层条目逐个原子切换（rename），保留运行期持久文件
 ( cd .upgrade_tmp && find . -mindepth 1 -maxdepth 1 -printf '%f\n' ) | while read -r entry; do
-    case "$entry" in
+    case "`$entry" in
         .env.docker|src.tar.gz|remote-upgrade.sh|.upgrade_backup|.upgrade_tmp) continue ;;
     esac
-    rm -rf "./$entry"
-    mv ".upgrade_tmp/$entry" "./$entry"
+    rm -rf "./`$entry"
+    mv ".upgrade_tmp/`$entry" "./`$entry"
 done
 rm -rf .upgrade_tmp
 rm -f src.tar.gz
