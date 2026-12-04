@@ -111,10 +111,17 @@ class Settings(BaseSettings):
 
     # ---------- 安全 ----------
     secret_key: str = "change-me-to-a-long-random-secret"
+    # 历史旧密钥（逗号分隔的 Fernet 密钥），用于不停机轮换：解密按 主密钥→旧密钥 顺序尝试，
+    # 加密永远使用主密钥。为空表示未轮换。注意：本字段的值是 URL-safe base64 的 32 字节密钥，
+    # 与 SECRET_KEY（任意长度字符串，内部 sha256 派生）格式不同。
+    secret_key_previous: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 720
     admin_username: str = "admin"
     admin_password: str = "admin123"
+    # 演示账号（qa_viewer 等）统一口令覆盖：为空时使用 seed_demo 内置固定口令。
+    # 演示账号只在非生产环境且执行 init_db --demo 时创建，严禁生产启用。
+    demo_accounts_password: str = ""
 
     # ---------- 引擎 ----------
     default_concurrency: int = 3

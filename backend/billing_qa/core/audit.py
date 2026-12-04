@@ -17,6 +17,33 @@ from billing_qa.models.user import SysAuditLog
 logger = get_logger(__name__)
 
 
+# ---------------------------------------------------------------------- #
+# 定长列安全截断（R2 FINAL-10）
+# ---------------------------------------------------------------------- #
+def audit_column_limits() -> dict[str, int]:
+    """按 ``sys_audit_log`` ORM 定义推导各定长字符串列的宽度（与模型严格一致）。"""
+    limits: dict[str, int] = {}
+    for name, column in SysAuditLog.__table__.columns.items():
+        length = getattr(column.type, "length", None)
+        if isinstance(length, int):
+            limits[name] = length
+    return limits
+
+
+#: (user_agent=512, ip=64, path=512, resource_id=64, action=64, resource=64, method=8, actor_username=64)
+AUDIT_COLUMN_LIMITS: dict[str, int] = audit_column_limits()
+
+
+def fit_audit_value(column: str, value: Any) -> Any:
+    """把审计字段裁剪到列宽内；超长值直接截断，避免整条 INSERT 失败回滚业务事务。"""
+    if value is None:
+        return None
+    limit = AUDIT_COLUMN_LIMITS.get(column)
+    if limit is None or not isinstance(value, str):
+        return value
+    return value if len(value) <= limit else value[:limit]
+
+
 def write_audit(
     db: AsyncSession,
     *,
@@ -37,14 +64,15 @@ def write_audit(
         project_id=project_id,
         domain_id=domain_id,
         actor_id=(user.id if user is not None else actor_id),
-        actor_username=(
-            user.username if user is not None else (actor_username or "system")
+        actor_username=fit_audit_value(
+            "actor_username",
+            user.username if user is not None else (actor_username or "system"),
         ),
-        action=action,
-        resource=resource,
-        resource_id=str(resource_id),
-        method=method,
-        path=path,
+        action=fit_audit_value("action", action),
+        resource=fit_audit_value("resource", resource),
+        resource_id=fit_audit_value("resource_id", str(resource_id)),
+        method=fit_audit_value("method", method),
+        path=fit_audit_value("path", path),
         success=success,
         detail=detail,
     )

@@ -15,6 +15,7 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.audit import fit_audit_value
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.exceptions import (
@@ -37,6 +38,7 @@ from billing_qa.core.security import (
     load_user_auth,
     verify_password_async,
 )
+from billing_qa.db.session import open_bypass_session
 from billing_qa.models.enums import UserStatus
 from billing_qa.models.user import (
     SysAuditLog,
@@ -115,20 +117,50 @@ def add_audit(
         SysAuditLog(
             project_id=current_project_id_var.get(),
             actor_id=resolved_actor_id,
-            actor_username=actor_username or (actor.username if actor else "unknown"),
-            action=action,
-            resource=resource,
-            resource_id=str(resource_id) if resource_id is not None else None,
-            method=method,
-            path=path,
-            ip=ip,
-            user_agent=user_agent,
+            actor_username=fit_audit_value(
+                "actor_username", actor_username or (actor.username if actor else "unknown")
+            ),
+            action=fit_audit_value("action", action),
+            resource=fit_audit_value("resource", resource),
+            resource_id=fit_audit_value(
+                "resource_id", str(resource_id) if resource_id is not None else None
+            ),
+            method=fit_audit_value("method", method),
+            path=fit_audit_value("path", path),
+            ip=fit_audit_value("ip", ip),
+            user_agent=fit_audit_value("user_agent", user_agent),
             status_code=status_code,
             success=success,
             detail=detail,
             created_at=_now(),
         )
     )
+
+
+async def add_login_audit_safe(**fields: Any) -> None:
+    """登录链路审计与业务状态解耦（R2 FINAL-10）。
+
+    独立事务写入审计：任何落库异常只记错误日志，绝不回滚已经提交的
+    ``failed_login_count`` / ``locked_until``，防止攻击者用超长 UA 等手法
+    让审计 INSERT 失败从而绕过账号锁定。
+    """
+    try:
+        async with open_bypass_session() as audit_db:
+            add_audit(audit_db, actor=None, **fields)
+            await audit_db.commit()
+    except Exception:  # noqa: BLE001 - 审计失败绝不能影响认证主流程
+        logger.exception(
+            "登录审计落库失败（已忽略，不影响失败计数与锁定）action=%s", fields.get("action")
+        )
+
+
+async def _commit_login_outcome(
+    db: AsyncSession,
+    **audit_fields: Any,
+) -> None:
+    """先提交登录结果（失败计数 / 锁定 / 最近登录信息），再独立写审计。"""
+    await db.commit()
+    await add_login_audit_safe(**audit_fields)
 
 
 async def authenticate(
@@ -201,9 +233,8 @@ async def authenticate(
             ) from exc
 
     if user is None:
-        add_audit(
+        await _commit_login_outcome(
             db,
-            actor=None,
             actor_username=username,
             action="auth.login_failed",
             resource="auth",
@@ -214,13 +245,11 @@ async def authenticate(
             path=path,
             status_code=401,
         )
-        await db.commit()
         raise AppError("用户名或密码错误", code="AUTH_FAILED", status_code=401)
 
     if user.locked_until and user.locked_until > _now():
-        add_audit(
+        await _commit_login_outcome(
             db,
-            actor=None,
             actor_id=user.id,
             actor_username=user.username,
             action="auth.login_failed",
@@ -233,7 +262,6 @@ async def authenticate(
             path=path,
             status_code=401,
         )
-        await db.commit()
         raise AppError("账号暂时锁定，请稍后再试", code="ACCOUNT_LOCKED", status_code=401)
 
     if user.locked_until and user.locked_until <= _now():
@@ -246,9 +274,8 @@ async def authenticate(
         logger.info("账号锁定已到期，自动恢复 username=%s", user.username)
 
     if user.status != UserStatus.ACTIVE.value:
-        add_audit(
+        await _commit_login_outcome(
             db,
-            actor=None,
             actor_id=user.id,
             actor_username=user.username,
             action="auth.login_failed",
@@ -261,7 +288,6 @@ async def authenticate(
             path=path,
             status_code=401,
         )
-        await db.commit()
         raise AppError("账号不可用，请联系系统管理员", code="ACCOUNT_DISABLED", status_code=401)
 
     if not await verify_password_async(password, user.password_hash):
@@ -269,9 +295,9 @@ async def authenticate(
         if user.failed_login_count >= MAX_FAILED_LOGINS:
             user.locked_until = _now() + timedelta(minutes=LOCK_MINUTES)
             user.status = UserStatus.LOCKED.value
-        add_audit(
+        # 失败计数与锁定先独立提交，审计再以独立事务落库：审计异常不回滚锁定。
+        await _commit_login_outcome(
             db,
-            actor=None,
             actor_id=user.id,
             actor_username=user.username,
             action="auth.login_failed",
@@ -284,17 +310,15 @@ async def authenticate(
             path=path,
             status_code=401,
         )
-        await db.commit()
         raise AppError("用户名或密码错误", code="AUTH_FAILED", status_code=401)
 
     user.failed_login_count = 0
     user.locked_until = None
     user.last_login_at = _now()
-    user.last_login_ip = ip
+    user.last_login_ip = ip[:64] if isinstance(ip, str) else ip
     roles, permissions = await load_user_auth(db, user.id)
-    add_audit(
+    await _commit_login_outcome(
         db,
-        actor=None,
         actor_id=user.id,
         actor_username=user.username,
         action="auth.login",
@@ -306,7 +330,6 @@ async def authenticate(
         path=path,
         status_code=200,
     )
-    await db.commit()
     return AuthResult(
         id=user.id,
         username=user.username,

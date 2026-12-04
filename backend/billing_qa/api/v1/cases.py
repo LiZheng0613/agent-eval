@@ -1713,6 +1713,41 @@ async def compare_runs(
     )
 
 
+#: 草稿覆盖永不允许改写的标识 / 审计字段（R2 FINAL-15）
+SNAPSHOT_OVERRIDE_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {"id", "code", "created_at", "updated_at", "created_by", "updated_by", "current_version"}
+)
+
+
+def sanitize_snapshot_override(
+    override: dict[str, Any] | None,
+) -> tuple[dict[str, Any], int | None]:
+    """清洗 ``case_snapshot_override``，返回 ``(允许合并的字段, 覆盖中的环境 ID)``。
+
+    * ``environment_id`` 不直接并入快照，而是交还给调用方与 ``payload.environment_id``
+      / 用例绑定环境走**同一条** ``assert_environment_access`` 校验，杜绝借草稿覆盖
+      使用他人 PERSONAL 环境的 IDOR；
+    * 标识 / 审计字段（id、code、created_* 等）一律丢弃。
+    """
+    if not override:
+        return {}, None
+    cleaned: dict[str, Any] = {}
+    override_env_id: int | None = None
+    for key, value in override.items():
+        if key in SNAPSHOT_OVERRIDE_FORBIDDEN_FIELDS:
+            continue
+        if key == "environment_id":
+            if value in (None, ""):
+                continue
+            try:
+                override_env_id = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("case_snapshot_override.environment_id 必须是有效的环境 ID") from exc
+            continue
+        cleaned[key] = value
+    return cleaned, override_env_id
+
+
 @router.post(
     "/{case_id}/debug",
     response_model=ExecutionDetail,
@@ -1740,8 +1775,12 @@ async def debug_case(
         snapshot["request_variables"] = normalize_request_variables(
             snapshot.get("request_variables")
         )
+    override_env_id: int | None = None
     if payload.case_snapshot_override:
-        snapshot = {**snapshot, **payload.case_snapshot_override}
+        # R2 FINAL-15：草稿覆盖不得绕过环境归属校验，也不得改写标识 / 审计字段。
+        override, override_env_id = sanitize_snapshot_override(payload.case_snapshot_override)
+        payload.case_snapshot_override = override
+        snapshot = {**snapshot, **override}
         if snapshot.get("request_variables") is not None:
             snapshot["request_variables"] = normalize_request_variables(
                 snapshot.get("request_variables")
@@ -1755,7 +1794,8 @@ async def debug_case(
     executor = CaseExecutor()
     # 先结束当前事务，避免旧快照看不到执行器新写入的记录
     await db.commit()
-    effective_env_id = payload.environment_id or case.environment_id
+    # 环境来源优先级：payload > 用例绑定 > 草稿覆盖；三者统一经过下方归属校验。
+    effective_env_id = payload.environment_id or case.environment_id or override_env_id
     if effective_env_id:
         env = await db.get(Environment, effective_env_id)
         if env is None or not env.is_active:

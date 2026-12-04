@@ -120,6 +120,8 @@ async def execute_capability(
         max_rows=effective_max_rows,
         timeout_seconds=effective_timeout,
     )
+    # R2 FINAL-14：query_text 已渲染环境变量，可能含密钥明文，必须与 result_preview/rows 同口径脱敏后落库。
+    secrets = secret_values or set()
     gold = GoldQuery(
         case_id=case_id,
         capability_id=cap_id,
@@ -127,9 +129,9 @@ async def execute_capability(
         origin="CAPABILITY",
         fact_ids=list(fact_ids or []),
         template_params=redacted_bound,
-        query_text=cap_query,
+        query_text=redact_secrets(cap_query, secrets),
         columns=list(result.columns),
-        rows=redact_secrets(list(result.rows), secret_values or set()),
+        rows=redact_secrets(list(result.rows), secrets),
         row_count=int(result.row_count or len(result.rows)),
         truncated=bool(result.truncated),
         executor_version=result.executor_version or source_tool_version,
