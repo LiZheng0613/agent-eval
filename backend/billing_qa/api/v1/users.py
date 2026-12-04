@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import require_platform_permission
+from billing_qa.core.authz import is_platform_admin, require_platform_permission
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.db.session import get_db
@@ -154,7 +154,8 @@ async def create_user_api(
     actor: CurrentUser = Depends(require_platform_permission("user:write")),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
-    if payload.role_ids and not actor.is_admin and "role:assign" not in actor.platform_permissions:
+    # 受限超管令牌（bqb_adm_）不具备平台管理身份：必须同时持有 role:assign 且目标角色权限不超出自身
+    if payload.role_ids and not is_platform_admin(actor) and "role:assign" not in actor.platform_permissions:
         raise ForbiddenError("创建用户并指定角色需要 role:assign 权限")
     ip, user_agent, path = _request_meta(request)
     user, roles = await create_user(

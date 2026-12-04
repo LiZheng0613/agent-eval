@@ -582,8 +582,9 @@ SCOPE_PERMISSION_CODES: dict[str, frozenset[str]] = {
 }
 PLATFORM_ONLY_PERMISSIONS: frozenset[str] = PLATFORM_PERMISSION_CODES
 #: 任何 PAT / USER 令牌都绝不可携带的权限：全部平台级 + 全部业务域级治理 + 项目管理特权
+#: + ``project:tokens:self``（令牌不得自举签发新令牌）
 PAT_FORBIDDEN_PERMISSIONS: frozenset[str] = PLATFORM_PERMISSION_CODES | DOMAIN_PERMISSION_CODES | frozenset(
-    {"project:manage", "project:members:manage", "project:tokens:manage"}
+    {"project:manage", "project:members:manage", "project:tokens:manage", "project:tokens:self"}
 )
 #: 兼容旧引用：平台接口需独立保留在 CurrentUser.platform_permissions 中的权限集合
 PROJECT_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {

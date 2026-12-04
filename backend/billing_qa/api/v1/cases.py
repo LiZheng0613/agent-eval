@@ -34,7 +34,12 @@ from billing_qa.api.v1.tasks import (
     _turn_payload,
 )
 from billing_qa.core.asset_scope import resolve_l2_map_by_codes
-from billing_qa.core.authz import get_current_project, require_module_access, require_permission
+from billing_qa.core.authz import (
+    get_current_project,
+    is_platform_admin,
+    require_module_access,
+    require_permission,
+)
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, ProjectInfo, current_project_stage_var
 from billing_qa.core.exceptions import (
@@ -211,7 +216,7 @@ def _enforce_case_workflow_rbac(
                 raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
             if (
                 target_status == "APPROVED"
-                and not user.is_admin
+                and not is_platform_admin(user)
                 and (existing is None or existing.created_by == user.username)
             ):
                 raise ForbiddenError("非系统管理员不能自审自己创建的用例")
@@ -1174,7 +1179,7 @@ async def review_case(
         review_status == "APPROVED"
         and case.created_by
         and case.created_by == operator
-        and not user.is_admin
+        and not is_platform_admin(user)
     ):
         raise ForbiddenError("非系统管理员不能自审自己创建的用例")
     note = (payload.note or "").strip()

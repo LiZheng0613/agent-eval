@@ -91,12 +91,32 @@ async def accessible_project_ids_for_user(db: AsyncSession, user_id: int) -> set
             )
         )
     ).all()
+    # 派生出的 PROJECT 角色本身也必须是 ACTIVE（禁用态派生角色不带来任何项目访问权）
+    candidate_role_ids = {
+        int(rid)
+        for _did, dev_role_id, qa_role_id in domain_rows
+        for rid in (dev_role_id, qa_role_id)
+        if rid is not None
+    }
+    active_derived_ids: set[int] = set()
+    if candidate_role_ids:
+        active_derived_ids = set(
+            (
+                await db.execute(
+                    select(SysRole.id).where(
+                        SysRole.id.in_(candidate_role_ids),
+                        SysRole.status == "ACTIVE",
+                        SysRole.scope == "PROJECT",
+                    )
+                )
+            ).scalars().all()
+        )
     derived: set[int] = set()
     for domain_id, dev_role_id, qa_role_id in domain_rows:
         stage_condition = []
-        if dev_role_id is not None:
+        if dev_role_id is not None and int(dev_role_id) in active_derived_ids:
             stage_condition.append(Project.stage == "DEV")
-        if qa_role_id is not None:
+        if qa_role_id is not None and int(qa_role_id) in active_derived_ids:
             stage_condition.append(Project.stage == "QA")
         if not stage_condition:
             continue
@@ -113,6 +133,44 @@ async def accessible_project_ids_for_user(db: AsyncSession, user_id: int) -> set
     return direct | derived
 
 
+async def token_eligible_project_ids_for_user(
+    db: AsyncSession, user_id: int, candidates: set[int]
+) -> set[int]:
+    """返回用户当前在其中具备令牌使用资格（``project:tokens:self`` / ``project:tokens:manage``）的项目。"""
+    from billing_qa.core.project_scope import (
+        _has_token_eligibility,
+        _role_permissions,
+        domain_derived_role_ids,
+    )
+
+    eligible: set[int] = set()
+    for pid in candidates:
+        project = await db.get(Project, int(pid))
+        if project is None or not project.is_active:
+            continue
+        perm_sets: list[frozenset[str]] = []
+        direct = (
+            await db.execute(
+                select(SysRole.id, SysRole.code)
+                .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+                .where(
+                    ProjectMember.project_id == project.id,
+                    ProjectMember.user_id == user_id,
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "PROJECT",
+                )
+            )
+        ).first()
+        if direct is not None:
+            perm_sets.append(await _role_permissions(db, int(direct[0]), str(direct[1])))
+        for rid in await domain_derived_role_ids(db, user_id, project.domain_id, project.stage):
+            role = await db.get(SysRole, int(rid))
+            perm_sets.append(await _role_permissions(db, int(rid), str(role.code if role else "")))
+        if _has_token_eligibility(perm_sets):
+            eligible.add(int(pid))
+    return eligible
+
+
 async def sync_tokens_after_membership_change(
     db: AsyncSession, user_id: int, *, reason: str
 ) -> list[int]:
@@ -121,6 +179,7 @@ async def sync_tokens_after_membership_change(
     返回本次吊销的令牌 ID 列表；升权场景（可访问集合扩大）不会有任何吊销。
     """
     accessible = await accessible_project_ids_for_user(db, user_id)
+    eligible = await token_eligible_project_ids_for_user(db, user_id, set(accessible))
     tokens = (
         await db.execute(
             select(SysApiToken).where(
@@ -136,14 +195,16 @@ async def sync_tokens_after_membership_change(
         if scope_type == "GLOBAL":
             continue
         if scope_type == "PROJECT":
-            if token.project_id is not None and int(token.project_id) not in accessible:
+            if token.project_id is not None and (
+                int(token.project_id) not in accessible or int(token.project_id) not in eligible
+            ):
                 token.revoked_at = stamp
                 revoked.append(int(token.id))
             continue
         # USER：白名单非空时剔除已失去资格的项目；白名单清空则整令牌吊销
         raw = token.allowed_project_ids
         if isinstance(raw, list) and raw:
-            kept = [int(item) for item in raw if int(item) in accessible]
+            kept = [int(item) for item in raw if int(item) in eligible]
             if not kept:
                 token.revoked_at = stamp
                 revoked.append(int(token.id))
@@ -213,7 +274,9 @@ async def create_invite(
     if target_type == "PROJECT":
         await _active_project(db, int(project_id))
     else:
-        await _active_domain(db, int(domain_id))
+        domain = await _active_domain(db, int(domain_id))
+        # 邀请码即「免审批授权」：签发的领域角色（含派生项目角色）不得超出签发人自身权限
+        await _assert_grantable_domain_role(db, actor, domain.id, role)
     raw = generate_invite_code()
     invite = ProjectInvite(
         target_type=target_type,
@@ -434,6 +497,48 @@ async def search_member_candidates(
     ]
 
 
+async def _assert_grantable_domain_role(
+    db: AsyncSession, actor: CurrentUser, domain_id: int, target_role: SysRole
+) -> None:
+    """防越权授权：非平台管理员授予的领域角色（含其派生 DEV / QA 项目角色）权限不得超出自身。
+
+    同时校验两层：
+    1. 目标角色的 DOMAIN 作用域权限 ⊆ 操作者在本域的域级治理权限；
+    2. 目标角色派生的 DEV / QA PROJECT 角色权限 ⊆ 操作者在本域对应阶段派生的项目权限。
+    """
+    if is_platform_admin(actor):
+        return
+    from billing_qa.core.permissions import DOMAIN_PERMISSION_CODES
+    from billing_qa.core.project_scope import (
+        _role_permissions,
+        compute_domain_permissions,
+        domain_derived_role_ids,
+    )
+
+    actor_domain_perms = await compute_domain_permissions(db, actor, domain_id)
+    target_domain_perms = frozenset(
+        p for p in await _role_permissions(db, int(target_role.id), str(target_role.code))
+        if p in DOMAIN_PERMISSION_CODES
+    )
+    if not target_domain_perms.issubset(actor_domain_perms):
+        raise ForbiddenError("不能授予超出自身业务域权限范围的角色")
+    for attr, stage in (("dev_role_id", "DEV"), ("qa_role_id", "QA")):
+        derived_id = getattr(target_role, attr, None)
+        if derived_id is None:
+            continue
+        derived = await db.get(SysRole, int(derived_id))
+        if derived is None or derived.status != "ACTIVE" or derived.scope != "PROJECT":
+            continue
+        target_perms = await _role_permissions(db, int(derived.id), str(derived.code))
+        actor_ids = await domain_derived_role_ids(db, actor.id, domain_id, stage)
+        actor_perms: frozenset[str] = frozenset()
+        for role_id in actor_ids:
+            role = await db.get(SysRole, int(role_id))
+            actor_perms = actor_perms | await _role_permissions(db, int(role_id), str(role.code if role else ""))
+        if not target_perms.issubset(actor_perms):
+            raise ForbiddenError("不能授予派生项目权限超出自身范围的业务域角色")
+
+
 async def upsert_domain_member(
     db: AsyncSession,
     *,
@@ -445,6 +550,7 @@ async def upsert_domain_member(
 ) -> DomainMember:
     domain = await _active_domain(db, domain_id)
     role = await _active_role(db, role_id, scope="DOMAIN")
+    await _assert_grantable_domain_role(db, actor, domain.id, role)
     member = (
         await db.execute(
             select(DomainMember).where(
@@ -723,7 +829,7 @@ async def review_join_request(
         raise NotFoundError("申请不存在")
     if row.status != "PENDING":
         raise ConflictError("该申请已处理")
-    if row.user_id == actor.id and not actor.is_admin:
+    if row.user_id == actor.id and not is_platform_admin(actor):
         raise ForbiddenError("不能审批自己提交的申请")
     await _ensure_reviewer_can_manage(
         db, actor, target_type=row.target_type, project_id=row.project_id, domain_id=row.domain_id
@@ -735,6 +841,17 @@ async def review_join_request(
     if action == "approve":
         final_role_id = approved_role_id or row.requested_role_id
         role = await _active_role(db, final_role_id, scope=row.target_type)
+        if row.target_type == "PROJECT" and not is_platform_admin(actor):
+            # 审批时覆写角色同样不得超出审批人自身项目权限
+            from billing_qa.core.project_scope import _role_permissions, compute_project_permissions
+
+            project = await db.get(Project, int(row.project_id or 0))
+            if project is None:
+                raise NotFoundError("项目不存在")
+            actor_perms, _ = await compute_project_permissions(db, actor, project)
+            target_perms = await _role_permissions(db, int(role.id), str(role.code))
+            if not target_perms.issubset(actor_perms):
+                raise ForbiddenError("不能授予超出自身项目权限范围的角色")
         row.approved_role_id = role.id
         if row.target_type == "PROJECT":
             member = (

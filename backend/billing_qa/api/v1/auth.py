@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.client_ip import resolve_client_ip
+from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.control_store import control_store
@@ -48,47 +49,7 @@ def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
     return ip, request.headers.get("user-agent"), request.url.path
 
 
-def resolve_client_ip(request: Request) -> str | None:
-    """解析客户端 IP（P2-14 / M-03）。
-
-    仅当直连对端属于 ``TRUSTED_PROXY_CIDRS`` 时才信任 ``X-Forwarded-For`` 或
-    ``X-Real-IP``；否则一律使用直连地址，防止伪造反代头绕过 IP 限流。
-
-    XFF 链路从右往左扫描，取第一个**不在可信代理网段内**的合法 IP：
-    最右侧是离服务端最近、由可信代理写入的地址，最左侧可被客户端任意伪造。
-    """
-    direct = request.client.host if request.client else None
-    trusted = [
-        item.strip()
-        for item in (settings.trusted_proxy_cidrs or "").split(",")
-        if item.strip()
-    ]
-    if not trusted or not direct:
-        return direct
-    try:
-        address = ipaddress.ip_address(direct)
-    except ValueError:
-        return direct
-    trusted_networks = [
-        ipaddress.ip_network(cidr, strict=False) for cidr in trusted
-    ]
-    if not any(address in network for network in trusted_networks):
-        return direct
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        for candidate in reversed(forwarded.split(",")):
-            token = candidate.strip()
-            if not token:
-                continue
-            try:
-                candidate_ip = ipaddress.ip_address(token)
-            except ValueError:
-                continue
-            if any(candidate_ip in network for network in trusted_networks):
-                continue
-            return str(candidate_ip)
-    real_ip = request.headers.get("x-real-ip", "").strip()
-    return real_ip or direct
+__all__ = ["router", "resolve_client_ip"]
 
 
 def _profile(
@@ -197,7 +158,7 @@ async def register(
     from billing_qa.services.auth.service import register_user
 
     ip, user_agent, path = _request_meta(request)
-    if not await control_store.rate_limit_allowed(
+    if not await control_store.consume_rate_limit(
         "register",
         ip,
         limit=settings.register_ip_rate_limit,
@@ -219,9 +180,6 @@ async def register(
         )
         await db.commit()
         raise AppError("注册请求过于频繁，请稍后再试", code="REGISTER_RATE_LIMITED", status_code=429)
-    await control_store.rate_limit_hit(
-        "register", ip, window_seconds=settings.register_ip_window_seconds
-    )
     user, roles, pending = await register_user(
         db,
         username=payload.username,
@@ -318,7 +276,8 @@ async def me(
         roles=sorted(user.roles),
         permissions=sorted(user.permissions),
         must_change_password=must_change,
-        role=SYSTEM_ADMIN_CODE if user.is_admin else (min(user.roles) if user.roles else ""),
+        # 仅真实超管（非令牌）回显 SYSTEM_ADMIN；受限 bqb_adm_ 不得被识别为管理员身份
+        role=SYSTEM_ADMIN_CODE if is_platform_admin(user) else (min(user.roles) if user.roles else ""),
     )
 
 

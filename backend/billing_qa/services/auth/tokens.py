@@ -14,6 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import write_audit
+from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError  # noqa: F401 - AppError re-exported for callers
@@ -27,8 +28,24 @@ from billing_qa.services.workspaces.access import resolve_workspace_access
 TOKEN_SCOPE_TYPES = ("PROJECT", "USER", "GLOBAL")
 
 
+def expand_scopes(scopes: list[str]) -> set[str]:
+    """把 ``module:*`` 通配符展开为 ``ALL_PERMISSION_CODES`` 中的具体权限码集合。"""
+    expanded: set[str] = set()
+    for item in scopes:
+        if item in ALL_PERMISSION_CODES:
+            expanded.add(item)
+        elif item.endswith(":*"):
+            expanded.update(code for code in ALL_PERMISSION_CODES if code.startswith(item[:-1]))
+    return expanded
+
+
 def validate_scopes(scopes: list[str], *, scope_type: str) -> list[str]:
-    """校验 scopes：去重去空白；必须非空；``*`` 永远拒绝；必须是已知权限码或 ``module:*``。"""
+    """校验 scopes：去重去空白；必须非空；``*`` 永远拒绝；必须是已知权限码或 ``module:*``。
+
+    对 ``PROJECT`` / ``USER`` 令牌：通配符按 ``ALL_PERMISSION_CODES`` 展开后，凡命中任一
+    ``PAT_FORBIDDEN_PERMISSIONS``（如 ``user:*``、``ops:*``、``role:*``、``domain:*``、
+    ``audit:*``、``grader:*``、``project:*``）一律 422 拒绝，杜绝借通配符夹带越权权限。
+    """
     requested = sorted({str(item).strip() for item in scopes if str(item).strip()})
     if not requested:
         raise ValidationError("令牌必须显式声明至少一个 scopes 权限")
@@ -41,9 +58,13 @@ def validate_scopes(scopes: list[str], *, scope_type: str) -> list[str]:
             continue
         raise ValidationError(f"包含未知权限码: {item}")
     if scope_type in {"PROJECT", "USER"}:
-        forbidden = [item for item in requested if item in PAT_FORBIDDEN_PERMISSIONS]
+        expanded = expand_scopes(requested)
+        forbidden = sorted(expanded & PAT_FORBIDDEN_PERMISSIONS)
         if forbidden:
-            raise ValidationError("个人令牌不能申请平台管理、域治理或项目管理权限: " + ", ".join(forbidden))
+            raise ValidationError(
+                "个人令牌不能申请平台管理、域治理或项目管理权限（含通配符展开后命中的权限）: "
+                + ", ".join(forbidden)
+            )
     return requested
 
 
@@ -56,6 +77,16 @@ def _scope_matches(scopes: list[str], permission: str) -> bool:
     return False
 
 
+def _overreach_scopes(requested: list[str], perms: frozenset[str]) -> list[str]:
+    """返回超出 ``perms`` 的 scope 条目：通配符展开后的**全部**权限码都必须在 perms 内。"""
+    overreach: list[str] = []
+    for item in requested:
+        expanded = expand_scopes([item])
+        if not expanded or not expanded.issubset(perms):
+            overreach.append(item)
+    return overreach
+
+
 async def issue_token(
     db: AsyncSession,
     *,
@@ -66,8 +97,11 @@ async def issue_token(
     project_id: int | None = None,
     allowed_project_ids: list[int] | None = None,
     expires_in_days: float | None = None,
+    expires_at: datetime | None = None,
 ) -> tuple[SysApiToken, str]:
     """签发令牌并返回 (ORM 行, 明文令牌)。"""
+    from billing_qa.core.authz import is_platform_admin
+
     if user.is_pat:
         raise ForbiddenError("令牌不能用于签发新令牌")
     scope_type = (scope_type or "PROJECT").upper()
@@ -77,18 +111,20 @@ async def issue_token(
     if not name:
         raise ValidationError("令牌名称不能为空")
     requested = validate_scopes(scopes, scope_type=scope_type)
-    expires_at: datetime | None = None
+    resolved_expires_at: datetime | None = expires_at
     if expires_in_days is not None:
         if expires_in_days <= 0:
             raise ValidationError("有效期必须大于 0 天")
-        expires_at = now() + timedelta(days=float(expires_in_days))
+        resolved_expires_at = now() + timedelta(days=float(expires_in_days))
+    if resolved_expires_at is not None and resolved_expires_at <= now():
+        raise ValidationError("过期时间必须晚于当前时间")
 
     if scope_type == "GLOBAL":
-        if not user.is_admin:
+        if not is_platform_admin(user):
             raise ForbiddenError("仅系统管理员可签发全局令牌")
-        if expires_at is None:
+        if resolved_expires_at is None:
             raise ValidationError("全局令牌必须设置有效期（上限 365 天）")
-        if expires_at > now() + timedelta(days=settings.global_token_max_days):
+        if resolved_expires_at > now() + timedelta(days=settings.global_token_max_days):
             raise ValidationError(f"全局令牌有效期不能超过 {settings.global_token_max_days} 天")
         raw = f"{ADMIN_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
     else:
@@ -102,7 +138,7 @@ async def issue_token(
         token_hash=hash_api_token(raw),
         scopes=requested,
         scope_type=scope_type,
-        expires_at=expires_at,
+        expires_at=resolved_expires_at,
     )
     if scope_type == "PROJECT":
         if project_id is None:
@@ -113,24 +149,44 @@ async def issue_token(
         perms, _ = await compute_project_permissions(db, user, project)
         if "project:tokens:self" not in perms and "project:tokens:manage" not in perms:
             raise ForbiddenError("需要 project:tokens:self 或 project:tokens:manage 权限才能签发项目令牌")
-        if not user.is_admin:
-            overreach = [
-                item for item in requested if not any(_scope_matches([item], p) for p in perms)
-            ]
+        if not is_platform_admin(user):
+            # 通配符展开后的全部权限码都必须在操作者项目权限内（而非任一命中）
+            overreach = _overreach_scopes(requested, perms)
             if overreach:
                 raise ValidationError("不能签发超出自身项目权限的令牌: " + ", ".join(sorted(overreach)))
         token.project_id = int(project_id)
     elif scope_type == "USER":
         access = await resolve_workspace_access(db, user)
         accessible = set(access.allowed_project_ids)
-        if not accessible and not user.is_admin:
+        if not accessible and not is_platform_admin(user):
             raise ForbiddenError("尚未加入任何项目，无法签发个人多项目令牌")
+        wanted: set[int] = set()
         if allowed_project_ids:
             wanted = {int(item) for item in allowed_project_ids}
             unknown = wanted - accessible
-            if unknown and not user.is_admin:
+            if unknown and not is_platform_admin(user):
                 raise ValidationError("项目白名单包含无权访问的项目: " + ", ".join(str(x) for x in sorted(unknown)))
             token.allowed_project_ids = sorted(wanted)
+        if not is_platform_admin(user):
+            # 签发资格：非超管至少在 1 个可访问项目（及全部指定白名单项目）持有
+            # project:tokens:self 或 project:tokens:manage；PROJECT_VIEWER 等只读角色禁止签发 USER PAT。
+            candidates = sorted(wanted) if allowed_project_ids else sorted(accessible)
+            eligible = False
+            for pid in candidates:
+                project = await db.get(Project, int(pid))
+                if project is None or not project.is_active:
+                    continue
+                try:
+                    perms, _ = await compute_project_permissions(db, user, project)
+                except AppError:
+                    perms = frozenset()
+                if "project:tokens:self" in perms or "project:tokens:manage" in perms:
+                    eligible = True
+                    break
+            if not eligible:
+                raise ForbiddenError(
+                    "签发个人多项目令牌需要至少在 1 个可访问项目持有 project:tokens:self 或 project:tokens:manage 权限"
+                )
     db.add(token)
     write_audit(
         db,
@@ -139,7 +195,11 @@ async def issue_token(
         action="token.create",
         resource="sys_api_token",
         resource_id=None,
-        detail={"scope_type": scope_type, "scopes": requested, "expires_at": expires_at.isoformat() if expires_at else None},
+        detail={
+            "scope_type": scope_type,
+            "scopes": requested,
+            "expires_at": resolved_expires_at.isoformat() if resolved_expires_at else None,
+        },
     )
     await db.flush()
     await db.commit()
@@ -163,8 +223,11 @@ def token_out(token: SysApiToken) -> dict[str, Any]:
 
 
 async def list_tokens_for_user(db: AsyncSession, user: CurrentUser, *, user_id: int | None = None) -> list[dict[str, Any]]:
+    # 任何令牌（PROJECT / USER / GLOBAL）都不得列举令牌，防止令牌自举 / 横向枚举
+    if user.is_pat:
+        raise ForbiddenError("令牌不能用于查询令牌列表")
     target = int(user_id) if user_id is not None else user.id
-    if target != user.id and not user.is_admin:
+    if target != user.id and not is_platform_admin(user):
         raise ForbiddenError("只能查看本人的令牌")
     rows = (
         await db.execute(select(SysApiToken).where(SysApiToken.user_id == target).order_by(SysApiToken.id.desc()))
@@ -173,10 +236,12 @@ async def list_tokens_for_user(db: AsyncSession, user: CurrentUser, *, user_id: 
 
 
 async def revoke_token(db: AsyncSession, *, token_id: int, user: CurrentUser) -> None:
+    if user.is_pat:
+        raise ForbiddenError("令牌不能用于吊销令牌")
     token = await db.get(SysApiToken, token_id)
     if token is None:
         raise NotFoundError("令牌不存在")
-    if token.user_id != user.id and not user.is_admin:
+    if token.user_id != user.id and not is_platform_admin(user):
         raise ForbiddenError("只能吊销本人的令牌")
     if token.revoked_at is not None:
         raise ConflictError("令牌已吊销")

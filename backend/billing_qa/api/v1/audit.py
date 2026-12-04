@@ -51,8 +51,8 @@ async def list_audit_logs_api(
         # 具备平台级 audit:read 者（SYSTEM_ADMIN / PLATFORM_AUDITOR / 带 audit:read 的超管全局令牌）可查全平台
         project_id = None
         domain_id = None
-    elif user.is_admin and scope is None and not has_project_header:
-        # 平台管理员未显式指定项目时，默认查看全平台审计。
+    elif scope is None and not has_project_header:
+        # 平台审计员等具备 audit:read 者未显式指定项目时，默认查看全平台审计（无需 X-Project-Id）
         project_id = None
         domain_id = None
     else:

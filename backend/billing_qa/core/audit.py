@@ -45,6 +45,15 @@ def fit_audit_value(column: str, value: Any) -> Any:
     return value if len(value) <= limit else value[:limit]
 
 
+def _with_token_id(detail: dict[str, Any] | None, token_id: int | None) -> dict[str, Any] | None:
+    """MCP / API 令牌发起的写操作在审计 detail 中附带 ``token_id``（ARCH-001 §7 全链路溯源）。"""
+    if token_id is None:
+        return detail
+    merged = dict(detail or {})
+    merged.setdefault("token_id", int(token_id))
+    return merged
+
+
 def write_audit(
     db: AsyncSession,
     *,
@@ -60,7 +69,9 @@ def write_audit(
     success: bool = True,
     actor_id: int | None = None,
     actor_username: str | None = None,
+    token_id: int | None = None,
 ) -> SysAuditLog:
+    resolved_token_id = token_id if token_id is not None else (user.token_id if user is not None else None)
     row = SysAuditLog(
         project_id=project_id,
         domain_id=domain_id,
@@ -75,7 +86,7 @@ def write_audit(
         method=fit_audit_value("method", method),
         path=fit_audit_value("path", path),
         success=success,
-        detail=detail,
+        detail=_with_token_id(detail, resolved_token_id),
     )
     db.add(row)
     return row
@@ -136,8 +147,9 @@ AUDITED_MUTATION_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"^/workspaces/domain-registrations/\d+/?$"), "domain_registration_request", "domain_registration.cancel"),
     (re.compile(r"^/workspaces/domain-registrations/\d+/review$"), "domain_registration_request", "domain_registration.review"),
     # R2 FINAL-28：手动 / 全平台数据清理属于破坏性写操作，必须落审计
+    # （与 api/v1/ops.py 实际路由 ``/ops/maintenance/cleanup/run`` 严格一致）
     (re.compile(r"^/maintenance/cleanup/run$"), "maintenance_run", "maintenance.cleanup"),
-    (re.compile(r"^/ops/cleanup/run$"), "maintenance_run", "ops.cleanup"),
+    (re.compile(r"^/ops/maintenance/cleanup/run$"), "maintenance_run", "ops.cleanup"),
 )
 
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -168,6 +180,7 @@ async def record_mutation_audit(
     method: str,
     path: str,
     status_code: int,
+    token_id: int | None = None,
 ) -> None:
     """独立事务写入审计；审计失败只记日志，绝不影响业务请求。"""
     try:
@@ -178,6 +191,7 @@ async def record_mutation_audit(
                 user=None,
                 actor_id=actor_id,
                 actor_username=actor_username,
+                token_id=token_id,
                 action=action,
                 resource=resource,
                 resource_id=resource_id,
@@ -249,23 +263,34 @@ async def record_cleanup_audit(
         logger.exception("数据清理审计落库失败 run_id=%s scope=%s", run_id, scope)
 
 
-def _actor_from_request(request: Any) -> tuple[int | None, str]:
-    """从 Bearer 令牌解析操作者（仅解码载荷，不做吊销 / DB 校验）。"""
+def _actor_from_request(request: Any) -> tuple[int | None, str, int | None]:
+    """解析操作者：(actor_id, actor_username, token_id)。
+
+    优先读取鉴权依赖挂到 ``request.state.current_user`` 的 ``CurrentUser``（已完整校验
+    账号状态 / token_version / 令牌哈希），MCP 令牌（``bqb_pat_`` / ``bqb_adm_``）由此
+    得到真实 ``actor_id`` / ``actor_username`` / ``token_id``，而不再落为 ``anonymous``。
+    """
+    resolved = getattr(getattr(request, "state", None), "current_user", None)
+    resolved_id = getattr(resolved, "id", None)
+    if isinstance(resolved_id, int) and resolved_id > 0:
+        username = str(getattr(resolved, "username", "") or "unknown")
+        token_id = getattr(resolved, "token_id", None)
+        return resolved_id, username, (int(token_id) if isinstance(token_id, int) else None)
     header = str(request.headers.get("authorization") or "")
     token = header[7:] if header.lower().startswith("bearer ") else ""
     if not token:
-        return None, "anonymous"
+        return None, "anonymous", None
     payload_raw = token
     try:
         from billing_qa.core.security import decode_access_token
 
         payload = decode_access_token(payload_raw)
     except Exception:
-        return None, "anonymous"
+        return None, "anonymous", None
     subject = str(payload.get("sub") or "")
     username = str(payload.get("username") or subject or "unknown")
     actor_id = int(subject) if subject.isascii() and subject.isdigit() else None
-    return actor_id, username
+    return actor_id, username, None
 
 
 def _project_id_from_request(request: Any) -> int | None:
@@ -287,7 +312,7 @@ async def audit_mutation_middleware(request: Any, call_next: Any) -> Any:
         return response
     resource, resource_id, action = rule
     status_code = int(getattr(response, "status_code", 0) or 0)
-    actor_id, actor_username = await asyncio.to_thread(_actor_from_request, request)
+    actor_id, actor_username, token_id = await asyncio.to_thread(_actor_from_request, request)
     project_id = current_project_id() or _project_id_from_request(request)
     await record_mutation_audit(
         actor_id=actor_id,
@@ -299,5 +324,6 @@ async def audit_mutation_middleware(request: Any, call_next: Any) -> Any:
         method=method,
         path=relative,
         status_code=status_code,
+        token_id=token_id,
     )
     return response

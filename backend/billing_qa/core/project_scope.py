@@ -62,6 +62,14 @@ def _scope_allows(scopes: frozenset[str], permission: str) -> bool:
     return False
 
 
+#: 令牌可用资格：目标项目角色必须持有任一令牌权限（签发 / 使用同一口径）
+_TOKEN_ELIGIBILITY_PERMS: frozenset[str] = frozenset({"project:tokens:self", "project:tokens:manage"})
+
+
+def _has_token_eligibility(role_perm_sets: list[frozenset[str]]) -> bool:
+    return any(_TOKEN_ELIGIBILITY_PERMS & perms for perms in role_perm_sets)
+
+
 async def _role_permissions(db: AsyncSession, role_id: int, role_code: str) -> frozenset[str]:
     codes = (
         await db.execute(
@@ -159,6 +167,7 @@ async def compute_project_permissions(
     from billing_qa.core.authz import is_platform_admin
 
     platform_admin = is_platform_admin(user)
+    role_perm_sets: list[frozenset[str]] = []
     if platform_admin:
         merged: frozenset[str] = ALL_PERMISSION_CODES
     elif user.is_global_admin_token:
@@ -168,7 +177,7 @@ async def compute_project_permissions(
             p for p in ALL_PERMISSION_CODES if _scope_allows(user.token_scopes, p)
         )
     else:
-        role_perm_sets: list[frozenset[str]] = []
+        role_perm_sets = []
         row = (
             await db.execute(
                 select(SysRole.id, SysRole.code, SysRole.status)
@@ -226,6 +235,10 @@ async def compute_project_permissions(
                 if p not in PAT_FORBIDDEN_PERMISSIONS
                 and _scope_allows(user.token_scopes, p)
             )
+        # 目标项目必须实时具备令牌使用资格（tokens:self / tokens:manage）：
+        # 仅持有 PROJECT_VIEWER 等只读角色的项目，USER PAT 不得进入；PROJECT PAT 被降权后同样失效。
+        if not _has_token_eligibility(role_perm_sets):
+            raise _forbidden("当前项目角色不具备使用 API 令牌的权限")
 
     can_write_domain = (
         user.is_global_admin_token

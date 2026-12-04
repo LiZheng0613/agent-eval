@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import is_platform_admin, require_platform_permission
+from billing_qa.core.client_ip import resolve_client_ip
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.core.context import CurrentUser
@@ -119,9 +120,16 @@ class TokenCreate(BaseModel):
     expires_at: datetime | None = None
 
 
-def _require_platform_admin(user: CurrentUser) -> None:
-    if not is_platform_admin(user):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要平台管理员权限")
+async def reject_non_global_token(
+    user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """入驻 / 邀请码 / 申请 / 新域注册 / 令牌等身份敏感接口：PROJECT / USER 令牌一律 403。
+
+    仅超管全局令牌 ``bqb_adm_`` 可继续进入后续权限校验（受 ``token.scopes`` 收敛）。
+    """
+    if user.is_pat and not user.is_global_admin_token:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="API 令牌不能执行该操作，请使用登录会话")
+    return user
 
 
 def _domain_out(domain: AgentDomain) -> dict:
@@ -271,9 +279,8 @@ async def my_workspaces(
 async def create_domain(
     payload: DomainCreate,
     db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_platform_permission("domain:manage")),
 ) -> dict:
-    _require_platform_admin(user)
     exists = (
         await db.execute(select(AgentDomain.id).where(AgentDomain.code == payload.code))
     ).scalar_one_or_none()
@@ -323,9 +330,8 @@ async def update_domain(
     domain_id: int,
     payload: DomainUpdate,
     db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_platform_permission("domain:manage")),
 ) -> dict:
-    _require_platform_admin(user)
     domain = await db.get(AgentDomain, domain_id)
     if domain is None:
         raise NotFoundError("业务域不存在")
@@ -353,9 +359,8 @@ async def list_projects(
 async def create_project(
     payload: ProjectCreate,
     db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(require_platform_permission("domain:manage")),
 ) -> dict:
-    _require_platform_admin(user)
     domain = await db.get(AgentDomain, payload.domain_id)
     if domain is None:
         raise NotFoundError("业务域不存在")
@@ -659,9 +664,12 @@ async def delete_member(
 
 async def _project_token_mode(db: AsyncSession, project_id: int, user: CurrentUser) -> str:
     """令牌分权：``project:tokens:manage`` 可管全员；``project:tokens:self`` 仅本人。"""
+    project = await db.get(Project, project_id)
+    if project is None or not project.is_active:
+        raise NotFoundError("项目不存在或已停用")
     if is_platform_admin(user):
         return "manage"
-    perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
+    perms, _ = await compute_project_permissions(db, user, project)
     if "project:tokens:manage" in perms:
         return "manage"
     if "project:tokens:self" in perms:
@@ -669,7 +677,7 @@ async def _project_token_mode(db: AsyncSession, project_id: int, user: CurrentUs
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有执行该操作的权限")
 
 
-@router.get("/projects/{project_id}/tokens", summary="项目令牌列表（manage 全员 / self 仅本人）")
+@router.get("/projects/{project_id}/tokens", summary="项目令牌列表（manage 全员 / self 仅本人）", dependencies=[Depends(reject_non_global_token)])
 async def list_tokens(
     project_id: int,
     db: AsyncSession = Depends(get_db),
@@ -696,7 +704,7 @@ async def list_tokens(
     ]
 
 
-@router.post("/projects/{project_id}/tokens", status_code=201, summary="签发本人项目令牌")
+@router.post("/projects/{project_id}/tokens", status_code=201, summary="签发本人项目令牌", dependencies=[Depends(reject_non_global_token)])
 async def create_token(
     project_id: int,
     payload: TokenCreate,
@@ -707,8 +715,14 @@ async def create_token(
     from billing_qa.services.auth.tokens import issue_token, token_out
 
     project = await db.get(Project, project_id)
-    if project is None:
-        raise NotFoundError("项目不存在")
+    if project is None or not project.is_active:
+        raise NotFoundError("项目不存在或已停用")
+    expires_at: datetime | None = None
+    if payload.expires_at is not None:
+        # 本地时间按项目口径归一化后必须晚于当前时间，透传写入 SysApiToken.expires_at
+        expires_at = normalize_local(payload.expires_at)
+        if expires_at is None or expires_at <= now():
+            raise ValidationError("令牌过期时间必须晚于当前时间")
     token, raw = await issue_token(
         db,
         user=user,
@@ -716,12 +730,12 @@ async def create_token(
         scopes=payload.scopes,
         scope_type="PROJECT",
         project_id=project_id,
-        expires_in_days=None,
+        expires_at=expires_at,
     )
     return {**token_out(token), "token": raw, "note": "明文令牌仅本次响应返回，请立即保存"}
 
 
-@router.delete("/projects/{project_id}/tokens/{token_id}", summary="吊销项目令牌（manage 全员 / self 仅本人）")
+@router.delete("/projects/{project_id}/tokens/{token_id}", summary="吊销项目令牌（manage 全员 / self 仅本人）", dependencies=[Depends(reject_non_global_token)])
 async def revoke_token(
     project_id: int,
     token_id: int,
@@ -851,7 +865,7 @@ async def workspace_roles(
     return items
 
 
-@router.get("/directory", summary="公开业务域 / 项目目录（无 PII）")
+@router.get("/directory", summary="公开业务域 / 项目目录（无 PII）", dependencies=[Depends(reject_non_global_token)])
 async def directory(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
@@ -1010,20 +1024,32 @@ async def domains_overview(
         ).all()
     )
     domain_ids = access.domain_ids()
-    pending_join = dict(
-        (
-            await db.execute(
-                select(ProjectJoinRequest.domain_id, func.count())
-                .where(ProjectJoinRequest.domain_id.in_(domain_ids), ProjectJoinRequest.status == "PENDING")
-                .group_by(ProjectJoinRequest.domain_id)
-            )
-        ).all()
-    ) if domain_ids else {}
+    pending_join = (
+        dict(
+            (
+                await db.execute(
+                    select(ProjectJoinRequest.domain_id, func.count())
+                    .where(
+                        ProjectJoinRequest.domain_id.in_(domain_ids),
+                        ProjectJoinRequest.target_type == "DOMAIN",
+                        ProjectJoinRequest.status == "PENDING",
+                    )
+                    .group_by(ProjectJoinRequest.domain_id)
+                )
+            ).all()
+        )
+        if domain_ids
+        else {}
+    )
     pending_join_project = dict(
         (
             await db.execute(
                 select(ProjectJoinRequest.project_id, func.count())
-                .where(ProjectJoinRequest.project_id.in_(allowed), ProjectJoinRequest.status == "PENDING")
+                .where(
+                    ProjectJoinRequest.project_id.in_(allowed),
+                    ProjectJoinRequest.target_type == "PROJECT",
+                    ProjectJoinRequest.status == "PENDING",
+                )
                 .group_by(ProjectJoinRequest.project_id)
             )
         ).all()
@@ -1031,16 +1057,21 @@ async def domains_overview(
     domains: dict[int, dict] = {}
     for row in access.rows:
         did = int(row.domain.id)
-        entry = domains.setdefault(
-            did,
-            {
+        manage_members = "domain:members:manage" in row.domain_permissions or is_platform_admin(user)
+        if did in domains:
+            entry = domains[did]
+        else:
+            entry = {
                 "domain": _domain_out(row.domain),
                 "domain_role": row.domain_role_code,
-                "can_manage_members": "domain:members:manage" in row.domain_permissions or is_platform_admin(user),
+                "can_manage_members": manage_members,
                 "projects": [],
                 "totals": {"cases": 0, "running_tasks": 0, "pending_promotions": 0, "pending_requests": 0},
-            },
-        )
+            }
+            # 领域级待审入组申请仅在域初始化时计入一次，且仅对具备域成员管理权者可见
+            if manage_members:
+                entry["totals"]["pending_requests"] += int(pending_join.get(did, 0))
+            domains[did] = entry
         pid = int(row.project.id)
         total, passed = pass_map.get(pid, (0, 0))
         entry["projects"].append(
@@ -1057,7 +1088,7 @@ async def domains_overview(
         entry["totals"]["cases"] += int(case_counts.get(pid, 0))
         entry["totals"]["running_tasks"] += int(running_counts.get(pid, 0))
         entry["totals"]["pending_promotions"] += int(pending_target.get(pid, 0))
-        entry["totals"]["pending_requests"] += int(pending_join_project.get(pid, 0)) + int(pending_join.get(did, 0))
+        entry["totals"]["pending_requests"] += int(pending_join_project.get(pid, 0))
     totals = {
         "projects": len(allowed),
         "cases": sum(d["totals"]["cases"] for d in domains.values()),
@@ -1173,7 +1204,7 @@ async def remove_domain_member_api(
 
 
 # ------------------------------ 加入 / 晋升申请 ------------------------------ #
-@router.post("/join-requests", status_code=201, summary="发起加入 / 角色晋升申请（支持多域批量拆单）")
+@router.post("/join-requests", status_code=201, summary="发起加入 / 角色晋升申请（支持多域批量拆单）", dependencies=[Depends(reject_non_global_token)])
 async def create_join_requests_api(
     payload: JoinRequestCreate,
     db: AsyncSession = Depends(get_db),
@@ -1196,7 +1227,7 @@ async def create_join_requests_api(
     return {"created": [join_request_out(row) for row in created], "count": len(created)}
 
 
-@router.get("/join-requests/my", summary="我的申请记录")
+@router.get("/join-requests/my", summary="我的申请记录", dependencies=[Depends(reject_non_global_token)])
 async def my_join_requests_api(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
@@ -1204,7 +1235,7 @@ async def my_join_requests_api(
     return await list_my_join_requests(db, user)
 
 
-@router.delete("/join-requests/{request_id}", summary="撤销我的待审申请")
+@router.delete("/join-requests/{request_id}", summary="撤销我的待审申请", dependencies=[Depends(reject_non_global_token)])
 async def cancel_join_request_api(
     request_id: int,
     db: AsyncSession = Depends(get_db),
@@ -1224,7 +1255,7 @@ async def project_join_requests_api(
     return await list_pending_join_requests(db, target_type="PROJECT", project_id=project_id)
 
 
-@router.post("/join-requests/{request_id}/review", summary="审批入组 / 升级申请（项目或领域）")
+@router.post("/join-requests/{request_id}/review", summary="审批入组 / 升级申请（项目或领域）", dependencies=[Depends(reject_non_global_token)])
 async def review_join_request_api(
     request_id: int,
     payload: JoinRequestReview,
@@ -1341,20 +1372,19 @@ async def revoke_domain_invite(
     return {"revoked": True}
 
 
-@router.post("/invites/redeem", summary="兑换邀请码并加入目标项目 / 领域（IP 限流）")
+@router.post("/invites/redeem", summary="兑换邀请码并加入目标项目 / 领域（IP 限流）", dependencies=[Depends(reject_non_global_token)])
 async def redeem_invite_api(
     payload: InviteRedeem,
     request: Request,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    ip = request.client.host if request.client else None
-    if not await control_store.rate_limit_allowed(
+    ip = resolve_client_ip(request)
+    if not await control_store.consume_rate_limit(
         "invite_redeem", ip, limit=settings.invite_redeem_ip_rate_limit,
         window_seconds=settings.invite_redeem_ip_window_seconds,
     ):
         raise AppError("邀请码兑换过于频繁，请稍后再试", code="INVITE_REDEEM_RATE_LIMITED", status_code=429)
-    await control_store.rate_limit_hit("invite_redeem", ip, window_seconds=settings.invite_redeem_ip_window_seconds)
     result = await redeem_invite_code(db, raw_code=payload.code, user_id=user.id, actor=user)
     write_audit(
         db, project_id=result.get("project_id"), domain_id=result.get("domain_id"), user=user,
@@ -1366,7 +1396,7 @@ async def redeem_invite_api(
 
 
 # ------------------------------ 新业务域注册申请 ------------------------------ #
-@router.post("/domain-registrations", status_code=201, summary="提交新业务域注册申请")
+@router.post("/domain-registrations", status_code=201, summary="提交新业务域注册申请", dependencies=[Depends(reject_non_global_token)])
 async def create_domain_registration_api(
     payload: DomainRegistrationCreate,
     db: AsyncSession = Depends(get_db),
@@ -1379,7 +1409,7 @@ async def create_domain_registration_api(
     return registration_out(row, {"applicant_username": user.username, "applicant_display_name": user.display_name})
 
 
-@router.get("/domain-registrations", summary="新业务域注册申请列表（本人；平台 domain:manage 可看全部）")
+@router.get("/domain-registrations", summary="新业务域注册申请列表（本人；平台 domain:manage 可看全部）", dependencies=[Depends(reject_non_global_token)])
 async def list_domain_registrations_api(
     status: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
@@ -1392,7 +1422,7 @@ async def list_domain_registrations_api(
     return await list_domain_registrations(db, status=status, applicant_id=user.id)
 
 
-@router.delete("/domain-registrations/{request_id}", summary="撤销我的新域注册申请")
+@router.delete("/domain-registrations/{request_id}", summary="撤销我的新域注册申请", dependencies=[Depends(reject_non_global_token)])
 async def cancel_domain_registration_api(
     request_id: int,
     db: AsyncSession = Depends(get_db),

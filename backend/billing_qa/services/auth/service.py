@@ -12,10 +12,11 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import fit_audit_value
+from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.exceptions import (
@@ -122,6 +123,12 @@ def add_audit(
         if actor_id is not None
         else (actor.id if actor and actor.id else None)
     )
+    resolved_detail = detail
+    actor_token_id = getattr(actor, "token_id", None) if actor is not None else None
+    if isinstance(actor_token_id, int) and actor_token_id > 0:
+        # ARCH-001 §7：令牌发起的写操作在 detail 中附带 token_id 供全链路溯源
+        resolved_detail = dict(detail or {})
+        resolved_detail.setdefault("token_id", actor_token_id)
     db.add(
         SysAuditLog(
             project_id=current_project_id_var.get(),
@@ -140,7 +147,7 @@ def add_audit(
             user_agent=fit_audit_value("user_agent", user_agent),
             status_code=status_code,
             success=success,
-            detail=detail,
+            detail=resolved_detail,
             created_at=_now(),
         )
     )
@@ -433,7 +440,12 @@ async def register_user(
         token_version=1,
     )
     db.add(user)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # 并发同名注册由 sys_user.username_lower 唯一索引兜底，统一返回 409 而非 500
+        await db.rollback()
+        raise ConflictError("用户名已存在") from exc
     await db.execute(sys_user_role.insert().values(user_id=user.id, role_id=role.id))
     joined: dict[str, Any] | None = None
     if code:
@@ -590,12 +602,16 @@ async def set_user_domain_roles(
         target[domain_id] = role_id
     before_project_ids = await _accessible_project_ids(db, user_id)
     removed_any = False
+    changed_any = False
     for domain_id in list(before):
         if domain_id not in target:
             await db.delete(before[domain_id][0])
             removed_any = True
+            changed_any = True
     result: list[tuple[DomainMember, AgentDomain, SysRole]] = []
     for domain_id, role_id in target.items():
+        if domain_id in before and int(before[domain_id][2].id) != role_id:
+            changed_any = True
         member = await upsert_domain_member_internal(db, domain_id=domain_id, user_id=user_id, role_id=role_id)
         domain = await db.get(AgentDomain, domain_id)
         role = await db.get(SysRole, role_id)
@@ -603,7 +619,9 @@ async def set_user_domain_roles(
     await db.flush()
     after_project_ids = await _accessible_project_ids(db, user_id)
     downgraded = removed_any or bool(before_project_ids - after_project_ids)
-    if downgraded:
+    # ARCH-001 §3.3：任何原地域角色变更（含 DOMAIN_OWNER → DOMAIN_VIEWER 降权）一律递增 token_version，
+    # 保证旧会话 / 令牌立即按新角色重新算权；升权零中断仅适用于新增成员关系。
+    if changed_any or downgraded:
         user.token_version += 1
     # 任何成员关系变更后都重新收敛令牌（幂等）：失去资格项目的 PAT 立即吊销
     await sync_tokens_after_membership_change(db, user_id, reason="domain_roles_changed")
@@ -762,7 +780,7 @@ async def _ensure_can_assign_roles(
     db: AsyncSession, actor: CurrentUser | None, roles: list[SysRole]
 ) -> None:
     """禁止非系统管理员分配 SYSTEM_ADMIN 或超出自身权限集的角色（防水平/垂直提权）。"""
-    if actor is None or actor.is_admin:
+    if actor is None or is_platform_admin(actor):
         return
     if any(role.code == SYSTEM_ADMIN_CODE for role in roles):
         raise ForbiddenError("非系统管理员不能分配系统管理员角色")
@@ -775,7 +793,7 @@ def _ensure_can_grant_permissions(
     actor: CurrentUser | None, permission_codes: list[str]
 ) -> None:
     """禁止非系统管理员向角色授予自身不具备的权限码（防角色提权）。"""
-    if actor is None or actor.is_admin:
+    if actor is None or is_platform_admin(actor):
         return
     if not set(permission_codes).issubset(actor.permissions):
         raise ForbiddenError("不能授予超出自身权限范围的权限")
@@ -785,7 +803,7 @@ async def _ensure_can_manage_target_user(
     db: AsyncSession, actor: CurrentUser | None, target_user_id: int
 ) -> None:
     """非系统管理员不得修改、停用、重置或篡改系统管理员账号。"""
-    if actor is None or actor.is_admin:
+    if actor is None or is_platform_admin(actor):
         return
     if await _is_system_admin(db, target_user_id):
         raise ForbiddenError("非系统管理员不能操作系管账号")
@@ -1256,31 +1274,51 @@ async def _validate_derived_roles(
     return dev_role_id, qa_role_id
 
 
-async def _bump_token_version_for_role_users(db: AsyncSession, role_id: int) -> None:
-    """降权 / 禁用角色：同步递增持有该角色的全部用户 token_version（三层成员表）。"""
-    affected = select(sys_user_role.c.user_id).where(sys_user_role.c.role_id == role_id)
+async def _bump_token_version_for_role_users(db: AsyncSession, role_id: int) -> list[int]:
+    """降权 / 禁用角色：同步递增持有该角色的全部用户 token_version（三层成员表）。
+
+    覆盖范围：平台角色持有者、直属 ``DomainMember`` / ``ProjectMember`` 持有者，以及
+    通过 ``dev_role_id`` / ``qa_role_id`` 派生引用该 PROJECT 角色的 ``DomainMember`` 用户。
+    返回受影响的用户 ID 列表（供令牌同步吊销）。
+    """
+    direct = select(sys_user_role.c.user_id).where(sys_user_role.c.role_id == role_id)
+    affected_ids: set[int] = set((await db.execute(direct)).scalars().all())
+    for member_model in (DomainMember, ProjectMember):
+        rows = await db.execute(
+            select(member_model.user_id).where(member_model.role_id == role_id)
+        )
+        affected_ids.update(int(item) for item in rows.scalars().all())
+    derived_rows = await db.execute(
+        select(DomainMember.user_id)
+        .join(SysRole, SysRole.id == DomainMember.role_id)
+        .where(or_(SysRole.dev_role_id == role_id, SysRole.qa_role_id == role_id))
+    )
+    affected_ids.update(int(item) for item in derived_rows.scalars().all())
+    if not affected_ids:
+        return []
     await db.execute(
         SysUser.__table__.update()
-        .where(SysUser.id.in_(affected))
+        .where(SysUser.id.in_(affected_ids))
         .values(token_version=SysUser.token_version + 1)
     )
-    for member_model in (DomainMember, ProjectMember):
-        await db.execute(
-            SysUser.__table__.update()
-            .where(
-                SysUser.id.in_(
-                    select(member_model.user_id).where(member_model.role_id == role_id)
-                )
-            )
-            .values(token_version=SysUser.token_version + 1)
-        )
+    return sorted(affected_ids)
+
+
+async def _sync_tokens_for_users(db: AsyncSession, user_ids: list[int], *, reason: str) -> None:
+    """按用户逐个收敛令牌（失去资格项目的 PAT 立即吊销）。"""
+    if not user_ids:
+        return
+    from billing_qa.services.workspaces.onboarding import sync_tokens_after_membership_change
+
+    for uid in user_ids:
+        await sync_tokens_after_membership_change(db, int(uid), reason=reason)
 
 
 async def _ensure_can_manage_role(
     db: AsyncSession, actor: CurrentUser | None, role: SysRole
 ) -> None:
     """非系统管理员不得修改/停用/启用/删除系统管理员角色或权限高于自身的角色。"""
-    if actor is None or actor.is_admin:
+    if actor is None or is_platform_admin(actor):
         return
     if role.code == SYSTEM_ADMIN_CODE:
         raise ForbiddenError("非系统管理员不能修改系统管理员角色")
@@ -1403,11 +1441,17 @@ async def update_role(
     if (dev_role_id is not None or qa_role_id is not None) and role.scope != "DOMAIN":
         raise ValidationError("仅业务域（DOMAIN）角色可配置 DEV / QA 派生角色")
     if role.scope == "DOMAIN" and (dev_role_id is not None or qa_role_id is not None):
+        old_dev, old_qa = role.dev_role_id, role.qa_role_id
         dev_id, qa_id = await _validate_derived_roles(
             db, scope="DOMAIN", dev_role_id=dev_role_id, qa_role_id=qa_role_id
         )
         role.dev_role_id = dev_id
         role.qa_role_id = qa_id
+        if (dev_id, qa_id) != (old_dev, old_qa):
+            # 派生关系变化 = 持有者项目权限变化：递增 token_version 并同步吊销令牌
+            await db.flush()
+            affected = await _bump_token_version_for_role_users(db, role.id)
+            await _sync_tokens_for_users(db, affected, reason="domain_role_derivation_changed")
     if name is not None:
         role.name = name.strip()
     if description is not None:
@@ -1417,7 +1461,8 @@ async def update_role(
     if status is not None:
         role.status = status
         if status == "DISABLED":
-            await _bump_token_version_for_role_users(db, role.id)
+            affected = await _bump_token_version_for_role_users(db, role.id)
+            await _sync_tokens_for_users(db, affected, reason="role_disabled")
     add_audit(
         db,
         actor=actor,
@@ -1476,7 +1521,8 @@ async def set_role_permissions(
             )
         )
     if downgraded:
-        await _bump_token_version_for_role_users(db, role.id)
+        affected = await _bump_token_version_for_role_users(db, role.id)
+        await _sync_tokens_for_users(db, affected, reason="role_permissions_downgraded")
     add_audit(
         db,
         actor=actor,

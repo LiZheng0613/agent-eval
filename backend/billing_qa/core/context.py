@@ -26,6 +26,8 @@ class CurrentUser:
     is_global_admin_token: bool = False
     # ARCH-001 §7：USER 令牌可选的项目白名单；None 表示跟随本人全部有权访问的项目
     allowed_project_ids: frozenset[int] | None = None
+    # ARCH-001 §7：签发本次请求的 MCP / API 令牌 ID（sys_api_token.id），用于审计溯源
+    token_id: int | None = None
 
     @property
     def is_token(self) -> bool:

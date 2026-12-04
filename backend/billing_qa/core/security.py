@@ -350,7 +350,8 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             id=user.id,
             username=user.username,
             display_name=user.display_name,
-            roles=roles,
+            # 受限令牌不得回显持有人真实角色集（避免前端 / 调用方误判为全权超管）
+            roles=frozenset(),
             permissions=frozenset(
                 p for p in ALL_PERMISSION_CODES if _token_scope_allows(scopes, p)
             ),
@@ -359,6 +360,7 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             token_scopes=scopes,
             is_pat=True,
             is_global_admin_token=True,
+            token_id=int(row.id),
         )
 
     if raw_token.startswith(ADMIN_TOKEN_PREFIX):
@@ -375,12 +377,15 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             username=user.username,
             display_name=user.display_name,
             roles=roles,
-            permissions=permissions,
+            # 未绑定项目前不给任何平台 / 项目权限，避免 /auth/me 泄漏持有人真实权限集
+            permissions=frozenset(),
+            platform_permissions=frozenset(),
             is_admin=False,
             project_id=None,
             token_scopes=frozenset(p for p in scopes if p not in PAT_FORBIDDEN_PERMISSIONS),
             is_pat=True,
             allowed_project_ids=normalize_allowed_project_ids(row.allowed_project_ids),
+            token_id=int(row.id),
         )
 
     # PROJECT：锁死单项目，实时核验 ProjectMember 或有效 DomainMember（派生角色非空）
@@ -414,13 +419,15 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         username=user.username,
         display_name=user.display_name,
         roles=roles,
-        permissions=permissions,
+        # 未绑定项目前不给任何平台 / 项目权限（绑定项目时由 compute_project_permissions 实时收敛）
+        permissions=frozenset(),
         # 彻底剥离管理员身份：PAT 永远不能触碰任何平台管理接口或 L1/L2 写权。
         is_admin=False,
         project_id=project.id,
         token_scopes=scopes,
         is_pat=True,
         platform_permissions=frozenset(),
+        token_id=int(row.id),
     )
 
 
@@ -519,14 +526,18 @@ async def get_current_user(
     if credentials is not None and credentials.credentials:
         raw = credentials.credentials
         if raw.startswith(_TOKEN_PREFIXES):
-            return await _bind_request_project(request, await _load_pat_user(db, raw), db)
+            user = await _bind_request_project(request, await _load_pat_user(db, raw), db)
+            request.state.current_user = user
+            return user
         payload = decode_access_token(raw)
         # 下载票据仅允许作为 GET 导出接口的 query ticket，严禁当作普通 Bearer 令牌使用
         if payload.get("scope") == DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("下载凭证不能作为普通访问令牌使用")
-        return await _bind_request_project(
+        user = await _bind_request_project(
             request, await resolve_token_user(payload, db=db), db
         )
+        request.state.current_user = user
+        return user
 
     if ticket:
         # 浏览器原生下载无法设置 Authorization 头：仅允许 GET 访问白名单导出接口。
@@ -536,7 +547,9 @@ async def get_current_user(
         if payload.get("scope") != DOWNLOAD_TICKET_SCOPE:
             raise _unauthorized("无效的下载凭证")
         user = await resolve_token_user(payload, db=db, allow_download_scope=True)
-        return await _bind_ticket_project(request, payload, user, db)
+        user = await _bind_ticket_project(request, payload, user, db)
+        request.state.current_user = user
+        return user
 
     raise _unauthorized("未登录或缺少访问令牌")
 

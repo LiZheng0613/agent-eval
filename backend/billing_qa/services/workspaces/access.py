@@ -72,9 +72,18 @@ async def _domain_memberships(
 
 
 async def _project_roles_by_ids(db: AsyncSession, role_ids: set[int]) -> dict[int, SysRole]:
+    """派生 PROJECT 角色必须是 ACTIVE：被禁用的派生角色不得带来任何项目可见性。"""
     if not role_ids:
         return {}
-    rows = (await db.execute(select(SysRole).where(SysRole.id.in_(role_ids)))).scalars().all()
+    rows = (
+        await db.execute(
+            select(SysRole).where(
+                SysRole.id.in_(role_ids),
+                SysRole.status == "ACTIVE",
+                SysRole.scope == "PROJECT",
+            )
+        )
+    ).scalars().all()
     return {int(role.id): role for role in rows}
 
 
