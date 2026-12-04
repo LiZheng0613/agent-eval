@@ -146,10 +146,21 @@ class ControlStore:
 
     一旦成功连接 Redis，分布式运行锁操作在 Redis 瞬断时**fail-closed**，不再
     静默降级为进程内锁，杜绝多实例部署下的脑裂双主。
+
+    R2 FINAL-11：启动期 Redis 不可达时不再永久进程内降级——后台以指数退避
+    （2s → 4s → ... 上限 30s）自动重连，恢复后自动切回 Redis 客户端。
     """
+
+    #: 重连初始间隔（秒）
+    RECONNECT_INITIAL_SECONDS = 2.0
+    #: 重连最大间隔（秒）
+    RECONNECT_MAX_SECONDS = 30.0
 
     def __init__(self) -> None:
         self._redis: aioredis.Redis | None = None
+        self._redis_url: str = settings.redis_url
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_attempts = 0
         self._local: OrderedDict[str, str] = OrderedDict()
         self._local_hash: OrderedDict[str, dict[str, str]] = OrderedDict()
         # 进程内运行锁：name -> (token, 过期时刻 monotonic 秒)
@@ -174,6 +185,70 @@ class ControlStore:
     def using_redis(self) -> bool:
         return self._connected and self._redis is not None
 
+    @property
+    def redis_mode(self) -> str:
+        """观测字段：``redis`` 表示当前走 Redis，``fallback`` 表示进程内降级。"""
+        return "redis" if self.using_redis else "fallback"
+
+    def _new_client(self) -> aioredis.Redis:
+        return aioredis.from_url(
+            self._redis_url,
+            decode_responses=True,
+            socket_connect_timeout=3.0,
+            socket_timeout=5.0,
+        )
+
+    def _cancel_reconnect(self) -> None:
+        task = self._reconnect_task
+        self._reconnect_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_reconnect(self) -> None:
+        """启动后台重连任务（幂等）；没有运行中的事件循环时静默跳过。"""
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._reconnect_task = loop.create_task(self._reconnect_loop())
+
+    def _next_backoff(self, current: float) -> float:
+        """下一次重连间隔：指数退避，上限 :attr:`RECONNECT_MAX_SECONDS`。"""
+        return min(current * 2, self.RECONNECT_MAX_SECONDS)
+
+    async def _reconnect_loop(self) -> None:
+        """指数退避重连，直到成功或被 :meth:`close` 取消。"""
+        delay = self.RECONNECT_INITIAL_SECONDS
+        while self._redis is None:
+            await asyncio.sleep(delay)
+            delay = self._next_backoff(delay)
+            client = self._new_client()
+            try:
+                await client.ping()
+            except Exception as exc:
+                self._reconnect_attempts += 1
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+                logger.info(
+                    "Redis 重连失败（第 %d 次，%.0fs 后重试）: %s",
+                    self._reconnect_attempts,
+                    delay,
+                    exc,
+                )
+                continue
+            self._redis = client
+            self._connected = True
+            logger.info(
+                "Redis 控制面重连成功（此前降级 %d 次）: %s",
+                self._reconnect_attempts,
+                self._redis_url,
+            )
+            self._reconnect_attempts = 0
+            self._reconnect_task = None
+            return
+
     async def ping(self) -> bool:
         """探测 Redis 实时可用性（供健康检查使用，避免使用陈旧标志）。"""
         if self._redis is None:
@@ -190,23 +265,27 @@ class ControlStore:
         if self._redis is not None and self._connected:
             return
         self._checked = True
+        self._redis_url = settings.redis_url
+        client: aioredis.Redis | None = None
         try:
-            client = aioredis.from_url(
-                settings.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=3.0,
-                socket_timeout=5.0,
-            )
+            client = self._new_client()
             await client.ping()
             self._redis = client
             self._connected = True
-            logger.info("Redis 控制面已连接: %s", settings.redis_url)
+            self._reconnect_attempts = 0
+            self._cancel_reconnect()
+            logger.info("Redis 控制面已连接: %s", self._redis_url)
         except Exception as exc:
-            logger.warning("Redis 不可用，降级为进程内控制面: %s", exc)
+            logger.warning("Redis 不可用，降级为进程内控制面并启动后台重连: %s", exc)
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.aclose()
             self._redis = None
             self._connected = False
+            self._schedule_reconnect()
 
     async def close(self) -> None:
+        self._cancel_reconnect()
         if self._redis is not None:
             await self._redis.aclose()
             self._redis = None

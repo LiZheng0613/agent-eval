@@ -233,7 +233,11 @@ async def redoc_redirect() -> Response:
 
 @app.get("/health", tags=["系统"], summary="健康检查")
 async def health() -> dict:
-    """公开存活探针：仅返回 status，不暴露内部组件细节（详情见需鉴权的 /api/v1/ops/health）。"""
+    """公开存活探针：仅返回 status，不暴露内部组件细节（详情见需鉴权的 /api/v1/ops/health）。
+
+    R2 FINAL-11：附带 ``redis_mode``（redis / fallback）观测字段，便于发现控制面
+    长期处于进程内降级；``status`` 仍只反映数据库健康语义，不影响探针。
+    """
     from sqlalchemy import text
 
     db_ok = True
@@ -242,7 +246,7 @@ async def health() -> dict:
             await db.execute(text("SELECT 1"))
     except Exception:
         db_ok = False
-    return {"status": "ok" if db_ok else "degraded"}
+    return {"status": "ok" if db_ok else "degraded", "redis_mode": control_store.redis_mode}
 
 
 # MCP Streamable HTTP 端点（/mcp）。必须放在其余路由之后，内部子应用挂在
