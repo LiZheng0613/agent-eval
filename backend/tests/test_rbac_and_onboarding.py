@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import String, cast, delete, select, update
+from sqlalchemy import String, cast, delete, func, select, update
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import project_context
@@ -33,6 +33,7 @@ from billing_qa.core.permissions import (
     role_default_permissions,
 )
 from billing_qa.core.crypto import encrypt_value
+from billing_qa.core.exceptions import ConflictError, ForbiddenError
 from billing_qa.core.security import create_access_token, hash_api_token, hash_password
 from billing_qa.db.session import SessionLocal, open_bypass_session
 from billing_qa.main import app
@@ -45,8 +46,10 @@ from billing_qa.models.user import SysAuditLog, SysPermission, SysRole, SysUser,
 from billing_qa.models.workspace import (
     AgentDomain,
     DomainMember,
+    DomainRegistrationRequest,
     Project,
     ProjectInvite,
+    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
@@ -1129,3 +1132,735 @@ async def test_admin_promotes_to_multi_domain_and_downgrade_invalidates() -> Non
                 await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == promo_id))
                 await db.execute(delete(SysUser).where(SysUser.id == promo_id))
                 await db.commit()
+
+# --------------------------------------------------------------------------- #
+# WP-05：引导中心 / 多领域总览 / 聚合审批 / 成员 / 邀请码 / 新域注册
+# --------------------------------------------------------------------------- #
+async def test_directory_has_no_pii_and_marks_membership(rbac_world: dict) -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        _, headers = await _login(client, rbac_world["runner"])
+        resp = await client.get("/workspaces/directory", headers=headers)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert {d["code"] for d in body["domains"]} >= {"ask-bill", "ask-plan", "ask-cause"}
+        for key in ("email", "phone", "username", "last_login_ip"):
+            assert key not in str(body), key
+        bill_dev = next(p for p in body["projects"] if p["code"] == "ask-bill-dev")
+        assert bill_dev["joined"] is True and bill_dev["pending"] is False
+        cause_dev = next(p for p in body["projects"] if p["code"] == "ask-cause-dev")
+        assert cause_dev["joined"] is False
+        # 角色目录按作用域过滤，含派生角色信息
+        resp = await client.get("/workspaces/roles", headers=headers, params={"scope": "DOMAIN"})
+        assert resp.status_code == 200
+        codes = {r["code"] for r in resp.json()}
+        assert codes >= {"DOMAIN_OWNER", "DOMAIN_QA_LEAD", "DOMAIN_DEV_LEAD", "DOMAIN_VIEWER"}
+        assert all(r["scope"] == "DOMAIN" for r in resp.json())
+        qa_lead = next(r for r in resp.json() if r["code"] == "DOMAIN_QA_LEAD")
+        assert qa_lead["dev_role_code"] == "PROJECT_VIEWER" and qa_lead["qa_role_code"] == "PROJECT_OWNER"
+        resp = await client.get("/workspaces/roles", headers=headers, params={"scope": "PROJECT"})
+        assert rbac_world["custom_role"] in {r["code"] for r in resp.json()}
+
+
+async def test_domains_overview_hard_filters_to_visible_projects(rbac_world: dict) -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        _, headers = await _login(client, rbac_world["qa_lead"])
+        resp = await client.get("/workspaces/domains/overview", headers=headers)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        codes = {d["domain"]["code"] for d in body["domains"]}
+        assert codes == {"ask-bill", "ask-plan"}
+        projects = {p["code"] for d in body["domains"] for p in d["projects"]}
+        assert {"ask-bill-dev", "ask-bill-qa", "ask-plan-dev", "ask-plan-qa"} <= projects
+        assert not any(code.startswith("ask-cause") for code in projects)
+        for d in body["domains"]:
+            assert {"case_count", "recent_pass_rate", "running_tasks", "pending_promotions", "pending_join_requests"} <= set(d["projects"][0])
+            # 测试主管持 domain:asset_write 但无 domain:members:manage
+            assert d["can_manage_members"] is False
+        assert body["totals"]["projects"] == 4
+        # 普通执行者只能看到单项目
+        _, runner = await _login(client, rbac_world["runner"])
+        resp = await client.get("/workspaces/domains/overview", headers=runner)
+        assert resp.status_code == 200
+        assert {d["domain"]["code"] for d in resp.json()["domains"]} == {"ask-bill"}
+        assert resp.json()["totals"]["projects"] == 1
+
+
+async def _get_role_id(client: httpx.AsyncClient, admin_headers: dict, code: str) -> int:
+    resp = await client.get("/roles", headers=admin_headers)
+    return next(r["id"] for r in resp.json() if r["code"] == code)
+
+
+async def test_join_requests_batch_split_and_aggregated_approval(rbac_world: dict) -> None:
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        await _make_user(db, f"joiner_{sfx}")
+        joiner_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"joiner_{sfx}"))).scalar_one()
+        bill_owner = (await _role(db, "DOMAIN_OWNER")).id
+        bill = await _domain(db, "ask-bill")
+        plan = await _domain(db, "ask-plan")
+        cause = await _domain(db, "ask-cause")
+        await db.commit()
+    dom_owner_id = 0
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        try:
+            _, joiner = await _login(client, f"joiner_{sfx}")
+            # 一次勾选 3 个业务域发起多领域主管申请 → 按域拆单
+            resp = await client.post(
+                "/workspaces/join-requests",
+                headers=joiner,
+                json={"target_type": "DOMAIN", "requested_role_id": bill_owner, "domain_ids": [bill.id, plan.id, cause.id], "reason": "晋升申请"},
+            )
+            assert resp.status_code == 201, resp.text
+            assert resp.json()["count"] == 3
+            request_ids = [row["id"] for row in resp.json()["created"]]
+            # 重复提交被拒
+            resp = await client.post(
+                "/workspaces/join-requests", headers=joiner, json={"target_type": "DOMAIN", "requested_role_id": bill_owner, "domain_ids": [bill.id]}
+            )
+            assert resp.status_code == 409
+            # 高危角色严禁免审生效：申请后仍不是成员
+            resp = await client.get("/workspaces/my", headers=joiner)
+            assert resp.json()["domains"] == []
+            # 聚合审批箱只展示「我能处理的」：测试主管无 members:manage → 看不到任何域申请
+            _, lead = await _login(client, rbac_world["qa_lead"])
+            resp = await client.get("/workspaces/approvals/pending", headers=lead)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["domains"] == [] and resp.json()["total"] == 0
+            # 领域负责人（domain:members:manage）的聚合审批箱可见并可直接审批 ask-plan 那条
+            async with open_bypass_session() as db:
+                await _make_user(db, f"dom_owner_{sfx}", domain_memberships=((("ask-plan"), "DOMAIN_OWNER"),))
+                dom_owner_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"dom_owner_{sfx}"))).scalar_one()
+                await db.commit()
+            _, dom_owner = await _login(client, f"dom_owner_{sfx}")
+            resp = await client.get("/workspaces/approvals/pending", headers=dom_owner)
+            assert resp.status_code == 200 and {row["id"] for row in resp.json()["domains"]} == {request_ids[1]}
+            resp = await client.post(f"/workspaces/join-requests/{request_ids[1]}/review", headers=dom_owner, json={"action": "approve"})
+            assert resp.status_code == 200, resp.text
+            # 测试主管无 domain:members:manage → 即使拿到申请 ID 也审批 403（防 IDOR）
+            resp = await client.post(
+                f"/workspaces/join-requests/{request_ids[0]}/review", headers=lead, json={"action": "approve", "approved_role_id": bill_owner}
+            )
+            assert resp.status_code == 403
+            # 申请人不能审批自己的申请
+            resp = await client.post(
+                f"/workspaces/join-requests/{request_ids[0]}/review", headers=joiner, json={"action": "approve"}
+            )
+            assert resp.status_code == 403
+            # 平台管理员可覆写最终授予角色（降为 DOMAIN_VIEWER）
+            admin = await _admin_headers(client)
+            viewer_role = await _get_role_id(client, admin, "DOMAIN_VIEWER")
+            resp = await client.post(
+                f"/workspaces/join-requests/{request_ids[0]}/review", headers=admin, json={"action": "approve", "approved_role_id": viewer_role, "comment": "先观察"}
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["status"] == "APPROVED"
+            resp = await client.post(
+                f"/workspaces/join-requests/{request_ids[2]}/review", headers=admin, json={"action": "reject", "comment": "暂不需要"}
+            )
+            assert resp.status_code == 200 and resp.json()["status"] == "REJECTED"
+            # 批准后幂等写入 DomainMember（角色为覆写后的 DOMAIN_VIEWER）
+            resp = await client.get("/workspaces/my", headers=joiner)
+            domains = {d["domain"]["code"]: d["domain_role"] for d in resp.json()["domains"]}
+            assert domains == {"ask-bill": "DOMAIN_VIEWER", "ask-plan": "DOMAIN_OWNER"}
+            resp = await client.get("/workspaces/join-requests/my", headers=joiner)
+            assert {r["status"] for r in resp.json()} == {"APPROVED", "REJECTED"}
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(ProjectJoinRequest).where(ProjectJoinRequest.user_id == joiner_id))
+                await db.execute(delete(DomainMember).where(DomainMember.user_id.in_([joiner_id, dom_owner_id])))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_([joiner_id, dom_owner_id])))
+                await db.execute(delete(SysUser).where(SysUser.id.in_([joiner_id, dom_owner_id])))
+                await db.commit()
+
+
+async def test_domain_members_and_masked_candidates() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        await _make_user(db, f"cand_alpha_{sfx}", platform_roles=("PLATFORM_MEMBER",))
+        await _make_user(db, f"cand_beta_{sfx}", platform_roles=("PLATFORM_MEMBER",))
+        alpha_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"cand_alpha_{sfx}"))).scalar_one()
+        beta_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"cand_beta_{sfx}"))).scalar_one()
+        bill = await _domain(db, "ask-bill")
+        bill_dev = await _project(db, "ask-bill-dev")
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        try:
+            admin = await _admin_headers(client)
+            viewer_role = await _get_role_id(client, admin, "DOMAIN_VIEWER")
+            # 候选搜索脱敏（≤20 条）
+            resp = await client.get(f"/workspaces/domains/{bill.id}/member-candidates", headers=admin, params={"keyword": sfx})
+            assert resp.status_code == 200, resp.text
+            items = resp.json()
+            assert 1 <= len(items) <= 20
+            assert all(item["email_masked"].endswith("@example.com") and "***" in item["email_masked"] for item in items)
+            assert "email" not in items[0] and "phone" not in items[0]
+            # 普通平台成员（无域权限）访问域成员接口 → 403
+            _, plain = await _login(client, f"cand_beta_{sfx}")
+            resp = await client.get(f"/workspaces/domains/{bill.id}/member-candidates", headers=plain)
+            assert resp.status_code == 403
+            resp = await client.post(f"/workspaces/domains/{bill.id}/members", headers=admin, json={"user_id": alpha_id, "role_id": viewer_role})
+            assert resp.status_code == 201, resp.text
+            resp = await client.get(f"/workspaces/domains/{bill.id}/members", headers=admin)
+            assert any(m["user_id"] == alpha_id and m["email_masked"] for m in resp.json())
+            # 移出域成员：同事务吊销失效项目 PAT
+            async with open_bypass_session() as db:
+                raw = "bqb_pat_" + secrets.token_urlsafe(24)
+                db.add(SysApiToken(user_id=alpha_id, project_id=bill_dev.id, name="x", token_prefix=raw[:16], token_hash=hash_api_token(raw), scopes=["case:read"], scope_type="PROJECT"))
+                await db.commit()
+            member_id = next(m["id"] for m in (await client.get(f"/workspaces/domains/{bill.id}/members", headers=admin)).json() if m["user_id"] == alpha_id)
+            resp = await client.delete(f"/workspaces/domains/{bill.id}/members/{member_id}", headers=admin)
+            assert resp.status_code == 200
+            async with open_bypass_session() as db:
+                tok = (await db.execute(select(SysApiToken).where(SysApiToken.user_id == alpha_id))).scalar_one()
+                assert tok.revoked_at is not None
+                _ = beta_id
+        finally:
+            async with open_bypass_session() as db:
+                ids = [alpha_id, beta_id]
+                await db.execute(delete(SysApiToken).where(SysApiToken.user_id.in_(ids)))
+                await db.execute(delete(DomainMember).where(DomainMember.user_id.in_(ids)))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(ids)))
+                await db.execute(delete(SysUser).where(SysUser.id.in_(ids)))
+                await db.commit()
+
+
+async def test_project_members_dynamic_roles_and_no_escalation(rbac_world: dict) -> None:
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        await _make_user(db, f"pm_owner_{sfx}", project_memberships=(("ask-bill-dev", "PROJECT_OWNER"),))
+        await _make_user(db, f"pm_newbie_{sfx}")
+        owner_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"pm_owner_{sfx}"))).scalar_one()
+        newbie_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"pm_newbie_{sfx}"))).scalar_one()
+        bill_dev = await _project(db, "ask-bill-dev")
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        try:
+            _, owner = await _login(client, f"pm_owner_{sfx}")
+            # 直属 / 继承分区（开发主管通过域派生出现在继承列表）
+            resp = await client.get(f"/workspaces/projects/{bill_dev.id}/members", headers=owner)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert any(m["user_id"] == owner_id for m in body["direct_members"])
+            inherited = [m for m in body["inherited_members"] if m["user_id"] == rbac_world["ids"]["dev_lead"]]
+            assert inherited and inherited[0]["inherited_from"]["type"] == "DOMAIN" and inherited[0]["role_code"] == "PROJECT_OWNER"
+            # 候选搜索（脱敏）
+            resp = await client.get(f"/workspaces/projects/{bill_dev.id}/member-candidates", headers=owner, params={"keyword": f"pm_newbie_{sfx}"})
+            assert resp.status_code == 200 and resp.json()[0]["email_masked"].startswith("p***@")
+            # 用自定义项目角色加人（不再硬编码 PROJECT_*）
+            resp = await client.post(f"/workspaces/projects/{bill_dev.id}/members", headers=owner, json={"user_id": newbie_id, "role_code": rbac_world["custom_role"]})
+            assert resp.status_code == 201, resp.text
+            member_id = resp.json()["id"]
+            resp = await client.patch(f"/workspaces/projects/{bill_dev.id}/members/{member_id}", headers=owner, json={"role_code": "PROJECT_RUNNER"})
+            assert resp.status_code == 200 and resp.json()["role_code"] == "PROJECT_RUNNER"
+            # 防越权授予：无 members:manage 的执行者不能加人
+            _, runner = await _login(client, rbac_world["runner"])
+            resp = await client.post(f"/workspaces/projects/{bill_dev.id}/members", headers=runner, json={"user_id": newbie_id, "role_code": "PROJECT_VIEWER"})
+            assert resp.status_code == 403
+            # 移除成员 → PAT 吊销
+            async with open_bypass_session() as db:
+                raw = "bqb_pat_" + secrets.token_urlsafe(24)
+                db.add(SysApiToken(user_id=newbie_id, project_id=bill_dev.id, name="x", token_prefix=raw[:16], token_hash=hash_api_token(raw), scopes=["case:read"], scope_type="PROJECT"))
+                await db.commit()
+            resp = await client.delete(f"/workspaces/projects/{bill_dev.id}/members/{member_id}", headers=owner)
+            assert resp.status_code == 200
+            async with open_bypass_session() as db:
+                tok = (await db.execute(select(SysApiToken).where(SysApiToken.user_id == newbie_id))).scalar_one()
+                assert tok.revoked_at is not None
+        finally:
+            async with open_bypass_session() as db:
+                ids = [owner_id, newbie_id]
+                await db.execute(delete(SysApiToken).where(SysApiToken.user_id.in_(ids)))
+                await db.execute(delete(ProjectMember).where(ProjectMember.user_id.in_(ids)))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(ids)))
+                await db.execute(delete(SysUser).where(SysUser.id.in_(ids)))
+                await db.commit()
+
+
+async def _role_id_via_api(client: httpx.AsyncClient, headers: dict, code: str) -> int:
+    resp = await client.get("/workspaces/roles", headers=headers, params={"scope": "PROJECT"})
+    return next(r["id"] for r in resp.json() if r["code"] == code)
+
+
+async def test_invites_concurrency_expiry_and_revocation() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        bill_dev = await _project(db, "ask-bill-dev")
+        runner = await _role(db, "PROJECT_RUNNER")
+        admin_user = (await db.execute(select(SysUser).where(SysUser.username == settings.admin_username))).scalar_one()
+        code = f"CONCUR-{sfx}".upper()
+        invite = ProjectInvite(target_type="PROJECT", project_id=bill_dev.id, role_id=runner.id, code_prefix="CONC", code_hash=hashlib.sha256(code.upper().encode()).hexdigest(), max_uses=3, used_count=0, created_by=admin_user.id)
+        expired = ProjectInvite(target_type="PROJECT", project_id=bill_dev.id, role_id=runner.id, code_prefix="EXPI", code_hash=hashlib.sha256(f"expired-{sfx}".upper().encode()).hexdigest(), max_uses=1, used_count=0, expires_at=datetime.now() - timedelta(minutes=1), created_by=admin_user.id)
+        db.add_all([invite, expired])
+        users = [await _make_user(db, f"race{i}_{sfx}") for i in range(5)]
+        await db.commit()
+        user_ids = [u.id for u in users]
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async def _redeem(i: int) -> httpx.Response:
+            async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as c:
+                _, h = await _login(c, f"race{i}_{sfx}")
+                return await c.post("/workspaces/invites/redeem", headers=h, json={"code": f"concur-{sfx}"})
+
+        results = await asyncio.gather(*[_redeem(i) for i in range(5)])
+        statuses = sorted(r.status_code for r in results)
+        assert statuses.count(200) == 3, statuses
+        assert statuses.count(403) == 2, statuses
+        async with open_bypass_session() as db:
+            used = (await db.execute(select(ProjectInvite.used_count).where(ProjectInvite.id == invite.id))).scalar_one()
+            assert used == 3
+            members = (await db.execute(select(func.count()).select_from(ProjectMember).where(ProjectMember.project_id == bill_dev.id, ProjectMember.user_id.in_(user_ids)))).scalar_one()
+            assert members == 3
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as c:
+            _, h = await _login(c, f"race3_{sfx}")
+            resp = await c.post("/workspaces/invites/redeem", headers=h, json={"code": f"expired-{sfx}"})
+            assert resp.status_code == 403 and resp.json()["code"] == "INVITE_EXPIRED"
+            # 签发 → 吊销 → 兑换失败；列表不回显明文
+            _, other = await _login(c, f"race4_{sfx}")
+            admin = await _admin_headers(c)
+            viewer_role = await _role_id_via_api(c, admin, "PROJECT_VIEWER")
+            resp = await c.post(f"/workspaces/projects/{bill_dev.id}/invites", headers=admin, json={"role_id": viewer_role, "max_uses": 5, "expires_in_hours": 1})
+            assert resp.status_code == 201, resp.text
+            new_code = resp.json()["code"]
+            assert resp.json()["code_prefix"] == new_code[:4]
+            listed = (await c.get(f"/workspaces/projects/{bill_dev.id}/invites", headers=admin)).json()
+            assert all("code" not in row for row in listed)
+            target = next(row for row in listed if row["code_prefix"] == new_code[:4])
+            resp = await c.delete(f"/workspaces/projects/{bill_dev.id}/invites/{target['id']}", headers=admin)
+            assert resp.status_code == 200
+            resp = await c.post("/workspaces/invites/redeem", headers=other, json={"code": new_code})
+            assert resp.status_code == 403 and resp.json()["code"] == "INVITE_REVOKED"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(ProjectMember).where(ProjectMember.user_id.in_(user_ids)))
+            await db.execute(delete(ProjectInvite).where(ProjectInvite.code_prefix.in_(["CONC", "EXPI"])))
+            await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(user_ids)))
+            await db.execute(delete(SysUser).where(SysUser.id.in_(user_ids)))
+            await db.commit()
+
+
+async def test_domain_registration_full_flow() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    code = f"reg-{sfx}"
+    async with open_bypass_session() as db:
+        await _make_user(db, f"founder_{sfx}")
+        founder_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"founder_{sfx}"))).scalar_one()
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        try:
+            _, founder = await _login(client, f"founder_{sfx}")
+            resp = await client.post("/workspaces/domain-registrations", headers=founder, json={"domain_code": code, "domain_name": "注册域", "stages": ["DEV", "QA"], "reason": "新业务"})
+            assert resp.status_code == 201, resp.text
+            req_id = resp.json()["id"]
+            resp = await client.post("/workspaces/domain-registrations", headers=founder, json={"domain_code": code, "domain_name": "注册域"})
+            assert resp.status_code == 409, resp.text
+            resp = await client.post(f"/workspaces/domain-registrations/{req_id}/review", headers=founder, json={"action": "approve"})
+            assert resp.status_code == 403
+            admin = await _admin_headers(client)
+            resp = await client.get("/workspaces/approvals/pending", headers=admin)
+            assert any(r["id"] == req_id for r in resp.json()["domain_registrations"])
+            resp = await client.post(f"/workspaces/domain-registrations/{req_id}/review", headers=admin, json={"action": "approve"})
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["status"] == "APPROVED" and body["created_domain_id"]
+            async with open_bypass_session() as db:
+                domain = (await db.execute(select(AgentDomain).where(AgentDomain.code == code))).scalar_one()
+                projects = (await db.execute(select(Project).where(Project.domain_id == domain.id))).scalars().all()
+                assert {p.stage for p in projects} == {"DEV", "QA"}
+                member = (await db.execute(select(DomainMember).where(DomainMember.domain_id == domain.id, DomainMember.user_id == founder_id))).scalar_one()
+                owner_role = (await db.execute(select(SysRole).where(SysRole.id == member.role_id))).scalar_one()
+                assert owner_role.code == "DOMAIN_OWNER"
+            ws = await client.get("/workspaces/my", headers=founder)
+            assert ws.status_code == 200 and {d["domain"]["code"] for d in ws.json()["domains"]} == {code}
+            assert ws.json()["domains"][0]["domain_role"] == "DOMAIN_OWNER"
+            resp = await client.get("/workspaces/domains/overview", headers=founder)
+            assert resp.status_code == 200 and resp.json()["totals"]["projects"] == 2
+        finally:
+            async with open_bypass_session() as db:
+                domain = (await db.execute(select(AgentDomain).where(AgentDomain.code == code))).scalar_one_or_none()
+                if domain is not None:
+                    pids = [p.id for p in (await db.execute(select(Project).where(Project.domain_id == domain.id))).scalars().all()]
+                    await db.execute(delete(ProjectMember).where(ProjectMember.project_id.in_(pids)))
+                    await db.execute(delete(DomainMember).where(DomainMember.domain_id == domain.id))
+                    await db.execute(delete(Project).where(Project.domain_id == domain.id))
+                    await db.execute(delete(AgentDomain).where(AgentDomain.id == domain.id))
+                await db.execute(delete(DomainRegistrationRequest).where(DomainRegistrationRequest.applicant_id == founder_id))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == founder_id))
+                await db.execute(delete(SysUser).where(SysUser.id == founder_id))
+                await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# WP-06：PROJECT / USER / GLOBAL 三档 MCP Token
+# --------------------------------------------------------------------------- #
+MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json", "MCP-Protocol-Version": "2025-06-18"}
+
+
+async def _mcp_call(client: httpx.AsyncClient, name: str, arguments: dict, headers: dict, request_id: int = 1) -> httpx.Response:
+    return await client.post(
+        "/mcp",
+        headers={**MCP_HEADERS, **headers},
+        json={"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+        follow_redirects=False,
+    )
+
+
+async def test_token_issue_list_rejects_forbidden_scopes(rbac_world: dict) -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        async with open_bypass_session() as db:
+            bill_dev = (await _project(db, "ask-bill-dev")).id
+        _, runner = await _login(client, rbac_world["runner"])
+        resp = await client.post("/auth/tokens", headers=runner, json={"name": "ci", "scopes": ["case:read", "task:read"], "scope_type": "PROJECT", "project_id": bill_dev})
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["token"].startswith("bqb_pat_") and body["scope_type"] == "PROJECT"
+        token_id = body["id"]
+        for bad in (["user:read"], ["domain:asset_write"], ["project:members:manage"], ["project:tokens:manage"], ["*"], []):
+            resp = await client.post("/auth/tokens", headers=runner, json={"name": "bad", "scopes": bad, "scope_type": "PROJECT", "project_id": bill_dev})
+            assert resp.status_code in {400, 422}, (bad, resp.text)
+        resp = await client.post("/auth/tokens", headers=runner, json={"name": "bad", "scopes": ["case:review"], "scope_type": "PROJECT", "project_id": bill_dev})
+        assert resp.status_code in {400, 422}
+        resp = await client.post("/auth/tokens", headers=runner, json={"name": "g", "scopes": ["ops:platform:read"], "scope_type": "GLOBAL", "expires_in_days": 1})
+        assert resp.status_code == 403
+        resp = await client.get("/auth/tokens", headers=runner)
+        rows = [r for r in resp.json() if r["id"] == token_id]
+        assert rows and rows[0]["token_prefix"] == body["token"][:16] and "token_hash" not in rows[0]
+        resp = await client.delete(f"/auth/tokens/{token_id}", headers=runner)
+        assert resp.status_code == 200
+        resp = await client.get("/auth/tokens", headers=runner)
+        assert next(r for r in resp.json() if r["id"] == token_id)["revoked_at"]
+
+
+async def test_user_token_cross_domain_403_and_whitelist(rbac_world: dict) -> None:
+    sfx = uuid.uuid4().hex[:6]
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        async with open_bypass_session() as db:
+            bill_qa = (await _project(db, "ask-bill-qa")).id
+            plan_qa = (await _project(db, "ask-plan-qa")).id
+            cause_dev = (await _project(db, "ask-cause-dev")).id
+            await _make_user(db, f"noproj_{sfx}")
+            noproj_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"noproj_{sfx}"))).scalar_one()
+            await db.commit()
+        try:
+            _, lead = await _login(client, rbac_world["qa_lead"])
+            resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-all", "scopes": ["case:read", "case:create", "case_flow:promote_approve"], "scope_type": "USER"})
+            assert resp.status_code == 201, resp.text
+            raw = resp.json()["token"]
+            assert raw.startswith("bqb_pat_") and resp.json()["project_id"] is None
+            h = {"Authorization": f"Bearer {raw}"}
+            assert (await client.get("/cases", headers={**h, "X-Project-Id": str(bill_qa)})).status_code == 200
+            assert (await client.get("/cases", headers={**h, "X-Project-Id": str(plan_qa)})).status_code == 200
+            assert (await client.get("/cases", headers={**h, "X-Project-Id": str(cause_dev)})).status_code == 403
+            assert (await client.get("/cases", headers=h)).status_code in {400, 403}
+            assert (await client.get("/users", headers=h)).status_code == 403
+            resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-one", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [bill_qa]})
+            assert resp.status_code == 201, resp.text
+            h2 = {"Authorization": f"Bearer {resp.json()['token']}"}
+            assert (await client.get("/cases", headers={**h2, "X-Project-Id": str(bill_qa)})).status_code == 200
+            assert (await client.get("/cases", headers={**h2, "X-Project-Id": str(plan_qa)})).status_code == 403
+            resp = await client.post("/auth/tokens", headers=lead, json={"name": "x", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [cause_dev]})
+            assert resp.status_code in {400, 422}
+            _, np_h = await _login(client, f"noproj_{sfx}")
+            resp = await client.post("/auth/tokens", headers=np_h, json={"name": "x", "scopes": ["case:read"], "scope_type": "USER"})
+            assert resp.status_code == 403
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == noproj_id))
+                await db.execute(delete(SysUser).where(SysUser.id == noproj_id))
+                await db.commit()
+
+
+async def test_global_admin_token_scopes_and_demotion_401() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        await _make_user(db, f"adm2_{sfx}", platform_roles=("SYSTEM_ADMIN",))
+        adm2_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"adm2_{sfx}"))).scalar_one()
+        admin_role_id = (await _role(db, "SYSTEM_ADMIN")).id
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        try:
+            _, adm = await _login(client, f"adm2_{sfx}")
+            resp = await client.post("/auth/tokens", headers=adm, json={"name": "g", "scopes": ["ops:platform:read"], "scope_type": "GLOBAL"})
+            assert resp.status_code in {400, 422}
+            resp = await client.post("/auth/tokens", headers=adm, json={"name": "g", "scopes": [], "scope_type": "GLOBAL", "expires_in_days": 1})
+            assert resp.status_code in {400, 422}
+            resp = await client.post("/auth/tokens", headers=adm, json={"name": "g", "scopes": ["ops:platform:read"], "scope_type": "GLOBAL", "expires_in_days": 400})
+            assert resp.status_code in {400, 422}
+            resp = await client.post("/auth/tokens", headers=adm, json={"name": "inspect", "scopes": ["ops:platform:read", "audit:read"], "scope_type": "GLOBAL", "expires_in_days": 30})
+            assert resp.status_code == 201, resp.text
+            raw = resp.json()["token"]
+            assert raw.startswith("bqb_adm_")
+            h = {"Authorization": f"Bearer {raw}"}
+            assert (await client.get("/ops/storage-summary", headers=h)).status_code == 200
+            assert (await client.get("/audit-logs", headers=h, params={"scope": "all"})).status_code == 200
+            assert (await client.post("/ops/maintenance/cleanup/run", headers=h, json={"dry_run": True})).status_code == 403
+            assert (await client.get("/users", headers=h)).status_code == 403
+            resp = await client.post("/auth/tokens", headers=adm, json={"name": "ops", "scopes": ["ops:cleanup"], "scope_type": "GLOBAL", "expires_in_days": 1})
+            ops_raw = resp.json()["token"]
+            assert (await client.post("/ops/maintenance/cleanup/run", headers={"Authorization": f"Bearer {ops_raw}"}, json={"dry_run": True})).status_code == 202
+            # 超管降权后 bqb_adm_ 立即 401
+            async with open_bypass_session() as db:
+                await db.execute(delete(sys_user_role).where(sys_user_role.c.user_id == adm2_id, sys_user_role.c.role_id == admin_role_id))
+                await db.commit()
+            assert (await client.get("/ops/storage-summary", headers=h)).status_code == 401
+            assert (await client.get("/ops/storage-summary", headers={"Authorization": f"Bearer {ops_raw}"})).status_code == 401
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(SysApiToken).where(SysApiToken.user_id == adm2_id))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == adm2_id))
+                await db.execute(delete(sys_user_role).where(sys_user_role.c.user_id == adm2_id))
+                await db.execute(delete(SysUser).where(SysUser.id == adm2_id))
+                await db.commit()
+
+
+async def test_mcp_http_with_user_and_global_tokens(rbac_world: dict) -> None:
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=120) as client:
+            api = httpx.AsyncClient(transport=transport, base_url="http://test/api/v1")
+            try:
+                async with open_bypass_session() as db:
+                    bill_qa = (await _project(db, "ask-bill-qa")).id
+                    cause_dev = (await _project(db, "ask-cause-dev")).id
+                _, lead = await _login(api, rbac_world["qa_lead"])
+                resp = await api.post("/auth/tokens", headers=lead, json={"name": "mcp", "scopes": ["case:read", "task:read", "dashboard:read"], "scope_type": "USER"})
+                user_tok = resp.json()["token"]
+                resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 5}, {"Authorization": f"Bearer {user_tok}", "X-Project-Id": str(bill_qa)})
+                assert resp.status_code == 200, resp.text
+                assert "result" in resp.json()
+                resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 5}, {"Authorization": f"Bearer {user_tok}", "X-Project-Id": str(cause_dev)})
+                assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+                resp = await _mcp_call(client, "manage_access_and_audit", {"action": "list_users"}, {"Authorization": f"Bearer {user_tok}", "X-Project-Id": str(bill_qa)})
+                assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+                admin = await _admin_headers(api)
+                resp = await api.post("/auth/tokens", headers=admin, json={"name": "mcp-adm", "scopes": ["user:read", "role:read", "audit:read", "ops:workers:read"], "scope_type": "GLOBAL", "expires_in_days": 1})
+                adm_tok = resp.json()["token"]
+                assert adm_tok.startswith("bqb_adm_")
+                resp = await _mcp_call(client, "manage_access_and_audit", {"action": "list_users"}, {"Authorization": f"Bearer {adm_tok}"})
+                assert resp.status_code == 200, resp.text
+                assert resp.json()["result"]["isError"] is False
+                resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 1}, {"Authorization": "Bearer bqb_adm_not-a-real-token"})
+                assert resp.status_code == 401
+            finally:
+                await api.aclose()
+
+
+# --------------------------------------------------------------------------- #
+# WP-07：case_flow 三层收口、反复流转 5 大防线与 QA_GOLDEN 盲测闭环
+# --------------------------------------------------------------------------- #
+async def _current_user(user_id: int) -> "CurrentUser":
+    from billing_qa.core.security import _load_user_from_db
+
+    async with open_bypass_session() as db:
+        row = await db.get(SysUser, user_id)
+        return await _load_user_from_db(db, user_id, row.token_version if row else None)
+
+
+async def _mk_case(project_id: int, code: str, *, lineage: str, tier: str = "DEV_WORKING", env_id: int | None = None, expected: str = "账单总额为 100.00 元") -> int:
+    from billing_qa.models.test_case import TestCase as CaseModel
+    from billing_qa.models.test_case import TestCaseRevision as RevisionModel
+    from billing_qa.services.revision.snapshot import build_snapshot
+
+    async with open_bypass_session() as db:
+        case = CaseModel(
+            project_id=project_id,
+            code=code,
+            name=f"闭环 {code}",
+            description="ARCH-001 WP-07 闭环用例",
+            case_type="SINGLE",
+            status="ACTIVE",
+            priority="P1",
+            tags=["arch001", "billing"],
+            query="本期账单总额是多少？",
+            expected_answer=expected,
+            expected_rules={"must_contain": ["100.00"]},
+            grading_mode="LEGACY",
+            input_type="CLEAR",
+            environment_id=env_id,
+            current_version=1,
+            created_by="wp07",
+            updated_by="wp07",
+            lineage_key=lineage,
+            case_tier=tier,
+            origin_type="MANUAL",
+        )
+        db.add(case)
+        await db.flush()
+        db.add(RevisionModel(case_id=case.id, project_id=project_id, version=1, change_type="CREATE", operator="wp07", summary="wp07", snapshot=build_snapshot(case)))
+        await db.commit()
+        return int(case.id)
+
+
+async def _add_pass(project_id: int, case_id: int) -> None:
+    from billing_qa.models.execution import ExecutionRecord
+
+    async with open_bypass_session() as db:
+        db.add(
+            ExecutionRecord(
+                project_id=project_id, trace_uid=uuid.uuid4().hex, task_id=None, case_id=case_id, case_version=1,
+                source="DEBUG", status="PASS", attempt_no=1, pass_flag=True, total_score=95.0, turns_used=1,
+                latency_ms=800.0, started_at=datetime.now(), finished_at=datetime.now(),
+            )
+        )
+        await db.commit()
+
+
+async def _bump_case(case_id: int, *, with_pass: bool = False, **fields) -> None:
+    """编辑用例产生新版本；``with_pass`` 同时补一条当前版本的 PASS 执行证据（门禁 3 要求当前版本有 PASS）。"""
+    from billing_qa.models.execution import ExecutionRecord
+    from billing_qa.models.test_case import TestCase as CaseModel
+    from billing_qa.models.test_case import TestCaseRevision as RevisionModel
+    from billing_qa.services.revision.snapshot import build_snapshot
+
+    async with open_bypass_session() as db:
+        case = await db.get(CaseModel, case_id)
+        for key, value in fields.items():
+            setattr(case, key, value)
+        case.current_version += 1
+        await db.flush()
+        db.add(RevisionModel(case_id=case.id, project_id=case.project_id, version=case.current_version, change_type="UPDATE", operator="wp07", summary="wp07 edit", snapshot=build_snapshot(case)))
+        if with_pass:
+            db.add(
+                ExecutionRecord(
+                    project_id=case.project_id, trace_uid=uuid.uuid4().hex, task_id=None, case_id=case.id,
+                    case_version=case.current_version, source="DEBUG", status="PASS", attempt_no=1, pass_flag=True,
+                    total_score=95.0, turns_used=1, latency_ms=800.0, started_at=datetime.now(), finished_at=datetime.now(),
+                )
+            )
+        await db.commit()
+
+
+async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
+    from billing_qa.models.case_promotion import CasePromotion
+    from billing_qa.models.environment import Environment
+    from billing_qa.models.execution import ExecutionRecord
+    from billing_qa.models.test_case import TestCase as CaseModel
+    from billing_qa.models.test_case import TestCaseRevision as RevisionModel
+    from billing_qa.services.case_flow import service as cf
+
+    sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        bill_dev = await _project(db, "ask-bill-dev")
+        bill_qa = await _project(db, "ask-bill-qa")
+        await _make_user(db, f"w7_devlead_{sfx}", domain_memberships=(("ask-bill", "DOMAIN_DEV_LEAD"),))
+        await _make_user(db, f"w7_qalead_{sfx}", domain_memberships=(("ask-bill", "DOMAIN_QA_LEAD"),))
+        await _make_user(db, f"w7_runner_{sfx}", project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),))
+        # 自定义 QA 审批角色：有 approve 权但无 case:tier_golden
+        approver = SysRole(code=f"QA_APPROVER_{sfx.upper()}", name="无黄金权审批人", is_system=False, status="ACTIVE", scope="PROJECT")
+        db.add(approver)
+        await db.flush()
+        for code in ("case:read", "case:update", "case_flow:promote_approve", "project:read"):
+            await db.execute(sys_role_permission.insert().values(role_id=approver.id, permission_id=(await db.execute(select(SysPermission).where(SysPermission.code == code))).scalar_one().id))
+        await _make_user(db, f"w7_approver_{sfx}", project_memberships=((("ask-bill-qa", f"QA_APPROVER_{sfx.upper()}")),))
+        ids = {
+            key: (await db.execute(select(SysUser.id).where(SysUser.username == f"w7_{key}_{sfx}"))).scalar_one()
+            for key in ("devlead", "qalead", "runner", "approver")
+        }
+        dev_env = Environment(code=f"W7-DEV-{sfx}", name="DEV 私有环境", base_url="http://127.0.0.1:8002", visibility="PERSONAL", owner_user_id=ids["runner"], project_id=bill_dev.id)
+        qa_env = Environment(code=f"W7-QA-{sfx}", name="QA 共享环境", base_url="http://127.0.0.1:8002", visibility="SHARED", project_id=bill_qa.id)
+        db.add_all([dev_env, qa_env])
+        await db.commit()
+        dev_env_id, qa_env_id = dev_env.id, qa_env.id
+        approver_role_id = approver.id
+    devlead = await _current_user(ids["devlead"])
+    qalead = await _current_user(ids["qalead"])
+    runner = await _current_user(ids["runner"])
+    approver_user = await _current_user(ids["approver"])
+    lineage = uuid.uuid4().hex
+    case_ids: set[int] = set()
+    try:
+        # 1. 首次 DEV→QA（CREATE v1）：开发主管凭域派生角色发起，剥离 DEV 个人环境
+        dev_case = await _mk_case(bill_dev.id, f"W7-{sfx}", lineage=lineage, env_id=dev_env_id)
+        case_ids.add(dev_case)
+        await _add_pass(bill_dev.id, dev_case)
+        created = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
+        assert created[0].action_type == "CREATE" and created[0].status == "PENDING_REVIEW"
+        assert created[0].lineage_key == lineage
+        approved = await cf.approve_promotion(created[0].id, project_id=bill_qa.id, reviewer=qalead)
+        qa_case = approved.target_case_id
+        case_ids.add(int(qa_case))
+        async with open_bypass_session() as db:
+            qa_row = await db.get(CaseModel, qa_case)
+            assert qa_row.case_tier == "QA_BASELINE" and qa_row.lineage_key == lineage
+            assert qa_row.environment_id != dev_env_id
+            qa_row.environment_id = qa_env_id
+            qa_row.case_tier = "QA_GOLDEN"
+            await db.commit()
+        # 2. 纯 DEV 成员盲测过滤：QA_GOLDEN 不可见，caliber= 关键词也盲猜不到
+        golden_visible_to_lead = await cf.list_upstream_qa_cases(bill_dev.id, operator=devlead, keyword=f"W7-{sfx}")
+        assert any(item.id == qa_case and item.case_tier == "QA_GOLDEN" for item in golden_visible_to_lead.items)
+        for kwargs in ({"keyword": f"W7-{sfx}"}, {"caliber": "100.00"}, {}):
+            listing = await cf.list_upstream_qa_cases(bill_dev.id, operator=runner, page_size=200, **kwargs)
+            assert all(item.id != qa_case for item in listing.items), kwargs
+            assert all(item.case_tier != "QA_GOLDEN" for item in listing.items)
+        # 3. QA_GOLDEN → DEV（UPDATE，附语义变更），开发主管审批合入 → DEV v3，保留 DEV 环境
+        await _bump_case(qa_case, expected_answer="账单总额为 100.00 元（含退款）")
+        back = await cf.submit_promotion(bill_qa.id, [qa_case], operator=qalead)
+        assert back[0].action_type == "UPDATE" and back[0].direction == "QA_TO_DEV"
+        approved_back = await cf.approve_promotion(back[0].id, project_id=bill_dev.id, reviewer=devlead)
+        assert approved_back.target_case_id == dev_case
+        async with open_bypass_session() as db:
+            dev_row = await db.get(CaseModel, dev_case)
+            assert dev_row.current_version == 2 and dev_row.environment_id == dev_env_id
+            assert "含退款" in (dev_row.expected_answer or "")
+        # 4. 双向单在途锁：DEV→QA 在途时，QA→DEV 同血缘提单 409
+        await _bump_case(dev_case, with_pass=True, query="本期账单总额（含退款）是多少？")
+        fwd = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
+        assert fwd[0].action_type == "UPDATE"
+        with pytest.raises(ConflictError):
+            await cf.submit_promotion(bill_qa.id, [qa_case], operator=qalead)
+        # 审批：既有 QA_GOLDEN 被更新，未勾选 preserve_golden → 回落 QA_BASELINE 并写审计提示
+        approved_fwd = await cf.approve_promotion(fwd[0].id, project_id=bill_qa.id, reviewer=qalead)
+        async with open_bypass_session() as db:
+            qa_row = await db.get(CaseModel, qa_case)
+            assert qa_row.case_tier == "QA_BASELINE" and qa_row.environment_id == qa_env_id and qa_row.current_version == 3
+            audit = (await db.execute(select(SysAuditLog).where(SysAuditLog.action == "case_promotion:approved", SysAuditLog.resource_id == str(fwd[0].id)))).scalars().first()
+            assert audit is not None and "QA_BASELINE" in str((audit.detail or {}).get("tier_note"))
+        # 5. 零语义变更拦截：DEV 与 QA 语义一致时再次提单 → GATE_FAILED
+        same = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
+        assert same[0].status == "GATE_FAILED"
+        lineage_gate = next(g for g in same[0].gate_report["gates"] if g["key"] == "LINEAGE_DEDUPE")
+        assert lineage_gate["passed"] is False and any("无实质变化" in issue for issue in lineage_gate["issues"])
+        # GATE_FAILED 流转单不占用在途锁，由夹具按血缘清理
+        # 6. 再次 DEV→QA（UPDATE，语义已变）：preserve_golden 正反例
+        await _bump_case(dev_case, with_pass=True, expected_answer="账单总额为 100.00 元（含退款，口径 v2）")
+        async with open_bypass_session() as db:
+            qa_row = await db.get(CaseModel, qa_case)
+            qa_row.case_tier = "QA_GOLDEN"
+            await db.commit()
+        fwd2 = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
+        assert fwd2[0].status == "PENDING_REVIEW" and fwd2[0].action_type == "UPDATE"
+        # 无 case:tier_golden 的审批人传 True → 403；不传则放行但回落
+        with pytest.raises(ForbiddenError):
+            await cf.approve_promotion(fwd2[0].id, project_id=bill_qa.id, reviewer=approver_user, preserve_golden=True)
+        # 测试主管（QA 派生 OWNER，持 case:tier_golden）勾选 preserve_golden → 保留 QA_GOLDEN，且保留 QA 环境
+        kept = await cf.approve_promotion(fwd2[0].id, project_id=bill_qa.id, reviewer=qalead, preserve_golden=True)
+        async with open_bypass_session() as db:
+            qa_row = await db.get(CaseModel, kept.target_case_id)
+            assert qa_row.case_tier == "QA_GOLDEN" and qa_row.environment_id == qa_env_id
+            assert "口径 v2" in (qa_row.expected_answer or "")
+        # CREATE 流转单不允许传 preserve_golden
+        with pytest.raises(Exception):
+            await cf.approve_promotion(approved_back.id, project_id=bill_dev.id, reviewer=devlead, preserve_golden=True)
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(CasePromotion).where(CasePromotion.lineage_key == lineage))
+            await db.execute(delete(ExecutionRecord).where(ExecutionRecord.case_id.in_(list(case_ids))))
+            await db.execute(delete(RevisionModel).where(RevisionModel.case_id.in_(list(case_ids))))
+            await db.execute(delete(CaseModel).where(CaseModel.id.in_(list(case_ids))))
+            await db.execute(delete(Environment).where(Environment.code.in_([f"W7-DEV-{sfx}", f"W7-QA-{sfx}"])))
+            await db.execute(delete(ProjectMember).where(ProjectMember.user_id.in_(ids.values())))
+            await db.execute(delete(DomainMember).where(DomainMember.user_id.in_(ids.values())))
+            await db.execute(delete(sys_role_permission).where(sys_role_permission.c.role_id == approver_role_id))
+            await db.execute(delete(SysRole).where(SysRole.id == approver_role_id))
+            await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(ids.values())))
+            await db.execute(delete(SysUser).where(SysUser.id.in_(ids.values())))
+            await db.commit()

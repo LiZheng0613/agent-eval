@@ -263,6 +263,7 @@ async def approve_promotion(
         project_id=project.id,
         reviewer=user,
         comment=payload.comment if payload else None,
+        preserve_golden=bool(payload.preserve_golden) if payload else False,
     )
 
 

@@ -106,6 +106,8 @@ class CandidateTransferResult(BaseModel):
 
 class PromotionReviewRequest(BaseModel):
     comment: str | None = Field(default=None, max_length=4000)
+    # ARCH-001 §9.4：仅在 DEV_TO_QA 更新既有 QA_GOLDEN 且审批人具 case:tier_golden 时生效
+    preserve_golden: bool = False
 
 
 class PromotionOut(ORMModel):
@@ -115,6 +117,7 @@ class PromotionOut(ORMModel):
     target_project_id: int
     source_case_id: int | None
     source_candidate_id: int | None = None
+    lineage_key: str | None = None
     direction: str = "DEV_TO_QA"
     attached_trace_uid: str | None = None
     source_revision_version: int
