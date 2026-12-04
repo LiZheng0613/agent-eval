@@ -107,15 +107,39 @@ test -f .upgrade_tmp/docker-compose.yml
 test -f .upgrade_tmp/deploy/scripts/release.sh
 test -d .upgrade_tmp/backend
 bash -n .upgrade_tmp/deploy/scripts/release.sh
-# 校验通过后按顶层条目逐个原子切换（rename），保留运行期持久文件
+# 校验通过后按顶层条目逐个两阶段切换：旧树先移入 .upgrade_backup/old，
+# 新树再 mv 到位；任一步失败由 EXIT trap 反向回滚，避免留下半新半旧源码树。
+SWITCH_OK=0
+rollback_switch() {
+    local rc=`$?
+    if [ "`${SWITCH_OK}" = "1" ]; then
+        return 0
+    fi
+    echo "[ERROR] 源码切换失败（exit=`${rc}），开始回滚已切换条目..." >&2
+    if [ -d .upgrade_backup/old ]; then
+        for old in .upgrade_backup/old/* .upgrade_backup/old/.[!.]*; do
+            [ -e "`${old}" ] || continue
+            entry=`$(basename "`${old}")
+            rm -rf "./`${entry}"
+            mv "`${old}" "./`${entry}" || echo "[ERROR] 回滚 `${entry} 失败，请手工从 .upgrade_backup/old 恢复" >&2
+        done
+    fi
+    return 0
+}
+trap 'rollback_switch' EXIT
+mkdir -p .upgrade_backup/old
 ( cd .upgrade_tmp && find . -mindepth 1 -maxdepth 1 -printf '%f\n' ) | while read -r entry; do
     case "`$entry" in
         .env.docker|src.tar.gz|remote-upgrade.sh|.upgrade_backup|.upgrade_tmp) continue ;;
     esac
-    rm -rf "./`$entry"
+    if [ -e "./`$entry" ]; then
+        mv "./`$entry" ".upgrade_backup/old/`$entry"
+    fi
     mv ".upgrade_tmp/`$entry" "./`$entry"
 done
-rm -rf .upgrade_tmp
+SWITCH_OK=1
+trap - EXIT
+rm -rf .upgrade_backup/old .upgrade_tmp
 rm -f src.tar.gz
 # 恢复运行期配置与产物（nginx upstream 若被源码包覆盖则还原，保持 bind mount 文件内容一致）
 if [ -f .upgrade_backup/env.docker ]; then cp .upgrade_backup/env.docker .env.docker; chmod 600 .env.docker; fi
