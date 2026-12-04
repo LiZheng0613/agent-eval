@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.environments import assert_environment_access
 from billing_qa.core.asset_scope import (
+    can_reveal_asset_secret_async,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -113,8 +114,19 @@ def _source_out(source: DataSource, *, reveal: bool = False) -> DataSourceOut:
 
 
 def _can_read_auth(user: CurrentUser) -> bool:
-    """数据源鉴权配置属于敏感值，仅对拥有编辑权限的账号回显明文。"""
+    """数据源鉴权配置属于敏感值，仅对拥有编辑权限的账号回显明文（项目权限层）。"""
     return PermissionCode.CAPABILITY_WRITE.value in user.permissions
+
+
+async def _reveal_source_auth(db: AsyncSession, user: CurrentUser, source: DataSource) -> bool:
+    """作用域感知的数据源凭据解密门禁（ARCH-001 §5.2 第 2 处漏洞根治）。
+
+    ``PLATFORM`` 数据源凭据仅 ``SYSTEM_ADMIN`` 可解密；``DOMAIN`` 数据源凭据仅 ``SYSTEM_ADMIN``
+    与具备本域 ``domain:asset_write`` 且持 ``capability:write`` 者可解密；``STAGE`` 按项目权限控制。
+    """
+    if not _can_read_auth(user):
+        return False
+    return await can_reveal_asset_secret_async(db, user, source, PermissionCode.CAPABILITY_WRITE.value)
 
 
 def _encode_auth(auth: dict | None) -> str | None:
@@ -150,7 +162,10 @@ async def list_data_sources(
         )
     ).scalars().all()
     return Page[DataSourceOut](
-        items=[_source_out(row, reveal=_can_read_auth(user)) for row in rows],
+        items=[
+            _source_out(row, reveal=await _reveal_source_auth(db, user, row))
+            for row in rows
+        ],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -196,7 +211,7 @@ async def create_data_source(
         )
         await db.commit()
         await db.refresh(source)
-    return _source_out(source, reveal=_can_read_auth(user))
+    return _source_out(source, reveal=await _reveal_source_auth(db, user, source))
 
 
 @router.get("/data-sources/{source_id}", response_model=DataSourceOut, summary="数据源详情")
@@ -205,7 +220,8 @@ async def get_data_source(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> DataSourceOut:
-    return _source_out(await _get_source(db, source_id), reveal=_can_read_auth(user))
+    source = await _get_source(db, source_id)
+    return _source_out(source, reveal=await _reveal_source_auth(db, user, source))
 
 
 @router.put(
@@ -236,7 +252,7 @@ async def update_data_source(
         )
         await db.commit()
         await db.refresh(source)
-    return _source_out(source, reveal=_can_read_auth(user))
+    return _source_out(source, reveal=await _reveal_source_auth(db, user, source))
 
 
 @router.delete(

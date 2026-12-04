@@ -93,6 +93,19 @@ def _can_read_secret(user: CurrentUser) -> bool:
     return PermissionCode.ENVIRONMENT_SECRET_READ.value in user.permissions
 
 
+def _can_reveal_env_secret(user: CurrentUser, env: Environment) -> bool:
+    """环境明文密钥回显门禁（ARCH-001 §5.2 第 4 处漏洞）。
+
+    ``PERSONAL`` 个人环境的明文变量 / BasicAuth / mTLS 私钥仅对 ``owner_user_id == user.id``
+    或 ``SYSTEM_ADMIN`` 回显；项目负责人可看他人个人环境元数据用于归档，但不可读明文密钥。
+    """
+    if not _can_read_secret(user):
+        return False
+    if env.visibility == "PERSONAL" and env.owner_user_id != user.id:
+        return is_platform_admin(user)
+    return True
+
+
 def _url_origin(url: str | None) -> tuple[str, str, int | None]:
     parsed = urlsplit((url or "").strip())
     scheme = parsed.scheme.lower()
@@ -242,7 +255,7 @@ async def list_environments(
         )
     ).scalars().all()
     return Page[EnvironmentOut](
-        items=[env_to_out(item, reveal=_can_read_secret(user)) for item in rows],
+        items=[env_to_out(item, reveal=_can_reveal_env_secret(user, item)) for item in rows],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -292,7 +305,8 @@ async def create_environment(
         )
     db.add(env)
     await db.commit()
-    return env_to_out(await _get_env(db, env.id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env.id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 @router.get("/{env_id}", response_model=EnvironmentOut, summary="环境详情")
@@ -301,7 +315,8 @@ async def get_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 def _effective_target_origins(
@@ -344,7 +359,7 @@ async def update_environment(
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
         )
-    if not _can_read_secret(user):
+    if not _can_reveal_env_secret(user, env):
         old_origins = _effective_target_origins(
             env.base_url, env.api_path, env.health_path, env.pre_hook
         )
@@ -400,7 +415,8 @@ async def update_environment(
     for key, value in data.items():
         setattr(env, key, value)
     await db.commit()
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 @router.delete(
@@ -449,7 +465,7 @@ async def list_variables(
     user: CurrentUser = Depends(get_current_user),
 ) -> list[EnvVariableOut]:
     env = await _get_env(db, env_id, user)
-    reveal = _can_read_secret(user)
+    reveal = _can_reveal_env_secret(user, env)
     return [env_variable_to_out(item, reveal=reveal) for item in env.variables]
 
 
@@ -498,7 +514,7 @@ async def replace_variables(
                 current.is_secret
                 and not item.is_secret
                 and not value_replaced
-                and not _can_read_secret(user)
+                and not _can_reveal_env_secret(user, env)
             ):
                 raise ForbiddenError(
                     "无环境密钥读取权限时不能将已有密钥变量降级为明文变量"
@@ -506,11 +522,9 @@ async def replace_variables(
             current.is_secret = item.is_secret
             current.description = item.description
     await db.commit()
-    reveal = _can_read_secret(user)
-    return [
-        env_variable_to_out(item, reveal=reveal)
-        for item in (await _get_env(db, env_id, user)).variables
-    ]
+    env = await _get_env(db, env_id, user)
+    reveal = _can_reveal_env_secret(user, env)
+    return [env_variable_to_out(item, reveal=reveal) for item in env.variables]
 
 
 @router.post(
@@ -699,7 +713,7 @@ async def preview_request(
     ctx = EnvContext.from_orm(env)
     secret_keys = (
         {item.key for item in env.variables if item.is_secret}
-        if not _can_read_secret(user)
+        if not _can_reveal_env_secret(user, env)
         else None
     )
     case_vars = normalize_request_variables(case.request_variables) or {}
@@ -755,7 +769,7 @@ async def debug_chat(
     ctx = EnvContext.from_orm(env)
     secret_keys = (
         {item.key for item in env.variables if item.is_secret}
-        if not _can_read_secret(user)
+        if not _can_reveal_env_secret(user, env)
         else None
     )
     case_vars = normalize_request_variables(case.request_variables) or {}
@@ -851,7 +865,8 @@ async def archive_environment(
         raise ForbiddenError("只能归档本人创建的个人环境")
     env.is_archived = True
     await db.commit()
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 @router.post(
@@ -870,4 +885,5 @@ async def unarchive_environment(
         raise ForbiddenError("只能恢复本人创建的个人环境")
     env.is_archived = False
     await db.commit()
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.serializers import model_to_out
 from billing_qa.core.asset_scope import (
+    can_reveal_asset_secret_async,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -70,10 +71,21 @@ router = APIRouter(
 
 
 def _can_read_secret(user: object) -> bool:
-    """拥有模型密钥读取权限时才回显明文。"""
+    """拥有模型密钥读取权限时才回显明文（项目权限层）。"""
     return isinstance(user, CurrentUser) and (
         PermissionCode.MODEL_SECRET_READ.value in user.permissions
     )
+
+
+async def _reveal_model_secret(db: AsyncSession, user: CurrentUser, model: ModelConfig) -> bool:
+    """作用域感知的模型密钥解密门禁（ARCH-001 §5.2 第 1 处漏洞根治）。
+
+    ``PLATFORM`` 模型密钥仅 ``SYSTEM_ADMIN`` 可解密；``DOMAIN`` 模型密钥仅 ``SYSTEM_ADMIN``
+    与具备本域 ``domain:asset_write`` 且持 ``model:secret_read`` 者可解密；``STAGE`` 按项目权限控制。
+    """
+    if not _can_read_secret(user):
+        return False
+    return await can_reveal_asset_secret_async(db, user, model, PermissionCode.MODEL_SECRET_READ.value)
 
 
 def _url_origin(url: str | None) -> tuple[str, str, int | None]:
@@ -230,7 +242,10 @@ async def list_models(
         )
     ).scalars().all()
     return Page[ModelConfigOut](
-        items=[model_to_out(item, reveal=_can_read_secret(user)) for item in rows],
+        items=[
+            model_to_out(item, reveal=await _reveal_model_secret(db, user, item))
+            for item in rows
+        ],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -285,7 +300,7 @@ async def create_model(
         await db.commit()
         await db.refresh(model)
     invalidate_model_cache()
-    return model_to_out(model, reveal=_can_read_secret(user))
+    return model_to_out(model, reveal=await _reveal_model_secret(db, user, model))
 
 
 @router.post(
@@ -317,7 +332,9 @@ async def opencode_catalog(
             directory = directory or stored.opencode_directory
             target_base = _compose_serve_base(serve_url or "", serve_port or 4096)
             if not password:
-                if _can_read_secret(user) or _url_origin(target_base) == _url_origin(stored_base):
+                if (await _reveal_model_secret(db, user, stored)) or _url_origin(
+                    target_base
+                ) == _url_origin(stored_base):
                     password = decrypt_value(stored.serve_password_encrypted)
                 elif stored.serve_password_encrypted:
                     raise ForbiddenError(
@@ -378,7 +395,8 @@ async def get_model(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> ModelConfigOut:
-    return model_to_out(await _get_model(db, model_id), reveal=_can_read_secret(user))
+    model = await _get_model(db, model_id)
+    return model_to_out(model, reveal=await _reveal_model_secret(db, user, model))
 
 
 @router.put(
@@ -451,7 +469,7 @@ async def update_model(
                 model.serve_password_encrypted = encrypt_value(payload.serve_password)
                 serve_password_replaced = True
 
-        if not _can_read_secret(user):
+        if not await _reveal_model_secret(db, user, model):
             new_serve_base = (
                 _compose_serve_base(model.serve_url, model.serve_port or 4096)
                 if model.serve_url
@@ -479,7 +497,7 @@ async def update_model(
         await db.commit()
         await db.refresh(model)
     invalidate_model_cache()
-    return model_to_out(model, reveal=_can_read_secret(user))
+    return model_to_out(model, reveal=await _reveal_model_secret(db, user, model))
 
 
 @router.delete(
