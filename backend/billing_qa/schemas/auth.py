@@ -70,6 +70,17 @@ class RegisterRequest(BaseModel):
         return validate_password_strength(value)
 
 
+class TokenCreateRequest(BaseModel):
+    """签发 MCP / API 令牌请求（ARCH-001 §7）。"""
+
+    name: str = Field(min_length=1, max_length=128)
+    scopes: list[str] = Field(min_length=1)
+    scope_type: str = Field(default="PROJECT", pattern="^(PROJECT|USER|GLOBAL)$")
+    project_id: int | None = None
+    allowed_project_ids: list[int] | None = None
+    expires_in_days: float | None = Field(default=None, gt=0, le=365)
+
+
 class RegisterResponse(BaseModel):
     """注册结果：``ACTIVE`` 直接签发 JWT；``PENDING`` 仅返回待审批状态。"""
 

@@ -445,9 +445,10 @@ async def _bind_request_project(
     if not (
         project_id_header
         or project_code_header
-        or user.is_pat
         or settings.default_project_code
+        or (user.is_pat and user.project_id is not None)
     ):
+        # USER / GLOBAL 令牌未指定目标项目：不做项目绑定（平台接口按 platform_permissions 校验）
         return user
     resolution = await resolve_project_for_user(
         db,

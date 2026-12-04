@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -29,12 +30,15 @@ from billing_qa.schemas.auth import (
     RegisterRequest,
     RegisterResponse,
     RegistrationConfigOut,
+    TokenCreateRequest,
     TokenResponse,
     UserInfo,
     UserProfile,
 )
 from billing_qa.schemas.common import MessageResponse
 from billing_qa.services.auth.service import add_audit, authenticate, change_password
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["认证"])
 
@@ -248,6 +252,54 @@ async def register(
         ),
         message="注册成功",
     )
+
+
+@router.get("/tokens", summary="我的 MCP / API 令牌（仅前缀）")
+async def list_my_tokens(
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """ARCH-001 §9.1：查询本人全部 PROJECT / USER / GLOBAL 令牌（数据库仅存哈希，仅回显前缀）。"""
+    from billing_qa.services.auth.tokens import list_tokens_for_user
+
+    return await list_tokens_for_user(db, user)
+
+
+@router.post("/tokens", status_code=201, summary="签发个人令牌（明文仅返回一次）")
+async def create_my_token(
+    payload: TokenCreateRequest,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """签发 ``PROJECT`` / ``USER``（``bqb_pat_``）或 ``GLOBAL``（``bqb_adm_``，仅 SYSTEM_ADMIN）令牌。"""
+    from billing_qa.services.auth.tokens import issue_token, token_out
+
+    ip, _ua, path = _request_meta(request)
+    token, raw = await issue_token(
+        db,
+        user=user,
+        name=payload.name,
+        scopes=payload.scopes,
+        scope_type=payload.scope_type,
+        project_id=payload.project_id,
+        allowed_project_ids=payload.allowed_project_ids,
+        expires_in_days=payload.expires_in_days,
+    )
+    logger.info("签发 MCP 令牌 user_id=%s scope_type=%s ip=%s path=%s", user.id, token.scope_type, ip, path)
+    return {**token_out(token), "token": raw, "note": "明文令牌仅本次响应返回，请立即保存"}
+
+
+@router.delete("/tokens/{token_id}", summary="吊销本人令牌")
+async def revoke_my_token(
+    token_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    from billing_qa.services.auth.tokens import revoke_token
+
+    await revoke_token(db, token_id=token_id, user=user)
+    return {"revoked": True}
 
 
 @router.get("/me", response_model=UserInfo, summary="当前登录用户")

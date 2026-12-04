@@ -124,17 +124,32 @@ def install_origin_guard(app: FastAPI) -> None:
                 else ""
             )
             tokens = None
-            if provided.startswith("bqb_pat_"):
+            if provided.startswith(("bqb_pat_", "bqb_adm_")):
                 info = await _resolve_pat(provided)
                 if info is None:
                     return JSONResponse(
                         status_code=401,
                         content={
                             "code": "MCP_PAT_INVALID",
-                            "message": "项目令牌无效、已过期或已吊销",
+                            "message": "令牌无效、已过期、已吊销或持有人已失效",
                         },
                     )
-                _user_id, project_id, scopes = info
+                _user_id, project_id, scopes, _scope_type = info
+                if project_id is None:
+                    # USER / GLOBAL 令牌：目标项目由调用方通过 X-Project-Id / X-Project-Code 指定，
+                    # 后端按实时三层 RBAC 校验（未授权领域 403）。
+                    raw_pid = (request.headers.get("x-project-id") or "").strip()
+                    raw_code = (request.headers.get("x-project-code") or "").strip()
+                    if raw_pid.isdigit():
+                        project_id = int(raw_pid)
+                    elif raw_code:
+                        from billing_qa.db.session import SessionLocal as _SessionLocal
+                        from billing_qa.models.workspace import Project as _Project
+
+                        async with _SessionLocal() as _db:
+                            project_id = await _db.scalar(
+                                select(_Project.id).where(_Project.code == raw_code)
+                            )
                 tokens = (
                     mcp_token_var.set(provided),
                     mcp_project_id_var.set(project_id),
@@ -163,19 +178,23 @@ def install_origin_guard(app: FastAPI) -> None:
                     status_code=401,
                     content={
                         "code": "MCP_PAT_REQUIRED",
-                        "message": "MCP 必须使用项目级 PAT（Authorization: Bearer bqb_pat_...）",
+                        "message": "MCP 必须使用用户绑定令牌（Authorization: Bearer bqb_pat_... / bqb_adm_...）",
                     },
                 )
         return await call_next(request)
 
 
-async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None:
-    """校验项目 PAT，返回 (user_id, project_id, scopes)。"""
-    from billing_qa.core.security import hash_api_token, pat_last_used_due
+async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str], str] | None:
+    """校验 PROJECT / USER / GLOBAL 令牌，返回 (user_id, project_id|None, scopes, scope_type)。
+
+    ARCH-001 §7：``bqb_pat_`` 为项目锁定 / 个人多项目令牌；``bqb_adm_`` 为超管全局令牌
+    （仅当持有人仍是活跃 ``SYSTEM_ADMIN`` 时生效，降权 / 禁用立即 401）。
+    """
+    from billing_qa.core.security import ADMIN_TOKEN_PREFIX, PAT_PREFIX, hash_api_token, pat_last_used_due
     from billing_qa.db.base import now
     from billing_qa.db.session import SessionLocal
     from billing_qa.models.enums import UserStatus
-    from billing_qa.models.user import SysRole, SysUser
+    from billing_qa.models.user import SysRole, SysUser, sys_user_role
     from billing_qa.models.workspace import (
         AgentDomain,
         Project,
@@ -194,18 +213,47 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None
         if token.expires_at is not None and token.expires_at <= now():
             return None
         user = await db.get(SysUser, token.user_id)
-        project = await db.get(Project, token.project_id)
-        if (
-            user is None
-            or user.status != UserStatus.ACTIVE.value
-            or project is None
-            or not project.is_active
-        ):
+        if user is None or user.status != UserStatus.ACTIVE.value:
+            return None
+        scope_type = (token.scope_type or "PROJECT").upper()
+        scopes = frozenset(str(item) for item in (token.scopes or ()))
+        if scope_type == "GLOBAL":
+            if not raw_token.startswith(ADMIN_TOKEN_PREFIX) or raw_token.startswith(PAT_PREFIX):
+                return None
+            if not scopes:
+                return None
+            admin_role = (
+                await db.execute(
+                    select(SysRole.id)
+                    .join(sys_user_role, sys_user_role.c.role_id == SysRole.id)
+                    .where(
+                        sys_user_role.c.user_id == token.user_id,
+                        SysRole.code == "SYSTEM_ADMIN",
+                        SysRole.status == "ACTIVE",
+                    )
+                )
+            ).scalar_one_or_none()
+            if admin_role is None:
+                return None
+            if pat_last_used_due(token.last_used_at):
+                token.last_used_at = now()
+                await db.commit()
+            return user.id, None, scopes, "GLOBAL"
+        if not raw_token.startswith(PAT_PREFIX) or not scopes:
+            return None
+        if scope_type == "USER":
+            # 个人多项目令牌：目标项目在每次 REST 调用时按实时三层 RBAC 校验
+            if pat_last_used_due(token.last_used_at):
+                token.last_used_at = now()
+                await db.commit()
+            return user.id, None, scopes, "USER"
+        project = await db.get(Project, token.project_id) if token.project_id is not None else None
+        if project is None or not project.is_active:
             return None
         domain = await db.get(AgentDomain, project.domain_id)
         if domain is None or not domain.is_active:
             return None
-        # 人走失效：成员关系或项目角色被移除后 PAT 立即不可用。
+        # 人走失效：成员关系或项目角色被移除后 PAT 立即不可用（直属或域派生任一即可）。
         member_role = (
             await db.execute(
                 select(SysRole.id)
@@ -219,13 +267,15 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int, frozenset[str]] | None
             )
         ).scalar_one_or_none()
         if member_role is None:
-            return None
+            from billing_qa.core.project_scope import domain_derived_role_ids
+
+            if not await domain_derived_role_ids(db, token.user_id, project.domain_id, project.stage):
+                return None
         # P3-09：last_used_at 节流更新，避免每次 MCP 请求都写库
         if pat_last_used_due(token.last_used_at):
             token.last_used_at = now()
             await db.commit()
-        scopes = frozenset(str(item) for item in (token.scopes or ()))
-        return user.id, token.project_id, scopes
+        return user.id, token.project_id, scopes, "PROJECT"
 
 
 def mount_mcp(app: FastAPI) -> _McpState | None:
