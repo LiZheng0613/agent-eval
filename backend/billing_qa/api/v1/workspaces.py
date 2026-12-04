@@ -867,8 +867,18 @@ async def directory(
             )
         )
     ).scalars().all()
-    pending_project_ids = {int(r.project_id) for r in pending_rows if r.project_id is not None}
-    pending_domain_ids = {int(r.domain_id) for r in pending_rows if r.domain_id is not None}
+    # 仅按对应 target_type 标记待审状态：PROJECT 申请同样携带 domain_id，
+    # 不能让单个项目的申请把整个业务域标为 pending。
+    pending_project_ids = {
+        int(r.project_id)
+        for r in pending_rows
+        if r.target_type == "PROJECT" and r.project_id is not None
+    }
+    pending_domain_ids = {
+        int(r.domain_id)
+        for r in pending_rows
+        if r.target_type == "DOMAIN" and r.domain_id is not None
+    }
     projects = (await db.execute(select(Project).where(Project.is_active.is_(True)).order_by(Project.id))).scalars().all()
     domains = (await db.execute(select(AgentDomain).where(AgentDomain.is_active.is_(True)).order_by(AgentDomain.id))).scalars().all()
     member_counts = dict(

@@ -333,16 +333,27 @@ def upgrade() -> None:
         "project_join_request",
         ["user_id", "project_id"],
         unique=True,
-        postgresql_where=sa.text("status = 'PENDING' AND project_id IS NOT NULL"),
+        # ARCH-001 审计修复 P0-08b：同一用户对同一项目仅允许 1 条 PENDING 申请；
+        # 必须限定 target_type，避免 PROJECT 申请被 DOMAIN 维度的唯一键误伤。
+        postgresql_where=sa.text(
+            "status = 'PENDING' AND target_type = 'PROJECT' AND project_id IS NOT NULL"
+        ),
     )
     op.create_index(
         "uq_join_request_pending_domain",
         "project_join_request",
         ["user_id", "domain_id"],
         unique=True,
-        postgresql_where=sa.text("status = 'PENDING' AND domain_id IS NOT NULL"),
+        # P0-08b：PROJECT 申请会同时携带 domain_id（便于按域聚合），
+        # 旧谓词 ``domain_id IS NOT NULL`` 会让同一用户对同域第 2 个项目的申请
+        # 撞上唯一键直接 500；限定 ``target_type = 'DOMAIN'`` 后同域多项目可并行申请。
+        postgresql_where=sa.text(
+            "status = 'PENDING' AND target_type = 'DOMAIN' AND domain_id IS NOT NULL"
+        ),
     )
     op.create_index("ix_join_request_target_status", "project_join_request", ["target_type", "status"])
+    op.create_index("ix_join_request_project_status", "project_join_request", ["project_id", "status"])
+    op.create_index("ix_join_request_domain_status", "project_join_request", ["domain_id", "status"])
     op.create_index(op.f("ix_project_join_request_project_id"), "project_join_request", ["project_id"])
     op.create_index(op.f("ix_project_join_request_domain_id"), "project_join_request", ["domain_id"])
     op.create_index(op.f("ix_project_join_request_user_id"), "project_join_request", ["user_id"])
@@ -398,11 +409,21 @@ def upgrade() -> None:
         postgresql_where=sa.text("status = 'PENDING'"),
     )
     op.create_index(op.f("ix_domain_registration_request_applicant_id"), "domain_registration_request", ["applicant_id"])
+    # 与 ORM ``DomainRegistrationRequest.__table_args__`` 对齐（申请人 + 状态检索索引）
+    op.create_index("ix_domain_registration_applicant", "domain_registration_request", ["applicant_id", "status"])
+
+
+#: ``prompt_template.forked_from_id`` 及其外键由旧迁移 ``b5e2f8c1d7a3`` 创建；
+#: 本迁移的 ``upgrade()`` 对该列仅做存在性探测、从未新增，因此 ``downgrade()``
+#: 必须跳过删除，否则会误删历史谱系列并删掉非本迁移创建的外键（P0-08a）。
+_FORKED_FROM_FOREIGN_TABLES: frozenset[str] = frozenset({"prompt_template"})
 
 
 def downgrade() -> None:
     bind = op.get_bind()
 
+    if _has_index(bind, "ix_domain_registration_applicant"):
+        op.drop_index("ix_domain_registration_applicant", table_name="domain_registration_request")
     op.drop_table("domain_registration_request")
 
     op.drop_table("project_invite")
@@ -415,8 +436,9 @@ def downgrade() -> None:
     for table, needs_version in reversed(_L2_COLLABORATION_TABLES):
         op.drop_column(table, "deprecated_at")
         op.drop_column(table, "forked_from_version")
-        op.drop_constraint(f"fk_{table}_forked_from_id_{table}", table_name=table, type_="foreignkey")
-        op.drop_column(table, "forked_from_id")
+        if table not in _FORKED_FROM_FOREIGN_TABLES:
+            op.drop_constraint(f"fk_{table}_forked_from_id_{table}", table_name=table, type_="foreignkey")
+            op.drop_column(table, "forked_from_id")
         if needs_version:
             op.drop_column(table, "version")
 
@@ -429,14 +451,15 @@ def downgrade() -> None:
 
     op.drop_column("sys_api_token", "allowed_project_ids")
     op.drop_column("sys_api_token", "scope_type")
+    # 存量可能已存在 project_id 为空的 USER/GLOBAL 令牌：必须在恢复 NOT NULL 之前清理，
+    # 否则 alter_column 会因违反约束直接失败（P0-08a）。
+    bind.execute(sa.text("DELETE FROM sys_api_token WHERE project_id IS NULL"))
     op.alter_column(
         "sys_api_token",
         "project_id",
         existing_type=sa.Integer(),
         nullable=False,
     )
-    # 存量可能已存在 project_id 为空的 USER/GLOBAL 令牌，回滚前先吊销清理，保证 NOT NULL 可成立
-    bind.execute(sa.text("DELETE FROM sys_api_token WHERE project_id IS NULL"))
 
     op.drop_constraint("fk_sys_role_qa_role_id_sys_role", table_name="sys_role", type_="foreignkey")
     op.drop_constraint("fk_sys_role_dev_role_id_sys_role", table_name="sys_role", type_="foreignkey")

@@ -174,14 +174,19 @@ class ProjectJoinRequest(Base, TimestampMixin):
             "user_id",
             "project_id",
             unique=True,
-            postgresql_where=text("status = 'PENDING' AND project_id IS NOT NULL"),
+            postgresql_where=text(
+                "status = 'PENDING' AND target_type = 'PROJECT' AND project_id IS NOT NULL"
+            ),
         ),
         Index(
             "uq_join_request_pending_domain",
             "user_id",
             "domain_id",
             unique=True,
-            postgresql_where=text("status = 'PENDING' AND domain_id IS NOT NULL"),
+            # PROJECT 申请同样携带 domain_id，必须限定 target_type 才不会误伤同域多项目申请
+            postgresql_where=text(
+                "status = 'PENDING' AND target_type = 'DOMAIN' AND domain_id IS NOT NULL"
+            ),
         ),
         Index("ix_join_request_target_status", "target_type", "status"),
         Index("ix_join_request_project_status", "project_id", "status"),

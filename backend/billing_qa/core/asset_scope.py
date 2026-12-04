@@ -76,7 +76,7 @@ _QA_MAINTENANCE_PERMS: frozenset[str] = frozenset(
 
 
 async def _role_permission_codes(db: AsyncSession, role_id: int, role_code: str) -> frozenset[str]:
-    from billing_qa.core.permissions import PROJECT_ROLE_PERMISSIONS
+    from billing_qa.core.permissions import DOMAIN_ROLE_PERMISSIONS, PROJECT_ROLE_PERMISSIONS
 
     codes = (
         await db.execute(
@@ -87,7 +87,11 @@ async def _role_permission_codes(db: AsyncSession, role_id: int, role_code: str)
     ).scalars().all()
     if codes:
         return frozenset(codes)
-    return PROJECT_ROLE_PERMISSIONS.get(role_code, frozenset())
+    # sys_role_permission 为空时的兜底：项目角色 → 业务域角色默认权限
+    fallback = PROJECT_ROLE_PERMISSIONS.get(role_code)
+    if fallback:
+        return fallback
+    return DOMAIN_ROLE_PERMISSIONS.get(role_code, frozenset())
 
 
 async def can_manage_domain_assets(

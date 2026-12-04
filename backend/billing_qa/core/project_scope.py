@@ -24,6 +24,7 @@ from billing_qa.core.context import (
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
     DOMAIN_PERMISSION_CODES,
+    DOMAIN_ROLE_PERMISSIONS,
     PAT_FORBIDDEN_PERMISSIONS,
     PROJECT_ROLE_PERMISSIONS,
 )
@@ -74,7 +75,12 @@ async def _role_permissions(db: AsyncSession, role_id: int, role_code: str) -> f
     ).scalars().all()
     if codes:
         return frozenset(codes)
-    return PROJECT_ROLE_PERMISSIONS.get(role_code, frozenset())
+    # sys_role_permission 为空时的兜底：先查项目角色默认权限，再查业务域角色默认权限，
+    # 避免 DOMAIN 作用域内置角色在种子未落库时被解析为空权限集。
+    fallback = PROJECT_ROLE_PERMISSIONS.get(role_code)
+    if fallback:
+        return fallback
+    return DOMAIN_ROLE_PERMISSIONS.get(role_code, frozenset())
 
 
 async def domain_membership(

@@ -13,10 +13,13 @@ import string
 from datetime import datetime, timedelta
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import write_audit
+from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import (
     AppError,
@@ -558,19 +561,25 @@ async def create_join_request(
             db, user.id, domain.id
         ):
             raise ConflictError("您已持有该业务域角色")
-    pending_filter = [ProjectJoinRequest.user_id == user.id, ProjectJoinRequest.status == "PENDING"]
+    # 待审重条件必须限定 target_type：PROJECT 申请同样写入 domain_id，
+    # 否则对同域另一项目的申请会被误判为重复（与部分唯一索引谓词保持一致）。
+    pending_filter = [
+        ProjectJoinRequest.user_id == user.id,
+        ProjectJoinRequest.status == "PENDING",
+        ProjectJoinRequest.target_type == target_type,
+    ]
     if target_type == "PROJECT":
-        pending_filter.append(ProjectJoinRequest.project_id == project_id)
+        pending_filter.append(ProjectJoinRequest.project_id == int(project_id or 0))
     else:
-        pending_filter.append(ProjectJoinRequest.domain_id == domain_id)
+        pending_filter.append(ProjectJoinRequest.domain_id == int(domain_id or 0))
     pending = (await db.execute(select(ProjectJoinRequest.id).where(*pending_filter))).scalars().all()
     if pending:
         raise ConflictError("已有待审批的同类申请，请等待审批或先撤销")
     request = ProjectJoinRequest(
         target_type=target_type,
         request_kind=request_kind,
-        project_id=project_id if target_type == "PROJECT" else None,
-        domain_id=domain_id,
+        project_id=int(project_id) if target_type == "PROJECT" and project_id is not None else None,
+        domain_id=int(domain_id) if domain_id is not None else None,
         user_id=user.id,
         requested_role_id=role.id,
         reason=(reason or None)[:1000] if reason else None,
@@ -587,7 +596,12 @@ async def create_join_request(
         resource_id=None,
         detail={"target_type": target_type, "kind": request_kind, "role": role.code},
     )
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # 并发重复提交由部分唯一索引兜底，统一转换为 409 而非 500
+        await db.rollback()
+        raise ConflictError("已有待审批的同类申请，请等待审批或先撤销") from exc
     return request
 
 
@@ -851,7 +865,9 @@ async def _safe_project_perms(db: AsyncSession, user: CurrentUser, project: Proj
 
     try:
         perms, _ = await compute_project_permissions(db, user, project)
-    except AppError:
+    except (AppError, HTTPException):
+        # 非成员 / 令牌越界等场景由 compute_project_permissions 抛 HTTPException(403)，
+        # 聚合审批箱应跳过该项目而不是让整个请求 500。
         return frozenset()
     return perms
 
