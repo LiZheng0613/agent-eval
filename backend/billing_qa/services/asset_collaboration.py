@@ -19,6 +19,7 @@ from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError
+from billing_qa.core.secret_masker import mask_nested
 from billing_qa.db.base import now
 from billing_qa.models.test_case import TestCase
 from billing_qa.models.workspace import Project
@@ -131,13 +132,98 @@ def _apply_secret_strip(data: dict[str, Any], spec: AssetSpec) -> None:
     for key, cleared in spec.secret_fields.items():
         if key in data:
             data[key] = cleared
-    # 模型 extra_params 可能承载 api_key / authorization 等自定义请求头
+    # 模型 extra_params 可能承载 api_key / authorization 等自定义请求头：递归脱敏（嵌套 dict / list）
     extra = data.get("extra_params")
     if isinstance(extra, dict):
-        data["extra_params"] = {
-            k: ("***" if any(tok in str(k).lower() for tok in ("key", "token", "authorization", "secret", "password")) else v)
-            for k, v in extra.items()
-        }
+        data["extra_params"] = mask_nested(extra)
+
+
+def _is_model_spec(spec: AssetSpec) -> bool:
+    return spec.resource == "model_config"
+
+
+def _is_prompt_spec(spec: AssetSpec) -> bool:
+    return spec.resource == "prompt_template"
+
+
+async def _latest_prompt_version_row(db: AsyncSession, template: Any) -> Any | None:
+    """读取模板 ``current_version`` 对应的 PromptTemplateVersion（跨阶段副本需受控 bypass）。"""
+    from billing_qa.db.session import temporary_bypass_rls
+    from billing_qa.models.prompt_template import PromptTemplateVersion
+
+    version_no = int(getattr(template, "current_version", 1) or 1)
+    stmt = select(PromptTemplateVersion).where(
+        PromptTemplateVersion.template_id == int(template.id),
+        PromptTemplateVersion.version == version_no,
+    )
+    row = (await db.execute(stmt)).scalars().first()
+    if row is None:
+        async with temporary_bypass_rls(db):
+            row = (await db.execute(stmt)).scalars().first()
+    return row
+
+
+async def _materialize_prompt_version(
+    db: AsyncSession,
+    *,
+    template: Any,
+    version_no: int,
+    source_template: Any,
+    changelog: str,
+    username: str | None,
+    project_id: int | None,
+    domain_id: int | None,
+) -> None:
+    """为 ``template`` 写入第 ``version_no`` 版 PromptTemplateVersion（内容取自 ``source_template`` 最新版）。
+
+    P0-10：sync-upstream / promote-platform / publish 产生的 PromptTemplate 必须拥有完整的版本行，
+    否则模板 ``current_version`` 与 ``prompt_template_version`` 表脱节，前端与回滚均不可用。
+    """
+    from billing_qa.models.prompt_template import PromptTemplateVersion
+
+    source_ver = await _latest_prompt_version_row(db, source_template)
+    db.add(
+        PromptTemplateVersion(
+            template_id=int(template.id),
+            version=int(version_no),
+            content=source_ver.content if source_ver is not None else "",
+            variables=copy.deepcopy(source_ver.variables) if source_ver is not None else None,
+            changelog=(changelog or "")[:512],
+            created_by=username,
+            project_id=project_id,
+            domain_id=domain_id,
+        )
+    )
+
+
+async def _target_has_live_model(db: AsyncSession, spec: AssetSpec, data: dict[str, Any], *, project_id: int | None, domain_id: int | None) -> bool:
+    """目标作用域是否已有同「单活角色」（SIMULATOR / CASE_AUTHOR）的活跃模型。
+
+    与 ``api/v1/models._ensure_single_active`` 口径一致：同一作用域内同一单活角色仅允许一个启用项，
+    因此派生 / 发布副本在目标作用域已有同角色活跃模型时默认 ``is_active=False``。
+    """
+    assert spec.model is not None
+    role = data.get("role")
+    if role not in _SINGLE_ACTIVE_MODEL_ROLES:
+        return False
+    stmt = select(spec.model.id).where(  # type: ignore[attr-defined]
+        spec.model.role == role,  # type: ignore[attr-defined]
+        spec.model.is_active.is_(True),  # type: ignore[attr-defined]
+    )
+    stmt = stmt.where(spec.model.project_id.is_(None) if project_id is None else spec.model.project_id == project_id)  # type: ignore[attr-defined]
+    stmt = stmt.where(spec.model.domain_id.is_(None) if domain_id is None else spec.model.domain_id == domain_id)  # type: ignore[attr-defined]
+    return (await db.execute(stmt)).scalars().first() is not None
+
+
+#: 与 api/v1/models._SINGLE_ACTIVE_ROLES 保持一致（避免循环导入，静态副本）
+_SINGLE_ACTIVE_MODEL_ROLES: frozenset[str] = frozenset({"CASE_AUTHOR", "SIMULATOR"})
+
+
+def _invalidate_model_cache_if_needed(spec: AssetSpec) -> None:
+    if _is_model_spec(spec):
+        from billing_qa.services.llm.registry import invalidate_model_cache
+
+        invalidate_model_cache()
 
 
 async def _load_visible(db: AsyncSession, spec: AssetSpec, asset_id: int) -> Any:
@@ -206,6 +292,9 @@ async def fork_asset(
     data[spec.code_attr] = code
     data["name"] = name
     _apply_secret_strip(data, spec)
+    # 目标作用域已有同角色活跃模型时，派生副本默认停用，避免同作用域出现重复活跃注册
+    if _is_model_spec(spec) and await _target_has_live_model(db, spec, data, project_id=info.id, domain_id=None):
+        data["is_active"] = False
     forked = spec.model(  # type: ignore[call-arg]
         **data,
         project_id=info.id,
@@ -215,6 +304,18 @@ async def fork_asset(
     )
     setattr(forked, spec.version_attr, 1)
     db.add(forked)
+    await db.flush()
+    if _is_prompt_spec(spec):
+        await _materialize_prompt_version(
+            db,
+            template=forked,
+            version_no=1,
+            source_template=source,
+            changelog=f"派生自 {_code_of(source, spec)} v{_version_of(source, spec)}",
+            username=user.username,
+            project_id=info.id,
+            domain_id=None,
+        )
     write_audit(
         db,
         project_id=info.id,
@@ -234,11 +335,17 @@ async def fork_asset(
     await db.flush()
     await db.commit()
     await db.refresh(forked)
+    _invalidate_model_cache_if_needed(spec)
     return forked
 
 
 async def asset_impact(db: AsyncSession, spec: AssetSpec, asset_id: int) -> dict[str, Any]:
-    """跨阶段影响面预检：统计同业务域 DEV / QA 活跃用例中对资产的引用数（含 QA_GOLDEN）。"""
+    """跨阶段影响面预检：统计同业务域 DEV / QA 活跃用例中对资产的引用数（含 QA_GOLDEN）。
+
+    按资源类型补齐真实引用：``model_config`` 扫 ``TestCase.judge_model_ids``；
+    ``prompt_template`` 扫 ``simulator_template_id`` / ``judge_template_id``；
+    ``data_source`` 扫引用它的 ``Capability``（``source_id`` / ``source_code``）再映射到用例取数计划。
+    """
     _bind_specs()
     asset = await _load_visible(db, spec, asset_id)
     code = _code_of(asset, spec)
@@ -257,10 +364,14 @@ async def asset_impact(db: AsyncSession, spec: AssetSpec, asset_id: int) -> dict
     pid_by_stage: dict[str, list[int]] = {"DEV": [], "QA": []}
     for pid, stage in project_rows:
         pid_by_stage.setdefault(str(stage), []).append(int(pid))
+    reference_conditions = [or_text(code)]
+    reference_conditions.extend(await _typed_reference_conditions(db, spec, asset, code))
+    from sqlalchemy import or_
+
     conditions = [
         TestCase.deleted_at.is_(None),
         TestCase.status != "DRAFT",
-        or_text(code),
+        or_(*reference_conditions),
     ]
 
     async def _count(stage: str, golden_only: bool = False) -> int:
@@ -289,6 +400,59 @@ def or_text(code: str):
         cast(TestCase.expected_rules, String).like(f'%"{code}"%'),
         cast(TestCase.prompt_overrides, String).like(f'%"{code}"%'),
     )
+
+
+async def _typed_reference_conditions(db: AsyncSession, spec: AssetSpec, asset: Any, code: str) -> list[Any]:
+    """按资源类型补齐的真实引用条件（与 ``or_text`` 取并集）。"""
+    from sqlalchemy import false, or_
+
+    resource = spec.resource
+    asset_id = int(asset.id)
+    if resource == "model_config":
+        # judge_model_ids 为 JSON 数组：使用 JSON 包含（@>）精确匹配模型 ID
+        try:
+            return [TestCase.judge_model_ids.contains([asset_id])]
+        except Exception:  # noqa: BLE001 - 非数组列或方言不支持时退回文本匹配
+            return [cast(TestCase.judge_model_ids, String).like(f"%{asset_id}%")]
+    if resource == "prompt_template":
+        return [
+            or_(
+                TestCase.simulator_template_id == asset_id,
+                TestCase.judge_template_id == asset_id,
+            )
+        ]
+    if resource == "data_source":
+        from billing_qa.models.capability import Capability
+
+        cap_keys = (
+            await db.execute(
+                select(Capability.key).where(
+                    or_(Capability.source_id == asset_id, Capability.source_code == code)
+                )
+            )
+        ).scalars().all()
+        if not cap_keys:
+            return [false()]
+        return [or_text(str(key)) for key in cap_keys]
+    if resource == "capability":
+        # 用例取数计划以 capability key 引用；补充 lookup_queries 文本匹配
+        return [cast(TestCase.plan_spec, String).like(f"%{code}%")]
+    return []
+
+
+async def _resolve_bound_data_source_code(db: AsyncSession, source: Any) -> str | None:
+    """解析 Capability 当前绑定的 DataSource.code（跨阶段副本需受控 bypass 才可见）。"""
+    from billing_qa.db.session import temporary_bypass_rls
+    from billing_qa.models.capability import DataSource
+
+    bound_id = getattr(source, "source_id", None)
+    if not bound_id:
+        return None
+    ds = await db.get(DataSource, int(bound_id))
+    if ds is None:
+        async with temporary_bypass_rls(db):
+            ds = await db.get(DataSource, int(bound_id))
+    return str(ds.code) if ds is not None else None
 
 
 async def publish_asset_to_domain(
@@ -320,12 +484,22 @@ async def publish_asset_to_domain(
         raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
     data = _copy_columns(source)
     _apply_secret_strip(data, spec)
+    if spec.resource == "capability" and not data.get("source_code") and getattr(source, "source_id", None):
+        # P0-09：发布入域的 Capability 仅凭 source_code 跨阶段路由，清空私有 STAGE source_id
+        bound_code = await _resolve_bound_data_source_code(db, source)
+        if bound_code:
+            data["source_code"] = bound_code
+            data["source_id"] = None
     async with scope_write_context(db, target_scope):
         if existing is None:
+            if _is_model_spec(spec) and await _target_has_live_model(db, spec, data, project_id=None, domain_id=info.domain_id):
+                data["is_active"] = False
             target = spec.model(**data, project_id=None, domain_id=info.domain_id)  # type: ignore[call-arg]
             setattr(target, spec.version_attr, 1)
             target.forked_from_id = source.forked_from_id or source.id  # type: ignore[attr-defined]
             db.add(target)
+            # 先 flush 拿到 target.id，再写本地派生基线与审计（避免引用未生成的标识符）
+            await db.flush()
             action = "created"
         else:
             target = existing
@@ -333,6 +507,17 @@ async def publish_asset_to_domain(
                 setattr(target, key, value)
             setattr(target, spec.version_attr, _version_of(target, spec) + 1)
             action = "version_added"
+        if _is_prompt_spec(spec):
+            await _materialize_prompt_version(
+                db,
+                template=target,
+                version_no=_version_of(target, spec),
+                source_template=source,
+                changelog=f"发布自 {_code_of(source, spec)} v{_version_of(source, spec)}",
+                username=user.username,
+                project_id=None,
+                domain_id=info.domain_id,
+            )
         # 本地派生基线对齐到最新域版本，消除「上游已更新」遮蔽（源副本可能在对端阶段，需受控 bypass）
         from billing_qa.db.session import temporary_bypass_rls
 
@@ -355,6 +540,7 @@ async def publish_asset_to_domain(
         await db.flush()
         await db.commit()
         await db.refresh(target)
+    _invalidate_model_cache_if_needed(spec)
     return target
 
 
@@ -394,13 +580,26 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
     _apply_secret_strip(data, spec)
     changed: list[str] = []
     for key, value in data.items():
-        if key in (spec.code_attr, "is_active"):
+        if key in (spec.code_attr, "is_active", spec.version_attr):
+            # 版本号由下方显式递增，绝不被上游版本号覆盖
             continue
         if getattr(asset, key, None) != value:
             setattr(asset, key, value)
             changed.append(key)
     setattr(asset, spec.version_attr, _version_of(asset, spec) + 1)
     asset.forked_from_version = _version_of(upstream, spec)  # type: ignore[attr-defined]
+    if _is_prompt_spec(spec):
+        # P0-10：吸收上游必须读取上游最新 PromptTemplateVersion 并为本地模板写入新版本行
+        await _materialize_prompt_version(
+            db,
+            template=asset,
+            version_no=_version_of(asset, spec),
+            source_template=upstream,
+            changelog=f"吸收上游 {_code_of(upstream, spec)} v{_version_of(upstream, spec)}",
+            username=user.username,
+            project_id=info.id,
+            domain_id=None,
+        )
     write_audit(
         db,
         project_id=info.id,
@@ -413,6 +612,7 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
     )
     await db.commit()
     await db.refresh(asset)
+    _invalidate_model_cache_if_needed(spec)
     return {"asset": asset, "changed_fields": changed, "upstream_version": _version_of(upstream, spec)}
 
 
@@ -456,7 +656,9 @@ async def deprecate_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user
     target = await resolve_scope_target(db, asset.scope_type, user, existing_scope=asset.scope_type)
     async with scope_write_context(db, target):
         asset.deprecated_at = now()  # type: ignore[attr-defined]
-        asset.is_active = False  # type: ignore[attr-defined]
+        if hasattr(asset, "is_active"):
+            # Caliber 等无 is_active 列的资产仅以 deprecated_at 表达软废弃
+            asset.is_active = False  # type: ignore[attr-defined]
         write_audit(
             db,
             project_id=current_project_var.get().id if current_project_var.get() else None,
@@ -509,7 +711,24 @@ async def promote_to_platform(db: AsyncSession, spec: AssetSpec, asset_id: int, 
         target = spec.model(**data, project_id=None, domain_id=None)  # type: ignore[call-arg]
         setattr(target, spec.version_attr, 1)
         target.forked_from_id = asset.id  # type: ignore[attr-defined]
+        target.forked_from_version = _version_of(asset, spec)  # type: ignore[attr-defined]
+        if _is_model_spec(spec) and await _target_has_live_model(db, spec, data, project_id=None, domain_id=None):
+            data["is_active"] = False
+            target.is_active = False
         db.add(target)
+        await db.flush()
+        if _is_prompt_spec(spec):
+            # P0-10：提升为 PLATFORM 的模板同步写入 v1 PromptTemplateVersion
+            await _materialize_prompt_version(
+                db,
+                template=target,
+                version_no=1,
+                source_template=asset,
+                changelog=f"提升自 {_code_of(asset, spec)} v{_version_of(asset, spec)}",
+                username=user.username,
+                project_id=None,
+                domain_id=None,
+            )
         write_audit(
             db,
             project_id=None,
@@ -523,6 +742,7 @@ async def promote_to_platform(db: AsyncSession, spec: AssetSpec, asset_id: int, 
         await db.flush()
         await db.commit()
         await db.refresh(target)
+    _invalidate_model_cache_if_needed(spec)
     return {"status": "PROMOTED", "id": target.id, "code": code}
 
 

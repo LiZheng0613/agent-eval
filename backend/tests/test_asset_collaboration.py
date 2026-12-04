@@ -25,6 +25,7 @@ from billing_qa.models.candidate import Caliber
 from billing_qa.models.capability import Capability, DataSource
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.model_config import ModelConfig
+from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from billing_qa.models.test_case import TestCase
 from billing_qa.models.user import SysAuditLog, SysRole, SysUser
 from billing_qa.models.workspace import Project, ProjectMember
@@ -674,3 +675,194 @@ async def test_fix03_domain_debug_chat_redacts_base_url_and_hook_secrets(world: 
         resp = await client.post(f"/environments/domain-debug/{world['qa_env']}/debug-chat", headers=dev_maint, json={"case_id": world["case"], "query": "你好"})
         assert resp.status_code in {400, 403, 422}, resp.text
     await _set_env(world["qa_env"], allow_dev_debug=False, pre_hook=None)
+
+
+# --------------------------------------------------------------------------- #
+# ARCH-001 审计修复回归：FIX-04（L2 全资产协作闭环）
+# --------------------------------------------------------------------------- #
+async def _make_prompt(db, *, code: str, name: str, project_id: int | None, domain_id: int | None, content: str, version: int = 1) -> int:
+    from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
+
+    template = PromptTemplate(code=code, name=name, template_type="USER_SIMULATOR", current_version=version, project_id=project_id, domain_id=domain_id, is_builtin=False, is_active=True)
+    db.add(template)
+    await db.flush()
+    db.add(PromptTemplateVersion(template_id=template.id, version=version, content=content, variables=["q"], changelog="init", created_by="ac"))
+    await db.flush()
+    return int(template.id)
+
+
+async def _prompt_versions(db, template_id: int) -> list[int]:
+    from billing_qa.models.prompt_template import PromptTemplateVersion
+
+    return sorted((await db.execute(select(PromptTemplateVersion.version).where(PromptTemplateVersion.template_id == template_id))).scalars().all())
+
+
+async def test_fix04_capability_routes_by_source_code_across_stage(world: dict) -> None:
+    """P0-09：Capability 仅凭 source_code 跨阶段在 QA 解析数据源；发布入域自动回填 source_code 并清空私有 source_id。"""
+    from billing_qa.core.context import project_context
+    from billing_qa.db.session import SessionLocal
+    from billing_qa.services.capability.service import resolve_capability_datasource
+
+    sfx = world["sfx"]
+    async with open_bypass_session() as db:
+        dev_ds = await db.get(DataSource, world["dev_ds"])
+        qa_cap = Capability(key=f"AC-CAP-QA-{sfx}", name="QA 阶段能力", kind="API", source_id=dev_ds.id, source_code=f"BILLING_DB_{sfx}", query_text="SELECT 1", project_id=world["qa_id"], domain_id=None, status="CERTIFIED")
+        legacy = Capability(key=f"AC-CAP-LEGACY-{sfx}", name="QA 旧绑定能力", kind="API", source_id=dev_ds.id, source_code=None, query_text="SELECT 1", project_id=world["qa_id"], domain_id=None, status="CERTIFIED")
+        db.add_all([qa_cap, legacy])
+        await db.flush()
+        qa_cap_id, legacy_id = qa_cap.id, legacy.id
+        await db.commit()
+    try:
+        with project_context(world["qa_id"], "QA", domain_id=world["domain_id"]):
+            async with SessionLocal() as db:
+                routed = await resolve_capability_datasource(db, await db.get(Capability, qa_cap_id))
+                assert routed is not None and routed.id == world["domain_ds"], "应按 source_code 路由到 QA 可见的同编码数据源"
+                # 旧路径（仅 source_id 指向 DEV 私有库）在 QA 的 RLS 下不可见 → 解析失败，证明必须回填 source_code
+                assert await resolve_capability_datasource(db, await db.get(Capability, legacy_id)) is None
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            qa_maint = {**await _login(client, world["names"]["qa_maint"]), "X-Project-Id": str(world["qa_id"])}
+            # 创建能力可直接声明 source_code（契约字段）
+            resp = await client.post("/capabilities", headers=qa_maint, json={"key": f"AC-CAP-NEW-{sfx}", "name": "new", "kind": "API", "source_code": f"BILLING_DB_{sfx}", "query_text": "SELECT 2"})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["source_code"] == f"BILLING_DB_{sfx}" and "forked_from_id" in resp.json()
+            new_cap_id = resp.json()["id"]
+            # 发布仅绑定 DEV 私有库的阶段能力入域 → 回填 source_code、清空 source_id
+            resp = await client.post(f"/capabilities/{legacy_id}/publish-to-domain", headers=qa_maint, json={})
+            assert resp.status_code == 200, resp.text
+            published_id = resp.json()["id"]
+            async with open_bypass_session() as db:
+                published = await db.get(Capability, published_id)
+                assert published.project_id is None and published.domain_id == world["domain_id"]
+                assert published.source_code == f"BILLING_DB_{sfx}" and published.source_id is None
+                await db.delete(published)
+                await db.delete(await db.get(Capability, new_cap_id))
+                await db.commit()
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(Capability).where(Capability.id.in_([qa_cap_id, legacy_id])))
+            await db.commit()
+
+
+async def test_fix04_prompt_sync_promote_fork_publish_materialize_versions(world: dict) -> None:
+    """P0-10：PromptTemplate 的 sync-upstream / promote-platform / fork / publish 均写入完整 PromptTemplateVersion 行。"""
+    sfx = world["sfx"]
+    code = f"AC-P-{sfx}"
+    async with open_bypass_session() as db:
+        domain_prompt_id = await _make_prompt(db, code=code, name="域 Prompt", project_id=None, domain_id=world["domain_id"], content="域模板 v1")
+        await db.commit()
+    platform_copy_id: int | None = None
+    fork_id: int | None = None
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        try:
+            dev_maint = {**await _login(client, world["names"]["dev_maint"]), "X-Project-Id": str(world["dev_id"])}
+            qa_maint = {**await _login(client, world["names"]["qa_maint"]), "X-Project-Id": str(world["qa_id"])}
+            admin = {**await _login(client, settings.admin_username), "X-Project-Id": str(world["qa_id"])}
+            # fork：forked_from_version 锁定上游版本，且本地 v1 版本行完整
+            resp = await client.post(f"/prompts/{domain_prompt_id}/fork", headers=dev_maint, json={})
+            assert resp.status_code == 201, resp.text
+            fork_id = resp.json()["id"]
+            assert resp.json()["forked_from_id"] == domain_prompt_id and resp.json()["forked_from_version"] == 1
+            async with open_bypass_session() as db:
+                assert await _prompt_versions(db, fork_id) == [1]
+                # 域侧升版 v2
+                domain_prompt = await db.get(PromptTemplate, domain_prompt_id)
+                domain_prompt.current_version = 2
+                from billing_qa.models.prompt_template import PromptTemplateVersion
+
+                db.add(PromptTemplateVersion(template_id=domain_prompt_id, version=2, content="域模板 v2", variables=["q"], changelog="v2", created_by="ac"))
+                await db.commit()
+            # sync-upstream：本地写入 v2 版本行并更新 current_version / forked_from_version
+            resp = await client.post(f"/prompts/{fork_id}/sync-upstream", headers=dev_maint)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["current_version"] == 2 and resp.json()["upstream_updated"] is False
+            async with open_bypass_session() as db:
+                assert await _prompt_versions(db, fork_id) == [1, 2]
+                fork = await db.get(PromptTemplate, fork_id)
+                assert fork.forked_from_version == 2
+            # publish-to-domain：域版本递增到 v3 且源副本基线对齐（forked_from_id / forked_from_version）
+            resp = await client.post(f"/prompts/{fork_id}/publish-to-domain", headers=qa_maint, json={"overwrite_existing": True})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["current_version"] == 3
+            async with open_bypass_session() as db:
+                assert await _prompt_versions(db, domain_prompt_id) == [1, 2, 3]
+                fork = await db.get(PromptTemplate, fork_id)
+                assert fork.forked_from_id == domain_prompt_id and fork.forked_from_version == 3
+            # promote-platform：PLATFORM 副本带 v1 版本行
+            resp = await client.post(f"/prompts/{domain_prompt_id}/promote-platform", headers=admin)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["status"] == "PROMOTED"
+            platform_copy_id = resp.json()["id"]
+            async with open_bypass_session() as db:
+                assert await _prompt_versions(db, platform_copy_id) == [1]
+                copy = await db.get(PromptTemplate, platform_copy_id)
+                assert copy.project_id is None and copy.domain_id is None and copy.forked_from_version == 3
+        finally:
+            async with open_bypass_session() as db:
+                ids = [x for x in (domain_prompt_id, fork_id, platform_copy_id) if x is not None]
+                await db.execute(delete(PromptTemplateVersion).where(PromptTemplateVersion.template_id.in_(ids)))
+                await db.execute(delete(PromptTemplate).where(PromptTemplate.id.in_(ids)))
+                await db.commit()
+
+
+async def test_fix04_content_put_bumps_version_decoration_and_delete_guard(world: dict) -> None:
+    """P1-12a：内容 PUT 版本递增；列表 / 详情统一 decorate_collaboration；被引用的共享能力禁止物理删除（409）。"""
+    sfx = world["sfx"]
+    async with open_bypass_session() as db:
+        domain_caliber = await db.get(Caliber, world["domain_caliber"])
+        domain_model = await db.get(ModelConfig, world["domain_model"])
+        domain_ds = await db.get(DataSource, world["domain_ds"])
+        cap = Capability(key=f"AC-CAP-REF-{sfx}", name="被引用能力", kind="API", source_id=domain_ds.id, query_text="SELECT 1", project_id=None, domain_id=world["domain_id"], status="CERTIFIED")
+        db.add(cap)
+        await db.flush()
+        ref_case = TestCase(project_id=world["dev_id"], code=f"AC-CASE-REF-{sfx}", name="引用能力", case_type="SINGLE", status="ACTIVE", priority="P1", tags=["arch001"], query="q", expected_answer="a", grading_mode="LEGACY", input_type="CLEAR", plan_spec={"capabilities": [f"AC-CAP-REF-{sfx}"]}, current_version=1, created_by="ac", updated_by="ac", lineage_key=uuid.uuid4().hex, case_tier="DEV_WORKING", origin_type="MANUAL")
+        db.add(ref_case)
+        await db.flush()
+        db.add(TestCaseRevision(case_id=ref_case.id, project_id=world["dev_id"], version=1, change_type="CREATE", operator="ac", summary="ac", snapshot=build_snapshot(ref_case)))
+        await db.commit()
+        caliber_v, model_v, ds_v, cap_id, ref_case_id = domain_caliber.version, domain_model.version, domain_ds.version, cap.id, ref_case.id
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        qa_maint = {**await _login(client, world["names"]["qa_maint"]), "X-Project-Id": str(world["qa_id"])}
+        dev_maint = {**await _login(client, world["names"]["dev_maint"]), "X-Project-Id": str(world["dev_id"])}
+        try:
+            for path, before in ((f"/calibers/{world['domain_caliber']}", caliber_v), (f"/models/{world['domain_model']}", model_v), (f"/data-sources/{world['domain_ds']}", ds_v)):
+                resp = await client.put(path, headers=qa_maint, json={"name": "版本递增验证"})
+                assert resp.status_code == 200, (path, resp.text)
+                assert resp.json()["version"] == int(before) + 1, path
+                assert "forked_from_id" in resp.json() and "upstream_updated" in resp.json()
+            # 列表 / 详情统一 decorate
+            resp = await client.get(f"/capabilities/{cap_id}", headers=dev_maint)
+            assert resp.status_code == 200 and "forked_from_id" in resp.json() and "upstream_updated" in resp.json()
+            resp = await client.get("/capabilities", headers=dev_maint, params={"page_size": 200})
+            assert resp.status_code == 200 and all("upstream_updated" in row for row in resp.json()["items"])
+            resp = await client.get(f"/data-sources/{world['domain_ds']}", headers=dev_maint)
+            assert "forked_from_id" in resp.json()
+            # 影响面：按资源类型统计真实引用（能力被 DEV 活跃用例取数计划引用）
+            resp = await client.get(f"/capabilities/{cap_id}/impact", headers=dev_maint)
+            assert resp.status_code == 200 and resp.json()["dev_cases"] >= 1, resp.text
+            # 物理删除 409 → 软废弃 200
+            resp = await client.delete(f"/capabilities/{cap_id}", headers=qa_maint)
+            assert resp.status_code == 409, resp.text
+            resp = await client.post(f"/capabilities/{cap_id}/deprecate", headers=qa_maint)
+            assert resp.status_code == 200 and resp.json()["deprecated_at"] is not None
+            # 协作路由 payload 可省略（无请求体）
+            async with open_bypass_session() as db:
+                probe = ModelConfig(code=f"AC-M-PROBE-{sfx}", name="探针模型", role="JUDGE", base_url="http://127.0.0.1:8001/v1", model_name="j", api_key_encrypted=encrypt_value("sk-probe-secret"), project_id=None, domain_id=None)
+                db.add(probe)
+                await db.commit()
+                probe_id = probe.id
+            resp = await client.post(f"/models/{probe_id}/fork", headers=dev_maint)
+            assert resp.status_code == 201, resp.text
+            forked_cal_id = resp.json()["id"]
+            assert resp.json()["forked_from_id"] == probe_id and resp.json()["api_key"] is None
+            async with open_bypass_session() as db:
+                await db.execute(delete(ModelConfig).where(ModelConfig.id.in_([forked_cal_id, probe_id])))
+                await db.commit()
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(TestCaseRevision).where(TestCaseRevision.case_id == ref_case_id))
+                await db.execute(delete(TestCase).where(TestCase.id == ref_case_id))
+                await db.execute(delete(Capability).where(Capability.id == cap_id))
+                await db.commit()

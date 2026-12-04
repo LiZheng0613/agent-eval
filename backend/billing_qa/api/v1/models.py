@@ -401,7 +401,8 @@ async def get_model(
     user: CurrentUser = Depends(get_current_user),
 ) -> ModelConfigOut:
     model = await _get_model(db, model_id)
-    return model_to_out(model, reveal=await _reveal_model_secret(db, user, model))
+    payload = model_to_out(model, reveal=await _reveal_model_secret(db, user, model)).model_dump()
+    return ModelConfigOut(**(await decorate_collaboration(db, MODEL_SPEC, [model], [payload]))[0])
 
 
 @router.put(
@@ -499,6 +500,9 @@ async def update_model(
                     "无模型密钥读取权限时修改 OpenCode 地址须重新填写访问密码"
                 )
         _audit_domain_model(db, target, user, "asset:domain_updated", model)
+        # 内容更新版本递增：共享资产升级不覆写历史，派生副本据此判断「上游已更新」遮蔽
+        if data:
+            model.version = int(model.version or 1) + 1
         await db.commit()
         await db.refresh(model)
     invalidate_model_cache()

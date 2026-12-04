@@ -32,6 +32,7 @@ from billing_qa.core.context import (
 )
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from billing_qa.core.project_scope import compute_project_permissions
+from billing_qa.core.secret_masker import mask_nested
 from billing_qa.models.candidate import Caliber
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
@@ -451,22 +452,25 @@ async def _remap_references(
 ) -> dict[str, Any]:
     """把快照中的环境 / Prompt 引用映射到目标空间同 code 资产。"""
     data = dict(snapshot)
-    target_domain_id = await db.scalar(
-        select(Project.domain_id).where(Project.id == target_project_id)
-    )
+    target_project = await db.get(Project, target_project_id)
+    target_domain_id = target_project.domain_id if target_project is not None else None
     env_id = data.get("environment_id")
     if env_id is not None:
         env = await db.get(Environment, int(env_id))
         target_env = None
         if env is not None:
+            env_conditions = [
+                Environment.project_id == target_project_id,
+                Environment.code == env.code,
+                Environment.is_archived.is_(False),
+            ]
+            if target_project is not None and target_project.stage == "QA":
+                # 映射到 QA 时仅允许绑定共享环境：DEV 个人 / 私有环境永不带入 QA
+                env_conditions.append(Environment.visibility == "SHARED")
             target_env = (
                 await db.execute(
                     select(Environment)
-                    .where(
-                        Environment.project_id == target_project_id,
-                        Environment.code == env.code,
-                        Environment.is_archived.is_(False),
-                    )
+                    .where(*env_conditions)
                     .limit(1)
                 )
             ).scalar_one_or_none()
@@ -504,11 +508,35 @@ async def _remap_references(
     return data
 
 
+#: 本地层字段：UPDATE 合并时由目标阶段自行维护，不被对端快照覆盖
+_PRESERVED_LOCAL_FIELDS: tuple[str, ...] = (
+    "review_status",
+    "status",
+    "owner",
+    "dataset_version",
+    "snapshot_id",
+    "dedupe_hash",
+    "environment_id",
+)
+
+
 def _apply_snapshot(
-    case: TestCase, snapshot: dict[str, Any], *, include_code: bool = False
+    case: TestCase,
+    snapshot: dict[str, Any],
+    *,
+    include_code: bool = False,
+    preserve_local: bool = True,
 ) -> None:
+    """把快照字段写入用例。
+
+    ``preserve_local=True``（UPDATE 合并默认）保留目标阶段的本地层字段（评审状态、用例状态、
+    负责人、数据集版本、快照 / 查重标识、环境绑定），仅同步业务语义；首次 CREATE 可传 ``False``。
+    """
+    preserved = set(_PRESERVED_LOCAL_FIELDS) if preserve_local else set()
     for field in SNAPSHOT_FIELDS:
         if field == "code" and not include_code:
+            continue
+        if field in preserved:
             continue
         if field in snapshot and hasattr(case, field):
             setattr(case, field, snapshot[field])
@@ -783,6 +811,7 @@ async def _gate_lineage_dedupe(
     *,
     source_project_id: int,
     target_label: str = "QA",
+    operator: CurrentUser | None = None,
 ) -> dict[str, Any]:
     await _require_domain_pair(db, source_project_id, target_project_id)
     lineage = _ensure_lineage(case)
@@ -820,6 +849,13 @@ async def _gate_lineage_dedupe(
                 "用例业务语义字段（提问 / 多轮脚本 / 预期答案 / 答案契约 / 规则 / 标签 / 变量 / 取数计划 / Prompt）"
                 "相对目标空间既有版本无实质变化，禁止重复流转"
             )
+        # P0-06 黄金集盲测：无 QA 读权的纯 DEV 调用方不得看到 QA_GOLDEN 目标快照与字段级 Diff
+        if (
+            paired.case_tier == "QA_GOLDEN"
+            and operator is not None
+            and not await _can_read_project_cases(db, operator, target_project_id)
+        ):
+            details = _redact_golden_gate_details(details)
         return _gate(
             4 if target_label == "QA" else 3,
             "LINEAGE_DEDUPE",
@@ -944,14 +980,32 @@ def _normalize_semantic(value: Any) -> Any:
 def semantic_diff_snapshots(
     before: dict[str, Any], after: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """仅比较业务语义字段，返回有实质变化的字段列表。"""
+    """仅比较业务语义字段，返回有实质变化的字段列表。
+
+    除 ``SEMANTIC_SNAPSHOT_FIELDS`` 外，还纳入解析后的 Prompt ``simulator_template_code`` /
+    ``judge_template_code``（模板 ID 属本地层，但模板编码变化属于业务语义变化）。
+    """
     changed: list[dict[str, Any]] = []
-    for field in SEMANTIC_SNAPSHOT_FIELDS:
+    fields = [*SEMANTIC_SNAPSHOT_FIELDS, "simulator_template_code", "judge_template_code"]
+    for field in fields:
+        if field not in before and field not in after:
+            continue
         old_value = _normalize_semantic(before.get(field))
         new_value = _normalize_semantic(after.get(field))
         if old_value != new_value:
             changed.append({"field": field, "before": before.get(field), "after": after.get(field)})
     return changed
+
+
+def _redact_golden_gate_details(details: dict[str, Any]) -> dict[str, Any]:
+    """对无 QA 读权的纯 DEV 调用方屏蔽黄金用例目标快照与字段级 Diff（仅保留变更布尔态）。"""
+    diff = details.pop("diff", None)
+    semantic = details.pop("semantic_diff", None)
+    details.pop("target_snapshot", None)
+    details["target_snapshot_redacted"] = True
+    details["has_diff"] = bool(diff)
+    details["has_semantic_diff"] = bool(semantic)
+    return details
 
 
 async def _gate_cross_asset_dependencies(
@@ -1078,6 +1132,7 @@ async def _run_gates(
     target_project_id: int,
     *,
     target_domain_id: int | None = None,
+    operator: CurrentUser | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     evidence_gate, evidence = await _gate_execution_evidence(db, case)
     gates = [
@@ -1092,7 +1147,7 @@ async def _run_gates(
         evidence_gate,
     ]
     lineage_gate = await _gate_lineage_dedupe(
-        db, case, target_project_id, source_project_id=case.project_id
+        db, case, target_project_id, source_project_id=case.project_id, operator=operator
     )
     gates.append(lineage_gate)
     source_project = await db.get(Project, case.project_id)
@@ -1338,6 +1393,24 @@ async def _can_read_qa_cases(db: AsyncSession, operator: CurrentUser, qa: Projec
     except HTTPException:
         return False
     return "case:read" in qa_perms
+
+
+async def _can_read_project_cases(db: AsyncSession, operator: CurrentUser, project_id: int) -> bool:
+    """操作者是否具备指定项目的用例读权（黄金集盲测过滤的统一判定）。"""
+    project = await db.get(Project, int(project_id))
+    if project is None:
+        return False
+    return await _can_read_qa_cases(db, operator, project)
+
+
+async def _assert_can_read_upstream_case(
+    db: AsyncSession, operator: CurrentUser, qa_case: TestCase
+) -> None:
+    """上游 / 目标用例为 QA_GOLDEN 且操作者无该项目读权时拒绝（防黄金集盲猜与 Diff 泄露）。"""
+    if qa_case.case_tier != "QA_GOLDEN":
+        return
+    if not await _can_read_project_cases(db, operator, int(qa_case.project_id)):
+        raise ForbiddenError("黄金用例内容仅对具备 QA 用例读权的成员开放")
 
 
 async def list_upstream_qa_cases(
@@ -1614,10 +1687,14 @@ async def check_upstream_updates(
             )
         ).scalars().all()
         upstream_map = {row.id: row for row in upstream_rows}
+        # P0-06 黄金集盲测：无 QA case:read 权限的纯 DEV 调用方严格过滤 QA_GOLDEN 上游
+        can_read_qa = await _can_read_qa_cases(db, operator, qa)
         updates: list[UpstreamUpdateItem] = []
         for row in rows:
             upstream = upstream_map.get(int(row.upstream_case_id or 0))
             if upstream is None:
+                continue
+            if upstream.case_tier == "QA_GOLDEN" and not can_read_qa:
                 continue
             local_version = int(row.upstream_revision_version or 0)
             if upstream.current_version <= local_version:
@@ -1654,6 +1731,7 @@ async def get_upstream_diff(
         if qa_case is None or qa_case.deleted_at is not None:
             raise NotFoundError("上游 QA 用例不存在")
         await _require_domain_pair(db, dev.id, qa_case.project_id)
+        await _assert_can_read_upstream_case(db, operator, qa_case)
         local_snapshot = await _latest_snapshot(db, dev_case)
         upstream_snapshot = await _latest_snapshot(db, qa_case)
         changes = diff_snapshots(local_snapshot, upstream_snapshot)
@@ -1685,6 +1763,7 @@ async def sync_from_upstream(
         if qa_case is None or qa_case.deleted_at is not None:
             raise NotFoundError("上游 QA 用例不存在")
         await _require_domain_pair(db, dev.id, qa_case.project_id)
+        await _assert_can_read_upstream_case(db, operator, qa_case)
         local_snapshot = await _latest_snapshot(db, dev_case)
         upstream_snapshot = await _latest_snapshot(db, qa_case)
         changes = diff_snapshots(local_snapshot, upstream_snapshot)
@@ -1734,6 +1813,7 @@ async def ignore_upstream_version(
         if qa_case is None or qa_case.deleted_at is not None:
             raise NotFoundError("上游 QA 用例不存在")
         await _require_domain_pair(db, dev.id, qa_case.project_id)
+        await _assert_can_read_upstream_case(db, operator, qa_case)
         dev_case.upstream_revision_version = qa_case.current_version
         dev_case.updated_by = operator.username
         await db.commit()
@@ -1808,7 +1888,7 @@ async def submit_promotion(
             snapshot = await _latest_snapshot(db, case)
             if direction == "DEV_TO_QA":
                 report, evidence = await _run_gates(
-                    db, case, target.id, target_domain_id=target.domain_id
+                    db, case, target.id, target_domain_id=target.domain_id, operator=operator
                 )
             else:
                 report, evidence = await _run_transfer_gates(db, case, target)
@@ -1966,12 +2046,30 @@ async def transfer_candidate_to_dev(
             source_revision_version = 0
 
         report, _ = await _run_transfer_gates(db, probe, target)
+        # 血缘键：优先沿用已转正 QA 用例的血缘，否则为候选探针建立新血缘
+        lineage = _ensure_lineage(source_case) if source_case is not None else _ensure_lineage(probe)
+        # ARCH-001 §4.3 防线 3：同血缘双向单在途锁（不分方向）
+        in_flight = (
+            await db.execute(
+                select(CasePromotion.id).where(
+                    CasePromotion.domain_id == source.domain_id,
+                    CasePromotion.lineage_key == lineage,
+                    CasePromotion.status == "PENDING_REVIEW",
+                )
+            )
+        ).scalars().all()
+        if in_flight:
+            raise ConflictError(
+                "该血缘已有在途流转单（DEV→QA 或 QA→DEV），同血缘同一时刻仅允许 1 张在途单："
+                + "、".join(str(item) for item in in_flight)
+            )
         promotion = CasePromotion(
             domain_id=source.domain_id,
             source_project_id=source.id,
             target_project_id=target.id,
             source_case_id=source_case.id if source_case is not None else None,
             source_candidate_id=candidate.id,
+            lineage_key=lineage,
             direction="QA_TO_DEV",
             attached_trace_uid=resolved_trace_uid,
             source_revision_version=source_revision_version,
@@ -2150,7 +2248,11 @@ async def _approve_qa_to_dev(
         )
     else:
         target_case = (
-            await db.get(TestCase, promotion.target_case_id)
+            (await db.execute(
+                select(TestCase)
+                .where(TestCase.id == promotion.target_case_id)
+                .with_for_update()
+            )).scalars().first()
             if promotion.target_case_id is not None
             else None
         )
@@ -2165,6 +2267,7 @@ async def _approve_qa_to_dev(
                     )
                     .order_by(TestCase.id)
                     .limit(1)
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
         if target_case is None or target_case.deleted_at is not None:
@@ -2185,7 +2288,11 @@ async def _approve_qa_to_dev(
         target_case.lineage_key = lineage_key
         target_case.updated_by = reviewer.username
         target_case.current_version += 1
-        await db.flush()
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            # 并发合入 / 唯一约束冲突统一收敛为 409（而非 500）
+            raise ConflictError("DEV 目标用例合入冲突，请刷新后重试") from exc
         db.add(
             TestCaseRevision(
                 case_id=target_case.id,
@@ -2552,18 +2659,12 @@ async def withdraw_promotion(
         if promotion.status != "PENDING_REVIEW":
             raise ConflictError("仅待审批的流转单可以撤回")
 
-        role_code = await db.scalar(
-            select(SysRole.code)
-            .join(ProjectMember, ProjectMember.role_id == SysRole.id)
-            .where(
-                ProjectMember.project_id == promotion.source_project_id,
-                ProjectMember.user_id == operator.id,
-            )
-        )
+        # 发起方项目负责人 / 维护者（case_flow:promote_approve）或提交本人可撤回；不再硬编码角色名
+        source_perms = await _project_permissions(db, operator, promotion.source_project_id)
         if (
-            not operator.is_admin
+            not is_platform_admin(operator)
             and promotion.submitted_by != operator.username
-            and role_code not in {"PROJECT_OWNER", "PROJECT_MAINTAINER"}
+            and CASE_FLOW_PROMOTE_APPROVE not in source_perms
         ):
             raise ForbiddenError("仅提交人或发起项目负责人可以撤回流转单")
 
@@ -2628,16 +2729,31 @@ async def reject_promotion(
 # ---------------------------------------------------------------------- #
 # 查询
 # ---------------------------------------------------------------------- #
+_CASE_READ_PERMS: frozenset[str] = frozenset(
+    {"case:read", "case_flow:pull", "case_flow:promote_submit", "case_flow:promote_approve"}
+)
+
+
+async def _require_case_read(db: AsyncSession, operator: CurrentUser, project_id: int) -> None:
+    """流转单查询统一鉴权：需具备项目 ``case:read``（或任一 ``case_flow:*``）权限。"""
+    perms = await _project_permissions(db, operator, int(project_id))
+    if not (perms & _CASE_READ_PERMS):
+        raise ForbiddenError("缺少项目权限 case:read")
+
+
 async def list_promotions(
     db: AsyncSession,
     project_id: int,
     *,
+    operator: CurrentUser | None = None,
     status: str | None = None,
     direction: str | None = None,
     box: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PromotionList:
+    if operator is not None:
+        await _require_case_read(db, operator, project_id)
     conditions: list[Any] = [
         or_(
             CasePromotion.source_project_id == project_id,
@@ -2684,7 +2800,7 @@ async def list_promotions(
 
 
 async def get_promotion_detail(
-    promotion_id: int, *, project_id: int
+    promotion_id: int, *, project_id: int, operator: CurrentUser | None = None
 ) -> PromotionDetail:
     async with open_bypass_session() as db:
         promotion = await db.get(CasePromotion, promotion_id)
@@ -2695,27 +2811,54 @@ async def get_promotion_detail(
             promotion.target_project_id,
         ):
             raise ForbiddenError("无权查看该晋级单")
+        if operator is not None:
+            await _require_case_read(db, operator, project_id)
         target_snapshot: dict[str, Any] | None = None
         diff: list[dict[str, Any]] = []
+        semantic_diff: list[dict[str, Any]] = []
+        target_case_tier: str | None = None
+        redacted = False
+        had_diff: bool | None = None
+        had_semantic_diff: bool | None = None
         if promotion.target_case_id is not None:
             target_case = await db.get(TestCase, promotion.target_case_id)
             if target_case is not None:
                 target_snapshot = await _latest_snapshot(db, target_case)
                 diff = diff_snapshots(target_snapshot, promotion.source_snapshot)
+                semantic_diff = semantic_diff_snapshots(target_snapshot, promotion.source_snapshot)
+                had_diff = bool(diff) or None
+                had_semantic_diff = bool(semantic_diff) or None
+                can_read_target = operator is None or await _can_read_project_cases(
+                    db, operator, int(target_case.project_id)
+                )
+                if target_case.case_tier == "QA_GOLDEN" and not can_read_target:
+                    # P0-06 黄金集盲测：无 QA 读权者仅得到变更布尔态，不返回快照 / Diff
+                    redacted = True
+                    target_snapshot = None
+                    diff = []
+                    semantic_diff = []
+                else:
+                    target_case_tier = str(target_case.case_tier) if target_case.case_tier else None
         detail = PromotionDetail.model_validate(promotion)
         detail.target_snapshot = target_snapshot
         detail.diff = diff
+        detail.semantic_diff = semantic_diff
+        detail.target_case_tier = target_case_tier
+        detail.target_snapshot_redacted = redacted
+        detail.has_diff = had_diff
+        detail.has_semantic_diff = had_semantic_diff
         return detail
 
 
 async def get_promotion_evidence_trace(
-    promotion_id: int, *, project_id: int
+    promotion_id: int, *, project_id: int, operator: CurrentUser | None = None
 ) -> PromotionEvidenceTrace:
     """审批人受控查看流转单附带的对方空间 Trace。
 
     不要求审批人在对方项目具备成员权限：先校验其能访问该流转单，再在
     bypass 短事务内按单据绑定的 trace_uid 定向读取一条执行记录，并复用
     冷热分离读取逻辑（trace_expired 时优雅降级到 PG 热数据）。
+    请求 / 响应报文统一经 ``mask_nested`` + ``redact_secrets`` 脱敏，不泄露环境密钥。
     """
     async with open_bypass_session() as db:
         promotion = await db.get(CasePromotion, promotion_id)
@@ -2726,6 +2869,8 @@ async def get_promotion_evidence_trace(
             promotion.target_project_id,
         ):
             raise ForbiddenError("无权查看该晋级单")
+        if operator is not None:
+            await _require_case_read(db, operator, project_id)
 
         evidence = promotion.evidence_snapshot or {}
         trace_uid = promotion.attached_trace_uid or (
@@ -2768,13 +2913,21 @@ async def get_promotion_evidence_trace(
             current_domain_code_var.reset(domain_token)
             current_project_stage_var.reset(stage_token)
 
+        # 请求 / 响应报文可能含环境密钥与敏感头：统一递归脱敏后再返回
+        secret_values = await _collect_env_secret_values(db)
+
+        def _redact_payload(value: Any) -> Any:
+            if value is None:
+                return None
+            return redact_secrets(mask_nested(value), secret_values)
+
         turns = [
             {
                 "turn": turn.turn_index,
                 "query": turn.query,
                 "final_answer": turn.final_answer,
-                "request": turn.request_payload,
-                "response": turn.response_raw,
+                "request": _redact_payload(turn.request_payload),
+                "response": _redact_payload(turn.response_raw),
             }
             for turn in sorted(record.turns, key=lambda item: item.turn_index)
         ]

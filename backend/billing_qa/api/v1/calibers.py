@@ -146,10 +146,12 @@ async def update_caliber(
     )
     target.apply(caliber)
     async with scope_write_context(db, target):
-        for key, value in payload.model_dump(
-            exclude_unset=True, exclude={"scope"}
-        ).items():
+        updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
+        for key, value in updates.items():
             setattr(caliber, key, value)
+        # 内容更新版本递增（共享口径升级不覆写历史）
+        if updates:
+            caliber.version = int(caliber.version or 1) + 1
         _audit_caliber(db, target, user, "asset:domain_updated", caliber)
         await db.commit()
         await db.refresh(caliber)

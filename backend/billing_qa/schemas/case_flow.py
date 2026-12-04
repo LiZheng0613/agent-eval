@@ -140,6 +140,13 @@ class PromotionDetail(PromotionOut):
     source_snapshot: dict[str, Any]
     target_snapshot: dict[str, Any] | None = None
     diff: list[dict[str, Any]] = Field(default_factory=list)
+    #: 目标用例层级（如 QA_GOLDEN）；仅对具备目标项目用例读权的调用方返回，支撑前端黄金集保护勾选
+    target_case_tier: str | None = None
+    semantic_diff: list[dict[str, Any]] | None = None
+    #: 目标用例为黄金集且调用方无读权时为 True：仅返回变更布尔态，不返回快照与字段级 Diff
+    target_snapshot_redacted: bool = False
+    has_diff: bool | None = None
+    has_semantic_diff: bool | None = None
 
 
 class PromotionEvidenceTrace(BaseModel):

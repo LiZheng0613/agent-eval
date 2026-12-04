@@ -530,6 +530,7 @@ async def fork_template(
         project_id=project.id,
         domain_id=None,
         forked_from_id=source.id,
+        forked_from_version=source_ver.version,
         created_by=user.username,
         updated_by=user.username,
     )
@@ -652,6 +653,14 @@ async def publish_template_to_domain(
         target.current_version = next_version
         target.updated_by = user.username
         action = "version_added"
+    # 本地派生基线对齐到最新域版本（消除「上游已更新」遮蔽）；源副本可能位于对端阶段项目，
+    # 需在受控 bypass 中修改，避免触发当前项目的租户一致性校验。
+    from billing_qa.db.session import temporary_bypass_rls
+
+    async with temporary_bypass_rls(db):
+        source.forked_from_id = target.id
+        source.forked_from_version = next_version
+        await db.flush()
 
     db.add(
         PromptTemplateVersion(

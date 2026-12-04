@@ -79,10 +79,10 @@ def register_collaboration_routes(
     )
     async def _fork(
         asset_id: int,
-        payload: AssetForkRequest | None,
         request: Request,
         db: AsyncSession = Depends(get_db),
         user: CurrentUser = Depends(get_current_user),
+        payload: AssetForkRequest | None = None,
     ) -> dict:
         asset = await fork_asset(
             db, spec, asset_id, user, target_code=payload.code if payload else None, target_name=payload.name if payload else None
@@ -97,7 +97,7 @@ def register_collaboration_routes(
     )
     async def _publish(
         asset_id: int,
-        payload: AssetPublishRequest | None,
+        payload: AssetPublishRequest | None = None,
         db: AsyncSession = Depends(get_db),
         user: CurrentUser = Depends(get_current_user),
     ) -> dict:

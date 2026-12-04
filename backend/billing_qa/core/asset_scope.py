@@ -364,6 +364,9 @@ async def resolve_l2_by_code(
     )
     if active_only and hasattr(model, "is_active"):
         stmt = stmt.where(model.is_active.is_(True))
+    if active_only and hasattr(model, "deprecated_at"):
+        # 软废弃资产不再参与就近路由（历史引用仍可通过显式 ID 访问）
+        stmt = stmt.where(model.deprecated_at.is_(None))
     stmt = (
         stmt.order_by(
             _l2_priority_expr(model, project_id, domain_id).asc(),
@@ -394,6 +397,8 @@ async def resolve_l2_map_by_codes(
     )
     if active_only and hasattr(model, "is_active"):
         stmt = stmt.where(model.is_active.is_(True))
+    if active_only and hasattr(model, "deprecated_at"):
+        stmt = stmt.where(model.deprecated_at.is_(None))
     rows = (await db.execute(stmt)).scalars().all()
     code_attr = code_column.key
     best: dict[str, AssetT] = {}

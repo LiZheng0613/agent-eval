@@ -230,7 +230,9 @@ async def get_data_source(
     user: CurrentUser = Depends(get_current_user),
 ) -> DataSourceOut:
     source = await _get_source(db, source_id)
-    return _source_out(source, reveal=await _reveal_source_auth(db, user, source))
+    reveal = await _reveal_source_auth(db, user, source)
+    payload = _source_out(source, reveal=reveal).model_dump()
+    return DataSourceOut(**(await decorate_collaboration(db, DATASOURCE_SPEC, [source], [payload]))[0])
 
 
 @router.put(
@@ -256,6 +258,9 @@ async def update_data_source(
             updates["auth_config"] = _encode_auth(updates["auth_config"])
         for key, value in updates.items():
             setattr(source, key, value)
+        # 内容更新版本递增（共享资产升级不覆写历史，供派生副本做上游遮蔽告警）
+        if updates:
+            source.version = int(source.version or 1) + 1
         _audit_domain_asset(
             db, target, user, "asset:domain_updated", "data_source", source.id, source.code
         )
@@ -379,8 +384,14 @@ async def list_capabilities(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db,
+        CAPABILITY_SPEC,
+        rows,
+        [CapabilityOut.model_validate(row).model_dump() for row in rows],
+    )
     return Page[CapabilityOut](
-        items=[CapabilityOut.model_validate(row) for row in rows],
+        items=[CapabilityOut(**item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -438,7 +449,9 @@ async def create_capability(
 async def get_capability(
     capability_id: int, db: AsyncSession = Depends(get_db)
 ) -> CapabilityOut:
-    return CapabilityOut.model_validate(await _get_capability(db, capability_id))
+    row = await _get_capability(db, capability_id)
+    decorated = await decorate_collaboration(db, CAPABILITY_SPEC, [row], [CapabilityOut.model_validate(row).model_dump()])
+    return CapabilityOut(**decorated[0])
 
 
 @router.put(
@@ -467,6 +480,7 @@ async def update_capability(
             "params_schema",
             "param_binding",
             "source_id",
+            "source_code",
             "kind",
         }
         versioned_changed = any(
@@ -517,6 +531,8 @@ async def delete_capability(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     capability = await _get_capability(db, capability_id)
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止下线，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, CAPABILITY_SPEC, capability, stage="delete")
     # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享能力。
     target = await resolve_scope_target(
         db, capability.scope_type, user, existing_scope=capability.scope_type

@@ -209,6 +209,7 @@ class CapabilityCreate(BaseModel):
     intent_patterns: list[str] | None = None
     lookup_queries: dict[str, str] | None = None
     scope: AssetScope = "STAGE"
+    source_code: str | None = Field(default=None, max_length=64)
 
 
 class CapabilityUpdate(BaseModel):
@@ -224,6 +225,7 @@ class CapabilityUpdate(BaseModel):
     status: Literal["DRAFT", "CERTIFIED", "DEPRECATED"] | None = None
     is_active: bool | None = None
     scope: AssetScope | None = None
+    source_code: str | None = Field(default=None, max_length=64)
 
 
 class CapabilityOut(ORMModel, CollaborationOutMixin):
@@ -233,6 +235,7 @@ class CapabilityOut(ORMModel, CollaborationOutMixin):
     kind: str
     description: str | None
     source_id: int | None
+    source_code: str | None = None
     query_text: str | None
     params_schema: list[dict[str, Any]] | None
     param_binding: dict[str, Any] | None
