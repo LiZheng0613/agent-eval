@@ -284,6 +284,9 @@ router.beforeEach(async (to) => {
     try {
       await workspace.loadWorkspaces()
     } catch {
+      // 加载失败不再无条件重定向 /403（会与 onboarding 互相跳转形成死循环）：
+      // 标记错误态并允许停留在 /403 或 /onboarding，其余页面统一落到 /403。
+      if (to.name === 'forbidden' || to.name === 'onboarding-home' || to.name === 'onboarding') return true
       return { name: 'forbidden' }
     }
   }

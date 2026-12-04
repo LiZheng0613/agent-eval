@@ -27,18 +27,12 @@ const emit = defineEmits<{
 
 const auth = useAuthStore()
 
-const { canInProject } = usePermissions()
+const { canInProject, canDomain } = usePermissions()
 const workspace = useWorkspaceStore()
-const canPublishDomain = computed(() => {
-  if (auth.isAdmin) return true
-  return (
-    workspace.currentProject?.stage === 'QA' &&
-    (canInProject('project:manage') ||
-      workspace.can('project:manage') ||
-      canInProject('case_flow:promote_approve') ||
-      workspace.can('case_flow:promote_approve'))
-  )
-})
+/** 发布至业务域：后端 /workspaces/my 的 can_manage_domain（QA 维护权限）或持有 domain:asset_write 的域角色 */
+const canPublishDomain = computed(
+  () => auth.isAdmin || Boolean(workspace.currentProject?.can_manage_domain) || canDomain('domain:asset_write'),
+)
 
 const versions = computed(() =>
   [...(props.template?.versions ?? [])].sort((a, b) => b.version - a.version),
@@ -102,6 +96,15 @@ const versions = computed(() =>
         吸收上游{{ template.upstream_updated ? '（有更新）' : '' }}
       </button>
       <button class="btn-ghost btn-xs" @click="emit('impact')">跨阶段影响面</button>
+      <!-- 软废弃：共享模板存在活跃引用时唯一允许的下线方式（历史引用仍可解析） -->
+      <button
+        v-if="template.scope_type !== 'STAGE' && canInProject('prompt:write')"
+        class="btn-ghost btn-xs text-amber-700"
+        title="软废弃：不再参与就近路由与新建引用，历史用例仍可解析"
+        @click="emit('deprecate')"
+      >
+        软废弃
+      </button>
       <button
         v-if="template.scope_type === 'DOMAIN' && canInProject('prompt:write')"
         class="btn-ghost btn-xs"

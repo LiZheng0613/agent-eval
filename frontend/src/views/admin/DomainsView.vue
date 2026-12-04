@@ -48,7 +48,12 @@ async function loadAll(): Promise<void> {
       onboardingApi.roles('PROJECT'),
     ])
     overview.value = ov
-    approvals.value = ap
+    approvals.value = {
+      ...ap,
+      // 待审批角色下拉初始值：默认选中申请人请求的角色，避免空白
+      projects: ap.projects.map((item) => ({ ...item, approved_role_id: item.approved_role_id ?? item.requested_role_id })),
+      domains: ap.domains.map((item) => ({ ...item, approved_role_id: item.approved_role_id ?? item.requested_role_id })),
+    }
     registrations.value = dr
     domainRoles.value = await onboardingApi.roles('DOMAIN')
     projectRoles.value = pr

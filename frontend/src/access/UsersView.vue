@@ -123,8 +123,11 @@ async function loadRoles(): Promise<void> {
   try {
     roles.value = await api.roles.list()
     domainRoles.value = roles.value.filter((role) => role.scope === 'DOMAIN' && role.status === 'ACTIVE')
-    const directory = await onboardingApi.directory()
-    domainDirectory.value = directory.domains.map((item) => ({ id: item.id, code: item.code, name: item.name }))
+    // 域目录仅对具备 domain:manage（可编辑用户域角色）的管理员加载，避免无权用户触发无谓请求
+    if (canPlatform('domain:manage')) {
+      const directory = await onboardingApi.directory()
+      domainDirectory.value = directory.domains.map((item) => ({ id: item.id, code: item.code, name: item.name }))
+    }
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -515,7 +518,7 @@ onBeforeUnmount(() => {
       </select>
       <span class="text-[9px] text-slate-400">点击行查看详情</span>
       <span class="ml-auto text-[9.5px] text-slate-500">已选 {{ selectedIds.length }} 项</span>
-      <button class="btn btn-xs" :disabled="!selectedIds.length || saving" @click="bulkDisable">批量禁用</button>
+      <button v-if="canPlatform('user:write')" class="btn btn-xs" :disabled="!selectedIds.length || saving" @click="bulkDisable">批量禁用</button>
     </div>
 
     <div class="overflow-x-auto">
@@ -672,7 +675,7 @@ onBeforeUnmount(() => {
                 <span class="label">角色</span>
                 <div class="mt-1 space-y-1">
                   <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
-                    <input v-model="createForm.role_ids" type="checkbox" :value="role.id" class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
+                    <input v-model="createForm.role_ids" type="checkbox" :value="role.id" :disabled="!canPlatform('role:assign')" class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
                     <span><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[9px] text-slate-400">{{ role.description || role.code }}</span></span>
                   </label>
                 </div>
@@ -696,14 +699,14 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex gap-1.5 px-4 pt-3">
-              <template v-if="selected.status === 'PENDING'">
+              <template v-if="selected.status === 'PENDING' && canPlatform('user:write')">
                 <button class="btn btn-xs btn-primary" :disabled="saving" @click="approveRegistration">批准注册</button>
                 <button class="btn btn-xs text-rose-600 border-rose-200" :disabled="saving" @click="rejectRegistration">拒绝注册</button>
               </template>
-              <button class="btn btn-xs" :disabled="saving" @click="resetPassword">重置密码</button>
-              <button v-if="selected.status === 'LOCKED'" class="btn btn-xs" :disabled="saving" @click="unlock">解锁</button>
+              <button v-if="canPlatform('user:reset_password')" class="btn btn-xs" :disabled="saving" @click="resetPassword">重置密码</button>
+              <button v-if="selected.status === 'LOCKED' && canPlatform('user:write')" class="btn btn-xs" :disabled="saving" @click="unlock">解锁</button>
               <button
-                v-else
+                v-else-if="canPlatform('user:write')"
                 class="btn btn-xs"
                 :class="selected.status === 'ACTIVE' ? 'text-rose-600 border-rose-200' : ''"
                 :disabled="saving"
@@ -736,6 +739,7 @@ onBeforeUnmount(() => {
                     type="checkbox"
                     class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
                     :checked="selectedRoleIds.includes(role.id)"
+                    :disabled="!canPlatform('role:assign')"
                     @change="toggleRole(role.id)"
                   />
                   <span class="flex-1"><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[8.5px] text-slate-400">{{ role.description || role.code }}</span></span>
@@ -806,7 +810,7 @@ onBeforeUnmount(() => {
           <div class="flex justify-end gap-1.5 border-t border-line-soft bg-[#fcfcfd] px-4 py-2.5">
             <button class="btn btn-xs btn-ghost" @click="closeDrawer">取消</button>
             <button v-if="createMode" class="btn btn-xs btn-primary" :disabled="saving" @click="saveCreate">创建用户</button>
-            <button v-else class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存变更</button>
+            <button v-else-if="canPlatform('role:assign')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存变更</button>
           </div>
         </aside>
       </div>

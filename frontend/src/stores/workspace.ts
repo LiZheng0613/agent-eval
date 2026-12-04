@@ -11,6 +11,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const loaded = ref(false)
   const loading = ref(false)
   const hasDomainRole = ref(false)
+  /** 最近一次 /workspaces/my 加载失败的原因；非空表示处于错误态（路由守卫不再重定向造成死循环） */
+  const loadError = ref<string | null>(null)
 
   const projects = computed<WorkspaceProject[]>(() =>
     domains.value.flatMap((group) => group.projects),
@@ -38,6 +40,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return projectPermissions.value.has(code)
   }
 
+  /** 项目内有效权限（仅来自 /workspaces/my 的当前项目计算结果，不含平台级权限）。 */
+  function canInProject(code: string): boolean {
+    return projectPermissions.value.has(code)
+  }
+
   function canDomain(code: string): boolean {
     return currentDomainPermissions.value.has(code)
   }
@@ -53,8 +60,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     window.dispatchEvent(new CustomEvent('workspace:changed', { detail: project.id }))
   }
 
+  function clearCurrentProject(): void {
+    // 零项目：保持 loaded=true 且保留 domains / hasDomainRole（域主管可能仅持域角色），
+    // 仅清空当前项目上下文，避免路由守卫反复触发加载形成 /403 死循环。
+    currentProject.value = null
+    localStorage.removeItem(LAST_PROJECT_KEY)
+    setActiveProjectId(null)
+    window.dispatchEvent(new CustomEvent('workspace:changed', { detail: null }))
+  }
+
   async function loadWorkspaces(includeInactive = false): Promise<void> {
     loading.value = true
+    loadError.value = null
     try {
       const data = await http.get<WorkspaceTree>('/workspaces/my', {
         include_inactive: includeInactive,
@@ -70,7 +87,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         projects.value[0] ??
         null
       if (target) applyProject(target)
-      else reset()
+      else clearCurrentProject()
+    } catch (exc) {
+      loadError.value = exc instanceof Error ? exc.message : String(exc)
+      throw exc
     } finally {
       loading.value = false
     }
@@ -93,6 +113,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hasDomainRole.value = false
     loaded.value = false
     loading.value = false
+    loadError.value = null
+    // 登出必须显式清除跨 Tab 共享的「上次项目」记忆，避免换号后串台
+    localStorage.removeItem(LAST_PROJECT_KEY)
     setActiveProjectId(null)
     window.dispatchEvent(new CustomEvent('workspace:changed', { detail: null }))
   }
@@ -113,11 +136,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     multiProjectView,
     loaded,
     loading,
+    loadError,
     can,
+    canInProject,
     canDomain,
     loadWorkspaces,
     selectProjectByCode,
     currentProjectId,
+    clearCurrentProject,
     reset,
   }
 })

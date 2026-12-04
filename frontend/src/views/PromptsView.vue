@@ -799,6 +799,37 @@ onMounted(() => {
       </template>
     </BaseModal>
 
+    <!-- ARCH-001 §4.5 场景 2：跨阶段影响面预检（发布 / 停用共享模板前展示 DEV / QA 活跃用例与黄金集数量） -->
+    <BaseModal v-model="impactOpen" title="跨阶段影响面预检" width="md">
+      <div v-if="impact" class="space-y-3 text-xs text-slate-600">
+        <p>
+          当前模板 <span class="font-mono text-ink">{{ detail?.code }}</span>
+          <template v-if="impact.total"> 被 <strong class="text-ink">{{ impact.total }}</strong> 条活跃用例引用：</template>
+          <template v-else> 暂无活跃用例引用，可安全发布或软废弃。</template>
+        </p>
+        <div class="grid grid-cols-3 gap-2">
+          <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
+            <p class="text-[10px] text-slate-500">DEV 用例</p>
+            <p class="text-base font-semibold text-sky-700">{{ impact.dev_cases }}</p>
+          </div>
+          <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
+            <p class="text-[10px] text-slate-500">QA 用例</p>
+            <p class="text-base font-semibold text-violet-700">{{ impact.qa_cases }}</p>
+          </div>
+          <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
+            <p class="text-[10px] text-slate-500">其中 QA_GOLDEN</p>
+            <p class="text-base font-semibold text-amber-700">{{ impact.qa_golden_cases }}</p>
+          </div>
+        </div>
+        <p v-if="impact.qa_golden_cases" class="rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800">
+          共享模板升级会冲击正在回归的黄金集：发布前请确认版本递增且不覆写历史，必要时先通知测试负责人。
+        </p>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="impactOpen = false">关闭</button>
+      </template>
+    </BaseModal>
+
     <BaseModal
       v-model="candidateOpen"
       title="同域待沉淀模板"

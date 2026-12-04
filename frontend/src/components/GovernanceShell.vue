@@ -7,6 +7,7 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RouterLink } from 'vue-router'
 import MyMcpTokensModal from './MyMcpTokensModal.vue'
+import { api } from '../api'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
 import { APP_NAME } from '../utils/branding'
@@ -29,6 +30,13 @@ const pageTitle = computed(() => (typeof route.meta.title === 'string' ? route.m
 const workbenchPath = computed(() =>
   workspace.currentProject?.code ? `/p/${workspace.currentProject.code}/dashboard` : '',
 )
+
+function logout(): void {
+  // 通知后端写入登出审计并吊销当前令牌（失败不阻塞前端清理）
+  void api.logout().catch(() => undefined)
+  auth.logout()
+  void router.push({ name: 'login' })
+}
 </script>
 
 <template>
@@ -57,9 +65,16 @@ const workbenchPath = computed(() =>
         <div class="ml-auto flex items-center gap-2">
           <button type="button" class="btn" @click="tokensOpen = true">我的 MCP 令牌</button>
           <RouterLink v-if="workbenchPath" :to="workbenchPath" class="btn">返回工作台</RouterLink>
-          <div class="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-600" :title="auth.displayName">
-            {{ (auth.displayName || 'A').slice(0, 1).toUpperCase() }}
+          <div class="flex items-center gap-1.5 rounded-full border border-line-soft bg-white py-0.5 pl-0.5 pr-2.5" :title="auth.displayName">
+            <span class="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-600">
+              {{ (auth.displayName || 'A').slice(0, 1).toUpperCase() }}
+            </span>
+            <span class="max-w-[140px] truncate text-[11.5px] font-medium text-ink-soft">{{ auth.displayName }}</span>
           </div>
+          <!-- 零项目用户在 /onboarding 也必须能退出换号（ARCH-001 审计修复 P1-1） -->
+          <button type="button" class="btn text-rose-600 hover:bg-rose-50" title="退出登录" aria-label="退出登录" @click="logout">
+            退出登录
+          </button>
         </div>
       </div>
     </header>

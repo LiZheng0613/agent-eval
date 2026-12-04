@@ -19,7 +19,9 @@ const loading = ref(false)
 const action = ref('')
 const resource = ref('all')
 const result = ref('all')
-const scopeMode = ref<'project' | 'all'>('project')
+const scopeMode = ref<'project' | 'all'>('all')
+// 平台管理视图默认全平台：具备平台级 audit:read 者（SYSTEM_ADMIN / PLATFORM_AUDITOR）均可用
+const canReadPlatformAudit = computed(() => auth.canPlatform('audit:read'))
 const dateFrom = ref('')
 const dateTo = ref('')
 
@@ -118,7 +120,7 @@ async function load(): Promise<void> {
       action: action.value || undefined,
       resource: resource.value === 'all' ? undefined : resource.value,
       success: result.value === 'all' ? undefined : result.value === 'success',
-      scope: auth.isAdmin ? scopeMode.value : undefined,
+      scope: canReadPlatformAudit.value ? scopeMode.value : undefined,
       date_from: dateFrom.value ? `${dateFrom.value}T00:00:00` : undefined,
       date_to: dateTo.value ? `${dateTo.value}T23:59:59` : undefined,
     })
@@ -140,7 +142,7 @@ function reset(): void {
   action.value = ''
   resource.value = 'all'
   result.value = 'all'
-  scopeMode.value = 'project'
+  scopeMode.value = 'all'
   dateFrom.value = ''
   dateTo.value = ''
   page.value = 1
@@ -167,7 +169,7 @@ onMounted(() => {
             <rect x="5" y="10" width="14" height="10" rx="2" />
             <path stroke-linecap="round" d="M8 10V7a4 4 0 0 1 8 0v3" />
           </svg>
-          仅系统管理员可见
+          具备平台审计权限可见
         </span>
       </div>
       <h1 class="text-[23px] font-semibold leading-tight tracking-[-0.035em] text-ink">访问审计</h1>
@@ -185,7 +187,7 @@ onMounted(() => {
     <span class="text-[9px] text-slate-400">至</span>
     <input v-model="dateTo" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none" />
     <input v-model="action" class="h-[30px] w-36 rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink outline-none" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
-    <select v-if="auth.isAdmin" v-model="scopeMode" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
+    <select v-if="canReadPlatformAudit" v-model="scopeMode" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
       <option value="project">当前项目</option>
       <option value="all">全平台</option>
     </select>

@@ -32,6 +32,14 @@ export const useAuthStore = defineStore('auth', () => {
     return permissions.value.has(code)
   }
 
+  /**
+   * 平台级权限（ARCH-001 §3.3）：仅看 /auth/me 返回的平台权限集（PLATFORM 作用域权限码），
+   * 不与任何项目权限合并；平台导航 / 平台页面统一使用本判定。
+   */
+  function canPlatform(code: string): boolean {
+    return permissions.value.has(code)
+  }
+
   function canAny(codes: string[]): boolean {
     return codes.some(can)
   }
@@ -162,6 +170,7 @@ export const useAuthStore = defineStore('auth', () => {
     isAuthenticated,
     hasRole,
     can,
+    canPlatform,
     canAny,
     login,
     register,

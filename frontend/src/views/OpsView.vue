@@ -588,12 +588,26 @@ async function submitCaliber(): Promise<void> {
 type AssetKind = 'calibers' | 'data-sources' | 'capabilities'
 const assetBusy = ref<number | null>(null)
 
+/** 每类资产的写权限码（申请发布等协作入口必须显式校验写权限） */
+const ASSET_WRITE_PERM: Record<AssetKind, string> = {
+  calibers: 'caliber:write',
+  'data-sources': 'capability:write',
+  capabilities: 'capability:write',
+}
+
+/** 协作操作后按资源类型刷新对应列表（不再硬编码 loadCalibers） */
+async function reloadAssetKind(kind: AssetKind): Promise<void> {
+  if (kind === 'calibers') await loadCalibers()
+  else if (kind === 'data-sources') await loadSources()
+  else await loadCapabilities()
+}
+
 async function assetFork(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
   assetBusy.value = item.id
   try {
     await onboardingApi.assets.fork(kind, item.id, {})
     toast.success('已脱敏派生为本阶段私有副本（密钥与地址不会随 Fork 复制）')
-    await loadCalibers()
+    await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -606,7 +620,7 @@ async function assetPublish(kind: AssetKind, item: { id: number; name: string })
   try {
     await onboardingApi.assets.publish(kind, item.id, true)
     toast.success('已发布至业务域共享（版本递增，不覆写历史）')
-    await loadCalibers()
+    await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -615,6 +629,11 @@ async function assetPublish(kind: AssetKind, item: { id: number; name: string })
 }
 
 async function assetRequestPublish(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
+  // 申请发布同样属于写操作：无对应资产写权限的成员不得发起
+  if (!canInProject(ASSET_WRITE_PERM[kind])) {
+    toast.error(`申请发布需要 ${ASSET_WRITE_PERM[kind]} 权限`)
+    return
+  }
   try {
     await onboardingApi.assets.requestPublish(kind, item.id)
     toast.success('已提醒同业务域测试 / 开发负责人采纳发布')
@@ -637,7 +656,7 @@ async function assetSyncUpstream(kind: AssetKind, item: { id: number; name: stri
   try {
     const result = (await onboardingApi.assets.syncUpstream(kind, item.id)) as { changed_fields?: string[] }
     toast.success(`已吸收上游域标准：${(result.changed_fields ?? []).length} 个字段更新`)
-    await loadCalibers()
+    await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -649,7 +668,7 @@ async function assetPromote(kind: AssetKind, item: { id: number; name: string })
   try {
     const result = (await onboardingApi.assets.promotePlatform(kind, item.id)) as { status: string }
     toast.success(result.status === 'PROMOTED' ? '已沉淀为平台共享资产' : '已向系统管理员提交 DOMAIN → PLATFORM 提升申请')
-    await loadCalibers()
+    await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -659,7 +678,7 @@ async function assetDeprecate(kind: AssetKind, item: { id: number; name: string 
   try {
     await onboardingApi.assets.deprecate(kind, item.id)
     toast.success('已软废弃（存在活跃引用时唯一允许的下线方式）')
-    await loadCalibers()
+    await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -1749,7 +1768,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetFork('calibers', item)">派生</button>
                   <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('caliber:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetSyncUpstream('calibers', item)">吸收上游</button>
                   <button v-if="item.scope_type === 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('calibers', item)">发布至域</button>
-                  <button v-if="item.scope_type === 'STAGE'" class="btn-ghost btn-xs" @click="assetRequestPublish('calibers', item)">申请发布</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" @click="assetRequestPublish('calibers', item)">申请发布</button>
                   <button v-if="item.scope_type === 'DOMAIN' && canInProject('caliber:write')" class="btn-ghost btn-xs" @click="assetPromote('calibers', item)">提升至平台</button>
                   <button class="btn-ghost btn-xs" @click="assetImpact('calibers', item)">影响面</button>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" @click="assetDeprecate('calibers', item)">软废弃</button>
@@ -1907,7 +1926,16 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 </p>
               </td>
               <td class="td">
-                <div class="flex justify-end gap-1">
+                <div class="flex flex-wrap justify-end gap-1">
+                  <!-- Phase 2 协作：影响面 / Fork / 发布至域 / 同步上游 / 软废弃（endpoint_url 与 auth_config 绝不随 Fork 复制） -->
+                  <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetFork('data-sources', item)">派生</button>
+                  <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetSyncUpstream('data-sources', item)">吸收上游</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('data-sources', item)">发布至域</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetRequestPublish('data-sources', item)">申请发布</button>
+                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetPromote('data-sources', item)">提升至平台</button>
+                  <button class="btn-ghost btn-xs" @click="assetImpact('data-sources', item)">影响面</button>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetDeprecate('data-sources', item)">软废弃</button>
                   <button
                     v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"
@@ -2032,7 +2060,16 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 </span>
               </td>
               <td class="td text-right">
-                <div class="flex justify-end gap-1">
+                <div class="flex flex-wrap justify-end gap-1">
+                  <!-- Phase 2 协作：影响面 / Fork / 发布至域 / 同步上游 / 软废弃（按 source_code 跨阶段路由，不绑定物理库） -->
+                  <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetFork('capabilities', item)">派生</button>
+                  <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetSyncUpstream('capabilities', item)">吸收上游</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('capabilities', item)">发布至域</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetRequestPublish('capabilities', item)">申请发布</button>
+                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetPromote('capabilities', item)">提升至平台</button>
+                  <button class="btn-ghost btn-xs" @click="assetImpact('capabilities', item)">影响面</button>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetDeprecate('capabilities', item)">软废弃</button>
                   <button
                     v-if="canInProject('capability:write')"
                     class="btn-ghost btn-xs"

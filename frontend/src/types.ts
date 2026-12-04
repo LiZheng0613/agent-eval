@@ -350,6 +350,8 @@ export interface EnvironmentPayload {
   name: string
   allow_dev_debug?: boolean
   share_template_in_domain?: boolean
+  /** 可见性：QA 共享环境需 env:manage_shared（服务端强校验）；留空由服务端按阶段与权限决定 */
+  visibility?: 'SHARED' | 'PERSONAL' | null
   description?: string | null
   base_url: string
   health_path?: string
@@ -386,7 +388,16 @@ export interface EnvironmentUsage {
 // ------------------------------------------------------------------ 模型
 export type ModelConnectionType = 'OPENAI_COMPATIBLE' | 'OPENCODE_SERVE'
 
-export interface ModelConfig {
+/** L2 资产统一协作字段（ARCH-001 §4.2）：派生谱系 / 版本基线 / 软废弃 / 上游遮蔽状态 */
+export interface CollaborationFields {
+  forked_from_id?: number | null
+  forked_from_version?: number | null
+  deprecated_at?: string | null
+  upstream_updated?: boolean
+  upstream_version?: number | null
+}
+
+export interface ModelConfig extends CollaborationFields {
   id: number
   code: string
   name: string
@@ -1108,6 +1119,13 @@ export interface CasePromotionDetail extends CasePromotion {
   source_snapshot: Record<string, unknown>
   target_snapshot: Record<string, unknown> | null
   diff: DiffChange[]
+  /** 目标用例层级（如 QA_GOLDEN）；仅对具备目标项目用例读权的调用方返回 */
+  target_case_tier: CaseTier | null
+  semantic_diff: Array<{ field: string; before: unknown; after: unknown }> | null
+  /** 目标用例为黄金集且调用方无读权：仅返回变更布尔态，不返回快照 / Diff */
+  target_snapshot_redacted: boolean
+  has_diff: boolean | null
+  has_semantic_diff: boolean | null
 }
 
 export interface PromotionEvidenceTrace {
@@ -1749,7 +1767,7 @@ export interface Caliber {
 // ------------------------------------------------------- 运营：数据源
 export type DataSourceKind = 'CYPHER_TOOL' | 'SQL_DB' | 'HTTP_API'
 
-export interface DataSource {
+export interface DataSource extends CollaborationFields {
   id: number
   code: string
   name: string
@@ -1783,7 +1801,7 @@ export interface ProbeResult {
 }
 
 // ------------------------------------------------------- 运营：取数能力
-export interface Capability {
+export interface Capability extends CollaborationFields {
   id: number
   key: string
   name: string

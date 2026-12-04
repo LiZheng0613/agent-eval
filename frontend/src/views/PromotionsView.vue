@@ -412,13 +412,17 @@ onMounted(() => {
                 <dd class="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono">{{ snapshotValue(targetSnapshot, key) }}</dd>
               </div>
             </dl>
+            <p v-else-if="detail.target_snapshot_redacted" class="mt-2 text-xs text-amber-700">
+              目标用例为 QA_GOLDEN 黄金用例，其快照与字段级 Diff 仅对具备目标项目用例读权的评审人开放；
+              本次提交{{ detail.has_diff ? '包含' : '不包含' }}字段变更，{{ detail.has_semantic_diff ? '包含' : '不包含' }}业务语义变更。
+            </p>
             <p v-else class="mt-2 text-xs text-slate-500">本次为新建用例，目标侧暂无基线。</p>
           </div>
         </div>
 
         <div class="rounded-xl border border-line">
           <div class="border-b border-line px-3 py-2 text-sm font-medium text-slate-800">
-            快照 Diff（{{ detail.diff.length }} 处）
+            快照 Diff（{{ detail.target_snapshot_redacted ? '已按黄金集盲测策略屏蔽' : `${detail.diff.length} 处` }}）
           </div>
           <div v-if="detail.diff.length" class="max-h-56 overflow-auto">
             <table class="table-shell">
@@ -442,6 +446,7 @@ onMounted(() => {
               </tbody>
             </table>
           </div>
+          <p v-else-if="detail.target_snapshot_redacted" class="px-3 py-3 text-xs text-slate-500">黄金用例目标快照已按盲测策略屏蔽。</p>
           <p v-else class="px-3 py-3 text-xs text-slate-500">本次提交与 QA 当前快照无字段差异。</p>
         </div>
 
@@ -452,7 +457,7 @@ onMounted(() => {
         <div v-if="canApprove && detail.status === 'PENDING_REVIEW'" class="rounded-xl border border-line p-3">
           <label class="label">评审意见</label>
 <label
-                    v-if="detail.direction === 'DEV_TO_QA' && detail.action_type === 'UPDATE' && (targetSnapshot as Record<string, unknown> | null)?.case_tier === 'QA_GOLDEN'"
+                    v-if="detail.direction === 'DEV_TO_QA' && detail.action_type === 'UPDATE' && detail.target_case_tier === 'QA_GOLDEN'"
                     class="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800"
                   >
                     <input v-model="preserveGolden" type="checkbox" class="mt-0.5" :disabled="!canKeepGolden" />

@@ -39,12 +39,24 @@ onMounted(async () => {
   } catch {
     registration.value = null
   }
+  // DISABLED 模式下不存在自助注册入口：强制回到登录 Tab
+  if (registration.value?.mode === 'DISABLED') {
+    tab.value = 'login'
+    if (route.path === '/register') void router.replace({ name: 'login' })
+  }
 })
 
 async function afterAuth(target?: string): Promise<void> {
   const raw = target ?? (typeof route.query.redirect === 'string' ? route.query.redirect : '')
   // 仅允许同源相对路径跳转，防止开放重定向；未指定或根路径无权时落到首个有权限页面
   const safeRedirect = raw.startsWith('/') && !raw.startsWith('//') ? raw : ''
+  // 先加载工作空间（/workspaces/my）再计算落地页：普通项目成员直接进入工作台，
+  // 零项目用户才落到 /onboarding（避免误跳入驻中心）。加载失败不阻断登录流程。
+  try {
+    await workspace.loadWorkspaces()
+  } catch {
+    // 后端不可达或无权限时交给路由守卫继续处理
+  }
   const landing = safeRedirect && safeRedirect !== '/' ? safeRedirect : firstAccessiblePath(auth, workspace)
   await router.replace(landing)
 }
@@ -88,7 +100,8 @@ async function submitRegister(): Promise<void> {
       invite_code: inviteCode.value.trim() || null,
     })
     if (status === 'ACTIVE') {
-      await afterAuth('/onboarding')
+      // 注册激活后同样先加载工作空间：邀请码注册已入组的用户直接进入工作台，零项目再落 /onboarding
+      await afterAuth()
       return
     }
     info.value = '账号已创建，等待管理员审批后方可登录。'
@@ -151,6 +164,7 @@ async function submitRegister(): Promise<void> {
             登录
           </button>
           <button
+            v-if="!registerClosed"
             type="button"
             class="flex-1 rounded-lg py-1.5 transition"
             :class="tab === 'register' ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:text-ink'"
@@ -247,8 +261,14 @@ async function submitRegister(): Promise<void> {
                 <input id="reg-email" v-model="regEmail" class="input" type="email" autocomplete="email" placeholder="name@example.com" />
               </div>
               <div>
-                <label class="label" for="reg-invite">邀请码（可选）</label>
-                <input id="reg-invite" v-model="inviteCode" class="input font-mono uppercase" placeholder="项目 / 领域邀请码" />
+                <label class="label" for="reg-invite">邀请码{{ registerInviteOnly ? '（必填）' : '（可选）' }}</label>
+                <input
+                  id="reg-invite"
+                  v-model="inviteCode"
+                  class="input font-mono uppercase"
+                  :required="registerInviteOnly"
+                  :placeholder="registerInviteOnly ? '请输入项目 / 领域邀请码' : '项目 / 领域邀请码'"
+                />
               </div>
             </div>
             <div>

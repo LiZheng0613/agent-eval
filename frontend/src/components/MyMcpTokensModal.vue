@@ -32,8 +32,16 @@ const name = ref('')
 const scopesText = ref('case:read')
 const projectId = ref<number | null>(null)
 const allowedProjectIds = ref<number[]>([])
-const expiresDays = ref<number | null>(30)
+/** 有效期输入框原文：清空时为 ""，统一解析为 null，避免把空字符串提交给后端触发 422 */
+const expiresDaysText = ref('30')
 const creating = ref(false)
+
+const expiresDays = computed<number | null>(() => {
+  const raw = String(expiresDaysText.value ?? '').trim()
+  if (!raw) return null
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.floor(value) : null
+})
 
 const scopeOptions = computed(() => {
   const options: Array<{ value: 'PROJECT' | 'USER' | 'GLOBAL'; label: string; hint: string }> = [
@@ -43,18 +51,44 @@ const scopeOptions = computed(() => {
   if (auth.isAdmin) options.push({ value: 'GLOBAL', label: '超管全局令牌', hint: '全平台（bqb_adm_，强制有效期 ≤ 365 天）' })
   return options
 })
+/** 具备令牌签发资格的项目（project:tokens:self / project:tokens:manage），PROJECT_VIEWER 只读项目不可签发 */
+const eligibleProjects = computed(() =>
+  workspace.projects.filter(
+    (project) =>
+      auth.isAdmin ||
+      (project.permissions ?? []).some((code) => code === 'project:tokens:self' || code === 'project:tokens:manage'),
+  ),
+)
 const needsProject = computed(() => scopeType.value === 'PROJECT')
 const needsExpiry = computed(() => scopeType.value === 'GLOBAL')
-const canIssue = computed(
-  () => name.value.trim().length > 0 && scopesText.value.trim().length > 0 && (!needsProject.value || projectId.value !== null),
+const expiryValid = computed(
+  () => !needsExpiry.value || (expiresDays.value !== null && expiresDays.value >= 1 && expiresDays.value <= 365),
 )
+const canIssue = computed(
+  () =>
+    name.value.trim().length > 0 &&
+    scopesText.value.trim().length > 0 &&
+    expiryValid.value &&
+    (!needsProject.value || projectId.value !== null),
+)
+
+/** MCP 服务完整地址：按当前站点 origin 拼接，复制即可直接使用 */
+function buildMcpUrl(): string {
+  return `${window.location.origin}/mcp`
+}
 
 watch(
   () => props.open,
   async (open) => {
     if (!open) return
     issued.value = null
-    if (projectId.value === null && workspace.projects.length) projectId.value = workspace.projects[0].id
+    // 按当前角色重置令牌类型：非超管不能停留在 GLOBAL；无任何可签发项目时回退个人多项目
+    if (!auth.isAdmin && scopeType.value === 'GLOBAL') scopeType.value = 'PROJECT'
+    if (scopeType.value === 'PROJECT' && !eligibleProjects.value.length) scopeType.value = 'USER'
+    if (needsProject.value && (projectId.value === null || !eligibleProjects.value.some((p) => p.id === projectId.value))) {
+      projectId.value = eligibleProjects.value[0]?.id ?? null
+    }
+    if (!needsExpiry.value && (expiresDaysText.value === '' || expiresDaysText.value == null)) expiresDaysText.value = '30'
     await load()
   },
 )
@@ -74,6 +108,12 @@ function parseScopes(): string[] {
   return Array.from(new Set(scopesText.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)))
 }
 
+function toggleAllowed(id: number): void {
+  const index = allowedProjectIds.value.indexOf(id)
+  if (index >= 0) allowedProjectIds.value.splice(index, 1)
+  else allowedProjectIds.value.push(id)
+}
+
 async function createToken(): Promise<void> {
   if (!canIssue.value || creating.value) return
   creating.value = true
@@ -84,7 +124,7 @@ async function createToken(): Promise<void> {
       scope_type: scopeType.value,
       project_id: needsProject.value ? projectId.value : null,
       allowed_project_ids: scopeType.value === 'USER' && allowedProjectIds.value.length ? allowedProjectIds.value : null,
-      expires_in_days: needsExpiry.value ? (expiresDays.value ?? 30) : null,
+      expires_in_days: needsExpiry.value && expiresDays.value !== null ? expiresDays.value : null,
     })
     issued.value = created
     name.value = ''
@@ -109,7 +149,7 @@ async function revoke(token: ApiTokenItem): Promise<void> {
 function mcpServersJson(token: ApiTokenItem): string {
   const header: Record<string, string> = { Authorization: `Bearer ${token.token ?? '<TOKEN>'}` }
   if (token.scope_type === 'PROJECT' && token.project_id) header['X-Project-Id'] = String(token.project_id)
-  return JSON.stringify({ mcpServers: { 'billing-qa': { url: '/mcp', type: 'http', headers: header } } }, null, 2)
+  return JSON.stringify({ mcpServers: { 'billing-qa': { url: buildMcpUrl(), type: 'http', headers: header } } }, null, 2)
 }
 
 async function copyJson(token: ApiTokenItem): Promise<void> {
@@ -159,9 +199,25 @@ function statusOf(token: ApiTokenItem): { label: string; cls: string } {
           <div>
             <label class="label" for="mcp-token-project">锁定项目</label>
             <select v-if="needsProject" id="mcp-token-project" v-model="projectId" class="input">
-              <option v-for="p in workspace.projects" :key="p.id" :value="p.id">{{ p.name }}（{{ p.stage }}）</option>
+              <option v-for="p in eligibleProjects" :key="p.id" :value="p.id">{{ p.name }}（{{ p.stage }}）</option>
             </select>
             <input v-else id="mcp-token-project" class="input" disabled placeholder="不锁定项目" />
+          </div>
+        </div>
+        <!-- USER 白名单项目多选：留空跟随本人全部有权项目 -->
+        <div v-if="scopeType === 'USER'">
+          <p class="label">限定项目（可选，留空则覆盖本人全部有权项目）</p>
+          <div class="flex flex-wrap gap-1.5">
+            <label
+              v-for="p in eligibleProjects"
+              :key="`allow-${p.id}`"
+              class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-line-soft px-2 py-1 text-[11px] hover:bg-canvas"
+            >
+              <input type="checkbox" :checked="allowedProjectIds.includes(p.id)" @change="toggleAllowed(p.id)" />
+              <span class="truncate">{{ p.name }}</span>
+              <span class="text-[9px] text-slate-400">{{ p.stage }}</span>
+            </label>
+            <span v-if="!eligibleProjects.length" class="text-[10.5px] text-slate-400">暂无具备令牌签发资格的项目</span>
           </div>
         </div>
         <div class="grid gap-2 md:grid-cols-3">
@@ -170,8 +226,8 @@ function statusOf(token: ApiTokenItem): { label: string; cls: string } {
             <input id="mcp-token-scopes" v-model="scopesText" class="input font-mono" />
           </div>
           <div v-if="needsExpiry">
-            <label class="label" for="mcp-token-expiry">有效期（天，≤ 365）</label>
-            <input id="mcp-token-expiry" v-model.number="expiresDays" type="number" min="1" max="365" class="input" />
+            <label class="label" for="mcp-token-expiry">有效期（天，1–365，必填）</label>
+            <input id="mcp-token-expiry" v-model="expiresDaysText" type="number" min="1" max="365" class="input" placeholder="30" />
           </div>
         </div>
         <p class="text-[10px] leading-relaxed text-slate-500">

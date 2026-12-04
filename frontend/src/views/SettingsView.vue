@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import { ApiError } from '../api/client'
 import { onboardingApi } from '../api/onboarding'
 import type { DomainTemplateItem } from '../types'
 import BaseModal from '../components/BaseModal.vue'
@@ -122,6 +123,8 @@ const envForm = reactive({
   timeout_seconds: 60,
   verify_ssl: true,
   is_active: true,
+  /** 编辑中环境的可见性：allow_dev_debug 开关仅对 QA SHARED 环境展示（不再误用列表筛选器 envVisibility） */
+  visibility: 'PERSONAL' as 'SHARED' | 'PERSONAL',
   allow_dev_debug: false,
   share_template_in_domain: false,
   headersText: '',
@@ -302,6 +305,7 @@ function resetEnvForm(): void {
   envForm.timeout_seconds = source?.timeout_seconds ?? 60
   envForm.verify_ssl = source?.verify_ssl ?? true
     envForm.is_active = source?.is_active ?? true
+    envForm.visibility = source?.visibility ?? (currentStage.value === 'QA' && canInProject('env:manage_shared') ? 'SHARED' : 'PERSONAL')
     envForm.allow_dev_debug = Boolean(source?.allow_dev_debug)
     envForm.share_template_in_domain = Boolean(source?.share_template_in_domain)
 envForm.headersText = prettyJson(source?.headers_template)
@@ -566,6 +570,7 @@ async function submitEnv(): Promise<void> {
     // ARCH-001 §4.4：QA 共享环境可开启同域 DEV 单条调试代理；个人环境可共享为域协议模板
     allow_dev_debug: envForm.allow_dev_debug,
     share_template_in_domain: envForm.share_template_in_domain,
+    visibility: envForm.visibility,
     headers_template: headers,
     body_template: body,
     extractors,
@@ -935,6 +940,79 @@ function selectConnectionType(type: ModelConnectionType): void {
 const modelTitle = computed(() =>
   editingModel.value ? `编辑模型 · ${editingModel.value.code}` : '注册新模型',
 )
+
+// ---- ARCH-001 §4.2 Phase 2：模型配置协作入口（影响面 / Fork / 发布至域 / 同步上游 / 软废弃）----
+const modelAssetBusy = ref<number | null>(null)
+
+function modelUpstreamBadge(item: { upstream_updated?: boolean; upstream_version?: number | null; forked_from_version?: number | null }): string {
+  return item.upstream_updated ? `上游域 / 平台标准已更新至 v${item.upstream_version}（本地 v${item.forked_from_version ?? 1}）` : ''
+}
+
+async function runModelAsset(item: { id: number; name: string }, successText: string, action: () => Promise<unknown>): Promise<void> {
+  modelAssetBusy.value = item.id
+  try {
+    await action()
+    toast.success(successText)
+    await loadModels()
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '操作失败')
+  } finally {
+    modelAssetBusy.value = null
+  }
+}
+
+function modelFork(item: { id: number; name: string }): Promise<void> {
+  // api_key / serve_password / extra_params 中的敏感头绝不随 Fork 复制
+  return runModelAsset(item, '已脱敏派生为本阶段私有副本（API Key 与访问密码不会随 Fork 复制）', () =>
+    onboardingApi.assets.fork('models', item.id, {}),
+  )
+}
+
+function modelPublish(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(item, '已发布至业务域共享（版本递增，不覆写历史）', () =>
+    onboardingApi.assets.publish('models', item.id, true),
+  )
+}
+
+async function modelRequestPublish(item: { id: number; name: string }): Promise<void> {
+  if (!canInProject('model:write')) {
+    toast.error('申请发布需要 model:write 权限')
+    return
+  }
+  try {
+    await onboardingApi.assets.requestPublish('models', item.id)
+    toast.success('已提醒同业务域测试 / 开发负责人采纳发布')
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
+
+function modelSyncUpstream(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(item, '已吸收上游最新内容（本地版本递增）', () => onboardingApi.assets.syncUpstream('models', item.id))
+}
+
+function modelPromote(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(
+    item,
+    '已向系统管理员提交 DOMAIN → PLATFORM 提升申请（或已沉淀为平台共享）',
+    () => onboardingApi.assets.promotePlatform('models', item.id),
+  )
+}
+
+function modelDeprecate(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(item, '已软废弃（存在活跃引用时唯一允许的下线方式）', () =>
+    onboardingApi.assets.deprecate('models', item.id),
+  )
+}
+
+async function modelImpact(item: { id: number; name: string }): Promise<void> {
+  try {
+    const impact = await onboardingApi.assets.impact('models', item.id)
+    toast.info(`跨阶段影响面：DEV ${impact.dev_cases} 条 · QA ${impact.qa_cases} 条（其中 QA_GOLDEN ${impact.qa_golden_cases} 条）`)
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
 
 async function loadModels(): Promise<boolean> {
   if (!canInProject('model:read')) return true
@@ -1579,6 +1657,15 @@ onMounted(() => {
                   >
                     {{ testingId === item.id ? '测试中…' : '测试' }}
                   </button>
+                  <!-- Phase 2 协作入口 -->
+                  <span v-if="item.upstream_updated" class="self-center rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="modelUpstreamBadge(item)">上游已更新</span>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelFork(item)">派生</button>
+                  <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelSyncUpstream(item)">吸收上游</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelPublish(item)">发布至域</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelRequestPublish(item)">申请发布</button>
+                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelPromote(item)">提升至平台</button>
+                  <button class="btn-ghost btn-xs" @click="modelImpact(item)">影响面</button>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelDeprecate(item)">软废弃</button>
                   <button
                     v-if="canInProject('model:write')"
                     class="btn-ghost btn-xs"
@@ -2208,7 +2295,15 @@ onMounted(() => {
         </div>
 
         <div class="flex flex-wrap items-center gap-6">
-          <label v-if="currentStage === 'QA' && envVisibility !== 'PERSONAL'" class="flex items-center gap-2 text-sm text-slate-700">
+          <!-- 可见性基于当前编辑环境本身：QA 共享环境需 env:manage_shared；个人环境归属本人 -->
+          <label class="flex items-center gap-2 text-sm text-slate-700">
+            <span>可见性</span>
+            <select v-model="envForm.visibility" class="input sm:max-w-[160px]" :disabled="!canInProject('environment:write')">
+              <option value="PERSONAL">个人环境</option>
+              <option value="SHARED" :disabled="currentStage === 'QA' && !canInProject('env:manage_shared')">共享环境{{ currentStage === 'QA' && !canInProject('env:manage_shared') ? '（需 env:manage_shared）' : '' }}</option>
+            </select>
+          </label>
+          <label v-if="currentStage === 'QA' && envForm.visibility === 'SHARED'" class="flex items-center gap-2 text-sm text-slate-700">
             <input v-model="envForm.allow_dev_debug" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" :disabled="!canInProject('env:manage_shared')" />
             允许同域 DEV 单条调试代理（allow_dev_debug）
           </label>

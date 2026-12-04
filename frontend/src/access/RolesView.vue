@@ -101,13 +101,23 @@ const groups = computed(() => {
 })
 
 const canWriteRole = computed(() => canPlatform('role:write'))
-const isReadOnly = computed(() => isAdminRole.value || !canWriteRole.value)
+const isAdminRole = computed(() => selectedRole.value?.code === 'SYSTEM_ADMIN')
+// ARCH-001 §3.2：SYSTEM_ADMIN 与 PLATFORM_MEMBER 为内置锁定角色
+const isLockedRole = computed(() => Boolean(selectedRole.value?.locked) || isAdminRole.value || selectedRole.value?.code === 'PLATFORM_MEMBER')
+// 锁定角色（含 PLATFORM_MEMBER 空权限底座）一律只读：不可勾选、不可保存
+const isReadOnly = computed(() => isLockedRole.value || !canWriteRole.value)
 const hasUnsavedChanges = computed(() => {
   if (!selectedRole.value) return false
   const orig = [...selectedRole.value.permission_codes].sort()
   const curr = [...selectedCodes.value].sort()
   if (orig.length !== curr.length) return true
-  return orig.some((code, idx) => code !== curr[idx])
+  if (orig.some((code, idx) => code !== curr[idx])) return true
+  // 业务域角色的 DEV / QA 派生角色变更同样属于未保存修改
+  if (selectedScope.value === 'DOMAIN') {
+    if ((devRoleId.value ?? null) !== (selectedRole.value.dev_role_id ?? null)) return true
+    if ((qaRoleId.value ?? null) !== (selectedRole.value.qa_role_id ?? null)) return true
+  }
+  return false
 })
 
 const totalSelected = computed(() => selectedCodes.value.length)
@@ -116,9 +126,6 @@ const progress = computed(() =>
     ? Math.round((selectedCodes.value.length / scopedPermissions.value.length) * 100)
     : 0
 )
-const isAdminRole = computed(() => selectedRole.value?.code === 'SYSTEM_ADMIN')
-// ARCH-001 §3.2：SYSTEM_ADMIN 与 PLATFORM_MEMBER 为内置锁定角色
-const isLockedRole = computed(() => Boolean(selectedRole.value?.locked) || isAdminRole.value || selectedRole.value?.code === 'PLATFORM_MEMBER')
 const isDomainRole = computed(() => selectedScope.value === 'DOMAIN')
 const devRoleId = ref<number | null>(null)
 const qaRoleId = ref<number | null>(null)
@@ -401,7 +408,7 @@ onMounted(async () => {
         <span class="relative text-[8.5px] font-bold text-indigo-700">{{ progress }}%</span>
       </div>
       <div class="text-right">
-        <p class="text-[13px] font-semibold text-ink">{{ totalSelected }} / {{ permissions.length }}</p>
+        <p class="text-[13px] font-semibold text-ink">{{ totalSelected }} / {{ scopedPermissions.length }}</p>
         <p class="text-[8.5px] text-slate-400">已授权 / 全部权限</p>
       </div>
     </div>
