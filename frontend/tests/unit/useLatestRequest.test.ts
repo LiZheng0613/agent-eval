@@ -121,3 +121,83 @@ test('isAbortError 识别 AbortError / CanceledError，放过普通错误', () =
   assert.equal(isAbortError(null), false)
   assert.equal(isAbortError('AbortError'), false)
 })
+
+/**
+ * 模拟 TasksView.load 的修复后语义（silent 不打断手动加载 + 最新请求兜底复位）。
+ * 回归 M-05：手动加载在途时到来静默刷新，最终 loading 必须归 false。
+ */
+function createTasksLoader(
+  latest: ReturnType<typeof useLatestRequest>,
+  api: (signal: AbortSignal) => Promise<string>,
+) {
+  const state = { loading: false, data: '' }
+  async function load(silent = false): Promise<boolean> {
+    if (silent && state.loading) return false
+    const run = latest.begin()
+    if (!silent) state.loading = true
+    try {
+      const value = await api(run.signal)
+      if (!run.isLatest()) return false
+      state.data = value
+      return true
+    } catch {
+      return false
+    } finally {
+      if (run.isLatest()) state.loading = false
+    }
+  }
+  return { state, load }
+}
+
+test('手动加载在途时静默刷新被跳过，且 loading 最终归 false', async () => {
+  const latest = useLatestRequest()
+  const manualResult = deferred<string>()
+  let manualAborted = false
+  const loader = createTasksLoader(latest, (signal) => {
+    signal.addEventListener('abort', () => {
+      manualAborted = true
+    })
+    return fetchLike(signal, manualResult)
+  })
+
+  const manualPromise = loader.load(false)
+  assert.equal(loader.state.loading, true)
+
+  // 静默刷新到来：必须直接跳过，不得 abort 手动请求
+  const skipped = await loader.load(true)
+  assert.equal(skipped, false)
+  assert.equal(manualAborted, false, '静默刷新不得取消在途的手动加载')
+  assert.equal(latest.currentSeq(), 1, '跳过静默刷新不应递增请求序号')
+
+  manualResult.resolve('manual-data')
+  assert.equal(await manualPromise, true)
+  assert.equal(loader.state.loading, false, '手动加载完成后 loading 必须复位')
+  assert.equal(loader.state.data, 'manual-data')
+})
+
+test('静默请求被后续手动加载接管时 loading 仍能复位', async () => {
+  const latest = useLatestRequest()
+  const silentResult = deferred<string>()
+  const manualResult = deferred<string>()
+  let first = true
+  const loader = createTasksLoader(latest, (signal) => {
+    if (first) {
+      first = false
+      return fetchLike(signal, silentResult)
+    }
+    return fetchLike(signal, manualResult)
+  })
+
+  const silentPromise = loader.load(true)
+  const manualPromise = loader.load(false)
+  assert.equal(loader.state.loading, true)
+
+  // 静默请求被 abort，旧 finally 不复位；由最新的手动请求负责复位
+  await silentPromise
+  assert.equal(loader.state.loading, true, '旧静默请求不得提前复位 loading')
+
+  manualResult.resolve('manual-data')
+  assert.equal(await manualPromise, true)
+  assert.equal(loader.state.loading, false, '最新手动请求完成后 loading 必须复位')
+  assert.equal(loader.state.data, 'manual-data')
+})
