@@ -13,6 +13,26 @@ Create Date: ${create_date}
 # 3. L2/L3 表必须在同一迁移内调用 billing_qa/db/rls.py 的
 #    enable_hybrid_rls / enable_strict_rls 开启 ENABLE + FORCE ROW LEVEL SECURITY；
 # 4. 禁止在热发布迁移中 DROP COLUMN 或破坏性改列类型（Expand-and-Contract）。
+#
+# ------ 大表建索引 / 回填硬约束（R2 FINAL-36）------
+# execution_record / turn_trace / judge_result / sys_audit_log / batch_task 等
+# 大表上新建索引必须使用 CONCURRENTLY，避免锁表阻塞线上写入：
+#
+#     with op.get_context().autocommit_block():
+#         op.create_index(
+#             "ix_<table>_<cols>",
+#             "<table>",
+#             ["<col1>", "<col2>"],
+#             unique=False,
+#             postgresql_where=sa.text("status = 'QUEUED'"),   # 可选部分索引
+#             postgresql_concurrently=True,
+#         )
+#
+# * CONCURRENTLY 不能在事务内执行，必须包裹 autocommit_block()；
+# * 删除索引同样使用 op.drop_index(..., postgresql_concurrently=True)；
+# * 大表回填数据必须分批（按主键范围 / LIMIT 分批 UPDATE，每批 ≤ 5000 行并 sleep），
+#   禁止单条 UPDATE 全表；回填期间避免长事务持有锁；
+# * 新索引若已在 ORM __table_args__ 声明，须保证迁移与 ORM 一致（alembic check 零漂移）。
 # ==============================================================================
 
 from __future__ import annotations
