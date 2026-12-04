@@ -50,6 +50,9 @@ _WRITE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 _ALLOWED_STARTS = ("MATCH", "OPTIONAL MATCH", "RETURN", "WITH", "UNWIND", "CALL")
+#: m-04：点号后的属性标识符（如 ``n.set`` / ``n.delete``）不是写子句关键字，
+#: 扫描写关键字前先替换为无害占位符，避免 ``\bSET\b`` 误杀合法只读属性。
+_DOT_PROPERTY = re.compile(r"(?<=\.)[A-Za-z_][A-Za-z0-9_]*")
 
 #: 查询文本长度上限（防止超大输入拖垮分词器与工具侧解析）
 MAX_QUERY_CHARS = 32 * 1024
@@ -318,7 +321,7 @@ def ensure_read_only(query: str) -> None:
     cleaned = cleaned.strip()
     if not cleaned:
         raise CapabilityExecutorError("查询语句为空", code="INVALID_REQUEST")
-    if _WRITE_KEYWORDS.search(cleaned):
+    if _WRITE_KEYWORDS.search(_DOT_PROPERTY.sub("_prop_", cleaned)):
         raise _forbidden("查询包含写操作关键字，已按只读策略拒绝")
     if _CALL_KEYWORD.search(cleaned):
         depth = _call_subquery_depth(cleaned)

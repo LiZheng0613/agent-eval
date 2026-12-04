@@ -486,6 +486,47 @@ async def test_confirm_fingerprint_binds_project_scope() -> None:
     assert in_project != other
 
 
+async def test_confirm_token_is_bound_to_actor() -> None:
+    """m-07：确认 token 绑定操作者，跨用户截获后无法消费执行。"""
+    from billing_qa.core.context import mcp_actor_id_var
+    from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
+
+    token_owner = mcp_actor_id_var.set(101)
+    try:
+        issued = await issue_confirm_token(
+            tool_name="t", action="a", params={"x": 1}, preview={}, summary="s"
+        )
+        confirm_token = issued.data["confirm_token"]
+    finally:
+        mcp_actor_id_var.reset(token_owner)
+
+    token_other = mcp_actor_id_var.set(202)
+    try:
+        assert (
+            await consume_confirm_token(
+                confirm_token, tool_name="t", action="a", params={"x": 1}
+            )
+            is False
+        )
+    finally:
+        mcp_actor_id_var.reset(token_other)
+
+    token_owner_again = mcp_actor_id_var.set(101)
+    try:
+        # 原 token 已被上一步消费（一次性）；同 actor 重新签发后应可消费。
+        issued_again = await issue_confirm_token(
+            tool_name="t", action="a", params={"x": 1}, preview={}, summary="s"
+        )
+        assert await consume_confirm_token(
+            issued_again.data["confirm_token"],
+            tool_name="t",
+            action="a",
+            params={"x": 1},
+        )
+    finally:
+        mcp_actor_id_var.reset(token_owner_again)
+
+
 async def test_rollback_case_requires_confirmation() -> None:
     from billing_qa.mcp.tools.cases import case_governance
 

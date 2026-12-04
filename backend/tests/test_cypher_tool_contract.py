@@ -101,6 +101,40 @@ async def test_read_only_guard_allows_match_with_write_word_in_string() -> None:
 @pytest.mark.parametrize(
     "query",
     [
+        "MATCH (n) RETURN n.set, n.delete, n.start, n.stop",
+        "MATCH (n) WHERE n.set = 1 RETURN n.start AS s",
+        "RETURN n.merge AS merged, n.create AS created",
+    ],
+)
+def test_dot_properties_named_like_write_keywords_are_allowed(query: str) -> None:
+    """m-04：``n.set`` / ``n.delete`` 等合法只读属性不得被 ``\\bSET\\b`` 误杀。"""
+    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+
+    ensure_read_only(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "MATCH (n) SET n.x = 1 RETURN n",
+        "MATCH (n) DELETE n",
+        "MERGE (n:Bill {id: 1}) RETURN n",
+        "MATCH (n) REMOVE n.x RETURN n",
+        "MATCH (n) DETACH DELETE n",
+    ],
+)
+def test_real_write_clauses_are_still_forbidden(query: str) -> None:
+    """m-04：点属性占位化后，真正的写子句仍必须严格拦截。"""
+    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+
+    with pytest.raises(CapabilityExecutorError) as captured:
+        ensure_read_only(query)
+    assert captured.value.code == "QUERY_FORBIDDEN", query
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
         # 反引号内嵌 // 被旧实现误当行注释起点，其后的 SET 被整段擦除
         "MATCH (n:`x//`) SET n.p = 1",
         "MATCH (n:`a'b`) DETACH DELETE n RETURN `c'`",

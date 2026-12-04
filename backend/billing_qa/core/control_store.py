@@ -669,50 +669,63 @@ class ControlStore:
         self._local_login_counters[key] = entry
         return entry[0]
 
+    async def _read_window(self, key: str) -> int:
+        """读取固定窗口计数（不自增）。Redis 不可用时回退进程内计数。"""
+        if self._redis is not None:
+            try:
+                value = int(await self._redis.get(key) or 0)
+                self._connected = True
+                return value
+            except Exception as exc:
+                self._connected = False
+                logger.warning("读取登录限流计数失败（放行本次请求）: %s", exc)
+        entry = self._local_login_counters.get(key)
+        if entry is None:
+            return 0
+        count, expires = entry
+        if expires <= time.monotonic():
+            self._local_login_counters.pop(key, None)
+            return 0
+        return int(count)
+
     async def login_attempt_allowed(self, ip: str | None, username: str | None) -> tuple[bool, str | None]:
-        """返回 (是否放行, 命中的维度)。IP 超频或 IP+username 失败次数超限均拒绝。"""
+        """前置检查：返回 (是否放行, 命中的维度)。
+
+        M-03：这里只读计数、绝不自增。只有密码/认证失败分支调用
+        :meth:`record_login_failure` 才累加失败计数，成功登录不占用限频额度。
+        """
         if not ip:
             return True, None
         ip_limit = int(settings.login_ip_rate_limit)
         ip_window = max(1, int(settings.login_ip_window_seconds))
         if ip_limit > 0:
-            count = await self._incr_window(
-                self._login_window_key("ip", ip, ip_window), ip_window
+            count = await self._read_window(
+                self._login_window_key("ip", ip, ip_window)
             )
-            if count > ip_limit:
+            if count >= ip_limit:
                 return False, "ip"
         user_limit = int(settings.login_ip_user_failures)
         user_window = max(1, int(settings.login_ip_user_window_seconds))
         if user_limit > 0 and username:
             key = self._login_window_key("ipu", f"{ip}|{username}", user_window)
-            failures = self._local_login_failures.get(key, 0)
-            if self._redis is not None:
-                try:
-                    failures = int(await self._redis.get(key) or 0)
-                    self._connected = True
-                except Exception as exc:
-                    self._connected = False
-                    logger.warning("读取登录失败计数失败（放行本次请求）: %s", exc)
-                    failures = 0
+            failures = await self._read_window(key)
             if failures >= user_limit:
                 return False, "ip_user"
         return True, None
 
     async def record_login_failure(self, ip: str | None, username: str | None) -> None:
-        if not ip or not username:
+        """登录失败时累加 IP 维度与 IP+username 维度计数。"""
+        if not ip:
+            return
+        ip_window = max(1, int(settings.login_ip_window_seconds))
+        await self._incr_window(
+            self._login_window_key("ip", ip, ip_window), ip_window
+        )
+        if not username:
             return
         user_window = max(1, int(settings.login_ip_user_window_seconds))
         key = self._login_window_key("ipu", f"{ip}|{username}", user_window)
-        self._bounded_set(
-            self._local_login_failures, key, self._local_login_failures.get(key, 0) + 1
-        )
-        if self._redis is not None:
-            try:
-                await self._redis.eval(_LOGIN_WINDOW_SCRIPT, 1, key, user_window)
-                self._connected = True
-            except Exception as exc:
-                self._connected = False
-                logger.warning("写入登录失败计数失败: %s", exc)
+        await self._incr_window(key, user_window)
 
     async def clear_login_failures(self, ip: str | None, username: str | None) -> None:
         if not ip or not username:
@@ -720,6 +733,7 @@ class ControlStore:
         user_window = max(1, int(settings.login_ip_user_window_seconds))
         key = self._login_window_key("ipu", f"{ip}|{username}", user_window)
         self._local_login_failures.pop(key, None)
+        self._local_login_counters.pop(key, None)
         if self._redis is not None:
             with contextlib.suppress(Exception):
                 await self._redis.delete(key)
