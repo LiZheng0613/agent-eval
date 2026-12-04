@@ -72,6 +72,34 @@ def bind_params(
     return bound
 
 
+async def resolve_capability_source(
+    db: AsyncSession, capability: Capability, source: DataSource
+) -> DataSource:
+    """ARCH-001 §4.1 逻辑编码路由。
+
+    配置了 ``source_code``（或回退 ``source_id`` 对应 ``DataSource.code``）时，按
+    ``STAGE > DOMAIN > PLATFORM`` 就近路由到当前阶段的同名 ``DataSource``：
+    逻辑一次维护、物理库与密钥彻底隔离（DEV 连开发库、QA 连测试库）。
+    """
+    from billing_qa.core.asset_scope import resolve_l2_by_code
+    from billing_qa.db.session import current_domain_id, current_project_id
+
+    logical_code = (capability.source_code or source.code or "").strip()
+    if not logical_code:
+        return source
+    routed = await resolve_l2_by_code(
+        db,
+        DataSource,
+        DataSource.code,
+        logical_code,
+        project_id=capability.project_id or current_project_id(),
+        domain_id=capability.domain_id or current_domain_id(),
+    )
+    if routed is not None and routed.is_active:
+        return routed
+    return source
+
+
 async def execute_capability(
     db: AsyncSession,
     capability: Capability,
@@ -96,6 +124,7 @@ async def execute_capability(
         raise ValidationError("能力未绑定有效数据源")
     if not source.is_active:
         raise ValidationError("数据源已停用")
+    source = await resolve_capability_source(db, capability, source)
 
     executor = (
         build_executor(source, env_vars=env_vars)

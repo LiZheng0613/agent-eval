@@ -15,6 +15,8 @@ from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access
 from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import ConflictError, NotFoundError
+from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
+from billing_qa.services.asset_collaboration import CALIBER_SPEC, ensure_deletable_or_deprecate
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
@@ -77,8 +79,11 @@ async def list_calibers(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db, CALIBER_SPEC, rows, [CaliberOut.model_validate(row).model_dump() for row in rows]
+    )
     return Page[CaliberOut](
-        items=[CaliberOut.model_validate(row) for row in rows],
+        items=[CaliberOut.model_validate(item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -120,7 +125,9 @@ async def create_caliber(
 
 @router.get("/{caliber_id}", response_model=CaliberOut, summary="口径详情")
 async def get_caliber(caliber_id: int, db: AsyncSession = Depends(get_db)) -> CaliberOut:
-    return CaliberOut.model_validate(await _get_caliber(db, caliber_id))
+    caliber = await _get_caliber(db, caliber_id)
+    items = await decorate_collaboration(db, CALIBER_SPEC, [caliber], [CaliberOut.model_validate(caliber).model_dump()])
+    return CaliberOut.model_validate(items[0])
 
 
 @router.put("/{caliber_id}", response_model=CaliberOut, summary="编辑口径")
@@ -160,8 +167,14 @@ async def delete_caliber(
         db, caliber.scope_type, user, existing_scope=caliber.scope_type
     )
     key = caliber.key
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止物理删除，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, CALIBER_SPEC, caliber, stage="delete")
     async with scope_write_context(db, target):
         _audit_caliber(db, target, user, "asset:domain_deleted", caliber)
         await db.delete(caliber)
         await db.commit()
     return MessageResponse(message=f"口径 {key} 已删除")
+
+
+# ARCH-001 §4.2：业务口径统一协作流转（脱敏 Fork / Publish / Request-Publish / impact / sync-upstream / promote-platform / deprecate）
+register_collaboration_routes(router, CALIBER_SPEC, serialize=lambda asset: CaliberOut.model_validate(asset).model_dump())

@@ -12,6 +12,7 @@ from billing_qa.api.v1 import (
     capabilities,
     case_flow,
     cases,
+    environment_collab,
     environments,
     executions,
     grader,
@@ -35,6 +36,8 @@ api_router.include_router(roles.router)
 api_router.include_router(workspaces.router)
 api_router.include_router(audit.router)
 api_router.include_router(notifications.router)
+# ARCH-001 §4.4：协作端点必须先于 /environments/{env_id} 注册
+api_router.include_router(environment_collab.router)
 api_router.include_router(environments.router)
 api_router.include_router(models.router)
 api_router.include_router(prompts.router)

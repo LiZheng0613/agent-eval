@@ -24,9 +24,9 @@ from billing_qa.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
 from billing_qa.core.asset_scope import resolve_l2_map_by_codes
 from billing_qa.core.authz import get_current_project, require_module_access, require_permission
 from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.control_store import control_store
-from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
+from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from billing_qa.core.logging import get_logger
 from billing_qa.core.schedule_time import normalize_local, normalize_weekdays, parse_time_text
 from billing_qa.core.search import keyword_condition
@@ -37,6 +37,7 @@ from billing_qa.db.session import (
     current_domain_id,
     current_project_id,
     get_db,
+    temporary_bypass_rls,
 )
 from billing_qa.models.enums import (
     ControlState,
@@ -749,8 +750,27 @@ async def create_task(
     if environment_id:
         env = await db.get(Environment, environment_id)
         if env is None or not env.is_active:
+            # ARCH-001 §4.4 铁律 1：跨项目不可见但开启了 allow_dev_debug 的 QA 环境 → 显式 403（禁止批量任务借用）
+            async with temporary_bypass_rls(db):
+                debug_env = (
+                    await db.execute(
+                        select(Environment.id, Environment.project_id).where(
+                            Environment.id == environment_id,
+                            Environment.allow_dev_debug.is_(True),
+                            Environment.project_id != current_project_id_var.get(),
+                        )
+                    )
+                ).first()
+            if debug_env is not None:
+                raise ForbiddenError(
+                    "开启 allow_dev_debug 的 QA 环境仅供同域 DEV 单条调试代理，禁止被批量任务引用"
+                )
             raise ValidationError("指定环境不存在或已停用")
         assert_environment_access(env, user)
+        if env.allow_dev_debug and env.project_id != current_project_id_var.get():
+            raise ForbiddenError(
+                "开启 allow_dev_debug 的 QA 环境仅供同域 DEV 单条调试代理，禁止被批量任务引用"
+            )
 
     # 新字段未传时沿用旧的环境重试配置，保证旧客户端行为不变；
     # 旧字段同步写入，便于旧版本接口与历史导出继续读取。

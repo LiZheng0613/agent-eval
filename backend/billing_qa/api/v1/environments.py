@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,8 +22,9 @@ from billing_qa.core.authz import (
     require_module_access,
     require_permission,
 )
-from billing_qa.core.context import CurrentUser, current_project_stage_var
+from billing_qa.core.context import CurrentUser, current_project_stage_var, current_project_var
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
+from billing_qa.core.audit import write_audit
 from billing_qa.core.exceptions import (
     ConflictError,
     ForbiddenError,
@@ -32,13 +35,15 @@ from billing_qa.core.exceptions import (
 from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.secret_masker import merge_placeholders
+from billing_qa.core.secret_masker import mask_mapping, mask_pre_hook, merge_placeholders
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
-from billing_qa.db.session import get_db
+from billing_qa.db.session import get_db, temporary_bypass_rls
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
+from billing_qa.models.workspace import Project
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.common import MessageResponse, Page
 from billing_qa.schemas.environment import (
@@ -355,6 +360,7 @@ async def update_environment(
 ) -> EnvironmentOut:
     env = await _get_env(db, env_id, user, write=True)
     data = payload.model_dump(exclude_unset=True)
+    _assert_cross_stage_flags(env, data, user)
     if "pre_hook" in data:
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
@@ -887,3 +893,15 @@ async def unarchive_environment(
     await db.commit()
     env = await _get_env(db, env_id, user)
     return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
+
+
+def _assert_cross_stage_flags(env: Environment, data: dict[str, Any], user: CurrentUser) -> None:
+    """``allow_dev_debug`` 仅 QA 共享环境维护者可开；``share_template_in_domain`` 仅本人个人环境可开。"""
+    if data.get("allow_dev_debug"):
+        if not (current_project_stage_var.get() == "QA" and env.visibility == "SHARED"):
+            raise ForbiddenError("仅 QA 阶段的共享环境可以开启 allow_dev_debug（供同域 DEV 单条调试）")
+        if "env:manage_shared" not in effective_permissions(user):
+            raise ForbiddenError("开启 allow_dev_debug 需要 env:manage_shared 权限")
+    if data.get("share_template_in_domain"):
+        if env.visibility == "PERSONAL" and env.owner_user_id != user.id and not is_platform_admin(user):
+            raise ForbiddenError("只能将本人创建的个人环境共享为域协议模板")

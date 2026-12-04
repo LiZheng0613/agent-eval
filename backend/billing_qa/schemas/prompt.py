@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from billing_qa.models.enums import TemplateType
-from billing_qa.schemas.common import ORMModel
+from billing_qa.schemas.common import ORMModel, CollaborationOutMixin
 from billing_qa.schemas.ops import AssetScope
 
 
@@ -67,7 +67,7 @@ class PromptVersionOut(ORMModel):
     created_at: datetime
 
 
-class PromptOut(ORMModel):
+class PromptOut(ORMModel, CollaborationOutMixin):
     id: int
     code: str
     name: str
@@ -88,7 +88,7 @@ class PromptOut(ORMModel):
     versions: list[PromptVersionOut] = Field(default_factory=list)
 
 
-class PromptListItem(ORMModel):
+class PromptListItem(ORMModel, CollaborationOutMixin):
     id: int
     code: str
     name: str

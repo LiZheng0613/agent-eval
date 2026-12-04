@@ -273,6 +273,9 @@ class EnvironmentUpdate(BaseModel):
     verify_ssl: bool | None = None
     is_active: bool | None = None
     visibility: Literal["SHARED", "PERSONAL"] | None = None
+    # ARCH-001 §4.4 环境跨阶段协作双通道开关
+    allow_dev_debug: bool | None = None
+    share_template_in_domain: bool | None = None
 
 
 class EnvironmentOut(ORMModel):
@@ -297,6 +300,9 @@ class EnvironmentOut(ORMModel):
     is_active: bool
     visibility: str
     owner_user_id: int | None = None
+    # ARCH-001 §4.4
+    allow_dev_debug: bool = False
+    share_template_in_domain: bool = False
     last_used_at: datetime | None = None
     is_archived: bool = False
     last_health_status: str | None

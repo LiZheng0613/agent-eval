@@ -7,7 +7,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from billing_qa.models.enums import ModelConnectionType, ModelRole
-from billing_qa.schemas.common import ORMModel
+from billing_qa.schemas.common import ORMModel, CollaborationOutMixin
 from billing_qa.schemas.ops import AssetScope
 
 
@@ -105,7 +105,7 @@ class ModelConfigUpdate(BaseModel):
         return normalize_http_url(value)
 
 
-class ModelConfigOut(ORMModel):
+class ModelConfigOut(ORMModel, CollaborationOutMixin):
     id: int
     code: str
     name: str

@@ -12,7 +12,9 @@ from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
 from billing_qa.api.v1.serializers import model_to_out
+from billing_qa.services.asset_collaboration import MODEL_SPEC, ensure_deletable_or_deprecate
 from billing_qa.core.asset_scope import (
     can_reveal_asset_secret_async,
     resolve_scope_target,
@@ -241,11 +243,14 @@ async def list_models(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db,
+        MODEL_SPEC,
+        rows,
+        [model_to_out(item, reveal=await _reveal_model_secret(db, user, item)).model_dump() for item in rows],
+    )
     return Page[ModelConfigOut](
-        items=[
-            model_to_out(item, reveal=await _reveal_model_secret(db, user, item))
-            for item in rows
-        ],
+        items=[ModelConfigOut.model_validate(item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -512,6 +517,8 @@ async def delete_model(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     model = await _get_model(db, model_id)
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止下线，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, MODEL_SPEC, model, stage="delete")
     # 非对称 DOMAIN 治理：阶段用户即使具备 model:write 也不能停用/删除业务域共享模型。
     target = await resolve_scope_target(
         db, model.scope_type, user, existing_scope=model.scope_type
@@ -589,3 +596,9 @@ async def test_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Model
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             message=f"{type(exc).__name__}: {exc}",
         )
+
+
+# ARCH-001 §4.2：模型配置统一协作流转（Fork 强制清空 api_key / serve_password）
+register_collaboration_routes(
+    router, MODEL_SPEC, serialize=lambda asset: model_to_out(asset, reveal=False).model_dump()
+)
