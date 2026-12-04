@@ -432,3 +432,245 @@ async def test_capability_routes_by_data_source_code_per_stage(world: dict) -> N
             cap.source_code = f"BILLING_DB_{world['sfx']}"
             domain_ds.code = f"BILLING_DB_{world['sfx']}"
             await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# ARCH-001 审计修复回归：FIX-03（环境跨阶段双通道与 PERSONAL 隔离）
+# --------------------------------------------------------------------------- #
+async def _set_env(env_id: int, **values) -> None:
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, env_id)
+        for key, value in values.items():
+            setattr(env, key, value)
+        await db.commit()
+
+
+async def _env_row(env_id: int) -> Environment:
+    async with open_bypass_session() as db:
+        env = (
+            await db.execute(select(Environment).where(Environment.id == env_id))
+        ).scalar_one()
+        await db.refresh(env)
+        return env
+
+
+async def test_fix03_clone_and_sync_mask_headers_template_and_pre_hook(world: dict) -> None:
+    """P0-01：clone-template / sync-protocol 彻底脱敏 headers_template 与 pre_hook，且同步不覆盖本端凭证。"""
+    literal_secrets = ("qa-literal-api-key-777", "hook-header-secret-888", "hook-body-password-999")
+    await _set_env(
+        world["qa_env"],
+        headers_template={"Authorization": "Bearer {{API_TOKEN}}", "X-Api-Key": "qa-literal-api-key-777", "X-App-Id": "bill-app"},
+        pre_hook={
+            "enabled": True,
+            "method": "POST",
+            "path": "/api/auth/token",
+            "headers": {"X-Internal-Token": "hook-header-secret-888", "X-Trace": "on"},
+            "body": {"password": "hook-body-password-999", "username": "qa-hook"},
+            "extract": None,
+            "token_jsonpath": "$.data.token",
+            "token_var": "auth_token",
+            "cache_seconds": 300,
+        },
+    )
+    await _set_env(world["dev_env"], headers_template={"X-Api-Key": "dev-own-api-key-123", "Authorization": "Bearer dev-own-auth-555"}, pre_hook=None)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        dev_maint = {**await _login(client, world["names"]["dev_maint"]), "X-Project-Id": str(world["dev_id"])}
+        # 模板列表本身也必须脱敏
+        rows = {row["id"]: row for row in (await client.get("/environments/domain-templates", headers=dev_maint)).json()}
+        listing = str(rows[world["qa_env"]])
+        for secret in literal_secrets:
+            assert secret not in listing, secret
+        # 克隆：敏感字面量全部剥离，占位符 / 非敏感结构保留
+        code = f"AC-CLONE-FIX03-{world['sfx']}"
+        resp = await client.post("/environments/clone-template", headers=dev_maint, json={"template_id": world["qa_env"], "code": code, "name": "FIX03 克隆"})
+        assert resp.status_code == 201, resp.text
+        for secret in literal_secrets:
+            assert secret not in resp.text, secret
+        row = await _env_row(resp.json()["id"])
+        # 敏感键下的混合字面量（Bearer {{API_TOKEN}}）与纯明文全部剥离，非敏感结构保留
+        assert row.headers_template == {"X-App-Id": "bill-app"}
+        assert row.pre_hook["headers"] == {"X-Trace": "on"} and row.pre_hook["body"] == {"username": "qa-hook"}
+        assert row.pre_hook["path"] == "/api/auth/token" and row.visibility == "PERSONAL" and row.owner_user_id == world["ids"]["dev_maint"]
+        # 同步：源端脱敏占位符不得覆盖或清掉本环境原有凭证（X-Api-Key / Authorization 仍为 DEV 自己的值）
+        resp = await client.post(f"/environments/{world['dev_env']}/sync-protocol", headers=dev_maint, json={"template_id": world["qa_env"]})
+        assert resp.status_code == 200, resp.text
+        for secret in literal_secrets:
+            assert secret not in resp.text, secret
+        synced = await _env_row(world["dev_env"])
+        assert synced.headers_template == {"X-Api-Key": "dev-own-api-key-123", "Authorization": "Bearer dev-own-auth-555", "X-App-Id": "bill-app"}
+        assert synced.pre_hook["headers"] == {"X-Trace": "on"} and synced.pre_hook["body"] == {"username": "qa-hook"}
+        assert synced.basic_auth["username"] == "dev" and synced.base_url == "http://127.0.0.1:65502"
+        async with open_bypass_session() as db:
+            await db.execute(delete(Environment).where(Environment.code == code))
+            await db.commit()
+
+
+async def test_fix03_private_personal_environment_idor_404(world: dict) -> None:
+    """P0-02：clone-template / sync-protocol 的源环境必须是活跃的 SHARED 或显式共享的 PERSONAL。"""
+    sfx = world["sfx"]
+    async with open_bypass_session() as db:
+        private = Environment(code=f"AC-QA-PRIV-{sfx}", name="QA 私有个人环境", base_url="http://127.0.0.1:65510", visibility="PERSONAL", owner_user_id=world["ids"]["qa_maint"], project_id=world["qa_id"], api_path="/private-secret")
+        inactive = Environment(code=f"AC-QA-OFF-{sfx}", name="QA 已停用共享环境", base_url="http://127.0.0.1:65511", visibility="SHARED", is_active=False, project_id=world["qa_id"], api_path="/off")
+        db.add_all([private, inactive])
+        await db.flush()
+        private_id, inactive_id = private.id, inactive.id
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        dev_maint = {**await _login(client, world["names"]["dev_maint"]), "X-Project-Id": str(world["dev_id"])}
+        listed = {row["id"] for row in (await client.get("/environments/domain-templates", headers=dev_maint)).json()}
+        assert private_id not in listed and inactive_id not in listed
+        assert world["qa_personal"] in listed and world["qa_env"] in listed
+        for template_id in (private_id, inactive_id):
+            resp = await client.post("/environments/clone-template", headers=dev_maint, json={"template_id": template_id, "code": f"X-{template_id}", "name": "idor"})
+            assert resp.status_code == 404, (template_id, resp.text)
+            resp = await client.post(f"/environments/{world['dev_env']}/sync-protocol", headers=dev_maint, json={"template_id": template_id})
+            assert resp.status_code == 404, (template_id, resp.text)
+    async with open_bypass_session() as db:
+        await db.execute(delete(Environment).where(Environment.id.in_([private_id, inactive_id])))
+        await db.commit()
+
+
+async def test_fix03_project_owner_only_metadata_and_archive_on_others_personal_env(world: dict) -> None:
+    """P0-03：PROJECT_OWNER 对他人 PERSONAL 环境仅元数据查看与归档，编辑/删/改变量/探活/预览/调试全部 403。"""
+    sfx = world["sfx"]
+    async with open_bypass_session() as db:
+        owner_id = await _make_user(db, f"ac_fix03_owner_{sfx}", (("ask-bill-dev", "PROJECT_OWNER"),))
+        runner_id = await _make_user(db, f"ac_fix03_runner_{sfx}", (("ask-bill-dev", "PROJECT_RUNNER"),))
+        victim = Environment(
+            code=f"AC-DEV-VICTIM-{sfx}", name="他人个人环境", base_url="http://127.0.0.1:65512", visibility="PERSONAL",
+            owner_user_id=runner_id, project_id=world["dev_id"], api_path="/v",
+            basic_auth={"username": "r", "password_encrypted": encrypt_value("victim-basic-secret-321")},
+        )
+        victim.variables.append(EnvironmentVariable(project_id=world["dev_id"], key="V_TOKEN", value_encrypted=encrypt_value("victim-token-secret-654"), is_secret=True))
+        db.add(victim)
+        await db.flush()
+        victim_id = victim.id
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        owner = {**await _login(client, f"ac_fix03_owner_{sfx}"), "X-Project-Id": str(world["dev_id"])}
+        url = f"/environments/{victim_id}"
+        # 元数据可见、密钥不可见
+        resp = await client.get(url, headers=owner)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["basic_auth"]["password"] is None and resp.json()["variables"][0]["value_plain"] is None
+        resp = await client.get(f"{url}/variables", headers=owner)
+        assert resp.status_code == 200 and resp.json()[0]["value_plain"] is None
+        # 一切写 / 调试操作严格 403
+        assert (await client.put(url, headers=owner, json={"name": "hijack"})).status_code == 403
+        assert (await client.delete(url, headers=owner)).status_code == 403
+        assert (await client.put(f"{url}/variables", headers=owner, json={"variables": [{"key": "V_TOKEN", "value": "pwn", "is_secret": True}]})).status_code == 403
+        assert (await client.post(f"{url}/health-check", headers=owner)).status_code == 403
+        assert (await client.post(f"{url}/preview", headers=owner, json={"case_id": world["case"]})).status_code == 403
+        assert (await client.post(f"{url}/debug-chat", headers=owner, json={"case_id": world["case"], "query": "hi"})).status_code == 403
+        assert (await client.post(f"{url}/sync-protocol", headers=owner, json={"template_id": world["qa_env"]})).status_code == 403
+        # 用例绑定他人个人环境 → 403（同一条 assert_environment_access）
+        resp = await client.post("/cases", headers=owner, json={"code": f"AC-FIX03-CASE-{sfx}", "name": "绑定他人环境", "case_type": "SINGLE", "priority": "P1", "query": "q", "expected_answer": "a", "grading_mode": "LEGACY", "input_type": "CLEAR", "environment_id": victim_id})
+        assert resp.status_code == 403, resp.text
+        # 归档 / 取消归档是负责人唯一被允许的写操作
+        resp = await client.post(f"{url}/archive", headers=owner)
+        assert resp.status_code == 200, resp.text
+        assert (await _env_row(victim_id)).is_archived is True
+        assert (await client.post(f"{url}/unarchive", headers=owner)).status_code == 200
+        # 环境仍完整无篡改
+        row = await _env_row(victim_id)
+        assert row.name == "他人个人环境" and row.basic_auth["username"] == "r" and row.owner_user_id == runner_id
+    async with open_bypass_session() as db:
+        await db.execute(delete(Environment).where(Environment.id == victim_id))
+        ids = [owner_id, runner_id]
+        await db.execute(delete(ProjectMember).where(ProjectMember.user_id.in_(ids)))
+        await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_(ids)))
+        await db.execute(delete(SysUser).where(SysUser.id.in_(ids)))
+        await db.commit()
+
+
+async def test_fix03_qa_shared_environment_bypass_closed(world: dict) -> None:
+    """P0-05：无 env:manage_shared 的 QA 成员不得借创建 / 克隆 / 翻转得到 SHARED 环境。"""
+    sfx = world["sfx"]
+    async with open_bypass_session() as db:
+        runner_id = await _make_user(db, f"ac_fix03_qarunner_{sfx}", (("ask-bill-qa", "PROJECT_RUNNER"),))
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        runner = {**await _login(client, f"ac_fix03_qarunner_{sfx}"), "X-Project-Id": str(world["qa_id"])}
+        qa_maint = {**await _login(client, world["names"]["qa_maint"]), "X-Project-Id": str(world["qa_id"])}
+        created: list[int] = []
+        try:
+            base = {"code": f"AC-FIX03-R-{sfx}", "name": "runner env", "base_url": "http://127.0.0.1:65513"}
+            assert (await client.post("/environments", headers=runner, json={**base, "visibility": "SHARED"})).status_code == 403
+            assert (await client.post("/environments", headers=runner, json={**base, "allow_dev_debug": True})).status_code == 403
+            resp = await client.post("/environments", headers=runner, json=base)
+            assert resp.status_code == 200, resp.text
+            created.append(resp.json()["id"])
+            assert resp.json()["visibility"] == "PERSONAL"
+            # 同项目环境不是「对端模板」→ 404
+            assert (await client.post("/environments/clone-template", headers=runner, json={"template_id": world["qa_env"], "code": f"AC-FIX03-C0-{sfx}", "name": "clone"})).status_code == 404
+            # 克隆同域 DEV 共享模板：无 env:manage_shared 只能落为本人 PERSONAL（不得成为 SHARED）
+            async with open_bypass_session() as db:
+                dev_shared = Environment(code=f"AC-FIX03-DS-{sfx}", name="DEV 共享模板", base_url="http://127.0.0.1:65516", visibility="SHARED", project_id=world["dev_id"], api_path="/dev-shared", headers_template={"Authorization": "Bearer {{DEV_TOKEN}}"})
+                db.add(dev_shared)
+                await db.flush()
+                dev_shared_id = dev_shared.id
+                await db.commit()
+            resp = await client.post("/environments/clone-template", headers=runner, json={"template_id": dev_shared_id, "code": f"AC-FIX03-C-{sfx}", "name": "clone"})
+            assert resp.status_code == 201, resp.text
+            created.append(resp.json()["id"])
+            assert resp.json()["visibility"] == "PERSONAL" and resp.json()["api_path"] == "/dev-shared"
+            assert (await _env_row(created[-1])).owner_user_id == runner_id
+            async with open_bypass_session() as db:
+                await db.execute(delete(Environment).where(Environment.id == dev_shared_id))
+                await db.commit()
+            # 翻转为 SHARED → 403
+            resp = await client.put(f"/environments/{created[0]}", headers=runner, json={"visibility": "SHARED"})
+            assert resp.status_code == 403, resp.text
+            assert (await _env_row(created[0])).visibility == "PERSONAL"
+            # 维护者可创建 SHARED，但切回 PERSONAL 时归属本人并关闭 allow_dev_debug
+            resp = await client.post("/environments", headers=qa_maint, json={"code": f"AC-FIX03-M-{sfx}", "name": "maint shared", "base_url": "http://127.0.0.1:65514", "visibility": "SHARED", "allow_dev_debug": True})
+            assert resp.status_code == 200, resp.text
+            shared_id = resp.json()["id"]
+            created.append(shared_id)
+            assert resp.json()["visibility"] == "SHARED" and resp.json()["allow_dev_debug"] is True
+            resp = await client.put(f"/environments/{shared_id}", headers=qa_maint, json={"visibility": "PERSONAL"})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["visibility"] == "PERSONAL" and resp.json()["allow_dev_debug"] is False
+            assert (await _env_row(shared_id)).owner_user_id == world["ids"]["qa_maint"]
+            # 无 env:manage_shared 的成员修改 QA 共享环境仍 403
+            resp = await client.post("/environments", headers=qa_maint, json={"code": f"AC-FIX03-S2-{sfx}", "name": "shared2", "base_url": "http://127.0.0.1:65515", "visibility": "SHARED"})
+            created.append(resp.json()["id"])
+            assert (await client.put(f"/environments/{created[-1]}", headers=runner, json={"name": "x"})).status_code == 403
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(Environment).where(Environment.id.in_(created)))
+                await db.execute(delete(ProjectMember).where(ProjectMember.user_id == runner_id))
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == runner_id))
+                await db.execute(delete(SysUser).where(SysUser.id == runner_id))
+                await db.commit()
+
+
+async def test_fix03_domain_debug_chat_redacts_base_url_and_hook_secrets(world: dict) -> None:
+    """P1-11：同域代理调试的报错与 request_preview 不得泄露 QA 内网地址与模板 / 前置接口敏感值。"""
+    hook_secret = "hook-live-secret-4242"
+    await _set_env(
+        world["qa_env"],
+        allow_dev_debug=True,
+        pre_hook={
+            "enabled": True, "method": "POST", "path": "/api/auth/token",
+            "headers": {"X-Internal-Token": hook_secret}, "body": {"password": "hook-body-live-777"},
+            "extract": None, "token_jsonpath": "$.data.token", "token_var": "auth_token", "cache_seconds": 300,
+        },
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+        dev_maint = {**await _login(client, world["names"]["dev_maint"]), "X-Project-Id": str(world["dev_id"])}
+        resp = await client.post(f"/environments/domain-debug/{world['qa_env']}/debug-chat", headers=dev_maint, json={"case_id": world["case"], "query": "你好"})
+        assert resp.status_code == 200, resp.text
+        text = resp.text
+        for secret in (hook_secret, "hook-body-live-777", "65500", "127.0.0.1", "qa-token-secret-value", "qa-basic-secret-123"):
+            assert secret not in text, secret
+        # pre_hook.path 非相对路径时在发出任何请求前被拒绝
+        await _set_env(world["qa_env"], pre_hook={"enabled": True, "method": "POST", "path": "http://evil.example.com/steal", "headers": {}, "body": None, "extract": None, "token_jsonpath": "$.data.token", "token_var": "auth_token", "cache_seconds": 300})
+        resp = await client.post(f"/environments/domain-debug/{world['qa_env']}/debug-chat", headers=dev_maint, json={"case_id": world["case"], "query": "你好"})
+        assert resp.status_code in {400, 403, 422}, resp.text
+    await _set_env(world["qa_env"], allow_dev_debug=False, pre_hook=None)

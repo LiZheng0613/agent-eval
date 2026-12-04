@@ -16,10 +16,12 @@ from sqlalchemy.orm import selectinload
 
 from billing_qa.api.v1.environments import (
     _can_reveal_env_secret,
+    _env_secret_values,
     _get_env,
     _preview_query,
     _render_preview_request,
     _sanitize_headers,
+    _url_candidates,
 )
 from billing_qa.api.v1.serializers import env_to_out
 from billing_qa.core.audit import write_audit
@@ -31,11 +33,16 @@ from billing_qa.core.authz import (
     require_permission,
 )
 from billing_qa.core.context import CurrentUser, current_project_stage_var, current_project_var
-from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
-from billing_qa.core.net_guard import assert_url_allowed, assert_url_syntax
+from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed, assert_url_syntax
 from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.secret_masker import mask_mapping, mask_pre_hook
+from billing_qa.core.secret_masker import (
+    is_placeholder,
+    mask_mapping,
+    mask_nested,
+    mask_pre_hook,
+    merge_placeholders,
+)
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db, temporary_bypass_rls
 from billing_qa.models.environment import Environment, EnvironmentVariable
@@ -191,22 +198,10 @@ async def domain_debug_chat(
         raise NotFoundError("调试用例不存在或不属于当前 DEV 项目")
     ctx = EnvContext.from_orm(env)
     # 铁律 2：严禁查看 / 编辑 QA 配置与任何密钥——所有已知密钥值全部脱敏
-    secret_values: set[str] = set()
-    for item in env.variables:
-        if item.is_secret:
-            plain = decrypt_value(item.value_encrypted)
-            if plain:
-                secret_values.add(plain)
-    for key in ("password_encrypted",):
-        if (env.basic_auth or {}).get(key):
-            plain = decrypt_value(env.basic_auth[key])
-            if plain:
-                secret_values.add(plain)
-    for key in ("client_key_encrypted", "key_password_encrypted", "ca_cert_encrypted", "client_cert_encrypted"):
-        if (env.mtls or {}).get(key):
-            plain = decrypt_value(env.mtls[key])
-            if plain:
-                secret_values.add(plain)
+    secret_values: set[str] = _env_secret_values(env)
+    # QA 内网地址（host / netloc / 完整 URL）同样不得出现在响应中
+    for candidate in _url_candidates(ctx.base_url):
+        secret_values.add(candidate)
     case_vars = normalize_request_variables(case.request_variables) or {}
     mode = resolve_session_mode(ctx.session_mode)
     query = (payload.query or "").strip() or _preview_query(case)
@@ -214,12 +209,15 @@ async def domain_debug_chat(
         raise ValidationError("调试消息内容不能为空")
     session_id = init_session_id(mode, None)
     headers, body, _, _ = _render_preview_request(ctx, case_vars, query, session_id, mask_keys={item.key for item in env.variables if item.is_secret})
-    request_preview = {
-        "method": ctx.api_method,
-        "url": "***" if ctx.chat_url else ctx.chat_url,
-        "headers": _sanitize_headers({str(k): str(v) for k, v in (headers or {}).items()}),
-        "body": body,
-    }
+    request_preview = redact_secrets(
+        {
+            "method": ctx.api_method,
+            "url": "***" if ctx.chat_url else ctx.chat_url,
+            "headers": _sanitize_headers({str(k): str(v) for k, v in (headers or {}).items()}),
+            "body": body,
+        },
+        secret_values,
+    )
     write_audit(
         db,
         project_id=current_project_var.get().id if current_project_var.get() else None,
@@ -233,6 +231,8 @@ async def domain_debug_chat(
     await db.commit()
     await db.rollback()
     await assert_url_allowed(ctx.base_url, field="base_url")
+    # 前置接口路径必须是相对路径，禁止借 pre_hook 把代理请求发往其他主机
+    assert_relative_path((ctx.pre_hook or {}).get("path") if isinstance(ctx.pre_hook, dict) else None, field="pre_hook.path")
     adapter = TargetApiAdapter(ctx)
     result: Any = None
     ok = True
@@ -251,6 +251,8 @@ async def domain_debug_chat(
         finally:
             adapter.close()
     latency = result.latency_ms if result is not None else None
+    # 错误信息可能回显目标地址 / 模板变量值，统一脱敏
+    message = str(redact_secrets(message, secret_values))
     return redact_secrets(
         EnvDebugChatResult(
             ok=ok,
@@ -292,12 +294,7 @@ async def domain_templates(
                 select(Environment)
                 .where(
                     Environment.project_id.in_([item.id for item in siblings]),
-                    Environment.is_active.is_(True),
-                    Environment.is_archived.is_(False),
-                    or_(
-                        Environment.visibility == "SHARED",
-                        and_(Environment.visibility == "PERSONAL", Environment.share_template_in_domain.is_(True)),
-                    ),
+                    _visible_template_condition(),
                 )
                 .order_by(Environment.id)
             )
@@ -342,12 +339,76 @@ class SyncProtocolRequest(BaseModel):
 
 
 def _protocol_payload(source: Environment) -> dict[str, Any]:
+    """对端协议字段的脱敏副本：仅保留 ``{{var}}`` 占位符与非敏感结构，敏感字面量一律置为 ``***``。
+
+    ``headers_template`` 经 ``mask_mapping``、``pre_hook`` 经 ``mask_pre_hook``、``body_template``
+    经 ``mask_nested`` 处理：敏感键名（Authorization / token / password / cookie ...）下的明文值
+    全部剥离为占位符，由克隆方填入本阶段凭据；非敏感协议结构原样保留。
+    """
     data = {field: getattr(source, field) for field in _PROTOCOL_FIELDS}
-    data["pre_hook"] = copy.deepcopy(source.pre_hook) if isinstance(source.pre_hook, dict) else None
-    data["headers_template"] = copy.deepcopy(source.headers_template)
-    data["body_template"] = copy.deepcopy(source.body_template)
+    data["pre_hook"] = mask_pre_hook(copy.deepcopy(source.pre_hook)) if isinstance(source.pre_hook, dict) else None
+    data["headers_template"] = mask_mapping(copy.deepcopy(source.headers_template))
+    data["body_template"] = mask_nested(copy.deepcopy(source.body_template))
     data["extractors"] = copy.deepcopy(source.extractors)
     return data
+
+
+def _strip_masked_placeholders(value: Any) -> Any:
+    """新建克隆时把 ``***`` 占位符彻底剥离（不把星号写进新环境）。"""
+    if isinstance(value, dict):
+        return {key: _strip_masked_placeholders(item) for key, item in value.items() if not is_placeholder(item)}
+    if isinstance(value, list):
+        return [_strip_masked_placeholders(item) for item in value]
+    return value
+
+
+def _merge_pre_hook_placeholders(incoming: Any, existing: Any) -> Any:
+    """协议同步时 pre_hook 的 headers / body 中 ``***`` 占位符沿用本环境原值；无原值则剥离。"""
+    if not isinstance(incoming, dict):
+        return incoming
+    merged = dict(incoming)
+    base = existing if isinstance(existing, dict) else {}
+    merged["headers"] = _strip_masked_placeholders(merge_placeholders(incoming.get("headers") or {}, base.get("headers") or {}))
+    merged["body"] = _strip_masked_placeholders(merge_placeholders(incoming.get("body"), base.get("body")))
+    return merged
+
+
+def _visible_template_condition():
+    """可作为对端协议模板的环境：活跃，且为 SHARED 或显式勾选共享的 PERSONAL。"""
+    return and_(
+        Environment.is_active.is_(True),
+        Environment.is_archived.is_(False),
+        or_(
+            Environment.visibility == "SHARED",
+            and_(Environment.visibility == "PERSONAL", Environment.share_template_in_domain.is_(True)),
+        ),
+    )
+
+
+async def _load_cross_stage_template(
+    db: AsyncSession, template_id: int, siblings: list[Project]
+) -> tuple[dict[str, Any], list[tuple[str, str | None, bool]]]:
+    """加载同域对端的脱敏协议模板（封堵私有 PERSONAL 环境 IDOR：非共享个人环境一律 404）。
+
+    返回 ``(脱敏协议字段, [(变量名, 描述, 是否密钥), ...])``。
+    """
+    async with temporary_bypass_rls(db):
+        source = (
+            await db.execute(
+                select(Environment)
+                .options(selectinload(Environment.variables))
+                .where(
+                    Environment.id == template_id,
+                    Environment.project_id.in_([item.id for item in siblings] or [-1]),
+                    _visible_template_condition(),
+                )
+            )
+        ).scalar_one_or_none()
+        if source is None:
+            raise NotFoundError("协议模板不存在或不属于同域对端")
+        protocol = _protocol_payload(source)
+        variable_keys = [(item.key, item.description, bool(item.is_secret)) for item in source.variables]
+    return protocol, variable_keys
 
 
 @router.post("/clone-template", response_model=EnvironmentOut, status_code=201, summary="从对端脱敏模板克隆新建环境")
@@ -361,22 +422,7 @@ async def clone_environment_template(
     if project is None:
         raise ValidationError("缺少项目上下文")
     siblings = await _sibling_projects(db, project.domain_id, project.id)
-    async with temporary_bypass_rls(db):
-        source = (
-            await db.execute(
-                select(Environment)
-                .options(selectinload(Environment.variables))
-                .where(
-                    Environment.id == payload.template_id,
-                    Environment.project_id.in_([item.id for item in siblings] or [-1]),
-                    Environment.is_archived.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
-        if source is None:
-            raise NotFoundError("协议模板不存在或不属于同域对端")
-        protocol = _protocol_payload(source)
-        variable_keys = [(item.key, item.description, item.is_secret) for item in source.variables]
+    protocol, variable_keys = await _load_cross_stage_template(db, payload.template_id, siblings)
     exists = (
         await db.execute(select(Environment.id).where(Environment.code == payload.code, Environment.project_id == project.id))
     ).scalar_one_or_none()
@@ -388,14 +434,26 @@ async def clone_environment_template(
             raise ValidationError("base_url 必须以 http:// 或 https:// 开头")
         base_url = base_url.rstrip("/")
         assert_url_syntax(base_url, field="base_url")
+    stage = (project.stage or "").upper()
+    can_manage_shared = "env:manage_shared" in effective_permissions(user)
+    # QA 阶段：无 env:manage_shared 的调用方不得借克隆创建 / 翻转为 SHARED 环境（P0-05）
+    shared = stage == "QA" and can_manage_shared
+    protocol["headers_template"] = _strip_masked_placeholders(protocol.get("headers_template"))
+    if isinstance(protocol.get("pre_hook"), dict):
+        hook = dict(protocol["pre_hook"])
+        hook["headers"] = _strip_masked_placeholders(hook.get("headers") or {})
+        hook["body"] = _strip_masked_placeholders(hook.get("body"))
+        protocol["pre_hook"] = hook
     env = Environment(
         code=payload.code,
         name=payload.name,
         description=payload.description,
         base_url=base_url,
         **protocol,
-        visibility="PERSONAL" if (project.stage or "").upper() == "DEV" else "SHARED",
-        owner_user_id=user.id if (project.stage or "").upper() == "DEV" else None,
+        visibility="SHARED" if shared else "PERSONAL",
+        owner_user_id=None if shared else user.id,
+        allow_dev_debug=False,
+        share_template_in_domain=False,
         # 强制清空：basic_auth=None / mtls=None（默认），headers_template / pre_hook 仅保留脱敏占位
         basic_auth=None,
         mtls=None,
@@ -429,33 +487,27 @@ async def sync_environment_protocol(
     project = current_project_var.get()
     if project is None:
         raise ValidationError("缺少项目上下文")
+    # 仅本人 / 超管可同步协议；项目负责人对他人的 PERSONAL 环境不得写入
     env = await _get_env(db, env_id, user, write=True)
     siblings = await _sibling_projects(db, project.domain_id, project.id)
-    async with temporary_bypass_rls(db):
-        source = (
-            await db.execute(
-                select(Environment)
-                .where(
-                    Environment.id == payload.template_id,
-                    Environment.project_id.in_([item.id for item in siblings] or [-1]),
-                    Environment.is_archived.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
-        if source is None:
-            raise NotFoundError("协议模板不存在或不属于同域对端")
-        protocol = _protocol_payload(source)
-    kept = {
-        "base_url": env.base_url,
-        "basic_auth": env.basic_auth,
-        "mtls": env.mtls,
-        "variables": [(item.key, item.value_encrypted, item.is_secret) for item in env.variables],
+    protocol, _variable_keys = await _load_cross_stage_template(db, payload.template_id, siblings)
+    kept_base_url = env.base_url
+    kept_basic_auth = env.basic_auth
+    kept_mtls = env.mtls
+    # 仅覆写协议结构字段；完整保留本阶段既有 base_url / BasicAuth / mTLS / 加密变量，
+    # 且源端脱敏占位符（***）不得覆盖或清掉本环境原有凭证（merge_placeholders）。
+    merged_protocol = {
+        "headers_template": _strip_masked_placeholders(merge_placeholders(protocol.get("headers_template"), env.headers_template)),
+        "pre_hook": _merge_pre_hook_placeholders(protocol.get("pre_hook"), env.pre_hook),
+        "body_template": merge_placeholders(protocol.get("body_template"), env.body_template),
     }
     for field, value in protocol.items():
+        setattr(env, field, copy.deepcopy(value))
+    for field, value in merged_protocol.items():
         setattr(env, field, value)
-    env.base_url = kept["base_url"]
-    env.basic_auth = kept["basic_auth"]
-    env.mtls = kept["mtls"]
+    env.base_url = kept_base_url
+    env.basic_auth = kept_basic_auth
+    env.mtls = kept_mtls
     write_audit(
         db,
         project_id=project.id,

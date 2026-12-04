@@ -207,6 +207,9 @@ class EnvironmentBase(BaseModel):
 class EnvironmentCreate(EnvironmentBase):
     variables: list[EnvVariableIn] = Field(default_factory=list)
     visibility: Literal["SHARED", "PERSONAL"] | None = None
+    # ARCH-001 §4.4 环境跨阶段协作双通道开关（服务端按阶段 / 权限强校验）
+    allow_dev_debug: bool = False
+    share_template_in_domain: bool = False
 
     @field_validator("variables")
     @classmethod
