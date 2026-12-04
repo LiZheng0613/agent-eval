@@ -905,6 +905,16 @@ async def create_domain_registration(
     ).scalar_one_or_none()
     if exists is not None:
         raise ConflictError("业务域编码已存在")
+    pending_same = (
+        await db.execute(
+            select(DomainRegistrationRequest.id).where(
+                DomainRegistrationRequest.domain_code == code,
+                DomainRegistrationRequest.status == "PENDING",
+            )
+        )
+    ).scalar_one_or_none()
+    if pending_same is not None:
+        raise ConflictError("已有同编码的待审批注册申请")
     row = DomainRegistrationRequest(
         domain_code=code,
         domain_name=domain_name.strip()[:128],

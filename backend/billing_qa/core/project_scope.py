@@ -124,6 +124,8 @@ async def compute_domain_permissions(
     db: AsyncSession, user: CurrentUser, domain_id: int
 ) -> frozenset[str]:
     """用户在指定业务域的域级治理权限（仅 DOMAIN 作用域权限码；PAT 恒为空）。"""
+    from billing_qa.core.authz import is_platform_admin
+
     if user.is_pat:
         return frozenset()
     if is_platform_admin(user):
