@@ -4,6 +4,7 @@ import { getToken } from './api/client'
 import { useAuthStore } from './stores/auth'
 import { useWorkspaceStore } from './stores/workspace'
 import { APP_NAME, buildDocumentTitle } from './utils/branding'
+import { firstAccessiblePath as resolveFirstAccessiblePath } from './utils/accessibleRoute'
 
 const projectRoutes: RouteRecordRaw[] = [
   {
@@ -219,28 +220,12 @@ export const router = createRouter({
   },
 })
 
-export function firstAccessiblePath(auth: ReturnType<typeof useAuthStore>): string {
-  if (auth.can('dashboard:read')) return '/'
-  if (auth.can('task:read')) return '/tasks'
-  if (auth.can('case:read')) return '/cases'
-  if (auth.can('prompt:read')) return '/prompts'
-  if (
-    auth.canAny([
-      'stats:read',
-      'candidate:read',
-      'grader:run',
-      'caliber:read',
-      'capability:read',
-    ])
-  ) {
-    return '/ops'
-  }
-  if (auth.can('user:read')) return '/admin/users'
-  if (auth.can('role:read')) return '/admin/roles'
-  if (auth.can('audit:read')) return '/admin/audit'
-  if (auth.canAny(['environment:read', 'model:read', 'maintenance:read'])) return '/settings'
-  // 纯项目成员可能只有项目级权限：交给根路由按当前项目重定向，而不是直接 403。
-  return '/'
+export function firstAccessiblePath(
+  auth: ReturnType<typeof useAuthStore>,
+  workspace?: Pick<ReturnType<typeof useWorkspaceStore>, 'can'> | null,
+): string {
+  // R2 FINAL-05：纯函数实现见 utils/accessibleRoute.ts（同时参考平台级与项目级权限）
+  return resolveFirstAccessiblePath(auth, workspace)
 }
 
 router.beforeEach(async (to) => {

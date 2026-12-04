@@ -39,6 +39,7 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const router = useRouter()
 const toast = useToastStore()
@@ -337,23 +338,26 @@ async function loadOptions(): Promise<void> {
   }
 }
 
-let casesLoadSeq = 0
+const casesLatest = useLatestRequest()
 
 async function loadCases(): Promise<boolean> {
-  const seq = ++casesLoadSeq
+  const run = casesLatest.begin()
   loading.value = true
   try {
-    const pageData = await api.cases.list({
-      page: page.value,
-      page_size: pageSize.value,
-      keyword: keyword.value.trim() || undefined,
-      tag: tag.value.trim() || undefined,
-      case_type: caseType.value || undefined,
-      status: status.value || undefined,
-      grading_mode: gradingMode.value || undefined,
-      review_status: reviewStatus.value || undefined,
-    })
-    if (seq !== casesLoadSeq) return false
+    const pageData = await api.cases.list(
+      {
+        page: page.value,
+        page_size: pageSize.value,
+        keyword: keyword.value.trim() || undefined,
+        tag: tag.value.trim() || undefined,
+        case_type: caseType.value || undefined,
+        status: status.value || undefined,
+        grading_mode: gradingMode.value || undefined,
+        review_status: reviewStatus.value || undefined,
+      },
+      run.signal,
+    )
+    if (!run.isLatest()) return false
     cases.value = pageData.items
     total.value = pageData.total
     if (cases.value.length === 0 && page.value > 1) {
@@ -362,11 +366,11 @@ async function loadCases(): Promise<boolean> {
     }
     return true
   } catch (exc) {
-    if (seq !== casesLoadSeq) return false
+    if (!run.isLatest() || isAbortError(exc)) return false
     toast.error(errorMessage(exc))
     return false
   } finally {
-    if (seq === casesLoadSeq) loading.value = false
+    if (run.isLatest()) loading.value = false
   }
 }
 

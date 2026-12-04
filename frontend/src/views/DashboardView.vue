@@ -33,6 +33,7 @@ import DashboardTrendChart from './components/DashboardTrendChart.vue'
 import DashboardEnvTrendChart from './components/DashboardEnvTrendChart.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const router = useRouter()
 const toast = useToastStore()
@@ -920,6 +921,8 @@ function reportError(exc: unknown): void {
   toast.error(errorMessage(exc))
 }
 
+const dashboardLatest = useLatestRequest()
+
 async function load(silent = false, dynamicOnly = false): Promise<boolean> {
   if (silent && loadInFlight) return true
   lastLoadAt = Date.now()
@@ -929,6 +932,7 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
   const refreshDicts = !dynamicOnly || Date.now() - lastDictLoadAt > DICT_REFRESH_MS
   if (refreshDicts) lastDictLoadAt = Date.now()
   loadInFlight = true
+  const run = dashboardLatest.begin()
   try {
     // 按当前用户权限裁剪请求：无权限的板块直接不请求（避免 403 刷屏）；
     // 各板块独立容错，单个接口失败不再拖垮整个大盘。
@@ -947,14 +951,16 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
 
     guard('case:read', async () => {
       const [allCases, activeCases] = await Promise.all([
-        api.cases.list({ page: 1, page_size: 1 }),
-        api.cases.list({ page: 1, page_size: 1, status: 'ACTIVE' }),
+        api.cases.list({ page: 1, page_size: 1 }, run.signal),
+        api.cases.list({ page: 1, page_size: 1, status: 'ACTIVE' }, run.signal),
       ])
+      if (!run.isLatest()) return
       caseTotal.value = allCases.total
       activeCaseTotal.value = activeCases.total
     })
     guard('task:read', async () => {
-      const taskPage = await api.tasks.list({ page_size: 50, include_runs: true })
+      const taskPage = await api.tasks.list({ page_size: 50, include_runs: true }, run.signal)
+      if (!run.isLatest()) return
       tasks.value = taskPage.items
     })
     guard('execution:read', async () => {
@@ -969,9 +975,10 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
     })
     guard('execution:read', async () => {
       const [execPage, failedPage] = await Promise.all([
-        api.executions.list({ page_size: 50 }),
-        api.executions.list({ pass_flag: false, hours: 24, page_size: 50 }),
+        api.executions.list({ page_size: 50 }, run.signal),
+        api.executions.list({ pass_flag: false, hours: 24, page_size: 50 }, run.signal),
       ])
+      if (!run.isLatest()) return
       recentExecutions.value = execPage.items
       failedExecutions.value = failedPage.items
       executionTotal.value = execPage.total
@@ -979,19 +986,26 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
     guard(
       'environment:read',
       async () => {
-        const envPage = await api.environments.list({ page_size: 100 })
+        const envPage = await api.environments.list({ page_size: 100 }, run.signal)
+        if (!run.isLatest()) return
         environments.value = envPage.items
       },
       { skipOnAutoRefresh: true },
     )
     guard('prompt:read', async () => {
-      promptTotal.value = (await api.prompts.list({ page: 1, page_size: 1 })).total
+      const promptPage = await api.prompts.list({ page: 1, page_size: 1 }, run.signal)
+      if (!run.isLatest()) return
+      promptTotal.value = promptPage.total
     })
     guard('model:read', async () => {
-      modelTotal.value = (await api.models.list({ page: 1, page_size: 1 })).total
+      const modelPage = await api.models.list({ page: 1, page_size: 1 }, run.signal)
+      if (!run.isLatest()) return
+      modelTotal.value = modelPage.total
     })
     guard('stats:read', async () => {
-      opsOverview.value = await api.stats.overview()
+      const overviewData = await api.stats.overview(undefined, run.signal)
+      if (!run.isLatest()) return
+      opsOverview.value = overviewData
     })
     guard('candidate:read', async () => {
       candidatePending.value = (
@@ -1024,7 +1038,11 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
     })
 
     const results = await Promise.allSettled(jobs)
-    const failed = results.filter((item) => item.status === 'rejected')
+    // R2 FINAL-38：被更新请求主动取消的板块不算失败，交由最新请求负责渲染
+    const failed = results.filter(
+      (item) => item.status === 'rejected' && !isAbortError(item.reason),
+    )
+    if (!run.isLatest()) return failed.length === 0
     if (failed.length && !silent) {
       const first = failed[0]
       reportError(first.status === 'rejected' ? first.reason : null)
@@ -1034,32 +1052,32 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
     return failed.length === 0
   } finally {
     loadInFlight = false
-    if (!silent) loading.value = false
+    if (run.isLatest() && !silent) loading.value = false
   }
 }
 
-let envSummarySeq = 0
+const envSummaryLatest = useLatestRequest()
 
 async function loadEnvironmentSummary(force = false): Promise<boolean> {
   if (!canExecution.value) return true
   const key = String(envDays.value)
   if (!force && envLoadedKey === key && envSummary.value) return true
-  const seq = ++envSummarySeq
+  const run = envSummaryLatest.begin()
   envLoading.value = true
   try {
     const summary = await api.executions.environmentSummary({ days: envDays.value })
-    if (seq !== envSummarySeq) return false
+    if (!run.isLatest()) return false
     envSummary.value = summary
     envError.value = false
     envLoadedKey = key
     return true
-  } catch {
-    if (seq !== envSummarySeq) return false
+  } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc)) return false
     // 环境对比是独立板块，失败只降级本视图，不影响质量总览。
     envError.value = true
     return false
   } finally {
-    if (seq === envSummarySeq) envLoading.value = false
+    if (run.isLatest()) envLoading.value = false
   }
 }
 

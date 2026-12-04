@@ -4,12 +4,15 @@ import { useRouter } from 'vue-router'
 import { api } from '../api'
 import { firstAccessiblePath } from '../router'
 import { useAuthStore } from '../stores/auth'
+import { useWorkspaceStore } from '../stores/workspace'
 
 const router = useRouter()
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 
 const roles = computed(() => (auth.roles.length ? auth.roles.join(' / ') : '未加载'))
-const homePath = computed(() => firstAccessiblePath(auth))
+// R2 FINAL-05：结合项目级权限计算可落地首页，避免纯项目成员反复回到 403
+const homePath = computed(() => firstAccessiblePath(auth, workspace))
 
 function relogin(): void {
   void api.logout().catch(() => undefined)

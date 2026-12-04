@@ -42,6 +42,7 @@ import {
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 interface StatCard {
   label: string
@@ -105,7 +106,7 @@ const loading = ref(true)
 const loadError = ref('')
 const saving = ref(false)
 // 刷新序号：快速切换用例时丢弃过期响应，避免旧数据覆盖新用例。
-let refreshSeq = 0
+const detailLatest = useLatestRequest()
 let lastLoadAt = 0
 
 const drawerOpen = ref(false)
@@ -451,7 +452,7 @@ async function refresh(): Promise<void> {
     loadError.value = '用例不存在或已删除'
     return
   }
-  const seq = ++refreshSeq
+  const run = detailLatest.begin()
   lastLoadAt = Date.now()
   loading.value = true
   loadError.value = ''
@@ -460,7 +461,7 @@ async function refresh(): Promise<void> {
     // 被不必要地串行挡了一跳）。
     const [detailResult, trendResult, executionResult, revisionResult] =
       await Promise.allSettled([
-        api.cases.get(caseId.value),
+        api.cases.get(caseId.value, run.signal),
         api.cases.trend(caseId.value),
         api.cases.executions(caseId.value, {
           page: executionPage.value,
@@ -468,7 +469,7 @@ async function refresh(): Promise<void> {
         }),
         api.cases.revisions(caseId.value),
       ])
-    if (seq !== refreshSeq) return
+    if (!run.isLatest()) return
     if (detailResult.status === 'rejected') throw detailResult.reason
     item.value = detailResult.value
     trend.value = trendResult.status === 'fulfilled' ? trendResult.value : null
@@ -482,7 +483,7 @@ async function refresh(): Promise<void> {
     revisions.value = revisionResult.status === 'fulfilled' ? revisionResult.value : []
     applyRouteAction()
   } catch (exc) {
-    if (seq !== refreshSeq) return
+    if (!run.isLatest() || isAbortError(exc)) return
     item.value = null
     executions.value = []
     revisions.value = []
@@ -490,7 +491,7 @@ async function refresh(): Promise<void> {
     loadError.value = errorMessage(exc)
     toast.error(loadError.value)
   } finally {
-    if (seq === refreshSeq) loading.value = false
+    if (run.isLatest()) loading.value = false
   }
 }
 

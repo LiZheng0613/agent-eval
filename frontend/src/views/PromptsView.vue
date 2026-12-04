@@ -29,6 +29,7 @@ import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToastStore()
 const auth = useAuthStore()
@@ -216,19 +217,26 @@ async function loadModels(): Promise<void> {
   }
 }
 
+const templatesLatest = useLatestRequest()
+
 async function loadTemplates(): Promise<boolean> {
+  const run = templatesLatest.begin()
   loadingList.value = true
   try {
-    const page = await api.prompts.list({
-      page_size: 200,
-      template_type: (typeFilter.value || undefined) as
-        | 'USER_SIMULATOR'
-        | 'LLM_JUDGE'
-        | 'CASE_AUTHOR'
-        | 'SELF_CHECK'
-        | undefined,
-      keyword: keyword.value.trim() || undefined,
-    })
+    const page = await api.prompts.list(
+      {
+        page_size: 200,
+        template_type: (typeFilter.value || undefined) as
+          | 'USER_SIMULATOR'
+          | 'LLM_JUDGE'
+          | 'CASE_AUTHOR'
+          | 'SELF_CHECK'
+          | undefined,
+        keyword: keyword.value.trim() || undefined,
+      },
+      run.signal,
+    )
+    if (!run.isLatest()) return false
     templates.value = page.items
     const stillExists = page.items.some((item) => item.id === selectedId.value)
     if (!stillExists) {
@@ -239,10 +247,11 @@ async function loadTemplates(): Promise<boolean> {
     }
     return true
   } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc)) return false
     toast.error(errorMessage(exc))
     return false
   } finally {
-    loadingList.value = false
+    if (run.isLatest()) loadingList.value = false
   }
 }
 
@@ -250,21 +259,21 @@ async function refreshTemplates(): Promise<void> {
   if (await loadTemplates()) toast.success('刷新成功')
 }
 
-let detailLoadSeq = 0
+const detailLatest = useLatestRequest()
 
 async function loadDetail(templateId: number): Promise<void> {
-  const seq = ++detailLoadSeq
+  const run = detailLatest.begin()
   loadingDetail.value = true
   try {
     const fetched = await api.prompts.get(templateId)
-    if (seq !== detailLoadSeq) return
+    if (!run.isLatest()) return
     detail.value = fetched
   } catch (exc) {
-    if (seq !== detailLoadSeq) return
+    if (!run.isLatest() || isAbortError(exc)) return
     toast.error(errorMessage(exc))
     detail.value = null
   } finally {
-    if (seq === detailLoadSeq) loadingDetail.value = false
+    if (run.isLatest()) loadingDetail.value = false
   }
 }
 
