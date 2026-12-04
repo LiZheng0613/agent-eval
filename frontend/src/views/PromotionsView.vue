@@ -17,6 +17,7 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useConfirm } from '../composables/useConfirm'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const router = useRouter()
 const toast = useToastStore()
@@ -100,21 +101,30 @@ function evidenceValue(key: string): string {
   return typeof value === 'string' ? value : String(value)
 }
 
+const promotionsLatest = useLatestRequest()
+
 async function loadPromotions(): Promise<void> {
+  // R2 FINAL-38：切换筛选/分页时取消上一次未完成请求，只渲染最新结果
+  const run = promotionsLatest.begin()
   loading.value = true
   try {
-    const data = await api.caseFlow.promotions({
-      status: statusFilter.value || undefined,
-      box: box.value,
-      page: page.value,
-      page_size: PAGE_SIZE,
-    })
+    const data = await api.caseFlow.promotions(
+      {
+        status: statusFilter.value || undefined,
+        box: box.value,
+        page: page.value,
+        page_size: PAGE_SIZE,
+      },
+      run.signal,
+    )
+    if (!run.isLatest()) return
     rows.value = data.items
     total.value = data.total
   } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc)) return
     toast.error(errorMessage(exc))
   } finally {
-    loading.value = false
+    if (run.isLatest()) loading.value = false
   }
 }
 

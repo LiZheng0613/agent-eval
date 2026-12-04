@@ -32,8 +32,7 @@ from billing_qa.models.environment import Environment
 from billing_qa.services.adapter.extraction import ExtractionContext, is_extraction_spec
 from billing_qa.services.adapter.extractor import (
     DEFAULT_EXTRACTORS,
-    extract_all_traced,
-    extract_final_answer,
+    extract_response,
     extract_value,
 )
 from billing_qa.services.adapter.renderer import format_history, render_structure
@@ -477,10 +476,8 @@ class TargetApiAdapter:
                             frames=sse_result.frames,
                             content=sse_result.content,
                         )
-                        final_answer = extract_final_answer(
-                            extraction_context, self.env.extractors
-                        )
-                        extracted, extraction_trace = extract_all_traced(
+                        # R2 FINAL-23：大报文的 JSONPath 提取卸载到线程池，超大报文直接回退聚合文本
+                        final_answer, extracted, extraction_trace = await extract_response(
                             extraction_context, self.env.extractors
                         )
                         return TargetResponse(
@@ -521,8 +518,7 @@ class TargetApiAdapter:
                                 retryable=True,
                             ) from None
                         payload = {"content": decoded}
-                    final_answer = extract_final_answer(payload, self.env.extractors)
-                    extracted, extraction_trace = extract_all_traced(
+                    final_answer, extracted, extraction_trace = await extract_response(
                         payload, self.env.extractors
                     )
                     answer_spec = (self.env.extractors or {}).get("final_answer")

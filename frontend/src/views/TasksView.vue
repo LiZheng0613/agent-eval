@@ -26,6 +26,7 @@ import {
 import { useToastStore } from '../stores/toast'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
@@ -88,24 +89,28 @@ const hasFilter = computed(() =>
 // 启动/终止等操作后列表会主动刷新，因此无需定时轮询。
 // 列表进度由 WebSocket 推送，不再定时轮询。
 let searchTimer: number | null = null
-let requestSeq = 0
+const tasksLatest = useLatestRequest()
 let followUpTimer: number | null = null
 let liveReloadTimer: number | null = null
 let lastLoadAt = 0
 
 async function load(silent = false): Promise<boolean> {
-  const seq = ++requestSeq
+  // R2 FINAL-38：既有请求序号守卫平滑统一到 useLatestRequest（同时取消上一次在途请求）
+  const run = tasksLatest.begin()
   lastLoadAt = Date.now()
   if (!silent) loading.value = true
   try {
-    const data = await api.tasks.list({
-      page: page.value,
-      page_size: pageSize.value,
-      keyword: keyword.value.trim() || undefined,
-      status: statusFilter.value || undefined,
-      schedule_type: scheduleFilter.value || undefined,
-    })
-    if (seq !== requestSeq) return false
+    const data = await api.tasks.list(
+      {
+        page: page.value,
+        page_size: pageSize.value,
+        keyword: keyword.value.trim() || undefined,
+        status: statusFilter.value || undefined,
+        schedule_type: scheduleFilter.value || undefined,
+      },
+      run.signal,
+    )
+    if (!run.isLatest()) return false
     tasks.value = data.items
     total.value = data.total
     if (page.value > 1 && data.items.length === 0 && data.total > 0) {
@@ -114,10 +119,10 @@ async function load(silent = false): Promise<boolean> {
     }
     return true
   } catch (exc) {
-    if (seq === requestSeq && !silent) toast.error(errorMessage(exc))
+    if (run.isLatest() && !silent && !isAbortError(exc)) toast.error(errorMessage(exc))
     return false
   } finally {
-    if (seq === requestSeq && !silent) loading.value = false
+    if (run.isLatest() && !silent) loading.value = false
   }
 }
 
@@ -354,8 +359,14 @@ function openCreate(): void {
   showCreate.value = true
 }
 
-function openCopy(task: BatchTask): void {
-  copySource.value = task
+async function openCopy(task: BatchTask): Promise<void> {
+  // R2 FINAL-20：列表接口默认不再返回完整 case_ids（载荷瘦身），复制任务前拉取详情
+  try {
+    copySource.value = await api.tasks.get(task.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+    return
+  }
   showCreate.value = true
 }
 

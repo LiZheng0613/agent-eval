@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
 from billing_qa.core.crypto import encrypt_value
+from billing_qa.core.logging import get_logger
 from billing_qa.core.security import hash_password
 from billing_qa.db.base import now
 from billing_qa.db.seed import extract_variables
@@ -58,6 +59,8 @@ from billing_qa.services.grading.mutants import run_mutants
 from billing_qa.services.revision.refs import refresh_template_refs
 from billing_qa.services.revision.snapshot import SNAPSHOT_FIELDS, build_snapshot
 from mock_servers.capability_api import build_capability_result
+
+logger = get_logger(__name__)
 
 DEMO_ENV_CODE = "QA-MOCK"
 DEMO_JSON_ENV_CODE = "QA-MOCK-JSON"
@@ -3559,9 +3562,17 @@ async def _seed_prompt_versions(db: AsyncSession) -> None:
 
 
 async def _seed_demo_users(db: AsyncSession) -> None:
-    """内置平台成员 + 项目角色各配一个演示账号，完整展示两级 RBAC 与审计。"""
+    """内置平台成员 + 项目角色各配一个演示账号，完整展示两级 RBAC 与审计。
+
+    R2 FINAL-07/35：演示固定口令账号严禁在生产创建；``DEMO_ACCOUNTS_PASSWORD``
+    非空时覆盖全部演示账号口令（仅供内网演示环境自定义）。
+    """
     from billing_qa.models.workspace import Project, ProjectMember
 
+    if settings.is_production:
+        logger.warning("生产环境跳过演示账号创建（FINAL-35）")
+        return
+    override_password = (settings.demo_accounts_password or "").strip()
     roles = {
         role.code: role for role in (await db.execute(select(SysRole))).scalars().all()
     }
@@ -3592,7 +3603,7 @@ async def _seed_demo_users(db: AsyncSession) -> None:
                 display_name=spec["display_name"],
                 email=spec["email"],
                 phone=None,
-                password_hash=hash_password(spec["password"]),
+                password_hash=hash_password(override_password or spec["password"]),
                 status=status,
                 locked_until=locked_until,
                 must_change_password=False,

@@ -325,6 +325,33 @@ async def promote_retry_requests(
     stage = _stage_for_filter(stage_filter)
     promoted = 0
     stage_counts: dict[str, int] = {}
+    base_filters = [
+        CaseRetryRequest.status == "QUEUED",
+        BatchTask.status == TaskStatus.RUNNING.value,
+        BatchTask.control_state != ControlState.ABORTING.value,
+    ]
+    if stage != "ALL":
+        base_filters.append(Project.stage == stage)
+    if task_ids:
+        base_filters.append(CaseRetryRequest.task_id.in_(task_ids))
+
+    # R2 FINAL-18：先在不加锁的预览查询里拿到候选任务，锁外批量预检控制位（Redis），
+    # 行锁事务内只做 DB 读写，避免 Redis 抖动拖长 FOR UPDATE 持锁时间。
+    async with open_bypass_session() as db:
+        preview_task_ids = (
+            await db.execute(
+                select(CaseRetryRequest.task_id)
+                .join(BatchTask, CaseRetryRequest.task_id == BatchTask.id)
+                .join(Project, BatchTask.project_id == Project.id)
+                .where(*base_filters)
+                .distinct()
+                .limit(limit * 4)
+            )
+        ).scalars().all()
+    aborting_tasks = await _prefetch_aborting_tasks(
+        {int(item) for item in preview_task_ids if item is not None}
+    )
+
     async with open_bypass_session() as db:
         stmt = (
             select(
@@ -337,26 +364,17 @@ async def promote_retry_requests(
             )
             .join(BatchTask, CaseRetryRequest.task_id == BatchTask.id)
             .join(Project, BatchTask.project_id == Project.id)
-            .where(
-                CaseRetryRequest.status == "QUEUED",
-                BatchTask.status == TaskStatus.RUNNING.value,
-                BatchTask.control_state != ControlState.ABORTING.value,
-            )
+            .where(*base_filters)
             .order_by(CaseRetryRequest.id.asc())
             .with_for_update(of=CaseRetryRequest, skip_locked=True)
             .limit(limit)
         )
-        if stage != "ALL":
-            stmt = stmt.where(Project.stage == stage)
-        if task_ids:
-            stmt = stmt.where(CaseRetryRequest.task_id.in_(task_ids))
         rows = (await db.execute(stmt)).all()
         if not rows:
             return 0
 
         for request_id, task_id, case_id, _requested_by, project_id, _stage in rows:
-            state = await control_store.get_state(int(task_id))
-            if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
+            if int(task_id) in aborting_tasks:
                 await db.execute(
                     update(CaseRetryRequest)
                     .where(CaseRetryRequest.id == request_id)
@@ -572,32 +590,51 @@ async def reconcile_stale_retry_requests(*, limit: int = 200) -> int:
     return reconciled
 
 
+def _retry_limit_for(task: BatchTask, error_kind: str) -> int:
+    """按 batch_task 重试配置返回该错误类型允许的最大尝试次数（attempt_no 上限）。"""
+    kind = str(error_kind or "")
+    if kind == ERROR_KIND_ENV:
+        return max(
+            int(task.max_error_retries or 0) if task.retry_on_error else 0,
+            int(task.max_env_retries or 0) if task.retry_on_env_error else 0,
+        )
+    if task.retry_on_error and kind in RETRYABLE_ERROR_KINDS:
+        return int(task.max_error_retries or 0)
+    return 0
+
+
 async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
-    """按 batch_task 的重试配置决定是否为 ERROR 用例再入队一次 RETRY。"""
+    """按 batch_task 的重试配置决定是否为 ERROR 用例再入队一次 RETRY。
+
+    R2 FINAL-17：整段在 ``batch_task`` 行锁内完成，与 :func:`finalize_task` 串行化，
+    消除「执行终态已提交 → 另一 Worker 抢先把任务收口 COMPLETED 并派生下一轮 →
+    本 Worker 才插入 QUEUED 重试行」的跨事务窗口：
+
+    * 先拿到锁：重试行入队后 ``finalize_task`` 才能看到活跃行，不会提前收口；
+    * 后拿到锁且任务已被收口为 COMPLETED：入队重试行并把任务收敛回 RUNNING，
+      重试统计不丢失；ABORTED / FAILED 等终态不再追加自动重试。
+    """
+    if claim.task_id is None:
+        return False
+    reopened = False
+    # 锁外预读控制位（Redis IO 不进入行锁临界区），锁内再以 DB control_state 复核。
+    state = await control_store.get_state(claim.task_id)
     async with open_bypass_session() as db:
+        task = await _locked_task(db, claim.task_id)
+        if task is None or not task_is_run(task):
+            return False
+        if str(task.status) not in {TaskStatus.RUNNING.value, TaskStatus.COMPLETED.value}:
+            return False
         record = await db.scalar(
             select(ExecutionRecord).where(ExecutionRecord.id == claim.id)
         )
-        if record is None or claim.task_id is None:
+        if record is None or str(record.status) != ExecutionStatus.ERROR.value:
             return False
-        if str(record.status) != ExecutionStatus.ERROR.value:
-            return False
-        task = await db.get(BatchTask, claim.task_id)
-        if task is None:
-            return False
-        state = await control_store.get_state(task.id)
         if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
             return False
-        error_kind = str(record.error_kind or "")
-        if error_kind == ERROR_KIND_ENV:
-            limit = max(
-                int(task.max_error_retries or 0) if task.retry_on_error else 0,
-                int(task.max_env_retries or 0) if task.retry_on_env_error else 0,
-            )
-        elif task.retry_on_error and error_kind in RETRYABLE_ERROR_KINDS:
-            limit = int(task.max_error_retries or 0)
-        else:
-            limit = 0
+        if str(task.control_state or "") == ControlState.ABORTING.value:
+            return False
+        limit = _retry_limit_for(task, str(record.error_kind or ""))
         if limit <= 0 or int(claim.attempt_no) > limit:
             return False
 
@@ -623,7 +660,21 @@ async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
                 not_before=(now() + timedelta(seconds=backoff_seconds)) if backoff_seconds > 0 else None,
             )
         )
+        if str(task.status) == TaskStatus.COMPLETED.value:
+            # 收口先于重试判定：任务重新收敛回 RUNNING，交由重试行完成后再次收口。
+            task.status = TaskStatus.RUNNING.value
+            task.control_state = ControlState.RUNNING.value
+            task.finished_at = None
+            task.error_message = None
+            reopened = True
+            logger.warning(
+                "任务已被提前收口，自动重试入队后收敛回 RUNNING task=%s exec=%s",
+                claim.task_id,
+                claim.id,
+            )
         await db.commit()
+    if reopened:
+        await control_store.set_state(claim.task_id, ControlState.RUNNING.value)
     await control_store.wake_stage(stage or "ALL")
     if settings.inline_worker_enabled:
         inline_runner.start(claim.task_id, stage or "ALL")
@@ -721,6 +772,100 @@ async def _release_holder_slots(
         slots.remove(item)
 
 
+def _claim_candidates_stmt(
+    filters: list[Any],
+    project_ids: list[int],
+    *,
+    per_project_cap: int,
+    scan_limit: int,
+):
+    """构建 LATERAL 抢占候选查询（独立函数便于单测编译 SQL）。"""
+    projects = (
+        select(Project.id.label("pid"))
+        .where(Project.id.in_(project_ids))
+        .cte("claim_projects")
+    )
+    per_project = (
+        select(
+            ExecutionRecord.id.label("id"),
+            ExecutionRecord.project_id.label("pid"),
+            ExecutionRecord.task_id.label("task_id"),
+            func.row_number().over(order_by=ExecutionRecord.id.asc()).label("rn"),
+        )
+        .where(*filters, ExecutionRecord.project_id == projects.c.pid)
+        .order_by(ExecutionRecord.id.asc())
+        .limit(per_project_cap)
+        .lateral("claim_queue")
+    )
+    return (
+        select(per_project.c.id, per_project.c.pid, per_project.c.task_id, per_project.c.rn)
+        .select_from(projects.join(per_project, true()))
+        .order_by(per_project.c.rn.asc(), per_project.c.id.asc())
+        .limit(scan_limit)
+    )
+
+
+async def _claim_candidates(
+    db: AsyncSession,
+    filters: list[Any],
+    project_ids: list[int],
+    *,
+    per_project_cap: int,
+    scan_limit: int,
+) -> list[tuple[int, int, int | None]]:
+    """按项目公平取候选：对每个有 QUEUED 用例的项目 LATERAL 取前 N 条（R2 FINAL-19）。
+
+    旧实现对全量 QUEUED 行做 ``row_number() over (partition by project_id)``，
+    10,000+ 排队行时每 2s 轮询都要全量排序分区；新查询借助部分索引
+    ``ix_exec_claim_queue_project`` 让每个项目只读 N 行，成本与队列总量无关。
+    返回 ``(execution_id, project_id, task_id)``，按跨项目轮询顺序排列。
+    """
+    rows = (
+        await db.execute(
+            _claim_candidates_stmt(
+                filters,
+                project_ids,
+                per_project_cap=per_project_cap,
+                scan_limit=scan_limit,
+            )
+        )
+    ).all()
+    return [(int(row.id), int(row.pid), int(row.task_id) if row.task_id is not None else None) for row in rows]
+
+
+async def _prefetch_aborting_tasks(task_ids: set[int]) -> set[int]:
+    """锁外批量预检任务控制位：返回已带终止意图（ABORTING/ABORTED）的任务 ID。"""
+    aborting: set[int] = set()
+    for task_id in task_ids:
+        if task_id in aborting:
+            continue
+        state = await control_store.get_state(task_id)
+        if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
+            aborting.add(task_id)
+    return aborting
+
+
+async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
+    """把本 Worker 软抢占但最终未执行的行按围栏回滚为 QUEUED（R2 FINAL-18）。"""
+    if not execution_ids:
+        return
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id.in_(execution_ids),
+                ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                ExecutionRecord.claimed_by_worker_id == worker_id,
+            )
+            .values(
+                status=ExecutionStatus.QUEUED.value,
+                claimed_by_worker_id=None,
+                lease_until=None,
+            )
+        )
+        await db.commit()
+
+
 async def claim_batch(
     worker_id: str,
     *,
@@ -728,7 +873,12 @@ async def claim_batch(
     limit: int = 1,
     task_ids: list[int] | None = None,
 ) -> list[ClaimedCase]:
-    """原子抢占 QUEUED 用例；抢占后立即提交，执行阶段使用项目作用域会话。"""
+    """原子抢占 QUEUED 用例；抢占后立即提交，执行阶段使用项目作用域会话。
+
+    R2 FINAL-18：Redis 控制位预检与并发槽位申请全部移出 ``FOR UPDATE SKIP LOCKED``
+    临界区。行锁事务内只做「锁定候选 → 标记 RUNNING → 提交」两条 SQL，持锁时间
+    不再受 Redis 抖动影响；槽位申请失败的行在锁外按围栏回滚为 QUEUED。
+    """
     if limit <= 0:
         return []
     stage = _stage_for_filter(stage_filter)
@@ -777,36 +927,40 @@ async def claim_batch(
         else:
             filters.append(ExecutionRecord.environment_id.is_(None))
 
-        # 按项目公平抢占：先用窗口函数为每个活跃项目取前 N 条，再对候选 ID 加锁，
-        # 消除单租户大批量入队造成的队头阻塞。
+        # 按项目公平抢占：每个活跃项目取前 N 条，跨项目轮询后再截断到 scan_limit。
         per_project_cap = max(2, limit)
         scan_limit = max(limit * 4, 8)
-        ranked = (
-            select(
-                ExecutionRecord.id.label("id"),
-                func.row_number()
-                .over(
-                    partition_by=ExecutionRecord.project_id,
-                    order_by=ExecutionRecord.id.asc(),
-                )
-                .label("rn"),
-            )
-            .where(*filters)
-            .subquery()
+        candidates = await _claim_candidates(
+            db, filters, project_ids, per_project_cap=per_project_cap, scan_limit=scan_limit
         )
-        candidate_ids = [
-            int(value)
-            for value in (
-                await db.execute(
-                    select(ranked.c.id)
-                    .where(ranked.c.rn <= per_project_cap)
-                    .order_by(ranked.c.rn.asc(), ranked.c.id.asc())
-                    .limit(scan_limit)
-                )
-            ).scalars().all()
-        ]
-        if not candidate_ids:
+        if not candidates:
             return []
+        candidate_ids = [item[0] for item in candidates]
+        row_task_ids = {item[2] for item in candidates if item[2] is not None}
+
+        task_limits: dict[int, int] = {}
+        task_self_check: dict[int, bool] = {}
+        if row_task_ids:
+            rows_limits = (
+                await db.execute(
+                    select(BatchTask.id, BatchTask.concurrency, BatchTask.enable_self_check).where(
+                        BatchTask.id.in_(row_task_ids)
+                    )
+                )
+            ).all()
+            task_limits = {int(tid): int(conc or 0) for tid, conc, _ in rows_limits}
+            task_self_check = {int(tid): bool(flag) for tid, _, flag in rows_limits}
+
+    # ---- 锁外：批量预检控制位（Redis IO 不进入行锁临界区）----
+    aborting_tasks = await _prefetch_aborting_tasks(row_task_ids)
+    eligible_ids = [
+        exec_id for exec_id, _, task_id in candidates if task_id not in aborting_tasks
+    ]
+    if not eligible_ids:
+        return []
+
+    # ---- 临界区：锁定候选并立即标记 RUNNING（软抢占），随后提交释放行锁 ----
+    async with open_bypass_session() as db:
         rows = (
             await db.execute(
                 select(
@@ -822,7 +976,7 @@ async def claim_batch(
                     ExecutionRecord.reclaim_count,
                 )
                 .where(
-                    ExecutionRecord.id.in_(candidate_ids),
+                    ExecutionRecord.id.in_(eligible_ids),
                     ExecutionRecord.status == ExecutionStatus.QUEUED.value,
                 )
                 .order_by(ExecutionRecord.id.asc())
@@ -831,135 +985,115 @@ async def claim_batch(
         ).all()
         if not rows:
             return []
-
-        # FOR UPDATE 查询为了稳定加锁使用了 id 顺序；这里按窗口函数的跨项目
-        # 轮询顺序重排，保证单批 limit 不会再次退化为「先到项目吃满」。
-        poll_order = {
-            int(execution_id): index
-            for index, execution_id in enumerate(candidate_ids)
-        }
-        rows.sort(key=lambda row: poll_order.get(int(row.id), len(poll_order)))
-
-        row_task_ids = {
-            int(row.task_id) for row in rows if row.task_id is not None
-        }
-        task_limits: dict[int, int] = {}
-        task_self_check: dict[int, bool] = {}
-        if row_task_ids:
-            rows_limits = (
-                await db.execute(
-                    select(BatchTask.id, BatchTask.concurrency, BatchTask.enable_self_check).where(
-                        BatchTask.id.in_(row_task_ids)
-                    )
-                )
-            ).all()
-            task_limits = {int(tid): int(conc or 0) for tid, conc, _ in rows_limits}
-            task_self_check = {int(tid): bool(flag) for tid, _, flag in rows_limits}
-
-        claimed: list[ClaimedCase] = []
-        acquired_slots: list[tuple[str, int, str]] = []
+        locked_ids = [int(row.id) for row in rows]
         lease_until = now() + timedelta(seconds=max(5, settings.case_lease_seconds))
-        aborting_tasks: set[int] = set()
-        for row in rows:
-            if len(claimed) >= limit:
-                break
-            pid = int(row.project_id)
-            env_id = int(row.environment_id) if row.environment_id is not None else None
-            task_id = int(row.task_id) if row.task_id is not None else None
-            if task_id is not None and task_id not in aborting_tasks:
-                # 控制位先于 DB 落终止意图：行锁内再复核一次，避免抢占正在终止的任务。
-                task_state = await control_store.get_state(task_id)
-                if task_state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
-                    aborting_tasks.add(task_id)
-            if task_id in aborting_tasks:
-                continue
-            project_limit = next(
-                (max_conc for p, _, max_conc, _, _ in projects if p == pid), 1
+        await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id.in_(locked_ids),
+                ExecutionRecord.status == ExecutionStatus.QUEUED.value,
             )
-            task_limit = int(task_limits.get(task_id, 0)) if task_id is not None else 0
-            holder = f"{worker_id}:{row.id}"
-            if not await control_store.acquire_concurrency_slot(
-                "project",
-                pid,
-                project_limit,
-                settings.concurrency_slot_ttl_seconds,
-                holder,
-            ):
-                continue
-            acquired_slots.append(("project", pid, holder))
-            if env_id is not None and not await control_store.acquire_concurrency_slot(
-                "environment",
-                env_id,
-                settings.environment_concurrency_limit,
-                settings.concurrency_slot_ttl_seconds,
-                holder,
-            ):
-                await _release_holder_slots(acquired_slots, holder)
-                continue
-            if env_id is not None:
-                acquired_slots.append(("environment", env_id, holder))
-            if (
-                task_id is not None
-                and task_limit > 0
-                and not await control_store.acquire_concurrency_slot(
-                    "task",
-                    task_id,
-                    task_limit,
-                    settings.concurrency_slot_ttl_seconds,
-                    holder,
-                )
-            ):
-                await _release_holder_slots(acquired_slots, holder)
-                continue
-            if task_id is not None and task_limit > 0:
-                acquired_slots.append(("task", task_id, holder))
-            claimed.append(
-                ClaimedCase(
-                    id=int(row.id),
-                    project_id=pid,
-                    task_id=task_id,
-                    case_id=int(row.case_id),
-                    case_version=int(row.case_version),
-                    environment_id=env_id,
-                    attempt_no=int(row.attempt_no or 1),
-                    source=str(row.source or ExecutionSource.BATCH.value),
-                    project_stage=str(row.project_stage) if row.project_stage else None,
-                    domain_id=domain_by_project.get(pid),
-                    domain_code=code_by_project.get(pid),
-                    project_limit=project_limit,
-                    environment_limit=settings.environment_concurrency_limit,
-                    task_limit=task_limit,
-                    reclaim_count=int(row.reclaim_count or 0),
-                    enable_self_check=task_self_check.get(task_id, False)
-                    if task_id is not None
-                    else False,
-                )
+            .values(
+                status=ExecutionStatus.RUNNING.value,
+                claimed_by_worker_id=worker_id,
+                lease_until=lease_until,
+                started_at=now(),
             )
+        )
+        await db.commit()
 
-        if not claimed:
-            return []
-        ids = [item.id for item in claimed]
-        try:
-            await db.execute(
-                update(ExecutionRecord)
-                .where(
-                    ExecutionRecord.id.in_(ids),
-                    ExecutionRecord.status == ExecutionStatus.QUEUED.value,
-                )
-                .values(
-                    status=ExecutionStatus.RUNNING.value,
-                    claimed_by_worker_id=worker_id,
-                    lease_until=lease_until,
-                    started_at=now(),
-                )
+    # FOR UPDATE 查询为了稳定加锁使用了 id 顺序；这里按窗口函数的跨项目
+    # 轮询顺序重排，保证单批 limit 不会再次退化为「先到项目吃满」。
+    poll_order = {exec_id: index for index, (exec_id, _, _) in enumerate(candidates)}
+    rows.sort(key=lambda row: poll_order.get(int(row.id), len(poll_order)))
+
+    # ---- 锁外：申请 Redis 并发槽位；失败或超出 limit 的行回滚为 QUEUED ----
+    claimed: list[ClaimedCase] = []
+    acquired_slots: list[tuple[str, int, str]] = []
+    released_ids: list[int] = []
+    for row in rows:
+        exec_id = int(row.id)
+        if len(claimed) >= limit:
+            released_ids.append(exec_id)
+            continue
+        pid = int(row.project_id)
+        env_id = int(row.environment_id) if row.environment_id is not None else None
+        task_id = int(row.task_id) if row.task_id is not None else None
+        if task_id in aborting_tasks:
+            released_ids.append(exec_id)
+            continue
+        project_limit = next(
+            (max_conc for p, _, max_conc, _, _ in projects if p == pid), 1
+        )
+        task_limit = int(task_limits.get(task_id, 0)) if task_id is not None else 0
+        holder = f"{worker_id}:{exec_id}"
+        if not await control_store.acquire_concurrency_slot(
+            "project",
+            pid,
+            project_limit,
+            settings.concurrency_slot_ttl_seconds,
+            holder,
+        ):
+            released_ids.append(exec_id)
+            continue
+        acquired_slots.append(("project", pid, holder))
+        if env_id is not None and not await control_store.acquire_concurrency_slot(
+            "environment",
+            env_id,
+            settings.environment_concurrency_limit,
+            settings.concurrency_slot_ttl_seconds,
+            holder,
+        ):
+            await _release_holder_slots(acquired_slots, holder)
+            released_ids.append(exec_id)
+            continue
+        if env_id is not None:
+            acquired_slots.append(("environment", env_id, holder))
+        if (
+            task_id is not None
+            and task_limit > 0
+            and not await control_store.acquire_concurrency_slot(
+                "task",
+                task_id,
+                task_limit,
+                settings.concurrency_slot_ttl_seconds,
+                holder,
             )
-            await db.commit()
+        ):
+            await _release_holder_slots(acquired_slots, holder)
+            released_ids.append(exec_id)
+            continue
+        if task_id is not None and task_limit > 0:
+            acquired_slots.append(("task", task_id, holder))
+        claimed.append(
+            ClaimedCase(
+                id=exec_id,
+                project_id=pid,
+                task_id=task_id,
+                case_id=int(row.case_id),
+                case_version=int(row.case_version),
+                environment_id=env_id,
+                attempt_no=int(row.attempt_no or 1),
+                source=str(row.source or ExecutionSource.BATCH.value),
+                project_stage=str(row.project_stage) if row.project_stage else None,
+                domain_id=domain_by_project.get(pid),
+                domain_code=code_by_project.get(pid),
+                project_limit=project_limit,
+                environment_limit=settings.environment_concurrency_limit,
+                task_limit=task_limit,
+                reclaim_count=int(row.reclaim_count or 0),
+                enable_self_check=task_self_check.get(task_id, False)
+                if task_id is not None
+                else False,
+            )
+        )
+
+    if released_ids:
+        try:
+            await _release_claims(released_ids, worker_id)
         except Exception:
-            # 提交失败必须释放已借出的 Redis 槽位，避免永久泄漏。
-            await db.rollback()
-            for scope, key, holder in acquired_slots:
-                await control_store.release_concurrency_slot(scope, key, holder)
-            raise
+            # 回滚失败：行仍带本 Worker 租约，由 reclaim_orphans 按租约过期回收。
+            logger.exception("释放未执行抢占行失败 worker=%s ids=%s", worker_id, released_ids)
 
     for item in claimed:
         logger.info(
@@ -1414,6 +1548,35 @@ async def _publish_task_status(db: AsyncSession, task: BatchTask) -> None:
         await scheduler._publish_status(task)
 
 
+async def _reopen_if_active_rows(task_id: int) -> bool:
+    """COMPLETED 任务若仍有活跃重试行（QUEUED/RUNNING/PENDING），收敛回 RUNNING。
+
+    R2 FINAL-17 的最后一道闸：``finalize_task`` 收口提交后、派生下一轮前，
+    另一 Worker 可能刚好为 ERROR 用例补入重试行；此时不得派生下一轮。
+    返回 ``True`` 表示已收敛回 RUNNING，调用方必须跳过后续动作。
+    """
+    async with open_bypass_session() as db:
+        task = await _locked_task(db, task_id)
+        if task is None or str(task.status) != TaskStatus.COMPLETED.value:
+            return False
+        remaining = await db.scalar(
+            select(func.count(ExecutionRecord.id)).where(
+                ExecutionRecord.task_id == task_id,
+                ExecutionRecord.status.in_(ACTIVE_EXEC_STATUSES),
+            )
+        )
+        if int(remaining or 0) == 0:
+            return False
+        task.status = TaskStatus.RUNNING.value
+        task.control_state = ControlState.RUNNING.value
+        task.finished_at = None
+        task.error_message = None
+        await db.commit()
+    await control_store.set_state(task_id, ControlState.RUNNING.value)
+    logger.warning("任务收口后仍出现活跃重试行，已收敛回 RUNNING task=%s", task_id)
+    return True
+
+
 async def finalize_task(task_id: int) -> str | None:
     """最后一条用例完成后原子推进 batch_task 终态（行锁 + 无活跃行）。
 
@@ -1424,6 +1587,9 @@ async def finalize_task(task_id: int) -> str | None:
     from billing_qa.services.engine.scheduler import scheduler
     from billing_qa.services.engine.state_machine import resolve_case_retry_outcome
 
+    # R2 FINAL-18：控制位（Redis）在行锁外预读，锁内只做 DB 读写；
+    # 终止意图以 DB control_state 复核，2s 内的终止轮询仍会兜底取消在途执行。
+    state = await control_store.get_state(task_id)
     async with open_bypass_session() as db:
         task = await _locked_task(db, task_id)
         if task is None or not task_is_run(task):
@@ -1444,7 +1610,6 @@ async def finalize_task(task_id: int) -> str | None:
                     await db.commit()
                     await _publish_task_status(db, task)
             return str(task.status)
-        state = await control_store.get_state(task_id)
         aborted = (
             state in {ControlState.ABORTING.value, ControlState.ABORTED.value}
             or str(task.control_state) == ControlState.ABORTING.value
@@ -1513,6 +1678,10 @@ async def finalize_task(task_id: int) -> str | None:
                 task.status,
             )
             return task.status
+        # R2 FINAL-17：收口提交到派生下一轮之间仍可能有自动重试行入队；
+        # 派生前在行锁内复核，存在活跃重试行则收敛回 RUNNING 且不派生下一轮。
+        if await _reopen_if_active_rows(task_id):
+            return TaskStatus.RUNNING.value
         try:
             next_id = await scheduler._ensure_next_round(task_id)
         except Exception:

@@ -44,6 +44,13 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
             "id",
             postgresql_where=text("status = 'QUEUED'"),
         ),
+        # R2 FINAL-19：按项目 LATERAL 限流抢占（迁移 c3f7a9e1d5b2，CONCURRENTLY 创建）
+        Index(
+            "ix_exec_claim_queue_project",
+            "project_id",
+            "id",
+            postgresql_where=text("status = 'QUEUED'"),
+        ),
         Index(
             "ix_exec_lease_scan",
             "status",

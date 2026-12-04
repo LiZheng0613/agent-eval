@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from collections.abc import Callable
 
 import psycopg
 from psycopg import sql
@@ -140,7 +141,53 @@ def ensure_app_role() -> None:
     logger.info("运行时低权限账号已就绪: %s", app_user)
 
 
-async def init_database(with_demo: bool = False, reset: bool = False) -> None:
+class InitGuardError(RuntimeError):
+    """破坏性初始化被防护规则拦截（R2 FINAL-35）。"""
+
+
+def guard_destructive_init(
+    *,
+    with_demo: bool,
+    reset: bool,
+    force_reset: bool = False,
+    is_interactive: bool | None = None,
+    confirm: Callable[[str], str] | None = None,
+) -> None:
+    """破坏性初始化防护，必须在触碰任何表之前调用。
+
+    * 生产环境（``APP_ENV=production``）硬拒绝 ``--reset`` 与 ``--demo``；
+    * 非生产 ``--reset``：未显式 ``--force-reset`` 时，非交互终端直接拒绝；
+      交互终端需人工确认（默认取消）。
+    """
+    if settings.is_production:
+        if reset:
+            raise InitGuardError("生产环境禁止执行 --reset（会跨租户清空用例/执行/任务等数据）")
+        if with_demo:
+            raise InitGuardError("生产环境禁止执行 --demo（演示固定口令账号不得在生产创建）")
+        return
+    if not reset or force_reset:
+        return
+    interactive = sys.stdin.isatty() if is_interactive is None else is_interactive
+    if not interactive:
+        raise InitGuardError(
+            "非交互终端执行 --reset 必须显式传入 --force-reset；"
+            "该操作会清空全部用例、执行记录、任务与审计日志，请确认已备份。"
+        )
+    prompt = "即将清空全部用例/执行记录/任务/审计日志并重建演示数据，确认继续？[y/N] "
+    reader = confirm or input
+    answer = reader(prompt).strip().lower()
+    if answer not in {"y", "yes"}:
+        raise InitGuardError("已取消 --reset")
+
+
+async def init_database(
+    with_demo: bool = False,
+    reset: bool = False,
+    *,
+    force_reset: bool = False,
+    confirm: Callable[[str], str] | None = None,
+) -> None:
+    guard_destructive_init(with_demo=with_demo, reset=reset, force_reset=force_reset, confirm=confirm)
     ensure_database()
     await upgrade_database()
     await asyncio.to_thread(ensure_app_role)
@@ -186,10 +233,21 @@ async def _main() -> None:
     parser.add_argument(
         "--reset",
         action="store_true",
-        help="先清空全部用例、执行记录与候选池，再重建演示数据（需配合 --demo）",
+        help="先清空全部用例、执行记录与候选池，再重建演示数据（需配合 --demo；生产环境禁止）",
+    )
+    parser.add_argument(
+        "--force-reset",
+        action="store_true",
+        help="非交互终端（CI/脚本）执行 --reset 时显式跳过人工确认；生产环境同样无效",
     )
     args = parser.parse_args()
-    await init_database(with_demo=args.demo, reset=args.reset)
+    try:
+        await init_database(
+            with_demo=args.demo, reset=args.reset, force_reset=args.force_reset
+        )
+    except InitGuardError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
     # 校验连接
     async with SessionLocal() as db:
         value = (await db.execute(text("SELECT 1"))).scalar_one()

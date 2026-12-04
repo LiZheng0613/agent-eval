@@ -1,0 +1,60 @@
+"""R2-WP-08：迁移治理收口——线性单头、新迁移规范与大表建索引模板约束（FINAL-36）。"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from alembic.script import ScriptDirectory
+
+from billing_qa.db.migrations import alembic_config
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+MAKO = BACKEND_ROOT / "migrations" / "script.py.mako"
+NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_claim_queue_project_index.py"
+
+
+def _script() -> ScriptDirectory:
+    return ScriptDirectory.from_config(alembic_config())
+
+
+def test_alembic_has_single_linear_head() -> None:
+    script = _script()
+    assert script.get_heads() == ["c3f7a9e1d5b2"]
+    # 线性：从头往回走，每个 revision 恰好只有一个子节点
+    head = script.get_revision("c3f7a9e1d5b2")
+    assert head.down_revision == "b7d2e9f4a1c8"
+    children: dict[str, list[str]] = {}
+    for revision in script.walk_revisions():
+        parents = revision.down_revision
+        parents = parents if isinstance(parents, (list, tuple)) else ([parents] if parents else [])
+        for parent in parents:
+            children.setdefault(parent, []).append(revision.revision)
+    assert all(len(child) == 1 for child in children.values()), "迁移链存在分叉"
+    assert not children.get("c3f7a9e1d5b2"), "head 不得再有子节点"
+
+
+def test_new_index_migration_follows_concurrently_rule() -> None:
+    source = NEW_MIGRATION.read_text(encoding="utf-8")
+    assert "with op.get_context().autocommit_block():" in source
+    assert "postgresql_concurrently=True" in source
+    # 先探测已存在再创建，幂等
+    assert "pg_indexes" in source
+    assert re.search(
+        r"op\.create_index\(.*?postgresql_concurrently=True", source, flags=re.DOTALL
+    ), "upgrade 建索引必须 CONCURRENTLY"
+    assert re.search(
+        r"op\.drop_index\(.*?postgresql_concurrently=True", source, flags=re.DOTALL
+    ), "downgrade 删索引必须 CONCURRENTLY"
+
+
+def test_mako_template_documents_big_table_index_rules() -> None:
+    template = MAKO.read_text(encoding="utf-8")
+    assert "FINAL-36" in template
+    assert "postgresql_concurrently=True" in template
+    assert "autocommit_block()" in template
+    assert re.search(r"分批", template) and "5000" in template
+    assert "alembic check" in template
+    # 模板仍可被 alembic 解析（占位符完整）
+    for placeholder in ("${message}", "${up_revision}", "${down_revision", "${create_date}"):
+        assert placeholder in template

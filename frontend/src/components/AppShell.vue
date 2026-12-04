@@ -11,6 +11,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationItem } from '../types'
 import { APP_NAME, buildDocumentTitle } from '../utils/branding'
+import { viewScopeKey as buildViewScopeKey } from '../utils/viewScope'
 
 const route = useRoute()
 const router = useRouter()
@@ -256,8 +257,19 @@ const visibleNavItems = computed(() =>
 
 const canSettings = computed(
   () =>
-    auth.canAny(['environment:read', 'model:read', 'maintenance:read']) ||
-    workspace.can('project:read'),
+    ['environment:read', 'model:read', 'maintenance:read'].some(
+      (code) => auth.can(code) || workspace.can(code),
+    ) || workspace.can('project:read'),
+)
+
+// R2 FINAL-37：跨项目访问同一路由时以「项目上下文 + 路由名」作为组件 key 强制重新挂载
+const viewScopeKey = computed(() =>
+  buildViewScopeKey({
+    projectId: workspace.currentProject?.id,
+    routeProjectCode: typeof route.params.projectCode === 'string' ? route.params.projectCode : '',
+    routeName: route.name,
+    routePath: route.path,
+  }),
 )
 
 const roleLabel = computed(() => {
@@ -682,7 +694,7 @@ function switchProject(code: string): void {
           <!-- 调试工作台缓存：从执行详情返回时保留草稿、试运行结果与展开状态。 -->
           <RouterView v-slot="{ Component }">
             <KeepAlive include="CaseDebugWorkbench">
-              <component :is="Component" />
+              <component :is="Component" :key="viewScopeKey" />
             </KeepAlive>
           </RouterView>
         </main>

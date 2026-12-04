@@ -65,6 +65,7 @@ from billing_qa.schemas.case_flow import (
     UpstreamDiff,
     UpstreamUpdateItem,
 )
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
     build_snapshot,
@@ -268,14 +269,54 @@ async def _latest_snapshot(db: AsyncSession, case: TestCase) -> dict[str, Any]:
         snapshot = dict(revision.snapshot)
     else:
         snapshot = build_snapshot(case)
-    snapshot["gold_queries"] = await _portable_gold_queries(db, case.id)
+    gold_queries = await _portable_gold_queries(db, case.id)
+    if gold_queries:
+        # 仅当确有取证记录时才扫描环境密钥做二次脱敏（兼容历史明文），
+        # 避免列表/对比接口逐用例解密全部环境变量。
+        gold_queries = await _portable_gold_queries(
+            db, case.id, secret_values=await _collect_env_secret_values(db)
+        )
+    snapshot["gold_queries"] = gold_queries
     return snapshot
 
 
+async def _collect_env_secret_values(db: AsyncSession) -> set[str]:
+    """收集当前会话可见环境（含用例绑定环境）的密钥变量值。
+
+    跨项目晋级快照会对历史存量 GoldQuery 做二次脱敏，防止旧的明文密钥
+    随快照扩散到目标项目；无法解密的环境直接跳过，不阻断晋级流程。
+    """
+    from billing_qa.services.adapter.target_api import EnvContext
+
+    secret_values: set[str] = set()
+    try:
+        rows = (
+            (
+                await db.execute(
+                    select(Environment).options(selectinload(Environment.variables))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - 脱敏辅助查询失败不阻断晋级
+        return secret_values
+    for env in rows:
+        try:
+            secret_values |= EnvContext.from_orm(env).secret_values
+        except Exception:  # noqa: BLE001 - 解密失败的环境跳过
+            continue
+    return secret_values
+
+
 async def _portable_gold_queries(
-    db: AsyncSession, case_id: int
+    db: AsyncSession, case_id: int, *, secret_values: set[str] | None = None
 ) -> list[dict[str, Any]]:
-    """把源用例的取证 SQL 结果转成可跨项目迁移的便携结构（剔除自增 ID/项目 ID）。"""
+    """把源用例的取证 SQL 结果转成可跨项目迁移的便携结构（剔除自增 ID/项目 ID）。
+
+    R2 FINAL-14：``query_text`` / ``template_params`` / ``rows`` 再次脱敏，
+    兼容修复前已落库的历史明文密钥，避免随快照跨项目扩散。
+    """
     rows = (
         await db.execute(
             select(GoldQuery)
@@ -285,6 +326,7 @@ async def _portable_gold_queries(
     ).scalars().all()
     if not rows:
         return []
+    secrets = secret_values or set()
     capability_ids = {int(row.capability_id) for row in rows if row.capability_id}
     capabilities: dict[int, Capability] = {}
     if capability_ids:
@@ -305,10 +347,10 @@ async def _portable_gold_queries(
                 "capability_version": row.capability_version,
                 "origin": row.origin,
                 "fact_ids": row.fact_ids,
-                "template_params": row.template_params,
-                "query_text": row.query_text,
+                "template_params": redact_secrets(row.template_params, secrets),
+                "query_text": redact_secrets(row.query_text, secrets),
                 "columns": row.columns,
-                "rows": row.rows,
+                "rows": redact_secrets(row.rows, secrets),
                 "row_count": int(row.row_count or 0),
                 "truncated": bool(row.truncated),
                 "executor_version": row.executor_version,

@@ -26,7 +26,8 @@ engine = create_async_engine(
     echo=False,
     pool_pre_ping=True,
     pool_size=settings.postgres_pool_size,
-    max_overflow=settings.postgres_pool_size * 2,
+    # R2 FINAL-06：溢出连接可配置（默认 min(pool_size, 10)），单进程峰值 = pool + overflow
+    max_overflow=settings.resolved_postgres_max_overflow,
     pool_recycle=settings.postgres_pool_recycle,
     future=True,
 )

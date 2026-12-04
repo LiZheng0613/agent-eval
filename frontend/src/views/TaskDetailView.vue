@@ -37,6 +37,7 @@ import {
 } from '../utils/schedule'
 import { useToastStore } from '../stores/toast'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const route = useRoute()
 const router = useRouter()
@@ -103,9 +104,9 @@ let planReloadTimer: number | null = null
 let planReloadPreferLatest = false
 let lastExecutionLoadAt = 0
 let unmounted = false
-let detailSeq = 0
-let rootSeq = 0
-let execSeq = 0
+const detailLatest = useLatestRequest()
+const rootLatest = useLatestRequest()
+const execLatest = useLatestRequest()
 const actionBusy = ref(false)
 
 const isPeriodicPlan = computed(() => Boolean(plan.value))
@@ -291,16 +292,16 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
 }
 
 async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void> {
-  const seq = ++detailSeq
+  const run = detailLatest.begin()
   const [detail, taskMetrics, executionPageData, candidates] = await Promise.all([
     // loadRoot 已为普通任务取过详情时直接复用，避免同一 id 请求两次。
-    prefetched ?? api.tasks.get(id),
+    prefetched ?? api.tasks.get(id, run.signal),
     api.tasks.metrics(id),
     api.tasks.executions(id, executionQuery()),
     // 可重试候选仅用于批量勾选；老版本后端没有该接口时不阻塞详情加载。
     api.tasks.retryCandidates(id).catch(() => null),
   ])
-  if (seq !== detailSeq) return
+  if (!run.isLatest()) return
   task.value = detail
   metrics.value = taskMetrics
   executions.value = executionPageData.items
@@ -318,12 +319,12 @@ async function loadRoot(): Promise<void> {
     loading.value = false
     return
   }
-  const seq = ++rootSeq
+  const run = rootLatest.begin()
   loading.value = true
   notFound.value = false
   try {
-    const detail = await api.tasks.get(id)
-    if (seq !== rootSeq) return
+    const detail = await api.tasks.get(id, run.signal)
+    if (!run.isLatest()) return
     if (isMultiRunRoot(detail)) {
       plan.value = detail
       runsPage.value = 1
@@ -338,7 +339,7 @@ async function loadRoot(): Promise<void> {
       await loadTaskDetail(id, detail)
     }
   } catch (exc) {
-    if (seq !== rootSeq) return
+    if (!run.isLatest() || isAbortError(exc)) return
     plan.value = null
     task.value = null
     metrics.value = null
@@ -349,7 +350,7 @@ async function loadRoot(): Promise<void> {
     notFound.value = true
     reportError(exc)
   } finally {
-    if (seq === rootSeq) loading.value = false
+    if (run.isLatest()) loading.value = false
   }
 }
 
@@ -756,10 +757,10 @@ function disconnectSocket(): void {
 }
 
 async function loadExecutions(id: number): Promise<void> {
-  const seq = ++execSeq
+  const run = execLatest.begin()
   try {
     const pageData = await api.tasks.executions(id, executionQuery())
-    if (seq !== execSeq || task.value?.id !== id) return
+    if (!run.isLatest() || task.value?.id !== id) return
     if (executionPage.value > 1 && pageData.items.length === 0 && pageData.total > 0) {
       executionPage.value = Math.max(1, Math.ceil(pageData.total / executionPageSize.value))
       await loadExecutions(id)
@@ -769,7 +770,7 @@ async function loadExecutions(id: number): Promise<void> {
     executionTotal.value = pageData.total
     lastExecutionLoadAt = Date.now()
   } catch (exc) {
-    if (seq === execSeq) reportError(exc)
+    if (run.isLatest() && !isAbortError(exc)) reportError(exc)
   }
 }
 

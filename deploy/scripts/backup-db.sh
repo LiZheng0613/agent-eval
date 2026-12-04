@@ -27,6 +27,34 @@ COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${ROOT_DIR}/docker-compose.
 PG_USER="${POSTGRES_USER:-billingqa}"
 PG_DB="${POSTGRES_DB:-batch_test}"
 
+# R2 FINAL-32：恢复前对全部在线 Worker 写 DRAINING，并等待在途用例排空（最长 RESTORE_DRAIN_TIMEOUT 秒）。
+# 通过任一在线 API 容器内的 ops_cli 操作 Redis Worker 注册表，不直接触碰在途用例。
+drain_workers_before_restore() {
+    local api_container deadline workers_busy
+    api_container="$(docker ps --filter 'name=bqb-api-' --format '{{.Names}}' | head -n 1 || true)"
+    if [[ -z "${api_container}" ]]; then
+        echo "[WARN] 未找到在线 API 容器，无法调用 ops_cli drain-old，跳过软排空。"
+        return 0
+    fi
+    echo "[INFO] 向全部 Worker 写 DRAINING（keep-version=__restore_none__，不保留任何 Worker）..."
+    if ! docker exec "${api_container}" python -m billing_qa.ops_cli drain-old \
+        --keep-version "__restore_none__" >/dev/null 2>&1; then
+        echo "[WARN] ops_cli drain-old 调用失败（Redis 不可达或 CLI 异常），继续按超时停止容器。"
+        return 0
+    fi
+    deadline=$(( $(date +%s) + ${RESTORE_DRAIN_TIMEOUT:-600} ))
+    while [[ $(date +%s) -lt ${deadline} ]]; do
+        workers_busy="$(docker exec "${api_container}" python -m billing_qa.ops_cli list 2>/dev/null \
+            | awk '$2 == "RUNNING" || $2 == "DRAINING" { if ($5 + 0 > 0) busy++ } END { print busy + 0 }' || echo 0)"
+        if [[ "${workers_busy:-0}" -eq 0 ]]; then
+            echo "[INFO] Worker 在途用例已排空。"
+            return 0
+        fi
+        sleep 5
+    done
+    echo "[WARN] 等待 ${RESTORE_DRAIN_TIMEOUT:-600}s 后仍有 Worker 存在在途用例，继续停止容器（将按 RESTORE_STOP_TIMEOUT 优雅停止）。"
+}
+
 case "${ACTION}" in
     backup)
         BACKUP_DIR="${2:-${ROOT_DIR}/deploy/backups}"
@@ -61,8 +89,11 @@ case "${ACTION}" in
                 --filter 'name=billing-qa-cron-' \
                 --format '{{.Names}}'
         )
+        # R2 FINAL-32：先向全部 Worker 写 DRAINING 并等待在途用例排空（有上限），
+        # 避免直接 docker stop 的 10s SIGKILL 把正在运行的用例杀成 ERROR(WORKER_LOST)。
+        drain_workers_before_restore
         if [[ ${#RESTORE_CONTAINERS[@]} -gt 0 ]]; then
-            docker stop "${RESTORE_CONTAINERS[@]}" >/dev/null || true
+            docker stop -t "${RESTORE_STOP_TIMEOUT:-1250}" "${RESTORE_CONTAINERS[@]}" >/dev/null || true
         fi
         restore_containers_start() {
             if [[ ${#RESTORE_CONTAINERS[@]} -eq 0 ]]; then

@@ -6,6 +6,7 @@ import asyncio
 import re
 from typing import Any
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
@@ -15,6 +16,33 @@ from billing_qa.db.session import current_project_id, open_bypass_session
 from billing_qa.models.user import SysAuditLog
 
 logger = get_logger(__name__)
+
+
+# ---------------------------------------------------------------------- #
+# 定长列安全截断（R2 FINAL-10）
+# ---------------------------------------------------------------------- #
+def audit_column_limits() -> dict[str, int]:
+    """按 ``sys_audit_log`` ORM 定义推导各定长字符串列的宽度（与模型严格一致）。"""
+    limits: dict[str, int] = {}
+    for name, column in SysAuditLog.__table__.columns.items():
+        length = getattr(column.type, "length", None)
+        if isinstance(length, int):
+            limits[name] = length
+    return limits
+
+
+#: (user_agent=512, ip=64, path=512, resource_id=64, action=64, resource=64, method=8, actor_username=64)
+AUDIT_COLUMN_LIMITS: dict[str, int] = audit_column_limits()
+
+
+def fit_audit_value(column: str, value: Any) -> Any:
+    """把审计字段裁剪到列宽内；超长值直接截断，避免整条 INSERT 失败回滚业务事务。"""
+    if value is None:
+        return None
+    limit = AUDIT_COLUMN_LIMITS.get(column)
+    if limit is None or not isinstance(value, str):
+        return value
+    return value if len(value) <= limit else value[:limit]
 
 
 def write_audit(
@@ -37,14 +65,15 @@ def write_audit(
         project_id=project_id,
         domain_id=domain_id,
         actor_id=(user.id if user is not None else actor_id),
-        actor_username=(
-            user.username if user is not None else (actor_username or "system")
+        actor_username=fit_audit_value(
+            "actor_username",
+            user.username if user is not None else (actor_username or "system"),
         ),
-        action=action,
-        resource=resource,
-        resource_id=str(resource_id),
-        method=method,
-        path=path,
+        action=fit_audit_value("action", action),
+        resource=fit_audit_value("resource", resource),
+        resource_id=fit_audit_value("resource_id", str(resource_id)),
+        method=fit_audit_value("method", method),
+        path=fit_audit_value("path", path),
         success=success,
         detail=detail,
     )
@@ -83,6 +112,9 @@ AUDITED_MUTATION_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"^/workspaces/projects/(\d+)/members/\d+/?$"), "project_member", "project.member_write"),
     (re.compile(r"^/workspaces/projects/(\d+)/tokens/?$"), "project_token", "project.token_create"),
     (re.compile(r"^/workspaces/projects/(\d+)/tokens/\d+/?$"), "project_token", "project.token_revoke"),
+    # R2 FINAL-28：手动 / 全平台数据清理属于破坏性写操作，必须落审计
+    (re.compile(r"^/maintenance/cleanup/run$"), "maintenance_run", "maintenance.cleanup"),
+    (re.compile(r"^/ops/cleanup/run$"), "maintenance_run", "ops.cleanup"),
 )
 
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -134,6 +166,64 @@ async def record_mutation_audit(
             await db.commit()
     except Exception:
         logger.exception("写操作审计落库失败 action=%s path=%s", action, path)
+
+
+async def record_cleanup_audit(
+    *,
+    actor_id: int | None,
+    actor_username: str,
+    project_id: int | None,
+    scope: str,
+    run_id: int,
+    dry_run: bool,
+    categories: list[str] | set[str] | tuple[str, ...],
+    trigger: str,
+    path: str,
+) -> None:
+    """手动 / 全平台数据清理的详尽审计（R2 FINAL-28，对齐 DATA_RETENTION_AND_CLEANUP_DESIGN §4）。
+
+    独立事务写入，记录 ``run_id`` / ``dry_run`` / ``categories`` / ``project_id`` /
+    ``scope`` / ``trigger``；``actor_id`` 缺省时按 ``actor_username`` 回查；
+    审计失败只记日志，绝不影响清理请求本身。
+    """
+    try:
+        async with open_bypass_session() as db:
+            resolved_actor_id = actor_id
+            if resolved_actor_id is None and actor_username:
+                from billing_qa.models.user import SysUser
+
+                resolved_actor_id = await db.scalar(
+                    select(SysUser.id).where(
+                        func.lower(SysUser.username) == actor_username.strip().lower()
+                    )
+                )
+                resolved_actor_id = (
+                    int(resolved_actor_id) if resolved_actor_id is not None else None
+                )
+            write_audit(
+                db,
+                project_id=project_id,
+                user=None,
+                actor_id=resolved_actor_id,
+                actor_username=actor_username,
+                action="maintenance:cleanup",
+                resource="maintenance_run",
+                resource_id=run_id,
+                detail={
+                    "run_id": run_id,
+                    "dry_run": bool(dry_run),
+                    "categories": sorted(str(item) for item in categories),
+                    "project_id": project_id,
+                    "scope": scope,
+                    "trigger": trigger,
+                },
+                method="POST",
+                path=path,
+                success=True,
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("数据清理审计落库失败 run_id=%s scope=%s", run_id, scope)
 
 
 def _actor_from_request(request: Any) -> tuple[int | None, str]:

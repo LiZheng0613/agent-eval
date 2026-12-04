@@ -90,9 +90,14 @@ class Settings(BaseSettings):
     postgres_password: str = "postgres"
     postgres_db: str = "batch_test"
     postgres_maintenance_db: str = "postgres"
-    # 连接池默认 20（峰值 20+40=60，仍低于 PG 默认 max_connections=100）：
-    # 除页面请求外还有自动化平台经 API 调用、调度器 worker 的短会话借还。
+    # ---------- 连接池预算（R2 FINAL-06 对账）----------
+    # 单进程峰值 = POOL_SIZE + MAX_OVERFLOW。容器默认 8 + 8 = 16；
+    # 进程数 = api×API_WORKERS(2) + worker-qa + worker-dev + cron + db-init = 6 → 常驻峰值 96，
+    # 蓝绿双倍发布期 192，均低于 compose 显式配置的 PG max_connections=300（PG 默认 100 已不够！）。
+    # 本地开发默认 20 + 10 = 30。
     postgres_pool_size: int = 20
+    # 溢出连接数；-1 表示自动取 min(pool_size, 10)
+    postgres_max_overflow: int = -1
     postgres_pool_recycle: int = 1800
     database_url: str | None = None
     # 迁移专用连接（billingqa_migrator / postgres）；为空时回退 DATABASE_URL。
@@ -111,10 +116,17 @@ class Settings(BaseSettings):
 
     # ---------- 安全 ----------
     secret_key: str = "change-me-to-a-long-random-secret"
+    # 历史旧密钥（逗号分隔的 Fernet 密钥），用于不停机轮换：解密按 主密钥→旧密钥 顺序尝试，
+    # 加密永远使用主密钥。为空表示未轮换。注意：本字段的值是 URL-safe base64 的 32 字节密钥，
+    # 与 SECRET_KEY（任意长度字符串，内部 sha256 派生）格式不同。
+    secret_key_previous: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 720
     admin_username: str = "admin"
     admin_password: str = "admin123"
+    # 演示账号（qa_viewer 等）统一口令覆盖：为空时使用 seed_demo 内置固定口令。
+    # 演示账号只在非生产环境且执行 init_db --demo 时创建，严禁生产启用。
+    demo_accounts_password: str = ""
 
     # ---------- 引擎 ----------
     default_concurrency: int = 3
@@ -145,6 +157,8 @@ class Settings(BaseSettings):
     trace_zstd_level: int = 3
     # 落盘不可用时是否回退到 PostgreSQL 内联列（本地开发/测试容错，生产建议 true）。
     trace_inline_fallback: bool = True
+    # R2 FINAL-25：读取解压硬上限（字节），超过即中止并抛 TraceStorageError，防止解压炸弹打爆内存
+    trace_max_decompressed_bytes: int = 64 * 1024 * 1024
     # DEV 项目 PERSONAL 环境超过该天数未使用则自动归档。
     dev_env_archive_days: int = 14
     # 统计接口（/stats/facts、/stats/overview）默认时间窗（天）：不传时间参数时
@@ -210,6 +224,17 @@ class Settings(BaseSettings):
     llm_json_retry_attempts: int = 2
     # 每次重试前的基准退避秒数（指数递增并带随机抖动，上限 8s）
     llm_json_retry_backoff_seconds: float = 1.0
+    # ---------- LLM 熔断与调用上限（R2 FINAL-16）----------
+    # 按 (base_url, model_name) 维度的进程级熔断器：连续 N 次传输/5xx 失败后熔断，快速失败
+    llm_circuit_failure_threshold: int = 5
+    # 熔断冷却秒数，到期后半开探测恢复
+    llm_circuit_cooldown_seconds: float = 60.0
+    # 单次 LLM 调用传输层重试上限（模型配置 max_retries 超过该值按该值截断），消除三层重试雪崩
+    llm_max_retries_cap: int = 3
+    # 发往模型的历史总字符上限：超长对话按「保留 system + 最近消息」裁剪
+    llm_max_prompt_chars: int = 120_000
+    # OpenCode Serve 允许访问的工作目录白名单（逗号分隔绝对路径）；为空表示不限制目录范围（仍校验规范化）
+    opencode_allowed_directories: str = ""
 
     # ---------- MCP（个人自用 Streamable HTTP 接入）----------
     # 是否启用并挂载 /mcp 端点
@@ -275,6 +300,13 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in {"prod", "production"}
+
+    @property
+    def resolved_postgres_max_overflow(self) -> int:
+        """实际生效的溢出连接数：``POSTGRES_MAX_OVERFLOW=-1`` 时取 min(pool_size, 10)。"""
+        if self.postgres_max_overflow < 0:
+            return min(self.postgres_pool_size, 10)
+        return self.postgres_max_overflow
 
     @property
     def normalized_stage_filter(self) -> str:

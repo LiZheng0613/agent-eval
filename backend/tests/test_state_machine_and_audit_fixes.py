@@ -295,7 +295,13 @@ async def test_mcp_dashboard_admin_and_mask_fixes() -> None:
     cleanup_res = await manage_maintenance(
         client, action="run_cleanup", payload={}  # type: ignore[arg-type]
     )
-    assert "预演完成" in cleanup_res.summary
+    # R2 FINAL-31：清理改为 202 异步受理，MCP 不再同步死等并宣称「完成」；
+    # 摘要必须是「已受理」，并附带 run 状态（PENDING）与查询指引。
+    assert "预演已受理" in cleanup_res.summary
+    assert cleanup_res.data["cleanup"]["status"] == "PENDING"
+    assert cleanup_res.data["cleanup"]["dry_run"] is True
+    assert cleanup_res.data["cleanup"]["deleted_total"] == 0
+    assert any("list_runs" in hint for hint in cleanup_res.hints)
 
     masked = mask_payload(
         {

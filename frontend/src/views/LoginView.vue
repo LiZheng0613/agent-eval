@@ -4,9 +4,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import { firstAccessiblePath } from '../router'
 import { useAuthStore } from '../stores/auth'
+import { useWorkspaceStore } from '../stores/workspace'
 import { APP_DESCRIPTION, APP_NAME, APP_SUBTITLE } from '../utils/branding'
 
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 const router = useRouter()
 const route = useRoute()
 
@@ -26,7 +28,9 @@ async function submit(): Promise<void> {
     // 仅允许同源相对路径跳转，防止开放重定向；未指定或根路径无权时落到首个有权限页面
     const safeRedirect = raw.startsWith('/') && !raw.startsWith('//') ? raw : ''
     const target =
-      safeRedirect && safeRedirect !== '/' ? safeRedirect : firstAccessiblePath(auth)
+      safeRedirect && safeRedirect !== '/'
+        ? safeRedirect
+        : firstAccessiblePath(auth, workspace)
     await router.replace(target)
   } catch (exc) {
     localError.value = exc instanceof ApiError ? exc.message : '登录失败，请稍后重试'

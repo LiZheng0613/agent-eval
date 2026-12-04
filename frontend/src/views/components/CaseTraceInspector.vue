@@ -17,7 +17,6 @@ import {
 import { copyText } from '../../utils/clipboard'
 import { errorMessage } from '../../utils/errors'
 import { useConfirm } from '../../composables/useConfirm'
-import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
 import {
   buildTraceModel,
@@ -50,8 +49,7 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: 'updated', detail: ExecutionDetail): void }>()
 
 const toast = useToastStore()
-const auth = useAuthStore()
-const { canInProject } = usePermissions()
+const { canInProject, canInProjectAny } = usePermissions()
 const confirm = useConfirm()
 const router = useRouter()
 
@@ -119,8 +117,9 @@ const ISSUE_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'UNKNOWN', label: '待定' },
 ]
 
+// R2 FINAL-05：标注/重试属于项目级业务权限，需同时看项目成员权限
 const canAnnotate = computed(() =>
-  auth.canAny(['execution:annotate', 'execution:retry']),
+  canInProjectAny(['execution:annotate', 'execution:retry']),
 )
 const hasAnnotation = computed(
   () =>

@@ -54,6 +54,11 @@ usage() {
   --demo                     启用内置 Mock 演示模式
   --skip-backup              跳过发版前数据库备份
   -h, --help                 显示帮助
+
+环境变量（预检覆盖开关）:
+  POOL_BUDGET_OVERRIDE=true        连接池预算超过 PG max_connections 时仅告警不拦截（R2 FINAL-06）
+  CONFIRM_SCHEMA_DOWNGRADE=true    回滚时数据库 schema 领先于目标版本仍继续（R2 FINAL-34，expand-only 迁移）
+  POSTGRES_MAX_CONNECTIONS         PostgreSQL max_connections（默认 300，与 compose postgres command 一致）
 EOF
 }
 
@@ -142,7 +147,83 @@ preflight_check() {
             fi
         fi
     fi
+    pool_budget_check
     "${COMPOSE[@]}" config --quiet
+}
+
+# R2 FINAL-06：连接池预算对账 —— 进程数 × 单进程峰值（pool + overflow）× 蓝绿双倍 必须 < PG max_connections。
+pool_budget_check() {
+    local pool_size max_overflow api_workers engines per_engine peak blue_green pg_max
+    pool_size="${POSTGRES_POOL_SIZE:-8}"
+    max_overflow="${POSTGRES_MAX_OVERFLOW:--1}"
+    if ! [[ "${max_overflow}" =~ ^-?[0-9]+$ ]] || [[ "${max_overflow}" -lt 0 ]]; then
+        max_overflow=$(( pool_size < 10 ? pool_size : 10 ))
+    fi
+    api_workers="${API_WORKERS:-2}"
+    # api×API_WORKERS + worker-qa + worker-dev + cron + db-init
+    engines=$(( api_workers + 4 ))
+    per_engine=$(( pool_size + max_overflow ))
+    peak=$(( engines * per_engine ))
+    blue_green=$(( peak * 2 ))
+    pg_max="${POSTGRES_MAX_CONNECTIONS:-300}"
+    echo "[INFO] 连接池预算: ${engines} 进程 × ${per_engine}（pool ${pool_size} + overflow ${max_overflow}）= ${peak} 常驻峰值；蓝绿双倍期 ${blue_green}；PG max_connections=${pg_max}"
+    if [[ "${blue_green}" -gt "${pg_max}" ]]; then
+        if [[ "${POOL_BUDGET_OVERRIDE:-false}" == "true" ]]; then
+            echo "[WARN] 连接池预算 ${blue_green} 超过 PG max_connections=${pg_max}，已通过 POOL_BUDGET_OVERRIDE=true 显式放行。" >&2
+        else
+            echo "[ERROR] 连接池预算超限：蓝绿双倍期 ${blue_green} > PG max_connections=${pg_max}。" >&2
+            echo "        请降低 POSTGRES_POOL_SIZE / POSTGRES_MAX_OVERFLOW / API_WORKERS，或提高 POSTGRES_MAX_CONNECTIONS（需重建 postgres 容器）。" >&2
+            exit 1
+        fi
+    fi
+}
+
+# R2 FINAL-34：回滚前校验数据库 alembic_version 是否领先于目标镜像的迁移 head。
+# 数据库领先（目标版本不认识当前 revision）时，旧代码可能因契约/列变更在线上崩溃，必须显式确认。
+rollback_schema_preflight() {
+    [[ "${ACTION}" == "rollback" ]] || return 0
+    local current_rev target_head known
+    current_rev="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-billingqa}" -d "${POSTGRES_DB:-batch_test}" \
+        -tAc "SELECT version_num FROM alembic_version" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -z "${current_rev}" ]]; then
+        echo "[INFO] 未读取到 alembic_version（首次初始化或库不可用），跳过回滚 schema 兼容预检。"
+        return 0
+    fi
+    if ! docker image inspect "${IMAGE_PREFIX}/backend:${CURRENT_VERSION}" >/dev/null 2>&1; then
+        echo "[WARN] 目标镜像 ${IMAGE_PREFIX}/backend:${CURRENT_VERSION} 本地不存在，无法预检迁移 head；将直接执行 db-init。"
+        return 0
+    fi
+    target_head="$(docker run --rm --entrypoint sh \
+        -e MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL:-}" \
+        "${IMAGE_PREFIX}/backend:${CURRENT_VERSION}" \
+        -c "cd /app && alembic heads 2>/dev/null" 2>/dev/null | awk '{print $1}' || true)"
+    if [[ -z "${target_head}" ]]; then
+        echo "[WARN] 无法从目标镜像读取迁移 head，跳过 schema 兼容预检。"
+        return 0
+    fi
+    if [[ "${current_rev}" == "${target_head}" ]]; then
+        echo "[INFO] 回滚 schema 预检通过：数据库 revision 与目标镜像 head 一致（${current_rev}）。"
+        return 0
+    fi
+    # 目标镜像的迁移历史是否包含当前库 revision：包含=目标不落后于库（安全），不包含=库领先（危险）
+    known="$(docker run --rm --entrypoint sh \
+        -e MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL:-}" \
+        "${IMAGE_PREFIX}/backend:${CURRENT_VERSION}" \
+        -c "cd /app && alembic history 2>/dev/null" 2>/dev/null | grep -c "${current_rev}" || true)"
+    if [[ "${known:-0}" -gt 0 ]]; then
+        echo "[INFO] 回滚 schema 预检通过：数据库 revision ${current_rev} 在目标镜像迁移历史内（目标 head ${target_head}）。"
+        return 0
+    fi
+    echo "[WARN] ============================================================" >&2
+    echo "[WARN] 数据库 revision ${current_rev} 领先于目标镜像 head ${target_head}：" >&2
+    echo "[WARN] 目标版本不认识当前库结构（含 contract/列变更），回滚后旧代码可能在线上崩溃。" >&2
+    echo "[WARN] 建议优先前向修复；如确需回滚请显式设置 CONFIRM_SCHEMA_DOWNGRADE=true。" >&2
+    echo "[WARN] ============================================================" >&2
+    if [[ "${CONFIRM_SCHEMA_DOWNGRADE:-false}" != "true" ]]; then
+        echo "[ERROR] 已阻止回滚：数据库 schema 领先于目标版本。" >&2
+        exit 1
+    fi
+    echo "[WARN] 已确认 CONFIRM_SCHEMA_DOWNGRADE=true，继续回滚（expand-only 迁移下旧代码通常可兼容）。"
 }
 
 load_offline_bundle() {
@@ -226,6 +307,8 @@ run_api_container() {
         -e APP_VERSION="${tag}" \
         -e DATABASE_URL="${RUNTIME_DATABASE_URL}" \
         -e REDIS_URL="${RUNTIME_REDIS_URL}" \
+        -e POSTGRES_POOL_SIZE="${API_POSTGRES_POOL_SIZE:-${POSTGRES_POOL_SIZE:-8}}" \
+        -e POSTGRES_MAX_OVERFLOW="${POSTGRES_MAX_OVERFLOW:--1}" \
         --read-only \
         --tmpfs /tmp:rw,size=512m,mode=1777 \
         --security-opt no-new-privileges:true \
@@ -256,6 +339,8 @@ run_worker_container() {
         -e APP_VERSION="${tag}" \
         -e DATABASE_URL="${RUNTIME_DATABASE_URL}" \
         -e REDIS_URL="${RUNTIME_REDIS_URL}" \
+        -e POSTGRES_POOL_SIZE="${WORKER_POSTGRES_POOL_SIZE:-${POSTGRES_POOL_SIZE:-6}}" \
+        -e POSTGRES_MAX_OVERFLOW="${POSTGRES_MAX_OVERFLOW:--1}" \
         --read-only \
         --tmpfs /tmp:rw,size=512m,mode=1777 \
         --security-opt no-new-privileges:true \
@@ -412,6 +497,7 @@ case "${ACTION}" in
         fi
 
         echo "[INFO] 执行前向兼容迁移 (db-init)..."
+        rollback_schema_preflight
         "${COMPOSE[@]}" run --rm db-init
 
         NETWORK="$(network_name)"

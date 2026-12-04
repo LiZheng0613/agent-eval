@@ -33,6 +33,7 @@ import type {
 } from '../types'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 type TabKey =
   | 'workers'
@@ -175,20 +176,26 @@ function statsQuery(): { since?: string; all_time?: boolean } {
   return { since: new Date(Date.now() - days * 86_400_000).toISOString() }
 }
 
-let statsLoadSeq = 0
+const statsLatest = useLatestRequest()
 
 async function loadStats(): Promise<void> {
-  const seq = ++statsLoadSeq
+  const run = statsLatest.begin()
   const query = statsQuery()
-  const [overviewData, factsData, datasetData] = await Promise.all([
-    api.stats.overview(query),
-    api.stats.facts(query),
-    api.stats.datasets(),
-  ])
-  if (seq !== statsLoadSeq) return
-  overview.value = overviewData
-  factStats.value = factsData
-  datasets.value = datasetData
+  try {
+    const [overviewData, factsData, datasetData] = await Promise.all([
+      api.stats.overview(query, run.signal),
+      api.stats.facts(query),
+      api.stats.datasets(),
+    ])
+    if (!run.isLatest()) return
+    overview.value = overviewData
+    factStats.value = factsData
+    datasets.value = datasetData
+  } catch (exc) {
+    // 被更新请求主动取消不是业务错误，交由最新请求负责渲染/报错
+    if (!run.isLatest() || isAbortError(exc)) return
+    throw exc
+  }
 }
 
 watch(statsWindow, () => {
@@ -278,18 +285,23 @@ async function refreshFactCases(): Promise<void> {
   }
 }
 
-let caseFactsSeq = 0
+const caseFactsLatest = useLatestRequest()
 
 async function loadCaseFacts(): Promise<void> {
-  const seq = ++caseFactsSeq
+  const run = caseFactsLatest.begin()
   const targetId = factCaseId.value
   if (targetId === null) {
     factRows.value = []
     return
   }
-  const rows = await api.cases.facts(targetId)
-  if (seq !== caseFactsSeq || factCaseId.value !== targetId) return
-  factRows.value = rows
+  try {
+    const rows = await api.cases.facts(targetId)
+    if (!run.isLatest() || factCaseId.value !== targetId) return
+    factRows.value = rows
+  } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc)) return
+    throw exc
+  }
 }
 
 const factDialogOpen = ref(false)

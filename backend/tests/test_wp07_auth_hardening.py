@@ -377,14 +377,16 @@ async def test_public_health_hides_component_details(monkeypatch: pytest.MonkeyP
     from billing_qa.main import app, health
 
     body = await health()
-    assert set(body) == {"status"}
+    # R2 FINAL-11：仅新增 redis_mode 观测字段（redis / fallback），仍不暴露任何组件细节
+    assert set(body) == {"status", "redis_mode"}
     assert body["status"] in {"ok", "degraded"}
+    assert body["redis_mode"] in {"redis", "fallback"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get("/health")
         assert response.status_code == 200
-        assert set(response.json()) == {"status"}
+        assert set(response.json()) == {"status", "redis_mode"}
         monkeypatch.setattr("billing_qa.main._docs_enabled", False)
         assert (await client.get("/docs")).status_code == 404
         assert (await client.get("/redoc")).status_code == 404

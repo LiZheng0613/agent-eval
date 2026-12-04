@@ -46,6 +46,7 @@ import { useToastStore } from '../stores/toast'
 import { fetchAllPages } from '../utils/pagination'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToastStore()
 const { canInProject } = usePermissions()
@@ -582,16 +583,16 @@ function caseDebugQuery(item: TestCase): string {
   return ''
 }
 
-async function loadAllCasesForDebug(): Promise<TestCase[]> {
+async function loadAllCasesForDebug(signal?: AbortSignal): Promise<TestCase[]> {
   // 分页拉取全量用例（后端单页上限 200），不按环境过滤，任意用例均可用于调试；
   // 剩余页分批并行（fetchAllPages）。
-  return fetchAllPages((page) => api.cases.list({ page, page_size: 200 }), 200)
+  return fetchAllPages((page) => api.cases.list({ page, page_size: 200 }, signal), 200)
 }
 
-let debugOpenSeq = 0
+const debugOpenLatest = useLatestRequest()
 
 async function openDebug(item: Environment): Promise<void> {
-  const seq = ++debugOpenSeq
+  const run = debugOpenLatest.begin()
   debugEnv.value = item
   debugCases.value = []
   debugCaseId.value = null
@@ -601,8 +602,8 @@ async function openDebug(item: Environment): Promise<void> {
   debugOpen.value = true
   debugLoadingCases.value = true
   try {
-    const all = await loadAllCasesForDebug()
-    if (seq !== debugOpenSeq) return
+    const all = await loadAllCasesForDebug(run.signal)
+    if (!run.isLatest()) return
     debugCases.value = all.sort((a, b) => {
       // 绑定当前环境的用例排前面作为默认首选，其余用例仍全部可选
       const aBound = a.environment_id === item.id ? 0 : 1
@@ -614,10 +615,10 @@ async function openDebug(item: Environment): Promise<void> {
       applyDebugCase()
     }
   } catch (exc) {
-    if (seq !== debugOpenSeq) return
+    if (!run.isLatest() || isAbortError(exc)) return
     debugError.value = errorMessage(exc)
   } finally {
-    if (seq === debugOpenSeq) debugLoadingCases.value = false
+    if (run.isLatest()) debugLoadingCases.value = false
   }
 }
 
@@ -772,7 +773,7 @@ const catalogAgents = ref<OpenCodeCatalogAgent[]>([])
 const catalogLoading = ref(false)
 const catalogLoaded = ref(false)
 const catalogError = ref('')
-let catalogRequestSeq = 0
+const catalogLatest = useLatestRequest()
 
 const catalogModelGroups = computed(() => {
   const groups: Array<{ provider: string; models: OpenCodeCatalogModel[] }> = []
@@ -802,7 +803,7 @@ const catalogAgentOptions = computed(() => {
 })
 
 function invalidateCatalog(): void {
-  catalogRequestSeq += 1
+  catalogLatest.cancel()
   catalogModels.value = []
   catalogAgents.value = []
   catalogLoaded.value = false
@@ -823,7 +824,7 @@ async function loadCatalog(options: { silent?: boolean } = {}): Promise<void> {
     return
   }
 
-  const seq = ++catalogRequestSeq
+  const run = catalogLatest.begin()
   catalogLoading.value = true
   catalogError.value = ''
   try {
@@ -835,7 +836,7 @@ async function loadCatalog(options: { silent?: boolean } = {}): Promise<void> {
       opencode_directory: modelForm.opencode_directory.trim() || null,
       model_id: editingModel.value?.id ?? null,
     })
-    if (seq !== catalogRequestSeq) return
+    if (!run.isLatest()) return
     catalogModels.value = result.models
     catalogAgents.value = result.agents
     catalogLoaded.value = true
@@ -843,12 +844,12 @@ async function loadCatalog(options: { silent?: boolean } = {}): Promise<void> {
       toast.success(`已拉取 ${result.models.length} 个可用模型、${result.agents.length} 个 Agent`)
     }
   } catch (exc) {
-    if (seq !== catalogRequestSeq) return
+    if (!run.isLatest() || isAbortError(exc)) return
     catalogLoaded.value = false
     catalogError.value = errorMessage(exc)
     if (!options.silent) toast.error(catalogError.value)
   } finally {
-    if (seq === catalogRequestSeq) catalogLoading.value = false
+    if (run.isLatest()) catalogLoading.value = false
   }
 }
 

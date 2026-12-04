@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 from contextvars import ContextVar
 from typing import Any
@@ -197,14 +198,53 @@ async def hydrate_execution_detail(
     return record
 
 
+def _collect_record_refs(record: ExecutionRecord) -> list[tuple[int, str]]:
+    """收集一条执行记录需要读取的 (project_id, ref)：记录级 + 各轮次级，保持顺序去重。"""
+    refs: list[tuple[int, str]] = []
+    project_id = getattr(record, "project_id", None)
+    record_ref = getattr(record, "trace_blob_ref", None)
+    if record_ref and project_id is not None:
+        refs.append((int(project_id), str(record_ref)))
+    for turn in getattr(record, "turns", None) or []:
+        turn_ref = getattr(turn, "trace_blob_ref", None)
+        turn_project_id = getattr(turn, "project_id", None)
+        if turn_ref and turn_project_id is not None:
+            refs.append((int(turn_project_id), str(turn_ref)))
+    return refs
+
+
+#: 批量导出时并发读取 / 解压不同轨迹文件的上限（R2 FINAL-26）
+HYDRATE_CONCURRENCY = 8
+
+
 async def hydrate_execution_records(
     db: AsyncSession,
     records: Iterable[ExecutionRecord],
 ) -> None:
-    """批量 hydrate（导出/列表场景）：开启请求级缓存，同一 Trace 文件仅解压一次。"""
+    """批量 hydrate（导出/列表场景）：开启请求级缓存，同一 Trace 文件仅解压一次。
+
+    R2 FINAL-26：不同轨迹文件以 ``asyncio.Semaphore(8)`` 有限并发读取解压，
+    **并发阶段只做纯磁盘 / zstd IO**（``_read_blob``），ORM 对象回填仍在之后串行执行，
+    避免 ``AsyncSession`` 跨协程共享写。
+    """
     token = _blob_cache.set({})
     try:
-        for record in records:
+        record_list = list(records)
+        unique_refs: dict[tuple[int, str], None] = {}
+        for record in record_list:
+            for key in _collect_record_refs(record):
+                unique_refs.setdefault(key)
+
+        semaphore = asyncio.Semaphore(HYDRATE_CONCURRENCY)
+
+        async def _prefetch(key: tuple[int, str]) -> None:
+            async with semaphore:
+                await _read_blob(*key)
+
+        if unique_refs:
+            await asyncio.gather(*(_prefetch(key) for key in unique_refs))
+        for record in record_list:
+            # 命中请求级缓存：此处不再触发磁盘 IO，仅串行回填 ORM 对象
             await hydrate_execution_detail(db, record, record.turns)
     finally:
         _blob_cache.reset(token)

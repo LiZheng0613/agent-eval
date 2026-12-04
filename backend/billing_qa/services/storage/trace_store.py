@@ -220,23 +220,39 @@ class TraceFileStore:
         domain_code: str | None = None,
         stage: str | None = None,
     ) -> TraceFileRef:
-        """把单轮重型字段合并进执行轨迹文件。"""
+        """把单轮重型字段写入执行轨迹（R2 FINAL-25 写入优化）。
+
+        * 主文件不存在（首轮）：直接写主文件，保持历史单文件布局；
+        * 主文件已存在：**追加**一个 zstd 帧到同目录 journal 文件
+          ``exec_{id}.journal.json.zst``，不再每轮「整文件解压 → 合并 → 重压缩」，
+          N 轮写入总成本由 O(N²) 降为 O(N)；
+        * 读取时自动合并主文件 + journal（journal 中同一轮次覆盖主文件）；
+          执行级 ``merge=True`` 写入时顺手把 journal 压实回主文件并删除 journal，
+          存量单文件 ``.json.zst`` 读取路径 100% 不变。
+        """
+        ref = trace_ref or self.build_ref(
+            project_id,
+            execution_id,
+            domain_code=domain_code,
+            stage=stage,
+            task_id=task_id,
+        )
+        path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
         patch = {
             "schema": TRACE_SCHEMA_NAME,
             "schema_version": TRACE_SCHEMA_VERSION,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "turns": {str(int(turn_index)): payload},
         }
-        return await self.save_execution_trace(
-            project_id=project_id,
-            execution_id=execution_id,
-            task_id=task_id,
-            payload=patch,
-            trace_ref=trace_ref,
-            merge=True,
-            domain_code=domain_code,
-            stage=stage,
+        size = await asyncio.to_thread(
+            self._write_turn_sync,
+            path,
+            patch,
+            int(project_id),
+            int(execution_id),
+            task_id,
         )
+        return TraceFileRef(ref=ref, size_bytes=size)
 
     async def append_or_save_execution_trace(
         self,
@@ -261,6 +277,77 @@ class TraceFileStore:
             stage=stage,
         )
 
+    # ---------------------------------------------------------------- journal
+    @staticmethod
+    def _journal_path(path: Path) -> Path:
+        """与主文件同目录的追加式 journal：``exec_{id}.journal.json.zst``。"""
+        return path.with_name(f"{path.name[: -len(TRACE_SUFFIX)]}.journal{TRACE_SUFFIX}")
+
+    _JOURNAL_HEADER = 8  # 每帧前置 8 字节大端长度，便于逐帧读取与解压上限控制
+
+    def _append_journal_sync(self, journal: Path, patch: dict[str, Any]) -> int:
+        """向 journal 追加一个 zstd 帧（长度前缀 + 压缩 JSON）。"""
+        payload = redact_secrets(patch, current_secret_values_var.get())
+        raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        compressor = zstd.ZstdCompressor(level=int(settings.trace_zstd_level))
+        compressed = compressor.compress(raw)
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with journal.open("ab") as fh:
+            fh.write(len(compressed).to_bytes(TraceFileStore._JOURNAL_HEADER, "big"))
+            fh.write(compressed)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return len(compressed)
+
+    def _write_turn_sync(
+        self,
+        path: Path,
+        patch: dict[str, Any],
+        project_id: int,
+        execution_id: int,
+        task_id: int | None,
+    ) -> int:
+        try:
+            if not path.exists():
+                # 首轮：主文件尚不存在，直接写主文件（保持单文件布局与历史契约）
+                return self._save_sync(path, patch, project_id, execution_id, task_id, False)
+            return self._append_journal_sync(self._journal_path(path), patch)
+        except TraceStorageError:
+            raise
+        except Exception as exc:  # 统一包装为可回退的存储错误
+            raise TraceStorageError(f"Trace 写入失败: {type(exc).__name__}: {exc}") from exc
+
+    @staticmethod
+    def _read_journal_sync(journal: Path) -> list[dict[str, Any]]:
+        """逐帧读取 journal；尾部不完整帧（进程中途崩溃）忽略并告警。"""
+        frames: list[dict[str, Any]] = []
+        decompressor = zstd.ZstdDecompressor()
+        max_bytes = int(settings.trace_max_decompressed_bytes)
+        with journal.open("rb") as fh:
+            while True:
+                header = fh.read(TraceFileStore._JOURNAL_HEADER)
+                if len(header) < TraceFileStore._JOURNAL_HEADER:
+                    if header:
+                        logger.warning("Trace journal 尾部帧头不完整，已忽略: %s", journal)
+                    break
+                length = int.from_bytes(header, "big")
+                if length <= 0 or length > max_bytes:
+                    logger.warning("Trace journal 帧长度非法（%d），已忽略: %s", length, journal)
+                    break
+                frame = fh.read(length)
+                if len(frame) < length:
+                    logger.warning("Trace journal 尾部帧不完整，已忽略: %s", journal)
+                    break
+                try:
+                    raw = decompressor.decompress(frame, max_output_size=max_bytes)
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception as exc:  # noqa: BLE001 - 损坏帧不应导致整份轨迹不可读
+                    logger.warning("Trace journal 帧损坏，已忽略: %s (%s)", journal, exc)
+                    continue
+                if isinstance(payload, dict):
+                    frames.append(payload)
+        return frames
+
     def _save_sync(
         self,
         path: Path,
@@ -272,6 +359,7 @@ class TraceFileStore:
     ) -> int:
         try:
             existing: dict[str, Any] = {}
+            journal = self._journal_path(path)
             if merge and path.exists():
                 existing = self._read_sync(path)
             data = self._merge(existing, payload) if merge else dict(payload)
@@ -295,6 +383,9 @@ class TraceFileStore:
             finally:
                 if temp_path.exists():
                     temp_path.unlink(missing_ok=True)
+            # 执行级写入即压实：journal 中的轮次已合并进主文件，删除 journal
+            if journal.exists():
+                journal.unlink(missing_ok=True)
             return len(compressed)
         except TraceStorageError:
             raise
@@ -341,11 +432,39 @@ class TraceFileStore:
                 f"Trace 读取失败: {type(exc).__name__}: {exc}"
             ) from exc
 
+    @classmethod
+    def _read_sync(cls, path: Path) -> dict[str, Any]:
+        """读取主文件（分块流式解压 + 字节上限）并合并 journal 中的追加轮次。"""
+        data = cls._read_main_sync(path)
+        journal = cls._journal_path(path)
+        if journal.exists():
+            turns = dict(data.get("turns") or {})
+            for frame in cls._read_journal_sync(journal):
+                for key, value in (frame.get("turns") or {}).items():
+                    if isinstance(value, dict):
+                        turns[str(key)] = value
+            data["turns"] = turns
+        return data
+
     @staticmethod
-    def _read_sync(path: Path) -> dict[str, Any]:
+    def _read_main_sync(path: Path) -> dict[str, Any]:
+        """分块流式解压主文件；累计字节超过 ``TRACE_MAX_DECOMPRESSED_BYTES`` 立即中止。"""
+        max_bytes = int(settings.trace_max_decompressed_bytes)
         decompressor = zstd.ZstdDecompressor()
-        with path.open("rb") as fh, decompressor.stream_reader(fh) as reader:
-            raw = reader.read()
+        chunks: list[bytes] = []
+        total = 0
+        with path.open("rb") as fh, decompressor.stream_reader(fh, read_across_frames=True) as reader:
+            while True:
+                chunk = reader.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise TraceStorageError(
+                        f"Trace 解压后超过上限 {max_bytes} 字节（疑似解压炸弹或异常大文件），已中止读取"
+                    )
+                chunks.append(chunk)
+        raw = b"".join(chunks)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise TraceStorageError("Trace 文件内容不是 JSON 对象")
@@ -458,6 +577,8 @@ class TraceFileStore:
 
     @staticmethod
     def _unlink_sync(path: Path) -> bool:
+        # 主文件与追加式 journal 一并删除（幂等）
+        TraceFileStore._journal_path(path).unlink(missing_ok=True)
         try:
             path.unlink()
             return True

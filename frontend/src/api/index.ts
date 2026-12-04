@@ -220,8 +220,8 @@ export const api = {
       include_archived?: boolean
       page?: number
       page_size?: number
-    }) =>
-      http.get<Page<Environment>>('/environments', query),
+    }, signal?: AbortSignal) =>
+      http.get<Page<Environment>>('/environments', query, signal),
     get: (id: number) => http.get<Environment>(`/environments/${id}`),
     create: (payload: EnvironmentPayload) => http.post<Environment>('/environments', payload),
     update: (id: number, payload: EnvUpdate) =>
@@ -248,7 +248,7 @@ export const api = {
       keyword?: string
       page?: number
       page_size?: number
-    }) => http.get<Page<ModelConfig>>('/models', query),
+    }, signal?: AbortSignal) => http.get<Page<ModelConfig>>('/models', query, signal),
     get: (id: number) => http.get<ModelConfig>(`/models/${id}`),
     create: (payload: ModelPayload) => http.post<ModelConfig>('/models', payload),
     update: (id: number, payload: ModelUpdate) =>
@@ -267,7 +267,7 @@ export const api = {
       is_active?: boolean
       page?: number
       page_size?: number
-    }) => http.get<Page<PromptListItem>>('/prompts', query),
+    }, signal?: AbortSignal) => http.get<Page<PromptListItem>>('/prompts', query, signal),
     get: (id: number) => http.get<PromptTemplate>(`/prompts/${id}`),
     create: (payload: {
       code: string
@@ -316,8 +316,8 @@ export const api = {
       keyword?: string
       page?: number
       page_size?: number
-    }) => http.get<Page<TestCase>>('/cases', query),
-    get: (id: number) => http.get<TestCase>(`/cases/${id}`),
+    }, signal?: AbortSignal) => http.get<Page<TestCase>>('/cases', query, signal),
+    get: (id: number, signal?: AbortSignal) => http.get<TestCase>(`/cases/${id}`, undefined, signal),
     create: (payload: CasePayload) => http.post<TestCase>('/cases', payload),
     aiDraft: (payload: CaseAIDraftRequest) =>
       http.post<CaseAIDraftResponse>('/cases/ai-draft', payload),
@@ -430,7 +430,7 @@ export const api = {
       box?: 'incoming' | 'outgoing' | 'all'
       page?: number
       page_size?: number
-    }) => http.get<PromotionList>('/case-flow/promotions', query),
+    }, signal?: AbortSignal) => http.get<PromotionList>('/case-flow/promotions', query, signal),
     promotion: (id: number) =>
       http.get<CasePromotionDetail>(`/case-flow/promotions/${id}`),
     promotionEvidenceTrace: (id: number) =>
@@ -452,10 +452,11 @@ export const api = {
       keyword?: string
       schedule_type?: TaskScheduleType
       include_runs?: boolean
+      include_case_ids?: boolean
       page?: number
       page_size?: number
-    }) => http.get<Page<BatchTask>>('/tasks', query),
-    get: (id: number) => http.get<BatchTask>(`/tasks/${id}`),
+    }, signal?: AbortSignal) => http.get<Page<BatchTask>>('/tasks', query, signal),
+    get: (id: number, signal?: AbortSignal) => http.get<BatchTask>(`/tasks/${id}`, undefined, signal),
     create: (payload: {
       name: string
       description?: string | null
@@ -571,14 +572,14 @@ export const api = {
       hours?: number
       page?: number
       page_size?: number
-    }) => http.get<Page<ExecutionListItem>>('/executions', query),
+    }, signal?: AbortSignal) => http.get<Page<ExecutionListItem>>('/executions', query, signal),
     passRate: (hours = 24) =>
       http.get<ExecutionPassRate>('/executions/pass-rate', { hours }),
     summary: (query?: { hours?: number; days?: number }) =>
       http.get<ExecutionSummary>('/executions/summary', query),
     environmentSummary: (query?: { days?: number }) =>
       http.get<ExecutionEnvironmentSummary>('/executions/environment-summary', query),
-    get: (id: number) => http.get<ExecutionDetail>(`/executions/${id}`),
+    get: (id: number, signal?: AbortSignal) => http.get<ExecutionDetail>(`/executions/${id}`, undefined, signal),
     annotate: (id: number, payload: ExecutionAnnotationPayload) =>
       http.patch<ExecutionDetail>(`/executions/${id}/annotation`, payload),
     raw: (id: number) => http.get<RawExecution>(`/executions/${id}/raw`),
@@ -764,8 +765,8 @@ export const api = {
   // ---------------------------------------------------------------- 运营：统计
   stats: {
     /** 时间窗参数：不传时后端默认只统计近 30 天（stats_default_window_days）。 */
-    overview: (query?: { since?: string; until?: string; all_time?: boolean }) =>
-      http.get<FactStatsOverview>('/stats/overview', query),
+    overview: (query?: { since?: string; until?: string; all_time?: boolean }, signal?: AbortSignal) =>
+      http.get<FactStatsOverview>('/stats/overview', query, signal),
     facts: (query?: { case_id?: number; since?: string; until?: string; all_time?: boolean }) =>
       http.get<FactStatItem[]>('/stats/facts', query),
     datasets: () => http.get<DatasetStatItem[]>('/stats/datasets'),

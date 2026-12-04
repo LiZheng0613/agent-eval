@@ -2,34 +2,45 @@
 # 一键构建、上传并升级远程 billing-qa-bench
 #
 # 前置（一次性）：
-#   ssh-copy-id -p 443 root@<REMOTE_HOST>
-# 或在 Windows 上把 id_rsa.pub 追加到远端 /root/.ssh/authorized_keys。
+#   ssh-copy-id -p 443 <USER>@<REMOTE_HOST>
+# 或在 Windows 上把 id_rsa.pub 追加到远端 ~/.ssh/authorized_keys。
 #
-# 用法：
-#   .\deploy\scripts\remote-upgrade.ps1 -Version v2.0.0-rc5 -Build -Demo
-#   .\deploy\scripts\remote-upgrade.ps1 -Version v2.0.0-rc5 -Demo       # 使用预构建镜像
-#   .\deploy\scripts\remote-upgrade.ps1 -NoDeploy                     # 仅校验上传/解包/脚本语法
+# 用法（R2 FINAL-07：RemoteHost / User 为必填，不再内置任何公网地址；Demo 默认关闭）：
+#   .\deploy\scripts\remote-upgrade.ps1 -RemoteHost 10.0.0.8 -User deploy -Version v2.0.0-rc5 -Build
+#   .\deploy\scripts\remote-upgrade.ps1 -RemoteHost 10.0.0.8 -User deploy -Version v2.0.0-rc5 -Demo   # 演示模式（严禁公网暴露）
+#   .\deploy\scripts\remote-upgrade.ps1 -RemoteHost 10.0.0.8 -User deploy -NoDeploy                   # 仅校验上传/解包/脚本语法
 #
 # 说明：
 #   - 仅打包当前 Git HEAD 的已跟踪文件，不会上传 .env.docker。
-#   - 远端 .env.docker 在解包前备份、解包后恢复。
-#   - 生产建议 CI 预构建镜像后使用不带 -Build 的方式，部署临界路径约 16.6s。
+#   - 远端 .env.docker 与 nginx upstream 在解包前备份到私有目录（umask 077 / 0700），
+#     源码包先解压到临时目录并校验关键文件后再切换，升级成功后清理备份；失败时保留供恢复。
+#   - 建议使用非 root 的部署账号（需在 docker 组），避免以 root 运行容器与脚本。
+#   - 生产建议 CI 预构建镜像后使用不带 -Build 的方式。
 # ==============================================================================
 [CmdletBinding()]
 param(
     [string]$Version = ("demo-" + (Get-Date -Format "yyyyMMddHHmm")),
-    [string]$RemoteHost = "42.192.113.96",
+    [Parameter(Mandatory = $true)]
+    [string]$RemoteHost,
     [int]$Port = 443,
-    [string]$User = "root",
+    [Parameter(Mandatory = $true)]
+    [string]$User,
     [string]$RemoteDir = "/opt/billing-qa-e2e",
     [string]$IdentityFile = (Join-Path $HOME ".ssh\id_rsa"),
     [switch]$Build,
-    [bool]$Demo = $true,
+    [bool]$Demo = $false,
     [string]$HealthUrl = "http://127.0.0.1/health",
     [switch]$NoDeploy
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($Demo) {
+    Write-Warning "[SECURITY] -Demo 会创建固定口令演示账号并无鉴权 Mock 服务，严禁将该部署直接暴露到公网。"
+}
+if ($User -eq "root") {
+    Write-Warning "[SECURITY] 正在以 root 执行远端升级，建议改用加入 docker 组的非特权部署账号。"
+}
 
 foreach ($cmd in @("git", "ssh", "scp")) {
     if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
@@ -79,17 +90,43 @@ $deployLine = if ($NoDeploy) {
 
 $remoteScript = @"
 set -euo pipefail
+umask 077
 cd "$RemoteDir"
-cp .env.docker /tmp/bqb-env.backup
-cp deploy/nginx/upstream_api.inc /tmp/bqb-upstream.backup
-tar xzf src.tar.gz --warning=no-timestamp
+# R2 FINAL-33：备份放入 0700 私有目录、文件 0600，不再落到公共 /tmp
+mkdir -p .upgrade_backup && chmod 700 .upgrade_backup
+if [ -f .env.docker ]; then cp .env.docker .upgrade_backup/env.docker; chmod 600 .upgrade_backup/env.docker; fi
+if [ -f deploy/nginx/upstream_api.inc ]; then cp deploy/nginx/upstream_api.inc .upgrade_backup/upstream_api.inc; fi
+# deploy/ 下的运行期产物（数据库备份、发布历史）不在 git 跟踪内，切换前先挪出
+if [ -d deploy/backups ]; then mv deploy/backups .upgrade_backup/backups; fi
+if [ -f deploy/.release-history ]; then mv deploy/.release-history .upgrade_backup/.release-history; fi
+# 先校验源码包完整性，再解压到临时目录并检查关键文件，避免中途失败留下半残源码树
+gzip -t src.tar.gz
+rm -rf .upgrade_tmp && mkdir .upgrade_tmp && chmod 700 .upgrade_tmp
+tar xzf src.tar.gz -C .upgrade_tmp --warning=no-timestamp
+test -f .upgrade_tmp/docker-compose.yml
+test -f .upgrade_tmp/deploy/scripts/release.sh
+test -d .upgrade_tmp/backend
+bash -n .upgrade_tmp/deploy/scripts/release.sh
+# 校验通过后按顶层条目逐个原子切换（rename），保留运行期持久文件
+( cd .upgrade_tmp && find . -mindepth 1 -maxdepth 1 -printf '%f\n' ) | while read -r entry; do
+    case "$entry" in
+        .env.docker|src.tar.gz|remote-upgrade.sh|.upgrade_backup|.upgrade_tmp) continue ;;
+    esac
+    rm -rf "./$entry"
+    mv ".upgrade_tmp/$entry" "./$entry"
+done
+rm -rf .upgrade_tmp
 rm -f src.tar.gz
-cp /tmp/bqb-env.backup .env.docker
-cp /tmp/bqb-upstream.backup deploy/nginx/upstream_api.inc
-chmod 600 .env.docker
-bash -n deploy/scripts/release.sh
+# 恢复运行期配置与产物（nginx upstream 若被源码包覆盖则还原，保持 bind mount 文件内容一致）
+if [ -f .upgrade_backup/env.docker ]; then cp .upgrade_backup/env.docker .env.docker; chmod 600 .env.docker; fi
+if [ -f .upgrade_backup/upstream_api.inc ]; then cp .upgrade_backup/upstream_api.inc deploy/nginx/upstream_api.inc; fi
+if [ -d .upgrade_backup/backups ]; then mv .upgrade_backup/backups deploy/backups; fi
+if [ -f .upgrade_backup/.release-history ]; then mv .upgrade_backup/.release-history deploy/.release-history; fi
+chmod +x deploy/scripts/*.sh 2>/dev/null || true
 $deployLine
 curl -fsS "$HealthUrl"
+# 升级与健康检查均成功后清理临时备份（失败时 set -e 直接退出，备份保留供恢复）
+rm -rf .upgrade_backup
 "@
 
 # 通过 scp 上传脚本再执行，避免 PowerShell 管道编码/BOM 导致远端 bash 失败。
