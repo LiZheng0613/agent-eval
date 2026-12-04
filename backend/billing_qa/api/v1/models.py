@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,8 +28,10 @@ from billing_qa.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from billing_qa.core.net_guard import assert_url_allowed, assert_url_syntax
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
+from billing_qa.core.secret_masker import merge_placeholders
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.enums import ModelConnectionType, ModelRole
@@ -183,6 +186,16 @@ def _apply_connection_defaults(model: ModelConfig) -> None:
             raise ValidationError("OpenAI 兼容接入需填写 model_name")
 
 
+def _assert_model_targets_allowed(model: ModelConfig) -> None:
+    """P0-04：模型服务地址保存前的同步快速校验（完整 DNS 校验在真正发起请求前）。"""
+    if model.serve_url:
+        assert_url_syntax(
+            _compose_serve_base(model.serve_url, model.serve_port or 4096), field="serve_url"
+        )
+    if model.base_url:
+        assert_url_syntax(model.base_url, field="base_url")
+
+
 @router.get("", response_model=Page[ModelConfigOut], summary="模型列表")
 async def list_models(
     role: ModelRole | None = None,
@@ -263,6 +276,7 @@ async def create_model(
         model = ModelConfig(**data)
         target.apply(model)
         _apply_connection_defaults(model)
+        _assert_model_targets_allowed(model)
         model.api_key_encrypted = encrypt_value(payload.api_key)
         model.serve_password_encrypted = encrypt_value(payload.serve_password)
         db.add(model)
@@ -316,8 +330,9 @@ async def opencode_catalog(
     # 外部 HTTP 请求前释放 DB 连接
     if hasattr(db, "rollback"):
         await db.rollback()
-    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
     base_url = _compose_serve_base(serve_url, serve_port or 4096)
+    # P0-04：拉取 OpenCode 目录前完整校验目标（含 DNS 解析出的全部 IP）
+    await assert_url_allowed(base_url, field="serve_url")
     catalog = await fetch_opencode_catalog(
         base_url,
         username=username,
@@ -403,9 +418,14 @@ async def update_model(
             project_id=target.project_id,
             domain_id=target.domain_id,
         )
+        old_extra_params = copy.deepcopy(model.extra_params)
         for key, value in data.items():
             setattr(model, key, value)
         _apply_connection_defaults(model)
+        _assert_model_targets_allowed(model)
+        # P2-12：extra_params 中的 *** 占位符保留库中原值
+        if "extra_params" in data:
+            model.extra_params = merge_placeholders(payload.extra_params, old_extra_params)
 
         api_key_replaced = False
         if payload.api_key is not None:
@@ -519,7 +539,13 @@ async def test_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Model
     # 发起外部 LLM 连通性测试前释放 DB 连接
     if hasattr(db, "rollback"):
         await db.rollback()
-    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
+    # P0-04：连通性测试前完整校验模型服务地址（含 DNS 解析出的全部 IP）
+    if context.serve_url:
+        await assert_url_allowed(
+            _compose_serve_base(context.serve_url, context.serve_port or 4096),
+            field="serve_url",
+        )
+    await assert_url_allowed(context.base_url, field="base_url")
     started = time.perf_counter()
     try:
         async with LLMClient(context) as client:

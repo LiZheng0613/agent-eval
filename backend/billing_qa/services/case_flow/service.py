@@ -2121,8 +2121,15 @@ async def approve_promotion(
             )
             promotion.target_case_id = target_case.id
         else:
+            # P3-03：对目标用例加行锁，避免两张并发流转单同时更新同一 QA 用例导致版本号 / 唯一约束 500
             target_case = (
-                await db.get(TestCase, promotion.target_case_id)
+                (
+                    await db.execute(
+                        select(TestCase)
+                        .where(TestCase.id == promotion.target_case_id)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
                 if promotion.target_case_id is not None
                 else None
             )
@@ -2137,8 +2144,22 @@ async def approve_promotion(
                         )
                         .order_by(TestCase.id)
                         .limit(1)
+                        .with_for_update(skip_locked=True)
                     )
                 ).scalar_one_or_none()
+                if target_case is None and promotion.target_case_id is None:
+                    # 可能只是被另一张并发流转单短暂锁定：按版本冲突处理，提示稍后重试
+                    locked = (
+                        await db.execute(
+                            select(TestCase.id).where(
+                                TestCase.project_id == promotion.target_project_id,
+                                TestCase.lineage_key == source_case.lineage_key,
+                                TestCase.deleted_at.is_(None),
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if locked is not None:
+                        raise ConflictError("目标 QA 用例正在被其他流转单处理，请稍后重试")
             if target_case is None or target_case.deleted_at is not None:
                 raise ConflictError("目标 QA 用例已不存在，请退回开发后重新提交")
             baseline = (promotion.gate_report or {}).get("target_version_at_submit")
@@ -2153,7 +2174,13 @@ async def approve_promotion(
             target_case.upstream_revision_version = None
             target_case.updated_by = reviewer.username
             target_case.current_version += 1
-            await db.flush()
+            try:
+                await db.flush()
+            except IntegrityError as exc:
+                # 并发流转单同时指向同一目标用例：唯一约束冲突转 409 业务错误
+                raise ConflictError(
+                    "目标 QA 用例正在被其他流转单更新，请稍后重试"
+                ) from exc
             db.add(
                 TestCaseRevision(
                     case_id=target_case.id,

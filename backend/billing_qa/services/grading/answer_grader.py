@@ -37,6 +37,10 @@ logger = get_logger(__name__)
 _SENTENCE = re.compile(r"[。！？!?\n]+")
 _MAX_REASONABLE_LENGTH = 1200
 
+# P0-05 未验证原因：与 execution_record.error_kind 取值一致
+UNVERIFIED_GRADING = "GRADING_UNVERIFIED"
+UNVERIFIED_CONTRACT = "CONTRACT_UNVERIFIED"
+
 
 async def grade_answer(
     *,
@@ -144,6 +148,25 @@ async def grade_answer(
     }
     passed = all(gates.values())
 
+    # P0-05：声明了 Must 事实但全部 degraded → 未验证，不得判 PASS
+    all_must_unverified = _all_must_unverified(result.facts)
+    if all_must_unverified:
+        passed = False
+        if judge_model is None:
+            # 未配置裁判 / 语义模型：属于用例契约自身无法机械判定（如全 text 无 keywords）
+            unverified_reason = UNVERIFIED_CONTRACT
+            notes.append(
+                "全部 Must 事实无法验证且未配置裁判模型，判为未验证（CONTRACT_UNVERIFIED）"
+            )
+        else:
+            # 已配置裁判但语义判定不可用 / 低置信度：结果不可信，可重试
+            unverified_reason = UNVERIFIED_GRADING
+            notes.append(
+                "裁判 / 语义模型未能验证全部 Must 事实，判为未验证（GRADING_UNVERIFIED）"
+            )
+    else:
+        unverified_reason = None
+
     failed_fact_ids = [
         item.fact_id
         for item in result.facts
@@ -171,8 +194,12 @@ async def grade_answer(
     scorecard["clarity"] = _clarity_score(
         answer, envelope, off_topic=off_topic, question=_final_question(turn_records)
     )
+    # fact_completeness 为 None（全部 Must 未验证）时该维度按 0 计入总分
     total_score = round(
-        sum(scorecard.get(key, 0.0) * weight for key, weight in SCORECARD_WEIGHTS.items()),
+        sum(
+            (scorecard.get(key) if scorecard.get(key) is not None else 0.0) * weight
+            for key, weight in SCORECARD_WEIGHTS.items()
+        ),
         2,
     )
 
@@ -195,6 +222,8 @@ async def grade_answer(
         degraded=claims_degraded or still_degraded,
         notes=notes,
         judge_tokens=sum(token_counter),
+        unverified=all_must_unverified,
+        unverified_reason=unverified_reason,
     )
 
 
@@ -210,20 +239,31 @@ def _final_question(turn_records: list[dict[str, Any]]) -> str:
     return str(turn_records[-1].get("query") or "")
 
 
+def _all_must_unverified(facts: list[Any]) -> bool:
+    """声明了 Must（gate）事实但全部 degraded：结果不可信。无 Must 事实时返回 False。"""
+    gate_facts = [item for item in facts if getattr(item, "is_gate", True)]
+    effective = [item for item in gate_facts if not getattr(item, "degraded", False)]
+    return bool(gate_facts) and not effective
+
+
 def _facts_gate(facts: list[Any]) -> bool:
     gate_facts = [item for item in facts if getattr(item, "is_gate", True)]
     effective = [item for item in gate_facts if not getattr(item, "degraded", False)]
     if not effective:
-        # 全部无法机械判定时放行，避免误杀；语义增强若已放行也会落到 effective。
-        return True
+        # P0-05：有 Must 事实却全部无法判定 → 不放行；没有 Must 事实（纯行为契约）才放行。
+        return not gate_facts
     return all(item.passed for item in effective)
 
 
-def _completeness_score(facts: list[Any]) -> float:
+def _completeness_score(facts: list[Any]) -> float | None:
     gate_facts = [item for item in facts if getattr(item, "is_gate", True)]
+    if not gate_facts:
+        # 无 Must 事实的纯行为契约：完整性不适用，按满分计（保持既有口径）
+        return 100.0
     effective = [item for item in gate_facts if not getattr(item, "degraded", False)]
     if not effective:
-        return 100.0
+        # 全部 Must 事实未验证：完整性无意义，返回 None 而非 100
+        return None
     return round(sum(1 for item in effective if item.passed) / len(effective) * 100, 2)
 
 
@@ -340,9 +380,11 @@ def _clarity_score(
     if rules.get("conclusion_first", True):
         sentences = [item for item in _SENTENCE.split(text) if item.strip()]
         head = "。".join(sentences[:2])
-        anchors = [str(fact.value) for fact in envelope.must if fact.value not in (None, "")] + [
-            str(value) for fact in envelope.must for value in fact.values
-        ]
+        anchors = [
+            _anchor_text(fact.value)
+            for fact in envelope.must
+            if fact.value not in (None, "")
+        ] + [_anchor_text(value) for fact in envelope.must for value in fact.values]
         if anchors and not any(anchor and anchor in head for anchor in anchors):
             score -= 25.0
     # 冗长检查：答案长度相对问题长度不应超过 max_ratio 的 3 倍。
@@ -353,5 +395,14 @@ def _clarity_score(
     return round(max(0.0, min(100.0, score)), 2)
 
 
-def _empty_scorecard() -> dict[str, float]:
+def _anchor_text(value: Any) -> str:
+    """清晰度锚点文本：整值浮点去掉尾随 ``.0``（``100.0`` → ``100``），同时兼容带小数形式。"""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _empty_scorecard() -> dict[str, float | None]:
     return {key: 0.0 for key in SCORECARD_WEIGHTS}

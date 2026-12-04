@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import time
+import uuid
 from collections import OrderedDict
 from typing import Any
 
@@ -13,8 +15,13 @@ import redis.asyncio as aioredis
 
 from billing_qa.core.config import settings
 from billing_qa.core.logging import get_logger
+from billing_qa.core.rate_limiter import QpsLimiter
 
 logger = get_logger(__name__)
+
+
+def _fixed_window(now: float, window_seconds: int) -> int:
+    return int(now // max(1, window_seconds))
 
 # 本地降级字典最大容量，防止长周期运行无界增长造成内存泄漏
 _LOCAL_MAX_ENTRIES = 2048
@@ -94,9 +101,44 @@ end
 return 0
 """
 
+# 任务级令牌桶（P1-03）：HASH 保存剩余令牌与上次补充时刻，按 rate 匀速补充、burst 封顶。
+_QPS_TOKEN_SCRIPT = """
+local now = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local burst = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(data[1])
+local ts = tonumber(data[2])
+if tokens == nil or ts == nil then
+    tokens = burst
+    ts = now
+end
+local delta = math.max(0, now - ts) / 1000.0
+tokens = math.min(burst, tokens + delta * rate)
+local allowed = 0
+if tokens >= 1 then
+    tokens = tokens - 1
+    allowed = 1
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return allowed
+"""
+
 
 class ControlStoreError(RuntimeError):
     """Redis 瞬时通信异常（用于区分「锁已易主」与「网络抖动」）。"""
+
+
+# P2-14：登录限流。固定窗口计数（INCR + EXPIRE 原子化），IP 维度限频 + IP+username 失败计数。
+_LOGIN_WINDOW_SCRIPT = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return current
+"""
 
 
 class ControlStore:
@@ -116,6 +158,13 @@ class ControlStore:
         self._revoked_jtis: OrderedDict[str, float] = OrderedDict()
         # 进程内并发槽位：slot_key -> {holder: 过期 monotonic 秒}
         self._local_slots: dict[str, dict[str, float]] = {}
+        # 进程内任务级 QPS 令牌桶（Redis 不可用时的降级）：task_id -> QpsLimiter
+        self._local_qps: dict[int, Any] = {}
+        # 进程内 WS 一次性票据（Redis 不可用时的降级）：ticket -> (jwt, 过期时刻)
+        self._local_ws_tickets: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        # 进程内登录限流计数（Redis 不可用时的降级）
+        self._local_login_counters: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._local_login_failures: OrderedDict[str, int] = OrderedDict()
         # 进程内唤醒信号计数（Redis 不可用时的兜底）
         self._local_wakes: dict[str, int] = {}
         self._connected = False
@@ -485,6 +534,154 @@ class ControlStore:
                 logger.warning("发布 Redis 队列唤醒失败: %s", exc)
         self._local_wakes[key] = self._local_wakes.get(key, 0) + signals
 
+    async def acquire_qps_token(self, task_id: int, qps_limit: float) -> bool:
+        """任务级令牌桶：拿到令牌返回 True，否则 False（调用方稍后重试）。
+
+        Redis 模式用 Lua 原子补充 / 扣减；burst=1 保证任务整体 QPS 不超过配置值。
+        Redis 不可用时降级为进程内 ``QpsLimiter``（按 task_id 隔离）。
+        """
+        if qps_limit is None or float(qps_limit) <= 0:
+            return True
+        rate = max(float(qps_limit), 0.001)
+        key = self._key(int(task_id), "qps")
+        if self._redis is not None:
+            try:
+                allowed = await self._redis.eval(
+                    _QPS_TOKEN_SCRIPT, 1, key, int(time.time() * 1000), rate, 1, 60_000
+                )
+                self._connected = True
+                return bool(allowed)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("Redis QPS 令牌桶不可用，降级进程内限流: %s", exc)
+        limiter = self._local_qps.get(int(task_id))
+        if limiter is None or limiter.interval != 1.0 / rate:
+            limiter = QpsLimiter(rate)
+            self._local_qps[int(task_id)] = limiter
+        await limiter.acquire()
+        return True
+
+    # ------------------------------------------------------------------ #
+    # 登录防爆破（P2-14）：IP 维度限频 + IP+username 维度失败计数
+    # ------------------------------------------------------------------ #
+    def _login_window_key(self, scope: str, identity: str, window_seconds: int) -> str:
+        window = _fixed_window(time.time(), window_seconds)
+        safe = re.sub(r"[^A-Za-z0-9_.:@\-\[\]]", "_", identity)[:128]
+        return f"{settings.redis_key_prefix}auth:login:{scope}:{safe}:{window}"
+
+    async def _incr_window(self, key: str, ttl_seconds: int) -> int:
+        if self._redis is not None:
+            try:
+                value = await self._redis.eval(_LOGIN_WINDOW_SCRIPT, 1, key, int(ttl_seconds))
+                self._connected = True
+                return int(value)
+            except Exception as exc:
+                self._connected = False
+                logger.warning("登录限流计数失败（放行本次请求）: %s", exc)
+                return 0
+        entry = self._local_login_counters.get(key)
+        current = time.monotonic()
+        if entry is None or entry[1] <= current:
+            self._local_login_counters[key] = (1, current + ttl_seconds)
+            return 1
+        entry = (entry[0] + 1, entry[1])
+        self._local_login_counters[key] = entry
+        return entry[0]
+
+    async def login_attempt_allowed(self, ip: str | None, username: str | None) -> tuple[bool, str | None]:
+        """返回 (是否放行, 命中的维度)。IP 超频或 IP+username 失败次数超限均拒绝。"""
+        if not ip:
+            return True, None
+        ip_limit = int(settings.login_ip_rate_limit)
+        ip_window = max(1, int(settings.login_ip_window_seconds))
+        if ip_limit > 0:
+            count = await self._incr_window(
+                self._login_window_key("ip", ip, ip_window), ip_window
+            )
+            if count > ip_limit:
+                return False, "ip"
+        user_limit = int(settings.login_ip_user_failures)
+        user_window = max(1, int(settings.login_ip_user_window_seconds))
+        if user_limit > 0 and username:
+            key = self._login_window_key("ipu", f"{ip}|{username}", user_window)
+            failures = self._local_login_failures.get(key, 0)
+            if self._redis is not None:
+                try:
+                    failures = int(await self._redis.get(key) or 0)
+                    self._connected = True
+                except Exception as exc:
+                    self._connected = False
+                    logger.warning("读取登录失败计数失败（放行本次请求）: %s", exc)
+                    failures = 0
+            if failures >= user_limit:
+                return False, "ip_user"
+        return True, None
+
+    async def record_login_failure(self, ip: str | None, username: str | None) -> None:
+        if not ip or not username:
+            return
+        user_window = max(1, int(settings.login_ip_user_window_seconds))
+        key = self._login_window_key("ipu", f"{ip}|{username}", user_window)
+        self._bounded_set(
+            self._local_login_failures, key, self._local_login_failures.get(key, 0) + 1
+        )
+        if self._redis is not None:
+            try:
+                await self._redis.eval(_LOGIN_WINDOW_SCRIPT, 1, key, user_window)
+                self._connected = True
+            except Exception as exc:
+                self._connected = False
+                logger.warning("写入登录失败计数失败: %s", exc)
+
+    async def clear_login_failures(self, ip: str | None, username: str | None) -> None:
+        if not ip or not username:
+            return
+        user_window = max(1, int(settings.login_ip_user_window_seconds))
+        key = self._login_window_key("ipu", f"{ip}|{username}", user_window)
+        self._local_login_failures.pop(key, None)
+        if self._redis is not None:
+            with contextlib.suppress(Exception):
+                await self._redis.delete(key)
+
+    # ------------------------------------------------------------------ #
+    # WebSocket 一次性短期票据（P2-11）：避免 JWT 走 URL Query String 泄露到访问日志
+    # ------------------------------------------------------------------ #
+    def _ws_ticket_key(self, ticket: str) -> str:
+        return f"{settings.redis_key_prefix}auth:ws-ticket:{ticket}"
+
+    async def issue_ws_ticket(self, token: str, ttl_seconds: int = 60) -> str:
+        """签发一次性票据：票据本身是随机串，Redis / 本地仅保存到期的 JWT 供握手时兑换。"""
+        ticket = uuid.uuid4().hex + uuid.uuid4().hex
+        ttl = max(5, int(ttl_seconds))
+        if self._redis is not None:
+            try:
+                await self._redis.set(self._ws_ticket_key(ticket), token, ex=ttl)
+                self._connected = True
+                return ticket
+            except Exception as exc:
+                self._connected = False
+                logger.warning("写入 Redis WS 票据失败，降级进程内: %s", exc)
+        self._bounded_set(self._local_ws_tickets, ticket, (token, time.monotonic() + ttl))
+        return ticket
+
+    async def consume_ws_ticket(self, ticket: str | None) -> str | None:
+        """消费即删除（一次性）；返回兑换出的 JWT，票据无效 / 过期返回 None。"""
+        if not ticket:
+            return None
+        if self._redis is not None:
+            try:
+                value = await self._redis.getdel(self._ws_ticket_key(ticket))
+                self._connected = True
+                return value
+            except Exception as exc:
+                self._connected = False
+                logger.warning("消费 Redis WS 票据失败（fail-closed）: %s", exc)
+                return None
+        entry = self._local_ws_tickets.pop(ticket, None)
+        if entry is None or entry[1] <= time.monotonic():
+            return None
+        return entry[0]
+
     async def consume_wake(self, stage: str, timeout: float) -> bool:
         """等待唤醒信号；超时返回 False（调用方继续兜底轮询）。"""
         key = self._wake_key(stage)
@@ -645,6 +842,10 @@ class ControlStore:
             except Exception as exc:
                 self._connected = False
                 logger.warning("查询 Redis Token 吊销表失败: %s", exc)
+                # P2-09：生产环境无 PostgreSQL 兜底表时必须 fail-closed，
+                # 否则 Redis 瞬断窗口内已吊销 JWT 可继续通过校验。
+                if settings.is_production:
+                    raise ControlStoreError("Token 吊销表暂不可用") from exc
         return False
 
 

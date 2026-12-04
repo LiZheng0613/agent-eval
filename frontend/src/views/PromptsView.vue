@@ -28,9 +28,11 @@ import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
+import { usePermissions } from '../composables/usePermissions'
 
 const toast = useToastStore()
 const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const workspace = useWorkspaceStore()
 const confirm = useConfirm()
 
@@ -84,9 +86,9 @@ const canManageDomain = computed(() => {
   const stage = workspace.currentProject?.stage
   return (
     stage === 'QA' &&
-    (auth.can('project:manage') ||
+    (canInProject('project:manage') ||
       workspace.can('project:manage') ||
-      auth.can('case_flow:promote_approve') ||
+      canInProject('case_flow:promote_approve') ||
       workspace.can('case_flow:promote_approve'))
   )
 })
@@ -570,7 +572,7 @@ async function runSandbox(): Promise<void> {
 }
 
 onMounted(() => {
-  if (auth.can('model:read')) void loadModels()
+  if (canInProject('model:read')) void loadModels()
   void loadTemplates()
 })
 </script>
@@ -586,7 +588,7 @@ onMounted(() => {
         <button v-if="canManageDomain" class="btn-ghost" @click="openDomainCandidates">
           同域待沉淀
         </button>
-        <button v-if="auth.can('prompt:write')" class="btn-primary" @click="openCreate">
+        <button v-if="canInProject('prompt:write')" class="btn-primary" @click="openCreate">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" d="M12 5v14M5 12h14" />
           </svg>

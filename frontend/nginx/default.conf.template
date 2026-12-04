@@ -9,6 +9,15 @@ map $http_x_forwarded_proto $forwarded_proto {
     ''      $scheme;
 }
 
+# P2-11：WebSocket 握手 URL 可能携带敏感查询参数（过渡期 token），访问日志一律不记录其查询串
+map $request_uri $loggable_uri {
+    ~^/api/v1/ws/   $uri;
+    default         $request_uri;
+}
+
+log_format ws_safe '$remote_addr - $remote_user [$time_local] "$request_method $loggable_uri $server_protocol" '
+                   '$status $body_bytes_sent "$http_referer" "$http_user_agent"';
+
 # 零停机发布：release.sh 原子改写该 include 后执行 nginx -s reload
 include /etc/nginx/upstreams/api_upstream.inc;
 
@@ -91,6 +100,8 @@ server {
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
         proxy_buffering off;
+        # WS 握手查询串不入日志（见 http 级 map $loggable_uri）
+        access_log /var/log/nginx/access.log ws_safe;
     }
 
     # MCP Streamable HTTP 端点（精确匹配 /mcp 与 /mcp/ 前缀，支持 SSE 长连接）

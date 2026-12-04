@@ -169,3 +169,56 @@ async def test_debug_chat_sends_message_without_persisting(client: httpx.AsyncCl
             await client.delete(f"/cases/{case_id}")
         if env_id is not None:
             await client.delete(f"/environments/{env_id}")
+
+@pytest.mark.asyncio
+async def test_debug_chat_and_health_check_are_blocked_by_ssrf_guard(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-04：环境 base_url 指向回环 / 元数据地址且未放行时，创建、探活、调试一律 422。"""
+    from billing_qa.core.config import settings
+
+    stamp = uuid.uuid4().hex[:8]
+    # 1) 元数据地址与私网 IP 在创建时即被拒绝（不依赖放行配置）
+    for bad_url in ("http://169.254.169.254", "http://10.0.0.1", "http://[::1]"):
+        response = await client.post(
+            "/environments",
+            json={"code": f"PYTEST-SSRF-{stamp}", "name": "ssrf", "base_url": bad_url},
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "SSRF_BLOCKED"
+    # 2) 路径字段传绝对 URL 被拒绝
+    response = await client.post(
+        "/environments",
+        json={
+            "code": f"PYTEST-SSRF-{stamp}",
+            "name": "ssrf",
+            "base_url": "http://127.0.0.1:8002",
+            "api_path": "http://169.254.169.254/latest/meta-data/",
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "SSRF_BLOCKED"
+
+    # 3) 放行回环时创建成功；关闭放行后探活 / 调试请求前被拦截
+    env = await client.post(
+        "/environments",
+        json={
+            "code": f"PYTEST-SSRF-{stamp}",
+            "name": "ssrf",
+            "base_url": "http://127.0.0.1:1",
+            "api_path": "/chat",
+        },
+    )
+    assert env.status_code == 200, env.text
+    env_id = int(env.json()["id"])
+    monkeypatch.setattr(settings, "ssrf_allowlist_cidrs", "")
+    monkeypatch.setattr(settings, "ssrf_allowlist_hosts", "")
+    try:
+        health = await client.post(f"/environments/{env_id}/health-check")
+        assert health.status_code == 422, health.text
+        assert health.json()["code"] == "SSRF_BLOCKED"
+        debug = await client.post(f"/environments/{env_id}/debug-chat", json={})
+        assert debug.status_code == 422, debug.text
+        assert debug.json()["code"] == "SSRF_BLOCKED"
+    finally:
+        await client.delete(f"/environments/{env_id}")

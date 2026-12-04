@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from billing_qa.core.security import validate_password_strength
+
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 
 
@@ -42,7 +44,8 @@ class UserCreate(BaseModel):
     display_name: str = Field(min_length=1, max_length=64)
     email: str | None = Field(default=None, max_length=128)
     phone: str | None = Field(default=None, max_length=32)
-    password: str = Field(min_length=1, max_length=72)
+    # P2-13：最小长度 ≥ 8 且 UTF-8 ≤ 72 字节（超限显式 422，不再被 bcrypt 静默截断）
+    password: str = Field(min_length=1, max_length=128)
     role_ids: list[int] = Field(default_factory=list)
 
     @field_validator("username")
@@ -52,6 +55,11 @@ class UserCreate(BaseModel):
         if not _USERNAME_RE.match(value):
             raise ValueError("用户名只能包含字母、数字、下划线、点和短横线，长度 3–32")
         return value
+
+    @field_validator("password")
+    @classmethod
+    def _password_strong(cls, value: str) -> str:
+        return validate_password_strength(value)
 
 
 class UserUpdate(BaseModel):

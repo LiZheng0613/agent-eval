@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import ClassVar
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 后端根目录（billing_qa/core/config.py 向上两级），用于定位 .env，
@@ -78,6 +80,8 @@ class Settings(BaseSettings):
     port: int = 8000
     api_prefix: str = "/api/v1"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    # 生产环境是否开放 /api/v1/docs（默认关闭，P3-07）；非生产环境始终开放
+    api_docs_enabled: bool = False
 
     # ---------- PostgreSQL ----------
     postgres_host: str = "127.0.0.1"
@@ -183,6 +187,23 @@ class Settings(BaseSettings):
     # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
     concurrency_slot_ttl_seconds: int = 90
 
+    # ---------- SSRF 防护（P0-04）----------
+    # 显式放行的内网网段 / 主机名（逗号分隔）。生产默认空 = 禁止一切 loopback/private/
+    # link-local 目标；开发/测试环境用于放行本地 mock server 或合法内网被测环境。
+    ssrf_allowlist_cidrs: str = ""
+    ssrf_allowlist_hosts: str = ""
+
+    # ---------- 登录防爆破（P2-14）----------
+    # 同一 IP 在窗口内的最大登录尝试次数（0 = 不限制）；超出返回 429
+    login_ip_rate_limit: int = 20
+    login_ip_window_seconds: int = 60
+    # 同一 IP+username 在窗口内的最大失败次数（0 = 不限制）
+    login_ip_user_failures: int = 5
+    login_ip_user_window_seconds: int = 600
+    # 仅当直连对端地址属于这些网段（逗号分隔 CIDR）时才信任 X-Forwarded-For / X-Real-IP；
+    # 为空表示不经过可信反代，一律使用直连地址作为客户端 IP。
+    trusted_proxy_cidrs: str = ""
+
     # ---------- LLM JSON 输出修复重试 ----------
     # 模型返回 200 但内容不是约定的标准化 JSON（Markdown 代码块 / 噪声 / 缺字段）时，
     # 额外携带纠错反馈重试的次数；总调用次数 = 1 + llm_json_retry_attempts。
@@ -227,6 +248,30 @@ class Settings(BaseSettings):
     report_near_history_count: int = 10
 
     # ---------- 派生属性 ----------
+    DEFAULT_SECRET_KEY: ClassVar[str] = "change-me-to-a-long-random-secret"
+    DEFAULT_ADMIN_PASSWORD: ClassVar[str] = "admin123"
+    _WEAK_PASSWORDS: ClassVar[frozenset[str]] = frozenset(
+        {"admin123", "password", "123456", "12345678", "admin", "qwerty"}
+    )
+
+    @model_validator(mode="after")
+    def _validate_production_guardrails(self) -> Settings:
+        """P2-10：生产环境启动前阻断默认密钥 / 弱口令 / DEBUG，任何进程角色（api / worker / cron）一致生效。"""
+        if not self.is_production:
+            return self
+        problems: list[str] = []
+        secret = (self.secret_key or "").strip()
+        if secret == self.DEFAULT_SECRET_KEY or len(secret) < 32:
+            problems.append("SECRET_KEY 不能使用默认值且长度不得少于 32 字符")
+        password = (self.admin_password or "").strip()
+        if password == self.DEFAULT_ADMIN_PASSWORD or len(password) < 8 or password.lower() in self._WEAK_PASSWORDS:
+            problems.append("ADMIN_PASSWORD 不能使用默认值或少于 8 位的弱口令")
+        if self.debug:
+            problems.append("生产环境禁止开启 DEBUG")
+        if problems:
+            raise ValueError("生产环境配置校验失败: " + "; ".join(problems))
+        return self
+
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in {"prod", "production"}

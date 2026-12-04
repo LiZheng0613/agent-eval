@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from billing_qa.core.security import validate_password_strength
 
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=72)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class UserProfile(BaseModel):
@@ -33,5 +35,11 @@ class UserInfo(UserProfile):
 
 
 class ChangePasswordRequest(BaseModel):
-    old_password: str = Field(min_length=1, max_length=72)
-    new_password: str = Field(min_length=1, max_length=72)
+    old_password: str = Field(min_length=1, max_length=128)
+    # P2-13：新密码最小长度 ≥ 8 且 UTF-8 ≤ 72 字节
+    new_password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _new_password_strong(cls, value: str) -> str:
+        return validate_password_strength(value)

@@ -7,7 +7,7 @@ from datetime import datetime
 
 import httpx
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, project_context
@@ -15,7 +15,7 @@ from billing_qa.core.exceptions import ConflictError, ForbiddenError
 from billing_qa.core.permissions import ALL_PERMISSION_CODES
 from billing_qa.core.security import decode_access_token, hash_password
 from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, open_bypass_session
+from billing_qa.db.session import SessionLocal, engine, open_bypass_session
 from billing_qa.main import app
 from billing_qa.models.candidate import CaseCandidate
 from billing_qa.models.case_promotion import CasePromotion
@@ -1601,3 +1601,77 @@ async def test_candidate_missing_trace_does_not_block_transfer(
             )
             await db.execute(delete(SysUser).where(SysUser.id == qa_user_id))
             await db.commit()
+
+
+async def test_update_approval_locks_target_case_row(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    reviewer: CurrentUser,
+    cleanup,
+) -> None:
+    """P3-03：对已有 QA 目标用例的更新审批必须对其加行锁（SELECT ... FOR UPDATE）。"""
+    case_ids, promotion_ids = cleanup
+    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    dev_case_id, lineage = await _create_case(
+        dev_id, code=f"P3-DEV-{stamp}", name="并发锁验证用例"
+    )
+    case_ids.add(dev_case_id)
+    await _add_execution(dev_id, dev_case_id, status="PASS")
+
+    # 第一次审批：创建 QA 基线用例
+    first = await service.submit_promotion(dev_id, [dev_case_id], operator=operator, note="首次提交")
+    promotion_ids.add(first[0].id)
+    created = await service.approve_promotion(
+        first[0].id, project_id=qa_id, reviewer=reviewer, comment="创建基线"
+    )
+    target_case_id = created.target_case_id
+    assert target_case_id is not None
+    case_ids.add(target_case_id)
+
+    # DEV 用例产生新版本并重新提交 → UPDATE 流转单
+    async with open_bypass_session() as db:
+        dev_case = await db.get(CaseModel, dev_case_id)
+        assert dev_case is not None
+        dev_case.name = "并发锁验证用例 v2"
+        dev_case.query = "本期账单总额是多少？请给出明细。"
+        dev_case.current_version += 1
+        await db.flush()
+        db.add(
+            RevisionModel(
+                case_id=dev_case.id,
+                project_id=dev_id,
+                version=dev_case.current_version,
+                change_type="UPDATE",
+                operator="pytest-phase4",
+                summary="DEV v2",
+                snapshot=build_snapshot(dev_case),
+            )
+        )
+        await db.commit()
+    await _add_execution(dev_id, dev_case_id, status="PASS", case_version=2)
+    second = await service.submit_promotion(dev_id, [dev_case_id], operator=operator, note="第二次提交")
+    assert second[0].status == "PENDING_REVIEW", second[0].gate_report
+    assert len(second) == 1 and second[0].action_type == "UPDATE"
+    promotion_ids.add(second[0].id)
+
+    statements: list[str] = []
+
+    def _before(conn, cursor, statement, parameters, context, executemany) -> None:
+        statements.append(" ".join(statement.split()))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _before)
+    try:
+        approved = await service.approve_promotion(
+            second[0].id, project_id=qa_id, reviewer=reviewer, comment="更新基线"
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _before)
+    assert approved.status == "APPROVED"
+    assert approved.target_case_id == target_case_id
+    locked = [
+        sql
+        for sql in statements
+        if "FROM test_case" in sql and "FOR UPDATE" in sql
+    ]
+    assert locked, "更新审批应对目标 QA 用例执行 SELECT ... FOR UPDATE"

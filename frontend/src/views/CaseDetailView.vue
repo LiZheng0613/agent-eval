@@ -39,9 +39,9 @@ import {
   statusLabel,
   truncate,
 } from '../utils/format'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
+import { usePermissions } from '../composables/usePermissions'
 
 interface StatCard {
   label: string
@@ -59,23 +59,23 @@ interface InfoRow {
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const workspace = useWorkspaceStore()
 
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
 const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
 const canMarkGolden = computed(
-  () => auth.can('case:tier_golden') || workspace.can('case:tier_golden'),
+  () => canInProject('case:tier_golden') || workspace.can('case:tier_golden'),
 )
 const canSubmitPromotion = computed(
-  () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
+  () => canInProject('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
 )
 const canSubmitTransfer = computed(
-  () => auth.can('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
+  () => canInProject('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
 )
 const canPullUpstream = computed(
-  () => auth.can('case_flow:pull') || workspace.can('case_flow:pull'),
+  () => canInProject('case_flow:pull') || workspace.can('case_flow:pull'),
 )
 
 const upstreamDiffOpen = ref(false)
@@ -421,13 +421,13 @@ async function submitPromotion(): Promise<void> {
 async function loadOptions(): Promise<void> {
   try {
     const [envPage, templatePage, modelPage] = await Promise.all([
-      auth.can('environment:read')
+      canInProject('environment:read')
         ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
         : Promise.resolve({ items: [] as Environment[] }),
-      auth.can('prompt:read')
+      canInProject('prompt:read')
         ? api.prompts.list({ page_size: 200 }).catch(() => ({ items: [] as PromptListItem[] }))
         : Promise.resolve({ items: [] as PromptListItem[] }),
-      auth.can('model:read')
+      canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
     ])
@@ -526,8 +526,8 @@ function applyRouteAction(): void {
   const nextQuery = { ...route.query }
   delete nextQuery.action
   void router.replace({ query: nextQuery })
-  if (action === 'review' && auth.can('case:review') && canReview(item.value)) openReview()
-  else if (action === 'freeze' && auth.can('case:freeze') && canFreeze.value) openFreeze()
+  if (action === 'review' && canInProject('case:review') && canReview(item.value)) openReview()
+  else if (action === 'freeze' && canInProject('case:freeze') && canFreeze.value) openFreeze()
 }
 
 function openCopy(): void {
@@ -900,7 +900,7 @@ onBeforeUnmount(() => {
           {{ item.case_tier === 'QA_GOLDEN' ? '恢复基准集' : '标记为黄金集' }}
         </button>
         <button
-          v-if="auth.can('case:update')"
+          v-if="canInProject('case:update')"
           class="btn-ghost"
           :disabled="!item"
           @click="openEdit"
@@ -908,7 +908,7 @@ onBeforeUnmount(() => {
           编辑
         </button>
         <button
-          v-if="auth.can('case:create')"
+          v-if="canInProject('case:create')"
           class="btn-ghost"
           :disabled="!item"
           @click="openCopy"
@@ -916,7 +916,7 @@ onBeforeUnmount(() => {
           复制
         </button>
         <button
-          v-if="auth.can('case:debug')"
+          v-if="canInProject('case:debug')"
           class="btn-primary"
           :disabled="!item"
           @click="openWorkbench"
@@ -949,27 +949,27 @@ onBeforeUnmount(() => {
               运行对比
             </button>
             <button
-              v-if="auth.can('case:review') && item && canReview(item)"
+              v-if="canInProject('case:review') && item && canReview(item)"
               class="menu-item"
               @click="runMenuAction(openReview)"
             >
               {{ reviewActionLabel }}
             </button>
             <button
-              v-if="auth.can('case:freeze') && canFreeze"
+              v-if="canInProject('case:freeze') && canFreeze"
               class="menu-item"
               @click="runMenuAction(openFreeze)"
             >
               冻结进数据集
             </button>
             <button
-              v-if="auth.can('case:export')"
+              v-if="canInProject('case:export')"
               class="menu-item"
               @click="runMenuAction(exportCase)"
             >
               导出 JSON
             </button>
-            <template v-if="auth.can('case:delete')">
+            <template v-if="canInProject('case:delete')">
               <div class="my-1 h-px bg-line-soft" />
               <button
                 class="menu-item text-rose-600 hover:bg-rose-50 hover:text-rose-700"
@@ -1021,7 +1021,7 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <button
-                v-if="auth.can('case:update')"
+                v-if="canInProject('case:update')"
                 class="btn-ghost btn-xs"
                 @click="openEdit"
               >
@@ -1247,7 +1247,7 @@ onBeforeUnmount(() => {
                   含草稿试跑
                 </label>
                 <button
-                  v-if="auth.can('case:export')"
+                  v-if="canInProject('case:export')"
                   class="btn-ghost btn-xs"
                   :disabled="historyExporting || !executionTotal"
                   title="导出该用例全部历史执行的 Excel 趋势报表（概览 / 明细 / 口径说明）"
@@ -1256,7 +1256,7 @@ onBeforeUnmount(() => {
                   导出趋势 Excel
                 </button>
                 <button
-                  v-if="auth.can('case:export')"
+                  v-if="canInProject('case:export')"
                   class="btn-ghost btn-xs"
                   :disabled="historyExporting || !executionTotal"
                   title="导出完整字段（轮次轨迹 / 裁决明细），不做任何截断，供程序消费"
@@ -1369,7 +1369,7 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <button
-                v-if="auth.can('case:rollback')"
+                v-if="canInProject('case:rollback')"
                 class="btn-ghost btn-xs"
                 @click="revisionOpen = true"
               >
@@ -1459,18 +1459,18 @@ onBeforeUnmount(() => {
               </div>
             </dl>
             <div
-              v-if="(auth.can('case:review') && canReview(item)) || (auth.can('case:freeze') && canFreeze)"
+              v-if="(canInProject('case:review') && canReview(item)) || (canInProject('case:freeze') && canFreeze)"
               class="flex flex-wrap gap-2 border-t border-line px-4 py-3"
             >
               <button
-                v-if="auth.can('case:review') && canReview(item)"
+                v-if="canInProject('case:review') && canReview(item)"
                 class="btn-ghost btn-xs flex-1"
                 @click="openReview"
               >
                 {{ reviewActionLabel }}
               </button>
               <button
-                v-if="auth.can('case:freeze') && canFreeze"
+                v-if="canInProject('case:freeze') && canFreeze"
                 class="btn-ghost btn-xs flex-1"
                 @click="openFreeze"
               >

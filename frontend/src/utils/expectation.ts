@@ -147,16 +147,22 @@ function looksMonetary(label: string, unit?: string): boolean {
   return /金额|费用|余额|总额|价/.test(label)
 }
 
+/** 非金额数值：整数原样；小数最多保留 6 位并去掉尾随 0（P3-11，消除恒等三元分支）。 */
+function formatPlainNumber(value: number): string {
+  if (Number.isInteger(value)) return String(value)
+  return value.toFixed(6).replace(/\.?0+$/, '')
+}
+
 function formatNumeric(value: unknown, label: string, unit?: string): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return String(value)
   if (looksMonetary(label, unit)) return `¥${value.toFixed(2)}`
-  return Number.isInteger(value) ? String(value) : String(value)
+  return formatPlainNumber(value)
 }
 
 function formatRuleValue(value: unknown, type: string, label: string): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return textOf(value)
   if (type === 'amount' || looksMonetary(label)) return `¥${value.toFixed(2)}`
-  return Number.isInteger(value) ? String(value) : String(value)
+  return formatPlainNumber(value)
 }
 
 function expectedUnit(fact: Record<string, unknown>): string | undefined {

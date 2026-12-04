@@ -90,3 +90,17 @@ services:
         reservations:
           cpus: "0.1"
           memory: "64M"
+
+  # P2-09：生产显式声明 Redis AOF 持久化与数据卷（与默认 compose 保持一致，防止被覆盖为纯内存模式）
+  redis:
+    command:
+      - sh
+      - -c
+      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
+    volumes:
+      - redis_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "${REDIS_CPU_LIMIT:-0.5}"
+          memory: "${REDIS_MEM_LIMIT:-512M}"

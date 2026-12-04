@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+#: IANA 时区名校验（宽松：Region/City 或 UTC）
+_TZ_PATTERN = re.compile(r"^[A-Za-z_]+(?:/[A-Za-z0-9_+\-]+){0,3}$")
 
 
 def normalize_local(value: datetime | None) -> datetime | None:
@@ -25,6 +28,19 @@ def normalize_local(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value
     return value.astimezone().replace(tzinfo=None)
+
+
+def resolve_timezone(name: str | None) -> ZoneInfo | None:
+    """解析 IANA 时区名；为空返回 None（按服务器本地时间），非法抛 ``ValueError``。"""
+    text = (name or "").strip()
+    if not text:
+        return None
+    if not _TZ_PATTERN.match(text):
+        raise ValueError(f"时区格式不合法: {name!r}，需为 IANA 时区名（如 Asia/Shanghai）")
+    try:
+        return ZoneInfo(text)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise ValueError(f"不支持的时区: {name!r}") from exc
 
 
 def parse_time_text(value: str) -> time:
@@ -52,16 +68,31 @@ def compute_next_run(
     schedule_time: str,
     weekdays: list[int] | None = None,
     base: datetime | None = None,
+    timezone: str | ZoneInfo | None = None,
 ) -> datetime:
-    """计算严格晚于 ``base`` 的下一次触发时间。"""
-    current = base or datetime.now()
+    """计算严格晚于 ``base`` 的下一次触发时间（返回服务器本地 naive datetime）。
+
+    ``timezone`` 指定 ``schedule_time`` 所在的 IANA 时区（P2-18）：先在该时区的
+    墙钟下计算候选时刻，再换算回服务器本地时间；为空时按服务器本地时间解释。
+    """
+    current_local = base or datetime.now()
     at = parse_time_text(schedule_time)
+    tz = timezone if isinstance(timezone, ZoneInfo) else resolve_timezone(timezone)
+
+    def _to_local(wall_clock: datetime) -> datetime:
+        if tz is None:
+            return wall_clock
+        if wall_clock.tzinfo is None:
+            wall_clock = wall_clock.replace(tzinfo=tz)
+        return wall_clock.astimezone().replace(tzinfo=None)
+
+    current = current_local.replace(tzinfo=tz) if tz is not None else current_local
 
     if schedule_type == "DAILY":
-        candidate = datetime.combine(current.date(), at)
+        candidate = datetime.combine(current.date(), at, tzinfo=tz)
         if candidate <= current:
-            candidate += timedelta(days=1)
-        return candidate
+            candidate = (candidate + timedelta(days=1)).replace(tzinfo=tz)
+        return _to_local(candidate)
 
     if schedule_type == "WEEKLY":
         days = normalize_weekdays(weekdays)
@@ -70,10 +101,10 @@ def compute_next_run(
             # Python 的 isoweekday() 天然是 1=周一 … 7=周日
             if day.isoweekday() not in days:
                 continue
-            candidate = datetime.combine(day, at)
+            candidate = datetime.combine(day, at, tzinfo=tz)
             if candidate > current:
-                return candidate
+                return _to_local(candidate)
         # 理论上不会走到这里，留给极端边界兜底
-        return datetime.combine(current.date() + timedelta(days=7), at)
+        return _to_local(datetime.combine(current.date() + timedelta(days=7), at, tzinfo=tz))
 
     raise ValueError(f"不支持的周期执行方式: {schedule_type}")

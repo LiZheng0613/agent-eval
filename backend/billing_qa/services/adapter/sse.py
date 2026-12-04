@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import copy
 import json
 import time
@@ -24,15 +25,80 @@ class SseResult:
     frames: list[Any] = field(default_factory=list)
     merged_metadata: dict[str, Any] = field(default_factory=dict)
     raw_lines: list[str] = field(default_factory=list)
+    # P1-10：超限截断标记（单行超长 / 元数据超限），供诊断与告警
+    line_truncated: bool = False
+    metadata_truncated: bool = False
 
 
-def _deep_merge(base: dict[str, Any], other: dict[str, Any]) -> None:
-    """深拷贝合并元数据字典，避免原地修改历史 frames 中的嵌套 dict。"""
+# P1-10：merged_metadata 深合并硬限制（防止异常上游打爆 Worker 内存或触发 RecursionError）
+MAX_METADATA_DEPTH = 16
+MAX_METADATA_KEYS = 500
+MAX_METADATA_BYTES = 256 * 1024
+
+
+@dataclass
+class _MetadataBudget:
+    keys: int = 0
+    bytes: int = 0
+    truncated: bool = False
+
+
+def _deep_merge(
+    base: dict[str, Any],
+    other: dict[str, Any],
+    budget: _MetadataBudget | None = None,
+    depth: int = 0,
+) -> None:
+    """深拷贝合并元数据字典，避免原地修改历史 frames 中的嵌套 dict。
+
+    带硬限制：最大嵌套深度、总键数与估算字节数；超限时截断并标记 ``budget.truncated``，
+    由调用方记录 ``metadata_truncated`` 而非无限膨胀。
+    """
+    if budget is None:
+        budget = _MetadataBudget()
+    if depth > MAX_METADATA_DEPTH:
+        budget.truncated = True
+        return
     for key, value in other.items():
-        if isinstance(value, dict) and isinstance(base.get(key), dict):
-            _deep_merge(base[key], value)
-        else:
-            base[key] = copy.deepcopy(value)
+        if budget.keys >= MAX_METADATA_KEYS or budget.bytes >= MAX_METADATA_BYTES:
+            budget.truncated = True
+            return
+        budget.keys += 1
+        if isinstance(value, dict):
+            if not isinstance(base.get(key), dict):
+                base[key] = {}
+            _deep_merge(base[key], value, budget, depth + 1)
+            if budget.truncated:
+                return
+            continue
+        size = _estimate_size(value)
+        budget.bytes += size
+        if budget.bytes > MAX_METADATA_BYTES:
+            budget.truncated = True
+            value = _shrink(value, budget.bytes - MAX_METADATA_BYTES)
+        base[key] = copy.deepcopy(value)
+
+
+def _estimate_size(value: Any, depth: int = 0) -> int:
+    """粗略估算值的内存占用（字符数），深度 / 元素数量采样封顶以免估算本身变重。"""
+    if depth > 8:
+        return 8
+    if isinstance(value, dict):
+        return 8 + sum(_estimate_size(item, depth + 1) for item in list(value.values())[:64])
+    if isinstance(value, list):
+        return 8 + sum(_estimate_size(item, depth + 1) for item in value[:64])
+    if isinstance(value, str):
+        return len(value)
+    return 8
+
+
+def _shrink(value: Any, excess: int) -> Any:
+    if isinstance(value, str):
+        return value[: max(0, len(value) - excess)]
+    if isinstance(value, list):
+        keep = max(0, len(value) - max(1, excess // 8))
+        return value[:keep]
+    return value
 
 
 def _extract_delta_text(payload: Any) -> str | None:
@@ -69,6 +135,7 @@ def _merge_frame(
     *,
     head_frames: list[Any] | None = None,
     tail_frames: deque[Any] | None = None,
+    budget: _MetadataBudget | None = None,
 ) -> None:
     if not isinstance(payload, dict):
         return
@@ -83,15 +150,17 @@ def _merge_frame(
             result.frames = result.frames[:_HEAD_KEEP_FRAMES] + result.frames[
                 -(MAX_FRAMES - _HEAD_KEEP_FRAMES) :
             ]
-    _deep_merge(result.merged_metadata, payload)
+    _deep_merge(result.merged_metadata, payload, budget)
 
 
 _MAX_CONTENT_CHARS = 2_000_000
 _MAX_EVENT_BUFFER_CHARS = 4_000_000
+# P1-10：单行最大字节数（防止无换行的百 MB 响应在 aiter_lines 中直接 OOM）
+MAX_SSE_LINE_BYTES = 256 * 1024
 
 
 async def consume_sse(response: Any, started_at: float) -> SseResult:
-    """消费 httpx 流式响应。
+    """消费 httpx 流式响应（分块读取 + 缓冲切行，单行字节封顶）。
 
     started_at 为发起请求的 time.perf_counter()，用于计算 TTFT。
     """
@@ -104,6 +173,7 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
     head_frames: list[Any] = []
     tail_frames: deque[Any] = deque(maxlen=MAX_FRAMES - _HEAD_KEEP_FRAMES)
     raw_lines_buf: deque[str] = deque(maxlen=MAX_FRAMES)
+    budget = _MetadataBudget()
 
     def append_content(text: str) -> None:
         nonlocal content_chars
@@ -140,18 +210,21 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
             raw_lines_buf.append(trimmed)
             return
         raw_lines_buf.append(trimmed)
-        _merge_frame(result, payload, head_frames=head_frames, tail_frames=tail_frames)
+        _merge_frame(
+            result, payload, head_frames=head_frames, tail_frames=tail_frames, budget=budget
+        )
         delta = _extract_delta_text(payload)
         if delta and current_event not in {"metadata", "meta"}:
             append_content(delta)
 
-    async for line in response.aiter_lines():
+    def handle_line(line: str) -> None:
+        nonlocal event_name, data_buffer, data_buffer_chars
         if line == "":
             dispatch()
-            continue
+            return
         if line.startswith(":"):
             # 心跳/注释行
-            continue
+            return
         if line.startswith("data:"):
             # WHATWG SSE 规范：仅剥离冒号后的至多一个空格，保留正文前导空白
             value = line[6:] if line.startswith("data: ") else line[5:]
@@ -161,7 +234,7 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
         elif line.startswith("event:"):
             event_name = line[6:].strip()
         elif line.startswith(("id:", "retry:")):
-            continue
+            return
         else:
             # 容错：部分服务端直接返回裸 NDJSON 行（无空行分隔）
             stripped_line = line.strip()
@@ -172,10 +245,48 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
                 data_buffer_chars += len(stripped_line)
             if stripped_line.startswith("{") and stripped_line.endswith("}"):
                 dispatch()
+
+    encoding = getattr(response, "encoding", None) or "utf-8"
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    line_buffer = bytearray()
+    line_dropped = False  # 当前行已超过上限：剩余字节直接丢弃直到换行
+
+    def flush_line(*, final: bool = False) -> None:
+        nonlocal line_dropped
+        raw = bytes(line_buffer)
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        line = decoder.decode(raw, final=final)
+        if line_dropped:
+            result.line_truncated = True
+            line_dropped = False
+        line_buffer.clear()
+        handle_line(line)
+
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        data = bytes(chunk)
+        while data:
+            newline = data.find(b"\n")
+            segment = data if newline == -1 else data[:newline]
+            if not line_dropped:
+                room = MAX_SSE_LINE_BYTES - len(line_buffer)
+                if room > 0:
+                    line_buffer += segment[:room]
+                if len(segment) > room:
+                    line_dropped = True
+            if newline == -1:
+                break
+            flush_line()
+            data = data[newline + 1 :]
+    if line_buffer or line_dropped:
+        flush_line(final=True)
     dispatch()
     result.frames = [*head_frames, *tail_frames]
     result.raw_lines = list(raw_lines_buf)
     result.content = "".join(content_parts).strip()
+    result.metadata_truncated = budget.truncated
     return result
 
 

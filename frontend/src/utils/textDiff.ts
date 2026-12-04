@@ -19,7 +19,14 @@ export interface DiffResult {
   extras: number
   missing: number
   hasDiff: boolean
+  /** 文本过长时已降级为「公共前后缀 + 块级摘要差异」，避免 O(n×m) DP 卡死页面。 */
+  degraded?: boolean
 }
+
+/** 超过该乘积（句数 n × m）不再执行完整 LCS，自动降级为块级摘要差异。 */
+export const MAX_DIFF_CELLS = 500_000
+/** 降级摘要中每侧最多展示的字符数 */
+const SUMMARY_MAX_CHARS = 2000
 
 function splitSentences(text: string): string[] {
   const normalized = text.replace(/\r\n/g, '\n').trim()
@@ -39,22 +46,28 @@ function normalize(text: string): string {
 function lcsPairs(left: string[], right: string[]): Array<[number, number]> {
   const n = left.length
   const m = right.length
+  // 循环前预归一化并缓存，避免内层重复执行正则
+  const leftNorm = left.map(normalize)
+  const rightNorm = right.map(normalize)
   const dp: number[][] = Array.from({ length: n + 1 }, () =>
     new Array<number>(m + 1).fill(0),
   )
   for (let i = n - 1; i >= 0; i -= 1) {
+    const rowI = dp[i]
+    const rowI1 = dp[i + 1]
+    const leftValue = leftNorm[i]
     for (let j = m - 1; j >= 0; j -= 1) {
-      dp[i][j] =
-        normalize(left[i]) === normalize(right[j])
-          ? dp[i + 1][j + 1] + 1
-          : Math.max(dp[i + 1][j], dp[i][j + 1])
+      rowI[j] =
+        leftValue === rightNorm[j]
+          ? rowI1[j + 1] + 1
+          : Math.max(rowI1[j], rowI[j + 1])
     }
   }
   const pairs: Array<[number, number]> = []
   let i = 0
   let j = 0
   while (i < n && j < m) {
-    if (normalize(left[i]) === normalize(right[j])) {
+    if (leftNorm[i] === rightNorm[j]) {
       pairs.push([i, j])
       i += 1
       j += 1
@@ -65,6 +78,55 @@ function lcsPairs(left: string[], right: string[]): Array<[number, number]> {
     }
   }
   return pairs
+}
+
+/**
+ * 超长文本降级：只用公共前后缀对齐，中间差异压缩为块级摘要（各截断到 2000 字），
+ * 复杂度 O(n + m)，保证页面不卡死；`degraded = true` 供界面提示「已降级」。
+ */
+function summaryDiff(left: string[], right: string[]): DiffResult {
+  const rows: DiffRow[] = []
+  const leftNorm = left.map(normalize)
+  const rightNorm = right.map(normalize)
+  const minLen = Math.min(left.length, right.length)
+  let prefix = 0
+  while (prefix < minLen && leftNorm[prefix] === rightNorm[prefix]) prefix += 1
+  let suffix = 0
+  while (
+    suffix < minLen - prefix &&
+    leftNorm[left.length - 1 - suffix] === rightNorm[right.length - 1 - suffix]
+  ) {
+    suffix += 1
+  }
+  for (let index = 0; index < prefix; index += 1) rows.push(sameRow(left[index]))
+
+  const leftBlock = left.slice(prefix, left.length - suffix)
+  const rightBlock = right.slice(prefix, right.length - suffix)
+  const clip = (parts: string[]): string => {
+    const text = parts.join('')
+    if (text.length <= SUMMARY_MAX_CHARS) return text
+    return `${text.slice(0, SUMMARY_MAX_CHARS)}…（共 ${parts.length} 句 / ${text.length} 字，已降级为摘要）`
+  }
+  const leftText = clip(leftBlock)
+  const rightText = clip(rightBlock)
+  if (leftText && rightText) {
+    rows.push({
+      kind: 'change',
+      left: [{ text: leftText, kind: 'delete' }],
+      right: [{ text: rightText, kind: 'insert' }],
+    })
+  } else if (leftText) {
+    rows.push({ kind: 'missing', left: [{ text: leftText, kind: 'delete' }], right: [] })
+  } else if (rightText) {
+    rows.push({ kind: 'extra', left: [], right: [{ text: rightText, kind: 'insert' }] })
+  }
+  for (let index = left.length - suffix; index < left.length; index += 1) {
+    rows.push(sameRow(left[index]))
+  }
+  const changes = rows.filter((row) => row.kind === 'change').length
+  const extras = rows.filter((row) => row.kind === 'extra').length
+  const missing = rows.filter((row) => row.kind === 'missing').length
+  return { rows, changes, extras, missing, hasDiff: changes + extras + missing > 0, degraded: true }
 }
 
 function plain(text: string): DiffSegment[] {
@@ -143,6 +205,9 @@ export function diffText(expected: string | null, actual: string | null): DiffRe
 
   const left = splitSentences(leftText)
   const right = splitSentences(rightText)
+  if (left.length * right.length > MAX_DIFF_CELLS) {
+    return summaryDiff(left, right)
+  }
   const pairs = lcsPairs(left, right)
   let leftCursor = 0
   let rightCursor = 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from io import BytesIO
 from typing import Any
 
@@ -11,7 +12,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from billing_qa.core.exceptions import ValidationError
+from billing_qa.core.exceptions import AppError, ValidationError
 
 EXCEL_COLUMNS: list[tuple[str, str]] = [
     ("code", "用例编号"),
@@ -133,7 +134,47 @@ def _parse_cell(key: str, value: Any) -> Any:
     return str(value).strip()
 
 
+#: 单次导入最大行数（P2-05）
+MAX_IMPORT_ROWS = 5000
+#: xlsx 解压后总大小上限与压缩比上限（防 ZIP Bomb）
+MAX_XLSX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+MAX_XLSX_COMPRESSION_RATIO = 100
+
+
+class ImportLimitError(AppError):
+    """导入文件超出安全上限（行数 / 解压体积 / 压缩比），返回 413。"""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="IMPORT_LIMIT_EXCEEDED", status_code=413)
+
+
+def assert_import_row_count(records: list[Any]) -> None:
+    if len(records) > MAX_IMPORT_ROWS:
+        raise ImportLimitError(f"导入行数 {len(records)} 超过上限 {MAX_IMPORT_ROWS}，请拆分文件后重试")
+
+
+def assert_xlsx_safe(content: bytes) -> None:
+    """解析前检查 zip entry 解压后总大小与压缩比，阻断 ZIP Bomb。"""
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            infos = archive.infolist()
+            total = sum(int(info.file_size) for info in infos)
+            compressed = sum(int(info.compress_size) for info in infos)
+    except zipfile.BadZipFile as exc:
+        raise ValidationError(f"无法解析 Excel 文件: {exc}") from exc
+    if total > MAX_XLSX_UNCOMPRESSED_BYTES:
+        raise ImportLimitError(
+            f"Excel 解压后体积 {total // (1024 * 1024)}MB 超过上限 "
+            f"{MAX_XLSX_UNCOMPRESSED_BYTES // (1024 * 1024)}MB，疑似 ZIP Bomb"
+        )
+    if total > 1_000_000 and total / max(1, compressed) > MAX_XLSX_COMPRESSION_RATIO:
+        raise ImportLimitError(
+            f"Excel 压缩比 {total / max(1, compressed):.0f}:1 超过上限 {MAX_XLSX_COMPRESSION_RATIO}:1，疑似 ZIP Bomb"
+        )
+
+
 def parse_excel(content: bytes) -> list[dict[str, Any]]:
+    assert_xlsx_safe(content)
     try:
         workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
     except Exception as exc:
@@ -161,6 +202,11 @@ def parse_excel(content: bytes) -> list[dict[str, Any]]:
         for row_index, row in enumerate(row_iter, start=2):
             if not any(cell is not None and str(cell).strip() for cell in row):
                 continue
+            if len(records) >= MAX_IMPORT_ROWS:
+                # 流式读取：到达上限立即中止，不再继续解析剩余行
+                raise ImportLimitError(
+                    f"导入行数超过上限 {MAX_IMPORT_ROWS}，请拆分文件后重试"
+                )
             item: dict[str, Any] = {}
             for key, index in key_to_index.items():
                 if index < len(row):

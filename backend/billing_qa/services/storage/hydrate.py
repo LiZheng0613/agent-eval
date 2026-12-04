@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy import select
@@ -34,10 +35,21 @@ from billing_qa.services.storage.trace_store import (
 
 logger = get_logger(__name__)
 
+#: 请求级 Trace 解压缓存（P2-04）：同一导出批次内相同 (project_id, ref) 只读盘 / 解压一次。
+#: 由 hydrate_execution_records 开启；None 表示未开启（单条详情读取不缓存）。
+_blob_cache: ContextVar[dict[tuple[int, str], dict[str, Any] | None] | None] = ContextVar(
+    "trace_blob_cache", default=None
+)
+
 
 async def _read_blob(project_id: int, ref: str) -> dict[str, Any] | None:
+    cache = _blob_cache.get()
+    key = (int(project_id), str(ref))
+    if cache is not None and key in cache:
+        return cache[key]
+    data: dict[str, Any] | None
     try:
-        return await trace_store.read_execution_trace(
+        data = await trace_store.read_execution_trace(
             project_id=project_id,
             ref=ref,
             domain_code=current_domain_code_var.get(),
@@ -50,7 +62,10 @@ async def _read_blob(project_id: int, ref: str) -> dict[str, Any] | None:
             ref,
             exc_info=True,
         )
-        return None
+        data = None
+    if cache is not None:
+        cache[key] = data
+    return data
 
 
 def _apply_turn_payloads(
@@ -186,6 +201,10 @@ async def hydrate_execution_records(
     db: AsyncSession,
     records: Iterable[ExecutionRecord],
 ) -> None:
-    """批量 hydrate（导出/列表场景）。"""
-    for record in records:
-        await hydrate_execution_detail(db, record, record.turns)
+    """批量 hydrate（导出/列表场景）：开启请求级缓存，同一 Trace 文件仅解压一次。"""
+    token = _blob_cache.set({})
+    try:
+        for record in records:
+            await hydrate_execution_detail(db, record, record.turns)
+    finally:
+        _blob_cache.reset(token)

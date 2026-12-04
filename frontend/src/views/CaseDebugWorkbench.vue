@@ -17,9 +17,9 @@ import type {
 import { buildDebugSnapshotOverride } from '../utils/caseDebug'
 import { errorMessage } from '../utils/errors'
 import { formatMs, formatScore, sourceLabel, statusLabel } from '../utils/format'
-import { useAuthStore } from '../stores/auth'
 import { useDebugStore } from '../stores/debug'
 import { useToastStore } from '../stores/toast'
+import { usePermissions } from '../composables/usePermissions'
 
 // KeepAlive 需要稳定的组件名：从轨迹页返回时保留当前草稿与试运行结果。
 defineOptions({ name: 'CaseDebugWorkbench' })
@@ -45,7 +45,7 @@ const SELF_CHECK_STATUS_META: Record<string, { label: string; className: string 
 
 const route = useRoute()
 const router = useRouter()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const toast = useToastStore()
 const debugStore = useDebugStore()
 
@@ -113,13 +113,13 @@ async function loadAll(): Promise<void> {
   try {
     const [caseData, envPage, templatePage, modelPage] = await Promise.all([
       api.cases.get(id),
-      auth.can('environment:read')
+      canInProject('environment:read')
         ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
         : Promise.resolve({ items: [] as Environment[] }),
-      auth.can('prompt:read')
+      canInProject('prompt:read')
         ? api.prompts.list({ page_size: 200 }).catch(() => ({ items: [] as PromptListItem[] }))
         : Promise.resolve({ items: [] as PromptListItem[] }),
-      auth.can('model:read')
+      canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
     ])
@@ -741,14 +741,14 @@ watch(
                 </p>
                 <div class="mt-2 flex gap-2">
                   <button
-                    v-if="auth.can('case:review') && canReview"
+                    v-if="canInProject('case:review') && canReview"
                     class="btn-ghost btn-xs flex-1 !border !border-emerald-200 !bg-white"
                     @click="goDetail('review')"
                   >
                     评审
                   </button>
                   <button
-                    v-if="auth.can('case:freeze') && canFreeze"
+                    v-if="canInProject('case:freeze') && canFreeze"
                     class="btn-ghost btn-xs flex-1 !border !border-emerald-200 !bg-white"
                     @click="goDetail('freeze')"
                   >
@@ -818,7 +818,7 @@ watch(
                 放弃修改
               </button>
               <button
-                v-if="auth.can('case:update')"
+                v-if="canInProject('case:update')"
                 class="btn-ghost"
                 :disabled="saving || running"
                 @click="saveVersion"
@@ -826,7 +826,7 @@ watch(
                 {{ saving ? '保存中…' : '保存为新版本' }}
               </button>
               <button
-                v-if="auth.can('case:debug')"
+                v-if="canInProject('case:debug')"
                 class="btn-primary"
                 :disabled="saving || running"
                 @click="tryRun"

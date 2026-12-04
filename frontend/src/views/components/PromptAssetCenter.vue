@@ -7,6 +7,7 @@ import type { PromptTemplate } from '../../types'
 import { formatDateTime, statusLabel, templateTypeLabel } from '../../utils/format'
 import { useAuthStore } from '../../stores/auth'
 import { useWorkspaceStore } from '../../stores/workspace'
+import { usePermissions } from '../../composables/usePermissions'
 
 const props = defineProps<{ template: PromptTemplate | null; loading: boolean }>()
 const emit = defineEmits<{
@@ -21,14 +22,16 @@ const emit = defineEmits<{
 }>()
 
 const auth = useAuthStore()
+
+const { canInProject } = usePermissions()
 const workspace = useWorkspaceStore()
 const canPublishDomain = computed(() => {
   if (auth.isAdmin) return true
   return (
     workspace.currentProject?.stage === 'QA' &&
-    (auth.can('project:manage') ||
+    (canInProject('project:manage') ||
       workspace.can('project:manage') ||
-      auth.can('case_flow:promote_approve') ||
+      canInProject('case_flow:promote_approve') ||
       workspace.can('case_flow:promote_approve'))
   )
 })
@@ -62,10 +65,10 @@ const versions = computed(() =>
           <p v-if="template.description" class="mt-1 text-xs text-slate-500">{{ template.description }}</p>
         </div>
         <div class="flex flex-wrap gap-2">
-          <button v-if="auth.can('prompt:write')" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
-          <button v-if="auth.can('prompt:write')" class="btn-ghost btn-xs" @click="emit('create-version')">发布新版本</button>
+          <button v-if="canInProject('prompt:write')" class="btn-primary btn-xs" @click="emit('sandbox')">沙盒试用</button>
+          <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('create-version')">发布新版本</button>
           <button
-            v-if="template.scope_type !== 'STAGE' && auth.can('prompt:write')"
+            v-if="template.scope_type !== 'STAGE' && canInProject('prompt:write')"
             class="btn-ghost btn-xs"
             @click="emit('fork')"
           >
@@ -79,16 +82,16 @@ const versions = computed(() =>
             发布至业务域共享
           </button>
           <button
-            v-else-if="template.scope_type === 'STAGE' && auth.can('prompt:write')"
+            v-else-if="template.scope_type === 'STAGE' && canInProject('prompt:write')"
             class="btn-ghost btn-xs"
             @click="emit('request-publish')"
           >
             提醒测试采纳发布
           </button>
           <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用影响</button>
-          <button v-if="auth.can('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑信息</button>
+          <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑信息</button>
           <button
-            v-if="auth.can('prompt:write')"
+            v-if="canInProject('prompt:write')"
             class="btn-danger btn-xs"
             :disabled="template.is_builtin"
             @click="emit('delete')"
@@ -133,7 +136,7 @@ const versions = computed(() =>
                 <span class="text-[10px] text-slate-500">{{ version.created_by || 'system' }} · {{ formatDateTime(version.created_at) }}</span>
               </div>
               <button
-                v-if="auth.can('prompt:write')"
+                v-if="canInProject('prompt:write')"
                 class="btn-ghost btn-xs"
                 @click="emit('sandbox', version.version)"
               >

@@ -80,6 +80,7 @@ const PLATFORM_PATH_PREFIXES = [
   '/auth/me',
   '/auth/change-password',
   '/auth/logout',
+  '/auth/ws-ticket',
   '/users',
   '/roles',
   '/grader',
@@ -194,7 +195,8 @@ export const http = {
     request<T>('POST', path, { formData, query }),
 }
 
-/** 生成带 token 的 WebSocket 地址（开发环境走 Vite 代理）。 */
+/** 生成带 token 的 WebSocket 地址（开发环境走 Vite 代理）。
+ *  仅作兼容保留；新代码请使用 openWebSocket()，避免 JWT 经 URL 泄露到访问日志。 */
 export function buildWebSocketUrl(path: string, params: Record<string, string | number> = {}): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const search = new URLSearchParams()
@@ -208,13 +210,41 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
 }
 
 /**
+ * 建立带鉴权的 WebSocket（P2-11）：先申请 60s 一次性票据，再以 ticket 查询参数握手，
+ * JWT 不再出现在 URL / 访问日志中；服务端消费票据后仍按原周期复验账号状态。
+ */
+export async function openWebSocket(path: string): Promise<WebSocket> {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const search = new URLSearchParams()
+  const projectId = currentProjectId()
+  if (projectId) search.append('project_id', String(projectId))
+  try {
+    const issued = await request<{ ticket: string; expires_in: number }>(
+      'POST',
+      '/auth/ws-ticket',
+      {},
+    )
+    search.append('ticket', issued.ticket)
+  } catch (exc) {
+    // 票据签发失败（如后端未升级）：回退到 query token，保持过渡期兼容
+    if (exc instanceof ApiError && exc.status === 401) notifyAuthExpired()
+    const token = getToken()
+    if (token) search.append('token', token)
+  }
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  return new WebSocket(`${protocol}//${window.location.host}/api/v1${normalized}?${search.toString()}`)
+}
+
+/**
  * 下载导出文件：带 Bearer 令牌发起 fetch，先校验 HTTP 状态并透传 4xx/5xx 业务错误，
  * 成功后再触发浏览器下载保存，避免 422/403 错误被静默保存为损坏文件并误报成功。
  */
 export async function downloadFile(path: string, filename: string, query?: Record<string, QueryValue>): Promise<void> {
   const headers: Record<string, string> = { ...projectHeader(path) }
-  const token = getToken()
-  if (token) headers.Authorization = `Bearer ${token}`
+  // P2-17：快照发起请求时的令牌；401 时仅在令牌未轮换的情况下才判定登录失效，
+  // 与常规 request() 对齐，避免修改密码后在途的旧下载 401 误登出。
+  const requestToken = getToken()
+  if (requestToken) headers.Authorization = `Bearer ${requestToken}`
 
   let response: Response
   try {
@@ -225,7 +255,7 @@ export async function downloadFile(path: string, filename: string, query?: Recor
 
   if (!response.ok) {
     const payload = await parseBody(response)
-    if (response.status === 401) notifyAuthExpired()
+    if (response.status === 401) notifyAuthExpired(requestToken)
     throw extractError(response.status, payload)
   }
 

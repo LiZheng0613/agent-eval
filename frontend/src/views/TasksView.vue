@@ -23,14 +23,14 @@ import {
   isPlanWaitingState,
   taskScheduleLabel,
 } from '../utils/schedule'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import SelectButton from '../components/SelectButton.vue'
+import { usePermissions } from '../composables/usePermissions'
 
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100]
@@ -478,7 +478,7 @@ onBeforeUnmount(() => {
     >
       <template #actions>
         <button class="btn-ghost" @click="refreshList">刷新</button>
-        <button v-if="auth.can('task:create')" class="btn-primary" @click="openCreate">
+        <button v-if="canInProject('task:create')" class="btn-primary" @click="openCreate">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" d="M12 5v14M5 12h14" />
           </svg>
@@ -673,7 +673,7 @@ onBeforeUnmount(() => {
                 <div class="flex flex-nowrap items-center justify-end gap-1" @click.stop>
                   <button class="btn-ghost btn-xs" @click="openDetail(item)">详情</button>
                   <button
-                    v-if="auth.can('task:create')"
+                    v-if="canInProject('task:create')"
                     class="btn-ghost btn-xs"
                     @click="openCopy(item)"
                   >
@@ -681,7 +681,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      auth.can('task:create') &&
+                      canInProject('task:create') &&
                       (item.available_actions
                         ? item.available_actions.includes('run_now')
                         : planWaiting(item) && planActive(item))
@@ -694,7 +694,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      auth.can('task:stop') &&
+                      canInProject('task:stop') &&
                       (item.available_actions
                         ? item.available_actions.includes('stop_plan')
                         : canStopPlanTask(item) && !isExecutedOneShotSchedule(item))
@@ -707,7 +707,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      auth.can('task:create') &&
+                      canInProject('task:create') &&
                       (item.available_actions
                         ? item.available_actions.includes('enable_plan')
                         : canEnablePlanRow(item))
@@ -720,7 +720,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      auth.can('task:create') &&
+                      canInProject('task:create') &&
                       (item.available_actions
                         ? item.available_actions.includes('start')
                         : item.status === 'PENDING' && !isPlanTask(item))
@@ -733,7 +733,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     v-if="
-                      auth.can('task:stop') &&
+                      canInProject('task:stop') &&
                       (item.available_actions
                         ? item.available_actions.includes('abort')
                         : ['RUNNING', 'PENDING'].includes(item.status) &&
@@ -747,7 +747,7 @@ onBeforeUnmount(() => {
                     终止
                   </button>
                   <button
-                    v-if="auth.can('execution:retry') && canResume(item)"
+                    v-if="canInProject('execution:retry') && canResume(item)"
                     class="btn-primary btn-xs"
                     :disabled="isBusy(item.id)"
                     title="只补跑未完成的用例，已有结果保持不动"
@@ -756,7 +756,7 @@ onBeforeUnmount(() => {
                     继续执行
                   </button>
                   <button
-                    v-if="auth.can('execution:retry') && canRetry(item)"
+                    v-if="canInProject('execution:retry') && canRetry(item)"
                     class="btn-ghost btn-xs"
                     :disabled="isBusy(item.id)"
                     @click="retryFailed(item)"

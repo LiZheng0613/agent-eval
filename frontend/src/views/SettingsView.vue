@@ -43,12 +43,12 @@ import {
   roleLabel,
 } from '../utils/format'
 import { useToastStore } from '../stores/toast'
-import { useAuthStore } from '../stores/auth'
 import { fetchAllPages } from '../utils/pagination'
 import SelectButton from '../components/SelectButton.vue'
+import { usePermissions } from '../composables/usePermissions'
 
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
@@ -62,7 +62,7 @@ const TAB_PERMS: Array<{ key: TabKey; perm: string }> = [
 ]
 
 function permittedTabKeys(): TabKey[] {
-  return TAB_PERMS.filter((tab) => auth.can(tab.perm)).map((tab) => tab.key)
+  return TAB_PERMS.filter((tab) => canInProject(tab.perm)).map((tab) => tab.key)
 }
 
 const availableTabs = computed<Array<{ key: TabKey; label: string }>>(() =>
@@ -86,7 +86,7 @@ function switchTab(tab: TabKey): void {
   activeTab.value = tab
   const query = { ...route.query, tab }
   void router.replace({ query })
-  if (tab === 'maintenance' && !retentionPolicy.value && auth.can('maintenance:read')) {
+  if (tab === 'maintenance' && !retentionPolicy.value && canInProject('maintenance:read')) {
     void loadMaintenance()
   }
 }
@@ -245,7 +245,7 @@ function parseOptionalObject(text: string, label: string): Record<string, unknow
 }
 
 async function loadEnvironments(): Promise<boolean> {
-  if (!auth.can('environment:read')) return true
+  if (!canInProject('environment:read')) return true
   envLoading.value = true
   try {
     const page = await api.environments.list({
@@ -864,7 +864,7 @@ const modelTitle = computed(() =>
 )
 
 async function loadModels(): Promise<boolean> {
-  if (!auth.can('model:read')) return true
+  if (!canInProject('model:read')) return true
   modelLoading.value = true
   try {
     const page = await api.models.list({ page_size: 200 })
@@ -888,7 +888,7 @@ const previewCleanupLoading = ref(false)
 const cleanupRunning = ref(false)
 
 async function loadMaintenance(): Promise<boolean> {
-  if (!auth.can('maintenance:read')) return true
+  if (!canInProject('maintenance:read')) return true
   maintenanceLoading.value = true
   try {
     const [policy, runs] = await Promise.all([
@@ -951,9 +951,9 @@ function formatCleanupStats(stats: Record<string, number> | null | undefined): s
 
 async function refreshConfig(): Promise<void> {
   const tasks: Array<Promise<boolean>> = []
-  if (auth.can('environment:read')) tasks.push(loadEnvironments())
-  if (auth.can('model:read')) tasks.push(loadModels())
-  if (auth.can('maintenance:read')) tasks.push(loadMaintenance())
+  if (canInProject('environment:read')) tasks.push(loadEnvironments())
+  if (canInProject('model:read')) tasks.push(loadModels())
+  if (canInProject('maintenance:read')) tasks.push(loadMaintenance())
   const results = await Promise.all(tasks)
   if (results.every(Boolean)) toast.success('刷新成功')
 }
@@ -1188,9 +1188,9 @@ const modelRoleCount = computed(() => ({
 
 onMounted(() => {
   activeTab.value = resolveTab(route.query.tab)
-  if (auth.can('environment:read')) void loadEnvironments()
-  if (auth.can('model:read')) void loadModels()
-  if (activeTab.value === 'maintenance' && auth.can('maintenance:read')) {
+  if (canInProject('environment:read')) void loadEnvironments()
+  if (canInProject('model:read')) void loadModels()
+  if (activeTab.value === 'maintenance' && canInProject('maintenance:read')) {
     void loadMaintenance()
   }
 })
@@ -1206,7 +1206,7 @@ onMounted(() => {
       <template #actions>
         <button class="btn-ghost" @click="refreshConfig">刷新</button>
         <button
-          v-if="activeTab === 'environments' && auth.can('environment:write')"
+          v-if="activeTab === 'environments' && canInProject('environment:write')"
           class="btn-primary"
           @click="openCreateEnv"
         >
@@ -1215,7 +1215,7 @@ onMounted(() => {
           </svg>
           新建环境
         </button>
-        <button v-else-if="activeTab === 'models' && auth.can('model:write')" class="btn-primary" @click="openCreateModel">
+        <button v-else-if="activeTab === 'models' && canInProject('model:write')" class="btn-primary" @click="openCreateModel">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" d="M12 5v14M5 12h14" />
           </svg>
@@ -1234,7 +1234,7 @@ onMounted(() => {
       >
         {{ tab.label }}
       </button>
-      <span v-if="auth.can('model:read')" class="ml-auto px-2 text-[11px] text-slate-600">
+      <span v-if="canInProject('model:read')" class="ml-auto px-2 text-[11px] text-slate-600">
         模拟器 {{ modelRoleCount.simulator }} · 裁判 {{ modelRoleCount.judge }}
       </span>
     </div>
@@ -1348,14 +1348,14 @@ onMounted(() => {
               <td class="td">
                 <div class="flex flex-wrap justify-end gap-1">
                   <button
-                    v-if="auth.can('environment:write')"
+                    v-if="canInProject('environment:write')"
                     class="btn-primary btn-xs"
                     @click="openDebug(item)"
                   >
                     调试
                   </button>
                   <button
-                    v-if="auth.can('environment:write')"
+                    v-if="canInProject('environment:write')"
                     class="btn-ghost btn-xs"
                     :disabled="healthCheckingId === item.id"
                     @click="healthCheckEnv(item)"
@@ -1363,21 +1363,21 @@ onMounted(() => {
                     {{ healthCheckingId === item.id ? '探活中…' : '探活' }}
                   </button>
                   <button
-                    v-if="auth.can('environment:write')"
+                    v-if="canInProject('environment:write')"
                     class="btn-ghost btn-xs"
                     @click="openVariables(item)"
                   >
                     变量
                   </button>
                   <button
-                    v-if="auth.can('environment:write')"
+                    v-if="canInProject('environment:write')"
                     class="btn-ghost btn-xs"
                     @click="openEditEnv(item)"
                   >
                     编辑
                   </button>
                   <button
-                    v-if="auth.can('environment:write')"
+                    v-if="canInProject('environment:write')"
                     class="btn-danger btn-xs"
                     @click="removeEnv(item)"
                   >
@@ -1394,7 +1394,7 @@ onMounted(() => {
           description="新建一个环境，填写被测系统的 Base URL、接口路径与字段提取器。"
         >
           <button
-            v-if="auth.can('environment:write')"
+            v-if="canInProject('environment:write')"
             class="btn-primary btn-xs mt-2"
             @click="openCreateEnv"
           >
@@ -1495,7 +1495,7 @@ onMounted(() => {
               <td class="td">
                 <div class="flex flex-wrap justify-end gap-1">
                   <button
-                    v-if="auth.can('model:test')"
+                    v-if="canInProject('model:test')"
                     class="btn-ghost btn-xs"
                     :disabled="testingId === item.id"
                     @click="testModel(item)"
@@ -1503,14 +1503,14 @@ onMounted(() => {
                     {{ testingId === item.id ? '测试中…' : '测试' }}
                   </button>
                   <button
-                    v-if="auth.can('model:write')"
+                    v-if="canInProject('model:write')"
                     class="btn-ghost btn-xs"
                     @click="openEditModel(item)"
                   >
                     编辑
                   </button>
                   <button
-                    v-if="auth.can('model:write')"
+                    v-if="canInProject('model:write')"
                     class="btn-danger btn-xs"
                     @click="removeModel(item)"
                   >
@@ -1527,7 +1527,7 @@ onMounted(() => {
           description="至少注册一个模拟器模型与裁判模型，才能运行动态多轮与 LLM 裁决。"
         >
           <button
-            v-if="auth.can('model:write')"
+            v-if="canInProject('model:write')"
             class="btn-primary btn-xs mt-2"
             @click="openCreateModel"
           >
@@ -1549,7 +1549,7 @@ onMounted(() => {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button
-              v-if="auth.can('maintenance:read')"
+              v-if="canInProject('maintenance:read')"
               class="btn-ghost btn-xs"
               :disabled="previewCleanupLoading"
               @click="runPreviewCleanup"
@@ -1557,7 +1557,7 @@ onMounted(() => {
               {{ previewCleanupLoading ? '统计中…' : '预览待清理' }}
             </button>
             <button
-              v-if="auth.can('maintenance:write')"
+              v-if="canInProject('maintenance:write')"
               class="btn-ghost btn-xs"
               :disabled="cleanupRunning"
               @click="executeCleanup(true)"
@@ -1565,7 +1565,7 @@ onMounted(() => {
               {{ cleanupRunning ? '运行中…' : '预演清理 (Dry Run)' }}
             </button>
             <button
-              v-if="auth.can('maintenance:write')"
+              v-if="canInProject('maintenance:write')"
               class="btn-danger btn-xs"
               :disabled="cleanupRunning"
               @click="executeCleanup(false)"

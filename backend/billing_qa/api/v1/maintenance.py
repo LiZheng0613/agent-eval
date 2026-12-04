@@ -16,6 +16,7 @@ from billing_qa.models.maintenance import MaintenanceRun
 from billing_qa.models.workspace import Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
 from billing_qa.services.maintenance.cleanup import CleanupService
+from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
 from billing_qa.services.maintenance.retention import RetentionPolicy
 
 router = APIRouter(prefix="/maintenance", tags=["数据治理"], dependencies=[Depends(get_current_project)])
@@ -54,25 +55,31 @@ async def preview_cleanup(
     ).to_dict()
 
 
-@router.post("/cleanup/run", summary="执行数据清理")
+@router.post("/cleanup/run", summary="执行数据清理", status_code=status.HTTP_202_ACCEPTED)
 async def run_cleanup(
     payload: CleanupRunRequest,
     operator: str = Depends(get_current_operator),
     _: Any = Depends(require_permission("maintenance:write")),
 ) -> dict[str, Any]:
+    """P2-07：手动清理改为异步——写入 PENDING 运行记录后立即返回 202（含 run_id），
+    由 CleanupDispatcher 的后台协程消费，避免数百批次在 HTTP 请求内同步执行导致断连。"""
     info = current_project_var.get()
     if info is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="缺少项目上下文"
         )
-    result = await CleanupService(_policy()).run(
+    run_id = await submit_manual_cleanup(
         dry_run=payload.dry_run,
         categories=payload.categories,
         operator=operator,
         trigger="MANUAL",
         project_id=info.id,
     )
-    return result.to_dict()
+    return {
+        "run_id": run_id,
+        "status": "PENDING",
+        "message": "清理请求已受理，正在后台执行，请稍后通过 /maintenance/runs 查看结果",
+    }
 
 
 @router.get("/runs", summary="最近清理运行记录")

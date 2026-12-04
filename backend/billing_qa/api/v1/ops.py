@@ -9,12 +9,13 @@ from sqlalchemy import select
 from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.control_store import control_store
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
-from billing_qa.services.maintenance.cleanup import CleanupService
+from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
 from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
@@ -35,10 +36,16 @@ class DrainOldResponse(BaseModel):
     drained: list[str]
 
 
-def _require_platform_admin(user: CurrentUser) -> None:
-    if not is_platform_admin(user):
+def _require_ops_permission(user: CurrentUser, code: PermissionCode) -> None:
+    """P3-06：Worker 运维接口改用已定义的 ops:* / maintenance:* 权限码，平台管理员直通。
+
+    旧实现一律要求平台管理员，导致平台审计员等具备 OPS_WORKERS_READ 的角色访问 403。
+    """
+    if is_platform_admin(user):
+        return
+    if code.value not in user.permissions:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="需要平台管理员权限"
+            status_code=status.HTTP_403_FORBIDDEN, detail=f"需要权限 {code.value}"
         )
 
 
@@ -65,7 +72,7 @@ def _worker_out(raw: dict[str, str]) -> dict:
 async def list_workers(
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    _require_platform_admin(user)
+    _require_ops_permission(user, PermissionCode.OPS_WORKERS_READ)
     workers = [_worker_out(item) for item in await control_store.list_workers()]
     workers.sort(key=lambda item: (str(item.get("stage") or ""), item["worker_id"] or ""))
     return {
@@ -80,7 +87,7 @@ async def list_workers(
 async def storage_summary(
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    _require_platform_admin(user)
+    _require_ops_permission(user, PermissionCode.MAINTENANCE_READ)
     async with open_bypass_session() as db:
         rows = (
             await db.execute(
@@ -125,7 +132,7 @@ async def drain_worker(
     worker_id: str,
     user: CurrentUser = Depends(get_current_user),
 ) -> DrainResponse:
-    _require_platform_admin(user)
+    _require_ops_permission(user, PermissionCode.OPS_WORKERS_DRAIN)
     worker = await control_store.get_worker(worker_id)
     if not worker:
         raise HTTPException(status_code=404, detail="Worker 不在线或已过期")
@@ -144,7 +151,7 @@ async def drain_old_workers(
     payload: DrainOldRequest,
     user: CurrentUser = Depends(get_current_user),
 ) -> DrainOldResponse:
-    _require_platform_admin(user)
+    _require_ops_permission(user, PermissionCode.OPS_WORKERS_DRAIN)
     keep_version = payload.keep_version.strip()
     if not keep_version:
         raise HTTPException(status_code=400, detail="keep_version 不能为空")
@@ -167,23 +174,69 @@ async def drain_old_workers(
 @router.post(
     "/maintenance/cleanup/run",
     summary="全平台数据清理（仅平台管理员）",
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def run_platform_cleanup(
     payload: CleanupRunRequest | None = None,
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    """全平台批量清理入口：覆盖已停用项目，防止磁盘孤儿。"""
-    _require_platform_admin(user)
+    """全平台批量清理入口：覆盖已停用项目，防止磁盘孤儿。
+
+    P2-07：写入 PENDING 运行记录后立即返回 202，由后台协程异步执行。
+    """
+    _require_ops_permission(user, PermissionCode.MAINTENANCE_WRITE)
     policy = RetentionPolicy.from_settings()
     policy.validate()
-    result = await CleanupService(policy).run(
+    run_id = await submit_manual_cleanup(
         dry_run=payload.dry_run if payload is not None else None,
         categories=payload.categories if payload is not None else None,
         operator=user.username,
         trigger="OPS",
         project_id=None,
     )
-    return result.to_dict()
+    return {
+        "run_id": run_id,
+        "status": "PENDING",
+        "message": "清理请求已受理，正在后台执行，请稍后通过 /maintenance/runs 查看结果",
+    }
+
+
+@router.get("/health", summary="平台组件健康详情（需鉴权）")
+async def platform_health(
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """P3-07：公开 /health 仅返回 status，内部组件详情移到此处。"""
+    _require_ops_permission(user, PermissionCode.MAINTENANCE_READ)
+    from sqlalchemy import text
+
+    import logging
+
+    from billing_qa.core.config import settings as app_settings
+    from billing_qa.core.logging import get_logger
+    from billing_qa.db.session import SessionLocal
+
+    db_ok = True
+    db_error: str | None = None
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception as exc:
+        db_ok = False
+        db_error = f"{type(exc).__name__}"
+    redis_ok = await control_store.ping()
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "app": app_settings.app_name,
+        "version": app_settings.app_version,
+        "env": app_settings.app_env,
+        "role": app_settings.app_role,
+        "db": "up" if db_ok else "down",
+        "db_error": db_error,
+        "redis": "up" if redis_ok else "fallback",
+        "redis_mode": "redis" if control_store.using_redis else "local",
+        "inline_worker": app_settings.inline_worker_enabled,
+        "logger": logging.getLevelName(get_logger("billing_qa").level),
+    }
 
 
 @router.get("/workers/health", summary="Worker 池健康摘要")
@@ -191,7 +244,7 @@ async def worker_health(
     user: CurrentUser = Depends(get_current_user),
     stage: str | None = Query(default=None),
 ) -> dict:
-    _require_platform_admin(user)
+    _require_ops_permission(user, PermissionCode.OPS_WORKERS_READ)
     workers = await control_store.list_workers()
     if stage:
         target = stage.strip().upper()

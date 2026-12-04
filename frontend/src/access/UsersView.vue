@@ -12,8 +12,11 @@ import type {
   SystemUser,
   SystemUserDetail,
 } from '../types'
+import { usePermissions } from '../composables/usePermissions'
 
 const auth = useAuthStore()
+
+const { canPlatform } = usePermissions()
 const toast = useToastStore()
 
 const users = ref<SystemUser[]>([])
@@ -109,7 +112,7 @@ function dayLabel(value: string | null): string {
 }
 
 async function loadRoles(): Promise<void> {
-  if (!auth.can('role:read')) return
+  if (!canPlatform('role:read')) return
   try {
     roles.value = await api.roles.list()
   } catch (exc) {
@@ -118,7 +121,7 @@ async function loadRoles(): Promise<void> {
 }
 
 async function loadPermissions(): Promise<void> {
-  if (!auth.can('role:read')) return
+  if (!canPlatform('role:read')) return
   try {
     permissions.value = await api.roles.permissions()
   } catch (exc) {
@@ -149,7 +152,7 @@ async function loadUsers(): Promise<void> {
 }
 
 async function loadEffectivePermissions(): Promise<void> {
-  if (!selectedRoleIds.value.length || !auth.can('role:read')) {
+  if (!selectedRoleIds.value.length || !canPlatform('role:read')) {
     effectiveCodes.value = []
     return
   }
@@ -202,7 +205,7 @@ function openCreate(): void {
   createForm.email = ''
   createForm.phone = ''
   createForm.password = ''
-  const defaultRole = auth.can('role:assign')
+  const defaultRole = canPlatform('role:assign')
     ? roles.value.find((role) => role.code === 'PLATFORM_MEMBER' && role.status === 'ACTIVE')
     : undefined
   createForm.role_ids = defaultRole ? [defaultRole.id] : []
@@ -405,7 +408,7 @@ onBeforeUnmount(() => {
       </p>
     </div>
     <div class="flex items-center gap-2 max-md:w-full">
-      <button v-if="auth.can('user:write')" class="btn-primary max-md:ml-auto" @click="openCreate">
+      <button v-if="canPlatform('user:write')" class="btn-primary max-md:ml-auto" @click="openCreate">
         <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" d="M12 5v14M5 12h14" />
         </svg>

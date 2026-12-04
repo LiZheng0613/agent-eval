@@ -8,7 +8,7 @@
 
 import { onBeforeUnmount, onMounted } from 'vue'
 
-import { buildWebSocketUrl, getToken, notifyAuthExpired } from '../api/client'
+import { getToken, notifyAuthExpired, openWebSocket } from '../api/client'
 import type { TaskProgressEvent } from '../types'
 
 type EventHandler = (event: TaskProgressEvent) => void
@@ -65,54 +65,60 @@ function connect(): void {
   const wsToken = getToken()
   if (socket || connecting || handlers.size === 0 || !wsToken) return
   connecting = true
-  try {
-    const ws = new WebSocket(buildWebSocketUrl('/ws/tasks'))
-    socket = ws
-    ws.onopen = () => {
-      if (socket !== ws) return
-      connecting = false
-      reconnectAttempts = 0
-      openHandlers.forEach((handler) => handler())
-    }
-    ws.onmessage = (message) => {
-      if (socket !== ws) return
-      try {
-        const event = JSON.parse(String(message.data)) as TaskProgressEvent
-        handlers.forEach((handler) => handler(event))
-      } catch {
-        // 忽略非 JSON 帧
-      }
-    }
-    ws.onerror = () => {
-      try {
+  // P2-11：先申请一次性票据再握手，JWT 不再出现在 URL 中
+  void openWebSocket('/ws/tasks')
+    .then((ws) => {
+      if (!connecting && handlers.size === 0) {
         ws.close()
-      } catch {
-        // ignore
-      }
-    }
-    ws.onclose = (event) => {
-      if (socket === ws) {
-        connecting = false
-        socket = null
-      }
-      // 4401=鉴权失效（若是旧令牌被改密轮换则用新令牌重连，否则触发登出），4403=无任务读权限
-      if (event.code === 4401) {
-        const latest = getToken()
-        if (latest && latest !== wsToken) {
-          reconnectAttempts = 0
-          connect()
-          return
-        }
-        notifyAuthExpired(wsToken)
         return
       }
-      if (event.code === 4403) return
+      socket = ws
+      ws.onopen = () => {
+        if (socket !== ws) return
+        connecting = false
+        reconnectAttempts = 0
+        openHandlers.forEach((handler) => handler())
+      }
+      ws.onmessage = (message) => {
+        if (socket !== ws) return
+        try {
+          const event = JSON.parse(String(message.data)) as TaskProgressEvent
+          handlers.forEach((handler) => handler(event))
+        } catch {
+          // 忽略非 JSON 帧
+        }
+      }
+      ws.onerror = () => {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+      }
+      ws.onclose = (event) => {
+        if (socket === ws) {
+          connecting = false
+          socket = null
+        }
+        // 4401=鉴权失效（若是旧令牌被改密轮换则用新令牌重连，否则触发登出），4403=无任务读权限
+        if (event.code === 4401) {
+          const latest = getToken()
+          if (latest && latest !== wsToken) {
+            reconnectAttempts = 0
+            connect()
+            return
+          }
+          notifyAuthExpired(wsToken)
+          return
+        }
+        if (event.code === 4403) return
+        scheduleReconnect()
+      }
+    })
+    .catch(() => {
+      connecting = false
       scheduleReconnect()
-    }
-  } catch {
-    connecting = false
-    scheduleReconnect()
-  }
+    })
 }
 
 function closeIfIdle(): void {

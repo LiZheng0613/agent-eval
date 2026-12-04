@@ -147,7 +147,10 @@ services:
     command:
       - sh
       - -c
-      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly no --save "" --requirepass "$${REDISCLI_AUTH}"'
+      # P2-09：开启 AOF 持久化并挂载数据卷，避免 Redis 重启丢失运行锁 / 控制位 / JWT 吊销表
+      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -205,6 +208,8 @@ services:
       start_period: 25s
 
   # QA 池 Worker：仅抢占 project.stage=QA 的 QUEUED 用例；排空后自然退出。
+  # 退出码约定（P3-10）：显式停机（SIGTERM）→ 0 不再拉起；排空重启（SIGUSR1 / 运维 DRAINING）
+  # → 75，restart: on-failure 会重新拉起新实例，避免算力池被永久缩减。
   worker-qa:
     <<: *backend-service
     restart: on-failure
@@ -225,7 +230,7 @@ services:
       retries: 3
       start_period: 20s
 
-  # DEV 池 Worker：仅抢占 project.stage=DEV 的 QUEUED 用例。
+  # DEV 池 Worker：仅抢占 project.stage=DEV 的 QUEUED 用例（退出码约定同 worker-qa）。
   worker-dev:
     <<: *backend-service
     restart: on-failure
@@ -301,6 +306,7 @@ services:
 volumes:
   pg_data:
   trace_data:
+  redis_data:
 
 networks:
   internal:

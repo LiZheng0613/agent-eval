@@ -13,7 +13,8 @@ from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import case, exists, func, or_, select
+from sqlalchemy import Integer, and_, case, column, exists, func, literal, not_, or_, select, union_all, values
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
@@ -82,6 +83,7 @@ from billing_qa.services.engine.scheduler import (
     UNFINISHED_STATUSES,
     scheduler,
 )
+from billing_qa.services.engine.state_machine import PERIODIC_SCHEDULE_TYPES
 from billing_qa.services.io.execution_excel import (
     bool_text,
     case_status_label,
@@ -480,8 +482,54 @@ async def list_tasks(
         )
     else:
         # 状态筛选要按 chain_status 生效：根行 status 可能是 COMPLETED，
-        # 但仍有后续轮次在跑。先取轻量字段做聚合过滤，再回表当前页。
-        meta_rows = (
+        # 但仍有后续轮次在跑。
+        #
+        # P2-03：非链根任务（绝大多数行）的展示状态可由 SQL 直接判定（自身 status 或
+        # 在途派生批次状态），用 CTE 下推过滤与分页；仅多轮链根（少量）在 Python 中
+        # 按轮次聚合状态筛选，再把两份 id 合并后统一 ORDER BY + LIMIT/OFFSET 回表。
+        target = status.value
+        chain_root_sql = and_(
+            BatchTask.schedule_source_id.is_(None),
+            BatchTask.repeat_rounds > 1,
+            or_(
+                BatchTask.schedule_type == TaskScheduleType.IMMEDIATE.value,
+                and_(
+                    BatchTask.schedule_type == TaskScheduleType.SCHEDULED.value,
+                    BatchTask.last_run_at.is_not(None),
+                ),
+            ),
+        )
+        active_run = aliased(BatchTask, name="active_run")
+        active_run_sql = (
+            select(literal(1))
+            .select_from(active_run)
+            .where(
+                active_run.schedule_source_id == BatchTask.id,
+                active_run.status.in_([TaskStatus.PENDING.value, TaskStatus.RUNNING.value]),
+            )
+            .exists()
+        )
+        matching_run = aliased(BatchTask, name="matching_run")
+        active_run_with_status = (
+            select(literal(1))
+            .select_from(matching_run)
+            .where(
+                matching_run.schedule_source_id == BatchTask.id,
+                matching_run.status.in_([TaskStatus.PENDING.value, TaskStatus.RUNNING.value]),
+                matching_run.status == target,
+            )
+            .exists()
+        )
+        simple_conditions = [
+            *conditions,
+            not_(chain_root_sql),
+            or_(
+                and_(not_(active_run_sql), BatchTask.status == target),
+                active_run_with_status,
+            ),
+        ]
+        matched_ids_cte = select(BatchTask.id.label("id")).where(*simple_conditions).cte("matched_ids")
+        chain_metas = (
             await db.execute(
                 select(
                     BatchTask.id,
@@ -492,8 +540,7 @@ async def list_tasks(
                     BatchTask.schedule_active,
                     BatchTask.last_run_at,
                 )
-                .where(*conditions)
-                .order_by(*order_by)
+                .where(*conditions, chain_root_sql)
             )
         ).all()
         metas = [
@@ -510,13 +557,12 @@ async def list_tasks(
                 schedule_active=bool(row.schedule_active),
                 last_run_at=row.last_run_at,
             )
-            for row in meta_rows
+            for row in chain_metas
         ]
         chain_states_all = await _chain_states(db, metas)
         active_run_statuses = await _active_run_statuses(db, [meta.id for meta in metas])
-        target = status.value
-        filtered = [
-            meta
+        chain_matched = [
+            meta.id
             for meta in metas
             if (
                 chain_states_all[meta.id].status
@@ -529,19 +575,31 @@ async def list_tasks(
             )
             == target
         ]
-        total = len(filtered)
-        start = (page - 1) * page_size
-        page_ids = [meta.id for meta in filtered[start : start + page_size]]
-        if page_ids:
-            page_rows = (
-                await db.execute(
-                    select(BatchTask).where(BatchTask.id.in_(page_ids))
-                )
-            ).scalars().all()
-            row_by_id = {int(item.id): item for item in page_rows}
-            rows = [row_by_id[item_id] for item_id in page_ids if item_id in row_by_id]
+        if chain_matched:
+            chain_values = values(column("id", Integer), name="chain_ids").data(
+                [(task_id,) for task_id in chain_matched]
+            )
+            union_ids = union_all(
+                select(matched_ids_cte.c.id), select(chain_values.c.id)
+            ).subquery("all_matched_ids")
         else:
-            rows = []
+            union_ids = matched_ids_cte.alias("all_matched_ids")
+        total = int(
+            (
+                await db.execute(select(func.count()).select_from(union_ids))
+            ).scalar_one()
+            or 0
+        )
+        page_rows = (
+            await db.execute(
+                select(BatchTask)
+                .join(union_ids, BatchTask.id == union_ids.c.id)
+                .order_by(*order_by)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+        rows = page_rows
     # 只查当前页任务引用的环境，避免每次列表都整表加载 environment。
     env_ids = {item.environment_id for item in rows if item.environment_id}
     env_names: dict[int, str] = {}
@@ -743,6 +801,7 @@ async def create_task(
         scheduled_at=payload.scheduled_at,
         schedule_time=payload.schedule_time,
         schedule_weekdays=payload.schedule_weekdays or None,
+        schedule_timezone=payload.schedule_timezone,
         # 仅定时/周期计划或立即多轮需要激活标记；普通单轮 IMMEDIATE 保持 False
         schedule_active=(
             payload.schedule_type != TaskScheduleType.IMMEDIATE
@@ -755,11 +814,22 @@ async def create_task(
             scheduled_at=payload.scheduled_at,
             schedule_time=payload.schedule_time,
             schedule_weekdays=payload.schedule_weekdays,
+            schedule_timezone=payload.schedule_timezone,
         ),
         created_by=operator,
     )
     db.add(task)
-    await db.commit()
+    # P3-05：编码唯一键碰撞（极端并发）时自动重试，最多 3 次
+    for attempt in range(3):
+        try:
+            await db.commit()
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            if attempt == 2:
+                raise ConflictError("任务编码生成冲突，请重试") from exc
+            task.code = _generate_code()
+            db.add(task)
     await db.refresh(task)
     # 定时/周期计划注册后由后台派发；只有立即执行才在创建时入队
     if payload.auto_start and payload.schedule_type == TaskScheduleType.IMMEDIATE:
@@ -1004,6 +1074,11 @@ async def update_schedule(
     task.scheduled_at = scheduled_at
     task.schedule_time = schedule_time
     task.schedule_weekdays = weekdays or None
+    # P2-18：仅周期计划保留时区；一次性 / 立即执行清空
+    schedule_timezone = (
+        payload.schedule_timezone if schedule_type in PERIODIC_SCHEDULE_TYPES else None
+    )
+    task.schedule_timezone = schedule_timezone
     # 未显式传 active 时保持现状：避免「只编辑时间的调用静默重启已停计划」。
     # 注意 activate 分支要求显式传 active=true（或原本就是激活态的编辑）。
     task.schedule_active = payload.active if payload.active is not None else task.schedule_active
@@ -1013,6 +1088,7 @@ async def update_schedule(
             scheduled_at=scheduled_at,
             schedule_time=schedule_time,
             schedule_weekdays=weekdays,
+            schedule_timezone=schedule_timezone,
         )
         task.status = TaskStatus.SCHEDULED
         task.control_state = "RUNNING"

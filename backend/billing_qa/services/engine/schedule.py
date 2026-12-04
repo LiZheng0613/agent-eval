@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import asyncio
-import random
+import secrets
 import re
 import uuid
 from datetime import datetime
@@ -46,7 +46,8 @@ PLAN_TRIGGER_LOCK_SECONDS = 60.0
 
 
 def generate_task_code() -> str:
-    return f"BATCH{datetime.now():%Y%m%d%H%M%S}{random.randint(100, 999)}"
+    """任务编码：秒级时间戳 + 8 位安全随机十六进制，降低高并发创建时的唯一键碰撞概率（P3-05）。"""
+    return f"BATCH{datetime.now():%Y%m%d%H%M%S}{secrets.token_hex(4).upper()}"
 
 
 _ROUND_SUFFIX_RE = re.compile(r" · 第 \d+/\d+ 轮$")
@@ -66,6 +67,7 @@ def initial_next_run(
     scheduled_at: datetime | None = None,
     schedule_time: str | None = None,
     schedule_weekdays: list[int] | None = None,
+    schedule_timezone: str | None = None,
     base: datetime | None = None,
 ) -> datetime | None:
     """创建计划时的首次触发时间；立即执行返回 ``None``。"""
@@ -77,6 +79,7 @@ def initial_next_run(
             schedule_time=schedule_time or "00:00",
             weekdays=schedule_weekdays,
             base=base,
+            timezone=schedule_timezone,
         )
     return None
 
@@ -321,6 +324,7 @@ async def _dispatch_plan(
             schedule_time=plan.schedule_time or "00:00",
             weekdays=plan.schedule_weekdays,
             base=current,
+            timezone=plan.schedule_timezone,
         )
         await db.commit()
         logger.warning(
@@ -342,6 +346,7 @@ async def _dispatch_plan(
         schedule_time=plan.schedule_time or "00:00",
         weekdays=plan.schedule_weekdays,
         base=current,
+        timezone=plan.schedule_timezone,
     )
     await db.commit()
     await scheduler.publish_status(plan.id)

@@ -99,3 +99,37 @@ async def test_redis_fanout_between_event_bus_instances() -> None:
         await subscriber.unsubscribe(987654321, queue)
         await publisher.stop()
         await subscriber.stop()
+
+
+async def test_project_subscriber_receives_event_with_none_project_id_when_published_with_project() -> None:
+    """P1-06：TaskProgressEvent.model_dump() 自带 project_id=None 时，发布方传入的 project_id 必须覆盖空值。"""
+    from datetime import datetime
+
+    from billing_qa.schemas.task import TaskProgressEvent
+
+    bus = EventBus()
+    queue = await bus.subscribe_project("proj-1")
+    try:
+        event = TaskProgressEvent(
+            type="progress",
+            task_id=1,
+            status="RUNNING",
+            control_state="RUNNING",
+            progress=10.0,
+            finished_cases=1,
+            total_cases=2,
+            pass_count=1,
+            fail_count=0,
+            error_count=0,
+            max_turns_count=0,
+            timestamp=datetime.now(),
+        ).model_dump(mode="json")
+        assert event.get("project_id") is None
+        await bus.publish(1, event, project_id="proj-1")
+        received = await queue.get()
+        assert received["project_id"] == "proj-1"
+        # 事件已带真实 project_id 时不被覆盖
+        await bus.publish(1, {"task_id": 1, "project_id": "proj-2"}, project_id="proj-1")
+        assert queue.empty()
+    finally:
+        await bus.unsubscribe_all(queue)

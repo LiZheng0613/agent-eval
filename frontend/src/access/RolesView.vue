@@ -2,14 +2,14 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { matchesAnyKeyword } from '../utils/search'
 import AccessTabs from './AccessTabs.vue'
 import type { Permission, Role, RoleDetail } from '../types'
+import { usePermissions } from '../composables/usePermissions'
 
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canPlatform } = usePermissions()
 
 const roles = ref<Role[]>([])
 const permissions = ref<Permission[]>([])
@@ -86,7 +86,7 @@ const groups = computed(() => {
   return mapped
 })
 
-const canWriteRole = computed(() => auth.can('role:write'))
+const canWriteRole = computed(() => canPlatform('role:write'))
 const isReadOnly = computed(() => isAdminRole.value || !canWriteRole.value)
 const hasUnsavedChanges = computed(() => {
   if (!selectedRole.value) return false

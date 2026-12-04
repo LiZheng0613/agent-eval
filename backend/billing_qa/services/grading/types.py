@@ -118,7 +118,7 @@ class AnswerGrading:
 
     passed: bool
     gates: dict[str, bool]
-    scorecard: dict[str, float]
+    scorecard: dict[str, float | None]
     total_score: float
     facts: list[FactOutcome]
     extras: list[ExtraItem]
@@ -130,6 +130,10 @@ class AnswerGrading:
     degraded: bool = False
     notes: list[str] = field(default_factory=list)
     judge_tokens: int = 0
+    # P0-05：声明了 Must 事实但全部无法验证（裁判 / 语义模型异常或契约缺 keywords），
+    # passed 必须为 False，由执行器落 ERROR 而非 PASS。
+    unverified: bool = False
+    unverified_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +150,8 @@ class AnswerGrading:
             "grader_version": self.grader_version,
             "degraded": self.degraded,
             "notes": self.notes,
+            "unverified": self.unverified,
+            "unverified_reason": self.unverified_reason,
         }
 
     def fact_dicts(self) -> list[dict[str, Any]]:

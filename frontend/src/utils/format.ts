@@ -123,6 +123,9 @@ const STATUS_LABELS: Record<string, string> = {
   SIMULATOR_ROLE: '模拟器模型',
   JUDGE_ROLE: '裁判模型',
   CASE_AUTHOR_ROLE: '用例编写模型',
+  GRADING_UNVERIFIED: '判分未验证',
+  CONTRACT_UNVERIFIED: '契约未验证',
+  JUDGE_UNAVAILABLE: '裁判不完整',
 }
 
 export function statusLabel(status?: string | null): string {

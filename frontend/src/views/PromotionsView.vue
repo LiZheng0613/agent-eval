@@ -13,21 +13,21 @@ import type {
 } from '../types'
 import { errorMessage } from '../utils/errors'
 import { formatDateTime } from '../utils/format'
-import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useConfirm } from '../composables/useConfirm'
+import { usePermissions } from '../composables/usePermissions'
 
 const router = useRouter()
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const workspace = useWorkspaceStore()
 const confirm = useConfirm()
 
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
 const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
 const canApprove = computed(
-  () => auth.can('case_flow:promote_approve') || workspace.can('case_flow:promote_approve'),
+  () => canInProject('case_flow:promote_approve') || workspace.can('case_flow:promote_approve'),
 )
 
 const STATUS_META: Record<string, { label: string; className: string }> = {

@@ -105,6 +105,9 @@ ERROR_KIND_LABELS: dict[str, str] = {
     "ENV": "环境异常",
     "LLM": "模型异常",
     "BUSINESS": "业务异常",
+    "GRADING_UNVERIFIED": "判分未验证（裁判/语义模型）",
+    "CONTRACT_UNVERIFIED": "契约未验证（用例配置）",
+    "JUDGE_UNAVAILABLE": "裁判不完整",
 }
 
 SELF_CHECK_STATUS_LABELS: dict[str, str] = {

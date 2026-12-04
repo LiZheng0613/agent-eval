@@ -26,8 +26,11 @@ class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
     """被测问账系统环境实例。"""
 
     __tablename__ = "environment"
+    # P3-04：与迁移 b7d1f4a2c9e8 的 DDL 严格一致——全局唯一 ix_environment_code 已被移除，
+    # 编码唯一性按项目维度由 uq_environment_project_code 保证（test_wp09_polish 守护，alembic check 不漂移）。
     __table_args__ = (
-        Index("ix_environment_code", "code", unique=True),
+        Index("uq_environment_project_code", "project_id", "code", unique=True),
+        Index("ix_environment_project_archived", "project_id", "is_archived"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

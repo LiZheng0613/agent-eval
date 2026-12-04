@@ -6,8 +6,14 @@
 
 关键行为：
 * 只从 ``execution_record.status='QUEUED'`` 中按项目/环境配额抢占；
-* ``SIGTERM`` / ``SIGUSR1`` 或 Redis 注册表状态被置为 ``DRAINING`` 时进入软排空；
-* 软排空期间**绝不 cancel 在途用例**，等待其自然到达终态后以退出码 0 退出。
+* ``SIGTERM`` / ``SIGINT``（显式停机）或 ``SIGUSR1`` / Redis 注册表 ``DRAINING``
+  （排空重启）时进入软排空；
+* 软排空期间**绝不 cancel 在途用例**，等待其自然到达终态后退出。
+
+排空退出码（P3-10，编排器 ``restart: on-failure`` 据此决定是否重新拉起）：
+* ``0``：显式停机（SIGTERM / SIGINT）——编排器不再拉起该实例；
+* ``75``（``WORKER_DRAIN_RESTART_EXIT_CODE``）：排空重启（SIGUSR1 / 运维 DRAINING）
+  ——视为失败退出，编排器会重新拉起一个新实例，避免算力池被永久缩减。
 """
 
 from __future__ import annotations
@@ -26,6 +32,9 @@ from billing_qa.db.session import dispose_engine, engine
 from billing_qa.services.engine.queue import WorkerRunner
 
 logger = get_logger(__name__)
+
+#: 排空重启退出码（与 WorkerRunner 保持一致）
+WORKER_DRAIN_RESTART_EXIT_CODE = 75
 
 
 def default_worker_id() -> str:
@@ -53,8 +62,10 @@ async def main() -> int:
     loop = asyncio.get_running_loop()
 
     def _request_drain(signame: str) -> None:
-        logger.info("Worker 收到 %s，进入并存软排空", signame)
-        runner.request_drain()
+        # SIGUSR1 = 排空重启（退出码 75，on-failure 重新拉起）；其余为显式停机（退出码 0）
+        reason = "restart" if signame == "SIGUSR1" else "stop"
+        logger.info("Worker 收到 %s，进入并存软排空（%s）", signame, reason)
+        runner.request_drain(reason)
 
     for signame in ("SIGTERM", "SIGINT", "SIGUSR1"):
         sig = getattr(signal, signame, None)
@@ -71,8 +82,14 @@ async def main() -> int:
         await control_store.connect()
         await event_bus.start()
         await runner.run()
-        logger.info("Worker %s 已排空并以 0 退出", worker_id)
-        return 0
+        exit_code = int(runner.exit_code or 0)
+        logger.info(
+            "Worker %s 已排空并以 %d 退出（reason=%s）",
+            worker_id,
+            exit_code,
+            runner.drain_reason,
+        )
+        return exit_code
     finally:
         await event_bus.stop()
         await control_store.close()

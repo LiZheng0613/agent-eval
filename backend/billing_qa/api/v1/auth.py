@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.control_store import control_store
-from billing_qa.core.exceptions import NotFoundError
+from billing_qa.core.exceptions import AppError, NotFoundError
 from billing_qa.core.permissions import SYSTEM_ADMIN_CODE
 from billing_qa.core.security import (
     create_access_token,
@@ -35,8 +37,37 @@ router = APIRouter(prefix="/auth", tags=["认证"])
 
 
 def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
-    ip = request.client.host if request.client else None
+    ip = resolve_client_ip(request)
     return ip, request.headers.get("user-agent"), request.url.path
+
+
+def resolve_client_ip(request: Request) -> str | None:
+    """解析客户端 IP（P2-14）。
+
+    仅当直连对端属于 ``TRUSTED_PROXY_CIDRS`` 时才信任 ``X-Forwarded-For``（取第一跳）
+    或 ``X-Real-IP``；否则一律使用直连地址，防止伪造反代头绕过 IP 限流。
+    """
+    direct = request.client.host if request.client else None
+    trusted = [
+        item.strip()
+        for item in (settings.trusted_proxy_cidrs or "").split(",")
+        if item.strip()
+    ]
+    if not trusted or not direct:
+        return direct
+    try:
+        address = ipaddress.ip_address(direct)
+    except ValueError:
+        return direct
+    if not any(address in ipaddress.ip_network(cidr, strict=False) for cidr in trusted):
+        return direct
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    return real_ip or direct
 
 
 def _profile(
@@ -65,14 +96,39 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
     ip, user_agent, path = _request_meta(request)
-    result = await authenticate(
-        db,
-        payload.username,
-        payload.password,
-        ip=ip,
-        user_agent=user_agent,
-        path=path,
-    )
+    # P2-14：IP 维度限频 + IP+username 失败计数，阻断密码喷洒与恶意锁号
+    allowed, limited_by = await control_store.login_attempt_allowed(ip, payload.username)
+    if not allowed:
+        add_audit(
+            db,
+            actor=None,
+            actor_username=payload.username,
+            action="auth.login_rate_limited",
+            resource="auth",
+            detail={"limited_by": limited_by, "ip": ip},
+            success=False,
+            ip=ip,
+            user_agent=user_agent,
+            method="POST",
+            path=path,
+            status_code=429,
+        )
+        await db.commit()
+        raise AppError("登录尝试过于频繁，请稍后再试", code="LOGIN_RATE_LIMITED", status_code=429)
+    try:
+        result = await authenticate(
+            db,
+            payload.username,
+            payload.password,
+            ip=ip,
+            user_agent=user_agent,
+            path=path,
+        )
+    except AppError as exc:
+        if exc.status_code in {401, 403}:
+            await control_store.record_login_failure(ip, payload.username)
+        raise
+    await control_store.clear_login_failures(ip, payload.username)
     if result.legacy:
         token, expires_in = create_legacy_access_token(result.username)
     else:
@@ -204,3 +260,21 @@ async def logout(
     )
     await db.commit()
     return MessageResponse(message="已退出登录")
+
+
+@router.post("/ws-ticket", summary="签发 WebSocket 一次性短期票据")
+async def ws_ticket(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """P2-11：WS 握手改用 60s 一次性票据，避免 JWT 经 URL Query String 泄露到访问日志。
+
+    票据消费即失效并绑定当前用户；握手时由服务端兑换回 JWT，后续仍按原 20s 周期复验。
+    """
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        raise AppError("缺少访问令牌", code="UNAUTHORIZED", status_code=401)
+    raw_token = auth_header[7:].strip()
+    ttl = 60
+    ticket = await control_store.issue_ws_ticket(raw_token, ttl_seconds=ttl)
+    return {"ticket": ticket, "expires_in": ttl, "user_id": user.id}

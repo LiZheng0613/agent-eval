@@ -75,7 +75,7 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         Integer, default=1, comment="第几次尝试（环境类失败自动重试时递增）"
     )
     error_kind: Mapped[str | None] = mapped_column(
-        String(16), comment="错误分类：ENV/BUSINESS，空表示无异常"
+        String(64), comment="错误分类：ENV/LLM/BUSINESS/GRADING_UNVERIFIED/CONTRACT_UNVERIFIED/JUDGE_UNAVAILABLE，空表示无异常"
     )
     pass_flag: Mapped[bool | None] = mapped_column(Boolean)
     total_score: Mapped[float | None] = mapped_column(Float)
@@ -133,6 +133,10 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         server_default="0",
         nullable=False,
         comment="孤儿回收次数；达到上限收口 WORKER_LOST",
+    )
+    not_before: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        comment="最早可认领时间（自动重试退避），NULL 表示立即可认领",
     )
     project_stage: Mapped[str | None] = mapped_column(
         String(16), comment="冗余项目阶段 DEV/QA，支持单表抢占免 JOIN"

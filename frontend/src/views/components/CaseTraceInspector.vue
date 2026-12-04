@@ -36,6 +36,7 @@ import TurnDrawer from './case-trace/TurnDrawer.vue'
 import SelfCheckBlock from './case-trace/SelfCheckBlock.vue'
 import SelfCheckPanel from './case-trace/SelfCheckPanel.vue'
 import JudgePanel from './case-trace/JudgePanel.vue'
+import { usePermissions } from '../../composables/usePermissions'
 
 const props = defineProps<{
   detail: ExecutionDetail | null
@@ -50,6 +51,7 @@ const emit = defineEmits<{ (e: 'updated', detail: ExecutionDetail): void }>()
 
 const toast = useToastStore()
 const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const router = useRouter()
 
@@ -981,7 +983,7 @@ async function copyTraceUid(): Promise<void> {
               导出报告
             </button>
             <button
-              v-if="auth.can('case:debug') && auth.can('case:read')"
+              v-if="canInProject('case:debug') && canInProject('case:read')"
               type="button"
               class="btn-primary btn-xs"
               title="回到调试工作台重新执行"

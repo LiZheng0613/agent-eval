@@ -29,8 +29,10 @@ from billing_qa.core.exceptions import (
     TargetApiError,
     ValidationError,
 )
+from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
+from billing_qa.core.secret_masker import merge_placeholders
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
@@ -379,6 +381,22 @@ async def update_environment(
         data["basic_auth"] = _encode_basic_auth(payload.basic_auth, env.basic_auth)
     if "mtls" in data:
         data["mtls"] = _encode_mtls(payload.mtls, env.mtls)
+    # P1-05：无密钥读取权限的成员拿到的 headers_template / pre_hook 是脱敏值（***），
+    # 保存时占位符不覆盖库中原值，避免把星号写回数据库。
+    if "headers_template" in data:
+        data["headers_template"] = merge_placeholders(
+            data["headers_template"], env.headers_template
+        )
+    if "pre_hook" in data and data["pre_hook"] is not None:
+        merged_hook = dict(data["pre_hook"])
+        existing_hook = env.pre_hook if isinstance(env.pre_hook, dict) else {}
+        merged_hook["headers"] = merge_placeholders(
+            merged_hook.get("headers") or {}, existing_hook.get("headers") or {}
+        )
+        merged_hook["body"] = merge_placeholders(
+            merged_hook.get("body"), existing_hook.get("body")
+        )
+        data["pre_hook"] = merged_hook
     for key, value in data.items():
         setattr(env, key, value)
     await db.commit()
@@ -507,7 +525,8 @@ async def health_check(
     ctx = EnvContext.from_orm(env)
     # 外部网络 I/O 前释放数据库只读事务，避免慢接口占满连接池。
     await db.rollback()
-    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
+    # P0-04：发起外发请求前完整校验目标（scheme / DNS 解析出的全部 IP / 放行网段）
+    await assert_url_allowed(ctx.base_url, field="base_url")
     adapter = TargetApiAdapter(ctx)
     try:
         ok, status_code, latency, message = await adapter.health_check()
@@ -747,6 +766,10 @@ async def debug_chat(
     session_id = init_session_id(mode, None)
     # 发起外部调试请求前释放数据库事务连接
     await db.rollback()
+    # P0-04：调试接口会全量回显响应，必须在发请求前拦截内网 / 元数据地址
+    await assert_url_allowed(ctx.base_url, field="base_url")
+    pre_hook_path = (ctx.pre_hook or {}).get("path") if isinstance(ctx.pre_hook, dict) else None
+    assert_relative_path(pre_hook_path, field="pre_hook.path")
 
     # 无论本次调用成败，都回显渲染后的请求报文，便于排查模板/鉴权/变量问题
     headers, body, _, _ = _render_preview_request(
@@ -759,7 +782,6 @@ async def debug_chat(
         "body": body,
     }
 
-    # TODO(security): SSRF target URL allowlist validation deferred until external target integration.
     adapter = TargetApiAdapter(ctx)
     started = time.perf_counter()
     result: Any = None

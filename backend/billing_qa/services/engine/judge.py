@@ -327,6 +327,26 @@ async def run_judges(
     else:
         passed = avg_total >= threshold and any(item.pass_flag for item in outcomes)
 
+    # P1-08：裁判不完整时的保守裁决
+    # - VETO 策略要求全部裁判到场：任一裁判失败即失去否决权，强制 passed=False；
+    # - 成功裁判数不足有效多数（< 半数）时标记 incomplete_fatal，由执行器落可重试 ERROR。
+    incomplete_fatal = False
+    judge_incomplete = bool(errors)
+    if errors:
+        if strategy == "VETO":
+            incomplete_fatal = True
+        else:
+            incomplete_fatal = len(outcomes) < len(models) / 2
+        if incomplete_fatal:
+            passed = False
+        logger.warning(
+            "裁判调用不完整 strategy=%s ok=%d failed=%d fatal=%s",
+            strategy,
+            len(outcomes),
+            len(errors),
+            incomplete_fatal,
+        )
+
     # 任一裁判命中数据红线则一票否决，避免平均分稀释严重错误
     if any(item.dimension_scores.get("data_accuracy", 0) <= 0 for item in outcomes):
         passed = False
@@ -340,6 +360,13 @@ async def run_judges(
     if errors:
         reason_parts.append("【调用失败】" + "; ".join(errors))
 
+    policy_notes: list[str] = [note for item in outcomes for note in item.policy_notes]
+    if errors:
+        policy_notes.insert(
+            0,
+            f"裁判不完整：{len(errors)} 个裁判调用失败（共配置 {len(models)} 个），"
+            + ("已强制判为不通过" if (strategy == "VETO" and not passed) else "结论仅供参考"),
+        )
     aggregate = {
         "pass": passed,
         "total_score": avg_total,
@@ -350,10 +377,14 @@ async def run_judges(
         "strategy": strategy,
         "threshold": threshold,
         "judge_count": len(outcomes),
-        "policy_notes": [note for item in outcomes for note in item.policy_notes],
+        "judge_total": len(models),
+        "policy_notes": policy_notes,
         "errors": errors,
         "simulator_tokens": 0,
         "judge_tokens": sum(item.prompt_tokens + item.completion_tokens for item in outcomes),
+        "judge_incomplete": judge_incomplete,
+        "incomplete_fatal": incomplete_fatal,
+        "degraded": judge_incomplete,
     }
     return aggregate, outcomes
 

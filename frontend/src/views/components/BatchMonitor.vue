@@ -19,10 +19,10 @@ import {
 } from '../../utils/format'
 import { canStopPlanTask, isPlanRootTask, isPlanStopped, isPlanTask, taskScheduleLabel } from '../../utils/schedule'
 import { hasKeyword } from '../../utils/search'
-import { useAuthStore } from '../../stores/auth'
 import SelectButton from '../../components/SelectButton.vue'
+import { usePermissions } from '../../composables/usePermissions'
 
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 
 const reduceMotionQuery =
   typeof window !== 'undefined'
@@ -291,7 +291,7 @@ const selectionAvailable = computed(
     props.latestPerCase &&
     !planWaiting.value &&
     !isPlan.value &&
-    auth.can('execution:retry') &&
+    canInProject('execution:retry') &&
     (!taskRunning.value || singleRetryActive.value),
 )
 const selectedCaseIds = ref<number[]>([])
@@ -784,7 +784,7 @@ onBeforeUnmount(clearFilterTimer)
             <span>·</span>
             <span class="text-violet-700">失败追问自检</span>
           </template>
-          <template v-if="auth.can('execution:retry') && canResume">
+          <template v-if="canInProject('execution:retry') && canResume">
             <span>·</span>
             <span class="text-amber-700">未完成 {{ task.unfinished_cases }} 条，可继续执行</span>
           </template>
@@ -817,7 +817,7 @@ onBeforeUnmount(clearFilterTimer)
           "
         />
         <button
-          v-if="auth.can('task:export')"
+          v-if="canInProject('task:export')"
           class="btn-ghost btn-xs"
           :disabled="!task || exporting"
           title="人读视图，超长字段按 Excel 上限截断"
@@ -826,7 +826,7 @@ onBeforeUnmount(clearFilterTimer)
           {{ exporting ? '导出中…' : '导出 Excel' }}
         </button>
         <button
-          v-if="auth.can('task:export')"
+          v-if="canInProject('task:export')"
           class="btn-ghost btn-xs"
           :disabled="!task || exporting"
           title="完整数据（JSONL），超长字段不截断，适合程序消费"
@@ -834,23 +834,23 @@ onBeforeUnmount(clearFilterTimer)
         >
           {{ exporting ? '导出中…' : '导出 JSONL' }}
         </button>
-        <button v-if="auth.can('task:create') && canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
+        <button v-if="canInProject('task:create') && canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
           立即执行
         </button>
         <button
-          v-if="auth.can('task:create') && canEnablePlan"
+          v-if="canInProject('task:create') && canEnablePlan"
           class="btn-ghost btn-xs"
           @click="emit('toggle-plan', true)"
         >
           启用计划
         </button>
-        <button v-if="auth.can('task:stop') && canStopPlan" class="btn-danger btn-xs" @click="emit('stop-plan')">
+        <button v-if="canInProject('task:stop') && canStopPlan" class="btn-danger btn-xs" @click="emit('stop-plan')">
           停止计划
         </button>
-        <button v-if="auth.can('task:create') && canStart" class="btn-primary btn-xs" @click="emit('start')">启动</button>
-        <button v-if="auth.can('task:stop') && canAbort" class="btn-danger btn-xs" @click="emit('abort')">终止</button>
+        <button v-if="canInProject('task:create') && canStart" class="btn-primary btn-xs" @click="emit('start')">启动</button>
+        <button v-if="canInProject('task:stop') && canAbort" class="btn-danger btn-xs" @click="emit('abort')">终止</button>
         <button
-          v-if="auth.can('execution:retry') && canResume"
+          v-if="canInProject('execution:retry') && canResume"
           class="btn-primary btn-xs"
           title="只补跑未完成的用例，已有结果保持不动"
           @click="emit('resume')"
@@ -858,7 +858,7 @@ onBeforeUnmount(clearFilterTimer)
           继续执行
         </button>
         <button
-          v-if="auth.can('execution:retry') && canRetryFailed"
+          v-if="canInProject('execution:retry') && canRetryFailed"
           class="btn-ghost btn-xs"
           title="重跑失败/异常/已终止的用例，已通过结果保留"
           @click="emit('retry-failed')"
@@ -866,7 +866,7 @@ onBeforeUnmount(clearFilterTimer)
           失败重跑
         </button>
         <button
-          v-if="auth.can('execution:retry') && canContinueRounds"
+          v-if="canInProject('execution:retry') && canContinueRounds"
           class="btn-ghost btn-xs"
           title="保留失败轮结果，从下一轮继续执行"
           @click="emit('continue-rounds')"
@@ -895,7 +895,7 @@ onBeforeUnmount(clearFilterTimer)
                 }}
               </p>
             </div>
-            <button v-if="auth.can('task:create') && canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
+            <button v-if="canInProject('task:create') && canRunNow" class="btn-primary btn-xs" @click="emit('run-now')">
               立即执行
             </button>
           </div>
@@ -1322,7 +1322,7 @@ onBeforeUnmount(clearFilterTimer)
               <td class="td text-right">
                 <div class="inline-flex items-center gap-1">
                   <button
-                    v-if="latestPerCase && auth.can('execution:retry') && isCaseRetrying(item)"
+                    v-if="latestPerCase && canInProject('execution:retry') && isCaseRetrying(item)"
                     class="btn-ghost btn-xs"
                     disabled
                     title="该用例正在重试，完成后可再次提交"
@@ -1330,7 +1330,7 @@ onBeforeUnmount(clearFilterTimer)
                     重试中
                   </button>
                   <button
-                    v-else-if="auth.can('execution:retry') && canRetryCase(item)"
+                    v-else-if="canInProject('execution:retry') && canRetryCase(item)"
                     class="btn-ghost btn-xs"
                     title="在当前批次内重跑该用例，作为最新一次执行结果"
                     @click.stop="emit('retry-case', item.case_id as number)"

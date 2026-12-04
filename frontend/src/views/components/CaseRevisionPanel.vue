@@ -9,8 +9,8 @@ import type { CaseRevision, RevisionDiff, TestCase } from '../../types'
 import { errorMessage } from '../../utils/errors'
 import { formatDateTime, safeJson, statusLabel } from '../../utils/format'
 import { useToastStore } from '../../stores/toast'
-import { useAuthStore } from '../../stores/auth'
 import SelectButton from '../../components/SelectButton.vue'
+import { usePermissions } from '../../composables/usePermissions'
 
 const props = defineProps<{ modelValue: boolean; caseData: TestCase | null }>()
 const emit = defineEmits<{
@@ -19,7 +19,7 @@ const emit = defineEmits<{
 }>()
 
 const toast = useToastStore()
-const auth = useAuthStore()
+const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const revisions = ref<CaseRevision[]>([])
 const fromVersion = ref<number | null>(null)
@@ -199,7 +199,7 @@ watch(
               </p>
             </div>
             <button
-              v-if="auth.can('case:rollback')"
+              v-if="canInProject('case:rollback')"
               class="btn-ghost btn-xs"
               :disabled="rolling || revision.version === caseData?.current_version"
               @click="rollback(revision.version)"
