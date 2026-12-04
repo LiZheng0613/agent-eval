@@ -54,6 +54,8 @@ can_write_domain_var: ContextVar[bool] = ContextVar("can_write_domain", default=
 mcp_token_var: ContextVar[str | None] = ContextVar("mcp_token", default=None)
 mcp_project_id_var: ContextVar[int | None] = ContextVar("mcp_project_id", default=None)
 mcp_scopes_var: ContextVar[frozenset[str] | None] = ContextVar("mcp_scopes", default=None)
+# MCP 当前操作者（PAT 所属 user_id），用于把二次确认 token 绑定到具体用户
+mcp_actor_id_var: ContextVar[int | None] = ContextVar("mcp_actor_id", default=None)
 
 
 @contextmanager

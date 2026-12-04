@@ -33,6 +33,7 @@ from sqlalchemy import select
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
+    mcp_actor_id_var,
     mcp_project_id_var,
     mcp_scopes_var,
     mcp_token_var,
@@ -138,10 +139,12 @@ def install_origin_guard(app: FastAPI) -> None:
                     mcp_token_var.set(provided),
                     mcp_project_id_var.set(project_id),
                     mcp_scopes_var.set(scopes),
+                    mcp_actor_id_var.set(int(_user_id)),
                 )
                 try:
                     return await call_next(request)
                 finally:
+                    mcp_actor_id_var.reset(tokens[3])
                     mcp_scopes_var.reset(tokens[2])
                     mcp_project_id_var.reset(tokens[1])
                     mcp_token_var.reset(tokens[0])

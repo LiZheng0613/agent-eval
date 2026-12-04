@@ -178,14 +178,24 @@ async def test_debug_chat_and_health_check_are_blocked_by_ssrf_guard(
     from billing_qa.core.config import settings
 
     stamp = uuid.uuid4().hex[:8]
-    # 1) 元数据地址与私网 IP 在创建时即被拒绝（不依赖放行配置）
-    for bad_url in ("http://169.254.169.254", "http://10.0.0.1", "http://[::1]"):
-        response = await client.post(
-            "/environments",
-            json={"code": f"PYTEST-SSRF-{stamp}", "name": "ssrf", "base_url": bad_url},
-        )
-        assert response.status_code == 422, response.text
-        assert response.json()["code"] == "SSRF_BLOCKED"
+    # m-12：生产默认放行列表为空；先在隔离配置下断言 ::1 也被拦截，
+    # 再恢复测试基座的回环放行以创建后续环境。
+    original_cidrs = settings.ssrf_allowlist_cidrs
+    original_hosts = settings.ssrf_allowlist_hosts
+    monkeypatch.setattr(settings, "ssrf_allowlist_cidrs", "")
+    monkeypatch.setattr(settings, "ssrf_allowlist_hosts", "")
+    try:
+        # 1) 元数据地址、私网 IP 与回环 IPv6 在创建时即被拒绝（默认空放行列表）
+        for bad_url in ("http://169.254.169.254", "http://10.0.0.1", "http://[::1]"):
+            response = await client.post(
+                "/environments",
+                json={"code": f"PYTEST-SSRF-{stamp}", "name": "ssrf", "base_url": bad_url},
+            )
+            assert response.status_code == 422, response.text
+            assert response.json()["code"] == "SSRF_BLOCKED"
+    finally:
+        monkeypatch.setattr(settings, "ssrf_allowlist_cidrs", original_cidrs)
+        monkeypatch.setattr(settings, "ssrf_allowlist_hosts", original_hosts)
     # 2) 路径字段传绝对 URL 被拒绝
     response = await client.post(
         "/environments",
@@ -211,14 +221,29 @@ async def test_debug_chat_and_health_check_are_blocked_by_ssrf_guard(
     )
     assert env.status_code == 200, env.text
     env_id = int(env.json()["id"])
+    case = await client.post(
+        "/cases",
+        json={
+            "code": f"PYTEST-SSRF-CASE-{stamp}",
+            "name": "ssrf 调试用例",
+            "case_type": "SINGLE",
+            "query": "调试消息",
+            "environment_id": env_id,
+        },
+    )
+    assert case.status_code == 200, case.text
+    case_id = int(case.json()["id"])
     monkeypatch.setattr(settings, "ssrf_allowlist_cidrs", "")
     monkeypatch.setattr(settings, "ssrf_allowlist_hosts", "")
     try:
         health = await client.post(f"/environments/{env_id}/health-check")
         assert health.status_code == 422, health.text
         assert health.json()["code"] == "SSRF_BLOCKED"
-        debug = await client.post(f"/environments/{env_id}/debug-chat", json={})
+        debug = await client.post(
+            f"/environments/{env_id}/debug-chat", json={"case_id": case_id}
+        )
         assert debug.status_code == 422, debug.text
         assert debug.json()["code"] == "SSRF_BLOCKED"
     finally:
+        await client.delete(f"/cases/{case_id}")
         await client.delete(f"/environments/{env_id}")

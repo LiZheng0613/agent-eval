@@ -141,10 +141,17 @@ def limiter(monkeypatch: pytest.MonkeyPatch) -> ControlStore:
     return store
 
 
-async def test_login_rate_limit_blocks_spraying_ip(limiter: ControlStore) -> None:
-    for _ in range(3):
+async def test_login_rate_limit_ignores_successful_attempts(limiter: ControlStore) -> None:
+    """M-03：成功/前置检查不计数，连续 25 次成功登录不应触发 429。"""
+    for _ in range(25):
         allowed, scope = await limiter.login_attempt_allowed("10.0.0.9", "victim")
         assert allowed and scope is None
+
+
+async def test_login_rate_limit_blocks_spraying_ip(limiter: ControlStore) -> None:
+    """M-03：只有失败登录累加 IP 计数，超过阈值后前置检查拒绝。"""
+    for _ in range(3):
+        await limiter.record_login_failure("10.0.0.9", "victim")
     allowed, scope = await limiter.login_attempt_allowed("10.0.0.9", "victim")
     assert allowed is False and scope == "ip"
 
@@ -184,6 +191,9 @@ def test_client_ip_trusts_forwarded_headers_from_trusted_proxy(
     monkeypatch.setattr(settings, "trusted_proxy_cidrs", "10.0.0.0/8,127.0.0.1")
     request = _request("127.0.0.1", {"x-forwarded-for": "8.8.8.8, 10.0.0.1"})
     assert auth_api.resolve_client_ip(request) == "8.8.8.8"
+    # 客户端伪造最左首跳时，从右往左取第一个非可信 IP
+    request = _request("127.0.0.1", {"x-forwarded-for": "1.2.3.4, 5.6.7.8"})
+    assert auth_api.resolve_client_ip(request) == "5.6.7.8"
     request = _request("10.0.0.1", {"x-real-ip": "9.9.9.9"})
     assert auth_api.resolve_client_ip(request) == "9.9.9.9"
     # 非可信对端仍用直连地址

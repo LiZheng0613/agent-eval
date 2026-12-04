@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, func, or_, select, true, update
+from sqlalchemy import and_, exists, func, or_, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
@@ -850,10 +850,28 @@ async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
     if not execution_ids:
         return
     async with open_bypass_session() as db:
+        # m-01：先取当前租约代数，再把 (id, reclaim_count) 一起作为围栏条件；
+        # 若期间被 reclaim_orphans 回收重排，reclaim_count 已变化，本次释放不会误伤新租约。
+        rows = (
+            await db.execute(
+                select(ExecutionRecord.id, ExecutionRecord.reclaim_count).where(
+                    ExecutionRecord.id.in_(execution_ids),
+                    ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                    ExecutionRecord.claimed_by_worker_id == worker_id,
+                )
+            )
+        ).all()
+        if not rows:
+            return
+        fenced_pairs = [
+            (int(row.id), int(row.reclaim_count or 0)) for row in rows
+        ]
         await db.execute(
             update(ExecutionRecord)
             .where(
-                ExecutionRecord.id.in_(execution_ids),
+                tuple_(
+                    ExecutionRecord.id, ExecutionRecord.reclaim_count
+                ).in_(fenced_pairs),
                 ExecutionRecord.status == ExecutionStatus.RUNNING.value,
                 ExecutionRecord.claimed_by_worker_id == worker_id,
             )
@@ -1558,6 +1576,22 @@ async def _reopen_if_active_rows(task_id: int) -> bool:
     async with open_bypass_session() as db:
         task = await _locked_task(db, task_id)
         if task is None or str(task.status) != TaskStatus.COMPLETED.value:
+            return False
+        # M-06：持任务行锁期间先读控制面终止意图；ABORTING/ABORTED 一律不得复活，
+        # 否则会把并发 abort 的终止意图覆盖回 RUNNING，Worker 继续执行。
+        control_state = await control_store.get_state(task_id)
+        if control_state in {
+            ControlState.ABORTING.value,
+            ControlState.ABORTED.value,
+        } or str(task.control_state) in {
+            ControlState.ABORTING.value,
+            ControlState.ABORTED.value,
+        }:
+            logger.warning(
+                "任务已带终止意图，跳过复活 task=%s control=%s",
+                task_id,
+                control_state,
+            )
             return False
         remaining = await db.scalar(
             select(func.count(ExecutionRecord.id)).where(

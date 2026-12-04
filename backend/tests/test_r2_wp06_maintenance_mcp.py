@@ -30,6 +30,7 @@ from billing_qa.services.maintenance.cleanup import (
     reconcile_stale_maintenance_runs,
 )
 from billing_qa.services.maintenance.dispatcher import (
+    _finish_pending_run,
     cleanup_dispatcher,
     create_pending_run,
     submit_manual_cleanup,
@@ -201,7 +202,7 @@ async def test_cleanup_service_adopts_existing_pending_run(monkeypatch: pytest.M
             )
             assert len(rows) == 1
             assert rows[0].id == run_id
-            assert rows[0].status == "SUCCESS"
+            assert rows[0].status == "COMPLETED"
     finally:
         async with open_bypass_session() as db:
             await db.execute(delete(MaintenanceRun).where(MaintenanceRun.operator == marker))
@@ -239,6 +240,45 @@ async def test_manual_cleanup_submission_leaves_single_record(monkeypatch: pytes
         assert rows[0].id == run_id
         assert rows[0].status == "COMPLETED"
         assert sum(int(value) for value in (rows[0].stats or {}).values()) == 1
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(MaintenanceRun).where(MaintenanceRun.operator == marker))
+            await db.commit()
+
+
+async def test_finish_pending_run_does_not_overwrite_terminal_stats() -> None:
+    """m-09：记录已被 cleanup 原地写为 COMPLETED 时，dispatcher 不得用聚合 stats 覆盖。"""
+    await _require_db()
+    project_id = await _default_project_id()
+    marker = f"r2-stats-{uuid.uuid4().hex[:6]}"
+    async with open_bypass_session() as db:
+        row = MaintenanceRun(
+            project_id=project_id,
+            job_name="data_cleanup",
+            trigger_type="MANUAL",
+            operator=marker,
+            dry_run=True,
+            status="COMPLETED",
+            categories=["trace"],
+            stats={"trace": 7},
+            started_at=datetime.now(),
+        )
+        db.add(row)
+        await db.commit()
+        run_id = int(row.id)
+    try:
+        await _finish_pending_run(
+            run_id,
+            project_id,
+            status="COMPLETED",
+            stats={"trace": 0},
+            error_message=None,
+        )
+        async with open_bypass_session() as db:
+            reloaded = await db.get(MaintenanceRun, run_id)
+            assert reloaded is not None
+            assert reloaded.status == "COMPLETED"
+            assert reloaded.stats == {"trace": 7}, "终态记录的真实 stats 不得被覆盖"
     finally:
         async with open_bypass_session() as db:
             await db.execute(delete(MaintenanceRun).where(MaintenanceRun.operator == marker))
@@ -484,6 +524,47 @@ async def test_confirm_fingerprint_binds_project_scope() -> None:
         mcp_project_id_var.reset(token_a)
     other = confirm_fingerprint(tool_name="t", action="a", params={"x": 1})
     assert in_project != other
+
+
+async def test_confirm_token_is_bound_to_actor() -> None:
+    """m-07：确认 token 绑定操作者，跨用户截获后无法消费执行。"""
+    from billing_qa.core.context import mcp_actor_id_var
+    from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
+
+    token_owner = mcp_actor_id_var.set(101)
+    try:
+        issued = await issue_confirm_token(
+            tool_name="t", action="a", params={"x": 1}, preview={}, summary="s"
+        )
+        confirm_token = issued.data["confirm_token"]
+    finally:
+        mcp_actor_id_var.reset(token_owner)
+
+    token_other = mcp_actor_id_var.set(202)
+    try:
+        assert (
+            await consume_confirm_token(
+                confirm_token, tool_name="t", action="a", params={"x": 1}
+            )
+            is False
+        )
+    finally:
+        mcp_actor_id_var.reset(token_other)
+
+    token_owner_again = mcp_actor_id_var.set(101)
+    try:
+        # 原 token 已被上一步消费（一次性）；同 actor 重新签发后应可消费。
+        issued_again = await issue_confirm_token(
+            tool_name="t", action="a", params={"x": 1}, preview={}, summary="s"
+        )
+        assert await consume_confirm_token(
+            issued_again.data["confirm_token"],
+            tool_name="t",
+            action="a",
+            params={"x": 1},
+        )
+    finally:
+        mcp_actor_id_var.reset(token_owner_again)
 
 
 async def test_rollback_case_requires_confirmation() -> None:

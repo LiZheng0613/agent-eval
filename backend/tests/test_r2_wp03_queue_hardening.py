@@ -297,6 +297,28 @@ async def test_finalize_skips_next_round_when_active_retry_appears_before_spawn(
         await fx.teardown()
 
 
+async def test_reopen_respects_aborting_control_state() -> None:
+    """M-06：控制位为 ABORTING 时不得复活任务，也不得把控制位覆写回 RUNNING。"""
+    await _require_db()
+    fx = _Fixture()
+    try:
+        await fx.setup(task_kwargs={"repeat_rounds": 3})
+        await fx.add_execution(status="PASSED")
+        await fx.add_execution(status="QUEUED", attempt_no=2)
+        # DB 仍是 COMPLETED/FINISHED，终止意图只存在于 Redis 控制位。
+        await fx.set_task(status="COMPLETED", control_state="FINISHED", finished_at=now())
+        await control_store.set_state(fx.task_id, "ABORTING")
+
+        assert await _reopen_if_active_rows(fx.task_id) is False
+        task = await fx.task()
+        assert task.status == "COMPLETED"
+        assert task.control_state == "FINISHED"
+        assert await control_store.get_state(fx.task_id) == "ABORTING"
+    finally:
+        await control_store.clear(fx.task_id)
+        await fx.teardown()
+
+
 async def test_finalize_consults_reopen_guard_before_spawning_next_round(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

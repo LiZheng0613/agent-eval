@@ -463,7 +463,7 @@ async def test_cleanup_lock_prevents_concurrent_run() -> None:
         await control_store.release_lock(CLEANUP_LOCK_NAME, token)
     # 锁释放后可以正常进入流程。
     result = await CleanupService(BASE_POLICY).run(dry_run=True, operator=OPERATOR)
-    assert result.status == "SUCCESS"
+    assert result.status == "COMPLETED"
     await _purge()
 
 

@@ -19,7 +19,11 @@ import json
 import secrets
 from typing import Any
 
-from billing_qa.core.context import mcp_project_id_var
+from billing_qa.core.context import (
+    mcp_actor_id_var,
+    mcp_project_id_var,
+    mcp_token_var,
+)
 from billing_qa.core.control_store import control_store
 from billing_qa.mcp.client import BackendError
 from billing_qa.mcp.schemas import McpToolResult
@@ -35,9 +39,21 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _actor_identity() -> str:
+    """当前操作者标识：PAT 所属用户优先，其次令牌本身（开发兼容模式），最后匿名。"""
+    actor_id = mcp_actor_id_var.get()
+    if actor_id is not None:
+        return f"user:{int(actor_id)}"
+    token = mcp_token_var.get()
+    if token:
+        return f"token:{token}"
+    return "anonymous"
+
+
 def confirm_fingerprint(*, tool_name: str, action: str, params: Any) -> str:
-    """操作指纹：tool_name + action + project_id + 参数摘要（排序后 JSON 的 sha256）。"""
+    """操作指纹：actor + tool_name + action + project_id + 参数摘要（sha256）。"""
     payload = {
+        "actor": _actor_identity(),
         "tool": tool_name,
         "action": action,
         "project_id": mcp_project_id_var.get(),

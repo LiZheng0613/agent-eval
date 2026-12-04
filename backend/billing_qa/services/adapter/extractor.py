@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from jsonpath_ng.exceptions import JsonPathParserError
@@ -163,22 +164,19 @@ def extract_final_answer(payload: Any, mapping: dict[str, Any] | None = None) ->
 async def extract_response(
     payload: Any, mapping: dict[str, Any] | None
 ) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
-    """异步调用路径的统一提取入口（R2 FINAL-23）。
+    """异步调用路径的统一提取入口（R2 FINAL-23 / R3 M-07）。
 
-    * 报文超过 ``EXTRACT_MAX_DOCUMENT_BYTES``：跳过 JSONPath 提取（尤其 ``$..`` 全局递归），
-      直接回退聚合文本，防止秒级 CPU 卡死事件循环；
+    * 报文超过 ``EXTRACT_MAX_DOCUMENT_BYTES``：拒绝递归/通配符等高风险 JSONPath
+      （``..``、``[*]`` 等），但对 ``$.data.answer``、``$.choices[0].message.content``
+      这类确定性单字段路径仍正常提取；被策略拒绝的表达式在 trace 中显式标记
+      ``EXTRACT_DOCUMENT_TOO_LARGE``，而不是静默返回 ``None`` 或拿整段原文凑数；
     * 报文超过 ``EXTRACT_OFFLOAD_THRESHOLD_BYTES``：提取卸载到线程池，不阻塞事件循环；
     * 其余同步执行。返回 ``(final_answer, extracted, extraction_trace)``。
     """
     context = _as_context(payload)
     weight = document_weight(context)
     if weight > EXTRACT_MAX_DOCUMENT_BYTES:
-        logger.warning(
-            "响应报文过大（约 %d 字节），跳过 JSONPath 提取直接回退聚合文本 max=%d",
-            weight,
-            EXTRACT_MAX_DOCUMENT_BYTES,
-        )
-        return (_as_text(context.content) if context.content else None), {}, {}
+        return _extract_large_response(context, mapping, weight)
     if weight >= EXTRACT_OFFLOAD_THRESHOLD_BYTES:
         final_answer, (extracted, extraction_trace) = await asyncio.gather(
             asyncio.to_thread(extract_final_answer, context, mapping),
@@ -188,6 +186,113 @@ async def extract_response(
     final_answer = extract_final_answer(context, mapping)
     extracted, extraction_trace = extract_all_traced(context, mapping)
     return final_answer, extracted, extraction_trace
+
+
+#: 超大报文下被拒绝的高风险 JSONPath 标记（写入 extraction_trace，供 Trace 排查）
+LARGE_EXTRACT_ERROR = "EXTRACT_DOCUMENT_TOO_LARGE"
+#: 简单确定性路径：``$.field`` / ``$.field[0].sub`` / ``$['field']``，不含递归与通配符
+_SIMPLE_PATH_TOKEN = re.compile(
+    r"\.([A-Za-z_][A-Za-z0-9_-]*)|\[(\d+)\]|\[\s*['\"]([^'\"]+)['\"]\s*\]"
+)
+
+
+def _simple_path_tokens(expression: str) -> list[str | int] | None:
+    """把简单路径拆成 token；含递归/通配符/过滤等复杂语法时返回 ``None``。"""
+    if not expression.startswith("$"):
+        return None
+    tokens: list[str | int] = []
+    pos = 1
+    for match in _SIMPLE_PATH_TOKEN.finditer(expression, pos):
+        if match.start() != pos:
+            return None
+        name, index, quoted = match.groups()
+        if index is not None:
+            tokens.append(int(index))
+        elif name is not None:
+            tokens.append(name)
+        else:
+            tokens.append(quoted)
+        pos = match.end()
+    if pos != len(expression):
+        return None
+    return tokens
+
+
+def _walk_simple_path(payload: Any, expression: str) -> tuple[bool, Any]:
+    """轻量走简单路径，返回 ``(是否受支持, 值)``；不受支持的复杂表达式返回 ``(False, None)``。"""
+    tokens = _simple_path_tokens(expression)
+    if tokens is None:
+        return False, None
+    current = payload
+    for token in tokens:
+        if isinstance(token, int):
+            if not isinstance(current, list) or token >= len(current):
+                return True, None
+            current = current[token]
+        else:
+            if not isinstance(current, dict) or token not in current:
+                return True, None
+            current = current[token]
+    return True, current
+
+
+def _large_rejected(expression: Any) -> dict[str, Any]:
+    return {
+        "error": LARGE_EXTRACT_ERROR,
+        "expression": str(expression)[:200],
+        "reason": "超大报文（>EXTRACT_MAX_DOCUMENT_BYTES）拒绝递归/通配符等高风险 JSONPath",
+    }
+
+
+def _extract_large_response(
+    context: ExtractionContext, mapping: dict[str, Any] | None, weight: int
+) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
+    """超大报文提取：仅放行确定性单字段路径，其余高风险表达式显式标记错误。"""
+    mapping = mapping or DEFAULT_EXTRACTORS
+    logger.warning(
+        "响应报文过大（约 %d 字节），仅执行确定性简单路径提取，拒绝递归/通配符 max=%d",
+        weight,
+        EXTRACT_MAX_DOCUMENT_BYTES,
+    )
+    payload = context.payload
+    fields: dict[str, Any] = {}
+    traces: dict[str, Any] = {}
+    for field, expression in mapping.items():
+        if is_extraction_spec(expression):
+            fields[field] = None
+            traces[field] = _large_rejected("<rules>")
+            continue
+        supported, value = _walk_simple_path(payload, str(expression))
+        if not supported:
+            fields[field] = None
+            traces[field] = _large_rejected(expression)
+        else:
+            fields[field] = value
+
+    spec = mapping.get("final_answer")
+    final_answer: str | None = None
+    rejected_answer = False
+    if is_extraction_spec(spec):
+        traces.setdefault("final_answer", _large_rejected("<rules>"))
+        rejected_answer = True
+    elif spec:
+        supported, value = _walk_simple_path(payload, str(spec))
+        if not supported:
+            # 配置的表达式被拒绝时不得再走兜底路径“猜”一个答案，显式标记错误
+            traces.setdefault("final_answer", _large_rejected(spec))
+            rejected_answer = True
+        elif value not in (None, ""):
+            final_answer = _as_text(value)
+    if final_answer is None and not rejected_answer:
+        for path in FALLBACK_ANSWER_PATHS:
+            supported, value = _walk_simple_path(payload, path)
+            if supported and value not in (None, ""):
+                final_answer = _as_text(value)
+                break
+    if final_answer is None and not rejected_answer and context.content:
+        # 简单路径确无命中时仍可回退聚合文本；表达式被策略拒绝时不再用原文凑数
+        final_answer = _as_text(context.content)
+    return final_answer, fields, traces
 
 
 def _as_text(value: Any) -> str:

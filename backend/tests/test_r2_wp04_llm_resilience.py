@@ -119,6 +119,54 @@ async def test_breaker_half_open_probe_failure_reopens() -> None:
     assert breaker.state == "open"
 
 
+async def test_client_releases_half_open_probe_after_non_retryable_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-02：半开探测遇到 400（不可重试）后必须释放探测槽，后续请求不再永久被拒。"""
+    monkeypatch.setattr(settings, "llm_circuit_failure_threshold", 1)
+    monkeypatch.setattr(settings, "llm_circuit_cooldown_seconds", 0.05)
+    reset_circuit_breakers()
+    http = _FakeHttp([503, 400])
+    client = LLMClient(_context(max_retries=0))
+    monkeypatch.setattr(client, "_http", lambda: http)
+    with pytest.raises(LLMError):
+        await client.chat([{"role": "user", "content": "hi"}])
+    assert client._breaker.state == "open"
+    await asyncio.sleep(0.08)
+    assert client._breaker.state == "half_open"
+
+    with pytest.raises(LLMError) as captured:
+        await client.chat([{"role": "user", "content": "hi"}])
+    assert captured.value.retryable is False
+    assert client._breaker._half_open_probe is False
+    assert client._breaker.state == "half_open"
+    # 探测槽已释放：下一次调用仍能正常占用，而不是永久快速失败
+    await client._breaker.before_call()
+
+
+async def test_client_releases_half_open_probe_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-02：半开探测被取消（CancelledError）时也不能把探测槽永久锁死。"""
+    reset_circuit_breakers()
+    breaker = client_module._CircuitBreaker(threshold=1, cooldown=0.05)
+    await breaker.record_failure()
+    await asyncio.sleep(0.08)
+    assert breaker.state == "half_open"
+
+    class _CancelHttp:
+        async def post(self, *args: Any, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+    client = LLMClient(_context())
+    client._breaker = breaker
+    monkeypatch.setattr(client, "_http", lambda: _CancelHttp())
+    with pytest.raises(asyncio.CancelledError):
+        await client.chat([{"role": "user", "content": "hi"}])
+    assert breaker._half_open_probe is False
+    await breaker.before_call()
+
+
 def test_breakers_are_keyed_by_endpoint_and_model() -> None:
     a = client_module._get_breaker(_context())
     b = client_module._get_breaker(_context(model_name="mock/other"))
@@ -221,6 +269,28 @@ def test_trim_messages_keeps_system_and_latest_and_truncates_tail() -> None:
 def test_trim_messages_is_noop_under_limit() -> None:
     messages = [{"role": "user", "content": "hello"}]
     assert trim_messages(messages, 10_000) is messages
+
+
+def test_trim_messages_keeps_last_user_when_system_exceeds_budget() -> None:
+    """m-06：system prompt 挤占全部预算时仍保留最后一条 user 消息。"""
+    system = {"role": "system", "content": "S" * 1000}
+    user = {"role": "user", "content": "当前待评问题" * 10}
+    trimmed = trim_messages([system, user], 300)
+    assert any(message.get("role") == "user" for message in trimmed)
+    assert trimmed[-1]["role"] == "user"
+    assert trimmed[-1]["content"].endswith("当前待评问题")
+    assert sum(len(message["content"]) for message in trimmed) <= 300
+    # system 指令被截断但仍保留头部
+    assert trimmed[0]["role"] == "system" and trimmed[0]["content"].startswith("S")
+
+
+def test_trim_messages_never_returns_only_system_prompt() -> None:
+    system = {"role": "system", "content": "S" * 500}
+    history = {"role": "assistant", "content": "H" * 500}
+    user = {"role": "user", "content": "FINAL QUESTION"}
+    trimmed = trim_messages([system, history, user], 120)
+    assert [message["role"] for message in trimmed[-1:]] == ["user"]
+    assert trimmed[-1]["content"].endswith("FINAL QUESTION")
 
 
 async def test_client_trims_long_history_before_sending(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,6 +414,29 @@ def test_validate_opencode_directory_enforces_allowlist(monkeypatch: pytest.Monk
         validate_opencode_directory("D:/tmp/qa")
 
 
+def test_validate_opencode_directory_resolves_symlink_before_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m-05：允许目录内的软链指向外部时必须被 realpath 消解后拒绝。"""
+    import os as os_module
+
+    monkeypatch.setattr(settings, "opencode_allowed_directories", "/opt/qa")
+    real_realpath = os_module.path.realpath
+
+    def _fake_realpath(path: str) -> str:
+        normalized = str(path).replace("\\", "/").rstrip("/").lower()
+        if normalized == "/opt/qa/escape-link":
+            return "/etc/secrets"
+        if normalized == "/opt/qa/inner-link":
+            return "/opt/qa/real-target"
+        return real_realpath(path)
+
+    monkeypatch.setattr(os_module.path, "realpath", _fake_realpath)
+    with pytest.raises(LLMError, match="允许范围"):
+        validate_opencode_directory("/opt/qa/escape-link")
+    assert validate_opencode_directory("/opt/qa/inner-link") == "/opt/qa/inner-link"
+
+
 def test_client_session_payload_uses_validated_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "opencode_allowed_directories", "/opt/qa")
     client = LLMClient(_opencode_context(opencode_directory="/opt/qa/../secrets"))
@@ -420,8 +513,44 @@ async def test_extract_response_skips_jsonpath_for_oversized_document(monkeypatc
     final_answer, extracted, trace = await extractor_module.extract_response(
         huge, {"final_answer": "$..answer"}
     )
-    assert final_answer == "聚合文本"
-    assert extracted == {} and trace == {}
+    # M-07：被超限策略拒绝的表达式必须显式标记错误，不得用整段原文凑数
+    assert final_answer is None
+    assert extracted["final_answer"] is None
+    assert trace["final_answer"]["error"] == extractor_module.LARGE_EXTRACT_ERROR
+    assert trace["final_answer"]["expression"] == "$..answer"
+
+
+async def test_extract_response_large_document_extracts_simple_paths() -> None:
+    """M-07：超大报文仍对确定性单字段路径正常提取，并拒绝通配符表达式。"""
+    from billing_qa.services.adapter.extraction import ExtractionContext
+
+    huge = ExtractionContext(
+        payload={
+            "data": {"answer": "A", "session_id": "s-1"},
+            "choices": [{"message": {"content": "C"}}],
+        },
+        frames=[{"k": "v" * 500}] * 5000,
+        content="聚合文本",
+    )
+    assert document_weight(huge) > extractor_module.EXTRACT_MAX_DOCUMENT_BYTES
+    final_answer, extracted, trace = await extractor_module.extract_response(
+        huge,
+        {
+            "final_answer": "$.data.answer",
+            "session_id": "$.data.session_id",
+            "choice": "$.choices[0].message.content",
+        },
+    )
+    assert final_answer == "A"
+    assert extracted["session_id"] == "s-1"
+    assert extracted["choice"] == "C"
+    assert trace == {}
+
+    wildcard_final, _wildcard_fields, wildcard_trace = await extractor_module.extract_response(
+        huge, {"final_answer": "$.choices[*].message.content"}
+    )
+    assert wildcard_final is None
+    assert wildcard_trace["final_answer"]["error"] == extractor_module.LARGE_EXTRACT_ERROR
 
 
 # ---------------------------------------------------------------------- #

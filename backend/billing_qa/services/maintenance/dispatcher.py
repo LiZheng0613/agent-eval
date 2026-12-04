@@ -250,6 +250,11 @@ async def _finish_pending_run(
             row = await db.get(MaintenanceRun, run_id)
             if row is None:
                 return
+            # R3 m-09：项目级手动清理已由 CleanupService 通过 existing_run_id 原地写入
+            # 终态与真实 stats；dispatcher 只在记录仍处于 PENDING/RUNNING 时兜底收口，
+            # 不得用聚合结果覆盖已落盘的明细统计。
+            if str(row.status) not in {"PENDING", "RUNNING"}:
+                return
             row.status = status
             row.stats = dict(stats)
             row.error_message = error_message

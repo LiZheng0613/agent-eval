@@ -153,26 +153,33 @@ preflight_check() {
 
 # R2 FINAL-06：连接池预算对账 —— 进程数 × 单进程峰值（pool + overflow）× 蓝绿双倍 必须 < PG max_connections。
 pool_budget_check() {
-    local pool_size max_overflow api_workers engines per_engine peak blue_green pg_max
-    pool_size="${POSTGRES_POOL_SIZE:-8}"
+    local default_pool api_pool worker_pool cron_pool max_overflow api_workers
+    local api_peak worker_peak cron_peak init_peak peak blue_green pg_max
+    default_pool="${POSTGRES_POOL_SIZE:-8}"
     max_overflow="${POSTGRES_MAX_OVERFLOW:--1}"
     if ! [[ "${max_overflow}" =~ ^-?[0-9]+$ ]] || [[ "${max_overflow}" -lt 0 ]]; then
-        max_overflow=$(( pool_size < 10 ? pool_size : 10 ))
+        max_overflow=$(( default_pool < 10 ? default_pool : 10 ))
     fi
+    # m-11：按角色独立池大小计算，只有未显式配置时才回退统一 POSTGRES_POOL_SIZE。
+    api_pool="${API_POSTGRES_POOL_SIZE:-${default_pool}}"
+    worker_pool="${WORKER_POSTGRES_POOL_SIZE:-${default_pool}}"
+    cron_pool="${CRON_POSTGRES_POOL_SIZE:-${default_pool}}"
     api_workers="${API_WORKERS:-2}"
-    # api×API_WORKERS + worker-qa + worker-dev + cron + db-init
-    engines=$(( api_workers + 4 ))
-    per_engine=$(( pool_size + max_overflow ))
-    peak=$(( engines * per_engine ))
+    # api×API_WORKERS + worker-qa + worker-dev + cron + db-init，按各自 (pool + overflow) 加权
+    api_peak=$(( api_workers * (api_pool + max_overflow) ))
+    worker_peak=$(( 2 * (worker_pool + max_overflow) ))
+    cron_peak=$(( cron_pool + max_overflow ))
+    init_peak=$(( default_pool + max_overflow ))
+    peak=$(( api_peak + worker_peak + cron_peak + init_peak ))
     blue_green=$(( peak * 2 ))
     pg_max="${POSTGRES_MAX_CONNECTIONS:-300}"
-    echo "[INFO] 连接池预算: ${engines} 进程 × ${per_engine}（pool ${pool_size} + overflow ${max_overflow}）= ${peak} 常驻峰值；蓝绿双倍期 ${blue_green}；PG max_connections=${pg_max}"
+    echo "[INFO] 连接池预算: api ${api_workers}×(${api_pool}+${max_overflow}) + worker 2×(${worker_pool}+${max_overflow}) + cron (${cron_pool}+${max_overflow}) + db-init (${default_pool}+${max_overflow}) = ${peak} 常驻峰值；蓝绿双倍期 ${blue_green}；PG max_connections=${pg_max}"
     if [[ "${blue_green}" -gt "${pg_max}" ]]; then
         if [[ "${POOL_BUDGET_OVERRIDE:-false}" == "true" ]]; then
             echo "[WARN] 连接池预算 ${blue_green} 超过 PG max_connections=${pg_max}，已通过 POOL_BUDGET_OVERRIDE=true 显式放行。" >&2
         else
             echo "[ERROR] 连接池预算超限：蓝绿双倍期 ${blue_green} > PG max_connections=${pg_max}。" >&2
-            echo "        请降低 POSTGRES_POOL_SIZE / POSTGRES_MAX_OVERFLOW / API_WORKERS，或提高 POSTGRES_MAX_CONNECTIONS（需重建 postgres 容器）。" >&2
+            echo "        请降低 API/WORKER/CRON_POSTGRES_POOL_SIZE、POSTGRES_MAX_OVERFLOW / API_WORKERS，或提高 POSTGRES_MAX_CONNECTIONS（需重建 postgres 容器）。" >&2
             exit 1
         fi
     fi
@@ -183,8 +190,25 @@ pool_budget_check() {
 rollback_schema_preflight() {
     [[ "${ACTION}" == "rollback" ]] || return 0
     local current_rev target_head known
-    current_rev="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-billingqa}" -d "${POSTGRES_DB:-batch_test}" \
-        -tAc "SELECT version_num FROM alembic_version" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${EXTERNAL_DB}" == "true" ]]; then
+        # 外部托管数据库没有内置 postgres 容器，必须用临时 backend 镜像按
+        # MIGRATION_DATABASE_URL 直连读取，不能以“库不可用”为由直接跳过预检。
+        if [[ -z "${MIGRATION_DATABASE_URL:-}" ]]; then
+            echo "[ERROR] --external-db 回滚预检必须配置 MIGRATION_DATABASE_URL。" >&2
+            exit 1
+        fi
+        if ! docker image inspect "${IMAGE_PREFIX}/backend:${CURRENT_VERSION}" >/dev/null 2>&1; then
+            echo "[WARN] 目标镜像 ${IMAGE_PREFIX}/backend:${CURRENT_VERSION} 本地不存在，无法查询外部库 alembic_version，跳过回滚 schema 兼容预检。" >&2
+            return 0
+        fi
+        current_rev="$(docker run --rm --entrypoint sh \
+            -e MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL}" \
+            "${IMAGE_PREFIX}/backend:${CURRENT_VERSION}" \
+            -c "cd /app && alembic current 2>/dev/null" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    else
+        current_rev="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-billingqa}" -d "${POSTGRES_DB:-batch_test}" \
+            -tAc "SELECT version_num FROM alembic_version" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
     if [[ -z "${current_rev}" ]]; then
         echo "[INFO] 未读取到 alembic_version（首次初始化或库不可用），跳过回滚 schema 兼容预检。"
         return 0
@@ -414,8 +438,10 @@ deploy_api_blue_green() {
     local old
     for old in $(docker ps --filter 'name=bqb-api-' --format '{{.Names}}'); do
         if [[ "${old}" != "${NEW_API_CONTAINER}" ]]; then
-            echo "[INFO] 停止旧 API 容器 ${old}"
-            docker stop "${old}" >/dev/null || true
+            echo "[INFO] 停止旧 API 容器 ${old}（优雅停机 60s）"
+            # m-10：显式 -t 60，与 compose stop_grace_period: 60s 对齐，
+            # 避免 Docker 默认 10s 强杀导致在途请求/连接池回收不完整。
+            docker stop -t 60 "${old}" >/dev/null || true
         fi
     done
     # 清理历史上已退出的旧 API 容器，避免残留堆积。

@@ -95,6 +95,10 @@ let liveReloadTimer: number | null = null
 let lastLoadAt = 0
 
 async function load(silent = false): Promise<boolean> {
+  // R3 M-05：静默刷新不得打断在途的手动加载。否则手动请求被 begin() abort，
+  // 它的 finally 因 isLatest()=false 跳过 loading=false，而 silent 请求又不改
+  // loading，最终 loading 永久卡在 true。
+  if (silent && loading.value) return false
   // R2 FINAL-38：既有请求序号守卫平滑统一到 useLatestRequest（同时取消上一次在途请求）
   const run = tasksLatest.begin()
   lastLoadAt = Date.now()
@@ -122,7 +126,9 @@ async function load(silent = false): Promise<boolean> {
     if (run.isLatest() && !silent && !isAbortError(exc)) toast.error(errorMessage(exc))
     return false
   } finally {
-    if (run.isLatest() && !silent) loading.value = false
+    // 只由最新请求复位 loading：静默请求成为最新时也必须兜底复位，
+    // 避免任何“新请求 silent 不改 loading、旧请求被取消跳过复位”的死锁。
+    if (run.isLatest()) loading.value = false
   }
 }
 
