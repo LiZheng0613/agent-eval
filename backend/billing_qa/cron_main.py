@@ -96,7 +96,8 @@ async def main() -> int:
         orphan_task = asyncio.create_task(_orphan_loop(stop_event))
         # 停机信号、后台任务意外退出都会唤醒主循环
         stop_waiter = asyncio.create_task(stop_event.wait())
-        orphan_exit = asyncio.create_task(orphan_task)
+        # orphan_task 本身已是 Task，直接参与等待；再次 create_task 会抛 TypeError。
+        orphan_exit = orphan_task
         try:
             await asyncio.wait({stop_waiter, orphan_exit}, return_when=asyncio.FIRST_COMPLETED)
         finally:
