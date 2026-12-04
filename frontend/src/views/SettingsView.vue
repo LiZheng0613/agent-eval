@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import { onboardingApi } from '../api/onboarding'
+import type { DomainTemplateItem } from '../types'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -46,9 +48,12 @@ import { useToastStore } from '../stores/toast'
 import { fetchAllPages } from '../utils/pagination'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { useWorkspaceStore } from '../stores/workspace'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToastStore()
+const workspaceStore = useWorkspaceStore()
+const currentStage = computed(() => workspaceStore.currentProject?.stage ?? null)
 const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const route = useRoute()
@@ -117,6 +122,8 @@ const envForm = reactive({
   timeout_seconds: 60,
   verify_ssl: true,
   is_active: true,
+  allow_dev_debug: false,
+  share_template_in_domain: false,
   headersText: '',
   bodyText: '',
   extractorsText: '',
@@ -294,8 +301,10 @@ function resetEnvForm(): void {
   envForm.is_stream = source?.is_stream ?? false
   envForm.timeout_seconds = source?.timeout_seconds ?? 60
   envForm.verify_ssl = source?.verify_ssl ?? true
-  envForm.is_active = source?.is_active ?? true
-  envForm.headersText = prettyJson(source?.headers_template)
+    envForm.is_active = source?.is_active ?? true
+    envForm.allow_dev_debug = Boolean(source?.allow_dev_debug)
+    envForm.share_template_in_domain = Boolean(source?.share_template_in_domain)
+envForm.headersText = prettyJson(source?.headers_template)
   envForm.bodyText = prettyJson(source?.body_template)
   envForm.extractorsText = prettyJson(source?.extractors)
   envForm.preHookEnabled = Boolean(source?.pre_hook?.enabled)
@@ -375,6 +384,66 @@ function openEditEnv(item: Environment): void {
   resetEnvForm()
   envModalOpen.value = true
   void loadPreviewCases(item.id)
+}
+
+// ---- ARCH-001 §4.4 通道 B：DEV ↔ QA 双向脱敏模板克隆与协议同步 ----
+type TemplateMode = 'clone' | 'sync'
+const templateModalOpen = ref(false)
+const templateMode = ref<TemplateMode>('clone')
+const domainTemplates = ref<DomainTemplateItem[]>([])
+const selectedTemplateId = ref<number | null>(null)
+const cloneCode = ref('')
+const cloneName = ref('')
+const cloneBaseUrl = ref('')
+const syncTargetEnvId = ref<number | null>(null)
+const templateBusy = ref(false)
+
+async function openDomainTemplates(mode: TemplateMode): Promise<void> {
+  templateMode.value = mode
+  selectedTemplateId.value = null
+  cloneCode.value = ''
+  cloneName.value = ''
+  cloneBaseUrl.value = ''
+  syncTargetEnvId.value = environments.value[0]?.id ?? null
+  try {
+    domainTemplates.value = await onboardingApi.environments.domainTemplates()
+    templateModalOpen.value = true
+  } catch (exc) {
+    toast.error(errorMessage(exc, '加载对端模板失败'))
+  }
+}
+
+async function submitTemplateAction(): Promise<void> {
+  if (!selectedTemplateId.value || templateBusy.value) return
+  templateBusy.value = true
+  try {
+    if (templateMode.value === 'clone') {
+      if (!cloneCode.value.trim() || !cloneName.value.trim()) {
+        toast.error('请填写新环境编码与名称')
+        return
+      }
+      await onboardingApi.environments.cloneTemplate({
+        template_id: selectedTemplateId.value,
+        code: cloneCode.value.trim(),
+        name: cloneName.value.trim(),
+        base_url: cloneBaseUrl.value.trim() || null,
+      })
+      toast.success('已从对端模板克隆：协议字段已复制，地址 / BasicAuth / mTLS / 密钥变量已清空，请补填后启用')
+    } else {
+      if (!syncTargetEnvId.value) {
+        toast.error('请选择要同步的本阶段环境')
+        return
+      }
+      await onboardingApi.environments.syncProtocol(syncTargetEnvId.value, selectedTemplateId.value)
+      toast.success('协议字段已同步；本环境地址与全部认证密钥完整保留')
+    }
+    templateModalOpen.value = false
+    await refreshConfig()
+  } catch (exc) {
+    toast.error(errorMessage(exc, '操作失败'))
+  } finally {
+    templateBusy.value = false
+  }
 }
 
 async function submitEnv(): Promise<void> {
@@ -494,6 +563,9 @@ async function submitEnv(): Promise<void> {
     timeout_seconds: timeout,
     verify_ssl: envForm.verify_ssl,
     is_active: envForm.is_active,
+    // ARCH-001 §4.4：QA 共享环境可开启同域 DEV 单条调试代理；个人环境可共享为域协议模板
+    allow_dev_debug: envForm.allow_dev_debug,
+    share_template_in_domain: envForm.share_template_in_domain,
     headers_template: headers,
     body_template: body,
     extractors,
@@ -1205,6 +1277,10 @@ onMounted(() => {
       description="配置被测系统接入（SSE / 非流式）、环境变量与鉴权钩子，并管理模拟器与裁判模型。"
     >
       <template #actions>
+        <template v-if="activeTab === 'environments'">
+          <button v-if="canInProject('environment:write')" class="btn-ghost" @click="openDomainTemplates('clone')">从对端模板克隆</button>
+          <button v-if="canInProject('environment:write') && environments.length" class="btn-ghost" @click="openDomainTemplates('sync')">同步对端协议</button>
+        </template>
         <button class="btn-ghost" @click="refreshConfig">刷新</button>
         <button
           v-if="activeTab === 'environments' && canInProject('environment:write')"
@@ -2132,6 +2208,14 @@ onMounted(() => {
         </div>
 
         <div class="flex flex-wrap items-center gap-6">
+          <label v-if="currentStage === 'QA' && envVisibility !== 'PERSONAL'" class="flex items-center gap-2 text-sm text-slate-700">
+            <input v-model="envForm.allow_dev_debug" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" :disabled="!canInProject('env:manage_shared')" />
+            允许同域 DEV 单条调试代理（allow_dev_debug）
+          </label>
+          <label class="flex items-center gap-2 text-sm text-slate-700">
+            <input v-model="envForm.share_template_in_domain" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            共享为同域脱敏协议模板（share_template_in_domain）
+          </label>
           <label class="flex items-center gap-2 text-sm text-slate-700">
             <input v-model="envForm.is_active" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
             启用该环境
@@ -2649,4 +2733,47 @@ onMounted(() => {
       </template>
     </BaseModal>
   </div>
+  <BaseModal
+    v-model="templateModalOpen"
+    :title="templateMode === 'clone' ? '从对端脱敏模板克隆新环境' : '同步对端协议字段'"
+    subtitle="模板来自同业务域对端阶段；克隆会强制清空地址与全部密钥，同步则完整保留本环境地址与密钥"
+    width="lg"
+  >
+    <div class="space-y-3 text-[12px]">
+      <div class="grid max-h-64 gap-1.5 overflow-y-auto sm:grid-cols-2">
+        <button
+          v-for="item in domainTemplates"
+          :key="item.id"
+          type="button"
+          class="rounded-xl border p-3 text-left transition"
+          :class="selectedTemplateId === item.id ? 'border-brand-edge bg-brand-soft' : 'border-line hover:border-brand-edge'"
+          @click="selectedTemplateId = item.id"
+        >
+          <p class="font-semibold text-ink">{{ item.name }} <span class="font-mono text-[10px] text-slate-400">{{ item.code }}</span></p>
+          <p class="mt-0.5 text-[10.5px] text-slate-500">{{ item.stage }} · {{ item.visibility === 'SHARED' ? '共享环境' : '个人环境（已共享）' }} · {{ item.api_method }} {{ item.api_path }}</p>
+          <p class="mt-0.5 text-[10px] text-slate-400">变量：{{ item.variable_keys.join(', ') || '无' }}<span v-if="item.secret_variable_keys.length">（密钥变量仅保留名称）</span></p>
+        </button>
+        <p v-if="!domainTemplates.length" class="col-span-2 py-6 text-center text-slate-400">同域对端暂无可用的协议模板</p>
+      </div>
+      <template v-if="templateMode === 'clone'">
+        <div class="grid gap-2 sm:grid-cols-2">
+          <div><label class="label">新环境编码</label><input v-model="cloneCode" class="input font-mono" placeholder="如 qa-shared-clone" /></div>
+          <div><label class="label">新环境名称</label><input v-model="cloneName" class="input" /></div>
+        </div>
+        <div><label class="label">本阶段 Base URL（可留空稍后填写）</label><input v-model="cloneBaseUrl" class="input" placeholder="http://10.0.0.x:8080" /></div>
+      </template>
+      <div v-else>
+        <label class="label">要同步的本阶段环境</label>
+        <select v-model="syncTargetEnvId" class="input">
+          <option v-for="env in environments" :key="env.id" :value="env.id">{{ env.name }}（{{ env.code }}）</option>
+        </select>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button class="btn" @click="templateModalOpen = false">取消</button>
+        <button class="btn-primary" :disabled="!selectedTemplateId || templateBusy" @click="submitTemplateAction">
+          {{ templateMode === 'clone' ? '克隆为新环境' : '同步协议字段' }}
+        </button>
+      </div>
+    </div>
+  </BaseModal>
 </template>

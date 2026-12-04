@@ -3,6 +3,8 @@
  *
  * 后端 `/auth/me` 只返回平台级权限集；项目成员的真实权限来自 `/workspaces/my`。
  * 纯项目成员（非管理员）没有任何平台级权限，若只看 `auth.can` 会被误导至 403。
+ *
+ * ARCH-001 §6.2：零项目、零平台权限的用户落到 `/onboarding` 项目与领域中心（彻底消灭 /403 死循环）。
  */
 export interface PermissionReader {
   can(code: string): boolean
@@ -34,6 +36,6 @@ export function firstAccessiblePath(
   if (can('role:read')) return '/admin/roles'
   if (can('audit:read')) return '/admin/audit'
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'
-  // 纯项目成员可能只有项目级权限：交给根路由按当前项目重定向，而不是直接 403。
-  return '/'
+  // 既无平台权限也无项目权限：引导至入驻中心，而不是 403。
+  return '/onboarding'
 }

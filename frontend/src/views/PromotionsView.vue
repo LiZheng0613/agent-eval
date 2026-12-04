@@ -62,6 +62,11 @@ const detailOpen = ref(false)
 const detailLoading = ref(false)
 const detail = ref<CasePromotionDetail | null>(null)
 const reviewComment = ref('')
+// ARCH-001 §4.3 / §9.4：DEV→QA 更新既有 QA_GOLDEN 时的「保留黄金集」审批开关
+const preserveGolden = ref(false)
+const canKeepGolden = computed(
+  () => canInProject('case:tier_golden') || workspace.can('case:tier_golden'),
+)
 const reviewSubmitting = ref(false)
 const traceOpen = ref(false)
 const traceLoading = ref(false)
@@ -132,8 +137,9 @@ async function openDetail(row: CasePromotion): Promise<void> {
   detailOpen.value = true
   detailLoading.value = true
   detail.value = null
-  reviewComment.value = ''
-  try {
+    reviewComment.value = ''
+    preserveGolden.value = false
+try {
     detail.value = await api.caseFlow.promotion(row.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -151,7 +157,7 @@ async function decide(action: 'approve' | 'changes' | 'reject'): Promise<void> {
   reviewSubmitting.value = true
   try {
     if (action === 'approve') {
-      await api.caseFlow.approve(detail.value.id, reviewComment.value.trim() || null)
+      await api.caseFlow.approve(detail.value.id, reviewComment.value.trim() || null, preserveGolden.value && canKeepGolden.value)
       toast.success(detail.value.direction === 'QA_TO_DEV' ? '已批准并合入 DEV' : '已批准并合入 QA')
     } else if (action === 'changes') {
       await api.caseFlow.requestChanges(detail.value.id, reviewComment.value.trim())
@@ -445,7 +451,17 @@ onMounted(() => {
 
         <div v-if="canApprove && detail.status === 'PENDING_REVIEW'" class="rounded-xl border border-line p-3">
           <label class="label">评审意见</label>
-          <textarea v-model="reviewComment" class="input min-h-20" placeholder="批准可留空；退回修改必须填写具体原因" />
+<label
+                    v-if="detail.direction === 'DEV_TO_QA' && detail.action_type === 'UPDATE' && (targetSnapshot as Record<string, unknown> | null)?.case_tier === 'QA_GOLDEN'"
+                    class="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800"
+                  >
+                    <input v-model="preserveGolden" type="checkbox" class="mt-0.5" :disabled="!canKeepGolden" />
+                    <span>
+                      目标用例为 <strong>QA_GOLDEN</strong> 黄金用例：默认合入后回落为 QA_BASELINE；勾选「保留黄金集」需具备 case:tier_golden 权限，否则服务端返回 403。
+                      <span v-if="!canKeepGolden" class="font-semibold">（你当前无该权限）</span>
+                    </span>
+                  </label>
+                  <textarea v-model="reviewComment" class="input min-h-20" placeholder="批准可留空；退回修改必须填写具体原因" />
           <div class="mt-2 flex flex-wrap justify-end gap-2">
             <button class="btn-ghost" :disabled="reviewSubmitting" @click="decide('reject')">拒绝</button>
             <button class="btn-ghost" :disabled="reviewSubmitting" @click="decide('changes')">退回修改</button>

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
 import BaseModal from './BaseModal.vue'
+import MyMcpTokensModal from './MyMcpTokensModal.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
@@ -166,6 +167,7 @@ interface NavItem {
   permission?: string
   anyPermissions?: string[]
   adminOnly?: boolean
+  multiProject?: boolean
 }
 
 const navItems: NavItem[] = [
@@ -237,17 +239,19 @@ const navItems: NavItem[] = [
     anyPermissions: ['user:read', 'role:read', 'audit:read'],
   },
   {
-    name: 'admin-domains',
-    label: '业务域管理',
-    path: '/admin/domains',
+    // ARCH-001 §6.3：多项目 / 主管自动解锁「多项目总览」
+    name: 'domains',
+    label: '多项目总览',
+    path: '/domains',
     icon: 'M3 12h18M12 3v18M5 5h14v14H5z',
-    adminOnly: true,
+    multiProject: true,
   },
 ]
 
 const visibleNavItems = computed(() =>
   navItems.filter((item) => {
     if (item.adminOnly && !auth.isAdmin) return false
+    if (item.multiProject && !workspace.multiProjectView) return false
     const has = (code: string) => auth.can(code) || workspace.can(code)
     if (item.anyPermissions && !item.anyPermissions.some(has)) return false
     if (item.permission && !has(item.permission)) return false
@@ -274,14 +278,11 @@ const viewScopeKey = computed(() =>
 
 const roleLabel = computed(() => {
   if (auth.isAdmin) return '系统管理员'
-  const projectLabels: Record<string, string> = {
-    PROJECT_OWNER: '项目负责人',
-    PROJECT_MAINTAINER: '项目维护者',
-    PROJECT_RUNNER: '项目执行者',
-    PROJECT_VIEWER: '项目观察者',
-  }
-  const projectRole = workspace.currentProject?.role ?? ''
-  if (projectLabels[projectRole]) return projectLabels[projectRole]
+  // ARCH-001 §10：动态展示后端返回的 role_name（含自定义项目角色与域派生来源）
+  const projectName = workspace.currentRoleName
+  if (projectName) return workspace.currentRoleSource === 'DOMAIN' ? `${projectName}（域继承）` : projectName
+  const domainName = workspace.currentDomainRoleName
+  if (domainName) return domainName
   const labels: Record<string, string> = {
     PLATFORM_AUDITOR: '平台审计员',
     PLATFORM_MEMBER: '平台成员',
@@ -289,6 +290,9 @@ const roleLabel = computed(() => {
   const primary = auth.roles[0] ?? ''
   return labels[primary] ?? (primary || '成员')
 })
+
+// ARCH-001 §7：左下角「我的 MCP 令牌」弹窗
+const tokensOpen = ref(false)
 
 const activeName = computed(
   () => (route.meta.nav as string | undefined) ?? (route.name as string) ?? 'dashboard',
@@ -457,6 +461,14 @@ function switchProject(code: string): void {
                     </svg>
                   </button>
                 </div>
+                <!-- ARCH-001 §6.2：项目切换器底部引导入口 -->
+                <RouterLink
+                  to="/onboarding"
+                  class="mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed border-line px-2.5 py-1.5 text-[11px] font-medium text-slate-500 transition hover:border-brand-edge hover:text-brand"
+                >
+                  <span class="text-[13px] leading-none">+</span>
+                  <span class="flex-1 truncate">加入 / 晋升 / 注册新项目</span>
+                </RouterLink>
               </div>
             </div>
           </div>
@@ -583,7 +595,7 @@ function switchProject(code: string): void {
                 <p v-else class="py-5 text-center text-[10px] text-slate-400">暂无通知</p>
                 <RouterLink
                   v-if="auth.can('audit:read')"
-                  to="/access/audit"
+                  to="/admin/audit"
                   class="mt-1 block border-t border-line-soft pt-2 text-[9.5px] font-semibold text-brand"
                   @click="notifyOpen = false"
                 >
@@ -591,6 +603,17 @@ function switchProject(code: string): void {
                 </RouterLink>
               </div>
             </div>
+            <button
+              type="button"
+              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
+              title="我的 MCP 令牌"
+              aria-label="我的 MCP 令牌"
+              @click="tokensOpen = true"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 0 1 2 2m4 0a6 6 0 0 1-7.7 5.7L9 19H7v2H4v-3l4.3-4.3A6 6 0 1 1 21 9Z" />
+              </svg>
+            </button>
             <RouterLink
               v-if="canSettings"
               to="/settings"
@@ -749,4 +772,5 @@ function switchProject(code: string): void {
       </form>
     </BaseModal>
   </div>
-</template>
+<MyMcpTokensModal :open="tokensOpen" @close="tokensOpen = false" />
+  </template>

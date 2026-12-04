@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '../api'
+import { onboardingApi } from '../api/onboarding'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { UserProfile } from '../types'
 import { useDebugStore } from './debug'
@@ -48,6 +49,43 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.setItem(USER_KEY, result.user.username)
     } catch (exc) {
       error.value = exc instanceof ApiError ? exc.message : '登录失败'
+      throw exc
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /**
+   * 自助注册（ARCH-001 §6.1）。返回后端状态：`ACTIVE` 已自动签发 JWT 并写入会话；
+   * `PENDING` 仅创建待审批账号，不建立会话。
+   */
+  async function register(payload: {
+    username: string
+    display_name: string
+    password: string
+    email?: string | null
+    phone?: string | null
+    invite_code?: string | null
+  }): Promise<'ACTIVE' | 'PENDING'> {
+    loading.value = true
+    error.value = null
+    try {
+      const result = await onboardingApi.register(payload)
+      if (result.status === 'ACTIVE' && result.access_token && result.user) {
+        setToken(result.access_token)
+        token.value = result.access_token
+        applyProfile({
+          id: result.user.id,
+          username: result.user.username,
+          display_name: result.user.display_name,
+          roles: result.user.roles,
+          permissions: result.user.permissions,
+          must_change_password: result.user.must_change_password,
+        })
+      }
+      return result.status === 'ACTIVE' ? 'ACTIVE' : 'PENDING'
+    } catch (exc) {
+      error.value = exc instanceof ApiError ? exc.message : '注册失败'
       throw exc
     } finally {
       loading.value = false
@@ -126,6 +164,7 @@ export const useAuthStore = defineStore('auth', () => {
     can,
     canAny,
     login,
+    register,
     fetchProfile,
     applyProfile,
     logout,

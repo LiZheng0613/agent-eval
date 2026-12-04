@@ -77,7 +77,10 @@ function buildUrl(path: string, query?: Record<string, QueryValue>): string {
 
 const PLATFORM_PATH_PREFIXES = [
   '/auth/login',
+  '/auth/registration-config',
+  '/auth/register',
   '/auth/me',
+  '/auth/tokens',
   '/auth/change-password',
   '/auth/logout',
   '/auth/ws-ticket',
@@ -85,7 +88,15 @@ const PLATFORM_PATH_PREFIXES = [
   '/roles',
   '/grader',
   '/ops',
+  '/audit-logs',
   '/workspaces/my',
+  '/workspaces/roles',
+  '/workspaces/directory',
+  '/workspaces/domains/overview',
+  '/workspaces/approvals',
+  '/workspaces/join-requests',
+  '/workspaces/invites',
+  '/workspaces/domain-registrations',
   '/workspaces/domains',
 ]
 

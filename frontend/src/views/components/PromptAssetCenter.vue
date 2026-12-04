@@ -15,7 +15,11 @@ const emit = defineEmits<{
   (e: 'fork'): void
   (e: 'publish-domain'): void
   (e: 'request-publish'): void
-  (e: 'view-usage'): void
+  (e: 'impact'): void
+  (e: 'sync-upstream'): void
+  (e: 'promote-platform'): void
+  (e: 'deprecate'): void
+(e: 'view-usage'): void
   (e: 'sandbox', version?: number): void
   (e: 'edit-meta'): void
   (e: 'delete'): void
@@ -88,7 +92,25 @@ const versions = computed(() =>
           >
             提醒测试采纳发布
           </button>
-          <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用影响</button>
+<button
+        v-if="template.scope_type === 'STAGE' && template.forked_from_id"
+        class="btn-ghost btn-xs"
+        :class="template.upstream_updated ? 'text-amber-700' : ''"
+        :title="template.upstream_updated ? `上游域标准已更新至 v${template.upstream_version}，点击吸收最新内容` : '本地已是上游最新版本'"
+        @click="emit('sync-upstream')"
+      >
+        吸收上游{{ template.upstream_updated ? '（有更新）' : '' }}
+      </button>
+      <button class="btn-ghost btn-xs" @click="emit('impact')">跨阶段影响面</button>
+      <button
+        v-if="template.scope_type === 'DOMAIN' && canInProject('prompt:write')"
+        class="btn-ghost btn-xs"
+        title="多领域主管向系统管理员申请沉淀为平台共享模板"
+        @click="emit('promote-platform')"
+      >
+        提升至平台
+      </button>
+      <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用影响</button>
           <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑信息</button>
           <button
             v-if="canInProject('prompt:write')"

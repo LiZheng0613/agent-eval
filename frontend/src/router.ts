@@ -131,10 +131,45 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '登录', public: true },
   },
   {
+    // ARCH-001 §10：登录 / 注册双 Tab 共用同一视图
+    path: '/register',
+    name: 'register',
+    component: () => import('./views/LoginView.vue'),
+    meta: { title: '自助注册', public: true, authTab: 'register' },
+  },
+  {
     path: '/',
     name: 'root',
     component: { template: '<div />' },
     meta: { title: APP_NAME },
+  },
+  {
+    // ARCH-001 §6.2：零项目用户的项目与领域中心（独立轻量壳，不依赖项目上下文）
+    path: '/onboarding',
+    name: 'onboarding',
+    component: () => import('./components/GovernanceShell.vue'),
+    children: [
+      {
+        path: '',
+        name: 'onboarding-home',
+        component: () => import('./views/OnboardingView.vue'),
+        meta: { title: '项目与领域中心' },
+      },
+    ],
+  },
+  {
+    // ARCH-001 §6.3：多领域 / 多项目总览与治理中心（兼容 /admin/domains）
+    path: '/domains',
+    name: 'domains-overview',
+    component: () => import('./components/GovernanceShell.vue'),
+    children: [
+      {
+        path: '',
+        name: 'domains-home',
+        component: () => import('./views/admin/DomainsView.vue'),
+        meta: { title: '多项目总览' },
+      },
+    ],
   },
   {
     path: '/p/:projectCode',
@@ -150,10 +185,11 @@ const routes: RouteRecordRaw[] = [
         redirect: '/admin/domains',
       },
       {
+        // ARCH-001 §10：/admin/domains 兼容跳转到多项目总览 /domains
         path: 'domains',
         name: 'admin-domains',
-        component: () => import('./views/admin/DomainsView.vue'),
-        meta: { title: '业务域与项目', nav: 'admin-domains', requiresAdmin: true },
+        redirect: '/domains',
+        meta: { title: '多项目总览', nav: 'domains', requiresAdmin: false },
       },
       {
         path: 'users',
@@ -265,7 +301,13 @@ router.beforeEach(async (to) => {
 
   if (to.name === 'root') {
     const code = workspace.currentProject?.code
-    return code ? { path: `/p/${code}/dashboard`, replace: true } : { name: 'forbidden' }
+    // ARCH-001 §6.2：零项目用户自动引导至 /onboarding，不再落入 /403 死循环
+    return code ? { path: `/p/${code}/dashboard`, replace: true } : { name: 'onboarding', replace: true }
+  }
+
+  if (to.name === 'forbidden' && workspace.projects.length === 0 && !auth.isAdmin) {
+    // 无任何可进入项目的用户：直接引导至入驻中心
+    return { name: 'onboarding', replace: true }
   }
 
   if (to.meta.requiresAdmin && !auth.isAdmin) {

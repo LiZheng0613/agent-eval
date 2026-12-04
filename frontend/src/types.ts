@@ -95,12 +95,17 @@ export interface SystemUser {
   last_login_at: string | null
   created_at: string | null
   must_change_password: boolean
+  // ARCH-001 §9.2：领域数 / 直属项目数
+  domain_count?: number
+  project_count?: number
 }
 
 export interface SystemUserDetail extends SystemUser {
   last_login_ip: string | null
   created_by: number | null
   updated_at: string | null
+  domains?: SystemUserDomain[]
+  projects?: Array<{ project_id: number; project_code: string; project_name: string; stage: string; role_id: number; role_code: string; role_name: string }>
 }
 
 export interface Role {
@@ -114,6 +119,11 @@ export interface Role {
   status: string
   user_count: number
   permission_count: number
+  // ARCH-001：席位数（同一用户可在多个项目 / 领域占席）、域角色派生配置与锁定标记
+  seat_count?: number
+  dev_role_id?: number | null
+  qa_role_id?: number | null
+  locked?: boolean
 }
 
 export interface RoleDetail extends Role {
@@ -128,6 +138,7 @@ export interface Permission {
   action: string
   description: string | null
   sort: number
+  scope?: string
 }
 
 export interface AuditLog {
@@ -329,11 +340,16 @@ export interface Environment {
   created_at: string
   updated_at: string
   variables: EnvVariable[]
+  // ARCH-001 §4.4 环境跨阶段协作
+  allow_dev_debug?: boolean
+  share_template_in_domain?: boolean
 }
 
 export interface EnvironmentPayload {
   code: string
   name: string
+  allow_dev_debug?: boolean
+  share_template_in_domain?: boolean
   description?: string | null
   base_url: string
   health_path?: string
@@ -500,11 +516,15 @@ export interface PromptTemplate {
   current_version: number
   ref_count: number
   is_builtin: boolean
+  forked_from_id?: number | null
+  forked_from_version?: number | null
+  deprecated_at?: string | null
+  upstream_updated?: boolean
+  upstream_version?: number | null
   is_active: boolean
   scope_type: AssetScope
   project_id: number | null
   domain_id: number | null
-  forked_from_id?: number | null
   created_by?: string | null
   updated_by?: string | null
   created_at: string
@@ -526,6 +546,10 @@ export interface PromptListItem {
   project_id: number | null
   domain_id: number | null
   forked_from_id?: number | null
+  forked_from_version?: number | null
+  deprecated_at?: string | null
+  upstream_updated?: boolean
+  upstream_version?: number | null
   created_at: string
   updated_at: string
 }
@@ -1711,6 +1735,13 @@ export interface Caliber {
   scope_type: AssetScope
   project_id: number | null
   domain_id: number | null
+  // ARCH-001 §4.2 统一协作字段
+  version?: number
+  forked_from_id?: number | null
+  forked_from_version?: number | null
+  deprecated_at?: string | null
+  upstream_updated?: boolean
+  upstream_version?: number | null
   created_at: string
   updated_at: string
 }
@@ -1900,11 +1931,23 @@ export interface WorkspaceProject {
   role: string | null
   permissions?: string[]
   can_manage_domain?: boolean
+  // ARCH-001：角色来源（PLATFORM / PROJECT / DOMAIN）与展示名
+  role_name?: string | null
+  role_source?: string | null
+}
+
+export interface WorkspaceDomainGroup {
+  domain: WorkspaceDomain
+  projects: WorkspaceProject[]
+  domain_role?: string | null
+  domain_role_name?: string | null
+  domain_permissions?: string[]
 }
 
 export interface WorkspaceTree {
-  domains: Array<{ domain: WorkspaceDomain; projects: WorkspaceProject[] }>
+  domains: WorkspaceDomainGroup[]
   current_project_id: number | null
+  has_domain_role?: boolean
 }
 
 export interface ProjectMemberItem {
@@ -1944,4 +1987,235 @@ export interface WorkerPoolSummary {
   online: number
   draining: number
   app_version: string
+}
+
+// ===========================================================================
+// ARCH-001：三层 RBAC / 自助注册 / 入驻引导 / MCP 令牌 / 多领域总览 / 资产协作
+// ===========================================================================
+export interface RegistrationConfig {
+  mode: 'OPEN' | 'APPROVAL' | 'INVITE_ONLY' | 'DISABLED' | string
+  password_min_length: number
+  password_max_bytes: number
+  invite_required: boolean
+}
+
+export interface RegisterResult {
+  status: 'ACTIVE' | 'PENDING' | string
+  access_token: string | null
+  expires_in: number | null
+  username: string | null
+  user: UserProfile | null
+  message: string | null
+}
+
+export type TokenScopeType = 'PROJECT' | 'USER' | 'GLOBAL'
+
+export interface ApiTokenItem {
+  id: number
+  name: string
+  scope_type: TokenScopeType
+  project_id: number | null
+  allowed_project_ids: number[] | null
+  token_prefix: string
+  scopes: string[]
+  expires_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+  created_at: string
+  token?: string
+  note?: string
+}
+
+export interface WorkspaceRole {
+  id: number
+  code: string
+  name: string
+  scope: string
+  is_system: boolean
+  dev_role_id?: number | null
+  qa_role_id?: number | null
+  dev_role_code?: string | null
+  qa_role_code?: string | null
+}
+
+export interface DirectoryEntry {
+  id: number
+  code: string
+  name: string
+  description: string | null
+  member_count: number
+  owner_display_names: string[]
+  joined: boolean
+  pending: boolean
+}
+
+export interface DirectoryProject extends DirectoryEntry {
+  domain_id: number
+  stage: 'DEV' | 'QA'
+}
+
+export interface WorkspaceDirectory {
+  domains: DirectoryEntry[]
+  projects: DirectoryProject[]
+}
+
+export interface DomainOverviewProject extends WorkspaceProject {
+  case_count: number
+  recent_pass_rate: number | null
+  recent_executions: number
+  running_tasks: number
+  pending_promotions: number
+  pending_join_requests: number
+}
+
+export interface DomainOverview {
+  domain: WorkspaceDomain
+  domain_role: string | null
+  can_manage_members: boolean
+  projects: DomainOverviewProject[]
+  totals: { cases: number; running_tasks: number; pending_promotions: number; pending_requests: number }
+}
+
+export interface DomainsOverview {
+  domains: DomainOverview[]
+  totals: { projects: number; cases: number; running_tasks: number; pending_promotions: number; pending_requests: number }
+}
+
+export interface JoinRequestItem {
+  id: number
+  target_type: 'PROJECT' | 'DOMAIN'
+  request_kind: 'JOIN' | 'UPGRADE'
+  project_id: number | null
+  domain_id: number | null
+  user_id: number
+  requested_role_id: number
+  requested_role_code?: string
+  approved_role_id: number | null
+  reason: string | null
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED'
+  reviewer_id: number | null
+  review_comment: string | null
+  reviewed_at: string | null
+  created_at: string
+  username?: string
+  display_name?: string
+  email_masked?: string
+  project_code?: string
+  project_name?: string
+  domain_code?: string
+  domain_name?: string
+}
+
+export interface PendingApprovals {
+  projects: JoinRequestItem[]
+  domains: JoinRequestItem[]
+  domain_registrations: DomainRegistrationItem[]
+  total: number
+}
+
+export interface InviteItem {
+  id: number
+  target_type: 'PROJECT' | 'DOMAIN'
+  project_id: number | null
+  domain_id: number | null
+  role_id: number
+  role_code: string | null
+  label: string | null
+  code_prefix: string
+  max_uses: number
+  used_count: number
+  expires_at: string | null
+  revoked_at: string | null
+  created_at: string
+  code?: string
+  note?: string
+}
+
+export interface DomainMemberItem {
+  id: number
+  user_id: number
+  username: string
+  display_name: string
+  email_masked: string | null
+  role_id: number
+  role_code: string
+  role_name: string
+  created_at: string
+}
+
+export interface MemberCandidate {
+  id: number
+  username: string
+  display_name: string
+  email_masked: string | null
+}
+
+export interface ProjectMemberList {
+  direct_members: Array<ProjectMemberItem & { role_id: number }>
+  inherited_members: Array<ProjectMemberItem & { role_id: number; inherited_from: { type: string; domain_id: number; domain_role_code: string; domain_role_name: string } }>
+}
+
+export interface DomainRegistrationItem {
+  id: number
+  domain_code: string
+  domain_name: string
+  description: string | null
+  stages: string[]
+  reason: string | null
+  applicant_id: number
+  applicant_username?: string
+  applicant_display_name?: string
+  status: string
+  reviewer_id: number | null
+  review_comment: string | null
+  reviewed_at: string | null
+  created_domain_id: number | null
+  created_at: string
+}
+
+export interface DomainTemplateItem {
+  id: number
+  code: string
+  name: string
+  description: string | null
+  stage: 'DEV' | 'QA' | null
+  project_code: string | null
+  visibility: string
+  api_method: string
+  api_path: string
+  is_stream: boolean
+  session_mode: string
+  headers_template: Record<string, string> | null
+  body_template: Record<string, unknown> | null
+  extractors: Record<string, unknown> | null
+  pre_hook: Record<string, unknown> | null
+  timeout_seconds: number
+  verify_ssl: boolean
+  variable_keys: string[]
+  secret_variable_keys: string[]
+}
+
+export interface AssetImpact {
+  total: number
+  dev_cases: number
+  qa_cases: number
+  qa_golden_cases: number
+}
+
+export interface CollaborationFields {
+  version?: number
+  forked_from_id?: number | null
+  forked_from_version?: number | null
+  deprecated_at?: string | null
+  upstream_updated?: boolean
+  upstream_version?: number | null
+}
+
+export interface SystemUserDomain {
+  domain_id: number
+  domain_code: string
+  domain_name: string
+  role_id: number
+  role_code: string
+  role_name: string
 }

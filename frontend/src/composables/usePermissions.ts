@@ -13,8 +13,13 @@ export function usePermissions() {
   const auth = useAuthStore()
   const workspace = useWorkspaceStore()
 
+  /**
+   * 项目资源权限严格收敛为 `auth.isAdmin || workspace.can(code)`（ARCH-001 §3.3）。
+   * `/auth/me` 返回的是平台级权限集（platform scope），绝不能用于项目资源判定，
+   * 否则平台审计员等角色会被前端误放行项目页面。
+   */
   function canInProject(code: string): boolean {
-    return auth.isAdmin || auth.can(code) || workspace.can(code)
+    return auth.isAdmin || workspace.can(code)
   }
 
   function canInProjectAny(codes: string[]): boolean {
@@ -29,5 +34,9 @@ export function usePermissions() {
     return codes.some(canPlatform)
   }
 
-  return { canInProject, canInProjectAny, canPlatform, canPlatformAny }
+  function canDomain(code: string): boolean {
+    return auth.isAdmin || workspace.canDomain(code)
+  }
+
+  return { canInProject, canInProjectAny, canPlatform, canPlatformAny, canDomain }
 }

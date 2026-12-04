@@ -21,13 +21,15 @@ test('默认落地路由：平台级权限优先级保持不变', () => {
   assert.equal(firstAccessiblePath(reader(['role:read'])), '/admin/roles')
   assert.equal(firstAccessiblePath(reader(['audit:read'])), '/admin/audit')
   assert.equal(firstAccessiblePath(reader(['environment:read'])), '/settings')
-  assert.equal(firstAccessiblePath(reader([])), '/')
+  // ARCH-001 §6.2：零权限用户落到入驻中心 /onboarding，不再 403
+  assert.equal(firstAccessiblePath(reader([])), '/onboarding')
 })
 
 test('纯项目成员（无平台级权限）结合项目权限落到首个有权限页面而非 403', () => {
   const platform = reader([]) // /auth/me 不带项目权限
   const project = reader(['case:read'])
-  assert.equal(firstAccessiblePath(platform), '/')
+  // ARCH-001 §6.2：零项目、零平台权限 → 入驻中心 /onboarding（不再 403 死循环）
+  assert.equal(firstAccessiblePath(platform), '/onboarding')
   assert.equal(firstAccessiblePath(platform, project), '/cases')
 
   const opsOnly = reader(['caliber:read'])
