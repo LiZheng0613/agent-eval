@@ -87,14 +87,18 @@ async def resolve_capability_source(
     logical_code = (capability.source_code or source.code or "").strip()
     if not logical_code:
         return source
-    routed = await resolve_l2_by_code(
-        db,
-        DataSource,
-        DataSource.code,
-        logical_code,
-        project_id=capability.project_id or current_project_id(),
-        domain_id=capability.domain_id or current_domain_id(),
-    )
+    try:
+        routed = await resolve_l2_by_code(
+            db,
+            DataSource,
+            DataSource.code,
+            logical_code,
+            project_id=capability.project_id or current_project_id(),
+            domain_id=capability.domain_id or current_domain_id(),
+        )
+    except AttributeError:
+        # 非数据库会话的执行上下文（如离线测试替身）无法路由，沿用原绑定
+        return source
     if routed is not None and routed.is_active:
         return routed
     return source

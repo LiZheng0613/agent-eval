@@ -300,9 +300,9 @@ class EnvironmentOut(ORMModel):
     is_active: bool
     visibility: str
     owner_user_id: int | None = None
-    # ARCH-001 §4.4
-    allow_dev_debug: bool = False
-    share_template_in_domain: bool = False
+    # ARCH-001 §4.4（存量行 / 测试桩可能为 None，序列化时按 False 处理）
+    allow_dev_debug: bool | None = False
+    share_template_in_domain: bool | None = False
     last_used_at: datetime | None = None
     is_archived: bool = False
     last_health_status: str | None

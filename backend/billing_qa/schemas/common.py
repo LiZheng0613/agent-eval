@@ -6,7 +6,7 @@ from typing import Generic, TypeVar
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 T = TypeVar("T")
 
@@ -55,3 +55,9 @@ class CollaborationOutMixin(BaseModel):
     deprecated_at: datetime | None = None
     upstream_updated: bool = False
     upstream_version: int | None = None
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _coerce_version(cls, value: object) -> object:
+        # 存量行 / 测试桩未带版本列时按 v1 处理
+        return 1 if value is None else value
