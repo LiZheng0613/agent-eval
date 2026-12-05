@@ -295,6 +295,8 @@ export interface DataQueryTrace {
   rows?: unknown[] | null
   raw_result?: unknown
   error_message?: string | null
+  /** 冷盘体积预算触发截断；row_count 仍为完整行数 */
+  rows_truncated?: boolean
 }
 
 export interface TelemetryStepNode {

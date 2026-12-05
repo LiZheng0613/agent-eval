@@ -92,6 +92,14 @@ export function trackStatusLabel(status: string): string {
   }
 }
 
+/** P2-10：只要执行存在且不是 NONE，FAILED / ENRICHED 均允许手工重拉。 */
+export function canRefreshTelemetry(
+  hasDetail: boolean,
+  status: string | null | undefined,
+): boolean {
+  return hasDetail && String(status ?? 'NONE').toUpperCase() !== 'NONE'
+}
+
 export function telemetryStatusLabel(status: string | null | undefined): string {
   switch (String(status ?? 'NONE').toUpperCase()) {
     case 'PENDING':

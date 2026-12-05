@@ -1172,7 +1172,11 @@ const selfTriggerValue = computed(() => {
           </section>
           </template>
 
-          <TelemetryTrackPanel v-else-if="activeTrackData" :track="activeTrackData" />
+          <TelemetryTrackPanel
+            v-else-if="activeTrackData"
+            :key="`${turn?.index ?? 0}:${activeTrack}`"
+            :track="activeTrackData"
+          />
         </template>
 
         <!-- ============================ 证据 ============================ -->

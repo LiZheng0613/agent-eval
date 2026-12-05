@@ -51,6 +51,7 @@ scope: Telemetry Provider / Declarative HTTP / Python SPI / Trace Enrichment / P
 | `body` | object | 否 | GET/DELETE 作为 query，其余作为 JSON body |
 | `turns_array_path` | JSONPath | 是 | 例如 `$.data.items[*]` |
 | `turn_match_by` | string | 否 | `index_or_query`（默认）/ `query` |
+| `match_fields` | array | 否 | `turn_match_by=query` 或按查询兜底匹配时的候选字段名，默认 `["userQuery","query","question"]`；底座字段不同时显式覆盖，禁止改代码 |
 | `track_key` | string | 是 | 轨道标识，如 `session_sync` |
 | `track_label` | string | 是 | 前端展示名 |
 | `field_mapping.nodes` | JSONPath | 是 | 节点数组，如 `$.steps[*]` |
@@ -74,10 +75,11 @@ scope: Telemetry Provider / Declarative HTTP / Python SPI / Trace Enrichment / P
 | `search_step` | object | 列表查询：`method` / `path` / `body` / `items_path` |
 | `filter_match_rules.strategy` | string | `ALL_MATCH` / `ANY_MATCH` |
 | `filter_match_rules.predicates[]` | array | `item_field` + `equals_turn_field` 或 `equals_var`，可带 `normalize: trim` / `optional: true` |
-| `filter_match_rules.fallback_time_window_ms` | int | 时间窗兜底（插件/配置层可用于过滤候选） |
 | `detail_step` | object | 详情拉取：`method` / `path` / `query_params` / `field_mapping` |
 | `detail_step.field_mapping.data_queries_path` | JSONPath | 查询数组，如 `$.data.dbExecutions[*]` |
 | `detail_step.field_mapping.data_query_schema` | object | 把数组元素映射为 `engine` / `statement` / `params` / `status` / `latency_ms` / `columns` / `rows` / `raw_result` / `error_message` |
+
+> 列表查询自身的时间窗请直接在 `search_step.body` 用 `{{execution_started_ms}}` / `{{execution_finished_ms}}` 模板声明（如示例中的 `startTime` / `endTime`）。实现层不读取已废弃的 `fallback_time_window_ms`，请勿再配置该字段。
 
 ### 2.3 典型 GDE 类「列表过滤 → 详情补全」配置示例
 
@@ -162,6 +164,8 @@ scope: Telemetry Provider / Declarative HTTP / Python SPI / Trace Enrichment / P
 
 在 `backend/billing_qa/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`），使用注册表装饰器：
 
+> **自动发现**：`plugins/__init__.py` 在注册表初始化时用 `pkgutil.iter_modules` 自动导入本目录下所有非下划线开头的模块。只需「新建文件 + `@register_telemetry_provider`」即可生效，**不需要**修改 `registry.py` 或任何工厂代码。导入失败的插件会记录日志但不影响进程启动。
+
 ```python
 from billing_qa.services.telemetry.base import (
     TelemetryCollectContext,
@@ -240,6 +244,9 @@ class GdeCustomProvider:
 `TelemetryProviderContractTest` 提供统一断言工具；把真实响应录制为 JSON 样本即可离线回归：
 
 ```python
+import httpx
+
+from billing_qa.db.base import now
 from billing_qa.services.telemetry.base import (
     TelemetryCollectContext,
     TelemetryProviderContractTest,
@@ -247,12 +254,22 @@ from billing_qa.services.telemetry.base import (
 )
 
 
+# recorded_transport 由使用方自行实现：返回 httpx.MockTransport，
+# 按请求 path/params 从 recorded_case 中取录制 JSON 应答即可。
+def recorded_transport(recorded_case: dict):
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = recorded_case.get(request.url.path) or {}
+        return httpx.Response(200, json=payload)
+
+    return httpx.MockTransport(handler)
+
+
 class TestGdeCustomProvider(TelemetryProviderContractTest):
     provider_factory = GdeCustomProvider
     recorded_case = {
-        "session_payload": {...},
-        "list_payload": {...},
-        "detail_payload": {...},
+        "/api/session/list": {...},
+        "/api/trace/query-list": {...},
+        "/api/trace/detail": {...},
     }
 
     async def test_detail_track_has_thinking_and_queries(self, tmp_path):
@@ -299,7 +316,7 @@ class TestGdeCustomProvider(TelemetryProviderContractTest):
 ## 5. 排查路径
 
 1. Trace 页头状态胶囊：`PENDING` → `PARTIAL` → `ENRICHED` / `FAILED`。
-2. 「重拉调用链」按钮会立即把执行重新排入阶段 B，冷却默认 10s。
+2. 「重拉调用链」按钮在 `PENDING` / `PARTIAL` / `FAILED` / `ENRICHED` 均可见：`PENDING`/`PARTIAL` 会同时轻量自动刷新；`FAILED` 手工重拉会把 `telemetry_attempts` 重置为 0，重新走完整退避序列；`ENRICHED` 也可再次重拉。冷却默认 10s（由 `control_store` 固定窗口限流，多实例一致）。
 3. `execution_record.telemetry_attempts` 查看重试次数；`.json.zst` 根键 `telemetry.last_error` 查看错因。
 4. 抽屉「执行」Tab 顶部轨道切换器可对照同步调用链与外部多轨，确认是否互不覆盖。
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { DataQueryTrace, TelemetryStepNode, TelemetryTrack } from '../../../types'
 import { copyText } from '../../../utils/clipboard'
 import { filterQueries, trackStatusLabel } from './telemetry'
@@ -62,6 +62,16 @@ function latencyText(value: number | null | undefined): string {
 }
 
 const statusLabel = computed(() => trackStatusLabel(props.track.status))
+
+// P2-10：切换轮次/轨道时重置所有展开态与筛选态，避免上一轨道的 openRows/openNodes 串到新轨道。
+function resetPanelState(): void {
+  thinkingOpen.value = true
+  onlyIssues.value = false
+  rawOpen.value = false
+  openNodes.value = new Set()
+  openRows.value = new Set()
+}
+watch(() => props.track, resetPanelState)
 </script>
 
 <template>
@@ -151,6 +161,9 @@ const statusLabel = computed(() => trackStatusLabel(props.track.status))
             共 {{ query.row_count ?? (query.rows ?? []).length }} 行
             <template v-if="(query.rows ?? []).length > PAGE_ROWS">
               · 已截断展示前 {{ PAGE_ROWS }} 行
+            </template>
+            <template v-else-if="query.rows_truncated">
+              · 后端已按冷盘体积预算截断
             </template>
           </div>
         </template>

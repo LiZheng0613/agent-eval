@@ -41,6 +41,8 @@ const form = reactive({
 })
 
 const canWrite = computed(() => canInProject('environment:write'))
+// P2-10：已保存底座探活需要读取库内凭据（environment:secret_read），无权限时禁用避免必弹 403。
+const canProbeProvider = computed(() => canInProject('environment:secret_read'))
 
 const scopeLabel: Record<string, string> = {
   PLATFORM: '平台共享',
@@ -257,7 +259,12 @@ onMounted(load)
               <span v-else class="text-slate-400">—</span>
             </td>
             <td class="px-3 py-2 text-right">
-              <button class="mini" :disabled="probingId === provider.id" @click="probe(provider)">
+              <button
+                class="mini"
+                :disabled="!canProbeProvider || probingId === provider.id"
+                :title="canProbeProvider ? '' : '缺少环境密钥读取权限，无法探活已保存底座'"
+                @click="probe(provider)"
+              >
                 {{ probingId === provider.id ? '探活中…' : '探活' }}
               </button>
               <button v-if="canWrite" class="mini" @click="openEdit(provider)">编辑</button>

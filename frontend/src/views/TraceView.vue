@@ -19,7 +19,7 @@ import { formatDateTime, formatMs } from '../utils/format'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
-import { telemetryStatusLabel } from './components/case-trace/telemetry'
+import { canRefreshTelemetry, telemetryStatusLabel } from './components/case-trace/telemetry'
 
 const route = useRoute()
 const router = useRouter()
@@ -228,10 +228,8 @@ async function refreshDetail(): Promise<void> {
 const telemetryRefreshing = ref(false)
 const telemetryStatus = computed(() => detail.value?.telemetry_status ?? 'NONE')
 const telemetryLabel = computed(() => telemetryStatusLabel(telemetryStatus.value))
-const telemetryRefreshable = computed(
-  () =>
-    Boolean(detail.value) &&
-    !['NONE', 'ENRICHED', 'FAILED'].includes(String(telemetryStatus.value).toUpperCase()),
+const telemetryRefreshable = computed(() =>
+  canRefreshTelemetry(Boolean(detail.value), telemetryStatus.value),
 )
 
 /** 轻量自动刷新：PENDING/PARTIAL 时隔 4s 静默拉取一次，最多 5 轮。 */
@@ -548,6 +546,12 @@ watch(
     livePhase.value = { phase: null, turnIndex: null }
     // 切换执行时让仍然在途的旧请求失效，避免迟到的快照覆盖新页面。
     detailLoadSeq += 1
+    // P2-10：切换 execution 必须重置遥测轮询计数与定时器，避免旧执行的剩余额度污染新执行。
+    telemetryPollCount = 0
+    if (telemetryRefreshTimer !== null) {
+      window.clearTimeout(telemetryRefreshTimer)
+      telemetryRefreshTimer = null
+    }
     if (id === null) {
       detail.value = null
       relationTask.value = null

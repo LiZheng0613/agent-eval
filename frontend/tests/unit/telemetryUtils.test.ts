@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  canRefreshTelemetry,
   filterQueries,
   summarizeTrack,
   telemetryStatusLabel,
@@ -73,6 +74,14 @@ test('仅看异常或空结果过滤：错误与 0 行命中', () => {
   const issues = filterQueries(queries as never, true)
   assert.deepEqual(issues.map((item) => item.seq), [2, 3])
   assert.equal(filterQueries(queries as never, false).length, 3)
+})
+
+test('FAILED / ENRICHED 均允许手工重拉，NONE 与无详情不允许', () => {
+  assert.equal(canRefreshTelemetry(true, 'FAILED'), true)
+  assert.equal(canRefreshTelemetry(true, 'ENRICHED'), true)
+  assert.equal(canRefreshTelemetry(true, 'PARTIAL'), true)
+  assert.equal(canRefreshTelemetry(true, 'NONE'), false)
+  assert.equal(canRefreshTelemetry(false, 'FAILED'), false)
 })
 
 test('空轨道与状态文案降级', () => {

@@ -286,4 +286,39 @@ describe('ARCH-006 Trace components', () => {
     expect(wrapper.text()).not.toContain('模型思考过程')
     expect(wrapper.text()).toContain('调用链')
   })
+
+  it('P2-10 切换轨道后重置节点展开态（:key 强制重建面板）', async () => {
+    const turn = makeTurn()
+    const wrapper = mount(TurnDrawer, {
+      props: {
+        open: true,
+        turn: turn as never,
+        turns: [turn as never],
+        model: makeModel(turn) as never,
+        detail: null,
+        section: 'exec',
+        evidTab: 'chain',
+        focusTag: null,
+        openRows: new Set<string>(),
+      },
+      global: {
+        plugins: [createPinia()],
+        stubs: { teleport: true },
+      },
+    })
+    const switchToDetail = async () => {
+      const buttons = wrapper.findAll('.track-btn')
+      await buttons[buttons.length - 1].trigger('click')
+    }
+    await switchToDetail()
+    // 展开第 2 个节点
+    const heads = wrapper.findAll('.tp-node-head')
+    expect(heads.length).toBeGreaterThan(1)
+    await heads[1].trigger('click')
+    expect(wrapper.findAll('.tp-node-body').length).toBe(1)
+    // 切到其它轨道再切回：展开态必须重置
+    await wrapper.findAll('.track-btn')[0].trigger('click')
+    await switchToDetail()
+    expect(wrapper.findAll('.tp-node-body').length).toBe(0)
+  })
 })

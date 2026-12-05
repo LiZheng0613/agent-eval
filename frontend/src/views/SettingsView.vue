@@ -783,10 +783,23 @@ async function sendDebugMessage(): Promise<void> {
   debugError.value = ''
   try {
     const debugVariables = parseOptionalObject(debugVariablesText.value, '临时调试变量')
+    // P2-10：后端契约是 dict[str, str]，把数字/布尔等标量安全转字符串（对象用 JSON）。
+    const normalizedDebugVariables: Record<string, string> | null = debugVariables
+      ? Object.fromEntries(
+          Object.entries(debugVariables).map(([key, value]) => [
+            key,
+            value === null || value === undefined
+              ? ''
+              : typeof value === 'object'
+                ? JSON.stringify(value)
+                : String(value),
+          ]),
+        )
+      : null
     const result = await api.environments.debugChat(debugEnv.value.id, {
       case_id: debugCaseId.value,
       query: debugQuery.value.trim(),
-      debug_variables: (debugVariables as Record<string, string> | null) ?? null,
+      debug_variables: normalizedDebugVariables,
     })
     debugResult.value = result
     if (result.ok) {
@@ -2352,6 +2365,12 @@ onMounted(() => {
               执行一次获取 conversationId / token 等变量，再调用对话接口
             </span>
           </div>
+          <p
+            v-if="envForm.preHooks.length"
+            class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-700"
+          >
+            已配置多步鉴权流水线：老的单步 pre_hook 已被下方「鉴权流水线」接管，此处仅作历史兼容保留；同时存在时以多步流水线为准。
+          </p>
           <textarea
             v-if="envForm.preHookEnabled"
             v-model="envForm.preHookText"
