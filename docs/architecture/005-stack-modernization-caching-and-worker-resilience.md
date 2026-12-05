@@ -117,7 +117,7 @@ flowchart TB
 
 在 [`docker-compose.yml`](../../docker-compose.yml) 与 [`deploy/compose/docker-compose.prod.yml`](../../deploy/compose/docker-compose.prod.yml) 中：
 
-- 镜像通过变量可配：`CACHE_IMAGE=${CACHE_IMAGE:-valkey/valkey:9-alpine}`（兼容企业内部采用外部托管 Redis 8 或 Valkey 的外部库模式，`REDIS_URL` 环境变量名保持向后兼容，不破坏已有 `.env.docker`）；
+- **保持服务键名为 `redis`**（确保与 `deploy/scripts/release.sh`、`deploy/compose/docker-compose.external-db.yml`、`backup-db.sh` 100% 向后兼容），镜像改为变量可配：`CACHE_IMAGE=${CACHE_IMAGE:-valkey/valkey:9-alpine}`（兼容企业内部采用外部托管 Redis 8 或 Valkey）；
 - 启动命令保持 AOF 持久化与强口令检查：`valkey-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"`；
 - 健康检查切换为 `valkey-cli ping`，并在 CI 中针对真实 Valkey 9 容器执行 `control_store.py` 全部 Lua 脚本（含新增 `_AVAILABLE_SLOTS_SCRIPT`）原子性回归。
 
@@ -434,10 +434,10 @@ flowchart TB
 | `SLOT_LOSS_POLICY` | `WARN` | Valkey 可达但槽位连续丢失时的策略：`WARN` \| `YIELD` |
 | `LOG_FORMAT` / `METRICS_ENABLED` | `text`（生产 `json`） / `false` | 云原生 JSON 结构化日志与 Prometheus `/metrics` 开关 |
 
-### 7.2 可观测性接口（`/health/*`、`/ops/workers` 与 `/metrics`）
+### 7.2 可观测性接口（`/health/*`、`/ops/health`、`/ops/workers` 与 `/metrics`）
 
-- `GET /health/live`：轻量存活探针（零外部 IO）；`GET /health/ready`：就绪探针（校验 PG + Valkey + 非停机摘流态）；
-- `GET /health`（面向运维与巡检）补充非敏感运行状态：
+- **公开探针（严格最小暴露，延续 `P3-07` 安全红线）**：`GET /health/live`（仅校验事件循环存活，零外部 IO）、`GET /health/ready`（校验 PG + Valkey + 非停机摘流态，就绪返回 `200`，否则 `503`）与 `GET /health`（保留 `{"status": "ok"}`），均**严禁未鉴权回显内部架构与缓存详情**；
+- **鉴权运维诊断（`GET /api/v1/ops/health`，平台 `ops:platform:read`）**补充非敏感运行状态：
   - `cache.enabled`、`cache.mode`（`valkey`/`redis`/`disabled`）、`cache.hit_ratio`、`cache.errors`、`trace_storage.backend`、`event_bus.remote_enabled`
 - `GET /ops/workers`（平台 `ops:workers:read`）补充队列健康度字段：
   - 每个 Worker 上报 `claim_success_total`、`claim_rollback_total`、`reclaim_takeover_total`、`slot_loss_events`，便于上线后量化验证写放大降低效果；
