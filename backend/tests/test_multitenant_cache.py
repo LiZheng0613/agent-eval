@@ -373,6 +373,56 @@ async def test_l2_asset_cache_isolated_and_zero_plaintext_secret(
             await db.commit()
 
 
+async def test_l2_platform_asset_is_cached_under_tenant_key(
+    projects: tuple[int, int, int],
+) -> None:
+    """PLATFORM 共享资产允许在租户 Key 下缓存，且重构后仍保持只读 ORM 类型。"""
+    project_a, _project_b, _domain_id = projects
+    code = f"PLATFORM-ASSET-{uuid.uuid4().hex[:8]}"
+    async with open_bypass_session() as db:
+        db.add(
+            PromptTemplate(
+                project_id=None,
+                domain_id=None,
+                code=code,
+                name="平台共享模板",
+                template_type="JUDGE",
+                current_version=1,
+                is_active=True,
+            )
+        )
+        await db.commit()
+    try:
+        async with open_bypass_session() as db:
+            first = await asset_scope.resolve_l2_by_code(
+                db,
+                PromptTemplate,
+                PromptTemplate.code,
+                code,
+                project_id=project_a,
+                domain_id=None,
+            )
+        assert isinstance(first, PromptTemplate)
+        assert first.name == "平台共享模板"
+        hits_before = read_cache.stats_snapshot()["hits"]
+        async with open_bypass_session() as db:
+            second = await asset_scope.resolve_l2_by_code(
+                db,
+                PromptTemplate,
+                PromptTemplate.code,
+                code,
+                project_id=project_a,
+                domain_id=None,
+            )
+        assert isinstance(second, PromptTemplate)
+        assert second.name == "平台共享模板"
+        assert read_cache.stats_snapshot()["hits"] > hits_before
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(PromptTemplate).where(PromptTemplate.code == code))
+            await db.commit()
+
+
 async def test_l2_asset_cache_fail_open_when_redis_errors(
     monkeypatch: pytest.MonkeyPatch,
     projects: tuple[int, int, int],

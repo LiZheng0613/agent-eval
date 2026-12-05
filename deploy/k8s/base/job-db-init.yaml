@@ -35,6 +35,31 @@ spec:
           env:
             - name: APP_ROLE
               value: init-db
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: POSTGRES_PASSWORD
+            - name: DB_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_USER
+            - name: DB_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: bqb-config
+                  key: POSTGRES_DB
             - name: DATABASE_URL
               value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)
             - name: MIGRATION_DATABASE_URL

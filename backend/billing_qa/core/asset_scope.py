@@ -89,9 +89,12 @@ def _asset_from_dict[T](
     mapper = sa_inspect(model)
     columns = {str(column.key): column for column in mapper.columns}
     # SEC-01 二次防线：缓存载荷作用域必须与本次解析目标一致，防止 Key 污染串租户。
-    if "project_id" in columns and data.get("project_id") != project_id:
+    # PLATFORM 资产（project_id/domain_id 均为空）对任意租户可见，允许从租户 Key 命中。
+    cached_pid = data.get("project_id")
+    cached_did = data.get("domain_id")
+    if "project_id" in columns and cached_pid is not None and cached_pid != project_id:
         return None
-    if "domain_id" in columns and data.get("domain_id") != domain_id:
+    if "domain_id" in columns and cached_did is not None and cached_did != domain_id:
         return None
     values: dict[str, Any] = {}
     for key, column in columns.items():
