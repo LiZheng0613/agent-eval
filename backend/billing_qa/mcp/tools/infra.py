@@ -158,6 +158,61 @@ async def manage_environment(
             data={"health": data},
             web_url=web_url("/settings"),
         )
+    if action == "impact":
+        require(env_id, "impact 需要 env_id")
+        data = await client.request_json("GET", f"/environments/{env_id}/usage")
+        return McpToolResult(
+            summary=f"已返回环境 {env_id} 的跨阶段影响面预检",
+            data={"impact": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "fork":
+        require(env_id, "fork 需要 env_id")
+        body = {"template_id": int(env_id), **dict(payload or {})}
+        data = await client.request_json(
+            "POST", "/environments/clone-template", json_body=body
+        )
+        return McpToolResult(
+            summary=f"已从环境 {env_id} 派生当前阶段私有副本",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "publish_to_domain":
+        require(env_id, "publish_to_domain 需要 env_id")
+        data = await client.request_json(
+            "PUT",
+            f"/environments/{env_id}",
+            json_body={"share_template_in_domain": True},
+        )
+        return McpToolResult(
+            summary=f"已发布环境 {env_id} 作为业务域共享脱敏协议模板",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "request_publish":
+        require(env_id, "request_publish 需要 env_id")
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/request-publish"
+        )
+        return McpToolResult(
+            summary=f"已提交环境 {env_id} 的业务域发布申请，等待域负责人采纳",
+            data={"result": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "sync":
+        require(env_id, "sync 需要 env_id")
+        require(
+            payload and payload.get("template_id"),
+            "sync 需要 payload.template_id（上游业务域共享环境）",
+        )
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/sync-protocol", json_body=dict(payload or {})
+        )
+        return McpToolResult(
+            summary=f"已吸收环境 {env_id} 的上游共享协议",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
     raise ValueError(f"未知 action: {action}")
 
 
@@ -501,12 +556,23 @@ async def manage_telemetry_provider(
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     @mcp.tool(
         name="manage_environment",
-        title="被测环境 CRUD、影响面与探活",
+        title="被测环境 CRUD、L2 协作、影响面与探活",
         annotations=_MANAGE,
     )
     async def manage_environment_tool(
         action: Literal[
-            "list", "get", "create", "update", "delete", "usage", "health_check"
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "usage",
+            "health_check",
+            "impact",
+            "fork",
+            "publish_to_domain",
+            "request_publish",
+            "sync",
         ],
         env_id: int | None = None,
         payload: dict[str, Any] | None = None,
@@ -515,22 +581,25 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         mask_secrets: bool = True,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
-        """全覆盖环境管理与探活；默认掩码密码字段。"""
-        return await guarded(
-            lambda: manage_environment(
-                client,
-                action=action,
-                env_id=env_id,
-                payload=payload,
-                keyword=keyword,
-                is_active=is_active,
-                mask_secrets=mask_secrets,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="环境管理操作",
-        )
+        """全覆盖环境管理、L2 协作与探活；默认掩码密码字段。"""
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_environment(
+                    client,
+                    action=action,
+                    env_id=env_id,
+                    payload=payload,
+                    keyword=keyword,
+                    is_active=is_active,
+                    mask_secrets=mask_secrets,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="环境管理操作")
 
     @mcp.tool(
         name="manage_environment_variables_and_debug",

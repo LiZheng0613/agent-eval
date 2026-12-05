@@ -21,6 +21,7 @@ from typing import Any
 
 from billing_qa.core.context import (
     mcp_actor_id_var,
+    mcp_project_code_override_var,
     mcp_project_id_var,
     mcp_token_var,
 )
@@ -51,12 +52,15 @@ def _actor_identity() -> str:
 
 
 def confirm_fingerprint(*, tool_name: str, action: str, params: Any) -> str:
-    """操作指纹：actor + tool_name + action + project_id + 参数摘要（sha256）。"""
+    """操作指纹：actor + tool_name + action + project_id/code + 参数摘要（sha256）。"""
     payload = {
         "actor": _actor_identity(),
         "tool": tool_name,
         "action": action,
+        # 同时绑定 project_id 与 project_code：USER/GLOBAL 令牌按 project_code 切换项目时
+        # 也必须改变指纹，防止同一枚确认票据跨项目重放（P0-01）。
         "project_id": mcp_project_id_var.get(),
+        "project_code": mcp_project_code_override_var.get(),
         "params": params,
     }
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()

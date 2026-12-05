@@ -503,7 +503,16 @@ async def export_results(
 
 
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
-    @mcp.tool(name="refresh_execution_telemetry", title="重拉外部调用链", annotations=_READ)
+    @mcp.tool(
+        name="refresh_execution_telemetry",
+        title="重拉外部调用链",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def refresh_execution_telemetry(
         execution_id: int,
         project_id: int | None = None,

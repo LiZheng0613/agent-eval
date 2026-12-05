@@ -8,14 +8,20 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from billing_qa.mcp.client import InternalBackendClient
+from billing_qa.mcp.client import BackendError, InternalBackendClient
 from billing_qa.mcp.formatter import (
     pagination,
     resource_ref,
     web_url,
 )
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded, project_scope, require
+from billing_qa.mcp.tools import (
+    _NOTIFICATION_READ_ACTIONS,
+    _NOTIFICATION_WRITE_ACTIONS,
+    guarded,
+    project_scope,
+    require,
+)
 
 _READ = ToolAnnotations(
     readOnlyHint=True,
@@ -209,6 +215,31 @@ async def get_my_context(client: InternalBackendClient) -> McpToolResult:
     )
 
 
+def _require_notification_scope(action: str) -> None:
+    """工具入口按动作校验 PAT scopes（P2-01）；开发兼容模式（无 scopes）放行。"""
+    from billing_qa.core.context import mcp_scopes_var
+
+    scopes = mcp_scopes_var.get()
+    if scopes is None:
+        return
+    if action in _NOTIFICATION_READ_ACTIONS:
+        required = "notification:read"
+    elif action in _NOTIFICATION_WRITE_ACTIONS:
+        required = "notification:subscribe_self"
+    else:
+        return
+    if required in scopes:
+        return
+    if any(scope.endswith(":*") and required.startswith(scope[:-1]) for scope in scopes):
+        return
+    raise BackendError(
+        403,
+        "MCP_SCOPE_FORBIDDEN",
+        f"当前令牌缺少 {required} scope，无法执行 manage_notifications({action})",
+        hint="请使用具备对应通知权限的个人访问令牌",
+    )
+
+
 async def manage_notifications_impl(
     client: InternalBackendClient,
     *,
@@ -224,6 +255,7 @@ async def manage_notifications_impl(
     compact: bool = False,
 ) -> McpToolResult:
     safe_limit = max(1, min(int(limit), 50))
+    _require_notification_scope(action)
     if action == "inbox":
         data = await client.request_json(
             "GET",

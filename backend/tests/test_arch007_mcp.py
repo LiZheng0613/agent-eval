@@ -188,3 +188,200 @@ async def test_manage_telemetry_provider_mask_and_paths() -> None:
     listing = await manage_telemetry_provider(client, action="list")
     assert listing.pagination is not None
     assert listing.pagination.total == 1
+
+
+# --------------------------------------------------------------------------- #
+# ARCH-007 审查缺陷防回归（P0-01 / P1-01 / P2-01 / P2-09 / P2-10）
+# --------------------------------------------------------------------------- #
+async def test_confirm_token_binds_project_code_for_approve_and_abort() -> None:
+    from billing_qa.mcp.confirm import confirm_fingerprint
+    from billing_qa.mcp.tools.tasks import control_task
+
+    client = FakeClient(
+        {
+            ("GET", "/case-flow/promotions/38"): {"id": 38, "status": "PENDING_REVIEW"},
+            ("GET", "/tasks/9"): {"id": 9, "status": "RUNNING"},
+        }
+    )
+    scope_token = mcp_token_scope_type_var.set("USER")
+    actor_token = mcp_actor_id_var.set(7)
+    try:
+        async with project_scope(project_code="proj-a"):
+            first = await manage_case_flow_impl(
+                client, action="approve", promotion_id=38, comment="ok"
+            )
+        token = first.data["confirm_token"]
+        assert first.data["confirm_required"] is True
+        async with project_scope(project_code="proj-b"):
+            replay = await manage_case_flow_impl(
+                client,
+                action="approve",
+                promotion_id=38,
+                comment="ok",
+                confirm_token=token,
+            )
+        assert replay.data["confirm_required"] is True
+        assert not any(path.endswith("/approve") for _m, path, _b in client.calls)
+
+        async with project_scope(project_code="proj-a"):
+            abort_first = await control_task(client, task_id=9, action="abort")
+        abort_token = abort_first.data["confirm_token"]
+        async with project_scope(project_code="proj-b"):
+            abort_replay = await control_task(
+                client, task_id=9, action="abort", confirm_token=abort_token
+            )
+        assert abort_replay.data["confirm_required"] is True
+        assert not any(path.endswith("/abort") for _m, path, _b in client.calls)
+
+        # 同一项目下 project_code 的指纹稳定，跨项目必然不同。
+        async with project_scope(project_code="proj-a"):
+            fp_a = confirm_fingerprint(tool_name="x", action="y", params={})
+        async with project_scope(project_code="proj-b"):
+            fp_b = confirm_fingerprint(tool_name="x", action="y", params={})
+        assert fp_a != fp_b
+    finally:
+        mcp_actor_id_var.reset(actor_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+
+async def test_global_token_tools_list_filtered_by_scopes() -> None:
+    tools = [
+        SimpleNamespace(name="manage_access_and_audit"),
+        SimpleNamespace(name="manage_ops_workers"),
+        SimpleNamespace(name="manage_case"),
+        SimpleNamespace(name="search_cases"),
+    ]
+    scope_token = mcp_token_scope_type_var.set("GLOBAL")
+    scopes_token = mcp_scopes_var.set(frozenset({"dashboard:read"}))
+    try:
+        names = {item.name for item in filter_tools_for_token(tools)}
+        assert "manage_access_and_audit" not in names
+        assert "manage_ops_workers" not in names
+        assert "search_cases" in names
+    finally:
+        mcp_scopes_var.reset(scopes_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+
+async def test_readonly_notification_scope_can_inbox_and_mark_read() -> None:
+    from billing_qa.core.context import mcp_scopes_var
+
+    client = FakeClient(
+        {
+            ("GET", "/notifications"): {"items": [], "unread_count": 0},
+            ("POST", "/notifications/5/read"): {"ok": True, "unread_count": 0},
+        }
+    )
+    tools = [SimpleNamespace(name="manage_notifications")]
+    scope_token = mcp_token_scope_type_var.set("USER")
+    scopes_token = mcp_scopes_var.set(frozenset({"notification:read"}))
+    try:
+        assert [item.name for item in filter_tools_for_token(tools)] == [
+            "manage_notifications"
+        ]
+        inbox = await manage_notifications_impl(client, action="inbox")
+        assert inbox.data["unread_count"] == 0
+        marked = await manage_notifications_impl(
+            client, action="mark_read", delivery_id=5
+        )
+        assert marked.summary == "已标记通知 #5 已读"
+        with pytest.raises(BackendError) as exc:
+            await manage_notifications_impl(
+                client,
+                action="upsert_matrix",
+                payload={"rows": [], "replace": True},
+            )
+        assert exc.value.status_code == 403
+    finally:
+        mcp_scopes_var.reset(scopes_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+
+async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
+    client = FakeClient(
+        {
+            ("GET", "/environments/5/usage"): {"case_count": 1},
+            ("POST", "/environments/clone-template"): {"id": 6, "code": "ENV-6"},
+            ("PUT", "/environments/5"): {"id": 5, "code": "ENV-5"},
+            ("POST", "/environments/5/request-publish"): {"message": "ok"},
+            ("POST", "/environments/5/sync-protocol"): {"id": 5, "code": "ENV-5"},
+        }
+    )
+    from billing_qa.mcp.tools.infra import manage_environment
+
+    assert (await manage_environment(client, action="impact", env_id=5)).data["impact"]
+    assert (await manage_environment(
+        client, action="fork", env_id=5, payload={"code": "ENV-6"}
+    )).data["environment"]["id"] == 6
+    await manage_environment(client, action="publish_to_domain", env_id=5)
+    await manage_environment(client, action="request_publish", env_id=5)
+    await manage_environment(
+        client, action="sync", env_id=5, payload={"template_id": 4}
+    )
+    called = {(method, path) for method, path, _body in client.calls}
+    assert ("GET", "/environments/5/usage") in called
+    assert ("POST", "/environments/clone-template") in called
+    assert ("PUT", "/environments/5") in called
+    assert ("POST", "/environments/5/request-publish") in called
+    assert ("POST", "/environments/5/sync-protocol") in called
+
+
+async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains() -> None:
+    """真实 InternalBackendClient + USER PAT：自服务端点放行，管理端点仍 403。"""
+    import httpx
+
+    from billing_qa.core.config import settings
+    from billing_qa.core.context import mcp_token_var
+    from billing_qa.main import app
+    from billing_qa.mcp.client import InternalBackendClient
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1"
+        ) as http:
+            login = await http.post(
+                "/auth/login",
+                json={
+                    "username": settings.admin_username,
+                    "password": settings.admin_password,
+                },
+            )
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            created = await http.post(
+                "/auth/tokens",
+                headers=headers,
+                json={
+                    "name": "arch007-self-service",
+                    "scopes": ["notification:read", "case:read"],
+                    "scope_type": "USER",
+                },
+            )
+            assert created.status_code == 201, created.text
+            raw = created.json()["token"]
+            token_id = created.json()["id"]
+        try:
+            client = InternalBackendClient(app)
+            token_token = mcp_token_var.set(raw)
+            scope_token = mcp_token_scope_type_var.set("USER")
+            try:
+                from billing_qa.mcp.tools.dashboard import get_my_context
+
+                context = await get_my_context(client)
+                assert isinstance(context.data["projects"], list)
+                assert context.data["user"]["username"] == settings.admin_username
+                with pytest.raises(BackendError) as exc:
+                    await client.request_json("GET", "/workspaces/domains")
+                assert exc.value.status_code == 403
+                assert exc.value.code == "MCP_PLATFORM_FORBIDDEN"
+            finally:
+                mcp_token_scope_type_var.reset(scope_token)
+                mcp_token_var.reset(token_token)
+                await client.aclose()
+        finally:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as http:
+                await http.delete(f"/auth/tokens/{token_id}", headers=headers)
+

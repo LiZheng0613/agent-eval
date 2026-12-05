@@ -754,6 +754,51 @@ async def environment_usage(
     )
 
 
+@router.post(
+    "/{env_id}/request-publish",
+    response_model=MessageResponse,
+    summary="请求将本阶段私有环境采纳发布为业务域共享模板",
+    dependencies=[Depends(require_permission("environment:write"))],
+)
+async def request_publish_environment(
+    env_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> MessageResponse:
+    """L2 协作：非域写权者请求域负责人采纳发布（落通知 + 审计）。"""
+    from billing_qa.core.audit import write_audit
+    from billing_qa.models.workspace import Project
+    from billing_qa.services.notifications.emitter import emit_notification_event
+
+    env = await _get_env(db, env_id, user, write=True)
+    project = await db.get(Project, env.project_id)
+    domain_id = project.domain_id if project is not None else None
+    write_audit(
+        db,
+        project_id=env.project_id,
+        domain_id=domain_id,
+        user=user,
+        action="asset:publish_requested_environment",
+        resource="environment",
+        resource_id=env.id,
+        detail={"code": env.code, "name": env.name},
+    )
+    await db.commit()
+    if domain_id is not None:
+        await emit_notification_event(
+            "asset.domain_updated",
+            project_id=env.project_id,
+            domain_id=domain_id,
+            actor=user,
+            resource_type="environment",
+            resource_id=env.id,
+            title="环境发布申请",
+            message=f"{user.username} 请求将环境 {env.code} 采纳发布为业务域共享协议模板",
+            payload={"code": env.code, "action": "request_publish"},
+        )
+    return MessageResponse(message="已提醒同业务域负责人采纳发布被测环境")
+
+
 # ---------------------------------------------------------------------- #
 # 请求报文预览（接口配置页使用）
 # ---------------------------------------------------------------------- #

@@ -257,7 +257,14 @@ class InternalBackendClient:
         if pat:
             is_global = pat.startswith("bqb_adm_")
             # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
-            if not is_global and url.startswith(
+            # P1-01：个人令牌必须先放行精确自服务端点，否则手机端连接后的
+            # get_my_context（/workspaces/my、/auth/me）会被自身黑名单拦截。
+            self_service = (
+                url == f"{settings.api_prefix}/workspaces/my"
+                or url == f"{settings.api_prefix}/auth/me"
+                or url.startswith(f"{settings.api_prefix}/notifications")
+            )
+            if not is_global and not self_service and url.startswith(
                 (
                     f"{settings.api_prefix}/users",
                     f"{settings.api_prefix}/roles",
