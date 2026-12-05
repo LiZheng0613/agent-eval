@@ -2,7 +2,7 @@
 doc_id: ARCH-006
 title: 多步仿真鉴权链（每执行完全隔离）、双向 Cookie 注入与可插拔外部调用链异步回填架构
 status: Proposed
-version: 1.2.0
+version: 1.2.1
 created: 2026-12-05
 updated: 2026-12-05
 scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Execution-Isolated CookieJar / Pluggable Telemetry Provider & Async Trace Enrichment
@@ -259,48 +259,47 @@ class PreHookStep(BaseModel):
 - `Environment.telemetry_provider_id` 指向绑定的底座（为空则跳过所有外部回填，100% 兼容原有环境）；
 - `Environment.telemetry_binding`（JSON）：存放具体到该被测环境的参数，例如 `{"agent_code": "bill-qa-v2", "channel": "仿真", "sync_enabled": true, "async_enabled": true}`。
 
-### 4.2 `ExecutionRecord` 与 `TurnTrace` 状态/字段扩展
+### 4.2 `.json.zst` 冷盘零表扩张扩展 + 最小调度状态列
 
-在 [`models/execution.py`](../../backend/billing_qa/models/execution.py) 做纯扩展列迁移：
+调用链明细不用于 SQL 条件检索，且单笔详情打开时 [`hydrate.py`](../../backend/billing_qa/services/storage/hydrate.py#L171-L195) 本就会读取并解压一次 `exec_{id}.json.zst`，因此遵循 **「明细全落 Zstd 磁盘、PG 表结构近乎零变更」** 原则：
 
-- **`ExecutionRecord` 新增轻量状态列**（与执行状态 `status` 完全正交，互不干扰）：
-  - `telemetry_status`：`String(16)`，`NONE`（未绑定/无需）| `PENDING`（待异步拉取）| `PARTIAL`（已拿到会话级，待补明细）| `ENRICHED`（已全量补齐）| `FAILED`（退避耗尽，可手工重拉）
-  - `telemetry_attempts`：`Integer`（已尝试次数，默认 `0`）
-  - `telemetry_next_retry_at`：`DateTime`（加部分索引 `(telemetry_status, telemetry_next_retry_at)` 专供定时扫表秒级定位待补全行）
-  - `telemetry_error`：`String(512)`（最近失败摘要，脱敏）
-  - `telemetry_meta`：`JSON`（会话级摘要或底座 Trace Link 等轻元数据）
-- **`TurnTrace` 与冷盘 `.json.zst` 扩展（原预制字段零破坏，独立轨道与多次查询一等公民）**：
-  - **严禁覆写或混填既有的同步预制字段**：`TurnTrace.tool_calls`、`generated_sql`、`raw_db_data`、`intent`、`api_params` 保持原样，**仅代表主对话接口同步返回并经环境 `extractors` 解析出的实时轨迹**，避免因外部底座格式不一致破坏既有解析、诊断或掩盖实时响应实情；
-  - **`TurnTrace` 新增轻摘要列**：
-    - `telemetry_summary`（`JSON`, `nullable=True`）：记录当前轮次已回填的轨道摘要，例如 `{"tracks": {"session_sync": {"label": "会话实时链", "status": "READY", "step_count": 4, "sql_count": 1, "cypher_count": 1, "has_thinking": false}, "detail_async": {"label": "异步深度链", "status": "READY", "step_count": 9, "sql_count": 2, "cypher_count": 1, "has_thinking": true}}}`，供列表页/气泡瞬间呈现状态而无需解压冷文件；
-  - **冷盘 `HEAVY_TRACE_FIELDS` 新增独立多轨扩展结构 `telemetry_tracks`**：纳入 [`trace_store.py`](../../backend/billing_qa/services/storage/trace_store.py#L37-L48) 随 `.json.zst` 压缩落盘，读取详情时透明经 `hydrate` 回填到响应：
-    - **按 `track_key` 分轨独立保存**（如 `session_sync` 存实时会话接口数据、`detail_async` 存异步 `trace-detail` 数据，两套甚至多套采集源**独立共存、互不覆盖**，全部可在界面查看对比）；
-    - 每条 Track 内部结构标准化包含：
-      1. `track_label` / `status` / `fetched_at` / `trace_url`（可选外部跳转链接）；
+- **`turn_trace` 表（PG）：零新数据库列！**
+  - **严格保留既有的同步预制字段不动**：PG 与冷盘原有 `tool_calls`、`generated_sql`、`raw_db_data`、`intent`、`api_params` 保持原样，**仅代表主对话接口同步返回并经环境 `extractors` 解析出的实时轨迹**；
+  - **`HEAVY_TRACE_FIELDS` 新增冷盘键 `telemetry_tracks`（仅写磁盘 `.json.zst`，PG 无对应列）**：
+    - 写入端由 `trace_store.save_execution_trace(..., merge=True)` 直接合并进 `.json.zst` 的 `turns.{turn_index}.telemetry_tracks`；
+    - 读取端由 `hydrate.py` 解压 `.json.zst` 后注入内存临时属性，`TurnTraceOut` 仅在 API 响应 Schema 增加可选字段 `telemetry_tracks: dict | None = None`（气泡摘要与抽屉展示直接由前端根据 `telemetry_tracks` 计算呈现，无需任何 `telemetry_summary` 数据库列）；
+    - **按 `track_key` 分轨独立保存**（如 `session_sync` 存实时会话接口数据、`detail_async` 存异步 `trace-detail` 数据，两套甚至多套采集源**独立共存、互不覆盖**）：
+      1. `track_label` / `status` / `fetched_at` / `trace_url`；
       2. `model_thinking`：模型推理/思考过程长文本（独立展示）；
-      3. `data_queries: list[DataQueryTrace]`：**单轮多次 SQL / Cypher 查询与结果的一等公民列表**（支持一轮内任意多次 SQL/Cypher 执行，逐条完整保留语句、参数、数据源、耗时、状态及结构化 `columns`/`rows` 二维结果或原始返回）；
+      3. `data_queries: list[DataQueryTrace]`：**单轮多次 SQL / Cypher 查询与结果的一等公民列表**（逐条保留语句、参数、数据源、耗时、状态及结构化 `columns`/`rows` 二维结果或原始返回）；
       4. `nodes: list[TelemetryStepNode]`：外部底座真实步骤列表（支持 `parent_id` 层级、耗时、`hidden` 标记及任意异构 `input`/`output`）；
       5. `raw_payload`：该来源的原始响应留底（折叠查看）。
+- **`execution_record` 表（PG）：仅保留 3 个极轻异步调度列（其余错误与元数据均入 `.json.zst`）**：
+  - 仅用于让 `cron` 秒级扫描待退避重拉任务，避免全盘遍历文件：
+    - `telemetry_status`：`String(16)`，`NONE` | `PENDING` | `PARTIAL` | `ENRICHED` | `FAILED`
+    - `telemetry_attempts`：`Integer`（默认 `0`）
+    - `telemetry_next_retry_at`：`DateTime`（配合部分索引 `(telemetry_status, telemetry_next_retry_at)`）
+  - 底座回填的报错详情 `last_error` 与会话级摘要 `telemetry_meta` 均写入 `.json.zst` 根节点的 `"telemetry"` 字段，`execution_record` 不增加大文本/大 JSON 列（当开启 `trace_inline_fallback` 且磁盘不可写时再按既有降级策略处理或记录摘要）。
 
 ### 4.3 双阶段执行管道与并发安全合并契约
 
 1. **阶段 A（主对话完成后的轻量同步钩子，可选）**：
    - 在 `executor.py` 完成全部轮次对话、进入或紧接 `_finalize()` 前，若环境绑定了启用中的 `TelemetryProvider` 且开启同步步骤：
    - 以 `asyncio.timeout(provider.sync_timeout_seconds)`（默认 3s）尝试调用 `collect_session_sync(ctx)`（如实时 `session/list` 写入 `track_key="session_sync"`）：
-     - 成功则将对应轨道合并写入 `telemetry_tracks["session_sync"]` 与 `telemetry_summary`；若不需要异步步骤则直接置 `telemetry_status = "ENRICHED"`；
+     - 成功则将对应轨道合并写入冷盘 `.json.zst` 的 `turns.{idx}.telemetry_tracks["session_sync"]`；若不需要异步步骤则直接置 `telemetry_status = "ENRICHED"`；
      - 若超 3s 仍未返回、或底座配置了异步明细阶段，**立即放弃等待并正常完成判分与终态提交**，同时将 `telemetry_status = "PENDING"`（或 `"PARTIAL"`）及 `telemetry_next_retry_at = now() + delays[0]` 落库——**彻底保证主链路吞吐与判分 SLA 零受影响**。
 2. **阶段 B（异步退避回填调度，复用 `cron_main.py`）**：
    - 在 [`cron_main.py`](../../backend/billing_qa/cron_main.py) 现有分布式锁循环架构中增加轻量 `_telemetry_backfill_loop`（间隔 `5s`～`10s`，Redis 锁互斥防重，单批限制 e.g. 50 条）：
    - 按 `telemetry_status IN ('PENDING', 'PARTIAL') AND telemetry_next_retry_at <= now()` 查询候选（带 `FOR UPDATE SKIP LOCKED` 防重入）；
    - 按 `project_id` 注入 `open_scoped_session(project_id)` 后调用对应 Provider 的 `collect_turns_async(ctx)`（写入 `track_key="detail_async"` 等目标轨道，**不覆盖 `session_sync`**）；
    - **返回三种语义结果**（由框架统一状态转移）：
-     - `COMPLETE(patches)`：按 `track_key` 合并补全并置 `ENRICHED`；
-     - `RETRY_LATER(partial_patches?, reason)`：若本次拿到部分轮次或部分轨道先增量合并，同时 `attempts += 1`；未超 `len(async_retry_delays)` 则计算下一 `next_retry_at` 保持 `PENDING/PARTIAL`，耗尽则落 `FAILED`；
-     - `PERMANENT_ERROR(reason)`：直接收口 `FAILED`。
+     - `COMPLETE(patches)`：按 `track_key` 合并写入 `.json.zst` 并置 `ENRICHED`；
+     - `RETRY_LATER(partial_patches?, reason)`：若本次拿到部分轮次或部分轨道先增量合入 `.json.zst`，同时 `attempts += 1`；未超 `len(async_retry_delays)` 则计算下一 `next_retry_at` 保持 `PENDING/PARTIAL`，耗尽则落 `FAILED`（错因写入 `.json.zst`）；
+     - `PERMANENT_ERROR(reason)`：直接收口 `FAILED`（错因写入 `.json.zst`）。
 3. **手工触发即时重拉**：提供 `POST /api/v1/executions/{execution_id}/telemetry/refresh`（校验当前项目读写权限，限流防刷），支持排查时在 Trace 页一键立即触发重新拉取并合并。
 4. **安全合并红线（`Merge Safety`）**：
-   - 合并更新 `TurnTrace.telemetry_summary` 及冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)` 仅合并 `turns.{idx}.telemetry_tracks.{track_key}`）必须在 `FOR UPDATE` 行锁下核对：
-     1. **严禁覆盖**原 `TurnTrace` 的 `query`、`final_answer`、`tool_calls`、`generated_sql`、`raw_db_data`、`latency_ms`、`ttft_ms` 及 `ExecutionRecord.status`/`pass_flag`/`total_score`；仅按 `track_key` 幂等更新对应轨道数据；
+   - 合并更新冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)` 仅深度合并 `turns.{idx}.telemetry_tracks.{track_key}` 与根键 `telemetry`）必须在 `FOR UPDATE` 行锁下核对：
+     1. **严禁覆盖**原 `TurnTrace` 的 `query`、`final_answer`、`tool_calls`、`generated_sql`、`raw_db_data`、`latency_ms`、`ttft_ms` 及 `ExecutionRecord.status`/`pass_flag`/`total_score`；仅按 `track_key` 幂等更新 `.json.zst` 对应轨道；
      2. 若期间该执行被 Worker 回收重跑（`reclaim_count` 递增或 `status == QUEUED`），立即丢弃过期回填结果（同 Worker 围栏思想）。
 
 ### 4.4 前端 Trace 界面展示规范（多套调用链共存 + SQL/Cypher 多次执行与结果直视）
@@ -311,7 +310,7 @@ class PreHookStep(BaseModel):
    - 当环境绑定了外部底座时，页头展示独立状态胶囊：`等待异步回填 (PENDING)` / `部分轨道已就绪 (PARTIAL)` / `全量轨道已补齐 (ENRICHED)` / `回填失败 (FAILED)` + **「重拉调用链」按钮**（处于 `PENDING/PARTIAL` 时支持点击或轻量自动刷新获取新数据）。
 2. **对话气泡轻摘要（`TurnBubble.vue`）**：
    - 原有顶部「N 步 / 调用链未记录」（对应同步 `tool_calls`）保持不变；
-   - 当本轮 `telemetry_summary` 非空时，气泡底部附带一行轻量点击入口，直接显示多套轨道及查数统计，例如：
+   - 当本轮解压返回的 `turn.telemetry_tracks` 非空时，气泡底部附带一行轻量点击入口，由前端直接统计呈现多套轨道及查数次数，例如：
      `外部链路：会话实时链 ✓ · 异步深度链 ✓ ｜ 含思考 ｜ SQL ×2 · Cypher ×1`（点击直达右侧抽屉对应轨道）。
 3. **抽屉「执行」Tab 升级为「多来源轨道切换 + 数据查询直视面板」**：
    - **多套调用链轨道切换器（Track Switcher）**：顶部横向分段按钮按实际存在的来源动态渲染，**所有轨道互不覆盖、一键同台切换对照**：
@@ -556,7 +555,7 @@ class BaseTelemetryProvider(Protocol):
   - 升级 [`target_api.py`](../../backend/billing_qa/services/adapter/target_api.py) 实现 `pre_hooks[]` 顺序流水线、`skip_if` 条件跳过、`body/header/cookie` 三元提取、跨域 `Set-Cookie` 桥接与每执行完全隔离的 `CookieJar` + `cookies_template` 合成（零跨执行 Token 缓存）；
   - 升级前端环境表单 [`SettingsView.vue`](../../frontend/src/views/SettingsView.vue)（支持可视化编排多步 `pre_hooks[]`、Cookie 注入项及 `debug_variables` 预览）与 [`environment_collab.py`](../../backend/billing_qa/api/v1/environment_collab.py) 脱敏克隆兼容。
 - **Phase 2（`TelemetryProvider` 底座收口 + 异步回填调度引擎 + SPI/配置化实现）**：
-  - Alembic 新增 `telemetry_provider`（L2 Hybrid）与 `execution_record` / `turn_trace` / `HEAVY_TRACE_FIELDS` 扩展字段；
+  - Alembic 仅新增 `telemetry_provider`（L2 Hybrid）与 `execution_record` 的 3 个极轻调度状态列（`turn_trace` **零新数据列**，多轨内容全入冷盘 `.json.zst` 的 `telemetry_tracks` 并经 `hydrate.py` 注入 `TurnTraceOut`）；
   - 实现 `TelemetryProvider` CRUD + 探活 API（权限对齐 `ARCH-001` L2 资产治理）及 `Environment` 绑定配置；
   - 实现阶段 A 低超时同步钩子、阶段 B [`cron_main.py`](../../backend/billing_qa/cron_main.py) 异步退避补全调度器、手工重拉端点、`GenericHttpTelemetryProvider` 声明式采集器、以及 `BaseTelemetryProvider` SPI 与注册表；
   - Trace 详情页（[`TraceView.vue`](../../frontend/src/views/TraceView.vue) / [`TurnBubble.vue`](../../frontend/src/views/components/case-trace/TurnBubble.vue) / [`TurnDrawer.vue`](../../frontend/src/views/components/case-trace/TurnDrawer.vue)）新增回填状态条、手工重拉按钮、多来源轨道切换器（同步 `tool_calls` 与外部两套轨道互不覆盖共存）、`model_thinking` 思考卡片及 **多次 SQL / Cypher 执行语句与结构化查询结果表格卡片**。
