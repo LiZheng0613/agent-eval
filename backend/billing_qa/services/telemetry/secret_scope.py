@@ -40,20 +40,34 @@ def _decrypt_env_candidate(token: str | None, *, env_id: int | None) -> str | No
         return None
 
 
+#: 裸凭据片段的最小长度：低于该阈值的 token（如 ``Bearer 2026`` 的年份、
+#: ``Token 1`` 的序号）纳入脱敏会误替换正常账单文本，且几乎不可能是真实凭据。
+_MIN_BARE_SECRET_LENGTH = 8
+
+
 def _add_secret_literal(value: str, out: set[str]) -> None:
     """收集敏感字面量；对 ``Bearer xxx`` / ``Basic xxx`` 额外收集裸凭据。
 
     被测系统回显常只引用 ``Authorization`` 头中的裸 Token（不带 scheme），
     仅收集完整头值会导致这类回显漏脱敏，因此同时收集 scheme 后的凭据片段。
+
+    P3 边界：裸片段为未渲染模板（``{{auth_token}}``）或占位符时跳过，且要求
+    长度 >= 8，避免把 ``Bearer 2026`` 这类短年份/序号纳入脱敏集合后误替换
+    正常账单正文。
     """
     text = value.strip()
-    if not text:
+    if not text or is_template_reference(text) or is_placeholder(text):
         return
     out.add(text)
     scheme, sep, rest = text.partition(" ")
     if sep and scheme.lower() in {"bearer", "basic", "token", "digest"}:
         token = rest.strip()
-        if token:
+        if (
+            token
+            and len(token) >= _MIN_BARE_SECRET_LENGTH
+            and not is_template_reference(token)
+            and not is_placeholder(token)
+        ):
             out.add(token)
 
 

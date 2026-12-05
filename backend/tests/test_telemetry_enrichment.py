@@ -20,6 +20,7 @@ from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal, open_bypass_session, open_scoped_session
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from billing_qa.models.gold_query import FactResult
 from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.test_case import TestCase as CaseModel
 from billing_qa.models.test_case import TestCaseRevision
@@ -350,6 +351,7 @@ async def _create_stack(
 async def _cleanup_stack(stack: dict[str, int], execution_id: int | None = None) -> None:
     async with SessionLocal() as db:
         if execution_id is not None:
+            await db.execute(delete(FactResult).where(FactResult.execution_id == execution_id))
             await db.execute(delete(JudgeResult).where(JudgeResult.execution_id == execution_id))
             await db.execute(delete(TurnTrace).where(TurnTrace.execution_id == execution_id))
             await db.execute(delete(ExecutionRecord).where(ExecutionRecord.id == execution_id))
@@ -2488,3 +2490,139 @@ async def test_p1_06_static_template_and_auth_literals_redacted_end_to_end(
                     await event_bus.unsubscribe_execution(execution_id, queue)
         for execution_id in execution_ids:
             await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 第 6 轮终审 P1-04 残余：ANSWER_CONTRACT FactResult 子表 / 语义 Prompt 脱敏
+# ---------------------------------------------------------------------- #
+async def test_p1_04_answer_contract_fact_result_subtable_redacted(
+    monkeypatch, stack
+) -> None:
+    """真实 ANSWER_CONTRACT 执行：PG fact_result 子表全字段零明文。"""
+    runtime_token = "RUNTIME-CONTRACT-TOK-R6-778899"
+    header_secret = "HEADER-CONTRACT-SECRET-R6-9191"
+    cookie_secret = "COOKIE-CONTRACT-SECRET-R6-8181"
+
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+    )
+    stack["target"].routes["/chat"] = lambda _p, _s: (
+        200,
+        {
+            "answer": (
+                f"账单 100 元 {runtime_token} {header_secret} {cookie_secret}"
+            ),
+            "sessionId": "s-contract-fact",
+        },
+    )
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.headers_template = {
+            "Authorization": f"Bearer {header_secret}",
+            "Content-Type": "application/json",
+        }
+        env.cookies_template = {"sid": cookie_secret}
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {"auth_token": {"source": "body", "expr": "$.data.token"}},
+                "forward_cookies_across_hosts": False,
+            }
+        ]
+        await db.commit()
+
+    # stack 夹具默认 patch 掉 _complete（LEGACY 快路径），此处还原真实契约判分。
+    monkeypatch.setattr(CaseExecutor, "_complete", _REAL_COMPLETE)
+
+    execution_id = await CaseExecutor().execute(
+        case_id=created["case_id"],
+        case_version=created["version"],
+        snapshot={
+            "case_type": "SINGLE",
+            "query": "本月账单是多少",
+            "environment_id": created["env_id"],
+            "grading_mode": "ANSWER_CONTRACT",
+            "as_of": "2026-12",
+            "answer_envelope": {
+                "must": [
+                    {
+                        "id": "amount",
+                        "label": "账单",
+                        "kind": "scalar",
+                        "value": 100,
+                        "unit": "CNY",
+                    }
+                ],
+                "must_not": [],
+                "extras_policy": "lenient",
+            },
+        },
+        source="DEBUG",
+    )
+    try:
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.status == "PASS", rec.error_message
+            rows = (
+                await db.execute(
+                    select(FactResult).where(FactResult.execution_id == execution_id)
+                )
+            ).scalars().all()
+            assert len(rows) == 1, "真实 ANSWER_CONTRACT 必须写入一条 FactResult 子表"
+            row = rows[0]
+            subtable_dump = json.dumps(
+                {
+                    "label": row.label,
+                    "expected": row.expected,
+                    "actual": row.actual,
+                    "reason": row.reason,
+                    "evidence_ref": row.evidence_ref,
+                },
+                ensure_ascii=False,
+            )
+            for secret in (runtime_token, header_secret, cookie_secret):
+                assert secret not in subtable_dump, f"FactResult 子表泄漏: {secret}"
+            # 证明 evidence_ref 确实承载了目标回答片段，且密钥被替换而非丢失。
+            assert row.evidence_ref and "***REDACTED***" in row.evidence_ref
+            assert "账单 100" in row.evidence_ref
+            # JSON 冗余列同样零明文。
+            json_dump = json.dumps(rec.fact_results, ensure_ascii=False)
+            for secret in (runtime_token, header_secret, cookie_secret):
+                assert secret not in json_dump
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+def test_p3_add_secret_literal_avoids_template_and_short_year() -> None:
+    """P3：裸凭据收集不纳入未渲染模板与短年份，正常长凭据仍完整脱敏。"""
+    from billing_qa.services.capability.placeholders import REDACTED, redact_secrets
+    from billing_qa.services.telemetry.secret_scope import _add_secret_literal
+
+    out: set[str] = set()
+    _add_secret_literal("Bearer {{auth_token}}", out)
+    assert "{{auth_token}}" not in out
+    assert "Bearer {{auth_token}}" in out
+
+    out = set()
+    _add_secret_literal("Bearer 2026", out)
+    assert "2026" not in out
+    assert redact_secrets("2026 年 12 月账单", out) == "2026 年 12 月账单"
+
+    out = set()
+    long_secret = "HEADER-TPL-SECRET-R6-1234567890"
+    _add_secret_literal(f"Bearer {long_secret}", out)
+    assert long_secret in out
+    assert f"Bearer {long_secret}" in out
+    assert redact_secrets(f"回显 {long_secret}", out) == f"回显 {REDACTED}"

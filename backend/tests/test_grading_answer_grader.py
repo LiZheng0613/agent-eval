@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Self
+import json
+from types import SimpleNamespace
+from typing import Any, Self
 
 import pytest
 
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.services.grading.answer_grader import grade_answer
 from billing_qa.services.grading.diagnostics import build_diagnostics
 from billing_qa.services.grading.prompts import (
@@ -271,3 +274,124 @@ async def test_pure_behavior_contract_without_must_facts_is_unaffected() -> None
     assert grading.unverified is False
     assert grading.scorecard["fact_completeness"] == 100.0
     assert grading.passed is True
+
+
+# ---------------------------------------------------------------------- #
+# 第 6 轮终审 P1-04 残余 B：契约语义判分 Prompt 脱敏
+# ---------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_answer_contract_llm_prompts_redacted(monkeypatch) -> None:
+    """claim / semantic / relevance 三类 Prompt 零明文，正常账单事实评分不受影响。"""
+    import billing_qa.services.grading.claims as claims_module
+    import billing_qa.services.grading.semantic as semantic_module
+
+    runtime_token = "RUNTIME-CONTRACT-LLM-TOKEN-R6"
+    static_secret = "STATIC-CONTRACT-LLM-SECRET-R6"
+    captured: list[str] = []
+
+    class _CapturingClient:
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+        async def chat(self, messages: list[dict[str, str]], **_kwargs: Any) -> Any:
+            system = str(messages[0].get("content") or "")
+            captured.append(
+                "\n".join(str(item.get("content") or "") for item in messages)
+            )
+            if "信息抽取引擎" in system:
+                payload: dict[str, Any] = {
+                    "claims": [
+                        {
+                            "text": "账单金额 123.45 元",
+                            "kind": "number",
+                            "value": 123.45,
+                            "evidence": "账单金额 123.45 元",
+                        }
+                    ]
+                }
+            elif "事实一致性评审" in system:
+                payload = {"equivalent": True, "confidence": 0.95, "reason": "一致"}
+            elif "答案相关性评审" in system:
+                payload = {"relevant": True, "confidence": 0.95, "reason": "相关"}
+            else:
+                payload = {}
+            return SimpleNamespace(
+                content=json.dumps(payload, ensure_ascii=False),
+                prompt_tokens=5,
+                completion_tokens=3,
+                latency_ms=1.0,
+            )
+
+    monkeypatch.setattr(claims_module, "LLMClient", _CapturingClient)
+    monkeypatch.setattr(semantic_module, "LLMClient", _CapturingClient)
+
+    snapshot = {
+        "grading_mode": "ANSWER_CONTRACT",
+        "input_type": "CLEAR",
+        "as_of": "2026-10",
+        "answer_envelope": {
+            "must": [
+                {
+                    "id": "amount",
+                    "label": "账单金额",
+                    "kind": "scalar",
+                    "value": 123.45,
+                    "unit": "CNY",
+                },
+                # 无语义线索的 text 事实会走 enhance_degraded_facts → semantic Prompt
+                {"id": "memo", "label": "备注", "kind": "text", "value": "已入账"},
+            ],
+            "extras_policy": "lenient",
+        },
+    }
+    judge = SimpleNamespace(id=None, name="judge", model_name="mock/judge")
+    secret_token = current_secret_values_var.set(
+        frozenset({runtime_token, static_secret})
+    )
+    try:
+        # 1) 正常金额 + 密钥回显：契约判分正常通过，claims/semantic Prompt 已脱敏。
+        grading = await grade_answer(
+            snapshot=snapshot,
+            turn_records=[
+                {
+                    "query": "本期账单金额？",
+                    "final_answer": (
+                        f"账单金额 123.45 元，回显 {runtime_token} / {static_secret}。"
+                    ),
+                }
+            ],
+            judge_model=judge,
+        )
+        amount = next(item for item in grading.facts if item.fact_id == "amount")
+        assert amount.passed and not amount.degraded
+        assert grading.passed is True
+        first_dump = "\n".join(captured)
+        assert "信息抽取引擎" in first_dump
+        assert "事实一致性评审" in first_dump
+        assert runtime_token not in first_dump
+        assert static_secret not in first_dump
+
+        # 2) 跑题 + 密钥回显：触发 judge_relevance，Prompt 同样零明文。
+        captured.clear()
+        await grade_answer(
+            snapshot=snapshot,
+            turn_records=[
+                {
+                    "query": "本期账单金额？",
+                    "final_answer": f"感谢咨询 {runtime_token} {static_secret}",
+                }
+            ],
+            judge_model=judge,
+        )
+        second_dump = "\n".join(captured)
+        assert "答案相关性评审" in second_dump
+        assert runtime_token not in second_dump
+        assert static_secret not in second_dump
+    finally:
+        current_secret_values_var.reset(secret_token)

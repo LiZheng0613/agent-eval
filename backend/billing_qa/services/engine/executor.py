@@ -76,6 +76,7 @@ from billing_qa.services.storage.trace_store import (
     trace_store,
 )
 from billing_qa.services.telemetry import runner as telemetry_runner
+from billing_qa.services.telemetry.secret_scope import collect_provider_secret_values
 
 logger = get_logger(__name__)
 
@@ -528,6 +529,30 @@ class CaseExecutor:
         merged = frozenset(current | values)
         if merged != current:
             current_secret_values_var.set(merged)
+
+    @staticmethod
+    def _merge_provider_secrets(provider: TelemetryProvider | None):
+        """阶段 A 与阶段 B 对齐：把底座自身 auth/collector 凭据并入脱敏集合。
+
+        返回 ContextVar token 供调用方在 ``finally`` 复位；无新值时返回 ``None``。
+        底座若在阶段 A 遥测数据中回显自身 auth 凭据，也能被脱敏。
+        """
+        if provider is None:
+            return None
+        try:
+            values = collect_provider_secret_values(provider)
+        except Exception as exc:
+            # 阶段 A 遥测为旁路能力，底座密文损坏等异常绝不能阻断判分。
+            logger.warning(
+                "阶段 A 底座密钥收集失败，跳过脱敏合并 provider=%s error=%s",
+                getattr(provider, "id", None),
+                type(exc).__name__,
+            )
+            return None
+        if not values:
+            return None
+        merged = frozenset(current_secret_values_var.get() | values)
+        return current_secret_values_var.set(merged)
 
     async def _persist_runtime_secrets(
         self,
@@ -1627,75 +1652,90 @@ class CaseExecutor:
                 http_client=client,
             )
 
+        # P3：阶段 A 与阶段 B 对齐，底座自身 auth_config / collector_config 凭据
+        # 也要进入本段脱敏集合；finally 复位，避免污染后续收口逻辑。
+        provider_secret_token = self._merge_provider_secrets(provider_row)
         try:
-            async with asyncio.timeout(timeout + 1.0):
-                result = await telemetry_runner.collect_session_sync(
-                    provider_row, _context, timeout_seconds=timeout
-                )
-        except TimeoutError:
-            logger.info("同步遥测阶段超时已降级 execution=%s", execution_id)
-            outcome.telemetry_status = "PENDING"
-            outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
-            await self._save_telemetry_root(
-                execution_id=execution_id,
-                project_id=project_id,
-                trace_ref=trace_ref,
-                progress=progress,
-                payload={
-                    "last_error": "阶段 A 同步采集超时，已降级为异步回填",
-                    "provider_id": provider_id,
-                },
-            )
-            return
-        except Exception as exc:
-            logger.warning("同步遥测阶段失败已降级 execution=%s: %s", execution_id, exc)
-            outcome.telemetry_status = "PENDING"
-            outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
-            await self._save_telemetry_root(
-                execution_id=execution_id,
-                project_id=project_id,
-                trace_ref=trace_ref,
-                progress=progress,
-                payload={
-                    "last_error": f"{type(exc).__name__}: {exc}"[:2000],
-                    "provider_id": provider_id,
-                },
-            )
-            return
-
-        has_patches = bool(result.patches)
-        saved_ok = True
-        if has_patches:
-            saved_ok = await self._save_telemetry_payload(
-                execution_id=execution_id,
-                project_id=project_id,
-                trace_ref=trace_ref,
-                progress=progress,
-                payload={
-                    **telemetry_runner.patches_to_payload(result.patches),
-                    "telemetry": {
+            try:
+                async with asyncio.timeout(timeout + 1.0):
+                    result = await telemetry_runner.collect_session_sync(
+                        provider_row, _context, timeout_seconds=timeout
+                    )
+            except TimeoutError:
+                logger.info("同步遥测阶段超时已降级 execution=%s", execution_id)
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                await self._save_telemetry_root(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload={
+                        "last_error": "阶段 A 同步采集超时，已降级为异步回填",
                         "provider_id": provider_id,
-                        "binding": binding,
-                        "telemetry_meta": telemetry_runner.result_meta(
-                            result,
-                            track_keys=sorted(
-                                {
-                                    key
-                                    for patch in result.patches
-                                    for key in patch.tracks
-                                }
-                            ),
-                        ),
-                        "last_error": result.reason if result.status != "COMPLETE" else None,
                     },
-                },
-            )
-        if saved_ok and result.status == "COMPLETE" and not async_enabled:
-            outcome.telemetry_status = "ENRICHED"
-            outcome.telemetry_next_retry_at = None
-        else:
-            outcome.telemetry_status = "PARTIAL" if (has_patches and saved_ok) else "PENDING"
-            outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "同步遥测阶段失败已降级 execution=%s: %s", execution_id, exc
+                )
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                await self._save_telemetry_root(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload={
+                        "last_error": f"{type(exc).__name__}: {exc}"[:2000],
+                        "provider_id": provider_id,
+                    },
+                )
+                return
+
+            has_patches = bool(result.patches)
+            saved_ok = True
+            if has_patches:
+                saved_ok = await self._save_telemetry_payload(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload={
+                        **telemetry_runner.patches_to_payload(result.patches),
+                        "telemetry": {
+                            "provider_id": provider_id,
+                            "binding": binding,
+                            "telemetry_meta": telemetry_runner.result_meta(
+                                result,
+                                track_keys=sorted(
+                                    {
+                                        key
+                                        for patch in result.patches
+                                        for key in patch.tracks
+                                    }
+                                ),
+                            ),
+                            "last_error": (
+                                result.reason if result.status != "COMPLETE" else None
+                            ),
+                        },
+                    },
+                )
+            if saved_ok and result.status == "COMPLETE" and not async_enabled:
+                outcome.telemetry_status = "ENRICHED"
+                outcome.telemetry_next_retry_at = None
+            else:
+                outcome.telemetry_status = (
+                    "PARTIAL" if (has_patches and saved_ok) else "PENDING"
+                )
+                outcome.telemetry_next_retry_at = now() + timedelta(
+                    seconds=delays[0]
+                )
+        finally:
+            if provider_secret_token is not None:
+                current_secret_values_var.reset(provider_secret_token)
 
     async def _save_telemetry_payload(
         self,
@@ -1882,7 +1922,10 @@ class CaseExecutor:
             await db.execute(
                 delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
             )
-            for item in outcome.fact_results or []:
+            # P1-04：子表必须与 JSON 冗余列使用同一份已脱敏结果，避免目标回显的
+            # Token/Cookie 明文进入 PostgreSQL；字段构造前再做一次兜底脱敏。
+            for raw_item in redacted_fact_results or []:
+                item = redact_secrets(raw_item, secrets)
                 db.add(
                     FactResult(
                         execution_id=execution_id,

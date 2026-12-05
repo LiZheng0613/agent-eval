@@ -12,8 +12,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
 from billing_qa.schemas.case import AnswerEnvelope, FactAtom, ResponseContract
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.grading.behavior import detect_behavior, resolve_required_facts
 from billing_qa.services.grading.claims import extract_claims
 from billing_qa.services.grading.diagnostics import (
@@ -49,10 +51,18 @@ async def grade_answer(
     judge_model: ModelContext | None = None,
     pass_threshold: float | None = None,
 ) -> AnswerGrading:
-    """对一次执行的最终答案做契约判分。"""
+    """对一次执行的最终答案做契约判分。
+
+    P1-04：判分输入（最终答案、历史回复、问题）可能回显运行期 Token / 静态密钥。
+    ``ANSWER_CONTRACT`` 的 claim 抽取与语义判定会把答案发给第三方裁判模型，因此
+    在入口先按当前执行脱敏集合统一清洗，规则判分只替换密钥子串，正常中文/数字
+    事实不受影响。
+    """
     notes: list[str] = []
-    answer = _final_answer(turn_records)
-    records = list(turn_records or [])
+    records = redact_secrets(
+        list(turn_records or []), current_secret_values_var.get()
+    )
+    answer = _final_answer(records)
 
     envelope = _load_envelope(snapshot)
     if envelope is None:
@@ -126,7 +136,7 @@ async def grade_answer(
     # 跑题标记只影响清晰度；有裁判模型时用语义相关性做一次保守复核。
     if off_topic_extras(result.extras) and judge_model is not None:
         relevant = await judge_relevance(
-            question=_final_question(turn_records),
+            question=_final_question(records),
             answer=answer,
             facts=required,
             model=judge_model,
@@ -192,7 +202,7 @@ async def grade_answer(
     scorecard["assumption_honesty"] = _assumption_score(behavior, input_type)
     off_topic = any(item.kind == "off_topic" for item in result.extras)
     scorecard["clarity"] = _clarity_score(
-        answer, envelope, off_topic=off_topic, question=_final_question(turn_records)
+        answer, envelope, off_topic=off_topic, question=_final_question(records)
     )
     # fact_completeness 为 None（全部 Must 未验证）时该维度按 0 计入总分
     total_score = round(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.rule_evaluator import extract_claim_atoms
 from billing_qa.services.grading.prompts import CLAIM_EXTRACT_SYSTEM, CLAIM_EXTRACT_USER
 from billing_qa.services.grading.types import Claim
@@ -47,7 +49,10 @@ async def extract_claims(
     if model is None:
         return claims, True, ["未配置可用裁判模型，仅使用规则抽取"]
 
-    prompt = CLAIM_EXTRACT_USER.format(answer=answer or "")
+    # P1-04：内部兜底，确保任何直接调用方都不会把运行期密钥发给第三方裁判模型。
+    prompt = CLAIM_EXTRACT_USER.format(
+        answer=redact_secrets(answer or "", current_secret_values_var.get())
+    )
     try:
         async with LLMClient(model) as client:
             result = await client.chat(

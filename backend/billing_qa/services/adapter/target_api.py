@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.exceptions import TargetApiError
 from billing_qa.core.logging import get_logger
@@ -83,6 +84,26 @@ def _domain_attribute_matches(host: str, domain: str) -> bool:
     if "." not in domain:
         return False
     return host == domain or host.endswith(f".{domain}")
+
+
+def _redact_url_for_log(url: str) -> str:
+    """日志安全 URL：剥离 userinfo / query / fragment 后再按当前密钥集合脱敏（P3）。
+
+    解析 Cookie Jar 失败的 URL 可能带查询凭据（如 ``?token=...``）或 userinfo；
+    异常日志绝不能把其原文或 Exception traceback args 打入 stderr。
+    """
+    try:
+        parts = urlsplit(str(url))
+    except Exception:
+        return "<invalid-url>"
+    netloc = parts.hostname or ""
+    try:
+        if parts.port:
+            netloc = f"{netloc}:{parts.port}"
+    except ValueError:
+        netloc = parts.hostname or ""
+    safe = parts._replace(netloc=netloc, query="", fragment="").geturl()
+    return str(redact_secrets(safe, current_secret_values_var.get()))
 
 
 @dataclass
@@ -619,8 +640,11 @@ class TargetApiAdapter:
             jar.add_cookie_header(request)
             raw = request.get_header("Cookie")
         except Exception:
-            # URL 异常时退化为不携带 Jar，避免拖垮正常请求（URL 已由网关卡校验）
-            logger.warning("按 URL 解析 Cookie Jar 失败 url=%s", url, exc_info=True)
+            # URL 异常时退化为不携带 Jar，避免拖垮正常请求（URL 已由网关卡校验）。
+            # P3：URL 查询凭据 / userinfo 与 Exception traceback args 不得进入日志。
+            logger.warning(
+                "按 URL 解析 Cookie Jar 失败 url=%s", _redact_url_for_log(url)
+            )
             return {}
         return _parse_cookie_header(raw)
 
