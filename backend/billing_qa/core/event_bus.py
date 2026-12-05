@@ -22,6 +22,10 @@ logger = get_logger(__name__)
 
 
 class EventBus:
+    #: ARCH-005 §6.2.2：断线重连指数退避（2s → 4s → ... 上限 30s）。
+    RECONNECT_INITIAL_SECONDS = 2.0
+    RECONNECT_MAX_SECONDS = 30.0
+
     def __init__(self) -> None:
         self._subscribers: dict[int, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         # 全量订阅：批量任务列表页只建一条连接即可接收所有任务事件
@@ -35,6 +39,8 @@ class EventBus:
         self._instance_id = uuid.uuid4().hex
         self._redis: aioredis.Redis | None = None
         self._listener: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_attempts = 0
         self._subscribed = asyncio.Event()
         self._stopping = False
         self._started = False
@@ -52,10 +58,23 @@ class EventBus:
         return f"{settings.redis_key_prefix}events"
 
     async def start(self) -> None:
-        """连接 Redis 并启动跨实例事件监听；Redis 不可用时静默降级。"""
+        """连接 Redis 并启动跨实例事件监听；启动失败由后台退避重连自愈。
+
+        ARCH-005 §6.2.2：K8s 中 api Pod 可能先于 valkey Pod 就绪，启动期间
+        连不上不再永久降级——后台按 2s → 30s 指数退避重连，恢复后自动重建
+        Pub/Sub 订阅并置 ``remote_enabled=True``。
+        """
         if self._started:
             return
         self._started = True
+        self._stopping = False
+        client = await self._connect_once()
+        if client is None:
+            self._schedule_reconnect()
+            return
+        await self._activate(client)
+
+    async def _connect_once(self) -> aioredis.Redis | None:
         client: aioredis.Redis | None = None
         try:
             client = aioredis.from_url(
@@ -65,14 +84,22 @@ class EventBus:
                 health_check_interval=30,
             )
             await client.ping()
+            return client
         except Exception as exc:
+            self._reconnect_attempts += 1
             if client is not None:
                 with contextlib.suppress(Exception):
                     await client.aclose()
-            logger.warning("事件总线 Redis 不可用，保持进程内广播: %s", exc)
-            return
+            logger.warning(
+                "事件总线 Redis 不可用（第 %d 次），保持进程内广播并后台重连: %s",
+                self._reconnect_attempts,
+                exc,
+            )
+            return None
+
+    async def _activate(self, client: aioredis.Redis) -> None:
+        """接入可用客户端并重建 Pub/Sub 订阅监听。"""
         self._redis = client
-        self._stopping = False
         self._subscribed.clear()
         self._listener = asyncio.create_task(self._listen())
         try:
@@ -80,11 +107,42 @@ class EventBus:
             await asyncio.wait_for(self._subscribed.wait(), timeout=2)
         except TimeoutError:
             logger.warning("事件总线 Redis 订阅等待超时，继续后台重试")
+        self._reconnect_attempts = 0
         logger.info("事件总线 Redis 广播已启用: %s", self._channel)
+
+    def _schedule_reconnect(self) -> None:
+        if self._stopping:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._reconnect_task = loop.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        delay = self.RECONNECT_INITIAL_SECONDS
+        while not self._stopping and self._redis is None:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self.RECONNECT_MAX_SECONDS)
+            if self._stopping:
+                return
+            client = await self._connect_once()
+            if client is None:
+                continue
+            await self._activate(client)
+            self._reconnect_task = None
+            return
 
     async def stop(self) -> None:
         self._stopping = True
         self._subscribed.clear()
+        reconnect = self._reconnect_task
+        self._reconnect_task = None
+        if reconnect is not None:
+            reconnect.cancel()
+            await asyncio.gather(reconnect, return_exceptions=True)
         listener = self._listener
         self._listener = None
         if listener is not None:
@@ -127,8 +185,12 @@ class EventBus:
             except Exception as exc:
                 if self._stopping:
                     return
-                logger.warning("事件总线 Redis 订阅异常，2 秒后重连: %s", exc)
-                await asyncio.sleep(2)
+                logger.warning("事件总线 Redis 订阅异常，转入后台指数退避重连: %s", exc)
+                self._redis = None
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+                self._schedule_reconnect()
+                return
 
     async def _publish_remote(self, kind: str, key: int, event: dict[str, Any]) -> None:
         client = self._redis

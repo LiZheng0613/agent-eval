@@ -33,6 +33,7 @@ from billing_qa.core.context import (
 )
 from billing_qa.core.control_store import ControlStoreError, control_store
 from billing_qa.core.logging import get_logger
+from billing_qa.core.metrics import record_orphan_reclaim
 from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.enums import (
@@ -1909,6 +1910,7 @@ async def reclaim_orphans(
     for stage_key, count in stage_counts.items():
         await control_store.wake_stage(stage_key, count=count)
     if reclaimed:
+        record_orphan_reclaim(len(reclaimed))
         logger.warning("孤儿租约回收 %d 条执行记录", len(reclaimed))
     return reclaimed
 

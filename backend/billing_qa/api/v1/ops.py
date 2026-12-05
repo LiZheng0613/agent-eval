@@ -216,6 +216,7 @@ async def platform_health(
     from sqlalchemy import text
 
     from billing_qa.core.config import settings as app_settings
+    from billing_qa.core.event_bus import event_bus
     from billing_qa.core.logging import get_logger
     from billing_qa.db.session import SessionLocal
 
@@ -240,6 +241,7 @@ async def platform_health(
         "redis_mode": "redis" if control_store.using_redis else "local",
         "inline_worker": app_settings.inline_worker_enabled,
         "logger": logging.getLevelName(get_logger("billing_qa").level),
+        "event_bus": {"remote_enabled": event_bus.remote_enabled},
     }
 
 

@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # 生产环境是否开放 /api/v1/docs（默认关闭，P3-07）；非生产环境始终开放
     api_docs_enabled: bool = False
+    # ARCH-005 §6.2.3：容器可观测性开关（JSON 结构化日志 / Prometheus 文本指标）。
+    log_format: str = "text"
+    metrics_enabled: bool = False
 
     # ---------- PostgreSQL ----------
     postgres_host: str = "127.0.0.1"
@@ -100,6 +103,9 @@ class Settings(BaseSettings):
     postgres_max_overflow: int = -1
     postgres_pool_recycle: int = 1800
     database_url: str | None = None
+    # ARCH-005 §6.2.2：asyncpg prepared statement 缓存大小。
+    # 默认 100；接入 PgBouncer 事务池时设 0（避免跨事务 prepared statement 冲突）。
+    postgres_statement_cache_size: int = 100
     # 迁移专用连接（billingqa_migrator / postgres）；为空时回退 DATABASE_URL。
     migration_database_url: str = ""
     # 运行时低权限业务账号（NOSUPERUSER NOBYPASSRLS），由 db-init 幂等创建并授权。

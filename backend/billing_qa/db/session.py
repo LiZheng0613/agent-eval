@@ -21,6 +21,19 @@ from billing_qa.core.context import (
 from billing_qa.core.exceptions import TenantIsolationError
 from billing_qa.db.base import Base, HybridProjectScopedMixin, StrictProjectScopedMixin
 
+
+def resolve_connect_args() -> dict[str, int]:
+    """asyncpg 连接参数（ARCH-005 §6.2.2）。
+
+    ``statement_cache_size=0`` 用于兼容 PgBouncer 事务池；默认 100。
+    """
+    return {
+        "statement_cache_size": max(
+            0, int(settings.postgres_statement_cache_size)
+        )
+    }
+
+
 engine = create_async_engine(
     settings.async_database_url,
     echo=False,
@@ -29,6 +42,8 @@ engine = create_async_engine(
     # R2 FINAL-06：溢出连接可配置（默认 min(pool_size, 10)），单进程峰值 = pool + overflow
     max_overflow=settings.resolved_postgres_max_overflow,
     pool_recycle=settings.postgres_pool_recycle,
+    # ARCH-005 §6.2.2：PgBouncer 事务池友好参数（默认 100，事务池设 0）。
+    connect_args=resolve_connect_args(),
     future=True,
 )
 
