@@ -98,6 +98,7 @@ class NotificationChannelCreate(BaseModel):
 
 class NotificationChannelUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
+    channel_type: str | None = None
     is_active: bool | None = None
     config: dict[str, Any] | None = None
     quiet_hours: dict[str, Any] | None = None
@@ -115,6 +116,8 @@ class NotificationSubscriptionOut(BaseModel):
     domain_id: int | None = None
     project_id: int | None = None
     condition_config: dict[str, Any] | None = None
+    default_inbox: bool = True
+    default_websocket: bool = True
 
 
 class NotificationSubscriptionCell(BaseModel):
@@ -156,6 +159,8 @@ class NotificationEventCatalogItem(BaseModel):
     required_permission: str
     scope: str
     default_level: str
+    default_inbox: bool = True
+    default_websocket: bool = True
     suggested_tools: list[str] = Field(default_factory=list)
     suggested_prompt: str | None = None
 

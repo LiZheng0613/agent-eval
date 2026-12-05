@@ -26,6 +26,8 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let backoffMs = 1000
 let lastDeliveryId: number | null = null
 let manualClose = false
+// 组件引用计数：区分「最后一个子组件卸载」与「用户主动登出」。
+let consumerCount = 0
 const MAX_BACKOFF_MS = 30000
 
 function currentUnread(frame: NotificationStreamFrame): number | null {
@@ -65,6 +67,9 @@ function scheduleReconnect(): void {
 }
 
 export async function connect(): Promise<void> {
+  // P2-08：任何一次显式 connect 都必须清除上一轮卸载 / 登出留下的 manualClose，
+  // 否则重连建立后 close 事件会被永久拦截。
+  manualClose = false
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return
   }
@@ -143,11 +148,16 @@ export function lastDelivery(): number | null {
   return lastDeliveryId
 }
 
+export function isManualClose(): boolean {
+  return manualClose
+}
+
 export function useNotificationStream(
   onEvent: Handler,
   options: { onUnread?: (count: number) => void; onOpen?: () => void } = {},
 ): void {
   handlers.add(onEvent)
+  consumerCount += 1
   if (options.onUnread) unreadHandlers.add(options.onUnread)
   if (options.onOpen) openHandlers.add(options.onOpen)
 
@@ -164,8 +174,9 @@ export function useNotificationStream(
     window.removeEventListener('auth:token-rotated', onRotate)
     window.removeEventListener('workspace:changed', onWorkspace)
     handlers.delete(onEvent)
+    consumerCount = Math.max(0, consumerCount - 1)
     if (options.onUnread) unreadHandlers.delete(options.onUnread)
     if (options.onOpen) openHandlers.delete(options.onOpen)
-    if (handlers.size === 0) disconnect()
+    if (consumerCount === 0 && handlers.size === 0) disconnect()
   })
 }

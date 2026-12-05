@@ -73,6 +73,7 @@ const mocks = vi.hoisted(() => {
             required: ['url'],
             properties: {
               url: { type: 'string', title: '目标地址' },
+              headers: { type: 'object', title: '自定义请求头' },
               signing_secret: { type: 'string', title: 'HMAC 签名密钥', 'x-secret': true },
             },
           },
@@ -92,6 +93,7 @@ const mocks = vi.hoisted(() => {
       external_push_enabled: false,
       quiet_hours: null,
     },
+    subscriptionRows: [] as Array<Record<string, unknown>>,
   }
 })
 
@@ -104,7 +106,7 @@ vi.mock('../../src/api', () => ({
       catalog: vi.fn(async () => mocks.catalog),
       preferences: vi.fn(async () => mocks.prefs),
       updatePreferences: vi.fn(async () => mocks.prefs),
-      subscriptions: vi.fn(async () => []),
+      subscriptions: vi.fn(async () => mocks.subscriptionRows),
       saveMatrix: vi.fn(async () => []),
       channels: vi.fn(async () => []),
       createChannel: vi.fn(async () => ({})),
@@ -128,6 +130,8 @@ vi.mock('../../src/api/client', () => ({
 
 import PersonalCenterView from '../../src/views/PersonalCenterView.vue'
 import { useWorkspaceStore } from '../../src/stores/workspace'
+import { api } from '../../src/api'
+import { connect, disconnect, isManualClose } from '../../src/composables/useNotificationStream'
 
 function mountView() {
   const pinia = createPinia()
@@ -148,6 +152,9 @@ function mountView() {
 describe('ARCH-007 PersonalCenterView', () => {
   beforeEach(() => {
     mocks.openWebSocket.mockClear()
+    mocks.subscriptionRows = []
+    vi.mocked(api.notifications.saveMatrix).mockClear()
+    vi.mocked(api.notifications.createChannel).mockClear()
   })
 
   it('渲染 5 个 Tab 与收件箱，并连接 /ws/notifications', async () => {
@@ -190,5 +197,73 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(wrapper.text()).toContain('目标地址')
     expect(wrapper.text()).toContain('HMAC 签名密钥')
     expect(wrapper.html()).toContain('留空保持原值，回显 ***')
+  })
+
+  it('保存矩阵完整提交显式退订行并保留未编辑条件键', async () => {
+    mocks.subscriptionRows = [
+      {
+        id: 1,
+        target_kind: 'INBOX',
+        event_type: 'task.completed',
+        enabled: false,
+        scope_type: 'PROJECT',
+        domain_id: null,
+        project_id: 3,
+        condition_config: { pass_rate_below: 90, min_fail_count: 2 },
+      },
+    ]
+    const wrapper = mountView()
+    await flushPromises()
+    const matrixTab = wrapper.findAll('button').find((button) => button.text() === '订阅与推送开关')
+    await matrixTab!.trigger('click')
+    await flushPromises()
+    // PROJECT 作用域必须展示具体项目选择器。
+    expect(wrapper.html()).toContain('请选择项目')
+    const save = wrapper.findAll('button').find((button) => button.text() === '保存矩阵')
+    await save!.trigger('click')
+    await flushPromises()
+
+    const rows = vi.mocked(api.notifications.saveMatrix).mock.calls[0][0] as Array<Record<string, unknown>>
+    const inbox = rows.find(
+      (row) => row.target_kind === 'INBOX' && row.event_type === 'task.completed',
+    )
+    expect(inbox).toBeTruthy()
+    expect(inbox!.enabled).toBe(false)
+    expect(inbox!.project_id).toBe(3)
+    expect(inbox!.condition_config).toEqual({ pass_rate_below: 90, min_fail_count: 2 })
+    const websocket = rows.find(
+      (row) => row.target_kind === 'WEBSOCKET' && row.event_type === 'task.completed',
+    )
+    expect(websocket!.enabled).toBe(true)
+  })
+
+  it('对象型 headers 配置先解析 JSON 对象再提交', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const channelTab = wrapper.findAll('button').find((button) => button.text() === '外部接收渠道')
+    await channelTab!.trigger('click')
+    await flushPromises()
+    await wrapper.find('input[placeholder="我的小助手"]').setValue('测试通道')
+    const textarea = wrapper.find('textarea')
+    expect(textarea.exists()).toBe(true)
+    await textarea.setValue('{bad json')
+    const save = wrapper.findAll('button').find((button) => button.text() === '保存通道')
+    await save!.trigger('click')
+    await flushPromises()
+    expect(api.notifications.createChannel).not.toHaveBeenCalled()
+
+    await textarea.setValue('{"X-Api-Key":"secret"}')
+    await save!.trigger('click')
+    await flushPromises()
+    expect(api.notifications.createChannel).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(api.notifications.createChannel).mock.calls[0][0] as Record<string, unknown>
+    expect(payload.config).toMatchObject({ headers: { 'X-Api-Key': 'secret' } })
+  })
+
+  it('connect 显式复位 manualClose，登出后重登仍可自动重连', async () => {
+    disconnect()
+    expect(isManualClose()).toBe(true)
+    await connect()
+    expect(isManualClose()).toBe(false)
   })
 })

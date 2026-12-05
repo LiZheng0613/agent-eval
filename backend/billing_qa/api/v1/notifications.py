@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -18,9 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.crypto import encrypt_value
 from billing_qa.core.event_bus import event_bus
-from billing_qa.core.net_guard import safe_client_kwargs
+from billing_qa.core.net_guard import assert_url_allowed, safe_client_kwargs
 from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.secret_masker import is_sensitive_key
+from billing_qa.core.secret_masker import is_sensitive_key, mask_url_credentials
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.notification import (
@@ -49,7 +50,11 @@ from billing_qa.schemas.notification import (
     NotificationTestResultOut,
 )
 from billing_qa.services.notifications.agent_hint import build_agent_hint
-from billing_qa.services.notifications.catalog import catalog_grouped
+from billing_qa.services.notifications.catalog import (
+    all_event_defs,
+    catalog_grouped,
+    get_event_def,
+)
 from billing_qa.services.notifications.channels.base import (
     ChannelSendContext,
     NotificationEventSnapshot,
@@ -95,7 +100,52 @@ async def require_notification_subscribe(
 # --------------------------------------------------------------------------- #
 # 配置加解密 / 掩码
 # --------------------------------------------------------------------------- #
+_URL_SECRET_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "token",
+        "auth_token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "client_secret",
+        "password",
+        "signature",
+        "sig",
+    }
+)
+
+
+def _url_has_sensitive_query(url: str) -> bool:
+    try:
+        query = urlsplit(str(url or "")).query
+    except ValueError:
+        return False
+    for key, _value in parse_qsl(query, keep_blank_values=True):
+        if key.strip().lower() in _URL_SECRET_QUERY_KEYS or is_sensitive_key(key):
+            return True
+    return False
+
+
+def _mask_url_value(url: str) -> str:
+    masked = mask_url_credentials(url)
+    if masked:
+        return masked
+    # 兜底：逐项把敏感 query 值替换为 ***（保留原结构便于前端回显）。
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    query = [
+        (key, "***" if (key.lower() in _URL_SECRET_QUERY_KEYS or is_sensitive_key(key)) else value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
 def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
+    """顶层敏感键（``x-secret`` 或键名命中敏感词）。嵌套 headers 由递归逻辑识别。"""
     keys: set[str] = set()
     properties = dict((config_schema or {}).get("properties") or {})
     for key, schema in properties.items():
@@ -104,15 +154,65 @@ def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
     return keys
 
 
+def _encrypt_node(value: Any) -> Any:
+    """递归加密嵌套对象中的敏感键为 ``*_encrypted``（如 headers.Authorization）。"""
+    if isinstance(value, dict):
+        stored: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if key_text.endswith("_encrypted"):
+                stored[key_text] = item
+                continue
+            if is_sensitive_key(key_text):
+                if isinstance(item, str) and item and item != "***":
+                    stored[f"{key_text}_encrypted"] = encrypt_value(item)
+                continue
+            stored[key_text] = _encrypt_node(item)
+        return stored
+    if isinstance(value, list):
+        return [_encrypt_node(item) for item in value]
+    return value
+
+
+def _mask_node(value: Any) -> Any:
+    if isinstance(value, dict):
+        masked: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if key_text.endswith("_encrypted"):
+                masked[key_text[: -len("_encrypted")]] = "***"
+            elif is_sensitive_key(key_text):
+                masked[key_text] = "***"
+            else:
+                masked[key_text] = _mask_node(item)
+        return masked
+    if isinstance(value, list):
+        return [_mask_node(item) for item in value]
+    return value
+
+
 def _mask_config(config_json: dict[str, Any] | None, secret_keys: set[str]) -> dict[str, Any]:
+    plain = recipient_config(config_json)
+    stored = dict(config_json or {})
     masked: dict[str, Any] = {}
-    for key, value in dict(config_json or {}).items():
+    for key, value in stored.items():
         if key.endswith("_encrypted"):
-            masked[key[: -len("_encrypted")]] = "***"
-        elif key in secret_keys:
+            base = key[: -len("_encrypted")]
+            if base == "url":
+                masked["url"] = _mask_url_value(str(plain.get("url") or ""))
+            else:
+                masked[base] = "***"
+            continue
+        if key == "url":
+            masked["url"] = _mask_url_value(str(plain.get("url") or value or ""))
+            continue
+        if key in secret_keys:
             masked[key] = "***"
-        else:
-            masked[key] = value
+            continue
+        if isinstance(value, (dict, list)):
+            masked[key] = _mask_node(value)
+            continue
+        masked[key] = value
     return masked
 
 
@@ -122,23 +222,41 @@ def _encrypt_config(config: dict[str, Any], secret_keys: set[str]) -> dict[str, 
         if key.endswith("_encrypted"):
             stored[key] = value
             continue
+        if key == "url" and isinstance(value, str) and _url_has_sensitive_query(value):
+            # URL 内敏感 query 参数不得明文落库：整条 URL Fernet 加密，发送时还原。
+            stored["url_encrypted"] = encrypt_value(value)
+            continue
         if key in secret_keys:
             if isinstance(value, str) and value and value != "***":
                 stored[f"{key}_encrypted"] = encrypt_value(value)
+            continue
+        if isinstance(value, (dict, list)):
+            stored[key] = _encrypt_node(value)
             continue
         stored[key] = value
     return stored
 
 
-def _merge_plain_config(
-    existing: dict[str, Any] | None, incoming: dict[str, Any]
-) -> dict[str, Any]:
-    merged = dict(recipient_config(existing))
+def _deep_merge(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
     for key, value in incoming.items():
         if value == "***":
             continue
-        merged[key] = value
+        if key == "url" and isinstance(value, str) and (
+            "***" in value or "%2A%2A%2A" in value.upper()
+        ):
+            continue
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(dict(merged[key]), value)
+        else:
+            merged[key] = value
     return merged
+
+
+def _merge_plain_config(
+    existing: dict[str, Any] | None, incoming: dict[str, Any]
+) -> dict[str, Any]:
+    return _deep_merge(dict(recipient_config(existing)), incoming)
 
 
 # --------------------------------------------------------------------------- #
@@ -387,6 +505,15 @@ async def list_channels(
     return [_channel_out(item) for item in rows]
 
 
+async def _validate_channel_config(plugin: Any, plain: dict[str, Any]) -> dict[str, Any]:
+    """保存 / 更新 / 测试前双阶段校验：语法 + 真实 DNS SSRF（P2-12）。"""
+    config = plugin.validate_config(plain)
+    url = config.get("url")
+    if isinstance(url, str) and url:
+        await assert_url_allowed(url, field="Webhook url")
+    return config
+
+
 @router.post(
     "/channels",
     response_model=NotificationChannelOut,
@@ -403,7 +530,9 @@ async def create_channel(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未注册的通道类型")
     plain = _merge_plain_config(None, payload.config)
     try:
-        plugin.validate_config(plain)
+        await _validate_channel_config(plugin, plain)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     secret_keys = _secret_keys(plugin.config_schema)
@@ -444,6 +573,13 @@ async def update_channel(
     if plugin is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "通道插件已不可用")
     data = payload.model_dump(exclude_unset=True)
+    requested_type = data.get("channel_type")
+    if requested_type is not None and str(requested_type) != str(channel.channel_type):
+        # P2-06：通道类型变更会复用旧类型配置，显式拒绝而不是静默忽略。
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "通道创建后不支持变更类型",
+        )
     if data.get("name") is not None:
         channel.name = str(data["name"])
     if data.get("is_active") is not None:
@@ -453,7 +589,9 @@ async def update_channel(
     if data.get("config") is not None:
         plain = _merge_plain_config(channel.config_json, data["config"])
         try:
-            plugin.validate_config(plain)
+            await _validate_channel_config(plugin, plain)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
         channel.config_json = _encrypt_config(plain, _secret_keys(plugin.config_schema))
@@ -523,6 +661,9 @@ async def test_channel(
     error_message: str | None = None
     try:
         config = plugin.validate_config(config)
+        url = config.get("url")
+        if isinstance(url, str) and url:
+            await assert_url_allowed(url, field="Webhook url")
         async with httpx.AsyncClient(
             **safe_client_kwargs(timeout=15.0)
         ) as http_client:
@@ -571,7 +712,24 @@ def _subscription_out(row: NotificationSubscription) -> NotificationSubscription
         domain_id=row.domain_id,
         project_id=row.project_id,
         condition_config=dict(row.condition_config or {}) or None,
+        default_inbox=True,
+        default_websocket=True,
     )
+
+
+def _valid_event_type(event_type: str) -> bool:
+    """事件编码必须是目录内精确类型或已注册前缀通配（如 ``task.*``）。"""
+    raw = (event_type or "").strip()
+    if not raw:
+        return False
+    if get_event_def(raw) is not None:
+        return True
+    if raw.endswith("*"):
+        prefix = raw[:-1]
+        return any(
+            item.event_type.startswith(prefix) for item in all_event_defs()
+        )
+    return False
 
 
 @router.get(
@@ -617,29 +775,73 @@ async def upsert_matrix(
                 NotificationSubscription.user_id == user.id
             )
         )
-    seen: set[tuple[str, int, str]] = set()
+    seen: set[tuple[str, int, str, str, int, int]] = set()
     for cell in payload.rows:
         kind = cell.target_kind.upper()
         if kind not in {"INBOX", "WEBSOCKET", "CHANNEL"}:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "非法投递目标")
+        event_type = (cell.event_type or "").strip()
+        if not _valid_event_type(event_type):
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"未注册的事件类型：{event_type or '(空)'}",
+            )
+        scope_type = (cell.scope_type or "ALL_ACCESSIBLE").upper()
+        if scope_type == "PROJECT" and cell.project_id is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "scope_type=PROJECT 必须指定 project_id",
+            )
+        if scope_type == "DOMAIN" and cell.domain_id is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "scope_type=DOMAIN 必须指定 domain_id",
+            )
         if kind == "CHANNEL" and (
             cell.channel_id is None or int(cell.channel_id) not in channels
         ):
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY, "外部通道不存在"
             )
-        key = (kind, int(cell.channel_id or 0), cell.event_type)
+        key = (
+            kind,
+            int(cell.channel_id or 0),
+            event_type,
+            scope_type,
+            int(cell.domain_id or 0),
+            int(cell.project_id or 0),
+        )
         if key in seen:
             continue
         seen.add(key)
+        existing = None
+        if not payload.replace:
+            existing = await db.scalar(
+                select(NotificationSubscription).where(
+                    NotificationSubscription.user_id == user.id,
+                    NotificationSubscription.target_kind == kind,
+                    func.coalesce(NotificationSubscription.channel_id, 0)
+                    == int(cell.channel_id or 0),
+                    NotificationSubscription.event_type == event_type,
+                    NotificationSubscription.scope_type == scope_type,
+                    func.coalesce(NotificationSubscription.domain_id, 0)
+                    == int(cell.domain_id or 0),
+                    func.coalesce(NotificationSubscription.project_id, 0)
+                    == int(cell.project_id or 0),
+                )
+            )
+        if existing is not None:
+            existing.enabled = bool(cell.enabled)
+            existing.condition_config = cell.condition_config
+            continue
         db.add(
             NotificationSubscription(
                 user_id=user.id,
                 target_kind=kind,
                 channel_id=cell.channel_id,
-                event_type=cell.event_type,
+                event_type=event_type,
                 enabled=bool(cell.enabled),
-                scope_type=cell.scope_type,
+                scope_type=scope_type,
                 domain_id=cell.domain_id,
                 project_id=cell.project_id,
                 condition_config=cell.condition_config,

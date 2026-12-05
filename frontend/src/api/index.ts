@@ -62,7 +62,6 @@ import type {
   NotificationChannel,
   NotificationDeliveryLog,
   NotificationInboxResponse,
-  NotificationItem,
   NotificationPreference,
   NotificationSubscription,
   NotificationSubscriptionCell,
@@ -232,7 +231,6 @@ export const api = {
     }) => http.get<Page<AuditLog>>('/audit-logs', query),
   },
   notifications: {
-    list: (limit = 5) => http.get<NotificationItem[]>('/notifications', { limit }),
     inbox: (query?: {
       project_id?: number
       category?: string

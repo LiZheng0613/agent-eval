@@ -28,7 +28,10 @@ interface MatrixCell {
   websocket: boolean
   channels: Record<number, boolean>
   scope: NotificationScopeType
+  domainId: number | null
+  projectId: number | null
   threshold: string
+  conditions: Record<string, unknown>
 }
 
 const auth = useAuthStore()
@@ -130,15 +133,44 @@ const matrixSaving = ref(false)
 
 function ensureCell(eventType: string): MatrixCell {
   if (!matrix[eventType]) {
+    const event = catalog.value?.groups
+      .flatMap((group) => group.events)
+      .find((item) => item.event_type === eventType)
     matrix[eventType] = {
-      inbox: true,
-      websocket: true,
+      inbox: event?.default_inbox ?? true,
+      websocket: event?.default_websocket ?? true,
       channels: {},
       scope: 'ALL_ACCESSIBLE',
+      domainId: null,
+      projectId: null,
       threshold: '',
+      conditions: {},
     }
   }
   return matrix[eventType]
+}
+
+function supportsThreshold(event: { category: string; event_type: string }): boolean {
+  return (
+    event.category === 'TASK' ||
+    event.category === 'QUALITY' ||
+    event.event_type.startsWith('task.') ||
+    event.event_type.startsWith('quality.')
+  )
+}
+
+function conditionConfigFor(cell: MatrixCell, event: { category: string; event_type: string }): Record<string, unknown> | null {
+  const conditions: Record<string, unknown> = { ...cell.conditions }
+  if (supportsThreshold(event)) {
+    if (cell.threshold !== '' && Number.isFinite(Number(cell.threshold))) {
+      conditions.pass_rate_below = Number(cell.threshold)
+    } else {
+      delete conditions.pass_rate_below
+    }
+  } else {
+    delete conditions.pass_rate_below
+  }
+  return Object.keys(conditions).length ? conditions : null
 }
 
 async function loadCatalogAndMatrix(): Promise<void> {
@@ -155,25 +187,35 @@ async function loadCatalogAndMatrix(): Promise<void> {
     quietStart.value = typeof quiet.start === 'string' ? quiet.start : ''
     quietEnd.value = typeof quiet.end === 'string' ? quiet.end : ''
     channelList.value = channels
+    // 先按事件目录的下发默认值初始化（未保存过矩阵的新用户也能正确显示默认开启）。
     for (const group of cat.groups) {
-      for (const event of group.events) ensureCell(event.event_type)
+      for (const event of group.events) {
+        const cell = ensureCell(event.event_type)
+        cell.inbox = event.default_inbox ?? true
+        cell.websocket = event.default_websocket ?? true
+        cell.channels = {}
+        cell.scope = 'ALL_ACCESSIBLE'
+        cell.domainId = null
+        cell.projectId = null
+        cell.threshold = ''
+        cell.conditions = {}
+      }
     }
-    for (const cell of Object.values(matrix)) {
-      cell.inbox = false
-      cell.websocket = false
-      cell.channels = {}
-    }
+    // 再用用户已保存的显式行覆盖（包含 enabled=false 的显式退订行）。
     for (const row of subs) {
       const cell = ensureCell(row.event_type)
       cell.scope = row.scope_type
+      cell.domainId = row.domain_id ?? null
+      cell.projectId = row.project_id ?? null
+      cell.conditions = { ...(row.condition_config ?? {}) }
       cell.threshold =
         row.condition_config && typeof row.condition_config.pass_rate_below === 'number'
           ? String(row.condition_config.pass_rate_below)
           : ''
-      if (row.target_kind === 'INBOX' && row.enabled) cell.inbox = true
-      if (row.target_kind === 'WEBSOCKET' && row.enabled) cell.websocket = true
-      if (row.target_kind === 'CHANNEL' && row.channel_id && row.enabled) {
-        cell.channels[row.channel_id] = true
+      if (row.target_kind === 'INBOX') cell.inbox = Boolean(row.enabled)
+      if (row.target_kind === 'WEBSOCKET') cell.websocket = Boolean(row.enabled)
+      if (row.target_kind === 'CHANNEL' && row.channel_id) {
+        cell.channels[row.channel_id] = Boolean(row.enabled)
       }
     }
   } catch (exc) {
@@ -210,30 +252,38 @@ async function saveMatrix(): Promise<void> {
   matrixSaving.value = true
   try {
     const rows: NotificationSubscriptionCell[] = []
-    for (const [eventType, cell] of Object.entries(matrix)) {
-      const condition_config = cell.threshold
-        ? { pass_rate_below: Number(cell.threshold) }
-        : null
-      if (cell.inbox) {
-        rows.push({ target_kind: 'INBOX', event_type: eventType, enabled: true, scope_type: cell.scope, condition_config })
+    const events = (catalog.value?.groups ?? []).flatMap((group) => group.events)
+    for (const event of events) {
+      const cell = ensureCell(event.event_type)
+      if (cell.scope === 'PROJECT' && cell.projectId === null) {
+        toast.error(`请为「${event.display_name}」选择具体项目`)
+        return
       }
-      if (cell.websocket) {
-        rows.push({ target_kind: 'WEBSOCKET', event_type: eventType, enabled: true, scope_type: cell.scope, condition_config })
+      if (cell.scope === 'DOMAIN' && cell.domainId === null) {
+        toast.error(`请为「${event.display_name}」选择具体业务域`)
+        return
       }
-      for (const [channelId, checked] of Object.entries(cell.channels)) {
-        if (checked) {
-          rows.push({
-            target_kind: 'CHANNEL',
-            channel_id: Number(channelId),
-            event_type: eventType,
-            enabled: true,
-            scope_type: cell.scope,
-            condition_config,
-          })
-        }
+      const base = {
+        event_type: event.event_type,
+        scope_type: cell.scope,
+        domain_id: cell.scope === 'DOMAIN' ? cell.domainId : null,
+        project_id: cell.scope === 'PROJECT' ? cell.projectId : null,
+        condition_config: conditionConfigFor(cell, event),
+      }
+      // 完整提交矩阵：未勾选也显式写入 enabled=false，取消勾选才能真正退订。
+      rows.push({ ...base, target_kind: 'INBOX', enabled: cell.inbox })
+      rows.push({ ...base, target_kind: 'WEBSOCKET', enabled: cell.websocket })
+      for (const channel of channelList.value) {
+        rows.push({
+          ...base,
+          target_kind: 'CHANNEL',
+          channel_id: channel.id,
+          enabled: Boolean(cell.channels[channel.id]),
+        })
       }
     }
     await api.notifications.saveMatrix(rows, true)
+    await loadCatalogAndMatrix()
     toast.success('订阅矩阵已保存')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '保存订阅矩阵失败')
@@ -257,6 +307,7 @@ const channelForm = reactive<{
   is_active: true,
   config: {},
 })
+const channelConfigText = reactive<Record<string, string>>({})
 
 const channelTypes = computed<NotificationChannelType[]>(() => catalog.value?.channels ?? [])
 const activeSchema = computed<Record<string, unknown>>(() => {
@@ -278,6 +329,7 @@ function resetChannelForm(): void {
   channelForm.channel_type = channelTypes.value[0]?.channel_type ?? 'GENERIC_WEBHOOK'
   channelForm.is_active = true
   channelForm.config = {}
+  for (const key of Object.keys(channelConfigText)) delete channelConfigText[key]
 }
 
 function editChannel(channel: NotificationChannel): void {
@@ -286,6 +338,14 @@ function editChannel(channel: NotificationChannel): void {
   channelForm.channel_type = channel.channel_type
   channelForm.is_active = channel.is_active
   channelForm.config = { ...channel.config }
+  for (const key of Object.keys(channelConfigText)) delete channelConfigText[key]
+  const plugin = channelTypes.value.find((item) => item.channel_type === channel.channel_type)
+  const props = (plugin?.config_schema?.properties ?? {}) as Record<string, Record<string, unknown>>
+  for (const [key, schema] of Object.entries(props)) {
+    if (schema.type === 'object') {
+      channelConfigText[key] = JSON.stringify(channelForm.config[key] ?? {}, null, 2)
+    }
+  }
 }
 
 function propertyLabel(key: string, schema: Record<string, unknown>): string {
@@ -303,24 +363,53 @@ function propertyType(schema: Record<string, unknown>): string {
   return 'text'
 }
 
+function buildChannelConfig(): Record<string, unknown> | null {
+  const config: Record<string, unknown> = { ...channelForm.config }
+  for (const [key, schema] of Object.entries(schemaProperties.value)) {
+    if (schema.type !== 'object') continue
+    const raw = channelConfigText[key]
+    if (raw === undefined || raw.trim() === '') {
+      config[key] = {}
+      continue
+    }
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        toast.error(`「${propertyLabel(key, schema)}」必须是 JSON 对象`)
+        return null
+      }
+      config[key] = parsed
+    } catch {
+      toast.error(`「${propertyLabel(key, schema)}」不是合法 JSON，请修正后再保存`)
+      return null
+    }
+  }
+  return config
+}
+
 async function saveChannel(): Promise<void> {
   if (!channelForm.name.trim()) {
     toast.error('请填写通道名称')
     return
   }
+  const config = buildChannelConfig()
+  if (config === null) return
   channelSaving.value = true
   try {
-    const payload = {
-      name: channelForm.name,
-      channel_type: channelForm.channel_type,
-      is_active: channelForm.is_active,
-      config: channelForm.config,
-    }
     if (channelEditingId.value !== null) {
-      await api.notifications.updateChannel(channelEditingId.value, payload)
+      await api.notifications.updateChannel(channelEditingId.value, {
+        name: channelForm.name,
+        is_active: channelForm.is_active,
+        config,
+      })
       toast.success('通道已更新')
     } else {
-      await api.notifications.createChannel(payload)
+      await api.notifications.createChannel({
+        name: channelForm.name,
+        channel_type: channelForm.channel_type,
+        is_active: channelForm.is_active,
+        config,
+      })
       toast.success('通道已创建')
     }
     channelList.value = await api.notifications.channels()
@@ -397,6 +486,7 @@ async function changePassword(): Promise<void> {
 }
 
 const categoryOptions = computed(() => catalog.value?.groups ?? [])
+const domainOptions = computed(() => workspace.domains.map((group) => group.domain))
 const projectOptions = computed(() => workspace.domains.flatMap((group) => group.projects))
 
 onMounted(async () => {
@@ -534,7 +624,7 @@ onMounted(async () => {
                   <th class="px-2 py-1">WebSocket</th>
                   <th v-for="channel in channelList" :key="channel.id" class="px-2 py-1">{{ channel.name }}</th>
                   <th class="px-2 py-1">作用域</th>
-                  <th class="px-2 py-1">通过率 &lt; %</th>
+                  <th class="px-2 py-1">条件阈值</th>
                 </tr>
               </thead>
               <tbody>
@@ -565,19 +655,40 @@ onMounted(async () => {
                     />
                   </td>
                   <td class="px-2 py-2">
-                    <select
-                      class="input"
-                      :value="ensureCell(event.event_type).scope"
-                      @change="ensureCell(event.event_type).scope = ($event.target as HTMLSelectElement).value as NotificationScopeType"
-                    >
-                      <option value="ALL_ACCESSIBLE">全部有权限项目</option>
-                      <option value="DOMAIN">指定域</option>
-                      <option value="PROJECT">指定项目</option>
-                      <option value="OWN_ONLY">仅与我相关</option>
-                    </select>
+                    <div class="flex flex-col gap-1">
+                      <select
+                        class="input"
+                        :value="ensureCell(event.event_type).scope"
+                        @change="ensureCell(event.event_type).scope = ($event.target as HTMLSelectElement).value as NotificationScopeType"
+                      >
+                        <option value="ALL_ACCESSIBLE">全部有权限项目</option>
+                        <option value="DOMAIN">指定域</option>
+                        <option value="PROJECT">指定项目</option>
+                        <option value="OWN_ONLY">仅与我相关</option>
+                      </select>
+                      <select
+                        v-if="ensureCell(event.event_type).scope === 'DOMAIN'"
+                        class="input"
+                        :value="ensureCell(event.event_type).domainId ?? ''"
+                        @change="ensureCell(event.event_type).domainId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
+                      >
+                        <option value="">请选择业务域</option>
+                        <option v-for="domain in domainOptions" :key="domain.id" :value="domain.id">{{ domain.name }}</option>
+                      </select>
+                      <select
+                        v-if="ensureCell(event.event_type).scope === 'PROJECT'"
+                        class="input"
+                        :value="ensureCell(event.event_type).projectId ?? ''"
+                        @change="ensureCell(event.event_type).projectId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
+                      >
+                        <option value="">请选择项目</option>
+                        <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }}</option>
+                      </select>
+                    </div>
                   </td>
                   <td class="px-2 py-2">
                     <input
+                      v-if="supportsThreshold(event)"
                       class="input w-24"
                       type="number"
                       min="0"
@@ -586,6 +697,7 @@ onMounted(async () => {
                       :value="ensureCell(event.event_type).threshold"
                       @input="ensureCell(event.event_type).threshold = ($event.target as HTMLInputElement).value"
                     />
+                    <span v-else class="text-[11px] text-slate-400">不适用</span>
                   </td>
                 </tr>
               </tbody>
@@ -627,7 +739,12 @@ onMounted(async () => {
         <div class="mt-3 space-y-2">
           <label class="block text-[11px] text-slate-500">
             通道类型
-            <select v-model="channelForm.channel_type" class="input mt-1 w-full" @change="channelForm.config = {}">
+            <select
+              v-model="channelForm.channel_type"
+              class="input mt-1 w-full"
+              :disabled="channelEditingId !== null"
+              @change="channelForm.config = {}"
+            >
               <option v-for="type in channelTypes" :key="type.channel_type" :value="type.channel_type">{{ type.display_name }}</option>
             </select>
           </label>
@@ -644,8 +761,8 @@ onMounted(async () => {
               v-if="schema.type === 'object'"
               class="input mt-1 w-full font-mono"
               rows="3"
-              :value="typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2)"
-              @input="channelForm.config[key] = ($event.target as HTMLTextAreaElement).value"
+              :value="channelConfigText[key] ?? (typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2))"
+              @input="channelConfigText[key] = ($event.target as HTMLTextAreaElement).value"
             ></textarea>
             <input
               v-else

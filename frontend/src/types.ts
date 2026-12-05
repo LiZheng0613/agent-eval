@@ -2469,6 +2469,8 @@ export interface NotificationEventCatalogItem {
   required_permission: string
   scope: string
   default_level: string
+  default_inbox: boolean
+  default_websocket: boolean
   suggested_tools: string[]
   suggested_prompt: string | null
 }
@@ -2496,6 +2498,8 @@ export interface NotificationSubscription {
   domain_id: number | null
   project_id: number | null
   condition_config: Record<string, unknown> | null
+  default_inbox?: boolean
+  default_websocket?: boolean
 }
 
 export interface NotificationSubscriptionCell {
