@@ -10,7 +10,7 @@ from mcp.types import ToolAnnotations
 from billing_qa.mcp.client import InternalBackendClient
 from billing_qa.mcp.formatter import mask_payload, pagination, resource_ref, web_url
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded, page_params, require
+from billing_qa.mcp.tools import guarded, page_params, project_scope, require
 
 _MANAGE = ToolAnnotations(
     readOnlyHint=False,
@@ -36,6 +36,13 @@ async def manage_caliber(
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
+    if action in {"impact", "fork", "publish_to_domain", "request_publish", "sync"}:
+        from billing_qa.mcp.tools.infra import _l2_action
+
+        cid = int(require(caliber_id, f"{action} 需要 caliber_id"))
+        return await _l2_action(
+            client, base_path="/calibers", asset_id=cid, action=action, payload=payload
+        )
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
         data = await client.request_json(
@@ -209,6 +216,25 @@ async def capability_and_datasource(
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
+    if action in {"impact", "fork", "publish_to_domain", "request_publish", "sync"}:
+        from billing_qa.mcp.tools.infra import _l2_action
+
+        if source_id is not None:
+            return await _l2_action(
+                client,
+                base_path="/data-sources",
+                asset_id=int(source_id),
+                action=action,
+                payload=payload,
+            )
+        cid = int(require(capability_id, "需要 source_id 或 capability_id"))
+        return await _l2_action(
+            client,
+            base_path="/capabilities",
+            asset_id=cid,
+            action=action,
+            payload=payload,
+        )
     safe_page, safe_size = page_params(page, page_size, max_page_size=50)
     if action == "list_sources":
         data = await client.request_json(
@@ -423,26 +449,40 @@ async def manage_grader(
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     @mcp.tool(name="manage_caliber", title="业务口径字典管理", annotations=_MANAGE)
     async def manage_caliber_tool(
-        action: Literal["list", "get", "create", "update", "delete"],
+        action: Literal[
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "impact",
+            "fork",
+            "publish_to_domain",
+            "request_publish",
+            "sync",
+        ],
         caliber_id: int | None = None,
         payload: dict[str, Any] | None = None,
         keyword: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """完整增删改查业务口径字典。"""
-        return await guarded(
-            lambda: manage_caliber(
-                client,
-                action=action,
-                caliber_id=caliber_id,
-                payload=payload,
-                keyword=keyword,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="口径管理操作",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_caliber(
+                    client,
+                    action=action,
+                    caliber_id=caliber_id,
+                    payload=payload,
+                    keyword=keyword,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="口径管理操作")
 
     @mcp.tool(
         name="manage_candidate", title="候选用例池分诊与转正", annotations=_BENIGN
@@ -491,6 +531,11 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "delete_capability",
             "execute_evidence",
             "list_gold_queries",
+            "impact",
+            "fork",
+            "publish_to_domain",
+            "request_publish",
+            "sync",
         ],
         source_id: int | None = None,
         capability_id: int | None = None,
@@ -502,25 +547,28 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         is_active: bool | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """覆盖数据源探活/管理、取数能力管理、执行取证与查询取证记录。"""
-        return await guarded(
-            lambda: capability_and_datasource(
-                client,
-                action=action,
-                source_id=source_id,
-                capability_id=capability_id,
-                case_id=case_id,
-                environment_id=environment_id,
-                payload=payload,
-                keyword=keyword,
-                status=status,
-                is_active=is_active,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="数据源/取数能力操作",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await capability_and_datasource(
+                    client,
+                    action=action,
+                    source_id=source_id,
+                    capability_id=capability_id,
+                    case_id=case_id,
+                    environment_id=environment_id,
+                    payload=payload,
+                    keyword=keyword,
+                    status=status,
+                    is_active=is_active,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="数据源/取数能力操作")
 
     @mcp.tool(
         name="manage_grader", title="判分器变异集与自检", annotations=_BENIGN

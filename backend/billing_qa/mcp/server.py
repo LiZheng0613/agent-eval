@@ -36,13 +36,14 @@ from billing_qa.core.context import (
     mcp_actor_id_var,
     mcp_project_id_var,
     mcp_scopes_var,
+    mcp_token_scope_type_var,
     mcp_token_var,
 )
 from billing_qa.core.logging import get_logger
 from billing_qa.mcp.client import InternalBackendClient
 from billing_qa.mcp.prompts import register_prompts
 from billing_qa.mcp.resources import register_resources
-from billing_qa.mcp.tools import register_all_tools
+from billing_qa.mcp.tools import filter_tools_for_token, register_all_tools
 
 logger = get_logger(__name__)
 
@@ -87,7 +88,19 @@ def create_mcp_server(app: FastAPI) -> _McpState:
     register_all_tools(mcp, client)
     register_resources(mcp, client)
     register_prompts(mcp)
+    _install_dynamic_tool_filter(mcp)
     return _McpState(mcp=mcp, client=client)
+
+
+def _install_dynamic_tool_filter(mcp: FastMCP) -> None:
+    """ARCH-007 §6.2：``tools/list`` 按令牌类型与 PAT scopes 动态裁剪。"""
+    original = mcp.list_tools
+
+    async def _filtered_list_tools():
+        return filter_tools_for_token(await original())
+
+    # FastMCP 在 __init__ 中已用 bound method 注册 handler；这里替换为过滤版本。
+    mcp._mcp_server.list_tools()(_filtered_list_tools)
 
 
 def install_origin_guard(app: FastAPI) -> None:
@@ -134,7 +147,7 @@ def install_origin_guard(app: FastAPI) -> None:
                             "message": "令牌无效、已过期、已吊销或持有人已失效",
                         },
                     )
-                _user_id, project_id, scopes, _scope_type = info
+                _user_id, project_id, scopes, scope_type = info
                 if project_id is None:
                     # USER / GLOBAL 令牌：目标项目由调用方通过 X-Project-Id / X-Project-Code 指定，
                     # 后端按实时三层 RBAC 校验（未授权领域 403）。
@@ -150,15 +163,45 @@ def install_origin_guard(app: FastAPI) -> None:
                             project_id = await _db.scalar(
                                 select(_Project.id).where(_Project.code == raw_code)
                             )
+                else:
+                    # PROJECT 令牌锁死单项目：任何跨项目 Header 立即拒绝（SEC-05）。
+                    raw_pid = (request.headers.get("x-project-id") or "").strip()
+                    raw_code = (request.headers.get("x-project-code") or "").strip()
+                    if raw_pid and (not raw_pid.isdigit() or int(raw_pid) != int(project_id)):
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "code": "MCP_PROJECT_LOCKED",
+                                "message": "PROJECT 级令牌已锁定绑定项目，禁止跨项目访问",
+                            },
+                        )
+                    if raw_code:
+                        from billing_qa.db.session import SessionLocal as _SessionLocal
+                        from billing_qa.models.workspace import Project as _Project
+
+                        async with _SessionLocal() as _db:
+                            code_project_id = await _db.scalar(
+                                select(_Project.id).where(_Project.code == raw_code)
+                            )
+                        if code_project_id != project_id:
+                            return JSONResponse(
+                                status_code=403,
+                                content={
+                                    "code": "MCP_PROJECT_LOCKED",
+                                    "message": "PROJECT 级令牌已锁定绑定项目，禁止跨项目访问",
+                                },
+                            )
                 tokens = (
                     mcp_token_var.set(provided),
                     mcp_project_id_var.set(project_id),
                     mcp_scopes_var.set(scopes),
                     mcp_actor_id_var.set(int(_user_id)),
+                    mcp_token_scope_type_var.set(scope_type),
                 )
                 try:
                     return await call_next(request)
                 finally:
+                    mcp_token_scope_type_var.reset(tokens[4])
                     mcp_actor_id_var.reset(tokens[3])
                     mcp_scopes_var.reset(tokens[2])
                     mcp_project_id_var.reset(tokens[1])

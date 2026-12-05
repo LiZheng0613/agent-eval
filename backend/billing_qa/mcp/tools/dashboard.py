@@ -1,8 +1,9 @@
-"""域 1：大盘观测、统计与通知（4 个工具）。"""
+"""域 1：大盘观测、个人上下文与通知（ARCH-007 增强）。"""
 
 from __future__ import annotations
 
 import asyncio
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -14,7 +15,7 @@ from billing_qa.mcp.formatter import (
     web_url,
 )
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded
+from billing_qa.mcp.tools import guarded, project_scope, require
 
 _READ = ToolAnnotations(
     readOnlyHint=True,
@@ -22,6 +23,34 @@ _READ = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=False,
 )
+_MANAGE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+
+
+def _compact_notification(item: dict[str, Any]) -> dict[str, Any]:
+    hint = item.get("agent_hint") if isinstance(item.get("agent_hint"), dict) else {}
+    return {
+        "id": item.get("id"),
+        "title": item.get("title"),
+        "level": item.get("level"),
+        "event_type": item.get("event_type"),
+        "project_code": item.get("project_code"),
+        "resource": item.get("resource_type"),
+        "resource_id": item.get("resource_id"),
+        "read_at": item.get("read_at"),
+        "created_at": item.get("created_at"),
+        "agent_hint": {
+            "project_id": hint.get("project_id"),
+            "resource_type": hint.get("resource_type"),
+            "resource_id": hint.get("resource_id"),
+            "suggested_tools": hint.get("suggested_tools"),
+            "suggested_prompt": hint.get("suggested_prompt"),
+        },
+    }
 
 
 async def dashboard_overview(
@@ -129,21 +158,183 @@ async def fact_stats(
     )
 
 
-async def notifications(
-    client: InternalBackendClient, *, limit: int = 20
-) -> McpToolResult:
-    # 后端 /notifications 的 limit 上限为 20，这里做收敛避免 422。
-    safe_limit = max(1, min(int(limit), 20))
-    items = await client.request_json(
-        "GET", "/notifications", params={"limit": safe_limit}
+async def get_my_context(client: InternalBackendClient) -> McpToolResult:
+    """当前身份、令牌作用域与可切换项目清单（外部 Agent 连接后的第一步）。"""
+    from billing_qa.core.context import (
+        mcp_project_id_var,
+        mcp_scopes_var,
+        mcp_token_scope_type_var,
     )
-    rows = items if isinstance(items, list) else []
+
+    me, workspaces = await asyncio.gather(
+        client.request_json("GET", "/auth/me"),
+        client.request_json("GET", "/workspaces/my"),
+    )
+    projects: list[dict[str, Any]] = []
+    if isinstance(workspaces, dict):
+        for domain in workspaces.get("domains") or []:
+            for project in domain.get("projects") or []:
+                projects.append(
+                    {
+                        "id": project.get("id"),
+                        "code": project.get("code"),
+                        "name": project.get("name"),
+                        "stage": project.get("stage"),
+                        "domain_id": domain.get("id"),
+                        "domain_code": domain.get("code"),
+                        "role": project.get("role"),
+                    }
+                )
     return McpToolResult(
-        summary=f"当前共返回 {len(rows)} 条系统通知",
-        data={"items": rows},
-        web_url=web_url("/"),
-        hints=["通知含任务熔断、环境探活失败等告警，建议优先处理高等级项"],
+        summary=(
+            f"当前身份 {me.get('username') if isinstance(me, dict) else ''}，"
+            f"可切换 {len(projects)} 个项目"
+        ),
+        data={
+            "user": me,
+            "token": {
+                "scope_type": mcp_token_scope_type_var.get(),
+                "scopes": sorted(mcp_scopes_var.get() or []),
+                "bound_project_id": mcp_project_id_var.get(),
+            },
+            "projects": projects,
+        },
+        resource_links=[
+            resource_ref("billing-qa://me/projects", "我的项目清单"),
+            resource_ref("billing-qa://me/inbox", "我的通知收件箱"),
+        ],
+        hints=[
+            "调用项目级工具时可传 project_id / project_code 单次切换；PROJECT 令牌不可跨项目",
+        ],
     )
+
+
+async def manage_notifications_impl(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    delivery_id: int | None = None,
+    channel_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+    project_id: int | None = None,
+    category: str | None = None,
+    unread_only: bool = False,
+    since_id: int | None = None,
+    limit: int = 20,
+    compact: bool = False,
+) -> McpToolResult:
+    safe_limit = max(1, min(int(limit), 50))
+    if action == "inbox":
+        data = await client.request_json(
+            "GET",
+            "/notifications",
+            params={
+                "project_id": project_id,
+                "category": category,
+                "unread_only": unread_only,
+                "since_id": since_id,
+                "limit": safe_limit,
+            },
+        )
+        items = data.get("items", []) if isinstance(data, dict) else []
+        if compact:
+            items = [_compact_notification(item) for item in items]
+        return McpToolResult(
+            summary=f"当前返回 {len(items)} 条通知，未读 {data.get('unread_count', 0) if isinstance(data, dict) else 0} 条",
+            data={
+                "items": items,
+                "unread_count": data.get("unread_count", 0) if isinstance(data, dict) else 0,
+                "since_id": since_id,
+            },
+            web_url=web_url("/me"),
+        )
+    if action == "mark_read":
+        did = int(require(delivery_id, "需要 delivery_id"))
+        data = await client.request_json("POST", f"/notifications/{did}/read")
+        return McpToolResult(summary=f"已标记通知 #{did} 已读", data=data)
+    if action == "mark_all_read":
+        data = await client.request_json("POST", "/notifications/read-all")
+        return McpToolResult(summary="已全部标记已读", data=data)
+    if action == "catalog":
+        data = await client.request_json("GET", "/notifications/catalog")
+        return McpToolResult(
+            summary="已返回通知事件目录、通道类型与条件规则 Schema",
+            data=data,
+            web_url=web_url("/me"),
+        )
+    if action == "get_preferences":
+        data = await client.request_json("GET", "/notifications/preferences")
+        return McpToolResult(summary="已返回本人通知总开关", data=data)
+    if action == "update_preferences":
+        data = await client.request_json(
+            "PUT", "/notifications/preferences", json_body=dict(payload or {})
+        )
+        return McpToolResult(summary="已更新本人通知总开关", data=data)
+    if action == "list_channels":
+        data = await client.request_json("GET", "/notifications/channels")
+        return McpToolResult(
+            summary=f"返回 {len(data) if isinstance(data, list) else 0} 个外部接收通道",
+            data={"items": data if isinstance(data, list) else []},
+        )
+    if action == "get_matrix":
+        data = await client.request_json("GET", "/notifications/subscriptions")
+        return McpToolResult(
+            summary=f"返回 {len(data) if isinstance(data, list) else 0} 条订阅矩阵单元格",
+            data={"items": data if isinstance(data, list) else []},
+        )
+    if action == "upsert_matrix":
+        data = await client.request_json(
+            "PUT",
+            "/notifications/subscriptions/matrix",
+            json_body=dict(payload or {}),
+        )
+        return McpToolResult(
+            summary="已保存本人订阅矩阵",
+            data={"items": data if isinstance(data, list) else []},
+        )
+    if action == "test_channel":
+        cid = int(require(channel_id, "需要 channel_id"))
+        data = await client.request_json(
+            "POST", f"/notifications/channels/{cid}/test"
+        )
+        return McpToolResult(summary=f"已测试外部通道 #{cid}", data=data)
+    raise ValueError(f"未知的 manage_notifications action: {action}")
+
+
+async def notifications(
+    client: InternalBackendClient,
+    *,
+    limit: int = 20,
+    project_id: int | None = None,
+    category: str | None = None,
+    unread_only: bool = False,
+    since_id: int | None = None,
+    compact: bool = False,
+) -> McpToolResult:
+    return await manage_notifications_impl(
+        client,
+        action="inbox",
+        project_id=project_id,
+        category=category,
+        unread_only=unread_only,
+        since_id=since_id,
+        limit=limit,
+        compact=compact,
+    )
+
+
+NotificationsAction = Literal[
+    "inbox",
+    "mark_read",
+    "mark_all_read",
+    "catalog",
+    "get_preferences",
+    "update_preferences",
+    "list_channels",
+    "get_matrix",
+    "upsert_matrix",
+    "test_channel",
+]
 
 
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
@@ -153,27 +344,37 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         annotations=_READ,
     )
     async def get_dashboard_overview(
-        hours: int = 24, days: int = 7, all_time: bool = False
+        hours: int = 24,
+        days: int = 7,
+        all_time: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """一键汇总执行通过率、趋势、契约事实与数据集分布。"""
-        return await guarded(
-            lambda: dashboard_overview(
-                client, hours=hours, days=days, all_time=all_time
-            ),
-            summary="获取质量大盘",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await dashboard_overview(
+                    client, hours=hours, days=days, all_time=all_time
+                )
+
+        return await guarded(_run, summary="获取质量大盘")
 
     @mcp.tool(
         name="compare_environments",
         title="跨环境质量对比",
         annotations=_READ,
     )
-    async def compare_environments(days: int = 7) -> McpToolResult:
+    async def compare_environments(
+        days: int = 7,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
         """按执行环境横向对比通过率、TTFT、P95 与 Token 消耗。"""
-        return await guarded(
-            lambda: environment_comparison(client, days=days),
-            summary="获取跨环境对比",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await environment_comparison(client, days=days)
+
+        return await guarded(_run, summary="获取跨环境对比")
 
     @mcp.tool(
         name="get_fact_stats",
@@ -186,18 +387,65 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         until: str | None = None,
         all_time: bool = False,
         limit: int = 30,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """展示通过率最低的前 limit 条契约事实及总数。"""
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await fact_stats(
+                    client,
+                    case_id=case_id,
+                    since=since,
+                    until=until,
+                    all_time=all_time,
+                    limit=limit,
+                )
+
+        return await guarded(_run, summary="获取事实级统计")
+
+    @mcp.tool(
+        name="get_my_context",
+        title="我的身份与可切换项目",
+        annotations=_READ,
+    )
+    async def get_my_context_tool() -> McpToolResult:
+        """返回当前用户、令牌类型 / scopes 与可切换项目清单（只读自检）。"""
+        return await guarded(lambda: get_my_context(client), summary="获取个人上下文")
+
+    @mcp.tool(
+        name="manage_notifications",
+        title="个人通知与订阅管理",
+        annotations=_MANAGE,
+    )
+    async def manage_notifications(
+        action: NotificationsAction,
+        delivery_id: int | None = None,
+        channel_id: int | None = None,
+        payload: dict[str, Any] | None = None,
+        project_id: int | None = None,
+        category: str | None = None,
+        unread_only: bool = False,
+        since_id: int | None = None,
+        limit: int = 20,
+        compact: bool = False,
+    ) -> McpToolResult:
+        """收件箱、已读回执、目录、总开关、外部通道与订阅矩阵。"""
         return await guarded(
-            lambda: fact_stats(
+            lambda: manage_notifications_impl(
                 client,
-                case_id=case_id,
-                since=since,
-                until=until,
-                all_time=all_time,
+                action=action,
+                delivery_id=delivery_id,
+                channel_id=channel_id,
+                payload=payload,
+                project_id=project_id,
+                category=category,
+                unread_only=unread_only,
+                since_id=since_id,
                 limit=limit,
+                compact=compact,
             ),
-            summary="获取事实级统计",
+            summary="个人通知管理",
         )
 
     @mcp.tool(
@@ -205,9 +453,35 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         title="查看系统通知",
         annotations=_READ,
     )
-    async def list_notifications(limit: int = 20) -> McpToolResult:
-        """查看平台统一告警与状态通知。"""
+    async def list_notifications(
+        limit: int = 20,
+        project_id: int | None = None,
+        category: str | None = None,
+        unread_only: bool = False,
+        since_id: int | None = None,
+        compact: bool = False,
+    ) -> McpToolResult:
+        """查看平台统一告警、任务终态与流转通知。"""
         return await guarded(
-            lambda: notifications(client, limit=limit),
+            lambda: notifications(
+                client,
+                limit=limit,
+                project_id=project_id,
+                category=category,
+                unread_only=unread_only,
+                since_id=since_id,
+                compact=compact,
+            ),
             summary="获取系统通知",
         )
+
+
+__all__ = [
+    "dashboard_overview",
+    "environment_comparison",
+    "fact_stats",
+    "get_my_context",
+    "manage_notifications_impl",
+    "notifications",
+    "register",
+]

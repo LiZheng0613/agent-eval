@@ -25,7 +25,13 @@ from typing import Any
 import httpx
 
 from billing_qa.core.config import settings
-from billing_qa.core.context import mcp_project_id_var, mcp_token_var
+from billing_qa.core.context import (
+    mcp_project_code_override_var,
+    mcp_project_id_var,
+    mcp_project_override_var,
+    mcp_token_scope_type_var,
+    mcp_token_var,
+)
 
 # 进程内调用的虚拟主机名，仅用于 httpx 组装 URL，不会发起真实网络请求。
 _INTERNAL_BASE_URL = "http://mcp-internal"
@@ -236,7 +242,18 @@ class InternalBackendClient:
         """
         headers: dict[str, str] = {}
         pat = mcp_token_var.get()
+        scope_type = (mcp_token_scope_type_var.get() or "").upper()
+        override_id = mcp_project_override_var.get()
+        override_code = mcp_project_code_override_var.get()
         project_id = mcp_project_id_var.get()
+        if override_id is not None:
+            if scope_type == "PROJECT" and int(override_id) != int(project_id or -1):
+                raise BackendError(
+                    403,
+                    "MCP_PROJECT_LOCKED",
+                    "PROJECT 级令牌已锁定绑定项目，禁止通过 project_id 切换项目",
+                )
+            project_id = int(override_id)
         if pat:
             is_global = pat.startswith("bqb_adm_")
             # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
@@ -258,11 +275,15 @@ class InternalBackendClient:
             headers["Authorization"] = f"Bearer {pat}"
             if project_id is not None:
                 headers["X-Project-Id"] = str(project_id)
+            elif override_code:
+                headers["X-Project-Code"] = str(override_code)
             return headers, pat, ""
         token = await self.login()
         headers["Authorization"] = f"Bearer {token}"
         if project_id is not None:
             headers["X-Project-Id"] = str(project_id)
+        elif override_code:
+            headers["X-Project-Code"] = str(override_code)
         return headers, None, token
 
     async def _request(
