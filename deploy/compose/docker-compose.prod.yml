@@ -78,6 +78,8 @@ services:
       - /tmp:size=64m,mode=1777
       - /var/cache/nginx:size=64m,mode=1777
       - /etc/nginx/conf.d:size=4m,mode=1777
+      - /var/log/nginx:size=32m,mode=1777
+      - /var/run:size=8m,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop:

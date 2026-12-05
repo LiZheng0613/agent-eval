@@ -335,6 +335,69 @@ async def test_k8s_postgres_valkey_versions_and_volume_paths() -> None:
     assert "valkey-server" in " ".join(valkey_container["args"])
 
 
+async def test_k8s_postgres_alpine_uid_and_pgdata_are_runtime_safe() -> None:
+    """postgres:18-alpine 的 postgres 用户为 UID/GID 70，只读根文件系统下不得用 999。"""
+    documents = _load_k8s_documents()
+    postgres = next(
+        document
+        for document in documents
+        if document.get("kind") == "StatefulSet"
+        and document["metadata"]["name"] == "postgres"
+    )
+    pod_spec = postgres["spec"]["template"]["spec"]
+    pod_security = pod_spec["securityContext"]
+    assert pod_security["runAsUser"] == 70
+    assert pod_security["runAsGroup"] == 70
+    assert pod_security["fsGroup"] == 70
+
+    container = pod_spec["containers"][0]
+    assert container["image"] == "postgres:18-alpine"
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    assert env["PGDATA"] == "/var/lib/postgresql/18/docker"
+    mounts = {item["mountPath"] for item in container["volumeMounts"]}
+    assert "/var/lib/postgresql" in mounts
+    assert "/var/lib/postgresql/data" not in mounts
+
+
+async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
+    """Nginx 只读根文件系统下，日志/缓存/配置/运行目录必须显式可写。"""
+    documents = _load_k8s_documents()
+    frontend = next(
+        document
+        for document in documents
+        if document.get("kind") == "Deployment"
+        and document["metadata"]["name"] == "frontend"
+    )
+    pod_spec = frontend["spec"]["template"]["spec"]
+    container = pod_spec["containers"][0]
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+
+    volume_mounts = {item["mountPath"]: item["name"] for item in container["volumeMounts"]}
+    for required in (
+        "/etc/nginx/conf.d",
+        "/var/cache/nginx",
+        "/var/run",
+        "/var/log/nginx",
+        "/tmp",
+    ):
+        assert required in volume_mounts, f"frontend 缺少可写挂载 {required}"
+    volumes = {item["name"]: item for item in pod_spec["volumes"]}
+    for volume_name in volume_mounts.values():
+        assert "emptyDir" in volumes[volume_name], volume_name
+
+    prod = (
+        _REPO_ROOT / "deploy" / "compose" / "docker-compose.prod.yml"
+    ).read_text(encoding="utf-8")
+    for tmpfs in (
+        "/tmp:size=64m,mode=1777",
+        "/var/cache/nginx:size=64m,mode=1777",
+        "/etc/nginx/conf.d:size=4m,mode=1777",
+        "/var/log/nginx:size=32m,mode=1777",
+        "/var/run:size=8m,mode=1777",
+    ):
+        assert tmpfs in prod, f"生产 compose frontend.tmpfs 缺少 {tmpfs}"
+
+
 async def test_container_images_and_python_baseline_are_upgraded() -> None:
     backend_dockerfile = (_REPO_ROOT / "backend" / "Dockerfile").read_text(
         encoding="utf-8"
