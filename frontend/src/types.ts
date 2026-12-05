@@ -210,6 +210,8 @@ export interface EnvDebugChatPayload {
   case_id: number
   /** 调试消息内容，留空则使用用例配置的提问 */
   query?: string | null
+  /** 临时调试变量（如 ToC 临时测试账号 username/password），不写回环境 */
+  debug_variables?: Record<string, string> | null
 }
 
 export interface EnvDebugChatResult {
@@ -243,6 +245,136 @@ export interface PreHookConfig {
   token_jsonpath: string
   token_var: string
   cache_seconds: number
+}
+
+// ------------------------------------------------------ ARCH-006 多步鉴权链
+export type ExtractSource = 'body' | 'header' | 'cookie'
+
+export interface ExtractRule {
+  source: ExtractSource
+  expr: string
+  required?: boolean
+}
+
+export interface PreHookStep {
+  step_id: string
+  name?: string
+  enabled?: boolean
+  /** Jinja2 布尔表达式：为真时跳过该步（如用例直传 auth_token 时跳过登录） */
+  skip_if?: string | null
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  /** 可选独立底座地址（登录中心与 Agent 网关不同域） */
+  base_url?: string | null
+  path: string
+  headers: Record<string, string>
+  cookies: Record<string, string>
+  /** 跨主机 Set-Cookie 桥接开关 */
+  forward_cookies_across_hosts?: boolean
+  body?: unknown
+  extract: Record<string, string | ExtractRule>
+  token_jsonpath?: string | null
+  token_var?: string
+}
+
+// ------------------------------------------------------ ARCH-006 外部底座
+export type TelemetryStatus = 'NONE' | 'PENDING' | 'PARTIAL' | 'ENRICHED' | 'FAILED'
+export type TelemetryTrackStatus = 'READY' | 'PENDING' | 'MISSING' | 'ERROR'
+export type DataQueryEngine = 'SQL' | 'CYPHER' | 'OTHER'
+
+export interface DataQueryTrace {
+  seq: number
+  engine: DataQueryEngine
+  tool_name: string
+  statement: string
+  datasource?: string | null
+  params?: Record<string, unknown> | unknown[] | null
+  status?: 'SUCCESS' | 'ERROR'
+  latency_ms?: number | null
+  row_count?: number | null
+  columns?: string[] | null
+  rows?: unknown[] | null
+  raw_result?: unknown
+  error_message?: string | null
+}
+
+export interface TelemetryStepNode {
+  node_id: string
+  kind: string
+  name: string
+  parent_id?: string | null
+  status?: string
+  latency_ms?: number | null
+  hidden?: boolean
+  input_data?: unknown
+  output_data?: unknown
+  raw?: Record<string, unknown> | null
+}
+
+export interface TelemetryTrack {
+  track_key: string
+  track_label: string
+  status: TelemetryTrackStatus
+  model_thinking?: string | null
+  data_queries: DataQueryTrace[]
+  nodes: TelemetryStepNode[]
+  trace_url?: string | null
+  raw_payload?: Record<string, unknown> | null
+}
+
+export type TelemetryTracks = Record<string, TelemetryTrack>
+
+export interface TelemetryProvider extends CollaborationFields {
+  id: number
+  project_id: number | null
+  domain_id: number | null
+  scope_type: AssetScope
+  code: string
+  name: string
+  provider_type: string
+  base_url: string
+  auth_config: Record<string, unknown> | null
+  sync_timeout_seconds: number
+  async_retry_delays: number[] | null
+  collector_config: Record<string, unknown> | null
+  is_active: boolean
+  version: number
+  created_at: string
+  updated_at: string
+}
+
+export interface TelemetryProviderPayload {
+  code?: string
+  name?: string
+  scope?: AssetScope
+  provider_type?: string
+  base_url?: string
+  auth_config?: Record<string, unknown> | null
+  sync_timeout_seconds?: number
+  async_retry_delays?: number[] | null
+  collector_config?: Record<string, unknown> | null
+  is_active?: boolean
+}
+
+export interface TelemetryProviderType {
+  provider_type: string
+  display_name: string
+  config_schema: Record<string, unknown>
+}
+
+export interface TelemetryProbePayload {
+  provider_id?: number | null
+  provider_type?: string | null
+  base_url?: string | null
+  auth_config?: Record<string, unknown> | null
+  collector_config?: Record<string, unknown> | null
+  health_path?: string | null
+}
+
+export interface TelemetryProbeResult {
+  ok: boolean
+  message: string
+  provider_type: string
+  latency_ms: number | null
 }
 
 /** 条件解析规则：按序求值，首个产出非空值的规则生效（if / elif / else） */
@@ -323,6 +455,12 @@ export interface Environment {
   is_stream: boolean
   extractors: Record<string, ExtractorValue> | null
   pre_hook: PreHookConfig | null
+  /** ARCH-006：有序多步前置鉴权链（为空时兼容单步 pre_hook） */
+  pre_hooks?: PreHookStep[] | null
+  /** ARCH-006：主对话显式 Cookie 模板 */
+  cookies_template?: Record<string, string> | null
+  telemetry_provider_id?: number | null
+  telemetry_binding?: Record<string, unknown> | null
   basic_auth: BasicAuthOut | null
   mtls: MtlsAuthOut | null
   session_mode: SessionMode
@@ -362,6 +500,10 @@ export interface EnvironmentPayload {
   is_stream?: boolean
   extractors?: Record<string, ExtractorValue> | null
   pre_hook?: PreHookConfig | null
+  pre_hooks?: PreHookStep[] | null
+  cookies_template?: Record<string, string> | null
+  telemetry_provider_id?: number | null
+  telemetry_binding?: Record<string, unknown> | null
   basic_auth?: BasicAuthInput | null
   mtls?: MtlsAuthInput | null
   session_mode?: SessionMode
@@ -1446,6 +1588,8 @@ export interface TurnTrace {
   simulator_prompt_tokens: number
   simulator_completion_tokens: number
   created_at: string
+  /** ARCH-006：外部底座多轨调用链（冷盘解压后返回） */
+  telemetry_tracks?: TelemetryTracks | null
   /** 可选的轮次级判分：当前后端多轮执行不落库，缺失时前端如实降级为 — */
   judge_score?: number | null
   dimension_scores?: Record<string, number> | null
@@ -1504,6 +1648,10 @@ export interface ExecutionListItem {
   marked_at?: string | null
   started_at: string
   finished_at: string | null
+  /** ARCH-006：外部底座异步回填状态 */
+  telemetry_status?: TelemetryStatus
+  telemetry_attempts?: number
+  telemetry_next_retry_at?: string | null
 }
 
 export interface ExecutionAnnotationPayload {
@@ -1654,6 +1802,8 @@ export interface ExecutionDetail extends ExecutionListItem {
   /** 失败追问自检结果（status / trigger / skip_reason / prompt / conclusion…） */
   self_check?: SelfCheckResult | null
   raw_request_response: Array<Record<string, unknown>>
+  /** ARCH-006：冷盘根键 telemetry（错误摘要 / 轨道元数据） */
+  telemetry?: Record<string, unknown> | null
 }
 
 /** ExecutionRecord.self_check JSON 的前端结构 */
