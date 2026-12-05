@@ -4,6 +4,7 @@ import { createPinia } from 'pinia'
 
 import TurnBubble from '../../src/views/components/case-trace/TurnBubble.vue'
 import TurnDrawer from '../../src/views/components/case-trace/TurnDrawer.vue'
+import EnvironmentAuthPipelineEditor from '../../src/views/components/EnvironmentAuthPipelineEditor.vue'
 
 const telemetryTracks = {
   session_sync: {
@@ -411,5 +412,54 @@ describe('ARCH-006 Trace components', () => {
     const buttons = wrapper.findAll('.track-btn')
     await buttons[buttons.length - 1].trigger('click')
     expect(wrapper.text()).toContain('SELECT 1')
+  })
+
+  it('P2-18 EnvironmentAuthPipelineEditor 删除中间步骤后新增不重复且草稿不串位', async () => {
+    const steps = ['login', 'create_conv', 'chat'].map((stepId, index) => ({
+      step_id: `step_${index + 1}`,
+      name: stepId,
+      enabled: true,
+      skip_if: null,
+      method: 'POST' as const,
+      base_url: null,
+      path: '/',
+      headers: {},
+      cookies: {},
+      forward_cookies_across_hosts: true,
+      body: null,
+      extract: {},
+    }))
+    const wrapper = mount(EnvironmentAuthPipelineEditor, {
+      props: { modelValue: steps },
+    })
+
+    // 第二个步骤的 headers 草稿保持非法 JSON（不提交），验证结构变更后仍绑定原步骤。
+    const textareas = wrapper.findAll('textarea')
+    await textareas[4].setValue('not-json-draft')
+
+    const deleteButtons = wrapper.findAll('button.mini.danger')
+    await deleteButtons[0].trigger('click')
+    let emitted = wrapper.emitted('update:modelValue')
+    expect(emitted).toBeTruthy()
+    let nextSteps = (emitted?.[emitted.length - 1]?.[0] ?? []) as typeof steps
+    expect(nextSteps.map((step) => step.name)).toEqual(['create_conv', 'chat'])
+    await wrapper.setProps({ modelValue: nextSteps })
+
+    // 草稿仍属于 create_conv（现在位于首行），没有因删除中间步骤串到其他步骤。
+    const afterDeleteTextareas = wrapper.findAll('textarea')
+    expect((afterDeleteTextareas[0].element as HTMLTextAreaElement).value).toBe(
+      'not-json-draft',
+    )
+
+    const addButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('添加步骤'))
+    expect(addButton).toBeTruthy()
+    await addButton!.trigger('click')
+    emitted = wrapper.emitted('update:modelValue')
+    nextSteps = (emitted?.[emitted.length - 1]?.[0] ?? []) as typeof steps
+    const stepIds = nextSteps.map((step) => step.step_id)
+    expect(new Set(stepIds).size).toBe(stepIds.length)
+    expect(stepIds).toContain('step_4')
   })
 })

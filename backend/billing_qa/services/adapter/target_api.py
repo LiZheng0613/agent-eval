@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import email.utils
 import json
 import os
 import shutil
@@ -14,8 +15,9 @@ import time
 import urllib.request
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -184,7 +186,8 @@ class TargetApiAdapter:
         self._hook_variables: dict[str, Any] = {}
         # ARCH-006 SEC-01：每条执行独占 CookieJar 与跨主机桥接池，绝不跨执行复用。
         self._cookies = httpx.Cookies()
-        self._bridge_cookies: dict[str, str] = {}
+        # 桥接 Cookie 保留属性（domain/path/secure/expires），避免跨主机误发（P2-21）。
+        self._bridge_cookies: dict[str, dict[str, Any]] = {}
         self._token_lock = asyncio.Lock()
         self._client_lock = asyncio.Lock()
         self._mtls_dir: str | None = None
@@ -467,7 +470,7 @@ class TargetApiAdapter:
         missing_required: list[str] = []
         for name, rule in rules.items():
             value = self._extract_rule_value(
-                rule, payload, response, self._bridge_cookies
+                rule, payload, response, self._bridge_values_for(url)
             )
             if value in (None, ""):
                 if rule.get("required", True):
@@ -524,7 +527,7 @@ class TargetApiAdapter:
             self._token_loaded = True
 
     def _main_request_cookies(self, variables: dict[str, Any]) -> dict[str, str]:
-        """主对话 Cookie 合成：桥接 Cookie → 显式 cookies_template（同名覆盖）。"""
+        """主对话显式 Cookie（``cookies_template``）；桥接池在合成头时按 URL 过滤。"""
         explicit: dict[str, str] = {}
         if isinstance(self.env.cookies_template, dict):
             rendered = render_structure(
@@ -535,15 +538,20 @@ class TargetApiAdapter:
                 for key, value in (rendered or {}).items()
                 if value not in (None, "")
             }
-        return {**self._bridge_cookies, **explicit}
+        return explicit
 
     @property
     def _forward_cookies_across_hosts(self) -> bool:
-        """是否允许把 Set-Cookie 跨主机桥接（任一步显式关闭即整体收敛为不桥接）。"""
-        return all(
-            bool(step.get("forward_cookies_across_hosts", True))
-            for step in self._resolved_pre_hooks()
-        )
+        """主对话 Set-Cookie 桥接开关。
+
+        P2-21：前置步骤的 ``forward_cookies_across_hosts`` 已在各步独立生效；
+        主对话不应因某一步关闭而被整体禁用——只要存在任一步允许桥接即可，
+        完全没有前置步骤时保持默认可桥接。
+        """
+        steps = self._resolved_pre_hooks()
+        if not steps:
+            return True
+        return any(bool(step.get("forward_cookies_across_hosts", True)) for step in steps)
 
     def _jar_cookies_for(self, url: str) -> dict[str, str]:
         """按目标 URL 用标准 CookieJar 策略筛出本执行 Jar 中 eligible 的 Cookie。
@@ -567,6 +575,95 @@ class TargetApiAdapter:
             return {}
         return _parse_cookie_header(raw)
 
+    def _jar_cookie_values(self) -> set[str]:
+        """本执行 CookieJar 中全部真实值（P2-16：forward=false 时仅 Jar 仍有凭据）。"""
+        try:
+            jar = (
+                self._shared_client.cookies.jar
+                if self._shared_client is not None
+                else self._cookies.jar
+            )
+            return {
+                str(cookie.value)
+                for cookie in jar
+                if getattr(cookie, "value", None) not in (None, "")
+            }
+        except Exception:
+            return set()
+
+    def _all_bridge_values(self) -> dict[str, str]:
+        values: dict[str, str] = {}
+        for name, entry in self._bridge_cookies.items():
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("value")
+            if value not in (None, ""):
+                values[str(name)] = str(value)
+        return values
+
+    def _bridge_values_for(self, url: str | None = None) -> dict[str, str]:
+        """返回可发送给目标 URL 的桥接 Cookie（校验 Domain/Path/Secure/Expires）。"""
+        values: dict[str, str] = {}
+        now_utc = datetime.now(UTC)
+        for name, entry in self._bridge_cookies.items():
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("value")
+            if value in (None, ""):
+                continue
+            expires = entry.get("expires")
+            if isinstance(expires, datetime) and expires <= now_utc:
+                continue
+            if url is not None and not self._bridge_cookie_matches(url, entry):
+                continue
+            values[str(name)] = str(value)
+        return values
+
+    @staticmethod
+    def _default_cookie_path(url_path: str) -> str:
+        """RFC 6265 default-path：请求路径去掉最后一段。"""
+        if not url_path or not url_path.startswith("/"):
+            return "/"
+        if url_path.count("/") <= 1:
+            return "/"
+        return url_path.rsplit("/", 1)[0] or "/"
+
+    @staticmethod
+    def _bridge_cookie_matches(url: str, entry: dict[str, Any]) -> bool:
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        domain = str(entry.get("domain") or "").lower().lstrip(".")
+        if domain:
+            if host != domain and not host.endswith(f".{domain}"):
+                return False
+        else:
+            origin_host = str(entry.get("host") or "").lower()
+            if origin_host and host != origin_host:
+                return False
+        if entry.get("secure") and parsed.scheme.lower() not in {"https", "wss"}:
+            return False
+        request_path = parsed.path or "/"
+        cookie_path = str(entry.get("path") or "/")
+        if not cookie_path.startswith("/"):
+            cookie_path = "/"
+        if request_path != cookie_path:
+            if not request_path.startswith(cookie_path):
+                return False
+            if (
+                not cookie_path.endswith("/")
+                and (
+                    len(request_path) <= len(cookie_path)
+                    or request_path[len(cookie_path)] != "/"
+                )
+            ):
+                return False
+        return True
+
     def _build_cookie_header(
         self,
         url: str,
@@ -580,13 +677,7 @@ class TargetApiAdapter:
         只保留最高优先级的一个值，绝不产生重复头。
         """
         merged = self._jar_cookies_for(url)
-        merged.update(
-            {
-                str(key): str(value)
-                for key, value in self._bridge_cookies.items()
-                if value not in (None, "")
-            }
-        )
+        merged.update(self._bridge_values_for(url))
         for key, value in (explicit_cookies or {}).items():
             if value not in (None, ""):
                 merged[str(key)] = str(value)
@@ -604,25 +695,114 @@ class TargetApiAdapter:
                     parts.append(str(val))
         return "; ".join(parts) if parts else None
 
+    @classmethod
+    def _parse_set_cookie(
+        cls,
+        raw: str,
+        origin_host: str,
+        origin_path: str,
+    ) -> tuple[str, dict[str, Any], bool] | None:
+        """解析单条 Set-Cookie，保留 Domain/Path/Secure/Expires/Max-Age 语义。"""
+        first, _, attrs_raw = raw.partition(";")
+        name, sep, value = first.partition("=")
+        key = name.strip()
+        if not sep or not key:
+            return None
+        value = value.strip()
+        attrs: dict[str, str] = {}
+        for part in attrs_raw.split(";"):
+            attr_key, _, attr_value = part.partition("=")
+            attr_key = attr_key.strip().lower()
+            if attr_key:
+                attrs[attr_key] = attr_value.strip()
+
+        now_utc = datetime.now(UTC)
+        expires: datetime | None = None
+        delete = value == ""
+        max_age_raw = attrs.get("max-age")
+        if max_age_raw is not None:
+            try:
+                max_age = int(max_age_raw)
+            except ValueError:
+                max_age = 0
+            if max_age <= 0:
+                delete = True
+            else:
+                expires = now_utc + timedelta(seconds=max_age)
+        elif attrs.get("expires"):
+            try:
+                parsed_expiry = email.utils.parsedate_to_datetime(attrs["expires"])
+            except (TypeError, ValueError, OverflowError):
+                parsed_expiry = None
+            if parsed_expiry is not None:
+                if parsed_expiry.tzinfo is None:
+                    parsed_expiry = parsed_expiry.replace(tzinfo=UTC)
+                expires = parsed_expiry.astimezone(UTC)
+                if expires <= now_utc:
+                    delete = True
+
+        domain_attr = attrs.get("domain")
+        domain = domain_attr.lstrip(".").lower() if domain_attr else None
+        path_attr = attrs.get("path")
+        cookie_path = (
+            path_attr
+            if isinstance(path_attr, str) and path_attr.startswith("/")
+            else cls._default_cookie_path(origin_path)
+        )
+        entry = {
+            "value": value,
+            "host": origin_host,
+            "domain": domain,
+            "path": cookie_path,
+            "secure": "secure" in attrs,
+            "expires": expires,
+        }
+        return key, entry, delete
+
     def _sync_bridge_cookies(self, response: httpx.Response) -> None:
-        """同步响应 Set-Cookie 到本执行跨主机桥接池，支持 Max-Age=0 / 空值删键。"""
+        """同步响应 Set-Cookie 到本执行跨主机桥接池，保留 Cookie 属性（P2-21）。"""
+        request = getattr(response, "request", None)
+        request_url = str(getattr(request, "url", "") or "")
+        origin = urlsplit(request_url) if request_url else None
+        origin_host = (origin.hostname or "").lower() if origin else ""
+        origin_path = (origin.path or "/") if origin else "/"
+
         if hasattr(response, "headers"):
+            deleted_keys: set[str] = set()
             for raw in response.headers.get_list("set-cookie"):
-                first = raw.split(";", 1)[0]
-                name, sep, val = first.partition("=")
-                key = name.strip()
-                if not sep or not key:
+                parsed = self._parse_set_cookie(raw, origin_host, origin_path)
+                if parsed is None:
                     continue
-                attrs = raw.lower()
-                if val.strip() == "" or "max-age=0" in attrs:
+                key, entry, delete = parsed
+                if delete:
+                    deleted_keys.add(key)
                     self._bridge_cookies.pop(key, None)
                 else:
-                    self._bridge_cookies[key] = val.strip()
+                    self._bridge_cookies[key] = entry
+        else:
+            deleted_keys = set()
         for name, value in (response.cookies or {}).items():
+            key = str(name)
+            if key in deleted_keys:
+                continue
             if value in (None, ""):
-                self._bridge_cookies.pop(str(name), None)
-            else:
-                self._bridge_cookies[str(name)] = str(value)
+                self._bridge_cookies.pop(key, None)
+                continue
+            existing = self._bridge_cookies.get(key)
+            if isinstance(existing, dict) and existing.get("value") not in (None, ""):
+                # Header 已解析出完整属性时只刷新值，避免 response.cookies 丢失 Domain/Path。
+                existing["value"] = str(value)
+                continue
+            self._bridge_cookies[key] = {
+                "value": str(value),
+                "host": origin_host,
+                "domain": None,
+                "path": self._default_cookie_path(origin_path),
+                "secure": bool(
+                    origin is not None and origin.scheme.lower() in {"https", "wss"}
+                ),
+                "expires": None,
+            }
 
     def _absorb_chat_cookies(self, response: httpx.Response) -> None:
         """主对话响应的 Set-Cookie 同步刷新本执行跨主机桥接池（P1-1）。
@@ -641,8 +821,11 @@ class TargetApiAdapter:
 
     @property
     def sensitive_values(self) -> set[str]:
-        """本执行提取/桥接出的敏感值，供调试代理最终回包脱敏。"""
-        values = {str(item) for item in self._bridge_cookies.values() if item}
+        """本执行提取/桥接/Jar 内的敏感值，供调试代理、Trace 与 SSE 脱敏（P2-16）。"""
+        values = set(self._all_bridge_values().values())
+        # P2-16：forward_cookies_across_hosts=False 时登录 Cookie 只落在 Jar，
+        # 也必须纳入脱敏集合，否则响应回显会明文进入 Trace / 调试响应。
+        values |= self._jar_cookie_values()
         for name, item in self._hook_variables.items():
             if item in (None, ""):
                 continue
@@ -664,10 +847,10 @@ class TargetApiAdapter:
             normalized = str(name).lower()
             if is_sensitive_key(name) or normalized.endswith(("ticket", "_cookie")):
                 secrets.add(str(item))
-        # 跨主机桥接 Cookie（含主对话响应的 Set-Cookie）同属会话凭据，兜底脱敏。
-        secrets.update(
-            str(item) for item in self._bridge_cookies.values() if item not in (None, "")
-        )
+        # 跨主机桥接 Cookie（含主对话响应的 Set-Cookie）与 Jar-only Cookie
+        # 同属会话凭据，兜底脱敏（P2-16）。
+        secrets.update(self._all_bridge_values().values())
+        secrets |= self._jar_cookie_values()
         return redact_secrets(value, secrets)
 
 

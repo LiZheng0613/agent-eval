@@ -70,7 +70,7 @@ function latencyText(value: number | null | undefined): string {
   return value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${Math.round(value)}ms`
 }
 
-const statusLabel = computed(() => trackStatusLabel(props.track.status))
+const statusLabel = computed(() => trackStatusLabel(props.track?.status))
 
 // P2-10：切换轮次/轨道时重置所有展开态与筛选态，避免上一轨道的 openRows/openNodes 串到新轨道。
 function resetPanelState(): void {
@@ -86,8 +86,8 @@ watch(() => props.track, resetPanelState)
 <template>
   <div class="tp">
     <div class="tp-head">
-      <span class="tp-title">{{ track.track_label || track.track_key }}</span>
-      <span class="tp-status" :class="String(track.status).toLowerCase()">{{ statusLabel }}</span>
+      <span class="tp-title">{{ track?.track_label || track?.track_key }}</span>
+      <span class="tp-status" :class="String(track?.status).toLowerCase()">{{ statusLabel }}</span>
       <span class="sp" />
       <span class="tp-meta">{{ queries.length }} 条查询 · {{ nodes.length }} 个节点</span>
     </div>
@@ -110,7 +110,7 @@ watch(() => props.track, resetPanelState)
       <div class="tp-sec-head">
         <span class="tp-sec-title">SQL / Cypher 多次执行与查询结果</span>
         <span class="sp" />
-        <span class="tp-meta">{{ queries.length }} / {{ (track.data_queries ?? []).length }}</span>
+        <span class="tp-meta">{{ queries.length }} / {{ rawQueries.length }}</span>
         <button
           type="button"
           class="tp-chip"

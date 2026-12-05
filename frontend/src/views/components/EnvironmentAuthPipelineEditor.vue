@@ -20,12 +20,31 @@ const emit = defineEmits<{
 const jsonDrafts = ref<Record<string, string>>({})
 const jsonError = ref<Record<string, string>>({})
 
+function pruneDrafts(steps: PreHookStep[]): void {
+  const live = new Set(
+    steps.map((step) => String(step.step_id ?? '').trim()).filter((stepId) => Boolean(stepId)),
+  )
+  const keep = (drafts: Record<string, string>): Record<string, string> => {
+    const next: Record<string, string> = {}
+    for (const [key, value] of Object.entries(drafts)) {
+      const separator = key.lastIndexOf(':')
+      const stepId = separator >= 0 ? key.slice(0, separator) : key
+      if (live.has(stepId)) next[key] = value
+    }
+    return next
+  }
+  jsonDrafts.value = keep(jsonDrafts.value)
+  jsonError.value = keep(jsonError.value)
+}
+
 function commit(steps: PreHookStep[]): void {
-  emit('update:modelValue', normalizePreHookSteps(steps))
+  const normalized = normalizePreHookSteps(steps)
+  pruneDrafts(normalized)
+  emit('update:modelValue', normalized)
 }
 
 function addStep(): void {
-  commit([...props.modelValue, createPreHookStep(props.modelValue.length)])
+  commit([...props.modelValue, createPreHookStep(props.modelValue)])
 }
 
 function removeStep(index: number): void {

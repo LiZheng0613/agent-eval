@@ -34,6 +34,25 @@ test('归一化补齐 step_id / extract / cookies 并保留顺序', () => {
   assert.equal(steps[0].enabled, true)
 })
 
+test('删除中间步骤后新增步骤生成唯一 step_id，历史缺失/重复 ID 也被稳定补齐', () => {
+  const first = createPreHookStep(0)
+  const second = createPreHookStep(1)
+  const third = createPreHookStep(2)
+  let steps = [first, second, third]
+  steps = steps.filter((step) => step.step_id !== 'step_2')
+  const added = createPreHookStep(steps)
+  assert.equal(added.step_id, 'step_4')
+  assert.equal(new Set([...steps, added].map((step) => step.step_id)).size, 3)
+
+  const normalized = normalizePreHookSteps([
+    { step_id: '', method: 'POST', path: '/a', headers: {}, cookies: {}, extract: {} },
+    { step_id: 'step_1', method: 'POST', path: '/b', headers: {}, cookies: {}, extract: {} },
+    { step_id: 'step_1', method: 'POST', path: '/c', headers: {}, cookies: {}, extract: {} },
+  ] as PreHookStep[])
+  const ids = normalized.map((step) => step.step_id)
+  assert.equal(new Set(ids).size, ids.length)
+})
+
 test('前置步骤变量名来自 extract 或 token_var', () => {
   const steps: PreHookStep[] = [
     {

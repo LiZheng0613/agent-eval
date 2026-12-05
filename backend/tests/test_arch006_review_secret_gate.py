@@ -23,6 +23,7 @@ from test_rbac_and_onboarding import (  # noqa: F401
 
 from billing_qa.db.session import open_bypass_session
 from billing_qa.main import app
+from billing_qa.models.environment import Environment
 from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.user import SysUser
 from billing_qa.models.workspace import ProjectMember, SysApiToken
@@ -31,6 +32,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 
 _SECRET_TOKEN = "TELEMETRY-P0-SECRET-TOKEN-9f3a"
 _SECRET_KEY = "-----BEGIN PRIVATE KEY-----\nP0-TELEMETRY-SECRET-KEY\n-----END PRIVATE KEY-----"
+_COLLECTOR_SECRET = "COLLECTOR-AUTH-SECRET-7c21"
 
 
 def _assert_no_plaintext(auth_config: dict | None) -> None:
@@ -98,12 +100,25 @@ async def test_p0_1_create_and_update_never_echo_secrets_without_secret_read(
                         "headers": {"X-Env": "qa"},
                         "client_key": _SECRET_KEY,
                     },
+                    "collector_config": {
+                        "sync_session_step": {
+                            "path": "/api/session/list",
+                            "headers": {
+                                "Authorization": f"Bearer {_COLLECTOR_SECRET}"
+                            },
+                        }
+                    },
                 },
             )
             assert created.status_code == 201, created.text
             provider_id = int(created.json()["id"])
             provider_ids.append(provider_id)
             _assert_no_plaintext(created.json()["auth_config"])
+            created_collector = created.json()["collector_config"]
+            assert (
+                created_collector["sync_session_step"]["headers"]["Authorization"]
+                == "***"
+            )
 
             # --- 2) 同一成员 update（body 仅改 name）：仍不能回显 --------------------
             updated = await client.put(
@@ -153,6 +168,36 @@ async def test_p0_1_create_and_update_never_echo_secrets_without_secret_read(
             assert owner_auth.get("token") == _SECRET_TOKEN
             assert "P0-TELEMETRY-SECRET-KEY" in (owner_auth.get("client_key") or "")
 
+            # --- 4b) P2-17：无 secret_read 用户 GET 到 *** 后原样 PUT，库中原密钥不得被覆盖 ---
+            masked_get = await client.get(
+                f"/telemetry-providers/{provider_id}", headers=runner_headers
+            )
+            assert masked_get.status_code == 200, masked_get.text
+            masked_collector = masked_get.json()["collector_config"]
+            assert (
+                masked_collector["sync_session_step"]["headers"]["Authorization"]
+                == "***"
+            )
+            masked_put = await client.put(
+                f"/telemetry-providers/{provider_id}",
+                headers=runner_headers,
+                json={
+                    "collector_config": masked_collector,
+                    "async_retry_delays": [1, 2],
+                },
+            )
+            assert masked_put.status_code == 200, masked_put.text
+            owner_collector = await client.get(
+                f"/telemetry-providers/{provider_id}", headers=owner_headers
+            )
+            assert owner_collector.status_code == 200
+            assert (
+                owner_collector.json()["collector_config"]["sync_session_step"][
+                    "headers"
+                ]["Authorization"]
+                == f"Bearer {_COLLECTOR_SECRET}"
+            )
+
             # --- 5) P2-08：无 secret_read 用户通过 *_encrypted 占位键传入新明文可轮换，且支持清空 ---
             rotated = await client.put(
                 f"/telemetry-providers/{provider_id}",
@@ -186,3 +231,85 @@ async def test_p0_1_create_and_update_never_echo_secrets_without_secret_read(
             )
         ).scalars().all()
         assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_p2_24_delete_provider_rejects_active_environment_reference(
+    rbac_world: dict,  # noqa: F811
+) -> None:
+    """P2-24：底座被环境绑定时拒绝物理删除，解绑后才允许删除。"""
+    sfx = uuid.uuid4().hex[:8]
+    provider_ids: list[int] = []
+    token_ids: list[int] = []
+    owner_ids: list[int] = []
+    async with open_bypass_session() as db:
+        bill_dev = await _project(db, "ask-bill-dev")
+        owner = await _make_user(
+            db,
+            f"p2_24_owner_{sfx}",
+            project_memberships=(("ask-bill-dev", "PROJECT_OWNER"),),
+        )
+        owner_ids.append(int(owner.id))
+        await db.commit()
+        bill_dev_id = int(bill_dev.id)
+        env = (
+            await db.execute(
+                select(Environment)
+                .where(Environment.project_id == bill_dev_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        assert env is not None
+        env_id = int(env.id)
+        original_provider_id = env.telemetry_provider_id
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        try:
+            _, runner = await _login(client, rbac_world["runner"])
+            runner_headers = {**runner, "X-Project-Id": str(bill_dev_id)}
+            created = await client.post(
+                "/telemetry-providers",
+                headers=runner_headers,
+                json={
+                    "code": f"P2-24-{sfx}",
+                    "name": "P2-24 Delete Guard",
+                    "provider_type": "GENERIC_HTTP",
+                    "scope": "STAGE",
+                    "base_url": "http://127.0.0.1:9",
+                    "collector_config": {},
+                },
+            )
+            assert created.status_code == 201, created.text
+            provider_id = int(created.json()["id"])
+            provider_ids.append(provider_id)
+
+            async with open_bypass_session() as db:
+                current = await db.get(Environment, env_id)
+                assert current is not None
+                current.telemetry_provider_id = provider_id
+                await db.commit()
+
+            blocked = await client.delete(
+                f"/telemetry-providers/{provider_id}", headers=runner_headers
+            )
+            assert blocked.status_code == 409, blocked.text
+            assert "绑定" in blocked.text
+
+            async with open_bypass_session() as db:
+                current = await db.get(Environment, env_id)
+                assert current is not None
+                current.telemetry_provider_id = original_provider_id
+                await db.commit()
+
+            removed = await client.delete(
+                f"/telemetry-providers/{provider_id}", headers=runner_headers
+            )
+            assert removed.status_code == 200, removed.text
+            provider_ids.remove(provider_id)
+        finally:
+            async with open_bypass_session() as db:
+                current = await db.get(Environment, env_id)
+                if current is not None:
+                    current.telemetry_provider_id = original_provider_id
+            await _purge(provider_ids, owner_ids, token_ids)

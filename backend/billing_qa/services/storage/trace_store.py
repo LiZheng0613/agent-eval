@@ -28,6 +28,7 @@ import zstandard as zstd
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import current_secret_values_var
+from billing_qa.core.crypto import decrypt_value, encrypt_value
 from billing_qa.core.logging import get_logger
 from billing_qa.core.secret_masker import mask_nested
 from billing_qa.services.capability.placeholders import redact_secrets
@@ -74,6 +75,8 @@ TRACE_SCHEMA_VERSION = 1
 TRACE_SUFFIX = ".json.zst"
 #: journal 文件后缀（``exec_{id}.journal.json.zst``）：与主文件同目录追加重放轮次
 JOURNAL_SUFFIX = ".journal" + TRACE_SUFFIX
+#: 阶段 A 运行期动态密钥旁路文件后缀（Fernet 加密，永不对外返回）
+SECRETS_SUFFIX = ".secrets.enc"
 
 _DOMAIN_CODE_RE = re.compile(r"^[a-z0-9_-]+$")
 _ALLOWED_STAGES = {"dev", "qa"}
@@ -104,29 +107,20 @@ def _iter_telemetry_tracks(payload: dict[str, Any]):
 
 
 def _mask_telemetry_keys(data: dict[str, Any]) -> None:
-    """对遥测载荷做按键名的兜底掩码（P1-03 / P2-04 / P2-05）。
+    """对遥测载荷做按键名的兜底掩码（P1-03 / P1-05 / P2-04 / P2-05）。
 
-    即使在阶段 B cron 等无法拿到运行期单次 Token 值的上下文中，仍可拦截
-    底座回传的 Authorization / Cookie / Token / Secret 等敏感键明文。
+    即使在阶段 B cron 等需要按键名兜底的上下文，也需覆盖整份 ``telemetry``
+    与每条轨道的 ``model_thinking`` / ``raw_payload`` / ``nodes`` / ``data_queries``。
+    仅处理遥测子树，绝不触碰主 Trace 的 ``statement`` / ``columns`` / ``rows``
+    等业务字段（这些键名本身不会被 ``is_sensitive_key`` 命中）。
     """
     telemetry_root = data.get("telemetry")
-    if isinstance(telemetry_root, dict) and isinstance(telemetry_root.get("binding"), dict):
-        telemetry_root["binding"] = mask_nested(telemetry_root["binding"])
+    if isinstance(telemetry_root, dict):
+        data["telemetry"] = mask_nested(telemetry_root)
     for _, track in _iter_telemetry_tracks(data):
-        if track.get("raw_payload") is not None:
-            track["raw_payload"] = mask_nested(track["raw_payload"])
-        for node in track.get("nodes") or []:
-            if not isinstance(node, dict):
-                continue
-            for key in ("input_data", "output_data", "raw"):
-                if node.get(key) is not None:
-                    node[key] = mask_nested(node[key])
-        for query in track.get("data_queries") or []:
-            if not isinstance(query, dict):
-                continue
-            for key in ("params", "raw_result"):
-                if query.get(key) is not None:
-                    query[key] = mask_nested(query[key])
+        for key, value in list(track.items()):
+            if isinstance(value, (dict, list)):
+                track[key] = mask_nested(value)
 
 
 def _trim_track_once(track: dict[str, Any]) -> bool:
@@ -721,6 +715,122 @@ class TraceFileStore:
             raise TraceStorageError("Trace 文件内容不是 JSON 对象")
         return data
 
+    # ---------------------------------------------------------------- 运行期密钥旁路
+    def _secrets_path(
+        self,
+        ref: str,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> Path:
+        path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
+        return path.with_name(f"{path.name[: -len(TRACE_SUFFIX)]}{SECRETS_SUFFIX}")
+
+    async def write_execution_secrets(
+        self,
+        *,
+        project_id: int,
+        ref: str,
+        values: set[str] | frozenset[str],
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """把阶段 A 动态提取的 Token/Cookie 加密写入冷盘同级旁路文件。
+
+        旁路文件仅由阶段 B 内部读取，绝不进入 ``.json.zst``、PostgreSQL 或
+        ``hydrate_execution_detail`` 的返回体。
+        """
+        if not ref:
+            return
+        cleaned = sorted({str(item) for item in values if item})
+        if not cleaned:
+            return
+        path = self._secrets_path(
+            ref, project_id, domain_code=domain_code, stage=stage
+        )
+        await asyncio.to_thread(self._write_secrets_sync, path, cleaned)
+
+    @staticmethod
+    def _write_secrets_sync(path: Path, values: list[str]) -> None:
+        payload = json.dumps(
+            {"schema": TRACE_SCHEMA_NAME, "values": values},
+            ensure_ascii=False,
+        )
+        encrypted = encrypt_value(payload)
+        if encrypted is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.with_name(f".tmp.{uuid.uuid4().hex}")
+        try:
+            with temp_path.open("wb") as fh:
+                fh.write(encrypted.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            with contextlib.suppress(OSError):
+                os.chmod(temp_path, 0o600)
+            os.replace(temp_path, path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+    async def read_execution_secrets(
+        self,
+        *,
+        project_id: int,
+        ref: str | None,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> set[str]:
+        """阶段 B 解密读取运行期动态密钥；文件缺失/损坏时退化为空集合。"""
+        if not ref:
+            return set()
+        try:
+            path = self._secrets_path(
+                ref, project_id, domain_code=domain_code, stage=stage
+            )
+            return await asyncio.to_thread(self._read_secrets_sync, path)
+        except FileNotFoundError:
+            return set()
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件读取失败 execution_ref=%s", ref, exc_info=True
+            )
+            return set()
+
+    @staticmethod
+    def _read_secrets_sync(path: Path) -> set[str]:
+        raw = path.read_text(encoding="utf-8")
+        plain = decrypt_value(raw)
+        if not plain:
+            return set()
+        data = json.loads(plain)
+        values = data.get("values") if isinstance(data, dict) else None
+        if not isinstance(values, list):
+            return set()
+        return {str(item) for item in values if item}
+
+    async def delete_execution_secrets(
+        self,
+        *,
+        project_id: int,
+        ref: str | None,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """阶段 B 收敛（ENRICHED/FAILED）或维护清理时删除旁路文件。"""
+        if not ref:
+            return
+        try:
+            path = self._secrets_path(
+                ref, project_id, domain_code=domain_code, stage=stage
+            )
+            await asyncio.to_thread(path.unlink, missing_ok=True)
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件删除失败 execution_ref=%s", ref, exc_info=True
+            )
+
     # ---------------------------------------------------------------- 清理
     async def delete_expired(
         self,
@@ -790,8 +900,9 @@ class TraceFileStore:
                 name = path.name
                 is_journal = name.endswith(JOURNAL_SUFFIX)
                 is_trace = name.endswith(TRACE_SUFFIX) and not is_journal
+                is_secrets = name.endswith(SECRETS_SUFFIX)
                 is_tmp = name.startswith(".tmp.")
-                if not (is_journal or is_trace or is_tmp):
+                if not (is_journal or is_trace or is_tmp or is_secrets):
                     continue
                 try:
                     expired = path.stat().st_mtime < cutoff_ts

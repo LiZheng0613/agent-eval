@@ -1,9 +1,31 @@
 /** ARCH-006 环境多步鉴权链前端纯函数（便于单测）。 */
 import type { PreHookStep } from '../types'
 
-export function createPreHookStep(index: number): PreHookStep {
+export function nextPreHookStepId(steps: PreHookStep[]): string {
+  let maxSuffix = 0
+  const used = new Set<string>()
+  for (const step of steps) {
+    const stepId = String(step.step_id ?? '').trim()
+    if (!stepId) continue
+    used.add(stepId)
+    const match = /^step_(\d+)$/.exec(stepId)
+    if (match) maxSuffix = Math.max(maxSuffix, Number(match[1]))
+  }
+  let candidate = `step_${maxSuffix + 1}`
+  let suffix = maxSuffix + 1
+  while (used.has(candidate)) {
+    suffix += 1
+    candidate = `step_${suffix}`
+  }
+  return candidate
+}
+
+export function createPreHookStep(indexOrSteps: number | PreHookStep[] = 0): PreHookStep {
+  const stepId = Array.isArray(indexOrSteps)
+    ? nextPreHookStepId(indexOrSteps)
+    : `step_${indexOrSteps + 1}`
   return {
-    step_id: `step_${index + 1}`,
+    step_id: stepId,
     name: '',
     enabled: true,
     skip_if: null,
@@ -40,18 +62,35 @@ export function togglePreHookStep(steps: PreHookStep[], index: number): PreHookS
 }
 
 export function normalizePreHookSteps(steps: PreHookStep[]): PreHookStep[] {
-  return steps.map((item, index) => ({
-    ...item,
-    step_id: (item.step_id || `step_${index + 1}`).trim(),
-    name: item.name ?? '',
-    enabled: item.enabled !== false,
-    method: item.method || 'POST',
-    path: item.path || '/',
-    headers: item.headers ?? {},
-    cookies: item.cookies ?? {},
-    forward_cookies_across_hosts: item.forward_cookies_across_hosts !== false,
-    extract: item.extract ?? {},
-  }))
+  const used = new Set<string>()
+  let maxSuffix = 0
+  for (const item of steps) {
+    const stepId = String(item.step_id ?? '').trim()
+    const match = /^step_(\d+)$/.exec(stepId)
+    if (match) maxSuffix = Math.max(maxSuffix, Number(match[1]))
+  }
+  return steps.map((item) => {
+    let stepId = String(item.step_id ?? '').trim()
+    if (!stepId || used.has(stepId)) {
+      do {
+        maxSuffix += 1
+        stepId = `step_${maxSuffix}`
+      } while (used.has(stepId))
+    }
+    used.add(stepId)
+    return {
+      ...item,
+      step_id: stepId,
+      name: item.name ?? '',
+      enabled: item.enabled !== false,
+      method: item.method || 'POST',
+      path: item.path || '/',
+      headers: item.headers ?? {},
+      cookies: item.cookies ?? {},
+      forward_cookies_across_hosts: item.forward_cookies_across_hosts !== false,
+      extract: item.extract ?? {},
+    }
+  })
 }
 
 /** 前置步骤提取变量名（用于变量来源标注）。 */

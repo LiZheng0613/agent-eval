@@ -26,6 +26,7 @@ const probingId = ref<number | null>(null)
 const probeResult = ref<Record<number, { ok: boolean; message: string }>>({})
 const modalOpen = ref(false)
 const editing = ref<TelemetryProvider | null>(null)
+const clearAuthOnSave = ref(false)
 
 const form = reactive({
   code: '',
@@ -85,6 +86,7 @@ function openCreate(): void {
     collector_config: '',
     is_active: true,
   })
+  clearAuthOnSave.value = false
   modalOpen.value = true
 }
 
@@ -102,6 +104,7 @@ function openEdit(provider: TelemetryProvider): void {
     collector_config: pretty(provider.collector_config),
     is_active: provider.is_active,
   })
+  clearAuthOnSave.value = false
   modalOpen.value = true
 }
 
@@ -147,8 +150,12 @@ async function save(): Promise<void> {
     collector_config: collectorConfig,
     is_active: form.is_active,
   }
-  // 编辑时留空 = 保留库中加密凭据；新建时才提交 auth_config
-  if (authConfig !== null || !editing.value) payload.auth_config = authConfig
+  // 编辑时留空 = 保留库中加密凭据；勾选“清空认证凭据”则显式提交 {}（P2-27）。
+  if (clearAuthOnSave.value) {
+    payload.auth_config = {}
+  } else if (authConfig !== null || !editing.value) {
+    payload.auth_config = authConfig
+  }
   saving.value = true
   try {
     if (editing.value) {
@@ -303,6 +310,10 @@ onMounted(load)
         <label class="fld">
           <span>auth_config（敏感字段留空 = 保留原密文）</span>
           <textarea v-model="form.auth_config" class="input mono" rows="4" placeholder='{"type":"bearer","token":"..."} 或 {"type":"basic","username":"...","password":"..."}' />
+        </label>
+        <label v-if="editing" class="flex items-center gap-2 text-xs text-rose-600">
+          <input v-model="clearAuthOnSave" type="checkbox" class="h-4 w-4" />
+          清空认证凭据（提交空 auth_config；保存后需重新配置才能探活）
         </label>
         <label class="fld">
           <span>collector_config（GENERIC_HTTP 声明式管线 / 插件参数）</span>

@@ -27,7 +27,7 @@ from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundEr
 from billing_qa.core.net_guard import assert_url_allowed
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.secret_masker import is_sensitive_key, mask_nested
+from billing_qa.core.secret_masker import is_sensitive_key, mask_nested, merge_placeholders
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db, temporary_bypass_rls
 from billing_qa.models.environment import Environment
@@ -41,7 +41,10 @@ from billing_qa.schemas.telemetry import (
     TelemetryProviderTypeOut,
     TelemetryProviderUpdate,
 )
-from billing_qa.services.asset_collaboration import TELEMETRY_SPEC
+from billing_qa.services.asset_collaboration import (
+    TELEMETRY_SPEC,
+    ensure_deletable_or_deprecate,
+)
 from billing_qa.services.telemetry.client import decode_auth_config, managed_client
 from billing_qa.services.telemetry.registry import (
     create_telemetry_provider,
@@ -336,6 +339,18 @@ async def update_provider(
                 provider.auth_config = _encrypt_auth_config(
                     auth_config, existing=provider.auth_config
                 )
+    if "collector_config" in data:
+        # P2-17：无 secret_read 用户 GET 到的 collector_config 已被 mask_nested 为
+        # ``***``；PUT 原样回传时必须保留库中原敏感值，绝不能被占位符覆盖。
+        collector_config = data.pop("collector_config")
+        if collector_config is None:
+            provider.collector_config = None
+        elif isinstance(collector_config, dict):
+            provider.collector_config = merge_placeholders(
+                collector_config, provider.collector_config
+            )
+        else:
+            provider.collector_config = collector_config
     async with scope_write_context(db, target):
         for key, value in data.items():
             setattr(provider, key, value)
@@ -384,6 +399,8 @@ async def delete_provider(
         raise ConflictError(
             f"底座 {provider.code} 已被 {int(reference_count)} 个环境绑定，请先解绑或改为停用"
         )
+    # P2-24：共享底座仍需通过资产引用影响校验，有活跃用例引用时只允许软废弃。
+    await ensure_deletable_or_deprecate(db, TELEMETRY_SPEC, provider, stage="delete")
     async with scope_write_context(db, target):
         await db.delete(provider)
         await db.commit()

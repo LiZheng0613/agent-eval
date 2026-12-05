@@ -41,13 +41,48 @@ from billing_qa.models.model_config import ModelConfig
         "credential",
         "private_key",
         "clientSecret",
+        "auth",
+        "x-auth",
+        "auth_code",
+        "authCode",
+        "jwt",
+        "sid",
+        "sessionId",
+        "bearer",
+        "access",
+        "accessCode",
+        "x-token",
     ],
 )
 def test_sensitive_keys_are_detected(key: str) -> None:
     assert is_sensitive_key(key) is True
 
 
-@pytest.mark.parametrize("key", ["Content-Type", "Accept", "X-Request-Id", "tenant", "notes"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "Content-Type",
+        "Accept",
+        "X-Request-Id",
+        "tenant",
+        "notes",
+        # P1-05 / P2-22：以下业务/遥测字段绝不能被敏感词边界误杀
+        "statement",
+        "trace_id",
+        "span_id",
+        "node_id",
+        "query_id",
+        "user_query",
+        "columns",
+        "rows",
+        "auth_type",
+        "session_sync",
+        "accessibility",
+        "cache_status",
+        "author",
+        "access_type",
+    ],
+)
 def test_non_sensitive_keys_are_not_masked(key: str) -> None:
     assert is_sensitive_key(key) is False
 

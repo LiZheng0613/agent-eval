@@ -86,20 +86,26 @@ async def _start_app(app: MockApp) -> tuple[asyncio.AbstractServer, str]:
             app.records.append({"method": method, "path": path, "body": payload})
             handler = app.routes.get(path)
             if handler is None:
-                status, response = 404, {"error": "not found"}
+                status, response, response_headers = 404, {"error": "not found"}, {}
             else:
                 outcome = handler(payload, app)
                 if asyncio.iscoroutine(outcome):
                     outcome = await outcome
-                status, response = outcome
+                if len(outcome) == 3:
+                    status, response, response_headers = outcome
+                else:
+                    status, response = outcome
+                    response_headers = {}
             raw = json.dumps(response).encode("utf-8")
-            writer.write(
-                (
-                    f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
-                ).encode("latin-1")
-                + raw
-            )
+            header_lines = [
+                f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n",
+                f"Content-Length: {len(raw)}\r\nConnection: close\r\n",
+            ]
+            for header_name, header_value in (response_headers or {}).items():
+                values = header_value if isinstance(header_value, (list, tuple)) else [header_value]
+                for value in values:
+                    header_lines.append(f"{header_name}: {value}\r\n")
+            writer.write(("".join(header_lines) + "\r\n").encode("latin-1") + raw)
             await writer.drain()
         finally:
             writer.close()
@@ -1670,3 +1676,424 @@ async def test_sync_only_generic_http_completes_and_invalid_plugin_fails(
             assert rec.telemetry_status == "FAILED"
     finally:
         await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# P1-04 / P1-05：运行期逐轮、失败路径与阶段 B 真实异步脱敏
+# ---------------------------------------------------------------------- #
+def _event_payloads(queue: asyncio.Queue[dict[str, Any]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    while True:
+        try:
+            events.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            return events
+
+
+async def test_runtime_token_and_jar_cookie_redacted_in_turn_pg_sse_and_cold_trace(
+    stack,
+) -> None:
+    """P1-04 & P2-16：逐轮回答回显 pre_hook Token + Jar-only Cookie 时全链路脱敏。"""
+    from billing_qa.core.event_bus import event_bus
+
+    runtime_token = "RUNTIME-PERTURN-TOK-4242"
+    jar_cookie = "JAR-ONLY-COOKIE-SECRET-9911"
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+        {"Set-Cookie": f"JAR_ONLY={jar_cookie}; Path=/; HttpOnly"},
+    )
+    stack["target"].routes["/chat"] = lambda _p, _s: (
+        200,
+        {
+            "answer": f"your token is {runtime_token}, cookie is {jar_cookie}",
+            "sessionId": "s-per-turn",
+        },
+    )
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {
+                    "auth_token": {"source": "body", "expr": "$.data.token"}
+                },
+                # 关闭跨主机桥接：登录 Cookie 只进入本执行 Jar（P2-16）
+                "forward_cookies_across_hosts": False,
+            }
+        ]
+        await db.commit()
+
+    queues: list[asyncio.Queue[dict[str, Any]]] = []
+
+    async def on_started(execution_id: int) -> None:
+        queues.append(await event_bus.subscribe_execution(execution_id))
+
+    execution_id = await CaseExecutor().execute(
+        case_id=created["case_id"],
+        case_version=created["version"],
+        snapshot={
+            "case_type": "SINGLE",
+            "query": "本月账单是多少",
+            "environment_id": created["env_id"],
+            "grading_mode": "LEGACY",
+        },
+        source="DEBUG",
+        on_started=on_started,
+    )
+    try:
+        events = [payload for queue in queues for payload in _event_payloads(queue)]
+        turn_events = [event for event in events if event.get("type") == "turn"]
+        assert turn_events
+        turn_dump = json.dumps(turn_events, ensure_ascii=False)
+        assert runtime_token not in turn_dump
+        assert jar_cookie not in turn_dump
+
+        async with open_bypass_session() as db:
+            rec = (
+                await db.execute(
+                    select(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .options(selectinload(ExecutionRecord.turns))
+                )
+            ).scalar_one()
+            assert rec.trace_blob_ref
+            assert runtime_token not in (rec.turns[0].final_answer or "")
+            assert jar_cookie not in (rec.turns[0].final_answer or "")
+            raw_trace = await trace_store.read_execution_trace(
+                project_id=int(rec.project_id), ref=rec.trace_blob_ref
+            )
+        cold_dump = json.dumps(raw_trace, ensure_ascii=False)
+        assert runtime_token not in cold_dump
+        assert jar_cookie not in cold_dump
+    finally:
+        for queue in queues:
+            await event_bus.unsubscribe_execution(execution_id, queue)
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_runtime_401_echo_redacted_in_error_message_and_status_sse(stack) -> None:
+    """P1-04：目标第 1 轮 401 且错误体回显运行期 Token/Cookie 时 PG 与 status SSE 均脱敏。"""
+    from billing_qa.core.event_bus import event_bus
+
+    runtime_token = "RUNTIME-ERRPATH-TOK-9999"
+    jar_cookie = "JAR-ONLY-ERR-COOKIE-7777"
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+        {"Set-Cookie": f"JAR_ONLY={jar_cookie}; Path=/; HttpOnly"},
+    )
+    stack["target"].routes["/chat"] = lambda _p, _s: (
+        401,
+        {"error": f"unauthorized echo={runtime_token}; cookie={jar_cookie}"},
+    )
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {
+                    "auth_token": {"source": "body", "expr": "$.data.token"}
+                },
+                "forward_cookies_across_hosts": False,
+            }
+        ]
+        await db.commit()
+
+    queues: list[asyncio.Queue[dict[str, Any]]] = []
+
+    async def on_started(execution_id: int) -> None:
+        queues.append(await event_bus.subscribe_execution(execution_id))
+
+    execution_id = await CaseExecutor().execute(
+        case_id=created["case_id"],
+        case_version=created["version"],
+        snapshot={
+            "case_type": "SINGLE",
+            "query": "本月账单是多少",
+            "environment_id": created["env_id"],
+            "grading_mode": "LEGACY",
+        },
+        source="DEBUG",
+        on_started=on_started,
+    )
+    try:
+        events = [payload for queue in queues for payload in _event_payloads(queue)]
+        status_events = [event for event in events if event.get("type") == "status"]
+        assert status_events
+        status_dump = json.dumps(status_events, ensure_ascii=False)
+        assert runtime_token not in status_dump
+        assert jar_cookie not in status_dump
+
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.status == "ERROR"
+            assert runtime_token not in (rec.error_message or "")
+            assert jar_cookie not in (rec.error_message or "")
+    finally:
+        for queue in queues:
+            await event_bus.unsubscribe_execution(execution_id, queue)
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_stage_b_async_backfill_redacts_dynamic_token_jar_cookie_and_env_secret(
+    stack,
+) -> None:
+    """P1-05：async_enabled=True + 真实 run_telemetry_backfill 覆盖阶段 B 值脱敏。"""
+    from billing_qa.core.crypto import encrypt_value
+    from billing_qa.models.environment import EnvironmentVariable
+
+    runtime_token = "RUNTIME-STAGE-B-TOKEN-5151"
+    jar_cookie = "JAR-ONLY-STAGE-B-COOKIE-6161"
+    env_secret = "ENV-SECRET-STAGE-B-7171"
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+        {"Set-Cookie": f"JAR_ONLY={jar_cookie}; Path=/; HttpOnly"},
+    )
+    stack["target"].routes["/chat"] = lambda _p, _s: (
+        200,
+        {"answer": "ok", "sessionId": "s-stage-b"},
+    )
+
+    detail_payload = {
+        "data": {
+            "reasoningContent": f"thinking {runtime_token} / {jar_cookie} / {env_secret}",
+            "echo": runtime_token,
+            "spans": [
+                {
+                    "id": "auth",
+                    "kind": "TOOL",
+                    "name": "auth",
+                    "status": "OK",
+                    "input": {"auth": runtime_token},
+                    "output": {"echo": jar_cookie},
+                    "attributes": {"jwt": env_secret},
+                },
+                {
+                    "id": "sql",
+                    "kind": "SQL",
+                    "name": "bill_sql",
+                    "status": "OK",
+                    "input": {"query": "SELECT amount FROM bill"},
+                    "output": {"columns": ["amount"], "rows": [[100]]},
+                },
+            ],
+            "dbExecutions": [
+                {
+                    "engine": "SQL",
+                    "toolName": "query_bill",
+                    "script": "SELECT amount FROM bill WHERE id = 1",
+                    "params": {"id": 1, "echo": runtime_token},
+                    "status": "SUCCESS",
+                    "costMs": 12,
+                    "result": {"columns": ["amount"], "rows": [[100]]},
+                }
+            ],
+        }
+    }
+    stack["gde"].routes["/api/trace/query-list"] = lambda _p, _s: (
+        200,
+        {
+            "data": {
+                "records": [
+                    {"traceId": "trace-sec", "userQuery": "本月账单是多少"}
+                ]
+            }
+        },
+    )
+    stack["gde"].routes["/api/trace/detail"] = lambda _p, _s: (200, detail_payload)
+
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=True,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {
+                    "auth_token": {"source": "body", "expr": "$.data.token"}
+                },
+                "forward_cookies_across_hosts": False,
+            }
+        ]
+        db.add(
+            EnvironmentVariable(
+                project_id=env.project_id,
+                environment_id=env.id,
+                key="ENV_SECRET",
+                value_encrypted=encrypt_value(env_secret),
+                is_secret=True,
+            )
+        )
+        await db.commit()
+
+    execution_id = await _execute(stack, created)
+    try:
+        await run_telemetry_backfill()
+        async with open_bypass_session() as db:
+            rec = (
+                await db.execute(
+                    select(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .options(selectinload(ExecutionRecord.turns))
+                )
+            ).scalar_one()
+            assert rec.telemetry_status == "ENRICHED"
+            assert rec.trace_blob_ref
+            raw_trace = await trace_store.read_execution_trace(
+                project_id=int(rec.project_id), ref=rec.trace_blob_ref
+            )
+            assert raw_trace is not None
+            cold_dump = json.dumps(raw_trace, ensure_ascii=False)
+            assert runtime_token not in cold_dump
+            assert jar_cookie not in cold_dump
+            assert env_secret not in cold_dump
+            detail_track = raw_trace["turns"]["1"]["telemetry_tracks"]["detail_async"]
+            assert detail_track["model_thinking"] != (
+                f"thinking {runtime_token} / {jar_cookie} / {env_secret}"
+            )
+            assert "SELECT amount FROM bill WHERE id = 1" in cold_dump
+            assert "amount" in cold_dump
+
+            await hydrate_execution_detail(db, rec)
+            hydrated_dump = json.dumps(
+                {"telemetry": rec.telemetry, "tracks": rec.turns[0].telemetry_tracks},
+                ensure_ascii=False,
+            )
+            assert runtime_token not in hydrated_dump
+            assert jar_cookie not in hydrated_dump
+            assert env_secret not in hydrated_dump
+            assert "SELECT amount FROM bill WHERE id = 1" in hydrated_dump
+
+            # 阶段 B 收敛后旁路密钥文件必须删除
+            assert (
+                await trace_store.read_execution_secrets(
+                    project_id=int(rec.project_id), ref=rec.trace_blob_ref
+                )
+                == set()
+            )
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_generic_http_async_hard_gate_converges_enriched_even_if_binding_requests_async(
+    monkeypatch, stack
+) -> None:
+    """P2-20：底座关闭 async_detail_pipeline 时，环境 async_enabled=True 不得强行异步。"""
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    async with open_bypass_session() as db:
+        prov = await db.get(TelemetryProvider, created["provider_id"])
+        env = await db.get(Environment, created["env_id"])
+        assert prov is not None and env is not None
+        cfg = dict(prov.collector_config or {})
+        cfg["async_detail_pipeline"] = {"enabled": False}
+        prov.collector_config = cfg
+        env.telemetry_binding = {
+            "agent_code": "bill-hard-gate",
+            "sync_enabled": True,
+            "async_enabled": True,
+        }
+        await db.commit()
+
+    async def _must_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("底座关闭异步管线时不得调用 collect_turns_async")
+
+    monkeypatch.setattr(telemetry_runner, "collect_turns_async", _must_not_run)
+    execution_id = await _execute(stack, created)
+    try:
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            if rec.telemetry_status in {"PENDING", "PARTIAL"}:
+                rec.telemetry_next_retry_at = now()
+                await db.commit()
+        await run_telemetry_backfill()
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.telemetry_status == "ENRICHED"
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_record_missing_case_error_writes_project_stage() -> None:
+    """P2-19：用例已删除的终态 ERROR 记录同样写入 project_stage。"""
+    from billing_qa.core.context import project_context
+    from billing_qa.services.engine.scheduler import BatchScheduler
+
+    async with open_bypass_session() as db:
+        project = (
+            await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+        ).scalar_one()
+        project_id = int(project.id)
+        stage = str(project.stage)
+        domain_id = project.domain_id
+        missing_case = CaseModel(
+            project_id=project_id,
+            code=f"MISSING-{uuid.uuid4().hex[:8]}",
+            name="已删除用例占位",
+            case_type="SINGLE",
+            status="ACTIVE",
+            query="q",
+            current_version=1,
+        )
+        db.add(missing_case)
+        await db.flush()
+        missing_case_id = int(missing_case.id)
+        await db.commit()
+    execution_id: int | None = None
+    try:
+        with project_context(project_id, stage=stage, domain_id=domain_id):
+            execution_id = await BatchScheduler._record_missing_case_error(
+                task_id=None,  # type: ignore[arg-type]
+                case_id=missing_case_id,
+                environment_id=None,
+                source="DEBUG",  # type: ignore[arg-type]
+                attempt_no=1,
+            )
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.project_stage == stage
+    finally:
+        async with open_bypass_session() as db:
+            if execution_id is not None:
+                await db.execute(
+                    delete(ExecutionRecord).where(ExecutionRecord.id == execution_id)
+                )
+            await db.execute(
+                delete(CaseModel).where(CaseModel.id == missing_case_id)
+            )
+            await db.commit()

@@ -34,8 +34,6 @@ from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.secret_masker import (
     is_placeholder,
-    is_sensitive_key,
-    is_template_reference,
     merge_placeholders,
 )
 from billing_qa.core.security import get_current_operator, get_current_user
@@ -77,6 +75,10 @@ from billing_qa.services.adapter.target_api import (
     now_iso,
 )
 from billing_qa.services.capability.placeholders import redact_secrets
+from billing_qa.services.telemetry.secret_scope import (
+    collect_environment_secret_values,
+    collect_sensitive_literals,
+)
 
 router = APIRouter(
     prefix="/environments",
@@ -133,97 +135,15 @@ def _url_candidates(url: str | None) -> set[str]:
     return {item for item in (raw, parsed.netloc, parsed.hostname) if item}
 
 
-def _collect_template_literals(node: Any, out: set[str], *, depth: int = 0) -> None:
-    """递归收集 headers_template / pre_hook 中敏感键名下的明文字面量（排除 ``{{var}}`` 与 ``***``）。"""
-    if depth > 16:
-        return
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if (
-                is_sensitive_key(key)
-                and isinstance(value, str)
-                and value.strip()
-                and not is_template_reference(value)
-                and not is_placeholder(value)
-            ):
-                out.add(value)
-            _collect_template_literals(value, out, depth=depth + 1)
-    elif isinstance(node, list):
-        for item in node:
-            _collect_template_literals(item, out, depth=depth + 1)
-
-
 def _env_secret_values(env: Environment) -> set[str]:
     """环境全部已解密密钥值 + 模板敏感字面量（供 ``redact_secrets`` 脱敏）。"""
-    values: set[str] = set()
-    for item in env.variables or []:
-        if item.is_secret and item.value_encrypted:
-            plain = decrypt_value(item.value_encrypted)
-            if plain:
-                values.add(plain)
-    for key in ("password_encrypted",):
-        if (env.basic_auth or {}).get(key):
-            plain = decrypt_value(env.basic_auth[key])
-            if plain:
-                values.add(plain)
-    for key in ("client_key_encrypted", "key_password_encrypted", "ca_cert_encrypted", "client_cert_encrypted"):
-        if (env.mtls or {}).get(key):
-            plain = decrypt_value(env.mtls[key])
-            if plain:
-                values.add(plain)
-    _collect_template_literals(env.headers_template, values)
-    _collect_template_literals(env.pre_hook, values)
-    _collect_template_literals(env.pre_hooks, values)
-    _collect_cookie_literals(env.pre_hooks, values)
-    _collect_cookie_literals(env.cookies_template, values, is_cookie_map=True)
-    return values
-
-
-def _collect_cookie_literals(
-    node: Any,
-    out: set[str],
-    *,
-    depth: int = 0,
-    is_cookie_map: bool = False,
-) -> None:
-    """仅从 pre_hooks[].cookies 与 cookies_template 收集 Cookie 字面量（避免对 body/extract 过度打码）。"""
-    if depth > 16:
-        return
-    if isinstance(node, dict):
-        if is_cookie_map:
-            _add_cookie_values(node, out)
-            return
-        cookies = node.get("cookies")
-        if isinstance(cookies, dict):
-            _add_cookie_values(cookies, out)
-        for key, value in node.items():
-            if key == "cookies":
-                continue
-            if key == "cookies_template" and isinstance(value, dict):
-                _add_cookie_values(value, out)
-            elif isinstance(value, (dict, list)):
-                _collect_cookie_literals(value, out, depth=depth + 1, is_cookie_map=False)
-    elif isinstance(node, list):
-        for item in node:
-            _collect_cookie_literals(item, out, depth=depth + 1, is_cookie_map=False)
-
-
-def _add_cookie_values(mapping: dict[str, Any], out: set[str]) -> None:
-    for value in mapping.values():
-        if (
-            isinstance(value, str)
-            and value.strip()
-            and not is_template_reference(value)
-            and not is_placeholder(value)
-        ):
-            out.add(value)
-
+    return collect_environment_secret_values(env)
 
 
 def _has_masked_or_sensitive(node: Any) -> bool:
     """headers_template / pre_hook 是否含有敏感明文或 ``***`` 掩码值（修改目标地址时须重新填写）。"""
     found: set[str] = set()
-    _collect_template_literals(node, found)
+    collect_sensitive_literals(node, found)
     if found:
         return True
     return _contains_placeholder(node)

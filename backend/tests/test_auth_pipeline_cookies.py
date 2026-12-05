@@ -666,6 +666,10 @@ async def test_forward_false_preserves_same_host_jar_cookies_with_explicit_templ
         adapter.close()
 
     assert len(list(adapter._cookies.jar)) >= 2
+    # P2-16：forward=false 时登录/会话 Cookie 只落在 Jar，也必须进入敏感值集合。
+    sensitive = adapter.sensitive_values
+    assert "login-jar" in sensitive
+    assert "conv-jar" in sensitive
     assert len(seen["/conversation"]) == 1
     conv_cookies = _parse_cookies(seen["/conversation"][0])
     assert conv_cookies["SID"] == "login-jar"
@@ -676,3 +680,54 @@ async def test_forward_false_preserves_same_host_jar_cookies_with_explicit_templ
     assert chat_cookies["SID"] == "login-jar"
     assert chat_cookies["GW_SID"] == "conv-jar"
     assert chat_cookies["x-auth-token"] == "tok-jar-1"
+
+
+def test_bridge_cookie_domain_path_secure_and_expiry_filtering() -> None:
+    """P2-21：桥接 Cookie 保存并校验 Domain/Path/Secure/Expires/Max-Age。"""
+    env = _single_hop_env()
+    adapter = TargetApiAdapter(env)
+    response = httpx.Response(
+        200,
+        headers=[
+            ("set-cookie", "SECURE_ONLY=1; Path=/app; Secure"),
+            ("set-cookie", "DOMAIN_WIDE=2; Domain=.example.com; Path=/"),
+            ("set-cookie", "OTHER_DOMAIN=6; Domain=.other.com; Path=/"),
+            ("set-cookie", "EXPIRED=3; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("set-cookie", "MAXAGE_ZERO=4; Path=/; Max-Age=0"),
+            ("set-cookie", "SUBPATH=5; Path=/app"),
+        ],
+        request=httpx.Request("GET", "https://login.example.com/auth"),
+    )
+    try:
+        adapter._sync_bridge_cookies(response)
+
+        same_host_https = adapter._bridge_values_for(
+            "https://login.example.com/app/detail"
+        )
+        assert same_host_https["SECURE_ONLY"] == "1"
+        assert same_host_https["SUBPATH"] == "5"
+        assert same_host_https["DOMAIN_WIDE"] == "2"
+        assert "OTHER_DOMAIN" not in same_host_https
+
+        same_host_http = adapter._bridge_values_for(
+            "http://login.example.com/app/detail"
+        )
+        assert "SECURE_ONLY" not in same_host_http
+        assert same_host_http["SUBPATH"] == "5"
+
+        wrong_path = adapter._bridge_values_for("https://login.example.com/other")
+        assert "SECURE_ONLY" not in wrong_path
+        assert "SUBPATH" not in wrong_path
+
+        cross_host = adapter._bridge_values_for("https://api.example.com/anything")
+        assert cross_host["DOMAIN_WIDE"] == "2"
+        assert "SECURE_ONLY" not in cross_host
+
+        assert "EXPIRED" not in adapter._bridge_values_for(
+            "https://login.example.com/app"
+        )
+        assert "MAXAGE_ZERO" not in adapter._bridge_values_for(
+            "https://login.example.com/app"
+        )
+    finally:
+        adapter.close()

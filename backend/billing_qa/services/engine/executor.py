@@ -317,7 +317,6 @@ class CaseExecutor:
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
         secret_token = None
-        runtime_secret_token = None
         progress.trace_ref = trace_ref
         try:
             async with SessionLocal() as db:
@@ -357,13 +356,12 @@ class CaseExecutor:
             else:
                 raise ValidationError(f"不支持的用例类型: {case_type}")
 
-            # P1-03：把本执行运行期 pre_hook 提取的 Token / 桥接 Cookie 并入脱敏集，
-            # 覆盖自检、阶段 A 遥测写盘、_finalize 错误堆栈与冷盘轨迹。
-            if adapter.sensitive_values:
-                merged_secrets = frozenset(
-                    current_secret_values_var.get() | adapter.sensitive_values
-                )
-                runtime_secret_token = current_secret_values_var.set(merged_secrets)
+            # P1-04：主对话/流式全部返回后再兜底合并一次；逐轮写盘与失败收口
+            # 由 _merge_runtime_secrets 在各自写库/推事件前提前注入。
+            self._merge_runtime_secrets(adapter)
+            await self._persist_runtime_secrets(
+                adapter, ctx, execution_id, progress
+            )
 
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
             await _publish_execution_event(
@@ -455,6 +453,9 @@ class CaseExecutor:
         except Exception as exc:
             logger.exception("用例执行失败 execution=%s", execution_id)
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
+            # P1-04：单轮/流式中断时也必须在写 error_message 与 status SSE 前
+            # 合并本执行已经拿到的运行期 Token/Cookie，否则错误体回显会明文入库。
+            self._merge_runtime_secrets(adapter)
             await self._mark_error(
                 execution_id,
                 exc,
@@ -465,8 +466,6 @@ class CaseExecutor:
                 progress=progress,
             )
         finally:
-            if runtime_secret_token is not None:
-                current_secret_values_var.reset(runtime_secret_token)
             if secret_token is not None:
                 current_secret_values_var.reset(secret_token)
             if adapter is not None:
@@ -477,6 +476,56 @@ class CaseExecutor:
                 finally:
                     adapter.close()
         return execution_id
+
+    def _merge_runtime_secrets(self, adapter: TargetApiAdapter | None) -> None:
+        """把本执行当前已提取的运行期 Token/Cookie 并入脱敏 ContextVar（P1-04）。
+
+        必须在任何 ``_save_turn`` / ``_mark_error`` / SSE 推送之前调用；多次调用
+        是幂等的，最终由 ``execute()`` 的 ``finally`` 重置回环境初始值。
+        """
+        if adapter is None:
+            return
+        values = adapter.sensitive_values
+        if not values:
+            return
+        current = current_secret_values_var.get()
+        merged = frozenset(current | values)
+        if merged != current:
+            current_secret_values_var.set(merged)
+
+    async def _persist_runtime_secrets(
+        self,
+        adapter: TargetApiAdapter | None,
+        ctx: ExecutionContext,
+        execution_id: int,
+        progress: _RunProgress | None,
+    ) -> None:
+        """阶段 A 结束后把动态运行期密钥加密暂存到冷盘旁路文件（P1-05）。
+
+        仅绑定遥测底座且存在 trace_ref 时落盘；阶段 B 收敛为 ENRICHED/FAILED
+        或维护清理时自动删除，绝不进入 PostgreSQL / ``.json.zst`` / API 返回体。
+        """
+        if adapter is None or not getattr(ctx.env, "telemetry_provider_id", None):
+            return
+        values = adapter.sensitive_values
+        if not values:
+            return
+        project_id = current_project_id()
+        trace_ref = progress.trace_ref if progress is not None else None
+        if project_id is None or not trace_ref:
+            return
+        try:
+            await trace_store.write_execution_secrets(
+                project_id=int(project_id),
+                ref=trace_ref,
+                values=values,
+                domain_code=current_domain_code_var.get(),
+                stage=current_project_stage_var.get(),
+            )
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件写入失败 execution=%s", execution_id, exc_info=True
+            )
 
     # ------------------------------------------------------------------ #
     # 三种用例形态
@@ -517,6 +566,7 @@ class CaseExecutor:
         record = self._build_record(
             1, query, "STATIC", response, rule, session_id=effective_session
         )
+        self._merge_runtime_secrets(adapter)
         await self._save_turn(execution_id, record, progress=progress)
         if progress is not None:
             progress.turns_used = 1
@@ -576,6 +626,7 @@ class CaseExecutor:
             record = self._build_record(
                 index, query, "STATIC", response, rule, session_id=session_id
             )
+            self._merge_runtime_secrets(adapter)
             await self._save_turn(execution_id, record, progress=progress)
             records.append(record)
             if progress is not None:
@@ -748,6 +799,7 @@ class CaseExecutor:
                         "simulator_completion_tokens": sim_completion_tokens,
                     }
                 )
+                self._merge_runtime_secrets(adapter)
                 await self._save_turn(execution_id, record, progress=progress)
                 records.append(record)
                 if progress is not None:
@@ -1842,6 +1894,17 @@ class CaseExecutor:
                 outcome.self_check.status if outcome.self_check is not None else None
             ),
         )
+        # P1-05：阶段 A 已收敛（同步完成 / 未启用 / 无异步待办）时不再需要
+        # 运行期密钥旁路文件；仅 PENDING/PARTIAL 保留给阶段 B 消费。
+        if outcome.telemetry_status not in {"PENDING", "PARTIAL"}:
+            cleanup_project_id = current_project_id()
+            if cleanup_project_id is not None and trace_ref:
+                await trace_store.delete_execution_secrets(
+                    project_id=int(cleanup_project_id),
+                    ref=trace_ref,
+                    domain_code=current_domain_code_var.get(),
+                    stage=current_project_stage_var.get(),
+                )
         return True
 
     async def _mark_error(

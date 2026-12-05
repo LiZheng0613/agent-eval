@@ -2917,6 +2917,8 @@ class BatchScheduler:
                 status=ExecutionStatus.ERROR,
                 pass_flag=False,
                 attempt_no=attempt_no,
+                # P2-19：缺失用例终态同样固化当前阶段，避免按 stage 过滤的任务详情消失。
+                project_stage=current_project_stage_var.get(),
                 error_kind="BUSINESS",
                 error_message="用例不存在或已删除，无法执行",
                 started_at=current,

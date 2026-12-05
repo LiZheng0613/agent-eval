@@ -529,7 +529,7 @@ class BaseTelemetryProvider(Protocol):
    - **禁止自建 `httpx.AsyncClient`**：必须统一使用框架注入的 `ctx.http_client`，确保底座出站域名受 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) SSRF 白名单监管、禁用重定向、`follow_redirects=False` 并复用底座连接池与 mTLS；
    - **禁止手写 SQL 或直接写 `TurnTrace`**：插件只返回纯数据 DTO（`TurnTelemetryPatch`），统一由平台写入器在行锁 + RLS 上下文 + `redact_secrets` 脱敏下合并落库与 `.json.zst`；
    - **必须做好局部成功容错**：即使 5 轮中只有 3 轮能查到 `trace-detail`，也应通过 `partial_patches` 回传并触发退避重试，避免单轮缺失拖死整条 Trace。
-4. **验证验收**：插件目录配套 Mock 测试契约基类（`TelemetryProviderContractTest`），只需传入几份录制 JSON 样本即可本地 0 外部依赖全自动跑通回归。
+4. **验证验收**：插件目录配套 Mock 测试断言工具基类（`TelemetryProviderContractTest`），提供录制样本结构 / Trace 脱敏等静态断言助手；插件作者可基于该基类组合自己的 Mock 传输层回归用例，无需真实外部底座。
 
 ---
 

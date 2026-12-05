@@ -36,16 +36,78 @@ SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "sessionkey",
 )
 
+#: 需要按「完整单词」识别的敏感键名（避免 ``auth`` 误杀 ``author``、``authorization_type``
+#: 之外的正常字段；``authCode`` / ``auth_code`` 会先拆成 ``auth`` + ``code`` 再命中）。
+SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "auth",
+        "jwt",
+        "sid",
+        "bearer",
+        "access",
+        "sessionid",
+    }
+)
+
+#: 与敏感词同名片段、但业务上明确不是凭据的键（P1-05 要求绝不误杀）。
+NON_SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "authtype",
+        "authmode",
+        "authmethod",
+        "authscheme",
+        "authflow",
+        "authstatus",
+        "authenabled",
+        "author",
+        "authors",
+        "accessibility",
+        "accesstype",
+        "accessmode",
+        "sessiontype",
+        "sessionmode",
+        "sessionstatus",
+        "sessionsync",
+        "statement",
+        "traceid",
+        "spanid",
+        "nodeid",
+        "queryid",
+        "userquery",
+        "columns",
+        "rows",
+        "cachestatus",
+    }
+)
+
 _VARIABLE_REFERENCE = re.compile(r"^\s*\{\{\s*[^{}]+\s*\}\}\s*$")
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
+_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_KEY_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
 def _normalize_key(key: Any) -> str:
     return re.sub(r"[-_\s]", "", str(key or "")).lower()
 
 
+def _key_tokens(key: Any) -> list[str]:
+    """把 ``x-auth`` / ``authCode`` / ``sessionId`` 拆成小写单词。"""
+    text = _CAMEL_BOUNDARY.sub(r"\1 \2", str(key or ""))
+    text = _ACRONYM_BOUNDARY.sub(r"\1 \2", text)
+    return [token.lower() for token in _KEY_TOKEN_RE.findall(text)]
+
+
 def is_sensitive_key(key: Any) -> bool:
     normalized = _normalize_key(key)
-    return bool(normalized) and any(marker in normalized for marker in SENSITIVE_KEY_MARKERS)
+    if not normalized:
+        return False
+    if normalized in NON_SENSITIVE_KEY_EXACT:
+        return False
+    if any(marker in normalized for marker in SENSITIVE_KEY_MARKERS):
+        return True
+    return normalized in SENSITIVE_KEY_TOKENS or any(
+        token in SENSITIVE_KEY_TOKENS for token in _key_tokens(key)
+    )
 
 
 def is_placeholder(value: Any) -> bool:

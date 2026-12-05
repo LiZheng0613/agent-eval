@@ -6,9 +6,10 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import noload
+from sqlalchemy.orm import noload, selectinload
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
 from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session, open_scoped_session
@@ -20,6 +21,11 @@ from billing_qa.services.storage.hydrate import hydrate_execution_detail, load_c
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 from billing_qa.services.telemetry import runner as telemetry_runner
 from billing_qa.services.telemetry.client import TelemetryConfigError
+from billing_qa.services.telemetry.secret_scope import (
+    collect_binding_secret_values,
+    collect_environment_secret_values,
+    collect_provider_secret_values,
+)
 
 logger = get_logger(__name__)
 
@@ -85,7 +91,11 @@ async def _load_snapshot(
         if record is None:
             return None
         env = (
-            await db.get(Environment, int(record.environment_id))
+            await db.scalar(
+                select(Environment)
+                .where(Environment.id == int(record.environment_id))
+                .options(selectinload(Environment.variables))
+            )
             if record.environment_id
             else None
         )
@@ -109,11 +119,25 @@ async def _load_snapshot(
         if isinstance(snapshot, dict):
             request_variables = snapshot.get("request_variables") or {}
         binding = dict(env.telemetry_binding or {}) if env is not None else {}
+        secret_values: set[str] = set()
+        if env is not None:
+            secret_values |= collect_environment_secret_values(env)
+        secret_values |= collect_binding_secret_values(binding)
+        secret_values |= collect_provider_secret_values(provider)
+        # 阶段 A 动态提取的 Token/Cookie 通过加密旁路文件跨进程传递，
+        # 阶段 B 写盘前与静态密钥一起注入 ContextVar（P1-05）。
+        secret_values |= await trace_store.read_execution_secrets(
+            project_id=int(record.project_id),
+            ref=record.trace_blob_ref,
+            domain_code=domain_code,
+            stage=stage,
+        )
         return {
             "record": record,
             "turns": turns,
             "provider": provider,
             "binding": binding,
+            "secret_values": secret_values,
             "request_variables": request_variables,
             "trace_ref": record.trace_blob_ref,
             "started_at": record.started_at,
@@ -277,6 +301,14 @@ async def _commit_result(
         record.telemetry_attempts = attempts
         record.telemetry_next_retry_at = next_retry
         await db.commit()
+        if new_status in {"ENRICHED", "FAILED"}:
+            # P1-05：阶段 B 已收敛，动态密钥旁路文件不再需要，立即删除。
+            await trace_store.delete_execution_secrets(
+                project_id=project_id,
+                ref=trace_ref,
+                domain_code=domain_code,
+                stage=stage,
+            )
         return True
 
 
@@ -291,6 +323,25 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
     )
     if snapshot is None:
         return False
+    # P1-05：阶段 B cron 没有执行器上下文，必须显式注入「环境/底座静态密钥 ∪
+    # 阶段 A 动态运行期密钥」，覆盖 _commit_result 的冷盘写盘与错误文本。
+    secret_token = current_secret_values_var.set(
+        frozenset(snapshot.get("secret_values") or ())
+    )
+    try:
+        return await _process_execution_snapshot(candidate, snapshot)
+    finally:
+        current_secret_values_var.reset(secret_token)
+
+
+async def _process_execution_snapshot(
+    candidate: dict[str, Any], snapshot: dict[str, Any]
+) -> bool:
+    execution_id = int(candidate["execution_id"])
+    project_id = int(candidate["project_id"])
+    stage = candidate.get("stage")
+    domain_id = candidate.get("domain_id")
+    domain_code = candidate.get("domain_code")
     provider = snapshot["provider"]
     binding = snapshot["binding"]
     fence_kwargs = {
@@ -322,9 +373,15 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
             )
         )
     )
-    if binding.get("async_enabled") is False or (
-        "async_enabled" not in binding and generic_async_disabled
-    ):
+    if generic_async_disabled or binding.get("async_enabled") is False:
+        if generic_async_disabled and binding.get("async_enabled") is not False:
+            # P2-20：GENERIC_HTTP 底座明确关闭异步管线时，环境侧的
+            # async_enabled=True 不能反向强行调用 collect_turns_async，
+            # 否则同步轨道已成功也会被插件永久错误收敛为 FAILED。
+            logger.warning(
+                "底座未启用 async_detail_pipeline，忽略环境 async_enabled=True 并收敛 ENRICHED execution=%s",
+                execution_id,
+            )
         result = telemetry_runner.TelemetryCollectResult.complete()
         return await _commit_result(
             execution_id=execution_id,
