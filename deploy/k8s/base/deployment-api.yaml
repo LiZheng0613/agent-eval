@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/part-of: billing-qa
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+        app.kubernetes.io/part-of: billing-qa
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 1300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: billing-qa/backend:v1.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["api"]
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: bqb-config
+            - secretRef:
+                name: bqb-secrets
+          env:
+            - name: APP_ROLE
+              value: api
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: bqb-config
+                  key: POSTGRES_DB
+            - name: DB_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_USER
+            - name: DB_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_PASSWORD
+            - name: DATABASE_URL
+              value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: REDIS_PASSWORD
+            - name: REDIS_URL
+              value: redis://:$(REDIS_PASSWORD)@redis:6379/1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: trace-data
+              mountPath: /data/traces
+            - name: tmp
+              mountPath: /tmp
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      volumes:
+        - name: trace-data
+          persistentVolumeClaim:
+            claimName: trace-data
+        - name: tmp
+          emptyDir: {}

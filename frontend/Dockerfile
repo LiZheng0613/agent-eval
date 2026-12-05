@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build Vue 3 + TypeScript static bundle
 # ==============================================================================
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
@@ -18,7 +18,7 @@ RUN npm run build
 # ==============================================================================
 # Stage 2: Unprivileged Nginx runtime serving SPA + reverse proxy
 # ==============================================================================
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.30-alpine AS runtime
 
 ARG APP_VERSION=dev
 ARG VCS_REF=unknown

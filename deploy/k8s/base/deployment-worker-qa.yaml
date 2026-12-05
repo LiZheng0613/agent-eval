@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-qa
+  labels:
+    app.kubernetes.io/name: worker-qa
+    app.kubernetes.io/part-of: billing-qa
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker-qa
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker-qa
+        app.kubernetes.io/part-of: billing-qa
+    spec:
+      terminationGracePeriodSeconds: 1300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker-qa
+          image: billing-qa/backend:v1.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["worker"]
+          envFrom:
+            - configMapRef:
+                name: bqb-config
+            - secretRef:
+                name: bqb-secrets
+          env:
+            - name: APP_ROLE
+              value: worker
+            - name: WORKER_ID
+              value: bqb-worker-qa
+            - name: WORKER_STAGE_FILTER
+              value: QA
+            - name: INLINE_WORKER_ENABLED
+              value: "false"
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: bqb-config
+                  key: POSTGRES_DB
+            - name: DB_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_USER
+            - name: DB_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_PASSWORD
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: REDIS_PASSWORD
+            - name: DATABASE_URL
+              value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)
+            - name: REDIS_URL
+              value: redis://:$(REDIS_PASSWORD)@redis:6379/1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: trace-data
+              mountPath: /data/traces
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import billing_qa"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import billing_qa"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      volumes:
+        - name: trace-data
+          persistentVolumeClaim:
+            claimName: trace-data
+        - name: tmp
+          emptyDir: {}

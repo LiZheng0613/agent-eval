@@ -96,7 +96,7 @@ services:
     command:
       - sh
       - -c
-      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
+      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Valkey/Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec valkey-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
     volumes:
       - redis_data:/data
     deploy:

@@ -6,10 +6,12 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any, Self
 
 import httpx
 import pytest
+import yaml
 
 from billing_qa.core import event_bus as event_bus_module
 from billing_qa.core.config import settings
@@ -20,6 +22,9 @@ from billing_qa.db import session as session_module
 from billing_qa.main import app
 
 pytestmark = pytest.mark.asyncio
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_K8S_BASE = _REPO_ROOT / "deploy" / "k8s" / "base"
 
 
 def _client() -> httpx.AsyncClient:
@@ -215,3 +220,166 @@ async def test_event_bus_reconnects_after_late_redis(
     finally:
         stop_listen.set()
         await bus.stop()
+
+
+# --------------------------------------------------------------------------- #
+# ARCH-005 WP-04：全栈版本底座与极简单机 K8s 清单静态/语义校验
+# --------------------------------------------------------------------------- #
+def _load_k8s_documents() -> list[dict[str, Any]]:
+    documents: list[dict[str, Any]] = []
+    files = sorted(_K8S_BASE.glob("*.yaml"))
+    assert files, "deploy/k8s/base 缺少 YAML 清单"
+    for path in files:
+        with path.open("r", encoding="utf-8") as handle:
+            for document in yaml.safe_load_all(handle):
+                if document:
+                    documents.append(document)
+    return documents
+
+
+def _iter_pod_specs(documents: list[dict[str, Any]]):
+    for document in documents:
+        kind = document.get("kind")
+        if kind in {"Deployment", "StatefulSet", "Job"}:
+            yield document, document["spec"]["template"]["spec"]
+
+
+async def test_k8s_manifests_are_valid_yaml_with_required_resources() -> None:
+    documents = _load_k8s_documents()
+    kinds = [document.get("kind") for document in documents]
+    for required in (
+        "ConfigMap",
+        "Secret",
+        "PersistentVolumeClaim",
+        "StatefulSet",
+        "Job",
+        "Deployment",
+        "Service",
+        "Ingress",
+    ):
+        assert required in kinds, f"缺少 {required} 资源"
+    names = {document.get("metadata", {}).get("name") for document in documents}
+    for required_name in (
+        "postgres",
+        "valkey",
+        "db-init",
+        "api",
+        "worker-qa",
+        "worker-dev",
+        "cron",
+        "frontend",
+        "redis",
+    ):
+        assert required_name in names, f"缺少资源 {required_name}"
+
+
+async def test_k8s_security_baseline_and_single_replica() -> None:
+    documents = _load_k8s_documents()
+    for document, pod_spec in _iter_pod_specs(documents):
+        name = document["metadata"]["name"]
+        pod_security = pod_spec.get("securityContext") or {}
+        assert pod_security.get("runAsNonRoot") is True, f"{name} 必须 runAsNonRoot"
+        for container in pod_spec.get("containers", []):
+            security = container.get("securityContext") or {}
+            assert security.get("allowPrivilegeEscalation") is False, name
+            assert security.get("readOnlyRootFilesystem") is True, name
+            capabilities = security.get("capabilities") or {}
+            assert capabilities.get("drop") == ["ALL"], name
+        if document["kind"] == "Deployment":
+            assert document["spec"].get("replicas", 1) == 1, f"{name} 必须 replicas: 1"
+        if (document["kind"] == "Deployment" and name in {
+            "api", "worker-qa", "worker-dev", "cron"
+        }):
+            assert pod_spec.get("terminationGracePeriodSeconds") == 1300, name
+        if name in {"api", "worker-qa", "worker-dev", "cron"}:
+            assert pod_spec.get("containers"), name
+
+
+async def test_k8s_api_uses_live_and_ready_probes() -> None:
+    documents = _load_k8s_documents()
+    api = next(
+        document
+        for document in documents
+        if document.get("kind") == "Deployment"
+        and document["metadata"]["name"] == "api"
+    )
+    container = api["spec"]["template"]["spec"]["containers"][0]
+    assert container["livenessProbe"]["httpGet"]["path"] == "/health/live"
+    assert container["readinessProbe"]["httpGet"]["path"] == "/health/ready"
+    pre_stop = container.get("lifecycle", {}).get("preStop", {})
+    assert pre_stop, "API 必须配置 preStop 摘流"
+
+
+async def test_k8s_postgres_valkey_versions_and_volume_paths() -> None:
+    documents = _load_k8s_documents()
+    postgres = next(
+        document
+        for document in documents
+        if document.get("kind") == "StatefulSet"
+        and document["metadata"]["name"] == "postgres"
+    )
+    pg_container = postgres["spec"]["template"]["spec"]["containers"][0]
+    assert pg_container["image"] == "postgres:18-alpine"
+    mounts = {item["mountPath"] for item in pg_container["volumeMounts"]}
+    assert "/var/lib/postgresql" in mounts
+    assert "/var/lib/postgresql/data" not in mounts
+
+    valkey = next(
+        document
+        for document in documents
+        if document.get("kind") == "StatefulSet"
+        and document["metadata"]["name"] == "valkey"
+    )
+    valkey_container = valkey["spec"]["template"]["spec"]["containers"][0]
+    assert valkey_container["image"] == "valkey/valkey:9-alpine"
+    assert "valkey-server" in " ".join(valkey_container["args"])
+
+
+async def test_container_images_and_python_baseline_are_upgraded() -> None:
+    backend_dockerfile = (_REPO_ROOT / "backend" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    frontend_dockerfile = (_REPO_ROOT / "frontend" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "python:3.14-slim" in backend_dockerfile
+    assert "node:26-alpine" in frontend_dockerfile
+    assert "nginxinc/nginx-unprivileged:1.30-alpine" in frontend_dockerfile
+
+    pyproject = (_REPO_ROOT / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'requires-python = ">=3.14"' in pyproject
+    assert 'target-version = "py314"' in pyproject
+    assert '"mcp>=1.20.0,<2.0.0"' in pyproject
+
+    for relative in (
+        "backend/billing_qa/services/engine/executor.py",
+        "backend/billing_qa/services/engine/queue.py",
+        "backend/billing_qa/services/engine/scheduler.py",
+    ):
+        source = (_REPO_ROOT / relative).read_text(encoding="utf-8")
+        assert "uuid.uuid7()" in source, relative
+
+
+async def test_compose_uses_postgres18_valkey9_and_correct_volume() -> None:
+    compose = (_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    prod = (
+        _REPO_ROOT / "deploy" / "compose" / "docker-compose.prod.yml"
+    ).read_text(encoding="utf-8")
+    assert "${POSTGRES_IMAGE:-postgres:18-alpine}" in compose
+    assert "${CACHE_IMAGE:-valkey/valkey:9-alpine}" in compose
+    assert "pg_data:/var/lib/postgresql" in compose
+    assert "pg_data:/var/lib/postgresql/data" not in compose
+    assert "valkey-server" in compose
+    assert '"valkey-cli", "ping"' in compose
+    assert "valkey-server" in prod
+    assert "redis:7-alpine" not in compose
+    assert "postgres:16-alpine" not in compose
+
+
+async def test_nginx_blocks_public_metrics_endpoint() -> None:
+    nginx = (
+        _REPO_ROOT / "frontend" / "nginx" / "default.conf.template"
+    ).read_text(encoding="utf-8")
+    assert "location = /metrics" in nginx
+    assert "return 403" in nginx
+

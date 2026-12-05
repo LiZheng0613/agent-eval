@@ -2908,7 +2908,7 @@ class BatchScheduler:
         async with SessionLocal() as db:
             current = now()
             record = ExecutionRecord(
-                trace_uid=uuid.uuid4().hex,
+                trace_uid=str(uuid.uuid7()),
                 task_id=task_id,
                 case_id=case_id,
                 case_version=0,

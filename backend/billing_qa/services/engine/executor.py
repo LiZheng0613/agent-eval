@@ -1006,7 +1006,7 @@ class CaseExecutor:
         trace_ref: str | None = None
         async with SessionLocal() as db:
             record = ExecutionRecord(
-                trace_uid=str(uuid.uuid4()),
+                trace_uid=str(uuid.uuid7()),
                 task_id=task_id,
                 case_id=case_id,
                 case_version=case_version,

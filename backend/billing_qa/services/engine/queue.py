@@ -229,7 +229,7 @@ async def _enqueue_locked(
             ExecutionRecord(
                 project_id=task.project_id,
                 project_stage=stage,
-                trace_uid=str(uuid.uuid4()),
+                trace_uid=str(uuid.uuid7()),
                 task_id=task.id,
                 case_id=int(case_id),
                 case_version=version,
@@ -426,7 +426,7 @@ async def promote_retry_requests(
                 ExecutionRecord(
                     project_id=int(project_id),
                     project_stage=str(_stage) if _stage else None,
-                    trace_uid=str(uuid.uuid4()),
+                    trace_uid=str(uuid.uuid7()),
                     task_id=int(task_id),
                     case_id=int(case_id),
                     case_version=version,
@@ -653,7 +653,7 @@ async def enqueue_retry_if_needed(claim: ClaimedCase) -> bool:
             ExecutionRecord(
                 project_id=claim.project_id,
                 project_stage=stage,
-                trace_uid=str(uuid.uuid4()),
+                trace_uid=str(uuid.uuid7()),
                 task_id=claim.task_id,
                 case_id=claim.case_id,
                 case_version=claim.case_version,
