@@ -258,7 +258,7 @@ class PreHookStep(BaseModel):
 
 **`Environment` 绑定关系**：
 - `Environment.telemetry_provider_id` 指向绑定的底座（为空则跳过所有外部回填，100% 兼容原有环境）；
-- `Environment.telemetry_binding`（JSON）：存放具体到该被测环境的参数，例如 `{"agent_code": "bill-qa-v2", "channel": "仿真", "sync_enabled": true, "async_enabled": true}`。
+- `Environment.telemetry_binding`（JSON）：存放具体到该被测环境的参数，例如 `{"agent_code": "bill-qa-v2", "channel": "仿真", "sync_enabled": true, "async_enabled": true}`（**仅用于非敏感环境参数，严禁存放密钥或令牌；密钥统一放入 `TelemetryProvider.auth_config`**）。
 
 ### 4.2 `.json.zst` 冷盘零表扩张扩展 + 最小调度状态列
 
@@ -373,8 +373,7 @@ class PreHookStep(BaseModel):
       "predicates": [
         { "item_field": "$.userQuery", "equals_turn_field": "query", "normalize": "trim" },
         { "item_field": "$.userId", "equals_var": "userid", "optional": true }
-      ],
-      "fallback_time_window_ms": 15000
+      ]
     },
     "detail_step": {
       "method": "GET",

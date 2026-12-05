@@ -321,4 +321,53 @@ describe('ARCH-006 Trace components', () => {
     await switchToDetail()
     expect(wrapper.findAll('.tp-node-body').length).toBe(0)
   })
+
+  it('P2 非数组 rows 与 null 行防御渲染不崩溃', async () => {
+    const turn = makeTurn()
+    const cloned = structuredClone(telemetryTracks)
+    turn.telemetryTracks = cloned
+    turn.turn.telemetry_tracks = cloned
+    cloned.detail_async.data_queries = [
+      {
+        seq: 1,
+        engine: 'SQL',
+        tool_name: 'sql_bad',
+        statement: 'SELECT * FROM demo',
+        status: 'SUCCESS',
+        columns: ['id', 'name'],
+        rows: [null, [1, 'ok']] as never,
+      },
+      {
+        seq: 2,
+        engine: 'SQL',
+        tool_name: 'sql_obj',
+        statement: 'SELECT 1',
+        status: 'SUCCESS',
+        columns: ['a'],
+        rows: { unexpected: true } as never,
+      },
+    ]
+    const wrapper = mount(TurnDrawer, {
+      props: {
+        open: true,
+        turn: turn as never,
+        turns: [turn as never],
+        model: makeModel(turn) as never,
+        detail: null,
+        section: 'exec',
+        evidTab: 'chain',
+        focusTag: null,
+        openRows: new Set<string>(),
+      },
+      global: {
+        plugins: [createPinia()],
+        stubs: { teleport: true },
+      },
+    })
+    const buttons = wrapper.findAll('.track-btn')
+    await buttons[buttons.length - 1].trigger('click')
+    expect(wrapper.text()).toContain('SELECT * FROM demo')
+    expect(wrapper.text()).toContain('ok')
+    expect(wrapper.text()).toContain('共 0 行')
+  })
 })

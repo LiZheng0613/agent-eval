@@ -149,17 +149,28 @@ watch(() => props.track, resetPanelState)
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(row, rowIndex) in (query.rows ?? []).slice(0, PAGE_ROWS)" :key="rowIndex">
+                <tr
+                  v-for="(row, rowIndex) in (Array.isArray(query.rows) ? query.rows : []).slice(0, PAGE_ROWS)"
+                  :key="rowIndex"
+                >
                   <td v-for="(column, columnIndex) in query.columns" :key="column">
-                    {{ formatCell(Array.isArray(row) ? row[columnIndex] : (row as Record<string, unknown>)[column]) }}
+                    {{
+                      formatCell(
+                        Array.isArray(row)
+                          ? row[columnIndex]
+                          : row && typeof row === 'object'
+                            ? (row as Record<string, unknown>)[column]
+                            : row,
+                      )
+                    }}
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
           <div class="tp-meta">
-            共 {{ query.row_count ?? (query.rows ?? []).length }} 行
-            <template v-if="(query.rows ?? []).length > PAGE_ROWS">
+            共 {{ query.row_count ?? (Array.isArray(query.rows) ? query.rows : []).length }} 行
+            <template v-if="(Array.isArray(query.rows) ? query.rows : []).length > PAGE_ROWS">
               · 已截断展示前 {{ PAGE_ROWS }} 行
             </template>
             <template v-else-if="query.rows_truncated">

@@ -81,8 +81,9 @@ async def _telemetry_backfill_loop(stop_event: asyncio.Event) -> None:
                 TELEMETRY_LOCK_NAME, token, lock_ttl
             )
             if acquired:
+                margin = max(10.0, float(settings.telemetry_async_timeout_seconds) + 5.0)
                 deadline = datetime.now() + timedelta(
-                    seconds=max(1.0, lock_ttl - 10.0)
+                    seconds=max(1.0, lock_ttl - margin)
                 )
                 processed = await run_telemetry_backfill(deadline=deadline)
                 if processed:

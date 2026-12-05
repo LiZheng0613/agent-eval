@@ -1548,8 +1548,9 @@ class CaseExecutor:
             return
 
         has_patches = bool(result.patches)
+        saved_ok = True
         if has_patches:
-            await self._save_telemetry_payload(
+            saved_ok = await self._save_telemetry_payload(
                 execution_id=execution_id,
                 project_id=project_id,
                 trace_ref=trace_ref,
@@ -1573,11 +1574,11 @@ class CaseExecutor:
                     },
                 },
             )
-        if result.status == "COMPLETE" and not async_enabled:
+        if saved_ok and result.status == "COMPLETE" and not async_enabled:
             outcome.telemetry_status = "ENRICHED"
             outcome.telemetry_next_retry_at = None
         else:
-            outcome.telemetry_status = "PARTIAL" if has_patches else "PENDING"
+            outcome.telemetry_status = "PARTIAL" if (has_patches and saved_ok) else "PENDING"
             outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
 
     async def _save_telemetry_payload(
@@ -1588,9 +1589,9 @@ class CaseExecutor:
         trace_ref: str | None,
         progress: _RunProgress | None,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         if project_id is None or not trace_ref:
-            return
+            return True
         fence = progress.fence if progress is not None else None
         task_id = progress.task_id if progress is not None else None
         # P1-4：写冷盘前必须持行锁校验租约围栏（与 _save_turn / _finalize 同口径）。
@@ -1606,14 +1607,15 @@ class CaseExecutor:
                         "STALE_TELEMETRY_DISCARDED execution=%s reason=fence_mismatch",
                         execution_id,
                     )
-                    return
+                    return False
                 if fence is not None and await self._task_abort_intended(task_id):
                     await db.rollback()
                     logger.warning(
                         "STALE_TELEMETRY_DISCARDED execution=%s reason=task_aborted",
                         execution_id,
                     )
-                    return
+                    return False
+                saved = True
                 try:
                     await trace_store.save_execution_trace(
                         project_id=int(project_id),
@@ -1626,12 +1628,15 @@ class CaseExecutor:
                         stage=current_project_stage_var.get(),
                     )
                 except TraceStorageError:
+                    saved = False
                     logger.warning(
                         "遥测轨道写盘失败 execution=%s", execution_id, exc_info=True
                     )
                 await db.rollback()
+                return saved
         except TraceStorageError:
             logger.warning("遥测轨道写盘失败 execution=%s", execution_id, exc_info=True)
+            return False
 
     async def _save_telemetry_root(
         self,

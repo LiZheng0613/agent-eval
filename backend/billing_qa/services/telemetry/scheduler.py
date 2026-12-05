@@ -251,8 +251,18 @@ async def _commit_result(
                 )
             except TraceStorageError:
                 logger.warning(
-                    "遥测异步轨道写盘失败 execution=%s", execution_id, exc_info=True
+                    "遥测异步轨道写盘失败，保持可重试状态 execution=%s",
+                    execution_id,
+                    exc_info=True,
                 )
+                if old_attempts >= len(delays):
+                    new_status = "FAILED"
+                    next_retry = None
+                else:
+                    new_status = "PARTIAL" if result.patches else "PENDING"
+                    next_retry = now() + timedelta(
+                        seconds=delays[min(old_attempts, len(delays) - 1)]
+                    )
         record.telemetry_status = new_status
         record.telemetry_attempts = attempts
         record.telemetry_next_retry_at = next_retry

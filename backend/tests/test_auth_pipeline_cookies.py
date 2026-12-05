@@ -575,3 +575,49 @@ async def test_cookie_template_and_header_override_without_duplicates() -> None:
     assert cookies["extra"] == "header"
     # 其余来源仍保留
     assert cookies["GW_SID"] == "gw-1"
+
+
+async def test_cookie_deletion_max_age_zero_and_case_insensitive_headers() -> None:
+    """P2：主对话 Max-Age=0 删除桥接 Cookie；同时存在 Cookie/cookie 头全部摘除不重传。"""
+    env = _single_hop_env()
+    env.pre_hooks = []
+    env.pre_hook = None
+    env.body_template = {"query": "{{query}}"}
+    env.cookies_template = {"TEMPL": "1"}
+    env.headers_template = {"Cookie": "A=1", "cookie": "B=2"}
+    seen: list[list[str]] = []
+    turn = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        seen.append(request.headers.get_list("cookie"))
+        if turn["n"] == 1:
+            return httpx.Response(
+                200,
+                json={"answer": "t1"},
+                headers={"set-cookie": "GW_SID=alive; Path=/"},
+            )
+        if turn["n"] == 2:
+            return httpx.Response(
+                200,
+                json={"answer": "t2"},
+                headers={"set-cookie": "GW_SID=; Max-Age=0; Path=/"},
+            )
+        return httpx.Response(200, json={"answer": "t3"})
+
+    adapter = TargetApiAdapter(env)
+    _attach_mock_client(adapter, handler)
+    try:
+        await adapter.chat("turn1")
+        await adapter.chat("turn2")
+        await adapter.chat("turn3")
+    finally:
+        await adapter.aclose()
+        adapter.close()
+
+    # 每次只发出唯一一个 Cookie 请求头
+    assert all(len(item) == 1 for item in seen), seen
+    c2 = _parse_cookies(seen[1][0])
+    c3 = _parse_cookies(seen[2][0])
+    assert c2["A"] == "1" and c2["B"] == "2" and c2["GW_SID"] == "alive"
+    assert "GW_SID" not in c3

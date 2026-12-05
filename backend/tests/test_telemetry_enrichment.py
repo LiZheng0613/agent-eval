@@ -1323,3 +1323,130 @@ async def test_p2_8_encrypt_auth_config_list_recursion_preserves_secret() -> Non
     decoded = decode_auth_config(updated)
     assert decoded["accounts"][0]["token"] == "REAL-LIST-SECRET"
     assert decoded["accounts"][1]["token"] == "SECOND-NEW"
+
+
+# ---------------------------------------------------------------------- #
+# 14) 复检 P1：不可再缩减时 trim_telemetry_payload 立即收敛 + 硬上限护栏
+# ---------------------------------------------------------------------- #
+async def test_trim_telemetry_payload_terminates_cleanly_on_irreducible_main_trace(
+    monkeypatch,
+) -> None:
+    from billing_qa.services.storage import trace_store as ts_module
+
+    calls = {"count": 0}
+    real_json_size = ts_module._json_size
+
+    def counting_json_size(obj: Any) -> int:
+        calls["count"] += 1
+        return real_json_size(obj)
+
+    monkeypatch.setattr(ts_module, "_json_size", counting_json_size)
+
+    huge_main_body = "M" * 60_000
+    payload = {
+        "turns": {
+            "1": {
+                "request_payload": {"body": huge_main_body},
+                "tool_calls": [{"name": "native", "ok": True}],
+                "telemetry_tracks": {
+                    "detail_async": {
+                        "track_key": "detail_async",
+                        "track_label": "底座深度异步链",
+                        "status": "READY",
+                        "data_queries": [
+                            {
+                                "seq": 1,
+                                "engine": "SQL",
+                                "tool_name": "sql",
+                                "statement": "SELECT 1",
+                                "rows": [[1]],
+                            }
+                        ],
+                        "nodes": [
+                            {
+                                "node_id": "1",
+                                "kind": "TOOL",
+                                "name": "n1",
+                                "input_data": {"a": "X" * 2000},
+                                "output_data": {"b": "Y" * 2000},
+                            }
+                        ],
+                    }
+                },
+            }
+        }
+    }
+    trimmed = ts_module.trim_telemetry_payload(payload, 2000)
+    assert calls["count"] <= 20, f"裁剪循环空转 calls={calls['count']}"
+    assert trimmed["turns"]["1"]["request_payload"]["body"] == huge_main_body
+    assert trimmed["turns"]["1"]["tool_calls"] == [{"name": "native", "ok": True}]
+    assert trimmed["turns"]["1"]["telemetry_tracks"]["detail_async"]["_truncated"] is True
+
+
+async def test_save_sync_enforces_hard_decompressed_limit(
+    monkeypatch, tmp_path
+) -> None:
+    from billing_qa.core.config import settings
+    from billing_qa.services.storage.trace_store import TraceFileStore, TraceStorageError
+
+    monkeypatch.setattr(settings, "trace_max_decompressed_bytes", 1024)
+    store = TraceFileStore()
+    path = tmp_path / "exec_1.json.zst"
+    with pytest.raises(TraceStorageError, match="超过读取上限"):
+        store._save_sync(
+            path,
+            {"turns": {"1": {"request_payload": {"body": "Z" * 5000}}}},
+            project_id=1,
+            execution_id=1,
+            task_id=None,
+            merge=False,
+        )
+    assert not path.exists()
+
+
+async def test_scheduler_keeps_retryable_status_when_trace_save_fails(
+    monkeypatch, stack
+) -> None:
+    from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
+    from billing_qa.services.telemetry.scheduler import _commit_result
+
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    execution_id = await _execute(stack, created)
+    try:
+        async def fail_save(*_args: Any, **_kwargs: Any) -> Any:
+            raise TraceStorageError("disk full")
+
+        monkeypatch.setattr(trace_store, "save_execution_trace", fail_save)
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record is not None
+            reclaim_count = int(record.reclaim_count or 0)
+            status = str(record.telemetry_status)
+            project_id = int(record.project_id)
+            project_row = await db.get(Project, project_id)
+            domain_id = int(project_row.domain_id) if project_row else None
+            stage = record.project_stage
+            trace_ref = record.trace_blob_ref
+        assert trace_ref
+        committed = await _commit_result(
+            execution_id=execution_id,
+            project_id=project_id,
+            stage=stage,
+            domain_id=domain_id,
+            expected_reclaim_count=reclaim_count,
+            expected_status=status,
+            expected_attempts=0,
+            result=TelemetryCollectResult.complete([]),
+            provider_id=created["provider_id"],
+            trace_ref=trace_ref,
+        )
+        assert committed is True
+        async with SessionLocal() as db:
+            refreshed = await db.get(ExecutionRecord, execution_id)
+            assert refreshed is not None
+            assert refreshed.telemetry_status == "PENDING"
+            assert refreshed.telemetry_next_retry_at is not None
+    finally:
+        await _cleanup_stack(created, execution_id)

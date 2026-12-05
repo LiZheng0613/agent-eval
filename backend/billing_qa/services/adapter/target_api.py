@@ -476,8 +476,7 @@ class TargetApiAdapter:
         # 服务端下发的 Set-Cookie 进入本执行独占 Jar；跨域桥接池同步接管，
         # 以便后续不同域名的网关也能携带本执行登录态（绝不写回全局/Redis）。
         if bool(step.get("forward_cookies_across_hosts", True)):
-            for name, value in response.cookies.items():
-                self._bridge_cookies[str(name)] = str(value)
+            self._sync_bridge_cookies(response)
 
     async def _ensure_token(
         self, client: httpx.AsyncClient, extra_variables: dict[str, Any] | None = None
@@ -585,11 +584,34 @@ class TargetApiAdapter:
 
     @staticmethod
     def _extract_explicit_cookie_header(headers: dict[str, str]) -> str | None:
-        """从渲染后的 headers 中摘出用户显式 Cookie 头（不区分大小写）。"""
+        """从渲染后的 headers 中摘出全部用户显式 Cookie 头（不区分大小写）。"""
+        parts: list[str] = []
         for key in list(headers):
             if str(key).lower() == "cookie":
-                return str(headers.pop(key))
-        return None
+                val = headers.pop(key)
+                if val not in (None, ""):
+                    parts.append(str(val))
+        return "; ".join(parts) if parts else None
+
+    def _sync_bridge_cookies(self, response: httpx.Response) -> None:
+        """同步响应 Set-Cookie 到本执行跨主机桥接池，支持 Max-Age=0 / 空值删键。"""
+        if hasattr(response, "headers"):
+            for raw in response.headers.get_list("set-cookie"):
+                first = raw.split(";", 1)[0]
+                name, sep, val = first.partition("=")
+                key = name.strip()
+                if not sep or not key:
+                    continue
+                attrs = raw.lower()
+                if val.strip() == "" or "max-age=0" in attrs:
+                    self._bridge_cookies.pop(key, None)
+                else:
+                    self._bridge_cookies[key] = val.strip()
+        for name, value in (response.cookies or {}).items():
+            if value in (None, ""):
+                self._bridge_cookies.pop(str(name), None)
+            else:
+                self._bridge_cookies[str(name)] = str(value)
 
     def _absorb_chat_cookies(self, response: httpx.Response) -> None:
         """主对话响应的 Set-Cookie 同步刷新本执行跨主机桥接池（P1-1）。
@@ -597,12 +619,9 @@ class TargetApiAdapter:
         单执行 Jar 已由 httpx 按域名接管；这里只补齐「主对话域下发、
         后续轮次或网关需要复用」的桥接值，绝不写入全局/Redis。
         """
-        if not response.cookies or not self._forward_cookies_across_hosts:
+        if not self._forward_cookies_across_hosts:
             return
-        for name, value in response.cookies.items():
-            if value in (None, ""):
-                continue
-            self._bridge_cookies[str(name)] = str(value)
+        self._sync_bridge_cookies(response)
 
     @property
     def hook_variables(self) -> dict[str, Any]:

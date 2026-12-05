@@ -122,15 +122,19 @@ def _trim_track_once(track: dict[str, Any]) -> bool:
             continue
         rows = query.get("rows")
         if isinstance(rows, list) and rows:
-            query["rows"] = rows[: max(1, len(rows) // 2)]
-            query["rows_truncated"] = True
-            return True
+            next_rows = rows[: len(rows) // 2] if len(rows) > 1 else []
+            if len(next_rows) < len(rows):
+                query["rows"] = next_rows
+                query["rows_truncated"] = True
+                return True
     for node in track.get("nodes") or []:
         if not isinstance(node, dict):
             continue
         for key in ("raw", "input_data", "output_data"):
             value = node.get(key)
             if value in (None, {}, [], ""):
+                continue
+            if key != "raw" and value == {"_truncated": True}:
                 continue
             node[key] = None if key == "raw" else {"_truncated": True}
             return True
@@ -183,7 +187,20 @@ def trim_telemetry_payload(
                     break
         if not changed:
             break
-        size = _json_size(payload)
+        new_size = _json_size(payload)
+        if new_size >= size:
+            # 确认未收缩时尝试彻底折叠至最小，避免任何无益重序列化空转
+            collapsed = False
+            for track_key, track in _iter_telemetry_tracks(payload):
+                if _collapse_track(track_key, track):
+                    collapsed = True
+            if not collapsed:
+                break
+            new_size = _json_size(payload)
+            if new_size >= size:
+                size = new_size
+                break
+        size = new_size
     if size > budget:
         logger.warning(
             "Trace 遥测数据裁剪后仍超过预算 budget=%s size=%s", budget, size
@@ -511,6 +528,11 @@ class TraceFileStore:
             data.setdefault("task_id", task_id)
             data = redact_secrets(data, current_secret_values_var.get())
             raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+            max_bytes = int(settings.trace_max_decompressed_bytes)
+            if len(raw) > max_bytes:
+                raise TraceStorageError(
+                    f"Trace 序列化体积超过读取上限 {max_bytes} 字节（actual={len(raw)}），拒绝写入不可读文件"
+                )
             compressor = zstd.ZstdCompressor(level=int(settings.trace_zstd_level))
             compressed = compressor.compress(raw)
             path.parent.mkdir(parents=True, exist_ok=True)
