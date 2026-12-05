@@ -30,6 +30,7 @@ from billing_qa.core.exceptions import (
 from billing_qa.core.permissions import (
     ALL_PERMISSION_CODES,
     DEFAULT_PLATFORM_ROLE_CODE,
+    PAT_ALLOWED_PLATFORM_PERMISSIONS,
     PERMISSION_BY_CODE,
     PLATFORM_AUDITOR_CODE,
     SYSTEM_ADMIN_CODE,
@@ -795,6 +796,8 @@ async def _ensure_can_assign_roles(
     if any(role.code == SYSTEM_ADMIN_CODE for role in roles):
         raise ForbiddenError("非系统管理员不能分配系统管理员角色")
     target_perms = await _role_permission_codes(db, [role.id for role in roles])
+    # ARCH-007：通知自服务权限属于个人主权能力，授予默认角色不构成越权。
+    target_perms = target_perms - PAT_ALLOWED_PLATFORM_PERMISSIONS
     if not target_perms.issubset(actor.permissions):
         raise ForbiddenError("不能分配超出自身权限范围的角色")
 

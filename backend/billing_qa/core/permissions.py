@@ -72,6 +72,10 @@ class PermissionCode(StrEnum):
 
     AUDIT_READ = "audit:read"
 
+    # ---- ARCH-007 通知自服务（个人中心 / 收件箱 / 订阅矩阵） ----
+    NOTIFICATION_READ = "notification:read"
+    NOTIFICATION_SUBSCRIBE_SELF = "notification:subscribe_self"
+
     MAINTENANCE_READ = "maintenance:read"
     MAINTENANCE_WRITE = "maintenance:write"
 
@@ -183,6 +187,24 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.ROLE_WRITE, "管理角色", "role", "write", "创建、修改角色与权限", 1301, SCOPE_PLATFORM),
     _p(PermissionCode.ROLE_ASSIGN, "分配角色", "role", "assign", "给用户分配角色", 1302, SCOPE_PLATFORM),
     _p(PermissionCode.AUDIT_READ, "查看审计日志", "audit", "read", "查看登录与操作审计", 1400, SCOPE_PLATFORM),
+    _p(
+        PermissionCode.NOTIFICATION_READ,
+        "查看本人通知",
+        "notification",
+        "read",
+        "查看本人收件箱、事件目录、订阅矩阵与投递记录",
+        1450,
+        SCOPE_PLATFORM,
+    ),
+    _p(
+        PermissionCode.NOTIFICATION_SUBSCRIBE_SELF,
+        "管理本人通知订阅",
+        "notification",
+        "subscribe_self",
+        "管理本人总开关、外部通道与订阅矩阵",
+        1451,
+        SCOPE_PLATFORM,
+    ),
     _p(PermissionCode.MAINTENANCE_READ, "查看数据治理", "maintenance", "read", "查看库容、保留策略与清理记录", 1500),
     _p(PermissionCode.MAINTENANCE_WRITE, "执行数据清理", "maintenance", "write", "预览或执行数据清理", 1501),
     _p(PermissionCode.PROJECT_READ, "查看项目", "project", "read", "查看所属项目与项目内资源", 1600),
@@ -371,6 +393,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.ROLE_READ.value,
                 PermissionCode.OPS_WORKERS_READ.value,
                 PermissionCode.OPS_PLATFORM_READ.value,
+                PermissionCode.NOTIFICATION_READ.value,
             }
         ),
     ),
@@ -380,7 +403,12 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
         description="新建账号默认角色；内置锁定为空权限底座，业务权限完全来源于领域/项目成员角色",
         data_scope="ALL",
         is_system=True,
-        permissions=frozenset(),
+        permissions=frozenset(
+            {
+                PermissionCode.NOTIFICATION_READ.value,
+                PermissionCode.NOTIFICATION_SUBSCRIBE_SELF.value,
+            }
+        ),
     ),
 )
 
@@ -582,8 +610,17 @@ SCOPE_PERMISSION_CODES: dict[str, frozenset[str]] = {
 }
 PLATFORM_ONLY_PERMISSIONS: frozenset[str] = PLATFORM_PERMISSION_CODES
 #: 任何 PAT / USER 令牌都绝不可携带的权限：全部平台级 + 全部业务域级治理 + 项目管理特权
-#: + ``project:tokens:self``（令牌不得自举签发新令牌）
-PAT_FORBIDDEN_PERMISSIONS: frozenset[str] = PLATFORM_PERMISSION_CODES | DOMAIN_PERMISSION_CODES | frozenset(
+#: + ``project:tokens:self``（令牌不得自举签发新令牌）。
+#: ARCH-007 §3.3：通知自服务两项权限是个人主权能力，显式允许个人 PAT 勾选。
+PAT_ALLOWED_PLATFORM_PERMISSIONS: frozenset[str] = frozenset(
+    {
+        PermissionCode.NOTIFICATION_READ.value,
+        PermissionCode.NOTIFICATION_SUBSCRIBE_SELF.value,
+    }
+)
+PAT_FORBIDDEN_PERMISSIONS: frozenset[str] = (
+    PLATFORM_PERMISSION_CODES - PAT_ALLOWED_PLATFORM_PERMISSIONS
+) | DOMAIN_PERMISSION_CODES | frozenset(
     {"project:manage", "project:members:manage", "project:tokens:manage", "project:tokens:self"}
 )
 #: 兼容旧引用：平台接口需独立保留在 CurrentUser.platform_permissions 中的权限集合

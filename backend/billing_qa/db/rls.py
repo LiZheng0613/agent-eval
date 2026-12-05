@@ -14,6 +14,7 @@ STRICT_POLICY = "p_tenant_isolation"
 HYBRID_SELECT_POLICY = "p_hybrid_select"
 HYBRID_WRITE_POLICY = "p_hybrid_write"
 CASE_FLOW_POLICY = "p_case_flow_participant"
+USER_OWNED_POLICY = "p_user_owned"
 
 
 def _is_postgresql(op) -> bool:
@@ -112,6 +113,7 @@ def disable_rls(op, table_name: str) -> None:
         HYBRID_SELECT_POLICY,
         HYBRID_WRITE_POLICY,
         CASE_FLOW_POLICY,
+        USER_OWNED_POLICY,
     ):
         op.execute(text(f"DROP POLICY IF EXISTS {policy} ON {table_name}"))
     op.execute(text(f"ALTER TABLE {table_name} DISABLE ROW LEVEL SECURITY"))
@@ -148,6 +150,35 @@ def enable_case_promotion_rls(op, table_name: str = "case_promotion") -> None:
                         OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
                     )
                 )
+            )
+            """
+        )
+    )
+
+
+def enable_user_owned_rls(op, table_name: str) -> None:
+    """用户私有表（ARCH-007）：仅 ``app.current_user_id`` 本人可见可写。
+
+    Cron / 受控跨用户服务通过 ``open_bypass_session()``（``app.bypass_rls=on``）
+    读取全量数据；业务投递前仍会按目标用户实时三层 RBAC 重新验权。
+    """
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {USER_OWNED_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {USER_OWNED_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
             )
             """
         )

@@ -23,7 +23,11 @@ from billing_qa.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from billing_qa.core.permissions import ALL_PERMISSION_CODES, PAT_FORBIDDEN_PERMISSIONS
+from billing_qa.core.permissions import (
+    ALL_PERMISSION_CODES,
+    PAT_ALLOWED_PLATFORM_PERMISSIONS,
+    PAT_FORBIDDEN_PERMISSIONS,
+)
 from billing_qa.core.project_scope import compute_project_permissions
 from billing_qa.core.security import ADMIN_TOKEN_PREFIX, PAT_PREFIX, hash_api_token
 from billing_qa.db.base import now
@@ -84,10 +88,11 @@ def _scope_matches(scopes: list[str], permission: str) -> bool:
 
 def _overreach_scopes(requested: list[str], perms: frozenset[str]) -> list[str]:
     """返回超出 ``perms`` 的 scope 条目：通配符展开后的**全部**权限码都必须在 perms 内。"""
+    allowed = perms | PAT_ALLOWED_PLATFORM_PERMISSIONS
     overreach: list[str] = []
     for item in requested:
         expanded = expand_scopes([item])
-        if not expanded or not expanded.issubset(perms):
+        if not expanded or not expanded.issubset(allowed):
             overreach.append(item)
     return overreach
 

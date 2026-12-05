@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import re
 import uuid
@@ -17,12 +18,12 @@ import bcrypt
 import jwt
 from fastapi import Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
+from billing_qa.core.context import CurrentUser, current_user_id_var
 from billing_qa.core.control_store import ControlStoreError, control_store
 from billing_qa.core.exceptions import AppError
 from billing_qa.core.permissions import (
@@ -514,6 +515,16 @@ async def _bind_ticket_project(
     )
 
 
+async def _activate_user_context(db: AsyncSession, user: CurrentUser) -> None:
+    """ARCH-007：认证完成后立即把 user_id 注入事务级 RLS 变量。"""
+    current_user_id_var.set(user.id)
+    with contextlib.suppress(Exception):
+        await db.execute(
+            text("SELECT set_config('app.current_user_id', :uid, true)"),
+            {"uid": str(user.id)},
+        )
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -527,6 +538,7 @@ async def get_current_user(
         raw = credentials.credentials
         if raw.startswith(_TOKEN_PREFIXES):
             user = await _bind_request_project(request, await _load_pat_user(db, raw), db)
+            await _activate_user_context(db, user)
             request.state.current_user = user
             return user
         payload = decode_access_token(raw)
@@ -536,6 +548,7 @@ async def get_current_user(
         user = await _bind_request_project(
             request, await resolve_token_user(payload, db=db), db
         )
+        await _activate_user_context(db, user)
         request.state.current_user = user
         return user
 
@@ -548,6 +561,7 @@ async def get_current_user(
             raise _unauthorized("无效的下载凭证")
         user = await resolve_token_user(payload, db=db, allow_download_scope=True)
         user = await _bind_ticket_project(request, payload, user, db)
+        await _activate_user_context(db, user)
         request.state.current_user = user
         return user
 

@@ -80,10 +80,22 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             role.scope = spec.scope
 
         if spec.code == DEFAULT_PLATFORM_ROLE_CODE:
-            # ARCH-001 §3.2：PLATFORM_MEMBER 内置锁定为空权限底座，强制清空误配的业务权限
+            # ARCH-001 §3.2：PLATFORM_MEMBER 内置锁定为空业务权限底座，强制清空误配的业务权限；
+            # ARCH-007：仅保留个人主权所需的通知自服务权限（sandbox 仍不含任何业务写权）。
             await db.execute(
                 delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id)
             )
+            for code in spec.permissions:
+                permission = permission_by_code.get(code)
+                if permission is None:
+                    continue
+                await db.execute(
+                    insert(sys_role_permission).values(
+                        role_id=role.id,
+                        permission_id=permission.id,
+                        created_at=now(),
+                    )
+                )
             continue
 
         if (
