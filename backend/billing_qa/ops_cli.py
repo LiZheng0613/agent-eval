@@ -18,6 +18,15 @@ from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 
 
+def _worker_id_matches(worker_id: str, wanted: str) -> bool:
+    """基础名/实例前缀匹配（ARCH-005 Fix-2）。
+
+    Worker 实例 ID 形如 ``bqb-worker-qa-1#a1b2c3``；运维传入基础名
+    ``bqb-worker-qa-1`` 或完整实例 ID 都应命中，支持同基础名多实例排空。
+    """
+    return worker_id == wanted or worker_id.startswith(f"{wanted}#")
+
+
 async def _run(args: argparse.Namespace) -> int:
     await control_store.connect()
     try:
@@ -36,10 +45,18 @@ async def _run(args: argparse.Namespace) -> int:
                 )
             return 0
         if args.command == "drain":
-            await control_store.set_worker_status(
-                args.worker_id, "DRAINING", settings.worker_heartbeat_ttl_seconds
-            )
-            print(f"draining {args.worker_id}")
+            drained_one = False
+            for worker in await control_store.list_workers():
+                worker_id = str(worker.get("worker_id") or "")
+                if not worker_id or not _worker_id_matches(worker_id, args.worker_id):
+                    continue
+                await control_store.set_worker_status(
+                    worker_id, "DRAINING", settings.worker_heartbeat_ttl_seconds
+                )
+                print(f"draining {worker_id}")
+                drained_one = True
+            if not drained_one:
+                print(f"no online worker matches {args.worker_id}")
             return 0
         drained: list[str] = []
         keep_ids = {
@@ -52,7 +69,7 @@ async def _run(args: argparse.Namespace) -> int:
             if not worker_id:
                 continue
             if keep_ids:
-                if worker_id in keep_ids:
+                if any(_worker_id_matches(worker_id, keep) for keep in keep_ids):
                     continue
             elif str(worker.get("version") or "") == args.keep_version:
                 continue

@@ -1774,7 +1774,9 @@ async def test_p0_03_lease_renew_failure_cancels_inflight_execution(
     monkeypatch.setattr(settings, "inline_worker_enabled", False)
     monkeypatch.setattr(settings, "case_lease_renew_seconds", 1.0)
 
-    async def fake_renew(_execution_id: int, _worker_id: str) -> bool:
+    async def fake_renew(
+        _execution_id: int, _worker_id: str, _reclaim_count: int = 0
+    ) -> bool:
         return False
 
     monkeypatch.setattr(queue_module, "renew_lease", fake_renew)

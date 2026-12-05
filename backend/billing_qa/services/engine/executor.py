@@ -79,6 +79,25 @@ logger = get_logger(__name__)
 DEFAULT_PERSONA = "你是一名真实的企业财务人员，说话口语化，关注金额、笔数与账期明细。"
 
 
+def _runtime_variables(
+    case_vars: dict[str, Any] | None,
+    execution_id: int,
+    progress: _RunProgress | None,
+    turn_index: int,
+) -> dict[str, Any]:
+    """构造单轮请求变量：保留用例自定义变量并注入保留幂等键（ARCH-005 Fix-4）。
+
+    格式：``exec-{execution_id}-r{reclaim_count}-t{turn_index}``；故障接管重跑时
+    ``reclaim_count`` 变化，下游有写副作用/计费扣减类 Agent 可据此实现幂等。
+    """
+    variables: dict[str, Any] = dict(case_vars or {})
+    reclaim = int(progress.reclaim_count or 0) if progress is not None else 0
+    variables["idempotency_key"] = (
+        f"exec-{int(execution_id)}-r{reclaim}-t{int(turn_index)}"
+    )
+    return variables
+
+
 def _validate_simulator_payload(data: dict[str, Any]) -> str | None:
     """校验用户模拟器输出契约：终态（GOAL_ACHIEVED / GIVE_UP）不强制要求 query。"""
     status = str(data.get("status") or "CONTINUE").upper()
@@ -113,6 +132,8 @@ class _RunProgress:
     # 用例级围栏：Worker 队列模式下由抢占时写入的 (claimed_by_worker_id, reclaim_count)
     # 构成；reclaim_count 每次孤儿回收单调递增，天然充当 fencing token。
     fence: _ExecutionFence | None = None
+    # 当前租约代数（用于模板运行时幂等键 exec-{id}-r{reclaim}-t{turn}）。
+    reclaim_count: int = 0
 
 
 _INLINE_FENCE_STATUSES = frozenset(
@@ -238,12 +259,15 @@ class CaseExecutor:
         on_started: Callable[[int], Awaitable[None]] | None = None,
         execution_id: int | None = None,
         claimed_worker_id: str | None = None,
+        expected_reclaim_count: int | None = None,
     ) -> int:
         """执行单条用例。
 
         ``execution_id`` / ``claimed_worker_id`` 由 Worker 队列路径传入：复用抢占的
         QUEUED 占位行，并以 ``(claimed_by_worker_id, reclaim_count)`` 作为围栏；
         租约被回收或任务已终止后，晚到的结果一律丢弃（``LeaseLostError``）。
+        ``expected_reclaim_count`` 由队列抢占时透传，在接管行锁内强制比对，
+        消除 claim_batch 到 _adopt_execution 之间的代际错位窗口。
         """
         # 任务显式指定环境时，把它固化进本次执行快照，确保快照/轨迹与实际请求一致；
         # 未指定时保留用例自身绑定，由用例快照决定。
@@ -258,6 +282,8 @@ class CaseExecutor:
                 ),
             }
         progress = _RunProgress(task_id=task_id, trace_ref=None)
+        if expected_reclaim_count is not None:
+            progress.reclaim_count = max(0, int(expected_reclaim_count))
         if execution_id is None:
             execution_id, trace_ref = await self._create_execution(
                 case_id=case_id,
@@ -278,6 +304,7 @@ class CaseExecutor:
                 environment_id=environment_id,
                 attempt_no=attempt_no,
                 claimed_worker_id=claimed_worker_id,
+                expected_reclaim_count=expected_reclaim_count,
                 progress=progress,
             )
         wall_started = time.perf_counter()
@@ -447,7 +474,9 @@ class CaseExecutor:
             turn_index=1,
         )
         response = await adapter.chat(
-            query, session_id=session_id, extra_variables=case_vars
+            query,
+            session_id=session_id,
+            extra_variables=_runtime_variables(case_vars, execution_id, progress, 1),
         )
         effective_session = session_updates_from_response(
             mode, session_id, response.session_id
@@ -504,7 +533,9 @@ class CaseExecutor:
                 query,
                 session_id=session_id,
                 history=history,
-                extra_variables=case_vars,
+                extra_variables=_runtime_variables(
+                    case_vars, execution_id, progress, index
+                ),
             )
             session_id = session_updates_from_response(
                 session_mode, session_id, response.session_id
@@ -664,7 +695,9 @@ class CaseExecutor:
                     query,
                     session_id=session_id,
                     history=history,
-                    extra_variables=case_vars,
+                    extra_variables=_runtime_variables(
+                        case_vars, execution_id, progress, turn_index
+                    ),
                 )
                 session_id = session_updates_from_response(
                     session_mode, session_id, response.session_id
@@ -1044,6 +1077,7 @@ class CaseExecutor:
         environment_id: int | None,
         attempt_no: int,
         claimed_worker_id: str | None = None,
+        expected_reclaim_count: int | None = None,
         progress: _RunProgress | None = None,
     ) -> str | None:
         """接管 Worker 已抢占的 QUEUED 占位行（Phase 3）。
@@ -1053,6 +1087,12 @@ class CaseExecutor:
 
         队列模式下以行锁复核围栏：占位行必须仍由 ``claimed_worker_id`` 持有，
         否则说明已被回收重排或被其他 Worker 接管，立即放弃本次执行。
+        ``expected_reclaim_count``（claim_batch 时透传）在行锁内强制比对，
+        消除抢占到接管之间极短窗口的代际错位（ARCH-005 Fix-1）。
+
+        当 ``reclaim_count > 0``（本次为故障接管）时，同事务原子清空旧 Worker
+        遗留的 TurnTrace / JudgeResult / FactResult 与执行汇总列，并重置冷盘
+        ``.json.zst`` / ``.journal.json.zst``，避免旧尾部轮次永久残留。
         """
         async with SessionLocal() as db:
             record = await db.scalar(
@@ -1063,6 +1103,16 @@ class CaseExecutor:
             )
             if record is None:
                 raise ValidationError(f"待执行记录不存在: {execution_id}")
+            actual_reclaim_count = int(record.reclaim_count or 0)
+            if (
+                expected_reclaim_count is not None
+                and actual_reclaim_count != int(expected_reclaim_count)
+            ):
+                await db.rollback()
+                raise LeaseLostError(
+                    f"执行记录 {execution_id} 租约代际已变化: "
+                    f"expected={expected_reclaim_count} actual={actual_reclaim_count}"
+                )
             if claimed_worker_id is not None:
                 if str(record.claimed_by_worker_id or "") != claimed_worker_id:
                     await db.rollback()
@@ -1072,8 +1122,10 @@ class CaseExecutor:
                 if progress is not None:
                     progress.fence = _ExecutionFence(
                         worker_id=claimed_worker_id,
-                        reclaim_count=int(record.reclaim_count or 0),
+                        reclaim_count=actual_reclaim_count,
                     )
+            if progress is not None:
+                progress.reclaim_count = actual_reclaim_count
             if str(record.status) not in {
                 ExecutionStatus.QUEUED.value,
                 ExecutionStatus.RUNNING.value,
@@ -1081,6 +1133,29 @@ class CaseExecutor:
                 raise ValidationError(
                     f"执行记录状态不可执行: {execution_id} status={record.status}"
                 )
+            old_trace_ref = record.trace_blob_ref
+            if actual_reclaim_count > 0:
+                # 接管清场：与刷新占位行同一事务，避免新 Worker 提前结束留下旧轮次。
+                await db.execute(
+                    delete(TurnTrace).where(TurnTrace.execution_id == execution_id)
+                )
+                await db.execute(
+                    delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
+                )
+                await db.execute(
+                    delete(FactResult).where(FactResult.execution_id == execution_id)
+                )
+                record.turns_used = 0
+                record.total_score = None
+                record.pass_flag = None
+                record.termination_status = None
+                record.rule_result = None
+                record.judge_result = None
+                record.answer_grading = None
+                record.fact_results = None
+                record.self_check = None
+                record.diagnostics = None
+                record.trace_blob_ref = None
             record.status = ExecutionStatus.RUNNING.value
             record.started_at = now()
             record.finished_at = None
@@ -1107,6 +1182,24 @@ class CaseExecutor:
                     raise TraceStorageError("缺少项目上下文，无法写入 Trace 冷数据")
                 record.case_snapshot = snapshot
             else:
+                if actual_reclaim_count > 0:
+                    try:
+                        await trace_store.reset_execution_trace(
+                            project_id=int(project_id),
+                            execution_id=int(record.id),
+                            task_id=task_id,
+                            trace_ref=old_trace_ref,
+                            domain_code=current_domain_code_var.get(),
+                            stage=current_project_stage_var.get(),
+                        )
+                    except TraceStorageError:
+                        if not settings.trace_inline_fallback:
+                            raise
+                        logger.warning(
+                            "接管清场重置冷盘 Trace 失败，继续使用新轨迹 execution=%s",
+                            record.id,
+                            exc_info=True,
+                        )
                 try:
                     ref = await trace_store.save_execution_trace(
                         project_id=int(project_id),

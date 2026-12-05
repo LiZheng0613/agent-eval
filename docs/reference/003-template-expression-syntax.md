@@ -2,7 +2,7 @@
 doc_id: REF-003
 title: 模板变量与 Jinja2 表达式语法规范
 status: Accepted
-version: 1.0.0
+version: 1.1.0
 created: 2026-12-03
 updated: 2026-12-05
 scope: Backend / Templating / Environment / Prompt
@@ -47,6 +47,12 @@ scope: Backend / Templating / Environment / Prompt
 | `history_text` | 历史对话的纯文本 |
 | `turn` | 当前轮次（从 1 开始） |
 | `timestamp_iso` | 请求时刻的 ISO 8601 字符串，每轮刷新 |
+| `idempotency_key` | 故障接管幂等键 `exec-{execution_id}-r{reclaim_count}-t{turn_index}`，每次执行/每轮唯一 |
+
+> **故障接管幂等键（ARCH-005）**：队列模式多 Worker 故障接管重跑属于 At-Least-Once
+> 语义。对接有写副作用或计费扣减类 Agent 时，可在请求头模板配置
+> `"Idempotency-Key": "{{idempotency_key}}"`，同一执行的不同轮次、以及每次故障接管
+> （`reclaim_count` 递增）都会得到不同键值，便于下游实现精确幂等。
 
 ---
 

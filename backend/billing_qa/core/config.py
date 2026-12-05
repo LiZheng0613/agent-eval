@@ -200,6 +200,9 @@ class Settings(BaseSettings):
     environment_concurrency_limit: int = 10
     # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
     concurrency_slot_ttl_seconds: int = 90
+    # ARCH-005 Fix-4：Valkey 可达但连续 >=3 次槽位丢失时的分级策略。
+    # WARN（默认）：继续完成当前长耗时用例；YIELD：取消在途协程并安全让出重排。
+    slot_loss_policy: str = "WARN"
 
     # ---------- SSRF 防护（P0-04）----------
     # 显式放行的内网网段 / 主机名（逗号分隔）。生产默认空 = 禁止一切 loopback/private/
@@ -325,6 +328,12 @@ class Settings(BaseSettings):
     def normalized_stage_filter(self) -> str:
         value = (self.worker_stage_filter or "ALL").strip().upper()
         return value if value in {"QA", "DEV", "ALL"} else "ALL"
+
+    @property
+    def normalized_slot_loss_policy(self) -> str:
+        """槽位丢失策略：仅 WARN / YIELD，非法值 Fail-Safe 回退 WARN。"""
+        value = (self.slot_loss_policy or "WARN").strip().upper()
+        return value if value in {"WARN", "YIELD"} else "WARN"
 
     @property
     def is_api_role(self) -> bool:
