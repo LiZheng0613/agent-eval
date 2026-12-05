@@ -44,6 +44,7 @@ from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed, 
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.secret_masker import (
     is_placeholder,
+    mask_cookies_template,
     mask_mapping,
     mask_nested,
     mask_pre_hook,
@@ -84,6 +85,8 @@ _PROTOCOL_FIELDS: tuple[str, ...] = (
     "body_template",
     "extractors",
     "pre_hook",
+    "pre_hooks",
+    "cookies_template",
     "health_path",
     "timeout_seconds",
     "verify_ssl",
@@ -212,10 +215,14 @@ async def domain_debug_chat(
     ctx = EnvContext.from_orm(env)
     # 铁律 2：严禁查看 / 编辑 QA 配置与任何密钥——所有已知密钥值全部脱敏
     secret_values: set[str] = _env_secret_values(env)
+    if payload.debug_variables:
+        secret_values |= {str(value) for value in payload.debug_variables.values() if value}
     # QA 内网地址（host / netloc / 完整 URL）同样不得出现在响应中
     for candidate in _url_candidates(ctx.base_url):
         secret_values.add(candidate)
     case_vars = normalize_request_variables(case.request_variables) or {}
+    if payload.debug_variables:
+        case_vars = {**case_vars, **{str(k): str(v) for k, v in payload.debug_variables.items()}}
     mode = resolve_session_mode(ctx.session_mode)
     query = (payload.query or "").strip() or _preview_query(case)
     if not query:
@@ -259,6 +266,7 @@ async def domain_debug_chat(
         ok = False
         message = f"{type(exc).__name__}: {exc}"
     finally:
+        secret_values |= adapter.sensitive_values
         try:
             await adapter.aclose()
         finally:
@@ -360,6 +368,8 @@ def _protocol_payload(source: Environment) -> dict[str, Any]:
     """
     data = {field: getattr(source, field) for field in _PROTOCOL_FIELDS}
     data["pre_hook"] = mask_pre_hook(copy.deepcopy(source.pre_hook)) if isinstance(source.pre_hook, dict) else None
+    data["pre_hooks"] = mask_pre_hook(copy.deepcopy(source.pre_hooks)) if isinstance(source.pre_hooks, list) else None
+    data["cookies_template"] = mask_cookies_template(copy.deepcopy(source.cookies_template))
     data["headers_template"] = mask_mapping(copy.deepcopy(source.headers_template))
     data["body_template"] = mask_nested(copy.deepcopy(source.body_template))
     data["extractors"] = copy.deepcopy(source.extractors)
@@ -376,13 +386,41 @@ def _strip_masked_placeholders(value: Any) -> Any:
 
 
 def _merge_pre_hook_placeholders(incoming: Any, existing: Any) -> Any:
-    """协议同步时 pre_hook 的 headers / body 中 ``***`` 占位符沿用本环境原值；无原值则剥离。"""
+    """协议同步时 pre_hook / pre_hooks 中的 ``***`` 占位符沿用本环境原值；无原值则剥离。"""
+    if isinstance(incoming, list):
+        base_list = existing if isinstance(existing, list) else []
+        base_by_key: dict[str, Any] = {}
+        for index, item in enumerate(base_list):
+            if isinstance(item, dict):
+                base_by_key[str(item.get("step_id") or index)] = item
+        merged_steps: list[Any] = []
+        for index, item in enumerate(incoming):
+            if not isinstance(item, dict):
+                merged_steps.append(item)
+                continue
+            base = base_by_key.get(str(item.get("step_id") or index)) or {}
+            step = dict(item)
+            step["headers"] = _strip_masked_placeholders(
+                merge_placeholders(item.get("headers") or {}, base.get("headers") or {})
+            )
+            step["body"] = _strip_masked_placeholders(
+                merge_placeholders(item.get("body"), base.get("body"))
+            )
+            step["cookies"] = _strip_masked_placeholders(
+                merge_placeholders(item.get("cookies") or {}, base.get("cookies") or {})
+            )
+            merged_steps.append(step)
+        return merged_steps
     if not isinstance(incoming, dict):
         return incoming
     merged = dict(incoming)
     base = existing if isinstance(existing, dict) else {}
     merged["headers"] = _strip_masked_placeholders(merge_placeholders(incoming.get("headers") or {}, base.get("headers") or {}))
     merged["body"] = _strip_masked_placeholders(merge_placeholders(incoming.get("body"), base.get("body")))
+    if isinstance(incoming.get("cookies"), dict):
+        merged["cookies"] = _strip_masked_placeholders(
+            merge_placeholders(incoming.get("cookies") or {}, base.get("cookies") or {})
+        )
     return merged
 
 
@@ -456,7 +494,11 @@ async def clone_environment_template(
         hook = dict(protocol["pre_hook"])
         hook["headers"] = _strip_masked_placeholders(hook.get("headers") or {})
         hook["body"] = _strip_masked_placeholders(hook.get("body"))
+        hook["cookies"] = _strip_masked_placeholders(hook.get("cookies") or {})
         protocol["pre_hook"] = hook
+    if isinstance(protocol.get("pre_hooks"), list):
+        protocol["pre_hooks"] = _strip_masked_placeholders(protocol["pre_hooks"])
+    protocol["cookies_template"] = _strip_masked_placeholders(protocol.get("cookies_template"))
     env = Environment(
         code=payload.code,
         name=payload.name,
@@ -512,6 +554,10 @@ async def sync_environment_protocol(
     merged_protocol = {
         "headers_template": _strip_masked_placeholders(merge_placeholders(protocol.get("headers_template"), env.headers_template)),
         "pre_hook": _merge_pre_hook_placeholders(protocol.get("pre_hook"), env.pre_hook),
+        "pre_hooks": _merge_pre_hook_placeholders(protocol.get("pre_hooks"), env.pre_hooks),
+        "cookies_template": _strip_masked_placeholders(
+            merge_placeholders(protocol.get("cookies_template"), env.cookies_template)
+        ),
         "body_template": merge_placeholders(protocol.get("body_template"), env.body_template),
     }
     for field, value in protocol.items():

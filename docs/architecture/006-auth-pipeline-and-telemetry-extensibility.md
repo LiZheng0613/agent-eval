@@ -11,6 +11,7 @@ scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Executio
 # ARCH-006：多步仿真鉴权链、双向 Cookie 注入与可插拔外部调用链异步回填架构
 
 > **前置依赖**：本文档基于 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md)（三层 RBAC、`L2` 资产协作与环境跨阶段复用）与 [`ARCH-002`](002-multi-tenant-and-container-architecture.md)（PG 事务级 RLS 与 Trace 冷热分治）构建，并复用 [`ARCH-005`](005-stack-modernization-caching-and-worker-resilience.md) 提供的 Valkey/ControlStore 与 Worker/Cron 底座。
+> **配套开发指南**：[`GUIDE-006`](../guides/006-telemetry-provider-custom-guide.md)（`GENERIC_HTTP` 声明式配置字典、Python SPI 插件模板、安全红线与录制样本单测）。
 > **设计哲学**：
 > 1. **执行期强隔离不复用 Token**：每条用例执行独立走完完整前置鉴权与建会话流程、独享独立 `CookieJar`，绝不在跨用例间复用 Token/Cookie，从根源消除 Session 与身份串号风险并保持实现极简；
 > 2. **核心收口 + 可插拔扩展**：「核心平台做通用收口与安全护栏，脏/定制化的第三方对接做配置化与可插拔 SPI」，严禁将特定运行底座（如 GDE）的私有接口与过滤逻辑硬编码进评测主干引擎。
@@ -257,7 +258,7 @@ class PreHookStep(BaseModel):
 
 **`Environment` 绑定关系**：
 - `Environment.telemetry_provider_id` 指向绑定的底座（为空则跳过所有外部回填，100% 兼容原有环境）；
-- `Environment.telemetry_binding`（JSON）：存放具体到该被测环境的参数，例如 `{"agent_code": "bill-qa-v2", "channel": "仿真", "sync_enabled": true, "async_enabled": true}`。
+- `Environment.telemetry_binding`（JSON）：存放具体到该被测环境的参数，例如 `{"agent_code": "bill-qa-v2", "channel": "仿真", "sync_enabled": true, "async_enabled": true}`（**仅用于非敏感环境参数，严禁存放密钥或令牌；密钥统一放入 `TelemetryProvider.auth_config`**）。
 
 ### 4.2 `.json.zst` 冷盘零表扩张扩展 + 最小调度状态列
 
@@ -290,7 +291,7 @@ class PreHookStep(BaseModel):
      - 若超 3s 仍未返回、或底座配置了异步明细阶段，**立即放弃等待并正常完成判分与终态提交**，同时将 `telemetry_status = "PENDING"`（或 `"PARTIAL"`）及 `telemetry_next_retry_at = now() + delays[0]` 落库——**彻底保证主链路吞吐与判分 SLA 零受影响**。
 2. **阶段 B（异步退避回填调度，复用 `cron_main.py`）**：
    - 在 [`cron_main.py`](../../backend/billing_qa/cron_main.py) 现有分布式锁循环架构中增加轻量 `_telemetry_backfill_loop`（间隔 `5s`～`10s`，Redis 锁互斥防重，单批限制 e.g. 50 条）：
-   - 按 `telemetry_status IN ('PENDING', 'PARTIAL') AND telemetry_next_retry_at <= now()` 查询候选（带 `FOR UPDATE SKIP LOCKED` 防重入）；
+   - 按 `telemetry_status IN ('PENDING', 'PARTIAL') AND telemetry_next_retry_at <= now()` 查询候选（普通扫描）；真正写入前在 `_commit_result` 内用 `SELECT ... FOR UPDATE SKIP LOCKED` 行锁比对 `reclaim_count`、`telemetry_status` 与 `telemetry_attempts`，识别 PENDING→PENDING / PARTIAL→PARTIAL 并发重入；Redis 锁 TTL 覆盖单批最坏耗时并预留 10s 收敛窗口，防止锁提前过期；
    - 按 `project_id` 注入 `open_scoped_session(project_id)` 后调用对应 Provider 的 `collect_turns_async(ctx)`（写入 `track_key="detail_async"` 等目标轨道，**不覆盖 `session_sync`**）；
    - **返回三种语义结果**（由框架统一状态转移）：
      - `COMPLETE(patches)`：按 `track_key` 合并写入 `.json.zst` 并置 `ENRICHED`；
@@ -298,7 +299,7 @@ class PreHookStep(BaseModel):
      - `PERMANENT_ERROR(reason)`：直接收口 `FAILED`（错因写入 `.json.zst`）。
 3. **手工触发即时重拉**：提供 `POST /api/v1/executions/{execution_id}/telemetry/refresh`（校验当前项目读写权限，限流防刷），支持排查时在 Trace 页一键立即触发重新拉取并合并。
 4. **安全合并红线（`Merge Safety`）**：
-   - 合并更新冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)` 仅深度合并 `turns.{idx}.telemetry_tracks.{track_key}` 与根键 `telemetry`）必须在 `FOR UPDATE` 行锁下核对：
+   - 合并更新冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)` 按 `track_key` 整轨原子替换 `turns.{idx}.telemetry_tracks.{track_key}`，并深度合并根键 `telemetry`）必须在 `FOR UPDATE` 行锁下核对：
      1. **严禁覆盖**原 `TurnTrace` 的 `query`、`final_answer`、`tool_calls`、`generated_sql`、`raw_db_data`、`latency_ms`、`ttft_ms` 及 `ExecutionRecord.status`/`pass_flag`/`total_score`；仅按 `track_key` 幂等更新 `.json.zst` 对应轨道；
      2. 若期间该执行被 Worker 回收重跑（`reclaim_count` 递增或 `status == QUEUED`），立即丢弃过期回填结果（同 Worker 围栏思想）。
 
@@ -307,7 +308,7 @@ class PreHookStep(BaseModel):
 围绕 [`CaseTraceInspector.vue`](../../frontend/src/views/components/CaseTraceInspector.vue)、[`TurnBubble.vue`](../../frontend/src/views/components/case-trace/TurnBubble.vue) 与 [`TurnDrawer.vue`](../../frontend/src/views/components/case-trace/TurnDrawer.vue) 做增量展示设计：
 
 1. **执行页头回填状态条**：
-   - 当环境绑定了外部底座时，页头展示独立状态胶囊：`等待异步回填 (PENDING)` / `部分轨道已就绪 (PARTIAL)` / `全量轨道已补齐 (ENRICHED)` / `回填失败 (FAILED)` + **「重拉调用链」按钮**（处于 `PENDING/PARTIAL` 时支持点击或轻量自动刷新获取新数据）。
+   - 当环境绑定了外部底座时，页头展示独立状态胶囊：`等待异步回填 (PENDING)` / `部分轨道已就绪 (PARTIAL)` / `全量轨道已补齐 (ENRICHED)` / `回填失败 (FAILED)` + **「重拉调用链」按钮**（处 `PENDING/PARTIAL` 时支持点击或轻量自动刷新；`FAILED`/`ENRICHED` 也允许手工重拉，`FAILED` 会重置退避计数）。
 2. **对话气泡轻摘要（`TurnBubble.vue`）**：
    - 原有顶部「N 步 / 调用链未记录」（对应同步 `tool_calls`）保持不变；
    - 当本轮解压返回的 `turn.telemetry_tracks` 非空时，气泡底部附带一行轻量点击入口，由前端直接统计呈现多套轨道及查数次数，例如：
@@ -372,8 +373,7 @@ class PreHookStep(BaseModel):
       "predicates": [
         { "item_field": "$.userQuery", "equals_turn_field": "query", "normalize": "trim" },
         { "item_field": "$.userId", "equals_var": "userid", "optional": true }
-      ],
-      "fallback_time_window_ms": 15000
+      ]
     },
     "detail_step": {
       "method": "GET",
@@ -426,7 +426,7 @@ class TelemetryCollectContext:
     session_id: str | None
     started_at: datetime
     finished_at: datetime | None
-    hook_variables: dict[str, Any]      # 包含 conversationId / 前置提取字段
+    hook_variables: dict[str, Any]      # 同步：conversationId + 前置提取字段；异步：conversation_id/conversationId 别名 + telemetry_binding.hook_variables 显式声明的标量
     request_variables: dict[str, Any]   # 包含用例 userid / request_variables
     binding_config: dict[str, Any]      # 来自 Environment.telemetry_binding
     provider_config: dict[str, Any]     # 来自 TelemetryProvider.collector_config
@@ -494,7 +494,7 @@ class BaseTelemetryProvider(Protocol):
 
 #### 2. 开发者定制对接 GDE 类平台的标准 4 步步骤（后续直接固化为可复制开发手册）
 
-1. **新建插件模块**：在 `backend/billing_qa/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`，与核心模块解耦，便于内部独立维护或通过配置开关加载）；
+1. **新建插件模块**：在 `backend/billing_qa/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`，与核心模块解耦）；该目录由 `plugins/__init__.py` 使用 `pkgutil.iter_modules` 自动发现并导入，新建文件即生效，无需改注册表；
 2. **实现 SPI 并注册**：用 `@register_telemetry_provider` 注册 `provider_type`：
    ```python
    @register_telemetry_provider
@@ -529,7 +529,7 @@ class BaseTelemetryProvider(Protocol):
    - **禁止自建 `httpx.AsyncClient`**：必须统一使用框架注入的 `ctx.http_client`，确保底座出站域名受 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) SSRF 白名单监管、禁用重定向、`follow_redirects=False` 并复用底座连接池与 mTLS；
    - **禁止手写 SQL 或直接写 `TurnTrace`**：插件只返回纯数据 DTO（`TurnTelemetryPatch`），统一由平台写入器在行锁 + RLS 上下文 + `redact_secrets` 脱敏下合并落库与 `.json.zst`；
    - **必须做好局部成功容错**：即使 5 轮中只有 3 轮能查到 `trace-detail`，也应通过 `partial_patches` 回传并触发退避重试，避免单轮缺失拖死整条 Trace。
-4. **验证验收**：插件目录配套 Mock 测试契约基类（`TelemetryProviderContractTest`），只需传入几份录制 JSON 样本即可本地 0 外部依赖全自动跑通回归。
+4. **验证验收**：插件目录配套 Mock 测试断言工具基类（`TelemetryProviderContractTest`），提供录制样本结构 / Trace 脱敏等静态断言助手；插件作者可基于该基类组合自己的 Mock 传输层回归用例，无需真实外部底座。
 
 ---
 

@@ -19,6 +19,7 @@ import { formatDateTime, formatMs } from '../utils/format'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
+import { canRefreshTelemetry, telemetryStatusLabel } from './components/case-trace/telemetry'
 
 const route = useRoute()
 const router = useRouter()
@@ -41,6 +42,8 @@ let socket: WebSocket | null = null
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let refreshTimer: number | null = null
+let telemetryRefreshTimer: number | null = null
+let telemetryPollCount = 0
 let fallbackTimer: number | null = null
 let watchdogTimer: number | null = null
 let lastMessageAt = 0
@@ -151,6 +154,7 @@ async function loadDetail(id: number, options: { silent?: boolean } = {}): Promi
     const data = await api.executions.get(id)
     if (seq !== detailLoadSeq) return false
     detail.value = data
+    scheduleTelemetryRefresh()
     if (!silent || !relationTask.value || relationTask.value.id !== data.task_id) {
       const nextTask = data.task_id
         ? await api.tasks.get(data.task_id).catch(() => null)
@@ -219,6 +223,45 @@ function goBack(): void {
 async function refreshDetail(): Promise<void> {
   if (!executionId.value) return
   if (await loadDetail(executionId.value)) toast.success('刷新成功')
+}
+
+const telemetryRefreshing = ref(false)
+const telemetryStatus = computed(() => detail.value?.telemetry_status ?? 'NONE')
+const telemetryLabel = computed(() => telemetryStatusLabel(telemetryStatus.value))
+const telemetryRefreshable = computed(() =>
+  canRefreshTelemetry(Boolean(detail.value), telemetryStatus.value),
+)
+
+/** 轻量自动刷新：PENDING/PARTIAL 时隔 4s 静默拉取一次，最多 5 轮。 */
+function scheduleTelemetryRefresh(): void {
+  if (unmounted || telemetryRefreshTimer !== null) return
+  const status = String(detail.value?.telemetry_status ?? 'NONE').toUpperCase()
+  if (!['PENDING', 'PARTIAL'].includes(status)) {
+    telemetryPollCount = 0
+    return
+  }
+  if (telemetryPollCount >= 5) return
+  telemetryPollCount += 1
+  telemetryRefreshTimer = window.setTimeout(() => {
+    telemetryRefreshTimer = null
+    void refreshDetailSilently()
+  }, 4000)
+}
+
+async function refreshTelemetry(): Promise<void> {
+  if (!executionId.value || telemetryRefreshing.value) return
+  telemetryRefreshing.value = true
+  try {
+    const result = await api.executions.refreshTelemetry(executionId.value)
+    toast.success(result.message)
+    telemetryPollCount = 0
+    await loadDetail(executionId.value, { silent: true })
+    scheduleTelemetryRefresh()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    telemetryRefreshing.value = false
+  }
 }
 
 /** 人工标记保存后后端会返回整份执行详情，直接替换当前快照即可。 */
@@ -503,6 +546,12 @@ watch(
     livePhase.value = { phase: null, turnIndex: null }
     // 切换执行时让仍然在途的旧请求失效，避免迟到的快照覆盖新页面。
     detailLoadSeq += 1
+    // P2-10：切换 execution 必须重置遥测轮询计数与定时器，避免旧执行的剩余额度污染新执行。
+    telemetryPollCount = 0
+    if (telemetryRefreshTimer !== null) {
+      window.clearTimeout(telemetryRefreshTimer)
+      telemetryRefreshTimer = null
+    }
     if (id === null) {
       detail.value = null
       relationTask.value = null
@@ -541,6 +590,10 @@ onBeforeUnmount(() => {
   if (refreshTimer !== null) {
     window.clearTimeout(refreshTimer)
     refreshTimer = null
+  }
+  if (telemetryRefreshTimer !== null) {
+    window.clearTimeout(telemetryRefreshTimer)
+    telemetryRefreshTimer = null
   }
   breadcrumb.clear()
 })
@@ -621,6 +674,25 @@ onBeforeUnmount(() => {
           </p>
         </template>
         <template #actions>
+          <span
+            v-if="detail && telemetryStatus !== 'NONE'"
+            class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+            :class="{
+              'border-amber-200 bg-amber-50 text-amber-700': telemetryStatus === 'PENDING' || telemetryStatus === 'PARTIAL',
+              'border-emerald-200 bg-emerald-50 text-emerald-700': telemetryStatus === 'ENRICHED',
+              'border-rose-200 bg-rose-50 text-rose-700': telemetryStatus === 'FAILED',
+            }"
+          >
+            {{ telemetryLabel }}
+          </span>
+          <button
+            v-if="telemetryRefreshable"
+            class="btn-ghost"
+            :disabled="telemetryRefreshing"
+            @click="refreshTelemetry"
+          >
+            {{ telemetryRefreshing ? '重拉中…' : '重拉调用链' }}
+          </button>
           <button class="btn-ghost" @click="refreshDetail">刷新</button>
         </template>
       </PageHeader>

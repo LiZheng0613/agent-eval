@@ -219,6 +219,7 @@ async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
         and path.startswith(
             (
                 "/api/v1/models",
+                "/api/v1/telemetry-providers",
                 "/api/v1/prompts",
                 "/api/v1/calibers",
                 "/api/v1/capabilities",

@@ -19,15 +19,18 @@ from billing_qa.api.v1.serializers import (
 from billing_qa.core.authz import get_current_project, require_any, require_module_access
 from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
+from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
-from billing_qa.core.exceptions import NotFoundError
+from billing_qa.core.exceptions import ConflictError, NotFoundError
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.security import get_current_operator
+from billing_qa.db.base import now
 from billing_qa.db.session import current_project_id, get_db
 from billing_qa.models.enums import ExecutionSource
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.test_case import TestCase
 from billing_qa.schemas.case import CaseExecutionItem
 from billing_qa.schemas.common import Page
@@ -49,6 +52,7 @@ from billing_qa.schemas.task import (
     ExecutionListItem,
     ExecutionPassRate,
 )
+from billing_qa.schemas.telemetry import TelemetryRefreshResult
 from billing_qa.services.storage.hydrate import hydrate_execution_detail
 
 router = APIRouter(
@@ -793,6 +797,73 @@ async def get_execution(
     execution_id: int, db: AsyncSession = Depends(get_db)
 ) -> ExecutionDetail:
     return await _load_execution_detail(db, execution_id)
+
+
+#: 手工重拉冷却（P2-3：改由 control_store 有界固定窗口限流，进程内字典已移除）。
+_TELEMETRY_REFRESH_LIMIT = 1
+
+
+@router.post(
+    "/{execution_id}/telemetry/refresh",
+    response_model=TelemetryRefreshResult,
+    summary="手工重拉外部调用链",
+    dependencies=[
+        Depends(
+            require_any(
+                PermissionCode.EXECUTION_RETRY.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
+            )
+        )
+    ],
+)
+async def refresh_execution_telemetry(
+    execution_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> TelemetryRefreshResult:
+    record = await db.get(ExecutionRecord, execution_id)
+    if record is None:
+        raise NotFoundError("执行记录不存在")
+    if str(record.status) in {"QUEUED", "RUNNING"}:
+        raise ConflictError("执行尚未结束，请等待执行完成后再重拉外部调用链")
+    # P2-3：校验执行所属环境仍绑定可用底座，避免无效重拉反复入队空转。
+    env = (
+        await db.get(Environment, record.environment_id)
+        if record.environment_id
+        else None
+    )
+    if env is None or env.telemetry_provider_id is None:
+        raise ConflictError("执行所属环境未绑定外部调用链底座，无法重拉")
+    provider = await db.scalar(
+        select(TelemetryProvider.id).where(
+            TelemetryProvider.id == int(env.telemetry_provider_id),
+            TelemetryProvider.is_active.is_(True),
+            TelemetryProvider.deprecated_at.is_(None),
+        )
+    )
+    if provider is None:
+        raise ConflictError("执行所属环境绑定的底座已停用或弃用，无法重拉")
+    cooldown = max(1, math.ceil(float(settings.telemetry_refresh_cooldown_seconds)))
+    allowed = await control_store.consume_rate_limit(
+        "execution:telemetry_refresh",
+        f"{current_project_id()}:{execution_id}",
+        limit=_TELEMETRY_REFRESH_LIMIT,
+        window_seconds=cooldown,
+    )
+    if not allowed:
+        raise ConflictError("重拉调用链过于频繁，请稍后再试")
+    if str(record.telemetry_status or "").upper() == "FAILED":
+        # P2-3：手工重拉 FAILED 记录时重置退避计数，使其完整重跑退避序列。
+        record.telemetry_attempts = 0
+    record.telemetry_status = "PENDING"
+    record.telemetry_next_retry_at = now()
+    await db.commit()
+    return TelemetryRefreshResult(
+        execution_id=execution_id,
+        telemetry_status=record.telemetry_status,
+        telemetry_attempts=int(record.telemetry_attempts or 0),
+        telemetry_next_retry_at=record.telemetry_next_retry_at,
+        message="已重新排入外部调用链回填队列",
+    )
 
 
 @router.patch(

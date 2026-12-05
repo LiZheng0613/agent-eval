@@ -13,6 +13,7 @@ from billing_qa.models.model_config import ModelConfig
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from billing_qa.models.task import BatchTask
 from billing_qa.models.task_retry import CaseRetryRequest
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.user import (
     SysAuditLog,
@@ -64,6 +65,7 @@ __all__ = [
     "SysPermission",
     "SysRole",
     "SysUser",
+    "TelemetryProvider",
     "TestCase",
     "TestCaseRevision",
     "TurnTrace",

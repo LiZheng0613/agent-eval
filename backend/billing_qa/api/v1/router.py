@@ -24,6 +24,7 @@ from billing_qa.api.v1 import (
     roles,
     stats,
     tasks,
+    telemetry_providers,
     users,
     workspaces,
     ws,
@@ -40,6 +41,7 @@ api_router.include_router(notifications.router)
 api_router.include_router(environment_collab.router)
 api_router.include_router(environments.router)
 api_router.include_router(models.router)
+api_router.include_router(telemetry_providers.router)
 api_router.include_router(prompts.router)
 api_router.include_router(cases.router)
 api_router.include_router(capabilities.router)

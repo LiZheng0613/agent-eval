@@ -40,6 +40,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `GUIDE-003` | [`003-container-release.md`](guides/003-container-release.md) | 容器化发布与运维指南：多阶段镜像构建、Compose 叠加编排、在线/离线交付、蓝绿升级与回滚 |
 | `GUIDE-004` | [`004-standalone-deployment.md`](guides/004-standalone-deployment.md) | 无 Docker 环境单机 Linux 部署备选方案（systemd + Nginx + 备份恢复） |
 | `GUIDE-005` | [`005-demo-dataset.md`](guides/005-demo-dataset.md) | 内置电信计费问账演示数据集：Mock 服务、环境绑定、用例清单与历史任务构造 |
+| `GUIDE-006` | [`006-telemetry-provider-custom-guide.md`](guides/006-telemetry-provider-custom-guide.md) | 外部运行底座 Trace 回填定制：`GENERIC_HTTP` 声明式字段字典、Python SPI 插件模板、安全红线与录制样本单测 |
 
 ---
 

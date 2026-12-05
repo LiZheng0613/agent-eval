@@ -24,6 +24,7 @@ import { useBackdropDismiss } from '../../../composables/useBackdropDismiss'
 import { useToastStore } from '../../../stores/toast'
 import ChainList from './ChainList.vue'
 import CopyBox from './CopyBox.vue'
+import TelemetryTrackPanel from './TelemetryTrackPanel.vue'
 import TraceIcon from './TraceIcon.vue'
 import type { DrawerSection, EvidTab } from './useTraceView'
 
@@ -144,6 +145,30 @@ const passLine = computed(() => props.model.passLine)
 const passLineSource = computed(() => PASS_LINE_SOURCE_LABEL[props.model.passLineSource])
 const finishReason = computed(() => finishReasonOf(props.turn?.turn))
 const multiTurn = computed(() => props.turns.length > 1)
+
+// ARCH-006：外部调用链多轨切换（默认保留原同步调用链）
+const activeTrack = ref('sync')
+const externalTracks = computed(() =>
+  Object.values(props.turn?.telemetryTracks ?? {}).filter((track) =>
+    Boolean(track && typeof track === 'object'),
+  ),
+)
+const activeTrackData = computed(
+  () => externalTracks.value.find((track) => track.track_key === activeTrack.value) ?? null,
+)
+watch(
+  () => [props.turn?.index, props.turn?.telemetryTracks] as const,
+  () => {
+    if (
+      activeTrack.value !== 'sync' &&
+      !externalTracks.value.some((track) => track.track_key === activeTrack.value)
+    ) {
+      activeTrack.value = 'sync'
+    }
+  },
+  { deep: true },
+)
+
 /** 终止类硬失败：后端 judge.py 对 MAX_TURNS_EXCEEDED / REPETITION_ABORT 直接否决 pass */
 const terminationLabel = computed(() => terminationLabelOf(props.detail))
 /** 分数达线但本轮未通过：说清是终止熔断、真有失败门槛，还是后端没记录原因 */
@@ -1061,6 +1086,28 @@ const selfTriggerValue = computed(() => {
 
         <!-- ============================ 执行 ============================ -->
         <template v-else-if="section === 'exec'">
+          <div v-if="externalTracks.length" class="track-switcher">
+            <button
+              type="button"
+              class="track-btn"
+              :class="{ on: activeTrack === 'sync' }"
+              @click="activeTrack = 'sync'"
+            >
+              接口响应调用链 (同步)
+            </button>
+            <button
+              v-for="track in externalTracks"
+              :key="track.track_key"
+              type="button"
+              class="track-btn"
+              :class="{ on: activeTrack === track.track_key }"
+              @click="activeTrack = track.track_key"
+            >
+              {{ track.track_label || track.track_key }}
+            </button>
+          </div>
+
+          <template v-if="activeTrack === 'sync'">
           <section class="dsec">
             <h5>执行性能 <span class="sp" /><span class="cnt">{{ fmtMs(turn.latency) }}</span></h5>
             <div class="dgrid">
@@ -1127,6 +1174,13 @@ const selfTriggerValue = computed(() => {
             </div>
             <div class="dsub">完整请求 / 响应与调用参数见「证据」；跨轮 trace 可在页面级调用链中聚合查看。</div>
           </section>
+          </template>
+
+          <TelemetryTrackPanel
+            v-else-if="activeTrackData"
+            :key="`${turn?.index ?? 0}:${activeTrack}`"
+            :track="activeTrackData"
+          />
         </template>
 
         <!-- ============================ 证据 ============================ -->
@@ -2381,4 +2435,23 @@ const selfTriggerValue = computed(() => {
   .dim { grid-template-columns: 104px minmax(0, 1fr) 56px; }
   .dquicks button { flex: 1 1 100%; }
 }
+.track-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed #e8e8ed;
+}
+.track-btn {
+  border: 1px solid #e5e7eb;
+  background: #fff;
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-size: 10.5px;
+  color: #6b7280;
+  cursor: pointer;
+}
+.track-btn:hover { border-color: #c7d2fe; color: #4f46e5; }
+.track-btn.on { background: #eef2ff; border-color: #c7d2fe; color: #4338ca; font-weight: 600; }
 </style>

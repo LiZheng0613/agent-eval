@@ -11,6 +11,8 @@ import PageHeader from '../components/PageHeader.vue'
 import ScopeBadge from '../components/ScopeBadge.vue'
 import ScopeSelect from '../components/ScopeSelect.vue'
 import StatusPill from '../components/StatusPill.vue'
+import EnvironmentAuthPipelineEditor from './components/EnvironmentAuthPipelineEditor.vue'
+import TelemetryProvidersPanel from './components/TelemetryProvidersPanel.vue'
 import type {
   AssetScope,
   BasicAuthInput,
@@ -33,12 +35,18 @@ import type {
   OpenCodeCatalogAgent,
   OpenCodeCatalogModel,
   PreHookConfig,
+  PreHookStep,
   SessionMode,
+  TelemetryProvider,
   TestCase,
   VariableOrigin,
 } from '../types'
 import { useConfirm } from '../composables/useConfirm'
 import { errorMessage } from '../utils/errors'
+import {
+  parseCookieTemplate,
+  preHookVariableKeys as collectPreHookVariableKeys,
+} from '../utils/authPipeline'
 import {
   formatDateTime,
   formatMs,
@@ -60,11 +68,12 @@ const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
 
-type TabKey = 'environments' | 'models' | 'maintenance'
+type TabKey = 'environments' | 'models' | 'telemetry' | 'maintenance'
 
 const TAB_PERMS: Array<{ key: TabKey; perm: string }> = [
   { key: 'environments', perm: 'environment:read' },
   { key: 'models', perm: 'model:read' },
+  { key: 'telemetry', perm: 'environment:read' },
   { key: 'maintenance', perm: 'maintenance:read' },
 ]
 
@@ -76,6 +85,7 @@ const availableTabs = computed<Array<{ key: TabKey; label: string }>>(() =>
   permittedTabKeys().map((key) => {
     if (key === 'environments') return { key, label: `执行环境（${environments.value.length}）` }
     if (key === 'models') return { key, label: `模型注册（${models.value.length}）` }
+    if (key === 'telemetry') return { key, label: `外部底座（${telemetryProviders.value.length}）` }
     return { key, label: '数据治理' }
   }),
 )
@@ -100,6 +110,7 @@ function switchTab(tab: TabKey): void {
 
 // ------------------------------------------------------------------ 环境
 const environments = ref<Environment[]>([])
+const telemetryProviders = ref<TelemetryProvider[]>([])
 const envLoading = ref(false)
 const envVisibility = ref<'ALL' | 'SHARED' | 'PERSONAL'>('ALL')
 const includeArchived = ref(false)
@@ -132,6 +143,10 @@ const envForm = reactive({
   extractorsText: '',
   preHookEnabled: false,
   preHookText: '',
+  preHooks: [] as PreHookStep[],
+  cookiesTemplateText: '',
+  telemetryProviderId: null as number | null,
+  telemetryBindingText: '',
   basicAuthEnabled: false,
   basicAuthUsername: '',
   basicAuthPassword: '',
@@ -199,19 +214,23 @@ const templatePlaceholders = computed(() => {
 const envVariableKeys = computed(() => (editingEnv.value?.variables ?? []).map((v) => v.key))
 
 const prehookVariableKeys = computed(() => {
+  const keys = collectPreHookVariableKeys(envForm.preHooks)
   const text = envForm.preHookText.trim()
-  if (!envForm.preHookEnabled || !text) return [] as string[]
+  if (!envForm.preHookEnabled || !text) return keys
   try {
     const parsed = JSON.parse(text) as {
       extract?: Record<string, string> | null
       token_var?: string
     }
-    if (parsed.extract && typeof parsed.extract === 'object') {
-      return Object.keys(parsed.extract)
-    }
-    return parsed.token_var ? [parsed.token_var] : []
+    const legacy =
+      parsed.extract && typeof parsed.extract === 'object'
+        ? Object.keys(parsed.extract)
+        : parsed.token_var
+          ? [parsed.token_var]
+          : []
+    return [...new Set([...keys, ...legacy])]
   } catch {
-    return [] as string[]
+    return keys
   }
 })
 
@@ -252,6 +271,16 @@ function parseOptionalObject(text: string, label: string): Record<string, unknow
     return parseJsonObject(trimmed)
   } catch (exc) {
     throw new Error(`${label} JSON 格式不正确：${errorMessage(exc, '请检查括号与引号')}`)
+  }
+}
+
+async function loadTelemetryProviders(): Promise<void> {
+  if (!canInProject('environment:read')) return
+  try {
+    const page = await api.telemetryProviders.list({ page_size: 200 })
+    telemetryProviders.value = page.items
+  } catch {
+    telemetryProviders.value = []
   }
 }
 
@@ -314,6 +343,10 @@ envForm.headersText = prettyJson(source?.headers_template)
   envForm.extractorsText = prettyJson(source?.extractors)
   envForm.preHookEnabled = Boolean(source?.pre_hook?.enabled)
   envForm.preHookText = source?.pre_hook ? prettyJson(source.pre_hook) : ''
+  envForm.preHooks = (source?.pre_hooks ?? []).map((item) => ({ ...item }))
+  envForm.cookiesTemplateText = source?.cookies_template ? prettyJson(source.cookies_template) : ''
+  envForm.telemetryProviderId = source?.telemetry_provider_id ?? null
+  envForm.telemetryBindingText = source?.telemetry_binding ? prettyJson(source.telemetry_binding) : ''
   envForm.basicAuthEnabled = Boolean(source?.basic_auth)
   envForm.basicAuthUsername = source?.basic_auth?.username ?? ''
   envForm.basicAuthPassword = source?.basic_auth?.password ?? ''
@@ -479,6 +512,9 @@ async function submitEnv(): Promise<void> {
   let body: Record<string, unknown> | null = null
   let extractors: Record<string, ExtractorValue> | null = null
   let preHook: PreHookConfig | null = null
+  let preHooks: PreHookStep[] = []
+  let cookiesTemplate: Record<string, string> | null = null
+  let telemetryBinding: Record<string, unknown> | null = null
   let basicAuth: BasicAuthInput | null = null
   if (envForm.basicAuthEnabled) {
     if (!envForm.basicAuthUsername.trim()) {
@@ -555,6 +591,9 @@ async function submitEnv(): Promise<void> {
         enabled: true,
       } as unknown as PreHookConfig
     }
+    preHooks = envForm.preHooks.map((item) => ({ ...item }))
+    cookiesTemplate = parseCookieTemplate(envForm.cookiesTemplateText)
+    telemetryBinding = parseOptionalObject(envForm.telemetryBindingText, '底座绑定参数')
   } catch (exc) {
     toast.error(errorMessage(exc))
     return
@@ -587,6 +626,10 @@ async function submitEnv(): Promise<void> {
     body_template: body,
     extractors,
     pre_hook: preHook,
+    pre_hooks: preHooks.length ? preHooks : null,
+    cookies_template: Object.keys(cookiesTemplate ?? {}).length ? cookiesTemplate : null,
+    telemetry_provider_id: envForm.telemetryProviderId ?? null,
+    telemetry_binding: telemetryBinding,
     basic_auth: basicAuth,
     mtls,
     session_mode: envForm.session_mode,
@@ -642,6 +685,7 @@ const debugEnv = ref<Environment | null>(null)
 const debugCases = ref<TestCase[]>([])
 const debugCaseId = ref<number | null>(null)
 const debugQuery = ref('')
+const debugVariablesText = ref('')
 const debugLoadingCases = ref(false)
 const debugSending = ref(false)
 const debugResult = ref<EnvDebugChatResult | null>(null)
@@ -686,6 +730,7 @@ async function openDebug(item: Environment): Promise<void> {
   debugCases.value = []
   debugCaseId.value = null
   debugQuery.value = ''
+  debugVariablesText.value = ''
   debugResult.value = null
   debugError.value = ''
   debugOpen.value = true
@@ -737,9 +782,24 @@ async function sendDebugMessage(): Promise<void> {
   debugSending.value = true
   debugError.value = ''
   try {
+    const debugVariables = parseOptionalObject(debugVariablesText.value, '临时调试变量')
+    // P2-10：后端契约是 dict[str, str]，把数字/布尔等标量安全转字符串（对象用 JSON）。
+    const normalizedDebugVariables: Record<string, string> | null = debugVariables
+      ? Object.fromEntries(
+          Object.entries(debugVariables).map(([key, value]) => [
+            key,
+            value === null || value === undefined
+              ? ''
+              : typeof value === 'object'
+                ? JSON.stringify(value)
+                : String(value),
+          ]),
+        )
+      : null
     const result = await api.environments.debugChat(debugEnv.value.id, {
       case_id: debugCaseId.value,
       query: debugQuery.value.trim(),
+      debug_variables: normalizedDebugVariables,
     })
     debugResult.value = result
     if (result.ok) {
@@ -1352,7 +1412,11 @@ const modelRoleCount = computed(() => ({
 onMounted(() => {
   activeTab.value = resolveTab(route.query.tab)
   if (canInProject('environment:read')) void loadEnvironments()
+  if (canInProject('environment:read')) void loadTelemetryProviders()
   if (canInProject('model:read')) void loadModels()
+  if (activeTab.value === 'telemetry' && canInProject('environment:read')) {
+    void loadTelemetryProviders()
+  }
   if (activeTab.value === 'maintenance' && canInProject('maintenance:read')) {
     void loadMaintenance()
   }
@@ -1714,6 +1778,10 @@ onMounted(() => {
     </section>
 
     <!-- ---------------------------------------------------------- 数据治理 -->
+    <section v-else-if="activeTab === 'telemetry'" class="card p-4">
+      <TelemetryProvidersPanel />
+    </section>
+
     <section v-else-if="activeTab === 'maintenance'" class="space-y-4">
       <div class="card p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2297,6 +2365,12 @@ onMounted(() => {
               执行一次获取 conversationId / token 等变量，再调用对话接口
             </span>
           </div>
+          <p
+            v-if="envForm.preHooks.length"
+            class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-700"
+          >
+            已配置多步鉴权流水线：老的单步 pre_hook 已被下方「鉴权流水线」接管，此处仅作历史兼容保留；同时存在时以多步流水线为准。
+          </p>
           <textarea
             v-if="envForm.preHookEnabled"
             v-model="envForm.preHookText"
@@ -2304,6 +2378,41 @@ onMounted(() => {
             rows="6"
             placeholder='{"method":"POST","path":"/api/v1/conversation","body":{"userid":"{{userid}}"},"extract":{"conversationId":"$.data.conversationId"}}'
           />
+        </div>
+
+        <EnvironmentAuthPipelineEditor v-model="envForm.preHooks" :disabled="!canInProject('environment:write')" />
+
+        <div class="grid gap-3 md:grid-cols-2">
+          <div>
+            <label class="label">主对话 Cookie 模板（JSON）</label>
+            <textarea
+              v-model="envForm.cookiesTemplateText"
+              class="input font-mono text-xs"
+              rows="4"
+              placeholder='{"x-auth-token":"{{auth_token}}","x-user-id":"{{username}}"}'
+            />
+            <p class="mt-1 text-[11px] text-slate-500">同名 Cookie 以本模板覆盖前置步骤 Set-Cookie。</p>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="label">绑定外部运行底座</label>
+              <select v-model.number="envForm.telemetryProviderId" class="input text-sm">
+                <option :value="null">不绑定（跳过外部回填）</option>
+                <option v-for="provider in telemetryProviders" :key="provider.id" :value="provider.id">
+                  [{{ provider.scope_type }}] {{ provider.code }} · {{ provider.name }}
+                </option>
+              </select>
+            </div>
+            <div>
+              <label class="label">底座绑定参数（JSON）</label>
+              <textarea
+                v-model="envForm.telemetryBindingText"
+                class="input font-mono text-xs"
+                rows="3"
+                placeholder='{"agent_code":"bill-qa-v2","sync_enabled":true,"async_enabled":true}'
+              />
+            </div>
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-6">
@@ -2452,6 +2561,19 @@ onMounted(() => {
           />
           <p class="mt-1 text-[11px] leading-relaxed text-slate-500">
             消息按该环境的请求头/请求体模板渲染，并带入用例级请求变量；配置了前置接口时会真实执行一次。
+          </p>
+        </div>
+
+        <div>
+          <label class="label">临时调试变量（可选）</label>
+          <textarea
+            v-model="debugVariablesText"
+            class="input font-mono text-xs"
+            rows="3"
+            placeholder='{"username": "toc_tmp_user", "password": "临时密码"}'
+          />
+          <p class="mt-1 text-[11px] leading-relaxed text-slate-500">
+            仅本次试跑生效，不写回环境；用于临时 ToC 测试账号验证多步登录 + 建会话 + 主请求 Cookie 组装。
           </p>
         </div>
 

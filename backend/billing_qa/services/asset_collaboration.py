@@ -107,6 +107,15 @@ CAPABILITY_SPEC = AssetSpec(
     write_perm="capability:write",
     resource="capability",
 )
+TELEMETRY_SPEC = AssetSpec(
+    model=None,
+    label="外部运行底座",
+    code_attr="code",
+    write_perm="environment:write",
+    resource="telemetry_provider",
+    # 底座独立鉴权 (/token/password/mTLS) 在跨阶段派生时一律清空，避免凭据外泄
+    secret_fields={"auth_config": None},
+)
 
 
 def _bind_specs() -> None:
@@ -118,6 +127,9 @@ def _bind_specs() -> None:
     MODEL_SPEC.model = ModelConfig
     DATASOURCE_SPEC.model = DataSource
     CAPABILITY_SPEC.model = Capability
+    from billing_qa.models.telemetry_provider import TelemetryProvider
+
+    TELEMETRY_SPEC.model = TelemetryProvider
 
 
 def _version_of(asset: Any, spec: AssetSpec) -> int:

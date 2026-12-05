@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
 from billing_qa.services.adapter.renderer import format_history, render_prompt
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.llm.client import LLMClient, LLMError, ModelContext
 from billing_qa.services.llm.retry import chat_json
 
@@ -94,15 +96,34 @@ def build_judge_variables(
     turn_records: list[dict[str, Any]],
     termination_status: str,
 ) -> dict[str, Any]:
-    """构造裁判模板变量。"""
+    """构造裁判模板变量。
+
+    P1-04：裁判模型是第三方 LLM，绝不能在 Prompt 中看到用户系统回显的运行期
+    Token / 静态模板凭据。这里在源头用当前执行密钥全集脱敏对话历史、白盒数据
+    与预期口径，``_finalize`` 落库前仍会再做一次纵深脱敏。
+    """
+    secrets: set[str] = set(current_secret_values_var.get())
     history: list[dict[str, str]] = []
     raw_db_data: list[Any] = []
     for item in turn_records:
-        history.append({"role": "user", "content": item.get("query") or ""})
-        history.append({"role": "assistant", "content": item.get("final_answer") or ""})
+        history.append(
+            {
+                "role": "user",
+                "content": redact_secrets(item.get("query") or "", secrets),
+            }
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "content": redact_secrets(item.get("final_answer") or "", secrets),
+            }
+        )
         if item.get("raw_db_data") is not None:
             raw_db_data.append(
-                {"turn": item.get("turn_index"), "raw_db_data": item.get("raw_db_data")}
+                {
+                    "turn": item.get("turn_index"),
+                    "raw_db_data": redact_secrets(item.get("raw_db_data"), secrets),
+                }
             )
     case_type = str(snapshot.get("case_type") or "SINGLE")
     raw_max_turns = snapshot.get("max_turns")
@@ -117,10 +138,12 @@ def build_judge_variables(
     return {
         "case_type": case_type,
         "chat_history": format_history(history, style="text"),
-        "raw_db_data": json.dumps(raw_db_data, ensure_ascii=False, default=str)
+        "raw_db_data": redact_secrets(
+            json.dumps(raw_db_data, ensure_ascii=False, default=str), secrets
+        )
         if raw_db_data
         else "（本轮未采集到白盒取数明细）",
-        "expected_answer": build_expected_text(snapshot),
+        "expected_answer": redact_secrets(build_expected_text(snapshot), secrets),
         "actual_turns": len(turn_records),
         "max_turns": effective_max_turns,
         "termination_status": termination_status,

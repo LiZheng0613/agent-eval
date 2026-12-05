@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { VERDICT_META, fmtMs, type TurnVM } from './model'
+import { telemetrySummary } from './telemetry'
 import TraceIcon from './TraceIcon.vue'
 
 const props = defineProps<{
@@ -39,6 +40,20 @@ const dataRowsHidden = computed(() => Math.max(0, scalarRows.value.length - data
 
 const stepCount = computed(() => props.turn.steps.length)
 const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) : '—'}`)
+const telemetry = computed(() => telemetrySummary(props.turn.telemetryTracks))
+const hasTelemetry = computed(() => telemetry.value.tracks.length > 0)
+const telemetryText = computed(() => {
+  const stats = telemetry.value
+  const parts: string[] = []
+  stats.tracks.forEach((track) => parts.push(`${track.label} ${track.status === 'READY' ? '✓' : '…'}`))
+  if (stats.hasThinking) parts.push('含思考')
+  const queries: string[] = []
+  if (stats.sqlCount) queries.push(`SQL ×${stats.sqlCount}`)
+  if (stats.cypherCount) queries.push(`Cypher ×${stats.cypherCount}`)
+  if (!queries.length && stats.otherCount) queries.push(`查询 ×${stats.otherCount}`)
+  return `外部链路：${parts.join(' · ')}${queries.length ? ` ｜ ${queries.join(' · ')}` : ''}`
+})
+
 </script>
 
 <template>
@@ -107,6 +122,14 @@ const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) 
               <span v-for="([key, value], index) in dataRows" :key="index"><b>{{ key }}</b> {{ value }}</span>
               <span v-if="dataRowsHidden" class="more">另有 {{ dataRowsHidden }} 项 · 见「证据」</span>
             </div>
+          </div>
+
+          <div v-if="hasTelemetry" class="telemetry-line">
+            <button type="button" class="lk" title="打开右侧执行抽屉的外部轨道" @click="emit('open', 'exec')">
+              <TraceIcon name="route" :size="11" />
+              {{ telemetryText }}
+              <span class="to"><TraceIcon name="chevron-r" :size="10" /></span>
+            </button>
           </div>
 
           <div class="ans-foot">
@@ -282,6 +305,19 @@ const timeLabel = computed(() => `${props.turn.at ? props.turn.at.slice(11, 19) 
 }
 .dchips span b { font-weight: 500; color: #374151; }
 .dchips span.more { color: #9ca3af; border-style: dashed; background: #fcfcfd; }
+.telemetry-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #eef2f7;
+  color: #4f46e5;
+  font-size: 9.5px;
+}
 .ans-foot {
   display: flex;
   align-items: center;

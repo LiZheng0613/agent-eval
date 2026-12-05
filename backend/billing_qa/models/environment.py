@@ -46,6 +46,21 @@ class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
     is_stream: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否 SSE 流式")
     extractors: Mapped[dict | None] = mapped_column(JSON, comment="JSONPath 白盒提取映射")
     pre_hook: Mapped[dict | None] = mapped_column(JSON, comment="前置接口钩子配置")
+    # ---- ARCH-006：多步前置鉴权链 + 双向 Cookie + 外部底座绑定 ----
+    pre_hooks: Mapped[list | None] = mapped_column(
+        JSON, comment="有序多步前置配置数组；为空时兼容回退单步 pre_hook"
+    )
+    cookies_template: Mapped[dict | None] = mapped_column(
+        JSON, comment="主对话请求显式 Cookie 键值映射"
+    )
+    telemetry_provider_id: Mapped[int | None] = mapped_column(
+        ForeignKey("telemetry_provider.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="绑定的外部运行底座；为空则跳过外部回填",
+    )
+    telemetry_binding: Mapped[dict | None] = mapped_column(
+        JSON, comment="当前环境传给绑定底座的参数"
+    )
     basic_auth: Mapped[dict | None] = mapped_column(
         JSON, comment="Basic 鉴权配置（username + password_encrypted）"
     )

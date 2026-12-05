@@ -29,13 +29,11 @@ from billing_qa.core.exceptions import (
     TargetApiError,
     ValidationError,
 )
-from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed
+from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed, assert_url_syntax
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.secret_masker import (
     is_placeholder,
-    is_sensitive_key,
-    is_template_reference,
     merge_placeholders,
 )
 from billing_qa.core.security import get_current_operator, get_current_user
@@ -43,6 +41,7 @@ from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.task import BatchTask
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.test_case import TestCase
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.common import MessageResponse, Page
@@ -76,6 +75,10 @@ from billing_qa.services.adapter.target_api import (
     now_iso,
 )
 from billing_qa.services.capability.placeholders import redact_secrets
+from billing_qa.services.telemetry.secret_scope import (
+    collect_environment_secret_values,
+    collect_sensitive_literals,
+)
 
 router = APIRouter(
     prefix="/environments",
@@ -132,53 +135,15 @@ def _url_candidates(url: str | None) -> set[str]:
     return {item for item in (raw, parsed.netloc, parsed.hostname) if item}
 
 
-def _collect_template_literals(node: Any, out: set[str], *, depth: int = 0) -> None:
-    """递归收集 headers_template / pre_hook 中敏感键名下的明文字面量（排除 ``{{var}}`` 与 ``***``）。"""
-    if depth > 16:
-        return
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if (
-                is_sensitive_key(key)
-                and isinstance(value, str)
-                and value.strip()
-                and not is_template_reference(value)
-                and not is_placeholder(value)
-            ):
-                out.add(value)
-            _collect_template_literals(value, out, depth=depth + 1)
-    elif isinstance(node, list):
-        for item in node:
-            _collect_template_literals(item, out, depth=depth + 1)
-
-
 def _env_secret_values(env: Environment) -> set[str]:
     """环境全部已解密密钥值 + 模板敏感字面量（供 ``redact_secrets`` 脱敏）。"""
-    values: set[str] = set()
-    for item in env.variables or []:
-        if item.is_secret and item.value_encrypted:
-            plain = decrypt_value(item.value_encrypted)
-            if plain:
-                values.add(plain)
-    for key in ("password_encrypted",):
-        if (env.basic_auth or {}).get(key):
-            plain = decrypt_value(env.basic_auth[key])
-            if plain:
-                values.add(plain)
-    for key in ("client_key_encrypted", "key_password_encrypted", "ca_cert_encrypted", "client_cert_encrypted"):
-        if (env.mtls or {}).get(key):
-            plain = decrypt_value(env.mtls[key])
-            if plain:
-                values.add(plain)
-    _collect_template_literals(env.headers_template, values)
-    _collect_template_literals(env.pre_hook, values)
-    return values
+    return collect_environment_secret_values(env)
 
 
 def _has_masked_or_sensitive(node: Any) -> bool:
     """headers_template / pre_hook 是否含有敏感明文或 ``***`` 掩码值（修改目标地址时须重新填写）。"""
     found: set[str] = set()
-    _collect_template_literals(node, found)
+    collect_sensitive_literals(node, found)
     if found:
         return True
     return _contains_placeholder(node)
@@ -371,6 +336,10 @@ async def create_environment(
         raise ConflictError(f"环境编码 {payload.code} 已存在")
     data = payload.model_dump(exclude={"variables", "basic_auth", "mtls", "visibility"})
     data["pre_hook"] = payload.pre_hook.model_dump() if payload.pre_hook else None
+    if payload.pre_hooks is not None:
+        data["pre_hooks"] = [item.model_dump() for item in payload.pre_hooks]
+    await _assert_pre_hook_targets_allowed(data.get("pre_hooks"))
+    await _assert_telemetry_provider_bindable(db, data.get("telemetry_provider_id"))
     data["basic_auth"] = _encode_basic_auth(payload.basic_auth, None)
     data["mtls"] = _encode_mtls(payload.mtls, None)
     stage = current_project_stage_var.get()
@@ -415,21 +384,94 @@ def _effective_target_origins(
     api_path: str | None,
     health_path: str | None,
     pre_hook: dict[str, Any] | None,
+    pre_hooks: list[dict[str, Any]] | None = None,
 ) -> set[tuple[str, str, int]]:
     """收集环境所有可能发出的外发目标 origin（包含绝对 URL 形式的 path/pre_hook）。"""
     origins: set[tuple[str, str, int]] = set()
     base_origin = _url_origin(base_url)
     if base_origin[1]:
         origins.add(base_origin)
-    candidates = [api_path, health_path]
+    candidates: list[Any] = [api_path, health_path]
     if isinstance(pre_hook, dict):
         candidates.append(pre_hook.get("path"))
+    for step in pre_hooks or []:
+        if not isinstance(step, dict):
+            continue
+        candidates.append(step.get("path"))
+        step_origin = _url_origin(step.get("base_url"))
+        if step_origin[1]:
+            origins.add(step_origin)
     for raw in candidates:
         if isinstance(raw, str) and raw.strip().lower().startswith(("http://", "https://")):
             origin = _url_origin(raw)
             if origin[1]:
                 origins.add(origin)
     return origins
+
+
+async def _assert_telemetry_provider_bindable(
+    db: AsyncSession, provider_id: int | None
+) -> None:
+    """P2-2：绑定底座前在当前 RLS 会话校验可见且处于可绑定状态（存在/启用/未弃用）。"""
+    if provider_id is None:
+        return
+    provider = await db.scalar(
+        select(
+            TelemetryProvider.id,
+            TelemetryProvider.is_active,
+            TelemetryProvider.deprecated_at,
+        ).where(TelemetryProvider.id == int(provider_id))
+    )
+    if provider is None:
+        raise ValidationError(f"遥测底座 {provider_id} 不存在或当前项目不可见")
+    _id, is_active, deprecated_at = provider
+    if not bool(is_active):
+        raise ValidationError(f"遥测底座 {provider_id} 已停用，不能绑定到环境")
+    if deprecated_at is not None:
+        raise ValidationError(f"遥测底座 {provider_id} 已弃用，不能绑定到环境")
+
+
+async def _assert_pre_hook_targets_allowed(pre_hooks: Any) -> None:
+    """保存前对每个 ``pre_hooks[].base_url`` 做 SSRF 双检（语法 + DNS 解析）。"""
+    if not isinstance(pre_hooks, list):
+        return
+    for step in pre_hooks:
+        if not isinstance(step, dict):
+            continue
+        base_url = str(step.get("base_url") or "").strip()
+        if not base_url:
+            continue
+        assert_url_syntax(base_url, field="pre_hooks[].base_url")
+        await assert_url_allowed(base_url, field="pre_hooks[].base_url")
+
+
+def _merge_pre_hook_list_placeholders(incoming: Any, existing: Any) -> Any:
+    """多步前置按 ``step_id`` 对齐合并 ``***`` 占位符（保留本环境原凭据）。"""
+    if not isinstance(incoming, list):
+        return incoming
+    base_list = existing if isinstance(existing, list) else []
+    base_by_key: dict[str, dict[str, Any]] = {}
+    for index, item in enumerate(base_list):
+        if isinstance(item, dict):
+            base_by_key[str(item.get("step_id") or index)] = item
+    merged: list[Any] = []
+    for index, item in enumerate(incoming):
+        if not isinstance(item, dict):
+            merged.append(item)
+            continue
+        key = str(item.get("step_id") or index)
+        base = base_by_key.get(key) or {}
+        step = dict(item)
+        step["headers"] = merge_placeholders(
+            item.get("headers") or {}, base.get("headers") or {}
+        )
+        step["body"] = merge_placeholders(item.get("body"), base.get("body"))
+        step["cookies"] = merge_placeholders(
+            item.get("cookies") or {}, base.get("cookies") or {}
+        )
+        merged.append(step)
+    return merged
+
 
 
 @router.put(
@@ -454,15 +496,21 @@ async def update_environment(
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
         )
+    if payload.pre_hooks is not None:
+        data["pre_hooks"] = [item.model_dump() for item in payload.pre_hooks]
+    await _assert_pre_hook_targets_allowed(data.get("pre_hooks", env.pre_hooks))
+    if "telemetry_provider_id" in data:
+        await _assert_telemetry_provider_bindable(db, data.get("telemetry_provider_id"))
     if not _can_reveal_env_secret(user, env):
         old_origins = _effective_target_origins(
-            env.base_url, env.api_path, env.health_path, env.pre_hook
+            env.base_url, env.api_path, env.health_path, env.pre_hook, env.pre_hooks
         )
         new_origins = _effective_target_origins(
             data.get("base_url", env.base_url),
             data.get("api_path", env.api_path),
             data.get("health_path", env.health_path),
             data.get("pre_hook", env.pre_hook),
+            data.get("pre_hooks", env.pre_hooks),
         )
         if not new_origins.issubset(old_origins):
             reuses_basic = (
@@ -524,6 +572,14 @@ async def update_environment(
             merged_hook.get("body"), existing_hook.get("body")
         )
         data["pre_hook"] = merged_hook
+    if "pre_hooks" in data and data["pre_hooks"] is not None:
+        data["pre_hooks"] = _merge_pre_hook_list_placeholders(
+            data["pre_hooks"], env.pre_hooks
+        )
+    if "cookies_template" in data and data["cookies_template"] is not None:
+        data["cookies_template"] = merge_placeholders(
+            data["cookies_template"], env.cookies_template
+        )
     for key, value in data.items():
         setattr(env, key, value)
     await db.commit()
@@ -705,14 +761,22 @@ _RUNTIME_VARIABLES = {"query", "session_id", "history", "history_text", "turn", 
 
 
 def _prehook_variables(ctx: EnvContext) -> list[str]:
-    """前置接口执行后会注入的变量名。"""
-    hook = ctx.pre_hook or {}
-    if not hook.get("enabled"):
-        return []
-    extract = hook.get("extract") or {}
-    if extract:
-        return [str(key) for key in extract]
-    return [str(hook.get("token_var") or "auth_token")]
+    """前置接口执行后会注入的变量名（兼容单步与多步）。"""
+    hooks: list[dict] = []
+    if isinstance(ctx.pre_hooks, list) and ctx.pre_hooks:
+        hooks = [item for item in ctx.pre_hooks if isinstance(item, dict)]
+    elif ctx.pre_hook:
+        hooks = [ctx.pre_hook]
+    names: list[str] = []
+    for hook in hooks:
+        if not hook.get("enabled", True):
+            continue
+        extract = hook.get("extract") or {}
+        if extract:
+            names.extend(str(key) for key in extract)
+        else:
+            names.append(str(hook.get("token_var") or "auth_token"))
+    return list(dict.fromkeys(names))
 
 
 def _preview_query(case: TestCase) -> str:
@@ -886,6 +950,9 @@ async def debug_chat(
         else None
     )
     case_vars = normalize_request_variables(case.request_variables) or {}
+    # ARCH-006：试跑临时变量（如 ToC 临时账号）优先覆盖用例 request_variables，不落库
+    if payload.debug_variables:
+        case_vars = {**case_vars, **{str(k): str(v) for k, v in payload.debug_variables.items()}}
     mode = resolve_session_mode(ctx.session_mode)
     query = (payload.query or "").strip() or _preview_query(case)
     if not query:
@@ -893,6 +960,8 @@ async def debug_chat(
     session_id = init_session_id(mode, None)
     # 已解密密钥（变量 / BasicAuth / mTLS / 模板敏感字面量）不得回显：须在释放事务前计算
     secret_values = _env_secret_values(env)
+    if payload.debug_variables:
+        secret_values |= {str(value) for value in payload.debug_variables.values() if value}
     # 发起外部调试请求前释放数据库事务连接
     await db.rollback()
     # P0-04：调试接口会全量回显响应，必须在发请求前拦截内网 / 元数据地址
@@ -929,6 +998,7 @@ async def debug_chat(
         ok = False
         message = f"{type(exc).__name__}: {exc}"
     finally:
+        secret_values |= adapter.sensitive_values
         # aclose 可能被取消打断；close 清理 mTLS 临时文件必须无条件执行。
         try:
             await adapter.aclose()

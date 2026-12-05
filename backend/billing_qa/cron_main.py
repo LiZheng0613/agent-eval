@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import signal
 import uuid
+from datetime import datetime, timedelta
 
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
@@ -17,11 +18,16 @@ from billing_qa.services.engine.queue import reclaim_orphans, reconcile_stale_re
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
+from billing_qa.services.telemetry.scheduler import (
+    backfill_lock_ttl_seconds,
+    run_telemetry_backfill,
+)
 
 logger = get_logger(__name__)
 
 ORPHAN_LOCK_NAME = "cron:orphan-reclaim"
 ORPHAN_SCAN_INTERVAL_SECONDS = 30.0
+TELEMETRY_LOCK_NAME = "cron:telemetry-backfill"
 
 
 async def _orphan_loop(stop_event: asyncio.Event) -> None:
@@ -58,6 +64,42 @@ async def _orphan_loop(stop_event: asyncio.Event) -> None:
             await asyncio.wait_for(stop_event.wait(), timeout=ORPHAN_SCAN_INTERVAL_SECONDS)
 
 
+async def _telemetry_backfill_loop(stop_event: asyncio.Event) -> None:
+    """ARCH-006 阶段 B：秒级扫描到期 PENDING/PARTIAL 并退避回填。
+
+    Redis 锁保证多 cron 实例只有一个真正执行；单条异常在调度器内部捕获，
+    绝不中断本循环。
+    """
+    interval = max(1.0, float(settings.telemetry_backfill_interval_seconds))
+    # P2-1：锁 TTL 覆盖单批最坏耗时，并把实际处理截止提前 10s，保证释放前收敛。
+    lock_ttl = backfill_lock_ttl_seconds()
+    while not stop_event.is_set():
+        token = uuid.uuid4().hex
+        acquired = False
+        try:
+            acquired = await control_store.acquire_lock(
+                TELEMETRY_LOCK_NAME, token, lock_ttl
+            )
+            if acquired:
+                margin = max(10.0, float(settings.telemetry_async_timeout_seconds) + 5.0)
+                deadline = datetime.now() + timedelta(
+                    seconds=max(1.0, lock_ttl - margin)
+                )
+                processed = await run_telemetry_backfill(deadline=deadline)
+                if processed:
+                    logger.info("外部调用链异步回填完成 count=%d", processed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("外部调用链异步回填失败，下个周期重试")
+        finally:
+            if acquired:
+                with contextlib.suppress(Exception):
+                    await control_store.release_lock(TELEMETRY_LOCK_NAME, token)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+
+
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
     """P2-08：SIGTERM / SIGINT 触发优雅停机（容器 stop 默认发送 SIGTERM）。"""
 
@@ -84,6 +126,7 @@ async def main() -> int:
     logger.info("Cron 进程启动 version=%s", settings.app_version)
     stop_event = asyncio.Event()
     orphan_task: asyncio.Task[None] | None = None
+    telemetry_task: asyncio.Task[None] | None = None
     exit_code = 0
     _install_signal_handlers(stop_event)
     try:
@@ -94,18 +137,32 @@ async def main() -> int:
             await schedule_dispatcher.start()
         await cleanup_dispatcher.start()
         orphan_task = asyncio.create_task(_orphan_loop(stop_event))
+        telemetry_task = asyncio.create_task(_telemetry_backfill_loop(stop_event))
         # 停机信号、后台任务意外退出都会唤醒主循环
         stop_waiter = asyncio.create_task(stop_event.wait())
         # orphan_task 本身已是 Task，直接参与等待；再次 create_task 会抛 TypeError。
         orphan_exit = orphan_task
+        telemetry_exit = telemetry_task
         try:
-            await asyncio.wait({stop_waiter, orphan_exit}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                {stop_waiter, orphan_exit, telemetry_exit},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
         finally:
             stop_waiter.cancel()
             orphan_exit.cancel()
+            telemetry_exit.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.gather(stop_waiter, orphan_exit, return_exceptions=True)
+                await asyncio.gather(
+                    stop_waiter, orphan_exit, telemetry_exit, return_exceptions=True
+                )
         if not stop_event.is_set() and orphan_task.done() and orphan_task.exception():
+            exit_code = 1
+        if (
+            not stop_event.is_set()
+            and telemetry_task.done()
+            and telemetry_task.exception()
+        ):
             exit_code = 1
     except asyncio.CancelledError:
         logger.info("Cron 主循环被取消，执行优雅停机")
@@ -119,6 +176,11 @@ async def main() -> int:
         if orphan_task is not None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await orphan_task
+        if telemetry_task is not None:
+            if not telemetry_task.done():
+                telemetry_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await telemetry_task
         await cleanup_dispatcher.stop()
         await schedule_dispatcher.stop()
         await event_bus.stop()

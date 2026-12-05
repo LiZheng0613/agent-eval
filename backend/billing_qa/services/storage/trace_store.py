@@ -28,7 +28,9 @@ import zstandard as zstd
 
 from billing_qa.core.config import settings
 from billing_qa.core.context import current_secret_values_var
+from billing_qa.core.crypto import decrypt_value, encrypt_value
 from billing_qa.core.logging import get_logger
+from billing_qa.core.secret_masker import mask_nested
 from billing_qa.services.capability.placeholders import redact_secrets
 
 logger = get_logger(__name__)
@@ -45,6 +47,27 @@ HEAVY_TRACE_FIELDS: tuple[str, ...] = (
     "hidden_context_released",
     "generated_sql",
     "api_params",
+    # ARCH-006：外部调用链多轨数据仅落冷盘，PG turn_trace 零新增列
+    "telemetry_tracks",
+)
+
+#: 同步阶段已产出、异步回填绝不允许覆盖的轮次字段（ARCH-006 §4.3 Merge Safety）。
+_PROTECTED_TURN_FIELDS: frozenset[str] = frozenset(
+    {
+        "query",
+        "final_answer",
+        "tool_calls",
+        "generated_sql",
+        "raw_db_data",
+        "latency_ms",
+        "ttft_ms",
+        "session_id",
+        "intent",
+        "api_params",
+        "case_snapshot",
+        "simulator_thought",
+        "rendered_prompt",
+    }
 )
 
 TRACE_SCHEMA_NAME = "billing-qa/execution-trace"
@@ -52,9 +75,158 @@ TRACE_SCHEMA_VERSION = 1
 TRACE_SUFFIX = ".json.zst"
 #: journal 文件后缀（``exec_{id}.journal.json.zst``）：与主文件同目录追加重放轮次
 JOURNAL_SUFFIX = ".journal" + TRACE_SUFFIX
+#: 阶段 A 运行期动态密钥旁路文件后缀（Fernet 加密，永不对外返回）
+SECRETS_SUFFIX = ".secrets.enc"
 
 _DOMAIN_CODE_RE = re.compile(r"^[a-z0-9_-]+$")
 _ALLOWED_STAGES = {"dev", "qa"}
+
+#: P1-3：整份 Trace 写入前保留的安全余量（占解压硬上限的比例）。
+TRACE_WRITE_BUDGET_RATIO = 0.9
+
+
+def _json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+    except Exception:
+        return 0
+
+
+def _iter_telemetry_tracks(payload: dict[str, Any]):
+    turns = payload.get("turns")
+    if not isinstance(turns, dict):
+        return
+    for turn in turns.values():
+        if not isinstance(turn, dict):
+            continue
+        tracks = turn.get("telemetry_tracks")
+        if isinstance(tracks, dict):
+            for key, track in tracks.items():
+                if isinstance(track, dict):
+                    yield str(key), track
+
+
+def _mask_telemetry_keys(data: dict[str, Any]) -> None:
+    """对遥测载荷做按键名的兜底掩码（P1-03 / P1-05 / P2-04 / P2-05）。
+
+    即使在阶段 B cron 等需要按键名兜底的上下文，也需覆盖整份 ``telemetry``
+    与每条轨道的 ``model_thinking`` / ``raw_payload`` / ``nodes`` / ``data_queries``。
+    仅处理遥测子树，绝不触碰主 Trace 的 ``statement`` / ``columns`` / ``rows``
+    等业务字段（这些键名本身不会被 ``is_sensitive_key`` 命中）。
+    """
+    telemetry_root = data.get("telemetry")
+    if isinstance(telemetry_root, dict):
+        data["telemetry"] = mask_nested(telemetry_root)
+    for _, track in _iter_telemetry_tracks(data):
+        for key, value in list(track.items()):
+            if isinstance(value, (dict, list)):
+                track[key] = mask_nested(value)
+
+
+def _trim_track_once(track: dict[str, Any]) -> bool:
+    """裁剪单条轨道的一个大字段；返回是否发生变化（P1-3）。"""
+    raw = track.get("raw_payload")
+    if raw and not (isinstance(raw, dict) and raw.get("_truncated")):
+        track["raw_payload"] = {"_truncated": True}
+        return True
+    for query in track.get("data_queries") or []:
+        if not isinstance(query, dict):
+            continue
+        raw_result = query.get("raw_result")
+        if raw_result and not (
+            isinstance(raw_result, dict) and raw_result.get("_truncated")
+        ):
+            query["raw_result"] = {"_truncated": True}
+            return True
+    for query in track.get("data_queries") or []:
+        if not isinstance(query, dict):
+            continue
+        rows = query.get("rows")
+        if isinstance(rows, list) and rows:
+            next_rows = rows[: len(rows) // 2] if len(rows) > 1 else []
+            if len(next_rows) < len(rows):
+                query["rows"] = next_rows
+                query["rows_truncated"] = True
+                return True
+    for node in track.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        for key in ("raw", "input_data", "output_data"):
+            value = node.get(key)
+            if value in (None, {}, [], ""):
+                continue
+            if key != "raw" and value == {"_truncated": True}:
+                continue
+            node[key] = None if key == "raw" else {"_truncated": True}
+            return True
+    thinking = track.get("model_thinking")
+    if isinstance(thinking, str) and len(thinking) > 1000:
+        track["model_thinking"] = thinking[:1000]
+        return True
+    return False
+
+
+def _collapse_track(track_key: str, track: dict[str, Any]) -> bool:
+    """保底：把轨道压缩成最小可辨识标记，仍保留 track_key/track_label。"""
+    label = track.get("track_label") or track_key
+    minimal = {
+        "track_key": str(track.get("track_key") or track_key),
+        "track_label": str(label),
+        "status": "ERROR",
+        "_truncated": True,
+    }
+    if track == minimal:
+        return False
+    track.clear()
+    track.update(minimal)
+    return True
+
+
+def trim_telemetry_payload(
+    payload: dict[str, Any], budget_bytes: int
+) -> dict[str, Any]:
+    """P1-3：迭代裁剪遥测轨道大字段，使整份 payload 序列化体积落入预算。
+
+    仅裁剪 ``turns[*].telemetry_tracks`` 内的遥测数据（``raw_payload`` /
+    ``raw_result`` / ``rows`` / 节点原始报文 / 超长思考），绝不触碰主 Trace 的
+    request/response、tool_calls、final_answer 等重型字段。
+    """
+    budget = max(1, int(budget_bytes))
+    size = _json_size(payload)
+    guard = 0
+    while size > budget and guard < 10000:
+        guard += 1
+        changed = False
+        for _, track in _iter_telemetry_tracks(payload):
+            if _trim_track_once(track):
+                changed = True
+                break
+        if not changed:
+            for track_key, track in _iter_telemetry_tracks(payload):
+                if _collapse_track(track_key, track):
+                    changed = True
+                    break
+        if not changed:
+            break
+        new_size = _json_size(payload)
+        if new_size >= size:
+            # 确认未收缩时尝试彻底折叠至最小，避免任何无益重序列化空转
+            collapsed = False
+            for track_key, track in _iter_telemetry_tracks(payload):
+                if _collapse_track(track_key, track):
+                    collapsed = True
+            if not collapsed:
+                break
+            new_size = _json_size(payload)
+            if new_size >= size:
+                size = new_size
+                break
+        size = new_size
+    if size > budget:
+        logger.warning(
+            "Trace 遥测数据裁剪后仍超过预算 budget=%s size=%s", budget, size
+        )
+    return payload
 
 
 def _validate_team(domain_code: str | None, stage: str | None) -> tuple[str, str] | None:
@@ -365,13 +537,24 @@ class TraceFileStore:
             if merge and path.exists():
                 existing = self._read_sync(path)
             data = self._merge(existing, payload) if merge else dict(payload)
+            # P1-3：合并后若超过解压硬上限，自动裁剪遥测大字段（保底不损坏主 Trace）。
+            write_budget = max(
+                1, int(int(settings.trace_max_decompressed_bytes) * TRACE_WRITE_BUDGET_RATIO)
+            )
+            data = trim_telemetry_payload(data, write_budget)
             data.setdefault("schema", TRACE_SCHEMA_NAME)
             data.setdefault("schema_version", TRACE_SCHEMA_VERSION)
             data.setdefault("project_id", project_id)
             data.setdefault("execution_id", execution_id)
             data.setdefault("task_id", task_id)
+            _mask_telemetry_keys(data)
             data = redact_secrets(data, current_secret_values_var.get())
             raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+            max_bytes = int(settings.trace_max_decompressed_bytes)
+            if len(raw) > max_bytes:
+                raise TraceStorageError(
+                    f"Trace 序列化体积超过读取上限 {max_bytes} 字节（actual={len(raw)}），拒绝写入不可读文件"
+                )
             compressor = zstd.ZstdCompressor(level=int(settings.trace_zstd_level))
             compressed = compressor.compress(raw)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -396,15 +579,75 @@ class TraceFileStore:
 
     @staticmethod
     def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-        """浅合并，``turns`` 按轮次深合并，避免后写覆盖前轮。"""
+        """深度合并执行轨迹：``turns`` 按轮次合并，多轨数据按 ``track_key`` 增量共存。
+
+        仅异步回填路径会写入 ``telemetry_tracks`` / 根键 ``telemetry``；同步阶段
+        已产出的主回答、tool_calls、generated_sql、raw_db_data 等字段受保护，
+        绝不会被晚到的回填补丁覆盖。
+        """
         merged = dict(base)
         for key, value in patch.items():
             if key == "turns" and isinstance(value, dict):
                 turns = dict(merged.get("turns") or {})
-                turns.update(value)
+                for turn_key, turn_patch in value.items():
+                    current = turns.get(turn_key)
+                    if isinstance(current, dict) and isinstance(turn_patch, dict):
+                        turns[str(turn_key)] = TraceFileStore._merge_turn(
+                            current, turn_patch
+                        )
+                    else:
+                        turns[str(turn_key)] = turn_patch
                 merged["turns"] = turns
+            elif key == "telemetry" and isinstance(value, dict):
+                existing = merged.get("telemetry")
+                merged["telemetry"] = (
+                    TraceFileStore._deep_merge(existing, value)
+                    if isinstance(existing, dict)
+                    else value
+                )
             else:
                 merged[key] = value
+        return merged
+
+    @staticmethod
+    def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for key, value in patch.items():
+            current = merged.get(key)
+            if isinstance(current, dict) and isinstance(value, dict):
+                merged[key] = TraceFileStore._deep_merge(current, value)
+            else:
+                merged[key] = value
+        return merged
+
+    @staticmethod
+    def _merge_turn(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for key, value in patch.items():
+            if key == "telemetry_tracks" and isinstance(value, dict):
+                # P2-9：按 track_key 整轨原子替换，重拉后不残留旧键。
+                current_tracks = merged.get(key)
+                tracks = dict(current_tracks) if isinstance(current_tracks, dict) else {}
+                for track_key, track_value in value.items():
+                    tracks[str(track_key)] = track_value
+                merged[key] = tracks
+                continue
+            if key == "telemetry":
+                current = merged.get(key)
+                merged[key] = (
+                    TraceFileStore._deep_merge(current, value)
+                    if isinstance(current, dict) and isinstance(value, dict)
+                    else value
+                )
+                continue
+            if key in _PROTECTED_TURN_FIELDS and merged.get(key) not in (
+                None,
+                "",
+                [],
+                {},
+            ):
+                continue
+            merged[key] = value
         return merged
 
     # ---------------------------------------------------------------- 读取
@@ -472,6 +715,122 @@ class TraceFileStore:
             raise TraceStorageError("Trace 文件内容不是 JSON 对象")
         return data
 
+    # ---------------------------------------------------------------- 运行期密钥旁路
+    def _secrets_path(
+        self,
+        ref: str,
+        project_id: int,
+        *,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> Path:
+        path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
+        return path.with_name(f"{path.name[: -len(TRACE_SUFFIX)]}{SECRETS_SUFFIX}")
+
+    async def write_execution_secrets(
+        self,
+        *,
+        project_id: int,
+        ref: str,
+        values: set[str] | frozenset[str],
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """把阶段 A 动态提取的 Token/Cookie 加密写入冷盘同级旁路文件。
+
+        旁路文件仅由阶段 B 内部读取，绝不进入 ``.json.zst``、PostgreSQL 或
+        ``hydrate_execution_detail`` 的返回体。
+        """
+        if not ref:
+            return
+        cleaned = sorted({str(item) for item in values if item})
+        if not cleaned:
+            return
+        path = self._secrets_path(
+            ref, project_id, domain_code=domain_code, stage=stage
+        )
+        await asyncio.to_thread(self._write_secrets_sync, path, cleaned)
+
+    @staticmethod
+    def _write_secrets_sync(path: Path, values: list[str]) -> None:
+        payload = json.dumps(
+            {"schema": TRACE_SCHEMA_NAME, "values": values},
+            ensure_ascii=False,
+        )
+        encrypted = encrypt_value(payload)
+        if encrypted is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.with_name(f".tmp.{uuid.uuid4().hex}")
+        try:
+            with temp_path.open("wb") as fh:
+                fh.write(encrypted.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            with contextlib.suppress(OSError):
+                os.chmod(temp_path, 0o600)
+            os.replace(temp_path, path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+
+    async def read_execution_secrets(
+        self,
+        *,
+        project_id: int,
+        ref: str | None,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> set[str]:
+        """阶段 B 解密读取运行期动态密钥；文件缺失/损坏时退化为空集合。"""
+        if not ref:
+            return set()
+        try:
+            path = self._secrets_path(
+                ref, project_id, domain_code=domain_code, stage=stage
+            )
+            return await asyncio.to_thread(self._read_secrets_sync, path)
+        except FileNotFoundError:
+            return set()
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件读取失败 execution_ref=%s", ref, exc_info=True
+            )
+            return set()
+
+    @staticmethod
+    def _read_secrets_sync(path: Path) -> set[str]:
+        raw = path.read_text(encoding="utf-8")
+        plain = decrypt_value(raw)
+        if not plain:
+            return set()
+        data = json.loads(plain)
+        values = data.get("values") if isinstance(data, dict) else None
+        if not isinstance(values, list):
+            return set()
+        return {str(item) for item in values if item}
+
+    async def delete_execution_secrets(
+        self,
+        *,
+        project_id: int,
+        ref: str | None,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """阶段 B 收敛（ENRICHED/FAILED）或维护清理时删除旁路文件。"""
+        if not ref:
+            return
+        try:
+            path = self._secrets_path(
+                ref, project_id, domain_code=domain_code, stage=stage
+            )
+            await asyncio.to_thread(path.unlink, missing_ok=True)
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件删除失败 execution_ref=%s", ref, exc_info=True
+            )
+
     # ---------------------------------------------------------------- 清理
     async def delete_expired(
         self,
@@ -512,7 +871,11 @@ class TraceFileStore:
                 is_journal = path.name.endswith(JOURNAL_SUFFIX)
                 if is_journal and not include_journals:
                     continue
-                if path.name.endswith(TRACE_SUFFIX) or path.name.startswith(".tmp."):
+                if (
+                    path.name.endswith(TRACE_SUFFIX)
+                    or path.name.startswith(".tmp.")
+                    or path.name.endswith(SECRETS_SUFFIX)
+                ):
                     yield path
 
     @classmethod
@@ -541,8 +904,9 @@ class TraceFileStore:
                 name = path.name
                 is_journal = name.endswith(JOURNAL_SUFFIX)
                 is_trace = name.endswith(TRACE_SUFFIX) and not is_journal
+                is_secrets = name.endswith(SECRETS_SUFFIX)
                 is_tmp = name.startswith(".tmp.")
-                if not (is_journal or is_trace or is_tmp):
+                if not (is_journal or is_trace or is_tmp or is_secrets):
                     continue
                 try:
                     expired = path.stat().st_mtime < cutoff_ts
@@ -650,16 +1014,27 @@ class TraceFileStore:
                     trace_ref,
                 )
         if not targets:
-            name = f"exec_{int(execution_id)}{TRACE_SUFFIX}"
+            names = (
+                f"exec_{int(execution_id)}{TRACE_SUFFIX}",
+                f"exec_{int(execution_id)}{SECRETS_SUFFIX}",
+            )
             for root in self._project_roots(
                 project_id, domain_code=domain_code, stage=stage
             ):
                 if not root.exists():
                     continue
-                with contextlib.suppress(OSError):
-                    targets.extend(root.rglob(name))
+                for name in names:
+                    with contextlib.suppress(OSError):
+                        targets.extend(root.rglob(name))
         removed = 0
-        for path in set(targets):
+        unique_targets = set(targets)
+        trace_targets = [
+            path for path in unique_targets if path.name.endswith(TRACE_SUFFIX)
+        ]
+        other_targets = [
+            path for path in unique_targets if not path.name.endswith(TRACE_SUFFIX)
+        ]
+        for path in trace_targets:
             if self._unlink_sync(path):
                 removed += 1
             else:
@@ -671,6 +1046,13 @@ class TraceFileStore:
                         journal.unlink()
                         journal_removed = True
                 removed += 1 if journal_removed else 0
+        # P3：trace_ref 缺失时单独扫到的 .secrets.enc 旁路文件也必须清理。
+        for path in other_targets:
+            if not path.exists():
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink()
+                removed += 1
         if removed:
             logger.info(
                 "接管清场已重置冷盘 Trace execution=%s task=%s files=%d",
@@ -681,9 +1063,20 @@ class TraceFileStore:
         return removed
 
     @staticmethod
+    def _secrets_path_for_trace(path: Path) -> Path | None:
+        """由主轨迹路径推导同级 ``.secrets.enc`` 旁路文件路径。"""
+        if not path.name.endswith(TRACE_SUFFIX):
+            return None
+        return path.with_name(f"{path.name[: -len(TRACE_SUFFIX)]}{SECRETS_SUFFIX}")
+
+    @staticmethod
     def _unlink_sync(path: Path) -> bool:
-        # 主文件与追加式 journal 一并删除（幂等）
-        TraceFileStore._journal_path(path).unlink(missing_ok=True)
+        # 主文件与追加式 journal 一并删除（幂等）；P3：运行期密钥旁路文件同生共死。
+        if path.name.endswith(TRACE_SUFFIX):
+            TraceFileStore._journal_path(path).unlink(missing_ok=True)
+            secrets = TraceFileStore._secrets_path_for_trace(path)
+            if secrets is not None:
+                secrets.unlink(missing_ok=True)
         try:
             path.unlink()
             return True

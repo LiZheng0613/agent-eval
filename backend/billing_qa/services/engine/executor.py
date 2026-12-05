@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select, update
@@ -37,6 +37,7 @@ from billing_qa.models.enums import (
 )
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.task import ExecutionProgressEvent, TurnTraceOut
 from billing_qa.services.adapter.renderer import format_history, render_prompt
@@ -74,6 +75,8 @@ from billing_qa.services.storage.trace_store import (
     TraceStorageError,
     trace_store,
 )
+from billing_qa.services.telemetry import runner as telemetry_runner
+from billing_qa.services.telemetry.secret_scope import collect_provider_secret_values
 
 logger = get_logger(__name__)
 
@@ -241,6 +244,22 @@ class RunOutcome:
     self_check: SelfCheckResult | None = None
     # ---- 执行级错误分类（ENV / LLM / BUSINESS / *_UNVERIFIED / JUDGE_UNAVAILABLE）----
     error_kind: str | None = None
+    # ---- ARCH-006 外部调用链异步回填调度状态 ----
+    telemetry_status: str = "NONE"
+    telemetry_attempts: int = 0
+    telemetry_next_retry_at: datetime | None = None
+
+
+def _redact_judge_outcome(judge: JudgeOutcome, secrets: set[str] | frozenset[str]) -> JudgeOutcome:
+    """P1-04：裁判结果全字段脱敏（Prompt/原始响应/理由/标签/维度）。"""
+    judge.model_name = redact_secrets(judge.model_name, secrets)
+    judge.reason = redact_secrets(judge.reason, secrets)
+    judge.raw_response = redact_secrets(judge.raw_response, secrets)
+    judge.judge_prompt = redact_secrets(judge.judge_prompt, secrets)
+    judge.error_tags = redact_secrets(judge.error_tags, secrets)
+    judge.policy_notes = redact_secrets(judge.policy_notes, secrets)
+    judge.dimension_scores = redact_secrets(judge.dimension_scores, secrets)
+    return judge
 
 
 class CaseExecutor:
@@ -350,6 +369,13 @@ class CaseExecutor:
             else:
                 raise ValidationError(f"不支持的用例类型: {case_type}")
 
+            # P1-04：主对话/流式全部返回后再兜底合并一次；逐轮写盘与失败收口
+            # 由 _merge_runtime_secrets 在各自写库/推事件前提前注入。
+            self._merge_runtime_secrets(adapter)
+            await self._persist_runtime_secrets(
+                adapter, ctx, execution_id, progress
+            )
+
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
             await _publish_execution_event(
                 execution_id,
@@ -394,14 +420,34 @@ class CaseExecutor:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.exception("追问自检执行失败 execution=%s", execution_id)
+                    safe_error = redact_secrets(
+                        f"{type(exc).__name__}: {exc}", current_secret_values_var.get()
+                    )
+                    logger.error(
+                        "追问自检执行失败 execution=%s error=%s",
+                        execution_id,
+                        safe_error,
+                    )
                     outcome.self_check = SelfCheckResult.failed(
-                        f"{type(exc).__name__}: {exc}",
+                        safe_error,
                         trigger="自检追问调用异常",
                         template_code=ctx.self_check_template_code,
                         template_name=ctx.self_check_template_name,
                         template_version=ctx.self_check_prompt_version,
                     )
+            # P1-04：自检追问本身也可能刷新 Cookie/Token，收口写库前再合并一次，
+            # 确保 _finalize 对裁判/自检 JSON 的脱敏使用最新运行期全集。
+            self._merge_runtime_secrets(adapter)
+            # ARCH-006 阶段 A：主对话与判分已完成，低超时尝试同步轨道；失败绝不影响终态。
+            await self._run_telemetry_sync(
+                adapter=adapter,
+                ctx=ctx,
+                snapshot=snapshot,
+                conversation=conversation,
+                outcome=outcome,
+                execution_id=execution_id,
+                progress=progress,
+            )
             await self._finalize(execution_id, outcome, ctx, progress=progress)
         except asyncio.CancelledError:
             logger.warning("执行被取消 execution=%s", execution_id)
@@ -417,8 +463,16 @@ class CaseExecutor:
                         progress=progress,
                     )
                 )
-            except Exception:
-                logger.exception("取消收口写库失败 execution=%s", execution_id)
+            except Exception as exc:
+                self._merge_runtime_secrets(adapter)
+                safe_error = redact_secrets(
+                    f"{type(exc).__name__}: {exc}", current_secret_values_var.get()
+                )
+                logger.error(
+                    "取消收口写库失败 execution=%s error=%s",
+                    execution_id,
+                    safe_error,
+                )
             raise
         except LeaseLostError:
             # 租约已回收 / 任务已终止：不写终态、不推事件，结果直接丢弃。
@@ -428,8 +482,17 @@ class CaseExecutor:
                 claimed_worker_id,
             )
         except Exception as exc:
-            logger.exception("用例执行失败 execution=%s", execution_id)
+            # P3：先合并本执行已拿到的运行期密钥，再以脱敏后的消息记录结构化
+            # 日志，避免异常体回显的 Token/静态凭据明文进入 stderr。
+            self._merge_runtime_secrets(adapter)
+            secrets = current_secret_values_var.get()
+            safe_error = redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+            logger.error(
+                "用例执行失败 execution=%s error=%s", execution_id, safe_error
+            )
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
+            # P1-04：单轮/流式中断时也必须在写 error_message 与 status SSE 前
+            # 合并本执行已经拿到的运行期 Token/Cookie，否则错误体回显会明文入库。
             await self._mark_error(
                 execution_id,
                 exc,
@@ -450,6 +513,80 @@ class CaseExecutor:
                 finally:
                     adapter.close()
         return execution_id
+
+    def _merge_runtime_secrets(self, adapter: TargetApiAdapter | None) -> None:
+        """把本执行当前已提取的运行期 Token/Cookie 并入脱敏 ContextVar（P1-04）。
+
+        必须在任何 ``_save_turn`` / ``_mark_error`` / SSE 推送之前调用；多次调用
+        是幂等的，最终由 ``execute()`` 的 ``finally`` 重置回环境初始值。
+        """
+        if adapter is None:
+            return
+        values = adapter.sensitive_values
+        if not values:
+            return
+        current = current_secret_values_var.get()
+        merged = frozenset(current | values)
+        if merged != current:
+            current_secret_values_var.set(merged)
+
+    @staticmethod
+    def _merge_provider_secrets(provider: TelemetryProvider | None):
+        """阶段 A 与阶段 B 对齐：把底座自身 auth/collector 凭据并入脱敏集合。
+
+        返回 ContextVar token 供调用方在 ``finally`` 复位；无新值时返回 ``None``。
+        底座若在阶段 A 遥测数据中回显自身 auth 凭据，也能被脱敏。
+        """
+        if provider is None:
+            return None
+        try:
+            values = collect_provider_secret_values(provider)
+        except Exception as exc:
+            # 阶段 A 遥测为旁路能力，底座密文损坏等异常绝不能阻断判分。
+            logger.warning(
+                "阶段 A 底座密钥收集失败，跳过脱敏合并 provider=%s error=%s",
+                getattr(provider, "id", None),
+                type(exc).__name__,
+            )
+            return None
+        if not values:
+            return None
+        merged = frozenset(current_secret_values_var.get() | values)
+        return current_secret_values_var.set(merged)
+
+    async def _persist_runtime_secrets(
+        self,
+        adapter: TargetApiAdapter | None,
+        ctx: ExecutionContext,
+        execution_id: int,
+        progress: _RunProgress | None,
+    ) -> None:
+        """阶段 A 结束后把动态运行期密钥加密暂存到冷盘旁路文件（P1-05）。
+
+        仅绑定遥测底座且存在 trace_ref 时落盘；阶段 B 收敛为 ENRICHED/FAILED
+        或维护清理时自动删除，绝不进入 PostgreSQL / ``.json.zst`` / API 返回体。
+        """
+        if adapter is None or not getattr(ctx.env, "telemetry_provider_id", None):
+            return
+        values = adapter.sensitive_values
+        if not values:
+            return
+        project_id = current_project_id()
+        trace_ref = progress.trace_ref if progress is not None else None
+        if project_id is None or not trace_ref:
+            return
+        try:
+            await trace_store.write_execution_secrets(
+                project_id=int(project_id),
+                ref=trace_ref,
+                values=values,
+                domain_code=current_domain_code_var.get(),
+                stage=current_project_stage_var.get(),
+            )
+        except Exception:
+            logger.warning(
+                "运行期密钥旁路文件写入失败 execution=%s", execution_id, exc_info=True
+            )
 
     # ------------------------------------------------------------------ #
     # 三种用例形态
@@ -490,6 +627,7 @@ class CaseExecutor:
         record = self._build_record(
             1, query, "STATIC", response, rule, session_id=effective_session
         )
+        self._merge_runtime_secrets(adapter)
         await self._save_turn(execution_id, record, progress=progress)
         if progress is not None:
             progress.turns_used = 1
@@ -549,6 +687,7 @@ class CaseExecutor:
             record = self._build_record(
                 index, query, "STATIC", response, rule, session_id=session_id
             )
+            self._merge_runtime_secrets(adapter)
             await self._save_turn(execution_id, record, progress=progress)
             records.append(record)
             if progress is not None:
@@ -599,14 +738,25 @@ class CaseExecutor:
         ]
 
         async def _ask_simulator(turn_no: int) -> tuple[dict[str, Any], str, int, int]:
+            # P1-04 同类（阻断 C）：上一轮 Target 回复已写入 history，可能回显
+            # pre_hook 动态 Token / Jar Cookie / 静态模板凭据。每轮询问模拟器前
+            # 先合并运行期密钥，再对注入文本统一脱敏；history 原文仍原样传给
+            # 被测系统，不改变被测会话语义。
+            self._merge_runtime_secrets(adapter)
+            secrets = current_secret_values_var.get()
             variables = {
-                "persona_description": snapshot.get("persona_description")
-                or DEFAULT_PERSONA,
-                "user_goal": snapshot.get("user_goal") or "",
-                "hidden_context": self._format_hidden(hidden_items, released_keys),
+                "persona_description": redact_secrets(
+                    snapshot.get("persona_description") or DEFAULT_PERSONA, secrets
+                ),
+                "user_goal": redact_secrets(snapshot.get("user_goal") or "", secrets),
+                "hidden_context": redact_secrets(
+                    self._format_hidden(hidden_items, released_keys), secrets
+                ),
                 "current_turn": turn_no,
                 "max_turns": max_turns,
-                "chat_history": format_history(history, style="text"),
+                "chat_history": redact_secrets(
+                    format_history(history, style="text"), secrets
+                ),
             }
             prompt_text = render_prompt(ctx.simulator_prompt, variables, strict=False)
             chat = await chat_json(
@@ -721,6 +871,7 @@ class CaseExecutor:
                         "simulator_completion_tokens": sim_completion_tokens,
                     }
                 )
+                self._merge_runtime_secrets(adapter)
                 await self._save_turn(execution_id, record, progress=progress)
                 records.append(record)
                 if progress is not None:
@@ -1017,6 +1168,7 @@ class CaseExecutor:
                 status="RUNNING",
                 grading_mode=str(snapshot.get("grading_mode") or "LEGACY"),
                 attempt_no=max(1, int(attempt_no)),
+                project_stage=current_project_stage_var.get(),
                 started_at=now(),
             )
             # 冻结本执行生效的最大轮次（与 _run_dynamic 使用同一钳制口径）
@@ -1157,6 +1309,10 @@ class CaseExecutor:
                 record.self_check = None
                 record.diagnostics = None
                 record.trace_blob_ref = None
+                # ARCH-006：故障接管重跑必须作废旧异步回填调度
+                record.telemetry_status = "NONE"
+                record.telemetry_attempts = 0
+                record.telemetry_next_retry_at = None
             record.status = ExecutionStatus.RUNNING.value
             record.started_at = now()
             record.finished_at = None
@@ -1408,6 +1564,264 @@ class CaseExecutor:
             turn=turn_payload,
         )
 
+    async def _run_telemetry_sync(
+        self,
+        *,
+        adapter: TargetApiAdapter,
+        ctx: ExecutionContext,
+        snapshot: dict[str, Any],
+        conversation: ConversationResult,
+        outcome: RunOutcome,
+        execution_id: int,
+        progress: _RunProgress | None,
+    ) -> None:
+        """阶段 A：主对话/判分完成后的低超时同步轨道采集（绝不阻断判分 SLA）。"""
+        provider_id = getattr(ctx.env, "telemetry_provider_id", None)
+        if not provider_id:
+            return
+        binding = dict(getattr(ctx.env, "telemetry_binding", None) or {})
+        provider_row: TelemetryProvider | None = None
+        execution_row: ExecutionRecord | None = None
+        try:
+            async with SessionLocal() as db:
+                provider_row = await db.get(TelemetryProvider, int(provider_id))
+                # P2-4：阶段 A 上下文使用执行记录的真实时间窗与 trace_uid（而非临时 now()/""）。
+                execution_row = await db.get(ExecutionRecord, int(execution_id))
+                if provider_row is None or not bool(provider_row.is_active):
+                    return
+        except Exception:
+            logger.warning("同步遥测底座读取失败 execution=%s", execution_id, exc_info=True)
+            return
+        delays = [
+            float(item)
+            for item in (provider_row.async_retry_delays or [5, 15, 45, 120])
+            if float(item) > 0
+        ] or [5.0]
+        # P2-01：GENERIC_HTTP 未开启 async_detail_pipeline 时默认不做无谓异步调度
+        default_async = (
+            bool(
+                ((provider_row.collector_config or {}).get("async_detail_pipeline") or {}).get(
+                    "enabled", False
+                )
+            )
+            if str(provider_row.provider_type).upper() == "GENERIC_HTTP"
+            else True
+        )
+        async_enabled = bool(binding.get("async_enabled", default_async))
+        sync_enabled = bool(binding.get("sync_enabled", True))
+        project_id = current_project_id()
+        trace_ref = progress.trace_ref if progress is not None else None
+        # P2-02：无冷盘 trace_ref（如 trace_inline_fallback）不标记 ENRICHED/PARTIAL
+        if project_id is None or not trace_ref:
+            logger.warning(
+                "执行无冷盘 trace_ref，跳过遥测轨道回填 execution=%s", execution_id
+            )
+            return
+        if not sync_enabled:
+            if async_enabled:
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+            return
+        if not conversation.records:
+            return
+        session_id = None
+        for record in reversed(conversation.records):
+            if record.get("session_id"):
+                session_id = str(record["session_id"])
+                break
+        timeout = float(provider_row.sync_timeout_seconds or 3.0)
+        # P2-4：真实执行元数据；finished_at 在执行尚未收口时取当前时间点作为阶段 A 结束时刻。
+        real_started_at = (
+            execution_row.started_at
+            if execution_row is not None and execution_row.started_at is not None
+            else now()
+        )
+        real_finished_at = (
+            execution_row.finished_at
+            if execution_row is not None and execution_row.finished_at is not None
+            else now()
+        )
+        real_trace_uid = (
+            str(execution_row.trace_uid)
+            if execution_row is not None and execution_row.trace_uid
+            else ""
+        )
+
+        def _context(client: Any) -> Any:
+            return telemetry_runner.build_context(
+                execution_id=execution_id,
+                trace_uid=real_trace_uid,
+                project_id=int(project_id or 0),
+                session_id=session_id,
+                started_at=real_started_at,
+                finished_at=real_finished_at,
+                hook_variables=adapter.hook_variables,
+                request_variables=snapshot.get("request_variables") or {},
+                binding_config=binding,
+                provider_config=provider_row.collector_config or {},
+                turns=list(conversation.records),
+                http_client=client,
+            )
+
+        # P3：阶段 A 与阶段 B 对齐，底座自身 auth_config / collector_config 凭据
+        # 也要进入本段脱敏集合；finally 复位，避免污染后续收口逻辑。
+        provider_secret_token = self._merge_provider_secrets(provider_row)
+        try:
+            try:
+                async with asyncio.timeout(timeout + 1.0):
+                    result = await telemetry_runner.collect_session_sync(
+                        provider_row, _context, timeout_seconds=timeout
+                    )
+            except TimeoutError:
+                logger.info("同步遥测阶段超时已降级 execution=%s", execution_id)
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                await self._save_telemetry_root(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload={
+                        "last_error": "阶段 A 同步采集超时，已降级为异步回填",
+                        "provider_id": provider_id,
+                    },
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "同步遥测阶段失败已降级 execution=%s: %s", execution_id, exc
+                )
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                await self._save_telemetry_root(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload={
+                        "last_error": f"{type(exc).__name__}: {exc}"[:2000],
+                        "provider_id": provider_id,
+                    },
+                )
+                return
+
+            has_patches = bool(result.patches)
+            saved_ok = True
+            if has_patches:
+                saved_ok = await self._save_telemetry_payload(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload={
+                        **telemetry_runner.patches_to_payload(result.patches),
+                        "telemetry": {
+                            "provider_id": provider_id,
+                            "binding": binding,
+                            "telemetry_meta": telemetry_runner.result_meta(
+                                result,
+                                track_keys=sorted(
+                                    {
+                                        key
+                                        for patch in result.patches
+                                        for key in patch.tracks
+                                    }
+                                ),
+                            ),
+                            "last_error": (
+                                result.reason if result.status != "COMPLETE" else None
+                            ),
+                        },
+                    },
+                )
+            if saved_ok and result.status == "COMPLETE" and not async_enabled:
+                outcome.telemetry_status = "ENRICHED"
+                outcome.telemetry_next_retry_at = None
+            else:
+                outcome.telemetry_status = (
+                    "PARTIAL" if (has_patches and saved_ok) else "PENDING"
+                )
+                outcome.telemetry_next_retry_at = now() + timedelta(
+                    seconds=delays[0]
+                )
+        finally:
+            if provider_secret_token is not None:
+                current_secret_values_var.reset(provider_secret_token)
+
+    async def _save_telemetry_payload(
+        self,
+        *,
+        execution_id: int,
+        project_id: int | None,
+        trace_ref: str | None,
+        progress: _RunProgress | None,
+        payload: dict[str, Any],
+    ) -> bool:
+        if project_id is None or not trace_ref:
+            return True
+        fence = progress.fence if progress is not None else None
+        task_id = progress.task_id if progress is not None else None
+        # P1-4：写冷盘前必须持行锁校验租约围栏（与 _save_turn / _finalize 同口径）。
+        # 阶段 A 的 LLM 判分可能超过租约，记录被回收重排后旧 Worker 绝不能再把
+        # 遥测轨迹合并进新持有方的 .json.zst。锁在整段文件写入期间保持，
+        # 保证「校验 → 落盘」之间不会插入 reclaim；写完后回滚释放行锁（只读校验）。
+        try:
+            async with SessionLocal() as db:
+                record = await self._lock_fenced_record(db, execution_id, fence)
+                if record is None:
+                    await db.rollback()
+                    logger.warning(
+                        "STALE_TELEMETRY_DISCARDED execution=%s reason=fence_mismatch",
+                        execution_id,
+                    )
+                    return False
+                if fence is not None and await self._task_abort_intended(task_id):
+                    await db.rollback()
+                    logger.warning(
+                        "STALE_TELEMETRY_DISCARDED execution=%s reason=task_aborted",
+                        execution_id,
+                    )
+                    return False
+                saved = True
+                try:
+                    await trace_store.save_execution_trace(
+                        project_id=int(project_id),
+                        execution_id=int(execution_id),
+                        task_id=task_id,
+                        trace_ref=trace_ref,
+                        payload=payload,
+                        merge=True,
+                        domain_code=current_domain_code_var.get(),
+                        stage=current_project_stage_var.get(),
+                    )
+                except TraceStorageError:
+                    saved = False
+                    logger.warning(
+                        "遥测轨道写盘失败 execution=%s", execution_id, exc_info=True
+                    )
+                await db.rollback()
+                return saved
+        except TraceStorageError:
+            logger.warning("遥测轨道写盘失败 execution=%s", execution_id, exc_info=True)
+            return False
+
+    async def _save_telemetry_root(
+        self,
+        *,
+        execution_id: int,
+        project_id: int | None,
+        trace_ref: str | None,
+        progress: _RunProgress | None,
+        payload: dict[str, Any],
+    ) -> None:
+        await self._save_telemetry_payload(
+            execution_id=execution_id,
+            project_id=project_id,
+            trace_ref=trace_ref,
+            progress=progress,
+            payload={"telemetry": payload},
+        )
+
     async def _finalize(
         self,
         execution_id: int,
@@ -1416,13 +1830,25 @@ class CaseExecutor:
         *,
         progress: _RunProgress | None = None,
     ) -> bool:
-        """落库终态与子表；围栏失配时丢弃结果并返回 False（STALE_RESULT_DISCARDED）。"""
         trace_ref = progress.trace_ref if progress is not None else None
         task_id = progress.task_id if progress is not None else None
         fence = progress.fence if progress is not None else None
-        # 错误堆栈/自检信息可能包含被测接口回显的密钥，落 PG 与推送前统一脱敏。
+        # 错误堆栈/裁判/自检/契约诊断可能包含被测接口回显的密钥，落 PG 与推送前统一脱敏。
         secrets = current_secret_values_var.get()
         error_message = redact_secrets(outcome.error_message, secrets)
+        redacted_judge_result = redact_secrets(outcome.judge_result, secrets)
+        redacted_rule_result = redact_secrets(outcome.rule_result, secrets)
+        redacted_answer_grading = redact_secrets(outcome.answer_grading, secrets)
+        redacted_fact_results = redact_secrets(outcome.fact_results, secrets)
+        redacted_diagnostics = redact_secrets(outcome.diagnostics, secrets)
+        redacted_self_check = (
+            redact_secrets(outcome.self_check.to_dict(), secrets)
+            if outcome.self_check is not None
+            else None
+        )
+        redacted_judges = [
+            _redact_judge_outcome(judge, secrets) for judge in outcome.judges
+        ]
         async with SessionLocal() as db:
             # 行锁内校验围栏：写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
             # selectin 把已写完的大 JSON 报文再拉一遍。
@@ -1448,22 +1874,24 @@ class CaseExecutor:
             record.ttft_ms = outcome.ttft_ms
             record.simulator_tokens = outcome.simulator_tokens
             record.judge_tokens = outcome.judge_tokens
-            record.rule_result = outcome.rule_result
-            record.judge_result = outcome.judge_result
+            record.rule_result = redacted_rule_result
+            record.judge_result = redacted_judge_result
             record.simulator_template_version = ctx.simulator_prompt_version
             record.judge_template_version = ctx.judge_prompt_version
             record.error_message = error_message
             record.grading_mode = outcome.grading_mode
-            record.answer_grading = outcome.answer_grading
-            record.fact_results = outcome.fact_results
-            record.diagnostics = outcome.diagnostics
+            record.answer_grading = redacted_answer_grading
+            record.fact_results = redacted_fact_results
+            record.diagnostics = redacted_diagnostics
             record.lucky_pass = outcome.lucky_pass
             record.root_cause = outcome.root_cause
             record.grader_version = outcome.grader_version
             record.as_of = outcome.as_of
-            record.self_check = (
-                outcome.self_check.to_dict() if outcome.self_check is not None else None
-            )
+            # ARCH-006：仅落 3 个调度列；轨道明细全部在冷盘 .json.zst
+            record.telemetry_status = outcome.telemetry_status
+            record.telemetry_attempts = outcome.telemetry_attempts
+            record.telemetry_next_retry_at = outcome.telemetry_next_retry_at
+            record.self_check = redacted_self_check
             record.finished_at = now()
             if trace_ref:
                 project_id = current_project_id() or getattr(record, "project_id", None)
@@ -1505,7 +1933,10 @@ class CaseExecutor:
             await db.execute(
                 delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
             )
-            for item in outcome.fact_results or []:
+            # P1-04：子表必须与 JSON 冗余列使用同一份已脱敏结果，避免目标回显的
+            # Token/Cookie 明文进入 PostgreSQL；字段构造前再做一次兜底脱敏。
+            for raw_item in redacted_fact_results or []:
+                item = redact_secrets(raw_item, secrets)
                 db.add(
                     FactResult(
                         execution_id=execution_id,
@@ -1524,7 +1955,7 @@ class CaseExecutor:
                         is_gate=bool(item.get("is_gate", True)),
                     )
                 )
-            for judge in outcome.judges:
+            for judge in redacted_judges:
                 db.add(
                     JudgeResult(
                         execution_id=execution_id,
@@ -1564,6 +1995,17 @@ class CaseExecutor:
                 outcome.self_check.status if outcome.self_check is not None else None
             ),
         )
+        # P1-05：阶段 A 已收敛（同步完成 / 未启用 / 无异步待办）时不再需要
+        # 运行期密钥旁路文件；仅 PENDING/PARTIAL 保留给阶段 B 消费。
+        if outcome.telemetry_status not in {"PENDING", "PARTIAL"}:
+            cleanup_project_id = current_project_id()
+            if cleanup_project_id is not None and trace_ref:
+                await trace_store.delete_execution_secrets(
+                    project_id=int(cleanup_project_id),
+                    ref=trace_ref,
+                    domain_code=current_domain_code_var.get(),
+                    stage=current_project_stage_var.get(),
+                )
         return True
 
     async def _mark_error(

@@ -82,6 +82,11 @@ import type {
   SystemUserDetail,
   TaskMetrics,
   TaskRetryCandidates,
+  TelemetryProbePayload,
+  TelemetryProbeResult,
+  TelemetryProvider,
+  TelemetryProviderPayload,
+  TelemetryProviderType,
   TaskRunsPage,
   TaskScheduleType,
   TemplateStrategy,
@@ -248,6 +253,30 @@ export const api = {
       http.post<EnvPreviewResult>(`/environments/${id}/preview`, { case_id: caseId }),
     debugChat: (id: number, payload: EnvDebugChatPayload) =>
       http.post<EnvDebugChatResult>(`/environments/${id}/debug-chat`, payload),
+  },
+
+  // ---------------------------------------------------------- 外部运行底座
+  telemetryProviders: {
+    list: (query?: {
+      keyword?: string
+      is_active?: boolean
+      provider_type?: string
+      page?: number
+      page_size?: number
+    }) => http.get<Page<TelemetryProvider>>('/telemetry-providers', query),
+    get: (id: number) => http.get<TelemetryProvider>(`/telemetry-providers/${id}`),
+    create: (payload: TelemetryProviderPayload) =>
+      http.post<TelemetryProvider>('/telemetry-providers', payload),
+    update: (id: number, payload: TelemetryProviderPayload) =>
+      http.put<TelemetryProvider>(`/telemetry-providers/${id}`, payload),
+    remove: (id: number) => http.delete<MessageResponse>(`/telemetry-providers/${id}`),
+    types: () => http.get<TelemetryProviderType[]>('/telemetry-providers/provider-types'),
+    probe: (payload: TelemetryProbePayload) =>
+      http.post<TelemetryProbeResult>('/telemetry-providers/probe', payload),
+    probeSaved: (id: number, healthPath = '/') =>
+      http.post<TelemetryProbeResult>(`/telemetry-providers/${id}/probe`, {
+        health_path: healthPath,
+      }),
   },
 
   // ---------------------------------------------------------------- 模型
@@ -594,6 +623,14 @@ http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment, prese
     annotate: (id: number, payload: ExecutionAnnotationPayload) =>
       http.patch<ExecutionDetail>(`/executions/${id}/annotation`, payload),
     raw: (id: number) => http.get<RawExecution>(`/executions/${id}/raw`),
+    refreshTelemetry: (id: number) =>
+      http.post<{
+        execution_id: number
+        telemetry_status: string
+        telemetry_attempts: number
+        telemetry_next_retry_at: string | null
+        message: string
+      }>(`/executions/${id}/telemetry/refresh`),
   },
 
   // ---------------------------------------------------------------- 运营：候选池

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
 from billing_qa.models.enums import ExecutionStatus, GradingMode
 from billing_qa.services.adapter.renderer import format_history, render_prompt
@@ -28,6 +29,7 @@ from billing_qa.services.adapter.session import (
     session_updates_from_response,
 )
 from billing_qa.services.adapter.target_api import TargetApiAdapter
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.judge import build_expected_text
 
 logger = get_logger(__name__)
@@ -230,16 +232,29 @@ def build_self_check_variables(
     pass_threshold: float = 60.0,
     termination_status: str = "COMPLETED",
 ) -> dict[str, Any]:
-    """构造追问自检模板的动态变量（``{{var}}`` 渲染）。"""
+    """构造追问自检模板的动态变量（``{{var}}`` 渲染）。
+
+    P1-04：自检 Prompt 会发回被测系统（并可能进入裁判上下文），对话历史与
+    最终回答在进入模板前统一脱敏，避免运行期 Token / 静态凭据被再次引用。
+    """
+    secrets: set[str] = set(current_secret_values_var.get())
     history: list[dict[str, str]] = []
     for item in turn_records:
-        history.append({"role": "user", "content": str(item.get("query") or "")})
         history.append(
-            {"role": "assistant", "content": str(item.get("final_answer") or "")}
+            {
+                "role": "user",
+                "content": redact_secrets(str(item.get("query") or ""), secrets),
+            }
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "content": redact_secrets(str(item.get("final_answer") or ""), secrets),
+            }
         )
     final_answer = next(
         (
-            str(item.get("final_answer") or "")
+            redact_secrets(str(item.get("final_answer") or ""), secrets)
             for item in reversed(turn_records)
             if item.get("final_answer")
         ),
@@ -247,7 +262,7 @@ def build_self_check_variables(
     )
     first_query = next(
         (
-            str(item.get("query") or "")
+            redact_secrets(str(item.get("query") or ""), secrets)
             for item in turn_records
             if item.get("query")
         ),
@@ -286,9 +301,13 @@ def build_self_check_variables(
         "actual_turns": len(turn_records),
         "max_turns": effective_max_turns,
         "judge_error_tags": "、".join(error_tags) if error_tags else "（无）",
-        "judge_reasons": format_judge_reasons(judge_result, judges, fact_results),
-        "rule_failures": format_rule_failures(rule_result),
-        "expected_answer": build_expected_text(snapshot),
+        "judge_reasons": redact_secrets(
+            format_judge_reasons(judge_result, judges, fact_results), secrets
+        ),
+        "rule_failures": redact_secrets(
+            format_rule_failures(rule_result), secrets
+        ),
+        "expected_answer": redact_secrets(build_expected_text(snapshot), secrets),
         "first_query": first_query or "（无输入）",
         "chat_history": format_history(history, style="text"),
         "final_answer": final_answer or "（无回复）",
@@ -362,13 +381,31 @@ async def run_self_check(
     )
     rendered = render_prompt(prompt, variables, strict=False)
 
+    # P1-04：调用自检前再取一次当前全量密钥集合（静态模板 + 运行期提取），
+    # 既用于发回被测系统的历史脱敏，也用于自检结果（prompt/conclusion/
+    # request_payload/response_raw）的源头脱敏。
+    secrets: set[str] = set(current_secret_values_var.get())
+    secrets |= {
+        str(item)
+        for item in (getattr(adapter, "sensitive_values", None) or set())
+        if item
+    }
+
     # 复用原对话的会话值与完整历史：SERVER_RETURNED 采纳服务端回填值，
     # CLIENT_GENERATED 沿用执行期生成的会话值——与原对话最后一轮保持同一会话。
     history: list[dict[str, str]] = []
     for item in turn_records:
-        history.append({"role": "user", "content": str(item.get("query") or "")})
         history.append(
-            {"role": "assistant", "content": str(item.get("final_answer") or "")}
+            {
+                "role": "user",
+                "content": redact_secrets(str(item.get("query") or ""), secrets),
+            }
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "content": redact_secrets(str(item.get("final_answer") or ""), secrets),
+            }
         )
     last_session: str | None = None
     for item in reversed(turn_records):
@@ -395,12 +432,12 @@ async def run_self_check(
         status=SELF_CHECK_DONE,
         trigger=trigger,
         session_id=effective_session,
-        prompt=rendered,
-        conclusion=response.final_answer or "",
-        request_payload=response.request_payload,
-        response_raw=response.response_payload,
+        prompt=redact_secrets(rendered, secrets),
+        conclusion=redact_secrets(response.final_answer or "", secrets),
+        request_payload=redact_secrets(response.request_payload, secrets),
+        response_raw=redact_secrets(response.response_payload, secrets),
         latency_ms=latency_ms,
         performed_at=datetime.now().isoformat(timespec="seconds"),
-        notes=notes,
+        notes=[redact_secrets(note, secrets) for note in notes],
         **base,
     )

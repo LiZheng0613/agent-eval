@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
 from billing_qa.schemas.case import FactAtom
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.grading.prompts import (
     RELEVANCE_SYSTEM,
     RELEVANCE_USER,
@@ -79,8 +81,12 @@ async def judge_relevance(
     if model is None or not (answer or "").strip():
         return None
     fact_lines = "\n".join(_describe_fact(fact) for fact in facts) or "（无）"
+    # P1-04：内部兜底，问题/答案/期望事实在拼装 Prompt 前统一脱敏。
+    secrets = current_secret_values_var.get()
     prompt = RELEVANCE_USER.format(
-        question=question or "（未提供）", answer=answer, facts=fact_lines
+        question=redact_secrets(question or "（未提供）", secrets),
+        answer=redact_secrets(answer, secrets),
+        facts=redact_secrets(fact_lines, secrets),
     )
     data = await _chat_json(model, RELEVANCE_SYSTEM, prompt, token_counter=token_counter)
     if data is None:
@@ -102,11 +108,13 @@ async def _equivalence(
     *,
     token_counter: list[int] | None = None,
 ) -> bool | None:
+    # P1-04：内部兜底，答案与期望事实在拼装 Prompt 前统一脱敏。
+    secrets = current_secret_values_var.get()
     prompt = SEMANTIC_EQUIVALENCE_USER.format(
-        label=fact.label or fact.id,
+        label=redact_secrets(fact.label or fact.id, secrets),
         kind=str(fact.kind),
-        expected=_expected_text(fact),
-        answer=answer,
+        expected=redact_secrets(_expected_text(fact), secrets),
+        answer=redact_secrets(answer, secrets),
     )
     data = await _chat_json(
         model, SEMANTIC_EQUIVALENCE_SYSTEM, prompt, token_counter=token_counter

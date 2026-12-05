@@ -341,6 +341,8 @@ class TurnTraceOut(ORMModel):
     simulator_prompt_tokens: int
     simulator_completion_tokens: int
     created_at: datetime
+    # ARCH-006：外部调用链多轨数据（冷盘解压后注入，PG 无对应列）
+    telemetry_tracks: dict[str, Any] | None = None
 
 
 class ExecutionProgressEvent(BaseModel):
@@ -447,6 +449,10 @@ class ExecutionListItem(BaseModel):
     marked_at: datetime | None = None
     started_at: datetime
     finished_at: datetime | None
+    # ARCH-006：外部调用链异步回填调度状态（仅 3 个轻量列）
+    telemetry_status: str = "NONE"
+    telemetry_attempts: int = 0
+    telemetry_next_retry_at: datetime | None = None
 
 
 class ExecutionPassRate(BaseModel):
@@ -482,3 +488,5 @@ class ExecutionDetail(ExecutionListItem):
     # 失败追问自检结果（状态 / 触发原因 / 会话 / Prompt / Agent 结论）
     self_check: dict | None = None
     raw_request_response: list[dict[str, Any]] = Field(default_factory=list)
+    # ARCH-006：冷盘根键 telemetry（last_error / telemetry_meta）解压后回填
+    telemetry: dict | None = None

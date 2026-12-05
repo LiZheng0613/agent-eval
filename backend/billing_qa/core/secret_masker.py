@@ -36,16 +36,84 @@ SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "sessionkey",
 )
 
+#: 需要按「完整单词」识别的敏感键名（避免 ``auth`` 误杀 ``author``、``authorization_type``
+#: 之外的正常字段；``authCode`` / ``auth_code`` 会先拆成 ``auth`` + ``code`` 再命中）。
+#:
+#: P3 边界说明（SEC-03）：``sessionId`` 与 ``access`` 刻意保留在敏感集合内。
+#: 前者在账务代理/网关场景等价于会话凭据，后者是 OAuth/网关 ``access`` 令牌的
+#: 常见键名；``test_secret_masker.py`` 已将两者作为回归契约。反向边界由
+#: ``NON_SENSITIVE_KEY_EXACT`` 精确放行 ``accessibility`` / ``access_type`` /
+#: ``access_mode`` / ``session_sync`` 等业务字段，避免可读性损失扩大。
+SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "auth",
+        "jwt",
+        "sid",
+        "bearer",
+        "access",
+        "sessionid",
+    }
+)
+
+#: 与敏感词同名片段、但业务上明确不是凭据的键（P1-05 要求绝不误杀）。
+NON_SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "authtype",
+        "authmode",
+        "authmethod",
+        "authscheme",
+        "authflow",
+        "authstatus",
+        "authenabled",
+        "author",
+        "authors",
+        "accessibility",
+        "accesstype",
+        "accessmode",
+        "sessiontype",
+        "sessionmode",
+        "sessionstatus",
+        "sessionsync",
+        "statement",
+        "traceid",
+        "spanid",
+        "nodeid",
+        "queryid",
+        "userquery",
+        "columns",
+        "rows",
+        "cachestatus",
+    }
+)
+
 _VARIABLE_REFERENCE = re.compile(r"^\s*\{\{\s*[^{}]+\s*\}\}\s*$")
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
+_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_KEY_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
 def _normalize_key(key: Any) -> str:
     return re.sub(r"[-_\s]", "", str(key or "")).lower()
 
 
+def _key_tokens(key: Any) -> list[str]:
+    """把 ``x-auth`` / ``authCode`` / ``sessionId`` 拆成小写单词。"""
+    text = _CAMEL_BOUNDARY.sub(r"\1 \2", str(key or ""))
+    text = _ACRONYM_BOUNDARY.sub(r"\1 \2", text)
+    return [token.lower() for token in _KEY_TOKEN_RE.findall(text)]
+
+
 def is_sensitive_key(key: Any) -> bool:
     normalized = _normalize_key(key)
-    return bool(normalized) and any(marker in normalized for marker in SENSITIVE_KEY_MARKERS)
+    if not normalized:
+        return False
+    if normalized in NON_SENSITIVE_KEY_EXACT:
+        return False
+    if any(marker in normalized for marker in SENSITIVE_KEY_MARKERS):
+        return True
+    return normalized in SENSITIVE_KEY_TOKENS or any(
+        token in SENSITIVE_KEY_TOKENS for token in _key_tokens(key)
+    )
 
 
 def is_placeholder(value: Any) -> bool:
@@ -119,13 +187,41 @@ def merge_placeholders(
 
 
 def mask_pre_hook(pre_hook: Any) -> Any:
-    """脱敏前置接口配置中的 headers / body 敏感字段。"""
+    """脱敏前置接口配置中的 headers / body / cookies 敏感字段。
+
+    兼容单步 ``pre_hook`` 对象与多步 ``pre_hooks`` 数组：Cookie 值默认全部视为
+    敏感，仅保留纯 ``{{ var }}`` 模板骨架，避免 QA 明文 Cookie 回传给无密钥权限成员。
+    """
+    if isinstance(pre_hook, list):
+        return [mask_pre_hook(item) for item in pre_hook]
     if isinstance(pre_hook, dict):
         masked = dict(pre_hook)
         masked["headers"] = mask_mapping(pre_hook.get("headers") or {})
         masked["body"] = mask_nested(pre_hook.get("body"))
+        if isinstance(pre_hook.get("cookies"), dict):
+            masked["cookies"] = mask_cookie_mapping(pre_hook.get("cookies"))
         return masked
     return pre_hook
+
+
+def mask_cookie_mapping(mapping: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Cookie 映射全量脱敏：除纯模板引用外，所有字面量值一律掩码。"""
+    if not isinstance(mapping, dict):
+        return mapping
+    return {
+        key: (
+            value
+            if value in (None, "") or is_template_reference(value)
+            else MASK
+        )
+        for key, value in mapping.items()
+    }
+
+
+def mask_cookies_template(mapping: dict[str, Any] | None) -> dict[str, Any] | None:
+    """主对话 ``cookies_template`` 的脱敏别名（保持骨架）。"""
+    return mask_cookie_mapping(mapping)
+
 
 
 _URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(@)")
@@ -169,6 +265,8 @@ __all__ = (
     "SENSITIVE_KEY_MARKERS",
     "is_placeholder",
     "is_sensitive_key",
+    "mask_cookie_mapping",
+    "mask_cookies_template",
     "mask_mapping",
     "mask_nested",
     "mask_pre_hook",
