@@ -2,7 +2,7 @@
 doc_id: ARCH-006
 title: 多步仿真鉴权链（每执行完全隔离）、双向 Cookie 注入与可插拔外部调用链异步回填架构
 status: Proposed
-version: 1.1.0
+version: 1.2.0
 created: 2026-12-05
 updated: 2026-12-05
 scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Execution-Isolated CookieJar / Pluggable Telemetry Provider & Async Trace Enrichment
@@ -269,30 +269,60 @@ class PreHookStep(BaseModel):
   - `telemetry_next_retry_at`：`DateTime`（加部分索引 `(telemetry_status, telemetry_next_retry_at)` 专供定时扫表秒级定位待补全行）
   - `telemetry_error`：`String(512)`（最近失败摘要，脱敏）
   - `telemetry_meta`：`JSON`（会话级摘要或底座 Trace Link 等轻元数据）
-- **`TurnTrace` 与冷盘 `.json.zst` 扩展**：
-  - 现有标准字段可直接被回填填充：`intent`、`generated_sql`、`api_params`、`raw_db_data`、`tool_calls`、`evidence`；
-  - 新增扩展轨迹字段 **`extra_trace`（或 `model_thinking` / `hidden_tool_calls`）**：存入 `TurnTrace` 轻量摘要或并入冷盘 `HEAVY_TRACE_FIELDS`（推荐将大段模型思考 `model_thinking` 与 `hidden_tool_calls` 纳入 [`trace_store.py`](../../backend/billing_qa/services/storage/trace_store.py#L37-L48) 的 `HEAVY_TRACE_FIELDS` 随 `.json.zst` 冷盘压缩保存，PG 只保留 `has_external_trace: bool` / `telemetry_turn_id` 检索标识，避免 PG 再次膨胀！）。
+- **`TurnTrace` 与冷盘 `.json.zst` 扩展（原预制字段零破坏，独立轨道与多次查询一等公民）**：
+  - **严禁覆写或混填既有的同步预制字段**：`TurnTrace.tool_calls`、`generated_sql`、`raw_db_data`、`intent`、`api_params` 保持原样，**仅代表主对话接口同步返回并经环境 `extractors` 解析出的实时轨迹**，避免因外部底座格式不一致破坏既有解析、诊断或掩盖实时响应实情；
+  - **`TurnTrace` 新增轻摘要列**：
+    - `telemetry_summary`（`JSON`, `nullable=True`）：记录当前轮次已回填的轨道摘要，例如 `{"tracks": {"session_sync": {"label": "会话实时链", "status": "READY", "step_count": 4, "sql_count": 1, "cypher_count": 1, "has_thinking": false}, "detail_async": {"label": "异步深度链", "status": "READY", "step_count": 9, "sql_count": 2, "cypher_count": 1, "has_thinking": true}}}`，供列表页/气泡瞬间呈现状态而无需解压冷文件；
+  - **冷盘 `HEAVY_TRACE_FIELDS` 新增独立多轨扩展结构 `telemetry_tracks`**：纳入 [`trace_store.py`](../../backend/billing_qa/services/storage/trace_store.py#L37-L48) 随 `.json.zst` 压缩落盘，读取详情时透明经 `hydrate` 回填到响应：
+    - **按 `track_key` 分轨独立保存**（如 `session_sync` 存实时会话接口数据、`detail_async` 存异步 `trace-detail` 数据，两套甚至多套采集源**独立共存、互不覆盖**，全部可在界面查看对比）；
+    - 每条 Track 内部结构标准化包含：
+      1. `track_label` / `status` / `fetched_at` / `trace_url`（可选外部跳转链接）；
+      2. `model_thinking`：模型推理/思考过程长文本（独立展示）；
+      3. `data_queries: list[DataQueryTrace]`：**单轮多次 SQL / Cypher 查询与结果的一等公民列表**（支持一轮内任意多次 SQL/Cypher 执行，逐条完整保留语句、参数、数据源、耗时、状态及结构化 `columns`/`rows` 二维结果或原始返回）；
+      4. `nodes: list[TelemetryStepNode]`：外部底座真实步骤列表（支持 `parent_id` 层级、耗时、`hidden` 标记及任意异构 `input`/`output`）；
+      5. `raw_payload`：该来源的原始响应留底（折叠查看）。
 
 ### 4.3 双阶段执行管道与并发安全合并契约
 
 1. **阶段 A（主对话完成后的轻量同步钩子，可选）**：
    - 在 `executor.py` 完成全部轮次对话、进入或紧接 `_finalize()` 前，若环境绑定了启用中的 `TelemetryProvider` 且开启同步步骤：
-   - 以 `asyncio.timeout(provider.sync_timeout_seconds)`（默认 3s）尝试调用 `collect_session_sync(ctx)`（如实时 `session/list`）：
-     - 成功则当场将已拿到的字段合并至 `TurnTrace`；若不需要异步步骤则直接置 `telemetry_status = "ENRICHED"`；
+   - 以 `asyncio.timeout(provider.sync_timeout_seconds)`（默认 3s）尝试调用 `collect_session_sync(ctx)`（如实时 `session/list` 写入 `track_key="session_sync"`）：
+     - 成功则将对应轨道合并写入 `telemetry_tracks["session_sync"]` 与 `telemetry_summary`；若不需要异步步骤则直接置 `telemetry_status = "ENRICHED"`；
      - 若超 3s 仍未返回、或底座配置了异步明细阶段，**立即放弃等待并正常完成判分与终态提交**，同时将 `telemetry_status = "PENDING"`（或 `"PARTIAL"`）及 `telemetry_next_retry_at = now() + delays[0]` 落库——**彻底保证主链路吞吐与判分 SLA 零受影响**。
 2. **阶段 B（异步退避回填调度，复用 `cron_main.py`）**：
    - 在 [`cron_main.py`](../../backend/billing_qa/cron_main.py) 现有分布式锁循环架构中增加轻量 `_telemetry_backfill_loop`（间隔 `5s`～`10s`，Redis 锁互斥防重，单批限制 e.g. 50 条）：
    - 按 `telemetry_status IN ('PENDING', 'PARTIAL') AND telemetry_next_retry_at <= now()` 查询候选（带 `FOR UPDATE SKIP LOCKED` 防重入）；
-   - 按 `project_id` 注入 `open_scoped_session(project_id)` 后调用对应 Provider 的 `collect_turns_async(ctx)`；
+   - 按 `project_id` 注入 `open_scoped_session(project_id)` 后调用对应 Provider 的 `collect_turns_async(ctx)`（写入 `track_key="detail_async"` 等目标轨道，**不覆盖 `session_sync`**）；
    - **返回三种语义结果**（由框架统一状态转移）：
-     - `COMPLETE(patches)`：合并补全并置 `ENRICHED`；
-     - `RETRY_LATER(partial_patches?, reason)`：若本次拿到部分字段先增量合并，同时 `attempts += 1`；未超 `len(async_retry_delays)` 则计算下一 `next_retry_at` 保持 `PENDING/PARTIAL`，耗尽则落 `FAILED`；
+     - `COMPLETE(patches)`：按 `track_key` 合并补全并置 `ENRICHED`；
+     - `RETRY_LATER(partial_patches?, reason)`：若本次拿到部分轮次或部分轨道先增量合并，同时 `attempts += 1`；未超 `len(async_retry_delays)` 则计算下一 `next_retry_at` 保持 `PENDING/PARTIAL`，耗尽则落 `FAILED`；
      - `PERMANENT_ERROR(reason)`：直接收口 `FAILED`。
 3. **手工触发即时重拉**：提供 `POST /api/v1/executions/{execution_id}/telemetry/refresh`（校验当前项目读写权限，限流防刷），支持排查时在 Trace 页一键立即触发重新拉取并合并。
 4. **安全合并红线（`Merge Safety`）**：
-   - 合并更新 `TurnTrace` 及冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)`）必须在 `FOR UPDATE` 行锁下核对：
-     1. 仅允许填充白盒/扩展字段（`intent`、`generated_sql`、`api_params`、`raw_db_data`、`tool_calls`、`evidence`、`model_thinking`、`hidden_tool_calls`、`telemetry_raw`），**严禁覆盖** `query`、`final_answer`、`latency_ms`、`ttft_ms` 及 `ExecutionRecord.status`/`pass_flag`/`total_score`；
+   - 合并更新 `TurnTrace.telemetry_summary` 及冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)` 仅合并 `turns.{idx}.telemetry_tracks.{track_key}`）必须在 `FOR UPDATE` 行锁下核对：
+     1. **严禁覆盖**原 `TurnTrace` 的 `query`、`final_answer`、`tool_calls`、`generated_sql`、`raw_db_data`、`latency_ms`、`ttft_ms` 及 `ExecutionRecord.status`/`pass_flag`/`total_score`；仅按 `track_key` 幂等更新对应轨道数据；
      2. 若期间该执行被 Worker 回收重跑（`reclaim_count` 递增或 `status == QUEUED`），立即丢弃过期回填结果（同 Worker 围栏思想）。
+
+### 4.4 前端 Trace 界面展示规范（多套调用链共存 + SQL/Cypher 多次执行与结果直视）
+
+围绕 [`CaseTraceInspector.vue`](../../frontend/src/views/components/CaseTraceInspector.vue)、[`TurnBubble.vue`](../../frontend/src/views/components/case-trace/TurnBubble.vue) 与 [`TurnDrawer.vue`](../../frontend/src/views/components/case-trace/TurnDrawer.vue) 做增量展示设计：
+
+1. **执行页头回填状态条**：
+   - 当环境绑定了外部底座时，页头展示独立状态胶囊：`等待异步回填 (PENDING)` / `部分轨道已就绪 (PARTIAL)` / `全量轨道已补齐 (ENRICHED)` / `回填失败 (FAILED)` + **「重拉调用链」按钮**（处于 `PENDING/PARTIAL` 时支持点击或轻量自动刷新获取新数据）。
+2. **对话气泡轻摘要（`TurnBubble.vue`）**：
+   - 原有顶部「N 步 / 调用链未记录」（对应同步 `tool_calls`）保持不变；
+   - 当本轮 `telemetry_summary` 非空时，气泡底部附带一行轻量点击入口，直接显示多套轨道及查数统计，例如：
+     `外部链路：会话实时链 ✓ · 异步深度链 ✓ ｜ 含思考 ｜ SQL ×2 · Cypher ×1`（点击直达右侧抽屉对应轨道）。
+3. **抽屉「执行」Tab 升级为「多来源轨道切换 + 数据查询直视面板」**：
+   - **多套调用链轨道切换器（Track Switcher）**：顶部横向分段按钮按实际存在的来源动态渲染，**所有轨道互不覆盖、一键同台切换对照**：
+     - `接口响应调用链 (同步)`：继续渲染原生 [`ChainList.vue`](../../frontend/src/views/components/case-trace/ChainList.vue) + 原 `generated_sql` / `raw_db_data`（零破坏）；
+     - 外部轨道 `A`（如 `底座会话链 · 实时`）与外部轨道 `B`（如 `底座深度链 · 异步详情`）：各自独立渲染以下三个专属面板：
+       1. **模型思考过程（Thinking）**：可折叠长文本卡片，支持一键复制推理内容；
+       2. **SQL / Cypher 多次执行与查询结果专区（核心亮点）**：
+          - 按 `seq` 顺序逐条列出本轮所有 SQL / Cypher 调用卡片（如 `#1 CYPHER · 86ms · 返回 4 行`、`#2 SQL · 42ms · 返回 0 行`、`#3 SQL · 51ms · 成功`），支持「全部展开 / 仅看异常或空结果」；
+          - 每张卡片**上区**等宽高亮展示完整 `SQL` / `Cypher` 语句（带一键复制、数据源标识与绑定参数 `params`）；
+          - 每张卡片**下区**紧邻展示**该次执行后的查询结果**：若回填了 `columns + rows`，**直接渲染为可横向滚动的结构化结果表格**（默认展示前 20 行 + 总行数/截断提示）；若为图对象/非二维表或报错，则显示格式化 JSON 或红色报错详情，让排查者一眼看清每次查数逻辑与返回值；
+       3. **完整底座调用链步骤（Timeline / Nodes）**：按外部底座真实结构展示节点（标记 `隐藏调用`、`耗时`、`状态`），支持展开每步原始 `input`/`output` 及底部折叠查看本轨道 `raw_payload`。
 
 ---
 
@@ -313,13 +343,21 @@ class PreHookStep(BaseModel):
     "query_params": { "sessionId": "{{session_id}}" },
     "turns_array_path": "$.data.items[*]",
     "turn_match_by": "index_or_query",
+    "track_key": "session_sync",
+    "track_label": "底座会话实时链",
     "field_mapping": {
-      "intent": "$.intent",
-      "tool_calls": "$.tools"
+      "nodes": "$.steps[*]",
+      "data_queries_rule": {
+        "from_nodes_where": "$.kind in ['SQL', 'CYPHER']",
+        "statement_path": "$.input.query",
+        "result_path": "$.output"
+      }
     }
   },
   "async_detail_pipeline": {
     "enabled": true,
+    "track_key": "detail_async",
+    "track_label": "底座深度异步链",
     "search_step": {
       "method": "POST",
       "path": "/api/trace/query-list",
@@ -344,9 +382,19 @@ class PreHookStep(BaseModel):
       "query_params": { "traceId": "{{matched.traceId}}" },
       "field_mapping": {
         "model_thinking": "$.data.reasoningContent",
-        "hidden_tool_calls": "$.data.innerTools[*]",
-        "generated_sql": "$.data.sql",
-        "raw_db_data": "$.data.dbResult"
+        "nodes": "$.data.spans[*]",
+        "data_queries_path": "$.data.dbExecutions[*]",
+        "data_query_schema": {
+          "engine": "$.engine",
+          "tool_name": "$.toolName",
+          "statement": "$.script",
+          "params": "$.params",
+          "status": "$.status",
+          "latency_ms": "$.costMs",
+          "columns": "$.result.columns",
+          "rows": "$.result.rows",
+          "raw_result": "$.result"
+        }
       }
     }
   }
@@ -387,17 +435,53 @@ class TelemetryCollectContext:
     http_client: httpx.AsyncClient      # 平台托管：已预装底座 mTLS/Header/SSRF守卫，禁止自建 client
 
 @dataclass(slots=True)
+class DataQueryTrace:
+    """单轮内每次 SQL / Cypher 查询语句与结果的标准化条目（支持一轮多次执行）。"""
+    seq: int
+    engine: Literal["SQL", "CYPHER", "OTHER"]
+    tool_name: str
+    statement: str
+    datasource: str | None = None
+    params: dict[str, Any] | list[Any] | None = None
+    status: Literal["SUCCESS", "ERROR"] = "SUCCESS"
+    latency_ms: float | None = None
+    row_count: int | None = None
+    columns: list[str] | None = None
+    rows: list[Any] | None = None
+    raw_result: Any = None
+    error_message: str | None = None
+
+@dataclass(slots=True)
+class TelemetryStepNode:
+    """外部运行底座步骤节点（保留外部异构结构，不与主 tool_calls 混杂）。"""
+    node_id: str
+    kind: str                      # LLM / SQL / CYPHER / HTTP / TOOL / PLAN / RETRIEVE
+    name: str
+    parent_id: str | None = None
+    status: str = "OK"
+    latency_ms: float | None = None
+    hidden: bool = False
+    input_data: Any = None
+    output_data: Any = None
+    raw: dict[str, Any] | None = None
+
+@dataclass(slots=True)
+class TelemetryTrackPayload:
+    """单套外部调用链轨道（例如 session_sync 与 detail_async 各自独立共存）。"""
+    track_key: str                 # "session_sync" / "detail_async" / 自定义标识
+    track_label: str               # 前端展示标签
+    status: Literal["READY", "PENDING", "MISSING", "ERROR"] = "READY"
+    model_thinking: str | None = None
+    data_queries: list[DataQueryTrace] = field(default_factory=list)
+    nodes: list[TelemetryStepNode] = field(default_factory=list)
+    trace_url: str | None = None
+    raw_payload: dict[str, Any] | None = None
+
+@dataclass(slots=True)
 class TurnTelemetryPatch:
     turn_index: int
-    intent: str | None = None
-    generated_sql: str | None = None
-    api_params: dict[str, Any] | None = None
-    raw_db_data: Any = None
-    tool_calls: list[dict[str, Any]] | None = None
-    evidence: list[dict[str, Any]] | None = None
-    model_thinking: str | None = None
-    hidden_tool_calls: list[dict[str, Any]] | None = None
-    extra: dict[str, Any] | None = None  # 附加分析字段（落入冷盘与 Trace 扩展面板）
+    tracks: dict[str, TelemetryTrackPayload] = field(default_factory=dict)
+    extra: dict[str, Any] | None = None  # 附加分析字段（落入冷盘）
 
 class BaseTelemetryProvider(Protocol):
     provider_type: str
@@ -420,26 +504,26 @@ class BaseTelemetryProvider(Protocol):
        display_name = "GDE 内部观测回填插件"
 
        async def collect_session_sync(self, ctx: TelemetryCollectContext) -> TelemetryCollectResult:
-           # 阶段 A：调用实时 /session/list 一次性拿会话级全轮次轻轨迹
+           # 阶段 A：调用实时 /session/list 一次性拿会话级全轮次轻轨迹（独立写入 session_sync 轨道）
            if not ctx.session_id:
                return TelemetryCollectResult.retry_later("尚无 session_id，交由异步处理")
            resp = await ctx.http_client.get("/session/list", params={"sessionId": ctx.session_id})
-           patches = parse_session_list_to_patches(resp.json(), ctx.turns)
-           # 若环境开启了异步详情补全，返回 PARTIAL 交由阶段 B 继续拉思考与隐藏工具
+           patches = parse_session_list_to_patches(resp.json(), ctx.turns, track_key="session_sync")
+           # 若环境开启了异步详情补全，返回 PARTIAL 交由阶段 B 继续拉思考、SQL/Cypher 与隐藏工具
            return TelemetryCollectResult.partial(patches, reason="等待异步 trace-detail")
 
        async def collect_turns_async(self, ctx: TelemetryCollectContext) -> TelemetryCollectResult:
-           # 阶段 B（cron 退避调用）：1. 查候选列表 -> 2. 匹配各轮次 -> 3. 拉 /trace/trace-detail
+           # 阶段 B（cron 退避调用）：1. 查候选列表 -> 2. 匹配各轮次 -> 3. 拉 /trace/trace-detail（独立写入 detail_async 轨道）
            candidates = await query_gde_trace_list(ctx.http_client, ctx)
            matched = match_candidates_to_turns(candidates, ctx.turns, ctx.request_variables)
            if len(matched) < len(ctx.turns):
                # GDE 异步上报尚未全量落地：先返回已匹配的部分 + RETRY_LATER，等待下次退避重试
-               partial_patches = await fetch_details_batch(ctx.http_client, matched)
+               partial_patches = await fetch_details_batch(ctx.http_client, matched, track_key="detail_async")
                return TelemetryCollectResult.retry_later(
                    reason=f"已匹配 {len(matched)}/{len(ctx.turns)} 轮，等待 GDE 异步落库",
                    patches=partial_patches,
                )
-           full_patches = await fetch_details_batch(ctx.http_client, matched)
+           full_patches = await fetch_details_batch(ctx.http_client, matched, track_key="detail_async")
            return TelemetryCollectResult.complete(full_patches)
    ```
 3. **安全与工程硬规范（定制开发者必读清单）**：
@@ -475,7 +559,7 @@ class BaseTelemetryProvider(Protocol):
   - Alembic 新增 `telemetry_provider`（L2 Hybrid）与 `execution_record` / `turn_trace` / `HEAVY_TRACE_FIELDS` 扩展字段；
   - 实现 `TelemetryProvider` CRUD + 探活 API（权限对齐 `ARCH-001` L2 资产治理）及 `Environment` 绑定配置；
   - 实现阶段 A 低超时同步钩子、阶段 B [`cron_main.py`](../../backend/billing_qa/cron_main.py) 异步退避补全调度器、手工重拉端点、`GenericHttpTelemetryProvider` 声明式采集器、以及 `BaseTelemetryProvider` SPI 与注册表；
-  - Trace 详情页（[`TraceView.vue`](../../frontend/src/views/TraceView.vue) / `case-trace` 组件）新增回填状态徽标、手工重拉按钮及 `model_thinking` / `hidden_tool_calls` 展示区。
+  - Trace 详情页（[`TraceView.vue`](../../frontend/src/views/TraceView.vue) / [`TurnBubble.vue`](../../frontend/src/views/components/case-trace/TurnBubble.vue) / [`TurnDrawer.vue`](../../frontend/src/views/components/case-trace/TurnDrawer.vue)）新增回填状态条、手工重拉按钮、多来源轨道切换器（同步 `tool_calls` 与外部两套轨道互不覆盖共存）、`model_thinking` 思考卡片及 **多次 SQL / Cypher 执行语句与结构化查询结果表格卡片**。
 - **Phase 3（定制开发指南文档 & 全栈回归）**：
   - 沉淀发布正式《外部运行底座（如 GDE）Trace 异步回填定制开发指南》（`GUIDE-006`），含完整插件模板与匹配调试指引；
   - 补全并跑绿端到端自动化验证。
@@ -488,9 +572,9 @@ class BaseTelemetryProvider(Protocol):
    - 验证同一账号 `user_a` 并发执行 5 条用例：各自独立运行登录（5 次）与建会话（5 次），生成 5 个互不冲突的 Token、`conversationId` 与独立执行 `CookieJar`，绝不串会话；
    - 验证 `skip_if`（用例直接传入 `auth_token` 跳过登录步）与 `forward_cookies_across_hosts` 跨域 Cookie 注入；
    - 验证 `allow_dev_debug` 与 Trace 落盘不泄露真实 Cookie/Token 明文。
-2. **可扩展调用链回填契约测试（`backend/tests/test_telemetry_enrichment.py`）**：
+2. **可扩展多轨调用链回填契约测试（`backend/tests/test_telemetry_enrichment.py`）**：
    - 验证 `TelemetryProvider` 在 `STAGE > DOMAIN > PLATFORM` 三层解析与 low-privilege `billingqa_app` RLS 隔离正确；
    - 验证阶段 A 超时（模拟底座延迟 > 3s）时主执行不被阻塞，正常出判分结果且状态落为 `PENDING`；
-   - 验证阶段 B 异步退避重试：模拟前 2 次返回未就绪、第 3 次通过「列表查询 → 条件过滤 → 详情拉取」成功，断言合并写回 `TurnTrace`（`model_thinking` / `hidden_tool_calls` / `tool_calls`）及冷盘 `.json.zst` 完整，且主回答/判分不被篡改；
+   - 验证双轨共存与异步退避重试：模拟阶段 A 写入 `session_sync` 轨道，阶段 B 前 2 次返回未就绪、第 3 次通过「列表查询 → 条件过滤 → 详情拉取」写入 `detail_async` 轨道（含 `model_thinking` 与单轮 **多次 SQL + Cypher 查询及其 `columns/rows` 结果**）；断言两套轨道均完整留存互不覆盖，且原有同步 `TurnTrace.tool_calls` / `generated_sql` / `raw_db_data` / 主回答 / 判分不被改写；
    - 验证 `GENERIC_HTTP` 声明式配置模式与自定义 Python SPI 插件模式双通，且 `pre_hooks.base_url` / `TelemetryProvider.base_url` 通过 SSRF 防护拦截回归测试；
    - 低权限 `billingqa_app` 全量 `pytest -q`、`ruff check` 与前端 `npm run typecheck && npm run test:unit && npm run build` 全部通过。
