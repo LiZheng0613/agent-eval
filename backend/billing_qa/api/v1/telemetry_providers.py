@@ -95,7 +95,14 @@ def _encrypt_auth_config(node: Any, *, existing: Any = None) -> Any:
                 encrypted[key_str] = value
         return encrypted
     if isinstance(node, list):
-        return [_encrypt_auth_config(item) for item in node]
+        # P2-8：列表元素按位置递归透传 existing，保留嵌套脱敏占位符对应的原密文。
+        prev_list = existing if isinstance(existing, list) else []
+        return [
+            _encrypt_auth_config(
+                item, existing=prev_list[idx] if idx < len(prev_list) else None
+            )
+            for idx, item in enumerate(node)
+        ]
     return node
 
 

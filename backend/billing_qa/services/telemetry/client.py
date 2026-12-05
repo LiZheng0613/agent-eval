@@ -18,6 +18,12 @@ from billing_qa.core.net_guard import assert_url_allowed, assert_url_syntax
 #: 单次底座响应上限（与主适配器同口径，防止恶意/异常载荷拖垮 Worker/Cron）
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 _DEFAULT_TIMEOUT = 15.0
+
+
+class TelemetryConfigError(RuntimeError):
+    """P2-8：底座客户端静态配置错误（证书/密钥不可用），属于永久性失败。"""
+
+
 _PEM_FIELDS = {"client_cert", "client_key", "ca_cert", "client_cert_pem", "client_key_pem", "ca_cert_pem"}
 
 
@@ -98,21 +104,29 @@ async def managed_client(
         key = auth.get("client_key") or auth.get("client_key_pem")
         ca = auth.get("ca_cert") or auth.get("ca_cert_pem")
         if cert and key:
-            temp_dir = tempfile.mkdtemp(prefix="billing_qa_telemetry_")
-            cert_path = os.path.join(temp_dir, "client_cert.pem")
-            key_path = os.path.join(temp_dir, "client_key.pem")
-            _write_secret(cert_path, str(cert))
-            _write_secret(key_path, str(key))
-            if ca:
-                ca_path = os.path.join(temp_dir, "ca_cert.pem")
-                _write_secret(ca_path, str(ca))
-            if ca_path:
-                verify = httpx.create_ssl_context(
-                    verify=ssl.create_default_context(cafile=ca_path)
+            try:
+                temp_dir = tempfile.mkdtemp(prefix="billing_qa_telemetry_")
+                cert_path = os.path.join(temp_dir, "client_cert.pem")
+                key_path = os.path.join(temp_dir, "client_key.pem")
+                _write_secret(cert_path, str(cert))
+                _write_secret(key_path, str(key))
+                if ca:
+                    ca_path = os.path.join(temp_dir, "ca_cert.pem")
+                    _write_secret(ca_path, str(ca))
+                if ca_path:
+                    verify = httpx.create_ssl_context(
+                        verify=ssl.create_default_context(cafile=ca_path)
+                    )
+                else:
+                    verify = httpx.create_ssl_context(verify=verify_ssl)
+                verify.load_cert_chain(
+                    cert_path, key_path, auth.get("key_password") or None
                 )
-            else:
-                verify = httpx.create_ssl_context(verify=verify_ssl)
-            verify.load_cert_chain(cert_path, key_path, auth.get("key_password") or None)
+            except (ssl.SSLError, OSError, ValueError) as exc:
+                # P2-8：证书/私钥不可用属于永久配置错误，包装后由调度器直落 FAILED。
+                raise TelemetryConfigError(
+                    f"mTLS 证书配置无效: {type(exc).__name__}: {exc}"
+                ) from exc
         client = httpx.AsyncClient(
             base_url=base_url.rstrip("/") + "/",
             headers=headers or None,

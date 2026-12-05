@@ -174,6 +174,12 @@ class Settings(BaseSettings):
     trace_inline_fallback: bool = True
     # R2 FINAL-25：读取解压硬上限（字节），超过即中止并抛 TraceStorageError，防止解压炸弹打爆内存
     trace_max_decompressed_bytes: int = 64 * 1024 * 1024
+    # ARCH-006 P1-3：遥测补丁允许占用的解压预算比例（其余留给主 Trace 重型字段）。
+    trace_telemetry_budget_ratio: float = 0.5
+    # ARCH-006 P1-3：单轨 raw_payload 序列化体积上限（超出替换为截断摘要）。
+    trace_telemetry_track_raw_bytes: int = 1_000_000
+    # ARCH-006 P1-3：单次查询 rows 落盘上限（保留完整 row_count 并标注截断）。
+    trace_telemetry_max_rows: int = 200
     # ---------- ARCH-006 外部调用链异步回填 ----------
     # 阶段 B 扫描间隔：默认 8s；测试可调大避免后台任务干扰。
     telemetry_backfill_interval_seconds: float = 8.0

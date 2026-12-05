@@ -61,6 +61,8 @@ class DataQueryTrace:
     rows: list[Any] | None = None
     raw_result: Any = None
     error_message: str | None = None
+    #: P1-3：``rows`` 是否因冷盘体积预算被截断（``row_count`` 仍为完整行数）。
+    rows_truncated: bool = False
 
 
 @dataclass(slots=True)

@@ -77,6 +77,119 @@ JOURNAL_SUFFIX = ".journal" + TRACE_SUFFIX
 _DOMAIN_CODE_RE = re.compile(r"^[a-z0-9_-]+$")
 _ALLOWED_STAGES = {"dev", "qa"}
 
+#: P1-3：整份 Trace 写入前保留的安全余量（占解压硬上限的比例）。
+TRACE_WRITE_BUDGET_RATIO = 0.9
+
+
+def _json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+    except Exception:
+        return 0
+
+
+def _iter_telemetry_tracks(payload: dict[str, Any]):
+    turns = payload.get("turns")
+    if not isinstance(turns, dict):
+        return
+    for turn in turns.values():
+        if not isinstance(turn, dict):
+            continue
+        tracks = turn.get("telemetry_tracks")
+        if isinstance(tracks, dict):
+            for key, track in tracks.items():
+                if isinstance(track, dict):
+                    yield str(key), track
+
+
+def _trim_track_once(track: dict[str, Any]) -> bool:
+    """裁剪单条轨道的一个大字段；返回是否发生变化（P1-3）。"""
+    raw = track.get("raw_payload")
+    if raw and not (isinstance(raw, dict) and raw.get("_truncated")):
+        track["raw_payload"] = {"_truncated": True}
+        return True
+    for query in track.get("data_queries") or []:
+        if not isinstance(query, dict):
+            continue
+        raw_result = query.get("raw_result")
+        if raw_result and not (
+            isinstance(raw_result, dict) and raw_result.get("_truncated")
+        ):
+            query["raw_result"] = {"_truncated": True}
+            return True
+    for query in track.get("data_queries") or []:
+        if not isinstance(query, dict):
+            continue
+        rows = query.get("rows")
+        if isinstance(rows, list) and rows:
+            query["rows"] = rows[: max(1, len(rows) // 2)]
+            query["rows_truncated"] = True
+            return True
+    for node in track.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        for key in ("raw", "input_data", "output_data"):
+            value = node.get(key)
+            if value in (None, {}, [], ""):
+                continue
+            node[key] = None if key == "raw" else {"_truncated": True}
+            return True
+    thinking = track.get("model_thinking")
+    if isinstance(thinking, str) and len(thinking) > 1000:
+        track["model_thinking"] = thinking[:1000]
+        return True
+    return False
+
+
+def _collapse_track(track_key: str, track: dict[str, Any]) -> bool:
+    """保底：把轨道压缩成最小可辨识标记，仍保留 track_key/track_label。"""
+    label = track.get("track_label") or track_key
+    minimal = {
+        "track_key": str(track.get("track_key") or track_key),
+        "track_label": str(label),
+        "status": "ERROR",
+        "_truncated": True,
+    }
+    if track == minimal:
+        return False
+    track.clear()
+    track.update(minimal)
+    return True
+
+
+def trim_telemetry_payload(
+    payload: dict[str, Any], budget_bytes: int
+) -> dict[str, Any]:
+    """P1-3：迭代裁剪遥测轨道大字段，使整份 payload 序列化体积落入预算。
+
+    仅裁剪 ``turns[*].telemetry_tracks`` 内的遥测数据（``raw_payload`` /
+    ``raw_result`` / ``rows`` / 节点原始报文 / 超长思考），绝不触碰主 Trace 的
+    request/response、tool_calls、final_answer 等重型字段。
+    """
+    budget = max(1, int(budget_bytes))
+    size = _json_size(payload)
+    guard = 0
+    while size > budget and guard < 10000:
+        guard += 1
+        changed = False
+        for _, track in _iter_telemetry_tracks(payload):
+            if _trim_track_once(track):
+                changed = True
+                break
+        if not changed:
+            for track_key, track in _iter_telemetry_tracks(payload):
+                if _collapse_track(track_key, track):
+                    changed = True
+                    break
+        if not changed:
+            break
+        size = _json_size(payload)
+    if size > budget:
+        logger.warning(
+            "Trace 遥测数据裁剪后仍超过预算 budget=%s size=%s", budget, size
+        )
+    return payload
+
 
 def _validate_team(domain_code: str | None, stage: str | None) -> tuple[str, str] | None:
     if not domain_code or not stage:
@@ -386,6 +499,11 @@ class TraceFileStore:
             if merge and path.exists():
                 existing = self._read_sync(path)
             data = self._merge(existing, payload) if merge else dict(payload)
+            # P1-3：合并后若超过解压硬上限，自动裁剪遥测大字段（保底不损坏主 Trace）。
+            write_budget = max(
+                1, int(int(settings.trace_max_decompressed_bytes) * TRACE_WRITE_BUDGET_RATIO)
+            )
+            data = trim_telemetry_payload(data, write_budget)
             data.setdefault("schema", TRACE_SCHEMA_NAME)
             data.setdefault("schema_version", TRACE_SCHEMA_VERSION)
             data.setdefault("project_id", project_id)
@@ -462,7 +580,15 @@ class TraceFileStore:
     def _merge_turn(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
         merged = dict(base)
         for key, value in patch.items():
-            if key in {"telemetry_tracks", "telemetry"}:
+            if key == "telemetry_tracks" and isinstance(value, dict):
+                # P2-9：按 track_key 整轨原子替换，重拉后不残留旧键。
+                current_tracks = merged.get(key)
+                tracks = dict(current_tracks) if isinstance(current_tracks, dict) else {}
+                for track_key, track_value in value.items():
+                    tracks[str(track_key)] = track_value
+                merged[key] = tracks
+                continue
+            if key == "telemetry":
                 current = merged.get(key)
                 merged[key] = (
                     TraceFileStore._deep_merge(current, value)

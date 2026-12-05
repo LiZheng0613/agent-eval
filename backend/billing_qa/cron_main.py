@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import signal
 import uuid
+from datetime import datetime, timedelta
 
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
@@ -17,7 +18,10 @@ from billing_qa.services.engine.queue import reclaim_orphans, reconcile_stale_re
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
-from billing_qa.services.telemetry.scheduler import run_telemetry_backfill
+from billing_qa.services.telemetry.scheduler import (
+    backfill_lock_ttl_seconds,
+    run_telemetry_backfill,
+)
 
 logger = get_logger(__name__)
 
@@ -67,15 +71,20 @@ async def _telemetry_backfill_loop(stop_event: asyncio.Event) -> None:
     绝不中断本循环。
     """
     interval = max(1.0, float(settings.telemetry_backfill_interval_seconds))
+    # P2-1：锁 TTL 覆盖单批最坏耗时，并把实际处理截止提前 10s，保证释放前收敛。
+    lock_ttl = backfill_lock_ttl_seconds()
     while not stop_event.is_set():
         token = uuid.uuid4().hex
         acquired = False
         try:
             acquired = await control_store.acquire_lock(
-                TELEMETRY_LOCK_NAME, token, max(60.0, interval * 3)
+                TELEMETRY_LOCK_NAME, token, lock_ttl
             )
             if acquired:
-                processed = await run_telemetry_backfill()
+                deadline = datetime.now() + timedelta(
+                    seconds=max(1.0, lock_ttl - 10.0)
+                )
+                processed = await run_telemetry_backfill(deadline=deadline)
                 if processed:
                     logger.info("外部调用链异步回填完成 count=%d", processed)
         except asyncio.CancelledError:

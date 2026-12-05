@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, ClassVar
 
 import httpx
 
+from billing_qa.core.config import settings
 from billing_qa.core.net_guard import assert_relative_path
 from billing_qa.services.adapter.extractor import extract_value
 from billing_qa.services.telemetry.base import (
@@ -21,6 +23,7 @@ from billing_qa.services.telemetry.client import MAX_RESPONSE_BYTES, read_bounde
 from billing_qa.services.templating.engine import render_structure
 
 _MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
+_DEFAULT_MATCH_FIELDS: tuple[str, ...] = ("userQuery", "query", "question")
 
 
 class TelemetryProviderError(RuntimeError):
@@ -95,12 +98,20 @@ class GenericHttpTelemetryProvider:
         params = self._render(step.get("query_params"), variables)
         body = self._render(step.get("body"), variables)
         kwargs: dict[str, Any] = {}
-        if params:
-            kwargs["params"] = params
-        if body is not None:
-            if method in {"GET", "DELETE"}:
+        if method in {"GET", "DELETE"}:
+            # P2-6：GET/DELETE 同时配置 query_params 与 body 时合并，而非 body 覆盖。
+            if isinstance(params, dict) and isinstance(body, dict):
+                kwargs["params"] = {**params, **body}
+            elif isinstance(body, dict):
                 kwargs["params"] = body
-            else:
+            elif params:
+                kwargs["params"] = params
+            elif body is not None:
+                kwargs["params"] = body
+        else:
+            if params:
+                kwargs["params"] = params
+            if body is not None:
                 kwargs["json"] = body
         async with client.stream(method, str(path), **kwargs) as response:
             try:
@@ -140,6 +151,47 @@ class GenericHttpTelemetryProvider:
             return [[row.get(column) for column in columns] for row in rows]
         return rows
 
+    # ------------------------------------------------------------------ #
+    # P1-3 冷盘体积预算
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _bounded_size(value: Any) -> int:
+        try:
+            return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _cap_rows(rows: Any) -> tuple[Any, int | None, bool]:
+        """截断到冷盘安全行数；返回 ``(rows, 完整 row_count, 是否截断)``。"""
+        if not isinstance(rows, list):
+            return rows, None, False
+        total = len(rows)
+        limit = max(1, int(settings.trace_telemetry_max_rows))
+        if total > limit:
+            return rows[:limit], total, True
+        return rows, total, False
+
+    def _bounded_raw_result(self, value: Any) -> Any:
+        if value is None:
+            return None
+        size = self._bounded_size(value)
+        if size <= int(settings.trace_telemetry_track_raw_bytes):
+            return value
+        return {"_truncated": True, "_original_bytes": size}
+
+    def _bounded_raw_payload(self, item: Any) -> Any:
+        """单轨 raw_payload 序列化体积预算；超限替换为截断摘要标记。"""
+        size = self._bounded_size(item)
+        if size <= int(settings.trace_telemetry_track_raw_bytes):
+            return item
+        keys = list(item.keys())[:50] if isinstance(item, dict) else []
+        return {
+            "_truncated": True,
+            "_original_bytes": size,
+            "_keys": [str(key) for key in keys],
+        }
+
     def _data_query_from_schema(
         self,
         raw: dict[str, Any],
@@ -168,6 +220,9 @@ class GenericHttpTelemetryProvider:
             rows = self._normalize_rows(raw_result.get("rows"), columns)
         if raw_result is None and (columns or rows):
             raw_result = {"columns": columns, "rows": rows}
+        # P1-3：冷盘安全截断——rows 只留前 N 行，row_count 保留完整行数并标注截断。
+        rows, row_count, rows_truncated = self._cap_rows(rows)
+        raw_result = self._bounded_raw_result(raw_result)
         latency = take(schema.get("latency_ms")) if schema.get("latency_ms") else None
         return DataQueryTrace(
             seq=seq,
@@ -182,10 +237,11 @@ class GenericHttpTelemetryProvider:
             params=take(schema.get("params")) if schema.get("params") else None,
             status=status,  # type: ignore[arg-type]
             latency_ms=float(latency) if isinstance(latency, (int, float)) else None,
-            row_count=len(rows) if isinstance(rows, list) else None,
+            row_count=row_count,
             columns=columns,
             rows=rows,
             raw_result=raw_result,
+            rows_truncated=rows_truncated,
             error_message=(
                 str(take(schema.get("error_message")) or "") or None
                 if status == "ERROR"
@@ -193,13 +249,18 @@ class GenericHttpTelemetryProvider:
             ),
         )
 
-    def _nodes(self, raw_nodes: list[Any]) -> list[TelemetryStepNode]:
+    def _nodes(
+        self, raw_nodes: list[Any], *, keep_raw: bool = True
+    ) -> list[TelemetryStepNode]:
         nodes: list[TelemetryStepNode] = []
         for index, raw in enumerate(raw_nodes, start=1):
             if not isinstance(raw, dict):
                 nodes.append(
                     TelemetryStepNode(
-                        node_id=str(index), kind="OTHER", name=str(raw), raw={"value": raw}
+                        node_id=str(index),
+                        kind="OTHER",
+                        name=str(raw),
+                        raw={"value": raw} if keep_raw else None,
                     )
                 )
                 continue
@@ -220,7 +281,8 @@ class GenericHttpTelemetryProvider:
                     hidden=bool(raw.get("hidden") or raw.get("isHidden")),
                     input_data=raw.get("input") or raw.get("inputData"),
                     output_data=raw.get("output") or raw.get("outputData"),
-                    raw=raw,
+                    # P1-3：轨道已保留整份 raw_payload 时，节点不再重复存同一份报文。
+                    raw=raw if keep_raw else None,
                 )
             )
         return nodes
@@ -251,6 +313,7 @@ class GenericHttpTelemetryProvider:
             if isinstance(result, dict):
                 columns = self._normalize_columns(result.get("columns"))
                 rows = self._normalize_rows(result.get("rows"), columns)
+            rows, row_count, rows_truncated = self._cap_rows(rows)
             engine = "SQL" if kind == "SQL" else "CYPHER" if kind == "CYPHER" else "OTHER"
             queries.append(
                 DataQueryTrace(
@@ -271,10 +334,11 @@ class GenericHttpTelemetryProvider:
                     latency_ms=self._float(
                         raw.get("latencyMs") or raw.get("costMs") or raw.get("durationMs")
                     ),
-                    row_count=len(rows) if isinstance(rows, list) else None,
+                    row_count=row_count,
                     columns=columns,
                     rows=rows,
-                    raw_result=result,
+                    raw_result=self._bounded_raw_result(result),
+                    rows_truncated=rows_truncated,
                     error_message=str(raw.get("error") or "") or None,
                 )
             )
@@ -305,7 +369,8 @@ class GenericHttpTelemetryProvider:
         trace_url: str | None,
     ) -> TelemetryTrackPayload:
         raw_nodes = self._as_list(extract_value(item, str(mapping.get("nodes") or "$.steps[*]")))
-        nodes = self._nodes(raw_nodes)
+        # P1-3：轨道保留整份 raw_payload，节点不再重复存 raw，避免同一报文三份复制。
+        nodes = self._nodes(raw_nodes, keep_raw=False)
         if mapping.get("data_queries_path"):
             schema = mapping.get("data_query_schema") or {}
             queries = [
@@ -330,7 +395,7 @@ class GenericHttpTelemetryProvider:
             data_queries=queries,
             nodes=nodes,
             trace_url=trace_url,
-            raw_payload=item,
+            raw_payload=self._bounded_raw_payload(item),
         )
 
     # ------------------------------------------------------------------ #
@@ -342,8 +407,13 @@ class GenericHttpTelemetryProvider:
         path = str(config.get("health_path") or "/")
         assert_relative_path(path, field="health_path")
         try:
-            response = await client.get(path)
-            return response.status_code < 500, f"HTTP {response.status_code}"
+            # P2-6：探活同样走流式字节上限，防止异常大响应拖垮 Worker/Cron。
+            async with client.stream("GET", path) as response:
+                try:
+                    await read_bounded_response(response)
+                except ValueError as exc:
+                    return False, str(exc)
+                return response.status_code < 500, f"HTTP {response.status_code}"
         except Exception as exc:
             return False, f"{type(exc).__name__}: {exc}"
 
@@ -391,8 +461,15 @@ class GenericHttpTelemetryProvider:
             index = int(turn.turn_index) - 1
             if 0 <= index < len(dict_items):
                 return dict_items[index]
+        # P2-5：匹配字段可由 collector_config 覆盖，未配置时保持既有通用字段兼容。
+        raw_fields = step.get("match_fields")
+        fields = (
+            tuple(str(field) for field in raw_fields)
+            if isinstance(raw_fields, (list, tuple)) and raw_fields
+            else _DEFAULT_MATCH_FIELDS
+        )
         for item in dict_items:
-            for field in ("userQuery", "query", "question"):
+            for field in fields:
                 if str(item.get(field) or "").strip() == str(turn.query or "").strip():
                     return item
         return None
@@ -453,6 +530,7 @@ class GenericHttpTelemetryProvider:
         track_key = str(pipeline.get("track_key") or "detail_async")
         track_label = str(pipeline.get("track_label") or "底座深度异步链")
         patches: list[TurnTelemetryPatch] = []
+        turn_errors: list[dict[str, Any]] = []
         for turn in ctx.turns:
             matched = next(
                 (
@@ -465,7 +543,20 @@ class GenericHttpTelemetryProvider:
             if matched is None:
                 continue
             detail_vars = {**variables, "matched": matched}
-            detail = await self._request_json(ctx.http_client, detail_step, detail_vars)
+            # P1-2：单轮详情失败（404/超时/非 JSON）不得丢弃已成功轮次的补丁，
+            # 记录错误后继续拉取后续轮次，最终以 PARTIAL/RETRY_LATER 收口。
+            try:
+                detail = await self._request_json(
+                    ctx.http_client, detail_step, detail_vars
+                )
+            except (TelemetryProviderError, httpx.HTTPError, TimeoutError) as exc:
+                turn_errors.append(
+                    {
+                        "turn_index": int(turn.turn_index),
+                        "error": f"{type(exc).__name__}: {exc}"[:500],
+                    }
+                )
+                continue
             track = self._track_from_fields(
                 detail,
                 mapping,
@@ -476,10 +567,15 @@ class GenericHttpTelemetryProvider:
             patches.append(
                 TurnTelemetryPatch(turn_index=turn.turn_index, tracks={track_key: track})
             )
-        if len(patches) < len(ctx.turns):
+        meta = {"turn_errors": turn_errors} if turn_errors else None
+        if turn_errors or len(patches) < len(ctx.turns):
+            reason = (
+                f"已匹配 {len(patches)}/{len(ctx.turns)} 轮，等待底座异步落库"
+            )
+            if turn_errors:
+                reason += f"；{len(turn_errors)} 轮详情拉取失败"
             return TelemetryCollectResult.retry_later(
-                reason=f"已匹配 {len(patches)}/{len(ctx.turns)} 轮，等待底座异步落库",
-                patches=patches,
+                reason=reason, patches=patches, meta=meta
             )
         return TelemetryCollectResult.complete(patches)
 

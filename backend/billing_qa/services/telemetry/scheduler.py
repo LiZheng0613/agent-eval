@@ -19,6 +19,7 @@ from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.services.storage.hydrate import hydrate_execution_detail, load_case_snapshot
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 from billing_qa.services.telemetry import runner as telemetry_runner
+from billing_qa.services.telemetry.client import TelemetryConfigError
 
 logger = get_logger(__name__)
 
@@ -35,6 +36,7 @@ async def _candidates(limit: int) -> list[dict[str, Any]]:
                     ExecutionRecord.project_stage,
                     ExecutionRecord.reclaim_count,
                     ExecutionRecord.telemetry_status,
+                    ExecutionRecord.telemetry_attempts,
                     Project.domain_id,
                     AgentDomain.code,
                 )
@@ -56,8 +58,9 @@ async def _candidates(limit: int) -> list[dict[str, Any]]:
             "stage": row[2],
             "reclaim_count": int(row[3] or 0),
             "status": str(row[4]),
-            "domain_id": row[5],
-            "domain_code": row[6],
+            "attempts": int(row[5] or 0),
+            "domain_id": row[6],
+            "domain_code": row[7],
         }
         for row in rows
         if row[1] is not None
@@ -122,6 +125,17 @@ def _context_factory(snapshot: dict[str, Any]):
             break
 
     def _factory(client: Any) -> Any:
+        # P2-4：异步阶段无法复用执行期的 adapter 内存变量，透传可持久化上下文：
+        # 会话号双别名 + 绑定配置显式声明的允许变量（仅标量，避免注入复杂结构）。
+        hook_variables: dict[str, Any] = {}
+        if session_id:
+            hook_variables["conversation_id"] = session_id
+            hook_variables["conversationId"] = session_id
+        declared = snapshot["binding"].get("hook_variables")
+        if isinstance(declared, dict):
+            for key, value in declared.items():
+                if isinstance(value, (str, int, float, bool)) and str(key).strip():
+                    hook_variables.setdefault(str(key), value)
         return telemetry_runner.build_context(
             execution_id=int(snapshot["record"].id),
             trace_uid=str(snapshot["trace_uid"]),
@@ -129,7 +143,7 @@ def _context_factory(snapshot: dict[str, Any]):
             session_id=session_id,
             started_at=snapshot["started_at"],
             finished_at=snapshot["finished_at"],
-            hook_variables={"conversation_id": session_id} if session_id else {},
+            hook_variables=hook_variables,
             request_variables=snapshot["request_variables"],
             binding_config=snapshot["binding"],
             provider_config=(
@@ -156,8 +170,13 @@ async def _commit_result(
     result: Any,
     provider_id: int | None,
     trace_ref: str | None,
+    expected_attempts: int | None = None,
 ) -> bool:
-    """在行锁内核对围栏后写盘并推进调度状态；围栏失配立即丢弃。"""
+    """在行锁内核对围栏后写盘并推进调度状态；围栏失配立即丢弃。
+
+    ``expected_attempts`` 同时参与比对，识别 PENDING→PENDING / PARTIAL→PARTIAL
+    的并发重入：两个实例都拿到同一快照时，后到者 attempts 已变化，不得重复递增。
+    """
     async with open_scoped_session(project_id, stage=stage, domain_id=domain_id) as db:
         record = await db.scalar(
             select(ExecutionRecord)
@@ -171,14 +190,20 @@ async def _commit_result(
             int(record.reclaim_count or 0) != expected_reclaim_count
             or str(record.status) == "QUEUED"
             or str(record.telemetry_status) != expected_status
+            or (
+                expected_attempts is not None
+                and int(record.telemetry_attempts or 0) != int(expected_attempts)
+            )
         ):
             logger.warning(
-                "STALE_TELEMETRY_DISCARDED execution=%s reclaim=%s->%s status=%s->%s",
+                "STALE_TELEMETRY_DISCARDED execution=%s reclaim=%s->%s status=%s->%s attempts=%s->%s",
                 execution_id,
                 expected_reclaim_count,
                 record.reclaim_count,
                 expected_status,
                 record.telemetry_status,
+                expected_attempts,
+                record.telemetry_attempts,
             )
             return False
         old_attempts = int(record.telemetry_attempts or 0)
@@ -246,6 +271,12 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
         return False
     provider = snapshot["provider"]
     binding = snapshot["binding"]
+    fence_kwargs = {
+        "expected_reclaim_count": int(candidate["reclaim_count"]),
+        "expected_status": str(candidate["status"]),
+        # P2-1：并发重入识别——候选快照的 attempts 必须与行锁内当前值一致。
+        "expected_attempts": int(candidate.get("attempts") or 0),
+    }
     if provider is None or not bool(getattr(provider, "is_active", False)):
         result = telemetry_runner.TelemetryCollectResult.permanent_error(
             "环境未绑定启用中的 TelemetryProvider"
@@ -256,11 +287,10 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
             stage=stage,
             domain_id=domain_id,
             domain_code=domain_code,
-            expected_reclaim_count=int(candidate["reclaim_count"]),
-            expected_status=str(candidate["status"]),
             result=result,
             provider_id=getattr(provider, "id", None),
             trace_ref=snapshot["trace_ref"],
+            **fence_kwargs,
         )
     if binding.get("async_enabled", True) is False:
         result = telemetry_runner.TelemetryCollectResult.complete()
@@ -270,11 +300,10 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
             stage=stage,
             domain_id=domain_id,
             domain_code=domain_code,
-            expected_reclaim_count=int(candidate["reclaim_count"]),
-            expected_status=str(candidate["status"]),
             result=result,
             provider_id=int(provider.id),
             trace_ref=snapshot["trace_ref"],
+            **fence_kwargs,
         )
     if not snapshot["turns"]:
         result = telemetry_runner.TelemetryCollectResult.permanent_error("执行无任何轮次")
@@ -284,17 +313,21 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
             stage=stage,
             domain_id=domain_id,
             domain_code=domain_code,
-            expected_reclaim_count=int(candidate["reclaim_count"]),
-            expected_status=str(candidate["status"]),
             result=result,
             provider_id=int(provider.id),
             trace_ref=snapshot["trace_ref"],
+            **fence_kwargs,
         )
     try:
         result = await telemetry_runner.collect_turns_async(
             provider,
             _context_factory(snapshot),
             timeout_seconds=float(settings.telemetry_async_timeout_seconds),
+        )
+    except TelemetryConfigError as exc:
+        # P2-8：证书/客户端配置类错误是永久性的，直接 FAILED，不再无意义重试。
+        result = telemetry_runner.TelemetryCollectResult.permanent_error(
+            f"{type(exc).__name__}: {exc}"[:2000]
         )
     except Exception as exc:
         result = telemetry_runner.TelemetryCollectResult.retry_later(
@@ -306,20 +339,28 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
         stage=stage,
         domain_id=domain_id,
         domain_code=domain_code,
-        expected_reclaim_count=int(candidate["reclaim_count"]),
-        expected_status=str(candidate["status"]),
         result=result,
         provider_id=int(provider.id),
         trace_ref=snapshot["trace_ref"],
+        **fence_kwargs,
     )
 
 
-async def run_telemetry_backfill(limit: int | None = None) -> int:
+async def run_telemetry_backfill(
+    limit: int | None = None, deadline: datetime | None = None
+) -> int:
     """扫描到期 PENDING/PARTIAL 记录并逐条回填；返回成功处理条数。"""
     batch = int(limit or settings.telemetry_backfill_batch_size)
     candidates = await _candidates(batch)
     processed = 0
     for candidate in candidates:
+        # P2-1：单批必须在锁 TTL 内收敛，临近截止不再启动新条目，避免锁过期后并发重入。
+        if deadline is not None and now() >= deadline:
+            logger.warning(
+                "遥测回填达到锁安全窗口，剩余条目下个周期继续 execution=%s",
+                candidate.get("execution_id"),
+            )
+            break
         try:
             if await process_execution(candidate):
                 processed += 1
@@ -330,4 +371,11 @@ async def run_telemetry_backfill(limit: int | None = None) -> int:
     return processed
 
 
-__all__ = ["process_execution", "run_telemetry_backfill"]
+def backfill_lock_ttl_seconds() -> float:
+    """P2-1：按单批最坏耗时推导 Redis 锁 TTL，确保整批处理期间锁不会提前过期。"""
+    batch = max(1, int(settings.telemetry_backfill_batch_size))
+    per_item = max(1.0, float(settings.telemetry_async_timeout_seconds))
+    return max(60.0, batch * per_item + 60.0)
+
+
+__all__ = ["backfill_lock_ttl_seconds", "process_execution", "run_telemetry_backfill"]

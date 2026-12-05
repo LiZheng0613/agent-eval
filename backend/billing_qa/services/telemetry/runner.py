@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
+from billing_qa.core.config import settings
+from billing_qa.services.storage.trace_store import trim_telemetry_payload
 from billing_qa.services.telemetry.base import (
     TelemetryCollectContext,
     TelemetryCollectResult,
@@ -40,13 +42,18 @@ def build_turn_snapshots(turns: list[Any]) -> tuple[TurnInputSnapshot, ...]:
     snapshots: list[TurnInputSnapshot] = []
     for turn in turns:
         created = _get(turn, "created_at") or datetime.now()
+        # P2-4：轮级时间窗不再退化为点——有 latency_ms 时反推本轮开始时间。
+        latency = _get(turn, "latency_ms")
+        started = created
+        if isinstance(latency, (int, float)) and latency > 0:
+            started = created - timedelta(milliseconds=float(latency))
         snapshots.append(
             TurnInputSnapshot(
                 turn_index=int(_get(turn, "turn_index", 0) or 0),
                 query=str(_get(turn, "query", "") or ""),
                 final_answer=_get(turn, "final_answer"),
                 session_id=_get(turn, "session_id"),
-                started_at=created,
+                started_at=started,
                 finished_at=created,
                 request_payload=_get(turn, "request_payload"),
                 response_metadata=_get(turn, "response_raw"),
@@ -150,7 +157,16 @@ def patches_to_payload(
         existing["telemetry_tracks"].update(track_map)
         if patch.extra:
             existing["telemetry_extra"] = patch.extra
-    return {"turns": turns}
+    payload: dict[str, Any] = {"turns": turns}
+    # P1-3：单执行遥测补丁总预算（占解压硬上限的安全比例），超限自动裁剪大字段。
+    budget = max(
+        1,
+        int(
+            int(settings.trace_max_decompressed_bytes)
+            * float(settings.trace_telemetry_budget_ratio)
+        ),
+    )
+    return trim_telemetry_payload(payload, budget)
 
 
 def result_meta(

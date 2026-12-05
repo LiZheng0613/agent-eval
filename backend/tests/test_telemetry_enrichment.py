@@ -1001,3 +1001,325 @@ async def test_refresh_execution_telemetry_rejects_inflight_execution() -> None:
 
     with pytest.raises(ConflictError):
         await refresh_execution_telemetry(1, db=_FakeDB())  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------- #
+# 8) P1-2：异步详情逐轮容错——第 3 轮 404 时前 2 轮轨道仍落盘
+# ---------------------------------------------------------------------- #
+def _p11_async_config() -> dict[str, Any]:
+    return {
+        "async_detail_pipeline": {
+            "enabled": True,
+            "track_key": "detail_async",
+            "track_label": "深度链",
+            "search_step": {
+                "method": "POST",
+                "path": "/list",
+                "body": {"agentCode": "{{binding.agent_code}}"},
+                "items_path": "$.data.records[*]",
+            },
+            "filter_match_rules": {
+                "strategy": "ALL_MATCH",
+                "predicates": [
+                    {
+                        "item_field": "$.userQuery",
+                        "equals_turn_field": "query",
+                        "normalize": "trim",
+                    }
+                ],
+            },
+            "detail_step": {
+                "method": "GET",
+                "path": "/detail",
+                "query_params": {"traceId": "{{matched.traceId}}"},
+                "field_mapping": {"model_thinking": "$.data.thinking"},
+            },
+        }
+    }
+
+
+def _p11_ctx(client: httpx.AsyncClient, turns: int) -> TelemetryCollectContext:
+    return TelemetryCollectContext(
+        execution_id=1,
+        trace_uid="trace",
+        project_id=1,
+        session_id="sess",
+        started_at=now(),
+        finished_at=now(),
+        hook_variables={},
+        request_variables={},
+        binding_config={"agent_code": "bill-qa"},
+        provider_config={},
+        turns=tuple(
+            TurnInputSnapshot(
+                turn_index=index,
+                query=f"q{index}",
+                final_answer=f"a{index}",
+                session_id="sess",
+                started_at=now(),
+                finished_at=now(),
+            )
+            for index in range(1, turns + 1)
+        ),
+        http_client=client,
+    )
+
+
+async def test_p1_2_async_detail_partial_failure_keeps_successful_patches() -> None:
+    from billing_qa.services.telemetry.generic_http import GenericHttpTelemetryProvider
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/list":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "records": [
+                            {"traceId": "t1", "userQuery": "q1"},
+                            {"traceId": "t2", "userQuery": "q2"},
+                            {"traceId": "t3", "userQuery": "q3"},
+                        ]
+                    }
+                },
+            )
+        trace_id = request.url.params.get("traceId")
+        if trace_id == "t3":
+            return httpx.Response(404, json={"error": "not found"})
+        return httpx.Response(
+            200, json={"data": {"thinking": f"thinking-{trace_id}"}}
+        )
+
+    provider = GenericHttpTelemetryProvider(_p11_async_config())
+    async with httpx.AsyncClient(
+        base_url="https://telemetry.internal/",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        result = await provider.collect_turns_async(_p11_ctx(client, 3))
+
+    assert result.status == "RETRY_LATER"
+    # 前 2 轮成功轨道必须保留，第 3 轮失败不丢弃已有成果
+    assert [patch.turn_index for patch in result.patches] == [1, 2]
+    assert result.patches[0].tracks["detail_async"].model_thinking == "thinking-t1"
+    assert result.patches[1].tracks["detail_async"].model_thinking == "thinking-t2"
+    assert result.meta is not None
+    assert result.meta["turn_errors"][0]["turn_index"] == 3
+
+
+# ---------------------------------------------------------------------- #
+# 9) P1-3：冷盘尺寸预算——超大 raw_payload/rows 截断后仍可解压读取
+# ---------------------------------------------------------------------- #
+async def test_p1_3_oversized_telemetry_truncated_but_trace_readable(
+    monkeypatch, tmp_path
+) -> None:
+    from billing_qa.services.storage.trace_store import (
+        TraceFileStore,
+        trim_telemetry_payload,
+    )
+    from billing_qa.services.telemetry.generic_http import GenericHttpTelemetryProvider
+
+    # 单轨 raw_payload 硬预算：超限替换为截断摘要
+    monkeypatch.setattr("billing_qa.core.config.settings.trace_telemetry_track_raw_bytes", 1024)
+    provider = GenericHttpTelemetryProvider({})
+    bounded = provider._bounded_raw_payload({"blob": "x" * 5000})
+    assert bounded["_truncated"] is True
+    assert bounded["_original_bytes"] > 1024
+
+    # rows 冷盘安全截断：保留完整 row_count 并标注截断
+    monkeypatch.setattr("billing_qa.core.config.settings.trace_telemetry_max_rows", 2)
+    rows, row_count, truncated = provider._cap_rows([["r1"], ["r2"], ["r3"]])
+    assert rows == [["r1"], ["r2"]]
+    assert row_count == 3
+    assert truncated is True
+
+    # 总预算裁剪：主 Trace 字段保留，遥测大字段收敛
+    huge = {
+        "request_payload": {"query": "keep-me"},
+        "turns": {
+            "1": {
+                "telemetry_tracks": {
+                    "t": {
+                        "track_key": "t",
+                        "track_label": "T",
+                        "raw_payload": {"blob": "y" * 200000},
+                    }
+                }
+            }
+        },
+    }
+    trimmed = trim_telemetry_payload(huge, 20000)
+    assert trimmed["request_payload"] == {"query": "keep-me"}
+    assert trimmed["turns"]["1"]["telemetry_tracks"]["t"]["raw_payload"][
+        "_truncated"
+    ]
+
+    # 真正落盘 → 读取：解压上限内主轨迹与截断遥测均可用
+    monkeypatch.setattr("billing_qa.core.config.settings.trace_max_decompressed_bytes", 50000)
+    monkeypatch.setattr("billing_qa.core.config.settings.trace_storage_dir", str(tmp_path))
+    store = TraceFileStore()
+    project_id = 987654
+    execution_id = 987654321
+    ref = store.build_ref(project_id, execution_id, task_id=None)
+    try:
+        await store.save_execution_trace(
+            project_id=project_id,
+            execution_id=execution_id,
+            task_id=None,
+            payload={
+                "request_payload": {"query": "main-trace"},
+                "turns": {
+                    "1": {
+                        "query": "q1",
+                        "telemetry_tracks": {
+                            "t": {
+                                "track_key": "t",
+                                "track_label": "T",
+                                "raw_payload": {"blob": "z" * 200000},
+                                "data_queries": [
+                                    {
+                                        "seq": 1,
+                                        "engine": "SQL",
+                                        "tool_name": "sql",
+                                        "statement": "SELECT 1",
+                                        "rows": [["x"] * 10 for _ in range(500)],
+                                        "row_count": 500,
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                },
+            },
+            merge=False,
+        )
+        data = await store.read_execution_trace(project_id=project_id, ref=ref)
+    finally:
+        await store.delete_execution_trace(project_id=project_id, ref=ref)
+
+    assert data is not None
+    assert data["request_payload"] == {"query": "main-trace"}
+    assert data["turns"]["1"]["query"] == "q1"
+    track = data["turns"]["1"]["telemetry_tracks"]["t"]
+    assert track["raw_payload"]["_truncated"] is True
+
+
+# ---------------------------------------------------------------------- #
+# 10) P2-1：并发重入识别——attempts 变化后旧快照不得重复推进状态
+# ---------------------------------------------------------------------- #
+async def test_p2_1_commit_result_rejects_attempt_mismatch(stack) -> None:
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    execution_id = await _execute(stack, created)
+    try:
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            project = await db.get(Project, record.project_id)
+            result = TelemetryCollectResult.complete()
+            accepted = await _commit_result(
+                execution_id=execution_id,
+                project_id=int(record.project_id),
+                stage=record.project_stage,
+                domain_id=project.domain_id if project else None,
+                domain_code=None,
+                expected_reclaim_count=int(record.reclaim_count or 0),
+                expected_status=str(record.telemetry_status),
+                expected_attempts=int(record.telemetry_attempts or 0) + 1,
+                result=result,
+                provider_id=created["provider_id"],
+                trace_ref=record.trace_blob_ref,
+            )
+            assert accepted is False
+            refreshed = await db.get(ExecutionRecord, execution_id)
+            assert refreshed.telemetry_status == record.telemetry_status
+            assert int(refreshed.telemetry_attempts or 0) == int(
+                record.telemetry_attempts or 0
+            )
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 11) P2-2：绑定底座必须存在、启用且未弃用
+# ---------------------------------------------------------------------- #
+async def test_p2_2_environment_binding_requires_usable_provider() -> None:
+    from billing_qa.api.v1.environments import _assert_telemetry_provider_bindable
+    from billing_qa.core.exceptions import ValidationError
+
+    class _FakeDB:
+        def __init__(self, row: Any) -> None:
+            self._row = row
+
+        async def scalar(self, *_args: Any, **_kwargs: Any) -> Any:
+            return self._row
+
+    await _assert_telemetry_provider_bindable(_FakeDB(None), None)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        await _assert_telemetry_provider_bindable(_FakeDB(None), 7)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        await _assert_telemetry_provider_bindable(
+            _FakeDB((7, False, None)), 7  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValidationError):
+        await _assert_telemetry_provider_bindable(
+            _FakeDB((7, True, now())), 7  # type: ignore[arg-type]
+        )
+    await _assert_telemetry_provider_bindable(
+        _FakeDB((7, True, None)), 7  # type: ignore[arg-type]
+    )
+
+
+# ---------------------------------------------------------------------- #
+# 12) P2-13：plugins 目录自动发现（新建文件 + 装饰器即生效）
+# ---------------------------------------------------------------------- #
+async def test_p2_13_plugin_directory_autodiscovery(
+    monkeypatch, tmp_path
+) -> None:
+    import importlib
+    import sys
+
+    from billing_qa.services.telemetry import plugins as plugins_pkg
+    from billing_qa.services.telemetry.registry import (
+        _PROVIDERS,
+        get_provider_class,
+    )
+
+    plugin_dir = tmp_path / "plugins"
+    plugin_dir.mkdir()
+    (plugin_dir / "demo_plugin.py").write_text(
+        "from billing_qa.services.telemetry.registry import register_telemetry_provider\n"
+        "\n"
+        "@register_telemetry_provider\n"
+        "class DemoPlugin:\n"
+        "    provider_type = 'DEMO_AUTOLOAD'\n"
+        "    display_name = 'demo'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(plugins_pkg, "__path__", [str(plugin_dir)])
+    monkeypatch.setattr(plugins_pkg, "_loaded", False)
+    module_name = f"{plugins_pkg.__name__}.demo_plugin"
+    try:
+        plugins_pkg.load_plugins()
+        assert get_provider_class("DEMO_AUTOLOAD") is not None
+    finally:
+        _PROVIDERS.pop("DEMO_AUTOLOAD", None)
+        sys.modules.pop(module_name, None)
+        importlib.invalidate_caches()
+
+
+# ---------------------------------------------------------------------- #
+# 13) P2-8：auth_config 列表元素递归保留脱敏占位符原密文
+# ---------------------------------------------------------------------- #
+async def test_p2_8_encrypt_auth_config_list_recursion_preserves_secret() -> None:
+    from billing_qa.api.v1.telemetry_providers import _encrypt_auth_config
+    from billing_qa.services.telemetry.client import decode_auth_config
+
+    stored = _encrypt_auth_config(
+        {"accounts": [{"token": "REAL-LIST-SECRET"}, {"token": "SECOND"}]}
+    )
+    updated = _encrypt_auth_config(
+        {"accounts": [{"token": "***"}, {"token": "SECOND-NEW"}]},
+        existing=stored,
+    )
+    decoded = decode_auth_config(updated)
+    assert decoded["accounts"][0]["token"] == "REAL-LIST-SECRET"
+    assert decoded["accounts"][1]["token"] == "SECOND-NEW"

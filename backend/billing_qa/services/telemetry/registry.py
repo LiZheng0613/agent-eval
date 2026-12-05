@@ -62,7 +62,15 @@ def _ensure_builtin_registered() -> None:
     _PROVIDERS.setdefault(str(cls.provider_type), cls)
 
 
+def _discover_plugins() -> None:
+    # P2-13：自动发现 plugins/ 目录下声明的插件，文档指引「新建文件即生效」。
+    from billing_qa.services.telemetry import plugins
+
+    plugins.load_plugins()
+
+
 _ensure_builtin_registered()
+_discover_plugins()
 
 
 __all__ = [

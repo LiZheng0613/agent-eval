@@ -1445,9 +1445,12 @@ class CaseExecutor:
             return
         binding = dict(getattr(ctx.env, "telemetry_binding", None) or {})
         provider_row: TelemetryProvider | None = None
+        execution_row: ExecutionRecord | None = None
         try:
             async with SessionLocal() as db:
                 provider_row = await db.get(TelemetryProvider, int(provider_id))
+                # P2-4：阶段 A 上下文使用执行记录的真实时间窗与 trace_uid（而非临时 now()/""）。
+                execution_row = await db.get(ExecutionRecord, int(execution_id))
                 if provider_row is None or not bool(provider_row.is_active):
                     return
         except Exception:
@@ -1475,15 +1478,31 @@ class CaseExecutor:
                 session_id = str(record["session_id"])
                 break
         timeout = float(provider_row.sync_timeout_seconds or 3.0)
+        # P2-4：真实执行元数据；finished_at 在执行尚未收口时取当前时间点作为阶段 A 结束时刻。
+        real_started_at = (
+            execution_row.started_at
+            if execution_row is not None and execution_row.started_at is not None
+            else now()
+        )
+        real_finished_at = (
+            execution_row.finished_at
+            if execution_row is not None and execution_row.finished_at is not None
+            else now()
+        )
+        real_trace_uid = (
+            str(execution_row.trace_uid)
+            if execution_row is not None and execution_row.trace_uid
+            else ""
+        )
 
         def _context(client: Any) -> Any:
             return telemetry_runner.build_context(
                 execution_id=execution_id,
-                trace_uid="",
+                trace_uid=real_trace_uid,
                 project_id=int(project_id or 0),
                 session_id=session_id,
-                started_at=datetime.now(),
-                finished_at=datetime.now(),
+                started_at=real_started_at,
+                finished_at=real_finished_at,
                 hook_variables=adapter.hook_variables,
                 request_variables=snapshot.get("request_variables") or {},
                 binding_config=binding,

@@ -43,6 +43,7 @@ from billing_qa.db.base import now
 from billing_qa.db.session import get_db
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.task import BatchTask
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.test_case import TestCase
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.common import MessageResponse, Page
@@ -410,6 +411,7 @@ async def create_environment(
     if payload.pre_hooks is not None:
         data["pre_hooks"] = [item.model_dump() for item in payload.pre_hooks]
     await _assert_pre_hook_targets_allowed(data.get("pre_hooks"))
+    await _assert_telemetry_provider_bindable(db, data.get("telemetry_provider_id"))
     data["basic_auth"] = _encode_basic_auth(payload.basic_auth, None)
     data["mtls"] = _encode_mtls(payload.mtls, None)
     stage = current_project_stage_var.get()
@@ -477,6 +479,28 @@ def _effective_target_origins(
             if origin[1]:
                 origins.add(origin)
     return origins
+
+
+async def _assert_telemetry_provider_bindable(
+    db: AsyncSession, provider_id: int | None
+) -> None:
+    """P2-2：绑定底座前在当前 RLS 会话校验可见且处于可绑定状态（存在/启用/未弃用）。"""
+    if provider_id is None:
+        return
+    provider = await db.scalar(
+        select(
+            TelemetryProvider.id,
+            TelemetryProvider.is_active,
+            TelemetryProvider.deprecated_at,
+        ).where(TelemetryProvider.id == int(provider_id))
+    )
+    if provider is None:
+        raise ValidationError(f"遥测底座 {provider_id} 不存在或当前项目不可见")
+    _id, is_active, deprecated_at = provider
+    if not bool(is_active):
+        raise ValidationError(f"遥测底座 {provider_id} 已停用，不能绑定到环境")
+    if deprecated_at is not None:
+        raise ValidationError(f"遥测底座 {provider_id} 已弃用，不能绑定到环境")
 
 
 async def _assert_pre_hook_targets_allowed(pre_hooks: Any) -> None:
@@ -547,6 +571,8 @@ async def update_environment(
     if payload.pre_hooks is not None:
         data["pre_hooks"] = [item.model_dump() for item in payload.pre_hooks]
     await _assert_pre_hook_targets_allowed(data.get("pre_hooks", env.pre_hooks))
+    if "telemetry_provider_id" in data:
+        await _assert_telemetry_provider_bindable(db, data.get("telemetry_provider_id"))
     if not _can_reveal_env_secret(user, env):
         old_origins = _effective_target_origins(
             env.base_url, env.api_path, env.health_path, env.pre_hook, env.pre_hooks
