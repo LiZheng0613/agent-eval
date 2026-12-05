@@ -25,7 +25,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `ARCH-003` | [`003-mcp-integration.md`](architecture/003-mcp-integration.md) | Accepted | MCP Streamable HTTP 协议接入与 35 Tools / 9 Resources / 5 Prompts 编排（令牌权限以 `ARCH-001` 第 7 节为准） |
 | `ARCH-004` | [`004-data-retention-and-cleanup.md`](architecture/004-data-retention-and-cleanup.md) | Accepted | Trace（14 天）、执行记录与任务（30 天）及个人环境自动归档的保留期与异步清理架构 |
 | `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与轻量单机 K8s 快速上云基线（探针/摘流/JSON 日志/极简清单） |
-| `ARCH-006` | [`006-auth-pipeline-and-telemetry-extensibility.md`](architecture/006-auth-pipeline-and-telemetry-extensibility.md) | Proposed | 多步仿真鉴权链（账号级复用 + 独立会话）、双向 Cookie 注入与可插拔外部运行底座（`TelemetryProvider` SPI / 声明式采集器）调用链异步回填架构 |
+| `ARCH-006` | [`006-auth-pipeline-and-telemetry-extensibility.md`](architecture/006-auth-pipeline-and-telemetry-extensibility.md) | Proposed | 多步仿真鉴权链（每执行全隔离、不复用 Token）、双向 Cookie 注入与可插拔外部运行底座（`TelemetryProvider` SPI / 声明式采集器）调用链异步回填架构 |
 
 ---
 
