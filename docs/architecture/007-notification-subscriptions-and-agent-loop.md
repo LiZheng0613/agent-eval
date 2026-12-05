@@ -23,7 +23,7 @@ scope: Backend / Frontend / Notifications / WebSocket / Webhook & SPI Plugins / 
 
 ### 1.1 现有体系三大断点
 
-对照当前仓库实现（[`notifications.py`](../../backend/billing_qa/services/notifications.py)、[`ws.py`](../../backend/billing_qa/api/v1/ws.py)、[`mcp/server.py`](../../backend/billing_qa/mcp/server.py)、[`AppShell.vue`](../../frontend/src/components/AppShell.vue)），要实现**「小助手/个人端收订阅消息 → 手机端外部 Agent 调 MCP 操控」**存在三类结构性缺口：
+对照当前仓库实现（[`notifications.py`](../../backend/billing_qa/services/notifications/)、[`ws.py`](../../backend/billing_qa/api/v1/ws.py)、[`mcp/server.py`](../../backend/billing_qa/mcp/server.py)、[`AppShell.vue`](../../frontend/src/components/AppShell.vue)），要实现**「小助手/个人端收订阅消息 → 手机端外部 Agent 调 MCP 操控」**存在三类结构性缺口：
 
 1. **通知覆盖面窄且仅有被动拉取**：
    - 现有 `GET /api/v1/notifications` 仅从 `SysAuditLog` 投影少量账号/协作流水，且前端 [`AppShell.vue`](../../frontend/src/components/AppShell.vue#L103) 受限于 `audit:read`；
@@ -237,7 +237,7 @@ class BaseNotificationChannel(Protocol):
 | `PLATFORM` | `ops.worker_offline` | `ops:platform:read` | `PLATFORM` | `manage_ops_workers` |
 | `PLATFORM` | `admin.user_role_changed` / `admin.security_event` | `audit:read` | `PLATFORM` | `manage_access_and_audit` |
 
-> **兼容审计投影**：原 [`services/notifications.py`](../../backend/billing_qa/services/notifications.py) 中的 `user.*` / `role.*` / `case_promotion:*` / `case_transfer:*` / `prompt:*` / `asset:domain_*` 通知由业务操作同步调用 `emit_notification_event` 写入统一事件表；对于尚未改造的历史审计条目，允许在迁移期保留只读兜底或通过统一发射器完全替代，彻底消除两套通知数据源割裂。
+> **兼容审计投影**：原 [`services/notifications.py`](../../backend/billing_qa/services/notifications/) 中的 `user.*` / `role.*` / `case_promotion:*` / `case_transfer:*` / `prompt:*` / `asset:domain_*` 通知由业务操作同步调用 `emit_notification_event` 写入统一事件表；对于尚未改造的历史审计条目，允许在迁移期保留只读兜底或通过统一发射器完全替代，彻底消除两套通知数据源割裂。
 
 ### 4.3 扩展点 3：可插拔条件评估器（`conditions.py`）
 
@@ -311,7 +311,7 @@ class BaseNotificationChannel(Protocol):
 
 ## 6. 移动端 MCP 闭环补齐规范
 
-基于 [`ARCH-003`](003-mcp-integration.md) 的现有 35 个工具体系，补齐以下 **6 项**能力以打通手机端外部 Agent 全链路操控：
+基于 [`ARCH-003`](003-mcp-integration.md) 的现有 35 个工具体系，补齐以下 **6 项**能力（落地后共 **41 Tools / 11 Resources / 6 Prompts**）以打通手机端外部 Agent 全链路操控：
 
 ### 6.1 工具调用级 `project_id` / `project_code` 动态切换与身份自检
 

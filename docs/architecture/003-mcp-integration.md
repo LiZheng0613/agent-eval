@@ -11,7 +11,7 @@ scope: Backend / MCP / Security
 # ARCH-003：MCP 协议接入与工具编排架构设计
 
 > **传输协议**：MCP Streamable HTTP，`POST /mcp`，`stateless_http=True` + JSON 响应
-> **能力规模**：**35 Tools / 9 Resources / 5 Prompts**
+> **能力规模**：**41 Tools / 11 Resources / 6 Prompts**
 > **关联文档**：三类用户绑定型 MCP 令牌（`PROJECT` / `USER` / `GLOBAL`）的签发规则、实时权限交集与安全矩阵以 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节为单一真相源；多租户 RLS 与容器部署见 [`ARCH-002`](002-multi-tenant-and-container-architecture.md)。
 
 ---
