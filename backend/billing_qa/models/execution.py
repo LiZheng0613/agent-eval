@@ -57,6 +57,13 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
             "lease_until",
             postgresql_where=text("status = 'RUNNING'"),
         ),
+        # ARCH-006 §4.2：异步回填秒级扫描的极轻部分索引
+        Index(
+            "ix_execution_telemetry_due",
+            "telemetry_status",
+            "telemetry_next_retry_at",
+            postgresql_where=text("telemetry_status IN ('PENDING', 'PARTIAL')"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -147,6 +154,24 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
     )
     project_stage: Mapped[str | None] = mapped_column(
         String(16), comment="冗余项目阶段 DEV/QA，支持单表抢占免 JOIN"
+    )
+    # ---- ARCH-006 §4.2：外部调用链异步回填的 3 个极轻调度列（明细全入 .json.zst）----
+    telemetry_status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="NONE",
+        server_default="NONE",
+        comment="NONE / PENDING / PARTIAL / ENRICHED / FAILED",
+    )
+    telemetry_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="异步回填已尝试次数",
+    )
+    telemetry_next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="下一次异步回填时间"
     )
 
     turns: Mapped[list[TurnTrace]] = relationship(
