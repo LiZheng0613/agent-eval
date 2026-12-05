@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError } from '../api/client'
@@ -308,6 +308,7 @@ function resetEnvForm(): void {
     envForm.visibility = source?.visibility ?? (currentStage.value === 'QA' && canInProject('env:manage_shared') ? 'SHARED' : 'PERSONAL')
     envForm.allow_dev_debug = Boolean(source?.allow_dev_debug)
     envForm.share_template_in_domain = Boolean(source?.share_template_in_domain)
+  syncVisibilityFlags()
 envForm.headersText = prettyJson(source?.headers_template)
   envForm.bodyText = prettyJson(source?.body_template)
   envForm.extractorsText = prettyJson(source?.extractors)
@@ -329,6 +330,16 @@ envForm.headersText = prettyJson(source?.headers_template)
   previewResult.value = null
   previewError.value = ''
 }
+
+/** allow_dev_debug 仅对 QA 共享环境有意义：可见性切为 PERSONAL 时同步关闭，避免携带旧 true 触发后端 403。 */
+function syncVisibilityFlags(): void {
+  if (envForm.visibility !== 'SHARED') envForm.allow_dev_debug = false
+}
+
+watch(
+  () => envForm.visibility,
+  () => syncVisibilityFlags(),
+)
 
 async function readPemFile(
   event: Event,
@@ -568,7 +579,8 @@ async function submitEnv(): Promise<void> {
     verify_ssl: envForm.verify_ssl,
     is_active: envForm.is_active,
     // ARCH-001 §4.4：QA 共享环境可开启同域 DEV 单条调试代理；个人环境可共享为域协议模板
-    allow_dev_debug: envForm.allow_dev_debug,
+    // 个人环境一律提交 allow_dev_debug=false（与后端「切回 PERSONAL 强制关闭」一致）
+    allow_dev_debug: envForm.visibility === 'SHARED' ? envForm.allow_dev_debug : false,
     share_template_in_domain: envForm.share_template_in_domain,
     visibility: envForm.visibility,
     headers_template: headers,

@@ -13,7 +13,7 @@ import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationItem } from '../types'
 import { APP_NAME, buildDocumentTitle } from '../utils/branding'
 import { viewScopeKey as buildViewScopeKey } from '../utils/viewScope'
-import { projectNavPath } from '../utils/projectNav'
+import { projectCrumbPath, projectNavPath } from '../utils/projectNav'
 
 const route = useRoute()
 const router = useRouter()
@@ -332,11 +332,14 @@ const isWorkbench = computed(() => route.name === 'case-debug')
 
 // 面包屑：优先使用页面按数据注册的完整路径，否则用路由 meta 的父级 + 当前页标题。
 const breadcrumbs = computed<BreadcrumbItem[]>(() => {
-  if (breadcrumbStore.trail.length > 0) return breadcrumbStore.trail
   const parents = Array.isArray(route.meta.breadcrumb)
     ? (route.meta.breadcrumb as BreadcrumbItem[])
     : []
-  return [...parents, { label: pageTitle.value }]
+  const trail = breadcrumbStore.trail.length > 0 ? breadcrumbStore.trail : [...parents, { label: pageTitle.value }]
+  // 所有项目内面包屑链接显式携带当前 Tab 的 /p/:projectCode 前缀（禁止裸路径经 localStorage 重定向跨 Tab 串项目）
+  return trail.map((crumb) =>
+    crumb.to ? { ...crumb, to: projectCrumbPath(crumb.to, workspace.currentProject?.code) } : crumb,
+  )
 })
 
 function logout(): void {

@@ -452,8 +452,10 @@ async def update_environment(
 ) -> EnvironmentOut:
     env = await _get_env(db, env_id, user, write=True)
     data = payload.model_dump(exclude_unset=True)
-    _assert_cross_stage_flags(env, data, user)
+    # 先校验 / 归一化可见性翻转，再按翻转后的目标状态校验跨阶段开关：
+    # 否则「PERSONAL -> SHARED 且 allow_dev_debug=true」会按旧 PERSONAL 状态被误拦（审计尾项 FIX-07）
     _assert_visibility_transition(env, data, user)
+    _assert_cross_stage_flags(env, data, user)
     if "pre_hook" in data:
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
@@ -1010,9 +1012,14 @@ async def unarchive_environment(
 
 
 def _assert_cross_stage_flags(env: Environment, data: dict[str, Any], user: CurrentUser) -> None:
-    """``allow_dev_debug`` 仅 QA 共享环境维护者可开；``share_template_in_domain`` 仅本人个人环境可开。"""
+    """``allow_dev_debug`` 仅 QA 共享环境维护者可开；``share_template_in_domain`` 仅本人个人环境可开。
+
+    可见性以本次请求的**目标状态**（``data["visibility"]``，缺省沿用库中值）判断，
+    与同一次 PUT 内的 ``PERSONAL <-> SHARED`` 翻转保持一致。
+    """
+    target_visibility = data.get("visibility") or env.visibility
     if data.get("allow_dev_debug"):
-        if not (current_project_stage_var.get() == "QA" and env.visibility == "SHARED"):
+        if not (current_project_stage_var.get() == "QA" and target_visibility == "SHARED"):
             raise ForbiddenError("仅 QA 阶段的共享环境可以开启 allow_dev_debug（供同域 DEV 单条调试）")
         if "env:manage_shared" not in effective_permissions(user):
             raise ForbiddenError("开启 allow_dev_debug 需要 env:manage_shared 权限")

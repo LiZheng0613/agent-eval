@@ -92,7 +92,10 @@ async function load(): Promise<void> {
     memberList.value = memberRows
     roles.value = roleRows
     tokens.value = tokenRows
-    joinRequests.value = joins
+    // 待审申请默认选中申请角色：Vue 3 v-model 会忽略 option :selected，须显式初始化 approved_role_id（与 DomainsView 一致）
+    joinRequests.value = joins.map((item) =>
+      item.status === 'PENDING' ? { ...item, approved_role_id: item.approved_role_id ?? item.requested_role_id } : item,
+    )
     invites.value = inv
     addRoleId.value = roleRows.find((r) => r.code === 'PROJECT_RUNNER')?.id ?? roleRows[0]?.id ?? null
     inviteRoleId.value = roleRows.find((r) => r.code === 'PROJECT_VIEWER')?.id ?? roleRows[0]?.id ?? null
@@ -150,6 +153,8 @@ async function changeRole(memberId: number, roleId: number): Promise<void> {
     toast.success('成员角色已更新（降权会话立即失效）')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '更新角色失败')
+    // 后端 409 / 403 拒绝后重新拉取成员列表，使 <select> 回滚到已生效的角色而不是停留在未生效的新值
+    await load()
   }
 }
 

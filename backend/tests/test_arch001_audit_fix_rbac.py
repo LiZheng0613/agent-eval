@@ -593,3 +593,76 @@ async def test_fix02_rate_limit_consume_is_atomic() -> None:
     assert sum(1 for r in results if r) == 2
     assert await control_store.consume_rate_limit("pytest_atomic", None, limit=2, window_seconds=60) is True
     assert await control_store.consume_rate_limit("pytest_atomic", "other", limit=0, window_seconds=60) is True
+
+
+# =========================================================================== #
+# FIX-07（审计尾项）：单次 PUT「PERSONAL -> SHARED 且 allow_dev_debug=true」不得被误拦
+# =========================================================================== #
+async def test_fix07_single_put_personal_to_shared_with_allow_dev_debug(rbac_world: dict) -> None:
+    """QA 维护者（持 env:manage_shared）把本人 PERSONAL 环境在一次 PUT 内切为 SHARED 并开启 allow_dev_debug 应 200。
+
+    回归点：``_assert_cross_stage_flags`` 曾先于 ``_assert_visibility_transition`` 执行并按 *旧* 可见性
+    （PERSONAL）判定，导致合法的组合更新被 403 误拦；无 env:manage_shared 与 DEV 阶段仍必须 403。
+    """
+    sfx = uuid.uuid4().hex[:6]
+    maint_name, runner_name, dev_maint_name = f"fix07_qa_maint_{sfx}", f"fix07_qa_runner_{sfx}", f"fix07_dev_maint_{sfx}"
+    async with open_bypass_session() as db:
+        await _make_user(db, maint_name, project_memberships=(("ask-bill-qa", "PROJECT_MAINTAINER"),))
+        await _make_user(db, runner_name, project_memberships=(("ask-bill-qa", "PROJECT_RUNNER"),))
+        await _make_user(db, dev_maint_name, project_memberships=(("ask-bill-dev", "PROJECT_MAINTAINER"),))
+        ids = [
+            int((await db.execute(select(SysUser.id).where(SysUser.username == name))).scalar_one())
+            for name in (maint_name, runner_name, dev_maint_name)
+        ]
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        _, maint = await _login(client, maint_name)
+        _, runner = await _login(client, runner_name)
+        _, dev_maint = await _login(client, dev_maint_name)
+        maint = {**maint, "X-Project-Id": str(await _project_in(client, maint, "ask-bill-qa"))}
+        runner = {**runner, "X-Project-Id": maint["X-Project-Id"]}
+        dev_maint = {**dev_maint, "X-Project-Id": str(await _project_in(client, dev_maint, "ask-bill-dev"))}
+        created: list[int] = []
+        try:
+            base = {"code": f"FIX07-QA-{sfx}", "name": "fix07 personal", "base_url": "http://127.0.0.1:65531", "visibility": "PERSONAL"}
+            resp = await client.post("/environments", headers=maint, json=base)
+            assert resp.status_code == 200, resp.text
+            created.append(resp.json()["id"])
+            assert resp.json()["visibility"] == "PERSONAL" and resp.json()["allow_dev_debug"] is False
+
+            # 单次 PUT：PERSONAL -> SHARED 且同时开启 allow_dev_debug（维护者，QA 阶段）
+            resp = await client.put(f"/environments/{created[0]}", headers=maint, json={"visibility": "SHARED", "allow_dev_debug": True})
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["visibility"] == "SHARED" and body["allow_dev_debug"] is True
+            async with open_bypass_session() as db:
+                row = await db.get(Environment, created[0])
+                assert row.visibility == "SHARED" and row.allow_dev_debug is True and row.owner_user_id is None
+
+            # 反向：单次 PUT SHARED -> PERSONAL 时 allow_dev_debug 被强制关闭而不是 403
+            resp = await client.put(f"/environments/{created[0]}", headers=maint, json={"visibility": "PERSONAL"})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["visibility"] == "PERSONAL" and resp.json()["allow_dev_debug"] is False
+
+            # 无 env:manage_shared 的执行者：同样的组合更新仍被 403，且状态未变
+            resp = await client.post("/environments", headers=runner, json={**base, "code": f"FIX07-QA-R-{sfx}", "name": "fix07 runner"})
+            assert resp.status_code == 200, resp.text
+            created.append(resp.json()["id"])
+            resp = await client.put(f"/environments/{created[1]}", headers=runner, json={"visibility": "SHARED", "allow_dev_debug": True})
+            assert resp.status_code == 403, resp.text
+            async with open_bypass_session() as db:
+                row = await db.get(Environment, created[1])
+                assert row.visibility == "PERSONAL" and row.allow_dev_debug is False
+
+            # DEV 阶段：维护者即便切 SHARED 也不允许开启 allow_dev_debug
+            resp = await client.post("/environments", headers=dev_maint, json={**base, "code": f"FIX07-DEV-{sfx}", "name": "fix07 dev"})
+            assert resp.status_code == 200, resp.text
+            created.append(resp.json()["id"])
+            resp = await client.put(f"/environments/{created[2]}", headers=dev_maint, json={"visibility": "SHARED", "allow_dev_debug": True})
+            assert resp.status_code == 403, resp.text
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(Environment).where(Environment.id.in_(created)))
+                await db.commit()
+            await _purge_users(ids)

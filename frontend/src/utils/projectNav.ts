@@ -10,3 +10,16 @@ export function projectNavPath(itemPath: string, projectCode: string | null | un
   const suffix = itemPath.startsWith('/') ? itemPath : `/${itemPath}`
   return `/p/${projectCode}${suffix.replace(/\/$/, '')}`
 }
+
+/**
+ * 面包屑链接路径（ARCH-001 审计尾项 FIX-07）。
+ *
+ * 项目工作区下的裸路径（如 '/tasks'、'/cases/12'）显式拼接当前 Tab 的项目前缀，
+ * 禁止点击后落入 router.ts 的裸路径重定向、读取 localStorage「上次项目」跳到另一个 Tab 的项目。
+ * 已携带 /p/<code> 前缀或平台级 /admin 路径原样返回。
+ */
+export function projectCrumbPath(to: string, projectCode: string | null | undefined): string {
+  if (/^\/p\/[^/]+(\/|$)/.test(to)) return to
+  if (to === '/admin' || to.startsWith('/admin/')) return to
+  return projectNavPath(to, projectCode)
+}

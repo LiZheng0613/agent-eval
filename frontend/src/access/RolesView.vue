@@ -8,6 +8,7 @@ import AccessTabs from './AccessTabs.vue'
 import BaseModal from '../components/BaseModal.vue'
 import type { Permission, Role, RoleDetail } from '../types'
 import { usePermissions } from '../composables/usePermissions'
+import { filterPermissionCodesByScope, rolePermissionProgress } from '../utils/rolePermissionProgress'
 
 const toast = useToastStore()
 const { canPlatform } = usePermissions()
@@ -120,12 +121,13 @@ const hasUnsavedChanges = computed(() => {
   return false
 })
 
-const totalSelected = computed(() => selectedCodes.value.length)
+// ARCH-001 尾项：分子取「已选权限 ∩ 当前 scope 权限」；仅 SYSTEM_ADMIN（持全平台全量权限）按全量统计，
+// 保证 分子 <= 分母、进度环 <= 100%（修复超管显示 50+/11、>400%）
 const progress = computed(() =>
-  scopedPermissions.value.length
-    ? Math.round((selectedCodes.value.length / scopedPermissions.value.length) * 100)
-    : 0
+  rolePermissionProgress(selectedCodes.value, permissions.value, selectedScope.value, { isAdmin: isAdminRole.value }),
 )
+const totalSelected = computed(() => progress.value.selected)
+const progressTotal = computed(() => progress.value.total)
 const isDomainRole = computed(() => selectedScope.value === 'DOMAIN')
 const devRoleId = ref<number | null>(null)
 const qaRoleId = ref<number | null>(null)
@@ -242,12 +244,14 @@ function openCreate(scope: RoleScope): void {
 function copyRole(): void {
   if (!selectedRole.value) return
   createMode.value = 'copy'
+  const scope = selectedScope.value
   createForm.value = {
-    scope: selectedScope.value,
+    scope,
     code: `${selectedRole.value.code}_COPY`,
     name: `${selectedRole.value.name}（副本）`,
     description: selectedRole.value.description ?? '',
-    permission_codes: [...selectedRole.value.permission_codes],
+    // 仅保留属于副本作用域的权限码：复制 SYSTEM_ADMIN 生成 PLATFORM 角色时不得携带跨作用域权限（后端 422）
+    permission_codes: filterPermissionCodesByScope(selectedRole.value.permission_codes, permissions.value, scope),
     dev_role_id: selectedRole.value.dev_role_id ?? null,
     qa_role_id: selectedRole.value.qa_role_id ?? null,
   }
@@ -267,11 +271,13 @@ async function submitCreate(): Promise<void> {
   }
   saving.value = true
   try {
+    // 提交前再次按表单作用域裁剪，杜绝任何跨作用域权限码进入创建请求
+    const permissionCodes = filterPermissionCodesByScope(createForm.value.permission_codes, permissions.value, createForm.value.scope)
     await api.roles.create({
       code: createForm.value.code.trim(),
       name: createForm.value.name.trim(),
       description: createForm.value.description.trim() || null,
-      permission_codes: createForm.value.permission_codes,
+      permission_codes: permissionCodes,
       scope: createForm.value.scope,
       dev_role_id: createForm.value.scope === 'DOMAIN' ? createForm.value.dev_role_id : null,
       qa_role_id: createForm.value.scope === 'DOMAIN' ? createForm.value.qa_role_id : null,
@@ -408,7 +414,7 @@ onMounted(async () => {
         <span class="relative text-[8.5px] font-bold text-indigo-700">{{ progress }}%</span>
       </div>
       <div class="text-right">
-        <p class="text-[13px] font-semibold text-ink">{{ totalSelected }} / {{ scopedPermissions.length }}</p>
+        <p class="text-[13px] font-semibold text-ink">{{ totalSelected }} / {{ progressTotal }}</p>
         <p class="text-[8.5px] text-slate-400">已授权 / 全部权限</p>
       </div>
     </div>

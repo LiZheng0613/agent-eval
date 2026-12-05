@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 
-import { projectNavPath } from '../../src/utils/projectNav.ts'
+import { projectCrumbPath, projectNavPath } from '../../src/utils/projectNav.ts'
+import { filterPermissionCodesByScope, rolePermissionProgress } from '../../src/utils/rolePermissionProgress.ts'
 import { firstAccessiblePath } from '../../src/utils/accessibleRoute.ts'
 
 const root = fileURLToPath(new URL('../../src/', import.meta.url))
@@ -176,7 +177,9 @@ test('P1：OpsView / SettingsView 为 DataSources、Capabilities、Models 补齐
 test('P1：RolesView 锁定角色只读、分母使用 scopedPermissions、派生角色变更计入未保存', () => {
   const roles = read('access/RolesView.vue')
   assert.match(roles, /const isReadOnly = computed\(\(\) => isLockedRole\.value \|\| !canWriteRole\.value\)/)
-  assert.match(roles, /\{\{ totalSelected \}\} \/ \{\{ scopedPermissions\.length \}\}/)
+  // 分母由 rolePermissionProgress 按作用域对齐给出（普通角色 = scopedPermissions.length，超管 = 全量），见下方尾项用例
+  assert.match(roles, /rolePermissionProgress\(selectedCodes\.value, permissions\.value, selectedScope\.value, \{ isAdmin: isAdminRole\.value \}\)/)
+  assert.match(roles, /\{\{ totalSelected \}\} \/ \{\{ progressTotal \}\}/)
   assert.match(roles, /\(devRoleId\.value \?\? null\) !== \(selectedRole\.value\.dev_role_id \?\? null\)/)
   assert.match(roles, /\(qaRoleId\.value \?\? null\) !== \(selectedRole\.value\.qa_role_id \?\? null\)/)
 })
@@ -213,4 +216,104 @@ test('P1：DomainsView / ProjectSettingsView 待审批角色下拉默认选中�
   assert.match(settings, /approved_role_id: item\.approved_role_id \?\? item\.requested_role_id/)
   const changeRole = settings.slice(settings.indexOf('async function changeRole'), settings.indexOf('async function changeRole') + 900)
   assert.match(changeRole, /catch \(exc\) \{[\s\S]*?await load\(\)/)
+})
+
+// ------------------------------------------------------ 审计尾项 FIX-07 ----
+const SCOPE_OF = (scope: string, n: number, prefix: string) =>
+  Array.from({ length: n }, (_, i) => ({ code: `${prefix}:${i}`, name: `${prefix}#${i}`, module: prefix, scope }))
+
+test('尾项 1：角色权限计数分子 <= 分母——超管全量 100%，普通角色按当前 scope 交集统计不再超过 100%', () => {
+  // 平台 11 项 + 业务域 17 项 + 项目 27 项 = 全平台 55 项；SYSTEM_ADMIN 持全量 55 项
+  const permissions = [...SCOPE_OF('PLATFORM', 11, 'platform'), ...SCOPE_OF('DOMAIN', 17, 'domain'), ...SCOPE_OF('PROJECT', 27, 'project')]
+  const allCodes = permissions.map((item) => item.code)
+  // 修复前：55 / 11 → 500%
+  const admin = rolePermissionProgress(allCodes, permissions, 'PLATFORM', { isAdmin: true })
+  assert.deepEqual(admin, { selected: 55, total: 55, percent: 100 })
+  // 普通平台角色误带跨作用域权限码时按交集统计：仅计入 11 项平台权限中的 7 项
+  const mixed = [...allCodes.slice(0, 7), ...permissions.filter((item) => item.scope !== 'PLATFORM').map((item) => item.code)]
+  const member = rolePermissionProgress(mixed, permissions, 'PLATFORM', { isAdmin: false })
+  assert.deepEqual(member, { selected: 7, total: 11, percent: 64 })
+  assert.ok(member.selected <= member.total && member.percent <= 100)
+  // PROJECT scope 同理；空权限 / 空 scope 不产生 NaN，也不超过 100
+  assert.deepEqual(rolePermissionProgress([], permissions, 'PROJECT'), { selected: 0, total: 27, percent: 0 })
+  assert.deepEqual(rolePermissionProgress(['project:1'], permissions, 'DOMAIN'), { selected: 0, total: 17, percent: 0 })
+  assert.ok(rolePermissionProgress(allCodes, permissions, 'DOMAIN').percent <= 100)
+  // 未在权限表登记的脏码不计入分子
+  assert.equal(rolePermissionProgress(['ghost:1', 'platform:1'], permissions, 'PLATFORM').selected, 1)
+
+  const roles = read('access/RolesView.vue')
+  assert.match(roles, /rolePermissionProgress\(selectedCodes\.value, permissions\.value, selectedScope\.value, \{ isAdmin: isAdminRole\.value \}\)/)
+  assert.match(roles, /const totalSelected = computed\(\(\) => progress\.value\.selected\)/)
+  assert.match(roles, /const progressTotal = computed\(\(\) => progress\.value\.total\)/)
+  assert.doesNotMatch(roles, /const totalSelected = computed\(\(\) => selectedCodes\.value\.length\)/)
+})
+
+test('尾项 1：复制角色仅保留副本作用域内的权限码，复制 SYSTEM_ADMIN 生成 PLATFORM 角色不再跨作用域 422', () => {
+  const permissions = [...SCOPE_OF('PLATFORM', 11, 'platform'), ...SCOPE_OF('DOMAIN', 17, 'domain'), ...SCOPE_OF('PROJECT', 27, 'project')]
+  const allCodes = permissions.map((item) => item.code)
+  const copied = filterPermissionCodesByScope(allCodes, permissions, 'PLATFORM')
+  assert.equal(copied.length, 11)
+  assert.ok(copied.every((code) => code.startsWith('platform:')))
+  assert.deepEqual(filterPermissionCodesByScope(allCodes, permissions, 'DOMAIN').slice(0, 2), ['domain:0', 'domain:1'])
+  // 顺序保持、去重、丢弃未登记权限码
+  assert.deepEqual(filterPermissionCodesByScope(['project:3', 'project:1', 'project:3', 'ghost'], permissions, 'PROJECT'), ['project:3', 'project:1'])
+
+  const roles = read('access/RolesView.vue')
+  const copyRole = roles.slice(roles.indexOf('function copyRole'), roles.indexOf('function toggleCreateCode'))
+  assert.match(copyRole, /permission_codes: filterPermissionCodesByScope\(selectedRole\.value\.permission_codes, permissions\.value, scope\)/)
+  assert.doesNotMatch(copyRole, /permission_codes: \[\.\.\.selectedRole\.value\.permission_codes\]/)
+  // 提交创建前再按表单作用域裁剪一次
+  const submitCreate = roles.slice(roles.indexOf('async function submitCreate'), roles.indexOf('async function confirmDelete'))
+  assert.match(submitCreate, /const permissionCodes = filterPermissionCodesByScope\(createForm\.value\.permission_codes, permissions\.value, createForm\.value\.scope\)/)
+  assert.match(submitCreate, /permission_codes: permissionCodes,/)
+})
+
+test('尾项 2：面包屑链接显式拼接当前 Tab 项目前缀，不再经 router.ts 裸路径重定向读 localStorage 跨 Tab 串项目', () => {
+  assert.equal(projectCrumbPath('/tasks', 'ask-bill-qa'), '/p/ask-bill-qa/tasks')
+  assert.equal(projectCrumbPath('/cases/12', 'ask-bill-qa'), '/p/ask-bill-qa/cases/12')
+  assert.equal(projectCrumbPath('/', 'ask-bill-qa'), '/p/ask-bill-qa/dashboard')
+  // 已带项目前缀 / 平台级路径原样返回；无项目上下文保持原路径（由路由守卫决定去向）
+  assert.equal(projectCrumbPath('/p/ask-bill-dev/tasks', 'ask-bill-qa'), '/p/ask-bill-dev/tasks')
+  assert.equal(projectCrumbPath('/admin/users', 'ask-bill-qa'), '/admin/users')
+  assert.equal(projectCrumbPath('/admin', 'ask-bill-qa'), '/admin')
+  assert.equal(projectCrumbPath('/tasks', null), '/tasks')
+
+  const shell = read('components/AppShell.vue')
+  assert.match(shell, /import \{ projectCrumbPath, projectNavPath \} from '\.\.\/utils\/projectNav'/)
+  // 两种来源（breadcrumbStore.trail 与 route.meta.breadcrumb）都经过同一处前缀拼接
+  assert.match(
+    shell,
+    /const trail = breadcrumbStore\.trail\.length > 0 \? breadcrumbStore\.trail : \[\.\.\.parents, \{ label: pageTitle\.value \}\][\s\S]*?to: projectCrumbPath\(crumb\.to, workspace\.currentProject\?\.code\)/,
+  )
+  assert.doesNotMatch(shell, /if \(breadcrumbStore\.trail\.length > 0\) return breadcrumbStore\.trail/)
+  // 路由表中的面包屑父级仍是作用域内相对路径；AppShell 模板不得再出现裸 to="/cases" 等链接
+  assert.match(read('router.ts'), /breadcrumb: \[\{ label: '批量任务', to: '\/tasks' \}\]/)
+  assert.doesNotMatch(shell, /to="(\/cases|\/tasks|\/prompts|\/promotions|\/ops|\/settings\/project)"/)
+  // 兜底重定向仍只对「无项目上下文」的裸路径生效，且不会落到 /admin
+  const router = read('router.ts')
+  assert.match(router, /const code = localStorage\.getItem\('billing_qa_last_project'\)/)
+})
+
+test('尾项 3：SettingsView 可见性切为 PERSONAL 时同步关闭 allow_dev_debug，且个人环境提交恒为 false', () => {
+  const settings = read('views/SettingsView.vue')
+  assert.match(settings, /function syncVisibilityFlags\(\): void \{\s*if \(envForm\.visibility !== 'SHARED'\) envForm\.allow_dev_debug = false\s*\}/)
+  assert.match(settings, /watch\(\s*\(\) => envForm\.visibility,\s*\(\) => syncVisibilityFlags\(\),\s*\)/)
+  assert.match(settings, /allow_dev_debug: envForm\.visibility === 'SHARED' \? envForm\.allow_dev_debug : false,/)
+  assert.doesNotMatch(settings, /allow_dev_debug: envForm\.allow_dev_debug,/)
+})
+
+test('尾项 4：ProjectSettingsView 待审申请在 load 时初始化 approved_role_id，内联改角色失败后重载回滚', () => {
+  const settings = read('views/ProjectSettingsView.vue')
+  const loadFn = settings.slice(settings.indexOf('async function load'), settings.indexOf('async function saveConfig'))
+  assert.match(
+    loadFn,
+    /joinRequests\.value = joins\.map\(\(item\) =>\s*item\.status === 'PENDING' \? \{ \.\.\.item, approved_role_id: item\.approved_role_id \?\? item\.requested_role_id \} : item,?\s*\)/,
+  )
+  assert.doesNotMatch(loadFn, /joinRequests\.value = joins\s*$/m)
+  // 非 PENDING 记录不被改写；审批提交仍兜底回退到 requested_role_id
+  assert.match(settings, /approved_role_id: item\.approved_role_id \?\? item\.requested_role_id \}\)/)
+  const changeRole = settings.slice(settings.indexOf('async function changeRole'), settings.indexOf('async function removeMember'))
+  assert.match(changeRole, /catch \(exc\) \{\s*toast\.error\(exc instanceof ApiError \? exc\.message : '更新角色失败'\)\s*\/\/[^\n]*\n\s*await load\(\)\s*\}/)
+  // <select> 仍以 member.role_id 为唯一真值来源（回滚即生效）
+  assert.match(settings, /<select v-if="canMembers" class="input sm:max-w-\[150px\]" :value="member\.role_id" @change="changeRole\(member\.id, Number\(\(\$event\.target as HTMLSelectElement\)\.value\)\)"/)
 })
