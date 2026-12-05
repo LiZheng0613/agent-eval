@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -86,7 +86,7 @@ def test_task_create_accepts_timezone_and_iso_offset() -> None:
     with pytest.raises(ValidationError):
         TaskCreate(name="tz", schedule_type="DAILY", schedule_time="09:00", schedule_timezone="Nope/Nope")
     # 一次性定时：ISO-8601 带偏移被归一化为服务器本地 naive，且清空时区
-    future = datetime.now(timezone.utc) + timedelta(days=2)
+    future = datetime.now(UTC) + timedelta(days=2)
     one_shot = TaskCreate(
         name="once",
         schedule_type="SCHEDULED",

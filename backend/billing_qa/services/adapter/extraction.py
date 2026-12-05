@@ -41,7 +41,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -70,7 +70,7 @@ def clear_jsonpath_cache() -> None:
     compile_jsonpath.cache_clear()
 
 
-def document_weight(context: "ExtractionContext") -> int:
+def document_weight(context: ExtractionContext) -> int:
     """粗略估算提取文档的字节量（聚合文本 + 帧 JSON），用于决定是否卸载到线程池。"""
     size = len(context.content or "")
     if context.frames:
@@ -79,10 +79,8 @@ def document_weight(context: "ExtractionContext") -> int:
         except (TypeError, ValueError):
             size += 64 * len(context.frames)
     elif isinstance(context.payload, (dict, list)):
-        try:
+        with contextlib.suppress(TypeError, ValueError):
             size += len(json.dumps(context.payload, ensure_ascii=False, default=str))
-        except (TypeError, ValueError):
-            pass
     return size
 
 # 规格级允许的键

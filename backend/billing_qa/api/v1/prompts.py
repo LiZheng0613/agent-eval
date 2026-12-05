@@ -10,8 +10,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
-from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
-from billing_qa.services.asset_collaboration import AssetSpec, ensure_deletable_or_deprecate
+from billing_qa.api.v1.asset_collaboration_routes import (
+    decorate_collaboration,
+    register_collaboration_routes,
+)
 from billing_qa.core.asset_scope import (
     can_manage_domain_assets,
     resolve_default_prompt_by_type,
@@ -63,6 +65,7 @@ from billing_qa.schemas.prompt import (
     SandboxResponse,
 )
 from billing_qa.services.adapter.renderer import format_history, render_text
+from billing_qa.services.asset_collaboration import AssetSpec, ensure_deletable_or_deprecate
 from billing_qa.services.engine.judge import build_judge_variables
 from billing_qa.services.engine.self_check import build_self_check_variables
 from billing_qa.services.llm.client import LLMClient, ModelContext

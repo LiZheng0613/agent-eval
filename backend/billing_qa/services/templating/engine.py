@@ -62,9 +62,12 @@ class _TemplateBudgetError(ValueError):
 def _check_binop_operands(operator: str, left: Any, right: Any) -> None:
     """乘法：仅当一侧为序列 / 字符串时按长度预算拦截；幂运算：指数封顶。"""
     if operator == "**":
-        if isinstance(right, (int, float)) and not isinstance(right, bool):
-            if abs(right) > MAX_POW_EXPONENT:
-                raise _TemplateBudgetError(f"模板幂运算指数超过安全上限 ({MAX_POW_EXPONENT})")
+        if (
+            isinstance(right, (int, float))
+            and not isinstance(right, bool)
+            and abs(right) > MAX_POW_EXPONENT
+        ):
+            raise _TemplateBudgetError(f"模板幂运算指数超过安全上限 ({MAX_POW_EXPONENT})")
         return
     if operator != "*":
         return

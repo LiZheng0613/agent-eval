@@ -190,7 +190,12 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str],
     ARCH-001 §7：``bqb_pat_`` 为项目锁定 / 个人多项目令牌；``bqb_adm_`` 为超管全局令牌
     （仅当持有人仍是活跃 ``SYSTEM_ADMIN`` 时生效，降权 / 禁用立即 401）。
     """
-    from billing_qa.core.security import ADMIN_TOKEN_PREFIX, PAT_PREFIX, hash_api_token, pat_last_used_due
+    from billing_qa.core.security import (
+        ADMIN_TOKEN_PREFIX,
+        PAT_PREFIX,
+        hash_api_token,
+        pat_last_used_due,
+    )
     from billing_qa.db.base import now
     from billing_qa.db.session import SessionLocal
     from billing_qa.models.enums import UserStatus

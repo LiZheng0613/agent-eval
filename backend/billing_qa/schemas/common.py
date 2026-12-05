@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Generic, TypeVar
-
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-T = TypeVar("T")
 
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class Page(BaseModel, Generic[T]):
+class Page[T](BaseModel):
     items: list[T]
     total: int
     page: int = 1

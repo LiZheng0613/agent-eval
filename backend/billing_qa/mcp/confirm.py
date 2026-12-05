@@ -153,8 +153,8 @@ def confirmation_error(*, summary: str) -> BackendError:
 __all__ = [
     "CONFIRM_TTL_SECONDS",
     "confirm_fingerprint",
-    "consume_confirm_token",
     "confirmation_error",
+    "consume_confirm_token",
     "invalid_confirm_result",
     "issue_confirm_token",
 ]

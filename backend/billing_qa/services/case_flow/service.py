@@ -15,12 +15,11 @@ import uuid
 from datetime import timedelta
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-
-from fastapi import HTTPException
 
 from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.audit import write_audit
@@ -31,23 +30,19 @@ from billing_qa.core.context import (
     current_project_stage_var,
 )
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
-from billing_qa.core.project_scope import compute_project_permissions
-from billing_qa.core.secret_masker import mask_nested
-from billing_qa.models.candidate import Caliber
 from billing_qa.core.permissions import (
-    ALL_PERMISSION_CODES,
-    PAT_FORBIDDEN_PERMISSIONS,
     PermissionCode,
-    role_default_permissions,
 )
+from billing_qa.core.project_scope import compute_project_permissions
 from billing_qa.core.search import (
     json_array_keyword_condition,
     keyword_condition,
     split_keywords,
 )
+from billing_qa.core.secret_masker import mask_nested
 from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session
-from billing_qa.models.candidate import CaseCandidate
+from billing_qa.models.candidate import Caliber, CaseCandidate
 from billing_qa.models.capability import Capability
 from billing_qa.models.case_promotion import CasePromotion
 from billing_qa.models.enums import ExecutionStatus
@@ -56,8 +51,7 @@ from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.gold_query import GoldQuery
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.models.user import SysPermission, SysRole, sys_role_permission
-from billing_qa.models.workspace import AgentDomain, Project, ProjectMember
+from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.case_flow import (
     PromotionDetail,
     PromotionEvidenceTrace,
@@ -270,12 +264,12 @@ async def _collect_env_secret_values(db: AsyncSession) -> set[str]:
             .scalars()
             .all()
         )
-    except Exception:  # noqa: BLE001 - 脱敏辅助查询失败不阻断晋级
+    except Exception:
         return secret_values
     for env in rows:
         try:
             secret_values |= EnvContext.from_orm(env).secret_values
-        except Exception:  # noqa: BLE001 - 解密失败的环境跳过
+        except Exception:
             continue
     return secret_values
 

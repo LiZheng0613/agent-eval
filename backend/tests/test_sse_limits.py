@@ -86,7 +86,7 @@ async def test_normal_sse_stream_still_parses_across_chunk_boundaries() -> None:
     ).encode("utf-8")
     line = b"data: " + payload + b"\r\n"
     # 在多字节字符中间切开 chunk
-    cut = line.index("账".encode("utf-8")) + 1
+    cut = line.index("账".encode()) + 1
     chunks = [b": ping\n\n", line[:cut], line[cut:], b"\r\n", b"data: [DONE]\n\n"]
     result = await consume_sse(_FakeResponse(chunks), time.perf_counter())
     assert result.line_truncated is False
@@ -103,7 +103,7 @@ async def test_truncated_line_resets_decoder_before_next_line() -> None:
     oversized = (
         prefix
         + b"x" * (MAX_SSE_LINE_BYTES - len(prefix) - 1)
-        + "账".encode("utf-8")[:1]
+        + "账".encode()[:1]
         + b"x"
     )
     following = (

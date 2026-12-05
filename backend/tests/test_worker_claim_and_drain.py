@@ -1488,8 +1488,8 @@ def _outcome(status: str, *, score: float, judge_name: str) -> RunOutcome:
 
 
 async def _child_counts(execution_id: int) -> dict[str, int]:
-    from billing_qa.models.gold_query import FactResult
     from billing_qa.models.execution import JudgeResult, TurnTrace
+    from billing_qa.models.gold_query import FactResult
 
     async with open_bypass_session() as db:
         return {

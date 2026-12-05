@@ -16,14 +16,36 @@ from datetime import datetime, timedelta
 import httpx
 import pytest
 from sqlalchemy import delete, select
+from test_rbac_and_onboarding import (  # noqa: F401
+    PASSWORD,
+    _admin_headers,
+    _domain,
+    _get_role_id,
+    _login,
+    _make_user,
+    _project,
+    _role,
+    rbac_world,
+)
 
 from billing_qa.core.exceptions import ValidationError as Ve
-from billing_qa.core.permissions import ALL_PERMISSION_CODES, DOMAIN_ROLE_PERMISSIONS, PROJECT_ROLE_PERMISSIONS
+from billing_qa.core.permissions import (
+    ALL_PERMISSION_CODES,
+    DOMAIN_ROLE_PERMISSIONS,
+    PROJECT_ROLE_PERMISSIONS,
+)
 from billing_qa.db.migrations import BACKEND_ROOT
 from billing_qa.db.session import open_bypass_session
 from billing_qa.main import app
 from billing_qa.models.environment import Environment
-from billing_qa.models.user import SysAuditLog, SysPermission, SysRole, SysUser, sys_role_permission, sys_user_role
+from billing_qa.models.user import (
+    SysAuditLog,
+    SysPermission,
+    SysRole,
+    SysUser,
+    sys_role_permission,
+    sys_user_role,
+)
 from billing_qa.models.workspace import (
     AgentDomain,
     DomainMember,
@@ -33,7 +55,6 @@ from billing_qa.models.workspace import (
     ProjectMember,
     SysApiToken,
 )
-from test_rbac_and_onboarding import PASSWORD, _admin_headers, _domain, _get_role_id, _login, _make_user, _project, _role, rbac_world  # noqa: F401
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 
@@ -66,7 +87,7 @@ async def _purge_users(ids: list[int]) -> None:
 # =========================================================================== #
 # FIX-01
 # =========================================================================== #
-async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac_world: dict) -> None:
+async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac_world: dict) -> None:  # noqa: F811
     """P0-08b：同一用户可同时向同域 DEV 与 QA 提交 PENDING 入项申请，重复申请同一项目 409。"""
     sfx = uuid.uuid4().hex[:6]
     async with open_bypass_session() as db:
@@ -285,7 +306,7 @@ async def test_fix02_restricted_global_token_cannot_create_system_admin() -> Non
             await _purge_users([adm_id, *created_ids])
 
 
-async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_world: dict) -> None:
+async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_world: dict) -> None:  # noqa: F811
     """P0-07：PAT / MCP 令牌发起的写操作审计必须记录真实 actor_id / actor_username / token_id（绝非 anonymous）。"""
     from billing_qa.core.audit import match_mutation_rule
 
@@ -333,7 +354,7 @@ async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_worl
     assert match_mutation_rule("POST", "/maintenance/cleanup/run") == ("maintenance_run", "-", "maintenance.cleanup")
 
 
-async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict) -> None:
+async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict) -> None:  # noqa: F811
     """P1-3：bqb_pat_ 直调目录 / 申请 / 邀请码 / 新域注册 / 令牌接口一律 403。"""
     async with open_bypass_session() as db:
         bill_qa = (await _project(db, "ask-bill-qa")).id
@@ -378,7 +399,7 @@ def test_fix02_validate_scopes_rejects_forbidden_wildcards() -> None:
     assert validate_scopes(["user:*", "ops:*"], scope_type="GLOBAL") == ["ops:*", "user:*"]
 
 
-async def test_fix02_project_viewer_cannot_issue_or_use_user_pat(rbac_world: dict) -> None:
+async def test_fix02_project_viewer_cannot_issue_or_use_user_pat(rbac_world: dict) -> None:  # noqa: F811
     """P1-1：PROJECT_VIEWER 禁签 USER PAT；运行时 USER PAT 进入仅持 VIEWER 的项目 403。"""
     sfx = uuid.uuid4().hex[:6]
     async with open_bypass_session() as db:
@@ -420,7 +441,7 @@ async def test_fix02_project_viewer_cannot_issue_or_use_user_pat(rbac_world: dic
             await _purge_users([viewer_id, mixed_id])
 
 
-async def test_fix02_project_token_wildcard_overreach_and_expires_at(rbac_world: dict) -> None:
+async def test_fix02_project_token_wildcard_overreach_and_expires_at(rbac_world: dict) -> None:  # noqa: F811
     """P1-4 / P1-5：通配符展开后超范围 422；expires_at 透传落库；不存在项目 404（而非 500）。"""
     async with open_bypass_session() as db:
         bill_dev = (await _project(db, "ask-bill-dev")).id
@@ -598,7 +619,7 @@ async def test_fix02_rate_limit_consume_is_atomic() -> None:
 # =========================================================================== #
 # FIX-07（审计尾项）：单次 PUT「PERSONAL -> SHARED 且 allow_dev_debug=true」不得被误拦
 # =========================================================================== #
-async def test_fix07_single_put_personal_to_shared_with_allow_dev_debug(rbac_world: dict) -> None:
+async def test_fix07_single_put_personal_to_shared_with_allow_dev_debug(rbac_world: dict) -> None:  # noqa: F811
     """QA 维护者（持 env:manage_shared）把本人 PERSONAL 环境在一次 PUT 内切为 SHARED 并开启 allow_dev_debug 应 200。
 
     回归点：``_assert_cross_stage_flags`` 曾先于 ``_assert_visibility_transition`` 执行并按 *旧* 可见性

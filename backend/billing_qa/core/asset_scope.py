@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from datetime import time as dt_time
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from sqlalchemy import ColumnElement, Date, DateTime, Time, and_, case, false, or_, select
 from sqlalchemy import inspect as sa_inspect
@@ -37,8 +37,6 @@ from billing_qa.models.workspace import AgentDomain, DomainMember, Project, Proj
 
 AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
 VALID_SCOPES: frozenset[str] = frozenset({"STAGE", "DOMAIN", "PLATFORM"})
-
-AssetT = TypeVar("AssetT")
 
 #: 严禁写入缓存的明文字段（加密字段以 ``_encrypted`` 后缀保留密文）。
 _FORBIDDEN_CACHE_FIELDS: frozenset[str] = frozenset(
@@ -78,13 +76,13 @@ def _asset_to_dict(asset: Any) -> dict[str, Any]:
     return data
 
 
-def _asset_from_dict(
-    model: type[AssetT],
+def _asset_from_dict[T](
+    model: type[T],
     data: Any,
     *,
     project_id: int | None,
     domain_id: int | None,
-) -> AssetT | None:
+) -> T | None:
     """由缓存标量字典重构只读 ORM 实体（保持类型契约，不触发懒加载）。"""
     if not isinstance(data, dict):
         return None
@@ -175,7 +173,7 @@ class ScopeTarget:
     domain_id: int | None
     requires_bypass: bool = False
 
-    def apply(self, asset: AssetT) -> AssetT:
+    def apply[T](self, asset: T) -> T:
         asset.project_id = self.project_id  # type: ignore[attr-defined]
         asset.domain_id = self.domain_id  # type: ignore[attr-defined]
         return asset
@@ -501,16 +499,16 @@ def _l2_visibility_condition(
     return or_(*conditions)
 
 
-async def resolve_l2_by_code(
+async def resolve_l2_by_code[T](
     db: AsyncSession,
-    model: type[AssetT],
+    model: type[T],
     code_column: Any,
     code_value: str,
     *,
     project_id: int | None,
     domain_id: int | None,
     active_only: bool = True,
-) -> AssetT | None:
+) -> T | None:
     """按 code/key 解析唯一 L2 资产，严格遵循 STAGE > DOMAIN > PLATFORM。
 
     同优先级命中多条时取 ``id`` 最大者，避免 ``MultipleResultsFound``。
@@ -558,16 +556,16 @@ async def resolve_l2_by_code(
     return asset
 
 
-async def resolve_l2_map_by_codes(
+async def resolve_l2_map_by_codes[T](
     db: AsyncSession,
-    model: type[AssetT],
+    model: type[T],
     code_column: Any,
     codes: Any,
     *,
     project_id: int | None,
     domain_id: int | None,
     active_only: bool = True,
-) -> dict[str, AssetT]:
+) -> dict[str, T]:
     """批量解析 code/key → L2 资产，按 STAGE > DOMAIN > PLATFORM 去重。
 
     逐 code 命中缓存；仅对未命中集合执行一次批量 DB 查询并回填。
@@ -579,7 +577,7 @@ async def resolve_l2_map_by_codes(
     epochs = (
         await _l2_epoch_token(project_id, domain_id) if cacheable else ""
     )
-    best: dict[str, AssetT] = {}
+    best: dict[str, T] = {}
     cache_keys: dict[str, str] = {}
     missing: set[str] = set()
     for code in sorted(wanted):

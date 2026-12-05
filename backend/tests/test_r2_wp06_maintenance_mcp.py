@@ -6,14 +6,12 @@
 from __future__ import annotations
 
 import asyncio
-import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-import httpx
 import pytest
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, select, text
 
 from billing_qa.core import audit as audit_module
 from billing_qa.core.audit import match_mutation_rule, record_cleanup_audit
@@ -22,8 +20,6 @@ from billing_qa.core.context import mcp_project_id_var
 from billing_qa.core.control_store import control_store
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.maintenance import MaintenanceRun
-from billing_qa.models.user import SysAuditLog
-from billing_qa.services.maintenance import cleanup as cleanup_module
 from billing_qa.services.maintenance.cleanup import (
     CLEANUP_LOCK_NAME,
     CleanupService,
@@ -368,9 +364,8 @@ async def test_reconcile_stale_maintenance_runs_marks_failed_when_unlocked() -> 
 
 
 def test_dispatcher_start_schedules_reconcile_and_cron_loop_covers_it() -> None:
-    from pathlib import Path
-
     import inspect
+    from pathlib import Path
 
     from billing_qa.services.maintenance.dispatcher import CleanupDispatcher
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,7 +33,13 @@ from billing_qa.core.authz import (
     require_permission,
 )
 from billing_qa.core.context import CurrentUser, current_project_stage_var, current_project_var
-from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from billing_qa.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    TargetApiError,
+    ValidationError,
+)
 from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed, assert_url_syntax
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.secret_masker import (
@@ -51,9 +57,12 @@ from billing_qa.models.workspace import Project
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.environment import EnvDebugChatRequest, EnvDebugChatResult, EnvironmentOut
 from billing_qa.services.adapter.renderer import format_history  # noqa: F401 - 保持与主模块一致的渲染依赖
-from billing_qa.services.adapter.session import init_session_id, resolve_session_mode, session_updates_from_response
+from billing_qa.services.adapter.session import (
+    init_session_id,
+    resolve_session_mode,
+    session_updates_from_response,
+)
 from billing_qa.services.adapter.target_api import EnvContext, TargetApiAdapter
-from billing_qa.core.exceptions import TargetApiError
 from billing_qa.services.capability.placeholders import redact_secrets
 
 router = APIRouter(
@@ -88,9 +97,13 @@ def _assert_cross_stage_flags(env: Environment, data: dict[str, Any], user: Curr
             raise ForbiddenError("仅 QA 阶段的共享环境可以开启 allow_dev_debug（供同域 DEV 单条调试）")
         if "env:manage_shared" not in effective_permissions(user):
             raise ForbiddenError("开启 allow_dev_debug 需要 env:manage_shared 权限")
-    if data.get("share_template_in_domain"):
-        if env.visibility == "PERSONAL" and env.owner_user_id != user.id and not is_platform_admin(user):
-            raise ForbiddenError("只能将本人创建的个人环境共享为域协议模板")
+    if (
+        data.get("share_template_in_domain")
+        and env.visibility == "PERSONAL"
+        and env.owner_user_id != user.id
+        and not is_platform_admin(user)
+    ):
+        raise ForbiddenError("只能将本人创建的个人环境共享为域协议模板")
 
 
 async def _sibling_projects(db: AsyncSession, domain_id: int, exclude_project_id: int) -> list[Project]:
@@ -242,7 +255,7 @@ async def domain_debug_chat(
     except TargetApiError as exc:
         ok = False
         message = str(exc)
-    except Exception as exc:  # noqa: BLE001 - 调试接口回显可读错误
+    except Exception as exc:
         ok = False
         message = f"{type(exc).__name__}: {exc}"
     finally:

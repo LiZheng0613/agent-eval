@@ -186,7 +186,6 @@ cleanup_dispatcher = CleanupDispatcher()
 # ---------------------------------------------------------------------- #
 async def _fallback_project_id() -> int:
     """平台级清理（project_id=None）的请求记录需要一个归属项目：取第一个启用项目。"""
-    from sqlalchemy import select
 
     from billing_qa.db.session import open_bypass_session
     from billing_qa.models.workspace import Project

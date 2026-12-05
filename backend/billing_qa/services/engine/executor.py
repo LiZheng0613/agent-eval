@@ -1542,8 +1542,12 @@ class CaseExecutor:
                     )
                 )
             await db.commit()
-            if str(record.source or "") != ExecutionSource.SANDBOX.value:
-                project_id = int(record.project_id) if record.project_id else None
+            if str(getattr(record, "source", "") or "") != ExecutionSource.SANDBOX.value:
+                project_id = (
+                    int(record.project_id)
+                    if getattr(record, "project_id", None)
+                    else None
+                )
                 if project_id is not None:
                     await read_cache.bump_epoch("stats_p", project_id)
                 await read_cache.bump_epoch("overview", "global")

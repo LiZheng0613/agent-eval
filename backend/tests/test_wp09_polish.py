@@ -46,7 +46,7 @@ async def test_environment_orm_indexes_match_database() -> None:
     from sqlalchemy.engine import make_url
 
     url = make_url(settings.sync_database_url).set(drivername="postgresql")
-    async with open_bypass_session() as db:
+    async with open_bypass_session():
         orm_index_names = {index.name for index in Environment.__table__.indexes}
     with psycopg.connect(url.render_as_string(hide_password=False), connect_timeout=5) as conn, conn.cursor() as cur:
         cur.execute(

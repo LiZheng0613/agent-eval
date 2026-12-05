@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
+from jsonpath_ng.exceptions import JsonPathParserError
 
 from billing_qa.core.config import settings
 from billing_qa.core.exceptions import AppError
@@ -19,7 +18,11 @@ from billing_qa.models.enums import ModelConnectionType
 from billing_qa.services.adapter import extractor as extractor_module
 from billing_qa.services.adapter.extraction import compile_jsonpath, document_weight
 from billing_qa.services.engine import error_policy
-from billing_qa.services.engine.error_policy import ERROR_KIND_BUSINESS, ERROR_KIND_LLM, classify_exception
+from billing_qa.services.engine.error_policy import (
+    ERROR_KIND_BUSINESS,
+    ERROR_KIND_LLM,
+    classify_exception,
+)
 from billing_qa.services.llm import client as client_module
 from billing_qa.services.llm.client import (
     LLMCircuitOpenError,
@@ -461,7 +464,7 @@ def test_compile_jsonpath_caches_parsed_expressions() -> None:
     assert info.hits == 1 and info.misses == 1
     # 非法表达式每次都抛错且不缓存（两次失败尝试各计一次 miss）
     for _ in range(2):
-        with pytest.raises(Exception):
+        with pytest.raises(JsonPathParserError):
             compile_jsonpath("$[[bad", extended=True)
     assert compile_jsonpath.cache_info().misses == 3
     assert compile_jsonpath.cache_info().currsize == 1
@@ -567,7 +570,7 @@ async def test_extract_response_large_document_extracts_simple_paths() -> None:
 )
 def test_ssrf_entry_points_still_guard_and_never_follow_redirects(relative: str, field: str) -> None:
     source = (BACKEND / relative).read_text(encoding="utf-8")
-    assert f'assert_url_allowed(' in source and f'"{field}"' in source
+    assert 'assert_url_allowed(' in source and f'"{field}"' in source
     assert "follow_redirects=True" not in source
     # 该文件内每个 httpx.AsyncClient( 都显式禁止跟随重定向
     client_source = source if "httpx.AsyncClient(" in source else (BACKEND / "services/llm/client.py").read_text(encoding="utf-8")

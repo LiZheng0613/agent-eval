@@ -235,7 +235,7 @@ def test_release_sh_rollback_has_schema_preflight() -> None:
     external = re.search(
         r'if \[\[ "\$\{EXTERNAL_DB\}" == "true" \]\]; then(.*?)\n    else',
         preflight,
-        re.S,
+        re.DOTALL,
     )
     assert external, "external-db 回滚预检分支缺失"
     external_block = external.group(1)

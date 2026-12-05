@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime
 
 import httpx
 import pytest
@@ -26,12 +25,11 @@ from billing_qa.models.capability import Capability, DataSource
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.model_config import ModelConfig
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
-from billing_qa.models.test_case import TestCase
+from billing_qa.models.test_case import TestCase, TestCaseRevision
 from billing_qa.models.user import SysAuditLog, SysRole, SysUser
 from billing_qa.models.workspace import Project, ProjectMember
 from billing_qa.services.capability.service import resolve_capability_source
 from billing_qa.services.revision.snapshot import build_snapshot
-from billing_qa.models.test_case import TestCaseRevision
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 PASSWORD = "Str0ng-Passw0rd!"
@@ -329,7 +327,7 @@ async def test_l2_fork_strips_secrets_and_publish_requires_domain_write(world: d
         resp = await client.put(f"/calibers/{forked_cal['id']}", headers=dev_maint, json={"definition": "口径定义 v2（DEV 调优）"})
         assert resp.status_code == 200, resp.text
         forked_cal_id = forked_cal["id"]
-        async with open_bypass_session() as db:
+        async with open_bypass_session():
             # 以 DEV 身份发布需要 domain:asset_write；改用 QA 维护者身份（持 QA 维护权限）发布同口径的阶段副本
             from_billing_qa = None
             _ = from_billing_qa
@@ -681,7 +679,7 @@ async def test_fix03_domain_debug_chat_redacts_base_url_and_hook_secrets(world: 
 # ARCH-001 审计修复回归：FIX-04（L2 全资产协作闭环）
 # --------------------------------------------------------------------------- #
 async def _make_prompt(db, *, code: str, name: str, project_id: int | None, domain_id: int | None, content: str, version: int = 1) -> int:
-    from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
+    from billing_qa.models.prompt_template import PromptTemplate
 
     template = PromptTemplate(code=code, name=name, template_type="USER_SIMULATOR", current_version=version, project_id=project_id, domain_id=domain_id, is_builtin=False, is_active=True)
     db.add(template)
@@ -692,7 +690,6 @@ async def _make_prompt(db, *, code: str, name: str, project_id: int | None, doma
 
 
 async def _prompt_versions(db, template_id: int) -> list[int]:
-    from billing_qa.models.prompt_template import PromptTemplateVersion
 
     return sorted((await db.execute(select(PromptTemplateVersion.version).where(PromptTemplateVersion.template_id == template_id))).scalars().all())
 
