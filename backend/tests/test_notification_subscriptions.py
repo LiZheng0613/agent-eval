@@ -1,0 +1,728 @@
+"""ARCH-007 通知订阅、可插拔 SPI、PG 用户 RLS 与 Outbox 全量单测。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any, ClassVar
+
+import httpx
+import pytest
+from sqlalchemy import delete, select, text
+
+from billing_qa.core.context import user_context
+from billing_qa.core.crypto import decrypt_value
+from billing_qa.core.net_guard import SSRFBlockedError
+from billing_qa.core.security import hash_password
+from billing_qa.db.session import SessionLocal, open_bypass_session
+from billing_qa.models.notification import (
+    NotificationChannel,
+    NotificationDelivery,
+    NotificationEvent,
+    NotificationPreference,
+    NotificationSubscription,
+)
+from billing_qa.models.user import SysRole, SysUser, sys_user_role
+from billing_qa.models.workspace import Project, ProjectMember
+from billing_qa.services.auth.seed import sync_auth_seed
+from billing_qa.services.notifications import (
+    channel_catalog,
+    condition_catalog,
+    evaluate_conditions,
+    get_notification_channel,
+    register_condition,
+    register_notification_channel,
+)
+from billing_qa.services.notifications.channels.base import (
+    ChannelSendContext,
+    ChannelSendResult,
+)
+from billing_qa.services.notifications.dispatcher import (
+    _process_external,
+    recipient_config,
+)
+from billing_qa.services.notifications.emitter import emit_notification_event
+from billing_qa.services.notifications.matcher import in_quiet_hours
+
+pytestmark = [pytest.mark.postgres_rls]
+
+PASSWORD = "Str0ng-Passw0rd!"
+PROJECT_CODE = "ask-bill-dev"
+
+
+async def _project(db) -> Project:
+    return (
+        await db.execute(select(Project).where(Project.code == PROJECT_CODE))
+    ).scalar_one()
+
+
+async def _role(db, code: str) -> SysRole:
+    return (await db.execute(select(SysRole).where(SysRole.code == code))).scalar_one()
+
+
+async def _make_user(db, *, platform_role: str = "PLATFORM_MEMBER", project_role: str = "PROJECT_OWNER") -> SysUser:
+    suffix = uuid.uuid4().hex[:8]
+    user = SysUser(
+        username=f"notif_{suffix}",
+        username_lower=f"notif_{suffix}",
+        display_name=f"通知用户 {suffix}",
+        password_hash=hash_password(PASSWORD),
+        status="ACTIVE",
+        must_change_password=False,
+        token_version=1,
+    )
+    db.add(user)
+    await db.flush()
+    await db.execute(
+        sys_user_role.insert().values(
+            user_id=user.id, role_id=(await _role(db, platform_role)).id
+        )
+    )
+    project = await _project(db)
+    db.add(
+        ProjectMember(
+            project_id=project.id,
+            user_id=user.id,
+            role_id=(await _role(db, project_role)).id,
+        )
+    )
+    await db.flush()
+    return user
+
+
+async def _cleanup(user_ids: list[int], event_ids: list[int]) -> None:
+    async with open_bypass_session() as db:
+        if user_ids:
+            await db.execute(
+                delete(NotificationSubscription).where(
+                    NotificationSubscription.user_id.in_(user_ids)
+                )
+            )
+            await db.execute(
+                delete(NotificationChannel).where(
+                    NotificationChannel.user_id.in_(user_ids)
+                )
+            )
+            await db.execute(
+                delete(NotificationDelivery).where(
+                    NotificationDelivery.user_id.in_(user_ids)
+                )
+            )
+            await db.execute(
+                delete(NotificationPreference).where(
+                    NotificationPreference.user_id.in_(user_ids)
+                )
+            )
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id.in_(user_ids))
+            )
+            await db.execute(
+                delete(sys_user_role).where(sys_user_role.c.user_id.in_(user_ids))
+            )
+            await db.execute(delete(SysUser).where(SysUser.id.in_(user_ids)))
+        if event_ids:
+            await db.execute(
+                delete(NotificationEvent).where(NotificationEvent.id.in_(event_ids))
+            )
+        await db.commit()
+
+
+async def _delivery_kinds(user_id: int, event_id: int) -> set[str]:
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(NotificationDelivery.delivery_kind).where(
+                    NotificationDelivery.user_id == user_id,
+                    NotificationDelivery.event_id == event_id,
+                )
+            )
+        ).scalars().all()
+    return set(rows)
+
+
+# --------------------------------------------------------------------------- #
+# 1. 通道加密 / 掩码 / SSRF / HMAC
+# --------------------------------------------------------------------------- #
+def test_generic_webhook_encrypts_masks_and_blocks_ssrf() -> None:
+    from billing_qa.api.v1.notifications import (
+        _encrypt_config,
+        _mask_config,
+        _merge_plain_config,
+        _secret_keys,
+    )
+
+    plugin = get_notification_channel("GENERIC_WEBHOOK")
+    assert plugin is not None
+    secret_keys = _secret_keys(plugin.config_schema)
+    assert {"signing_secret", "bearer_token"} <= secret_keys
+
+    stored = _encrypt_config(
+        {
+            "url": "https://example.com/hook",
+            "signing_secret": "s3cr3t",
+            "bearer_token": "bqb_token",
+        },
+        secret_keys,
+    )
+    assert "signing_secret" not in stored
+    assert "bearer_token" not in stored
+    assert decrypt_value(stored["signing_secret_encrypted"]) == "s3cr3t"
+    assert decrypt_value(stored["bearer_token_encrypted"]) == "bqb_token"
+
+    masked = _mask_config(stored, secret_keys)
+    assert masked["signing_secret"] == "***"
+    assert masked["bearer_token"] == "***"
+    assert masked["url"] == "https://example.com/hook"
+
+    # 回显 *** 时保留原密文语义
+    merged = _merge_plain_config(stored, {"signing_secret": "***"})
+    assert merged["signing_secret"] == "s3cr3t"
+
+    with pytest.raises(SSRFBlockedError):
+        plugin.validate_config({"url": "http://169.254.169.254/latest/meta-data"})
+    with pytest.raises(SSRFBlockedError):
+        plugin.validate_config({"url": "http://10.0.0.1/hook"})
+
+
+def test_generic_webhook_hmac_signature_and_template(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["headers"] = dict(request.headers)
+        captured["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, json={"ok": True})
+
+    import asyncio
+
+    from billing_qa.services.notifications.channels import webhook as webhook_module
+    from billing_qa.services.notifications.channels.base import NotificationEventSnapshot
+
+    async def _allow(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(webhook_module, "assert_url_allowed", _allow)
+
+    plugin = get_notification_channel("GENERIC_WEBHOOK")
+    assert plugin is not None
+    ctx = ChannelSendContext(
+        event=NotificationEventSnapshot(
+            event_uid="evt_test",
+            event_type="task.failed",
+            category="TASK",
+            level="error",
+            title="回归失败",
+            message="项目 billing-qa 任务 #1 失败 6 条",
+            project_id=12,
+            project_code="billing-qa",
+            payload={"pass_rate": 88.0, "failed_count": 6},
+        ),
+        agent_hint={"project_id": 12, "suggested_tools": ["get_task_failures"]},
+        recipient_user_id=7,
+        recipient_username="alice",
+        channel_id=1,
+        channel_name="我的小助手",
+        config={
+            "url": "https://example.com/hook",
+            "method": "POST",
+            "signing_secret": "sec_123",
+            "body_template": {
+                "text": "{{ event.title }} / {{ agent_hint.project_id }}",
+            },
+        },
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    result = asyncio.run(plugin.send(ctx))
+    assert result.ok is True
+    assert "x-billingqa-signature" in captured["headers"]
+    assert captured["headers"]["x-billingqa-signature"].startswith("sha256=")
+    assert "x-billingqa-timestamp" in captured["headers"]
+    assert '"text"' in captured["body"]
+    assert "12" in captured["body"]
+
+
+# --------------------------------------------------------------------------- #
+# 2. SPI 扩展点：通道与条件
+# --------------------------------------------------------------------------- #
+def test_channel_and_condition_spi_registration() -> None:
+    assert any(item["channel_type"] == "GENERIC_WEBHOOK" for item in channel_catalog())
+
+    @register_notification_channel
+    class FakeChannel:
+        channel_type = "fake_internal"
+        display_name = "内网测试通道"
+        config_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
+
+        def validate_config(self, config: dict[str, Any]) -> dict[str, Any]:
+            return dict(config)
+
+        async def send(self, ctx: ChannelSendContext) -> ChannelSendResult:
+            return ChannelSendResult(ok=True)
+
+    assert get_notification_channel("fake_internal") is not None
+    assert any(item["channel_type"] == "fake_internal" for item in channel_catalog())
+
+    @register_condition
+    class MinP95Condition:
+        condition_key = "min_p95_ms_test"
+        display_name = "P95 时延高于"
+        value_schema: ClassVar[dict[str, Any]] = {"type": "number"}
+
+        def matches(self, event: Any, threshold: Any) -> bool:
+            return float((event.payload or {}).get("p95_ms") or 0) >= float(threshold)
+
+    assert any(item["condition_key"] == "min_p95_ms_test" for item in condition_catalog())
+    event = type("E", (), {"payload": {"p95_ms": 900}, "level": "warning"})()
+    assert evaluate_conditions({"min_p95_ms_test": 800}, event) is True
+    assert evaluate_conditions({"min_p95_ms_test": 1000}, event) is False
+
+
+# --------------------------------------------------------------------------- #
+# 3. 订阅矩阵 / 总开关 / 条件 / 免打扰 / 实时 RBAC
+# --------------------------------------------------------------------------- #
+async def test_matrix_preferences_conditions_and_rbac() -> None:
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user_a = await _make_user(db)
+        user_b = await _make_user(db)
+        db.add(NotificationPreference(user_id=user_a.id, inbox_enabled=True, websocket_enabled=True))
+        # B 显式只订阅 WebSocket
+        db.add(
+            NotificationSubscription(
+                user_id=user_b.id,
+                target_kind="WEBSOCKET",
+                event_type="task.*",
+                enabled=True,
+                scope_type="ALL_ACCESSIBLE",
+            )
+        )
+        await db.commit()
+        pid = project.id
+        ids = [user_a.id, user_b.id]
+
+    event_ids: list[int] = []
+    try:
+        event_id = await emit_notification_event(
+            "task.failed",
+            project_id=pid,
+            owner_user_id=ids[0],
+            resource_type="batch_task",
+            resource_id=1,
+            payload={"pass_rate": 80.0, "failed_count": 5, "total_cases": 25},
+        )
+        assert event_id is not None
+        event_ids.append(event_id)
+        assert await _delivery_kinds(ids[0], event_id) == {"INBOX", "WEBSOCKET"}
+        assert await _delivery_kinds(ids[1], event_id) == {"WEBSOCKET"}
+
+        # A 关闭 WebSocket 总开关 -> 仅站内
+        async with open_bypass_session() as db:
+            prefs = await db.get(NotificationPreference, ids[0])
+            assert prefs is not None
+            prefs.websocket_enabled = False
+            await db.commit()
+        event_id2 = await emit_notification_event(
+            "task.failed", project_id=pid, owner_user_id=ids[0], resource_id=2
+        )
+        assert event_id2 is not None
+        event_ids.append(event_id2)
+        assert await _delivery_kinds(ids[0], event_id2) == {"INBOX"}
+
+        # 条件不满足：通过率 80 >= 50 -> 无投递
+        async with open_bypass_session() as db:
+            prefs = await db.get(NotificationPreference, ids[0])
+            assert prefs is not None
+            prefs.inbox_enabled = False
+            prefs.websocket_enabled = False
+            db.add(
+                NotificationSubscription(
+                    user_id=ids[0],
+                    target_kind="INBOX",
+                    event_type="quality.*",
+                    enabled=True,
+                    scope_type="ALL_ACCESSIBLE",
+                    condition_config={"pass_rate_below": 50},
+                )
+            )
+            await db.commit()
+        event_id3 = await emit_notification_event(
+            "quality.pass_rate_drop",
+            project_id=pid,
+            owner_user_id=ids[0],
+            payload={"pass_rate": 80.0, "failed_count": 1, "total_cases": 10},
+        )
+        assert event_id3 is not None
+        event_ids.append(event_id3)
+        assert await _delivery_kinds(ids[0], event_id3) == set()
+    finally:
+        await _cleanup(ids, event_ids)
+
+
+async def test_quiet_hours_suppresses_all_targets() -> None:
+    assert in_quiet_hours({"start": "00:00", "end": "23:59"}) is True
+    assert in_quiet_hours({"start": "08:00", "end": "09:00"}, now=datetime(2026, 1, 1, 12, 0)) is False
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        db.add(
+            NotificationPreference(
+                user_id=user.id,
+                inbox_enabled=True,
+                websocket_enabled=True,
+                quiet_hours={"start": "00:00", "end": "23:59"},
+            )
+        )
+        await db.commit()
+        uid, pid = user.id, project.id
+    event_ids: list[int] = []
+    try:
+        event_id = await emit_notification_event(
+            "task.completed", project_id=pid, owner_user_id=uid
+        )
+        assert event_id is not None
+        event_ids.append(event_id)
+        assert await _delivery_kinds(uid, event_id) == set()
+    finally:
+        await _cleanup([uid], event_ids)
+
+
+# --------------------------------------------------------------------------- #
+# 4. 用户级 PG RLS 隔离
+# --------------------------------------------------------------------------- #
+async def test_user_owned_tables_rls_isolation() -> None:
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user_a = await _make_user(db)
+        user_b = await _make_user(db)
+        db.add(NotificationPreference(user_id=user_a.id, inbox_enabled=True))
+        db.add(NotificationPreference(user_id=user_b.id, inbox_enabled=False))
+        await db.commit()
+        a_id, b_id = user_a.id, user_b.id
+
+    try:
+        with user_context(a_id):
+            async with SessionLocal() as db:
+                rows = (
+                    await db.execute(
+                        select(NotificationPreference.user_id).where(
+                            NotificationPreference.user_id.in_([a_id, b_id])
+                        )
+                    )
+                ).scalars().all()
+                assert list(rows) == [a_id]
+        with user_context(b_id):
+            async with SessionLocal() as db:
+                rows = (
+                    await db.execute(
+                        select(NotificationPreference.user_id).where(
+                            NotificationPreference.user_id.in_([a_id, b_id])
+                        )
+                    )
+                ).scalars().all()
+                assert list(rows) == [b_id]
+        # FORCE RLS 策略存在
+        async with open_bypass_session() as db:
+            policies = (
+                await db.execute(
+                    text(
+                        "SELECT tablename FROM pg_policies WHERE policyname = 'p_user_owned'"
+                    )
+                )
+            ).scalars().all()
+        assert {
+            "notification_preference",
+            "notification_channel",
+            "notification_subscription",
+            "notification_delivery",
+        } <= set(policies)
+    finally:
+        await _cleanup([a_id, b_id], [])
+
+
+# --------------------------------------------------------------------------- #
+# 5. WebSocket 核心行为：since_id 补推 / ack / websocket_enabled 抑制
+# --------------------------------------------------------------------------- #
+async def test_ws_increment_ack_and_switch_suppression() -> None:
+    from billing_qa.api.v1.ws import (
+        _notification_ack,
+        _notification_initial_frames,
+        _notification_ws_enabled,
+    )
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        db.add(
+            NotificationPreference(
+                user_id=user.id, inbox_enabled=True, websocket_enabled=True
+            )
+        )
+        await db.commit()
+        uid, pid = user.id, project.id
+    event_ids: list[int] = []
+    try:
+        event_id = await emit_notification_event(
+            "task.failed", project_id=pid, owner_user_id=uid
+        )
+        assert event_id is not None
+        event_ids.append(event_id)
+        async with open_bypass_session() as db:
+            delivery = (
+                await db.execute(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.user_id == uid,
+                        NotificationDelivery.delivery_kind == "INBOX",
+                    )
+                )
+            ).scalars().first()
+        assert delivery is not None
+        frames, unread = await _notification_initial_frames(uid, delivery.id - 1)
+        assert unread >= 1
+        assert any(frame["type"] == "notification.created" for frame in frames)
+
+        remaining = await _notification_ack(uid, delivery.id)
+        assert remaining == 0
+        frames_after, unread_after = await _notification_initial_frames(uid, delivery.id - 1)
+        assert frames_after == []
+        assert unread_after == 0
+
+        async with open_bypass_session() as db:
+            prefs = await db.get(NotificationPreference, uid)
+            assert prefs is not None
+            prefs.websocket_enabled = False
+            await db.commit()
+        assert await _notification_ws_enabled(uid) is False
+    finally:
+        await _cleanup([uid], event_ids)
+
+
+# --------------------------------------------------------------------------- #
+# 6. Outbox 指数退避与死信
+# --------------------------------------------------------------------------- #
+async def test_outbox_backoff_and_dead_letter(monkeypatch) -> None:
+    import billing_qa.services.notifications.dispatcher as dispatcher
+
+    class FailingChannel:
+        channel_type = "GENERIC_WEBHOOK"
+        display_name = "失败通道"
+        config_schema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
+
+        def __init__(self, retryable: bool) -> None:
+            self.retryable = retryable
+
+        def validate_config(self, config: dict[str, Any]) -> dict[str, Any]:
+            return dict(config)
+
+        async def send(self, ctx: ChannelSendContext) -> ChannelSendResult:
+            return ChannelSendResult(
+                ok=False, http_status=500, error_message="boom", retryable=self.retryable
+            )
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        channel = NotificationChannel(
+            user_id=user.id,
+            name="失败通道",
+            channel_type="GENERIC_WEBHOOK",
+            is_active=True,
+            config_json={"url": "https://example.com/hook"},
+        )
+        db.add(channel)
+        await db.flush()
+        event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="task.failed",
+            category="TASK",
+            level="error",
+            project_id=project.id,
+            title="失败",
+            message="失败",
+            agent_hint_json={},
+            dispatch_status="DISPATCHED",
+        )
+        db.add(event)
+        await db.flush()
+        delivery = NotificationDelivery(
+            event_id=event.id,
+            user_id=user.id,
+            delivery_kind="EXTERNAL",
+            channel_id=channel.id,
+            status="PENDING",
+            next_retry_at=datetime.now(),
+        )
+        db.add(delivery)
+        await db.commit()
+        delivery_id, uid, eid = delivery.id, user.id, event.id
+
+    try:
+        monkeypatch.setattr(
+            dispatcher, "get_notification_channel", lambda _t: FailingChannel(True)
+        )
+        async with httpx.AsyncClient() as client:
+            assert await _process_external(delivery_id, client) is False
+        async with open_bypass_session() as db:
+            row = await db.get(NotificationDelivery, delivery_id)
+            assert row is not None
+            assert row.status == "FAILED"
+            assert row.attempts == 1
+            assert row.next_retry_at is not None
+            assert row.next_retry_at > datetime.now()
+            row.status = "PENDING"
+            row.next_retry_at = datetime.now()
+            await db.commit()
+
+        monkeypatch.setattr(
+            dispatcher, "get_notification_channel", lambda _t: FailingChannel(False)
+        )
+        async with httpx.AsyncClient() as client:
+            assert await _process_external(delivery_id, client) is False
+        async with open_bypass_session() as db:
+            row = await db.get(NotificationDelivery, delivery_id)
+            assert row is not None
+            assert row.status == "DEAD"
+            assert row.next_retry_at is None
+    finally:
+        await _cleanup([uid], [eid])
+
+
+async def test_recipient_config_decrypts_encrypted_fields() -> None:
+    from billing_qa.core.crypto import encrypt_value
+
+    config = recipient_config(
+        {
+            "url": "https://example.com/hook",
+            "signing_secret_encrypted": encrypt_value("secret"),
+        }
+    )
+    assert config["signing_secret"] == "secret"
+    assert config["url"] == "https://example.com/hook"
+
+
+# --------------------------------------------------------------------------- #
+# 7. REST API：偏好 / 通道加密回显 / 订阅矩阵 / 目录 / 投递记录
+# --------------------------------------------------------------------------- #
+async def test_notification_rest_api_personal_center_flow() -> None:
+    import httpx
+
+    from billing_qa.main import app
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        await db.commit()
+        uid, username = user.id, user.username
+    channel_id: int | None = None
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login", json={"username": username, "password": PASSWORD}
+                )
+                assert login.status_code == 200, login.text
+                headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+                inbox = await client.get("/notifications", headers=headers)
+                assert inbox.status_code == 200, inbox.text
+                assert inbox.json()["items"] == []
+                assert inbox.json()["unread_count"] == 0
+
+                prefs = await client.put(
+                    "/notifications/preferences",
+                    headers=headers,
+                    json={
+                        "inbox_enabled": True,
+                        "websocket_enabled": False,
+                        "external_push_enabled": True,
+                        "quiet_hours": {"start": "22:00", "end": "08:00"},
+                    },
+                )
+                assert prefs.status_code == 200, prefs.text
+                assert prefs.json()["websocket_enabled"] is False
+
+                created = await client.post(
+                    "/notifications/channels",
+                    headers=headers,
+                    json={
+                        "name": "测试小助手",
+                        "channel_type": "GENERIC_WEBHOOK",
+                        "is_active": True,
+                        "config": {
+                            "url": "https://example.com/hook",
+                            "signing_secret": "s3cr3t",
+                        },
+                    },
+                )
+                assert created.status_code == 201, created.text
+                body = created.json()
+                channel_id = body["id"]
+                assert body["config"]["signing_secret"] == "***"
+                assert body["config"]["url"] == "https://example.com/hook"
+
+                updated = await client.patch(
+                    f"/notifications/channels/{channel_id}",
+                    headers=headers,
+                    json={"config": {"signing_secret": "***", "method": "PUT"}},
+                )
+                assert updated.status_code == 200, updated.text
+                assert updated.json()["config"]["signing_secret"] == "***"
+                assert updated.json()["config"]["method"] == "PUT"
+
+                matrix = await client.put(
+                    "/notifications/subscriptions/matrix",
+                    headers=headers,
+                    json={
+                        "replace": True,
+                        "rows": [
+                            {
+                                "target_kind": "INBOX",
+                                "event_type": "task.*",
+                                "enabled": True,
+                                "scope_type": "ALL_ACCESSIBLE",
+                            },
+                            {
+                                "target_kind": "CHANNEL",
+                                "channel_id": channel_id,
+                                "event_type": "task.failed",
+                                "enabled": True,
+                                "scope_type": "PROJECT",
+                                "condition_config": {"pass_rate_below": 95},
+                            },
+                        ],
+                    },
+                )
+                assert matrix.status_code == 200, matrix.text
+                assert len(matrix.json()) == 2
+
+                subs = await client.get("/notifications/subscriptions", headers=headers)
+                assert subs.status_code == 200
+                assert len(subs.json()) == 2
+
+                catalog = await client.get("/notifications/catalog", headers=headers)
+                assert catalog.status_code == 200
+                assert catalog.json()["groups"]
+                assert any(
+                    item["channel_type"] == "GENERIC_WEBHOOK"
+                    for item in catalog.json()["channels"]
+                )
+
+                deliveries = await client.get(
+                    "/notifications/deliveries", headers=headers
+                )
+                assert deliveries.status_code == 200
+                assert deliveries.json()["total"] == 0
+    finally:
+        if channel_id is not None:
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(NotificationChannel).where(NotificationChannel.id == channel_id)
+                )
+                await db.commit()
+        await _cleanup([uid], [])

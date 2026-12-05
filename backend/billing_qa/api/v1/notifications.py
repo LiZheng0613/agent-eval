@@ -1,35 +1,704 @@
-"""统一通知接口。"""
+"""ARCH-007 个人通知 REST API：收件箱、偏好、通道、订阅矩阵与投递记录。
+
+本路由不依赖项目上下文（个人主权能力）；所有服务层强制 ``user_id == current_user.id``，
+4 张用户私有表的 PostgreSQL FORCE RLS 提供第二道隔离防线。
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+import uuid
+from datetime import datetime
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import get_current_project, is_platform_admin
-from billing_qa.core.context import CurrentUser, current_domain_id_var, current_project_id_var
+from billing_qa.core.context import CurrentUser
+from billing_qa.core.crypto import encrypt_value
+from billing_qa.core.event_bus import event_bus
+from billing_qa.core.net_guard import safe_client_kwargs
+from billing_qa.core.permissions import PermissionCode
+from billing_qa.core.secret_masker import is_sensitive_key
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
-from billing_qa.schemas.notification import NotificationOut
-from billing_qa.services.notifications import list_notifications
-
-router = APIRouter(
-    prefix="/notifications",
-    tags=["通知"],
-    dependencies=[Depends(get_current_project)],
+from billing_qa.models.notification import (
+    NotificationChannel,
+    NotificationDelivery,
+    NotificationEvent,
+    NotificationPreference,
+    NotificationSubscription,
 )
+from billing_qa.schemas.notification import (
+    NotificationCatalogGroup,
+    NotificationCatalogOut,
+    NotificationChannelCreate,
+    NotificationChannelOut,
+    NotificationChannelTypeOut,
+    NotificationChannelUpdate,
+    NotificationConditionOut,
+    NotificationDeliveryLogOut,
+    NotificationDeliveryOut,
+    NotificationEventCatalogItem,
+    NotificationInboxOut,
+    NotificationMatrixUpdate,
+    NotificationPreferenceOut,
+    NotificationPreferenceUpdate,
+    NotificationSubscriptionOut,
+    NotificationTestResultOut,
+)
+from billing_qa.services.notifications.agent_hint import build_agent_hint
+from billing_qa.services.notifications.catalog import catalog_grouped
+from billing_qa.services.notifications.channels.base import (
+    ChannelSendContext,
+    NotificationEventSnapshot,
+)
+from billing_qa.services.notifications.channels.registry import (
+    channel_catalog,
+    get_notification_channel,
+)
+from billing_qa.services.notifications.conditions import condition_catalog
+from billing_qa.services.notifications.dispatcher import recipient_config
+
+router = APIRouter(prefix="/notifications", tags=["通知"])
+
+_MAX_LIMIT = 50
 
 
-@router.get("", response_model=list[NotificationOut], summary="统一通知列表")
-async def list_notifications_api(
-    limit: int = Query(default=5, ge=1, le=20),
-    include_platform: bool = Query(default=False),
-    db: AsyncSession = Depends(get_db),
+def _has_permission(user: CurrentUser, code: str) -> bool:
+    if code in user.permissions or code in user.platform_permissions:
+        return True
+    scopes = user.token_scopes or frozenset()
+    if code in scopes:
+        return True
+    return any(scope.endswith(":*") and code.startswith(scope[:-1]) for scope in scopes)
+
+
+async def require_notification_read(
     user: CurrentUser = Depends(get_current_user),
-) -> list[NotificationOut]:
-    return await list_notifications(
-        db,
-        limit=limit,
-        project_id=current_project_id_var.get(),
-        domain_id=current_domain_id_var.get(),
-        include_platform=bool(include_platform and is_platform_admin(user)),
+) -> CurrentUser:
+    # 全员个人主权能力：登录用户默认可查看本人收件箱；PAT 仍需显式 notification:read scope。
+    if user.is_pat and not _has_permission(user, PermissionCode.NOTIFICATION_READ.value):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "令牌缺少 notification:read scope")
+    return user
+
+
+async def require_notification_subscribe(
+    user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    if not _has_permission(user, PermissionCode.NOTIFICATION_SUBSCRIBE_SELF.value):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "没有管理本人通知订阅的权限")
+    return user
+
+
+# --------------------------------------------------------------------------- #
+# 配置加解密 / 掩码
+# --------------------------------------------------------------------------- #
+def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
+    keys: set[str] = set()
+    properties = dict((config_schema or {}).get("properties") or {})
+    for key, schema in properties.items():
+        if bool((schema or {}).get("x-secret")) or is_sensitive_key(key):
+            keys.add(str(key))
+    return keys
+
+
+def _mask_config(config_json: dict[str, Any] | None, secret_keys: set[str]) -> dict[str, Any]:
+    masked: dict[str, Any] = {}
+    for key, value in dict(config_json or {}).items():
+        if key.endswith("_encrypted"):
+            masked[key[: -len("_encrypted")]] = "***"
+        elif key in secret_keys:
+            masked[key] = "***"
+        else:
+            masked[key] = value
+    return masked
+
+
+def _encrypt_config(config: dict[str, Any], secret_keys: set[str]) -> dict[str, Any]:
+    stored: dict[str, Any] = {}
+    for key, value in config.items():
+        if key.endswith("_encrypted"):
+            stored[key] = value
+            continue
+        if key in secret_keys:
+            if isinstance(value, str) and value and value != "***":
+                stored[f"{key}_encrypted"] = encrypt_value(value)
+            continue
+        stored[key] = value
+    return stored
+
+
+def _merge_plain_config(
+    existing: dict[str, Any] | None, incoming: dict[str, Any]
+) -> dict[str, Any]:
+    merged = dict(recipient_config(existing))
+    for key, value in incoming.items():
+        if value == "***":
+            continue
+        merged[key] = value
+    return merged
+
+
+# --------------------------------------------------------------------------- #
+# 收件箱
+# --------------------------------------------------------------------------- #
+def _delivery_out(
+    delivery: NotificationDelivery, event: NotificationEvent
+) -> NotificationDeliveryOut:
+    return NotificationDeliveryOut(
+        id=delivery.id,
+        event_id=delivery.event_id,
+        delivery_kind=delivery.delivery_kind,  # type: ignore[arg-type]
+        status=delivery.status,
+        channel_id=delivery.channel_id,
+        title=event.title,
+        message=event.message,
+        level=event.level,  # type: ignore[arg-type]
+        category=event.category,
+        event_type=event.event_type,
+        project_id=event.project_id,
+        project_code=event.project_code,
+        domain_id=event.domain_id,
+        resource_type=event.resource_type,
+        resource_id=event.resource_id,
+        actor_username=event.actor_username,
+        agent_hint=dict(event.agent_hint_json or {}),
+        payload=dict(event.payload_json or {}),
+        read_at=delivery.read_at,
+        sent_at=delivery.sent_at,
+        http_status=delivery.http_status,
+        error_message=delivery.error_message,
+        attempts=int(delivery.attempts or 0),
+        created_at=event.created_at,
+    )
+
+
+async def _unread_count(db: AsyncSession, user_id: int) -> int:
+    return int(
+        await db.scalar(
+            select(func.count(NotificationDelivery.id))
+            .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+            .where(
+                NotificationDelivery.user_id == user_id,
+                NotificationDelivery.delivery_kind == "INBOX",
+                NotificationDelivery.read_at.is_(None),
+            )
+        )
+        or 0
+    )
+
+
+@router.get("", response_model=NotificationInboxOut, summary="本人通知收件箱")
+async def list_notifications_api(
+    project_id: int | None = Query(default=None),
+    category: str | None = Query(default=None),
+    unread_only: bool = Query(default=False),
+    since_id: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=20, ge=1, le=_MAX_LIMIT),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> NotificationInboxOut:
+    conditions = [
+        NotificationDelivery.user_id == user.id,
+        NotificationDelivery.delivery_kind == "INBOX",
+        NotificationDelivery.status != "DEAD",
+    ]
+    if project_id is not None:
+        conditions.append(NotificationEvent.project_id == project_id)
+    if category:
+        conditions.append(NotificationEvent.category == str(category).upper())
+    if unread_only or since_id is not None:
+        conditions.append(NotificationDelivery.read_at.is_(None))
+    if since_id is not None:
+        conditions.append(NotificationDelivery.id > int(since_id))
+
+    order = (
+        NotificationDelivery.id.asc() if since_id is not None else NotificationDelivery.id.desc()
+    )
+    rows = (
+        await db.execute(
+            select(NotificationDelivery, NotificationEvent)
+            .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+            .where(*conditions)
+            .order_by(order)
+            .limit(limit)
+        )
+    ).all()
+    items = [_delivery_out(delivery, event) for delivery, event in rows]
+    return NotificationInboxOut(
+        items=items,
+        unread_count=await _unread_count(db, user.id),
+        since_id=since_id,
+    )
+
+
+@router.post("/{delivery_id}/read", summary="标记单条已读")
+async def mark_read(
+    delivery_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> dict[str, Any]:
+    row = (
+        await db.execute(
+            select(NotificationDelivery).where(
+                NotificationDelivery.id == delivery_id,
+                NotificationDelivery.user_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "通知不存在")
+    if row.read_at is None:
+        row.read_at = datetime.now()
+        await db.commit()
+    count = await _unread_count(db, user.id)
+    await event_bus.publish_notification(
+        user.id,
+        {
+            "type": "notification.read",
+            "data": {"delivery_id": delivery_id, "unread_count": count},
+        },
+    )
+    return {"ok": True, "delivery_id": delivery_id, "unread_count": count}
+
+
+@router.post("/read-all", summary="全部标记已读")
+async def mark_all_read(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> dict[str, Any]:
+    await db.execute(
+        update(NotificationDelivery)
+        .where(
+            NotificationDelivery.user_id == user.id,
+            NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.read_at.is_(None),
+        )
+        .values(read_at=datetime.now())
+    )
+    await db.commit()
+    await event_bus.publish_notification(
+        user.id,
+        {"type": "notification.read_all", "data": {"unread_count": 0}},
+    )
+    return {"ok": True, "unread_count": 0}
+
+
+# --------------------------------------------------------------------------- #
+# 目录 / 偏好
+# --------------------------------------------------------------------------- #
+@router.get("/catalog", response_model=NotificationCatalogOut, summary="通知目录与动态表单 Schema")
+async def notification_catalog(
+    user: CurrentUser = Depends(require_notification_read),
+) -> NotificationCatalogOut:
+    groups = [
+        NotificationCatalogGroup(
+            category=group["category"],
+            label=group["label"],
+            events=[NotificationEventCatalogItem(**item) for item in group["events"]],
+        )
+        for group in catalog_grouped()
+    ]
+    return NotificationCatalogOut(
+        groups=groups,
+        channels=[NotificationChannelTypeOut(**item) for item in channel_catalog()],
+        conditions=[NotificationConditionOut(**item) for item in condition_catalog()],
+        defaults=NotificationPreferenceOut(),
+    )
+
+
+@router.get("/preferences", response_model=NotificationPreferenceOut, summary="本人通知总开关")
+async def get_preferences(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> NotificationPreferenceOut:
+    row = await db.get(NotificationPreference, user.id)
+    if row is None:
+        return NotificationPreferenceOut()
+    return NotificationPreferenceOut(
+        inbox_enabled=bool(row.inbox_enabled),
+        websocket_enabled=bool(row.websocket_enabled),
+        external_push_enabled=bool(row.external_push_enabled),
+        quiet_hours=dict(row.quiet_hours or {}) or None,
+    )
+
+
+@router.put("/preferences", response_model=NotificationPreferenceOut, summary="更新本人通知总开关")
+async def update_preferences(
+    payload: NotificationPreferenceUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_subscribe),
+) -> NotificationPreferenceOut:
+    row = await db.get(NotificationPreference, user.id)
+    if row is None:
+        row = NotificationPreference(user_id=user.id)
+        db.add(row)
+    data = payload.model_dump(exclude_unset=True)
+    for field in ("inbox_enabled", "websocket_enabled", "external_push_enabled"):
+        if field in data and data[field] is not None:
+            setattr(row, field, bool(data[field]))
+    if "quiet_hours" in data:
+        row.quiet_hours = data["quiet_hours"]
+    await db.commit()
+    await db.refresh(row)
+    return NotificationPreferenceOut(
+        inbox_enabled=bool(row.inbox_enabled),
+        websocket_enabled=bool(row.websocket_enabled),
+        external_push_enabled=bool(row.external_push_enabled),
+        quiet_hours=dict(row.quiet_hours or {}) or None,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 外部通道
+# --------------------------------------------------------------------------- #
+def _channel_out(channel: NotificationChannel) -> NotificationChannelOut:
+    plugin = get_notification_channel(channel.channel_type)
+    secret_keys = _secret_keys(plugin.config_schema if plugin is not None else None)
+    return NotificationChannelOut(
+        id=channel.id,
+        name=channel.name,
+        channel_type=channel.channel_type,
+        is_active=bool(channel.is_active),
+        config=_mask_config(channel.config_json, secret_keys),
+        quiet_hours=dict(channel.quiet_hours or {}) or None,
+        last_test_at=channel.last_test_at,
+        last_test_status=channel.last_test_status,
+        last_error=channel.last_error,
+        created_at=channel.created_at,
+        updated_at=channel.updated_at,
+    )
+
+
+@router.get("/channels", response_model=list[NotificationChannelOut], summary="本人外部接收通道")
+async def list_channels(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> list[NotificationChannelOut]:
+    rows = (
+        await db.execute(
+            select(NotificationChannel)
+            .where(NotificationChannel.user_id == user.id)
+            .order_by(NotificationChannel.id.asc())
+        )
+    ).scalars().all()
+    return [_channel_out(item) for item in rows]
+
+
+@router.post(
+    "/channels",
+    response_model=NotificationChannelOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="新建外部接收通道",
+)
+async def create_channel(
+    payload: NotificationChannelCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_subscribe),
+) -> NotificationChannelOut:
+    plugin = get_notification_channel(payload.channel_type)
+    if plugin is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未注册的通道类型")
+    plain = _merge_plain_config(None, payload.config)
+    try:
+        plugin.validate_config(plain)
+    except Exception as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    secret_keys = _secret_keys(plugin.config_schema)
+    channel = NotificationChannel(
+        user_id=user.id,
+        name=payload.name,
+        channel_type=payload.channel_type,
+        is_active=bool(payload.is_active),
+        config_json=_encrypt_config(plain, secret_keys),
+        quiet_hours=payload.quiet_hours,
+    )
+    db.add(channel)
+    await db.commit()
+    await db.refresh(channel)
+    return _channel_out(channel)
+
+
+async def _owned_channel(
+    db: AsyncSession, user_id: int, channel_id: int
+) -> NotificationChannel:
+    channel = await db.get(NotificationChannel, channel_id)
+    if channel is None or int(channel.user_id) != int(user_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "通道不存在")
+    return channel
+
+
+@router.patch(
+    "/channels/{channel_id}", response_model=NotificationChannelOut, summary="更新外部接收通道"
+)
+async def update_channel(
+    channel_id: int,
+    payload: NotificationChannelUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_subscribe),
+) -> NotificationChannelOut:
+    channel = await _owned_channel(db, user.id, channel_id)
+    plugin = get_notification_channel(channel.channel_type)
+    if plugin is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "通道插件已不可用")
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("name") is not None:
+        channel.name = str(data["name"])
+    if data.get("is_active") is not None:
+        channel.is_active = bool(data["is_active"])
+    if data.get("quiet_hours") is not None:
+        channel.quiet_hours = data["quiet_hours"]
+    if data.get("config") is not None:
+        plain = _merge_plain_config(channel.config_json, data["config"])
+        try:
+            plugin.validate_config(plain)
+        except Exception as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        channel.config_json = _encrypt_config(plain, _secret_keys(plugin.config_schema))
+    await db.commit()
+    await db.refresh(channel)
+    return _channel_out(channel)
+
+
+@router.delete(
+    "/channels/{channel_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除外部接收通道",
+)
+async def delete_channel(
+    channel_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_subscribe),
+) -> None:
+    channel = await _owned_channel(db, user.id, channel_id)
+    await db.delete(channel)
+    await db.commit()
+
+
+@router.post(
+    "/channels/{channel_id}/test",
+    response_model=NotificationTestResultOut,
+    summary="测试外部通道连通性",
+)
+async def test_channel(
+    channel_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_subscribe),
+) -> NotificationTestResultOut:
+    channel = await _owned_channel(db, user.id, channel_id)
+    plugin = get_notification_channel(channel.channel_type)
+    if plugin is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "通道插件已不可用")
+    config = recipient_config(channel.config_json)
+    event_uid = f"evt_test_{uuid.uuid4().hex[:12]}"
+    snapshot = NotificationEventSnapshot(
+        event_uid=event_uid,
+        event_type="channel.test",
+        category="PLATFORM",
+        level="info",
+        title="通道连通性测试",
+        message="这是一条来自问账智能客服批量测试平台的通知通道测试消息。",
+        project_id=None,
+        project_code=None,
+        stage=None,
+        resource_type="notification_channel",
+        resource_id=str(channel.id),
+        actor_username=user.username,
+        payload={"test": True},
+        created_at=datetime.now(),
+    )
+    hint = build_agent_hint(
+        event_uid=event_uid,
+        event_type="channel.test",
+        resource_type="notification_channel",
+        resource_id=channel.id,
+        metrics={"test": True},
+        suggested_tools=(),
+        suggested_prompt=None,
+    )
+    ok = False
+    http_status: int | None = None
+    error_message: str | None = None
+    try:
+        config = plugin.validate_config(config)
+        async with httpx.AsyncClient(
+            **safe_client_kwargs(timeout=15.0)
+        ) as http_client:
+            result = await plugin.send(
+                ChannelSendContext(
+                    event=snapshot,
+                    agent_hint=hint,
+                    recipient_user_id=user.id,
+                    recipient_username=user.username,
+                    channel_id=int(channel.id),
+                    channel_name=channel.name,
+                    config=config,
+                    http_client=http_client,
+                    timeout_seconds=float(config.get("timeout_seconds") or 5.0),
+                )
+            )
+        ok = bool(result.ok)
+        http_status = result.http_status
+        error_message = result.error_message
+    except Exception as exc:
+        error_message = str(exc)
+    channel.last_test_at = datetime.now()
+    channel.last_test_status = "SUCCESS" if ok else "FAILED"
+    channel.last_error = None if ok else error_message
+    await db.commit()
+    return NotificationTestResultOut(
+        ok=ok,
+        http_status=http_status,
+        error_message=error_message,
+        last_test_at=channel.last_test_at,
+        last_test_status=channel.last_test_status,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 订阅矩阵
+# --------------------------------------------------------------------------- #
+def _subscription_out(row: NotificationSubscription) -> NotificationSubscriptionOut:
+    return NotificationSubscriptionOut(
+        id=row.id,
+        target_kind=row.target_kind,  # type: ignore[arg-type]
+        channel_id=row.channel_id,
+        event_type=row.event_type,
+        enabled=bool(row.enabled),
+        scope_type=row.scope_type,  # type: ignore[arg-type]
+        domain_id=row.domain_id,
+        project_id=row.project_id,
+        condition_config=dict(row.condition_config or {}) or None,
+    )
+
+
+@router.get(
+    "/subscriptions",
+    response_model=list[NotificationSubscriptionOut],
+    summary="本人订阅矩阵",
+)
+async def list_subscriptions(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> list[NotificationSubscriptionOut]:
+    rows = (
+        await db.execute(
+            select(NotificationSubscription)
+            .where(NotificationSubscription.user_id == user.id)
+            .order_by(NotificationSubscription.id.asc())
+        )
+    ).scalars().all()
+    return [_subscription_out(item) for item in rows]
+
+
+@router.put(
+    "/subscriptions/matrix",
+    response_model=list[NotificationSubscriptionOut],
+    summary="保存本人订阅矩阵",
+)
+async def upsert_matrix(
+    payload: NotificationMatrixUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_subscribe),
+) -> list[NotificationSubscriptionOut]:
+    channels = {
+        int(item.id): item
+        for item in (
+            await db.execute(
+                select(NotificationChannel).where(NotificationChannel.user_id == user.id)
+            )
+        ).scalars().all()
+    }
+    if payload.replace:
+        await db.execute(
+            delete(NotificationSubscription).where(
+                NotificationSubscription.user_id == user.id
+            )
+        )
+    seen: set[tuple[str, int, str]] = set()
+    for cell in payload.rows:
+        kind = cell.target_kind.upper()
+        if kind not in {"INBOX", "WEBSOCKET", "CHANNEL"}:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "非法投递目标")
+        if kind == "CHANNEL" and (
+            cell.channel_id is None or int(cell.channel_id) not in channels
+        ):
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, "外部通道不存在"
+            )
+        key = (kind, int(cell.channel_id or 0), cell.event_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        db.add(
+            NotificationSubscription(
+                user_id=user.id,
+                target_kind=kind,
+                channel_id=cell.channel_id,
+                event_type=cell.event_type,
+                enabled=bool(cell.enabled),
+                scope_type=cell.scope_type,
+                domain_id=cell.domain_id,
+                project_id=cell.project_id,
+                condition_config=cell.condition_config,
+            )
+        )
+    await db.commit()
+    rows = (
+        await db.execute(
+            select(NotificationSubscription)
+            .where(NotificationSubscription.user_id == user.id)
+            .order_by(NotificationSubscription.id.asc())
+        )
+    ).scalars().all()
+    return [_subscription_out(item) for item in rows]
+
+
+# --------------------------------------------------------------------------- #
+# 投递记录
+# --------------------------------------------------------------------------- #
+@router.get(
+    "/deliveries",
+    response_model=NotificationDeliveryLogOut,
+    summary="本人外部投递记录",
+)
+async def list_deliveries(
+    delivery_kind: str = Query(default="EXTERNAL"),
+    delivery_status: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=_MAX_LIMIT),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_notification_read),
+) -> NotificationDeliveryLogOut:
+    conditions = [
+        NotificationDelivery.user_id == user.id,
+        NotificationDelivery.delivery_kind == delivery_kind.upper(),
+    ]
+    if delivery_status:
+        conditions.append(NotificationDelivery.status == delivery_status.upper())
+    total = int(
+        await db.scalar(
+            select(func.count(NotificationDelivery.id))
+            .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+            .where(*conditions)
+        )
+        or 0
+    )
+    rows = (
+        await db.execute(
+            select(NotificationDelivery, NotificationEvent)
+            .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+            .where(*conditions)
+            .order_by(NotificationDelivery.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    return NotificationDeliveryLogOut(
+        items=[_delivery_out(delivery, event) for delivery, event in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
     )

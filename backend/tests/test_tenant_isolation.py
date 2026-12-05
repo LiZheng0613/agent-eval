@@ -29,10 +29,14 @@ from billing_qa.db.session import SessionLocal, engine
 from billing_qa.main import app
 from billing_qa.models.enums import UserStatus
 from billing_qa.models.environment import Environment
+from billing_qa.models.notification import (
+    NotificationDelivery,
+    NotificationEvent,
+)
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
-from billing_qa.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
+from billing_qa.models.user import SysRole, SysUser, sys_user_role
 from billing_qa.models.workspace import Project, ProjectMember, SysApiToken
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
@@ -785,27 +789,42 @@ async def test_notifications_hide_platform_admin_events(
     platform_resource = f"platform-only-{suffix}"
     project_resource = f"project-only-{suffix}"
     async with _bypass_db() as db:
-        db.add_all(
-            [
-                SysAuditLog(
-                    project_id=None,
-                    domain_id=None,
-                    actor_username="admin",
-                    action="user.create",
-                    resource="user",
-                    resource_id=platform_resource,
-                ),
-                SysAuditLog(
-                    project_id=project_a,
-                    domain_id=tenant_fixture.get("domain_id"),
-                    actor_username="member",
-                    action="prompt:publish_domain",
-                    resource="prompt_template",
-                    resource_id=project_resource,
-                ),
-            ]
+        platform_event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="admin.user_role_changed",
+            category="PLATFORM",
+            level="info",
+            project_id=None,
+            title="平台级账号变更",
+            message="仅平台管理员可见",
+            resource_type="user",
+            resource_id=platform_resource,
+            dispatch_status="DISPATCHED",
+        )
+        project_event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="prompt.publish_domain",
+            category="ASSET",
+            level="info",
+            project_id=project_a,
+            title="项目级 Prompt 发布",
+            message="当前项目成员可见",
+            resource_type="prompt_template",
+            resource_id=project_resource,
+            dispatch_status="DISPATCHED",
+        )
+        db.add_all([platform_event, project_event])
+        await db.flush()
+        db.add(
+            NotificationDelivery(
+                event_id=project_event.id,
+                user_id=tenant_fixture["user_id"],
+                delivery_kind="INBOX",
+                status="SENT",
+            )
         )
         await db.commit()
+        event_ids = [platform_event.id, project_event.id]
     try:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
@@ -822,16 +841,18 @@ async def test_notifications_hide_platform_admin_events(
                     "/notifications", headers=headers, params={"limit": 20}
                 )
                 assert resp.status_code == 200, resp.text
-                resource_ids = {row["resource_id"] for row in resp.json()}
+                rows = resp.json()["items"]
+                resource_ids = {row["resource_id"] for row in rows}
                 assert platform_resource not in resource_ids
                 assert project_resource in resource_ids
     finally:
         async with _bypass_db() as db:
             await db.execute(
-                delete(SysAuditLog).where(
-                    SysAuditLog.resource_id.in_(
-                        [platform_resource, project_resource]
-                    )
+                delete(NotificationDelivery).where(
+                    NotificationDelivery.event_id.in_(event_ids)
                 )
+            )
+            await db.execute(
+                delete(NotificationEvent).where(NotificationEvent.id.in_(event_ids))
             )
             await db.commit()
