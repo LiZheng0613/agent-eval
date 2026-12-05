@@ -81,6 +81,76 @@ RETRYABLE_STATUSES = set(EXECUTION_RETRYABLE_STATUSES)
 UNFINISHED_STATUSES = set(EXECUTION_UNFINISHED_STATUSES)
 
 
+async def emit_task_terminal_notification(task, metrics=None) -> None:
+    """ARCH-007：任务终态埋点（异常保护，绝不阻断调度器收口）。"""
+    try:
+        status = str(getattr(task, "status", "")).upper()
+        event_type = {
+            "COMPLETED": "task.completed",
+            "FAILED": "task.failed",
+            "ABORTED": "task.aborted",
+        }.get(status)
+        if event_type is None:
+            return
+        total = int(getattr(task, "total_cases", 0) or 0)
+        pass_count = int(getattr(task, "pass_count", 0) or 0)
+        fail_count = int(getattr(task, "fail_count", 0) or 0)
+        error_count = int(getattr(task, "error_count", 0) or 0)
+        metrics_rate = getattr(metrics, "pass_rate", None)
+        pass_rate = (
+            float(metrics_rate)
+            if metrics_rate is not None
+            else (round(pass_count / total * 100, 2) if total else 0.0)
+        )
+        payload = {
+            "task_code": getattr(task, "code", None),
+            "task_name": getattr(task, "name", None),
+            "status": status,
+            "total_cases": total,
+            "pass_count": pass_count,
+            "failed_count": fail_count,
+            "error_count": error_count,
+            "pass_rate": pass_rate,
+        }
+        level = {"COMPLETED": "success", "FAILED": "error", "ABORTED": "warning"}[status]
+        title = {
+            "COMPLETED": "批量任务完成",
+            "FAILED": "批量任务失败",
+            "ABORTED": "批量任务中止",
+        }[status]
+        message = (
+            f"任务 {getattr(task, 'code', task.id)}「{getattr(task, 'name', '')}」{title.replace('批量任务', '')}，"
+            f"通过率 {pass_rate}%（失败 {fail_count} / 共 {total}）"
+        )
+        from billing_qa.services.notifications.emitter import emit_notification_event
+
+        await emit_notification_event(
+            event_type,
+            project_id=getattr(task, "project_id", None),
+            actor_username=getattr(task, "created_by", None),
+            resource_type="batch_task",
+            resource_id=getattr(task, "id", None),
+            title=title,
+            message=message,
+            level=level,
+            payload=payload,
+        )
+        if status == "COMPLETED" and total > 0 and pass_rate < 95.0:
+            await emit_notification_event(
+                "quality.pass_rate_drop",
+                project_id=getattr(task, "project_id", None),
+                actor_username=getattr(task, "created_by", None),
+                resource_type="batch_task",
+                resource_id=getattr(task, "id", None),
+                title="任务通过率低于阈值",
+                message=message,
+                level="warning",
+                payload=payload,
+            )
+    except Exception:
+        logger.exception("任务终态通知埋点失败（已忽略）")
+
+
 class BatchScheduler:
     def __init__(self) -> None:
         self._workers: dict[int, asyncio.Task[None]] = {}
@@ -850,6 +920,7 @@ class BatchScheduler:
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
+                    await emit_task_terminal_notification(task, metrics)
                     await self._publish_aborted_executions(closed)
                     await self._publish_status(task)
                 # 落库完成后把控制面定稿为 ABORTED，避免 ABORTING 永久残留——
@@ -1255,6 +1326,7 @@ class BatchScheduler:
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
+                    await emit_task_terminal_notification(task, metrics)
                     await self._publish_aborted_executions(closed)
                     await control_store.set_state(task_id, ControlState.ABORTED.value)
                     await self._publish_status(task)
@@ -1282,6 +1354,7 @@ class BatchScheduler:
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
+                    await emit_task_terminal_notification(task, metrics)
                     await self._publish_aborted_executions(closed)
                     await control_store.set_state(
                         task_id,
@@ -1539,6 +1612,7 @@ class BatchScheduler:
                             if root_obj.id != task.id:
                                 root_to_publish = root_obj
                     await db.commit()
+                    await emit_task_terminal_notification(task, metrics)
                     await self._publish_aborted_executions(closed)
                     final_state = (
                         ControlState.ABORTED.value
@@ -1612,6 +1686,7 @@ class BatchScheduler:
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
+                    await emit_task_terminal_notification(task, metrics)
                     await self._publish_aborted_executions(closed)
                     await self._publish_status(task)
                     await control_store.set_state(task_id, final_err_state)

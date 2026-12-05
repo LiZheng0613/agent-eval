@@ -301,6 +301,33 @@ async def _commit_result(
         record.telemetry_attempts = attempts
         record.telemetry_next_retry_at = next_retry
         await db.commit()
+        if new_status == "FAILED":
+            try:
+                from billing_qa.services.notifications.emitter import (
+                    emit_notification_event,
+                )
+
+                await emit_notification_event(
+                    "telemetry.backfill_failed",
+                    project_id=project_id,
+                    domain_id=domain_id,
+                    stage=stage,
+                    resource_type="execution",
+                    resource_id=execution_id,
+                    title="Telemetry 回填失败",
+                    message=(
+                        f"执行 #{execution_id} 的外部调用链回填已达到最大重试，"
+                        f"已尝试 {attempts} 次"
+                    ),
+                    level="warning",
+                    payload={
+                        "execution_id": execution_id,
+                        "attempts": attempts,
+                        "provider_id": provider_id,
+                    },
+                )
+            except Exception:
+                logger.exception("Telemetry 回填失败通知埋点异常（已忽略）")
         if new_status in {"ENRICHED", "FAILED"}:
             # P1-05：阶段 B 已收敛，动态密钥旁路文件不再需要，立即删除。
             await trace_store.delete_execution_secrets(

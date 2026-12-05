@@ -30,6 +30,7 @@ from billing_qa.core.context import (
     current_project_stage_var,
 )
 from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import (
     PermissionCode,
 )
@@ -79,6 +80,8 @@ CASE_FLOW_PROMOTE_APPROVE = PermissionCode.CASE_FLOW_PROMOTE_APPROVE.value
 
 GATE3_WINDOW_DAYS = 14
 _SIMILAR_THRESHOLD = 0.62
+
+logger = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------- #
@@ -1936,6 +1939,44 @@ async def submit_promotion(
                     },
                 )
         await db.commit()
+        try:
+            from billing_qa.services.notifications.emitter import (
+                emit_notification_event,
+            )
+
+            for item in created:
+                if str(item.status) != "PENDING_REVIEW":
+                    continue
+                event_type = (
+                    "case_promotion.submitted"
+                    if item.direction == "DEV_TO_QA"
+                    else "case_transfer.submitted"
+                )
+                await emit_notification_event(
+                    event_type,
+                    project_id=item.target_project_id,
+                    domain_id=item.domain_id,
+                    actor=operator,
+                    resource_type="case_promotion",
+                    resource_id=item.id,
+                    title=(
+                        "收到用例晋级申请"
+                        if item.direction == "DEV_TO_QA"
+                        else "收到测试下发用例"
+                    ),
+                    message=(
+                        f"{operator.username} 提交了用例 {case.code} 的"
+                        f"{'晋级申请' if item.direction == 'DEV_TO_QA' else '下发流转'}"
+                    ),
+                    payload={
+                        "promotion_id": item.id,
+                        "direction": item.direction,
+                        "source_project_id": item.source_project_id,
+                        "target_project_id": item.target_project_id,
+                    },
+                )
+        except Exception:
+            logger.exception("用例流转提交通知埋点异常（已忽略）")
         return [PromotionOut.model_validate(item) for item in created]
 
 
@@ -2347,6 +2388,26 @@ async def _approve_qa_to_dev(
     if source_case is not None:
         source_case.updated_by = reviewer.username
     await db.commit()
+    try:
+        from billing_qa.services.notifications.emitter import emit_notification_event
+
+        await emit_notification_event(
+            "case_transfer.approved",
+            project_id=promotion.target_project_id,
+            domain_id=promotion.domain_id,
+            actor=reviewer,
+            resource_type="case_promotion",
+            resource_id=promotion.id,
+            title="测试下发用例已接收",
+            message=f"{reviewer.username} 已接收用例 {target_case.code} 的测试下发",
+            payload={
+                "promotion_id": promotion.id,
+                "direction": promotion.direction,
+                "target_case_id": target_case.id,
+            },
+        )
+    except Exception:
+        logger.exception("用例流转审批通知埋点异常（已忽略）")
     return PromotionOut.model_validate(promotion)
 
 
@@ -2590,6 +2651,28 @@ async def approve_promotion(
             detail=detail,
         )
         await db.commit()
+        try:
+            from billing_qa.services.notifications.emitter import (
+                emit_notification_event,
+            )
+
+            await emit_notification_event(
+                "case_promotion.approved",
+                project_id=promotion.target_project_id,
+                domain_id=promotion.domain_id,
+                actor=reviewer,
+                resource_type="case_promotion",
+                resource_id=promotion.id,
+                title="用例晋级已通过",
+                message=f"{reviewer.username} 已批准用例 {source_case.code} 晋级",
+                payload={
+                    "promotion_id": promotion.id,
+                    "target_case_id": target_case.id,
+                    "source_case_id": source_case.id,
+                },
+            )
+        except Exception:
+            logger.exception("用例晋级审批通知埋点异常（已忽略）")
         return PromotionOut.model_validate(promotion)
 
 
@@ -2639,6 +2722,44 @@ async def _review_decision(
             },
         )
         await db.commit()
+        try:
+            mapping = {
+                "case_promotion:changes_requested": (
+                    "case_promotion.changes_requested",
+                    "用例晋级退回修改",
+                    "warning",
+                ),
+                "case_promotion:rejected": (
+                    "case_promotion.rejected",
+                    "用例晋级被拒绝",
+                    "error",
+                ),
+            }
+            resolved = mapping.get(action)
+            if resolved is not None:
+                from billing_qa.services.notifications.emitter import (
+                    emit_notification_event,
+                )
+
+                event_type, title, level = resolved
+                await emit_notification_event(
+                    event_type,
+                    project_id=promotion.source_project_id,
+                    domain_id=promotion.domain_id,
+                    actor=reviewer,
+                    resource_type="case_promotion",
+                    resource_id=promotion.id,
+                    title=title,
+                    message=f"{reviewer.username} 处理了流转单 #{promotion.id}：{comment or title}",
+                    level=level,
+                    payload={
+                        "promotion_id": promotion.id,
+                        "direction": promotion.direction,
+                        "status": status,
+                    },
+                )
+        except Exception:
+            logger.exception("用例流转评审通知埋点异常（已忽略）")
         return PromotionOut.model_validate(promotion)
 
 
@@ -2687,6 +2808,26 @@ async def withdraw_promotion(
             },
         )
         await db.commit()
+        try:
+            from billing_qa.services.notifications.emitter import emit_notification_event
+
+            await emit_notification_event(
+                "case_promotion.withdrawn",
+                project_id=promotion.source_project_id,
+                domain_id=promotion.domain_id,
+                actor=operator,
+                resource_type="case_promotion",
+                resource_id=promotion.id,
+                title="用例流转已撤回",
+                message=f"{operator.username} 撤回了流转单 #{promotion.id}",
+                level="warning",
+                payload={
+                    "promotion_id": promotion.id,
+                    "direction": promotion.direction,
+                },
+            )
+        except Exception:
+            logger.exception("用例流转撤回通知埋点异常（已忽略）")
         return PromotionOut.model_validate(promotion)
 
 

@@ -1764,6 +1764,11 @@ async def finalize_task(task_id: int) -> str | None:
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
+                    from billing_qa.services.engine.scheduler import (
+                        emit_task_terminal_notification,
+                    )
+
+                    await emit_task_terminal_notification(task, metrics)
                     await _publish_task_status(db, task)
             return str(task.status)
         aborted = (
@@ -1821,6 +1826,11 @@ async def finalize_task(task_id: int) -> str | None:
         metrics = await compute_task_metrics(db, task)
         apply_metrics_to_task(task, metrics)
         await db.commit()
+        from billing_qa.services.engine.scheduler import (
+            emit_task_terminal_notification,
+        )
+
+        await emit_task_terminal_notification(task, metrics)
         await control_store.set_state(task_id, str(task.control_state))
         if aborted:
             await abort_retry_requests(task_id)
