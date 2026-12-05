@@ -230,6 +230,18 @@ const routes: RouteRecordRaw[] = [
     ],
   },
   {
+    path: '/me',
+    component: () => import('./components/GovernanceShell.vue'),
+    children: [
+      {
+        path: '',
+        name: 'personal-center',
+        component: () => import('./views/PersonalCenterView.vue'),
+        meta: { title: '个人中心' },
+      },
+    ],
+  },
+  {
     path: '/403',
     name: 'forbidden',
     component: () => import('./views/ForbiddenView.vue'),

@@ -115,12 +115,13 @@ test('P1：GovernanceShell 提供当前用户展示与退出登录，零项目�
   assert.match(shell, /auth\.logout\(\)/)
 })
 
-test('P1：AppShell 平台导航用 canPlatform、项目导航用 canInProject，无项目上下文不拉通知，SYSTEM_ADMIN 始终可见 /domains', () => {
+test('P1：AppShell 平台导航用 canPlatform、项目导航用 canInProject，全员可拉通知，SYSTEM_ADMIN 始终可见 /domains', () => {
   const shell = read('components/AppShell.vue')
   assert.match(shell, /\? auth\.canPlatform\(code\)/)
   assert.match(shell, /: auth\.isAdmin \|\| workspace\.canInProject\(code\)/)
-  assert.match(shell, /if \(!auth\.canPlatform\('audit:read'\) \|\| !workspace\.currentProject\) return/)
-  assert.match(shell, /v-if="auth\.canPlatform\('audit:read'\) && workspace\.currentProject"/)
+  assert.match(shell, /if \(!auth\.isAuthenticated\) return/)
+  assert.match(shell, /useNotificationStream\(/)
+  assert.doesNotMatch(shell, /auth\.canPlatform\('audit:read'\)/)
   assert.match(shell, /item\.multiProject && !auth\.isAdmin && !workspace\.multiProjectView/)
   assert.doesNotMatch(shell, /const has = \(code: string\) => auth\.can\(code\) \|\| workspace\.can\(code\)/)
   const workspace = read('stores/workspace.ts')

@@ -1,0 +1,171 @@
+/**
+ * ARCH-007：个人通知全局单连接 WebSocket。
+ *
+ * - 所有登录用户共享一条 `/ws/notifications` 长连接（浏览器 ws-ticket 鉴权）；
+ * - 指数退避重连；`auth:token-rotated` / `workspace:changed` 自动换票重连；
+ * - 收到 `notification.created` 实时更新铃铛未读与个人中心列表；
+ * - 上行 `{"type":"ack","delivery_id":...}` 标记已读并跨端同步。
+ */
+import { onBeforeUnmount, onMounted } from 'vue'
+import { openWebSocket, notifyAuthExpired } from '../api/client'
+
+export interface NotificationStreamFrame {
+  type: string
+  data?: Record<string, unknown>
+}
+
+type Handler = (frame: NotificationStreamFrame) => void
+
+const handlers = new Set<Handler>()
+const unreadHandlers = new Set<(count: number) => void>()
+const openHandlers = new Set<() => void>()
+
+let socket: WebSocket | null = null
+let connecting = false
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let backoffMs = 1000
+let lastDeliveryId: number | null = null
+let manualClose = false
+const MAX_BACKOFF_MS = 30000
+
+function currentUnread(frame: NotificationStreamFrame): number | null {
+  const data = frame.data ?? {}
+  const value = data.unread_count
+  return typeof value === 'number' ? value : null
+}
+
+function dispatch(frame: NotificationStreamFrame): void {
+  if (frame.type === 'notification.created') {
+    const data = frame.data ?? {}
+    if (typeof data.delivery_id === 'number') {
+      lastDeliveryId = data.delivery_id
+    }
+  }
+  const unread = currentUnread(frame)
+  if (unread !== null) {
+    for (const handler of unreadHandlers) handler(unread)
+  }
+  for (const handler of handlers) handler(frame)
+}
+
+function clearReconnect(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+}
+
+function scheduleReconnect(): void {
+  if (manualClose || handlers.size === 0 || reconnectTimer !== null) return
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    void connect()
+  }, backoffMs)
+  backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)
+}
+
+export async function connect(): Promise<void> {
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+    return
+  }
+  if (connecting) return
+  connecting = true
+  clearReconnect()
+  try {
+    const ws = await openWebSocket('/ws/notifications', {
+      since_id: lastDeliveryId ?? '',
+    })
+    socket = ws
+    ws.addEventListener('open', () => {
+      backoffMs = 1000
+      for (const handler of openHandlers) handler()
+    })
+    ws.addEventListener('message', (event) => {
+      try {
+        const frame = JSON.parse(String(event.data)) as NotificationStreamFrame
+        dispatch(frame)
+      } catch {
+        // 忽略非 JSON 心跳
+      }
+    })
+    ws.addEventListener('close', (event) => {
+      socket = null
+      connecting = false
+      if (event.code === 4401) {
+        notifyAuthExpired()
+        return
+      }
+      if (event.code === 4403) return
+      scheduleReconnect()
+    })
+    ws.addEventListener('error', () => {
+      // close 事件会统一处理重连
+    })
+  } catch {
+    scheduleReconnect()
+  } finally {
+    connecting = false
+  }
+}
+
+export function disconnect(): void {
+  manualClose = true
+  clearReconnect()
+  if (socket) {
+    socket.close()
+    socket = null
+  }
+}
+
+export function reconnectWithFreshToken(): void {
+  manualClose = false
+  if (socket) {
+    socket.close()
+    socket = null
+  }
+  backoffMs = 1000
+  void connect()
+}
+
+export function sendAck(deliveryId: number): boolean {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false
+  socket.send(JSON.stringify({ type: 'ack', delivery_id: deliveryId }))
+  return true
+}
+
+export function sendPing(): boolean {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false
+  socket.send(JSON.stringify({ type: 'ping' }))
+  return true
+}
+
+export function lastDelivery(): number | null {
+  return lastDeliveryId
+}
+
+export function useNotificationStream(
+  onEvent: Handler,
+  options: { onUnread?: (count: number) => void; onOpen?: () => void } = {},
+): void {
+  handlers.add(onEvent)
+  if (options.onUnread) unreadHandlers.add(options.onUnread)
+  if (options.onOpen) openHandlers.add(options.onOpen)
+
+  const onRotate = () => reconnectWithFreshToken()
+  const onWorkspace = () => reconnectWithFreshToken()
+
+  onMounted(() => {
+    window.addEventListener('auth:token-rotated', onRotate)
+    window.addEventListener('workspace:changed', onWorkspace)
+    void connect()
+  })
+
+  onBeforeUnmount(() => {
+    window.removeEventListener('auth:token-rotated', onRotate)
+    window.removeEventListener('workspace:changed', onWorkspace)
+    handlers.delete(onEvent)
+    if (options.onUnread) unreadHandlers.delete(options.onUnread)
+    if (options.onOpen) openHandlers.delete(options.onOpen)
+    if (handlers.size === 0) disconnect()
+  })
+}

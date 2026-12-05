@@ -58,7 +58,15 @@ import type {
   ModelPayload,
   ModelRole,
   ModelTestResult,
+  NotificationCatalog,
+  NotificationChannel,
+  NotificationDeliveryLog,
+  NotificationInboxResponse,
   NotificationItem,
+  NotificationPreference,
+  NotificationSubscription,
+  NotificationSubscriptionCell,
+  NotificationTestResult,
   OpenCodeCatalog,
   OpenCodeCatalogPayload,
   Page,
@@ -225,6 +233,35 @@ export const api = {
   },
   notifications: {
     list: (limit = 5) => http.get<NotificationItem[]>('/notifications', { limit }),
+    inbox: (query?: {
+      project_id?: number
+      category?: string
+      unread_only?: boolean
+      since_id?: number
+      limit?: number
+    }) => http.get<NotificationInboxResponse>('/notifications', query),
+    markRead: (deliveryId: number) =>
+      http.post<{ ok: boolean; unread_count: number }>(`/notifications/${deliveryId}/read`),
+    markAllRead: () =>
+      http.post<{ ok: boolean; unread_count: number }>('/notifications/read-all'),
+    catalog: () => http.get<NotificationCatalog>('/notifications/catalog'),
+    preferences: () => http.get<NotificationPreference>('/notifications/preferences'),
+    updatePreferences: (payload: Partial<NotificationPreference>) =>
+      http.put<NotificationPreference>('/notifications/preferences', payload),
+    channels: () => http.get<NotificationChannel[]>('/notifications/channels'),
+    createChannel: (payload: Record<string, unknown>) =>
+      http.post<NotificationChannel>('/notifications/channels', payload),
+    updateChannel: (id: number, payload: Record<string, unknown>) =>
+      http.patch<NotificationChannel>(`/notifications/channels/${id}`, payload),
+    deleteChannel: (id: number) =>
+      http.delete<{ ok: boolean }>(`/notifications/channels/${id}`),
+    testChannel: (id: number) =>
+      http.post<NotificationTestResult>(`/notifications/channels/${id}/test`),
+    subscriptions: () => http.get<NotificationSubscription[]>('/notifications/subscriptions'),
+    saveMatrix: (rows: NotificationSubscriptionCell[], replace = true) =>
+      http.put<NotificationSubscription[]>('/notifications/subscriptions/matrix', { rows, replace }),
+    deliveries: (query?: { delivery_kind?: string; delivery_status?: string; page?: number; page_size?: number }) =>
+      http.get<NotificationDeliveryLog>('/notifications/deliveries', query),
   },
 
   // ---------------------------------------------------------------- 环境

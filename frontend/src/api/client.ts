@@ -84,6 +84,7 @@ const PLATFORM_PATH_PREFIXES = [
   '/auth/change-password',
   '/auth/logout',
   '/auth/ws-ticket',
+  '/notifications',
   '/users',
   '/roles',
   '/grader',
@@ -225,11 +226,19 @@ export function buildWebSocketUrl(path: string, params: Record<string, string | 
  * 建立带鉴权的 WebSocket（P2-11）：先申请 60s 一次性票据，再以 ticket 查询参数握手，
  * JWT 不再出现在 URL / 访问日志中；服务端消费票据后仍按原周期复验账号状态。
  */
-export async function openWebSocket(path: string): Promise<WebSocket> {
+export async function openWebSocket(
+  path: string,
+  extra?: Record<string, string | number>,
+): Promise<WebSocket> {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const search = new URLSearchParams()
   const projectId = currentProjectId()
   if (projectId) search.append('project_id', String(projectId))
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    if (value !== undefined && value !== null && String(value) !== '') {
+      search.append(key, String(value))
+    }
+  }
   try {
     const issued = await request<{ ticket: string; expires_in: number }>(
       'POST',
