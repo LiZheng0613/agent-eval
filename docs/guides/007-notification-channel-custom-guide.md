@@ -32,9 +32,9 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
 
 | 字段 | 类型 | 必填 | 脱敏/加密 | 说明 |
 | :--- | :--- | :---: | :---: | :--- |
-| `url` | string | 是 | 查询串敏感参数掩码 | 目标 HTTP/HTTPS 地址；保存与发送前双阶段过 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) SSRF 校验 |
+| `url` | string | 是 | 查询串敏感参数加密 + 回显掩码 | 目标 HTTP/HTTPS 地址；保存、更新、测试与发送前均过 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) `assert_url_syntax` + `assert_url_allowed`（保存阶段即做 DNS 级 SSRF 校验）。含 `access_token` / `key` 等敏感 query 参数时整条 URL Fernet 加密存 `url_encrypted`，回显掩码，发送时递归解密还原 |
 | `method` | `"POST"` \| `"PUT"` | 否 | 否 | 默认 `"POST"` |
-| `headers` | object | 否 | 敏感头键名加密 | 请求头字典（如 `Content-Type`、`X-Custom-Header`），敏感键名会自动存为 `*_encrypted` |
+| `headers` | object | 否 | 敏感头键名加密 | 请求头字典（如 `Content-Type`、`X-Custom-Header`）；`Authorization` / `X-Api-Key` / `X-Auth-Token` 等敏感键名自动存为 `*_encrypted`，回显 `***` |
 | `signing_secret` | string | 否 | 是（Fernet） | 可选 HMAC-SHA256 签名密钥；配置后自动注入 `X-BillingQA-Timestamp` 与 `X-BillingQA-Signature: sha256=...` |
 | `bearer_token` | string | 否 | 是（Fernet） | 可选 Bearer 令牌；自动注入 `Authorization: Bearer ...` |
 | `body_template` | string \| object | 否 | 否 | 留空发送标准信封 JSON；填写时经 [`services/templating/engine.py`](../../backend/billing_qa/services/templating/engine.py) Jinja2 沙箱渲染 |
@@ -215,6 +215,8 @@ class MinP95MsCondition:
    - 按 `agent_hint.project_id` 切入目标项目执行诊断或审批，例如 `get_task_failures(task_id=..., project_id=..., compact=True)` 或 `manage_case_flow(action="get_promotion_detail", promotion_id=..., project_id=...)`；
    - 遇到破坏性/审批操作（如 `manage_case_flow(action="approve")`、`control_task(action="abort")`），先展示首阶段返回的预览与影响范围给手机端用户，用户确认后再携带 120 秒有效的 `confirm_token` 提交执行；
 4. **回执消红点**：处理完成后通过 WS 上行 `{"type": "ack", "delivery_id": ...}` 或 MCP `manage_notifications(action="mark_read")` 同步已读状态。
+
+> 只读通知令牌（仅 `notification:read`）同样可见并执行 `manage_notifications` 的 `inbox` / `mark_read` / `mark_all_read` / `catalog` / `get_preferences` / `list_channels` / `get_matrix`；写动作（`update_preferences` / `upsert_matrix` / `test_channel` 等）需额外持有 `notification:subscribe_self`，由 MCP 工具入口与后端双重校验。
 
 ---
 

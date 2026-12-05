@@ -128,7 +128,7 @@ sequenceDiagram
 | `notification_channel` | 用户级（User RLS） | `id`、`user_id`、`name`、`channel_type`（`GENERIC_WEBHOOK` 或 SPI 插件名）、`is_active`、`config_json`（敏感字段存 `*_encrypted` Fernet 密文）、`quiet_hours`、`last_test_at`、`last_test_status`、`last_error` | 用户自建外部接收通道配置与最近探活状态 |
 | `notification_subscription` | 用户级（User RLS） | `id`、`user_id`、`target_kind` (`INBOX` \| `WEBSOCKET` \| `CHANNEL`)、`channel_id` (FK, 仅 `CHANNEL` 非空)、`event_type`（精确或前缀通配如 `task.*`）、`enabled`、`scope_type` (`ALL_ACCESSIBLE` \| `DOMAIN` \| `PROJECT` \| `OWN_ONLY`)、`domain_id`、`project_id`、`condition_config` (JSON) | 个人中心订阅勾选矩阵的持久化事实表 |
 | `notification_event` | 平台/租户元数据 | `id`、`event_uid` (UUID 唯一幂等键)、`event_type`、`category`、`level`、`domain_id`、`project_id`、`project_code`、`stage`、`actor_user_id`、`actor_username`、`owner_user_id`、`resource_type`、`resource_id`、`title`、`message`、`payload_json`、`agent_hint_json`、`dispatch_status` (`PENDING` \| `DISPATCHED`) | 标准事件快照；仅存脱敏汇总指标与 `agent_hint`，不含报文原文或密钥 |
-| `notification_delivery` | 用户级（User RLS） | `id`、`event_id` (FK)、`user_id` (FK)、`delivery_kind` (`INBOX` \| `WEBSOCKET` \| `EXTERNAL`)、`channel_id` (FK, 可空)、`status` (`PENDING` \| `SENDING` \| `SENT` \| `FAILED` \| `SKIPPED_QUIET` \| `DEAD`)、`read_at`、`attempts`、`next_retry_at`、`http_status`、`error_message`、`sent_at` | 个人收件箱条目与外部投递 Outbox 表；`INBOX` 记录承载已读未读状态与 `since_id` 增量游标 |
+| `notification_delivery` | 用户级（User RLS） | `id`、`event_id` (FK)、`user_id` (FK)、`delivery_kind` (`INBOX` \| `WEBSOCKET` \| `EXTERNAL`)、`channel_id` (FK, 可空)、`status` (`PENDING` \| `SENDING` \| `SENT` \| `FAILED` \| `SKIPPED_QUIET` \| `DEAD`)、`read_at`、`attempts`、`next_retry_at`、`http_status`、`error_message`、`sent_at` | 个人收件箱条目与外部投递 Outbox 表；`INBOX` 记录承载已读未读状态与 `since_id` 增量游标；免打扰仅抑制 `WEBSOCKET` / `EXTERNAL`，`INBOX` 始终落库，被抑制的外部投递保留 `SKIPPED_QUIET` 状态可追溯 |
 
 关键索引约束：
 - `notification_subscription` 唯一索引：`uq_notif_sub_cell` 覆盖 `(user_id, target_kind, COALESCE(channel_id, 0), event_type, scope_type, COALESCE(domain_id, 0), COALESCE(project_id, 0))`；
@@ -220,7 +220,8 @@ class BaseNotificationChannel(Protocol):
 插件注册与自动加载机制：
 - `@register_notification_channel` 装饰器将插件注册到全局 `_CHANNELS` 字典；
 - `channels/plugins/__init__.py` 使用 `pkgutil.iter_modules` 自动导入该目录下所有非下划线模块；同时支持通过环境变量 `NOTIFICATION_PLUGIN_MODULES`（逗号分隔 Python 模块路径）在容器挂载外部扩展包而无需改动镜像源码；
-- 内置 `GenericWebhookChannel` 支持：`url`、`method` (`POST` / `PUT`)、`headers_template`、`body_template`（经 [`services/templating/engine.py`](../../backend/billing_qa/services/templating/engine.py) Jinja2 沙箱渲染，默认提供标准 JSON 信封）、可选 `signing_secret`（生成 `X-BillingQA-Signature: sha256=<hex>` 与 `X-BillingQA-Timestamp`）。保存与发信前双阶段强制调用 [`assert_url_syntax`](../../backend/billing_qa/core/net_guard.py) 与 [`assert_url_allowed`](../../backend/billing_qa/core/net_guard.py)。
+- 内置 `GenericWebhookChannel` 支持：`url`、`method` (`POST` / `PUT`)、`headers`、`body_template`（经 [`services/templating/engine.py`](../../backend/billing_qa/services/templating/engine.py) Jinja2 沙箱渲染，默认提供标准 JSON 信封）、可选 `signing_secret`（生成 `X-BillingQA-Signature: sha256=<hex>` 与 `X-BillingQA-Timestamp`）。保存、更新、测试与发信前均强制调用 [`assert_url_syntax`](../../backend/billing_qa/core/net_guard.py) 与 [`assert_url_allowed`](../../backend/billing_qa/core/net_guard.py)（保存阶段即做 DNS 级 SSRF 校验）。
+- **凭据保护**：顶层敏感字段与嵌套 `headers` 中命中 `x-secret` / 敏感键名（`Authorization`、`X-Api-Key`、`X-Auth-Token` 等）的键统一 Fernet 加密为 `*_encrypted`，回显 `***`；`url` 含 `access_token` / `key` 等敏感 query 参数时整条 URL 加密存 `url_encrypted`，API 回显经 `mask_url_credentials` 掩码，发送前由 `recipient_config()` 递归解密还原。通道创建后不允许变更 `channel_type`（422）。
 
 ### 4.2 扩展点 2：动态事件目录注册（`catalog.py`）
 
@@ -232,12 +233,25 @@ class BaseNotificationChannel(Protocol):
 | `QUALITY` | `quality.pass_rate_drop` | `task:read` | `PROJECT` | `get_task_failure_summary`, `compare_environments` |
 | `CASE_FLOW` | `case_promotion.submitted` / `approved` / `changes_requested` / `rejected` | `case:read` | `PROJECT` | `manage_case_flow` |
 | `CASE_FLOW` | `case_transfer.submitted` / `candidate_submitted` | `case:read` | `PROJECT` | `manage_case_flow`, `manage_candidate` |
-| `ASSET` | `prompt.publish_requested` / `prompt.publish_domain` / `asset.domain_updated` | `prompt:read` / `domain:asset_write` | `PROJECT` / `DOMAIN` | `manage_prompt`, `manage_environment` |
+| `ASSET` | `prompt.publish_requested` / `prompt.publish_domain` / `asset.domain_created` / `asset.domain_updated` | `prompt:read` / `domain:asset_write` | `PROJECT` / `DOMAIN` | `manage_prompt`, `manage_environment` |
 | `TELEMETRY` | `telemetry.backfill_failed` | `execution:read` | `PROJECT` | `refresh_execution_telemetry`, `manage_telemetry_provider` |
 | `PLATFORM` | `ops.worker_offline` | `ops:platform:read` | `PLATFORM` | `manage_ops_workers` |
 | `PLATFORM` | `admin.user_role_changed` / `admin.security_event` | `audit:read` | `PLATFORM` | `manage_access_and_audit` |
 
 > **兼容审计投影**：原 [`services/notifications.py`](../../backend/billing_qa/services/notifications/) 中的 `user.*` / `role.*` / `case_promotion:*` / `case_transfer:*` / `prompt:*` / `asset:domain_*` 通知由业务操作同步调用 `emit_notification_event` 写入统一事件表；对于尚未改造的历史审计条目，允许在迁移期保留只读兜底或通过统一发射器完全替代，彻底消除两套通知数据源割裂。
+
+**事件生产者闭环**（目录内注册事件均有真实发射点）：
+
+| 事件 | 生产者 |
+| :--- | :--- |
+| `task.completed` / `task.failed` / `task.aborted` / `quality.pass_rate_drop` | `services/engine/scheduler.py` 任务终态钩子 |
+| `case_promotion.*` / `case_transfer.submitted` / `case_transfer.approved` / `case_promotion.withdrawn` | `services/case_flow/service.py` 提交、审批、退回、撤回路径 |
+| `case_transfer.candidate_submitted` | `services/case_flow/service.py::transfer_candidate_to_dev` |
+| `prompt.publish_requested` / `prompt.publish_domain` / `asset.domain_created` / `asset.domain_updated` | `services/asset_collaboration.py` 发布 / 采纳申请；新建域资产发 `asset.domain_created` |
+| `telemetry.backfill_failed` | `services/telemetry/scheduler.py` 回填终态失败 |
+| `ops.worker_offline` | `services/engine/queue.py::reclaim_orphans` 检测 Worker 租约 / 心跳超时并判定丢失 |
+| `admin.user_role_changed` | 用户创建、状态变更、平台角色调整、解锁、重置密码、角色权限变更 |
+| `admin.security_event` | 连续登录失败锁定、重置密码吊销历史令牌等安全事件 |
 
 ### 4.3 扩展点 3：可插拔条件评估器（`conditions.py`）
 
@@ -288,10 +302,11 @@ class BaseNotificationChannel(Protocol):
 
 ### 5.1 默认策略与开关优先级
 
-1. **默认启用（开箱即用）**：新用户或未显式配置过的用户，默认 `inbox_enabled = true`、`websocket_enabled = true`、`external_push_enabled = false`；默认接收站内与 WebSocket 的核心工作流通知（如个人发起任务的终态、待自己审批的晋级/流转、与自己相关的退回提醒）。
-2. **显式勾选覆盖**：一旦用户在个人中心保存过订阅矩阵，严格按其勾选结果与作用域过滤匹配；全局开关（`inbox_enabled` / `websocket_enabled` / `external_push_enabled`）作为总闸门优先生效，关闭「外部消息推送总开关」后不生成任何 `EXTERNAL` Outbox 任务，但站内与 WebSocket 仍按各自开关独立工作。
-3. **匹配判定流水线**：
-   - `事件发射` → `过滤活跃用户` → `实时校验用户对目标域/项目/平台是否仍持有 event_def.required_permission` → `评估全局开关与免打扰时段` → `匹配订阅矩阵行（target_kind × event_type × scope_type × condition_config）` → `生成 INBOX / 广播 WS / 写入 EXTERNAL Outbox`。
+1. **默认启用（开箱即用）**：新用户或未显式配置过的用户，默认 `inbox_enabled = true`、`websocket_enabled = true`、`external_push_enabled = false`；默认接收站内与 WebSocket 的核心工作流通知（如个人发起任务的终态、待自己审批的晋级/流转、与自己相关的退回提醒）。`/notifications/catalog` 为每个事件下发 `default_inbox` / `default_websocket`，前端据此初始化未保存过的矩阵。
+2. **按用户独立判定，显式退订严格生效**：默认候选集与显式订阅用户取并集；若某用户对某投递目标存在命中当前事件的显式订阅行（精确事件优先于 `task.*` 通配），则严格按该行 `enabled` / 作用域 / 条件决定，`enabled=false` **绝不回退默认开启**；仅当该用户没有任何显式订阅行时才套用默认策略。因此“一人订阅、全员静默”不再可能，取消勾选保存后即可真正退订。
+3. **总开关优先**：全局开关（`inbox_enabled` / `websocket_enabled` / `external_push_enabled`）作为总闸门生效；关闭「外部消息推送总开关」后不生成任何 `EXTERNAL` Outbox 任务，站内与 WebSocket 仍按各自开关独立工作。免打扰时段仅抑制 `WEBSOCKET` / `EXTERNAL`，`INBOX` 始终落库。
+4. **匹配判定流水线**：
+   - `事件发射` → `过滤活跃用户（SysUser.status=ACTIVE 且角色 ACTIVE）` → `实时校验用户对目标域/项目/平台是否仍持有 event_def.required_permission` → `按用户匹配显式订阅行或默认策略` → `评估总开关、条件与免打扰` → `生成 INBOX / 广播 WS / 写入 EXTERNAL Outbox`。
 
 ### 5.2 前端界面规划（[`PersonalCenterView.vue`](../../frontend/src/views/PersonalCenterView.vue) & [`AppShell.vue`](../../frontend/src/components/AppShell.vue)）
 
@@ -324,6 +339,7 @@ class BaseNotificationChannel(Protocol):
 
 在 [`mcp/server.py`](../../backend/billing_qa/mcp/server.py) 为每个注册工具绑定静态能力元数据（所需 `scope_type` 与权限前缀/集合）。当客户端发起 `tools/list` 请求时，根据当前请求上下文中的 `mcp_token_scope_type_var` 与 `mcp_scopes_var` 实时过滤返回列表：
 - `PROJECT` / `USER` 令牌自动隐藏仅限 `GLOBAL` 的平台管理工具（`manage_access_and_audit`、`manage_maintenance`、`manage_ops_workers`）；
+- `GLOBAL` 令牌保留平台工具资格，但同样按 `mcp_scopes_var` 逐工具裁剪：仅持 `dashboard:read` 的 `bqb_adm_*` 不会看到审计 / Worker 等高权工具；
 - 未申请 `case:write` 等写作用域的只读令牌自动隐藏对应写/破坏性工具，减少移动端 Agent 上下文消耗与误调用。
 
 ### 6.3 新增与增强 MCP 工具矩阵
@@ -331,11 +347,11 @@ class BaseNotificationChannel(Protocol):
 | 工具名 | 所属模块 | 动作 / 能力 | 安全与移动端适配 |
 | :--- | :--- | :--- | :--- |
 | `get_my_context` | `mcp/tools/dashboard.py` | 返回当前用户、`token_scope`、`scopes`、可访问域与项目列表 | 只读；不受单项目上下文限制 |
-| `manage_notifications` | `mcp/tools/dashboard.py` | `inbox` / `mark_read` / `mark_all_read` / `catalog` / `get_preferences` / `update_preferences` / `list_channels` / `get_matrix` / `upsert_matrix` / `test_channel` | 需 `notification:read` / `notification:subscribe_self`；支持 `compact=True` |
+| `manage_notifications` | `mcp/tools/dashboard.py` | `inbox` / `mark_read` / `mark_all_read` / `catalog` / `get_preferences` / `update_preferences` / `list_channels` / `get_matrix` / `upsert_matrix` / `test_channel` | 只读动作需 `notification:read`，写动作需 `notification:subscribe_self`；只读 PAT 也能看到并执行 `inbox` / `mark_read`；支持 `compact=True` |
 | `manage_case_flow` | `mcp/tools/case_flow.py` | `list_promotions` / `get_promotion_detail` / `get_promotion_evidence_trace` / `list_upstream_updates` / `get_upstream_diff` / `submit_promotion` / `withdraw` / `approve` / `request_changes` / `reject` / `ignore_upstream` | `approve` 强制接入 [`confirm.py`](../../backend/billing_qa/mcp/confirm.py) 两阶段 `confirm_token`（120s TTL） |
 | `refresh_execution_telemetry` | `mcp/tools/executions.py` | 触发 `POST /executions/{execution_id}/telemetry/refresh` 重拉外部调用链 | 复用现有 `control_store` 冷却限流 |
 | `manage_telemetry_provider` | `mcp/tools/infra.py` | `list_types` / `list` / `get` / `create` / `update` / `delete` / `probe` | 默认掩码 `auth_config` 密钥字段 |
-| L2 资产跨阶段协作扩展 | `mcp/tools/infra.py` & `ops.py` | 为 `manage_prompt` / `manage_environment` / `manage_caliber` / `manage_capability_and_datasource` 补齐 `impact` / `fork` / `publish_to_domain` / `request_publish` / `sync` | 严格遵循 `ARCH-001` L2 域写权校验 |
+| L2 资产跨阶段协作扩展 | `mcp/tools/infra.py` & `ops.py` | 为 `manage_prompt` / `manage_environment` / `manage_caliber` / `manage_capability_and_datasource` 补齐 `impact` / `fork` / `publish_to_domain` / `request_publish` / `sync`；`manage_environment` 另支持 `project_id` / `project_code` 切换，`fork` 复用 `/environments/clone-template`、`publish_to_domain` 复用 `PUT /environments/{id}`、`sync` 复用 `POST /environments/{id}/sync-protocol` | 严格遵循 `ARCH-001` L2 域写权校验 |
 | `manage_ops_workers` | `mcp/tools/admin.py` | `list_workers` / `storage_summary` / `drain_worker` / `drain_old` | 仅 `GLOBAL` `bqb_adm_*` 可见；`drain_*` 接入两阶段 `confirm_token` |
 
 同时：

@@ -271,7 +271,13 @@ def main() -> int:
     check(aborted["status"] == "ABORTED", "任务状态为 ABORTED", str(aborted["status"]))
 
     # 10. 断点重跑
+    # abort 落库为 ABORTED 后，进程内调度器可能仍在收口在途执行的最后一步；
+    # 短暂等待调度器释放“任务运行中”状态后再发起重跑，避免竞态误报 409。
     retry = client.post(f"/tasks/{aborted['id']}/retry-failed")
+    retry_deadline = time.time() + 10
+    while retry.status_code == 409 and time.time() < retry_deadline:
+        time.sleep(0.5)
+        retry = client.post(f"/tasks/{aborted['id']}/retry-failed")
     check(retry.status_code == 200, "失败断点重跑", retry.text[:200])
     # retry-failed 异步接管：接口返回时任务可能仍是 ABORTED/COMPLETED，
     # 先等状态离开 ABORTED 再进入终态等待，避免把“尚未启动”误判为“重跑失败”。
