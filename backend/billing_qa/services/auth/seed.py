@@ -90,7 +90,7 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             not created
             and spec.code != SYSTEM_ADMIN_CODE
             and spec.scope != "PROJECT"
-            and spec.code not in {"PLATFORM_AUDITOR"}
+            and spec.code != "PLATFORM_AUDITOR"
         ):
             continue
 

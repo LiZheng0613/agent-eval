@@ -1243,7 +1243,7 @@ onBeforeUnmount(() => {
                   <input
                     v-model="historyIncludeSandbox"
                     type="checkbox"
-                    class="h-3.5 w-3.5 rounded border-slate-300 bg-white"
+                    class="h-3.5 w-3.5 rounded-sm border-slate-300 bg-white"
                   />
                   含草稿试跑
                 </label>
@@ -1296,7 +1296,7 @@ onBeforeUnmount(() => {
                         </button>
                         <span
                           v-if="run.manual_issue_type || run.manual_root_cause || run.marked_at"
-                          class="flex-none rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[9px] font-medium text-amber-700"
+                          class="flex-none rounded-sm border border-amber-200 bg-amber-50 px-1 py-0.5 text-[9px] font-medium text-amber-700"
                           :title="run.manual_root_cause || '已人工标记'"
                         >
                           已标记

@@ -343,7 +343,7 @@ class TraceFileStore:
                 try:
                     raw = decompressor.decompress(frame, max_output_size=max_bytes)
                     payload = json.loads(raw.decode("utf-8"))
-                except Exception as exc:  # noqa: BLE001 - 损坏帧不应导致整份轨迹不可读
+                except Exception as exc:
                     logger.warning("Trace journal 帧损坏，已忽略: %s (%s)", journal, exc)
                     continue
                 if isinstance(payload, dict):
@@ -599,6 +599,86 @@ class TraceFileStore:
             ref, project_id, domain_code=domain_code, stage=stage
         )
         return await asyncio.to_thread(self._unlink_sync, path)
+
+    async def reset_execution_trace(
+        self,
+        *,
+        project_id: int,
+        execution_id: int,
+        task_id: int | None = None,
+        trace_ref: str | None = None,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> int:
+        """重置一次执行的冷盘轨迹（ARCH-005 Fix-1 故障接管清场）。
+
+        显式删除主轨迹 ``exec_{id}.json.zst`` 与追加日志
+        ``exec_{id}.journal.json.zst``；``trace_ref`` 缺失时按项目（含团队与历史
+        目录）递归定位同名执行文件，避免旧月分片残留。返回删除的文件数。
+        """
+        return await asyncio.to_thread(
+            self._reset_sync,
+            int(project_id),
+            int(execution_id),
+            trace_ref,
+            domain_code,
+            stage,
+            task_id,
+        )
+
+    def _reset_sync(
+        self,
+        project_id: int,
+        execution_id: int,
+        trace_ref: str | None,
+        domain_code: str | None,
+        stage: str | None,
+        task_id: int | None,
+    ) -> int:
+        targets: list[Path] = []
+        if trace_ref:
+            try:
+                targets.append(
+                    self._resolve(
+                        trace_ref, project_id, domain_code=domain_code, stage=stage
+                    )
+                )
+            except TraceStorageError:
+                logger.warning(
+                    "接管清场时 Trace 引用非法，改为按项目扫描 execution=%s ref=%s",
+                    execution_id,
+                    trace_ref,
+                )
+        if not targets:
+            name = f"exec_{int(execution_id)}{TRACE_SUFFIX}"
+            for root in self._project_roots(
+                project_id, domain_code=domain_code, stage=stage
+            ):
+                if not root.exists():
+                    continue
+                with contextlib.suppress(OSError):
+                    targets.extend(root.rglob(name))
+        removed = 0
+        for path in set(targets):
+            if self._unlink_sync(path):
+                removed += 1
+            else:
+                # 主文件不存在也要确保 journal 不残留（孤儿日志会让读取端拼出旧轮次）。
+                journal_removed = False
+                journal = self._journal_path(path)
+                if journal.exists():
+                    with contextlib.suppress(OSError):
+                        journal.unlink()
+                        journal_removed = True
+                removed += 1 if journal_removed else 0
+        if removed:
+            logger.info(
+                "接管清场已重置冷盘 Trace execution=%s task=%s files=%d",
+                execution_id,
+                task_id,
+                removed,
+            )
+        return removed
 
     @staticmethod
     def _unlink_sync(path: Path) -> bool:

@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from billing_qa.core.authz import require_platform_permission
 from billing_qa.core.audit import record_cleanup_audit
+from billing_qa.core.authz import require_platform_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
@@ -52,6 +52,11 @@ def _worker_out(raw: dict[str, str]) -> dict:
         "started_at": raw.get("started_at"),
         "heartbeat_at": raw.get("heartbeat_at"),
         "status_changed_at": raw.get("status_changed_at"),
+        # ARCH-005 §7.2：队列健康度观测（写放大收敛 / 故障接管 / 槽位丢失）
+        "claim_success_total": _int(raw.get("claim_success_total")),
+        "claim_rollback_total": _int(raw.get("claim_rollback_total")),
+        "reclaim_takeover_total": _int(raw.get("reclaim_takeover_total")),
+        "slot_loss_events": _int(raw.get("slot_loss_events")),
     }
 
 
@@ -206,11 +211,13 @@ async def platform_health(
     user: CurrentUser = Depends(require_platform_permission("ops:platform:read")),
 ) -> dict:
     """P3-07：公开 /health 仅返回 status，内部组件详情移到此处。"""
-    from sqlalchemy import text
-
     import logging
 
+    from sqlalchemy import text
+
+    from billing_qa.core.cache import read_cache
     from billing_qa.core.config import settings as app_settings
+    from billing_qa.core.event_bus import event_bus
     from billing_qa.core.logging import get_logger
     from billing_qa.db.session import SessionLocal
 
@@ -235,6 +242,8 @@ async def platform_health(
         "redis_mode": "redis" if control_store.using_redis else "local",
         "inline_worker": app_settings.inline_worker_enabled,
         "logger": logging.getLevelName(get_logger("billing_qa").level),
+        "event_bus": {"remote_enabled": event_bus.remote_enabled},
+        "cache": read_cache.stats_snapshot(),
     }
 
 

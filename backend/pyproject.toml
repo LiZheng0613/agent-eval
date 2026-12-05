@@ -2,7 +2,7 @@
 name = "billing-qa-platform"
 version = "1.2.0"
 description = "问账智能客服批量测试平台 - 后端服务"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "uvicorn[standard]>=0.30.0,<1.0.0",
@@ -48,7 +48,7 @@ build-backend = "setuptools.build_meta"
 packages = ["billing_qa", "mock_servers"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py314"
 line-length = 100
 exclude = ["migrations/versions"]
 

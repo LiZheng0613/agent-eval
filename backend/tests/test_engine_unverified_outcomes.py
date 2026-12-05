@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -166,7 +166,7 @@ async def test_finalize_persists_error_kind(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(CaseExecutor, "_lock_fenced_record", staticmethod(fake_lock))
 
     class _Session:
-        async def __aenter__(self) -> "_Session":
+        async def __aenter__(self) -> Self:
             return self
 
         async def __aexit__(self, *exc_info: object) -> None:

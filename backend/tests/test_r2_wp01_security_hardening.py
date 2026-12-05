@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from cryptography.fernet import Fernet
@@ -157,7 +157,6 @@ async def _create_user(username: str, password: str, role_code: str = "PLATFORM_
 
 async def _cleanup_user(user_id: int) -> None:
     from billing_qa.db.session import SessionLocal
-
     from billing_qa.models.workspace import ProjectMember
 
     async with SessionLocal() as db:
@@ -280,8 +279,8 @@ async def test_long_user_agent_login_is_audited_truncated_and_never_500() -> Non
 # FINAL-14：GoldQuery.query_text 脱敏
 # ---------------------------------------------------------------------- #
 class _FakeResult:
-    columns = ["amount"]
-    rows = [{"amount": "12.5"}]
+    columns: ClassVar[list[str]] = ["amount"]
+    rows: ClassVar[list[dict[str, Any]]] = [{"amount": "12.5"}]
     row_count = 1
     truncated = False
     executor_version = "mock-v1"
@@ -640,7 +639,7 @@ def test_previous_key_decrypts_while_encryption_uses_primary(
     monkeypatch: pytest.MonkeyPatch, key_ring: None
 ) -> None:
     old_key = Fernet.generate_key()
-    old_cipher = CIPHERTEXT_PREFIX + Fernet(old_key).encrypt("legacy-payload".encode()).decode()
+    old_cipher = CIPHERTEXT_PREFIX + Fernet(old_key).encrypt(b"legacy-payload").decode()
     monkeypatch.setattr(settings, "secret_key_previous", f" {old_key.decode()}, not-a-valid-key ")
     crypto_module._reload_fernets()
 
@@ -656,7 +655,7 @@ def test_previous_key_decrypts_while_encryption_uses_primary(
 def test_wrong_key_still_raises_decryption_error(
     monkeypatch: pytest.MonkeyPatch, key_ring: None
 ) -> None:
-    stranger = CIPHERTEXT_PREFIX + Fernet(Fernet.generate_key()).encrypt("x".encode()).decode()
+    stranger = CIPHERTEXT_PREFIX + Fernet(Fernet.generate_key()).encrypt(b"x").decode()
     monkeypatch.setattr(settings, "secret_key_previous", Fernet.generate_key().decode())
     crypto_module._reload_fernets()
     with pytest.raises(DecryptionError):
@@ -668,8 +667,8 @@ def test_rotate_encrypted_value_reencrypts_with_primary_key(
 ) -> None:
     old_key = Fernet.generate_key()
     old_fernet = Fernet(old_key)
-    prefixed_old = CIPHERTEXT_PREFIX + old_fernet.encrypt("rotate-me".encode()).decode()
-    legacy_unprefixed = old_fernet.encrypt("legacy-unprefixed".encode()).decode()
+    prefixed_old = CIPHERTEXT_PREFIX + old_fernet.encrypt(b"rotate-me").decode()
+    legacy_unprefixed = old_fernet.encrypt(b"legacy-unprefixed").decode()
     monkeypatch.setattr(settings, "secret_key_previous", old_key.decode())
     crypto_module._reload_fernets()
 
@@ -687,6 +686,6 @@ def test_rotate_encrypted_value_reencrypts_with_primary_key(
     assert decrypt_value(legacy_rotated) == "legacy-unprefixed"
 
     # 带前缀却无法解密：拒绝轮换，绝不把密文当明文
-    stranger = CIPHERTEXT_PREFIX + Fernet(Fernet.generate_key()).encrypt("x".encode()).decode()
+    stranger = CIPHERTEXT_PREFIX + Fernet(Fernet.generate_key()).encrypt(b"x").decode()
     with pytest.raises(DecryptionError):
         rotate_encrypted_value(stranger)

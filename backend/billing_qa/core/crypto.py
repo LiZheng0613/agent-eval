@@ -27,7 +27,7 @@ def _build_previous_fernets(raw: str | None) -> list[Fernet]:
             continue
         try:
             fernets.append(Fernet(key.encode("ascii")))
-        except Exception as exc:  # noqa: BLE001 - 配置错误不应让进程崩溃，但必须可见
+        except Exception as exc:
             logger.error("SECRET_KEY_PREVIOUS 含无效 Fernet 密钥，已忽略: %s... (%s)", key[:6], exc)
     return fernets
 

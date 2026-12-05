@@ -13,7 +13,8 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from billing_qa.db.session import SessionLocal
+from billing_qa.core.cache import read_cache
+from billing_qa.db.session import SessionLocal, current_project_id
 from billing_qa.main import app
 from billing_qa.models.enums import TaskScheduleType, TaskStatus, UserStatus
 from billing_qa.models.execution import ExecutionRecord
@@ -414,6 +415,10 @@ async def test_pass_rate_excludes_sandbox(client: httpx.AsyncClient) -> None:
         db.add_all([sandbox, debug])
         await db.commit()
         sandbox_id, debug_id = sandbox.id, debug.id
+    # 直接写库模拟执行收口：与真实 executor/queue 一致，主动递增统计 Epoch。
+    _pid = current_project_id()
+    if _pid is not None:
+        await read_cache.bump_epoch("stats_p", _pid)
     try:
         after = (await client.get("/executions/pass-rate", params={"hours": 1})).json()
         # DEBUG 计入，SANDBOX 不计入
@@ -428,6 +433,9 @@ async def test_pass_rate_excludes_sandbox(client: httpx.AsyncClient) -> None:
                 )
             )
             await db.commit()
+        _pid = current_project_id()
+        if _pid is not None:
+            await read_cache.bump_epoch("stats_p", _pid)
 
 
 # --------------------------------------------------------------------- WS 鉴权口径

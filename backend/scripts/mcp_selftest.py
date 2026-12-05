@@ -628,12 +628,33 @@ async def main() -> int:
 
             # ---------------- 域 3 任务 ----------------
             # 1) 生命周期：PENDING → start → abort → resume → 终态
+            # 使用 [MOCK:SLOW] 用例确保 start 后有在途执行，abort 才能产生「未完成用例」，
+            # 从而真正覆盖 resume 分支（单条快速用例可能在 abort 生效前已完成）。
+            slow_case = await expect_ok(
+                client,
+                "manage_case",
+                {
+                    "action": "create",
+                    "payload": {
+                        "code": f"MCP-SLOW-{suffix}",
+                        "name": f"MCP 自测慢速生命周期用例 {suffix}",
+                        "case_type": "SINGLE",
+                        "priority": "P2",
+                        "grading_mode": "LEGACY",
+                        "environment_id": env_id,
+                        "query": "[MOCK:SLOW] 请查询本月账单总额",
+                    },
+                },
+                "manage_case.create(slow-lifecycle)",
+            )
+            slow_case_id = slow_case["data"]["case"]["id"]
+            created["slow_case"] = slow_case_id
             lifecycle = await expect_ok(
                 client,
                 "create_task",
                 {
                     "name": f"MCP 自测生命周期任务 {suffix}",
-                    "case_ids": [demo_fail_case],
+                    "case_ids": [slow_case_id],
                     "environment_id": env_id,
                     "concurrency": 1,
                     "qps_limit": 5.0,
@@ -655,13 +676,32 @@ async def main() -> int:
                 {"task_id": lifecycle_id, "action": "start"},
                 "control_task.start",
             )
-            await expect_ok(
+            # 等待慢速用例真正进入 RUNNING，再终止以产生未完成用例
+            await asyncio.sleep(3.0)
+            abort_result = await expect_ok(
                 client,
                 "control_task",
                 {"task_id": lifecycle_id, "action": "abort"},
                 "control_task.abort",
             )
-            await asyncio.sleep(2.0)
+            confirm_token = (abort_result.get("data") or {}).get("confirm_token")
+            if confirm_token:
+                await expect_ok(
+                    client,
+                    "control_task",
+                    {
+                        "task_id": lifecycle_id,
+                        "action": "abort",
+                        "confirm_token": confirm_token,
+                    },
+                    "control_task.abort(confirm)",
+                )
+            aborted_lifecycle = await wait_task(client, lifecycle_id)
+            record(
+                "任务终止后进入 ABORTED",
+                aborted_lifecycle.get("status") == "ABORTED",
+                f"status={aborted_lifecycle.get('status')}",
+            )
             await expect_ok(
                 client,
                 "control_task",
@@ -1044,7 +1084,7 @@ async def main() -> int:
                     "payload": {
                         "code": role_code,
                         "name": "MCP 自测角色",
-                        "permission_codes": ["case:read"],
+                        "permission_codes": ["audit:read"],
                     },
                 },
                 "access.create_role",
@@ -1073,7 +1113,7 @@ async def main() -> int:
                 {
                     "action": "set_role_permissions",
                     "role_id": role_id,
-                    "payload": {"permission_codes": ["case:read", "stats:read"]},
+                    "payload": {"permission_codes": ["audit:read", "user:read"]},
                 },
                 "access.set_role_permissions",
             )
@@ -1158,6 +1198,7 @@ async def main() -> int:
                 ("env", "manage_environment", {"action": "delete", "env_id": created.get("env")}),
                 ("role", "manage_access_and_audit", {"action": "delete_role", "role_id": created.get("role")}),
                 ("case", "manage_case", {"action": "delete", "case_id": created.get("case")}),
+                ("slow_case", "manage_case", {"action": "delete", "case_id": created.get("slow_case")}),
             ]:
                 if any(value is None for value in args.values()):
                     continue

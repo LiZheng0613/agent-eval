@@ -13,7 +13,20 @@ from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import Integer, and_, case, column, exists, func, literal, not_, or_, select, union_all, values
+from sqlalchemy import (
+    Integer,
+    and_,
+    case,
+    column,
+    exists,
+    func,
+    literal,
+    not_,
+    or_,
+    select,
+    union_all,
+    values,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased

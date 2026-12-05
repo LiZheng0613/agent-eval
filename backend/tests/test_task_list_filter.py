@@ -10,7 +10,6 @@ import pytest
 from sqlalchemy import delete, event, select
 
 from billing_qa.api.v1.tasks import list_tasks
-from billing_qa.core.config import settings
 from billing_qa.db.base import now
 from billing_qa.db.session import SessionLocal, engine
 from billing_qa.models.enums import TaskStatus

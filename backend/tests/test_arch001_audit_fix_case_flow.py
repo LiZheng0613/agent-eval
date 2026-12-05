@@ -14,11 +14,20 @@ from datetime import datetime
 import httpx
 import pytest
 from sqlalchemy import delete, select
+from test_rbac_and_onboarding import (
+    _add_pass,
+    _bump_case,
+    _current_user,
+    _login,
+    _make_user,
+    _mk_case,
+    _project,
+)
 
+from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.core.permissions import ALL_PERMISSION_CODES
-from billing_qa.core.config import settings
 from billing_qa.db.session import open_bypass_session
 from billing_qa.main import app
 from billing_qa.models.case_promotion import CasePromotion
@@ -29,7 +38,6 @@ from billing_qa.models.test_case import TestCaseRevision as RevisionModel
 from billing_qa.models.user import SysAuditLog, SysPermission, SysRole, SysUser, sys_role_permission
 from billing_qa.models.workspace import DomainMember, Project, ProjectMember
 from billing_qa.services.case_flow import service as cf
-from test_rbac_and_onboarding import PASSWORD, _add_pass, _bump_case, _current_user, _login, _make_user, _mk_case, _project, _role
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 

@@ -57,7 +57,7 @@ def is_template_reference(value: Any) -> bool:
 
 
 def mask_value(value: Any) -> Any:
-    return MASK if isinstance(value, str) else MASK
+    return MASK
 
 
 def mask_mapping(

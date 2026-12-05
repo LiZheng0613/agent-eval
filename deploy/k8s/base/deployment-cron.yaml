@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cron
+  labels:
+    app.kubernetes.io/name: cron
+    app.kubernetes.io/part-of: billing-qa
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cron
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cron
+        app.kubernetes.io/part-of: billing-qa
+    spec:
+      terminationGracePeriodSeconds: 1300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cron
+          image: billing-qa/backend:v1.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["cron"]
+          envFrom:
+            - configMapRef:
+                name: bqb-config
+            - secretRef:
+                name: bqb-secrets
+          env:
+            - name: APP_ROLE
+              value: cron
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: bqb-config
+                  key: POSTGRES_DB
+            - name: DB_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_USER
+            - name: DB_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: DB_APP_PASSWORD
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bqb-secrets
+                  key: REDIS_PASSWORD
+            - name: DATABASE_URL
+              value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)
+            - name: REDIS_URL
+              value: redis://:$(REDIS_PASSWORD)@redis:6379/1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: trace-data
+              mountPath: /data/traces
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import billing_qa"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import billing_qa"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      volumes:
+        - name: trace-data
+          persistentVolumeClaim:
+            claimName: trace-data
+        - name: tmp
+          emptyDir: {}

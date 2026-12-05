@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from billing_qa.models.enums import TemplateType
-from billing_qa.schemas.common import ORMModel, CollaborationOutMixin
+from billing_qa.schemas.common import CollaborationOutMixin, ORMModel
 from billing_qa.schemas.ops import AssetScope
 
 

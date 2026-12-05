@@ -1,0 +1,31 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# 极简单机 K8s 基线（ARCH-005 §6.2.4）：kubectl apply -k deploy/k8s/base
+# 全部应用组 replicas: 1；镜像版本由 kustomize images 统一替换。
+namespace: default
+
+resources:
+  - configmap.yaml
+  - secret.example.yaml
+  - pvc.yaml
+  - statefulset-postgres.yaml
+  - statefulset-valkey.yaml
+  - job-db-init.yaml
+  - deployment-api.yaml
+  - deployment-worker-qa.yaml
+  - deployment-worker-dev.yaml
+  - deployment-cron.yaml
+  - deployment-frontend.yaml
+  - services.yaml
+  - ingress.example.yaml
+
+images:
+  - name: billing-qa/backend
+    newTag: v1.2.0
+  - name: billing-qa/frontend
+    newTag: v1.2.0
+  - name: postgres
+    newTag: "18-alpine"
+  - name: valkey/valkey
+    newTag: "9-alpine"

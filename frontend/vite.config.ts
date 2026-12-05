@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), tailwindcss()],
   server: {
     host: '127.0.0.1',
     port: 5173,
@@ -25,9 +26,11 @@ export default defineConfig({
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
-        manualChunks: {
-          echarts: ['echarts'],
-          vue: ['vue', 'vue-router', 'pinia'],
+        // Vite 8（Rolldown）要求 manualChunks 为函数形式
+        manualChunks(id: string) {
+          if (id.includes('echarts')) return 'echarts'
+          if (/node_modules[\\/](vue|vue-router|pinia|@vue)/.test(id)) return 'vue'
+          return undefined
         },
       },
     },

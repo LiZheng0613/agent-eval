@@ -10,16 +10,17 @@ from __future__ import annotations
 import hashlib
 import secrets
 import string
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import is_platform_admin
+from billing_qa.core.cache import read_cache
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import (
     AppError,
@@ -28,7 +29,6 @@ from billing_qa.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from billing_qa.core.permissions import DOMAIN_ROLE_CODES_REQUIRING_APPROVAL, SYSTEM_ADMIN_CODE
 from billing_qa.db.base import now
 from billing_qa.models.user import SysRole, SysUser
 from billing_qa.models.workspace import (
@@ -610,6 +610,9 @@ async def remove_domain_member(
         resource_id=user_id,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
 
 
 # --------------------------------------------------------------------------- #
@@ -792,7 +795,10 @@ async def _ensure_reviewer_can_manage(
 ) -> None:
     """审批人必须实时持有对应的 members:manage 权限（平台管理员直通）。"""
     from billing_qa.core.authz import is_platform_admin
-    from billing_qa.core.project_scope import compute_domain_permissions, compute_project_permissions
+    from billing_qa.core.project_scope import (
+        compute_domain_permissions,
+        compute_project_permissions,
+    )
 
     if is_platform_admin(actor):
         return
@@ -933,7 +939,6 @@ async def pending_approvals_for_user(db: AsyncSession, user: CurrentUser) -> dic
     """聚合待我审批箱：所辖项目的入组/升级 + 所辖领域的加入/晋升 + （平台）新域注册。"""
     from billing_qa.core.authz import is_platform_admin
     from billing_qa.core.permissions import PLATFORM_PERMISSION_CODES
-    from billing_qa.core.project_scope import compute_domain_permissions, compute_project_permissions
     from billing_qa.services.workspaces.access import resolve_workspace_access
 
     access = await resolve_workspace_access(db, user)
@@ -1186,4 +1191,8 @@ async def review_domain_registration(
         detail={"domain_code": row.domain_code},
     )
     await db.commit()
+    await read_cache.bump_epoch("u", row.applicant_id)
+    if row.created_domain_id is not None:
+        await read_cache.bump_epoch("d", row.created_domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return row

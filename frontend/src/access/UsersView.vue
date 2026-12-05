@@ -501,15 +501,15 @@ onBeforeUnmount(() => {
         </svg>
         <input
           v-model="keyword"
-          class="w-40 border-0 bg-transparent text-[11px] text-ink outline-none"
+          class="w-40 border-0 bg-transparent text-[11px] text-ink outline-hidden"
           placeholder="搜索姓名或用户名（分号分隔多词）"
         />
       </label>
-      <select v-model="roleFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-none">
+      <select v-model="roleFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-hidden">
         <option value="all">全部角色</option>
         <option v-for="role in platformRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
       </select>
-      <select v-model="statusFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-none">
+      <select v-model="statusFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-hidden">
         <option value="all">全部状态</option>
 <option value="PENDING">待审批</option>
             <option value="ACTIVE">启用</option>
@@ -528,7 +528,7 @@ onBeforeUnmount(() => {
             <th class="w-8 px-3 py-2.5">
               <input
                 type="checkbox"
-                class="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
                 :checked="allChecked"
                 @change="toggleAll"
               />
@@ -553,7 +553,7 @@ onBeforeUnmount(() => {
             <td class="px-3 py-2.5" @click.stop>
               <input
                 type="checkbox"
-                class="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
                 :checked="selectedIds.includes(user.id)"
                 @change="toggleSelect(user.id)"
               />
@@ -675,7 +675,7 @@ onBeforeUnmount(() => {
                 <span class="label">角色</span>
                 <div class="mt-1 space-y-1">
                   <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
-                    <input v-model="createForm.role_ids" type="checkbox" :value="role.id" :disabled="!canPlatform('role:assign')" class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
+                    <input v-model="createForm.role_ids" type="checkbox" :value="role.id" :disabled="!canPlatform('role:assign')" class="mt-0.5 h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600" />
                     <span><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[9px] text-slate-400">{{ role.description || role.code }}</span></span>
                   </label>
                 </div>
@@ -737,7 +737,7 @@ onBeforeUnmount(() => {
                 <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
                   <input
                     type="checkbox"
-                    class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                    class="mt-0.5 h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
                     :checked="selectedRoleIds.includes(role.id)"
                     :disabled="!canPlatform('role:assign')"
                     @change="toggleRole(role.id)"
@@ -760,7 +760,7 @@ onBeforeUnmount(() => {
                     <input
                       v-if="canPlatform('domain:manage')"
                       type="checkbox"
-                      class="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                      class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
                       :checked="domainAssignments.some((item) => item.domain_id === domain.id)"
                       @change="toggleDomain(domain.id)"
                     />

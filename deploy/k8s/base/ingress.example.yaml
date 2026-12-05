@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bqb-ingress
+  labels:
+    app.kubernetes.io/part-of: billing-qa
+  annotations:
+    # WebSocket / MCP Streamable HTTP 长连接：关闭缓冲并放宽读写超时
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+    # SEC-07：边缘层再次阻断 /metrics（前端 Nginx 已配置 location = /metrics { return 403; }）
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location = /metrics { return 403; }
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: qa.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 8080

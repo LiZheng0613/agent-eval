@@ -7,10 +7,10 @@ SSRF 专项测试显式清空测试基座的回环放行（conftest 仅为本地
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket
 from typing import Any
 
-import ipaddress
 import pytest
 
 from billing_qa.core.config import settings

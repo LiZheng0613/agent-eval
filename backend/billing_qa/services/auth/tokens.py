@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import secrets
 from datetime import datetime, timedelta
 from typing import Any
@@ -17,7 +16,13 @@ from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
-from billing_qa.core.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError  # noqa: F401 - AppError re-exported for callers
+from billing_qa.core.exceptions import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from billing_qa.core.permissions import ALL_PERMISSION_CODES, PAT_FORBIDDEN_PERMISSIONS
 from billing_qa.core.project_scope import compute_project_permissions
 from billing_qa.core.security import ADMIN_TOKEN_PREFIX, PAT_PREFIX, hash_api_token

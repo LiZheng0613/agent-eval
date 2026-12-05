@@ -78,6 +78,8 @@ services:
       - /tmp:size=64m,mode=1777
       - /var/cache/nginx:size=64m,mode=1777
       - /etc/nginx/conf.d:size=4m,mode=1777
+      - /var/log/nginx:size=32m,mode=1777
+      - /var/run:size=8m,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -96,7 +98,7 @@ services:
     command:
       - sh
       - -c
-      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec redis-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
+      - 'if [ -z "$${REDISCLI_AUTH}" ]; then echo "[ERROR] 内置 Valkey/Redis 必须配置 REDIS_PASSWORD" >&2; exit 1; fi; exec valkey-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"'
     volumes:
       - redis_data:/data
     deploy:

@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from billing_qa.schemas.common import ORMModel, CollaborationOutMixin
+from billing_qa.schemas.common import CollaborationOutMixin, ORMModel
 
 AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
 

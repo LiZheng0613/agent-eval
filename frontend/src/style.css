@@ -1,8 +1,54 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+/*
+ * Tailwind CSS v4 CSS-first 主题（ARCH-005 WP-06）：
+ * 完整保留 v3 tailwind.config.js 中的 brand / canvas / ink / line 色板、
+ * 字体、圆角、阴影与 fade-up 动画 token。
+ */
+@theme {
+  --color-canvas: #f5f5f7;
+  --color-line: #e8e8ed;
+  --color-line-soft: #f0f0f4;
+  --color-line-strong: #dcdfe6;
+  --color-ink: #111827;
+  --color-ink-soft: #374151;
+  --color-ink-muted: #6b7280;
+  --color-ink-faint: #9ca3af;
+  --color-brand: #4f46e5;
+  --color-brand-deep: #4338ca;
+  --color-brand-soft: #eef2ff;
+  --color-brand-edge: #e0e7ff;
+  --font-sans: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --radius-tile: 20px;
+  --shadow-tile: 0 1px 2px rgba(17, 24, 39, 0.04), 0 18px 40px -36px rgba(17, 24, 39, 0.55);
+  --shadow-tile-lift: 0 2px 6px rgba(17, 24, 39, 0.06), 0 26px 50px -34px rgba(17, 24, 39, 0.45);
+  --shadow-rail: 0 1px 2px rgba(17, 24, 39, 0.04), 0 24px 48px -34px rgba(17, 24, 39, 0.4);
+  --shadow-panel: 0 1px 2px rgba(17, 24, 39, 0.04), 0 18px 40px -36px rgba(17, 24, 39, 0.55);
+  --animate-fade-up: fade-up 0.25s ease-out;
+
+  @keyframes fade-up {
+    0% {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+}
 
 @layer base {
+  /* Tailwind v4 默认 border-color 变为 currentColor，显式恢复 v3 语义 */
+  *,
+  ::before,
+  ::after,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-line);
+  }
+
   html,
   body,
   #app {
@@ -40,7 +86,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid theme('colors.brand.DEFAULT');
+    outline: 2px solid var(--color-brand);
     outline-offset: 2px;
   }
 
@@ -148,7 +194,7 @@
   }
 
   .input {
-    @apply w-full rounded-xl border border-line bg-white px-3 py-2 text-sm text-ink outline-none transition placeholder:text-slate-500 focus:border-brand focus:ring-2 focus:ring-brand/15 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-70;
+    @apply w-full rounded-xl border border-line bg-white px-3 py-2 text-sm text-ink outline-hidden transition placeholder:text-slate-500 focus:border-brand focus:ring-2 focus:ring-brand/15 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-70;
   }
 
   /* AI 回填后的字段高亮：淡紫描边 + 微光，人工修改时仍可编辑。 */

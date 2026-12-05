@@ -363,7 +363,7 @@ onMounted(async () => {
           <span
             class="grid h-7 w-7 flex-none place-items-center rounded-lg transition-colors duration-150"
             :class="selectedRole?.id === role.id
-              ? 'bg-brand text-white shadow-sm'
+              ? 'bg-brand text-white shadow-xs'
               : 'bg-brand-soft text-brand group-hover:bg-brand-edge'"
           >
             <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -451,7 +451,7 @@ onMounted(async () => {
   <div class="mb-2.5 flex flex-wrap items-center gap-2">
     <label class="flex h-[30px] items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-slate-400 focus-within:border-indigo-200">
       <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path stroke-linecap="round" d="m20 20-3.5-3.5" /></svg>
-      <input v-model="search" class="w-40 border-0 bg-transparent text-[11px] text-ink outline-none" placeholder="搜索权限名称或权限码（分号分隔多词）" />
+      <input v-model="search" class="w-40 border-0 bg-transparent text-[11px] text-ink outline-hidden" placeholder="搜索权限名称或权限码（分号分隔多词）" />
     </label>
     <span class="text-[9px] text-slate-400">{{ SCOPE_LABEL[selectedScope] }} · {{ scopedPermissions.length }} 项权限 · {{ groups.length }} 个模块组</span>
     <span v-if="isLockedRole" class="ml-auto rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[8.5px] text-amber-800">{{ isAdminRole ? '系统管理员权限固定为全量' : '普通平台成员为内置空权限底座' }}</span>
@@ -493,7 +493,7 @@ onMounted(async () => {
               @change="toggleCode(item.code)"
             />
             <span class="h-4 w-7 rounded-full bg-slate-200 transition peer-checked:bg-indigo-600 peer-disabled:opacity-50" />
-            <span class="absolute left-0.5 h-3 w-3 rounded-full bg-white shadow transition peer-checked:translate-x-3" />
+            <span class="absolute left-0.5 h-3 w-3 rounded-full bg-white shadow-sm transition peer-checked:translate-x-3" />
           </label>
         </label>
       </div>

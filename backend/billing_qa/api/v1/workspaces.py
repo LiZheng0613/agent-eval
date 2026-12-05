@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import secrets
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -14,14 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import is_platform_admin, require_platform_permission
+from billing_qa.core.cache import read_cache
 from billing_qa.core.client_ip import resolve_client_ip
 from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
 from billing_qa.core.context import CurrentUser
+from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import AppError, ConflictError, NotFoundError, ValidationError
-from billing_qa.core.project_scope import compute_domain_permissions
-from billing_qa.core.permissions import ALL_PERMISSION_CODES, PAT_FORBIDDEN_PERMISSIONS
-from billing_qa.core.project_scope import compute_project_permissions
+from billing_qa.core.permissions import ALL_PERMISSION_CODES
+from billing_qa.core.project_scope import compute_domain_permissions, compute_project_permissions
 from billing_qa.core.schedule_time import normalize_local
 from billing_qa.core.security import get_current_user
 from billing_qa.db.base import now
@@ -30,13 +28,13 @@ from billing_qa.models.user import SysRole, SysUser
 from billing_qa.models.workspace import (
     AgentDomain,
     DomainMember,
-    DomainRegistrationRequest,
     Project,
     ProjectInvite,
     ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
+from billing_qa.services.workspaces.access import resolve_workspace_access
 from billing_qa.services.workspaces.onboarding import (
     cancel_domain_registration,
     cancel_join_request,
@@ -51,17 +49,16 @@ from billing_qa.services.workspaces.onboarding import (
     list_my_join_requests,
     list_pending_join_requests,
     pending_approvals_for_user,
-    registration_out,
     redeem_invite_code,
+    registration_out,
     remove_domain_member,
-    revoke_invite,
     review_domain_registration,
     review_join_request,
+    revoke_invite,
     search_member_candidates,
     sync_tokens_after_membership_change,
     upsert_domain_member,
 )
-from billing_qa.services.workspaces.access import resolve_workspace_access
 
 router = APIRouter(prefix="/workspaces", tags=["工作空间"])
 
@@ -340,6 +337,8 @@ async def update_domain(
             raise ValidationError("业务域编码创建后不可修改")
         setattr(domain, key, value)
     await db.commit()
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return _domain_out(domain)
 
 
@@ -382,6 +381,8 @@ async def create_project(
     project = Project(**payload.model_dump())
     db.add(project)
     await db.commit()
+    await read_cache.bump_epoch("d", project.domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return _project_out(project)
 
 
@@ -396,6 +397,9 @@ async def update_project(
     for key, value in payload.model_dump(exclude_none=True).items():
         setattr(project, key, value)
     await db.commit()
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("d", project.domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return _project_out(project)
 
 
@@ -556,6 +560,9 @@ async def add_member(
         detail={"role": role.code},
     )
     await db.commit()
+    await read_cache.bump_epoch("u", payload.user_id)
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("overview", "global")
     return {
         "id": member.id,
         "project_id": project_id,
@@ -610,6 +617,9 @@ async def update_member(
         detail={"before": old_role_code, "after": role.code},
     )
     await db.commit()
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("overview", "global")
     return {"id": member.id, "role_code": role.code}
 
 
@@ -659,6 +669,9 @@ async def delete_member(
         resource_id=member.user_id,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("overview", "global")
     return {"deleted": True}
 
 
@@ -973,6 +986,31 @@ async def domains_overview(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
+    """按用户权限集合严格隔离的多领域总览（ARCH-005 §4.3 域 3）。
+
+    Key 强制 ``u{user_id}`` + 用户/角色/总览三重 Epoch，**严禁**复用项目级
+    ``p{project_id}`` 统计键；命中同样只替代只读聚合，权限过滤仍由 DB 实时计算。
+    """
+    if user.is_pat or not settings.cache_enabled:
+        return await _compute_domains_overview(db, user)
+    eu = await read_cache.get_epoch("u", user.id)
+    er = await read_cache.get_epoch("roles", "global")
+    eo = await read_cache.get_epoch("overview", "global")
+    key = f"cache:domains_overview:u{user.id}:v{eu}.{er}.{eo}"
+    cached = await read_cache.get_json(key, domain="overview")
+    if isinstance(cached, dict):
+        return cached
+    payload = await _compute_domains_overview(db, user)
+    await read_cache.set_json(
+        key, payload, ttl=settings.cache_stats_ttl_seconds
+    )
+    return payload
+
+
+async def _compute_domains_overview(
+    db: AsyncSession,
+    user: CurrentUser,
+) -> dict:
     """仅聚合当前用户有权访问的领域 / 项目：所有统计均带 ``project_id IN (<allowed_ids>)``。"""
     from billing_qa.models.case_promotion import CasePromotion
     from billing_qa.models.execution import ExecutionRecord
@@ -1161,6 +1199,9 @@ async def upsert_domain_member_api(
             .values(token_version=SysUser.token_version + 1)
         )
     await db.commit()
+    await read_cache.bump_epoch("u", payload.user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return {"id": member.id, "user_id": payload.user_id, "role_code": after_code}
 
 
@@ -1184,6 +1225,9 @@ async def update_domain_member_api(
         .values(token_version=SysUser.token_version + 1)
     )
     await db.commit()
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
     role = await db.get(SysRole, payload.role_id)
     return {"id": member.id, "role_code": role.code if role else None}
 
@@ -1200,6 +1244,9 @@ async def remove_domain_member_api(
     if member is None or member.domain_id != domain_id:
         raise NotFoundError("业务域成员不存在")
     await remove_domain_member(db, domain_id=domain_id, user_id=member.user_id, actor=user)
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return {"deleted": True}
 
 
@@ -1270,6 +1317,16 @@ async def review_join_request_api(
         approved_role_id=payload.approved_role_id,
         comment=payload.comment,
     )
+    target_user_id = getattr(row, "user_id", None)
+    if target_user_id is not None:
+        await read_cache.bump_epoch("u", target_user_id)
+    target_domain_id = getattr(row, "domain_id", None)
+    if target_domain_id is not None:
+        await read_cache.bump_epoch("d", target_domain_id)
+    target_project_id = getattr(row, "project_id", None)
+    if target_project_id is not None:
+        await read_cache.bump_epoch("p", target_project_id)
+    await read_cache.bump_epoch("overview", "global")
     return join_request_out(row)
 
 
@@ -1392,6 +1449,12 @@ async def redeem_invite_api(
         detail={"target_type": result["target_type"]},
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
+    if result.get("domain_id") is not None:
+        await read_cache.bump_epoch("d", result["domain_id"])
+    if result.get("project_id") is not None:
+        await read_cache.bump_epoch("p", result["project_id"])
+    await read_cache.bump_epoch("overview", "global")
     return result
 
 

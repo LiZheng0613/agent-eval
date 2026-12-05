@@ -248,7 +248,7 @@ onMounted(load)
           :key="item.key"
           type="button"
           class="flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition"
-          :class="tab === item.key ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:text-ink'"
+          :class="tab === item.key ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
           @click="tab = item.key"
         >
           {{ item.label }}

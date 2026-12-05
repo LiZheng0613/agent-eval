@@ -12,11 +12,9 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.core import control_store as control_store_module
 from billing_qa.core.control_store import ControlStore, control_store
 from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session
-from billing_qa.models.enums import ExecutionStatus
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
@@ -730,9 +728,9 @@ async def test_health_reports_redis_mode() -> None:
 
 
 async def test_alembic_single_head_includes_new_migration() -> None:
-    from billing_qa.db.migrations import alembic_config
-
     from alembic.script import ScriptDirectory
+
+    from billing_qa.db.migrations import alembic_config
 
     script = ScriptDirectory.from_config(alembic_config())
     heads = script.get_heads()

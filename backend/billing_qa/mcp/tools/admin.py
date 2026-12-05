@@ -45,25 +45,24 @@ async def _run_cleanup(client: InternalBackendClient, body: dict[str, Any]) -> M
     effective_dry_run = (
         settings.cleanup_dry_run if raw_dry_run is None else bool(raw_dry_run)
     )
-    if not effective_dry_run:
-        if not await consume_confirm_token(
-            body.get("confirm_token"),
+    if not effective_dry_run and not await consume_confirm_token(
+        body.get("confirm_token"),
+        tool_name="manage_maintenance",
+        action="run_cleanup",
+        params=params,
+    ):
+        preview = await client.request_json(
+            "POST", "/maintenance/cleanup/preview", json_body=params
+        )
+        return await issue_confirm_token(
             tool_name="manage_maintenance",
             action="run_cleanup",
             params=params,
-        ):
-            preview = await client.request_json(
-                "POST", "/maintenance/cleanup/preview", json_body=params
-            )
-            return await issue_confirm_token(
-                tool_name="manage_maintenance",
-                action="run_cleanup",
-                params=params,
-                preview=preview,
-                summary="真实数据清理（dry_run=false）",
-                web_url=web_url("/settings"),
-                hints=["可先调用 preview_cleanup 查看待清理数据规模"],
-            )
+            preview=preview,
+            summary="真实数据清理（dry_run=false）",
+            web_url=web_url("/settings"),
+            hints=["可先调用 preview_cleanup 查看待清理数据规模"],
+        )
     data = await client.request_json(
         "POST", "/maintenance/cleanup/run", json_body=params
     )

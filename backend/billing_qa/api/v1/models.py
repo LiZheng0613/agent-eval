@@ -12,9 +12,11 @@ from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
+from billing_qa.api.v1.asset_collaboration_routes import (
+    decorate_collaboration,
+    register_collaboration_routes,
+)
 from billing_qa.api.v1.serializers import model_to_out
-from billing_qa.services.asset_collaboration import MODEL_SPEC, ensure_deletable_or_deprecate
 from billing_qa.core.asset_scope import (
     can_reveal_asset_secret_async,
     resolve_scope_target,
@@ -51,7 +53,13 @@ from billing_qa.schemas.model_config import (
     OpenCodeCatalogOut,
     OpenCodeCatalogRequest,
 )
-from billing_qa.services.llm.client import LLMClient, LLMError, ModelContext, validate_opencode_directory
+from billing_qa.services.asset_collaboration import MODEL_SPEC, ensure_deletable_or_deprecate
+from billing_qa.services.llm.client import (
+    LLMClient,
+    LLMError,
+    ModelContext,
+    validate_opencode_directory,
+)
 from billing_qa.services.llm.opencode_catalog import fetch_opencode_catalog
 from billing_qa.services.llm.registry import invalidate_model_cache
 

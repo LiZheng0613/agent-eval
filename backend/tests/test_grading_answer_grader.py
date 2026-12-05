@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Self
+
 import pytest
 
 from billing_qa.services.grading.answer_grader import grade_answer
@@ -205,7 +207,7 @@ async def test_all_must_degraded_with_unavailable_judge_is_unverified_grading() 
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        async def __aenter__(self) -> "_FailingClient":
+        async def __aenter__(self) -> Self:
             return self
 
         async def __aexit__(self, *exc_info: object) -> None:

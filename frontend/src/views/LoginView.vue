@@ -158,7 +158,7 @@ async function submitRegister(): Promise<void> {
           <button
             type="button"
             class="flex-1 rounded-lg py-1.5 transition"
-            :class="tab === 'login' ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:text-ink'"
+            :class="tab === 'login' ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
             @click="tab = 'login'; localError = null; info = null"
           >
             登录
@@ -167,7 +167,7 @@ async function submitRegister(): Promise<void> {
             v-if="!registerClosed"
             type="button"
             class="flex-1 rounded-lg py-1.5 transition"
-            :class="tab === 'register' ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:text-ink'"
+            :class="tab === 'register' ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
             @click="tab = 'register'; localError = null; info = null"
           >
             自助注册

@@ -9,8 +9,11 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.api.v1.asset_collaboration_routes import (
+    decorate_collaboration,
+    register_collaboration_routes,
+)
 from billing_qa.api.v1.environments import assert_environment_access
-from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
 from billing_qa.core.asset_scope import (
     can_reveal_asset_secret_async,
     resolve_scope_target,
@@ -27,11 +30,6 @@ from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
-from billing_qa.services.asset_collaboration import (
-    CAPABILITY_SPEC,
-    DATASOURCE_SPEC,
-    ensure_deletable_or_deprecate,
-)
 from billing_qa.models.capability import Capability, DataSource
 from billing_qa.models.environment import Environment
 from billing_qa.models.gold_query import GoldQuery
@@ -51,6 +49,11 @@ from billing_qa.schemas.ops import (
     ProbeResult,
 )
 from billing_qa.services.adapter.target_api import EnvContext
+from billing_qa.services.asset_collaboration import (
+    CAPABILITY_SPEC,
+    DATASOURCE_SPEC,
+    ensure_deletable_or_deprecate,
+)
 from billing_qa.services.capability.service import execute_capability, probe_data_source
 from billing_qa.services.facts import iter_envelope_facts
 

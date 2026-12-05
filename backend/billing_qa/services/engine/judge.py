@@ -333,10 +333,9 @@ async def run_judges(
     incomplete_fatal = False
     judge_incomplete = bool(errors)
     if errors:
-        if strategy == "VETO":
-            incomplete_fatal = True
-        else:
-            incomplete_fatal = len(outcomes) < len(models) / 2
+        incomplete_fatal = (
+            True if strategy == "VETO" else len(outcomes) < len(models) / 2
+        )
         if incomplete_fatal:
             passed = False
         logger.warning(

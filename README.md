@@ -5,11 +5,11 @@
 **面向多业务域对话式 AI Agent 的自动化批量评测、精密判分与全生命周期质量治理平台**
 
 <p>
-  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white">
+  <img alt="Python 3.14" src="https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white">
-  <img alt="Vue 3.5" src="https://img.shields.io/badge/Vue-3.5%20%2B%20TS-4FC08D?logo=vuedotjs&logoColor=white">
-  <img alt="PostgreSQL 16" src="https://img.shields.io/badge/PostgreSQL-16%20FORCE%20RLS-4169E1?logo=postgresql&logoColor=white">
-  <img alt="Redis 7" src="https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white">
+  <img alt="Vue 3.5" src="https://img.shields.io/badge/Vue-3.5%20%2B%20TS%205.9-4FC08D?logo=vuedotjs&logoColor=white">
+  <img alt="PostgreSQL 18" src="https://img.shields.io/badge/PostgreSQL-18%20FORCE%20RLS-4169E1?logo=postgresql&logoColor=white">
+  <img alt="Valkey 9" src="https://img.shields.io/badge/Valkey-9-DC382D?logo=redis&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-35%20Tools%20%7C%209%20Resources%20%7C%205%20Prompts-6366F1">
 </p>
 
@@ -68,13 +68,13 @@
 ### 6. 原生 MCP 编排 + 零停机高吞吐企业架构
 专为 AI Native 工作流与大规模回归稳定性而生：
 - **原生 MCP Streamable HTTP（`POST /mcp`）**：内置 **35 Tools / 9 Resources / 5 Prompts**，让 OpenCode / Claude / 内部 AI Agent 直接驱动用例起草、回归执行、Trace 根因定位与发布门禁报告；配备 **`PROJECT` / `USER` / `GLOBAL` 三类用户绑定安全令牌**，全程记录真实 `actor_id` 审计。
-- **零新增中间件 + 零停机热发布**：仅依赖 PostgreSQL 16 + Redis 7；后端同镜像拆分为 `api / worker-qa / worker-dev / cron / db-init` 五类无状态进程，Trace 经 Zstd 按团队物理冷热分治，支持失败指数退避重试、断点续做/崩溃自愈，以及 **`< 20s` API 蓝绿切换 + 在途长耗时用例永不中断的 Worker 软排空**。
+- **零新增中间件 + 零停机热发布**：仅依赖 PostgreSQL 18 + Valkey 9；后端同镜像拆分为 `api / worker-qa / worker-dev / cron / db-init` 五类无状态进程，Trace 经 Zstd 按团队物理冷热分治，支持失败指数退避重试、断点续做/崩溃自愈，以及 **`< 20s` API 蓝绿切换 + 在途长耗时用例永不中断的 Worker 软排空**。
 
 ---
 
 ## 硬核技术架构
 
-> **拒绝玩具脚本式实现**——全系统按企业级高可靠、多租户、零停机标准工程化设计，且**零新增重型中间件**（仅依赖 PostgreSQL 16 + Redis 7）。
+> **拒绝玩具脚本式实现**——全系统按企业级高可靠、多租户、零停机标准工程化设计，且**零新增重型中间件**（仅依赖 PostgreSQL 18 + Valkey 9）。
 
 ```mermaid
 flowchart TB
@@ -84,7 +84,7 @@ flowchart TB
     end
 
     subgraph Edge["边缘网关"]
-        NGX["Nginx 1.27 (非 root / read_only)\nSPA · WS · MCP SSE · upstream_api.inc 蓝绿热切"]
+        NGX["Nginx 1.30 (非 root / read_only)\nSPA · WS · MCP SSE · upstream_api.inc 蓝绿热切"]
     end
 
     subgraph Runtime["同镜像五类无状态进程 (UID 10001 / cap_drop: ALL)"]
@@ -95,8 +95,8 @@ flowchart TB
     end
 
     subgraph Data["数据与控制面（零新增中间件）"]
-        PG[("PostgreSQL 16\n低权限账号 + 事务级 FORCE RLS\n4-GUC 上下文自动重放")]
-        RD[("Redis 7\nZSET 三层并发槽位 · 心跳租约\nEventBus Fail-Closed 推送")]
+        PG[("PostgreSQL 18\n低权限账号 + 事务级 FORCE RLS\n4-GUC 上下文自动重放")]
+        RD[("Valkey 9\nZSET 三层并发槽位 · 心跳租约\nEventBus Fail-Closed 推送")]
         FS[("Zstd 冷热存储\n{domain}/{stage}/p_{pid}\n原子落盘 · 流式 Gzip 导出")]
     end
 
@@ -144,7 +144,7 @@ docker compose -f docker-compose.yml -f deploy/compose/docker-compose.demo.yml u
 
 ### 方式二：本机源码开发启动（Windows / Linux / macOS）
 
-> 前置依赖：Python 3.11+、Node.js 18+、PostgreSQL 15+、Redis 6+
+> 前置依赖：Python 3.14+、Node.js 26+、PostgreSQL 18+、Valkey 9+
 
 ```bash
 # 1. 初始化后端配置、建库并写入演示数据
@@ -198,15 +198,15 @@ cd ../frontend && npm run typecheck && npm run build
 
 | 层级 | 技术选型 |
 | :--- | :--- |
-| **后端与引擎** | Python 3.12 · FastAPI · SQLAlchemy 2.0 Async · Alembic · FastMCP · Jinja2 Sandbox · Zstd |
-| **前端界面** | Vue 3.5 (`<script setup>`) · TypeScript · Vite · Tailwind CSS · Pinia · ECharts |
-| **数据与控制面** | PostgreSQL 16（事务级 `FORCE RLS`）· Redis 7（并发槽位 / 租约 / EventBus）· Nginx 1.27 |
+| **后端与引擎** | Python 3.14 · FastAPI · SQLAlchemy 2.0 Async · Alembic · FastMCP 1.x · Jinja2 Sandbox · Zstd |
+| **前端界面** | Vue 3.5 (`<script setup>`) · TypeScript 5.9 · Vite 8（Rolldown）· Tailwind CSS v4 · Pinia · ECharts 6 |
+| **数据与控制面** | PostgreSQL 18（事务级 `FORCE RLS`）· Valkey 9（并发槽位 / 租约 / EventBus / 精准读缓存）· Nginx 1.30 |
 
 ```text
 batch_test/
 ├── backend/       # FastAPI API、独立 Worker/Cron、执行与判分引擎、PG RLS、MCP 服务端与内置 Mock
 ├── frontend/      # Vue 3 + TS 多租户 SPA、调试工作台、Trace 诊断、流转中心与权限管理
-├── deploy/        # 生产/外部库/演示 Compose 叠加层、Nginx TLS/蓝绿配置、构建与发布脚本
+├── deploy/        # 生产/外部库/演示 Compose、单机 K8s Kustomize 清单、Nginx TLS/蓝绿配置与发布脚本
 └── docs/          # 规范化文档中心（架构设计 / 实践指南 / 格式契约）
 ```
 

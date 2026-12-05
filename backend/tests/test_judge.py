@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import Any, Self
 
@@ -428,8 +429,6 @@ def test_majority_at_or_above_half_is_degraded_but_not_fatal(monkeypatch: Any) -
 
 def test_all_judge_failures_still_raise(monkeypatch: Any) -> None:
     aggregate = None
-    try:
+    with contextlib.suppress(LLMError):
         aggregate = _run_judges_with_failures(monkeypatch, {"A", "B", "C"}, "AVG")
-    except LLMError:
-        pass
     assert aggregate is None

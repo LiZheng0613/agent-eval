@@ -81,7 +81,6 @@ def test_set_and_keyword_matching_respects_number_boundaries() -> None:
 def test_clarity_anchor_handles_integer_float() -> None:
     """P3-02：整值浮点锚点 100.0 应能命中答案中的「100元」，不误扣 25 分。"""
     from billing_qa.schemas.case import AnswerEnvelope
-
     from billing_qa.services.grading.answer_grader import _clarity_score
 
     envelope = AnswerEnvelope(must=[FactAtom(id="amount", kind="scalar", value=100.0, unit="CNY")])

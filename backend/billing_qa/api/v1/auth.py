@@ -8,8 +8,8 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.client_ip import resolve_client_ip
 from billing_qa.core.authz import is_platform_admin
+from billing_qa.core.client_ip import resolve_client_ip
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.control_store import control_store
@@ -49,7 +49,7 @@ def _request_meta(request: Request) -> tuple[str | None, str | None, str]:
     return ip, request.headers.get("user-agent"), request.url.path
 
 
-__all__ = ["router", "resolve_client_ip"]
+__all__ = ["resolve_client_ip", "router"]
 
 
 def _profile(
@@ -154,7 +154,6 @@ async def register(
     db: AsyncSession = Depends(get_db),
 ) -> RegisterResponse:
     """自助注册：强绑 PLATFORM_MEMBER；支持携带邀请码同事务原子入组；审计不落明文密码 / 邀请码。"""
-    from billing_qa.core.security import PASSWORD_MIN_LENGTH
     from billing_qa.services.auth.service import register_user
 
     ip, user_agent, path = _request_meta(request)

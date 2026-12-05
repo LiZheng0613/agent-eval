@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import logging
+import asyncio
+import signal
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -12,7 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from billing_qa.api.v1.router import api_router
+from billing_qa.core.asset_scope import invalidate_current_l2_cache
 from billing_qa.core.audit import audit_mutation_middleware
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
     can_write_domain_var,
@@ -29,6 +33,7 @@ from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import AppError
 from billing_qa.core.logging import get_logger, setup_logging
+from billing_qa.core.metrics import record_http_request, render_metrics
 from billing_qa.db.rls import verify_rls_runtime_role
 from billing_qa.db.session import SessionLocal, dispose_engine, engine
 from billing_qa.mcp import mcp_lifespan, mount_mcp
@@ -38,10 +43,57 @@ from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
 
 logger = get_logger(__name__)
 
+#: ARCH-005 §6.2.1：收到 SIGTERM 后立即置位，Readiness 返回 503 完成优雅摘流，
+#: 在途请求仍由 Uvicorn 排空；Liveness 完全不受影响（零外部 IO）。
+_shutting_down = False
+
+
+def mark_shutting_down() -> None:
+    global _shutting_down
+    _shutting_down = True
+
+
+def is_shutting_down() -> bool:
+    return _shutting_down
+
+
+def _install_shutdown_signal_probe() -> None:
+    """在 Uvicorn 既有信号处理器前追加摘流置位（链式保留原处理器）。
+
+    Uvicorn 在 lifespan 启动期间已安装 SIGTERM/SIGINT 处理器；这里读取并包装
+    原处理器，确保既能把 Readiness 置为 503，又不阻断 Uvicorn 正常优雅退出。
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            handlers: dict[Any, Any] = getattr(loop, "_signal_handlers", {}) or {}
+            previous = handlers.get(sig)
+            if previous is None:
+                # 无既有处理器（非 Uvicorn 运行或 Windows）：不抢占默认行为。
+                continue
+
+            def _handler(prev=previous) -> None:
+                mark_shutting_down()
+                prev()
+
+            loop.add_signal_handler(sig, _handler)
+        except (NotImplementedError, RuntimeError, ValueError):
+            # Windows / 非主线程不支持 add_signal_handler：由 lifespan finally 兜底。
+            continue
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _shutting_down
+    _shutting_down = False
     setup_logging()
+    _install_shutdown_signal_probe()
     logger.info("%s 启动中 (env=%s)", settings.app_name, settings.app_env)
     # 生产防呆硬拦截：任何“无项目上下文回退 / MCP 无 PAT 放行”的开关都必须为空。
     if settings.is_production:
@@ -97,6 +149,7 @@ async def lifespan(app: FastAPI):
         async with mcp_lifespan():
             yield
     finally:
+        mark_shutting_down()
         await cleanup_dispatcher.stop()
         await schedule_dispatcher.stop()
         await scheduler.shutdown()
@@ -135,6 +188,62 @@ app.add_middleware(
 )
 # P2-15：任务 / 环境 / 工作空间的关键写接口声明式审计（响应后独立事务落 audit_log）
 app.middleware("http")(audit_mutation_middleware)
+
+
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    """ARCH-005 §6.2.3：采集 HTTP 请求耗时（仅 METRICS_ENABLED=true 时累计）。"""
+    started = time.perf_counter()
+    response = await call_next(request)
+    if settings.metrics_enabled:
+        route = request.scope.get("route")
+        path = getattr(route, "path", None) or request.url.path
+        record_http_request(
+            request.method, str(path), response.status_code, time.perf_counter() - started
+        )
+    return response
+
+
+@app.middleware("http")
+async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
+    """资产写接口提交后 O(1) 失效 L2 解析缓存（ARCH-005 §4.3 域 2）。
+
+    放在 tenant_context_middleware 内层，确保失效时项目/域上下文仍然有效；
+    仅对成功的非只读请求生效。
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and response.status_code < 400
+        and path.startswith(
+            (
+                "/api/v1/models",
+                "/api/v1/prompts",
+                "/api/v1/calibers",
+                "/api/v1/capabilities",
+                "/api/v1/data-sources",
+                "/api/v1/asset-collaboration",
+            )
+        )
+    ):
+        try:
+            await invalidate_current_l2_cache()
+        except Exception:
+            logger.exception("L2 资产缓存失效失败 path=%s", path)
+    elif (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and response.status_code < 400
+        and path.startswith(("/api/v1/cases", "/api/v1/case-flow"))
+    ):
+        try:
+            info = current_project_var.get()
+            if info is not None:
+                await read_cache.bump_epoch("stats_p", info.id)
+            await read_cache.bump_epoch("overview", "global")
+        except Exception:
+            logger.exception("用例/晋升统计缓存失效失败 path=%s", path)
+    return response
 
 
 @app.middleware("http")
@@ -247,6 +356,42 @@ async def health() -> dict:
     except Exception:
         db_ok = False
     return {"status": "ok" if db_ok else "degraded", "redis_mode": control_store.redis_mode}
+
+
+@app.get("/health/live", tags=["系统"], summary="存活探针（零外部 IO）")
+async def health_live() -> dict:
+    """K8s Liveness：仅校验进程事件循环存活，绝不查 DB/Valkey。"""
+    return {"status": "ok"}
+
+
+@app.get("/health/ready", tags=["系统"], summary="就绪探针（PG + Valkey + 摘流态）")
+async def health_ready() -> Response:
+    """K8s Readiness：依赖不可用或 SIGTERM 摘流时返回 503（不暴露内部细节）。"""
+    from sqlalchemy import text
+
+    if is_shutting_down():
+        return JSONResponse(status_code=503, content={"status": "not_ready"})
+    db_ok = True
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+    redis_ok = await control_store.ping()
+    if db_ok and redis_ok and not is_shutting_down():
+        return JSONResponse(status_code=200, content={"status": "ready"})
+    return JSONResponse(status_code=503, content={"status": "not_ready"})
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics_endpoint() -> Response:
+    """ARCH-005 §6.2.3：Prometheus 文本指标（Nginx 默认阻断公网访问）。"""
+    if not settings.metrics_enabled:
+        return JSONResponse(status_code=404, content={"code": "NOT_FOUND", "message": "Not Found"})
+    return Response(
+        content=await render_metrics(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 # MCP Streamable HTTP 端点（/mcp）。必须放在其余路由之后，内部子应用挂在

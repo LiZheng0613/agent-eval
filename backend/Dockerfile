@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Builder — install Python dependencies into an isolated venv
 # ==============================================================================
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 
 # 国内构建可通过 --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple 切换镜像源
 ARG PIP_INDEX_URL=https://pypi.org/simple
@@ -24,7 +24,7 @@ RUN /opt/venv/bin/pip install --upgrade pip setuptools wheel && \
 # ==============================================================================
 # Stage 2: Runtime — minimal non-root image
 # ==============================================================================
-FROM python:3.12-slim AS runtime
+FROM python:3.14-slim AS runtime
 
 ARG APP_VERSION=dev
 ARG VCS_REF=unknown

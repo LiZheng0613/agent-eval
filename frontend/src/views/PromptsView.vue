@@ -978,7 +978,7 @@ onMounted(() => {
           <textarea v-model="metaForm.description" class="input" rows="2" />
         </div>
         <label class="flex items-center gap-2 text-sm text-slate-700">
-          <input v-model="metaForm.is_active" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+          <input v-model="metaForm.is_active" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
           启用该模板
         </label>
       </div>

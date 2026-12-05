@@ -14,11 +14,22 @@ from typing import Any
 from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.asset_scope import can_manage_domain_assets, resolve_scope_target, scope_write_context, ScopeTarget
+from billing_qa.core.asset_scope import (
+    ScopeTarget,
+    can_manage_domain_assets,
+    resolve_scope_target,
+    scope_write_context,
+)
 from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import is_platform_admin
 from billing_qa.core.context import CurrentUser, current_project_var
-from billing_qa.core.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError
+from billing_qa.core.exceptions import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from billing_qa.core.secret_masker import mask_nested
 from billing_qa.db.base import now
 from billing_qa.models.test_case import TestCase
@@ -412,7 +423,7 @@ async def _typed_reference_conditions(db: AsyncSession, spec: AssetSpec, asset: 
         # judge_model_ids 为 JSON 数组：使用 JSON 包含（@>）精确匹配模型 ID
         try:
             return [TestCase.judge_model_ids.contains([asset_id])]
-        except Exception:  # noqa: BLE001 - 非数组列或方言不支持时退回文本匹配
+        except Exception:
             return [cast(TestCase.judge_model_ids, String).like(f"%{asset_id}%")]
     if resource == "prompt_template":
         return [

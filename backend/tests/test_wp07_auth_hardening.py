@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,7 +10,6 @@ import pytest
 from pydantic import ValidationError
 
 from billing_qa.api.v1 import auth as auth_api
-from billing_qa.api.v1 import ops as ops_api
 from billing_qa.api.v1 import ws as ws_api
 from billing_qa.core import audit as audit_module
 from billing_qa.core.audit import match_mutation_rule
@@ -336,7 +333,7 @@ async def test_record_mutation_audit_writes_row(monkeypatch: pytest.MonkeyPatch)
             captured["committed"] = True
 
     class _Ctx:
-        async def __aenter__(self) -> "_Session":
+        async def __aenter__(self) -> _Session:
             return _Session()
 
         async def __aexit__(self, *exc_info: object) -> None:

@@ -6,6 +6,10 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.api.v1.asset_collaboration_routes import (
+    decorate_collaboration,
+    register_collaboration_routes,
+)
 from billing_qa.core.asset_scope import (
     resolve_scope_target,
     scope_unique_conditions,
@@ -15,14 +19,13 @@ from billing_qa.core.audit import write_audit
 from billing_qa.core.authz import get_current_project, require_module_access
 from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import ConflictError, NotFoundError
-from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
-from billing_qa.services.asset_collaboration import CALIBER_SPEC, ensure_deletable_or_deprecate
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.candidate import Caliber
 from billing_qa.schemas.common import MessageResponse, Page
 from billing_qa.schemas.ops import CaliberCreate, CaliberOut, CaliberUpdate
+from billing_qa.services.asset_collaboration import CALIBER_SPEC, ensure_deletable_or_deprecate
 
 router = APIRouter(
     prefix="/calibers",

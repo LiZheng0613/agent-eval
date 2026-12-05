@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # 生产环境是否开放 /api/v1/docs（默认关闭，P3-07）；非生产环境始终开放
     api_docs_enabled: bool = False
+    # ARCH-005 §6.2.3：容器可观测性开关（JSON 结构化日志 / Prometheus 文本指标）。
+    log_format: str = "text"
+    metrics_enabled: bool = False
 
     # ---------- PostgreSQL ----------
     postgres_host: str = "127.0.0.1"
@@ -100,6 +103,9 @@ class Settings(BaseSettings):
     postgres_max_overflow: int = -1
     postgres_pool_recycle: int = 1800
     database_url: str | None = None
+    # ARCH-005 §6.2.2：asyncpg prepared statement 缓存大小。
+    # 默认 100；接入 PgBouncer 事务池时设 0（避免跨事务 prepared statement 冲突）。
+    postgres_statement_cache_size: int = 100
     # 迁移专用连接（billingqa_migrator / postgres）；为空时回退 DATABASE_URL。
     migration_database_url: str = ""
     # 运行时低权限业务账号（NOSUPERUSER NOBYPASSRLS），由 db-init 幂等创建并授权。
@@ -113,6 +119,15 @@ class Settings(BaseSettings):
     # ---------- Redis ----------
     redis_url: str = "redis://127.0.0.1:6379/1"
     redis_key_prefix: str = "batchtest:"
+
+    # ---------- 精准只读缓存（ARCH-005 §4 / §7.1）----------
+    # 是否开启 ReadCache（无 Valkey/Redis 时自动直穿 PG）。
+    cache_enabled: bool = True
+    cache_authz_ttl_seconds: int = 60
+    cache_asset_ttl_seconds: int = 120
+    cache_stats_ttl_seconds: int = 30
+    # Worker 进程内 BatchTask.qps_limit 微缓存 TTL（秒）。
+    worker_micro_cache_ttl_seconds: float = 5.0
 
     # ---------- 安全 ----------
     secret_key: str = "change-me-to-a-long-random-secret"
@@ -200,6 +215,9 @@ class Settings(BaseSettings):
     environment_concurrency_limit: int = 10
     # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
     concurrency_slot_ttl_seconds: int = 90
+    # ARCH-005 Fix-4：Valkey 可达但连续 >=3 次槽位丢失时的分级策略。
+    # WARN（默认）：继续完成当前长耗时用例；YIELD：取消在途协程并安全让出重排。
+    slot_loss_policy: str = "WARN"
 
     # ---------- SSRF 防护（P0-04）----------
     # 显式放行的内网网段 / 主机名（逗号分隔）。生产默认空 = 禁止一切 loopback/private/
@@ -325,6 +343,12 @@ class Settings(BaseSettings):
     def normalized_stage_filter(self) -> str:
         value = (self.worker_stage_filter or "ALL").strip().upper()
         return value if value in {"QA", "DEV", "ALL"} else "ALL"
+
+    @property
+    def normalized_slot_loss_policy(self) -> str:
+        """槽位丢失策略：仅 WARN / YIELD，非法值 Fail-Safe 回退 WARN。"""
+        value = (self.slot_loss_policy or "WARN").strip().upper()
+        return value if value in {"WARN", "YIELD"} else "WARN"
 
     @property
     def is_api_role(self) -> bool:

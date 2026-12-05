@@ -16,33 +16,36 @@ import hashlib
 import secrets
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import String, cast, delete, func, select, update
+from sqlalchemy import String, cast, delete, func, select
 
 from billing_qa.core.config import settings
-from billing_qa.core.context import project_context
+from billing_qa.core.context import CurrentUser
+from billing_qa.core.crypto import encrypt_value
+from billing_qa.core.exceptions import ConflictError, ForbiddenError
 from billing_qa.core.permissions import (
     DOMAIN_PERMISSION_CODES,
     PLATFORM_PERMISSION_CODES,
     PROJECT_PERMISSION_CODES,
-    PROJECT_ROLE_CODES,
     role_default_permissions,
 )
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.core.exceptions import ConflictError, ForbiddenError
-from billing_qa.core.security import create_access_token, hash_api_token, hash_password
-from billing_qa.db.session import SessionLocal, open_bypass_session
+from billing_qa.core.security import hash_api_token, hash_password
+from billing_qa.db.session import open_bypass_session
 from billing_qa.main import app
-from billing_qa.models.candidate import Caliber
-from billing_qa.models.enums import UserStatus
 from billing_qa.models.capability import DataSource
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.model_config import ModelConfig
-from billing_qa.models.user import SysAuditLog, SysPermission, SysRole, SysUser, sys_role_permission, sys_user_role
+from billing_qa.models.user import (
+    SysAuditLog,
+    SysPermission,
+    SysRole,
+    SysUser,
+    sys_role_permission,
+    sys_user_role,
+)
 from billing_qa.models.workspace import (
     AgentDomain,
     DomainMember,
@@ -159,8 +162,8 @@ async def rbac_world() -> AsyncIterator[dict]:
             project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),),
         )
         # 自定义项目角色：仅只读 + case:review
-        owner = await _role(db, "PROJECT_OWNER")
-        reviewer = await _role(db, "PROJECT_MAINTAINER")
+        await _role(db, "PROJECT_OWNER")
+        await _role(db, "PROJECT_MAINTAINER")
         custom = SysRole(
             code=names["custom_role"],
             name="自定义审核人",
@@ -504,7 +507,7 @@ async def test_ops_platform_endpoints_reject_project_members(rbac_world: dict) -
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
         async with open_bypass_session() as db:
-            owner = await _role(db, "PROJECT_OWNER")
+            await _role(db, "PROJECT_OWNER")
             bill_dev = await _project(db, "ask-bill-dev")
             sfx = rbac_world["sfx"]
             await _make_user(db, f"ops_owner_{sfx}", project_memberships=(("ask-bill-dev", "PROJECT_OWNER"),))
@@ -1656,7 +1659,7 @@ async def test_mcp_http_with_user_and_global_tokens(rbac_world: dict) -> None:
 # --------------------------------------------------------------------------- #
 # WP-07：case_flow 三层收口、反复流转 5 大防线与 QA_GOLDEN 盲测闭环
 # --------------------------------------------------------------------------- #
-async def _current_user(user_id: int) -> "CurrentUser":
+async def _current_user(user_id: int) -> CurrentUser:
     from billing_qa.core.security import _load_user_from_db
 
     async with open_bypass_session() as db:
@@ -1818,7 +1821,7 @@ async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
         with pytest.raises(ConflictError):
             await cf.submit_promotion(bill_qa.id, [qa_case], operator=qalead)
         # 审批：既有 QA_GOLDEN 被更新，未勾选 preserve_golden → 回落 QA_BASELINE 并写审计提示
-        approved_fwd = await cf.approve_promotion(fwd[0].id, project_id=bill_qa.id, reviewer=qalead)
+        await cf.approve_promotion(fwd[0].id, project_id=bill_qa.id, reviewer=qalead)
         async with open_bypass_session() as db:
             qa_row = await db.get(CaseModel, qa_case)
             assert qa_row.case_tier == "QA_BASELINE" and qa_row.environment_id == qa_env_id and qa_row.current_version == 3
@@ -1848,7 +1851,7 @@ async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
             assert qa_row.case_tier == "QA_GOLDEN" and qa_row.environment_id == qa_env_id
             assert "口径 v2" in (qa_row.expected_answer or "")
         # CREATE 流转单不允许传 preserve_golden
-        with pytest.raises(Exception):
+        with pytest.raises(ConflictError):
             await cf.approve_promotion(approved_back.id, project_id=bill_dev.id, reviewer=devlead, preserve_golden=True)
     finally:
         async with open_bypass_session() as db:

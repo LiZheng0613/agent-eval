@@ -7,10 +7,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 
 from billing_qa.core.control_store import control_store
-from billing_qa.core.exceptions import AppError
 from billing_qa.db.base import now
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.maintenance import MaintenanceRun

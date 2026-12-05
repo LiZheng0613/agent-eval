@@ -38,9 +38,16 @@ WORKER_DRAIN_RESTART_EXIT_CODE = 75
 
 
 def default_worker_id() -> str:
-    if settings.worker_id.strip():
-        return settings.worker_id.strip()
-    return f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+    """计算实例级唯一 Worker ID（ARCH-005 Fix-2）。
+
+    即便显式配置静态 ``WORKER_ID=bqb-worker-qa-1``，进程每次启动也附加唯一后缀
+    ``#<6位hex>``，从根源杜绝「重启后同名容器冒充前世 Worker」续租旧代际租约。
+    已带 ``#`` 的显式 ID 视为调用方自管启动标识，原样保留。
+    """
+    base = settings.worker_id.strip() or socket.gethostname()
+    if "#" in base:
+        return base
+    return f"{base}#{uuid.uuid4().hex[:6]}"
 
 
 async def main() -> int:

@@ -129,7 +129,7 @@ def _parse(url: str, *, field: str = "URL") -> tuple[str, str, int | None]:
         index = rest.find(sep)
         if index != -1:
             cut = min(cut, index)
-    authority, path_part = rest[:cut], rest[cut:]
+    authority = rest[:cut]
     if "@" in authority:
         raise SSRFBlockedError(f"{field} 不允许在地址中嵌入用户名或密码")
     host = authority
@@ -138,8 +138,13 @@ def _parse(url: str, *, field: str = "URL") -> tuple[str, str, int | None]:
         end = host.find("]")
         if end == -1:
             raise SSRFBlockedError(f"{field} 的 IPv6 地址格式错误")
-        port_part = host[end + 1 :]
+        port_text = host[end + 1 :]
         host = host[1:end]
+        if port_text:
+            try:
+                port = int(port_text.lstrip(":"))
+            except ValueError as exc:
+                raise SSRFBlockedError(f"{field} 端口不合法") from exc
     else:
         if ":" in host:
             host, _, port_text = host.rpartition(":")
@@ -205,10 +210,10 @@ async def assert_url_allowed(url: str, *, field: str = "URL") -> None:
             type=socket.SOCK_STREAM,
             proto=socket.IPPROTO_TCP,
         )
-    except (OSError, asyncio.TimeoutError) as exc:
+    except (TimeoutError, OSError) as exc:
         raise SSRFBlockedError(f"{field} 主机 {host} 无法解析") from exc
     addresses: list[str] = []
-    for family, _type, _proto, _canonical, sockaddr in infos:
+    for _family, _type, _proto, _canonical, sockaddr in infos:
         address_text = str(sockaddr[0]).split("%", 1)[0]
         try:
             address = ipaddress.ip_address(address_text)
@@ -258,13 +263,13 @@ def safe_client_kwargs(**overrides: Any) -> dict[str, Any]:
 
 
 __all__: Iterable[str] = (
-    "SSRFBlockedError",
     "ALLOWED_SCHEMES",
-    "allowlist_networks",
+    "SSRFBlockedError",
     "allowlist_hosts",
-    "assert_url_syntax",
-    "assert_url_allowed",
+    "allowlist_networks",
     "assert_relative_path",
+    "assert_url_allowed",
+    "assert_url_syntax",
     "is_ip_allowed",
     "join_environment_url",
     "safe_client_kwargs",

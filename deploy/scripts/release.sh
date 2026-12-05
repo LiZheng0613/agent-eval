@@ -389,7 +389,7 @@ wait_workers_registered() {
     deadline=$(( $(date +%s) + WORKER_READY_TIMEOUT ))
     while [[ $(date +%s) -lt ${deadline} ]]; do
         if docker exec "${api_container}" python -m billing_qa.ops_cli list 2>/dev/null \
-            | awk -v qa="${qa_id}" -v dev="${dev_id}" '$1 == qa || $1 == dev { found++ } END { exit(found >= 2 ? 0 : 1) }'; then
+            | awk -v qa="${qa_id}" -v dev="${dev_id}" '{ base=$1; sub(/#.*/, "", base); if (base == qa || base == dev) found++ } END { exit(found >= 2 ? 0 : 1) }'; then
             return 0
         fi
         sleep 1

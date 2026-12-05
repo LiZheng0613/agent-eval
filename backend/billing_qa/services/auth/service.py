@@ -11,12 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.audit import fit_audit_value
 from billing_qa.core.authz import is_platform_admin
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.exceptions import (
@@ -164,7 +165,7 @@ async def add_login_audit_safe(**fields: Any) -> None:
         async with open_bypass_session() as audit_db:
             add_audit(audit_db, actor=None, **fields)
             await audit_db.commit()
-    except Exception:  # noqa: BLE001 - 审计失败绝不能影响认证主流程
+    except Exception:
         logger.exception(
             "登录审计落库失败（已忽略，不影响失败计数与锁定）action=%s", fields.get("action")
         )
@@ -470,6 +471,7 @@ async def register_user(
         status_code=200 if not pending else 201,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user, [role], pending
 
 
@@ -495,6 +497,7 @@ async def approve_registration(db: AsyncSession, *, user_id: int, actor: Current
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user
 
 
@@ -519,6 +522,7 @@ async def reject_registration(db: AsyncSession, *, user_id: int, actor: CurrentU
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user
 
 
@@ -643,6 +647,12 @@ async def set_user_domain_roles(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user_id)
+    for domain_id in target:
+        await read_cache.bump_epoch("d", domain_id)
+    for domain_id in before:
+        await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
     return result
 
 
@@ -871,6 +881,7 @@ async def create_user(
         status_code=201,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user, roles
 
 
@@ -978,6 +989,7 @@ async def update_user(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user
 
 
@@ -1023,6 +1035,8 @@ async def set_user_roles(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user_id)
+    await read_cache.bump_epoch("roles", "global")
     return roles
 
 
@@ -1059,6 +1073,7 @@ async def reset_password(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user_id)
     return temp
 
 
@@ -1094,6 +1109,7 @@ async def unlock_user(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user
 
 
@@ -1132,6 +1148,7 @@ async def change_password(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("u", user.id)
     return user
 
 
@@ -1409,6 +1426,7 @@ async def create_role(
         status_code=201,
     )
     await db.commit()
+    await read_cache.bump_epoch("roles", "global")
     return role
 
 
@@ -1484,6 +1502,7 @@ async def update_role(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("roles", "global")
     return role
 
 
@@ -1538,6 +1557,7 @@ async def set_role_permissions(
         status_code=200,
     )
     await db.commit()
+    await read_cache.bump_epoch("roles", "global")
     return sorted(after)
 
 
@@ -1633,6 +1653,7 @@ async def delete_role(
         status_code=204,
     )
     await db.commit()
+    await read_cache.bump_epoch("roles", "global")
 
 
 async def list_permissions(db: AsyncSession) -> list[SysPermission]:

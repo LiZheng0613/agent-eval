@@ -102,6 +102,25 @@ end
 return 0
 """
 
+# 一次性读取并删除（等价 GETDEL；兼容不支持 GETDEL 的 Redis 代理 / 旧版本）
+_TAKE_TRANSIENT_SCRIPT = """
+local value = redis.call('get', KEYS[1])
+redis.call('del', KEYS[1])
+return value
+"""
+
+# ARCH-005 Fix-3：只读预检并发槽位余量（单 Key，O(log N)）。
+# 清理已过期成员后返回剩余可用槽位数；不写入任何成员，绝不饿死队列。
+_AVAILABLE_SLOTS_SCRIPT = """
+local now = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local used = redis.call('ZCARD', KEYS[1])
+local avail = limit - used
+if avail < 0 then return 0 end
+return avail
+"""
+
 # 任务级令牌桶（P1-03）：HASH 保存剩余令牌与上次补充时刻，按 rate 匀速补充、burst 封顶。
 _QPS_TOKEN_SCRIPT = """
 local now = tonumber(ARGV[1])
@@ -804,7 +823,9 @@ class ControlStore:
             return None
         if self._redis is not None:
             try:
-                value = await self._redis.getdel(self._ws_ticket_key(ticket))
+                value = await self._redis.eval(
+                    _TAKE_TRANSIENT_SCRIPT, 1, self._ws_ticket_key(ticket)
+                )
                 self._connected = True
                 return value
             except Exception as exc:
@@ -861,7 +882,7 @@ class ControlStore:
         key = self.transient_key(namespace, token)
         if self._redis is not None:
             try:
-                value = await self._redis.getdel(key)
+                value = await self._redis.eval(_TAKE_TRANSIENT_SCRIPT, 1, key)
                 self._connected = True
                 return value
             except Exception as exc:
@@ -876,6 +897,38 @@ class ControlStore:
             return None
         return value
 
+    async def available_concurrency_slots(
+        self, scope: str, key: int | str, limit: int
+    ) -> int | None:
+        """只读预检并发槽位余量（ARCH-005 Fix-3）。
+
+        * Redis 模式：单 Key Lua 脚本清理过期成员后返回精确余量；
+        * 本地降级模式：按 ``_local_slots`` 剪除过期成员后返回精确余量；
+        * Redis 瞬断：返回 ``None``（保守回退旧抢占路径，绝不因缓存故障饿死队列）。
+        """
+        if limit <= 0:
+            return 0
+        slot_key = self._slot_key(scope, key)
+        if self._redis is not None:
+            try:
+                avail = await self._redis.eval(
+                    _AVAILABLE_SLOTS_SCRIPT,
+                    1,
+                    slot_key,
+                    int(time.time() * 1000),
+                    int(limit),
+                )
+                self._connected = True
+                return max(0, int(avail))
+            except Exception as exc:
+                self._connected = False
+                logger.warning("预检 Redis 并发槽位余量失败（回退旧路径）: %s", exc)
+                return None
+        members = self._local_slots.get(slot_key, {})
+        current = time.monotonic()
+        live = sum(1 for expires in members.values() if expires > current)
+        return max(0, int(limit) - live)
+
     async def acquire_concurrency_slot(
         self,
         scope: str,
@@ -883,6 +936,8 @@ class ControlStore:
         limit: int,
         ttl_seconds: float,
         holder: str,
+        *,
+        raise_on_error: bool = False,
     ) -> bool:
         """借出 project/environment 级并发槽位；超限返回 False。
 
@@ -909,6 +964,8 @@ class ControlStore:
             except Exception as exc:
                 self._connected = False
                 logger.warning("借出 Redis 并发槽位失败（fail-closed）: %s", exc)
+                if raise_on_error:
+                    raise ControlStoreError(str(exc)) from exc
                 return False
         members = self._local_slots.setdefault(slot_key, {})
         current = time.monotonic()
@@ -923,7 +980,13 @@ class ControlStore:
         return True
 
     async def renew_concurrency_slot(
-        self, scope: str, key: int | str, ttl_seconds: float, holder: str
+        self,
+        scope: str,
+        key: int | str,
+        ttl_seconds: float,
+        holder: str,
+        *,
+        raise_on_error: bool = False,
     ) -> bool:
         """续期并发槽位；成员已被剪除/过期时返回 False。"""
         if not holder:
@@ -945,6 +1008,8 @@ class ControlStore:
             except Exception as exc:
                 self._connected = False
                 logger.warning("续期 Redis 并发槽位失败: %s", exc)
+                if raise_on_error:
+                    raise ControlStoreError(str(exc)) from exc
                 return False
         members = self._local_slots.get(slot_key, {})
         current = time.monotonic()

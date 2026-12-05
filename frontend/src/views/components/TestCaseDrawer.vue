@@ -3921,7 +3921,7 @@ function openDraftResult(): void {
             class="absolute right-4 top-[76px] z-30 flex max-h-[calc(100vh-140px)] w-[452px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-[0_24px_60px_-22px_rgba(15,23,42,0.38),0_2px_6px_rgba(15,23,42,0.06)]"
           >
             <div class="flex items-start gap-2.5 border-b border-slate-100 bg-gradient-to-b from-indigo-50/80 to-white px-3.5 py-3">
-              <div class="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-indigo-400 to-indigo-600 text-white shadow-sm">
+              <div class="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-indigo-400 to-indigo-600 text-white shadow-xs">
                 <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                   <path stroke-linecap="round" stroke-linejoin="round" d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z" />
                   <path stroke-linecap="round" d="M19 15.5 20 18l2.5 1-2.5 1-1 2.5-1-2.5L15.5 19l2.5-1 1-2.5Z" />
@@ -4076,7 +4076,7 @@ function openDraftResult(): void {
                     {{ index + 1 }}
                   </button>
                   <span
-                    class="rounded px-1.5 py-0.5 text-[8.5px] font-semibold"
+                    class="rounded-sm px-1.5 py-0.5 text-[8.5px] font-semibold"
                     :class="aiDraftConfidenceClass"
                     :title="`AI 自评置信度 ${Math.round((aiDraft.confidence ?? 0) * 100)}%；待补项越多置信度越低`"
                   >
@@ -4155,7 +4155,7 @@ function openDraftResult(): void {
                     >
                       <input
                         type="checkbox"
-                        class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-300 bg-white"
+                        class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded-sm border-slate-300 bg-white"
                         :checked="rowChecked(row)"
                         :indeterminate="rowPartial(row)"
                         :disabled="!rowSelectable(row)"
@@ -4185,7 +4185,7 @@ function openDraftResult(): void {
                         </span>
                       </span>
                       <span
-                        class="mt-px shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[8.5px] font-semibold"
+                        class="mt-px shrink-0 whitespace-nowrap rounded-sm px-1.5 py-0.5 text-[8.5px] font-semibold"
                         :class="AI_STATUS_CLASS[rowStatus(row)]"
                       >
                         {{ AI_STATUS_LABEL[rowStatus(row)] }}
@@ -4204,7 +4204,7 @@ function openDraftResult(): void {
                         >
                           <input
                             type="checkbox"
-                            class="mt-0.5 h-3 w-3 shrink-0 rounded border-slate-300 bg-white"
+                            class="mt-0.5 h-3 w-3 shrink-0 rounded-sm border-slate-300 bg-white"
                             :checked="aiSelected.has(child.key)"
                             :disabled="!childSelectable(child)"
                             @change="toggleChild(row, child)"
@@ -4230,7 +4230,7 @@ function openDraftResult(): void {
                             </span>
                           </span>
                           <span
-                            class="mt-px shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[8px] font-semibold"
+                            class="mt-px shrink-0 whitespace-nowrap rounded-sm px-1.5 py-0.5 text-[8px] font-semibold"
                             :class="AI_STATUS_CLASS[childStatus(child)]"
                           >
                             {{ AI_STATUS_LABEL[childStatus(child)] }}
@@ -4269,7 +4269,7 @@ function openDraftResult(): void {
                       </div>
                       <span
                         v-if="isMissingFilled(item)"
-                        class="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[8.5px] font-semibold text-emerald-700"
+                        class="shrink-0 rounded-sm bg-emerald-50 px-1.5 py-0.5 text-[8.5px] font-semibold text-emerald-700"
                       >
                         已补
                       </span>
@@ -4309,9 +4309,9 @@ function openDraftResult(): void {
                   {{ aiLoading ? '生成中…' : '生成草稿' }}
                 </button>
                 <span class="ml-auto text-[9px] text-slate-400">
-                  <kbd class="rounded border border-slate-300 bg-white px-1">Ctrl</kbd>
+                  <kbd class="rounded-sm border border-slate-300 bg-white px-1">Ctrl</kbd>
                   +
-                  <kbd class="rounded border border-slate-300 bg-white px-1">Enter</kbd>
+                  <kbd class="rounded-sm border border-slate-300 bg-white px-1">Enter</kbd>
                 </span>
               </template>
               <template v-else>
@@ -4342,7 +4342,7 @@ function openDraftResult(): void {
           >
             <div
               v-if="aiApplied"
-              class="sticky top-0 z-10 flex items-center gap-2.5 rounded-xl border border-indigo-200 bg-gradient-to-r from-indigo-50 to-white px-3 py-2 shadow-sm"
+              class="sticky top-0 z-10 flex items-center gap-2.5 rounded-xl border border-indigo-200 bg-gradient-to-r from-indigo-50 to-white px-3 py-2 shadow-xs"
             >
               <div class="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-indigo-100 text-indigo-700">
                 <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -4516,7 +4516,7 @@ function openDraftResult(): void {
                   <code
                     v-for="name in envPlaceholders"
                     :key="name"
-                    class="mr-1 rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px]"
+                    class="mr-1 rounded-sm bg-slate-100 px-1 py-0.5 font-mono text-[10px]"
                     :class="
                       RUNTIME_PLACEHOLDERS.includes(name) ? 'text-slate-400' : 'text-indigo-600'
                     "
@@ -4643,7 +4643,7 @@ function openDraftResult(): void {
                 />
               </div>
               <label class="flex items-center gap-2 text-sm text-slate-700">
-                <input v-model="form.failFast" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+                <input v-model="form.failFast" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
                 任一规则失败即中止后续轮次（fail_fast）
               </label>
               </div>
@@ -5266,7 +5266,7 @@ function openDraftResult(): void {
                   >
                     <input
                       type="checkbox"
-                      class="h-3.5 w-3.5 rounded border-slate-300 bg-white"
+                      class="h-3.5 w-3.5 rounded-sm border-slate-300 bg-white"
                       :checked="form.judge_model_ids.includes(item.id)"
                       @change="toggleJudge(item.id)"
                     />

@@ -7,7 +7,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from billing_qa.models.enums import ModelConnectionType, ModelRole
-from billing_qa.schemas.common import ORMModel, CollaborationOutMixin
+from billing_qa.schemas.common import CollaborationOutMixin, ORMModel
 from billing_qa.schemas.ops import AssetScope
 
 
