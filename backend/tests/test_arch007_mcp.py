@@ -388,7 +388,33 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
 
                 context = await get_my_context(client)
                 assert isinstance(context.data["projects"], list)
+                assert context.data["projects"]
                 assert context.data["user"]["username"] == settings.admin_username
+                # MY-BUG-01：必须解包 /workspaces/my 的 {"domain": ...} 包装层，
+                # 每个项目的 domain_id / domain_code 都应对齐真实业务域。
+                from sqlalchemy import select
+
+                from billing_qa.db.session import open_bypass_session
+                from billing_qa.models.workspace import AgentDomain, Project
+
+                async with open_bypass_session() as db:
+                    real = {
+                        int(project.id): (int(domain.id), domain.code)
+                        for project, domain in (
+                            await db.execute(
+                                select(Project, AgentDomain).join(
+                                    AgentDomain, AgentDomain.id == Project.domain_id
+                                )
+                            )
+                        ).all()
+                    }
+                for item in context.data["projects"]:
+                    expected = real.get(int(item["id"]))
+                    assert expected is not None
+                    assert item["domain_id"] is not None
+                    assert item["domain_id"] == expected[0]
+                    assert item["domain_code"] is not None
+                    assert item["domain_code"] == expected[1]
                 with pytest.raises(BackendError) as exc:
                     await client.request_json("GET", "/workspaces/domains")
                 assert exc.value.status_code == 403
@@ -402,4 +428,65 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
                 transport=transport, base_url="http://test/api/v1"
             ) as http:
                 await http.delete(f"/auth/tokens/{token_id}", headers=headers)
+
+
+async def test_get_my_context_unpacks_nested_domain_wrapper_and_flat_fallback() -> None:
+    """MY-BUG-01：兼容 ``{"domain": {...}}`` 包装与历史扁平 / 缺 id 回退。"""
+    client = FakeClient(
+        {
+            ("GET", "/auth/me"): {"username": "alice"},
+            ("GET", "/workspaces/my"): {
+                "domains": [
+                    {
+                        "domain": {"id": 7, "code": "dom-x"},
+                        "projects": [
+                            {
+                                "id": 11,
+                                "code": "p1",
+                                "name": "P1",
+                                "stage": "DEV",
+                                "role": "PROJECT_OWNER",
+                                "domain_id": 7,
+                            }
+                        ],
+                    },
+                    {
+                        "id": 8,
+                        "code": "flat-dom",
+                        "projects": [
+                            {
+                                "id": 12,
+                                "code": "p2",
+                                "name": "P2",
+                                "stage": "QA",
+                            }
+                        ],
+                    },
+                    {
+                        # 包装层缺 id：回退项目自身 domain_id，但仍保留域编码。
+                        "domain": {"code": "no-id"},
+                        "projects": [
+                            {
+                                "id": 13,
+                                "code": "p3",
+                                "name": "P3",
+                                "stage": "DEV",
+                                "domain_id": 9,
+                            }
+                        ],
+                    },
+                ]
+            },
+        }
+    )
+    from billing_qa.mcp.tools.dashboard import get_my_context
+
+    result = await get_my_context(client)
+    projects = {item["id"]: item for item in result.data["projects"]}
+    assert projects[11]["domain_id"] == 7
+    assert projects[11]["domain_code"] == "dom-x"
+    assert projects[12]["domain_id"] == 8
+    assert projects[12]["domain_code"] == "flat-dom"
+    assert projects[13]["domain_id"] == 9
+    assert projects[13]["domain_code"] == "no-id"
 

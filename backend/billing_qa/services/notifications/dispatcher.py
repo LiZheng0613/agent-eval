@@ -115,8 +115,46 @@ def _next_retry_delay(attempts: int) -> float:
     return float(DEFAULT_BACKOFF_SECONDS[index])
 
 
+async def _claim_realtime_by_ids(
+    delivery_ids: list[int], now: datetime
+) -> list[int]:
+    """原子抢占指定 ``WEBSOCKET`` 投递为 ``SENDING``，返回真正抢到的 id。
+
+    P3-2：``emit_notification_event`` 直推与 cron ``sweep`` 可能同时命中同一条
+    ``PENDING`` 记录。这里用 ``UPDATE ... WHERE status='PENDING' ... RETURNING``
+    做条件抢占，只有抢到的发布者才会广播，从源头保证单发布者。
+    """
+    ids = [int(item) for item in delivery_ids]
+    if not ids:
+        return []
+    async with open_bypass_session() as db:
+        result = await db.execute(
+            update(NotificationDelivery)
+            .where(
+                NotificationDelivery.id.in_(ids),
+                NotificationDelivery.delivery_kind == "WEBSOCKET",
+                or_(
+                    NotificationDelivery.status == "PENDING",
+                    and_(
+                        NotificationDelivery.status == "FAILED",
+                        NotificationDelivery.next_retry_at.is_not(None),
+                        NotificationDelivery.next_retry_at <= now,
+                    ),
+                ),
+            )
+            .values(status="SENDING", next_retry_at=now)
+            .returning(NotificationDelivery.id)
+        )
+        claimed = [int(item) for item in result.scalars().all()]
+        await db.commit()
+    return claimed
+
+
 async def publish_realtime_deliveries(
-    delivery_ids: list[int], *, deadline: datetime | None = None
+    delivery_ids: list[int],
+    *,
+    deadline: datetime | None = None,
+    already_claimed: bool = False,
 ) -> int:
     """把已展开的 ``WEBSOCKET`` 投递发布到 EventBus 并标记 SENT。
 
@@ -124,17 +162,30 @@ async def publish_realtime_deliveries(
     记入 ``attempts`` 并按指数退避写入 ``next_retry_at``（超过上限转 ``DEAD``），
     由 :func:`sweep_realtime_deliveries` 周期重推；每次重推前都实时复核 RBAC
     与 ``websocket_enabled`` 开关，撤销权限 / 关闭实时推送后不再外发。
+
+    P3-2：默认先原子抢占 ``PENDING/到期 FAILED -> SENDING`` 后再发布，只广播
+    自己抢到的记录；``sweep_realtime_deliveries`` 已抢占后传 ``already_claimed=True``。
     """
     if not delivery_ids:
+        return 0
+    if already_claimed:
+        claimed_ids = [int(item) for item in delivery_ids]
+    else:
+        try:
+            claimed_ids = await _claim_realtime_by_ids(delivery_ids, datetime.now())
+        except Exception:
+            logger.exception("WebSocket 投递原子认领失败")
+            return 0
+    if not claimed_ids:
         return 0
     published = 0
     try:
         async with open_bypass_session() as db:
             rows = await db.execute(
                 select(NotificationDelivery).where(
-                    NotificationDelivery.id.in_(delivery_ids),
+                    NotificationDelivery.id.in_(claimed_ids),
                     NotificationDelivery.delivery_kind == "WEBSOCKET",
-                    NotificationDelivery.status.in_(("PENDING", "FAILED", "SENDING")),
+                    NotificationDelivery.status == "SENDING",
                 )
             )
             deliveries = list(rows.scalars().all())
@@ -348,7 +399,9 @@ async def sweep_realtime_deliveries(
     ids = await _claim_realtime_deliveries(limit, reference)
     if not ids:
         return 0
-    return await publish_realtime_deliveries(ids, deadline=deadline)
+    return await publish_realtime_deliveries(
+        ids, deadline=deadline, already_claimed=True
+    )
 
 
 async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool:
@@ -497,17 +550,38 @@ async def dispatch_pending_events(
     return expanded
 
 
+async def _release_claimed_to_failed(delivery_ids: list[int]) -> None:
+    """把中断批次的已认领记录回退为 FAILED，交给下一轮重试。"""
+    ids = [int(item) for item in delivery_ids]
+    if not ids:
+        return
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(NotificationDelivery)
+            .where(
+                NotificationDelivery.id.in_(ids),
+                NotificationDelivery.status == "SENDING",
+            )
+            .values(status="FAILED", next_retry_at=datetime.now())
+        )
+        await db.commit()
+
+
 async def run_outbox_once(
     *,
     limit: int = 50,
     now: datetime | None = None,
     deadline: datetime | None = None,
+    renew: Any = None,
 ) -> int:
     """Cron 单轮：扫描到期 EXTERNAL Outbox 并投递；返回成功发送数。
 
     * 原子抢占 ``PENDING/FAILED -> SENDING``，多实例不会重复发送（P1-08）；
     * 单批遵守 ``deadline``，保证在 Redis 锁 TTL 内收敛；
     * 启动前复原超时 ``SENDING`` 僵尸记录，避免永久卡死（P2-07）。
+    * P3-1：每条外部投递前可选调用 ``renew`` 续租分布式锁；续租失败立即回退
+      本批未处理记录为 ``FAILED``，避免慢 Webhook 批次在锁过期后才被下一轮
+      并发重入。
     """
     reference = now or datetime.now()
     await recover_stale_sending(now=reference)
@@ -518,23 +592,27 @@ async def run_outbox_once(
     async with httpx.AsyncClient(
         **safe_client_kwargs(timeout=15.0, limits=httpx.Limits(max_connections=10))
     ) as client:
-        for delivery_id in ids:
+        for index, delivery_id in enumerate(ids):
+            if renew is not None:
+                try:
+                    still_owner = bool(await renew())
+                except Exception:
+                    logger.exception("通知分发锁续租异常，停止本批外部投递")
+                    still_owner = False
+                if not still_owner:
+                    logger.warning(
+                        "通知分发锁已易主 / 续租失败，回退本批剩余投递 delivery=%s",
+                        delivery_id,
+                    )
+                    await _release_claimed_to_failed(ids[index:])
+                    return sent
             if deadline is not None and datetime.now() >= deadline:
                 logger.warning(
                     "通知 Outbox 达到锁安全窗口，剩余条目下个周期继续 delivery=%s",
                     delivery_id,
                 )
                 # 未处理完的已抢占记录回退为 FAILED，下一轮继续。
-                async with open_bypass_session() as db:
-                    await db.execute(
-                        update(NotificationDelivery)
-                        .where(
-                            NotificationDelivery.id.in_(ids[ids.index(delivery_id) :]),
-                            NotificationDelivery.status == "SENDING",
-                        )
-                        .values(status="FAILED", next_retry_at=datetime.now())
-                    )
-                    await db.commit()
+                await _release_claimed_to_failed(ids[index:])
                 break
             try:
                 if await _process_external(delivery_id, client):
@@ -544,10 +622,16 @@ async def run_outbox_once(
     return sent
 
 
-def notification_lock_ttl_seconds(limit: int = 50) -> float:
-    """按单批最坏耗时（每条 HTTP 15s）推导 Redis 锁 TTL。"""
+def notification_lock_ttl_seconds(limit: int = 50, *, event_limit: int = 100) -> float:
+    """按真实最长单批耗时推导 Redis 锁 TTL（P3-1）。
+
+    外部投递每条最坏 ``15s``（HTTP 超时），事件展开每条预留 ``2s`` 的数据库
+    / 匹配预算；再加 120s 安全余量。运行期仍会逐条续租，本值只作为锁失效
+    前的基础上界。
+    """
     batch = max(1, int(limit))
-    return max(120.0, batch * 15.0 + 60.0)
+    events = max(1, int(event_limit))
+    return max(120.0, batch * 15.0 + events * 2.0 + 120.0)
 
 
 __all__ = [

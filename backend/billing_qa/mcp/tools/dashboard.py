@@ -178,16 +178,30 @@ async def get_my_context(client: InternalBackendClient) -> McpToolResult:
     )
     projects: list[dict[str, Any]] = []
     if isinstance(workspaces, dict):
-        for domain in workspaces.get("domains") or []:
-            for project in domain.get("projects") or []:
+        for domain_entry in workspaces.get("domains") or []:
+            if not isinstance(domain_entry, dict):
+                continue
+            # ``GET /workspaces/my`` 返回 ``{"domain": {...}, "projects": [...]}``
+            # 包装结构；同时兼容历史 / 测试夹具中的扁平 ``{"id", "code", "projects"}``。
+            wrapped = domain_entry.get("domain")
+            domain_info = wrapped if isinstance(wrapped, dict) else domain_entry
+            domain_id = domain_info.get("id")
+            domain_code = domain_info.get("code")
+            for project in domain_entry.get("projects") or []:
+                if not isinstance(project, dict):
+                    continue
                 projects.append(
                     {
                         "id": project.get("id"),
                         "code": project.get("code"),
                         "name": project.get("name"),
                         "stage": project.get("stage"),
-                        "domain_id": domain.get("id"),
-                        "domain_code": domain.get("code"),
+                        "domain_id": (
+                            domain_id
+                            if domain_id is not None
+                            else project.get("domain_id")
+                        ),
+                        "domain_code": domain_code,
                         "role": project.get("role"),
                     }
                 )

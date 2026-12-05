@@ -29,6 +29,7 @@ from billing_qa.core.exceptions import (
     TargetApiError,
     ValidationError,
 )
+from billing_qa.core.logging import get_logger
 from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed, assert_url_syntax
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
@@ -95,6 +96,8 @@ router = APIRouter(
         )
     ],
 )
+
+logger = get_logger(__name__)
 
 
 def _can_read_secret(user: CurrentUser) -> bool:
@@ -785,17 +788,21 @@ async def request_publish_environment(
     )
     await db.commit()
     if domain_id is not None:
-        await emit_notification_event(
-            "asset.domain_updated",
-            project_id=env.project_id,
-            domain_id=domain_id,
-            actor=user,
-            resource_type="environment",
-            resource_id=env.id,
-            title="环境发布申请",
-            message=f"{user.username} 请求将环境 {env.code} 采纳发布为业务域共享协议模板",
-            payload={"code": env.code, "action": "request_publish"},
-        )
+        # 通知子系统异常绝不能阻断环境发布申请主流程（与 asset_collaboration.py 等埋点一致）。
+        try:
+            await emit_notification_event(
+                "asset.domain_updated",
+                project_id=env.project_id,
+                domain_id=domain_id,
+                actor=user,
+                resource_type="environment",
+                resource_id=env.id,
+                title="环境发布申请",
+                message=f"{user.username} 请求将环境 {env.code} 采纳发布为业务域共享协议模板",
+                payload={"code": env.code, "action": "request_publish"},
+            )
+        except Exception:
+            logger.exception("环境发布申请通知埋点异常（已忽略）")
     return MessageResponse(message="已提醒同业务域负责人采纳发布被测环境")
 
 

@@ -604,6 +604,18 @@ async def test_user_owned_tables_rls_isolation() -> None:
                     .values(inbox_enabled=True)
                 )
                 assert updated.rowcount == 0
+                preference_deleted = await db.execute(
+                    delete(NotificationPreference).where(
+                        NotificationPreference.user_id == b_id
+                    )
+                )
+                assert preference_deleted.rowcount == 0
+                channel_updated = await db.execute(
+                    update(NotificationChannel)
+                    .where(NotificationChannel.id == channel_b_id)
+                    .values(name="越权改名")
+                )
+                assert channel_updated.rowcount == 0
                 deleted = await db.execute(
                     delete(NotificationChannel).where(NotificationChannel.id == channel_b_id)
                 )
@@ -1184,6 +1196,129 @@ async def test_realtime_publish_failure_retried_by_sweep(monkeypatch) -> None:
         await _cleanup([uid], [eid])
 
 
+async def test_realtime_publish_atomic_claim_allows_single_publisher(monkeypatch) -> None:
+    """P3-2：同一 PENDING 实时投递被并发发布时只广播一次。"""
+    import asyncio
+
+    import billing_qa.services.notifications.dispatcher as dispatcher
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        db.add(
+            NotificationPreference(
+                user_id=user.id, inbox_enabled=True, websocket_enabled=True
+            )
+        )
+        event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="task.failed",
+            category="TASK",
+            level="error",
+            project_id=project.id,
+            owner_user_id=user.id,
+            title="原子认领",
+            message="原子认领",
+            agent_hint_json={},
+            dispatch_status="DISPATCHED",
+        )
+        db.add(event)
+        await db.flush()
+        delivery = NotificationDelivery(
+            event_id=event.id,
+            user_id=user.id,
+            delivery_kind="WEBSOCKET",
+            status="PENDING",
+        )
+        db.add(delivery)
+        await db.commit()
+        uid, eid, ws_id = user.id, event.id, delivery.id
+
+    published: list[int] = []
+
+    async def slower_publish(_user_id: int, payload: dict[str, Any]) -> None:
+        await asyncio.sleep(0.05)
+        published.append(int(payload["data"]["delivery_id"]))
+
+    try:
+        monkeypatch.setattr(
+            dispatcher.event_bus, "publish_notification", slower_publish
+        )
+        results = await asyncio.gather(
+            dispatcher.publish_realtime_deliveries([ws_id]),
+            dispatcher.publish_realtime_deliveries([ws_id]),
+        )
+        assert sum(results) == 1
+        assert published == [ws_id]
+        async with open_bypass_session() as db:
+            row = await db.get(NotificationDelivery, ws_id)
+            assert row is not None and row.status == "SENT"
+    finally:
+        await _cleanup([uid], [eid])
+
+
+async def test_outbox_lock_renewal_loss_stops_and_requeues(monkeypatch) -> None:
+    """P3-1：外部投递循环续租失败时立即停止并把已认领记录回退为 FAILED。"""
+    import billing_qa.services.notifications.dispatcher as dispatcher
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        channel = NotificationChannel(
+            user_id=user.id,
+            name="续租通道",
+            channel_type="GENERIC_WEBHOOK",
+            is_active=True,
+            config_json={"url": "https://example.com/hook"},
+        )
+        db.add(channel)
+        await db.flush()
+        event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="task.failed",
+            category="TASK",
+            level="error",
+            project_id=project.id,
+            title="续租",
+            message="续租",
+            agent_hint_json={},
+            dispatch_status="DISPATCHED",
+        )
+        db.add(event)
+        await db.flush()
+        delivery = NotificationDelivery(
+            event_id=event.id,
+            user_id=user.id,
+            delivery_kind="EXTERNAL",
+            channel_id=channel.id,
+            status="FAILED",
+            next_retry_at=datetime.now(),
+        )
+        db.add(delivery)
+        await db.commit()
+        uid, eid, ext_id = user.id, event.id, delivery.id
+
+    renew_calls: list[int] = []
+
+    async def deny_renew() -> bool:
+        renew_calls.append(1)
+        return False
+
+    try:
+        sent = await dispatcher.run_outbox_once(limit=10, renew=deny_renew)
+        assert sent == 0
+        assert renew_calls == [1]
+        async with open_bypass_session() as db:
+            row = await db.get(NotificationDelivery, ext_id)
+            assert row is not None
+            assert row.status == "FAILED"
+            assert row.next_retry_at is not None
+    finally:
+        await _cleanup([uid], [eid])
+
+
 async def test_explicit_disable_suppresses_default_per_user() -> None:
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1306,6 +1441,151 @@ async def test_matrix_upsert_replace_false_concurrent_is_idempotent() -> None:
         assert count == 1
     finally:
         await _cleanup([uid], [])
+
+
+async def test_matrix_upsert_replace_true_concurrent_is_safe() -> None:
+    """P3-4：并发 replace=true 全量保存不因 uq_notif_sub_cell 触发 500。"""
+    import asyncio
+
+    from billing_qa.main import app
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        await db.commit()
+        uid, username = user.id, user.username
+
+    rows = [
+        {
+            "target_kind": "INBOX",
+            "event_type": "task.failed",
+            "enabled": True,
+            "scope_type": "ALL_ACCESSIBLE",
+        },
+        {
+            "target_kind": "WEBSOCKET",
+            "event_type": "task.completed",
+            "enabled": True,
+            "scope_type": "ALL_ACCESSIBLE",
+        },
+    ]
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login", json={"username": username, "password": PASSWORD}
+                )
+                assert login.status_code == 200, login.text
+                headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+                responses = await asyncio.gather(
+                    client.put(
+                        "/notifications/subscriptions/matrix",
+                        headers=headers,
+                        json={"replace": True, "rows": rows},
+                    ),
+                    client.put(
+                        "/notifications/subscriptions/matrix",
+                        headers=headers,
+                        json={"replace": True, "rows": rows},
+                    ),
+                )
+                assert [item.status_code for item in responses] == [200, 200]
+        async with open_bypass_session() as db:
+            count = await db.scalar(
+                select(func.count(NotificationSubscription.id)).where(
+                    NotificationSubscription.user_id == uid
+                )
+            )
+        assert count == len(rows)
+    finally:
+        await _cleanup([uid], [])
+
+
+async def test_matrix_upsert_invalid_scope_reference_returns_422() -> None:
+    """P3-5：不存在的 domain_id 返回明确 422，而不是被唯一键幂等逻辑吞掉。"""
+    from billing_qa.main import app
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        await db.commit()
+        uid, username = user.id, user.username
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login", json={"username": username, "password": PASSWORD}
+                )
+                assert login.status_code == 200, login.text
+                headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+                response = await client.put(
+                    "/notifications/subscriptions/matrix",
+                    headers=headers,
+                    json={
+                        "replace": False,
+                        "rows": [
+                            {
+                                "target_kind": "INBOX",
+                                "event_type": "task.failed",
+                                "scope_type": "DOMAIN",
+                                "domain_id": 2_000_000_000,
+                            }
+                        ],
+                    },
+                )
+                assert response.status_code == 422, response.text
+                assert "业务域不存在" in response.text
+    finally:
+        await _cleanup([uid], [])
+
+
+async def test_environment_publish_notification_failure_is_non_blocking(
+    monkeypatch,
+) -> None:
+    """P2：通知埋点异常绝不影响环境发布申请主流程。"""
+    from types import SimpleNamespace
+
+    import billing_qa.api.v1.environments as environments_api
+
+    class FakeDB:
+        def __init__(self) -> None:
+            self.committed = 0
+
+        def add(self, _row: Any) -> None:
+            return None
+
+        async def get(self, model: Any, _pk: Any) -> Any:
+            if getattr(model, "__name__", "") == "Project":
+                return SimpleNamespace(domain_id=3)
+            return None
+
+        async def commit(self) -> None:
+            self.committed += 1
+
+    env = SimpleNamespace(id=9, code="ENV-9", name="发布环境", project_id=4)
+
+    async def fake_get_env(*_args: Any, **_kwargs: Any) -> Any:
+        return env
+
+    async def boom_emit(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("notification subsystem down")
+
+    monkeypatch.setattr(environments_api, "_get_env", fake_get_env)
+    monkeypatch.setattr(
+        "billing_qa.services.notifications.emitter.emit_notification_event",
+        boom_emit,
+    )
+    user = SimpleNamespace(id=1, username="alice", token_id=None)
+    db = FakeDB()
+    result = await environments_api.request_publish_environment(9, db=db, user=user)
+    assert "已提醒" in result.message
+    assert db.committed == 1
 
 
 async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:

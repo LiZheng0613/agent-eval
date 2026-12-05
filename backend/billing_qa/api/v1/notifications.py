@@ -13,7 +13,8 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,7 @@ from billing_qa.models.notification import (
     NotificationPreference,
     NotificationSubscription,
 )
+from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.notification import (
     NotificationCatalogGroup,
     NotificationCatalogOut,
@@ -803,6 +805,79 @@ def _valid_event_type(event_type: str) -> bool:
     return False
 
 
+#: 与迁移 ``uq_notif_sub_cell`` 完全一致的 ON CONFLICT 推断目标（NULL 归一为 0）。
+_SUBSCRIPTION_CONFLICT_ELEMENTS: list[Any] = [
+    "user_id",
+    "target_kind",
+    text("COALESCE(channel_id, 0)"),
+    "event_type",
+    "scope_type",
+    text("COALESCE(domain_id, 0)"),
+    text("COALESCE(project_id, 0)"),
+]
+
+
+def _integrity_sqlstate(exc: IntegrityError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
+def _is_foreign_key_violation(exc: IntegrityError) -> bool:
+    if _integrity_sqlstate(exc) == "23503":
+        return True
+    return "foreign key" in str(getattr(exc, "orig", exc)).lower()
+
+
+def _is_unique_violation(exc: IntegrityError) -> bool:
+    if _integrity_sqlstate(exc) == "23505":
+        return True
+    message = str(getattr(exc, "orig", exc)).lower()
+    return "unique" in message or "duplicate key" in message
+
+
+async def _upsert_subscription_cell(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    target_kind: str,
+    channel_id: int | None,
+    event_type: str,
+    enabled: bool,
+    scope_type: str,
+    domain_id: int | None,
+    project_id: int | None,
+    condition_config: dict[str, Any] | None,
+) -> None:
+    """P3-4：用 PostgreSQL ``ON CONFLICT DO UPDATE`` 原子 upsert 单个订阅单元。
+
+    ``replace=true`` 与普通 upsert 共用同一写法，并发保存同一用户矩阵时不会因
+    ``uq_notif_sub_cell`` 抛 500。
+    """
+    stmt = (
+        pg_insert(NotificationSubscription)
+        .values(
+            user_id=user_id,
+            target_kind=target_kind,
+            channel_id=channel_id,
+            event_type=event_type,
+            enabled=enabled,
+            scope_type=scope_type,
+            domain_id=domain_id,
+            project_id=project_id,
+            condition_config=condition_config,
+        )
+        .on_conflict_do_update(
+            index_elements=_SUBSCRIPTION_CONFLICT_ELEMENTS,
+            set_={
+                "enabled": enabled,
+                "condition_config": condition_config,
+                "updated_at": datetime.now(),
+            },
+        )
+    )
+    await db.execute(stmt)
+
+
 @router.get(
     "/subscriptions",
     response_model=list[NotificationSubscriptionOut],
@@ -840,6 +915,12 @@ async def upsert_matrix(
             )
         ).scalars().all()
     }
+    # P3-4：按用户串行化整个矩阵保存事务，保证 replace=true 的 delete + upsert
+    # 在并发保存同一用户时严格串行（事务提交后自动释放 advisory lock）。
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, :uid)"),
+        {"ns": 7007, "uid": int(user.id)},
+    )
     if payload.replace:
         await db.execute(
             delete(NotificationSubscription).where(
@@ -874,6 +955,22 @@ async def upsert_matrix(
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY, "外部通道不存在"
             )
+        # P3-5：先精确校验作用域引用，FK 不存在时返回明确 422，而不是被
+        # IntegrityError 吞成唯一键幂等跳过（接口 200 但行未创建）。
+        if cell.domain_id is not None and (
+            await db.get(AgentDomain, int(cell.domain_id)) is None
+        ):
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"业务域不存在：{cell.domain_id}",
+            )
+        if cell.project_id is not None and (
+            await db.get(Project, int(cell.project_id)) is None
+        ):
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"项目不存在：{cell.project_id}",
+            )
         key = (
             kind,
             int(cell.channel_id or 0),
@@ -885,66 +982,31 @@ async def upsert_matrix(
         if key in seen:
             continue
         seen.add(key)
-        existing = None
-        if not payload.replace:
-            existing = await db.scalar(
-                select(NotificationSubscription).where(
-                    NotificationSubscription.user_id == user.id,
-                    NotificationSubscription.target_kind == kind,
-                    func.coalesce(NotificationSubscription.channel_id, 0)
-                    == int(cell.channel_id or 0),
-                    NotificationSubscription.event_type == event_type,
-                    NotificationSubscription.scope_type == scope_type,
-                    func.coalesce(NotificationSubscription.domain_id, 0)
-                    == int(cell.domain_id or 0),
-                    func.coalesce(NotificationSubscription.project_id, 0)
-                    == int(cell.project_id or 0),
-                )
-            )
-        if existing is not None:
-            existing.enabled = bool(cell.enabled)
-            existing.condition_config = cell.condition_config
-            continue
-        row = NotificationSubscription(
-            user_id=user.id,
-            target_kind=kind,
-            channel_id=cell.channel_id,
-            event_type=event_type,
-            enabled=bool(cell.enabled),
-            scope_type=scope_type,
-            domain_id=cell.domain_id,
-            project_id=cell.project_id,
-            condition_config=cell.condition_config,
-        )
-        if payload.replace:
-            db.add(row)
-            continue
-        # N-09：replace=false 的先查后插仍有并发窗口，用 SAVEPOINT 捕获唯一索引
-        # 冲突（uq_notif_sub_cell）并回退为更新，绝不把 IntegrityError 抛成 500。
         try:
-            async with db.begin_nested():
-                db.add(row)
-                await db.flush()
-        except IntegrityError:
-            if row in db:
-                db.expunge(row)
-            existing = await db.scalar(
-                select(NotificationSubscription).where(
-                    NotificationSubscription.user_id == user.id,
-                    NotificationSubscription.target_kind == kind,
-                    func.coalesce(NotificationSubscription.channel_id, 0)
-                    == int(cell.channel_id or 0),
-                    NotificationSubscription.event_type == event_type,
-                    NotificationSubscription.scope_type == scope_type,
-                    func.coalesce(NotificationSubscription.domain_id, 0)
-                    == int(cell.domain_id or 0),
-                    func.coalesce(NotificationSubscription.project_id, 0)
-                    == int(cell.project_id or 0),
-                )
+            await _upsert_subscription_cell(
+                db,
+                user_id=user.id,
+                target_kind=kind,
+                channel_id=cell.channel_id,
+                event_type=event_type,
+                enabled=bool(cell.enabled),
+                scope_type=scope_type,
+                domain_id=cell.domain_id,
+                project_id=cell.project_id,
+                condition_config=cell.condition_config,
             )
-            if existing is not None:
-                existing.enabled = bool(cell.enabled)
-                existing.condition_config = cell.condition_config
+        except IntegrityError as exc:
+            if _is_foreign_key_violation(exc):
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    "订阅作用域引用的业务域 / 项目 / 通道不存在",
+                ) from exc
+            if _is_unique_violation(exc):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "订阅单元发生并发写入冲突，请重试",
+                ) from exc
+            raise
     await db.commit()
     rows = (
         await db.execute(

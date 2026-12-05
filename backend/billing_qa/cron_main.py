@@ -127,9 +127,21 @@ async def _notification_delivery_loop(stop_event: asyncio.Event) -> None:
             )
             if acquired:
                 deadline = datetime.now() + timedelta(seconds=max(1.0, lock_ttl - 30.0))
+
+                async def _renew_notification_lock(
+                    lock_token: str = token,
+                ) -> bool:
+                    return await control_store.renew_lock(
+                        NOTIFICATION_LOCK_NAME, lock_token, lock_ttl
+                    )
+
                 expanded = await dispatch_pending_events(limit=100, deadline=deadline)
                 ws_sent = await sweep_realtime_deliveries(limit=50, deadline=deadline)
-                sent = await run_outbox_once(limit=50, deadline=deadline)
+                sent = await run_outbox_once(
+                    limit=50,
+                    deadline=deadline,
+                    renew=_renew_notification_lock,
+                )
                 if expanded or ws_sent or sent:
                     logger.info(
                         "通知事件分发完成 expanded=%d ws_sent=%d external_sent=%d",
