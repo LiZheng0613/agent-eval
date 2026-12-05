@@ -714,6 +714,44 @@ class ControlStore:
                 return False, "ip_user"
         return True, None
 
+    # ------------------------------------------------------------------ #
+    # 通用固定窗口限流（ARCH-001 §6.1：自助注册 / 邀请码兑换）
+    # ------------------------------------------------------------------ #
+    def _fixed_window_key(self, scope: str, identity: str, window_seconds: int) -> str:
+        window = _fixed_window(time.time(), window_seconds)
+        safe = re.sub(r"[^A-Za-z0-9_.:@\-\[\]]", "_", identity)[:128]
+        return f"{settings.redis_key_prefix}auth:rl:{scope}:{safe}:{window}"
+
+    async def rate_limit_allowed(self, scope: str, identity: str, *, limit: int, window_seconds: int) -> bool:
+        """通用固定窗口限流：``limit<=0`` 表示不限制；否则窗口内计数达上限即拒绝。"""
+        if limit <= 0 or not identity:
+            return True
+        window = max(1, int(window_seconds))
+        count = await self._read_window(self._fixed_window_key(scope, identity, window))
+        return count < int(limit)
+
+    async def rate_limit_hit(self, scope: str, identity: str, *, window_seconds: int) -> int:
+        """记录一次命中并返回窗口内当前计数。"""
+        if not identity:
+            return 0
+        window = max(1, int(window_seconds))
+        return await self._incr_window(self._fixed_window_key(scope, identity, window), window)
+
+    async def consume_rate_limit(
+        self, scope: str, identity: str, *, limit: int, window_seconds: int
+    ) -> bool:
+        """原子「检查并占用」固定窗口限流额度（ARCH-001 §6.1 / §6.2）。
+
+        先 INCR 再比较 ``count <= limit``，Redis 侧由 Lua 保证原子性，进程内降级由事件循环
+        单线程保证；消除 ``rate_limit_allowed`` + ``rate_limit_hit`` 两步之间的 check-then-hit
+        并发竞态（并发 N 个请求可同时通过预检导致超发）。``limit<=0`` 或无身份表示不限制。
+        """
+        if limit <= 0 or not identity:
+            return True
+        window = max(1, int(window_seconds))
+        count = await self._incr_window(self._fixed_window_key(scope, identity, window), window)
+        return count <= int(limit)
+
     async def record_login_failure(self, ip: str | None, username: str | None) -> None:
         """登录失败时累加 IP 维度与 IP+username 维度计数。"""
         if not ip:

@@ -34,7 +34,12 @@ from billing_qa.api.v1.tasks import (
     _turn_payload,
 )
 from billing_qa.core.asset_scope import resolve_l2_map_by_codes
-from billing_qa.core.authz import get_current_project, require_module_access, require_permission
+from billing_qa.core.authz import (
+    get_current_project,
+    is_platform_admin,
+    require_module_access,
+    require_permission,
+)
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, ProjectInfo, current_project_stage_var
 from billing_qa.core.exceptions import (
@@ -211,7 +216,7 @@ def _enforce_case_workflow_rbac(
                 raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
             if (
                 target_status == "APPROVED"
-                and not user.is_admin
+                and not is_platform_admin(user)
                 and (existing is None or existing.created_by == user.username)
             ):
                 raise ForbiddenError("非系统管理员不能自审自己创建的用例")
@@ -288,6 +293,7 @@ async def _validate_references(
     valid_env_ids: set[int] | None = None,
     template_types: dict[int, str] | None = None,
     model_roles: dict[int, str] | None = None,
+    user: CurrentUser | None = None,
 ) -> None:
     environment_id = data.get("environment_id")
     if environment_id:
@@ -299,6 +305,12 @@ async def _validate_references(
             env_exists = await db.scalar(select(Environment.id).where(Environment.id == env_id))
             if env_exists is None:
                 raise ValidationError("指定的执行环境不存在")
+        if user is not None:
+            # 用例绑定环境与调试 / 执行走同一条归属校验：不得绑定他人 PERSONAL 环境
+            env = await db.get(Environment, env_id)
+            if env is None:
+                raise ValidationError("指定的执行环境不存在")
+            assert_environment_access(env, user)
     simulator_id = data.get("simulator_template_id")
     if simulator_id:
         sim_id = int(simulator_id)
@@ -531,7 +543,7 @@ async def create_case(
         raise ConflictError(f"用例编号 {payload.code} 已存在")
     data = payload.model_dump()
     _enforce_case_workflow_rbac(user, data)
-    await _validate_references(db, data)
+    await _validate_references(db, data, user=user)
     _validate_strategy(data)
     ensure_review_gate(data)
     case = TestCase(**data)
@@ -920,6 +932,7 @@ async def import_cases(
                     valid_env_ids=valid_env_ids,
                     template_types=template_types,
                     model_roles=model_roles,
+                    user=user,
                 )
                 _validate_strategy(data)
                 ensure_review_gate(data)
@@ -970,6 +983,7 @@ async def import_cases(
                     valid_env_ids=valid_env_ids,
                     template_types=template_types,
                     model_roles=model_roles,
+                    user=user,
                 )
                 merged = {field: getattr(existing, field) for field in SNAPSHOT_FIELDS}
                 merged.update(updates)
@@ -1174,7 +1188,7 @@ async def review_case(
         review_status == "APPROVED"
         and case.created_by
         and case.created_by == operator
-        and not user.is_admin
+        and not is_platform_admin(user)
     ):
         raise ForbiddenError("非系统管理员不能自审自己创建的用例")
     note = (payload.note or "").strip()
@@ -1291,7 +1305,7 @@ async def update_case(
         enriched = await _enrich_cases(db, [case])
         return enriched[0]
     _enforce_case_workflow_rbac(user, updates, existing=case)
-    await _validate_references(db, updates)
+    await _validate_references(db, updates, user=user)
     merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
     merged.update(updates)
     _validate_merged_case(case, merged, updates)
@@ -1453,6 +1467,7 @@ async def rollback_case(
     payload: RollbackRequest,
     db: AsyncSession = Depends(get_db),
     operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaseOut:
     case = await _get_case(db, case_id, for_update=True)
     target = (
@@ -1466,7 +1481,7 @@ async def rollback_case(
     if target is None:
         raise NotFoundError(f"版本 v{payload.version} 不存在")
     snapshot = target.snapshot or {}
-    await _validate_references(db, snapshot)
+    await _validate_references(db, snapshot, user=user)
     _validate_strategy(snapshot)
     # 治理字段（review_status / dataset_version）不随回滚覆盖，防止绕过评审与冻结权限；
     # 若回滚改变了已审批用例的内容字段，自动退回待评审并清空评审人。

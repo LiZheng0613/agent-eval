@@ -22,6 +22,7 @@ import type {
 } from '../types'
 import { useConfirm } from '../composables/useConfirm'
 import { errorMessage } from '../utils/errors'
+import { onboardingApi } from '../api/onboarding'
 import { parseJsonObject, templateTypeLabel } from '../utils/format'
 import { matchesAnyKeyword } from '../utils/search'
 import { useToastStore } from '../stores/toast'
@@ -343,6 +344,55 @@ async function publishToDomain(): Promise<void> {
   }
 }
 
+// ARCH-001 §4.5 场景 1：上游域标准更新遮蔽 → 对比 Diff / 吸收同步 / 解除独立回归共用
+const impact = ref<{ total: number; dev_cases: number; qa_cases: number; qa_golden_cases: number } | null>(null)
+const impactOpen = ref(false)
+
+async function loadImpact(): Promise<void> {
+  if (!detail.value) return
+  try {
+    impact.value = await onboardingApi.assets.impact('prompts', detail.value.id)
+    impactOpen.value = true
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function syncUpstream(): Promise<void> {
+  if (!detail.value) return
+  try {
+    const result = (await onboardingApi.assets.syncUpstream('prompts', detail.value.id)) as { changed_fields?: string[] }
+    toast.success(`已吸收上游域标准：${(result.changed_fields ?? []).length} 个字段更新`)
+    await loadDetail(detail.value.id)
+    await loadTemplates()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function promotePlatform(): Promise<void> {
+  if (!detail.value) return
+  try {
+    const result = (await onboardingApi.assets.promotePlatform('prompts', detail.value.id)) as { status: string }
+    toast.success(result.status === 'PROMOTED' ? '已沉淀为平台共享模板' : '已向系统管理员提交 DOMAIN → PLATFORM 提升申请')
+    await loadTemplates()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function deprecate(): Promise<void> {
+  if (!detail.value) return
+  try {
+    await onboardingApi.assets.deprecate('prompts', detail.value.id)
+    toast.success('已软废弃（历史引用仍可解析）')
+    await loadTemplates()
+    await loadDetail(detail.value.id)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
 async function requestPublish(): Promise<void> {
   if (!detail.value) return
   try {
@@ -636,7 +686,12 @@ onMounted(() => {
               <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
             </div>
             <p class="mt-1 font-mono text-[10px] text-slate-600">{{ item.code }}</p>
-            <span v-if="item.scope_type !== 'STAGE'" class="mt-1 inline-block cursor-pointer text-[10px] text-indigo-600 hover:underline" @click.stop="openFork(item)">派生私有副本</span>
+<span
+                  v-if="item.scope_type === 'STAGE' && item.upstream_updated"
+                  class="mt-1 inline-block rounded-full bg-amber-50 px-2 py-0.5 text-[9.5px] font-semibold text-amber-700"
+                  :title="`上游域标准已更新至 v${item.upstream_version}，本地基线 v${item.forked_from_version ?? 1}`"
+                >上游域标准已更新</span>
+                <span v-if="item.scope_type !== 'STAGE'" class="mt-1 inline-block cursor-pointer text-[10px] text-indigo-600 hover:underline" @click.stop="openFork(item)">派生私有副本</span>
             <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
             <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
               <span class="tag">{{ templateTypeLabel(item.template_type) }}</span>
@@ -662,7 +717,11 @@ onMounted(() => {
         @sandbox="openSandbox"
         @fork="detail && openFork(detail)"
         @publish-domain="publishToDomain"
-        @request-publish="requestPublish"
+@request-publish="requestPublish"
+            @impact="loadImpact"
+            @sync-upstream="syncUpstream"
+            @promote-platform="promotePlatform"
+            @deprecate="deprecate"
         @edit-meta="openMeta"
         @delete="removeTemplate"
       />
@@ -737,6 +796,37 @@ onMounted(() => {
         <button class="btn-primary" :disabled="forking" @click="submitFork">
           {{ forking ? '派生中…' : '确认派生' }}
         </button>
+      </template>
+    </BaseModal>
+
+    <!-- ARCH-001 §4.5 场景 2：跨阶段影响面预检（发布 / 停用共享模板前展示 DEV / QA 活跃用例与黄金集数量） -->
+    <BaseModal v-model="impactOpen" title="跨阶段影响面预检" width="md">
+      <div v-if="impact" class="space-y-3 text-xs text-slate-600">
+        <p>
+          当前模板 <span class="font-mono text-ink">{{ detail?.code }}</span>
+          <template v-if="impact.total"> 被 <strong class="text-ink">{{ impact.total }}</strong> 条活跃用例引用：</template>
+          <template v-else> 暂无活跃用例引用，可安全发布或软废弃。</template>
+        </p>
+        <div class="grid grid-cols-3 gap-2">
+          <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
+            <p class="text-[10px] text-slate-500">DEV 用例</p>
+            <p class="text-base font-semibold text-sky-700">{{ impact.dev_cases }}</p>
+          </div>
+          <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
+            <p class="text-[10px] text-slate-500">QA 用例</p>
+            <p class="text-base font-semibold text-violet-700">{{ impact.qa_cases }}</p>
+          </div>
+          <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
+            <p class="text-[10px] text-slate-500">其中 QA_GOLDEN</p>
+            <p class="text-base font-semibold text-amber-700">{{ impact.qa_golden_cases }}</p>
+          </div>
+        </div>
+        <p v-if="impact.qa_golden_cases" class="rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800">
+          共享模板升级会冲击正在回归的黄金集：发布前请确认版本递增且不覆写历史，必要时先通知测试负责人。
+        </p>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="impactOpen = false">关闭</button>
       </template>
     </BaseModal>
 

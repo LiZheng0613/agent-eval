@@ -10,6 +10,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
+from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
+from billing_qa.services.asset_collaboration import AssetSpec, ensure_deletable_or_deprecate
 from billing_qa.core.asset_scope import (
     can_manage_domain_assets,
     resolve_default_prompt_by_type,
@@ -84,6 +86,15 @@ _SANDBOX_MODEL_ROLES: dict[str, ModelRole] = {
     # 沙盒只做变量渲染预览，无模型调用。
     "SELF_CHECK": ModelRole.JUDGE,
 }
+
+PROMPT_SPEC = AssetSpec(
+    model=PromptTemplate,
+    label="Prompt 模板",
+    code_attr="code",
+    write_perm="prompt:write",
+    resource="prompt_template",
+    version_attr="current_version",
+)
 
 router = APIRouter(
     prefix="/prompts",
@@ -343,8 +354,11 @@ async def list_templates(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db, PROMPT_SPEC, rows, [PromptListItem.model_validate(item).model_dump() for item in rows]
+    )
     return Page[PromptListItem](
-        items=[PromptListItem.model_validate(item) for item in rows],
+        items=[PromptListItem.model_validate(item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -516,6 +530,7 @@ async def fork_template(
         project_id=project.id,
         domain_id=None,
         forked_from_id=source.id,
+        forked_from_version=source_ver.version,
         created_by=user.username,
         updated_by=user.username,
     )
@@ -638,6 +653,14 @@ async def publish_template_to_domain(
         target.current_version = next_version
         target.updated_by = user.username
         action = "version_added"
+    # 本地派生基线对齐到最新域版本（消除「上游已更新」遮蔽）；源副本可能位于对端阶段项目，
+    # 需在受控 bypass 中修改，避免触发当前项目的租户一致性校验。
+    from billing_qa.db.session import temporary_bypass_rls
+
+    async with temporary_bypass_rls(db):
+        source.forked_from_id = target.id
+        source.forked_from_version = next_version
+        await db.flush()
 
     db.add(
         PromptTemplateVersion(
@@ -780,6 +803,8 @@ async def delete_template(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     template = await _get_template(db, template_id)
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止删除，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, PROMPT_SPEC, template, stage="delete")
     target = await resolve_scope_target(
         db, template.scope_type, user, existing_scope=template.scope_type
     )
@@ -1140,3 +1165,13 @@ async def _build_sandbox_variables(
     if payload.variables:
         variables.update(payload.variables)
     return variables
+
+
+# ARCH-001 §4.2 补齐：Prompt 模板的影响面预检 / 上游 Diff 吸收 / DOMAIN→PLATFORM 提升 / 软废弃
+# （Fork / Publish / Request-Publish 已由既有端点提供）
+register_collaboration_routes(
+    router,
+    PROMPT_SPEC,
+    serialize=lambda asset: PromptListItem.model_validate(asset).model_dump(),
+    include=frozenset({"impact", "sync", "promote", "deprecate"}),
+)

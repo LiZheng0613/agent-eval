@@ -80,6 +80,21 @@ class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
     last_health_latency_ms: Mapped[float | None] = mapped_column(Float, comment="最近探活耗时")
     last_health_at: Mapped[datetime | None] = mapped_column(DateTime, comment="最近探活时间")
     last_health_message: Mapped[str | None] = mapped_column(Text, comment="最近探活详情")
+    # ---- ARCH-001 §4.4 环境跨阶段协作双通道 ----
+    allow_dev_debug: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="QA 共享环境是否允许同域 DEV 成员单条调试代理（严禁批量任务借用）",
+    )
+    share_template_in_domain: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="个人环境是否可作为同域脱敏协议模板被对端只读克隆",
+    )
 
     variables: Mapped[list[EnvironmentVariable]] = relationship(
         back_populates="environment",

@@ -120,6 +120,52 @@ class UserStatus(StrEnum):
     ACTIVE = "ACTIVE"
     DISABLED = "DISABLED"
     LOCKED = "LOCKED"
+    # ARCH-001 §6.1：APPROVAL 注册模式下等待管理员审批的账号
+    PENDING = "PENDING"
+
+
+class RegistrationMode(StrEnum):
+    """自助注册模式（ARCH-001 §6.1）。"""
+
+    OPEN = "OPEN"
+    APPROVAL = "APPROVAL"
+    INVITE_ONLY = "INVITE_ONLY"
+    DISABLED = "DISABLED"
+
+
+class ApprovalStatus(StrEnum):
+    """入驻 / 注册类申请的审批状态。"""
+
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+
+
+class JoinTargetType(StrEnum):
+    PROJECT = "PROJECT"
+    DOMAIN = "DOMAIN"
+
+
+class JoinRequestKind(StrEnum):
+    JOIN = "JOIN"
+    UPGRADE = "UPGRADE"
+
+
+class TokenScopeType(StrEnum):
+    """sys_api_token 三档作用域（ARCH-001 §7）。"""
+
+    PROJECT = "PROJECT"
+    USER = "USER"
+    GLOBAL = "GLOBAL"
+
+
+class PermissionScope(StrEnum):
+    """权限目录作用域，三类互斥（ARCH-001 §3.1）。"""
+
+    PLATFORM = "PLATFORM"
+    DOMAIN = "DOMAIN"
+    PROJECT = "PROJECT"
 
 
 class DataScope(StrEnum):

@@ -13,6 +13,7 @@ import type {
   SystemUserDetail,
 } from '../types'
 import { usePermissions } from '../composables/usePermissions'
+import { onboardingApi } from '../api/onboarding'
 
 const auth = useAuthStore()
 
@@ -22,6 +23,10 @@ const toast = useToastStore()
 const users = ref<SystemUser[]>([])
 const roles = ref<Role[]>([])
 const permissions = ref<Permission[]>([])
+// ARCH-001 §6.3：多业务域角色批量编辑
+const domainRoles = ref<Role[]>([])
+const domainDirectory = ref<Array<{ id: number; code: string; name: string }>>([])
+const domainAssignments = ref<Array<{ domain_id: number; role_id: number }>>([])
 const total = ref(0)
 const page = ref(1)
 const pageSize = 20
@@ -83,12 +88,14 @@ const platformRoles = computed(() =>
 function statusTone(status: string): string {
   if (status === 'ACTIVE') return 'text-emerald-700 bg-emerald-50 border-emerald-200'
   if (status === 'DISABLED') return 'text-slate-500 bg-slate-100 border-slate-200'
+  if (status === 'PENDING') return 'text-indigo-700 bg-indigo-50 border-indigo-200'
   return 'text-amber-700 bg-amber-50 border-amber-200'
 }
 
 function statusLabel(status: string): string {
   if (status === 'ACTIVE') return '启用'
   if (status === 'DISABLED') return '已禁用'
+  if (status === 'PENDING') return '待审批'
   return '已锁定'
 }
 
@@ -115,6 +122,12 @@ async function loadRoles(): Promise<void> {
   if (!canPlatform('role:read')) return
   try {
     roles.value = await api.roles.list()
+    domainRoles.value = roles.value.filter((role) => role.scope === 'DOMAIN' && role.status === 'ACTIVE')
+    // 域目录仅对具备 domain:manage（可编辑用户域角色）的管理员加载，避免无权用户触发无谓请求
+    if (canPlatform('domain:manage')) {
+      const directory = await onboardingApi.directory()
+      domainDirectory.value = directory.domains.map((item) => ({ id: item.id, code: item.code, name: item.name }))
+    }
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -187,6 +200,7 @@ async function openUser(user: SystemUser): Promise<void> {
     selectedRoleIds.value = detail.roles
       .filter((role) => role.scope === 'PLATFORM')
       .map((role) => role.id)
+    domainAssignments.value = (detail.domains ?? []).map((item) => ({ domain_id: item.domain_id, role_id: item.role_id }))
     await loadEffectivePermissions()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -231,6 +245,65 @@ function toggleSelect(userId: number): void {
 
 function toggleAll(): void {
   selectedIds.value = allChecked.value ? [] : users.value.map((user) => user.id)
+}
+
+// ---- PENDING 自助注册审批 ----
+async function approveRegistration(): Promise<void> {
+  if (!selected.value) return
+  saving.value = true
+  try {
+    selected.value = await onboardingApi.users.approve(selected.value.id)
+    toast.success('账号已批准激活')
+    await loadUsers()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function rejectRegistration(): Promise<void> {
+  if (!selected.value) return
+  saving.value = true
+  try {
+    selected.value = await onboardingApi.users.reject(selected.value.id)
+    toast.success('注册申请已拒绝')
+    await loadUsers()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    saving.value = false
+  }
+}
+
+// ---- 多业务域角色批量编辑（员工 → 主管一键提拔）----
+function toggleDomain(domainId: number): void {
+  const exists = domainAssignments.value.find((item) => item.domain_id === domainId)
+  const defaultRole = domainRoles.value[0]?.id
+  if (exists) domainAssignments.value = domainAssignments.value.filter((item) => item.domain_id !== domainId)
+  else if (defaultRole) domainAssignments.value = [...domainAssignments.value, { domain_id: domainId, role_id: defaultRole }]
+}
+
+function setDomainRole(domainId: number, roleId: number): void {
+  domainAssignments.value = domainAssignments.value.map((item) => (item.domain_id === domainId ? { ...item, role_id: roleId } : item))
+}
+
+async function saveDomainRoles(): Promise<void> {
+  if (!selected.value || !canPlatform('domain:manage')) return
+  saving.value = true
+  try {
+    const updated = await onboardingApi.users.setDomainRoles(
+      selected.value.id,
+      domainAssignments.value,
+    )
+    selected.value = { ...selected.value, ...updated }
+    toast.success('多业务域角色已保存：升权即时生效，降权 / 移除会话与相关令牌立即失效')
+    await loadUsers()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    saving.value = false
+  }
 }
 
 async function toggleRole(roleId: number): Promise<void> {
@@ -438,13 +511,14 @@ onBeforeUnmount(() => {
       </select>
       <select v-model="statusFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-none">
         <option value="all">全部状态</option>
-        <option value="ACTIVE">启用</option>
+<option value="PENDING">待审批</option>
+            <option value="ACTIVE">启用</option>
         <option value="DISABLED">已禁用</option>
         <option value="LOCKED">已锁定</option>
       </select>
       <span class="text-[9px] text-slate-400">点击行查看详情</span>
       <span class="ml-auto text-[9.5px] text-slate-500">已选 {{ selectedIds.length }} 项</span>
-      <button class="btn btn-xs" :disabled="!selectedIds.length || saving" @click="bulkDisable">批量禁用</button>
+      <button v-if="canPlatform('user:write')" class="btn btn-xs" :disabled="!selectedIds.length || saving" @click="bulkDisable">批量禁用</button>
     </div>
 
     <div class="overflow-x-auto">
@@ -460,7 +534,8 @@ onBeforeUnmount(() => {
               />
             </th>
             <th class="px-3 py-2.5">用户</th>
-            <th class="px-3 py-2.5">角色</th>
+<th class="px-3 py-2.5">角色</th>
+            <th class="px-3 py-2.5 max-xl:hidden">领域 / 项目</th>
             <th class="px-3 py-2.5">状态</th>
             <th class="px-3 py-2.5 max-lg:hidden">最近登录</th>
             <th class="px-3 py-2.5 max-xl:hidden">创建时间</th>
@@ -511,6 +586,7 @@ onBeforeUnmount(() => {
               </span>
               <span v-if="user.roles.length > 1" class="ml-1 text-[9px] text-slate-400">+{{ user.roles.length - 1 }}</span>
             </td>
+<td class="px-3 py-2.5 text-[9.5px] text-slate-500 max-xl:hidden">{{ user.domain_count ?? 0 }} 域 · {{ user.project_count ?? 0 }} 项目</td>
             <td class="px-3 py-2.5">
               <span class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-semibold" :class="statusTone(user.status)">
                 <span class="h-1.5 w-1.5 rounded-full bg-current" />
@@ -524,7 +600,7 @@ onBeforeUnmount(() => {
             </td>
           </tr>
           <tr v-if="!users.length">
-            <td colspan="7" class="px-3 py-12 text-center text-[11px] text-slate-400">
+<td colspan="8" class="px-3 py-12 text-center text-[11px] text-slate-400">
               {{ loading ? '加载中…' : '暂无用户' }}
             </td>
           </tr>
@@ -599,7 +675,7 @@ onBeforeUnmount(() => {
                 <span class="label">角色</span>
                 <div class="mt-1 space-y-1">
                   <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40">
-                    <input v-model="createForm.role_ids" type="checkbox" :value="role.id" class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
+                    <input v-model="createForm.role_ids" type="checkbox" :value="role.id" :disabled="!canPlatform('role:assign')" class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600" />
                     <span><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[9px] text-slate-400">{{ role.description || role.code }}</span></span>
                   </label>
                 </div>
@@ -623,10 +699,14 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex gap-1.5 px-4 pt-3">
-              <button class="btn btn-xs" :disabled="saving" @click="resetPassword">重置密码</button>
-              <button v-if="selected.status === 'LOCKED'" class="btn btn-xs" :disabled="saving" @click="unlock">解锁</button>
+              <template v-if="selected.status === 'PENDING' && canPlatform('user:write')">
+                <button class="btn btn-xs btn-primary" :disabled="saving" @click="approveRegistration">批准注册</button>
+                <button class="btn btn-xs text-rose-600 border-rose-200" :disabled="saving" @click="rejectRegistration">拒绝注册</button>
+              </template>
+              <button v-if="canPlatform('user:reset_password')" class="btn btn-xs" :disabled="saving" @click="resetPassword">重置密码</button>
+              <button v-if="selected.status === 'LOCKED' && canPlatform('user:write')" class="btn btn-xs" :disabled="saving" @click="unlock">解锁</button>
               <button
-                v-else
+                v-else-if="canPlatform('user:write')"
                 class="btn btn-xs"
                 :class="selected.status === 'ACTIVE' ? 'text-rose-600 border-rose-200' : ''"
                 :disabled="saving"
@@ -659,6 +739,7 @@ onBeforeUnmount(() => {
                     type="checkbox"
                     class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
                     :checked="selectedRoleIds.includes(role.id)"
+                    :disabled="!canPlatform('role:assign')"
                     @change="toggleRole(role.id)"
                   />
                   <span class="flex-1"><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[8.5px] text-slate-400">{{ role.description || role.code }}</span></span>
@@ -669,7 +750,49 @@ onBeforeUnmount(() => {
 
             <div class="border-t border-line-soft px-4 py-3">
               <div class="mb-1.5 flex items-center justify-between">
-                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">生效权限</p>
+                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">负责的业务域（多领域主管一键提拔）</p>
+                <button v-if="canPlatform('domain:manage')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveDomainRoles">保存领域角色</button>
+              </div>
+              <div v-if="!canPlatform('domain:manage')" class="text-[9px] text-slate-400">仅具备「全局领域治理」权限的管理员可批量编辑。</div>
+              <div class="space-y-0.5">
+                <div v-for="domain in domainDirectory" :key="domain.id" class="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-canvas">
+                  <label class="flex flex-1 cursor-pointer items-center gap-2">
+                    <input
+                      v-if="canPlatform('domain:manage')"
+                      type="checkbox"
+                      class="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
+                      :checked="domainAssignments.some((item) => item.domain_id === domain.id)"
+                      @change="toggleDomain(domain.id)"
+                    />
+                    <span class="text-[10px] font-semibold text-ink-soft">{{ domain.name }}</span>
+                    <span class="font-mono text-[8.5px] text-slate-400">{{ domain.code }}</span>
+                  </label>
+                  <select
+                    v-if="domainAssignments.some((item) => item.domain_id === domain.id)"
+                    class="input sm:max-w-[150px]"
+                    :disabled="!canPlatform('domain:manage')"
+                    :value="domainAssignments.find((item) => item.domain_id === domain.id)?.role_id"
+                    @change="setDomainRole(domain.id, Number(($event.target as HTMLSelectElement).value))"
+                  >
+                    <option v-for="role in domainRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="border-t border-line-soft px-4 py-3">
+              <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">直属项目归属</p>
+              <div v-if="!selected.projects?.length" class="text-[9px] text-slate-400">无直属项目（可能通过业务域角色派生访问）</div>
+              <div v-else class="flex flex-wrap gap-1">
+                <span v-for="item in selected.projects" :key="item.project_id" class="rounded-md border border-line bg-slate-50 px-2 py-1 text-[8.5px] text-slate-600">
+                  {{ item.project_name }} · {{ item.stage }} · {{ item.role_name }}
+                </span>
+              </div>
+            </div>
+
+            <div class="border-t border-line-soft px-4 py-3">
+              <div class="mb-1.5 flex items-center justify-between">
+                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">平台角色生效权限</p>
                 <span class="text-[9px] font-semibold text-indigo-600">{{ effectiveCodes.length }} 项</span>
               </div>
               <div class="flex flex-wrap gap-1">
@@ -680,14 +803,14 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="mx-4 mb-3 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[9px] leading-relaxed text-amber-800">
-              调整角色或禁用账号后，该用户现有登录会话立即失效。
+调整平台角色、多业务域角色或禁用账号后，该用户现有登录会话立即失效；降权 / 移除会同步吊销失去资格项目的令牌。
             </div>
           </div>
 
           <div class="flex justify-end gap-1.5 border-t border-line-soft bg-[#fcfcfd] px-4 py-2.5">
             <button class="btn btn-xs btn-ghost" @click="closeDrawer">取消</button>
             <button v-if="createMode" class="btn btn-xs btn-primary" :disabled="saving" @click="saveCreate">创建用户</button>
-            <button v-else class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存变更</button>
+            <button v-else-if="canPlatform('role:assign')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存变更</button>
           </div>
         </aside>
       </div>

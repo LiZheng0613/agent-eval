@@ -20,6 +20,8 @@ import { formatMs, formatScore, sourceLabel, statusLabel } from '../utils/format
 import { useDebugStore } from '../stores/debug'
 import { useToastStore } from '../stores/toast'
 import { usePermissions } from '../composables/usePermissions'
+import { onboardingApi } from '../api/onboarding'
+import { useWorkspaceStore } from '../stores/workspace'
 
 // KeepAlive 需要稳定的组件名：从轨迹页返回时保留当前草稿与试运行结果。
 defineOptions({ name: 'CaseDebugWorkbench' })
@@ -67,7 +69,55 @@ const saving = ref(false)
 const running = computed(() => debugStore.isRunning(caseId.value))
 const runError = ref('')
 const selfCheck = ref(false)
+const workspace = useWorkspaceStore()
 const environmentId = ref<number | null>(null)
+// ARCH-001 §4.4 通道 A：同域 QA 共享环境「仅单条调试」代理（DEV 空间可用；响应已脱敏；严禁批量借用）
+interface QaDebugTarget {
+  id: number
+  code: string
+  name: string
+  stage: string
+  project_id: number
+  project_code: string | null
+  allow_dev_debug: boolean
+  note: string
+}
+const qaDebugTargets = ref<QaDebugTarget[]>([])
+const qaProxyEnvId = ref<number | null>(null)
+const qaProxyRunning = ref(false)
+const qaProxyResult = ref<Record<string, unknown> | null>(null)
+const qaProxyError = ref('')
+const selectedQaTarget = computed(() => qaDebugTargets.value.find((item) => item.id === qaProxyEnvId.value) ?? null)
+
+async function loadQaDebugTargets(): Promise<void> {
+  if (workspace.currentProject?.stage !== 'DEV') return
+  try {
+    qaDebugTargets.value = await onboardingApi.environments.debugTargets()
+  } catch {
+    qaDebugTargets.value = []
+  }
+}
+
+async function runQaProxyDebug(): Promise<void> {
+  const current = item.value
+  if (!current || !qaProxyEnvId.value || qaProxyRunning.value) return
+  qaProxyRunning.value = true
+  qaProxyError.value = ''
+  qaProxyResult.value = null
+  try {
+    const result = await onboardingApi.environments.domainDebugChat(qaProxyEnvId.value, {
+      case_id: current.id,
+      query: current.query || current.initial_query || undefined,
+    })
+    qaProxyResult.value = result as unknown as Record<string, unknown>
+    if (result.ok !== true) qaProxyError.value = String(result.message ?? '调试失败')
+    else toast.success('同域 QA 环境单条调试已完成（响应已脱敏，不落 QA 统计）')
+  } catch (exc) {
+    qaProxyError.value = errorMessage(exc)
+  } finally {
+    qaProxyRunning.value = false
+  }
+}
 const dirtyCount = ref(0)
 
 const runs = ref<WorkbenchRun[]>([])
@@ -128,8 +178,9 @@ async function loadAll(): Promise<void> {
     environments.value = envPage.items
     templates.value = templatePage.items
     models.value = modelPage.items
-    environmentId.value = caseData.environment_id ?? null
-  } catch (exc) {
+  environmentId.value = caseData.environment_id ?? null
+  void loadQaDebugTargets()
+} catch (exc) {
     if (seq !== loadSeq) return
     item.value = null
     loadError.value = errorMessage(exc)
@@ -727,6 +778,15 @@ watch(
               <p v-if="runError" class="rounded-xl bg-rose-50 px-3 py-2 text-[11px] text-rose-700">
                 {{ runError }}
               </p>
+      <div v-if="qaProxyResult || qaProxyError" class="rounded-xl border border-line bg-white p-3 text-[11px]">
+        <div class="flex items-center justify-between">
+          <p class="font-semibold text-ink">同域 QA 单条代理调试结果（已脱敏，不落库）<span v-if="selectedQaTarget" class="ml-1 font-mono text-[10px] text-slate-400">{{ selectedQaTarget.name }}</span></p>
+          <button type="button" class="text-[10px] text-slate-400 hover:text-ink" @click="qaProxyResult = null; qaProxyError = ''">关闭</button>
+        </div>
+        <p v-if="qaProxyError" class="mt-1 text-rose-600">{{ qaProxyError }}</p>
+        <pre v-if="qaProxyResult" class="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-canvas p-2 font-mono text-[10px] text-slate-700">{{ JSON.stringify(qaProxyResult, null, 2) }}</pre>
+      </div>
+
 
               <div
                 v-if="savedVersion"
@@ -792,6 +852,34 @@ watch(
                 </option>
               </select>
             </label>
+
+            <template v-if="qaDebugTargets.length">
+              <label class="flex items-center gap-1.5 text-[11px] text-slate-500">
+                [同域 QA · 仅单条调试]
+                <select
+                  v-model="qaProxyEnvId"
+                  class="input !h-8 !w-[180px] !py-0 text-[11px] leading-8"
+                  :title="selectedQaTarget?.name ?? '选择开启了 allow_dev_debug 的 QA 共享环境'"
+                >
+                  <option :value="null">未选择</option>
+                  <option v-for="target in qaDebugTargets" :key="target.id" :value="target.id" :title="target.name">
+                    {{ target.name }}
+                  </option>
+                </select>
+              </label>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="!qaProxyEnvId || qaProxyRunning || !item"
+                :title="qaDebugTargets.length ? '由服务端受控代发单条请求，响应脱敏，记录归属 DEV；严禁用于批量任务' : '同域 QA 暂无开启 allow_dev_debug 的共享环境'"
+                @click="runQaProxyDebug"
+              >
+                {{ qaProxyRunning ? '代理调试中…' : '单条代理调试' }}
+              </button>
+            </template>
+            <div v-else-if="workspace.currentProject?.stage === 'DEV'" class="text-[10px] text-slate-400" title="测试主管在 QA 共享环境开启 allow_dev_debug 后此处可选">
+              同域 QA 调试代理：暂无可用环境
+            </div>
 
             <div class="flex h-8 items-center gap-2 rounded-xl border border-line bg-white px-2.5">
               <span class="text-[11px] text-slate-700">失败追问自检调试</span>

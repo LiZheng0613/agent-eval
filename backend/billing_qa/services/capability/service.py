@@ -72,6 +72,72 @@ def bind_params(
     return bound
 
 
+async def resolve_capability_source(
+    db: AsyncSession, capability: Capability, source: DataSource
+) -> DataSource:
+    """ARCH-001 §4.1 逻辑编码路由。
+
+    配置了 ``source_code``（或回退 ``source_id`` 对应 ``DataSource.code``）时，按
+    ``STAGE > DOMAIN > PLATFORM`` 就近路由到当前阶段的同名 ``DataSource``：
+    逻辑一次维护、物理库与密钥彻底隔离（DEV 连开发库、QA 连测试库）。
+    """
+    from billing_qa.core.asset_scope import resolve_l2_by_code
+    from billing_qa.db.session import current_domain_id, current_project_id
+
+    logical_code = (capability.source_code or source.code or "").strip()
+    if not logical_code:
+        return source
+    try:
+        routed = await resolve_l2_by_code(
+            db,
+            DataSource,
+            DataSource.code,
+            logical_code,
+            project_id=capability.project_id or current_project_id(),
+            domain_id=capability.domain_id or current_domain_id(),
+        )
+    except AttributeError:
+        # 非数据库会话的执行上下文（如离线测试替身）无法路由，沿用原绑定
+        return source
+    if routed is not None and routed.is_active:
+        return routed
+    return source
+
+
+async def resolve_capability_datasource(db: AsyncSession, capability: Capability) -> DataSource | None:
+    """解析能力当前阶段应使用的物理数据源（P0-09）。
+
+    优先按 ``capability.source_code`` 走 ``STAGE > DOMAIN > PLATFORM`` 就近路由（逻辑编码路由，
+    不依赖任何私有 STAGE ``source_id``，因此不会因 DEV 数据源在 QA 的 RLS 不可见而失败）；
+    仅当 ``source_code`` 为空时才按 ``source_id`` 回退并经 :func:`resolve_capability_source` 路由。
+    """
+    from billing_qa.core.asset_scope import resolve_l2_by_code
+    from billing_qa.db.session import current_domain_id, current_project_id
+
+    logical_code = (capability.source_code or "").strip()
+    if logical_code:
+        try:
+            routed = await resolve_l2_by_code(
+                db,
+                DataSource,
+                DataSource.code,
+                logical_code,
+                project_id=capability.project_id or current_project_id(),
+                domain_id=capability.domain_id or current_domain_id(),
+            )
+        except (AttributeError, TypeError):
+            # 非数据库会话的执行上下文（如离线测试替身）无法路由，沿用原绑定
+            routed = None
+        if routed is not None:
+            return routed
+    if not capability.source_id:
+        return None
+    bound = await db.get(DataSource, capability.source_id)
+    if bound is None:
+        return None
+    return await resolve_capability_source(db, capability, bound)
+
+
 async def execute_capability(
     db: AsyncSession,
     capability: Capability,
@@ -91,7 +157,7 @@ async def execute_capability(
         raise ValidationError("能力已停用，不能执行")
     if not capability.query_text:
         raise ValidationError("能力未配置查询模板")
-    source = await db.get(DataSource, capability.source_id) if capability.source_id else None
+    source = await resolve_capability_datasource(db, capability)
     if source is None:
         raise ValidationError("能力未绑定有效数据源")
     if not source.is_active:

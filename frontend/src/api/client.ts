@@ -77,7 +77,10 @@ function buildUrl(path: string, query?: Record<string, QueryValue>): string {
 
 const PLATFORM_PATH_PREFIXES = [
   '/auth/login',
+  '/auth/registration-config',
+  '/auth/register',
   '/auth/me',
+  '/auth/tokens',
   '/auth/change-password',
   '/auth/logout',
   '/auth/ws-ticket',
@@ -85,7 +88,16 @@ const PLATFORM_PATH_PREFIXES = [
   '/roles',
   '/grader',
   '/ops',
+  // 注意：/audit-logs 不在平台前缀列表中——项目态查询必须携带 X-Project-Id；
+  // 全平台查询由下方 `scope === 'all'` 分支显式去掉项目头。
   '/workspaces/my',
+  '/workspaces/roles',
+  '/workspaces/directory',
+  '/workspaces/domains/overview',
+  '/workspaces/approvals',
+  '/workspaces/join-requests',
+  '/workspaces/invites',
+  '/workspaces/domain-registrations',
   '/workspaces/domains',
 ]
 

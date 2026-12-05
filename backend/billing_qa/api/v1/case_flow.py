@@ -185,6 +185,7 @@ async def transfer_candidate_to_dev(
 @router.get("/promotions", response_model=PromotionList, summary="晋级单列表")
 async def list_promotions(
     project: ProjectInfo = Depends(get_current_project),
+    user: CurrentUser = Depends(get_current_user),
     status: str | None = Query(default=None),
     direction: str | None = Query(
         default=None,
@@ -198,6 +199,7 @@ async def list_promotions(
     return await service.list_promotions(
         db,
         project.id,
+        operator=user,
         status=status,
         direction=direction,
         box=None if box in (None, "all") else box,
@@ -214,8 +216,9 @@ async def list_promotions(
 async def promotion_detail(
     promotion_id: int,
     project: ProjectInfo = Depends(get_current_project),
+    user: CurrentUser = Depends(get_current_user),
 ) -> PromotionDetail:
-    return await service.get_promotion_detail(promotion_id, project_id=project.id)
+    return await service.get_promotion_detail(promotion_id, project_id=project.id, operator=user)
 
 
 @router.get(
@@ -226,9 +229,10 @@ async def promotion_detail(
 async def promotion_evidence_trace(
     promotion_id: int,
     project: ProjectInfo = Depends(get_current_project),
+    user: CurrentUser = Depends(get_current_user),
 ) -> PromotionEvidenceTrace:
     return await service.get_promotion_evidence_trace(
-        promotion_id, project_id=project.id
+        promotion_id, project_id=project.id, operator=user
     )
 
 
@@ -263,6 +267,7 @@ async def approve_promotion(
         project_id=project.id,
         reviewer=user,
         comment=payload.comment if payload else None,
+        preserve_golden=bool(payload.preserve_golden) if payload else False,
     )
 
 

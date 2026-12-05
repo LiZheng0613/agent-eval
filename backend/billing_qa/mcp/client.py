@@ -229,13 +229,18 @@ class InternalBackendClient:
         return f"{settings.api_prefix}{path}"
 
     async def _auth_headers(self, url: str) -> tuple[dict[str, str], str | None, str]:
-        """构造鉴权头；返回 (headers, 本次使用的 PAT, 本次使用的 JWT)。PAT 无权调用平台管理员接口。"""
+        """构造鉴权头；返回 (headers, 本次使用的令牌, 本次使用的 JWT)。
+
+        PROJECT / USER 令牌无权调用平台管理员接口；超管全局令牌 ``bqb_adm_`` 可放行平台管理接口，
+        由后端按 ``token.scopes`` 收敛后的 ``platform_permissions`` 校验并按真实操作人落审计。
+        """
         headers: dict[str, str] = {}
         pat = mcp_token_var.get()
         project_id = mcp_project_id_var.get()
         if pat:
+            is_global = pat.startswith("bqb_adm_")
             # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
-            if url.startswith(
+            if not is_global and url.startswith(
                 (
                     f"{settings.api_prefix}/users",
                     f"{settings.api_prefix}/roles",
@@ -248,7 +253,7 @@ class InternalBackendClient:
                 raise BackendError(
                     403,
                     "MCP_PLATFORM_FORBIDDEN",
-                    "项目级 PAT 不能调用平台管理员接口",
+                    "项目级 / 个人令牌不能调用平台管理员接口",
                 )
             headers["Authorization"] = f"Bearer {pat}"
             if project_id is not None:

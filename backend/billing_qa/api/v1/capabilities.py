@@ -10,7 +10,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.api.v1.environments import assert_environment_access
+from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
 from billing_qa.core.asset_scope import (
+    can_reveal_asset_secret_async,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -25,6 +27,11 @@ from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
 from billing_qa.db.session import get_db
+from billing_qa.services.asset_collaboration import (
+    CAPABILITY_SPEC,
+    DATASOURCE_SPEC,
+    ensure_deletable_or_deprecate,
+)
 from billing_qa.models.capability import Capability, DataSource
 from billing_qa.models.environment import Environment
 from billing_qa.models.gold_query import GoldQuery
@@ -113,8 +120,19 @@ def _source_out(source: DataSource, *, reveal: bool = False) -> DataSourceOut:
 
 
 def _can_read_auth(user: CurrentUser) -> bool:
-    """数据源鉴权配置属于敏感值，仅对拥有编辑权限的账号回显明文。"""
+    """数据源鉴权配置属于敏感值，仅对拥有编辑权限的账号回显明文（项目权限层）。"""
     return PermissionCode.CAPABILITY_WRITE.value in user.permissions
+
+
+async def _reveal_source_auth(db: AsyncSession, user: CurrentUser, source: DataSource) -> bool:
+    """作用域感知的数据源凭据解密门禁（ARCH-001 §5.2 第 2 处漏洞根治）。
+
+    ``PLATFORM`` 数据源凭据仅 ``SYSTEM_ADMIN`` 可解密；``DOMAIN`` 数据源凭据仅 ``SYSTEM_ADMIN``
+    与具备本域 ``domain:asset_write`` 且持 ``capability:write`` 者可解密；``STAGE`` 按项目权限控制。
+    """
+    if not _can_read_auth(user):
+        return False
+    return await can_reveal_asset_secret_async(db, user, source, PermissionCode.CAPABILITY_WRITE.value)
 
 
 def _encode_auth(auth: dict | None) -> str | None:
@@ -149,8 +167,14 @@ async def list_data_sources(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db,
+        DATASOURCE_SPEC,
+        rows,
+        [_source_out(row, reveal=await _reveal_source_auth(db, user, row)).model_dump() for row in rows],
+    )
     return Page[DataSourceOut](
-        items=[_source_out(row, reveal=_can_read_auth(user)) for row in rows],
+        items=[DataSourceOut.model_validate(item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -196,7 +220,7 @@ async def create_data_source(
         )
         await db.commit()
         await db.refresh(source)
-    return _source_out(source, reveal=_can_read_auth(user))
+    return _source_out(source, reveal=await _reveal_source_auth(db, user, source))
 
 
 @router.get("/data-sources/{source_id}", response_model=DataSourceOut, summary="数据源详情")
@@ -205,7 +229,10 @@ async def get_data_source(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> DataSourceOut:
-    return _source_out(await _get_source(db, source_id), reveal=_can_read_auth(user))
+    source = await _get_source(db, source_id)
+    reveal = await _reveal_source_auth(db, user, source)
+    payload = _source_out(source, reveal=reveal).model_dump()
+    return DataSourceOut(**(await decorate_collaboration(db, DATASOURCE_SPEC, [source], [payload]))[0])
 
 
 @router.put(
@@ -231,12 +258,15 @@ async def update_data_source(
             updates["auth_config"] = _encode_auth(updates["auth_config"])
         for key, value in updates.items():
             setattr(source, key, value)
+        # 内容更新版本递增（共享资产升级不覆写历史，供派生副本做上游遮蔽告警）
+        if updates:
+            source.version = int(source.version or 1) + 1
         _audit_domain_asset(
             db, target, user, "asset:domain_updated", "data_source", source.id, source.code
         )
         await db.commit()
         await db.refresh(source)
-    return _source_out(source, reveal=_can_read_auth(user))
+    return _source_out(source, reveal=await _reveal_source_auth(db, user, source))
 
 
 @router.delete(
@@ -251,6 +281,8 @@ async def delete_data_source(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     source = await _get_source(db, source_id)
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止下线，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, DATASOURCE_SPEC, source, stage="delete")
     # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享数据源。
     target = await resolve_scope_target(
         db, source.scope_type, user, existing_scope=source.scope_type
@@ -352,8 +384,14 @@ async def list_capabilities(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db,
+        CAPABILITY_SPEC,
+        rows,
+        [CapabilityOut.model_validate(row).model_dump() for row in rows],
+    )
     return Page[CapabilityOut](
-        items=[CapabilityOut.model_validate(row) for row in rows],
+        items=[CapabilityOut(**item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -411,7 +449,9 @@ async def create_capability(
 async def get_capability(
     capability_id: int, db: AsyncSession = Depends(get_db)
 ) -> CapabilityOut:
-    return CapabilityOut.model_validate(await _get_capability(db, capability_id))
+    row = await _get_capability(db, capability_id)
+    decorated = await decorate_collaboration(db, CAPABILITY_SPEC, [row], [CapabilityOut.model_validate(row).model_dump()])
+    return CapabilityOut(**decorated[0])
 
 
 @router.put(
@@ -440,6 +480,7 @@ async def update_capability(
             "params_schema",
             "param_binding",
             "source_id",
+            "source_code",
             "kind",
         }
         versioned_changed = any(
@@ -490,6 +531,8 @@ async def delete_capability(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     capability = await _get_capability(db, capability_id)
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止下线，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, CAPABILITY_SPEC, capability, stage="delete")
     # 非对称 DOMAIN 治理：阶段用户不能停用业务域共享能力。
     target = await resolve_scope_target(
         db, capability.scope_type, user, existing_scope=capability.scope_type
@@ -608,3 +651,18 @@ async def _ensure_source(db: AsyncSession, source_id: int | None) -> None:
     source = await db.get(DataSource, source_id)
     if source is None:
         raise ValidationError(f"数据源 {source_id} 不存在")
+
+
+# ARCH-001 §4.2：数据源 / 取数能力统一协作流转（数据源 Fork 强制清空 endpoint_url 与 auth_config）
+register_collaboration_routes(
+    router,
+    DATASOURCE_SPEC,
+    serialize=lambda asset: _source_out(asset, reveal=False).model_dump(),
+    path_prefix="/data-sources",
+)
+register_collaboration_routes(
+    router,
+    CAPABILITY_SPEC,
+    serialize=lambda asset: CapabilityOut.model_validate(asset).model_dump(),
+    path_prefix="/capabilities",
+)

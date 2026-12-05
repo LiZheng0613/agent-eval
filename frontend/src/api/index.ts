@@ -184,10 +184,21 @@ export const api = {
       description?: string | null
       data_scope?: string
       permission_codes: string[]
+      scope?: string
+      dev_role_id?: number | null
+      qa_role_id?: number | null
     }) => http.post<RoleDetail>('/roles', payload),
     update: (
       id: number,
-      payload: { name?: string; description?: string | null; data_scope?: string; status?: string },
+      payload: {
+        name?: string
+        description?: string | null
+        data_scope?: string
+        status?: string
+        dev_role_id?: number | null
+        qa_role_id?: number | null
+        update_derived_roles?: boolean
+      },
     ) => http.patch<RoleDetail>(`/roles/${id}`, payload),
     setPermissions: (id: number, permission_codes: string[]) =>
       http.put<RoleDetail>(`/roles/${id}/permissions`, { permission_codes }),
@@ -437,8 +448,8 @@ export const api = {
       http.get<PromotionEvidenceTrace>(`/case-flow/promotions/${id}/evidence-trace`),
     withdraw: (id: number) =>
       http.post<CasePromotion>(`/case-flow/promotions/${id}/withdraw`, {}),
-    approve: (id: number, comment?: string | null) =>
-      http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment }),
+    approve: (id: number, comment?: string | null, preserve_golden = false) =>
+http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment, preserve_golden }),
     requestChanges: (id: number, comment: string) =>
       http.post<CasePromotion>(`/case-flow/promotions/${id}/request-changes`, { comment }),
     reject: (id: number, comment?: string | null) =>

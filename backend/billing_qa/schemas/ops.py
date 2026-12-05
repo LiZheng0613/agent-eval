@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from billing_qa.schemas.common import ORMModel
+from billing_qa.schemas.common import ORMModel, CollaborationOutMixin
 
 AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
 
@@ -116,6 +116,13 @@ class CaliberOut(ORMModel):
     domain_id: int | None
     created_at: datetime
     updated_at: datetime
+    # ARCH-001 §4.2 统一协作字段
+    version: int = 1
+    forked_from_id: int | None = None
+    forked_from_version: int | None = None
+    deprecated_at: datetime | None = None
+    upstream_updated: bool = False
+    upstream_version: int | None = None
 
 
 # ---------------------------------------------------------------------- #
@@ -148,7 +155,7 @@ class DataSourceUpdate(BaseModel):
     scope: AssetScope | None = None
 
 
-class DataSourceOut(ORMModel):
+class DataSourceOut(ORMModel, CollaborationOutMixin):
     id: int
     code: str
     name: str
@@ -202,6 +209,7 @@ class CapabilityCreate(BaseModel):
     intent_patterns: list[str] | None = None
     lookup_queries: dict[str, str] | None = None
     scope: AssetScope = "STAGE"
+    source_code: str | None = Field(default=None, max_length=64)
 
 
 class CapabilityUpdate(BaseModel):
@@ -217,15 +225,17 @@ class CapabilityUpdate(BaseModel):
     status: Literal["DRAFT", "CERTIFIED", "DEPRECATED"] | None = None
     is_active: bool | None = None
     scope: AssetScope | None = None
+    source_code: str | None = Field(default=None, max_length=64)
 
 
-class CapabilityOut(ORMModel):
+class CapabilityOut(ORMModel, CollaborationOutMixin):
     id: int
     key: str
     name: str
     kind: str
     description: str | None
     source_id: int | None
+    source_code: str | None = None
     query_text: str | None
     params_schema: list[dict[str, Any]] | None
     param_binding: dict[str, Any] | None

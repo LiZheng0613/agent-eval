@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.config import settings
@@ -40,6 +40,7 @@ async def sync_auth_seed(db: AsyncSession) -> None:
                 action=item.action,
                 description=item.description,
                 sort=item.sort,
+                scope=item.scope,
             )
             db.add(row)
             permission_by_code[item.code] = row
@@ -49,6 +50,8 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             row.action = item.action
             row.description = item.description
             row.sort = item.sort
+            # 权限作用域由代码目录唯一维护，幂等纠正存量漂移
+            row.scope = item.scope
     await db.flush()
 
     role_rows = (await db.execute(select(SysRole))).scalars().all()
@@ -76,11 +79,18 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             role.is_system = spec.is_system
             role.scope = spec.scope
 
+        if spec.code == DEFAULT_PLATFORM_ROLE_CODE:
+            # ARCH-001 §3.2：PLATFORM_MEMBER 内置锁定为空权限底座，强制清空误配的业务权限
+            await db.execute(
+                delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id)
+            )
+            continue
+
         if (
             not created
             and spec.code != SYSTEM_ADMIN_CODE
             and spec.scope != "PROJECT"
-            and spec.code not in {"PLATFORM_AUDITOR", DEFAULT_PLATFORM_ROLE_CODE}
+            and spec.code not in {"PLATFORM_AUDITOR"}
         ):
             continue
 
@@ -104,6 +114,18 @@ async def sync_auth_seed(db: AsyncSession) -> None:
                     created_at=now(),
                 )
             )
+
+    # ARCH-001 §3.2：业务域角色派生 DEV / QA 项目角色（自关联外键，须在全部角色落库后设置）
+    for spec in BUILTIN_ROLES:
+        if spec.scope != "DOMAIN":
+            continue
+        role = role_by_code.get(spec.code)
+        if role is None:
+            continue
+        dev_role = role_by_code.get(spec.dev_role_code) if spec.dev_role_code else None
+        qa_role = role_by_code.get(spec.qa_role_code) if spec.qa_role_code else None
+        role.dev_role_id = dev_role.id if dev_role is not None else None
+        role.qa_role_id = qa_role.id if qa_role is not None else None
 
     user_count = (
         await db.execute(select(func.count()).select_from(SysUser))

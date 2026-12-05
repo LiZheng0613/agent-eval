@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import (
     JSON,
     Boolean,
     CheckConstraint,
+    DateTime,
     Float,
     Index,
     Integer,
@@ -15,7 +18,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from billing_qa.db.base import Base, HybridProjectScopedMixin, TimestampMixin
+from billing_qa.db.base import (
+    Base,
+    HybridProjectScopedMixin,
+    TimestampMixin,
+    deprecated_at_column,
+    forked_from_column,
+    forked_from_version_column,
+)
 from billing_qa.models.enums import ModelConnectionType
 
 
@@ -99,6 +109,13 @@ class ModelConfig(Base, TimestampMixin, HybridProjectScopedMixin):
     )
     extra_params: Mapped[dict | None] = mapped_column(JSON, comment="透传额外参数")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # ---- ARCH-001 §4.2 统一协作字段 ----
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1"), comment="模型配置版本号，发布入域时递增"
+    )
+    forked_from_id: Mapped[int | None] = forked_from_column("model_config", "派生来源模型配置")
+    forked_from_version: Mapped[int | None] = forked_from_version_column()
+    deprecated_at: Mapped[datetime | None] = deprecated_at_column()
 
     @property
     def effective_temperature(self) -> float:

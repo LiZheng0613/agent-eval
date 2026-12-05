@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 T = TypeVar("T")
 
@@ -42,3 +44,20 @@ class ErrorBody(BaseModel):
 class PaginationQuery(BaseModel):
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=20, ge=1, le=200)
+
+
+class CollaborationOutMixin(BaseModel):
+    """ARCH-001 §4.2：L2 资产统一协作 / 遮蔽状态字段。"""
+
+    version: int = 1
+    forked_from_id: int | None = None
+    forked_from_version: int | None = None
+    deprecated_at: datetime | None = None
+    upstream_updated: bool = False
+    upstream_version: int | None = None
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _coerce_version(cls, value: object) -> object:
+        # 存量行 / 测试桩未带版本列时按 v1 处理
+        return 1 if value is None else value

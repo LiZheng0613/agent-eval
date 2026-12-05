@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import { ApiError } from '../api/client'
+import { onboardingApi } from '../api/onboarding'
+import type { DomainTemplateItem } from '../types'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -46,9 +49,12 @@ import { useToastStore } from '../stores/toast'
 import { fetchAllPages } from '../utils/pagination'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { useWorkspaceStore } from '../stores/workspace'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToastStore()
+const workspaceStore = useWorkspaceStore()
+const currentStage = computed(() => workspaceStore.currentProject?.stage ?? null)
 const { canInProject } = usePermissions()
 const confirm = useConfirm()
 const route = useRoute()
@@ -117,6 +123,10 @@ const envForm = reactive({
   timeout_seconds: 60,
   verify_ssl: true,
   is_active: true,
+  /** 编辑中环境的可见性：allow_dev_debug 开关仅对 QA SHARED 环境展示（不再误用列表筛选器 envVisibility） */
+  visibility: 'PERSONAL' as 'SHARED' | 'PERSONAL',
+  allow_dev_debug: false,
+  share_template_in_domain: false,
   headersText: '',
   bodyText: '',
   extractorsText: '',
@@ -294,8 +304,12 @@ function resetEnvForm(): void {
   envForm.is_stream = source?.is_stream ?? false
   envForm.timeout_seconds = source?.timeout_seconds ?? 60
   envForm.verify_ssl = source?.verify_ssl ?? true
-  envForm.is_active = source?.is_active ?? true
-  envForm.headersText = prettyJson(source?.headers_template)
+    envForm.is_active = source?.is_active ?? true
+    envForm.visibility = source?.visibility ?? (currentStage.value === 'QA' && canInProject('env:manage_shared') ? 'SHARED' : 'PERSONAL')
+    envForm.allow_dev_debug = Boolean(source?.allow_dev_debug)
+    envForm.share_template_in_domain = Boolean(source?.share_template_in_domain)
+  syncVisibilityFlags()
+envForm.headersText = prettyJson(source?.headers_template)
   envForm.bodyText = prettyJson(source?.body_template)
   envForm.extractorsText = prettyJson(source?.extractors)
   envForm.preHookEnabled = Boolean(source?.pre_hook?.enabled)
@@ -316,6 +330,16 @@ function resetEnvForm(): void {
   previewResult.value = null
   previewError.value = ''
 }
+
+/** allow_dev_debug 仅对 QA 共享环境有意义：可见性切为 PERSONAL 时同步关闭，避免携带旧 true 触发后端 403。 */
+function syncVisibilityFlags(): void {
+  if (envForm.visibility !== 'SHARED') envForm.allow_dev_debug = false
+}
+
+watch(
+  () => envForm.visibility,
+  () => syncVisibilityFlags(),
+)
 
 async function readPemFile(
   event: Event,
@@ -375,6 +399,66 @@ function openEditEnv(item: Environment): void {
   resetEnvForm()
   envModalOpen.value = true
   void loadPreviewCases(item.id)
+}
+
+// ---- ARCH-001 §4.4 通道 B：DEV ↔ QA 双向脱敏模板克隆与协议同步 ----
+type TemplateMode = 'clone' | 'sync'
+const templateModalOpen = ref(false)
+const templateMode = ref<TemplateMode>('clone')
+const domainTemplates = ref<DomainTemplateItem[]>([])
+const selectedTemplateId = ref<number | null>(null)
+const cloneCode = ref('')
+const cloneName = ref('')
+const cloneBaseUrl = ref('')
+const syncTargetEnvId = ref<number | null>(null)
+const templateBusy = ref(false)
+
+async function openDomainTemplates(mode: TemplateMode): Promise<void> {
+  templateMode.value = mode
+  selectedTemplateId.value = null
+  cloneCode.value = ''
+  cloneName.value = ''
+  cloneBaseUrl.value = ''
+  syncTargetEnvId.value = environments.value[0]?.id ?? null
+  try {
+    domainTemplates.value = await onboardingApi.environments.domainTemplates()
+    templateModalOpen.value = true
+  } catch (exc) {
+    toast.error(errorMessage(exc, '加载对端模板失败'))
+  }
+}
+
+async function submitTemplateAction(): Promise<void> {
+  if (!selectedTemplateId.value || templateBusy.value) return
+  templateBusy.value = true
+  try {
+    if (templateMode.value === 'clone') {
+      if (!cloneCode.value.trim() || !cloneName.value.trim()) {
+        toast.error('请填写新环境编码与名称')
+        return
+      }
+      await onboardingApi.environments.cloneTemplate({
+        template_id: selectedTemplateId.value,
+        code: cloneCode.value.trim(),
+        name: cloneName.value.trim(),
+        base_url: cloneBaseUrl.value.trim() || null,
+      })
+      toast.success('已从对端模板克隆：协议字段已复制，地址 / BasicAuth / mTLS / 密钥变量已清空，请补填后启用')
+    } else {
+      if (!syncTargetEnvId.value) {
+        toast.error('请选择要同步的本阶段环境')
+        return
+      }
+      await onboardingApi.environments.syncProtocol(syncTargetEnvId.value, selectedTemplateId.value)
+      toast.success('协议字段已同步；本环境地址与全部认证密钥完整保留')
+    }
+    templateModalOpen.value = false
+    await refreshConfig()
+  } catch (exc) {
+    toast.error(errorMessage(exc, '操作失败'))
+  } finally {
+    templateBusy.value = false
+  }
 }
 
 async function submitEnv(): Promise<void> {
@@ -494,6 +578,11 @@ async function submitEnv(): Promise<void> {
     timeout_seconds: timeout,
     verify_ssl: envForm.verify_ssl,
     is_active: envForm.is_active,
+    // ARCH-001 §4.4：QA 共享环境可开启同域 DEV 单条调试代理；个人环境可共享为域协议模板
+    // 个人环境一律提交 allow_dev_debug=false（与后端「切回 PERSONAL 强制关闭」一致）
+    allow_dev_debug: envForm.visibility === 'SHARED' ? envForm.allow_dev_debug : false,
+    share_template_in_domain: envForm.share_template_in_domain,
+    visibility: envForm.visibility,
     headers_template: headers,
     body_template: body,
     extractors,
@@ -864,6 +953,79 @@ const modelTitle = computed(() =>
   editingModel.value ? `编辑模型 · ${editingModel.value.code}` : '注册新模型',
 )
 
+// ---- ARCH-001 §4.2 Phase 2：模型配置协作入口（影响面 / Fork / 发布至域 / 同步上游 / 软废弃）----
+const modelAssetBusy = ref<number | null>(null)
+
+function modelUpstreamBadge(item: { upstream_updated?: boolean; upstream_version?: number | null; forked_from_version?: number | null }): string {
+  return item.upstream_updated ? `上游域 / 平台标准已更新至 v${item.upstream_version}（本地 v${item.forked_from_version ?? 1}）` : ''
+}
+
+async function runModelAsset(item: { id: number; name: string }, successText: string, action: () => Promise<unknown>): Promise<void> {
+  modelAssetBusy.value = item.id
+  try {
+    await action()
+    toast.success(successText)
+    await loadModels()
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '操作失败')
+  } finally {
+    modelAssetBusy.value = null
+  }
+}
+
+function modelFork(item: { id: number; name: string }): Promise<void> {
+  // api_key / serve_password / extra_params 中的敏感头绝不随 Fork 复制
+  return runModelAsset(item, '已脱敏派生为本阶段私有副本（API Key 与访问密码不会随 Fork 复制）', () =>
+    onboardingApi.assets.fork('models', item.id, {}),
+  )
+}
+
+function modelPublish(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(item, '已发布至业务域共享（版本递增，不覆写历史）', () =>
+    onboardingApi.assets.publish('models', item.id, true),
+  )
+}
+
+async function modelRequestPublish(item: { id: number; name: string }): Promise<void> {
+  if (!canInProject('model:write')) {
+    toast.error('申请发布需要 model:write 权限')
+    return
+  }
+  try {
+    await onboardingApi.assets.requestPublish('models', item.id)
+    toast.success('已提醒同业务域测试 / 开发负责人采纳发布')
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
+
+function modelSyncUpstream(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(item, '已吸收上游最新内容（本地版本递增）', () => onboardingApi.assets.syncUpstream('models', item.id))
+}
+
+function modelPromote(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(
+    item,
+    '已向系统管理员提交 DOMAIN → PLATFORM 提升申请（或已沉淀为平台共享）',
+    () => onboardingApi.assets.promotePlatform('models', item.id),
+  )
+}
+
+function modelDeprecate(item: { id: number; name: string }): Promise<void> {
+  return runModelAsset(item, '已软废弃（存在活跃引用时唯一允许的下线方式）', () =>
+    onboardingApi.assets.deprecate('models', item.id),
+  )
+}
+
+async function modelImpact(item: { id: number; name: string }): Promise<void> {
+  try {
+    const impact = await onboardingApi.assets.impact('models', item.id)
+    toast.info(`跨阶段影响面：DEV ${impact.dev_cases} 条 · QA ${impact.qa_cases} 条（其中 QA_GOLDEN ${impact.qa_golden_cases} 条）`)
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
+
 async function loadModels(): Promise<boolean> {
   if (!canInProject('model:read')) return true
   modelLoading.value = true
@@ -1205,6 +1367,10 @@ onMounted(() => {
       description="配置被测系统接入（SSE / 非流式）、环境变量与鉴权钩子，并管理模拟器与裁判模型。"
     >
       <template #actions>
+        <template v-if="activeTab === 'environments'">
+          <button v-if="canInProject('environment:write')" class="btn-ghost" @click="openDomainTemplates('clone')">从对端模板克隆</button>
+          <button v-if="canInProject('environment:write') && environments.length" class="btn-ghost" @click="openDomainTemplates('sync')">同步对端协议</button>
+        </template>
         <button class="btn-ghost" @click="refreshConfig">刷新</button>
         <button
           v-if="activeTab === 'environments' && canInProject('environment:write')"
@@ -1503,6 +1669,15 @@ onMounted(() => {
                   >
                     {{ testingId === item.id ? '测试中…' : '测试' }}
                   </button>
+                  <!-- Phase 2 协作入口 -->
+                  <span v-if="item.upstream_updated" class="self-center rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="modelUpstreamBadge(item)">上游已更新</span>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelFork(item)">派生</button>
+                  <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelSyncUpstream(item)">吸收上游</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelPublish(item)">发布至域</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelRequestPublish(item)">申请发布</button>
+                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelPromote(item)">提升至平台</button>
+                  <button class="btn-ghost btn-xs" @click="modelImpact(item)">影响面</button>
+                  <button v-if="item.scope_type !== 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelDeprecate(item)">软废弃</button>
                   <button
                     v-if="canInProject('model:write')"
                     class="btn-ghost btn-xs"
@@ -2132,6 +2307,22 @@ onMounted(() => {
         </div>
 
         <div class="flex flex-wrap items-center gap-6">
+          <!-- 可见性基于当前编辑环境本身：QA 共享环境需 env:manage_shared；个人环境归属本人 -->
+          <label class="flex items-center gap-2 text-sm text-slate-700">
+            <span>可见性</span>
+            <select v-model="envForm.visibility" class="input sm:max-w-[160px]" :disabled="!canInProject('environment:write')">
+              <option value="PERSONAL">个人环境</option>
+              <option value="SHARED" :disabled="currentStage === 'QA' && !canInProject('env:manage_shared')">共享环境{{ currentStage === 'QA' && !canInProject('env:manage_shared') ? '（需 env:manage_shared）' : '' }}</option>
+            </select>
+          </label>
+          <label v-if="currentStage === 'QA' && envForm.visibility === 'SHARED'" class="flex items-center gap-2 text-sm text-slate-700">
+            <input v-model="envForm.allow_dev_debug" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" :disabled="!canInProject('env:manage_shared')" />
+            允许同域 DEV 单条调试代理（allow_dev_debug）
+          </label>
+          <label class="flex items-center gap-2 text-sm text-slate-700">
+            <input v-model="envForm.share_template_in_domain" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            共享为同域脱敏协议模板（share_template_in_domain）
+          </label>
           <label class="flex items-center gap-2 text-sm text-slate-700">
             <input v-model="envForm.is_active" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
             启用该环境
@@ -2649,4 +2840,47 @@ onMounted(() => {
       </template>
     </BaseModal>
   </div>
+  <BaseModal
+    v-model="templateModalOpen"
+    :title="templateMode === 'clone' ? '从对端脱敏模板克隆新环境' : '同步对端协议字段'"
+    subtitle="模板来自同业务域对端阶段；克隆会强制清空地址与全部密钥，同步则完整保留本环境地址与密钥"
+    width="lg"
+  >
+    <div class="space-y-3 text-[12px]">
+      <div class="grid max-h-64 gap-1.5 overflow-y-auto sm:grid-cols-2">
+        <button
+          v-for="item in domainTemplates"
+          :key="item.id"
+          type="button"
+          class="rounded-xl border p-3 text-left transition"
+          :class="selectedTemplateId === item.id ? 'border-brand-edge bg-brand-soft' : 'border-line hover:border-brand-edge'"
+          @click="selectedTemplateId = item.id"
+        >
+          <p class="font-semibold text-ink">{{ item.name }} <span class="font-mono text-[10px] text-slate-400">{{ item.code }}</span></p>
+          <p class="mt-0.5 text-[10.5px] text-slate-500">{{ item.stage }} · {{ item.visibility === 'SHARED' ? '共享环境' : '个人环境（已共享）' }} · {{ item.api_method }} {{ item.api_path }}</p>
+          <p class="mt-0.5 text-[10px] text-slate-400">变量：{{ item.variable_keys.join(', ') || '无' }}<span v-if="item.secret_variable_keys.length">（密钥变量仅保留名称）</span></p>
+        </button>
+        <p v-if="!domainTemplates.length" class="col-span-2 py-6 text-center text-slate-400">同域对端暂无可用的协议模板</p>
+      </div>
+      <template v-if="templateMode === 'clone'">
+        <div class="grid gap-2 sm:grid-cols-2">
+          <div><label class="label">新环境编码</label><input v-model="cloneCode" class="input font-mono" placeholder="如 qa-shared-clone" /></div>
+          <div><label class="label">新环境名称</label><input v-model="cloneName" class="input" /></div>
+        </div>
+        <div><label class="label">本阶段 Base URL（可留空稍后填写）</label><input v-model="cloneBaseUrl" class="input" placeholder="http://10.0.0.x:8080" /></div>
+      </template>
+      <div v-else>
+        <label class="label">要同步的本阶段环境</label>
+        <select v-model="syncTargetEnvId" class="input">
+          <option v-for="env in environments" :key="env.id" :value="env.id">{{ env.name }}（{{ env.code }}）</option>
+        </select>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button class="btn" @click="templateModalOpen = false">取消</button>
+        <button class="btn-primary" :disabled="!selectedTemplateId || templateBusy" @click="submitTemplateAction">
+          {{ templateMode === 'clone' ? '克隆为新环境' : '同步协议字段' }}
+        </button>
+      </div>
+    </div>
+  </BaseModal>
 </template>

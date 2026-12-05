@@ -12,8 +12,11 @@ from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.api.v1.asset_collaboration_routes import decorate_collaboration, register_collaboration_routes
 from billing_qa.api.v1.serializers import model_to_out
+from billing_qa.services.asset_collaboration import MODEL_SPEC, ensure_deletable_or_deprecate
 from billing_qa.core.asset_scope import (
+    can_reveal_asset_secret_async,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -70,10 +73,21 @@ router = APIRouter(
 
 
 def _can_read_secret(user: object) -> bool:
-    """拥有模型密钥读取权限时才回显明文。"""
+    """拥有模型密钥读取权限时才回显明文（项目权限层）。"""
     return isinstance(user, CurrentUser) and (
         PermissionCode.MODEL_SECRET_READ.value in user.permissions
     )
+
+
+async def _reveal_model_secret(db: AsyncSession, user: CurrentUser, model: ModelConfig) -> bool:
+    """作用域感知的模型密钥解密门禁（ARCH-001 §5.2 第 1 处漏洞根治）。
+
+    ``PLATFORM`` 模型密钥仅 ``SYSTEM_ADMIN`` 可解密；``DOMAIN`` 模型密钥仅 ``SYSTEM_ADMIN``
+    与具备本域 ``domain:asset_write`` 且持 ``model:secret_read`` 者可解密；``STAGE`` 按项目权限控制。
+    """
+    if not _can_read_secret(user):
+        return False
+    return await can_reveal_asset_secret_async(db, user, model, PermissionCode.MODEL_SECRET_READ.value)
 
 
 def _url_origin(url: str | None) -> tuple[str, str, int | None]:
@@ -229,8 +243,14 @@ async def list_models(
             .limit(page_size)
         )
     ).scalars().all()
+    items = await decorate_collaboration(
+        db,
+        MODEL_SPEC,
+        rows,
+        [model_to_out(item, reveal=await _reveal_model_secret(db, user, item)).model_dump() for item in rows],
+    )
     return Page[ModelConfigOut](
-        items=[model_to_out(item, reveal=_can_read_secret(user)) for item in rows],
+        items=[ModelConfigOut.model_validate(item) for item in items],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -285,7 +305,7 @@ async def create_model(
         await db.commit()
         await db.refresh(model)
     invalidate_model_cache()
-    return model_to_out(model, reveal=_can_read_secret(user))
+    return model_to_out(model, reveal=await _reveal_model_secret(db, user, model))
 
 
 @router.post(
@@ -317,7 +337,9 @@ async def opencode_catalog(
             directory = directory or stored.opencode_directory
             target_base = _compose_serve_base(serve_url or "", serve_port or 4096)
             if not password:
-                if _can_read_secret(user) or _url_origin(target_base) == _url_origin(stored_base):
+                if (await _reveal_model_secret(db, user, stored)) or _url_origin(
+                    target_base
+                ) == _url_origin(stored_base):
                     password = decrypt_value(stored.serve_password_encrypted)
                 elif stored.serve_password_encrypted:
                     raise ForbiddenError(
@@ -378,7 +400,9 @@ async def get_model(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> ModelConfigOut:
-    return model_to_out(await _get_model(db, model_id), reveal=_can_read_secret(user))
+    model = await _get_model(db, model_id)
+    payload = model_to_out(model, reveal=await _reveal_model_secret(db, user, model)).model_dump()
+    return ModelConfigOut(**(await decorate_collaboration(db, MODEL_SPEC, [model], [payload]))[0])
 
 
 @router.put(
@@ -451,7 +475,7 @@ async def update_model(
                 model.serve_password_encrypted = encrypt_value(payload.serve_password)
                 serve_password_replaced = True
 
-        if not _can_read_secret(user):
+        if not await _reveal_model_secret(db, user, model):
             new_serve_base = (
                 _compose_serve_base(model.serve_url, model.serve_port or 4096)
                 if model.serve_url
@@ -476,10 +500,13 @@ async def update_model(
                     "无模型密钥读取权限时修改 OpenCode 地址须重新填写访问密码"
                 )
         _audit_domain_model(db, target, user, "asset:domain_updated", model)
+        # 内容更新版本递增：共享资产升级不覆写历史，派生副本据此判断「上游已更新」遮蔽
+        if data:
+            model.version = int(model.version or 1) + 1
         await db.commit()
         await db.refresh(model)
     invalidate_model_cache()
-    return model_to_out(model, reveal=_can_read_secret(user))
+    return model_to_out(model, reveal=await _reveal_model_secret(db, user, model))
 
 
 @router.delete(
@@ -494,6 +521,8 @@ async def delete_model(
     user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
     model = await _get_model(db, model_id)
+    # ARCH-001 §4.5 场景 5：共享资产存在活跃引用时禁止下线，仅允许软废弃
+    await ensure_deletable_or_deprecate(db, MODEL_SPEC, model, stage="delete")
     # 非对称 DOMAIN 治理：阶段用户即使具备 model:write 也不能停用/删除业务域共享模型。
     target = await resolve_scope_target(
         db, model.scope_type, user, existing_scope=model.scope_type
@@ -571,3 +600,9 @@ async def test_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Model
             latency_ms=round((time.perf_counter() - started) * 1000, 2),
             message=f"{type(exc).__name__}: {exc}",
         )
+
+
+# ARCH-001 §4.2：模型配置统一协作流转（Fork 强制清空 api_key / serve_password）
+register_collaboration_routes(
+    router, MODEL_SPEC, serialize=lambda asset: model_to_out(asset, reveal=False).model_dump()
+)

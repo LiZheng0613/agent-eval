@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,8 +22,9 @@ from billing_qa.core.authz import (
     require_module_access,
     require_permission,
 )
-from billing_qa.core.context import CurrentUser, current_project_stage_var
+from billing_qa.core.context import CurrentUser, current_project_stage_var, current_project_var
 from billing_qa.core.crypto import decrypt_value, encrypt_value, mask_value
+from billing_qa.core.audit import write_audit
 from billing_qa.core.exceptions import (
     ConflictError,
     ForbiddenError,
@@ -32,13 +35,22 @@ from billing_qa.core.exceptions import (
 from billing_qa.core.net_guard import assert_relative_path, assert_url_allowed
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.secret_masker import merge_placeholders
+from billing_qa.core.secret_masker import (
+    is_placeholder,
+    is_sensitive_key,
+    is_template_reference,
+    mask_mapping,
+    mask_pre_hook,
+    merge_placeholders,
+)
 from billing_qa.core.security import get_current_operator, get_current_user
 from billing_qa.db.base import now
-from billing_qa.db.session import get_db
+from billing_qa.db.session import get_db, temporary_bypass_rls
 from billing_qa.models.environment import Environment, EnvironmentVariable
 from billing_qa.models.task import BatchTask
 from billing_qa.models.test_case import TestCase
+from billing_qa.models.workspace import Project
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.common import MessageResponse, Page
 from billing_qa.schemas.environment import (
@@ -93,6 +105,19 @@ def _can_read_secret(user: CurrentUser) -> bool:
     return PermissionCode.ENVIRONMENT_SECRET_READ.value in user.permissions
 
 
+def _can_reveal_env_secret(user: CurrentUser, env: Environment) -> bool:
+    """环境明文密钥回显门禁（ARCH-001 §5.2 第 4 处漏洞）。
+
+    ``PERSONAL`` 个人环境的明文变量 / BasicAuth / mTLS 私钥仅对 ``owner_user_id == user.id``
+    或 ``SYSTEM_ADMIN`` 回显；项目负责人可看他人个人环境元数据用于归档，但不可读明文密钥。
+    """
+    if not _can_read_secret(user):
+        return False
+    if env.visibility == "PERSONAL" and env.owner_user_id != user.id:
+        return is_platform_admin(user)
+    return True
+
+
 def _url_origin(url: str | None) -> tuple[str, str, int | None]:
     parsed = urlsplit((url or "").strip())
     scheme = parsed.scheme.lower()
@@ -101,12 +126,87 @@ def _url_origin(url: str | None) -> tuple[str, str, int | None]:
     return scheme, host, port
 
 
+def _url_candidates(url: str | None) -> set[str]:
+    """``base_url`` 的全部可识别片段（完整 URL / netloc / host），用于响应脱敏。"""
+    raw = (url or "").strip()
+    if not raw:
+        return set()
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return {raw}
+    return {item for item in (raw, parsed.netloc, parsed.hostname) if item}
+
+
+def _collect_template_literals(node: Any, out: set[str], *, depth: int = 0) -> None:
+    """递归收集 headers_template / pre_hook 中敏感键名下的明文字面量（排除 ``{{var}}`` 与 ``***``）。"""
+    if depth > 16:
+        return
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if (
+                is_sensitive_key(key)
+                and isinstance(value, str)
+                and value.strip()
+                and not is_template_reference(value)
+                and not is_placeholder(value)
+            ):
+                out.add(value)
+            _collect_template_literals(value, out, depth=depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_template_literals(item, out, depth=depth + 1)
+
+
+def _env_secret_values(env: Environment) -> set[str]:
+    """环境全部已解密密钥值 + 模板敏感字面量（供 ``redact_secrets`` 脱敏）。"""
+    values: set[str] = set()
+    for item in env.variables or []:
+        if item.is_secret and item.value_encrypted:
+            plain = decrypt_value(item.value_encrypted)
+            if plain:
+                values.add(plain)
+    for key in ("password_encrypted",):
+        if (env.basic_auth or {}).get(key):
+            plain = decrypt_value(env.basic_auth[key])
+            if plain:
+                values.add(plain)
+    for key in ("client_key_encrypted", "key_password_encrypted", "ca_cert_encrypted", "client_cert_encrypted"):
+        if (env.mtls or {}).get(key):
+            plain = decrypt_value(env.mtls[key])
+            if plain:
+                values.add(plain)
+    _collect_template_literals(env.headers_template, values)
+    _collect_template_literals(env.pre_hook, values)
+    return values
+
+
+def _has_masked_or_sensitive(node: Any) -> bool:
+    """headers_template / pre_hook 是否含有敏感明文或 ``***`` 掩码值（修改目标地址时须重新填写）。"""
+    found: set[str] = set()
+    _collect_template_literals(node, found)
+    if found:
+        return True
+    return _contains_placeholder(node)
+
+
+def _contains_placeholder(node: Any, *, depth: int = 0) -> bool:
+    if depth > 16:
+        return False
+    if isinstance(node, dict):
+        return any(is_placeholder(v) or _contains_placeholder(v, depth=depth + 1) for v in node.values())
+    if isinstance(node, list):
+        return any(_contains_placeholder(item, depth=depth + 1) for item in node)
+    return False
+
+
 async def _get_env(
     db: AsyncSession,
     env_id: int,
     user: CurrentUser,
     *,
     write: bool = False,
+    allow_owner_metadata: bool = False,
 ) -> Environment:
     env = (
         await db.execute(
@@ -117,20 +217,29 @@ async def _get_env(
     ).scalar_one_or_none()
     if env is None:
         raise NotFoundError("环境不存在")
-    assert_environment_access(env, user, write=write)
+    assert_environment_access(env, user, write=write, allow_owner_metadata=allow_owner_metadata)
     return env
 
 
 def assert_environment_access(
-    env: Environment, user: CurrentUser, *, write: bool = False
+    env: Environment,
+    user: CurrentUser,
+    *,
+    write: bool = False,
+    allow_owner_metadata: bool = False,
 ) -> None:
-    """对象级环境归属校验，防止 PERSONAL 环境 IDOR 与 QA 共享环境越权修改。"""
+    """对象级环境归属校验，防止 PERSONAL 环境 IDOR 与 QA 共享环境越权修改。
+
+    ``PERSONAL`` 环境仅本人与平台管理员可操作；持有 ``project:manage`` 的项目负责人仅在
+    ``allow_owner_metadata=True`` 时放行——该开关只用于元数据只读与显式归档 / 取消归档接口，
+    编辑、删除、改变量、探活、预览、调试等一律 ``allow_owner_metadata=False`` 严格拒绝。
+    """
     if env.visibility == "PERSONAL":
         if env.owner_user_id == user.id:
             return
         if is_platform_admin(user):
             return
-        if "project:manage" in effective_permissions(user):
+        if allow_owner_metadata and "project:manage" in effective_permissions(user):
             return
         raise ForbiddenError("无权访问他人的个人调测环境")
     if (
@@ -242,7 +351,7 @@ async def list_environments(
         )
     ).scalars().all()
     return Page[EnvironmentOut](
-        items=[env_to_out(item, reveal=_can_read_secret(user)) for item in rows],
+        items=[env_to_out(item, reveal=_can_reveal_env_secret(user, item)) for item in rows],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -271,16 +380,16 @@ async def create_environment(
     data["basic_auth"] = _encode_basic_auth(payload.basic_auth, None)
     data["mtls"] = _encode_mtls(payload.mtls, None)
     stage = current_project_stage_var.get()
-    visibility = payload.visibility or ("PERSONAL" if stage == "DEV" else "SHARED")
-    if (
-        stage == "QA"
-        and visibility == "SHARED"
-        and "env:manage_shared" not in effective_permissions(user)
-    ):
+    can_manage_shared = "env:manage_shared" in effective_permissions(user)
+    # QA 阶段默认 SHARED 仅对具备 env:manage_shared 的维护者生效；其余成员默认落为本人 PERSONAL
+    visibility = payload.visibility or ("SHARED" if stage == "QA" and can_manage_shared else "PERSONAL")
+    if stage == "QA" and visibility == "SHARED" and not can_manage_shared:
         raise ForbiddenError("QA 共享环境仅允许项目维护者及以上创建")
     data["visibility"] = visibility
     data["owner_user_id"] = user.id if visibility == "PERSONAL" else None
     env = Environment(**data)
+    # 与更新接口相同的跨阶段开关守卫：allow_dev_debug 仅 QA SHARED + env:manage_shared
+    _assert_cross_stage_flags(env, data, user)
     for item in payload.variables:
         env.variables.append(
             EnvironmentVariable(
@@ -292,7 +401,8 @@ async def create_environment(
         )
     db.add(env)
     await db.commit()
-    return env_to_out(await _get_env(db, env.id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env.id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 @router.get("/{env_id}", response_model=EnvironmentOut, summary="环境详情")
@@ -301,7 +411,9 @@ async def get_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    # 负责人可查看他人 PERSONAL 环境的元数据（密钥仍不回显），用于归档决策
+    env = await _get_env(db, env_id, user, allow_owner_metadata=True)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 def _effective_target_origins(
@@ -340,11 +452,15 @@ async def update_environment(
 ) -> EnvironmentOut:
     env = await _get_env(db, env_id, user, write=True)
     data = payload.model_dump(exclude_unset=True)
+    # 先校验 / 归一化可见性翻转，再按翻转后的目标状态校验跨阶段开关：
+    # 否则「PERSONAL -> SHARED 且 allow_dev_debug=true」会按旧 PERSONAL 状态被误拦（审计尾项 FIX-07）
+    _assert_visibility_transition(env, data, user)
+    _assert_cross_stage_flags(env, data, user)
     if "pre_hook" in data:
         data["pre_hook"] = (
             payload.pre_hook.model_dump() if payload.pre_hook is not None else None
         )
-    if not _can_read_secret(user):
+    if not _can_reveal_env_secret(user, env):
         old_origins = _effective_target_origins(
             env.base_url, env.api_path, env.health_path, env.pre_hook
         )
@@ -373,7 +489,24 @@ async def update_environment(
                 and bool(env.mtls)
             )
             has_secret_vars = any(var.is_secret for var in (env.variables or []))
-            if reuses_basic or reuses_mtls or has_secret_vars:
+            # 源站变更守卫补齐：headers_template / pre_hook 仍沿用敏感明文或 *** 掩码值时，
+            # 这些凭据会随新地址一并发出，必须重新填写（或显式清除）后才能改目标地址。
+            merged_headers = (
+                merge_placeholders(data["headers_template"], env.headers_template)
+                if "headers_template" in data
+                else env.headers_template
+            )
+            merged_hook = (
+                data["pre_hook"]
+                if "pre_hook" in data and isinstance(data["pre_hook"], dict)
+                else (env.pre_hook if isinstance(env.pre_hook, dict) else {})
+            )
+            reused_hook_headers = merge_placeholders(merged_hook.get("headers") or {}, (env.pre_hook or {}).get("headers") or {})
+            reused_hook_body = merge_placeholders(merged_hook.get("body"), (env.pre_hook or {}).get("body"))
+            reuses_template_secrets = _has_masked_or_sensitive(merged_headers) or _has_masked_or_sensitive(
+                reused_hook_headers
+            ) or _has_masked_or_sensitive(reused_hook_body)
+            if reuses_basic or reuses_mtls or has_secret_vars or reuses_template_secrets:
                 raise ForbiddenError(
                     "无环境密钥读取权限时修改目标地址须重新填写鉴权凭据或先清除原凭据及加密变量"
                 )
@@ -400,7 +533,8 @@ async def update_environment(
     for key, value in data.items():
         setattr(env, key, value)
     await db.commit()
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 @router.delete(
@@ -448,8 +582,9 @@ async def list_variables(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[EnvVariableOut]:
-    env = await _get_env(db, env_id, user)
-    reveal = _can_read_secret(user)
+    # 负责人可查看他人 PERSONAL 环境的变量元数据（值全部掩码，见 _can_reveal_env_secret）
+    env = await _get_env(db, env_id, user, allow_owner_metadata=True)
+    reveal = _can_reveal_env_secret(user, env)
     return [env_variable_to_out(item, reveal=reveal) for item in env.variables]
 
 
@@ -498,7 +633,7 @@ async def replace_variables(
                 current.is_secret
                 and not item.is_secret
                 and not value_replaced
-                and not _can_read_secret(user)
+                and not _can_reveal_env_secret(user, env)
             ):
                 raise ForbiddenError(
                     "无环境密钥读取权限时不能将已有密钥变量降级为明文变量"
@@ -506,11 +641,9 @@ async def replace_variables(
             current.is_secret = item.is_secret
             current.description = item.description
     await db.commit()
-    reveal = _can_read_secret(user)
-    return [
-        env_variable_to_out(item, reveal=reveal)
-        for item in (await _get_env(db, env_id, user)).variables
-    ]
+    env = await _get_env(db, env_id, user)
+    reveal = _can_reveal_env_secret(user, env)
+    return [env_variable_to_out(item, reveal=reveal) for item in env.variables]
 
 
 @router.post(
@@ -553,7 +686,7 @@ async def environment_usage(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentUsage:
-    await _get_env(db, env_id, user)
+    await _get_env(db, env_id, user, allow_owner_metadata=True)
     case_count = (
         await db.execute(
             select(func.count())
@@ -699,7 +832,7 @@ async def preview_request(
     ctx = EnvContext.from_orm(env)
     secret_keys = (
         {item.key for item in env.variables if item.is_secret}
-        if not _can_read_secret(user)
+        if not _can_reveal_env_secret(user, env)
         else None
     )
     case_vars = normalize_request_variables(case.request_variables) or {}
@@ -755,7 +888,7 @@ async def debug_chat(
     ctx = EnvContext.from_orm(env)
     secret_keys = (
         {item.key for item in env.variables if item.is_secret}
-        if not _can_read_secret(user)
+        if not _can_reveal_env_secret(user, env)
         else None
     )
     case_vars = normalize_request_variables(case.request_variables) or {}
@@ -764,6 +897,8 @@ async def debug_chat(
     if not query:
         raise ValidationError("调试消息内容不能为空")
     session_id = init_session_id(mode, None)
+    # 已解密密钥（变量 / BasicAuth / mTLS / 模板敏感字面量）不得回显：须在释放事务前计算
+    secret_values = _env_secret_values(env)
     # 发起外部调试请求前释放数据库事务连接
     await db.rollback()
     # P0-04：调试接口会全量回显响应，必须在发请求前拦截内网 / 元数据地址
@@ -811,8 +946,8 @@ async def debug_chat(
     latency = (
         result.latency_ms if result is not None else round((time.perf_counter() - started) * 1000, 2)
     )
-
-    return EnvDebugChatResult(
+    # 已解密密钥（变量 / BasicAuth / mTLS / 模板敏感字面量）不得回显：响应统一 redact_secrets
+    payload_out = EnvDebugChatResult(
         ok=ok,
         message=message,
         persisted=False,
@@ -833,7 +968,10 @@ async def debug_chat(
         tool_calls=result.tool_calls if result is not None else None,
         request_preview=request_preview,
         response=dict(result.response_payload or {}) if result is not None else {},
-    )
+    ).model_dump()
+    if secret_values:
+        payload_out = redact_secrets(payload_out, secret_values)
+    return EnvDebugChatResult(**payload_out)
 
 @router.post(
     "/{env_id}/archive",
@@ -846,12 +984,12 @@ async def archive_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    env = await _get_env(db, env_id, user, write=True)
-    if env.visibility == "PERSONAL" and not user.is_admin and env.owner_user_id != user.id:
-        raise ForbiddenError("只能归档本人创建的个人环境")
+    # 本人 / 平台管理员 / 持有 project:manage 的项目负责人可归档他人的 PERSONAL 环境
+    env = await _get_env(db, env_id, user, write=True, allow_owner_metadata=True)
     env.is_archived = True
     await db.commit()
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user, allow_owner_metadata=True)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
 
 @router.post(
@@ -865,9 +1003,50 @@ async def unarchive_environment(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> EnvironmentOut:
-    env = await _get_env(db, env_id, user, write=True)
-    if env.visibility == "PERSONAL" and not user.is_admin and env.owner_user_id != user.id:
-        raise ForbiddenError("只能恢复本人创建的个人环境")
+    # 本人 / 平台管理员 / 持有 project:manage 的项目负责人可取消归档他人的 PERSONAL 环境
+    env = await _get_env(db, env_id, user, write=True, allow_owner_metadata=True)
     env.is_archived = False
     await db.commit()
-    return env_to_out(await _get_env(db, env_id, user), reveal=_can_read_secret(user))
+    env = await _get_env(db, env_id, user, allow_owner_metadata=True)
+    return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
+
+
+def _assert_cross_stage_flags(env: Environment, data: dict[str, Any], user: CurrentUser) -> None:
+    """``allow_dev_debug`` 仅 QA 共享环境维护者可开；``share_template_in_domain`` 仅本人个人环境可开。
+
+    可见性以本次请求的**目标状态**（``data["visibility"]``，缺省沿用库中值）判断，
+    与同一次 PUT 内的 ``PERSONAL <-> SHARED`` 翻转保持一致。
+    """
+    target_visibility = data.get("visibility") or env.visibility
+    if data.get("allow_dev_debug"):
+        if not (current_project_stage_var.get() == "QA" and target_visibility == "SHARED"):
+            raise ForbiddenError("仅 QA 阶段的共享环境可以开启 allow_dev_debug（供同域 DEV 单条调试）")
+        if "env:manage_shared" not in effective_permissions(user):
+            raise ForbiddenError("开启 allow_dev_debug 需要 env:manage_shared 权限")
+    if data.get("share_template_in_domain"):
+        if env.visibility == "PERSONAL" and env.owner_user_id != user.id and not is_platform_admin(user):
+            raise ForbiddenError("只能将本人创建的个人环境共享为域协议模板")
+
+
+def _assert_visibility_transition(env: Environment, data: dict[str, Any], user: CurrentUser) -> None:
+    """QA 共享环境创建 / 翻转绕过封堵（P0-05）。
+
+    - 切换为 ``SHARED``（QA 阶段）强检 ``env:manage_shared``，并清空 ``owner_user_id``；
+    - 切换为 ``PERSONAL`` 强制 ``allow_dev_debug=False`` 且归属当前用户；
+    - 同一次请求把 ``allow_dev_debug`` 置真时，要求切换后的可见性满足 QA SHARED。
+    """
+    stage = current_project_stage_var.get()
+    target_visibility = data.get("visibility", env.visibility) or env.visibility
+    if "visibility" in data and data["visibility"] is not None and data["visibility"] != env.visibility:
+        if data["visibility"] == "SHARED":
+            if stage == "QA" and "env:manage_shared" not in effective_permissions(user):
+                raise ForbiddenError("QA 共享环境仅允许项目维护者及以上创建或切换")
+            data["owner_user_id"] = None
+        else:
+            data["owner_user_id"] = user.id
+            data["allow_dev_debug"] = False
+    if data.get("allow_dev_debug") and not (stage == "QA" and target_visibility == "SHARED"):
+        raise ForbiddenError("仅 QA 阶段的共享环境可以开启 allow_dev_debug（供同域 DEV 单条调试）")
+    if data.get("share_template_in_domain") and target_visibility != "PERSONAL":
+        # SHARED 环境天然可作为模板；该开关仅对个人环境有意义，避免状态混淆
+        data["share_template_in_domain"] = False

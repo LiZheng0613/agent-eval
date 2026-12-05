@@ -48,6 +48,16 @@ class CasePromotion(Base, TimestampMixin):
                 "status = 'PENDING_REVIEW' AND source_candidate_id IS NOT NULL"
             ),
         ),
+        # ARCH-001 §4.3 防线 3：同血缘同一时刻仅允许 1 张在途流转单（不分方向）
+        Index(
+            "uq_case_promotion_domain_lineage_pending",
+            "domain_id",
+            "lineage_key",
+            unique=True,
+            postgresql_where=text(
+                "status = 'PENDING_REVIEW' AND lineage_key IS NOT NULL"
+            ),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -106,3 +116,7 @@ class CasePromotion(Base, TimestampMixin):
     reviewed_by: Mapped[str | None] = mapped_column(String(64))
     review_comment: Mapped[str | None] = mapped_column(Text)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, comment="评审时间（naive，R14）")
+    # ARCH-001 §4.3：同血缘双向单在途锁；首次流转落值，往返流转沿用同一血缘
+    lineage_key: Mapped[str | None] = mapped_column(
+        String(64), comment="与 test_case.lineage_key 对齐的流转血缘键"
+    )

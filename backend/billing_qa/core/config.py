@@ -218,6 +218,19 @@ class Settings(BaseSettings):
     # 为空表示不经过可信反代，一律使用直连地址作为客户端 IP。
     trusted_proxy_cidrs: str = ""
 
+    # ---------- 自助注册防刷（ARCH-001 §6.1）----------
+    # 注册模式：OPEN / APPROVAL / INVITE_ONLY / DISABLED
+    registration_mode: str = "OPEN"
+    # 同一 IP 在窗口内的最大注册次数（0 = 不限制）；超出返回 429
+    register_ip_rate_limit: int = 10
+    register_ip_window_seconds: int = 3600
+    # 同一 IP 在窗口内的最大邀请码兑换次数（0 = 不限制）
+    invite_redeem_ip_rate_limit: int = 20
+    invite_redeem_ip_window_seconds: int = 600
+    # 超管全局令牌最长有效期（天）
+    global_token_max_days: int = 365
+    global_token_default_days: int = 30
+
     # ---------- LLM JSON 输出修复重试 ----------
     # 模型返回 200 但内容不是约定的标准化 JSON（Markdown 代码块 / 噪声 / 缺字段）时，
     # 额外携带纠错反馈重试的次数；总调用次数 = 1 + llm_json_retry_attempts。

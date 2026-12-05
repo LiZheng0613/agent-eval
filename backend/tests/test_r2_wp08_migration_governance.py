@@ -12,6 +12,9 @@ from billing_qa.db.migrations import alembic_config
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAKO = BACKEND_ROOT / "migrations" / "script.py.mako"
 NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_claim_queue_project_index.py"
+# ARCH-001: single linear chain now extends c3f7a9e1d5b2 with e5f7a9c3b1d2
+HEAD_REVISION = "e5f7a9c3b1d2"
+HEAD_PARENT = "c3f7a9e1d5b2"
 
 
 def _script() -> ScriptDirectory:
@@ -20,10 +23,10 @@ def _script() -> ScriptDirectory:
 
 def test_alembic_has_single_linear_head() -> None:
     script = _script()
-    assert script.get_heads() == ["c3f7a9e1d5b2"]
+    assert script.get_heads() == [HEAD_REVISION]
     # 线性：从头往回走，每个 revision 恰好只有一个子节点
-    head = script.get_revision("c3f7a9e1d5b2")
-    assert head.down_revision == "b7d2e9f4a1c8"
+    head = script.get_revision(HEAD_REVISION)
+    assert head.down_revision == HEAD_PARENT
     children: dict[str, list[str]] = {}
     for revision in script.walk_revisions():
         parents = revision.down_revision
@@ -31,7 +34,7 @@ def test_alembic_has_single_linear_head() -> None:
         for parent in parents:
             children.setdefault(parent, []).append(revision.revision)
     assert all(len(child) == 1 for child in children.values()), "迁移链存在分叉"
-    assert not children.get("c3f7a9e1d5b2"), "head 不得再有子节点"
+    assert not children.get(HEAD_REVISION), "head must not have children"
 
 
 def test_new_index_migration_follows_concurrently_rule() -> None:

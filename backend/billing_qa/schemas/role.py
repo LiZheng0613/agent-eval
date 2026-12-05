@@ -13,6 +13,7 @@ class PermissionOut(BaseModel):
     action: str
     description: str | None = None
     sort: int = 0
+    scope: str = "PROJECT"
 
 
 class RoleOut(BaseModel):
@@ -25,7 +26,12 @@ class RoleOut(BaseModel):
     is_system: bool = False
     status: str = "ACTIVE"
     user_count: int = 0
+    seat_count: int = 0
     permission_count: int = 0
+    dev_role_id: int | None = None
+    qa_role_id: int | None = None
+    # 锁定角色：前端禁用编辑 / 禁用 / 删除入口
+    locked: bool = False
 
 
 class RoleDetail(RoleOut):
@@ -38,13 +44,20 @@ class RoleCreate(BaseModel):
     description: str | None = Field(default=None, max_length=255)
     data_scope: str = "ALL"
     permission_codes: list[str] = Field(default_factory=list)
+    scope: str = Field(default="PLATFORM", pattern="^(PLATFORM|DOMAIN|PROJECT)$")
+    dev_role_id: int | None = None
+    qa_role_id: int | None = None
 
 
 class RoleUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     description: str | None = Field(default=None, max_length=255)
     data_scope: str | None = None
-    status: str | None = None
+    status: str | None = Field(default=None, pattern="^(ACTIVE|DISABLED)$")
+    # 仅 DOMAIN 角色可改；传 null 表示清空「无访问权限」
+    dev_role_id: int | None = None
+    qa_role_id: int | None = None
+    update_derived_roles: bool = False
 
 
 class RolePermissionsPayload(BaseModel):

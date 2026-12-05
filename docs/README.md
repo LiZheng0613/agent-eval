@@ -1,97 +1,69 @@
-# 文档导航与代码基线
+---
+doc_id: DOCS-INDEX
+title: 文档导航与编写规范
+status: Accepted
+version: 2.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Documentation / Architecture / Guides / Reference
+---
 
-> 最后更新：2026-12-03
-> 代码分支：`master`
-> 代码提交：`8252c95`
-> Alembic head：`d8e4a1f2c9b0`
-> 数据表：31 张（29 个 ORM 模型 + 2 张关联表）
-> 应用镜像版本：由 `APP_VERSION` 注入，`deploy/.env.docker.example` 示例值为 `v1.2.0`
+# 文档导航与编写规范
 
-本文档是 `docs/` 的入口。内容按「设计文档」「使用帮助」「部署运维」三类维护，不再保留历史阶段报告、单次 Agent 验收记录或实现过程日志。
+本文档是 `docs/` 的统一入口。全仓文档按 **「架构设计 (`architecture/`)」「实践与运维指南 (`guides/`)」「格式与契约参考 (`reference/`)」** 三类组织，**只保留当前生效的权威文档**，不保留历史审计过程日志、阶段性交付流水、过期设计稿或冗余静态设计图（`.png` / `.svg` / `.html`）。
 
 ---
 
-## 1. 当前实现基线
+## 1. 架构设计（`docs/architecture/`）
 
-| 项 | 当前实现 |
-| :--- | :--- |
-| 后端 | Python 3.11+ / FastAPI / SQLAlchemy 2.0 Async / Alembic / PostgreSQL 16 / Redis 7 |
-| 前端 | Vue 3.5 / TypeScript / Vite / Pinia / vue-router |
-| 多租户 | `AgentDomain → Project(DEV/QA)` 两级空间；PostgreSQL RLS + ORM 双保险 |
-| 权限 | 平台级 3 个角色 + 项目级 4 个角色；60 个权限码 |
-| 数据分层 | L1 平台目录 / L2 六张共享资产表 / L3 项目强隔离 / 域级流转表 |
-| 执行 | API + QA/DEV Worker + Cron + DB Init 四角色；用例级抢占、软排空、蓝绿发布 |
-| Trace | 重字段 Zstd 落盘，PG 保留热数据；按域/阶段/项目/月份物理分治 |
-| MCP | Streamable HTTP `/mcp`；35 Tools / 9 Resources / 5 Prompts；生产强制项目 PAT |
-| 测试 | `backend` 下 pytest 收集 728 项 |
+所有核心系统设计均以 `NNN-<kebab-case>.md` 编号归档，详见首篇基准规范 [`ARCH-001`](architecture/001-rbac-asset-governance-and-onboarding.md)。
 
-关键入口：
-
-```text
-backend/billing_qa/db/init_db.py          # 建库 + Alembic 升级 + 种子
-backend/billing_qa/core/permissions.py    # 权限目录与内置角色
-backend/billing_qa/core/asset_scope.py    # L2 就近解析
-backend/billing_qa/db/rls.py              # PostgreSQL RLS
-backend/billing_qa/mcp/server.py          # MCP 挂载与 PAT 校验
-deploy/scripts/release.sh                 # 蓝绿发布 / 升级 / 回滚
-```
+| 编号 | 文档 | 状态 | 核心范围 |
+| :--- | :--- | :--- | :--- |
+| `ARCH-001` | [`001-rbac-asset-governance-and-onboarding.md`](architecture/001-rbac-asset-governance-and-onboarding.md) | Proposed | **核心基准**：三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）、全平台 8 类资产统一协作流转与 7 大边界防护、数据可见性与漏洞治理、用户自助注册/项目引导/主管晋升、用户绑定与超管全局 MCP 令牌 |
+| `ARCH-002` | [`002-multi-tenant-and-container-architecture.md`](architecture/002-multi-tenant-and-container-architecture.md) | Accepted | PostgreSQL 事务级 RLS、Trace 冷热物理分治、五类进程容器化与零停机蓝绿发布（权限、资产协作与 MCP 令牌以 `ARCH-001` 为准） |
+| `ARCH-003` | [`003-mcp-integration.md`](architecture/003-mcp-integration.md) | Accepted | MCP Streamable HTTP 协议接入与 35 Tools / 9 Resources / 5 Prompts 编排（令牌权限以 `ARCH-001` 第 7 节为准） |
+| `ARCH-004` | [`004-data-retention-and-cleanup.md`](architecture/004-data-retention-and-cleanup.md) | Accepted | Trace（14 天）、执行记录与任务（30 天）及个人环境自动归档的保留期与异步清理架构 |
+| `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与云原生 K8s 高可用（S3 / PgBouncer / Sentinel-Cluster / KEDA） |
 
 ---
 
-## 2. 设计文档
+## 2. 实践与运维指南（`docs/guides/`）
 
-| 文档 | 内容 |
-| :--- | :--- |
-| [`MULTI_TENANT_AND_CONTAINER_DESIGN.md`](MULTI_TENANT_AND_CONTAINER_DESIGN.md) | 多租户、数据隔离、两级 RBAC、L2 共享资产、双向流转、Trace 分治、容器化与零停机发布 |
-| [`DATA_RETENTION_AND_CLEANUP_DESIGN.md`](DATA_RETENTION_AND_CLEANUP_DESIGN.md) | Trace / 执行记录 / 批量任务的保留期、清理与降级口径 |
-| [`MCP_DESIGN.md`](MCP_DESIGN.md) | MCP 工具/资源/Prompt 划分、项目 PAT、鉴权与部署边界 |
-| [`EXECUTION_EXPECTED_ANSWER_DESIGN.md`](EXECUTION_EXPECTED_ANSWER_DESIGN.md) | 用例执行详情「对照模式」的期望答案展示设计 |
-| [`design/case-trace/data-contract.md`](design/case-trace/data-contract.md) | 用例执行详情对话轮次、判分、抽屉与证据的数据契约 |
-| [`design/task-progress/final-design.md`](design/task-progress/final-design.md) | 批量任务进度条最终动效设计 |
-| [`user-management/DESIGN.md`](user-management/DESIGN.md) | 用户与权限系统关键设计（平台管理员视角） |
-| [`user-management/DIAGRAMS.md`](user-management/DIAGRAMS.md) | 用户与权限架构、数据模型、登录与授权流程图 |
-| [`user-management/UI.md`](user-management/UI.md) | 用户管理、角色权限、审计日志界面设计 |
+面向真实业务接入、日常质量评测操作与生产部署发布的可执行手册。
 
-可交互设计稿与设计源文件位于 [`design/`](design/)。
+| 编号 | 文档 | 核心内容 |
+| :--- | :--- | :--- |
+| `GUIDE-001` | [`001-agent-integration.md`](guides/001-agent-integration.md) | 真实 Agent 报文对接：Basic / mTLS 鉴权、前置接口钩子、会话回填、字段提取与联调步骤 |
+| `GUIDE-002` | [`002-answer-contract-operations.md`](guides/002-answer-contract-operations.md) | 答案契约判分操作手册：四道闸门、输入形态、Must/May/MustNot 包络与实战示例 |
+| `GUIDE-003` | [`003-container-release.md`](guides/003-container-release.md) | 容器化发布与运维指南：多阶段镜像构建、Compose 叠加编排、在线/离线交付、蓝绿升级与回滚 |
+| `GUIDE-004` | [`004-standalone-deployment.md`](guides/004-standalone-deployment.md) | 无 Docker 环境单机 Linux 部署备选方案（systemd + Nginx + 备份恢复） |
+| `GUIDE-005` | [`005-demo-dataset.md`](guides/005-demo-dataset.md) | 内置电信计费问账演示数据集：Mock 服务、环境绑定、用例清单与历史任务构造 |
 
 ---
 
-## 3. 使用帮助
+## 3. 格式与契约参考（`docs/reference/`）
 
-| 文档 | 内容 |
-| :--- | :--- |
-| [`AGENT_INTEGRATION_GUIDE.md`](AGENT_INTEGRATION_GUIDE.md) | 真实 Agent 报文对接：Basic/mTLS、前置接口、会话回填、字段提取与联调 |
-| [`ANSWER_CONTRACT_OPERATIONS.md`](ANSWER_CONTRACT_OPERATIONS.md) | 答案契约判分操作手册：四道闸门、输入形态、响应契约与示例 |
-| [`CASE_JSON_FORMAT.md`](CASE_JSON_FORMAT.md) | 用例 JSON 导入导出格式、字段清单、dry-run 与冲突策略 |
-| [`DEMO_DATASET.md`](DEMO_DATASET.md) | 演示数据集：环境绑定、Mock 口径、用例清单与历史任务 |
-| [`RESPONSE_EXTRACTION.md`](RESPONSE_EXTRACTION.md) | 响应字段提取器：JSONPath、条件规则与流式命中 |
-| [`TEMPLATE_EXPRESSION_SYNTAX.md`](TEMPLATE_EXPRESSION_SYNTAX.md) | 环境模板与 Prompt 的变量、表达式、过滤器与安全限制 |
-| [`EXTERNAL_INTEGRATION_QUESTIONS.md`](EXTERNAL_INTEGRATION_QUESTIONS.md) | 外部系统对接待确认事项（执行器、数据源、账号、口径、报文 schema） |
+面向研发与测试的精确字段、语法、规则与数据契约速查表。
 
----
-
-## 4. 部署与运维
-
-| 文档 | 内容 |
-| :--- | :--- |
-| [`CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md) | 容器构建、Compose 分层、在线/离线交付、升级回滚与安全加固 |
-| [`deployment.md`](deployment.md) | 单机/单节点部署：systemd、Nginx、备份恢复与 MySQL 迁移 |
-| [`REMOTE_DEPLOY_AND_UPGRADE.md`](REMOTE_DEPLOY_AND_UPGRADE.md) | 远程仓库发布、远程服务部署与一键升级 |
-
-Compose 文件位置：
-
-```text
-docker-compose.yml                         # 标准全栈入口
-deploy/compose/docker-compose.prod.yml     # 生产加固叠加层
-deploy/compose/docker-compose.external-db.yml
-deploy/compose/docker-compose.demo.yml
-```
+| 编号 | 文档 | 核心内容 |
+| :--- | :--- | :--- |
+| `REF-001` | [`001-case-json-format.md`](reference/001-case-json-format.md) | 用例 JSON 导入导出格式规范（`schema_version = 1`）、字段清单与 dry-run 冲突策略 |
+| `REF-002` | [`002-response-extraction.md`](reference/002-response-extraction.md) | 响应字段提取器配置规范：JSONPath、条件规则（if/elif/else）与 SSE 帧序命中 |
+| `REF-003` | [`003-template-expression-syntax.md`](reference/003-template-expression-syntax.md) | 环境模板与 Prompt 的变量占位、Jinja2 表达式、内置过滤器与沙箱安全限制 |
+| `REF-004` | [`004-case-trace-data-contract.md`](reference/004-case-trace-data-contract.md) | 单笔执行详情与对话轮次数据契约：展示项来源映射与缺数据降级口径 |
 
 ---
 
-## 5. 文档维护约定
+## 4. 文档编写与维护规范（全仓库统一基准）
 
-- 设计文档只描述**当前有效设计与约束**，不记录过程流水。
-- 使用帮助必须给出可直接执行的命令、真实字段名和当前路径。
-- 阶段性交付报告、单次 Agent 执行验收、临时设计对比稿不进入 `docs/`。
-- 代码基线变化时，同步更新本文的提交号、Alembic head、表数量与关键计数。
+后续所有新增与修订文档均须遵守以下规范（详见 [`ARCH-001` 附录](architecture/001-rbac-asset-governance-and-onboarding.md#附录本仓库架构设计文档编写规范后续文档参考基准)）：
+
+1. **目录与统一命名**：全部子目录统一采用 `NNN-<kebab-case-topic>.md` 编号命名，且三位数字编号 `NNN` 必须与 YAML Frontmatter 中的 `doc_id` 一一对应：
+   - 架构设计放入 `docs/architecture/NNN-<kebab-case>.md`（`doc_id: ARCH-NNN`）；
+   - 操作与部署指南放入 `docs/guides/NNN-<kebab-case>.md`（`doc_id: GUIDE-NNN`）；
+   - 语法与数据格式参考放入 `docs/reference/NNN-<kebab-case>.md`（`doc_id: REF-NNN`）；
+   - 禁止在 `docs/` 根目录堆放散落的大写 `.md` 文件，禁止在仓库内维护一次性 HTML 原型与 `.png`/`.svg` 导出设计图。
+2. **标准 YAML Frontmatter**：每篇文档顶部必填 `doc_id`、`title`、`status`（`Draft` / `Proposed` / `Accepted` / `Deprecated`）、`version`、`created`、`updated`、`scope`；替代旧设计时显式声明 `supersedes`。
+3. **图表与安全要求**：统一使用 Mermaid 源码绘图；任何涉及认证、授权、密钥、PII、跨租户数据流的设计文档必须单列安全风险矩阵并列出可自动化验证的验收标准。
+4. **失效即清理**：设计被新架构替代或仅属一次性过程评审/验收流水时，及时清理并在本索引同步移除，确保 `docs/` 中每一篇都是当前生效的真相源。

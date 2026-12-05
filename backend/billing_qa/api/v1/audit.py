@@ -7,13 +7,12 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.core.authz import get_current_project, require_permission
+from billing_qa.core.authz import get_current_project, require_platform_permission
 from billing_qa.core.context import (
     CurrentUser,
     current_domain_id_var,
     current_project_id_var,
 )
-from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.core.schedule_time import normalize_local
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
@@ -24,7 +23,8 @@ from billing_qa.services.auth.service import list_audit_logs
 router = APIRouter(
     prefix="/audit-logs",
     tags=["审计日志"],
-    dependencies=[Depends(require_permission("audit:read"))],
+    # ARCH-001 §5.2：平台级 audit:read 独立校验（PLATFORM_AUDITOR 可查 scope=all；PAT 恒拒绝）
+    dependencies=[Depends(require_platform_permission("audit:read"))],
 )
 
 
@@ -48,12 +48,11 @@ async def list_audit_logs_api(
         or request.headers.get("X-Project-Code")
     )
     if scope == "all":
-        if not user.is_admin:
-            raise ForbiddenError("仅平台管理员可以查看全平台审计日志")
+        # 具备平台级 audit:read 者（SYSTEM_ADMIN / PLATFORM_AUDITOR / 带 audit:read 的超管全局令牌）可查全平台
         project_id = None
         domain_id = None
-    elif user.is_admin and scope is None and not has_project_header:
-        # 平台管理员未显式指定项目时，默认查看全平台审计。
+    elif scope is None and not has_project_header:
+        # 平台审计员等具备 audit:read 者未显式指定项目时，默认查看全平台审计（无需 X-Project-Id）
         project_id = None
         domain_id = None
     else:

@@ -43,3 +43,51 @@ class ChangePasswordRequest(BaseModel):
     @classmethod
     def _new_password_strong(cls, value: str) -> str:
         return validate_password_strength(value)
+
+
+class RegistrationConfigOut(BaseModel):
+    """公开注册配置：仅返回模式与密码规则，绝不暴露敏感配置。"""
+
+    mode: str
+    password_min_length: int = 8
+    password_max_bytes: int = 72
+    invite_required: bool = False
+
+
+class RegisterRequest(BaseModel):
+    """自助注册请求：服务端忽略任何伪造的角色 / 状态字段（模型中根本不定义这些字段）。"""
+
+    username: str = Field(min_length=3, max_length=32)
+    display_name: str = Field(min_length=1, max_length=64)
+    email: str | None = Field(default=None, max_length=128)
+    phone: str | None = Field(default=None, max_length=32)
+    password: str = Field(min_length=1, max_length=128)
+    invite_code: str | None = Field(default=None, max_length=32)
+
+    @field_validator("password")
+    @classmethod
+    def _password_strong(cls, value: str) -> str:
+        return validate_password_strength(value)
+
+
+class TokenCreateRequest(BaseModel):
+    """签发 MCP / API 令牌请求（ARCH-001 §7）。"""
+
+    name: str = Field(min_length=1, max_length=128)
+    scopes: list[str] = Field(min_length=1)
+    scope_type: str = Field(default="PROJECT", pattern="^(PROJECT|USER|GLOBAL)$")
+    project_id: int | None = None
+    allowed_project_ids: list[int] | None = None
+    expires_in_days: float | None = Field(default=None, gt=0, le=365)
+
+
+class RegisterResponse(BaseModel):
+    """注册结果：``ACTIVE`` 直接签发 JWT；``PENDING`` 仅返回待审批状态。"""
+
+    status: str
+    access_token: str | None = None
+    token_type: str = "bearer"
+    expires_in: int | None = None
+    username: str | None = None
+    user: UserProfile | None = None
+    message: str | None = None

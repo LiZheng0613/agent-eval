@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
 import BaseModal from './BaseModal.vue'
+import MyMcpTokensModal from './MyMcpTokensModal.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
@@ -12,6 +13,7 @@ import type { BreadcrumbItem } from '../stores/breadcrumb'
 import type { NotificationItem } from '../types'
 import { APP_NAME, buildDocumentTitle } from '../utils/branding'
 import { viewScopeKey as buildViewScopeKey } from '../utils/viewScope'
+import { projectCrumbPath, projectNavPath } from '../utils/projectNav'
 
 const route = useRoute()
 const router = useRouter()
@@ -97,7 +99,8 @@ function notifyTime(value: string): string {
 }
 
 async function loadNotifications(): Promise<void> {
-  if (!auth.can('audit:read')) return
+  // /notifications 依赖项目上下文（X-Project-Id）：无当前项目时不拉取，避免 400 / 跨租户串台
+  if (!auth.canPlatform('audit:read') || !workspace.currentProject) return
   try {
     notifications.value = await api.notifications.list(5)
   } catch {
@@ -106,8 +109,8 @@ async function loadNotifications(): Promise<void> {
 }
 
 async function loadPendingApprovals(): Promise<void> {
-  const canApprove =
-    auth.can('case_flow:promote_approve') || workspace.can('case_flow:promote_approve')
+  // 待审批数属于项目内数据：仅按当前项目有效权限判断，且必须有项目上下文
+  const canApprove = Boolean(workspace.currentProject) && workspace.canInProject('case_flow:promote_approve')
   if (!canApprove) {
     pendingApprovals.value = 0
     return
@@ -166,6 +169,9 @@ interface NavItem {
   permission?: string
   anyPermissions?: string[]
   adminOnly?: boolean
+  multiProject?: boolean
+  /** platform：平台级页面（仅看平台权限）；project：项目内页面（看当前项目有效权限） */
+  scope?: 'platform' | 'project'
 }
 
 const navItems: NavItem[] = [
@@ -175,6 +181,7 @@ const navItems: NavItem[] = [
     path: '/',
     icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
     permission: 'dashboard:read',
+    scope: 'project',
   },
   {
     name: 'tasks',
@@ -182,6 +189,7 @@ const navItems: NavItem[] = [
     path: '/tasks',
     icon: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
     permission: 'task:read',
+    scope: 'project',
   },
   {
     name: 'cases',
@@ -189,6 +197,7 @@ const navItems: NavItem[] = [
     path: '/cases',
     icon: 'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2m-6 9 2 2 4-4',
     permission: 'case:read',
+    scope: 'project',
   },
   {
     name: 'promotions',
@@ -200,6 +209,7 @@ const navItems: NavItem[] = [
       'case_flow:promote_submit',
       'case_flow:promote_approve',
     ],
+    scope: 'project',
   },
   {
     name: 'prompts',
@@ -207,6 +217,7 @@ const navItems: NavItem[] = [
     path: '/prompts',
     icon: 'm8 9-3 3 3 3m8-6 3 3-3 3M14 5l-4 14',
     permission: 'prompt:read',
+    scope: 'project',
   },
   {
     name: 'project-settings',
@@ -214,6 +225,7 @@ const navItems: NavItem[] = [
     path: '/settings/project',
     icon: 'M12 4v16m8-8H4',
     permission: 'project:read',
+    scope: 'project',
   },
   {
     name: 'ops',
@@ -228,6 +240,7 @@ const navItems: NavItem[] = [
       'caliber:read',
       'capability:read',
     ],
+    scope: 'project',
   },
   {
     name: 'access',
@@ -235,20 +248,35 @@ const navItems: NavItem[] = [
     path: '/admin/users',
     icon: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
     anyPermissions: ['user:read', 'role:read', 'audit:read'],
+    scope: 'platform',
   },
   {
-    name: 'admin-domains',
-    label: '业务域管理',
-    path: '/admin/domains',
+    // ARCH-001 §6.3：多项目 / 主管自动解锁「多项目总览」（SYSTEM_ADMIN 始终可见）
+    name: 'domains',
+    label: '多项目总览',
+    path: '/domains',
     icon: 'M3 12h18M12 3v18M5 5h14v14H5z',
-    adminOnly: true,
+    multiProject: true,
+    scope: 'platform',
   },
 ]
+
+/** 项目内导航显式拼接当前 Tab 的项目前缀，不再依赖 localStorage 记忆做裸路径重定向（防跨 Tab 串台）。 */
+function navPath(item: NavItem): string {
+  return item.scope === 'project'
+    ? projectNavPath(item.path, workspace.currentProject?.code)
+    : item.path
+}
 
 const visibleNavItems = computed(() =>
   navItems.filter((item) => {
     if (item.adminOnly && !auth.isAdmin) return false
-    const has = (code: string) => auth.can(code) || workspace.can(code)
+    if (item.multiProject && !auth.isAdmin && !workspace.multiProjectView) return false
+    // 平台导航只看平台权限；项目导航只看当前项目的有效权限（系统管理员全量放行）
+    const has = (code: string) =>
+      item.scope === 'platform'
+        ? auth.canPlatform(code)
+        : auth.isAdmin || workspace.canInProject(code)
     if (item.anyPermissions && !item.anyPermissions.some(has)) return false
     if (item.permission && !has(item.permission)) return false
     return true
@@ -257,10 +285,13 @@ const visibleNavItems = computed(() =>
 
 const canSettings = computed(
   () =>
-    ['environment:read', 'model:read', 'maintenance:read'].some(
-      (code) => auth.can(code) || workspace.can(code),
-    ) || workspace.can('project:read'),
+    auth.canPlatform('maintenance:read') ||
+    ['environment:read', 'model:read', 'maintenance:read'].some((code) =>
+      auth.isAdmin || workspace.canInProject(code),
+    ) ||
+    workspace.canInProject('project:read'),
 )
+const settingsPath = computed(() => projectNavPath('/settings', workspace.currentProject?.code))
 
 // R2 FINAL-37：跨项目访问同一路由时以「项目上下文 + 路由名」作为组件 key 强制重新挂载
 const viewScopeKey = computed(() =>
@@ -274,14 +305,11 @@ const viewScopeKey = computed(() =>
 
 const roleLabel = computed(() => {
   if (auth.isAdmin) return '系统管理员'
-  const projectLabels: Record<string, string> = {
-    PROJECT_OWNER: '项目负责人',
-    PROJECT_MAINTAINER: '项目维护者',
-    PROJECT_RUNNER: '项目执行者',
-    PROJECT_VIEWER: '项目观察者',
-  }
-  const projectRole = workspace.currentProject?.role ?? ''
-  if (projectLabels[projectRole]) return projectLabels[projectRole]
+  // ARCH-001 §10：动态展示后端返回的 role_name（含自定义项目角色与域派生来源）
+  const projectName = workspace.currentRoleName
+  if (projectName) return workspace.currentRoleSource === 'DOMAIN' ? `${projectName}（域继承）` : projectName
+  const domainName = workspace.currentDomainRoleName
+  if (domainName) return domainName
   const labels: Record<string, string> = {
     PLATFORM_AUDITOR: '平台审计员',
     PLATFORM_MEMBER: '平台成员',
@@ -289,6 +317,9 @@ const roleLabel = computed(() => {
   const primary = auth.roles[0] ?? ''
   return labels[primary] ?? (primary || '成员')
 })
+
+// ARCH-001 §7：左下角「我的 MCP 令牌」弹窗
+const tokensOpen = ref(false)
 
 const activeName = computed(
   () => (route.meta.nav as string | undefined) ?? (route.name as string) ?? 'dashboard',
@@ -301,11 +332,14 @@ const isWorkbench = computed(() => route.name === 'case-debug')
 
 // 面包屑：优先使用页面按数据注册的完整路径，否则用路由 meta 的父级 + 当前页标题。
 const breadcrumbs = computed<BreadcrumbItem[]>(() => {
-  if (breadcrumbStore.trail.length > 0) return breadcrumbStore.trail
   const parents = Array.isArray(route.meta.breadcrumb)
     ? (route.meta.breadcrumb as BreadcrumbItem[])
     : []
-  return [...parents, { label: pageTitle.value }]
+  const trail = breadcrumbStore.trail.length > 0 ? breadcrumbStore.trail : [...parents, { label: pageTitle.value }]
+  // 所有项目内面包屑链接显式携带当前 Tab 的 /p/:projectCode 前缀（禁止裸路径经 localStorage 重定向跨 Tab 串项目）
+  return trail.map((crumb) =>
+    crumb.to ? { ...crumb, to: projectCrumbPath(crumb.to, workspace.currentProject?.code) } : crumb,
+  )
 })
 
 function logout(): void {
@@ -457,6 +491,14 @@ function switchProject(code: string): void {
                     </svg>
                   </button>
                 </div>
+                <!-- ARCH-001 §6.2：项目切换器底部引导入口 -->
+                <RouterLink
+                  to="/onboarding"
+                  class="mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed border-line px-2.5 py-1.5 text-[11px] font-medium text-slate-500 transition hover:border-brand-edge hover:text-brand"
+                >
+                  <span class="text-[13px] leading-none">+</span>
+                  <span class="flex-1 truncate">加入 / 晋升 / 注册新项目</span>
+                </RouterLink>
               </div>
             </div>
           </div>
@@ -468,7 +510,7 @@ function switchProject(code: string): void {
             <RouterLink
               v-for="item in visibleNavItems"
               :key="item.name"
-              :to="item.path"
+              :to="navPath(item)"
               class="flex h-10 w-full items-center gap-2.5 rounded-[11px] px-2.5 text-[12px] font-medium transition duration-150 max-xl:h-11 max-xl:w-11 max-xl:justify-center max-xl:px-0"
               :class="
                 activeName === item.name
@@ -513,7 +555,7 @@ function switchProject(code: string): void {
               </p>
               <p class="truncate text-[9.5px] text-slate-600">{{ roleLabel }}</p>
             </div>
-            <div v-if="auth.can('audit:read')" class="relative">
+            <div v-if="auth.canPlatform('audit:read') && workspace.currentProject" class="relative">
               <button
                 class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
                 title="通知"
@@ -582,8 +624,8 @@ function switchProject(code: string): void {
                 </div>
                 <p v-else class="py-5 text-center text-[10px] text-slate-400">暂无通知</p>
                 <RouterLink
-                  v-if="auth.can('audit:read')"
-                  to="/access/audit"
+                  v-if="auth.canPlatform('audit:read')"
+                  to="/admin/audit"
                   class="mt-1 block border-t border-line-soft pt-2 text-[9.5px] font-semibold text-brand"
                   @click="notifyOpen = false"
                 >
@@ -591,9 +633,20 @@ function switchProject(code: string): void {
                 </RouterLink>
               </div>
             </div>
+            <button
+              type="button"
+              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
+              title="我的 MCP 令牌"
+              aria-label="我的 MCP 令牌"
+              @click="tokensOpen = true"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 0 1 2 2m4 0a6 6 0 0 1-7.7 5.7L9 19H7v2H4v-3l4.3-4.3A6 6 0 1 1 21 9Z" />
+              </svg>
+            </button>
             <RouterLink
               v-if="canSettings"
-              to="/settings"
+              :to="settingsPath"
               class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition"
               :class="
                 activeName === 'settings'
@@ -749,4 +802,5 @@ function switchProject(code: string): void {
       </form>
     </BaseModal>
   </div>
-</template>
+<MyMcpTokensModal :open="tokensOpen" @close="tokensOpen = false" />
+  </template>

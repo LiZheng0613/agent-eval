@@ -62,6 +62,11 @@ const detailOpen = ref(false)
 const detailLoading = ref(false)
 const detail = ref<CasePromotionDetail | null>(null)
 const reviewComment = ref('')
+// ARCH-001 §4.3 / §9.4：DEV→QA 更新既有 QA_GOLDEN 时的「保留黄金集」审批开关
+const preserveGolden = ref(false)
+const canKeepGolden = computed(
+  () => canInProject('case:tier_golden') || workspace.can('case:tier_golden'),
+)
 const reviewSubmitting = ref(false)
 const traceOpen = ref(false)
 const traceLoading = ref(false)
@@ -132,8 +137,9 @@ async function openDetail(row: CasePromotion): Promise<void> {
   detailOpen.value = true
   detailLoading.value = true
   detail.value = null
-  reviewComment.value = ''
-  try {
+    reviewComment.value = ''
+    preserveGolden.value = false
+try {
     detail.value = await api.caseFlow.promotion(row.id)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -151,7 +157,7 @@ async function decide(action: 'approve' | 'changes' | 'reject'): Promise<void> {
   reviewSubmitting.value = true
   try {
     if (action === 'approve') {
-      await api.caseFlow.approve(detail.value.id, reviewComment.value.trim() || null)
+      await api.caseFlow.approve(detail.value.id, reviewComment.value.trim() || null, preserveGolden.value && canKeepGolden.value)
       toast.success(detail.value.direction === 'QA_TO_DEV' ? '已批准并合入 DEV' : '已批准并合入 QA')
     } else if (action === 'changes') {
       await api.caseFlow.requestChanges(detail.value.id, reviewComment.value.trim())
@@ -406,13 +412,17 @@ onMounted(() => {
                 <dd class="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono">{{ snapshotValue(targetSnapshot, key) }}</dd>
               </div>
             </dl>
+            <p v-else-if="detail.target_snapshot_redacted" class="mt-2 text-xs text-amber-700">
+              目标用例为 QA_GOLDEN 黄金用例，其快照与字段级 Diff 仅对具备目标项目用例读权的评审人开放；
+              本次提交{{ detail.has_diff ? '包含' : '不包含' }}字段变更，{{ detail.has_semantic_diff ? '包含' : '不包含' }}业务语义变更。
+            </p>
             <p v-else class="mt-2 text-xs text-slate-500">本次为新建用例，目标侧暂无基线。</p>
           </div>
         </div>
 
         <div class="rounded-xl border border-line">
           <div class="border-b border-line px-3 py-2 text-sm font-medium text-slate-800">
-            快照 Diff（{{ detail.diff.length }} 处）
+            快照 Diff（{{ detail.target_snapshot_redacted ? '已按黄金集盲测策略屏蔽' : `${detail.diff.length} 处` }}）
           </div>
           <div v-if="detail.diff.length" class="max-h-56 overflow-auto">
             <table class="table-shell">
@@ -436,6 +446,7 @@ onMounted(() => {
               </tbody>
             </table>
           </div>
+          <p v-else-if="detail.target_snapshot_redacted" class="px-3 py-3 text-xs text-slate-500">黄金用例目标快照已按盲测策略屏蔽。</p>
           <p v-else class="px-3 py-3 text-xs text-slate-500">本次提交与 QA 当前快照无字段差异。</p>
         </div>
 
@@ -445,7 +456,17 @@ onMounted(() => {
 
         <div v-if="canApprove && detail.status === 'PENDING_REVIEW'" class="rounded-xl border border-line p-3">
           <label class="label">评审意见</label>
-          <textarea v-model="reviewComment" class="input min-h-20" placeholder="批准可留空；退回修改必须填写具体原因" />
+<label
+                    v-if="detail.direction === 'DEV_TO_QA' && detail.action_type === 'UPDATE' && detail.target_case_tier === 'QA_GOLDEN'"
+                    class="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800"
+                  >
+                    <input v-model="preserveGolden" type="checkbox" class="mt-0.5" :disabled="!canKeepGolden" />
+                    <span>
+                      目标用例为 <strong>QA_GOLDEN</strong> 黄金用例：默认合入后回落为 QA_BASELINE；勾选「保留黄金集」需具备 case:tier_golden 权限，否则服务端返回 403。
+                      <span v-if="!canKeepGolden" class="font-semibold">（你当前无该权限）</span>
+                    </span>
+                  </label>
+                  <textarea v-model="reviewComment" class="input min-h-20" placeholder="批准可留空；退回修改必须填写具体原因" />
           <div class="mt-2 flex flex-wrap justify-end gap-2">
             <button class="btn-ghost" :disabled="reviewSubmitting" @click="decide('reject')">拒绝</button>
             <button class="btn-ghost" :disabled="reviewSubmitting" @click="decide('changes')">退回修改</button>
