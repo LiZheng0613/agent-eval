@@ -148,7 +148,11 @@ const multiTurn = computed(() => props.turns.length > 1)
 
 // ARCH-006：外部调用链多轨切换（默认保留原同步调用链）
 const activeTrack = ref('sync')
-const externalTracks = computed(() => Object.values(props.turn?.telemetryTracks ?? {}))
+const externalTracks = computed(() =>
+  Object.values(props.turn?.telemetryTracks ?? {}).filter((track) =>
+    Boolean(track && typeof track === 'object'),
+  ),
+)
 const activeTrackData = computed(
   () => externalTracks.value.find((track) => track.track_key === activeTrack.value) ?? null,
 )

@@ -27,7 +27,7 @@ from billing_qa.core.exceptions import ConflictError, ForbiddenError, NotFoundEr
 from billing_qa.core.net_guard import assert_url_allowed
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
-from billing_qa.core.secret_masker import is_sensitive_key
+from billing_qa.core.secret_masker import is_sensitive_key, mask_nested
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db, temporary_bypass_rls
 from billing_qa.models.environment import Environment
@@ -77,8 +77,12 @@ def _encrypt_auth_config(node: Any, *, existing: Any = None) -> Any:
         for key, value in node.items():
             key_str = str(key)
             if key_str.endswith("_encrypted"):
-                if value == "***" and prev.get(key_str):
-                    encrypted[key_str] = prev[key_str]
+                if value == "***":
+                    if prev.get(key_str):
+                        encrypted[key_str] = prev[key_str]
+                elif isinstance(value, str) and value.strip():
+                    # P2-08：允许只看到 *_encrypted 占位键的无 secret_read 运维人员直接传入新明文轮换密钥
+                    encrypted[key_str] = encrypt_value(value)
                 continue
             if isinstance(value, str) and (
                 is_sensitive_key(key_str) or key_str in _PEM_FIELDS
@@ -138,7 +142,11 @@ def _provider_to_out(provider: TelemetryProvider, *, reveal: bool = False) -> Te
         auth_config=auth,
         sync_timeout_seconds=provider.sync_timeout_seconds,
         async_retry_delays=provider.async_retry_delays,
-        collector_config=provider.collector_config,
+        collector_config=(
+            provider.collector_config
+            if reveal
+            else mask_nested(provider.collector_config)
+        ),
         is_active=provider.is_active,
         version=provider.version,
         forked_from_id=provider.forked_from_id,
@@ -315,16 +323,19 @@ async def update_provider(
         _assert_provider_type(str(data["provider_type"]))
     if data.get("base_url"):
         await assert_url_allowed(str(data["base_url"]), field="telemetry_provider.base_url")
-    auth_config = data.pop("auth_config", None)
-    if auth_config is not None:
-        meaningful = any(
-            value not in (None, "", "***", {}, [])
-            for value in _flatten_auth_values(auth_config)
-        )
-        if meaningful:
-            provider.auth_config = _encrypt_auth_config(
-                auth_config, existing=provider.auth_config
+    if "auth_config" in data:
+        auth_config = data.pop("auth_config")
+        if auth_config is None or auth_config == {}:
+            provider.auth_config = None
+        else:
+            meaningful = any(
+                value not in (None, "", "***", {}, [])
+                for value in _flatten_auth_values(auth_config)
             )
+            if meaningful:
+                provider.auth_config = _encrypt_auth_config(
+                    auth_config, existing=provider.auth_config
+                )
     async with scope_write_context(db, target):
         for key, value in data.items():
             setattr(provider, key, value)

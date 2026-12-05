@@ -479,7 +479,7 @@ def _attach_mock_client(adapter: TargetApiAdapter, handler) -> None:
     """给适配器注入共享同一 CookieJar 的 MockTransport 客户端。"""
     adapter._shared_client = httpx.AsyncClient(
         transport=httpx.MockTransport(handler),
-        cookies=adapter._cookies,
+        cookies=adapter._cookies.jar,
         follow_redirects=False,
     )
 
@@ -621,3 +621,58 @@ async def test_cookie_deletion_max_age_zero_and_case_insensitive_headers() -> No
     c3 = _parse_cookies(seen[2][0])
     assert c2["A"] == "1" and c2["B"] == "2" and c2["GW_SID"] == "alive"
     assert "GW_SID" not in c3
+
+
+@pytest.mark.asyncio
+async def test_forward_false_preserves_same_host_jar_cookies_with_explicit_templates() -> None:
+    """P1-01：forward_cookies_across_hosts=False 且存在显式 cookies/cookies_template 时，同主机 Jar Cookie 仍全程粘性携带。"""
+    env = _single_hop_env()
+    for step in env.pre_hooks or []:
+        step["forward_cookies_across_hosts"] = False
+    env.pre_hooks[1]["cookies"] = {"uid": "u"}  # type: ignore[index]
+    env.cookies_template = {"x-auth-token": "{{auth_token}}"}
+    seen: dict[str, list[str]] = {"/conversation": [], "/chat": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login":
+            return httpx.Response(
+                200,
+                json={"data": {"token": "tok-jar-1"}},
+                headers={"set-cookie": "SID=login-jar; Path=/"},
+            )
+        if request.url.path == "/conversation":
+            seen["/conversation"] = request.headers.get_list("cookie")
+            return httpx.Response(
+                200,
+                json={"data": {"conversationId": "conv-jar-1"}},
+                headers={"set-cookie": "GW_SID=conv-jar; Path=/"},
+            )
+        seen["/chat"] = request.headers.get_list("cookie")
+        return httpx.Response(200, json={"answer": "ok"})
+
+    adapter = TargetApiAdapter(env)
+    real_client = adapter._client()
+    adapter._shared_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=real_client.cookies.jar,
+        follow_redirects=False,
+    )
+    await real_client.aclose()
+    try:
+        await adapter.chat("hello")
+        await adapter.chat("turn2")
+    finally:
+        await adapter.aclose()
+        adapter.close()
+
+    assert len(list(adapter._cookies.jar)) >= 2
+    assert len(seen["/conversation"]) == 1
+    conv_cookies = _parse_cookies(seen["/conversation"][0])
+    assert conv_cookies["SID"] == "login-jar"
+    assert conv_cookies["uid"] == "u"
+
+    assert len(seen["/chat"]) == 1
+    chat_cookies = _parse_cookies(seen["/chat"][0])
+    assert chat_cookies["SID"] == "login-jar"
+    assert chat_cookies["GW_SID"] == "conv-jar"
+    assert chat_cookies["x-auth-token"] == "tok-jar-1"

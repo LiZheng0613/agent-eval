@@ -35,14 +35,16 @@ export function summarizeTrack(track: {
   model_thinking?: string | null
   data_queries?: DataQueryTrace[]
 }): TelemetryTrackSummary {
-  const queries = Array.isArray(track.data_queries) ? track.data_queries : []
+  const queries = Array.isArray(track?.data_queries)
+    ? track.data_queries.filter((item): item is DataQueryTrace => Boolean(item && typeof item === 'object'))
+    : []
   const count = (engine: string) =>
-    queries.filter((item) => String(item.engine).toUpperCase() === engine).length
+    queries.filter((item) => String(item.engine ?? '').toUpperCase() === engine).length
   return {
-    key: track.track_key,
-    label: track.track_label || track.track_key,
-    status: track.status ?? 'READY',
-    hasThinking: Boolean((track.model_thinking ?? '').trim()),
+    key: track?.track_key ?? '',
+    label: track?.track_label || track?.track_key || '',
+    status: track?.status ?? 'READY',
+    hasThinking: Boolean((track?.model_thinking ?? '').trim()),
     sqlCount: count('SQL'),
     cypherCount: count('CYPHER'),
     otherCount: count('OTHER'),
@@ -51,7 +53,9 @@ export function summarizeTrack(track: {
 }
 
 export function telemetrySummary(tracks: TelemetryTracks | null | undefined): TelemetrySummary {
-  const values = Object.values(tracks ?? {})
+  const values = Object.values(tracks ?? {}).filter(
+    (track): track is NonNullable<TelemetryTracks[string]> => Boolean(track && typeof track === 'object'),
+  )
   const summaries = values.map((track) => summarizeTrack(track))
   return {
     tracks: summaries,

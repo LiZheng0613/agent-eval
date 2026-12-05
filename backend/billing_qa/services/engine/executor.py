@@ -317,6 +317,7 @@ class CaseExecutor:
         wall_started = time.perf_counter()
         adapter: TargetApiAdapter | None = None
         secret_token = None
+        runtime_secret_token = None
         progress.trace_ref = trace_ref
         try:
             async with SessionLocal() as db:
@@ -355,6 +356,14 @@ class CaseExecutor:
                 )
             else:
                 raise ValidationError(f"不支持的用例类型: {case_type}")
+
+            # P1-03：把本执行运行期 pre_hook 提取的 Token / 桥接 Cookie 并入脱敏集，
+            # 覆盖自检、阶段 A 遥测写盘、_finalize 错误堆栈与冷盘轨迹。
+            if adapter.sensitive_values:
+                merged_secrets = frozenset(
+                    current_secret_values_var.get() | adapter.sensitive_values
+                )
+                runtime_secret_token = current_secret_values_var.set(merged_secrets)
 
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
             await _publish_execution_event(
@@ -456,6 +465,8 @@ class CaseExecutor:
                 progress=progress,
             )
         finally:
+            if runtime_secret_token is not None:
+                current_secret_values_var.reset(runtime_secret_token)
             if secret_token is not None:
                 current_secret_values_var.reset(secret_token)
             if adapter is not None:
@@ -1033,6 +1044,7 @@ class CaseExecutor:
                 status="RUNNING",
                 grading_mode=str(snapshot.get("grading_mode") or "LEGACY"),
                 attempt_no=max(1, int(attempt_no)),
+                project_stage=current_project_stage_var.get(),
                 started_at=now(),
             )
             # 冻结本执行生效的最大轮次（与 _run_dynamic 使用同一钳制口径）
@@ -1461,8 +1473,26 @@ class CaseExecutor:
             for item in (provider_row.async_retry_delays or [5, 15, 45, 120])
             if float(item) > 0
         ] or [5.0]
-        async_enabled = bool(binding.get("async_enabled", True))
+        # P2-01：GENERIC_HTTP 未开启 async_detail_pipeline 时默认不做无谓异步调度
+        default_async = (
+            bool(
+                ((provider_row.collector_config or {}).get("async_detail_pipeline") or {}).get(
+                    "enabled", False
+                )
+            )
+            if str(provider_row.provider_type).upper() == "GENERIC_HTTP"
+            else True
+        )
+        async_enabled = bool(binding.get("async_enabled", default_async))
         sync_enabled = bool(binding.get("sync_enabled", True))
+        project_id = current_project_id()
+        trace_ref = progress.trace_ref if progress is not None else None
+        # P2-02：无冷盘 trace_ref（如 trace_inline_fallback）不标记 ENRICHED/PARTIAL
+        if project_id is None or not trace_ref:
+            logger.warning(
+                "执行无冷盘 trace_ref，跳过遥测轨道回填 execution=%s", execution_id
+            )
+            return
         if not sync_enabled:
             if async_enabled:
                 outcome.telemetry_status = "PENDING"
@@ -1470,8 +1500,6 @@ class CaseExecutor:
             return
         if not conversation.records:
             return
-        project_id = current_project_id()
-        trace_ref = progress.trace_ref if progress is not None else None
         session_id = None
         for record in reversed(conversation.records):
             if record.get("session_id"):

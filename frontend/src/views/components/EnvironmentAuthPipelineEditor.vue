@@ -45,7 +45,8 @@ function update(index: number, patch: Partial<PreHookStep>): void {
 }
 
 function draftKey(index: number, field: string): string {
-  return `${index}:${field}`
+  const stepId = props.modelValue[index]?.step_id || String(index)
+  return `${stepId}:${field}`
 }
 
 function fieldJson(index: number, field: 'headers' | 'cookies' | 'body' | 'extract'): string {

@@ -280,6 +280,7 @@ async def open_scoped_session(
     project_id: int,
     stage: str | None = None,
     domain_id: int | None = None,
+    domain_code: str | None = None,
     can_write_domain: bool = False,
 ) -> AsyncIterator[AsyncSession]:
     """绑定项目上下文的短会话（Worker / Cron / 领域服务使用）。"""
@@ -288,6 +289,7 @@ async def open_scoped_session(
         stage=stage,
         bypass_rls=False,
         domain_id=domain_id,
+        domain_code=domain_code,
         can_write_domain=can_write_domain,
     ):
         async with SessionLocal() as session:

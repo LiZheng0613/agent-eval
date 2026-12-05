@@ -14,12 +14,21 @@ const openRows = ref<Set<string>>(new Set())
 
 const PAGE_ROWS = 20
 
-const queries = computed(() => filterQueries(props.track.data_queries ?? [], onlyIssues.value))
-const issueCount = computed(
-  () =>
-    filterQueries(props.track.data_queries ?? [], true).length,
+const rawQueries = computed(() =>
+  Array.isArray(props.track?.data_queries)
+    ? props.track.data_queries.filter((item): item is DataQueryTrace => Boolean(item && typeof item === 'object'))
+    : [],
 )
-const nodes = computed(() => props.track.nodes ?? [])
+const queries = computed(() => filterQueries(rawQueries.value, onlyIssues.value))
+const issueCount = computed(() => filterQueries(rawQueries.value, true).length)
+const nodes = computed(() =>
+  Array.isArray(props.track?.nodes)
+    ? props.track.nodes.filter((item): item is TelemetryStepNode => Boolean(item && typeof item === 'object'))
+    : [],
+)
+function queryColumns(query: DataQueryTrace): string[] {
+  return Array.isArray(query.columns) ? query.columns : []
+}
 
 function queryKey(query: DataQueryTrace): string {
   return `${query.seq}-${query.engine}-${query.tool_name}`
@@ -140,12 +149,12 @@ watch(() => props.track, resetPanelState)
         <div v-if="query.status === 'ERROR'" class="tp-error">
           {{ query.error_message || '执行失败（后端未回传错误详情）' }}
         </div>
-        <template v-else-if="query.columns && query.columns.length">
+        <template v-else-if="queryColumns(query).length">
           <div class="tp-table-wrap">
             <table class="tp-table">
               <thead>
                 <tr>
-                  <th v-for="column in query.columns" :key="column">{{ column }}</th>
+                  <th v-for="column in queryColumns(query)" :key="column">{{ column }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -153,7 +162,7 @@ watch(() => props.track, resetPanelState)
                   v-for="(row, rowIndex) in (Array.isArray(query.rows) ? query.rows : []).slice(0, PAGE_ROWS)"
                   :key="rowIndex"
                 >
-                  <td v-for="(column, columnIndex) in query.columns" :key="column">
+                  <td v-for="(column, columnIndex) in queryColumns(query)" :key="column">
                     {{
                       formatCell(
                         Array.isArray(row)

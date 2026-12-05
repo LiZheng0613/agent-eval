@@ -265,7 +265,9 @@ class TargetApiAdapter:
         return httpx.AsyncClient(
             timeout=timeout,
             verify=verify,
-            cookies=self._cookies,
+            # P1-01：直接传入底层 CookieJar 引用，避免 httpx.Cookies(Cookies) 复制导致
+            # Client 与适配器持有不同 Jar 实例。
+            cookies=self._cookies.jar,
             # P0-04：禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址
             follow_redirects=False,
             limits=httpx.Limits(
@@ -303,11 +305,15 @@ class TargetApiAdapter:
             headers["Authorization"] = auth_header
         started = time.perf_counter()
         try:
-            async with self._client() as client:
-                response = await client.get(url, headers=headers or None)
+            async with (
+                self._client() as client,
+                client.stream("GET", url, headers=headers or None) as response,
+            ):
+                await _read_bounded(response, _MAX_ERROR_SNIPPET_BYTES, truncate=True)
+                status_code = response.status_code
             latency = round((time.perf_counter() - started) * 1000, 2)
-            ok = response.status_code < 500
-            return ok, response.status_code, latency, f"HTTP {response.status_code}"
+            ok = status_code < 500
+            return ok, status_code, latency, f"HTTP {status_code}"
         except Exception as exc:
             latency = round((time.perf_counter() - started) * 1000, 2)
             return False, None, latency, f"{type(exc).__name__}: {exc}"
@@ -547,8 +553,13 @@ class TargetApiAdapter:
         发请求前显式合成唯一的 ``Cookie`` 头，并以 ``cookies=None`` 发包。
         """
         try:
+            jar = (
+                self._shared_client.cookies.jar
+                if self._shared_client is not None
+                else self._cookies.jar
+            )
             request = urllib.request.Request(url)
-            self._cookies.jar.add_cookie_header(request)
+            jar.add_cookie_header(request)
             raw = request.get_header("Cookie")
         except Exception:
             # URL 异常时退化为不携带 Jar，避免拖垮正常请求（URL 已由网关卡校验）

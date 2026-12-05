@@ -152,6 +152,27 @@ async def test_p0_1_create_and_update_never_echo_secrets_without_secret_read(
             owner_auth = revealed.json()["auth_config"]
             assert owner_auth.get("token") == _SECRET_TOKEN
             assert "P0-TELEMETRY-SECRET-KEY" in (owner_auth.get("client_key") or "")
+
+            # --- 5) P2-08：无 secret_read 用户通过 *_encrypted 占位键传入新明文可轮换，且支持清空 ---
+            rotated = await client.put(
+                f"/telemetry-providers/{provider_id}",
+                headers=runner_headers,
+                json={"auth_config": {"token_encrypted": "ROTATED-TOKEN-77"}},
+            )
+            assert rotated.status_code == 200, rotated.text
+            _assert_no_plaintext(rotated.json()["auth_config"])
+            revealed_after_rotate = await client.get(
+                f"/telemetry-providers/{provider_id}", headers=owner_headers
+            )
+            assert revealed_after_rotate.json()["auth_config"]["token"] == "ROTATED-TOKEN-77"
+
+            cleared = await client.put(
+                f"/telemetry-providers/{provider_id}",
+                headers=runner_headers,
+                json={"auth_config": {}},
+            )
+            assert cleared.status_code == 200
+            assert cleared.json()["auth_config"] is None
         finally:
             await _purge(provider_ids, owner_ids, token_ids)
 

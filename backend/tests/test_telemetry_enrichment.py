@@ -1450,3 +1450,223 @@ async def test_scheduler_keeps_retryable_status_when_trace_save_fails(
             assert refreshed.telemetry_next_retry_at is not None
     finally:
         await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 15) 1M 终审阻断项 P1-02 / P1-03 / P2-01 / P2-15 回归
+# ---------------------------------------------------------------------- #
+async def test_inline_debug_team_prefix_backfill_and_scheduler_hydrate(stack) -> None:
+    """P1-02 & P2-03：内联执行带团队前缀 trace 时写入 project_stage 且阶段 B 可正确 hydrate 与回填。"""
+    from billing_qa.core.context import project_context
+    from billing_qa.models.workspace import AgentDomain
+    from billing_qa.services.telemetry.scheduler import _candidates, _load_snapshot
+
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        project_id = int(env.project_id)
+        proj = await db.get(Project, project_id)
+        assert proj is not None
+        dom = await db.get(AgentDomain, int(proj.domain_id))
+        assert dom is not None
+        domain_id = int(dom.id)
+        domain_code = str(dom.code)
+        stage = str(proj.stage)
+
+    snapshot = {
+        "case_type": "SINGLE",
+        "query": "本月账单是多少",
+        "environment_id": created["env_id"],
+        "request_variables": {"userid": "u_alice"},
+        "grading_mode": "LEGACY",
+    }
+    stack["gde"].fail_detail_calls = 0
+    with project_context(
+        project_id,
+        stage=stage,
+        domain_id=domain_id,
+        domain_code=domain_code,
+    ):
+        execution_id = await CaseExecutor().execute(
+            case_id=created["case_id"],
+            case_version=created["version"],
+            snapshot=snapshot,
+            source="DEBUG",
+        )
+    try:
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.project_stage == stage
+            assert rec.trace_blob_ref and rec.trace_blob_ref.startswith(
+                f"{domain_code}/{stage.lower()}/"
+            )
+            # 模拟历史遗留 project_stage=None 行，验证阶段 B 仍可通过 Project.stage 兜底成功回填与 hydrate
+            rec.project_stage = None
+            rec.telemetry_next_retry_at = now()
+            await db.commit()
+
+        candidates = await _candidates(50)
+        cand = next(item for item in candidates if item["execution_id"] == execution_id)
+        snap = await _load_snapshot(
+            execution_id,
+            project_id,
+            cand["stage"],
+            cand["domain_id"],
+            domain_code=cand["domain_code"],
+        )
+        assert snap is not None
+        assert snap["record"].trace_expired is False
+        assert snap["turns"][0].request_payload is not None
+
+        for _ in range(4):
+            await asyncio.sleep(0.01)
+            await run_telemetry_backfill()
+            async with open_bypass_session() as db:
+                rec = await db.get(ExecutionRecord, execution_id)
+                if rec is not None and rec.telemetry_status == "ENRICHED":
+                    break
+        async with open_bypass_session() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None and rec.telemetry_status == "ENRICHED"
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_stage_a_and_b_redact_runtime_token_and_sensitive_keys(stack) -> None:
+    """P1-03 & P2-04 & P2-05：pre_hook 运行期 Token/Cookie 与 binding/raw_payload 敏感键绝不明文落盘。"""
+    runtime_token = "RUNTIME-AUTH-TOK-SECRET-7788"
+    bridge_cookie = "RUNTIME-COOKIE-SECRET-9900"
+    binding_secret = "BINDING-SECRET-XYZ-1122"
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+    )
+    stack["target"].routes["/chat"] = lambda p, _s: (
+        200,
+        {"answer": "ok", "session_id": "s-sec"},
+    )
+    stack["gde"].routes["/api/session/list"] = lambda _p, _s: (
+        200,
+        {
+            "data": {
+                "items": [
+                    {
+                        "userQuery": "本月账单是多少",
+                        "echoToken": runtime_token,
+                        "echoCookie": bridge_cookie,
+                        "headers": {"Authorization": f"Bearer {runtime_token}"},
+                        "steps": [
+                            {
+                                "id": "n1",
+                                "kind": "TOOL",
+                                "name": "auth",
+                                "input": {"token": "INTERNAL-NODE-SECRET", "echo": runtime_token},
+                                "output": {"cookie": bridge_cookie},
+                            }
+                        ],
+                    }
+                ]
+            }
+        },
+    )
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {"auth_token": {"source": "body", "expr": "$.data.token"}},
+                "cookies": {"GW_SID": bridge_cookie},
+            }
+        ]
+        env.telemetry_binding = {"agent_code": "bill", "api_key": binding_secret}
+        await db.commit()
+
+    execution_id = await _execute(stack, created)
+    try:
+        async with open_bypass_session() as db:
+            rec = (
+                await db.execute(
+                    select(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .options(selectinload(ExecutionRecord.turns))
+                )
+            ).scalar_one()
+            await hydrate_execution_detail(db, rec)
+            dumped = json.dumps(
+                {
+                    "telemetry": rec.telemetry,
+                    "tracks": rec.turns[0].telemetry_tracks,
+                },
+                ensure_ascii=False,
+            )
+            assert runtime_token not in dumped
+            assert bridge_cookie not in dumped
+            assert binding_secret not in dumped
+            assert "INTERNAL-NODE-SECRET" not in dumped
+            assert "bill" in dumped
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_sync_only_generic_http_completes_and_invalid_plugin_fails(
+    monkeypatch, stack
+) -> None:
+    """P2-01 & P2-15：仅配同步步骤的底座直接 ENRICHED；非法插件返回类型直接 FAILED 不死循环。"""
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    async with open_bypass_session() as db:
+        prov = await db.get(TelemetryProvider, created["provider_id"])
+        env = await db.get(Environment, created["env_id"])
+        assert prov is not None and env is not None
+        cfg = dict(prov.collector_config or {})
+        cfg["async_detail_pipeline"] = {"enabled": False}
+        prov.collector_config = cfg
+        env.telemetry_binding = {"agent_code": "bill-sync-only"}
+        await db.commit()
+
+    execution_id = await _execute(stack, created)
+    try:
+        async with SessionLocal() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.telemetry_status == "ENRICHED"
+
+        # 模拟非法插件返回 None → P2-15 必须直接落 FAILED
+        async def bad_collect(*_args: Any, **_kwargs: Any) -> Any:
+            return None
+
+        monkeypatch.setattr(telemetry_runner, "collect_turns_async", bad_collect)
+        async with SessionLocal() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            rec.telemetry_status = "PENDING"
+            rec.telemetry_attempts = 0
+            rec.telemetry_next_retry_at = now()
+            await db.commit()
+        async with open_bypass_session() as db:
+            prov = await db.get(TelemetryProvider, created["provider_id"])
+            assert prov is not None
+            prov.provider_type = "CUSTOM_BAD_RET"
+            await db.commit()
+        await run_telemetry_backfill()
+        async with SessionLocal() as db:
+            rec = await db.get(ExecutionRecord, execution_id)
+            assert rec is not None
+            assert rec.telemetry_status == "FAILED"
+    finally:
+        await _cleanup_stack(created, execution_id)

@@ -175,29 +175,37 @@ def _env_secret_values(env: Environment) -> set[str]:
     _collect_template_literals(env.pre_hook, values)
     _collect_template_literals(env.pre_hooks, values)
     _collect_cookie_literals(env.pre_hooks, values)
-    _collect_cookie_literals(env.cookies_template, values)
+    _collect_cookie_literals(env.cookies_template, values, is_cookie_map=True)
     return values
 
 
-def _collect_cookie_literals(node: Any, out: set[str], *, depth: int = 0) -> None:
-    """收集多步前置 / cookies_template 中的 Cookie 字面量（Cookie 值默认全部敏感）。"""
+def _collect_cookie_literals(
+    node: Any,
+    out: set[str],
+    *,
+    depth: int = 0,
+    is_cookie_map: bool = False,
+) -> None:
+    """仅从 pre_hooks[].cookies 与 cookies_template 收集 Cookie 字面量（避免对 body/extract 过度打码）。"""
     if depth > 16:
         return
     if isinstance(node, dict):
+        if is_cookie_map:
+            _add_cookie_values(node, out)
+            return
         cookies = node.get("cookies")
         if isinstance(cookies, dict):
             _add_cookie_values(cookies, out)
-        if "step_id" not in node and "cookies" not in node:
-            # 直接传入 cookies_template 键值映射
-            _add_cookie_values(node, out)
         for key, value in node.items():
-            if key in {"cookies", "cookies_template"}:
+            if key == "cookies":
                 continue
-            if isinstance(value, (dict, list)):
-                _collect_cookie_literals(value, out, depth=depth + 1)
+            if key == "cookies_template" and isinstance(value, dict):
+                _add_cookie_values(value, out)
+            elif isinstance(value, (dict, list)):
+                _collect_cookie_literals(value, out, depth=depth + 1, is_cookie_map=False)
     elif isinstance(node, list):
         for item in node:
-            _collect_cookie_literals(item, out, depth=depth + 1)
+            _collect_cookie_literals(item, out, depth=depth + 1, is_cookie_map=False)
 
 
 def _add_cookie_values(mapping: dict[str, Any], out: set[str]) -> None:

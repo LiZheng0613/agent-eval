@@ -29,6 +29,7 @@ import zstandard as zstd
 from billing_qa.core.config import settings
 from billing_qa.core.context import current_secret_values_var
 from billing_qa.core.logging import get_logger
+from billing_qa.core.secret_masker import mask_nested
 from billing_qa.services.capability.placeholders import redact_secrets
 
 logger = get_logger(__name__)
@@ -100,6 +101,32 @@ def _iter_telemetry_tracks(payload: dict[str, Any]):
             for key, track in tracks.items():
                 if isinstance(track, dict):
                     yield str(key), track
+
+
+def _mask_telemetry_keys(data: dict[str, Any]) -> None:
+    """对遥测载荷做按键名的兜底掩码（P1-03 / P2-04 / P2-05）。
+
+    即使在阶段 B cron 等无法拿到运行期单次 Token 值的上下文中，仍可拦截
+    底座回传的 Authorization / Cookie / Token / Secret 等敏感键明文。
+    """
+    telemetry_root = data.get("telemetry")
+    if isinstance(telemetry_root, dict) and isinstance(telemetry_root.get("binding"), dict):
+        telemetry_root["binding"] = mask_nested(telemetry_root["binding"])
+    for _, track in _iter_telemetry_tracks(data):
+        if track.get("raw_payload") is not None:
+            track["raw_payload"] = mask_nested(track["raw_payload"])
+        for node in track.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            for key in ("input_data", "output_data", "raw"):
+                if node.get(key) is not None:
+                    node[key] = mask_nested(node[key])
+        for query in track.get("data_queries") or []:
+            if not isinstance(query, dict):
+                continue
+            for key in ("params", "raw_result"):
+                if query.get(key) is not None:
+                    query[key] = mask_nested(query[key])
 
 
 def _trim_track_once(track: dict[str, Any]) -> bool:
@@ -526,6 +553,7 @@ class TraceFileStore:
             data.setdefault("project_id", project_id)
             data.setdefault("execution_id", execution_id)
             data.setdefault("task_id", task_id)
+            _mask_telemetry_keys(data)
             data = redact_secrets(data, current_secret_values_var.get())
             raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
             max_bytes = int(settings.trace_max_decompressed_bytes)

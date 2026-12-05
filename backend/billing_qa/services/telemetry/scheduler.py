@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import noload
 
 from billing_qa.core.config import settings
@@ -33,7 +33,7 @@ async def _candidates(limit: int) -> list[dict[str, Any]]:
                 select(
                     ExecutionRecord.id,
                     ExecutionRecord.project_id,
-                    ExecutionRecord.project_stage,
+                    func.coalesce(ExecutionRecord.project_stage, Project.stage),
                     ExecutionRecord.reclaim_count,
                     ExecutionRecord.telemetry_status,
                     ExecutionRecord.telemetry_attempts,
@@ -67,8 +67,16 @@ async def _candidates(limit: int) -> list[dict[str, Any]]:
     ]
 
 
-async def _load_snapshot(execution_id: int, project_id: int, stage: str | None, domain_id: int | None) -> dict[str, Any] | None:
-    async with open_scoped_session(project_id, stage=stage, domain_id=domain_id) as db:
+async def _load_snapshot(
+    execution_id: int,
+    project_id: int,
+    stage: str | None,
+    domain_id: int | None,
+    domain_code: str | None = None,
+) -> dict[str, Any] | None:
+    async with open_scoped_session(
+        project_id, stage=stage, domain_id=domain_id, domain_code=domain_code
+    ) as db:
         record = await db.scalar(
             select(ExecutionRecord)
             .where(ExecutionRecord.id == execution_id)
@@ -177,7 +185,9 @@ async def _commit_result(
     ``expected_attempts`` 同时参与比对，识别 PENDING→PENDING / PARTIAL→PARTIAL
     的并发重入：两个实例都拿到同一快照时，后到者 attempts 已变化，不得重复递增。
     """
-    async with open_scoped_session(project_id, stage=stage, domain_id=domain_id) as db:
+    async with open_scoped_session(
+        project_id, stage=stage, domain_id=domain_id, domain_code=domain_code
+    ) as db:
         record = await db.scalar(
             select(ExecutionRecord)
             .where(ExecutionRecord.id == execution_id)
@@ -276,7 +286,9 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
     stage = candidate.get("stage")
     domain_id = candidate.get("domain_id")
     domain_code = candidate.get("domain_code")
-    snapshot = await _load_snapshot(execution_id, project_id, stage, domain_id)
+    snapshot = await _load_snapshot(
+        execution_id, project_id, stage, domain_id, domain_code=domain_code
+    )
     if snapshot is None:
         return False
     provider = snapshot["provider"]
@@ -302,7 +314,17 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
             trace_ref=snapshot["trace_ref"],
             **fence_kwargs,
         )
-    if binding.get("async_enabled", True) is False:
+    generic_async_disabled = (
+        str(getattr(provider, "provider_type", "")).upper() == "GENERIC_HTTP"
+        and not bool(
+            ((getattr(provider, "collector_config", None) or {}).get("async_detail_pipeline") or {}).get(
+                "enabled", False
+            )
+        )
+    )
+    if binding.get("async_enabled") is False or (
+        "async_enabled" not in binding and generic_async_disabled
+    ):
         result = telemetry_runner.TelemetryCollectResult.complete()
         return await _commit_result(
             execution_id=execution_id,
@@ -334,6 +356,11 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
             _context_factory(snapshot),
             timeout_seconds=float(settings.telemetry_async_timeout_seconds),
         )
+        if not isinstance(result, telemetry_runner.TelemetryCollectResult):
+            # P2-15：插件返回值类型非法直接按永久错误收口，避免无限重试。
+            result = telemetry_runner.TelemetryCollectResult.permanent_error(
+                f"插件返回值类型非法: {type(result).__name__}"
+            )
     except TelemetryConfigError as exc:
         # P2-8：证书/客户端配置类错误是永久性的，直接 FAILED，不再无意义重试。
         result = telemetry_runner.TelemetryCollectResult.permanent_error(

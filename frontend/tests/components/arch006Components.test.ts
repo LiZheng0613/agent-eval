@@ -370,4 +370,46 @@ describe('ARCH-006 Trace components', () => {
     expect(wrapper.text()).toContain('ok')
     expect(wrapper.text()).toContain('共 0 行')
   })
+
+  it('P2-10 异常 data_queries / nodes / columns / null 轨道项均不崩溃', async () => {
+    const turn = makeTurn()
+    const cloned = structuredClone(telemetryTracks) as Record<string, unknown>
+    cloned.broken_null = null
+    const asyncTrack = cloned.detail_async as Record<string, unknown>
+    asyncTrack.data_queries = [
+      null,
+      {
+        seq: 1,
+        engine: 'SQL',
+        tool_name: 'weird',
+        statement: 'SELECT 1',
+        status: 'SUCCESS',
+        columns: 'not-array',
+        rows: null,
+      },
+    ]
+    asyncTrack.nodes = [null]
+    turn.telemetryTracks = cloned as never
+    turn.turn.telemetry_tracks = cloned as never
+    const wrapper = mount(TurnDrawer, {
+      props: {
+        open: true,
+        turn: turn as never,
+        turns: [turn as never],
+        model: makeModel(turn) as never,
+        detail: null,
+        section: 'exec',
+        evidTab: 'chain',
+        focusTag: null,
+        openRows: new Set<string>(),
+      },
+      global: {
+        plugins: [createPinia()],
+        stubs: { teleport: true },
+      },
+    })
+    const buttons = wrapper.findAll('.track-btn')
+    await buttons[buttons.length - 1].trigger('click')
+    expect(wrapper.text()).toContain('SELECT 1')
+  })
 })
