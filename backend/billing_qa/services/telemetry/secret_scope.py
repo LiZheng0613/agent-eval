@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from billing_qa.core.crypto import decrypt_value
+from billing_qa.core.logging import get_logger
 from billing_qa.core.secret_masker import (
     is_placeholder,
     is_sensitive_key,
@@ -16,6 +17,44 @@ from billing_qa.core.secret_masker import (
 )
 from billing_qa.models.environment import Environment
 from billing_qa.models.telemetry_provider import TelemetryProvider
+
+logger = get_logger(__name__)
+
+
+def _decrypt_env_candidate(token: str | None, *, env_id: int | None) -> str | None:
+    """解密环境密钥候选；单条密文损坏只跳过该候选并告警（绝不回显密文/明文）。
+
+    阶段 B 是后台异步回填，不能因为某条历史密文与当前 ``SECRET_KEY`` 不匹配而
+    让整次回填崩溃；跳过该候选只会少一个脱敏值，仍由其余全集兜底。
+    """
+    if not token:
+        return None
+    try:
+        return decrypt_value(token)
+    except Exception as exc:
+        logger.warning(
+            "环境密钥解密失败，跳过该候选 env=%s error=%s",
+            env_id,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _add_secret_literal(value: str, out: set[str]) -> None:
+    """收集敏感字面量；对 ``Bearer xxx`` / ``Basic xxx`` 额外收集裸凭据。
+
+    被测系统回显常只引用 ``Authorization`` 头中的裸 Token（不带 scheme），
+    仅收集完整头值会导致这类回显漏脱敏，因此同时收集 scheme 后的凭据片段。
+    """
+    text = value.strip()
+    if not text:
+        return
+    out.add(text)
+    scheme, sep, rest = text.partition(" ")
+    if sep and scheme.lower() in {"bearer", "basic", "token", "digest"}:
+        token = rest.strip()
+        if token:
+            out.add(token)
 
 
 def collect_sensitive_literals(node: Any, out: set[str], *, depth: int = 0) -> None:
@@ -31,7 +70,7 @@ def collect_sensitive_literals(node: Any, out: set[str], *, depth: int = 0) -> N
                 and not is_template_reference(value)
                 and not is_placeholder(value)
             ):
-                out.add(value)
+                _add_secret_literal(value, out)
             collect_sensitive_literals(value, out, depth=depth + 1)
     elif isinstance(node, list):
         for item in node:
@@ -81,14 +120,15 @@ def _add_cookie_values(mapping: dict[str, Any], out: set[str]) -> None:
 def collect_environment_secret_values(env: Environment) -> set[str]:
     """环境全部已解密密钥值 + 模板敏感字面量 + Cookie 字面量。"""
     values: set[str] = set()
+    env_id = getattr(env, "id", None)
     for item in env.variables or []:
         if item.is_secret and item.value_encrypted:
-            plain = decrypt_value(item.value_encrypted)
+            plain = _decrypt_env_candidate(item.value_encrypted, env_id=env_id)
             if plain:
                 values.add(plain)
     for key in ("password_encrypted",):
         if (env.basic_auth or {}).get(key):
-            plain = decrypt_value(env.basic_auth[key])
+            plain = _decrypt_env_candidate(env.basic_auth[key], env_id=env_id)
             if plain:
                 values.add(plain)
     for key in (
@@ -98,7 +138,7 @@ def collect_environment_secret_values(env: Environment) -> set[str]:
         "client_cert_encrypted",
     ):
         if (env.mtls or {}).get(key):
-            plain = decrypt_value(env.mtls[key])
+            plain = _decrypt_env_candidate(env.mtls[key], env_id=env_id)
             if plain:
                 values.add(plain)
     collect_sensitive_literals(env.headers_template, values)
@@ -134,7 +174,7 @@ def _collect_auth_values(node: Any, out: set[str], *, depth: int = 0) -> None:
                     and not is_template_reference(value)
                     and not is_placeholder(value)
                 ):
-                    out.add(value)
+                    _add_secret_literal(value, out)
             elif isinstance(value, (dict, list)):
                 _collect_auth_values(value, out, depth=depth + 1)
     elif isinstance(node, list):

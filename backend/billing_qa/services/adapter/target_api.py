@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import email.utils
+import ipaddress
 import json
 import os
 import shutil
@@ -42,6 +43,7 @@ from billing_qa.services.adapter.extractor import (
 from billing_qa.services.adapter.renderer import format_history, render_structure
 from billing_qa.services.adapter.sse import consume_sse
 from billing_qa.services.capability.placeholders import redact_secrets
+from billing_qa.services.telemetry.secret_scope import collect_environment_secret_values
 from billing_qa.services.templating.engine import evaluate_expression, render_text
 
 logger = get_logger(__name__)
@@ -51,6 +53,36 @@ DEFAULT_BODY_TEMPLATE: dict[str, Any] = {
     "session_id": "{{session_id}}",
     "history": "{{history}}",
 }
+
+
+def _is_ip_literal(value: str) -> bool:
+    """判断 host 是否为 IP 字面量（RFC 6265 禁止对 IP 设置 Domain 属性）。"""
+    text = (value or "").strip().strip("[]")
+    if not text:
+        return False
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _domain_attribute_matches(host: str, domain: str) -> bool:
+    """RFC 6265 domain-match：响应来源 host 必须与 Set-Cookie 的 Domain 合法匹配。
+
+    * ``Domain=evil.com`` 来自 ``login.example.com`` → 不匹配，丢弃；
+    * ``Domain=.example.com`` / ``Domain=example.com`` 来自 ``login.example.com`` → 接受；
+    * 拒绝无点单标签域（如 ``Domain=com``）与 IP 字面量，避免跨站 Cookie 注入。
+    """
+    host = (host or "").strip().lower().rstrip(".")
+    domain = (domain or "").strip().lower().lstrip(".").rstrip(".")
+    if not host or not domain:
+        return False
+    if _is_ip_literal(host) or _is_ip_literal(domain):
+        return False
+    if "." not in domain:
+        return False
+    return host == domain or host.endswith(f".{domain}")
 
 
 @dataclass
@@ -94,6 +126,9 @@ class EnvContext:
     telemetry_binding: dict | None = None
     variables: dict[str, str] = field(default_factory=dict)
     secret_keys: set[str] = field(default_factory=set)
+    # P1-06：环境静态敏感字面量（模板头/Cookie/pre_hook/auth_config/telemetry_binding）。
+    # 与 secret_keys 解出的运行期变量值合并后作为阶段 A 的脱敏全集。
+    static_secret_values: set[str] = field(default_factory=set)
     session_mode: str = "SERVER_RETURNED"
     basic_username: str | None = None
     basic_password: str | None = None
@@ -112,6 +147,16 @@ class EnvContext:
                 secret_keys.add(item.key)
         basic = env.basic_auth or {}
         mtls = env.mtls or {}
+        # P1-06：生产路径与测试 fake_load 都走 from_orm，天然获得与阶段 B / 环境 API
+        # 相同的完整静态敏感集合（headers_template / cookies_template / pre_hooks /
+        # auth_config / telemetry_binding），避免只收集 is_secret 变量的旧缺口。
+        try:
+            static_secret_values = collect_environment_secret_values(env)
+        except Exception:
+            logger.warning(
+                "环境静态敏感值收集失败 env=%s", getattr(env, "id", None), exc_info=True
+            )
+            static_secret_values = set()
         return cls(
             id=env.id,
             base_url=env.base_url.rstrip("/"),
@@ -131,6 +176,7 @@ class EnvContext:
             verify_ssl=env.verify_ssl,
             variables=variables,
             secret_keys=secret_keys,
+            static_secret_values=static_secret_values,
             session_mode=env.session_mode or "SERVER_RETURNED",
             basic_username=(str(basic.get("username") or "") or None),
             basic_password=(decrypt_value(basic.get("password_encrypted")) or None),
@@ -142,11 +188,14 @@ class EnvContext:
 
     @property
     def secret_values(self) -> set[str]:
-        return {
+        """阶段 A 脱敏全集：运行期 is_secret 变量值 + 静态模板/认证字面量（P1-06）。"""
+        values = set(self.static_secret_values)
+        values |= {
             self.variables[key]
             for key in self.secret_keys
             if self.variables.get(key)
         }
+        return {item for item in values if item}
 
     @property
     def mtls_enabled(self) -> bool:
@@ -723,12 +772,17 @@ class TargetApiAdapter:
         if max_age_raw is not None:
             try:
                 max_age = int(max_age_raw)
-            except ValueError:
+            except (TypeError, ValueError):
                 max_age = 0
             if max_age <= 0:
                 delete = True
             else:
-                expires = now_utc + timedelta(seconds=max_age)
+                # P3：超大 Max-Age 的 timedelta 会抛 OverflowError/ValueError；
+                # 安全封顶到可表示的最大时间，绝不因单条 Cookie 中断整次执行。
+                try:
+                    expires = now_utc + timedelta(seconds=max_age)
+                except (OverflowError, ValueError):
+                    expires = datetime.max.replace(tzinfo=UTC)
         elif attrs.get("expires"):
             try:
                 parsed_expiry = email.utils.parsedate_to_datetime(attrs["expires"])
@@ -742,7 +796,18 @@ class TargetApiAdapter:
                     delete = True
 
         domain_attr = attrs.get("domain")
-        domain = domain_attr.lstrip(".").lower() if domain_attr else None
+        # P3：Domain 必须与响应来源 host 合法 domain-match，拒绝跨站恶意 Cookie。
+        domain: str | None = None
+        if domain_attr:
+            candidate = domain_attr.strip().lower().lstrip(".").rstrip(".")
+            if not _domain_attribute_matches(origin_host, candidate):
+                logger.warning(
+                    "丢弃跨站 Set-Cookie（Domain 与来源不匹配） host=%s domain=%s",
+                    origin_host,
+                    candidate,
+                )
+                return None
+            domain = candidate or None
         path_attr = attrs.get("path")
         cookie_path = (
             path_attr

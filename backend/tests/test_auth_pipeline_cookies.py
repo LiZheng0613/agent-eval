@@ -731,3 +731,65 @@ def test_bridge_cookie_domain_path_secure_and_expiry_filtering() -> None:
         )
     finally:
         adapter.close()
+
+
+def test_set_cookie_domain_attribute_must_match_origin() -> None:
+    """P3：跨站 Domain=evil.com 必须拒绝，合法父域/同域接受，单标签域拒绝。"""
+    assert (
+        TargetApiAdapter._parse_set_cookie(
+            "EVIL=1; Domain=evil.com; Path=/", "login.example.com", "/auth"
+        )
+        is None
+    )
+    legal = TargetApiAdapter._parse_set_cookie(
+        "WIDE=2; Domain=.example.com; Path=/", "login.example.com", "/auth"
+    )
+    assert legal is not None
+    assert legal[1]["domain"] == "example.com"
+    same = TargetApiAdapter._parse_set_cookie(
+        "SAME=3; Domain=login.example.com; Path=/", "login.example.com", "/auth"
+    )
+    assert same is not None and same[1]["domain"] == "login.example.com"
+    assert (
+        TargetApiAdapter._parse_set_cookie(
+            "TLD=4; Domain=com; Path=/", "login.example.com", "/auth"
+        )
+        is None
+    )
+    assert (
+        TargetApiAdapter._parse_set_cookie(
+            "IP=5; Domain=127.0.0.1; Path=/", "127.0.0.1", "/auth"
+        )
+        is None
+    )
+
+
+def test_set_cookie_cross_site_domain_is_not_stored_in_bridge_pool() -> None:
+    """P3：_sync_bridge_cookies 对恶意 Domain 直接丢弃，不去污染桥接池。"""
+    env = _single_hop_env()
+    adapter = TargetApiAdapter(env)
+    response = httpx.Response(
+        200,
+        headers=[
+            ("set-cookie", "EVIL=1; Domain=evil.com; Path=/"),
+            ("set-cookie", "WIDE=2; Domain=.example.com; Path=/"),
+        ],
+        request=httpx.Request("GET", "https://login.example.com/auth"),
+    )
+    adapter._sync_bridge_cookies(response)
+    assert "EVIL" not in adapter._bridge_cookies
+    assert "WIDE" in adapter._bridge_cookies
+
+
+def test_set_cookie_huge_max_age_does_not_overflow() -> None:
+    """P3：超大 Max-Age 必须安全封顶，不得抛 OverflowError 中断执行。"""
+    parsed = TargetApiAdapter._parse_set_cookie(
+        "HUGE=1; Max-Age=99999999999999999999; Path=/",
+        "login.example.com",
+        "/auth",
+    )
+    assert parsed is not None
+    _, entry, delete = parsed
+    assert delete is False
+    assert entry["expires"] is not None
+    assert entry["expires"].year == 9999

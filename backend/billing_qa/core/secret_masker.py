@@ -38,6 +38,12 @@ SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
 
 #: 需要按「完整单词」识别的敏感键名（避免 ``auth`` 误杀 ``author``、``authorization_type``
 #: 之外的正常字段；``authCode`` / ``auth_code`` 会先拆成 ``auth`` + ``code`` 再命中）。
+#:
+#: P3 边界说明（SEC-03）：``sessionId`` 与 ``access`` 刻意保留在敏感集合内。
+#: 前者在账务代理/网关场景等价于会话凭据，后者是 OAuth/网关 ``access`` 令牌的
+#: 常见键名；``test_secret_masker.py`` 已将两者作为回归契约。反向边界由
+#: ``NON_SENSITIVE_KEY_EXACT`` 精确放行 ``accessibility`` / ``access_type`` /
+#: ``access_mode`` / ``session_sync`` 等业务字段，避免可读性损失扩大。
 SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
     {
         "auth",

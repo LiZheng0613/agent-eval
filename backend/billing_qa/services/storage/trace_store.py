@@ -871,7 +871,11 @@ class TraceFileStore:
                 is_journal = path.name.endswith(JOURNAL_SUFFIX)
                 if is_journal and not include_journals:
                     continue
-                if path.name.endswith(TRACE_SUFFIX) or path.name.startswith(".tmp."):
+                if (
+                    path.name.endswith(TRACE_SUFFIX)
+                    or path.name.startswith(".tmp.")
+                    or path.name.endswith(SECRETS_SUFFIX)
+                ):
                     yield path
 
     @classmethod
@@ -1010,16 +1014,27 @@ class TraceFileStore:
                     trace_ref,
                 )
         if not targets:
-            name = f"exec_{int(execution_id)}{TRACE_SUFFIX}"
+            names = (
+                f"exec_{int(execution_id)}{TRACE_SUFFIX}",
+                f"exec_{int(execution_id)}{SECRETS_SUFFIX}",
+            )
             for root in self._project_roots(
                 project_id, domain_code=domain_code, stage=stage
             ):
                 if not root.exists():
                     continue
-                with contextlib.suppress(OSError):
-                    targets.extend(root.rglob(name))
+                for name in names:
+                    with contextlib.suppress(OSError):
+                        targets.extend(root.rglob(name))
         removed = 0
-        for path in set(targets):
+        unique_targets = set(targets)
+        trace_targets = [
+            path for path in unique_targets if path.name.endswith(TRACE_SUFFIX)
+        ]
+        other_targets = [
+            path for path in unique_targets if not path.name.endswith(TRACE_SUFFIX)
+        ]
+        for path in trace_targets:
             if self._unlink_sync(path):
                 removed += 1
             else:
@@ -1031,6 +1046,13 @@ class TraceFileStore:
                         journal.unlink()
                         journal_removed = True
                 removed += 1 if journal_removed else 0
+        # P3：trace_ref 缺失时单独扫到的 .secrets.enc 旁路文件也必须清理。
+        for path in other_targets:
+            if not path.exists():
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink()
+                removed += 1
         if removed:
             logger.info(
                 "接管清场已重置冷盘 Trace execution=%s task=%s files=%d",
@@ -1041,9 +1063,20 @@ class TraceFileStore:
         return removed
 
     @staticmethod
+    def _secrets_path_for_trace(path: Path) -> Path | None:
+        """由主轨迹路径推导同级 ``.secrets.enc`` 旁路文件路径。"""
+        if not path.name.endswith(TRACE_SUFFIX):
+            return None
+        return path.with_name(f"{path.name[: -len(TRACE_SUFFIX)]}{SECRETS_SUFFIX}")
+
+    @staticmethod
     def _unlink_sync(path: Path) -> bool:
-        # 主文件与追加式 journal 一并删除（幂等）
-        TraceFileStore._journal_path(path).unlink(missing_ok=True)
+        # 主文件与追加式 journal 一并删除（幂等）；P3：运行期密钥旁路文件同生共死。
+        if path.name.endswith(TRACE_SUFFIX):
+            TraceFileStore._journal_path(path).unlink(missing_ok=True)
+            secrets = TraceFileStore._secrets_path_for_trace(path)
+            if secrets is not None:
+                secrets.unlink(missing_ok=True)
         try:
             path.unlink()
             return True

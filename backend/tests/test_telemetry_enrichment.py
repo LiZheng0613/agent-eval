@@ -6,7 +6,8 @@ import asyncio
 import json
 import time
 import uuid
-from typing import Any, ClassVar
+from types import SimpleNamespace
+from typing import Any, ClassVar, Self
 
 import httpx
 import pytest
@@ -52,6 +53,9 @@ from billing_qa.services.telemetry.scheduler import (
     _commit_result,
     run_telemetry_backfill,
 )
+
+# 记录真实收口实现：部分测试夹具会 patch _complete 跳过裁判，需要还原以覆盖收口。
+_REAL_COMPLETE = CaseExecutor._complete
 
 
 # ---------------------------------------------------------------------- #
@@ -2097,3 +2101,390 @@ async def test_record_missing_case_error_writes_project_stage() -> None:
                 delete(CaseModel).where(CaseModel.id == missing_case_id)
             )
             await db.commit()
+
+# ---------------------------------------------------------------------- #
+# P1-04 / P1-06 终审阻断项：裁判/自检收口与静态模板字面量端到端脱敏
+# ---------------------------------------------------------------------- #
+async def _api_detail_and_raw(project_id: int, execution_id: int) -> tuple[Any, Any]:
+    """通过真实 ASGI API 读取执行详情与 /raw（管理员 + 项目头）。"""
+    from billing_qa.main import app
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://t/api/v1", timeout=30
+    ) as client:
+        login = await client.post(
+            "/auth/login", json={"username": "admin", "password": "admin123"}
+        )
+        assert login.status_code == 200, login.text
+        headers = {
+            "Authorization": f"Bearer {login.json()['access_token']}",
+            "X-Project-Id": str(project_id),
+        }
+        detail = await client.get(f"/executions/{execution_id}", headers=headers)
+        raw = await client.get(f"/executions/{execution_id}/raw", headers=headers)
+    return detail, raw
+
+
+async def test_p1_04_judge_and_self_check_redacted_before_persist_and_api(
+    monkeypatch, stack
+) -> None:
+    """P1-04：真实裁判 + 自检回显运行期 Token/静态模板 Secret，全字段落库与 API 零明文。"""
+    import billing_qa.services.engine.judge as judge_module
+
+    runtime_token = "RUNTIME-JUDGE-SELFCHECK-TOK-7788"
+    header_secret = "HEADER-STATIC-JUDGE-SECRET-9191"
+    cookie_secret = "COOKIE-STATIC-JUDGE-SECRET-8181"
+    self_check_echo = "SELF-CHECK-CONCLUSION-ECHO-3131"
+
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+    )
+
+    def chat(payload: dict[str, Any], app: MockApp) -> tuple[int, dict[str, Any]]:
+        count = app.calls.get("/chat", 0)
+        if count <= 1:
+            answer = (
+                f"answer includes {runtime_token} / {header_secret} / {cookie_secret}"
+            )
+        else:
+            answer = (
+                "self-check conclusion echoes "
+                f"{runtime_token} / {header_secret} / {cookie_secret} / {self_check_echo}"
+            )
+        return 200, {"answer": answer, "sessionId": "s-judge"}
+
+    stack["target"].routes["/chat"] = chat
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.headers_template = {
+            "Authorization": f"Bearer {header_secret}",
+            "Content-Type": "application/json",
+        }
+        env.cookies_template = {"sid": cookie_secret}
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {"auth_token": {"source": "body", "expr": "$.data.token"}},
+                "forward_cookies_across_hosts": False,
+            }
+        ]
+        await db.commit()
+
+    captured_prompts: list[str] = []
+
+    class _EchoJudgeClient:
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+        async def chat(self, messages: list[dict[str, str]], **_kwargs: Any) -> Any:
+            prompt = "\n".join(str(item.get("content") or "") for item in messages)
+            captured_prompts.append(prompt)
+            payload = {
+                "pass": False,
+                "total_score": 0,
+                "dimension_scores": {
+                    "data_accuracy": 0,
+                    "logic_consistency": 0,
+                    "goal_completion": 0,
+                    "tone_clarity": 0,
+                },
+                "error_tags": ["数据错误"],
+                # 故意回显目标回答中的凭据，证明确实由收口/结果脱敏兜底
+                "reason": (
+                    "裁判引用目标回答："
+                    f"{runtime_token} / {header_secret} / {cookie_secret}"
+                ),
+            }
+            return SimpleNamespace(
+                content=json.dumps(payload, ensure_ascii=False),
+                prompt_tokens=11,
+                completion_tokens=7,
+                latency_ms=1.0,
+            )
+
+    monkeypatch.setattr(judge_module, "LLMClient", _EchoJudgeClient)
+    monkeypatch.setattr(CaseExecutor, "_complete", _REAL_COMPLETE)
+
+    async def fake_load(db, snapshot, default_environment_id=None):
+        env_id = default_environment_id or snapshot.get("environment_id")
+        env = (
+            await db.execute(
+                select(Environment)
+                .options(selectinload(Environment.variables))
+                .where(Environment.id == env_id)
+            )
+        ).scalar_one()
+        from billing_qa.services.adapter.target_api import EnvContext
+
+        return ExecutionContext(
+            env=EnvContext.from_orm(env),
+            simulator_model=None,
+            judge_models=[
+                SimpleNamespace(id=None, name="judge-echo", model_name="mock/judge")
+            ],
+            simulator_prompt="",
+            simulator_prompt_version=None,
+            judge_prompt=(
+                "评估对话：\n{{chat_history}}\n预期：{{expected_answer}}\n只输出 JSON"
+            ),
+            judge_prompt_version=1,
+            judge_strategy="AVG",
+            pass_threshold=60.0,
+            self_check_prompt=(
+                "请自检：\n{{final_answer}}\n裁判理由：{{judge_reasons}}\n说明原因"
+            ),
+            self_check_template_code="SELF_CHECK_DEFAULT",
+        )
+
+    monkeypatch.setattr(
+        "billing_qa.services.engine.executor.load_execution_context", fake_load
+    )
+
+    execution_id = await CaseExecutor().execute(
+        case_id=created["case_id"],
+        case_version=created["version"],
+        snapshot={
+            "case_type": "SINGLE",
+            "query": "本月账单是多少",
+            "environment_id": created["env_id"],
+            "grading_mode": "LEGACY",
+        },
+        source="DEBUG",
+        enable_self_check=True,
+    )
+    try:
+        assert captured_prompts, "裁判模型必须被真实调用"
+        prompt_dump = "\n".join(captured_prompts)
+        for secret in (runtime_token, header_secret, cookie_secret):
+            assert secret not in prompt_dump, "裁判 Prompt 源头仍泄漏"
+
+        async with open_bypass_session() as db:
+            rec = (
+                await db.execute(
+                    select(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .options(
+                        selectinload(ExecutionRecord.turns),
+                        selectinload(ExecutionRecord.judges),
+                    )
+                )
+            ).scalar_one()
+            assert rec.self_check and rec.self_check.get("status") == "DONE"
+            assert rec.judges
+            for secret in (runtime_token, header_secret, cookie_secret):
+                assert secret not in json.dumps(
+                    rec.judge_result, ensure_ascii=False
+                )
+                assert secret not in json.dumps(rec.self_check, ensure_ascii=False)
+                for judge in rec.judges:
+                    assert secret not in (judge.judge_prompt or "")
+                    assert secret not in (judge.reason or "")
+                    assert secret not in json.dumps(
+                        judge.raw_response, ensure_ascii=False
+                    )
+                assert secret not in (rec.turns[0].final_answer or "")
+            self_check = rec.self_check
+            for field in ("prompt", "conclusion", "request_payload", "response_raw"):
+                assert secret not in json.dumps(
+                    self_check.get(field), ensure_ascii=False
+                )
+            assert "self-check conclusion echoes" in self_check["conclusion"]
+            raw_trace = await trace_store.read_execution_trace(
+                project_id=int(rec.project_id), ref=rec.trace_blob_ref
+            )
+        cold_dump = json.dumps(raw_trace, ensure_ascii=False)
+        for secret in (runtime_token, header_secret, cookie_secret):
+            assert secret not in cold_dump
+
+        detail, raw = await _api_detail_and_raw(int(rec.project_id), execution_id)
+        assert detail.status_code == 200, detail.text
+        assert raw.status_code == 200, raw.text
+        for secret in (runtime_token, header_secret, cookie_secret):
+            assert secret not in detail.text
+            assert secret not in raw.text
+        detail_json = detail.json()
+        assert detail_json["self_check"]["conclusion"]
+        assert detail_json["judges"][0]["judge_prompt"]
+        assert raw.json()["judges"][0]["prompt"]
+        assert "answer includes" in json.dumps(
+            raw.json()["turns"], ensure_ascii=False
+        )
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_p1_06_static_template_and_auth_literals_redacted_end_to_end(
+    stack,
+) -> None:
+    """P1-06：headers/cookies/pre_hooks/basic/mTLS 静态字面量回显在 Trace/错误/API 零明文。"""
+    from billing_qa.core.crypto import encrypt_value
+    from billing_qa.core.event_bus import event_bus
+
+    header_secret = "HEADER-STATIC-LITERAL-9191"
+    cookie_secret = "COOKIE-STATIC-LITERAL-8181"
+    hook_cookie = "HOOK-COOKIE-STATIC-7171"
+    basic_pass = "BASIC-AUTH-PASS-6161"
+    mtls_pass = "MTLS-KEY-PASS-5151"
+    echo_text = (
+        f"hdr={header_secret} cookie={cookie_secret} hook={hook_cookie} "
+        f"basic={basic_pass} mtls={mtls_pass}"
+    )
+
+    stack["target"].routes["/chat"] = lambda _p, _s: (
+        200,
+        {"answer": f"回显静态凭据：{echo_text}", "sessionId": "s-static"},
+    )
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.headers_template = {
+            "Authorization": f"Bearer {header_secret}",
+            "Content-Type": "application/json",
+        }
+        env.cookies_template = {"sid": cookie_secret}
+        env.pre_hooks = [
+            {
+                "step_id": "disabled-hook",
+                "enabled": False,
+                "method": "POST",
+                "path": "/login",
+                "cookies": {"hook_sid": hook_cookie},
+            }
+        ]
+        env.basic_auth = {
+            "username": "u_static",
+            "password_encrypted": encrypt_value(basic_pass),
+        }
+        env.mtls = {"key_password_encrypted": encrypt_value(mtls_pass)}
+        await db.commit()
+
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        from billing_qa.services.adapter.target_api import EnvContext
+
+        runtime_secret_values = EnvContext.from_orm(env).secret_values  # type: ignore[arg-type]
+        for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
+            assert secret in runtime_secret_values, f"静态字面量未进入执行脱敏集合: {secret}"
+
+    queues: list[asyncio.Queue[dict[str, Any]]] = []
+
+    async def on_started(execution_id: int) -> None:
+        queues.append(await event_bus.subscribe_execution(execution_id))
+
+    execution_ids: list[int] = []
+    try:
+        success_id = await CaseExecutor().execute(
+            case_id=created["case_id"],
+            case_version=created["version"],
+            snapshot={
+                "case_type": "SINGLE",
+                "query": "本月账单是多少",
+                "environment_id": created["env_id"],
+                "grading_mode": "LEGACY",
+            },
+            source="DEBUG",
+            on_started=on_started,
+        )
+        execution_ids.append(success_id)
+
+        async with open_bypass_session() as db:
+            rec = (
+                await db.execute(
+                    select(ExecutionRecord)
+                    .where(ExecutionRecord.id == success_id)
+                    .options(selectinload(ExecutionRecord.turns))
+                )
+            ).scalar_one()
+            answer = rec.turns[0].final_answer or ""
+            for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
+                assert secret not in answer
+            assert "回显静态凭据" in answer
+            raw_trace = await trace_store.read_execution_trace(
+                project_id=int(rec.project_id), ref=rec.trace_blob_ref
+            )
+        cold_dump = json.dumps(raw_trace, ensure_ascii=False)
+        for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
+            assert secret not in cold_dump
+
+        detail, raw = await _api_detail_and_raw(int(rec.project_id), success_id)
+        assert detail.status_code == 200, detail.text
+        assert raw.status_code == 200, raw.text
+        for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
+            assert secret not in detail.text
+            assert secret not in raw.text
+
+        # 401 错误体回显同样必须脱敏（PG error_message + status SSE）。
+        stack["target"].routes["/chat"] = lambda _p, _s: (
+            401,
+            {"error": f"unauthorized echo={echo_text}"},
+        )
+        failed_id = await CaseExecutor().execute(
+            case_id=created["case_id"],
+            case_version=created["version"],
+            snapshot={
+                "case_type": "SINGLE",
+                "query": "本月账单是多少",
+                "environment_id": created["env_id"],
+                "grading_mode": "LEGACY",
+            },
+            source="DEBUG",
+            on_started=on_started,
+        )
+        execution_ids.append(failed_id)
+        async with open_bypass_session() as db:
+            failed = await db.get(ExecutionRecord, failed_id)
+            assert failed is not None
+            assert failed.status == "ERROR"
+            for secret in (
+                header_secret,
+                cookie_secret,
+                hook_cookie,
+                basic_pass,
+                mtls_pass,
+            ):
+                assert secret not in (failed.error_message or "")
+
+        events = [payload for queue in queues for payload in _event_payloads(queue)]
+        status_events = [event for event in events if event.get("type") == "status"]
+        assert status_events
+        status_dump = json.dumps(status_events, ensure_ascii=False)
+        for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
+            assert secret not in status_dump
+
+        turn_events = [event for event in events if event.get("type") == "turn"]
+        assert turn_events
+        turn_dump = json.dumps(turn_events, ensure_ascii=False)
+        for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
+            assert secret not in turn_dump
+    finally:
+        import contextlib
+
+        for queue in queues:
+            for execution_id in execution_ids:
+                with contextlib.suppress(Exception):
+                    await event_bus.unsubscribe_execution(execution_id, queue)
+        for execution_id in execution_ids:
+            await _cleanup_stack(created, execution_id)

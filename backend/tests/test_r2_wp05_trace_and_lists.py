@@ -404,3 +404,106 @@ def test_frontend_copy_fetches_task_detail_instead_of_list_case_ids() -> None:
     assert "copySource.value = task\n" not in source
     api_source = (REPO_ROOT / "frontend" / "src" / "api" / "index.ts").read_text(encoding="utf-8")
     assert "include_case_ids?: boolean" in api_source
+
+
+async def test_delete_execution_trace_removes_secrets_bypass_file() -> None:
+    """P3：删除单份执行轨迹时同步清理同级 .secrets.enc 旁路文件。"""
+    project_id, execution_id = 4210, 20
+    ref = await trace_store.write_turn_payload(
+        project_id=project_id,
+        execution_id=execution_id,
+        task_id=None,
+        turn_index=1,
+        payload=_payload(),
+    )
+    await trace_store.write_execution_secrets(
+        project_id=project_id, ref=ref.ref, values={"RUNTIME-DELETE-SECRET"}
+    )
+    main_path = trace_store.root / ref.ref
+    secrets_path = trace_store._secrets_path(ref.ref, project_id)
+    assert main_path.exists() and secrets_path.exists()
+    assert (
+        await trace_store.delete_execution_trace(project_id=project_id, ref=ref.ref)
+        is True
+    )
+    assert not main_path.exists()
+    assert not secrets_path.exists()
+
+
+async def test_reset_execution_trace_removes_secrets_bypass_file() -> None:
+    """P3：接管清场 reset 时同步清理 .secrets.enc（含 trace_ref 缺失的扫描路径）。"""
+    project_id, execution_id = 4211, 21
+    ref = await trace_store.write_turn_payload(
+        project_id=project_id,
+        execution_id=execution_id,
+        task_id=None,
+        turn_index=1,
+        payload=_payload(),
+    )
+    await trace_store.write_execution_secrets(
+        project_id=project_id, ref=ref.ref, values={"RUNTIME-RESET-SECRET"}
+    )
+    main_path = trace_store.root / ref.ref
+    secrets_path = trace_store._secrets_path(ref.ref, project_id)
+    assert main_path.exists() and secrets_path.exists()
+
+    removed = await trace_store.reset_execution_trace(
+        project_id=project_id,
+        execution_id=execution_id,
+        trace_ref=ref.ref,
+    )
+    assert removed >= 1
+    assert not main_path.exists()
+    assert not secrets_path.exists()
+
+    # trace_ref 缺失时按项目扫描也必须覆盖旁路文件
+    ref2 = await trace_store.write_turn_payload(
+        project_id=project_id,
+        execution_id=execution_id,
+        task_id=None,
+        turn_index=2,
+        payload=_payload(),
+    )
+    await trace_store.write_execution_secrets(
+        project_id=project_id, ref=ref2.ref, values={"RUNTIME-RESET-SECRET-2"}
+    )
+    main2 = trace_store.root / ref2.ref
+    secrets2 = trace_store._secrets_path(ref2.ref, project_id)
+    assert main2.exists() and secrets2.exists()
+    await trace_store.reset_execution_trace(
+        project_id=project_id, execution_id=execution_id, trace_ref=None
+    )
+    assert not main2.exists()
+    assert not secrets2.exists()
+
+
+async def test_expired_cleanup_counts_and_removes_secrets_bypass_file() -> None:
+    """P3：TTL 统计与清理口径一致（.secrets.enc 也计数并删除）。"""
+    project_id, execution_id = 4212, 22
+    ref = await trace_store.write_turn_payload(
+        project_id=project_id,
+        execution_id=execution_id,
+        task_id=None,
+        turn_index=1,
+        payload=_payload(),
+    )
+    await trace_store.write_execution_secrets(
+        project_id=project_id, ref=ref.ref, values={"RUNTIME-TTL-SECRET"}
+    )
+    main_path = trace_store.root / ref.ref
+    secrets_path = trace_store._secrets_path(ref.ref, project_id)
+    old = time.time() - 40 * 24 * 3600
+    for path in (main_path, secrets_path):
+        os.utime(path, (old, old))
+    assert (
+        await trace_store.count_expired(
+            project_id=project_id, cutoff=datetime.now()
+        )
+        == 2
+    )
+    removed = await trace_store.delete_expired(
+        project_id=project_id, cutoff=datetime.now()
+    )
+    assert removed == 2
+    assert not main_path.exists()
+    assert not secrets_path.exists()
