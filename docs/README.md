@@ -26,6 +26,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `ARCH-004` | [`004-data-retention-and-cleanup.md`](architecture/004-data-retention-and-cleanup.md) | Accepted | Trace（14 天）、执行记录与任务（30 天）及个人环境自动归档的保留期与异步清理架构 |
 | `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与轻量单机 K8s 快速上云基线（探针/摘流/JSON 日志/极简清单） |
 | `ARCH-006` | [`006-auth-pipeline-and-telemetry-extensibility.md`](architecture/006-auth-pipeline-and-telemetry-extensibility.md) | Proposed | 多步仿真鉴权链（每执行全隔离、不复用 Token）、双向 Cookie 注入与可插拔外部运行底座（`TelemetryProvider` SPI / 声明式采集器）调用链异步回填架构 |
+| `ARCH-007` | [`007-notification-subscriptions-and-agent-loop.md`](architecture/007-notification-subscriptions-and-agent-loop.md) | Proposed | 可插拔通知订阅矩阵（默认 WebSocket + `GENERIC_WEBHOOK` + 三层 SPI 扩展）、个人中心自主开关与勾选控制面、及移动端外部 Agent MCP 闭环补齐架构 |
 
 ---
 
@@ -41,6 +42,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `GUIDE-004` | [`004-standalone-deployment.md`](guides/004-standalone-deployment.md) | 无 Docker 环境单机 Linux 部署备选方案（systemd + Nginx + 备份恢复） |
 | `GUIDE-005` | [`005-demo-dataset.md`](guides/005-demo-dataset.md) | 内置电信计费问账演示数据集：Mock 服务、环境绑定、用例清单与历史任务构造 |
 | `GUIDE-006` | [`006-telemetry-provider-custom-guide.md`](guides/006-telemetry-provider-custom-guide.md) | 外部运行底座 Trace 回填定制：`GENERIC_HTTP` 声明式字段字典、Python SPI 插件模板、安全红线与录制样本单测 |
+| `GUIDE-007` | [`007-notification-channel-custom-guide.md`](guides/007-notification-channel-custom-guide.md) | 外部通知通道与订阅规则定制：`GENERIC_WEBHOOK` 配置字典、Python SPI 插件/事件/条件模板、WS + MCP 集成规范与安全红线 |
 
 ---
 
