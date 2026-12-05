@@ -2,7 +2,7 @@
 doc_id: ARCH-005
 title: 底层技术栈升级、精准多租户读缓存、多 Worker 加固与云原生高可用架构设计
 status: Proposed
-version: 1.2.0
+version: 1.2.1
 created: 2026-12-05
 updated: 2026-12-05
 scope: Infrastructure / PostgreSQL 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8 / Read Cache / Multi-Worker Queue / Cloud-Native K8s HA
@@ -106,7 +106,7 @@ flowchart TB
    - 自 PostgreSQL 18 官方 Docker 镜像起，数据目录改由 `PGDATA=/var/lib/postgresql/18/docker` 管理，**卷挂载点必须从旧的 `pg_data:/var/lib/postgresql/data` 改为 `pg_data:/var/lib/postgresql`**（同步更新 `docker-compose.yml` 与 `GUIDE-003`）。
 2. **启用 PG 18 原生特性**：
    - 默认受益于 PG 18 原生异步 I/O（`io_method=worker`，容器默认生效，无需特权 `CAP_SYS_ADMIN`/`io_uring` 即可与 `cap_drop: ALL` 完美共存）与默认开启的数据页校验和（`data_checksums=on`）；
-   - 新写入 `ExecutionRecord.trace_uid` 统一采用时间有序 **UUIDv7**（PG 18 原生 `uuidv7()` 或 Python 3.14 `uuid.uuid7()`，仍存 `String(36)`，零 Schema 变更，消除随机 UUIDv4 带来的 B-Tree 页分裂）。
+   - 新写入 `ExecutionRecord.trace_uid` 统一由应用侧 Python 3.14 标准库 `uuid.uuid7()` 生成（替代 [`executor.py`](../../backend/billing_qa/services/engine/executor.py)、[`queue.py`](../../backend/billing_qa/services/engine/queue.py)、[`scheduler.py`](../../backend/billing_qa/services/engine/scheduler.py) 现有随机 `uuid.uuid4()`，仍存 `String(36)`，零 Schema 变更，消除随机 UUIDv4 带来的 B-Tree 页分裂；不使用 PG 18 SQL `uuidv7()` 默认表达式，从而保持本地开发/CI PG 16 与生产 PG 18 双环境 100% 一致）。
 3. **双角色与 RLS 校验**：
    - `db-init` 照常执行 `alembic upgrade head` 并幂等初始化表所有者 `billingqa` 与低权限运行时账号 `billingqa_app`（`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`）；
    - 应用启动期 `verify_rls_runtime_role()` 熔断检查与 `test_tenant_isolation.py` 真实 PG 18 RLS 回归全量通过。
@@ -117,8 +117,8 @@ flowchart TB
 
 在 [`docker-compose.yml`](../../docker-compose.yml) 与 [`deploy/compose/docker-compose.prod.yml`](../../deploy/compose/docker-compose.prod.yml) 中：
 
-- **保持服务键名为 `redis`**（确保与 `deploy/scripts/release.sh`、`deploy/compose/docker-compose.external-db.yml`、`backup-db.sh` 100% 向后兼容），镜像改为变量可配：`CACHE_IMAGE=${CACHE_IMAGE:-valkey/valkey:9-alpine}`（兼容企业内部采用外部托管 Redis 8 或 Valkey）；
-- 启动命令保持 AOF 持久化与强口令检查：`valkey-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"`；
+- **保持服务键名为 `redis` 与数据卷 `redis_data`**（确保与 `deploy/scripts/release.sh`、`deploy/compose/docker-compose.external-db.yml`、`backup-db.sh` 100% 向后兼容），镜像改为变量可配：`CACHE_IMAGE=${CACHE_IMAGE:-valkey/valkey:9-alpine}`（兼容企业内部采用外部托管 Redis 8 或 Valkey）；
+- 在 `docker-compose.yml` 与 `deploy/compose/docker-compose.prod.yml` 两处同步将启动命令保持 AOF 持久化与强口令检查：`valkey-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$${REDISCLI_AUTH}"`；
 - 健康检查切换为 `valkey-cli ping`，并在 CI 中针对真实 Valkey 9 容器执行 `control_store.py` 全部 Lua 脚本（含新增 `_AVAILABLE_SLOTS_SCRIPT`）原子性回归。
 
 ---
@@ -130,8 +130,8 @@ flowchart TB
 | 红线维度 | 强制规范 |
 | :--- | :--- |
 | **零新增中间件** | 缓存客户端直接复用 `control_store` 维护的 Valkey/Redis 连接池，不新增第二套外部存储。 |
-| **强租户命名空间** | 业务缓存 Key **必须显式嵌入 `p_{project_id}` 或 `d_{domain_id}`**；严禁无租户前缀的全局业务 Key。 |
-| **零明文密钥落缓存** | `ModelConfig.api_key_encrypted`、`DataSource.auth_config_encrypted`、`EnvironmentVariable` 敏感值**严禁以明文形式写入缓存**；L2 缓存仅存脱敏/密文态元数据，真正发起调用前才在内存中由 `decrypt_secret()` 解密。 |
+| **强租户命名空间** | 业务缓存 Key **必须显式嵌入 `p_{project_id}` 或 `d_{domain_id}`**（仅跨项目按用户视角聚合的 `domains_overview` 强制嵌入 `u_{user_id}` 并附带成员权限 Epoch，禁止无租户/无用户归属的全局业务 Key）。 |
+| **零明文密钥落缓存** | `ModelConfig.api_key_encrypted` / `ModelConfig.serve_password_encrypted`、`DataSource.auth_config`（应用层加密字典）、`EnvironmentVariable.value_encrypted` / `Environment.basic_auth` 敏感字段**严禁以明文形式写入缓存**；L2 缓存仅存脱敏/密文态标量字段，真正发起调用前才在内存中由 `decrypt_secret()` 解密。 |
 | **不绕过安全校验** | 缓存层仅替代只读 DB 查询，**绝不跳过** `token_version` 核验、JWT JTI 黑名单、PAT 实时吊销状态或 `assert_environment_access()` 对象级守卫。 |
 | **Fail-Open 降级** | 读缓存遇 Valkey/Redis 瞬断、超时或反序列化异常时，记录 `cache_error` 计数并**透明回源 PG**，绝不因缓存故障导致业务请求 500；写后失效失败时依赖短 TTL 自动收敛。 |
 | **O(1) Epoch 失效** | 严禁在生产调用 `KEYS *` 或全量 `SCAN` 删缓存！采用**轻量版本号（Epoch Counter）拼接进 Key**，变更时仅执行一次 `INCR` 即可令整组关联缓存 O(1) 瞬间失效。 |
@@ -202,19 +202,21 @@ class ReadCache:
   - `ea_plat = get_epoch("l2", "platform")`
   - `ea_dom = get_epoch("l2_d", domain_id)`
   - `ea_prj = get_epoch("l2_p", project_id)`
-- **Cache Key**：`{prefix}cache:l2:{asset_kind}:p{project_id}:d{domain_id}:v{ea_plat}.{ea_dom}.{ea_prj}:{code}`
+- **Cache Key**：`{prefix}cache:l2:{asset_kind}:p{project_id}:d{domain_id}:a{int(active_only)}:v{ea_plat}.{ea_dom}.{ea_prj}:{code}`（`resolve_default_prompt_by_type` 使用 `:default:{template_type}:a{int(active_only)}`）。
 - **TTL**：`120s`（`CACHE_ASSET_TTL_SECONDS`）
-- **安全约束**：仅缓存轻量 DTO / 密文字段引用；对 `ModelConfig` 与 `DataSource`，严禁把解密后的 API Key 或密码写入缓存；资产 `POST/PUT/DELETE/Fork/Publish/Rollback` 提交成功后，按目标作用域精确 `bump_epoch("l2_p", pid)` / `bump_epoch("l2_d", did)` / `bump_epoch("l2", "platform")`。
+- **ORM 返回契约与安全约束**：上述三个解析函数均返回 SQLAlchemy `AssetT` 模型实例（调用方直接读取 `.id` / `.code` / `.is_active` / `.template_type` / `.role` 等属性）。Valkey 仅存储脱敏/密文态**纯标量字段字典 JSON**（对 `ModelConfig` 与 `DataSource`，严禁写入解密后明文 API Key/密码；如 `PromptTemplate.versions` 等 `selectin` 关联关系不进入缓存），命中时在 `asset_scope.py` 中重构为只读非持久化的 `AssetT` 实体对象，绝不触发额外懒加载。资产在 `models.py` / `prompts.py` / `calibers.py` / `capabilities.py` / `asset_collaboration_routes.py` 完成 `POST/PUT/DELETE/Fork/Publish/Rollback` 提交后，按目标作用域精确 `bump_epoch("l2_p", pid)` / `bump_epoch("l2_d", did)` / `bump_epoch("l2", "platform")`。
 
 #### 域 3：统计大盘与多领域总览聚合缓存
 
-- **切入点**：
-  - [`api/v1/stats.py`](../../backend/billing_qa/api/v1/stats.py)：`GET /stats/overview`、`GET /stats/facts`、`GET /stats/datasets`；
-  - `GET /executions/pass-rate`；
-  - `GET /workspaces/domains/overview`（多领域主管总览）。
-- **Cache Key**：`{prefix}cache:stats:p{project_id}:v{es}:{endpoint}:{sha256(normalized_query)[:16]}`（时间窗 `since/until` 若为默认动态窗口，按分钟级对齐截断以提升命中率）。
-- **TTL**：`30s`（`CACHE_STATS_TTL_SECONDS`）+ `singleflight=True`。
-- **主动失效钩子**：`queue.py:finalize_task()`、`executor.py:_finalize()`（仅非 `SANDBOX` 正式执行）、`maintenance/cleanup.py` 清理完成时调用 `bump_epoch("stats_p", project_id)`。
+- **项目级统计大盘（`p{project_id}` 隔离）**：
+  - 切入点：[`api/v1/stats.py`](../../backend/billing_qa/api/v1/stats.py)（`GET /stats/overview`、`GET /stats/facts`、`GET /stats/datasets`）与 [`api/v1/executions.py`](../../backend/billing_qa/api/v1/executions.py)（`GET /executions/pass-rate`）；
+  - Cache Key：`{prefix}cache:stats:p{project_id}:v{es}:{endpoint}:{sha256(normalized_query)[:16]}`（默认动态时间窗 `since/until` 按分钟级截断对齐，提升命中率）；
+  - TTL：`30s`（`CACHE_STATS_TTL_SECONDS`）+ `singleflight=True`；
+  - 主动失效：`queue.py:finalize_task()`、`executor.py:_finalize()`（仅非 `SANDBOX` 正式执行）、`maintenance/cleanup.py` 完成清理时触发 `bump_epoch("stats_p", project_id)`（新增/软删用例也同步递增）。
+- **用户级多领域总览（严格按用户权限集合隔离，严禁跨用户共享）**：
+  - 切入点：[`api/v1/workspaces.py`](../../backend/billing_qa/api/v1/workspaces.py#L971)（`GET /workspaces/domains/overview`）；因该接口无单一 `project_id` 且内部依据 `can_manage_members` 条件展示 `pending_requests`（`ProjectJoinRequest`），**严禁写入 `p{project_id}` 通用统计键**；
+  - Cache Key：`{prefix}cache:domains_overview:u{user_id}:v{eu}.{er}.{eo}`（其中 `eu = get_epoch("u", user_id)`、`er = get_epoch("roles", "global")`、`eo = get_epoch("overview", "global")`）；
+  - TTL：`15s~30s` + `singleflight=True`；域/项目启停、成员与入组审批、晋升审批（`CasePromotion`）、任务执行与用例增删改时调用 `bump_epoch("overview", "global")`。
 
 #### 域 4：Worker 进程内短周期只读微缓存（TTL `5s`）
 
@@ -255,7 +257,7 @@ sequenceDiagram
 
     Note over WB,PG: 3. Worker B 接管并清场（Fix-1）
     WB->>PG: CLAIM (status=RUNNING, worker=WB, reclaim_count=1, lease=+60s)
-    WB->>PG: _takeover_execution() 行锁内检测 reclaim_count > 0\n清空旧 TurnTrace / JudgeResult / FactResult 并重置冷盘 Trace
+    WB->>PG: _adopt_execution() 行锁内检测 reclaim_count > 0\n清空旧 TurnTrace / JudgeResult / FactResult 并重置冷盘主文件与 journal
     WB->>PG: 重新从 Turn 1 执行并落盘（带 Idempotency-Key）
 
     Note over WA,PG: 4. 即使 Worker A 假死苏醒（Fix-2 围栏阻断）
@@ -268,16 +270,16 @@ sequenceDiagram
 
 #### Fix-1（P0 · 数据正确性）：故障接管时原子清空残留旧轨迹与冷盘文件
 
-- **根因定位**：当前 [`executor.py` L1057–1110](../../backend/billing_qa/services/engine/executor.py#L1057-L1110) 接管被回收的 `ExecutionRecord` 时未清理历史子表；[`executor.py` L1279–1284](../../backend/billing_qa/services/engine/executor.py#L1279-L1284) 仅按单轮 `turn_index == turn_index` 删除替换。当旧 Worker 跑了 3 轮后崩溃、新 Worker 接管后 2 轮结束时，旧第 3 轮会永久残留在 `turn_trace` 与 `.json.zst` 冷文件中。
+- **根因定位**：当前 [`executor.py` L1036–1136](../../backend/billing_qa/services/engine/executor.py#L1036-L1136) 的 `_adopt_execution()` 接管被回收的 `ExecutionRecord` 时虽重写了快照，但未清理历史子表；[`executor.py` L1278–1283](../../backend/billing_qa/services/engine/executor.py#L1278-L1283) 仅按单轮 `turn_index == turn_index` 删除替换。当旧 Worker 跑了 3 轮后崩溃、新 Worker 接管后 2 轮结束时，旧第 3 轮会永久残留在 `turn_trace`。
 - **修改方案**：
-  1. 在 `CaseExecutor._takeover_execution()`（持有 `ExecutionRecord` `FOR UPDATE` 行锁且校验通过 `(claimed_by_worker_id, reclaim_count)` 围栏之后），**当 `int(record.reclaim_count or 0) > 0` 时**：
+  1. 在 `CaseExecutor._adopt_execution()`（持有 `ExecutionRecord` `FOR UPDATE` 行锁且校验通过 `(claimed_by_worker_id, expected_reclaim_count)` 围栏之后），**当 `int(record.reclaim_count or 0) > 0` 时**：
      - 同一事务内原子执行：
        - `DELETE FROM turn_trace WHERE execution_id = :id`
        - `DELETE FROM judge_result WHERE execution_id = :id`
        - `DELETE FROM fact_result WHERE execution_id = :id`
      - 清零历史执行汇总列：`turns_used = 0`、`total_score = None`、`pass_flag = None`、`termination_status = None`、`rule_result = None`、`judge_result = None`、`answer_grading = None`、`fact_results = None`、`self_check = None`、`diagnostics = None`、`trace_blob_ref = None`。
-  2. 在 [`services/storage/`](../../backend/billing_qa/services/storage) 增加 `reset_execution_trace(project_id, execution_id, ...)`，覆盖重建干净的空轨迹头，确保冷盘 `.json.zst` 同样不残留已死 Worker 的旧轮次帧。
-  3. 同步修正 `_takeover_execution()` 围栏校验：增加对调用方传入 `expected_reclaim_count` 的比对（若 `int(record.reclaim_count or 0) != expected_reclaim_count`，立即抛出 `LeaseLostError`），消除 `claim_batch` 到 `_takeover_execution` 之间极短窗口的代际错位。
+  2. 在 [`services/storage/`](../../backend/billing_qa/services/storage) 增加 `reset_execution_trace(project_id, execution_id, ...)`，显式删除并重置冷盘主轨迹（`.json.zst`）与增量日志（`.journal.json.zst`），同时兼容 `LOCAL_POSIX` 与 `S3_OBJECT` 双后端，确保即使开启 `trace_inline_fallback` 也不会在冷盘残留已死 Worker 的旧轮次帧。
+  3. 同步修正 `_adopt_execution()` 围栏校验：由 `queue.py:_run_claimed_case` → `scheduler` → `execute()` → `_adopt_execution()` 透传 `expected_reclaim_count`，并在 `FOR UPDATE` 锁内强制比对 `int(record.reclaim_count or 0) != int(expected_reclaim_count)`（失配立即回滚并抛出 `LeaseLostError`），消除 `claim_batch` 到 `_adopt_execution` 之间极短窗口的代际错位。
 
 #### Fix-2（P0 · 防同 ID 脑裂）：`renew_lease` 补全 `reclaim_count` 围栏 + 实例级唯一 `boot_id`
 
@@ -290,13 +292,13 @@ sequenceDiagram
      ) -> bool:
      ```
      在 `UPDATE execution_record ... WHERE` 中强制加入 `ExecutionRecord.reclaim_count == int(reclaim_count)`。
-  2. 在 [`worker_main.py`](../../backend/billing_qa/worker_main.py#L40-L43) 中，即便用户显式设置了静态环境变量 `WORKER_ID=bqb-worker-qa-1`，进程启动时也在内存中或心跳字段附加唯一启动后缀（如 `bqb-worker-qa-1#<6位hex>`，或在 `WORKER_ID` 未含启动标识时自动拼接），从根源杜绝「重启后同名容器冒充前世 Worker」的边界情况；同时确保 `ops_cli drain-old --keep-worker-id` 支持前缀/精确匹配兼容既有 `release.sh`。
+  2. 在 [`worker_main.py`](../../backend/billing_qa/worker_main.py#L40-L43) 中，即便用户显式设置了静态环境变量 `WORKER_ID=bqb-worker-qa-1`，进程启动时也附加唯一启动后缀（如 `bqb-worker-qa-1#<6位hex>`，若未含 `#` 自动拼接），从根源杜绝「重启后同名容器冒充前世 Worker」的边界情况；同时**必须同步兼容蓝绿发布链**：[`ops_cli.py`](../../backend/billing_qa/ops_cli.py) 的 `drain-old --keep-worker-id` / `drain --worker-id` 匹配规则升级为「精确匹配或前缀匹配 `k#`」，[`deploy/scripts/release.sh`](../../deploy/scripts/release.sh#L387-L399) 的 `wait_workers_registered` 剥离 `#<hex>` 后比对基础名（避免新 Worker 心跳等待超时或误将刚拉起的新 Worker 标为 `DRAINING`）。
 
 #### Fix-3（P1 · 消除多 Worker 软抢占写放大）：抢占前 Valkey 槽位余量预检 + 精准限额锁定
 
-- **根因定位**：[`queue.py` L980–1115](../../backend/billing_qa/services/engine/queue.py#L980-L1115) 在申请 Redis 并发槽位之前先锁定最多 `max(limit * 4, 8)` 行并提交为 `RUNNING`，槽位不足再回滚为 `QUEUED`。10+ Worker 争抢窄配额项目/环境时，产生大量无意义的 `QUEUED → RUNNING → QUEUED` 写放大与 PG MVCC 死元组。
+- **根因定位**：[`queue.py:claim_batch()` L887–1124](../../backend/billing_qa/services/engine/queue.py#L887-L1124)（临界区 `L980–1115`）在申请 Redis 并发槽位之前先锁定最多 `max(limit * 4, 8)` 行并提交为 `RUNNING`，槽位不足再回滚为 `QUEUED`。10+ Worker 争抢窄配额项目/环境时，产生大量无意义的 `QUEUED → RUNNING → QUEUED` 写放大与 PG MVCC 死元组。
 - **修改方案**：
-  1. 在 `control_store.py` 新增只读 Lua 脚本 `_AVAILABLE_SLOTS_SCRIPT`：
+  1. 在 `control_store.py` 新增只读 Lua 脚本 `_AVAILABLE_SLOTS_SCRIPT` 与 `available_concurrency_slots()`（本地无 Redis 降级模式同样按 `_local_slots` 剪除过期成员并返回精确余量；Redis 瞬断异常时保守返回 `None` 回退旧路径，绝不饿死队列）：
      ```lua
      -- 清理已过期成员并返回剩余可用槽位数，O(log N)
      local now = tonumber(ARGV[1])
@@ -368,7 +370,7 @@ flowchart TB
 #### 2. K8s 三分离探针与优雅摘流
 - `GET /health/live`（Liveness）：**仅校验进程事件循环存活**，绝不查 DB / Valkey，彻底杜绝依赖短暂抖动触发 K8s 雪崩重启全部 Pod；
 - `GET /health/ready`（Readiness）：校验 PG + Valkey 连通性且未处于 `shutting_down` 状态；收到 `SIGTERM` 时立即置 `shutting_down=True` 返回 `503`，配合 K8s `lifecycle.preStop: sleep 5` 完成 Ingress/Service Endpoints 摘流，再由 Uvicorn 排空在途请求；
-- `GET /health`：保留为完整诊断汇总接口，向后兼容既有脚本。
+- `GET /health`：严格保留现有轻量公开健康探针契约（`{"status": "ok"|"degraded", "redis_mode": ...}`），向后兼容 [`release.sh`](../../deploy/scripts/release.sh) 与 Docker `HEALTHCHECK`；严禁未鉴权暴露缓存命中率或存储配置详情（`P3-07`，深度诊断统一收口至 `GET /api/v1/ops/health`）。
 
 #### 3. 消除单点：`cron` 双副本热备 + `EventBus` 自动重连
 - **`cron` 双副本主备热活**：[`cron_main.py`](../../backend/billing_qa/cron_main.py) 定时派发、孤儿回收与数据清理均已走 Valkey 分布式锁互斥，K8s 清单直接部署 `replicas: 2`（跨可用区反亲和），任一节点宕机后锁过期（≤90s）备节点无缝接管；
@@ -383,12 +385,12 @@ flowchart TB
   1. 单节点（默认 `REDIS_URL`）；
   2. **Valkey Sentinel**（配置 `REDIS_SENTINEL_URLS` + `REDIS_SENTINEL_MASTER`）；
   3. **Valkey Cluster**（配置 `REDIS_CLUSTER_MODE=true`）。
-- **Cluster 兼容红线**：全部 Lua 脚本坚持单 Key（或多 Key 强制同 Hash Tag `{p_pid}`），杜绝 `CROSSSLOT`；Cluster 模式下 `EventBus` 自动切换为按项目分片的 Valkey 原生 **Sharded Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）**，消除全集群广播风暴。
+- **Cluster 兼容红线**：全部 Lua 脚本坚持单 Key（或多 Key 强制同 Hash Tag `{p_pid}`），杜绝 `CROSSSLOT`；Cluster 模式下 `claim_batch` 槽位预检逐 Key/按槽位独立执行（避免跨槽 multi-key pipeline 报错）；`EventBus` 按项目分片使用 **Sharded Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）**，同时保留带 `{global}` Hash Tag 的全局订阅频道（兜底 `subscribe_all` 与仅按 `execution_id` 订阅的 WS 会话），防止跨项目 WebSocket 监听漏推。
 
 #### 6. 可观测性与标准 Kubernetes 编排基线（`deploy/k8s/`）
 - **结构化 JSON 日志 + Prometheus `/metrics`**：
   - `LOG_FORMAT=json`（容器生产默认）输出单行 JSON 至 `stdout`（`ts`、`level`、`role`、`request_id`、`project_id`、`worker_id`、`execution_id`），容器零本地日志落盘；
-  - `METRICS_ENABLED=true` 暴露受保护的 `/metrics`（Nginx 默认阻断公网访问，仅内网 Prometheus/ServiceMonitor 抓取），输出 `bqb_queue_depth{stage}`、`bqb_worker_in_flight{stage}`、`bqb_claim_rollback_total`、`bqb_orphan_reclaim_total`、`bqb_cache_requests_total{domain,result}`、`bqb_http_request_duration_seconds`。
+  - `METRICS_ENABLED=true` 暴露受保护的 `/metrics`：`nginx/default.conf.template` 显式配置 `location = /metrics { return 403; }`（防止被 SPA `location /` 回退为 `index.html`），仅内网 Prometheus/ServiceMonitor 直连抓取；对于 `API_WORKERS > 1` 的多进程场景，`bqb_queue_depth{stage}`、`bqb_worker_in_flight{stage}`、`bqb_orphan_reclaim_total` 等全集群指标在抓取时直接聚合 DB/Valkey 状态，进程内直方图/计数器附带可聚合口径或明确标注进程内统计维度。
 - **标准 Kustomize 编排交付物（`deploy/k8s/`）**：
   ```text
   deploy/k8s/
@@ -436,10 +438,10 @@ flowchart TB
 
 ### 7.2 可观测性接口（`/health/*`、`/ops/health`、`/ops/workers` 与 `/metrics`）
 
-- **公开探针（严格最小暴露，延续 `P3-07` 安全红线）**：`GET /health/live`（仅校验事件循环存活，零外部 IO）、`GET /health/ready`（校验 PG + Valkey + 非停机摘流态，就绪返回 `200`，否则 `503`）与 `GET /health`（保留 `{"status": "ok"}`），均**严禁未鉴权回显内部架构与缓存详情**；
-- **鉴权运维诊断（`GET /api/v1/ops/health`，平台 `ops:platform:read`）**补充非敏感运行状态：
+- **公开探针（严格最小暴露，延续 `P3-07` 安全红线）**：`GET /health/live`（仅校验事件循环存活，零外部 IO）、`GET /health/ready`（校验 PG + Valkey + 非停机摘流态，就绪返回 `200`，否则 `503`）与 `GET /health`（保留现有 `{"status": "ok"|"degraded", "redis_mode": ...}`），均**严禁未鉴权回显内部架构、缓存与存储详情**；
+- **鉴权运维诊断（`GET /api/v1/ops/health`，平台 `ops:platform:read`）**保持现有字段（`status`/`db`/`redis`/`redis_mode`/`inline_worker` 等）并补充非敏感运行状态：
   - `cache.enabled`、`cache.mode`（`valkey`/`redis`/`disabled`）、`cache.hit_ratio`、`cache.errors`、`trace_storage.backend`、`event_bus.remote_enabled`
-- `GET /ops/workers`（平台 `ops:workers:read`）补充队列健康度字段：
+- `GET /api/v1/ops/workers`（平台 `ops:workers:read`）补充队列健康度字段：
   - 每个 Worker 上报 `claim_success_total`、`claim_rollback_total`、`reclaim_takeover_total`、`slot_loss_events`，便于上线后量化验证写放大降低效果；
 - `GET /metrics`（`METRICS_ENABLED=true` 时启用，Nginx 默认阻断公网访问）：输出标准 Prometheus 文本指标。
 
@@ -454,7 +456,7 @@ flowchart TB
 | **SEC-03** | 明文 API Key / 环境密钥误写入 Valkey/Redis | AOF 或只读泄露导致全平台密钥暴露 | `ReadCache` 仅允许存储脱敏 DTO 或 Fernet 密文；严禁缓存任何明文密钥字段 | 单测断言 Valkey 全量 Key value 不包含明文测试 Key |
 | **SEC-04** | PG 18 升级或只读副本配置后角色权限漂移 / 卷挂载错位 | 应用误以 `BYPASSRLS` 身份运行或容器拒启 | 主库与 `DATABASE_READ_URL` 启动期均强制通过 `verify_rls_runtime_role()` 熔断；`pg_data` 严格挂载至 `/var/lib/postgresql` | 真实 PG 18 容器运行 `test_tenant_isolation.py` |
 | **SEC-05** | Valkey 9 与 Lua 5.1 沙箱或 Cluster 跨槽行为差异 | 分布式锁或并发槽位脚本异常导致双主/限流失效 | 全量控制面 Lua + 新增 `_AVAILABLE_SLOTS_SCRIPT` 保持单 Key（或同 Hash Tag），在真实 Valkey 9 容器回归 | 真实 Valkey 9 容器执行 `test_control_store` + 并发压测 |
-| **SEC-06** | 僵尸 Worker 复活或同名容器重启续租成功 | 脑裂写回覆盖新 Worker 结果或脏轨迹 | `renew_lease` 强制校验 `(worker_id, reclaim_count)`；`_takeover_execution` 行锁校验 `expected_reclaim_count` 并清场旧子表 | 故障注入单测模拟同 ID 假死恢复与脑裂写回 |
+| **SEC-06** | 僵尸 Worker 复活或同名容器重启续租成功 | 脑裂写回覆盖新 Worker 结果或脏轨迹 | `renew_lease` 强制校验 `(worker_id, reclaim_count)`；`_adopt_execution` 行锁校验 `expected_reclaim_count` 并清场旧子表 | 故障注入单测模拟同 ID 假死恢复与脑裂写回 |
 | **SEC-07** | S3 对象存储 Trace 跨租户前缀穿越或凭据泄露 | 租户越权读取其他项目冷盘调用链或泄露 AK/SK | S3 Object Key 强制校验 `{domain_code}/{stage}/p_{current_project_id}/` 前缀；凭据走 K8s Secret / IRSA 注入，禁止硬编码或明文落日志 | S3 Mock 跨租户 Key 穿越拒绝单测 |
 | **SEC-08** | `/metrics` 指标端点直接暴露公网 | 泄露内部租户数量、队列与拓扑信息 | Nginx 反代模板显式拒绝外部 `/metrics`（403/404），仅 K8s 集群内网 ServiceMonitor / Prometheus 抓取 | Nginx 规则与路由访问控制回归 |
 
