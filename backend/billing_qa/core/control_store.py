@@ -823,7 +823,9 @@ class ControlStore:
             return None
         if self._redis is not None:
             try:
-                value = await self._redis.getdel(self._ws_ticket_key(ticket))
+                value = await self._redis.eval(
+                    _TAKE_TRANSIENT_SCRIPT, 1, self._ws_ticket_key(ticket)
+                )
                 self._connected = True
                 return value
             except Exception as exc:

@@ -538,3 +538,53 @@ async def test_worker_micro_cache_bounds_qps_limit_reads(
         async with open_bypass_session() as db:
             await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
             await db.commit()
+
+
+async def test_data_sources_mutation_middleware_invalidates_l2_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归：/api/v1/data-sources 无 /capabilities 前缀，写操作也必须触发 L2 缓存失效。"""
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+
+    import billing_qa.main as main_module
+
+    invalidated = {"count": 0}
+
+    async def fake_invalidate() -> None:
+        invalidated["count"] += 1
+
+    monkeypatch.setattr(main_module, "invalidate_current_l2_cache", fake_invalidate)
+
+    scope = {
+        "type": "http",
+        "method": "PUT",
+        "path": "/api/v1/data-sources/42",
+        "headers": [],
+        "query_string": b"",
+    }
+    request = Request(scope)
+
+    async def call_next(_req: Request) -> JSONResponse:
+        return JSONResponse({"ok": True}, status_code=200)
+
+    response = await main_module.l2_asset_cache_invalidation_middleware(request, call_next)
+    assert response.status_code == 200
+    assert invalidated["count"] == 1
+
+
+async def test_consume_ws_ticket_avoids_getdel_and_uses_lua(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归：consume_ws_ticket 与 take_transient 一致改用单 Key Lua，兼容无 GETDEL 的代理。"""
+    ticket = await control_store.issue_ws_ticket("jwt-ws-test-token", ttl_seconds=30)
+    real_redis = control_store._redis
+    assert real_redis is not None
+
+    async def forbid_getdel(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("禁止直接调用 Redis GETDEL，需兼容不支持 GETDEL 的代理")
+
+    monkeypatch.setattr(real_redis, "getdel", forbid_getdel, raising=False)
+    consumed = await control_store.consume_ws_ticket(ticket)
+    assert consumed == "jwt-ws-test-token"
+    assert await control_store.consume_ws_ticket(ticket) is None

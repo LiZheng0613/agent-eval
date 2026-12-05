@@ -217,8 +217,14 @@ async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
         request.method not in {"GET", "HEAD", "OPTIONS"}
         and response.status_code < 400
         and path.startswith(
-            ("/api/v1/models", "/api/v1/prompts", "/api/v1/calibers",
-             "/api/v1/capabilities", "/api/v1/asset-collaboration")
+            (
+                "/api/v1/models",
+                "/api/v1/prompts",
+                "/api/v1/calibers",
+                "/api/v1/capabilities",
+                "/api/v1/data-sources",
+                "/api/v1/asset-collaboration",
+            )
         )
     ):
         try:
