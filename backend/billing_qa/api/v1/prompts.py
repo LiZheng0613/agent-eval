@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import noload
+from sqlalchemy.orm import noload, selectinload
 
 from billing_qa.api.v1.asset_collaboration_routes import (
     decorate_collaboration,
@@ -32,6 +32,7 @@ from billing_qa.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.search import keyword_condition
 from billing_qa.core.security import get_current_operator, get_current_user
@@ -42,8 +43,10 @@ from billing_qa.db.session import (
     get_db,
 )
 from billing_qa.models.enums import ModelRole, TemplateType
+from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.models.test_case import TestCase
 from billing_qa.models.user import SysAuditLog
 from billing_qa.models.workspace import Project
@@ -66,11 +69,16 @@ from billing_qa.schemas.prompt import (
 )
 from billing_qa.services.adapter.renderer import format_history, render_text
 from billing_qa.services.asset_collaboration import AssetSpec, ensure_deletable_or_deprecate
+from billing_qa.services.capability.placeholders import redact_secrets
 from billing_qa.services.engine.judge import build_judge_variables
 from billing_qa.services.engine.self_check import build_self_check_variables
 from billing_qa.services.llm.client import LLMClient, ModelContext
 from billing_qa.services.llm.json_parser import parse_json_object
 from billing_qa.services.llm.registry import resolve_context
+from billing_qa.services.telemetry.secret_scope import (
+    collect_environment_secret_values,
+    collect_provider_secret_values,
+)
 from billing_qa.services.templating.engine import find_variables
 
 # 沙盒试跑模式 → 模板类型 / 模型角色：三种 Prompt 资产各自只允许对应角色试跑，
@@ -89,6 +97,8 @@ _SANDBOX_MODEL_ROLES: dict[str, ModelRole] = {
     # 沙盒只做变量渲染预览，无模型调用。
     "SELF_CHECK": ModelRole.JUDGE,
 }
+
+logger = get_logger(__name__)
 
 PROMPT_SPEC = AssetSpec(
     model=PromptTemplate,
@@ -1071,10 +1081,53 @@ def _author_sandbox_variables() -> dict[str, Any]:
     }
 
 
+async def _collect_sandbox_secret_values(
+    db: AsyncSession, record: ExecutionRecord
+) -> set[str]:
+    """收集沙盒回放执行所绑定环境的全部脱敏密钥（含遥测底座凭据）。
+
+    修复前历史执行记录可能已在 ``TurnTrace.final_answer`` / ``raw_db_data`` 中
+    遗留明文 Token/Cookie/模板凭据；回放拼装 Prompt 前按当前环境密钥集合统一
+    脱敏，兼容旧数据同时保持正常业务文本完整。
+    """
+    if record.environment_id is None:
+        return set()
+    env = (
+        await db.execute(
+            select(Environment)
+            .options(selectinload(Environment.variables))
+            .where(Environment.id == record.environment_id)
+        )
+    ).scalar_one_or_none()
+    if env is None:
+        return set()
+    values: set[str] = set()
+    try:
+        values |= collect_environment_secret_values(env)
+    except Exception as exc:
+        logger.warning(
+            "沙盒回放收集环境密钥失败 env=%s error=%s",
+            env.id,
+            type(exc).__name__,
+        )
+    if env.telemetry_provider_id:
+        provider = await db.get(TelemetryProvider, env.telemetry_provider_id)
+        try:
+            values |= collect_provider_secret_values(provider)
+        except Exception as exc:
+            logger.warning(
+                "沙盒回放收集遥测底座密钥失败 provider=%s error=%s",
+                env.telemetry_provider_id,
+                type(exc).__name__,
+            )
+    return values
+
+
 async def _build_sandbox_variables(
     db: AsyncSession, payload: SandboxRequest
 ) -> dict[str, Any]:
     variables: dict[str, Any]
+    secrets: set[str] = set()
     if payload.mode == "CASE_AUTHOR":
         # 用例编写模板不依赖执行快照，历史执行 ID 在该模式下忽略。
         variables = _author_sandbox_variables()
@@ -1082,14 +1135,18 @@ async def _build_sandbox_variables(
         record = await db.get(ExecutionRecord, payload.execution_id)
         if record is None:
             raise NotFoundError("历史执行快照不存在")
+        secrets = await _collect_sandbox_secret_values(db, record)
         turns = [
-            {
-                "turn_index": turn.turn_index,
-                "query": turn.query,
-                "final_answer": turn.final_answer,
-                "session_id": turn.session_id,
-                "raw_db_data": turn.raw_db_data,
-            }
+            redact_secrets(
+                {
+                    "turn_index": turn.turn_index,
+                    "query": turn.query,
+                    "final_answer": turn.final_answer,
+                    "session_id": turn.session_id,
+                    "raw_db_data": turn.raw_db_data,
+                },
+                secrets,
+            )
             for turn in record.turns
         ]
         if payload.mode == "JUDGE":
@@ -1169,6 +1226,10 @@ async def _build_sandbox_variables(
         }
     if payload.variables:
         variables.update(payload.variables)
+    if secrets:
+        # 回放路径最终兜底：任何由历史执行拼装出的文本（chat_history /
+        # first_query / final_answer / expected_answer 等）在发送 LLM 前再次脱敏。
+        variables = {key: redact_secrets(value, secrets) for key, value in variables.items()}
     return variables
 
 

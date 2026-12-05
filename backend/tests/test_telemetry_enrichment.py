@@ -2605,6 +2605,348 @@ async def test_p1_04_answer_contract_fact_result_subtable_redacted(
         await _cleanup_stack(created, execution_id)
 
 
+# ---------------------------------------------------------------------- #
+# 第 7 轮收口：阻断 C 动态模拟器 Prompt + Prompt 沙盒回放脱敏
+# ---------------------------------------------------------------------- #
+async def test_block_c_dynamic_simulator_prompt_redacted(monkeypatch, stack) -> None:
+    """真实 _run_dynamic：第 2 轮发往模拟器 LLM 的历史 Prompt 零明文凭据。"""
+    runtime_token = "RUNTIME-DYNAMIC-TOKEN-R7-556677"
+    header_secret = "STATIC-DYNAMIC-HEADER-R7-778899"
+    cookie_secret = "STATIC-DYNAMIC-COOKIE-R7-889900"
+
+    def chat(payload: dict[str, Any], app: MockApp) -> tuple[int, dict[str, Any]]:
+        count = app.calls.get("/chat", 0)
+        if count <= 1:
+            answer = (
+                "本月账单 100 元，回显运行期与静态凭据："
+                f"{runtime_token} / {header_secret} / {cookie_secret}"
+            )
+        else:
+            answer = "明细如下：本月账单金额 100 元，共 1 笔，账期 2026-12。"
+        return 200, {"answer": answer, "sessionId": "s-dynamic-redact"}
+
+    stack["target"].routes["/chat"] = chat
+    stack["target"].routes["/login"] = lambda _p, _s: (
+        200,
+        {"data": {"token": runtime_token}},
+    )
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    async with open_bypass_session() as db:
+        env = await db.get(Environment, created["env_id"])
+        assert env is not None
+        env.headers_template = {
+            "Authorization": f"Bearer {header_secret}",
+            "Content-Type": "application/json",
+        }
+        env.cookies_template = {"sid": cookie_secret}
+        env.pre_hooks = [
+            {
+                "step_id": "login",
+                "enabled": True,
+                "method": "POST",
+                "path": "/login",
+                "body": {},
+                "extract": {"auth_token": {"source": "body", "expr": "$.data.token"}},
+                "forward_cookies_across_hosts": False,
+            }
+        ]
+        await db.commit()
+
+    captured_prompts: list[str] = []
+
+    class _CapturingSimulatorClient:
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+        async def chat(self, messages: list[dict[str, str]], **_kwargs: Any) -> Any:
+            prompt = "\n".join(str(item.get("content") or "") for item in messages)
+            captured_prompts.append(prompt)
+            if len(captured_prompts) == 1:
+                payload = {
+                    "thought": "继续追问账单明细",
+                    "status": "CONTINUE",
+                    "query": "请把本月账单明细也列出来",
+                }
+            else:
+                payload = {
+                    "thought": "目标已达成",
+                    "status": "GOAL_ACHIEVED",
+                    "query": "",
+                }
+            return SimpleNamespace(
+                content=json.dumps(payload, ensure_ascii=False),
+                prompt_tokens=5,
+                completion_tokens=3,
+                latency_ms=1.0,
+            )
+
+    monkeypatch.setattr(
+        "billing_qa.services.engine.executor.LLMClient", _CapturingSimulatorClient
+    )
+
+    async def fake_load(db, snapshot, default_environment_id=None):
+        env_id = default_environment_id or snapshot.get("environment_id")
+        env = (
+            await db.execute(
+                select(Environment)
+                .options(selectinload(Environment.variables))
+                .where(Environment.id == env_id)
+            )
+        ).scalar_one()
+        from billing_qa.services.adapter.target_api import EnvContext
+
+        return ExecutionContext(
+            env=EnvContext.from_orm(env),
+            simulator_model=SimpleNamespace(
+                id=None, name="sim-capture", model_name="mock/simulator"
+            ),
+            judge_models=[],
+            simulator_prompt=(
+                "用户目标：{{user_goal}}\n历史对话：\n{{chat_history}}\n"
+                "请输出下一轮 JSON。"
+            ),
+            simulator_prompt_version=1,
+            judge_prompt="",
+            judge_prompt_version=None,
+            judge_strategy="AVG",
+            pass_threshold=60.0,
+        )
+
+    monkeypatch.setattr(
+        "billing_qa.services.engine.executor.load_execution_context", fake_load
+    )
+
+    execution_id = await CaseExecutor().execute(
+        case_id=created["case_id"],
+        case_version=created["version"],
+        snapshot={
+            "case_type": "DYNAMIC_MULTI",
+            "initial_query": "本月账单金额是多少？",
+            "environment_id": created["env_id"],
+            "max_turns": 2,
+            "grading_mode": "LEGACY",
+            "persona_description": "企业财务人员",
+            "user_goal": "核对本月账单金额与明细",
+            "hidden_context": [],
+        },
+        source="DEBUG",
+    )
+    try:
+        assert len(captured_prompts) >= 2, "动态多轮必须至少两轮调用模拟器"
+        prompt_dump = "\n".join(captured_prompts)
+        for secret in (runtime_token, header_secret, cookie_secret):
+            assert secret not in prompt_dump, f"模拟器 Prompt 泄漏: {secret}"
+        # 证明历史确实进入第 2 轮 Prompt 且被就地替换，而不是整段丢失。
+        assert "本月账单 100 元" in captured_prompts[0]
+        assert "***REDACTED***" in captured_prompts[0]
+
+        async with open_bypass_session() as db:
+            rec = (
+                await db.execute(
+                    select(ExecutionRecord)
+                    .where(ExecutionRecord.id == execution_id)
+                    .options(selectinload(ExecutionRecord.turns))
+                )
+            ).scalar_one()
+            assert rec.turns_used == 2
+            assert rec.turns[1].input_source == "SIMULATOR"
+            # 被测系统第二轮中文交互正常跑通，业务文本不受脱敏影响。
+            assert "明细如下" in (rec.turns[1].final_answer or "")
+            assert "账期 2026-12" in (rec.turns[1].final_answer or "")
+            for turn in rec.turns:
+                assert runtime_token not in (turn.rendered_prompt or "")
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+async def test_prompt_sandbox_replay_redacts_legacy_plaintext(
+    monkeypatch, stack
+) -> None:
+    """Prompt 沙盒 SIMULATOR 回放：历史遗留明文 TurnTrace 在发送 LLM 前脱敏。"""
+    from billing_qa.core.crypto import encrypt_value
+    from billing_qa.models.environment import EnvironmentVariable
+    from billing_qa.models.telemetry_provider import TelemetryProvider
+
+    env_secret = "LEGACY-ENV-SECRET-R7-445566"
+    header_secret = "LEGACY-HEADER-SECRET-R7-778811"
+    cookie_secret = "LEGACY-COOKIE-SECRET-R7-998822"
+    provider_secret = "LEGACY-PROVIDER-SECRET-R7-334455"
+
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=False,
+    )
+    execution_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            env = (
+                await db.execute(
+                    select(Environment)
+                    .options(selectinload(Environment.variables))
+                    .where(Environment.id == created["env_id"])
+                )
+            ).scalar_one()
+            env.headers_template = {
+                "Authorization": f"Bearer {header_secret}",
+                "Content-Type": "application/json",
+            }
+            env.cookies_template = {"sid": cookie_secret}
+            provider = await db.get(TelemetryProvider, created["provider_id"])
+            assert provider is not None
+            provider.auth_config = {"token_encrypted": encrypt_value(provider_secret)}
+            db.add(
+                EnvironmentVariable(
+                    project_id=env.project_id,
+                    environment_id=env.id,
+                    key="LEGACY_API_TOKEN",
+                    value_encrypted=encrypt_value(env_secret),
+                    is_secret=True,
+                )
+            )
+            record = ExecutionRecord(
+                project_id=env.project_id,
+                trace_uid=str(uuid.uuid4()),
+                case_id=created["case_id"],
+                case_version=created["version"],
+                case_snapshot={
+                    "case_type": "DYNAMIC_MULTI",
+                    "user_goal": "回放旧执行并核对账单",
+                    "persona_description": "企业财务人员",
+                    "max_turns": 3,
+                    "hidden_context": [],
+                },
+                environment_id=env.id,
+                source="DEBUG",
+                status="PASS",
+                pass_flag=True,
+                total_score=90.0,
+                termination_status="COMPLETED",
+                turns_used=2,
+                started_at=now(),
+                finished_at=now(),
+            )
+            db.add(record)
+            await db.flush()
+            legacy_echo = (
+                f"账单 100 元，旧记录回显 {env_secret} / "
+                f"{header_secret} / {cookie_secret} / {provider_secret}"
+            )
+            db.add_all(
+                [
+                    TurnTrace(
+                        project_id=env.project_id,
+                        execution_id=record.id,
+                        turn_index=1,
+                        query="本月账单金额是多少？",
+                        input_source="INITIAL",
+                        final_answer=legacy_echo,
+                        session_id="s-legacy",
+                    ),
+                    TurnTrace(
+                        project_id=env.project_id,
+                        execution_id=record.id,
+                        turn_index=2,
+                        query="请列明细",
+                        input_source="SIMULATOR",
+                        final_answer=f"明细 100 元；{legacy_echo}",
+                        session_id="s-legacy",
+                    ),
+                ]
+            )
+            await db.commit()
+            execution_id = int(record.id)
+
+        captured_prompts: list[str] = []
+
+        class _CapturingSandboxClient:
+            def __init__(self, model: Any) -> None:
+                self.model = model
+
+            async def __aenter__(self) -> Self:
+                return self
+
+            async def __aexit__(self, *exc_info: object) -> None:
+                return None
+
+            async def chat(self, messages: list[dict[str, str]], **_kwargs: Any) -> Any:
+                captured_prompts.append(
+                    "\n".join(str(item.get("content") or "") for item in messages)
+                )
+                payload = {
+                    "thought": "回放下一轮",
+                    "status": "CONTINUE",
+                    "query": "请继续列出账期信息",
+                }
+                return SimpleNamespace(
+                    content=json.dumps(payload, ensure_ascii=False),
+                    prompt_tokens=4,
+                    completion_tokens=2,
+                    latency_ms=1.0,
+                )
+
+        monkeypatch.setattr(
+            "billing_qa.api.v1.prompts.LLMClient", _CapturingSandboxClient
+        )
+
+        from billing_qa.main import app
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://t/api/v1", timeout=30
+        ) as client:
+            login = await client.post(
+                "/auth/login", json={"username": "admin", "password": "admin123"}
+            )
+            assert login.status_code == 200, login.text
+            headers = {
+                "Authorization": f"Bearer {login.json()['access_token']}",
+                "X-Project-Id": str(env.project_id),
+            }
+            prompts = await client.get(
+                "/prompts", params={"page_size": 200}, headers=headers
+            )
+            assert prompts.status_code == 200, prompts.text
+            simulator = next(
+                item
+                for item in prompts.json()["items"]
+                if item["code"] == "SIM_DEFAULT_BILLING_USER"
+            )
+            response = await client.post(
+                f"/prompts/{simulator['id']}/sandbox",
+                json={"mode": "SIMULATOR", "execution_id": execution_id},
+                headers=headers,
+            )
+        assert response.status_code == 200, response.text
+        assert captured_prompts, "沙盒回放必须真实调用模拟器 LLM"
+        prompt_dump = "\n".join(captured_prompts)
+        for secret in (
+            env_secret,
+            header_secret,
+            cookie_secret,
+            provider_secret,
+        ):
+            assert secret not in prompt_dump, f"沙盒回放 Prompt 泄漏: {secret}"
+            assert secret not in (response.json().get("rendered_prompt") or "")
+        assert "账单 100 元" in prompt_dump
+        assert "***REDACTED***" in prompt_dump
+    finally:
+        if execution_id is not None:
+            await _cleanup_stack(created, execution_id)
+        else:
+            await _cleanup_stack(created)
+
+
 def test_p3_add_secret_literal_avoids_template_and_short_year() -> None:
     """P3：裸凭据收集不纳入未渲染模板与短年份，正常长凭据仍完整脱敏。"""
     from billing_qa.services.capability.placeholders import REDACTED, redact_secrets

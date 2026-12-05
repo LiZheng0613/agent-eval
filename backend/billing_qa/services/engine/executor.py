@@ -738,14 +738,25 @@ class CaseExecutor:
         ]
 
         async def _ask_simulator(turn_no: int) -> tuple[dict[str, Any], str, int, int]:
+            # P1-04 同类（阻断 C）：上一轮 Target 回复已写入 history，可能回显
+            # pre_hook 动态 Token / Jar Cookie / 静态模板凭据。每轮询问模拟器前
+            # 先合并运行期密钥，再对注入文本统一脱敏；history 原文仍原样传给
+            # 被测系统，不改变被测会话语义。
+            self._merge_runtime_secrets(adapter)
+            secrets = current_secret_values_var.get()
             variables = {
-                "persona_description": snapshot.get("persona_description")
-                or DEFAULT_PERSONA,
-                "user_goal": snapshot.get("user_goal") or "",
-                "hidden_context": self._format_hidden(hidden_items, released_keys),
+                "persona_description": redact_secrets(
+                    snapshot.get("persona_description") or DEFAULT_PERSONA, secrets
+                ),
+                "user_goal": redact_secrets(snapshot.get("user_goal") or "", secrets),
+                "hidden_context": redact_secrets(
+                    self._format_hidden(hidden_items, released_keys), secrets
+                ),
                 "current_turn": turn_no,
                 "max_turns": max_turns,
-                "chat_history": format_history(history, style="text"),
+                "chat_history": redact_secrets(
+                    format_history(history, style="text"), secrets
+                ),
             }
             prompt_text = render_prompt(ctx.simulator_prompt, variables, strict=False)
             chat = await chat_json(
