@@ -890,7 +890,7 @@ async function copyTraceUid(): Promise<void> {
               <h2 class="truncate text-base font-semibold text-slate-900">
                 <button
                   type="button"
-                  class="inline-flex max-w-full items-center gap-1 truncate rounded-sm text-left underline decoration-dotted underline-offset-2 transition hover:text-indigo-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+                  class="inline-flex max-w-full items-center gap-1 truncate rounded-xs text-left underline decoration-dotted underline-offset-2 transition hover:text-indigo-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
                   title="查看用例详情"
                   @click="openCaseDetail"
                 >
@@ -1204,7 +1204,7 @@ async function copyTraceUid(): Promise<void> {
               <button
                 type="button"
                 class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition"
-                :class="mode === 'chat' ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:text-ink'"
+                :class="mode === 'chat' ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
                 :aria-pressed="mode === 'chat'"
                 @click="mode = 'chat'"
               >
@@ -1214,7 +1214,7 @@ async function copyTraceUid(): Promise<void> {
               <button
                 type="button"
                 class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition"
-                :class="mode === 'compare' ? 'bg-brand-soft text-brand shadow-sm' : 'text-slate-500 hover:text-ink'"
+                :class="mode === 'compare' ? 'bg-brand-soft text-brand shadow-xs' : 'text-slate-500 hover:text-ink'"
                 :aria-pressed="mode === 'compare'"
                 @click="mode = 'compare'"
               >
@@ -1246,7 +1246,7 @@ async function copyTraceUid(): Promise<void> {
               <input
                 v-model="query"
                 type="search"
-                class="w-36 bg-transparent text-[11px] text-slate-700 outline-none placeholder:text-slate-400"
+                class="w-36 bg-transparent text-[11px] text-slate-700 outline-hidden placeholder:text-slate-400"
                 placeholder="搜索提问 / 回复 / 归因"
               />
             </label>
@@ -1430,13 +1430,13 @@ async function copyTraceUid(): Promise<void> {
               <div class="rounded-xl border border-slate-200 bg-white p-3">
                 <p class="flex items-center gap-1 text-[11px] font-medium text-slate-700">
                   请求变量
-                  <span class="rounded bg-slate-100 px-1 font-mono text-[10px] text-slate-500">{{ model.sessionVariables.length }}</span>
+                  <span class="rounded-sm bg-slate-100 px-1 font-mono text-[10px] text-slate-500">{{ model.sessionVariables.length }}</span>
                 </p>
                 <div v-if="model.sessionVariables.length" class="mt-2 flex flex-wrap gap-1">
                   <span
                     v-for="([key, value], index) in model.sessionVariables"
                     :key="index"
-                    class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-600"
+                    class="rounded-sm border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-600"
                   >
                     {{ key }}={{ value }}
                   </span>
@@ -1488,17 +1488,17 @@ async function copyTraceUid(): Promise<void> {
               <div class="rounded-xl border border-slate-200 bg-white p-3">
                 <p class="text-[11px] font-medium text-slate-700">判分口径</p>
                 <div class="mt-2 flex flex-wrap gap-1">
-                  <span class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600">{{ ruleChipText }}</span>
+                  <span class="rounded-sm border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600">{{ ruleChipText }}</span>
                   <span
                     v-if="detail.grading_mode === 'ANSWER_CONTRACT' || contractFacts.length"
-                    class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                    class="rounded-sm border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
                   >{{ factChipText }}</span>
                   <span
                     v-if="detail.grading_mode === 'ANSWER_CONTRACT' || contractGates.length"
-                    class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                    class="rounded-sm border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
                   >{{ gateChipText }}</span>
                   <span
-                    class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
+                    class="rounded-sm border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
                     :title="detail.grading_mode === 'ANSWER_CONTRACT'
                       ? `来源：${PASS_LINE_SOURCE_LABEL[model.passLineSource]}；契约模式 pass 由四项闸门与终止状态决定，该阈值随执行落库、不参与判定`
                       : `来源：${PASS_LINE_SOURCE_LABEL[model.passLineSource]}`"
@@ -1516,7 +1516,7 @@ async function copyTraceUid(): Promise<void> {
               <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-3">
                 <p class="flex items-center gap-1 text-[11px] font-medium text-slate-700">
                   与当前用例的差异
-                  <span class="rounded bg-white px-1 font-mono text-[10px] text-slate-400">—</span>
+                  <span class="rounded-sm bg-white px-1 font-mono text-[10px] text-slate-400">—</span>
                 </p>
                 <p class="mt-2 text-[11px] leading-relaxed text-slate-400">
                   执行记录只保存本次快照，未保存当前用例版本与最新规则，无法计算差异。
@@ -1618,10 +1618,10 @@ async function copyTraceUid(): Promise<void> {
           <div v-if="chainSteps.length" class="mb-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5">
             <div class="flex flex-wrap items-center gap-3 text-[10px] text-slate-500">
               <span v-for="phase in ['规划', '生成 SQL', '执行查询', '口径校验', '组织回复']" :key="phase" class="inline-flex items-center gap-1">
-                <i class="h-2 w-2 rounded-sm" :style="{ background: phaseMeta(phase).color }" />
+                <i class="h-2 w-2 rounded-xs" :style="{ background: phaseMeta(phase).color }" />
                 {{ phase }}
               </span>
-              <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-sm bg-amber-500" />失败 / 警告</span>
+              <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-amber-500" />失败 / 警告</span>
               <span class="ml-auto">
                 {{
                   chainFullyTimed
@@ -1641,7 +1641,7 @@ async function copyTraceUid(): Promise<void> {
                 @click="openDrawer(turn.index, 'exec')"
               >
                 <span class="w-7 flex-none font-mono text-[10px] font-semibold text-indigo-600">T{{ turn.index }}</span>
-                <span class="flex h-3 min-w-[120px] flex-1 items-center overflow-hidden rounded-sm bg-slate-100">
+                <span class="flex h-3 min-w-[120px] flex-1 items-center overflow-hidden rounded-xs bg-slate-100">
                   <span
                     v-for="bucket in phaseBuckets(turn.steps)"
                     :key="bucket.key"
@@ -1681,7 +1681,7 @@ async function copyTraceUid(): Promise<void> {
               <div class="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
                 <p class="flex items-center gap-1 text-[11px] font-medium text-slate-700">
                   工具调用统计
-                  <span class="rounded bg-white px-1 font-mono text-[10px] text-slate-500">{{ toolStats.length }}</span>
+                  <span class="rounded-sm bg-white px-1 font-mono text-[10px] text-slate-500">{{ toolStats.length }}</span>
                 </p>
                 <table class="mt-2 w-full text-left text-[10px]">
                   <thead>

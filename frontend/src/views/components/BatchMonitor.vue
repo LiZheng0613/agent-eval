@@ -1008,7 +1008,7 @@ onBeforeUnmount(clearFilterTimer)
                 class="rounded-md px-2.5 py-1 transition"
                 :class="
                   latestPerCase
-                    ? 'bg-white font-medium text-slate-900 shadow-sm'
+                    ? 'bg-white font-medium text-slate-900 shadow-xs'
                     : 'text-slate-500 hover:text-slate-800'
                 "
                 @click="emit('mode-change', true)"
@@ -1019,7 +1019,7 @@ onBeforeUnmount(clearFilterTimer)
                 class="rounded-md px-2.5 py-1 transition"
                 :class="
                   !latestPerCase
-                    ? 'bg-white font-medium text-slate-900 shadow-sm'
+                    ? 'bg-white font-medium text-slate-900 shadow-xs'
                     : 'text-slate-500 hover:text-slate-800'
                 "
                 @click="emit('mode-change', false)"
@@ -1185,7 +1185,7 @@ onBeforeUnmount(clearFilterTimer)
               <th v-if="selectionAvailable" class="th w-8">
                 <input
                   type="checkbox"
-                  class="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  class="h-3.5 w-3.5 rounded-sm border-slate-300 text-indigo-600 focus:ring-indigo-500"
                   :checked="pageAllSelected"
                   :indeterminate="pageSomeSelected"
                   :disabled="pageSelectableIds.length === 0"
@@ -1199,7 +1199,7 @@ onBeforeUnmount(clearFilterTimer)
                 状态
                 <span
                   v-if="!executionSort"
-                  class="ml-1 rounded bg-indigo-50 px-1 py-0.5 text-[9px] font-medium normal-case tracking-normal text-indigo-600"
+                  class="ml-1 rounded-sm bg-indigo-50 px-1 py-0.5 text-[9px] font-medium normal-case tracking-normal text-indigo-600"
                   title="默认按执行中优先排序：运行中/等待中在前，已完成在后"
                 >
                   执行中优先
@@ -1261,7 +1261,7 @@ onBeforeUnmount(clearFilterTimer)
               <td v-if="selectionAvailable" class="td">
                 <input
                   type="checkbox"
-                  class="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  class="h-3.5 w-3.5 rounded-sm border-slate-300 text-indigo-600 focus:ring-indigo-500"
                   :checked="isCaseSelected(item)"
                   :disabled="!canRetryCase(item)"
                   :title="canRetryCase(item) ? '勾选该用例' : '该用例当前不可重试'"
@@ -1287,7 +1287,7 @@ onBeforeUnmount(clearFilterTimer)
                   <span class="truncate">{{ item.case_name || '—' }} · v{{ item.case_version }}</span>
                   <span
                     v-if="item.manual_issue_type || item.manual_root_cause || item.marked_at"
-                    class="flex-none rounded border border-amber-200 bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
+                    class="flex-none rounded-sm border border-amber-200 bg-amber-50 px-1 text-[9px] font-medium text-amber-700"
                     :title="item.manual_root_cause || '已人工标记'"
                   >
                     已标记

@@ -1842,7 +1842,7 @@ onMounted(() => {
                 <td class="td text-xs text-slate-600">{{ run.trigger_type }}</td>
                 <td class="td text-xs">
                   <span
-                    class="rounded px-1.5 py-0.5 text-[10px]"
+                    class="rounded-sm px-1.5 py-0.5 text-[10px]"
                     :class="run.dry_run ? 'bg-slate-100 text-slate-600' : 'bg-amber-50 text-amber-700'"
                   >
                     {{ run.dry_run ? '预演' : '实删' }}
@@ -1923,11 +1923,11 @@ onMounted(() => {
             <input v-model="envForm.health_path" class="input font-mono" placeholder="/health" />
           </div>
           <label class="mt-6 flex items-center gap-2 text-sm text-slate-700">
-            <input v-model="envForm.is_stream" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            <input v-model="envForm.is_stream" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
             SSE 流式响应
           </label>
           <label class="mt-6 flex items-center gap-2 text-sm text-slate-700">
-            <input v-model="envForm.verify_ssl" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            <input v-model="envForm.verify_ssl" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
             校验 SSL 证书
           </label>
         </div>
@@ -2131,7 +2131,7 @@ onMounted(() => {
               <input
                 v-model="envForm.basicAuthEnabled"
                 type="checkbox"
-                class="h-4 w-4 rounded border-slate-300 bg-white"
+                class="h-4 w-4 rounded-sm border-slate-300 bg-white"
               />
               启用 Basic 鉴权
             </label>
@@ -2141,7 +2141,7 @@ onMounted(() => {
                 <input
                   v-model="showSecrets"
                   type="checkbox"
-                  class="h-3.5 w-3.5 rounded border-slate-300 bg-white"
+                  class="h-3.5 w-3.5 rounded-sm border-slate-300 bg-white"
                 />
                 显示明文
               </label>
@@ -2176,7 +2176,7 @@ onMounted(() => {
               <input
                 v-model="envForm.mtlsEnabled"
                 type="checkbox"
-                class="h-4 w-4 rounded border-slate-300 bg-white"
+                class="h-4 w-4 rounded-sm border-slate-300 bg-white"
               />
               启用 mTLS 双向证书
             </label>
@@ -2289,7 +2289,7 @@ onMounted(() => {
               <input
                 v-model="envForm.preHookEnabled"
                 type="checkbox"
-                class="h-4 w-4 rounded border-slate-300 bg-white"
+                class="h-4 w-4 rounded-sm border-slate-300 bg-white"
               />
               启用前置接口钩子
             </label>
@@ -2316,15 +2316,15 @@ onMounted(() => {
             </select>
           </label>
           <label v-if="currentStage === 'QA' && envForm.visibility === 'SHARED'" class="flex items-center gap-2 text-sm text-slate-700">
-            <input v-model="envForm.allow_dev_debug" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" :disabled="!canInProject('env:manage_shared')" />
+            <input v-model="envForm.allow_dev_debug" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" :disabled="!canInProject('env:manage_shared')" />
             允许同域 DEV 单条调试代理（allow_dev_debug）
           </label>
           <label class="flex items-center gap-2 text-sm text-slate-700">
-            <input v-model="envForm.share_template_in_domain" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            <input v-model="envForm.share_template_in_domain" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
             共享为同域脱敏协议模板（share_template_in_domain）
           </label>
           <label class="flex items-center gap-2 text-sm text-slate-700">
-            <input v-model="envForm.is_active" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            <input v-model="envForm.is_active" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
             启用该环境
           </label>
         </div>
@@ -2350,7 +2350,7 @@ onMounted(() => {
             <input
               v-model="showSecrets"
               type="checkbox"
-              class="h-3.5 w-3.5 rounded border-slate-300 bg-white"
+              class="h-3.5 w-3.5 rounded-sm border-slate-300 bg-white"
             />
             显示明文
           </label>
@@ -2368,7 +2368,7 @@ onMounted(() => {
             placeholder="值"
           />
           <label class="flex items-center justify-center gap-1 text-[11px] text-slate-600">
-            <input v-model="row.is_secret" type="checkbox" class="h-3.5 w-3.5 rounded border-slate-300 bg-white" />
+            <input v-model="row.is_secret" type="checkbox" class="h-3.5 w-3.5 rounded-sm border-slate-300 bg-white" />
             密钥
           </label>
           <input v-model="row.description" class="input text-xs" placeholder="说明" />
@@ -2614,7 +2614,7 @@ onMounted(() => {
                   <input
                     v-model="showSecrets"
                     type="checkbox"
-                    class="h-3.5 w-3.5 rounded border-slate-300 bg-white"
+                    class="h-3.5 w-3.5 rounded-sm border-slate-300 bg-white"
                   />
                   显示明文
                 </span>
@@ -2817,12 +2817,12 @@ onMounted(() => {
             <input
               v-model="modelForm.response_format_json"
               type="checkbox"
-              class="h-4 w-4 rounded border-slate-300 bg-white"
+              class="h-4 w-4 rounded-sm border-slate-300 bg-white"
             />
             强制 JSON 输出
           </label>
           <label class="mt-6 flex items-center gap-2 text-sm text-slate-700">
-            <input v-model="modelForm.is_active" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+            <input v-model="modelForm.is_active" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
             启用模型
           </label>
         </div>

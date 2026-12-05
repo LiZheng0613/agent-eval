@@ -20,7 +20,7 @@ const tabs = computed(() => ALL_TABS.filter((item) => canPlatform(item.permissio
       :key="item.name"
       :to="{ name: item.name }"
       class="inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition"
-      :class="route.meta.accessTab === item.tab ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:text-ink'"
+      :class="route.meta.accessTab === item.tab ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
     >
       {{ item.label }}
     </RouterLink>

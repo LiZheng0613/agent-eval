@@ -183,15 +183,15 @@ onMounted(() => {
   <AccessTabs class="mb-4" />
 
   <div class="card mb-2.5 flex flex-wrap items-center gap-2 p-2.5">
-    <input v-model="dateFrom" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none" />
+    <input v-model="dateFrom" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden" />
     <span class="text-[9px] text-slate-400">至</span>
-    <input v-model="dateTo" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none" />
-    <input v-model="action" class="h-[30px] w-36 rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink outline-none" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
-    <select v-if="canReadPlatformAudit" v-model="scopeMode" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
+    <input v-model="dateTo" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden" />
+    <input v-model="action" class="h-[30px] w-36 rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink outline-hidden" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
+    <select v-if="canReadPlatformAudit" v-model="scopeMode" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden">
       <option value="project">当前项目</option>
       <option value="all">全平台</option>
     </select>
-    <select v-model="resource" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
+    <select v-model="resource" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden">
       <option value="all">全部资源</option>
       <option value="user">用户</option>
       <option value="role">角色</option>
@@ -199,7 +199,7 @@ onMounted(() => {
       <option value="case">用例</option>
       <option value="task">任务</option>
     </select>
-    <select v-model="result" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-none">
+    <select v-model="result" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden">
       <option value="all">全部结果</option>
       <option value="success">成功</option>
       <option value="failed">失败</option>

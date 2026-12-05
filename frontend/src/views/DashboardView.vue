@@ -1290,7 +1290,7 @@ onBeforeUnmount(() => {
             "
             :style="{ width: `${Math.min(100, passRate ?? 0)}%` }"
           />
-          <i class="absolute -top-[3px] -bottom-[3px] left-[95%] w-[1.5px] rounded bg-slate-400" aria-hidden="true" />
+          <i class="absolute -top-[3px] -bottom-[3px] left-[95%] w-[1.5px] rounded-sm bg-slate-400" aria-hidden="true" />
         </div>
       </div>
 
@@ -1473,14 +1473,14 @@ onBeforeUnmount(() => {
             <div class="inline-flex flex-none gap-0.5 rounded-lg bg-slate-100 p-[2px]">
               <button
                 class="rounded-md px-2.5 py-1 text-[10px] transition"
-                :class="trendDays === 7 ? 'bg-white font-semibold text-brand-deep shadow-sm' : 'text-slate-500'"
+                :class="trendDays === 7 ? 'bg-white font-semibold text-brand-deep shadow-xs' : 'text-slate-500'"
                 @click="trendDays = 7"
               >
                 近 7 天
               </button>
               <button
                 class="rounded-md px-2.5 py-1 text-[10px] transition"
-                :class="trendDays === 14 ? 'bg-white font-semibold text-brand-deep shadow-sm' : 'text-slate-500'"
+                :class="trendDays === 14 ? 'bg-white font-semibold text-brand-deep shadow-xs' : 'text-slate-500'"
                 @click="trendDays = 14"
               >
                 近 14 天
@@ -1713,7 +1713,7 @@ onBeforeUnmount(() => {
                 v-for="tile in envTiles"
                 :key="tile.key"
                 to="/settings?tab=environments"
-                class="min-w-0 rounded-[10px] border px-2.5 py-2 transition hover:border-brand-edge hover:shadow-sm"
+                class="min-w-0 rounded-[10px] border px-2.5 py-2 transition hover:border-brand-edge hover:shadow-xs"
                 :class="tile.bad ? 'border-rose-200 bg-rose-50' : 'border-line-soft bg-[#fbfcff]'"
                 title="前往环境与模型管理"
               >
@@ -1990,14 +1990,14 @@ onBeforeUnmount(() => {
             <div class="inline-flex gap-0.5 rounded-lg bg-slate-100 p-[2px]">
               <button
                 class="rounded-md px-2 py-1 text-[10px] transition"
-                :class="runFilter === 'all' ? 'bg-white font-semibold text-brand-deep shadow-sm' : 'text-slate-500'"
+                :class="runFilter === 'all' ? 'bg-white font-semibold text-brand-deep shadow-xs' : 'text-slate-500'"
                 @click="runFilter = 'all'"
               >
                 全部
               </button>
               <button
                 class="rounded-md px-2 py-1 text-[10px] transition"
-                :class="runFilter === 'fail' ? 'bg-white font-semibold text-rose-700 shadow-sm' : 'text-slate-500'"
+                :class="runFilter === 'fail' ? 'bg-white font-semibold text-rose-700 shadow-xs' : 'text-slate-500'"
                 @click="runFilter = 'fail'"
               >
                 仅失败 {{ windowFailed }}
@@ -2113,14 +2113,14 @@ onBeforeUnmount(() => {
             <div class="inline-flex flex-none gap-0.5 rounded-lg bg-slate-100 p-[2px]">
               <button
                 class="rounded-md px-2.5 py-1 text-[10px] transition"
-                :class="envDays === 7 ? 'bg-white font-semibold text-brand-deep shadow-sm' : 'text-slate-500'"
+                :class="envDays === 7 ? 'bg-white font-semibold text-brand-deep shadow-xs' : 'text-slate-500'"
                 @click="setEnvDays(7)"
               >
                 近 7 天
               </button>
               <button
                 class="rounded-md px-2.5 py-1 text-[10px] transition"
-                :class="envDays === 30 ? 'bg-white font-semibold text-brand-deep shadow-sm' : 'text-slate-500'"
+                :class="envDays === 30 ? 'bg-white font-semibold text-brand-deep shadow-xs' : 'text-slate-500'"
                 @click="setEnvDays(30)"
               >
                 近 30 天
@@ -2172,7 +2172,7 @@ onBeforeUnmount(() => {
                         <p class="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[9px] text-ink-faint">
                           <span>{{ env.code }}</span>
                           <span
-                            class="rounded border px-1 py-px font-sans"
+                            class="rounded-sm border px-1 py-px font-sans"
                             :class="envHealth(env).cls"
                           >
                             {{ envHealth(env).label }}
@@ -2368,7 +2368,7 @@ onBeforeUnmount(() => {
                 >
                   <span v-for="reason in env.failure_reasons" :key="`${env.code}-${reason.status}`">
                     <i
-                      class="mr-1 inline-block h-1.5 w-1.5 rounded-sm align-middle"
+                      class="mr-1 inline-block h-1.5 w-1.5 rounded-xs align-middle"
                       :class="envFailureTone[reason.status] ?? 'bg-slate-300'"
                     />{{ statusLabel(reason.status) }} {{ reason.count }}
                   </span>
@@ -2385,7 +2385,7 @@ onBeforeUnmount(() => {
               class="mt-auto flex flex-wrap gap-x-3 gap-y-1 border-t border-line-soft bg-[#fbfcfe] px-4 py-2 text-[9px] text-ink-faint"
             >
               <span v-for="item in envFailureLegend" :key="item.status" class="inline-flex items-center gap-1">
-                <i class="h-1.5 w-1.5 rounded-sm" :class="item.cls" />{{ item.label }}
+                <i class="h-1.5 w-1.5 rounded-xs" :class="item.cls" />{{ item.label }}
               </span>
             </div>
           </aside>

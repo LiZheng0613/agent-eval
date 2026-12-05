@@ -839,7 +839,7 @@ onMounted(() => {
               <th class="th w-10">
                 <input
                   type="checkbox"
-                  class="h-4 w-4 rounded border-slate-300 bg-white"
+                  class="h-4 w-4 rounded-sm border-slate-300 bg-white"
                   :checked="pageAllSelected"
                   :disabled="pageSelectableCount === 0"
                   title="全选当前页启用用例"
@@ -857,7 +857,7 @@ onMounted(() => {
               <td class="td">
                 <input
                   type="checkbox"
-                  class="h-4 w-4 rounded border-slate-300 bg-white"
+                  class="h-4 w-4 rounded-sm border-slate-300 bg-white"
                   :checked="selectedIds.includes(item.id)"
                   :disabled="item.status !== 'ACTIVE'"
                   :title="item.status === 'ACTIVE' ? '选择该用例' : '仅启用用例可批量执行'"
@@ -872,12 +872,12 @@ onMounted(() => {
                   >
                     {{ item.code }}
                   </button>
-                  <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                  <span class="rounded-sm bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
                     {{ caseTypeLabel(item.case_type) }}
                   </span>
                   <StatusPill :status="item.status" size="sm" />
                   <span class="font-mono text-[10px] text-slate-500">v{{ item.current_version }}</span>
-                  <span class="rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-500">{{ item.priority }}</span>
+                  <span class="rounded-sm bg-slate-100 px-1 py-0.5 text-[10px] text-slate-500">{{ item.priority }}</span>
                   <span
                     v-if="isQaProject"
                     class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
@@ -1105,7 +1105,7 @@ onMounted(() => {
             <input
               v-model="batchForm.retry_on_error"
               type="checkbox"
-              class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+              class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
             />
             <span>
               异常失败自动重试
@@ -1147,7 +1147,7 @@ onMounted(() => {
           <input
             v-model="batchForm.enable_self_check"
             type="checkbox"
-            class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+            class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
           />
           <span>
             失败追问自检
@@ -1164,7 +1164,7 @@ onMounted(() => {
           <input
             v-model="batchForm.auto_start"
             type="checkbox"
-            class="h-4 w-4 rounded border-slate-300 bg-white"
+            class="h-4 w-4 rounded-sm border-slate-300 bg-white"
           />
           创建后立即启动
         </label>

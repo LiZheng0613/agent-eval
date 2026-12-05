@@ -207,7 +207,7 @@ function onPageSizeChange(event: Event): void {
               type="text"
               inputmode="numeric"
               autocomplete="off"
-              class="h-7 w-[52px] rounded-lg border border-line bg-white text-center text-xs font-medium tabular-nums text-slate-700 outline-none transition placeholder:text-slate-300 hover:border-slate-300 focus:border-brand focus:ring-2 focus:ring-brand/15 disabled:cursor-not-allowed"
+              class="h-7 w-[52px] rounded-lg border border-line bg-white text-center text-xs font-medium tabular-nums text-slate-700 outline-hidden transition placeholder:text-slate-300 hover:border-slate-300 focus:border-brand focus:ring-2 focus:ring-brand/15 disabled:cursor-not-allowed"
               :disabled="loading"
               aria-label="跳转页码"
               @input="onJumpInput"
@@ -286,8 +286,8 @@ function onPageSizeChange(event: Event): void {
 .pager-page-active,
 .pager-page-active:hover:not(:disabled),
 .pager-page-active:disabled {
-  border-color: theme('colors.brand.DEFAULT');
-  background: theme('colors.brand.DEFAULT');
+  border-color: var(--color-brand);
+  background: var(--color-brand);
   color: #fff;
   box-shadow: 0 6px 14px -8px rgb(79 70 229 / 0.95);
   cursor: default;

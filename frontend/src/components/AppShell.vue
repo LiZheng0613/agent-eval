@@ -397,7 +397,7 @@ function switchProject(code: string): void {
                 A
                 <span
                   v-if="workspace.currentProject"
-                  class="absolute -bottom-1 -right-1 rounded-full border border-white bg-white px-1 text-[7px] font-bold leading-[11px] text-slate-600 shadow-sm"
+                  class="absolute -bottom-1 -right-1 rounded-full border border-white bg-white px-1 text-[7px] font-bold leading-[11px] text-slate-600 shadow-xs"
                 >
                   {{ workspace.currentProject.stage === 'QA' ? 'Q' : 'D' }}
                 </span>

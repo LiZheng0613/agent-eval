@@ -324,7 +324,7 @@ watch(
             <input
               v-model="form.retry_on_error"
               type="checkbox"
-              class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+              class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
             />
             <span>
               异常失败自动重试
@@ -369,7 +369,7 @@ watch(
           <input
             v-model="form.enable_self_check"
             type="checkbox"
-            class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+            class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
           />
           <span>
             失败追问自检
@@ -383,7 +383,7 @@ watch(
           v-if="form.schedule.type === 'IMMEDIATE'"
           class="flex items-center gap-2 text-sm text-slate-700"
         >
-          <input v-model="form.auto_start" type="checkbox" class="h-4 w-4 rounded border-slate-300 bg-white" />
+          <input v-model="form.auto_start" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
           创建后立即启动
         </label>
       </div>
@@ -460,7 +460,7 @@ watch(
           >
             <input
               type="checkbox"
-              class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+              class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
               :checked="selectedCaseIdSet.has(item.id)"
               :disabled="item.status !== 'ACTIVE'"
               :title="item.status === 'ACTIVE' ? '选择该用例' : '仅启用用例可批量执行'"

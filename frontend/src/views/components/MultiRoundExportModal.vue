@@ -109,7 +109,7 @@ async function exportRounds(): Promise<void> {
           <input
             v-model="form.include_attempts"
             type="checkbox"
-            class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+            class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
           />
           <span>
             展开失败重试的每次尝试
@@ -125,7 +125,7 @@ async function exportRounds(): Promise<void> {
           <input
             v-model="form.include_raw"
             type="checkbox"
-            class="mt-0.5 h-4 w-4 rounded border-slate-300 bg-white"
+            class="mt-0.5 h-4 w-4 rounded-sm border-slate-300 bg-white"
             :disabled="form.format !== 'xlsx'"
           />
           <span>
