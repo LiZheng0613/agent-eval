@@ -215,6 +215,7 @@ async def platform_health(
 
     from sqlalchemy import text
 
+    from billing_qa.core.cache import read_cache
     from billing_qa.core.config import settings as app_settings
     from billing_qa.core.event_bus import event_bus
     from billing_qa.core.logging import get_logger
@@ -242,6 +243,7 @@ async def platform_health(
         "inline_worker": app_settings.inline_worker_enabled,
         "logger": logging.getLevelName(get_logger("billing_qa").level),
         "event_bus": {"remote_enabled": event_bus.remote_enabled},
+        "cache": read_cache.stats_snapshot(),
     }
 
 

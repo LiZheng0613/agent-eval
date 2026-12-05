@@ -19,11 +19,16 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import date, datetime
+from datetime import time as dt_time
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import ColumnElement, and_, case, false, or_, select
+from sqlalchemy import ColumnElement, Date, DateTime, Time, and_, case, false, or_, select
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.cache import read_cache
+from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_var
 from billing_qa.core.exceptions import AppError, ForbiddenError, ValidationError
 from billing_qa.db.session import temporary_bypass_rls
@@ -34,6 +39,131 @@ AssetScope = Literal["STAGE", "DOMAIN", "PLATFORM"]
 VALID_SCOPES: frozenset[str] = frozenset({"STAGE", "DOMAIN", "PLATFORM"})
 
 AssetT = TypeVar("AssetT")
+
+#: 严禁写入缓存的明文字段（加密字段以 ``_encrypted`` 后缀保留密文）。
+_FORBIDDEN_CACHE_FIELDS: frozenset[str] = frozenset(
+    {"api_key", "password", "secret", "private_key", "basic_auth", "mtls"}
+)
+
+
+def _asset_kind(model: type) -> str:
+    name = getattr(model, "__name__", "asset")
+    return {
+        "ModelConfig": "model_config",
+        "PromptTemplate": "prompt_template",
+        "Caliber": "caliber",
+        "Capability": "capability",
+        "DataSource": "data_source",
+    }.get(name, name.lower())
+
+
+def _asset_to_dict(asset: Any) -> dict[str, Any]:
+    """把 ORM 资产序列化为纯标量/密文 JSON（不含关联关系与明文字段）。"""
+    mapper = sa_inspect(type(asset))
+    data: dict[str, Any] = {}
+    for column in mapper.columns:
+        key = str(column.key)
+        if key in _FORBIDDEN_CACHE_FIELDS:
+            continue
+        try:
+            value = getattr(asset, key)
+        except Exception:
+            continue
+        if value is None or isinstance(value, (str, int, float, bool)):
+            data[key] = value
+        elif isinstance(value, (datetime, date, dt_time)):
+            data[key] = value.isoformat()
+        elif isinstance(value, (dict, list)):
+            data[key] = value
+    return data
+
+
+def _asset_from_dict(
+    model: type[AssetT],
+    data: Any,
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+) -> AssetT | None:
+    """由缓存标量字典重构只读 ORM 实体（保持类型契约，不触发懒加载）。"""
+    if not isinstance(data, dict):
+        return None
+    mapper = sa_inspect(model)
+    columns = {str(column.key): column for column in mapper.columns}
+    # SEC-01 二次防线：缓存载荷作用域必须与本次解析目标一致，防止 Key 污染串租户。
+    if "project_id" in columns and data.get("project_id") != project_id:
+        return None
+    if "domain_id" in columns and data.get("domain_id") != domain_id:
+        return None
+    values: dict[str, Any] = {}
+    for key, column in columns.items():
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, str) and isinstance(column.type, (DateTime, Date, Time)):
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+        values[key] = value
+    try:
+        return model(**values)  # type: ignore[call-arg]
+    except Exception:
+        return None
+
+
+def _l2_cacheable(project_id: int | None, domain_id: int | None) -> bool:
+    """业务缓存 Key 必须带租户维度（p_ 或 d_），平台裸查询不缓存。"""
+    return bool(settings.cache_enabled) and (
+        project_id is not None or domain_id is not None
+    )
+
+
+async def _l2_epoch_token(project_id: int | None, domain_id: int | None) -> str:
+    ea_plat = await read_cache.get_epoch("l2", "platform")
+    ea_dom = await read_cache.get_epoch("l2_d", domain_id or 0)
+    ea_prj = await read_cache.get_epoch("l2_p", project_id or 0)
+    return f"{ea_plat}.{ea_dom}.{ea_prj}"
+
+
+def _l2_cache_key(
+    model: type,
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+    active_only: bool,
+    epochs: str,
+    tail: str,
+) -> str:
+    return (
+        f"cache:l2:{_asset_kind(model)}:p{project_id or 0}:d{domain_id or 0}"
+        f":a{int(active_only)}:v{epochs}:{tail}"
+    )
+
+
+async def bump_l2_cache_epochs(
+    *,
+    project_id: int | None = None,
+    domain_id: int | None = None,
+    platform: bool = True,
+) -> None:
+    """L2 资产写后精确失效：项目/域 Epoch + 平台 Epoch（保证跨项目平台资产一致）。"""
+    if project_id is not None:
+        await read_cache.bump_epoch("l2_p", project_id)
+    if domain_id is not None:
+        await read_cache.bump_epoch("l2_d", domain_id)
+    if platform:
+        await read_cache.bump_epoch("l2", "platform")
+
+
+async def invalidate_current_l2_cache() -> None:
+    """按当前请求上下文（项目 + 域 + 平台）做 O(1) 失效。"""
+    info = current_project_var.get()
+    await bump_l2_cache_epochs(
+        project_id=info.id if info is not None else None,
+        domain_id=info.domain_id if info is not None else None,
+        platform=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +227,7 @@ async def _role_permission_codes(db: AsyncSession, role_id: int, role_code: str)
 async def can_manage_domain_assets(
     db: AsyncSession, user: CurrentUser, domain_id: int
 ) -> bool:
-    """DOMAIN 资产写权限（ARCH-001 §3.3，彻底清除角色名硬编码）。
+    """DOMAIN 资产写权限（ARCH-001 §3.3，typing 快照缓存 60s）。
 
     满足任一即可：
     1. 平台管理员（非 PAT）；
@@ -106,6 +236,33 @@ async def can_manage_domain_assets(
        （``env:manage_shared`` + ``capability:write`` + ``caliber:write``，内置 OWNER/MAINTAINER 及
        等价自定义角色均满足）。
     """
+    from billing_qa.core.authz import is_platform_admin
+
+    if user.is_pat:
+        return False
+    if is_platform_admin(user):
+        return True
+    if not settings.cache_enabled:
+        return await _compute_can_manage_domain_assets(db, user, domain_id)
+    eu = await read_cache.get_epoch("u", user.id)
+    ed = await read_cache.get_epoch("d", domain_id)
+    er = await read_cache.get_epoch("roles", "global")
+    key = (
+        f"cache:authz:u{user.id}:d{domain_id}:v{eu}.{ed}.{er}:domain_asset_write"
+    )
+    cached = await read_cache.get_json(key, domain="authz")
+    if isinstance(cached, bool):
+        return cached
+    value = await _compute_can_manage_domain_assets(db, user, domain_id)
+    await read_cache.set_json(
+        key, value, ttl=settings.cache_authz_ttl_seconds
+    )
+    return value
+
+
+async def _compute_can_manage_domain_assets(
+    db: AsyncSession, user: CurrentUser, domain_id: int
+) -> bool:
     from billing_qa.core.authz import is_platform_admin
 
     if user.is_pat:
@@ -357,7 +514,26 @@ async def resolve_l2_by_code(
     """按 code/key 解析唯一 L2 资产，严格遵循 STAGE > DOMAIN > PLATFORM。
 
     同优先级命中多条时取 ``id`` 最大者，避免 ``MultipleResultsFound``。
+    命中缓存时重构只读 ORM 实体，保持调用方类型契约不变。
     """
+    cacheable = _l2_cacheable(project_id, domain_id)
+    cache_key: str | None = None
+    if cacheable:
+        epochs = await _l2_epoch_token(project_id, domain_id)
+        cache_key = _l2_cache_key(
+            model,
+            project_id=project_id,
+            domain_id=domain_id,
+            active_only=active_only,
+            epochs=epochs,
+            tail=str(code_value),
+        )
+        cached = await read_cache.get_json(cache_key, domain="asset")
+        restored = _asset_from_dict(
+            model, cached, project_id=project_id, domain_id=domain_id
+        )
+        if restored is not None:
+            return restored
     stmt = select(model).where(
         code_column == code_value,
         _l2_visibility_condition(model, project_id, domain_id),
@@ -374,7 +550,12 @@ async def resolve_l2_by_code(
         )
         .limit(1)
     )
-    return (await db.execute(stmt)).scalars().first()
+    asset = (await db.execute(stmt)).scalars().first()
+    if asset is not None and cache_key is not None:
+        await read_cache.set_json(
+            cache_key, _asset_to_dict(asset), ttl=settings.cache_asset_ttl_seconds
+        )
+    return asset
 
 
 async def resolve_l2_map_by_codes(
@@ -387,33 +568,71 @@ async def resolve_l2_map_by_codes(
     domain_id: int | None,
     active_only: bool = True,
 ) -> dict[str, AssetT]:
-    """批量解析 code/key → L2 资产，按 STAGE > DOMAIN > PLATFORM 去重。"""
+    """批量解析 code/key → L2 资产，按 STAGE > DOMAIN > PLATFORM 去重。
+
+    逐 code 命中缓存；仅对未命中集合执行一次批量 DB 查询并回填。
+    """
     wanted = {str(code) for code in codes if code}
     if not wanted:
         return {}
-    stmt = select(model).where(
-        code_column.in_(wanted),
-        _l2_visibility_condition(model, project_id, domain_id),
+    cacheable = _l2_cacheable(project_id, domain_id)
+    epochs = (
+        await _l2_epoch_token(project_id, domain_id) if cacheable else ""
     )
-    if active_only and hasattr(model, "is_active"):
-        stmt = stmt.where(model.is_active.is_(True))
-    if active_only and hasattr(model, "deprecated_at"):
-        stmt = stmt.where(model.deprecated_at.is_(None))
-    rows = (await db.execute(stmt)).scalars().all()
-    code_attr = code_column.key
     best: dict[str, AssetT] = {}
-    best_rank: dict[str, int] = {}
-    for row in rows:
-        code = str(getattr(row, code_attr))
-        rank = _l2_priority_value(row, project_id, domain_id)
-        current = best.get(code)
-        if (
-            current is None
-            or rank < best_rank[code]
-            or (rank == best_rank[code] and int(row.id) > int(current.id))
-        ):
-            best[code] = row
-            best_rank[code] = rank
+    cache_keys: dict[str, str] = {}
+    missing: set[str] = set()
+    for code in sorted(wanted):
+        if cacheable:
+            key = _l2_cache_key(
+                model,
+                project_id=project_id,
+                domain_id=domain_id,
+                active_only=active_only,
+                epochs=epochs,
+                tail=code,
+            )
+            cache_keys[code] = key
+            cached = await read_cache.get_json(key, domain="asset")
+            restored = _asset_from_dict(
+                model, cached, project_id=project_id, domain_id=domain_id
+            )
+            if restored is not None:
+                best[code] = restored
+                continue
+        missing.add(code)
+    if missing:
+        stmt = select(model).where(
+            code_column.in_(missing),
+            _l2_visibility_condition(model, project_id, domain_id),
+        )
+        if active_only and hasattr(model, "is_active"):
+            stmt = stmt.where(model.is_active.is_(True))
+        if active_only and hasattr(model, "deprecated_at"):
+            stmt = stmt.where(model.deprecated_at.is_(None))
+        rows = (await db.execute(stmt)).scalars().all()
+        code_attr = code_column.key
+        best_rank: dict[str, int] = {}
+        for row in rows:
+            code = str(getattr(row, code_attr))
+            rank = _l2_priority_value(row, project_id, domain_id)
+            current = best.get(code)
+            if (
+                current is None
+                or rank < best_rank[code]
+                or (rank == best_rank[code] and int(row.id) > int(current.id))
+            ):
+                best[code] = row
+                best_rank[code] = rank
+        if cacheable:
+            for code, row in best.items():
+                key = cache_keys.get(code)
+                if key is not None:
+                    await read_cache.set_json(
+                        key,
+                        _asset_to_dict(row),
+                        ttl=settings.cache_asset_ttl_seconds,
+                    )
     return best
 
 
@@ -428,6 +647,27 @@ async def resolve_default_prompt_by_type(
     """按模板类型解析当前团队默认 Prompt（STAGE > DOMAIN > PLATFORM）。"""
     from billing_qa.models.prompt_template import PromptTemplate
 
+    cacheable = _l2_cacheable(project_id, domain_id)
+    cache_key: str | None = None
+    if cacheable:
+        epochs = await _l2_epoch_token(project_id, domain_id)
+        cache_key = _l2_cache_key(
+            PromptTemplate,
+            project_id=project_id,
+            domain_id=domain_id,
+            active_only=active_only,
+            epochs=epochs,
+            tail=f"default:{template_type}",
+        )
+        cached = await read_cache.get_json(cache_key, domain="asset")
+        restored = _asset_from_dict(
+            PromptTemplate,
+            cached,
+            project_id=project_id,
+            domain_id=domain_id,
+        )
+        if restored is not None:
+            return restored
     stmt = select(PromptTemplate).where(
         PromptTemplate.template_type == str(template_type),
         _l2_visibility_condition(PromptTemplate, project_id, domain_id),
@@ -441,4 +681,11 @@ async def resolve_default_prompt_by_type(
         )
         .limit(1)
     )
-    return (await db.execute(stmt)).scalars().first()
+    asset = (await db.execute(stmt)).scalars().first()
+    if asset is not None and cache_key is not None:
+        await read_cache.set_json(
+            cache_key,
+            _asset_to_dict(asset),
+            ttl=settings.cache_asset_ttl_seconds,
+        )
+    return asset

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import is_platform_admin, require_platform_permission
+from billing_qa.core.cache import read_cache
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.exceptions import ForbiddenError
 from billing_qa.db.session import get_db
@@ -171,6 +172,7 @@ async def create_user_api(
         user_agent=user_agent,
         path=path,
     )
+    await read_cache.bump_epoch("u", user.id)
     domains, projects = await _memberships(db, user.id)
     return _user_out(user, roles, detail=True, domains=domains, projects=projects)
 
@@ -214,6 +216,7 @@ async def update_user_api(
         user_agent=user_agent,
         path=path,
     )
+    await read_cache.bump_epoch("u", user.id)
     roles = await _roles_for_user(db, user.id)
     domains, projects = await _memberships(db, user.id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
@@ -237,6 +240,8 @@ async def set_roles_api(
         user_agent=user_agent,
         path=path,
     )
+    await read_cache.bump_epoch("u", user_id)
+    await read_cache.bump_epoch("roles", "global")
     user, _ = await get_user_detail(db, user_id)
     domains, projects = await _memberships(db, user_id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
@@ -255,6 +260,7 @@ async def approve_user_api(
 ) -> UserDetail:
     ip, user_agent, path = _request_meta(request)
     user = await approve_registration(db, user_id=user_id, actor=actor, ip=ip, user_agent=user_agent, path=path)
+    await read_cache.bump_epoch("u", user.id)
     roles = await _roles_for_user(db, user.id)
     domains, projects = await _memberships(db, user.id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
@@ -273,6 +279,7 @@ async def reject_user_api(
 ) -> UserDetail:
     ip, user_agent, path = _request_meta(request)
     user = await reject_registration(db, user_id=user_id, actor=actor, ip=ip, user_agent=user_agent, path=path)
+    await read_cache.bump_epoch("u", user.id)
     roles = await _roles_for_user(db, user.id)
     domains, projects = await _memberships(db, user.id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
@@ -300,6 +307,9 @@ async def set_domain_roles_api(
         user_agent=user_agent,
         path=path,
     )
+    await read_cache.bump_epoch("u", user_id)
+    for item in payload.assignments:
+        await read_cache.bump_epoch("d", item.domain_id)
     user, roles = await get_user_detail(db, user_id)
     domains, projects = await _memberships(db, user_id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
@@ -325,6 +335,7 @@ async def reset_password_api(
         user_agent=user_agent,
         path=path,
     )
+    await read_cache.bump_epoch("u", user_id)
     return ResetPasswordOut(temp_password=temp)
 
 
@@ -344,6 +355,7 @@ async def unlock_user_api(
         user_agent=user_agent,
         path=path,
     )
+    await read_cache.bump_epoch("u", user.id)
     roles = await _roles_for_user(db, user.id)
     domains, projects = await _memberships(db, user.id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)

@@ -14,7 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from billing_qa.api.v1.router import api_router
+from billing_qa.core.asset_scope import invalidate_current_l2_cache
 from billing_qa.core.audit import audit_mutation_middleware
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
     can_write_domain_var,
@@ -199,6 +201,42 @@ async def metrics_middleware(request: Request, call_next):
         record_http_request(
             request.method, str(path), response.status_code, time.perf_counter() - started
         )
+    return response
+
+
+@app.middleware("http")
+async def l2_asset_cache_invalidation_middleware(request: Request, call_next):
+    """资产写接口提交后 O(1) 失效 L2 解析缓存（ARCH-005 §4.3 域 2）。
+
+    放在 tenant_context_middleware 内层，确保失效时项目/域上下文仍然有效；
+    仅对成功的非只读请求生效。
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and response.status_code < 400
+        and path.startswith(
+            ("/api/v1/models", "/api/v1/prompts", "/api/v1/calibers",
+             "/api/v1/capabilities", "/api/v1/asset-collaboration")
+        )
+    ):
+        try:
+            await invalidate_current_l2_cache()
+        except Exception:
+            logger.exception("L2 资产缓存失效失败 path=%s", path)
+    elif (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and response.status_code < 400
+        and path.startswith(("/api/v1/cases", "/api/v1/case-flow"))
+    ):
+        try:
+            info = current_project_var.get()
+            if info is not None:
+                await read_cache.bump_epoch("stats_p", info.id)
+            await read_cache.bump_epoch("overview", "global")
+        except Exception:
+            logger.exception("用例/晋升统计缓存失效失败 path=%s", path)
     return response
 
 

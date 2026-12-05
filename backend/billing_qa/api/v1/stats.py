@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -10,9 +12,10 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import get_current_project, require_module_access
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.schedule_time import normalize_local
-from billing_qa.db.session import get_db
+from billing_qa.db.session import current_project_id, get_db
 from billing_qa.models.enums import ExecutionSource
 from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.gold_query import FactResult
@@ -39,6 +42,24 @@ def _window_start(since: datetime | None, all_time: bool) -> datetime | None:
 
 def _rate(passed: int, total: int) -> float:
     return round(passed / total * 100, 2) if total else 0.0
+
+
+def _minute(value: datetime | None) -> str:
+    """动态时间窗按分钟截断，提升缓存命中率。"""
+    if value is None:
+        return ""
+    return value.replace(second=0, microsecond=0).isoformat()
+
+
+async def _stats_cache_key(endpoint: str, **params: Any) -> str | None:
+    pid = current_project_id()
+    if pid is None or not settings.cache_enabled:
+        return None
+    epoch = await read_cache.get_epoch("stats_p", pid)
+    digest = hashlib.sha256(
+        json.dumps(params, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"cache:stats:p{pid}:v{epoch}:{endpoint}:{digest}"
 
 
 def _fact_rows(stmt_rows: list[Any]) -> list[FactStatItem]:
@@ -86,29 +107,52 @@ async def fact_stats(
     if until:
         conditions.append(FactResult.created_at <= until)
     total_expr = func.count(FactResult.id).label("total")
-    stmt = (
-        select(
-            FactResult.fact_id.label("fact_id"),
-            FactResult.label.label("label"),
-            total_expr,
-            func.sum(case((FactResult.passed.is_(True), 1), else_=0)).label("passed"),
-            func.max(FactResult.created_at).label("last_run_at"),
+
+    async def _load() -> list[dict[str, Any]]:
+        stmt = (
+            select(
+                FactResult.fact_id.label("fact_id"),
+                FactResult.label.label("label"),
+                total_expr,
+                func.sum(case((FactResult.passed.is_(True), 1), else_=0)).label("passed"),
+                func.max(FactResult.created_at).label("last_run_at"),
+            )
+            .join(ExecutionRecord, ExecutionRecord.id == FactResult.execution_id)
+            .where(*conditions)
+            .group_by(FactResult.fact_id, FactResult.label)
+            .having(total_expr >= min_total)
+            # 先按通过率升序取最薄弱的 limit 条，再在 Python 内按 (pass_rate, -total) 精排
+            .order_by(
+                func.sum(case((FactResult.passed.is_(True), 1), else_=0))
+                * 1.0
+                / func.count(FactResult.id),
+                func.count(FactResult.id).desc(),
+            )
+            .limit(limit)
         )
-        .join(ExecutionRecord, ExecutionRecord.id == FactResult.execution_id)
-        .where(*conditions)
-        .group_by(FactResult.fact_id, FactResult.label)
-        .having(total_expr >= min_total)
-        # 先按通过率升序取最薄弱的 limit 条，再在 Python 内按 (pass_rate, -total) 精排
-        .order_by(
-            func.sum(case((FactResult.passed.is_(True), 1), else_=0))
-            * 1.0
-            / func.count(FactResult.id),
-            func.count(FactResult.id).desc(),
-        )
-        .limit(limit)
+        rows = (await db.execute(stmt)).all()
+        return [item.model_dump(mode="json") for item in _fact_rows(list(rows))]
+
+    cache_key = await _stats_cache_key(
+        "facts",
+        case_id=case_id,
+        since=_minute(since),
+        until=_minute(until),
+        all_time=all_time,
+        limit=limit,
+        min_total=min_total,
     )
-    rows = (await db.execute(stmt)).all()
-    return _fact_rows(list(rows))
+    if cache_key is None:
+        payload = await _load()
+    else:
+        payload = await read_cache.get_or_load(
+            cache_key,
+            _load,
+            ttl=settings.cache_stats_ttl_seconds,
+            singleflight=True,
+            domain="stats",
+        )
+    return [FactStatItem.model_validate(item) for item in payload]
 
 
 @router.get("/overview", response_model=FactStatsOverview, summary="契约执行与事实总览")
@@ -122,6 +166,17 @@ async def stats_overview(
 ) -> FactStatsOverview:
     window = _window_start(since, all_time)
     until = normalize_local(until)
+    cache_key = await _stats_cache_key(
+        "overview",
+        since=_minute(since),
+        until=_minute(until),
+        all_time=all_time,
+        window=_minute(window),
+    )
+    if cache_key is not None:
+        cached = await read_cache.get_json(cache_key, domain="stats")
+        if isinstance(cached, dict):
+            return FactStatsOverview.model_validate(cached)
     exec_conditions = [
         ExecutionRecord.grading_mode == "ANSWER_CONTRACT",
         ExecutionRecord.source != ExecutionSource.SANDBOX,
@@ -191,7 +246,7 @@ async def stats_overview(
     passed = int(exec_row.passed or 0)
     fact_total = int(fact_row.total or 0)
     fact_passed = int(fact_row.passed or 0)
-    return FactStatsOverview(
+    result = FactStatsOverview(
         execution_total=execution_total,
         passed=passed,
         pass_rate=_rate(passed, execution_total),
@@ -202,33 +257,54 @@ async def stats_overview(
         fact_pass_rate=_rate(fact_passed, fact_total),
         top_failed=top_failed,
     )
+    if cache_key is not None:
+        await read_cache.set_json(
+            cache_key,
+            result.model_dump(mode="json"),
+            ttl=settings.cache_stats_ttl_seconds,
+        )
+    return result
 
 
 @router.get("/datasets", response_model=list[DatasetStatItem], summary="数据集分布")
 async def dataset_stats(db: AsyncSession = Depends(get_db)) -> list[DatasetStatItem]:
-    rows = (
-        await db.execute(
-            select(
-                TestCase.dataset_version,
-                TestCase.grading_mode,
-                TestCase.review_status,
-                func.count(TestCase.id).label("total"),
+    async def _load() -> list[dict[str, Any]]:
+        rows = (
+            await db.execute(
+                select(
+                    TestCase.dataset_version,
+                    TestCase.grading_mode,
+                    TestCase.review_status,
+                    func.count(TestCase.id).label("total"),
+                )
+                .where(TestCase.deleted_at.is_(None))
+                .group_by(
+                    TestCase.dataset_version,
+                    TestCase.grading_mode,
+                    TestCase.review_status,
+                )
+                .order_by(TestCase.dataset_version.desc().nullslast())
             )
-            .where(TestCase.deleted_at.is_(None))
-            .group_by(
-                TestCase.dataset_version,
-                TestCase.grading_mode,
-                TestCase.review_status,
-            )
-            .order_by(TestCase.dataset_version.desc().nullslast())
+        ).all()
+        return [
+            DatasetStatItem(
+                dataset_version=row.dataset_version,
+                grading_mode=row.grading_mode,
+                review_status=row.review_status,
+                total=int(row.total or 0),
+            ).model_dump(mode="json")
+            for row in rows
+        ]
+
+    cache_key = await _stats_cache_key("datasets")
+    if cache_key is None:
+        payload = await _load()
+    else:
+        payload = await read_cache.get_or_load(
+            cache_key,
+            _load,
+            ttl=settings.cache_stats_ttl_seconds,
+            singleflight=True,
+            domain="stats",
         )
-    ).all()
-    return [
-        DatasetStatItem(
-            dataset_version=row.dataset_version,
-            grading_mode=row.grading_mode,
-            review_status=row.review_status,
-            total=int(row.total or 0),
-        )
-        for row in rows
-    ]
+    return [DatasetStatItem.model_validate(item) for item in payload]

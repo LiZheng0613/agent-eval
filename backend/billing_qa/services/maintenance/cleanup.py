@@ -23,6 +23,7 @@ from typing import Any
 from sqlalchemy import bindparam, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import ConflictError, ValidationError
@@ -531,6 +532,10 @@ class CleanupService:
                     asyncio.shield(control_store.release_lock(lock_name, token)),
                     timeout=5.0,
                 )
+        if not effective_dry_run:
+            for project in projects:
+                await read_cache.bump_epoch("stats_p", project.id)
+            await read_cache.bump_epoch("overview", "global")
         return CleanupResult(
             run_id=run_ids[-1] if run_ids else None,
             dry_run=effective_dry_run,

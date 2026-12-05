@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -25,6 +26,7 @@ from typing import Any
 from sqlalchemy import and_, exists, func, or_, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
     current_project_id_var,
@@ -74,6 +76,9 @@ ACTIVE_EXEC_STATUSES = (
 ABORT_POLL_SECONDS = 2.0
 #: P3-10：排空重启退出码（区别于显式停机的 0），配合 restart: on-failure 让编排器重新拉起
 WORKER_DRAIN_RESTART_EXIT_CODE = 75
+#: Worker 进程内只读微缓存（batch_task.qps_limit），最多 512 项、TTL 5s。
+_QPS_MICRO_CACHE: OrderedDict[int, tuple[float | None, float]] = OrderedDict()
+_QPS_MICRO_MAX_ENTRIES = 512
 
 
 async def _task_still_active(task_id: int) -> bool:
@@ -1298,15 +1303,35 @@ class _ExecutionSkipped(Exception):
     """任务在限流等待期间被终止：本次执行跳过，由终止流程收口记录。"""
 
 
+async def _cached_task_qps_limit(task_id: int) -> float | None:
+    """Worker 进程内有界 qps_limit 微缓存（TTL 5s，最多 512 项，ARCH-005 §4.3 域 4）。"""
+    ttl = max(0.0, float(settings.worker_micro_cache_ttl_seconds))
+    now_mono = time.monotonic()
+    entry = _QPS_MICRO_CACHE.get(task_id)
+    if entry is not None and entry[1] > now_mono:
+        _QPS_MICRO_CACHE.move_to_end(task_id)
+        return entry[0]
+    async with open_bypass_session() as db:
+        value = await db.scalar(
+            select(BatchTask.qps_limit).where(BatchTask.id == task_id)
+        )
+    result = float(value) if value is not None else None
+    _QPS_MICRO_CACHE[task_id] = (result, now_mono + ttl)
+    _QPS_MICRO_CACHE.move_to_end(task_id)
+    while len(_QPS_MICRO_CACHE) > _QPS_MICRO_MAX_ENTRIES:
+        _QPS_MICRO_CACHE.popitem(last=False)
+    return result
+
+
 async def _acquire_task_qps_token(task_id: int | None) -> bool:
     """按任务最新 qps_limit 获取令牌（感知运行态 update_runtime_config）。
 
     拿不到令牌时按 ``1/qps`` 间隔重试，直到成功；任务已终止时返回 False（放弃本次执行）。
+    ``qps_limit`` 命中 Worker 进程内 5s 微缓存，运行时调大/调小最多 5 秒内生效。
     """
     if task_id is None:
         return True
-    async with open_bypass_session() as db:
-        qps_limit = await db.scalar(select(BatchTask.qps_limit).where(BatchTask.id == task_id))
+    qps_limit = await _cached_task_qps_limit(task_id)
     if not qps_limit or float(qps_limit) <= 0:
         return True
     interval = 1.0 / max(float(qps_limit), 0.001)
@@ -1801,6 +1826,9 @@ async def finalize_task(task_id: int) -> str | None:
             await abort_retry_requests(task_id)
         await _publish_task_status(db, task)
 
+    if task.project_id is not None:
+        await read_cache.bump_epoch("stats_p", task.project_id)
+    await read_cache.bump_epoch("overview", "global")
     if not aborted and unfinished_cases == 0:
         if str(task.status) != TaskStatus.COMPLETED.value:
             logger.warning(

@@ -17,11 +17,13 @@ from billing_qa.api.v1.serializers import (
     execution_to_item,
 )
 from billing_qa.core.authz import get_current_project, require_any, require_module_access
+from billing_qa.core.cache import read_cache
+from billing_qa.core.config import settings
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.exceptions import NotFoundError
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.security import get_current_operator
-from billing_qa.db.session import get_db
+from billing_qa.db.session import current_project_id, get_db
 from billing_qa.models.enums import ExecutionSource
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
@@ -142,29 +144,46 @@ async def execution_pass_rate(
     单条调试（DEBUG）仍是正式的测试执行，保留统计。
     """
     since = datetime.now() - timedelta(hours=hours)
-    row = (
-        await db.execute(
-            select(
-                func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
-                func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
-                    "passed"
-                ),
-            ).where(
-                ExecutionRecord.started_at >= since,
-                ExecutionRecord.source != ExecutionSource.SANDBOX,
+
+    async def _load() -> dict[str, Any]:
+        row = (
+            await db.execute(
+                select(
+                    func.count(ExecutionRecord.id).label("total"),
+                    func.count(ExecutionRecord.pass_flag).label("measured"),
+                    func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
+                        "passed"
+                    ),
+                ).where(
+                    ExecutionRecord.started_at >= since,
+                    ExecutionRecord.source != ExecutionSource.SANDBOX,
+                )
             )
+        ).one()
+        measured = int(row.measured or 0)
+        passed = int(row.passed or 0)
+        return ExecutionPassRate(
+            window_hours=hours,
+            total=int(row.total or 0),
+            measured=measured,
+            passed=passed,
+            pass_rate=round(passed / measured * 100, 2) if measured else None,
+        ).model_dump(mode="json")
+
+    pid = current_project_id()
+    if pid is None or not settings.cache_enabled:
+        payload = await _load()
+    else:
+        epoch = await read_cache.get_epoch("stats_p", pid)
+        key = f"cache:stats:p{pid}:v{epoch}:pass_rate:h{hours}"
+        payload = await read_cache.get_or_load(
+            key,
+            _load,
+            ttl=settings.cache_stats_ttl_seconds,
+            singleflight=True,
+            domain="stats",
         )
-    ).one()
-    measured = int(row.measured or 0)
-    passed = int(row.passed or 0)
-    return ExecutionPassRate(
-        window_hours=hours,
-        total=int(row.total or 0),
-        measured=measured,
-        passed=passed,
-        pass_rate=round(passed / measured * 100, 2) if measured else None,
-    )
+    return ExecutionPassRate.model_validate(payload)
 
 
 @router.get(

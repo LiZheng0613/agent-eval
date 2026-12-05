@@ -15,6 +15,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import noload
 
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
     current_domain_code_var,
@@ -1541,6 +1542,11 @@ class CaseExecutor:
                     )
                 )
             await db.commit()
+            if str(record.source or "") != ExecutionSource.SANDBOX.value:
+                project_id = int(record.project_id) if record.project_id else None
+                if project_id is not None:
+                    await read_cache.bump_epoch("stats_p", project_id)
+                await read_cache.bump_epoch("overview", "global")
         await _publish_execution_event(
             execution_id,
             event_type="status",

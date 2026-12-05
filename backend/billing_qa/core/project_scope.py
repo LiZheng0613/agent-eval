@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.asset_scope import can_manage_domain_assets
+from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.context import (
     CurrentUser,
@@ -125,8 +126,8 @@ async def domain_derived_role_ids(
     ).all()
     wanted = "qa_role_id" if (stage or "").upper() == "QA" else "dev_role_id"
     role_ids: list[int] = []
-    for _rid, dev_role_id, qa_role_id, status in rows:
-        if status != "ACTIVE":
+    for _rid, dev_role_id, qa_role_id, role_status in rows:
+        if role_status != "ACTIVE":
             continue
         derived = qa_role_id if wanted == "qa_role_id" else dev_role_id
         if derived is not None and derived not in role_ids:
@@ -307,10 +308,50 @@ async def resolve_project_for_user(
     if not project.is_active:
         raise _forbidden("项目已停用")
 
-    merged, can_write_domain = await compute_project_permissions(
-        db, user, project, via_default=via_default
-    )
+    from billing_qa.core.authz import is_platform_admin
 
+    merged: frozenset[str]
+    can_write_domain: bool
+    if user.is_pat or is_platform_admin(user) or not settings.cache_enabled:
+        merged, can_write_domain = await compute_project_permissions(
+            db, user, project, via_default=via_default
+        )
+    else:
+        eu = await read_cache.get_epoch("u", user.id)
+        ep = await read_cache.get_epoch("p", project.id)
+        ed = await read_cache.get_epoch("d", project.domain_id)
+        er = await read_cache.get_epoch("roles", "global")
+        cache_key = (
+            f"cache:authz:u{user.id}:p{project.id}:v{eu}.{ep}.{ed}.{er}"
+        )
+        cached = await read_cache.get_json(cache_key, domain="authz")
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("permissions"), list)
+        ):
+            merged = frozenset(str(item) for item in cached["permissions"])
+            can_write_domain = bool(cached.get("can_write_domain"))
+        else:
+            merged, can_write_domain = await compute_project_permissions(
+                db, user, project, via_default=via_default
+            )
+            await read_cache.set_json(
+                cache_key,
+                {
+                    "project": {
+                        "id": project.id,
+                        "code": project.code,
+                        "stage": project.stage,
+                        "domain_id": project.domain_id,
+                        "domain_code": domain.code,
+                        "is_active": bool(project.is_active),
+                    },
+                    "domain_active": bool(domain.is_active),
+                    "permissions": sorted(merged),
+                    "can_write_domain": can_write_domain,
+                },
+                ttl=settings.cache_authz_ttl_seconds,
+            )
     info = ProjectInfo(
         id=project.id,
         code=project.code,

@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.authz import require_platform_permission
+from billing_qa.core.cache import read_cache
 from billing_qa.core.context import CurrentUser
-from billing_qa.core.permissions import SYSTEM_ADMIN_CODE
 from billing_qa.db.session import get_db
 from billing_qa.models.user import SysRole
 from billing_qa.schemas.role import (
@@ -105,6 +105,7 @@ async def create_role_api(
         user_agent=user_agent,
         path=request.url.path,
     )
+    await read_cache.bump_epoch("roles", "global")
     detail = await get_role_detail(db, role.id)
     return _detail(*detail)
 
@@ -132,6 +133,7 @@ async def update_role_api(
         user_agent=user_agent,
         path=request.url.path,
     )
+    await read_cache.bump_epoch("roles", "global")
     detail = await get_role_detail(db, role_id)
     return _detail(*detail)
 
@@ -154,6 +156,7 @@ async def set_role_permissions_api(
         user_agent=user_agent,
         path=request.url.path,
     )
+    await read_cache.bump_epoch("roles", "global")
     detail = await get_role_detail(db, role_id)
     return _detail(*detail)
 
@@ -174,6 +177,7 @@ async def delete_role_api(
         user_agent=user_agent,
         path=request.url.path,
     )
+    await read_cache.bump_epoch("roles", "global")
 
 
 @router.get("/permissions/catalog", response_model=list[PermissionOut], summary="权限目录")

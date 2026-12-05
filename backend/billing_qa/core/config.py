@@ -120,6 +120,15 @@ class Settings(BaseSettings):
     redis_url: str = "redis://127.0.0.1:6379/1"
     redis_key_prefix: str = "batchtest:"
 
+    # ---------- 精准只读缓存（ARCH-005 §4 / §7.1）----------
+    # 是否开启 ReadCache（无 Valkey/Redis 时自动直穿 PG）。
+    cache_enabled: bool = True
+    cache_authz_ttl_seconds: int = 60
+    cache_asset_ttl_seconds: int = 120
+    cache_stats_ttl_seconds: int = 30
+    # Worker 进程内 BatchTask.qps_limit 微缓存 TTL（秒）。
+    worker_micro_cache_ttl_seconds: float = 5.0
+
     # ---------- 安全 ----------
     secret_key: str = "change-me-to-a-long-random-secret"
     # 历史旧密钥（逗号分隔的 Fernet 密钥），用于不停机轮换：解密按 主密钥→旧密钥 顺序尝试，
