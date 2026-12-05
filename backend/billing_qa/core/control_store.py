@@ -102,6 +102,13 @@ end
 return 0
 """
 
+# 一次性读取并删除（等价 GETDEL；兼容不支持 GETDEL 的 Redis 代理 / 旧版本）
+_TAKE_TRANSIENT_SCRIPT = """
+local value = redis.call('get', KEYS[1])
+redis.call('del', KEYS[1])
+return value
+"""
+
 # ARCH-005 Fix-3：只读预检并发槽位余量（单 Key，O(log N)）。
 # 清理已过期成员后返回剩余可用槽位数；不写入任何成员，绝不饿死队列。
 _AVAILABLE_SLOTS_SCRIPT = """
@@ -873,7 +880,7 @@ class ControlStore:
         key = self.transient_key(namespace, token)
         if self._redis is not None:
             try:
-                value = await self._redis.getdel(key)
+                value = await self._redis.eval(_TAKE_TRANSIENT_SCRIPT, 1, key)
                 self._connected = True
                 return value
             except Exception as exc:
