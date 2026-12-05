@@ -72,6 +72,70 @@ class PreHookConfig(BaseModel):
         return value
 
 
+class ExtractRule(BaseModel):
+    """三元提取规则：支持 body JSONPath / response headers / Set-Cookie。"""
+
+    source: Literal["body", "header", "cookie"] = "body"
+    expr: str = Field(min_length=1, max_length=1024)
+    required: bool = True
+
+
+class PreHookStep(BaseModel):
+    """有序多步前置鉴权流水线中的单步（ARCH-006 §3.2）。"""
+
+    step_id: str = Field(min_length=1, max_length=64)
+    name: str = ""
+    enabled: bool = True
+    # 条件跳过（Jinja2 沙箱布尔表达式）：为 True 时跳过该步骤
+    skip_if: str | None = Field(default=None, max_length=1024)
+
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "POST"
+    # 可独立底座地址（登录中心与 Agent 网关不同域）；为空默认当前 env.base_url
+    base_url: str | None = None
+    path: str = "/"
+    headers: dict[str, str] = Field(default_factory=dict)
+    cookies: dict[str, str] = Field(default_factory=dict)
+    # 跨域 Cookie 桥接开关：允许把该步 Set-Cookie 注入本执行跨主机 Cookie 池
+    forward_cookies_across_hosts: bool = True
+    body: Any = None
+    # 支持简写 {"auth_token": "$.data.token"} 或完整 ExtractRule 对象
+    extract: dict[str, str | ExtractRule] = Field(default_factory=dict)
+    token_jsonpath: str | None = None
+    token_var: str = "auth_token"
+
+    @field_validator("path")
+    @classmethod
+    def _check_step_path(cls, value: str) -> str:
+        return str(assert_relative_path(value, field="pre_hooks[].path") or "")
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_step_base_url(cls, value: str | None) -> str | None:
+        raw = (value or "").strip()
+        if not raw:
+            return None
+        if not raw.startswith(("http://", "https://")):
+            raise ValueError("pre_hooks[].base_url 必须以 http:// 或 https:// 开头")
+        normalized = raw.rstrip("/")
+        assert_url_syntax(normalized, field="pre_hooks[].base_url")
+        return normalized
+
+    @field_validator("extract")
+    @classmethod
+    def _check_step_extract(
+        cls, value: dict[str, str | ExtractRule]
+    ) -> dict[str, str | ExtractRule]:
+        pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        for key, rule in value.items():
+            if not pattern.match(str(key)):
+                raise ValueError(f"前置步骤提取变量名不合法: {key!r}")
+            expr = rule.expr if isinstance(rule, ExtractRule) else str(rule or "")
+            if not expr.strip():
+                raise ValueError(f"前置步骤提取变量 {key} 缺少表达式")
+        return value
+
+
+
 class BasicAuthIn(BaseModel):
     """环境级 Basic 鉴权：执行时生成 Authorization: Basic <base64(账号:密码)>。"""
 
@@ -166,6 +230,11 @@ class EnvironmentBase(BaseModel):
     is_stream: bool = False
     extractors: dict | None = Field(default_factory=lambda: dict(DEFAULT_EXTRACTORS))
     pre_hook: PreHookConfig | None = None
+    # ---- ARCH-006：多步前置鉴权链 / Cookie 模板 / 外部底座绑定 ----
+    pre_hooks: list[PreHookStep] | None = None
+    cookies_template: dict[str, str] | None = None
+    telemetry_provider_id: int | None = Field(default=None, ge=1)
+    telemetry_binding: dict | None = None
     basic_auth: BasicAuthIn | None = None
     mtls: MtlsAuthIn | None = None
     session_mode: Literal["SERVER_RETURNED", "CLIENT_GENERATED"] = "SERVER_RETURNED"
@@ -269,6 +338,10 @@ class EnvironmentUpdate(BaseModel):
         return validate_extractors(value)
 
     pre_hook: PreHookConfig | None = None
+    pre_hooks: list[PreHookStep] | None = None
+    cookies_template: dict[str, str] | None = None
+    telemetry_provider_id: int | None = Field(default=None, ge=1)
+    telemetry_binding: dict | None = None
     basic_auth: BasicAuthIn | None = None
     mtls: MtlsAuthIn | None = None
     session_mode: Literal["SERVER_RETURNED", "CLIENT_GENERATED"] | None = None
@@ -295,6 +368,10 @@ class EnvironmentOut(ORMModel):
     is_stream: bool
     extractors: dict | None
     pre_hook: dict | None
+    pre_hooks: list[dict] | None = None
+    cookies_template: dict | None = None
+    telemetry_provider_id: int | None = None
+    telemetry_binding: dict | None = None
     basic_auth: BasicAuthOut | None = None
     mtls: MtlsAuthOut | None = None
     session_mode: str
@@ -356,6 +433,10 @@ class EnvDebugChatRequest(BaseModel):
     case_id: int = Field(ge=1, description="选中的用例 id")
     query: str | None = Field(
         default=None, max_length=4000, description="调试消息内容，留空则使用用例配置的提问"
+    )
+    # 临时调试变量（如 ToC 临时测试账号 username/password），不写回环境配置
+    debug_variables: dict[str, str] | None = Field(
+        default=None, description="试跑临时变量，覆盖用例 request_variables"
     )
 
 

@@ -119,13 +119,41 @@ def merge_placeholders(
 
 
 def mask_pre_hook(pre_hook: Any) -> Any:
-    """脱敏前置接口配置中的 headers / body 敏感字段。"""
+    """脱敏前置接口配置中的 headers / body / cookies 敏感字段。
+
+    兼容单步 ``pre_hook`` 对象与多步 ``pre_hooks`` 数组：Cookie 值默认全部视为
+    敏感，仅保留纯 ``{{ var }}`` 模板骨架，避免 QA 明文 Cookie 回传给无密钥权限成员。
+    """
+    if isinstance(pre_hook, list):
+        return [mask_pre_hook(item) for item in pre_hook]
     if isinstance(pre_hook, dict):
         masked = dict(pre_hook)
         masked["headers"] = mask_mapping(pre_hook.get("headers") or {})
         masked["body"] = mask_nested(pre_hook.get("body"))
+        if isinstance(pre_hook.get("cookies"), dict):
+            masked["cookies"] = mask_cookie_mapping(pre_hook.get("cookies"))
         return masked
     return pre_hook
+
+
+def mask_cookie_mapping(mapping: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Cookie 映射全量脱敏：除纯模板引用外，所有字面量值一律掩码。"""
+    if not isinstance(mapping, dict):
+        return mapping
+    return {
+        key: (
+            value
+            if value in (None, "") or is_template_reference(value)
+            else MASK
+        )
+        for key, value in mapping.items()
+    }
+
+
+def mask_cookies_template(mapping: dict[str, Any] | None) -> dict[str, Any] | None:
+    """主对话 ``cookies_template`` 的脱敏别名（保持骨架）。"""
+    return mask_cookie_mapping(mapping)
+
 
 
 _URL_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]*:)[^/\s@]+(@)")
@@ -169,6 +197,8 @@ __all__ = (
     "SENSITIVE_KEY_MARKERS",
     "is_placeholder",
     "is_sensitive_key",
+    "mask_cookie_mapping",
+    "mask_cookies_template",
     "mask_mapping",
     "mask_nested",
     "mask_pre_hook",

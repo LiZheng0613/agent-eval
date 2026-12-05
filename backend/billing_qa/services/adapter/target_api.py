@@ -37,6 +37,8 @@ from billing_qa.services.adapter.extractor import (
 )
 from billing_qa.services.adapter.renderer import format_history, render_structure
 from billing_qa.services.adapter.sse import consume_sse
+from billing_qa.services.capability.placeholders import redact_secrets
+from billing_qa.services.templating.engine import evaluate_expression, render_text
 
 logger = get_logger(__name__)
 
@@ -81,6 +83,11 @@ class EnvContext:
     pre_hook: dict | None
     timeout_seconds: float
     verify_ssl: bool
+    # ---- ARCH-006：多步前置鉴权链 / 双向 Cookie / 外部底座绑定 ----
+    pre_hooks: list[dict] | None = None
+    cookies_template: dict[str, str] | None = None
+    telemetry_provider_id: int | None = None
+    telemetry_binding: dict | None = None
     variables: dict[str, str] = field(default_factory=dict)
     secret_keys: set[str] = field(default_factory=set)
     session_mode: str = "SERVER_RETURNED"
@@ -112,6 +119,10 @@ class EnvContext:
             is_stream=bool(env.is_stream),
             extractors=env.extractors or dict(DEFAULT_EXTRACTORS),
             pre_hook=env.pre_hook,
+            pre_hooks=env.pre_hooks,
+            cookies_template=env.cookies_template,
+            telemetry_provider_id=env.telemetry_provider_id,
+            telemetry_binding=env.telemetry_binding,
             timeout_seconds=env.timeout_seconds or 60.0,
             verify_ssl=env.verify_ssl,
             variables=variables,
@@ -156,9 +167,22 @@ class TargetApiAdapter:
         assert_relative_path(env.api_path, field="api_path")
         if isinstance(env.pre_hook, dict):
             assert_relative_path(env.pre_hook.get("path"), field="pre_hook.path")
+        for index, step in enumerate(env.pre_hooks or []):
+            if not isinstance(step, dict):
+                continue
+            assert_relative_path(
+                step.get("path"), field=f"pre_hooks[{index}].path"
+            )
+            if step.get("base_url"):
+                assert_url_syntax(
+                    str(step["base_url"]), field=f"pre_hooks[{index}].base_url"
+                )
         self._target_checked = False
         self._token_loaded = False
-        self._hook_variables: dict[str, str] = {}
+        self._hook_variables: dict[str, Any] = {}
+        # ARCH-006 SEC-01：每条执行独占 CookieJar 与跨主机桥接池，绝不跨执行复用。
+        self._cookies = httpx.Cookies()
+        self._bridge_cookies: dict[str, str] = {}
         self._token_lock = asyncio.Lock()
         self._client_lock = asyncio.Lock()
         self._mtls_dir: str | None = None
@@ -239,6 +263,7 @@ class TargetApiAdapter:
         return httpx.AsyncClient(
             timeout=timeout,
             verify=verify,
+            cookies=self._cookies,
             # P0-04：禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址
             follow_redirects=False,
             limits=httpx.Limits(
@@ -285,88 +310,230 @@ class TargetApiAdapter:
             latency = round((time.perf_counter() - started) * 1000, 2)
             return False, None, latency, f"{type(exc).__name__}: {exc}"
 
+    def _resolved_pre_hooks(self) -> list[dict[str, Any]]:
+        """优先读取 ``pre_hooks``；为空时兼容包装存量单步 ``pre_hook``。"""
+        hooks = self.env.pre_hooks
+        if isinstance(hooks, list) and hooks:
+            return [dict(item) for item in hooks if isinstance(item, dict)]
+        hook = self.env.pre_hook
+        if isinstance(hook, dict) and hook.get("enabled"):
+            return [dict(hook)]
+        return []
+
+    @staticmethod
+    def _normalize_extract_rules(step: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """把简写 / 完整 ExtractRule / 老 token_jsonpath 统一成规则字典。"""
+        rules: dict[str, dict[str, Any]] = {}
+        raw = step.get("extract") or {}
+        if isinstance(raw, dict):
+            for name, rule in raw.items():
+                if hasattr(rule, "model_dump"):
+                    rule = rule.model_dump()
+                if isinstance(rule, dict):
+                    rules[str(name)] = {
+                        "source": str(rule.get("source") or "body").lower(),
+                        "expr": str(rule.get("expr") or ""),
+                        "required": bool(rule.get("required", True)),
+                    }
+                else:
+                    rules[str(name)] = {
+                        "source": "body",
+                        "expr": str(rule or ""),
+                        "required": True,
+                    }
+        if not rules and step.get("token_jsonpath"):
+            rules[str(step.get("token_var") or "auth_token")] = {
+                "source": "body",
+                "expr": str(step.get("token_jsonpath")),
+                "required": True,
+            }
+        return rules
+
+    @staticmethod
+    def _scalar_text(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (int, float, bool)):
+            return str(value)
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    @staticmethod
+    def _extract_rule_value(
+        rule: dict[str, Any],
+        payload: Any,
+        response: httpx.Response,
+        bridge: dict[str, str],
+    ) -> Any:
+        source = str(rule.get("source") or "body").lower()
+        expr = str(rule.get("expr") or "")
+        if source == "header":
+            return response.headers.get(expr)
+        if source == "cookie":
+            return response.cookies.get(expr) or bridge.get(expr)
+        return extract_value(payload, expr)
+
+    async def _run_pre_hook_step(
+        self,
+        client: httpx.AsyncClient,
+        step: dict[str, Any],
+        variables: dict[str, Any],
+        *,
+        index: int,
+    ) -> None:
+        """执行单个前置步骤：SSRF 双检 → 全量渲染 → 请求 → 三元提取 + Cookie 接管。"""
+        step_id = str(step.get("step_id") or f"step_{index}")
+        base_url = str(step.get("base_url") or self.env.base_url)
+        assert_url_syntax(base_url, field=f"pre_hooks[{step_id}].base_url")
+        await assert_url_allowed(base_url, field=f"pre_hooks[{step_id}].base_url")
+
+        missing: list[str] = []
+        errors: list[str] = []
+        raw_path = str(step.get("path") or "/")
+        rendered_path, path_missing = render_text(raw_path, variables, errors)
+        missing.extend(path_missing)
+        assert_relative_path(rendered_path, field=f"pre_hooks[{step_id}].path")
+        url = join_environment_url(
+            base_url.rstrip("/"), rendered_path, field=f"pre_hooks[{step_id}].path"
+        )
+        method = str(step.get("method") or "POST").upper()
+        headers = render_structure(
+            step.get("headers") or {}, variables, missing, errors
+        )
+        cookies = render_structure(step.get("cookies") or {}, variables, missing, errors)
+        body = render_structure(step.get("body"), variables, missing, errors)
+        if errors:
+            raise TargetApiError(
+                f"前置步骤 {step_id} 模板表达式错误: " + "; ".join(dict.fromkeys(errors))
+            )
+        if missing:
+            raise TargetApiError(
+                f"前置步骤 {step_id} 变量缺失: " + ", ".join(dict.fromkeys(missing))
+            )
+        final_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        auth_header = basic_auth_header(self.env.basic_username, self.env.basic_password)
+        if auth_header and not any(
+            key.lower() == "authorization" for key in final_headers
+        ):
+            final_headers["Authorization"] = auth_header
+        explicit_cookies = {
+            str(key): str(value)
+            for key, value in (cookies or {}).items()
+            if value not in (None, "")
+        }
+        # 合并顺序：前置积累 Set-Cookie（含跨主机桥接） → 当前 step.cookies（显式覆盖）
+        merged_cookies = {**self._bridge_cookies, **explicit_cookies}
+        request_kwargs: dict[str, Any] = {
+            "headers": final_headers or None,
+            "cookies": merged_cookies or None,
+        }
+        if method in {"GET", "DELETE"}:
+            request_kwargs["params"] = body if isinstance(body, dict) else None
+        else:
+            request_kwargs["json"] = body
+        try:
+            response = await client.request(method, url, **request_kwargs)
+        except httpx.HTTPError as exc:
+            raise TargetApiError(
+                f"前置步骤 {step_id} 调用失败: {exc}", retryable=True
+            ) from exc
+        if response.status_code >= 400:
+            raise TargetApiError(
+                f"前置步骤 {step_id} 失败 HTTP {response.status_code}: "
+                f"{response.text[:300]}",
+                retryable=is_retryable_status(response.status_code),
+            )
+        raw_body = await _read_bounded(response, _MAX_RESPONSE_BYTES)
+        try:
+            payload: Any = json.loads(raw_body) if raw_body else None
+        except ValueError:
+            payload = None
+
+        rules = self._normalize_extract_rules(step)
+        missing_required: list[str] = []
+        for name, rule in rules.items():
+            value = self._extract_rule_value(
+                rule, payload, response, self._bridge_cookies
+            )
+            if value in (None, ""):
+                if rule.get("required", True):
+                    missing_required.append(name)
+                continue
+            self._hook_variables[name] = self._scalar_text(value)
+        if missing_required:
+            raise TargetApiError(
+                f"前置步骤 {step_id} 未提取到字段: {', '.join(missing_required)}，"
+                "请检查 extract 配置"
+            )
+        # 服务端下发的 Set-Cookie 进入本执行独占 Jar；跨域桥接池同步接管，
+        # 以便后续不同域名的网关也能携带本执行登录态（绝不写回全局/Redis）。
+        if bool(step.get("forward_cookies_across_hosts", True)):
+            for name, value in response.cookies.items():
+                self._bridge_cookies[str(name)] = str(value)
+
     async def _ensure_token(
         self, client: httpx.AsyncClient, extra_variables: dict[str, Any] | None = None
     ) -> None:
-        """执行前置接口钩子（每次执行一次），提取变量注入运行时变量池。
+        """执行有序前置鉴权流水线（每条执行一次，单执行内多轮粘性复用）。
 
-        仅在成功提取后才置 ``_token_loaded = True``，避免瞬时网络/5xx 失败
-        后永久毒化同实例后续调用；提取变量写入适配器实例字段而非原地修改
-        ``self.env.variables``。
+        仅在完整成功后才置 ``_token_loaded = True``，避免瞬时网络/5xx 失败
+        永久毒化同实例后续调用；提取变量写入适配器实例字段，绝不跨执行共享。
         """
         if self._token_loaded:
             return
         async with self._token_lock:
             if self._token_loaded:
                 return
-            hook = self.env.pre_hook or {}
-            if not hook.get("enabled"):
+            steps = self._resolved_pre_hooks()
+            if not steps:
                 self._token_loaded = True
                 return
+            # 变量优先级：环境变量 < 前置提取（后步覆盖前步） < 用例 request_variables
             variables: dict[str, Any] = dict(self.env.variables)
+            variables.update(self._hook_variables)
             variables.update(extra_variables or {})
-            missing: list[str] = []
-            errors: list[str] = []
-            headers = render_structure(hook.get("headers") or {}, variables, missing, errors)
-            body = render_structure(hook.get("body"), variables, missing, errors)
-            if errors:
-                unique_errors = list(dict.fromkeys(errors))
-                raise TargetApiError("前置接口模板表达式错误: " + "; ".join(unique_errors))
-            if missing:
-                unique = list(dict.fromkeys(missing))
-                raise TargetApiError(f"前置接口变量缺失: {', '.join(unique)}")
-            final_headers = {str(k): str(v) for k, v in (headers or {}).items()}
-            auth_header = basic_auth_header(
-                self.env.basic_username, self.env.basic_password
-            )
-            if auth_header and not any(
-                key.lower() == "authorization" for key in final_headers
-            ):
-                final_headers["Authorization"] = auth_header
-            url = self._join_url(hook.get("path"), field="pre_hook.path")
-            method = str(hook.get("method") or "POST").upper()
-            try:
-                if method == "GET":
-                    response = await client.request(
-                        method, url, headers=final_headers or None, params=body or None
-                    )
-                else:
-                    response = await client.request(
-                        method, url, headers=final_headers or None, json=body
-                    )
-            except httpx.HTTPError as exc:
-                raise TargetApiError(f"前置接口调用失败: {exc}", retryable=True) from exc
-            if response.status_code >= 400:
-                raise TargetApiError(
-                    f"前置接口失败 HTTP {response.status_code}: {response.text[:300]}",
-                    retryable=is_retryable_status(response.status_code),
+            for index, step in enumerate(steps, start=1):
+                if not bool(step.get("enabled", True)):
+                    continue
+                skip_if = step.get("skip_if")
+                if skip_if:
+                    condition = evaluate_expression(str(skip_if), variables)
+                    if bool(condition):
+                        logger.info(
+                            "前置步骤 %s 命中 skip_if，已安全跳过",
+                            step.get("step_id") or index,
+                        )
+                        continue
+                await self._run_pre_hook_step(
+                    client, step, variables, index=index
                 )
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise TargetApiError("前置接口响应不是合法 JSON", retryable=True) from exc
-            extractions = hook.get("extract") or {}
-            if extractions:
-                extracted: dict[str, Any] = {}
-                for name, expression in extractions.items():
-                    value = extract_value(payload, str(expression))
-                    if value not in (None, ""):
-                        extracted[str(name)] = value
-                empty = [str(name) for name in extractions if str(name) not in extracted]
-                if empty:
-                    raise TargetApiError(
-                        f"前置接口未提取到字段: {', '.join(empty)}，请检查 extract 配置"
-                    )
-                for name, value in extracted.items():
-                    self._hook_variables[name] = str(value)
-                self._token_loaded = True
-                return
-            token = extract_value(payload, hook.get("token_jsonpath") or "$.data.token")
-            if token in (None, ""):
-                raise TargetApiError("前置接口未提取到 Token，请检查 token_jsonpath 配置")
-            token_var = hook.get("token_var") or "auth_token"
-            self._hook_variables[token_var] = str(token)
+                variables.update(self._hook_variables)
             self._token_loaded = True
+
+    def _main_request_cookies(self, variables: dict[str, Any]) -> dict[str, str]:
+        """主对话 Cookie 合成：桥接 Cookie → 显式 cookies_template（同名覆盖）。"""
+        explicit: dict[str, str] = {}
+        if isinstance(self.env.cookies_template, dict):
+            rendered = render_structure(
+                self.env.cookies_template, variables, [], []
+            )
+            explicit = {
+                str(key): str(value)
+                for key, value in (rendered or {}).items()
+                if value not in (None, "")
+            }
+        return {**self._bridge_cookies, **explicit}
+
+    def _redacted_payload(self, value: Any) -> Any:
+        """入 Trace 前用本执行提取出的敏感变量再做一次兜底脱敏。"""
+        secrets = {
+            str(item)
+            for item in self._hook_variables.values()
+            if item not in (None, "")
+        }
+        return redact_secrets(value, secrets)
+
 
     # ------------------------------------------------------------------ #
     # 对话调用
@@ -428,6 +595,8 @@ class TargetApiAdapter:
                 "headers": _sanitize_headers(final_headers),
                 "body": body,
             }
+            # 主对话 Cookie：本执行 Jar 自动携带同域 Cookie，另叠加跨主机桥接与显式模板
+            request_cookies = self._main_request_cookies(variables)
             started = time.perf_counter()
             try:
                 stream_kwargs: dict[str, Any] = (
@@ -440,6 +609,7 @@ class TargetApiAdapter:
                     self.env.api_method,
                     self.env.chat_url,
                     headers=final_headers,
+                    cookies=request_cookies or None,
                     **stream_kwargs,
                 ) as response:
                     if response.status_code >= 400:
@@ -493,8 +663,8 @@ class TargetApiAdapter:
                             raw_db_data=extracted.get("raw_db_data"),
                             tool_calls=extracted.get("tool_calls"),
                             status_code=response.status_code,
-                            request_payload=request_payload,
-                            response_payload={
+                            request_payload=self._redacted_payload(request_payload),
+                            response_payload=self._redacted_payload({
                                 "mode": "sse",
                                 "status_code": response.status_code,
                                 "headers": _sanitize_headers(dict(response.headers)),
@@ -503,7 +673,7 @@ class TargetApiAdapter:
                                 "frames": sse_result.frames[-50:],
                                 "content": sse_result.content,
                                 "extraction": extraction_trace or None,
-                            },
+                            }),
                         )
                     text = await _read_bounded(response, _MAX_RESPONSE_BYTES)
                     latency = round((time.perf_counter() - started) * 1000, 2)
@@ -539,14 +709,14 @@ class TargetApiAdapter:
                         raw_db_data=extracted.get("raw_db_data"),
                         tool_calls=extracted.get("tool_calls"),
                         status_code=response.status_code,
-                        request_payload=request_payload,
-                        response_payload={
+                        request_payload=self._redacted_payload(request_payload),
+                        response_payload=self._redacted_payload({
                             "mode": "json",
                             "status_code": response.status_code,
                             "headers": _sanitize_headers(dict(response.headers)),
                             "body": payload,
                             "extraction": extraction_trace or None,
-                        },
+                        }),
                     )
             except httpx.TimeoutException as exc:
                 raise TargetApiError(

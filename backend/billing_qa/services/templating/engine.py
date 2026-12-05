@@ -405,3 +405,53 @@ def render_prompt(template: str, variables: dict[str, Any], *, strict: bool = Tr
         if missing:
             raise ValidationError(f"模板变量缺失: {', '.join(missing)}")
     return rendered
+
+
+@lru_cache(maxsize=512)
+def _compile_expression(expression: str) -> Any:
+    return _ENV.compile_expression(expression)
+
+
+def evaluate_expression(
+    expression: str,
+    variables: dict[str, Any],
+    errors: list[str] | None = None,
+) -> Any:
+    """在 Jinja2 沙箱中求值单个布尔/任意表达式（``pre_hooks[].skip_if``）。
+
+    未定义变量按 ``None`` 处理（``skip_if`` 缺省视为不跳过），语法或预算错误
+    写入 ``errors`` 并返回 ``None``，由调用方决定是否中断。
+    """
+    raw = (expression or "").strip()
+    if not raw:
+        return None
+    if len(raw) > MAX_TEMPLATE_CHARS:
+        if errors is not None:
+            errors.append(f"模板表达式长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
+        return None
+    budget_token = _loop_budget.set([MAX_RENDER_LOOP_STEPS])
+    try:
+        render_vars = {
+            name: value for name, value in variables.items() if value is not None
+        }
+        return _compile_expression(raw)(**render_vars)
+    except jinja2.UndefinedError:
+        return None
+    except jinja2.TemplateSyntaxError as exc:
+        if errors is not None:
+            errors.append(_syntax_message(exc))
+        return None
+    except (
+        jinja2.TemplateError,
+        ArithmeticError,
+        TypeError,
+        ValueError,
+        LookupError,
+        UnicodeError,
+    ) as exc:
+        if errors is not None:
+            errors.append(f"模板表达式求值失败: {exc}")
+        return None
+    finally:
+        _loop_budget.reset(budget_token)
+

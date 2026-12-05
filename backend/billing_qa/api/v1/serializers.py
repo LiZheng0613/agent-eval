@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.asset_scope import resolve_l2_by_code
 from billing_qa.core.crypto import decrypt_value, mask_value
-from billing_qa.core.secret_masker import mask_mapping, mask_nested, mask_pre_hook
+from billing_qa.core.secret_masker import (
+    mask_cookies_template,
+    mask_mapping,
+    mask_nested,
+    mask_pre_hook,
+)
 from billing_qa.db.session import current_domain_id, current_project_id
 from billing_qa.models.environment import Environment
 from billing_qa.models.execution import ExecutionRecord
@@ -55,6 +60,8 @@ def env_to_out(env: Environment, *, reveal: bool = False) -> EnvironmentOut:
         # P1-05：无 environment:secret_read 时，headers_template / pre_hook 中的凭据明文必须脱敏
         fields["headers_template"] = mask_mapping(fields.get("headers_template"))
         fields["pre_hook"] = mask_pre_hook(fields.get("pre_hook"))
+        fields["pre_hooks"] = mask_pre_hook(fields.get("pre_hooks"))
+        fields["cookies_template"] = mask_cookies_template(fields.get("cookies_template"))
     if fields.get("visibility") is None:
         fields["visibility"] = "SHARED"
     if fields.get("is_archived") is None:
