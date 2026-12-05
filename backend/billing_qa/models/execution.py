@@ -173,6 +173,8 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
     telemetry_next_retry_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="下一次异步回填时间"
     )
+    # 冷盘根键 telemetry 解压后挂载的临时属性（非数据库列）
+    telemetry = None
 
     turns: Mapped[list[TurnTrace]] = relationship(
         back_populates="execution",
@@ -241,6 +243,8 @@ class TurnTrace(Base, StrictProjectScopedMixin):
         Integer, comment="执行轨迹压缩文件字节数"
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
+    # ARCH-006：多轨数据仅存冷盘，hydrate 时挂载到内存临时属性（非数据库列）
+    telemetry_tracks = None
 
     execution: Mapped[ExecutionRecord] = relationship(back_populates="turns")
 

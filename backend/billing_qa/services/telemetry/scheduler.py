@@ -1,0 +1,333 @@
+"""阶段 B：外部调用链异步退避回填调度（cron 驱动，FOR UPDATE 围栏防覆盖）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import noload
+
+from billing_qa.core.config import settings
+from billing_qa.core.logging import get_logger
+from billing_qa.db.base import now
+from billing_qa.db.session import open_bypass_session, open_scoped_session
+from billing_qa.models.environment import Environment
+from billing_qa.models.execution import ExecutionRecord, TurnTrace
+from billing_qa.models.telemetry_provider import TelemetryProvider
+from billing_qa.models.workspace import AgentDomain, Project
+from billing_qa.services.storage.hydrate import hydrate_execution_detail, load_case_snapshot
+from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
+from billing_qa.services.telemetry import runner as telemetry_runner
+
+logger = get_logger(__name__)
+
+_PENDING_STATUSES = ("PENDING", "PARTIAL")
+
+
+async def _candidates(limit: int) -> list[dict[str, Any]]:
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(
+                    ExecutionRecord.id,
+                    ExecutionRecord.project_id,
+                    ExecutionRecord.project_stage,
+                    ExecutionRecord.reclaim_count,
+                    ExecutionRecord.telemetry_status,
+                    Project.domain_id,
+                    AgentDomain.code,
+                )
+                .join(Project, Project.id == ExecutionRecord.project_id)
+                .join(AgentDomain, AgentDomain.id == Project.domain_id)
+                .where(
+                    ExecutionRecord.telemetry_status.in_(_PENDING_STATUSES),
+                    ExecutionRecord.telemetry_next_retry_at.is_not(None),
+                    ExecutionRecord.telemetry_next_retry_at <= now(),
+                )
+                .order_by(ExecutionRecord.telemetry_next_retry_at.asc())
+                .limit(int(limit))
+            )
+        ).all()
+    return [
+        {
+            "execution_id": int(row[0]),
+            "project_id": int(row[1]),
+            "stage": row[2],
+            "reclaim_count": int(row[3] or 0),
+            "status": str(row[4]),
+            "domain_id": row[5],
+            "domain_code": row[6],
+        }
+        for row in rows
+        if row[1] is not None
+    ]
+
+
+async def _load_snapshot(execution_id: int, project_id: int, stage: str | None, domain_id: int | None) -> dict[str, Any] | None:
+    async with open_scoped_session(project_id, stage=stage, domain_id=domain_id) as db:
+        record = await db.scalar(
+            select(ExecutionRecord)
+            .where(ExecutionRecord.id == execution_id)
+            .options(noload("*"))
+        )
+        if record is None:
+            return None
+        env = (
+            await db.get(Environment, int(record.environment_id))
+            if record.environment_id
+            else None
+        )
+        provider = (
+            await db.get(TelemetryProvider, int(env.telemetry_provider_id))
+            if env is not None and env.telemetry_provider_id
+            else None
+        )
+        turns = list(
+            (
+                await db.execute(
+                    select(TurnTrace)
+                    .where(TurnTrace.execution_id == execution_id)
+                    .order_by(TurnTrace.turn_index)
+                )
+            ).scalars().all()
+        )
+        await hydrate_execution_detail(db, record, turns)
+        snapshot = await load_case_snapshot(db, record)
+        request_variables = {}
+        if isinstance(snapshot, dict):
+            request_variables = snapshot.get("request_variables") or {}
+        binding = dict(env.telemetry_binding or {}) if env is not None else {}
+        return {
+            "record": record,
+            "turns": turns,
+            "provider": provider,
+            "binding": binding,
+            "request_variables": request_variables,
+            "trace_ref": record.trace_blob_ref,
+            "started_at": record.started_at,
+            "finished_at": record.finished_at,
+            "trace_uid": record.trace_uid,
+            "project_id": int(record.project_id),
+            "reclaim_count": int(record.reclaim_count or 0),
+        }
+
+
+def _context_factory(snapshot: dict[str, Any]):
+    turns = snapshot["turns"]
+    session_id = None
+    for turn in reversed(turns):
+        if turn.session_id:
+            session_id = str(turn.session_id)
+            break
+
+    def _factory(client: Any) -> Any:
+        return telemetry_runner.build_context(
+            execution_id=int(snapshot["record"].id),
+            trace_uid=str(snapshot["trace_uid"]),
+            project_id=int(snapshot["project_id"]),
+            session_id=session_id,
+            started_at=snapshot["started_at"],
+            finished_at=snapshot["finished_at"],
+            hook_variables={"conversation_id": session_id} if session_id else {},
+            request_variables=snapshot["request_variables"],
+            binding_config=snapshot["binding"],
+            provider_config=(
+                snapshot["provider"].collector_config
+                if snapshot["provider"] is not None
+                else {}
+            ),
+            turns=turns,
+            http_client=client,
+        )
+
+    return _factory
+
+
+async def _commit_result(
+    *,
+    execution_id: int,
+    project_id: int,
+    stage: str | None,
+    domain_id: int | None,
+    domain_code: str | None = None,
+    expected_reclaim_count: int,
+    expected_status: str,
+    result: Any,
+    provider_id: int | None,
+    trace_ref: str | None,
+) -> bool:
+    """在行锁内核对围栏后写盘并推进调度状态；围栏失配立即丢弃。"""
+    async with open_scoped_session(project_id, stage=stage, domain_id=domain_id) as db:
+        record = await db.scalar(
+            select(ExecutionRecord)
+            .where(ExecutionRecord.id == execution_id)
+            .with_for_update(skip_locked=True)
+            .options(noload("*"))
+        )
+        if record is None:
+            return False
+        if (
+            int(record.reclaim_count or 0) != expected_reclaim_count
+            or str(record.status) == "QUEUED"
+            or str(record.telemetry_status) != expected_status
+        ):
+            logger.warning(
+                "STALE_TELEMETRY_DISCARDED execution=%s reclaim=%s->%s status=%s->%s",
+                execution_id,
+                expected_reclaim_count,
+                record.reclaim_count,
+                expected_status,
+                record.telemetry_status,
+            )
+            return False
+        old_attempts = int(record.telemetry_attempts or 0)
+        attempts = old_attempts + 1
+        delays = [5.0, 15.0, 45.0, 120.0]
+        if provider_id is not None:
+            provider = await db.get(TelemetryProvider, int(provider_id))
+            if provider is not None and provider.async_retry_delays:
+                delays = [float(item) for item in provider.async_retry_delays if float(item) > 0] or delays
+
+        if result.status == "COMPLETE":
+            new_status = "ENRICHED"
+            next_retry = None
+        elif result.status == "PERMANENT_ERROR":
+            new_status = "FAILED"
+            next_retry = None
+        else:
+            if old_attempts >= len(delays):
+                new_status = "FAILED"
+                next_retry = None
+            else:
+                new_status = "PARTIAL" if result.patches else "PENDING"
+                next_retry = now() + timedelta(seconds=delays[min(old_attempts, len(delays) - 1)])
+
+        if trace_ref:
+            payload = telemetry_runner.patches_to_payload(result.patches)
+            payload["telemetry"] = {
+                "provider_id": provider_id,
+                "telemetry_meta": telemetry_runner.result_meta(result),
+                "last_error": result.reason if result.status != "COMPLETE" else None,
+                "attempts": attempts,
+                "status": new_status,
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            try:
+                await trace_store.save_execution_trace(
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    task_id=record.task_id,
+                    trace_ref=trace_ref,
+                    payload=payload,
+                    merge=True,
+                    domain_code=domain_code,
+                    stage=stage,
+                )
+            except TraceStorageError:
+                logger.warning(
+                    "遥测异步轨道写盘失败 execution=%s", execution_id, exc_info=True
+                )
+        record.telemetry_status = new_status
+        record.telemetry_attempts = attempts
+        record.telemetry_next_retry_at = next_retry
+        await db.commit()
+        return True
+
+
+async def process_execution(candidate: dict[str, Any]) -> bool:
+    execution_id = int(candidate["execution_id"])
+    project_id = int(candidate["project_id"])
+    stage = candidate.get("stage")
+    domain_id = candidate.get("domain_id")
+    domain_code = candidate.get("domain_code")
+    snapshot = await _load_snapshot(execution_id, project_id, stage, domain_id)
+    if snapshot is None:
+        return False
+    provider = snapshot["provider"]
+    binding = snapshot["binding"]
+    if provider is None or not bool(getattr(provider, "is_active", False)):
+        result = telemetry_runner.TelemetryCollectResult.permanent_error(
+            "环境未绑定启用中的 TelemetryProvider"
+        )
+        return await _commit_result(
+            execution_id=execution_id,
+            project_id=project_id,
+            stage=stage,
+            domain_id=domain_id,
+            domain_code=domain_code,
+            expected_reclaim_count=int(candidate["reclaim_count"]),
+            expected_status=str(candidate["status"]),
+            result=result,
+            provider_id=getattr(provider, "id", None),
+            trace_ref=snapshot["trace_ref"],
+        )
+    if binding.get("async_enabled", True) is False:
+        result = telemetry_runner.TelemetryCollectResult.complete()
+        return await _commit_result(
+            execution_id=execution_id,
+            project_id=project_id,
+            stage=stage,
+            domain_id=domain_id,
+            domain_code=domain_code,
+            expected_reclaim_count=int(candidate["reclaim_count"]),
+            expected_status=str(candidate["status"]),
+            result=result,
+            provider_id=int(provider.id),
+            trace_ref=snapshot["trace_ref"],
+        )
+    if not snapshot["turns"]:
+        result = telemetry_runner.TelemetryCollectResult.permanent_error("执行无任何轮次")
+        return await _commit_result(
+            execution_id=execution_id,
+            project_id=project_id,
+            stage=stage,
+            domain_id=domain_id,
+            domain_code=domain_code,
+            expected_reclaim_count=int(candidate["reclaim_count"]),
+            expected_status=str(candidate["status"]),
+            result=result,
+            provider_id=int(provider.id),
+            trace_ref=snapshot["trace_ref"],
+        )
+    try:
+        result = await telemetry_runner.collect_turns_async(
+            provider,
+            _context_factory(snapshot),
+            timeout_seconds=float(settings.telemetry_async_timeout_seconds),
+        )
+    except Exception as exc:
+        result = telemetry_runner.TelemetryCollectResult.retry_later(
+            f"{type(exc).__name__}: {exc}"[:2000]
+        )
+    return await _commit_result(
+        execution_id=execution_id,
+        project_id=project_id,
+        stage=stage,
+        domain_id=domain_id,
+        domain_code=domain_code,
+        expected_reclaim_count=int(candidate["reclaim_count"]),
+        expected_status=str(candidate["status"]),
+        result=result,
+        provider_id=int(provider.id),
+        trace_ref=snapshot["trace_ref"],
+    )
+
+
+async def run_telemetry_backfill(limit: int | None = None) -> int:
+    """扫描到期 PENDING/PARTIAL 记录并逐条回填；返回成功处理条数。"""
+    batch = int(limit or settings.telemetry_backfill_batch_size)
+    candidates = await _candidates(batch)
+    processed = 0
+    for candidate in candidates:
+        try:
+            if await process_execution(candidate):
+                processed += 1
+        except Exception:
+            logger.exception(
+                "遥测异步回填失败 execution=%s", candidate.get("execution_id")
+            )
+    return processed
+
+
+__all__ = ["process_execution", "run_telemetry_backfill"]

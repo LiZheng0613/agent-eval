@@ -180,6 +180,9 @@ async def hydrate_execution_detail(
             snapshot = data.get("case_snapshot")
             if isinstance(snapshot, dict) and snapshot:
                 record.case_snapshot = snapshot
+            telemetry = data.get("telemetry")
+            if isinstance(telemetry, dict):
+                record.telemetry = telemetry
         else:
             # ref 仍存在但文件已被 TTL 清理：优雅降级为 PG 热数据 + 版本快照。
             record.trace_expired = True

@@ -1,0 +1,801 @@
+"""ARCH-006 外部底座抽象、双轨冷盘合并与异步回填调度测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from typing import Any, ClassVar
+
+import httpx
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.orm import selectinload
+
+from billing_qa.core.asset_scope import resolve_l2_by_code
+from billing_qa.core.net_guard import SSRFBlockedError
+from billing_qa.db.base import now
+from billing_qa.db.session import SessionLocal, open_bypass_session, open_scoped_session
+from billing_qa.models.environment import Environment
+from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from billing_qa.models.telemetry_provider import TelemetryProvider
+from billing_qa.models.test_case import TestCase as CaseModel
+from billing_qa.models.test_case import TestCaseRevision
+from billing_qa.models.workspace import Project
+from billing_qa.services.engine.context import ExecutionContext
+from billing_qa.services.engine.executor import CaseExecutor, RunOutcome
+from billing_qa.services.revision.snapshot import build_snapshot
+from billing_qa.services.storage.hydrate import hydrate_execution_detail
+from billing_qa.services.telemetry import runner as telemetry_runner
+from billing_qa.services.telemetry.base import (
+    DataQueryTrace,
+    TelemetryCollectContext,
+    TelemetryCollectResult,
+    TelemetryProviderContractTest,
+    TelemetryTrackPayload,
+    TurnInputSnapshot,
+    TurnTelemetryPatch,
+)
+from billing_qa.services.telemetry.client import managed_client
+from billing_qa.services.telemetry.registry import (
+    create_telemetry_provider,
+    register_telemetry_provider,
+)
+from billing_qa.services.telemetry.scheduler import (
+    _commit_result,
+    run_telemetry_backfill,
+)
+
+
+# ---------------------------------------------------------------------- #
+# 轻量 Mock HTTP 服务
+# ---------------------------------------------------------------------- #
+class MockApp:
+    def __init__(self) -> None:
+        self.routes: dict[str, Any] = {}
+        self.calls: dict[str, int] = {}
+        self.records: list[dict[str, Any]] = []
+        self.state: dict[str, Any] = {}
+
+
+async def _start_app(app: MockApp) -> tuple[asyncio.AbstractServer, str]:
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            head, _, rest = raw_head.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            method, target, _ = lines[0].split(" ", 2)
+            path = target.split("?", 1)[0]
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                key, _, value = line.partition(":")
+                headers[key.strip().lower()] = value.strip()
+            length = int(headers.get("content-length", "0") or 0)
+            body = rest
+            while len(body) < length:
+                body += await reader.read(length - len(body))
+            payload = json.loads(body) if body else {}
+            app.calls[path] = app.calls.get(path, 0) + 1
+            app.records.append({"method": method, "path": path, "body": payload})
+            handler = app.routes.get(path)
+            if handler is None:
+                status, response = 404, {"error": "not found"}
+            else:
+                outcome = handler(payload, app)
+                if asyncio.iscoroutine(outcome):
+                    outcome = await outcome
+                status, response = outcome
+            raw = json.dumps(response).encode("utf-8")
+            writer.write(
+                (
+                    f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
+                ).encode("latin-1")
+                + raw
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, f"http://127.0.0.1:{port}"
+
+
+def _gde_config() -> dict[str, Any]:
+    return {
+        "sync_session_step": {
+            "enabled": True,
+            "method": "GET",
+            "path": "/api/session/list",
+            "query_params": {"sessionId": "{{session_id}}"},
+            "turns_array_path": "$.data.items[*]",
+            "turn_match_by": "index_or_query",
+            "track_key": "session_sync",
+            "track_label": "底座会话实时链",
+            "field_mapping": {
+                "model_thinking": "$.thinking",
+                "nodes": "$.steps[*]",
+                "data_queries_rule": {
+                    "from_nodes_where": "$.kind in ['SQL', 'CYPHER']",
+                    "statement_path": "$.input.query",
+                    "result_path": "$.output",
+                },
+            },
+        },
+        "async_detail_pipeline": {
+            "enabled": True,
+            "track_key": "detail_async",
+            "track_label": "底座深度异步链",
+            "search_step": {
+                "method": "POST",
+                "path": "/api/trace/query-list",
+                "body": {"agentCode": "{{binding.agent_code}}"},
+                "items_path": "$.data.records[*]",
+            },
+            "filter_match_rules": {
+                "strategy": "ALL_MATCH",
+                "predicates": [
+                    {
+                        "item_field": "$.userQuery",
+                        "equals_turn_field": "query",
+                        "normalize": "trim",
+                    }
+                ],
+            },
+            "detail_step": {
+                "method": "GET",
+                "path": "/api/trace/detail",
+                "query_params": {"traceId": "{{matched.traceId}}"},
+                "field_mapping": {
+                    "model_thinking": "$.data.reasoningContent",
+                    "nodes": "$.data.spans[*]",
+                    "data_queries_path": "$.data.dbExecutions[*]",
+                    "data_query_schema": {
+                        "engine": "$.engine",
+                        "tool_name": "$.toolName",
+                        "statement": "$.script",
+                        "params": "$.params",
+                        "status": "$.status",
+                        "latency_ms": "$.costMs",
+                        "columns": "$.result.columns",
+                        "rows": "$.result.rows",
+                        "raw_result": "$.result",
+                    },
+                },
+            },
+        },
+    }
+
+
+def _gde_routes(app: MockApp) -> None:
+    def session_list(payload: dict[str, Any], state: MockApp):
+        items = []
+        for query in state.state.get("queries", []):
+            items.append(
+                {
+                    "userQuery": query,
+                    "thinking": "实时思考摘要",
+                    "steps": [
+                        {
+                            "id": "s1",
+                            "kind": "SQL",
+                            "name": "bill_sql",
+                            "input": {"query": "SELECT amount FROM bill", "params": {"id": 1}},
+                            "output": {"columns": ["amount"], "rows": [[100]]},
+                        },
+                        {
+                            "id": "s2",
+                            "kind": "CYPHER",
+                            "name": "bill_cypher",
+                            "input": {"query": "MATCH (n) RETURN n"},
+                            "output": {"columns": ["n"], "rows": [["node-a"]]},
+                        },
+                    ],
+                }
+            )
+        return 200, {"data": {"items": items}}
+
+    def query_list(payload: dict[str, Any], state: MockApp):
+        calls = state.calls.get("/api/trace/query-list", 0)
+        if calls <= 2:
+            return 200, {"data": {"records": []}}
+        return 200, {
+            "data": {
+                "records": [
+                    {"traceId": "trace-1", "userQuery": q}
+                    for q in state.state.get("queries", [])
+                ]
+            }
+        }
+
+    def detail(payload: dict[str, Any], state: MockApp):
+        return 200, {
+            "data": {
+                "reasoningContent": "深度思考：先查账再汇总",
+                "spans": [
+                    {"id": "n1", "kind": "PLAN", "name": "plan", "status": "OK"},
+                    {"id": "n2", "kind": "SQL", "name": "sql", "status": "OK", "costMs": 12},
+                ],
+                "dbExecutions": [
+                    {
+                        "engine": "SQL",
+                        "toolName": "query_bill",
+                        "script": "SELECT amount FROM bill WHERE id = 1",
+                        "params": {"id": 1},
+                        "status": "SUCCESS",
+                        "costMs": 42,
+                        "result": {"columns": ["amount"], "rows": [[100], [200]]},
+                    },
+                    {
+                        "engine": "CYPHER",
+                        "toolName": "query_graph",
+                        "script": "MATCH (n:Bill) RETURN n",
+                        "params": {},
+                        "status": "SUCCESS",
+                        "costMs": 86,
+                        "result": {"columns": ["n"], "rows": [["node-a"], ["node-b"]]},
+                    },
+                ],
+            }
+        }
+
+    app.routes["/api/session/list"] = session_list
+    app.routes["/api/trace/query-list"] = query_list
+    app.routes["/api/trace/detail"] = detail
+
+
+# ---------------------------------------------------------------------- #
+# 资产搭建 / 清理
+# ---------------------------------------------------------------------- #
+async def _create_stack(
+    *,
+    target_url: str,
+    gde_url: str,
+    sync_timeout: float = 2.0,
+    async_enabled: bool = True,
+) -> dict[str, int]:
+    suffix = uuid.uuid4().hex[:8]
+    async with SessionLocal() as db:
+        provider = TelemetryProvider(
+            code=f"TELEM-{suffix}",
+            name="pytest GDE 底座",
+            provider_type="GENERIC_HTTP",
+            base_url=gde_url,
+            auth_config=None,
+            sync_timeout_seconds=sync_timeout,
+            async_retry_delays=[0.001, 0.001, 0.001, 0.001],
+            collector_config=_gde_config(),
+            is_active=True,
+        )
+        db.add(provider)
+        await db.flush()
+        env = Environment(
+            code=f"TELEM-ENV-{suffix}",
+            name="pytest 遥测环境",
+            base_url=target_url,
+            health_path="/health",
+            api_method="POST",
+            api_path="/chat",
+            headers_template=None,
+            body_template={"query": "{{query}}", "sessionId": "{{session_id}}"},
+            is_stream=False,
+            extractors={
+                "final_answer": "$.answer",
+                "session_id": "$.sessionId",
+                "tool_calls": "$.tool_calls",
+                "generated_sql": "$.sql",
+                "raw_db_data": "$.rows",
+            },
+            telemetry_provider_id=provider.id,
+            telemetry_binding={
+                "agent_code": "bill-qa",
+                "sync_enabled": True,
+                "async_enabled": async_enabled,
+            },
+            timeout_seconds=5.0,
+            verify_ssl=False,
+            is_active=True,
+        )
+        db.add(env)
+        await db.flush()
+        case = CaseModel(
+            code=f"TELEM-CASE-{suffix}",
+            name="pytest 遥测用例",
+            case_type="SINGLE",
+            status="ACTIVE",
+            query="本月账单是多少",
+            environment_id=env.id,
+            current_version=1,
+        )
+        db.add(case)
+        await db.flush()
+        snapshot = build_snapshot(case)
+        db.add(
+            TestCaseRevision(
+                case_id=case.id,
+                version=1,
+                change_type="CREATE",
+                operator="pytest",
+                summary="pytest telemetry",
+                snapshot=snapshot,
+            )
+        )
+        await db.commit()
+        return {
+            "provider_id": int(provider.id),
+            "env_id": int(env.id),
+            "case_id": int(case.id),
+            "version": 1,
+        }
+
+
+async def _cleanup_stack(stack: dict[str, int], execution_id: int | None = None) -> None:
+    async with SessionLocal() as db:
+        if execution_id is not None:
+            await db.execute(delete(JudgeResult).where(JudgeResult.execution_id == execution_id))
+            await db.execute(delete(TurnTrace).where(TurnTrace.execution_id == execution_id))
+            await db.execute(delete(ExecutionRecord).where(ExecutionRecord.id == execution_id))
+        await db.execute(delete(TestCaseRevision).where(TestCaseRevision.case_id == stack["case_id"]))
+        await db.execute(delete(CaseModel).where(CaseModel.id == stack["case_id"]))
+        await db.execute(delete(Environment).where(Environment.id == stack["env_id"]))
+        await db.execute(
+            delete(TelemetryProvider).where(TelemetryProvider.id == stack["provider_id"])
+        )
+        await db.commit()
+
+
+def _fake_complete():
+    async def complete(self, ctx, snapshot, conversation, wall_ms):
+        return RunOutcome(
+            status="PASS",
+            pass_flag=True,
+            total_score=100.0,
+            termination_status="COMPLETED",
+            turns_used=len(conversation.records),
+            latency_ms=wall_ms,
+            ttft_ms=1.0,
+            simulator_tokens=0,
+            judge_tokens=0,
+            rule_result=None,
+            judge_result=None,
+            judges=[],
+            grading_mode="LEGACY",
+        )
+
+    return complete
+
+
+@pytest.fixture
+async def stack(monkeypatch):
+    app = MockApp()
+    app.state["queries"] = ["本月账单是多少"]
+    _gde_routes(app)
+    server, gde_url = await _start_app(app)
+
+    target = MockApp()
+
+    def chat(payload: dict[str, Any], state: MockApp):
+        return 200, {
+            "answer": "本月账单 100 元",
+            "sessionId": "sess-1",
+            "tool_calls": [{"name": "query_bill"}],
+            "sql": "SELECT 1",
+            "rows": {"total": 100},
+        }
+
+    target.routes["/chat"] = chat
+    target_server, target_url = await _start_app(target)
+
+    async def fake_load(db, snapshot, default_environment_id=None):
+        env_id = default_environment_id or snapshot.get("environment_id")
+        env = (
+            await db.execute(
+                select(Environment)
+                .options(selectinload(Environment.variables))
+                .where(Environment.id == env_id)
+            )
+        ).scalar_one()
+        from billing_qa.services.adapter.target_api import EnvContext
+
+        return ExecutionContext(
+            env=EnvContext.from_orm(env),
+            simulator_model=None,
+            judge_models=[],
+            simulator_prompt="",
+            simulator_prompt_version=None,
+            judge_prompt="",
+            judge_prompt_version=None,
+            judge_strategy="AVG",
+            pass_threshold=60.0,
+        )
+
+    monkeypatch.setattr(
+        "billing_qa.services.engine.executor.load_execution_context", fake_load
+    )
+    monkeypatch.setattr(CaseExecutor, "_complete", _fake_complete())
+    try:
+        yield {
+            "gde": app,
+            "target": target,
+            "gde_url": gde_url,
+            "target_url": target_url,
+        }
+    finally:
+        server.close()
+        target_server.close()
+        await server.wait_closed()
+        await target_server.wait_closed()
+
+
+async def _execute(stack_info: dict[str, Any], created: dict[str, int]) -> int:
+    return await CaseExecutor().execute(
+        case_id=created["case_id"],
+        case_version=created["version"],
+        snapshot={
+            "case_type": "SINGLE",
+            "query": "本月账单是多少",
+            "environment_id": created["env_id"],
+            "request_variables": {"userid": "u_alice"},
+            "grading_mode": "LEGACY",
+        },
+        source="DEBUG",
+    )
+
+
+# ---------------------------------------------------------------------- #
+# 1) 真实 PG RLS 下的 L2 三层解析
+# ---------------------------------------------------------------------- #
+@pytest.mark.postgres_rls
+async def test_telemetry_provider_l2_three_layer_under_rls() -> None:
+    async with open_bypass_session() as db:
+        project_a = (
+            await db.execute(select(Project).where(Project.code == "ask-bill-dev"))
+        ).scalar_one()
+        project_b = (
+            await db.execute(select(Project).where(Project.code == "ask-bill-qa"))
+        ).scalar_one()
+        domain_id = int(project_a.domain_id)
+        ids: list[int] = []
+        for project_id, domain in (
+            (None, None),
+            (None, domain_id),
+            (int(project_a.id), None),
+        ):
+            provider = TelemetryProvider(
+                code="gde-shared",
+                name=f"底座 {project_id}-{domain}",
+                provider_type="GENERIC_HTTP",
+                base_url="https://gde.example.com",
+                collector_config={},
+                project_id=project_id,
+                domain_id=domain,
+            )
+            db.add(provider)
+            await db.flush()
+            ids.append(int(provider.id))
+        await db.commit()
+    try:
+        async with open_scoped_session(int(project_a.id), domain_id=domain_id) as db:
+            resolved = await resolve_l2_by_code(
+                db,
+                TelemetryProvider,
+                TelemetryProvider.code,
+                "gde-shared",
+                project_id=int(project_a.id),
+                domain_id=domain_id,
+            )
+            assert resolved is not None and resolved.project_id == int(project_a.id)
+        async with open_scoped_session(int(project_b.id), domain_id=domain_id) as db:
+            visible = (
+                await db.execute(
+                    select(TelemetryProvider.id).where(
+                        TelemetryProvider.code == "gde-shared"
+                    )
+                )
+            ).scalars().all()
+            assert sorted(visible) == sorted([ids[0], ids[1]])
+            resolved = await resolve_l2_by_code(
+                db,
+                TelemetryProvider,
+                TelemetryProvider.code,
+                "gde-shared",
+                project_id=int(project_b.id),
+                domain_id=domain_id,
+            )
+            assert resolved is not None and resolved.project_id is None
+            assert resolved.domain_id == domain_id
+            # 阶段私有（项目 A）对项目 B 完全不可见，低权限账号也受 RLS 硬隔离
+            assert ids[2] not in visible
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(TelemetryProvider).where(TelemetryProvider.id.in_(ids)))
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# 2) 阶段 A/B 双轨共存 + 多次 SQL/Cypher + 原同步字段不被覆盖
+# ---------------------------------------------------------------------- #
+async def test_stage_a_and_b_dual_tracks_do_not_overwrite(stack) -> None:
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    execution_id = await _execute(stack, created)
+    try:
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record is not None
+            assert record.status == "PASS"
+            assert record.telemetry_status == "PARTIAL"
+            assert record.telemetry_next_retry_at is not None
+            turns = (
+                (
+                    await db.execute(
+                        select(TurnTrace)
+                        .where(TurnTrace.execution_id == execution_id)
+                        .order_by(TurnTrace.turn_index)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            await hydrate_execution_detail(db, record, turns)
+            first_tracks = turns[0].telemetry_tracks
+            assert "session_sync" in first_tracks
+            sync_track = first_tracks["session_sync"]
+            engines = [item["engine"] for item in sync_track["data_queries"]]
+            assert "SQL" in engines and "CYPHER" in engines
+            baseline = {
+                "query": turns[0].query,
+                "final_answer": turns[0].final_answer,
+                "tool_calls": turns[0].tool_calls,
+                "generated_sql": turns[0].generated_sql,
+                "raw_db_data": turns[0].raw_db_data,
+                "status": record.status,
+                "pass_flag": record.pass_flag,
+                "total_score": record.total_score,
+            }
+            # 第一次 / 第二次异步查询列表为空 -> RETRY_LATER，第三次补全
+            for expected_attempts, expected_status in ((1, "PENDING"), (2, "PENDING")):
+                async with SessionLocal() as db:
+                    await db.execute(
+                        ExecutionRecord.__table__.update()
+                        .where(ExecutionRecord.id == execution_id)
+                        .values(telemetry_next_retry_at=now())
+                    )
+                    await db.commit()
+                await run_telemetry_backfill()
+                async with SessionLocal() as db:
+                    current = await db.get(ExecutionRecord, execution_id)
+                    assert current.telemetry_attempts == expected_attempts
+                    assert current.telemetry_status == expected_status
+            async with SessionLocal() as db:
+                await db.execute(
+                    ExecutionRecord.__table__.update()
+                    .where(ExecutionRecord.id == execution_id)
+                    .values(telemetry_next_retry_at=now())
+                )
+                await db.commit()
+            await run_telemetry_backfill()
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record.telemetry_status == "ENRICHED"
+            turns = (
+                (
+                    await db.execute(
+                        select(TurnTrace)
+                        .where(TurnTrace.execution_id == execution_id)
+                        .order_by(TurnTrace.turn_index)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            await hydrate_execution_detail(db, record, turns)
+            tracks = turns[0].telemetry_tracks
+            assert set(tracks) == {"session_sync", "detail_async"}
+            detail = tracks["detail_async"]
+            assert detail["model_thinking"] == "深度思考：先查账再汇总"
+            assert len(detail["data_queries"]) == 2
+            query_by_engine = {item["engine"]: item for item in detail["data_queries"]}
+            assert query_by_engine["SQL"]["columns"] == ["amount"]
+            assert query_by_engine["SQL"]["rows"] == [[100], [200]]
+            assert query_by_engine["SQL"]["row_count"] == 2
+            assert query_by_engine["CYPHER"]["rows"] == [["node-a"], ["node-b"]]
+            # 同步轨道完整留存，不被异步轨道覆盖
+            assert "session_sync" in tracks
+            assert baseline["query"] == turns[0].query
+            assert baseline["final_answer"] == turns[0].final_answer
+            assert baseline["tool_calls"] == turns[0].tool_calls
+            assert baseline["generated_sql"] == turns[0].generated_sql
+            assert baseline["raw_db_data"] == turns[0].raw_db_data
+            assert baseline["status"] == record.status
+            assert baseline["pass_flag"] == record.pass_flag
+            assert baseline["total_score"] == record.total_score
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 3) 阶段 A 超时不阻塞判分
+# ---------------------------------------------------------------------- #
+async def test_stage_a_timeout_does_not_block_grading(monkeypatch, stack) -> None:
+    async def slow_session(payload, state):
+        await asyncio.sleep(3)
+        return 200, {"data": {"items": []}}
+
+    stack["gde"].routes["/api/session/list"] = slow_session
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        sync_timeout=1.0,
+    )
+    started = time.perf_counter()
+    execution_id = await _execute(stack, created)
+    elapsed = time.perf_counter() - started
+    try:
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record.status == "PASS"
+            assert record.pass_flag is True
+            assert record.telemetry_status == "PENDING"
+            assert record.telemetry_next_retry_at is not None
+        assert elapsed < 8.0
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 4) 围栏：reclaim_count 变化立即丢弃过期回填
+# ---------------------------------------------------------------------- #
+async def test_stale_backfill_discarded_by_reclaim_fence(stack) -> None:
+    created = await _create_stack(
+        target_url=stack["target_url"],
+        gde_url=stack["gde_url"],
+        async_enabled=True,
+    )
+    execution_id = await _execute(stack, created)
+    try:
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            project = await db.get(Project, record.project_id)
+            result = TelemetryCollectResult.complete(
+                [TurnTelemetryPatch(turn_index=1, tracks={})]
+            )
+            accepted = await _commit_result(
+                execution_id=execution_id,
+                project_id=int(record.project_id),
+                stage=record.project_stage,
+                domain_id=project.domain_id if project else None,
+                domain_code=None,
+                expected_reclaim_count=int(record.reclaim_count or 0) + 5,
+                expected_status=str(record.telemetry_status),
+                result=result,
+                provider_id=created["provider_id"],
+                trace_ref=record.trace_blob_ref,
+            )
+            assert accepted is False
+            refreshed = await db.get(ExecutionRecord, execution_id)
+            assert refreshed.telemetry_status == record.telemetry_status
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 5) 自定义 Python SPI + 契约基类
+# ---------------------------------------------------------------------- #
+@register_telemetry_provider
+class _RecordingProvider(TelemetryProviderContractTest):
+    provider_type = "TEST_RECORDING"
+    display_name = "录制样本测试插件"
+    config_schema: ClassVar[dict[str, Any]] = {}
+
+    async def health_check(self, client, config):
+        return True, "ok"
+
+    async def collect_session_sync(self, ctx: TelemetryCollectContext):
+        return TelemetryCollectResult.complete()
+
+    async def collect_turns_async(self, ctx: TelemetryCollectContext):
+        patch = TurnTelemetryPatch(
+            turn_index=1,
+            tracks={
+                "custom_track": TelemetryTrackPayload(
+                    track_key="custom_track",
+                    track_label="录制轨道",
+                    model_thinking="thinking",
+                    data_queries=[
+                        DataQueryTrace(
+                            seq=1,
+                            engine="SQL",
+                            tool_name="sql",
+                            statement="SELECT 1",
+                            status="SUCCESS",
+                            columns=["a"],
+                            rows=[[1]],
+                            row_count=1,
+                        )
+                    ],
+                )
+            },
+        )
+        return TelemetryCollectResult.complete([patch])
+
+
+async def test_custom_spi_and_contract_helper() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    provider = create_telemetry_provider("TEST_RECORDING", {})
+    assert isinstance(provider, _RecordingProvider)
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(handler)
+    ) as client:
+        ctx = TelemetryCollectContext(
+            execution_id=1,
+            trace_uid="trace",
+            project_id=1,
+            session_id="sess",
+            started_at=now(),
+            finished_at=now(),
+            hook_variables={},
+            request_variables={},
+            binding_config={},
+            provider_config={},
+            turns=(
+                TurnInputSnapshot(
+                    turn_index=1,
+                    query="q",
+                    final_answer="a",
+                    session_id="sess",
+                    started_at=now(),
+                    finished_at=now(),
+                ),
+            ),
+            http_client=client,
+        )
+        result = await provider.collect_turns_async(ctx)
+    assert result.status == "COMPLETE"
+    track = _RecordingProvider.assert_track(result.patches[0], "custom_track")
+    assert track.model_thinking == "thinking"
+    _RecordingProvider.assert_data_query_fields(track.data_queries[0])
+
+
+# ---------------------------------------------------------------------- #
+# 6) SSRF 拦截
+# ---------------------------------------------------------------------- #
+async def test_managed_client_blocks_ssrf() -> None:
+    with pytest.raises(SSRFBlockedError):
+        async with managed_client(base_url="http://169.254.169.254"):
+            pass
+
+
+# ---------------------------------------------------------------------- #
+# 7) 故障注入：调度循环不崩溃，状态收敛
+# ---------------------------------------------------------------------- #
+async def test_scheduler_survives_plugin_failure(monkeypatch, stack) -> None:
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    execution_id = await _execute(stack, created)
+    try:
+        async def boom(*args, **kwargs):
+            raise RuntimeError("injected plugin failure")
+
+        monkeypatch.setattr(telemetry_runner, "collect_turns_async", boom)
+        async with SessionLocal() as db:
+            await db.execute(
+                ExecutionRecord.__table__.update()
+                .where(ExecutionRecord.id == execution_id)
+                .values(telemetry_next_retry_at=now())
+            )
+            await db.commit()
+        processed = await run_telemetry_backfill()
+        assert processed >= 1
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            assert record.telemetry_status in {"PENDING", "PARTIAL", "FAILED"}
+            assert record.telemetry_attempts >= 1
+    finally:
+        await _cleanup_stack(created, execution_id)

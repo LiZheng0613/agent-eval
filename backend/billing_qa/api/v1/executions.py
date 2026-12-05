@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time as time_module
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -20,7 +21,7 @@ from billing_qa.core.authz import get_current_project, require_any, require_modu
 from billing_qa.core.cache import read_cache
 from billing_qa.core.config import settings
 from billing_qa.core.event_bus import event_bus
-from billing_qa.core.exceptions import NotFoundError
+from billing_qa.core.exceptions import ConflictError, NotFoundError
 from billing_qa.core.permissions import PermissionCode
 from billing_qa.core.security import get_current_operator
 from billing_qa.db.session import current_project_id, get_db
@@ -49,6 +50,7 @@ from billing_qa.schemas.task import (
     ExecutionListItem,
     ExecutionPassRate,
 )
+from billing_qa.schemas.telemetry import TelemetryRefreshResult
 from billing_qa.services.storage.hydrate import hydrate_execution_detail
 
 router = APIRouter(
@@ -793,6 +795,48 @@ async def get_execution(
     execution_id: int, db: AsyncSession = Depends(get_db)
 ) -> ExecutionDetail:
     return await _load_execution_detail(db, execution_id)
+
+
+#: 手工重拉冷却（进程内轻量限流；多实例仍由状态机与 Redis 锁兜底）。
+_TELEMETRY_REFRESH_COOLDOWN: dict[int, float] = {}
+
+
+@router.post(
+    "/{execution_id}/telemetry/refresh",
+    response_model=TelemetryRefreshResult,
+    summary="手工重拉外部调用链",
+    dependencies=[
+        Depends(
+            require_any(
+                PermissionCode.EXECUTION_RETRY.value,
+                PermissionCode.EXECUTION_ANNOTATE.value,
+            )
+        )
+    ],
+)
+async def refresh_execution_telemetry(
+    execution_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> TelemetryRefreshResult:
+    record = await db.get(ExecutionRecord, execution_id)
+    if record is None:
+        raise NotFoundError("执行记录不存在")
+    now_monotonic = time_module.monotonic()
+    last = _TELEMETRY_REFRESH_COOLDOWN.get(execution_id)
+    cooldown = float(settings.telemetry_refresh_cooldown_seconds)
+    if last is not None and now_monotonic - last < cooldown:
+        raise ConflictError("重拉调用链过于频繁，请稍后再试")
+    _TELEMETRY_REFRESH_COOLDOWN[execution_id] = now_monotonic
+    record.telemetry_status = "PENDING"
+    record.telemetry_next_retry_at = datetime.now()
+    await db.commit()
+    return TelemetryRefreshResult(
+        execution_id=execution_id,
+        telemetry_status=record.telemetry_status,
+        telemetry_attempts=int(record.telemetry_attempts or 0),
+        telemetry_next_retry_at=record.telemetry_next_retry_at,
+        message="已重新排入外部调用链回填队列",
+    )
 
 
 @router.patch(

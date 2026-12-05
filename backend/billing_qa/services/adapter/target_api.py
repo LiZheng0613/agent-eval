@@ -525,6 +525,11 @@ class TargetApiAdapter:
             }
         return {**self._bridge_cookies, **explicit}
 
+    @property
+    def hook_variables(self) -> dict[str, Any]:
+        """本执行前置提取变量快照（仅用于遥测上下文，不跨执行共享）。"""
+        return dict(self._hook_variables)
+
     def _redacted_payload(self, value: Any) -> Any:
         """入 Trace 前用本执行提取出的敏感变量再做一次兜底脱敏。"""
         secrets = {

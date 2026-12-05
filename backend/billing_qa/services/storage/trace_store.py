@@ -45,6 +45,27 @@ HEAVY_TRACE_FIELDS: tuple[str, ...] = (
     "hidden_context_released",
     "generated_sql",
     "api_params",
+    # ARCH-006：外部调用链多轨数据仅落冷盘，PG turn_trace 零新增列
+    "telemetry_tracks",
+)
+
+#: 同步阶段已产出、异步回填绝不允许覆盖的轮次字段（ARCH-006 §4.3 Merge Safety）。
+_PROTECTED_TURN_FIELDS: frozenset[str] = frozenset(
+    {
+        "query",
+        "final_answer",
+        "tool_calls",
+        "generated_sql",
+        "raw_db_data",
+        "latency_ms",
+        "ttft_ms",
+        "session_id",
+        "intent",
+        "api_params",
+        "case_snapshot",
+        "simulator_thought",
+        "rendered_prompt",
+    }
 )
 
 TRACE_SCHEMA_NAME = "billing-qa/execution-trace"
@@ -396,15 +417,67 @@ class TraceFileStore:
 
     @staticmethod
     def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-        """浅合并，``turns`` 按轮次深合并，避免后写覆盖前轮。"""
+        """深度合并执行轨迹：``turns`` 按轮次合并，多轨数据按 ``track_key`` 增量共存。
+
+        仅异步回填路径会写入 ``telemetry_tracks`` / 根键 ``telemetry``；同步阶段
+        已产出的主回答、tool_calls、generated_sql、raw_db_data 等字段受保护，
+        绝不会被晚到的回填补丁覆盖。
+        """
         merged = dict(base)
         for key, value in patch.items():
             if key == "turns" and isinstance(value, dict):
                 turns = dict(merged.get("turns") or {})
-                turns.update(value)
+                for turn_key, turn_patch in value.items():
+                    current = turns.get(turn_key)
+                    if isinstance(current, dict) and isinstance(turn_patch, dict):
+                        turns[str(turn_key)] = TraceFileStore._merge_turn(
+                            current, turn_patch
+                        )
+                    else:
+                        turns[str(turn_key)] = turn_patch
                 merged["turns"] = turns
+            elif key == "telemetry" and isinstance(value, dict):
+                existing = merged.get("telemetry")
+                merged["telemetry"] = (
+                    TraceFileStore._deep_merge(existing, value)
+                    if isinstance(existing, dict)
+                    else value
+                )
             else:
                 merged[key] = value
+        return merged
+
+    @staticmethod
+    def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for key, value in patch.items():
+            current = merged.get(key)
+            if isinstance(current, dict) and isinstance(value, dict):
+                merged[key] = TraceFileStore._deep_merge(current, value)
+            else:
+                merged[key] = value
+        return merged
+
+    @staticmethod
+    def _merge_turn(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(base)
+        for key, value in patch.items():
+            if key in {"telemetry_tracks", "telemetry"}:
+                current = merged.get(key)
+                merged[key] = (
+                    TraceFileStore._deep_merge(current, value)
+                    if isinstance(current, dict) and isinstance(value, dict)
+                    else value
+                )
+                continue
+            if key in _PROTECTED_TURN_FIELDS and merged.get(key) not in (
+                None,
+                "",
+                [],
+                {},
+            ):
+                continue
+            merged[key] = value
         return merged
 
     # ---------------------------------------------------------------- 读取

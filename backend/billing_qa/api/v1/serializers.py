@@ -189,6 +189,9 @@ def execution_to_item(
         marked_at=record.marked_at,
         started_at=record.started_at,
         finished_at=record.finished_at,
+        telemetry_status=str(getattr(record, "telemetry_status", "NONE") or "NONE"),
+        telemetry_attempts=int(getattr(record, "telemetry_attempts", 0) or 0),
+        telemetry_next_retry_at=getattr(record, "telemetry_next_retry_at", None),
     )
 
 
@@ -222,6 +225,9 @@ EXECUTION_ITEM_COLUMNS: tuple[ColumnElement[Any], ...] = (
     ExecutionRecord.marked_at,
     ExecutionRecord.started_at,
     ExecutionRecord.finished_at,
+    ExecutionRecord.telemetry_status,
+    ExecutionRecord.telemetry_attempts,
+    ExecutionRecord.telemetry_next_retry_at,
 )
 
 
@@ -299,6 +305,7 @@ async def build_execution_detail(
         as_of=record.as_of,
         self_check=await _self_check_with_template_name(db, record.self_check),
         raw_request_response=raw_payloads,
+        telemetry=getattr(record, "telemetry", None),
     )
 
 

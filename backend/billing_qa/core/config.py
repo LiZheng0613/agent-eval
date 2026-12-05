@@ -174,6 +174,16 @@ class Settings(BaseSettings):
     trace_inline_fallback: bool = True
     # R2 FINAL-25：读取解压硬上限（字节），超过即中止并抛 TraceStorageError，防止解压炸弹打爆内存
     trace_max_decompressed_bytes: int = 64 * 1024 * 1024
+    # ---------- ARCH-006 外部调用链异步回填 ----------
+    # 阶段 B 扫描间隔：默认 8s；测试可调大避免后台任务干扰。
+    telemetry_backfill_interval_seconds: float = 8.0
+    telemetry_backfill_batch_size: int = 50
+    # 单条异步回填的硬超时（插件/底座异常不得拖垮 cron）。
+    telemetry_async_timeout_seconds: float = 30.0
+    # 默认同步阶段超时（provider 未显式配置时兜底）。
+    telemetry_default_sync_timeout_seconds: float = 3.0
+    # 手工重拉冷却秒数（同一执行防刷）。
+    telemetry_refresh_cooldown_seconds: float = 10.0
     # DEV 项目 PERSONAL 环境超过该天数未使用则自动归档。
     dev_env_archive_days: int = 14
     # 统计接口（/stats/facts、/stats/overview）默认时间窗（天）：不传时间参数时

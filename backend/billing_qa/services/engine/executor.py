@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select, update
@@ -37,6 +37,7 @@ from billing_qa.models.enums import (
 )
 from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from billing_qa.models.gold_query import FactResult
+from billing_qa.models.telemetry_provider import TelemetryProvider
 from billing_qa.schemas.case import normalize_request_variables
 from billing_qa.schemas.task import ExecutionProgressEvent, TurnTraceOut
 from billing_qa.services.adapter.renderer import format_history, render_prompt
@@ -74,6 +75,7 @@ from billing_qa.services.storage.trace_store import (
     TraceStorageError,
     trace_store,
 )
+from billing_qa.services.telemetry import runner as telemetry_runner
 
 logger = get_logger(__name__)
 
@@ -241,6 +243,10 @@ class RunOutcome:
     self_check: SelfCheckResult | None = None
     # ---- 执行级错误分类（ENV / LLM / BUSINESS / *_UNVERIFIED / JUDGE_UNAVAILABLE）----
     error_kind: str | None = None
+    # ---- ARCH-006 外部调用链异步回填调度状态 ----
+    telemetry_status: str = "NONE"
+    telemetry_attempts: int = 0
+    telemetry_next_retry_at: datetime | None = None
 
 
 class CaseExecutor:
@@ -402,6 +408,16 @@ class CaseExecutor:
                         template_name=ctx.self_check_template_name,
                         template_version=ctx.self_check_prompt_version,
                     )
+            # ARCH-006 阶段 A：主对话与判分已完成，低超时尝试同步轨道；失败绝不影响终态。
+            await self._run_telemetry_sync(
+                adapter=adapter,
+                ctx=ctx,
+                snapshot=snapshot,
+                conversation=conversation,
+                outcome=outcome,
+                execution_id=execution_id,
+                progress=progress,
+            )
             await self._finalize(execution_id, outcome, ctx, progress=progress)
         except asyncio.CancelledError:
             logger.warning("执行被取消 execution=%s", execution_id)
@@ -1157,6 +1173,10 @@ class CaseExecutor:
                 record.self_check = None
                 record.diagnostics = None
                 record.trace_blob_ref = None
+                # ARCH-006：故障接管重跑必须作废旧异步回填调度
+                record.telemetry_status = "NONE"
+                record.telemetry_attempts = 0
+                record.telemetry_next_retry_at = None
             record.status = ExecutionStatus.RUNNING.value
             record.started_at = now()
             record.finished_at = None
@@ -1408,6 +1428,183 @@ class CaseExecutor:
             turn=turn_payload,
         )
 
+    async def _run_telemetry_sync(
+        self,
+        *,
+        adapter: TargetApiAdapter,
+        ctx: ExecutionContext,
+        snapshot: dict[str, Any],
+        conversation: ConversationResult,
+        outcome: RunOutcome,
+        execution_id: int,
+        progress: _RunProgress | None,
+    ) -> None:
+        """阶段 A：主对话/判分完成后的低超时同步轨道采集（绝不阻断判分 SLA）。"""
+        provider_id = getattr(ctx.env, "telemetry_provider_id", None)
+        if not provider_id:
+            return
+        binding = dict(getattr(ctx.env, "telemetry_binding", None) or {})
+        provider_row: TelemetryProvider | None = None
+        try:
+            async with SessionLocal() as db:
+                provider_row = await db.get(TelemetryProvider, int(provider_id))
+                if provider_row is None or not bool(provider_row.is_active):
+                    return
+        except Exception:
+            logger.warning("同步遥测底座读取失败 execution=%s", execution_id, exc_info=True)
+            return
+        delays = [
+            float(item)
+            for item in (provider_row.async_retry_delays or [5, 15, 45, 120])
+            if float(item) > 0
+        ] or [5.0]
+        async_enabled = bool(binding.get("async_enabled", True))
+        sync_enabled = bool(binding.get("sync_enabled", True))
+        if not sync_enabled:
+            if async_enabled:
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+            return
+        if not conversation.records:
+            return
+        project_id = current_project_id()
+        trace_ref = progress.trace_ref if progress is not None else None
+        session_id = None
+        for record in reversed(conversation.records):
+            if record.get("session_id"):
+                session_id = str(record["session_id"])
+                break
+        timeout = float(provider_row.sync_timeout_seconds or 3.0)
+
+        def _context(client: Any) -> Any:
+            return telemetry_runner.build_context(
+                execution_id=execution_id,
+                trace_uid="",
+                project_id=int(project_id or 0),
+                session_id=session_id,
+                started_at=datetime.now(),
+                finished_at=datetime.now(),
+                hook_variables=adapter.hook_variables,
+                request_variables=snapshot.get("request_variables") or {},
+                binding_config=binding,
+                provider_config=provider_row.collector_config or {},
+                turns=list(conversation.records),
+                http_client=client,
+            )
+
+        try:
+            async with asyncio.timeout(timeout + 1.0):
+                result = await telemetry_runner.collect_session_sync(
+                    provider_row, _context, timeout_seconds=timeout
+                )
+        except TimeoutError:
+            logger.info("同步遥测阶段超时已降级 execution=%s", execution_id)
+            outcome.telemetry_status = "PENDING"
+            outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+            await self._save_telemetry_root(
+                execution_id=execution_id,
+                project_id=project_id,
+                trace_ref=trace_ref,
+                progress=progress,
+                payload={
+                    "last_error": "阶段 A 同步采集超时，已降级为异步回填",
+                    "provider_id": provider_id,
+                },
+            )
+            return
+        except Exception as exc:
+            logger.warning("同步遥测阶段失败已降级 execution=%s: %s", execution_id, exc)
+            outcome.telemetry_status = "PENDING"
+            outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+            await self._save_telemetry_root(
+                execution_id=execution_id,
+                project_id=project_id,
+                trace_ref=trace_ref,
+                progress=progress,
+                payload={
+                    "last_error": f"{type(exc).__name__}: {exc}"[:2000],
+                    "provider_id": provider_id,
+                },
+            )
+            return
+
+        has_patches = bool(result.patches)
+        if has_patches:
+            await self._save_telemetry_payload(
+                execution_id=execution_id,
+                project_id=project_id,
+                trace_ref=trace_ref,
+                progress=progress,
+                payload={
+                    **telemetry_runner.patches_to_payload(result.patches),
+                    "telemetry": {
+                        "provider_id": provider_id,
+                        "binding": binding,
+                        "telemetry_meta": telemetry_runner.result_meta(
+                            result,
+                            track_keys=sorted(
+                                {
+                                    key
+                                    for patch in result.patches
+                                    for key in patch.tracks
+                                }
+                            ),
+                        ),
+                        "last_error": result.reason if result.status != "COMPLETE" else None,
+                    },
+                },
+            )
+        if result.status == "COMPLETE" and not async_enabled:
+            outcome.telemetry_status = "ENRICHED"
+            outcome.telemetry_next_retry_at = None
+        else:
+            outcome.telemetry_status = "PARTIAL" if has_patches else "PENDING"
+            outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+
+    async def _save_telemetry_payload(
+        self,
+        *,
+        execution_id: int,
+        project_id: int | None,
+        trace_ref: str | None,
+        progress: _RunProgress | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if project_id is None or not trace_ref:
+            return
+        try:
+            await trace_store.save_execution_trace(
+                project_id=int(project_id),
+                execution_id=int(execution_id),
+                task_id=progress.task_id if progress is not None else None,
+                trace_ref=trace_ref,
+                payload=payload,
+                merge=True,
+                domain_code=current_domain_code_var.get(),
+                stage=current_project_stage_var.get(),
+            )
+        except TraceStorageError:
+            logger.warning(
+                "遥测轨道写盘失败 execution=%s", execution_id, exc_info=True
+            )
+
+    async def _save_telemetry_root(
+        self,
+        *,
+        execution_id: int,
+        project_id: int | None,
+        trace_ref: str | None,
+        progress: _RunProgress | None,
+        payload: dict[str, Any],
+    ) -> None:
+        await self._save_telemetry_payload(
+            execution_id=execution_id,
+            project_id=project_id,
+            trace_ref=trace_ref,
+            progress=progress,
+            payload={"telemetry": payload},
+        )
+
     async def _finalize(
         self,
         execution_id: int,
@@ -1416,7 +1613,6 @@ class CaseExecutor:
         *,
         progress: _RunProgress | None = None,
     ) -> bool:
-        """落库终态与子表；围栏失配时丢弃结果并返回 False（STALE_RESULT_DISCARDED）。"""
         trace_ref = progress.trace_ref if progress is not None else None
         task_id = progress.task_id if progress is not None else None
         fence = progress.fence if progress is not None else None
@@ -1461,6 +1657,10 @@ class CaseExecutor:
             record.root_cause = outcome.root_cause
             record.grader_version = outcome.grader_version
             record.as_of = outcome.as_of
+            # ARCH-006：仅落 3 个调度列；轨道明细全部在冷盘 .json.zst
+            record.telemetry_status = outcome.telemetry_status
+            record.telemetry_attempts = outcome.telemetry_attempts
+            record.telemetry_next_retry_at = outcome.telemetry_next_retry_at
             record.self_check = (
                 outcome.self_check.to_dict() if outcome.self_check is not None else None
             )
