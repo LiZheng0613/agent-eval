@@ -821,6 +821,8 @@ async def refresh_execution_telemetry(
     record = await db.get(ExecutionRecord, execution_id)
     if record is None:
         raise NotFoundError("执行记录不存在")
+    if str(record.status) in {"QUEUED", "RUNNING"}:
+        raise ConflictError("执行尚未结束，请等待执行完成后再重拉外部调用链")
     now_monotonic = time_module.monotonic()
     last = _TELEMETRY_REFRESH_COOLDOWN.get(execution_id)
     cooldown = float(settings.telemetry_refresh_cooldown_seconds)

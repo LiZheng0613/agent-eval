@@ -65,21 +65,34 @@ router = APIRouter(
 _PEM_FIELDS = {"client_cert", "client_key", "ca_cert", "client_cert_pem", "client_key_pem", "ca_cert_pem"}
 
 
-def _encrypt_auth_config(node: Any) -> Any:
-    """把鉴权配置中的敏感字面量转为 ``*_encrypted`` Fernet 密文。"""
+def _encrypt_auth_config(node: Any, *, existing: Any = None) -> Any:
+    """把鉴权配置中的敏感字面量转为 ``*_encrypted`` Fernet 密文。
+
+    更新场景下若前端回传脱敏占位符 ``"***"``，保留库中原加密值，
+    避免修改其他非敏感字段（如 headers）时误删或破坏已保存密钥。
+    """
     if isinstance(node, dict):
+        prev = existing if isinstance(existing, dict) else {}
         encrypted: dict[str, Any] = {}
         for key, value in node.items():
-            if str(key).endswith("_encrypted"):
+            key_str = str(key)
+            if key_str.endswith("_encrypted"):
+                if value == "***" and prev.get(key_str):
+                    encrypted[key_str] = prev[key_str]
                 continue
-            if isinstance(value, str) and value.strip() and (
-                is_sensitive_key(key) or str(key) in _PEM_FIELDS
+            if isinstance(value, str) and (
+                is_sensitive_key(key_str) or key_str in _PEM_FIELDS
             ):
-                encrypted[f"{key}_encrypted"] = encrypt_value(value)
+                if value == "***":
+                    enc_key = f"{key_str}_encrypted"
+                    if prev.get(enc_key):
+                        encrypted[enc_key] = prev[enc_key]
+                elif value.strip():
+                    encrypted[f"{key_str}_encrypted"] = encrypt_value(value)
             elif isinstance(value, (dict, list)):
-                encrypted[str(key)] = _encrypt_auth_config(value)
+                encrypted[key_str] = _encrypt_auth_config(value, existing=prev.get(key_str))
             else:
-                encrypted[str(key)] = value
+                encrypted[key_str] = value
         return encrypted
     if isinstance(node, list):
         return [_encrypt_auth_config(item) for item in node]
@@ -300,7 +313,9 @@ async def update_provider(
             for value in _flatten_auth_values(auth_config)
         )
         if meaningful:
-            provider.auth_config = _encrypt_auth_config(auth_config)
+            provider.auth_config = _encrypt_auth_config(
+                auth_config, existing=provider.auth_config
+            )
     async with scope_write_context(db, target):
         for key, value in data.items():
             setattr(provider, key, value)

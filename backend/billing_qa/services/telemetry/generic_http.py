@@ -7,6 +7,7 @@ from typing import Any, ClassVar
 
 import httpx
 
+from billing_qa.core.net_guard import assert_relative_path
 from billing_qa.services.adapter.extractor import extract_value
 from billing_qa.services.telemetry.base import (
     DataQueryTrace,
@@ -16,9 +17,10 @@ from billing_qa.services.telemetry.base import (
     TelemetryTrackPayload,
     TurnTelemetryPatch,
 )
+from billing_qa.services.telemetry.client import MAX_RESPONSE_BYTES, read_bounded_response
 from billing_qa.services.templating.engine import render_structure
 
-_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
 
 
 class TelemetryProviderError(RuntimeError):
@@ -89,6 +91,7 @@ class GenericHttpTelemetryProvider:
     ) -> Any:
         method = str(step.get("method") or "GET").upper()
         path = self._render(step.get("path") or "/", variables)
+        assert_relative_path(str(path), field="collector_config.path")
         params = self._render(step.get("query_params"), variables)
         body = self._render(step.get("body"), variables)
         kwargs: dict[str, Any] = {}
@@ -99,15 +102,18 @@ class GenericHttpTelemetryProvider:
                 kwargs["params"] = body
             else:
                 kwargs["json"] = body
-        response = await client.request(method, str(path), **kwargs)
-        if response.status_code >= 400:
-            raise TelemetryProviderError(
-                f"底座接口 {path} 返回 HTTP {response.status_code}: {response.text[:300]}"
-            )
-        if len(response.content or b"") > _MAX_RESPONSE_BYTES:
-            raise TelemetryProviderError("底座响应超过大小上限")
+        async with client.stream(method, str(path), **kwargs) as response:
+            try:
+                raw = await read_bounded_response(response)
+            except ValueError as exc:
+                raise TelemetryProviderError(str(exc)) from exc
+            if response.status_code >= 400:
+                raise TelemetryProviderError(
+                    f"底座接口 {path} 返回 HTTP {response.status_code}: "
+                    f"{raw.decode('utf-8', errors='replace')[:300]}"
+                )
         try:
-            return response.json()
+            return httpx.Response(200, content=raw).json()
         except ValueError as exc:
             raise TelemetryProviderError("底座响应不是合法 JSON") from exc
 
@@ -334,6 +340,7 @@ class GenericHttpTelemetryProvider:
         self, client: httpx.AsyncClient, config: dict[str, Any]
     ) -> tuple[bool, str]:
         path = str(config.get("health_path") or "/")
+        assert_relative_path(path, field="health_path")
         try:
             response = await client.get(path)
             return response.status_code < 500, f"HTTP {response.status_code}"

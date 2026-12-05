@@ -799,3 +799,94 @@ async def test_scheduler_survives_plugin_failure(monkeypatch, stack) -> None:
             assert record.telemetry_attempts >= 1
     finally:
         await _cleanup_stack(created, execution_id)
+
+
+async def test_generic_http_blocks_absolute_path_ssrf() -> None:
+    """回归：GENERIC_HTTP 的 path / health_path 渲染后严禁绝对 URL 逃逸覆盖 base_url。"""
+    from billing_qa.services.telemetry.generic_http import GenericHttpTelemetryProvider
+
+    called = {"count": 0}
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        called["count"] += 1
+        return httpx.Response(200, json={})
+
+    provider = GenericHttpTelemetryProvider(
+        {
+            "sync_session_step": {
+                "enabled": True,
+                "method": "GET",
+                "path": "http://169.254.169.254/latest/meta-data",
+            }
+        }
+    )
+    async with httpx.AsyncClient(
+        base_url="https://telemetry.internal/",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        ctx = TelemetryCollectContext(
+            execution_id=1,
+            trace_uid="t",
+            project_id=1,
+            session_id="s",
+            started_at=now(),
+            finished_at=now(),
+            hook_variables={},
+            request_variables={},
+            binding_config={},
+            provider_config={},
+            turns=(
+                TurnInputSnapshot(
+                    turn_index=1,
+                    query="q",
+                    final_answer="a",
+                    session_id="s",
+                    started_at=now(),
+                    finished_at=now(),
+                ),
+            ),
+            http_client=client,
+        )
+        with pytest.raises(SSRFBlockedError):
+            await provider.collect_session_sync(ctx)
+        with pytest.raises(SSRFBlockedError):
+            await provider.health_check(
+                client, {"health_path": "//127.0.0.1:8000/secret"}
+            )
+    assert called["count"] == 0
+
+
+async def test_telemetry_provider_update_preserves_masked_secrets() -> None:
+    """回归：编辑底座仅改非敏感头并回传脱敏 *** 时，不得抹除或覆盖库内真实密文。"""
+    from billing_qa.api.v1.telemetry_providers import _encrypt_auth_config
+    from billing_qa.services.telemetry.client import decode_auth_config
+
+    stored = _encrypt_auth_config(
+        {"token": "REAL-TELEMETRY-SECRET", "headers": {"X-Env": "qa"}}
+    )
+    updated = _encrypt_auth_config(
+        {
+            "token_encrypted": "***",
+            "headers": {"X-Env": "prod", "X-Region": "cn"},
+        },
+        existing=stored,
+    )
+    decoded = decode_auth_config(updated)
+    assert decoded["token"] == "REAL-TELEMETRY-SECRET"
+    assert decoded["headers"] == {"X-Env": "prod", "X-Region": "cn"}
+
+
+async def test_refresh_execution_telemetry_rejects_inflight_execution() -> None:
+    """回归：在途执行（QUEUED/RUNNING）禁止手工重拉外部调用链，防止与 Worker 竞态。"""
+    from billing_qa.api.v1.executions import refresh_execution_telemetry
+    from billing_qa.core.exceptions import ConflictError
+
+    class _FakeRecord:
+        status = "RUNNING"
+
+    class _FakeDB:
+        async def get(self, *_args: Any, **_kwargs: Any) -> Any:
+            return _FakeRecord()
+
+    with pytest.raises(ConflictError):
+        await refresh_execution_telemetry(1, db=_FakeDB())  # type: ignore[arg-type]
