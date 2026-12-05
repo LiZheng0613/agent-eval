@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from billing_qa.core.context import current_secret_values_var
@@ -410,3 +411,167 @@ async def test_cold_trace_file_contains_no_plaintext(tmp_path, monkeypatch) -> N
     assert token not in raw
     assert cookie_value not in raw
     assert "***REDACTED***" in raw
+
+
+# ---------------------------------------------------------------------- #
+# P1-1 回归：Cookie 头按名去重，轮换 / 模板覆盖后绝不出现重复同名 Cookie
+# ---------------------------------------------------------------------- #
+def _cookie_name_occurrences(raw_header: str, name: str) -> int:
+    """统计原始 Cookie 头中某名称出现次数（用于识别 ``SID=old; SID=new``）。"""
+    count = 0
+    for part in (raw_header or "").split(";"):
+        key, sep, _ = part.strip().partition("=")
+        if sep and key.strip() == name:
+            count += 1
+    return count
+
+
+def _single_hop_env() -> EnvContext:
+    """同一主机（Cookie 作用域相同）上的登录 → 建会话 → 主对话三步链。"""
+    base = "http://127.0.0.1:18080"
+    return EnvContext(
+        id=None,
+        base_url=base,
+        health_path="/health",
+        api_method="POST",
+        api_path="/chat",
+        headers_template=None,
+        body_template={
+            "query": "{{query}}",
+            "conversationId": "{{conversation_id}}",
+        },
+        is_stream=False,
+        extractors={"final_answer": "$.answer"},
+        pre_hook=None,
+        timeout_seconds=10.0,
+        verify_ssl=False,
+        pre_hooks=[
+            {
+                "step_id": "login",
+                "method": "POST",
+                "base_url": base,
+                "path": "/login",
+                "body": {"account": "u"},
+                "extract": {
+                    "auth_token": {"source": "body", "expr": "$.data.token"},
+                },
+                "forward_cookies_across_hosts": True,
+            },
+            {
+                "step_id": "conversation",
+                "method": "POST",
+                "path": "/conversation",
+                "headers": {"Authorization": "Bearer {{auth_token}}"},
+                "body": {"userId": "u"},
+                "extract": {
+                    "conversation_id": {
+                        "source": "body",
+                        "expr": "$.data.conversationId",
+                    }
+                },
+            },
+        ],
+        cookies_template={},
+    )
+
+
+def _attach_mock_client(adapter: TargetApiAdapter, handler) -> None:
+    """给适配器注入共享同一 CookieJar 的 MockTransport 客户端。"""
+    adapter._shared_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=adapter._cookies,
+        follow_redirects=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cookie_header_not_duplicated_when_server_rotates() -> None:
+    """登录下发 SID=old、主对话首轮轮换 SID=new 后，第二轮只携带最新 SID=new。"""
+    env = _single_hop_env()
+    seen: list[str] = []
+    chat_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login":
+            return httpx.Response(
+                200,
+                json={"data": {"token": "tok-1"}},
+                headers={"set-cookie": "SID=old; Path=/"},
+            )
+        if request.url.path == "/conversation":
+            return httpx.Response(
+                200,
+                json={"data": {"conversationId": "conv-1"}},
+                headers={"set-cookie": "GW_SID=gw-1; Path=/"},
+            )
+        chat_calls["n"] += 1
+        seen.append(request.headers.get("cookie", ""))
+        if chat_calls["n"] == 1:
+            return httpx.Response(
+                200,
+                json={"answer": "ok"},
+                headers={"set-cookie": "SID=new; Path=/"},
+            )
+        return httpx.Response(200, json={"answer": "ok"})
+
+    adapter = TargetApiAdapter(env)
+    _attach_mock_client(adapter, handler)
+    try:
+        first = await adapter.chat("问题一")
+        second = await adapter.chat("问题二")
+    finally:
+        await adapter.aclose()
+        adapter.close()
+
+    assert first.final_answer == "ok" and second.final_answer == "ok"
+    assert len(seen) == 2
+    for raw in seen:
+        assert _cookie_name_occurrences(raw, "SID") == 1, raw
+    # 第一轮还是登录态旧值，第二轮必须是服务端轮换后的最新值
+    first_cookies = _parse_cookies(seen[0])
+    second_cookies = _parse_cookies(seen[1])
+    assert first_cookies["SID"] == "old"
+    assert second_cookies["SID"] == "new"
+    assert second_cookies["GW_SID"] == "gw-1"
+
+
+@pytest.mark.asyncio
+async def test_cookie_template_and_header_override_without_duplicates() -> None:
+    """显式 cookies_template / headers Cookie 高于 Jar 与桥接，且仍只保留一个同名 Cookie。"""
+    env = _single_hop_env()
+    env.cookies_template = {"SID": "override"}
+    env.headers_template = {"Cookie": "SID=header-override; extra=header"}
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login":
+            return httpx.Response(
+                200,
+                json={"data": {"token": "tok-1"}},
+                headers={"set-cookie": "SID=old; Path=/"},
+            )
+        if request.url.path == "/conversation":
+            return httpx.Response(
+                200,
+                json={"data": {"conversationId": "conv-1"}},
+                headers={"set-cookie": "GW_SID=gw-1; Path=/"},
+            )
+        seen.append(request.headers.get("cookie", ""))
+        return httpx.Response(200, json={"answer": "ok"})
+
+    adapter = TargetApiAdapter(env)
+    _attach_mock_client(adapter, handler)
+    try:
+        await adapter.chat("问题")
+    finally:
+        await adapter.aclose()
+        adapter.close()
+
+    raw = seen[-1]
+    assert _cookie_name_occurrences(raw, "SID") == 1, raw
+    cookies = _parse_cookies(raw)
+    # headers 里的显式 Cookie 头是最高优先级
+    assert cookies["SID"] == "header-override"
+    assert cookies["extra"] == "header"
+    # 其余来源仍保留
+    assert cookies["GW_SID"] == "gw-1"

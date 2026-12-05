@@ -11,6 +11,7 @@ import shutil
 import ssl
 import tempfile
 import time
+import urllib.request
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -423,11 +424,16 @@ class TargetApiAdapter:
             for key, value in (cookies or {}).items()
             if value not in (None, "")
         }
-        # 合并顺序：前置积累 Set-Cookie（含跨主机桥接） → 当前 step.cookies（显式覆盖）
-        merged_cookies = {**self._bridge_cookies, **explicit_cookies}
+        # P1-1：显式合成唯一 Cookie 头（Jar → 桥接 → 步级 → headers 显式），
+        # 不再同时向 httpx 传入 Jar 与请求级 cookies 造成同名重复头。
+        explicit_header = self._extract_explicit_cookie_header(final_headers)
+        cookie_header = self._build_cookie_header(
+            url, explicit_cookies, explicit_header
+        )
+        if cookie_header:
+            final_headers["Cookie"] = cookie_header
         request_kwargs: dict[str, Any] = {
             "headers": final_headers or None,
-            "cookies": merged_cookies or None,
         }
         if method in {"GET", "DELETE"}:
             request_kwargs["params"] = body if isinstance(body, dict) else None
@@ -527,6 +533,78 @@ class TargetApiAdapter:
         return {**self._bridge_cookies, **explicit}
 
     @property
+    def _forward_cookies_across_hosts(self) -> bool:
+        """是否允许把 Set-Cookie 跨主机桥接（任一步显式关闭即整体收敛为不桥接）。"""
+        return all(
+            bool(step.get("forward_cookies_across_hosts", True))
+            for step in self._resolved_pre_hooks()
+        )
+
+    def _jar_cookies_for(self, url: str) -> dict[str, str]:
+        """按目标 URL 用标准 CookieJar 策略筛出本执行 Jar 中 eligible 的 Cookie。
+
+        ``httpx`` 在同时传入 ``cookies=`` 时会把请求级 Cookie 与 Client Jar 简单
+        合并，导致同名 Cookie 出现 ``SID=old; SID=new`` 重复头（P1-1）。改为在
+        发请求前显式合成唯一的 ``Cookie`` 头，并以 ``cookies=None`` 发包。
+        """
+        try:
+            request = urllib.request.Request(url)
+            self._cookies.jar.add_cookie_header(request)
+            raw = request.get_header("Cookie")
+        except Exception:
+            # URL 异常时退化为不携带 Jar，避免拖垮正常请求（URL 已由网关卡校验）
+            logger.warning("按 URL 解析 Cookie Jar 失败 url=%s", url, exc_info=True)
+            return {}
+        return _parse_cookie_header(raw)
+
+    def _build_cookie_header(
+        self,
+        url: str,
+        explicit_cookies: dict[str, str] | None = None,
+        explicit_header: str | None = None,
+    ) -> str:
+        """合成唯一 Cookie 头：Jar → 桥接池 → 步级/模板 → headers 显式 Cookie。
+
+        覆盖优先级（低→高）：域名匹配的 Jar → 跨主机桥接 → 当步 ``cookies`` /
+        ``cookies_template`` → 用户在 headers 中显式写的 ``Cookie``。同名 Cookie
+        只保留最高优先级的一个值，绝不产生重复头。
+        """
+        merged = self._jar_cookies_for(url)
+        merged.update(
+            {
+                str(key): str(value)
+                for key, value in self._bridge_cookies.items()
+                if value not in (None, "")
+            }
+        )
+        for key, value in (explicit_cookies or {}).items():
+            if value not in (None, ""):
+                merged[str(key)] = str(value)
+        merged.update(_parse_cookie_header(explicit_header))
+        return _join_cookie_header(merged)
+
+    @staticmethod
+    def _extract_explicit_cookie_header(headers: dict[str, str]) -> str | None:
+        """从渲染后的 headers 中摘出用户显式 Cookie 头（不区分大小写）。"""
+        for key in list(headers):
+            if str(key).lower() == "cookie":
+                return str(headers.pop(key))
+        return None
+
+    def _absorb_chat_cookies(self, response: httpx.Response) -> None:
+        """主对话响应的 Set-Cookie 同步刷新本执行跨主机桥接池（P1-1）。
+
+        单执行 Jar 已由 httpx 按域名接管；这里只补齐「主对话域下发、
+        后续轮次或网关需要复用」的桥接值，绝不写入全局/Redis。
+        """
+        if not response.cookies or not self._forward_cookies_across_hosts:
+            return
+        for name, value in response.cookies.items():
+            if value in (None, ""):
+                continue
+            self._bridge_cookies[str(name)] = str(value)
+
+    @property
     def hook_variables(self) -> dict[str, Any]:
         """本执行前置提取变量快照（仅用于遥测上下文，不跨执行共享）。"""
         return dict(self._hook_variables)
@@ -556,6 +634,10 @@ class TargetApiAdapter:
             normalized = str(name).lower()
             if is_sensitive_key(name) or normalized.endswith(("ticket", "_cookie")):
                 secrets.add(str(item))
+        # 跨主机桥接 Cookie（含主对话响应的 Set-Cookie）同属会话凭据，兜底脱敏。
+        secrets.update(
+            str(item) for item in self._bridge_cookies.values() if item not in (None, "")
+        )
         return redact_secrets(value, secrets)
 
 
@@ -619,8 +701,15 @@ class TargetApiAdapter:
                 "headers": _sanitize_headers(final_headers),
                 "body": body,
             }
-            # 主对话 Cookie：本执行 Jar 自动携带同域 Cookie，另叠加跨主机桥接与显式模板
+            # 主对话 Cookie：本执行 Jar 同域 Cookie → 跨主机桥接 → 显式 cookies_template，
+            # 由 _build_cookie_header 按名去重后写入唯一 Cookie 头（P1-1）。
             request_cookies = self._main_request_cookies(variables)
+            explicit_header = self._extract_explicit_cookie_header(final_headers)
+            cookie_header = self._build_cookie_header(
+                self.env.chat_url, request_cookies, explicit_header
+            )
+            if cookie_header:
+                final_headers["Cookie"] = cookie_header
             started = time.perf_counter()
             try:
                 stream_kwargs: dict[str, Any] = (
@@ -633,7 +722,6 @@ class TargetApiAdapter:
                     self.env.api_method,
                     self.env.chat_url,
                     headers=final_headers,
-                    cookies=request_cookies or None,
                     **stream_kwargs,
                 ) as response:
                     if response.status_code >= 400:
@@ -645,6 +733,8 @@ class TargetApiAdapter:
                             f"{text.decode('utf-8', 'ignore')[:300]}",
                             retryable=is_retryable_status(response.status_code),
                         )
+                    # P1-1：主对话 Set-Cookie 刷新本执行桥接池，供后续轮次/网关复用。
+                    self._absorb_chat_cookies(response)
                     content_type = response.headers.get("content-type", "")
                     if self.env.is_stream or "text/event-stream" in content_type:
                         total_stream_timeout = max(
@@ -773,6 +863,21 @@ def basic_auth_header(username: str | None, password: str | None) -> str | None:
 
 _MAX_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MB 单次响应上限，防止异常大报文 OOM
 _MAX_ERROR_SNIPPET_BYTES = 64 * 1024
+
+
+def _parse_cookie_header(raw: str | None) -> dict[str, str]:
+    """解析标准 ``Cookie`` 头为有序字典（同名后者覆盖前者）。"""
+    cookies: dict[str, str] = {}
+    for part in (raw or "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip():
+            cookies[name.strip()] = value.strip()
+    return cookies
+
+
+def _join_cookie_header(cookies: dict[str, str]) -> str:
+    """把去重后的 Cookie 字典拼成唯一请求头值。"""
+    return "; ".join(f"{name}={value}" for name, value in cookies.items())
 
 
 async def _read_bounded(response: httpx.Response, max_bytes: int, *, truncate: bool = False) -> bytes:

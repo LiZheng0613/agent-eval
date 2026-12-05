@@ -1572,21 +1572,47 @@ class CaseExecutor:
     ) -> None:
         if project_id is None or not trace_ref:
             return
+        fence = progress.fence if progress is not None else None
+        task_id = progress.task_id if progress is not None else None
+        # P1-4：写冷盘前必须持行锁校验租约围栏（与 _save_turn / _finalize 同口径）。
+        # 阶段 A 的 LLM 判分可能超过租约，记录被回收重排后旧 Worker 绝不能再把
+        # 遥测轨迹合并进新持有方的 .json.zst。锁在整段文件写入期间保持，
+        # 保证「校验 → 落盘」之间不会插入 reclaim；写完后回滚释放行锁（只读校验）。
         try:
-            await trace_store.save_execution_trace(
-                project_id=int(project_id),
-                execution_id=int(execution_id),
-                task_id=progress.task_id if progress is not None else None,
-                trace_ref=trace_ref,
-                payload=payload,
-                merge=True,
-                domain_code=current_domain_code_var.get(),
-                stage=current_project_stage_var.get(),
-            )
+            async with SessionLocal() as db:
+                record = await self._lock_fenced_record(db, execution_id, fence)
+                if record is None:
+                    await db.rollback()
+                    logger.warning(
+                        "STALE_TELEMETRY_DISCARDED execution=%s reason=fence_mismatch",
+                        execution_id,
+                    )
+                    return
+                if fence is not None and await self._task_abort_intended(task_id):
+                    await db.rollback()
+                    logger.warning(
+                        "STALE_TELEMETRY_DISCARDED execution=%s reason=task_aborted",
+                        execution_id,
+                    )
+                    return
+                try:
+                    await trace_store.save_execution_trace(
+                        project_id=int(project_id),
+                        execution_id=int(execution_id),
+                        task_id=task_id,
+                        trace_ref=trace_ref,
+                        payload=payload,
+                        merge=True,
+                        domain_code=current_domain_code_var.get(),
+                        stage=current_project_stage_var.get(),
+                    )
+                except TraceStorageError:
+                    logger.warning(
+                        "遥测轨道写盘失败 execution=%s", execution_id, exc_info=True
+                    )
+                await db.rollback()
         except TraceStorageError:
-            logger.warning(
-                "遥测轨道写盘失败 execution=%s", execution_id, exc_info=True
-            )
+            logger.warning("遥测轨道写盘失败 execution=%s", execution_id, exc_info=True)
 
     async def _save_telemetry_root(
         self,

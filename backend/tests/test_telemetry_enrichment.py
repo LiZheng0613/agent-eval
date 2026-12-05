@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import httpx
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
 from billing_qa.core.asset_scope import resolve_l2_by_code
@@ -24,9 +24,15 @@ from billing_qa.models.test_case import TestCase as CaseModel
 from billing_qa.models.test_case import TestCaseRevision
 from billing_qa.models.workspace import Project
 from billing_qa.services.engine.context import ExecutionContext
-from billing_qa.services.engine.executor import CaseExecutor, RunOutcome
+from billing_qa.services.engine.executor import (
+    CaseExecutor,
+    RunOutcome,
+    _ExecutionFence,
+    _RunProgress,
+)
 from billing_qa.services.revision.snapshot import build_snapshot
 from billing_qa.services.storage.hydrate import hydrate_execution_detail
+from billing_qa.services.storage.trace_store import trace_store
 from billing_qa.services.telemetry import runner as telemetry_runner
 from billing_qa.services.telemetry.base import (
     DataQueryTrace,
@@ -678,6 +684,111 @@ async def test_stale_backfill_discarded_by_reclaim_fence(stack) -> None:
             assert accepted is False
             refreshed = await db.get(ExecutionRecord, execution_id)
             assert refreshed.telemetry_status == record.telemetry_status
+    finally:
+        await _cleanup_stack(created, execution_id)
+
+
+# ---------------------------------------------------------------------- #
+# 4b) P1-4：阶段 A 冷盘写入受租约围栏保护（租约被回收后丢弃旧 Worker 补丁）
+# ---------------------------------------------------------------------- #
+async def test_stage_a_telemetry_discarded_after_lease_reclaimed(stack) -> None:
+    created = await _create_stack(
+        target_url=stack["target_url"], gde_url=stack["gde_url"]
+    )
+    execution_id = await _execute(stack, created)
+    try:
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            project_id = int(record.project_id)
+            trace_ref = record.trace_blob_ref
+            task_id = record.task_id
+            assert trace_ref
+            # 模拟「旧 Worker 正在执行阶段 A」：记录仍由 worker-old / reclaim=0 持有
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == execution_id)
+                .values(
+                    status="RUNNING",
+                    claimed_by_worker_id="worker-old",
+                    reclaim_count=0,
+                )
+            )
+            await db.commit()
+
+        executor = CaseExecutor()
+        old_progress = _RunProgress(
+            fence=_ExecutionFence(worker_id="worker-old", reclaim_count=0),
+            task_id=task_id,
+            trace_ref=trace_ref,
+        )
+        # 围栏一致时正常落盘（避免修复变成“一律拒写”）
+        await executor._save_telemetry_payload(
+            execution_id=execution_id,
+            project_id=project_id,
+            trace_ref=trace_ref,
+            progress=old_progress,
+            payload={
+                "turns": {
+                    "1": {
+                        "telemetry_tracks": {
+                            "stage_a_track": {"track_key": "stage_a_track"}
+                        }
+                    }
+                }
+            },
+        )
+        data = await trace_store.read_execution_trace(
+            project_id=project_id, ref=trace_ref
+        )
+        assert "stage_a_track" in data["turns"]["1"]["telemetry_tracks"]
+
+        # 租约被回收重排：worker 变化且 reclaim_count 单调 +1
+        async with SessionLocal() as db:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == execution_id)
+                .values(claimed_by_worker_id="worker-new", reclaim_count=1)
+            )
+            await db.commit()
+        # 新持有方写入自己的合法轨道
+        await trace_store.save_execution_trace(
+            project_id=project_id,
+            execution_id=execution_id,
+            task_id=task_id,
+            trace_ref=trace_ref,
+            payload={
+                "turns": {
+                    "1": {
+                        "telemetry_tracks": {
+                            "new_owner_track": {"track_key": "new_owner_track"}
+                        }
+                    }
+                }
+            },
+            merge=True,
+        )
+        # 旧 Worker 迟到的阶段 A 补丁必须被丢弃，不得污染新持有方冷盘
+        await executor._save_telemetry_payload(
+            execution_id=execution_id,
+            project_id=project_id,
+            trace_ref=trace_ref,
+            progress=old_progress,
+            payload={
+                "turns": {
+                    "1": {
+                        "telemetry_tracks": {
+                            "stale_track": {"track_key": "stale_track"}
+                        }
+                    }
+                }
+            },
+        )
+        data = await trace_store.read_execution_trace(
+            project_id=project_id, ref=trace_ref
+        )
+        tracks = data["turns"]["1"]["telemetry_tracks"]
+        assert "stale_track" not in tracks, "旧 Worker 的阶段 A 补丁被丢弃"
+        assert "new_owner_track" in tracks
     finally:
         await _cleanup_stack(created, execution_id)
 

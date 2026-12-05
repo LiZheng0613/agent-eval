@@ -269,7 +269,9 @@ async def create_provider(
         await db.flush()
         _audit_provider(db, user, "asset:domain_created", provider, target)
         await db.commit()
-    return _provider_to_out(provider, reveal=True)
+    # P0-1（ARCH-006 审查）：创建响应一律脱敏。调用方刚提交过明文，无需回显；
+    # 绝不能让仅持 environment:write 的成员或任意 PAT 借创建响应读取底座凭据。
+    return _provider_to_out(provider, reveal=False)
 
 
 @router.get("/{provider_id}", response_model=TelemetryProviderOut, summary="外部运行底座详情")
@@ -321,7 +323,12 @@ async def update_provider(
             setattr(provider, key, value)
         _audit_provider(db, user, "asset:domain_updated", provider, target)
         await db.commit()
-    return _provider_to_out(provider, reveal=True)
+    # P0-1：更新响应与详情/列表同一门禁——仅 environment:secret_read（且非 PAT、
+    # 作用域允许）才解密回显，否则敏感字段一律 "***"。
+    reveal = await can_reveal_asset_secret_async(
+        db, user, provider, PermissionCode.ENVIRONMENT_SECRET_READ.value
+    )
+    return _provider_to_out(provider, reveal=reveal)
 
 
 def _flatten_auth_values(node: Any) -> list[Any]:
