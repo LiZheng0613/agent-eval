@@ -11,6 +11,7 @@ scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Executio
 # ARCH-006：多步仿真鉴权链、双向 Cookie 注入与可插拔外部调用链异步回填架构
 
 > **前置依赖**：本文档基于 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md)（三层 RBAC、`L2` 资产协作与环境跨阶段复用）与 [`ARCH-002`](002-multi-tenant-and-container-architecture.md)（PG 事务级 RLS 与 Trace 冷热分治）构建，并复用 [`ARCH-005`](005-stack-modernization-caching-and-worker-resilience.md) 提供的 Valkey/ControlStore 与 Worker/Cron 底座。
+> **配套开发指南**：[`GUIDE-006`](../guides/006-telemetry-provider-custom-guide.md)（`GENERIC_HTTP` 声明式配置字典、Python SPI 插件模板、安全红线与录制样本单测）。
 > **设计哲学**：
 > 1. **执行期强隔离不复用 Token**：每条用例执行独立走完完整前置鉴权与建会话流程、独享独立 `CookieJar`，绝不在跨用例间复用 Token/Cookie，从根源消除 Session 与身份串号风险并保持实现极简；
 > 2. **核心收口 + 可插拔扩展**：「核心平台做通用收口与安全护栏，脏/定制化的第三方对接做配置化与可插拔 SPI」，严禁将特定运行底座（如 GDE）的私有接口与过滤逻辑硬编码进评测主干引擎。
