@@ -215,6 +215,8 @@ async def domain_debug_chat(
     ctx = EnvContext.from_orm(env)
     # 铁律 2：严禁查看 / 编辑 QA 配置与任何密钥——所有已知密钥值全部脱敏
     secret_values: set[str] = _env_secret_values(env)
+    if payload.debug_variables:
+        secret_values |= {str(value) for value in payload.debug_variables.values() if value}
     # QA 内网地址（host / netloc / 完整 URL）同样不得出现在响应中
     for candidate in _url_candidates(ctx.base_url):
         secret_values.add(candidate)
@@ -264,6 +266,7 @@ async def domain_debug_chat(
         ok = False
         message = f"{type(exc).__name__}: {exc}"
     finally:
+        secret_values |= adapter.sensitive_values
         try:
             await adapter.aclose()
         finally:

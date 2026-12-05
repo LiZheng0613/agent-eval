@@ -531,6 +531,18 @@ class TargetApiAdapter:
         """本执行前置提取变量快照（仅用于遥测上下文，不跨执行共享）。"""
         return dict(self._hook_variables)
 
+    @property
+    def sensitive_values(self) -> set[str]:
+        """本执行提取/桥接出的敏感值，供调试代理最终回包脱敏。"""
+        values = {str(item) for item in self._bridge_cookies.values() if item}
+        for name, item in self._hook_variables.items():
+            if item in (None, ""):
+                continue
+            normalized = str(name).lower()
+            if is_sensitive_key(name) or normalized.endswith(("ticket", "_cookie")):
+                values.add(str(item))
+        return values
+
     def _redacted_payload(self, value: Any) -> Any:
         """入 Trace 前用本执行提取出的敏感变量再做一次兜底脱敏。
 

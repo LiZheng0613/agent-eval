@@ -1006,6 +1006,8 @@ async def debug_chat(
     session_id = init_session_id(mode, None)
     # 已解密密钥（变量 / BasicAuth / mTLS / 模板敏感字面量）不得回显：须在释放事务前计算
     secret_values = _env_secret_values(env)
+    if payload.debug_variables:
+        secret_values |= {str(value) for value in payload.debug_variables.values() if value}
     # 发起外部调试请求前释放数据库事务连接
     await db.rollback()
     # P0-04：调试接口会全量回显响应，必须在发请求前拦截内网 / 元数据地址
@@ -1042,6 +1044,7 @@ async def debug_chat(
         ok = False
         message = f"{type(exc).__name__}: {exc}"
     finally:
+        secret_values |= adapter.sensitive_values
         # aclose 可能被取消打断；close 清理 mTLS 临时文件必须无条件执行。
         try:
             await adapter.aclose()
