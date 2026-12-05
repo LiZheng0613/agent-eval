@@ -1,10 +1,17 @@
-# 数据保留与清理设计
+---
+doc_id: ARCH-004
+title: 数据保留策略与异步清理架构设计
+status: Accepted
+version: 1.1.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / Storage / Maintenance / Cron
+---
 
-> 状态：保留策略与清理服务已实现；**采集端仍存在截断**，见第 2 节。
->
+# ARCH-004：数据保留策略与异步清理架构设计
+
 > 范围：`turn_trace`、`execution_record`、`judge_result`、`fact_result`、`batch_task`、个人调测环境。
->
-> 关键约束：执行记录默认保留 30 天；原始调用链重字段默认保留 14 天；仍在启用的周期计划、未来定时任务和运行中任务不删除。
+> 关键约束：执行记录默认保留 30 天；原始调用链重字段默认保留 14 天；仍在启用的周期计划、未来定时任务和运行中任务不删除。全平台跨租户清理入口权限收敛详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 5.2 节。
 
 ---
 
@@ -106,23 +113,25 @@ backend/billing_qa/services/maintenance/
 - 每批 `CLEANUP_BATCH_SIZE`，批间 `CLEANUP_SLEEP_MS`。
 - 每轮最多 `CLEANUP_MAX_BATCHES_PER_CYCLE` 批，可中断、可重入。
 - 项目内锁：`lock:maintenance:cleanup:p_{project_id}`。
-- 全平台清理由 `cron` 执行，平台管理员入口为 `POST /ops/maintenance/cleanup/run`。
+- 全平台清理由 `cron` 执行，平台级手动触发入口为 `POST /ops/maintenance/cleanup/run`（严格校验平台级权限 `ops:cleanup`，仅 `SYSTEM_ADMIN` 可调用）。
 - 只按 `finished_at` 判断，排除 `QUEUED` / `RUNNING` / `PENDING`。
 
 ---
 
 ## 4. API 与权限
 
-| 方法 | 路径 | 说明 | 权限 |
+| 方法 | 路径 | 说明 | 权限与作用域 |
 | --- | --- | --- | --- |
-| GET | `/maintenance/retention` | 当前项目保留策略 | `maintenance:read` |
-| POST | `/maintenance/cleanup/preview` | 预览待清理数量 | `maintenance:read` |
-| POST | `/maintenance/cleanup/run` | 执行清理（支持 dry-run） | `maintenance:write` |
-| GET | `/maintenance/runs` | 最近清理运行记录 | `maintenance:read` |
+| GET | `/maintenance/retention` | 当前项目保留策略 | 项目级 `maintenance:read` |
+| POST | `/maintenance/cleanup/preview` | 预览当前项目待清理数量 | 项目级 `maintenance:read` |
+| POST | `/maintenance/cleanup/run` | 执行当前项目清理（支持 dry-run） | 项目级 `maintenance:write` |
+| GET | `/maintenance/runs` | 当前项目最近清理运行记录 | 项目级 `maintenance:read` |
+| POST | `/ops/maintenance/cleanup/run` | 全平台跨项目清理（含已停用项目） | **平台级 `ops:cleanup`**（`require_platform_permission`，不可通过 `X-Project-Id` 项目权限绕过） |
 
-- `maintenance:read` 已包含在项目只读权限中，项目观察者也可查看。
-- `maintenance:write` 默认授予项目维护者/负责人与系统管理员。
-- 手动清理写 `sys_audit_log`，`action=maintenance:cleanup`。
+- `maintenance:read` 已包含在项目只读权限中，项目观察者与域观察者均可查看当前项目。
+- `maintenance:write` 默认授予项目维护者/负责人、域负责人与系统管理员，且强制锁定 `project_id = current_project.id`。
+- `ops:cleanup` 为纯平台级运维权限（仅 `SYSTEM_ADMIN`），详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 5.2 节。
+- 手动清理写 `sys_audit_log`：项目内清理记 `maintenance.cleanup`（附 `project_id` / `domain_id`），全平台清理记 `ops.cleanup`。
 
 ### 4.1 Preview 返回
 

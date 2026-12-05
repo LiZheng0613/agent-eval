@@ -1,13 +1,23 @@
-# 容器化发布方案与运维指南
+---
+doc_id: GUIDE-003
+title: 容器化发布方案与运维指南
+status: Accepted
+version: 1.1.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Deployment / Docker / Compose / Operations
+---
 
-本文档定义「问账智能客服批量测试平台」的标准容器化构建、交付、发布、升级、回滚与安全加固方案，覆盖以下四类典型场景：
+# GUIDE-003：容器化发布方案与运维指南
+
+本文档定义「企业级 AI Agent 自动化评测与质量治理平台」的标准容器化构建、交付、发布、升级、回滚与安全加固方案，覆盖以下四类典型场景：
 
 1. **单机一键交付（标准栈）**：`frontend` + `api` + `worker-qa` + `worker-dev` + `cron` + `db-init` + 内置 `postgres` + 内置 `redis`
 2. **离线演示 / 自测环境**：在上述基础上叠加 3 套内置 Mock 服务并初始化演示数据集
 3. **企业生产发布（私有镜像仓库 / 外部托管库）**：只拉取版本化镜像，不触发本机构建；支持直连企业 RDS / Redis，启用只读根文件系统、能力裁剪与资源限额
 4. **内网隔离（Air-Gapped）交付**：构建机导出 `.tar.gz` + `.sha256` 校验包，目标机离线 `docker load` 发布
 
-> 当前代码基线：`8252c95`，Alembic head `d8e4a1f2c9b0`。镜像版本由 `--version` / `APP_VERSION` 注入（示例 `v1.2.0`）。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后自然退出。
+> **发布基线**：数据库结构由一次性容器 `db-init` 执行 `alembic upgrade head` 自动同步；镜像版本由 `--version` / `APP_VERSION` 注入（示例 `v1.2.0`）。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后以退出码 `0` 自然退场。详细 RLS 与蓝绿架构见 [`ARCH-002`](../architecture/002-multi-tenant-and-container-architecture.md)。
 
 ---
 
@@ -98,7 +108,8 @@ python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(18))
 - `CORS_ORIGINS`：填写正式前端域名（如 `https://qa.example.com`），禁止使用 `*`
 - `REPORT_BASE_URL`：填写正式前端根地址，用于 Excel 报表中 Trace 跳转链接
 - `WEB_BIND_HOST` / `WEB_PORT`：前置宿主机 Nginx / LB 时保持 `127.0.0.1:8080`；直接对外提供服务时可调整为内网监听地址
-- `MCP_AUTH_TOKEN`：仅非生产环境的静态 Bearer 令牌；生产环境 `/mcp` 必须使用项目级 PAT `bqb_pat_*`，静态令牌会被忽略
+- `REGISTRATION_MODE`：账号自助注册模式，支持 `OPEN_NO_PROJECT`（默认，开放注册为无项目成员后在引导中心自助入项）、`INVITE_ONLY`（仅邀请码注册）或 `ADMIN_ONLY`（仅管理员建号）
+- `MCP_AUTH_TOKEN`：仅非生产环境的静态 Bearer 令牌；生产环境 `/mcp` 强制使用用户绑定型令牌（`PROJECT`/`USER`：`bqb_pat_*`，或超管专属 `GLOBAL`：`bqb_adm_*`），静态令牌会被忽略
 
 > **重要**：`SECRET_KEY` 同时用于 JWT 签发与环境/模型密钥 Fernet 加密。首次上线后请妥善保管并纳入密钥管理，随意变更会导致已落库的加密环境变量和模型 Key 无法解密。
 
@@ -251,7 +262,7 @@ curl -fsS http://127.0.0.1:8080/health
 - [ ] `APP_ENV=prod`、`DEBUG=false`、`CORS_ORIGINS` 仅列出正式域名（非 `*`）
 - [ ] 容器以非 root 运行（后端镜像 UID 10001、frontend UID 101），生产叠加 `deploy/compose/docker-compose.prod.yml` 开启 `read_only`、`cap_drop: ALL`、`no-new-privileges`
 - [ ] `postgres` 与 `redis` 不对外映射宿主机端口；若使用外部数据库，启用 TLS（`?ssl=require` / `rediss://`）并遵循最小权限数据库账号
-- [ ] 边缘网关启用 TLS 1.2/1.3 与 HSTS；如暴露 `/mcp`，生产必须要求项目 PAT（`Authorization: Bearer bqb_pat_*`）
+- [ ] 边缘网关启用 TLS 1.2/1.3 与 HSTS；如暴露 `/mcp`，生产必须要求用户绑定型令牌（`Authorization: Bearer bqb_pat_*` 或超管 `bqb_adm_*`），且 `MCP_ALLOW_DEV_BYPASS=false`
 - [ ] 已配置定期 PostgreSQL 备份并完成至少一次 `backup-db.sh restore` 演练
 
 ---
@@ -263,4 +274,4 @@ curl -fsS http://127.0.0.1:8080/health
 - **Migration Job / Helm `pre-upgrade` Hook**：运行 `backend` 镜像，args 为 `["init-db"]`（或 `["migrate"]`）；
 - **Backend Deployment**：`api` 无状态，可按 `API_WORKERS` / 副本数扩展；`worker-qa` / `worker-dev` 用独立 Deployment，依赖共享 Redis 的用例级租约；`cron` 为单副本；探针指向 `GET /health`；
 - **Frontend Deployment**：无状态多副本，通过 `BACKEND_UPSTREAM` 指向 Backend Service（如 `billing-qa-backend:8000`），探针指向 `GET /nginx-health`；
-- **ConfigMap / Secret**：非敏感配置入 ConfigMap，`SECRET_KEY`、`DATABASE_URL`、`REDIS_URL`、`ADMIN_PASSWORD` 经 Secret / External Secrets 注入；`MCP_AUTH_TOKEN` 仅用于非生产开发环境，生产 PAT 存数据库。
+- **ConfigMap / Secret**：非敏感配置入 ConfigMap，`SECRET_KEY`、`DATABASE_URL`、`REDIS_URL`、`ADMIN_PASSWORD` 经 Secret / External Secrets 注入；`MCP_AUTH_TOKEN` 仅用于非生产开发环境，生产 MCP 令牌哈希存数据库。

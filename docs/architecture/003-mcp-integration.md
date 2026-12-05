@@ -1,12 +1,18 @@
-# MCP 接入设计
+---
+doc_id: ARCH-003
+title: MCP 协议接入与工具编排架构设计
+status: Accepted
+version: 2.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / MCP / Security
+---
 
-> 状态：与当前代码对齐（代码基线 `8252c95`）
->
-> 传输：MCP Streamable HTTP，`POST /mcp`，`stateless_http=True` + JSON 响应
->
-> 规模：**35 Tools / 9 Resources / 5 Prompts**
->
-> 多租户、PAT 与项目隔离的完整架构见 [`MULTI_TENANT_AND_CONTAINER_DESIGN.md`](MULTI_TENANT_AND_CONTAINER_DESIGN.md) 第 5.3 节。
+# ARCH-003：MCP 协议接入与工具编排架构设计
+
+> **传输协议**：MCP Streamable HTTP，`POST /mcp`，`stateless_http=True` + JSON 响应
+> **能力规模**：**35 Tools / 9 Resources / 5 Prompts**
+> **关联文档**：三类用户绑定型 MCP 令牌（`PROJECT` / `USER` / `GLOBAL`）的签发规则、实时权限交集与安全矩阵以 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节为单一真相源；多租户 RLS 与容器部署见 [`ARCH-002`](002-multi-tenant-and-container-architecture.md)。
 
 ---
 
@@ -15,7 +21,7 @@
 - 让 Agent 通过 MCP 操作平台现有 REST 能力，不新增端口、不复制业务逻辑。
 - 工具按业务域聚合，用 `action` 分发，避免 100+ REST 接口 1:1 暴露导致上下文膨胀。
 - 所有工具返回结构化 `outputSchema` / `structuredContent`，大列表附带 ResourceLink。
-- 生产环境强制项目级 PAT；PAT 只在该项目内生效，不能触碰平台管理面。
+- 生产环境强制用户绑定型 MCP 令牌（`PROJECT` / `USER` `bqb_pat_*` 与仅限超管的 `GLOBAL` `bqb_adm_*`），真实记录 `actor_id` 审计；严禁生产静态共享令牌或免密绕过。
 - 读工具默认掩码密钥；删除、终止、清理、回滚等破坏性操作要求调用方先确认。
 
 ---
@@ -24,39 +30,46 @@
 
 ```text
 OpenCode / MCP Client
-        │  Authorization: Bearer bqb_pat_...
+        │  Authorization: Bearer bqb_pat_... (PROJECT / USER)
+        │             或 Bearer bqb_adm_... (GLOBAL, SYSTEM_ADMIN only)
+        │  [USER / GLOBAL 可选头] X-Project-Id / 工具参数 project_id
         ▼
 FastAPI  /mcp  (FastMCP, stateless HTTP)
-        │  PAT 解析：user_id + project_id + scopes
+        │  实时解析：user_id + token_scope + project_id(可选) + scopes
         ▼
 InternalBackendClient (httpx.ASGITransport)
-        │  进程内调用 /api/v1，无网络开销
+        │  进程内调用 /api/v1，透传 Bearer 令牌与目标 X-Project-Id，无网络开销
         ▼
-现有 REST API / PostgreSQL RLS / Redis / Trace 存储
+现有 REST API / 三层 RBAC / PostgreSQL RLS / Redis / Trace 存储
 ```
 
 - MCP 路由直接挂在现有 FastAPI 应用上，由 `mcp/server.py` 的 `mount_mcp()` 完成。
-- 有 PAT 时，内部客户端直接以 PAT 作为 `Authorization: Bearer` 并注入 `X-Project-Id`；只有无 PAT 的开发 bypass 模式才用 `MCP_USERNAME` / `MCP_PASSWORD` 登录获取后端 JWT。
-- `TODO(security)` 注释仍保留在 `mcp/server.py` / `mcp/client.py`，用于提示后续 OAuth 2.1 演进，但**生产 PAT 校验已经生效**。
+- 生产环境一律透传调用方用户绑定令牌（`bqb_pat_*` / `bqb_adm_*`），**严禁遇 `401` 回退登录超管账号重试**；仅当显式开启 `MCP_ALLOW_DEV_BYPASS=true` 的本地开发模式才允许使用 `MCP_USERNAME` / `MCP_PASSWORD` 调试。
+- 所有 MCP 工具调用落入 `sys_audit_log` 时以签发令牌的真实用户作为 `actor_id`，满足完整追责与离职即失效要求。
 
 ---
 
-## 3. 鉴权与项目隔离
+## 3. 鉴权与三类令牌隔离
 
-### 3.1 生产模式
+### 3.1 生产模式（与 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节对齐）
 
-- 必须携带 `Authorization: Bearer bqb_pat_...`。
-- PAT 只存 SHA-256 哈希；每次请求实时校验：
-  - 用户状态 `ACTIVE`
-  - PAT 未过期、未吊销
-  - 项目与业务域处于启用状态
-  - 用户仍是该项目成员且项目角色启用
-- 成员被移除或项目角色被撤销后，PAT 立即失效。
-- PAT 永远不具备平台管理员身份；`/users`、`/roles`、`/audit`、`/workspaces`、`/ops`、`/grader` 等平台管理面返回 `403 MCP_PLATFORM_FORBIDDEN`。
+支持三类用户绑定型令牌（均只存 SHA-256 哈希，支持用户在界面 `MyMcpTokensModal` / `/api/v1/auth/tokens` 自助签发与吊销）：
+
+| 令牌类型 (`token_scope`) | 前缀 | 适用主体 | 作用范围与权限边界 |
+| :--- | :--- | :--- | :--- |
+| **`PROJECT`** | `bqb_pat_*` | 任意项目成员 / CI | 锁定单一 `project_id`；生效权限 = `实时项目成员权限 ∩ token_scopes`；访问平台管理面（`/users` `/roles` `/audit` `/workspaces` `/ops` `/grader`）一律返回 `403 MCP_PLATFORM_FORBIDDEN`。 |
+| **`USER`** | `bqb_pat_*` | 跨多项目成员 / 域主管 | 绑定个人身份、不锁死单项目；调用时通过 `X-Project-Id` 或工具参数指定目标项目，按 `用户在该项目的实时三层权限 ∩ token_scopes` 动态鉴权；同样禁止访问平台管理面（`403 MCP_PLATFORM_FORBIDDEN`）。 |
+| **`GLOBAL`** | `bqb_adm_*` | **仅限 `SYSTEM_ADMIN`** | 跨项目与平台管理面全能力；**强制非空显式 `scopes` + 强制设置过期时间（最长 90 天）**，禁止无期限签发；每次调用实时校验签发者仍持有活跃 `SYSTEM_ADMIN` 角色。 |
+
+每次请求实时校验：
+- 签发用户状态为 `ACTIVE`；
+- 令牌未过期、未吊销（`revoked_at IS NULL`）；
+- 目标项目与业务域处于启用状态（针对项目级调用），且用户仍具备有效项目/域成员角色；
+- 成员被移出项目时同事务吊销其该项目 `PROJECT` 令牌；用户被停用或降级去超管时其 `USER` / `GLOBAL` 令牌实时失效。
 
 ### 3.2 开发兼容
 
-- `MCP_ALLOW_DEV_BYPASS=true` 时，本地开发可跳过 PAT。
+- `MCP_ALLOW_DEV_BYPASS=true` 时，本地开发可跳过令牌校验（生产环境启动检查强制禁止开启）。
 - `MCP_AUTH_TOKEN` 仅作为非生产环境的静态 Bearer 令牌；生产环境忽略该配置。
 - 默认 `MCP_ALLOW_DEV_BYPASS=false`，避免误把全能力端点暴露到内网或公网。
 
@@ -123,9 +136,9 @@ InternalBackendClient (httpx.ASGITransport)
 | --- | --- | --- |
 | `MCP_ENABLED` | `true` | 是否挂载 `/mcp` |
 | `MCP_PATH` | `/mcp` | Streamable HTTP 端点 |
-| `MCP_AUTH_TOKEN` | 空 | 仅非生产环境静态 Bearer |
-| `MCP_ALLOW_DEV_BYPASS` | `false` | 本地开发跳过 PAT |
-| `MCP_USERNAME` / `MCP_PASSWORD` | 空 | 内部客户端登录账号；留空回退管理员 |
+| `MCP_AUTH_TOKEN` | 空 | 仅非生产环境静态 Bearer（生产忽略） |
+| `MCP_ALLOW_DEV_BYPASS` | `false` | 本地开发跳过令牌校验（生产强制 `false`） |
+| `MCP_USERNAME` / `MCP_PASSWORD` | 空 | 仅 `MCP_ALLOW_DEV_BYPASS=true` 本地调试登录账号，生产禁用 |
 | `MCP_INTERNAL_TIMEOUT_SECONDS` | `120` | 内部 REST 超时 |
 | `MCP_RAW_MAX_BYTES` | `16384` | 原始报文单次读取上限 |
 | `MCP_DOWNLOAD_BASE_URL` | 空 | 导出下载链接基地址 |
@@ -144,5 +157,5 @@ pytest -q tests/test_mcp_http.py
 
 - `tools/list` 返回 35 个工具，均带 `title`、`inputSchema`、`outputSchema`、`annotations`。
 - `resources/list` 返回 9 个资源，`prompts/list` 返回 5 个 Prompt。
-- 生产无 PAT 返回 401；非法 PAT 返回 401；Platform 管理面 PAT 返回 403。
-- 非法 Origin 返回 403；`POST /mcp` 不产生 307。
+- 生产无令牌返回 `401`；非法/过期/已吊销令牌返回 `401`；`PROJECT` / `USER` 令牌访问平台管理面返回 `403 MCP_PLATFORM_FORBIDDEN`；`GLOBAL`（`bqb_adm_*`）仅允许 `SYSTEM_ADMIN` 在显式 `scopes` 范围内调用平台管理面。
+- 非法 Origin 返回 `403`；`POST /mcp` 不产生 `307`。

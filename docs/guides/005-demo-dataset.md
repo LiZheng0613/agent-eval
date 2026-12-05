@@ -1,4 +1,14 @@
-# 演示数据集说明（电信计费问账域）
+---
+doc_id: GUIDE-005
+title: 演示数据集说明（电信计费问账域）
+status: Accepted
+version: 1.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Demo / Mock / QA
+---
+
+# GUIDE-005：演示数据集说明（电信计费问账域）
 
 演示数据围绕「电信计费问账」业务域构建，覆盖平台全部用例形态与判分模式，用于：
 
@@ -26,7 +36,7 @@ python scripts/seed_environment_runs.py --env-code QA-MOCK   # 真实引擎补 6
 
 | 环境 | 报文形态 | 说明 |
 | --- | --- | --- |
-| `QA-MOCK-JSON` | 非流式 · Agent 报文 `POST /api/v1/agent/chat` | **68 条 `ACTIVE` 用例绑定**（批量回归覆盖其中 67 条，慢响应用例单独演示）。Basic 鉴权 + 前置 `POST /api/v1/conversation` 取 `conversationId` + 首轮空 `sessionid` 回填 + `timestamp_iso` 时间戳，与真实 Agent 对接流程一致，配置指导见 [`AGENT_INTEGRATION_GUIDE.md`](AGENT_INTEGRATION_GUIDE.md) |
+| `QA-MOCK-JSON` | 非流式 · Agent 报文 `POST /api/v1/agent/chat` | **68 条 `ACTIVE` 用例绑定**（批量回归覆盖其中 67 条，慢响应用例单独演示）。Basic 鉴权 + 前置 `POST /api/v1/conversation` 取 `conversationId` + 首轮空 `sessionid` 回填 + `timestamp_iso` 时间戳，与真实 Agent 对接流程一致，配置指导见 [`GUIDE-001`](001-agent-integration.md) |
 | `QA-MOCK` | SSE 流式 · `POST /api/v1/chat` | 保留用于流式能力演示；`seed_environment_runs.py` 会在其上生成 67 条真实调试执行，供环境对比页使用。SSE 的 `metadata` 事件把会话与取数字段收在 `data` 下，与非流式共用同一套 `$.data.*` 抽取映射，`session_id` / `intent` / `generated_sql` / `api_params` / `raw_db_data` / `tool_calls` 均正常落库 |
 | `QA-MOCK-OFFLINE` | 已停用（`is_active=false`） | 只绑定 `DEMO-SINGLE-ERROR-BUSINESS`，用于演示「执行时环境校验失败 → `error_kind=BUSINESS`、不进入自动重试」，不做探活、不参与批量与环境对比 |
 

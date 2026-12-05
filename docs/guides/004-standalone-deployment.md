@@ -1,8 +1,18 @@
-# 部署说明
+---
+doc_id: GUIDE-004
+title: 单机部署指南（systemd 与 Nginx 备选方案）
+status: Accepted
+version: 1.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Deployment / Linux / systemd / Nginx
+---
+
+# GUIDE-004：单机部署指南（systemd 与 Nginx 备选方案）
 
 本文面向单机/单节点生产部署（Linux）。开发环境（Windows + 三套 Mock 服务 + Vite）的启动方式见根目录 `README.md`。
 
-> **当前推荐**：生产与远程演示环境使用容器化四角色部署（api / worker-qa / worker-dev / cron），支持 PG RLS、蓝绿 API 与 Worker 软排空。部署细节以 [`CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md) 和 [`REMOTE_DEPLOY_AND_UPGRADE.md`](REMOTE_DEPLOY_AND_UPGRADE.md) 为准；本文的 systemd 方式保留为无 Docker 环境的备选方案。当前代码基线见 [`README.md`](README.md)。
+> **当前推荐**：生产与演示环境推荐使用容器化四角色部署（`api / worker-qa / worker-dev / cron`），支持 PG RLS、蓝绿 API 与 Worker 软排空。部署细节以 [`GUIDE-003`](003-container-release.md) 为准；本文的 systemd 方式保留为无 Docker 环境的备选方案。文档总导航见 [`docs/README.md`](../README.md)。
 
 ## 1. 部署拓扑
 
@@ -281,7 +291,7 @@ sudo systemctl reload nginx
 
 ## 9. 容器化发布
 
-仓库已内置完整的容器化构建、编排与发布脚本，详见 [`docs/CONTAINER_RELEASE_GUIDE.md`](CONTAINER_RELEASE_GUIDE.md)：
+仓库已内置完整的容器化构建、编排与发布脚本，详见 [`GUIDE-003：容器化发布方案与运维指南`](003-container-release.md)：
 
 - 镜像定义：`backend/Dockerfile`（多阶段 `python:3.12-slim`、非 root `billingqa`、入口按 `api / worker / cron / init-db` 拆分）与 `frontend/Dockerfile`（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 托管与反代）；
 - 编排文件：`docker-compose.yml`（标准栈）、`deploy/compose/docker-compose.prod.yml`（生产安全加固）、`deploy/compose/docker-compose.external-db.yml`（对接外部托管 PostgreSQL / Redis）、`deploy/compose/docker-compose.demo.yml`（离线三 Mock 演示栈）；

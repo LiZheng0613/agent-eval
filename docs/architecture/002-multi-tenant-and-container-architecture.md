@@ -1,6 +1,16 @@
-# Billing QA Bench — 多租户与容器化架构设计（当前实现基线）
+---
+doc_id: ARCH-002
+title: 多租户隔离、Trace 分治与容器化发布架构设计
+status: Accepted
+version: 2.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / PostgreSQL RLS / Trace Storage / Containers / Deployment
+---
 
-> **文档状态**：权威架构参考文档（与当前代码实现对齐，代码基线 `8252c95`，Alembic head `d8e4a1f2c9b0`）
+# ARCH-002：多租户隔离、Trace 分治与容器化发布架构设计
+
+> **职责边界**：本文档是 **PostgreSQL 事务级 RLS、Trace 冷热物理分治、五类进程容器化与零停机蓝绿发布** 的权威规范；**三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）、全平台 8 类资产统一协作流转、用户自助注册/引导/主管晋升、数据可见性治理与三类 MCP 令牌体系** 统一以 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 为单一真相源，本文不重复定义。
 > **适用对象**：架构评审、研发/测试协作交接、生产部署运维与后续二次开发参考
 > **技术栈基线**：Python 3.12 / FastAPI / SQLAlchemy 2.0（`AsyncSession` + `asyncpg`）/ Alembic / PostgreSQL 16 / Redis 7 / FastMCP 1.x / Nginx 1.27 / Vue 3.5 + TypeScript 5.6 + Pinia + vue-router 4
 
@@ -32,8 +42,8 @@
 ```mermaid
 flowchart TB
     subgraph Client["客户端与外部集成"]
-        Browser["Vue 3 SPA 浏览器\n(Tab 独立内存 activeProjectId\n/p/:projectCode/... & /admin/...)"]
-        Agent["外部 AI Agent / CI\n(Project-Scoped PAT: bqb_pat_*)"]
+        Browser["Vue 3 SPA 浏览器\n(Tab 独立内存 activeProjectId\n/p/:projectCode/... & /domains & /onboarding & /admin/...)"]
+        Agent["外部 AI Agent / CI\n(PROJECT/USER: bqb_pat_* | GLOBAL: bqb_adm_*)"]
     end
 
     subgraph Edge["边缘与反向代理层"]
@@ -50,7 +60,7 @@ flowchart TB
     end
 
     subgraph Infra["基础设施层 (零新增中间件)"]
-        PG[("PostgreSQL 16\n31 张表 + FORCE RLS\n4-GUC 事务级上下文")]
+        PG[("PostgreSQL 16\n35 张表 + FORCE RLS\n4-GUC 事务级上下文")]
         RD[("Redis 7\n并发槽位 ZSET / Worker 心跳\n唤醒队列 / 分布式锁 / EventBus")]
         FS[("共享卷 trace_data\n/data/traces/{domain}/{stage}/p_{pid}/...\nZstd 压缩冷数据")]
     end
@@ -68,22 +78,28 @@ flowchart TB
 
 ## 3. 多租户组织模型与数据分层
 
-### 3.1 两级组织工作空间（`models/workspace.py`）
+### 3.1 三层组织工作空间与控制面模型（`models/workspace.py`）
+
+> 角色权限矩阵与成员入驻/主管晋升流程详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 3、6 节，此处仅列出物理表与库级约束。
 
 | 模型 | 表名 | 关键约束与字段 | 治理语义 |
 | :--- | :--- | :--- | :--- |
-| **`AgentDomain`** | `agent_domain` | `code` 唯一且**创建后不可修改**；`is_active` | 代表独立业务 Agent（如 `ask-bill`）；停用后其下所有项目访问、PAT、定时任务与 Worker 抢占立即阻断。 |
+| **`AgentDomain`** | `agent_domain` | `code` 唯一且**创建后不可修改**；`is_active` | 代表独立业务 Agent（如 `ask-bill`）；停用后其下所有项目访问、令牌、定时任务与 Worker 抢占立即阻断。 |
+| **`DomainMember`** | `domain_member` | `UNIQUE(domain_id, user_id)`；`role_id` 指向 `scope='DOMAIN'` 角色 | 业务域级主管/架构师/资产管理员绑定，支持一主多域、零成员直管 `DEV`/`QA` 双项目并写 `DOMAIN` 共享资产。 |
 | **`Project`** | `project` | `domain_id` FK(`RESTRICT`)；`code` 唯一；`stage`（`DEV`\|`QA`，创建后不可改）；**`UNIQUE(domain_id, stage)`**；`max_concurrency`；三类留存天数；`is_active` | 严格保证 **`1 域 = 1 DEV + 1 QA`**。默认留存：DEV 14/30/30 天，QA 180/180/180 天。 |
-| **`ProjectMember`** | `project_member` | `UNIQUE(project_id, user_id)`；`role_id` 指向 `scope='PROJECT'` 角色 | 决定用户在当前项目内的唯一业务权限来源。 |
-| **`SysApiToken`** | `sys_api_token` | `(user_id, project_id)`；`token_hash`（SHA-256 唯一）；非空 `scopes`；naive `expires_at`；`revoked_at` | Project-Scoped PAT，绑定单一项目与签发操作员，移出成员时同事务自动吊销。 |
+| **`ProjectMember`** | `project_member` | `UNIQUE(project_id, user_id)`；`role_id` 指向 `scope='PROJECT'` 角色 | 决定普通用户在当前项目内的业务权限来源。 |
+| **`ProjectJoinRequest`** | `project_join_request` | `user_id`、`project_id`、`requested_role_id`、`status`；部分唯一索引 `uq_join_req_pending_user_project` | 用户自助申请加入项目（由项目负责人、域负责人或超管审批）。 |
+| **`ProjectInvite`** | `project_invite` | `code_hash`（SHA-256 唯一）、`project_id`、`role_id`、`max_uses`/`used_count`、`expires_at`、`revoked_at` | 项目/域负责人签发的邀请码，支持注册或登录后自助入项。 |
+| **`DomainRegistrationRequest`** | `domain_registration_request` | `requester_user_id`、`domain_code`、`status`；部分唯一索引防重复待审 | 团队负责人自助申请新建独立业务域（审批通过后自动创建 `DEV`/`QA` 双项目并授予 `DOMAIN_OWNER`）。 |
+| **`SysApiToken`** | `sys_api_token` | `user_id`、`token_scope`（`PROJECT`\|`USER`\|`GLOBAL`）、可选 `project_id`、`token_hash`（SHA-256 唯一）、非空 `scopes`、naive `expires_at`、`revoked_at` | 用户绑定型三类 API/MCP 令牌（详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节）。 |
 
-### 3.2 四层数据隔离矩阵（29 个 ORM 模型 + 2 张关联表 = 31 张物理表）
+### 3.2 四层数据隔离矩阵（33 个 ORM 模型 + 2 张关联表 = 35 张物理表）
 
 | 层级 | 作用域条件 | RLS 策略 | 包含数据表 |
 | :--- | :--- | :--- | :--- |
-| **L1 平台全局/目录层** | 不启用 RLS（由应用层与权限码控制） | 无 | `agent_domain`、`project`、`project_member`、`sys_api_token`、`sys_user`、`sys_role`、`sys_permission`、`sys_user_role`、`sys_role_permission`、`sys_audit_log`（含可选 `project_id`/`domain_id`）、`grader_eval` |
+| **L1 平台全局/控制面层（15 张）** | 不启用 RLS（由应用层三层 RBAC 权限码与归属校验控制） | 无 | `agent_domain`、`domain_member`、`project`、`project_member`、`project_join_request`、`project_invite`、`domain_registration_request`、`sys_api_token`、`sys_user`、`sys_role`、`sys_permission`、`sys_user_role`、`sys_role_permission`、`sys_audit_log`（含可选 `project_id`/`domain_id`）、`grader_eval` |
 | **L2 混合共享层（6 张）** | 三态互斥（`ck_*_scope_exclusive`：`project_id IS NULL OR domain_id IS NULL`）<br>• `PLATFORM`: `pid=NULL, did=NULL`<br>• `DOMAIN`: `pid=NULL, did=D`<br>• `STAGE`: `pid=P, did=NULL` | `p_hybrid_select` + `p_hybrid_write`（含 `app.can_write_domain` 硬校验） | `model_config`、`prompt_template`、`prompt_template_version`、`data_source`、`capability`、`caliber`（5 张业务键表配三段部分唯一索引，版本表配 `(template_id, version)` 唯一约束） |
-| **L3 强隔离业务层（13 张）** | `project_id NOT NULL` | `p_tenant_isolation`（严格匹配 `app.current_project_id`） | `environment`、`environment_variable`、`test_case`、`test_case_revision`、`gold_query`、`fact_result`、`case_candidate`、`batch_task`、`case_retry_request`、`execution_record`、`turn_trace`、`judge_result`、`maintenance_run` |
+| **L3 强隔离业务层（13 张）** | `project_id NOT NULL` | `p_tenant_isolation`（严格匹配 `app.current_project_id`） | `environment`（含 `allow_dev_debug` / `cloned_from_id`）、`environment_variable`、`test_case`、`test_case_revision`、`gold_query`、`fact_result`、`case_candidate`、`batch_task`、`case_retry_request`、`execution_record`、`turn_trace`、`judge_result`、`maintenance_run` |
 | **域级双向流转表（1 张）** | 同域跨阶段参与方可见 | `p_case_flow_participant`（强制 `domain_id` + 源/目标项目匹配） | `case_promotion`（含 `uq_case_promotion_pending_case` / `uq_case_promotion_pending_candidate` 部分唯一索引） |
 
 ---
@@ -99,7 +115,7 @@ flowchart TB
 | `app.bypass_rls` | `'on'` / `'off'` | 仅限受控内部运维/流转/`PLATFORM` 短写入块（`temporary_bypass_rls`），默认 `'off'`。 |
 | `app.current_project_id` | 整数字符串 / `''` | 锁定 L3 业务表与 L2 `STAGE` 行读写范围。 |
 | `app.current_domain_id` | 整数字符串 / `''` | 锁定 L2 `DOMAIN` 行与 `case_promotion` 业务域边界。 |
-| `app.can_write_domain` | `'on'` / `'off'` | 仅非 PAT 平台管理员或同域 QA `OWNER/MAINTAINER` 为 `'on'`，PG 内核级阻断 DEV 改写 `DOMAIN` 标准。 |
+| `app.can_write_domain` | `'on'` / `'off'` | 仅当当前主体持有对应业务域 `domain:asset_write`（含域成员及 QA 维护/负责人）或非降权平台管理员时为 `'on'`，PG 内核级阻断无权主体改写 `DOMAIN` 共享标准（详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 3.3、4.4 节）。 |
 
 ### 4.2 PostgreSQL RLS 策略定义（`billing_qa/db/rls.py`）
 
@@ -168,64 +184,45 @@ WITH CHECK ( ... 同上 ... );
 
 ---
 
-## 5. 全新两级 RBAC、PAT 与通道安全设计
+## 5. 权限、令牌与实时通道安全边界
 
-### 5.1 两级角色体系（已清理历史单租户业务角色）
+### 5.1 三层 RBAC、数据可见性与三类 MCP 令牌（单一真相源）
 
-* **平台级角色（`scope="PLATFORM"`，仅绑定于 `sys_user_role`）**：
-  * `SYSTEM_ADMIN`（系统管理员）：全平台权限，管理业务域/项目、用户/角色、Worker 运维、全平台审计与 `PLATFORM` 共享资产。
-  * `PLATFORM_AUDITOR`（平台审计员）：仅 `audit:read`、`user:read`、`role:read`、`ops:workers:read`，不具备项目业务写权。
-  * `PLATFORM_MEMBER`（普通平台成员，新建账号默认角色）：零平台业务权限，进入项目后一切由项目角色决定。
-* **项目级角色（`scope="PROJECT"`，仅绑定于 `project_member`）**：
-  * `PROJECT_VIEWER`：项目内全量只读（`project:read`, `dashboard:read`, `case:read`, `task:read`, `execution:read`, `prompt:read`, `environment:read`, `model:read`, `capability:read`, `caliber:read`, `candidate:read`, `stats:read`, `maintenance:read`）。
-  * `PROJECT_RUNNER`：`VIEWER` + 用例增改删(草稿)/导入导出/调试 + 任务建停导出 + 执行重试/标注/导出 + 私有 Prompt 写 + 个人调测环境写 + 取数试跑 + 候选分诊转正 + 流转发起 + 本人令牌管理。
-  * `PROJECT_MAINTAINER`：`RUNNER` + 用例审核/冻结/回滚/黄金集 + 任务删除 + 模型注册与测试（`model:write`/`model:test`）+ 密钥明文读 + QA 共享环境管理（`env:manage_shared`）+ Prompt 回滚 + 口径/取数维护 + 本项目数据清理（`maintenance:write`）+ 流转审批（`case_flow:promote_approve`）。
-  * `PROJECT_OWNER`：`MAINTAINER` + 项目配额/留存管理（`project:manage`）+ 成员管理（`project:members:manage`）+ 本项目全部令牌管理（`project:tokens:manage`）。
+* **三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）**：平台级（`SYSTEM_ADMIN` / `PLATFORM_AUDITOR` / `PLATFORM_MEMBER`）、业务域级（`DOMAIN_OWNER` / `DOMAIN_ARCHITECT` / `DOMAIN_ASSET_MANAGER` / `DOMAIN_VIEWER`）与项目级（`PROJECT_OWNER` / `PROJECT_MAINTAINER` / `PROJECT_RUNNER` / `PROJECT_VIEWER`），以及自定义角色与严格作用域隔离规则，统一见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 3 节。
+* **字段级密钥、环境、运维与审计可见性**：`PLATFORM` 模型密钥仅 `SYSTEM_ADMIN` 可见、`PERSONAL` 环境密钥仅本人与超管可见、跨租户运维操作走 `require_platform_permission`、审计日志按 `project_id`/`domain_id` 分层收口，详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 5 节。
+* **三类用户绑定 API/MCP 令牌**：`PROJECT`（`bqb_pat_*` 锁定单项目）、`USER`（`bqb_pat_*` 多项目动态权限交集）与 `GLOBAL`（`bqb_adm_*` 仅 `SYSTEM_ADMIN` 可签发、显式 scopes + 强制过期时间），详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节与 [`ARCH-003`](003-mcp-integration.md) 第 3 节。
 
-> **核心隔离铁律**：非平台管理员进入项目上下文时，业务权限**严格且唯一来源于当前项目的 `ProjectMember` 角色**（不再与平台角色业务权限取并集）；`/workspaces/my` 下发后端计算的真实 `permissions` 与 `can_manage_domain`，前端不硬编码权限表。
+### 5.2 WebSocket 与 EventBus Fail-Closed 通道隔离
 
-### 5.2 Project-Scoped PAT（权限绑定 + 人走失效）
-
-* **签发约束**：禁止空 `scopes=[]`（Fail-Closed）；禁止申请 `"*"` 或平台/项目管理权限（`PAT_FORBIDDEN_PERMISSIONS`）；非管理员不可签发超出自身项目权限的 `scopes`；签发者必须为该项目成员；`expires_at` 经 `normalize_local()` 归一为 naive `DateTime`。
-* **运行时降权**：`_load_pat_user` 显式置 `is_admin=False`（剥离管理员特权），生效权限 = `操作员在当前项目的实时成员权限 ∩ token_scopes`，对 `PLATFORM` 资产、`DOMAIN` 共享标准及所有管理面均拒绝写操作；`GET /workspaces/my` 与 `/projects` 对 PAT 仅返回其绑定的单一项目。
-* **人走即失效（双保险）**：
-  1. `DELETE /workspaces/projects/{id}/members/{mid}` 移除成员时，同事务吊销该成员在该项目的全部未吊销 PAT；
-  2. 每次 HTTP/MCP PAT 鉴权实时核验 `SysUser.status == 'ACTIVE'`、`Project.is_active`、`AgentDomain.is_active` 以及 `ProjectMember` 仍存在且角色活跃。
-
-### 5.3 MCP、WebSocket、EventBus 与个人环境隔离
-
-* **MCP 安全边界（`mcp/server.py`、`mcp/client.py`）**：生产环境强制要求 `Authorization: Bearer bqb_pat_...`（忽略遗留静态 `MCP_AUTH_TOKEN`）；内部转发按归一化后的完整 `url` 拦截 `/users`、`/roles`、`/audit`、`/workspaces`、`/ops`、`/grader`（返回 `403 MCP_PLATFORM_FORBIDDEN`）；**PAT 遇 `401` 严禁触发 `self.login()` 切换超管重试**。
-* **WebSocket & EventBus（`api/v1/ws.py`、`core/event_bus.py`）**：WS 鉴权与项目权限校验分离（纯项目成员可正常连接）；每 20 秒周期复验实时核查 `ProjectMember`、项目与业务域活跃态；`/ws/executions/{id}` 兼容 `QUEUED` / `PENDING` / `RUNNING`；`EventBus._deliver_task` 严格 Fail-Closed（`event.get("project_id") != allowed_project` 一律丢弃）。
-* **个人调测环境对象级隔离（`api/v1/environments.py`）**：`PERSONAL` 环境在列表、详情、编辑、删除、变量读写、探活及任务/用例引用中全部执行 `assert_environment_access()`（仅创建者、`PROJECT_OWNER` 或平台管理员可访问），QA `SHARED` 环境修改/删除强检 `env:manage_shared`；DEV 闲置超 14 天的 `PERSONAL` 环境自动归档。
+* **WS 鉴权与周期复验（`api/v1/ws.py`）**：WebSocket 建连校验账号 `ACTIVE` 状态、`token_version` 以及当前主体对目标项目的有效访问权（支持 `ProjectMember`、`DomainMember` 与平台管理员）；长连接每 20 秒周期复验成员资格、项目与业务域活跃态，失效或顶号时立即主动断开；`/ws/executions/{id}` 兼容 `QUEUED` / `PENDING` / `RUNNING`。
+* **EventBus 严格租户隔离（`core/event_bus.py`）**：Redis Pub/Sub 事件到达内存分发器 `EventBus._deliver_task` 时强制执行 Fail-Closed 校验——凡 `event.get("project_id") != allowed_project` 的事件一律静默丢弃，杜绝跨项目任务进度或执行日志串流。
 
 ---
 
-## 6. 核心业务治理闭环
+## 6. 核心业务治理闭环（存储与运行时契约）
 
-### 6.1 L2 共享资产防劫持与三级就近解析
+### 6.1 L2 共享资产库级约束与三级就近解析
 
-* **作用域不可变（防劫持）**：5 类 L2 资产（`model_config`、`prompt_template`、`data_source`、`capability`、`caliber`）的 `PUT` 接口始终校验原有 `scope_type` 的写权，若传入不同 `scope` 直接返回 `400 SCOPE_IMMUTABLE`。
-* **合法跨层通道**：
-  * **向下派生（Fork）**：`POST /api/v1/prompts/{id}/fork` 将可见 `PLATFORM`/`DOMAIN` 模板派生为同 `code` 的本阶段 `STAGE` 副本（记 `forked_from_id`）；
-  * **向上沉淀（Publish）**：DEV 通过 `POST /prompts/{id}/request-publish` 提醒同域 QA；QA `OWNER/MAINTAINER` 通过 `GET /prompts/domain-candidates` 与 `POST /prompts/{id}/publish-to-domain` 采纳并发布至 `DOMAIN`。
-* **统一就近优先级**：`core/asset_scope.py`（`resolve_l2_by_code`、`resolve_l2_map_by_codes`、`resolve_default_prompt_by_type`）严格遵循 `STAGE > DOMAIN > PLATFORM`，同优先级按 `max(id)` 取一条，避免 `MultipleResultsFound`。
-* **库级约束**：L2 表以 `ck_*_scope_exclusive` 保证 `project_id` / `domain_id` 互斥；5 张业务键表使用 `uq_*_platform/_domain/_project` 三段部分唯一索引，版本表使用 `(template_id, version)` 唯一约束；历史全局唯一索引已由迁移替换。回滚到旧版本前必须先处理跨作用域同名数据，否则旧全局唯一索引可能创建失败。
+> 全平台 8 类资产（`ModelConfig` / `PromptTemplate` / `Caliber` / `Capability` / `DataSource` / `Environment` / `TestCase` / `CaseCandidate`）的统一协作、双向同步、脱敏剥离与防越权闭环详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 4 节，此处保留底层数据库与解析约束：
 
-### 6.2 `DEV ↔ QA` 双向审批流转与血缘
+* **作用域不可变（防劫持）**：5 类 L2 资产表（`model_config`、`prompt_template`、`data_source`、`capability`、`caliber`）的 `PUT` 接口始终校验原有 `scope_type` 的写权，传入不同 `scope` 返回 `400 SCOPE_IMMUTABLE`。
+* **统一就近优先级**：`core/asset_scope.py`（`resolve_l2_by_code`、`resolve_l2_map_by_codes`、`resolve_default_prompt_by_type`）严格遵循 `STAGE > DOMAIN > PLATFORM`，同优先级按 `max(id)` 取一条，避免 `MultipleResultsFound`；`Capability` 通过 `DataSource.code` 自动按当前阶段就近绑定数据源连接，跨阶段迁移零手改。
+* **库级唯一约束**：L2 表以 `ck_*_scope_exclusive` 保证 `project_id` / `domain_id` 互斥；5 张业务键表使用 `uq_*_platform/_domain/_project` 三段部分唯一索引，版本表使用 `(template_id, version)` 唯一约束。回滚至旧版本迁移前需先处理跨作用域同名数据。
 
-* **方向与门禁**：`DEV → QA` 须过 4 道硬门禁（契约、模板与规则、14 天内同版本 `PASS` 实证、血缘查重与基线冲突检查）；`QA → DEV`（含候选坏例转交 `transfer-to-dev`）过 3 道前置体检（不强制 `PASS`，可附带失败 `attached_trace_uid`）。
-* **防线与闭环**：强制目标项目 `OWNER/MAINTAINER` 审批、禁止源侧及同一操作人自批（`403 SELF_APPROVAL_FORBIDDEN`）、支持发起方撤回（`WITHDRAWN`）、数据库部分唯一索引防并发重复提单、`GoldQuery` 随快照迁移、受控只读代理 `GET /case-flow/promotions/{id}/evidence-trace` 跨阶段查看证据。
-* **模板与血缘**：DEV→QA 的 DEV 私有 Prompt 必须在 QA 空间按 `STAGE > DOMAIN > PLATFORM` 可解析，否则门禁阻断；解析成功但内容不同时给出告警。QA→DEV 合入后用例标记为 `DEV_WORKING`，`origin_type` 区分 `PULLED_FROM_QA` / `MINED_FROM_TRACE`，并对齐 `lineage_key` / `upstream_case_id` / `upstream_revision_version`。
-* **直写入口收口**：`/case-flow/pull` 与 `/case-flow/cases/{id}/sync-upstream` 返回 `400 DIRECT_PULL_DISABLED` / `400 DIRECT_SYNC_DISABLED`，统一走 `/case-flow/transfers`；旧服务函数仅保留内部兼容。
+### 6.2 `DEV ↔ QA` 双向流转与直写收口
+
+> 双向单血缘并发防冲突、5 重重复流转防呆（零变更守卫 / 基线更新保留 `environment_id` / `QA_GOLDEN` 盲测隔离 / `preserve_golden` 冻结保护 / 撤销与拒绝冷却）详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 4.6 节：
+
+* **数据库与代理防线**：`case_promotion` 由 `p_case_flow_participant` RLS 与部分唯一索引防并发重复提单；强制目标侧审批、严禁自批（`403 SELF_APPROVAL_FORBIDDEN`）；跨阶段证据通过受控只读代理 `GET /case-flow/promotions/{id}/evidence-trace` 查看，不开放跨项目 Trace 裸读。
+* **直写入口收口**：历史直写接口 `/case-flow/pull` 与 `/case-flow/cases/{id}/sync-upstream` 永久停用（返回 `400 DIRECT_PULL_DISABLED` / `400 DIRECT_SYNC_DISABLED`），统一收口至审批流转接口 `/case-flow/promotions` 与 `/case-flow/transfers`。
 
 ### 6.3 项目级数据治理（方案 A）与通知隔离
 
 * **数据清理（`api/v1/maintenance.py`、`services/maintenance/cleanup.py`）**：
-  * 项目内 `GET /maintenance/retention` 返回当前项目自身留存天数；
-  * `POST /maintenance/cleanup/preview` 与 `/run` 强制限定 `project_id = current_project.id` 并使用项目独立锁 `lock:maintenance:cleanup:p_{pid}`；
-  * 全平台定时清理（`cron`）及平台管理员入口 `POST /ops/maintenance/cleanup/run` 遍历**全部项目（含已停用项目）**，确保停用项目的磁盘 Trace 按 TTL 自动回收；清理条件排除 `QUEUED / RUNNING / PENDING`。
+  * 项目内 `GET /maintenance/retention`、`POST /maintenance/cleanup/preview` 与 `POST /maintenance/cleanup/run`（需项目 `maintenance:write`）强制锁定 `project_id = current_project.id` 并使用项目独立锁 `lock:maintenance:cleanup:p_{pid}`；
+  * 全平台定时清理（`cron`）及平台级入口 `POST /ops/maintenance/cleanup/run`（强检平台级权限 `ops:cleanup`，仅 `SYSTEM_ADMIN` 可触达，不可通过 `X-Project-Id` 项目权限绕过）遍历**全部项目（含已停用项目）**，确保停用项目的磁盘 Trace 按 TTL 自动回收；清理条件排除 `QUEUED / RUNNING / PENDING`。
 * **统一通知（`api/v1/notifications.py`、`services/notifications.py`）**：
-  * 普通项目成员仅可见当前项目及当前业务域的业务通知（晋级、下发、共享资产/Prompt 变更与新版本）；
+  * 普通项目成员仅可见当前项目及当前业务域的业务通知（晋级、下发、共享资产/Prompt 变更与新版本、入项/建域申请结果）；
   * 全平台账号/角色管理事件（`user.*` / `role.*`）仅平台管理员在 `include_platform=true` 时可见。
 
 ### 6.4 Trace 冷热剥离与物理团队分治
@@ -235,10 +232,13 @@ WITH CHECK ( ... 同上 ... );
 * **流式裁剪导出**：`GET /api/v1/tasks/{task_id}/export` 支持 `verdict`、`include`、`compress=gzip` 流式增量压缩；60 秒短时下载票据锁定 `project_id`。
 * **脱敏与审计**：环境变量通过 `EnvContext.secret_keys/secret_values` 标记，执行器、能力服务、队列与 Trace 落盘前统一 `redact_secrets`；`SysAuditLog.domain_id` 让 DOMAIN 资产变更与通知在域内双侧可见。
 
-### 6.5 前端多标签页隔离
+### 6.5 前端多标签页与路由隔离
 
 * `frontend/src/api/client.ts` 使用 Tab 内独立内存变量 `activeProjectId` 注入 `X-Project-Id` 与 WS `project_id`（不再读跨 Tab 共享的 `localStorage['billing_qa_current_project_id']`）；`localStorage['billing_qa_last_project']` 仅作根路径默认跳转记忆。
-* `router.ts` 在 `/p/:projectCode/...` 路由下按 `auth.isAdmin || workspace.can(code)` 校验，在 `/admin/...` 路由下按 `auth.can(code)` 校验；登出同步重置 `workspaceStore`。
+* `router.ts` 与 `usePermissions.ts` 严格分离三类路由上下文：
+  * 项目工作区 `/p/:projectCode/...` 按 `canInProject(code) = auth.isAdmin || workspace.can(code)` 校验（禁止用平台权限越权放行项目页面）；
+  * 业务域总览 `/domains` 与自助入项引导中心 `/onboarding` 按对应域/登录态守卫路由；
+  * 平台管理面 `/admin/...` 仅按 `auth.canPlatform(code)` 校验；登出同步清空 `workspaceStore`。
 
 ---
 
@@ -292,6 +292,7 @@ REDIS_PASSWORD=<强密码>
 
 # 多租与执行安全硬开关（生产强制）
 DEFAULT_PROJECT_CODE=
+REGISTRATION_MODE=OPEN_NO_PROJECT   # 可选 OPEN_NO_PROJECT | INVITE_ONLY | ADMIN_ONLY
 MCP_ALLOW_DEV_BYPASS=false
 INLINE_WORKER_ENABLED=false
 API_WORKERS=2

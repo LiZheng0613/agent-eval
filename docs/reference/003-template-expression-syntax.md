@@ -1,4 +1,14 @@
-# 模板表达式语法指南
+---
+doc_id: REF-003
+title: 模板变量与 Jinja2 表达式语法规范
+status: Accepted
+version: 1.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / Templating / Environment / Prompt
+---
+
+# REF-003：模板变量与 Jinja2 表达式语法规范
 
 本文档说明平台模板中变量占位符与表达式的完整语法，适用于：
 
@@ -337,5 +347,5 @@ available_globals()  # ["now", "uuid", ...]
 
 相关文档：
 
-- 真实 Agent 报文对接：`docs/AGENT_INTEGRATION_GUIDE.md`
-- 用例 JSON 格式：`docs/CASE_JSON_FORMAT.md`
+- 真实 Agent 报文对接：[`docs/guides/001-agent-integration.md`](../guides/001-agent-integration.md)
+- 用例 JSON 格式：[`docs/reference/001-case-json-format.md`](001-case-json-format.md)

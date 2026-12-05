@@ -1,4 +1,14 @@
-# Agent 真实报文对接配置指南
+---
+doc_id: GUIDE-001
+title: Agent 真实报文对接配置指南
+status: Accepted
+version: 1.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / Adapter / Environment / Integration
+---
+
+# GUIDE-001：Agent 真实报文对接配置指南
 
 > 适用场景：被测 Agent 平台「先取 conversationId → 首轮对话 → 回填 sessionid → 后续多轮」的对接方式。
 > 平台版本：包含 `timestamp_iso` 运行时变量、环境级 Basic 鉴权、mTLS（`c5d9e2f7a1b3`）、前置接口 `extract` 多字段提取（Basic 鉴权迁移 `a6c9e3f8b2d5`）。
@@ -112,7 +122,7 @@
 说明：
 
 - `body` / `headers` 可用环境变量池与**用例请求变量**渲染；
-- 模板支持 Jinja2 表达式，可对变量做去空格 / 替换 / 编码等加工，例如 `"x-agent-usr": "admin_{{ custCode | replace(' ', '') }}"`（完整语法见 [`TEMPLATE_EXPRESSION_SYNTAX.md`](TEMPLATE_EXPRESSION_SYNTAX.md)）；
+- 模板支持 Jinja2 表达式，可对变量做去空格 / 替换 / 编码等加工，例如 `"x-agent-usr": "admin_{{ custCode | replace(' ', '') }}"`（完整语法见 [`REF-003`](../reference/003-template-expression-syntax.md)）；
 - `extract` 为「变量名 → JSONPath」映射，提取结果写入变量池，供主请求与后续轮次复用；
 - 每次执行只调用一次，即每次执行一个 `conversationId`；
 - 所有 `extract` 字段必须都能取到非空值，否则执行直接报错（不会静默发送空值）；
@@ -141,7 +151,7 @@
 - 示例中的 `xxx`、`agent`、`model` 为固定字段，按真实接口保留/增删；
 - 模板支持 Jinja2 表达式：可拼接固定前缀、去空格、做 Base64 / MD5 / 时间格式化等，例如
   `"x-agent-usr": "admin_{{ custCode | replace(' ', '') }}"`、
-  `"ts": "{{ now('%Y%m%d%H%M%S') }}"`（完整语法见 [`TEMPLATE_EXPRESSION_SYNTAX.md`](TEMPLATE_EXPRESSION_SYNTAX.md)）；
+  `"ts": "{{ now('%Y%m%d%H%M%S') }}"`（完整语法见 [`REF-003`](../reference/003-template-expression-syntax.md)）；
 - 首轮 `sessionid` 会渲染为 `""`，服务端按首轮处理；后续轮次自动填入响应返回值；
 - `timestampe` 的字段名以接口为准（示例沿用对接报文中的拼写）。
 
@@ -188,7 +198,7 @@
 SSE 帧序保留（`$._frames`）；命中轨迹写入执行记录「原始报文」的 `extraction` 节点，
 保存时对非法规则直接 422 报错。字符串 JSONPath 形态行为不变，存量环境零迁移。
 
-完整语法、语义顺序、更多样例与排障说明见 [`RESPONSE_EXTRACTION.md`](RESPONSE_EXTRACTION.md)。
+完整语法、语义顺序、更多样例与排障说明见 [`REF-002`](../reference/002-response-extraction.md)。
 
 ### 2.7 完整环境 JSON 参考
 

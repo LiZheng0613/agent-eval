@@ -1,4 +1,14 @@
-# 用例 JSON 导入导出格式（v1）
+---
+doc_id: REF-001
+title: 用例 JSON 导入导出格式规范（v1）
+status: Accepted
+version: 1.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / Frontend / Import-Export
+---
+
+# REF-001：用例 JSON 导入导出格式规范（v1）
 
 > 适用版本：`billing-qa/cases` `schema_version = 1`
 > 相关代码：`backend/billing_qa/services/io/case_json.py`、`backend/billing_qa/api/v1/cases.py`

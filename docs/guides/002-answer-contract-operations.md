@@ -1,4 +1,14 @@
-# 答案契约判分 · 通俗操作手册
+---
+doc_id: GUIDE-002
+title: 答案契约判分操作手册
+status: Accepted
+version: 1.0.0
+created: 2026-11-16
+updated: 2026-12-05
+scope: Grading / Operations / QA
+---
+
+# GUIDE-002：答案契约判分操作手册
 
 > 适用系统：`batch_test` 电信只读问答 Agent 评测平台
 > 适用对象：用例编写人、评测运营、Agent 开发

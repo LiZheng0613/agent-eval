@@ -1,4 +1,14 @@
-# 响应提取器配置手册（JSONPath 与条件规则）
+---
+doc_id: REF-002
+title: 响应提取器配置规范（JSONPath 与条件规则）
+status: Accepted
+version: 1.0.0
+created: 2026-12-03
+updated: 2026-12-05
+scope: Backend / Adapter / Environment
+---
+
+# REF-002：响应提取器配置规范（JSONPath 与条件规则）
 
 > 适用位置：**执行环境 → 字段提取器（extractors）**。所有挂在该环境上的用例，
 > 在批量执行、调试工作台、探活调试时都按这套配置从被测 Agent 的响应中提取字段。
