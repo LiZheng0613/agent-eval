@@ -28,6 +28,7 @@ from billing_qa.core.net_guard import (
     assert_url_syntax,
     join_environment_url,
 )
+from billing_qa.core.secret_masker import is_sensitive_key
 from billing_qa.models.environment import Environment
 from billing_qa.services.adapter.extraction import ExtractionContext, is_extraction_spec
 from billing_qa.services.adapter.extractor import (
@@ -531,12 +532,18 @@ class TargetApiAdapter:
         return dict(self._hook_variables)
 
     def _redacted_payload(self, value: Any) -> Any:
-        """入 Trace 前用本执行提取出的敏感变量再做一次兜底脱敏。"""
-        secrets = {
-            str(item)
-            for item in self._hook_variables.values()
-            if item not in (None, "")
-        }
+        """入 Trace 前用本执行提取出的敏感变量再做一次兜底脱敏。
+
+        仅脱敏键名命中 token / cookie / ticket 等敏感标记的提取值，
+        ``conversation_id`` 这类非敏感业务标识保持可读，避免 Trace 失效。
+        """
+        secrets: set[str] = set()
+        for name, item in self._hook_variables.items():
+            if item in (None, ""):
+                continue
+            normalized = str(name).lower()
+            if is_sensitive_key(name) or normalized.endswith(("ticket", "_cookie")):
+                secrets.add(str(item))
         return redact_secrets(value, secrets)
 
 
