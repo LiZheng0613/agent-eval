@@ -24,7 +24,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `ARCH-002` | [`002-multi-tenant-and-container-architecture.md`](architecture/002-multi-tenant-and-container-architecture.md) | Accepted | PostgreSQL 事务级 RLS、Trace 冷热物理分治、五类进程容器化与零停机蓝绿发布（权限、资产协作与 MCP 令牌以 `ARCH-001` 为准） |
 | `ARCH-003` | [`003-mcp-integration.md`](architecture/003-mcp-integration.md) | Accepted | MCP Streamable HTTP 协议接入与 35 Tools / 9 Resources / 5 Prompts 编排（令牌权限以 `ARCH-001` 第 7 节为准） |
 | `ARCH-004` | [`004-data-retention-and-cleanup.md`](architecture/004-data-retention-and-cleanup.md) | Accepted | Trace（14 天）、执行记录与任务（30 天）及个人环境自动归档的保留期与异步清理架构 |
-| `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与云原生 K8s 高可用（S3 / PgBouncer / Sentinel-Cluster / KEDA） |
+| `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与轻量单机 K8s 快速上云基线（探针/摘流/JSON 日志/极简清单） |
 
 ---
 

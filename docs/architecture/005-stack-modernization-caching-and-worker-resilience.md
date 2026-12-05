@@ -1,14 +1,14 @@
 ---
 doc_id: ARCH-005
-title: 底层技术栈升级、精准多租户读缓存、多 Worker 加固与云原生高可用架构设计
+title: 底层技术栈升级、精准多租户读缓存、多 Worker 加固与轻量 K8s 上云基线
 status: Proposed
-version: 1.2.1
+version: 1.3.0
 created: 2026-12-05
 updated: 2026-12-05
-scope: Infrastructure / PostgreSQL 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8 / Read Cache / Multi-Worker Queue / Cloud-Native K8s HA
+scope: Infrastructure / PostgreSQL 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8 / Read Cache / Multi-Worker Queue / Single-Node K8s
 ---
 
-# ARCH-005：底层技术栈升级、精准多租户读缓存、多 Worker 加固与云原生高可用架构设计
+# ARCH-005：底层技术栈升级、精准多租户读缓存、多 Worker 加固与轻量 K8s 上云基线
 
 > **前置依赖**：本文档基于 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md)（三层 RBAC、8 类资产协作与三类 MCP 令牌）与 [`ARCH-002`](002-multi-tenant-and-container-architecture.md)（PostgreSQL 事务级 RLS、Trace 冷热分治与五类进程蓝绿发布）构建，计划在 `ARCH-001` 实施并审计验收通过后分期落地。
 > **设计原则**：零新增重型中间件、零破坏现有多租户安全红线、所有优化均附带可自动化验证的故障注入与跨租户隔离用例。
@@ -37,12 +37,13 @@ scope: Infrastructure / PostgreSQL 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vi
 1. **底座代际一次升级到位**：面向全新环境重部署场景，将全栈生产底座一步到位升级至 **PostgreSQL 18（`postgres:18-alpine`）+ Valkey 9（`valkey/valkey:9-alpine`）+ Python 3.14（`python:3.14-slim`）+ Nginx 1.30（`nginx-unprivileged:1.30-alpine`）+ Node 26 Active LTS + Vite 8 + Tailwind CSS v4 + ECharts 6 + TypeScript 5.9**。
 2. **零新增中间件的精准多租户读缓存**：直接复用 Valkey 9 建立 `ReadCache` 抽象，仅针对「三层 RBAC 权限快照」「L2 共享资产解析」「大盘与多领域统计聚合」「Worker 进程内只读微缓存」四类高读低写热点做缓存，采用 **Epoch 版本号 O(1) 主动失效 + 短 TTL 兜底 + 强租户命名空间 + 零明文密钥**。
 3. **多 Worker 并发抢占与故障接管 100% 闭环**：根治接管残留脏轨迹、`renew_lease` 跨代际围栏缺失、紧配额软抢占写放大与槽位丢失策略，并补齐幂等请求变量 `idempotency_key` 与多 Worker 故障注入自动化测试套件。
-4. **云原生与多可用区高可用（Cloud-Native & Multi-AZ HA）完整落地**：通过配置开关做到「单机 Docker Compose 零额外依赖默认运行，云原生 K8s 一键开启全链路无单点高可用」——完整交付 `TraceStorageBackend`（`LOCAL_POSIX` + `S3_OBJECT`）、`/health/live` & `/health/ready` 探针分离与优雅摘流、`EventBus` 自动重连、PgBouncer 事务池化与可选只读副本分流（`DATABASE_READ_URL`）、Valkey 9 Sentinel/Cluster + Sharded Pub/Sub 适配、JSON 日志与 Prometheus `/metrics`，以及标准 `deploy/k8s/` Kustomize 编排基线（含 `cron` 双副本热备、HPA/KEDA 与 PDB）。
+4. **轻量 K8s 快速上云就绪（单机部署先行，避免过度复杂化）**：现阶段保持**单机部署形态**（Docker Compose 与单节点/单副本 Kubernetes 共享同一套轻量容器镜像与本地/PVC Trace 卷），重点补齐 `/health/live` & `/health/ready` 探针分离与 `SIGTERM` 优雅摘流、`EventBus` 自动重连、JSON 结构化日志、可选 `/metrics`、PgBouncer 友好参数 `POSTGRES_STATEMENT_CACHE_SIZE` 以及极简 `deploy/k8s/` Kustomize 单机可运行清单；将 S3 对象存储、只读副本分流、Valkey Sentinel/Cluster 及 HPA/KEDA 等重型多可用区高可用能力留待业务功能完善后演进。
 
 ### 1.3 非目标（Non-Goals）
 
 - **不引入重型消息队列或独立缓存中间件**：严禁引入 Kafka、RabbitMQ、Celery 或 Memcached，继续坚持「仅 PostgreSQL + Valkey/Redis」的极简高可靠运维哲学。
-- **暂不升级 `mcp` SDK 至 2.x**：`mcp 2.x` 将 `FastMCP` 改名为 `MCPServer` 且 API 破坏性变更，本阶段保持 `mcp>=1.20.0,<2.0.0` 稳定基线。
+- **暂不升级 `mcp` SDK 至 2.x**：`mcp 2.x` 将 `FastMCP` 改名为 `MCPServer` 且 API 破坏性变更，当前客户端生态尚未全部兼容；本平台现有 `FastMCP(..., stateless_http=True, json_response=True)` 在 HTTP 层已具备无状态转发能力，本阶段保持 `mcp>=1.20.0,<2.0.0` 稳定基线。
+- **现阶段暂不落地重型分布式多 AZ 高可用组件（留待业务功能完善后演进）**：本轮保持单机存储与单库直连架构，**暂不开发** `S3_OBJECT` 异步对象存储客户端、只读副本双引擎分流（`DATABASE_READ_URL`）、Valkey Sentinel / Cluster + Sharded Pub/Sub，以及 K8s 多副本 `podAntiAffinity` / PDB / HPA / KEDA 等复杂编排（仅保持脚本与代码单 Key/事务级设计，为后续无缝演进留白）。
 - **不对强一致状态机与门禁表加缓存**：`ExecutionRecord` 队列状态/租约、`BatchTask.control_state`、`CasePromotion` 流转审批、`GoldQuery` 取证核验与 JWT/PAT 吊销黑名单必须强一致直连底层。
 - **不放宽任何 `ARCH-001` / `ARCH-002` 安全红线**：缓存命中绝不能绕过三层 RBAC、PG `FORCE RLS` 或字段级密钥隔离。
 
@@ -278,7 +279,7 @@ sequenceDiagram
        - `DELETE FROM judge_result WHERE execution_id = :id`
        - `DELETE FROM fact_result WHERE execution_id = :id`
      - 清零历史执行汇总列：`turns_used = 0`、`total_score = None`、`pass_flag = None`、`termination_status = None`、`rule_result = None`、`judge_result = None`、`answer_grading = None`、`fact_results = None`、`self_check = None`、`diagnostics = None`、`trace_blob_ref = None`。
-  2. 在 [`services/storage/`](../../backend/billing_qa/services/storage) 增加 `reset_execution_trace(project_id, execution_id, ...)`，显式删除并重置冷盘主轨迹（`.json.zst`）与增量日志（`.journal.json.zst`），同时兼容 `LOCAL_POSIX` 与 `S3_OBJECT` 双后端，确保即使开启 `trace_inline_fallback` 也不会在冷盘残留已死 Worker 的旧轮次帧。
+  2. 在 [`services/storage/trace_store.py`](../../backend/billing_qa/services/storage/trace_store.py) 增加 `reset_execution_trace(project_id, execution_id, ...)`，显式删除并重置冷盘主轨迹（`.json.zst`）与增量日志（`.journal.json.zst`），确保即使开启 `trace_inline_fallback` 也不会在冷盘残留已死 Worker 的旧轮次帧。
   3. 同步修正 `_adopt_execution()` 围栏校验：由 `queue.py:_run_claimed_case` → `scheduler` → `execute()` → `_adopt_execution()` 透传 `expected_reclaim_count`，并在 `FOR UPDATE` 锁内强制比对 `int(record.reclaim_count or 0) != int(expected_reclaim_count)`（失配立即回滚并抛出 `LeaseLostError`），消除 `claim_batch` 到 `_adopt_execution` 之间极短窗口的代际错位。
 
 #### Fix-2（P0 · 防同 ID 脑裂）：`renew_lease` 补全 `reclaim_count` 围栏 + 实例级唯一 `boot_id`
@@ -327,90 +328,77 @@ sequenceDiagram
 
 ---
 
-## 6. 支柱四：云原生与多可用区高可用（K8s / Multi-AZ）部署架构设计
+## 6. 支柱四：轻量 Kubernetes 快速上云与单机双模部署基线
 
-> **双模兼容原则**：所有云原生与高可用能力均通过环境变量按需开启——默认配置保持单机 Docker Compose 零外部依赖开箱即用；切换到 Kubernetes 集群时，同一套容器镜像无需二次打包即可完整启用全链路高可用、无单点故障（Zero-SPOF）与弹性扩缩容。
+> **实用优先原则**：当前阶段仍坚持**单机部署形式**——Docker Compose 与单节点/单机 Kubernetes 共享同一套极简架构（本地/PVC `/data/traces` + 单实例 PostgreSQL 18 + 单实例 Valkey 9 + `replicas: 1` 应用组）。先用最小改动做到「`kubectl apply -k deploy/k8s/base` 几分钟内拉起整套平台」，不提前堆叠复杂的多可用区分布式中间件。
 
-### 6.1 云原生高可用拓扑图
+### 6.1 单机 K8s 快速上云拓扑图
 
 ```mermaid
 flowchart TB
-    LB["云负载均衡 / Ingress Controller\nTLS 1.3 终结 · WS/MCP 长连接 · 滚动摘流"]
+    ING["Ingress / NodePort 入口\nWS & MCP 长连接透传"]
 
-    subgraph K8S["Kubernetes 集群（跨可用区 podAntiAffinity 打散）"]
-        FE["frontend Deployment (≥2 副本)\nNginx 1.30 非 root · HPA · PDB"]
-        API["api Deployment (≥2 副本)\n/health/live + /health/ready 优雅摘流 · HPA · PDB"]
-        WQA["worker-qa Deployment (1~N 副本)\nKEDA 按 QUEUED 积压弹性扩缩\nterminationGracePeriodSeconds=1300"]
-        WDEV["worker-dev Deployment (1~N 副本)\nKEDA 独立弹性 · PDB 保护"]
-        CRON["cron Deployment (2 副本主备热活)\nValkey 分布式锁选主 · 故障 ≤90s 自动接管"]
-        JOB["db-init Pre-Upgrade Job\nalembic upgrade head + 幂等双角色"]
+    subgraph K8S["单节点 Kubernetes（单机部署形态 · 同一套容器镜像）"]
+        FE["frontend Deployment (replicas: 1)\nNginx 1.30 非 root · 阻断外部 /metrics"]
+        API["api Deployment (replicas: 1)\n/health/live + /health/ready 优雅摘流 · EventBus 重连"]
+        WQA["worker-qa / worker-dev Deployment (replicas: 1)\nterminationGracePeriodSeconds=1300"]
+        CRON["cron Deployment (replicas: 1)\n定时派发 · 孤儿回收 · TTL 清理"]
+        JOB["db-init Job\nalembic upgrade head + 双角色校验"]
+        PVC[("PVC (ReadWriteOnce)\npg-data · valkey-data · trace-data (/data/traces)")]
+        PG[("PostgreSQL 18 单实例\n(/var/lib/postgresql)")]
+        VK[("Valkey 9 单实例\nAOF 持久化")]
     end
 
-    subgraph Managed["高可用底座层（零单点 SPOF）"]
-        PGB["PgBouncer (pool_mode=transaction)\n收敛 50+ Pod 并发连接"]
-        PGHA[("PostgreSQL 18 HA\n主从流复制 + 自动故障转移\n(DATABASE_READ_URL 分流大盘统计)")]
-        VKHA[("Valkey 9 Sentinel / Cluster\nAOF 持久化 · Sharded Pub/Sub")]
-        S3[("S3 兼容对象存储 (MinIO/OSS/COS/S3)\nTrace Zstd 冷存储 + 14 天生命周期自动过期\n(单机模式默认 LOCAL_POSIX)")]
-    end
-
-    LB --> FE --> API
-    JOB -.迁移账号.-> PGHA
-    API & WQA & WDEV & CRON --> PGB --> PGHA
-    API & WQA & WDEV & CRON --> VKHA
-    API & WQA & WDEV & CRON --> S3
+    ING --> FE --> API
+    JOB -.迁移账号.-> PG
+    API & WQA & CRON --> PG
+    API & WQA & CRON --> VK
+    API & WQA & CRON --> PVC
+    PG & VK --> PVC
 ```
 
-### 6.2 六大云原生与高可用架构交付项
+### 6.2 现阶段轻量上云必需交付项（4 项即可上 K8s）
 
-#### 1. 无状态冷存储：`TraceStorageBackend` 双后端（`LOCAL_POSIX` + `S3_OBJECT`）
-- **接口抽象**：在 [`services/storage/`](../../backend/billing_qa/services/storage) 抽离 `TraceStorageBackend` Protocol（`put_blob` / `get_blob` / `delete_blob` / `reset_execution_trace`），由配置项 `TRACE_STORAGE_BACKEND` 选择实现：
-  - `LOCAL_POSIX`（默认）：延续现有本地 Zstd 原子落盘（`.tmp.{uuid}` + `os.replace`），单机零外部依赖；
-  - `S3_OBJECT`（K8s 多节点推荐）：通过轻量化异步 S3 兼容客户端（复用 SigV4 + `httpx.AsyncClient` 或官方标准依赖，不引入臃肿同步阻塞库）对接 MinIO / 阿里云 OSS / 腾讯云 COS / AWS S3；对象 Key 沿用 `{domain_code}/{stage}/p_{pid}/{YYYY-MM}/t_{tid}/exec_{eid}.json.zst`，读取强校验 `p_{current_project_id}/` 前缀防越权（`SEC-07`），应用容器彻底摆脱 RWX 共享盘成为 100% 真无状态。
+#### 1. K8s 三分离探针与 `SIGTERM` 优雅摘流
+- `GET /health/live`（Liveness）：**仅校验进程事件循环存活**，绝不查 DB / Valkey，杜绝依赖短暂抖动触发 K8s 误重启；
+- `GET /health/ready`（Readiness）：校验 PG + Valkey 连通性且未处于 `shutting_down` 状态；收到 `SIGTERM` 时立即置 `shutting_down=True` 返回 `503`，配合 K8s `lifecycle.preStop: sleep 5` 完成 Service Endpoints 摘流，再由 Uvicorn 排空在途请求；
+- `GET /health`：严格保留现有轻量公开健康探针契约（`{"status": "ok"|"degraded", "redis_mode": ...}`），向后兼容 [`release.sh`](../../deploy/scripts/release.sh) 与 Docker `HEALTHCHECK`；严禁未鉴权暴露缓存命中率或内部细节（`P3-07`，深度诊断统一收口至 `GET /api/v1/ops/health`）。
 
-#### 2. K8s 三分离探针与优雅摘流
-- `GET /health/live`（Liveness）：**仅校验进程事件循环存活**，绝不查 DB / Valkey，彻底杜绝依赖短暂抖动触发 K8s 雪崩重启全部 Pod；
-- `GET /health/ready`（Readiness）：校验 PG + Valkey 连通性且未处于 `shutting_down` 状态；收到 `SIGTERM` 时立即置 `shutting_down=True` 返回 `503`，配合 K8s `lifecycle.preStop: sleep 5` 完成 Ingress/Service Endpoints 摘流，再由 Uvicorn 排空在途请求；
-- `GET /health`：严格保留现有轻量公开健康探针契约（`{"status": "ok"|"degraded", "redis_mode": ...}`），向后兼容 [`release.sh`](../../deploy/scripts/release.sh) 与 Docker `HEALTHCHECK`；严禁未鉴权暴露缓存命中率或存储配置详情（`P3-07`，深度诊断统一收口至 `GET /api/v1/ops/health`）。
+#### 2. `EventBus` 启动/断线自动重连 + PgBouncer 轻量兼容开关
+- **修复 `EventBus` 启动/断线永久降级**：重构 [`core/event_bus.py` L68–73](../../backend/billing_qa/core/event_bus.py#L68-L73)，引入与 `control_store.py` 同款的后台指数退避重连循环（2s → 4s → … 上限 30s）。在 K8s 中即使 `api` Pod 先于 `valkey` Pod 就绪，WebSocket 实时推送也能在数秒后自动自愈恢复；
+- **事务池参数预留**：连接池初始化显式透传可配 `POSTGRES_STATEMENT_CACHE_SIZE`（默认 `100`；若未来 K8s 外接 PgBouncer 事务池直接改 `0` 即可，本系统已遵守事务级 `set_config(..., true)` + `after_begin`，天然兼容无需改业务）。
 
-#### 3. 消除单点：`cron` 双副本热备 + `EventBus` 自动重连
-- **`cron` 双副本主备热活**：[`cron_main.py`](../../backend/billing_qa/cron_main.py) 定时派发、孤儿回收与数据清理均已走 Valkey 分布式锁互斥，K8s 清单直接部署 `replicas: 2`（跨可用区反亲和），任一节点宕机后锁过期（≤90s）备节点无缝接管；
-- **修复 `EventBus` 启动/断线永久降级**：重构 [`core/event_bus.py` L68–73](../../backend/billing_qa/core/event_bus.py#L68-L73)，引入与 `control_store.py` 同款的后台指数退避重连循环（2s → 4s → … 上限 30s），无论 Valkey 晚于 API 启动还是运行期主从切换，订阅连接均能自动自愈并恢复跨 Pod WebSocket 扇出。
+#### 3. 容器可观测性（结构化 JSON 日志 + 轻量 `/metrics`）
+- `LOG_FORMAT=json`（容器生产默认）向 `stdout` 输出单行 JSON（`ts`、`level`、`role`、`request_id`、`project_id`、`worker_id`、`execution_id`），直接对接 K8s 日志采集，零容器内日志文件写入；
+- `METRICS_ENABLED=true` 挂载轻量 Prometheus 文本 `/metrics`（[`nginx/default.conf.template`](../../frontend/nginx/default.conf.template) 显式配置 `location = /metrics { return 403; }` 阻断公网访问及 SPA 回退，仅集群内网抓取），输出 `bqb_queue_depth{stage}`、`bqb_worker_in_flight{stage}`、`bqb_claim_rollback_total`、`bqb_orphan_reclaim_total`、`bqb_cache_requests_total{domain,result}`、`bqb_http_request_duration_seconds`（队列/Worker 集群指标在抓取时直接聚合 DB/Valkey，适配 `API_WORKERS > 1`）。
 
-#### 4. 数据库高可用：PgBouncer 事务池化 + 可选只读副本分流
-- **PgBouncer 事务池零改造兼容**：由于本平台严守事务级 `SELECT set_config(..., true)` + SQLAlchemy `after_begin` 重放（禁止会话级 `SET`），天然 100% 兼容 `PgBouncer (pool_mode=transaction)`；连接配置显式提供 `POSTGRES_STATEMENT_CACHE_SIZE=0` 开关（asyncpg 经 PgBouncer 事务池必须关闭服务端 prepared statement cache，避免跨连接 `InvalidCachedStatementError`！）；
-- **只读副本分流（`DATABASE_READ_URL`）**：配置时初始化独立只读 `AsyncEngine`（启动期同样强制通过 `verify_rls_runtime_role()` 校验 `NOBYPASSRLS`），自动承接 `/stats/*`、`/domains/overview` 与历史结果大导出，不与主库高并发写入争抢 I/O；未配置时无缝回退主库。
+#### 4. 极简单机版 Kustomize 基线（`deploy/k8s/`）
+以**单机 / 单 Node 即可一键拉起**为目标交付极简清单，无重型 CRD 依赖：
+```text
+deploy/k8s/base/
+├── kustomization.yaml
+├── configmap.yaml               # 非敏感配置（LOG_FORMAT=json 等）
+├── secret.example.yaml          # SECRET_KEY / DB / Valkey / ADMIN_PASSWORD 模板
+├── pvc.yaml                     # 单机 ReadWriteOnce PVC（pg-data / valkey-data / trace-data）
+├── statefulset-postgres.yaml    # postgres:18-alpine 单实例（挂载 /var/lib/postgresql）
+├── statefulset-valkey.yaml      # valkey/valkey:9-alpine 单实例（AOF + 密码校验）
+├── job-db-init.yaml             # 迁移与双角色初始化（init-db）
+├── deployment-api.yaml          # replicas: 1、live/ready 探针、preStop 摘流、非 root 只读根系统
+├── deployment-worker-qa.yaml    # replicas: 1、terminationGracePeriodSeconds: 1300、挂载 trace-data
+├── deployment-worker-dev.yaml   # replicas: 1、独立 DEV 池、挂载 trace-data
+├── deployment-cron.yaml         # replicas: 1
+├── deployment-frontend.yaml     # Nginx 1.30 非 root（replicas: 1）
+├── services.yaml                # ClusterIP Services（含 postgres / redis / api / frontend）
+└── ingress.example.yaml         # Ingress + WS/MCP 超时与禁缓冲注解示例
+```
 
-#### 5. Valkey 9 高可用：Sentinel / Cluster 与 Sharded Pub/Sub
-- `control_store.py` 与 `event_bus.py` 统一通过工厂函数初始化连接，支持三种模式：
-  1. 单节点（默认 `REDIS_URL`）；
-  2. **Valkey Sentinel**（配置 `REDIS_SENTINEL_URLS` + `REDIS_SENTINEL_MASTER`）；
-  3. **Valkey Cluster**（配置 `REDIS_CLUSTER_MODE=true`）。
-- **Cluster 兼容红线**：全部 Lua 脚本坚持单 Key（或多 Key 强制同 Hash Tag `{p_pid}`），杜绝 `CROSSSLOT`；Cluster 模式下 `claim_batch` 槽位预检逐 Key/按槽位独立执行（避免跨槽 multi-key pipeline 报错）；`EventBus` 按项目分片使用 **Sharded Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）**，同时保留带 `{global}` Hash Tag 的全局订阅频道（兜底 `subscribe_all` 与仅按 `execution_id` 订阅的 WS 会话），防止跨项目 WebSocket 监听漏推。
+### 6.3 远期云原生高可用演进预留（待业务功能完善后按需实施）
 
-#### 6. 可观测性与标准 Kubernetes 编排基线（`deploy/k8s/`）
-- **结构化 JSON 日志 + Prometheus `/metrics`**：
-  - `LOG_FORMAT=json`（容器生产默认）输出单行 JSON 至 `stdout`（`ts`、`level`、`role`、`request_id`、`project_id`、`worker_id`、`execution_id`），容器零本地日志落盘；
-  - `METRICS_ENABLED=true` 暴露受保护的 `/metrics`：`nginx/default.conf.template` 显式配置 `location = /metrics { return 403; }`（防止被 SPA `location /` 回退为 `index.html`），仅内网 Prometheus/ServiceMonitor 直连抓取；对于 `API_WORKERS > 1` 的多进程场景，`bqb_queue_depth{stage}`、`bqb_worker_in_flight{stage}`、`bqb_orphan_reclaim_total` 等全集群指标在抓取时直接聚合 DB/Valkey 状态，进程内直方图/计数器附带可聚合口径或明确标注进程内统计维度。
-- **标准 Kustomize 编排交付物（`deploy/k8s/`）**：
-  ```text
-  deploy/k8s/
-  ├── base/
-  │   ├── kustomization.yaml
-  │   ├── configmap.yaml               # 非敏感配置
-  │   ├── secret.example.yaml          # SECRET_KEY / DB / Valkey / S3 密钥模板（ExternalSecrets 兼容）
-  │   ├── job-db-init.yaml             # 发布前迁移 Job（alembic upgrade head + 双角色）
-  │   ├── deployment-api.yaml          # ≥2 副本、live/ready 探针、preStop 摘流、podAntiAffinity
-  │   ├── deployment-worker-qa.yaml    # terminationGracePeriodSeconds: 1300、readOnlyRootFilesystem
-  │   ├── deployment-worker-dev.yaml   # 独立 DEV 算力池
-  │   ├── deployment-cron.yaml         # 2 副本主备热活
-  │   ├── deployment-frontend.yaml     # Nginx 1.30 非 root ≥2 副本
-  │   ├── services.yaml                # ClusterIP Services（含内部 metrics 端口）
-  │   ├── ingress.example.yaml         # TLS 1.3 + WS/MCP 超时与禁缓冲注解
-  │   ├── pdb.yaml                     # PodDisruptionBudget（api/frontend/worker-qa/cron minAvailable: 1）
-  │   └── autoscaling.example.yaml     # API/Frontend HPA + Worker KEDA ScaledObject（按队列深度）
-  └── overlays/
-      └── prod/kustomization.yaml      # 生产副本数、资源限额与镜像版本覆盖示例
-  ```
+以下重型分布式能力**不在本次 `ARCH-005` 交付范围**，待后续平台业务功能稳定、需要跨节点/多可用区扩容时再独立立项落地：
+- **对象存储冷轨迹后端（`S3_OBJECT`）**：替代跨 Pod 的 `trace-data` PVC（当 `api`/`worker` 需要跨多台物理机水平扩容时引入）；
+- **数据库读写分离（`DATABASE_READ_URL`）与 PgBouncer**：大盘高频只读分流；
+- **Valkey Sentinel / Cluster + Sharded Pub/Sub**：高可用缓存与控制面无单点（本轮所有新 Lua 脚本已遵守单 Key 约束，届时无 `CROSSSLOT` 障碍）；
+- **弹性与高可用编排扩展**：`cron` 双副本主备、`podAntiAffinity`、PDB、API HPA 与 Worker KEDA `ScaledObject`。
 
 ---
 
@@ -421,26 +409,21 @@ flowchart TB
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `POSTGRES_IMAGE` | `postgres:18-alpine` | PostgreSQL 容器镜像（注意 `18+` 卷挂载点为 `/var/lib/postgresql`） |
-| `POSTGRES_STATEMENT_CACHE_SIZE` | `100`（PgBouncer 设 `0`） | asyncpg prepared statement 缓存大小；接入 PgBouncer 事务池时设为 `0` |
-| `DATABASE_READ_URL` | 空（回退主库） | 可选 PG 只读副本连接串（分流 `/stats/*` 与大报表，启动期强检 `NOBYPASSRLS`） |
+| `POSTGRES_STATEMENT_CACHE_SIZE` | `100`（PgBouncer 设 `0`） | asyncpg prepared statement 缓存大小；未来接入 PgBouncer 事务池时设为 `0` |
 | `CACHE_IMAGE` | `valkey/valkey:9-alpine` | 控制面与只读缓存容器镜像（兼容外部托管 `REDIS_URL` / Redis 8） |
-| `REDIS_SENTINEL_URLS` / `REDIS_SENTINEL_MASTER` | 空 | 可选 Valkey/Redis Sentinel 哨兵地址列表与主节点名 |
-| `REDIS_CLUSTER_MODE` | `false` | 是否启用 Valkey Cluster 模式（自动开启 Sharded Pub/Sub 与 Hash Tag） |
-| `TRACE_STORAGE_BACKEND` | `LOCAL_POSIX` | Trace 冷存储后端：`LOCAL_POSIX` \| `S3_OBJECT`（K8s 多节点推荐） |
-| `TRACE_S3_ENDPOINT` / `TRACE_S3_BUCKET` / `TRACE_S3_REGION` | 空 | `S3_OBJECT` 模式的对象存储配置（凭据由 `TRACE_S3_ACCESS_KEY` / `SECRET_KEY` 或 IRSA 注入） |
 | `CACHE_ENABLED` | `true` | 是否开启 `ReadCache` 精准读缓存（无 Valkey/Redis 时自动直穿 PG） |
 | `CACHE_AUTHZ_TTL_SECONDS` | `60` | 三层 RBAC 权限快照缓存 TTL（秒） |
 | `CACHE_ASSET_TTL_SECONDS` | `120` | L2 共享资产只读解析缓存 TTL（秒） |
 | `CACHE_STATS_TTL_SECONDS` | `30` | 大盘/多领域统计聚合缓存 TTL（秒） |
 | `WORKER_MICRO_CACHE_TTL_SECONDS` | `5` | Worker 进程内只读微缓存 TTL（秒） |
 | `SLOT_LOSS_POLICY` | `WARN` | Valkey 可达但槽位连续丢失时的策略：`WARN` \| `YIELD` |
-| `LOG_FORMAT` / `METRICS_ENABLED` | `text`（生产 `json`） / `false` | 云原生 JSON 结构化日志与 Prometheus `/metrics` 开关 |
+| `LOG_FORMAT` / `METRICS_ENABLED` | `text`（容器 `json`） / `false` | 云原生 JSON 结构化日志与 Prometheus `/metrics` 开关 |
 
 ### 7.2 可观测性接口（`/health/*`、`/ops/health`、`/ops/workers` 与 `/metrics`）
 
 - **公开探针（严格最小暴露，延续 `P3-07` 安全红线）**：`GET /health/live`（仅校验事件循环存活，零外部 IO）、`GET /health/ready`（校验 PG + Valkey + 非停机摘流态，就绪返回 `200`，否则 `503`）与 `GET /health`（保留现有 `{"status": "ok"|"degraded", "redis_mode": ...}`），均**严禁未鉴权回显内部架构、缓存与存储详情**；
 - **鉴权运维诊断（`GET /api/v1/ops/health`，平台 `ops:platform:read`）**保持现有字段（`status`/`db`/`redis`/`redis_mode`/`inline_worker` 等）并补充非敏感运行状态：
-  - `cache.enabled`、`cache.mode`（`valkey`/`redis`/`disabled`）、`cache.hit_ratio`、`cache.errors`、`trace_storage.backend`、`event_bus.remote_enabled`
+  - `cache.enabled`、`cache.mode`（`valkey`/`redis`/`disabled`）、`cache.hit_ratio`、`cache.errors`、`event_bus.remote_enabled`
 - `GET /api/v1/ops/workers`（平台 `ops:workers:read`）补充队列健康度字段：
   - 每个 Worker 上报 `claim_success_total`、`claim_rollback_total`、`reclaim_takeover_total`、`slot_loss_events`，便于上线后量化验证写放大降低效果；
 - `GET /metrics`（`METRICS_ENABLED=true` 时启用，Nginx 默认阻断公网访问）：输出标准 Prometheus 文本指标。
@@ -451,14 +434,13 @@ flowchart TB
 
 | 编号 | 风险场景 | 潜在后果 | 强制缓解措施 | 验证方式 |
 | :--- | :--- | :--- | :--- | :--- |
-| **SEC-01** | 缓存 Key 未隔离租户或误复用 | 租户 A 读到租户 B 的资产/统计/权限 | 所有业务 Key 强制包含 `p_{project_id}` / `d_{domain_id}`；代码审查禁止无租户前缀 Key；缓存后仍强制注入 PG 4-GUC RLS | 跨项目并发读取 + 断言 Key 隔离单测 |
+| **SEC-01** | 缓存 Key 未隔离租户或误复用 | 租户 A 读到租户 B 的资产/统计/权限 | 所有业务 Key 强制包含 `p_{project_id}` / `d_{domain_id}`（`domains_overview` 强制 `u_{user_id}`）；缓存后仍强制注入 PG 4-GUC RLS | 跨项目/跨用户并发读取 + Key 隔离单测 |
 | **SEC-02** | 角色降权、移出成员或账号停用后权限缓存未失效 | 离职或被移出用户在 TTL 窗口内仍越权访问 | `get_current_user()` 实时查停用/`token_version`/PAT 吊销；全部角色与成员写接口同事务后触发 `bump_epoch()` 令快照 O(1) 瞬间失效 | 改权/踢人后 0ms 立刻请求返回 `403`/`401` |
-| **SEC-03** | 明文 API Key / 环境密钥误写入 Valkey/Redis | AOF 或只读泄露导致全平台密钥暴露 | `ReadCache` 仅允许存储脱敏 DTO 或 Fernet 密文；严禁缓存任何明文密钥字段 | 单测断言 Valkey 全量 Key value 不包含明文测试 Key |
-| **SEC-04** | PG 18 升级或只读副本配置后角色权限漂移 / 卷挂载错位 | 应用误以 `BYPASSRLS` 身份运行或容器拒启 | 主库与 `DATABASE_READ_URL` 启动期均强制通过 `verify_rls_runtime_role()` 熔断；`pg_data` 严格挂载至 `/var/lib/postgresql` | 真实 PG 18 容器运行 `test_tenant_isolation.py` |
-| **SEC-05** | Valkey 9 与 Lua 5.1 沙箱或 Cluster 跨槽行为差异 | 分布式锁或并发槽位脚本异常导致双主/限流失效 | 全量控制面 Lua + 新增 `_AVAILABLE_SLOTS_SCRIPT` 保持单 Key（或同 Hash Tag），在真实 Valkey 9 容器回归 | 真实 Valkey 9 容器执行 `test_control_store` + 并发压测 |
+| **SEC-03** | 明文 API Key / 环境密钥误写入 Valkey/Redis | AOF 或只读泄露导致全平台密钥暴露 | `ReadCache` 仅允许存储脱敏 DTO 或密文态字段；严禁缓存任何明文密钥 | 单测断言 Valkey 全量 Key value 不包含明文测试 Key |
+| **SEC-04** | PG 18 升级后角色权限漂移 / 卷挂载错位 | 应用误以 `BYPASSRLS` 身份运行或容器拒启 | 启动期强制通过 `verify_rls_runtime_role()` 熔断；`pg_data` 严格挂载至 `/var/lib/postgresql` | 真实 PG 18 容器运行 `test_tenant_isolation.py` |
+| **SEC-05** | Valkey 9 与 Lua 5.1 沙箱兼容性差异 | 分布式锁或并发槽位脚本异常导致双主/限流失效 | 全量控制面 Lua + 新增 `_AVAILABLE_SLOTS_SCRIPT` 保持单 Key 风格，在真实 Valkey 9 容器回归 | 真实 Valkey 9 容器执行 `test_control_store` + 并发压测 |
 | **SEC-06** | 僵尸 Worker 复活或同名容器重启续租成功 | 脑裂写回覆盖新 Worker 结果或脏轨迹 | `renew_lease` 强制校验 `(worker_id, reclaim_count)`；`_adopt_execution` 行锁校验 `expected_reclaim_count` 并清场旧子表 | 故障注入单测模拟同 ID 假死恢复与脑裂写回 |
-| **SEC-07** | S3 对象存储 Trace 跨租户前缀穿越或凭据泄露 | 租户越权读取其他项目冷盘调用链或泄露 AK/SK | S3 Object Key 强制校验 `{domain_code}/{stage}/p_{current_project_id}/` 前缀；凭据走 K8s Secret / IRSA 注入，禁止硬编码或明文落日志 | S3 Mock 跨租户 Key 穿越拒绝单测 |
-| **SEC-08** | `/metrics` 指标端点直接暴露公网 | 泄露内部租户数量、队列与拓扑信息 | Nginx 反代模板显式拒绝外部 `/metrics`（403/404），仅 K8s 集群内网 ServiceMonitor / Prometheus 抓取 | Nginx 规则与路由访问控制回归 |
+| **SEC-07** | `/metrics` 指标端点直接暴露公网 | 泄露内部租户数量、队列与拓扑信息 | Nginx 反代模板显式 `location = /metrics { return 403; }` 阻断外部与 SPA 回退，仅集群内网抓取 | Nginx 规则与路由访问控制回归 |
 
 ---
 
@@ -467,31 +449,28 @@ flowchart TB
 ### 9.1 分期实施计划
 
 - **Phase 1（P0 · 多 Worker 并发接管加固 + `EventBus` 自动重连）**：
-  - 落地 Fix-1（接管清场 `TurnTrace`/`JudgeResult`/`FactResult` + 冷盘 Reset）、Fix-2（`renew_lease` 补全 `reclaim_count` 围栏 + 实例启动唯一标识）、Fix-3（`_AVAILABLE_SLOTS_SCRIPT` 预检减写放大）、Fix-4（槽位丢失分级策略 + `idempotency_key`），并修复 `EventBus` 启动与断线自动重连。
-- **Phase 2（P1 · 精准多租户读缓存 + 云原生探针与可观测性）**：
-  - 新增 `billing_qa/core/cache.py`；依次接入三层 RBAC 权限快照、L2 资产解析、统计大盘与 Worker 5s 微缓存及全部 `bump_epoch()` 失效钩子；
-  - 落地 `GET /health/live`、`GET /health/ready`（含 `SIGTERM` 优雅摘流）、`LOG_FORMAT=json` 与受保护的 Prometheus `/metrics`。
-- **Phase 3（P1 · 全栈底座现代化升级）**：
-  - 升级 `docker-compose.yml` & `docker-compose.prod.yml`（`postgres:18-alpine` 含 `/var/lib/postgresql` 卷路径适配 + `valkey/valkey:9-alpine`）、`backend/Dockerfile`（`python:3.14-slim` + `uuid.uuid7()`）、`frontend/Dockerfile`（`node:26-alpine` + `nginx-unprivileged:1.30-alpine`）、`frontend/package.json`（`Vite 8` + `TS 5.9` + `vue-tsc 2.2` + `ECharts 6`），同步更新 `GUIDE-003` 与 `README.md` 技术栈声明。
-- **Phase 4（P1 · 云原生无状态存储、高可用底座与 K8s 编排基线）**：
-  - 实现 `TraceStorageBackend` 双后端（`LOCAL_POSIX` + `S3_OBJECT`），支持 `POSTGRES_STATEMENT_CACHE_SIZE=0`（PgBouncer 事务池）、`DATABASE_READ_URL` 只读副本分流、`REDIS_SENTINEL_URLS` / `REDIS_CLUSTER_MODE`（含 Sharded Pub/Sub）；
-  - 交付标准 Kustomize 编排清单 `deploy/k8s/`（含 `db-init` Job、多副本反亲和 Deployment、`cron` 2 副本热备、PDB、HPA 与 KEDA ScaledObject 示例）并补充部署文档。
-- **Phase 5（P2 · Tailwind CSS v4 样式引擎迁移）**：
-  - 独立分支执行 Tailwind CSS v3 → v4 迁移（`@theme` CSS-first 配置，移除独立 PostCSS/Autoprefixer），通过全量 Playwright 视觉与主链路 E2E 回归后合入。
+  - 落地 Fix-1（`_adopt_execution` 清场 `TurnTrace`/`JudgeResult`/`FactResult` + 冷盘 `.json.zst`/`.journal.json.zst` Reset）、Fix-2（`renew_lease` 补全 `reclaim_count` 围栏 + 实例启动唯一标识 + `ops_cli`/`release.sh` 兼容）、Fix-3（`_AVAILABLE_SLOTS_SCRIPT` 预检减写放大）、Fix-4（槽位丢失分级策略 + `idempotency_key`），并修复 `EventBus` 启动与断线自动重连。
+- **Phase 2（P1 · 精准多租户读缓存 + K8s 探针与可观测性）**：
+  - 新增 `billing_qa/core/cache.py`；依次接入三层 RBAC 权限快照、L2 资产解析、统计大盘/`domains_overview` 与 Worker 5s 微缓存及全部 `bump_epoch()` 失效钩子；
+  - 落地 `GET /health/live`、`GET /health/ready`（含 `SIGTERM` 优雅摘流）、`POSTGRES_STATEMENT_CACHE_SIZE` 配置、`LOG_FORMAT=json` 与受保护的 Prometheus `/metrics`。
+- **Phase 3（P1 · 全栈底座升级 + 极简单机 K8s 清单交付）**：
+  - 升级 `docker-compose.yml` & `docker-compose.prod.yml`（`postgres:18-alpine` 含 `/var/lib/postgresql` 卷路径适配 + `valkey/valkey:9-alpine`）、`backend/Dockerfile`（`python:3.14-slim` + `uuid.uuid7()`）、`frontend/Dockerfile`（`node:26-alpine` + `nginx-unprivileged:1.30-alpine`）、`frontend/package.json`（`Vite 8` + `TS 5.9` + `vue-tsc 2.2` + `ECharts 6`）；
+  - 交付极简单机可运行 `deploy/k8s/base/`（PVC + PG 18 + Valkey 9 + `db-init` Job + `api`/`worker`/`cron`/`frontend` Deployments + Ingress 示例），并同步更新 `GUIDE-003` 与 `README.md`。
+- **Phase 4（P2 · Tailwind CSS v4 样式引擎迁移）**：
+  - 独立迁移 Tailwind CSS v3 → v4（`@tailwindcss/vite` + `@theme` CSS-first 配置，移除独立 PostCSS/Autoprefixer），通过 `typecheck && test:unit && build` 与主链路 E2E 验证后收口。
 
 ### 9.2 自动化验收标准（Definition of Done）
 
 1. **新增多 Worker 故障接管测试套件 `backend/tests/test_worker_takeover_resilience.py`**：
-   - 模拟 Worker A 写入 Turn 1~3 后崩溃 → `reclaim_orphans` 回收（`reclaim_count=1`）→ Worker B 接管后仅跑 2 轮完成 → **断言 `turn_trace` 仅存在 2 轮且冷盘 Trace 无残留 Turn 3**；
+   - 模拟 Worker A 写入 Turn 1~3 后崩溃 → `reclaim_orphans` 回收（`reclaim_count=1`）→ Worker B 接管后仅跑 2 轮完成 → **断言 `turn_trace` 仅存在 2 轮且冷盘 `.json.zst`/`.journal` 无残留 Turn 3**；
    - 模拟同 `worker_id` 的旧代际协程调用 `renew_lease(exec_id, worker_id, reclaim_count=0)` → **断言返回 `False` 且无法续租**；
    - 模拟 8 个并发 Worker 争抢 `project_limit=2` 的 20 条 `QUEUED` 用例 → **断言同时 `RUNNING` 数恒 `<= 2` 且 `claim_rollback_count` 显著收敛**；
    - 模拟 `SLOT_LOSS_POLICY=YIELD` 下连续 3 次槽位丢失 → **断言在途协程安全让出且不产生脏终态**。
-2. **新增多租户缓存与云原生高可用测试套件 `backend/tests/test_multitenant_cache.py` & `backend/tests/test_cloud_native_ha.py`**：
+2. **新增多租户缓存与 K8s 就绪测试套件 `backend/tests/test_multitenant_cache.py` & `backend/tests/test_k8s_readiness.py`**：
    - 验证角色改权、踢出成员、停用项目/域、L2 资产更新、任务收口后，Epoch 递增使关联缓存 **0ms 立即失效**；
-   - 验证缓存命中路径下不同项目/域严禁串数据、不绕过 PG RLS、Valkey 全量载荷 **零明文密钥**、Valkey 断连 **Fail-Open 回源**；
-   - 验证 `/health/live` 在依赖断开时仍返回 `200`，`/health/ready` 在收到 `SIGTERM` 或依赖断开时返回 `503`；
-   - 验证 `EventBus` 在 Valkey 晚于 API 启动或重启后可自动重连并恢复跨实例 WS 事件广播；
-   - 验证 `TraceStorageBackend` 的 `S3_OBJECT` 读写、接管清场与跨租户前缀防穿越测试全绿；
-   - 验证 `deploy/k8s/` 清单通过 `kubectl kustomize` / YAML 语法与安全基线校验（`runAsNonRoot: true`、`readOnlyRootFilesystem: true`、`drop: [ALL]`、`terminationGracePeriodSeconds: 1300`）。
-3. **升级后全栈集成回归**：
-   - 真实 `postgres:18-alpine` + `valkey/valkey:9-alpine` + `python:3.14-slim` + `nginx-unprivileged:1.30-alpine` 容器环境下，`pytest -m postgres_rls`、全量 `pytest`、`ruff check`、`mcp_selftest.py`、`api_smoke.py`、前端 `npm run typecheck && npm run build && npm run test:e2e` 全部绿灯通过。
+   - 验证缓存命中路径下不同项目/域/用户（含 `domains_overview`）严禁串数据、不绕过 PG RLS、Valkey 全量载荷 **零明文密钥**、Valkey 断连 **Fail-Open 回源**；
+   - 验证 `/health/live` 在依赖断开时仍返回 `200`，`/health/ready` 在收到 `SIGTERM` 或依赖断开时返回 `503`，`GET /health` 不暴露内部缓存细节；
+   - 验证 `EventBus` 在 Valkey 晚于 API 启动或重启后可自动重连并恢复跨连接事件广播；
+   - 验证 `deploy/k8s/base/` 全部 YAML 语法与安全基线校验（`runAsNonRoot: true`、`readOnlyRootFilesystem: true`、`drop: [ALL]`、`terminationGracePeriodSeconds: 1300`）。
+3. **全栈集成回归**：
+   - 低权限 `billingqa_app` 下 `pytest -q`、`pytest -m postgres_rls`、`ruff check`、`mcp_selftest.py`、`api_smoke.py` 及前端 `npm run typecheck && npm run test:unit && npm run build` 全部通过（并在真实容器环境中验证 `postgres:18-alpine` / `valkey/valkey:9-alpine` / `python:3.14-slim` / `nginx-unprivileged:1.30-alpine`）。
