@@ -131,7 +131,34 @@ vi.mock('../../src/api/client', () => ({
 import PersonalCenterView from '../../src/views/PersonalCenterView.vue'
 import { useWorkspaceStore } from '../../src/stores/workspace'
 import { api } from '../../src/api'
-import { connect, disconnect, isManualClose } from '../../src/composables/useNotificationStream'
+import {
+  connect,
+  disconnect,
+  isManualClose,
+  reconnectWithFreshToken,
+  sendAck,
+} from '../../src/composables/useNotificationStream'
+
+interface FakeSocket {
+  readyState: number
+  addEventListener: ReturnType<typeof vi.fn>
+  send: ReturnType<typeof vi.fn>
+  close: ReturnType<typeof vi.fn>
+  listeners: Record<string, (event: { code?: number }) => void>
+}
+
+function fakeSocket(): FakeSocket {
+  const listeners: Record<string, (event: { code?: number }) => void> = {}
+  return {
+    readyState: 0,
+    addEventListener: vi.fn((type: string, handler: (event: { code?: number }) => void) => {
+      listeners[type] = handler
+    }),
+    send: vi.fn(),
+    close: vi.fn(),
+    listeners,
+  }
+}
 
 function mountView() {
   const pinia = createPinia()
@@ -151,7 +178,8 @@ function mountView() {
 
 describe('ARCH-007 PersonalCenterView', () => {
   beforeEach(() => {
-    mocks.openWebSocket.mockClear()
+    mocks.openWebSocket.mockReset()
+    mocks.openWebSocket.mockImplementation(async () => fakeSocket() as never)
     mocks.subscriptionRows = []
     vi.mocked(api.notifications.saveMatrix).mockClear()
     vi.mocked(api.notifications.createChannel).mockClear()
@@ -265,5 +293,66 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(isManualClose()).toBe(true)
     await connect()
     expect(isManualClose()).toBe(false)
+  })
+
+  it('N-02 目录加载失败时禁用保存矩阵，绝不提交空 rows 清空订阅', async () => {
+    vi.mocked(api.notifications.catalog).mockRejectedValueOnce(new Error('catalog down'))
+    const wrapper = mountView()
+    await flushPromises()
+    const matrixTab = wrapper.findAll('button').find((button) => button.text() === '订阅与推送开关')
+    await matrixTab!.trigger('click')
+    await flushPromises()
+    const save = wrapper.findAll('button').find((button) => button.text() === '保存矩阵')
+    expect(save).toBeTruthy()
+    expect(save!.attributes('disabled')).toBeDefined()
+    await save!.trigger('click')
+    await flushPromises()
+    expect(api.notifications.saveMatrix).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('N-02 目录为空（groups.length === 0）时同样禁止保存', async () => {
+    vi.mocked(api.notifications.catalog).mockResolvedValueOnce({
+      ...mocks.catalog,
+      groups: [],
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    const matrixTab = wrapper.findAll('button').find((button) => button.text() === '订阅与推送开关')
+    await matrixTab!.trigger('click')
+    await flushPromises()
+    const save = wrapper.findAll('button').find((button) => button.text() === '保存矩阵')
+    expect(save!.attributes('disabled')).toBeDefined()
+    await save!.trigger('click')
+    await flushPromises()
+    expect(api.notifications.saveMatrix).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('N-04 旧 socket 延迟 close 不会覆盖刚建立的新 socket', async () => {
+    const sockets: FakeSocket[] = []
+    mocks.openWebSocket.mockImplementation(async () => {
+      const socket = fakeSocket()
+      sockets.push(socket)
+      return socket as never
+    })
+    disconnect()
+    await connect()
+    expect(sockets).toHaveLength(1)
+    sockets[0].readyState = 1
+    expect(sendAck(1)).toBe(true)
+
+    reconnectWithFreshToken()
+    await flushPromises()
+    expect(sockets).toHaveLength(2)
+    sockets[1].readyState = 1
+
+    // 旧 socket 的 close 异步迟到：不得清空新 socket 引用。
+    sockets[0].listeners.close?.({ code: 1006 })
+    expect(sendAck(2)).toBe(true)
+    expect(sockets[1].send).toHaveBeenCalledWith(
+      JSON.stringify({ type: 'ack', delivery_id: 2 }),
+    )
+    disconnect()
   })
 })

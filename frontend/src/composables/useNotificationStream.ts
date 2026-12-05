@@ -26,6 +26,9 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let backoffMs = 1000
 let lastDeliveryId: number | null = null
 let manualClose = false
+// N-04：每条连接独立的递增代号，旧 socket 延迟到达的 close / error 回调
+// 只能作用于自己，绝不能清空或覆盖刚建立的新 socket。
+let connectionGeneration = 0
 // 组件引用计数：区分「最后一个子组件卸载」与「用户主动登出」。
 let consumerCount = 0
 const MAX_BACKOFF_MS = 30000
@@ -76,16 +79,28 @@ export async function connect(): Promise<void> {
   if (connecting) return
   connecting = true
   clearReconnect()
+  const generation = ++connectionGeneration
   try {
     const ws = await openWebSocket('/ws/notifications', {
       since_id: lastDeliveryId ?? '',
     })
+    if (generation !== connectionGeneration) {
+      // 连接建立期间又发生 disconnect / 换票重连：丢弃这条迟到的 socket。
+      try {
+        ws.close()
+      } catch {
+        // 忽略关闭异常
+      }
+      return
+    }
     socket = ws
     ws.addEventListener('open', () => {
+      if (socket !== ws) return
       backoffMs = 1000
       for (const handler of openHandlers) handler()
     })
     ws.addEventListener('message', (event) => {
+      if (socket !== ws) return
       try {
         const frame = JSON.parse(String(event.data)) as NotificationStreamFrame
         dispatch(frame)
@@ -94,6 +109,8 @@ export async function connect(): Promise<void> {
       }
     })
     ws.addEventListener('close', (event) => {
+      // N-04：旧 socket 的延迟 close 绝不能清空新 socket 引用。
+      if (socket !== ws) return
       socket = null
       connecting = false
       if (event.code === 4401) {
@@ -104,17 +121,20 @@ export async function connect(): Promise<void> {
       scheduleReconnect()
     })
     ws.addEventListener('error', () => {
-      // close 事件会统一处理重连
+      // close 事件会统一处理重连；旧 socket 的错误同样直接忽略。
+      if (socket !== ws) return
     })
   } catch {
-    scheduleReconnect()
+    if (generation === connectionGeneration) scheduleReconnect()
   } finally {
-    connecting = false
+    if (generation === connectionGeneration) connecting = false
   }
 }
 
 export function disconnect(): void {
   manualClose = true
+  connectionGeneration += 1
+  connecting = false
   clearReconnect()
   if (socket) {
     socket.close()
@@ -124,6 +144,8 @@ export function disconnect(): void {
 
 export function reconnectWithFreshToken(): void {
   manualClose = false
+  connectionGeneration += 1
+  connecting = false
   if (socket) {
     socket.close()
     socket = null

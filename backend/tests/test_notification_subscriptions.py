@@ -232,6 +232,67 @@ def test_generic_webhook_encrypts_nested_headers_and_url_query() -> None:
     assert restored["headers"]["X-Api-Key"] == "HDRSECRET"
 
 
+def test_mask_config_tolerates_corrupt_ciphertext_and_url_fragment() -> None:
+    """N-03 / N-07：损坏密文不 500；fragment 与分号参数同样被识别并掩码。"""
+    from billing_qa.api.v1.notifications import (
+        _encrypt_config,
+        _mask_config,
+        _secret_keys,
+        _url_has_sensitive_query,
+    )
+
+    plugin = get_notification_channel("GENERIC_WEBHOOK")
+    assert plugin is not None
+    secret_keys = _secret_keys(plugin.config_schema)
+
+    # 损坏 / 密钥轮换失配的 url_encrypted 与嵌套密文只降级为掩码，不抛异常。
+    masked = _mask_config(
+        {
+            "url_encrypted": "enc:v1:garbage",
+            "headers": {
+                "X-Api-Key_encrypted": "enc:v1:garbage",
+                "X-Trace": "public",
+            },
+        },
+        secret_keys,
+    )
+    assert masked["url"] == "***"
+    assert masked["headers"]["X-Api-Key"] == "***"
+    assert masked["headers"]["X-Trace"] == "public"
+
+    # fragment 与非标准分号分隔的敏感参数都必须触发整条 URL 加密。
+    assert _url_has_sensitive_query("https://example.com/hook#access_token=SECRET")
+    assert _url_has_sensitive_query("https://example.com/hook?a=1;access_token=SECRET")
+    for url in (
+        "https://example.com/hook#access_token=SECRET",
+        "https://example.com/hook?a=1;access_token=SECRET",
+    ):
+        stored = _encrypt_config({"url": url}, secret_keys)
+        assert "url" not in stored and "url_encrypted" in stored
+        echoed = _mask_config(stored, secret_keys)
+        assert "SECRET" not in echoed["url"]
+        assert "***" in echoed["url"]
+
+
+def test_webhook_rejects_non_string_header_values() -> None:
+    """N-08：非字符串 / 容器型 header 值必须 422，不得静默丢弃敏感头。"""
+    plugin = get_notification_channel("GENERIC_WEBHOOK")
+    assert plugin is not None
+    with pytest.raises(ValueError):
+        plugin.validate_config(
+            {"url": "https://example.com/hook", "headers": {"Authorization": {"nested": 1}}}
+        )
+    with pytest.raises(ValueError):
+        plugin.validate_config(
+            {"url": "https://example.com/hook", "headers": {"Authorization": None}}
+        )
+    # 标量值安全转字符串后保留，不丢头。
+    normalized = plugin.validate_config(
+        {"url": "https://example.com/hook", "headers": {"X-Retry": 3}}
+    )
+    assert normalized["headers"] == {"X-Retry": "3"}
+
+
 def test_generic_webhook_hmac_signature_and_template(monkeypatch) -> None:
     captured: dict[str, Any] = {}
 
@@ -467,16 +528,14 @@ async def test_user_owned_tables_rls_isolation() -> None:
         )
         db.add_all([channel_a, channel_b])
         await db.flush()
-        db.add_all(
-            [
-                NotificationSubscription(
-                    user_id=user_a.id, target_kind="INBOX", event_type="task.*"
-                ),
-                NotificationSubscription(
-                    user_id=user_b.id, target_kind="INBOX", event_type="task.*"
-                ),
-            ]
+        subscription_a = NotificationSubscription(
+            user_id=user_a.id, target_kind="INBOX", event_type="task.*"
         )
+        subscription_b = NotificationSubscription(
+            user_id=user_b.id, target_kind="INBOX", event_type="task.*"
+        )
+        db.add_all([subscription_a, subscription_b])
+        await db.flush()
         event = NotificationEvent(
             event_uid=f"evt_{uuid.uuid4().hex}",
             event_type="task.failed",
@@ -499,6 +558,7 @@ async def test_user_owned_tables_rls_isolation() -> None:
         await db.commit()
         a_id, b_id = user_a.id, user_b.id
         channel_b_id = channel_b.id
+        subscription_b_id = subscription_b.id
         delivery_b_id, event_id = delivery_b.id, event.id
 
     try:
@@ -548,6 +608,31 @@ async def test_user_owned_tables_rls_isolation() -> None:
                     delete(NotificationChannel).where(NotificationChannel.id == channel_b_id)
                 )
                 assert deleted.rowcount == 0
+                # P2-13：subscription / delivery 同样补齐跨用户 UPDATE / DELETE 拦截。
+                sub_updated = await db.execute(
+                    update(NotificationSubscription)
+                    .where(NotificationSubscription.user_id == b_id)
+                    .values(enabled=False)
+                )
+                assert sub_updated.rowcount == 0
+                sub_deleted = await db.execute(
+                    delete(NotificationSubscription).where(
+                        NotificationSubscription.id == subscription_b_id
+                    )
+                )
+                assert sub_deleted.rowcount == 0
+                delivery_updated = await db.execute(
+                    update(NotificationDelivery)
+                    .where(NotificationDelivery.user_id == b_id)
+                    .values(read_at=datetime.now())
+                )
+                assert delivery_updated.rowcount == 0
+                delivery_deleted = await db.execute(
+                    delete(NotificationDelivery).where(
+                        NotificationDelivery.id == delivery_b_id
+                    )
+                )
+                assert delivery_deleted.rowcount == 0
                 await db.rollback()
         with user_context(b_id):
             async with SessionLocal() as db:
@@ -877,7 +962,7 @@ async def test_disabled_user_and_revoked_permission_never_sent(monkeypatch) -> N
         assert published == []
         async with open_bypass_session() as db:
             row = await db.get(NotificationDelivery, ws_id)
-            assert row is not None and row.status == "FAILED"
+            assert row is not None and row.status == "DEAD"
             # 恢复账号并撤销项目成员关系：外部重试仍必须阻断（实时 RBAC）。
             user_row = await db.get(SysUser, uid)
             assert user_row is not None
@@ -972,6 +1057,133 @@ async def test_outbox_concurrent_claim_sends_once(monkeypatch) -> None:
         await _cleanup([uid], [eid])
 
 
+async def test_dispatch_pending_events_claims_atomically(monkeypatch) -> None:
+    """P1-08：两个并发 dispatch 只能展开同一 PENDING 事件一次。"""
+    import asyncio
+
+    import billing_qa.services.notifications.matcher as matcher
+    from billing_qa.services.notifications.dispatcher import dispatch_pending_events
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="task.failed",
+            category="TASK",
+            level="error",
+            project_id=project.id,
+            title="并发展开",
+            message="并发展开",
+            agent_hint_json={},
+            dispatch_status="PENDING",
+        )
+        db.add(event)
+        await db.commit()
+        uid, eid = user.id, event.id
+
+    calls = 0
+
+    async def fake_match(db, target, defn, **_kwargs):
+        nonlocal calls
+        if int(target.id) != int(eid):
+            target.dispatch_status = "DISPATCHED"
+            return []
+        calls += 1
+        await asyncio.sleep(0.3)
+        delivery = NotificationDelivery(
+            event_id=target.id, user_id=uid, delivery_kind="INBOX", status="SENT"
+        )
+        db.add(delivery)
+        target.dispatch_status = "DISPATCHED"
+        await db.flush()
+        return [delivery]
+
+    try:
+        monkeypatch.setattr(matcher, "match_event", fake_match)
+        await asyncio.gather(
+            dispatch_pending_events(limit=10),
+            dispatch_pending_events(limit=10),
+        )
+        assert calls == 1
+        async with open_bypass_session() as db:
+            count = await db.scalar(
+                select(func.count(NotificationDelivery.id)).where(
+                    NotificationDelivery.event_id == eid
+                )
+            )
+        assert count == 1
+    finally:
+        await _cleanup([uid], [eid])
+
+
+async def test_realtime_publish_failure_retried_by_sweep(monkeypatch) -> None:
+    """P2-07：WEBSOCKET 首次发布抛错后进入退避，sweep 到期重推成功。"""
+    import billing_qa.services.notifications.dispatcher as dispatcher
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        user = await _make_user(db)
+        db.add(
+            NotificationPreference(
+                user_id=user.id, inbox_enabled=True, websocket_enabled=True
+            )
+        )
+        event = NotificationEvent(
+            event_uid=f"evt_{uuid.uuid4().hex}",
+            event_type="task.failed",
+            category="TASK",
+            level="error",
+            project_id=project.id,
+            owner_user_id=user.id,
+            title="实时补偿",
+            message="实时补偿",
+            agent_hint_json={},
+            dispatch_status="DISPATCHED",
+        )
+        db.add(event)
+        await db.flush()
+        delivery = NotificationDelivery(
+            event_id=event.id,
+            user_id=user.id,
+            delivery_kind="WEBSOCKET",
+            status="PENDING",
+        )
+        db.add(delivery)
+        await db.commit()
+        uid, eid, ws_id = user.id, event.id, delivery.id
+
+    attempts: list[int] = []
+
+    async def flaky_publish(user_id: int, _payload: dict[str, Any]) -> None:
+        attempts.append(int(user_id))
+        if len(attempts) == 1:
+            raise RuntimeError("event bus unavailable")
+
+    try:
+        monkeypatch.setattr(dispatcher.event_bus, "publish_notification", flaky_publish)
+        assert await dispatcher.publish_realtime_deliveries([ws_id]) == 0
+        async with open_bypass_session() as db:
+            row = await db.get(NotificationDelivery, ws_id)
+            assert row is not None
+            assert row.status == "FAILED"
+            assert int(row.attempts) == 1
+            assert row.next_retry_at is not None
+            # 模拟退避到期，等待 sweep 重推。
+            row.next_retry_at = datetime.now()
+            await db.commit()
+        assert await dispatcher.sweep_realtime_deliveries(limit=10) >= 1
+        assert len(attempts) >= 2
+        async with open_bypass_session() as db:
+            row = await db.get(NotificationDelivery, ws_id)
+            assert row is not None and row.status == "SENT"
+            assert int(row.attempts) == 2
+    finally:
+        await _cleanup([uid], [eid])
+
+
 async def test_explicit_disable_suppresses_default_per_user() -> None:
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1007,7 +1219,24 @@ async def test_explicit_disable_suppresses_default_per_user() -> None:
         await _cleanup([uid], event_ids)
 
 
-async def test_recipient_config_decrypts_encrypted_fields() -> None:
+async def test_security_event_payload_masks_raw_ip() -> None:
+    """N-06：安全事件通知载荷只保留脱敏网段 / 短哈希，不落原始 IP。"""
+    from billing_qa.services.auth.service import _sanitize_notification_payload
+
+    payload = _sanitize_notification_payload(
+        {"reason": "login_failed_lock", "ip": "10.20.30.40"}
+    )
+    assert payload is not None
+    assert "ip" not in payload
+    assert payload["ip_masked"] == "10.20.30.*"
+    assert len(payload["ip_hash"]) == 12
+    assert "10.20.30.40" not in str(payload)
+
+    ipv6 = _sanitize_notification_payload({"ip": "2001:db8::1"})
+    assert ipv6 is not None and ipv6["ip_masked"].endswith(":*")
+
+
+def test_recipient_config_decrypts_encrypted_fields() -> None:
     from billing_qa.core.crypto import encrypt_value
 
     config = recipient_config(
@@ -1023,6 +1252,62 @@ async def test_recipient_config_decrypts_encrypted_fields() -> None:
 # --------------------------------------------------------------------------- #
 # 7. REST API：偏好 / 通道加密回显 / 订阅矩阵 / 目录 / 投递记录
 # --------------------------------------------------------------------------- #
+async def test_matrix_upsert_replace_false_concurrent_is_idempotent() -> None:
+    """N-09：并发 replace=false 提交同一订阅单元不得 500，最终只保留 1 行。"""
+    import asyncio
+
+    from billing_qa.main import app
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        await db.commit()
+        uid, username = user.id, user.username
+
+    row = {
+        "target_kind": "INBOX",
+        "event_type": "task.failed",
+        "enabled": True,
+        "scope_type": "ALL_ACCESSIBLE",
+        "condition_config": {"pass_rate_below": 90},
+    }
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login", json={"username": username, "password": PASSWORD}
+                )
+                assert login.status_code == 200, login.text
+                headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+                responses = await asyncio.gather(
+                    client.put(
+                        "/notifications/subscriptions/matrix",
+                        headers=headers,
+                        json={"replace": False, "rows": [row]},
+                    ),
+                    client.put(
+                        "/notifications/subscriptions/matrix",
+                        headers=headers,
+                        json={"replace": False, "rows": [row]},
+                    ),
+                )
+                assert [item.status_code for item in responses] == [200, 200]
+        async with open_bypass_session() as db:
+            count = await db.scalar(
+                select(func.count(NotificationSubscription.id)).where(
+                    NotificationSubscription.user_id == uid,
+                    NotificationSubscription.target_kind == "INBOX",
+                    NotificationSubscription.event_type == "task.failed",
+                )
+            )
+        assert count == 1
+    finally:
+        await _cleanup([uid], [])
+
+
 async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:
     import httpx
 

@@ -22,6 +22,7 @@ from billing_qa.services.notifications.dispatcher import (
     dispatch_pending_events,
     notification_lock_ttl_seconds,
     run_outbox_once,
+    sweep_realtime_deliveries,
 )
 from billing_qa.services.telemetry.scheduler import (
     backfill_lock_ttl_seconds,
@@ -126,11 +127,15 @@ async def _notification_delivery_loop(stop_event: asyncio.Event) -> None:
             )
             if acquired:
                 deadline = datetime.now() + timedelta(seconds=max(1.0, lock_ttl - 30.0))
-                expanded = await dispatch_pending_events(limit=100)
+                expanded = await dispatch_pending_events(limit=100, deadline=deadline)
+                ws_sent = await sweep_realtime_deliveries(limit=50, deadline=deadline)
                 sent = await run_outbox_once(limit=50, deadline=deadline)
-                if expanded or sent:
+                if expanded or ws_sent or sent:
                     logger.info(
-                        "通知事件分发完成 expanded=%d external_sent=%d", expanded, sent
+                        "通知事件分发完成 expanded=%d ws_sent=%d external_sent=%d",
+                        expanded,
+                        ws_sent,
+                        sent,
                     )
         except asyncio.CancelledError:
             raise

@@ -168,7 +168,10 @@ async def manage_environment(
         )
     if action == "fork":
         require(env_id, "fork 需要 env_id")
-        body = {"template_id": int(env_id), **dict(payload or {})}
+        fork_payload = dict(payload or {})
+        require(fork_payload.get("code"), "fork 需要 payload.code（新环境编码，最长 64）")
+        require(fork_payload.get("name"), "fork 需要 payload.name（新环境名称，最长 128）")
+        body = {"template_id": int(env_id), **fork_payload}
         data = await client.request_json(
             "POST", "/environments/clone-template", json_body=body
         )
@@ -584,7 +587,11 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """全覆盖环境管理、L2 协作与探活；默认掩码密码字段。"""
+        """全覆盖环境管理、L2 协作与探活；默认掩码密码字段。
+
+        ``action="fork"`` 必须在 ``payload`` 中提供 ``code`` 与 ``name``
+        （后端 clone-template 强制要求），否则工具入口直接返回友好错误。
+        """
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
                 return await manage_environment(

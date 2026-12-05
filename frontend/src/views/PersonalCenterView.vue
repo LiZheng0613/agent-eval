@@ -130,6 +130,9 @@ const quietStart = ref('')
 const quietEnd = ref('')
 const matrix = reactive<Record<string, MatrixCell>>({})
 const matrixSaving = ref(false)
+// N-02：目录未成功加载（为空 / 请求失败）时禁止保存，避免以空 rows + replace=true
+// 清空用户已有订阅。
+const matrixReady = computed(() => (catalog.value?.groups?.length ?? 0) > 0)
 
 function ensureCell(eventType: string): MatrixCell {
   if (!matrix[eventType]) {
@@ -249,10 +252,15 @@ async function savePreferences(): Promise<void> {
 }
 
 async function saveMatrix(): Promise<void> {
+  // N-02：强制拦截空目录保存，绝不能拿空 rows + replace=true 清空订阅。
+  const events = (catalog.value?.groups ?? []).flatMap((group) => group.events)
+  if (!matrixReady.value || events.length === 0) {
+    toast.error('事件目录尚未加载成功，已阻止保存以避免清空现有订阅')
+    return
+  }
   matrixSaving.value = true
   try {
     const rows: NotificationSubscriptionCell[] = []
-    const events = (catalog.value?.groups ?? []).flatMap((group) => group.events)
     for (const event of events) {
       const cell = ensureCell(event.event_type)
       if (cell.scope === 'PROJECT' && cell.projectId === null) {
@@ -604,7 +612,7 @@ onMounted(async () => {
           <h2 class="text-[13px] font-semibold text-ink">消息类型 × 投递目标勾选矩阵</h2>
           <div class="flex items-center gap-2">
             <RouterLink to="/me" class="text-[11px] text-slate-500" @click="activeTab = 'channels'">管理外部通道</RouterLink>
-            <button type="button" class="btn" :disabled="matrixSaving" @click="saveMatrix">{{ matrixSaving ? '保存中…' : '保存矩阵' }}</button>
+            <button type="button" class="btn" :disabled="matrixSaving || !matrixReady" @click="saveMatrix">{{ matrixSaving ? '保存中…' : '保存矩阵' }}</button>
           </div>
         </div>
         <div v-for="group in catalog?.groups ?? []" :key="group.category" class="mt-4">

@@ -97,6 +97,23 @@ class GenericWebhookChannel:
         headers = result.get("headers")
         if headers is not None and not isinstance(headers, dict):
             raise ValueError("Webhook headers 必须是对象")
+        if isinstance(headers, dict):
+            # N-08：header 值必须是字符串或可安全字符串化的标量；容器 / None
+            # 一律拒绝，避免敏感鉴权头被静默丢弃后请求缺鉴权。
+            normalized_headers: dict[str, str] = {}
+            for key, value in headers.items():
+                header_key = str(key).strip()
+                if not header_key:
+                    raise ValueError("Webhook headers 键必须是非空字符串")
+                if isinstance(value, str):
+                    normalized_headers[header_key] = value
+                elif isinstance(value, (int, float, bool)):
+                    normalized_headers[header_key] = str(value)
+                else:
+                    raise ValueError(
+                        f"Webhook headers.{header_key} 必须是字符串或标量"
+                    )
+            result["headers"] = normalized_headers
         return result
 
     @staticmethod

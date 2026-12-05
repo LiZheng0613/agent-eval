@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import logging
 import re
 import secrets
@@ -172,6 +174,38 @@ async def add_login_audit_safe(**fields: Any) -> None:
         )
 
 
+def _ip_fingerprint(ip: str | None) -> dict[str, str]:
+    """把原始登录 IP 转成脱敏网段 + 不可逆短哈希（N-06）。
+
+    ``NotificationEvent.payload_json`` 只保存脱敏摘要，不落原始 IP：
+    * IPv4 → ``a.b.c.*``；IPv6 → 末段掩码 ``...:*``；
+    * 无论是否可解析都附 ``ip_hash``（SHA-256 前 12 位）用于关联排查。
+    """
+    raw = "" if ip is None else str(ip).strip()
+    if not raw:
+        return {}
+    result = {"ip_hash": hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]}
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return result
+    if isinstance(address, ipaddress.IPv4Address):
+        result["ip_masked"] = f"{str(address).rsplit('.', 1)[0]}.*"
+    else:
+        result["ip_masked"] = f"{address.exploded.rsplit(':', 1)[0]}:*"
+    return result
+
+
+def _sanitize_notification_payload(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """统一把通知载荷中的原始 ``ip`` 替换为脱敏指纹。"""
+    if not payload or "ip" not in payload:
+        return payload
+    sanitized = dict(payload)
+    raw_ip = sanitized.pop("ip")
+    sanitized.update(_ip_fingerprint(str(raw_ip) if raw_ip is not None else None))
+    return sanitized
+
+
 async def _emit_admin_notification(
     event_type: str,
     *,
@@ -195,7 +229,7 @@ async def _emit_admin_notification(
             title=title,
             message=message,
             level=level,
-            payload=payload,
+            payload=_sanitize_notification_payload(payload),
         )
     except Exception:
         logger.exception("账号 / 安全通知埋点异常（已忽略）: %s", event_type)
@@ -388,7 +422,7 @@ async def authenticate(
                 payload={
                     "reason": "login_failed_lock",
                     "failed_count": user.failed_login_count,
-                    "ip": ip,
+                    **_ip_fingerprint(ip),
                 },
             )
         raise AppError("用户名或密码错误", code="AUTH_FAILED", status_code=401)

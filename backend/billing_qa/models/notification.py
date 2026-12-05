@@ -70,7 +70,10 @@ class NotificationChannel(Base, TimestampMixin):
     """用户自建外部接收通道（内置 GENERIC_WEBHOOK 或 SPI 插件）。"""
 
     __tablename__ = "notification_channel"
-    __table_args__ = (Index("ix_notification_channel_user", "user_id"),)
+    __table_args__ = (
+        Index("ix_notification_channel_user", "user_id"),
+        Index("ix_notification_channel_user_active", "user_id", "is_active"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
@@ -105,6 +108,18 @@ class NotificationSubscription(Base, TimestampMixin):
     __table_args__ = (
         Index("ix_notification_subscription_user", "user_id"),
         Index("ix_notification_subscription_event", "user_id", "event_type"),
+        # 与迁移 g1a2b3c4d5e6 的表达式唯一索引 100% 对齐（NULL 归一为 0）。
+        Index(
+            "uq_notif_sub_cell",
+            "user_id",
+            "target_kind",
+            text("COALESCE(channel_id, 0)"),
+            "event_type",
+            "scope_type",
+            text("COALESCE(domain_id, 0)"),
+            text("COALESCE(project_id, 0)"),
+            unique=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -210,6 +225,21 @@ class NotificationDelivery(Base):
     __table_args__ = (
         Index("ix_notification_delivery_user", "user_id", "id"),
         Index("ix_notification_delivery_event", "event_id"),
+        # 与迁移 g1a2b3c4d5e6 的部分索引对齐：到期 Outbox 与用户收件箱增量查询。
+        Index(
+            "ix_notif_delivery_outbox_due",
+            "next_retry_at",
+            postgresql_where=text(
+                "delivery_kind = 'EXTERNAL' AND status IN ('PENDING', 'FAILED') "
+                "AND next_retry_at IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_notif_delivery_user_inbox",
+            "user_id",
+            text("id DESC"),
+            postgresql_where=text("delivery_kind = 'INBOX'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

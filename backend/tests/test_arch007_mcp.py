@@ -311,7 +311,7 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
 
     assert (await manage_environment(client, action="impact", env_id=5)).data["impact"]
     assert (await manage_environment(
-        client, action="fork", env_id=5, payload={"code": "ENV-6"}
+        client, action="fork", env_id=5, payload={"code": "ENV-6", "name": "环境 6"}
     )).data["environment"]["id"] == 6
     await manage_environment(client, action="publish_to_domain", env_id=5)
     await manage_environment(client, action="request_publish", env_id=5)
@@ -324,6 +324,24 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
     assert ("PUT", "/environments/5") in called
     assert ("POST", "/environments/5/request-publish") in called
     assert ("POST", "/environments/5/sync-protocol") in called
+
+
+async def test_manage_environment_fork_requires_code_and_name() -> None:
+    """N-05：fork 缺 code/name 时在工具入口友好报错，而不是透传后端 422。"""
+    client = FakeClient()
+    from billing_qa.mcp.tools.infra import manage_environment
+
+    with pytest.raises(BackendError) as no_code:
+        await manage_environment(client, action="fork", env_id=5, payload={"name": "x"})
+    assert no_code.value.status_code == 422
+    assert "code" in no_code.value.message
+
+    with pytest.raises(BackendError) as no_name:
+        await manage_environment(client, action="fork", env_id=5, payload={"code": "ENV-9"})
+    assert no_name.value.status_code == 422
+    assert "name" in no_name.value.message
+    # 参数缺失时不应向后端发起任何请求。
+    assert client.calls == []
 
 
 async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains() -> None:

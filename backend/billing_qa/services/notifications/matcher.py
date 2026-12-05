@@ -435,6 +435,19 @@ async def match_event(
 
     deliveries: list[NotificationDelivery] = []
     seen: set[tuple[int, str, int]] = set()
+    # P1-08：同一事件重复展开时按 (user_id, delivery_kind, channel_id) 幂等去重，
+    # 已存在的投递绝不重复创建（上次进程在提交前中断留下的半成品也能安全续跑）。
+    existing_rows = await db.execute(
+        select(
+            NotificationDelivery.user_id,
+            NotificationDelivery.delivery_kind,
+            NotificationDelivery.channel_id,
+        ).where(NotificationDelivery.event_id == event.id)
+    )
+    existing: set[tuple[int, str, int]] = {
+        (int(user_id), str(kind), int(channel_id or 0))
+        for user_id, kind, channel_id in existing_rows.all()
+    }
 
     def _add_delivery(
         user_id: int,
@@ -444,9 +457,10 @@ async def match_event(
         quiet: bool,
     ) -> None:
         key = (user_id, kind, int(channel_id or 0))
-        if key in seen:
+        if key in seen or key in existing:
             return
         seen.add(key)
+        existing.add(key)
         if kind == "INBOX":
             # 免打扰只抑制实时 / 外部打扰，站内信必须落库保留可追溯（P2-07）。
             delivery = NotificationDelivery(

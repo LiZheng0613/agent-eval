@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 
 from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.event_bus import event_bus
@@ -17,6 +17,7 @@ from billing_qa.models.notification import (
     NotificationChannel,
     NotificationDelivery,
     NotificationEvent,
+    NotificationPreference,
 )
 from billing_qa.models.user import SysUser
 from billing_qa.services.notifications.catalog import get_event_def
@@ -108,8 +109,22 @@ def recipient_config(config_json: dict[str, Any] | None) -> dict[str, Any]:
     return dict(_decrypt_node(dict(config_json or {})))
 
 
-async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
-    """把已展开的 ``WEBSOCKET`` 投递发布到 EventBus 并标记 SENT。"""
+def _next_retry_delay(attempts: int) -> float:
+    """按已尝试次数取指数退避秒数（与外部 Outbox 共用一套节奏）。"""
+    index = max(0, min(int(attempts) - 1, len(DEFAULT_BACKOFF_SECONDS) - 1))
+    return float(DEFAULT_BACKOFF_SECONDS[index])
+
+
+async def publish_realtime_deliveries(
+    delivery_ids: list[int], *, deadline: datetime | None = None
+) -> int:
+    """把已展开的 ``WEBSOCKET`` 投递发布到 EventBus 并标记 SENT。
+
+    P2-07：单条发布异常不再只记日志后把记录永久留在 ``PENDING``：
+    记入 ``attempts`` 并按指数退避写入 ``next_retry_at``（超过上限转 ``DEAD``），
+    由 :func:`sweep_realtime_deliveries` 周期重推；每次重推前都实时复核 RBAC
+    与 ``websocket_enabled`` 开关，撤销权限 / 关闭实时推送后不再外发。
+    """
     if not delivery_ids:
         return 0
     published = 0
@@ -119,7 +134,7 @@ async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
                 select(NotificationDelivery).where(
                     NotificationDelivery.id.in_(delivery_ids),
                     NotificationDelivery.delivery_kind == "WEBSOCKET",
-                    NotificationDelivery.status == "PENDING",
+                    NotificationDelivery.status.in_(("PENDING", "FAILED", "SENDING")),
                 )
             )
             deliveries = list(rows.scalars().all())
@@ -130,9 +145,23 @@ async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
                 event = await db.get(NotificationEvent, event_id)
                 if event is not None:
                     events[event_id] = event
-            for delivery in deliveries:
+            for index, delivery in enumerate(deliveries):
+                if deadline is not None and datetime.now() >= deadline:
+                    logger.warning(
+                        "WebSocket 广播达到锁安全窗口，剩余 %d 条下个周期继续",
+                        len(deliveries) - index,
+                    )
+                    # 已抢占为 SENDING 的剩余记录回退为 FAILED，交给 sweep 重推。
+                    for pending in deliveries[index:]:
+                        if pending.status == "SENDING":
+                            pending.status = "FAILED"
+                            pending.next_retry_at = datetime.now()
+                    break
                 event = events.get(int(delivery.event_id))
                 if event is None:
+                    delivery.status = "DEAD"
+                    delivery.error_message = "通知事件已不存在"
+                    delivery.next_retry_at = None
                     continue
                 # P1-04：WS 广播前用事件所属项目 / 域实时复核 RBAC 与账号状态。
                 defn = get_event_def(event.event_type)
@@ -143,14 +172,41 @@ async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
                     project_id=event.project_id,
                     domain_id=event.domain_id,
                 ):
-                    delivery.status = "FAILED"
+                    delivery.status = "DEAD"
                     delivery.error_message = "接收人已停用或权限被撤销，WebSocket 推送已阻断"
+                    delivery.next_retry_at = None
                     continue
-                await event_bus.publish_notification(
-                    int(delivery.user_id), delivery_frame(delivery, event)
-                )
+                preference = await db.get(NotificationPreference, int(delivery.user_id))
+                if preference is not None and not bool(preference.websocket_enabled):
+                    delivery.status = "DEAD"
+                    delivery.error_message = "接收人已关闭 WebSocket 实时推送"
+                    delivery.next_retry_at = None
+                    continue
+                delivery.attempts = int(delivery.attempts or 0) + 1
+                try:
+                    await event_bus.publish_notification(
+                        int(delivery.user_id), delivery_frame(delivery, event)
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "WebSocket 通知发布失败 delivery=%s attempts=%s",
+                        delivery.id,
+                        delivery.attempts,
+                    )
+                    delivery.error_message = f"WebSocket 发布失败: {type(exc).__name__}"
+                    if int(delivery.attempts) < MAX_ATTEMPTS:
+                        delivery.status = "FAILED"
+                        delivery.next_retry_at = datetime.now() + timedelta(
+                            seconds=_next_retry_delay(int(delivery.attempts))
+                        )
+                    else:
+                        delivery.status = "DEAD"
+                        delivery.next_retry_at = None
+                    continue
                 delivery.status = "SENT"
                 delivery.sent_at = datetime.now()
+                delivery.next_retry_at = None
+                delivery.error_message = None
                 published += 1
             await db.commit()
     except Exception:
@@ -163,14 +219,18 @@ SENDING_TIMEOUT_SECONDS = 120
 
 
 async def recover_stale_sending(*, now: datetime | None = None) -> int:
-    """把超过补偿窗口仍停留在 ``SENDING`` 的外部投递复原为 ``FAILED`` 参与重试。"""
+    """把超过补偿窗口仍停留在 ``SENDING`` 的投递复原为 ``FAILED`` 参与重试。
+
+    同时覆盖 EXTERNAL Outbox 与 WEBSOCKET 实时广播（P2-07）：任一发布进程在
+    抢占后崩溃，都不应让记录永久卡在 ``SENDING``。
+    """
     reference = now or datetime.now()
     threshold = reference - timedelta(seconds=SENDING_TIMEOUT_SECONDS)
     async with open_bypass_session() as db:
         result = await db.execute(
             update(NotificationDelivery)
             .where(
-                NotificationDelivery.delivery_kind == "EXTERNAL",
+                NotificationDelivery.delivery_kind.in_(("EXTERNAL", "WEBSOCKET")),
                 NotificationDelivery.status == "SENDING",
                 or_(
                     NotificationDelivery.next_retry_at.is_(None),
@@ -187,7 +247,7 @@ async def recover_stale_sending(*, now: datetime | None = None) -> int:
         recovered = len(result.scalars().all())
         await db.commit()
     if recovered:
-        logger.warning("复原超时 SENDING 外部投递 %d 条", recovered)
+        logger.warning("复原超时 SENDING 投递 %d 条", recovered)
     return recovered
 
 
@@ -224,6 +284,71 @@ async def _claim_due_deliveries(limit: int, now: datetime) -> list[int]:
         else:
             await db.rollback()
     return ids
+
+
+async def _claim_realtime_deliveries(limit: int, now: datetime) -> list[int]:
+    """原子抢占到期 WEBSOCKET 投递为 ``SENDING``，避免多 cron 重复广播。"""
+    async with open_bypass_session() as db:
+        due = (
+            select(NotificationDelivery.id)
+            .where(
+                NotificationDelivery.delivery_kind == "WEBSOCKET",
+                or_(
+                    and_(
+                        NotificationDelivery.status == "PENDING",
+                        or_(
+                            NotificationDelivery.next_retry_at.is_(None),
+                            NotificationDelivery.next_retry_at <= now,
+                        ),
+                    ),
+                    and_(
+                        NotificationDelivery.status == "FAILED",
+                        NotificationDelivery.next_retry_at.is_not(None),
+                        NotificationDelivery.next_retry_at <= now,
+                    ),
+                ),
+            )
+            .order_by(
+                NotificationDelivery.next_retry_at.asc(),
+                NotificationDelivery.id.asc(),
+            )
+            .limit(max(1, int(limit)))
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        result = await db.execute(
+            update(NotificationDelivery)
+            .where(NotificationDelivery.id.in_(due))
+            .values(status="SENDING", next_retry_at=now)
+            .returning(NotificationDelivery.id)
+        )
+        ids = [int(item) for item in result.scalars().all()]
+        if ids:
+            await db.commit()
+        else:
+            await db.rollback()
+    return ids
+
+
+async def sweep_realtime_deliveries(
+    *,
+    limit: int = 50,
+    now: datetime | None = None,
+    deadline: datetime | None = None,
+) -> int:
+    """P2-07：周期扫描到期 / 失败补偿的 WEBSOCKET 投递并重推。
+
+    * 只处理 ``PENDING``（首次展开未发出）与带 ``next_retry_at`` 的 ``FAILED``；
+      RBAC 撤销 / 关闭实时开关产生的 ``DEAD`` 不再重试；
+    * 先原子抢占为 ``SENDING``，超时记录由 :func:`recover_stale_sending` 复原；
+    * 每次重推前由 :func:`publish_realtime_deliveries` 复验实时 RBAC 与开关。
+    """
+    reference = now or datetime.now()
+    await recover_stale_sending(now=reference)
+    ids = await _claim_realtime_deliveries(limit, reference)
+    if not ids:
+        return 0
+    return await publish_realtime_deliveries(ids, deadline=deadline)
 
 
 async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool:
@@ -319,8 +444,16 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
         return delivery.status == "SENT"
 
 
-async def dispatch_pending_events(*, limit: int = 50) -> int:
-    """兜底：把未展开的 ``NotificationEvent`` 重新按实时矩阵展开。"""
+async def dispatch_pending_events(
+    *, limit: int = 50, deadline: datetime | None = None
+) -> int:
+    """兜底：把未展开的 ``NotificationEvent`` 重新按实时矩阵展开。
+
+    P1-08：事件行在**同一事务内**用 ``FOR UPDATE SKIP LOCKED`` 原子认领后再展开，
+    即使 Redis 锁 TTL 过期、第二个 cron 副本重入，也无法读到同一批 ``PENDING``
+    事件（行锁未释放时被 SKIP），从根本上消除重复展开 / 重复投递。单轮遵守
+    ``deadline``，超时提交已完成部分并安全让出，未处理事件保持 ``PENDING``。
+    """
     from billing_qa.services.notifications.catalog import get_event_def
     from billing_qa.services.notifications.matcher import match_event
 
@@ -333,11 +466,20 @@ async def dispatch_pending_events(*, limit: int = 50) -> int:
                 .where(NotificationEvent.dispatch_status == "PENDING")
                 .order_by(NotificationEvent.id.asc())
                 .limit(max(1, int(limit)))
+                .with_for_update(skip_locked=True)
             )
-            for event in rows.scalars().all():
+            events = list(rows.scalars().all())
+            for index, event in enumerate(events):
+                if deadline is not None and datetime.now() >= deadline:
+                    logger.warning(
+                        "通知事件展开达到锁安全窗口，剩余 %d 条下个周期继续",
+                        len(events) - index,
+                    )
+                    break
                 defn = get_event_def(event.event_type)
                 if defn is None:
                     event.dispatch_status = "DISPATCHED"
+                    expanded += 1
                     continue
                 deliveries = await match_event(db, event, defn)
                 ws_ids.extend(
@@ -351,7 +493,7 @@ async def dispatch_pending_events(*, limit: int = 50) -> int:
         logger.exception("未展开通知事件兜底分发失败")
         return 0
     if ws_ids:
-        await publish_realtime_deliveries(ws_ids)
+        await publish_realtime_deliveries(ws_ids, deadline=deadline)
     return expanded
 
 
@@ -418,4 +560,5 @@ __all__ = [
     "recover_stale_sending",
     "run_outbox_once",
     "snapshot_from_event",
+    "sweep_realtime_deliveries",
 ]

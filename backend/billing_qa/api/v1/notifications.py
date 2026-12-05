@@ -9,19 +9,21 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from billing_qa.core.context import CurrentUser
-from billing_qa.core.crypto import encrypt_value
+from billing_qa.core.crypto import DecryptionError, decrypt_value, encrypt_value
 from billing_qa.core.event_bus import event_bus
+from billing_qa.core.logging import get_logger
 from billing_qa.core.net_guard import assert_url_allowed, safe_client_kwargs
 from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.secret_masker import is_sensitive_key, mask_url_credentials
+from billing_qa.core.secret_masker import is_sensitive_key
 from billing_qa.core.security import get_current_user
 from billing_qa.db.session import get_db
 from billing_qa.models.notification import (
@@ -67,6 +69,8 @@ from billing_qa.services.notifications.conditions import condition_catalog
 from billing_qa.services.notifications.dispatcher import recipient_config
 
 router = APIRouter(prefix="/notifications", tags=["通知"])
+
+logger = get_logger(__name__)
 
 _MAX_LIMIT = 50
 
@@ -117,31 +121,79 @@ _URL_SECRET_QUERY_KEYS = frozenset(
 )
 
 
-def _url_has_sensitive_query(url: str) -> bool:
-    try:
-        query = urlsplit(str(url or "")).query
-    except ValueError:
-        return False
-    for key, _value in parse_qsl(query, keep_blank_values=True):
-        if key.strip().lower() in _URL_SECRET_QUERY_KEYS or is_sensitive_key(key):
-            return True
+def _param_is_sensitive(key: str) -> bool:
+    normalized = (key or "").strip().lower()
+    return normalized in _URL_SECRET_QUERY_KEYS or is_sensitive_key(normalized)
+
+
+def _has_sensitive_param_text(text: str) -> bool:
+    """兼容 ``&`` 与 ``;`` 分隔的参数串，命中即视为敏感。"""
+    for chunk in (text or "").replace(";", "&").split("&"):
+        if not chunk:
+            continue
+        for key, _value in parse_qsl(chunk, keep_blank_values=True):
+            if _param_is_sensitive(key):
+                return True
     return False
 
 
+def _url_has_sensitive_query(url: str) -> bool:
+    """query / fragment / 分号分隔参数中的敏感凭据都不得明文落库（N-07）。"""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    return _has_sensitive_param_text(parts.query) or _has_sensitive_param_text(
+        parts.fragment
+    )
+
+
+def _mask_param_text(text: str) -> str:
+    """按原分隔符（``&`` / ``;``）把敏感参数值替换为 ``***``（N-07）。"""
+    if not text:
+        return text
+
+    def _mask_token(token: str) -> str:
+        if "=" not in token:
+            return token
+        key, _, value = token.partition("=")
+        return f"{key}={'***' if _param_is_sensitive(key) else value}"
+
+    pieces: list[str] = []
+    token = ""
+    for char in text:
+        if char in ";&":
+            pieces.append(_mask_token(token))
+            pieces.append(char)
+            token = ""
+        else:
+            token += char
+    pieces.append(_mask_token(token))
+    return "".join(pieces)
+
+
 def _mask_url_value(url: str) -> str:
-    masked = mask_url_credentials(url)
-    if masked:
-        return masked
-    # 兜底：逐项把敏感 query 值替换为 ***（保留原结构便于前端回显）。
     try:
         parts = urlsplit(url)
     except ValueError:
         return url
-    query = [
-        (key, "***" if (key.lower() in _URL_SECRET_QUERY_KEYS or is_sensitive_key(key)) else value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=True)
-    ]
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            user, _ = userinfo.split(":", 1)
+            netloc = f"{user}:***@{hostport}"
+        elif userinfo:
+            netloc = f"***@{hostport}"
+    return urlunsplit(
+        (
+            parts.scheme,
+            netloc,
+            parts.path,
+            _mask_param_text(parts.query),
+            _mask_param_text(parts.fragment),
+        )
+    )
 
 
 def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
@@ -155,7 +207,11 @@ def _secret_keys(config_schema: dict[str, Any] | None) -> set[str]:
 
 
 def _encrypt_node(value: Any) -> Any:
-    """递归加密嵌套对象中的敏感键为 ``*_encrypted``（如 headers.Authorization）。"""
+    """递归加密嵌套对象中的敏感键为 ``*_encrypted``（如 headers.Authorization）。
+
+    N-08：标量值统一转字符串后加密，不再静默丢弃非字符串的敏感 Header；
+    容器型敏感值无法安全降维，保留原结构交给 ``validate_config`` 拒绝。
+    """
     if isinstance(value, dict):
         stored: dict[str, Any] = {}
         for key, item in value.items():
@@ -166,6 +222,10 @@ def _encrypt_node(value: Any) -> Any:
             if is_sensitive_key(key_text):
                 if isinstance(item, str) and item and item != "***":
                     stored[f"{key_text}_encrypted"] = encrypt_value(item)
+                elif isinstance(item, (int, float, bool)):
+                    stored[f"{key_text}_encrypted"] = encrypt_value(str(item))
+                elif isinstance(item, (dict, list)):
+                    stored[key_text] = _encrypt_node(item)
                 continue
             stored[key_text] = _encrypt_node(item)
         return stored
@@ -192,19 +252,30 @@ def _mask_node(value: Any) -> Any:
 
 
 def _mask_config(config_json: dict[str, Any] | None, secret_keys: set[str]) -> dict[str, Any]:
-    plain = recipient_config(config_json)
+    """把通道配置回显为掩码形态，不因单条密文损坏阻断整个列表（N-03）。
+
+    仅按需解密 ``url_encrypted``（用于展示可用主机 / 路径）；其他 ``*_encrypted``
+    一律直接 ``***``，既不暴露密文也不依赖密钥环可用性。``url_encrypted`` 解密
+    失败时降级为 ``***`` 并记录告警，避免历史密钥轮换导致通道列表 500。
+    """
     stored = dict(config_json or {})
     masked: dict[str, Any] = {}
     for key, value in stored.items():
         if key.endswith("_encrypted"):
             base = key[: -len("_encrypted")]
             if base == "url":
-                masked["url"] = _mask_url_value(str(plain.get("url") or ""))
+                try:
+                    plain_url = decrypt_value(str(value)) or ""
+                except DecryptionError:
+                    logger.warning("通道 url_encrypted 解密失败，降级为掩码回显")
+                    masked["url"] = "***"
+                else:
+                    masked["url"] = _mask_url_value(plain_url)
             else:
                 masked[base] = "***"
             continue
         if key == "url":
-            masked["url"] = _mask_url_value(str(plain.get("url") or value or ""))
+            masked["url"] = _mask_url_value(str(value or ""))
             continue
         if key in secret_keys:
             masked[key] = "***"
@@ -834,19 +905,46 @@ async def upsert_matrix(
             existing.enabled = bool(cell.enabled)
             existing.condition_config = cell.condition_config
             continue
-        db.add(
-            NotificationSubscription(
-                user_id=user.id,
-                target_kind=kind,
-                channel_id=cell.channel_id,
-                event_type=event_type,
-                enabled=bool(cell.enabled),
-                scope_type=scope_type,
-                domain_id=cell.domain_id,
-                project_id=cell.project_id,
-                condition_config=cell.condition_config,
-            )
+        row = NotificationSubscription(
+            user_id=user.id,
+            target_kind=kind,
+            channel_id=cell.channel_id,
+            event_type=event_type,
+            enabled=bool(cell.enabled),
+            scope_type=scope_type,
+            domain_id=cell.domain_id,
+            project_id=cell.project_id,
+            condition_config=cell.condition_config,
         )
+        if payload.replace:
+            db.add(row)
+            continue
+        # N-09：replace=false 的先查后插仍有并发窗口，用 SAVEPOINT 捕获唯一索引
+        # 冲突（uq_notif_sub_cell）并回退为更新，绝不把 IntegrityError 抛成 500。
+        try:
+            async with db.begin_nested():
+                db.add(row)
+                await db.flush()
+        except IntegrityError:
+            if row in db:
+                db.expunge(row)
+            existing = await db.scalar(
+                select(NotificationSubscription).where(
+                    NotificationSubscription.user_id == user.id,
+                    NotificationSubscription.target_kind == kind,
+                    func.coalesce(NotificationSubscription.channel_id, 0)
+                    == int(cell.channel_id or 0),
+                    NotificationSubscription.event_type == event_type,
+                    NotificationSubscription.scope_type == scope_type,
+                    func.coalesce(NotificationSubscription.domain_id, 0)
+                    == int(cell.domain_id or 0),
+                    func.coalesce(NotificationSubscription.project_id, 0)
+                    == int(cell.project_id or 0),
+                )
+            )
+            if existing is not None:
+                existing.enabled = bool(cell.enabled)
+                existing.condition_config = cell.condition_config
     await db.commit()
     rows = (
         await db.execute(
