@@ -1094,7 +1094,9 @@ async def _build_sandbox_variables(
         ]
         if payload.mode == "JUDGE":
             variables = build_judge_variables(
-                record.case_snapshot, turns, record.termination_status or "COMPLETED"
+                record.case_snapshot or {},
+                turns,
+                record.termination_status or "COMPLETED",
             )
         elif payload.mode == "SELF_CHECK":
             snapshot = record.case_snapshot or {}
