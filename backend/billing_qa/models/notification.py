@@ -76,7 +76,6 @@ class NotificationChannel(Base, TimestampMixin):
     user_id: Mapped[int] = mapped_column(
         ForeignKey("sys_user.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
         comment="所属用户",
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False, comment="通道名称")
@@ -103,13 +102,15 @@ class NotificationSubscription(Base, TimestampMixin):
     """个人中心「消息类型 × 投递目标」订阅矩阵持久化事实表。"""
 
     __tablename__ = "notification_subscription"
-    __table_args__ = (Index("ix_notification_subscription_user", "user_id"),)
+    __table_args__ = (
+        Index("ix_notification_subscription_user", "user_id"),
+        Index("ix_notification_subscription_event", "user_id", "event_type"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
         ForeignKey("sys_user.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
         comment="订阅人",
     )
     target_kind: Mapped[str] = mapped_column(
@@ -218,7 +219,6 @@ class NotificationDelivery(Base):
     user_id: Mapped[int] = mapped_column(
         ForeignKey("sys_user.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
         comment="投递目标用户",
     )
     delivery_kind: Mapped[str] = mapped_column(

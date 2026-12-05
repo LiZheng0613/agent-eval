@@ -573,7 +573,7 @@ async def publish_asset_to_domain(
         event_type = (
             "prompt.publish_domain"
             if spec.resource == "prompt_template"
-            else "asset.domain_updated"
+            else ("asset.domain_created" if action == "created" else "asset.domain_updated")
         )
         await emit_notification_event(
             event_type,
@@ -585,7 +585,11 @@ async def publish_asset_to_domain(
             title=(
                 "业务域共享 Prompt 已更新"
                 if spec.resource == "prompt_template"
-                else "业务域共享资产变更"
+                else (
+                    "业务域共享资产新建"
+                    if action == "created"
+                    else "业务域共享资产变更"
+                )
             ),
             message=f"{user.username} 发布了业务域共享 {spec.label} {code}",
             payload={

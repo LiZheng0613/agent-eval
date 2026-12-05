@@ -172,6 +172,35 @@ async def add_login_audit_safe(**fields: Any) -> None:
         )
 
 
+async def _emit_admin_notification(
+    event_type: str,
+    *,
+    actor: CurrentUser | None,
+    owner_user_id: int | None,
+    title: str,
+    message: str,
+    payload: dict[str, Any] | None = None,
+    level: str | None = None,
+) -> None:
+    """账号 / 安全审计事件并流到统一通知收件箱（非阻塞，失败不影响主业务）。"""
+    try:
+        from billing_qa.services.notifications.emitter import emit_notification_event
+
+        await emit_notification_event(
+            event_type,
+            actor=actor,
+            owner_user_id=owner_user_id,
+            resource_type="sys_user",
+            resource_id=owner_user_id,
+            title=title,
+            message=message,
+            level=level,
+            payload=payload,
+        )
+    except Exception:
+        logger.exception("账号 / 安全通知埋点异常（已忽略）: %s", event_type)
+
+
 async def _commit_login_outcome(
     db: AsyncSession,
     **audit_fields: Any,
@@ -345,6 +374,23 @@ async def authenticate(
             path=path,
             status_code=401,
         )
+        if user.status == UserStatus.LOCKED.value:
+            await _emit_admin_notification(
+                "admin.security_event",
+                actor=None,
+                owner_user_id=user.id,
+                title="平台安全事件：账号锁定",
+                message=(
+                    f"账号 {user.username} 连续登录失败 "
+                    f"{user.failed_login_count} 次，已临时锁定"
+                ),
+                level="warning",
+                payload={
+                    "reason": "login_failed_lock",
+                    "failed_count": user.failed_login_count,
+                    "ip": ip,
+                },
+            )
         raise AppError("用户名或密码错误", code="AUTH_FAILED", status_code=401)
 
     user.failed_login_count = 0
@@ -499,6 +545,14 @@ async def approve_registration(db: AsyncSession, *, user_id: int, actor: Current
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="账号注册已批准",
+        message=f"账号 {user.username} 已由 {actor.username if actor else 'system'} 批准启用",
+        payload={"status": user.status},
+    )
     return user
 
 
@@ -524,6 +578,15 @@ async def reject_registration(db: AsyncSession, *, user_id: int, actor: CurrentU
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="账号注册已拒绝",
+        message=f"账号 {user.username} 已由 {actor.username if actor else 'system'} 拒绝并禁用",
+        level="warning",
+        payload={"status": user.status},
+    )
     return user
 
 
@@ -885,6 +948,17 @@ async def create_user(
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="新账号已创建",
+        message=(
+            f"账号 {user.username} 已由 {actor.username if actor else 'system'} 创建，"
+            "平台角色：" + "、".join(role.code for role in roles)
+        ),
+        payload={"roles": [role.code for role in roles]},
+    )
     return user, roles
 
 
@@ -993,6 +1067,17 @@ async def update_user(
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="账号信息变更",
+        message=(
+            f"账号 {user.username} 的状态 / 基本信息已被 "
+            f"{actor.username if actor else 'system'} 更新"
+        ),
+        payload={"before": before, "after": {"status": user.status}},
+    )
     return user
 
 
@@ -1040,6 +1125,18 @@ async def set_user_roles(
     await db.commit()
     await read_cache.bump_epoch("u", user_id)
     await read_cache.bump_epoch("roles", "global")
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="账号角色变更",
+        message=(
+            f"账号 {user.username} 的平台角色已被 "
+            f"{actor.username if actor else 'system'} 调整为："
+            + "、".join(role.code for role in roles)
+        ),
+        payload={"roles": [role.code for role in roles]},
+    )
     return roles
 
 
@@ -1077,6 +1174,23 @@ async def reset_password(
     )
     await db.commit()
     await read_cache.bump_epoch("u", user_id)
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="账号密码已重置",
+        message=f"账号 {user.username} 的密码已被 {actor.username if actor else 'system'} 重置",
+        payload={"reason": "reset_password"},
+    )
+    await _emit_admin_notification(
+        "admin.security_event",
+        actor=actor,
+        owner_user_id=user.id,
+        title="平台安全事件：令牌吊销",
+        message=f"账号 {user.username} 密码重置，历史令牌已全部吊销",
+        level="warning",
+        payload={"reason": "token_revoked_by_reset_password"},
+    )
     return temp
 
 
@@ -1113,6 +1227,14 @@ async def unlock_user(
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    await _emit_admin_notification(
+        "admin.user_role_changed",
+        actor=actor,
+        owner_user_id=user.id,
+        title="账号已解锁",
+        message=f"账号 {user.username} 已被 {actor.username if actor else 'system'} 解锁",
+        payload={"reason": "unlock"},
+    )
     return user
 
 

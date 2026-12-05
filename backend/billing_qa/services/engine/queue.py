@@ -1891,6 +1891,8 @@ async def reclaim_orphans(
                     ExecutionRecord.task_id,
                     ExecutionRecord.reclaim_count,
                     ExecutionRecord.project_stage,
+                    ExecutionRecord.claimed_by_worker_id,
+                    ExecutionRecord.project_id,
                 )
                 .where(
                     ExecutionRecord.status == ExecutionStatus.RUNNING.value,
@@ -1904,7 +1906,15 @@ async def reclaim_orphans(
         reclaimed: list[int] = []
         task_ids: set[int] = set()
         stage_counts: dict[str, int] = {}
-        for execution_id, task_id, reclaim_count, project_stage in rows:
+        lost_workers: list[tuple[str, int | None]] = []
+        for (
+            execution_id,
+            task_id,
+            reclaim_count,
+            project_stage,
+            claimed_worker_id,
+            project_id,
+        ) in rows:
             count = int(reclaim_count or 0)
             if task_id is not None:
                 task_ids.add(int(task_id))
@@ -1936,6 +1946,8 @@ async def reclaim_orphans(
                         finished_at=now(),
                     )
                 )
+                if claimed_worker_id:
+                    lost_workers.append((str(claimed_worker_id), project_id))
             reclaimed.append(int(execution_id))
         if reclaimed:
             await db.commit()
@@ -1947,6 +1959,23 @@ async def reclaim_orphans(
             await finalize_task(task_id)
     for stage_key, count in stage_counts.items():
         await control_store.wake_stage(stage_key, count=count)
+    for worker_id, project_id in dict.fromkeys(lost_workers):
+        try:
+            from billing_qa.services.notifications.emitter import emit_notification_event
+
+            await emit_notification_event(
+                "ops.worker_offline",
+                project_id=project_id,
+                actor_username="cron",
+                resource_type="worker",
+                resource_id=worker_id,
+                title="Worker 离线告警",
+                message=f"Worker {worker_id} 心跳 / 租约超时，已被判定离线并回收",
+                level="warning",
+                payload={"worker_id": worker_id},
+            )
+        except Exception:
+            logger.exception("Worker 离线通知埋点异常（已忽略）")
     if reclaimed:
         record_orphan_reclaim(len(reclaimed))
         logger.warning("孤儿租约回收 %d 条执行记录", len(reclaimed))

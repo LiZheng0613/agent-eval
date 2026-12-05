@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from billing_qa.core.crypto import decrypt_value
 from billing_qa.core.event_bus import event_bus
@@ -19,6 +19,7 @@ from billing_qa.models.notification import (
     NotificationEvent,
 )
 from billing_qa.models.user import SysUser
+from billing_qa.services.notifications.catalog import get_event_def
 from billing_qa.services.notifications.channels.base import (
     ChannelSendContext,
     NotificationEventSnapshot,
@@ -29,6 +30,7 @@ from billing_qa.services.notifications.channels.registry import (
 from billing_qa.services.notifications.matcher import (
     DEFAULT_BACKOFF_SECONDS,
     MAX_ATTEMPTS,
+    user_has_permission,
 )
 
 logger = get_logger(__name__)
@@ -82,19 +84,28 @@ def delivery_frame(delivery: NotificationDelivery, event: NotificationEvent) -> 
     }
 
 
+def _decrypt_node(value: Any) -> Any:
+    """递归解密 ``*_encrypted``（支持 headers 等嵌套对象）。"""
+    if isinstance(value, dict):
+        resolved: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).endswith("_encrypted"):
+                base = str(key)[: -len("_encrypted")]
+                if item in (None, "", "***"):
+                    resolved.setdefault(base, item)
+                else:
+                    resolved[base] = decrypt_value(str(item))
+            else:
+                resolved[str(key)] = _decrypt_node(item)
+        return resolved
+    if isinstance(value, list):
+        return [_decrypt_node(item) for item in value]
+    return value
+
+
 def recipient_config(config_json: dict[str, Any] | None) -> dict[str, Any]:
     """把 ``*_encrypted`` 密文解密为插件可用的明文配置；``***`` 保留原值语义。"""
-    resolved: dict[str, Any] = {}
-    for key, value in dict(config_json or {}).items():
-        if key.endswith("_encrypted"):
-            base = key[: -len("_encrypted")]
-            if value in (None, "", "***"):
-                resolved.setdefault(base, value)
-            else:
-                resolved[base] = decrypt_value(str(value))
-        else:
-            resolved[key] = value
-    return resolved
+    return dict(_decrypt_node(dict(config_json or {})))
 
 
 async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
@@ -123,6 +134,18 @@ async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
                 event = events.get(int(delivery.event_id))
                 if event is None:
                     continue
+                # P1-04：WS 广播前用事件所属项目 / 域实时复核 RBAC 与账号状态。
+                defn = get_event_def(event.event_type)
+                if defn is None or not await user_has_permission(
+                    db,
+                    int(delivery.user_id),
+                    defn,
+                    project_id=event.project_id,
+                    domain_id=event.domain_id,
+                ):
+                    delivery.status = "FAILED"
+                    delivery.error_message = "接收人已停用或权限被撤销，WebSocket 推送已阻断"
+                    continue
                 await event_bus.publish_notification(
                     int(delivery.user_id), delivery_frame(delivery, event)
                 )
@@ -135,9 +158,43 @@ async def publish_realtime_deliveries(delivery_ids: list[int]) -> int:
     return published
 
 
-async def _load_due_deliveries(limit: int, now: datetime) -> list[int]:
+#: SENDING 僵尸记录补偿窗口（秒）：进程在提交 SENDING 后崩溃时自动复原为 FAILED。
+SENDING_TIMEOUT_SECONDS = 120
+
+
+async def recover_stale_sending(*, now: datetime | None = None) -> int:
+    """把超过补偿窗口仍停留在 ``SENDING`` 的外部投递复原为 ``FAILED`` 参与重试。"""
+    reference = now or datetime.now()
+    threshold = reference - timedelta(seconds=SENDING_TIMEOUT_SECONDS)
     async with open_bypass_session() as db:
-        rows = await db.execute(
+        result = await db.execute(
+            update(NotificationDelivery)
+            .where(
+                NotificationDelivery.delivery_kind == "EXTERNAL",
+                NotificationDelivery.status == "SENDING",
+                or_(
+                    NotificationDelivery.next_retry_at.is_(None),
+                    NotificationDelivery.next_retry_at <= threshold,
+                ),
+            )
+            .values(
+                status="FAILED",
+                error_message="SENDING 超时自动恢复，等待重新投递",
+                next_retry_at=reference,
+            )
+            .returning(NotificationDelivery.id)
+        )
+        recovered = len(result.scalars().all())
+        await db.commit()
+    if recovered:
+        logger.warning("复原超时 SENDING 外部投递 %d 条", recovered)
+    return recovered
+
+
+async def _claim_due_deliveries(limit: int, now: datetime) -> list[int]:
+    """原子抢占到期 EXTERNAL 投递为 ``SENDING``，多 cron 实例互不重复。"""
+    async with open_bypass_session() as db:
+        due = (
             select(NotificationDelivery.id)
             .where(
                 NotificationDelivery.delivery_kind == "EXTERNAL",
@@ -147,10 +204,26 @@ async def _load_due_deliveries(limit: int, now: datetime) -> list[int]:
                     NotificationDelivery.next_retry_at <= now,
                 ),
             )
-            .order_by(NotificationDelivery.next_retry_at.asc(), NotificationDelivery.id.asc())
+            .order_by(
+                NotificationDelivery.next_retry_at.asc(),
+                NotificationDelivery.id.asc(),
+            )
             .limit(max(1, int(limit)))
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
         )
-        return [int(item) for item in rows.scalars().all()]
+        result = await db.execute(
+            update(NotificationDelivery)
+            .where(NotificationDelivery.id.in_(due))
+            .values(status="SENDING", next_retry_at=now)
+            .returning(NotificationDelivery.id)
+        )
+        ids = [int(item) for item in result.scalars().all()]
+        if ids:
+            await db.commit()
+        else:
+            await db.rollback()
+    return ids
 
 
 async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool:
@@ -158,7 +231,8 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
         delivery = await db.get(NotificationDelivery, delivery_id)
         if delivery is None or delivery.delivery_kind != "EXTERNAL":
             return False
-        if delivery.status not in {"PENDING", "FAILED"}:
+        # 允许 SENDING：run_outbox_once 已原子抢占；单测/直调也允许 PENDING/FAILED。
+        if delivery.status not in {"PENDING", "FAILED", "SENDING"}:
             return False
         event = await db.get(NotificationEvent, delivery.event_id)
         channel = (
@@ -169,6 +243,20 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
         if event is None or channel is None or not channel.is_active:
             delivery.status = "DEAD"
             delivery.error_message = "事件或外部通道不存在 / 已停用"
+            await db.commit()
+            return False
+        # P1-04/P1-05：每次发送 / 重试前都用事件所属项目 / 域复验实时 RBAC 与账号状态。
+        defn = get_event_def(event.event_type)
+        if defn is None or not await user_has_permission(
+            db,
+            int(delivery.user_id),
+            defn,
+            project_id=event.project_id,
+            domain_id=event.domain_id,
+        ):
+            delivery.status = "DEAD"
+            delivery.error_message = "接收人已停用或权限被撤销，外部推送已阻断"
+            delivery.next_retry_at = None
             await db.commit()
             return False
         recipient = await db.get(SysUser, delivery.user_id)
@@ -267,10 +355,21 @@ async def dispatch_pending_events(*, limit: int = 50) -> int:
     return expanded
 
 
-async def run_outbox_once(*, limit: int = 50, now: datetime | None = None) -> int:
-    """Cron 单轮：扫描到期 EXTERNAL Outbox 并投递；返回成功发送数。"""
+async def run_outbox_once(
+    *,
+    limit: int = 50,
+    now: datetime | None = None,
+    deadline: datetime | None = None,
+) -> int:
+    """Cron 单轮：扫描到期 EXTERNAL Outbox 并投递；返回成功发送数。
+
+    * 原子抢占 ``PENDING/FAILED -> SENDING``，多实例不会重复发送（P1-08）；
+    * 单批遵守 ``deadline``，保证在 Redis 锁 TTL 内收敛；
+    * 启动前复原超时 ``SENDING`` 僵尸记录，避免永久卡死（P2-07）。
+    """
     reference = now or datetime.now()
-    ids = await _load_due_deliveries(limit, reference)
+    await recover_stale_sending(now=reference)
+    ids = await _claim_due_deliveries(limit, reference)
     if not ids:
         return 0
     sent = 0
@@ -278,6 +377,23 @@ async def run_outbox_once(*, limit: int = 50, now: datetime | None = None) -> in
         **safe_client_kwargs(timeout=15.0, limits=httpx.Limits(max_connections=10))
     ) as client:
         for delivery_id in ids:
+            if deadline is not None and datetime.now() >= deadline:
+                logger.warning(
+                    "通知 Outbox 达到锁安全窗口，剩余条目下个周期继续 delivery=%s",
+                    delivery_id,
+                )
+                # 未处理完的已抢占记录回退为 FAILED，下一轮继续。
+                async with open_bypass_session() as db:
+                    await db.execute(
+                        update(NotificationDelivery)
+                        .where(
+                            NotificationDelivery.id.in_(ids[ids.index(delivery_id) :]),
+                            NotificationDelivery.status == "SENDING",
+                        )
+                        .values(status="FAILED", next_retry_at=datetime.now())
+                    )
+                    await db.commit()
+                break
             try:
                 if await _process_external(delivery_id, client):
                     sent += 1
@@ -286,11 +402,20 @@ async def run_outbox_once(*, limit: int = 50, now: datetime | None = None) -> in
     return sent
 
 
+def notification_lock_ttl_seconds(limit: int = 50) -> float:
+    """按单批最坏耗时（每条 HTTP 15s）推导 Redis 锁 TTL。"""
+    batch = max(1, int(limit))
+    return max(120.0, batch * 15.0 + 60.0)
+
+
 __all__ = [
+    "SENDING_TIMEOUT_SECONDS",
     "delivery_frame",
     "dispatch_pending_events",
+    "notification_lock_ttl_seconds",
     "publish_realtime_deliveries",
     "recipient_config",
+    "recover_stale_sending",
     "run_outbox_once",
     "snapshot_from_event",
 ]

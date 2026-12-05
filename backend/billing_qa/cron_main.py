@@ -20,6 +20,7 @@ from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
 from billing_qa.services.notifications.dispatcher import (
     dispatch_pending_events,
+    notification_lock_ttl_seconds,
     run_outbox_once,
 )
 from billing_qa.services.telemetry.scheduler import (
@@ -113,16 +114,20 @@ async def _notification_delivery_loop(stop_event: asyncio.Event) -> None:
     内部收口为 FAILED / DEAD，绝不让异常中断本循环。
     """
     interval = max(1.0, NOTIFICATION_SCAN_INTERVAL_SECONDS)
+    # P1-08：锁 TTL 覆盖单批最坏耗时（50 × 15s），并把处理截止提前 30s，
+    # 保证锁释放前单轮收敛，避免第二个 cron 副本在 60s 后重入重复外发。
+    lock_ttl = notification_lock_ttl_seconds(50)
     while not stop_event.is_set():
         token = uuid.uuid4().hex
         acquired = False
         try:
             acquired = await control_store.acquire_lock(
-                NOTIFICATION_LOCK_NAME, token, max(60.0, interval * 6)
+                NOTIFICATION_LOCK_NAME, token, lock_ttl
             )
             if acquired:
+                deadline = datetime.now() + timedelta(seconds=max(1.0, lock_ttl - 30.0))
                 expanded = await dispatch_pending_events(limit=100)
-                sent = await run_outbox_once(limit=50)
+                sent = await run_outbox_once(limit=50, deadline=deadline)
                 if expanded or sent:
                     logger.info(
                         "通知事件分发完成 expanded=%d external_sent=%d", expanded, sent

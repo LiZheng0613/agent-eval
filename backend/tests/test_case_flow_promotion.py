@@ -1675,3 +1675,71 @@ async def test_update_approval_locks_target_case_row(
         if "FROM test_case" in sql and "FOR UPDATE" in sql
     ]
     assert locked, "更新审批应对目标 QA 用例执行 SELECT ... FOR UPDATE"
+
+
+async def test_promotion_approved_notifies_source_submitter(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    reviewer: CurrentUser,
+    cleanup,
+) -> None:
+    """P1-07：DEV→QA 审批通过后，通知必须投递到源项目提交人。"""
+    from billing_qa.models.notification import NotificationDelivery, NotificationEvent
+
+    case_ids, promotion_ids = cleanup
+    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    dev_case_id, _lineage = await _create_case(
+        dev_id, code=f"ARCH007-DEV-{stamp}", name="审批通知回投验证"
+    )
+    case_ids.add(dev_case_id)
+    await _add_execution(dev_id, dev_case_id, status="PASS")
+
+    promotions = await service.submit_promotion(
+        dev_id, [dev_case_id], operator=operator, note="通知回投"
+    )
+    promotion = promotions[0]
+    promotion_ids.add(promotion.id)
+    approved = await service.approve_promotion(
+        promotion.id, project_id=qa_id, reviewer=reviewer, comment="通过"
+    )
+    assert approved.status == "APPROVED"
+
+    event_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            event = (
+                await db.execute(
+                    select(NotificationEvent).where(
+                        NotificationEvent.event_type == "case_promotion.approved",
+                        NotificationEvent.resource_id == str(promotion.id),
+                    )
+                )
+            ).scalars().first()
+            assert event is not None
+            event_id = int(event.id)
+            # 审批结果必须投递到源（提交人）项目，而不是审批方目标项目。
+            assert event.project_id == dev_id
+            assert event.owner_user_id == operator.id
+            delivery = (
+                await db.execute(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.event_id == event.id,
+                        NotificationDelivery.user_id == operator.id,
+                        NotificationDelivery.delivery_kind == "INBOX",
+                    )
+                )
+            ).scalars().first()
+            assert delivery is not None
+    finally:
+        if event_id is not None:
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(NotificationDelivery).where(
+                        NotificationDelivery.event_id == event_id
+                    )
+                )
+                await db.execute(
+                    delete(NotificationEvent).where(NotificationEvent.id == event_id)
+                )
+                await db.commit()

@@ -157,6 +157,23 @@ async def set_role_permissions_api(
         path=request.url.path,
     )
     await read_cache.bump_epoch("roles", "global")
+    try:
+        from billing_qa.services.notifications.emitter import emit_notification_event
+
+        await emit_notification_event(
+            "admin.user_role_changed",
+            actor=actor,
+            resource_type="sys_role",
+            resource_id=role_id,
+            title="角色权限变更",
+            message=(
+                f"{actor.username} 更新了角色 #{role_id} 的权限集合，"
+                "相关账号的实时鉴权已立即生效"
+            ),
+            payload={"role_id": role_id, "permission_codes": payload.permission_codes},
+        )
+    except Exception:
+        pass
     detail = await get_role_detail(db, role_id)
     return _detail(*detail)
 

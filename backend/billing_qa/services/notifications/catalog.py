@@ -52,6 +52,9 @@ class NotificationEventDef:
             "required_permission": self.required_permission,
             "scope": self.scope,
             "default_level": self.default_level,
+            # 未保存订阅时前端据此初始化矩阵：站内 / WebSocket 默认开启。
+            "default_inbox": True,
+            "default_websocket": True,
             "suggested_tools": list(self.suggested_tools),
             "suggested_prompt": self.suggested_prompt,
         }

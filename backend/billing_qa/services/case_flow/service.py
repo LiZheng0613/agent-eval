@@ -52,6 +52,7 @@ from billing_qa.models.execution import ExecutionRecord
 from billing_qa.models.gold_query import GoldQuery
 from billing_qa.models.prompt_template import PromptTemplate
 from billing_qa.models.test_case import TestCase, TestCaseRevision
+from billing_qa.models.user import SysUser
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.case_flow import (
     PromotionDetail,
@@ -1835,6 +1836,7 @@ async def submit_promotion(
     if not ordered:
         raise ValidationError("至少选择一条用例")
     created: list[CasePromotion] = []
+    source_codes: dict[int, str] = {}
     async with open_bypass_session() as db:
         source, target, direction = await _load_transfer_pair(db, source_project_id)
         await _require_project_permission(
@@ -1916,6 +1918,7 @@ async def submit_promotion(
                     "该血缘已有在途流转单，请等待审批或先撤回"
                 ) from exc
             created.append(promotion)
+            source_codes[int(case.id)] = case.code
             if report["passed"]:
                 _audit(
                     db,
@@ -1952,6 +1955,7 @@ async def submit_promotion(
                     if item.direction == "DEV_TO_QA"
                     else "case_transfer.submitted"
                 )
+                source_code = source_codes.get(int(item.source_case_id or 0), "")
                 await emit_notification_event(
                     event_type,
                     project_id=item.target_project_id,
@@ -1965,7 +1969,7 @@ async def submit_promotion(
                         else "收到测试下发用例"
                     ),
                     message=(
-                        f"{operator.username} 提交了用例 {case.code} 的"
+                        f"{operator.username} 提交了用例 {source_code or item.source_case_id} 的"
                         f"{'晋级申请' if item.direction == 'DEV_TO_QA' else '下发流转'}"
                     ),
                     payload={
@@ -2141,6 +2145,30 @@ async def transfer_candidate_to_dev(
                 },
             )
         await db.commit()
+        try:
+            from billing_qa.services.notifications.emitter import (
+                emit_notification_event,
+            )
+
+            await emit_notification_event(
+                "case_transfer.candidate_submitted",
+                project_id=target.id,
+                domain_id=source.domain_id,
+                actor=operator,
+                resource_type="case_candidate",
+                resource_id=candidate.id,
+                title="收到测试坏例转交",
+                message=(
+                    f"{operator.username} 将坏例候选 #{candidate.id} 转交 DEV 分析"
+                ),
+                level="warning",
+                payload={
+                    "candidate_id": candidate.id,
+                    "promotion_id": promotion.id,
+                },
+            )
+        except Exception:
+            logger.exception("坏例转交通知埋点异常（已忽略）")
         return PromotionOut.model_validate(promotion)
 
 
@@ -2387,15 +2415,19 @@ async def _approve_qa_to_dev(
     )
     if source_case is not None:
         source_case.updated_by = reviewer.username
+    submitted_user_id = await db.scalar(
+        select(SysUser.id).where(SysUser.username == promotion.submitted_by)
+    )
     await db.commit()
     try:
         from billing_qa.services.notifications.emitter import emit_notification_event
 
         await emit_notification_event(
             "case_transfer.approved",
-            project_id=promotion.target_project_id,
+            project_id=promotion.source_project_id,
             domain_id=promotion.domain_id,
             actor=reviewer,
+            owner_user_id=submitted_user_id,
             resource_type="case_promotion",
             resource_id=promotion.id,
             title="测试下发用例已接收",
@@ -2651,6 +2683,9 @@ async def approve_promotion(
             detail=detail,
         )
         await db.commit()
+        submitted_user_id = await db.scalar(
+            select(SysUser.id).where(SysUser.username == promotion.submitted_by)
+        )
         try:
             from billing_qa.services.notifications.emitter import (
                 emit_notification_event,
@@ -2658,9 +2693,10 @@ async def approve_promotion(
 
             await emit_notification_event(
                 "case_promotion.approved",
-                project_id=promotion.target_project_id,
+                project_id=promotion.source_project_id,
                 domain_id=promotion.domain_id,
                 actor=reviewer,
+                owner_user_id=submitted_user_id,
                 resource_type="case_promotion",
                 resource_id=promotion.id,
                 title="用例晋级已通过",

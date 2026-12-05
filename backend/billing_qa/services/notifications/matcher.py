@@ -226,7 +226,14 @@ async def user_has_permission(
     project_id: int | None,
     domain_id: int | None,
 ) -> bool:
-    """按事件作用域实时校验目标用户是否仍持有 ``required_permission``。"""
+    """按事件作用域实时校验目标用户是否仍持有 ``required_permission``。
+
+    P1-05：账号停用后成员关系 / 订阅关系仍可能残留，因此必须先做
+    ``SysUser.status == ACTIVE`` 硬校验（角色状态在后续查询中同样要求 ACTIVE）。
+    """
+    status = await db.scalar(select(SysUser.status).where(SysUser.id == int(user_id)))
+    if str(status or "").upper() != "ACTIVE":
+        return False
     scope = (defn.scope or "PROJECT").upper()
     if scope == "PLATFORM":
         return await _has_platform_permission(db, user_id, defn.required_permission)
@@ -263,22 +270,34 @@ async def _default_candidate_ids(
         if domain_id is None:
             return set()
         rows = await db.execute(
-            select(DomainMember.user_id).where(DomainMember.domain_id == domain_id)
+            select(DomainMember.user_id)
+            .join(SysUser, SysUser.id == DomainMember.user_id)
+            .where(
+                DomainMember.domain_id == domain_id,
+                SysUser.status == "ACTIVE",
+            )
         )
-        ids = {int(item) for item in rows.scalars().all()}
-        return ids
+        return {int(item) for item in rows.scalars().all()}
     if project_id is None:
         return set()
     ids: set[int] = set()
     rows = await db.execute(
-        select(ProjectMember.user_id).where(ProjectMember.project_id == project_id)
+        select(ProjectMember.user_id)
+        .join(SysUser, SysUser.id == ProjectMember.user_id)
+        .where(
+            ProjectMember.project_id == project_id,
+            SysUser.status == "ACTIVE",
+        )
     )
     ids.update(int(item) for item in rows.scalars().all())
     project = await db.get(Project, project_id)
     if project is not None:
         rows = await db.execute(
-            select(DomainMember.user_id).where(
-                DomainMember.domain_id == project.domain_id
+            select(DomainMember.user_id)
+            .join(SysUser, SysUser.id == DomainMember.user_id)
+            .where(
+                DomainMember.domain_id == project.domain_id,
+                SysUser.status == "ACTIVE",
             )
         )
         ids.update(int(item) for item in rows.scalars().all())
@@ -332,6 +351,29 @@ async def _load_active_channels(
     return {int(item.id): item for item in rows.scalars().all()}
 
 
+def _best_subscription(
+    rows: list[NotificationSubscription], event: NotificationEvent
+) -> NotificationSubscription | None:
+    """同一投递目标内选择最匹配的订阅行：精确事件优先于 ``task.*`` 通配。
+
+    只有事件编码与作用域同时命中的行才参与“显式订阅”判定；返回的行即使
+    ``enabled=False`` 也会抑制默认开启（P1-03）。
+    """
+    best: NotificationSubscription | None = None
+    best_score: tuple[int, int] = (-1, -1)
+    for sub in rows:
+        if not _event_type_matches(sub.event_type, event.event_type):
+            continue
+        if not _scope_matches(sub, event):
+            continue
+        exact = 1 if (sub.event_type or "").strip() == event.event_type else 0
+        score = (exact, int(sub.id or 0))
+        if score > best_score:
+            best = sub
+            best_score = score
+    return best
+
+
 async def match_event(
     db: AsyncSession,
     event: NotificationEvent,
@@ -343,6 +385,12 @@ async def match_event(
 
     调用方必须是 ``open_bypass_session()`` 的跨用户上下文；本函数内部会做
     实时权限复核，不依赖 RLS 放行结果。
+
+    默认策略按 **用户** 独立判定（P1-02/P1-03）：
+    * 默认候选集与显式订阅用户取并集；
+    * 某用户对某投递目标存在命中当前事件的显式订阅行时，严格按该行
+      ``enabled`` / 条件 / 作用域决定，绝不回退默认开启；
+    * 仅当没有任何显式订阅行时才套用默认 INBOX + WebSocket。
     """
     current = now or datetime.now()
     view = _EventView(
@@ -352,26 +400,29 @@ async def match_event(
         payload=_as_dict(event.payload_json),
     )
 
-    rows = await db.execute(
-        select(NotificationSubscription).where(
-            NotificationSubscription.enabled.is_(True)
-        )
+    # 加载全部活跃用户的订阅行（含 enabled=False），用于 per-user 显式退订判定。
+    sub_rows = await db.execute(
+        select(NotificationSubscription)
+        .join(SysUser, SysUser.id == NotificationSubscription.user_id)
+        .where(SysUser.status == "ACTIVE")
     )
-    all_subs = list(rows.scalars().all())
+    all_subs = list(sub_rows.scalars().all())
     matching_subs = [
         sub for sub in all_subs if _event_type_matches(sub.event_type, event.event_type)
     ]
+    subs_by_user: dict[int, list[NotificationSubscription]] = {}
+    for sub in matching_subs:
+        subs_by_user.setdefault(int(sub.user_id), []).append(sub)
 
-    candidates: set[int] = {int(sub.user_id) for sub in matching_subs}
+    # 默认候选集（按事件作用域内的活跃成员）+ 显式订阅用户 + owner/actor。
+    candidates: set[int] = set(subs_by_user)
+    candidates |= await _default_candidate_ids(
+        db, defn, project_id=event.project_id, domain_id=event.domain_id
+    )
     if event.owner_user_id is not None:
         candidates.add(int(event.owner_user_id))
     if event.category == "PLATFORM" and event.actor_user_id is not None:
         candidates.add(int(event.actor_user_id))
-    # 默认开箱即用：没有显式订阅时，向事件作用域内的相关人推送站内 + WebSocket。
-    if not matching_subs:
-        candidates |= await _default_candidate_ids(
-            db, defn, project_id=event.project_id, domain_id=event.domain_id
-        )
 
     active_channels = await _load_active_channels(
         db,
@@ -385,74 +436,45 @@ async def match_event(
     deliveries: list[NotificationDelivery] = []
     seen: set[tuple[int, str, int]] = set()
 
-    for user_id in sorted(candidates):
-        if not await user_has_permission(
-            db,
-            user_id,
-            defn,
-            project_id=event.project_id,
-            domain_id=event.domain_id,
-        ):
-            continue
-        prefs, pref_quiet = await _preferences(db, user_id)
-        user_subs = [sub for sub in matching_subs if int(sub.user_id) == user_id]
-        targets: list[tuple[str, int | None, dict | None, dict | None]] = []
-        if user_subs:
-            for sub in user_subs:
-                if not _scope_matches(sub, event):
-                    continue
-                if not evaluate_conditions(_as_dict(sub.condition_config), view):
-                    continue
-                kind = (sub.target_kind or "").upper()
-                if kind == "INBOX" and prefs.inbox_enabled:
-                    targets.append(("INBOX", None, None, pref_quiet))
-                elif kind == "WEBSOCKET" and prefs.websocket_enabled:
-                    targets.append(("WEBSOCKET", None, None, pref_quiet))
-                elif kind == "CHANNEL" and prefs.external_push_enabled:
-                    channel = (
-                        active_channels.get(int(sub.channel_id))
-                        if sub.channel_id is not None
-                        else None
-                    )
-                    if channel is not None and int(channel.user_id) == user_id:
-                        targets.append(
-                            (
-                                "EXTERNAL",
-                                int(channel.id),
-                                _as_dict(channel.quiet_hours) or None,
-                                pref_quiet,
-                            )
-                        )
+    def _add_delivery(
+        user_id: int,
+        kind: str,
+        channel_id: int | None,
+        *,
+        quiet: bool,
+    ) -> None:
+        key = (user_id, kind, int(channel_id or 0))
+        if key in seen:
+            return
+        seen.add(key)
+        if kind == "INBOX":
+            # 免打扰只抑制实时 / 外部打扰，站内信必须落库保留可追溯（P2-07）。
+            delivery = NotificationDelivery(
+                event_id=event.id,
+                user_id=user_id,
+                delivery_kind="INBOX",
+                status="SENT",
+                sent_at=current,
+            )
+        elif kind == "WEBSOCKET":
+            if quiet:
+                return
+            delivery = NotificationDelivery(
+                event_id=event.id,
+                user_id=user_id,
+                delivery_kind="WEBSOCKET",
+                status="PENDING",
+            )
         else:
-            # 未显式配置：默认站内 + WebSocket 开箱即用（外部推送默认关闭）。
-            if prefs.inbox_enabled:
-                targets.append(("INBOX", None, None, pref_quiet))
-            if prefs.websocket_enabled:
-                targets.append(("WEBSOCKET", None, None, pref_quiet))
-
-        for kind, channel_id, channel_quiet, quiet in targets:
-            if in_quiet_hours(quiet, now=current) or in_quiet_hours(
-                channel_quiet, now=current
-            ):
-                continue
-            key = (user_id, kind, int(channel_id or 0))
-            if key in seen:
-                continue
-            seen.add(key)
-            if kind == "INBOX":
+            if quiet:
                 delivery = NotificationDelivery(
                     event_id=event.id,
                     user_id=user_id,
-                    delivery_kind="INBOX",
-                    status="SENT",
-                    sent_at=current,
-                )
-            elif kind == "WEBSOCKET":
-                delivery = NotificationDelivery(
-                    event_id=event.id,
-                    user_id=user_id,
-                    delivery_kind="WEBSOCKET",
-                    status="PENDING",
+                    delivery_kind="EXTERNAL",
+                    channel_id=channel_id,
+                    status="SKIPPED_QUIET",
+                    error_message="免打扰时段已抑制外部推送",
+                    next_retry_at=None,
                 )
             else:
                 delivery = NotificationDelivery(
@@ -463,8 +485,80 @@ async def match_event(
                     status="PENDING",
                     next_retry_at=current,
                 )
-            db.add(delivery)
-            deliveries.append(delivery)
+        db.add(delivery)
+        deliveries.append(delivery)
+
+    for user_id in sorted(candidates):
+        if not await user_has_permission(
+            db,
+            user_id,
+            defn,
+            project_id=event.project_id,
+            domain_id=event.domain_id,
+        ):
+            continue
+        prefs, pref_quiet = await _preferences(db, user_id)
+        user_subs = subs_by_user.get(user_id, [])
+        quiet = in_quiet_hours(pref_quiet, now=current)
+
+        for kind in ("INBOX", "WEBSOCKET"):
+            best = _best_subscription(
+                [
+                    sub
+                    for sub in user_subs
+                    if (sub.target_kind or "").upper() == kind
+                ],
+                event,
+            )
+            if best is not None:
+                if not bool(best.enabled):
+                    continue
+                if not evaluate_conditions(_as_dict(best.condition_config), view):
+                    continue
+                if kind == "INBOX" and prefs.inbox_enabled:
+                    _add_delivery(user_id, "INBOX", None, quiet=quiet)
+                elif kind == "WEBSOCKET" and prefs.websocket_enabled:
+                    _add_delivery(user_id, "WEBSOCKET", None, quiet=quiet)
+                continue
+            # 无任何显式订阅行：套用默认开箱即用策略。
+            if kind == "INBOX" and prefs.inbox_enabled:
+                _add_delivery(user_id, "INBOX", None, quiet=quiet)
+            elif kind == "WEBSOCKET" and prefs.websocket_enabled:
+                _add_delivery(user_id, "WEBSOCKET", None, quiet=quiet)
+
+        # 外部通道默认关闭：只有显式行才可能产生外部投递（enabled=False 严格抑制）。
+        channel_ids = {
+            int(sub.channel_id)
+            for sub in user_subs
+            if (sub.target_kind or "").upper() == "CHANNEL"
+            and sub.channel_id is not None
+            and _event_type_matches(sub.event_type, event.event_type)
+            and _scope_matches(sub, event)
+        }
+        if not prefs.external_push_enabled:
+            continue
+        for channel_id in sorted(channel_ids):
+            best = _best_subscription(
+                [
+                    sub
+                    for sub in user_subs
+                    if (sub.target_kind or "").upper() == "CHANNEL"
+                    and sub.channel_id is not None
+                    and int(sub.channel_id) == channel_id
+                ],
+                event,
+            )
+            if best is None or not bool(best.enabled):
+                continue
+            if not evaluate_conditions(_as_dict(best.condition_config), view):
+                continue
+            channel = active_channels.get(channel_id)
+            if channel is None or int(channel.user_id) != user_id:
+                continue
+            channel_quiet = quiet or in_quiet_hours(
+                _as_dict(channel.quiet_hours) or None, now=current
+            )
+            _add_delivery(user_id, "EXTERNAL", channel_id, quiet=channel_quiet)
 
     event.dispatch_status = "DISPATCHED"
     await db.flush()
