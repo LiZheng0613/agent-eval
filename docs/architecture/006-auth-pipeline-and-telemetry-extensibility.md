@@ -2,7 +2,7 @@
 doc_id: ARCH-006
 title: 多步仿真鉴权链（账号级复用 + 独立会话）、双向 Cookie 注入与可插拔外部调用链异步回填架构
 status: Proposed
-version: 1.0.0
+version: 1.0.1
 created: 2026-12-05
 updated: 2026-12-05
 scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Account-Scoped Auth Cache / CookieJar / Pluggable Telemetry Provider & Async Trace Enrichment
@@ -21,11 +21,11 @@ scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Account-
 
 对照当前内网仿真评测场景与现有 [`target_api.py`](../../backend/billing_qa/services/adapter/target_api.py)、[`schemas/environment.py`](../../backend/billing_qa/schemas/environment.py)、[`executor.py`](../../backend/billing_qa/services/engine/executor.py) 实现，存在三大关键缺口：
 
-1. **QA 仿真环境需要「多步鉴权链路 + 双向 Cookie 管理」**：
-   - 典型调用链为：**Step 1（登录接口）**获取 `token` 及服务端下发 Cookie → **Step 2（创建会话接口）**携带登录 `token`/Cookie 换取 `conversationId` → **Step 3（SSE 流式对话接口）**携带 `conversationId`、`token`，并**将换回来的 `token`/参数写入指定的 Cookie 名**一同发出；
+1. **QA / ToC 仿真环境普遍需要「多步鉴权链路 + 双向 Cookie 管理」**：
+   - 无论统一仿真号还是 **ToC 多测试账号**场景，真实调用链通常都要经过：**Step 1（登录接口，用当前用例账号密码/凭据）**获取 `token` 及服务端 `Set-Cookie` → **Step 2（创建会话接口）**携带登录 `token`/Cookie（含跨域名认证 Cookie 透传）换取 `conversationId` → **Step 3（SSE 流式对话接口）**携带 `conversationId`、`token`，并**将换回来的 `token`/字段写入指定 Cookie 名**一同发出；
    - 现状 `PreHookConfig` 仅支持**单步**前置请求、仅支持解析 JSON body（不支持提取 `Set-Cookie` 与响应头），也缺少按执行隔离的 CookieJar 与显式 `cookies_template` 合并注入机制，且 `pre_hook.path` 未走模板渲染。
-2. **多测试账号「异号分登、同号复用登录态但每次新建独立 Session」**：
-   - ToC 仿真测试中不同用例通过 `TestCase.request_variables` 携带各自测试账号/密码或直传 `user_token`（内网测试号无需前端掩码与加密表单复杂度）；
+2. **ToC 多测试账号「异号分登、同号复用登录态但每次新建独立 Session」**：
+   - ToC 仿真测试中不同用例通过 `TestCase.request_variables` 携带各自测试账号/密码（走完上述多步前置与 Cookie 链路）或直接传入 `auth_token`（内网测试号无需前端掩码与加密表单复杂度）；
    - 当前虽支持按执行新建 `TargetApiAdapter`（变量优先级：`运行时 > 用例 request_variables > 前置提取 > 环境变量`），但缺少：
      - **步骤级作用域划分**：无法区分「应按账号复用 Token/Cookie 的 `AUTH` 步」和「每次执行必须重新生成独立会话的 `EXECUTION` 步」；
      - **同账号并发防击穿与 401 自动刷新**：多 Worker 并发用同一账号跑批量用例时，要么每条都重复登录打爆认证中心/互踢，要么没有按 `account_key` 隔离的短期登录态缓存；
@@ -168,7 +168,10 @@ class PreHookStep(BaseModel):
     # 支持模板渲染（如 "/api/v1/sessions/{{userid}}"），仍严守禁止协议绝对 URL 逃逸
     path: str = "/"
     headers: dict[str, str] = Field(default_factory=dict)
+    # 步级显式 Cookie 映射，并与本执行 CookieJar 自动合并
     cookies: dict[str, str] = Field(default_factory=dict)
+    # 跨域 Cookie 桥接开关：当登录步 base_url 与 Agent 网关域名不同步时，允许把该步 Set-Cookie 提取进执行 Cookie 池透传
+    forward_cookies_across_hosts: bool = True
     body: Any = None
 
     # ---- 提取规则 ----
@@ -208,6 +211,60 @@ class PreHookStep(BaseModel):
      - 进入 Trace（`request_payload.headers` / `response_payload.headers`）之前，Cookie 头部与含敏感关键字的变量必须经过 [`secret_masker.py`](../../backend/billing_qa/core/secret_masker.py) 全量打码；
      - `AUTH` 缓存内的明文 `vars`/`cookies` 遵循 Valkey 安全基线：仅存储经过内存计算必须使用的运行时认证票据并强制设置短 TTL；若环境含 `is_secret` 变量值，同时注册进 `current_secret_values_var` 确保日志与冷盘 Trace `redact_secrets` 零泄露；
      - **越权防护**：QA 共享环境开启 `allow_dev_debug=True` 供 DEV 借用单条调试时，**禁止复用或暴露共享 `AUTH` 缓存里的共享密码/私钥**（仅在后端代理内安全执行，回传给 DEV 前端的调试详情必须彻底脱敏 `Cookie`/`Authorization`/所有提取出的密钥变量）。
+
+### 3.4 典型 ToC 多测试账号「多步鉴权 + 双向 Cookie」配置示例与混跑边界
+
+同一套环境中，多条 ToC 用例同时走完「**登录 → 建会话 → 带 Token 与组合 Cookie 流式对话**」的典型配置与行为如下：
+
+```json
+{
+  "pre_hooks": [
+    {
+      "step_id": "toc_login",
+      "name": "ToC 用户登录",
+      "scope": "AUTH",
+      "skip_if": "auth_token is defined and auth_token",
+      "account_key_template": "{{username}}",
+      "cache_ttl_seconds": 300,
+      "method": "POST",
+      "base_url": "https://sso.internal.example",
+      "path": "/api/toc/login",
+      "body": { "account": "{{username}}", "password": "{{password}}" },
+      "extract": {
+        "auth_token": { "source": "body", "expr": "$.data.token" },
+        "sso_ticket": { "source": "cookie", "expr": "SSO_TICKET", "required": false }
+      },
+      "forward_cookies_across_hosts": true
+    },
+    {
+      "step_id": "create_conv",
+      "name": "创建独立会话",
+      "scope": "EXECUTION",
+      "method": "POST",
+      "path": "/api/agent/conversation",
+      "headers": { "Authorization": "Bearer {{auth_token}}" },
+      "cookies": { "uid": "{{username}}" },
+      "body": { "userId": "{{username}}" },
+      "extract": {
+        "conversation_id": { "source": "body", "expr": "$.data.conversationId" },
+        "gw_session_cookie": { "source": "cookie", "expr": "GW_SID", "required": false }
+      }
+    }
+  ],
+  "cookies_template": {
+    "x-auth-token": "{{auth_token}}",
+    "x-user-id": "{{username}}",
+    "GW_SID": "{{gw_session_cookie | default('')}}"
+  }
+}
+```
+
+- **混跑行为确定性**：
+  1. 用例 1~5 配 `username="u_alice"`：Step 1 (`AUTH`) 仅登录 1 次，复用 `u_alice` 的 `auth_token` 与 `SSO_TICKET`；Step 2 (`EXECUTION`) 执行 5 次生成 5 个独立 `conversation_id` 与 `GW_SID`；
+  2. 用例 6 配 `username="u_bob"`：因 `account_key_template` 哈希不同，独立走 Step 1 登录 + 独立 Step 2 建会话；
+  3. 用例 7 直接在 `request_variables` 配 `{"username": "u_vip", "auth_token": "tok_vip"}`：`skip_if` 命中跳过 Step 1（不污染/不写入 `AUTH` 缓存），直接用 `tok_vip` 跑 Step 2 建会话并写入主对话 `Cookie`；
+  4. 若某账号 `u_bob` 密码错误导致 Step 1 失败，只影响 `u_bob` 关联用例，绝不污染其他账号缓存；
+  5. 前端环境表单试跑/探活支持传入临时调试 `debug_variables`（如 `username`/`password`），无需修改环境变量即可验证整条 ToC 多步链与 Cookie 组装。
 
 ---
 
