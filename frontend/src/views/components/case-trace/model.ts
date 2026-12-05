@@ -11,8 +11,10 @@ import type {
   ExecutionDetail,
   JudgeResult,
   SelfCheckResult,
+  TelemetryTracks,
   TurnTrace,
 } from '../../../types'
+import { telemetryTracksOf } from './telemetry'
 
 /** 前端兜底通过线：只在执行记录与用例快照都没有阈值时使用（展示时需注明来源）。 */
 export const DEFAULT_PASS_LINE = 80
@@ -210,6 +212,8 @@ export interface TurnVM {
   hiddenContext: unknown[]
   selfCheck: boolean
   evidenceRows: number
+  /** ARCH-006：外部底座多轨调用链（PG 无列，冷盘解压后返回） */
+  telemetryTracks: TelemetryTracks
 }
 
 export interface SessionStats {
@@ -834,6 +838,7 @@ export function buildTraceModel(detail: ExecutionDetail | null): TraceModel {
       selfCheck:
         Boolean(selfCheck) && (single || (triggerIndex !== null && triggerIndex === turn.turn_index)),
       evidenceRows: evidence.length,
+      telemetryTracks: telemetryTracksOf(turn),
     }
   })
 
