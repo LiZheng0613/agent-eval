@@ -2,7 +2,7 @@
 doc_id: GUIDE-003
 title: 容器化发布方案与运维指南
 status: Accepted
-version: 1.1.0
+version: 1.2.0
 created: 2026-12-03
 updated: 2026-12-05
 scope: Deployment / Docker / Compose / Operations
@@ -17,7 +17,7 @@ scope: Deployment / Docker / Compose / Operations
 3. **企业生产发布（私有镜像仓库 / 外部托管库）**：只拉取版本化镜像，不触发本机构建；支持直连企业 RDS / Redis，启用只读根文件系统、能力裁剪与资源限额
 4. **内网隔离（Air-Gapped）交付**：构建机导出 `.tar.gz` + `.sha256` 校验包，目标机离线 `docker load` 发布
 
-> **发布基线**：数据库结构由一次性容器 `db-init` 执行 `alembic upgrade head` 自动同步；镜像版本由 `--version` / `APP_VERSION` 注入（示例 `v1.2.0`）。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后以退出码 `0` 自然退场。详细 RLS 与蓝绿架构见 [`ARCH-002`](../architecture/002-multi-tenant-and-container-architecture.md)。
+> **发布基线**：数据库结构由一次性容器 `db-init` 执行 `alembic upgrade head` 自动同步；镜像版本由 `--version` / `APP_VERSION` 注入（示例 `v1.2.0`）。生产发布采用 API 蓝绿切换 + QA/DEV Worker 并存软排空；旧 Worker 完成在途用例后以退出码 `0` 自然退场。底层基线：PostgreSQL 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Node 26 / Vite 8 / Tailwind CSS v4 / ECharts 6 / TypeScript 5.9。详细 RLS 与蓝绿架构见 [`ARCH-002`](../architecture/002-multi-tenant-and-container-architecture.md)，升级依据见 [`ARCH-005`](../architecture/005-stack-modernization-caching-and-worker-resilience.md)。
 
 ---
 
@@ -33,7 +33,7 @@ scope: Deployment / Docker / Compose / Operations
 │ Docker 内部桥接网络 (billing-qa / internal)                                  │
 │                                                                            │
 │  ┌───────────────────────────────────────┐                                 │
-│  │ frontend (nginx-unprivileged:1.27)    │  UID 101 · 仅暴露 :8080          │
+│  │ frontend (nginx-unprivileged:1.30)    │  UID 101 · 仅暴露 :8080          │
 │  │  • /             -> Vue 3 静态 SPA    │                                 │
 │  │  • /api/         -> api:8000 (WS)     │                                 │
 │  │  • /mcp          -> api:8000 (SSE)    │                                 │
@@ -42,7 +42,7 @@ scope: Deployment / Docker / Compose / Operations
 │                      │                                                     │
 │                      ▼                                                     │
 │  ┌───────────────────────────────────────┐     ┌────────────────────────┐  │
-│  │ api (python:3.12-slim)                │     │ db-init (一次性任务容器) │  │
+│  │ api (python:3.14-slim)                │     │ db-init (一次性任务容器) │  │
 │  │  • UID 10001 (billingqa 非 root)       │     │  • 建库 + alembic head │  │
 │  │  • uvicorn --workers ${API_WORKERS:-2} │     │  • 内置 Prompt / RBAC  │  │
 │  │  • GET /health (校验 DB + Redis)       │     │  • 完成后自动退出       │  │
@@ -50,7 +50,7 @@ scope: Deployment / Docker / Compose / Operations
 │            │                 │                             │               │
 │            ▼                 ▼                             ▼               │
 │  ┌──────────────────┐  ┌──────────────────┐                                │
-│  │ postgres:16      │  │ redis:7          │  (不暴露宿主机端口；支持切换    │
+│  │ postgres:18      │  │ valkey/valkey:9          │  (不暴露宿主机端口；支持切换    │
 │  │  volume: pg_data │  │  requirepass     │   为企业外部托管 PG / Redis)    │
 │  └──────────────────┘  └──────────────────┘                                │
 │                                                                            │
@@ -71,10 +71,10 @@ scope: Deployment / Docker / Compose / Operations
 
 | 路径 | 作用 |
 | --- | --- |
-| `backend/Dockerfile` | 后端多阶段构建（`python:3.12-slim`、依赖层缓存、非 root `billingqa`、内置 `/health` 健康检查） |
+| `backend/Dockerfile` | 后端多阶段构建（`python:3.14-slim`、依赖层缓存、非 root `billingqa`、内置 `/health` 健康检查） |
 | `backend/.dockerignore` | 排除 `.venv`、`.env`、测试与缓存，防止密钥泄漏与构建膨胀 |
 | `backend/docker-entrypoint.sh` | 统一入口：生产密钥前置校验、PostgreSQL 就绪等待、`api / worker / cron / init-db / init-demo / migrate / mock-*` 模式切换 |
-| `frontend/Dockerfile` | 前端多阶段构建（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 非 root 运行） |
+| `frontend/Dockerfile` | 前端多阶段构建（`node:26-alpine` 构建 + `nginxinc/nginx-unprivileged:1.30-alpine` 非 root 运行） |
 | `frontend/.dockerignore` | 排除 `node_modules`、`dist`、Playwright 产物 |
 | `frontend/nginx/default.conf.template` | SPA 回退、静态资源分层缓存、`/api/` WebSocket 透传、`/mcp` SSE 透传、安全响应头与 CSP |
 | `docker-compose.yml` | 标准全栈编排（`postgres` + `redis` + `db-init` + `api` + `worker-qa` + `worker-dev` + `cron` + `frontend`） |
@@ -110,6 +110,11 @@ python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(18))
 - `WEB_BIND_HOST` / `WEB_PORT`：前置宿主机 Nginx / LB 时保持 `127.0.0.1:8080`；直接对外提供服务时可调整为内网监听地址
 - `REGISTRATION_MODE`：账号自助注册模式，支持 `OPEN_NO_PROJECT`（默认，开放注册为无项目成员后在引导中心自助入项）、`INVITE_ONLY`（仅邀请码注册）或 `ADMIN_ONLY`（仅管理员建号）
 - `MCP_AUTH_TOKEN`：仅非生产环境的静态 Bearer 令牌；生产环境 `/mcp` 强制使用用户绑定型令牌（`PROJECT`/`USER`：`bqb_pat_*`，或超管专属 `GLOBAL`：`bqb_adm_*`），静态令牌会被忽略
+- `POSTGRES_IMAGE` / `CACHE_IMAGE`：默认 `postgres:18-alpine` / `valkey/valkey:9-alpine`；**PG 18+ 数据卷挂载点必须为 `/var/lib/postgresql`**（`docker-compose.yml` 已修正）
+- `POSTGRES_STATEMENT_CACHE_SIZE`：asyncpg prepared statement 缓存（默认 `100`；外接 PgBouncer 事务池时设 `0`）
+- `CACHE_ENABLED` / `CACHE_AUTHZ_TTL_SECONDS` / `CACHE_ASSET_TTL_SECONDS` / `CACHE_STATS_TTL_SECONDS`：精准只读缓存开关与 TTL；Valkey 断连自动 Fail-Open 回源 PG
+- `SLOT_LOSS_POLICY`：Valkey 可达但连续丢失并发槽位的策略（`WARN` 默认 / `YIELD` 严格限流）
+- `LOG_FORMAT=json`：容器生产默认单行结构化日志；`METRICS_ENABLED=true` 才挂载 `/metrics`（Nginx 已显式 403 阻断公网）
 
 > **重要**：`SECRET_KEY` 同时用于 JWT 签发与环境/模型密钥 Fernet 加密。首次上线后请妥善保管并纳入密钥管理，随意变更会导致已落库的加密环境变量和模型 Key 无法解密。
 
@@ -147,7 +152,7 @@ chmod +x deploy/scripts/*.sh
 - `deploy/dist/billing-qa-v1.0.0.tar.gz.sha256`
 - 仓库中的根 `docker-compose.yml`、`deploy/compose/` 与 `deploy/` 目录
 
-> 如需全栈完全离线，请同步在有网环境导出基础依赖镜像：`postgres:16-alpine`、`redis:7-alpine`。
+> 如需全栈完全离线，请同步在有网环境导出基础依赖镜像：`postgres:18-alpine`、`valkey/valkey:9-alpine`。
 
 ---
 
@@ -166,7 +171,7 @@ chmod +x deploy/scripts/*.sh
 3. 启动并等待 `postgres`、`redis` 健康；如为升级发版，自动先执行 `backup-db.sh backup`；
 4. 运行一次性 `db-init` 容器执行建库、Alembic 迁移与内置数据同步；
 5. 启动/切换蓝绿 `api`，再启动 QA/DEV Worker 并软排空旧 Worker；
-6. 启动 `cron` 与 `frontend`，轮询 `GET /health`，确认返回 `{"status":"ok","db":"up",...}` 后写入 `deploy/.release-history`。
+6. 启动 `cron` 与 `frontend`，轮询 `GET /health`（公开最小契约 `{"status":"ok","redis_mode":"redis"}`）与 `GET /health/ready`（PG + Valkey 就绪返回 200，SIGTERM 摘流/依赖断开返回 503）后写入 `deploy/.release-history`。
 
 ### 场景 B：生产发布（企业外部托管 PostgreSQL + Redis）
 
@@ -267,11 +272,33 @@ curl -fsS http://127.0.0.1:8080/health
 
 ---
 
-## 8. 向 Kubernetes 迁移说明
+## 8. 单机 Kubernetes 快速上云（极简基线）
 
-当前镜像与启动契约已按云原生无状态实践拆分，后续迁移到 Kubernetes 可直接复用同一套镜像：
+`deploy/k8s/base/` 提供**单节点即可一键拉起**的 Kustomize 清单（全部应用组 `replicas: 1`，不含 HPA/PDB/反亲和等重型多 AZ 编排）：
 
-- **Migration Job / Helm `pre-upgrade` Hook**：运行 `backend` 镜像，args 为 `["init-db"]`（或 `["migrate"]`）；
-- **Backend Deployment**：`api` 无状态，可按 `API_WORKERS` / 副本数扩展；`worker-qa` / `worker-dev` 用独立 Deployment，依赖共享 Redis 的用例级租约；`cron` 为单副本；探针指向 `GET /health`；
-- **Frontend Deployment**：无状态多副本，通过 `BACKEND_UPSTREAM` 指向 Backend Service（如 `billing-qa-backend:8000`），探针指向 `GET /nginx-health`；
-- **ConfigMap / Secret**：非敏感配置入 ConfigMap，`SECRET_KEY`、`DATABASE_URL`、`REDIS_URL`、`ADMIN_PASSWORD` 经 Secret / External Secrets 注入；`MCP_AUTH_TOKEN` 仅用于非生产开发环境，生产 MCP 令牌哈希存数据库。
+```bash
+# 1) 准备 Secret（替换全部 CHANGE_ME_* 占位）
+cp deploy/k8s/base/secret.example.yaml /tmp/bqb-secret.yaml
+kubectl apply -f /tmp/bqb-secret.yaml
+
+# 2) 可选：按集群实际存储类修改 PVC 或通过 overlay patch
+kubectl apply -k deploy/k8s/base
+
+# 3) 等待迁移 Job 与 Pod 就绪
+kubectl wait --for=condition=complete job/db-init --timeout=600s
+kubectl get pods -w
+```
+
+清单包含：
+
+- `statefulset-postgres.yaml`：`postgres:18-alpine`，数据卷挂载 `/var/lib/postgresql`；
+- `statefulset-valkey.yaml`：`valkey/valkey:9-alpine`，AOF 持久化 + 密码校验；
+- `job-db-init.yaml`：`alembic upgrade head` + 双角色初始化；
+- `deployment-api.yaml`：`/health/live` + `/health/ready` 探针、`preStop` 摘流、`terminationGracePeriodSeconds: 1300`；
+- `deployment-worker-qa.yaml` / `deployment-worker-dev.yaml` / `deployment-cron.yaml`：单副本、共享 `trace-data` PVC；
+- `deployment-frontend.yaml`：Nginx 1.30 非 root，`/metrics` 403 阻断；
+- `services.yaml` / `ingress.example.yaml`：ClusterIP 服务与 WS/MCP 长连接 Ingress 示例。
+
+安全基线：所有 Pod `runAsNonRoot: true`、容器 `readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`，并通过 `seccompProfile: RuntimeDefault`。
+
+> 现阶段仍坚持单机形态：本地/PVC `/data/traces` + 单实例 PostgreSQL 18 + 单实例 Valkey 9。对象存储（`S3_OBJECT`）、只读副本分流（`DATABASE_READ_URL`）、Valkey Sentinel/Cluster 与 KEDA/HPA 留待后续独立立项（见 ARCH-005 §6.3）。
