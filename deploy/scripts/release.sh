@@ -116,8 +116,12 @@ fi
 ensure_log_dirs() {
     local dir
     mkdir -p "${LOG_HOST_PATH}"
-    # 父目录必须可被容器内非 root 用户（10001/101）穿透；子目录仍保持私有。
-    chmod 0755 "${LOG_HOST_PATH}" 2>/dev/null || true
+    # 父目录需允许容器内后端用户（UID 10001）创建日志清理锁文件，同时保持可遍历。
+    chown 10001:10001 "${LOG_HOST_PATH}" 2>/dev/null || true
+    chmod 0775 "${LOG_HOST_PATH}" 2>/dev/null || true
+    touch "${LOG_HOST_PATH}/.log_cleanup.lock" 2>/dev/null || true
+    chown 10001:10001 "${LOG_HOST_PATH}/.log_cleanup.lock" 2>/dev/null || true
+    chmod 0664 "${LOG_HOST_PATH}/.log_cleanup.lock" 2>/dev/null || true
     for dir in api worker-qa worker-dev cron init-db; do
         mkdir -p "${LOG_HOST_PATH}/${dir}"
         # 后端容器以 UID/GID 10001 运行；非 root 执行时退化为可写权限，避免启动失败。

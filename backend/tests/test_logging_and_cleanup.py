@@ -633,8 +633,9 @@ def test_deploy_templates_include_unified_logging() -> None:
         encoding="utf-8"
     )
     assert "ensure_log_dirs()" in release
-    # 父目录需可穿透，避免容器内 UID 10001/101 无法写 /data/logs。
-    assert 'chmod 0755 "${LOG_HOST_PATH}"' in release
+    # 父目录需可穿透，且允许 UID 10001 创建日志清理锁。
+    assert 'chown 10001:10001 "${LOG_HOST_PATH}"' in release
+    assert '.log_cleanup.lock' in release
     assert 'LOG_SERVICE_NAME=api' in release
     assert 'LOG_SERVICE_NAME="${service_name}"' in release
     assert "${LOG_HOST_PATH}:/data/logs" in release
