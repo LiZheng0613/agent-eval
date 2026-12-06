@@ -4,7 +4,7 @@ title: 文档导航与编写规范
 status: Accepted
 version: 2.0.0
 created: 2026-12-03
-updated: 2026-12-05
+updated: 2026-12-06
 scope: Documentation / Architecture / Guides / Reference
 ---
 
@@ -22,7 +22,7 @@ scope: Documentation / Architecture / Guides / Reference
 | :--- | :--- | :--- | :--- |
 | `ARCH-001` | [`001-rbac-asset-governance-and-onboarding.md`](architecture/001-rbac-asset-governance-and-onboarding.md) | Proposed | **核心基准**：三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）、全平台 8 类资产统一协作流转与 7 大边界防护、数据可见性与漏洞治理、用户自助注册/项目引导/主管晋升、用户绑定与超管全局 MCP 令牌 |
 | `ARCH-002` | [`002-multi-tenant-and-container-architecture.md`](architecture/002-multi-tenant-and-container-architecture.md) | Accepted | PostgreSQL 事务级 RLS、Trace 冷热物理分治、五类进程容器化与零停机蓝绿发布（权限、资产协作与 MCP 令牌以 `ARCH-001` 为准） |
-| `ARCH-003` | [`003-mcp-integration.md`](architecture/003-mcp-integration.md) | Accepted | MCP Streamable HTTP 协议接入与 35 Tools / 9 Resources / 5 Prompts 编排（令牌权限以 `ARCH-001` 第 7 节为准） |
+| `ARCH-003` | [`003-mcp-integration.md`](architecture/003-mcp-integration.md) | Accepted | MCP Streamable HTTP 协议接入与 41 Tools / 11 Resources / 6 Prompts 编排（令牌权限以 `ARCH-001` 第 7 节为准） |
 | `ARCH-004` | [`004-data-retention-and-cleanup.md`](architecture/004-data-retention-and-cleanup.md) | Accepted | Trace（14 天）、执行记录与任务（30 天）及个人环境自动归档的保留期与异步清理架构 |
 | `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与轻量单机 K8s 快速上云基线（探针/摘流/JSON 日志/极简清单） |
 | `ARCH-006` | [`006-auth-pipeline-and-telemetry-extensibility.md`](architecture/006-auth-pipeline-and-telemetry-extensibility.md) | Proposed | 多步仿真鉴权链（每执行全隔离、不复用 Token）、双向 Cookie 注入与可插拔外部运行底座（`TelemetryProvider` SPI / 声明式采集器）调用链异步回填架构 |
@@ -43,6 +43,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `GUIDE-005` | [`005-demo-dataset.md`](guides/005-demo-dataset.md) | 内置电信计费问账演示数据集：Mock 服务、环境绑定、用例清单与历史任务构造 |
 | `GUIDE-006` | [`006-telemetry-provider-custom-guide.md`](guides/006-telemetry-provider-custom-guide.md) | 外部运行底座 Trace 回填定制：`GENERIC_HTTP` 声明式字段字典、Python SPI 插件模板、安全红线与录制样本单测 |
 | `GUIDE-007` | [`007-notification-channel-custom-guide.md`](guides/007-notification-channel-custom-guide.md) | 外部通知通道与订阅规则定制：`GENERIC_WEBHOOK` 配置字典、Python SPI 插件/事件/条件模板、WS + MCP 集成规范与安全红线 |
+| `GUIDE-008` | [`008-mcp-setup-and-subscription-guide.md`](guides/008-mcp-setup-and-subscription-guide.md) | MCP 接入配置与通知订阅实战指南：PAT 签发与 scope 组合、OpenCode / `mcpServers` JSON 配置、`manage_notifications` 订阅矩阵操控、`WS /api/v1/ws/notifications` 接入与 `confirm_token` 两阶段确认 |
 
 ---
 

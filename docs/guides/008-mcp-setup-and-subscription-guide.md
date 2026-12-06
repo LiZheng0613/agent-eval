@@ -1,0 +1,276 @@
+---
+doc_id: GUIDE-008
+title: MCP 接入配置与通知订阅实战指南
+status: Accepted
+version: 1.0.0
+created: 2026-12-06
+updated: 2026-12-06
+scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
+---
+
+# MCP 接入配置与通知订阅实战指南（GUIDE-008）
+
+> 本文面向平台使用者、AI 编码助手（OpenCode / Claude Code / Cursor）与外部小助手开发者，提供从 **MCP 令牌签发 → 客户端配置 → 实时/定时消息订阅 → 跨项目闭环处置** 的完整实操步骤。
+> 协议架构设计见 [`ARCH-003`](../architecture/003-mcp-integration.md) 与 [`ARCH-007`](../architecture/007-notification-subscriptions-and-agent-loop.md)；若需二次开发私有推送插件或自定义条件规则，另见 [`GUIDE-007`](007-notification-channel-custom-guide.md)。
+
+---
+
+## 1. 准备工作：签发用户绑定 MCP 令牌
+
+平台统一使用 **MCP Streamable HTTP**（`POST /mcp`）暴露 **41 Tools / 11 Resources / 6 Prompts**。生产环境强制使用绑定真实账号的个人访问令牌，所有操作均以签发者身份记录实时 RBAC 与审计日志。
+
+### 1.1 在界面签发令牌
+
+1. 登录平台后，点击右上角个人头像 / 导航栏中的 **「MCP 令牌」**（或进入个人中心 [`/me`](../../frontend/src/views/PersonalCenterView.vue)）。
+2. 点击新建令牌，按使用场景选择令牌类型（`token_scope`）：
+
+| 令牌类型 | 前缀 | 适用场景 | 项目切换能力 |
+| :--- | :--- | :--- | :--- |
+| **单项目令牌 (`PROJECT`)** | `bqb_pat_` | CI 流水线、单项目专属 Agent | 锁定创建时选定的 `project_id`，切项目会被拒绝 |
+| **个人多项目令牌 (`USER`)** | `bqb_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的项目 |
+| **超管全局令牌 (`GLOBAL`)** | `bqb_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨全平台与管理面 |
+
+3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天）与 **`scopes` 权限范围**（逗号分隔）。
+
+> 明文令牌仅在签发弹窗返回一次；签发后可直接点击 **「一键复制 `mcpServers` JSON」**，并妥善保存。
+
+### 1.2 推荐 `scopes` 组合
+
+平台对每次 MCP 调用均取 **「用户当前实时三层权限 ∩ 令牌 `scopes`」**，并在 `tools/list` 时自动隐藏当前令牌无权使用的工具：
+
+| 使用目的 | 推荐填写 `scopes` | 说明 |
+| :--- | :--- | :--- |
+| **只读收消息 + 消红点** | `notification:read` | 可见并调用 `get_my_context`、`list_notifications`、`manage_notifications`（只读 + `mark_read`/`mark_all_read`），同时可连 `WS /api/v1/ws/notifications` |
+| **消息收发 + 通过 MCP 改订阅规则** | `notification:read, notification:subscribe_self` | 额外允许修改本人通知总开关、更新订阅矩阵及测试外部通道 |
+| **日常质检排障 + 通知闭环** | `notification:read, dashboard:read, task:read, execution:read, case:read` | 收到失败通知后可拉取 `get_task_failures`、`get_execution_trace`、`get_case_detail` 做只读分析 |
+| **含用例晋级/流转审批闭环** | 在上一行基础上追加 `case_flow:pull, case_flow:promote_submit, case_flow:promote_approve` | 配合两阶段 `confirm_token` 完成人工确认后审批 |
+
+> 个人令牌（`PROJECT` / `USER`）会自动剥离平台用户/角色/运维/全局域治理接口访问权限（触发时返回 `403 MCP_PLATFORM_FORBIDDEN`）。
+
+---
+
+## 2. 客户端接入配置
+
+### 2.1 OpenCode 配置（`opencode.json`）
+
+参考仓库根目录 [`opencode.json`](../../opencode.json)，配置为远程 Streamable HTTP MCP 服务并附带 `Authorization` 请求头：
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "billing-qa": {
+      "type": "remote",
+      "url": "https://<你的平台地址>/mcp",
+      "enabled": true,
+      "headers": {
+        "Authorization": "Bearer bqb_pat_替换为你的令牌"
+      }
+    }
+  }
+}
+```
+
+> 本地开发若服务端显式开启 `MCP_ALLOW_DEV_BYPASS=true`（仅限非生产环境），可省略 `headers`。
+
+### 2.2 Claude Desktop / Cursor / 通用 `mcpServers` 客户端
+
+直接使用弹窗「一键复制 `mcpServers` JSON」生成的结构：
+
+```json
+{
+  "mcpServers": {
+    "billing-qa": {
+      "url": "https://<你的平台地址>/mcp",
+      "type": "http",
+      "headers": {
+        "Authorization": "Bearer bqb_pat_替换为你的令牌"
+      }
+    }
+  }
+}
+```
+
+### 2.3 首连自检与切换项目
+
+接入完成后，建议让 Agent 先调用一次只读自检工具：
+
+```text
+get_my_context()
+```
+
+返回结果包含当前用户基本信息、`token_scope`、`scopes` 以及可切换的项目列表 `projects`（每项含 `id`、`code`、`name`、`stage`、`domain_id`、`domain_code`、`role`）。后续调用业务工具时：
+
+- **使用 `USER` / `GLOBAL` 令牌**：在工具参数传入 `project_id=<id>` 或 `project_code="<code>"`（如 `get_dashboard_overview(project_code="billing-qa-dev")`）；
+- **使用 `PROJECT` 令牌**：默认锁定签发项目；若传入其他项目会触发 `MCP_PROJECT_LOCKED`。
+
+---
+
+## 3. 配置与管理消息订阅（个人中心 & MCP）
+
+平台通知系统遵循 **「个人中心可随时配置 + MCP 工具等价操控」** 原则：新用户默认开启 **站内收件箱（INBOX）** 与 **WebSocket 实时推送（WEBSOCKET）**；外部 Webhook 推送默认关闭，需按需开启并配置通道。
+
+### 3.1 方式一：Web 个人中心可视化配置
+
+访问前端 **`/me`**（个人中心）：
+1. **全局总开关**：独立控制 **站内通知 (`inbox_enabled`)**、**WebSocket 实时推送 (`websocket_enabled`)**、**外部通道推送 (`external_push_enabled`)** 以及免打扰时段（`quiet_hours`）。
+2. **订阅矩阵勾选**：按 6 大事件分类（批量任务 / 质量告警 / 用例流转 / L2 资产协作 / Telemetry 回填 / 平台运维与审计）逐行勾选 `INBOX`、`WEBSOCKET` 及自定义外部通道；可为每行指定作用域（全部有权限项目 `ALL_ACCESSIBLE` / 指定业务域 `DOMAIN` / 指定项目 `PROJECT` / 仅本人发起 `OWN_ONLY`）与条件阈值（如 `pass_rate_below`、`min_fail_count`、`levels`）。
+3. **外部通道管理**：可添加 `GENERIC_WEBHOOK`（或已注册的定制通道插件），填写 URL（保存即做 SSRF 白名单检查）、请求头 / Signing Secret / Bearer Token（Fernet 加密存储与 `***` 脱敏回显），并一键发送测试消息。
+
+### 3.2 方式二：通过 MCP 工具 `manage_notifications` 订阅与操控
+
+> 需令牌包含 `notification:read`；写操作（`update_preferences`、`upsert_matrix`、`test_channel`）需额外包含 `notification:subscribe_self`。
+
+#### Step 1：查看当前可用事件目录、通道类型与条件 Schema
+
+```json
+{
+  "tool": "manage_notifications",
+  "arguments": {
+    "action": "catalog"
+  }
+}
+```
+
+#### Step 2：查看或修改全局总开关
+
+```json
+{
+  "tool": "manage_notifications",
+  "arguments": {
+    "action": "update_preferences",
+    "payload": {
+      "inbox_enabled": true,
+      "websocket_enabled": true,
+      "external_push_enabled": false,
+      "quiet_hours": {
+        "enabled": true,
+        "start": "23:00",
+        "end": "08:00"
+      }
+    }
+  }
+}
+```
+
+#### Step 3：查询现有通道与已保存订阅矩阵
+
+```json
+{ "tool": "manage_notifications", "arguments": { "action": "list_channels" } }
+{ "tool": "manage_notifications", "arguments": { "action": "get_matrix" } }
+```
+
+#### Step 4：增量或全量更新订阅矩阵（`upsert_matrix`）
+
+- 推荐在仅追加/调整少数规则时设置 `"replace": false`（增量幂等更新，不会删掉未列出的已有行）；
+- 设置 `"replace": true` 时会以 `rows` **全量替换**当前用户的全部自定义订阅行。
+
+示例：仅订阅任务失败与通过率低于 `95%` 告警到 WebSocket，并通过 `CHANNEL #3` 推送：
+
+```json
+{
+  "tool": "manage_notifications",
+  "arguments": {
+    "action": "upsert_matrix",
+    "payload": {
+      "replace": false,
+      "rows": [
+        {
+          "target_kind": "WEBSOCKET",
+          "event_type": "task.failed",
+          "enabled": true,
+          "scope_type": "ALL_ACCESSIBLE"
+        },
+        {
+          "target_kind": "CHANNEL",
+          "channel_id": 3,
+          "event_type": "quality.pass_rate_drop",
+          "enabled": true,
+          "scope_type": "PROJECT",
+          "project_id": 12,
+          "condition_config": {
+            "pass_rate_below": 95.0,
+            "levels": ["warning", "error"]
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+> 若引用了不存在的 `channel_id`、`domain_id` 或 `project_id`，接口会明确返回 `422`。
+
+#### Step 5：拉取未读与回执已读
+
+```json
+{
+  "tool": "manage_notifications",
+  "arguments": {
+    "action": "inbox",
+    "unread_only": true,
+    "compact": true,
+    "limit": 20
+  }
+}
+```
+
+处理完告警后消除红点：
+
+```json
+{
+  "tool": "manage_notifications",
+  "arguments": {
+    "action": "mark_read",
+    "delivery_id": 1088
+  }
+}
+```
+
+亦可一次性全部已读：`manage_notifications(action="mark_all_read")`；或直接让 Agent 挂载只读资源 `billing-qa://me/inbox` 与 Prompt `triage_notification_alert`。
+
+---
+
+## 4. 实时接收推送：`WS /api/v1/ws/notifications` 接入协议
+
+如果希望外部 Agent / 小助手在无公网回调地址的前提下 **秒级收通知**，可使用同一枚具有 `notification:read` scope 的 `bqb_pat_*` 建立 WebSocket 长连接：
+
+1. **连接地址与鉴权**：
+   - `wss://<你的平台地址>/api/v1/ws/notifications?since_id=<上次收到的最大delivery_id>`
+   - 请求头携带：`Authorization: Bearer bqb_pat_...`
+2. **建连初始帧**：连接成功后先收到一条就绪帧，随后按 `since_id` 自动补推最多 200 条未读站内消息：
+   ```json
+   {
+     "type": "ready",
+     "data": { "user_id": 7, "unread_count": 3, "since_id": 1085 }
+   }
+   ```
+3. **事件推送帧（`notification.created`）**：消息体内包含 `agent_hint`（含 `project_id`、`project_code`、`resource_type`、`resource_id`、`suggested_tools`、`suggested_prompt`），Agent 可据此直接切换项目并调用对应 MCP 工具排查。
+4. **心跳与上行回执**：
+   - 服务端在 20 秒无事件时发送 `{"type": "ping", "timestamp": "..."}`；客户端可发送 `{"type": "ping"}` 获取 `pong`。
+   - 客户端处理完成后发送 `{"type": "ack", "delivery_id": 1088}` 即可标记已读，服务端会向该用户所有在线连接同步广播 `notification.read` 帧更新未读数。
+5. **异常关闭码**：
+   - `4401`：令牌失效、过期、被吊销或用户权限/状态不再有效（需停止无限重连并更换有效令牌）；
+   - `4403`：缺少 `notification:read` 权限或 `scope`。
+
+---
+
+## 5. 破坏性 / 审批动作的两阶段确认（`confirm_token`）
+
+通过 MCP 执行高风险动作（例如 `manage_case_flow(action="approve")`、`control_task(action="abort")`、`manage_ops_workers(action="drain")`、`manage_maintenance(action="execute_cleanup")`）时，平台内置两阶段保护：
+
+1. **第一阶段（预览）**：不传 `confirm_token` 调用工具，返回受影响对象摘要与一枚 120 秒有效的一次性 `confirm_token`（指纹严格绑定操作者、工具、动作、目标项目与参数摘要，**不可跨项目或篡改参数重放**）。
+2. **第二阶段（确认执行）**：Agent 将摘要展示给用户确认后，使用相同目标项目与参数附带 `confirm_token` 再次调用即可生效。
+
+---
+
+## 6. 常见问题排查
+
+| 错误码 / 现象 | 原因 | 处理方式 |
+| :--- | :--- | :--- |
+| `401 Unauthorized` | 令牌不存在、已过期或已吊销；或用户已停用 | 在个人中心「MCP 令牌」重新签发并更新客户端请求头 |
+| `403 MCP_PLATFORM_FORBIDDEN` | 使用 `PROJECT` / `USER` 令牌访问平台治理面 | 个人 PAT 仅允许项目内与本人自服务调用；管理面需超管签发 `GLOBAL`（`bqb_adm_`）令牌 |
+| `403 MCP_SCOPE_FORBIDDEN` | 令牌缺少当前工具或 action 所需 `scope` | 按 §1.2 检查是否缺少 `notification:read` / `notification:subscribe_self` 等 scope |
+| `MCP_PROJECT_LOCKED` | 使用 `PROJECT` 令牌却尝试传其他 `project_id` / `project_code` | 改用 `USER` 多项目令牌，或移除冲突的项目参数 |
+| `422`（保存矩阵时） | `rows` 引用了不存在或不属于本人的 `channel_id`、`domain_id`、`project_id` | 先用 `list_channels` / `get_my_context` 核对真实 ID 后重试 |
+| `WS close 4401 / 4403` | PAT 吊销或缺少 `notification:read` | 检查 PAT 有效期与 scope，勿对 `4401`/`4403` 死循环重试 |
