@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.services.grading.answer_grader import grade_answer
-from billing_qa.services.grading.mutants import (
+from agent_eval.services.grading.answer_grader import grade_answer
+from agent_eval.services.grading.mutants import (
     DEFAULT_CORRECT,
     DEFAULT_SNAPSHOT,
     MUTANTS,

@@ -1,4 +1,4 @@
-name: billing-qa
+name: agent-eval
 
 x-logging: &default-logging
   driver: json-file
@@ -8,7 +8,7 @@ x-logging: &default-logging
 
 x-backend-env: &backend-env
   TZ: ${TZ:-Asia/Shanghai}
-  APP_NAME: ${APP_NAME:-问账智能客服批量测试平台}
+  APP_NAME: ${APP_NAME:-企业级 AI Agent 自动化评测平台}
   APP_ENV: ${APP_ENV:-prod}
   DEBUG: ${DEBUG:-false}
   HOST: "0.0.0.0"
@@ -17,13 +17,13 @@ x-backend-env: &backend-env
   CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
   POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
-  POSTGRES_USER: ${POSTGRES_USER:-billingqa}
+  POSTGRES_USER: ${POSTGRES_USER:-agenteval}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
-  POSTGRES_DB: ${POSTGRES_DB:-batch_test}
+  POSTGRES_DB: ${POSTGRES_DB:-agent_eval}
   POSTGRES_MAINTENANCE_DB: ${POSTGRES_MAINTENANCE_DB:-postgres}
   # 迁移专用账号（表所有者）与运行时低权限账号（NOSUPERUSER NOBYPASSRLS）
   MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
-  DB_APP_USER: ${DB_APP_USER:-billingqa_app}
+  DB_APP_USER: ${DB_APP_USER:-agenteval_app}
   DB_APP_PASSWORD: ${DB_APP_PASSWORD:-}
   ENFORCE_RLS_RUNTIME_CHECK: ${ENFORCE_RLS_RUNTIME_CHECK:-true}
   # R2 FINAL-06 连接池预算：单进程峰值 = POOL_SIZE + MAX_OVERFLOW（默认 8 + 8 = 16）。
@@ -59,7 +59,7 @@ x-backend-env: &backend-env
   TRACE_INLINE_FALLBACK: ${TRACE_INLINE_FALLBACK:-true}
   DATABASE_URL: ${DATABASE_URL:-}
   REDIS_URL: "redis://:${REDIS_PASSWORD:-}@redis:6379/1"
-  REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-batchtest:}
+  REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-agenteval:}
   SECRET_KEY: ${SECRET_KEY:?请在 .env.docker 中设置强随机 SECRET_KEY}
   JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
   JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-720}
@@ -129,7 +129,7 @@ x-backend-env: &backend-env
 
 # 四角色共享的镜像、环境与卷；各服务仅覆盖 command / 角色 / 池类型。
 x-backend-service: &backend-service
-  image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+  image: ${IMAGE_REGISTRY:-agent-eval}/backend:${APP_VERSION:-latest}
   build:
     context: ./backend
     dockerfile: Dockerfile
@@ -144,7 +144,7 @@ x-backend-service: &backend-service
     <<: *backend-env
     WAIT_FOR_DB: "true"
     AUTO_MIGRATE: "false"
-    DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+    DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-agenteval_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent_eval}
   depends_on:
     postgres:
       condition: service_healthy
@@ -172,9 +172,9 @@ services:
     command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-300}"]
     environment:
       TZ: ${TZ:-Asia/Shanghai}
-      POSTGRES_USER: ${POSTGRES_USER:-billingqa}
+      POSTGRES_USER: ${POSTGRES_USER:-agenteval}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
-      POSTGRES_DB: ${POSTGRES_DB:-batch_test}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_eval}
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
     volumes:
       - pg_data:/var/lib/postgresql
@@ -213,7 +213,7 @@ services:
 
   # 一次性数据库初始化与 Alembic 迁移容器：升级完成后退出，API/Worker 再启动
   db-init:
-    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    image: ${IMAGE_REGISTRY:-agent-eval}/backend:${APP_VERSION:-latest}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -228,7 +228,7 @@ services:
       <<: *backend-env
       WAIT_FOR_DB: "true"
       LOG_SERVICE_NAME: init-db
-      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-billingqa}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agenteval}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent_eval}
     depends_on:
       postgres:
         condition: service_healthy
@@ -247,7 +247,7 @@ services:
       <<: *backend-env
       WAIT_FOR_DB: "true"
       AUTO_MIGRATE: "false"
-      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-agenteval_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent_eval}
       APP_ROLE: api
       LOG_SERVICE_NAME: api
       INLINE_WORKER_ENABLED: "false"
@@ -276,7 +276,7 @@ services:
       <<: *backend-env
       WAIT_FOR_DB: "true"
       AUTO_MIGRATE: "false"
-      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-agenteval_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent_eval}
       APP_ROLE: worker
       LOG_SERVICE_NAME: worker-qa
       WORKER_STAGE_FILTER: QA
@@ -302,7 +302,7 @@ services:
       <<: *backend-env
       WAIT_FOR_DB: "true"
       AUTO_MIGRATE: "false"
-      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-agenteval_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent_eval}
       APP_ROLE: worker
       LOG_SERVICE_NAME: worker-dev
       WORKER_STAGE_FILTER: DEV
@@ -327,7 +327,7 @@ services:
       <<: *backend-env
       WAIT_FOR_DB: "true"
       AUTO_MIGRATE: "false"
-      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
+      DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-agenteval_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent_eval}
       APP_ROLE: cron
       LOG_SERVICE_NAME: cron
       INLINE_WORKER_ENABLED: "false"
@@ -343,7 +343,7 @@ services:
       start_period: 20s
 
   frontend:
-    image: ${IMAGE_REGISTRY:-billing-qa}/frontend:${APP_VERSION:-latest}
+    image: ${IMAGE_REGISTRY:-agent-eval}/frontend:${APP_VERSION:-latest}
     build:
       context: ./frontend
       dockerfile: Dockerfile

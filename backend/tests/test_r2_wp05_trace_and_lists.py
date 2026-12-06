@@ -19,13 +19,13 @@ from typing import Any
 import pytest
 import zstandard as zstd
 
-from billing_qa.api.v1.serializers import task_to_out
-from billing_qa.core.config import settings
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
-from billing_qa.services.storage import hydrate as hydrate_module
-from billing_qa.services.storage.hydrate import hydrate_execution_records
-from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
+from agent_eval.api.v1.serializers import task_to_out
+from agent_eval.core.config import settings
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.task import BatchTask
+from agent_eval.services.storage import hydrate as hydrate_module
+from agent_eval.services.storage.hydrate import hydrate_execution_records
+from agent_eval.services.storage.trace_store import TraceStorageError, trace_store
 
 pytestmark = pytest.mark.asyncio
 
@@ -71,7 +71,7 @@ def test_trace_max_decompressed_bytes_default_is_64mb() -> None:
 
 
 def Settings_default_limit() -> int:
-    from billing_qa.core.config import Settings
+    from agent_eval.core.config import Settings
 
     return Settings.model_fields["trace_max_decompressed_bytes"].default  # type: ignore[attr-defined]
 
@@ -167,7 +167,7 @@ async def test_legacy_single_file_trace_remains_readable() -> None:
     path = trace_store.root / ref
     path.parent.mkdir(parents=True, exist_ok=True)
     legacy = {
-        "schema": "billing-qa/execution-trace",
+        "schema": "agent-eval/execution-trace",
         "schema_version": 1,
         "project_id": 4204,
         "execution_id": 13,
@@ -389,7 +389,7 @@ def test_task_to_out_omits_case_ids_for_list_but_keeps_total() -> None:
 
 
 def test_list_tasks_exposes_include_case_ids_defaulting_false() -> None:
-    from billing_qa.api.v1.tasks import list_tasks
+    from agent_eval.api.v1.tasks import list_tasks
 
     param = inspect.signature(list_tasks).parameters["include_case_ids"]
     default = param.default

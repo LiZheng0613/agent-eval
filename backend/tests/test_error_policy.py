@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.core.exceptions import TargetApiError, ValidationError
-from billing_qa.services.adapter.target_api import is_retryable_status
-from billing_qa.services.engine.error_policy import (
+from agent_eval.core.exceptions import TargetApiError, ValidationError
+from agent_eval.services.adapter.target_api import is_retryable_status
+from agent_eval.services.engine.error_policy import (
     ERROR_KIND_BUSINESS,
     ERROR_KIND_ENV,
     ERROR_KIND_LLM,
@@ -15,7 +15,7 @@ from billing_qa.services.engine.error_policy import (
     is_env_error,
     retry_delay,
 )
-from billing_qa.services.llm.client import LLMError
+from agent_eval.services.llm.client import LLMError
 
 
 @pytest.mark.parametrize(

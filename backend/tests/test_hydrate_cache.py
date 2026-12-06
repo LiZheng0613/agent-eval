@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from billing_qa.services.storage import hydrate as hydrate_module
-from billing_qa.services.storage.hydrate import hydrate_execution_records
+from agent_eval.services.storage import hydrate as hydrate_module
+from agent_eval.services.storage.hydrate import hydrate_execution_records
 
 pytestmark = pytest.mark.asyncio
 
@@ -89,7 +89,7 @@ async def test_different_refs_are_each_read_once(count_reads: list[tuple[int, st
 async def test_missing_trace_is_cached_and_degrades(
     monkeypatch: pytest.MonkeyPatch, count_reads: list[tuple[int, str]]
 ) -> None:
-    from billing_qa.services.storage.trace_store import TraceStorageError
+    from agent_eval.services.storage.trace_store import TraceStorageError
 
     async def failing_read(**_kwargs: Any) -> dict[str, Any]:
         count_reads.append((0, "missing"))
@@ -105,7 +105,7 @@ async def test_missing_trace_is_cached_and_degrades(
 async def test_single_detail_read_is_not_cached_across_requests(
     count_reads: list[tuple[int, str]],
 ) -> None:
-    from billing_qa.services.storage.hydrate import hydrate_execution_detail
+    from agent_eval.services.storage.hydrate import hydrate_execution_detail
 
     record = _record(7, "p7/x.json.zst", 1)
     await hydrate_execution_detail(_Db(), record, record.turns)  # type: ignore[arg-type]

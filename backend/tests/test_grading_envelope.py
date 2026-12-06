@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from billing_qa.schemas.case import AnswerEnvelope, FactAtom
-from billing_qa.services.grading.claims import rule_claims
-from billing_qa.services.grading.envelope import grade_envelope
+from agent_eval.schemas.case import AnswerEnvelope, FactAtom
+from agent_eval.services.grading.claims import rule_claims
+from agent_eval.services.grading.envelope import grade_envelope
 
 
 def _envelope(**kwargs) -> AnswerEnvelope:

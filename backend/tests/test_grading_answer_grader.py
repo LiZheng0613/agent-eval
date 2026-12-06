@@ -8,10 +8,10 @@ from typing import Any, Self
 
 import pytest
 
-from billing_qa.core.context import current_secret_values_var
-from billing_qa.services.grading.answer_grader import grade_answer
-from billing_qa.services.grading.diagnostics import build_diagnostics
-from billing_qa.services.grading.prompts import (
+from agent_eval.core.context import current_secret_values_var
+from agent_eval.services.grading.answer_grader import grade_answer
+from agent_eval.services.grading.diagnostics import build_diagnostics
+from agent_eval.services.grading.prompts import (
     BEHAVIOR_USER,
     CLAIM_EXTRACT_USER,
     CLARITY_USER,
@@ -217,11 +217,11 @@ async def test_all_must_degraded_with_unavailable_judge_is_unverified_grading() 
             return None
 
         async def chat(self, *args: object, **kwargs: object) -> None:
-            from billing_qa.services.llm.client import LLMError
+            from agent_eval.services.llm.client import LLMError
 
             raise LLMError("judge model down")
 
-    import billing_qa.services.grading.semantic as semantic_module
+    import agent_eval.services.grading.semantic as semantic_module
 
     original_client = semantic_module.LLMClient
     semantic_module.LLMClient = _FailingClient  # type: ignore[misc]
@@ -242,7 +242,7 @@ async def test_all_must_degraded_with_unavailable_judge_is_unverified_grading() 
             "max_retries": 0,
             "response_format_json": True,
         }
-        from billing_qa.services.llm.client import ModelContext
+        from agent_eval.services.llm.client import ModelContext
 
         records = [{"query": "服务态度如何？", "final_answer": "我们非常重视您的体验。"}]
         grading = await grade_answer(
@@ -282,8 +282,8 @@ async def test_pure_behavior_contract_without_must_facts_is_unaffected() -> None
 @pytest.mark.asyncio
 async def test_answer_contract_llm_prompts_redacted(monkeypatch) -> None:
     """claim / semantic / relevance 三类 Prompt 零明文，正常账单事实评分不受影响。"""
-    import billing_qa.services.grading.claims as claims_module
-    import billing_qa.services.grading.semantic as semantic_module
+    import agent_eval.services.grading.claims as claims_module
+    import agent_eval.services.grading.semantic as semantic_module
 
     runtime_token = "RUNTIME-CONTRACT-LLM-TOKEN-R6"
     static_secret = "STATIC-CONTRACT-LLM-SECRET-R6"

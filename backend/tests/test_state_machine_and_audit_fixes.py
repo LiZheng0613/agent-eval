@@ -16,51 +16,51 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Column, MetaData, String, Table, delete, select
 from sqlalchemy.dialects import postgresql
 
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import ControlStore, control_store
-from billing_qa.core.event_bus import EventBus
-from billing_qa.core.exceptions import ValidationError as AppValidationError
-from billing_qa.core.rate_limiter import QpsLimiter
-from billing_qa.core.search import keyword_condition
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.mcp.formatter import mask_payload
-from billing_qa.mcp.tools.admin import manage_maintenance
-from billing_qa.mcp.tools.dashboard import environment_comparison
-from billing_qa.models.enums import TaskRole, TaskScheduleType, TaskStatus, TemplateType
-from billing_qa.models.user import SysRole, SysUser
-from billing_qa.schemas.case import CaseUpdate, FactAtom, ResponseContract
-from billing_qa.schemas.environment import EnvironmentUpdate
-from billing_qa.schemas.model_config import ModelConfigUpdate
-from billing_qa.schemas.task import TaskScheduleUpdate
-from billing_qa.services.adapter.sse import SseResult, _merge_frame
-from billing_qa.services.auth.service import create_user
-from billing_qa.services.capability.executors.base import CapabilityExecutorError
-from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
-from billing_qa.services.capability.factory import build_executor
-from billing_qa.services.engine import metrics as metrics_mod
-from billing_qa.services.engine.context import resolve_template
-from billing_qa.services.engine.metrics import (
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import ControlStore, control_store
+from agent_eval.core.event_bus import EventBus
+from agent_eval.core.exceptions import ValidationError as AppValidationError
+from agent_eval.core.rate_limiter import QpsLimiter
+from agent_eval.core.search import keyword_condition
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.mcp.formatter import mask_payload
+from agent_eval.mcp.tools.admin import manage_maintenance
+from agent_eval.mcp.tools.dashboard import environment_comparison
+from agent_eval.models.enums import TaskRole, TaskScheduleType, TaskStatus, TemplateType
+from agent_eval.models.user import SysRole, SysUser
+from agent_eval.schemas.case import CaseUpdate, FactAtom, ResponseContract
+from agent_eval.schemas.environment import EnvironmentUpdate
+from agent_eval.schemas.model_config import ModelConfigUpdate
+from agent_eval.schemas.task import TaskScheduleUpdate
+from agent_eval.services.adapter.sse import SseResult, _merge_frame
+from agent_eval.services.auth.service import create_user
+from agent_eval.services.capability.executors.base import CapabilityExecutorError
+from agent_eval.services.capability.executors.cypher_tool import ensure_read_only
+from agent_eval.services.capability.factory import build_executor
+from agent_eval.services.engine import metrics as metrics_mod
+from agent_eval.services.engine.context import resolve_template
+from agent_eval.services.engine.metrics import (
     LatestExecutionSummary,
     build_distribution,
     compute_task_metrics,
 )
-from billing_qa.services.engine.scheduler import BatchScheduler
-from billing_qa.services.engine.state_machine import (
+from agent_eval.services.engine.scheduler import BatchScheduler
+from agent_eval.services.engine.state_machine import (
     is_chain_root_task,
     is_plan_task,
     is_run_task,
     resolve_case_retry_outcome,
     task_role_of,
 )
-from billing_qa.services.engine.task_state import available_actions
-from billing_qa.services.grading.answer_grader import grade_answer
-from billing_qa.services.grading.behavior import detect_behavior
-from billing_qa.services.grading.matchers import match_banned, match_fact
-from billing_qa.services.io.excel import export_cases_xlsx, parse_excel
-from billing_qa.services.io.execution_excel import cell_text, truncate_excerpt
-from billing_qa.services.llm.json_parser import parse_json_object
-from billing_qa.services.templating.engine import render_text
+from agent_eval.services.engine.task_state import available_actions
+from agent_eval.services.grading.answer_grader import grade_answer
+from agent_eval.services.grading.behavior import detect_behavior
+from agent_eval.services.grading.matchers import match_banned, match_fact
+from agent_eval.services.io.excel import export_cases_xlsx, parse_excel
+from agent_eval.services.io.execution_excel import cell_text, truncate_excerpt
+from agent_eval.services.llm.json_parser import parse_json_object
+from agent_eval.services.templating.engine import render_text
 
 
 # ---------------------------------------------------------------------- #
@@ -232,13 +232,13 @@ async def test_scheduler_plan_batch_active_and_step_down_local(
         control_state="ABORTED",
     )
     monkeypatch.setattr(
-        "billing_qa.services.engine.scheduler.SessionLocal",
+        "agent_eval.services.engine.scheduler.SessionLocal",
         lambda: _SessionCtx(normal_one_shot_plan),
     )
     assert await sched._plan_batch_active(types.SimpleNamespace(schedule_source_id=10)) is True
 
     monkeypatch.setattr(
-        "billing_qa.services.engine.scheduler.SessionLocal",
+        "agent_eval.services.engine.scheduler.SessionLocal",
         lambda: _SessionCtx(stopped_one_shot_plan),
     )
     assert await sched._plan_batch_active(types.SimpleNamespace(schedule_source_id=11)) is False
@@ -621,7 +621,7 @@ async def test_rbac_privilege_escalation_lock_and_logout_revocation() -> None:
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用，跳过 RBAC 集成测试")
 
-    from billing_qa.models.user import sys_user_role
+    from agent_eval.models.user import sys_user_role
 
     stamp = uuid.uuid4().hex[:6]
     created_user_ids: list[int] = []
@@ -914,8 +914,8 @@ async def test_closed_loop_api_invariants() -> None:
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用，跳过闭环 API 集成测试")
 
-    from billing_qa.models.candidate import CaseCandidate
-    from billing_qa.models.user import sys_user_role
+    from agent_eval.models.candidate import CaseCandidate
+    from agent_eval.models.user import sys_user_role
 
     stamp = uuid.uuid4().hex[:6]
     created_user_ids: list[int] = []

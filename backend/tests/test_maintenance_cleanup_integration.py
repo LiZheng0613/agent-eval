@@ -14,19 +14,19 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import delete, func, select, text
 
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
-from billing_qa.core.exceptions import ConflictError
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, current_project_id, open_bypass_session
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.maintenance import MaintenanceRun
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.workspace import Project
-from billing_qa.services.maintenance.cleanup import (
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import control_store
+from agent_eval.core.exceptions import ConflictError
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, current_project_id, open_bypass_session
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.maintenance import MaintenanceRun
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.workspace import Project
+from agent_eval.services.maintenance.cleanup import (
     CATEGORY_ENV_ARCHIVE,
     CATEGORY_EXECUTION,
     CATEGORY_TASK,
@@ -34,9 +34,9 @@ from billing_qa.services.maintenance.cleanup import (
     CLEANUP_LOCK_NAME,
     CleanupService,
 )
-from billing_qa.services.maintenance.dispatcher import CleanupDispatcher
-from billing_qa.services.maintenance.retention import RetentionPolicy
-from billing_qa.services.storage.trace_store import trace_store
+from agent_eval.services.maintenance.dispatcher import CleanupDispatcher
+from agent_eval.services.maintenance.retention import RetentionPolicy
+from agent_eval.services.storage.trace_store import trace_store
 
 pytestmark = pytest.mark.asyncio
 

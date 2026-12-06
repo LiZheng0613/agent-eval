@@ -93,7 +93,7 @@ turn_trace → judge_result → fact_result → execution_record → batch_task
 ### 3.1 模块划分
 
 ```text
-backend/billing_qa/services/maintenance/
+backend/agent_eval/services/maintenance/
 ├── retention.py       # 保留窗口解析与安全校验
 ├── cleanup.py         # 清理编排、批量删除、dry-run、统计
 └── dispatcher.py      # 后台定时调度（Redis 锁防重）
@@ -231,10 +231,10 @@ python scripts/cleanup_data.py --execute --category execution --category task
 
 代码位置：
 
-- `backend/billing_qa/core/config.py`
-- `backend/billing_qa/models/maintenance.py`
-- `backend/billing_qa/services/maintenance/`
-- `backend/billing_qa/api/v1/maintenance.py`
+- `backend/agent_eval/core/config.py`
+- `backend/agent_eval/models/maintenance.py`
+- `backend/agent_eval/services/maintenance/`
+- `backend/agent_eval/api/v1/maintenance.py`
 - `backend/scripts/cleanup_data.py`
 - `backend/tests/test_maintenance_retention.py`
 - `backend/tests/test_maintenance_cleanup_integration.py`

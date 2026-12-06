@@ -11,13 +11,13 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.db.session import open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.environment import Environment, EnvironmentVariable
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.user import SysAuditLog
-from billing_qa.models.workspace import Project
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.db.session import open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.environment import Environment, EnvironmentVariable
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.user import SysAuditLog
+from agent_eval.models.workspace import Project
 
 TOKEN = "leak-token-abc123"
 SSO = "leak-sso-abc123"

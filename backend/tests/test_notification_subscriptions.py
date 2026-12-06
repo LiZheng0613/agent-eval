@@ -10,22 +10,22 @@ import httpx
 import pytest
 from sqlalchemy import delete, func, select, text, update
 
-from billing_qa.core.context import user_context
-from billing_qa.core.crypto import decrypt_value
-from billing_qa.core.net_guard import SSRFBlockedError
-from billing_qa.core.security import hash_password
-from billing_qa.db.session import SessionLocal, open_bypass_session
-from billing_qa.models.notification import (
+from agent_eval.core.context import user_context
+from agent_eval.core.crypto import decrypt_value
+from agent_eval.core.net_guard import SSRFBlockedError
+from agent_eval.core.security import hash_password
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.notification import (
     NotificationChannel,
     NotificationDelivery,
     NotificationEvent,
     NotificationPreference,
     NotificationSubscription,
 )
-from billing_qa.models.user import SysRole, SysUser, sys_user_role
-from billing_qa.models.workspace import Project, ProjectMember
-from billing_qa.services.auth.seed import sync_auth_seed
-from billing_qa.services.notifications import (
+from agent_eval.models.user import SysRole, SysUser, sys_user_role
+from agent_eval.models.workspace import Project, ProjectMember
+from agent_eval.services.auth.seed import sync_auth_seed
+from agent_eval.services.notifications import (
     channel_catalog,
     condition_catalog,
     evaluate_conditions,
@@ -33,16 +33,16 @@ from billing_qa.services.notifications import (
     register_condition,
     register_notification_channel,
 )
-from billing_qa.services.notifications.channels.base import (
+from agent_eval.services.notifications.channels.base import (
     ChannelSendContext,
     ChannelSendResult,
 )
-from billing_qa.services.notifications.dispatcher import (
+from agent_eval.services.notifications.dispatcher import (
     _process_external,
     recipient_config,
 )
-from billing_qa.services.notifications.emitter import emit_notification_event
-from billing_qa.services.notifications.matcher import in_quiet_hours
+from agent_eval.services.notifications.emitter import emit_notification_event
+from agent_eval.services.notifications.matcher import in_quiet_hours
 
 pytestmark = [pytest.mark.postgres_rls]
 
@@ -144,7 +144,7 @@ async def _delivery_kinds(user_id: int, event_id: int) -> set[str]:
 # 1. 通道加密 / 掩码 / SSRF / HMAC
 # --------------------------------------------------------------------------- #
 def test_generic_webhook_encrypts_masks_and_blocks_ssrf() -> None:
-    from billing_qa.api.v1.notifications import (
+    from agent_eval.api.v1.notifications import (
         _encrypt_config,
         _mask_config,
         _merge_plain_config,
@@ -160,14 +160,14 @@ def test_generic_webhook_encrypts_masks_and_blocks_ssrf() -> None:
         {
             "url": "https://example.com/hook",
             "signing_secret": "s3cr3t",
-            "bearer_token": "bqb_token",
+            "bearer_token": "ae_token",
         },
         secret_keys,
     )
     assert "signing_secret" not in stored
     assert "bearer_token" not in stored
     assert decrypt_value(stored["signing_secret_encrypted"]) == "s3cr3t"
-    assert decrypt_value(stored["bearer_token_encrypted"]) == "bqb_token"
+    assert decrypt_value(stored["bearer_token_encrypted"]) == "ae_token"
 
     masked = _mask_config(stored, secret_keys)
     assert masked["signing_secret"] == "***"
@@ -185,7 +185,7 @@ def test_generic_webhook_encrypts_masks_and_blocks_ssrf() -> None:
 
 
 def test_generic_webhook_encrypts_nested_headers_and_url_query() -> None:
-    from billing_qa.api.v1.notifications import (
+    from agent_eval.api.v1.notifications import (
         _encrypt_config,
         _mask_config,
         _merge_plain_config,
@@ -234,7 +234,7 @@ def test_generic_webhook_encrypts_nested_headers_and_url_query() -> None:
 
 def test_mask_config_tolerates_corrupt_ciphertext_and_url_fragment() -> None:
     """N-03 / N-07：损坏密文不 500；fragment 与分号参数同样被识别并掩码。"""
-    from billing_qa.api.v1.notifications import (
+    from agent_eval.api.v1.notifications import (
         _encrypt_config,
         _mask_config,
         _secret_keys,
@@ -303,8 +303,8 @@ def test_generic_webhook_hmac_signature_and_template(monkeypatch) -> None:
 
     import asyncio
 
-    from billing_qa.services.notifications.channels import webhook as webhook_module
-    from billing_qa.services.notifications.channels.base import NotificationEventSnapshot
+    from agent_eval.services.notifications.channels import webhook as webhook_module
+    from agent_eval.services.notifications.channels.base import NotificationEventSnapshot
 
     async def _allow(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -320,9 +320,9 @@ def test_generic_webhook_hmac_signature_and_template(monkeypatch) -> None:
             category="TASK",
             level="error",
             title="回归失败",
-            message="项目 billing-qa 任务 #1 失败 6 条",
+            message="项目 ask-bill-qa 任务 #1 失败 6 条",
             project_id=12,
-            project_code="billing-qa",
+            project_code="ask-bill-qa",
             payload={"pass_rate": 88.0, "failed_count": 6},
         ),
         agent_hint={"project_id": 12, "suggested_tools": ["get_task_failures"]},
@@ -342,9 +342,9 @@ def test_generic_webhook_hmac_signature_and_template(monkeypatch) -> None:
     )
     result = asyncio.run(plugin.send(ctx))
     assert result.ok is True
-    assert "x-billingqa-signature" in captured["headers"]
-    assert captured["headers"]["x-billingqa-signature"].startswith("sha256=")
-    assert "x-billingqa-timestamp" in captured["headers"]
+    assert "x-agenteval-signature" in captured["headers"]
+    assert captured["headers"]["x-agenteval-signature"].startswith("sha256=")
+    assert "x-agenteval-timestamp" in captured["headers"]
     assert '"text"' in captured["body"]
     assert "12" in captured["body"]
 
@@ -566,7 +566,7 @@ async def test_user_owned_tables_rls_isolation() -> None:
             async with SessionLocal() as db:
                 # 低权限账号真实性断言：若用高权账号跑，本测试必须失败而非“假通过”。
                 current_user = await db.scalar(text("SELECT current_user"))
-                assert current_user == "billingqa_app"
+                assert current_user == "agenteval_app"
                 rows = (
                     await db.execute(
                         select(NotificationPreference.user_id).where(
@@ -672,7 +672,7 @@ async def test_user_owned_tables_rls_isolation() -> None:
             "notification_delivery",
         } <= set(policies)
         # WS ack 越权：A 不能把 B 的投递标记已读。
-        from billing_qa.api.v1.ws import _notification_ack
+        from agent_eval.api.v1.ws import _notification_ack
 
         await _notification_ack(int(a_id), int(delivery_b_id))
         async with open_bypass_session() as db:
@@ -686,7 +686,7 @@ async def test_user_owned_tables_rls_isolation() -> None:
 # 5. WebSocket 核心行为：since_id 补推 / ack / websocket_enabled 抑制
 # --------------------------------------------------------------------------- #
 async def test_ws_increment_ack_and_switch_suppression() -> None:
-    from billing_qa.api.v1.ws import (
+    from agent_eval.api.v1.ws import (
         _notification_ack,
         _notification_initial_frames,
         _notification_ws_enabled,
@@ -744,7 +744,7 @@ async def test_ws_increment_ack_and_switch_suppression() -> None:
 # 6. Outbox 指数退避与死信
 # --------------------------------------------------------------------------- #
 async def test_outbox_backoff_and_dead_letter(monkeypatch) -> None:
-    import billing_qa.services.notifications.dispatcher as dispatcher
+    import agent_eval.services.notifications.dispatcher as dispatcher
 
     class FailingChannel:
         channel_type = "GENERIC_WEBHOOK"
@@ -834,10 +834,10 @@ async def test_outbox_backoff_and_dead_letter(monkeypatch) -> None:
 def test_channel_save_stage_ssrf_and_no_redirect(monkeypatch) -> None:
     import asyncio
 
-    from billing_qa.api.v1.notifications import _validate_channel_config
-    from billing_qa.core.net_guard import SSRFBlockedError
-    from billing_qa.services.notifications.channels import webhook as webhook_module
-    from billing_qa.services.notifications.channels.base import NotificationEventSnapshot
+    from agent_eval.api.v1.notifications import _validate_channel_config
+    from agent_eval.core.net_guard import SSRFBlockedError
+    from agent_eval.services.notifications.channels import webhook as webhook_module
+    from agent_eval.services.notifications.channels.base import NotificationEventSnapshot
 
     plugin = get_notification_channel("GENERIC_WEBHOOK")
     assert plugin is not None
@@ -886,9 +886,9 @@ def test_channel_save_stage_ssrf_and_no_redirect(monkeypatch) -> None:
 
 
 async def test_disabled_user_and_revoked_permission_never_sent(monkeypatch) -> None:
-    import billing_qa.services.notifications.dispatcher as dispatcher
-    from billing_qa.models.user import SysUser, sys_user_role
-    from billing_qa.services.notifications.channels.base import ChannelSendResult
+    import agent_eval.services.notifications.dispatcher as dispatcher
+    from agent_eval.models.user import SysUser, sys_user_role
+    from agent_eval.services.notifications.channels.base import ChannelSendResult
 
     sent: list[int] = []
 
@@ -1001,8 +1001,8 @@ async def test_disabled_user_and_revoked_permission_never_sent(monkeypatch) -> N
 async def test_outbox_concurrent_claim_sends_once(monkeypatch) -> None:
     import asyncio
 
-    import billing_qa.services.notifications.dispatcher as dispatcher
-    from billing_qa.services.notifications.channels.base import ChannelSendResult
+    import agent_eval.services.notifications.dispatcher as dispatcher
+    from agent_eval.services.notifications.channels.base import ChannelSendResult
 
     sent: list[int] = []
 
@@ -1073,8 +1073,8 @@ async def test_dispatch_pending_events_claims_atomically(monkeypatch) -> None:
     """P1-08：两个并发 dispatch 只能展开同一 PENDING 事件一次。"""
     import asyncio
 
-    import billing_qa.services.notifications.matcher as matcher
-    from billing_qa.services.notifications.dispatcher import dispatch_pending_events
+    import agent_eval.services.notifications.matcher as matcher
+    from agent_eval.services.notifications.dispatcher import dispatch_pending_events
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1132,7 +1132,7 @@ async def test_dispatch_pending_events_claims_atomically(monkeypatch) -> None:
 
 async def test_realtime_publish_failure_retried_by_sweep(monkeypatch) -> None:
     """P2-07：WEBSOCKET 首次发布抛错后进入退避，sweep 到期重推成功。"""
-    import billing_qa.services.notifications.dispatcher as dispatcher
+    import agent_eval.services.notifications.dispatcher as dispatcher
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1200,7 +1200,7 @@ async def test_realtime_publish_atomic_claim_allows_single_publisher(monkeypatch
     """P3-2：同一 PENDING 实时投递被并发发布时只广播一次。"""
     import asyncio
 
-    import billing_qa.services.notifications.dispatcher as dispatcher
+    import agent_eval.services.notifications.dispatcher as dispatcher
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1260,7 +1260,7 @@ async def test_realtime_publish_atomic_claim_allows_single_publisher(monkeypatch
 
 async def test_outbox_lock_renewal_loss_stops_and_requeues(monkeypatch) -> None:
     """P3-1：外部投递循环续租失败时立即停止并把已认领记录回退为 FAILED。"""
-    import billing_qa.services.notifications.dispatcher as dispatcher
+    import agent_eval.services.notifications.dispatcher as dispatcher
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1356,7 +1356,7 @@ async def test_explicit_disable_suppresses_default_per_user() -> None:
 
 async def test_security_event_payload_masks_raw_ip() -> None:
     """N-06：安全事件通知载荷只保留脱敏网段 / 短哈希，不落原始 IP。"""
-    from billing_qa.services.auth.service import _sanitize_notification_payload
+    from agent_eval.services.auth.service import _sanitize_notification_payload
 
     payload = _sanitize_notification_payload(
         {"reason": "login_failed_lock", "ip": "10.20.30.40"}
@@ -1372,7 +1372,7 @@ async def test_security_event_payload_masks_raw_ip() -> None:
 
 
 def test_recipient_config_decrypts_encrypted_fields() -> None:
-    from billing_qa.core.crypto import encrypt_value
+    from agent_eval.core.crypto import encrypt_value
 
     config = recipient_config(
         {
@@ -1391,7 +1391,7 @@ async def test_matrix_upsert_replace_false_concurrent_is_idempotent() -> None:
     """N-09：并发 replace=false 提交同一订阅单元不得 500，最终只保留 1 行。"""
     import asyncio
 
-    from billing_qa.main import app
+    from agent_eval.main import app
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1447,7 +1447,7 @@ async def test_matrix_upsert_replace_true_concurrent_is_safe() -> None:
     """P3-4：并发 replace=true 全量保存不因 uq_notif_sub_cell 触发 500。"""
     import asyncio
 
-    from billing_qa.main import app
+    from agent_eval.main import app
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1506,7 +1506,7 @@ async def test_matrix_upsert_replace_true_concurrent_is_safe() -> None:
 
 async def test_matrix_upsert_invalid_scope_reference_returns_422() -> None:
     """P3-5：不存在的 domain_id 返回明确 422，而不是被唯一键幂等逻辑吞掉。"""
-    from billing_qa.main import app
+    from agent_eval.main import app
 
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
@@ -1551,7 +1551,7 @@ async def test_environment_publish_notification_failure_is_non_blocking(
     """P2：通知埋点异常绝不影响环境发布申请主流程。"""
     from types import SimpleNamespace
 
-    import billing_qa.api.v1.environments as environments_api
+    import agent_eval.api.v1.environments as environments_api
 
     class FakeDB:
         def __init__(self) -> None:
@@ -1578,7 +1578,7 @@ async def test_environment_publish_notification_failure_is_non_blocking(
 
     monkeypatch.setattr(environments_api, "_get_env", fake_get_env)
     monkeypatch.setattr(
-        "billing_qa.services.notifications.emitter.emit_notification_event",
+        "agent_eval.services.notifications.emitter.emit_notification_event",
         boom_emit,
     )
     user = SimpleNamespace(id=1, username="alice", token_id=None)
@@ -1591,8 +1591,8 @@ async def test_environment_publish_notification_failure_is_non_blocking(
 async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:
     import httpx
 
-    import billing_qa.api.v1.notifications as notifications_api
-    from billing_qa.main import app
+    import agent_eval.api.v1.notifications as notifications_api
+    from agent_eval.main import app
 
     async def _allow_url(*_args, **_kwargs) -> None:
         return None

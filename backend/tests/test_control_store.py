@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from billing_qa.core.control_store import ControlStore, control_store
+from agent_eval.core.control_store import ControlStore, control_store
 
 pytestmark = pytest.mark.asyncio
 
@@ -17,7 +17,7 @@ async def test_redis_lock_lifecycle() -> None:
     await control_store.connect()
     if not control_store.using_redis:
         pytest.skip("Redis 不可用，跳过 Redis 锁测试")
-    name = f"batchtest:pytest:lock:{uuid.uuid4().hex[:8]}"
+    name = f"agenteval:pytest:lock:{uuid.uuid4().hex[:8]}"
     try:
         assert await control_store.acquire_lock(name, "token-a", 60)
         # 已被 token-a 持有，其他 token 无法获取

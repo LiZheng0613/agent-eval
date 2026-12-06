@@ -24,10 +24,10 @@ usage() {
 
 选项:
   --tag <version>        镜像版本标签（默认取 git describe / 短 SHA）
-  --registry <prefix>    镜像仓库前缀（默认: billing-qa 或环境变量 IMAGE_REGISTRY）
+  --registry <prefix>    镜像仓库前缀（默认: agent-eval 或环境变量 IMAGE_REGISTRY）
   --platform <arch>      目标架构（例如 linux/amd64，可选）
   --push                 构建后推送至镜像仓库
-  --export <dir>         构建后导出离线交付包 (<dir>/billing-qa-<tag>.tar.gz + .sha256)
+  --export <dir>         构建后导出离线交付包 (<dir>/agent-eval-<tag>.tar.gz + .sha256)
   -h, --help             显示帮助
 EOF
 }
@@ -73,7 +73,7 @@ if [[ -f "${ENV_FILE}" ]]; then
     source "${ENV_FILE}"
     set +a
 fi
-REGISTRY="${REGISTRY:-${IMAGE_REGISTRY:-billing-qa}}"
+REGISTRY="${REGISTRY:-${IMAGE_REGISTRY:-agent-eval}}"
 TAG="${TAG:-${APP_VERSION:-}}"
 if [[ -z "${TAG}" ]]; then
     TAG="$(git -C "${ROOT_DIR}" describe --tags --exact-match 2>/dev/null || echo "sha-${VCS_REF}")"
@@ -117,7 +117,7 @@ fi
 
 if [[ -n "${EXPORT_DIR}" ]]; then
     mkdir -p "${EXPORT_DIR}"
-    BUNDLE="${EXPORT_DIR}/billing-qa-${TAG}.tar.gz"
+    BUNDLE="${EXPORT_DIR}/agent-eval-${TAG}.tar.gz"
     echo "[INFO] 导出离线镜像包: ${BUNDLE}"
     docker save "${BACKEND_IMAGE}" "${FRONTEND_IMAGE}" | gzip -c > "${BUNDLE}"
     if command -v sha256sum >/dev/null 2>&1; then

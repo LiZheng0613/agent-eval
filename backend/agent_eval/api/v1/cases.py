@@ -1,0 +1,2281 @@
+"""测试用例管理：CRUD、版本审计、Diff/回滚、导入导出、历史执行与对比。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import tempfile
+from copy import deepcopy
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload
+from starlette.background import BackgroundTask
+
+from agent_eval.api.v1.environments import assert_environment_access
+from agent_eval.api.v1.serializers import (
+    EXECUTION_ITEM_COLUMNS,
+    build_execution_detail,
+    case_to_out,
+)
+
+# 复用批次导出的行组装 / 文件名助手（tasks.py 不反向依赖本模块，无循环导入）
+from agent_eval.api.v1.tasks import (
+    _judge_notes,
+    _judge_payload,
+    _safe_filename_part,
+    _snapshot_value,
+    _turn_payload,
+)
+from agent_eval.core.asset_scope import resolve_l2_map_by_codes
+from agent_eval.core.authz import (
+    get_current_project,
+    is_platform_admin,
+    require_module_access,
+    require_permission,
+)
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser, ProjectInfo, current_project_stage_var
+from agent_eval.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
+from agent_eval.core.logging import get_logger
+from agent_eval.core.permissions import PermissionCode
+from agent_eval.core.search import json_array_keyword_condition, keyword_condition
+from agent_eval.core.security import get_current_operator, get_current_user
+from agent_eval.db.base import now
+from agent_eval.db.session import (
+    SessionLocal,
+    current_domain_id,
+    current_project_id,
+    get_db,
+    open_bypass_session,
+)
+from agent_eval.models.enums import (
+    CaseType,
+    ExecutionSource,
+    ExecutionStatus,
+    GradingMode,
+    ModelRole,
+    RevisionChangeType,
+    TemplateStrategy,
+    TemplateType,
+)
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.model_config import ModelConfig
+from agent_eval.models.prompt_template import PromptTemplate
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase, TestCaseRevision
+from agent_eval.models.user import SysAuditLog
+from agent_eval.schemas.case import (
+    CaseCreate,
+    CaseDebugRequest,
+    CaseExecutionItem,
+    CaseFreezeRequest,
+    CaseOut,
+    CaseReviewRequest,
+    CaseTierUpdate,
+    CaseTrend,
+    CaseUpdate,
+    DiffChange,
+    FactAtomView,
+    FactVerifyRequest,
+    ImportItemResult,
+    ImportResult,
+    ImportRowError,
+    RevisionDiff,
+    RevisionOut,
+    RollbackRequest,
+    RunCompare,
+    RunCompareSide,
+    TrendPoint,
+    normalize_request_variables,
+)
+from agent_eval.schemas.case_ai import CaseAIDraftRequest, CaseAIDraftResponse
+from agent_eval.schemas.common import MessageResponse, Page
+from agent_eval.schemas.task import ExecutionDetail
+from agent_eval.services.author import generate_case_drafts
+from agent_eval.services.engine.executor import CaseExecutor
+from agent_eval.services.facts import (
+    VERIFIED_STATUSES,
+    build_verified_ledger,
+    ensure_review_gate,
+    find_fact,
+    iter_envelope_facts,
+)
+from agent_eval.services.io.case_history_report import iter_case_history_jsonl
+from agent_eval.services.io.case_json import (
+    build_export_payload,
+    normalize_record,
+    parse_case_file,
+    resolve_references,
+)
+from agent_eval.services.io.excel import (
+    EXCEL_COLUMNS,
+    assert_import_row_count,
+    export_cases_xlsx,
+    parse_excel,
+)
+from agent_eval.services.io.execution_excel import (
+    bool_text,
+    case_status_label,
+    case_type_label,
+    enrich_result_rows,
+    error_kind_label,
+    format_datetime,
+    grading_mode_label,
+    manual_issue_type_label,
+    root_cause_label,
+    self_check_status_label,
+    source_label,
+    status_label,
+)
+from agent_eval.services.io.streaming_excel import write_case_history_workbook
+from agent_eval.services.revision.refs import refresh_template_refs
+from agent_eval.services.revision.snapshot import (
+    SNAPSHOT_FIELDS,
+    build_snapshot,
+    diff_snapshots,
+    summarize_changes,
+)
+
+router = APIRouter(
+    prefix="/cases",
+    tags=["测试用例"],
+    dependencies=[
+        Depends(get_current_project),
+        Depends(
+            require_module_access(
+                "case:read",
+                (
+                    "case:create",
+                    "case:update",
+                    "case:delete",
+                    "case:import",
+                    "case:review",
+                    "case:freeze",
+                    "case:rollback",
+                    "case:debug",
+                ),
+            )
+        )
+    ],
+)
+
+logger = get_logger(__name__)
+
+# 批量导入单文件体积上限（20 MB），防止超大上传撑爆内存
+_MAX_IMPORT_BYTES = 20 * 1024 * 1024
+
+# 已评审通过后修改这些字段会让旧评审结论失效，需要自动退回待评审
+_AUTO_RETURN_FIELDS = {
+    "grading_mode",
+    "input_type",
+    "as_of",
+    "query",
+    "expected_answer",
+    "expected_rules",
+    "turns",
+    "session_expected",
+    "user_goal",
+    "initial_query",
+    "max_turns",
+    "answer_envelope",
+    "response_contract",
+    "plan_spec",
+}
+
+
+def _enforce_case_workflow_rbac(
+    user: CurrentUser,
+    data: dict[str, Any],
+    *,
+    existing: TestCase | None = None,
+) -> None:
+    """防止绕过 /review 与 /freeze 接口直接写入评审结论、自审通过或篡改冻结版本。"""
+    if "review_status" in data and data["review_status"] is not None:
+        target_status = str(data["review_status"]).upper()
+        current_status = (
+            str(existing.review_status or "").upper() if existing is not None else None
+        )
+        if existing is None or target_status != current_status:
+            if (
+                target_status in {"APPROVED", "REJECTED"}
+                and PermissionCode.CASE_REVIEW.value not in user.permissions
+            ):
+                raise ForbiddenError("设置评审结论（APPROVED/REJECTED）需要 case:review 权限")
+            if (
+                target_status == "APPROVED"
+                and not is_platform_admin(user)
+                and (existing is None or existing.created_by == user.username)
+            ):
+                raise ForbiddenError("非系统管理员不能自审自己创建的用例")
+    if "dataset_version" in data and data["dataset_version"] is not None:
+        current_version = existing.dataset_version if existing is not None else None
+        if (
+            data["dataset_version"] != current_version
+            and PermissionCode.CASE_FREEZE.value not in user.permissions
+        ):
+            raise ForbiddenError("设置或修改数据集版本需要 case:freeze 权限")
+
+
+def _validate_merged_case(
+    case: TestCase,
+    merged: dict[str, Any],
+    updates: dict[str, Any],
+) -> None:
+    """用 CaseCreate 校验更新/导入合并后的完整用例不变量，并回写归一化结果。"""
+    candidate = {**merged, "code": case.code, "case_type": case.case_type}
+    try:
+        validated = CaseCreate.model_validate(candidate)
+    except PydanticValidationError as exc:
+        first = exc.errors()[0]
+        msg = first.get("msg") or str(exc)
+        raise ValidationError(f"用例字段校验失败: {msg}") from exc
+    normalized = validated.model_dump()
+    if "turns" in updates and normalized.get("turns") is not None:
+        updates["turns"] = normalized["turns"]
+        merged["turns"] = normalized["turns"]
+    # 风险等级升高为 HIGH 或切换至契约模式时，同步自动提升 NOT_REQUIRED -> PENDING
+    if (
+        normalized.get("review_status") == "PENDING"
+        and str(merged.get("review_status") or "").upper() == "NOT_REQUIRED"
+    ):
+        updates["review_status"] = "PENDING"
+        merged["review_status"] = "PENDING"
+
+
+# ---------------------------------------------------------------------- #
+# 基础工具
+# ---------------------------------------------------------------------- #
+async def _get_case(
+    db: AsyncSession,
+    case_id: int,
+    *,
+    include_deleted: bool = False,
+    for_update: bool = False,
+) -> TestCase:
+    if for_update:
+        stmt = select(TestCase).where(TestCase.id == case_id).with_for_update()
+        case = (await db.execute(stmt)).scalar_one_or_none()
+    else:
+        case = await db.get(TestCase, case_id)
+    if case is None or (case.deleted_at is not None and not include_deleted):
+        raise NotFoundError("测试用例不存在或已删除")
+    return case
+
+
+async def _ensure_case_exists(db: AsyncSession, case_id: int) -> None:
+    """存在性探针：分页/趋势等只判存在的端点避免整行加载大 JSON 列，同时严格排除软删除记录。"""
+    exists_id = await db.scalar(
+        select(TestCase.id).where(
+            TestCase.id == case_id, TestCase.deleted_at.is_(None)
+        )
+    )
+    if exists_id is None:
+        raise NotFoundError("测试用例不存在或已删除")
+
+
+async def _validate_references(
+    db: AsyncSession,
+    data: dict[str, Any],
+    *,
+    valid_env_ids: set[int] | None = None,
+    template_types: dict[int, str] | None = None,
+    model_roles: dict[int, str] | None = None,
+    user: CurrentUser | None = None,
+) -> None:
+    environment_id = data.get("environment_id")
+    if environment_id:
+        env_id = int(environment_id)
+        if valid_env_ids is not None:
+            if env_id not in valid_env_ids:
+                raise ValidationError("指定的执行环境不存在")
+        else:
+            env_exists = await db.scalar(select(Environment.id).where(Environment.id == env_id))
+            if env_exists is None:
+                raise ValidationError("指定的执行环境不存在")
+        if user is not None:
+            # 用例绑定环境与调试 / 执行走同一条归属校验：不得绑定他人 PERSONAL 环境
+            env = await db.get(Environment, env_id)
+            if env is None:
+                raise ValidationError("指定的执行环境不存在")
+            assert_environment_access(env, user)
+    simulator_id = data.get("simulator_template_id")
+    if simulator_id:
+        sim_id = int(simulator_id)
+        if template_types is not None:
+            if template_types.get(sim_id) != TemplateType.USER_SIMULATOR:
+                raise ValidationError("模拟器模板不存在或类型不匹配")
+        else:
+            template = await db.get(
+                PromptTemplate,
+                sim_id,
+                options=[noload(PromptTemplate.versions)],
+            )
+            if template is None or template.template_type != TemplateType.USER_SIMULATOR:
+                raise ValidationError("模拟器模板不存在或类型不匹配")
+    judge_id = data.get("judge_template_id")
+    if judge_id:
+        jdg_id = int(judge_id)
+        if template_types is not None:
+            if template_types.get(jdg_id) != TemplateType.LLM_JUDGE:
+                raise ValidationError("裁判模板不存在或类型不匹配")
+        else:
+            template = await db.get(
+                PromptTemplate,
+                jdg_id,
+                options=[noload(PromptTemplate.versions)],
+            )
+            if template is None or template.template_type != TemplateType.LLM_JUDGE:
+                raise ValidationError("裁判模板不存在或类型不匹配")
+    for model_id in data.get("judge_model_ids") or []:
+        mid = int(model_id)
+        if model_roles is not None:
+            if model_roles.get(mid) != ModelRole.JUDGE:
+                raise ValidationError(f"裁判模型 {model_id} 不存在或角色不匹配")
+        else:
+            model = await db.get(ModelConfig, mid)
+            if model is None or model.role != ModelRole.JUDGE:
+                raise ValidationError(f"裁判模型 {model_id} 不存在或角色不匹配")
+
+
+def _validate_strategy(data: dict[str, Any]) -> None:
+    for strategy_key, version_key, label in (
+        ("simulator_template_strategy", "simulator_template_version", "模拟器模板"),
+        ("judge_template_strategy", "judge_template_version", "裁判模板"),
+    ):
+        strategy = data.get(strategy_key)
+        if strategy == TemplateStrategy.PINNED and not data.get(version_key):
+            raise ValidationError(f"{label}选择 PINNED 策略时必须指定版本号")
+
+
+async def _add_revision(
+    db: AsyncSession,
+    case: TestCase,
+    change_type: str,
+    operator: str,
+    summary: str | None,
+) -> TestCaseRevision:
+    revision = TestCaseRevision(
+        case_id=case.id,
+        version=case.current_version,
+        change_type=change_type,
+        operator=operator,
+        summary=summary,
+        snapshot=build_snapshot(case),
+    )
+    db.add(revision)
+    return revision
+
+
+async def _commit_case_change(
+    db: AsyncSession, case: TestCase, operator: str, summary: str
+) -> CaseOut:
+    """保存一次可审计的用例变更（事实取证 / 评审 / 冻结）。"""
+    case.updated_by = operator
+    case.current_version += 1
+    await db.flush()
+    await _add_revision(db, case, RevisionChangeType.UPDATE, operator, summary)
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
+
+
+async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut]:
+    env_ids = {case.environment_id for case in cases if case.environment_id}
+    template_ids: set[int] = set()
+    for case in cases:
+        if case.simulator_template_id:
+            template_ids.add(case.simulator_template_id)
+        if case.judge_template_id:
+            template_ids.add(case.judge_template_id)
+    env_map: dict[int, str] = {}
+    if env_ids:
+        rows = (
+            await db.execute(select(Environment.id, Environment.name).where(Environment.id.in_(env_ids)))
+        ).all()
+        env_map = {row[0]: row[1] for row in rows}
+    template_map: dict[int, tuple[str | None, str | None]] = {}
+    if template_ids:
+        rows = (
+            await db.execute(
+                select(PromptTemplate.id, PromptTemplate.code, PromptTemplate.name).where(
+                    PromptTemplate.id.in_(template_ids)
+                )
+            )
+        ).all()
+        template_map = {row[0]: (row[1], row[2]) for row in rows}
+
+    def _template_info(template_id: int | None) -> tuple[str | None, str | None]:
+        return template_map.get(template_id or 0, (None, None))
+
+    enriched: list[CaseOut] = []
+    for case in cases:
+        simulator_code, simulator_name = _template_info(case.simulator_template_id)
+        judge_code, judge_name = _template_info(case.judge_template_id)
+        enriched.append(
+            case_to_out(
+                case,
+                env_name=env_map.get(case.environment_id or 0),
+                simulator_code=simulator_code,
+                judge_code=judge_code,
+                simulator_name=simulator_name,
+                judge_name=judge_name,
+            )
+        )
+    return enriched
+
+
+def _case_conditions(
+    *,
+    case_type: CaseType | None = None,
+    status: str | None = None,
+    tag: str | None = None,
+    environment_id: int | None = None,
+    grading_mode: GradingMode | None = None,
+    review_status: str | None = None,
+    keyword: str | None = None,
+) -> list[Any]:
+    """列表与导出共用的筛选条件，避免两处口径漂移。"""
+    conditions: list[Any] = [TestCase.deleted_at.is_(None)]
+    if case_type:
+        conditions.append(TestCase.case_type == case_type)
+    if status:
+        conditions.append(TestCase.status == status)
+    if environment_id:
+        conditions.append(TestCase.environment_id == environment_id)
+    if grading_mode:
+        conditions.append(TestCase.grading_mode == grading_mode)
+    if review_status:
+        conditions.append(TestCase.review_status == review_status)
+    keyword_clauses = [
+        clause
+        for clause in (
+            keyword_condition((TestCase.name, TestCase.code, TestCase.description), keyword),
+            json_array_keyword_condition(TestCase.tags, keyword),
+        )
+        if clause is not None
+    ]
+    if keyword_clauses:
+        conditions.append(or_(*keyword_clauses))
+    tag_filter = json_array_keyword_condition(TestCase.tags, tag)
+    if tag_filter is not None:
+        conditions.append(tag_filter)
+    return conditions
+
+
+# ---------------------------------------------------------------------- #
+# CRUD
+# ---------------------------------------------------------------------- #
+@router.get("", response_model=Page[CaseOut], summary="用例列表")
+async def list_cases(
+    case_type: CaseType | None = None,
+    status: str | None = None,
+    tag: str | None = Query(
+        default=None, description="用例标签模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
+    ),
+    environment_id: int | None = None,
+    grading_mode: GradingMode | None = None,
+    review_status: str | None = None,
+    keyword: str | None = Query(
+        default=None, description="搜索编号 / 名称 / 描述 / 标签（支持分号分隔多个关键词）"
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> Page[CaseOut]:
+    conditions = _case_conditions(
+        case_type=case_type,
+        status=status,
+        tag=tag,
+        environment_id=environment_id,
+        grading_mode=grading_mode,
+        review_status=review_status,
+        keyword=keyword,
+    )
+    total = (
+        await db.execute(select(func.count()).select_from(TestCase).where(*conditions))
+    ).scalar_one()
+    rows = (
+        await db.execute(
+            select(TestCase)
+            .where(*conditions)
+            .order_by(TestCase.updated_at.desc(), TestCase.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+    return Page[CaseOut](
+        items=await _enrich_cases(db, list(rows)),
+        total=int(total),
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "",
+    response_model=CaseOut,
+    summary="创建用例",
+    dependencies=[Depends(require_permission("case:create"))],
+)
+async def create_case(
+    payload: CaseCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> CaseOut:
+    operator = user.username
+    exists = (
+        await db.execute(select(TestCase.id).where(TestCase.code == payload.code))
+    ).scalar_one_or_none()
+    if exists:
+        raise ConflictError(f"用例编号 {payload.code} 已存在")
+    data = payload.model_dump()
+    _enforce_case_workflow_rbac(user, data)
+    await _validate_references(db, data, user=user)
+    _validate_strategy(data)
+    ensure_review_gate(data)
+    case = TestCase(**data)
+    case.current_version = 1
+    case.created_by = operator
+    case.updated_by = operator
+    case.case_tier = (
+        "QA_BASELINE" if current_project_stage_var.get() == "QA" else "DEV_WORKING"
+    )
+    db.add(case)
+    await db.flush()
+    await _add_revision(db, case, RevisionChangeType.CREATE, operator, "创建用例")
+    await refresh_template_refs(db)
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
+
+
+def _build_excel_rows(
+    cases: list[TestCase],
+    env_map: dict[int, str],
+    template_map: dict[int, str],
+    model_map: dict[int, str],
+) -> list[dict[str, Any]]:
+    """Excel 行：覆盖与 JSON 导出相同的业务字段，引用统一写编码。"""
+    rows: list[dict[str, Any]] = []
+    for case in cases:
+        item: dict[str, Any] = {
+            key: getattr(case, key, None)
+            for key, _ in EXCEL_COLUMNS
+            if key in TestCase.__table__.columns
+        }
+        item["environment_code"] = env_map.get(case.environment_id or 0)
+        item["simulator_template_code"] = template_map.get(case.simulator_template_id or 0)
+        item["judge_template_code"] = template_map.get(case.judge_template_id or 0)
+        item["tags"] = ",".join(case.tags or [])
+        item["judge_model_codes"] = [
+            model_map[int(model_id)]
+            for model_id in (case.judge_model_ids or [])
+            if int(model_id) in model_map
+        ]
+        rows.append(item)
+    return rows
+
+
+@router.get(
+    "/export",
+    summary="导出用例（JSON 版本化信封）",
+    dependencies=[Depends(require_permission("case:export"))],
+)
+async def export_cases(
+    format: str = Query(default="json", pattern="^(json|xlsx)$"),
+    case_type: CaseType | None = None,
+    status: str | None = None,
+    tag: str | None = Query(
+        default=None, description="用例标签模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
+    ),
+    environment_id: int | None = None,
+    grading_mode: GradingMode | None = None,
+    review_status: str | None = None,
+    keyword: str | None = Query(
+        default=None, description="搜索编号 / 名称 / 描述 / 标签（支持分号分隔多个关键词）"
+    ),
+    ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> Response:
+    conditions = _case_conditions(
+        case_type=case_type,
+        status=status,
+        tag=tag,
+        environment_id=environment_id,
+        grading_mode=grading_mode,
+        review_status=review_status,
+        keyword=keyword,
+    )
+    id_list: list[int] = []
+    if ids is not None and ids.strip():
+        parts = [item.strip() for item in ids.split(",") if item.strip()]
+        invalid = [item for item in parts if not (item.isascii() and item.isdigit()) or int(item) <= 0]
+        if invalid:
+            raise ValidationError(f"ids 参数包含非法编号: {', '.join(invalid[:5])}")
+        id_list = [int(item) for item in parts]
+        conditions.append(TestCase.id.in_(id_list))
+    cases = (
+        await db.execute(select(TestCase).where(*conditions).order_by(TestCase.id.asc()))
+    ).scalars().all()
+
+    # 导出只要解析本次选中用例实际引用的编码，不再整表加载环境 / 模板 / 模型。
+    env_ids = {case.environment_id for case in cases if case.environment_id}
+    template_ids: set[int] = set()
+    model_ids: set[int] = set()
+    for case in cases:
+        if case.simulator_template_id:
+            template_ids.add(int(case.simulator_template_id))
+        if case.judge_template_id:
+            template_ids.add(int(case.judge_template_id))
+        model_ids.update(int(model_id) for model_id in (case.judge_model_ids or []))
+
+    env_map: dict[int, str] = {}
+    if env_ids:
+        env_map = {
+            int(row[0]): str(row[1])
+            for row in (
+                await db.execute(
+                    select(Environment.id, Environment.code).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
+    template_map: dict[int, str] = {}
+    if template_ids:
+        template_map = {
+            int(row[0]): str(row[1])
+            for row in (
+                await db.execute(
+                    select(PromptTemplate.id, PromptTemplate.code).where(
+                        PromptTemplate.id.in_(template_ids)
+                    )
+                )
+            ).all()
+        }
+    model_map: dict[int, str] = {}
+    if model_ids:
+        model_map = {
+            int(row[0]): str(row[1])
+            for row in (
+                await db.execute(
+                    select(ModelConfig.id, ModelConfig.code).where(
+                        ModelConfig.id.in_(model_ids)
+                    )
+                )
+            ).all()
+        }
+
+    if format == "xlsx":
+        rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
+        content = await asyncio.to_thread(export_cases_xlsx, rows_for_xlsx)
+        return Response(
+            content=content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="test_cases.xlsx"'},
+        )
+
+    exported_at = now()
+    payload = build_export_payload(
+        cases,
+        env_map=env_map,
+        template_map=template_map,
+        model_map=model_map,
+        exported_by=operator,
+        exported_at=exported_at.isoformat(timespec="seconds"),
+        filters={
+            "case_type": case_type.value if case_type else None,
+            "status": status,
+            "tag": tag,
+            "environment_id": environment_id,
+            "grading_mode": grading_mode.value if grading_mode else None,
+            "review_status": review_status,
+            "keyword": keyword,
+            "ids": id_list or None,
+        },
+    )
+    body = await asyncio.to_thread(
+        json.dumps, payload, ensure_ascii=False, indent=2, default=str
+    )
+    filename = f"test_cases_{exported_at.strftime('%Y%m%d_%H%M')}.json"
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post(
+    "/import",
+    response_model=ImportResult,
+    summary="批量导入用例（JSON）",
+    dependencies=[Depends(require_permission("case:import"))],
+)
+async def import_cases(
+    file: UploadFile = File(...),
+    dry_run: bool = Query(default=False, description="只校验并预览，不写入数据库"),
+    on_conflict: Literal["upsert", "skip", "error"] = Query(
+        default="upsert", description="code 已存在时的处理策略"
+    ),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> ImportResult:
+    operator = user.username
+    raw = await file.read(_MAX_IMPORT_BYTES + 1)
+    if len(raw) > _MAX_IMPORT_BYTES:
+        raise ValidationError("导入文件大小不能超过 20MB")
+    filename = (file.filename or "").lower()
+    warnings: list[str] = []
+    if filename.endswith((".xlsx", ".xlsm")):
+        records = await asyncio.to_thread(parse_excel, raw)
+        warnings.append(
+            "已按 Excel 兼容模式导入；推荐使用 JSON 格式以获得版本化信封与逐条告警"
+        )
+    elif filename.endswith(".json"):
+        parsed = await asyncio.to_thread(parse_case_file, raw)
+        records = parsed.records
+        warnings.extend(parsed.warnings)
+    else:
+        raise ValidationError("仅支持 .json 文件（.xlsx 仅作兼容）")
+    # P2-05：无论 Excel 还是 JSON，单次导入行数封顶
+    assert_import_row_count(records)
+
+    # 只解析文件里实际出现的编码，避免导入时把环境 / 模板 / 模型整表拉进内存。
+    env_codes = {
+        str(record.get("environment_code")).strip()
+        for record in records
+        if record.get("environment_code")
+    }
+    template_codes = {
+        str(record.get(key)).strip()
+        for record in records
+        for key in ("simulator_template_code", "judge_template_code")
+        if record.get(key)
+    }
+    model_codes: set[str] = set()
+    for record in records:
+        codes = record.get("judge_model_codes")
+        if isinstance(codes, str):
+            model_codes.update(
+                part.strip()
+                for part in codes.replace("，", ",").split(",")
+                if part.strip()
+            )
+        elif isinstance(codes, (list, tuple, set)):
+            model_codes.update(str(item).strip() for item in codes if str(item).strip())
+
+    env_map: dict[str, int] = {}
+    valid_env_ids: set[int] = set()
+    if env_codes:
+        for env_id, code in (
+            await db.execute(
+                select(Environment.id, Environment.code).where(
+                    Environment.code.in_(env_codes)
+                )
+            )
+        ).all():
+            env_map[str(code)] = int(env_id)
+            valid_env_ids.add(int(env_id))
+    # 兼容直接按数字 ID 引用：收集文件里出现的显式 ID 并一次性预加载校验元数据
+    explicit_env_ids = {
+        int(rec["environment_id"])
+        for rec in records
+        if isinstance(rec.get("environment_id"), int) and rec["environment_id"] > 0
+    }
+    if explicit_env_ids - valid_env_ids:
+        valid_env_ids.update(
+            int(row_id)
+            for row_id in (
+                await db.execute(
+                    select(Environment.id).where(Environment.id.in_(explicit_env_ids))
+                )
+            ).scalars().all()
+        )
+
+    template_map: dict[str, int] = {}
+    template_types: dict[int, str] = {}
+    if template_codes:
+        resolved_templates = await resolve_l2_map_by_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        for code, template in resolved_templates.items():
+            tid = int(template.id)
+            template_map[str(code)] = tid
+            template_types[tid] = str(template.template_type)
+    explicit_tpl_ids = {
+        int(rec[field])
+        for rec in records
+        for field in ("simulator_template_id", "judge_template_id")
+        if isinstance(rec.get(field), int) and rec[field] > 0
+    }
+    if explicit_tpl_ids - set(template_types):
+        for tid, tpl_type in (
+            await db.execute(
+                select(PromptTemplate.id, PromptTemplate.template_type).where(
+                    PromptTemplate.id.in_(explicit_tpl_ids)
+                )
+            )
+        ).all():
+            template_types[int(tid)] = str(tpl_type)
+
+    model_map: dict[str, int] = {}
+    model_roles: dict[int, str] = {}
+    if model_codes:
+        resolved_models = await resolve_l2_map_by_codes(
+            db,
+            ModelConfig,
+            ModelConfig.code,
+            model_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        for code, model in resolved_models.items():
+            mid = int(model.id)
+            model_map[str(code)] = mid
+            model_roles[mid] = str(model.role)
+    explicit_model_ids = {
+        int(mid)
+        for rec in records
+        for mid in (rec.get("judge_model_ids") or [])
+        if isinstance(mid, int) and mid > 0
+    }
+    if explicit_model_ids - set(model_roles):
+        for mid, role in (
+            await db.execute(
+                select(ModelConfig.id, ModelConfig.role).where(
+                    ModelConfig.id.in_(explicit_model_ids)
+                )
+            )
+        ).all():
+            model_roles[int(mid)] = str(role)
+
+    # 一次性批量预加载已存在的用例，消除逐行查询 TestCase 的 N+1 瓶颈
+    file_codes = {
+        str(rec.get("code") or "").strip()
+        for rec in records
+        if str(rec.get("code") or "").strip()
+    }
+    existing_by_code: dict[str, TestCase] = {}
+    if file_codes:
+        existing_by_code = {
+            item.code: item
+            for item in (
+                await db.execute(select(TestCase).where(TestCase.code.in_(file_codes)))
+            ).scalars().all()
+        }
+
+    created = 0
+    updated = 0
+    skipped = 0
+    errors: list[ImportRowError] = []
+    items: list[ImportItemResult] = []
+    imported_ids: list[int] = []
+    seen_codes: set[str] = set()
+
+    for record in records:
+        row_no = int(record.get("__row__") or 0)
+        code: str | None = None
+        savepoint = await db.begin_nested()
+        try:
+            cleaned, row_warnings = normalize_record(record)
+            warnings.extend(row_warnings)
+            code = str(cleaned.get("code") or "").strip() or None
+
+            if code and code in seen_codes:
+                raise ValidationError(f"文件内用例编号重复: {code}")
+            if code:
+                seen_codes.add(code)
+
+            if not code:
+                raise ValidationError("缺少用例编号 code")
+            cleaned = resolve_references(
+                cleaned,
+                env_map=env_map,
+                template_map=template_map,
+                model_map=model_map,
+            )
+            cleaned.setdefault("status", "ACTIVE")
+            cleaned.setdefault("priority", "P1")
+            existing = existing_by_code.get(code)
+            if existing is None and code not in file_codes:
+                existing = (
+                    await db.execute(select(TestCase).where(TestCase.code == code))
+                ).scalar_one_or_none()
+            if existing is not None and existing.deleted_at is not None:
+                raise ConflictError(f"用例编号 {code} 已被已删除的历史用例占用，请更换编号")
+
+            if existing is None:
+                data = CaseCreate(**cleaned).model_dump()
+                _enforce_case_workflow_rbac(user, data)
+                await _validate_references(
+                    db,
+                    data,
+                    valid_env_ids=valid_env_ids,
+                    template_types=template_types,
+                    model_roles=model_roles,
+                    user=user,
+                )
+                _validate_strategy(data)
+                ensure_review_gate(data)
+                case = TestCase(**data)
+                case.current_version = 1
+                case.created_by = operator
+                case.updated_by = operator
+                if str(case.review_status).upper() == "APPROVED":
+                    case.reviewed_by = operator
+                db.add(case)
+                await db.flush()
+                await _add_revision(
+                    db, case, RevisionChangeType.IMPORT, operator, "批量导入创建"
+                )
+                await db.flush()
+                existing_by_code[code] = case
+                imported_ids.append(int(case.id))
+                created += 1
+                items.append(ImportItemResult(row=row_no, code=code, action="created"))
+            elif on_conflict == "skip":
+                skipped += 1
+                items.append(
+                    ImportItemResult(
+                        row=row_no, code=code, action="skipped", message="已存在，按策略跳过"
+                    )
+                )
+            elif on_conflict == "error":
+                raise ConflictError(f"用例编号 {code} 已存在")
+            else:
+                updates = (
+                    CaseUpdate(**{key: value for key, value in cleaned.items() if key != "code"})
+                    .model_dump(exclude_unset=True)
+                )
+                updates.pop("change_summary", None)
+                if not updates:
+                    skipped += 1
+                    items.append(
+                        ImportItemResult(
+                            row=row_no, code=code, action="skipped", message="没有可更新的字段"
+                        )
+                    )
+                    await savepoint.rollback()
+                    continue
+                _enforce_case_workflow_rbac(user, updates, existing=existing)
+                await _validate_references(
+                    db,
+                    updates,
+                    valid_env_ids=valid_env_ids,
+                    template_types=template_types,
+                    model_roles=model_roles,
+                    user=user,
+                )
+                merged = {field: getattr(existing, field) for field in SNAPSHOT_FIELDS}
+                merged.update(updates)
+                _validate_merged_case(existing, merged, updates)
+                _validate_strategy(merged)
+                content_changed = any(
+                    getattr(existing, field) != updates[field]
+                    for field in (_AUTO_RETURN_FIELDS & set(updates))
+                )
+                if (
+                    str(existing.review_status).upper() == "APPROVED"
+                    and content_changed
+                    and str(updates.get("review_status") or "APPROVED").upper() == "APPROVED"
+                ):
+                    updates["review_status"] = "PENDING"
+                    updates["reviewed_by"] = None
+                    merged["review_status"] = "PENDING"
+                ensure_review_gate(merged)
+                for key, value in updates.items():
+                    setattr(existing, key, value)
+                if (
+                    "review_status" in updates
+                    and str(existing.review_status).upper() == "APPROVED"
+                    and existing.reviewed_by is None
+                ):
+                    existing.reviewed_by = operator
+                elif (
+                    "review_status" in updates
+                    and str(existing.review_status).upper() != "APPROVED"
+                ):
+                    existing.reviewed_by = None
+                existing.updated_by = operator
+                existing.current_version += 1
+                await db.flush()
+                await _add_revision(
+                    db, existing, RevisionChangeType.IMPORT, operator, "批量导入更新"
+                )
+                await db.flush()
+                imported_ids.append(int(existing.id))
+                updated += 1
+                items.append(ImportItemResult(row=row_no, code=code, action="updated"))
+            await savepoint.commit()
+        except Exception as exc:
+            await savepoint.rollback()
+            message = (
+                str(exc)
+                if isinstance(exc, (ValidationError, ConflictError, ForbiddenError))
+                else f"{type(exc).__name__}: {exc}"
+            )
+            errors.append(ImportRowError(row=row_no, message=message))
+            items.append(
+                ImportItemResult(row=row_no, code=code, action="failed", message=message)
+            )
+
+    if dry_run:
+        # 预览模式：所有保存点已提交到外层事务，这里整体回滚，保证零副作用。
+        await db.rollback()
+    else:
+        await refresh_template_refs(db)
+        await db.commit()
+
+    return ImportResult(
+        total=len(records),
+        created=created,
+        updated=updated,
+        skipped=skipped,
+        failed=len(errors),
+        dry_run=dry_run,
+        on_conflict=on_conflict,
+        errors=errors,
+        items=items,
+        warnings=warnings,
+        case_ids=[] if dry_run else imported_ids,
+    )
+
+
+@router.post(
+    "/ai-draft",
+    response_model=CaseAIDraftResponse,
+    summary="AI 生成用例草稿（不落库，需人工确认）",
+    dependencies=[Depends(require_permission("case:create"))],
+)
+async def ai_draft_case(
+    payload: CaseAIDraftRequest,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> CaseAIDraftResponse:
+    if payload.mode == "EDIT" and not payload.base_case_id:
+        raise ValidationError("EDIT 模式必须提供 base_case_id")
+    response = await generate_case_drafts(db, payload)
+    # 生成审计：记录实际使用的模型与结果规模，便于事后复盘「哪次用了哪个模型」。
+    logger.info(
+        "AI 用例草稿生成：operator=%s mode=%s count=%s base_case_id=%s "
+        "model=%s(id=%s) drafts=%s elapsed_ms=%s",
+        operator,
+        payload.mode,
+        payload.count,
+        payload.base_case_id,
+        response.model_code,
+        response.model_id,
+        len(response.drafts),
+        response.elapsed_ms,
+    )
+    return response
+
+
+@router.get("/{case_id}", response_model=CaseOut, summary="用例详情")
+async def get_case(case_id: int, db: AsyncSession = Depends(get_db)) -> CaseOut:
+    case = await _get_case(db, case_id)
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
+
+
+# ---------------------------------------------------------------------- #
+# 事实取证、评审与冻结
+# ---------------------------------------------------------------------- #
+@router.get(
+    "/{case_id}/facts",
+    response_model=list[FactAtomView],
+    summary="用例事实与取证状态",
+)
+async def list_case_facts(
+    case_id: int, db: AsyncSession = Depends(get_db)
+) -> list[FactAtomView]:
+    case = await _get_case(db, case_id, include_deleted=True)
+    items: list[FactAtomView] = []
+    for section, fact in iter_envelope_facts(case.answer_envelope):
+        try:
+            items.append(FactAtomView(section=section, **fact))
+        except Exception:
+            continue
+    return items
+
+
+@router.post(
+    "/{case_id}/facts/{fact_id}/verify",
+    response_model=CaseOut,
+    summary="登记单条事实的取证结论",
+    dependencies=[Depends(require_permission("case:update"))],
+)
+async def verify_case_fact(
+    case_id: int,
+    fact_id: str,
+    payload: FactVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> CaseOut:
+    case = await _get_case(db, case_id)
+    if not case.answer_envelope:
+        raise ValidationError("该用例尚未配置答案包络，无法登记事实取证")
+    envelope = deepcopy(case.answer_envelope)
+    found = find_fact(envelope, fact_id)
+    if found is None:
+        raise NotFoundError(f"事实 {fact_id} 不存在")
+    _section, fact = found
+    fact["verification_status"] = payload.verification_status
+    if str(payload.verification_status).upper() == "PENDING":
+        # 退回待取证时清空旧结论，避免"待取证但仍显示已取证人与证据"。
+        fact["verified_by"] = None
+        fact["verified_at"] = None
+        fact["evidence_ref"] = None
+    else:
+        fact["verified_by"] = operator
+        fact["verified_at"] = now().isoformat(timespec="seconds")
+        if payload.evidence_ref is not None:
+            fact["evidence_ref"] = payload.evidence_ref
+    if payload.note is not None:
+        fact["verification_note"] = payload.note
+
+    case.answer_envelope = envelope
+    # 已评审通过的用例被撤销验证 / 标记冲突时，自动退回待评审，防止绕过闸门。
+    if (
+        str(case.review_status).upper() == "APPROVED"
+        and payload.verification_status not in VERIFIED_STATUSES
+    ):
+        case.review_status = "PENDING"
+        case.reviewed_by = None
+    return await _commit_case_change(
+        db,
+        case,
+        operator,
+        f"事实取证：{fact_id} → {payload.verification_status}",
+    )
+
+
+@router.post(
+    "/{case_id}/review",
+    response_model=CaseOut,
+    summary="评审用例",
+    dependencies=[Depends(require_permission("case:review"))],
+)
+async def review_case(
+    case_id: int,
+    payload: CaseReviewRequest,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> CaseOut:
+    operator = user.username
+    case = await _get_case(db, case_id)
+    review_status = str(payload.review_status).upper()
+    if (
+        review_status == "APPROVED"
+        and case.created_by
+        and case.created_by == operator
+        and not is_platform_admin(user)
+    ):
+        raise ForbiddenError("非系统管理员不能自审自己创建的用例")
+    note = (payload.note or "").strip()
+    if review_status == "REJECTED" and not note:
+        raise ValidationError("驳回必须填写原因，便于用例负责人整改与追溯")
+    gate_data = {
+        "review_status": review_status,
+        "grading_mode": case.grading_mode,
+        "answer_envelope": case.answer_envelope,
+    }
+    # 只有「评审通过」需要过事实闸门；驳回 / 退回待评审不做取证校验。
+    ensure_review_gate(gate_data)
+    case.review_status = review_status
+    case.reviewed_by = operator if review_status == "APPROVED" else None
+    summary = f"评审状态 → {review_status}"
+    if note:
+        summary += f"：{note}"
+    return await _commit_case_change(db, case, operator, summary)
+
+
+@router.post(
+    "/{case_id}/freeze",
+    response_model=CaseOut,
+    summary="冻结用例进数据集",
+    dependencies=[Depends(require_permission("case:freeze"))],
+)
+async def freeze_case(
+    case_id: int,
+    payload: CaseFreezeRequest,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> CaseOut:
+    case = await _get_case(db, case_id)
+    if str(case.review_status).upper() != "APPROVED":
+        raise ValidationError("冻结前必须先完成评审通过（APPROVED）")
+    ensure_review_gate(
+        {
+            "review_status": "APPROVED",
+            "grading_mode": case.grading_mode,
+            "answer_envelope": case.answer_envelope,
+        }
+    )
+    case.dataset_version = (
+        (payload.dataset_version or "").strip() or case.dataset_version or "v1"
+    )
+    case.status = "ACTIVE"
+    summary = f"冻结进数据集 {case.dataset_version}"
+    if payload.note:
+        summary += f"：{payload.note}"
+    return await _commit_case_change(db, case, operator, summary)
+
+
+@router.patch(
+    "/{case_id}/tier",
+    response_model=CaseOut,
+    summary="标记 QA 基准集 / 黄金集",
+    dependencies=[Depends(require_permission("case:tier_golden"))],
+)
+async def set_case_tier(
+    case_id: int,
+    payload: CaseTierUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> CaseOut:
+    if project.stage != "QA":
+        raise ValidationError("仅 QA 项目可以标记基准集 / 黄金集")
+    case = await _get_case(db, case_id)
+    previous = case.case_tier or "QA_BASELINE"
+    if previous == payload.tier:
+        enriched = await _enrich_cases(db, [case])
+        return enriched[0]
+    case.case_tier = payload.tier
+    case.updated_by = user.username
+    db.add(
+        SysAuditLog(
+            project_id=project.id,
+            actor_id=user.id,
+            actor_username=user.username,
+            action="case_promotion:tier_changed",
+            resource="test_case",
+            resource_id=str(case.id),
+            success=True,
+            detail={
+                "case_id": case.id,
+                "case_code": case.code,
+                "from": previous,
+                "to": payload.tier,
+            },
+        )
+    )
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
+
+
+@router.put(
+    "/{case_id}",
+    response_model=CaseOut,
+    summary="编辑用例（自动生成版本快照）",
+    dependencies=[Depends(require_permission("case:update"))],
+)
+async def update_case(
+    case_id: int,
+    payload: CaseUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> CaseOut:
+    operator = user.username
+    case = await _get_case(db, case_id, for_update=True)
+    updates = payload.model_dump(exclude_unset=True)
+    summary = updates.pop("change_summary", None)
+    if not updates:
+        enriched = await _enrich_cases(db, [case])
+        return enriched[0]
+    _enforce_case_workflow_rbac(user, updates, existing=case)
+    await _validate_references(db, updates, user=user)
+    merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
+    merged.update(updates)
+    _validate_merged_case(case, merged, updates)
+    _validate_strategy(merged)
+
+    # 先采旧快照，确保自动退回 review_status 的变化被版本 Diff 准确记录。
+    old_snapshot = build_snapshot(case)
+    previous_review_status = str(case.review_status or "").upper()
+
+    # 仅在契约/内容字段值真正发生变化时才自动退回待评审，避免仅改名称/标签/优先级也撤销审批。
+    content_changed = any(
+        getattr(case, field) != updates[field]
+        for field in (_AUTO_RETURN_FIELDS & set(updates))
+    )
+    if (
+        previous_review_status == "APPROVED"
+        and content_changed
+        and str(updates.get("review_status") or "APPROVED").upper() == "APPROVED"
+    ):
+        updates["review_status"] = "PENDING"
+        merged["review_status"] = "PENDING"
+        summary = (summary + "；" if summary else "") + "内容变更，评审结论自动退回待评审"
+    ensure_review_gate(merged)
+
+    for key, value in updates.items():
+        setattr(case, key, value)
+    next_review_status = str(case.review_status or "").upper()
+    if next_review_status != previous_review_status:
+        case.reviewed_by = operator if next_review_status == "APPROVED" else None
+    case.updated_by = operator
+    case.current_version += 1
+    new_snapshot = build_snapshot(case)
+    changes = diff_snapshots(old_snapshot, new_snapshot)
+    await db.flush()
+    await _add_revision(
+        db,
+        case,
+        RevisionChangeType.UPDATE,
+        operator,
+        summary or summarize_changes(changes),
+    )
+    await refresh_template_refs(db)
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
+
+
+@router.delete(
+    "/{case_id}",
+    response_model=MessageResponse,
+    summary="删除用例（软删除）",
+    dependencies=[Depends(require_permission("case:delete"))],
+)
+async def delete_case(
+    case_id: int,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> MessageResponse:
+    case = await _get_case(db, case_id)
+    case.deleted_at = now()
+    case.status = "DISABLED"
+    case.updated_by = operator
+    await refresh_template_refs(db)
+    await db.commit()
+    return MessageResponse(message=f"用例 {case.code} 已删除")
+
+
+# ---------------------------------------------------------------------- #
+# 变更审计
+# ---------------------------------------------------------------------- #
+@router.get(
+    "/{case_id}/revisions", response_model=list[RevisionOut], summary="用例修改记录"
+)
+async def list_revisions(
+    case_id: int,
+    include_snapshot: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> list[RevisionOut]:
+    await _ensure_case_exists(db, case_id)
+    # 默认不取 snapshot（完整用例配置快照，随编辑次数线性增大的 JSON 列），
+    # 只查 RevisionOut 的标量列；显式请求快照时才整行加载。
+    if not include_snapshot:
+        rows = (
+            await db.execute(
+                select(
+                    TestCaseRevision.id,
+                    TestCaseRevision.case_id,
+                    TestCaseRevision.version,
+                    TestCaseRevision.change_type,
+                    TestCaseRevision.operator,
+                    TestCaseRevision.summary,
+                    TestCaseRevision.created_at,
+                )
+                .where(TestCaseRevision.case_id == case_id)
+                .order_by(TestCaseRevision.version.desc())
+            )
+        ).all()
+        return [RevisionOut(**row._mapping) for row in rows]
+    rows = (
+        (
+            await db.execute(
+                select(TestCaseRevision)
+                .where(TestCaseRevision.case_id == case_id)
+                .order_by(TestCaseRevision.version.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    items: list[RevisionOut] = []
+    for row in rows:
+        item = RevisionOut.model_validate(row)
+        item.snapshot = row.snapshot
+        items.append(item)
+    return items
+
+
+@router.get(
+    "/{case_id}/revisions/diff", response_model=RevisionDiff, summary="版本字段级 Diff"
+)
+async def diff_revisions(
+    case_id: int,
+    from_version: int = Query(ge=1),
+    to_version: int = Query(ge=1),
+    db: AsyncSession = Depends(get_db),
+) -> RevisionDiff:
+    await _ensure_case_exists(db, case_id)
+    rows = (
+        await db.execute(
+            select(TestCaseRevision).where(
+                TestCaseRevision.case_id == case_id,
+                TestCaseRevision.version.in_([from_version, to_version]),
+            )
+        )
+    ).scalars().all()
+    mapping = {row.version: row for row in rows}
+    left = mapping.get(from_version)
+    right = mapping.get(to_version)
+    if left is None or right is None:
+        raise NotFoundError("指定版本快照不存在")
+    changes = diff_snapshots(left.snapshot, right.snapshot)
+    return RevisionDiff(
+        case_id=case_id,
+        from_version=from_version,
+        to_version=to_version,
+        changes=[DiffChange(**item) for item in changes],
+        total=len(changes),
+    )
+
+
+@router.post(
+    "/{case_id}/rollback",
+    response_model=CaseOut,
+    summary="回滚至指定版本",
+    dependencies=[Depends(require_permission("case:rollback"))],
+)
+async def rollback_case(
+    case_id: int,
+    payload: RollbackRequest,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
+) -> CaseOut:
+    case = await _get_case(db, case_id, for_update=True)
+    target = (
+        await db.execute(
+            select(TestCaseRevision).where(
+                TestCaseRevision.case_id == case_id,
+                TestCaseRevision.version == payload.version,
+            )
+        )
+    ).scalar_one_or_none()
+    if target is None:
+        raise NotFoundError(f"版本 v{payload.version} 不存在")
+    snapshot = target.snapshot or {}
+    await _validate_references(db, snapshot, user=user)
+    _validate_strategy(snapshot)
+    # 治理字段（review_status / dataset_version）不随回滚覆盖，防止绕过评审与冻结权限；
+    # 若回滚改变了已审批用例的内容字段，自动退回待评审并清空评审人。
+    governance_fields = {"review_status", "dataset_version"}
+    content_changed = False
+    for field in SNAPSHOT_FIELDS:
+        if field in governance_fields or field not in snapshot:
+            continue
+        value = snapshot[field]
+        if field == "request_variables":
+            # 历史版本可能把数字存成 JSON number，回滚时统一转回字符串。
+            value = normalize_request_variables(value)
+        if field in _AUTO_RETURN_FIELDS and getattr(case, field) != value:
+            content_changed = True
+        setattr(case, field, value)
+    if content_changed and str(case.review_status or "").upper() == "APPROVED":
+        case.review_status = "PENDING"
+        case.reviewed_by = None
+    case.updated_by = operator
+    case.current_version += 1
+    await db.flush()
+    await _add_revision(
+        db,
+        case,
+        RevisionChangeType.ROLLBACK,
+        operator,
+        payload.summary or f"回滚至 v{payload.version}",
+    )
+    await refresh_template_refs(db)
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
+
+
+# ---------------------------------------------------------------------- #
+# 历史执行与趋势
+# ---------------------------------------------------------------------- #
+@router.get(
+    "/{case_id}/executions",
+    response_model=Page[CaseExecutionItem],
+    summary="用例历史执行记录",
+)
+async def case_executions(
+    case_id: int,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> Page[CaseExecutionItem]:
+    await _ensure_case_exists(db, case_id)
+    conditions = [ExecutionRecord.case_id == case_id]
+    if status:
+        conditions.append(ExecutionRecord.status == status)
+    total = (
+        await db.execute(select(func.count()).select_from(ExecutionRecord).where(*conditions))
+    ).scalar_one()
+    # 列表序列化只用标量列 + self_check（取自检状态）；按列裁剪避免整行
+    # 加载 case_snapshot / judge_result 等大 JSON 列。
+    rows = (
+        await db.execute(
+            select(
+                *EXECUTION_ITEM_COLUMNS,
+                BatchTask.name.label("task_name"),
+                ExecutionRecord.self_check,
+            )
+            .outerjoin(BatchTask, BatchTask.id == ExecutionRecord.task_id)
+            .where(*conditions)
+            .order_by(ExecutionRecord.started_at.desc(), ExecutionRecord.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    items: list[CaseExecutionItem] = []
+    for row in rows:
+        self_check = row.self_check if isinstance(row.self_check, dict) else None
+        items.append(
+            CaseExecutionItem(
+                id=row.id,
+                task_id=row.task_id,
+                task_name=row.task_name,
+                source=row.source,
+                status=row.status,
+                attempt_no=row.attempt_no,
+                error_kind=row.error_kind,
+                pass_flag=row.pass_flag,
+                total_score=row.total_score,
+                case_version=row.case_version,
+                turns_used=row.turns_used,
+                latency_ms=row.latency_ms,
+                ttft_ms=row.ttft_ms,
+                started_at=row.started_at,
+                finished_at=row.finished_at,
+                self_check_status=(
+                    str(self_check.get("status"))
+                    if self_check and self_check.get("status")
+                    else None
+                ),
+                manual_issue_type=row.manual_issue_type,
+                manual_root_cause=row.manual_root_cause,
+                marked_at=row.marked_at,
+            )
+        )
+    return Page[CaseExecutionItem](
+        items=items, total=int(total), page=page, page_size=page_size
+    )
+
+
+@router.get("/{case_id}/trend", response_model=CaseTrend, summary="用例近 20 次执行趋势")
+async def case_trend(case_id: int, db: AsyncSession = Depends(get_db)) -> CaseTrend:
+    await _ensure_case_exists(db, case_id)
+    # 趋势点只用 7 个标量列，按列裁剪避免整行加载大 JSON 列。
+    rows = (
+        await db.execute(
+            select(
+                ExecutionRecord.id,
+                ExecutionRecord.started_at,
+                ExecutionRecord.total_score,
+                ExecutionRecord.latency_ms,
+                ExecutionRecord.status,
+                ExecutionRecord.pass_flag,
+                ExecutionRecord.turns_used,
+            )
+            .where(
+                ExecutionRecord.case_id == case_id,
+                # 草稿试跑只是调试实验，不纳入用例质量趋势
+                ExecutionRecord.source != ExecutionSource.SANDBOX,
+            )
+            .order_by(ExecutionRecord.id.desc())
+            .limit(20)
+        )
+    ).all()
+    ordered = list(reversed(rows))
+    points = [
+        TrendPoint(
+            execution_id=record.id,
+            started_at=record.started_at,
+            total_score=record.total_score,
+            latency_ms=record.latency_ms,
+            status=record.status,
+            pass_flag=record.pass_flag,
+            turns_used=record.turns_used,
+        )
+        for record in ordered
+    ]
+    scored = [record for record in ordered if record.pass_flag is not None]
+    pass_rate = (
+        round(sum(1 for record in scored if record.pass_flag) / len(scored) * 100, 2)
+        if scored
+        else 0.0
+    )
+    scores = [float(record.total_score) for record in ordered if record.total_score is not None]
+    latencies = [float(record.latency_ms) for record in ordered if record.latency_ms is not None]
+    flaky = len(scored) >= 3 and 0 < pass_rate < 100
+    return CaseTrend(
+        case_id=case_id,
+        points=points,
+        pass_rate=pass_rate,
+        avg_score=round(sum(scores) / len(scores), 2) if scores else 0.0,
+        avg_latency_ms=round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+        flaky=flaky,
+    )
+
+
+@router.get("/compare/runs", response_model=RunCompare, summary="两次历史执行横向对比")
+async def compare_runs(
+    run_a: int = Query(description="基线执行 id"),
+    run_b: int = Query(description="对比执行 id"),
+    db: AsyncSession = Depends(get_db),
+) -> RunCompare:
+    records = (
+        await db.execute(
+            select(ExecutionRecord).where(ExecutionRecord.id.in_([run_a, run_b]))
+        )
+    ).scalars().all()
+    mapping = {record.id: record for record in records}
+    left = mapping.get(run_a)
+    right = mapping.get(run_b)
+    if left is None or right is None:
+        raise NotFoundError("执行记录不存在")
+    if left.case_id != right.case_id:
+        raise ValidationError("只能对比同一条用例的执行记录")
+
+    def _side(record: ExecutionRecord) -> RunCompareSide:
+        last_turn = record.turns[-1] if record.turns else None
+        sql = next(
+            (turn.generated_sql for turn in reversed(record.turns) if turn.generated_sql), None
+        )
+        return RunCompareSide(
+            execution_id=record.id,
+            case_version=record.case_version,
+            status=record.status,
+            total_score=record.total_score,
+            pass_flag=record.pass_flag,
+            started_at=record.started_at,
+            final_answer=last_turn.final_answer if last_turn else None,
+            generated_sql=sql,
+            raw_db_data=last_turn.raw_db_data if last_turn else None,
+            judge_reason=(record.judge_result or {}).get("reason"),
+            turns=[
+                {
+                    "turn_index": turn.turn_index,
+                    "query": turn.query,
+                    "final_answer": turn.final_answer,
+                    "generated_sql": turn.generated_sql,
+                    "raw_db_data": turn.raw_db_data,
+                    "rule_check": turn.rule_check,
+                }
+                for turn in record.turns
+            ],
+        )
+
+    left_side = _side(left)
+    right_side = _side(right)
+    diffs: list[DiffChange] = []
+
+    def _cmp(path: str, label: str, old: Any, new: Any) -> None:
+        if old != new:
+            if old is None:
+                change_type = "added"
+            elif new is None:
+                change_type = "removed"
+            else:
+                change_type = "modified"
+            diffs.append(
+                DiffChange(
+                    path=path,
+                    label=label,
+                    old=old,
+                    new=new,
+                    change_type=change_type,
+                )
+            )
+
+    _cmp("case_version", "用例版本", left_side.case_version, right_side.case_version)
+    _cmp("status", "执行状态", left_side.status, right_side.status)
+    _cmp("total_score", "总分", left_side.total_score, right_side.total_score)
+    _cmp("final_answer", "最终回复", left_side.final_answer, right_side.final_answer)
+    _cmp("generated_sql", "生成 SQL", left_side.generated_sql, right_side.generated_sql)
+    _cmp("raw_db_data", "底层取数", left_side.raw_db_data, right_side.raw_db_data)
+    _cmp("judge_reason", "裁判理由", left_side.judge_reason, right_side.judge_reason)
+
+    return RunCompare(
+        case_id=left.case_id, left=left_side, right=right_side, diffs=diffs
+    )
+
+
+#: 草稿覆盖永不允许改写的标识 / 审计字段（R2 FINAL-15）
+SNAPSHOT_OVERRIDE_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {"id", "code", "created_at", "updated_at", "created_by", "updated_by", "current_version"}
+)
+
+
+def sanitize_snapshot_override(
+    override: dict[str, Any] | None,
+) -> tuple[dict[str, Any], int | None]:
+    """清洗 ``case_snapshot_override``，返回 ``(允许合并的字段, 覆盖中的环境 ID)``。
+
+    * ``environment_id`` 不直接并入快照，而是交还给调用方与 ``payload.environment_id``
+      / 用例绑定环境走**同一条** ``assert_environment_access`` 校验，杜绝借草稿覆盖
+      使用他人 PERSONAL 环境的 IDOR；
+    * 标识 / 审计字段（id、code、created_* 等）一律丢弃。
+    """
+    if not override:
+        return {}, None
+    cleaned: dict[str, Any] = {}
+    override_env_id: int | None = None
+    for key, value in override.items():
+        if key in SNAPSHOT_OVERRIDE_FORBIDDEN_FIELDS:
+            continue
+        if key == "environment_id":
+            if value in (None, ""):
+                continue
+            try:
+                override_env_id = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("case_snapshot_override.environment_id 必须是有效的环境 ID") from exc
+            continue
+        cleaned[key] = value
+    return cleaned, override_env_id
+
+
+@router.post(
+    "/{case_id}/debug",
+    response_model=ExecutionDetail,
+    summary="单条用例调试执行",
+    dependencies=[Depends(require_permission("case:debug"))],
+)
+async def debug_case(
+    case_id: int,
+    payload: CaseDebugRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> ExecutionDetail:
+    case = await _get_case(db, case_id)
+    revision = (
+        await db.execute(
+            select(TestCaseRevision).where(
+                TestCaseRevision.case_id == case.id,
+                TestCaseRevision.version == case.current_version,
+            )
+        )
+    ).scalar_one_or_none()
+    snapshot = dict(revision.snapshot) if revision is not None else build_snapshot(case)
+    if snapshot.get("request_variables") is not None:
+        snapshot["request_variables"] = normalize_request_variables(
+            snapshot.get("request_variables")
+        )
+    override_env_id: int | None = None
+    if payload.case_snapshot_override:
+        # R2 FINAL-15：草稿覆盖不得绕过环境归属校验，也不得改写标识 / 审计字段。
+        override, override_env_id = sanitize_snapshot_override(payload.case_snapshot_override)
+        payload.case_snapshot_override = override
+        snapshot = {**snapshot, **override}
+        if snapshot.get("request_variables") is not None:
+            snapshot["request_variables"] = normalize_request_variables(
+                snapshot.get("request_variables")
+            )
+        # 草稿覆盖后必须重算 verified_facts，防止已删除/替换的 Must 事实从旧快照复活。
+        snapshot["verified_facts"] = (
+            build_verified_ledger(snapshot.get("answer_envelope"))
+            if str(snapshot.get("grading_mode") or "LEGACY") == "ANSWER_CONTRACT"
+            else []
+        )
+    executor = CaseExecutor()
+    # 先结束当前事务，避免旧快照看不到执行器新写入的记录
+    await db.commit()
+    # 环境来源优先级：payload > 用例绑定 > 草稿覆盖；三者统一经过下方归属校验。
+    effective_env_id = payload.environment_id or case.environment_id or override_env_id
+    if effective_env_id:
+        env = await db.get(Environment, effective_env_id)
+        if env is None or not env.is_active:
+            raise ValidationError("指定环境不存在或已停用")
+        assert_environment_access(env, user)
+
+    # P2-06：调试执行加硬超时，并监听客户端断开；超时 / 断连后取消执行并落 ERROR(HARD_TIMEOUT)
+    started_execution_id: int | None = None
+
+    async def _on_started(execution_id: int) -> None:
+        nonlocal started_execution_id
+        started_execution_id = execution_id
+
+    execution_task = asyncio.create_task(
+        executor.execute(
+            case_id=case.id,
+            case_version=case.current_version,
+            snapshot=snapshot,
+            # 草稿试跑标记为 SANDBOX：保留执行轨迹，但排除在趋势 / 通过率统计之外
+            source=ExecutionSource.SANDBOX if payload.draft else ExecutionSource.DEBUG,
+            environment_id=effective_env_id,
+            enable_self_check=payload.enable_self_check,
+            on_started=_on_started,
+        )
+    )
+    disconnect_task = asyncio.create_task(_wait_client_disconnect(request))
+    try:
+        done, _ = await asyncio.wait(
+            {execution_task, disconnect_task},
+            timeout=max(1, int(settings.case_hard_timeout_seconds)),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        cancelled_reason: str | None = None
+        if execution_task not in done:
+            cancelled_reason = (
+                "客户端已断开" if disconnect_task in done else "调试执行超过硬超时"
+            )
+            execution_task.cancel()
+            await asyncio.gather(execution_task, return_exceptions=True)
+        else:
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
+        if cancelled_reason is not None:
+            if started_execution_id is not None:
+                await _mark_debug_execution_timeout(started_execution_id, cancelled_reason)
+                record = await db.get(ExecutionRecord, started_execution_id)
+                if record is not None:
+                    return await build_execution_detail(
+                        db, record, case_code=case.code, case_name=case.name
+                    )
+            raise ValidationError(f"{cancelled_reason}（{settings.case_hard_timeout_seconds}s）")
+    finally:
+        disconnect_task.cancel()
+        await asyncio.gather(disconnect_task, return_exceptions=True)
+    execution_id = await execution_task
+    record = await db.get(ExecutionRecord, execution_id)
+    if record is None:
+        raise NotFoundError("调试执行记录生成失败")
+    return await build_execution_detail(
+        db, record, case_code=case.code, case_name=case.name
+    )
+
+
+async def _wait_client_disconnect(request: Request) -> None:
+    """客户端断开时返回；否则一直等待直到被取消。"""
+    while True:
+        if await request.is_disconnected():
+            return
+        await asyncio.sleep(1.0)
+
+
+async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
+    """调试执行被取消后，把占位收口为 ERROR(HARD_TIMEOUT)，避免永久 RUNNING。"""
+    async with open_bypass_session() as db:
+        await db.execute(
+            update(ExecutionRecord)
+            .where(
+                ExecutionRecord.id == execution_id,
+                ExecutionRecord.status.in_(["RUNNING", "PENDING", "ABORTED"]),
+            )
+            .values(
+                status=ExecutionStatus.ERROR,
+                error_kind="HARD_TIMEOUT",
+                pass_flag=False,
+                error_message=f"{reason}，已自动收口",
+                finished_at=now(),
+            )
+        )
+        await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# 单用例历史执行导出（趋势报表）
+# ---------------------------------------------------------------------- #
+async def _collect_case_history_rows(
+    db: AsyncSession,
+    case: TestCase,
+    *,
+    include_sandbox: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """收集单用例历史执行，行结构与批次导出对齐。
+
+    通过 ``after_id`` / ``limit`` 游标分页，支持流式导出时逐批加载；
+    行经 ``enrich_result_rows`` 补充派生字段，Excel 与 JSONL 共用。
+    用例维度字段优先取各次执行绑定的快照（能看到改版前后的差异）。
+    """
+    conditions = [ExecutionRecord.case_id == case.id]
+    if not include_sandbox:
+        conditions.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
+    if after_id:
+        conditions.append(ExecutionRecord.id > after_id)
+    query = (
+        select(ExecutionRecord)
+        .where(*conditions)
+        .order_by(ExecutionRecord.id.asc())
+    )
+    if limit:
+        query = query.limit(limit)
+    records = list((await db.execute(query)).scalars().all())
+    if not records:
+        return []
+
+    task_ids = {record.task_id for record in records if record.task_id}
+    task_names: dict[int, str] = {}
+    if task_ids:
+        task_names = {
+            int(task_id): str(name)
+            for task_id, name in (
+                await db.execute(
+                    select(BatchTask.id, BatchTask.name).where(
+                        BatchTask.id.in_(task_ids)
+                    )
+                )
+            ).all()
+        }
+    # 同一批次内该用例的总尝试次数（按 DB 全量 GROUP BY，避免 500 行分页截断偏差）。
+    attempts_by_task: dict[int, int] = {}
+    if task_ids:
+        attempt_conds = [
+            ExecutionRecord.case_id == case.id,
+            ExecutionRecord.task_id.in_(task_ids),
+        ]
+        if not include_sandbox:
+            attempt_conds.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
+        attempts_by_task = {
+            int(tid): int(cnt)
+            for tid, cnt in (
+                await db.execute(
+                    select(ExecutionRecord.task_id, func.count(ExecutionRecord.id))
+                    .where(*attempt_conds)
+                    .group_by(ExecutionRecord.task_id)
+                )
+            ).all()
+            if tid is not None
+        }
+
+    env_ids = {record.environment_id for record in records if record.environment_id}
+    env_names: dict[int, str] = {}
+    if env_ids:
+        env_names = {
+            int(env_id): str(name)
+            for env_id, name in (
+                await db.execute(
+                    select(Environment.id, Environment.name).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
+
+    template_codes = {
+        str(record.self_check["template_code"])
+        for record in records
+        if isinstance(record.self_check, dict)
+        and record.self_check.get("template_code")
+    }
+    template_names: dict[str, str] = {}
+    if template_codes:
+        resolved_templates = await resolve_l2_map_by_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        template_names = {
+            str(code): str(template.name)
+            for code, template in resolved_templates.items()
+        }
+
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        snapshot = record.case_snapshot or {}
+        tags = _snapshot_value(snapshot, "tags", case.tags)
+        final_answer = next(
+            (
+                turn.final_answer
+                for turn in reversed(record.turns)
+                if turn.final_answer not in (None, "")
+            ),
+            None,
+        )
+        self_check = record.self_check if isinstance(record.self_check, dict) else None
+        sc = self_check or {}
+        self_check_conclusion = (
+            sc.get("conclusion") or sc.get("skip_reason") or sc.get("error")
+        )
+        template_code = sc.get("template_code")
+        template_version = sc.get("template_version")
+        template_name = (
+            sc.get("template_name")
+            or template_names.get(str(template_code))
+            or ("用例自定义覆写" if template_code == "PROMPT_OVERRIDE" else template_code)
+        )
+        self_check_template = None
+        if template_name:
+            self_check_template = (
+                f"{template_name}@v{template_version}"
+                if template_version
+                else str(template_name)
+            )
+        self_check_notes = (
+            "；".join(str(note) for note in (sc.get("notes") or []) if str(note).strip())
+            or None
+        )
+        rows.append(
+            {
+                "execution_id": record.id,
+                "trace_uid": record.trace_uid,
+                "case_id": record.case_id,
+                "case_version": record.case_version,
+                "case_code": _snapshot_value(snapshot, "code", case.code),
+                "case_name": _snapshot_value(snapshot, "name", case.name),
+                "case_type": case_type_label(
+                    _snapshot_value(snapshot, "case_type", case.case_type)
+                ),
+                "priority": _snapshot_value(snapshot, "priority", case.priority),
+                "case_status": case_status_label(
+                    _snapshot_value(snapshot, "status", case.status)
+                ),
+                "tags": ",".join(tags) if isinstance(tags, list) else tags,
+                "owner": _snapshot_value(snapshot, "owner", case.owner),
+                "dataset_version": _snapshot_value(
+                    snapshot, "dataset_version", case.dataset_version
+                ),
+                "as_of": _snapshot_value(snapshot, "as_of", record.as_of),
+                "grading_mode": grading_mode_label(
+                    record.grading_mode or _snapshot_value(snapshot, "grading_mode")
+                ),
+                "expected_answer": _snapshot_value(
+                    snapshot, "expected_answer", case.expected_answer
+                ),
+                "query": _snapshot_value(snapshot, "query", case.query),
+                "user_goal": _snapshot_value(snapshot, "user_goal", case.user_goal),
+                "task_id": record.task_id,
+                "task_name": task_names.get(int(record.task_id))
+                if record.task_id
+                else None,
+                "source": source_label(record.source),
+                "status": status_label(record.status),
+                "status_code": record.status,
+                "pass_flag": bool_text(record.pass_flag),
+                "total_score": record.total_score,
+                "termination_status": status_label(record.termination_status),
+                "attempt_no": record.attempt_no,
+                "attempt_count": attempts_by_task.get(int(record.task_id), 1)
+                if record.task_id
+                else 1,
+                "error_kind": error_kind_label(record.error_kind),
+                "root_cause": root_cause_label(record.root_cause),
+                "manual_issue_type": manual_issue_type_label(record.manual_issue_type),
+                "manual_root_cause": record.manual_root_cause,
+                "manual_note": record.manual_note,
+                "marked_by": record.marked_by,
+                "marked_at": format_datetime(record.marked_at),
+                "lucky_pass": bool_text(record.lucky_pass),
+                "turns_used": record.turns_used,
+                "max_turns": record.max_turns,
+                "latency_ms": record.latency_ms,
+                "ttft_ms": record.ttft_ms,
+                "simulator_tokens": record.simulator_tokens,
+                "judge_tokens": record.judge_tokens,
+                "total_tokens": int(record.simulator_tokens or 0)
+                + int(record.judge_tokens or 0),
+                "grader_version": record.grader_version,
+                "environment_id": record.environment_id,
+                "environment_name": env_names.get(int(record.environment_id))
+                if record.environment_id
+                else None,
+                "started_at": format_datetime(record.started_at),
+                "finished_at": format_datetime(record.finished_at),
+                "error_message": record.error_message,
+                "judge_notes": _judge_notes(record),
+                "final_answer": final_answer,
+                "self_check_status": self_check_status_label(
+                    str(sc.get("status")) if sc.get("status") else None
+                ),
+                "self_check_status_code": (
+                    str(sc.get("status")) if sc.get("status") else None
+                ),
+                "self_check_trigger": sc.get("trigger"),
+                "self_check_skip_reason": sc.get("skip_reason"),
+                "self_check_conclusion": self_check_conclusion,
+                "self_check_session_id": sc.get("session_id"),
+                "self_check_template": self_check_template,
+                "self_check_latency_ms": sc.get("latency_ms"),
+                "self_check_performed_at": sc.get("performed_at"),
+                "self_check_error": sc.get("error"),
+                "self_check_notes": self_check_notes,
+                "self_check_prompt": sc.get("prompt"),
+                "self_check_request": sc.get("request_payload"),
+                "self_check_response": sc.get("response_raw"),
+                "rule_result": record.rule_result,
+                "judge_result": record.judge_result,
+                "answer_grading": record.answer_grading,
+                "fact_results": record.fact_results,
+                "diagnostics": record.diagnostics,
+                "judges": [_judge_payload(judge) for judge in record.judges],
+                "turns": [_turn_payload(turn) for turn in record.turns],
+                "case_snapshot": snapshot,
+            }
+        )
+    # 追加人读派生字段（裁判结论 / 事实命中 / 诊断摘要 / 建议排查方向等）。
+    return enrich_result_rows(
+        rows, borderline_score=settings.report_borderline_score
+    )
+
+
+async def iter_case_history_rows(
+    db: AsyncSession | None,
+    case: TestCase,
+    *,
+    include_sandbox: bool,
+    batch_size: int = 500,
+):
+    """按 id 游标分批产出单用例历史执行行，供 JSONL 流式导出使用。
+
+    ``db is None`` 时每批使用短生命周期 ``SessionLocal``，避免慢下载长时间占用连接池。
+    """
+    after_id = 0
+    while True:
+        if db is None:
+            async with SessionLocal() as batch_db:
+                rows = await _collect_case_history_rows(
+                    batch_db,
+                    case,
+                    include_sandbox=include_sandbox,
+                    after_id=after_id,
+                    limit=batch_size,
+                )
+        else:
+            rows = await _collect_case_history_rows(
+                db,
+                case,
+                include_sandbox=include_sandbox,
+                after_id=after_id,
+                limit=batch_size,
+            )
+        if not rows:
+            return
+        for row in rows:
+            yield row
+        after_id = int(rows[-1]["execution_id"])
+        if len(rows) < batch_size:
+            return
+
+
+async def _count_case_history_rows(
+    db: AsyncSession, case: TestCase, *, include_sandbox: bool
+) -> int:
+    conditions = [ExecutionRecord.case_id == case.id]
+    if not include_sandbox:
+        conditions.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
+    return int(
+        await db.scalar(
+            select(func.count()).select_from(ExecutionRecord).where(*conditions)
+        )
+    )
+
+
+@router.get(
+    "/{case_id}/export/executions",
+    summary="导出用例历史执行记录（趋势报表 Excel / 完整 JSONL）",
+    dependencies=[Depends(require_permission("case:export"))],
+)
+async def export_case_executions(
+    case_id: int,
+    format: Literal["xlsx", "jsonl"] = Query(
+        default="xlsx",
+        description=(
+            "导出格式：xlsx 为人读趋势报表（概览 / 历史明细 / 口径说明），"
+            "超长字段按 Excel 上限截断；jsonl 不截断，完整保留轮次轨迹等大字段"
+        ),
+    ),
+    include_sandbox: bool = Query(
+        default=False,
+        description="是否包含草稿试跑（sandbox 调试执行）；默认与用例趋势口径一致：不含",
+    ),
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> Response:
+    case = await _get_case(db, case_id, include_deleted=True)
+    row_count = await _count_case_history_rows(
+        db, case, include_sandbox=include_sandbox
+    )
+    if not row_count:
+        raise ValidationError("该用例暂无可导出的执行记录")
+    exported_at = now()
+    code_part = _safe_filename_part(case.code)
+    if format == "jsonl":
+        db.expunge_all()
+        await db.rollback()
+        return StreamingResponse(
+            iter_case_history_jsonl(
+                case,
+                iter_case_history_rows(
+                    None,
+                    case,
+                    include_sandbox=include_sandbox,
+                ),
+                include_sandbox=include_sandbox,
+                exported_by=operator,
+                exported_at=exported_at,
+                row_count=row_count,
+            ),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="case_{code_part}_history_'
+                    f'{exported_at:%Y%m%d_%H%M%S}.jsonl"'
+                ),
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
+        )
+    # XLSX 同样提前释放请求级事务，内部按游标短会话分批拉取，避免长时间写盘占连接池。
+    db.expunge_all()
+    await db.rollback()
+    fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        await write_case_history_workbook(
+            temp_path,
+            case,
+            iter_case_history_rows(
+                None,
+                case,
+                include_sandbox=include_sandbox,
+            ),
+            exported_by=operator,
+            exported_at=exported_at,
+            include_sandbox=include_sandbox,
+            total_rows=row_count,
+            base_url=settings.report_base_url,
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+        raise
+    return FileResponse(
+        temp_path,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=f"case_{code_part}_history_{exported_at:%Y%m%d_%H%M%S}.xlsx",
+        headers={"Access-Control-Expose-Headers": "Content-Disposition"},
+        background=BackgroundTask(os.unlink, temp_path),
+    )

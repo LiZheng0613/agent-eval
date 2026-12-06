@@ -6,9 +6,9 @@ from datetime import datetime
 
 import pytest
 
-from billing_qa.api.v1.serializers import env_to_out, model_to_out
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.core.secret_masker import (
+from agent_eval.api.v1.serializers import env_to_out, model_to_out
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.core.secret_masker import (
     MASK,
     is_placeholder,
     is_sensitive_key,
@@ -18,8 +18,8 @@ from billing_qa.core.secret_masker import (
     mask_url_credentials,
     merge_placeholders,
 )
-from billing_qa.models.environment import Environment
-from billing_qa.models.model_config import ModelConfig
+from agent_eval.models.environment import Environment
+from agent_eval.models.model_config import ModelConfig
 
 
 @pytest.mark.parametrize(
@@ -250,7 +250,7 @@ def test_model_to_out_masks_extra_params_without_secret_read() -> None:
     [
         ("redis://:s3cr3t-pass@redis:6379/0", "redis://:***@redis:6379/0"),
         ("rediss://default:p@ss@redis.corp.local:6379/1", "rediss://default:***@redis.corp.local:6379/1"),
-        ("postgresql+asyncpg://billingqa:topsecret@10.0.0.5:5432/batch_test", "postgresql+asyncpg://billingqa:***@10.0.0.5:5432/batch_test"),
+        ("postgresql+asyncpg://agenteval:topsecret@10.0.0.5:5432/agent_eval", "postgresql+asyncpg://agenteval:***@10.0.0.5:5432/agent_eval"),
         ("redis://:pw@[::1]:6379/0", "redis://:***@[::1]:6379/0"),
         ("redis://redis:6379/0", "redis://redis:6379/0"),
         ("https://api.example.com/v1?token=abc123&page=2", "https://api.example.com/v1?token=%2A%2A%2A&page=2"),
@@ -269,8 +269,8 @@ def test_mask_url_credentials(raw: str | None, expected: str) -> None:
 async def test_control_store_connect_logs_masked_redis_url(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from billing_qa.core.config import settings
-    from billing_qa.core.control_store import ControlStore
+    from agent_eval.core.config import settings
+    from agent_eval.core.control_store import ControlStore
 
     secret = "SuperSecretRedisPwd999"
 
@@ -285,7 +285,7 @@ async def test_control_store_connect_logs_masked_redis_url(
     monkeypatch.setattr(settings, "redis_url", f"redis://:{secret}@redis:6379/0")
     monkeypatch.setattr(store, "_new_client", lambda: _FakeRedis())
 
-    with caplog.at_level("INFO", logger="billing_qa.core.control_store"):
+    with caplog.at_level("INFO", logger="agent_eval.core.control_store"):
         await store.connect()
         await store.close()
 

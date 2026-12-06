@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from billing_qa.schemas.case import (
+from agent_eval.schemas.case import (
     AnswerEnvelope,
     AssumptionScenario,
     AssumptionSpec,
@@ -12,8 +12,8 @@ from billing_qa.schemas.case import (
     RefuseSpec,
     ResponseContract,
 )
-from billing_qa.services.grading.behavior import detect_behavior, resolve_required_facts
-from billing_qa.services.grading.claims import rule_claims
+from agent_eval.services.grading.behavior import detect_behavior, resolve_required_facts
+from agent_eval.services.grading.claims import rule_claims
 
 
 def _contract(

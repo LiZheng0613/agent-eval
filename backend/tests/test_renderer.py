@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.services.adapter.extractor import (
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.services.adapter.extractor import (
     extract_all,
     extract_final_answer,
     extract_value,
 )
-from billing_qa.services.adapter.renderer import (
+from agent_eval.services.adapter.renderer import (
     find_variables,
     format_history,
     render_prompt,

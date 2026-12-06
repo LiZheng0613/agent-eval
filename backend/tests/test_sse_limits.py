@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from billing_qa.services.adapter.sse import (
+from agent_eval.services.adapter.sse import (
     MAX_METADATA_DEPTH,
     MAX_METADATA_KEYS,
     MAX_SSE_LINE_BYTES,

@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from billing_qa.core.event_bus import EventBus
+from agent_eval.core.event_bus import EventBus
 
 
 async def test_global_subscriber_receives_all_tasks() -> None:
@@ -105,7 +105,7 @@ async def test_project_subscriber_receives_event_with_none_project_id_when_publi
     """P1-06：TaskProgressEvent.model_dump() 自带 project_id=None 时，发布方传入的 project_id 必须覆盖空值。"""
     from datetime import datetime
 
-    from billing_qa.schemas.task import TaskProgressEvent
+    from agent_eval.schemas.task import TaskProgressEvent
 
     bus = EventBus()
     queue = await bus.subscribe_project("proj-1")

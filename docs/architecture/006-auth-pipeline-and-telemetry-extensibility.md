@@ -22,7 +22,7 @@ scope: Backend / Frontend / Environment / Adapter / Pre-Hook Pipeline / Executio
 
 ### 1.1 真实生产使用现状与核心痛点
 
-对照当前内网仿真评测场景与现有 [`target_api.py`](../../backend/billing_qa/services/adapter/target_api.py)、[`schemas/environment.py`](../../backend/billing_qa/schemas/environment.py)、[`executor.py`](../../backend/billing_qa/services/engine/executor.py) 实现，存在三大关键缺口：
+对照当前内网仿真评测场景与现有 [`target_api.py`](../../backend/agent_eval/services/adapter/target_api.py)、[`schemas/environment.py`](../../backend/agent_eval/schemas/environment.py)、[`executor.py`](../../backend/agent_eval/services/engine/executor.py) 实现，存在三大关键缺口：
 
 1. **QA / ToC 仿真环境普遍需要「多步鉴权链路 + 双向 Cookie 管理」**：
    - 无论统一仿真号还是 **ToC 多测试账号**场景，真实调用链通常都要经过：**Step 1（登录接口，用当前用例账号密码/凭据）**获取 `token` 及服务端 `Set-Cookie` → **Step 2（创建会话接口）**携带登录 `token`/Cookie（含跨域名认证 Cookie 透传）换取 `conversationId` → **Step 3（SSE 流式对话接口）**携带 `conversationId`、`token`，并**将换回来的 `token`/字段写入指定 Cookie 名**一同发出；
@@ -117,7 +117,7 @@ sequenceDiagram
 
 ### 3.1 `Environment` 模型与 Schema 平滑扩展
 
-在 [`models/environment.py`](../../backend/billing_qa/models/environment.py) 与 [`schemas/environment.py`](../../backend/billing_qa/schemas/environment.py) 中采用**零破坏前向兼容设计**：
+在 [`models/environment.py`](../../backend/agent_eval/models/environment.py) 与 [`schemas/environment.py`](../../backend/agent_eval/schemas/environment.py) 中采用**零破坏前向兼容设计**：
 
 1. **数据库字段扩展（Alembic `expand-only`）**：
    - `environment` 表新增：
@@ -128,7 +128,7 @@ sequenceDiagram
 2. **向后兼容读取规则**：
    - 保存环境时，若老前端/MCP 传单对象 `pre_hook`，后端写入时自动兼容；
    - 执行期读取优先取 `env.pre_hooks`（非空数组）；否则若 `env.pre_hook.enabled == True`，自动包装为单元素列表；
-   - [`environment_collab.py`](../../backend/billing_qa/api/v1/environment_collab.py#L78-L90) 的 `_PROTOCOL_FIELDS` 与 [`secret_masker.py`](../../backend/billing_qa/core/secret_masker.py) 的 `mask_pre_hook()` 同步扩展覆盖 `pre_hooks` 与 `cookies_template`（含脱敏任意非 `{{ var }}` 字面量密钥/Cookie，同时 `DEV ↔ QA` 克隆保留协议骨架）。
+   - [`environment_collab.py`](../../backend/agent_eval/api/v1/environment_collab.py#L78-L90) 的 `_PROTOCOL_FIELDS` 与 [`secret_masker.py`](../../backend/agent_eval/core/secret_masker.py) 的 `mask_pre_hook()` 同步扩展覆盖 `pre_hooks` 与 `cookies_template`（含脱敏任意非 `{{ var }}` 字面量密钥/Cookie，同时 `DEV ↔ QA` 克隆保留协议骨架）。
 
 ### 3.2 `PreHookStep` 完整数据结构契约
 
@@ -173,8 +173,8 @@ class PreHookStep(BaseModel):
    - 每条执行准备阶段初始化独立 `TargetApiAdapter`（内持**仅属于本执行的私有 `_hook_variables` 与独立 `httpx.Cookies()`**），变量初始池：`env.variables` 合并 `case.request_variables`；
    - 首轮对话前在 `adapter` 实例锁内运行一次 `pre_hooks[]`（同一次执行的多轮对话 2..N 复用首轮登录的 `token`/会话与 `CookieJar`；**绝不跨执行实例共享或写回 Valkey**）；
    - 按序执行 `step_i`：
-     1. **评估 `skip_if`**：在当前变量池上用 [`templating/engine.py`](../../backend/billing_qa/services/templating/engine.py) 沙箱求值；若为真则跳过本步（继续下一步，不破坏已有变量）；
-     2. **渲染并请求**：对 `path`、`headers`、`cookies`、`body` 全量渲染（已包含前一步提取出的变量与本用例 `request_variables`）；`base_url` 与目标路径经 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) SSRF 校验后发起请求；
+     1. **评估 `skip_if`**：在当前变量池上用 [`templating/engine.py`](../../backend/agent_eval/services/templating/engine.py) 沙箱求值；若为真则跳过本步（继续下一步，不破坏已有变量）；
+     2. **渲染并请求**：对 `path`、`headers`、`cookies`、`body` 全量渲染（已包含前一步提取出的变量与本用例 `request_variables`）；`base_url` 与目标路径经 [`net_guard.py`](../../backend/agent_eval/core/net_guard.py) SSRF 校验后发起请求；
      3. **三元提取与 Cookie 接管**：按 `extract` 从响应 `body` / `header` / `cookie` 提取变量写入本执行 `self._hook_variables`；服务端下发的 `Set-Cookie` 自动进入本执行独占的 `CookieJar`（当 `forward_cookies_across_hosts=True` 时，同步捕获写入本执行跨域 Cookie 映射供后续不同域名网关携带）。
 2. **变量优先级与 `request_variables` 直接作 Token**：
    - 合并顺序：**`运行时变量（session_id/query/turn/idempotency_key） > 用例级 request_variables > 本执行前置步骤提取（后步覆盖前步） > 环境变量池`**；
@@ -183,7 +183,7 @@ class PreHookStep(BaseModel):
    - 每个 `TargetApiAdapter` 实例独占 `httpx.Cookies()`，**不使用进程级全局 Client 或共享 CookieJar**；
    - 每次发出 HTTP 请求前按优先级组装 Cookie 头部：`前置步骤积累的 Set-Cookie（含跨域名桥接 Cookie） → 当前步 step.cookies / 主请求 cookies_template（同名键值以显式模板覆盖）`；
    - **安全与脱敏**：
-     - 进入 Trace（`request_payload.headers` / `response_payload.headers`）之前，Cookie 头部与含敏感关键字的变量必须经过 [`secret_masker.py`](../../backend/billing_qa/core/secret_masker.py) 全量打码；
+     - 进入 Trace（`request_payload.headers` / `response_payload.headers`）之前，Cookie 头部与含敏感关键字的变量必须经过 [`secret_masker.py`](../../backend/agent_eval/core/secret_masker.py) 全量打码；
      - **越权防护**：QA 共享环境开启 `allow_dev_debug=True` 供 DEV 借用单条调试时，仅在后端代理内安全执行前置链与对话，回传给 DEV 前端的调试详情必须彻底脱敏 `Cookie`/`Authorization`/所有提取出的密钥变量。
 
 ### 3.4 典型 ToC 多测试账号「多步鉴权 + 双向 Cookie」配置示例与混跑边界
@@ -262,7 +262,7 @@ class PreHookStep(BaseModel):
 
 ### 4.2 `.json.zst` 冷盘零表扩张扩展 + 最小调度状态列
 
-调用链明细不用于 SQL 条件检索，且单笔详情打开时 [`hydrate.py`](../../backend/billing_qa/services/storage/hydrate.py#L171-L195) 本就会读取并解压一次 `exec_{id}.json.zst`，因此遵循 **「明细全落 Zstd 磁盘、PG 表结构近乎零变更」** 原则：
+调用链明细不用于 SQL 条件检索，且单笔详情打开时 [`hydrate.py`](../../backend/agent_eval/services/storage/hydrate.py#L171-L195) 本就会读取并解压一次 `exec_{id}.json.zst`，因此遵循 **「明细全落 Zstd 磁盘、PG 表结构近乎零变更」** 原则：
 
 - **`turn_trace` 表（PG）：零新数据库列！**
   - **严格保留既有的同步预制字段不动**：PG 与冷盘原有 `tool_calls`、`generated_sql`、`raw_db_data`、`intent`、`api_params` 保持原样，**仅代表主对话接口同步返回并经环境 `extractors` 解析出的实时轨迹**；
@@ -290,7 +290,7 @@ class PreHookStep(BaseModel):
      - 成功则将对应轨道合并写入冷盘 `.json.zst` 的 `turns.{idx}.telemetry_tracks["session_sync"]`；若不需要异步步骤则直接置 `telemetry_status = "ENRICHED"`；
      - 若超 3s 仍未返回、或底座配置了异步明细阶段，**立即放弃等待并正常完成判分与终态提交**，同时将 `telemetry_status = "PENDING"`（或 `"PARTIAL"`）及 `telemetry_next_retry_at = now() + delays[0]` 落库——**彻底保证主链路吞吐与判分 SLA 零受影响**。
 2. **阶段 B（异步退避回填调度，复用 `cron_main.py`）**：
-   - 在 [`cron_main.py`](../../backend/billing_qa/cron_main.py) 现有分布式锁循环架构中增加轻量 `_telemetry_backfill_loop`（间隔 `5s`～`10s`，Redis 锁互斥防重，单批限制 e.g. 50 条）：
+   - 在 [`cron_main.py`](../../backend/agent_eval/cron_main.py) 现有分布式锁循环架构中增加轻量 `_telemetry_backfill_loop`（间隔 `5s`～`10s`，Redis 锁互斥防重，单批限制 e.g. 50 条）：
    - 按 `telemetry_status IN ('PENDING', 'PARTIAL') AND telemetry_next_retry_at <= now()` 查询候选（普通扫描）；真正写入前在 `_commit_result` 内用 `SELECT ... FOR UPDATE SKIP LOCKED` 行锁比对 `reclaim_count`、`telemetry_status` 与 `telemetry_attempts`，识别 PENDING→PENDING / PARTIAL→PARTIAL 并发重入；Redis 锁 TTL 覆盖单批最坏耗时并预留 10s 收敛窗口，防止锁提前过期；
    - 按 `project_id` 注入 `open_scoped_session(project_id)` 后调用对应 Provider 的 `collect_turns_async(ctx)`（写入 `track_key="detail_async"` 等目标轨道，**不覆盖 `session_sync`**）；
    - **返回三种语义结果**（由框架统一状态转移）：
@@ -404,7 +404,7 @@ class PreHookStep(BaseModel):
 
 当碰到**复杂动态分页、多级嵌套签名、列表需模糊时间窗口+摘要交集排序过滤、多段流合并**等纯 JSON 配置表达力不够的平台时，使用标准 Python SPI 插件接入：
 
-#### 1. 平台暴露的核心 SPI 契约（`backend/billing_qa/services/telemetry/base.py`）
+#### 1. 平台暴露的核心 SPI 契约（`backend/agent_eval/services/telemetry/base.py`）
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -494,7 +494,7 @@ class BaseTelemetryProvider(Protocol):
 
 #### 2. 开发者定制对接 GDE 类平台的标准 4 步步骤（后续直接固化为可复制开发手册）
 
-1. **新建插件模块**：在 `backend/billing_qa/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`，与核心模块解耦）；该目录由 `plugins/__init__.py` 使用 `pkgutil.iter_modules` 自动发现并导入，新建文件即生效，无需改注册表；
+1. **新建插件模块**：在 `backend/agent_eval/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`，与核心模块解耦）；该目录由 `plugins/__init__.py` 使用 `pkgutil.iter_modules` 自动发现并导入，新建文件即生效，无需改注册表；
 2. **实现 SPI 并注册**：用 `@register_telemetry_provider` 注册 `provider_type`：
    ```python
    @register_telemetry_provider
@@ -526,7 +526,7 @@ class BaseTelemetryProvider(Protocol):
            return TelemetryCollectResult.complete(full_patches)
    ```
 3. **安全与工程硬规范（定制开发者必读清单）**：
-   - **禁止自建 `httpx.AsyncClient`**：必须统一使用框架注入的 `ctx.http_client`，确保底座出站域名受 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) SSRF 白名单监管、禁用重定向、`follow_redirects=False` 并复用底座连接池与 mTLS；
+   - **禁止自建 `httpx.AsyncClient`**：必须统一使用框架注入的 `ctx.http_client`，确保底座出站域名受 [`net_guard.py`](../../backend/agent_eval/core/net_guard.py) SSRF 白名单监管、禁用重定向、`follow_redirects=False` 并复用底座连接池与 mTLS；
    - **禁止手写 SQL 或直接写 `TurnTrace`**：插件只返回纯数据 DTO（`TurnTelemetryPatch`），统一由平台写入器在行锁 + RLS 上下文 + `redact_secrets` 脱敏下合并落库与 `.json.zst`；
    - **必须做好局部成功容错**：即使 5 轮中只有 3 轮能查到 `trace-detail`，也应通过 `partial_patches` 回传并触发退避重试，避免单轮缺失拖死整条 Trace。
 4. **验证验收**：插件目录配套 Mock 测试断言工具基类（`TelemetryProviderContractTest`），提供录制样本结构 / Trace 脱敏等静态断言助手；插件作者可基于该基类组合自己的 Mock 传输层回归用例，无需真实外部底座。
@@ -539,9 +539,9 @@ class BaseTelemetryProvider(Protocol):
 | :--- | :--- | :--- | :--- | :--- |
 | **SEC-01** | 多账号/并发执行间混用 `TargetApiAdapter` 或共享 `CookieJar` / Token | 账号 A 错拿到账号 B 的身份或会话，越权测试 | 不存在跨执行的 `AUTH` Token 共享缓存；每条 `Execution` 强制独占全新 `TargetApiAdapter`、`httpx.Cookies()` 与 `_hook_variables`，多轮对话仅在单执行内粘性保持 | 双账号并发及同账号 5 并发单测断言 5 次各自独立登录与建会话、CookieJar 互不串流 |
 | **SEC-02** | 跨域名认证 Cookie 在 `forward_cookies_across_hosts` 模式下误透传给非授权第三方域名 | Cookie 意外发送到非环境绑定主机 | `pre_hooks[].base_url`、`TelemetryProvider.base_url` 与主环境域名保存与运行时双检过 `net_guard` SSRF 白名单，且仅收集显式配置的前置步骤 `Set-Cookie` 并注入本环境主对话 | 跨域步骤与 SSRF 阻断单测 |
-| **SEC-03** | 多步前置或 `cookies_template` 中的 Token / Cookie 明文泄漏进 Trace 或调试响应 | 内部凭据在导出报表或跨阶段 DEV 代理调试时泄露 | `TargetResponse.request_payload` 与 `TurnTrace` 经过 [`secret_masker.py`](../../backend/billing_qa/core/secret_masker.py) 对 `cookie`/`token`/`authorization` 强制掩码；`allow_dev_debug` 代理不泄露 QA 共享凭据明文与登录 Cookie | 单测断言落库 `TurnTrace`、`.json.zst` 与 `allow_dev_debug` 返回均不含真实 Cookie/Token 明文 |
-| **SEC-04** | 新增 `pre_hooks[].base_url` / `TelemetryProvider.base_url` 被用于 SSRF 探测内网 | 借前置步骤或观测底座配置探测云元数据/内网服务 | 保存与发起请求前双阶段强制调用 [`assert_url_syntax`](../../backend/billing_qa/core/net_guard.py) + [`assert_url_allowed`](../../backend/billing_qa/core/net_guard.py)；`path` 字段经模板渲染后仍校验相对路径不逃逸，`follow_redirects=False` | SSRF 阻断测试用例覆盖 `pre_hooks.base_url`、`path` 与 `TelemetryProvider.base_url` |
-| **SEC-05** | `TelemetryProvider` 异步回填覆盖主对话结论、或绕过 PG RLS 串写其他项目数据 | 窜改已评测通过率，或造成跨租户数据写入 | 回填调度按 `project_id` 显式打开 `open_scoped_session(project_id)` 受 PG RLS 硬隔离；合并写入仅更新白名单扩展列与冷盘扩展键，且在 `FOR UPDATE` 锁内核对 `reclaim_count` | 低权限 `billingqa_app` 下验证跨项目 `TelemetryProvider` 不可见、回填不改写终态 |
+| **SEC-03** | 多步前置或 `cookies_template` 中的 Token / Cookie 明文泄漏进 Trace 或调试响应 | 内部凭据在导出报表或跨阶段 DEV 代理调试时泄露 | `TargetResponse.request_payload` 与 `TurnTrace` 经过 [`secret_masker.py`](../../backend/agent_eval/core/secret_masker.py) 对 `cookie`/`token`/`authorization` 强制掩码；`allow_dev_debug` 代理不泄露 QA 共享凭据明文与登录 Cookie | 单测断言落库 `TurnTrace`、`.json.zst` 与 `allow_dev_debug` 返回均不含真实 Cookie/Token 明文 |
+| **SEC-04** | 新增 `pre_hooks[].base_url` / `TelemetryProvider.base_url` 被用于 SSRF 探测内网 | 借前置步骤或观测底座配置探测云元数据/内网服务 | 保存与发起请求前双阶段强制调用 [`assert_url_syntax`](../../backend/agent_eval/core/net_guard.py) + [`assert_url_allowed`](../../backend/agent_eval/core/net_guard.py)；`path` 字段经模板渲染后仍校验相对路径不逃逸，`follow_redirects=False` | SSRF 阻断测试用例覆盖 `pre_hooks.base_url`、`path` 与 `TelemetryProvider.base_url` |
+| **SEC-05** | `TelemetryProvider` 异步回填覆盖主对话结论、或绕过 PG RLS 串写其他项目数据 | 窜改已评测通过率，或造成跨租户数据写入 | 回填调度按 `project_id` 显式打开 `open_scoped_session(project_id)` 受 PG RLS 硬隔离；合并写入仅更新白名单扩展列与冷盘扩展键，且在 `FOR UPDATE` 锁内核对 `reclaim_count` | 低权限 `agenteval_app` 下验证跨项目 `TelemetryProvider` 不可见、回填不改写终态 |
 | **SEC-06** | 外部插件/配置文件异常（如死循环匹配、超大响应或恶意载荷）打垮 `cron` 进程 | 异步回填失败导致调度守护进程阻塞或 OOM | 插件统一共用平台强超时、响应字节上限（同 `_MAX_RESPONSE_BYTES`）与退避次数上限；单条回填异常全捕获并落 `FAILED`，绝不中断调度主循环 | 故障注入单测（超时/畸形 JSON/异常抛错）验证 `cron` 存活与状态收敛 |
 
 ---
@@ -552,12 +552,12 @@ class BaseTelemetryProvider(Protocol):
 
 - **Phase 1（多步前置编排 + 执行完全隔离 + 双向 CookieJar）**：
   - 数据库 Alembic 迁移新增 `environment.pre_hooks` / `cookies_template`；
-  - 升级 [`target_api.py`](../../backend/billing_qa/services/adapter/target_api.py) 实现 `pre_hooks[]` 顺序流水线、`skip_if` 条件跳过、`body/header/cookie` 三元提取、跨域 `Set-Cookie` 桥接与每执行完全隔离的 `CookieJar` + `cookies_template` 合成（零跨执行 Token 缓存）；
-  - 升级前端环境表单 [`SettingsView.vue`](../../frontend/src/views/SettingsView.vue)（支持可视化编排多步 `pre_hooks[]`、Cookie 注入项及 `debug_variables` 预览）与 [`environment_collab.py`](../../backend/billing_qa/api/v1/environment_collab.py) 脱敏克隆兼容。
+  - 升级 [`target_api.py`](../../backend/agent_eval/services/adapter/target_api.py) 实现 `pre_hooks[]` 顺序流水线、`skip_if` 条件跳过、`body/header/cookie` 三元提取、跨域 `Set-Cookie` 桥接与每执行完全隔离的 `CookieJar` + `cookies_template` 合成（零跨执行 Token 缓存）；
+  - 升级前端环境表单 [`SettingsView.vue`](../../frontend/src/views/SettingsView.vue)（支持可视化编排多步 `pre_hooks[]`、Cookie 注入项及 `debug_variables` 预览）与 [`environment_collab.py`](../../backend/agent_eval/api/v1/environment_collab.py) 脱敏克隆兼容。
 - **Phase 2（`TelemetryProvider` 底座收口 + 异步回填调度引擎 + SPI/配置化实现）**：
   - Alembic 仅新增 `telemetry_provider`（L2 Hybrid）与 `execution_record` 的 3 个极轻调度状态列（`turn_trace` **零新数据列**，多轨内容全入冷盘 `.json.zst` 的 `telemetry_tracks` 并经 `hydrate.py` 注入 `TurnTraceOut`）；
   - 实现 `TelemetryProvider` CRUD + 探活 API（权限对齐 `ARCH-001` L2 资产治理）及 `Environment` 绑定配置；
-  - 实现阶段 A 低超时同步钩子、阶段 B [`cron_main.py`](../../backend/billing_qa/cron_main.py) 异步退避补全调度器、手工重拉端点、`GenericHttpTelemetryProvider` 声明式采集器、以及 `BaseTelemetryProvider` SPI 与注册表；
+  - 实现阶段 A 低超时同步钩子、阶段 B [`cron_main.py`](../../backend/agent_eval/cron_main.py) 异步退避补全调度器、手工重拉端点、`GenericHttpTelemetryProvider` 声明式采集器、以及 `BaseTelemetryProvider` SPI 与注册表；
   - Trace 详情页（[`TraceView.vue`](../../frontend/src/views/TraceView.vue) / [`TurnBubble.vue`](../../frontend/src/views/components/case-trace/TurnBubble.vue) / [`TurnDrawer.vue`](../../frontend/src/views/components/case-trace/TurnDrawer.vue)）新增回填状态条、手工重拉按钮、多来源轨道切换器（同步 `tool_calls` 与外部两套轨道互不覆盖共存）、`model_thinking` 思考卡片及 **多次 SQL / Cypher 执行语句与结构化查询结果表格卡片**。
 - **Phase 3（定制开发指南文档 & 全栈回归）**：
   - 沉淀发布正式《外部运行底座（如 GDE）Trace 异步回填定制开发指南》（`GUIDE-006`），含完整插件模板与匹配调试指引；
@@ -572,8 +572,8 @@ class BaseTelemetryProvider(Protocol):
    - 验证 `skip_if`（用例直接传入 `auth_token` 跳过登录步）与 `forward_cookies_across_hosts` 跨域 Cookie 注入；
    - 验证 `allow_dev_debug` 与 Trace 落盘不泄露真实 Cookie/Token 明文。
 2. **可扩展多轨调用链回填契约测试（`backend/tests/test_telemetry_enrichment.py`）**：
-   - 验证 `TelemetryProvider` 在 `STAGE > DOMAIN > PLATFORM` 三层解析与 low-privilege `billingqa_app` RLS 隔离正确；
+   - 验证 `TelemetryProvider` 在 `STAGE > DOMAIN > PLATFORM` 三层解析与 low-privilege `agenteval_app` RLS 隔离正确；
    - 验证阶段 A 超时（模拟底座延迟 > 3s）时主执行不被阻塞，正常出判分结果且状态落为 `PENDING`；
    - 验证双轨共存与异步退避重试：模拟阶段 A 写入 `session_sync` 轨道，阶段 B 前 2 次返回未就绪、第 3 次通过「列表查询 → 条件过滤 → 详情拉取」写入 `detail_async` 轨道（含 `model_thinking` 与单轮 **多次 SQL + Cypher 查询及其 `columns/rows` 结果**）；断言两套轨道均完整留存互不覆盖，且原有同步 `TurnTrace.tool_calls` / `generated_sql` / `raw_db_data` / 主回答 / 判分不被改写；
    - 验证 `GENERIC_HTTP` 声明式配置模式与自定义 Python SPI 插件模式双通，且 `pre_hooks.base_url` / `TelemetryProvider.base_url` 通过 SSRF 防护拦截回归测试；
-   - 低权限 `billingqa_app` 全量 `pytest -q`、`ruff check` 与前端 `npm run typecheck && npm run test:unit && npm run build` 全部通过。
+   - 低权限 `agenteval_app` 全量 `pytest -q`、`ruff check` 与前端 `npm run typecheck && npm run test:unit && npm run build` 全部通过。

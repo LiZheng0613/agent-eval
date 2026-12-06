@@ -5,7 +5,7 @@
 2. 安装可选依赖：``pip install -e ".[mysql-import]"``。
 
 用法（在 backend 目录下）：
-    set MYSQL_SOURCE_URL=mysql+pymysql://root:root@127.0.0.1:3306/batch_test?charset=utf8mb4
+    set MYSQL_SOURCE_URL=mysql+pymysql://root:root@127.0.0.1:3306/agent_eval?charset=utf8mb4
     python scripts/migrate_mysql_to_postgres.py --truncate
 
 脚本按外键依赖顺序复制数据、保留原主键，并重置 PostgreSQL 自增序列。
@@ -24,9 +24,9 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from sqlalchemy import Integer, create_engine, func, insert, select, text  # noqa: E402
 from sqlalchemy.engine import Connection  # noqa: E402
 
-import billing_qa.models  # noqa: E402, F401  # 注册全部表结构
-from billing_qa.core.config import settings  # noqa: E402
-from billing_qa.db.base import Base  # noqa: E402
+import agent_eval.models  # noqa: E402, F401  # 注册全部表结构
+from agent_eval.core.config import settings  # noqa: E402
+from agent_eval.db.base import Base  # noqa: E402
 
 
 def _truncate_target(conn: Connection) -> None:

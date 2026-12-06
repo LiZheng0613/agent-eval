@@ -6,16 +6,16 @@ from datetime import datetime
 
 import pytest
 
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
-from billing_qa.core.exceptions import ConflictError, ValidationError
-from billing_qa.services.maintenance.cleanup import (
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import control_store
+from agent_eval.core.exceptions import ConflictError, ValidationError
+from agent_eval.services.maintenance.cleanup import (
     ALL_CATEGORIES,
     CleanupService,
     normalize_categories,
 )
-from billing_qa.services.maintenance.dispatcher import next_cleanup_at
-from billing_qa.services.maintenance.retention import RetentionPolicy
+from agent_eval.services.maintenance.dispatcher import next_cleanup_at
+from agent_eval.services.maintenance.retention import RetentionPolicy
 
 
 def test_retention_policy_accepts_defaults() -> None:

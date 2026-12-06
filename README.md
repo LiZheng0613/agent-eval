@@ -80,7 +80,7 @@
 flowchart TB
     subgraph Entry["接入与编排层"]
         SPA["Vue 3.5 + TS 多租户 SPA\nTab 独立内存 activeProjectId"]
-        MCPClient["AI Coding Agent / CI\nMCP Streamable HTTP · bqb_pat_* / bqb_adm_*"]
+        MCPClient["AI Coding Agent / CI\nMCP Streamable HTTP · ae_pat_* / ae_adm_*"]
     end
 
     subgraph Edge["边缘网关"]
@@ -152,10 +152,10 @@ cd backend
 python -m venv .venv && source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 cp .env.example .env
-python -m billing_qa.db.init_db --demo
+python -m agent_eval.db.init_db --demo
 
 # 2. 启动 API（8000）与内置 3 套离线 Mock（LLM 8001 / 被测 Agent 8002 / 取数执行器 8003）
-python -m uvicorn billing_qa.main:app --host 127.0.0.1 --port 8000
+python -m uvicorn agent_eval.main:app --host 127.0.0.1 --port 8000
 python -m uvicorn mock_servers.llm_api:app --host 127.0.0.1 --port 8001
 python -m uvicorn mock_servers.target_api:app --host 127.0.0.1 --port 8002
 python -m uvicorn mock_servers.capability_api:app --host 127.0.0.1 --port 8003
@@ -175,7 +175,7 @@ python scripts/seed_environment_runs.py --env-code QA-MOCK
 
 # 后端单测 / Lint / MCP 自检 / 冒烟
 python -m pytest -q
-python -m ruff check billing_qa scripts tests
+python -m ruff check agent_eval scripts tests
 python scripts/mcp_selftest.py
 python scripts/api_smoke.py
 
@@ -203,7 +203,7 @@ cd ../frontend && npm run typecheck && npm run build
 | **数据与控制面** | PostgreSQL 18（事务级 `FORCE RLS`）· Valkey 9（并发槽位 / 租约 / EventBus / 精准读缓存）· Nginx 1.30 |
 
 ```text
-batch_test/
+agent-eval/
 ├── backend/       # FastAPI API、独立 Worker/Cron、执行与判分引擎、PG RLS、MCP 服务端与内置 Mock
 ├── frontend/      # Vue 3 + TS 多租户 SPA、调试工作台、Trace 诊断、流转中心与权限管理
 ├── deploy/        # 生产/外部库/演示 Compose、单机 K8s Kustomize 清单、Nginx TLS/蓝绿配置与发布脚本

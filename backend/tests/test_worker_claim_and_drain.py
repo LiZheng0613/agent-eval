@@ -19,26 +19,26 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, func, select, text, update
 
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, open_bypass_session
-from billing_qa.models.enums import ExecutionStatus
-from billing_qa.models.execution import ExecutionRecord, JudgeResult
-from billing_qa.models.task import BatchTask
-from billing_qa.models.task_retry import CaseRetryRequest
-from billing_qa.models.test_case import TestCase
-from billing_qa.services.engine import queue as queue_module
-from billing_qa.services.engine import scheduler as scheduler_module
-from billing_qa.services.engine.executor import (
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import control_store
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.enums import ExecutionStatus
+from agent_eval.models.execution import ExecutionRecord, JudgeResult
+from agent_eval.models.task import BatchTask
+from agent_eval.models.task_retry import CaseRetryRequest
+from agent_eval.models.test_case import TestCase
+from agent_eval.services.engine import queue as queue_module
+from agent_eval.services.engine import scheduler as scheduler_module
+from agent_eval.services.engine.executor import (
     CaseExecutor,
     LeaseLostError,
     RunOutcome,
     _ExecutionFence,
     _RunProgress,
 )
-from billing_qa.services.engine.judge import JudgeOutcome
-from billing_qa.services.engine.queue import (
+from agent_eval.services.engine.judge import JudgeOutcome
+from agent_eval.services.engine.queue import (
     WorkerRunner,
     claim_batch,
     complete_retry_request,
@@ -398,7 +398,7 @@ async def test_claim_batch_skips_when_project_quota_is_full(
             )
             db.add_all([running, queued])
             # 把项目并发上限压到 1，已有 1 条 RUNNING → 不应再抢占。
-            from billing_qa.models.workspace import Project
+            from agent_eval.models.workspace import Project
 
             project = await db.get(Project, task.project_id)
             assert project is not None
@@ -419,7 +419,7 @@ async def test_claim_batch_skips_when_project_quota_is_full(
     finally:
         if original_limit is not None:
             async with SessionLocal() as db:
-                from billing_qa.models.workspace import Project
+                from agent_eval.models.workspace import Project
 
                 task = await db.get(BatchTask, task_id) if task_id else None
                 if task is not None:
@@ -611,7 +611,7 @@ async def test_fair_claim_skips_saturated_project_head_of_line(
     """项目 A 占满并发且排队大量用例时，项目 B 仍能在同批次被抢占。"""
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用")
-    from billing_qa.models.workspace import Project
+    from agent_eval.models.workspace import Project
 
     monkeypatch.setattr(control_store, "_redis", None)
     monkeypatch.setattr(control_store, "_connected", False)
@@ -744,7 +744,7 @@ async def test_claim_batch_commit_error_releases_redis_slots(
         pytest.skip("PostgreSQL 不可用")
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from billing_qa.models.workspace import Project
+    from agent_eval.models.workspace import Project
 
     monkeypatch.setattr(control_store, "_redis", None)
     monkeypatch.setattr(control_store, "_connected", False)
@@ -836,8 +836,8 @@ async def test_dispatch_plan_enqueues_instead_of_inline_execution(
     """INLINE=false 时到期计划只写 QUEUED，不在 cron 进程内直接执行。"""
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用")
-    from billing_qa.models.workspace import Project
-    from billing_qa.services.engine.schedule import _dispatch_plan
+    from agent_eval.models.workspace import Project
+    from agent_eval.services.engine.schedule import _dispatch_plan
 
     monkeypatch.setattr(settings, "inline_worker_enabled", False)
     plan_id: int | None = None
@@ -995,7 +995,7 @@ async def _bump_project_concurrency(task_id: int, limit: int = 20) -> int:
     同文件中部分存量用例会留下 90s TTL 的并发槽位成员；多 Worker 并行的围栏用例
     需要足够槽位，避免被前序用例的残留槽位误伤。
     """
-    from billing_qa.models.workspace import Project
+    from agent_eval.models.workspace import Project
 
     async with open_bypass_session() as db:
         task = await db.get(BatchTask, task_id)
@@ -1009,7 +1009,7 @@ async def _bump_project_concurrency(task_id: int, limit: int = 20) -> int:
 
 
 async def _restore_project_concurrency(task_id: int, original: int) -> None:
-    from billing_qa.models.workspace import Project
+    from agent_eval.models.workspace import Project
 
     async with open_bypass_session() as db:
         task = await db.get(BatchTask, task_id)
@@ -1488,8 +1488,8 @@ def _outcome(status: str, *, score: float, judge_name: str) -> RunOutcome:
 
 
 async def _child_counts(execution_id: int) -> dict[str, int]:
-    from billing_qa.models.execution import JudgeResult, TurnTrace
-    from billing_qa.models.gold_query import FactResult
+    from agent_eval.models.execution import JudgeResult, TurnTrace
+    from agent_eval.models.gold_query import FactResult
 
     async with open_bypass_session() as db:
         return {

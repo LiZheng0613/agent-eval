@@ -13,13 +13,13 @@ import httpx
 import pytest
 import yaml
 
-from billing_qa.core import event_bus as event_bus_module
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
-from billing_qa.core.event_bus import EventBus
-from billing_qa.core.logging import JsonFormatter
-from billing_qa.db import session as session_module
-from billing_qa.main import app
+from agent_eval.core import event_bus as event_bus_module
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import control_store
+from agent_eval.core.event_bus import EventBus
+from agent_eval.core.logging import JsonFormatter
+from agent_eval.db import session as session_module
+from agent_eval.main import app
 
 pytestmark = pytest.mark.asyncio
 
@@ -48,7 +48,7 @@ async def test_health_live_has_zero_external_io(monkeypatch: pytest.MonkeyPatch)
     async def _redis_down() -> bool:
         return False
 
-    monkeypatch.setattr("billing_qa.main.SessionLocal", lambda: _BrokenSession())
+    monkeypatch.setattr("agent_eval.main.SessionLocal", lambda: _BrokenSession())
     monkeypatch.setattr(control_store, "ping", _redis_down)
     async with _client() as client:
         response = await client.get("/health/live")
@@ -60,7 +60,7 @@ async def test_health_ready_returns_503_when_shutting_down(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """/health/ready 收到 SIGTERM 置位后立即 503，完成优雅摘流。"""
-    import billing_qa.main as main_module
+    import agent_eval.main as main_module
 
     async def _ping_ok() -> bool:
         return True
@@ -84,7 +84,7 @@ async def test_health_ready_returns_503_when_dependency_down(
     async def _ping_down() -> bool:
         return False
 
-    import billing_qa.main as main_module
+    import agent_eval.main as main_module
 
     main_module._shutting_down = False
     monkeypatch.setattr(control_store, "ping", _ping_down)
@@ -115,12 +115,12 @@ async def test_metrics_endpoint_reports_cluster_queue_metrics(
         response = await client.get("/metrics")
     assert response.status_code == 200
     body = response.text
-    assert "bqb_queue_depth" in body
-    assert "bqb_worker_in_flight" in body
-    assert "bqb_claim_rollback_total" in body
-    assert "bqb_orphan_reclaim_total" in body
-    assert "bqb_cache_requests_total" in body
-    assert "bqb_http_request_duration_seconds" in body
+    assert "agent_eval_queue_depth" in body
+    assert "agent_eval_worker_in_flight" in body
+    assert "agent_eval_claim_rollback_total" in body
+    assert "agent_eval_orphan_reclaim_total" in body
+    assert "agent_eval_cache_requests_total" in body
+    assert "agent_eval_http_request_duration_seconds" in body
 
 
 async def test_metrics_endpoint_disabled_returns_404(
@@ -135,7 +135,7 @@ async def test_metrics_endpoint_disabled_returns_404(
 async def test_json_logging_emits_single_line_structured_payload() -> None:
     formatter = JsonFormatter()
     record = logging.LogRecord(
-        name="billing_qa.verify",
+        name="agent_eval.verify",
         level=logging.WARNING,
         pathname=__file__,
         lineno=1,
@@ -147,7 +147,7 @@ async def test_json_logging_emits_single_line_structured_payload() -> None:
     record.worker_id = "w-1"
     payload = json.loads(formatter.format(record))
     assert payload["level"] == "WARNING"
-    assert payload["logger"] == "billing_qa.verify"
+    assert payload["logger"] == "agent_eval.verify"
     assert payload["message"] == "worker w-1 lost lease"
     assert payload["role"] == settings.app_role
     assert payload["worker_id"] == "w-1"
@@ -463,9 +463,9 @@ async def test_container_images_and_python_baseline_are_upgraded() -> None:
     assert '"mcp>=1.20.0,<2.0.0"' in pyproject
 
     for relative in (
-        "backend/billing_qa/services/engine/executor.py",
-        "backend/billing_qa/services/engine/queue.py",
-        "backend/billing_qa/services/engine/scheduler.py",
+        "backend/agent_eval/services/engine/executor.py",
+        "backend/agent_eval/services/engine/queue.py",
+        "backend/agent_eval/services/engine/scheduler.py",
     ):
         source = (_REPO_ROOT / relative).read_text(encoding="utf-8")
         assert "uuid.uuid7()" in source, relative

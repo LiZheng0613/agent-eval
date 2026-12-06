@@ -13,13 +13,13 @@ async function seedAuth(page: Page): Promise<void> {
   expect(response.ok()).toBeTruthy()
   const { access_token: token } = await response.json()
   await page.addInitScript((value: string) => {
-    localStorage.setItem('billing_qa_token', value)
+    localStorage.setItem('agent_eval_token', value)
   }, token)
   await page.goto('/cases')
 }
 
 async function api(page: Page, path: string, method = 'GET', data?: unknown) {
-  const token = await page.evaluate(() => localStorage.getItem('billing_qa_token'))
+  const token = await page.evaluate(() => localStorage.getItem('agent_eval_token'))
   return page.request.fetch(`/api/v1${path}`, {
     method,
     headers: {

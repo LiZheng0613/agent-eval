@@ -10,7 +10,7 @@ Create Date: ${create_date}
 # 1. 任何新增业务表必须在同一迁移中明确归属层级：L1 全局 / L2 混合共享 / L3 强隔离；
 # 2. L2 表必须新增可空 project_id（FK project.id, ondelete=CASCADE）；
 #    L3 表必须新增 project_id NOT NULL，并建立以 project_id 为最左列的热路径索引；
-# 3. L2/L3 表必须在同一迁移内调用 billing_qa/db/rls.py 的
+# 3. L2/L3 表必须在同一迁移内调用 agent_eval/db/rls.py 的
 #    enable_hybrid_rls / enable_strict_rls 开启 ENABLE + FORCE ROW LEVEL SECURITY；
 # 4. 禁止在热发布迁移中 DROP COLUMN 或破坏性改列类型（Expand-and-Contract）。
 #

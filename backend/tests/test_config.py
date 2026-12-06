@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from billing_qa.core.config import Settings
+from agent_eval.core.config import Settings
 
 
 def test_env_file_falls_back_to_backend_directory() -> None:
@@ -39,7 +39,7 @@ def test_password_is_url_encoded() -> None:
     settings = Settings(
         postgres_user="user",
         postgres_password="p@ss/word",
-        postgres_db="batch_test",
+        postgres_db="agent_eval",
         database_url=None,
     )
     assert settings.async_database_url.startswith(

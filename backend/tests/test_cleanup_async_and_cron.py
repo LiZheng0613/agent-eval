@@ -9,14 +9,14 @@ from typing import Any
 import pytest
 from sqlalchemy import delete
 
-from billing_qa.core.control_store import control_store
-from billing_qa.db.base import now
-from billing_qa.db.session import open_bypass_session
-from billing_qa.models.maintenance import MaintenanceRun
-from billing_qa.services.maintenance import cleanup as cleanup_module
-from billing_qa.services.maintenance import dispatcher as dispatcher_module
-from billing_qa.services.maintenance.cleanup import CleanupResult
-from billing_qa.services.maintenance.dispatcher import (
+from agent_eval.core.control_store import control_store
+from agent_eval.db.base import now
+from agent_eval.db.session import open_bypass_session
+from agent_eval.models.maintenance import MaintenanceRun
+from agent_eval.services.maintenance import cleanup as cleanup_module
+from agent_eval.services.maintenance import dispatcher as dispatcher_module
+from agent_eval.services.maintenance.cleanup import CleanupResult
+from agent_eval.services.maintenance.dispatcher import (
     cleanup_dispatcher,
     submit_manual_cleanup,
 )
@@ -127,9 +127,9 @@ async def test_dispatcher_stop_cancels_pending_manual_runs(
 async def test_maintenance_endpoint_returns_202_with_run_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from billing_qa.api.v1 import maintenance as maintenance_api
-    from billing_qa.core.context import current_project_var
-    from billing_qa.schemas.maintenance import CleanupRunRequest
+    from agent_eval.api.v1 import maintenance as maintenance_api
+    from agent_eval.core.context import current_project_var
+    from agent_eval.schemas.maintenance import CleanupRunRequest
 
     async def fake_run(self: Any, **kwargs: Any) -> CleanupResult:
         return _fake_result()
@@ -162,7 +162,7 @@ async def test_maintenance_endpoint_returns_202_with_run_id(
 # P2-08 cron 优雅停机
 # ---------------------------------------------------------------------- #
 async def test_orphan_loop_releases_redis_lock_on_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa import cron_main
+    from agent_eval import cron_main
 
     async def noop_reclaim(**_kwargs: Any) -> list[int]:
         await asyncio.sleep(0.05)
@@ -184,7 +184,7 @@ async def test_orphan_loop_releases_redis_lock_on_stop(monkeypatch: pytest.Monke
 
 
 async def test_signal_handlers_installed_and_set_stop_event() -> None:
-    from billing_qa import cron_main
+    from agent_eval import cron_main
 
     stop_event = asyncio.Event()
     # Windows ProactorEventLoop 下 add_signal_handler 抛 NotImplementedError，应回退到 signal.signal

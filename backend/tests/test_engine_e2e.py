@@ -10,20 +10,20 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.core.control_store import control_store
-from billing_qa.db.session import SessionLocal
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.models.test_case import TestCaseRevision as CaseRevision
-from billing_qa.services.engine.context import load_execution_context
-from billing_qa.services.engine.executor import CaseExecutor
-from billing_qa.services.engine.metrics import compute_task_metrics
-from billing_qa.services.engine.scheduler import scheduler
-from billing_qa.services.llm.client import LLMError
-from billing_qa.services.revision.snapshot import build_snapshot
-from billing_qa.services.storage.hydrate import (
+from agent_eval.core.control_store import control_store
+from agent_eval.db.session import SessionLocal
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision as CaseRevision
+from agent_eval.services.engine.context import load_execution_context
+from agent_eval.services.engine.executor import CaseExecutor
+from agent_eval.services.engine.metrics import compute_task_metrics
+from agent_eval.services.engine.scheduler import scheduler
+from agent_eval.services.llm.client import LLMError
+from agent_eval.services.revision.snapshot import build_snapshot
+from agent_eval.services.storage.hydrate import (
     hydrate_turns,
     load_case_snapshot,
 )

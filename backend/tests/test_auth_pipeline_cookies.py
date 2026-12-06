@@ -9,15 +9,15 @@ from typing import Any
 import httpx
 import pytest
 
-from billing_qa.core.context import current_secret_values_var
-from billing_qa.core.net_guard import SSRFBlockedError
-from billing_qa.core.secret_masker import mask_cookies_template, mask_pre_hook
-from billing_qa.services.adapter.target_api import (
+from agent_eval.core.context import current_secret_values_var
+from agent_eval.core.net_guard import SSRFBlockedError
+from agent_eval.core.secret_masker import mask_cookies_template, mask_pre_hook
+from agent_eval.services.adapter.target_api import (
     EnvContext,
     TargetApiAdapter,
     _sanitize_headers,
 )
-from billing_qa.services.storage.trace_store import trace_store
+from agent_eval.services.storage.trace_store import trace_store
 
 
 class _State:
@@ -381,7 +381,7 @@ async def test_adapter_payload_has_no_plaintext_token(mock_apis) -> None:
 
 @pytest.mark.asyncio
 async def test_cold_trace_file_contains_no_plaintext(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("billing_qa.services.storage.trace_store.settings.trace_storage_dir", str(tmp_path))
+    monkeypatch.setattr("agent_eval.services.storage.trace_store.settings.trace_storage_dir", str(tmp_path))
     token = "secret-token-123456"
     cookie_value = "secret-cookie-abcdef"
     token_var = current_secret_values_var.set(frozenset({token, cookie_value}))

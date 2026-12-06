@@ -24,20 +24,20 @@ from test_rbac_and_onboarding import (
     _project,
 )
 
-from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
-from billing_qa.core.exceptions import ForbiddenError
-from billing_qa.core.permissions import ALL_PERMISSION_CODES
-from billing_qa.db.session import open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.case_promotion import CasePromotion
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, TurnTrace
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.models.test_case import TestCaseRevision as RevisionModel
-from billing_qa.models.user import SysAuditLog, SysPermission, SysRole, SysUser, sys_role_permission
-from billing_qa.models.workspace import DomainMember, Project, ProjectMember
-from billing_qa.services.case_flow import service as cf
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser
+from agent_eval.core.exceptions import ForbiddenError
+from agent_eval.core.permissions import ALL_PERMISSION_CODES
+from agent_eval.db.session import open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.case_promotion import CasePromotion
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, TurnTrace
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision as RevisionModel
+from agent_eval.models.user import SysAuditLog, SysPermission, SysRole, SysUser, sys_role_permission
+from agent_eval.models.workspace import DomainMember, Project, ProjectMember
+from agent_eval.services.case_flow import service as cf
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 

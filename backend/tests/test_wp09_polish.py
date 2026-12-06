@@ -10,21 +10,21 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import delete, select
 
-from billing_qa.core.config import settings
-from billing_qa.core.security import (
+from agent_eval.core.config import settings
+from agent_eval.core.security import (
     PAT_LAST_USED_THROTTLE_SECONDS,
     pat_last_used_due,
 )
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, open_bypass_session
-from billing_qa.models.environment import Environment
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.workspace import Project
-from billing_qa.services.engine.queue import (
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.environment import Environment
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.workspace import Project
+from agent_eval.services.engine.queue import (
     WORKER_DRAIN_RESTART_EXIT_CODE,
     WorkerRunner,
 )
-from billing_qa.services.engine.schedule import generate_task_code
+from agent_eval.services.engine.schedule import generate_task_code
 
 pytestmark = pytest.mark.asyncio
 
@@ -79,9 +79,9 @@ async def _db_ready() -> bool:
 
 
 async def test_fact_stats_limit_and_min_total(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.api.v1 import stats as stats_api
-    from billing_qa.models.execution import ExecutionRecord
-    from billing_qa.models.test_case import TestCase
+    from agent_eval.api.v1 import stats as stats_api
+    from agent_eval.models.execution import ExecutionRecord
+    from agent_eval.models.test_case import TestCase
 
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用")

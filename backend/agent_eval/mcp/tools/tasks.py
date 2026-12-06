@@ -1,0 +1,618 @@
+"""域 3：批量任务与定时计划全生命周期（6 个工具）。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
+
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
+
+from agent_eval.core.config import settings
+from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
+from agent_eval.mcp.formatter import pagination, resource_ref, web_url
+from agent_eval.mcp.schemas import McpToolResult
+from agent_eval.mcp.tools import (
+    guarded,
+    page_params,
+    project_scope,
+    require,
+)
+
+#: 需要服务端两阶段确认的破坏性动作（R2 FINAL-29）
+_CONFIRM_REQUIRED_ACTIONS = frozenset({"abort"})
+_READ = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_WRITE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+_CONTROL = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+_RUNTIME_UPDATE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_TERMINAL_STATUSES = {"COMPLETED", "ABORTED", "FAILED"}
+_ERROR_STATUSES = {
+    "ERROR",
+    "FAILED",
+    "ABORTED",
+    "MAX_TURNS_EXCEEDED",
+    "REPETITION_ABORT",
+}
+
+ProgressReporter = Callable[[float, str | None], Awaitable[None]]
+
+
+async def list_tasks(
+    client: InternalBackendClient,
+    *,
+    status: str | None = None,
+    schedule_type: str | None = None,
+    keyword: str | None = None,
+    include_runs: bool = False,
+    page: int = 1,
+    page_size: int = 20,
+) -> McpToolResult:
+    safe_page, safe_size = page_params(page, page_size, max_page_size=50)
+    data = await client.request_json(
+        "GET",
+        "/tasks",
+        params={
+            "status": status,
+            "schedule_type": schedule_type,
+            "keyword": keyword,
+            "include_runs": include_runs,
+            "page": safe_page,
+            "page_size": safe_size,
+        },
+    )
+    items = (data or {}).get("items", [])
+    total = int((data or {}).get("total", 0))
+    return McpToolResult(
+        summary=f"共 {total} 个任务/计划，本页 {len(items)} 个",
+        data={"items": items},
+        pagination=pagination(safe_page, safe_size, total),
+        web_url=web_url("/tasks"),
+        hints=["用 get_task_progress 查看实时指标，用 control_task 控制生命周期"],
+    )
+
+
+async def create_task(
+    client: InternalBackendClient,
+    *,
+    name: str,
+    description: str | None = None,
+    case_scope: str = "SELECTED",
+    case_ids: list[int] | None = None,
+    environment_id: int | None = None,
+    concurrency: int = 3,
+    qps_limit: float = 5.0,
+    retry_on_error: bool = True,
+    max_error_retries: int = 2,
+    enable_self_check: bool = False,
+    schedule_type: str = "IMMEDIATE",
+    scheduled_at: str | None = None,
+    schedule_time: str | None = None,
+    schedule_weekdays: list[int] | None = None,
+    repeat_rounds: int = 1,
+    auto_start: bool = True,
+) -> McpToolResult:
+    payload: dict[str, Any] = {
+        "name": name,
+        "description": description,
+        "case_scope": case_scope,
+        "case_ids": case_ids or [],
+        "environment_id": environment_id,
+        "concurrency": concurrency,
+        "qps_limit": qps_limit,
+        "retry_on_error": retry_on_error,
+        "max_error_retries": max_error_retries,
+        "enable_self_check": enable_self_check,
+        "schedule_type": schedule_type,
+        "scheduled_at": scheduled_at,
+        "schedule_time": schedule_time,
+        "schedule_weekdays": schedule_weekdays or [],
+        "repeat_rounds": repeat_rounds,
+        "auto_start": auto_start,
+    }
+    data = await client.request_json("POST", "/tasks", json_body=payload)
+    task_id = data.get("id") if isinstance(data, dict) else None
+    return McpToolResult(
+        summary=(
+            f"已创建任务 {task_id}（{schedule_type}），"
+            f"用例数 {data.get('total_cases', 0) if isinstance(data, dict) else 0}"
+        ),
+        data={"task": data},
+        web_url=web_url(f"/tasks/{task_id}") if task_id else web_url("/tasks"),
+        resource_links=(
+            [resource_ref(f"agent-eval://tasks/{task_id}", f"任务 {task_id}")]
+            if task_id
+            else []
+        ),
+        hints=[
+            "任务为异步执行，可调用 get_task_progress 轮询进度（wait_seconds 最多 30 秒）",
+        ],
+    )
+
+
+async def task_progress(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    wait_seconds: int = 0,
+    include_runs: bool = False,
+    reporter: ProgressReporter | None = None,
+) -> McpToolResult:
+    safe_wait = max(0, min(int(wait_seconds), 30))
+    detail = await client.request_json("GET", f"/tasks/{task_id}")
+    elapsed = 0
+    while (
+        safe_wait > 0
+        and elapsed < safe_wait
+        and isinstance(detail, dict)
+        and detail.get("status") not in _TERMINAL_STATUSES
+    ):
+        await asyncio.sleep(1)
+        elapsed += 1
+        detail = await client.request_json("GET", f"/tasks/{task_id}")
+        if reporter is not None:
+            await reporter(
+                elapsed / safe_wait * 100,
+                f"任务 {task_id} 状态 {detail.get('status')}",
+            )
+    metrics = await client.request_json("GET", f"/tasks/{task_id}/metrics")
+    runs: Any = None
+    if include_runs:
+        runs = await client.request_json(
+            "GET", f"/tasks/{task_id}/runs", params={"page": 1, "page_size": 10}
+        )
+    status = detail.get("status") if isinstance(detail, dict) else "UNKNOWN"
+    progress = metrics.get("progress") if isinstance(metrics, dict) else None
+    return McpToolResult(
+        summary=(
+            f"任务 {task_id} 当前 {status}"
+            + (f"，进度 {progress}%" if progress is not None else "")
+            + (f"（已等待 {elapsed}s）" if elapsed else "")
+        ),
+        data={"task": detail, "metrics": metrics, "runs": runs},
+        web_url=web_url(f"/tasks/{task_id}"),
+        resource_links=[
+            resource_ref(f"agent-eval://tasks/{task_id}", f"任务 {task_id}")
+        ],
+        hints=["用 get_task_failures 聚合失败与压线用例，或用 control_task 控制任务"],
+    )
+
+
+def collect_task_issues(
+    records: list[dict[str, Any]], *, include_borderline: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """把全量 latest_per_case 记录分类为失败 / 压线，并统计状态分布。"""
+    failed: list[dict[str, Any]] = []
+    borderline: list[dict[str, Any]] = []
+    status_distribution: dict[str, int] = {}
+    for item in records:
+        status = str(item.get("status") or "UNKNOWN")
+        status_distribution[status] = status_distribution.get(status, 0) + 1
+        passed = item.get("pass_flag")
+        score = item.get("total_score")
+        if passed is False or status in _ERROR_STATUSES:
+            failed.append(item)
+        elif (
+            include_borderline
+            and passed is True
+            and score is not None
+            and float(score) < settings.report_borderline_score
+        ):
+            borderline.append(item)
+    return failed, borderline, status_distribution
+
+
+def paginate_issues(
+    failed: list[dict[str, Any]],
+    borderline: list[dict[str, Any]],
+    *,
+    page: int,
+    page_size: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按失败优先的顺序对「失败 + 压线」聚合列表做分页。"""
+    combined: list[tuple[str, dict[str, Any]]] = [
+        ("failed", item) for item in failed
+    ] + [("borderline", item) for item in borderline]
+    start = (page - 1) * page_size
+    end = start + page_size
+    page_items = combined[start:end]
+    return (
+        [item for kind, item in page_items if kind == "failed"],
+        [item for kind, item in page_items if kind == "borderline"],
+    )
+
+
+async def task_failures(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    include_borderline: bool = False,
+    include_retry_candidates: bool = True,
+    page: int = 1,
+    page_size: int = 20,
+) -> McpToolResult:
+    safe_page, safe_size = page_params(page, page_size, max_page_size=50)
+    # 后端 /tasks/{id}/executions 单页最多 200 条。这里先遍历拉全量
+    # latest_per_case 记录再在内存聚合，避免只扫描第一页导致漏报失败。
+    records: list[dict[str, Any]] = []
+    scan_page = 1
+    scan_page_size = 200
+    total_records = 0
+    while scan_page <= 100:
+        data = await client.request_json(
+            "GET",
+            f"/tasks/{task_id}/executions",
+            params={
+                "latest_per_case": True,
+                "page": scan_page,
+                "page_size": scan_page_size,
+            },
+        )
+        batch = [
+            item
+            for item in ((data or {}).get("items") or [])
+            if isinstance(item, dict)
+        ]
+        total_records = int((data or {}).get("total", 0))
+        records.extend(batch)
+        if not batch or len(records) >= total_records:
+            break
+        scan_page += 1
+
+    failed, borderline, status_distribution = collect_task_issues(
+        records, include_borderline=include_borderline
+    )
+    page_failed, page_borderline = paginate_issues(
+        failed, borderline, page=safe_page, page_size=safe_size
+    )
+    retry_candidates: Any = None
+    if include_retry_candidates:
+        retry_candidates = await client.request_json(
+            "GET", f"/tasks/{task_id}/retry-candidates"
+        )
+    links = [
+        resource_ref(
+            f"agent-eval://executions/{item['id']}/trace",
+            f"执行 {item['id']} Trace",
+        )
+        for item in failed[:5]
+        if item.get("id") is not None
+    ]
+    issue_total = len(failed) + len(borderline)
+    return McpToolResult(
+        summary=(
+            f"任务 {task_id} 共扫描 {len(records)} 条最新执行："
+            f"失败/异常 {len(failed)} 条"
+            + (f"，压线通过 {len(borderline)} 条" if include_borderline else "")
+            + f"；本页返回 {len(page_failed) + len(page_borderline)} 条"
+        ),
+        data={
+            "failed": page_failed,
+            "borderline": page_borderline,
+            "retry_candidates": retry_candidates,
+            "counts": {
+                "failed": len(failed),
+                "borderline": len(borderline),
+                "issues": issue_total,
+                "scanned_cases": len(records),
+            },
+            "status_distribution": status_distribution,
+        },
+        pagination=pagination(safe_page, safe_size, issue_total),
+        web_url=web_url(f"/tasks/{task_id}"),
+        resource_links=links,
+        hints=["可对失败用例调用 control_task(action=\"retry_failed\") 重跑"],
+    )
+
+
+async def control_task(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    action: str,
+    case_ids: list[int] | None = None,
+    case_id: int | None = None,
+    confirm_token: str | None = None,
+) -> McpToolResult:
+    if action == "retry_cases":
+        require(case_ids, "retry_cases 需要 case_ids")
+        data = await client.request_json(
+            "POST", f"/tasks/{task_id}/cases/retry", json_body={"case_ids": case_ids}
+        )
+    elif action == "retry_case":
+        require(case_id, "retry_case 需要 case_id")
+        data = await client.request_json(
+            "POST", f"/tasks/{task_id}/cases/{case_id}/retry"
+        )
+    else:
+        path_map = {
+            "start": "start",
+            "run_now": "run-now",
+            "abort": "abort",
+            "stop_plan": "stop-plan",
+            "resume": "resume",
+            "retry_failed": "retry-failed",
+            "continue_rounds": "continue-rounds",
+        }
+        suffix = path_map.get(action)
+        if suffix is None:
+            raise ValueError(f"未知 action: {action}")
+        if action in _CONFIRM_REQUIRED_ACTIONS:
+            # R2 FINAL-29：终止任务会取消全部在途用例且不可撤销，必须两阶段确认
+            params = {"task_id": task_id, "action": action}
+            if not await consume_confirm_token(
+                confirm_token,
+                tool_name="control_task",
+                action=action,
+                params=params,
+            ):
+                preview = await client.request_json("GET", f"/tasks/{task_id}")
+                return await issue_confirm_token(
+                    tool_name="control_task",
+                    action=action,
+                    params=params,
+                    preview=preview,
+                    summary=f"终止任务 {task_id}（在途用例将被取消，不可撤销）",
+                    web_url=web_url(f"/tasks/{task_id}"),
+                    hints=["可用 get_task_progress 查看任务当前进度后再确认"],
+                )
+        data = await client.request_json("POST", f"/tasks/{task_id}/{suffix}")
+    return McpToolResult(
+        summary=f"任务 {task_id} 已执行 {action} 操作",
+        data={"result": data},
+        web_url=web_url(f"/tasks/{task_id}"),
+        hints=["用 get_task_progress 查看操作后的最新状态"],
+    )
+
+
+async def update_task_config(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    target: str,
+    payload: dict[str, Any] | None = None,
+) -> McpToolResult:
+    require(payload, f"{target} 需要 payload")
+    suffix = "schedule" if target == "schedule" else "runtime-config"
+    data = await client.request_json(
+        "PUT", f"/tasks/{task_id}/{suffix}", json_body=payload
+    )
+    target_label = "定时计划" if target == "schedule" else "运行态参数"
+    return McpToolResult(
+        summary=f"已调整任务 {task_id} 的{target_label}",
+        data={"task": data},
+        web_url=web_url(f"/tasks/{task_id}"),
+    )
+
+
+def register(mcp: FastMCP, client: InternalBackendClient) -> None:
+    @mcp.tool(name="list_tasks", title="任务与计划列表", annotations=_READ)
+    async def list_tasks_tool(
+        status: str | None = None,
+        schedule_type: str | None = None,
+        keyword: str | None = None,
+        include_runs: bool = False,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> McpToolResult:
+        """返回任务状态、chain_status、进度与通过率。"""
+        return await guarded(
+            lambda: list_tasks(
+                client,
+                status=status,
+                schedule_type=schedule_type,
+                keyword=keyword,
+                include_runs=include_runs,
+                page=page,
+                page_size=page_size,
+            ),
+            summary="获取任务列表",
+        )
+
+    @mcp.tool(
+        name="create_task", title="创建批量任务或定时计划", annotations=_WRITE
+    )
+    async def create_task_tool(
+        name: str,
+        description: str | None = None,
+        case_scope: Literal["SELECTED", "ALL_ACTIVE"] = "SELECTED",
+        case_ids: list[int] | None = None,
+        environment_id: int | None = None,
+        concurrency: int = 3,
+        qps_limit: float = 5.0,
+        retry_on_error: bool = True,
+        max_error_retries: int = 2,
+        enable_self_check: bool = False,
+        schedule_type: Literal[
+            "IMMEDIATE", "SCHEDULED", "DAILY", "WEEKLY"
+        ] = "IMMEDIATE",
+        scheduled_at: str | None = None,
+        schedule_time: str | None = None,
+        schedule_weekdays: list[int] | None = None,
+        repeat_rounds: int = 1,
+        auto_start: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
+        """支持立即批量回归、连续多轮、定时/每日/每周计划。"""
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await create_task(
+                    client,
+                    name=name,
+                    description=description,
+                    case_scope=case_scope,
+                    case_ids=case_ids,
+                    environment_id=environment_id,
+                    concurrency=concurrency,
+                    qps_limit=qps_limit,
+                    retry_on_error=retry_on_error,
+                    max_error_retries=max_error_retries,
+                    enable_self_check=enable_self_check,
+                    schedule_type=schedule_type,
+                    scheduled_at=scheduled_at,
+                    schedule_time=schedule_time,
+                    schedule_weekdays=schedule_weekdays,
+                    repeat_rounds=repeat_rounds,
+                    auto_start=auto_start,
+                )
+
+        return await guarded(_run, summary="创建任务")
+
+    @mcp.tool(name="get_task_progress", title="任务详情、实时指标与历次运行", annotations=_READ)
+    async def get_task_progress(
+        ctx: Context,
+        task_id: int,
+        wait_seconds: int = 0,
+        include_runs: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
+        """wait_seconds>0 时短轮询并上报 MCP Progress，返回分布、时延与 ETA。"""
+
+        async def reporter(progress: float, message: str | None) -> None:
+            try:
+                await ctx.report_progress(progress, 100, message)
+            except Exception:
+                return
+
+        async def _progress_with_scope(
+            project_id: int | None,
+            project_code: str | None,
+            task_id: int,
+            wait_seconds: int,
+            include_runs: bool,
+            reporter,
+        ) -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await task_progress(
+                    client,
+                    task_id=task_id,
+                    wait_seconds=wait_seconds,
+                    include_runs=include_runs,
+                    reporter=reporter,
+                )
+
+        return await guarded(
+            lambda: _progress_with_scope(
+                project_id, project_code, task_id, wait_seconds, include_runs, reporter
+            ),
+            summary="获取任务进度",
+        )
+
+    @mcp.tool(
+        name="get_task_failures",
+        title="任务失败聚类与可重试候选",
+        annotations=_READ,
+    )
+    async def get_task_failures(
+        task_id: int,
+        include_borderline: bool = False,
+        include_retry_candidates: bool = True,
+        page: int = 1,
+        page_size: int = 20,
+        compact: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
+        """聚合失败/异常/熔断/压线用例明细，附 Trace 链接与可重试分组。"""
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                result = await task_failures(
+                    client,
+                    task_id=task_id,
+                    include_borderline=include_borderline,
+                    include_retry_candidates=include_retry_candidates,
+                    page=page,
+                    page_size=page_size,
+                )
+                if compact and isinstance(result.data, dict):
+                    data = dict(result.data)
+                    failed = data.get("failed") or []
+                    borderline = data.get("borderline") or []
+                    keep = ("execution_id", "case_id", "case_code", "status", "fail_reason")
+                    data["failed"] = [
+                        {key: item.get(key) for key in keep} for item in failed[:10]
+                    ]
+                    data["borderline"] = [
+                        {key: item.get(key) for key in keep} for item in borderline[:5]
+                    ]
+                    result.data = data
+                return result
+
+        return await guarded(_run, summary="获取任务失败明细")
+
+    @mcp.tool(name="control_task", title="任务生命周期控制", annotations=_CONTROL)
+    async def control_task_tool(
+        task_id: int,
+        action: Literal[
+            "start",
+            "run_now",
+            "abort",
+            "stop_plan",
+            "resume",
+            "retry_failed",
+            "continue_rounds",
+            "retry_cases",
+            "retry_case",
+        ],
+        case_ids: list[int] | None = None,
+        case_id: int | None = None,
+        confirm_token: str | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
+        """覆盖启动、立即触发、终止、停计划、续做、失败重跑与用例重试。
+
+        ``abort`` 为两阶段确认：首次调用只返回任务快照与 ``confirm_token``，
+        需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正终止。
+        """
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await control_task(
+                    client,
+                    task_id=task_id,
+                    action=action,
+                    case_ids=case_ids,
+                    case_id=case_id,
+                    confirm_token=confirm_token,
+                )
+
+        return await guarded(_run, summary="任务控制")
+
+    @mcp.tool(
+        name="update_task_config", title="调整定时计划或运行态参数", annotations=_RUNTIME_UPDATE
+    )
+    async def update_task_config_tool(
+        task_id: int,
+        target: Literal["schedule", "runtime_config"],
+        payload: dict[str, Any],
+    ) -> McpToolResult:
+        """动态调整运行中任务的并发/QPS/重试策略/自检开关或修改周期计划。"""
+        return await guarded(
+            lambda: update_task_config(
+                client, task_id=task_id, target=target, payload=payload
+            ),
+            summary="调整任务配置",
+        )

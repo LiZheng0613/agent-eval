@@ -7,9 +7,9 @@ from typing import Any, Self
 
 import pytest
 
-from billing_qa.services.engine import executor as executor_module
-from billing_qa.services.engine.executor import CaseExecutor, ConversationResult, RunOutcome
-from billing_qa.services.grading.types import (
+from agent_eval.services.engine import executor as executor_module
+from agent_eval.services.engine.executor import CaseExecutor, ConversationResult, RunOutcome
+from agent_eval.services.grading.types import (
     AnswerGrading,
     BehaviorResult,
 )
@@ -81,7 +81,7 @@ async def test_contract_unverified_lands_as_retryable_or_config_error(
 ) -> None:
     """P0-05：全部 Must 无法验证 → ExecutionStatus.ERROR + 明确 error_kind，绝不落 PASS。"""
     monkeypatch.setattr(
-        "billing_qa.services.grading.grade_answer",
+        "agent_eval.services.grading.grade_answer",
         lambda **kwargs: _grading_value(_unverified_grading(reason)),
     )
     monkeypatch.setattr(
@@ -104,7 +104,7 @@ async def test_contract_unverified_lands_as_retryable_or_config_error(
 
 
 async def test_contract_unverified_is_retryable_only_for_grading_reason() -> None:
-    from billing_qa.services.engine.error_policy import (
+    from agent_eval.services.engine.error_policy import (
         ERROR_KIND_CONTRACT_UNVERIFIED,
         ERROR_KIND_GRADING_UNVERIFIED,
         RETRYABLE_ERROR_KINDS,

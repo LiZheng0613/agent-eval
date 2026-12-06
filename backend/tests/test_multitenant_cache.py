@@ -9,19 +9,19 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import delete, select, text
 
-from billing_qa.api.v1 import workspaces as workspaces_module
-from billing_qa.core import asset_scope
-from billing_qa.core.cache import read_cache
-from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
-from billing_qa.core.control_store import control_store
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.core.project_scope import resolve_project_for_user
-from billing_qa.db.session import SessionLocal, open_bypass_session, set_test_default_project_id
-from billing_qa.models.model_config import ModelConfig
-from billing_qa.models.prompt_template import PromptTemplate
-from billing_qa.models.user import SysRole, SysUser
-from billing_qa.models.workspace import Project, ProjectMember
+from agent_eval.api.v1 import workspaces as workspaces_module
+from agent_eval.core import asset_scope
+from agent_eval.core.cache import read_cache
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser
+from agent_eval.core.control_store import control_store
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.core.project_scope import resolve_project_for_user
+from agent_eval.db.session import SessionLocal, open_bypass_session, set_test_default_project_id
+from agent_eval.models.model_config import ModelConfig
+from agent_eval.models.prompt_template import PromptTemplate
+from agent_eval.models.user import SysRole, SysUser
+from agent_eval.models.workspace import Project, ProjectMember
 
 pytestmark = pytest.mark.asyncio
 
@@ -184,7 +184,7 @@ async def test_authz_cache_is_tenant_isolated_and_epoch_invalidated(
     user_a_id, user_a_name = authz_users[0]
     user_a = _current_user(user_a_id, user_a_name)
 
-    import billing_qa.core.project_scope as project_scope
+    import agent_eval.core.project_scope as project_scope
 
     original = project_scope.compute_project_permissions
     calls = {"count": 0}
@@ -499,8 +499,8 @@ async def test_worker_micro_cache_bounds_qps_limit_reads(
     monkeypatch: pytest.MonkeyPatch,
     projects: tuple[int, int, int],
 ) -> None:
-    from billing_qa.models.task import BatchTask
-    from billing_qa.services.engine import queue as queue_module
+    from agent_eval.models.task import BatchTask
+    from agent_eval.services.engine import queue as queue_module
 
     project_a, _project_b, _domain_id = projects
     token = uuid.uuid4().hex[:8]
@@ -547,7 +547,7 @@ async def test_data_sources_mutation_middleware_invalidates_l2_cache(
     from starlette.requests import Request
     from starlette.responses import JSONResponse
 
-    import billing_qa.main as main_module
+    import agent_eval.main as main_module
 
     invalidated = {"count": 0}
 

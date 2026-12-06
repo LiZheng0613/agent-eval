@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from billing_qa.services.revision.snapshot import (
+from agent_eval.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
     build_snapshot,
     diff_snapshots,

@@ -10,13 +10,13 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.candidate import CaseCandidate
-from billing_qa.models.capability import Capability, DataSource
-from billing_qa.models.gold_query import GoldQuery
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.services.capability.executors.cypher_tool import CypherToolExecutor
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.candidate import CaseCandidate
+from agent_eval.models.capability import Capability, DataSource
+from agent_eval.models.gold_query import GoldQuery
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.services.capability.executors.cypher_tool import CypherToolExecutor
 from tests.mocks import cypher_tool_mock as tool_mock
 
 pytestmark = pytest.mark.asyncio
@@ -223,7 +223,7 @@ async def test_export_and_import_roundtrip_contract_fields(
         exported = await client.get("/cases/export", params={"format": "json", "ids": case_id})
         assert exported.status_code == 200, exported.text
         payload = exported.json()
-        assert payload["schema"] == "billing-qa/cases"
+        assert payload["schema"] == "agent-eval/cases"
         assert payload["schema_version"] == 1
         assert payload["case_count"] == 1
         row = payload["items"][0]
@@ -372,7 +372,7 @@ async def test_capability_evidence_records_gold_query(
         )
 
     monkeypatch.setattr(
-        "billing_qa.services.capability.service.build_executor", _fake_executor
+        "agent_eval.services.capability.service.build_executor", _fake_executor
     )
 
     code = f"DS-{uuid.uuid4().hex[:8]}"

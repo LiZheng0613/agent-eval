@@ -3,7 +3,7 @@
  * 后端错误体为 { code, message, path?, detail? }。
  */
 
-const TOKEN_KEY = 'billing_qa_token'
+const TOKEN_KEY = 'agent_eval_token'
 const BASE_URL = '/api/v1'
 
 export class ApiError extends Error {

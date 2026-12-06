@@ -6,8 +6,8 @@ import time
 
 import pytest
 
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.services.templating.engine import (
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.services.templating.engine import (
     MAX_RENDER_LOOP_STEPS,
     MAX_TEMPLATE_CHARS,
     render_prompt,

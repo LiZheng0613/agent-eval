@@ -7,10 +7,10 @@ from typing import Any
 
 import pytest
 
-from billing_qa.core import context as ctx
-from billing_qa.db.session import temporary_bypass_rls
-from billing_qa.models.user import SysAuditLog
-from billing_qa.services.notifications import _project
+from agent_eval.core import context as ctx
+from agent_eval.db.session import temporary_bypass_rls
+from agent_eval.models.user import SysAuditLog
+from agent_eval.services.notifications import _project
 
 
 class _FlakySession:

@@ -1,6 +1,6 @@
 """ARCH-001 审计修复回归（FIX-01 / FIX-02）：迁移可逆性、入项唯一索引、令牌 / 审计 / 权限边界。
 
-覆盖审计缺陷：P0-04（受限 ``bqb_adm_`` 越权建超管）、P0-07（MCP 令牌写审计 anonymous）、
+覆盖审计缺陷：P0-04（受限 ``ae_adm_`` 越权建超管）、P0-07（MCP 令牌写审计 anonymous）、
 P0-08a（迁移 downgrade 必炸 / 删历史列）、P0-08b（同域多项目入项 500）与 FIX-02 的
 P1-1 ~ P1-10（PAT 鉴权边界、通配符展开、域角色授予防线、token_version 同步、原子限流）。
 """
@@ -28,17 +28,17 @@ from test_rbac_and_onboarding import (  # noqa: F401
     rbac_world,
 )
 
-from billing_qa.core.exceptions import ValidationError as Ve
-from billing_qa.core.permissions import (
+from agent_eval.core.exceptions import ValidationError as Ve
+from agent_eval.core.permissions import (
     ALL_PERMISSION_CODES,
     DOMAIN_ROLE_PERMISSIONS,
     PROJECT_ROLE_PERMISSIONS,
 )
-from billing_qa.db.migrations import BACKEND_ROOT
-from billing_qa.db.session import open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.environment import Environment
-from billing_qa.models.user import (
+from agent_eval.db.migrations import BACKEND_ROOT
+from agent_eval.db.session import open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.environment import Environment
+from agent_eval.models.user import (
     SysAuditLog,
     SysPermission,
     SysRole,
@@ -46,7 +46,7 @@ from billing_qa.models.user import (
     sys_role_permission,
     sys_user_role,
 )
-from billing_qa.models.workspace import (
+from agent_eval.models.workspace import (
     AgentDomain,
     DomainMember,
     Project,
@@ -152,7 +152,7 @@ def test_fix01_role_permission_fallback_covers_domain_roles() -> None:
     """sys_role_permission 为空时同时回退 PROJECT_ROLE_PERMISSIONS / DOMAIN_ROLE_PERMISSIONS。"""
     assert "domain:asset_write" in DOMAIN_ROLE_PERMISSIONS["DOMAIN_OWNER"]
     assert "case:read" in PROJECT_ROLE_PERMISSIONS["PROJECT_VIEWER"]
-    for rel in ("billing_qa/core/project_scope.py", "billing_qa/core/asset_scope.py"):
+    for rel in ("agent_eval/core/project_scope.py", "agent_eval/core/asset_scope.py"):
         assert "DOMAIN_ROLE_PERMISSIONS.get(role_code" in (BACKEND_ROOT / rel).read_text(encoding="utf-8")
 
 
@@ -169,13 +169,13 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
         pytest.fail("需要 MIGRATION_DATABASE_URL 执行真实迁移往返验证")
     from alembic import command
 
-    from billing_qa.core.config import settings
-    from billing_qa.db.migrations import alembic_config
+    from agent_eval.core.config import settings
+    from agent_eval.db.migrations import alembic_config
 
     match = re.match(r"^(postgresql(?:\+psycopg)?://[^/]+/)([^?]+)(.*)$", admin_url)
     assert match is not None, admin_url
     prefix, _base_db, suffix = match.groups()
-    tmp_db = f"batch_test_mig_{uuid.uuid4().hex[:8]}"
+    tmp_db = f"agent_eval_mig_{uuid.uuid4().hex[:8]}"
     admin_db_url = f"{prefix}postgres{suffix}"
     tmp_url = f"{prefix}{tmp_db}{suffix}"
     psycopg_prefix = prefix.replace('+psycopg', '')
@@ -212,7 +212,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
                 conn.execute(
                     "INSERT INTO sys_api_token (user_id, project_id, name, token_prefix, token_hash, scopes, scope_type, created_at) "
                     "VALUES (%s, %s, %s, %s, %s, %s, %s, now())",
-                    (user_id, project_value, f"mig-{scope_type}", f"bqb_xx_{scope_type[:4]}", f"h{scope_type}", '["case:read"]', scope_type),
+                    (user_id, project_value, f"mig-{scope_type}", f"ae_xx_{scope_type[:4]}", f"h{scope_type}", '["case:read"]', scope_type),
                 )
             fk = conn.execute(
                 "SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'fk_prompt_template_forked_from_id_prompt_template'"
@@ -252,7 +252,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
 # FIX-02
 # =========================================================================== #
 async def test_fix02_restricted_global_token_cannot_create_system_admin() -> None:
-    """P0-04：仅持 user:read / user:write 的 bqb_adm_ 令牌不得创建 SYSTEM_ADMIN 账号或分配超管角色。"""
+    """P0-04：仅持 user:read / user:write 的 ae_adm_ 令牌不得创建 SYSTEM_ADMIN 账号或分配超管角色。"""
     sfx = uuid.uuid4().hex[:6]
     async with open_bypass_session() as db:
         await _make_user(db, f"fix02_adm_{sfx}", platform_roles=("SYSTEM_ADMIN",))
@@ -308,7 +308,7 @@ async def test_fix02_restricted_global_token_cannot_create_system_admin() -> Non
 
 async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_world: dict) -> None:  # noqa: F811
     """P0-07：PAT / MCP 令牌发起的写操作审计必须记录真实 actor_id / actor_username / token_id（绝非 anonymous）。"""
-    from billing_qa.core.audit import match_mutation_rule
+    from agent_eval.core.audit import match_mutation_rule
 
     sfx = uuid.uuid4().hex[:6]
     runner_id = int(rbac_world["ids"]["runner"])
@@ -335,8 +335,8 @@ async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_worl
             assert row.actor_username != "anonymous" and row.detail["token_id"] == tok_id
             assert row.project_id == bill_dev and row.success is True
             # write_audit(user=令牌用户) 同样自动附带 token_id；add_audit 亦然
-            from billing_qa.core.audit import write_audit
-            from billing_qa.core.context import CurrentUser
+            from agent_eval.core.audit import write_audit
+            from agent_eval.core.context import CurrentUser
 
             async with open_bypass_session() as db:
                 write_audit(db, project_id=bill_dev, user=CurrentUser(id=runner_id, username="probe", display_name="p", roles=frozenset(), permissions=frozenset(), is_admin=False, is_pat=True, token_id=424242), action="probe.token", resource="probe", resource_id=1)
@@ -355,7 +355,7 @@ async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_worl
 
 
 async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict) -> None:  # noqa: F811
-    """P1-3：bqb_pat_ 直调目录 / 申请 / 邀请码 / 新域注册 / 令牌接口一律 403。"""
+    """P1-3：ae_pat_ 直调目录 / 申请 / 邀请码 / 新域注册 / 令牌接口一律 403。"""
     async with open_bypass_session() as db:
         bill_qa = (await _project(db, "ask-bill-qa")).id
     transport = httpx.ASGITransport(app=app)
@@ -384,8 +384,8 @@ async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict)
 
 def test_fix02_validate_scopes_rejects_forbidden_wildcards() -> None:
     """P1-2：通配符展开后命中 PAT_FORBIDDEN_PERMISSIONS 一律 422；project:tokens:self 也被禁止。"""
-    from billing_qa.core.permissions import PAT_FORBIDDEN_PERMISSIONS
-    from billing_qa.services.auth.tokens import expand_scopes, validate_scopes
+    from agent_eval.core.permissions import PAT_FORBIDDEN_PERMISSIONS
+    from agent_eval.services.auth.tokens import expand_scopes, validate_scopes
 
     assert "project:tokens:self" in PAT_FORBIDDEN_PERMISSIONS
     for bad in (["user:*"], ["ops:*"], ["role:*"], ["domain:*"], ["audit:*"], ["grader:*"], ["project:*"], ["case:read", "project:tokens:self"], ["case:*", "user:read"]):
@@ -607,7 +607,7 @@ async def test_fix02_domain_role_change_bumps_token_version_and_tokens() -> None
 
 async def test_fix02_rate_limit_consume_is_atomic() -> None:
     """P1-10：consume_rate_limit 单次原子占用，并发 5 次仅 limit 次放行（无 check-then-hit 竞态）。"""
-    from billing_qa.core.control_store import control_store
+    from agent_eval.core.control_store import control_store
 
     identity = f"pytest-{uuid.uuid4().hex}"
     results = await asyncio.gather(*(control_store.consume_rate_limit("pytest_atomic", identity, limit=2, window_seconds=60) for _ in range(5)))

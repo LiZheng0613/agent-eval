@@ -281,7 +281,7 @@ sequenceDiagram
 | **L2 共享资产**（模型/Prompt/口径/数据源/能力） | 不可见 | `PLATFORM` + 当前 `DOMAIN` + 当前 `STAGE` 元数据；**密钥全掩码** | 同左；可改 `STAGE`；**密钥全掩码** | 同左；**仅可解密 `STAGE` 密钥**（QA 维护者可解密同域 `DOMAIN` 密钥，**严禁解密 `PLATFORM` 密钥**） | 可维护所辖域 `DOMAIN` 资产；**严禁解密 `PLATFORM` 密钥** | 不可见 | 全部（含 `PLATFORM` 密钥） |
 | **多领域总览 & 聚合审批** (`/domains/overview`, `/approvals/pending`) | 不可进入 | 仅自己已加入项目（≥2 项目） | 仅自己已加入项目 | 仅自己负责项目 + 本项目待审 | **严格仅聚合所负责 1..N 个领域**的指标与待审（未负责领域零泄露） | 不可见业务指标 | 全平台所有领域 |
 | **人员列表 & PII**（邮箱/手机/IP） | 仅本人 `/auth/me` | 仅本项目成员（姓名/用户名/角色，无邮箱手机 IP） | 同左 | 同左；候选搜索邮箱脱敏 `a***@xx.com`（≤20 条） | 仅所辖域/项目成员与脱敏候选搜索 | 全平台用户/角色只读 | 全平台用户管理 |
-| **MCP / API Token** | 不可签发 | 不可签发 | 仅本人单项目/个人多项目 `bqb_pat_` | `MAINTAINER` 仅本人；`OWNER` 可看并吊销本项目全员令牌（仅前缀） | 个人多项目 `bqb_pat_` 覆盖所辖多域；主责阶段同 `OWNER` | 不可签发业务令牌 | 专属全局 `bqb_adm_` + 全部令牌 |
+| **MCP / API Token** | 不可签发 | 不可签发 | 仅本人单项目/个人多项目 `ae_pat_` | `MAINTAINER` 仅本人；`OWNER` 可看并吊销本项目全员令牌（仅前缀） | 个人多项目 `ae_pat_` 覆盖所辖多域；主责阶段同 `OWNER` | 不可签发业务令牌 | 专属全局 `ae_adm_` + 全部令牌 |
 | **审计日志 (`/audit-logs`)** | **403** | **403** | **403** | 授权时仅见**当前项目/域**日志（**绝不混入平台全局日志**） | 授权时仅见所辖域日志 | **全平台审计日志只读** | 全平台 + 单项目审计 |
 | **平台运维 (`/ops/*`)** | **403** | **403** | **403** | **403** | **403** | 仅 `ops:workers:read` + `ops:platform:read` | 全平台运维与清理 |
 
@@ -337,12 +337,12 @@ sequenceDiagram
 
 | `scope_type` | 令牌前缀 | 签发资格 | 作用范围 | 实时权限计算与吊销策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`PROJECT`** | `bqb_pat_` | 项目内具备 `project:tokens:self` 或 `project:tokens:manage` 的成员 | 锁死单个 `project_id` | `用户在该项目实时三层 RBAC 权限 ∩ token.scopes`（剔除 `PAT_FORBIDDEN_PERMISSIONS`）；人移出项目/域即秒级失效 |
-| **`USER`** | `bqb_pat_` | 任意已入组用户（专为多领域主管打造） | `project_id=NULL`；可选 `allowed_project_ids` 白名单，留空则跟随本人全部有权访问的领域/项目；调用时通过 `X-Project-Id`/`X-Project-Code` 指定目标 | `用户在目标项目实时三层 RBAC 权限 ∩ token.scopes`（严禁任何平台/域管理及成员/令牌管理权）；**绝不可跨入未授权领域** |
-| **`GLOBAL`** | `bqb_adm_` | **仅 `SYSTEM_ADMIN`**（强制设有效期，默认 30 天、上限 365 天） | `project_id=NULL`；全平台 + 全部业务域与项目，支持访问 `/users` `/roles` `/audit` `/workspaces` `/ops` `/grader` 及业务接口 | 仅当 `user_id` 仍是活跃 `SYSTEM_ADMIN` 时生效，按显式 `token.scopes` 收敛（拒绝空 scopes，支持「全平台只读巡检」与「全平台运维管理」档位）；超管降权或禁用立即 401 失效 |
+| **`PROJECT`** | `ae_pat_` | 项目内具备 `project:tokens:self` 或 `project:tokens:manage` 的成员 | 锁死单个 `project_id` | `用户在该项目实时三层 RBAC 权限 ∩ token.scopes`（剔除 `PAT_FORBIDDEN_PERMISSIONS`）；人移出项目/域即秒级失效 |
+| **`USER`** | `ae_pat_` | 任意已入组用户（专为多领域主管打造） | `project_id=NULL`；可选 `allowed_project_ids` 白名单，留空则跟随本人全部有权访问的领域/项目；调用时通过 `X-Project-Id`/`X-Project-Code` 指定目标 | `用户在目标项目实时三层 RBAC 权限 ∩ token.scopes`（严禁任何平台/域管理及成员/令牌管理权）；**绝不可跨入未授权领域** |
+| **`GLOBAL`** | `ae_adm_` | **仅 `SYSTEM_ADMIN`**（强制设有效期，默认 30 天、上限 365 天） | `project_id=NULL`；全平台 + 全部业务域与项目，支持访问 `/users` `/roles` `/audit` `/workspaces` `/ops` `/grader` 及业务接口 | 仅当 `user_id` 仍是活跃 `SYSTEM_ADMIN` 时生效，按显式 `token.scopes` 收敛（拒绝空 scopes，支持「全平台只读巡检」与「全平台运维管理」档位）；超管降权或禁用立即 401 失效 |
 
 - **全链路审计溯源**：每次 MCP 工具调用在 `sys_audit_log` 中精准记录真实 `actor_id` / `actor_username` 与 `token_id`。
-- **自助获取体验**：侧边栏个人区提供「**我的 MCP 令牌**」弹窗（`MyMcpTokensModal.vue`），支持全员管理本人令牌、超管管理全局 `bqb_adm_` 令牌，签发后直接生成一键可复制的 `mcpServers` JSON 配置片段。
+- **自助获取体验**：侧边栏个人区提供「**我的 MCP 令牌**」弹窗（`MyMcpTokensModal.vue`），支持全员管理本人令牌、超管管理全局 `ae_adm_` 令牌，签发后直接生成一键可复制的 `mcpServers` JSON 配置片段。
 
 ---
 
@@ -408,7 +408,7 @@ erDiagram
 | `GET /auth/registration-config` | 公开 | 返回注册模式（`OPEN`/`APPROVAL`/`INVITE_ONLY`/`DISABLED`）与密码策略 |
 | `POST /auth/register` | 公开（IP 限流） | 自助注册（可选带 `invite_code` 原子入组），强绑 `PLATFORM_MEMBER` |
 | `GET /auth/tokens` | 已登录 | 查询本人全部 MCP / API 令牌（`PROJECT` / `USER` / `GLOBAL`，仅前缀） |
-| `POST /auth/tokens` | 已登录 | 签发个人单项目/多项目 `bqb_pat_` 或超管全局 `bqb_adm_`（仅一次返回明文） |
+| `POST /auth/tokens` | 已登录 | 签发个人单项目/多项目 `ae_pat_` 或超管全局 `ae_adm_`（仅一次返回明文） |
 | `DELETE /auth/tokens/{token_id}` | 已登录 | 吊销本人令牌 |
 
 ### 9.2 平台用户与三层角色治理（`/api/v1/users`, `/api/v1/roles`）
@@ -488,7 +488,7 @@ erDiagram
 1. **数据库与核心权限**：完成 Alembic 迁移（`sys_permission.scope`、`sys_role.dev_role_id/qa_role_id`、`sys_api_token` 扩展、`case_promotion.lineage_key` 及 4 张新表）与 `sync_auth_seed` 三层角色初始化。
 2. **三层 RBAC 与数据越权修复**：重构 `project_scope` / `authz` / `asset_scope` / `security` / `models` / `capabilities` / `environments` / `ops` / `audit` / `notifications`。
 3. **自助注册、引导中心与晋升通道**：完成 `/auth/register`、`/auth/tokens`、`/workspaces/*` 入驻/审批/邀请码/新域注册/多域总览接口及 `/users/{id}/domain-roles` 一键提拔接口。
-4. **MCP 令牌体系与用例流转加固**：完成 `bqb_pat_`（`PROJECT`/`USER`）与 `bqb_adm_`（`GLOBAL`）全链路鉴权适配；完成 `case_flow` 三层收口、双向单在途锁、零变更拦截、`UPDATE` 保留环境、`QA_GOLDEN` 盲测过滤与 `preserve_golden` 审批开关。
+4. **MCP 令牌体系与用例流转加固**：完成 `ae_pat_`（`PROJECT`/`USER`）与 `ae_adm_`（`GLOBAL`）全链路鉴权适配；完成 `case_flow` 三层收口、双向单在途锁、零变更拦截、`UPDATE` 保留环境、`QA_GOLDEN` 盲测过滤与 `preserve_golden` 审批开关。
 5. **前端全域闭环**：落地 `LoginView`、`OnboardingView`、`DomainsView`、`RolesView`、`ProjectSettingsView`、`UsersView`、`AppShell` + `MyMcpTokensModal` 与 `ForbiddenView`。
 
 ### 12.2 Phase 2（全资产统一流转与环境跨阶段协作拉齐）
@@ -498,7 +498,7 @@ erDiagram
 
 ### 12.3 验收标准（Automated & Security Verification）
 
-- **新增自动化套件 `backend/tests/test_rbac_and_onboarding.py`**：覆盖三层作用域隔离、自定义角色与人数统计、多领域主管跨 2 域授权与第 3 域 403 隔离、员工→主管双向晋升、注册 4 种模式、入组/邀请码/新域注册、三档 MCP Token（含 `bqb_adm_` 降权失效）、4 处数据越权漏洞防回归、以及双向反复流转与 `QA_GOLDEN` 盲测与 `preserve_golden` 验收。
+- **新增自动化套件 `backend/tests/test_rbac_and_onboarding.py`**：覆盖三层作用域隔离、自定义角色与人数统计、多领域主管跨 2 域授权与第 3 域 403 隔离、员工→主管双向晋升、注册 4 种模式、入组/邀请码/新域注册、三档 MCP Token（含 `ae_adm_` 降权失效）、4 处数据越权漏洞防回归、以及双向反复流转与 `QA_GOLDEN` 盲测与 `preserve_golden` 验收。
 - **既有安全回归全绿**：`test_wp07_auth_hardening.py`、`test_multitenant_hardening_units.py`、`test_r2_wp01_security_hardening.py`、`test_tenant_isolation.py`（真实 PG RLS）及前端 `npm run build` / `vitest run` 全部通过。
 
 ---

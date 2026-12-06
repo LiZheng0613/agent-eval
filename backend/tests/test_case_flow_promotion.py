@@ -9,27 +9,27 @@ import httpx
 import pytest
 from sqlalchemy import delete, event, func, select
 
-from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser, project_context
-from billing_qa.core.exceptions import ConflictError, ForbiddenError
-from billing_qa.core.permissions import ALL_PERMISSION_CODES
-from billing_qa.core.security import decode_access_token, hash_password
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, engine, open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.candidate import CaseCandidate
-from billing_qa.models.case_promotion import CasePromotion
-from billing_qa.models.execution import ExecutionRecord, TurnTrace
-from billing_qa.models.gold_query import GoldQuery
-from billing_qa.models.prompt_template import PromptTemplate
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.models.test_case import TestCaseRevision as RevisionModel
-from billing_qa.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
-from billing_qa.models.workspace import Project, ProjectMember
-from billing_qa.services.case_flow import service
-from billing_qa.services.revision.snapshot import build_snapshot
-from billing_qa.services.storage.hydrate import hydrate_execution_detail, hydrate_turns
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser, project_context
+from agent_eval.core.exceptions import ConflictError, ForbiddenError
+from agent_eval.core.permissions import ALL_PERMISSION_CODES
+from agent_eval.core.security import decode_access_token, hash_password
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, engine, open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.candidate import CaseCandidate
+from agent_eval.models.case_promotion import CasePromotion
+from agent_eval.models.execution import ExecutionRecord, TurnTrace
+from agent_eval.models.gold_query import GoldQuery
+from agent_eval.models.prompt_template import PromptTemplate
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision as RevisionModel
+from agent_eval.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
+from agent_eval.models.workspace import Project, ProjectMember
+from agent_eval.services.case_flow import service
+from agent_eval.services.revision.snapshot import build_snapshot
+from agent_eval.services.storage.hydrate import hydrate_execution_detail, hydrate_turns
 
 pytestmark = pytest.mark.asyncio
 
@@ -1684,7 +1684,7 @@ async def test_promotion_approved_notifies_source_submitter(
     cleanup,
 ) -> None:
     """P1-07：DEV→QA 审批通过后，通知必须投递到源项目提交人。"""
-    from billing_qa.models.notification import NotificationDelivery, NotificationEvent
+    from agent_eval.models.notification import NotificationDelivery, NotificationEvent
 
     case_ids, promotion_ids = cleanup
     dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]

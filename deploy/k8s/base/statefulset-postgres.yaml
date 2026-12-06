@@ -4,7 +4,7 @@ metadata:
   name: postgres
   labels:
     app.kubernetes.io/name: postgres
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   serviceName: postgres
   replicas: 1
@@ -15,7 +15,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: postgres
-        app.kubernetes.io/part-of: billing-qa
+        app.kubernetes.io/part-of: agent-eval
     spec:
       securityContext:
         runAsNonRoot: true
@@ -36,17 +36,17 @@ spec:
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: POSTGRES_USER
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: POSTGRES_PASSWORD
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
-                  name: bqb-config
+                  name: ae-config
                   key: POSTGRES_DB
             - name: POSTGRES_INITDB_ARGS
               value: "--encoding=UTF8 --locale=C.UTF-8"

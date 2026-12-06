@@ -22,7 +22,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-from billing_qa.db.rls import disable_rls, enable_hybrid_rls
+from agent_eval.db.rls import disable_rls, enable_hybrid_rls
 
 revision: str = "f6c2a8d4e1b9"
 down_revision: str | None = "e5f7a9c3b1d2"

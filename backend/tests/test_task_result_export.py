@@ -8,15 +8,15 @@ from io import BytesIO
 
 from openpyxl import load_workbook
 
-from billing_qa.api.v1 import tasks as tasks_api
-from billing_qa.models.task import BatchTask
-from billing_qa.schemas.task import StatusDistribution, TaskMetrics
-from billing_qa.services.io.execution_excel import (
+from agent_eval.api.v1 import tasks as tasks_api
+from agent_eval.models.task import BatchTask
+from agent_eval.schemas.task import StatusDistribution, TaskMetrics
+from agent_eval.services.io.execution_excel import (
     MAX_CELL_LENGTH,
     TASK_RESULT_COLUMNS,
     build_task_results_xlsx,
 )
-from billing_qa.services.io.execution_jsonl import (
+from agent_eval.services.io.execution_jsonl import (
     JSONL_SCHEMA_NAME,
     JSONL_SCHEMA_VERSION,
     build_task_results_jsonl,
@@ -24,7 +24,7 @@ from billing_qa.services.io.execution_jsonl import (
     parse_include_modules,
     prune_result_row,
 )
-from billing_qa.services.io.streaming_excel import write_task_results_workbook
+from agent_eval.services.io.streaming_excel import write_task_results_workbook
 
 
 def _task() -> BatchTask:

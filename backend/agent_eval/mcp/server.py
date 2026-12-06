@@ -1,0 +1,407 @@
+"""FastMCP 实例构建、Origin 防护与 FastAPI 挂载。
+
+集成要点（对应 MCP_DESIGN.md 第 3.2 / 7 节）：
+
+* ``stateless_http=True``：无状态抗重启，客户端无需保存会话；
+* ``json_response=True``：直接返回 JSON，避免不必要的 SSE；
+* ``streamable_http_path=settings.mcp_path``，并把 Starlette 子应用挂在根路径，
+  这样 ``POST /mcp``（无尾斜杠）直接命中，不会产生 307 重定向；
+* 由 FastAPI ``lifespan`` 托管 ``session_manager.run()``，并在关闭时释放
+  ``InternalBackendClient``；
+* 自行校验浏览器 ``Origin``：非法来源返回 403，无 ``Origin`` 的 CLI Agent 放行。
+
+TODO(security) — 当前为「个人自用全能力无鉴权」模式，仅适用于个人内网 /
+受控网络环境。禁止将无鉴权的 ``/mcp`` 暴露到公网；后续转向多人 / 公网时需
+补齐 HTTPS、MCP OAuth 2.1（RFC 9728 + RFC 8707）/ 最小权限 PAT、按角色动态
+裁剪 ``tools/list`` 以及独立速率限制。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from sqlalchemy import select
+
+from agent_eval.core.config import settings
+from agent_eval.core.context import (
+    mcp_actor_id_var,
+    mcp_project_id_var,
+    mcp_scopes_var,
+    mcp_token_scope_type_var,
+    mcp_token_var,
+)
+from agent_eval.core.logging import get_logger
+from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.prompts import register_prompts
+from agent_eval.mcp.resources import register_resources
+from agent_eval.mcp.tools import filter_tools_for_token, register_all_tools
+
+logger = get_logger(__name__)
+
+_INSTRUCTIONS = (
+    "企业级 AI Agent 自动化评测平台的 MCP 接入。可查询质量大盘、管理测试用例、"
+    "创建并跟踪批量任务、读取全链路 Trace、导出报表，以及维护环境/模型/"
+    "Prompt/口径/数据源/判分器/账号角色等平台资产。"
+    "所有读取类工具默认对密钥做掩码；删除、清理、终止、回滚、重置密码等"
+    "破坏性操作请先与用户确认。"
+)
+
+
+@dataclass
+class _McpState:
+    mcp: FastMCP
+    client: InternalBackendClient
+    origin_guard_installed: bool = False
+
+
+_state: _McpState | None = None
+
+
+def get_state() -> _McpState | None:
+    return _state
+
+
+def create_mcp_server(app: FastAPI) -> _McpState:
+    """构建 FastMCP 实例并注册 33 Tools / 8 Resources / 5 Prompts。"""
+    client = InternalBackendClient(app)
+    mcp = FastMCP(
+        name=f"{settings.app_name} MCP",
+        instructions=_INSTRUCTIONS,
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path=settings.mcp_path,
+        # DNS Rebinding 防护交由下面的 Origin 中间件实现：FastMCP 自带的
+        # Host 白名单会拒绝反向代理 / 内网 IP 的合法请求。
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
+    register_all_tools(mcp, client)
+    register_resources(mcp, client)
+    register_prompts(mcp)
+    _install_dynamic_tool_filter(mcp)
+    return _McpState(mcp=mcp, client=client)
+
+
+def _install_dynamic_tool_filter(mcp: FastMCP) -> None:
+    """ARCH-007 §6.2：``tools/list`` 按令牌类型与 PAT scopes 动态裁剪。"""
+    original = mcp.list_tools
+
+    async def _filtered_list_tools():
+        return filter_tools_for_token(await original())
+
+    # FastMCP 在 __init__ 中已用 bound method 注册 handler；这里替换为过滤版本。
+    mcp._mcp_server.list_tools()(_filtered_list_tools)
+
+
+def install_origin_guard(app: FastAPI) -> None:
+    """安装 Streamable HTTP 规范要求的 Origin 校验。"""
+    allowed = {
+        origin.strip().rstrip("/")
+        for origin in settings.cors_origin_list
+        if origin.strip()
+    }
+    mcp_path = settings.mcp_path.rstrip("/") or "/"
+
+    @app.middleware("http")
+    async def _mcp_origin_guard(request: Any, call_next: Any) -> Any:
+        path = request.url.path.rstrip("/") or "/"
+        if path == mcp_path:
+            if "origin" in request.headers:
+                origin = (request.headers.get("origin") or "").strip().rstrip("/")
+                if origin not in allowed:
+                    logger.warning("拒绝非法 Origin 的 MCP 请求: %s", origin)
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "code": "FORBIDDEN_ORIGIN",
+                            "message": "MCP Origin 不在允许列表内",
+                        },
+                    )
+            expected_token = (
+                "" if settings.is_production else (settings.mcp_auth_token or "").strip()
+            )
+            auth_header = (request.headers.get("authorization") or "").strip()
+            provided = (
+                auth_header[7:].strip()
+                if auth_header.lower().startswith("bearer ")
+                else ""
+            )
+            tokens = None
+            if provided.startswith(("ae_pat_", "ae_adm_")):
+                info = await _resolve_pat(provided)
+                if info is None:
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "code": "MCP_PAT_INVALID",
+                            "message": "令牌无效、已过期、已吊销或持有人已失效",
+                        },
+                    )
+                _user_id, project_id, scopes, scope_type = info
+                if project_id is None:
+                    # USER / GLOBAL 令牌：目标项目由调用方通过 X-Project-Id / X-Project-Code 指定，
+                    # 后端按实时三层 RBAC 校验（未授权领域 403）。
+                    raw_pid = (request.headers.get("x-project-id") or "").strip()
+                    raw_code = (request.headers.get("x-project-code") or "").strip()
+                    if raw_pid.isdigit():
+                        project_id = int(raw_pid)
+                    elif raw_code:
+                        from agent_eval.db.session import SessionLocal as _SessionLocal
+                        from agent_eval.models.workspace import Project as _Project
+
+                        async with _SessionLocal() as _db:
+                            project_id = await _db.scalar(
+                                select(_Project.id).where(_Project.code == raw_code)
+                            )
+                else:
+                    # PROJECT 令牌锁死单项目：任何跨项目 Header 立即拒绝（SEC-05）。
+                    raw_pid = (request.headers.get("x-project-id") or "").strip()
+                    raw_code = (request.headers.get("x-project-code") or "").strip()
+                    if raw_pid and (not raw_pid.isdigit() or int(raw_pid) != int(project_id)):
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "code": "MCP_PROJECT_LOCKED",
+                                "message": "PROJECT 级令牌已锁定绑定项目，禁止跨项目访问",
+                            },
+                        )
+                    if raw_code:
+                        from agent_eval.db.session import SessionLocal as _SessionLocal
+                        from agent_eval.models.workspace import Project as _Project
+
+                        async with _SessionLocal() as _db:
+                            code_project_id = await _db.scalar(
+                                select(_Project.id).where(_Project.code == raw_code)
+                            )
+                        if code_project_id != project_id:
+                            return JSONResponse(
+                                status_code=403,
+                                content={
+                                    "code": "MCP_PROJECT_LOCKED",
+                                    "message": "PROJECT 级令牌已锁定绑定项目，禁止跨项目访问",
+                                },
+                            )
+                tokens = (
+                    mcp_token_var.set(provided),
+                    mcp_project_id_var.set(project_id),
+                    mcp_scopes_var.set(scopes),
+                    mcp_actor_id_var.set(int(_user_id)),
+                    mcp_token_scope_type_var.set(scope_type),
+                )
+                try:
+                    return await call_next(request)
+                finally:
+                    mcp_token_scope_type_var.reset(tokens[4])
+                    mcp_actor_id_var.reset(tokens[3])
+                    mcp_scopes_var.reset(tokens[2])
+                    mcp_project_id_var.reset(tokens[1])
+                    mcp_token_var.reset(tokens[0])
+            if expected_token:
+                if not provided or not hmac.compare_digest(provided, expected_token):
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "code": "MCP_UNAUTHORIZED",
+                            "message": "缺少或无效的 MCP 访问令牌",
+                        },
+                    )
+            elif settings.is_production or not settings.mcp_allow_dev_bypass:
+                logger.warning("MCP 未携带 PAT 且未启用开发兼容，拒绝请求")
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "code": "MCP_PAT_REQUIRED",
+                        "message": "MCP 必须使用用户绑定令牌（Authorization: Bearer ae_pat_... / ae_adm_...）",
+                    },
+                )
+        return await call_next(request)
+
+
+async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str], str] | None:
+    """校验 PROJECT / USER / GLOBAL 令牌，返回 (user_id, project_id|None, scopes, scope_type)。
+
+    ARCH-001 §7：``ae_pat_`` 为项目锁定 / 个人多项目令牌；``ae_adm_`` 为超管全局令牌
+    （仅当持有人仍是活跃 ``SYSTEM_ADMIN`` 时生效，降权 / 禁用立即 401）。
+    """
+    from agent_eval.core.security import (
+        ADMIN_TOKEN_PREFIX,
+        PAT_PREFIX,
+        hash_api_token,
+        pat_last_used_due,
+    )
+    from agent_eval.db.base import now
+    from agent_eval.db.session import SessionLocal
+    from agent_eval.models.enums import UserStatus
+    from agent_eval.models.user import SysRole, SysUser, sys_user_role
+    from agent_eval.models.workspace import (
+        AgentDomain,
+        Project,
+        ProjectMember,
+        SysApiToken,
+    )
+
+    async with SessionLocal() as db:
+        token = (
+            await db.execute(
+                select(SysApiToken).where(SysApiToken.token_hash == hash_api_token(raw_token))
+            )
+        ).scalar_one_or_none()
+        if token is None or token.revoked_at is not None:
+            return None
+        if token.expires_at is not None and token.expires_at <= now():
+            return None
+        user = await db.get(SysUser, token.user_id)
+        if user is None or user.status != UserStatus.ACTIVE.value:
+            return None
+        scope_type = (token.scope_type or "PROJECT").upper()
+        scopes = frozenset(str(item) for item in (token.scopes or ()))
+        if scope_type == "GLOBAL":
+            if not raw_token.startswith(ADMIN_TOKEN_PREFIX) or raw_token.startswith(PAT_PREFIX):
+                return None
+            if not scopes:
+                return None
+            admin_role = (
+                await db.execute(
+                    select(SysRole.id)
+                    .join(sys_user_role, sys_user_role.c.role_id == SysRole.id)
+                    .where(
+                        sys_user_role.c.user_id == token.user_id,
+                        SysRole.code == "SYSTEM_ADMIN",
+                        SysRole.status == "ACTIVE",
+                    )
+                )
+            ).scalar_one_or_none()
+            if admin_role is None:
+                return None
+            if pat_last_used_due(token.last_used_at):
+                token.last_used_at = now()
+                await db.commit()
+            return user.id, None, scopes, "GLOBAL"
+        if not raw_token.startswith(PAT_PREFIX) or not scopes:
+            return None
+        if scope_type == "USER":
+            # 个人多项目令牌：目标项目在每次 REST 调用时按实时三层 RBAC 校验
+            if pat_last_used_due(token.last_used_at):
+                token.last_used_at = now()
+                await db.commit()
+            return user.id, None, scopes, "USER"
+        project = await db.get(Project, token.project_id) if token.project_id is not None else None
+        if project is None or not project.is_active:
+            return None
+        domain = await db.get(AgentDomain, project.domain_id)
+        if domain is None or not domain.is_active:
+            return None
+        # 人走失效：成员关系或项目角色被移除后 PAT 立即不可用（直属或域派生任一即可）。
+        member_role = (
+            await db.execute(
+                select(SysRole.id)
+                .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+                .where(
+                    ProjectMember.project_id == token.project_id,
+                    ProjectMember.user_id == token.user_id,
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "PROJECT",
+                )
+            )
+        ).scalar_one_or_none()
+        if member_role is None:
+            from agent_eval.core.project_scope import domain_derived_role_ids
+
+            if not await domain_derived_role_ids(db, token.user_id, project.domain_id, project.stage):
+                return None
+        # P3-09：last_used_at 节流更新，避免每次 MCP 请求都写库
+        if pat_last_used_due(token.last_used_at):
+            token.last_used_at = now()
+            await db.commit()
+        return user.id, token.project_id, scopes, "PROJECT"
+
+
+def mount_mcp(app: FastAPI) -> _McpState | None:
+    """把 MCP Streamable HTTP 端点挂载到现有 FastAPI 应用。"""
+    global _state
+    if not settings.mcp_enabled:
+        logger.info("MCP 已禁用（MCP_ENABLED=false）")
+        return None
+    if _state is not None:
+        return _state
+    state = create_mcp_server(app)
+    install_origin_guard(app)
+    # 子应用内部路由为 settings.mcp_path；挂在根路径可避免 Mount 尾斜杠 307。
+    app.mount("/", state.mcp.streamable_http_app())
+    _state = state
+    logger.info(
+        "MCP 已挂载: POST %s（stateless / JSON 响应；监听地址由 uvicorn 启动参数决定）",
+        settings.mcp_path,
+    )
+    return state
+
+
+@asynccontextmanager
+async def mcp_lifespan():
+    """在 FastAPI lifespan 中托管 MCP 会话管理器与内部客户端。
+
+    ``StreamableHTTPSessionManager.run()`` 内部使用 anyio TaskGroup，其
+    cancel scope 必须在创建它的同一个 asyncio Task 中退出。FastAPI 正常
+    部署时 lifespan 天然同任务，但 pytest 等场景可能在不同任务中触发
+    teardown，因此把 run() 放进独立后台任务，确保进入/退出始终发生在
+    同一个 Task 内；关闭时通过事件优雅停止。
+    """
+    state = _state
+    if state is None:
+        yield
+        return
+    session_manager = state.mcp.session_manager
+    # run() 官方限制「单实例只能启动一次」；测试会重复进入 lifespan，
+    # 关闭后重置标记以复用同一实例（单进程 / 单事件循环场景）。
+    if getattr(session_manager, "_has_started", False):
+        session_manager._has_started = False
+
+    started = asyncio.Event()
+    stop = asyncio.Event()
+    errors: list[BaseException] = []
+
+    async def _runner() -> None:
+        try:
+            async with session_manager.run():
+                started.set()
+                await stop.wait()
+        except BaseException as exc:
+            errors.append(exc)
+            started.set()
+
+    task = asyncio.create_task(_runner())
+    await started.wait()
+    if errors:
+        with contextlib.suppress(BaseException):
+            await task
+        raise errors[0]
+    try:
+        yield
+    finally:
+        await state.client.aclose()
+        stop.set()
+        try:
+            await task
+        except BaseException:  # pragma: no cover - 关闭阶段不再抛出
+            logger.exception("MCP 会话管理器关闭异常")
+        if getattr(session_manager, "_has_started", False):
+            session_manager._has_started = False
+
+
+__all__ = [
+    "create_mcp_server",
+    "get_state",
+    "install_origin_guard",
+    "mcp_lifespan",
+    "mount_mcp",
+]

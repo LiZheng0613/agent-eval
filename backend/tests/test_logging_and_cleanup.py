@@ -13,8 +13,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from billing_qa.core.config import settings
-from billing_qa.core.context import (
+from agent_eval.core.config import settings
+from agent_eval.core.context import (
     current_secret_values_var,
     execution_id_var,
     log_context,
@@ -22,8 +22,8 @@ from billing_qa.core.context import (
     task_id_var,
     worker_id_var,
 )
-from billing_qa.core.exceptions import ConflictError
-from billing_qa.core.logging import (
+from agent_eval.core.exceptions import ConflictError
+from agent_eval.core.logging import (
     ContextInjectionFilter,
     DailySizeAwareFileHandler,
     SecretRedactionFilter,
@@ -32,10 +32,10 @@ from billing_qa.core.logging import (
     get_logger,
     reconfigure_logging,
 )
-from billing_qa.main import app
-from billing_qa.ops_cli import main as ops_cli_main
-from billing_qa.services.maintenance import log_cleanup as log_cleanup_module
-from billing_qa.services.maintenance.log_cleanup import (
+from agent_eval.main import app
+from agent_eval.ops_cli import main as ops_cli_main
+from agent_eval.services.maintenance import log_cleanup as log_cleanup_module
+from agent_eval.services.maintenance.log_cleanup import (
     _LOCK_FILE_NAME,
     LogCleanupService,
     _exclusive_cleanup_lock,
@@ -85,7 +85,7 @@ def _log_files(root: Path, pattern: str = "*.log") -> list[Path]:
 
 
 def test_file_logging_writes_stdout_and_split_error(file_logging: Path) -> None:
-    logger = get_logger("billing_qa.tests.logging.file")
+    logger = get_logger("agent_eval.tests.logging.file")
     logger.info("hello-file-%s", "ok")
     logger.warning("warn-file-%s", "split")
 
@@ -109,7 +109,7 @@ def test_file_logging_fail_safe_degrades_to_stdout(
     try:
         reconfigure_logging()
         # 不抛异常即视为 Fail-Safe 生效；stderr 会输出一次性告警。
-        get_logger("billing_qa.tests.logging.failsafe").info("still-alive")
+        get_logger("agent_eval.tests.logging.failsafe").info("still-alive")
         captured = capsys.readouterr()
         assert "still-alive" in captured.out
         assert "降级为仅 stdout" in captured.err
@@ -129,15 +129,15 @@ def test_size_and_date_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         max_bytes=1024,
         formatter=formatter,
     )
-    logger = logging.getLogger("billing_qa.tests.rotation")
+    logger = logging.getLogger("agent_eval.tests.rotation")
     logger.handlers = [handler]
     logger.propagate = False
     logger.setLevel(logging.DEBUG)
     try:
-        monkeypatch.setattr("billing_qa.core.logging._today_str", lambda: "2026-12-05")
+        monkeypatch.setattr("agent_eval.core.logging._today_str", lambda: "2026-12-05")
         for index in range(12):
             logger.info("%03d-%s", index, "x" * 120)
-        monkeypatch.setattr("billing_qa.core.logging._today_str", lambda: "2026-12-06")
+        monkeypatch.setattr("agent_eval.core.logging._today_str", lambda: "2026-12-06")
         logger.info("next-day-entry")
     finally:
         handler.close()
@@ -160,7 +160,7 @@ def test_size_rotation_does_not_append_to_previous_part(tmp_path: Path) -> None:
         max_bytes=1024,
         formatter=logging.Formatter("%(message)s"),
     )
-    logger = logging.getLogger("billing_qa.tests.rotation.edge")
+    logger = logging.getLogger("agent_eval.tests.rotation.edge")
     logger.handlers = [handler]
     logger.propagate = False
     logger.setLevel(logging.DEBUG)
@@ -188,7 +188,7 @@ def test_two_instances_never_share_file(tmp_path: Path) -> None:
     ]
     for index, handler in enumerate(handlers):
         record = logging.LogRecord(
-            "billing_qa.tests.multi", logging.INFO, __file__, 1, f"m{index}", (), None
+            "agent_eval.tests.multi", logging.INFO, __file__, 1, f"m{index}", (), None
         )
         handler.emit(record)
     paths = [handler.current_path for handler in handlers]
@@ -203,7 +203,7 @@ def test_log_context_injection_and_reset() -> None:
         request_id="rid-1", worker_id="w-1", project_id=3, task_id=7, execution_id=9
     ):
         record = logging.LogRecord(
-            "billing_qa.tests.context", logging.INFO, __file__, 1, "ctx", (), None
+            "agent_eval.tests.context", logging.INFO, __file__, 1, "ctx", (), None
         )
         assert ContextInjectionFilter().filter(record) is True
         assert record.request_id == "rid-1"
@@ -213,7 +213,7 @@ def test_log_context_injection_and_reset() -> None:
         assert record.execution_id == 9
         with log_context(task_id=8):
             inner = logging.LogRecord(
-                "billing_qa.tests.context", logging.INFO, __file__, 1, "inner", (), None
+                "agent_eval.tests.context", logging.INFO, __file__, 1, "inner", (), None
             )
             ContextInjectionFilter().filter(inner)
             assert inner.task_id == 8
@@ -228,7 +228,7 @@ def test_secret_and_url_credentials_are_redacted() -> None:
     token = current_secret_values_var.set(frozenset({"supersecret-value"}))
     try:
         record = logging.LogRecord(
-            "billing_qa.tests.redact",
+            "agent_eval.tests.redact",
             logging.WARNING,
             __file__,
             1,
@@ -251,7 +251,7 @@ def test_short_secret_values_and_repeated_urls_are_redacted_safely() -> None:
     token = current_secret_values_var.set(frozenset({"1", "0", "ok", "long-secret"}))
     try:
         record = logging.LogRecord(
-            "billing_qa.tests.redact.short",
+            "agent_eval.tests.redact.short",
             logging.INFO,
             __file__,
             1,
@@ -278,7 +278,7 @@ async def test_unhandled_error_keeps_validated_request_id() -> None:
     """500 响应头/响应体/日志都必须使用已校验的 request_id。"""
     from fastapi import FastAPI
 
-    from billing_qa.main import request_id_middleware, unhandled_error_handler
+    from agent_eval.main import request_id_middleware, unhandled_error_handler
 
     probe = FastAPI()
     probe.middleware("http")(request_id_middleware)
@@ -514,9 +514,9 @@ async def test_ops_log_endpoints_require_platform_permissions(
 ) -> None:
     from test_rbac_and_onboarding import _login, _make_user
 
-    from billing_qa.core.control_store import control_store
-    from billing_qa.db.session import open_bypass_session
-    from billing_qa.services.auth.seed import sync_auth_seed
+    from agent_eval.core.control_store import control_store
+    from agent_eval.db.session import open_bypass_session
+    from agent_eval.services.auth.seed import sync_auth_seed
 
     root = tmp_path / "logs"
     _write_log(root / "api" / f"api-{_TODAY}-h-p1.log", size=16)

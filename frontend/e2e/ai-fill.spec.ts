@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 
-const AI_DRAFT_STORAGE_KEY = 'billing-qa:ai-draft:v1'
+const AI_DRAFT_STORAGE_KEY = 'agent-eval:ai-draft:v1'
 
 async function seedAuth(page: Page): Promise<void> {
   const response = await page.request.post('/api/v1/auth/login', {
@@ -9,12 +9,12 @@ async function seedAuth(page: Page): Promise<void> {
   expect(response.ok()).toBeTruthy()
   const { access_token: token } = await response.json()
   await page.addInitScript((value: string) => {
-    localStorage.setItem('billing_qa_token', value)
+    localStorage.setItem('agent_eval_token', value)
   }, token)
 }
 
 async function api(page: Page, path: string, method = 'GET') {
-  const token = await page.evaluate(() => localStorage.getItem('billing_qa_token'))
+  const token = await page.evaluate(() => localStorage.getItem('agent_eval_token'))
   return page.request.fetch(`/api/v1${path}`, {
     method,
     headers: { Authorization: `Bearer ${token}` },

@@ -1,7 +1,7 @@
 """Alembic 迁移环境：复用应用配置与 ORM 元数据。
 
 本文件是 `alembic` CLI 的配置入口；程序内调用统一走
-`billing_qa.db.migrations.upgrade_schema()`，两条路径最终都执行同一套
+`agent_eval.db.migrations.upgrade_schema()`，两条路径最终都执行同一套
 `migrations/versions` 脚本与同一个 URL 来源，不存在旁路建表。
 """
 
@@ -14,12 +14,12 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-# 保证 alembic 命令在任意目录执行时都能导入 billing_qa
+# 保证 alembic 命令在任意目录执行时都能导入 agent_eval
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import billing_qa.models  # noqa: F401  # 注册全部表结构
-from billing_qa.core.config import settings
-from billing_qa.db.base import Base
+import agent_eval.models  # noqa: F401  # 注册全部表结构
+from agent_eval.core.config import settings
+from agent_eval.db.base import Base
 
 config = context.config
 # 命令行执行时按 alembic.ini 配置日志；程序内调用（init_db / 部署脚本）沿用应用日志。

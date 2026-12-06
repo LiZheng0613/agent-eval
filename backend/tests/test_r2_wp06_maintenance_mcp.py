@@ -13,25 +13,25 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.core import audit as audit_module
-from billing_qa.core.audit import match_mutation_rule, record_cleanup_audit
-from billing_qa.core.config import settings
-from billing_qa.core.context import mcp_project_id_var
-from billing_qa.core.control_store import control_store
-from billing_qa.db.session import open_bypass_session
-from billing_qa.models.maintenance import MaintenanceRun
-from billing_qa.services.maintenance.cleanup import (
+from agent_eval.core import audit as audit_module
+from agent_eval.core.audit import match_mutation_rule, record_cleanup_audit
+from agent_eval.core.config import settings
+from agent_eval.core.context import mcp_project_id_var
+from agent_eval.core.control_store import control_store
+from agent_eval.db.session import open_bypass_session
+from agent_eval.models.maintenance import MaintenanceRun
+from agent_eval.services.maintenance.cleanup import (
     CLEANUP_LOCK_NAME,
     CleanupService,
     reconcile_stale_maintenance_runs,
 )
-from billing_qa.services.maintenance.dispatcher import (
+from agent_eval.services.maintenance.dispatcher import (
     _finish_pending_run,
     cleanup_dispatcher,
     create_pending_run,
     submit_manual_cleanup,
 )
-from billing_qa.services.maintenance.retention import RetentionPolicy
+from agent_eval.services.maintenance.retention import RetentionPolicy
 
 pytestmark = pytest.mark.asyncio
 
@@ -61,7 +61,7 @@ def test_mutation_rules_cover_cleanup_endpoints() -> None:
     )
     # ARCH-001 审计修复 P0-07：全平台清理审计规则必须匹配 api/v1/ops.py 实际注册的路由
     # ``/ops/maintenance/cleanup/run``；历史占位路径 ``/ops/cleanup/run`` 并不存在，不得再被规则命中。
-    from billing_qa.api.v1 import ops
+    from agent_eval.api.v1 import ops
 
     registered = {getattr(route, "path", "") for route in ops.router.routes}
     assert "/ops/maintenance/cleanup/run" in registered
@@ -154,7 +154,7 @@ async def test_record_cleanup_audit_never_raises(monkeypatch: pytest.MonkeyPatch
 # ---------------------------------------------------------------------- #
 async def _default_project_id() -> int:
     async with open_bypass_session() as db:
-        from billing_qa.models.workspace import Project
+        from agent_eval.models.workspace import Project
 
         pid = await db.scalar(
             select(Project.id).where(Project.code == settings.default_project_code)
@@ -367,12 +367,12 @@ def test_dispatcher_start_schedules_reconcile_and_cron_loop_covers_it() -> None:
     import inspect
     from pathlib import Path
 
-    from billing_qa.services.maintenance.dispatcher import CleanupDispatcher
+    from agent_eval.services.maintenance.dispatcher import CleanupDispatcher
 
     source = inspect.getsource(CleanupDispatcher)
     assert "_reconcile_stale()" in source and "reconcile_stale_maintenance_runs" in source
     cron_source = (
-        Path(__file__).resolve().parents[1] / "billing_qa" / "cron_main.py"
+        Path(__file__).resolve().parents[1] / "agent_eval" / "cron_main.py"
     ).read_text(encoding="utf-8")
     assert "reconcile_stale_maintenance_runs()" in cron_source
 
@@ -413,7 +413,7 @@ class _FakeBackend:
 
 
 async def test_run_cleanup_real_delete_requires_two_step_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.mcp.tools.admin import manage_maintenance
+    from agent_eval.mcp.tools.admin import manage_maintenance
 
     monkeypatch.setattr(settings, "cleanup_dry_run", False)
     backend = _FakeBackend()
@@ -443,7 +443,7 @@ async def test_run_cleanup_real_delete_requires_two_step_confirmation(monkeypatc
 
 
 async def test_run_cleanup_dry_run_needs_no_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.mcp.tools.admin import manage_maintenance
+    from agent_eval.mcp.tools.admin import manage_maintenance
 
     monkeypatch.setattr(settings, "cleanup_dry_run", True)
     backend = _FakeBackend()
@@ -455,7 +455,7 @@ async def test_run_cleanup_dry_run_needs_no_confirmation(monkeypatch: pytest.Mon
 
 
 async def test_confirm_token_rejected_on_param_change_and_single_use(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.mcp.tools.admin import manage_maintenance
+    from agent_eval.mcp.tools.admin import manage_maintenance
 
     monkeypatch.setattr(settings, "cleanup_dry_run", False)
     backend = _FakeBackend()
@@ -493,7 +493,7 @@ async def test_confirm_token_rejected_on_param_change_and_single_use(monkeypatch
 
 
 async def test_abort_task_requires_confirmation_then_executes() -> None:
-    from billing_qa.mcp.tools.tasks import control_task
+    from agent_eval.mcp.tools.tasks import control_task
 
     backend = _FakeBackend()
     first = await control_task(backend, task_id=5, action="abort")  # type: ignore[arg-type]
@@ -518,7 +518,7 @@ async def test_abort_task_requires_confirmation_then_executes() -> None:
 
 
 async def test_confirm_fingerprint_binds_project_scope() -> None:
-    from billing_qa.mcp.confirm import confirm_fingerprint
+    from agent_eval.mcp.confirm import confirm_fingerprint
 
     token_a = mcp_project_id_var.set(1)
     try:
@@ -531,8 +531,8 @@ async def test_confirm_fingerprint_binds_project_scope() -> None:
 
 async def test_confirm_token_is_bound_to_actor() -> None:
     """m-07：确认 token 绑定操作者，跨用户截获后无法消费执行。"""
-    from billing_qa.core.context import mcp_actor_id_var
-    from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
+    from agent_eval.core.context import mcp_actor_id_var
+    from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
 
     token_owner = mcp_actor_id_var.set(101)
     try:
@@ -571,7 +571,7 @@ async def test_confirm_token_is_bound_to_actor() -> None:
 
 
 async def test_rollback_case_requires_confirmation() -> None:
-    from billing_qa.mcp.tools.cases import case_governance
+    from agent_eval.mcp.tools.cases import case_governance
 
     backend = _FakeBackend()
     first = await case_governance(  # type: ignore[arg-type]
@@ -598,7 +598,7 @@ async def test_rollback_case_requires_confirmation() -> None:
 
 
 def test_invalid_confirm_result_is_structured_rejection() -> None:
-    from billing_qa.mcp.confirm import invalid_confirm_result
+    from agent_eval.mcp.confirm import invalid_confirm_result
 
     result = invalid_confirm_result(summary="终止任务")
     assert result.ok is False
@@ -629,7 +629,7 @@ def _streaming_app(body: bytes, *, status_code: int = 200, chunk: int = 1024):
 
 
 async def test_request_text_streams_and_truncates_at_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.mcp.client import InternalBackendClient
+    from agent_eval.mcp.client import InternalBackendClient
 
     monkeypatch.setattr(settings, "mcp_raw_max_bytes", 2000)
     big = ("x" * 100 + "\n").encode() * 300  # ~30KB
@@ -637,9 +637,9 @@ async def test_request_text_streams_and_truncates_at_limit(monkeypatch: pytest.M
     token = mcp_project_id_var.set(1)
     try:
         # PAT 上下文：直接带 Bearer，不走登录
-        from billing_qa.core.context import mcp_token_var
+        from agent_eval.core.context import mcp_token_var
 
-        pat_token = mcp_token_var.set("bqb_pat_test")
+        pat_token = mcp_token_var.set("ae_pat_test")
         try:
             text = await client.request_text("GET", "/tasks/1/export")
         finally:
@@ -650,7 +650,7 @@ async def test_request_text_streams_and_truncates_at_limit(monkeypatch: pytest.M
 
         small = ("y" * 50 + "\n").encode() * 3
         small_client = InternalBackendClient(_streaming_app(small), base_url="http://t")
-        pat_token = mcp_token_var.set("bqb_pat_test")
+        pat_token = mcp_token_var.set("ae_pat_test")
         try:
             small_text = await small_client.request_text("GET", "/tasks/1/export")
         finally:
@@ -664,14 +664,14 @@ async def test_request_text_streams_and_truncates_at_limit(monkeypatch: pytest.M
 
 
 async def test_request_text_raises_backend_error_on_http_error() -> None:
-    from billing_qa.mcp.client import BackendError, InternalBackendClient
+    from agent_eval.mcp.client import BackendError, InternalBackendClient
 
     client = InternalBackendClient(
         _streaming_app(b'{"code":"NOT_FOUND"}', status_code=404), base_url="http://t"
     )
-    from billing_qa.core.context import mcp_token_var
+    from agent_eval.core.context import mcp_token_var
 
-    pat_token = mcp_token_var.set("bqb_pat_test")
+    pat_token = mcp_token_var.set("ae_pat_test")
     try:
         with pytest.raises(BackendError) as captured:
             await client.request_text("GET", "/tasks/1/export")
@@ -682,7 +682,7 @@ async def test_request_text_raises_backend_error_on_http_error() -> None:
 
 
 def test_internal_client_never_follows_redirects() -> None:
-    from billing_qa.mcp.client import InternalBackendClient
+    from agent_eval.mcp.client import InternalBackendClient
 
     client = InternalBackendClient(_streaming_app(b""), base_url="http://t")
     assert client._client().follow_redirects is False

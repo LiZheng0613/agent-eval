@@ -9,15 +9,15 @@ import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects import postgresql
 
-from billing_qa.api.v1.cases import _case_conditions
-from billing_qa.core.search import (
+from agent_eval.api.v1.cases import _case_conditions
+from agent_eval.core.search import (
     json_array_keyword_condition,
     keyword_condition,
     split_keywords,
 )
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.test_case import TestCase as CaseModel
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.test_case import TestCase as CaseModel
 
 
 def test_split_keywords_supports_half_and_full_width_semicolons() -> None:

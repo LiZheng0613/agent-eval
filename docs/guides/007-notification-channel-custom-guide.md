@@ -19,7 +19,7 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
 | 扩展场景 | 接入模式 | 适用范围 | 扩展点位 |
 | :--- | :--- | :--- | :--- |
 | **标准 HTTP 推送 / IM 机器人 Webhook** | 模式 A：`GENERIC_WEBHOOK`（零代码） | 目标服务接收 HTTP POST/PUT JSON（含常见内部小助手网关、Webhook 转发器） | 个人中心新建通道或 `POST /api/v1/notifications/channels` |
-| **私有协议 / 多步鉴权 / 互动卡片** | 模式 B：Python 通道 SPI 插件 | 需自定义签名、OAuth 换票、内网私有 SDK/协议或双向回调卡片组装 | `backend/billing_qa/services/notifications/channels/plugins/*.py` |
+| **私有协议 / 多步鉴权 / 互动卡片** | 模式 B：Python 通道 SPI 插件 | 需自定义签名、OAuth 换票、内网私有 SDK/协议或双向回调卡片组装 | `backend/agent_eval/services/notifications/channels/plugins/*.py` |
 | **外部小助手直连长连接** | 模式 C：WebSocket + MCP 原生接入 | 手机端/内网小助手无需暴露公网 Webhook URL，直接连平台收包并操控 | `WS /api/v1/ws/notifications` + `POST /mcp` |
 | **新增业务消息类型** | 模式 D：事件目录注册 | 业务模块或定制包需要向个人中心订阅矩阵新增可勾选的事件行 | `register_notification_event(...)` |
 | **定制项目级过滤阈值** | 模式 E：条件规则 SPI 插件 | 除内置 `pass_rate_below` / `min_fail_count` 外需新增自定义筛选规则 | `register_condition(...)` |
@@ -32,12 +32,12 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
 
 | 字段 | 类型 | 必填 | 脱敏/加密 | 说明 |
 | :--- | :--- | :---: | :---: | :--- |
-| `url` | string | 是 | 查询串敏感参数加密 + 回显掩码 | 目标 HTTP/HTTPS 地址；保存、更新、测试与发送前均过 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) `assert_url_syntax` + `assert_url_allowed`（保存阶段即做 DNS 级 SSRF 校验）。含 `access_token` / `key` 等敏感 query 参数时整条 URL Fernet 加密存 `url_encrypted`，回显掩码，发送时递归解密还原 |
+| `url` | string | 是 | 查询串敏感参数加密 + 回显掩码 | 目标 HTTP/HTTPS 地址；保存、更新、测试与发送前均过 [`net_guard.py`](../../backend/agent_eval/core/net_guard.py) `assert_url_syntax` + `assert_url_allowed`（保存阶段即做 DNS 级 SSRF 校验）。含 `access_token` / `key` 等敏感 query 参数时整条 URL Fernet 加密存 `url_encrypted`，回显掩码，发送时递归解密还原 |
 | `method` | `"POST"` \| `"PUT"` | 否 | 否 | 默认 `"POST"` |
 | `headers` | object | 否 | 敏感头键名加密 | 请求头字典（如 `Content-Type`、`X-Custom-Header`）；`Authorization` / `X-Api-Key` / `X-Auth-Token` 等敏感键名自动存为 `*_encrypted`，回显 `***` |
-| `signing_secret` | string | 否 | 是（Fernet） | 可选 HMAC-SHA256 签名密钥；配置后自动注入 `X-BillingQA-Timestamp` 与 `X-BillingQA-Signature: sha256=...` |
+| `signing_secret` | string | 否 | 是（Fernet） | 可选 HMAC-SHA256 签名密钥；配置后自动注入 `X-AgentEval-Timestamp` 与 `X-AgentEval-Signature: sha256=...` |
 | `bearer_token` | string | 否 | 是（Fernet） | 可选 Bearer 令牌；自动注入 `Authorization: Bearer ...` |
-| `body_template` | string \| object | 否 | 否 | 留空发送标准信封 JSON；填写时经 [`services/templating/engine.py`](../../backend/billing_qa/services/templating/engine.py) Jinja2 沙箱渲染 |
+| `body_template` | string \| object | 否 | 否 | 留空发送标准信封 JSON；填写时经 [`services/templating/engine.py`](../../backend/agent_eval/services/templating/engine.py) Jinja2 沙箱渲染 |
 | `timeout_seconds` | float | 否 | 否 | 单次请求超时（1~15 秒，默认 5.0 秒） |
 
 ### 2.2 模板可用上下文变量
@@ -63,11 +63,11 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
   "event_type": "task.failed",
   "level": "error",
   "title": "批量回归任务失败",
-  "message": "[billing-qa] 夜间回归 #142 完成，通过率 88.0%（失败 6 / 50）",
-  "project": { "id": 12, "code": "billing-qa", "stage": "QA" },
+  "message": "[ask-bill-qa] 夜间回归 #142 完成，通过率 88.0%（失败 6 / 50）",
+  "project": { "id": 12, "code": "agent-eval", "stage": "QA" },
   "agent_hint": {
     "project_id": 12,
-    "project_code": "billing-qa",
+    "project_code": "ask-bill-qa",
     "resource_type": "batch_task",
     "resource_id": "142",
     "suggested_tools": ["get_task_failures", "get_execution_trace", "control_task"],
@@ -93,7 +93,7 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
 
 ### 3.1 目录与自动发现机制
 
-1. **仓库内放置**：在 `backend/billing_qa/services/notifications/channels/plugins/` 下新建独立文件（例如 `internal_assistant.py`）。`plugins/__init__.py` 启动时自动通过 `pkgutil.iter_modules` 导入非下划线模块；
+1. **仓库内放置**：在 `backend/agent_eval/services/notifications/channels/plugins/` 下新建独立文件（例如 `internal_assistant.py`）。`plugins/__init__.py` 启动时自动通过 `pkgutil.iter_modules` 导入非下划线模块；
 2. **外部包挂载（免改镜像）**：也可将定制包挂入容器并设置环境变量 `NOTIFICATION_PLUGIN_MODULES=my_corp_plugins.assistant_channel,my_corp_plugins.custom_events`，注册表初始化时会自动导入。
 
 ### 3.2 插件代码模板
@@ -101,11 +101,11 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
 ```python
 from typing import Any
 
-from billing_qa.services.notifications.channels.base import (
+from agent_eval.services.notifications.channels.base import (
     ChannelSendContext,
     ChannelSendResult,
 )
-from billing_qa.services.notifications.channels.registry import register_notification_channel
+from agent_eval.services.notifications.channels.registry import register_notification_channel
 
 
 @register_notification_channel
@@ -156,7 +156,7 @@ class InternalAssistantChannel:
 ```
 
 > [!NOTE]
-> `config_schema` 中标注 `"x-secret": true` 或命中 [`secret_masker.py`](../../backend/billing_qa/core/secret_masker.py) 敏感词典的字段，前端个人中心会自动渲染为密文输入框并在回显时显示 `***`，后端自动用 `core/crypto.py` Fernet 加密存储；仅在 `send(ctx)` 投递前由框架统一解密注入 `ctx.config`。
+> `config_schema` 中标注 `"x-secret": true` 或命中 [`secret_masker.py`](../../backend/agent_eval/core/secret_masker.py) 敏感词典的字段，前端个人中心会自动渲染为密文输入框并在回显时显示 `***`，后端自动用 `core/crypto.py` Fernet 加密存储；仅在 `send(ctx)` 投递前由框架统一解密注入 `ctx.config`。
 
 ---
 
@@ -165,7 +165,7 @@ class InternalAssistantChannel:
 ### 4.1 注册自定义事件类型（个人中心勾选矩阵自动出现）
 
 ```python
-from billing_qa.services.notifications.catalog import (
+from agent_eval.services.notifications.catalog import (
     NotificationEventDef,
     register_notification_event,
 )
@@ -188,7 +188,7 @@ register_notification_event(
 ### 4.2 注册自定义订阅条件规则
 
 ```python
-from billing_qa.services.notifications.conditions import register_condition
+from agent_eval.services.notifications.conditions import register_condition
 
 
 @register_condition
@@ -208,9 +208,9 @@ class MinP95MsCondition:
 
 对于部署在个人设备/内网边缘、**没有固定公网 Webhook 回调地址**的小助手进程，推荐直接走平台默认提供的双长连接/HTTP 组合：
 
-1. **订阅收消息**：用个人多项目令牌（`USER` `bqb_pat_*`）连接 `WS /api/v1/ws/notifications`（Header 携带 `Authorization: Bearer bqb_pat_...`，断线重连可带 `?since_id=<last_delivery_id>` 补推）；
+1. **订阅收消息**：用个人多项目令牌（`USER` `ae_pat_*`）连接 `WS /api/v1/ws/notifications`（Header 携带 `Authorization: Bearer ae_pat_...`，断线重连可带 `?since_id=<last_delivery_id>` 补推）；
 2. **解析上下文**：收到 `notification.created` 帧后读取 `data.agent_hint` 中的 `project_id`、`resource_type`、`resource_id` 与 `suggested_tools`；
-3. **调 MCP 闭环操控**：携带同一枚 `bqb_pat_*` 调用 `POST /mcp`：
+3. **调 MCP 闭环操控**：携带同一枚 `ae_pat_*` 调用 `POST /mcp`：
    - 查询当前权限与项目清单：`get_my_context`；
    - 按 `agent_hint.project_id` 切入目标项目执行诊断或审批，例如 `get_task_failures(task_id=..., project_id=..., compact=True)` 或 `manage_case_flow(action="get_promotion_detail", promotion_id=..., project_id=...)`；
    - 遇到破坏性/审批操作（如 `manage_case_flow(action="approve")`、`control_task(action="abort")`），先展示首阶段返回的预览与影响范围给手机端用户，用户确认后再携带 120 秒有效的 `confirm_token` 提交执行；
@@ -222,7 +222,7 @@ class MinP95MsCondition:
 
 ## 6. 安全与工程红线（定制开发者必读）
 
-1. **禁止自建 `httpx.AsyncClient`**：所有外部请求必须使用 `ctx.http_client`，确保出站域名受 [`net_guard.py`](../../backend/billing_qa/core/net_guard.py) SSRF 白名单监管、禁用重定向（`follow_redirects=False`）并限制超时与响应体上限。
+1. **禁止自建 `httpx.AsyncClient`**：所有外部请求必须使用 `ctx.http_client`，确保出站域名受 [`net_guard.py`](../../backend/agent_eval/core/net_guard.py) SSRF 白名单监管、禁用重定向（`follow_redirects=False`）并限制超时与响应体上限。
 2. **禁止在插件内直连数据库或绕过 RBAC**：插件只负责接收已经过平台 `matcher.py` 验权的 `ChannelSendContext` 并发送消息；不得在插件内跨用户查询或广播。
 3. **禁止在外部推送体中夹带敏感原文**：不要把 `TurnTrace` 原始请求/响应、环境登录密码/Cookie 或用例完整账单数据塞进通知体，一律只推脱敏指标摘要与 ID，引导 Agent 通过受控的 `/mcp` 拉取。
 4. **必须保留脱敏占位符语义**：修改通道配置时若收到 `"***"`，由框架自动保留原有密文，自定义 `validate_config` 不得把 `"***"` 当作真实密钥覆盖或判空。
@@ -235,7 +235,7 @@ class MinP95MsCondition:
 import httpx
 import pytest
 
-from billing_qa.services.notifications.channels.base import (
+from agent_eval.services.notifications.channels.base import (
     ChannelSendContext,
     NotificationEventSnapshot,
 )
@@ -259,9 +259,9 @@ async def test_internal_assistant_channel_send():
             category="TASK",
             level="error",
             title="回归任务失败",
-            message="项目 billing-qa 任务 #142 失败 6 条",
+            message="项目 ask-bill-qa 任务 #142 失败 6 条",
             project_id=12,
-            project_code="billing-qa",
+            project_code="ask-bill-qa",
             domain_id=3,
             stage="QA",
             resource_type="batch_task",
@@ -271,7 +271,7 @@ async def test_internal_assistant_channel_send():
         ),
         agent_hint={
             "project_id": 12,
-            "project_code": "billing-qa",
+            "project_code": "ask-bill-qa",
             "suggested_tools": ["get_task_failures"],
         },
         recipient_user_id=7,

@@ -15,21 +15,21 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from billing_qa.core.config import settings
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.core.security import hash_password
-from billing_qa.db.session import open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.candidate import Caliber
-from billing_qa.models.capability import Capability, DataSource
-from billing_qa.models.environment import Environment, EnvironmentVariable
-from billing_qa.models.model_config import ModelConfig
-from billing_qa.models.prompt_template import PromptTemplate, PromptTemplateVersion
-from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.models.user import SysAuditLog, SysRole, SysUser
-from billing_qa.models.workspace import Project, ProjectMember
-from billing_qa.services.capability.service import resolve_capability_source
-from billing_qa.services.revision.snapshot import build_snapshot
+from agent_eval.core.config import settings
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.core.security import hash_password
+from agent_eval.db.session import open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.candidate import Caliber
+from agent_eval.models.capability import Capability, DataSource
+from agent_eval.models.environment import Environment, EnvironmentVariable
+from agent_eval.models.model_config import ModelConfig
+from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
+from agent_eval.models.test_case import TestCase, TestCaseRevision
+from agent_eval.models.user import SysAuditLog, SysRole, SysUser
+from agent_eval.models.workspace import Project, ProjectMember
+from agent_eval.services.capability.service import resolve_capability_source
+from agent_eval.services.revision.snapshot import build_snapshot
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 PASSWORD = "Str0ng-Passw0rd!"
@@ -57,7 +57,7 @@ async def _make_user(db, username: str, memberships: tuple[tuple[str, str], ...]
     db.add(user)
     await db.flush()
     member_role = await _role(db, "PLATFORM_MEMBER")
-    from billing_qa.models.user import sys_user_role
+    from agent_eval.models.user import sys_user_role
 
     await db.execute(sys_user_role.insert().values(user_id=user.id, role_id=member_role.id))
     for project_code, role_code in memberships:
@@ -329,8 +329,8 @@ async def test_l2_fork_strips_secrets_and_publish_requires_domain_write(world: d
         forked_cal_id = forked_cal["id"]
         async with open_bypass_session():
             # 以 DEV 身份发布需要 domain:asset_write；改用 QA 维护者身份（持 QA 维护权限）发布同口径的阶段副本
-            from_billing_qa = None
-            _ = from_billing_qa
+            from_agent_eval = None
+            _ = from_agent_eval
         resp = await client.post(f"/calibers/{forked_cal_id}/publish-to-domain", headers=qa_maint, json={"overwrite_existing": True})
         assert resp.status_code == 200, resp.text
         published = resp.json()
@@ -403,10 +403,10 @@ async def test_capability_routes_by_data_source_code_per_stage(world: dict) -> N
         capability = await db.get(Capability, world["capability"])
         domain_ds = await db.get(DataSource, world["domain_ds"])
         assert capability.source_id == domain_ds.id
-    from billing_qa.core.context import project_context
+    from agent_eval.core.context import project_context
 
     # DEV 阶段上下文：路由到 DEV 同名库
-    from billing_qa.db.session import SessionLocal
+    from agent_eval.db.session import SessionLocal
 
     with project_context(world["dev_id"], "DEV", domain_id=world["domain_id"]):
         async with SessionLocal() as db:
@@ -679,7 +679,7 @@ async def test_fix03_domain_debug_chat_redacts_base_url_and_hook_secrets(world: 
 # ARCH-001 审计修复回归：FIX-04（L2 全资产协作闭环）
 # --------------------------------------------------------------------------- #
 async def _make_prompt(db, *, code: str, name: str, project_id: int | None, domain_id: int | None, content: str, version: int = 1) -> int:
-    from billing_qa.models.prompt_template import PromptTemplate
+    from agent_eval.models.prompt_template import PromptTemplate
 
     template = PromptTemplate(code=code, name=name, template_type="USER_SIMULATOR", current_version=version, project_id=project_id, domain_id=domain_id, is_builtin=False, is_active=True)
     db.add(template)
@@ -696,9 +696,9 @@ async def _prompt_versions(db, template_id: int) -> list[int]:
 
 async def test_fix04_capability_routes_by_source_code_across_stage(world: dict) -> None:
     """P0-09：Capability 仅凭 source_code 跨阶段在 QA 解析数据源；发布入域自动回填 source_code 并清空私有 source_id。"""
-    from billing_qa.core.context import project_context
-    from billing_qa.db.session import SessionLocal
-    from billing_qa.services.capability.service import resolve_capability_datasource
+    from agent_eval.core.context import project_context
+    from agent_eval.db.session import SessionLocal
+    from agent_eval.services.capability.service import resolve_capability_datasource
 
     sfx = world["sfx"]
     async with open_bypass_session() as db:
@@ -766,7 +766,7 @@ async def test_fix04_prompt_sync_promote_fork_publish_materialize_versions(world
                 # 域侧升版 v2
                 domain_prompt = await db.get(PromptTemplate, domain_prompt_id)
                 domain_prompt.current_version = 2
-                from billing_qa.models.prompt_template import PromptTemplateVersion
+                from agent_eval.models.prompt_template import PromptTemplateVersion
 
                 db.add(PromptTemplateVersion(template_id=domain_prompt_id, version=2, content="域模板 v2", variables=["q"], changelog="v2", created_by="ac"))
                 await db.commit()

@@ -9,14 +9,14 @@ from typing import Any, Self
 
 import pytest
 
-from billing_qa.services.engine.judge import (
+from agent_eval.services.engine.judge import (
     DIMENSION_MAX,
     JudgeOutcome,
     _judge_one,
     coerce_judgement,
     run_judges,
 )
-from billing_qa.services.llm.client import LLMError
+from agent_eval.services.llm.client import LLMError
 
 
 def _data(**overrides: Any) -> dict[str, Any]:
@@ -174,7 +174,7 @@ def test_judge_one_tolerates_partial_json(monkeypatch: Any) -> None:
                 completion_tokens=45,
             )
 
-    monkeypatch.setattr("billing_qa.services.engine.judge.LLMClient", FakeClient)
+    monkeypatch.setattr("agent_eval.services.engine.judge.LLMClient", FakeClient)
     model = SimpleNamespace(id=7, name="OpenCode 裁判", model_name="mock/judge-a")
     outcome = asyncio.run(
         _judge_one(
@@ -193,7 +193,7 @@ def test_judge_one_tolerates_partial_json(monkeypatch: Any) -> None:
 
 
 def test_judge_one_rejects_non_scoring_json(monkeypatch: Any) -> None:
-    from billing_qa.core.config import settings as app_settings
+    from agent_eval.core.config import settings as app_settings
 
     monkeypatch.setattr(app_settings, "llm_json_retry_backoff_seconds", 0.0)
 
@@ -212,7 +212,7 @@ def test_judge_one_rejects_non_scoring_json(monkeypatch: Any) -> None:
                 content='{"note": "看不懂"}', prompt_tokens=1, completion_tokens=1
             )
 
-    monkeypatch.setattr("billing_qa.services.engine.judge.LLMClient", FakeClient)
+    monkeypatch.setattr("agent_eval.services.engine.judge.LLMClient", FakeClient)
     model = SimpleNamespace(id=8, name="坏裁判", model_name="bad")
     with pytest.raises(LLMError):
         asyncio.run(
@@ -228,7 +228,7 @@ def test_judge_one_rejects_non_scoring_json(monkeypatch: Any) -> None:
 
 def test_judge_one_recovers_after_format_retry(monkeypatch: Any) -> None:
     """模型输出不稳定（先坏后好）时，裁决应通过纠错重试自愈而不是报错。"""
-    from billing_qa.core.config import settings as app_settings
+    from agent_eval.core.config import settings as app_settings
 
     monkeypatch.setattr(app_settings, "llm_json_retry_backoff_seconds", 0.0)
 
@@ -255,7 +255,7 @@ def test_judge_one_recovers_after_format_retry(monkeypatch: Any) -> None:
                 completion_tokens=60,
             )
 
-    monkeypatch.setattr("billing_qa.services.engine.judge.LLMClient", FakeClient)
+    monkeypatch.setattr("agent_eval.services.engine.judge.LLMClient", FakeClient)
     model = SimpleNamespace(id=9, name="不稳定裁判", model_name="mock/judge-b")
     outcome = asyncio.run(
         _judge_one(
@@ -296,7 +296,7 @@ def test_judge_one_uses_configured_temperature_by_default(monkeypatch: Any) -> N
                 completion_tokens=1,
             )
 
-    monkeypatch.setattr("billing_qa.services.engine.judge.LLMClient", FakeClient)
+    monkeypatch.setattr("agent_eval.services.engine.judge.LLMClient", FakeClient)
     model = SimpleNamespace(id=10, name="裁判", model_name="mock/judge-c")
 
     asyncio.run(
@@ -327,7 +327,7 @@ def test_run_judges_avg_strategy(monkeypatch: Any) -> None:
         score = 90 if model.name == "A" else 70
         return _outcome(score, True)
 
-    monkeypatch.setattr("billing_qa.services.engine.judge._judge_one", fake_judge_one)
+    monkeypatch.setattr("agent_eval.services.engine.judge._judge_one", fake_judge_one)
     models = [
         SimpleNamespace(id=1, name="A", model_name="m1"),
         SimpleNamespace(id=2, name="B", model_name="m2"),
@@ -357,7 +357,7 @@ def _run_judges_with_failures(monkeypatch: Any, failures: set[str], strategy: st
             raise LLMError(f"{model.name} down")
         return _outcome(90, True)
 
-    monkeypatch.setattr("billing_qa.services.engine.judge._judge_one", fake_judge_one)
+    monkeypatch.setattr("agent_eval.services.engine.judge._judge_one", fake_judge_one)
     models = [
         SimpleNamespace(id=1, name="A", model_name="m1"),
         SimpleNamespace(id=2, name="B", model_name="m2"),
@@ -384,7 +384,7 @@ def test_veto_with_partial_failures_forces_fail_and_marks_incomplete(monkeypatch
             raise LLMError("B down")
         return _outcome(90, True)
 
-    monkeypatch.setattr("billing_qa.services.engine.judge._judge_one", fake_judge_one)
+    monkeypatch.setattr("agent_eval.services.engine.judge._judge_one", fake_judge_one)
     models = [
         SimpleNamespace(id=1, name="A", model_name="m1"),
         SimpleNamespace(id=2, name="B", model_name="m2"),

@@ -21,7 +21,7 @@ scope: Backend / MCP / Security
 - 让 Agent 通过 MCP 操作平台现有 REST 能力，不新增端口、不复制业务逻辑。
 - 工具按业务域聚合，用 `action` 分发，避免 100+ REST 接口 1:1 暴露导致上下文膨胀。
 - 所有工具返回结构化 `outputSchema` / `structuredContent`，大列表附带 ResourceLink。
-- 生产环境强制用户绑定型 MCP 令牌（`PROJECT` / `USER` `bqb_pat_*` 与仅限超管的 `GLOBAL` `bqb_adm_*`），真实记录 `actor_id` 审计；严禁生产静态共享令牌或免密绕过。
+- 生产环境强制用户绑定型 MCP 令牌（`PROJECT` / `USER` `ae_pat_*` 与仅限超管的 `GLOBAL` `ae_adm_*`），真实记录 `actor_id` 审计；严禁生产静态共享令牌或免密绕过。
 - 读工具默认掩码密钥；删除、终止、清理、回滚等破坏性操作要求调用方先确认。
 
 ---
@@ -30,8 +30,8 @@ scope: Backend / MCP / Security
 
 ```text
 OpenCode / MCP Client
-        │  Authorization: Bearer bqb_pat_... (PROJECT / USER)
-        │             或 Bearer bqb_adm_... (GLOBAL, SYSTEM_ADMIN only)
+        │  Authorization: Bearer ae_pat_... (PROJECT / USER)
+        │             或 Bearer ae_adm_... (GLOBAL, SYSTEM_ADMIN only)
         │  [USER / GLOBAL 可选头] X-Project-Id / 工具参数 project_id
         ▼
 FastAPI  /mcp  (FastMCP, stateless HTTP)
@@ -44,7 +44,7 @@ InternalBackendClient (httpx.ASGITransport)
 ```
 
 - MCP 路由直接挂在现有 FastAPI 应用上，由 `mcp/server.py` 的 `mount_mcp()` 完成。
-- 生产环境一律透传调用方用户绑定令牌（`bqb_pat_*` / `bqb_adm_*`），**严禁遇 `401` 回退登录超管账号重试**；仅当显式开启 `MCP_ALLOW_DEV_BYPASS=true` 的本地开发模式才允许使用 `MCP_USERNAME` / `MCP_PASSWORD` 调试。
+- 生产环境一律透传调用方用户绑定令牌（`ae_pat_*` / `ae_adm_*`），**严禁遇 `401` 回退登录超管账号重试**；仅当显式开启 `MCP_ALLOW_DEV_BYPASS=true` 的本地开发模式才允许使用 `MCP_USERNAME` / `MCP_PASSWORD` 调试。
 - 所有 MCP 工具调用落入 `sys_audit_log` 时以签发令牌的真实用户作为 `actor_id`，满足完整追责与离职即失效要求。
 
 ---
@@ -57,9 +57,9 @@ InternalBackendClient (httpx.ASGITransport)
 
 | 令牌类型 (`token_scope`) | 前缀 | 适用主体 | 作用范围与权限边界 |
 | :--- | :--- | :--- | :--- |
-| **`PROJECT`** | `bqb_pat_*` | 任意项目成员 / CI | 锁定单一 `project_id`；生效权限 = `实时项目成员权限 ∩ token_scopes`；访问平台管理面（`/users` `/roles` `/audit` `/workspaces` `/ops` `/grader`）一律返回 `403 MCP_PLATFORM_FORBIDDEN`。 |
-| **`USER`** | `bqb_pat_*` | 跨多项目成员 / 域主管 | 绑定个人身份、不锁死单项目；调用时通过 `X-Project-Id` 或工具参数指定目标项目，按 `用户在该项目的实时三层权限 ∩ token_scopes` 动态鉴权；同样禁止访问平台管理面（`403 MCP_PLATFORM_FORBIDDEN`）。 |
-| **`GLOBAL`** | `bqb_adm_*` | **仅限 `SYSTEM_ADMIN`** | 跨项目与平台管理面全能力；**强制非空显式 `scopes` + 强制设置过期时间（最长 90 天）**，禁止无期限签发；每次调用实时校验签发者仍持有活跃 `SYSTEM_ADMIN` 角色。 |
+| **`PROJECT`** | `ae_pat_*` | 任意项目成员 / CI | 锁定单一 `project_id`；生效权限 = `实时项目成员权限 ∩ token_scopes`；访问平台管理面（`/users` `/roles` `/audit` `/workspaces` `/ops` `/grader`）一律返回 `403 MCP_PLATFORM_FORBIDDEN`。 |
+| **`USER`** | `ae_pat_*` | 跨多项目成员 / 域主管 | 绑定个人身份、不锁死单项目；调用时通过 `X-Project-Id` 或工具参数指定目标项目，按 `用户在该项目的实时三层权限 ∩ token_scopes` 动态鉴权；同样禁止访问平台管理面（`403 MCP_PLATFORM_FORBIDDEN`）。 |
+| **`GLOBAL`** | `ae_adm_*` | **仅限 `SYSTEM_ADMIN`** | 跨项目与平台管理面全能力；**强制非空显式 `scopes` + 强制设置过期时间（最长 90 天）**，禁止无期限签发；每次调用实时校验签发者仍持有活跃 `SYSTEM_ADMIN` 角色。 |
 
 每次请求实时校验：
 - 签发用户状态为 `ACTIVE`；
@@ -106,15 +106,15 @@ InternalBackendClient (httpx.ASGITransport)
 
 | URI | 类型 | 用途 |
 | --- | --- | --- |
-| `billing-qa://overview/dashboard` | 静态 | 平台质量总览 |
-| `billing-qa://environments` | 静态 | 被测环境清单（脱敏） |
-| `billing-qa://models` | 静态 | 模型注册清单（脱敏） |
-| `billing-qa://prompts` | 静态 | Prompt 模板清单 |
-| `billing-qa://calibers` | 静态 | 业务口径摘要 |
-| `billing-qa://capabilities` | 静态 | 取数能力编码清单 |
-| `billing-qa://cases/{case_id}` | 模板 | 用例详情与事实 |
-| `billing-qa://tasks/{task_id}` | 模板 | 任务进度与指标 |
-| `billing-qa://executions/{execution_id}/trace` | 模板 | 执行全链路 Trace |
+| `agent-eval://overview/dashboard` | 静态 | 平台质量总览 |
+| `agent-eval://environments` | 静态 | 被测环境清单（脱敏） |
+| `agent-eval://models` | 静态 | 模型注册清单（脱敏） |
+| `agent-eval://prompts` | 静态 | Prompt 模板清单 |
+| `agent-eval://calibers` | 静态 | 业务口径摘要 |
+| `agent-eval://capabilities` | 静态 | 取数能力编码清单 |
+| `agent-eval://cases/{case_id}` | 模板 | 用例详情与事实 |
+| `agent-eval://tasks/{task_id}` | 模板 | 任务进度与指标 |
+| `agent-eval://executions/{execution_id}/trace` | 模板 | 执行全链路 Trace |
 
 ---
 
@@ -157,5 +157,5 @@ pytest -q tests/test_mcp_http.py
 
 - `tools/list` 返回 35 个工具，均带 `title`、`inputSchema`、`outputSchema`、`annotations`。
 - `resources/list` 返回 9 个资源，`prompts/list` 返回 5 个 Prompt。
-- 生产无令牌返回 `401`；非法/过期/已吊销令牌返回 `401`；`PROJECT` / `USER` 令牌访问平台管理面返回 `403 MCP_PLATFORM_FORBIDDEN`；`GLOBAL`（`bqb_adm_*`）仅允许 `SYSTEM_ADMIN` 在显式 `scopes` 范围内调用平台管理面。
+- 生产无令牌返回 `401`；非法/过期/已吊销令牌返回 `401`；`PROJECT` / `USER` 令牌访问平台管理面返回 `403 MCP_PLATFORM_FORBIDDEN`；`GLOBAL`（`ae_adm_*`）仅允许 `SYSTEM_ADMIN` 在显式 `scopes` 范围内调用平台管理面。
 - 非法 Origin 返回 `403`；`POST /mcp` 不产生 `307`。

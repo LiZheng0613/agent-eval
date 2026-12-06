@@ -25,8 +25,8 @@ ARG VCS_REF=unknown
 # 国内构建可通过 --build-arg APK_MIRROR=mirrors.tencent.com 切换 Alpine 镜像源
 ARG APK_MIRROR=dl-cdn.alpinelinux.org
 
-LABEL org.opencontainers.image.title="billing-qa-frontend" \
-      org.opencontainers.image.description="问账智能客服批量测试平台 - 前端与反向代理" \
+LABEL org.opencontainers.image.title="agent-eval-frontend" \
+      org.opencontainers.image.description="企业级 AI Agent 自动化评测平台 - 前端与反向代理" \
       org.opencontainers.image.version="${APP_VERSION}" \
       org.opencontainers.image.revision="${VCS_REF}"
 

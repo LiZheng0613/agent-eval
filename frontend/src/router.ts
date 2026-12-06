@@ -250,7 +250,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/:pathMatch(.*)*',
     redirect: (to) => {
-      const code = localStorage.getItem('billing_qa_last_project')
+      const code = localStorage.getItem('agent_eval_last_project')
       if (!code) return '/'
       if (to.path.startsWith('/p/') || to.path.startsWith('/admin')) return '/'
       return `/p/${code}${to.path === '/' ? '/dashboard' : to.path}`

@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.schemas.case import (
+from agent_eval.schemas.case import (
     AnswerEnvelope,
     AssumptionScenario,
     AssumptionSpec,
     ClarifySpec,
     ResponseContract,
 )
-from billing_qa.services.engine.rule_evaluator import evaluate_rules
-from billing_qa.services.grading.behavior import (
+from agent_eval.services.engine.rule_evaluator import evaluate_rules
+from agent_eval.services.grading.behavior import (
     BehaviorResult,
     build_scenario_facts,
     resolve_required_facts,
 )
-from billing_qa.services.grading.claims import rule_claims
-from billing_qa.services.grading.envelope import grade_envelope
-from billing_qa.services.grading.matchers import fact_names, match_fact
-from billing_qa.services.grading.types import FactOutcome
+from agent_eval.services.grading.claims import rule_claims
+from agent_eval.services.grading.envelope import grade_envelope
+from agent_eval.services.grading.matchers import fact_names, match_fact
+from agent_eval.services.grading.types import FactOutcome
 
 
 def _envelope(*, require_name: bool = False, aliases: dict | None = None) -> AnswerEnvelope:

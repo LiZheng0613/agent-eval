@@ -1,4 +1,4 @@
-"""pytest 公共配置：确保能导入 billing_qa 包。"""
+"""pytest 公共配置：确保能导入 agent_eval 包。"""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def _resolve_default_project_id() -> int | None:
         import psycopg
         from sqlalchemy.engine import make_url
 
-        from billing_qa.core.config import settings
+        from agent_eval.core.config import settings
 
         url = make_url(settings.sync_database_url).set(drivername="postgresql")
         with psycopg.connect(
@@ -78,8 +78,8 @@ def _resolve_default_project_id() -> int | None:
 @pytest.fixture(autouse=True)
 def _bind_tenant_context(request):
     """存量测试绑定默认项目；postgres_rls 用例必须无任何默认上下文。"""
-    from billing_qa.core.config import settings as app_settings
-    from billing_qa.db.session import set_test_default_project_id
+    from agent_eval.core.config import settings as app_settings
+    from agent_eval.db.session import set_test_default_project_id
 
     if request.node.get_closest_marker("postgres_rls"):
         previous_default = app_settings.default_project_code
@@ -98,7 +98,7 @@ def _bind_tenant_context(request):
 @pytest.fixture(autouse=True)
 def _isolate_trace_storage(tmp_path, monkeypatch):
     """所有测试把 Trace 冷数据写到临时目录，避免触碰 /data/traces。"""
-    from billing_qa.core.config import settings as app_settings
+    from agent_eval.core.config import settings as app_settings
 
     monkeypatch.setattr(app_settings, "trace_storage_dir", str(tmp_path / "traces"))
     monkeypatch.setattr(app_settings, "trace_inline_fallback", True)
@@ -112,7 +112,7 @@ def _fresh_model_cache():
     测试经常直接改库翻转模型启用状态（不走 API，不触发失效钩子），
     短 TTL 缓存会把上一个测试的模型状态泄漏进下一个测试。
     """
-    from billing_qa.services.llm import registry
+    from agent_eval.services.llm import registry
 
     registry.invalidate_model_cache()
     yield
@@ -127,7 +127,7 @@ async def _reset_scheduler_between_tests():
     上一测试遗留的 worker/token/重试队列会干扰下一测试的状态断言。
     """
     yield
-    from billing_qa.services.engine.scheduler import scheduler
+    from agent_eval.services.engine.scheduler import scheduler
 
     await scheduler.shutdown()
     scheduler._run_tokens.clear()

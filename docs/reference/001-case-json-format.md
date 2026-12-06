@@ -10,8 +10,8 @@ scope: Backend / Frontend / Import-Export
 
 # REF-001：用例 JSON 导入导出格式规范（v1）
 
-> 适用版本：`billing-qa/cases` `schema_version = 1`
-> 相关代码：`backend/billing_qa/services/io/case_json.py`、`backend/billing_qa/api/v1/cases.py`
+> 适用版本：`agent-eval/cases` `schema_version = 1`
+> 相关代码：`backend/agent_eval/services/io/case_json.py`、`backend/agent_eval/api/v1/cases.py`
 > 前端入口：用例资产页 →「导入 JSON」/「导出 JSON」
 
 ---
@@ -34,7 +34,7 @@ scope: Backend / Frontend / Import-Export
 
 ```json
 {
-  "schema": "billing-qa/cases",
+  "schema": "agent-eval/cases",
   "schema_version": 1,
   "exported_at": "2026-11-16T21:30:00",
   "exported_by": "admin",
@@ -384,7 +384,7 @@ Excel 兼容路径的列集合已与 JSON 字段对齐：包含 `description`、
 | 错误信息 | 原因 | 处理 |
 | --- | --- | --- |
 | `无法解析 JSON 文件: ...` | 语法错误 / 非 UTF-8 | 用编辑器校验后另存为 UTF-8 |
-| `不支持的 schema: xxx` | 信封 `schema` 不是 `billing-qa/cases` | 改回标准信封，或直接传裸数组 |
+| `不支持的 schema: xxx` | 信封 `schema` 不是 `agent-eval/cases` | 改回标准信封，或直接传裸数组 |
 | `不支持的 schema_version: 99` | 版本过高 | 升级后端，或导出为 v1 |
 | `JSON 缺少 items 数组，也不是单个用例对象` | 顶层对象既无 `items` 也无 `code` | 使用标准信封 |
 | `文件中没有用例` | `items` 为空数组 | 至少放一条用例 |
@@ -401,7 +401,7 @@ Excel 兼容路径的列集合已与 JSON 字段对齐：包含 `description`、
 
 ```json
 {
-  "schema": "billing-qa/cases",
+  "schema": "agent-eval/cases",
   "schema_version": 1,
   "items": [{ "code": "DEMO-SINGLE-001", "priority": "P0" }]
 }
@@ -411,7 +411,7 @@ Excel 兼容路径的列集合已与 JSON 字段对齐：包含 `description`、
 
 ```json
 {
-  "schema": "billing-qa/cases",
+  "schema": "agent-eval/cases",
   "schema_version": 1,
   "items": [
     {
@@ -429,7 +429,7 @@ Excel 兼容路径的列集合已与 JSON 字段对齐：包含 `description`、
 
 ```json
 {
-  "schema": "billing-qa/cases",
+  "schema": "agent-eval/cases",
   "schema_version": 1,
   "items": [
     {

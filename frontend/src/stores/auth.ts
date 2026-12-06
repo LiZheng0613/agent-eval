@@ -7,7 +7,7 @@ import type { UserProfile } from '../types'
 import { useDebugStore } from './debug'
 import { useWorkspaceStore } from './workspace'
 
-const USER_KEY = 'billing_qa_user'
+const USER_KEY = 'agent_eval_user'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(getToken())

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from alembic.script import ScriptDirectory
 
-from billing_qa.db.migrations import alembic_config
+from agent_eval.db.migrations import alembic_config
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAKO = BACKEND_ROOT / "migrations" / "script.py.mako"

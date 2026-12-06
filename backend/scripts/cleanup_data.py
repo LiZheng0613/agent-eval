@@ -22,9 +22,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from billing_qa.core.logging import setup_logging  # noqa: E402
-from billing_qa.db.session import dispose_engine  # noqa: E402
-from billing_qa.services.maintenance.cleanup import CleanupService  # noqa: E402
+from agent_eval.core.logging import setup_logging  # noqa: E402
+from agent_eval.db.session import dispose_engine  # noqa: E402
+from agent_eval.services.maintenance.cleanup import CleanupService  # noqa: E402
 
 
 async def _main() -> int:

@@ -30,7 +30,7 @@ scope: Deployment / Docker / Compose / Operations
                                              │ HTTP :8080 (WEB_BIND_HOST:WEB_PORT)
                                              ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Docker 内部桥接网络 (billing-qa / internal)                                  │
+│ Docker 内部桥接网络 (agent-eval / internal)                                  │
 │                                                                            │
 │  ┌───────────────────────────────────────┐                                 │
 │  │ frontend (nginx-unprivileged:1.30)    │  UID 101 · 仅暴露 :8080          │
@@ -43,7 +43,7 @@ scope: Deployment / Docker / Compose / Operations
 │                      ▼                                                     │
 │  ┌───────────────────────────────────────┐     ┌────────────────────────┐  │
 │  │ api (python:3.14-slim)                │     │ db-init (一次性任务容器) │  │
-│  │  • UID 10001 (billingqa 非 root)       │     │  • 建库 + alembic head │  │
+│  │  • UID 10001 (agenteval 非 root)       │     │  • 建库 + alembic head │  │
 │  │  • uvicorn --workers ${API_WORKERS:-2} │     │  • 内置 Prompt / RBAC  │  │
 │  │  • GET /health (校验 DB + Redis)       │     │  • 完成后自动退出       │  │
 │  └─────────┬─────────────────┬───────────┘     └───────────┬────────────┘  │
@@ -71,7 +71,7 @@ scope: Deployment / Docker / Compose / Operations
 
 | 路径 | 作用 |
 | --- | --- |
-| `backend/Dockerfile` | 后端多阶段构建（`python:3.14-slim`、依赖层缓存、非 root `billingqa`、内置 `/health` 健康检查） |
+| `backend/Dockerfile` | 后端多阶段构建（`python:3.14-slim`、依赖层缓存、非 root `agenteval`、内置 `/health` 健康检查） |
 | `backend/.dockerignore` | 排除 `.venv`、`.env`、测试与缓存，防止密钥泄漏与构建膨胀 |
 | `backend/docker-entrypoint.sh` | 统一入口：生产密钥前置校验、PostgreSQL 就绪等待、`api / worker / cron / init-db / init-demo / migrate / mock-*` 模式切换 |
 | `frontend/Dockerfile` | 前端多阶段构建（`node:26-alpine` 构建 + `nginxinc/nginx-unprivileged:1.30-alpine` 非 root 运行） |
@@ -109,7 +109,7 @@ python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(18))
 - `REPORT_BASE_URL`：填写正式前端根地址，用于 Excel 报表中 Trace 跳转链接
 - `WEB_BIND_HOST` / `WEB_PORT`：前置宿主机 Nginx / LB 时保持 `127.0.0.1:8080`；直接对外提供服务时可调整为内网监听地址
 - `REGISTRATION_MODE`：账号自助注册模式，支持 `OPEN_NO_PROJECT`（默认，开放注册为无项目成员后在引导中心自助入项）、`INVITE_ONLY`（仅邀请码注册）或 `ADMIN_ONLY`（仅管理员建号）
-- `MCP_AUTH_TOKEN`：仅非生产环境的静态 Bearer 令牌；生产环境 `/mcp` 强制使用用户绑定型令牌（`PROJECT`/`USER`：`bqb_pat_*`，或超管专属 `GLOBAL`：`bqb_adm_*`），静态令牌会被忽略
+- `MCP_AUTH_TOKEN`：仅非生产环境的静态 Bearer 令牌；生产环境 `/mcp` 强制使用用户绑定型令牌（`PROJECT`/`USER`：`ae_pat_*`，或超管专属 `GLOBAL`：`ae_adm_*`），静态令牌会被忽略
 - `POSTGRES_IMAGE` / `CACHE_IMAGE`：默认 `postgres:18-alpine` / `valkey/valkey:9-alpine`；**PG 18+ 数据卷挂载点必须为 `/var/lib/postgresql`**（`docker-compose.yml` 已修正）
 - `POSTGRES_STATEMENT_CACHE_SIZE`：asyncpg prepared statement 缓存（默认 `100`；外接 PgBouncer 事务池时设 `0`）
 - `CACHE_ENABLED` / `CACHE_AUTHZ_TTL_SECONDS` / `CACHE_ASSET_TTL_SECONDS` / `CACHE_STATS_TTL_SECONDS`：精准只读缓存开关与 TTL；Valkey 断连自动 Fail-Open 回源 PG
@@ -149,8 +149,8 @@ grep -h '"execution_id": 1024' logs/worker-*/*.log
 tail -f logs/api/api-error-*.log
 
 # 预览 / 立即执行日志清理（不依赖 Redis）
-docker compose exec -T api python -m billing_qa.ops_cli cleanup-logs --dry-run --json
-docker compose exec -T api python -m billing_qa.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
+docker compose exec -T api python -m agent_eval.ops_cli cleanup-logs --dry-run --json
+docker compose exec -T api python -m agent_eval.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
 ```
 
 手动执行 `docker compose up` 而未走 `release.sh` 时，请先执行一次：
@@ -188,15 +188,15 @@ chmod +x deploy/scripts/*.sh
 ```bash
 ./deploy/scripts/build.sh \
   --tag v1.0.0 \
-  --registry billing-qa \
+  --registry agent-eval \
   --platform linux/amd64 \
   --export deploy/dist
 ```
 
 将以下文件拷贝至目标服务器：
 
-- `deploy/dist/billing-qa-v1.0.0.tar.gz`
-- `deploy/dist/billing-qa-v1.0.0.tar.gz.sha256`
+- `deploy/dist/agent-eval-v1.0.0.tar.gz`
+- `deploy/dist/agent-eval-v1.0.0.tar.gz.sha256`
 - 仓库中的根 `docker-compose.yml`、`deploy/compose/` 与 `deploy/` 目录
 
 > 如需全栈完全离线，请同步在有网环境导出基础依赖镜像：`postgres:18-alpine`、`valkey/valkey:9-alpine`。
@@ -233,7 +233,7 @@ chmod +x deploy/scripts/*.sh
 ```bash
 ./deploy/scripts/release.sh deploy \
   --version v1.0.0 \
-  --offline-bundle deploy/dist/billing-qa-v1.0.0.tar.gz
+  --offline-bundle deploy/dist/agent-eval-v1.0.0.tar.gz
 ```
 
 脚本会自动校验 `.sha256`，解压导入镜像并完成迁移与上线。
@@ -289,7 +289,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 ```bash
 # 1) 恢复升级前自动生成的数据库备份
-./deploy/scripts/backup-db.sh restore deploy/backups/batch_test_YYYYMMDD_HHMMSS.dump
+./deploy/scripts/backup-db.sh restore deploy/backups/agent_eval_YYYYMMDD_HHMMSS.dump
 
 # 2) 回滚应用镜像至上一版本
 ./deploy/scripts/release.sh rollback --version v1.1.0
@@ -298,12 +298,12 @@ curl -fsS http://127.0.0.1:8080/health
 ### 6.4 数据库定时备份（crontab 示例）
 
 ```cron
-0 2 * * * cd /opt/billing-qa/app && ENV_FILE=/opt/billing-qa/app/.env.docker ./deploy/scripts/backup-db.sh backup /data/backups/billing-qa >> /var/log/billing-qa-backup.log 2>&1
+0 2 * * * cd /opt/agent-eval/app && ENV_FILE=/opt/agent-eval/app/.env.docker ./deploy/scripts/backup-db.sh backup /data/backups/agent-eval >> /var/log/agent-eval-backup.log 2>&1
 ```
 
 ### 6.5 启用宿主机 HTTPS 终结
 
-将 `deploy/nginx/tls-gateway.conf.example` 复制到宿主机 `/etc/nginx/conf.d/billing-qa.conf`，替换证书路径与域名后重载 Nginx；同时保持 `.env.docker` 中 `WEB_BIND_HOST=127.0.0.1`，确保容器端口仅对本机网关可见。
+将 `deploy/nginx/tls-gateway.conf.example` 复制到宿主机 `/etc/nginx/conf.d/agent-eval.conf`，替换证书路径与域名后重载 Nginx；同时保持 `.env.docker` 中 `WEB_BIND_HOST=127.0.0.1`，确保容器端口仅对本机网关可见。
 
 ---
 
@@ -314,7 +314,7 @@ curl -fsS http://127.0.0.1:8080/health
 - [ ] `APP_ENV=prod`、`DEBUG=false`、`CORS_ORIGINS` 仅列出正式域名（非 `*`）
 - [ ] 容器以非 root 运行（后端镜像 UID 10001、frontend UID 101），生产叠加 `deploy/compose/docker-compose.prod.yml` 开启 `read_only`、`cap_drop: ALL`、`no-new-privileges`
 - [ ] `postgres` 与 `redis` 不对外映射宿主机端口；若使用外部数据库，启用 TLS（`?ssl=require` / `rediss://`）并遵循最小权限数据库账号
-- [ ] 边缘网关启用 TLS 1.2/1.3 与 HSTS；如暴露 `/mcp`，生产必须要求用户绑定型令牌（`Authorization: Bearer bqb_pat_*` 或超管 `bqb_adm_*`），且 `MCP_ALLOW_DEV_BYPASS=false`
+- [ ] 边缘网关启用 TLS 1.2/1.3 与 HSTS；如暴露 `/mcp`，生产必须要求用户绑定型令牌（`Authorization: Bearer ae_pat_*` 或超管 `ae_adm_*`），且 `MCP_ALLOW_DEV_BYPASS=false`
 - [ ] 已配置定期 PostgreSQL 备份并完成至少一次 `backup-db.sh restore` 演练
 
 ---
@@ -325,8 +325,8 @@ curl -fsS http://127.0.0.1:8080/health
 
 ```bash
 # 1) 准备 Secret（替换全部 CHANGE_ME_* 占位）
-cp deploy/k8s/base/secret.example.yaml /tmp/bqb-secret.yaml
-kubectl apply -f /tmp/bqb-secret.yaml
+cp deploy/k8s/base/secret.example.yaml /tmp/ae-secret.yaml
+kubectl apply -f /tmp/ae-secret.yaml
 
 # 2) 可选：按集群实际存储类修改 PVC 或通过 overlay patch
 kubectl apply -k deploy/k8s/base

@@ -1,0 +1,716 @@
+"""任务与执行实时进度 WebSocket。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from sqlalchemy import func, select
+
+from agent_eval.core.context import CurrentUser
+from agent_eval.core.control_store import control_store
+from agent_eval.core.event_bus import event_bus
+from agent_eval.core.logging import get_logger
+from agent_eval.core.permissions import PermissionCode
+from agent_eval.core.security import (
+    _load_pat_user,
+    decode_access_token,
+    resolve_token_user,
+)
+from agent_eval.db.session import SessionLocal, open_bypass_session, open_scoped_session
+from agent_eval.models.execution import ExecutionRecord, TurnTrace
+from agent_eval.models.notification import (
+    NotificationDelivery,
+    NotificationEvent,
+    NotificationPreference,
+)
+from agent_eval.models.task import BatchTask
+from agent_eval.schemas.task import ExecutionProgressEvent, TaskProgressEvent
+from agent_eval.services.engine.metrics import compute_task_metrics
+from agent_eval.services.engine.scheduler import scheduler
+from agent_eval.services.notifications.dispatcher import delivery_frame
+
+logger = get_logger(__name__)
+router = APIRouter(tags=["实时推送"])
+
+_REVALIDATE_INTERVAL_SECONDS = 20.0
+_TASK_WS_PERMS = (PermissionCode.TASK_READ.value,)
+_EXECUTION_WS_PERMS = (
+    PermissionCode.EXECUTION_READ.value,
+    PermissionCode.EXECUTION_RETRY.value,
+    PermissionCode.EXECUTION_ANNOTATE.value,
+)
+
+
+async def _resolve_ws_token(token: str | None, ticket: str | None) -> str | None:
+    """P2-11：优先用一次性票据兑换 JWT（票据消费即失效），过渡期仍兼容直接传 token。"""
+    if ticket:
+        exchanged = await control_store.consume_ws_ticket(ticket)
+        if exchanged:
+            return exchanged
+        # 提供了票据但无效：按无效凭证处理，不回退到 query token（避免降级绕过）
+        return None
+    return token
+
+
+async def _authenticate_ws(
+    token: str | None,
+) -> tuple[dict, int, CurrentUser | None]:
+    """校验 WS 连接的 JWT、账号状态与 token_version；返回 (payload, close_code, user)。
+
+    平台级权限不在此处校验：纯项目成员应在绑定项目后再按项目角色授权。
+    """
+    try:
+        payload = decode_access_token(token or "")
+        user = await resolve_token_user(payload)
+    except HTTPException:
+        return {}, 4401, None
+    return payload, 0, user
+
+
+async def _authorize_ws_project(
+    user: CurrentUser, project_id: int, required_any: Iterable[str]
+) -> tuple[int, Any | None]:
+    """在独立会话中解析项目权限；返回 (0, ProjectInfo) 或 (关闭码, None)。"""
+    from agent_eval.core.project_scope import resolve_project_for_user
+
+    try:
+        async with SessionLocal() as db:
+            resolution = await resolve_project_for_user(
+                db,
+                user,
+                project_id_header=str(project_id),
+                allow_default=False,
+            )
+    except HTTPException as exc:
+        return (4403 if exc.status_code in {403, 400, 404} else 4401), None
+    if not (set(required_any) & resolution.permissions):
+        return 4403, None
+    return 0, resolution.project
+
+
+async def _revalidate_ws(
+    payload: dict, project_id: int, required_any: Iterable[str]
+) -> bool:
+    """周期复验账号状态 / token_version / JTI / 项目成员与角色（fail-closed）。"""
+    try:
+        user = await resolve_token_user(payload)
+    except Exception:
+        return False
+    code, _project = await _authorize_ws_project(user, project_id, required_any)
+    return code == 0
+
+
+async def _drain_client_disconnect(websocket: WebSocket) -> None:
+    """监听客户端帧以便及时感知断开（而不是等 20s 心跳超时）。"""
+    try:
+        while True:
+            await websocket.receive()
+    except (WebSocketDisconnect, RuntimeError):
+        return
+
+
+async def _initial_event(
+    task_id: int, project_id: int, domain_id: int | None
+) -> dict | None:
+    async with open_scoped_session(project_id, domain_id=domain_id) as db:
+        task = (
+            await db.execute(
+                select(
+                    BatchTask.id,
+                    BatchTask.status,
+                    BatchTask.control_state,
+                    BatchTask.error_message,
+                    BatchTask.total_cases,
+                    BatchTask.case_ids,
+                    BatchTask.started_at,
+                    BatchTask.created_at,
+                    BatchTask.finished_at,
+                    BatchTask.schedule_source_id,
+                    BatchTask.round_index,
+                    BatchTask.repeat_rounds,
+                    BatchTask.schedule_active,
+                    BatchTask.next_run_at,
+                    BatchTask.last_run_at,
+                ).where(BatchTask.id == task_id)
+            )
+        ).one_or_none()
+        if task is None:
+            return None
+        metrics = await compute_task_metrics(db, task)
+        event = TaskProgressEvent(
+            type="snapshot",
+            task_id=task.id,
+            status=task.status,
+            control_state=task.control_state,
+            progress=metrics.progress,
+            finished_cases=metrics.finished_cases,
+            total_cases=metrics.total_cases,
+            pass_count=metrics.status_distribution.PASS,
+            fail_count=metrics.status_distribution.FAIL
+            + metrics.status_distribution.REPETITION_ABORT,
+            error_count=metrics.status_distribution.ERROR,
+            max_turns_count=metrics.status_distribution.MAX_TURNS_EXCEEDED,
+            metrics=metrics,
+            retrying_cases=await scheduler.retrying_case_ids_db(task.id, db=db),
+            schedule_source_id=task.schedule_source_id,
+            round_index=task.round_index,
+            repeat_rounds=task.repeat_rounds,
+            schedule_active=task.schedule_active,
+            next_run_at=task.next_run_at,
+            last_run_at=task.last_run_at,
+            message=task.error_message,
+            timestamp=datetime.now(),
+        )
+        return event.model_dump(mode="json")
+
+
+@router.websocket("/ws/tasks")
+async def task_list_socket(
+    websocket: WebSocket,
+    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
+    project_id: int | None = Query(default=None),
+) -> None:
+    """批量任务列表实时事件流：按项目隔离。"""
+    payload, error_code, user = await _authenticate_ws(await _resolve_ws_token(token, ticket))
+    if error_code:
+        # 先 accept 再以自定义关闭码关闭，确保浏览器收到精确的 4401/4403 而不是 1006
+        await websocket.accept()
+        await websocket.close(code=error_code)
+        return
+    if project_id is None or user is None:
+        await websocket.accept()
+        await websocket.close(code=4403)
+        return
+    auth_code, _project = await _authorize_ws_project(
+        user, project_id, _TASK_WS_PERMS
+    )
+    if auth_code:
+        await websocket.accept()
+        await websocket.close(code=auth_code)
+        return
+
+    await websocket.accept()
+    queue = await event_bus.subscribe_project(project_id)
+    reader = asyncio.create_task(_drain_client_disconnect(websocket))
+    last_revalidated = time.monotonic()
+    try:
+        while not reader.done():
+            get_task = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait(
+                {get_task, reader}, timeout=20, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader in done:
+                get_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await get_task
+                break
+            now_mono = time.monotonic()
+            if get_task in done:
+                event = get_task.result()
+                if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
+                    last_revalidated = now_mono
+                    if not await _revalidate_ws(payload, project_id, _TASK_WS_PERMS):
+                        await websocket.close(code=4401)
+                        break
+                await websocket.send_json(event)
+            else:
+                get_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await get_task
+                last_revalidated = now_mono
+                if not await _revalidate_ws(payload, project_id, _TASK_WS_PERMS):
+                    await websocket.close(code=4401)
+                    break
+                await websocket.send_json(
+                    {"type": "ping", "timestamp": datetime.now().isoformat()}
+                )
+    except WebSocketDisconnect:
+        logger.debug("任务列表 WS 客户端断开")
+    except Exception as exc:
+        logger.debug("任务列表 WS 会话结束: %s", exc)
+    finally:
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await reader
+        await event_bus.unsubscribe_all(queue)
+
+
+@router.websocket("/ws/tasks/{task_id}")
+async def task_progress_socket(
+    websocket: WebSocket,
+    task_id: int,
+    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
+) -> None:
+    payload, error_code, user = await _authenticate_ws(await _resolve_ws_token(token, ticket))
+    if error_code:
+        await websocket.accept()
+        await websocket.close(code=error_code)
+        return
+
+    async with open_bypass_session() as db:
+        owner_project_id = await db.scalar(
+            select(BatchTask.project_id).where(BatchTask.id == task_id)
+        )
+    if owner_project_id is None or user is None:
+        await websocket.accept()
+        await websocket.close(code=4403)
+        return
+    auth_code, project = await _authorize_ws_project(
+        user, int(owner_project_id), _TASK_WS_PERMS
+    )
+    if auth_code or project is None:
+        await websocket.accept()
+        await websocket.close(code=auth_code or 4403)
+        return
+
+    # 先订阅再查初始快照，彻底消除「查完快照到完成订阅之间终态事件丢失」的竞态
+    queue = await event_bus.subscribe(task_id)
+    try:
+        initial = await _initial_event(task_id, project.id, project.domain_id)
+        if initial is None:
+            await websocket.accept()
+            await websocket.close(code=4404)
+            return
+
+        await websocket.accept()
+        await websocket.send_json(initial)
+        reader = asyncio.create_task(_drain_client_disconnect(websocket))
+        last_revalidated = time.monotonic()
+        try:
+            while not reader.done():
+                get_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    {get_task, reader}, timeout=20, return_when=asyncio.FIRST_COMPLETED
+                )
+                if reader in done:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    break
+                now_mono = time.monotonic()
+                if get_task in done:
+                    event = get_task.result()
+                    if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
+                        last_revalidated = now_mono
+                        if not await _revalidate_ws(
+                            payload, project.id, _TASK_WS_PERMS
+                        ):
+                            await websocket.close(code=4401)
+                            break
+                    await websocket.send_json(event)
+                else:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    last_revalidated = now_mono
+                    if not await _revalidate_ws(payload, project.id, _TASK_WS_PERMS):
+                        await websocket.close(code=4401)
+                        break
+                    await websocket.send_json(
+                        {
+                            "type": "ping",
+                            "task_id": task_id,
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                    )
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+    except WebSocketDisconnect:
+        logger.debug("WS 客户端断开 task=%s", task_id)
+    except Exception as exc:
+        logger.debug("WS 会话结束 task=%s: %s", task_id, exc)
+    finally:
+        await event_bus.unsubscribe(task_id, queue)
+
+
+@router.websocket("/ws/executions/{execution_id}")
+async def execution_progress_socket(
+    websocket: WebSocket,
+    execution_id: int,
+    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
+) -> None:
+    """单笔执行详情实时事件流。
+
+    建连后先发快照用于对账断线期间漏掉的轮次；执行过程中推送阶段提示与
+    轮次增量，前端直接追加，不再为每一轮重拉整份执行详情。终态事件只携带
+    结果摘要，详情页随后做一次最终对账补齐裁判 / 自检等大字段。
+    """
+    payload, error_code, user = await _authenticate_ws(await _resolve_ws_token(token, ticket))
+    if error_code:
+        # 先 accept 再关闭，确保浏览器收到精确 4401/4403 而不是 1006
+        await websocket.accept()
+        await websocket.close(code=error_code)
+        return
+
+    async with open_bypass_session() as db:
+        owner_project_id = await db.scalar(
+            select(ExecutionRecord.project_id).where(ExecutionRecord.id == execution_id)
+        )
+    if owner_project_id is None or user is None:
+        await websocket.accept()
+        await websocket.close(code=4403)
+        return
+    auth_code, project = await _authorize_ws_project(
+        user, int(owner_project_id), _EXECUTION_WS_PERMS
+    )
+    if auth_code or project is None:
+        await websocket.accept()
+        await websocket.close(code=auth_code or 4403)
+        return
+
+    queue = await event_bus.subscribe_execution(execution_id)
+    try:
+        # 先订阅再查快照：查询期间产生的事件会进入队列，避免漏掉轮次。
+        async with open_scoped_session(
+            project.id, domain_id=project.domain_id
+        ) as db:
+            row = (
+                await db.execute(
+                    select(
+                        ExecutionRecord.status,
+                        ExecutionRecord.turns_used,
+                        ExecutionRecord.max_turns,
+                    ).where(ExecutionRecord.id == execution_id)
+                )
+            ).one_or_none()
+            if row is None:
+                await websocket.accept()
+                await websocket.close(code=4404)
+                return
+            turn_count = int(
+                await db.scalar(
+                    select(func.count(TurnTrace.id)).where(
+                        TurnTrace.execution_id == execution_id
+                    )
+                )
+                or 0
+            )
+        await websocket.accept()
+        snapshot = ExecutionProgressEvent(
+            type="snapshot",
+            execution_id=execution_id,
+            status=row.status,
+            turns_used=max(int(row.turns_used or 0), turn_count),
+            max_turns=row.max_turns,
+            turn_count=turn_count,
+            timestamp=datetime.now(),
+        )
+        await websocket.send_json(snapshot.model_dump(mode="json", exclude_none=True))
+        # 建连时执行已经结束（打开页面与建连之间恰好完成）：发完快照就断开，
+        # 不保留一条永远不会有事件的空闲连接。
+        if snapshot.status not in {"QUEUED", "PENDING", "RUNNING"}:
+            await websocket.close()
+            return
+        reader = asyncio.create_task(_drain_client_disconnect(websocket))
+        last_revalidated = time.monotonic()
+        try:
+            while not reader.done():
+                get_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    {get_task, reader}, timeout=20, return_when=asyncio.FIRST_COMPLETED
+                )
+                if reader in done:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    break
+                now_mono = time.monotonic()
+                if get_task in done:
+                    event = get_task.result()
+                    if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
+                        last_revalidated = now_mono
+                        if not await _revalidate_ws(
+                            payload, project.id, _EXECUTION_WS_PERMS
+                        ):
+                            await websocket.close(code=4401)
+                            break
+                    await websocket.send_json(event)
+                    # 终态事件发完即断开：即使客户端没收到这一帧，重连后的 snapshot
+                    # 也会让页面补齐终态，避免长连接一直停在「执行中」。
+                    if event.get("type") == "status":
+                        await websocket.close()
+                        break
+                else:
+                    get_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_task
+                    last_revalidated = now_mono
+                    if not await _revalidate_ws(
+                        payload, project.id, _EXECUTION_WS_PERMS
+                    ):
+                        await websocket.close(code=4401)
+                        break
+                    await websocket.send_json(
+                        {
+                            "type": "ping",
+                            "execution_id": execution_id,
+                            "timestamp": datetime.now().isoformat(),
+                        }
+                    )
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+    except WebSocketDisconnect:
+        logger.debug("执行详情 WS 客户端断开 execution=%s", execution_id)
+    except Exception as exc:
+        logger.debug("执行详情 WS 会话结束 execution=%s: %s", execution_id, exc)
+    finally:
+        await event_bus.unsubscribe_execution(execution_id, queue)
+
+# --------------------------------------------------------------------------- #
+# ARCH-007：个人通知 WebSocket（浏览器 ws-ticket + 外部助手 PAT 双模鉴权）
+# --------------------------------------------------------------------------- #
+_PAT_PREFIXES = ("ae_pat_", "ae_adm_")
+
+
+def _notification_permitted(user: CurrentUser) -> bool:
+    code = PermissionCode.NOTIFICATION_READ.value
+    if code in user.permissions or code in user.platform_permissions:
+        return True
+    scopes = user.token_scopes or frozenset()
+    if code in scopes:
+        return True
+    return any(scope.endswith(":*") and code.startswith(scope[:-1]) for scope in scopes)
+
+
+async def _resolve_notification_ws_user(
+    websocket: WebSocket,
+    token: str | None,
+    ticket: str | None,
+) -> tuple[CurrentUser | None, str | None, dict | None, int]:
+    """返回 (user, raw_pat, jwt_payload, close_code)。"""
+    authorization = (websocket.headers.get("authorization") or "").strip()
+    raw_pat = ""
+    if authorization.lower().startswith("bearer "):
+        candidate = authorization[7:].strip()
+        if candidate.startswith(_PAT_PREFIXES):
+            raw_pat = candidate
+    if raw_pat:
+        try:
+            async with SessionLocal() as db:
+                user = await _load_pat_user(db, raw_pat)
+        except Exception:
+            return None, raw_pat, None, 4401
+        if not _notification_permitted(user):
+            return None, raw_pat, None, 4403
+        return user, raw_pat, None, 0
+    try:
+        payload = decode_access_token(await _resolve_ws_token(token, ticket) or "")
+        user = await resolve_token_user(payload)
+    except Exception:
+        return None, None, None, 4401
+    if not _notification_permitted(user):
+        return None, None, None, 4403
+    return user, None, payload, 0
+
+
+async def _notification_ws_enabled(user_id: int) -> bool:
+    async with open_bypass_session() as db:
+        row = await db.get(NotificationPreference, user_id)
+        return True if row is None else bool(row.websocket_enabled)
+
+
+async def _notification_initial_frames(
+    user_id: int, since_id: int | None
+) -> tuple[list[dict], int]:
+    async with open_bypass_session() as db:
+        conditions = [
+            NotificationDelivery.user_id == user_id,
+            NotificationDelivery.delivery_kind == "INBOX",
+        ]
+        unread = int(
+            await db.scalar(
+                select(func.count(NotificationDelivery.id)).where(
+                    *conditions,
+                    NotificationDelivery.read_at.is_(None),
+                )
+            )
+            or 0
+        )
+        if since_id is None:
+            return [], unread
+        rows = (
+            await db.execute(
+                select(NotificationDelivery, NotificationEvent)
+                .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+                .where(
+                    *conditions,
+                    NotificationDelivery.read_at.is_(None),
+                    NotificationDelivery.id > int(since_id),
+                )
+                .order_by(NotificationDelivery.id.asc())
+                .limit(200)
+            )
+        ).all()
+        frames = [delivery_frame(delivery, event) for delivery, event in rows]
+        return frames, unread
+
+
+async def _notification_ack(user_id: int, delivery_id: int) -> int:
+    async with open_bypass_session() as db:
+        row = (
+            await db.execute(
+                select(NotificationDelivery).where(
+                    NotificationDelivery.id == int(delivery_id),
+                    NotificationDelivery.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is not None and row.read_at is None:
+            row.read_at = datetime.now()
+            await db.commit()
+        return int(
+            await db.scalar(
+                select(func.count(NotificationDelivery.id)).where(
+                    NotificationDelivery.user_id == user_id,
+                    NotificationDelivery.delivery_kind == "INBOX",
+                    NotificationDelivery.read_at.is_(None),
+                )
+            )
+            or 0
+        )
+
+
+async def _revalidate_notification_ws(
+    user: CurrentUser, raw_pat: str | None, payload: dict | None
+) -> bool:
+    try:
+        if raw_pat:
+            async with SessionLocal() as db:
+                fresh = await _load_pat_user(db, raw_pat)
+            return _notification_permitted(fresh)
+        if payload is None:
+            return False
+        fresh = await resolve_token_user(payload)
+        return _notification_permitted(fresh)
+    except Exception:
+        return False
+
+
+@router.websocket("/ws/notifications")
+async def notification_socket(
+    websocket: WebSocket,
+    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
+    since_id: int | None = Query(default=None),
+) -> None:
+    """个人通知实时流：默认 WebSocket 推送 + since_id 断线补推 + ack 已读。"""
+    user, raw_pat, payload, error_code = await _resolve_notification_ws_user(
+        websocket, token, ticket
+    )
+    if error_code or user is None:
+        await websocket.accept()
+        await websocket.close(code=error_code or 4401)
+        return
+
+    queue = await event_bus.subscribe_notifications(user.id)
+    try:
+        frames, unread = await _notification_initial_frames(user.id, since_id)
+        await websocket.accept()
+        await websocket.send_json(
+            {
+                "type": "ready",
+                "data": {"user_id": user.id, "unread_count": unread, "since_id": since_id},
+            }
+        )
+        for frame in frames:
+            await websocket.send_json(frame)
+
+        client_messages: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=100)
+
+        async def _read_client() -> None:
+            try:
+                while True:
+                    message = await websocket.receive_json()
+                    if isinstance(message, dict):
+                        await client_messages.put(message)
+            except (WebSocketDisconnect, RuntimeError):
+                await client_messages.put(None)
+            except Exception:
+                await client_messages.put(None)
+
+        reader = asyncio.create_task(_read_client())
+        last_revalidated = time.monotonic()
+        try:
+            while not reader.done():
+                get_event = asyncio.create_task(queue.get())
+                get_client = asyncio.create_task(client_messages.get())
+                done, _ = await asyncio.wait(
+                    {get_event, get_client},
+                    timeout=_REVALIDATE_INTERVAL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                now_mono = time.monotonic()
+                if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
+                    last_revalidated = now_mono
+                    if not await _revalidate_notification_ws(user, raw_pat, payload):
+                        await websocket.close(code=4401)
+                        break
+
+                if get_client in done:
+                    message = get_client.result()
+                    if message is None:
+                        get_event.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await get_event
+                        break
+                    frame_type = str(message.get("type") or "")
+                    if frame_type == "ping":
+                        await websocket.send_json(
+                            {"type": "pong", "timestamp": datetime.now().isoformat()}
+                        )
+                    elif frame_type == "ack":
+                        delivery_id = message.get("delivery_id")
+                        if isinstance(delivery_id, int):
+                            unread_count = await _notification_ack(user.id, delivery_id)
+                            await event_bus.publish_notification(
+                                user.id,
+                                {
+                                    "type": "notification.read",
+                                    "data": {
+                                        "delivery_id": delivery_id,
+                                        "unread_count": unread_count,
+                                    },
+                                },
+                            )
+                else:
+                    get_client.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_client
+
+                if get_event in done:
+                    event = get_event.result()
+                    if await _notification_ws_enabled(user.id):
+                        await websocket.send_json(event)
+                else:
+                    get_event.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_event
+
+                if not done and await _notification_ws_enabled(user.id):
+                    # 空闲心跳：20s 内无事件也无客户端帧时仍完成周期复验。
+                    await websocket.send_json(
+                        {"type": "ping", "timestamp": datetime.now().isoformat()}
+                    )
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+    except WebSocketDisconnect:
+        logger.debug("通知 WS 客户端断开 user=%s", user.id)
+    except Exception as exc:
+        logger.debug("通知 WS 会话结束 user=%s: %s", user.id, exc)
+    finally:
+        await event_bus.unsubscribe_notifications(user.id, queue)

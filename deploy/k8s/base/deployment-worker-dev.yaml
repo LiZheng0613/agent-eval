@@ -4,7 +4,7 @@ metadata:
   name: worker-dev
   labels:
     app.kubernetes.io/name: worker-dev
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   replicas: 1
   revisionHistoryLimit: 3
@@ -15,7 +15,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: worker-dev
-        app.kubernetes.io/part-of: billing-qa
+        app.kubernetes.io/part-of: agent-eval
     spec:
       terminationGracePeriodSeconds: 1300
       securityContext:
@@ -27,19 +27,19 @@ spec:
           type: RuntimeDefault
       containers:
         - name: worker-dev
-          image: billing-qa/backend:v1.2.0
+          image: agent-eval/backend:v1.2.0
           imagePullPolicy: IfNotPresent
           command: ["worker"]
           envFrom:
             - configMapRef:
-                name: bqb-config
+                name: ae-config
             - secretRef:
-                name: bqb-secrets
+                name: ae-secrets
           env:
             - name: APP_ROLE
               value: worker
             - name: WORKER_ID
-              value: bqb-worker-dev
+              value: ae-worker-dev
             - name: LOG_SERVICE_NAME
               value: worker-dev
             - name: WORKER_STAGE_FILTER
@@ -49,22 +49,22 @@ spec:
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
-                  name: bqb-config
+                  name: ae-config
                   key: POSTGRES_DB
             - name: DB_APP_USER
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: DB_APP_USER
             - name: DB_APP_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: DB_APP_PASSWORD
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: REDIS_PASSWORD
             - name: DATABASE_URL
               value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)
@@ -84,14 +84,14 @@ spec:
               mountPath: /tmp
           livenessProbe:
             exec:
-              command: ["python", "-c", "import billing_qa"]
+              command: ["python", "-c", "import agent_eval"]
             initialDelaySeconds: 30
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
             exec:
-              command: ["python", "-c", "import billing_qa"]
+              command: ["python", "-c", "import agent_eval"]
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5

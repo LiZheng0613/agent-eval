@@ -12,21 +12,21 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete, select, text
 
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.schemas.case import validate_request_variables
-from billing_qa.schemas.environment import PreHookConfig
-from billing_qa.services.adapter.target_api import (
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.test_case import TestCase, TestCaseRevision
+from agent_eval.schemas.case import validate_request_variables
+from agent_eval.schemas.environment import PreHookConfig
+from agent_eval.services.adapter.target_api import (
     EnvContext,
     basic_auth_header,
 )
-from billing_qa.services.engine.executor import CaseExecutor
-from billing_qa.services.storage.hydrate import hydrate_turns
+from agent_eval.services.engine.executor import CaseExecutor
+from agent_eval.services.storage.hydrate import hydrate_turns
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$")
 STAMP = f"pytest-{uuid.uuid4().hex[:10]}"

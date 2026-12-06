@@ -1,7 +1,7 @@
 [project]
-name = "billing-qa-platform"
+name = "agent-eval-platform"
 version = "1.2.0"
-description = "问账智能客服批量测试平台 - 后端服务"
+description = "企业级 AI Agent 自动化评测平台 - 后端服务"
 requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
@@ -45,7 +45,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["billing_qa", "mock_servers"]
+packages = ["agent_eval", "mock_servers"]
 
 [tool.ruff]
 target-version = "py314"

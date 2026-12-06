@@ -39,7 +39,7 @@ wait_for_db() {
 import sys, time
 import psycopg
 from sqlalchemy.engine import make_url
-from billing_qa.core.config import settings
+from agent_eval.core.config import settings
 
 timeout = int(sys.argv[1])
 probe_mode = sys.argv[2]
@@ -83,9 +83,9 @@ case "${MODE}" in
             wait_for_db init
             echo "[INFO] AUTO_INIT_DB=true，执行数据库初始化与迁移..."
             if [ "${INIT_DEMO_DATA:-false}" = "true" ]; then
-                python -m billing_qa.db.init_db --demo
+                python -m agent_eval.db.init_db --demo
             else
-                python -m billing_qa.db.init_db
+                python -m agent_eval.db.init_db
             fi
         else
             wait_for_db target
@@ -96,7 +96,7 @@ case "${MODE}" in
         fi
         # Phase 3：API 进程只承载 HTTP/MCP，多 worker 并发；执行由 worker-qa/dev 消费 QUEUED。
         # R2 FINAL-32：优雅停机等待在途请求完成（默认 45s，需小于 compose stop_grace_period=60s）。
-        exec python -m uvicorn billing_qa.main:app \
+        exec python -m uvicorn agent_eval.main:app \
             --host "${HOST:-0.0.0.0}" \
             --port "${PORT:-8000}" \
             --workers "${API_WORKERS:-2}" \
@@ -107,21 +107,21 @@ case "${MODE}" in
     worker)
         validate_prod_security
         wait_for_db target
-        exec python -m billing_qa.worker_main
+        exec python -m agent_eval.worker_main
         ;;
     cron)
         validate_prod_security
         wait_for_db target
-        exec python -m billing_qa.cron_main
+        exec python -m agent_eval.cron_main
         ;;
     init-db)
         validate_prod_security
         wait_for_db init
-        exec python -m billing_qa.db.init_db
+        exec python -m agent_eval.db.init_db
         ;;
     init-demo)
         wait_for_db init
-        exec python -m billing_qa.db.init_db --demo
+        exec python -m agent_eval.db.init_db --demo
         ;;
     migrate)
         validate_prod_security

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.services.llm.json_parser import parse_json_object, parse_structured
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.services.llm.json_parser import parse_json_object, parse_structured
 
 
 def test_plain_json() -> None:

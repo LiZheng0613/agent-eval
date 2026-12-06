@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 
-from billing_qa.services.engine.rule_evaluator import (
+from agent_eval.services.engine.rule_evaluator import (
     evaluate_rules,
     extract_amounts,
     extract_counts,

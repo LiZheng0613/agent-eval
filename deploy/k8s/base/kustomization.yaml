@@ -21,9 +21,9 @@ resources:
   - ingress.example.yaml
 
 images:
-  - name: billing-qa/backend
+  - name: agent-eval/backend
     newTag: v1.2.0
-  - name: billing-qa/frontend
+  - name: agent-eval/frontend
     newTag: v1.2.0
   - name: postgres
     newTag: "18-alpine"

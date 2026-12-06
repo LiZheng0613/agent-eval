@@ -6,11 +6,11 @@ from typing import Any
 
 import pytest
 
-from billing_qa.schemas.case import AnswerEnvelope, FactAtom
-from billing_qa.services.grading.answer_grader import _clarity_score, grade_answer
-from billing_qa.services.grading.semantic import enhance_degraded_facts, judge_relevance
-from billing_qa.services.grading.types import FactOutcome
-from billing_qa.services.llm.client import ModelContext
+from agent_eval.schemas.case import AnswerEnvelope, FactAtom
+from agent_eval.services.grading.answer_grader import _clarity_score, grade_answer
+from agent_eval.services.grading.semantic import enhance_degraded_facts, judge_relevance
+from agent_eval.services.grading.types import FactOutcome
+from agent_eval.services.llm.client import ModelContext
 
 SNAPSHOT: dict[str, Any] = {
     "grading_mode": "ANSWER_CONTRACT",

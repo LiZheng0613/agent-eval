@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from billing_qa.core.config import settings
-from billing_qa.main import app
+from agent_eval.core.config import settings
+from agent_eval.main import app
 
 # 不使用 with 上下文，避免触发 lifespan（连接 Redis / 数据库）。
 client = TestClient(app)

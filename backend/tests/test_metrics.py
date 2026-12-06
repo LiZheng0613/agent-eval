@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from billing_qa.services.engine.metrics import (
+from agent_eval.services.engine.metrics import (
     TERMINAL_STATUSES,
     _percentile,
     build_distribution,

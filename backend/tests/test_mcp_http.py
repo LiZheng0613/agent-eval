@@ -19,8 +19,8 @@ import httpx
 import pytest
 from sqlalchemy import text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
 
 pytestmark = pytest.mark.asyncio
 
@@ -94,19 +94,19 @@ DESTRUCTIVE_TOOLS = {
 }
 
 RESOURCE_URIS = {
-    "billing-qa://overview/dashboard",
-    "billing-qa://me/projects",
-    "billing-qa://me/inbox",
-    "billing-qa://environments",
-    "billing-qa://models",
-    "billing-qa://prompts",
-    "billing-qa://calibers",
-    "billing-qa://capabilities",
+    "agent-eval://overview/dashboard",
+    "agent-eval://me/projects",
+    "agent-eval://me/inbox",
+    "agent-eval://environments",
+    "agent-eval://models",
+    "agent-eval://prompts",
+    "agent-eval://calibers",
+    "agent-eval://capabilities",
 }
 RESOURCE_TEMPLATES = {
-    "billing-qa://cases/{case_id}",
-    "billing-qa://tasks/{task_id}",
-    "billing-qa://executions/{execution_id}/trace",
+    "agent-eval://cases/{case_id}",
+    "agent-eval://tasks/{task_id}",
+    "agent-eval://executions/{execution_id}/trace",
 }
 PROMPT_NAMES = {
     "diagnose_failed_execution",
@@ -239,7 +239,7 @@ async def test_resources_and_prompts(mcp_client: httpx.AsyncClient) -> None:
     read = await rpc(
         mcp_client,
         "resources/read",
-        {"uri": "billing-qa://environments"},
+        {"uri": "agent-eval://environments"},
         request_id=7,
     )
     assert read.status_code == 200
@@ -319,7 +319,7 @@ async def test_case_read_and_write_cycle(mcp_client: httpx.AsyncClient) -> None:
         case_resource = await rpc(
             mcp_client,
             "resources/read",
-            {"uri": f"billing-qa://cases/{case_id}"},
+            {"uri": f"agent-eval://cases/{case_id}"},
             request_id=140,
         )
         assert case_resource.status_code == 200

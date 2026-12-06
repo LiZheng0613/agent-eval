@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from billing_qa.schemas.case import FactAtom
-from billing_qa.services.grading.claims import rule_claims
-from billing_qa.services.grading.matchers import match_banned, match_fact
+from agent_eval.schemas.case import FactAtom
+from agent_eval.services.grading.claims import rule_claims
+from agent_eval.services.grading.matchers import match_banned, match_fact
 
 
 def _scalar(value: float, unit: str = "CNY", tolerance: float | None = None) -> FactAtom:
@@ -28,7 +28,7 @@ def test_scalar_uses_tolerance() -> None:
 
 def test_explicit_zero_tolerance_means_exact_match() -> None:
     """P2-02：显式 tolerance=0 必须生效（精确匹配），不能再被当作未设置而回退 0.01。"""
-    from billing_qa.services.grading.normalize import money_tolerance
+    from agent_eval.services.grading.normalize import money_tolerance
 
     assert money_tolerance("CNY", 0, None) == 0
     assert money_tolerance("CNY", None, None) == 0.01
@@ -80,8 +80,8 @@ def test_set_and_keyword_matching_respects_number_boundaries() -> None:
 
 def test_clarity_anchor_handles_integer_float() -> None:
     """P3-02：整值浮点锚点 100.0 应能命中答案中的「100元」，不误扣 25 分。"""
-    from billing_qa.schemas.case import AnswerEnvelope
-    from billing_qa.services.grading.answer_grader import _clarity_score
+    from agent_eval.schemas.case import AnswerEnvelope
+    from agent_eval.services.grading.answer_grader import _clarity_score
 
     envelope = AnswerEnvelope(must=[FactAtom(id="amount", kind="scalar", value=100.0, unit="CNY")])
     score = _clarity_score("本期共100元，无异常。", envelope)

@@ -37,7 +37,7 @@ import { useToastStore } from '../../stores/toast'
 import SelectButton from '../../components/SelectButton.vue'
 
 // AI 草稿只落在浏览器本地，刷新后可以接着改；不写后端、不自动落库。
-const AI_DRAFT_STORAGE_KEY = 'billing-qa:ai-draft:v1'
+const AI_DRAFT_STORAGE_KEY = 'agent-eval:ai-draft:v1'
 const AI_DRAFT_TTL_MS = 24 * 60 * 60 * 1000
 
 interface StoredAiDraft {
@@ -4789,7 +4789,7 @@ function openDraftResult(): void {
                   </div>
                   <div>
                     <label class="label">用例负责人</label>
-                    <input v-model="form.owner" class="input" placeholder="如 qa / 计费组" />
+                    <input v-model="form.owner" class="input" placeholder="如 qa / 核心业务组" />
                   </div>
                   <div>
                     <label class="label">数据快照标识</label>

@@ -10,12 +10,12 @@ from typing import Any, Self
 import pytest
 from sqlalchemy import delete
 
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.db.session import SessionLocal
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.schemas.case_ai import CaseAIDraftRequest
-from billing_qa.services.author import service
-from billing_qa.services.author.service import (
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.db.session import SessionLocal
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.schemas.case_ai import CaseAIDraftRequest
+from agent_eval.services.author import service
+from agent_eval.services.author.service import (
     _case_brief,
     _draft_signature,
     _evidence_case_text,

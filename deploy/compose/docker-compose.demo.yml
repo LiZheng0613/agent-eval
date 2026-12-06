@@ -76,7 +76,7 @@ services:
       APP_ROLE: cron
 
   mock-llm:
-    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    image: ${IMAGE_REGISTRY:-agent-eval}/backend:${APP_VERSION:-latest}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -94,7 +94,7 @@ services:
       - internal
 
   mock-target:
-    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    image: ${IMAGE_REGISTRY:-agent-eval}/backend:${APP_VERSION:-latest}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -112,7 +112,7 @@ services:
       - internal
 
   mock-capability:
-    image: ${IMAGE_REGISTRY:-billing-qa}/backend:${APP_VERSION:-latest}
+    image: ${IMAGE_REGISTRY:-agent-eval}/backend:${APP_VERSION:-latest}
     build:
       context: ./backend
       dockerfile: Dockerfile

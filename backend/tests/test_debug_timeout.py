@@ -12,16 +12,16 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, select
 
-from billing_qa.api.v1 import cases as cases_api
-from billing_qa.api.v1.cases import debug_case
-from billing_qa.core.config import settings
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, open_bypass_session
-from billing_qa.models.enums import ExecutionStatus
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.test_case import TestCase
-from billing_qa.schemas.case import CaseDebugRequest
-from billing_qa.services.engine.scheduler import scheduler
+from agent_eval.api.v1 import cases as cases_api
+from agent_eval.api.v1.cases import debug_case
+from agent_eval.core.config import settings
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.enums import ExecutionStatus
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.test_case import TestCase
+from agent_eval.schemas.case import CaseDebugRequest
+from agent_eval.services.engine.scheduler import scheduler
 
 pytestmark = pytest.mark.asyncio
 
@@ -42,7 +42,7 @@ async def _demo_case() -> tuple[TestCase, int] | None:
         ).scalar_one_or_none()
         if case is None:
             return None
-        from billing_qa.models.workspace import Project
+        from agent_eval.models.workspace import Project
 
         project_id = int(case.project_id or 0) or int(
             (await db.execute(select(Project.id).where(Project.code == settings.default_project_code))).scalar_one()

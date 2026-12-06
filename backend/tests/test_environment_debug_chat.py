@@ -11,9 +11,9 @@ import httpx
 import pytest
 from sqlalchemy import func, select, text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.execution import ExecutionRecord
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.execution import ExecutionRecord
 
 
 async def _db_ready() -> bool:
@@ -175,7 +175,7 @@ async def test_debug_chat_and_health_check_are_blocked_by_ssrf_guard(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P0-04：环境 base_url 指向回环 / 元数据地址且未放行时，创建、探活、调试一律 422。"""
-    from billing_qa.core.config import settings
+    from agent_eval.core.config import settings
 
     stamp = uuid.uuid4().hex[:8]
     # m-12：生产默认放行列表为空；先在隔离配置下断言 ::1 也被拦截，

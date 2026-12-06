@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.services import templating
-from billing_qa.services.adapter.renderer import render_text as legacy_render_text
-from billing_qa.services.templating import (
+from agent_eval.services import templating
+from agent_eval.services.adapter.renderer import render_text as legacy_render_text
+from agent_eval.services.templating import (
     available_filters,
     available_globals,
     find_variables,

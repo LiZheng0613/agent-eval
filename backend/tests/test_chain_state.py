@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from billing_qa.services.engine.chain_state import ChainRound, derive_chain_state
+from agent_eval.services.engine.chain_state import ChainRound, derive_chain_state
 
 
 def test_first_round_completed_next_round_running_keeps_chain_running() -> None:

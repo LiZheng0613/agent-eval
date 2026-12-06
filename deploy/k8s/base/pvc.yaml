@@ -3,7 +3,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: pg-data
   labels:
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   accessModes:
     - ReadWriteOnce
@@ -16,7 +16,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: valkey-data
   labels:
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   accessModes:
     - ReadWriteOnce
@@ -29,7 +29,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: trace-data
   labels:
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   accessModes:
     - ReadWriteOnce
@@ -44,7 +44,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: log-data
   labels:
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   accessModes:
     - ReadWriteOnce
@@ -60,7 +60,7 @@ kind: PersistentVolumeClaim
 metadata:
   name: frontend-log-data
   labels:
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   accessModes:
     - ReadWriteOnce

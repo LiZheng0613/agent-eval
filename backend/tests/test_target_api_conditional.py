@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from billing_qa.services.adapter.target_api import EnvContext, TargetApiAdapter
+from agent_eval.services.adapter.target_api import EnvContext, TargetApiAdapter
 
 SSE_BODY_FRAMES = [
     {"type": "text", "context": "上下文1"},

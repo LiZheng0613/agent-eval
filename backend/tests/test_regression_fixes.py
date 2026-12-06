@@ -13,14 +13,14 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from billing_qa.core.cache import read_cache
-from billing_qa.db.session import SessionLocal, current_project_id
-from billing_qa.main import app
-from billing_qa.models.enums import TaskScheduleType, TaskStatus, UserStatus
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
-from billing_qa.models.user import SysRole, SysUser
-from billing_qa.services.auth.service import authenticate, create_user
+from agent_eval.core.cache import read_cache
+from agent_eval.db.session import SessionLocal, current_project_id
+from agent_eval.main import app
+from agent_eval.models.enums import TaskScheduleType, TaskStatus, UserStatus
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.task import BatchTask
+from agent_eval.models.user import SysRole, SysUser
+from agent_eval.services.auth.service import authenticate, create_user
 
 pytestmark = pytest.mark.asyncio
 
@@ -62,8 +62,8 @@ _LEGACY_PLATFORM_ROLE_MAP = {
 
 
 async def _add_project_member(user_id: int, role_code: str) -> None:
-    from billing_qa.core.config import settings
-    from billing_qa.models.workspace import Project, ProjectMember
+    from agent_eval.core.config import settings
+    from agent_eval.models.workspace import Project, ProjectMember
 
     async with SessionLocal() as db:
         project_id = await db.scalar(
@@ -124,7 +124,7 @@ async def _login_token(
 
 
 async def _cleanup_user(user_id: int) -> None:
-    from billing_qa.models.user import sys_user_role
+    from agent_eval.models.user import sys_user_role
 
     async with SessionLocal() as db:
         await db.execute(delete(sys_user_role).where(sys_user_role.c.user_id == user_id))
@@ -357,7 +357,7 @@ async def test_delete_active_simulator_model_blocked(
     client: httpx.AsyncClient,
 ) -> None:
     """直接插入启用的模拟器模型（绕过唯一性校验），删除必须被拒绝。"""
-    from billing_qa.models.model_config import ModelConfig
+    from agent_eval.models.model_config import ModelConfig
 
     async with SessionLocal() as db:
         model = ModelConfig(
@@ -443,7 +443,7 @@ async def test_resolve_token_user_matches_rest_auth(client: httpx.AsyncClient) -
     """WS 连接复用 REST 的用户校验：禁用 / 顶号后的旧 Token 被拒绝。"""
     from fastapi import HTTPException
 
-    from billing_qa.core.security import decode_access_token, resolve_token_user
+    from agent_eval.core.security import decode_access_token, resolve_token_user
 
     stamp = uuid.uuid4().hex[:6]
     username = f"wsuser_{stamp}"
@@ -530,7 +530,7 @@ async def test_retry_failed_rejected_by_lock_keeps_status(
         return False
 
     monkeypatch.setattr(
-        "billing_qa.services.engine.scheduler.scheduler.start", fake_start
+        "agent_eval.services.engine.scheduler.scheduler.start", fake_start
     )
     async with SessionLocal() as db:
         task = BatchTask(

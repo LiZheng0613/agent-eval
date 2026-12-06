@@ -8,9 +8,9 @@ from io import BytesIO
 
 from openpyxl import load_workbook
 
-from billing_qa.api.v1 import cases as cases_api
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.services.io.case_history_report import (
+from agent_eval.api.v1 import cases as cases_api
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.services.io.case_history_report import (
     CASE_HISTORY_COLUMNS,
     CASE_HISTORY_JSONL_SCHEMA_NAME,
     CASE_HISTORY_JSONL_SCHEMA_VERSION,
@@ -18,7 +18,7 @@ from billing_qa.services.io.case_history_report import (
     build_case_history_xlsx,
     summarize_case_history,
 )
-from billing_qa.services.io.streaming_excel import write_case_history_workbook
+from agent_eval.services.io.streaming_excel import write_case_history_workbook
 
 
 def _case() -> CaseModel:

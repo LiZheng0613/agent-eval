@@ -1,0 +1,2864 @@
+"""批量任务接口：创建、启停控制、指标、断点重跑、结果导出。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import re
+import tempfile
+import uuid
+from datetime import datetime
+from typing import Any, Literal, NamedTuple
+
+from fastapi import APIRouter, Depends, Query, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy import (
+    Integer,
+    and_,
+    case,
+    column,
+    exists,
+    func,
+    literal,
+    not_,
+    or_,
+    select,
+    union_all,
+    values,
+)
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from starlette.background import BackgroundTask
+
+from agent_eval.api.v1.environments import assert_environment_access
+from agent_eval.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
+from agent_eval.core.asset_scope import resolve_l2_map_by_codes
+from agent_eval.core.authz import get_current_project, require_module_access, require_permission
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser, current_project_id_var
+from agent_eval.core.control_store import control_store
+from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from agent_eval.core.logging import get_logger
+from agent_eval.core.schedule_time import normalize_local, normalize_weekdays, parse_time_text
+from agent_eval.core.search import keyword_condition
+from agent_eval.core.security import get_current_operator, get_current_user
+from agent_eval.db.base import now
+from agent_eval.db.session import (
+    SessionLocal,
+    current_domain_id,
+    current_project_id,
+    get_db,
+    temporary_bypass_rls,
+)
+from agent_eval.models.enums import (
+    ControlState,
+    ExecutionSource,
+    TaskScheduleType,
+    TaskStatus,
+)
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.prompt_template import PromptTemplate
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
+from agent_eval.schemas.case import CaseExecutionItem
+from agent_eval.schemas.common import MessageResponse, Page
+from agent_eval.schemas.task import (
+    CaseRetryRequest,
+    CaseRetryResult,
+    CaseRetrySkipped,
+    RetryCandidateGroup,
+    TaskCreate,
+    TaskMetrics,
+    TaskOut,
+    TaskRetryCandidates,
+    TaskRunsPage,
+    TaskRunSummary,
+    TaskRuntimeUpdate,
+    TaskScheduleUpdate,
+)
+from agent_eval.services.engine.chain_state import ChainRound, ChainState, derive_chain_state
+from agent_eval.services.engine.metrics import (
+    compute_task_metrics,
+)
+from agent_eval.services.engine.queue import request_task_start
+from agent_eval.services.engine.schedule import (
+    PLAN_TRIGGER_LOCK_SECONDS,
+    clone_for_run,
+    generate_task_code,
+    initial_next_run,
+    plan_dispatch_lock_name,
+    round_task_name,
+)
+from agent_eval.services.engine.scheduler import (
+    RETRYABLE_STATUSES,
+    UNFINISHED_STATUSES,
+    scheduler,
+)
+from agent_eval.services.engine.state_machine import PERIODIC_SCHEDULE_TYPES
+from agent_eval.services.io.execution_excel import (
+    bool_text,
+    case_status_label,
+    case_type_label,
+    enrich_result_rows,
+    error_kind_label,
+    format_datetime,
+    grading_mode_label,
+    input_type_label,
+    manual_issue_type_label,
+    review_status_label,
+    risk_level_label,
+    root_cause_label,
+    self_check_status_label,
+    source_label,
+    status_label,
+)
+from agent_eval.services.io.execution_jsonl import (
+    gzip_jsonl_stream,
+    iter_task_results_jsonl,
+    parse_include_modules,
+)
+from agent_eval.services.io.multi_round_report import (
+    RoundData,
+    build_rounds_xlsx,
+    compute_case_stability,
+    iter_rounds_jsonl,
+    round_aggregates,
+)
+from agent_eval.services.io.streaming_excel import write_task_results_workbook
+from agent_eval.services.storage.hydrate import hydrate_execution_records
+
+logger = get_logger(__name__)
+
+router = APIRouter(
+    prefix="/tasks",
+    tags=["批量任务"],
+    dependencies=[
+        Depends(get_current_project),
+        Depends(
+            require_module_access(
+                "task:read",
+                (
+                    "task:create",
+                    "task:stop",
+                    "task:delete",
+                    "execution:retry",
+                ),
+            )
+        )
+    ],
+)
+
+
+def _generate_code() -> str:
+    return generate_task_code()
+
+
+async def _get_task(db: AsyncSession, task_id: int) -> BatchTask:
+    task = await db.get(BatchTask, task_id)
+    if task is None:
+        raise NotFoundError("批量任务不存在")
+    return task
+
+
+async def _env_name(db: AsyncSession, env_id: int | None) -> str | None:
+    if not env_id:
+        return None
+    return (
+        await db.execute(select(Environment.name).where(Environment.id == env_id))
+    ).scalar_one_or_none()
+
+
+class LatestCaseStatus(NamedTuple):
+    """每用例最新一次执行的状态行。
+
+    重跑/重试判定只关心状态，按列裁剪避免整行加载 case_snapshot /
+    judge_result 等大 JSON 列。
+    """
+
+    case_id: int
+    status: str
+
+
+class ChainRootMeta(NamedTuple):
+    """任务列表聚合筛选用的轻量根任务字段。"""
+
+    id: int
+    status: str
+    schedule_source_id: int | None
+    schedule_type: str
+    repeat_rounds: int
+    schedule_active: bool
+    last_run_at: datetime | None
+
+
+async def _latest_by_case(db: AsyncSession, task_id: int) -> dict[int, LatestCaseStatus]:
+    """按用例取最新一次执行（只取判定状态）。"""
+    latest_ids = (
+        select(
+            ExecutionRecord.case_id.label("case_id"),
+            func.max(ExecutionRecord.id).label("max_id"),
+        )
+        .where(ExecutionRecord.task_id == task_id)
+        .group_by(ExecutionRecord.case_id)
+        .subquery()
+    )
+    rows = await db.execute(
+        select(ExecutionRecord.case_id, ExecutionRecord.status).join(
+            latest_ids, ExecutionRecord.id == latest_ids.c.max_id
+        )
+    )
+    return {int(case_id): LatestCaseStatus(case_id, status) for case_id, status in rows.all()}
+
+
+async def _unfinished_case_ids(db: AsyncSession, task: BatchTask) -> list[int]:
+    """未完成用例：从未执行、仍在执行，或执行被终止。
+
+    已有最终判定（通过 / 失败 / 异常 / 熔断）的用例不算未完成，
+    续做时保持原结果，不重复执行。
+    """
+    latest = await _latest_by_case(db, task.id)
+    unfinished: list[int] = []
+    for case_id in task.case_ids or []:
+        record = latest.get(int(case_id))
+        if record is None or record.status in UNFINISHED_STATUSES:
+            unfinished.append(int(case_id))
+    return unfinished
+
+
+class CaseStatusCounts(NamedTuple):
+    unfinished: int
+    retry_failed: int
+    retry_case: int
+
+
+async def _case_status_counts(
+    db: AsyncSession, tasks: list[BatchTask]
+) -> dict[int, CaseStatusCounts]:
+    """批量计算未完成/可重跑用例数，避免逐条查询。"""
+    if not tasks:
+        return {}
+    task_by_id = {task.id: task for task in tasks}
+    task_ids = list(task_by_id)
+    latest_ids = (
+        select(func.max(ExecutionRecord.id).label("max_id"))
+        .where(ExecutionRecord.task_id.in_(task_ids))
+        .group_by(ExecutionRecord.task_id, ExecutionRecord.case_id)
+        .subquery()
+    )
+    rows = (
+        await db.execute(
+            select(
+                ExecutionRecord.task_id,
+                ExecutionRecord.case_id,
+                ExecutionRecord.status,
+            ).where(ExecutionRecord.id.in_(select(latest_ids.c.max_id)))
+        )
+    ).all()
+    statuses: dict[int, dict[int, str]] = {task_id: {} for task_id in task_ids}
+    for task_id, case_id, status in rows:
+        statuses[int(task_id)][int(case_id)] = status
+
+    counts: dict[int, CaseStatusCounts] = {}
+    for task_id, task in task_by_id.items():
+        latest = statuses.get(task_id, {})
+        unfinished = 0
+        retry_failed = 0
+        retry_case = 0
+        for raw_case_id in task.case_ids or []:
+            case_id = int(raw_case_id)
+            status = latest.get(case_id)
+            if status is None or status in UNFINISHED_STATUSES:
+                unfinished += 1
+            if (
+                status is None
+                or status in {"RUNNING", "PENDING", "QUEUED"}
+                or status in RETRYABLE_STATUSES
+            ):
+                retry_failed += 1
+            if status is not None and status in RETRYABLE_STATUSES:
+                retry_case += 1
+        counts[task_id] = CaseStatusCounts(
+            unfinished=unfinished,
+            retry_failed=retry_failed,
+            retry_case=retry_case,
+        )
+    return counts
+
+
+def _is_chain_root(task: BatchTask) -> bool:
+    """连续多轮链的根任务：立即执行或指定时间的多轮计划。
+
+    周期计划（DAILY/WEEKLY）每次触发都是独立批次，不在这里做跨天聚合；
+    指定时间计划在首次触发前仍只是一条计划配置，也不参与链状态。
+    """
+    if task.schedule_source_id is not None:
+        return False
+    if max(1, int(task.repeat_rounds or 1)) <= 1:
+        return False
+    if task.schedule_type == TaskScheduleType.SCHEDULED.value:
+        return task.last_run_at is not None
+    return task.schedule_type == TaskScheduleType.IMMEDIATE.value
+
+
+async def _chain_states(
+    db: AsyncSession, roots: list[BatchTask]
+) -> dict[int, ChainState]:
+    """批量计算轮次链聚合状态；只查根任务及其派生轮次。"""
+    root_map = {task.id: task for task in roots if _is_chain_root(task)}
+    if not root_map:
+        return {}
+    root_ids = list(root_map)
+    rows = (
+        await db.execute(
+            select(
+                BatchTask.id,
+                BatchTask.schedule_source_id,
+                BatchTask.round_index,
+                BatchTask.status,
+            ).where(
+                or_(
+                    BatchTask.id.in_(root_ids),
+                    BatchTask.schedule_source_id.in_(root_ids),
+                )
+            )
+        )
+    ).all()
+    grouped: dict[int, list[ChainRound]] = {root_id: [] for root_id in root_ids}
+    for row in rows:
+        group_id = (
+            int(row.schedule_source_id)
+            if row.schedule_source_id is not None
+            else int(row.id)
+        )
+        root = root_map.get(group_id)
+        if root is None:
+            continue
+        # 指定时间多轮计划：根行只是计划配置，不是某一轮；
+        # 立即执行多轮：根行本身就是第 1 轮，需要纳入聚合。
+        if row.id == root.id and root.schedule_type != TaskScheduleType.IMMEDIATE.value:
+            continue
+        grouped[group_id].append(
+            ChainRound(int(row.id), row.round_index, str(row.status))
+        )
+    return {
+        root_id: derive_chain_state(
+            schedule_active=bool(root.schedule_active),
+            repeat_rounds=max(1, int(root.repeat_rounds or 1)),
+            rounds=grouped[root_id],
+        )
+        for root_id, root in root_map.items()
+    }
+
+
+async def _active_run_statuses(
+    db: AsyncSession, plan_ids: list[int]
+) -> dict[int, tuple[int, str]]:
+    """计划行当前是否有运行中的派生批次（取最近一条 PENDING/RUNNING 的 (run_id, status)）。"""
+    if not plan_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(BatchTask.schedule_source_id, BatchTask.id, BatchTask.status)
+            .where(
+                BatchTask.schedule_source_id.in_(plan_ids),
+                BatchTask.status.in_(
+                    [TaskStatus.PENDING.value, TaskStatus.RUNNING.value]
+                ),
+            )
+            .order_by(BatchTask.id)
+        )
+    ).all()
+    return {
+        int(source_id): (int(run_id), str(status))
+        for source_id, run_id, status in rows
+        if source_id is not None
+    }
+
+
+# 可重试用例按此顺序分组展示，与前端状态标签顺序保持一致
+RETRY_STATUS_ORDER = (
+    "FAIL",
+    "ERROR",
+    "MAX_TURNS_EXCEEDED",
+    "REPETITION_ABORT",
+    "ABORTED",
+)
+
+
+def _case_retry_skip_reason(
+    task_case_ids: set[int],
+    latest: dict[int, LatestCaseStatus],
+    retrying: set[int],
+    case_id: int,
+) -> str | None:
+    """返回该用例不能提交重试的原因；可提交时返回 None。"""
+    if case_id not in task_case_ids:
+        return "该用例不在当前批次中"
+    if case_id in retrying:
+        return "该用例已提交重试，请等待执行完成"
+    record = latest.get(case_id)
+    if record is None:
+        return "该用例在当前批次尚无执行记录"
+    if record.status in {"RUNNING", "PENDING", "QUEUED"}:
+        return "该用例正在执行中，请稍后再试"
+    if record.status not in RETRYABLE_STATUSES:
+        return "该用例最近一次执行不处于可重试状态"
+    return None
+
+
+async def _task_out(db: AsyncSession, task: BatchTask, *, run_count: int = 0) -> TaskOut:
+    counts = (await _case_status_counts(db, [task])).get(
+        task.id, CaseStatusCounts(0, 0, 0)
+    )
+    chain = (await _chain_states(db, [task])).get(task.id)
+    active_run_id: int | None = chain.active_run_id if chain else None
+    active_run_status: str | None = None
+    if _is_plan(task) and chain is None:
+        active_row = (
+            await db.execute(
+                select(BatchTask.id, BatchTask.status)
+                .where(
+                    BatchTask.schedule_source_id == task.id,
+                    BatchTask.status.in_(
+                        [TaskStatus.PENDING.value, TaskStatus.RUNNING.value]
+                    ),
+                )
+                .order_by(BatchTask.id.desc())
+                .limit(1)
+            )
+        ).first()
+        if active_row is not None:
+            active_run_id = int(active_row[0])
+            active_run_status = str(active_row[1])
+    return task_to_out(
+        task,
+        env_name=await _env_name(db, task.environment_id),
+        run_count=run_count,
+        unfinished_cases=counts.unfinished,
+        retry_failed_targets=counts.retry_failed,
+        retry_case_targets=counts.retry_case,
+        retrying_cases=await scheduler.retrying_case_ids_db(task.id, db=db),
+        chain_status=chain.status if chain else None,
+        active_run_id=active_run_id,
+        active_run_status=active_run_status,
+        chain_finished_rounds=chain.finished_rounds if chain else 0,
+    )
+
+
+@router.get("", response_model=Page[TaskOut], summary="任务列表")
+async def list_tasks(
+    status: TaskStatus | None = None,
+    schedule_type: TaskScheduleType | None = None,
+    keyword: str | None = None,
+    include_runs: bool = Query(
+        default=False, description="是否包含周期计划派生出的执行任务（默认只列顶层任务）"
+    ),
+    include_case_ids: bool = Query(
+        default=False,
+        description="是否在列表项中返回完整 case_ids（默认 False，仅返回 total_cases；详情接口始终返回）",
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> Page[TaskOut]:
+    conditions = []
+    if schedule_type:
+        conditions.append(BatchTask.schedule_type == schedule_type.value)
+    keyword_filter = keyword_condition((BatchTask.name, BatchTask.code), keyword)
+    if keyword_filter is not None:
+        conditions.append(keyword_filter)
+    if not include_runs:
+        # 周期计划每次触发派生的子任务不再平铺在列表里，统一到计划详情的“历次执行”。
+        conditions.append(BatchTask.schedule_source_id.is_(None))
+    if include_runs:
+        order_by = (BatchTask.id.desc(),)
+    else:
+        # 最近触发过的计划置顶；从未触发的按创建时间排。
+        order_by = (
+            func.coalesce(BatchTask.last_run_at, BatchTask.created_at).desc(),
+            BatchTask.id.desc(),
+        )
+
+    if status is None:
+        total = (
+            await db.execute(select(func.count()).select_from(BatchTask).where(*conditions))
+        ).scalar_one()
+        rows = (
+            await db.execute(
+                select(BatchTask)
+                .where(*conditions)
+                .order_by(*order_by)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+        active_run_statuses = await _active_run_statuses(
+            db, [int(item.id) for item in rows]
+        )
+    else:
+        # 状态筛选要按 chain_status 生效：根行 status 可能是 COMPLETED，
+        # 但仍有后续轮次在跑。
+        #
+        # P2-03：非链根任务（绝大多数行）的展示状态可由 SQL 直接判定（自身 status 或
+        # 在途派生批次状态），用 CTE 下推过滤与分页；仅多轮链根（少量）在 Python 中
+        # 按轮次聚合状态筛选，再把两份 id 合并后统一 ORDER BY + LIMIT/OFFSET 回表。
+        target = status.value
+        chain_root_sql = and_(
+            BatchTask.schedule_source_id.is_(None),
+            BatchTask.repeat_rounds > 1,
+            or_(
+                BatchTask.schedule_type == TaskScheduleType.IMMEDIATE.value,
+                and_(
+                    BatchTask.schedule_type == TaskScheduleType.SCHEDULED.value,
+                    BatchTask.last_run_at.is_not(None),
+                ),
+            ),
+        )
+        active_run = aliased(BatchTask, name="active_run")
+        active_run_sql = (
+            select(literal(1))
+            .select_from(active_run)
+            .where(
+                active_run.schedule_source_id == BatchTask.id,
+                active_run.status.in_([TaskStatus.PENDING.value, TaskStatus.RUNNING.value]),
+            )
+            .exists()
+        )
+        matching_run = aliased(BatchTask, name="matching_run")
+        active_run_with_status = (
+            select(literal(1))
+            .select_from(matching_run)
+            .where(
+                matching_run.schedule_source_id == BatchTask.id,
+                matching_run.status.in_([TaskStatus.PENDING.value, TaskStatus.RUNNING.value]),
+                matching_run.status == target,
+            )
+            .exists()
+        )
+        simple_conditions = [
+            *conditions,
+            not_(chain_root_sql),
+            or_(
+                and_(not_(active_run_sql), BatchTask.status == target),
+                active_run_with_status,
+            ),
+        ]
+        matched_ids_cte = select(BatchTask.id.label("id")).where(*simple_conditions).cte("matched_ids")
+        chain_metas = (
+            await db.execute(
+                select(
+                    BatchTask.id,
+                    BatchTask.status,
+                    BatchTask.schedule_source_id,
+                    BatchTask.schedule_type,
+                    BatchTask.repeat_rounds,
+                    BatchTask.schedule_active,
+                    BatchTask.last_run_at,
+                )
+                .where(*conditions, chain_root_sql)
+            )
+        ).all()
+        metas = [
+            ChainRootMeta(
+                id=int(row.id),
+                status=str(row.status),
+                schedule_source_id=(
+                    int(row.schedule_source_id)
+                    if row.schedule_source_id is not None
+                    else None
+                ),
+                schedule_type=str(row.schedule_type),
+                repeat_rounds=max(1, int(row.repeat_rounds or 1)),
+                schedule_active=bool(row.schedule_active),
+                last_run_at=row.last_run_at,
+            )
+            for row in chain_metas
+        ]
+        chain_states_all = await _chain_states(db, metas)
+        active_run_statuses = await _active_run_statuses(db, [meta.id for meta in metas])
+        chain_matched = [
+            meta.id
+            for meta in metas
+            if (
+                chain_states_all[meta.id].status
+                if meta.id in chain_states_all
+                else (
+                    active_run_statuses[meta.id][1]
+                    if meta.id in active_run_statuses
+                    else meta.status
+                )
+            )
+            == target
+        ]
+        if chain_matched:
+            chain_values = values(column("id", Integer), name="chain_ids").data(
+                [(task_id,) for task_id in chain_matched]
+            )
+            union_ids = union_all(
+                select(matched_ids_cte.c.id), select(chain_values.c.id)
+            ).subquery("all_matched_ids")
+        else:
+            union_ids = matched_ids_cte.alias("all_matched_ids")
+        total = int(
+            (
+                await db.execute(select(func.count()).select_from(union_ids))
+            ).scalar_one()
+            or 0
+        )
+        page_rows = (
+            await db.execute(
+                select(BatchTask)
+                .join(union_ids, BatchTask.id == union_ids.c.id)
+                .order_by(*order_by)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+        rows = page_rows
+    # 只查当前页任务引用的环境，避免每次列表都整表加载 environment。
+    env_ids = {item.environment_id for item in rows if item.environment_id}
+    env_names: dict[int, str] = {}
+    if env_ids:
+        env_names = {
+            int(env_id): str(name)
+            for env_id, name in (
+                await db.execute(
+                    select(Environment.id, Environment.name).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
+    run_counts: dict[int, int] = {}
+    # 顶层任务可能派生出执行：周期计划每次触发一次，连续多轮任务每轮一次
+    plan_ids = [item.id for item in rows]
+    if plan_ids:
+        count_rows = (
+            await db.execute(
+                select(BatchTask.schedule_source_id, func.count())
+                .where(BatchTask.schedule_source_id.in_(plan_ids))
+                .group_by(BatchTask.schedule_source_id)
+            )
+        ).all()
+        run_counts = {
+            int(source_id): int(count)
+            for source_id, count in count_rows
+            if source_id is not None
+        }
+    status_counts = await _case_status_counts(
+        db, [item for item in rows if not _is_plan(item)]
+    )
+    chain_states = (
+        {
+            int(item.id): chain_states_all[int(item.id)]
+            for item in rows
+            if int(item.id) in chain_states_all
+        }
+        if status is not None
+        else await _chain_states(db, list(rows))
+    )
+    retrying_map = await scheduler.retrying_case_ids_map_db(
+        db, [int(item.id) for item in rows]
+    )
+    return Page[TaskOut](
+        items=[
+            task_to_out(
+                item,
+                env_name=env_names.get(item.environment_id or 0),
+                run_count=run_counts.get(item.id, 0),
+                unfinished_cases=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).unfinished,
+                retry_failed_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_failed,
+                retry_case_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_case,
+                retrying_cases=retrying_map.get(int(item.id), []),
+                chain_status=(
+                    chain_states[item.id].status if item.id in chain_states else None
+                ),
+                active_run_id=(
+                    chain_states[item.id].active_run_id
+                    if item.id in chain_states
+                    else (
+                        active_run_statuses[item.id][0]
+                        if _is_plan(item) and item.id in active_run_statuses
+                        else None
+                    )
+                ),
+                chain_finished_rounds=(
+                    chain_states[item.id].finished_rounds
+                    if item.id in chain_states
+                    else 0
+                ),
+                active_run_status=(
+                    active_run_statuses[item.id][1]
+                    if _is_plan(item)
+                    and item.id not in chain_states
+                    and item.id in active_run_statuses
+                    else None
+                ),
+                include_case_ids=include_case_ids,
+            )
+            for item in rows
+        ],
+        total=int(total),
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "",
+    response_model=TaskOut,
+    summary="创建批量任务",
+    dependencies=[Depends(require_permission("task:create"))],
+)
+async def create_task(
+    payload: TaskCreate,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
+) -> TaskOut:
+    if payload.case_scope == "ALL_ACTIVE":
+        case_ids = list(
+            (
+                await db.execute(
+                    select(TestCase.id)
+                    .where(TestCase.deleted_at.is_(None), TestCase.status == "ACTIVE")
+                    .order_by(TestCase.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not case_ids:
+            raise ValidationError("用例库中没有启用用例，请先在用例资产中启用后再批量执行")
+    else:
+        case_ids = list(dict.fromkeys(payload.case_ids))
+        if not case_ids:
+            raise ValidationError("请至少选择一条用例，或选择“全部启用用例”执行范围")
+
+    cases = (
+        await db.execute(
+            select(TestCase.id, TestCase.code, TestCase.status).where(
+                TestCase.id.in_(case_ids), TestCase.deleted_at.is_(None)
+            )
+        )
+    ).all()
+    found = {int(row.id) for row in cases}
+    missing = [case_id for case_id in case_ids if case_id not in found]
+    if missing:
+        raise ValidationError(f"以下用例不存在或已删除: {missing}")
+    disabled = [str(row.code) for row in cases if row.status != "ACTIVE"]
+    if disabled:
+        raise ValidationError(f"以下用例未启用: {', '.join(disabled)}")
+
+    environment_id = payload.environment_id
+    if environment_id:
+        env = await db.get(Environment, environment_id)
+        if env is None or not env.is_active:
+            # ARCH-001 §4.4 铁律 1：跨项目不可见但开启了 allow_dev_debug 的 QA 环境 → 显式 403（禁止批量任务借用）
+            async with temporary_bypass_rls(db):
+                debug_env = (
+                    await db.execute(
+                        select(Environment.id, Environment.project_id).where(
+                            Environment.id == environment_id,
+                            Environment.allow_dev_debug.is_(True),
+                            Environment.project_id != current_project_id_var.get(),
+                        )
+                    )
+                ).first()
+            if debug_env is not None:
+                raise ForbiddenError(
+                    "开启 allow_dev_debug 的 QA 环境仅供同域 DEV 单条调试代理，禁止被批量任务引用"
+                )
+            raise ValidationError("指定环境不存在或已停用")
+        assert_environment_access(env, user)
+        if env.allow_dev_debug and env.project_id != current_project_id_var.get():
+            raise ForbiddenError(
+                "开启 allow_dev_debug 的 QA 环境仅供同域 DEV 单条调试代理，禁止被批量任务引用"
+            )
+
+    # 新字段未传时沿用旧的环境重试配置，保证旧客户端行为不变；
+    # 旧字段同步写入，便于旧版本接口与历史导出继续读取。
+    retry_on_error = (
+        payload.retry_on_error
+        if payload.retry_on_error is not None
+        else payload.retry_on_env_error
+    )
+    max_error_retries = (
+        payload.max_error_retries
+        if payload.max_error_retries is not None
+        else payload.max_env_retries
+    )
+
+    # 立即执行的连续多轮：任务自身就是第一轮，名称与其他轮次保持一致带上轮次标识；
+    # 定时/周期计划的计划行本身不是某一轮，仍保留原名称。
+    task_name = payload.name
+    if (
+        payload.schedule_type == TaskScheduleType.IMMEDIATE
+        and payload.repeat_rounds > 1
+    ):
+        task_name = round_task_name(payload.name, 1, payload.repeat_rounds)
+
+    task = BatchTask(
+        code=_generate_code(),
+        name=task_name,
+        description=payload.description,
+        status=(
+            TaskStatus.PENDING
+            if payload.schedule_type == TaskScheduleType.IMMEDIATE
+            else TaskStatus.SCHEDULED
+        ),
+        task_role="RUN" if payload.schedule_type == TaskScheduleType.IMMEDIATE else "PLAN",
+        control_state="RUNNING",
+        start_requested_at=(
+            now()
+            if payload.auto_start
+            and payload.schedule_type == TaskScheduleType.IMMEDIATE
+            else None
+        ),
+        environment_id=environment_id,
+        case_ids=case_ids,
+        total_cases=len(case_ids),
+        concurrency=payload.concurrency,
+        qps_limit=payload.qps_limit,
+        retry_on_env_error=retry_on_error,
+        max_env_retries=max_error_retries,
+        retry_on_error=retry_on_error,
+        max_error_retries=max_error_retries,
+        retry_backoff_seconds=payload.retry_backoff_seconds,
+        enable_self_check=payload.enable_self_check,
+        schedule_type=payload.schedule_type.value,
+        scheduled_at=payload.scheduled_at,
+        schedule_time=payload.schedule_time,
+        schedule_weekdays=payload.schedule_weekdays or None,
+        schedule_timezone=payload.schedule_timezone,
+        # 仅定时/周期计划或立即多轮需要激活标记；普通单轮 IMMEDIATE 保持 False
+        schedule_active=(
+            payload.schedule_type != TaskScheduleType.IMMEDIATE
+            or payload.repeat_rounds > 1
+        ),
+        repeat_rounds=payload.repeat_rounds,
+        round_index=1,
+        next_run_at=initial_next_run(
+            schedule_type=payload.schedule_type.value,
+            scheduled_at=payload.scheduled_at,
+            schedule_time=payload.schedule_time,
+            schedule_weekdays=payload.schedule_weekdays,
+            schedule_timezone=payload.schedule_timezone,
+        ),
+        created_by=operator,
+    )
+    db.add(task)
+    # P3-05：编码唯一键碰撞（极端并发）时自动重试，最多 3 次
+    for attempt in range(3):
+        try:
+            await db.commit()
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            if attempt == 2:
+                raise ConflictError("任务编码生成冲突，请重试") from exc
+            task.code = _generate_code()
+            db.add(task)
+    await db.refresh(task)
+    # 定时/周期计划注册后由后台派发；只有立即执行才在创建时入队
+    if payload.auto_start and payload.schedule_type == TaskScheduleType.IMMEDIATE:
+        await request_task_start(task.id)
+        await db.refresh(task)
+    # 新任务（尤其是 PENDING / SCHEDULED）也广播一次，其他已打开的任务列表无需刷新即可出现。
+    await scheduler.publish_status(task.id)
+    return await _task_out(db, task)
+
+
+@router.get("/{task_id}", response_model=TaskOut, summary="任务详情")
+async def get_task(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
+    task = await _get_task(db, task_id)
+    return await _task_out(db, task)
+
+
+def _is_plan(task: BatchTask) -> bool:
+    """计划配置行：只保存调度配置，永不执行。
+
+    历史数据在迁移中已回填 task_role；若遇到未回填的行，按旧语义兜底。
+    """
+    role = getattr(task, "task_role", None)
+    if role:
+        return role == "PLAN"
+    return task.schedule_type != TaskScheduleType.IMMEDIATE.value
+
+
+def _is_run(task: BatchTask) -> bool:
+    return not _is_plan(task)
+
+
+def _is_plan_root(task: BatchTask) -> bool:
+    """可停止的计划根：PLAN 行，或立即执行的连续多轮链根。"""
+    if task.schedule_source_id is not None:
+        return False
+    if _is_plan(task):
+        return True
+    return max(1, int(task.repeat_rounds or 1)) > 1
+
+
+async def _plan_inflight_tasks(db: AsyncSession, plan_id: int) -> list[BatchTask]:
+    """计划根任务自身或其派生批次中仍在等待/执行的记录。"""
+    rows = await db.execute(
+        select(BatchTask).where(
+            or_(BatchTask.id == plan_id, BatchTask.schedule_source_id == plan_id),
+            BatchTask.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
+        )
+    )
+    return list(rows.scalars().all())
+
+
+async def _trigger_plan(db: AsyncSession, task: BatchTask) -> BatchTask:
+    """立即执行一次计划：任何计划都克隆独立执行行，计划行永不执行（加派发锁与行锁防并发重入）。"""
+    lock_name = plan_dispatch_lock_name(int(task.id))
+    lock_token = uuid.uuid4().hex
+    if not await control_store.acquire_lock(
+        lock_name, lock_token, PLAN_TRIGGER_LOCK_SECONDS
+    ):
+        raise ConflictError("该计划正在派发中，请勿重复点击")
+    try:
+        # 与后台派发、停止计划共用行锁，避免并发手动触发/派发重复克隆。
+        task = await db.scalar(
+            select(BatchTask)
+            .where(BatchTask.id == task.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if task is None:
+            raise NotFoundError("批量任务不存在")
+        if not _is_plan(task):
+            raise ConflictError("当前任务不是计划任务")
+        # 计划被停止后必须先重新启用，任何类型都不能绕过。
+        if not task.schedule_active or task.status == TaskStatus.ABORTED:
+            raise ConflictError("计划已停止，请先启用计划再立即执行")
+        # 一次性/指定时间计划只允许在待触发状态手动执行一次；周期计划可重复。
+        if (
+            task.schedule_type != TaskScheduleType.DAILY.value
+            and task.schedule_type != TaskScheduleType.WEEKLY.value
+            and task.status != TaskStatus.SCHEDULED
+        ):
+            raise ConflictError("该一次性计划已执行过，请重新创建或调整计划时间")
+
+        # 同一计划同时只允许一个执行链：周期计划 / 连续多轮都不能手动叠加批次。
+        inflight = await _plan_inflight_tasks(db, task.id)
+        if inflight:
+            raise ConflictError("该计划仍有排队/执行中的批次，请等待本次执行完成")
+        # 轮次间隙保护：上一轮已 COMPLETED 但尚未跑满 repeat_rounds 时同样禁止手动叠链。
+        latest_round_row = (
+            await db.execute(
+                select(BatchTask.status, BatchTask.round_index, BatchTask.repeat_rounds)
+                .where(BatchTask.schedule_source_id == task.id)
+                .order_by(BatchTask.id.desc())
+                .limit(1)
+            )
+        ).first()
+        if (
+            latest_round_row is not None
+            and str(latest_round_row[0]) == TaskStatus.COMPLETED.value
+            and max(1, int(latest_round_row[1] or 1))
+            < max(1, int(latest_round_row[2] or 1))
+        ):
+            raise ConflictError("该计划上一轮次链尚未跑满，请等待当前链结束或先停止计划")
+
+        total = max(1, int(task.repeat_rounds or 1))
+        current = now()
+        run = clone_for_run(task, current=current)
+        db.add(run)
+        await db.flush()
+        task.last_run_at = current
+        if task.schedule_type == TaskScheduleType.SCHEDULED.value:
+            # 指定时间计划触发后收口为配置行；多轮链由派生批次继续表达。
+            task.next_run_at = None
+            task.schedule_active = total > 1
+            task.status = TaskStatus.COMPLETED
+            task.control_state = ControlState.FINISHED.value
+            task.finished_at = current
+        # DAILY/WEEKLY：计划行继续保持在 SCHEDULED，next_run_at 不因手动执行而推进。
+        await db.commit()
+        await scheduler.publish_status(task.id)
+        await db.refresh(run)
+        await request_task_start(run.id)
+        return run
+    finally:
+        await control_store.release_lock(lock_name, lock_token)
+
+
+
+@router.post(
+    "/{task_id}/start",
+    response_model=MessageResponse,
+    summary="启动任务",
+    dependencies=[Depends(require_permission("task:create"))],
+)
+async def start_task(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        run = await _trigger_plan(db, task)
+        return MessageResponse(message=f"已按计划立即执行一次：{run.code}")
+    if task.status != TaskStatus.PENDING:
+        raise ConflictError("只有等待中的任务可以启动；已完成/已终止任务请使用重跑或续做")
+    started = await request_task_start(task_id)
+    if not started:
+        raise ConflictError("任务已在运行中")
+    return MessageResponse(message="任务已启动")
+
+
+@router.post(
+    "/{task_id}/run-now",
+    response_model=TaskOut,
+    summary="立即执行一次定时计划",
+    dependencies=[Depends(require_permission("task:create"))],
+)
+async def run_task_now(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        run = await _trigger_plan(db, task)
+    else:
+        if task.status != TaskStatus.PENDING:
+            raise ConflictError("只有等待中的任务可以立即执行；已完成/已终止任务请使用重跑或续做")
+        if not await request_task_start(task.id):
+            raise ConflictError("任务已在运行中")
+        run = task
+    await db.refresh(run)
+    return await _task_out(db, run)
+
+
+@router.put(
+    "/{task_id}/schedule",
+    response_model=TaskOut,
+    summary="调整定时计划",
+    dependencies=[Depends(require_permission("task:create"))],
+)
+async def update_schedule(
+    task_id: int,
+    payload: TaskScheduleUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> TaskOut:
+    task = await _get_task(db, task_id)
+    if not _is_plan(task):
+        raise ConflictError("当前任务为立即执行，请新建任务时选择定时执行方式")
+    # 与派发共用行锁，避免“调整计划”和“到点派发”交叉。
+    task = await db.scalar(
+        select(BatchTask)
+        .where(BatchTask.id == task.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        raise NotFoundError("批量任务不存在")
+    if scheduler.is_running(task.id) or await control_store.is_locked(
+        control_store.lock_key(task.id)
+    ):
+        raise ConflictError("任务正在运行，无法调整计划")
+    inflight = await _plan_inflight_tasks(db, task.id)
+    if inflight:
+        raise ConflictError("该计划仍有排队/执行中的批次，请先停止计划再调整")
+    if (
+        task.schedule_type == TaskScheduleType.SCHEDULED.value
+        and (task.status == TaskStatus.COMPLETED or task.last_run_at is not None)
+    ):
+        raise ConflictError("该计划已触发过，请复制任务新建，不支持原地重新排期")
+
+    schedule_type = (
+        payload.schedule_type.value if payload.schedule_type else task.schedule_type
+    )
+    if schedule_type == TaskScheduleType.IMMEDIATE.value:
+        raise ValidationError("定时计划不支持调整为立即执行（IMMEDIATE）")
+    scheduled_at = task.scheduled_at
+    schedule_time = task.schedule_time
+    weekdays = list(task.schedule_weekdays or [])
+
+    if schedule_type == TaskScheduleType.SCHEDULED.value:
+        moment = normalize_local(payload.scheduled_at) or (
+            task.scheduled_at if payload.scheduled_at is None else None
+        )
+        if moment is None:
+            raise ValidationError("指定时间执行必须填写执行时间")
+        if moment <= now():
+            raise ValidationError("指定执行时间必须晚于当前时间")
+        scheduled_at, schedule_time, weekdays = moment, None, []
+    else:
+        if payload.schedule_time is not None:
+            schedule_time = payload.schedule_time
+        if not schedule_time:
+            raise ValidationError("周期执行必须填写执行时刻")
+        try:
+            parse_time_text(schedule_time)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        scheduled_at = None
+        if schedule_type == TaskScheduleType.WEEKLY:
+            if payload.schedule_weekdays is not None:
+                weekdays = payload.schedule_weekdays
+            try:
+                weekdays = normalize_weekdays(weekdays)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+        else:
+            weekdays = []
+
+    task.schedule_type = schedule_type
+    task.scheduled_at = scheduled_at
+    task.schedule_time = schedule_time
+    task.schedule_weekdays = weekdays or None
+    # P2-18：仅周期计划保留时区；一次性 / 立即执行清空
+    schedule_timezone = (
+        payload.schedule_timezone if schedule_type in PERIODIC_SCHEDULE_TYPES else None
+    )
+    task.schedule_timezone = schedule_timezone
+    # 未显式传 active 时保持现状：避免「只编辑时间的调用静默重启已停计划」。
+    # 注意 activate 分支要求显式传 active=true（或原本就是激活态的编辑）。
+    task.schedule_active = payload.active if payload.active is not None else task.schedule_active
+    if task.schedule_active:
+        task.next_run_at = initial_next_run(
+            schedule_type=schedule_type,
+            scheduled_at=scheduled_at,
+            schedule_time=schedule_time,
+            schedule_weekdays=weekdays,
+            schedule_timezone=schedule_timezone,
+        )
+        task.status = TaskStatus.SCHEDULED
+        task.control_state = "RUNNING"
+        task.finished_at = None
+        task.error_message = None
+    else:
+        task.next_run_at = None
+        if task.status == TaskStatus.SCHEDULED:
+            task.status = TaskStatus.ABORTED
+            task.control_state = "ABORTED"
+    await db.commit()
+    await db.refresh(task)
+    await control_store.set_state(task.id, str(task.control_state))
+    await scheduler.publish_status(task.id)
+    return await _task_out(db, task)
+
+
+@router.put(
+    "/{task_id}/runtime-config",
+    response_model=TaskOut,
+    summary="调整任务运行态配置",
+    dependencies=[Depends(require_permission("task:stop"))],
+)
+async def update_runtime_config(
+    task_id: int,
+    payload: TaskRuntimeUpdate,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> TaskOut:
+    """执行中调整并发、QPS、重试与自检配置；调度器下个刷新周期生效。"""
+    task = await _get_task(db, task_id)
+    allowed = {
+        TaskStatus.RUNNING.value,
+        TaskStatus.PENDING.value,
+        TaskStatus.SCHEDULED.value,
+    }
+    active_oneshot_multiround = (
+        task.schedule_type == TaskScheduleType.SCHEDULED.value
+        and bool(task.schedule_active)
+        and max(1, int(task.repeat_rounds or 1)) > 1
+    )
+    if task.status not in allowed and not active_oneshot_multiround:
+        raise ConflictError("只有运行中/等待中的任务可以调整运行态配置")
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if not changes:
+        raise ValidationError("没有需要调整的运行态配置")
+
+    def _apply_runtime(target: BatchTask) -> None:
+        if "concurrency" in changes:
+            target.concurrency = int(changes["concurrency"])
+        if "qps_limit" in changes:
+            target.qps_limit = float(changes["qps_limit"])
+        if "retry_on_error" in changes:
+            value = bool(changes["retry_on_error"])
+            target.retry_on_error = value
+            target.retry_on_env_error = value
+        elif "retry_on_env_error" in changes:
+            value = bool(changes["retry_on_env_error"])
+            target.retry_on_error = value
+            target.retry_on_env_error = value
+        if "max_error_retries" in changes:
+            value = int(changes["max_error_retries"])
+            target.max_error_retries = value
+            target.max_env_retries = value
+        elif "max_env_retries" in changes:
+            value = int(changes["max_env_retries"])
+            target.max_error_retries = value
+            target.max_env_retries = value
+        if "retry_backoff_seconds" in changes:
+            target.retry_backoff_seconds = float(changes["retry_backoff_seconds"])
+        if "enable_self_check" in changes:
+            target.enable_self_check = bool(changes["enable_self_check"])
+
+    _apply_runtime(task)
+    notified_ids: list[int] = [int(task.id)]
+    # 若调整的是计划根（PLAN），同步传播到当前在途（PENDING/RUNNING）派生批次，
+    # 确保正在跑的轮次与后续派生轮次立即生效。
+    if _is_plan(task):
+        active_children = await _plan_inflight_tasks(db, task.id)
+        for child in active_children:
+            _apply_runtime(child)
+            notified_ids.append(int(child.id))
+
+    await db.commit()
+    await db.refresh(task)
+    for target_id in notified_ids:
+        scheduler.notify_runtime_config(target_id)
+        await scheduler.publish_status(target_id)
+    logger.info(
+        "运行态配置调整 task=%s propagated=%s operator=%s changes=%s",
+        task_id,
+        notified_ids,
+        operator,
+        changes,
+    )
+    return await _task_out(db, task)
+
+
+@router.post(
+    "/{task_id}/abort",
+    response_model=MessageResponse,
+    summary="终止任务",
+    dependencies=[Depends(require_permission("task:stop"))],
+)
+async def abort_task(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
+    task = await _get_task(db, task_id)
+    if _is_plan_root(task):
+        # 计划行或连续多轮链根：终止等同于“停止计划”，同时取消后续轮次，
+        # 避免出现“当前轮终止但链仍继续”的半停止状态。
+        await stop_plan(task_id, db)
+        return MessageResponse(message="计划/链已停止，当前批次已终止")
+    if task.status not in {TaskStatus.PENDING, TaskStatus.RUNNING}:
+        raise ConflictError("任务已结束，无需终止")
+    await scheduler.abort(task_id)
+    return MessageResponse(message="终止指令已下发")
+
+
+@router.post(
+    "/{task_id}/stop-plan",
+    response_model=TaskOut,
+    summary="停止计划",
+    dependencies=[Depends(require_permission("task:stop"))],
+)
+async def stop_plan(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
+    """停止计划：终止当前批次，并取消后续触发/剩余轮次。
+
+    计划行或链根会被标记为停止；所有在途（PENDING/RUNNING）派生批次
+    都会下发终止指令，避免出现“计划已停止但批次仍在跑”的矛盾。
+    """
+    task = await _get_task(db, task_id)
+    # 与派发共用行锁：先锁计划行，再读在途批次，避免停止与派发交叉。
+    task = await db.scalar(
+        select(BatchTask)
+        .where(BatchTask.id == task.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if task is None:
+        raise NotFoundError("批量任务不存在")
+    if not _is_plan_root(task):
+        raise ConflictError("当前任务不是计划任务，请在任务运行中使用终止")
+
+    inflight_before = await _plan_inflight_tasks(db, task.id)
+    if not task.schedule_active and task.status == TaskStatus.ABORTED and not inflight_before:
+        raise ConflictError("计划已停止")
+    if (
+        task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}
+        and not task.schedule_active
+        and not inflight_before
+    ):
+        raise ConflictError("计划已结束，无需停止")
+
+    # 先持久化关闭 schedule_active 再查在途批次，避免查完与提交之间新派生出下一轮漏停
+    task.schedule_active = False
+    task.next_run_at = None
+    if task.status == TaskStatus.SCHEDULED:
+        task.status = TaskStatus.ABORTED
+        task.control_state = ControlState.ABORTED.value
+        task.finished_at = now()
+    elif task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}:
+        # 计划行本身已完成/异常、链或派生批次仍在跑：保留历史状态，标记链已停止。
+        task.control_state = ControlState.ABORTED.value
+    # 周期多轮计划停止时，将所有尚未派生子轮的尾部轮次（含在途/失败/已终止/刚完成）
+    # 截断到当前 round_index，既不破坏已有子轮的历史轮次元数据，也杜绝重新启用周期
+    # 计划后复活已停止的历史轮次链（P1-2）。
+    if (
+        str(task.schedule_type) in {TaskScheduleType.DAILY.value, TaskScheduleType.WEEKLY.value}
+        and max(1, int(task.repeat_rounds or 1)) > 1
+    ):
+        child_alias = aliased(BatchTask)
+        has_child = exists(
+            select(child_alias.id).where(child_alias.round_prev_id == BatchTask.id)
+        )
+        incomplete_tail_rounds = (
+            await db.execute(
+                select(BatchTask).where(
+                    BatchTask.schedule_source_id == task.id,
+                    BatchTask.repeat_rounds > BatchTask.round_index,
+                    ~has_child,
+                )
+            )
+        ).scalars().all()
+        for rd in incomplete_tail_rounds:
+            rd.repeat_rounds = max(1, int(rd.round_index or 1))
+    await db.commit()
+    await control_store.set_state(task.id, str(task.control_state))
+    await scheduler.publish_status(task.id)
+
+    # D1：停止计划级联终止当前/待执行的批次（含 RUN 链根自身）。
+    inflight = await _plan_inflight_tasks(db, task.id)
+    for run in inflight:
+        try:
+            await scheduler.abort(run.id)
+        except Exception:
+            logger.exception("停止计划时终止派生批次失败 task=%s plan=%s", run.id, task.id)
+
+    await db.refresh(task)
+    return await _task_out(db, task)
+
+
+@router.post(
+    "/{task_id}/retry-failed",
+    response_model=MessageResponse,
+    summary="失败用例断点重跑",
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def retry_failed(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("计划配置行不支持失败重跑，请在其历次执行中选择批次")
+    if task.status not in {
+        TaskStatus.COMPLETED,
+        TaskStatus.ABORTED,
+        TaskStatus.FAILED,
+    }:
+        raise ConflictError("仅已结束/已终止/异常结束的任务支持失败重跑")
+    if scheduler.is_running(task_id):
+        raise ConflictError("任务正在运行，无法发起重跑")
+    latest = await _latest_by_case(db, task_id)
+    targets: list[int] = []
+    for case_id in task.case_ids or []:
+        record = latest.get(int(case_id))
+        # 没跑过、卡在执行中，以及失败/异常/熔断/已终止的用例都纳入重跑。
+        if (
+            record is None
+            or record.status in {"RUNNING", "PENDING", "QUEUED"}
+            or record.status in RETRYABLE_STATUSES
+        ):
+            targets.append(int(case_id))
+    if not targets:
+        raise ConflictError("没有可重跑的失败/异常用例")
+    # 不在此处预写 RUNNING：状态翻转统一由调度器 worker 执行。若先落库再
+    # start，并发终止会落在两者之间（终止端点看到 RUNNING 会放行，而 worker
+    # 只拦 ABORTING），导致终止意图丢失、任务照跑；交由 worker 翻转后，
+    # 终止端点对「已结束任务」的守卫在所有时序下都成立。
+    if not await request_task_start(task_id, retry_failed=True):
+        raise ConflictError("任务已在运行中")
+    return MessageResponse(
+        message=f"已提交 {len(targets)} 条失败/未完成用例的重跑（按用例取最新一次）"
+    )
+
+
+@router.post(
+    "/{task_id}/continue-rounds",
+    response_model=TaskOut,
+    summary="跳过失败轮，继续剩余轮次",
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def continue_rounds(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
+    """用户显式跳过一次 FAILED 轮，派生并启动后续轮次。
+
+    失败轮的结果保留，不重跑；这是 D3 的“默认失败即停 + 显式继续”动作。
+    """
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("请选择失败的具体执行轮次再继续剩余轮次")
+    if task.status != TaskStatus.FAILED:
+        raise ConflictError("只有 FAILED 轮次支持跳过并继续剩余轮次")
+    if max(1, int(task.round_index or 1)) >= max(1, int(task.repeat_rounds or 1)):
+        raise ConflictError("已经是最后一轮，没有剩余轮次")
+    run_id = await scheduler.continue_failed_round(task_id)
+    if run_id is None:
+        raise ConflictError("无法继续剩余轮次，请检查计划是否已停止")
+    run = await _get_task(db, run_id)
+    return await _task_out(db, run)
+
+
+@router.post(
+    "/{task_id}/resume",
+    response_model=MessageResponse,
+    summary="续做未完成用例",
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def resume_task(task_id: int, db: AsyncSession = Depends(get_db)) -> MessageResponse:
+    """终止或异常结束后，从未完成处继续执行。
+
+    与「失败重跑」的区别：续做只补跑未执行 / 执行中 / 被终止的用例，
+    已有最终判定的用例（含失败）保持原结果，不会被重新执行。
+    """
+    task = await _get_task(db, task_id)
+    if not _is_run(task):
+        raise ConflictError("计划配置行不支持整体续做，请在其历次执行中选择批次续做")
+    if scheduler.is_running(task_id):
+        raise ConflictError("任务正在运行，无法发起续做")
+    if task.status not in {TaskStatus.ABORTED, TaskStatus.FAILED}:
+        raise ConflictError("仅已终止或异常结束的任务支持续做")
+    unfinished = await _unfinished_case_ids(db, task)
+    if not unfinished:
+        raise ConflictError(
+            "所有用例都已有最终结果，无需续做；如需重跑失败用例请使用「失败重跑」"
+        )
+    # 同「失败重跑」：不预写 RUNNING，由 worker 统一翻转，保证并发终止意图不丢。
+    if not await request_task_start(task_id, resume=True):
+        raise ConflictError("任务已在运行中")
+    return MessageResponse(
+        message=(
+            f"已续做 {len(unfinished)} 条未完成用例，"
+            "已完成/已判定的用例结果保持不变"
+        )
+    )
+
+
+@router.get(
+    "/{task_id}/retry-candidates",
+    response_model=TaskRetryCandidates,
+    summary="可重试用例（按状态分组）",
+)
+async def retry_candidates(
+    task_id: int, db: AsyncSession = Depends(get_db)
+) -> TaskRetryCandidates:
+    """汇总当前批次中可单用例重试的条目，供前端「按状态勾选」。"""
+    task = await _get_task(db, task_id)
+    latest = await _latest_by_case(db, task_id)
+    retrying = set(await scheduler.retrying_case_ids_db(task_id, db=db))
+    buckets: dict[str, list[int]] = {}
+    for raw in task.case_ids or []:
+        case_id = int(raw)
+        record = latest.get(case_id)
+        if record is None or case_id in retrying:
+            continue
+        if record.status not in RETRYABLE_STATUSES:
+            continue
+        buckets.setdefault(str(record.status), []).append(case_id)
+    groups = [
+        RetryCandidateGroup(status=status, case_ids=buckets[status])
+        for status in RETRY_STATUS_ORDER
+        if buckets.get(status)
+    ]
+    # 兜底：新增状态未列入排序时也要出现在结果里，避免「有候选但勾不到」。
+    for status, case_ids in buckets.items():
+        if status not in RETRY_STATUS_ORDER:
+            groups.append(RetryCandidateGroup(status=status, case_ids=case_ids))
+    return TaskRetryCandidates(
+        groups=groups,
+        total=sum(len(case_ids) for case_ids in buckets.values()),
+        retrying_cases=sorted(retrying),
+    )
+
+
+@router.post(
+    "/{task_id}/cases/retry",
+    response_model=CaseRetryResult,
+    summary="批量重试指定用例",
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def retry_cases(
+    task_id: int,
+    payload: CaseRetryRequest,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> CaseRetryResult:
+    """批量提交单用例重试，由调度器按提交顺序排队执行。
+
+    只有最近一次执行处于失败/异常类状态的用例会被受理；不符合条件的用例
+    在 ``skipped`` 中返回原因，不影响同批其他用例。
+    """
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("计划配置行不支持单用例重试，请在其历次执行中选择批次操作")
+    if scheduler.is_batch_running(task_id):
+        raise ConflictError("任务正在运行，无法发起单用例重试")
+    retrying = set(await scheduler.retrying_case_ids_db(task_id, db=db))
+    if str(task.status) not in {
+        TaskStatus.COMPLETED.value,
+        TaskStatus.ABORTED.value,
+        TaskStatus.FAILED.value,
+    } and not (str(task.status) == TaskStatus.RUNNING.value and retrying):
+        raise ConflictError("仅已结束/已终止/异常结束或重试排队中的任务支持单用例重试")
+    task_case_ids = {int(item) for item in (task.case_ids or [])}
+    latest = await _latest_by_case(db, task_id)
+    candidates: list[int] = []
+    skipped: list[CaseRetrySkipped] = []
+    for case_id in dict.fromkeys(int(item) for item in payload.case_ids):
+        reason = _case_retry_skip_reason(task_case_ids, latest, retrying, case_id)
+        if reason is not None:
+            skipped.append(CaseRetrySkipped(case_id=case_id, reason=reason))
+            continue
+        candidates.append(case_id)
+
+    accepted = (
+        await scheduler.retry_cases(task_id, candidates, requested_by=operator)
+        if candidates
+        else []
+    )
+    accepted_set = set(accepted)
+    for case_id in candidates:
+        if case_id not in accepted_set:
+            skipped.append(
+                CaseRetrySkipped(
+                    case_id=case_id,
+                    reason="任务正在运行或已终止，无法发起单用例重试",
+                )
+            )
+    if not accepted:
+        reason = skipped[0].reason if skipped else "没有可重试的用例"
+        raise ConflictError(reason)
+    suffix = f"，跳过 {len(skipped)} 条不符合重试条件的用例" if skipped else ""
+    return CaseRetryResult(
+        accepted=accepted,
+        skipped=skipped,
+        retrying_cases=await scheduler.retrying_case_ids_db(task_id, db=db),
+        message=f"已提交 {len(accepted)} 条用例重试{suffix}",
+    )
+
+
+@router.post(
+    "/{task_id}/cases/{case_id}/retry",
+    response_model=MessageResponse,
+    summary="批次内单用例重试",
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def retry_case(
+    task_id: int,
+    case_id: int,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> MessageResponse:
+    """在当前批次内单独重跑一条用例，作为该用例的最新一次尝试。
+
+    用于自动重试后仍异常、但仍希望每个用例都有最终状态的场景。
+    整批执行期间不允许提交；多条单用例重试可连续提交，由调度器排队顺序执行。
+    仅当该用例最近一次执行为失败/异常类状态时允许。
+    """
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("计划配置行不支持单用例重试，请在其历次执行中选择批次操作")
+    if scheduler.is_batch_running(task_id):
+        raise ConflictError("任务正在运行，无法发起单用例重试")
+    if int(case_id) not in {int(item) for item in (task.case_ids or [])}:
+        raise NotFoundError("该用例不在当前批次中")
+    retrying = set(await scheduler.retrying_case_ids_db(task_id, db=db))
+    if str(task.status) not in {
+        TaskStatus.COMPLETED.value,
+        TaskStatus.ABORTED.value,
+        TaskStatus.FAILED.value,
+    } and not (str(task.status) == TaskStatus.RUNNING.value and retrying):
+        raise ConflictError("仅已结束/已终止/异常结束或重试排队中的任务支持单用例重试")
+    if int(case_id) in retrying:
+        raise ConflictError("该用例已提交重试，请等待执行完成")
+    # 只需要最新一次的状态判定；整行加载会附带 selectin 拉取
+    # turns/judges 大 JSON，且该查询可走 ix_execution_task_case 索引。
+    latest_status = await db.scalar(
+        select(ExecutionRecord.status)
+        .where(
+            ExecutionRecord.task_id == task_id,
+            ExecutionRecord.case_id == case_id,
+        )
+        .order_by(ExecutionRecord.id.desc())
+        .limit(1)
+    )
+    if latest_status is None:
+        raise NotFoundError("该用例在当前批次尚无执行记录")
+    if latest_status in {"RUNNING", "PENDING", "QUEUED"}:
+        raise ConflictError("该用例正在执行中，请稍后再试")
+    if latest_status not in RETRYABLE_STATUSES:
+        raise ConflictError("该用例最近一次执行不处于可重试状态")
+    if not await scheduler.retry_case(task_id, case_id, requested_by=operator):
+        raise ConflictError("任务正在运行或已终止，无法发起单用例重试")
+    return MessageResponse(message="已提交单用例重试，结果将实时更新")
+
+
+@router.get(
+    "/{task_id}/runs",
+    response_model=TaskRunsPage,
+    summary="周期计划历次执行",
+)
+async def list_task_runs(
+    task_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> TaskRunsPage:
+    """返回计划每次触发/每一轮的批量任务，并附带全量聚合统计。"""
+    task = await _get_task(db, task_id)
+    conditions = [BatchTask.schedule_source_id == task_id]
+    # 立即执行的多轮根任务：第 1 轮就是任务自身，需要一并纳入历次执行（排除子轮次）
+    if (
+        task.schedule_source_id is None
+        and max(1, int(task.repeat_rounds or 1)) > 1
+        and task.schedule_type == TaskScheduleType.IMMEDIATE.value
+        and task.started_at is not None
+    ):
+        conditions = [
+            or_(BatchTask.schedule_source_id == task_id, BatchTask.id == task_id)
+        ]
+
+    total = (
+        await db.execute(select(func.count()).select_from(BatchTask).where(*conditions))
+    ).scalar_one()
+    rows = (
+        (
+            await db.execute(
+                select(BatchTask)
+                .where(*conditions)
+                .order_by(BatchTask.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    # 与任务列表同口径：只查当前页轮次实际引用的环境。
+    env_ids = {item.environment_id for item in rows if item.environment_id}
+    env_names: dict[int, str] = {}
+    if env_ids:
+        env_names = {
+            int(env_id): str(name)
+            for env_id, name in (
+                await db.execute(
+                    select(Environment.id, Environment.name).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
+
+    status_rows = (
+        await db.execute(
+            select(
+                BatchTask.status,
+                func.count(),
+                func.coalesce(func.sum(BatchTask.pass_count), 0),
+                func.coalesce(func.sum(BatchTask.finished_cases), 0),
+                func.coalesce(func.sum(BatchTask.total_cases), 0),
+            )
+            .where(*conditions)
+            .group_by(BatchTask.status)
+        )
+    ).all()
+    summary = TaskRunSummary(total_runs=int(total))
+    for status, count, pass_count, finished_cases, total_cases in status_rows:
+        key = str(status).upper()
+        if key == "COMPLETED":
+            summary.completed += int(count)
+        elif key == "FAILED":
+            summary.failed += int(count)
+        elif key == "ABORTED":
+            summary.aborted += int(count)
+        elif key == "RUNNING":
+            summary.running += int(count)
+        elif key == "PENDING":
+            summary.pending += int(count)
+        summary.pass_count += int(pass_count)
+        summary.finished_cases += int(finished_cases)
+        summary.total_cases += int(total_cases)
+    if summary.finished_cases:
+        summary.pass_rate = round(
+            summary.pass_count / summary.finished_cases * 100, 2
+        )
+
+    status_counts = await _case_status_counts(db, list(rows))
+    retrying_map = await scheduler.retrying_case_ids_map_db(
+        db, [int(item.id) for item in rows]
+    )
+    return TaskRunsPage(
+        items=[
+            task_to_out(
+                item,
+                env_name=env_names.get(item.environment_id or 0),
+                unfinished_cases=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).unfinished,
+                retry_failed_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_failed,
+                retry_case_targets=status_counts.get(
+                    item.id, CaseStatusCounts(0, 0, 0)
+                ).retry_case,
+                retrying_cases=retrying_map.get(int(item.id), []),
+            )
+            for item in rows
+        ],
+        total=int(total),
+        page=page,
+        page_size=page_size,
+        summary=summary,
+    )
+
+
+@router.get("/{task_id}/metrics", response_model=TaskMetrics, summary="任务实时指标")
+async def task_metrics(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskMetrics:
+    task = await _get_task(db, task_id)
+    # 纯读端点：调度器在任务生命周期各阶段（启动 / 每用例完成 / 轮次结束 /
+    # 完成 / 中止）已把指标写入任务行；GET 只做现场聚合，不再写回，
+    # 避免轮询端点每次触发「全量聚合 + commit」的写放大。
+    return await compute_task_metrics(db, task)
+
+
+@router.get(
+    "/{task_id}/executions",
+    response_model=Page[CaseExecutionItem],
+    summary="任务执行明细",
+)
+async def task_executions(
+    task_id: int,
+    status: str | None = None,
+    keyword: str | None = None,
+    min_score: float | None = Query(default=None, ge=0, le=100, description="最低得分"),
+    max_score: float | None = Query(default=None, ge=0, le=100, description="最高得分"),
+    sort: str | None = Query(
+        default=None,
+        pattern="^(score_desc|score_asc|latency_desc|latency_asc)$",
+        description=(
+            "排序：score_desc 得分从高到低 / score_asc 得分从低到高 / "
+            "latency_desc 时延从高到低 / latency_asc 时延从低到高"
+        ),
+    ),
+    latest_per_case: bool = Query(
+        default=False, description="是否按用例只返回最新一次尝试（批量任务详情用）"
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> Page[CaseExecutionItem]:
+    await _get_task(db, task_id)
+    if min_score is not None and max_score is not None and min_score > max_score:
+        raise ValidationError("最低得分不能大于最高得分")
+    attempt_counts: dict[int, int] = {}
+
+    if latest_per_case:
+        latest_ids = (
+            select(func.max(ExecutionRecord.id).label("max_id"))
+            .where(ExecutionRecord.task_id == task_id)
+            .group_by(ExecutionRecord.case_id)
+            .subquery()
+        )
+        conditions = [ExecutionRecord.id.in_(select(latest_ids.c.max_id))]
+    else:
+        conditions = [ExecutionRecord.task_id == task_id]
+    if status:
+        conditions.append(ExecutionRecord.status == status)
+    keyword_filter = keyword_condition((TestCase.code, TestCase.name), keyword)
+    if keyword_filter is not None:
+        conditions.append(
+            ExecutionRecord.case_id.in_(select(TestCase.id).where(keyword_filter))
+        )
+    if min_score is not None:
+        conditions.append(ExecutionRecord.total_score >= min_score)
+    if max_score is not None:
+        conditions.append(ExecutionRecord.total_score <= max_score)
+
+    if sort == "score_desc":
+        order_by = [ExecutionRecord.total_score.desc().nulls_last(), ExecutionRecord.id.desc()]
+    elif sort == "score_asc":
+        order_by = [ExecutionRecord.total_score.asc().nulls_last(), ExecutionRecord.id.desc()]
+    elif sort == "latency_desc":
+        order_by = [ExecutionRecord.latency_ms.desc().nulls_last(), ExecutionRecord.id.desc()]
+    elif sort == "latency_asc":
+        order_by = [ExecutionRecord.latency_ms.asc().nulls_last(), ExecutionRecord.id.desc()]
+    else:
+        order_by = [ExecutionRecord.id.desc()]
+
+    total = (
+        await db.execute(select(func.count()).select_from(ExecutionRecord).where(*conditions))
+    ).scalar_one()
+    # 列表序列化只用标量列（见 EXECUTION_ITEM_COLUMNS），按列裁剪避免整行
+    # 加载 case_snapshot / judge_result 等大 JSON 列。
+    rows = (
+        await db.execute(
+            select(*EXECUTION_ITEM_COLUMNS)
+            .where(*conditions)
+            .order_by(*order_by)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+
+    if latest_per_case and rows:
+        count_rows = (
+            await db.execute(
+                select(ExecutionRecord.case_id, func.count())
+                .where(
+                    ExecutionRecord.task_id == task_id,
+                    ExecutionRecord.case_id.in_({record.case_id for record in rows}),
+                )
+                .group_by(ExecutionRecord.case_id)
+            )
+        ).all()
+        attempt_counts = {int(case_id): int(count) for case_id, count in count_rows}
+
+    # 只需要 code/name 两个标量；避免整行加载 TestCase 的大列。
+    case_map = {
+        int(case_id): (code, name)
+        for case_id, code, name in (
+            await db.execute(
+                select(TestCase.id, TestCase.code, TestCase.name).where(
+                    TestCase.id.in_({record.case_id for record in rows})
+                )
+            )
+        ).all()
+    }
+    items = [
+        CaseExecutionItem(
+            id=record.id,
+            task_id=record.task_id,
+            case_id=record.case_id,
+            case_code=case_map.get(record.case_id, (None, None))[0],
+            case_name=case_map.get(record.case_id, (None, None))[1],
+            source=record.source,
+            status=record.status,
+            attempt_no=record.attempt_no,
+            attempt_count=attempt_counts.get(record.case_id, 1),
+            error_kind=record.error_kind,
+            pass_flag=record.pass_flag,
+            total_score=record.total_score,
+            case_version=record.case_version,
+            turns_used=record.turns_used,
+            latency_ms=record.latency_ms,
+            ttft_ms=record.ttft_ms,
+            started_at=record.started_at,
+            finished_at=record.finished_at,
+            manual_issue_type=record.manual_issue_type,
+            manual_root_cause=record.manual_root_cause,
+            marked_at=record.marked_at,
+        )
+        for record in rows
+    ]
+    return Page[CaseExecutionItem](
+        items=items, total=int(total), page=page, page_size=page_size
+    )
+
+
+# ---------------------------------------------------------------- 结果导出
+def _snapshot_value(snapshot: dict[str, Any], key: str, fallback: Any = None) -> Any:
+    value = snapshot.get(key) if isinstance(snapshot, dict) else None
+    return fallback if value is None else value
+
+
+def _join_notes(value: Any) -> str | None:
+    if isinstance(value, list):
+        items = [str(item).strip() for item in value if item not in (None, "")]
+        return "；".join(items) or None
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _judge_notes(record: ExecutionRecord) -> str | None:
+    """优先取聚合裁决里的备注，缺失时回退到各裁判归因说明。"""
+    result = record.judge_result
+    if isinstance(result, dict):
+        notes: list[str] = []
+        for key in ("notes", "policy_notes"):
+            text = _join_notes(result.get(key))
+            if text:
+                notes.extend(item for item in text.split("；") if item)
+        if notes:
+            # 去重并保持原有顺序，避免 notes 与 policy_notes 重复。
+            return "；".join(dict.fromkeys(notes))
+    reasons = [
+        judge.reason.strip()
+        for judge in record.judges
+        if judge.reason and judge.reason.strip()
+    ]
+    return "；".join(reasons) or None
+
+
+def _turn_payload(turn: Any) -> dict[str, Any]:
+    return {
+        "turn": turn.turn_index,
+        "input_source": turn.input_source,
+        "query": turn.query,
+        "simulator_thought": turn.simulator_thought,
+        "simulator_status": turn.simulator_status,
+        "hidden_context_released": turn.hidden_context_released,
+        "rendered_prompt": turn.rendered_prompt,
+        "request_payload": turn.request_payload,
+        "response_raw": turn.response_raw,
+        "final_answer": turn.final_answer,
+        "session_id": turn.session_id,
+        "intent": turn.intent,
+        "generated_sql": turn.generated_sql,
+        "api_params": turn.api_params,
+        "raw_db_data": turn.raw_db_data,
+        "tool_calls": turn.tool_calls,
+        "evidence": turn.evidence,
+        "ttft_ms": turn.ttft_ms,
+        "latency_ms": turn.latency_ms,
+        "rule_check": turn.rule_check,
+        "simulator_prompt_tokens": turn.simulator_prompt_tokens,
+        "simulator_completion_tokens": turn.simulator_completion_tokens,
+        "created_at": format_datetime(turn.created_at),
+    }
+
+
+def _judge_payload(judge: Any) -> dict[str, Any]:
+    return {
+        "model_config_id": judge.model_config_id,
+        "model_name": judge.model_name,
+        "pass_flag": judge.pass_flag,
+        "total_score": judge.total_score,
+        "dimension_scores": judge.dimension_scores,
+        "error_tags": judge.error_tags,
+        "reason": judge.reason,
+        "judge_prompt": judge.judge_prompt,
+        "raw_response": judge.raw_response,
+        "prompt_tokens": judge.prompt_tokens,
+        "completion_tokens": judge.completion_tokens,
+        "created_at": format_datetime(judge.created_at),
+    }
+
+
+# 多轮 Excel 报表需要多工作表聚合，暂不做 write-only 流式；超过该行数直接引导 JSONL。
+ROUNDS_XLSX_MAX_ROWS = 50_000
+
+_HEAVY_RESULT_KEYS = (
+    "rule_result",
+    "judge_result",
+    "answer_grading",
+    "fact_results",
+    "diagnostics",
+    "judges",
+    "turns",
+    "case_snapshot",
+    "self_check_prompt",
+    "self_check_request",
+    "self_check_response",
+)
+
+_VERDICT_STATUSES = {
+    "PASS",
+    "FAIL",
+    "ERROR",
+    "ABORTED",
+    "MAX_TURNS_EXCEEDED",
+    "REPETITION_ABORT",
+    "RUNNING",
+    "PENDING",
+}
+_VERDICT_ALIASES = {
+    "lucky_pass": "lucky_pass",
+    "lucky-pass": "lucky_pass",
+    "lucky": "lucky_pass",
+}
+
+
+def parse_verdict_filter(value: str | None):
+    """解析 ``verdict=FAIL,ERROR,lucky_pass`` 并下推到 PG 窄表。"""
+    if value is None or not str(value).strip():
+        return None
+    conditions = []
+    unknown: list[str] = []
+    for token in str(value).split(","):
+        key = token.strip()
+        if not key:
+            continue
+        lowered = key.lower()
+        if lowered in _VERDICT_ALIASES:
+            conditions.append(ExecutionRecord.lucky_pass.is_(True))
+            continue
+        status = key.upper()
+        if status not in _VERDICT_STATUSES:
+            unknown.append(key)
+            continue
+        conditions.append(ExecutionRecord.status == status)
+    if unknown:
+        raise ValidationError(f"未知执行结论过滤值: {', '.join(sorted(unknown))}")
+    if not conditions:
+        return None
+    return conditions[0] if len(conditions) == 1 else or_(*conditions)
+
+
+async def _load_task_records(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+    verdict_condition: Any = None,
+) -> list[ExecutionRecord]:
+    if latest_per_case:
+        latest_ids = (
+            select(func.max(ExecutionRecord.id).label("max_id"))
+            .where(ExecutionRecord.task_id == task.id)
+            .group_by(ExecutionRecord.case_id)
+            .subquery()
+        )
+        condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
+    else:
+        condition = ExecutionRecord.task_id == task.id
+    if after_id:
+        condition = condition & (ExecutionRecord.id > after_id)
+    if verdict_condition is not None:
+        condition = condition & verdict_condition
+    query = (
+        select(ExecutionRecord)
+        .where(condition)
+        .order_by(ExecutionRecord.id.asc())
+    )
+    if limit:
+        query = query.limit(limit)
+    return list((await db.execute(query)).scalars().all())
+
+
+async def _collect_task_results(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+    compact: bool = False,
+    verdict: str | None = None,
+) -> list[dict[str, Any]]:
+    """收集批次执行结果，并整理成 Excel / JSONL 行数据。
+
+    ``after_id`` + ``limit`` 用于游标分页：调用方按 id 递增逐批拉取，
+    避免一次把整批执行记录（含轮次 / 裁判大 JSON）加载进内存。
+    ``verdict`` 先在 PG 窄表过滤目标执行，再回捞 .json.zst 冷数据。
+    """
+    verdict_condition = parse_verdict_filter(verdict)
+    records = await _load_task_records(
+        db,
+        task,
+        latest_per_case=latest_per_case,
+        after_id=after_id,
+        limit=limit,
+        verdict_condition=verdict_condition,
+    )
+    if not records:
+        return []
+    # 冷热分离透明读取：新执行的重字段在 .json.zst，旧执行回退内联列。
+    await hydrate_execution_records(db, records)
+    case_ids = {record.case_id for record in records}
+    case_map = {
+        case.id: case
+        for case in (
+            await db.execute(select(TestCase).where(TestCase.id.in_(case_ids)))
+        )
+        .scalars()
+        .all()
+    }
+    count_rows = (
+        await db.execute(
+            select(ExecutionRecord.case_id, func.count())
+            .where(
+                ExecutionRecord.task_id == task.id,
+                ExecutionRecord.case_id.in_(case_ids),
+            )
+            .group_by(ExecutionRecord.case_id)
+        )
+    ).all()
+    attempt_counts = {int(case_id): int(count) for case_id, count in count_rows}
+
+    env_ids = {record.environment_id for record in records if record.environment_id}
+    if task.environment_id:
+        env_ids.add(task.environment_id)
+    env_names: dict[int, str] = {}
+    if env_ids:
+        env_names = {
+            env_id: name
+            for env_id, name in (
+                await db.execute(
+                    select(Environment.id, Environment.name).where(
+                        Environment.id.in_(env_ids)
+                    )
+                )
+            ).all()
+        }
+
+    template_codes = {
+        str(record.self_check["template_code"])
+        for record in records
+        if isinstance(record.self_check, dict)
+        and record.self_check.get("template_code")
+    }
+    template_names: dict[str, str] = {}
+    if template_codes:
+        resolved_templates = await resolve_l2_map_by_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            template_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        template_names = {
+            str(code): str(template.name)
+            for code, template in resolved_templates.items()
+        }
+
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        snapshot = record.case_snapshot or {}
+        case = case_map.get(record.case_id)
+        tags = _snapshot_value(snapshot, "tags", case.tags if case else None)
+        final_answer = next(
+            (
+                turn.final_answer
+                for turn in reversed(record.turns)
+                if turn.final_answer not in (None, "")
+            ),
+            None,
+        )
+        env_id = record.environment_id or task.environment_id
+        self_check = record.self_check if isinstance(record.self_check, dict) else None
+        sc = self_check or {}
+        self_check_conclusion = (
+            sc.get("conclusion") or sc.get("skip_reason") or sc.get("error")
+        )
+        template_code = sc.get("template_code")
+        template_version = sc.get("template_version")
+        template_name = (
+            sc.get("template_name")
+            or template_names.get(str(template_code))
+            or ("用例自定义覆写" if template_code == "PROMPT_OVERRIDE" else template_code)
+        )
+        self_check_template = None
+        if template_name:
+            self_check_template = (
+                f"{template_name}@v{template_version}"
+                if template_version
+                else str(template_name)
+            )
+        self_check_notes = (
+            "；".join(str(note) for note in (sc.get("notes") or []) if str(note).strip())
+            or None
+        )
+        rows.append(
+            {
+                "execution_id": record.id,
+                "trace_uid": record.trace_uid,
+                "trace_expired": bool(getattr(record, "trace_expired", False)),
+                "case_id": record.case_id,
+                "case_version": record.case_version,
+                "case_code": _snapshot_value(snapshot, "code", case.code if case else None),
+                "case_name": _snapshot_value(snapshot, "name", case.name if case else None),
+                "case_type": case_type_label(
+                    _snapshot_value(snapshot, "case_type", case.case_type if case else None)
+                ),
+                "priority": _snapshot_value(
+                    snapshot, "priority", case.priority if case else None
+                ),
+                "case_status": case_status_label(
+                    _snapshot_value(snapshot, "status", case.status if case else None)
+                ),
+                "tags": ",".join(tags) if isinstance(tags, list) else tags,
+                "owner": _snapshot_value(snapshot, "owner", case.owner if case else None),
+                "dataset_version": _snapshot_value(
+                    snapshot, "dataset_version", case.dataset_version if case else None
+                ),
+                "snapshot_id": _snapshot_value(
+                    snapshot, "snapshot_id", case.snapshot_id if case else None
+                ),
+                "as_of": _snapshot_value(snapshot, "as_of", record.as_of),
+                "grading_mode": grading_mode_label(
+                    record.grading_mode or _snapshot_value(snapshot, "grading_mode")
+                ),
+                "input_type": input_type_label(_snapshot_value(snapshot, "input_type")),
+                "risk_level": risk_level_label(_snapshot_value(snapshot, "risk_level")),
+                "review_status": review_status_label(
+                    _snapshot_value(snapshot, "review_status")
+                ),
+                "expected_answer": _snapshot_value(
+                    snapshot, "expected_answer", case.expected_answer if case else None
+                ),
+                "description": _snapshot_value(
+                    snapshot, "description", case.description if case else None
+                ),
+                "query": _snapshot_value(snapshot, "query", case.query if case else None),
+                "user_goal": _snapshot_value(
+                    snapshot, "user_goal", case.user_goal if case else None
+                ),
+                "source": source_label(record.source),
+                "status": status_label(record.status),
+                "status_code": record.status,
+                "pass_flag": bool_text(record.pass_flag),
+                "total_score": record.total_score,
+                "termination_status": status_label(record.termination_status),
+                "attempt_no": record.attempt_no,
+                "attempt_count": attempt_counts.get(record.case_id, 1),
+                "error_kind": error_kind_label(record.error_kind),
+                "root_cause": root_cause_label(record.root_cause),
+                "manual_issue_type": manual_issue_type_label(record.manual_issue_type),
+                "manual_root_cause": record.manual_root_cause,
+                "manual_note": record.manual_note,
+                "marked_by": record.marked_by,
+                "marked_at": format_datetime(record.marked_at),
+                "lucky_pass": bool_text(record.lucky_pass),
+                "turns_used": record.turns_used,
+                "max_turns": record.max_turns,
+                "latency_ms": record.latency_ms,
+                "ttft_ms": record.ttft_ms,
+                "simulator_tokens": record.simulator_tokens,
+                "judge_tokens": record.judge_tokens,
+                "total_tokens": int(record.simulator_tokens or 0)
+                + int(record.judge_tokens or 0),
+                "simulator_template_version": record.simulator_template_version,
+                "judge_template_version": record.judge_template_version,
+                "grader_version": record.grader_version,
+                "environment_id": env_id,
+                "environment_name": env_names.get(env_id or 0),
+                "started_at": format_datetime(record.started_at),
+                "finished_at": format_datetime(record.finished_at),
+                "error_message": record.error_message,
+                "judge_notes": _judge_notes(record),
+                "final_answer": final_answer,
+                "self_check_status": self_check_status_label(
+                    str(sc.get("status")) if sc.get("status") else None
+                ),
+                # 内部统计用原始状态码（不单独导出为列）
+                "self_check_status_code": (
+                    str(sc.get("status")) if sc.get("status") else None
+                ),
+                "self_check_trigger": sc.get("trigger"),
+                "self_check_skip_reason": sc.get("skip_reason"),
+                "self_check_conclusion": self_check_conclusion,
+                "self_check_session_id": sc.get("session_id"),
+                "self_check_template": self_check_template,
+                "self_check_latency_ms": sc.get("latency_ms"),
+                "self_check_performed_at": sc.get("performed_at"),
+                "self_check_error": sc.get("error"),
+                "self_check_notes": self_check_notes,
+                "self_check_prompt": sc.get("prompt"),
+                "self_check_request": sc.get("request_payload"),
+                "self_check_response": sc.get("response_raw"),
+                "rule_result": record.rule_result,
+                "judge_result": record.judge_result,
+                "answer_grading": record.answer_grading,
+                "fact_results": record.fact_results,
+                "diagnostics": record.diagnostics,
+                "judges": [_judge_payload(judge) for judge in record.judges],
+                "turns": [_turn_payload(turn) for turn in record.turns],
+                "case_snapshot": snapshot,
+            }
+        )
+    # 追加人读派生字段（裁判结论 / 事实命中 / 诊断摘要 / 建议排查方向等），
+    # Excel 问题清单与多轮报表共用；JSONL 一并保留。
+    rows = enrich_result_rows(rows, borderline_score=settings.report_borderline_score)
+    if compact:
+        # 多轮聚合只依赖派生字段与少量标量；丢弃轮次 / 裁判 / 快照等大 JSON，
+        # 避免跨轮报表把所有原文一次留在内存。
+        for row in rows:
+            for key in _HEAVY_RESULT_KEYS:
+                row.pop(key, None)
+    return rows
+
+
+async def iter_task_result_rows(
+    db: AsyncSession | None,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    batch_size: int = 500,
+    compact: bool = False,
+    verdict: str | None = None,
+):
+    """按 id 游标分批产出任务结果行，供 JSONL / Excel 流式导出使用。
+
+    ``db is None`` 时每批使用独立的短生命周期 ``SessionLocal``，避免 HTTP 流式下载
+    期间长时间占用请求级数据库连接与事务。
+    """
+    after_id = 0
+    while True:
+        if db is None:
+            async with SessionLocal() as batch_db:
+                rows = await _collect_task_results(
+                    batch_db,
+                    task,
+                    latest_per_case=latest_per_case,
+                    after_id=after_id,
+                    limit=batch_size,
+                    compact=compact,
+                    verdict=verdict,
+                )
+        else:
+            rows = await _collect_task_results(
+                db,
+                task,
+                latest_per_case=latest_per_case,
+                after_id=after_id,
+                limit=batch_size,
+                compact=compact,
+                verdict=verdict,
+            )
+        if not rows:
+            return
+        for row in rows:
+            yield row
+        after_id = int(rows[-1]["execution_id"])
+        if len(rows) < batch_size:
+            return
+
+
+def _safe_filename_part(value: str | None) -> str:
+    text = (value or "task").strip()
+    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", text).strip("._")
+    return safe or "task"
+
+
+async def _case_history_rates(
+    db: AsyncSession, case_ids: set[int], *, limit: int
+) -> dict[int, str]:
+    """「近 N 次通过率(全库)」：该用例在所有任务中的最近 N 次执行通过率。"""
+    if not case_ids:
+        return {}
+    # row_number 窗口下推「每用例近 N 次」：此前把全库历史拉进 Python 再截断，
+    # execution_record 是增长最快的表，导出大任务时会线性放大。
+    # 结果只按通过次数/条数聚合，与行序无关，行为与原实现一致。
+    ranked = (
+        select(
+            ExecutionRecord.case_id.label("case_id"),
+            ExecutionRecord.pass_flag.label("pass_flag"),
+            func.row_number()
+            .over(
+                partition_by=ExecutionRecord.case_id,
+                order_by=ExecutionRecord.id.desc(),
+            )
+            .label("rn"),
+        )
+        .where(
+            ExecutionRecord.case_id.in_(case_ids),
+            ExecutionRecord.source != ExecutionSource.SANDBOX,
+            ExecutionRecord.pass_flag.is_not(None),
+        )
+        .subquery()
+    )
+    rows = (
+        await db.execute(
+            select(ranked.c.case_id, ranked.c.pass_flag).where(ranked.c.rn <= limit)
+        )
+    ).all()
+    counts: dict[int, list[bool]] = {}
+    for case_id, pass_flag in rows:
+        counts.setdefault(int(case_id), []).append(bool(pass_flag))
+    return {
+        case_id: f"{sum(history) / len(history) * 100:.0f}%（{sum(history)}/{len(history)}）"
+        for case_id, history in counts.items()
+    }
+
+
+def _is_multi_round_root(task: BatchTask) -> bool:
+    """立即执行的连续多轮任务：根本身就是第 1 轮。"""
+    return (
+        task.schedule_type == TaskScheduleType.IMMEDIATE.value
+        and max(1, int(task.repeat_rounds or 1)) > 1
+        and task.started_at is not None
+    )
+
+
+def _round_conditions(root: BatchTask) -> list:
+    """计划根下的全部轮次批次条件（含立即多轮根本身）。"""
+    if _is_multi_round_root(root):
+        return [or_(BatchTask.schedule_source_id == root.id, BatchTask.id == root.id)]
+    return [BatchTask.schedule_source_id == root.id]
+
+
+@router.get(
+    "/{task_id}/failure-summary",
+    summary="批次失败聚合摘要（面向分析 Agent 的轻量入口）",
+)
+async def task_failure_summary(
+    task_id: int,
+    latest_per_case: bool = Query(
+        default=True, description="是否按用例只统计最新一次尝试"
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只返回聚合计数，不加载轮次 / 原始报文，供 MCP 两段式分析先查摘要。"""
+    task = await _get_task(db, task_id)
+    if latest_per_case:
+        latest_ids = (
+            select(func.max(ExecutionRecord.id).label("max_id"))
+            .where(ExecutionRecord.task_id == task.id)
+            .group_by(ExecutionRecord.case_id)
+            .subquery()
+        )
+        base_condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
+    else:
+        base_condition = ExecutionRecord.task_id == task.id
+
+    total_row = (
+        await db.execute(
+            select(
+                func.count(ExecutionRecord.id).label("total"),
+                func.count(ExecutionRecord.pass_flag).label("measured"),
+                func.sum(
+                    case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)
+                ).label("passed"),
+                func.sum(
+                    case((ExecutionRecord.pass_flag.is_(False), 1), else_=0)
+                ).label("failed"),
+                func.sum(
+                    case((ExecutionRecord.lucky_pass.is_(True), 1), else_=0)
+                ).label("lucky_pass"),
+            ).where(base_condition)
+        )
+    ).one()
+
+    async def _group_counts(column: Any) -> dict[str, int]:
+        rows = (
+            await db.execute(
+                select(column, func.count(ExecutionRecord.id))
+                .where(base_condition, ExecutionRecord.pass_flag.is_(False))
+                .group_by(column)
+                .order_by(func.count(ExecutionRecord.id).desc())
+            )
+        ).all()
+        return {str(value or "UNKNOWN"): int(count) for value, count in rows}
+
+    top_rows = (
+        await db.execute(
+            select(
+                ExecutionRecord.case_id,
+                TestCase.code,
+                TestCase.name,
+                func.count(ExecutionRecord.id).label("failures"),
+            )
+            .join(TestCase, TestCase.id == ExecutionRecord.case_id)
+            .where(base_condition, ExecutionRecord.pass_flag.is_(False))
+            .group_by(ExecutionRecord.case_id, TestCase.code, TestCase.name)
+            .order_by(func.count(ExecutionRecord.id).desc())
+            .limit(10)
+        )
+    ).all()
+
+    total = int(total_row.total or 0)
+    measured = int(total_row.measured or 0)
+    passed = int(total_row.passed or 0)
+    return {
+        "task_id": task.id,
+        "task_code": task.code,
+        "task_name": task.name,
+        "latest_per_case": latest_per_case,
+        "total": total,
+        "measured": measured,
+        "passed": passed,
+        "failed": int(total_row.failed or 0),
+        "lucky_pass": int(total_row.lucky_pass or 0),
+        "pass_rate": round(passed / measured * 100, 2) if measured else None,
+        "status_counts": await _group_counts(ExecutionRecord.status),
+        "error_kind_counts": await _group_counts(ExecutionRecord.error_kind),
+        "root_cause_counts": await _group_counts(ExecutionRecord.root_cause),
+        "top_failed_cases": [
+            {
+                "case_id": int(row.case_id),
+                "case_code": row.code,
+                "case_name": row.name,
+                "failures": int(row.failures or 0),
+            }
+            for row in top_rows
+        ],
+    }
+
+
+@router.get(
+    "/{task_id}/export",
+    summary="导出本次批量执行结果（Excel / JSONL）",
+    dependencies=[Depends(require_permission("task:export"))],
+)
+async def export_task_results(
+    task_id: int,
+    latest_per_case: bool = Query(
+        default=True, description="是否按用例只导出最新一次尝试（false 导出全部尝试）"
+    ),
+    format: Literal["xlsx", "jsonl"] = Query(
+        default="xlsx",
+        description=(
+            "导出格式：xlsx 受 Excel 单元格 32767 字符上限约束会截断超长字段；"
+            "jsonl 不截断，完整保留轮次轨迹等大字段"
+        ),
+    ),
+    include_raw: bool = Query(
+        default=False,
+        description="xlsx 是否附加「原始明细」页（完整字段 + JSON，含超长文本）",
+    ),
+    compress: Literal["none", "gzip"] = Query(
+        default="none",
+        description="JSONL 是否边产出边 gzip 压缩（内存恒定，返回 .jsonl.gz）",
+    ),
+    verdict: str | None = Query(
+        default=None,
+        description="逗号分隔过滤执行结论，如 FAIL,ERROR 或 lucky_pass",
+    ),
+    include: str | None = Query(
+        default=None,
+        description=(
+            "JSONL 按模块裁剪：summary,turns,tools,judge,raw；"
+            "默认 summary,turns,tools,judge（不含原始 SSE 帧）"
+        ),
+    ),
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> Response:
+    if compress == "gzip" and format != "jsonl":
+        raise ValidationError("仅 JSONL 导出支持 gzip 压缩")
+    try:
+        include_modules = parse_include_modules(include)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    task = await _get_task(db, task_id)
+    metrics = await compute_task_metrics(db, task)
+    exported_at = now()
+    scope_label = (
+        "用例最新（每用例只保留最新一次尝试）"
+        if latest_per_case
+        else "全部尝试（含失败重跑）"
+    )
+    environment_name = await _env_name(db, task.environment_id)
+    row_count = await _count_task_results(
+        db, task, latest_per_case=latest_per_case, verdict=verdict
+    )
+    filename_part = (
+        f"task_{_safe_filename_part(task.code)}_results_"
+        f"{exported_at:%Y%m%d_%H%M%S}"
+    )
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename_part}.jsonl"',
+        "Access-Control-Expose-Headers": "Content-Disposition",
+    }
+    if format == "jsonl":
+        # 剥离 ORM 快照并提前释放请求级事务，流式下载期间每批使用短生命周期连接。
+        db.expunge_all()
+        await db.rollback()
+        lines = iter_task_results_jsonl(
+            task,
+            metrics,
+            iter_task_result_rows(
+                None,
+                task,
+                latest_per_case=latest_per_case,
+                verdict=verdict,
+            ),
+            environment_name=environment_name,
+            scope_label=scope_label,
+            exported_by=operator,
+            exported_at=exported_at,
+            row_count=row_count,
+            include=include_modules,
+        )
+        suffix = ".jsonl.gz" if compress == "gzip" else ".jsonl"
+        headers["Content-Disposition"] = (
+            f'attachment; filename="{filename_part}{suffix}"'
+        )
+        body = gzip_jsonl_stream(lines) if compress == "gzip" else lines
+        return StreamingResponse(
+            body,
+            media_type=(
+                "application/gzip"
+                if compress == "gzip"
+                else "application/x-ndjson; charset=utf-8"
+            ),
+            headers=headers,
+        )
+
+    # XLSX 同样不先收集全量行：write-only 逐批写临时文件，响应再流式回传。
+    history_rates = await _case_history_rates(
+        db,
+        {int(case_id) for case_id in (task.case_ids or [])},
+        limit=settings.report_near_history_count,
+    )
+    # 释放请求级数据库事务，write_task_results_workbook 内部按游标短会话分批拉取，
+    # 避免长时间 Excel 生成占用连接池。
+    db.expunge_all()
+    await db.rollback()
+    fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    try:
+        await write_task_results_workbook(
+            temp_path,
+            task,
+            metrics,
+            iter_task_result_rows(
+                None, task, latest_per_case=latest_per_case, verdict=verdict
+            ),
+            environment_name=environment_name,
+            scope_label=scope_label,
+            exported_by=operator,
+            exported_at=exported_at,
+            include_raw=include_raw,
+            total_rows=row_count,
+            borderline_score=settings.report_borderline_score,
+            history_rates=history_rates,
+            base_url=settings.report_base_url,
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
+        raise
+    return FileResponse(
+        temp_path,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=f"{filename_part}.xlsx",
+        headers={"Access-Control-Expose-Headers": "Content-Disposition"},
+        background=BackgroundTask(os.unlink, temp_path),
+    )
+
+
+async def _resolve_plan_rounds(
+    db: AsyncSession, task: BatchTask, *, round_scope: str
+) -> tuple[BatchTask, list[BatchTask]]:
+    """解析计划根与轮次链；round_scope=latest 只取最近一次触发的链。"""
+    root = task if task.schedule_source_id is None else await _get_task(
+        db, task.schedule_source_id
+    )
+    rounds = (
+        (
+            await db.execute(
+                select(BatchTask)
+                .where(*_round_conditions(root))
+                .order_by(BatchTask.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not rounds:
+        raise ValidationError("该计划暂无执行结果，无法导出多轮报表")
+    rounds = [item for item in rounds if item.started_at is not None or item.id == root.id]
+    if not rounds:
+        raise ValidationError("该计划暂无已执行的轮次，无法导出多轮报表")
+    if round_scope != "all" and len(rounds) > 1:
+        # 按 round_prev_id 分链：无前轮的为链头，取最近触发的一条链。
+        by_id = {item.id: item for item in rounds}
+        chains: dict[int, list[BatchTask]] = {}
+        for item in rounds:
+            head = item
+            visited = set()
+            while head.round_prev_id is not None and head.round_prev_id in by_id:
+                if head.id in visited:
+                    break
+                visited.add(head.id)
+                head = by_id[head.round_prev_id]
+            chains.setdefault(head.id, []).append(item)
+        latest_chain = max(
+            chains.values(),
+            key=lambda chain: max(
+                (item.started_at or item.created_at) for item in chain
+            ),
+        )
+        rounds = sorted(latest_chain, key=lambda item: item.id)
+    return root, rounds
+
+
+async def _count_task_results(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    verdict: str | None = None,
+) -> int:
+    """按 _collect_task_results 同一口径统计批次导出行数（只计数，不加载行）。"""
+    if latest_per_case:
+        latest_ids = (
+            select(func.max(ExecutionRecord.id).label("max_id"))
+            .where(ExecutionRecord.task_id == task.id)
+            .group_by(ExecutionRecord.case_id)
+            .subquery()
+        )
+        condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
+    else:
+        condition = ExecutionRecord.task_id == task.id
+    verdict_condition = parse_verdict_filter(verdict)
+    if verdict_condition is not None:
+        condition = condition & verdict_condition
+    return int(
+        await db.scalar(
+            select(func.count()).select_from(ExecutionRecord).where(condition)
+        )
+    )
+
+
+@router.get(
+    "/{task_id}/export/rounds",
+    summary="导出计划多轮次执行报表（Excel / JSONL）",
+    dependencies=[Depends(require_permission("task:export"))],
+)
+async def export_task_rounds(
+    task_id: int,
+    format: Literal["xlsx", "jsonl"] = Query(
+        default="xlsx",
+        description="xlsx=人读报表（概览/轮次对比/问题清单/稳定性/明细/口径说明）；jsonl=程序消费完整数据",
+    ),
+    round_scope: Literal["latest", "all"] = Query(
+        default="latest",
+        description="latest=最近一次轮次链；all=计划下全部历次执行（按轮次链分组）",
+    ),
+    include_raw: bool = Query(
+        default=False,
+        description="xlsx 是否附加「原始明细」页（完整字段 + JSON，文件显著变大）",
+    ),
+    include_attempts: bool = Query(
+        default=False,
+        description="是否展开失败重跑的每次尝试（默认每轮每用例取最新一次尝试）",
+    ),
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> Response:
+    """跨轮聚合报表：轮次对比、用例稳定性、跨轮问题清单与多轮明细。"""
+    task = await _get_task(db, task_id)
+    root, rounds = await _resolve_plan_rounds(db, task, round_scope=round_scope)
+
+    # 行数上限校验前移到全量加载之前：超限任务不再先把整批执行记录
+    # （含轮次轨迹大 JSON）拉进内存后才报错。
+    total_estimate = 0
+    for item in rounds:
+        total_estimate += await _count_task_results(
+            db, item, latest_per_case=not include_attempts
+        )
+    if format == "xlsx" and total_estimate > ROUNDS_XLSX_MAX_ROWS:
+        raise ValidationError(
+            f"多轮 Excel 报表 {total_estimate} 行超过安全上限 "
+            f"{ROUNDS_XLSX_MAX_ROWS}，请改用 JSONL 流式导出"
+        )
+
+
+    round_data: list[RoundData] = []
+    case_ids: set[int] = set()
+    for chain_index, group in _group_chains(rounds).items():
+        for item in group:
+            # 按游标分批收集单轮结果，避免整轮 turns/judges 大 JSON 一次性拉入内存
+            rows = [
+                row
+                async for row in iter_task_result_rows(
+                    db,
+                    item,
+                    latest_per_case=not include_attempts,
+                    # JSONL 汇总阶段仅取聚合所需字段，随后的流式输出按游标输出完整不裁剪 JSON 行
+                    compact=format == "jsonl",
+                )
+            ]
+            if not rows and item.status in ("PENDING", "RUNNING"):
+                continue  # 尚未产生结果的轮次不进入报表
+            case_ids.update(row["case_id"] for row in rows if row.get("case_id") is not None)
+            round_data.append(
+                RoundData(
+                    task=item,
+                    metrics=await compute_task_metrics(db, item),
+                    rows=rows,
+                    chain_index=chain_index,
+                    round_seq=len(round_data) + 1,
+                )
+            )
+    if not round_data:
+        raise ValidationError("该计划暂无执行结果，无法导出多轮报表")
+
+    exported_at = now()
+    scope_label = (
+        "最近一次轮次链（round_scope=latest）"
+        if round_scope == "latest"
+        else "全部历次执行（round_scope=all，按轮次链分组）"
+    )
+    environment_name = await _env_name(db, root.environment_id)
+    history_rates = await _case_history_rates(
+        db, case_ids, limit=settings.report_near_history_count
+    )
+    filename_part = (
+        f"task_{_safe_filename_part(root.code)}_rounds_"
+        f"{exported_at:%Y%m%d_%H%M%S}"
+    )
+    if format == "jsonl":
+        aggregates = round_aggregates(round_data)
+        stabilities = compute_case_stability(
+            round_data, borderline_score=settings.report_borderline_score
+        )
+        # 提前剥离已加载对象并释放请求级事务，避免慢下载长时间占用连接池。
+        db.expunge_all()
+        await db.rollback()
+
+        async def round_rows():
+            for rd in round_data:
+                async for row in iter_task_result_rows(
+                    None,
+                    rd.task,
+                    latest_per_case=not include_attempts,
+                ):
+                    yield rd, row
+
+        return StreamingResponse(
+            iter_rounds_jsonl(
+                root,
+                round_data,
+                aggregates,
+                stabilities,
+                round_rows(),
+                environment_name=environment_name,
+                scope_label=scope_label,
+                exported_by=operator,
+                exported_at=exported_at,
+            ),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename_part}.jsonl"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
+        )
+
+    db.expunge_all()
+    await db.rollback()
+    content = await asyncio.to_thread(
+        build_rounds_xlsx,
+        root,
+        round_data,
+        environment_name=environment_name,
+        scope_label=scope_label,
+        exported_by=operator,
+        exported_at=exported_at,
+        include_raw=include_raw,
+        base_url=settings.report_base_url,
+        borderline_score=settings.report_borderline_score,
+        history_rates=history_rates,
+    )
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename_part}.xlsx"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
+
+
+def _group_chains(rounds: list[BatchTask]) -> dict[int, list[BatchTask]]:
+    """按轮次链分组并按触发顺序编号：{链序号: [按轮次顺序的批次]}。"""
+    by_id = {item.id: item for item in rounds}
+    chains: dict[int, list[BatchTask]] = {}
+    for item in rounds:
+        head = item
+        visited = set()
+        while head.round_prev_id is not None and head.round_prev_id in by_id:
+            if head.id in visited:
+                break
+            visited.add(head.id)
+            head = by_id[head.round_prev_id]
+        chains.setdefault(head.id, []).append(item)
+    heads = sorted(
+        chains.keys(), key=lambda head_id: by_id[head_id].id
+    )
+    return {
+        index: sorted(chains[head_id], key=lambda item: item.id)
+        for index, head_id in enumerate(heads, start=1)
+    }

@@ -9,13 +9,13 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from billing_qa.api.v1.environments import _encode_mtls
-from billing_qa.api.v1.serializers import env_to_out
-from billing_qa.core.crypto import decrypt_value, encrypt_value
-from billing_qa.core.exceptions import ValidationError as ConfigValidationError
-from billing_qa.models.environment import Environment
-from billing_qa.schemas.environment import MtlsAuthIn
-from billing_qa.services.adapter.target_api import EnvContext, TargetApiAdapter
+from agent_eval.api.v1.environments import _encode_mtls
+from agent_eval.api.v1.serializers import env_to_out
+from agent_eval.core.crypto import decrypt_value, encrypt_value
+from agent_eval.core.exceptions import ValidationError as ConfigValidationError
+from agent_eval.models.environment import Environment
+from agent_eval.schemas.environment import MtlsAuthIn
+from agent_eval.services.adapter.target_api import EnvContext, TargetApiAdapter
 
 CERT_PEM = """-----BEGIN CERTIFICATE-----
 MIIBdemoCertificateBody
@@ -211,7 +211,7 @@ def test_client_uses_ssl_context_instead_of_deprecated_cert(monkeypatch) -> None
 
     sentinel = ssl.create_default_context()
     monkeypatch.setattr(
-        "billing_qa.services.adapter.target_api.httpx.AsyncClient", FakeAsyncClient
+        "agent_eval.services.adapter.target_api.httpx.AsyncClient", FakeAsyncClient
     )
     monkeypatch.setattr(
         TargetApiAdapter, "_build_ssl_context", lambda self, mtls: sentinel

@@ -10,8 +10,8 @@ import re
 
 import pytest
 
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.services.adapter.renderer import (
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.services.adapter.renderer import (
     find_variables,
     render_prompt,
     render_structure,

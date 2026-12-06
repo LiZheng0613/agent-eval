@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from billing_qa.core.config import Settings
+from agent_eval.core.config import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
@@ -82,7 +82,7 @@ def test_settings_expose_configurable_max_overflow() -> None:
     assert Settings(postgres_pool_size=8, postgres_max_overflow=-1).resolved_postgres_max_overflow == 8
     assert Settings(postgres_pool_size=20, postgres_max_overflow=-1).resolved_postgres_max_overflow == 10
     # 旧的 pool_size*2 隐式溢出口径已移除
-    source = (REPO_ROOT / "backend" / "billing_qa" / "db" / "session.py").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "backend" / "agent_eval" / "db" / "session.py").read_text(encoding="utf-8")
     assert "max_overflow=settings.resolved_postgres_max_overflow" in source
     assert "postgres_pool_size * 2" not in source
 
@@ -180,8 +180,8 @@ def test_release_sh_stops_old_api_with_grace_period() -> None:
 # ---------------------------------------------------------------------- #
 def test_remote_upgrade_uses_private_backup_and_validated_extract() -> None:
     source = REMOTE_PS1.read_text(encoding="utf-8")
-    assert "/tmp/bqb-env.backup" not in source
-    assert "/tmp/bqb-upstream.backup" not in source
+    assert "/tmp/ae-env.backup" not in source
+    assert "/tmp/ae-upstream.backup" not in source
     assert "umask 077" in source
     assert ".upgrade_backup" in source and "chmod 700 .upgrade_backup" in source
     assert "chmod 600 .upgrade_backup/env.docker" in source

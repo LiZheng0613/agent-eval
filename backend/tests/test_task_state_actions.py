@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from billing_qa.services.engine.task_state import available_actions
+from agent_eval.services.engine.task_state import available_actions
 
 
 def _task(**overrides):

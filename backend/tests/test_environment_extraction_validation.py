@@ -9,8 +9,8 @@ import httpx
 import pytest
 from sqlalchemy import text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
 
 VALID_EXTRACTORS = {
     "final_answer": {

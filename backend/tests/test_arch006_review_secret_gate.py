@@ -21,12 +21,12 @@ from test_rbac_and_onboarding import (  # noqa: F401
     rbac_world,
 )
 
-from billing_qa.db.session import open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.environment import Environment
-from billing_qa.models.telemetry_provider import TelemetryProvider
-from billing_qa.models.user import SysUser
-from billing_qa.models.workspace import ProjectMember, SysApiToken
+from agent_eval.db.session import open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.environment import Environment
+from agent_eval.models.telemetry_provider import TelemetryProvider
+from agent_eval.models.user import SysUser
+from agent_eval.models.workspace import ProjectMember, SysApiToken
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 

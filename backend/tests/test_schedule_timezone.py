@@ -8,12 +8,12 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import ValidationError
 
-from billing_qa.core.schedule_time import (
+from agent_eval.core.schedule_time import (
     compute_next_run,
     normalize_local,
     resolve_timezone,
 )
-from billing_qa.schemas.task import TaskCreate, TaskScheduleUpdate
+from agent_eval.schemas.task import TaskCreate, TaskScheduleUpdate
 
 pytestmark = pytest.mark.asyncio
 

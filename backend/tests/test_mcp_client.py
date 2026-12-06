@@ -6,9 +6,9 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from billing_qa.core.config import settings
-from billing_qa.core.context import mcp_project_id_var
-from billing_qa.mcp.client import BackendError, InternalBackendClient
+from agent_eval.core.config import settings
+from agent_eval.core.context import mcp_project_id_var
+from agent_eval.mcp.client import BackendError, InternalBackendClient
 
 
 def build_fake_app(state: dict) -> FastAPI:

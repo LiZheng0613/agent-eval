@@ -15,11 +15,11 @@ import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import delete, select
 
-from billing_qa.core import crypto as crypto_module
-from billing_qa.core.audit import AUDIT_COLUMN_LIMITS, fit_audit_value, write_audit
-from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
-from billing_qa.core.crypto import (
+from agent_eval.core import crypto as crypto_module
+from agent_eval.core.audit import AUDIT_COLUMN_LIMITS, fit_audit_value, write_audit
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser
+from agent_eval.core.crypto import (
     CIPHERTEXT_PREFIX,
     DecryptionError,
     decrypt_value,
@@ -27,10 +27,10 @@ from billing_qa.core.crypto import (
     is_encrypted_by_primary_key,
     rotate_encrypted_value,
 )
-from billing_qa.core.exceptions import AppError, ForbiddenError, NotFoundError, ValidationError
-from billing_qa.models.user import SysAuditLog, SysRole, SysUser
-from billing_qa.services.auth import service as auth_service
-from billing_qa.services.auth.service import MAX_FAILED_LOGINS, add_audit, authenticate, create_user
+from agent_eval.core.exceptions import AppError, ForbiddenError, NotFoundError, ValidationError
+from agent_eval.models.user import SysAuditLog, SysRole, SysUser
+from agent_eval.services.auth import service as auth_service
+from agent_eval.services.auth.service import MAX_FAILED_LOGINS, add_audit, authenticate, create_user
 
 pytestmark = pytest.mark.asyncio
 
@@ -41,7 +41,7 @@ _LONG_PATH = "/api/v1/auth/login" + "/p" * 600
 async def _db_ready() -> bool:
     from sqlalchemy import text
 
-    from billing_qa.db.session import SessionLocal
+    from agent_eval.db.session import SessionLocal
 
     try:
         async with SessionLocal() as db:
@@ -136,7 +136,7 @@ def test_write_audit_truncates_fixed_length_columns() -> None:
 # FINAL-10：失败计数 / 锁定与审计落库解耦
 # ---------------------------------------------------------------------- #
 async def _create_user(username: str, password: str, role_code: str = "PLATFORM_MEMBER") -> int:
-    from billing_qa.db.session import SessionLocal
+    from agent_eval.db.session import SessionLocal
 
     async with SessionLocal() as db:
         role = (await db.execute(select(SysRole).where(SysRole.code == role_code))).scalar_one_or_none()
@@ -156,8 +156,8 @@ async def _create_user(username: str, password: str, role_code: str = "PLATFORM_
 
 
 async def _cleanup_user(user_id: int) -> None:
-    from billing_qa.db.session import SessionLocal
-    from billing_qa.models.workspace import ProjectMember
+    from agent_eval.db.session import SessionLocal
+    from agent_eval.models.workspace import ProjectMember
 
     async with SessionLocal() as db:
         await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == user_id))
@@ -169,7 +169,7 @@ async def _cleanup_user(user_id: int) -> None:
 async def test_lockout_survives_audit_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """审计落库抛异常时，失败计数与锁定仍必须提交生效。"""
     await _require_db()
-    from billing_qa.db.session import SessionLocal
+    from agent_eval.db.session import SessionLocal
 
     username = f"r2lock_{uuid.uuid4().hex[:6]}"
     password = "Str0ng-Passw0rd!"
@@ -202,7 +202,7 @@ async def test_lockout_survives_audit_write_failure(monkeypatch: pytest.MonkeyPa
 async def test_login_failure_commits_before_audit_write(monkeypatch: pytest.MonkeyPatch) -> None:
     """顺序保证：先 commit 失败计数，再以独立事务写审计。"""
     await _require_db()
-    from billing_qa.db.session import SessionLocal
+    from agent_eval.db.session import SessionLocal
 
     username = f"r2order_{uuid.uuid4().hex[:6]}"
     user_id = await _create_user(username, "Str0ng-Passw0rd!")
@@ -238,7 +238,7 @@ async def test_login_failure_commits_before_audit_write(monkeypatch: pytest.Monk
 
 async def test_long_user_agent_login_is_audited_truncated_and_never_500() -> None:
     await _require_db()
-    from billing_qa.db.session import SessionLocal
+    from agent_eval.db.session import SessionLocal
 
     username = f"r2ua_{uuid.uuid4().hex[:6]}"
     password = "Str0ng-Passw0rd!"
@@ -315,8 +315,8 @@ class _FakeCapabilityDb:
 
 
 async def test_execute_capability_redacts_query_text_and_rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.models.capability import Capability, DataSource
-    from billing_qa.services.capability import service as capability_service
+    from agent_eval.models.capability import Capability, DataSource
+    from agent_eval.services.capability import service as capability_service
 
     secret = "sk-live-1234567890"
     source = DataSource(id=1, code="DS", name="ds", is_active=True, max_rows=10, timeout_seconds=5.0, tool_version="v1")
@@ -342,7 +342,7 @@ async def test_execute_capability_redacts_query_text_and_rows(monkeypatch: pytes
 
 
 async def test_portable_gold_queries_redacts_legacy_plaintext_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.services.case_flow import service as case_flow_service
+    from agent_eval.services.case_flow import service as case_flow_service
 
     legacy_secret = "legacy-secret-token-42"
 
@@ -402,7 +402,7 @@ async def test_portable_gold_queries_redacts_legacy_plaintext_secrets(monkeypatc
 # FINAL-15：草稿覆盖不得绕过环境归属校验
 # ---------------------------------------------------------------------- #
 def test_sanitize_snapshot_override_extracts_env_and_drops_identity_fields() -> None:
-    from billing_qa.api.v1.cases import sanitize_snapshot_override
+    from agent_eval.api.v1.cases import sanitize_snapshot_override
 
     cleaned, env_id = sanitize_snapshot_override(
         {
@@ -425,7 +425,7 @@ def test_sanitize_snapshot_override_extracts_env_and_drops_identity_fields() -> 
 
 
 def test_sanitize_snapshot_override_handles_empty_and_invalid_env() -> None:
-    from billing_qa.api.v1.cases import sanitize_snapshot_override
+    from agent_eval.api.v1.cases import sanitize_snapshot_override
 
     assert sanitize_snapshot_override(None) == ({}, None)
     assert sanitize_snapshot_override({}) == ({}, None)
@@ -437,11 +437,11 @@ def test_sanitize_snapshot_override_handles_empty_and_invalid_env() -> None:
 async def test_debug_override_cannot_use_other_users_personal_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """用户 B 通过 case_snapshot_override 注入用户 A 的 PERSONAL 环境 → 403，且不发起执行。"""
     await _require_db()
-    from billing_qa.api.v1 import cases as cases_api
-    from billing_qa.db.session import SessionLocal
-    from billing_qa.models.environment import Environment
-    from billing_qa.models.test_case import TestCase
-    from billing_qa.schemas.case import CaseDebugRequest
+    from agent_eval.api.v1 import cases as cases_api
+    from agent_eval.db.session import SessionLocal
+    from agent_eval.models.environment import Environment
+    from agent_eval.models.test_case import TestCase
+    from agent_eval.schemas.case import CaseDebugRequest
 
     stamp = uuid.uuid4().hex[:6]
     owner_id = await _create_user(f"r2own_{stamp}", "Str0ng-Passw0rd!")
@@ -559,7 +559,7 @@ async def _never() -> bool:
 async def test_production_rejects_reset_and_demo_before_touching_database(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from billing_qa.db import init_db
+    from agent_eval.db import init_db
 
     monkeypatch.setattr(settings, "app_env", "production")
     touched: list[str] = []
@@ -577,14 +577,14 @@ async def test_production_rejects_reset_and_demo_before_touching_database(
 
 
 def test_production_allows_plain_schema_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.db import init_db
+    from agent_eval.db import init_db
 
     monkeypatch.setattr(settings, "app_env", "prod")
     init_db.guard_destructive_init(with_demo=False, reset=False)  # 不抛错
 
 
 def test_non_interactive_reset_requires_force_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.db import init_db
+    from agent_eval.db import init_db
 
     monkeypatch.setattr(settings, "app_env", "dev")
     with pytest.raises(init_db.InitGuardError, match="--force-reset"):
@@ -593,7 +593,7 @@ def test_non_interactive_reset_requires_force_reset(monkeypatch: pytest.MonkeyPa
 
 
 def test_interactive_reset_requires_explicit_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.db import init_db
+    from agent_eval.db import init_db
 
     monkeypatch.setattr(settings, "app_env", "dev")
     with pytest.raises(init_db.InitGuardError, match="已取消"):
@@ -610,7 +610,7 @@ def test_interactive_reset_requires_explicit_confirmation(monkeypatch: pytest.Mo
 
 
 async def test_demo_accounts_are_never_created_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.db import seed_demo
+    from agent_eval.db import seed_demo
 
     monkeypatch.setattr(settings, "app_env", "production")
 

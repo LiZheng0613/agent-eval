@@ -353,7 +353,7 @@ export const executionFixtures: Record<number, Record<string, unknown>> = {
 /** 拦截 API 并注入登录态；只依赖 Vite dev server，不依赖后端。 */
 export async function installExpectedAnswerMock(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    localStorage.setItem('billing_qa_token', 'expected-answer-e2e-token')
+    localStorage.setItem('agent_eval_token', 'expected-answer-e2e-token')
   })
 
   await page.route('**/api/v1/**', async (route) => {

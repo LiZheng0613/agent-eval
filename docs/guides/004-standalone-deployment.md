@@ -48,21 +48,21 @@ Browser ──HTTPS──> Nginx ──┬── /                     -> fronte
 ### 3.1 安装
 
 ```bash
-sudo useradd -r -s /bin/false billingqa || true
-sudo mkdir -p /opt/billing-qa && sudo chown -R billingqa:billingqa /opt/billing-qa
-sudo -u billingqa git clone <repo-url> /opt/billing-qa/app
-cd /opt/billing-qa/app/backend
+sudo useradd -r -s /bin/false agenteval || true
+sudo mkdir -p /opt/agent-eval && sudo chown -R agenteval:agenteval /opt/agent-eval
+sudo -u agenteval git clone <repo-url> /opt/agent-eval/app
+cd /opt/agent-eval/app/backend
 
-sudo -u billingqa python3 -m venv .venv
-sudo -u billingqa .venv/bin/pip install --upgrade pip
-sudo -u billingqa .venv/bin/pip install -e .
+sudo -u agenteval python3 -m venv .venv
+sudo -u agenteval .venv/bin/pip install --upgrade pip
+sudo -u agenteval .venv/bin/pip install -e .
 ```
 
 ### 3.2 配置
 
 ```bash
-sudo -u billingqa cp .env.example .env
-sudo -u billingqa chmod 600 .env
+sudo -u agenteval cp .env.example .env
+sudo -u agenteval chmod 600 .env
 # 编辑 .env：数据库、Redis、SECRET_KEY、管理员密码、CORS
 ```
 
@@ -81,13 +81,13 @@ PY
 
 ```bash
 # 首次：创建数据库 + 升级表结构 + 内置模板（生产不建议带 --demo）
-sudo -u billingqa .venv/bin/python -m billing_qa.db.init_db
+sudo -u agenteval .venv/bin/python -m agent_eval.db.init_db
 
 # 结构有变更时（开发阶段生成，部署时升级）
-sudo -u billingqa .venv/bin/alembic upgrade head
+sudo -u agenteval .venv/bin/alembic upgrade head
 ```
 
-> 表结构只有一条链路：`init_db` 负责建库后调用 `alembic upgrade head`（实现见 `billing_qa/db/migrations.py`），空库会按 `migrations/versions` 从零建表，不再使用 `create_all` 或 `alembic stamp`。已在生产运行且执行过初始化或升级的库，后续只需 `alembic upgrade head`。建库账号需具备 `CREATEDB` 权限；若使用受限账号，请先由 DBA 创建 `batch_test` 库（UTF-8）再执行初始化。
+> 表结构只有一条链路：`init_db` 负责建库后调用 `alembic upgrade head`（实现见 `agent_eval/db/migrations.py`），空库会按 `migrations/versions` 从零建表，不再使用 `create_all` 或 `alembic stamp`。已在生产运行且执行过初始化或升级的库，后续只需 `alembic upgrade head`。建库账号需具备 `CREATEDB` 权限；若使用受限账号，请先由 DBA 创建 `agent_eval` 库（UTF-8）再执行初始化。
 
 ### 3.4 从 MySQL 迁移已有数据（可选）
 
@@ -97,17 +97,17 @@ sudo -u billingqa .venv/bin/alembic upgrade head
 
 ```bash
 # 1) 创建空的 PostgreSQL 目标库（也可先执行 init_db，它会建库并升级表结构）
-createdb -U postgres batch_test
+createdb -U postgres agent_eval
 
 # 2) 建表结构（不会写入种子数据）
-cd /opt/billing-qa/app/backend
-sudo -u billingqa .venv/bin/alembic upgrade head
+cd /opt/agent-eval/app/backend
+sudo -u agenteval .venv/bin/alembic upgrade head
 
 # 3) 安装旧库驱动
-sudo -u billingqa .venv/bin/pip install -e ".[mysql-import]"
+sudo -u agenteval .venv/bin/pip install -e ".[mysql-import]"
 
 # 4) 导入数据：按外键顺序复制、保留主键、重置自增序列
-sudo -u billingqa env MYSQL_SOURCE_URL='mysql+pymysql://root:root@127.0.0.1:3306/batch_test?charset=utf8mb4' \
+sudo -u agenteval env MYSQL_SOURCE_URL='mysql+pymysql://root:root@127.0.0.1:3306/agent_eval?charset=utf8mb4' \
   .venv/bin/python scripts/migrate_mysql_to_postgres.py --truncate
 ```
 
@@ -117,7 +117,7 @@ sudo -u billingqa env MYSQL_SOURCE_URL='mysql+pymysql://root:root@127.0.0.1:3306
 
 ### 3.5 systemd 服务
 
-`/etc/systemd/system/billing-qa.service`：
+`/etc/systemd/system/agent-eval.service`：
 
 ```ini
 [Unit]
@@ -126,11 +126,11 @@ After=network.target postgresql.service redis.service
 
 [Service]
 Type=simple
-User=billingqa
-Group=billingqa
-WorkingDirectory=/opt/billing-qa/app/backend
+User=agenteval
+Group=agenteval
+WorkingDirectory=/opt/agent-eval/app/backend
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/billing-qa/app/backend/.venv/bin/python -m uvicorn billing_qa.main:app \
+ExecStart=/opt/agent-eval/app/backend/.venv/bin/python -m uvicorn agent_eval.main:app \
     --host 127.0.0.1 --port 8000 --workers ${API_WORKERS:-2} --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=always
 RestartSec=3
@@ -142,8 +142,8 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now billing-qa
-sudo systemctl status billing-qa
+sudo systemctl enable --now agent-eval
+sudo systemctl status agent-eval
 curl -s http://127.0.0.1:8000/health
 ```
 
@@ -151,11 +151,11 @@ curl -s http://127.0.0.1:8000/health
 >
 > ```bash
 > # QA / DEV Worker 各一个进程（或按并发拆多个）
-> WORKER_STAGE_FILTER=QA  .venv/bin/python -m billing_qa.worker_main
-> WORKER_STAGE_FILTER=DEV .venv/bin/python -m billing_qa.worker_main
+> WORKER_STAGE_FILTER=QA  .venv/bin/python -m agent_eval.worker_main
+> WORKER_STAGE_FILTER=DEV .venv/bin/python -m agent_eval.worker_main
 >
 > # 定时计划、数据清理、孤儿租约回收
-> .venv/bin/python -m billing_qa.cron_main
+> .venv/bin/python -m agent_eval.cron_main
 > ```
 >
 > 生产推荐直接使用容器编排 `api / worker-qa / worker-dev / cron`，避免自建 systemd 漏进程。
@@ -164,7 +164,7 @@ curl -s http://127.0.0.1:8000/health
 stdout 继续交给 journald：
 
 ```bash
-journalctl -u billing-qa -f
+journalctl -u agent-eval -f
 ```
 
 统一目录按服务拆分（`api` / `worker-qa` / `worker-dev` / `cron` / `init-db`），
@@ -179,8 +179,8 @@ journalctl -u billing-qa -f
 应急巡检/清理（不依赖 Redis / PG）：
 
 ```bash
-.venv/bin/python -m billing_qa.ops_cli cleanup-logs --dry-run --json
-.venv/bin/python -m billing_qa.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
+.venv/bin/python -m agent_eval.ops_cli cleanup-logs --dry-run --json
+.venv/bin/python -m agent_eval.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
 ```
 
 > 若不需要落盘（例如由 systemd-journald / 集群日志 Agent 统一采集），设置 `LOG_DIR=`（空字符串）即可仅输出 stdout。
@@ -188,12 +188,12 @@ journalctl -u billing-qa -f
 ## 4. 前端构建与 Nginx
 
 ```bash
-cd /opt/billing-qa/app/frontend
+cd /opt/agent-eval/app/frontend
 npm ci
 npm run build          # 生成 dist/
 ```
 
-Nginx 站点示例（`/etc/nginx/conf.d/billing-qa.conf`）：
+Nginx 站点示例（`/etc/nginx/conf.d/agent-eval.conf`）：
 
 ```nginx
 server {
@@ -209,7 +209,7 @@ server {
     ssl_certificate     /etc/nginx/certs/qa.example.com.pem;
     ssl_certificate_key /etc/nginx/certs/qa.example.com.key;
 
-    root /opt/billing-qa/app/frontend/dist;
+    root /opt/agent-eval/app/frontend/dist;
     index index.html;
 
     # SPA 路由回退
@@ -247,7 +247,7 @@ sudo nginx -t && sudo systemctl reload nginx
 ## 5. 安全加固清单
 
 - [ ] 替换 `SECRET_KEY`、`ADMIN_PASSWORD`，关闭 `DEBUG`，设置 `APP_ENV=prod`
-- [ ] PostgreSQL 使用独立账号并最小权限（仅 `batch_test` 库的 DML/DDL）
+- [ ] PostgreSQL 使用独立账号并最小权限（仅 `agent_eval` 库的 DML/DDL）
 - [ ] Redis 设置密码/ACL，禁止公网暴露
 - [ ] 全站 HTTPS，`CORS_ORIGINS` 仅保留正式域名
 - [ ] Nginx 增加请求体大小、超时与限流配置
@@ -260,17 +260,17 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ```bash
 # 备份（自定义格式，适合大库与并行恢复）
-pg_dump -U postgres -Fc batch_test > /backup/batch_test_$(date +%F).dump
+pg_dump -U postgres -Fc agent_eval > /backup/agent_eval_$(date +%F).dump
 
 # 恢复
-pg_restore -U postgres -d batch_test --clean --if-exists /backup/batch_test_2026-01-01.dump
+pg_restore -U postgres -d agent_eval --clean --if-exists /backup/agent_eval_2026-01-01.dump
 ```
 
 也可使用纯 SQL 备份：
 
 ```bash
-pg_dump -U postgres -Fp batch_test | gzip > /backup/batch_test_$(date +%F).sql.gz
-gunzip -c /backup/batch_test_2026-01-01.sql.gz | psql -U postgres -d batch_test
+pg_dump -U postgres -Fp agent_eval | gzip > /backup/agent_eval_$(date +%F).sql.gz
+gunzip -c /backup/agent_eval_2026-01-01.sql.gz | psql -U postgres -d agent_eval
 ```
 
 建议保留 7~30 天，并定期演练恢复。
@@ -282,20 +282,20 @@ gunzip -c /backup/batch_test_2026-01-01.sql.gz | psql -U postgres -d batch_test
 | 存活 | `GET /health`（返回 `status / redis / env`） |
 | 接口文档 | `/api/v1/docs`（生产可限制访问） |
 | 任务健康 | 大盘「运行中」数量、失败率、P95 时延；异常时查看 Trace |
-| 日志 | `journalctl -u billing-qa`（WARNING 及以上重点关注执行取消、熔断、外部接口超时） |
+| 日志 | `journalctl -u agent-eval`（WARNING 及以上重点关注执行取消、熔断、外部接口超时） |
 | 磁盘 | PostgreSQL 数据目录、备份目录、Nginx 日志 |
 
 ## 8. 升级与回滚
 
 ```bash
-cd /opt/billing-qa/app
-sudo -u billingqa git fetch --all
-sudo -u billingqa git checkout <tag-or-commit>
+cd /opt/agent-eval/app
+sudo -u agenteval git fetch --all
+sudo -u agenteval git checkout <tag-or-commit>
 
 cd backend
-sudo -u billingqa .venv/bin/pip install -e .
-sudo -u billingqa .venv/bin/alembic upgrade head
-sudo systemctl restart billing-qa
+sudo -u agenteval .venv/bin/pip install -e .
+sudo -u agenteval .venv/bin/alembic upgrade head
+sudo systemctl restart agent-eval
 
 cd ../frontend
 npm ci && npm run build
@@ -312,7 +312,7 @@ sudo systemctl reload nginx
 
 仓库已内置完整的容器化构建、编排与发布脚本，详见 [`GUIDE-003：容器化发布方案与运维指南`](003-container-release.md)：
 
-- 镜像定义：`backend/Dockerfile`（多阶段 `python:3.12-slim`、非 root `billingqa`、入口按 `api / worker / cron / init-db` 拆分）与 `frontend/Dockerfile`（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 托管与反代）；
+- 镜像定义：`backend/Dockerfile`（多阶段 `python:3.12-slim`、非 root `agenteval`、入口按 `api / worker / cron / init-db` 拆分）与 `frontend/Dockerfile`（`node:22-alpine` 构建 + `nginxinc/nginx-unprivileged:1.27-alpine` 托管与反代）；
 - 编排文件：`docker-compose.yml`（标准栈）、`deploy/compose/docker-compose.prod.yml`（生产安全加固）、`deploy/compose/docker-compose.external-db.yml`（对接外部托管 PostgreSQL / Redis）、`deploy/compose/docker-compose.demo.yml`（离线三 Mock 演示栈）；
 - 交付与运维脚本：`deploy/scripts/build.sh`（版本化构建 / 推仓 / 离线 `.tar.gz` 导出）、`deploy/scripts/release.sh`（前置安全校验 / 发版前自动备份 / `db-init` 迁移 / 探活 / 一键回滚）、`deploy/scripts/backup-db.sh`（PostgreSQL 备份与恢复）。
 
@@ -329,7 +329,7 @@ chmod 600 .env.docker
 
 ```bash
 curl -s https://qa.example.com/health
-cd /opt/billing-qa/app/backend
+cd /opt/agent-eval/app/backend
 .venv/bin/python scripts/api_smoke.py
 ```
 

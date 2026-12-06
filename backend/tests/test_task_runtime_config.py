@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from billing_qa.core.rate_limiter import QpsLimiter
-from billing_qa.services.engine import scheduler as scheduler_module
-from billing_qa.services.engine.runtime_config import (
+from agent_eval.core.rate_limiter import QpsLimiter
+from agent_eval.services.engine import scheduler as scheduler_module
+from agent_eval.services.engine.runtime_config import (
     DynamicSemaphore,
     TaskRuntimeConfig,
 )
-from billing_qa.services.engine.scheduler import BatchScheduler
+from agent_eval.services.engine.scheduler import BatchScheduler
 
 
 def _task(**overrides):
@@ -160,7 +160,7 @@ async def test_refresh_runtime_config_applies_changes(monkeypatch) -> None:
 
 async def test_control_store_transition_guard() -> None:
     """ABORTING 一旦写入，不能被陈旧 RUNNING 覆盖。"""
-    from billing_qa.core.control_store import control_store
+    from agent_eval.core.control_store import control_store
 
     task_id = 987654321
     await control_store.clear(task_id)

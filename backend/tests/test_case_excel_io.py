@@ -7,7 +7,7 @@ from io import BytesIO
 
 from openpyxl import Workbook, load_workbook
 
-from billing_qa.services.io.excel import EXCEL_COLUMNS, export_cases_xlsx, parse_excel
+from agent_eval.services.io.excel import EXCEL_COLUMNS, export_cases_xlsx, parse_excel
 
 
 def _export_row() -> dict[str, object]:

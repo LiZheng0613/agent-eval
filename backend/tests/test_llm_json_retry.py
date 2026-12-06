@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from billing_qa.core.config import settings
-from billing_qa.services.llm.client import LLMError
-from billing_qa.services.llm.retry import LLMSchemaError, chat_json
+from agent_eval.core.config import settings
+from agent_eval.services.llm.client import LLMError
+from agent_eval.services.llm.retry import LLMSchemaError, chat_json
 
 
 def _result(content: str, prompt_tokens: int = 10, completion_tokens: int = 5) -> Any:

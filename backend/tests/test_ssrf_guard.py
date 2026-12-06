@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from billing_qa.core.config import settings
-from billing_qa.core.exceptions import AppError
-from billing_qa.core.net_guard import (
+from agent_eval.core.config import settings
+from agent_eval.core.exceptions import AppError
+from agent_eval.core.net_guard import (
     SSRFBlockedError,
     assert_relative_path,
     assert_url_allowed,
@@ -23,10 +23,10 @@ from billing_qa.core.net_guard import (
     is_ip_allowed,
     join_environment_url,
 )
-from billing_qa.schemas.environment import EnvironmentCreate, EnvironmentUpdate, PreHookConfig
-from billing_qa.services.adapter.target_api import EnvContext, TargetApiAdapter
-from billing_qa.services.capability.executors.cypher_tool import CypherToolExecutor
-from billing_qa.services.capability.factory import build_executor
+from agent_eval.schemas.environment import EnvironmentCreate, EnvironmentUpdate, PreHookConfig
+from agent_eval.services.adapter.target_api import EnvContext, TargetApiAdapter
+from agent_eval.services.capability.executors.cypher_tool import CypherToolExecutor
+from agent_eval.services.capability.factory import build_executor
 
 
 @pytest.fixture
@@ -283,7 +283,7 @@ def test_target_adapter_client_never_follows_redirects(monkeypatch: pytest.Monke
             captured.update(kwargs)
 
     monkeypatch.setattr(
-        "billing_qa.services.adapter.target_api.httpx.AsyncClient", FakeAsyncClient
+        "agent_eval.services.adapter.target_api.httpx.AsyncClient", FakeAsyncClient
     )
     adapter = TargetApiAdapter(_ctx("http://8.8.8.8"))
     adapter._client()

@@ -12,15 +12,15 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.core.control_store import ControlStore, control_store
-from billing_qa.db.base import now
-from billing_qa.db.session import open_bypass_session
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.workspace import Project
-from billing_qa.services.engine import queue as queue_module
-from billing_qa.services.engine.queue import (
+from agent_eval.core.control_store import ControlStore, control_store
+from agent_eval.db.base import now
+from agent_eval.db.session import open_bypass_session
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.workspace import Project
+from agent_eval.services.engine import queue as queue_module
+from agent_eval.services.engine.queue import (
     ClaimedCase,
     _claim_candidates_stmt,
     _reopen_if_active_rows,
@@ -117,7 +117,7 @@ class _Fixture:
                 await db.execute(
                     delete(ExecutionRecord).where(ExecutionRecord.task_id == self.task_id)
                 )
-                from billing_qa.models.task_retry import CaseRetryRequest
+                from agent_eval.models.task_retry import CaseRetryRequest
 
                 await db.execute(
                     delete(CaseRetryRequest).where(CaseRetryRequest.task_id == self.task_id)
@@ -326,7 +326,7 @@ async def test_finalize_consults_reopen_guard_before_spawning_next_round(
     try:
         await fx.setup(task_kwargs={"repeat_rounds": 3})
         await fx.add_execution(status="PASSED")
-        from billing_qa.services.engine import scheduler as scheduler_module
+        from agent_eval.services.engine import scheduler as scheduler_module
 
         calls: list[int] = []
 
@@ -518,7 +518,7 @@ async def test_finalize_and_promote_read_control_state_before_lock(monkeypatch: 
         assert log.events.index("REDIS:get_state") < log.events.index("FOR_UPDATE")
 
         # promote_retry_requests 同样先在锁外预检控制位
-        from billing_qa.models.task_retry import CaseRetryRequest
+        from agent_eval.models.task_retry import CaseRetryRequest
 
         await fx.set_task(status="RUNNING", control_state="RUNNING", finished_at=None)
         async with open_bypass_session() as db:
@@ -538,7 +538,7 @@ async def test_finalize_and_promote_read_control_state_before_lock(monkeypatch: 
     finally:
         if retry_request_id is not None:
             async with open_bypass_session() as db:
-                from billing_qa.models.task_retry import CaseRetryRequest
+                from agent_eval.models.task_retry import CaseRetryRequest
 
                 await db.execute(delete(CaseRetryRequest).where(CaseRetryRequest.id == retry_request_id))
                 await db.commit()
@@ -720,7 +720,7 @@ async def test_explicit_connect_success_cancels_pending_reconnect(monkeypatch: p
 
 
 async def test_health_reports_redis_mode() -> None:
-    from billing_qa.main import health
+    from agent_eval.main import health
 
     body = await health()
     assert body["redis_mode"] in {"redis", "fallback"}
@@ -730,7 +730,7 @@ async def test_health_reports_redis_mode() -> None:
 async def test_alembic_single_head_includes_new_migration() -> None:
     from alembic.script import ScriptDirectory
 
-    from billing_qa.db.migrations import alembic_config
+    from agent_eval.db.migrations import alembic_config
 
     script = ScriptDirectory.from_config(alembic_config())
     heads = script.get_heads()

@@ -6,7 +6,7 @@ import json
 
 from mcp.types import ResourceLink
 
-from billing_qa.mcp.formatter import (
+from agent_eval.mcp.formatter import (
     MASK_VALUE,
     as_call_result,
     bounded_payload,
@@ -17,7 +17,7 @@ from billing_qa.mcp.formatter import (
     truncate_utf8,
     unexpected_error,
 )
-from billing_qa.mcp.schemas import (
+from agent_eval.mcp.schemas import (
     McpErrorDetail,
     McpResourceRef,
     McpToolResult,
@@ -146,7 +146,7 @@ def test_as_call_result_contains_structured_and_resource_link():
     result = McpToolResult(
         summary="ok",
         data={"a": 1},
-        resource_links=[McpResourceRef(uri="billing-qa://tasks/1", name="任务 1")],
+        resource_links=[McpResourceRef(uri="agent-eval://tasks/1", name="任务 1")],
     )
     call_result = as_call_result(result)
     assert call_result.structuredContent == {
@@ -155,7 +155,7 @@ def test_as_call_result_contains_structured_and_resource_link():
         "data": {"a": 1},
         "truncated": False,
         "resource_links": [
-            {"uri": "billing-qa://tasks/1", "name": "任务 1", "mime_type": "application/json"}
+            {"uri": "agent-eval://tasks/1", "name": "任务 1", "mime_type": "application/json"}
         ],
         "hints": [],
     }

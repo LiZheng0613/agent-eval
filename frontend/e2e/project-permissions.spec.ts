@@ -34,7 +34,7 @@ test('项目执行者（平台权限为空）可见用例 / 任务 / 设置页�
 
   // 平台级管理入口（用户 / 角色）对项目执行者不可见
   const me = await page.evaluate(async () => {
-    const token = localStorage.getItem('billing_qa_token')
+    const token = localStorage.getItem('agent_eval_token')
     const response = await fetch('/api/v1/auth/me', {
       headers: { Authorization: `Bearer ${token ?? ''}` },
     })

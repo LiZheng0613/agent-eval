@@ -25,15 +25,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sqlalchemy import delete, select
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.models.enums import ExecutionSource
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.services.engine.executor import CaseExecutor
-from billing_qa.services.engine.metrics import apply_metrics_to_task, compute_task_metrics
+from agent_eval.db.session import SessionLocal
+from agent_eval.models.enums import ExecutionSource
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase, TestCaseRevision
+from agent_eval.services.engine.executor import CaseExecutor
+from agent_eval.services.engine.metrics import apply_metrics_to_task, compute_task_metrics
 
 TASK_PREFIX = "DEMO-TASK-"
 # 慢响应用例只用于「在途终止」演示：单跑约 30s，不放进批量任务。

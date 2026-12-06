@@ -9,14 +9,14 @@ from typing import Any
 
 import pytest
 
-from billing_qa.services.adapter.extraction import (
+from agent_eval.services.adapter.extraction import (
     ExtractionContext,
     evaluate_rules,
     evaluate_spec,
     is_extraction_spec,
     validate_extractors,
 )
-from billing_qa.services.adapter.extractor import (
+from agent_eval.services.adapter.extractor import (
     extract_all,
     extract_all_traced,
     extract_final_answer,

@@ -4,7 +4,7 @@ metadata:
   name: valkey
   labels:
     app.kubernetes.io/name: valkey
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   serviceName: redis
   replicas: 1
@@ -15,7 +15,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: valkey
-        app.kubernetes.io/part-of: billing-qa
+        app.kubernetes.io/part-of: agent-eval
     spec:
       securityContext:
         runAsNonRoot: true
@@ -36,7 +36,7 @@ spec:
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: REDIS_PASSWORD
           command: ["sh", "-c"]
           args:

@@ -18,11 +18,11 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy import delete, text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
 
 pytestmark = pytest.mark.asyncio
 
@@ -135,9 +135,9 @@ async def test_environment_health_check(client: httpx.AsyncClient) -> None:
 async def test_prompts_versions_and_usage(client: httpx.AsyncClient) -> None:
     payload = (await client.get("/prompts", params={"page_size": 200})).json()
     codes = {item["code"] for item in payload["items"]}
-    assert {"SIM_DEFAULT_BILLING_USER", "JUDGE_DEFAULT_ZERO_TOLERANCE"} <= codes
+    assert {"SIM_DEFAULT_USER", "JUDGE_DEFAULT_ZERO_TOLERANCE"} <= codes
 
-    simulator = next(item for item in payload["items"] if item["code"] == "SIM_DEFAULT_BILLING_USER")
+    simulator = next(item for item in payload["items"] if item["code"] == "SIM_DEFAULT_USER")
     detail = (await client.get(f"/prompts/{simulator['id']}")).json()
     assert detail["current_version"] >= 1
     assert detail["versions"][0]["variables"]
@@ -278,7 +278,7 @@ async def test_draft_debug_uses_snapshot_override(client: httpx.AsyncClient) -> 
 async def test_case_returns_template_names(client: httpx.AsyncClient) -> None:
     """用例响应需同时携带模板 code 与 name，界面展示名称而非编码。"""
     prompts = (await client.get("/prompts", params={"page_size": 200})).json()["items"]
-    simulator = next(item for item in prompts if item["code"] == "SIM_DEFAULT_BILLING_USER")
+    simulator = next(item for item in prompts if item["code"] == "SIM_DEFAULT_USER")
     judge = next(item for item in prompts if item["code"] == "JUDGE_DEFAULT_ZERO_TOLERANCE")
 
     stamp = uuid.uuid4().hex[:8]
@@ -1198,7 +1198,7 @@ async def test_stop_plan_terminates_inflight_round(client: httpx.AsyncClient) ->
 
 async def test_sandbox_template_type_guard(client: httpx.AsyncClient) -> None:
     prompts = (await client.get("/prompts", params={"page_size": 200})).json()
-    simulator = next(item for item in prompts["items"] if item["code"] == "SIM_DEFAULT_BILLING_USER")
+    simulator = next(item for item in prompts["items"] if item["code"] == "SIM_DEFAULT_USER")
     response = await client.post(
         f"/prompts/{simulator['id']}/sandbox",
         json={"mode": "JUDGE", "variables": {"case_type": "SINGLE"}},
@@ -1338,7 +1338,7 @@ async def test_task_rounds_export_xlsx_and_jsonl(client: httpx.AsyncClient) -> N
         assert kinds.count("round_summary") == 2
         assert kinds.count("case_stability") == 1
         assert kinds.count("row") == 2
-        assert records[0]["schema"] == "billing-qa/task-rounds"
+        assert records[0]["schema"] == "agent-eval/task-rounds"
 
         # 普通单批次任务没有计划轮次 → 400。
         plain = await client.post(
@@ -1476,7 +1476,7 @@ async def test_case_history_export_xlsx_and_jsonl(client: httpx.AsyncClient) -> 
             json.loads(line) for line in jsonl_export.content.decode("utf-8").splitlines()
         ]
         assert records[0]["kind"] == "meta"
-        assert records[0]["schema"] == "billing-qa/case-history"
+        assert records[0]["schema"] == "agent-eval/case-history"
         assert records[0]["case_code"] == f"CHX-{marker}"
         assert records[0]["row_count"] == 2
         assert [record["kind"] for record in records[1:]] == ["row", "row"]

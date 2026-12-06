@@ -9,25 +9,25 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete, select
 
-from billing_qa.core.control_store import control_store
-from billing_qa.core.schedule_time import (
+from agent_eval.core.control_store import control_store
+from agent_eval.core.schedule_time import (
     compute_next_run,
     normalize_local,
     normalize_weekdays,
     parse_time_text,
 )
-from billing_qa.db.session import SessionLocal
-from billing_qa.models.enums import TaskScheduleType, TaskStatus
-from billing_qa.models.task import BatchTask
-from billing_qa.schemas.task import TaskCreate
-from billing_qa.services.engine.schedule import (
+from agent_eval.db.session import SessionLocal
+from agent_eval.models.enums import TaskScheduleType, TaskStatus
+from agent_eval.models.task import BatchTask
+from agent_eval.schemas.task import TaskCreate
+from agent_eval.services.engine.schedule import (
     _plan_trigger_lock_name,
     clone_for_run,
     clone_next_round,
     round_task_name,
     run_due_tasks,
 )
-from billing_qa.services.engine.scheduler import scheduler
+from agent_eval.services.engine.scheduler import scheduler
 
 MONDAY = datetime(2026, 11, 16)  # 2026-11-16 是周一
 
@@ -489,7 +489,7 @@ async def test_start_next_round_retries_after_creation_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """创建下一轮 transient 失败时会自动重试并最终成功（自愈）。"""
-    from billing_qa.services.engine import schedule as schedule_module
+    from agent_eval.services.engine import schedule as schedule_module
 
     started: list[int] = []
 
@@ -689,7 +689,7 @@ async def test_run_due_tasks_clones_first_round_for_multi_round_plan(
         started.append(task_id)
         return True
 
-    monkeypatch.setattr("billing_qa.services.engine.schedule.scheduler.start", fake_start)
+    monkeypatch.setattr("agent_eval.services.engine.schedule.scheduler.start", fake_start)
     reference = datetime.now().replace(microsecond=0)
     code = f"PLAN-ROUNDS-{uuid.uuid4().hex[:6]}"
     async with SessionLocal() as db:
@@ -744,7 +744,7 @@ async def test_run_due_tasks_fires_one_off_plan(monkeypatch: pytest.MonkeyPatch)
         started.append(task_id)
         return True
 
-    monkeypatch.setattr("billing_qa.services.engine.schedule.scheduler.start", fake_start)
+    monkeypatch.setattr("agent_eval.services.engine.schedule.scheduler.start", fake_start)
     reference = datetime.now().replace(microsecond=0)
     code = f"PLAN-ONCE-{uuid.uuid4().hex[:6]}"
     async with SessionLocal() as db:
@@ -792,7 +792,7 @@ async def test_run_due_tasks_clones_periodic_plan(monkeypatch: pytest.MonkeyPatc
         started.append(task_id)
         return True
 
-    monkeypatch.setattr("billing_qa.services.engine.schedule.scheduler.start", fake_start)
+    monkeypatch.setattr("agent_eval.services.engine.schedule.scheduler.start", fake_start)
     reference = datetime(2026, 11, 16, 10, 0)
     code = f"PLAN-DAILY-{uuid.uuid4().hex[:6]}"
     async with SessionLocal() as db:
@@ -843,7 +843,7 @@ async def test_periodic_plan_skips_when_previous_run_in_flight(
         started.append(task_id)
         return True
 
-    monkeypatch.setattr("billing_qa.services.engine.schedule.scheduler.start", fake_start)
+    monkeypatch.setattr("agent_eval.services.engine.schedule.scheduler.start", fake_start)
     reference = datetime(2026, 11, 16, 10, 0)
     code = f"PLAN-BUSY-{uuid.uuid4().hex[:6]}"
     async with SessionLocal() as db:
@@ -900,7 +900,7 @@ async def test_run_due_tasks_skips_dispatch_when_trigger_lock_held(
         started.append(task_id)
         return True
 
-    monkeypatch.setattr("billing_qa.services.engine.schedule.scheduler.start", fake_start)
+    monkeypatch.setattr("agent_eval.services.engine.schedule.scheduler.start", fake_start)
     reference = datetime(2026, 11, 16, 10, 0)
     due = reference - timedelta(minutes=1)
     code = f"PLAN-LOCK-{uuid.uuid4().hex[:6]}"

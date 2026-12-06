@@ -284,7 +284,7 @@ scope: Backend / Templating / Environment / Prompt
 模板渲染已抽成独立、可复用的能力包，其他功能直接导入即可复用，不需要复制实现：
 
 ```
-backend/billing_qa/services/templating/
+backend/agent_eval/services/templating/
 ├── __init__.py   # 公共 API
 ├── engine.py     # Jinja2 沙箱引擎：渲染 / 变量识别 / 注册表
 └── filters.py    # 平台内置扩展过滤器与全局函数
@@ -293,7 +293,7 @@ backend/billing_qa/services/templating/
 ### 9.1 复用渲染能力
 
 ```python
-from billing_qa.services.templating import render_structure, render_text, find_variables
+from agent_eval.services.templating import render_structure, render_text, find_variables
 
 headers = render_structure({"x-agent-usr": "admin_{{ custCode | replace(' ', '') }}"}, {"custCode": "abc xxx"})
 text, missing = render_text("第 {{ turn }} 轮", {"turn": 2})
@@ -305,7 +305,7 @@ names = find_variables("{{ query }} {{ custCode | upper }}")  # ["query", "custC
 - `render_prompt`：Prompt 模板渲染，`strict=True` 时缺失变量或表达式错误直接抛错
 - `find_variables`：提取模板引用的变量名（自动排除过滤器与全局函数）
 
-> 历史导入路径 `billing_qa.services.adapter.renderer` 保留为兼容层，行为与能力包一致。
+> 历史导入路径 `agent_eval.services.adapter.renderer` 保留为兼容层，行为与能力包一致。
 
 ### 9.2 新增过滤器 / 全局函数
 
@@ -314,7 +314,7 @@ names = find_variables("{{ query }} {{ custCode | upper }}")  # ["query", "custC
 ```python
 import uuid
 
-from billing_qa.services.templating import register_filter, register_global
+from agent_eval.services.templating import register_filter, register_global
 
 # 模板中：{{ custCode | admin_user }}  →  admin_abcxxx
 register_filter("admin_user", lambda code: f"admin_{str(code).replace(' ', '')}")
@@ -330,7 +330,7 @@ register_global("request_id", lambda prefix: f"{prefix}-{uuid.uuid4()}")
 ### 9.3 能力发现
 
 ```python
-from billing_qa.services.templating import available_filters, available_globals
+from agent_eval.services.templating import available_filters, available_globals
 
 available_filters()  # ["abs", "base64", ..., "md5", "replace", ...]
 available_globals()  # ["now", "uuid", ...]

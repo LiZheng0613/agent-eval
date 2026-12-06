@@ -9,9 +9,9 @@ from io import BytesIO
 import pytest
 from openpyxl import load_workbook
 
-from billing_qa.models.task import BatchTask
-from billing_qa.schemas.task import StatusDistribution, TaskMetrics
-from billing_qa.services.io.multi_round_report import (
+from agent_eval.models.task import BatchTask
+from agent_eval.schemas.task import StatusDistribution, TaskMetrics
+from agent_eval.services.io.multi_round_report import (
     ROUNDS_JSONL_SCHEMA_NAME,
     ROUNDS_JSONL_SCHEMA_VERSION,
     RoundData,

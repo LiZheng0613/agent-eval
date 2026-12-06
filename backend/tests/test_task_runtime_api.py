@@ -9,9 +9,9 @@ import httpx
 import pytest
 from sqlalchemy import delete, text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.task import BatchTask
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.task import BatchTask
 
 pytestmark = pytest.mark.asyncio
 

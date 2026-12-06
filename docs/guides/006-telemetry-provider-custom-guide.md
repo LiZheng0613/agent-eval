@@ -19,7 +19,7 @@ scope: Telemetry Provider / Declarative HTTP / Python SPI / Trace Enrichment / P
 | 模式 | 适用场景 | 接入成本 | 入口 |
 | :--- | :--- | :--- | :--- |
 | **模式 A：`GENERIC_HTTP`** | 接口规范稳定，列表/详情都能用 JSONPath 表达 | 零代码，只填 JSON | `TelemetryProvider.collector_config` |
-| **模式 B：Python SPI 插件** | 动态分页、多级签名、模糊时间窗 + 摘要交集排序、多段流合并 | 编写独立插件文件 | `backend/billing_qa/services/telemetry/plugins/*.py` |
+| **模式 B：Python SPI 插件** | 动态分页、多级签名、模糊时间窗 + 摘要交集排序、多段流合并 | 编写独立插件文件 | `backend/agent_eval/services/telemetry/plugins/*.py` |
 
 两种模式共用同一套执行契约：
 
@@ -162,18 +162,18 @@ scope: Telemetry Provider / Declarative HTTP / Python SPI / Trace Enrichment / P
 
 ### 3.1 目录与注册
 
-在 `backend/billing_qa/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`），使用注册表装饰器：
+在 `backend/agent_eval/services/telemetry/plugins/` 下新建独立文件（例如 `gde_custom.py`），使用注册表装饰器：
 
 > **自动发现**：`plugins/__init__.py` 在注册表初始化时用 `pkgutil.iter_modules` 自动导入本目录下所有非下划线开头的模块。只需「新建文件 + `@register_telemetry_provider`」即可生效，**不需要**修改 `registry.py` 或任何工厂代码。导入失败的插件会记录日志但不影响进程启动。
 
 ```python
-from billing_qa.services.telemetry.base import (
+from agent_eval.services.telemetry.base import (
     TelemetryCollectContext,
     TelemetryCollectResult,
     TelemetryTrackPayload,
     TurnTelemetryPatch,
 )
-from billing_qa.services.telemetry.registry import register_telemetry_provider
+from agent_eval.services.telemetry.registry import register_telemetry_provider
 
 
 @register_telemetry_provider
@@ -246,8 +246,8 @@ class GdeCustomProvider:
 ```python
 import httpx
 
-from billing_qa.db.base import now
-from billing_qa.services.telemetry.base import (
+from agent_eval.db.base import now
+from agent_eval.services.telemetry.base import (
     TelemetryCollectContext,
     TelemetryProviderContractTest,
     TurnInputSnapshot,

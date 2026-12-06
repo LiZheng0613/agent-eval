@@ -13,10 +13,10 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy import text
 
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.services.io.case_json import (
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.services.io.case_json import (
     SCHEMA_NAME,
     SCHEMA_VERSION,
     parse_case_file,

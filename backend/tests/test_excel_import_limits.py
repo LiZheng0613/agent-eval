@@ -8,9 +8,9 @@ from io import BytesIO
 import pytest
 from openpyxl import Workbook
 
-from billing_qa.core.exceptions import AppError, ValidationError
-from billing_qa.services.io import excel as excel_module
-from billing_qa.services.io.excel import (
+from agent_eval.core.exceptions import AppError, ValidationError
+from agent_eval.services.io import excel as excel_module
+from agent_eval.services.io.excel import (
     MAX_IMPORT_ROWS,
     ImportLimitError,
     assert_import_row_count,

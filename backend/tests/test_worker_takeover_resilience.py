@@ -21,25 +21,25 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, func, select, text
 
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, open_bypass_session
-from billing_qa.models.enums import ExecutionStatus
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.workspace import Project
-from billing_qa.services.engine import queue as queue_module
-from billing_qa.services.engine import scheduler as scheduler_module
-from billing_qa.services.engine.executor import (
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import control_store
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.enums import ExecutionStatus
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.workspace import Project
+from agent_eval.services.engine import queue as queue_module
+from agent_eval.services.engine import scheduler as scheduler_module
+from agent_eval.services.engine.executor import (
     CaseExecutor,
     _ExecutionFence,
     _RunProgress,
 )
-from billing_qa.services.engine.queue import ClaimedCase, claim_batch, renew_lease
-from billing_qa.services.storage.trace_store import trace_store
+from agent_eval.services.engine.queue import ClaimedCase, claim_batch, renew_lease
+from agent_eval.services.storage.trace_store import trace_store
 
 pytestmark = pytest.mark.asyncio
 
@@ -326,19 +326,19 @@ async def test_fix2_worker_id_has_instance_suffix_and_ops_cli_prefix_match(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """静态 WORKER_ID 启动也追加 #<hex>；ops_cli 以基础名/完整名均可命中。"""
-    from billing_qa import worker_main
-    from billing_qa.ops_cli import _worker_id_matches
+    from agent_eval import worker_main
+    from agent_eval.ops_cli import _worker_id_matches
 
-    monkeypatch.setattr(settings, "worker_id", "bqb-worker-qa-1")
+    monkeypatch.setattr(settings, "worker_id", "ae-worker-qa-1")
     first = worker_main.default_worker_id()
     second = worker_main.default_worker_id()
-    assert first.startswith("bqb-worker-qa-1#")
+    assert first.startswith("ae-worker-qa-1#")
     assert first != second
     assert len(first.split("#", 1)[1]) == 6
 
-    assert _worker_id_matches(first, "bqb-worker-qa-1")
+    assert _worker_id_matches(first, "ae-worker-qa-1")
     assert _worker_id_matches(first, first)
-    assert not _worker_id_matches(first, "bqb-worker-qa-2")
+    assert not _worker_id_matches(first, "ae-worker-qa-2")
 
 
 async def test_fix2_renew_lease_rejects_stale_generation() -> None:

@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { http, setActiveProjectId } from '../api/client'
 import type { WorkspaceDomainGroup, WorkspaceProject, WorkspaceTree } from '../types'
 
-const LAST_PROJECT_KEY = 'billing_qa_last_project'
+const LAST_PROJECT_KEY = 'agent_eval_last_project'
 
 export const useWorkspaceStore = defineStore('workspace', () => {
   const domains = ref<WorkspaceTree['domains']>([])

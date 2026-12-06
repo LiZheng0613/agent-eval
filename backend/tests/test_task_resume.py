@@ -20,16 +20,16 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.core.config import settings
-from billing_qa.core.control_store import control_store
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.models.test_case import TestCaseRevision as CaseRevision
-from billing_qa.services.engine.scheduler import scheduler
+from agent_eval.core.config import settings
+from agent_eval.core.control_store import control_store
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision as CaseRevision
+from agent_eval.services.engine.scheduler import scheduler
 
 pytestmark = pytest.mark.asyncio
 

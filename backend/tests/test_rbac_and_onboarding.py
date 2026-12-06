@@ -22,23 +22,23 @@ import httpx
 import pytest
 from sqlalchemy import String, cast, delete, func, select
 
-from billing_qa.core.config import settings
-from billing_qa.core.context import CurrentUser
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.core.exceptions import ConflictError, ForbiddenError
-from billing_qa.core.permissions import (
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.core.exceptions import ConflictError, ForbiddenError
+from agent_eval.core.permissions import (
     DOMAIN_PERMISSION_CODES,
     PLATFORM_PERMISSION_CODES,
     PROJECT_PERMISSION_CODES,
     role_default_permissions,
 )
-from billing_qa.core.security import hash_api_token, hash_password
-from billing_qa.db.session import open_bypass_session
-from billing_qa.main import app
-from billing_qa.models.capability import DataSource
-from billing_qa.models.environment import Environment, EnvironmentVariable
-from billing_qa.models.model_config import ModelConfig
-from billing_qa.models.user import (
+from agent_eval.core.security import hash_api_token, hash_password
+from agent_eval.db.session import open_bypass_session
+from agent_eval.main import app
+from agent_eval.models.capability import DataSource
+from agent_eval.models.environment import Environment, EnvironmentVariable
+from agent_eval.models.model_config import ModelConfig
+from agent_eval.models.user import (
     SysAuditLog,
     SysPermission,
     SysRole,
@@ -46,7 +46,7 @@ from billing_qa.models.user import (
     sys_role_permission,
     sys_user_role,
 )
-from billing_qa.models.workspace import (
+from agent_eval.models.workspace import (
     AgentDomain,
     DomainMember,
     DomainRegistrationRequest,
@@ -56,7 +56,7 @@ from billing_qa.models.workspace import (
     ProjectMember,
     SysApiToken,
 )
-from billing_qa.services.auth.seed import sync_auth_seed
+from agent_eval.services.auth.seed import sync_auth_seed
 
 PASSWORD = "Str0ng-Passw0rd!"
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
@@ -229,7 +229,7 @@ def test_runner_only_gets_self_tokens_and_pat_forbidden_updated() -> None:
     assert "project:tokens:self" in runner
     assert "project:tokens:manage" not in runner
     assert "project:manage" not in runner
-    from billing_qa.core.permissions import PAT_FORBIDDEN_PERMISSIONS
+    from agent_eval.core.permissions import PAT_FORBIDDEN_PERMISSIONS
 
     # ARCH-007：通知自服务两项权限显式允许个人 PAT 申请。
     assert (
@@ -1071,7 +1071,7 @@ async def test_admin_promotes_to_multi_domain_and_downgrade_invalidates() -> Non
         dev_lead = await _role(db, "DOMAIN_DEV_LEAD")
         plan_qa = await _project(db, "ask-plan-qa")
         # 预置一把锁 ask-plan-qa 的项目 PAT，降权后应被吊销
-        raw_pat = "bqb_pat_" + secrets.token_urlsafe(24)
+        raw_pat = "ae_pat_" + secrets.token_urlsafe(24)
         db.add(
             SysApiToken(
                 user_id=promo_id,
@@ -1323,7 +1323,7 @@ async def test_domain_members_and_masked_candidates() -> None:
             assert any(m["user_id"] == alpha_id and m["email_masked"] for m in resp.json())
             # 移出域成员：同事务吊销失效项目 PAT
             async with open_bypass_session() as db:
-                raw = "bqb_pat_" + secrets.token_urlsafe(24)
+                raw = "ae_pat_" + secrets.token_urlsafe(24)
                 db.add(SysApiToken(user_id=alpha_id, project_id=bill_dev.id, name="x", token_prefix=raw[:16], token_hash=hash_api_token(raw), scopes=["case:read"], scope_type="PROJECT"))
                 await db.commit()
             member_id = next(m["id"] for m in (await client.get(f"/workspaces/domains/{bill.id}/members", headers=admin)).json() if m["user_id"] == alpha_id)
@@ -1378,7 +1378,7 @@ async def test_project_members_dynamic_roles_and_no_escalation(rbac_world: dict)
             assert resp.status_code == 403
             # 移除成员 → PAT 吊销
             async with open_bypass_session() as db:
-                raw = "bqb_pat_" + secrets.token_urlsafe(24)
+                raw = "ae_pat_" + secrets.token_urlsafe(24)
                 db.add(SysApiToken(user_id=newbie_id, project_id=bill_dev.id, name="x", token_prefix=raw[:16], token_hash=hash_api_token(raw), scopes=["case:read"], scope_type="PROJECT"))
                 await db.commit()
             resp = await client.delete(f"/workspaces/projects/{bill_dev.id}/members/{member_id}", headers=owner)
@@ -1534,7 +1534,7 @@ async def test_token_issue_list_rejects_forbidden_scopes(rbac_world: dict) -> No
         resp = await client.post("/auth/tokens", headers=runner, json={"name": "ci", "scopes": ["case:read", "task:read"], "scope_type": "PROJECT", "project_id": bill_dev})
         assert resp.status_code == 201, resp.text
         body = resp.json()
-        assert body["token"].startswith("bqb_pat_") and body["scope_type"] == "PROJECT"
+        assert body["token"].startswith("ae_pat_") and body["scope_type"] == "PROJECT"
         token_id = body["id"]
         for bad in (["user:read"], ["domain:asset_write"], ["project:members:manage"], ["project:tokens:manage"], ["*"], []):
             resp = await client.post("/auth/tokens", headers=runner, json={"name": "bad", "scopes": bad, "scope_type": "PROJECT", "project_id": bill_dev})
@@ -1568,7 +1568,7 @@ async def test_user_token_cross_domain_403_and_whitelist(rbac_world: dict) -> No
             resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-all", "scopes": ["case:read", "case:create", "case_flow:promote_approve"], "scope_type": "USER"})
             assert resp.status_code == 201, resp.text
             raw = resp.json()["token"]
-            assert raw.startswith("bqb_pat_") and resp.json()["project_id"] is None
+            assert raw.startswith("ae_pat_") and resp.json()["project_id"] is None
             h = {"Authorization": f"Bearer {raw}"}
             assert (await client.get("/cases", headers={**h, "X-Project-Id": str(bill_qa)})).status_code == 200
             assert (await client.get("/cases", headers={**h, "X-Project-Id": str(plan_qa)})).status_code == 200
@@ -1612,7 +1612,7 @@ async def test_global_admin_token_scopes_and_demotion_401() -> None:
             resp = await client.post("/auth/tokens", headers=adm, json={"name": "inspect", "scopes": ["ops:platform:read", "audit:read"], "scope_type": "GLOBAL", "expires_in_days": 30})
             assert resp.status_code == 201, resp.text
             raw = resp.json()["token"]
-            assert raw.startswith("bqb_adm_")
+            assert raw.startswith("ae_adm_")
             h = {"Authorization": f"Bearer {raw}"}
             assert (await client.get("/ops/storage-summary", headers=h)).status_code == 200
             assert (await client.get("/audit-logs", headers=h, params={"scope": "all"})).status_code == 200
@@ -1621,7 +1621,7 @@ async def test_global_admin_token_scopes_and_demotion_401() -> None:
             resp = await client.post("/auth/tokens", headers=adm, json={"name": "ops", "scopes": ["ops:cleanup"], "scope_type": "GLOBAL", "expires_in_days": 1})
             ops_raw = resp.json()["token"]
             assert (await client.post("/ops/maintenance/cleanup/run", headers={"Authorization": f"Bearer {ops_raw}"}, json={"dry_run": True})).status_code == 202
-            # 超管降权后 bqb_adm_ 立即 401
+            # 超管降权后 ae_adm_ 立即 401
             async with open_bypass_session() as db:
                 await db.execute(delete(sys_user_role).where(sys_user_role.c.user_id == adm2_id, sys_user_role.c.role_id == admin_role_id))
                 await db.commit()
@@ -1658,11 +1658,11 @@ async def test_mcp_http_with_user_and_global_tokens(rbac_world: dict) -> None:
                 admin = await _admin_headers(api)
                 resp = await api.post("/auth/tokens", headers=admin, json={"name": "mcp-adm", "scopes": ["user:read", "role:read", "audit:read", "ops:workers:read"], "scope_type": "GLOBAL", "expires_in_days": 1})
                 adm_tok = resp.json()["token"]
-                assert adm_tok.startswith("bqb_adm_")
+                assert adm_tok.startswith("ae_adm_")
                 resp = await _mcp_call(client, "manage_access_and_audit", {"action": "list_users"}, {"Authorization": f"Bearer {adm_tok}"})
                 assert resp.status_code == 200, resp.text
                 assert resp.json()["result"]["isError"] is False
-                resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 1}, {"Authorization": "Bearer bqb_adm_not-a-real-token"})
+                resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 1}, {"Authorization": "Bearer ae_adm_not-a-real-token"})
                 assert resp.status_code == 401
             finally:
                 await api.aclose()
@@ -1672,7 +1672,7 @@ async def test_mcp_http_with_user_and_global_tokens(rbac_world: dict) -> None:
 # WP-07：case_flow 三层收口、反复流转 5 大防线与 QA_GOLDEN 盲测闭环
 # --------------------------------------------------------------------------- #
 async def _current_user(user_id: int) -> CurrentUser:
-    from billing_qa.core.security import _load_user_from_db
+    from agent_eval.core.security import _load_user_from_db
 
     async with open_bypass_session() as db:
         row = await db.get(SysUser, user_id)
@@ -1680,9 +1680,9 @@ async def _current_user(user_id: int) -> CurrentUser:
 
 
 async def _mk_case(project_id: int, code: str, *, lineage: str, tier: str = "DEV_WORKING", env_id: int | None = None, expected: str = "账单总额为 100.00 元") -> int:
-    from billing_qa.models.test_case import TestCase as CaseModel
-    from billing_qa.models.test_case import TestCaseRevision as RevisionModel
-    from billing_qa.services.revision.snapshot import build_snapshot
+    from agent_eval.models.test_case import TestCase as CaseModel
+    from agent_eval.models.test_case import TestCaseRevision as RevisionModel
+    from agent_eval.services.revision.snapshot import build_snapshot
 
     async with open_bypass_session() as db:
         case = CaseModel(
@@ -1715,7 +1715,7 @@ async def _mk_case(project_id: int, code: str, *, lineage: str, tier: str = "DEV
 
 
 async def _add_pass(project_id: int, case_id: int) -> None:
-    from billing_qa.models.execution import ExecutionRecord
+    from agent_eval.models.execution import ExecutionRecord
 
     async with open_bypass_session() as db:
         db.add(
@@ -1730,10 +1730,10 @@ async def _add_pass(project_id: int, case_id: int) -> None:
 
 async def _bump_case(case_id: int, *, with_pass: bool = False, **fields) -> None:
     """编辑用例产生新版本；``with_pass`` 同时补一条当前版本的 PASS 执行证据（门禁 3 要求当前版本有 PASS）。"""
-    from billing_qa.models.execution import ExecutionRecord
-    from billing_qa.models.test_case import TestCase as CaseModel
-    from billing_qa.models.test_case import TestCaseRevision as RevisionModel
-    from billing_qa.services.revision.snapshot import build_snapshot
+    from agent_eval.models.execution import ExecutionRecord
+    from agent_eval.models.test_case import TestCase as CaseModel
+    from agent_eval.models.test_case import TestCaseRevision as RevisionModel
+    from agent_eval.services.revision.snapshot import build_snapshot
 
     async with open_bypass_session() as db:
         case = await db.get(CaseModel, case_id)
@@ -1754,12 +1754,12 @@ async def _bump_case(case_id: int, *, with_pass: bool = False, **fields) -> None
 
 
 async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
-    from billing_qa.models.case_promotion import CasePromotion
-    from billing_qa.models.environment import Environment
-    from billing_qa.models.execution import ExecutionRecord
-    from billing_qa.models.test_case import TestCase as CaseModel
-    from billing_qa.models.test_case import TestCaseRevision as RevisionModel
-    from billing_qa.services.case_flow import service as cf
+    from agent_eval.models.case_promotion import CasePromotion
+    from agent_eval.models.environment import Environment
+    from agent_eval.models.execution import ExecutionRecord
+    from agent_eval.models.test_case import TestCase as CaseModel
+    from agent_eval.models.test_case import TestCaseRevision as RevisionModel
+    from agent_eval.services.case_flow import service as cf
 
     sfx = uuid.uuid4().hex[:6]
     async with open_bypass_session() as db:

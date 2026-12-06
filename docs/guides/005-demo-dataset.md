@@ -20,7 +20,7 @@ scope: Demo / Mock / QA
 
 ```powershell
 cd backend
-python -m billing_qa.db.init_db --demo --reset      # 清空用例/执行/取数资产后重建（幂等）
+python -m agent_eval.db.init_db --demo --reset      # 清空用例/执行/取数资产后重建（幂等）
 python scripts/seed_demo_history.py                 # 重建 9 条演示任务 + 1 条草稿沙箱试跑
 python scripts/seed_environment_runs.py --env-code QA-MOCK   # 真实引擎补 67 条 SSE 环境执行
 ```

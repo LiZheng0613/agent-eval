@@ -114,7 +114,7 @@ const CANDIDATE_SOURCE_LABELS: Record<string, string> = {
 }
 const CALIBER_SOURCE_LABELS: Record<string, string> = {
   BUSINESS_UI: '业务界面',
-  BILLING_SYSTEM: '计费系统',
+  BUSINESS_SYSTEM: '业务系统',
   CRM: 'CRM',
   DATA_WAREHOUSE: '数据仓库',
 }
@@ -1698,13 +1698,13 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             v-model="caliberForm.key"
             class="input"
             :disabled="editingCaliberId !== null"
-            placeholder="口径键，如 billing_period"
+            placeholder="口径键，如 report_period"
           />
           <input v-model="caliberForm.name" class="input" placeholder="口径名称" />
           <select v-model="caliberForm.canonical_source" class="input">
             <SelectButton />
             <option value="BUSINESS_UI">业务界面</option>
-            <option value="BILLING_SYSTEM">计费系统</option>
+            <option value="BUSINESS_SYSTEM">业务系统</option>
             <option value="CRM">CRM</option>
             <option value="DATA_WAREHOUSE">数据仓库</option>
           </select>

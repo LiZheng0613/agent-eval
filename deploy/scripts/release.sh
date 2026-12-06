@@ -7,9 +7,9 @@ set -euo pipefail
 # 发布流程（目标 < 20s 返回，不阻塞等待旧长耗时用例）：
 #   1. 前置检查 + 秒级备份 PG 元数据库（Trace 已外置，不需要备份大字段）
 #   2. db-init 执行前向兼容迁移
-#   3. API 蓝绿：拉起 bqb-api-${TAG} → 探活 → 原子改写 upstream_api.inc →
+#   3. API 蓝绿：拉起 ae-api-${TAG} → 探活 → 原子改写 upstream_api.inc →
 #      nginx -s reload → 停止旧 API 容器
-#   4. Worker 并存软排空：拉起 bqb-worker-qa/dev-${TAG} → 等待心跳注册 →
+#   4. Worker 并存软排空：拉起 ae-worker-qa/dev-${TAG} → 等待心跳注册 →
 #      ops_cli drain-old 写 DRAINING → 脚本立即返回，旧 Worker 在后台把在途
 #      用例跑完自然退出（绝不 cancel）
 #   5. 更新 cron 与 frontend
@@ -93,15 +93,15 @@ if [[ -n "${TARGET_VERSION}" ]]; then
 fi
 CURRENT_VERSION="${APP_VERSION:-latest}"
 RELEASE_SUFFIX="${RELEASE_SUFFIX:-$(date +%Y%m%d%H%M%S)}"
-NEW_API_CONTAINER="bqb-api-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
-NEW_WORKER_QA_CONTAINER="bqb-worker-qa-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
-NEW_WORKER_DEV_CONTAINER="bqb-worker-dev-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
-COMPOSE_PROJECT="${COMPOSE_PROJECT_NAME:-billing-qa}"
+NEW_API_CONTAINER="ae-api-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
+NEW_WORKER_QA_CONTAINER="ae-worker-qa-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
+NEW_WORKER_DEV_CONTAINER="ae-worker-dev-${CURRENT_VERSION}-${RELEASE_SUFFIX}"
+COMPOSE_PROJECT="${COMPOSE_PROJECT_NAME:-agent-eval}"
 TRACE_VOLUME="${COMPOSE_PROJECT}_trace_data"
-IMAGE_PREFIX="${IMAGE_REGISTRY:-billing-qa}"
+IMAGE_PREFIX="${IMAGE_REGISTRY:-agent-eval}"
 # 蓝绿容器由 docker run 独立启动，不经过 compose 的 environment 合并，
 # 必须显式补齐运行时低权限库/Redis 连接串，避免回退成超管或 localhost。
-RUNTIME_DATABASE_URL="${DATABASE_URL:-postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-batch_test}}"
+RUNTIME_DATABASE_URL="${DATABASE_URL:-postgresql+asyncpg://${DB_APP_USER:-agenteval_app}:${DB_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-agent_eval}}"
 RUNTIME_REDIS_URL="${REDIS_URL:-redis://:${REDIS_PASSWORD:-}@redis:6379/1}"
 
 # 统一日志宿主机目录：支持相对路径（相对仓库根目录）转绝对路径，避免 docker run -v 报错。
@@ -240,7 +240,7 @@ rollback_schema_preflight() {
             "${IMAGE_PREFIX}/backend:${CURRENT_VERSION}" \
             -c "cd /app && alembic current 2>/dev/null" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
     else
-        current_rev="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-billingqa}" -d "${POSTGRES_DB:-batch_test}" \
+        current_rev="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-agenteval}" -d "${POSTGRES_DB:-agent_eval}" \
             -tAc "SELECT version_num FROM alembic_version" 2>/dev/null | tr -d '[:space:]' || true)"
     fi
     if [[ -z "${current_rev}" ]]; then
@@ -429,7 +429,7 @@ wait_workers_registered() {
     local api_container="$1" qa_id="$2" dev_id="$3" deadline
     deadline=$(( $(date +%s) + WORKER_READY_TIMEOUT ))
     while [[ $(date +%s) -lt ${deadline} ]]; do
-        if docker exec "${api_container}" python -m billing_qa.ops_cli list 2>/dev/null \
+        if docker exec "${api_container}" python -m agent_eval.ops_cli list 2>/dev/null \
             | awk -v qa="${qa_id}" -v dev="${dev_id}" '{ base=$1; sub(/#.*/, "", base); if (base == qa || base == dev) found++ } END { exit(found >= 2 ? 0 : 1) }'; then
             return 0
         fi
@@ -477,7 +477,7 @@ deploy_api_blue_green() {
     reload_frontend
     # 旧 API 容器现在没有流量，优雅停止。
     local old
-    for old in $(docker ps --filter 'name=bqb-api-' --format '{{.Names}}'); do
+    for old in $(docker ps --filter 'name=ae-api-' --format '{{.Names}}'); do
         if [[ "${old}" != "${NEW_API_CONTAINER}" ]]; then
             echo "[INFO] 停止旧 API 容器 ${old}（优雅停机 60s）"
             # m-10：显式 -t 60，与 compose stop_grace_period: 60s 对齐，
@@ -487,7 +487,7 @@ deploy_api_blue_green() {
     done
     # 清理历史上已退出的旧 API 容器，避免残留堆积。
     local stale_api
-    for stale_api in $(docker ps -a --filter 'name=bqb-api-' --filter 'status=exited' --format '{{.Names}}'); do
+    for stale_api in $(docker ps -a --filter 'name=ae-api-' --filter 'status=exited' --format '{{.Names}}'); do
         docker rm "${stale_api}" >/dev/null 2>&1 || true
     done
 }
@@ -502,20 +502,20 @@ deploy_workers_soft_drain() {
     # 导致旧版本继续注册为 ACTIVE、与新版本混跑。发版时先关闭旧 Worker 的重启策略，
     # 使其在途用例跑完后真正下线；新 Worker 仍保留 on-failure 以应对异常退出。
     local old_worker
-    for old_worker in $(docker ps --filter 'name=bqb-worker-' --format '{{.Names}}'); do
+    for old_worker in $(docker ps --filter 'name=ae-worker-' --format '{{.Names}}'); do
         if [[ "${old_worker}" != "${NEW_WORKER_QA_CONTAINER}" && "${old_worker}" != "${NEW_WORKER_DEV_CONTAINER}" ]]; then
             echo "[INFO] 关闭旧 Worker 重启策略 ${old_worker}"
             docker update --restart=no "${old_worker}" >/dev/null || true
         fi
     done
     echo "[INFO] 向旧 Worker 写 DRAINING（支持同 TAG 重发软排空，绝不强杀在途长用例）"
-    docker exec "${api_container}" python -m billing_qa.ops_cli drain-old \
+    docker exec "${api_container}" python -m agent_eval.ops_cli drain-old \
         --keep-version "${CURRENT_VERSION}" \
         --keep-worker-id "${NEW_WORKER_QA_CONTAINER}" \
         --keep-worker-id "${NEW_WORKER_DEV_CONTAINER}"
     # 清理历史上已经自然退出（Exited 0）的残余容器，不影响在途旧 Worker。
     local stale
-    for stale in $(docker ps -a --filter 'name=bqb-worker-' --filter 'status=exited' --format '{{.Names}}'); do
+    for stale in $(docker ps -a --filter 'name=ae-worker-' --filter 'status=exited' --format '{{.Names}}'); do
         docker rm "${stale}" >/dev/null 2>&1 || true
     done
 }
@@ -524,8 +524,8 @@ status_action() {
     "${COMPOSE[@]}" ps
     echo ""
     echo "独立蓝绿容器:"
-    docker ps --filter 'name=bqb-api-' --format 'table {{.Names}}\t{{.Status}}'
-    docker ps --filter 'name=bqb-worker-' --format 'table {{.Names}}\t{{.Status}}'
+    docker ps --filter 'name=ae-api-' --format 'table {{.Names}}\t{{.Status}}'
+    docker ps --filter 'name=ae-worker-' --format 'table {{.Names}}\t{{.Status}}'
     if [[ -f "${HISTORY_FILE}" ]]; then
         echo ""
         echo "最近发布记录:"
@@ -559,7 +559,7 @@ case "${ACTION}" in
             echo "[INFO] 确保内置 postgres 与 redis 就绪..."
             "${COMPOSE[@]}" up -d --wait postgres redis
             if [[ "${SKIP_BACKUP}" != "true" ]]; then
-                if "${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-billingqa}" -d "${POSTGRES_DB:-batch_test}" \
+                if "${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER:-agenteval}" -d "${POSTGRES_DB:-agent_eval}" \
                     -tAc "SELECT to_regclass('public.alembic_version')" 2>/dev/null | grep -q "alembic_version"; then
                     ENV_FILE="${ENV_FILE}" "${ROOT_DIR}/deploy/scripts/backup-db.sh" backup
                 else

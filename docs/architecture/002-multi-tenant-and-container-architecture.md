@@ -29,9 +29,9 @@ scope: Backend / PostgreSQL RLS / Trace Storage / Containers / Deployment
 
 | 维度 | 强制规范 |
 | :--- | :--- |
-| **PG 双角色与启动熔断** | 迁移/建库使用表所有者账号 `billingqa`；应用运行时强制使用低权限账号 `billingqa_app`（`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`）。应用启动期执行 `verify_rls_runtime_role()`，检测到 `SUPERUSER` 或 `BYPASSRLS` 直接阻断启动。 |
+| **PG 双角色与启动熔断** | 迁移/建库使用表所有者账号 `agenteval`；应用运行时强制使用低权限账号 `agenteval_app`（`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`）。应用启动期执行 `verify_rls_runtime_role()`，检测到 `SUPERUSER` 或 `BYPASSRLS` 直接阻断启动。 |
 | **事务级 RLS 与 Fail-Closed** | 严禁会话级 `SET`；全部 GUC 使用 `SELECT set_config(..., true)` 并由 SQLAlchemy `after_begin` 事件覆盖同会话多次 `commit()` 的上下文重放。未设上下文时默认拒绝（读返回 0 行、写抛出权限错误）。 |
-| **时间与状态口径** | 全部时间列使用 naive `DateTime` + `billing_qa.db.base.now()`（容器 `TZ=Asia/Shanghai`），入参 ISO 带时区时间统一经 `normalize_local()` 归一化；执行终态为 `PASS`，排队态为 `QUEUED`，任务终止态为 `ABORTED`。 |
+| **时间与状态口径** | 全部时间列使用 naive `DateTime` + `agent_eval.db.base.now()`（容器 `TZ=Asia/Shanghai`），入参 ISO 带时区时间统一经 `normalize_local()` 归一化；执行终态为 `PASS`，排队态为 `QUEUED`，任务终止态为 `ABORTED`。 |
 | **Expand-and-Contract 迁移** | 零停机发布期严禁破坏性 `DROP COLUMN` 或破坏性改列类型，保障新老 API / Worker 容器并存期前向兼容。 |
 | **长耗时用例必达终态** | Worker 进入 `DRAINING` 后停止抢占新用例，**严禁 `task.cancel()`**，持续为在途用例续租直至全部自然进入终态、写库落盘后以退出码 `0` 退场。 |
 
@@ -43,7 +43,7 @@ scope: Backend / PostgreSQL RLS / Trace Storage / Containers / Deployment
 flowchart TB
     subgraph Client["客户端与外部集成"]
         Browser["Vue 3 SPA 浏览器\n(Tab 独立内存 activeProjectId\n/p/:projectCode/... & /domains & /onboarding & /admin/...)"]
-        Agent["外部 AI Agent / CI\n(PROJECT/USER: bqb_pat_* | GLOBAL: bqb_adm_*)"]
+        Agent["外部 AI Agent / CI\n(PROJECT/USER: ae_pat_* | GLOBAL: ae_adm_*)"]
     end
 
     subgraph Edge["边缘与反向代理层"]
@@ -52,9 +52,9 @@ flowchart TB
     end
 
     subgraph App["后端五类进程无状态容器群 (同一非 root 镜像 UID 10001, read_only: true)"]
-        API["api (bqb-api-{TAG})\nUvicorn 多 Worker\nHTTP / WebSocket / MCP\nINLINE_WORKER_ENABLED=false"]
-        WQA["worker-qa (bqb-worker-qa-{TAG})\nWORKER_STAGE_FILTER=QA\nrestart: on-failure"]
-        WDEV["worker-dev (bqb-worker-dev-{TAG})\nWORKER_STAGE_FILTER=DEV\nrestart: on-failure"]
+        API["api (ae-api-{TAG})\nUvicorn 多 Worker\nHTTP / WebSocket / MCP\nINLINE_WORKER_ENABLED=false"]
+        WQA["worker-qa (ae-worker-qa-{TAG})\nWORKER_STAGE_FILTER=QA\nrestart: on-failure"]
+        WDEV["worker-dev (ae-worker-dev-{TAG})\nWORKER_STAGE_FILTER=DEV\nrestart: on-failure"]
         CRON["cron\n定时计划入队 + 按项目 TTL 清理\n+ 孤儿租约回收"]
         INIT["db-init (一次性容器)\nalembic upgrade head\n+ 幂等建低权限账号与默认种子"]
     end
@@ -68,8 +68,8 @@ flowchart TB
     Browser --> TLS --> NGX
     Agent --> TLS
     NGX --> API
-    INIT -.迁移账号 billingqa.-> PG
-    API & WQA & WDEV & CRON -- "低权限 billingqa_app" --> PG
+    INIT -.迁移账号 agenteval.-> PG
+    API & WQA & WDEV & CRON -- "低权限 agenteval_app" --> PG
     API & WQA & WDEV & CRON --> RD
     API & WQA & WDEV & CRON --> FS
 ```
@@ -117,7 +117,7 @@ flowchart TB
 | `app.current_domain_id` | 整数字符串 / `''` | 锁定 L2 `DOMAIN` 行与 `case_promotion` 业务域边界。 |
 | `app.can_write_domain` | `'on'` / `'off'` | 仅当当前主体持有对应业务域 `domain:asset_write`（含域成员及 QA 维护/负责人）或非降权平台管理员时为 `'on'`，PG 内核级阻断无权主体改写 `DOMAIN` 共享标准（详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 3.3、4.4 节）。 |
 
-### 4.2 PostgreSQL RLS 策略定义（`billing_qa/db/rls.py`）
+### 4.2 PostgreSQL RLS 策略定义（`agent_eval/db/rls.py`）
 
 ```sql
 -- 1. L3 强隔离表 (13 张)
@@ -190,7 +190,7 @@ WITH CHECK ( ... 同上 ... );
 
 * **三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）**：平台级（`SYSTEM_ADMIN` / `PLATFORM_AUDITOR` / `PLATFORM_MEMBER`）、业务域级（`DOMAIN_OWNER` / `DOMAIN_ARCHITECT` / `DOMAIN_ASSET_MANAGER` / `DOMAIN_VIEWER`）与项目级（`PROJECT_OWNER` / `PROJECT_MAINTAINER` / `PROJECT_RUNNER` / `PROJECT_VIEWER`），以及自定义角色与严格作用域隔离规则，统一见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 3 节。
 * **字段级密钥、环境、运维与审计可见性**：`PLATFORM` 模型密钥仅 `SYSTEM_ADMIN` 可见、`PERSONAL` 环境密钥仅本人与超管可见、跨租户运维操作走 `require_platform_permission`、审计日志按 `project_id`/`domain_id` 分层收口，详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 5 节。
-* **三类用户绑定 API/MCP 令牌**：`PROJECT`（`bqb_pat_*` 锁定单项目）、`USER`（`bqb_pat_*` 多项目动态权限交集）与 `GLOBAL`（`bqb_adm_*` 仅 `SYSTEM_ADMIN` 可签发、显式 scopes + 强制过期时间），详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节与 [`ARCH-003`](003-mcp-integration.md) 第 3 节。
+* **三类用户绑定 API/MCP 令牌**：`PROJECT`（`ae_pat_*` 锁定单项目）、`USER`（`ae_pat_*` 多项目动态权限交集）与 `GLOBAL`（`ae_adm_*` 仅 `SYSTEM_ADMIN` 可签发、显式 scopes + 强制过期时间），详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节与 [`ARCH-003`](003-mcp-integration.md) 第 3 节。
 
 ### 5.2 WebSocket 与 EventBus Fail-Closed 通道隔离
 
@@ -234,7 +234,7 @@ WITH CHECK ( ... 同上 ... );
 
 ### 6.5 前端多标签页与路由隔离
 
-* `frontend/src/api/client.ts` 使用 Tab 内独立内存变量 `activeProjectId` 注入 `X-Project-Id` 与 WS `project_id`（不再读跨 Tab 共享的 `localStorage['billing_qa_current_project_id']`）；`localStorage['billing_qa_last_project']` 仅作根路径默认跳转记忆。
+* `frontend/src/api/client.ts` 使用 Tab 内独立内存变量 `activeProjectId` 注入 `X-Project-Id` 与 WS `project_id`（不再读跨 Tab 共享的 `localStorage['agent_eval_current_project_id']`）；`localStorage['agent_eval_last_project']` 仅作根路径默认跳转记忆。
 * `router.ts` 与 `usePermissions.ts` 严格分离三类路由上下文：
   * 项目工作区 `/p/:projectCode/...` 按 `canInProject(code) = auth.isAdmin || workspace.can(code)` 校验（禁止用平台权限越权放行项目页面）；
   * 业务域总览 `/domains` 与自助入项引导中心 `/onboarding` 按对应域/登录态守卫路由；
@@ -248,11 +248,11 @@ WITH CHECK ( ... 同上 ... );
 
 | 服务角色 | 镜像与用户 | 启动入口 | 关键资源与安全配置 | 重启与探针策略 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`db-init`** | `billing-qa/backend` (`billingqa`, UID `10001`) | `init-db` | 使用 `MIGRATION_DATABASE_URL`（`billingqa`）执行迁移、幂等建 `billingqa_app` 与种子；`cap_drop: ALL`、`no-new-privileges` | `restart: "no"`（完成后退出） |
-| **`api`** | 同上 | `api`（Uvicorn `--workers ${API_WORKERS:-2}`） | 低权限 `billingqa_app`、`INLINE_WORKER_ENABLED=false`、`read_only: true`、`/tmp` tmpfs 512m、`trace_data:/data/traces`、`ulimits.nofile=65535`、CPU 2 / Mem 2G | `restart: unless-stopped`；HTTP `/health` 探针 |
+| **`db-init`** | `agent-eval/backend` (`agenteval`, UID `10001`) | `init-db` | 使用 `MIGRATION_DATABASE_URL`（`agenteval`）执行迁移、幂等建 `agenteval_app` 与种子；`cap_drop: ALL`、`no-new-privileges` | `restart: "no"`（完成后退出） |
+| **`api`** | 同上 | `api`（Uvicorn `--workers ${API_WORKERS:-2}`） | 低权限 `agenteval_app`、`INLINE_WORKER_ENABLED=false`、`read_only: true`、`/tmp` tmpfs 512m、`trace_data:/data/traces`、`ulimits.nofile=65535`、CPU 2 / Mem 2G | `restart: unless-stopped`；HTTP `/health` 探针 |
 | **`worker-qa` / `worker-dev`** | 同上 | `worker`（`WORKER_STAGE_FILTER=QA\|DEV`） | 同 `api` 加固基线；按项目窗口函数公平抢占 `QUEUED` + Redis ZSET 三层并发槽位（项目/环境/任务）+ 15s 续租 + 1200s 硬超时 | **`restart: on-failure`**（软排空 `exit 0` 不自动拉起）；PID 1 存活探针 |
 | **`cron`** | 同上 | `cron` | 同 `api` 加固基线；CPU 1 / Mem 1G；定时计划通过 `request_task_start()` 写 `QUEUED` 入队（**不在 `cron` 内直跑批量任务**）+ 孤儿回收（回收后发唤醒）+ 按项目 TTL 清理 | `restart: unless-stopped`；PID 1 存活探针 |
-| **`frontend`** | `billing-qa/frontend` (`nginx-unprivileged:1.27`, UID 非 root) | Nginx 8080 | `read_only: true`、tmpfs(`/tmp`, `/var/cache/nginx`, `/etc/nginx/conf.d`)、`cap_drop: ALL`、挂载 `./deploy/nginx/upstream_api.inc:ro`、WS/MCP 长连接 `3600s` + `proxy_buffering off` + CSP/安全头 | `restart: unless-stopped`；`/nginx-health` 探针 |
+| **`frontend`** | `agent-eval/frontend` (`nginx-unprivileged:1.27`, UID 非 root) | Nginx 8080 | `read_only: true`、tmpfs(`/tmp`, `/var/cache/nginx`, `/etc/nginx/conf.d`)、`cap_drop: ALL`、挂载 `./deploy/nginx/upstream_api.inc:ro`、WS/MCP 长连接 `3600s` + `proxy_buffering off` + CSP/安全头 | `restart: unless-stopped`；`/nginx-health` 探针 |
 | **`postgres` / `redis`** | `postgres:16-alpine` / `redis:7-alpine` | 内置或通过 `deploy/compose/docker-compose.external-db.yml` 停用切外部托管 | PG 持久化卷 `pg_data`；Redis 强制 `--requirepass`、关闭 RDB/AOF 仅作控制面与缓存 | `restart: unless-stopped`；`pg_isready` / `redis-cli ping` |
 
 ### 7.2 零停机蓝绿与 Worker 并存软排空发布流程（`deploy/scripts/release.sh`）
@@ -262,14 +262,14 @@ sequenceDiagram
     participant Ops as release.sh
     participant DB as db-init / PG
     participant NGX as frontend (Nginx)
-    participant API as bqb-api (蓝/绿)
-    participant WK as bqb-worker-qa/dev (新/旧)
+    participant API as ae-api (蓝/绿)
+    participant WK as ae-worker-qa/dev (新/旧)
 
     Ops->>DB: 1. 前置校验 + 元库秒级备份 + 运行 db-init (Expand-and-Contract 迁移)
-    Ops->>API: 2. 拉起新版 bqb-api-{TAG}-{TS} 并探活 /health
+    Ops->>API: 2. 拉起新版 ae-api-{TAG}-{TS} 并探活 /health
     Ops->>NGX: 3. 原地覆写 upstream_api.inc -> nginx -t && nginx -s reload
-    Ops->>API: 4. 优雅停止旧版 bqb-api-* 并清理历史已退出 API 容器
-    Ops->>WK: 5. 拉起新版 bqb-worker-qa/dev-{TAG}-{TS} (WORKER_ID=容器名) 并等待心跳注册
+    Ops->>API: 4. 优雅停止旧版 ae-api-* 并清理历史已退出 API 容器
+    Ops->>WK: 5. 拉起新版 ae-worker-qa/dev-{TAG}-{TS} (WORKER_ID=容器名) 并等待心跳注册
     Ops->>WK: 6. 执行 ops_cli drain-old --keep-worker-id ... 标记全部旧 Worker=DRAINING (支持同 TAG 重发)
     Ops->>NGX: 7. 更新 cron 与 frontend 并健康检查 (< 20s 立即返回)
     Note over WK: 旧 Worker 停止抢占新用例，持续续租直至全部在途长用例自然到达终态，随后 exit 0 退场
@@ -283,9 +283,9 @@ sequenceDiagram
 APP_ENV=prod
 DEBUG=false
 SECRET_KEY=<32位以上强随机密钥，上线后切勿随意更换>
-POSTGRES_USER=billingqa
+POSTGRES_USER=agenteval
 POSTGRES_PASSWORD=<强密码>
-DB_APP_USER=billingqa_app
+DB_APP_USER=agenteval_app
 DB_APP_PASSWORD=<强密码>
 ENFORCE_RLS_RUNTIME_CHECK=true
 REDIS_PASSWORD=<强密码>

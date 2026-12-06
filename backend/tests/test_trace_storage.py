@@ -7,15 +7,15 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from billing_qa.core.config import settings
-from billing_qa.core.context import project_context
-from billing_qa.models.execution import ExecutionRecord, TurnTrace
-from billing_qa.services.storage.hydrate import (
+from agent_eval.core.config import settings
+from agent_eval.core.context import project_context
+from agent_eval.models.execution import ExecutionRecord, TurnTrace
+from agent_eval.services.storage.hydrate import (
     hydrate_execution_detail,
     hydrate_turns,
     load_case_snapshot,
 )
-from billing_qa.services.storage.trace_store import (
+from agent_eval.services.storage.trace_store import (
     HEAVY_TRACE_FIELDS,
     TraceStorageError,
     trace_store,
@@ -54,7 +54,7 @@ async def test_write_read_zstd_roundtrip_and_path_contract() -> None:
 
     data = await trace_store.read_execution_trace(project_id=7, ref=ref.ref)
     assert data is not None
-    assert data["schema"] == "billing-qa/execution-trace"
+    assert data["schema"] == "agent-eval/execution-trace"
     assert data["project_id"] == 7
     assert data["turns"]["1"]["generated_sql"] == "SELECT 100"
     assert data["turns"]["1"]["request_payload"]["body"]["query"] == "本月账单"

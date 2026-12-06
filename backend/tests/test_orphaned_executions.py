@@ -7,12 +7,12 @@ import uuid
 import pytest
 from sqlalchemy import delete, event, select, text
 
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, engine
-from billing_qa.models.execution import ExecutionRecord
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase
-from billing_qa.services.engine.scheduler import scheduler
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, engine
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
+from agent_eval.services.engine.scheduler import scheduler
 
 pytestmark = pytest.mark.asyncio
 

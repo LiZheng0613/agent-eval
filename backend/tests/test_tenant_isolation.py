@@ -1,7 +1,7 @@
 """Phase 1 真实 PostgreSQL RLS 与跨项目越权硬验收。
 
 全部用例标记 ``postgres_rls``：
-- 使用低权限 ``billingqa_app`` 连接；
+- 使用低权限 ``agenteval_app`` 连接；
 - 不注入任何默认项目上下文；
 - 直接验证 PG 策略、事务级 set_config、API/WS/MCP 越权拒绝。
 """
@@ -20,24 +20,24 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.api.v1.ws import _authenticate_ws, _authorize_ws_project
-from billing_qa.core.config import settings
-from billing_qa.core.context import project_context
-from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.security import create_access_token, hash_password
-from billing_qa.db.session import SessionLocal, engine
-from billing_qa.main import app
-from billing_qa.models.enums import UserStatus
-from billing_qa.models.environment import Environment
-from billing_qa.models.notification import (
+from agent_eval.api.v1.ws import _authenticate_ws, _authorize_ws_project
+from agent_eval.core.config import settings
+from agent_eval.core.context import project_context
+from agent_eval.core.permissions import PermissionCode
+from agent_eval.core.security import create_access_token, hash_password
+from agent_eval.db.session import SessionLocal, engine
+from agent_eval.main import app
+from agent_eval.models.enums import UserStatus
+from agent_eval.models.environment import Environment
+from agent_eval.models.notification import (
     NotificationDelivery,
     NotificationEvent,
 )
-from billing_qa.models.prompt_template import PromptTemplate
-from billing_qa.models.task import BatchTask
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.user import SysRole, SysUser, sys_user_role
-from billing_qa.models.workspace import Project, ProjectMember, SysApiToken
+from agent_eval.models.prompt_template import PromptTemplate
+from agent_eval.models.task import BatchTask
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.user import SysRole, SysUser, sys_user_role
+from agent_eval.models.workspace import Project, ProjectMember, SysApiToken
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 
@@ -86,7 +86,7 @@ async def tenant_fixture() -> dict:
     """bypass 建立 A/B 私有资产、项目成员与 PAT。"""
     suffix = uuid.uuid4().hex[:8]
     project_a, project_b = await _project_ids()
-    raw_token = f"bqb_pat_{secrets.token_urlsafe(32)}"
+    raw_token = f"ae_pat_{secrets.token_urlsafe(32)}"
     with project_context(None, None, True):
         async with SessionLocal() as db:
             case_a = TestCase(
@@ -213,7 +213,7 @@ async def tenant_fixture() -> dict:
 
 
 async def test_runtime_role_is_low_privilege_and_no_default_project() -> None:
-    """RLS 验收必须真实使用 billingqa_app，且不得存在默认项目回退。"""
+    """RLS 验收必须真实使用 agenteval_app，且不得存在默认项目回退。"""
     assert settings.default_project_code == ""
     async with engine.connect() as conn:
         row = (
@@ -227,7 +227,7 @@ async def test_runtime_role_is_low_privilege_and_no_default_project() -> None:
         await conn.rollback()
     assert row is not None
     user, is_super, bypass_rls = row
-    assert user == "billingqa_app"
+    assert user == "agenteval_app"
     assert is_super is False
     assert bypass_rls is False
 

@@ -27,11 +27,11 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from sqlalchemy import or_, select  # noqa: E402 - 先调整 sys.path 与输出编码
 
-from billing_qa.db.session import SessionLocal  # noqa: E402
-from billing_qa.models.enums import ExecutionSource  # noqa: E402
-from billing_qa.models.environment import Environment  # noqa: E402
-from billing_qa.models.test_case import TestCase, TestCaseRevision  # noqa: E402
-from billing_qa.services.engine.executor import CaseExecutor  # noqa: E402
+from agent_eval.db.session import SessionLocal  # noqa: E402
+from agent_eval.models.enums import ExecutionSource  # noqa: E402
+from agent_eval.models.environment import Environment  # noqa: E402
+from agent_eval.models.test_case import TestCase, TestCaseRevision  # noqa: E402
+from agent_eval.services.engine.executor import CaseExecutor  # noqa: E402
 
 # 慢响应用例只在「在途终止」演示中执行，避免 30s 单次调用拖长环境回归。
 SLOW_CASE_CODE = "DEMO-SINGLE-SLOW-ABORT"

@@ -9,22 +9,22 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.test_case import TestCase, TestCaseRevision
-from billing_qa.schemas.case import validate_request_variables
-from billing_qa.services.adapter.session import (
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.test_case import TestCase, TestCaseRevision
+from agent_eval.schemas.case import validate_request_variables
+from agent_eval.services.adapter.session import (
     CLIENT_GENERATED,
     SERVER_RETURNED,
     init_session_id,
     resolve_session_mode,
     session_updates_from_response,
 )
-from billing_qa.services.engine.executor import CaseExecutor
-from billing_qa.services.storage.hydrate import hydrate_turns
+from agent_eval.services.engine.executor import CaseExecutor
+from agent_eval.services.storage.hydrate import hydrate_turns
 
 
 # ---------------------------------------------------------------------- #

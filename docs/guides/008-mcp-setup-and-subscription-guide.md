@@ -26,9 +26,9 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 
 | 令牌类型 | 前缀 | 适用场景 | 项目切换能力 |
 | :--- | :--- | :--- | :--- |
-| **单项目令牌 (`PROJECT`)** | `bqb_pat_` | CI 流水线、单项目专属 Agent | 锁定创建时选定的 `project_id`，切项目会被拒绝 |
-| **个人多项目令牌 (`USER`)** | `bqb_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的项目 |
-| **超管全局令牌 (`GLOBAL`)** | `bqb_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨全平台与管理面 |
+| **单项目令牌 (`PROJECT`)** | `ae_pat_` | CI 流水线、单项目专属 Agent | 锁定创建时选定的 `project_id`，切项目会被拒绝 |
+| **个人多项目令牌 (`USER`)** | `ae_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的项目 |
+| **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨全平台与管理面 |
 
 3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天）与 **`scopes` 权限范围**（逗号分隔）。
 
@@ -59,12 +59,12 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "billing-qa": {
+    "agent-eval": {
       "type": "remote",
       "url": "https://<你的平台地址>/mcp",
       "enabled": true,
       "headers": {
-        "Authorization": "Bearer bqb_pat_替换为你的令牌"
+        "Authorization": "Bearer ae_pat_替换为你的令牌"
       }
     }
   }
@@ -80,11 +80,11 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 ```json
 {
   "mcpServers": {
-    "billing-qa": {
+    "agent-eval": {
       "url": "https://<你的平台地址>/mcp",
       "type": "http",
       "headers": {
-        "Authorization": "Bearer bqb_pat_替换为你的令牌"
+        "Authorization": "Bearer ae_pat_替换为你的令牌"
       }
     }
   }
@@ -101,7 +101,7 @@ get_my_context()
 
 返回结果包含当前用户基本信息、`token_scope`、`scopes` 以及可切换的项目列表 `projects`（每项含 `id`、`code`、`name`、`stage`、`domain_id`、`domain_code`、`role`）。后续调用业务工具时：
 
-- **使用 `USER` / `GLOBAL` 令牌**：在工具参数传入 `project_id=<id>` 或 `project_code="<code>"`（如 `get_dashboard_overview(project_code="billing-qa-dev")`）；
+- **使用 `USER` / `GLOBAL` 令牌**：在工具参数传入 `project_id=<id>` 或 `project_code="<code>"`（如 `get_dashboard_overview(project_code="ask-bill-dev")`）；
 - **使用 `PROJECT` 令牌**：默认锁定签发项目；若传入其他项目会触发 `MCP_PROJECT_LOCKED`。
 
 ---
@@ -227,17 +227,17 @@ get_my_context()
 }
 ```
 
-亦可一次性全部已读：`manage_notifications(action="mark_all_read")`；或直接让 Agent 挂载只读资源 `billing-qa://me/inbox` 与 Prompt `triage_notification_alert`。
+亦可一次性全部已读：`manage_notifications(action="mark_all_read")`；或直接让 Agent 挂载只读资源 `agent-eval://me/inbox` 与 Prompt `triage_notification_alert`。
 
 ---
 
 ## 4. 实时接收推送：`WS /api/v1/ws/notifications` 接入协议
 
-如果希望外部 Agent / 小助手在无公网回调地址的前提下 **秒级收通知**，可使用同一枚具有 `notification:read` scope 的 `bqb_pat_*` 建立 WebSocket 长连接：
+如果希望外部 Agent / 小助手在无公网回调地址的前提下 **秒级收通知**，可使用同一枚具有 `notification:read` scope 的 `ae_pat_*` 建立 WebSocket 长连接：
 
 1. **连接地址与鉴权**：
    - `wss://<你的平台地址>/api/v1/ws/notifications?since_id=<上次收到的最大delivery_id>`
-   - 请求头携带：`Authorization: Bearer bqb_pat_...`
+   - 请求头携带：`Authorization: Bearer ae_pat_...`
 2. **建连初始帧**：连接成功后先收到一条就绪帧，随后按 `since_id` 自动补推最多 200 条未读站内消息：
    ```json
    {
@@ -269,7 +269,7 @@ get_my_context()
 | 错误码 / 现象 | 原因 | 处理方式 |
 | :--- | :--- | :--- |
 | `401 Unauthorized` | 令牌不存在、已过期或已吊销；或用户已停用 | 在个人中心「MCP 令牌」重新签发并更新客户端请求头 |
-| `403 MCP_PLATFORM_FORBIDDEN` | 使用 `PROJECT` / `USER` 令牌访问平台治理面 | 个人 PAT 仅允许项目内与本人自服务调用；管理面需超管签发 `GLOBAL`（`bqb_adm_`）令牌 |
+| `403 MCP_PLATFORM_FORBIDDEN` | 使用 `PROJECT` / `USER` 令牌访问平台治理面 | 个人 PAT 仅允许项目内与本人自服务调用；管理面需超管签发 `GLOBAL`（`ae_adm_`）令牌 |
 | `403 MCP_SCOPE_FORBIDDEN` | 令牌缺少当前工具或 action 所需 `scope` | 按 §1.2 检查是否缺少 `notification:read` / `notification:subscribe_self` 等 scope |
 | `MCP_PROJECT_LOCKED` | 使用 `PROJECT` 令牌却尝试传其他 `project_id` / `project_code` | 改用 `USER` 多项目令牌，或移除冲突的项目参数 |
 | `422`（保存矩阵时） | `rows` 引用了不存在或不属于本人的 `channel_id`、`domain_id`、`project_id` | 先用 `list_channels` / `get_my_context` 核对真实 ID 后重试 |

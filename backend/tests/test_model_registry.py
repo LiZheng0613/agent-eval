@@ -10,15 +10,15 @@ import pytest
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from billing_qa.api.v1.models import _ensure_single_active
-from billing_qa.api.v1.prompts import _build_sandbox_variables, _pick_model
-from billing_qa.core.exceptions import ConflictError, NotFoundError, ValidationError
-from billing_qa.db.session import open_bypass_session as SessionLocal
-from billing_qa.models.enums import ModelRole
-from billing_qa.models.model_config import ModelConfig
-from billing_qa.schemas.prompt import SandboxRequest
-from billing_qa.services.author.service import select_author_model
-from billing_qa.services.llm.registry import (
+from agent_eval.api.v1.models import _ensure_single_active
+from agent_eval.api.v1.prompts import _build_sandbox_variables, _pick_model
+from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
+from agent_eval.db.session import open_bypass_session as SessionLocal
+from agent_eval.models.enums import ModelRole
+from agent_eval.models.model_config import ModelConfig
+from agent_eval.schemas.prompt import SandboxRequest
+from agent_eval.services.author.service import select_author_model
+from agent_eval.services.llm.registry import (
     get_model,
     resolve_context,
     resolve_model,

@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from httpx import ASGITransport
 
-from billing_qa.services.capability.executors.base import CapabilityExecutorError
-from billing_qa.services.capability.executors.cypher_tool import (
+from agent_eval.services.capability.executors.base import CapabilityExecutorError
+from agent_eval.services.capability.executors.cypher_tool import (
     ERROR_CODES,
     CypherToolExecutor,
 )
@@ -108,7 +108,7 @@ async def test_read_only_guard_allows_match_with_write_word_in_string() -> None:
 )
 def test_dot_properties_named_like_write_keywords_are_allowed(query: str) -> None:
     """m-04：``n.set`` / ``n.delete`` 等合法只读属性不得被 ``\\bSET\\b`` 误杀。"""
-    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+    from agent_eval.services.capability.executors.cypher_tool import ensure_read_only
 
     ensure_read_only(query)
 
@@ -125,7 +125,7 @@ def test_dot_properties_named_like_write_keywords_are_allowed(query: str) -> Non
 )
 def test_real_write_clauses_are_still_forbidden(query: str) -> None:
     """m-04：点属性占位化后，真正的写子句仍必须严格拦截。"""
-    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+    from agent_eval.services.capability.executors.cypher_tool import ensure_read_only
 
     with pytest.raises(CapabilityExecutorError) as captured:
         ensure_read_only(query)
@@ -217,13 +217,13 @@ async def test_call_is_default_deny_for_non_readonly_procedures(query: str) -> N
     ],
 )
 async def test_readonly_procedure_whitelist_is_allowed(query: str) -> None:
-    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+    from agent_eval.services.capability.executors.cypher_tool import ensure_read_only
 
     ensure_read_only(query)
 
 
 async def test_call_subquery_depth_is_bounded_and_writes_inside_are_rejected() -> None:
-    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+    from agent_eval.services.capability.executors.cypher_tool import ensure_read_only
 
     ensure_read_only("MATCH (n) CALL { WITH n MATCH (m) RETURN m } RETURN n")
     nested = "MATCH (n) " + "CALL { WITH n " * 5 + "MATCH (m) RETURN m" + " }" * 5 + " RETURN n"
@@ -237,7 +237,7 @@ async def test_call_subquery_depth_is_bounded_and_writes_inside_are_rejected() -
 
 
 async def test_query_length_limit_is_enforced() -> None:
-    from billing_qa.services.capability.executors.cypher_tool import (
+    from agent_eval.services.capability.executors.cypher_tool import (
         MAX_QUERY_CHARS,
         ensure_read_only,
     )
@@ -249,7 +249,7 @@ async def test_query_length_limit_is_enforced() -> None:
 
 async def test_backtick_labels_in_readonly_queries_still_pass() -> None:
     """合法只读查询含反引号标签 / 带点与斜杠的标识符时不受影响。"""
-    from billing_qa.services.capability.executors.cypher_tool import ensure_read_only
+    from agent_eval.services.capability.executors.cypher_tool import ensure_read_only
 
     ensure_read_only("MATCH (n:`Bill//Item`) WHERE n.`amount(含税)` > 10 RETURN n.`a.b` AS x")
     ensure_read_only("MATCH (n:`it's`) RETURN n.`say \"hi\"` AS x")

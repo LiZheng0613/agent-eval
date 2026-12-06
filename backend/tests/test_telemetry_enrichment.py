@@ -14,29 +14,29 @@ import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import selectinload
 
-from billing_qa.core.asset_scope import resolve_l2_by_code
-from billing_qa.core.net_guard import SSRFBlockedError
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, open_bypass_session, open_scoped_session
-from billing_qa.models.environment import Environment
-from billing_qa.models.execution import ExecutionRecord, JudgeResult, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.telemetry_provider import TelemetryProvider
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.models.test_case import TestCaseRevision
-from billing_qa.models.workspace import Project
-from billing_qa.services.engine.context import ExecutionContext
-from billing_qa.services.engine.executor import (
+from agent_eval.core.asset_scope import resolve_l2_by_code
+from agent_eval.core.net_guard import SSRFBlockedError
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, open_bypass_session, open_scoped_session
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.telemetry_provider import TelemetryProvider
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision
+from agent_eval.models.workspace import Project
+from agent_eval.services.engine.context import ExecutionContext
+from agent_eval.services.engine.executor import (
     CaseExecutor,
     RunOutcome,
     _ExecutionFence,
     _RunProgress,
 )
-from billing_qa.services.revision.snapshot import build_snapshot
-from billing_qa.services.storage.hydrate import hydrate_execution_detail
-from billing_qa.services.storage.trace_store import trace_store
-from billing_qa.services.telemetry import runner as telemetry_runner
-from billing_qa.services.telemetry.base import (
+from agent_eval.services.revision.snapshot import build_snapshot
+from agent_eval.services.storage.hydrate import hydrate_execution_detail
+from agent_eval.services.storage.trace_store import trace_store
+from agent_eval.services.telemetry import runner as telemetry_runner
+from agent_eval.services.telemetry.base import (
     DataQueryTrace,
     TelemetryCollectContext,
     TelemetryCollectResult,
@@ -45,12 +45,12 @@ from billing_qa.services.telemetry.base import (
     TurnInputSnapshot,
     TurnTelemetryPatch,
 )
-from billing_qa.services.telemetry.client import managed_client
-from billing_qa.services.telemetry.registry import (
+from agent_eval.services.telemetry.client import managed_client
+from agent_eval.services.telemetry.registry import (
     create_telemetry_provider,
     register_telemetry_provider,
 )
-from billing_qa.services.telemetry.scheduler import (
+from agent_eval.services.telemetry.scheduler import (
     _commit_result,
     run_telemetry_backfill,
 )
@@ -415,7 +415,7 @@ async def stack(monkeypatch):
                 .where(Environment.id == env_id)
             )
         ).scalar_one()
-        from billing_qa.services.adapter.target_api import EnvContext
+        from agent_eval.services.adapter.target_api import EnvContext
 
         return ExecutionContext(
             env=EnvContext.from_orm(env),
@@ -430,7 +430,7 @@ async def stack(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "billing_qa.services.engine.executor.load_execution_context", fake_load
+        "agent_eval.services.engine.executor.load_execution_context", fake_load
     )
     monkeypatch.setattr(CaseExecutor, "_complete", _fake_complete())
     try:
@@ -926,7 +926,7 @@ async def test_scheduler_survives_plugin_failure(monkeypatch, stack) -> None:
 
 async def test_generic_http_blocks_absolute_path_ssrf() -> None:
     """回归：GENERIC_HTTP 的 path / health_path 渲染后严禁绝对 URL 逃逸覆盖 base_url。"""
-    from billing_qa.services.telemetry.generic_http import GenericHttpTelemetryProvider
+    from agent_eval.services.telemetry.generic_http import GenericHttpTelemetryProvider
 
     called = {"count": 0}
 
@@ -981,8 +981,8 @@ async def test_generic_http_blocks_absolute_path_ssrf() -> None:
 
 async def test_telemetry_provider_update_preserves_masked_secrets() -> None:
     """回归：编辑底座仅改非敏感头并回传脱敏 *** 时，不得抹除或覆盖库内真实密文。"""
-    from billing_qa.api.v1.telemetry_providers import _encrypt_auth_config
-    from billing_qa.services.telemetry.client import decode_auth_config
+    from agent_eval.api.v1.telemetry_providers import _encrypt_auth_config
+    from agent_eval.services.telemetry.client import decode_auth_config
 
     stored = _encrypt_auth_config(
         {"token": "REAL-TELEMETRY-SECRET", "headers": {"X-Env": "qa"}}
@@ -1001,8 +1001,8 @@ async def test_telemetry_provider_update_preserves_masked_secrets() -> None:
 
 async def test_refresh_execution_telemetry_rejects_inflight_execution() -> None:
     """回归：在途执行（QUEUED/RUNNING）禁止手工重拉外部调用链，防止与 Worker 竞态。"""
-    from billing_qa.api.v1.executions import refresh_execution_telemetry
-    from billing_qa.core.exceptions import ConflictError
+    from agent_eval.api.v1.executions import refresh_execution_telemetry
+    from agent_eval.core.exceptions import ConflictError
 
     class _FakeRecord:
         status = "RUNNING"
@@ -1078,7 +1078,7 @@ def _p11_ctx(client: httpx.AsyncClient, turns: int) -> TelemetryCollectContext:
 
 
 async def test_p1_2_async_detail_partial_failure_keeps_successful_patches() -> None:
-    from billing_qa.services.telemetry.generic_http import GenericHttpTelemetryProvider
+    from agent_eval.services.telemetry.generic_http import GenericHttpTelemetryProvider
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/list":
@@ -1123,21 +1123,21 @@ async def test_p1_2_async_detail_partial_failure_keeps_successful_patches() -> N
 async def test_p1_3_oversized_telemetry_truncated_but_trace_readable(
     monkeypatch, tmp_path
 ) -> None:
-    from billing_qa.services.storage.trace_store import (
+    from agent_eval.services.storage.trace_store import (
         TraceFileStore,
         trim_telemetry_payload,
     )
-    from billing_qa.services.telemetry.generic_http import GenericHttpTelemetryProvider
+    from agent_eval.services.telemetry.generic_http import GenericHttpTelemetryProvider
 
     # 单轨 raw_payload 硬预算：超限替换为截断摘要
-    monkeypatch.setattr("billing_qa.core.config.settings.trace_telemetry_track_raw_bytes", 1024)
+    monkeypatch.setattr("agent_eval.core.config.settings.trace_telemetry_track_raw_bytes", 1024)
     provider = GenericHttpTelemetryProvider({})
     bounded = provider._bounded_raw_payload({"blob": "x" * 5000})
     assert bounded["_truncated"] is True
     assert bounded["_original_bytes"] > 1024
 
     # rows 冷盘安全截断：保留完整 row_count 并标注截断
-    monkeypatch.setattr("billing_qa.core.config.settings.trace_telemetry_max_rows", 2)
+    monkeypatch.setattr("agent_eval.core.config.settings.trace_telemetry_max_rows", 2)
     rows, row_count, truncated = provider._cap_rows([["r1"], ["r2"], ["r3"]])
     assert rows == [["r1"], ["r2"]]
     assert row_count == 3
@@ -1165,8 +1165,8 @@ async def test_p1_3_oversized_telemetry_truncated_but_trace_readable(
     ]
 
     # 真正落盘 → 读取：解压上限内主轨迹与截断遥测均可用
-    monkeypatch.setattr("billing_qa.core.config.settings.trace_max_decompressed_bytes", 50000)
-    monkeypatch.setattr("billing_qa.core.config.settings.trace_storage_dir", str(tmp_path))
+    monkeypatch.setattr("agent_eval.core.config.settings.trace_max_decompressed_bytes", 50000)
+    monkeypatch.setattr("agent_eval.core.config.settings.trace_storage_dir", str(tmp_path))
     store = TraceFileStore()
     project_id = 987654
     execution_id = 987654321
@@ -1254,8 +1254,8 @@ async def test_p2_1_commit_result_rejects_attempt_mismatch(stack) -> None:
 # 11) P2-2：绑定底座必须存在、启用且未弃用
 # ---------------------------------------------------------------------- #
 async def test_p2_2_environment_binding_requires_usable_provider() -> None:
-    from billing_qa.api.v1.environments import _assert_telemetry_provider_bindable
-    from billing_qa.core.exceptions import ValidationError
+    from agent_eval.api.v1.environments import _assert_telemetry_provider_bindable
+    from agent_eval.core.exceptions import ValidationError
 
     class _FakeDB:
         def __init__(self, row: Any) -> None:
@@ -1289,8 +1289,8 @@ async def test_p2_13_plugin_directory_autodiscovery(
     import importlib
     import sys
 
-    from billing_qa.services.telemetry import plugins as plugins_pkg
-    from billing_qa.services.telemetry.registry import (
+    from agent_eval.services.telemetry import plugins as plugins_pkg
+    from agent_eval.services.telemetry.registry import (
         _PROVIDERS,
         get_provider_class,
     )
@@ -1298,7 +1298,7 @@ async def test_p2_13_plugin_directory_autodiscovery(
     plugin_dir = tmp_path / "plugins"
     plugin_dir.mkdir()
     (plugin_dir / "demo_plugin.py").write_text(
-        "from billing_qa.services.telemetry.registry import register_telemetry_provider\n"
+        "from agent_eval.services.telemetry.registry import register_telemetry_provider\n"
         "\n"
         "@register_telemetry_provider\n"
         "class DemoPlugin:\n"
@@ -1322,8 +1322,8 @@ async def test_p2_13_plugin_directory_autodiscovery(
 # 13) P2-8：auth_config 列表元素递归保留脱敏占位符原密文
 # ---------------------------------------------------------------------- #
 async def test_p2_8_encrypt_auth_config_list_recursion_preserves_secret() -> None:
-    from billing_qa.api.v1.telemetry_providers import _encrypt_auth_config
-    from billing_qa.services.telemetry.client import decode_auth_config
+    from agent_eval.api.v1.telemetry_providers import _encrypt_auth_config
+    from agent_eval.services.telemetry.client import decode_auth_config
 
     stored = _encrypt_auth_config(
         {"accounts": [{"token": "REAL-LIST-SECRET"}, {"token": "SECOND"}]}
@@ -1343,7 +1343,7 @@ async def test_p2_8_encrypt_auth_config_list_recursion_preserves_secret() -> Non
 async def test_trim_telemetry_payload_terminates_cleanly_on_irreducible_main_trace(
     monkeypatch,
 ) -> None:
-    from billing_qa.services.storage import trace_store as ts_module
+    from agent_eval.services.storage import trace_store as ts_module
 
     calls = {"count": 0}
     real_json_size = ts_module._json_size
@@ -1398,8 +1398,8 @@ async def test_trim_telemetry_payload_terminates_cleanly_on_irreducible_main_tra
 async def test_save_sync_enforces_hard_decompressed_limit(
     monkeypatch, tmp_path
 ) -> None:
-    from billing_qa.core.config import settings
-    from billing_qa.services.storage.trace_store import TraceFileStore, TraceStorageError
+    from agent_eval.core.config import settings
+    from agent_eval.services.storage.trace_store import TraceFileStore, TraceStorageError
 
     monkeypatch.setattr(settings, "trace_max_decompressed_bytes", 1024)
     store = TraceFileStore()
@@ -1419,8 +1419,8 @@ async def test_save_sync_enforces_hard_decompressed_limit(
 async def test_scheduler_keeps_retryable_status_when_trace_save_fails(
     monkeypatch, stack
 ) -> None:
-    from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
-    from billing_qa.services.telemetry.scheduler import _commit_result
+    from agent_eval.services.storage.trace_store import TraceStorageError, trace_store
+    from agent_eval.services.telemetry.scheduler import _commit_result
 
     created = await _create_stack(
         target_url=stack["target_url"], gde_url=stack["gde_url"]
@@ -1469,9 +1469,9 @@ async def test_scheduler_keeps_retryable_status_when_trace_save_fails(
 # ---------------------------------------------------------------------- #
 async def test_inline_debug_team_prefix_backfill_and_scheduler_hydrate(stack) -> None:
     """P1-02 & P2-03：内联执行带团队前缀 trace 时写入 project_stage 且阶段 B 可正确 hydrate 与回填。"""
-    from billing_qa.core.context import project_context
-    from billing_qa.models.workspace import AgentDomain
-    from billing_qa.services.telemetry.scheduler import _candidates, _load_snapshot
+    from agent_eval.core.context import project_context
+    from agent_eval.models.workspace import AgentDomain
+    from agent_eval.services.telemetry.scheduler import _candidates, _load_snapshot
 
     created = await _create_stack(
         target_url=stack["target_url"], gde_url=stack["gde_url"]
@@ -1700,7 +1700,7 @@ async def test_runtime_token_and_jar_cookie_redacted_in_turn_pg_sse_and_cold_tra
     stack,
 ) -> None:
     """P1-04 & P2-16：逐轮回答回显 pre_hook Token + Jar-only Cookie 时全链路脱敏。"""
-    from billing_qa.core.event_bus import event_bus
+    from agent_eval.core.event_bus import event_bus
 
     runtime_token = "RUNTIME-PERTURN-TOK-4242"
     jar_cookie = "JAR-ONLY-COOKIE-SECRET-9911"
@@ -1790,7 +1790,7 @@ async def test_runtime_token_and_jar_cookie_redacted_in_turn_pg_sse_and_cold_tra
 
 async def test_runtime_401_echo_redacted_in_error_message_and_status_sse(stack) -> None:
     """P1-04：目标第 1 轮 401 且错误体回显运行期 Token/Cookie 时 PG 与 status SSE 均脱敏。"""
-    from billing_qa.core.event_bus import event_bus
+    from agent_eval.core.event_bus import event_bus
 
     runtime_token = "RUNTIME-ERRPATH-TOK-9999"
     jar_cookie = "JAR-ONLY-ERR-COOKIE-7777"
@@ -1867,8 +1867,8 @@ async def test_stage_b_async_backfill_redacts_dynamic_token_jar_cookie_and_env_s
     stack,
 ) -> None:
     """P1-05：async_enabled=True + 真实 run_telemetry_backfill 覆盖阶段 B 值脱敏。"""
-    from billing_qa.core.crypto import encrypt_value
-    from billing_qa.models.environment import EnvironmentVariable
+    from agent_eval.core.crypto import encrypt_value
+    from agent_eval.models.environment import EnvironmentVariable
 
     runtime_token = "RUNTIME-STAGE-B-TOKEN-5151"
     jar_cookie = "JAR-ONLY-STAGE-B-COOKIE-6161"
@@ -2056,8 +2056,8 @@ async def test_generic_http_async_hard_gate_converges_enriched_even_if_binding_r
 
 async def test_record_missing_case_error_writes_project_stage() -> None:
     """P2-19：用例已删除的终态 ERROR 记录同样写入 project_stage。"""
-    from billing_qa.core.context import project_context
-    from billing_qa.services.engine.scheduler import BatchScheduler
+    from agent_eval.core.context import project_context
+    from agent_eval.services.engine.scheduler import BatchScheduler
 
     async with open_bypass_session() as db:
         project = (
@@ -2109,7 +2109,7 @@ async def test_record_missing_case_error_writes_project_stage() -> None:
 # ---------------------------------------------------------------------- #
 async def _api_detail_and_raw(project_id: int, execution_id: int) -> tuple[Any, Any]:
     """通过真实 ASGI API 读取执行详情与 /raw（管理员 + 项目头）。"""
-    from billing_qa.main import app
+    from agent_eval.main import app
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
@@ -2132,7 +2132,7 @@ async def test_p1_04_judge_and_self_check_redacted_before_persist_and_api(
     monkeypatch, stack
 ) -> None:
     """P1-04：真实裁判 + 自检回显运行期 Token/静态模板 Secret，全字段落库与 API 零明文。"""
-    import billing_qa.services.engine.judge as judge_module
+    import agent_eval.services.engine.judge as judge_module
 
     runtime_token = "RUNTIME-JUDGE-SELFCHECK-TOK-7788"
     header_secret = "HEADER-STATIC-JUDGE-SECRET-9191"
@@ -2234,7 +2234,7 @@ async def test_p1_04_judge_and_self_check_redacted_before_persist_and_api(
                 .where(Environment.id == env_id)
             )
         ).scalar_one()
-        from billing_qa.services.adapter.target_api import EnvContext
+        from agent_eval.services.adapter.target_api import EnvContext
 
         return ExecutionContext(
             env=EnvContext.from_orm(env),
@@ -2257,7 +2257,7 @@ async def test_p1_04_judge_and_self_check_redacted_before_persist_and_api(
         )
 
     monkeypatch.setattr(
-        "billing_qa.services.engine.executor.load_execution_context", fake_load
+        "agent_eval.services.engine.executor.load_execution_context", fake_load
     )
 
     execution_id = await CaseExecutor().execute(
@@ -2337,8 +2337,8 @@ async def test_p1_06_static_template_and_auth_literals_redacted_end_to_end(
     stack,
 ) -> None:
     """P1-06：headers/cookies/pre_hooks/basic/mTLS 静态字面量回显在 Trace/错误/API 零明文。"""
-    from billing_qa.core.crypto import encrypt_value
-    from billing_qa.core.event_bus import event_bus
+    from agent_eval.core.crypto import encrypt_value
+    from agent_eval.core.event_bus import event_bus
 
     header_secret = "HEADER-STATIC-LITERAL-9191"
     cookie_secret = "COOKIE-STATIC-LITERAL-8181"
@@ -2385,7 +2385,7 @@ async def test_p1_06_static_template_and_auth_literals_redacted_end_to_end(
 
     async with open_bypass_session() as db:
         env = await db.get(Environment, created["env_id"])
-        from billing_qa.services.adapter.target_api import EnvContext
+        from agent_eval.services.adapter.target_api import EnvContext
 
         runtime_secret_values = EnvContext.from_orm(env).secret_values  # type: ignore[arg-type]
         for secret in (header_secret, cookie_secret, hook_cookie, basic_pass, mtls_pass):
@@ -2691,7 +2691,7 @@ async def test_block_c_dynamic_simulator_prompt_redacted(monkeypatch, stack) -> 
             )
 
     monkeypatch.setattr(
-        "billing_qa.services.engine.executor.LLMClient", _CapturingSimulatorClient
+        "agent_eval.services.engine.executor.LLMClient", _CapturingSimulatorClient
     )
 
     async def fake_load(db, snapshot, default_environment_id=None):
@@ -2703,7 +2703,7 @@ async def test_block_c_dynamic_simulator_prompt_redacted(monkeypatch, stack) -> 
                 .where(Environment.id == env_id)
             )
         ).scalar_one()
-        from billing_qa.services.adapter.target_api import EnvContext
+        from agent_eval.services.adapter.target_api import EnvContext
 
         return ExecutionContext(
             env=EnvContext.from_orm(env),
@@ -2723,7 +2723,7 @@ async def test_block_c_dynamic_simulator_prompt_redacted(monkeypatch, stack) -> 
         )
 
     monkeypatch.setattr(
-        "billing_qa.services.engine.executor.load_execution_context", fake_load
+        "agent_eval.services.engine.executor.load_execution_context", fake_load
     )
 
     execution_id = await CaseExecutor().execute(
@@ -2773,9 +2773,9 @@ async def test_prompt_sandbox_replay_redacts_legacy_plaintext(
     monkeypatch, stack
 ) -> None:
     """Prompt 沙盒 SIMULATOR 回放：历史遗留明文 TurnTrace 在发送 LLM 前脱敏。"""
-    from billing_qa.core.crypto import encrypt_value
-    from billing_qa.models.environment import EnvironmentVariable
-    from billing_qa.models.telemetry_provider import TelemetryProvider
+    from agent_eval.core.crypto import encrypt_value
+    from agent_eval.models.environment import EnvironmentVariable
+    from agent_eval.models.telemetry_provider import TelemetryProvider
 
     env_secret = "LEGACY-ENV-SECRET-R7-445566"
     header_secret = "LEGACY-HEADER-SECRET-R7-778811"
@@ -2896,10 +2896,10 @@ async def test_prompt_sandbox_replay_redacts_legacy_plaintext(
                 )
 
         monkeypatch.setattr(
-            "billing_qa.api.v1.prompts.LLMClient", _CapturingSandboxClient
+            "agent_eval.api.v1.prompts.LLMClient", _CapturingSandboxClient
         )
 
-        from billing_qa.main import app
+        from agent_eval.main import app
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -2920,7 +2920,7 @@ async def test_prompt_sandbox_replay_redacts_legacy_plaintext(
             simulator = next(
                 item
                 for item in prompts.json()["items"]
-                if item["code"] == "SIM_DEFAULT_BILLING_USER"
+                if item["code"] == "SIM_DEFAULT_USER"
             )
             response = await client.post(
                 f"/prompts/{simulator['id']}/sandbox",
@@ -2949,8 +2949,8 @@ async def test_prompt_sandbox_replay_redacts_legacy_plaintext(
 
 def test_p3_add_secret_literal_avoids_template_and_short_year() -> None:
     """P3：裸凭据收集不纳入未渲染模板与短年份，正常长凭据仍完整脱敏。"""
-    from billing_qa.services.capability.placeholders import REDACTED, redact_secrets
-    from billing_qa.services.telemetry.secret_scope import _add_secret_literal
+    from agent_eval.services.capability.placeholders import REDACTED, redact_secrets
+    from agent_eval.services.telemetry.secret_scope import _add_secret_literal
 
     out: set[str] = set()
     _add_secret_literal("Bearer {{auth_token}}", out)

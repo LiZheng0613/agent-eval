@@ -4,7 +4,7 @@ metadata:
   name: api
   labels:
     app.kubernetes.io/name: api
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   replicas: 1
   revisionHistoryLimit: 3
@@ -20,7 +20,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: api
-        app.kubernetes.io/part-of: billing-qa
+        app.kubernetes.io/part-of: agent-eval
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8000"
@@ -36,7 +36,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: api
-          image: billing-qa/backend:v1.2.0
+          image: agent-eval/backend:v1.2.0
           imagePullPolicy: IfNotPresent
           command: ["api"]
           ports:
@@ -44,9 +44,9 @@ spec:
               containerPort: 8000
           envFrom:
             - configMapRef:
-                name: bqb-config
+                name: ae-config
             - secretRef:
-                name: bqb-secrets
+                name: ae-secrets
           env:
             - name: APP_ROLE
               value: api
@@ -55,24 +55,24 @@ spec:
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
-                  name: bqb-config
+                  name: ae-config
                   key: POSTGRES_DB
             - name: DB_APP_USER
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: DB_APP_USER
             - name: DB_APP_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: DB_APP_PASSWORD
             - name: DATABASE_URL
               value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: REDIS_PASSWORD
             - name: REDIS_URL
               value: redis://:$(REDIS_PASSWORD)@redis:6379/1

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 我的 MCP 令牌弹窗（ARCH-001 §7 / §10）：
- * 全员管理本人 PROJECT / USER 令牌，超管可签发 GLOBAL bqb_adm_；签发后一键复制 mcpServers JSON。
+ * 全员管理本人 PROJECT / USER 令牌，超管可签发 GLOBAL ae_adm_；签发后一键复制 mcpServers JSON。
  * 明文令牌仅签发时展示一次，列表只显示前缀。
  */
 import { computed, ref, watch } from 'vue'
@@ -45,10 +45,10 @@ const expiresDays = computed<number | null>(() => {
 
 const scopeOptions = computed(() => {
   const options: Array<{ value: 'PROJECT' | 'USER' | 'GLOBAL'; label: string; hint: string }> = [
-    { value: 'PROJECT', label: '单项目令牌', hint: '锁定单个项目（bqb_pat_）' },
-    { value: 'USER', label: '个人多项目令牌', hint: '覆盖本人有权访问的多个项目（bqb_pat_）' },
+    { value: 'PROJECT', label: '单项目令牌', hint: '锁定单个项目（ae_pat_）' },
+    { value: 'USER', label: '个人多项目令牌', hint: '覆盖本人有权访问的多个项目（ae_pat_）' },
   ]
-  if (auth.isAdmin) options.push({ value: 'GLOBAL', label: '超管全局令牌', hint: '全平台（bqb_adm_，强制有效期 ≤ 365 天）' })
+  if (auth.isAdmin) options.push({ value: 'GLOBAL', label: '超管全局令牌', hint: '全平台（ae_adm_，强制有效期 ≤ 365 天）' })
   return options
 })
 /** 具备令牌签发资格的项目（project:tokens:self / project:tokens:manage），PROJECT_VIEWER 只读项目不可签发 */
@@ -149,7 +149,7 @@ async function revoke(token: ApiTokenItem): Promise<void> {
 function mcpServersJson(token: ApiTokenItem): string {
   const header: Record<string, string> = { Authorization: `Bearer ${token.token ?? '<TOKEN>'}` }
   if (token.scope_type === 'PROJECT' && token.project_id) header['X-Project-Id'] = String(token.project_id)
-  return JSON.stringify({ mcpServers: { 'billing-qa': { url: buildMcpUrl(), type: 'http', headers: header } } }, null, 2)
+  return JSON.stringify({ mcpServers: { 'agent-eval': { url: buildMcpUrl(), type: 'http', headers: header } } }, null, 2)
 }
 
 async function copyJson(token: ApiTokenItem): Promise<void> {
@@ -161,7 +161,7 @@ async function copyJson(token: ApiTokenItem): Promise<void> {
 }
 
 function scopeLabel(token: ApiTokenItem): string {
-  if (token.scope_type === 'GLOBAL') return '全局 bqb_adm_'
+  if (token.scope_type === 'GLOBAL') return '全局 ae_adm_'
   if (token.scope_type === 'USER') return '个人多项目'
   return '单项目'
 }

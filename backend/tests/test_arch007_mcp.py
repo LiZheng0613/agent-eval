@@ -7,17 +7,17 @@ from typing import Any
 
 import pytest
 
-from billing_qa.core.context import (
+from agent_eval.core.context import (
     mcp_actor_id_var,
     mcp_project_id_var,
     mcp_scopes_var,
     mcp_token_scope_type_var,
 )
-from billing_qa.mcp.client import BackendError
-from billing_qa.mcp.tools import filter_tools_for_token, project_scope
-from billing_qa.mcp.tools.case_flow import manage_case_flow_impl
-from billing_qa.mcp.tools.dashboard import manage_notifications_impl
-from billing_qa.mcp.tools.infra import manage_telemetry_provider
+from agent_eval.mcp.client import BackendError
+from agent_eval.mcp.tools import filter_tools_for_token, project_scope
+from agent_eval.mcp.tools.case_flow import manage_case_flow_impl
+from agent_eval.mcp.tools.dashboard import manage_notifications_impl
+from agent_eval.mcp.tools.infra import manage_telemetry_provider
 
 
 class FakeClient:
@@ -194,8 +194,8 @@ async def test_manage_telemetry_provider_mask_and_paths() -> None:
 # ARCH-007 审查缺陷防回归（P0-01 / P1-01 / P2-01 / P2-09 / P2-10）
 # --------------------------------------------------------------------------- #
 async def test_confirm_token_binds_project_code_for_approve_and_abort() -> None:
-    from billing_qa.mcp.confirm import confirm_fingerprint
-    from billing_qa.mcp.tools.tasks import control_task
+    from agent_eval.mcp.confirm import confirm_fingerprint
+    from agent_eval.mcp.tools.tasks import control_task
 
     client = FakeClient(
         {
@@ -264,7 +264,7 @@ async def test_global_token_tools_list_filtered_by_scopes() -> None:
 
 
 async def test_readonly_notification_scope_can_inbox_and_mark_read() -> None:
-    from billing_qa.core.context import mcp_scopes_var
+    from agent_eval.core.context import mcp_scopes_var
 
     client = FakeClient(
         {
@@ -307,7 +307,7 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
             ("POST", "/environments/5/sync-protocol"): {"id": 5, "code": "ENV-5"},
         }
     )
-    from billing_qa.mcp.tools.infra import manage_environment
+    from agent_eval.mcp.tools.infra import manage_environment
 
     assert (await manage_environment(client, action="impact", env_id=5)).data["impact"]
     assert (await manage_environment(
@@ -329,7 +329,7 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
 async def test_manage_environment_fork_requires_code_and_name() -> None:
     """N-05：fork 缺 code/name 时在工具入口友好报错，而不是透传后端 422。"""
     client = FakeClient()
-    from billing_qa.mcp.tools.infra import manage_environment
+    from agent_eval.mcp.tools.infra import manage_environment
 
     with pytest.raises(BackendError) as no_code:
         await manage_environment(client, action="fork", env_id=5, payload={"name": "x"})
@@ -348,10 +348,10 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
     """真实 InternalBackendClient + USER PAT：自服务端点放行，管理端点仍 403。"""
     import httpx
 
-    from billing_qa.core.config import settings
-    from billing_qa.core.context import mcp_token_var
-    from billing_qa.main import app
-    from billing_qa.mcp.client import InternalBackendClient
+    from agent_eval.core.config import settings
+    from agent_eval.core.context import mcp_token_var
+    from agent_eval.main import app
+    from agent_eval.mcp.client import InternalBackendClient
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
@@ -384,7 +384,7 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
             token_token = mcp_token_var.set(raw)
             scope_token = mcp_token_scope_type_var.set("USER")
             try:
-                from billing_qa.mcp.tools.dashboard import get_my_context
+                from agent_eval.mcp.tools.dashboard import get_my_context
 
                 context = await get_my_context(client)
                 assert isinstance(context.data["projects"], list)
@@ -394,8 +394,8 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
                 # 每个项目的 domain_id / domain_code 都应对齐真实业务域。
                 from sqlalchemy import select
 
-                from billing_qa.db.session import open_bypass_session
-                from billing_qa.models.workspace import AgentDomain, Project
+                from agent_eval.db.session import open_bypass_session
+                from agent_eval.models.workspace import AgentDomain, Project
 
                 async with open_bypass_session() as db:
                     real = {
@@ -479,7 +479,7 @@ async def test_get_my_context_unpacks_nested_domain_wrapper_and_flat_fallback() 
             },
         }
     )
-    from billing_qa.mcp.tools.dashboard import get_my_context
+    from agent_eval.mcp.tools.dashboard import get_my_context
 
     result = await get_my_context(client)
     projects = {item["id"]: item for item in result.data["projects"]}

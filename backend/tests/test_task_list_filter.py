@@ -9,11 +9,11 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, event, select
 
-from billing_qa.api.v1.tasks import list_tasks
-from billing_qa.db.base import now
-from billing_qa.db.session import SessionLocal, engine
-from billing_qa.models.enums import TaskStatus
-from billing_qa.models.task import BatchTask
+from agent_eval.api.v1.tasks import list_tasks
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, engine
+from agent_eval.models.enums import TaskStatus
+from agent_eval.models.task import BatchTask
 
 pytestmark = pytest.mark.asyncio
 

@@ -1,0 +1,1506 @@
+"""两级空间管理：Domain / Project / Member / Project-Scoped PAT。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import case, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agent_eval.core.audit import write_audit
+from agent_eval.core.authz import is_platform_admin, require_platform_permission
+from agent_eval.core.cache import read_cache
+from agent_eval.core.client_ip import resolve_client_ip
+from agent_eval.core.config import settings
+from agent_eval.core.context import CurrentUser
+from agent_eval.core.control_store import control_store
+from agent_eval.core.exceptions import AppError, ConflictError, NotFoundError, ValidationError
+from agent_eval.core.permissions import ALL_PERMISSION_CODES
+from agent_eval.core.project_scope import compute_domain_permissions, compute_project_permissions
+from agent_eval.core.schedule_time import normalize_local
+from agent_eval.core.security import get_current_user
+from agent_eval.db.base import now
+from agent_eval.db.session import get_db
+from agent_eval.models.user import SysRole, SysUser
+from agent_eval.models.workspace import (
+    AgentDomain,
+    DomainMember,
+    Project,
+    ProjectInvite,
+    ProjectJoinRequest,
+    ProjectMember,
+    SysApiToken,
+)
+from agent_eval.services.workspaces.access import resolve_workspace_access
+from agent_eval.services.workspaces.onboarding import (
+    cancel_domain_registration,
+    cancel_join_request,
+    create_domain_registration,
+    create_invite,
+    create_join_requests,
+    invite_out,
+    join_request_out,
+    list_domain_members,
+    list_domain_registrations,
+    list_invites,
+    list_my_join_requests,
+    list_pending_join_requests,
+    pending_approvals_for_user,
+    redeem_invite_code,
+    registration_out,
+    remove_domain_member,
+    review_domain_registration,
+    review_join_request,
+    revoke_invite,
+    search_member_candidates,
+    sync_tokens_after_membership_change,
+    upsert_domain_member,
+)
+
+router = APIRouter(prefix="/workspaces", tags=["工作空间"])
+
+PAT_PREFIX = "ae_pat_"
+
+
+class DomainCreate(BaseModel):
+    code: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = None
+    provision_default_projects: bool = True
+
+
+class DomainUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = None
+    is_active: bool | None = None
+
+
+class ProjectCreate(BaseModel):
+    domain_id: int
+    code: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
+    name: str = Field(min_length=1, max_length=128)
+    stage: str = Field(pattern=r"^(DEV|QA)$")
+    description: str | None = None
+    max_concurrency: int = Field(default=5, ge=1, le=200)
+    trace_retention_days: int = Field(default=14, ge=1, le=3650)
+    execution_retention_days: int = Field(default=30, ge=1, le=3650)
+    task_retention_days: int = Field(default=30, ge=1, le=3650)
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = None
+    max_concurrency: int | None = Field(default=None, ge=1, le=200)
+    trace_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    execution_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    task_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    is_active: bool | None = None
+
+
+class MemberCreate(BaseModel):
+    user_id: int
+    role_code: str | None = None
+    role_id: int | None = None
+
+
+class MemberUpdate(BaseModel):
+    role_code: str | None = None
+    role_id: int | None = None
+
+
+class TokenCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    scopes: list[str] = Field(min_length=1)
+    expires_at: datetime | None = None
+
+
+async def reject_non_global_token(
+    user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """入驻 / 邀请码 / 申请 / 新域注册 / 令牌等身份敏感接口：PROJECT / USER 令牌一律 403。
+
+    仅超管全局令牌 ``ae_adm_`` 可继续进入后续权限校验（受 ``token.scopes`` 收敛）。
+    """
+    if user.is_pat and not user.is_global_admin_token:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="API 令牌不能执行该操作，请使用登录会话")
+    return user
+
+
+def _domain_out(domain: AgentDomain) -> dict:
+    return {
+        "id": domain.id,
+        "code": domain.code,
+        "name": domain.name,
+        "description": domain.description,
+        "is_active": domain.is_active,
+    }
+
+
+def _project_out(
+    project: Project,
+    role_code: str | None = None,
+    permissions: list[str] | None = None,
+    can_manage_domain: bool | None = None,
+    *,
+    role_name: str | None = None,
+    role_source: str | None = None,
+) -> dict:
+    return {
+        "id": project.id,
+        "domain_id": project.domain_id,
+        "code": project.code,
+        "name": project.name,
+        "stage": project.stage,
+        "description": project.description,
+        "max_concurrency": project.max_concurrency,
+        "trace_retention_days": project.trace_retention_days,
+        "execution_retention_days": project.execution_retention_days,
+        "task_retention_days": project.task_retention_days,
+        "is_active": project.is_active,
+        "role": role_code,
+        "role_name": role_name,
+        "role_source": role_source,
+        "permissions": sorted(permissions) if permissions is not None else None,
+        "can_manage_domain": can_manage_domain,
+    }
+
+
+async def _project_role(db: AsyncSession, project_id: int, user_id: int) -> str | None:
+    return await db.scalar(
+        select(SysRole.code)
+        .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+        .where(
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == user_id,
+            SysRole.status == "ACTIVE",
+        )
+    )
+
+
+async def _load_manageable_project(
+    db: AsyncSession, project_id: int, user: CurrentUser, permission: str
+) -> Project:
+    """按项目路径解析并校验权限（不以 X-Project-Id 为准）。"""
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise NotFoundError("项目不存在")
+    if is_platform_admin(user):
+        return project
+    domain = await db.get(AgentDomain, project.domain_id)
+    if domain is None or not domain.is_active or not project.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="项目或所属业务域已停用"
+        )
+    perms, _ = await compute_project_permissions(db, user, project)
+    if permission not in perms:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="没有执行该操作的权限"
+        )
+    return project
+
+
+async def _count_owners(db: AsyncSession, project_id: int) -> int:
+    return int(
+        await db.scalar(
+            select(func.count())
+            .select_from(ProjectMember)
+            .join(SysRole, SysRole.id == ProjectMember.role_id)
+            .where(
+                ProjectMember.project_id == project_id,
+                SysRole.code == "PROJECT_OWNER",
+            )
+        )
+        or 0
+    )
+
+
+@router.get("/my", summary="我的业务域与项目（三层合并）")
+async def my_workspaces(
+    include_inactive: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """ARCH-001 §9.3：返回三层合并后的可见领域与项目（含 ``role_source`` / ``role_name`` / 域治理权限）。"""
+    admin = is_platform_admin(user)
+    if include_inactive and not admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅平台管理员可查看已停用业务域与项目",
+        )
+    access = await resolve_workspace_access(db, user, include_inactive=include_inactive)
+    domains: dict[int, dict] = {}
+    for row in access.rows:
+        project, domain = row.project, row.domain
+        if admin:
+            permissions: frozenset[str] = ALL_PERMISSION_CODES
+            can_manage_domain = True
+        else:
+            try:
+                permissions, can_manage_domain = await compute_project_permissions(
+                    db, user, project
+                )
+            except HTTPException:
+                permissions = frozenset({"project:read"})
+                can_manage_domain = False
+        entry = domains.get(domain.id)
+        if entry is None:
+            entry = {
+                "domain": _domain_out(domain),
+                "projects": [],
+                "domain_role": row.domain_role_code,
+                "domain_role_name": row.domain_role_name,
+                "domain_permissions": sorted(row.domain_permissions),
+            }
+            domains[domain.id] = entry
+        entry["projects"].append(
+            _project_out(
+                project,
+                row.role_code,
+                permissions=permissions,
+                can_manage_domain=can_manage_domain,
+                role_name=row.role_name,
+                role_source=row.role_source,
+            )
+        )
+    return {
+        "domains": list(domains.values()),
+        "current_project_id": user.project_id,
+        "has_domain_role": bool(access.domain_role_codes),
+    }
+
+
+@router.post("/domains", status_code=201, summary="新建业务域")
+async def create_domain(
+    payload: DomainCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_platform_permission("domain:manage")),
+) -> dict:
+    exists = (
+        await db.execute(select(AgentDomain.id).where(AgentDomain.code == payload.code))
+    ).scalar_one_or_none()
+    if exists:
+        raise ConflictError(f"业务域编码 {payload.code} 已存在")
+    domain = AgentDomain(
+        code=payload.code,
+        name=payload.name,
+        description=payload.description,
+        is_active=True,
+    )
+    db.add(domain)
+    await db.flush()
+    # ARCH-001 §6.2：创建人自动绑定为该业务域 DOMAIN_OWNER（平台管理员创建时同样绑定，便于治理）
+    owner_role = (
+        await db.execute(select(SysRole).where(SysRole.code == "DOMAIN_OWNER"))
+    ).scalar_one_or_none()
+    if owner_role is not None:
+        db.add(DomainMember(domain_id=domain.id, user_id=user.id, role_id=owner_role.id))
+    projects: list[Project] = []
+    if payload.provision_default_projects:
+        for stage, suffix, label in (("DEV", "dev", "开发"), ("QA", "qa", "测试")):
+            is_qa = stage == "QA"
+            project = Project(
+                domain_id=domain.id,
+                code=f"{payload.code}-{suffix}",
+                name=f"{payload.name}{label}",
+                stage=stage,
+                max_concurrency=5,
+                trace_retention_days=180 if is_qa else 14,
+                execution_retention_days=180 if is_qa else 30,
+                task_retention_days=180 if is_qa else 30,
+                is_active=True,
+            )
+            db.add(project)
+            projects.append(project)
+        await db.flush()
+    await db.commit()
+    return {
+        "domain": _domain_out(domain),
+        "projects": [_project_out(item) for item in projects],
+    }
+
+
+@router.patch("/domains/{domain_id}", summary="更新业务域")
+async def update_domain(
+    domain_id: int,
+    payload: DomainUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_platform_permission("domain:manage")),
+) -> dict:
+    domain = await db.get(AgentDomain, domain_id)
+    if domain is None:
+        raise NotFoundError("业务域不存在")
+    for key, value in payload.model_dump(exclude_unset=True).items():
+        if key == "code":
+            raise ValidationError("业务域编码创建后不可修改")
+        setattr(domain, key, value)
+    await db.commit()
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
+    return _domain_out(domain)
+
+
+@router.get("/projects", summary="项目列表（三层合并）")
+async def list_projects(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    access = await resolve_workspace_access(db, user)
+    return [
+        _project_out(row.project, row.role_code, role_name=row.role_name, role_source=row.role_source)
+        for row in access.rows
+    ]
+
+
+@router.post("/projects", status_code=201, summary="新建项目")
+async def create_project(
+    payload: ProjectCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(require_platform_permission("domain:manage")),
+) -> dict:
+    domain = await db.get(AgentDomain, payload.domain_id)
+    if domain is None:
+        raise NotFoundError("业务域不存在")
+    exists = (
+        await db.execute(select(Project.id).where(Project.code == payload.code))
+    ).scalar_one_or_none()
+    if exists:
+        raise ConflictError(f"项目编码 {payload.code} 已存在")
+    stage_exists = (
+        await db.execute(
+            select(Project.id).where(
+                Project.domain_id == payload.domain_id,
+                Project.stage == payload.stage,
+            )
+        )
+    ).scalar_one_or_none()
+    if stage_exists:
+        raise ConflictError("该业务域下此阶段项目已存在")
+    project = Project(**payload.model_dump())
+    db.add(project)
+    await db.commit()
+    await read_cache.bump_epoch("d", project.domain_id)
+    await read_cache.bump_epoch("overview", "global")
+    return _project_out(project)
+
+
+@router.patch("/projects/{project_id}", summary="调整项目配置")
+async def update_project(
+    project_id: int,
+    payload: ProjectUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    project = await _load_manageable_project(db, project_id, user, "project:manage")
+    for key, value in payload.model_dump(exclude_none=True).items():
+        setattr(project, key, value)
+    await db.commit()
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("d", project.domain_id)
+    await read_cache.bump_epoch("overview", "global")
+    return _project_out(project)
+
+
+def _member_out(member_id: int, account: SysUser, role: SysRole, created_at) -> dict:
+    return {
+        "id": member_id,
+        "user_id": account.id,
+        "username": account.username,
+        "display_name": account.display_name,
+        "role_id": role.id,
+        "role_code": role.code,
+        "role_name": role.name,
+        "created_at": created_at,
+    }
+
+
+async def _resolve_project_role(db: AsyncSession, *, role_code: str | None = None, role_id: int | None = None) -> SysRole:
+    """动态解析活跃的项目角色（原生支持自定义项目角色，不再硬编码 PROJECT_ROLE_CODES）。"""
+    conditions = [SysRole.scope == "PROJECT", SysRole.status == "ACTIVE"]
+    if role_id is not None:
+        conditions.append(SysRole.id == role_id)
+    else:
+        conditions.append(SysRole.code == (role_code or "").strip())
+    role = (await db.execute(select(SysRole).where(*conditions))).scalar_one_or_none()
+    if role is None:
+        raise NotFoundError("项目角色不存在或已禁用")
+    return role
+
+
+async def _role_perm_codes(db: AsyncSession, role_id: int, role_code: str) -> frozenset[str]:
+    from agent_eval.core.project_scope import _role_permissions
+
+    return await _role_permissions(db, role_id, role_code)
+
+
+async def _assert_grantable_project_role(
+    db: AsyncSession, user: CurrentUser, role: SysRole, actor_perms: frozenset[str]
+) -> None:
+    """防越权授权：非平台管理员不能授予超出自身项目权限集合的角色。"""
+    if is_platform_admin(user):
+        return
+    target = await _role_perm_codes(db, int(role.id), str(role.code))
+    if not target.issubset(actor_perms):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="不能授予超出自身项目权限范围的角色",
+        )
+
+
+@router.get("/projects/{project_id}/members", summary="项目成员（直属 + 域继承）")
+async def list_members(
+    project_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """ARCH-001 §9.3：放宽至 ``project:read``；返回 ``direct_members`` 与 ``inherited_members``。"""
+    await _load_manageable_project(db, project_id, user, "project:read")
+    rows = (
+        await db.execute(
+            select(ProjectMember, SysUser, SysRole)
+            .join(SysUser, SysUser.id == ProjectMember.user_id)
+            .join(SysRole, SysRole.id == ProjectMember.role_id)
+            .where(ProjectMember.project_id == project_id)
+            .order_by(ProjectMember.id)
+        )
+    ).all()
+    direct = [_member_out(member.id, account, role, member.created_at) for member, account, role in rows]
+    # 域继承：同域 DomainMember 按 stage 派生的项目角色
+    project = await db.get(Project, project_id)
+    inherited: list[dict] = []
+    if project is not None:
+        domain_rows = (
+            await db.execute(
+                select(DomainMember, SysUser, SysRole)
+                .join(SysUser, SysUser.id == DomainMember.user_id)
+                .join(SysRole, SysRole.id == DomainMember.role_id)
+                .where(
+                    DomainMember.domain_id == project.domain_id,
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "DOMAIN",
+                )
+                .order_by(DomainMember.id)
+            )
+        ).all()
+        direct_ids = {item["user_id"] for item in direct}
+        derived_attr = "qa_role_id" if (project.stage or "").upper() == "QA" else "dev_role_id"
+        for member, account, domain_role in domain_rows:
+            if account.id in direct_ids:
+                continue
+            derived_id = getattr(domain_role, derived_attr)
+            if derived_id is None:
+                continue
+            derived = await db.get(SysRole, derived_id)
+            if derived is None or derived.status != "ACTIVE":
+                continue
+            item = _member_out(member.id, account, derived, member.created_at)
+            item["inherited_from"] = {
+                "type": "DOMAIN",
+                "domain_id": project.domain_id,
+                "domain_role_code": domain_role.code,
+                "domain_role_name": domain_role.name,
+            }
+            inherited.append(item)
+    return {"direct_members": direct, "inherited_members": inherited}
+
+
+@router.get("/projects/{project_id}/member-candidates", summary="项目候选成员搜索（脱敏）")
+async def project_member_candidates(
+    project_id: int,
+    keyword: str = Query(default="", max_length=64),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    existing = set(
+        (
+            await db.execute(
+                select(ProjectMember.user_id).where(ProjectMember.project_id == project_id)
+            )
+        ).scalars().all()
+    )
+    return await search_member_candidates(db, keyword, exclude_ids={int(x) for x in existing})
+
+
+@router.post("/projects/{project_id}/members", status_code=201, summary="添加项目成员")
+async def add_member(
+    project_id: int,
+    payload: MemberCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    account = await db.get(SysUser, payload.user_id)
+    if account is None or account.status != "ACTIVE":
+        raise NotFoundError("用户不存在或不可用")
+    role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
+    perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
+    await _assert_grantable_project_role(db, user, role, perms)
+    exists = (
+        await db.execute(
+            select(ProjectMember.id).where(
+                ProjectMember.project_id == project_id,
+                ProjectMember.user_id == payload.user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if exists:
+        raise ConflictError("该用户已是项目成员")
+    member = ProjectMember(project_id=project_id, user_id=payload.user_id, role_id=role.id)
+    db.add(member)
+    write_audit(
+        db,
+        project_id=project_id,
+        user=user,
+        action="project.member_add",
+        resource="project_member",
+        resource_id=member.user_id,
+        detail={"role": role.code},
+    )
+    await db.commit()
+    await read_cache.bump_epoch("u", payload.user_id)
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("overview", "global")
+    return {
+        "id": member.id,
+        "project_id": project_id,
+        "user_id": payload.user_id,
+        "role_code": role.code,
+    }
+
+
+@router.patch("/projects/{project_id}/members/{member_id}", summary="行内调整成员角色")
+async def update_member(
+    project_id: int,
+    member_id: int,
+    payload: MemberUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    member = await db.get(ProjectMember, member_id)
+    if member is None or member.project_id != project_id:
+        raise NotFoundError("项目成员不存在")
+    role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
+    perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
+    await _assert_grantable_project_role(db, user, role, perms)
+    current_role = await db.get(SysRole, member.role_id)
+    if (
+        current_role is not None
+        and current_role.code == "PROJECT_OWNER"
+        and role.code != "PROJECT_OWNER"
+        and not is_platform_admin(user)
+        and await _count_owners(db, project_id) <= 1
+    ):
+        raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
+    old_role_code = current_role.code if current_role is not None else None
+    old_perms = await _role_perm_codes(db, member.role_id, old_role_code or "") if current_role else frozenset()
+    new_perms = await _role_perm_codes(db, int(role.id), str(role.code))
+    member.role_id = role.id
+    if old_perms - new_perms:
+        # 降权：秒失效
+        await db.execute(
+            SysUser.__table__.update()
+            .where(SysUser.id == member.user_id)
+            .values(token_version=SysUser.token_version + 1)
+        )
+        await sync_tokens_after_membership_change(db, member.user_id, reason="project_member_downgraded")
+    write_audit(
+        db,
+        project_id=project_id,
+        user=user,
+        action="project.member_role_changed",
+        resource="project_member",
+        resource_id=member.user_id,
+        detail={"before": old_role_code, "after": role.code},
+    )
+    await db.commit()
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("overview", "global")
+    return {"id": member.id, "role_code": role.code}
+
+
+@router.delete("/projects/{project_id}/members/{member_id}", summary="移除项目成员")
+async def delete_member(
+    project_id: int,
+    member_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    member = await db.get(ProjectMember, member_id)
+    if member is None or member.project_id != project_id:
+        raise NotFoundError("项目成员不存在")
+    current_role = await db.get(SysRole, member.role_id)
+    if (
+        current_role is not None
+        and current_role.code == "PROJECT_OWNER"
+        and not is_platform_admin(user)
+        and await _count_owners(db, project_id) <= 1
+    ):
+        raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
+    # 人走失效：同事务吊销该成员在本项目的全部未吊销 PAT，并递增 token_version。
+    await db.execute(
+        update(SysApiToken)
+        .where(
+            SysApiToken.project_id == project_id,
+            SysApiToken.user_id == member.user_id,
+            SysApiToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now())
+    )
+    await db.delete(member)
+    await db.flush()
+    await sync_tokens_after_membership_change(db, member.user_id, reason="project_member_removed")
+    await db.execute(
+        SysUser.__table__.update()
+        .where(SysUser.id == member.user_id)
+        .values(token_version=SysUser.token_version + 1)
+    )
+    write_audit(
+        db,
+        project_id=project_id,
+        user=user,
+        action="project.member_removed",
+        resource="project_member",
+        resource_id=member.user_id,
+    )
+    await db.commit()
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("p", project_id)
+    await read_cache.bump_epoch("overview", "global")
+    return {"deleted": True}
+
+
+async def _project_token_mode(db: AsyncSession, project_id: int, user: CurrentUser) -> str:
+    """令牌分权：``project:tokens:manage`` 可管全员；``project:tokens:self`` 仅本人。"""
+    project = await db.get(Project, project_id)
+    if project is None or not project.is_active:
+        raise NotFoundError("项目不存在或已停用")
+    if is_platform_admin(user):
+        return "manage"
+    perms, _ = await compute_project_permissions(db, user, project)
+    if "project:tokens:manage" in perms:
+        return "manage"
+    if "project:tokens:self" in perms:
+        return "self"
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有执行该操作的权限")
+
+
+@router.get("/projects/{project_id}/tokens", summary="项目令牌列表（manage 全员 / self 仅本人）", dependencies=[Depends(reject_non_global_token)])
+async def list_tokens(
+    project_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    mode = await _project_token_mode(db, project_id, user)
+    stmt = select(SysApiToken).where(SysApiToken.project_id == project_id)
+    if mode == "self":
+        stmt = stmt.where(SysApiToken.user_id == user.id)
+    rows = (await db.execute(stmt.order_by(SysApiToken.id.desc()))).scalars().all()
+    return [
+        {
+            "id": row.id,
+            "user_id": row.user_id,
+            "name": row.name,
+            "token_prefix": row.token_prefix,
+            "scopes": row.scopes,
+            "expires_at": row.expires_at,
+            "last_used_at": row.last_used_at,
+            "revoked_at": row.revoked_at,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@router.post("/projects/{project_id}/tokens", status_code=201, summary="签发本人项目令牌", dependencies=[Depends(reject_non_global_token)])
+async def create_token(
+    project_id: int,
+    payload: TokenCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """签发锁定本项目的 ``ae_pat_`` 令牌（需 ``project:tokens:self`` 或 ``project:tokens:manage``）。"""
+    from agent_eval.services.auth.tokens import issue_token, token_out
+
+    project = await db.get(Project, project_id)
+    if project is None or not project.is_active:
+        raise NotFoundError("项目不存在或已停用")
+    expires_at: datetime | None = None
+    if payload.expires_at is not None:
+        # 本地时间按项目口径归一化后必须晚于当前时间，透传写入 SysApiToken.expires_at
+        expires_at = normalize_local(payload.expires_at)
+        if expires_at is None or expires_at <= now():
+            raise ValidationError("令牌过期时间必须晚于当前时间")
+    token, raw = await issue_token(
+        db,
+        user=user,
+        name=payload.name,
+        scopes=payload.scopes,
+        scope_type="PROJECT",
+        project_id=project_id,
+        expires_at=expires_at,
+    )
+    return {**token_out(token), "token": raw, "note": "明文令牌仅本次响应返回，请立即保存"}
+
+
+@router.delete("/projects/{project_id}/tokens/{token_id}", summary="吊销项目令牌（manage 全员 / self 仅本人）", dependencies=[Depends(reject_non_global_token)])
+async def revoke_token(
+    project_id: int,
+    token_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    mode = await _project_token_mode(db, project_id, user)
+    token = await db.get(SysApiToken, token_id)
+    if token is None or token.project_id != project_id:
+        raise NotFoundError("项目令牌不存在")
+    if mode == "self" and token.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅可吊销本人签发的令牌")
+    token.revoked_at = now()
+    write_audit(
+        db,
+        project_id=project_id,
+        user=user,
+        action="project.token_revoke",
+        resource="sys_api_token",
+        resource_id=token.id,
+    )
+    await db.commit()
+    return {"revoked": True}
+
+
+# =========================================================================== #
+# ARCH-001 §6.2 / §6.3 / §9.3：引导中心、多领域总览、聚合审批、域成员、邀请码、新域注册
+# =========================================================================== #
+class DomainMemberCreate(BaseModel):
+    user_id: int
+    role_id: int
+
+
+class DomainMemberUpdate(BaseModel):
+    role_id: int
+
+
+class InviteCreate(BaseModel):
+    role_id: int
+    label: str | None = Field(default=None, max_length=128)
+    max_uses: int = Field(default=1, ge=1, le=1000)
+    expires_in_hours: int | None = Field(default=None, ge=1, le=24 * 365)
+
+
+class InviteRedeem(BaseModel):
+    code: str = Field(min_length=4, max_length=32)
+
+
+class JoinRequestCreate(BaseModel):
+    target_type: Literal["PROJECT", "DOMAIN"]
+    requested_role_id: int
+    project_id: int | None = None
+    domain_id: int | None = None
+    domain_ids: list[int] | None = None
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class JoinRequestReview(BaseModel):
+    action: Literal["approve", "reject"]
+    approved_role_id: int | None = None
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class DomainRegistrationCreate(BaseModel):
+    domain_code: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
+    domain_name: str = Field(min_length=1, max_length=128)
+    description: str | None = None
+    stages: list[Literal["DEV", "QA"]] = Field(default_factory=lambda: ["DEV", "QA"])
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class DomainRegistrationReview(BaseModel):
+    action: Literal["approve", "reject"]
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+async def _load_domain(db: AsyncSession, domain_id: int) -> AgentDomain:
+    domain = await db.get(AgentDomain, domain_id)
+    if domain is None or not domain.is_active:
+        raise NotFoundError("业务域不存在或已停用")
+    return domain
+
+
+async def _require_domain_permission(
+    db: AsyncSession, user: CurrentUser, domain_id: int, code: str
+) -> AgentDomain:
+    """域级权限校验：平台管理员直通；否则按 DomainMember 实时计算域级治理权限。"""
+    domain = await _load_domain(db, domain_id)
+    if is_platform_admin(user):
+        return domain
+    perms = await compute_domain_permissions(db, user, domain_id)
+    if code not in perms:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有执行该操作的权限")
+    return domain
+
+
+@router.get("/roles", summary="活跃角色目录（按作用域）")
+async def workspace_roles(
+    scope: str = Query(default="PROJECT", pattern="^(PROJECT|DOMAIN)$"),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    rows = (
+        await db.execute(
+            select(SysRole)
+            .where(SysRole.scope == scope, SysRole.status == "ACTIVE")
+            .order_by(SysRole.id)
+        )
+    ).scalars().all()
+    items = []
+    for role in rows:
+        item = {
+            "id": role.id,
+            "code": role.code,
+            "name": role.name,
+            "scope": role.scope,
+            "is_system": role.is_system,
+        }
+        if scope == "DOMAIN":
+            dev = await db.get(SysRole, role.dev_role_id) if role.dev_role_id else None
+            qa = await db.get(SysRole, role.qa_role_id) if role.qa_role_id else None
+            item["dev_role_id"] = role.dev_role_id
+            item["qa_role_id"] = role.qa_role_id
+            item["dev_role_code"] = dev.code if dev else None
+            item["qa_role_code"] = qa.code if qa else None
+        items.append(item)
+    return items
+
+
+@router.get("/directory", summary="公开业务域 / 项目目录（无 PII）", dependencies=[Depends(reject_non_global_token)])
+async def directory(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """仅公开元信息（名称 / 编码 / 描述 / 阶段 / 人数 / 负责人展示名），附当前用户加入与待审状态。"""
+    access = await resolve_workspace_access(db, user, include_inactive=is_platform_admin(user))
+    joined_project_ids = {int(row.project.id) for row in access.rows}
+    joined_domain_ids = {int(row.domain.id) for row in access.rows}
+    pending_rows = (
+        await db.execute(
+            select(ProjectJoinRequest).where(
+                ProjectJoinRequest.user_id == user.id, ProjectJoinRequest.status == "PENDING"
+            )
+        )
+    ).scalars().all()
+    # 仅按对应 target_type 标记待审状态：PROJECT 申请同样携带 domain_id，
+    # 不能让单个项目的申请把整个业务域标为 pending。
+    pending_project_ids = {
+        int(r.project_id)
+        for r in pending_rows
+        if r.target_type == "PROJECT" and r.project_id is not None
+    }
+    pending_domain_ids = {
+        int(r.domain_id)
+        for r in pending_rows
+        if r.target_type == "DOMAIN" and r.domain_id is not None
+    }
+    projects = (await db.execute(select(Project).where(Project.is_active.is_(True)).order_by(Project.id))).scalars().all()
+    domains = (await db.execute(select(AgentDomain).where(AgentDomain.is_active.is_(True)).order_by(AgentDomain.id))).scalars().all()
+    member_counts = dict(
+        (
+            await db.execute(
+                select(ProjectMember.project_id, func.count(func.distinct(ProjectMember.user_id))).group_by(
+                    ProjectMember.project_id
+                )
+            )
+        ).all()
+    )
+    domain_counts = dict(
+        (
+            await db.execute(
+                select(DomainMember.domain_id, func.count(func.distinct(DomainMember.user_id))).group_by(
+                    DomainMember.domain_id
+                )
+            )
+        ).all()
+    )
+    owner_names: dict[int, list[str]] = {}
+    owner_rows = (
+        await db.execute(
+            select(ProjectMember.project_id, SysUser.display_name)
+            .join(SysUser, SysUser.id == ProjectMember.user_id)
+            .join(SysRole, SysRole.id == ProjectMember.role_id)
+            .where(SysRole.code == "PROJECT_OWNER")
+            .order_by(ProjectMember.id)
+        )
+    ).all()
+    for pid, name in owner_rows:
+        owner_names.setdefault(int(pid), []).append(str(name)[:3] + ("*" if len(str(name)) > 3 else ""))
+    domain_owner_names: dict[int, list[str]] = {}
+    domain_owner_rows = (
+        await db.execute(
+            select(DomainMember.domain_id, SysUser.display_name)
+            .join(SysUser, SysUser.id == DomainMember.user_id)
+            .join(SysRole, SysRole.id == DomainMember.role_id)
+            .where(SysRole.code == "DOMAIN_OWNER")
+            .order_by(DomainMember.id)
+        )
+    ).all()
+    for did, name in domain_owner_rows:
+        domain_owner_names.setdefault(int(did), []).append(str(name)[:3] + ("*" if len(str(name)) > 3 else ""))
+    domain_items = [
+        {
+            "id": d.id,
+            "code": d.code,
+            "name": d.name,
+            "description": d.description,
+            "member_count": int(domain_counts.get(d.id, 0)),
+            "owner_display_names": domain_owner_names.get(int(d.id), [])[:3],
+            "joined": int(d.id) in joined_domain_ids,
+            "pending": int(d.id) in pending_domain_ids,
+        }
+        for d in domains
+    ]
+    project_items = [
+        {
+            "id": p.id,
+            "domain_id": p.domain_id,
+            "code": p.code,
+            "name": p.name,
+            "stage": p.stage,
+            "description": p.description,
+            "member_count": int(member_counts.get(p.id, 0)),
+            "owner_display_names": owner_names.get(int(p.id), [])[:3],
+            "joined": int(p.id) in joined_project_ids,
+            "pending": int(p.id) in pending_project_ids,
+        }
+        for p in projects
+    ]
+    return {"domains": domain_items, "projects": project_items}
+
+
+@router.get("/domains/overview", summary="多领域 / 多项目总览（严格按可见项目硬过滤）")
+async def domains_overview(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """按用户权限集合严格隔离的多领域总览（ARCH-005 §4.3 域 3）。
+
+    Key 强制 ``u{user_id}`` + 用户/角色/总览三重 Epoch，**严禁**复用项目级
+    ``p{project_id}`` 统计键；命中同样只替代只读聚合，权限过滤仍由 DB 实时计算。
+    """
+    if user.is_pat or not settings.cache_enabled:
+        return await _compute_domains_overview(db, user)
+    eu = await read_cache.get_epoch("u", user.id)
+    er = await read_cache.get_epoch("roles", "global")
+    eo = await read_cache.get_epoch("overview", "global")
+    key = f"cache:domains_overview:u{user.id}:v{eu}.{er}.{eo}"
+    cached = await read_cache.get_json(key, domain="overview")
+    if isinstance(cached, dict):
+        return cached
+    payload = await _compute_domains_overview(db, user)
+    await read_cache.set_json(
+        key, payload, ttl=settings.cache_stats_ttl_seconds
+    )
+    return payload
+
+
+async def _compute_domains_overview(
+    db: AsyncSession,
+    user: CurrentUser,
+) -> dict:
+    """仅聚合当前用户有权访问的领域 / 项目：所有统计均带 ``project_id IN (<allowed_ids>)``。"""
+    from agent_eval.models.case_promotion import CasePromotion
+    from agent_eval.models.execution import ExecutionRecord
+    from agent_eval.models.task import BatchTask
+    from agent_eval.models.test_case import TestCase
+
+    access = await resolve_workspace_access(db, user, include_inactive=is_platform_admin(user))
+    allowed = access.allowed_project_ids
+    if not allowed:
+        return {"domains": [], "totals": {"projects": 0, "cases": 0, "running_tasks": 0, "pending_promotions": 0, "pending_requests": 0}}
+    case_counts = dict(
+        (
+            await db.execute(
+                select(TestCase.project_id, func.count())
+                .where(TestCase.project_id.in_(allowed), TestCase.deleted_at.is_(None), TestCase.status != "DRAFT")
+                .group_by(TestCase.project_id)
+            )
+        ).all()
+    )
+    running_counts = dict(
+        (
+            await db.execute(
+                select(BatchTask.project_id, func.count())
+                .where(BatchTask.project_id.in_(allowed), BatchTask.control_state == "RUNNING")
+                .group_by(BatchTask.project_id)
+            )
+        ).all()
+    )
+    since = now() - timedelta(days=30)
+    pass_rows = (
+        await db.execute(
+            select(ExecutionRecord.project_id, func.count(), func.coalesce(func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)), 0))
+            .where(
+                ExecutionRecord.project_id.in_(allowed),
+                ExecutionRecord.status.in_(["PASS", "FAIL"]),
+                ExecutionRecord.started_at >= since,
+            )
+            .group_by(ExecutionRecord.project_id)
+        )
+    ).all()
+    pass_map = {int(pid): (int(total), int(passed)) for pid, total, passed in pass_rows}
+    pending_target = dict(
+        (
+            await db.execute(
+                select(CasePromotion.target_project_id, func.count())
+                .where(CasePromotion.target_project_id.in_(allowed), CasePromotion.status == "PENDING_REVIEW")
+                .group_by(CasePromotion.target_project_id)
+            )
+        ).all()
+    )
+    domain_ids = access.domain_ids()
+    pending_join = (
+        dict(
+            (
+                await db.execute(
+                    select(ProjectJoinRequest.domain_id, func.count())
+                    .where(
+                        ProjectJoinRequest.domain_id.in_(domain_ids),
+                        ProjectJoinRequest.target_type == "DOMAIN",
+                        ProjectJoinRequest.status == "PENDING",
+                    )
+                    .group_by(ProjectJoinRequest.domain_id)
+                )
+            ).all()
+        )
+        if domain_ids
+        else {}
+    )
+    pending_join_project = dict(
+        (
+            await db.execute(
+                select(ProjectJoinRequest.project_id, func.count())
+                .where(
+                    ProjectJoinRequest.project_id.in_(allowed),
+                    ProjectJoinRequest.target_type == "PROJECT",
+                    ProjectJoinRequest.status == "PENDING",
+                )
+                .group_by(ProjectJoinRequest.project_id)
+            )
+        ).all()
+    )
+    domains: dict[int, dict] = {}
+    for row in access.rows:
+        did = int(row.domain.id)
+        manage_members = "domain:members:manage" in row.domain_permissions or is_platform_admin(user)
+        if did in domains:
+            entry = domains[did]
+        else:
+            entry = {
+                "domain": _domain_out(row.domain),
+                "domain_role": row.domain_role_code,
+                "can_manage_members": manage_members,
+                "projects": [],
+                "totals": {"cases": 0, "running_tasks": 0, "pending_promotions": 0, "pending_requests": 0},
+            }
+            # 领域级待审入组申请仅在域初始化时计入一次，且仅对具备域成员管理权者可见
+            if manage_members:
+                entry["totals"]["pending_requests"] += int(pending_join.get(did, 0))
+            domains[did] = entry
+        pid = int(row.project.id)
+        total, passed = pass_map.get(pid, (0, 0))
+        entry["projects"].append(
+            {
+                **_project_out(row.project, row.role_code, role_name=row.role_name, role_source=row.role_source),
+                "case_count": int(case_counts.get(pid, 0)),
+                "recent_pass_rate": round(passed / total, 4) if total else None,
+                "recent_executions": total,
+                "running_tasks": int(running_counts.get(pid, 0)),
+                "pending_promotions": int(pending_target.get(pid, 0)),
+                "pending_join_requests": int(pending_join_project.get(pid, 0)),
+            }
+        )
+        entry["totals"]["cases"] += int(case_counts.get(pid, 0))
+        entry["totals"]["running_tasks"] += int(running_counts.get(pid, 0))
+        entry["totals"]["pending_promotions"] += int(pending_target.get(pid, 0))
+        entry["totals"]["pending_requests"] += int(pending_join_project.get(pid, 0))
+    totals = {
+        "projects": len(allowed),
+        "cases": sum(d["totals"]["cases"] for d in domains.values()),
+        "running_tasks": sum(d["totals"]["running_tasks"] for d in domains.values()),
+        "pending_promotions": sum(d["totals"]["pending_promotions"] for d in domains.values()),
+        "pending_requests": sum(d["totals"]["pending_requests"] for d in domains.values()),
+    }
+    return {"domains": list(domains.values()), "totals": totals}
+
+
+@router.get("/approvals/pending", summary="聚合待我审批箱")
+async def approvals_pending(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    return await pending_approvals_for_user(db, user)
+
+
+# ------------------------------ 业务域成员 ------------------------------ #
+@router.get("/domains/{domain_id}/members", summary="业务域成员")
+async def list_domain_members_api(
+    domain_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _require_domain_permission(db, user, domain_id, "domain:read")
+    return await list_domain_members(db, domain_id)
+
+
+@router.get("/domains/{domain_id}/member-candidates", summary="域候选成员搜索（脱敏，≤20 条）")
+async def domain_member_candidates(
+    domain_id: int,
+    keyword: str = Query(default="", max_length=64),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    existing = set(
+        (await db.execute(select(DomainMember.user_id).where(DomainMember.domain_id == domain_id))).scalars().all()
+    )
+    return await search_member_candidates(db, keyword, exclude_ids={int(x) for x in existing})
+
+
+@router.post("/domains/{domain_id}/members", status_code=201, summary="新增 / 调整业务域成员角色")
+async def upsert_domain_member_api(
+    domain_id: int,
+    payload: DomainMemberCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    account = await db.get(SysUser, payload.user_id)
+    if account is None or account.status != "ACTIVE":
+        raise NotFoundError("用户不存在或不可用")
+    before_role = (
+        await db.execute(
+            select(SysRole.code)
+            .join(DomainMember, DomainMember.role_id == SysRole.id)
+            .where(DomainMember.domain_id == domain_id, DomainMember.user_id == payload.user_id)
+        )
+    ).scalar_one_or_none()
+    member = await upsert_domain_member(db, domain_id=domain_id, user_id=payload.user_id, role_id=payload.role_id, actor=user)
+    role = await db.get(SysRole, member.role_id)
+    after_code = role.code if role else None
+    if before_role is not None and before_role != after_code:
+        await sync_tokens_after_membership_change(db, payload.user_id, reason="domain_member_role_changed")
+        await db.execute(
+            SysUser.__table__.update()
+            .where(SysUser.id == payload.user_id)
+            .values(token_version=SysUser.token_version + 1)
+        )
+    await db.commit()
+    await read_cache.bump_epoch("u", payload.user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
+    return {"id": member.id, "user_id": payload.user_id, "role_code": after_code}
+
+
+@router.patch("/domains/{domain_id}/members/{member_id}", summary="调整业务域成员角色")
+async def update_domain_member_api(
+    domain_id: int,
+    member_id: int,
+    payload: DomainMemberUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    member = await db.get(DomainMember, member_id)
+    if member is None or member.domain_id != domain_id:
+        raise NotFoundError("业务域成员不存在")
+    await upsert_domain_member(db, domain_id=domain_id, user_id=member.user_id, role_id=payload.role_id, actor=user, action="domain.member_role_changed")
+    await sync_tokens_after_membership_change(db, member.user_id, reason="domain_member_role_changed")
+    await db.execute(
+        SysUser.__table__.update()
+        .where(SysUser.id == member.user_id)
+        .values(token_version=SysUser.token_version + 1)
+    )
+    await db.commit()
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
+    role = await db.get(SysRole, payload.role_id)
+    return {"id": member.id, "role_code": role.code if role else None}
+
+
+@router.delete("/domains/{domain_id}/members/{member_id}", summary="移出业务域成员")
+async def remove_domain_member_api(
+    domain_id: int,
+    member_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    member = await db.get(DomainMember, member_id)
+    if member is None or member.domain_id != domain_id:
+        raise NotFoundError("业务域成员不存在")
+    await remove_domain_member(db, domain_id=domain_id, user_id=member.user_id, actor=user)
+    await read_cache.bump_epoch("u", member.user_id)
+    await read_cache.bump_epoch("d", domain_id)
+    await read_cache.bump_epoch("overview", "global")
+    return {"deleted": True}
+
+
+# ------------------------------ 加入 / 晋升申请 ------------------------------ #
+@router.post("/join-requests", status_code=201, summary="发起加入 / 角色晋升申请（支持多域批量拆单）", dependencies=[Depends(reject_non_global_token)])
+async def create_join_requests_api(
+    payload: JoinRequestCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    if payload.target_type == "PROJECT" and payload.project_id is None:
+        raise ValidationError("项目申请必须指定 project_id")
+    if payload.target_type == "DOMAIN" and not (payload.domain_ids or payload.domain_id):
+        raise ValidationError("领域申请必须指定 domain_id 或 domain_ids")
+    created = await create_join_requests(
+        db,
+        user=user,
+        target_type=payload.target_type,
+        requested_role_id=payload.requested_role_id,
+        project_id=payload.project_id,
+        domain_id=payload.domain_id,
+        domain_ids=payload.domain_ids,
+        reason=payload.reason,
+    )
+    return {"created": [join_request_out(row) for row in created], "count": len(created)}
+
+
+@router.get("/join-requests/my", summary="我的申请记录", dependencies=[Depends(reject_non_global_token)])
+async def my_join_requests_api(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    return await list_my_join_requests(db, user)
+
+
+@router.delete("/join-requests/{request_id}", summary="撤销我的待审申请", dependencies=[Depends(reject_non_global_token)])
+async def cancel_join_request_api(
+    request_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await cancel_join_request(db, request_id=request_id, user=user)
+    return {"cancelled": True}
+
+
+@router.get("/projects/{project_id}/join-requests", summary="项目待审入组 / 升级申请")
+async def project_join_requests_api(
+    project_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    return await list_pending_join_requests(db, target_type="PROJECT", project_id=project_id)
+
+
+@router.post("/join-requests/{request_id}/review", summary="审批入组 / 升级申请（项目或领域）", dependencies=[Depends(reject_non_global_token)])
+async def review_join_request_api(
+    request_id: int,
+    payload: JoinRequestReview,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    row = await review_join_request(
+        db,
+        request_id=request_id,
+        action=payload.action,
+        actor=user,
+        approved_role_id=payload.approved_role_id,
+        comment=payload.comment,
+    )
+    target_user_id = getattr(row, "user_id", None)
+    if target_user_id is not None:
+        await read_cache.bump_epoch("u", target_user_id)
+    target_domain_id = getattr(row, "domain_id", None)
+    if target_domain_id is not None:
+        await read_cache.bump_epoch("d", target_domain_id)
+    target_project_id = getattr(row, "project_id", None)
+    if target_project_id is not None:
+        await read_cache.bump_epoch("p", target_project_id)
+    await read_cache.bump_epoch("overview", "global")
+    return join_request_out(row)
+
+
+@router.get("/domains/{domain_id}/join-requests", summary="领域待审加入 / 晋升申请")
+async def domain_join_requests_api(
+    domain_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    return await list_pending_join_requests(db, target_type="DOMAIN", domain_id=domain_id)
+
+
+# ------------------------------ 邀请码 ------------------------------ #
+@router.get("/projects/{project_id}/invites", summary="项目邀请码列表")
+async def list_project_invites(
+    project_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    return await list_invites(db, target_type="PROJECT", project_id=project_id)
+
+
+@router.post("/projects/{project_id}/invites", status_code=201, summary="签发项目邀请码")
+async def create_project_invite(
+    project_id: int,
+    payload: InviteCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    role = await _resolve_project_role(db, role_id=payload.role_id)
+    perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
+    await _assert_grantable_project_role(db, user, role, perms)
+    expires_at = now() + timedelta(hours=payload.expires_in_hours) if payload.expires_in_hours else None
+    invite, raw = await create_invite(
+        db, target_type="PROJECT", role_id=role.id, actor=user, project_id=project_id,
+        label=payload.label, max_uses=payload.max_uses, expires_at=expires_at,
+    )
+    return {**invite_out(invite, role.code), "code": raw, "note": "明文邀请码仅本次返回"}
+
+
+@router.delete("/projects/{project_id}/invites/{invite_id}", summary="吊销项目邀请码")
+async def revoke_project_invite(
+    project_id: int,
+    invite_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    invite = await db.get(ProjectInvite, invite_id)
+    if invite is None or invite.project_id != project_id:
+        raise NotFoundError("邀请码不存在")
+    await revoke_invite(db, invite_id=invite_id, actor=user, target_type="PROJECT")
+    return {"revoked": True}
+
+
+@router.get("/domains/{domain_id}/invites", summary="领域邀请码列表")
+async def list_domain_invites(
+    domain_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    return await list_invites(db, target_type="DOMAIN", domain_id=domain_id)
+
+
+@router.post("/domains/{domain_id}/invites", status_code=201, summary="签发领域邀请码")
+async def create_domain_invite(
+    domain_id: int,
+    payload: InviteCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    role = (await db.execute(select(SysRole).where(SysRole.id == payload.role_id, SysRole.scope == "DOMAIN", SysRole.status == "ACTIVE"))).scalar_one_or_none()
+    if role is None:
+        raise NotFoundError("业务域角色不存在或已禁用")
+    expires_at = now() + timedelta(hours=payload.expires_in_hours) if payload.expires_in_hours else None
+    invite, raw = await create_invite(
+        db, target_type="DOMAIN", role_id=role.id, actor=user, domain_id=domain_id,
+        label=payload.label, max_uses=payload.max_uses, expires_at=expires_at,
+    )
+    return {**invite_out(invite, role.code), "code": raw, "note": "明文邀请码仅本次返回"}
+
+
+@router.delete("/domains/{domain_id}/invites/{invite_id}", summary="吊销领域邀请码")
+async def revoke_domain_invite(
+    domain_id: int,
+    invite_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
+    invite = await db.get(ProjectInvite, invite_id)
+    if invite is None or invite.domain_id != domain_id:
+        raise NotFoundError("邀请码不存在")
+    await revoke_invite(db, invite_id=invite_id, actor=user, target_type="DOMAIN")
+    return {"revoked": True}
+
+
+@router.post("/invites/redeem", summary="兑换邀请码并加入目标项目 / 领域（IP 限流）", dependencies=[Depends(reject_non_global_token)])
+async def redeem_invite_api(
+    payload: InviteRedeem,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    ip = resolve_client_ip(request)
+    if not await control_store.consume_rate_limit(
+        "invite_redeem", ip, limit=settings.invite_redeem_ip_rate_limit,
+        window_seconds=settings.invite_redeem_ip_window_seconds,
+    ):
+        raise AppError("邀请码兑换过于频繁，请稍后再试", code="INVITE_REDEEM_RATE_LIMITED", status_code=429)
+    result = await redeem_invite_code(db, raw_code=payload.code, user_id=user.id, actor=user)
+    write_audit(
+        db, project_id=result.get("project_id"), domain_id=result.get("domain_id"), user=user,
+        action="invite.redeem_api", resource="project_member", resource_id=user.id,
+        detail={"target_type": result["target_type"]},
+    )
+    await db.commit()
+    await read_cache.bump_epoch("u", user.id)
+    if result.get("domain_id") is not None:
+        await read_cache.bump_epoch("d", result["domain_id"])
+    if result.get("project_id") is not None:
+        await read_cache.bump_epoch("p", result["project_id"])
+    await read_cache.bump_epoch("overview", "global")
+    return result
+
+
+# ------------------------------ 新业务域注册申请 ------------------------------ #
+@router.post("/domain-registrations", status_code=201, summary="提交新业务域注册申请", dependencies=[Depends(reject_non_global_token)])
+async def create_domain_registration_api(
+    payload: DomainRegistrationCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    row = await create_domain_registration(
+        db, applicant=user, domain_code=payload.domain_code, domain_name=payload.domain_name,
+        description=payload.description, stages=list(payload.stages), reason=payload.reason,
+    )
+    return registration_out(row, {"applicant_username": user.username, "applicant_display_name": user.display_name})
+
+
+@router.get("/domain-registrations", summary="新业务域注册申请列表（本人；平台 domain:manage 可看全部）", dependencies=[Depends(reject_non_global_token)])
+async def list_domain_registrations_api(
+    status: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[dict]:
+    from agent_eval.core.authz import has_platform_permission
+
+    if has_platform_permission(user, "domain:manage"):
+        return await list_domain_registrations(db, status=status)
+    return await list_domain_registrations(db, status=status, applicant_id=user.id)
+
+
+@router.delete("/domain-registrations/{request_id}", summary="撤销我的新域注册申请", dependencies=[Depends(reject_non_global_token)])
+async def cancel_domain_registration_api(
+    request_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    await cancel_domain_registration(db, request_id=request_id, user=user)
+    return {"cancelled": True}
+
+
+@router.post("/domain-registrations/{request_id}/review", summary="审批新业务域注册（通过后原子建域）")
+async def review_domain_registration_api(
+    request_id: int,
+    payload: DomainRegistrationReview,
+    actor: CurrentUser = Depends(require_platform_permission("domain:manage")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    row = await review_domain_registration(db, request_id=request_id, action=payload.action, actor=actor, comment=payload.comment)
+    return registration_out(row)

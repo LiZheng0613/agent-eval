@@ -6,12 +6,12 @@ import httpx
 import pytest
 from sqlalchemy import delete, select, text
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.models.execution import ExecutionRecord, TurnTrace
-from billing_qa.models.gold_query import FactResult
-from billing_qa.models.test_case import TestCase as CaseModel
-from billing_qa.models.test_case import TestCaseRevision as CaseRevision
-from billing_qa.services.engine.executor import CaseExecutor
+from agent_eval.db.session import SessionLocal
+from agent_eval.models.execution import ExecutionRecord, TurnTrace
+from agent_eval.models.gold_query import FactResult
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision as CaseRevision
+from agent_eval.services.engine.executor import CaseExecutor
 
 pytestmark = pytest.mark.asyncio
 

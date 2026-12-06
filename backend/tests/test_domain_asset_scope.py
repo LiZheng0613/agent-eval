@@ -11,28 +11,28 @@ import pytest
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
-from billing_qa.core.asset_scope import (
+from agent_eval.core.asset_scope import (
     resolve_default_prompt_by_type,
     resolve_l2_by_code,
     resolve_l2_map_by_codes,
 )
-from billing_qa.core.config import settings
-from billing_qa.core.context import project_context
-from billing_qa.core.security import hash_password
-from billing_qa.db.session import (
+from agent_eval.core.config import settings
+from agent_eval.core.context import project_context
+from agent_eval.core.security import hash_password
+from agent_eval.db.session import (
     SessionLocal,
     apply_rls_context,
     open_bypass_session,
     temporary_bypass_rls,
 )
-from billing_qa.main import app
-from billing_qa.models.candidate import Caliber
-from billing_qa.models.enums import TemplateType, UserStatus
-from billing_qa.models.prompt_template import PromptTemplate
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.user import SysAuditLog, SysRole, SysUser
-from billing_qa.models.workspace import Project, ProjectMember
-from billing_qa.services.capability.placeholders import (
+from agent_eval.main import app
+from agent_eval.models.candidate import Caliber
+from agent_eval.models.enums import TemplateType, UserStatus
+from agent_eval.models.prompt_template import PromptTemplate
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.user import SysAuditLog, SysRole, SysUser
+from agent_eval.models.workspace import Project, ProjectMember
+from agent_eval.services.capability.placeholders import (
     REDACTED,
     redact_secrets,
     render_env_placeholders,
@@ -1196,7 +1196,7 @@ async def test_qa_owner_can_adopt_dev_stage_prompt_to_domain() -> None:
 
 async def test_notifications_do_not_leak_cross_domain_events() -> None:
     """P0-1：ask-bill 通知列表不能看到 ask-plan 的 DOMAIN 级事件。"""
-    from billing_qa.services.notifications import list_notifications
+    from agent_eval.services.notifications import list_notifications
 
     suffix = uuid.uuid4().hex[:8]
     projects = await _projects()

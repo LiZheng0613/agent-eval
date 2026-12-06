@@ -35,11 +35,11 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from sqlalchemy import delete, func, select  # noqa: E402 - 先调整 sys.path 与输出编码
 
-from billing_qa.db.session import SessionLocal  # noqa: E402
-from billing_qa.models.enums import ExecutionSource  # noqa: E402
-from billing_qa.models.environment import Environment  # noqa: E402
-from billing_qa.models.execution import ExecutionRecord  # noqa: E402
-from billing_qa.models.test_case import TestCase, TestCaseRevision  # noqa: E402
+from agent_eval.db.session import SessionLocal  # noqa: E402
+from agent_eval.models.enums import ExecutionSource  # noqa: E402
+from agent_eval.models.environment import Environment  # noqa: E402
+from agent_eval.models.execution import ExecutionRecord  # noqa: E402
+from agent_eval.models.test_case import TestCase, TestCaseRevision  # noqa: E402
 
 ENV_PREFIX = "DEMO-ENV-"
 MAX_TURNS = 12

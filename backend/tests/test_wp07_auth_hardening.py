@@ -9,23 +9,23 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from billing_qa.api.v1 import auth as auth_api
-from billing_qa.api.v1 import ws as ws_api
-from billing_qa.core import audit as audit_module
-from billing_qa.core.audit import match_mutation_rule
-from billing_qa.core.config import Settings, settings
-from billing_qa.core.control_store import ControlStore, ControlStoreError, control_store
-from billing_qa.core.crypto import (
+from agent_eval.api.v1 import auth as auth_api
+from agent_eval.api.v1 import ws as ws_api
+from agent_eval.core import audit as audit_module
+from agent_eval.core.audit import match_mutation_rule
+from agent_eval.core.config import Settings, settings
+from agent_eval.core.control_store import ControlStore, ControlStoreError, control_store
+from agent_eval.core.crypto import (
     CIPHERTEXT_PREFIX,
     DecryptionError,
     decrypt_value,
     encrypt_value,
 )
-from billing_qa.core.exceptions import AppError
-from billing_qa.core.security import hash_password, validate_password_strength
-from billing_qa.models.enums import ExecutionStatus  # noqa: F401  (确保模型注册)
-from billing_qa.schemas.auth import ChangePasswordRequest, LoginRequest
-from billing_qa.schemas.user import UserCreate
+from agent_eval.core.exceptions import AppError
+from agent_eval.core.security import hash_password, validate_password_strength
+from agent_eval.models.enums import ExecutionStatus  # noqa: F401  (确保模型注册)
+from agent_eval.schemas.auth import ChangePasswordRequest, LoginRequest
+from agent_eval.schemas.user import UserCreate
 
 _STRONG_SECRET = "u" * 48
 _STRONG_PASSWORD = "Str0ng-Passw0rd!"
@@ -263,7 +263,7 @@ async def test_is_jti_revoked_fails_closed_in_production(monkeypatch: pytest.Mon
 
 
 async def test_security_maps_control_store_error_to_503(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.core import security as security_module
+    from agent_eval.core import security as security_module
 
     async def broken(jti: str) -> bool:
         raise ControlStoreError("down")
@@ -368,8 +368,8 @@ async def test_record_mutation_audit_writes_row(monkeypatch: pytest.MonkeyPatch)
 # ---------------------------------------------------------------------- #
 def test_ops_permission_helper_honours_permission_codes() -> None:
     """ARCH-001 §5.2：平台运维接口改用 require_platform_permission（仅看 platform_permissions，PAT 恒拒绝）。"""
-    from billing_qa.core.authz import has_platform_permission
-    from billing_qa.core.context import CurrentUser
+    from agent_eval.core.authz import has_platform_permission
+    from agent_eval.core.context import CurrentUser
 
     admin = CurrentUser(
         id=1, username="admin", display_name="admin", roles=frozenset({"SYSTEM_ADMIN"}),
@@ -409,7 +409,7 @@ def test_ops_permission_helper_honours_permission_codes() -> None:
 
 
 async def test_public_health_hides_component_details(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa.main import app, health
+    from agent_eval.main import app, health
 
     body = await health()
     # R2 FINAL-11：仅新增 redis_mode 观测字段（redis / fallback），仍不暴露任何组件细节
@@ -422,13 +422,13 @@ async def test_public_health_hides_component_details(monkeypatch: pytest.MonkeyP
         response = await client.get("/health")
         assert response.status_code == 200
         assert set(response.json()) == {"status", "redis_mode"}
-        monkeypatch.setattr("billing_qa.main._docs_enabled", False)
+        monkeypatch.setattr("agent_eval.main._docs_enabled", False)
         assert (await client.get("/docs")).status_code == 404
         assert (await client.get("/redoc")).status_code == 404
 
 
 def test_production_docs_disabled_unless_explicitly_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    from billing_qa import main as main_module
+    from agent_eval import main as main_module
 
     assert main_module.docs_urls_enabled() is True  # 当前测试进程为开发环境
     monkeypatch.setattr(settings, "app_env", "prod")

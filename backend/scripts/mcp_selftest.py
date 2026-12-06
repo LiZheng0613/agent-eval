@@ -33,11 +33,11 @@ from sqlalchemy import select
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from billing_qa.db.session import SessionLocal
-from billing_qa.main import app
-from billing_qa.models.environment import Environment
-from billing_qa.models.test_case import TestCase
-from billing_qa.models.user import SysRole
+from agent_eval.db.session import SessionLocal
+from agent_eval.main import app
+from agent_eval.models.environment import Environment
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.user import SysRole
 
 HEADERS = {
     "Accept": "application/json, text/event-stream",

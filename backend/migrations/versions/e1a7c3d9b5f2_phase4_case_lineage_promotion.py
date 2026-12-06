@@ -20,7 +20,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-from billing_qa.db.rls import disable_rls, enable_case_promotion_rls
+from agent_eval.db.rls import disable_rls, enable_case_promotion_rls
 
 revision: str = "e1a7c3d9b5f2"
 down_revision: str | None = "d5b8f3a1c7e2"

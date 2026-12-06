@@ -7,7 +7,7 @@ Create Date: 2026-12-03 18:00:00.000000
 本迁移落实多租户纠偏的数据库侧改动：
 
 1. ``project`` 增加 ``UNIQUE(domain_id, stage)``，锁定「1 域 = 1 DEV + 1 QA」拓扑；
-2. 复用 ``billing_qa.db.rls`` 重建 L2 混合写策略与 ``case_promotion`` 域一致性策略，
+2. 复用 ``agent_eval.db.rls`` 重建 L2 混合写策略与 ``case_promotion`` 域一致性策略，
    消除迁移脚本内联 SQL 与运行时代码漂移；
 3. 清理历史 4 个单租户平台业务角色，并把仍在使用它们的用户幂等迁移到
    ``PLATFORM_MEMBER``。
@@ -94,7 +94,7 @@ def upgrade() -> None:
     )
 
     # ---- 2. 复用运行时 RLS 工具重建策略 ------------------------------
-    from billing_qa.db.rls import enable_case_promotion_rls, enable_hybrid_rls
+    from agent_eval.db.rls import enable_case_promotion_rls, enable_hybrid_rls
 
     for table in L2_TABLES:
         enable_hybrid_rls(op, table)

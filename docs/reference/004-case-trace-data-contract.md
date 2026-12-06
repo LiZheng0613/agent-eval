@@ -253,7 +253,7 @@ ExecutionRecord（执行级）
 
 **现状**
 
-- `CASE_AUTHOR_DEFAULT_CONTENT`（`backend/billing_qa/db/seed.py:104`）的 Output JSON 里 `turns[].expected_answer` 没有出现；
+- `CASE_AUTHOR_DEFAULT_CONTENT`（`backend/agent_eval/db/seed.py:104`）的 Output JSON 里 `turns[].expected_answer` 没有出现；
 - `services/author/service.py:540/566` 的追加强调「每轮 query 必填，expected_answer/notes **可选**」；
 - `schemas/case_ai.py:49` 允许为 `null`；
 - 归一化 `service.py:1224` 保留但允许为空；

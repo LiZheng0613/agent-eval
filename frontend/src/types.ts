@@ -1,6 +1,6 @@
 /**
  * 后端 Schema 的 TypeScript 映射。
- * 与 billing_qa/schemas 保持一致，字段尽量不做改名，便于排查问题。
+ * 与 agent_eval/schemas 保持一致，字段尽量不做改名，便于排查问题。
  */
 
 export type CaseType = 'SINGLE' | 'STATIC_MULTI' | 'DYNAMIC_MULTI'

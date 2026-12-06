@@ -4,7 +4,7 @@ metadata:
   name: postgres
   labels:
     app.kubernetes.io/name: postgres
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   type: ClusterIP
   selector:
@@ -20,7 +20,7 @@ metadata:
   name: redis
   labels:
     app.kubernetes.io/name: valkey
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   type: ClusterIP
   selector:
@@ -36,7 +36,7 @@ metadata:
   name: api
   labels:
     app.kubernetes.io/name: api
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   type: ClusterIP
   selector:
@@ -52,7 +52,7 @@ metadata:
   name: frontend
   labels:
     app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   type: ClusterIP
   selector:

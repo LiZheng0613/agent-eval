@@ -6,9 +6,9 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
-from billing_qa.services.adapter.target_api import TargetApiError
-from billing_qa.services.engine.judge import JudgeOutcome
-from billing_qa.services.engine.self_check import (
+from agent_eval.services.adapter.target_api import TargetApiError
+from agent_eval.services.engine.judge import JudgeOutcome
+from agent_eval.services.engine.self_check import (
     SELF_CHECK_DONE,
     SELF_CHECK_ERROR,
     SELF_CHECK_SKIPPED,

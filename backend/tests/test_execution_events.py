@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from billing_qa.core.event_bus import event_bus
-from billing_qa.schemas.task import ExecutionProgressEvent
-from billing_qa.services.engine.executor import _publish_execution_event
+from agent_eval.core.event_bus import event_bus
+from agent_eval.schemas.task import ExecutionProgressEvent
+from agent_eval.services.engine.executor import _publish_execution_event
 
 
 def test_status_event_keeps_false_and_zero_values() -> None:

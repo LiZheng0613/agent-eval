@@ -10,7 +10,7 @@ scope: Grading / Operations / QA
 
 # GUIDE-002：答案契约判分操作手册
 
-> 适用系统：`batch_test` 电信只读问答 Agent 评测平台
+> 适用系统：`agent-eval` 企业级 AI Agent 自动化评测平台
 > 适用对象：用例编写人、评测运营、Agent 开发
 > 更新日期：2026-11-16
 > 对应实现版本：`answer-grader@0.2`
@@ -224,7 +224,7 @@ LLM 出问题时，系统**不会因此判失败**：
 
 #### 三个内置 Prompt 是写死在代码里的
 
-文件：`backend/billing_qa/services/grading/prompts.py`。模块级常量，文件头第一句就写明「随代码版本走，不进 Prompt 资产库」。
+文件：`backend/agent_eval/services/grading/prompts.py`。模块级常量，文件头第一句就写明「随代码版本走，不进 Prompt 资产库」。
 
 | 常量 | 用途 | 占位符 |
 |---|---|---|

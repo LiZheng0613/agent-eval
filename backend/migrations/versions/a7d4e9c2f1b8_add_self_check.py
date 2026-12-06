@@ -8,7 +8,7 @@ Create Date: 2026-11-18 10:00:00.000000
 - batch_task.enable_self_check：任务级开关，LLM 裁决失败后在同一会话追问被测 Agent 自检原因；
 - execution_record.self_check：追问自检结果（状态 / 触发原因 / 会话 / 渲染 Prompt / Agent 结论）。
 
-内置 Prompt 模板 SELF_CHECK_DEFAULT 由 `python -m billing_qa.db.init_db` 幂等写入
+内置 Prompt 模板 SELF_CHECK_DEFAULT 由 `python -m agent_eval.db.init_db` 幂等写入
 （seed_builtin_prompts），本迁移只负责结构变更。
 """
 

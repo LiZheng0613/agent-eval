@@ -4,7 +4,7 @@ metadata:
   name: db-init
   labels:
     app.kubernetes.io/name: db-init
-    app.kubernetes.io/part-of: billing-qa
+    app.kubernetes.io/part-of: agent-eval
 spec:
   backoffLimit: 3
   ttlSecondsAfterFinished: 3600
@@ -12,7 +12,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: db-init
-        app.kubernetes.io/part-of: billing-qa
+        app.kubernetes.io/part-of: agent-eval
     spec:
       restartPolicy: Never
       securityContext:
@@ -24,14 +24,14 @@ spec:
           type: RuntimeDefault
       containers:
         - name: db-init
-          image: billing-qa/backend:v1.2.0
+          image: agent-eval/backend:v1.2.0
           imagePullPolicy: IfNotPresent
           command: ["init-db"]
           envFrom:
             - configMapRef:
-                name: bqb-config
+                name: ae-config
             - secretRef:
-                name: bqb-secrets
+                name: ae-secrets
           env:
             - name: APP_ROLE
               value: init-db
@@ -40,27 +40,27 @@ spec:
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: POSTGRES_USER
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: POSTGRES_PASSWORD
             - name: DB_APP_USER
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: DB_APP_USER
             - name: DB_APP_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bqb-secrets
+                  name: ae-secrets
                   key: DB_APP_PASSWORD
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
-                  name: bqb-config
+                  name: ae-config
                   key: POSTGRES_DB
             - name: DATABASE_URL
               value: postgresql+asyncpg://$(DB_APP_USER):$(DB_APP_PASSWORD)@postgres:5432/$(POSTGRES_DB)

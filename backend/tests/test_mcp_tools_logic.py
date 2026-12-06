@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from billing_qa.core.config import settings
-from billing_qa.mcp.formatter import pagination
-from billing_qa.mcp.tools import executions as executions_tool
-from billing_qa.mcp.tools.cases import summarize_case
-from billing_qa.mcp.tools.tasks import (
+from agent_eval.core.config import settings
+from agent_eval.mcp.formatter import pagination
+from agent_eval.mcp.tools import executions as executions_tool
+from agent_eval.mcp.tools.cases import summarize_case
+from agent_eval.mcp.tools.tasks import (
     collect_task_issues,
     paginate_issues,
     task_failures,

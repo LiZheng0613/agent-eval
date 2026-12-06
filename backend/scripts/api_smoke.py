@@ -75,7 +75,7 @@ def main() -> int:
     stamp = int(time.time())
     prompts = client.get("/prompts").json()
     check(prompts["total"] >= 2, "内置模板种子")
-    sim_prompt = next(item for item in prompts["items"] if item["code"] == "SIM_DEFAULT_BILLING_USER")
+    sim_prompt = next(item for item in prompts["items"] if item["code"] == "SIM_DEFAULT_USER")
     detail = client.get(f"/prompts/{sim_prompt['id']}").json()
     check(detail["current_version"] >= 1 and detail["versions"], "模板版本详情")
     usage = client.get(f"/prompts/{sim_prompt['id']}/usage").json()

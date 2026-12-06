@@ -9,19 +9,19 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError as PydanticValidationError
 from starlette.requests import Request
 
-from billing_qa.api.v1.models import _compose_serve_base, opencode_catalog
-from billing_qa.core.crypto import encrypt_value
-from billing_qa.core.exceptions import ValidationError
-from billing_qa.main import app
-from billing_qa.models.enums import ModelConnectionType
-from billing_qa.models.model_config import ModelConfig
-from billing_qa.schemas.model_config import ModelConfigCreate, OpenCodeCatalogRequest
-from billing_qa.services.llm.client import (
+from agent_eval.api.v1.models import _compose_serve_base, opencode_catalog
+from agent_eval.core.crypto import encrypt_value
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.main import app
+from agent_eval.models.enums import ModelConnectionType
+from agent_eval.models.model_config import ModelConfig
+from agent_eval.schemas.model_config import ModelConfigCreate, OpenCodeCatalogRequest
+from agent_eval.services.llm.client import (
     LLMClient,
     ModelContext,
     _parse_sse_line,
 )
-from billing_qa.services.llm.opencode_catalog import (
+from agent_eval.services.llm.opencode_catalog import (
     CatalogAgent,
     CatalogModel,
     OpenCodeCatalog,
@@ -131,7 +131,7 @@ def test_model_context_opencode_fields() -> None:
     assert client.is_opencode is True
     assert client.opencode_base_url == "http://127.0.0.1:4096"
     assert client._session_payload() == {
-        "title": "billing-qa · OC-JUDGE",
+        "title": "agent-eval · OC-JUDGE",
         "agent": "plan",
         "model": {"providerID": "anthropic", "id": "claude-sonnet-4"},
         "location": {"directory": "D:/workspace/qa"},
@@ -186,7 +186,7 @@ def test_opencode_v1_session_payload_uses_query_directory() -> None:
     client = _opencode_client()
     # v1 接口不接受 location，目录只能通过 query 传递。
     assert client._session_payload_v1() == {
-        "title": "billing-qa · OC-CASE",
+        "title": "agent-eval · OC-CASE",
         "model": {"providerID": "anthropic", "id": "claude-sonnet-4"},
     }
     assert client._opencode_params() == {"directory": "D:/workspace/qa"}
@@ -242,7 +242,7 @@ async def test_opencode_send_message_uses_sync_v1_api(
             calls.append({"method": "DELETE", "url": url, "params": params})
             return FakeResponse(200, {})
 
-    monkeypatch.setattr("billing_qa.services.llm.client.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("agent_eval.services.llm.client.httpx.AsyncClient", FakeClient)
 
     client = _opencode_client()
     result = await client._opencode_send_message("系统指令", "用户问题", 0.0)
@@ -336,7 +336,7 @@ def test_parse_opencode_models_payload() -> None:
 
 
 def test_parse_opencode_models_rejects_bad_payload() -> None:
-    from billing_qa.services.llm.opencode_catalog import OpenCodeCatalogError
+    from agent_eval.services.llm.opencode_catalog import OpenCodeCatalogError
 
     with pytest.raises(OpenCodeCatalogError):
         parse_models({"data": "not-a-list"})
@@ -393,7 +393,7 @@ async def test_opencode_catalog_reuses_saved_credentials(monkeypatch: pytest.Mon
             agents=[CatalogAgent("build", "Build")],
         )
 
-    monkeypatch.setattr("billing_qa.api.v1.models.fetch_opencode_catalog", fake_fetch)
+    monkeypatch.setattr("agent_eval.api.v1.models.fetch_opencode_catalog", fake_fetch)
 
     class StubDb:
         async def get(self, _model: object, _model_id: int) -> ModelConfig:

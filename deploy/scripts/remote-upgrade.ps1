@@ -1,5 +1,5 @@
 # ==============================================================================
-# 一键构建、上传并升级远程 billing-qa-bench
+# 一键构建、上传并升级远程 agent-eval
 #
 # 前置（一次性）：
 #   ssh-copy-id -p 443 <USER>@<REMOTE_HOST>
@@ -25,7 +25,7 @@ param(
     [int]$Port = 443,
     [Parameter(Mandatory = $true)]
     [string]$User,
-    [string]$RemoteDir = "/opt/billing-qa-e2e",
+    [string]$RemoteDir = "/opt/agent-eval-e2e",
     [string]$IdentityFile = (Join-Path $HOME ".ssh\id_rsa"),
     [switch]$Build,
     [bool]$Demo = $false,
@@ -63,7 +63,7 @@ $commit = (& git rev-parse --short HEAD).Trim()
 Write-Host "[INFO] 仓库: $root"
 Write-Host "[INFO] 版本: $Version (HEAD $commit)"
 
-$archive = Join-Path $env:TEMP ("bqb-" + $Version + ".tar.gz")
+$archive = Join-Path $env:TEMP ("ae-" + $Version + ".tar.gz")
 if (Test-Path $archive) {
     Remove-Item $archive -Force
 }
@@ -154,7 +154,7 @@ rm -rf .upgrade_backup
 "@
 
 # 通过 scp 上传脚本再执行，避免 PowerShell 管道编码/BOM 导致远端 bash 失败。
-$remoteScriptFile = Join-Path $env:TEMP ("bqb-remote-" + $Version + ".sh")
+$remoteScriptFile = Join-Path $env:TEMP ("ae-remote-" + $Version + ".sh")
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($remoteScriptFile, ($remoteScript -replace "`r`n", "`n"), $utf8NoBom)
 & scp -P $Port -i $IdentityFile -o StrictHostKeyChecking=accept-new `

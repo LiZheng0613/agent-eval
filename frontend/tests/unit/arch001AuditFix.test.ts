@@ -292,7 +292,7 @@ test('尾项 2：面包屑链接显式拼接当前 Tab 项目前缀，不再经 
   assert.doesNotMatch(shell, /to="(\/cases|\/tasks|\/prompts|\/promotions|\/ops|\/settings\/project)"/)
   // 兜底重定向仍只对「无项目上下文」的裸路径生效，且不会落到 /admin
   const router = read('router.ts')
-  assert.match(router, /const code = localStorage\.getItem\('billing_qa_last_project'\)/)
+  assert.match(router, /const code = localStorage\.getItem\('agent_eval_last_project'\)/)
 })
 
 test('尾项 3：SettingsView 可见性切为 PERSONAL 时同步关闭 allow_dev_debug，且个人环境提交恒为 false', () => {

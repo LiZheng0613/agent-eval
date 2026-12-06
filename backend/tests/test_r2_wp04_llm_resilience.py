@@ -12,19 +12,19 @@ from typing import Any
 import pytest
 from jsonpath_ng.exceptions import JsonPathParserError
 
-from billing_qa.core.config import settings
-from billing_qa.core.exceptions import AppError
-from billing_qa.models.enums import ModelConnectionType
-from billing_qa.services.adapter import extractor as extractor_module
-from billing_qa.services.adapter.extraction import compile_jsonpath, document_weight
-from billing_qa.services.engine import error_policy
-from billing_qa.services.engine.error_policy import (
+from agent_eval.core.config import settings
+from agent_eval.core.exceptions import AppError
+from agent_eval.models.enums import ModelConnectionType
+from agent_eval.services.adapter import extractor as extractor_module
+from agent_eval.services.adapter.extraction import compile_jsonpath, document_weight
+from agent_eval.services.engine import error_policy
+from agent_eval.services.engine.error_policy import (
     ERROR_KIND_BUSINESS,
     ERROR_KIND_LLM,
     classify_exception,
 )
-from billing_qa.services.llm import client as client_module
-from billing_qa.services.llm.client import (
+from agent_eval.services.llm import client as client_module
+from agent_eval.services.llm.client import (
     LLMCircuitOpenError,
     LLMClient,
     LLMError,
@@ -37,7 +37,7 @@ from billing_qa.services.llm.client import (
 
 pytestmark = pytest.mark.asyncio
 
-BACKEND = Path(__file__).resolve().parents[1] / "billing_qa"
+BACKEND = Path(__file__).resolve().parents[1] / "agent_eval"
 
 
 def _context(**overrides: Any) -> ModelContext:
@@ -471,7 +471,7 @@ def test_compile_jsonpath_caches_parsed_expressions() -> None:
 
 
 def test_document_weight_accounts_for_frames_and_content() -> None:
-    from billing_qa.services.adapter.extraction import ExtractionContext
+    from agent_eval.services.adapter.extraction import ExtractionContext
 
     small = ExtractionContext(payload={"a": 1}, frames=[], content="x" * 10)
     large = ExtractionContext(payload={"a": 1}, frames=[{"v": "y" * 1000}] * 20, content="x" * 10)
@@ -505,7 +505,7 @@ async def test_extract_response_skips_jsonpath_for_oversized_document(monkeypatc
 
     monkeypatch.setattr(extractor_module, "evaluate_spec", _must_not_run)
     monkeypatch.setattr(extractor_module, "extract_value", _must_not_run)
-    from billing_qa.services.adapter.extraction import ExtractionContext
+    from agent_eval.services.adapter.extraction import ExtractionContext
 
     huge = ExtractionContext(
         payload={"data": {"answer": "hidden"}},
@@ -525,7 +525,7 @@ async def test_extract_response_skips_jsonpath_for_oversized_document(monkeypatc
 
 async def test_extract_response_large_document_extracts_simple_paths() -> None:
     """M-07：超大报文仍对确定性单字段路径正常提取，并拒绝通配符表达式。"""
-    from billing_qa.services.adapter.extraction import ExtractionContext
+    from agent_eval.services.adapter.extraction import ExtractionContext
 
     huge = ExtractionContext(
         payload={
