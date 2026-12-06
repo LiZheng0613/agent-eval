@@ -37,7 +37,9 @@ async def test_health_and_meta(client: httpx.AsyncClient) -> None:
     assert meta["tool_version"] == "mock-cypher-v0.1"
     # 与数据源和能力种子保持同一份能力清单
     assert "bill_current" in meta["capabilities"]
-    assert len(meta["capabilities"]) == 14
+    assert "plan_recommendation" in meta["capabilities"]
+    assert "cause_attribution" in meta["capabilities"]
+    assert len(meta["capabilities"]) == 19
 
 
 @pytest.mark.parametrize(

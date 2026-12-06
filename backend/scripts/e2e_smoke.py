@@ -8,9 +8,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
+
+# Mock 均在本机回环地址，SSRF 白名单必须在导入 settings 之前注入。
+os.environ.setdefault("SSRF_ALLOWLIST_CIDRS", "127.0.0.0/8,::1/128")
+os.environ.setdefault("SSRF_ALLOWLIST_HOSTS", "localhost")
 
 # 允许直接 `python scripts/e2e_smoke.py` 运行
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,11 +23,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import select
 
 from agent_eval.core.control_store import control_store
-from agent_eval.db.session import SessionLocal, engine
+from agent_eval.db.session import (
+    SessionLocal,
+    engine,
+    open_bypass_session,
+    set_test_default_project_id,
+)
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase
+from agent_eval.models.workspace import Project
 from agent_eval.services.adapter.session import (
     CLIENT_GENERATED,
     init_session_id,
@@ -130,7 +141,21 @@ async def _check_session_binding() -> list[str]:
     return problems
 
 
+async def _bind_default_project() -> None:
+    """把冒烟脚本绑定到默认演示项目，兼容低权限 PG RLS。"""
+    async with open_bypass_session() as db:
+        project = (
+            await db.execute(
+                select(Project).where(Project.code == "ask-bill-dev")
+            )
+        ).scalar_one_or_none()
+        if project is None:
+            raise SystemExit("缺少演示项目 ask-bill-dev，请先执行 init_db --demo")
+        set_test_default_project_id(int(project.id))
+
+
 async def main() -> int:
+    await _bind_default_project()
     await control_store.connect()
     async with SessionLocal() as db:
         cases = (
@@ -141,7 +166,7 @@ async def main() -> int:
             )
         ).scalars().all()
         if len(cases) < len(EXPECTED):
-            print("缺少演示用例，请先执行: python -m app.db.init_db --demo")
+            print("缺少演示用例，请先执行: python -m agent_eval.db.init_db --demo --reset --force-reset")
             return 2
         task = BatchTask(
             code=f"SMOKE-{int(time.time())}",

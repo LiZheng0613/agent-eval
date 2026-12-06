@@ -140,19 +140,19 @@ cp deploy/.env.docker.example .env.docker
 docker compose -f docker-compose.yml -f deploy/compose/docker-compose.demo.yml up -d
 ```
 
-启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`（内置 72 条多形态用例、3 个演示环境、14 条取数能力、历史任务与完整调用链，开箱即看）。
+启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大业务域 × 6 个项目**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`GUIDE-005`](docs/guides/005-demo-dataset.md)。
 
 ### 方式二：本机源码开发启动（Windows / Linux / macOS）
 
 > 前置依赖：Python 3.14+、Node.js 26+、PostgreSQL 18+、Valkey 9+
 
 ```bash
-# 1. 初始化后端配置、建库并写入演示数据
+# 1. 初始化后端配置、建库并彻底重建三业务域演示数据
 cd backend
 python -m venv .venv && source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 cp .env.example .env
-python -m agent_eval.db.init_db --demo
+python -m agent_eval.db.init_db --demo --reset --force-reset
 
 # 2. 启动 API（8000）与内置 3 套离线 Mock（LLM 8001 / 被测 Agent 8002 / 取数执行器 8003）
 python -m uvicorn agent_eval.main:app --host 127.0.0.1 --port 8000
@@ -168,10 +168,11 @@ cd ../frontend && npm install && npm run dev
 <summary>可选：生成历史大盘/趋势数据与运行自动化回归测试</summary>
 
 ```bash
-# 生成近 3 天演示批量任务、断点续做、定时计划与环境对比数据
+# 生成近 6 天多项目演示历史（批量 / 续做 / 重试 / 在途终止 / 定时计划 / 自检 / Telemetry 四态）
 cd backend
 python scripts/seed_demo_history.py
-python scripts/seed_environment_runs.py --env-code QA-MOCK
+python scripts/seed_environment_runs.py --project-code ask-bill-qa --env-code BILL-QA-SSE
+python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PLAN-QA-SSE
 
 # 后端单测 / Lint / MCP 自检 / 冒烟
 python -m pytest -q

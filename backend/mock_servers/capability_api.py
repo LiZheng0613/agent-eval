@@ -44,6 +44,11 @@ CAPABILITY_KEYS = frozenset(
         "points_info",
         "package_contract",
         "customer_profile",
+        "plan_recommendation",
+        "plan_roaming_plan",
+        "cause_attribution",
+        "cause_outage_diagnosis",
+        "cause_charge_dispute",
     }
 )
 WRITE_KEYWORDS = re.compile(r"\b(CREATE|MERGE|DELETE|SET|REMOVE|DROP)\b", re.IGNORECASE)
@@ -327,6 +332,104 @@ def build_capability_result(capability_key: str, params: dict[str, Any] | None =
                 "package_name": subscriber["package_name"],
             }
         ]
+    elif capability_key == "plan_recommendation":
+        plan = subscriber.get("plan") or {}
+        columns = [
+            "phone",
+            "avg_data_gb",
+            "quota_gb",
+            "avg_overage_gb",
+            "avg_overage_fee",
+            "pack_name",
+            "pack_discount_fee",
+            "upgrade_name",
+            "upgrade_diff",
+        ]
+        rows = (
+            [
+                {
+                    "phone": subscriber["phone"],
+                    "avg_data_gb": float(plan["avg_data_gb"]),
+                    "quota_gb": int(plan["quota_gb"]),
+                    "avg_overage_gb": float(plan.get("avg_overage_gb") or 0.0),
+                    "avg_overage_fee": _money(plan.get("avg_overage_fee")),
+                    "pack_name": plan.get("pack_name"),
+                    "pack_discount_fee": _money(plan.get("pack_discount_fee")),
+                    "upgrade_name": plan.get("upgrade_name"),
+                    "upgrade_diff": _money(plan.get("upgrade_diff")),
+                }
+            ]
+            if plan
+            else []
+        )
+    elif capability_key == "plan_roaming_plan":
+        plan = subscriber.get("plan") or {}
+        columns = ["phone", "destination", "roam_fee", "roam_pack", "roam_pack_discount"]
+        rows = (
+            [
+                {
+                    "phone": subscriber["phone"],
+                    "destination": plan.get("roam_destination"),
+                    "roam_fee": _money(plan.get("roam_fee")),
+                    "roam_pack": plan.get("roam_pack"),
+                    "roam_pack_discount": _money(plan.get("roam_pack_discount")),
+                }
+            ]
+            if plan
+            else []
+        )
+    elif capability_key == "cause_attribution":
+        cause = subscriber.get("cause") or {}
+        columns = [
+            "phone",
+            "period",
+            "bill_total",
+            "previous_total",
+            "delta",
+            "root_cause",
+        ]
+        rows = (
+            [
+                {
+                    "phone": subscriber["phone"],
+                    "period": cause.get("period"),
+                    "bill_total": _money(cause.get("bill_total")),
+                    "previous_total": _money(cause.get("previous_total")),
+                    "delta": _money(cause.get("delta")),
+                    "root_cause": cause.get("root_cause"),
+                }
+            ]
+            if cause
+            else []
+        )
+    elif capability_key == "cause_outage_diagnosis":
+        cause = subscriber.get("cause") or {}
+        columns = ["phone", "arrears", "unpaid_count", "unpaid_periods", "service_status"]
+        rows = [
+            {
+                "phone": subscriber["phone"],
+                "arrears": _money(cause.get("arrears", subscriber.get("arrears"))),
+                "unpaid_count": int(cause.get("unpaid_count") or 0),
+                "unpaid_periods": cause.get("unpaid_periods"),
+                "service_status": subscriber["service_status"],
+            }
+        ]
+    elif capability_key == "cause_charge_dispute":
+        cause = subscriber.get("cause") or {}
+        columns = ["phone", "bill_total", "dispute_item", "dispute_fee", "billing_start"]
+        rows = (
+            [
+                {
+                    "phone": subscriber["phone"],
+                    "bill_total": _money(cause.get("bill_total")),
+                    "dispute_item": cause.get("dispute_item"),
+                    "dispute_fee": _money(cause.get("dispute_fee")),
+                    "billing_start": cause.get("dispute_billing_start"),
+                }
+            ]
+            if cause
+            else []
+        )
 
     max_rows = int(params.get("max_rows") or 200)
     truncated = len(rows) > max_rows

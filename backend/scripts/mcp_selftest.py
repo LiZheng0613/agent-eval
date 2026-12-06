@@ -28,16 +28,23 @@ import time
 import uuid
 from pathlib import Path
 
+# Mock / 本机 API 均在本机回环地址，SSRF 白名单与开发态 MCP 放行需在导入前注入。
+os.environ.setdefault("SSRF_ALLOWLIST_CIDRS", "127.0.0.0/8,::1/128")
+os.environ.setdefault("SSRF_ALLOWLIST_HOSTS", "localhost")
+os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
+os.environ.setdefault("DEFAULT_PROJECT_CODE", "ask-bill-dev")
+
 import httpx
 from sqlalchemy import select
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_eval.db.session import SessionLocal
+from agent_eval.db.session import SessionLocal, open_bypass_session, set_test_default_project_id
 from agent_eval.main import app
 from agent_eval.models.environment import Environment
 from agent_eval.models.test_case import TestCase
 from agent_eval.models.user import SysRole
+from agent_eval.models.workspace import Project
 
 HEADERS = {
     "Accept": "application/json, text/event-stream",
@@ -105,7 +112,7 @@ async def expect_fail(
     return structured
 
 
-async def wait_task(client: httpx.AsyncClient, task_id: int, timeout: float = 90) -> dict:
+async def wait_task(client: httpx.AsyncClient, task_id: int, timeout: float = 180) -> dict:
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -123,6 +130,14 @@ async def wait_task(client: httpx.AsyncClient, task_id: int, timeout: float = 90
 async def main() -> int:
     suffix = uuid.uuid4().hex[:8]
     created: dict[str, int] = {}
+    async with open_bypass_session() as db:
+        project_id = (
+            await db.execute(
+                select(Project.id).where(Project.code == "ask-bill-dev")
+            )
+        ).scalar_one_or_none()
+    if project_id is not None:
+        set_test_default_project_id(int(project_id))
 
     ctx = app.router.lifespan_context(app)
     await ctx.__aenter__()

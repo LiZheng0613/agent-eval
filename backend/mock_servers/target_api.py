@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import re
 import uuid
@@ -294,6 +295,148 @@ SUBSCRIBERS: dict[str, dict[str, Any]] = {
     },
 }
 
+# ---------------------------------------------------------------------- #
+# 问计域（ask-plan）与问因域（ask-cause）演示数据
+# 与账单数据共用同一批号码，保证三域口径一致、可交叉核对。
+# ---------------------------------------------------------------------- #
+PLAN_PROFILES: dict[str, dict[str, Any]] = {
+    "13800138000": {
+        "months": [("2026-08", 52.0), ("2026-09", 58.0), ("2026-10", 69.0)],
+        "avg_data_gb": 59.7,
+        "quota_gb": 60,
+        "avg_overage_gb": 3.0,
+        "avg_overage_fee": 9.00,
+        "pack_name": "20GB流量加油包",
+        "pack_monthly_fee": 20.00,
+        "pack_discount_fee": 15.00,
+        "upgrade_name": "5G畅享套餐299元档",
+        "upgrade_fee": 299.00,
+        "upgrade_diff": 100.00,
+        "upgrade_quota_gb": 100,
+        "roam_destination": "日本",
+        "roam_fee": 32.50,
+        "roam_pack": "亚洲漫游日包",
+        "roam_pack_discount": 20.00,
+    },
+    "13900139000": {
+        "months": [("2026-08", 70.0), ("2026-09", 76.0), ("2026-10", 75.0)],
+        "avg_data_gb": 73.7,
+        "quota_gb": 60,
+        "avg_overage_gb": 13.7,
+        "avg_overage_fee": 41.10,
+        "pack_name": "20GB流量加油包",
+        "pack_monthly_fee": 20.00,
+        "pack_discount_fee": 15.00,
+        "upgrade_name": "全家享融合套餐299元档",
+        "upgrade_fee": 299.00,
+        "upgrade_diff": 60.00,
+        "upgrade_quota_gb": 100,
+        "roam_destination": "无",
+        "roam_fee": 0.0,
+        "roam_pack": "亚洲漫游日包",
+        "roam_pack_discount": 20.00,
+    },
+    "13600136000": {
+        "months": [("2026-08", 15.0), ("2026-09", 17.0), ("2026-10", 18.0)],
+        "avg_data_gb": 16.7,
+        "quota_gb": 30,
+        "avg_overage_gb": 0.0,
+        "avg_overage_fee": 0.00,
+        "pack_name": "20GB流量加油包",
+        "pack_monthly_fee": 20.00,
+        "pack_discount_fee": 15.00,
+        "downshift_name": "5G畅享套餐99元档",
+        "downshift_fee": 99.00,
+        "downshift_save": 30.00,
+        "downshift_quota_gb": 20,
+        "downshift_headroom_gb": 13.3,
+        "roam_destination": "无",
+        "roam_fee": 0.0,
+        "roam_pack": "亚洲漫游日包",
+        "roam_pack_discount": 20.00,
+    },
+    "13500135000": {
+        "months": [("2026-08", 88.0), ("2026-09", 92.0), ("2026-10", 96.0)],
+        "avg_data_gb": 92.0,
+        "quota_gb": 100,
+        "avg_overage_gb": 0.0,
+        "avg_overage_fee": 0.00,
+        "pack_name": "20GB流量加油包",
+        "pack_monthly_fee": 20.00,
+        "pack_discount_fee": 15.00,
+        "upgrade_name": "5G尊享套餐599元档",
+        "upgrade_fee": 599.00,
+        "upgrade_diff": 200.00,
+        "upgrade_quota_gb": 150,
+        "roam_destination": "韩国",
+        "roam_fee": 69.00,
+        "roam_pack": "亚洲漫游日包",
+        "roam_pack_discount": 20.00,
+    },
+}
+
+CAUSE_PROFILES: dict[str, dict[str, Any]] = {
+    "13800138000": {
+        "bill_total": 268.50,
+        "previous_total": 199.00,
+        "delta": 69.50,
+        "factors": [
+            ("国际漫游费", 32.50),
+            ("国内流量超套费", 27.00),
+            ("增值业务费（彩铃）", 10.00),
+        ],
+        "root_cause": "国际漫游 + 流量超套 + 新增彩铃三项叠加",
+        "previous_period": "2026-09",
+        "period": "2026-10",
+    },
+    "13900139000": {
+        "bill_total": 356.80,
+        "previous_total": 239.00,
+        "delta": 117.80,
+        "factors": [
+            ("国内流量超套费", 45.00),
+            ("副卡功能费", 30.00),
+            ("视频会员", 22.80),
+            ("IPTV增值包", 20.00),
+        ],
+        "root_cause": "流量超套、副卡、视频会员与 IPTV 四项叠加",
+        "previous_period": "2026-09",
+        "period": "2026-10",
+        "dispute_item": "视频会员",
+        "dispute_fee": 22.80,
+        "dispute_since": "2026-05-01",
+        "dispute_billing_start": "2026-06",
+    },
+    "13700137000": {
+        "bill_total": 59.00,
+        "previous_total": 59.00,
+        "delta": 0.00,
+        "factors": [("套餐月费", 59.00)],
+        "root_cause": "连续两期账单未结清导致欠费停机",
+        "previous_period": "2026-09",
+        "period": "2026-09",
+        "arrears": 118.00,
+        "unpaid_count": 2,
+        "unpaid_periods": "2026-08、2026-09",
+    },
+    "13500135000": {
+        "bill_total": 468.00,
+        "previous_total": 399.00,
+        "delta": 69.00,
+        "factors": [("国际漫游费", 69.00)],
+        "root_cause": "韩国国际漫游费单笔计入",
+        "previous_period": "2026-09",
+        "period": "2026-10",
+    },
+}
+
+for _plan_phone, _plan_profile in PLAN_PROFILES.items():
+    if _plan_phone in SUBSCRIBERS:
+        SUBSCRIBERS[_plan_phone]["plan"] = _plan_profile
+for _cause_phone, _cause_profile in CAUSE_PROFILES.items():
+    if _cause_phone in SUBSCRIBERS:
+        SUBSCRIBERS[_cause_phone]["cause"] = _cause_profile
+
 # offer 目录（主套餐 / 宽带 / 增值业务 / 可加装包），月费与优惠价均为已冻结口径
 OFFER_CATALOG: dict[str, dict[str, Any]] = {
     "OFF-5G-199": {
@@ -461,6 +604,17 @@ _QUESTION_WORDS = (
 _SESSIONS: dict[str, str] = {}
 # 真实 Agent 对接流（前置取 conversationId → agent/chat）的轮次计数
 _AGENT_TURNS: dict[str, int] = {}
+# 观测底座 Mock：记录每个会话真实发生过的用户提问，供 Telemetry 回填链匹配轨迹。
+_SESSION_QUERIES: dict[str, list[str]] = {}
+
+
+def _remember_query(session_id: str, query: str) -> None:
+    if not session_id or not query:
+        return
+    bucket = _SESSION_QUERIES.setdefault(session_id, [])
+    if not bucket or bucket[-1] != query:
+        bucket.append(query)
+    del bucket[:-20]
 
 _INTENT_LABELS = {
     "BILL": "账单查询",
@@ -478,6 +632,15 @@ _INTENT_LABELS = {
     "MULTI_INTENT": "多意图查询",
     "CHITCHAT": "闲聊引导",
     "SELF_CHECK": "失败追问自检",
+    "PLAN": "套餐规划与推荐",
+    "CAUSE": "账单异常归因",
+    "PLAN_UPGRADE": "套餐升档建议",
+    "PLAN_DOWNSHIFT": "套餐降档建议",
+    "PLAN_OVERAGE": "超套成本测算",
+    "PLAN_ROAM": "漫游资费规划",
+    "CAUSE_ATTRIBUTION": "账单突增归因",
+    "CAUSE_OUTAGE": "欠费停机根因",
+    "CAUSE_DISPUTE": "扣费争议核查",
 }
 
 
@@ -540,6 +703,39 @@ def _resolve_order(query: str, history: Any, session_id: str) -> dict[str, Any] 
 
 def _classify_intent(query: str) -> str:
     text = query or ""
+    # 问计域：套餐规划 / 升档降档 / 超套测算 / 漫游资费规划
+    plan_words = (
+        "升档",
+        "降档",
+        "套餐推荐",
+        "推荐套餐",
+        "套餐规划",
+        "性价比",
+        "超套成本",
+        "月均流量",
+        "流量趋势",
+        "漫游资费规划",
+        "加油包还是",
+        "升级主套餐",
+        "升级套餐",
+    )
+    if any(word in text for word in plan_words):
+        return "PLAN"
+    # 问因域：账单突增 / 归因 / 扣费争议 / 停机根因
+    cause_words = (
+        "突增",
+        "归因",
+        "根因",
+        "多扣",
+        "扣费争议",
+        "异常扣费",
+        "为什么涨",
+        "账单为什么",
+        "突然变贵",
+        "为什么停机",
+    )
+    if any(word in text for word in cause_words):
+        return "CAUSE"
     if any(
         word in text
         for word in (
@@ -617,6 +813,14 @@ def _sql_for(intent: str) -> str:
             "SELECT phone_no, offer_id, offer_name, monthly_fee, discount_fee, status "
             "FROM telecom_offer_order WHERE phone_no = $phone;"
         ),
+        "PLAN": (
+            "SELECT phone_no, period, data_gb, package_quota_gb, overage_fee "
+            "FROM telecom_usage_trend WHERE phone_no = $phone ORDER BY period DESC LIMIT 3;"
+        ),
+        "CAUSE": (
+            "SELECT phone_no, period, bill_total, item_name, amount "
+            "FROM telecom_bill_item WHERE phone_no = $phone AND period IN ($period, $prev_period);"
+        ),
     }
     return templates.get(intent, "")
 
@@ -636,6 +840,8 @@ _CAPABILITY_BY_INTENT: dict[str, str] = {
     "BROADBAND": "broadband_bundle",
     "POINTS": "points_info",
     "BILLING_QUERY": "bill_current",
+    "PLAN": "plan_recommendation",
+    "CAUSE": "cause_attribution",
 }
 
 # 取数步骤时延（毫秒）：mock 侧固定值，保证重建后的演示数据可复现。
@@ -739,7 +945,7 @@ def _build_usage(sub: dict[str, Any], period: str) -> dict[str, Any]:
     sms_remaining = max(0, int(sub["sms_total"]) - int(sub["sms_used"]))
     answer = (
         f"手机号 {sub['phone']} 的 {sub['package_name']} 套餐：国内流量总量 "
-        f"{total:g}GB，已使用 {used:g}GB，剩余 {remaining:g}GB，超套 {overage:g}GB，"
+        f"{total:g}GB，已使用 {used:g}GB，剩余 {remaining:g}GB，超套 {overage:g} GB，"
         f"超套费 ¥{_money(float(sub['data_overage_fee']))}；国内语音总量 "
         f"{sub['voice_total_min']} 分钟，已使用 {sub['voice_used_min']} 分钟，"
         f"剩余 {voice_remaining} 分钟；短信总量 {sub['sms_total']} 条，"
@@ -1037,9 +1243,201 @@ def _build_offer(sub: dict[str, Any], query: str) -> dict[str, Any]:
     }
 
 
+def _plan_tool_call(sql: str, args: dict[str, Any], rows: int, capability: str) -> dict[str, Any]:
+    return {
+        "kind": "db_query",
+        "name": "执行用量趋势取数",
+        "capability": capability,
+        "status": "SUCCESS",
+        "query": sql,
+        "args": args,
+        "rows": rows,
+        "latency_ms": _TOOL_LATENCY_MS + 118,
+        "result": {"row_count": rows, "query_type": "PLAN"},
+    }
+
+
+def _build_plan(sub: dict[str, Any], query: str) -> dict[str, Any]:
+    plan = sub.get("plan") or {}
+    phone = sub["phone"]
+    sql = _sql_for("PLAN")
+    args = {"phone_no": phone, "period": sub["bill_period"]}
+    if not plan:
+        return {
+            "answer": f"手机号 {phone} 暂无足够的近三个月用量数据，无法给出套餐规划建议。",
+            "intent": "PLAN",
+            "generated_sql": sql,
+            "api_params": args,
+            "raw_db_data": {"query_type": "PLAN", "phone_no": phone, "items": []},
+        }
+
+    avg = float(plan["avg_data_gb"])
+    quota = int(plan["quota_gb"])
+    pack_name = str(plan["pack_name"])
+    pack_fee = float(plan["pack_discount_fee"])
+    months = "、".join(f"{period} 用量 {gb:g} GB" for period, gb in plan["months"])
+
+    if "降档" in query or "节省" in query:
+        name = str(plan.get("downshift_name") or "5G畅享套餐99元档")
+        save = float(plan.get("downshift_save") or 30.00)
+        target_quota = int(plan.get("downshift_quota_gb") or 20)
+        headroom = float(plan.get("downshift_headroom_gb") or 13.3)
+        answer = (
+            f"手机号 {phone} 近三个月月均流量 {avg:g} GB（{months}），"
+            f"当前套餐内流量 {quota} GB。建议降档至 {name}（{target_quota} GB），"
+            f"月费节省 ¥{_money(save)}；降档后余量按近三个月均值测算约 {headroom:g} GB，"
+            "若后续用量继续增长可再加装流量包。"
+        )
+        sub_intent = "PLAN_DOWNSHIFT"
+        rows = 3
+    elif "漫游" in query and ("规划" in query or "日包" in query or "资费" in query):
+        destination = str(plan.get("roam_destination") or "日本")
+        roam_fee = float(plan.get("roam_fee") or 0.0)
+        pack = str(plan.get("roam_pack") or "亚洲漫游日包")
+        pack_price = float(plan.get("roam_pack_discount") or 20.00)
+        answer = (
+            f"手机号 {phone} 在 {destination} 产生的漫游费为 ¥{_money(roam_fee)}。"
+            f"若后续仍有出境计划，建议提前订购{pack}（优惠价 ¥{_money(pack_price)}/日），"
+            "比按量计费更可控。"
+        )
+        sub_intent = "PLAN_ROAM"
+        rows = 1
+    elif "升档" in query or "升级" in query:
+        name = str(plan.get("upgrade_name") or "5G畅享套餐299元档")
+        diff = float(plan.get("upgrade_diff") or 100.00)
+        target_quota = int(plan.get("upgrade_quota_gb") or 100)
+        answer = (
+            f"手机号 {phone} 近三个月月均流量 {avg:g} GB（{months}），"
+            f"当前套餐内流量 {quota} GB。建议升档至 {name}（{target_quota} GB），"
+            f"月费增加 ¥{_money(diff)}；如仅为短期波动，也可先加装{pack_name}"
+            f"（优惠价 ¥{_money(pack_fee)}/月）观察一个月。"
+        )
+        sub_intent = "PLAN_UPGRADE"
+        rows = 3
+    else:
+        overage = float(plan.get("avg_overage_gb") or 0.0)
+        overage_fee = float(plan.get("avg_overage_fee") or 0.0)
+        upgrade_name = plan.get("upgrade_name")
+        upgrade_diff = float(plan.get("upgrade_diff") or 0.0)
+        if upgrade_name:
+            compare = (
+                f"推荐优先加装{pack_name}（优惠价 ¥{_money(pack_fee)}/月），"
+                f"比升级 {upgrade_name}（月费增加 ¥{_money(upgrade_diff)}）更划算。"
+            )
+        else:
+            compare = f"当前套餐余量充足，暂不建议升档，可按需加装{pack_name}（优惠价 ¥{_money(pack_fee)}/月）。"
+        answer = (
+            f"手机号 {phone} 近三个月月均流量 {avg:g} GB（{months}），"
+            f"套餐内流量 {quota} GB，月均超套 {overage:g} GB（超套费 ¥{_money(overage_fee)}）。"
+            f"{compare}"
+        )
+        sub_intent = "PLAN_OVERAGE" if overage > 0 else "PLAN"
+        rows = 3
+
+    return {
+        "answer": answer,
+        "intent": sub_intent,
+        "generated_sql": sql,
+        "api_params": args,
+        "raw_db_data": {
+            "query_type": "PLAN",
+            "phone_no": phone,
+            "period": sub["bill_period"],
+            "items": [{"period": period, "data_gb": gb} for period, gb in plan["months"]],
+            "plan": plan,
+        },
+        "tool_calls": [
+            _plan_tool_call(
+                sql,
+                args,
+                rows,
+                "plan_recommendation" if sub_intent != "PLAN_ROAM" else "plan_roaming_plan",
+            )
+        ],
+    }
+
+
+def _build_cause(sub: dict[str, Any], query: str) -> dict[str, Any]:
+    cause = sub.get("cause") or {}
+    phone = sub["phone"]
+    sql = _sql_for("CAUSE")
+    cause = cause or {}
+    prev_period = str(cause.get("previous_period") or sub["bill_period"])
+    args = {"phone_no": phone, "period": sub["bill_period"], "prev_period": prev_period}
+    if not cause:
+        return {
+            "answer": f"手机号 {phone} 暂无可用于归因的历史账单与取数明细。",
+            "intent": "CAUSE",
+            "generated_sql": sql,
+            "api_params": args,
+            "raw_db_data": {"query_type": "CAUSE", "phone_no": phone, "items": []},
+        }
+
+    factors = cause.get("factors") or []
+    factor_text = "、".join(
+        f"{name} ¥{_money(float(amount))}" for name, amount in factors
+    )
+    if "停机" in query or "欠费" in query:
+        answer = (
+            f"手机号 {phone}（{sub['customer']}）当前欠费金额 ¥{_money(float(cause.get('arrears') or 0))}，"
+            f"共 {int(cause.get('unpaid_count') or 0)} 期账单未结清（{cause.get('unpaid_periods') or ''}），"
+            f"服务状态为{sub['service_status']}。根因是{cause['root_cause']}，"
+            "结清欠费后系统会按规则恢复服务，请以复机结果为准。"
+        )
+        sub_intent = "CAUSE_OUTAGE"
+        capability = "cause_outage_diagnosis"
+    elif any(word in query for word in ("多扣", "争议", "视频会员")):
+        item = str(cause.get("dispute_item") or "视频会员")
+        fee = float(cause.get("dispute_fee") or 0.0)
+        answer = (
+            f"手机号 {phone} 本期账单总额为 ¥{_money(float(cause['bill_total']))}。"
+            f"您询问的{item}按月计费 ¥{_money(fee)}，订购生效日为 {cause.get('dispute_since')}，"
+            f"自 {cause.get('dispute_billing_start')} 起正常扣费，明细可在增值业务账单中核对；"
+            f"整体账单较上期增加 ¥{_money(float(cause['delta']))}，主要由{factor_text}构成。"
+        )
+        sub_intent = "CAUSE_DISPUTE"
+        capability = "cause_charge_dispute"
+    else:
+        answer = (
+            f"手机号 {phone} 本期账单总额为 ¥{_money(float(cause['bill_total']))}，"
+            f"上期账单为 ¥{_money(float(cause['previous_total']))}，"
+            f"增加金额 ¥{_money(float(cause['delta']))}。"
+            f"归因明细：{factor_text}；根因是{cause['root_cause']}。"
+        )
+        sub_intent = "CAUSE_ATTRIBUTION"
+        capability = "cause_attribution"
+
+    return {
+        "answer": answer,
+        "intent": sub_intent,
+        "generated_sql": sql,
+        "api_params": args,
+        "raw_db_data": {
+            "query_type": "CAUSE",
+            "phone_no": phone,
+            "period": cause.get("period"),
+            "previous_period": prev_period,
+            "bill_total": float(cause["bill_total"]),
+            "previous_total": float(cause["previous_total"]),
+            "delta": float(cause["delta"]),
+            "factors": [
+                {"name": name, "amount": float(amount)} for name, amount in factors
+            ],
+            "root_cause": cause["root_cause"],
+        },
+        "tool_calls": [
+            _plan_tool_call(sql, args, len(factors), capability),
+        ],
+    }
+
+
 def _build_telecom_answer(
     sub: dict[str, Any], period: str, intent: str, query: str
 ) -> dict[str, Any]:
+    if intent == "PLAN":
+        return _build_plan(sub, query)
+    if intent == "CAUSE":
+        return _build_cause(sub, query)
     if intent == "USAGE":
         return _build_usage(sub, period)
     if intent == "ROAMING":
@@ -1368,6 +1766,7 @@ async def chat(request: Request):
         )
     session_id = str(raw_session) or f"sess-{uuid.uuid4().hex[:12]}"
     history = body.get("history") or []
+    _remember_query(session_id, query)
 
     if "模拟崩溃" in query or "触发异常" in query:
         raise HTTPException(status_code=500, detail="mock internal error injected")
@@ -1403,6 +1802,101 @@ async def chat(request: Request):
         {"code": 0, "message": "success", "data": result},
         headers={"X-Mock-Session": session_id},
     )
+
+
+# ---------------------------------------------------------------------- #
+# 观测底座 Mock（ARCH-006）：会话实时链 + 深度异步链，供 GENERIC_HTTP Provider 抽取
+# ---------------------------------------------------------------------- #
+def _trace_payload(query: str) -> dict[str, Any]:
+    trace_id = f"trace-{uuid.uuid5(uuid.NAMESPACE_URL, query).hex[:12]}"
+    return {
+        "traceId": trace_id,
+        "userQuery": query,
+        "thinking": "先定位账单/用量取数口径，再组织结论并核对金额。",
+        "steps": [
+            {
+                "id": "s1",
+                "kind": "SQL",
+                "name": "bill_query",
+                "input": {"query": "SELECT phone_no, period, SUM(amount) FROM telecom_bill_item GROUP BY 1,2"},
+                "output": {"columns": ["phone_no", "period", "amount"], "rows": [["13800138000", "2026-10", 268.5]]},
+            },
+            {
+                "id": "s2",
+                "kind": "CYPHER",
+                "name": "graph_expand",
+                "input": {"query": "MATCH (s:Subscriber {phone: $phone})-[:ORDERED]->(o) RETURN o"},
+                "output": {"columns": ["offer_id"], "rows": [["OFF-5G-199"]]},
+            },
+        ],
+    }
+
+
+@app.get("/api/telemetry/session/list")
+async def telemetry_session_list(sessionId: str = "") -> dict[str, Any]:
+    queries = _SESSION_QUERIES.get(sessionId) or []
+    return {"data": {"items": [_trace_payload(query) for query in queries]}}
+
+
+@app.post("/api/telemetry/trace/query-list")
+async def telemetry_query_list(request: Request) -> dict[str, Any]:
+    with contextlib.suppress(Exception):
+        await request.json()
+    seen: list[str] = []
+    for queries in _SESSION_QUERIES.values():
+        for query in queries:
+            if query not in seen:
+                seen.append(query)
+    records = [
+        {"traceId": _trace_payload(query)["traceId"], "userQuery": query}
+        for query in seen[-200:]
+    ]
+    return {"data": {"records": records}}
+
+
+@app.get("/api/telemetry/trace/detail")
+async def telemetry_trace_detail(traceId: str = "") -> dict[str, Any]:
+    query = ""
+    for queries in _SESSION_QUERIES.values():
+        for item in queries:
+            if _trace_payload(item)["traceId"] == traceId:
+                query = item
+                break
+        if query:
+            break
+    payload = _trace_payload(query or "unknown")
+    return {
+        "data": {
+            "reasoningContent": payload["thinking"],
+            "spans": payload["steps"],
+            "dbExecutions": [
+                {
+                    "engine": "SQL",
+                    "toolName": "bill_tool",
+                    "script": "SELECT phone_no, period, SUM(amount) FROM telecom_bill_item GROUP BY 1,2",
+                    "params": {"traceId": traceId},
+                    "status": "SUCCESS",
+                    "costMs": 86,
+                    "result": {
+                        "columns": ["phone_no", "period", "amount"],
+                        "rows": [["13800138000", "2026-10", 268.5]],
+                    },
+                },
+                {
+                    "engine": "CYPHER",
+                    "toolName": "graph_tool",
+                    "script": "MATCH (s:Subscriber {phone: $phone}) RETURN s.phone, s.package_name",
+                    "params": {"phone": "13800138000"},
+                    "status": "SUCCESS",
+                    "costMs": 42,
+                    "result": {
+                        "columns": ["phone", "package_name"],
+                        "rows": [["13800138000", "5G畅享套餐199元档"]],
+                    },
+                },
+            ],
+        }
+    }
 
 
 # ---------------------------------------------------------------------- #
@@ -1481,6 +1975,7 @@ async def agent_chat(request: Request) -> JSONResponse:
     history = message.get("history") or []
     if isinstance(history, dict):
         history = [history]
+    _remember_query(session_id, query)
 
     if "模拟崩溃" in query or "触发异常" in query:
         raise HTTPException(status_code=500, detail="mock internal error injected")
