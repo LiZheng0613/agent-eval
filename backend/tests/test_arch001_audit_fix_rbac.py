@@ -242,7 +242,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
             assert "= 'PROJECT'::text" in preds["uq_join_request_pending_project"]
             assert {"ix_domain_registration_applicant", "ix_join_request_project_status", "ix_join_request_domain_status"} <= set(preds)
             assert conn.execute("SELECT COUNT(*) FROM sys_api_token WHERE project_id IS NOT NULL").fetchone()[0] == 1
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "f6c2a8d4e1b9"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "g1a2b3c4d5e6"
     finally:
         with psycopg.connect(admin_db_url.replace("+psycopg", ""), autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{tmp_db}"')

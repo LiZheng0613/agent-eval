@@ -32,6 +32,8 @@ class EventBus:
         self._all_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         # 单笔执行订阅：执行详情页只关心当前执行的轮次/状态变化
         self._execution_subscribers: dict[int, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
+        # ARCH-007：按 user_id 索引的个人通知订阅（/ws/notifications）
+        self._notification_subscribers: dict[int, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
         # 队列 → 订阅项目（None 表示不过滤）
         self._queue_projects: dict[asyncio.Queue[dict[str, Any]], int | None] = {}
         self._lock = asyncio.Lock()
@@ -220,6 +222,8 @@ class EventBus:
             await self._deliver_task(key, event)
         elif kind == "execution":
             await self._deliver_execution(key, event)
+        elif kind == "notification":
+            await self._deliver_notification(key, event)
 
     # ------------------------------------------------------------------ #
     # 订阅管理
@@ -274,6 +278,30 @@ class EventBus:
                     self._execution_subscribers.pop(execution_id, None)
 
     # ------------------------------------------------------------------ #
+    # ARCH-007：个人通知订阅（按 user_id）
+    # ------------------------------------------------------------------ #
+    async def subscribe_notifications(
+        self, user_id: int
+    ) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+        async with self._lock:
+            self._notification_subscribers[int(user_id)].add(queue)
+        return queue
+
+    async def unsubscribe_notifications(
+        self, user_id: int, queue: asyncio.Queue[dict[str, Any]]
+    ) -> None:
+        async with self._lock:
+            subscribers = self._notification_subscribers.get(int(user_id))
+            if subscribers is not None:
+                subscribers.discard(queue)
+                if not subscribers:
+                    self._notification_subscribers.pop(int(user_id), None)
+
+    def notification_subscriber_count(self, user_id: int) -> int:
+        return len(self._notification_subscribers.get(int(user_id), ()))
+
+    # ------------------------------------------------------------------ #
     # 发布
     # ------------------------------------------------------------------ #
     async def _deliver_task(self, task_id: int, event: dict[str, Any]) -> None:
@@ -320,6 +348,32 @@ class EventBus:
                 logger.debug(
                     "执行 WS 队列已满，终态事件仍无法入队 execution=%s", execution_id
                 )
+
+    async def _deliver_notification(
+        self, user_id: int, event: dict[str, Any]
+    ) -> None:
+        async with self._lock:
+            queues = list(self._notification_subscribers.get(int(user_id), ()))
+        for queue in queues:
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                # 通知帧优先级高于进度帧：淘汰最旧一条，保证最新告警不丢。
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                try:
+                    queue.put_nowait(event)
+                except asyncio.QueueFull:
+                    logger.debug(
+                        "通知 WS 队列仍满，丢弃一条通知 user=%s", user_id
+                    )
+
+    async def publish_notification(
+        self, user_id: int, event: dict[str, Any]
+    ) -> None:
+        """推送个人通知：本地投递 + Redis 跨实例广播。"""
+        await self._deliver_notification(int(user_id), event)
+        await self._publish_remote("notification", int(user_id), event)
 
     async def publish_execution(
         self, execution_id: int, event: dict[str, Any], project_id: int | None = None

@@ -53,6 +53,8 @@ current_project_id_var: ContextVar[int | None] = ContextVar("current_project_id"
 current_project_stage_var: ContextVar[str | None] = ContextVar("current_project_stage", default=None)
 current_domain_id_var: ContextVar[int | None] = ContextVar("current_domain_id", default=None)
 current_domain_code_var: ContextVar[str | None] = ContextVar("current_domain_code", default=None)
+# ARCH-007 §3.2：用户级 PG RLS 上下文（notification_* 私有表校验 app.current_user_id）。
+current_user_id_var: ContextVar[int | None] = ContextVar("current_user_id", default=None)
 current_secret_values_var: ContextVar[frozenset[str]] = ContextVar(
     "current_secret_values", default=frozenset()
 )
@@ -69,6 +71,16 @@ mcp_project_id_var: ContextVar[int | None] = ContextVar("mcp_project_id", defaul
 mcp_scopes_var: ContextVar[frozenset[str] | None] = ContextVar("mcp_scopes", default=None)
 # MCP 当前操作者（PAT 所属 user_id），用于把二次确认 token 绑定到具体用户
 mcp_actor_id_var: ContextVar[int | None] = ContextVar("mcp_actor_id", default=None)
+# ARCH-007 §6.1：PAT 作用域类型（PROJECT / USER / GLOBAL）与单次工具调用级项目覆盖。
+mcp_token_scope_type_var: ContextVar[str | None] = ContextVar(
+    "mcp_token_scope_type", default=None
+)
+mcp_project_override_var: ContextVar[int | None] = ContextVar(
+    "mcp_project_override", default=None
+)
+mcp_project_code_override_var: ContextVar[str | None] = ContextVar(
+    "mcp_project_code_override", default=None
+)
 
 
 @contextmanager
@@ -100,3 +112,17 @@ def project_context(
         current_domain_id_var.reset(domain_token)
         current_project_stage_var.reset(stage_token)
         current_project_id_var.reset(pid_token)
+
+
+@contextmanager
+def user_context(user_id: int | None) -> Iterator[int | None]:
+    """严格成对 reset 的用户级 RLS 上下文（ARCH-007 私有表）。
+
+    REST 认证依赖在请求入口写入；Cron / WebSocket / 测试可显式包裹短事务，
+    确保 ``app.current_user_id`` 只在本作用域生效，退出立即复位。
+    """
+    token: Token = current_user_id_var.set(user_id)
+    try:
+        yield user_id
+    finally:
+        current_user_id_var.reset(token)

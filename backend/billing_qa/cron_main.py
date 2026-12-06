@@ -18,6 +18,12 @@ from billing_qa.services.engine.queue import reclaim_orphans, reconcile_stale_re
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
+from billing_qa.services.notifications.dispatcher import (
+    dispatch_pending_events,
+    notification_lock_ttl_seconds,
+    run_outbox_once,
+    sweep_realtime_deliveries,
+)
 from billing_qa.services.telemetry.scheduler import (
     backfill_lock_ttl_seconds,
     run_telemetry_backfill,
@@ -28,6 +34,8 @@ logger = get_logger(__name__)
 ORPHAN_LOCK_NAME = "cron:orphan-reclaim"
 ORPHAN_SCAN_INTERVAL_SECONDS = 30.0
 TELEMETRY_LOCK_NAME = "cron:telemetry-backfill"
+NOTIFICATION_LOCK_NAME = "cron:notification-delivery"
+NOTIFICATION_SCAN_INTERVAL_SECONDS = 5.0
 
 
 async def _orphan_loop(stop_event: asyncio.Event) -> None:
@@ -100,6 +108,59 @@ async def _telemetry_backfill_loop(stop_event: asyncio.Event) -> None:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
 
 
+async def _notification_delivery_loop(stop_event: asyncio.Event) -> None:
+    """ARCH-007：扫描未展开事件与到期 EXTERNAL Outbox，指数退避投递。
+
+    Redis 分布式锁保证多 cron 实例只有一个真正执行；单条失败在 dispatcher
+    内部收口为 FAILED / DEAD，绝不让异常中断本循环。
+    """
+    interval = max(1.0, NOTIFICATION_SCAN_INTERVAL_SECONDS)
+    # P1-08：锁 TTL 覆盖单批最坏耗时（50 × 15s），并把处理截止提前 30s，
+    # 保证锁释放前单轮收敛，避免第二个 cron 副本在 60s 后重入重复外发。
+    lock_ttl = notification_lock_ttl_seconds(50)
+    while not stop_event.is_set():
+        token = uuid.uuid4().hex
+        acquired = False
+        try:
+            acquired = await control_store.acquire_lock(
+                NOTIFICATION_LOCK_NAME, token, lock_ttl
+            )
+            if acquired:
+                deadline = datetime.now() + timedelta(seconds=max(1.0, lock_ttl - 30.0))
+
+                async def _renew_notification_lock(
+                    lock_token: str = token,
+                ) -> bool:
+                    return await control_store.renew_lock(
+                        NOTIFICATION_LOCK_NAME, lock_token, lock_ttl
+                    )
+
+                expanded = await dispatch_pending_events(limit=100, deadline=deadline)
+                ws_sent = await sweep_realtime_deliveries(limit=50, deadline=deadline)
+                sent = await run_outbox_once(
+                    limit=50,
+                    deadline=deadline,
+                    renew=_renew_notification_lock,
+                )
+                if expanded or ws_sent or sent:
+                    logger.info(
+                        "通知事件分发完成 expanded=%d ws_sent=%d external_sent=%d",
+                        expanded,
+                        ws_sent,
+                        sent,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("通知分发循环失败，下个周期重试")
+        finally:
+            if acquired:
+                with contextlib.suppress(Exception):
+                    await control_store.release_lock(NOTIFICATION_LOCK_NAME, token)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+
+
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
     """P2-08：SIGTERM / SIGINT 触发优雅停机（容器 stop 默认发送 SIGTERM）。"""
 
@@ -127,6 +188,7 @@ async def main() -> int:
     stop_event = asyncio.Event()
     orphan_task: asyncio.Task[None] | None = None
     telemetry_task: asyncio.Task[None] | None = None
+    notification_task: asyncio.Task[None] | None = None
     exit_code = 0
     _install_signal_handlers(stop_event)
     try:
@@ -138,23 +200,30 @@ async def main() -> int:
         await cleanup_dispatcher.start()
         orphan_task = asyncio.create_task(_orphan_loop(stop_event))
         telemetry_task = asyncio.create_task(_telemetry_backfill_loop(stop_event))
+        notification_task = asyncio.create_task(_notification_delivery_loop(stop_event))
         # 停机信号、后台任务意外退出都会唤醒主循环
         stop_waiter = asyncio.create_task(stop_event.wait())
         # orphan_task 本身已是 Task，直接参与等待；再次 create_task 会抛 TypeError。
         orphan_exit = orphan_task
         telemetry_exit = telemetry_task
+        notification_exit = notification_task
         try:
             await asyncio.wait(
-                {stop_waiter, orphan_exit, telemetry_exit},
+                {stop_waiter, orphan_exit, telemetry_exit, notification_exit},
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
             stop_waiter.cancel()
             orphan_exit.cancel()
             telemetry_exit.cancel()
+            notification_exit.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.gather(
-                    stop_waiter, orphan_exit, telemetry_exit, return_exceptions=True
+                    stop_waiter,
+                    orphan_exit,
+                    telemetry_exit,
+                    notification_exit,
+                    return_exceptions=True,
                 )
         if not stop_event.is_set() and orphan_task.done() and orphan_task.exception():
             exit_code = 1
@@ -162,6 +231,12 @@ async def main() -> int:
             not stop_event.is_set()
             and telemetry_task.done()
             and telemetry_task.exception()
+        ):
+            exit_code = 1
+        if (
+            not stop_event.is_set()
+            and notification_task.done()
+            and notification_task.exception()
         ):
             exit_code = 1
     except asyncio.CancelledError:
@@ -181,6 +256,11 @@ async def main() -> int:
                 telemetry_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await telemetry_task
+        if notification_task is not None:
+            if not notification_task.done():
+                notification_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await notification_task
         await cleanup_dispatcher.stop()
         await schedule_dispatcher.stop()
         await event_bus.stop()

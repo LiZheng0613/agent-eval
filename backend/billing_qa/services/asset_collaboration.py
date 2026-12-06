@@ -30,10 +30,13 @@ from billing_qa.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from billing_qa.core.logging import get_logger
 from billing_qa.core.secret_masker import mask_nested
 from billing_qa.db.base import now
 from billing_qa.models.test_case import TestCase
 from billing_qa.models.workspace import Project
+
+logger = get_logger(__name__)
 
 #: 复制时永远剥离的本地 / 谱系字段
 _EXCLUDED_COPY_FIELDS: frozenset[str] = frozenset(
@@ -564,6 +567,39 @@ async def publish_asset_to_domain(
         await db.commit()
         await db.refresh(target)
     _invalidate_model_cache_if_needed(spec)
+    try:
+        from billing_qa.services.notifications.emitter import emit_notification_event
+
+        event_type = (
+            "prompt.publish_domain"
+            if spec.resource == "prompt_template"
+            else ("asset.domain_created" if action == "created" else "asset.domain_updated")
+        )
+        await emit_notification_event(
+            event_type,
+            project_id=info.id,
+            domain_id=info.domain_id,
+            actor=user,
+            resource_type=spec.resource,
+            resource_id=target.id,
+            title=(
+                "业务域共享 Prompt 已更新"
+                if spec.resource == "prompt_template"
+                else (
+                    "业务域共享资产新建"
+                    if action == "created"
+                    else "业务域共享资产变更"
+                )
+            ),
+            message=f"{user.username} 发布了业务域共享 {spec.label} {code}",
+            payload={
+                "action": action,
+                "source_id": source.id,
+                "target_version": _version_of(target, spec),
+            },
+        )
+    except Exception:
+        logger.exception("L2 资产发布通知埋点异常（已忽略）")
     return target
 
 
@@ -585,6 +621,25 @@ async def request_publish_asset(db: AsyncSession, spec: AssetSpec, asset_id: int
         detail={"code": _code_of(source, spec), "name": source.name},
     )
     await db.commit()
+    try:
+        if spec.resource == "prompt_template":
+            from billing_qa.services.notifications.emitter import (
+                emit_notification_event,
+            )
+
+            await emit_notification_event(
+                "prompt.publish_requested",
+                project_id=info.id,
+                domain_id=info.domain_id,
+                actor=user,
+                resource_type=spec.resource,
+                resource_id=source.id,
+                title="开发请求采纳 Prompt",
+                message=f"{user.username} 请求将 Prompt {_code_of(source, spec)} 采纳发布至业务域共享",
+                payload={"code": _code_of(source, spec)},
+            )
+    except Exception:
+        logger.exception("L2 资产发布申请通知埋点异常（已忽略）")
 
 
 async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user: CurrentUser) -> dict[str, Any]:

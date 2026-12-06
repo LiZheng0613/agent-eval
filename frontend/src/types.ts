@@ -2389,3 +2389,141 @@ export interface SystemUserDomain {
   role_code: string
   role_name: string
 }
+// ---------------------------------------------------------------- ARCH-007 通知订阅
+export type NotificationLevel = 'info' | 'success' | 'warning' | 'error'
+export type NotificationTargetKind = 'INBOX' | 'WEBSOCKET' | 'CHANNEL'
+export type NotificationScopeType = 'ALL_ACCESSIBLE' | 'DOMAIN' | 'PROJECT' | 'OWN_ONLY'
+
+export interface NotificationDeliveryItem {
+  id: number
+  event_id: number
+  delivery_kind: 'INBOX' | 'WEBSOCKET' | 'EXTERNAL'
+  status: string
+  channel_id: number | null
+  title: string
+  message: string
+  level: NotificationLevel
+  category: string
+  event_type: string
+  project_id: number | null
+  project_code: string | null
+  domain_id: number | null
+  resource_type: string | null
+  resource_id: string | null
+  actor_username: string | null
+  agent_hint: Record<string, unknown> | null
+  payload: Record<string, unknown> | null
+  read_at: string | null
+  sent_at: string | null
+  http_status: number | null
+  error_message: string | null
+  attempts: number
+  created_at: string
+}
+
+export interface NotificationInboxResponse {
+  items: NotificationDeliveryItem[]
+  unread_count: number
+  since_id: number | null
+}
+
+export interface NotificationPreference {
+  inbox_enabled: boolean
+  websocket_enabled: boolean
+  external_push_enabled: boolean
+  quiet_hours: Record<string, unknown> | null
+}
+
+export interface NotificationChannel {
+  id: number
+  name: string
+  channel_type: string
+  is_active: boolean
+  config: Record<string, unknown>
+  quiet_hours: Record<string, unknown> | null
+  last_test_at: string | null
+  last_test_status: string | null
+  last_error: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface NotificationChannelType {
+  channel_type: string
+  display_name: string
+  config_schema: Record<string, unknown>
+}
+
+export interface NotificationConditionDef {
+  condition_key: string
+  display_name: string
+  value_schema: Record<string, unknown>
+}
+
+export interface NotificationEventCatalogItem {
+  event_type: string
+  category: string
+  category_label: string
+  display_name: string
+  description: string
+  required_permission: string
+  scope: string
+  default_level: string
+  default_inbox: boolean
+  default_websocket: boolean
+  suggested_tools: string[]
+  suggested_prompt: string | null
+}
+
+export interface NotificationCatalogGroup {
+  category: string
+  label: string
+  events: NotificationEventCatalogItem[]
+}
+
+export interface NotificationCatalog {
+  groups: NotificationCatalogGroup[]
+  channels: NotificationChannelType[]
+  conditions: NotificationConditionDef[]
+  defaults: NotificationPreference
+}
+
+export interface NotificationSubscription {
+  id: number
+  target_kind: NotificationTargetKind
+  channel_id: number | null
+  event_type: string
+  enabled: boolean
+  scope_type: NotificationScopeType
+  domain_id: number | null
+  project_id: number | null
+  condition_config: Record<string, unknown> | null
+  default_inbox?: boolean
+  default_websocket?: boolean
+}
+
+export interface NotificationSubscriptionCell {
+  target_kind: NotificationTargetKind
+  event_type: string
+  channel_id?: number | null
+  enabled?: boolean
+  scope_type?: NotificationScopeType
+  domain_id?: number | null
+  project_id?: number | null
+  condition_config?: Record<string, unknown> | null
+}
+
+export interface NotificationDeliveryLog {
+  items: NotificationDeliveryItem[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface NotificationTestResult {
+  ok: boolean
+  http_status: number | null
+  error_message: string | null
+  last_test_at: string | null
+  last_test_status: string | null
+}

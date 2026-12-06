@@ -12,7 +12,7 @@ from billing_qa.mcp.client import InternalBackendClient
 from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
 from billing_qa.mcp.formatter import pagination, resource_ref, web_url
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded, page_params, require
+from billing_qa.mcp.tools import guarded, page_params, project_scope, require
 
 _READ = ToolAnnotations(
     readOnlyHint=True,
@@ -434,49 +434,59 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         environment_id: int | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """支持多条件与分页检索用例，返回紧凑用例摘要；tag 与 keyword 均支持标签模糊匹配及分号多词 OR 筛选。"""
-        return await guarded(
-            lambda: search_cases(
-                client,
-                keyword=keyword,
-                case_type=case_type,
-                status=status,
-                grading_mode=grading_mode,
-                review_status=review_status,
-                tag=tag,
-                environment_id=environment_id,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="检索用例",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await search_cases(
+                    client,
+                    keyword=keyword,
+                    case_type=case_type,
+                    status=status,
+                    grading_mode=grading_mode,
+                    review_status=review_status,
+                    tag=tag,
+                    environment_id=environment_id,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="检索用例")
 
     @mcp.tool(name="get_case_detail", title="查看用例详情与事实", annotations=_READ)
     async def get_case_detail(
-        case_id: int, include_facts: bool = True
+        case_id: int,
+        include_facts: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """返回完整配置、事实取证进度与 Web 直达链接。"""
-        return await guarded(
-            lambda: case_detail(
-                client, case_id=case_id, include_facts=include_facts
-            ),
-            summary="获取用例详情",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await case_detail(
+                    client, case_id=case_id, include_facts=include_facts
+                )
+
+        return await guarded(_run, summary="获取用例详情")
 
     @mcp.tool(name="manage_case", title="用例增删改与 AI 起草", annotations=_WRITE)
     async def manage_case_tool(
         action: Literal["ai_draft", "create", "update", "delete"],
         case_id: int | None = None,
         payload: dict[str, Any] | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """覆盖 AI 草稿（不落库）、新建、编辑（自动版本快照）与软删除。"""
-        return await guarded(
-            lambda: manage_case(
-                client, action=action, case_id=case_id, payload=payload
-            ),
-            summary="用例操作",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_case(
+                    client, action=action, case_id=case_id, payload=payload
+                )
+
+        return await guarded(_run, summary="用例操作")
 
     @mcp.tool(
         name="manage_case_governance",
@@ -489,23 +499,26 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         fact_id: str | None = None,
         payload: dict[str, Any] | None = None,
         confirm_token: str | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """覆盖事实取证登记、评审、冻结进数据集与回滚历史版本。
 
         ``rollback`` 为两阶段确认：首次调用只返回版本历史与 ``confirm_token``，
         需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正回滚。
         """
-        return await guarded(
-            lambda: case_governance(
-                client,
-                action=action,
-                case_id=case_id,
-                fact_id=fact_id,
-                payload=payload,
-                confirm_token=confirm_token,
-            ),
-            summary="用例治理操作",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await case_governance(
+                    client,
+                    action=action,
+                    case_id=case_id,
+                    fact_id=fact_id,
+                    payload=payload,
+                    confirm_token=confirm_token,
+                )
+
+        return await guarded(_run, summary="用例治理操作")
 
     @mcp.tool(
         name="get_case_revisions", title="用例版本历史与 Diff", annotations=_READ

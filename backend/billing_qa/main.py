@@ -26,6 +26,7 @@ from billing_qa.core.context import (
     current_project_id_var,
     current_project_stage_var,
     current_project_var,
+    current_user_id_var,
     project_context,
     rls_bypass_var,
 )
@@ -259,10 +260,12 @@ async def tenant_context_middleware(request: Request, call_next):
         current_permissions_var.set(None),
         rls_bypass_var.set(False),
         can_write_domain_var.set(False),
+        current_user_id_var.set(None),
     )
     try:
         return await call_next(request)
     finally:
+        current_user_id_var.reset(tokens[8])
         can_write_domain_var.reset(tokens[7])
         rls_bypass_var.reset(tokens[6])
         current_permissions_var.reset(tokens[5])

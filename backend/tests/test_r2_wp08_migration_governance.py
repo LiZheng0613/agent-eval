@@ -13,9 +13,10 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAKO = BACKEND_ROOT / "migrations" / "script.py.mako"
 NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_claim_queue_project_index.py"
 # ARCH-001: single linear chain now extends c3f7a9e1d5b2 with e5f7a9c3b1d2
-# ARCH-006: head extends e5f7a9c3b1d2 with f6c2a8d4e1b9
-HEAD_REVISION = "f6c2a8d4e1b9"
-HEAD_PARENT = "e5f7a9c3b1d2"
+# ARCH-006: f6c2a8d4e1b9
+# ARCH-007: g1a2b3c4d5e6 notification subscriptions
+HEAD_REVISION = "g1a2b3c4d5e6"
+HEAD_PARENT = "f6c2a8d4e1b9"
 
 
 def _script() -> ScriptDirectory:

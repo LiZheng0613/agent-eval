@@ -10,7 +10,8 @@ import { useBreadcrumbStore } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
-import type { NotificationItem } from '../types'
+import type { NotificationDeliveryItem } from '../types'
+import { useNotificationStream } from '../composables/useNotificationStream'
 import { APP_NAME, buildDocumentTitle } from '../utils/branding'
 import { viewScopeKey as buildViewScopeKey } from '../utils/viewScope'
 import { projectCrumbPath, projectNavPath } from '../utils/projectNav'
@@ -36,8 +37,9 @@ const brandContext = computed(() =>
 )
 
 const notifyOpen = ref(false)
-const notifications = ref<NotificationItem[]>([])
-const badgeCount = computed(() => Math.min(notifications.value.length, 9))
+const notifications = ref<NotificationDeliveryItem[]>([])
+const unreadCount = ref(0)
+const badgeCount = computed(() => (unreadCount.value > 9 ? '9+' : unreadCount.value))
 const pendingApprovals = ref(0)
 
 const pwdModalOpen = ref(false)
@@ -99,14 +101,61 @@ function notifyTime(value: string): string {
 }
 
 async function loadNotifications(): Promise<void> {
-  // /notifications 依赖项目上下文（X-Project-Id）：无当前项目时不拉取，避免 400 / 跨租户串台
-  if (!auth.canPlatform('audit:read') || !workspace.currentProject) return
+  // 全员可用：/notifications 不依赖项目上下文，统一返回本人收件箱与未读数。
+  if (!auth.isAuthenticated) return
   try {
-    notifications.value = await api.notifications.list(5)
+    const inbox = await api.notifications.inbox({ limit: 8 })
+    notifications.value = inbox.items
+    unreadCount.value = inbox.unread_count
   } catch {
     notifications.value = []
   }
 }
+
+async function markNotificationRead(item: NotificationDeliveryItem): Promise<void> {
+  try {
+    const res = await api.notifications.markRead(item.id)
+    unreadCount.value = res.unread_count
+    item.read_at = item.read_at ?? new Date().toISOString()
+  } catch {
+    // 静默失败，保持列表可用
+  }
+}
+
+async function markAllNotificationsRead(): Promise<void> {
+  try {
+    const res = await api.notifications.markAllRead()
+    unreadCount.value = res.unread_count
+    for (const item of notifications.value) item.read_at = item.read_at ?? new Date().toISOString()
+  } catch {
+    // 静默失败
+  }
+}
+
+function notificationLink(item: NotificationDeliveryItem): string {
+  const prefix = item.project_code ? `/p/${item.project_code}` : ''
+  if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
+  if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
+    return `${prefix}/promotions`
+  }
+  if (item.event_type.startsWith('telemetry.')) return `${prefix}/trace`
+  return '/me'
+}
+
+useNotificationStream(
+  (frame) => {
+    if (frame.type === 'notification.created') {
+      void loadNotifications()
+    } else if (frame.type === 'notification.read' || frame.type === 'notification.read_all') {
+      void loadNotifications()
+    }
+  },
+  {
+    onUnread: (count) => {
+      unreadCount.value = count
+    },
+  },
+)
 
 async function loadPendingApprovals(): Promise<void> {
   // 待审批数属于项目内数据：仅按当前项目有效权限判断，且必须有项目上下文
@@ -555,7 +604,7 @@ function switchProject(code: string): void {
               </p>
               <p class="truncate text-[9.5px] text-slate-600">{{ roleLabel }}</p>
             </div>
-            <div v-if="auth.canPlatform('audit:read') && workspace.currentProject" class="relative">
+            <div class="relative">
               <button
                 class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
                 title="通知"
@@ -582,15 +631,15 @@ function switchProject(code: string): void {
                 <div class="flex items-center justify-between gap-2 border-b border-line-soft pb-2">
                   <div>
                     <p class="text-[11.5px] font-semibold text-ink">通知</p>
-                    <p class="mt-0.5 text-[9px] text-slate-500">账号、角色与权限变更</p>
+                    <p class="mt-0.5 text-[9px] text-slate-500">任务终态、用例流转与平台告警</p>
                   </div>
                   <span class="rounded-full border border-brand-edge bg-brand-soft px-2 py-0.5 text-[8.5px] font-semibold text-brand">
-                    {{ notifications.length }} 条
+                    {{ unreadCount }} 未读
                   </span>
                 </div>
                 <div v-if="notifications.length" class="mt-1">
                   <div
-                    v-for="item in notifications.slice(0, 3)"
+                    v-for="item in notifications.slice(0, 5)"
                     :key="item.id"
                     class="flex gap-2 border-t border-line-soft px-1 py-2 first:border-t-0"
                   >
@@ -616,23 +665,43 @@ function switchProject(code: string): void {
                       </svg>
                     </span>
                     <div class="min-w-0 flex-1">
-                      <p class="text-[10px] font-semibold text-ink-soft">{{ item.title }}</p>
+                      <div class="flex items-center gap-1">
+                        <span v-if="!item.read_at" class="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"></span>
+                        <p class="truncate text-[10px] font-semibold text-ink-soft">{{ item.title }}</p>
+                        <span v-if="item.project_code" class="shrink-0 rounded bg-slate-100 px-1 text-[7.5px] text-slate-500">{{ item.project_code }}</span>
+                      </div>
                       <p class="mt-0.5 line-clamp-2 text-[9px] leading-relaxed text-slate-500">{{ item.message }}</p>
-                      <p class="mt-0.5 text-[8px] text-slate-400">{{ notifyTime(item.created_at) }}</p>
+                      <div class="mt-0.5 flex items-center justify-between gap-1">
+                        <p class="text-[8px] text-slate-400">{{ notifyTime(item.created_at) }}</p>
+                        <div class="flex items-center gap-1">
+                          <button v-if="!item.read_at" type="button" class="text-[8px] text-brand" @click.stop="markNotificationRead(item)">标为已读</button>
+                          <RouterLink :to="notificationLink(item)" class="text-[8px] text-slate-500" @click="notifyOpen = false">查看</RouterLink>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
                 <p v-else class="py-5 text-center text-[10px] text-slate-400">暂无通知</p>
-                <RouterLink
-                  v-if="auth.canPlatform('audit:read')"
-                  to="/admin/audit"
-                  class="mt-1 block border-t border-line-soft pt-2 text-[9.5px] font-semibold text-brand"
-                  @click="notifyOpen = false"
-                >
-                  查看全部审计日志
-                </RouterLink>
+                <div class="mt-1 flex items-center justify-between gap-2 border-t border-line-soft pt-2">
+                  <button type="button" class="text-[9.5px] font-semibold text-slate-500" @click="markAllNotificationsRead">全部已读</button>
+                  <RouterLink to="/me" class="text-[9.5px] font-semibold text-brand" @click="notifyOpen = false">
+                    前往个人中心
+                  </RouterLink>
+                </div>
               </div>
             </div>
+            <RouterLink
+              to="/me"
+              class="flex h-7 items-center gap-1 rounded-lg px-1.5 text-slate-500 transition hover:bg-canvas hover:text-ink"
+              title="个人中心"
+              aria-label="个人中心"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="8" r="3.2" />
+                <path stroke-linecap="round" d="M5 20c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2" />
+              </svg>
+              <span class="text-[9.5px] font-medium max-xl:hidden">个人中心</span>
+            </RouterLink>
             <button
               type="button"
               class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"

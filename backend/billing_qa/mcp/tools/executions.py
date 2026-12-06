@@ -23,7 +23,7 @@ from billing_qa.mcp.formatter import (
     web_url,
 )
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded, page_params, require
+from billing_qa.mcp.tools import guarded, page_params, project_scope, require
 
 _READ = ToolAnnotations(
     readOnlyHint=True,
@@ -56,6 +56,7 @@ async def list_executions(
     hours: int | None = None,
     page: int = 1,
     page_size: int = 20,
+    compact: bool = False,
 ) -> McpToolResult:
     safe_page, safe_size = page_params(page, page_size, max_page_size=100)
     data = await client.request_json(
@@ -74,6 +75,20 @@ async def list_executions(
     )
     items = (data or {}).get("items", [])
     total = int((data or {}).get("total", 0))
+    if compact:
+        keys = (
+            "id",
+            "task_id",
+            "case_id",
+            "case_code",
+            "status",
+            "pass_flag",
+            "total_score",
+            "turns_used",
+            "duration_ms",
+            "created_at",
+        )
+        items = [{key: item.get(key) for key in keys} for item in items[:10]]
     return McpToolResult(
         summary=f"共 {total} 条执行记录，本页 {len(items)} 条",
         data={"items": items},
@@ -89,10 +104,37 @@ async def execution_trace(
     execution_id: int,
     include_snapshot: bool = False,
     include_judge_prompts: bool = False,
+    compact: bool = False,
 ) -> McpToolResult:
     detail = await client.request_json("GET", f"/executions/{execution_id}")
     if not isinstance(detail, dict):
         raise BackendError(500, "INVALID_RESPONSE", "执行详情响应格式异常")
+    if compact:
+        summary_keys = (
+            "id",
+            "task_id",
+            "case_id",
+            "case_code",
+            "status",
+            "pass_flag",
+            "total_score",
+            "turns_used",
+            "max_turns",
+            "duration_ms",
+            "failure_reason",
+            "manual_issue_type",
+            "manual_root_cause",
+        )
+        return McpToolResult(
+            summary=(
+                f"执行 {execution_id}（用例 {detail.get('case_code')}）"
+                f"{'通过' if detail.get('pass_flag') else '未通过'}，"
+                f"总分 {detail.get('total_score')}"
+            ),
+            data={"execution": {key: detail.get(key) for key in summary_keys}},
+            web_url=trace_web_url(execution_id),
+            hints=["需要逐轮证据时使用 compact=False 重新读取"],
+        )
     compacted = compact_trace(
         detail,
         include_snapshot=include_snapshot,
@@ -461,6 +503,36 @@ async def export_results(
 
 
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
+    @mcp.tool(
+        name="refresh_execution_telemetry",
+        title="重拉外部调用链",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
+    async def refresh_execution_telemetry(
+        execution_id: int,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
+        """触发执行记录的外部 Trace 异步回填重拉（复用 control_store 冷却限流）。"""
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                data = await client.request_json(
+                    "POST", f"/executions/{execution_id}/telemetry/refresh"
+                )
+                return McpToolResult(
+                    summary=f"已触发执行 #{execution_id} 的外部调用链重拉",
+                    data=data,
+                    web_url=trace_web_url(execution_id),
+                )
+
+        return await guarded(_run, summary="重拉外部调用链")
+
     @mcp.tool(name="list_executions", title="查询执行记录列表", annotations=_READ)
     async def list_executions_tool(
         task_id: int | None = None,
@@ -471,22 +543,27 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         hours: int | None = None,
         page: int = 1,
         page_size: int = 20,
+        compact: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
-        """返回紧凑执行列表。"""
-        return await guarded(
-            lambda: list_executions(
-                client,
-                task_id=task_id,
-                case_id=case_id,
-                status=status,
-                source=source,
-                pass_flag=pass_flag,
-                hours=hours,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="查询执行记录",
-        )
+        """返回执行列表；compact=True 仅保留移动端关键指标。"""
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await list_executions(
+                    client,
+                    task_id=task_id,
+                    case_id=case_id,
+                    status=status,
+                    source=source,
+                    pass_flag=pass_flag,
+                    hours=hours,
+                    page=page,
+                    page_size=page_size,
+                    compact=compact,
+                )
+
+        return await guarded(_run, summary="查询执行记录")
 
     @mcp.tool(
         name="get_execution_trace", title="查看单笔全链路 Trace", annotations=_READ
@@ -495,17 +572,22 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         execution_id: int,
         include_snapshot: bool = False,
         include_judge_prompts: bool = False,
+        compact: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """返回逐轮对话、工具调用 SQL、规则校验、事实判分、多裁判与人工标注。"""
-        return await guarded(
-            lambda: execution_trace(
-                client,
-                execution_id=execution_id,
-                include_snapshot=include_snapshot,
-                include_judge_prompts=include_judge_prompts,
-            ),
-            summary="获取执行 Trace",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await execution_trace(
+                    client,
+                    execution_id=execution_id,
+                    include_snapshot=include_snapshot,
+                    include_judge_prompts=include_judge_prompts,
+                    compact=compact,
+                )
+
+        return await guarded(_run, summary="获取执行 Trace")
 
     @mcp.tool(
         name="get_execution_raw_excerpt",

@@ -40,6 +40,36 @@ def register_resources(mcp: FastMCP, client: InternalBackendClient) -> None:
     )
 
     @mcp.resource(
+        "billing-qa://me/projects",
+        name="my_projects",
+        title="我的项目清单",
+        description="当前令牌可切换的业务域 / 项目清单与作用域。",
+        mime_type="application/json",
+    )
+    async def my_projects() -> str:
+        try:
+            return _dump(await dashboard.get_my_context(client))
+        except Exception as exc:
+            return _error(exc)
+
+    @mcp.resource(
+        "billing-qa://me/inbox",
+        name="my_inbox",
+        title="我的通知收件箱",
+        description="当前用户未读通知与 agent_hint（默认紧凑模式）。",
+        mime_type="application/json",
+    )
+    async def my_inbox() -> str:
+        try:
+            return _dump(
+                await dashboard.manage_notifications_impl(
+                    client, action="inbox", unread_only=True, limit=20, compact=True
+                )
+            )
+        except Exception as exc:
+            return _error(exc)
+
+    @mcp.resource(
         "billing-qa://overview/dashboard",
         name="dashboard_overview",
         title="质量大盘总览",

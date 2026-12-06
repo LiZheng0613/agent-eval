@@ -10,7 +10,7 @@ from mcp.types import ToolAnnotations
 from billing_qa.mcp.client import InternalBackendClient
 from billing_qa.mcp.formatter import mask_payload, pagination, web_url
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded, page_params, require
+from billing_qa.mcp.tools import guarded, page_params, project_scope, require
 
 _MANAGE = ToolAnnotations(
     readOnlyHint=False,
@@ -22,6 +22,49 @@ _MANAGE = ToolAnnotations(
 
 def _maybe_mask(data: Any, mask_secrets: bool) -> Any:
     return mask_payload(data, mask=mask_secrets)
+
+
+async def _l2_action(
+    client: InternalBackendClient,
+    *,
+    base_path: str,
+    asset_id: int,
+    action: str,
+    payload: dict[str, Any] | None = None,
+) -> McpToolResult:
+    """L2 资产跨阶段协作动作统一路由（ARCH-001 §4.2 / ARCH-007 §6.3）。"""
+    if action == "impact":
+        data = await client.request_json("GET", f"{base_path}/{asset_id}/impact")
+        return McpToolResult(
+            summary=f"已返回资产 #{asset_id} 的跨阶段影响面预检",
+            data=data if isinstance(data, dict) else {"impact": data},
+        )
+    if action == "fork":
+        data = await client.request_json(
+            "POST", f"{base_path}/{asset_id}/fork", json_body=dict(payload or {})
+        )
+        return McpToolResult(summary=f"已 Fork 资产 #{asset_id} 到当前阶段", data=data)
+    if action == "publish_to_domain":
+        data = await client.request_json(
+            "POST",
+            f"{base_path}/{asset_id}/publish-to-domain",
+            json_body=dict(payload or {}),
+        )
+        return McpToolResult(summary=f"已发布资产 #{asset_id} 至业务域共享", data=data)
+    if action == "request_publish":
+        data = await client.request_json(
+            "POST", f"{base_path}/{asset_id}/request-publish", json_body=dict(payload or {})
+        )
+        return McpToolResult(
+            summary=f"已提交资产 #{asset_id} 的业务域发布申请，等待域负责人采纳",
+            data=data if isinstance(data, dict) else {"result": data},
+        )
+    if action == "sync":
+        data = await client.request_json(
+            "POST", f"{base_path}/{asset_id}/sync-upstream"
+        )
+        return McpToolResult(summary=f"已吸收资产 #{asset_id} 的上游最新版本", data=data)
+    raise ValueError(f"未知的 L2 协作动作: {action}")
 
 
 async def manage_environment(
@@ -113,6 +156,64 @@ async def manage_environment(
                 else f"环境 {env_id} 探活完成"
             ),
             data={"health": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "impact":
+        require(env_id, "impact 需要 env_id")
+        data = await client.request_json("GET", f"/environments/{env_id}/usage")
+        return McpToolResult(
+            summary=f"已返回环境 {env_id} 的跨阶段影响面预检",
+            data={"impact": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "fork":
+        require(env_id, "fork 需要 env_id")
+        fork_payload = dict(payload or {})
+        require(fork_payload.get("code"), "fork 需要 payload.code（新环境编码，最长 64）")
+        require(fork_payload.get("name"), "fork 需要 payload.name（新环境名称，最长 128）")
+        body = {"template_id": int(env_id), **fork_payload}
+        data = await client.request_json(
+            "POST", "/environments/clone-template", json_body=body
+        )
+        return McpToolResult(
+            summary=f"已从环境 {env_id} 派生当前阶段私有副本",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "publish_to_domain":
+        require(env_id, "publish_to_domain 需要 env_id")
+        data = await client.request_json(
+            "PUT",
+            f"/environments/{env_id}",
+            json_body={"share_template_in_domain": True},
+        )
+        return McpToolResult(
+            summary=f"已发布环境 {env_id} 作为业务域共享脱敏协议模板",
+            data={"environment": _maybe_mask(data, mask_secrets)},
+            web_url=web_url("/settings"),
+        )
+    if action == "request_publish":
+        require(env_id, "request_publish 需要 env_id")
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/request-publish"
+        )
+        return McpToolResult(
+            summary=f"已提交环境 {env_id} 的业务域发布申请，等待域负责人采纳",
+            data={"result": data},
+            web_url=web_url("/settings"),
+        )
+    if action == "sync":
+        require(env_id, "sync 需要 env_id")
+        require(
+            payload and payload.get("template_id"),
+            "sync 需要 payload.template_id（上游业务域共享环境）",
+        )
+        data = await client.request_json(
+            "POST", f"/environments/{env_id}/sync-protocol", json_body=dict(payload or {})
+        )
+        return McpToolResult(
+            summary=f"已吸收环境 {env_id} 的上游共享协议",
+            data={"environment": _maybe_mask(data, mask_secrets)},
             web_url=web_url("/settings"),
         )
     raise ValueError(f"未知 action: {action}")
@@ -266,6 +367,15 @@ async def manage_prompt(
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
+    if action in {"impact", "fork", "publish_to_domain", "request_publish", "sync"}:
+        tid = int(require(template_id, f"{action} 需要 template_id"))
+        return await _l2_action(
+            client,
+            base_path="/prompts",
+            asset_id=tid,
+            action=action,
+            payload=payload,
+        )
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
         params: dict[str, Any] = {
@@ -367,15 +477,105 @@ async def manage_prompt(
     raise ValueError(f"未知 action: {action}")
 
 
+async def manage_telemetry_provider(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    provider_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    mask_secrets: bool = True,
+) -> McpToolResult:
+    """TelemetryProvider 管理（默认掩码 auth_config 密钥字段）。"""
+    if action == "list_types":
+        data = await client.request_json("GET", "/telemetry-providers/provider-types")
+        return McpToolResult(
+            summary=f"返回 {len(data) if isinstance(data, list) else 0} 种 Telemetry Provider 类型",
+            data={"items": data if isinstance(data, list) else []},
+        )
+    if action == "list":
+        safe_page, safe_size = page_params(page, page_size, max_page_size=50)
+        data = await client.request_json(
+            "GET",
+            "/telemetry-providers",
+            params={
+                "keyword": keyword,
+                "page": safe_page,
+                "page_size": safe_size,
+            },
+        )
+        items = (data or {}).get("items", [])
+        total = int((data or {}).get("total", 0))
+        return McpToolResult(
+            summary=f"共 {total} 个外部底座，本页 {len(items)} 个",
+            data={"items": _maybe_mask(items, mask_secrets)},
+            pagination=pagination(safe_page, safe_size, total),
+            web_url=web_url("/settings"),
+        )
+    if action == "get":
+        pid = int(require(provider_id, "get 需要 provider_id"))
+        data = await client.request_json("GET", f"/telemetry-providers/{pid}")
+        return McpToolResult(
+            summary=f"Telemetry Provider #{pid} 详情",
+            data={"provider": _maybe_mask(data, mask_secrets)},
+        )
+    if action == "create":
+        require(payload, "create 需要 payload")
+        data = await client.request_json(
+            "POST", "/telemetry-providers", json_body=payload
+        )
+        return McpToolResult(
+            summary="已创建 Telemetry Provider",
+            data={"provider": _maybe_mask(data, mask_secrets)},
+        )
+    if action == "update":
+        pid = int(require(provider_id, "update 需要 provider_id"))
+        require(payload, "update 需要 payload")
+        data = await client.request_json(
+            "PUT", f"/telemetry-providers/{pid}", json_body=payload
+        )
+        return McpToolResult(
+            summary=f"已更新 Telemetry Provider #{pid}",
+            data={"provider": _maybe_mask(data, mask_secrets)},
+        )
+    if action == "delete":
+        pid = int(require(provider_id, "delete 需要 provider_id"))
+        data = await client.request_json("DELETE", f"/telemetry-providers/{pid}")
+        return McpToolResult(summary=f"已删除 Telemetry Provider #{pid}", data=data)
+    if action == "probe":
+        pid = int(require(provider_id, "probe 需要 provider_id"))
+        data = await client.request_json(
+            "POST", f"/telemetry-providers/{pid}/probe", json_body=dict(payload or {})
+        )
+        return McpToolResult(
+            summary=f"已探活 Telemetry Provider #{pid}",
+            data=_maybe_mask(data, mask_secrets),
+        )
+    raise ValueError(f"未知的 manage_telemetry_provider action: {action}")
+
+
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     @mcp.tool(
         name="manage_environment",
-        title="被测环境 CRUD、影响面与探活",
+        title="被测环境 CRUD、L2 协作、影响面与探活",
         annotations=_MANAGE,
     )
     async def manage_environment_tool(
         action: Literal[
-            "list", "get", "create", "update", "delete", "usage", "health_check"
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "usage",
+            "health_check",
+            "impact",
+            "fork",
+            "publish_to_domain",
+            "request_publish",
+            "sync",
         ],
         env_id: int | None = None,
         payload: dict[str, Any] | None = None,
@@ -384,22 +584,29 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         mask_secrets: bool = True,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
-        """全覆盖环境管理与探活；默认掩码密码字段。"""
-        return await guarded(
-            lambda: manage_environment(
-                client,
-                action=action,
-                env_id=env_id,
-                payload=payload,
-                keyword=keyword,
-                is_active=is_active,
-                mask_secrets=mask_secrets,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="环境管理操作",
-        )
+        """全覆盖环境管理、L2 协作与探活；默认掩码密码字段。
+
+        ``action="fork"`` 必须在 ``payload`` 中提供 ``code`` 与 ``name``
+        （后端 clone-template 强制要求），否则工具入口直接返回友好错误。
+        """
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_environment(
+                    client,
+                    action=action,
+                    env_id=env_id,
+                    payload=payload,
+                    keyword=keyword,
+                    is_active=is_active,
+                    mask_secrets=mask_secrets,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="环境管理操作")
 
     @mcp.tool(
         name="manage_environment_variables_and_debug",
@@ -473,6 +680,11 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "get_version",
             "usage",
             "sandbox",
+            "impact",
+            "fork",
+            "publish_to_domain",
+            "request_publish",
+            "sync",
         ],
         template_id: int | None = None,
         version: int | None = None,
@@ -480,18 +692,57 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         keyword: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """完整覆盖 Prompt 全生命周期、引用影响面分析与在线沙盒试跑。"""
-        return await guarded(
-            lambda: manage_prompt(
-                client,
-                action=action,
-                template_id=template_id,
-                version=version,
-                payload=payload,
-                keyword=keyword,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="Prompt 管理操作",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_prompt(
+                    client,
+                    action=action,
+                    template_id=template_id,
+                    version=version,
+                    payload=payload,
+                    keyword=keyword,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="Prompt 管理操作")
+
+    @mcp.tool(
+        name="manage_telemetry_provider",
+        title="外部 Telemetry 底座管理",
+        annotations=_MANAGE,
+    )
+    async def manage_telemetry_provider_tool(
+        action: Literal[
+            "list_types", "list", "get", "create", "update", "delete", "probe"
+        ],
+        provider_id: int | None = None,
+        payload: dict[str, Any] | None = None,
+        keyword: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+        mask_secrets: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
+    ) -> McpToolResult:
+        """维护 TelemetryProvider；默认掩码 auth_config 密钥字段。"""
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_telemetry_provider(
+                    client,
+                    action=action,
+                    provider_id=provider_id,
+                    payload=payload,
+                    keyword=keyword,
+                    page=page,
+                    page_size=page_size,
+                    mask_secrets=mask_secrets,
+                )
+
+        return await guarded(_run, summary="Telemetry Provider 管理")

@@ -1764,6 +1764,11 @@ async def finalize_task(task_id: int) -> str | None:
                     metrics = await compute_task_metrics(db, task)
                     apply_metrics_to_task(task, metrics)
                     await db.commit()
+                    from billing_qa.services.engine.scheduler import (
+                        emit_task_terminal_notification,
+                    )
+
+                    await emit_task_terminal_notification(task, metrics)
                     await _publish_task_status(db, task)
             return str(task.status)
         aborted = (
@@ -1821,6 +1826,11 @@ async def finalize_task(task_id: int) -> str | None:
         metrics = await compute_task_metrics(db, task)
         apply_metrics_to_task(task, metrics)
         await db.commit()
+        from billing_qa.services.engine.scheduler import (
+            emit_task_terminal_notification,
+        )
+
+        await emit_task_terminal_notification(task, metrics)
         await control_store.set_state(task_id, str(task.control_state))
         if aborted:
             await abort_retry_requests(task_id)
@@ -1881,6 +1891,8 @@ async def reclaim_orphans(
                     ExecutionRecord.task_id,
                     ExecutionRecord.reclaim_count,
                     ExecutionRecord.project_stage,
+                    ExecutionRecord.claimed_by_worker_id,
+                    ExecutionRecord.project_id,
                 )
                 .where(
                     ExecutionRecord.status == ExecutionStatus.RUNNING.value,
@@ -1894,7 +1906,15 @@ async def reclaim_orphans(
         reclaimed: list[int] = []
         task_ids: set[int] = set()
         stage_counts: dict[str, int] = {}
-        for execution_id, task_id, reclaim_count, project_stage in rows:
+        lost_workers: list[tuple[str, int | None]] = []
+        for (
+            execution_id,
+            task_id,
+            reclaim_count,
+            project_stage,
+            claimed_worker_id,
+            project_id,
+        ) in rows:
             count = int(reclaim_count or 0)
             if task_id is not None:
                 task_ids.add(int(task_id))
@@ -1926,6 +1946,8 @@ async def reclaim_orphans(
                         finished_at=now(),
                     )
                 )
+                if claimed_worker_id:
+                    lost_workers.append((str(claimed_worker_id), project_id))
             reclaimed.append(int(execution_id))
         if reclaimed:
             await db.commit()
@@ -1937,6 +1959,23 @@ async def reclaim_orphans(
             await finalize_task(task_id)
     for stage_key, count in stage_counts.items():
         await control_store.wake_stage(stage_key, count=count)
+    for worker_id, project_id in dict.fromkeys(lost_workers):
+        try:
+            from billing_qa.services.notifications.emitter import emit_notification_event
+
+            await emit_notification_event(
+                "ops.worker_offline",
+                project_id=project_id,
+                actor_username="cron",
+                resource_type="worker",
+                resource_id=worker_id,
+                title="Worker 离线告警",
+                message=f"Worker {worker_id} 心跳 / 租约超时，已被判定离线并回收",
+                level="warning",
+                payload={"worker_id": worker_id},
+            )
+        except Exception:
+            logger.exception("Worker 离线通知埋点异常（已忽略）")
     if reclaimed:
         record_orphan_reclaim(len(reclaimed))
         logger.warning("孤儿租约回收 %d 条执行记录", len(reclaimed))

@@ -14,7 +14,12 @@ from billing_qa.mcp.client import InternalBackendClient
 from billing_qa.mcp.confirm import consume_confirm_token, issue_confirm_token
 from billing_qa.mcp.formatter import pagination, resource_ref, web_url
 from billing_qa.mcp.schemas import McpToolResult
-from billing_qa.mcp.tools import guarded, page_params, require
+from billing_qa.mcp.tools import (
+    guarded,
+    page_params,
+    project_scope,
+    require,
+)
 
 #: 需要服务端两阶段确认的破坏性动作（R2 FINAL-29）
 _CONFIRM_REQUIRED_ACTIONS = frozenset({"abort"})
@@ -447,30 +452,33 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         schedule_weekdays: list[int] | None = None,
         repeat_rounds: int = 1,
         auto_start: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """支持立即批量回归、连续多轮、定时/每日/每周计划。"""
-        return await guarded(
-            lambda: create_task(
-                client,
-                name=name,
-                description=description,
-                case_scope=case_scope,
-                case_ids=case_ids,
-                environment_id=environment_id,
-                concurrency=concurrency,
-                qps_limit=qps_limit,
-                retry_on_error=retry_on_error,
-                max_error_retries=max_error_retries,
-                enable_self_check=enable_self_check,
-                schedule_type=schedule_type,
-                scheduled_at=scheduled_at,
-                schedule_time=schedule_time,
-                schedule_weekdays=schedule_weekdays,
-                repeat_rounds=repeat_rounds,
-                auto_start=auto_start,
-            ),
-            summary="创建任务",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await create_task(
+                    client,
+                    name=name,
+                    description=description,
+                    case_scope=case_scope,
+                    case_ids=case_ids,
+                    environment_id=environment_id,
+                    concurrency=concurrency,
+                    qps_limit=qps_limit,
+                    retry_on_error=retry_on_error,
+                    max_error_retries=max_error_retries,
+                    enable_self_check=enable_self_check,
+                    schedule_type=schedule_type,
+                    scheduled_at=scheduled_at,
+                    schedule_time=schedule_time,
+                    schedule_weekdays=schedule_weekdays,
+                    repeat_rounds=repeat_rounds,
+                    auto_start=auto_start,
+                )
+
+        return await guarded(_run, summary="创建任务")
 
     @mcp.tool(name="get_task_progress", title="任务详情、实时指标与历次运行", annotations=_READ)
     async def get_task_progress(
@@ -478,6 +486,8 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         task_id: int,
         wait_seconds: int = 0,
         include_runs: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """wait_seconds>0 时短轮询并上报 MCP Progress，返回分布、时延与 ETA。"""
 
@@ -487,13 +497,26 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             except Exception:
                 return
 
+        async def _progress_with_scope(
+            project_id: int | None,
+            project_code: str | None,
+            task_id: int,
+            wait_seconds: int,
+            include_runs: bool,
+            reporter,
+        ) -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await task_progress(
+                    client,
+                    task_id=task_id,
+                    wait_seconds=wait_seconds,
+                    include_runs=include_runs,
+                    reporter=reporter,
+                )
+
         return await guarded(
-            lambda: task_progress(
-                client,
-                task_id=task_id,
-                wait_seconds=wait_seconds,
-                include_runs=include_runs,
-                reporter=reporter,
+            lambda: _progress_with_scope(
+                project_id, project_code, task_id, wait_seconds, include_runs, reporter
             ),
             summary="获取任务进度",
         )
@@ -509,19 +532,36 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         include_retry_candidates: bool = True,
         page: int = 1,
         page_size: int = 20,
+        compact: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """聚合失败/异常/熔断/压线用例明细，附 Trace 链接与可重试分组。"""
-        return await guarded(
-            lambda: task_failures(
-                client,
-                task_id=task_id,
-                include_borderline=include_borderline,
-                include_retry_candidates=include_retry_candidates,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="获取任务失败明细",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                result = await task_failures(
+                    client,
+                    task_id=task_id,
+                    include_borderline=include_borderline,
+                    include_retry_candidates=include_retry_candidates,
+                    page=page,
+                    page_size=page_size,
+                )
+                if compact and isinstance(result.data, dict):
+                    data = dict(result.data)
+                    failed = data.get("failed") or []
+                    borderline = data.get("borderline") or []
+                    keep = ("execution_id", "case_id", "case_code", "status", "fail_reason")
+                    data["failed"] = [
+                        {key: item.get(key) for key in keep} for item in failed[:10]
+                    ]
+                    data["borderline"] = [
+                        {key: item.get(key) for key in keep} for item in borderline[:5]
+                    ]
+                    result.data = data
+                return result
+
+        return await guarded(_run, summary="获取任务失败明细")
 
     @mcp.tool(name="control_task", title="任务生命周期控制", annotations=_CONTROL)
     async def control_task_tool(
@@ -540,23 +580,26 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         case_ids: list[int] | None = None,
         case_id: int | None = None,
         confirm_token: str | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """覆盖启动、立即触发、终止、停计划、续做、失败重跑与用例重试。
 
         ``abort`` 为两阶段确认：首次调用只返回任务快照与 ``confirm_token``，
         需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正终止。
         """
-        return await guarded(
-            lambda: control_task(
-                client,
-                task_id=task_id,
-                action=action,
-                case_ids=case_ids,
-                case_id=case_id,
-                confirm_token=confirm_token,
-            ),
-            summary="任务控制",
-        )
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await control_task(
+                    client,
+                    task_id=task_id,
+                    action=action,
+                    case_ids=case_ids,
+                    case_id=case_id,
+                    confirm_token=confirm_token,
+                )
+
+        return await guarded(_run, summary="任务控制")
 
     @mcp.tool(
         name="update_task_config", title="调整定时计划或运行态参数", annotations=_RUNTIME_UPDATE

@@ -702,11 +702,34 @@ async def main() -> int:
                 aborted_lifecycle.get("status") == "ABORTED",
                 f"status={aborted_lifecycle.get('status')}",
             )
-            await expect_ok(
+            # abort 落库为 ABORTED 后，进程内调度器可能仍在收口在途执行；
+            # 短暂等待其释放“运行中”状态后再续做，避免竞态误报 409。
+            resume_result = await call(
                 client,
                 "control_task",
                 {"task_id": lifecycle_id, "action": "resume"},
+            )
+            resume_structured = resume_result["structuredContent"]
+            resume_deadline = time.time() + 10
+            while (
+                resume_structured.get("error", {}).get("status_code") == 409
+                and time.time() < resume_deadline
+            ):
+                await asyncio.sleep(0.5)
+                resume_result = await call(
+                    client,
+                    "control_task",
+                    {"task_id": lifecycle_id, "action": "resume"},
+                )
+                resume_structured = resume_result["structuredContent"]
+            if not resume_structured.get("ok"):
+                raise AssertionError(
+                    f"control_task.resume 返回 ok=False: {resume_structured.get('error')}"
+                )
+            record(
+                True,
                 "control_task.resume",
+                "resumed after abort finalize",
             )
             final_lifecycle = await wait_task(client, lifecycle_id)
             record(

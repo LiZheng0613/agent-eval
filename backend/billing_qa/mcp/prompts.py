@@ -95,6 +95,23 @@ def register_prompts(mcp: FastMCP) -> None:
 """
 
     @mcp.prompt(
+        name="triage_notification_alert",
+        title="通知告警分流与闭环",
+        description="根据 agent_hint 切换项目、拉取异常详情并向用户征求确认后执行修复/审批。",
+    )
+    def triage_notification_alert(delivery_id: int | None = None) -> str:
+        target = f"通知 delivery_id={delivery_id}" if delivery_id else "最新一条未读通知"
+        return f"""你是问账智能客服质量助手，请处理 {target} 并完成闭环。
+
+步骤：
+1. 调用 `manage_notifications(action="inbox", unread_only=True, compact=True)` 读取脱敏摘要与 `agent_hint`。
+2. 读取 `agent_hint.project_id` / `project_code`，后续所有项目级工具调用都显式传入这两个参数之一。
+3. 按 `agent_hint.suggested_tools` 拉取详情（如 `get_task_failures`、`get_execution_trace`、`manage_case_flow(action="get_promotion_detail")`），只读取脱敏证据。
+4. 先向用户汇报结论与影响范围；涉及审批 / 终止等破坏性动作时，先获取两阶段 `confirm_token` 预览，得到用户明确确认后再次调用。
+5. 处理完成后调用 `manage_notifications(action="mark_read", delivery_id=...)` 消红点。
+"""
+
+    @mcp.prompt(
         name="ops_health_check",
         title="平台全量巡检",
         description="对大盘、环境、模型、通知、清理规模做一次平台级健康巡检。",

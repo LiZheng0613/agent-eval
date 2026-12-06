@@ -35,6 +35,8 @@ EXPECTED_TOOLS = {
     "get_dashboard_overview",
     "compare_environments",
     "get_fact_stats",
+    "get_my_context",
+    "manage_notifications",
     "list_notifications",
     "search_cases",
     "get_case_detail",
@@ -50,10 +52,12 @@ EXPECTED_TOOLS = {
     "get_task_failures",
     "control_task",
     "update_task_config",
+    "manage_case_flow",
     "list_executions",
     "get_execution_trace",
     "get_execution_raw_excerpt",
     "annotate_execution",
+    "refresh_execution_telemetry",
     "export_results",
     "get_task_failure_summary",
     "get_task_export_info",
@@ -61,12 +65,14 @@ EXPECTED_TOOLS = {
     "manage_environment_variables_and_debug",
     "manage_model",
     "manage_prompt",
+    "manage_telemetry_provider",
     "manage_caliber",
     "manage_candidate",
     "manage_capability_and_datasource",
     "manage_grader",
     "manage_maintenance",
     "manage_access_and_audit",
+    "manage_ops_workers",
 }
 
 DESTRUCTIVE_TOOLS = {
@@ -77,14 +83,20 @@ DESTRUCTIVE_TOOLS = {
     "manage_environment_variables_and_debug",
     "manage_model",
     "manage_prompt",
+    "manage_telemetry_provider",
     "manage_caliber",
     "manage_capability_and_datasource",
     "manage_maintenance",
     "manage_access_and_audit",
+    "manage_case_flow",
+    "manage_notifications",
+    "manage_ops_workers",
 }
 
 RESOURCE_URIS = {
     "billing-qa://overview/dashboard",
+    "billing-qa://me/projects",
+    "billing-qa://me/inbox",
     "billing-qa://environments",
     "billing-qa://models",
     "billing-qa://prompts",
@@ -102,6 +114,7 @@ PROMPT_NAMES = {
     "author_and_debug_case",
     "tune_prompt_and_verify",
     "ops_health_check",
+    "triage_notification_alert",
 }
 
 
@@ -190,7 +203,7 @@ async def test_tools_list_contract(mcp_client: httpx.AsyncClient) -> None:
     tools = response.json()["result"]["tools"]
     names = {tool["name"] for tool in tools}
     assert names == EXPECTED_TOOLS
-    assert len(tools) == 35
+    assert len(tools) == 41
     for tool in tools:
         assert tool.get("title"), f"{tool['name']} 缺少中文 title"
         assert tool.get("inputSchema", {}).get("type") == "object"

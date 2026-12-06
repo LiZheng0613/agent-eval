@@ -231,7 +231,13 @@ def test_runner_only_gets_self_tokens_and_pat_forbidden_updated() -> None:
     assert "project:manage" not in runner
     from billing_qa.core.permissions import PAT_FORBIDDEN_PERMISSIONS
 
-    assert PAT_FORBIDDEN_PERMISSIONS >= PLATFORM_PERMISSION_CODES | DOMAIN_PERMISSION_CODES
+    # ARCH-007：通知自服务两项权限显式允许个人 PAT 申请。
+    assert (
+        PLATFORM_PERMISSION_CODES
+        - {"notification:read", "notification:subscribe_self"}
+    ) | DOMAIN_PERMISSION_CODES <= PAT_FORBIDDEN_PERMISSIONS
+    assert "notification:read" not in PAT_FORBIDDEN_PERMISSIONS
+    assert "notification:subscribe_self" not in PAT_FORBIDDEN_PERMISSIONS
     assert {"project:manage", "project:members:manage", "project:tokens:manage"} <= PAT_FORBIDDEN_PERMISSIONS
     assert "case:read" not in PAT_FORBIDDEN_PERMISSIONS
 
@@ -347,7 +353,7 @@ async def test_role_api_enforces_scope_isolation(rbac_world: dict) -> None:
             by_code = {row["code"]: row for row in resp.json()}
             assert by_code["SYSTEM_ADMIN"]["locked"] is True
             assert by_code["PLATFORM_MEMBER"]["locked"] is True
-            assert by_code["PLATFORM_MEMBER"]["permission_count"] == 0
+            assert by_code["PLATFORM_MEMBER"]["permission_count"] == 2
         finally:
             async with open_bypass_session() as db:
                 for code in (ok_code, ok_domain_code):
@@ -877,6 +883,9 @@ async def test_registration_config_is_public_and_minimal(trusted_proxy) -> None:
 async def test_registration_open_mode_binds_only_platform_member(trusted_proxy, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "registration_mode", "OPEN")
     sfx = uuid.uuid4().hex[:6]
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        await db.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t/api/v1") as client:
         async with open_bypass_session() as db:
             admin_role_id = (await _role(db, "SYSTEM_ADMIN")).id
@@ -894,10 +903,13 @@ async def test_registration_open_mode_binds_only_platform_member(trusted_proxy, 
         assert body["status"] == "ACTIVE" and body["access_token"]
         assert [r for r in body["user"]["roles"]] == ["PLATFORM_MEMBER"]
         assert body["user"]["permissions"] == []
-        # 新账号可用返回的 JWT 登录，且不具备任何平台权限
+        # 新账号可用返回的 JWT 登录，仅具备通知自服务权限，不具备任何平台管理权限
         headers = {"Authorization": f"Bearer {body['access_token']}"}
         me = await client.get("/auth/me", headers=headers)
-        assert me.status_code == 200 and me.json()["permissions"] == []
+        assert me.status_code == 200 and me.json()["permissions"] == [
+            "notification:read",
+            "notification:subscribe_self",
+        ]
         assert (await client.get("/users", headers=headers)).status_code == 403
         async with open_bypass_session() as db:
             row = (await db.execute(select(SysUser).where(SysUser.username == f"open_{sfx}"))).scalar_one()

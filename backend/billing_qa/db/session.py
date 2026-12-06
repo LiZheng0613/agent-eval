@@ -15,6 +15,7 @@ from billing_qa.core.context import (
     can_write_domain_var,
     current_domain_id_var,
     current_project_id_var,
+    current_user_id_var,
     project_context,
     rls_bypass_var,
 )
@@ -87,6 +88,7 @@ def _apply_rls(connection) -> None:
         return
     pid = current_project_id()
     did = current_domain_id()
+    uid = current_user_id_var.get()
     connection.execute(
         text("SELECT set_config('app.bypass_rls', :bypass, true)"),
         {"bypass": "on" if _bypass() else "off"},
@@ -98,6 +100,10 @@ def _apply_rls(connection) -> None:
     connection.execute(
         text("SELECT set_config('app.current_domain_id', :did, true)"),
         {"did": "" if did is None else str(did)},
+    )
+    connection.execute(
+        text("SELECT set_config('app.current_user_id', :uid, true)"),
+        {"uid": "" if uid is None else str(uid)},
     )
     connection.execute(
         text("SELECT set_config('app.can_write_domain', :cwd, true)"),

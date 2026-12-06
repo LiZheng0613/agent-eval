@@ -17,13 +17,23 @@ from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import PermissionCode
-from billing_qa.core.security import decode_access_token, resolve_token_user
+from billing_qa.core.security import (
+    _load_pat_user,
+    decode_access_token,
+    resolve_token_user,
+)
 from billing_qa.db.session import SessionLocal, open_bypass_session, open_scoped_session
 from billing_qa.models.execution import ExecutionRecord, TurnTrace
+from billing_qa.models.notification import (
+    NotificationDelivery,
+    NotificationEvent,
+    NotificationPreference,
+)
 from billing_qa.models.task import BatchTask
 from billing_qa.schemas.task import ExecutionProgressEvent, TaskProgressEvent
 from billing_qa.services.engine.metrics import compute_task_metrics
 from billing_qa.services.engine.scheduler import scheduler
+from billing_qa.services.notifications.dispatcher import delivery_frame
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["实时推送"])
@@ -458,3 +468,249 @@ async def execution_progress_socket(
         logger.debug("执行详情 WS 会话结束 execution=%s: %s", execution_id, exc)
     finally:
         await event_bus.unsubscribe_execution(execution_id, queue)
+
+# --------------------------------------------------------------------------- #
+# ARCH-007：个人通知 WebSocket（浏览器 ws-ticket + 外部助手 PAT 双模鉴权）
+# --------------------------------------------------------------------------- #
+_PAT_PREFIXES = ("bqb_pat_", "bqb_adm_")
+
+
+def _notification_permitted(user: CurrentUser) -> bool:
+    code = PermissionCode.NOTIFICATION_READ.value
+    if code in user.permissions or code in user.platform_permissions:
+        return True
+    scopes = user.token_scopes or frozenset()
+    if code in scopes:
+        return True
+    return any(scope.endswith(":*") and code.startswith(scope[:-1]) for scope in scopes)
+
+
+async def _resolve_notification_ws_user(
+    websocket: WebSocket,
+    token: str | None,
+    ticket: str | None,
+) -> tuple[CurrentUser | None, str | None, dict | None, int]:
+    """返回 (user, raw_pat, jwt_payload, close_code)。"""
+    authorization = (websocket.headers.get("authorization") or "").strip()
+    raw_pat = ""
+    if authorization.lower().startswith("bearer "):
+        candidate = authorization[7:].strip()
+        if candidate.startswith(_PAT_PREFIXES):
+            raw_pat = candidate
+    if raw_pat:
+        try:
+            async with SessionLocal() as db:
+                user = await _load_pat_user(db, raw_pat)
+        except Exception:
+            return None, raw_pat, None, 4401
+        if not _notification_permitted(user):
+            return None, raw_pat, None, 4403
+        return user, raw_pat, None, 0
+    try:
+        payload = decode_access_token(await _resolve_ws_token(token, ticket) or "")
+        user = await resolve_token_user(payload)
+    except Exception:
+        return None, None, None, 4401
+    if not _notification_permitted(user):
+        return None, None, None, 4403
+    return user, None, payload, 0
+
+
+async def _notification_ws_enabled(user_id: int) -> bool:
+    async with open_bypass_session() as db:
+        row = await db.get(NotificationPreference, user_id)
+        return True if row is None else bool(row.websocket_enabled)
+
+
+async def _notification_initial_frames(
+    user_id: int, since_id: int | None
+) -> tuple[list[dict], int]:
+    async with open_bypass_session() as db:
+        conditions = [
+            NotificationDelivery.user_id == user_id,
+            NotificationDelivery.delivery_kind == "INBOX",
+        ]
+        unread = int(
+            await db.scalar(
+                select(func.count(NotificationDelivery.id)).where(
+                    *conditions,
+                    NotificationDelivery.read_at.is_(None),
+                )
+            )
+            or 0
+        )
+        if since_id is None:
+            return [], unread
+        rows = (
+            await db.execute(
+                select(NotificationDelivery, NotificationEvent)
+                .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+                .where(
+                    *conditions,
+                    NotificationDelivery.read_at.is_(None),
+                    NotificationDelivery.id > int(since_id),
+                )
+                .order_by(NotificationDelivery.id.asc())
+                .limit(200)
+            )
+        ).all()
+        frames = [delivery_frame(delivery, event) for delivery, event in rows]
+        return frames, unread
+
+
+async def _notification_ack(user_id: int, delivery_id: int) -> int:
+    async with open_bypass_session() as db:
+        row = (
+            await db.execute(
+                select(NotificationDelivery).where(
+                    NotificationDelivery.id == int(delivery_id),
+                    NotificationDelivery.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is not None and row.read_at is None:
+            row.read_at = datetime.now()
+            await db.commit()
+        return int(
+            await db.scalar(
+                select(func.count(NotificationDelivery.id)).where(
+                    NotificationDelivery.user_id == user_id,
+                    NotificationDelivery.delivery_kind == "INBOX",
+                    NotificationDelivery.read_at.is_(None),
+                )
+            )
+            or 0
+        )
+
+
+async def _revalidate_notification_ws(
+    user: CurrentUser, raw_pat: str | None, payload: dict | None
+) -> bool:
+    try:
+        if raw_pat:
+            async with SessionLocal() as db:
+                fresh = await _load_pat_user(db, raw_pat)
+            return _notification_permitted(fresh)
+        if payload is None:
+            return False
+        fresh = await resolve_token_user(payload)
+        return _notification_permitted(fresh)
+    except Exception:
+        return False
+
+
+@router.websocket("/ws/notifications")
+async def notification_socket(
+    websocket: WebSocket,
+    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
+    since_id: int | None = Query(default=None),
+) -> None:
+    """个人通知实时流：默认 WebSocket 推送 + since_id 断线补推 + ack 已读。"""
+    user, raw_pat, payload, error_code = await _resolve_notification_ws_user(
+        websocket, token, ticket
+    )
+    if error_code or user is None:
+        await websocket.accept()
+        await websocket.close(code=error_code or 4401)
+        return
+
+    queue = await event_bus.subscribe_notifications(user.id)
+    try:
+        frames, unread = await _notification_initial_frames(user.id, since_id)
+        await websocket.accept()
+        await websocket.send_json(
+            {
+                "type": "ready",
+                "data": {"user_id": user.id, "unread_count": unread, "since_id": since_id},
+            }
+        )
+        for frame in frames:
+            await websocket.send_json(frame)
+
+        client_messages: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=100)
+
+        async def _read_client() -> None:
+            try:
+                while True:
+                    message = await websocket.receive_json()
+                    if isinstance(message, dict):
+                        await client_messages.put(message)
+            except (WebSocketDisconnect, RuntimeError):
+                await client_messages.put(None)
+            except Exception:
+                await client_messages.put(None)
+
+        reader = asyncio.create_task(_read_client())
+        last_revalidated = time.monotonic()
+        try:
+            while not reader.done():
+                get_event = asyncio.create_task(queue.get())
+                get_client = asyncio.create_task(client_messages.get())
+                done, _ = await asyncio.wait(
+                    {get_event, get_client},
+                    timeout=_REVALIDATE_INTERVAL_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                now_mono = time.monotonic()
+                if now_mono - last_revalidated >= _REVALIDATE_INTERVAL_SECONDS:
+                    last_revalidated = now_mono
+                    if not await _revalidate_notification_ws(user, raw_pat, payload):
+                        await websocket.close(code=4401)
+                        break
+
+                if get_client in done:
+                    message = get_client.result()
+                    if message is None:
+                        get_event.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await get_event
+                        break
+                    frame_type = str(message.get("type") or "")
+                    if frame_type == "ping":
+                        await websocket.send_json(
+                            {"type": "pong", "timestamp": datetime.now().isoformat()}
+                        )
+                    elif frame_type == "ack":
+                        delivery_id = message.get("delivery_id")
+                        if isinstance(delivery_id, int):
+                            unread_count = await _notification_ack(user.id, delivery_id)
+                            await event_bus.publish_notification(
+                                user.id,
+                                {
+                                    "type": "notification.read",
+                                    "data": {
+                                        "delivery_id": delivery_id,
+                                        "unread_count": unread_count,
+                                    },
+                                },
+                            )
+                else:
+                    get_client.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_client
+
+                if get_event in done:
+                    event = get_event.result()
+                    if await _notification_ws_enabled(user.id):
+                        await websocket.send_json(event)
+                else:
+                    get_event.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await get_event
+
+                if not done and await _notification_ws_enabled(user.id):
+                    # 空闲心跳：20s 内无事件也无客户端帧时仍完成周期复验。
+                    await websocket.send_json(
+                        {"type": "ping", "timestamp": datetime.now().isoformat()}
+                    )
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+    except WebSocketDisconnect:
+        logger.debug("通知 WS 客户端断开 user=%s", user.id)
+    except Exception as exc:
+        logger.debug("通知 WS 会话结束 user=%s: %s", user.id, exc)
+    finally:
+        await event_bus.unsubscribe_notifications(user.id, queue)
