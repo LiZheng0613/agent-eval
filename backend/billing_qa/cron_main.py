@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import log_context
 from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger, setup_logging
@@ -18,6 +19,7 @@ from billing_qa.services.engine.queue import reclaim_orphans, reconcile_stale_re
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
+from billing_qa.services.maintenance.log_cleanup import LogCleanupService
 from billing_qa.services.notifications.dispatcher import (
     dispatch_pending_events,
     notification_lock_ttl_seconds,
@@ -36,6 +38,7 @@ ORPHAN_SCAN_INTERVAL_SECONDS = 30.0
 TELEMETRY_LOCK_NAME = "cron:telemetry-backfill"
 NOTIFICATION_LOCK_NAME = "cron:notification-delivery"
 NOTIFICATION_SCAN_INTERVAL_SECONDS = 5.0
+LOG_CLEANUP_LOCK_NAME = "cron:log-cleanup"
 
 
 async def _orphan_loop(stop_event: asyncio.Event) -> None:
@@ -46,27 +49,28 @@ async def _orphan_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         token = uuid.uuid4().hex
         acquired = False
-        try:
-            acquired = await control_store.acquire_lock(
-                ORPHAN_LOCK_NAME, token, max(60.0, ORPHAN_SCAN_INTERVAL_SECONDS * 3)
-            )
-            if acquired:
-                reclaimed = await reclaim_orphans(limit=200)
-                if reclaimed:
-                    logger.warning("孤儿租约回收完成 count=%d", len(reclaimed))
-                # Worker 队列模式下 cron 不再接管单用例重试队列（P0-01），
-                # 僵死的 RUNNING 重试请求改由队列侧基于用例租约收口。
-                await reconcile_stale_retry_requests()
-                # R2 FINAL-27：收口进程异常中断遗留的 PENDING / RUNNING 数据清理记录
-                await reconcile_stale_maintenance_runs()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("孤儿租约回收失败，下个周期重试")
-        finally:
-            if acquired:
-                with contextlib.suppress(Exception):
-                    await control_store.release_lock(ORPHAN_LOCK_NAME, token)
+        with log_context(worker_id="cron", request_id=f"orphan-{token[:8]}"):
+            try:
+                acquired = await control_store.acquire_lock(
+                    ORPHAN_LOCK_NAME, token, max(60.0, ORPHAN_SCAN_INTERVAL_SECONDS * 3)
+                )
+                if acquired:
+                    reclaimed = await reclaim_orphans(limit=200)
+                    if reclaimed:
+                        logger.warning("孤儿租约回收完成 count=%d", len(reclaimed))
+                    # Worker 队列模式下 cron 不再接管单用例重试队列（P0-01），
+                    # 僵死的 RUNNING 重试请求改由队列侧基于用例租约收口。
+                    await reconcile_stale_retry_requests()
+                    # R2 FINAL-27：收口进程异常中断遗留的 PENDING / RUNNING 数据清理记录
+                    await reconcile_stale_maintenance_runs()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("孤儿租约回收失败，下个周期重试")
+            finally:
+                if acquired:
+                    with contextlib.suppress(Exception):
+                        await control_store.release_lock(ORPHAN_LOCK_NAME, token)
         # 可被停机信号打断的休眠
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=ORPHAN_SCAN_INTERVAL_SECONDS)
@@ -84,26 +88,29 @@ async def _telemetry_backfill_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         token = uuid.uuid4().hex
         acquired = False
-        try:
-            acquired = await control_store.acquire_lock(
-                TELEMETRY_LOCK_NAME, token, lock_ttl
-            )
-            if acquired:
-                margin = max(10.0, float(settings.telemetry_async_timeout_seconds) + 5.0)
-                deadline = datetime.now() + timedelta(
-                    seconds=max(1.0, lock_ttl - margin)
+        with log_context(worker_id="cron", request_id=f"telemetry-{token[:8]}"):
+            try:
+                acquired = await control_store.acquire_lock(
+                    TELEMETRY_LOCK_NAME, token, lock_ttl
                 )
-                processed = await run_telemetry_backfill(deadline=deadline)
-                if processed:
-                    logger.info("外部调用链异步回填完成 count=%d", processed)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("外部调用链异步回填失败，下个周期重试")
-        finally:
-            if acquired:
-                with contextlib.suppress(Exception):
-                    await control_store.release_lock(TELEMETRY_LOCK_NAME, token)
+                if acquired:
+                    margin = max(
+                        10.0, float(settings.telemetry_async_timeout_seconds) + 5.0
+                    )
+                    deadline = datetime.now() + timedelta(
+                        seconds=max(1.0, lock_ttl - margin)
+                    )
+                    processed = await run_telemetry_backfill(deadline=deadline)
+                    if processed:
+                        logger.info("外部调用链异步回填完成 count=%d", processed)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("外部调用链异步回填失败，下个周期重试")
+            finally:
+                if acquired:
+                    with contextlib.suppress(Exception):
+                        await control_store.release_lock(TELEMETRY_LOCK_NAME, token)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
 
@@ -121,42 +128,93 @@ async def _notification_delivery_loop(stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         token = uuid.uuid4().hex
         acquired = False
-        try:
-            acquired = await control_store.acquire_lock(
-                NOTIFICATION_LOCK_NAME, token, lock_ttl
-            )
-            if acquired:
-                deadline = datetime.now() + timedelta(seconds=max(1.0, lock_ttl - 30.0))
-
-                async def _renew_notification_lock(
-                    lock_token: str = token,
-                ) -> bool:
-                    return await control_store.renew_lock(
-                        NOTIFICATION_LOCK_NAME, lock_token, lock_ttl
-                    )
-
-                expanded = await dispatch_pending_events(limit=100, deadline=deadline)
-                ws_sent = await sweep_realtime_deliveries(limit=50, deadline=deadline)
-                sent = await run_outbox_once(
-                    limit=50,
-                    deadline=deadline,
-                    renew=_renew_notification_lock,
+        with log_context(worker_id="cron", request_id=f"notify-{token[:8]}"):
+            try:
+                acquired = await control_store.acquire_lock(
+                    NOTIFICATION_LOCK_NAME, token, lock_ttl
                 )
-                if expanded or ws_sent or sent:
-                    logger.info(
-                        "通知事件分发完成 expanded=%d ws_sent=%d external_sent=%d",
-                        expanded,
-                        ws_sent,
-                        sent,
+                if acquired:
+                    deadline = datetime.now() + timedelta(
+                        seconds=max(1.0, lock_ttl - 30.0)
                     )
+
+                    async def _renew_notification_lock(
+                        lock_token: str = token,
+                    ) -> bool:
+                        return await control_store.renew_lock(
+                            NOTIFICATION_LOCK_NAME, lock_token, lock_ttl
+                        )
+
+                    expanded = await dispatch_pending_events(
+                        limit=100, deadline=deadline
+                    )
+                    ws_sent = await sweep_realtime_deliveries(
+                        limit=50, deadline=deadline
+                    )
+                    sent = await run_outbox_once(
+                        limit=50,
+                        deadline=deadline,
+                        renew=_renew_notification_lock,
+                    )
+                    if expanded or ws_sent or sent:
+                        logger.info(
+                            "通知事件分发完成 expanded=%d ws_sent=%d external_sent=%d",
+                            expanded,
+                            ws_sent,
+                            sent,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("通知分发循环失败，下个周期重试")
+            finally:
+                if acquired:
+                    with contextlib.suppress(Exception):
+                        await control_store.release_lock(NOTIFICATION_LOCK_NAME, token)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+
+
+async def _log_cleanup_loop(stop_event: asyncio.Event) -> None:
+    """按 ``LOG_CLEANUP_INTERVAL_SECONDS`` 持 Redis 锁执行日志压缩/过期淘汰。
+
+    每轮使用独立短 ``request_id``（``logclean-xxxx``），便于把一次清理的
+    压缩/删除统计与异常堆栈串起来。Redis 锁保证多 cron 实例只有一个执行。
+    """
+    interval = max(1.0, float(settings.log_cleanup_interval_seconds))
+    while not stop_event.is_set():
+        token = uuid.uuid4().hex
+        acquired = False
+        try:
+            with log_context(
+                worker_id="cron", request_id=f"logclean-{token[:8]}"
+            ):
+                acquired = await control_store.acquire_lock(
+                    LOG_CLEANUP_LOCK_NAME, token, max(60.0, interval * 3)
+                )
+                if acquired:
+                    report = await asyncio.to_thread(LogCleanupService().run)
+                    if (
+                        report.compressed_files
+                        or report.deleted_files
+                        or report.rotated_static_files
+                    ):
+                        logger.info(
+                            "日志清理完成 compressed=%d deleted=%d rotated=%d "
+                            "freed_bytes=%d",
+                            report.compressed_files,
+                            report.deleted_files,
+                            report.rotated_static_files,
+                            report.deleted_bytes,
+                        )
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("通知分发循环失败，下个周期重试")
+            logger.exception("日志清理失败，下个周期重试")
         finally:
             if acquired:
                 with contextlib.suppress(Exception):
-                    await control_store.release_lock(NOTIFICATION_LOCK_NAME, token)
+                    await control_store.release_lock(LOG_CLEANUP_LOCK_NAME, token)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
 
@@ -183,12 +241,19 @@ def _install_signal_handlers(stop_event: asyncio.Event) -> None:
 
 
 async def main() -> int:
+    """进程入口：绑定 cron worker 上下文后运行主循环。"""
     setup_logging()
+    with log_context(worker_id="cron"):
+        return await _cron_main()
+
+
+async def _cron_main() -> int:
     logger.info("Cron 进程启动 version=%s", settings.app_version)
     stop_event = asyncio.Event()
     orphan_task: asyncio.Task[None] | None = None
     telemetry_task: asyncio.Task[None] | None = None
     notification_task: asyncio.Task[None] | None = None
+    log_cleanup_task: asyncio.Task[None] | None = None
     exit_code = 0
     _install_signal_handlers(stop_event)
     try:
@@ -201,30 +266,29 @@ async def main() -> int:
         orphan_task = asyncio.create_task(_orphan_loop(stop_event))
         telemetry_task = asyncio.create_task(_telemetry_backfill_loop(stop_event))
         notification_task = asyncio.create_task(_notification_delivery_loop(stop_event))
+        if settings.log_cleanup_enabled:
+            log_cleanup_task = asyncio.create_task(_log_cleanup_loop(stop_event))
         # 停机信号、后台任务意外退出都会唤醒主循环
         stop_waiter = asyncio.create_task(stop_event.wait())
         # orphan_task 本身已是 Task，直接参与等待；再次 create_task 会抛 TypeError。
         orphan_exit = orphan_task
         telemetry_exit = telemetry_task
         notification_exit = notification_task
+        waiters: set[asyncio.Task[None]] = {
+            stop_waiter,
+            orphan_exit,
+            telemetry_exit,
+            notification_exit,
+        }
+        if log_cleanup_task is not None:
+            waiters.add(log_cleanup_task)
         try:
-            await asyncio.wait(
-                {stop_waiter, orphan_exit, telemetry_exit, notification_exit},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            stop_waiter.cancel()
-            orphan_exit.cancel()
-            telemetry_exit.cancel()
-            notification_exit.cancel()
+            for task in waiters:
+                task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.gather(
-                    stop_waiter,
-                    orphan_exit,
-                    telemetry_exit,
-                    notification_exit,
-                    return_exceptions=True,
-                )
+                await asyncio.gather(*waiters, return_exceptions=True)
         if not stop_event.is_set() and orphan_task.done() and orphan_task.exception():
             exit_code = 1
         if (
@@ -237,6 +301,13 @@ async def main() -> int:
             not stop_event.is_set()
             and notification_task.done()
             and notification_task.exception()
+        ):
+            exit_code = 1
+        if (
+            not stop_event.is_set()
+            and log_cleanup_task is not None
+            and log_cleanup_task.done()
+            and log_cleanup_task.exception()
         ):
             exit_code = 1
     except asyncio.CancelledError:
@@ -261,6 +332,11 @@ async def main() -> int:
                 notification_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await notification_task
+        if log_cleanup_task is not None:
+            if not log_cleanup_task.done():
+                log_cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await log_cleanup_task
         await cleanup_dispatcher.stop()
         await schedule_dispatcher.stop()
         await event_bus.stop()

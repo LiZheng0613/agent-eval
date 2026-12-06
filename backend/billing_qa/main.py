@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import signal
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -27,7 +29,9 @@ from billing_qa.core.context import (
     current_project_stage_var,
     current_project_var,
     current_user_id_var,
+    log_context,
     project_context,
+    request_id_var,
     rls_bypass_var,
 )
 from billing_qa.core.control_store import control_store
@@ -47,6 +51,9 @@ logger = get_logger(__name__)
 #: ARCH-005 §6.2.1：收到 SIGTERM 后立即置位，Readiness 返回 503 完成优雅摘流，
 #: 在途请求仍由 Uvicorn 排空；Liveness 完全不受影响（零外部 IO）。
 _shutting_down = False
+
+#: 只接受安全字符，避免请求头被用作日志注入载体（CRLF / 引号 / 超长串）。
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def mark_shutting_down() -> None:
@@ -276,6 +283,35 @@ async def tenant_context_middleware(request: Request, call_next):
         current_project_id_var.reset(tokens[0])
 
 
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    """为每个请求绑定全链路 request_id，并在响应头回写（最外层中间件）。"""
+    incoming = (request.headers.get("X-Request-ID") or "").strip()
+    request_id = incoming if _REQUEST_ID_PATTERN.match(incoming) else uuid.uuid4().hex[:16]
+    started = time.perf_counter()
+    with log_context(request_id=request_id):
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        elapsed = time.perf_counter() - started
+        if response.status_code >= 500:
+            logger.warning(
+                "HTTP 请求失败 method=%s path=%s status=%d elapsed=%.3fs",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed,
+            )
+        elif elapsed >= 5.0:
+            logger.info(
+                "HTTP 慢请求 method=%s path=%s status=%d elapsed=%.3fs",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed,
+            )
+        return response
+
+
 @app.exception_handler(AppError)
 async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
     return JSONResponse(
@@ -317,12 +353,15 @@ async def validation_error_handler(
 
 @app.exception_handler(Exception)
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("未处理异常: %s %s", request.method, request.url.path)
-    message = f"{type(exc).__name__}: {exc}" if settings.debug else "服务器内部错误"
-    return JSONResponse(
-        status_code=500,
-        content={"code": "INTERNAL_ERROR", "message": message},
+    request_id = request_id_var.get() or request.headers.get("X-Request-ID")
+    logger.exception(
+        "未处理异常: %s %s request_id=%s", request.method, request.url.path, request_id
     )
+    message = f"{type(exc).__name__}: {exc}" if settings.debug else "服务器内部错误"
+    content: dict[str, Any] = {"code": "INTERNAL_ERROR", "message": message}
+    if request_id:
+        content["request_id"] = request_id
+    return JSONResponse(status_code=500, content=content)
 
 
 app.include_router(api_router, prefix=settings.api_prefix)
