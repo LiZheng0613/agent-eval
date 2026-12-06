@@ -86,6 +86,29 @@ class Settings(BaseSettings):
     log_format: str = "text"
     metrics_enabled: bool = False
 
+    # ---------- 统一日志输出与定时清理 ----------
+    # 日志根目录；容器部署统一注入 /data/logs；设为空字符串 "" 时仅输出 stdout。
+    log_dir: str = str(_BACKEND_DIR / "logs")
+    # 基础日志级别（DEBUG / INFO / WARNING / ERROR）；debug=True 时至少 DEBUG。
+    log_level: str = "INFO"
+    # 显式服务目录/文件前缀（api / worker-qa / worker-dev / cron / init-db）；
+    # 未设置时由 app_role + worker_stage_filter 自动推导。
+    log_service_name: str = ""
+    # 单日志分片文件大小上限（默认 100MB）。
+    log_file_max_bytes: int = 100 * 1024 * 1024
+    # 是否同步拆分一份 WARNING 及以上级别的 *-error-*.log。
+    log_error_split_enabled: bool = True
+    # 是否开启 cron 定时日志清理。
+    log_cleanup_enabled: bool = True
+    # 历史日志保留天数（默认 14 天）。
+    log_retention_days: int = 14
+    # 次日自动 gzip 压缩天数阈值（>=1 启用，0 关闭）。
+    log_compress_after_days: int = 1
+    # 统一日志目录磁盘总占用软上限（默认 2048MB，0 表示不限制）。
+    log_max_total_mb: int = 2048
+    # 日志清理巡检周期（默认每小时执行一次）。
+    log_cleanup_interval_seconds: float = 3600.0
+
     # ---------- PostgreSQL ----------
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432
@@ -342,6 +365,21 @@ class Settings(BaseSettings):
             problems.append("生产环境禁止开启 DEBUG")
         if problems:
             raise ValueError("生产环境配置校验失败: " + "; ".join(problems))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_logging_settings(self) -> Settings:
+        """日志保留/压缩/磁盘上限的边界校验，避免误配置导致日志被立即清空或无限膨胀。"""
+        if self.log_retention_days < 1:
+            raise ValueError("LOG_RETENTION_DAYS 必须 >= 1")
+        if self.log_compress_after_days < 0:
+            raise ValueError("LOG_COMPRESS_AFTER_DAYS 必须 >= 0")
+        if self.log_max_total_mb < 0:
+            raise ValueError("LOG_MAX_TOTAL_MB 必须 >= 0")
+        if self.log_file_max_bytes < 1024:
+            raise ValueError("LOG_FILE_MAX_BYTES 必须 >= 1024")
+        if self.log_cleanup_interval_seconds < 1.0:
+            raise ValueError("LOG_CLEANUP_INTERVAL_SECONDS 必须 >= 1.0")
         return self
 
     @property
