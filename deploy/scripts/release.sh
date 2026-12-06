@@ -116,6 +116,8 @@ fi
 ensure_log_dirs() {
     local dir
     mkdir -p "${LOG_HOST_PATH}"
+    # 父目录必须可被容器内非 root 用户（10001/101）穿透；子目录仍保持私有。
+    chmod 0755 "${LOG_HOST_PATH}" 2>/dev/null || true
     for dir in api worker-qa worker-dev cron init-db; do
         mkdir -p "${LOG_HOST_PATH}/${dir}"
         # 后端容器以 UID/GID 10001 运行；非 root 执行时退化为可写权限，避免启动失败。

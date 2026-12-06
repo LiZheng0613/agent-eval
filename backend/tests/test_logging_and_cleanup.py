@@ -587,6 +587,8 @@ def test_deploy_templates_include_unified_logging() -> None:
         encoding="utf-8"
     )
     assert "map $time_iso8601 $logdate" in nginx
+    # 正则中的 {n} 量词必须加引号，否则 Nginx 会把 { 解析为块起始。
+    assert '"~^(?<ymd>\\d{4}-\\d{2}-\\d{2})"' in nginx
     assert "open_log_file_cache" in nginx
     assert "access-$logdate.log" in nginx
     assert "access_log /dev/stdout" not in nginx
@@ -631,6 +633,8 @@ def test_deploy_templates_include_unified_logging() -> None:
         encoding="utf-8"
     )
     assert "ensure_log_dirs()" in release
+    # 父目录需可穿透，避免容器内 UID 10001/101 无法写 /data/logs。
+    assert 'chmod 0755 "${LOG_HOST_PATH}"' in release
     assert 'LOG_SERVICE_NAME=api' in release
     assert 'LOG_SERVICE_NAME="${service_name}"' in release
     assert "${LOG_HOST_PATH}:/data/logs" in release

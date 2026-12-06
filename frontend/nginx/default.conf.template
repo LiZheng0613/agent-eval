@@ -20,7 +20,7 @@ log_format ws_safe '$remote_addr - $remote_user [$time_local] "$request_method $
 
 # 统一日志目录：按天分文件；open_log_file_cache 避免跨天后长期占用旧日期文件句柄。
 map $time_iso8601 $logdate {
-    ~^(?<ymd>\d{4}-\d{2}-\d{2}) $ymd;
+    "~^(?<ymd>\d{4}-\d{2}-\d{2})" $ymd;
     default                     'nodate';
 }
 
