@@ -14,9 +14,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 
 from billing_qa.core.config import settings
 from billing_qa.core.control_store import control_store
+from billing_qa.core.exceptions import ConflictError
 from billing_qa.services.maintenance.log_cleanup import LogCleanupService
 
 
@@ -30,12 +32,16 @@ def _worker_id_matches(worker_id: str, wanted: str) -> bool:
 
 
 def _run_cleanup_logs(args: argparse.Namespace) -> int:
-    report = LogCleanupService().run(
-        dry_run=bool(args.dry_run),
-        retention_days=args.retention_days,
-        compress_after_days=args.compress_after_days,
-        max_total_mb=args.max_total_mb,
-    )
+    try:
+        report = LogCleanupService().run(
+            dry_run=bool(args.dry_run),
+            retention_days=args.retention_days,
+            compress_after_days=args.compress_after_days,
+            max_total_mb=args.max_total_mb,
+        )
+    except ConflictError as exc:
+        print(f"[WARN] {exc}", file=sys.stderr)
+        return 2
     payload = report.to_dict()
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

@@ -37,12 +37,28 @@ spec:
     requests:
       storage: 50Gi
 ---
-# 单机基线：所有后端 Pod 与 frontend 共享同一 RWO 日志卷。
+# 后端日志卷：api / worker / cron / init-db 共用，Pod 统一以 fsGroup 10001 挂载。
 # 多节点集群请改为 RWX（NFS/CephFS）或让 LOG_DIR 为空走 stdout + 集群日志 Agent。
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: log-data
+  labels:
+    app.kubernetes.io/part-of: billing-qa
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+# 前端独立日志卷：Nginx 以 UID/GID 101 运行，不能与 fsGroup 10001 的后端共享
+# 同一 RWO 卷（kubelet 会按 Pod 的 fsGroup 反复改写卷属组）。独立卷同时避免
+# subPath 目录属主问题；cron 清理范围仍由 LOG_DIR 与宿主机挂载拓扑约束。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: frontend-log-data
   labels:
     app.kubernetes.io/part-of: billing-qa
 spec:

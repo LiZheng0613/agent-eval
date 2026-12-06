@@ -19,7 +19,10 @@ from billing_qa.services.engine.queue import reclaim_orphans, reconcile_stale_re
 from billing_qa.services.engine.schedule import schedule_dispatcher
 from billing_qa.services.maintenance.cleanup import reconcile_stale_maintenance_runs
 from billing_qa.services.maintenance.dispatcher import cleanup_dispatcher
-from billing_qa.services.maintenance.log_cleanup import LogCleanupService
+from billing_qa.services.maintenance.log_cleanup import (
+    LOG_CLEANUP_LOCK_NAME,
+    LogCleanupService,
+)
 from billing_qa.services.notifications.dispatcher import (
     dispatch_pending_events,
     notification_lock_ttl_seconds,
@@ -38,7 +41,6 @@ ORPHAN_SCAN_INTERVAL_SECONDS = 30.0
 TELEMETRY_LOCK_NAME = "cron:telemetry-backfill"
 NOTIFICATION_LOCK_NAME = "cron:notification-delivery"
 NOTIFICATION_SCAN_INTERVAL_SECONDS = 5.0
-LOG_CLEANUP_LOCK_NAME = "cron:log-cleanup"
 
 
 async def _orphan_loop(stop_event: asyncio.Event) -> None:

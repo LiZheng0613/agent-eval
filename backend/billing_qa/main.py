@@ -288,6 +288,9 @@ async def request_id_middleware(request: Request, call_next):
     """为每个请求绑定全链路 request_id，并在响应头回写（最外层中间件）。"""
     incoming = (request.headers.get("X-Request-ID") or "").strip()
     request_id = incoming if _REQUEST_ID_PATTERN.match(incoming) else uuid.uuid4().hex[:16]
+    # ServerErrorMiddleware 位于用户中间件外层；异常穿透本中间件后 ContextVar
+    # 已被复位，因此必须把已校验的 request_id 固定到 request.state 供 500 使用。
+    request.state.request_id = request_id
     started = time.perf_counter()
     with log_context(request_id=request_id):
         response = await call_next(request)
@@ -353,15 +356,28 @@ async def validation_error_handler(
 
 @app.exception_handler(Exception)
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    request_id = request_id_var.get() or request.headers.get("X-Request-ID")
+    request_id = getattr(request.state, "request_id", None)
+    if not isinstance(request_id, str) or not _REQUEST_ID_PATTERN.match(request_id):
+        request_id = request_id_var.get()
+    if not isinstance(request_id, str) or not _REQUEST_ID_PATTERN.match(request_id):
+        incoming = (request.headers.get("X-Request-ID") or "").strip()
+        request_id = (
+            incoming
+            if _REQUEST_ID_PATTERN.match(incoming)
+            else uuid.uuid4().hex[:16]
+        )
     logger.exception(
         "未处理异常: %s %s request_id=%s", request.method, request.url.path, request_id
     )
     message = f"{type(exc).__name__}: {exc}" if settings.debug else "服务器内部错误"
-    content: dict[str, Any] = {"code": "INTERNAL_ERROR", "message": message}
-    if request_id:
-        content["request_id"] = request_id
-    return JSONResponse(status_code=500, content=content)
+    content: dict[str, Any] = {
+        "code": "INTERNAL_ERROR",
+        "message": message,
+        "request_id": request_id,
+    }
+    return JSONResponse(
+        status_code=500, content=content, headers={"X-Request-ID": request_id}
+    )
 
 
 app.include_router(api_router, prefix=settings.api_prefix)

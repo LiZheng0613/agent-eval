@@ -17,17 +17,71 @@ import gzip
 import os
 import re
 import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from billing_qa.core.config import settings
+from billing_qa.core.exceptions import ConflictError
 
 _DATE_IN_NAME = re.compile(r"\d{4}-\d{2}-\d{2}")
 _ACTIVE_PROTECT_SECONDS = 3600.0
 _STATIC_ERROR_ROTATE_BYTES = 50 * 1024 * 1024
 _COMPRESS_CHUNK_BYTES = 1024 * 1024
+_LOCK_FILE_NAME = ".log_cleanup.lock"
+LOG_CLEANUP_LOCK_NAME = "cron:log-cleanup"
+
+
+def _open_nofollow(path: Path, *, write: bool = False) -> Any:
+    """以 ``O_NOFOLLOW`` 打开文件，降低扫描与处理之间的符号链接 TOCTOU 风险。"""
+    flags = (os.O_RDWR if write else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    return os.fdopen(os.open(path, flags), "r+b" if write else "rb")
+
+
+@contextmanager
+def _exclusive_cleanup_lock(lock_path: Path) -> Iterator[None]:
+    """跨进程清理互斥锁；已被占用时抛出 ``ConflictError``。"""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    locked = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                if handle.read(1) == b"":
+                    handle.seek(0)
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            raise ConflictError("日志清理任务正在执行，请稍后重试") from exc
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 @dataclass(slots=True)
@@ -121,9 +175,12 @@ class LogCleanupService:
                 if path.is_symlink():
                     continue
                 try:
+                    stat = path.lstat()
+                    # 硬链接无法通过 resolve() 识别目录外目标，直接跳过以缩小攻击面。
+                    if stat.st_nlink != 1:
+                        continue
                     resolved = path.resolve()
                     resolved.relative_to(root)
-                    stat = resolved.stat()
                 except (OSError, ValueError):
                     continue
                 files.append(
@@ -212,22 +269,72 @@ class LogCleanupService:
             report.finished_at = datetime.now(UTC)
             return report
 
-        files = self._scan_files()
-        report.scanned_files = len(files)
-        report.scanned_bytes = sum(item.size for item in files)
-        today = date.today().strftime("%Y-%m-%d")
-        now_ts = datetime.now().timestamp()
+        lock = (
+            contextlib.nullcontext()
+            if dry_run
+            else _exclusive_cleanup_lock(root / _LOCK_FILE_NAME)
+        )
+        with lock:
+            files = self._scan_files()
+            report.scanned_files = len(files)
+            report.scanned_bytes = sum(item.size for item in files)
+            today = date.today().strftime("%Y-%m-%d")
+            now_ts = datetime.now().timestamp()
 
-        self._rotate_static(files, report, today)
-        self._compress(files, report, today, compress_after, now_ts)
-        # 压缩产物需要重新纳入过期淘汰扫描，确保「超过保留天数的旧 .log」
-        # 不会只被压成 .log.gz 却继续占用磁盘。
-        expire_files = files if dry_run else self._scan_files()
-        self._expire(expire_files, report, today, retention, now_ts)
-        self._enforce_total_cap(report, today, max_total, dry_run)
+            # dry-run 使用「模拟删除集合 + 模拟压缩产物」计算后续阶段，
+            # 避免同一路径被 _expire 与容量兜底重复统计。
+            simulated_removed: set[Path] = set()
+            simulated_compressed: list[_LogFile] = []
+            self._rotate_static(files, report, today)
+            self._compress(
+                files,
+                report,
+                today,
+                compress_after,
+                now_ts,
+                simulated_removed=simulated_removed,
+                simulated_compressed=simulated_compressed,
+            )
+            # 压缩产物需要重新纳入过期淘汰扫描，确保「超过保留天数的旧 .log」
+            # 不会只被压成 .log.gz 却继续占用磁盘。
+            if dry_run:
+                expire_files = [
+                    item for item in files if item.path not in simulated_removed
+                ] + [
+                    item
+                    for item in simulated_compressed
+                    if item.path not in simulated_removed
+                ]
+            else:
+                expire_files = self._scan_files()
+            self._expire(
+                expire_files,
+                report,
+                today,
+                retention,
+                now_ts,
+                simulated_removed=simulated_removed,
+            )
+            extra_files = (
+                [
+                    item
+                    for item in simulated_compressed
+                    if item.path not in simulated_removed
+                ]
+                if dry_run
+                else []
+            )
+            self._enforce_total_cap(
+                report,
+                today,
+                max_total,
+                dry_run,
+                simulated_removed=simulated_removed,
+                extra_files=extra_files,
+            )
 
-        if not dry_run:
-            self._prune_empty_dirs()
+            if not dry_run:
+                self._prune_empty_dirs()
         report.finished_at = datetime.now(UTC)
         return report
 
@@ -248,29 +355,51 @@ class LogCleanupService:
                 continue
             if item.size <= self.static_error_rotate_bytes:
                 continue
-            report.rotated_static_files += 1
-            report.deleted_bytes += item.size
             if report.dry_run:
+                report.rotated_static_files += 1
                 continue
+
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             stem = item.path.name[:-4] or "static"
-            target = item.path.with_name(f"{stem}-{timestamp}.log.gz")
+            target = item.path.with_name(f"{stem}-{timestamp}-p{os.getpid()}.log.gz")
             counter = 1
             while target.exists():
-                target = item.path.with_name(f"{stem}-{timestamp}-{counter}.log.gz")
+                target = item.path.with_name(
+                    f"{stem}-{timestamp}-p{os.getpid()}-{counter}.log.gz"
+                )
                 counter += 1
-            tmp = target.with_name(f"{target.name}.tmp")
+            tmp: Path | None = None
+            replaced = False
             try:
-                with item.path.open("rb") as source, gzip.open(tmp, "wb") as sink:
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=item.path.parent, prefix=f"{target.name}.", suffix=".tmp"
+                )
+                tmp = Path(tmp_name)
+                with (
+                    _open_nofollow(item.path) as source,
+                    os.fdopen(fd, "wb") as raw,
+                    gzip.GzipFile(fileobj=raw, mode="wb") as sink,
+                ):
                     shutil.copyfileobj(source, sink, length=_COMPRESS_CHUNK_BYTES)
                 os.replace(tmp, target)
+                replaced = True
+                tmp = None
+                archive_size = target.stat().st_size
                 # 截断而不是 unlink：保持 Nginx 已打开的文件描述符继续可写。
-                with item.path.open("r+b") as handle:
+                with _open_nofollow(item.path, write=True) as handle:
                     handle.truncate(0)
+                report.rotated_static_files += 1
+                # 归档文件仍占用磁盘，只把「原文件大小 - 归档大小」计为实际释放。
+                report.deleted_bytes += max(0, item.size - archive_size)
             except Exception as exc:
                 report.errors.append(f"rotate {item.path}: {type(exc).__name__}: {exc}")
-                with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
+                if replaced:
+                    # 截断失败时不能留下本轮新归档，否则下一轮会重复归档。
+                    with contextlib.suppress(OSError):
+                        target.unlink(missing_ok=True)
+                if tmp is not None:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
 
     def _compress(
         self,
@@ -279,6 +408,9 @@ class LogCleanupService:
         today: str,
         compress_after_days: int,
         now_ts: float,
+        *,
+        simulated_removed: set[Path] | None = None,
+        simulated_compressed: list[_LogFile] | None = None,
     ) -> None:
         if compress_after_days < 1:
             return
@@ -289,23 +421,47 @@ class LogCleanupService:
                 continue
             if item.age_days(now_ts) < compress_after_days:
                 continue
-            report.compressed_files += 1
-            report.compressed_bytes += item.size
             if report.dry_run:
+                report.compressed_files += 1
+                report.compressed_bytes += item.size
+                if simulated_removed is not None:
+                    simulated_removed.add(item.path)
+                if simulated_compressed is not None:
+                    target = item.path.with_name(f"{item.path.name}.gz")
+                    simulated_compressed.append(
+                        _LogFile(
+                            path=target,
+                            size=item.size,
+                            mtime=item.mtime,
+                            name=target.name,
+                        )
+                    )
                 continue
             target = item.path.with_name(f"{item.path.name}.gz")
-            tmp = target.with_name(f"{target.name}.tmp")
+            tmp: Path | None = None
             try:
-                with item.path.open("rb") as source, gzip.open(tmp, "wb") as sink:
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=target.parent, prefix=f"{target.name}.", suffix=".tmp"
+                )
+                tmp = Path(tmp_name)
+                with (
+                    _open_nofollow(item.path) as source,
+                    os.fdopen(fd, "wb") as raw,
+                    gzip.GzipFile(fileobj=raw, mode="wb") as sink,
+                ):
                     shutil.copyfileobj(source, sink, length=_COMPRESS_CHUNK_BYTES)
                 os.replace(tmp, target)
+                tmp = None
                 # 保留原 mtime，后续按保留期判断仍以原始日志时间为准。
                 os.utime(target, (item.mtime, item.mtime))
                 item.path.unlink(missing_ok=True)
+                report.compressed_files += 1
+                report.compressed_bytes += item.size
             except Exception as exc:
                 report.errors.append(f"compress {item.path}: {type(exc).__name__}: {exc}")
-                with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
+                if tmp is not None:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
 
     def _expire(
         self,
@@ -314,24 +470,30 @@ class LogCleanupService:
         today: str,
         retention_days: int,
         now_ts: float,
+        *,
+        simulated_removed: set[Path] | None = None,
     ) -> None:
         for item in files:
-            if not item.path.exists():
+            # dry-run 的压缩产物只存在于模拟列表，尚未真正落盘。
+            if not report.dry_run and not item.path.exists():
                 continue
             if self._is_active(item, today, now_ts):
                 continue
             if item.age_days(now_ts) < retention_days:
                 continue
-            report.deleted_files += 1
-            report.deleted_bytes += item.size
             if report.dry_run:
+                report.deleted_files += 1
+                report.deleted_bytes += item.size
+                if simulated_removed is not None:
+                    simulated_removed.add(item.path)
                 continue
             try:
                 item.path.unlink(missing_ok=True)
             except OSError as exc:
-                report.deleted_files -= 1
-                report.deleted_bytes -= item.size
                 report.errors.append(f"delete {item.path}: {type(exc).__name__}: {exc}")
+                continue
+            report.deleted_files += 1
+            report.deleted_bytes += item.size
 
     def _enforce_total_cap(
         self,
@@ -339,12 +501,18 @@ class LogCleanupService:
         today: str,
         max_total_mb: int,
         dry_run: bool,
+        *,
+        simulated_removed: set[Path] | None = None,
+        extra_files: list[_LogFile] | None = None,
     ) -> None:
         if max_total_mb <= 0:
             return
         limit_bytes = max_total_mb * 1024 * 1024
         target_bytes = int(limit_bytes * 0.9)
-        files = self._scan_files()
+        removed = simulated_removed if simulated_removed is not None else set()
+        files = [item for item in self._scan_files() if item.path not in removed]
+        if extra_files:
+            files.extend(item for item in extra_files if item.path not in removed)
         total = sum(item.size for item in files)
         if total <= limit_bytes:
             return
@@ -359,18 +527,22 @@ class LogCleanupService:
         for item in candidates:
             if total <= target_bytes:
                 break
-            report.deleted_files += 1
-            report.deleted_bytes += item.size
-            total -= item.size
             if dry_run:
+                report.deleted_files += 1
+                report.deleted_bytes += item.size
+                total -= item.size
+                removed.add(item.path)
                 continue
             try:
                 item.path.unlink(missing_ok=True)
             except OSError as exc:
-                report.deleted_files -= 1
-                report.deleted_bytes -= item.size
-                total += item.size
-                report.errors.append(f"cap-delete {item.path}: {type(exc).__name__}: {exc}")
+                report.errors.append(
+                    f"cap-delete {item.path}: {type(exc).__name__}: {exc}"
+                )
+                continue
+            report.deleted_files += 1
+            report.deleted_bytes += item.size
+            total -= item.size
 
     def _prune_empty_dirs(self) -> None:
         root = self._root()
@@ -389,4 +561,8 @@ class LogCleanupService:
                 continue
 
 
-__all__ = ("LogCleanupReport", "LogCleanupService")
+__all__ = (
+    "LOG_CLEANUP_LOCK_NAME",
+    "LogCleanupReport",
+    "LogCleanupService",
+)

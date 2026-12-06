@@ -68,11 +68,15 @@ def _redact_text(text: str) -> str:
     redacted = text
     secrets = current_secret_values_var.get()
     if secrets:
-        for secret in sorted((item for item in secrets if item), key=len, reverse=True):
+        # 过短的值（"1" / "0" / "ok" 等）替换会破坏正常文本与 JSON 结构。
+        candidates = (str(item) for item in secrets if item)
+        for secret in sorted(
+            (item for item in candidates if len(item) >= 4), key=len, reverse=True
+        ):
             redacted = redacted.replace(secret, MASK)
-    for url in _URL_PATTERN.findall(redacted):
-        redacted = redacted.replace(url, mask_url_credentials(url))
-    return redacted
+    return _URL_PATTERN.sub(
+        lambda match: mask_url_credentials(match.group(0)), redacted
+    )
 
 
 class _BaseFormatter(logging.Formatter):
@@ -221,11 +225,11 @@ class DailySizeAwareFileHandler(logging.Handler):
         return str(self._current_path) if self._current_path is not None else None
 
     # -- 打开/切换 ------------------------------------------------------ #
-    def _open_stream(self, date_str: str) -> None:
+    def _open_stream(self, date_str: str, *, min_part: int = 0) -> None:
         self._close_stream()
         directory = self._service_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        part = 0
+        part = max(0, int(min_part))
         while True:
             path = self._build_path(date_str, part)
             try:
@@ -279,9 +283,9 @@ class DailySizeAwareFileHandler(logging.Handler):
                 or self._bytes + len(data) > self.max_bytes
             ):
                 if self._stream is not None and self._current_date == date_str:
-                    self._part += 1
-                    self._close_stream()
-                self._open_stream(date_str)
+                    self._open_stream(date_str, min_part=self._part + 1)
+                else:
+                    self._open_stream(date_str)
             assert self._stream is not None
             self._stream.write(message)
             self._stream.flush()
@@ -290,8 +294,13 @@ class DailySizeAwareFileHandler(logging.Handler):
             self._fail_safe(exc)
 
     def close(self) -> None:
-        self._close_stream()
-        super().close()
+        # 与 Handler.handle() 使用同一把锁，避免热重载/退出时关闭正在 emit 的 stream。
+        self.acquire()
+        try:
+            self._close_stream()
+            super().close()
+        finally:
+            self.release()
 
 
 def resolve_log_service_name() -> str:

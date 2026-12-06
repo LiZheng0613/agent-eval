@@ -387,9 +387,9 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
     for mount_path, mount in volume_mounts.items():
         volume = volumes[mount["name"]]
         if mount_path == "/var/log/nginx":
-            # 统一日志目录：frontend 使用 log-data PVC 的 frontend 子路径。
-            assert mount.get("subPath") == "frontend"
-            assert volume["persistentVolumeClaim"]["claimName"] == "log-data"
+            # frontend 使用独立 PVC（fsGroup 101），不再共享后端 log-data / subPath。
+            assert "subPath" not in mount
+            assert volume["persistentVolumeClaim"]["claimName"] == "frontend-log-data"
         else:
             assert "emptyDir" in volume, mount["name"]
 
@@ -406,6 +406,44 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
     # /var/log/nginx 不再使用 tmpfs，改为宿主机统一日志目录挂载。
     assert "/var/log/nginx:size=32m,mode=1777" not in prod
     assert "${LOG_HOST_DIR:-./logs}/frontend:/var/log/nginx" in prod
+
+
+async def test_shared_log_volume_uses_consistent_fsgroup() -> None:
+    """共享 log-data 的 Pod 必须统一 fsGroup 10001；frontend 单独使用自己的卷。"""
+    documents = _load_k8s_documents()
+    checked_backend = 0
+    frontend = None
+    for document in documents:
+        if document.get("kind") not in {"Deployment", "Job", "StatefulSet"}:
+            continue
+        pod_spec = document["spec"]["template"]["spec"]
+        volumes = pod_spec.get("volumes") or []
+        claim_names = {
+            volume.get("persistentVolumeClaim", {}).get("claimName")
+            for volume in volumes
+        }
+        if document["metadata"]["name"] == "frontend":
+            frontend = (pod_spec, claim_names)
+        if "log-data" in claim_names:
+            checked_backend += 1
+            assert pod_spec["securityContext"]["fsGroup"] == 10001, document[
+                "metadata"
+            ]["name"]
+
+    assert checked_backend >= 4
+    assert frontend is not None
+    frontend_pod_spec, frontend_claims = frontend
+    assert frontend_pod_spec["securityContext"]["fsGroup"] == 101
+    assert "frontend-log-data" in frontend_claims
+    assert "log-data" not in frontend_claims
+
+    pvc = (_REPO_ROOT / "deploy" / "k8s" / "base" / "pvc.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "name: frontend-log-data" in pvc
+    frontend_pvc = pvc.split("name: frontend-log-data", 1)[1]
+    assert "storage: 5Gi" in frontend_pvc
+    assert "ReadWriteOnce" in frontend_pvc
 
 
 async def test_container_images_and_python_baseline_are_upgraded() -> None:

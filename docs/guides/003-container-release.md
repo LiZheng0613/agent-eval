@@ -124,7 +124,9 @@ python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(18))
 ### 3.1 统一日志目录与排障
 
 `release.sh deploy|rollback` 会自动创建并授权 `${LOG_HOST_DIR:-./logs}/{api,worker-qa,worker-dev,cron,init-db,frontend}`：
-后端子目录归属 `10001:10001`，`frontend/` 为 `0777`（跨 UID 清理，不能加 sticky bit）。目录结构：
+后端子目录归属 `10001:10001`，`frontend/` 为 `0777`（跨 UID 清理，不能加 sticky bit），
+并预创建 `frontend/error.log` 且设为 `0666`，确保 cron（UID `10001`）可对 Nginx（UID `101`）
+创建的静态日志执行归档后原地截断。目录结构：
 
 ```text
 logs/
@@ -139,9 +141,9 @@ logs/
 常用排障命令：
 
 ```bash
-# 按请求 ID / 执行 ID 检索（JSON 单行日志）
-grep -h '"request_id":"a1b2c3d4"' logs/*/*.log
-grep -h '"execution_id":1024' logs/worker-*/*.log
+# 按请求 ID / 执行 ID 检索（JSON 单行日志；json.dumps 默认在冒号后留空格）
+grep -h '"request_id": "a1b2c3d4"' logs/*/*.log
+grep -h '"execution_id": 1024' logs/worker-*/*.log
 
 # 只看异常分流文件
 tail -f logs/api/api-error-*.log
@@ -151,9 +153,17 @@ docker compose exec -T api python -m billing_qa.ops_cli cleanup-logs --dry-run -
 docker compose exec -T api python -m billing_qa.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
 ```
 
-手动执行 `docker compose up` 而未走 `release.sh` 时，请先执行一次
-`mkdir -p logs/{api,worker-qa,worker-dev,cron,init-db,frontend} && chmod 0777 logs/frontend`
-（后端目录需对 UID `10001` 可写）。
+手动执行 `docker compose up` 而未走 `release.sh` 时，请先执行一次：
+
+```bash
+mkdir -p logs/{api,worker-qa,worker-dev,cron,init-db,frontend}
+chmod 0777 logs/frontend
+touch logs/frontend/error.log
+chmod 0666 logs/frontend/error.log
+```
+
+（后端目录需对 UID `10001` 可写；`frontend/error.log` 需对 Nginx `101` 与 cron `10001` 同时可读写。
+frontend 镜像的 `/docker-entrypoint.d/05-log-perms.sh` 也会在容器启动时兜底创建该文件并设为 `0666`。）
 
 ---
 

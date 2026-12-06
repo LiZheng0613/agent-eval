@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from billing_qa.core.audit import record_cleanup_audit, write_audit
@@ -13,13 +14,17 @@ from billing_qa.core.authz import require_platform_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
+from billing_qa.core.exceptions import ConflictError
 from billing_qa.core.logging import active_log_paths, resolve_log_service_name
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
 from billing_qa.services.maintenance.cleanup import normalize_categories
 from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
-from billing_qa.services.maintenance.log_cleanup import LogCleanupService
+from billing_qa.services.maintenance.log_cleanup import (
+    LOG_CLEANUP_LOCK_NAME,
+    LogCleanupService,
+)
 from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
@@ -42,9 +47,9 @@ class DrainOldResponse(BaseModel):
 
 class LogCleanupRequest(BaseModel):
     dry_run: bool = False
-    retention_days: int | None = None
-    compress_after_days: int | None = None
-    max_total_mb: int | None = None
+    retention_days: int | None = Field(default=None, ge=1)
+    compress_after_days: int | None = Field(default=None, ge=0)
+    max_total_mb: int | None = Field(default=None, ge=0)
 
 
 def _worker_out(raw: dict[str, str]) -> dict:
@@ -280,13 +285,24 @@ async def cleanup_logs(
 ) -> dict:
     request = payload or LogCleanupRequest()
     service = LogCleanupService()
-    report = await asyncio.to_thread(
-        service.run,
-        dry_run=request.dry_run,
-        retention_days=request.retention_days,
-        compress_after_days=request.compress_after_days,
-        max_total_mb=request.max_total_mb,
+    token = uuid.uuid4().hex
+    acquired = await control_store.acquire_lock(
+        LOG_CLEANUP_LOCK_NAME,
+        token,
+        max(60.0, float(settings.log_cleanup_interval_seconds) * 3),
     )
+    if not acquired:
+        raise ConflictError("日志清理任务正在执行，请稍后重试")
+    try:
+        report = await asyncio.to_thread(
+            service.run,
+            dry_run=request.dry_run,
+            retention_days=request.retention_days,
+            compress_after_days=request.compress_after_days,
+            max_total_mb=request.max_total_mb,
+        )
+    finally:
+        await control_store.release_lock(LOG_CLEANUP_LOCK_NAME, token)
     result = report.to_dict()
     async with open_bypass_session() as db:
         write_audit(

@@ -123,9 +123,12 @@ ensure_log_dirs() {
             chmod 0777 "${LOG_HOST_PATH}/${dir}" 2>/dev/null || true
         fi
     done
-    # 前端 Nginx 以 UID 101 运行，cron（10001）需要跨 UID 清理：0777，不能加 sticky bit。
+    # 前端 Nginx 以 UID 101 运行，cron（10001）需要跨 UID 归档并原地截断 error.log：
+    # 目录 0777（不能加 sticky bit），error.log 文件 0666。
     mkdir -p "${LOG_HOST_PATH}/frontend"
     chmod 0777 "${LOG_HOST_PATH}/frontend" 2>/dev/null || true
+    touch "${LOG_HOST_PATH}/frontend/error.log" 2>/dev/null || true
+    chmod 0666 "${LOG_HOST_PATH}/frontend/error.log" 2>/dev/null || true
     echo "[INFO] 统一日志目录已就绪: ${LOG_HOST_PATH}"
 }
 

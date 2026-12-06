@@ -45,6 +45,8 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
 # 默认上游；生产由 release.sh 挂载覆盖并 reload 实现蓝绿切换
 COPY nginx/upstream_api.inc /etc/nginx/upstreams/api_upstream.inc
+# 统一日志目录权限：创建 error.log 并放开为 0666，供 cron（10001）跨 UID 截断。
+COPY --chmod=0755 nginx/05-log-perms.sh /docker-entrypoint.d/05-log-perms.sh
 
 EXPOSE 8080
 

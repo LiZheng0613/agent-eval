@@ -36,9 +36,9 @@ server {
     server_tokens off;
     client_max_body_size 25m;
 
-    # 双写：宿主机统一目录按天落盘 + stdout/stderr 兼容 docker logs。
+    # 访问日志仅写宿主机统一目录（unprivileged Nginx 写 /dev/stdout 可能被拒绝），
+    # 错误日志仍保留 stderr 以兼容 docker logs / K8s 采集。
     access_log /var/log/nginx/access-$logdate.log ws_safe;
-    access_log /dev/stdout ws_safe;
     error_log  /var/log/nginx/error.log warn;
     error_log  stderr warn;
 
@@ -119,7 +119,6 @@ server {
         proxy_buffering off;
         # WS 握手查询串不入日志（见 http 级 map $loggable_uri）
         access_log /var/log/nginx/access-$logdate.log ws_safe;
-        access_log /dev/stdout ws_safe;
     }
 
     # MCP Streamable HTTP 端点（精确匹配 /mcp 与 /mcp/ 前缀，支持 SSE 长连接）

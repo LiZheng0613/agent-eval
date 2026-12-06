@@ -22,6 +22,7 @@ from billing_qa.core.context import (
     task_id_var,
     worker_id_var,
 )
+from billing_qa.core.exceptions import ConflictError
 from billing_qa.core.logging import (
     ContextInjectionFilter,
     DailySizeAwareFileHandler,
@@ -33,7 +34,12 @@ from billing_qa.core.logging import (
 )
 from billing_qa.main import app
 from billing_qa.ops_cli import main as ops_cli_main
-from billing_qa.services.maintenance.log_cleanup import LogCleanupService
+from billing_qa.services.maintenance import log_cleanup as log_cleanup_module
+from billing_qa.services.maintenance.log_cleanup import (
+    _LOCK_FILE_NAME,
+    LogCleanupService,
+    _exclusive_cleanup_lock,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _TODAY = date.today().strftime("%Y-%m-%d")
@@ -145,6 +151,32 @@ def test_size_and_date_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert all(item.name.startswith("unit-") for item in logged)
 
 
+def test_size_rotation_does_not_append_to_previous_part(tmp_path: Path) -> None:
+    """当前分片未满但下一条会超限时，必须新开 part，而不是回到 part=0。"""
+    handler = DailySizeAwareFileHandler(
+        tmp_path,
+        service="sizeedge",
+        instance="inst",
+        max_bytes=1024,
+        formatter=logging.Formatter("%(message)s"),
+    )
+    logger = logging.getLogger("billing_qa.tests.rotation.edge")
+    logger.handlers = [handler]
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG)
+    try:
+        logger.info("%s", "x" * 1000)
+        logger.info("%s", "y" * 100)
+    finally:
+        handler.close()
+        logger.handlers = []
+
+    logged = _log_files(tmp_path, "sizeedge-*.log")
+    assert len(logged) == 2, f"应切到 .1.log，而不是追加回 part=0: {logged}"
+    assert any(item.name.endswith(".1.log") for item in logged)
+    assert all(item.stat().st_size <= 1024 for item in logged)
+
+
 def test_two_instances_never_share_file(tmp_path: Path) -> None:
     handlers = [
         DailySizeAwareFileHandler(
@@ -215,6 +247,73 @@ def test_secret_and_url_credentials_are_redacted() -> None:
     assert "***" in text
 
 
+def test_short_secret_values_and_repeated_urls_are_redacted_safely() -> None:
+    token = current_secret_values_var.set(frozenset({"1", "0", "ok", "long-secret"}))
+    try:
+        record = logging.LogRecord(
+            "billing_qa.tests.redact.short",
+            logging.INFO,
+            __file__,
+            1,
+            "flag=1 zero=0 status=ok password=long-secret "
+            "url=http://user:plain@db:5432/x?token=abc123 "
+            "again=http://user:plain@db:5432/x?token=abc123",
+            (),
+            None,
+        )
+        SecretRedactionFilter().filter(record)
+        text = TextFormatter().format(record)
+    finally:
+        current_secret_values_var.reset(token)
+    # 短值不应被替换成 ***，否则会破坏正常文本/JSON 字段。
+    assert "flag=1 zero=0 status=ok" in text
+    assert "long-secret" not in text
+    assert "plain" not in text
+    assert "abc123" not in text
+    assert text.count("http://user:***@db:5432/x?token=") == 2
+    assert text.count("token=%2A%2A%2A") == 2
+
+
+async def test_unhandled_error_keeps_validated_request_id() -> None:
+    """500 响应头/响应体/日志都必须使用已校验的 request_id。"""
+    from fastapi import FastAPI
+
+    from billing_qa.main import request_id_middleware, unhandled_error_handler
+
+    probe = FastAPI()
+    probe.middleware("http")(request_id_middleware)
+    probe.add_exception_handler(Exception, unhandled_error_handler)
+
+    @probe.get("/__test_unhandled_boom")
+    def _boom() -> None:
+        raise RuntimeError("boom")
+
+    transport = httpx.ASGITransport(app=probe, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        no_header = await client.get("/__test_unhandled_boom")
+        valid = await client.get(
+            "/__test_unhandled_boom", headers={"X-Request-ID": "incoming-123"}
+        )
+        invalid = await client.get(
+            "/__test_unhandled_boom", headers={"X-Request-ID": "bad id!"}
+        )
+
+    generated = no_header.headers["X-Request-ID"]
+    assert no_header.status_code == 500
+    assert re.fullmatch(r"[A-Za-z0-9._-]{1,64}", generated)
+    assert no_header.json()["request_id"] == generated
+
+    assert valid.status_code == 500
+    assert valid.headers["X-Request-ID"] == "incoming-123"
+    assert valid.json()["request_id"] == "incoming-123"
+
+    assert invalid.status_code == 500
+    sanitized = invalid.headers["X-Request-ID"]
+    assert sanitized != "bad id!"
+    assert re.fullmatch(r"[A-Za-z0-9._-]{1,64}", sanitized)
+    assert invalid.json()["request_id"] == sanitized
+
+
 async def test_request_id_header_roundtrip_and_validation() -> None:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -251,6 +350,7 @@ def test_cleanup_active_protection_and_compression(tmp_path: Path) -> None:
     assert not old.exists()
     archived = old.with_name(old.name + ".gz")
     assert archived.exists()
+    assert not list(root.rglob("*.tmp")), "临时压缩文件必须清理"
     mtime_delta = abs(archived.stat().st_mtime - (datetime.now().timestamp() - 4 * 86400))
     assert mtime_delta < 120, "压缩归档应保留原 mtime"
 
@@ -297,6 +397,73 @@ def test_cleanup_static_error_rotation_and_dry_run(tmp_path: Path) -> None:
     assert archives
     with gzip.open(archives[0], "rb") as handle:
         assert handle.read() == b"x" * 256
+
+
+def test_cleanup_static_rotation_permission_denied_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "logs"
+    error_log = _write_log(root / "frontend" / "error.log", size=256, age_days=10)
+    # 模拟 cron（10001）对 Nginx（101）创建的 0644 文件无写权限。
+    os.chmod(error_log, 0o444)
+    real_open = log_cleanup_module._open_nofollow
+
+    def fake_open(path: Path, *, write: bool = False):
+        if write and Path(path).resolve() == error_log.resolve():
+            raise PermissionError("Permission denied")
+        return real_open(path, write=write)
+
+    monkeypatch.setattr(log_cleanup_module, "_open_nofollow", fake_open)
+    try:
+        report = LogCleanupService(
+            root, static_error_rotate_bytes=32
+        ).run(dry_run=False, compress_after_days=1, retention_days=14, max_total_mb=0)
+    finally:
+        os.chmod(error_log, 0o644)
+
+    assert report.errors
+    assert report.rotated_static_files == 0
+    assert report.deleted_bytes == 0
+    assert error_log.exists() and error_log.stat().st_size == 256
+    assert not list((root / "frontend").glob("error-*.log.gz"))
+
+
+def test_cleanup_dry_run_counts_match_apply(tmp_path: Path) -> None:
+    root = tmp_path / "logs"
+    first = _write_log(
+        root / "api" / "api-2020-01-01-h-p1.log", size=600_000, age_days=5
+    )
+    second = _write_log(
+        root / "api" / "api-2020-01-02-h-p1.log", size=600_000, age_days=5
+    )
+    service = LogCleanupService(root)
+
+    preview = service.run(
+        dry_run=True, compress_after_days=0, retention_days=1, max_total_mb=1
+    )
+    assert preview.scanned_files == 2
+    assert preview.deleted_files == 2
+    assert preview.deleted_bytes == 1_200_000
+    assert preview.deleted_files <= preview.scanned_files
+    assert preview.deleted_bytes <= preview.scanned_bytes
+
+    applied = service.run(
+        dry_run=False, compress_after_days=0, retention_days=1, max_total_mb=1
+    )
+    assert applied.deleted_files == preview.deleted_files
+    assert applied.deleted_bytes == preview.deleted_bytes
+    assert not first.exists() and not second.exists()
+
+
+def test_cleanup_lock_rejects_concurrent_apply(tmp_path: Path) -> None:
+    root = tmp_path / "logs"
+    root.mkdir(parents=True)
+    service = LogCleanupService(root)
+    with _exclusive_cleanup_lock(root / _LOCK_FILE_NAME), pytest.raises(ConflictError):
+        service.run(dry_run=False, retention_days=1, max_total_mb=0)
+    # dry-run 不需要跨进程互斥，锁被占用时仍应可执行。
+    preview = service.run(dry_run=True, retention_days=1, max_total_mb=0)
+    assert preview.dry_run is True
 
 
 def test_cleanup_dry_run_does_not_modify_disk(tmp_path: Path) -> None:
@@ -347,6 +514,7 @@ async def test_ops_log_endpoints_require_platform_permissions(
 ) -> None:
     from test_rbac_and_onboarding import _login, _make_user
 
+    from billing_qa.core.control_store import control_store
     from billing_qa.db.session import open_bypass_session
     from billing_qa.services.auth.seed import sync_auth_seed
 
@@ -386,6 +554,18 @@ async def test_ops_log_endpoints_require_platform_permissions(
                 json={"dry_run": True},
             )
             health = await client.get("/ops/health", headers=admin_headers)
+            lock_token = uuid.uuid4().hex
+            assert await control_store.acquire_lock(
+                "cron:log-cleanup", lock_token, 60
+            )
+            try:
+                busy = await client.post(
+                    "/ops/logs/cleanup",
+                    headers=admin_headers,
+                    json={"dry_run": True},
+                )
+            finally:
+                await control_store.release_lock("cron:log-cleanup", lock_token)
         assert member_token
         assert denied_stats.status_code == 403
         assert denied_cleanup.status_code == 403
@@ -393,6 +573,7 @@ async def test_ops_log_endpoints_require_platform_permissions(
         assert stats.json()["total_files"] >= 1
         assert cleanup.status_code == 200, cleanup.text
         assert cleanup.json()["dry_run"] is True
+        assert busy.status_code == 409, busy.text
         assert health.status_code == 200
         assert health.json()["log_dir"] == str(root)
         assert health.json()["log_files"] >= 0
@@ -408,8 +589,20 @@ def test_deploy_templates_include_unified_logging() -> None:
     assert "map $time_iso8601 $logdate" in nginx
     assert "open_log_file_cache" in nginx
     assert "access-$logdate.log" in nginx
-    assert "access_log /dev/stdout ws_safe;" in nginx
+    assert "access_log /dev/stdout" not in nginx
+    assert "access_log /var/log/nginx/access-$logdate.log ws_safe;" in nginx
     assert "error_log  /var/log/nginx/error.log warn;" in nginx
+    assert "error_log  stderr warn;" in nginx
+
+    frontend_dockerfile = (
+        _REPO_ROOT / "frontend" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert "05-log-perms.sh" in frontend_dockerfile
+    log_perms = (
+        _REPO_ROOT / "frontend" / "nginx" / "05-log-perms.sh"
+    ).read_text(encoding="utf-8")
+    assert "chmod 0666" in log_perms
+    assert "error.log" in log_perms
 
     compose = (_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     prod = (
@@ -432,6 +625,7 @@ def test_deploy_templates_include_unified_logging() -> None:
         encoding="utf-8"
     )
     assert "name: log-data" in pvc
+    assert "name: frontend-log-data" in pvc
 
     release = (_REPO_ROOT / "deploy" / "scripts" / "release.sh").read_text(
         encoding="utf-8"
@@ -440,3 +634,4 @@ def test_deploy_templates_include_unified_logging() -> None:
     assert 'LOG_SERVICE_NAME=api' in release
     assert 'LOG_SERVICE_NAME="${service_name}"' in release
     assert "${LOG_HOST_PATH}:/data/logs" in release
+    assert 'chmod 0666 "${LOG_HOST_PATH}/frontend/error.log"' in release
