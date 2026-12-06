@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from billing_qa.core.audit import record_cleanup_audit
+from billing_qa.core.audit import record_cleanup_audit, write_audit
 from billing_qa.core.authz import require_platform_permission
 from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser
 from billing_qa.core.control_store import control_store
+from billing_qa.core.exceptions import ConflictError
+from billing_qa.core.logging import active_log_paths, resolve_log_service_name
 from billing_qa.db.session import open_bypass_session
 from billing_qa.models.workspace import AgentDomain, Project
 from billing_qa.schemas.maintenance import CleanupRunRequest
 from billing_qa.services.maintenance.cleanup import normalize_categories
 from billing_qa.services.maintenance.dispatcher import submit_manual_cleanup
+from billing_qa.services.maintenance.log_cleanup import (
+    LOG_CLEANUP_LOCK_NAME,
+    LogCleanupService,
+)
 from billing_qa.services.maintenance.retention import RetentionPolicy
 from billing_qa.services.storage.trace_store import TraceStorageError, trace_store
 
@@ -34,6 +43,13 @@ class DrainResponse(BaseModel):
 class DrainOldResponse(BaseModel):
     keep_version: str
     drained: list[str]
+
+
+class LogCleanupRequest(BaseModel):
+    dry_run: bool = False
+    retention_days: int | None = Field(default=None, ge=1)
+    compress_after_days: int | None = Field(default=None, ge=0)
+    max_total_mb: int | None = Field(default=None, ge=0)
 
 
 def _worker_out(raw: dict[str, str]) -> dict:
@@ -230,6 +246,7 @@ async def platform_health(
         db_ok = False
         db_error = f"{type(exc).__name__}"
     redis_ok = await control_store.ping()
+    log_paths = active_log_paths()
     return {
         "status": "ok" if db_ok else "degraded",
         "app": app_settings.app_name,
@@ -242,9 +259,65 @@ async def platform_health(
         "redis_mode": "redis" if control_store.using_redis else "local",
         "inline_worker": app_settings.inline_worker_enabled,
         "logger": logging.getLevelName(get_logger("billing_qa").level),
+        "log_dir": app_settings.log_dir,
+        "log_service": resolve_log_service_name(),
+        "log_level": app_settings.log_level,
+        "log_files": len(log_paths),
+        "active_log_paths": log_paths,
         "event_bus": {"remote_enabled": event_bus.remote_enabled},
         "cache": read_cache.stats_snapshot(),
     }
+
+
+@router.get("/logs/stats", summary="统一日志目录统计（仅平台级 ops:platform:read）")
+async def log_stats(
+    user: CurrentUser = Depends(require_platform_permission("ops:platform:read")),
+) -> dict:
+    stats = await asyncio.to_thread(LogCleanupService().collect_stats)
+    stats["active_log_paths"] = active_log_paths()
+    return stats
+
+
+@router.post("/logs/cleanup", summary="手动触发日志清理（仅平台级 ops:cleanup）")
+async def cleanup_logs(
+    payload: LogCleanupRequest | None = None,
+    user: CurrentUser = Depends(require_platform_permission("ops:cleanup")),
+) -> dict:
+    request = payload or LogCleanupRequest()
+    service = LogCleanupService()
+    token = uuid.uuid4().hex
+    acquired = await control_store.acquire_lock(
+        LOG_CLEANUP_LOCK_NAME,
+        token,
+        max(60.0, float(settings.log_cleanup_interval_seconds) * 3),
+    )
+    if not acquired:
+        raise ConflictError("日志清理任务正在执行，请稍后重试")
+    try:
+        report = await asyncio.to_thread(
+            service.run,
+            dry_run=request.dry_run,
+            retention_days=request.retention_days,
+            compress_after_days=request.compress_after_days,
+            max_total_mb=request.max_total_mb,
+        )
+    finally:
+        await control_store.release_lock(LOG_CLEANUP_LOCK_NAME, token)
+    result = report.to_dict()
+    async with open_bypass_session() as db:
+        write_audit(
+            db,
+            project_id=None,
+            user=user,
+            action="ops.logs.cleanup",
+            resource="log",
+            resource_id=service.log_dir,
+            detail=result,
+            method="POST",
+            path="/ops/logs/cleanup",
+        )
+        await db.commit()
+    return result
 
 
 @router.get("/workers/health", summary="Worker 池健康摘要")

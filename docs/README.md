@@ -38,8 +38,8 @@ scope: Documentation / Architecture / Guides / Reference
 | :--- | :--- | :--- |
 | `GUIDE-001` | [`001-agent-integration.md`](guides/001-agent-integration.md) | 真实 Agent 报文对接：Basic / mTLS、多步前置鉴权链（`pre_hooks[]`）、双向 `CookieJar`/`cookies_template`、外部底座绑定、字段提取与联调步骤 |
 | `GUIDE-002` | [`002-answer-contract-operations.md`](guides/002-answer-contract-operations.md) | 答案契约判分操作手册：四道闸门、输入形态、Must/May/MustNot 包络与实战示例 |
-| `GUIDE-003` | [`003-container-release.md`](guides/003-container-release.md) | 容器化发布与运维指南：多阶段镜像构建、Compose 叠加编排、在线/离线交付、蓝绿升级与回滚 |
-| `GUIDE-004` | [`004-standalone-deployment.md`](guides/004-standalone-deployment.md) | 无 Docker 环境单机 Linux 部署备选方案（systemd + Nginx + 备份恢复） |
+| `GUIDE-003` | [`003-container-release.md`](guides/003-container-release.md) | 容器化发布与运维指南：多阶段镜像构建、Compose 叠加编排、在线/离线交付、蓝绿升级与回滚、统一日志目录与定时清理 |
+| `GUIDE-004` | [`004-standalone-deployment.md`](guides/004-standalone-deployment.md) | 无 Docker 环境单机 Linux 部署备选方案（systemd + Nginx + 备份恢复 + 统一日志落盘/清理） |
 | `GUIDE-005` | [`005-demo-dataset.md`](guides/005-demo-dataset.md) | 内置电信计费问账演示数据集：Mock 服务、环境绑定、用例清单与历史任务构造 |
 | `GUIDE-006` | [`006-telemetry-provider-custom-guide.md`](guides/006-telemetry-provider-custom-guide.md) | 外部运行底座 Trace 回填定制：`GENERIC_HTTP` 声明式字段字典、Python SPI 插件模板、安全红线与录制样本单测 |
 | `GUIDE-007` | [`007-notification-channel-custom-guide.md`](guides/007-notification-channel-custom-guide.md) | 外部通知通道与订阅规则定制：`GENERIC_WEBHOOK` 配置字典、Python SPI 插件/事件/条件模板、WS + MCP 集成规范与安全红线 |

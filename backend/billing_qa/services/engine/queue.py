@@ -31,6 +31,7 @@ from billing_qa.core.config import settings
 from billing_qa.core.context import (
     current_project_id_var,
     current_secret_values_var,
+    log_context,
     project_context,
 )
 from billing_qa.core.control_store import ControlStoreError, control_store
@@ -1346,6 +1347,18 @@ async def _acquire_task_qps_token(task_id: int | None) -> bool:
 
 
 async def _run_claimed_case(
+    claim: ClaimedCase, worker_id: str, stats: dict[str, int] | None = None
+) -> None:
+    """执行单条已抢占用例（绑定 worker/task/execution 日志上下文）。"""
+    with log_context(
+        worker_id=worker_id,
+        task_id=claim.task_id,
+        execution_id=claim.id,
+    ):
+        await _run_claimed_case_inner(claim, worker_id, stats)
+
+
+async def _run_claimed_case_inner(
     claim: ClaimedCase, worker_id: str, stats: dict[str, int] | None = None
 ) -> None:
     """执行单条已抢占用例：续租、硬超时、自动重试与终态收口。

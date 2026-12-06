@@ -115,8 +115,55 @@ python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(18))
 - `CACHE_ENABLED` / `CACHE_AUTHZ_TTL_SECONDS` / `CACHE_ASSET_TTL_SECONDS` / `CACHE_STATS_TTL_SECONDS`：精准只读缓存开关与 TTL；Valkey 断连自动 Fail-Open 回源 PG
 - `SLOT_LOSS_POLICY`：Valkey 可达但连续丢失并发槽位的策略（`WARN` 默认 / `YIELD` 严格限流）
 - `LOG_FORMAT=json`：容器生产默认单行结构化日志；`METRICS_ENABLED=true` 才挂载 `/metrics`（Nginx 已显式 403 阻断公网）
+- `LOG_HOST_DIR` / `LOG_DIR`：宿主机统一日志根目录与容器内挂载点（默认 `./logs` → `/data/logs`）；`LOG_DIR` 留空时仅输出 stdout
+- `LOG_LEVEL` / `LOG_FILE_MAX_BYTES` / `LOG_ERROR_SPLIT_ENABLED`：基础级别、单文件分片上限（默认 100MB）与 `WARNING+` 错误分流
+- `LOG_CLEANUP_ENABLED` / `LOG_RETENTION_DAYS` / `LOG_COMPRESS_AFTER_DAYS` / `LOG_MAX_TOTAL_MB` / `LOG_CLEANUP_INTERVAL_SECONDS`：Cron 日志清理策略（默认每小时巡检、次日 gzip、保留 14 天、总量上限 2GB）
 
 > **重要**：`SECRET_KEY` 同时用于 JWT 签发与环境/模型密钥 Fernet 加密。首次上线后请妥善保管并纳入密钥管理，随意变更会导致已落库的加密环境变量和模型 Key 无法解密。
+
+### 3.1 统一日志目录与排障
+
+`release.sh deploy|rollback` 会自动创建并授权 `${LOG_HOST_DIR:-./logs}/{api,worker-qa,worker-dev,cron,init-db,frontend}`：
+后端子目录归属 `10001:10001`，`frontend/` 为 `0777`（跨 UID 清理，不能加 sticky bit），
+并预创建 `frontend/error.log` 且设为 `0666`，确保 cron（UID `10001`）可对 Nginx（UID `101`）
+创建的静态日志执行归档后原地截断。目录结构：
+
+```text
+logs/
+├── api/            api-YYYY-MM-DD-<instance>-p<pid>[.<part>].log / api-error-*.log
+├── worker-qa/      worker-qa-*.log / worker-qa-error-*.log
+├── worker-dev/     worker-dev-*.log / worker-dev-error-*.log
+├── cron/           cron-*.log / cron-error-*.log
+├── init-db/        init-db-*.log
+└── frontend/       access-YYYY-MM-DD.log / error.log
+```
+
+常用排障命令：
+
+```bash
+# 按请求 ID / 执行 ID 检索（JSON 单行日志；json.dumps 默认在冒号后留空格）
+grep -h '"request_id": "a1b2c3d4"' logs/*/*.log
+grep -h '"execution_id": 1024' logs/worker-*/*.log
+
+# 只看异常分流文件
+tail -f logs/api/api-error-*.log
+
+# 预览 / 立即执行日志清理（不依赖 Redis）
+docker compose exec -T api python -m billing_qa.ops_cli cleanup-logs --dry-run --json
+docker compose exec -T api python -m billing_qa.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
+```
+
+手动执行 `docker compose up` 而未走 `release.sh` 时，请先执行一次：
+
+```bash
+mkdir -p logs/{api,worker-qa,worker-dev,cron,init-db,frontend}
+chmod 0777 logs/frontend
+touch logs/frontend/error.log
+chmod 0666 logs/frontend/error.log
+```
+
+（后端目录需对 UID `10001` 可写；`frontend/error.log` 需对 Nginx `101` 与 cron `10001` 同时可读写。
+frontend 镜像的 `/docker-entrypoint.d/05-log-perms.sh` 也会在容器启动时兜底创建该文件并设为 `0666`。）
 
 ---
 

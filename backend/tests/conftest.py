@@ -21,6 +21,8 @@ os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
 # 这里仅在测试进程显式放行回环网段与 localhost；SSRF 专项测试会显式清空放行并验证拦截。
 os.environ.setdefault("SSRF_ALLOWLIST_CIDRS", "127.0.0.0/8,::1/128")
 os.environ.setdefault("SSRF_ALLOWLIST_HOSTS", "localhost")
+# 测试默认仅输出 stdout，避免在仓库内产生 logs/；日志落盘专用测试会显式 reconfigure。
+os.environ.setdefault("LOG_DIR", "")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

@@ -104,6 +104,34 @@ IMAGE_PREFIX="${IMAGE_REGISTRY:-billing-qa}"
 RUNTIME_DATABASE_URL="${DATABASE_URL:-postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-batch_test}}"
 RUNTIME_REDIS_URL="${REDIS_URL:-redis://:${REDIS_PASSWORD:-}@redis:6379/1}"
 
+# 统一日志宿主机目录：支持相对路径（相对仓库根目录）转绝对路径，避免 docker run -v 报错。
+if [[ "${LOG_HOST_DIR:-./logs}" == /* ]]; then
+    LOG_HOST_PATH="${LOG_HOST_DIR:-./logs}"
+else
+    LOG_HOST_RELATIVE="${LOG_HOST_DIR:-./logs}"
+    LOG_HOST_RELATIVE="${LOG_HOST_RELATIVE#./}"
+    LOG_HOST_PATH="${ROOT_DIR}/${LOG_HOST_RELATIVE}"
+fi
+
+ensure_log_dirs() {
+    local dir
+    mkdir -p "${LOG_HOST_PATH}"
+    for dir in api worker-qa worker-dev cron init-db; do
+        mkdir -p "${LOG_HOST_PATH}/${dir}"
+        # 后端容器以 UID/GID 10001 运行；非 root 执行时退化为可写权限，避免启动失败。
+        if ! chown 10001:10001 "${LOG_HOST_PATH}/${dir}" 2>/dev/null; then
+            chmod 0777 "${LOG_HOST_PATH}/${dir}" 2>/dev/null || true
+        fi
+    done
+    # 前端 Nginx 以 UID 101 运行，cron（10001）需要跨 UID 归档并原地截断 error.log：
+    # 目录 0777（不能加 sticky bit），error.log 文件 0666。
+    mkdir -p "${LOG_HOST_PATH}/frontend"
+    chmod 0777 "${LOG_HOST_PATH}/frontend" 2>/dev/null || true
+    touch "${LOG_HOST_PATH}/frontend/error.log" 2>/dev/null || true
+    chmod 0666 "${LOG_HOST_PATH}/frontend/error.log" 2>/dev/null || true
+    echo "[INFO] 统一日志目录已就绪: ${LOG_HOST_PATH}"
+}
+
 COMPOSE_FILES=(-f "${ROOT_DIR}/docker-compose.yml")
 if [[ "${DEMO_MODE}" == "true" ]]; then
     COMPOSE_FILES+=(-f "${ROOT_DIR}/deploy/compose/docker-compose.demo.yml")
@@ -331,6 +359,8 @@ run_api_container() {
         -e APP_VERSION="${tag}" \
         -e DATABASE_URL="${RUNTIME_DATABASE_URL}" \
         -e REDIS_URL="${RUNTIME_REDIS_URL}" \
+        -e LOG_DIR=/data/logs \
+        -e LOG_SERVICE_NAME=api \
         -e POSTGRES_POOL_SIZE="${API_POSTGRES_POOL_SIZE:-${POSTGRES_POOL_SIZE:-8}}" \
         -e POSTGRES_MAX_OVERFLOW="${POSTGRES_MAX_OVERFLOW:--1}" \
         --read-only \
@@ -344,12 +374,14 @@ run_api_container() {
         --log-opt max-file=5 \
         --ulimit nofile=65535:65535 \
         -v "${TRACE_VOLUME}:/data/traces" \
+        -v "${LOG_HOST_PATH}:/data/logs" \
         "${IMAGE_PREFIX}/backend:${tag}" api
     wait_api_health "${container}"
 }
 
 run_worker_container() {
     local stage="$1" tag="$2" network="$3" container="$4"
+    local service_name="worker-$(printf '%s' "${stage}" | tr '[:upper:]' '[:lower:]')"
     docker run -d \
         --name "${container}" \
         --restart on-failure \
@@ -363,6 +395,8 @@ run_worker_container() {
         -e APP_VERSION="${tag}" \
         -e DATABASE_URL="${RUNTIME_DATABASE_URL}" \
         -e REDIS_URL="${RUNTIME_REDIS_URL}" \
+        -e LOG_DIR=/data/logs \
+        -e LOG_SERVICE_NAME="${service_name}" \
         -e POSTGRES_POOL_SIZE="${WORKER_POSTGRES_POOL_SIZE:-${POSTGRES_POOL_SIZE:-6}}" \
         -e POSTGRES_MAX_OVERFLOW="${POSTGRES_MAX_OVERFLOW:--1}" \
         --read-only \
@@ -381,6 +415,7 @@ run_worker_container() {
         --health-retries 3 \
         --health-start-period 20s \
         -v "${TRACE_VOLUME}:/data/traces" \
+        -v "${LOG_HOST_PATH}:/data/logs" \
         "${IMAGE_PREFIX}/backend:${tag}" worker
 }
 
@@ -503,6 +538,7 @@ case "${ACTION}" in
         fi
         echo "[INFO] ===== ${ACTION} 版本 ${CURRENT_VERSION} ====="
         preflight_check
+        ensure_log_dirs
         load_offline_bundle
 
         if [[ "${BUILD_LOCAL}" == "true" ]]; then

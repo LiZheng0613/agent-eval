@@ -24,6 +24,7 @@ import socket
 import uuid
 
 from billing_qa.core.config import settings
+from billing_qa.core.context import log_context
 from billing_qa.core.control_store import control_store
 from billing_qa.core.event_bus import event_bus
 from billing_qa.core.logging import get_logger, setup_logging
@@ -88,7 +89,8 @@ async def main() -> int:
         await verify_rls_runtime_role(engine)
         await control_store.connect()
         await event_bus.start()
-        await runner.run()
+        with log_context(worker_id=worker_id):
+            await runner.run()
         exit_code = int(runner.exit_code or 0)
         logger.info(
             "Worker %s 已排空并以 %d 退出（reason=%s）",

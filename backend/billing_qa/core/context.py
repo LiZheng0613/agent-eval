@@ -82,6 +82,15 @@ mcp_project_code_override_var: ContextVar[str | None] = ContextVar(
     "mcp_project_code_override", default=None
 )
 
+# 日志全链路上下文：由统一 Formatter / ContextInjectionFilter 自动注入。
+request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
+worker_id_var: ContextVar[str | None] = ContextVar("worker_id", default=None)
+execution_id_var: ContextVar[int | None] = ContextVar("execution_id", default=None)
+task_id_var: ContextVar[int | None] = ContextVar("task_id", default=None)
+
+#: ``log_context`` 的省略哨兵：区分「未传参」与「显式传入 None 以清空」。
+_UNSET = object()
+
 
 @contextmanager
 def project_context(
@@ -126,3 +135,38 @@ def user_context(user_id: int | None) -> Iterator[int | None]:
         yield user_id
     finally:
         current_user_id_var.reset(token)
+
+
+@contextmanager
+def log_context(
+    *,
+    request_id: str | object | None = _UNSET,
+    worker_id: str | object | None = _UNSET,
+    project_id: int | object | None = _UNSET,
+    domain_id: int | object | None = _UNSET,
+    execution_id: int | object | None = _UNSET,
+    task_id: int | object | None = _UNSET,
+) -> Iterator[None]:
+    """成对设置/复位日志链路上下文字段。
+
+    仅对显式传入的参数执行 ``set``，因此支持在 Worker 内按单条执行叠加
+    ``task_id`` / ``execution_id``，嵌套退出后外层 ``request_id`` / ``worker_id``
+    仍然保留。每个字段独立记录 token，最后按相反顺序精确复位。
+    """
+    tokens: list[tuple[ContextVar[object], Token]] = []
+    pairs: tuple[tuple[ContextVar[object], object], ...] = (
+        (request_id_var, request_id),
+        (worker_id_var, worker_id),
+        (current_project_id_var, project_id),
+        (current_domain_id_var, domain_id),
+        (execution_id_var, execution_id),
+        (task_id_var, task_id),
+    )
+    try:
+        for var, value in pairs:
+            if value is not _UNSET:
+                tokens.append((var, var.set(value)))  # type: ignore[arg-type]
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)

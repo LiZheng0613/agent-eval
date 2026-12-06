@@ -115,6 +115,16 @@ x-backend-env: &backend-env
   WORKER_MICRO_CACHE_TTL_SECONDS: ${WORKER_MICRO_CACHE_TTL_SECONDS:-5}
   SLOT_LOSS_POLICY: ${SLOT_LOSS_POLICY:-WARN}
   LOG_FORMAT: ${LOG_FORMAT:-json}
+  # ---------- 统一日志输出与定时清理 ----------
+  LOG_DIR: ${LOG_DIR:-/data/logs}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FILE_MAX_BYTES: ${LOG_FILE_MAX_BYTES:-104857600}
+  LOG_ERROR_SPLIT_ENABLED: ${LOG_ERROR_SPLIT_ENABLED:-true}
+  LOG_CLEANUP_ENABLED: ${LOG_CLEANUP_ENABLED:-true}
+  LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-14}
+  LOG_COMPRESS_AFTER_DAYS: ${LOG_COMPRESS_AFTER_DAYS:-1}
+  LOG_MAX_TOTAL_MB: ${LOG_MAX_TOTAL_MB:-2048}
+  LOG_CLEANUP_INTERVAL_SECONDS: ${LOG_CLEANUP_INTERVAL_SECONDS:-3600}
   METRICS_ENABLED: ${METRICS_ENABLED:-false}
 
 # 四角色共享的镜像、环境与卷；各服务仅覆盖 command / 角色 / 池类型。
@@ -148,6 +158,7 @@ x-backend-service: &backend-service
       hard: 65535
   volumes:
     - trace_data:/data/traces
+    - ${LOG_HOST_DIR:-./logs}:/data/logs
   networks:
     - internal
   logging: *default-logging
@@ -216,10 +227,13 @@ services:
     environment:
       <<: *backend-env
       WAIT_FOR_DB: "true"
+      LOG_SERVICE_NAME: init-db
       MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-billingqa}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
     depends_on:
       postgres:
         condition: service_healthy
+    volumes:
+      - ${LOG_HOST_DIR:-./logs}:/data/logs
     networks:
       - internal
     logging: *default-logging
@@ -235,6 +249,7 @@ services:
       AUTO_MIGRATE: "false"
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: api
+      LOG_SERVICE_NAME: api
       INLINE_WORKER_ENABLED: "false"
       POSTGRES_POOL_SIZE: ${API_POSTGRES_POOL_SIZE:-8}
     # R2 FINAL-32：与 Uvicorn --timeout-graceful-shutdown(45s) 对齐，留 15s 余量
@@ -263,6 +278,7 @@ services:
       AUTO_MIGRATE: "false"
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: worker
+      LOG_SERVICE_NAME: worker-qa
       WORKER_STAGE_FILTER: QA
       INLINE_WORKER_ENABLED: "false"
       POSTGRES_POOL_SIZE: ${WORKER_POSTGRES_POOL_SIZE:-6}
@@ -288,6 +304,7 @@ services:
       AUTO_MIGRATE: "false"
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: worker
+      LOG_SERVICE_NAME: worker-dev
       WORKER_STAGE_FILTER: DEV
       INLINE_WORKER_ENABLED: "false"
       POSTGRES_POOL_SIZE: ${WORKER_POSTGRES_POOL_SIZE:-6}
@@ -312,6 +329,7 @@ services:
       AUTO_MIGRATE: "false"
       DATABASE_URL: postgresql+asyncpg://${DB_APP_USER:-billingqa_app}:${DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-batch_test}
       APP_ROLE: cron
+      LOG_SERVICE_NAME: cron
       INLINE_WORKER_ENABLED: "false"
       POSTGRES_POOL_SIZE: ${CRON_POSTGRES_POOL_SIZE:-4}
     # R2 FINAL-32：Cron 收到 SIGTERM 后等待当前清理/派发批次收口（WP-08 已注册信号处理）
@@ -343,6 +361,8 @@ services:
     volumes:
       # 零停机发布时由 release.sh 原子改写 upstream 并 nginx -s reload
       - ./deploy/nginx/upstream_api.inc:/etc/nginx/upstreams/api_upstream.inc:ro
+      # 前端访问/错误日志按天写入宿主机统一日志目录
+      - ${LOG_HOST_DIR:-./logs}/frontend:/var/log/nginx
     depends_on:
       api:
         condition: service_healthy

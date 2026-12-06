@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -14,6 +13,7 @@ from billing_qa.core.config import settings
 from billing_qa.core.context import CurrentUser, current_project_id_var
 from billing_qa.core.control_store import control_store
 from billing_qa.core.exceptions import AppError, NotFoundError
+from billing_qa.core.logging import get_logger
 from billing_qa.core.permissions import SYSTEM_ADMIN_CODE
 from billing_qa.core.security import (
     create_access_token,
@@ -39,7 +39,7 @@ from billing_qa.schemas.auth import (
 from billing_qa.schemas.common import MessageResponse
 from billing_qa.services.auth.service import add_audit, authenticate, change_password
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["认证"])
 

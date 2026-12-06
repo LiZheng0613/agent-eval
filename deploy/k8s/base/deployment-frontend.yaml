@@ -86,6 +86,7 @@ spec:
         - name: nginx-run
           emptyDir: {}
         - name: nginx-log
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: frontend-log-data
         - name: tmp
           emptyDir: {}

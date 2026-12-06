@@ -68,8 +68,8 @@ RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation -e .
     sed -i 's/\r$//' /app/docker-entrypoint.sh && \
     chmod 0755 /app/docker-entrypoint.sh && \
     chown -R billingqa:billingqa /app /opt/venv && \
-    mkdir -p /data/traces && \
-    chown 10001:10001 /data/traces
+    mkdir -p /data/traces /data/logs && \
+    chown 10001:10001 /data/traces /data/logs
 
 USER billingqa
 

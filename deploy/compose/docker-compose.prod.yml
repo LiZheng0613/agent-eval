@@ -9,6 +9,8 @@ x-backend-hardening: &backend-hardening
   read_only: true
   volumes:
     - trace_data:/data/traces
+    # 显式补齐统一日志目录（YAML anchor 会整体覆盖 x-backend-service.volumes）
+    - ${LOG_HOST_DIR:-./logs}:/data/logs
   tmpfs:
     - /tmp:size=512m,mode=1777
   security_opt:
@@ -22,6 +24,8 @@ services:
     environment:
       APP_ENV: prod
       DEBUG: "false"
+    volumes:
+      - ${LOG_HOST_DIR:-./logs}:/data/logs
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -78,8 +82,12 @@ services:
       - /tmp:size=64m,mode=1777
       - /var/cache/nginx:size=64m,mode=1777
       - /etc/nginx/conf.d:size=4m,mode=1777
-      - /var/log/nginx:size=32m,mode=1777
       - /var/run:size=8m,mode=1777
+    volumes:
+      # 保留 base 的 upstream 热更新挂载（覆盖式 volumes 需显式重复声明）
+      - ./deploy/nginx/upstream_api.inc:/etc/nginx/upstreams/api_upstream.inc:ro
+      # Nginx 日志落宿主机统一目录（frontend 子目录由 release.sh 预创建为 0777）
+      - ${LOG_HOST_DIR:-./logs}/frontend:/var/log/nginx
     security_opt:
       - no-new-privileges:true
     cap_drop:

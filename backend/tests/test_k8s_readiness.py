@@ -372,7 +372,9 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
     container = pod_spec["containers"][0]
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
 
-    volume_mounts = {item["mountPath"]: item["name"] for item in container["volumeMounts"]}
+    volume_mounts = {
+        item["mountPath"]: item for item in container["volumeMounts"]
+    }
     for required in (
         "/etc/nginx/conf.d",
         "/var/cache/nginx",
@@ -382,8 +384,14 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
     ):
         assert required in volume_mounts, f"frontend 缺少可写挂载 {required}"
     volumes = {item["name"]: item for item in pod_spec["volumes"]}
-    for volume_name in volume_mounts.values():
-        assert "emptyDir" in volumes[volume_name], volume_name
+    for mount_path, mount in volume_mounts.items():
+        volume = volumes[mount["name"]]
+        if mount_path == "/var/log/nginx":
+            # frontend 使用独立 PVC（fsGroup 101），不再共享后端 log-data / subPath。
+            assert "subPath" not in mount
+            assert volume["persistentVolumeClaim"]["claimName"] == "frontend-log-data"
+        else:
+            assert "emptyDir" in volume, mount["name"]
 
     prod = (
         _REPO_ROOT / "deploy" / "compose" / "docker-compose.prod.yml"
@@ -392,10 +400,50 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
         "/tmp:size=64m,mode=1777",
         "/var/cache/nginx:size=64m,mode=1777",
         "/etc/nginx/conf.d:size=4m,mode=1777",
-        "/var/log/nginx:size=32m,mode=1777",
         "/var/run:size=8m,mode=1777",
     ):
         assert tmpfs in prod, f"生产 compose frontend.tmpfs 缺少 {tmpfs}"
+    # /var/log/nginx 不再使用 tmpfs，改为宿主机统一日志目录挂载。
+    assert "/var/log/nginx:size=32m,mode=1777" not in prod
+    assert "${LOG_HOST_DIR:-./logs}/frontend:/var/log/nginx" in prod
+
+
+async def test_shared_log_volume_uses_consistent_fsgroup() -> None:
+    """共享 log-data 的 Pod 必须统一 fsGroup 10001；frontend 单独使用自己的卷。"""
+    documents = _load_k8s_documents()
+    checked_backend = 0
+    frontend = None
+    for document in documents:
+        if document.get("kind") not in {"Deployment", "Job", "StatefulSet"}:
+            continue
+        pod_spec = document["spec"]["template"]["spec"]
+        volumes = pod_spec.get("volumes") or []
+        claim_names = {
+            volume.get("persistentVolumeClaim", {}).get("claimName")
+            for volume in volumes
+        }
+        if document["metadata"]["name"] == "frontend":
+            frontend = (pod_spec, claim_names)
+        if "log-data" in claim_names:
+            checked_backend += 1
+            assert pod_spec["securityContext"]["fsGroup"] == 10001, document[
+                "metadata"
+            ]["name"]
+
+    assert checked_backend >= 4
+    assert frontend is not None
+    frontend_pod_spec, frontend_claims = frontend
+    assert frontend_pod_spec["securityContext"]["fsGroup"] == 101
+    assert "frontend-log-data" in frontend_claims
+    assert "log-data" not in frontend_claims
+
+    pvc = (_REPO_ROOT / "deploy" / "k8s" / "base" / "pvc.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "name: frontend-log-data" in pvc
+    frontend_pvc = pvc.split("name: frontend-log-data", 1)[1]
+    assert "storage: 5Gi" in frontend_pvc
+    assert "ReadWriteOnce" in frontend_pvc
 
 
 async def test_container_images_and_python_baseline_are_upgraded() -> None:
