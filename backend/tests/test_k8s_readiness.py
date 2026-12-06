@@ -372,7 +372,9 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
     container = pod_spec["containers"][0]
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
 
-    volume_mounts = {item["mountPath"]: item["name"] for item in container["volumeMounts"]}
+    volume_mounts = {
+        item["mountPath"]: item for item in container["volumeMounts"]
+    }
     for required in (
         "/etc/nginx/conf.d",
         "/var/cache/nginx",
@@ -382,8 +384,14 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
     ):
         assert required in volume_mounts, f"frontend 缺少可写挂载 {required}"
     volumes = {item["name"]: item for item in pod_spec["volumes"]}
-    for volume_name in volume_mounts.values():
-        assert "emptyDir" in volumes[volume_name], volume_name
+    for mount_path, mount in volume_mounts.items():
+        volume = volumes[mount["name"]]
+        if mount_path == "/var/log/nginx":
+            # 统一日志目录：frontend 使用 log-data PVC 的 frontend 子路径。
+            assert mount.get("subPath") == "frontend"
+            assert volume["persistentVolumeClaim"]["claimName"] == "log-data"
+        else:
+            assert "emptyDir" in volume, mount["name"]
 
     prod = (
         _REPO_ROOT / "deploy" / "compose" / "docker-compose.prod.yml"
@@ -392,10 +400,12 @@ async def test_frontend_read_only_root_has_all_writable_mounts() -> None:
         "/tmp:size=64m,mode=1777",
         "/var/cache/nginx:size=64m,mode=1777",
         "/etc/nginx/conf.d:size=4m,mode=1777",
-        "/var/log/nginx:size=32m,mode=1777",
         "/var/run:size=8m,mode=1777",
     ):
         assert tmpfs in prod, f"生产 compose frontend.tmpfs 缺少 {tmpfs}"
+    # /var/log/nginx 不再使用 tmpfs，改为宿主机统一日志目录挂载。
+    assert "/var/log/nginx:size=32m,mode=1777" not in prod
+    assert "${LOG_HOST_DIR:-./logs}/frontend:/var/log/nginx" in prod
 
 
 async def test_container_images_and_python_baseline_are_upgraded() -> None:
