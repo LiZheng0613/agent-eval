@@ -18,6 +18,14 @@ map $request_uri $loggable_uri {
 log_format ws_safe '$remote_addr - $remote_user [$time_local] "$request_method $loggable_uri $server_protocol" '
                    '$status $body_bytes_sent "$http_referer" "$http_user_agent"';
 
+# 统一日志目录：按天分文件；open_log_file_cache 避免跨天后长期占用旧日期文件句柄。
+map $time_iso8601 $logdate {
+    ~^(?<ymd>\d{4}-\d{2}-\d{2}) $ymd;
+    default                     'nodate';
+}
+
+open_log_file_cache max=16 inactive=60s valid=1m min_uses=1;
+
 # 零停机发布：release.sh 原子改写该 include 后执行 nginx -s reload
 include /etc/nginx/upstreams/api_upstream.inc;
 
@@ -27,6 +35,12 @@ server {
 
     server_tokens off;
     client_max_body_size 25m;
+
+    # 双写：宿主机统一目录按天落盘 + stdout/stderr 兼容 docker logs。
+    access_log /var/log/nginx/access-$logdate.log ws_safe;
+    access_log /dev/stdout ws_safe;
+    error_log  /var/log/nginx/error.log warn;
+    error_log  stderr warn;
 
     # 使用 Docker 内置 DNS 动态解析上游，避免 backend 重建后 Nginx 缓存旧 IP 报 502
     resolver 127.0.0.11 valid=30s ipv6=off;
@@ -104,7 +118,8 @@ server {
         proxy_send_timeout 3600s;
         proxy_buffering off;
         # WS 握手查询串不入日志（见 http 级 map $loggable_uri）
-        access_log /var/log/nginx/access.log ws_safe;
+        access_log /var/log/nginx/access-$logdate.log ws_safe;
+        access_log /dev/stdout ws_safe;
     }
 
     # MCP Streamable HTTP 端点（精确匹配 /mcp 与 /mcp/ 前缀，支持 SSE 长连接）

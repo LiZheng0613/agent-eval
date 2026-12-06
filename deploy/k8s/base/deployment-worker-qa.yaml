@@ -40,6 +40,8 @@ spec:
               value: worker
             - name: WORKER_ID
               value: bqb-worker-qa
+            - name: LOG_SERVICE_NAME
+              value: worker-qa
             - name: WORKER_STAGE_FILTER
               value: QA
             - name: INLINE_WORKER_ENABLED
@@ -76,6 +78,8 @@ spec:
           volumeMounts:
             - name: trace-data
               mountPath: /data/traces
+            - name: log-data
+              mountPath: /data/logs
             - name: tmp
               mountPath: /tmp
           livenessProbe:
@@ -103,5 +107,8 @@ spec:
         - name: trace-data
           persistentVolumeClaim:
             claimName: trace-data
+        - name: log-data
+          persistentVolumeClaim:
+            claimName: log-data
         - name: tmp
           emptyDir: {}

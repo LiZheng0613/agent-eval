@@ -49,6 +49,7 @@ spec:
               mountPath: /var/run
             - name: nginx-log
               mountPath: /var/log/nginx
+              subPath: frontend
             - name: tmp
               mountPath: /tmp
           startupProbe:
@@ -86,6 +87,7 @@ spec:
         - name: nginx-run
           emptyDir: {}
         - name: nginx-log
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: log-data
         - name: tmp
           emptyDir: {}

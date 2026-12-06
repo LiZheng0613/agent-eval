@@ -160,11 +160,30 @@ curl -s http://127.0.0.1:8000/health
 >
 > 生产推荐直接使用容器编排 `api / worker-qa / worker-dev / cron`，避免自建 systemd 漏进程。
 
-日志通过 stdout 交给 journald：
+日志默认同时写入 stdout 与统一目录（`LOG_DIR`，本地/单机默认 `backend/logs/<service>/`），
+stdout 继续交给 journald：
 
 ```bash
 journalctl -u billing-qa -f
 ```
+
+统一目录按服务拆分（`api` / `worker-qa` / `worker-dev` / `cron` / `init-db`），
+每个进程独占 `<service>-YYYY-MM-DD-<instance>-p<pid>[.<part>].log`，
+`WARNING+` 另存一份 `*-error-*.log`。`cron` 进程默认每小时自动执行：
+
+- 跨天日志 gzip 压缩（保留原 mtime）；
+- 超过 `LOG_RETENTION_DAYS`（默认 14 天）自动删除；
+- 总占用超过 `LOG_MAX_TOTAL_MB`（默认 2048MB）按最旧优先淘汰；
+- Nginx `frontend/error.log` 永不直接删除，超过 50MB 时快照归档并截断。
+
+应急巡检/清理（不依赖 Redis / PG）：
+
+```bash
+.venv/bin/python -m billing_qa.ops_cli cleanup-logs --dry-run --json
+.venv/bin/python -m billing_qa.ops_cli cleanup-logs --retention-days 14 --max-total-mb 2048
+```
+
+> 若不需要落盘（例如由 systemd-journald / 集群日志 Agent 统一采集），设置 `LOG_DIR=`（空字符串）即可仅输出 stdout。
 
 ## 4. 前端构建与 Nginx
 

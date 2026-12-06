@@ -50,6 +50,8 @@ spec:
           env:
             - name: APP_ROLE
               value: api
+            - name: LOG_SERVICE_NAME
+              value: api
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
@@ -82,6 +84,8 @@ spec:
           volumeMounts:
             - name: trace-data
               mountPath: /data/traces
+            - name: log-data
+              mountPath: /data/logs
             - name: tmp
               mountPath: /tmp
           lifecycle:
@@ -119,5 +123,8 @@ spec:
         - name: trace-data
           persistentVolumeClaim:
             claimName: trace-data
+        - name: log-data
+          persistentVolumeClaim:
+            claimName: log-data
         - name: tmp
           emptyDir: {}

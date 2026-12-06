@@ -35,6 +35,8 @@ spec:
           env:
             - name: APP_ROLE
               value: init-db
+            - name: LOG_SERVICE_NAME
+              value: init-db
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
@@ -70,6 +72,8 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
+            - name: log-data
+              mountPath: /data/logs
             - name: tmp
               mountPath: /tmp
           resources:
@@ -80,5 +84,8 @@ spec:
               cpu: "1"
               memory: 1Gi
       volumes:
+        - name: log-data
+          persistentVolumeClaim:
+            claimName: log-data
         - name: tmp
           emptyDir: {}

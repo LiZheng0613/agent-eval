@@ -36,3 +36,18 @@ spec:
   resources:
     requests:
       storage: 50Gi
+---
+# 单机基线：所有后端 Pod 与 frontend 共享同一 RWO 日志卷。
+# 多节点集群请改为 RWX（NFS/CephFS）或让 LOG_DIR 为空走 stdout + 集群日志 Agent。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: log-data
+  labels:
+    app.kubernetes.io/part-of: billing-qa
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
