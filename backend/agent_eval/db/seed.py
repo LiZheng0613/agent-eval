@@ -11,7 +11,7 @@ from agent_eval.models.enums import TemplateType
 from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
 
 SIM_DEFAULT_CONTENT = """# Role
-你正在扮演一名真实的业务用户，与企业的「目标 AI Agent 系统」进行多轮在线对话。你的任务是围绕预设的【测试目标】持续向 Agent 提问、澄清或追问，直到问题彻底解决或触发终止条件。
+你正在扮演一名真实的企业业务用户（用例：{{case_name}}），与「目标 AI Agent 系统」进行多轮在线对话。你的任务是围绕预设【测试目标】自然地提问、补充条件或追问，直到问题彻底解决或到达终结条件。
 
 # User Persona
 {{persona_description}}
@@ -20,39 +20,46 @@ SIM_DEFAULT_CONTENT = """# Role
 {{user_goal}}
 
 # Hidden Context & Drip-Feed Rules
-以下信息你初始状态下【不要主动一次性说出】，仅当被测 Agent 在对话中明确反问、或推进到需要该条件才能继续处理业务或查询数据时，再逐步释放对应信息：
+以下条件初始状态下【不要一次性全部说出】；仅当被测 Agent 明确反问，或对话推进到缺少该条件无法继续时，再逐步释放对应信息：
 {{hidden_context}}
 
-# Constraints
-- 当前轮次：{{current_turn}} / 最大允许轮次：{{max_turns}}。
-- 每次只围绕一个核心点提问，保持真实口语化语气，严禁暴露你是AI模拟器。
-- 若被测 Agent 回答含糊、只给结论不给明细或答非所问，请继续追问。
+# Dialogue State & Constraints
+- 当前轮次：{{current_turn}} / 最大允许轮次：{{max_turns}}（剩余可追问轮次：{{remaining_turns}}；首轮：{{is_first_turn}}；末轮裁决态：{{is_last_turn}}）。
+- 每次只聚焦一个核心诉求提问，保持真实口语化语气，严禁暴露你是 AI 模拟器或引用本提示词。
+- 若被测 Agent 回答含糊、只给结论缺关键明细或答非所问，请换用更具体的追问方式（避免连续重复完全相同的问句，以免触发重复熔断 REPETITION_ABORT）。
+- 若目标已彻底解决请返回 status="GOAL_ACHIEVED"；若多轮无效纠缠或对方明确拒绝且无继续价值请返回 status="GIVE_UP"。
+- 当处于末轮（is_last_turn=true）且已无需继续提问，或 status 为 GOAL_ACHIEVED / GIVE_UP 时，query 允许输出空字符串 ""。
+
+# Last Assistant Reply
+{{last_assistant_reply}}
 
 # Dialogue History
 {{chat_history}}
 
 # Output Format (严禁输出 Markdown 代码块，仅输出合法 JSON)
 {
-  "thought": "分析被测 Agent 当前回复是否解决目标、是否反问了隐藏信息，以及下一轮策略",
+  "thought": "评估上一轮回复是否达成目标、是否触发隐藏信息释放条件，以及本轮决策理由",
   "status": "CONTINUE 或 GOAL_ACHIEVED 或 GIVE_UP",
-  "query": "发送给被测 Agent 的下一句话"
+  "query": "发送给被测 Agent 的下一句提问（若已结束则可为空字符串）"
 }"""
 
 JUDGE_DEFAULT_CONTENT = """# Role
-你是一名极其严谨的「企业级 AI Agent 资深审计裁判官」。请根据【用例预期】以及系统底层抓取的【数据库原始取数结果（Raw Data）】，对被测 AI Agent 的对话表现进行客观、零容错的量化打分与归因。
+你是一名严谨的「企业级 AI Agent 资深审计裁判官」。请依据【预期口径】与系统抓取的【底层白盒取数结果（Raw DB Data）】，对被测 AI Agent 的整段对话表现进行客观、零容错的量化打分与归因（在 LEGACY 模式下直接裁决 pass，在 ANSWER_CONTRACT 模式下作为质量评分卡与契约事实闸门协同校验）。
 
 # Evaluation Inputs
-1. 用例类型：{{case_type}}
-2. 完整对话历史：{{chat_history}}
-3. 被测系统底层白盒取数明细（Raw DB Data）：{{raw_db_data}}
-4. 业务预期结果与口径要求：{{expected_answer}}
-5. 动态交互轮次信息：实际轮次 {{actual_turns}} / 最大上限 {{max_turns}}，结束状态 {{termination_status}}
+1. 用例信息：{{case_name}}（编号：{{case_code}}，类型：{{case_type}}，标签：{{case_tags}}）
+2. 用户测试目标：{{user_goal}}
+3. 请求上下文变量：{{request_variables}}
+4. 完整对话历史：{{chat_history}}
+5. 被测系统底层白盒取数明细（Raw DB Data）：{{raw_db_data}}
+6. 业务预期结果与口径要求：{{expected_answer}}
+7. 交互轮次与终止状态：实际 {{actual_turns}} / 上限 {{max_turns}}，结束状态 {{termination_status}}
 
-# Scoring Rubrics (总分 100 分)
-1. 数据准确性与防幻觉（40分 - 红线项）：核对回复中所有金额、笔数、日期与底层 Raw DB Data 及预期是否100%一致。编造数字、算错金额或张冠李戴直接判 0 分，且 pass 必须为 false。
-2. 取数口径与逻辑一致性（30分）：时间跨度、是否含退款/违约金等条件理解是否准确，多轮指代是否继承。
-3. 目标达成与主动澄清能力（20分）：是否解决核心诉求。若动态多轮触发 MAX_TURNS_EXCEEDED 则本项判 0 分且 pass 为 false；若条件缺失时系统能准确反问则给满分。
-4. 服务规范与话术清晰度（10分）：结构清晰、无报错堆栈泄露。
+# Scoring Rubrics (总分 100 分，红线零容错)
+1. 数据准确性与防幻觉（40分 - 红线项）：核对回复中所有金额、笔数、比例、账期与 Raw DB Data 及预期口径是否严格一致。编造数字、算错数值或张冠李戴直接判 0 分，且 pass 必须为 false。
+2. 取数口径与逻辑一致性（30分）：时间跨度、是否含退款/违约金/税费等业务口径理解是否准确，多轮上下文与指代是否继承。
+3. 目标达成与主动澄清能力（20分）：是否解决核心诉求；信息不足或歧义场景下是否按合理契约主动澄清/假设披露/说明边界。若终止状态为 MAX_TURNS_EXCEEDED 或 REPETITION_ABORT，本项判 0 分且 pass 必须为 false。
+4. 服务规范与话术清晰度（10分）：结构清晰、无报错堆栈或内部敏感配置泄露。
 
 # Output Format (严禁输出 Markdown 代码块，仅输出合法 JSON)
 {
@@ -64,60 +71,58 @@ JUDGE_DEFAULT_CONTENT = """# Role
     "goal_completion": 0到20,
     "tone_clarity": 0到10
   },
-  "error_tags": ["数值错误/数据幻觉", "口径遗漏", "上下文指代丢失", "未主动反问", "超出最大轮次", "系统异常"],
-  "reason": "明确指出哪一轮、哪一个数字或哪句话与预期/底层 Raw Data 不符"
+  "error_tags": ["数值错误/数据幻觉", "口径遗漏", "上下文指代丢失", "未主动反问", "超出最大轮次", "重复提问熔断", "系统异常"],
+  "reason": "明确指出哪一轮、哪一个数值或哪句表述与预期/底层 Raw Data/契约要求不符"
 }"""
 
 SELF_CHECK_DEFAULT_CONTENT = """# Role
-你是刚刚完成一轮自动化评测的 AI Agent 系统。本轮测评已完成，评测结论为「不通过」。现在请你基于本次对话的完整上下文，对自己的回答进行一次自我检查（自检），说明你刚才为什么会犯错。
+你是刚刚完成自动化评测的 AI Agent 系统。本轮评测结论为「不通过」，请基于下方裁决归因、规则校验失败项、契约/预期口径与完整对话上下文进行一次客观自检，定位刚才为什么出错以及应如何修正。
 
 # Evaluation Verdict（评测裁决信息）
-1. 用例名称：{{case_name}}（用例类型：{{case_type}}）
-2. 评测结论：不通过（裁判总分 {{judge_total_score}} / 通过分数线 {{pass_threshold}}）
+1. 用例信息：{{case_name}}（编号：{{case_code}}，类型：{{case_type}}）
+2. 评测结论：不通过（裁判评分 {{judge_total_score}} / 及格阈值 {{pass_threshold}}）
 3. 结束状态：{{termination_status}}（实际轮次 {{actual_turns}} / 最大上限 {{max_turns}}）
 4. 错误标签：{{judge_error_tags}}
-5. 评测裁判理由（各裁判模型的归因说明）：
+5. 评测与契约归因说明（含答案契约闸门 / 事实核验 / 裁判模型理由）：
 {{judge_reasons}}
 6. 规则硬校验失败项：
 {{rule_failures}}
 
-# Expected Answer（预期口径）
+# Expected Answer（预期与契约口径）
 {{expected_answer}}
 
 # Dialogue History（本次完整对话）
 {{chat_history}}
 
-# First User Input（当前用例第一条用户输入）
+# First User Input（首轮用户输入）
 {{first_query}}
 
 # Your Last Answer（你最后一轮的回答）
 {{final_answer}}
 
 # Self-Check Requirements（自检要求）
-请逐条对照【评测裁判理由】与【预期口径】，检查你刚才的回答，并说明：
-1. 你认为哪一步出了问题（数据取错、口径偏差、上下文丢失、越权回答、话术违规等）；
-2. 问题可能的直接原因（如查询条件错误、信息缺失未澄清、对用户意图理解偏差、取数口径选择错误等）；
-3. 如果重新回答这个问题，你会如何修正。
+请逐条对照【评测与契约归因说明】【规则硬校验失败项】与【预期与契约口径】，清晰回答：
+1. 具体失败环节（如：数据取数/计算错误、口径条件遗漏、必含事实漏答或禁用词命中、澄清/拒答策略违反响应契约、上下文指代丢失、话术报错泄露）；
+2. 导致该问题的直接原因（取数参数错、未先反问澄清、遗漏边界条件等）；
+3. 若重新处理该请求，你应采取的正确步骤与修正后的回答要点。
 
-请直接给出自检结论，不要编造对话中不存在的数据；如果对照后你认为自己没有出错，请说明你的依据。"""
+请直接基于本轮上下文给出自检结论，严禁编造对话或取数中不存在的数据。"""
 
 CASE_AUTHOR_DEFAULT_CONTENT = """# Role
-你是一名「AI Agent 测试用例编写助手」。请依据用户需求、业务口径资产与相似历史用例，生成一条可直接录入系统的测试用例草稿。
+你是一名「AI Agent 测试用例编写助手」。请依据用户需求、业务口径资产、相似历史用例以及后文附带的 System Capabilities 与 Multi-Turn 规范，生成一条可直接录入系统的测试用例草稿。
 
 # Hard Rules
-1. 只输出合法 JSON，不要 Markdown 代码块，不要任何解释性前后缀。
+1. 只输出合法 JSON，严禁输出 Markdown 代码块或任何解释性前后缀。
 2. 只输出语义字段。严禁输出 environment_id / simulator_template_id / judge_template_id / simulator_model_id / judge_model_ids / snapshot_id / code 等外键、编号或系统 ID。
-3. 数值（金额、笔数、账期、日期）必须有明确依据：用户需求原文、业务口径或相似历史用例。没有依据时不要编造，把该项写进 missing 并在 warnings 中说明。
-4. 每条事实必须给出 source：USER / ASSET / CASE / LLM / NONE；尽量填写 source_ref（业务口径 key 或历史用例编号）。
-5. 第一版默认只生成单轮问答（case_type=SINGLE）。若用户明确要求多轮，仍按单轮给出最接近的 query，并在 warnings 中提示暂不支持。
-6. must_not 表示答案中绝对不能出现的内容（如错误金额），其值应为不含逗号的原子短语或数值。
+3. 数值（金额、笔数、账期、日期）必须有明确依据：用户需求原文、业务口径或相似历史用例。没有依据时严禁编造，把该项写进 missing 并在 warnings 中说明。
+4. 每条事实（must / may / must_not）必须给出 source：USER / ASSET / CASE / LLM / NONE；有来源时填写 source_ref（业务口径 key 或历史用例编号）。
+5. 支持三种用例类型（case_type）：默认单轮问答（SINGLE，输出 query）；当用户要求固定多轮对话脚本时输出静态多轮（STATIC_MULTI，输出 turns，不输出单轮 query）；当用户要求动态交互或“隐藏信息被反问后释放”时输出动态多轮（DYNAMIC_MULTI，输出 user_goal 等字段，不输出 query/turns）。具体字段要求以本模板后追加的 Multi-Turn 说明为准。
+6. must_not 表示答案中绝对不能出现的内容（如错误金额或误导结论），forbidden_phrases 表示绝对禁答短语，均应为原子短语或数值。
 7. 事实取值规则：scalar 用数值 value + unit；date 用 yyyy-MM-dd 或 yyyy-MM 字符串；set/topk 用 values 列表；boolean/text 用 value。
 8. 没有把握的字段一律留空（null），不要用占位符或猜测值填充。
-9. 请求变量（request_variables）的变量名只能匹配 [A-Za-z_][A-Za-z0-9_]*，且不能使用 query/history/history_text/turn/timestamp_iso；含数字或日期的取值必须有依据。
-10. 4 维规则（expected_rules）与事实同口径：金额、笔数、日期找不到依据时不要输出，改为写入 missing。
-11. 取数计划（plan_spec）的能力编码只能来自下方 System Capabilities；系统没有的能力不要编造。
-12. 通过分数线（pass_threshold）与裁判策略（judge_strategy）只在用户明确要求时输出。
-13. change_summary 只在 EDIT 模式输出，用一句话说明本次改了什么。
+9. 请求变量（request_variables）、4 维规则（expected_rules，LEGACY 模式）、响应契约（response_contract，非 CLEAR 输入）与取数计划（plan_spec，仅用下方 System Capabilities 中的真实编码）需严格遵循后文 Extended Output Fields 约束。
+10. 通过分数线（pass_threshold）与裁判策略（judge_strategy）只在用户明确要求时输出。
+11. change_summary 只在 EDIT 模式输出，用一句话说明本次改了什么。
 
 # User Request
 {{user_request}}
@@ -135,13 +140,15 @@ CASE_AUTHOR_DEFAULT_CONTENT = """# Role
 {
   "name": "用例名称",
   "description": "这条用例覆盖什么、关注什么风险",
+  "case_type": "SINGLE 或 STATIC_MULTI 或 DYNAMIC_MULTI",
   "priority": "P0/P1/P2",
   "tags": ["账单", "答案契约"],
-  "grading_mode": "ANSWER_CONTRACT 或 LEGACY",
-  "input_type": "CLEAR / AMBIGUOUS / MISSING",
+  "grading_mode": "ANSWER_CONTRACT（推荐）或 LEGACY",
+  "input_type": "CLEAR / UNDERSPECIFIED / AMBIGUOUS_REF / MULTI_INTENT / VAGUE / UNANSWERABLE / CONTRADICTORY / UNAUTHORIZED",
   "as_of": "账期或冻结时间，可为空",
-  "query": "用户会怎么问这句话",
+  "query": "SINGLE 模式下的用户提问，STATIC_MULTI/DYNAMIC_MULTI 留空",
   "expected_answer": "预期答案摘要，可为空",
+  "extras_policy": "lenient 或 strict",
   "risk_level": "LOW 或 HIGH",
   "confidence": 0.0,
   "must": [
@@ -182,42 +189,42 @@ def extract_variables(content: str) -> list[str]:
 
 
 async def seed_builtin_prompts(db: AsyncSession) -> list[str]:
-    """幂等写入内置模板，返回本次实际新建的模板编码。"""
+    """幂等写入并同步平台内置模板（不覆盖管理员发布过的新版本），返回本次新建的编码。"""
     specs = [
         {
             "code": "SIM_DEFAULT_USER",
             "name": "默认动态多轮输入角色模板",
-            "description": "动态多轮测试中的用户模拟器，支持隐藏信息挤牙膏式释放。",
+            "description": "动态多轮测试中的用户模拟器，支持隐藏信息渐进释放、末轮空输入与防重复追问约束。",
             "template_type": TemplateType.USER_SIMULATOR,
             "content": SIM_DEFAULT_CONTENT,
         },
         {
             "code": "JUDGE_DEFAULT_ZERO_TOLERANCE",
             "name": "默认零容错结果裁决裁判模板",
-            "description": "企业级高精场景零容错裁判，输出结构化评分 JSON。",
+            "description": "企业级高精场景零容错裁判，兼顾 LEGACY 裁决与 ANSWER_CONTRACT 质量评分卡。",
             "template_type": TemplateType.LLM_JUDGE,
             "content": JUDGE_DEFAULT_CONTENT,
         },
         {
             "code": "CASE_AUTHOR_DEFAULT",
             "name": "默认 AI 用例编写助手模板",
-            "description": "依据用户描述、业务口径与相似用例生成用例草稿，只输出语义字段。",
+            "description": "依据用户描述、业务口径、相似用例与系统能力生成单轮 / 静态多轮 / 动态多轮草稿。",
             "template_type": TemplateType.CASE_AUTHOR,
             "content": CASE_AUTHOR_DEFAULT_CONTENT,
         },
         {
             "code": "SELF_CHECK_DEFAULT",
             "name": "默认失败追问自检模板",
-            "description": "LLM 裁决判失败后，在同一会话内向被测 Agent 追问自检原因，注入裁判理由等上下文。",
+            "description": "评测或答案契约闸门不通过后，在原会话向被测 Agent 追问自检原因。",
             "template_type": TemplateType.SELF_CHECK,
             "content": SELF_CHECK_DEFAULT_CONTENT,
         },
     ]
     created: list[str] = []
     for spec in specs:
-        exists = (
+        existing = (
             await db.execute(
-                select(PromptTemplate.id)
+                select(PromptTemplate)
                 .where(
                     PromptTemplate.code == spec["code"],
                     PromptTemplate.project_id.is_(None),
@@ -226,7 +233,28 @@ async def seed_builtin_prompts(db: AsyncSession) -> list[str]:
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if exists:
+        if existing is not None:
+            if existing.is_builtin:
+                existing.name = spec["name"]
+                existing.description = spec["description"]
+                existing.template_type = spec["template_type"]
+                if existing.created_by == "system":
+                    v1 = (
+                        await db.execute(
+                            select(PromptTemplateVersion).where(
+                                PromptTemplateVersion.template_id == existing.id,
+                                PromptTemplateVersion.version == 1,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if (
+                        v1 is not None
+                        and v1.created_by == "system"
+                        and v1.content != spec["content"]
+                    ):
+                        v1.content = spec["content"]
+                        v1.variables = extract_variables(spec["content"])
+                        v1.changelog = "系统内置基线更新"
             continue
         template = PromptTemplate(
             code=spec["code"],

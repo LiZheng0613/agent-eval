@@ -56,10 +56,10 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | **`PLATFORM`** | 账号与角色 | `user:read`, `user:write`, `user:reset_password`, `role:read`, `role:write`, `role:assign` |
 | **`PLATFORM`** | 全局项目与运维 | `domain:manage`, `audit:read`, `grader:run`, `ops:workers:read`, `ops:workers:drain`, `ops:platform:read`, `ops:cleanup` |
 | **`PLATFORM`** | 个人自服务通知 | `notification:read`, `notification:subscribe_self`（允许用户 PAT 勾选，服务层强绑 `user_id == current_user.id`） |
-| **`DOMAIN`** | 所属项目治理 | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` |
+| **`DOMAIN`** | 所属项目治理 | `domain:read`, `domain:members:manage`, `domain:projects:manage`（含子团队 `PATCH /workspaces/projects/{id}` 配置调整）, `domain:asset_write` |
 | **`PROJECT`** | 团队治理与令牌 | `project:read`, `project:manage`, `project:members:manage`, `project:tokens:self`, `project:tokens:manage` |
 | **`PROJECT`** | 大盘 / 用例 / 流转 | `dashboard:read`, `stats:read`, `case:read/create/update/delete/import/export/review/freeze/rollback/debug/tier_golden`, `case_flow:pull/promote_submit/promote_approve` |
-| **`PROJECT`** | 任务 / 执行 / 基础设施 | `task:read/create/stop/delete/export`, `execution:read/retry/export/annotate`, `environment:read/write/secret_read`, `env:manage_shared`, `model:read/write/test/secret_read`, `telemetry_provider:read/write` |
+| **`PROJECT`** | 任务 / 执行 / 基础设施 | `task:read/create/stop/delete/export`, `execution:read/retry/export/annotate`（`execution:export` 与 `case:export` 共同放行执行记录导出）, `environment:read/write/secret_read`（外部运行底座 TelemetryProvider 共享此组权限）, `env:manage_shared`, `model:read/write/test/secret_read` |
 | **`PROJECT`** | 评测资产与清理 | `prompt:read/write/rollback`, `capability:read/write/execute`, `caliber:read/write`, `candidate:read/triage/promote`, `maintenance:read/write` |
 
 ### 2.2 11 个内置角色与团队继承机制
@@ -69,28 +69,28 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | 角色编码 | 名称 | 权限范围 | 保护规则 |
 | :--- | :--- | :--- | :--- |
 | `SYSTEM_ADMIN` | 系统管理员 | 隐式全量（穿透全部平台、项目与团队） | 不可改权/禁用/删除；全平台至少保留 1 名活跃超管 |
-| `PLATFORM_AUDITOR` | 平台审计员 | `audit:read`, `user:read`, `role:read`, `ops:workers:read`, `ops:platform:read`, `notification:read` | 全平台只读审计与运维观测，无业务数据写权 |
+| `PLATFORM_AUDITOR` | 平台审计员 | `audit:read`, `user:read`, `role:read`, `ops:workers:read`, `ops:platform:read`, `notification:read`, `notification:subscribe_self` | 全平台只读审计与运维观测（含 `/admin/ops` 平台运维页）+ 个人通知订阅，无业务数据写权 |
 | `PLATFORM_MEMBER` | 普通平台成员 | `notification:read`, `notification:subscribe_self` | 所有用户默认底座，无任何业务团队越权 |
 
 #### L1 项目角色（`scope = "DOMAIN"`）
 
-`sys_role` 通过 `dev_role_id` / `qa_role_id` 指向活跃 `PROJECT` 团队角色（可为 `NULL` 表示无权进入对应团队），原生支持自定义项目角色：
+`sys_role` 通过 `dev_role_id` / `qa_role_id` 指向活跃 `PROJECT` 团队角色（可为 `NULL` 表示无权进入对应团队），原生支持自定义项目角色（`sync_auth_seed` 保留管理员已自定义的派生关系与权限增删）：
 
 | 角色编码 | 项目级治理权限 | 继承 **DEV 团队** 角色 | 继承 **QA 团队** 角色 | 典型岗位 |
 | :--- | :--- | :--- | :--- | :--- |
-| `DOMAIN_OWNER` | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` | `PROJECT_OWNER` | `PROJECT_OWNER` | 项目总负责人 |
-| `DOMAIN_QA_LEAD` | `domain:read`, `domain:asset_write` | `PROJECT_VIEWER` | `PROJECT_OWNER` | 测试主管（QA 团队全权 + 项目共享标准 + DEV 观测） |
-| `DOMAIN_DEV_LEAD` | `domain:read` | `PROJECT_OWNER` | `PROJECT_VIEWER` | 开发主管（DEV 团队全权 + QA 回归只读观测） |
-| `DOMAIN_VIEWER` | `domain:read` | `PROJECT_VIEWER` | `PROJECT_VIEWER` | 产品 / 架构师跨团队只读 |
+| `DOMAIN_OWNER` | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` | `PROJECT_OWNER` | `PROJECT_OWNER` | 项目负责人 |
+| `DOMAIN_QA_LEAD` | `domain:read`, `domain:asset_write` | `PROJECT_VIEWER` | `PROJECT_OWNER` | 测试主管（QA 团队负责人 + 项目共享资产维护 + DEV 团队只读观测） |
+| `DOMAIN_DEV_LEAD` | `domain:read` | `PROJECT_OWNER` | `PROJECT_VIEWER` | 开发主管（DEV 团队负责人 + QA 团队只读观测） |
+| `DOMAIN_VIEWER` | `domain:read` | `PROJECT_VIEWER` | `PROJECT_VIEWER` | 项目观察者（产品 / 架构师跨团队只读） |
 
 #### L2 团队角色（`scope = "PROJECT"`）
 
 | 角色编码 | 核心权限边界 | 典型岗位 |
 | :--- | :--- | :--- |
 | `PROJECT_VIEWER` | 团队全模块在线只读 + `project:read`；无写权、无导出、无密钥、无 PAT | 团队观察者 |
-| `PROJECT_RUNNER` | `VIEWER` + 用例/任务/执行/个人环境/Prompt 日常读写、调试、导出、跨团队流转提交 + `project:tokens:self` | 普通开发（DEV）/ 普通测试（QA） |
-| `PROJECT_MAINTAINER` | `RUNNER` + 审核/冻结/回滚、流转审批、模型/口径/能力维护、团队密钥读取、数据清理；在 QA 团队额外具备 `case:tier_golden`、`env:manage_shared` 与项目共享资产写权 | 开发骨干 / QA 审核人 |
-| `PROJECT_OWNER` | `MAINTAINER` + `project:manage` + `project:members:manage` + `project:tokens:manage` | 单团队负责人 |
+| `PROJECT_RUNNER` | `VIEWER` + 用例/任务/执行/个人环境/Prompt 日常读写、调试、导出、跨团队流转提交 + `project:tokens:self` | 团队执行者（开发 / 测试） |
+| `PROJECT_MAINTAINER` | `RUNNER` + 审核/冻结/回滚、流转审批、模型/口径/能力维护、团队密钥读取、数据清理；在 QA 团队额外生效 `case:tier_golden`、`env:manage_shared` 与项目共享资产写权 | 团队维护者（开发骨干 / QA 审核人） |
+| `PROJECT_OWNER` | `MAINTAINER` + `project:manage` + `project:members:manage` + `project:tokens:manage` | 团队负责人 |
 
 ### 2.3 实时算权、引用保护与会话失效规则
 
