@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -89,6 +89,19 @@ class ProjectCreate(BaseModel):
     execution_retention_days: int = Field(default=30, ge=1, le=3650)
     task_retention_days: int = Field(default=30, ge=1, le=3650)
 
+    @model_validator(mode="after")
+    def _retention_order(self) -> ProjectCreate:
+        # AUDIT-026：跨字段校验 TASK ≥ EXECUTION ≥ TRACE，非法组合在入口即 422，
+        # 不再等到每日清理循环里让 RetentionPolicy.validate() 把全平台清理打断。
+        message = retention_order_error(
+            self.trace_retention_days,
+            self.execution_retention_days,
+            self.task_retention_days,
+        )
+        if message:
+            raise ValueError(message)
+        return self
+
 
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
@@ -98,6 +111,27 @@ class ProjectUpdate(BaseModel):
     execution_retention_days: int | None = Field(default=None, ge=1, le=3650)
     task_retention_days: int | None = Field(default=None, ge=1, le=3650)
     is_active: bool | None = None
+
+
+def retention_order_error(trace_days: int, execution_days: int, task_days: int) -> str | None:
+    """AUDIT-026：项目留存窗口必须满足 TASK ≥ EXECUTION ≥ TRACE（与清理策略同口径）。"""
+    if execution_days < trace_days:
+        return (
+            "EXECUTION_RETENTION_DAYS 不能小于 TRACE_RETENTION_DAYS"
+            f"（trace={trace_days}, execution={execution_days}）"
+        )
+    if task_days < execution_days:
+        return (
+            "TASK_RETENTION_DAYS 不能小于 EXECUTION_RETENTION_DAYS"
+            f"（execution={execution_days}, task={task_days}）"
+        )
+    return None
+
+
+def validate_retention_order(trace_days: int, execution_days: int, task_days: int) -> None:
+    message = retention_order_error(trace_days, execution_days, task_days)
+    if message:
+        raise ValidationError(message)
 
 
 class MemberCreate(BaseModel):
@@ -429,7 +463,14 @@ async def update_project(
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN, detail="没有执行该操作的权限"
                 )
-    for key, value in payload.model_dump(exclude_none=True).items():
+    updates = payload.model_dump(exclude_none=True)
+    # AUDIT-026：PATCH 部分更新时与项目当前值合并后再做跨字段校验，非法返回 422。
+    validate_retention_order(
+        int(updates.get("trace_retention_days", project.trace_retention_days or 0)),
+        int(updates.get("execution_retention_days", project.execution_retention_days or 0)),
+        int(updates.get("task_retention_days", project.task_retention_days or 0)),
+    )
+    for key, value in updates.items():
         setattr(project, key, value)
     await db.commit()
     await read_cache.bump_epoch("p", project_id)

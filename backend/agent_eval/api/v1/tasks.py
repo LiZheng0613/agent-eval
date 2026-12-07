@@ -105,7 +105,10 @@ from agent_eval.services.engine.scheduler import (
     UNFINISHED_STATUSES,
     scheduler,
 )
-from agent_eval.services.engine.state_machine import PERIODIC_SCHEDULE_TYPES
+from agent_eval.services.engine.state_machine import (
+    EXECUTION_FINISHED_STATUSES,
+    PERIODIC_SCHEDULE_TYPES,
+)
 from agent_eval.services.io.execution_excel import (
     bool_text,
     case_status_label,
@@ -2624,12 +2627,24 @@ async def task_failure_summary(
         base_condition = ExecutionRecord.id.in_(select(latest_ids.c.max_id))
     else:
         base_condition = ExecutionRecord.task_id == task.id
+    # AUDIT-022：通过率分母统一为「已判定」状态（不含 ABORTED）——人工终止不是被测 Agent
+    # 失败，与 TaskMetrics / /executions/pass-rate / 多轮报表口径一致；legacy ABORTED 行
+    # 即便仍带 pass_flag=False 也不计入。
+    finished_condition = and_(
+        base_condition, ExecutionRecord.status.in_(sorted(EXECUTION_FINISHED_STATUSES))
+    )
 
     total_row = (
         await db.execute(
             select(
                 func.count(ExecutionRecord.id).label("total"),
-                func.count(ExecutionRecord.pass_flag).label("measured"),
+            ).where(base_condition)
+        )
+    ).one()
+    measured_row = (
+        await db.execute(
+            select(
+                func.count(ExecutionRecord.id).label("measured"),
                 func.sum(
                     case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)
                 ).label("passed"),
@@ -2639,7 +2654,7 @@ async def task_failure_summary(
                 func.sum(
                     case((ExecutionRecord.lucky_pass.is_(True), 1), else_=0)
                 ).label("lucky_pass"),
-            ).where(base_condition)
+            ).where(finished_condition)
         )
     ).one()
 
@@ -2647,7 +2662,7 @@ async def task_failure_summary(
         rows = (
             await db.execute(
                 select(column, func.count(ExecutionRecord.id))
-                .where(base_condition, ExecutionRecord.pass_flag.is_(False))
+                .where(finished_condition, ExecutionRecord.pass_flag.is_(False))
                 .group_by(column)
                 .order_by(func.count(ExecutionRecord.id).desc())
             )
@@ -2663,7 +2678,7 @@ async def task_failure_summary(
                 func.count(ExecutionRecord.id).label("failures"),
             )
             .join(TestCase, TestCase.id == ExecutionRecord.case_id)
-            .where(base_condition, ExecutionRecord.pass_flag.is_(False))
+            .where(finished_condition, ExecutionRecord.pass_flag.is_(False))
             .group_by(ExecutionRecord.case_id, TestCase.code, TestCase.name)
             .order_by(func.count(ExecutionRecord.id).desc())
             .limit(10)
@@ -2671,8 +2686,8 @@ async def task_failure_summary(
     ).all()
 
     total = int(total_row.total or 0)
-    measured = int(total_row.measured or 0)
-    passed = int(total_row.passed or 0)
+    measured = int(measured_row.measured or 0)
+    passed = int(measured_row.passed or 0)
     return {
         "task_id": task.id,
         "task_code": task.code,
@@ -2681,8 +2696,8 @@ async def task_failure_summary(
         "total": total,
         "measured": measured,
         "passed": passed,
-        "failed": int(total_row.failed or 0),
-        "lucky_pass": int(total_row.lucky_pass or 0),
+        "failed": int(measured_row.failed or 0),
+        "lucky_pass": int(measured_row.lucky_pass or 0),
         "pass_rate": round(passed / measured * 100, 2) if measured else None,
         "status_counts": await _group_counts(ExecutionRecord.status),
         "error_kind_counts": await _group_counts(ExecutionRecord.error_kind),

@@ -83,6 +83,20 @@ def _can_write_domain() -> bool:
     return bool(can_write_domain_var.get())
 
 
+def _lock_timeout_setting() -> str | None:
+    """AUDIT-006：运行时事务级 ``lock_timeout``；``0`` 表示沿用服务端默认（无限等待）。"""
+    try:
+        timeout_ms = int(settings.postgres_lock_timeout_ms)
+    except (TypeError, ValueError):
+        return None
+    return f"{max(0, timeout_ms)}ms" if timeout_ms > 0 else None
+
+
+def _is_runtime_engine(connection) -> bool:
+    """仅对运行时异步引擎生效；``MIGRATION_DATABASE_URL`` 的 DDL 连接不受影响。"""
+    return getattr(connection, "engine", None) is engine.sync_engine
+
+
 def _apply_rls(connection) -> None:
     if connection.dialect.name != "postgresql":
         return
@@ -90,23 +104,26 @@ def _apply_rls(connection) -> None:
     did = current_domain_id()
     uid = current_user_id_var.get()
     # ARCH-008 §4.4：5 条事务级 GUC 合并为单条 SQL，每次事务少 4 次网络往返。
-    connection.execute(
-        text(
-            "SELECT "
-            "set_config('app.bypass_rls', :bypass, true), "
-            "set_config('app.current_project_id', :pid, true), "
-            "set_config('app.current_domain_id', :did, true), "
-            "set_config('app.current_user_id', :uid, true), "
-            "set_config('app.can_write_domain', :cwd, true)"
-        ),
-        {
-            "bypass": "on" if _bypass() else "off",
-            "pid": "" if pid is None else str(pid),
-            "did": "" if did is None else str(did),
-            "uid": "" if uid is None else str(uid),
-            "cwd": "on" if _can_write_domain() else "off",
-        },
-    )
+    # AUDIT-006：运行时引擎顺带注入事务级 lock_timeout（同一条 SQL，零额外往返）。
+    lock_timeout = _lock_timeout_setting() if _is_runtime_engine(connection) else None
+    statements = [
+        "set_config('app.bypass_rls', :bypass, true)",
+        "set_config('app.current_project_id', :pid, true)",
+        "set_config('app.current_domain_id', :did, true)",
+        "set_config('app.current_user_id', :uid, true)",
+        "set_config('app.can_write_domain', :cwd, true)",
+    ]
+    params: dict[str, str] = {
+        "bypass": "on" if _bypass() else "off",
+        "pid": "" if pid is None else str(pid),
+        "did": "" if did is None else str(did),
+        "uid": "" if uid is None else str(uid),
+        "cwd": "on" if _can_write_domain() else "off",
+    }
+    if lock_timeout is not None:
+        statements.append("set_config('lock_timeout', :lock_timeout, true)")
+        params["lock_timeout"] = lock_timeout
+    connection.execute(text("SELECT " + ", ".join(statements)), params)
 
 
 @event.listens_for(Session, "after_begin")

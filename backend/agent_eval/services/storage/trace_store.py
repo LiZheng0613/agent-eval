@@ -568,6 +568,118 @@ class TraceFileStore:
         )
         return TraceFileRef(ref=ref, size_bytes=size)
 
+    @dataclass(frozen=True, slots=True)
+    class TurnFileMarks:
+        """轮次写盘前的主文件 / journal 水位（字节；``None`` 表示文件不存在）。"""
+
+        main_size: int | None
+        journal_size: int | None
+
+    def _file_marks_sync(
+        self,
+        ref: str,
+        project_id: int,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> TurnFileMarks:
+        path = self._resolve(
+            ref, project_id, domain_code=domain_code, stage=stage
+        )
+        journal = self._journal_path(path)
+        return TraceFileStore.TurnFileMarks(
+            main_size=path.stat().st_size if path.exists() else None,
+            journal_size=journal.stat().st_size if journal.exists() else None,
+        )
+
+    async def turn_file_marks(
+        self,
+        *,
+        project_id: int,
+        execution_id: int,
+        trace_ref: str,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> TurnFileMarks:
+        """AUDIT-006：记录轮次写盘前的文件水位，供围栏失效时回滚刚写出的孤儿轮次。"""
+        return await _run_write(
+            self._file_marks_sync,
+            str(trace_ref),
+            int(project_id),
+            domain_code,
+            stage,
+        )
+
+    @staticmethod
+    def _truncate_sync(path: Path, size: int | None) -> bool:
+        """把文件截断回 ``size``；``None`` 表示写盘前不存在，直接删除。"""
+        if not path.exists():
+            return False
+        if size is None:
+            path.unlink(missing_ok=True)
+            return True
+        with path.open("r+b") as fh:
+            fh.truncate(int(size))
+            fh.flush()
+            os.fsync(fh.fileno())
+        return True
+
+    def _discard_turn_sync(
+        self,
+        ref: str,
+        project_id: int,
+        marks: TurnFileMarks,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """围栏失效后回滚本轮写盘：journal 截回写前水位；首轮直写主文件时删除主文件。
+
+        主文件水位与写前不一致说明期间已有其他写入（压实 / 新租约重建），
+        此时放弃回滚以免误伤；任何异常只记日志，绝不向上抛。
+        """
+        path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
+        journal = self._journal_path(path)
+        current_main = path.stat().st_size if path.exists() else None
+        if marks.main_size is None:
+            # 首轮：主文件由本次写出，直接删除（journal 若存在一并清理）
+            if current_main is not None:
+                path.unlink(missing_ok=True)
+            journal.unlink(missing_ok=True)
+            return
+        if current_main != marks.main_size:
+            return
+        if marks.journal_size is None:
+            journal.unlink(missing_ok=True)
+            return
+        self._truncate_sync(journal, marks.journal_size)
+
+    async def discard_turn_payload(
+        self,
+        *,
+        project_id: int,
+        execution_id: int,
+        trace_ref: str,
+        marks: TurnFileMarks,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """AUDIT-006：清理围栏失效后刚写出的孤儿轮次（尽力而为，失败仅告警）。"""
+        try:
+            await _run_write(
+                self._discard_turn_sync,
+                str(trace_ref),
+                int(project_id),
+                marks,
+                domain_code,
+                stage,
+            )
+        except Exception:
+            logger.warning(
+                "回滚孤儿轮次写盘失败 execution=%s ref=%s",
+                execution_id,
+                trace_ref,
+                exc_info=True,
+            )
+
     async def append_or_save_execution_trace(
         self,
         *,

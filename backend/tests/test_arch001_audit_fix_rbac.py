@@ -170,12 +170,15 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
     """ARCH-009：真实迁移 upgrade → downgrade → upgrade，校验单表归一与旧表裁撤。"""
     import psycopg
 
-    admin_url = os.environ.get("MIGRATION_DATABASE_URL") or ""
+    from agent_eval.core.config import settings
+
+    # 优先取进程环境变量；未导出时回退仓库 backend/.env 的 MIGRATION_DATABASE_URL
+    # （Batch B 门禁要求以 .env 的低权限配置运行全量验证，不应因未 export 而失败）。
+    admin_url = os.environ.get("MIGRATION_DATABASE_URL") or settings.migration_database_url
     if not admin_url:
         pytest.fail("需要 MIGRATION_DATABASE_URL 执行真实迁移往返验证")
     from alembic import command
 
-    from agent_eval.core.config import settings
     from agent_eval.db.migrations import alembic_config
 
     match = re.match(r"^(postgresql(?:\+psycopg)?://[^/]+/)([^?]+)(.*)$", admin_url)

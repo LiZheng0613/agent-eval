@@ -1774,8 +1774,11 @@ async def test_p0_03_lease_renew_failure_cancels_inflight_execution(
     monkeypatch.setattr(settings, "inline_worker_enabled", False)
     monkeypatch.setattr(settings, "case_lease_renew_seconds", 1.0)
 
-    async def fake_renew_batch(_worker_id: str, _items: list[tuple[int, int]]) -> set[int]:
+    async def fake_renew_batch(
+        _worker_id: str, _items: list[tuple[int, int]], **_kwargs: Any
+    ) -> set[int]:
         # ARCH-008：租约续期已上移为 Worker 级批量续租；返回空集合模拟租约已易主。
+        # AUDIT-006：真实实现额外接受 ``busy`` 出参集合（SKIP LOCKED 跳过的行），此处兼容。
         return set()
 
     monkeypatch.setattr(queue_module, "renew_leases_batch", fake_renew_batch)

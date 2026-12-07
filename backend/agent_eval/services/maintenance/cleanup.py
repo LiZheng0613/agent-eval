@@ -275,6 +275,8 @@ class CleanupPreview:
     execution_rows: int
     task_rows: int
     generated_at: datetime = field(default_factory=now)
+    #: AUDIT-026：因留存配置非法被跳过的项目及其错误，便于前端标注而非整个接口 500
+    errors: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -391,17 +393,35 @@ class CleanupService:
         selected = normalize_categories(categories)
         projects = await self._target_projects(project_id)
         trace_rows = execution_rows = task_rows = 0
+        errors: list[dict[str, Any]] = []
         for project in projects:
-            policy = self.policy.for_project(project)
-            stats = await self._preview_project(project, selected, policy)
+            # AUDIT-026：单个项目留存配置非法只标注该项目失败，不中断整份预览。
+            try:
+                policy = self.policy.for_project(project)
+                stats = await self._preview_project(project, selected, policy)
+            except Exception as exc:
+                logger.warning(
+                    "清理预览跳过配置非法的项目 project=%s: %s", project.id, exc
+                )
+                errors.append(
+                    {
+                        "project_id": int(project.id),
+                        "project_code": str(getattr(project, "code", "") or ""),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
             trace_rows += stats.get(CATEGORY_TRACE, 0)
             execution_rows += stats.get(CATEGORY_EXECUTION, 0)
             task_rows += stats.get(CATEGORY_TASK, 0)
-        effective = (
-            self.policy
-            if project_id is None or not projects
-            else self.policy.for_project(projects[0])
-        )
+        try:
+            effective = (
+                self.policy
+                if project_id is None or not projects
+                else self.policy.for_project(projects[0])
+            )
+        except Exception:
+            effective = self.policy
         return CleanupPreview(
             trace_retention_days=effective.trace_retention_days,
             execution_retention_days=effective.execution_retention_days,
@@ -409,6 +429,7 @@ class CleanupService:
             trace_rows=trace_rows,
             execution_rows=execution_rows,
             task_rows=task_rows,
+            errors=errors,
         )
 
     # ------------------------------------------------------------------ #
@@ -452,12 +473,12 @@ class CleanupService:
         try:
             projects = await self._target_projects(project_id)
             for project in projects:
-                policy = self.policy.for_project(project)
                 run_id: int | None = None
                 project_started = now()
                 project_status = "COMPLETED"
                 project_error: str | None = None
                 project_stats: dict[str, int] = {}
+                policy: RetentionPolicy | None = None
                 try:
                     run_id = await self._start_run(
                         project_id=project.id,
@@ -471,6 +492,9 @@ class CleanupService:
                         ),
                     )
                     run_ids.append(run_id)
+                    # AUDIT-026：留存配置解析移入 per-project 保护块——单个项目配置非法
+                    # 只把该项目的 run 标 FAILED 并继续清理其余项目，不再跳出整个循环。
+                    policy = self.policy.for_project(project)
                     if effective_dry_run:
                         project_stats = await self._preview_project(
                             project, selected, policy
@@ -500,11 +524,21 @@ class CleanupService:
                 except Exception as exc:
                     project_status = "FAILED"
                     project_error = f"{type(exc).__name__}: {exc}"
-                    if first_error is None:
+                    if isinstance(exc, ValidationError):
+                        # 项目级配置错误：该项目的 run 已标 FAILED，不阻断其余项目，
+                        # 也不再把整次平台清理判为失败（告警即可）。
+                        logger.warning(
+                            "项目留存配置非法，已跳过清理 project=%s run=%s: %s",
+                            project.id,
+                            run_id,
+                            exc,
+                        )
+                    elif first_error is None:
                         first_error = exc
-                    logger.exception(
-                        "数据清理失败 project=%s run=%s", project.id, run_id
-                    )
+                    if not isinstance(exc, ValidationError):
+                        logger.exception(
+                            "数据清理失败 project=%s run=%s", project.id, run_id
+                        )
                 finally:
                     for category, value in project_stats.items():
                         stats[category] = stats.get(category, 0) + int(value)

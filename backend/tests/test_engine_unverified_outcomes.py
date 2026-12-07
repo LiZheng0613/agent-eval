@@ -160,7 +160,8 @@ async def test_finalize_persists_error_kind(monkeypatch: pytest.MonkeyPatch) -> 
     record = _FakeRecord()
     executor = CaseExecutor()
 
-    async def fake_lock(db: Any, execution_id: int, fence: Any) -> Any:
+    async def fake_lock(db: Any, execution_id: int, fence: Any, **kwargs: Any) -> Any:
+        # AUDIT-006：锁外预检以 for_update=False 调用同一方法，这里一并兼容。
         return record
 
     monkeypatch.setattr(CaseExecutor, "_lock_fenced_record", staticmethod(fake_lock))

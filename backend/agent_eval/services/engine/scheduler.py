@@ -82,7 +82,12 @@ UNFINISHED_STATUSES = set(EXECUTION_UNFINISHED_STATUSES)
 
 
 async def emit_task_terminal_notification(task, metrics=None) -> None:
-    """ARCH-007：任务终态埋点（异常保护，绝不阻断调度器收口）。"""
+    """ARCH-007：任务终态埋点（异常保护，绝不阻断调度器收口）。
+
+    AUDIT-027：``event_uid`` 固定为 ``task-terminal:{task_id}:{status}``，依赖
+    ``notification_event.event_uid`` 唯一键幂等去重——同一任务的同一终态无论由
+    API abort 还是 N 个 Worker 的 ``finalize_task`` 补算触发多少次，都只产生 1 条事件。
+    """
     try:
         status = str(getattr(task, "status", "")).upper()
         event_type = {
@@ -134,6 +139,7 @@ async def emit_task_terminal_notification(task, metrics=None) -> None:
             message=message,
             level=level,
             payload=payload,
+            event_uid=f"task-terminal:{int(task.id)}:{status}",
         )
         if status == "COMPLETED" and total > 0 and pass_rate < 95.0:
             await emit_notification_event(
@@ -972,7 +978,8 @@ class BatchScheduler:
                 )
                 .values(
                     status=ExecutionStatus.ABORTED.value,
-                    pass_flag=False,
+                    # AUDIT-022：人工/故障终止不是被测 Agent 失败，pass_flag 保持 NULL
+                    pass_flag=None,
                     error_message="服务重启导致执行中断",
                     finished_at=now(),
                 )
@@ -3264,7 +3271,9 @@ class BatchScheduler:
             )
             .values(
                 status=ExecutionStatus.ABORTED.value,
-                pass_flag=False,
+                # AUDIT-022：人工终止不是被测 Agent 失败，pass_flag 置 NULL 以便
+                # 通过率统计（按 pass_flag 非空计数）天然排除被终止用例。
+                pass_flag=None,
                 error_message=message,
                 finished_at=now(),
             )
@@ -3297,7 +3306,6 @@ class BatchScheduler:
                 type="status",
                 execution_id=execution_id,
                 status=ExecutionStatus.ABORTED.value,
-                pass_flag=False,
                 error_message=message,
                 timestamp=timestamp,
             )

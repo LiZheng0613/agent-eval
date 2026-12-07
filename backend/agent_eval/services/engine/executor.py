@@ -35,10 +35,12 @@ from agent_eval.models.enums import (
     ControlState,
     ExecutionSource,
     ExecutionStatus,
+    TaskStatus,
     TerminationStatus,
 )
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from agent_eval.models.gold_query import FactResult
+from agent_eval.models.task import BatchTask
 from agent_eval.models.telemetry_provider import TelemetryProvider
 from agent_eval.schemas.case import normalize_request_variables
 from agent_eval.schemas.task import ExecutionProgressEvent, TurnTraceOut
@@ -74,6 +76,7 @@ from agent_eval.services.llm.client import LLMClient
 from agent_eval.services.llm.retry import chat_json
 from agent_eval.services.storage.trace_store import (
     HEAVY_TRACE_FIELDS,
+    TraceFileStore,
     TraceStorageError,
     trace_store,
 )
@@ -284,6 +287,7 @@ class CaseExecutor:
         claimed_worker_id: str | None = None,
         expected_reclaim_count: int | None = None,
         yield_event: asyncio.Event | None = None,
+        timeout_event: asyncio.Event | None = None,
     ) -> int:
         """执行单条用例。
 
@@ -292,6 +296,8 @@ class CaseExecutor:
         租约被回收或任务已终止后，晚到的结果一律丢弃（``LeaseLostError``）。
         ``expected_reclaim_count`` 由队列抢占时透传，在接管行锁内强制比对，
         消除 claim_batch 到 _adopt_execution 之间的代际错位窗口。
+        ``timeout_event``（AUDIT-006）由队列在硬超时取消前置位：执行器据此跳过
+        ABORTED 收口，终态由队列在行锁释放后统一落 ERROR(HARD_TIMEOUT)。
         """
         # 任务显式指定环境时，把它固化进本次执行快照，确保快照/轨迹与实际请求一致；
         # 未指定时保留用例自身绑定，由用例快照决定。
@@ -459,6 +465,14 @@ class CaseExecutor:
                 # 不得写 ABORTED；由队列 wrapper 按围栏回滚为 QUEUED。
                 logger.warning(
                     "执行因槽位丢失让出 execution=%s，交由队列回滚 QUEUED",
+                    execution_id,
+                )
+                raise
+            if timeout_event is not None and timeout_event.is_set():
+                # AUDIT-006：硬超时取消——不在此处写 ABORTED，让持有的行锁随
+                # session 回滚立即释放，由队列统一落 ERROR(HARD_TIMEOUT)。
+                logger.warning(
+                    "执行因硬超时被取消 execution=%s，交由队列收口 ERROR(HARD_TIMEOUT)",
                     execution_id,
                 )
                 raise
@@ -1278,104 +1292,65 @@ class CaseExecutor:
         当 ``reclaim_count > 0``（本次为故障接管）时，同事务原子清空旧 Worker
         遗留的 TurnTrace / JudgeResult / FactResult 与执行汇总列，并重置冷盘
         ``.json.zst`` / ``.journal.json.zst``，避免旧尾部轮次永久残留。
+
+        AUDIT-006：按「锁外预检 → 锁外写冷盘 → 短事务持锁复核并落库」三段执行，
+        占位行锁内不再执行重置 / 压缩写盘等阻塞 I/O；预检与落库之间围栏若已
+        变化，持锁复核会再次失配，由调用方按 ``LeaseLostError`` 丢弃本次执行。
         """
-        async with trace_store.write_permit(), SessionLocal() as db:
-            record = await db.scalar(
-                select(ExecutionRecord)
-                .where(ExecutionRecord.id == execution_id)
-                .with_for_update()
-                .options(noload("*"))
-            )
-            if record is None:
-                raise ValidationError(f"待执行记录不存在: {execution_id}")
-            actual_reclaim_count = int(record.reclaim_count or 0)
-            if (
-                expected_reclaim_count is not None
-                and actual_reclaim_count != int(expected_reclaim_count)
-            ):
-                await db.rollback()
-                raise LeaseLostError(
-                    f"执行记录 {execution_id} 租约代际已变化: "
-                    f"expected={expected_reclaim_count} actual={actual_reclaim_count}"
+        async with trace_store.write_permit():
+            # ---- 锁外预检：围栏 / 状态校验不持行锁 ----
+            async with SessionLocal() as db:
+                record = await self._lock_fenced_record(
+                    db, execution_id, None, for_update=False
                 )
-            if claimed_worker_id is not None:
-                if str(record.claimed_by_worker_id or "") != claimed_worker_id:
-                    await db.rollback()
+                if record is None:
+                    raise ValidationError(f"待执行记录不存在: {execution_id}")
+                actual_reclaim_count = int(record.reclaim_count or 0)
+                if (
+                    expected_reclaim_count is not None
+                    and actual_reclaim_count != int(expected_reclaim_count)
+                ):
+                    raise LeaseLostError(
+                        f"执行记录 {execution_id} 租约代际已变化: "
+                        f"expected={expected_reclaim_count} actual={actual_reclaim_count}"
+                    )
+                if claimed_worker_id is not None and str(
+                    record.claimed_by_worker_id or ""
+                ) != claimed_worker_id:
                     raise LeaseLostError(
                         f"执行记录 {execution_id} 已不由 Worker {claimed_worker_id} 持有"
                     )
-                if progress is not None:
-                    progress.fence = _ExecutionFence(
-                        worker_id=claimed_worker_id,
-                        reclaim_count=actual_reclaim_count,
+                if str(record.status) not in {
+                    ExecutionStatus.QUEUED.value,
+                    ExecutionStatus.RUNNING.value,
+                }:
+                    raise ValidationError(
+                        f"执行记录状态不可执行: {execution_id} status={record.status}"
                     )
+                old_trace_ref = record.trace_blob_ref
+                record_id = int(record.id)
+            if claimed_worker_id is not None and progress is not None:
+                progress.fence = _ExecutionFence(
+                    worker_id=claimed_worker_id,
+                    reclaim_count=actual_reclaim_count,
+                )
             if progress is not None:
                 progress.reclaim_count = actual_reclaim_count
-            if str(record.status) not in {
-                ExecutionStatus.QUEUED.value,
-                ExecutionStatus.RUNNING.value,
-            }:
-                raise ValidationError(
-                    f"执行记录状态不可执行: {execution_id} status={record.status}"
-                )
-            old_trace_ref = record.trace_blob_ref
-            if actual_reclaim_count > 0:
-                # 接管清场：与刷新占位行同一事务，避免新 Worker 提前结束留下旧轮次。
-                await db.execute(
-                    delete(TurnTrace).where(TurnTrace.execution_id == execution_id)
-                )
-                await db.execute(
-                    delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
-                )
-                await db.execute(
-                    delete(FactResult).where(FactResult.execution_id == execution_id)
-                )
-                record.turns_used = 0
-                record.total_score = None
-                record.pass_flag = None
-                record.termination_status = None
-                record.rule_result = None
-                record.judge_result = None
-                record.answer_grading = None
-                record.fact_results = None
-                record.self_check = None
-                record.diagnostics = None
-                record.trace_blob_ref = None
-                # ARCH-006：故障接管重跑必须作废旧异步回填调度
-                record.telemetry_status = "NONE"
-                record.telemetry_attempts = 0
-                record.telemetry_next_retry_at = None
-            record.status = ExecutionStatus.RUNNING.value
-            record.started_at = now()
-            record.finished_at = None
-            record.error_kind = None
-            record.error_message = None
-            record.source = source
-            record.task_id = task_id
-            record.case_version = int(case_version)
-            record.attempt_no = max(1, int(attempt_no))
-            record.environment_id = environment_id or snapshot.get("environment_id")
-            record.grading_mode = str(snapshot.get("grading_mode") or "LEGACY")
-            max_turns_raw = snapshot.get("max_turns")
-            if max_turns_raw:
-                try:
-                    record.max_turns = max(
-                        1, min(int(max_turns_raw), settings.max_turns_hard_limit)
-                    )
-                except (TypeError, ValueError):
-                    record.max_turns = None
-            trace_ref: str | None = record.trace_blob_ref
+            # ---- 锁外写冷盘：接管清场重置 + 冻结快照落盘 ----
+            trace_ref: str | None = old_trace_ref
+            inline_snapshot: dict[str, Any] | None = None
             project_id = current_project_id()
             if project_id is None:
                 if not settings.trace_inline_fallback:
                     raise TraceStorageError("缺少项目上下文，无法写入 Trace 冷数据")
-                record.case_snapshot = snapshot
+                inline_snapshot = snapshot
             else:
                 if actual_reclaim_count > 0:
+                    # 接管清场：旧轨迹与新租约的轮次互不相干，先重置冷盘文件。
                     try:
                         await trace_store.reset_execution_trace(
                             project_id=int(project_id),
-                            execution_id=int(record.id),
+                            execution_id=record_id,
                             task_id=task_id,
                             trace_ref=old_trace_ref,
                             domain_code=current_domain_code_var.get(),
@@ -1386,13 +1361,13 @@ class CaseExecutor:
                             raise
                         logger.warning(
                             "接管清场重置冷盘 Trace 失败，继续使用新轨迹 execution=%s",
-                            record.id,
+                            record_id,
                             exc_info=True,
                         )
                 try:
                     ref = await trace_store.save_execution_trace(
                         project_id=int(project_id),
-                        execution_id=int(record.id),
+                        execution_id=record_id,
                         task_id=task_id,
                         payload={
                             "case_snapshot": snapshot,
@@ -1405,16 +1380,82 @@ class CaseExecutor:
                         stage=current_project_stage_var.get(),
                     )
                     trace_ref = ref.ref
-                    record.trace_blob_ref = ref.ref
-                    record.case_snapshot = None
                 except TraceStorageError:
                     if not settings.trace_inline_fallback:
                         raise
                     logger.warning(
-                        "Trace 落盘不可用，回退 PG 内联 execution=%s", record.id
+                        "Trace 落盘不可用，回退 PG 内联 execution=%s", record_id
                     )
-                    record.case_snapshot = snapshot
-            await db.commit()
+                    inline_snapshot = snapshot
+                    if actual_reclaim_count > 0:
+                        trace_ref = None
+            # ---- 短事务：持锁复核围栏并落库，提交即释放占位行锁 ----
+            async with SessionLocal() as db:
+                record = await self._lock_fenced_record(
+                    db, execution_id, progress.fence if progress is not None else None
+                )
+                if (
+                    record is None
+                    or (
+                        expected_reclaim_count is not None
+                        and int(record.reclaim_count or 0) != int(expected_reclaim_count)
+                    )
+                    or str(record.status)
+                    not in {ExecutionStatus.QUEUED.value, ExecutionStatus.RUNNING.value}
+                ):
+                    await db.rollback()
+                    logger.warning(
+                        "STALE_RESULT_DISCARDED execution=%s reason=adopt_fence_mismatch",
+                        execution_id,
+                    )
+                    raise LeaseLostError(f"执行记录 {execution_id} 租约已易主，放弃接管")
+                if actual_reclaim_count > 0:
+                    # 接管清场：与刷新占位行同一事务，避免新 Worker 提前结束留下旧轮次。
+                    await db.execute(
+                        delete(TurnTrace).where(TurnTrace.execution_id == execution_id)
+                    )
+                    await db.execute(
+                        delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
+                    )
+                    await db.execute(
+                        delete(FactResult).where(FactResult.execution_id == execution_id)
+                    )
+                    record.turns_used = 0
+                    record.total_score = None
+                    record.pass_flag = None
+                    record.termination_status = None
+                    record.rule_result = None
+                    record.judge_result = None
+                    record.answer_grading = None
+                    record.fact_results = None
+                    record.self_check = None
+                    record.diagnostics = None
+                    # ARCH-006：故障接管重跑必须作废旧异步回填调度
+                    record.telemetry_status = "NONE"
+                    record.telemetry_attempts = 0
+                    record.telemetry_next_retry_at = None
+                record.status = ExecutionStatus.RUNNING.value
+                record.started_at = now()
+                record.finished_at = None
+                record.error_kind = None
+                record.error_message = None
+                record.source = source
+                record.task_id = task_id
+                record.case_version = int(case_version)
+                record.attempt_no = max(1, int(attempt_no))
+                record.environment_id = environment_id or snapshot.get("environment_id")
+                record.grading_mode = str(snapshot.get("grading_mode") or "LEGACY")
+                max_turns_raw = snapshot.get("max_turns")
+                if max_turns_raw:
+                    try:
+                        record.max_turns = max(
+                            1, min(int(max_turns_raw), settings.max_turns_hard_limit)
+                        )
+                    except (TypeError, ValueError):
+                        record.max_turns = None
+                record.trace_blob_ref = trace_ref
+                record.case_snapshot = inline_snapshot
+                await db.commit()
             return trace_ref
 
     async def _bind_environment(
@@ -1447,15 +1488,25 @@ class CaseExecutor:
 
     @staticmethod
     async def _lock_fenced_record(
-        db: AsyncSession, execution_id: int, fence: _ExecutionFence | None
+        db: AsyncSession,
+        execution_id: int,
+        fence: _ExecutionFence | None,
+        *,
+        for_update: bool = True,
     ) -> ExecutionRecord | None:
-        """行锁内读取执行记录并校验围栏；失配返回 None，调用方必须丢弃本次写入。"""
-        record = await db.scalar(
+        """行锁内读取执行记录并校验围栏；失配返回 None，调用方必须丢弃本次写入。
+
+        ``for_update=False`` 为 AUDIT-006 新增的锁外轻量预检：不持 ``FOR UPDATE``，
+        仅用于在写冷盘前提前发现围栏失效，真正的围栏复核仍以持锁读取为准。
+        """
+        stmt = (
             select(ExecutionRecord)
             .where(ExecutionRecord.id == execution_id)
-            .with_for_update()
             .options(noload("*"))
         )
+        if for_update:
+            stmt = stmt.with_for_update()
+        record = await db.scalar(stmt)
         if record is None or not _fence_holds(record, fence):
             return None
         return record
@@ -1470,6 +1521,60 @@ class CaseExecutor:
         except Exception:
             return False
         return state in {ControlState.ABORTING.value, ControlState.ABORTED.value}
+
+    @staticmethod
+    async def _task_abort_intended_db(db: AsyncSession, task_id: int | None) -> bool:
+        """同事务内按 ``batch_task`` 行复核终止意图（AUDIT-006）。
+
+        锁内复核改读 DB 而非 Redis：``abort`` 落库时会把 ``control_state`` 置为
+        ABORTING，与 Redis 控制位同义；按主键读取不触发行锁等待，也避免在持有
+        执行行锁期间进行可能挂起 5s 的 Redis 往返。
+        """
+        if task_id is None:
+            return False
+        row = await db.execute(
+            select(BatchTask.status, BatchTask.control_state).where(
+                BatchTask.id == int(task_id)
+            )
+        )
+        status, control = row.one_or_none() or (None, None)
+        return str(status or "") != TaskStatus.RUNNING.value or str(control or "") in {
+            ControlState.ABORTING.value,
+            ControlState.ABORTED.value,
+        }
+
+    async def _precheck_fence(
+        self,
+        execution_id: int,
+        *,
+        fence: _ExecutionFence | None,
+        task_id: int | None,
+        active_only: bool = False,
+    ) -> tuple[bool, str]:
+        """AUDIT-006：写冷盘前的锁外轻量围栏预检（不持行锁、不做磁盘 I/O）。
+
+        返回 ``(ok, reason)``；``reason`` 为 ``fence_mismatch`` / ``terminal_status``
+        / ``task_aborted`` 之一，供调用方打点。预检通过不代表围栏仍然有效，
+        持锁事务内必须再次复核。
+        """
+        try:
+            async with SessionLocal() as db:
+                record = await self._lock_fenced_record(db, execution_id, fence, for_update=False)
+                if record is None:
+                    return False, "fence_mismatch"
+                if active_only and str(record.status) not in ACTIVE_EXEC_STATUSES:
+                    return False, "terminal_status"
+                if fence is not None and (
+                    await self._task_abort_intended(task_id)
+                    or await self._task_abort_intended_db(db, task_id)
+                ):
+                    return False, "task_aborted"
+        except LeaseLostError:
+            raise
+        except Exception:
+            # 预检只是优化路径：读库失败不影响后续持锁复核的权威判定。
+            logger.debug("围栏预检读取失败 execution=%s", execution_id, exc_info=True)
+        return True, ""
 
     async def _save_turn(
         self,
@@ -1498,36 +1603,38 @@ class CaseExecutor:
         if isinstance(light_data.get("final_answer"), str):
             light_data["final_answer"] = light_data["final_answer"][:1000]
         turn_index = int(data.get("turn_index") or 0)
+        fence = progress.fence if progress is not None else None
+        task_id = progress.task_id if progress is not None else None
+        trace_ref = progress.trace_ref if progress is not None else None
+        project_id = current_project_id()
         # ARCH-008：先拿写盘许可再进入 DB 事务，排队协程零占用 DB 连接/行锁。
-        async with trace_store.write_permit(), SessionLocal() as db:
-            # 围栏校验必须在写 Trace 文件之前：租约已易主时绝不能覆盖新持有方的轨迹。
-            fence = progress.fence if progress is not None else None
-            record = await self._lock_fenced_record(db, execution_id, fence)
-            if record is None:
-                await db.rollback()
-                logger.warning(
-                    "STALE_RESULT_DISCARDED turn=%s execution=%s reason=fence_mismatch",
-                    turn_index,
-                    execution_id,
+        # AUDIT-006：压缩写盘在行锁外完成——① 锁外轻量预检围栏，② 受 write_permit()
+        # 限流写冷盘，③ 短事务 SELECT ... FOR UPDATE 复核围栏并只落 DB 元数据。
+        # 围栏在 ③ 失配时回滚刚写出的孤儿轮次文件，租约易主期间绝不留下脏轨迹。
+        async with trace_store.write_permit():
+            ok, reason = await self._precheck_fence(
+                execution_id, fence=fence, task_id=task_id
+            )
+            if not ok:
+                self._log_stale_turn(execution_id, turn_index, reason)
+                raise LeaseLostError(
+                    f"执行记录 {execution_id} 租约已易主，丢弃第 {turn_index} 轮"
+                    if reason == "fence_mismatch"
+                    else f"任务已终止，丢弃执行 {execution_id} 的第 {turn_index} 轮"
                 )
-                raise LeaseLostError(f"执行记录 {execution_id} 租约已易主，丢弃第 {turn_index} 轮")
-            if fence is not None and await self._task_abort_intended(
-                progress.task_id if progress else None
-            ):
-                await db.rollback()
-                logger.warning(
-                    "STALE_RESULT_DISCARDED turn=%s execution=%s reason=task_aborted",
-                    turn_index,
-                    execution_id,
-                )
-                raise LeaseLostError(f"任务已终止，丢弃执行 {execution_id} 的第 {turn_index} 轮")
-            trace_ref = progress.trace_ref if progress is not None else None
-            task_id = progress.task_id if progress is not None else None
-            project_id = current_project_id()
             stored = False
             payload_size: int | None = None
+            marks: TraceFileStore.TurnFileMarks | None = None
             if project_id is not None:
                 try:
+                    if trace_ref:
+                        marks = await trace_store.turn_file_marks(
+                            project_id=int(project_id),
+                            execution_id=int(execution_id),
+                            trace_ref=trace_ref,
+                            domain_code=current_domain_code_var.get(),
+                            stage=current_project_stage_var.get(),
+                        )
                     ref = await trace_store.write_turn_payload(
                         project_id=int(project_id),
                         execution_id=int(execution_id),
@@ -1557,37 +1664,63 @@ class CaseExecutor:
             if not stored:
                 # 回退：重型字段仍写 PG，保持旧读路径可用。
                 light_data.update(heavy_payload)
-            # 幂等替换：同一执行的同一轮次只保留一行，杜绝旧尝试残留重复写入。
-            await db.execute(
-                delete(TurnTrace).where(
-                    TurnTrace.execution_id == execution_id,
-                    TurnTrace.turn_index == turn_index,
+            # 短事务：持锁复核围栏后只写 DB 元数据，提交即释放行锁。
+            async with SessionLocal() as db:
+                record = await self._lock_fenced_record(db, execution_id, fence)
+                stale_reason = ""
+                if record is None:
+                    stale_reason = "fence_mismatch"
+                elif fence is not None and (
+                    await self._task_abort_intended_db(db, task_id)
+                    or await self._task_abort_intended(task_id)
+                ):
+                    stale_reason = "task_aborted"
+                if stale_reason:
+                    await db.rollback()
+                    self._log_stale_turn(execution_id, turn_index, stale_reason)
+                    if stored and trace_ref and project_id is not None:
+                        # 围栏失效：清理刚写出的孤儿轮次，避免污染新租约持有方的轨迹。
+                        await trace_store.discard_turn_payload(
+                            project_id=int(project_id),
+                            execution_id=int(execution_id),
+                            trace_ref=trace_ref,
+                            marks=marks or TraceFileStore.TurnFileMarks(None, None),
+                            domain_code=current_domain_code_var.get(),
+                            stage=current_project_stage_var.get(),
+                        )
+                        if progress is not None:
+                            progress.trace_ref = None
+                    raise LeaseLostError(
+                        f"执行记录 {execution_id} 租约已易主，丢弃第 {turn_index} 轮"
+                        if stale_reason == "fence_mismatch"
+                        else f"任务已终止，丢弃执行 {execution_id} 的第 {turn_index} 轮"
+                    )
+                # 幂等替换：同一执行的同一轮次只保留一行，杜绝旧尝试残留重复写入。
+                await db.execute(
+                    delete(TurnTrace).where(
+                        TurnTrace.execution_id == execution_id,
+                        TurnTrace.turn_index == turn_index,
+                    )
                 )
-            )
-            row = TurnTrace(execution_id=execution_id, **light_data)
-            if stored and trace_ref:
-                row.trace_blob_ref = trace_ref
-                row.payload_size_bytes = payload_size
-            db.add(row)
-            # 先 flush 拿到主键与 created_at，再在 commit 前序列化：
-            # commit 默认会过期对象，之后再读属性会触发异步懒加载。
-            await db.flush()
-            try:
-                event_data = {
-                    field: getattr(row, field)
-                    for field in TurnTraceOut.model_fields
-                    if hasattr(row, field)
-                }
-                event_data.update(heavy_payload)
-                turn_payload: TurnTraceOut | None = TurnTraceOut.model_validate(
-                    event_data
-                )
-            except Exception:
-                # 事件序列化失败不能影响用例落库；前端收到无载荷的 turn
-                # 事件时会自动回退到一次详情对账。
-                logger.debug("轮次事件序列化失败 execution=%s", execution_id, exc_info=True)
-                turn_payload = None
-            await db.commit()
+                row = TurnTrace(execution_id=execution_id, **light_data)
+                if stored and trace_ref:
+                    row.trace_blob_ref = trace_ref
+                    row.payload_size_bytes = payload_size
+                db.add(row)
+                await db.commit()
+        try:
+            event_data = {
+                field: getattr(row, field)
+                for field in TurnTraceOut.model_fields
+                if hasattr(row, field)
+            }
+            event_data.update(heavy_payload)
+            turn_payload: TurnTraceOut | None = TurnTraceOut.model_validate(event_data)
+        except Exception:
+            # 事件序列化失败不能影响用例落库；前端收到无载荷的 turn
+            # 事件时会自动回退到一次详情对账。
+            logger.debug("轮次事件序列化失败 execution=%s", execution_id, exc_info=True)
+            turn_payload = None
         await _publish_execution_event(
             execution_id,
             event_type="turn",
@@ -1595,6 +1728,24 @@ class CaseExecutor:
             turn_index=turn_index,
             turns_used=turn_index,
             turn=turn_payload,
+        )
+
+    @staticmethod
+    def _log_stale_turn(execution_id: int, turn_index: int, reason: str) -> None:
+        logger.warning(
+            "STALE_RESULT_DISCARDED turn=%s execution=%s reason=%s",
+            turn_index,
+            execution_id,
+            reason,
+        )
+
+    @staticmethod
+    def _log_stale_finalize(execution_id: int, status: str, reason: str) -> None:
+        logger.warning(
+            "STALE_RESULT_DISCARDED execution=%s status=%s reason=%s",
+            execution_id,
+            status,
+            reason,
         )
 
     async def _run_telemetry_sync(
@@ -1846,28 +1997,25 @@ class CaseExecutor:
             return True
         fence = progress.fence if progress is not None else None
         task_id = progress.task_id if progress is not None else None
-        # P1-4：写冷盘前必须持行锁校验租约围栏（与 _save_turn / _finalize 同口径）。
+        # P1-4：写冷盘前必须校验租约围栏（与 _save_turn / _finalize 同口径）。
         # 阶段 A 的 LLM 判分可能超过租约，记录被回收重排后旧 Worker 绝不能再把
-        # 遥测轨迹合并进新持有方的 .json.zst。锁在整段文件写入期间保持，
-        # 保证「校验 → 落盘」之间不会插入 reclaim；写完后回滚释放行锁（只读校验）。
+        # 遥测轨迹合并进新持有方的 .json.zst。
+        # AUDIT-006：围栏校验改为锁外轻量预检，压缩 / fsync 不再在 FOR UPDATE 持锁
+        # 期间执行；回收方接管时会先重置轨迹文件，预检与写盘之间的极短窗口即便
+        # 命中，晚到的遥测也会被随后的重置一并清除。
         try:
-            async with trace_store.write_permit(), SessionLocal() as db:
-                record = await self._lock_fenced_record(db, execution_id, fence)
-                if record is None:
-                    await db.rollback()
-                    logger.warning(
-                        "STALE_TELEMETRY_DISCARDED execution=%s reason=fence_mismatch",
-                        execution_id,
-                    )
-                    return False
-                if fence is not None and await self._task_abort_intended(task_id):
-                    await db.rollback()
-                    logger.warning(
-                        "STALE_TELEMETRY_DISCARDED execution=%s reason=task_aborted",
-                        execution_id,
-                    )
-                    return False
-                saved = True
+            ok, reason = await self._precheck_fence(
+                execution_id, fence=fence, task_id=task_id
+            )
+            if not ok:
+                logger.warning(
+                    "STALE_TELEMETRY_DISCARDED execution=%s reason=%s",
+                    execution_id,
+                    reason,
+                )
+                return False
+            saved = True
+            async with trace_store.write_permit():
                 try:
                     await trace_store.save_execution_trace(
                         project_id=int(project_id),
@@ -1884,8 +2032,7 @@ class CaseExecutor:
                     logger.warning(
                         "遥测轨道写盘失败 execution=%s", execution_id, exc_info=True
                     )
-                await db.rollback()
-                return saved
+            return saved
         except TraceStorageError:
             logger.warning("遥测轨道写盘失败 execution=%s", execution_id, exc_info=True)
             return False
@@ -1934,68 +2081,127 @@ class CaseExecutor:
         redacted_judges = [
             _redact_judge_outcome(judge, secrets) for judge in outcome.judges
         ]
-        async with trace_store.write_permit(), SessionLocal() as db:
-            # 行锁内校验围栏：写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
-            # selectin 把已写完的大 JSON 报文再拉一遍。
-            record = await self._lock_fenced_record(db, execution_id, fence)
-            if (
-                record is None
-                or str(record.status) not in ACTIVE_EXEC_STATUSES
-                or (fence is not None and await self._task_abort_intended(task_id))
-            ):
-                await db.rollback()
-                logger.warning(
-                    "STALE_RESULT_DISCARDED execution=%s status=%s reason=%s",
-                    execution_id,
-                    outcome.status,
-                    (
-                        "fence_mismatch"
-                        if record is None
-                        else (
-                            "terminal_status"
-                            if str(record.status) not in ACTIVE_EXEC_STATUSES
-                            else "task_aborted"
-                        )
-                    ),
-                )
+        # AUDIT-006：终态行锁内只做围栏复核与 DB 列写入；冷盘收口写盘与 Redis epoch
+        # 刷新全部移到提交之后，行锁不再被压缩 / fsync 或 Redis 往返拖住。
+        async with trace_store.write_permit():
+            ok, reason = await self._precheck_fence(
+                execution_id, fence=fence, task_id=task_id, active_only=True
+            )
+            if not ok:
+                self._log_stale_finalize(execution_id, outcome.status, reason)
                 return False
-            record.status = outcome.status
-            record.pass_flag = outcome.pass_flag
-            record.error_kind = outcome.error_kind
-            record.total_score = outcome.total_score
-            record.termination_status = outcome.termination_status
-            record.turns_used = outcome.turns_used
-            record.latency_ms = outcome.latency_ms
-            record.ttft_ms = outcome.ttft_ms
-            record.simulator_tokens = outcome.simulator_tokens
-            record.judge_tokens = outcome.judge_tokens
-            record.rule_result = redacted_rule_result
-            record.judge_result = redacted_judge_result
-            record.simulator_template_version = ctx.simulator_prompt_version
-            record.judge_template_version = ctx.judge_prompt_version
-            record.error_message = error_message
-            record.grading_mode = outcome.grading_mode
-            record.answer_grading = redacted_answer_grading
-            record.fact_results = redacted_fact_results
-            record.diagnostics = redacted_diagnostics
-            record.lucky_pass = outcome.lucky_pass
-            record.root_cause = outcome.root_cause
-            record.grader_version = outcome.grader_version
-            record.as_of = outcome.as_of
-            # ARCH-006：仅落 3 个调度列；轨道明细全部在冷盘 .json.zst
-            record.telemetry_status = outcome.telemetry_status
-            record.telemetry_attempts = outcome.telemetry_attempts
-            record.telemetry_next_retry_at = outcome.telemetry_next_retry_at
-            record.self_check = redacted_self_check
-            record.finished_at = now()
+            record_source: str | None = None
+            record_project_id: int | None = None
+            async with SessionLocal() as db:
+                # 行锁内校验围栏：写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
+                # selectin 把已写完的大 JSON 报文再拉一遍。
+                record = await self._lock_fenced_record(db, execution_id, fence)
+                stale_reason = ""
+                if record is None:
+                    stale_reason = "fence_mismatch"
+                elif str(record.status) not in ACTIVE_EXEC_STATUSES:
+                    stale_reason = "terminal_status"
+                elif fence is not None and (
+                    await self._task_abort_intended_db(db, task_id)
+                    or await self._task_abort_intended(task_id)
+                ):
+                    stale_reason = "task_aborted"
+                if stale_reason:
+                    await db.rollback()
+                    self._log_stale_finalize(execution_id, outcome.status, stale_reason)
+                    return False
+                record.status = outcome.status
+                record.pass_flag = outcome.pass_flag
+                record.error_kind = outcome.error_kind
+                record.total_score = outcome.total_score
+                record.termination_status = outcome.termination_status
+                record.turns_used = outcome.turns_used
+                record.latency_ms = outcome.latency_ms
+                record.ttft_ms = outcome.ttft_ms
+                record.simulator_tokens = outcome.simulator_tokens
+                record.judge_tokens = outcome.judge_tokens
+                record.rule_result = redacted_rule_result
+                record.judge_result = redacted_judge_result
+                record.simulator_template_version = ctx.simulator_prompt_version
+                record.judge_template_version = ctx.judge_prompt_version
+                record.error_message = error_message
+                record.grading_mode = outcome.grading_mode
+                record.answer_grading = redacted_answer_grading
+                record.fact_results = redacted_fact_results
+                record.diagnostics = redacted_diagnostics
+                record.lucky_pass = outcome.lucky_pass
+                record.root_cause = outcome.root_cause
+                record.grader_version = outcome.grader_version
+                record.as_of = outcome.as_of
+                # ARCH-006：仅落 3 个调度列；轨道明细全部在冷盘 .json.zst
+                record.telemetry_status = outcome.telemetry_status
+                record.telemetry_attempts = outcome.telemetry_attempts
+                record.telemetry_next_retry_at = outcome.telemetry_next_retry_at
+                record.self_check = redacted_self_check
+                record.finished_at = now()
+                # 子表幂等替换：同一事务内先清理旧尝试残留行，再写入本次结果，
+                # 避免租约回收后新旧 Worker 各写一份 FactResult / JudgeResult。
+                await db.execute(
+                    delete(FactResult).where(FactResult.execution_id == execution_id)
+                )
+                await db.execute(
+                    delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
+                )
+                # P1-04：子表必须与 JSON 冗余列使用同一份已脱敏结果，避免目标回显的
+                # Token/Cookie 明文进入 PostgreSQL；字段构造前再做一次兜底脱敏。
+                for raw_item in redacted_fact_results or []:
+                    item = redact_secrets(raw_item, secrets)
+                    db.add(
+                        FactResult(
+                            execution_id=execution_id,
+                            fact_id=str(item.get("fact_id") or "")[:64],
+                            kind=str(item.get("kind") or "scalar")[:16],
+                            label=(str(item.get("label"))[:200] if item.get("label") else None),
+                            expected=_json_value(item.get("expected")),
+                            actual=_json_value(item.get("actual")),
+                            passed=bool(item.get("passed")),
+                            reason=(str(item.get("reason"))[:512] if item.get("reason") else None),
+                            evidence_ref=(
+                                str(item.get("evidence_ref"))[:256]
+                                if item.get("evidence_ref")
+                                else None
+                            ),
+                            is_gate=bool(item.get("is_gate", True)),
+                        )
+                    )
+                for judge in redacted_judges:
+                    db.add(
+                        JudgeResult(
+                            execution_id=execution_id,
+                            model_config_id=judge.model_id,
+                            model_name=judge.model_name,
+                            pass_flag=judge.pass_flag,
+                            total_score=judge.total_score,
+                            dimension_scores=judge.dimension_scores,
+                            error_tags=judge.error_tags,
+                            reason=judge.reason,
+                            raw_response=judge.raw_response,
+                            judge_prompt=judge.judge_prompt,
+                            prompt_tokens=judge.prompt_tokens,
+                            completion_tokens=judge.completion_tokens,
+                        )
+                    )
+                record_source = str(getattr(record, "source", "") or "")
+                record_project_id = (
+                    int(record.project_id)
+                    if getattr(record, "project_id", None) is not None
+                    else None
+                )
+                await db.commit()
+            # 行锁已释放：执行轨迹收口（状态 / meta 合并压实）在锁外完成。
             if trace_ref:
-                project_id = current_project_id() or getattr(record, "project_id", None)
+                project_id = record_project_id or current_project_id()
                 if project_id is not None:
                     try:
                         ref = await trace_store.append_or_save_execution_trace(
                             project_id=int(project_id),
                             execution_id=int(execution_id),
-                            task_id=task_id if task_id is not None else record.task_id,
+                            task_id=task_id,
                             trace_ref=trace_ref,
                             domain_code=current_domain_code_var.get(),
                             stage=current_project_stage_var.get(),
@@ -2012,7 +2218,6 @@ class CaseExecutor:
                                 },
                             },
                         )
-                        record.trace_blob_ref = ref.ref
                         trace_ref = ref.ref
                     except TraceStorageError:
                         if not settings.trace_inline_fallback:
@@ -2020,62 +2225,9 @@ class CaseExecutor:
                         logger.warning(
                             "执行轨迹收口写盘失败 execution=%s", execution_id
                         )
-            # 子表幂等替换：同一事务内先清理旧尝试残留行，再写入本次结果，
-            # 避免租约回收后新旧 Worker 各写一份 FactResult / JudgeResult。
-            await db.execute(
-                delete(FactResult).where(FactResult.execution_id == execution_id)
-            )
-            await db.execute(
-                delete(JudgeResult).where(JudgeResult.execution_id == execution_id)
-            )
-            # P1-04：子表必须与 JSON 冗余列使用同一份已脱敏结果，避免目标回显的
-            # Token/Cookie 明文进入 PostgreSQL；字段构造前再做一次兜底脱敏。
-            for raw_item in redacted_fact_results or []:
-                item = redact_secrets(raw_item, secrets)
-                db.add(
-                    FactResult(
-                        execution_id=execution_id,
-                        fact_id=str(item.get("fact_id") or "")[:64],
-                        kind=str(item.get("kind") or "scalar")[:16],
-                        label=(str(item.get("label"))[:200] if item.get("label") else None),
-                        expected=_json_value(item.get("expected")),
-                        actual=_json_value(item.get("actual")),
-                        passed=bool(item.get("passed")),
-                        reason=(str(item.get("reason"))[:512] if item.get("reason") else None),
-                        evidence_ref=(
-                            str(item.get("evidence_ref"))[:256]
-                            if item.get("evidence_ref")
-                            else None
-                        ),
-                        is_gate=bool(item.get("is_gate", True)),
-                    )
-                )
-            for judge in redacted_judges:
-                db.add(
-                    JudgeResult(
-                        execution_id=execution_id,
-                        model_config_id=judge.model_id,
-                        model_name=judge.model_name,
-                        pass_flag=judge.pass_flag,
-                        total_score=judge.total_score,
-                        dimension_scores=judge.dimension_scores,
-                        error_tags=judge.error_tags,
-                        reason=judge.reason,
-                        raw_response=judge.raw_response,
-                        judge_prompt=judge.judge_prompt,
-                        prompt_tokens=judge.prompt_tokens,
-                        completion_tokens=judge.completion_tokens,
-                    )
-                )
-            await db.commit()
-            if str(getattr(record, "source", "") or "") != ExecutionSource.SANDBOX.value:
-                project_id = (
-                    int(record.project_id)
-                    if getattr(record, "project_id", None)
-                    else None
-                )
-                if project_id is not None:
-                    await read_cache.bump_epoch("stats_p", project_id)
+            if record_source != ExecutionSource.SANDBOX.value:
+                if record_project_id is not None:
+                    await read_cache.bump_epoch("stats_p", record_project_id)
                 await read_cache.bump_epoch("overview", "global")
         await _publish_execution_event(
             execution_id,
@@ -2182,7 +2334,9 @@ class CaseExecutor:
                 )
                 return
             record.status = ExecutionStatus.ABORTED
-            record.pass_flag = False
+            # AUDIT-022：ABORTED 属人工终止而非被测 Agent 失败，pass_flag 必须为 NULL，
+            # 否则所有按 pass_flag 聚合的通过率接口会把被终止用例计入失败分母。
+            record.pass_flag = None
             record.turns_used = turns_used
             if latency_ms is not None:
                 record.latency_ms = latency_ms
@@ -2196,7 +2350,6 @@ class CaseExecutor:
             execution_id,
             event_type="status",
             status=ExecutionStatus.ABORTED.value,
-            pass_flag=False,
             error_message="任务被终止",
         )
 

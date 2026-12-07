@@ -19,6 +19,7 @@ from agent_eval.api.v1.serializers import (
 from agent_eval.core.authz import get_current_project, require_any, require_module_access
 from agent_eval.core.cache import read_cache
 from agent_eval.core.config import settings
+from agent_eval.core.context import current_domain_code_var, current_project_stage_var
 from agent_eval.core.control_store import control_store
 from agent_eval.core.event_bus import event_bus
 from agent_eval.core.exceptions import ConflictError, NotFoundError
@@ -53,7 +54,12 @@ from agent_eval.schemas.task import (
     ExecutionPassRate,
 )
 from agent_eval.schemas.telemetry import TelemetryRefreshResult
+from agent_eval.services.engine.state_machine import EXECUTION_FINISHED_STATUSES
 from agent_eval.services.storage.hydrate import hydrate_execution_detail
+from agent_eval.services.telemetry.scheduler import (
+    is_sync_only_track,
+    mark_pending_sync_fallback,
+)
 from agent_eval.services.telemetry.slot import build_holder, provider_slot
 
 router = APIRouter(
@@ -145,25 +151,35 @@ async def execution_pass_rate(
     hours: int = Query(default=24, ge=1, le=24 * 30, description="统计窗口（小时）"),
     db: AsyncSession = Depends(get_db),
 ) -> ExecutionPassRate:
-    """按 started_at 统计最近 N 小时内的执行通过率，仅统计已判定（pass_flag 非空）的执行。
+    """按 started_at 统计最近 N 小时内的执行通过率，仅统计已判定（FINISHED 且 pass_flag 非空）的执行。
 
     沙盒试跑（SANDBOX）是作者侧草稿验证，不代表真实测试结果，不纳入通过率口径；
     单条调试（DEBUG）仍是正式的测试执行，保留统计。
+    AUDIT-022：分母统一为 ``EXECUTION_FINISHED_STATUSES``（不含 ABORTED）——人工终止
+    不是被测 Agent 失败，与 TaskMetrics / 任务详情 / 多轮报表口径一致。
     """
     since = datetime.now() - timedelta(hours=hours)
 
     async def _load() -> dict[str, Any]:
+        base_conditions = [
+            ExecutionRecord.started_at >= since,
+            ExecutionRecord.source != ExecutionSource.SANDBOX.value,
+        ]
+        total_row = (
+            await db.execute(
+                select(func.count(ExecutionRecord.id)).where(*base_conditions)
+            )
+        ).one()
         row = (
             await db.execute(
                 select(
-                    func.count(ExecutionRecord.id).label("total"),
-                    func.count(ExecutionRecord.pass_flag).label("measured"),
+                    func.count(ExecutionRecord.id).label("measured"),
                     func.sum(case((ExecutionRecord.pass_flag.is_(True), 1), else_=0)).label(
                         "passed"
                     ),
                 ).where(
-                    ExecutionRecord.started_at >= since,
-                    ExecutionRecord.source != ExecutionSource.SANDBOX,
+                    *base_conditions,
+                    ExecutionRecord.status.in_(sorted(EXECUTION_FINISHED_STATUSES)),
                 )
             )
         ).one()
@@ -171,7 +187,7 @@ async def execution_pass_rate(
         passed = int(row.passed or 0)
         return ExecutionPassRate(
             window_hours=hours,
-            total=int(row.total or 0),
+            total=int(total_row[0] or 0),
             measured=measured,
             passed=passed,
             pass_rate=round(passed / measured * 100, 2) if measured else None,
@@ -875,6 +891,19 @@ async def refresh_execution_telemetry(
         if str(record.telemetry_status or "").upper() == "FAILED":
             # P2-3：手工重拉 FAILED 记录时重置退避计数，使其完整重跑退避序列。
             record.telemetry_attempts = 0
+        # AUDIT-019：仅配置同步轨道的底座（GENERIC_HTTP 未开 async_detail_pipeline，
+        # 或环境 binding.async_enabled=false）在阶段 B 默认直接收敛 ENRICHED；手工重拉
+        # 必须在冷盘重新标记 pending_sync_fallback，调度器才会真正再次请求底座并刷新 Trace。
+        binding = dict(getattr(env, "telemetry_binding", None) or {})
+        if record.trace_blob_ref and is_sync_only_track(provider, binding):
+            await mark_pending_sync_fallback(
+                project_id=int(record.project_id or current_project_id() or 0),
+                execution_id=execution_id,
+                task_id=record.task_id,
+                trace_ref=str(record.trace_blob_ref),
+                domain_code=current_domain_code_var.get(),
+                stage=current_project_stage_var.get(),
+            )
         record.telemetry_status = "PENDING"
         record.telemetry_next_retry_at = now()
         await db.commit()

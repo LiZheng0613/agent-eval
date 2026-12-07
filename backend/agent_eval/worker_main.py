@@ -28,19 +28,22 @@ from agent_eval.core.context import log_context
 from agent_eval.core.control_store import control_store
 from agent_eval.core.event_bus import event_bus
 from agent_eval.core.logging import get_logger, setup_logging
+from agent_eval.core.secret_masker import mask_url_credentials
 from agent_eval.db.rls import verify_rls_runtime_role
 from agent_eval.db.session import dispose_engine, engine
 from agent_eval.services.engine.capacity import (
     capacity_pool_warning,
     resolve_worker_capacity,
 )
-from agent_eval.services.engine.queue import WorkerRunner
+from agent_eval.services.engine.queue import WorkerRunner, standalone_worker_requires_redis
 from agent_eval.services.storage.trace_store import shutdown_write_executor
 
 logger = get_logger(__name__)
 
 #: 排空重启退出码（与 WorkerRunner 保持一致）
 WORKER_DRAIN_RESTART_EXIT_CODE = 75
+#: AUDIT-025：启动期 Redis 控制面不可用的 fail-closed 退出码（编排器 on-failure 重启）
+WORKER_CONTROL_PLANE_UNAVAILABLE_EXIT_CODE = 70
 
 
 def default_worker_id() -> str:
@@ -54,6 +57,24 @@ def default_worker_id() -> str:
     if "#" in base:
         return base
     return f"{base}#{uuid.uuid4().hex[:6]}"
+
+
+async def ensure_control_plane(worker_id: str) -> int | None:
+    """AUDIT-025：连接控制面并校验独立 Worker 的 fail-closed 前置条件。
+
+    返回 ``None`` 表示可以继续启动；返回非零退出码表示应以该码退出交由编排器重启
+    （独立 Worker 模式下 Redis 不可达时严禁降级为进程内槽位）。
+    """
+    await control_store.connect()
+    if standalone_worker_requires_redis() and not control_store.using_redis:
+        logger.error(
+            "Worker 启动失败：Redis 控制面不可用（独立 Worker 模式不允许进程内降级）"
+            " id=%s redis_url=%s",
+            worker_id,
+            mask_url_credentials(settings.redis_url),
+        )
+        return WORKER_CONTROL_PLANE_UNAVAILABLE_EXIT_CODE
+    return None
 
 
 async def main() -> int:
@@ -115,7 +136,9 @@ async def main() -> int:
 
     try:
         await verify_rls_runtime_role(engine)
-        await control_store.connect()
+        unavailable_exit = await ensure_control_plane(worker_id)
+        if unavailable_exit is not None:
+            return unavailable_exit
         await event_bus.start()
         with log_context(worker_id=worker_id):
             await runner.run()

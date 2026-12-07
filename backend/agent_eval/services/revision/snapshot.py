@@ -87,6 +87,15 @@ REVIEW_INVALIDATING_FIELDS: frozenset[str] = frozenset(
         "answer_envelope",
         "response_contract",
         "plan_spec",
+        # AUDIT-023：以下字段同样决定通过语义，遗漏会让已 APPROVED 用例在
+        # 「阈值改为 10 分即过 / 换裁判 / 换请求变量」后仍保持 APPROVED。
+        "pass_threshold",
+        "request_variables",
+        "judge_model_ids",
+        "judge_template_id",
+        "prompt_overrides",
+        "hidden_context",
+        "persona_description",
     }
 )
 

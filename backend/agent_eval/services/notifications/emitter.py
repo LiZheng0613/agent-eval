@@ -12,6 +12,8 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
+
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.logging import get_logger
 from agent_eval.core.secret_masker import mask_nested
@@ -82,6 +84,14 @@ async def emit_notification_event(
         uid = event_uid or f"evt_{uuid.uuid4().hex}"
 
         async with open_bypass_session() as db:
+            if event_uid:
+                # AUDIT-027：调用方传入确定性 event_uid 时按唯一键幂等——已存在即视为
+                # 已发射，绝不重复展开投递矩阵 / WS 推送 / 外部 Outbox。
+                existing_id = await db.scalar(
+                    select(NotificationEvent.id).where(NotificationEvent.event_uid == uid)
+                )
+                if existing_id is not None:
+                    return int(existing_id)
             if project_id is not None and (project_code is None or stage is None):
                 project = await db.get(Project, project_id)
                 if project is not None:

@@ -49,9 +49,38 @@ def test_apply_rls_uses_single_sql_round_trip(monkeypatch: pytest.MonkeyPatch) -
     session_module._apply_rls(connection)
     assert len(connection.calls) == 1
     sql, params = connection.calls[0]
+    # 非 runtime 引擎（如迁移 DDL 连接）：只注入 5 条 RLS GUC，不设置 lock_timeout
     assert sql.count("set_config") == 5
+    assert "lock_timeout" not in sql
     assert params["pid"] == "1"
     assert params["did"] == "2"
+
+
+def test_apply_rls_injects_lock_timeout_for_runtime_engine_in_same_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-006：运行时引擎在同一轮 set_config 中注入事务级 lock_timeout（零额外往返）。"""
+    from agent_eval.core.config import settings as app_settings
+    from agent_eval.db import session as session_module
+
+    monkeypatch.setattr(session_module, "current_project_id", lambda: 1)
+    monkeypatch.setattr(session_module, "current_domain_id", lambda: None)
+    monkeypatch.setattr(app_settings, "postgres_lock_timeout_ms", 5000)
+    connection = _FakeConnection()
+    connection.engine = session_module.engine.sync_engine
+    session_module._apply_rls(connection)
+    assert len(connection.calls) == 1
+    sql, params = connection.calls[0]
+    assert sql.count("set_config") == 6
+    assert "set_config('lock_timeout', :lock_timeout, true)" in sql
+    assert params["lock_timeout"] == "5000ms"
+
+    # 配置为 0 时沿用服务端默认（不限制）
+    monkeypatch.setattr(app_settings, "postgres_lock_timeout_ms", 0)
+    connection = _FakeConnection()
+    connection.engine = session_module.engine.sync_engine
+    session_module._apply_rls(connection)
+    assert connection.calls[0][0].count("set_config") == 5
 
 
 async def _db_ready() -> bool:

@@ -149,6 +149,7 @@ from agent_eval.services.revision.snapshot import (
     diff_snapshots,
     summarize_changes,
 )
+from agent_eval.services.storage.hydrate import hydrate_execution_records
 
 router = APIRouter(
     prefix="/cases",
@@ -1563,6 +1564,7 @@ async def rollback_case(
     # 若回滚改变了已审批用例的内容字段，自动退回待评审并清空评审人。
     governance_fields = {"review_status", "dataset_version"}
     content_changed = False
+    updates: dict[str, Any] = {}
     for field in SNAPSHOT_FIELDS:
         if field in governance_fields or field not in snapshot:
             continue
@@ -1573,9 +1575,29 @@ async def rollback_case(
         if field in _AUTO_RETURN_FIELDS and getattr(case, field) != value:
             content_changed = True
         setattr(case, field, value)
+        updates[field] = value
     if content_changed and str(case.review_status or "").upper() == "APPROVED":
         case.review_status = "PENDING"
         case.reviewed_by = None
+        updates["review_status"] = "PENDING"
+    # AUDIT-023：回滚写回的快照必须通过与 update_case 相同的合并校验——当前
+    # review_status=NOT_REQUIRED 而回滚目标 risk_level=HIGH 时按规则提升为 PENDING，
+    # 不得借回滚制造 HIGH + NOT_REQUIRED 的非法不变量。
+    merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
+    _validate_merged_case(case, merged, updates)
+    # 风险等级升高为 HIGH 时，无论判分模式都不得停留 NOT_REQUIRED（与审计口径一致）。
+    if (
+        str(merged.get("risk_level") or "").upper() == "HIGH"
+        and str(merged.get("review_status") or "").upper() == "NOT_REQUIRED"
+    ):
+        updates["review_status"] = "PENDING"
+        merged["review_status"] = "PENDING"
+    for key in ("review_status", "turns"):
+        if key in updates and getattr(case, key, None) != updates[key]:
+            setattr(case, key, updates[key])
+    if str(case.review_status or "").upper() != "APPROVED":
+        case.reviewed_by = None
+    ensure_review_gate(merged)
     case.updated_by = operator
     case.current_version += 1
     await db.flush()
@@ -2014,6 +2036,10 @@ async def _collect_case_history_rows(
     records = list((await db.execute(query)).scalars().all())
     if not records:
         return []
+    # AUDIT-021：冷热分离后 request_payload / response_raw / tool_calls / final_answer 全文
+    # 只在 .json.zst，PG 列为 NULL 且 final_answer 仅 1000 字摘要；导出前与任务导出
+    # （tasks.py）同口径批量回填冷盘 Trace，JSONL / XLSX 才能完整保留轮次轨迹。
+    await hydrate_execution_records(db, records)
 
     task_ids = {record.task_id for record in records if record.task_id}
     task_names: dict[int, str] = {}

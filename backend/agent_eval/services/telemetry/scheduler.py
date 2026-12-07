@@ -7,7 +7,7 @@ import random
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import noload, selectinload
 
 from agent_eval.core.config import settings
@@ -35,44 +35,103 @@ logger = get_logger(__name__)
 _PENDING_STATUSES = ("PENDING", "PARTIAL")
 
 
+#: AUDIT-020：单轮候选中每个底座保底的最大配额占比（``limit // _FAIR_SHARE_DIVISOR``）。
+#: 拥塞底座反复 5–15s 顺延的记录最多先占这份配额，剩余槽位再按到期时间全局补齐。
+_FAIR_SHARE_DIVISOR = 5
+
+
+def _defer_delay_seconds(finished_at: datetime | None) -> float:
+    """AUDIT-020：槽位拥塞顺延的退避间隔。
+
+    同一条记录被反复顺延时没有任何持久化计数可用，这里以「距执行结束的时长」
+    作为代理指标分段拉长间隔（0–2min：5–15s；2–10min：15–30s；之后 30–60s），
+    让长期抢不到槽位的记录逐步让出队首，而不是以固定 5–15s 持续抢占候选窗口。
+    """
+    age = (now() - finished_at).total_seconds() if finished_at is not None else 0.0
+    if age < 120:
+        base, span = 5.0, 10.0
+    elif age < 600:
+        base, span = 15.0, 15.0
+    else:
+        base, span = 30.0, 30.0
+    return random.uniform(base, base + span)
+
+
 async def _candidates(limit: int) -> list[dict[str, Any]]:
+    """扫描到期的 PENDING/PARTIAL 记录（按底座公平分桶）。
+
+    AUDIT-020：此前按 ``telemetry_next_retry_at ASC`` 直接取前 N 条——被顺延记录的
+    ``next_retry_at`` 永远落在 5–15s 后，拥塞底座只要积累 ≥N 条顺延记录就会
+    长期霸占整个候选窗口，其他底座的到期记录永远进不了批次。现改为先按
+    ``provider_id`` 分区取_row_number_，每个底座保底 ``limit // 5`` 个名额优先
+    入选，剩余槽位再按到期时间全局补齐：任一底座最多「优先」占有限配额，
+    其他底座的到期任务始终能被及时拾取。
+    """
+    batch = max(1, int(limit))
+    per_provider_cap = max(1, batch // _FAIR_SHARE_DIVISOR)
+    ranked = (
+        select(
+            ExecutionRecord.id,
+            ExecutionRecord.project_id,
+            func.coalesce(ExecutionRecord.project_stage, Project.stage).label("stage"),
+            ExecutionRecord.reclaim_count,
+            ExecutionRecord.telemetry_status,
+            ExecutionRecord.telemetry_attempts,
+            ExecutionRecord.telemetry_next_retry_at,
+            Project.domain_id,
+            AgentDomain.code,
+            Environment.telemetry_provider_id,
+            func.row_number()
+            .over(
+                partition_by=func.coalesce(Environment.telemetry_provider_id, 0),
+                order_by=(
+                    ExecutionRecord.telemetry_next_retry_at.asc(),
+                    ExecutionRecord.id.asc(),
+                ),
+            )
+            .label("provider_rank"),
+        )
+        .join(Project, Project.id == ExecutionRecord.project_id)
+        .join(AgentDomain, AgentDomain.id == Project.domain_id)
+        .outerjoin(Environment, Environment.id == ExecutionRecord.environment_id)
+        .where(
+            ExecutionRecord.telemetry_status.in_(_PENDING_STATUSES),
+            ExecutionRecord.telemetry_next_retry_at.is_not(None),
+            ExecutionRecord.telemetry_next_retry_at <= now(),
+        )
+        .subquery()
+    )
     async with open_bypass_session() as db:
         rows = (
             await db.execute(
-                select(
-                    ExecutionRecord.id,
-                    ExecutionRecord.project_id,
-                    func.coalesce(ExecutionRecord.project_stage, Project.stage),
-                    ExecutionRecord.reclaim_count,
-                    ExecutionRecord.telemetry_status,
-                    ExecutionRecord.telemetry_attempts,
-                    Project.domain_id,
-                    AgentDomain.code,
+                select(ranked)
+                .order_by(
+                    # 每个底座的保底配额优先入选，其余按到期时间全局补齐
+                    case((ranked.c.provider_rank <= per_provider_cap, 0), else_=1),
+                    ranked.c.telemetry_next_retry_at.asc(),
+                    ranked.c.id.asc(),
                 )
-                .join(Project, Project.id == ExecutionRecord.project_id)
-                .join(AgentDomain, AgentDomain.id == Project.domain_id)
-                .where(
-                    ExecutionRecord.telemetry_status.in_(_PENDING_STATUSES),
-                    ExecutionRecord.telemetry_next_retry_at.is_not(None),
-                    ExecutionRecord.telemetry_next_retry_at <= now(),
-                )
-                .order_by(ExecutionRecord.telemetry_next_retry_at.asc())
-                .limit(int(limit))
+                .limit(batch)
             )
         ).all()
     return [
         {
-            "execution_id": int(row[0]),
-            "project_id": int(row[1]),
-            "stage": row[2],
-            "reclaim_count": int(row[3] or 0),
-            "status": str(row[4]),
-            "attempts": int(row[5] or 0),
-            "domain_id": row[6],
-            "domain_code": row[7],
+            "execution_id": int(row.id),
+            "project_id": int(row.project_id),
+            "stage": row.stage,
+            "reclaim_count": int(row.reclaim_count or 0),
+            "status": str(row.telemetry_status),
+            "attempts": int(row.telemetry_attempts or 0),
+            "domain_id": row.domain_id,
+            "domain_code": row.code,
+            "provider_id": (
+                int(row.telemetry_provider_id)
+                if row.telemetry_provider_id is not None
+                else None
+            ),
         }
         for row in rows
-        if row[1] is not None
+        if row.project_id is not None
     ]
 
 
@@ -369,6 +428,62 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
         current_secret_values_var.reset(secret_token)
 
 
+def is_sync_only_track(provider: Any, binding: dict[str, Any] | None) -> bool:
+    """AUDIT-019：判断环境绑定的底座是否只有同步轨道（阶段 B 无异步管线可跑）。
+
+    与 :func:`_process_execution_snapshot` 的 ``generic_async_disabled`` /
+    ``binding.async_enabled is False`` 判定同口径，供手工「重拉」决定是否需要
+    重新标记 ``pending_sync_fallback``。
+    """
+    generic_async_disabled = (
+        str(getattr(provider, "provider_type", "")).upper() == "GENERIC_HTTP"
+        and not bool(
+            ((getattr(provider, "collector_config", None) or {}).get("async_detail_pipeline") or {}).get(
+                "enabled", False
+            )
+        )
+    )
+    return generic_async_disabled or (binding or {}).get("async_enabled") is False
+
+
+async def mark_pending_sync_fallback(
+    *,
+    project_id: int,
+    execution_id: int,
+    task_id: int | None,
+    trace_ref: str,
+    domain_code: str | None = None,
+    stage: str | None = None,
+) -> bool:
+    """AUDIT-019：手工重拉仅同步轨道的底座时，在冷盘根键标记需要阶段 B 补跑同步回填。
+
+    阶段 B 对「仅同步轨道」的记录默认直接收敛 ENRICHED；只有冷盘带
+    ``telemetry.pending_sync_fallback=True`` 才会真正再次请求底座。返回是否写入成功。
+    """
+    try:
+        await trace_store.save_execution_trace(
+            project_id=int(project_id),
+            execution_id=int(execution_id),
+            task_id=task_id,
+            trace_ref=trace_ref,
+            payload={
+                "telemetry": {
+                    "pending_sync_fallback": True,
+                    "manual_refresh_at": datetime.now().isoformat(timespec="seconds"),
+                }
+            },
+            merge=True,
+            domain_code=domain_code,
+            stage=stage,
+        )
+        return True
+    except TraceStorageError:
+        logger.warning(
+            "手工重拉写入 pending_sync_fallback 标记失败 execution=%s", execution_id, exc_info=True
+        )
+        return False
+
+
 async def _pending_sync_fallback(
     snapshot: dict[str, Any],
     *,
@@ -422,7 +537,7 @@ async def _defer_without_attempt(
         ):
             return False
         record.telemetry_next_retry_at = now() + timedelta(
-            seconds=random.uniform(5.0, 15.0)
+            seconds=_defer_delay_seconds(getattr(record, "finished_at", None))
         )
         await db.commit()
         return True
@@ -515,6 +630,8 @@ async def _process_execution_snapshot(
         # ARCH-008：阶段 A 因 Provider 槽位拥塞而同步降级的记录，阶段 B 必须
         # 补跑 collect_session_sync，避免未开 async_detail_pipeline 的底座被
         # 直接误标 ENRICHED 导致同步轨道永久丢失。
+        # AUDIT-019：手工「重拉」对仅同步轨道的底座同样写入该标记（见
+        # refresh_execution_telemetry），因此这里不再空转直接置 ENRICHED。
         if await _pending_sync_fallback(
             snapshot, domain_code=domain_code, stage=stage
         ):
@@ -683,4 +800,10 @@ def backfill_lock_ttl_seconds() -> float:
     return max(60.0, batch * per_item + 60.0)
 
 
-__all__ = ["backfill_lock_ttl_seconds", "process_execution", "run_telemetry_backfill"]
+__all__ = [
+    "backfill_lock_ttl_seconds",
+    "is_sync_only_track",
+    "mark_pending_sync_fallback",
+    "process_execution",
+    "run_telemetry_backfill",
+]

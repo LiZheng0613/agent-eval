@@ -17,6 +17,9 @@ os.environ.setdefault("SCHEDULE_DISPATCHER_ENABLED", "false")
 os.environ.setdefault("DEFAULT_PROJECT_CODE", "ask-bill-dev")
 # 测试内允许无 PAT 的 MCP 调用（生产默认关闭）。
 os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
+# AUDIT-025：独立 Worker 模式默认要求 Redis 控制面；测试基座大量以 INLINE=false 运行
+# 且不保证 Redis 可达，这里显式放行进程内降级（生产 compose 不设置该项）。
+os.environ.setdefault("WORKER_ALLOW_LOCAL_CONTROL_STORE", "true")
 # P0-04 SSRF 防护：测试基座大量依赖本机回环 mock server（LLM 8001 / 被测 8002 / 取数 8003），
 # 这里仅在测试进程显式放行回环网段与 localhost；SSRF 专项测试会显式清空放行并验证拦截。
 os.environ.setdefault("SSRF_ALLOWLIST_CIDRS", "127.0.0.0/8,::1/128")

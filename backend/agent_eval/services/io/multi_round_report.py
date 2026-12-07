@@ -149,6 +149,8 @@ def round_aggregates(rounds: list[RoundData]) -> list[dict[str, Any]]:
     for rd in rounds:
         rows = list(maps[rd.round_seq].values())
         dist = rd.metrics.status_distribution
+        # AUDIT-022：通过率分母仅含已判定状态（不含 ABORTED），与 TaskMetrics 口径一致——
+        # 人工终止不是被测 Agent 失败，不得拉低多轮报表的通过率。
         measured = sum(
             getattr(dist, key)
             for key in (
@@ -157,7 +159,6 @@ def round_aggregates(rounds: list[RoundData]) -> list[dict[str, Any]]:
                 "ERROR",
                 "MAX_TURNS_EXCEEDED",
                 "REPETITION_ABORT",
-                "ABORTED",
             )
         )
         pass_count = dist.PASS

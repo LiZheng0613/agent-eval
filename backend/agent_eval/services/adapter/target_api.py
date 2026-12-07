@@ -540,18 +540,32 @@ class TargetApiAdapter:
         else:
             request_kwargs["json"] = body
         try:
-            response = await client.request(method, url, **request_kwargs)
+            # AUDIT-016：与主对话一致改用流式读取——非流式 ``client.request()`` 在返回前
+            # 已把整个响应体读进内存，20MB 上限形同虚设；流式下正常分支与错误分支
+            # 都走 ``_read_bounded`` 有界读取，超大响应在累计超限时立即中断而非 OOM。
+            async with client.stream(method, url, **request_kwargs) as response:
+                status_code = response.status_code
+                if status_code >= 400:
+                    snippet = await _read_bounded(
+                        response, _MAX_ERROR_SNIPPET_BYTES, truncate=True
+                    )
+                    raise TargetApiError(
+                        f"前置步骤 {step_id} 失败 HTTP {status_code}: "
+                        f"{snippet.decode('utf-8', 'ignore')[:300]}",
+                        retryable=is_retryable_status(status_code),
+                    )
+                try:
+                    raw_body = await _read_bounded(response, _MAX_RESPONSE_BYTES)
+                except TargetApiError as exc:
+                    raise TargetApiError(
+                        f"前置步骤 {step_id} 响应体超过上限（>"
+                        f"{_MAX_RESPONSE_BYTES // (1024 * 1024)} MB），已流式早停",
+                        retryable=False,
+                    ) from exc
         except httpx.HTTPError as exc:
             raise TargetApiError(
                 f"前置步骤 {step_id} 调用失败: {exc}", retryable=True
             ) from exc
-        if response.status_code >= 400:
-            raise TargetApiError(
-                f"前置步骤 {step_id} 失败 HTTP {response.status_code}: "
-                f"{response.text[:300]}",
-                retryable=is_retryable_status(response.status_code),
-            )
-        raw_body = await _read_bounded(response, _MAX_RESPONSE_BYTES)
         try:
             payload: Any = json.loads(raw_body) if raw_body else None
         except ValueError:

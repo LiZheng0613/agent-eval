@@ -129,11 +129,20 @@ class Settings(BaseSettings):
     # ARCH-005 §6.2.2：asyncpg prepared statement 缓存大小。
     # 默认 100；接入 PgBouncer 事务池时设 0（避免跨事务 prepared statement 冲突）。
     postgres_statement_cache_size: int = 100
+    # AUDIT-006：运行时事务级 ``lock_timeout``（毫秒，0 = 不限制）。行锁等待超过该时长
+    # 的语句以 55P03 失败而不是无限挂起，避免单条慢 I/O 拖死整个 Worker 的续租 / 硬超时收口。
+    # 仅作用于运行时异步引擎（随 RLS GUC 一并 ``set_config``，零额外往返），
+    # 不影响 ``MIGRATION_DATABASE_URL`` 的 DDL 迁移连接。
+    postgres_lock_timeout_ms: int = 5000
     # 迁移专用连接（agenteval_migrator / postgres）；为空时回退 DATABASE_URL。
     migration_database_url: str = ""
     # 运行时低权限业务账号（NOSUPERUSER NOBYPASSRLS），由 db-init 幂等创建并授权。
     db_app_user: str = "agenteval_app"
     db_app_password: str = ""
+    # AUDIT-025：独立 Worker（INLINE_WORKER_ENABLED=false）默认要求 Redis 控制面可达，
+    # 不可达时启动期 fail-closed（非零退出交由编排器重启）、认领期拒绝认领，严禁静默
+    # 降级为进程内槽位造成多 Worker 超卖。仅单元测试 / 内存测试基座显式放行。
+    worker_allow_local_control_store: bool = False
     # 启动期强制校验运行时账号不得为 superuser / BYPASSRLS。
     enforce_rls_runtime_check: bool = True
     # 仅本地开发/测试允许无 X-Project-Id 的回退项目（生产必须为空）。
