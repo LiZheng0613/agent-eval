@@ -18,10 +18,37 @@ if [[ ! -f "${ENV_FILE}" ]]; then
     exit 1
 fi
 
-set -a
-# shellcheck disable=SC1090
-source "${ENV_FILE}"
-set +a
+# 读取 KEY=VALUE 形式的环境文件：支持未加引号的空格、成对引号、注释与 CRLF，
+# 且不执行 $()/反引号内容（比 source 更安全）。
+load_env_file() {
+    local file="$1" line key value
+    [[ -f "${file}" ]] || return 0
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ -z "${line}" || "${line}" == \#* ]]; then
+            continue
+        fi
+        line="${line#export }"
+        if [[ "${line}" != *=* ]]; then
+            continue
+        fi
+        key="${line%%=*}"
+        value="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [[ ! "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            continue
+        fi
+        if [[ "${value}" == \"*\" && "${value}" == *\" ]]; then
+            value="${value:1:${#value}-2}"
+        elif [[ "${value}" == \'*\' && "${value}" == *\' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        export "${key}=${value}"
+    done < "${file}"
+}
+
+load_env_file "${ENV_FILE}"
 
 COMPOSE=(docker compose --env-file "${ENV_FILE}" -f "${ROOT_DIR}/docker-compose.yml")
 PG_USER="${POSTGRES_USER:-agenteval}"
