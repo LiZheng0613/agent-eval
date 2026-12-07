@@ -3,7 +3,7 @@
 设计原则：
 
 * ``WORKER_MAX_CONCURRENCY`` 永远是绝对硬上限，任何模式都不可突破；
-* ``auto`` 模式读取 cgroup v2/v1 内存上限与 ``nofile``，摄像头规格推导；
+* ``auto`` 模式读取 cgroup v2/v1 内存上限与 ``nofile``，按容器规格推导；
 * 读不到有效 cgroup 限制时使用 ``WORKER_FALLBACK_CONCURRENCY`` 安全回退，
   绝不按硬上限裸跑；
 * ``fixed`` 模式用于应急回滚：直接使用硬上限。

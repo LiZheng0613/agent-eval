@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 
 from agent_eval.core.config import settings
 from agent_eval.core.control_store import control_store
@@ -367,6 +367,115 @@ async def test_claim_candidates_cross_project_fairness_with_many_envs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_claim_candidates_rotates_projects_when_projects_exceed_scan_limit() -> None:
+    """R2-P1-1：项目数 > scan_limit 时，批次必须轮转覆盖全部项目，零饥饿。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    codes = ("ask-bill-qa", "ask-plan-qa", "ask-cause-qa")
+    project_ids: list[int] = []
+    try:
+        for code in codes:
+            project_ids.append(await _project_id_by_code(code))
+    except AssertionError:
+        pytest.skip("缺少三个演示项目，无法验证跨项目轮转")
+    project_ids = sorted(set(project_ids))
+    if len(project_ids) < 3:
+        pytest.skip("需要至少三个不同项目")
+
+    marker = uuid.uuid4().hex[:8]
+    cases = {pid: await _create_case(pid) for pid in project_ids}
+    envs: dict[int, int] = {}
+    try:
+        for pid in project_ids:
+            envs[pid] = await _create_env(pid, f"ARCH008-ROT-{marker}-{pid}", 10)
+        async with open_bypass_session() as db:
+            for pid in project_ids:
+                for _ in range(10):
+                    db.add(_queued_record(pid, cases[pid], envs[pid]))
+            await db.commit()
+
+        seen: dict[int, int] = {pid: 0 for pid in project_ids}
+        rotation_key = f"test-rotation-{marker}"
+        for _ in range(6):
+            async with open_bypass_session() as db:
+                candidates = await queue_module._claim_candidates(
+                    db,
+                    [
+                        ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                        ExecutionRecord.project_id.in_(project_ids),
+                    ],
+                    project_ids,
+                    per_project_cap=4,
+                    scan_limit=2,
+                    rotation_key=rotation_key,
+                )
+            assert len(candidates) == 2
+            for _, pid, _, _ in candidates:
+                assert pid in seen
+                seen[pid] += 1
+            async with open_bypass_session() as db:
+                await db.execute(
+                    update(ExecutionRecord)
+                    .where(
+                        ExecutionRecord.id.in_(
+                            [exec_id for exec_id, _, _, _ in candidates]
+                        )
+                    )
+                    .values(status=ExecutionStatus.RUNNING.value)
+                )
+                await db.commit()
+
+        assert all(count >= 1 for count in seen.values()), seen
+        assert min(seen.values()) >= 2, seen
+    finally:
+        await _cleanup_envs(list(envs.values()))
+        for case_id in cases.values():
+            await _cleanup_envs([], case_id)
+
+
+@pytest.mark.asyncio
+async def test_claim_candidates_sql_env_budget_does_not_waste_scan_limit() -> None:
+    """R2-P1-1：低额度环境在 SQL 层截断，scan_limit 不被无效候选浪费。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    project_id = await _project_id()
+    marker = uuid.uuid4().hex[:8]
+    case_id = await _create_case(project_id)
+    env_a = await _create_env(project_id, f"ARCH008-BUD-A-{marker}", 1)
+    env_b = await _create_env(project_id, f"ARCH008-BUD-B-{marker}", 20)
+    try:
+        async with open_bypass_session() as db:
+            for _ in range(20):
+                db.add(_queued_record(project_id, case_id, env_a))
+                db.add(_queued_record(project_id, case_id, env_b))
+            await db.commit()
+
+        async with open_bypass_session() as db:
+            candidates = await queue_module._claim_candidates(
+                db,
+                [
+                    ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                    ExecutionRecord.project_id == project_id,
+                    ExecutionRecord.environment_id.in_([env_a, env_b]),
+                ],
+                [project_id],
+                per_project_cap=20,
+                scan_limit=10,
+                env_budget={env_a: 1, env_b: 20},
+                rotation_key=f"test-budget-{marker}",
+            )
+        assert len(candidates) == 10
+        by_env: dict[int, int] = {}
+        for _, _, _, env_id in candidates:
+            assert env_id is not None
+            by_env[env_id] = by_env.get(env_id, 0) + 1
+        assert by_env.get(env_a, 0) == 1
+        assert by_env.get(env_b, 0) == 9
+    finally:
+        await _cleanup_envs([env_a, env_b], case_id)
+
+
+@pytest.mark.asyncio
 async def test_max_concurrency_check_constraint_exact_names() -> None:
     """ARCH-008 P2-1：命名规范只加一层前缀，实库约束名与设计名精确一致。"""
     if not await _db_ready():
@@ -386,8 +495,9 @@ async def test_max_concurrency_check_constraint_exact_names() -> None:
         double_prefixed = await db.scalar(
             text(
                 "SELECT count(*) FROM pg_constraint "
-                "WHERE conname LIKE '%ck_environment_max_concurrency' "
-                "OR conname LIKE '%ck_telemetry_provider_max_concurrency'"
+                "WHERE conname IN ("
+                "'ck_environment_ck_environment_max_concurrency', "
+                "'ck_telemetry_provider_ck_telemetry_provider_max_concurrency')"
             )
         )
     names = {(str(table).strip('"'), str(constraint)) for table, constraint in rows}
@@ -396,4 +506,4 @@ async def test_max_concurrency_check_constraint_exact_names() -> None:
         "telemetry_provider",
         "ck_telemetry_provider_max_concurrency",
     ) in names
-    assert int(double_prefixed or 0) == 2
+    assert int(double_prefixed or 0) == 0

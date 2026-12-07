@@ -180,6 +180,8 @@ Worker 默认 `WORKER_CAPACITY_MODE=auto`：读取容器 cgroup 内存上限（C
 | `WORKER_PER_CASE_MEMORY_MB` | `8` | 单在途用例的估算内存占用 |
 | `MALLOC_ARENA_MAX` | `2` | 限制 glibc malloc arena 数量，压缩多线程内存碎片与 RSS 峰值 |
 | `TRACE_WRITE_CONCURRENCY` | `4` | 同时进入 Trace 写盘 + DB 事务的协程上限，必须小于 Worker 连接池可用连接数 |
+| `LLM_JUDGE_MAX_CONCURRENCY` | `16` | 进程级 LLM 裁判信号量上限；`0` 表示不限制（按环境/网关能力单独评估） |
+| `TELEMETRY_BACKFILL_CONCURRENCY` | `4` | 阶段 B 遥测回填的有界并发；受 Provider 槽位与锁安全窗口双重保护 |
 | `CASE_LEASE_RENEW_SECONDS` | `15` | 进程级批量续租周期；`CASE_LEASE_SECONDS` 必须显著大于该值 |
 | `CASE_HARD_TIMEOUT_SECONDS` | `1200` | 单用例硬超时；Compose `stop_grace_period` 必须大于该值（当前 `1300s`） |
 

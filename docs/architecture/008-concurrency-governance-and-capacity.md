@@ -160,9 +160,10 @@ sequenceDiagram
 
 1. `_eligible_environments(db, project_ids)` 查询各环境的 `Environment.max_concurrency`，并与当前 DB `RUNNING` 计数比对，返回 `dict[int, int]`（`env_id -> max_concurrency`）。
 2. Valkey 槽位只读预检阶段同步计算每个环境的剩余可用槽位 `env_avail[env_id]`，过滤 `env_avail <= 0` 的环境。
-3. 候选查询 `_claim_candidates` 在保留跨项目公平的基础上，增加按 `(project_id, environment_id)` 分桶或单环境窗口上限截断（单环境最多捞取 `env_avail[env_id]` 条），防止同项目下低并发环境挤占高并发环境配额并消除 `QUEUED → RUNNING → QUEUED` 软抢占写放大。
-4. `ClaimedCase.environment_limit` 记录抢占瞬间快照：运行中调小或调大环境并发**不中断在途用例**，新抢占用例立即按最新配置生效。
-5. `ENVIRONMENT_CONCURRENCY_LIMIT` 标记为 `deprecated`，仅保留作兜底兼容。
+3. 候选查询 `_claim_candidates` 在保留跨项目公平的基础上，按 `(project_id, environment_id)` 分桶并下推环境余量 `env_budget`（SQL 层将 `env_rn` 截断到 `env_avail[env_id]`），防止同项目下低并发环境挤占高并发环境配额并消除 `QUEUED → RUNNING → QUEUED` 软抢占写放大。
+4. 活跃项目数大于 `scan_limit` 时，`claim_batch` 按 Worker 维护跨批次项目轮转游标（`project_order`），外层依次按 `project_rn / proj_order / env_rn / id` 排序，保证窗口逐批滑动、项目零饥饿。
+5. `ClaimedCase.environment_limit` 记录抢占瞬间快照：运行中调小或调大环境并发**不中断在途用例**，新抢占用例立即按最新配置生效。
+6. `ENVIRONMENT_CONCURRENCY_LIMIT` 标记为 `deprecated`，仅保留作兜底兼容。
 
 ### 3.3 高并发控制面减负（200–500 并发支撑基线）
 
@@ -273,7 +274,7 @@ $$\text{所需并发} \approx \frac{\text{目标每小时任务数}}{3600} \time
 
 ## 6. 自动化验收标准
 
-1. **数据模型与迁移**：`alembic upgrade head`、`alembic downgrade -1`、`alembic upgrade head` 与 `alembic check` 全部通过；存量环境默认 `10`、存量 Provider 默认 `20`。
+1. **数据模型与迁移**：在全新 scratch 库依次执行 `alembic upgrade head` → `alembic downgrade -1` → `alembic upgrade head` → `alembic current`，均须成功且 `current` 停在 `h3c4d5e6f7a8 (head)`；`pytest -q tests/test_r2_wp08_migration_governance.py` 通过。`alembic check` 的历史基线 comment/default/index 漂移属已知豁免，但必须确认 ARCH-008 两表两列两约束（`environment.max_concurrency`、`telemetry_provider.max_concurrency` 及 `ck_environment_max_concurrency` / `ck_telemetry_provider_max_concurrency`）零漂移；存量环境默认 `10`、存量 Provider 默认 `20`。已执行过旧版 `h3c4d5e6f7a8`（双前缀约束）的环境不在自动改名范围内，需重建或按发布说明手动 rename。
 2. **环境与队列隔离**：同项目下环境 A（上限 1）排队 100 条与环境 B（上限 5）混跑时，环境 B 满速执行且 `claim_rollback_total` 无显著放大；运行中修改环境上限不影响在途用例快照。
 3. **Provider 槽位与闭环**：跨环境共享同一 Provider 时严格不超过 `provider.max_concurrency`；阶段 A 降级不影响主判分；仅同步底座降级后由阶段 B 成功补拉；阶段 B 跳过不消耗重试次数。
 4. **控制面减负与 DB 解耦**：200 并发稳态期 Worker 控制面 DB 查询按 `task_id` 去重合并且批量续租保留 `reclaim_count` 围栏；集中返回写盘时不耗尽 DB 连接池。

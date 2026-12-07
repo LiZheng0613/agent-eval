@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -12,7 +15,7 @@ from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from agent_eval.core.config import settings
-from agent_eval.core.context import current_secret_values_var
+from agent_eval.core.context import current_secret_values_var, project_context
 from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, open_bypass_session
 from agent_eval.models.enums import ExecutionStatus
@@ -128,6 +131,88 @@ async def test_write_permit_is_reentrant_within_same_coroutine(
 
 
 @pytest.mark.asyncio
+async def test_write_permit_child_task_does_not_bypass_semaphore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P3-2：``create_task`` 子任务不得继承父任务许可绕过信号量。"""
+    monkeypatch.setattr(settings, "trace_write_concurrency", 1)
+    trace_module.reset_trace_metrics_for_tests()
+    events: list[str] = []
+
+    async def _child() -> None:
+        async with trace_store.write_permit():
+            events.append("child-enter")
+            await asyncio.sleep(0.01)
+            events.append("child-exit")
+
+    async def _parent() -> None:
+        async with trace_store.write_permit():
+            events.append("parent-enter")
+            child = asyncio.create_task(_child())
+            # 子任务若继承 depth>0 会立即进入；修复后必须阻塞到父任务退出。
+            await asyncio.sleep(0.05)
+            events.append("parent-exit")
+        await child
+
+    await _parent()
+    assert events.index("parent-enter") < events.index("parent-exit")
+    assert events.index("parent-exit") < events.index("child-enter")
+    metrics = trace_module.trace_write_metrics()
+    assert metrics["total"] == 2
+    assert metrics["inflight"] == 0
+
+
+@pytest.mark.asyncio
+async def test_direct_save_execution_trace_enforces_limit_and_metrics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """R2-P3-2：不显式持有许可、直接调用写盘也必须受限。"""
+    monkeypatch.setattr(settings, "trace_storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "trace_write_concurrency", 2)
+    monkeypatch.setattr(
+        trace_store,
+        "_resolve",
+        lambda ref, project_id, **_kwargs: Path(settings.trace_storage_dir)
+        / str(ref),
+    )
+    trace_module.reset_trace_metrics_for_tests()
+
+    original_save_sync = TraceFileStore._save_sync
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def _instrumented(self, *args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.01)
+            return original_save_sync(self, *args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(TraceFileStore, "_save_sync", _instrumented)
+
+    async def _direct(index: int) -> None:
+        await trace_store.save_execution_trace(
+            project_id=1,
+            execution_id=900_000 + index,
+            task_id=None,
+            payload={"index": index},
+            merge=False,
+        )
+
+    await asyncio.gather(*(_direct(index) for index in range(20)))
+    assert peak == 2
+    metrics = trace_module.trace_write_metrics()
+    assert metrics["total"] >= 20
+    assert metrics["inflight"] == 0
+
+
+@pytest.mark.asyncio
 async def test_low_pool_50_trace_writes_with_batch_lease_renew(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -139,7 +224,7 @@ async def test_low_pool_50_trace_writes_with_batch_lease_renew(
         pytest.skip("PostgreSQL 不可用")
 
     monkeypatch.setattr(settings, "trace_storage_dir", str(tmp_path))
-    monkeypatch.setattr(settings, "trace_write_concurrency", 4)
+    monkeypatch.setattr(settings, "trace_write_concurrency", 2)
     # Windows 上 Path.resolve() 可能返回 \\?\ 扩展前缀，导致与 root 的
     # relative_to 比较不一致；本用例关注连接池与许可限流，路径解析逻辑
     # 由其它 trace_storage 用例覆盖。
@@ -157,6 +242,23 @@ async def test_low_pool_50_trace_writes_with_batch_lease_renew(
         max_overflow=1,
         pool_timeout=5,
         pool_pre_ping=False,
+    )
+
+    @asynccontextmanager
+    async def _low_bypass_session():
+        # R2-P2-2：续租与写盘共享同一低连接池，真实复现 CG-01：
+        # 写盘许可持有者占满 pool_size + max_overflow 后，续租必须在
+        # pool_timeout 内拿到连接，否则测试失败。
+        with project_context(None, None, bypass_rls=True):
+            async with AsyncSession(low_engine) as session:
+                try:
+                    yield session
+                except Exception:
+                    await session.rollback()
+                    raise
+
+    monkeypatch.setattr(
+        queue_module, "open_bypass_session", _low_bypass_session
     )
     marker = uuid.uuid4().hex[:8]
     worker_id = f"trace-scale-{marker}"
@@ -236,11 +338,11 @@ async def test_low_pool_50_trace_writes_with_batch_lease_renew(
             *(_write(index) for index in range(50)), _renew()
         )
 
-        assert peak <= 4
+        assert peak == 2
         metrics = trace_module.trace_write_metrics()
         assert metrics["total"] >= 50
         assert metrics["inflight"] == 0
-        assert renew_results
+        assert len(renew_results) == 5
         assert all(result == {record_id} for result in renew_results)
     finally:
         await low_engine.dispose()

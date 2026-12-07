@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from sqlalchemy import delete, text
 
 from agent_eval.core import control_store as control_store_module
 from agent_eval.core.config import settings
+from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.test_case import TestCase
 from agent_eval.services.telemetry import scheduler as scheduler_module
 from agent_eval.services.telemetry.base import TelemetryCollectResult
 from agent_eval.services.telemetry.slot import build_holder, provider_slot
@@ -135,6 +143,112 @@ async def test_backfill_respects_configured_concurrency(
     assert peak <= 3
 
 
+@pytest.mark.asyncio
+async def test_backfill_deadline_skips_new_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P3-6：达到锁安全窗口后不得再启动新条目。"""
+    async def _candidates_async():
+        return [
+            {"execution_id": index, "project_id": 1, "status": "PENDING"}
+            for index in range(5)
+        ]
+
+    monkeypatch.setattr(
+        scheduler_module, "_candidates", lambda _limit: _candidates_async()
+    )
+    calls: list[int] = []
+
+    async def _fake_process(candidate):
+        calls.append(int(candidate["execution_id"]))
+        return True
+
+    monkeypatch.setattr(scheduler_module, "process_execution", _fake_process)
+    processed = await scheduler_module.run_telemetry_backfill(
+        limit=5, deadline=datetime.now() - timedelta(seconds=1)
+    )
+    assert processed == 0
+    assert calls == []
+
+
+async def _db_ready() -> bool:
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        return False
+
+
+async def _create_pending_execution() -> tuple[int, int]:
+    marker = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        case = TestCase(
+            project_id=1,
+            code=f"ARCH008-PB-{marker}",
+            name="ARCH-008 provider backfill case",
+            case_type="SINGLE",
+            status="ACTIVE",
+            priority="P1",
+            current_version=1,
+            dedupe_hash=f"arch008-pb-{marker}",
+        )
+        db.add(case)
+        await db.flush()
+        record = ExecutionRecord(
+            project_id=1,
+            project_stage="DEV",
+            trace_uid=str(uuid.uuid4()),
+            case_id=int(case.id),
+            case_version=1,
+            source="DEBUG",
+            status="SUCCEEDED",
+            attempt_no=1,
+            telemetry_status="PENDING",
+            telemetry_attempts=3,
+            reclaim_count=0,
+            started_at=now(),
+        )
+        db.add(record)
+        await db.commit()
+        return int(record.id), int(case.id)
+
+
+@pytest.mark.asyncio
+async def test_phase_b_defer_without_attempt_uses_real_db_row() -> None:
+    """R2-P3-6：真实行锁路径下顺延不递增 attempts，只推进 next_retry_at。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    execution_id, case_id = await _create_pending_execution()
+    try:
+        deferred = await scheduler_module._defer_without_attempt(
+            execution_id=execution_id,
+            project_id=1,
+            stage="DEV",
+            domain_id=None,
+            domain_code=None,
+            expected_reclaim_count=0,
+            expected_status="PENDING",
+        )
+        assert deferred is True
+        async with open_bypass_session() as db:
+            row = await db.get(ExecutionRecord, execution_id)
+            assert row is not None
+            assert int(row.telemetry_attempts) == 3
+            assert row.telemetry_status == "PENDING"
+            assert row.telemetry_next_retry_at is not None
+            reference = datetime.now(row.telemetry_next_retry_at.tzinfo)
+            delay = (row.telemetry_next_retry_at - reference).total_seconds()
+            assert 0.0 <= delay <= 16.0
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ExecutionRecord).where(ExecutionRecord.id == execution_id)
+            )
+            await db.execute(delete(TestCase).where(TestCase.id == case_id))
+            await db.commit()
+
+
 class _DeferRecord(SimpleNamespace):
     """阶段 B 顺延用例：模拟行锁内读到的执行记录。"""
 
@@ -231,7 +345,10 @@ async def test_generic_http_pending_fallback_collects_sync_and_enriches(
     async def _permit():
         yield
 
-    async def _save_trace(**_kwargs):
+    saved_payloads: list[dict[str, Any]] = []
+
+    async def _save_trace(**kwargs):
+        saved_payloads.append(dict(kwargs.get("payload") or {}))
         return SimpleNamespace(ref="trace", size_bytes=1)
 
     async def _delete_secrets(**_kwargs):
@@ -296,3 +413,5 @@ async def test_generic_http_pending_fallback_collects_sync_and_enriches(
     assert record.telemetry_status == "ENRICHED"
     assert record.telemetry_attempts == 2
     assert record.telemetry_next_retry_at is None
+    assert saved_payloads
+    assert saved_payloads[-1]["telemetry"]["pending_sync_fallback"] is False

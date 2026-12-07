@@ -267,7 +267,7 @@ async def _commit_result(
 
         if trace_ref:
             payload = telemetry_runner.patches_to_payload(result.patches)
-            payload["telemetry"] = {
+            telemetry_payload = {
                 "provider_id": provider_id,
                 "telemetry_meta": telemetry_runner.result_meta(result),
                 "last_error": result.reason if result.status != "COMPLETE" else None,
@@ -275,6 +275,11 @@ async def _commit_result(
                 "status": new_status,
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
             }
+            if new_status in {"ENRICHED", "FAILED"}:
+                # R2-P3-3：阶段 B 已收敛，显式清除阶段 A 的补拉标记，
+                # 避免冷盘残留 pending_sync_fallback=True 被后续逻辑误判。
+                telemetry_payload["pending_sync_fallback"] = False
+            payload["telemetry"] = telemetry_payload
             try:
                 await trace_store.save_execution_trace(
                     project_id=project_id,

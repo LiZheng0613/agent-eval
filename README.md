@@ -193,6 +193,28 @@ cd ../frontend && npm run typecheck && npm run build
 - **容器化蓝绿发布（推荐）**：内置多阶段非 root 镜像、只读根文件系统加固层、外部托管 PG/Redis 叠加层、内网离线镜像打包与 `release.sh` 零停机蓝绿发布/回滚脚本，详见 [`GUIDE-003：容器化发布方案与运维指南`](docs/guides/003-container-release.md)。
 - **单机无 Docker 部署**：提供 Linux `systemd` + Nginx 备选方案，详见 [`GUIDE-004：单机部署指南`](docs/guides/004-standalone-deployment.md)。
 
+### 并发治理与容量参数速查
+
+| 参数 | 默认值 | 作用 |
+| :--- | :--- | :--- |
+| `WORKER_CAPACITY_MODE` | `auto` | `auto` 按容器 cgroup 推导；`fixed` 直接使用硬上限 |
+| `WORKER_MAX_CONCURRENCY` | `500` | 单 Worker 绝对硬上限，任何模式不可突破 |
+| `WORKER_FALLBACK_CONCURRENCY` | `20` | 无 cgroup / 无法识别容器规格时的安全回退 |
+| `WORKER_MIN_CONCURRENCY` | `10` | 容量推导下限（硬上限更小时以硬上限为准） |
+| `WORKER_MEMORY_LIMIT` | `2g` | Compose `mem_limit`，作为 `auto` 模式的 cgroup 输入 |
+| `WORKER_MEMORY_HEADROOM_MB` | `512` | 为解释器 / 线程池 / 缓冲区预留的内存余量 |
+| `WORKER_PER_CASE_MEMORY_MB` | `8` | 单在途用例的估算内存占用 |
+| `TRACE_WRITE_CONCURRENCY` | `4` | 同时进入 Trace 写盘 + DB 事务的协程上限 |
+| `LLM_JUDGE_MAX_CONCURRENCY` | `16` | 进程级 LLM 裁判信号量上限；`0` 表示不限制 |
+| `TELEMETRY_BACKFILL_CONCURRENCY` | `4` | 阶段 B 遥测回填有界并发 |
+| `CASE_LEASE_SECONDS` | `60` | 执行行租约时长，必须显著大于续租周期 |
+| `CASE_LEASE_RENEW_SECONDS` | `15` | Worker 进程级批量续租周期 |
+| `CASE_HARD_TIMEOUT_SECONDS` | `1200` | 单用例硬超时；Compose `stop_grace_period` 必须更大 |
+| `ENVIRONMENT_CONCURRENCY_LIMIT` | `10` | 历史环境行的兜底并发上限（新环境以 `max_concurrency` 为准） |
+| `SLOT_LOSS_POLICY` | `WARN` | 并发槽位连续丢失策略：`WARN` 观察或 `YIELD` 取消并让回 `QUEUED` |
+
+> 容量红线：`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`；完整说明见 [`GUIDE-003`](docs/guides/003-container-release.md)。
+
 ---
 
 ## 技术栈与目录速览

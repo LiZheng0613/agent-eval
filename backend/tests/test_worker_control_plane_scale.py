@@ -182,6 +182,73 @@ async def test_mark_aborted_never_overwrites_terminal_result(
 
 
 @pytest.mark.asyncio
+async def test_finalize_does_not_overwrite_hard_timeout_error() -> None:
+    """R2-P3-3：硬超时已写 ERROR 后，晚到的 ``_finalize`` 不得覆盖为 PASS。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    worker_id = f"scale-{uuid.uuid4().hex[:8]}"
+    ids = await _create_running_records(1, worker_id)
+    exec_id = ids[0]
+    try:
+        async with open_bypass_session() as db:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == exec_id)
+                .values(
+                    status=ExecutionStatus.ERROR.value,
+                    error_kind="HARD_TIMEOUT",
+                )
+            )
+            await db.commit()
+
+        outcome = SimpleNamespace(
+            status=ExecutionStatus.PASS.value,
+            pass_flag=True,
+            error_kind=None,
+            total_score=100.0,
+            termination_status=None,
+            turns_used=1,
+            latency_ms=1.0,
+            ttft_ms=1.0,
+            simulator_tokens=0,
+            judge_tokens=0,
+            rule_result=None,
+            judge_result=None,
+            error_message=None,
+            grading_mode=None,
+            answer_grading=None,
+            fact_results=[],
+            diagnostics=None,
+            lucky_pass=False,
+            root_cause=None,
+            grader_version=None,
+            as_of=None,
+            telemetry_status=None,
+            telemetry_attempts=0,
+            telemetry_next_retry_at=None,
+            self_check=None,
+            judges=[],
+        )
+        ctx = SimpleNamespace(
+            simulator_prompt_version=None, judge_prompt_version=None
+        )
+        finalized = await CaseExecutor()._finalize(
+            exec_id,
+            outcome,
+            ctx,
+            progress=_RunProgress(task_id=None, trace_ref=None),
+        )
+        assert finalized is False
+        async with open_bypass_session() as db:
+            row = await db.get(ExecutionRecord, exec_id)
+            assert row is not None
+            assert row.status == ExecutionStatus.ERROR.value
+            assert row.error_kind == "HARD_TIMEOUT"
+    finally:
+        await _cleanup(ids)
+
+
+@pytest.mark.asyncio
 async def test_get_states_batches_control_reads_in_single_mget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -206,6 +273,27 @@ async def test_get_states_batches_control_reads_in_single_mget(
         f"{settings.redis_key_prefix}task:1:control",
         f"{settings.redis_key_prefix}task:2:control",
     ]
+
+
+@pytest.mark.asyncio
+async def test_get_states_missing_redis_key_returns_none_and_clears_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P3-1：Redis 可达但键缺失时必须返回 None，并清除本地陈旧状态。"""
+    store = control_store_module.control_store
+    stale_key = store._key(5, "control")
+
+    class _FakeRedis:
+        async def mget(self, keys):
+            return [None for _ in keys]
+
+    monkeypatch.setattr(store, "_redis", _FakeRedis())
+    monkeypatch.setattr(store, "_connected", True)
+    monkeypatch.setattr(store, "_local", OrderedDict({stale_key: "ABORTING"}))
+
+    states = await store.get_states([5])
+    assert states == {5: None}
+    assert stale_key not in store._local
 
 
 @pytest.mark.asyncio

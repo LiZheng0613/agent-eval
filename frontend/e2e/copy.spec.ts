@@ -75,12 +75,19 @@ async function seedAuth(page: Page): Promise<void> {
   await page.goto('/cases')
 }
 
-async function api(page: Page, path: string, method = 'GET', data?: unknown) {
+async function api(
+  page: Page,
+  path: string,
+  method = 'GET',
+  data?: unknown,
+  projectId?: number,
+) {
   const token = await page.evaluate(() => localStorage.getItem('agent_eval_token'))
   return page.request.fetch(`/api/v1${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
+      ...(projectId === undefined ? {} : { 'X-Project-Id': String(projectId) }),
       ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     ...(data === undefined ? {} : { data }),
@@ -102,9 +109,13 @@ async function deleteCase(page: Page, id: number | null): Promise<void> {
   await api(page, `/cases/${id}`, 'DELETE')
 }
 
-async function deleteEnvironment(page: Page, id: number | null): Promise<void> {
+async function deleteEnvironment(
+  page: Page,
+  id: number | null,
+  projectId?: number,
+): Promise<void> {
   if (!id) return
-  await api(page, `/environments/${id}`, 'DELETE')
+  await api(page, `/environments/${id}`, 'DELETE', undefined, projectId)
 }
 
 async function findSimulatorTemplate(
@@ -690,6 +701,110 @@ test('环境复制：max_concurrency 原样带入副本', async ({ page }) => {
   } finally {
     await deleteEnvironment(page, copyId)
     await deleteEnvironment(page, sourceId)
+  }
+})
+
+test('环境协议模板：clone-template 默认 10，sync-protocol 不覆盖目标并发', async ({
+  page,
+}) => {
+  await seedAuth(page)
+  const projectsRes = await api(page, '/workspaces/projects')
+  expect(projectsRes.ok()).toBeTruthy()
+  const projects = (await projectsRes.json()) as Array<{ id: number; code: string }>
+  const targetProject = projects.find((item) => item.code === 'ask-bill-qa')
+  const sourceProject = projects.find((item) => item.code === 'ask-cause-qa')
+  if (!targetProject || !sourceProject || targetProject.id === sourceProject.id) {
+    test.skip()
+    return
+  }
+  const suffix = uniqueSuffix()
+  let sourceId: number | null = null
+  let cloneId: number | null = null
+  let targetId: number | null = null
+
+  try {
+    // 源环境：同域对端 PERSONAL 且显式共享为协议模板，并发 37。
+    const sourceRes = await api(
+      page,
+      '/environments',
+      'POST',
+      {
+        code: `E2E-PROTO-SRC-${suffix}`,
+        name: 'E2E 协议模板源环境',
+        base_url: 'https://source.example.com',
+        health_path: '/health',
+        api_method: 'POST',
+        api_path: '/api/chat',
+        max_concurrency: 37,
+        timeout_seconds: 45,
+        verify_ssl: false,
+        is_active: true,
+        visibility: 'PERSONAL',
+        share_template_in_domain: true,
+        variables: [],
+      },
+      sourceProject.id,
+    )
+    expect(sourceRes.ok(), await sourceRes.text()).toBeTruthy()
+    sourceId = Number((await sourceRes.json()).id)
+
+    // clone-template：协议字段复制、并发字段不在模板内，回退模型默认 10。
+    const cloneRes = await api(
+      page,
+      '/environments/clone-template',
+      'POST',
+      {
+        template_id: sourceId,
+        code: `E2E-PROTO-CLONE-${suffix}`,
+        name: 'E2E 协议模板克隆',
+        base_url: 'https://example.com',
+      },
+      targetProject.id,
+    )
+    expect(cloneRes.ok(), await cloneRes.text()).toBeTruthy()
+    const cloned = (await cloneRes.json()) as Record<string, any>
+    cloneId = Number(cloned.id)
+    expect(cloned.max_concurrency).toBe(10)
+
+    // sync-protocol：只覆写协议结构，目标并发 42 必须保留。
+    const targetRes = await api(
+      page,
+      '/environments',
+      'POST',
+      {
+        code: `E2E-PROTO-TARGET-${suffix}`,
+        name: 'E2E 协议同步目标环境',
+        base_url: 'https://target.example.com',
+        health_path: '/health',
+        api_method: 'POST',
+        api_path: '/api/chat',
+        max_concurrency: 42,
+        timeout_seconds: 60,
+        verify_ssl: true,
+        is_active: true,
+        visibility: 'PERSONAL',
+        variables: [],
+      },
+      targetProject.id,
+    )
+    expect(targetRes.ok(), await targetRes.text()).toBeTruthy()
+    targetId = Number((await targetRes.json()).id)
+
+    const syncRes = await api(
+      page,
+      `/environments/${targetId}/sync-protocol`,
+      'POST',
+      { template_id: sourceId },
+      targetProject.id,
+    )
+    expect(syncRes.ok(), await syncRes.text()).toBeTruthy()
+    const synced = (await syncRes.json()) as Record<string, any>
+    expect(synced.max_concurrency).toBe(42)
+    expect(synced.api_path).toBe('/api/chat')
+  } finally {
+    await deleteEnvironment(page, cloneId, targetProject?.id)
+    await deleteEnvironment(page, targetId, targetProject?.id)
+    await deleteEnvironment(page, sourceId, sourceProject?.id)
   }
 })
 

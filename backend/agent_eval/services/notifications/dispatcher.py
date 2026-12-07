@@ -337,28 +337,39 @@ async def _claim_due_deliveries(limit: int, now: datetime) -> list[int]:
     return ids
 
 
-async def _claim_realtime_deliveries(limit: int, now: datetime) -> list[int]:
-    """原子抢占到期 WEBSOCKET 投递为 ``SENDING``，避免多 cron 重复广播。"""
+async def _claim_realtime_deliveries(
+    limit: int, now: datetime, delivery_ids: list[int] | None = None
+) -> list[int]:
+    """原子抢占到期 WEBSOCKET 投递为 ``SENDING``，避免多 cron 重复广播。
+
+    ``delivery_ids`` 用于定向重推（如补偿单条失败记录），避免全局 ``limit``
+    被历史存量挤占。
+    """
     async with open_bypass_session() as db:
-        due = (
-            select(NotificationDelivery.id)
-            .where(
-                NotificationDelivery.delivery_kind == "WEBSOCKET",
-                or_(
-                    and_(
-                        NotificationDelivery.status == "PENDING",
-                        or_(
-                            NotificationDelivery.next_retry_at.is_(None),
-                            NotificationDelivery.next_retry_at <= now,
-                        ),
-                    ),
-                    and_(
-                        NotificationDelivery.status == "FAILED",
-                        NotificationDelivery.next_retry_at.is_not(None),
+        conditions = [
+            NotificationDelivery.delivery_kind == "WEBSOCKET",
+            or_(
+                and_(
+                    NotificationDelivery.status == "PENDING",
+                    or_(
+                        NotificationDelivery.next_retry_at.is_(None),
                         NotificationDelivery.next_retry_at <= now,
                     ),
                 ),
+                and_(
+                    NotificationDelivery.status == "FAILED",
+                    NotificationDelivery.next_retry_at.is_not(None),
+                    NotificationDelivery.next_retry_at <= now,
+                ),
+            ),
+        ]
+        if delivery_ids:
+            conditions.append(
+                NotificationDelivery.id.in_([int(item) for item in delivery_ids])
             )
+        due = (
+            select(NotificationDelivery.id)
+            .where(*conditions)
             .order_by(
                 NotificationDelivery.next_retry_at.asc(),
                 NotificationDelivery.id.asc(),
@@ -386,6 +397,7 @@ async def sweep_realtime_deliveries(
     limit: int = 50,
     now: datetime | None = None,
     deadline: datetime | None = None,
+    delivery_ids: list[int] | None = None,
 ) -> int:
     """P2-07：周期扫描到期 / 失败补偿的 WEBSOCKET 投递并重推。
 
@@ -396,7 +408,7 @@ async def sweep_realtime_deliveries(
     """
     reference = now or datetime.now()
     await recover_stale_sending(now=reference)
-    ids = await _claim_realtime_deliveries(limit, reference)
+    ids = await _claim_realtime_deliveries(limit, reference, delivery_ids)
     if not ids:
         return 0
     return await publish_realtime_deliveries(

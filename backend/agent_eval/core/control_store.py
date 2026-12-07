@@ -376,7 +376,11 @@ class ControlStore:
                     if value is not None:
                         self._bounded_set(self._local, key, value)
                     else:
-                        value = self._local.get(key)
+                        # R2-P3-1：Redis 可达但键缺失时与 get_state 对齐返回
+                        # None，并清除本地陈旧值（如已过期的 ABORTING），
+                        # 避免批量轮询触发误取消。
+                        self._local.pop(key, None)
+                        value = None
                     result[task_id] = value
                 return result
             except Exception as exc:

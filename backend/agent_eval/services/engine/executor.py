@@ -283,6 +283,7 @@ class CaseExecutor:
         execution_id: int | None = None,
         claimed_worker_id: str | None = None,
         expected_reclaim_count: int | None = None,
+        yield_event: asyncio.Event | None = None,
     ) -> int:
         """执行单条用例。
 
@@ -453,6 +454,14 @@ class CaseExecutor:
             )
             await self._finalize(execution_id, outcome, ctx, progress=progress)
         except asyncio.CancelledError:
+            if yield_event is not None and yield_event.is_set():
+                # R2-P2-1：slot-loss YIELD 的取消是「让回」而非终止，
+                # 不得写 ABORTED；由队列 wrapper 按围栏回滚为 QUEUED。
+                logger.warning(
+                    "执行因槽位丢失让出 execution=%s，交由队列回滚 QUEUED",
+                    execution_id,
+                )
+                raise
             logger.warning("执行被取消 execution=%s", execution_id)
             wall_ms = round((time.perf_counter() - wall_started) * 1000, 2)
             try:
@@ -1929,15 +1938,25 @@ class CaseExecutor:
             # 行锁内校验围栏：写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
             # selectin 把已写完的大 JSON 报文再拉一遍。
             record = await self._lock_fenced_record(db, execution_id, fence)
-            if record is None or (
-                fence is not None and await self._task_abort_intended(task_id)
+            if (
+                record is None
+                or str(record.status) not in ACTIVE_EXEC_STATUSES
+                or (fence is not None and await self._task_abort_intended(task_id))
             ):
                 await db.rollback()
                 logger.warning(
                     "STALE_RESULT_DISCARDED execution=%s status=%s reason=%s",
                     execution_id,
                     outcome.status,
-                    "fence_mismatch" if record is None else "task_aborted",
+                    (
+                        "fence_mismatch"
+                        if record is None
+                        else (
+                            "terminal_status"
+                            if str(record.status) not in ACTIVE_EXEC_STATUSES
+                            else "task_aborted"
+                        )
+                    ),
                 )
                 return False
             record.status = outcome.status

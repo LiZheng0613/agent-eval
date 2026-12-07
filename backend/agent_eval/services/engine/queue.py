@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, func, or_, select, true, tuple_, update
+from sqlalchemy import and_, case, exists, func, or_, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.cache import read_cache
@@ -800,6 +800,8 @@ def _claim_candidates_stmt(
     *,
     per_project_cap: int,
     scan_limit: int,
+    project_order: dict[int, int] | None = None,
+    env_budget: dict[int, int] | None = None,
 ):
     """构建 LATERAL 抢占候选查询（独立函数便于单测编译 SQL）。
 
@@ -808,6 +810,15 @@ def _claim_candidates_stmt(
     ``project_rn``。外层先按 ``project_rn`` 排序，保证每一轮每个项目恰好贡献
     一条候选（跨项目公平）；再按 ``env_rn`` 排序，保证项目内各环境交错，
     互不队头阻塞。
+
+    R2-P1-1：当活跃项目数大于 ``scan_limit`` 时，仅靠 ``project_rn`` 仍会让
+    固定的一批低 ``env_id`` 项目长期占据窗口。``project_order`` 给出本批项目
+    轮转顺序（``claim_batch`` / Worker 每批推进游标），外层按 ``project_rn``
+    后立即按 ``proj_order`` 排序，使窗口逐批覆盖不同项目。
+
+    R2-P1-1（env_budget）：在 SQL 层直接按环境剩余额度截断 ``env_rn``，避免
+    Python 侧二次丢弃导致 ``LIMIT scan_limit`` 被低额度环境浪费；``None`` 表示
+    不限制（降级/无环境队列）。
     """
     projects = (
         select(Project.id.label("pid"))
@@ -834,32 +845,71 @@ def _claim_candidates_stmt(
         .correlate(projects)
         .subquery("ranked_queue")
     )
-    per_project = (
-        select(
-            ranked.c.id,
-            ranked.c.pid,
-            ranked.c.env_id,
-            ranked.c.task_id,
-            ranked.c.env_rn,
-            func.row_number()
-            .over(
-                partition_by=ranked.c.pid,
-                order_by=(
-                    ranked.c.env_rn.asc(),
-                    ranked.c.env_id.asc().nulls_first(),
-                    ranked.c.id.asc(),
-                ),
+    scoped = ranked
+    if env_budget:
+        budget = case(env_budget, value=ranked.c.env_id, else_=0)
+        scoped = (
+            select(
+                ranked.c.id,
+                ranked.c.pid,
+                ranked.c.env_id,
+                ranked.c.task_id,
+                ranked.c.env_rn,
             )
-            .label("project_rn"),
+            .where(
+                or_(
+                    ranked.c.env_id.is_(None),
+                    ranked.c.env_rn <= budget,
+                )
+            )
+            .subquery("budgeted_queue")
         )
-        .select_from(ranked)
+    order_column = None
+    if project_order:
+        order_column = case(
+            project_order,
+            value=scoped.c.pid,
+            else_=len(project_order),
+        ).label("proj_order")
+    per_project_columns: list[Any] = [
+        scoped.c.id,
+        scoped.c.pid,
+        scoped.c.env_id,
+        scoped.c.task_id,
+        scoped.c.env_rn,
+        func.row_number()
+        .over(
+            partition_by=scoped.c.pid,
+            order_by=(
+                scoped.c.env_rn.asc(),
+                scoped.c.env_id.asc().nulls_first(),
+                scoped.c.id.asc(),
+            ),
+        )
+        .label("project_rn"),
+    ]
+    if order_column is not None:
+        per_project_columns.append(order_column)
+    per_project = (
+        select(*per_project_columns)
+        .select_from(scoped)
         .order_by(
-            ranked.c.env_rn.asc(),
-            ranked.c.env_id.asc().nulls_first(),
-            ranked.c.id.asc(),
+            scoped.c.env_rn.asc(),
+            scoped.c.env_id.asc().nulls_first(),
+            scoped.c.id.asc(),
         )
         .limit(per_project_cap)
         .lateral("claim_queue")
+    )
+    outer_order: list[Any] = [per_project.c.project_rn.asc()]
+    if order_column is not None:
+        outer_order.append(per_project.c.proj_order.asc())
+    outer_order.extend(
+        [
+            per_project.c.env_rn.asc(),
+            per_project.c.env_id.asc().nulls_first(),
+            per_project.c.id.asc(),
+        ]
     )
     return (
         select(
@@ -871,13 +921,28 @@ def _claim_candidates_stmt(
             per_project.c.project_rn,
         )
         .select_from(projects.join(per_project, true()))
-        .order_by(
-            per_project.c.project_rn.asc(),
-            per_project.c.env_rn.asc(),
-            per_project.c.id.asc(),
-        )
+        .order_by(*outer_order)
         .limit(scan_limit)
     )
+
+
+#: R2-P1-1：跨批次项目轮转游标（按 Worker 隔离），保证 ``项目数 > scan_limit``
+#: 时窗口逐批滑动，而不是固定一批低 env_id 项目长期独占。
+_project_rotation_cursor: dict[str, int] = {}
+
+
+def _rotated_project_order(
+    project_ids: list[int], rotation_key: str
+) -> dict[int, int]:
+    """按游标旋转 ``sorted(project_ids)``，返回 ``pid -> 本批排序位次``。"""
+    ordered = sorted({int(pid) for pid in project_ids})
+    if not ordered:
+        return {}
+    cursor = _project_rotation_cursor.get(rotation_key, 0)
+    _project_rotation_cursor[rotation_key] = (cursor + 1) % len(ordered)
+    offset = cursor % len(ordered)
+    rotated = ordered[offset:] + ordered[:offset]
+    return {pid: index for index, pid in enumerate(rotated)}
 
 
 async def _claim_candidates(
@@ -888,13 +953,19 @@ async def _claim_candidates(
     per_project_cap: int,
     scan_limit: int,
     env_budget: dict[int, int] | None = None,
+    rotation_key: str = "_global",
 ) -> list[tuple[int, int, int | None, int | None]]:
     """按项目 + 环境公平取候选（ARCH-008）。
 
     返回 ``(execution_id, project_id, task_id, environment_id)``。当提供
     ``env_budget`` 时，每个环境的候选行数不超过其当前可用余量，防止低并发
-    环境造成 ``QUEUED → RUNNING → QUEUED`` 的软抢占写放大。
+    环境造成 ``QUEUED → RUNNING → QUEUED`` 的软抢占写放大；该约束已下推到
+    SQL，``LIMIT scan_limit`` 不再被无效行浪费。
+
+    ``rotation_key`` 用于跨批次项目轮转：同一 Worker 每调用一次推进一次游标，
+    在活跃项目数大于 ``scan_limit`` 时逐批覆盖不同项目子集。
     """
+    project_order = _rotated_project_order(project_ids, rotation_key)
     rows = (
         await db.execute(
             _claim_candidates_stmt(
@@ -902,6 +973,8 @@ async def _claim_candidates(
                 project_ids,
                 per_project_cap=per_project_cap,
                 scan_limit=scan_limit,
+                project_order=project_order,
+                env_budget=env_budget,
             )
         )
     ).all()
@@ -1117,6 +1190,7 @@ async def claim_batch(
             per_project_cap=per_project_cap,
             scan_limit=scan_limit,
             env_budget=env_budget,
+            rotation_key=f"worker:{worker_id}",
         )
         if not candidates:
             return []
@@ -1708,6 +1782,9 @@ async def _run_claimed_case_inner(
                         expected_reclaim_count=claim.reclaim_count,
                         # P1-03：任务级自检开关在队列路径同样生效
                         enable_self_check=claim.enable_self_check,
+                        # R2-P2-1：区分 slot-loss 让回与真实终止，避免执行器
+                        # 抢先写 ABORTED 导致回滚 QUEUED 失效。
+                        yield_event=yield_for_slot_loss,
                     )
                 )
                 if cancel_reason is not None:

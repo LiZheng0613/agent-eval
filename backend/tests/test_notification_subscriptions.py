@@ -1187,11 +1187,15 @@ async def test_realtime_publish_failure_retried_by_sweep(monkeypatch) -> None:
             assert row.status == "FAILED"
             assert int(row.attempts) == 1
             assert row.next_retry_at is not None
-            # 模拟退避到期，等待 sweep 重推。显式回拨一年，确保在累积了历史
-            # FAILED WEBSOCKET 记录的实库上，本用例目标 delivery 仍是最近到期的一条。
-            row.next_retry_at = datetime.now() - timedelta(days=365)
+            # 仅把本用例目标提前到已到期，不依赖“比历史存量更早”的脆弱假设。
+            row.next_retry_at = datetime.now() - timedelta(seconds=1)
             await db.commit()
-        assert await dispatcher.sweep_realtime_deliveries(limit=10) >= 1
+        assert (
+            await dispatcher.sweep_realtime_deliveries(
+                limit=10, delivery_ids=[ws_id]
+            )
+            >= 1
+        )
         assert len(attempts) >= 2
         async with open_bypass_session() as db:
             row = await db.get(NotificationDelivery, ws_id)

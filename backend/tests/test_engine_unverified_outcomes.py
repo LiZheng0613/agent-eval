@@ -155,7 +155,7 @@ async def test_finalize_persists_error_kind(monkeypatch: pytest.MonkeyPatch) -> 
     captured: dict[str, Any] = {}
 
     class _FakeRecord:
-        pass
+        status = "RUNNING"
 
     record = _FakeRecord()
     executor = CaseExecutor()
