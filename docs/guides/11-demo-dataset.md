@@ -2,9 +2,9 @@
 doc_id: GUIDE-11
 title: 演示数据集说明（三大项目 · 六个团队 · 全链路质量治理）
 status: Accepted
-version: 2.0.0
+version: 2.1.0
 created: 2026-12-03
-updated: 2026-12-06
+updated: 2026-12-08
 scope: Demo / Mock / QA / Telemetry
 ---
 
@@ -214,7 +214,31 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 9. `cause_viewer`：问因项目 Trace 页查看 `TelemetryTrackPanel` 双轨调用链；
 10. 退出登录，用 `qa_locked` / `qa_disabled` 验证锁定与停用账号拦截。
 
-## 9. 验证命令
+## 9. 能力覆盖补强（showcase 种子层）
+
+`seed_demo_data` 末尾会自动调用
+[`seed_demo_showcase.py`](../../backend/agent_eval/db/seed_demo_showcase.py)，
+补齐最新版本新增/容易在演示中缺失的能力面。该层完全幂等（前缀清理后重建），
+**每次 `init_db --demo` 都会执行**，不依赖历史回放脚本：
+
+| 能力面 | 数据 | 演示入口 |
+| --- | --- | --- |
+| 失败用例分析进度 | 50 条用例 / 20 个责任人；FAIL / ERROR / MAX_TURNS / ABORTED / PASS 混合；CASE / SYSTEM / ENVIRONMENT / DATA / PROMPT / UNKNOWN 全部归属 + 仅写说明未归属 | 仪表盘「分析进度」环形分档、责任人横向滚动 |
+| 统一审批中心全类型 | `ASSET_PUBLISH`（APPROVED / STALE）、`ASSET_PROMOTE_PLATFORM`（WITHDRAWN）、`ENV_SHARE_IN_PROJECT`（APPROVED / EXPIRED）、`UPGRADE_PROJECT_ROLE`（REJECTED）、`USER_REGISTRATION`（APPROVED） | `/approvals` 按「全部 / 资产 / 用例 / 访问」筛选与状态筛选 |
+| 批量任务状态矩阵 | `DEMO-SHOWCASE-FAILED`（失败终态 + ERROR 执行）、`DEMO-SHOWCASE-PENDING`（等待启动） | `/tasks` 状态筛选、任务详情、启动动作、批量删除前置校验 |
+
+幂等清理前缀：
+
+- 分析进度：`DEMO-ANALYSIS-*` 用例与 `DEMO-ANALYSIS-TASK` 任务；
+- 审批样例：`dedupe_key LIKE 'DEMO-SHOWCASE:%'`；
+- 任务矩阵：`DEMO-SHOWCASE*` 任务。
+
+> 说明：`seed_demo_showcase` 只补「展示型」历史态数据，不伪造真实判分链路。
+> 执行轨迹 / 裁判明细 / Telemetry 四态仍由 `scripts/seed_demo_history.py`
+> 通过真实 `CaseExecutor` 生成；容器发版的 `init_db --demo` 不会自动重放历史，
+> 需要刷新历史数据时单独执行该脚本（建议先于 showcase 层执行）。
+
+## 10. 验证命令
 
 ```powershell
 cd backend

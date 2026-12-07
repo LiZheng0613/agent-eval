@@ -28,6 +28,7 @@ from agent_eval.core.logging import get_logger
 from agent_eval.db import seed_demo_bill as bill
 from agent_eval.db import seed_demo_cases as cases_ext
 from agent_eval.db import seed_demo_governance as governance
+from agent_eval.db import seed_demo_showcase as showcase
 from agent_eval.db import seed_demo_support as support
 from agent_eval.db.seed import seed_workspaces
 from agent_eval.db.session import open_bypass_session
@@ -1658,3 +1659,19 @@ async def seed_demo_data(db, *, reset: bool = False) -> None:
                 )
             )
         await db.commit()
+
+    # 能力覆盖补强：失败分析进度 / 审批全类型 / 任务状态矩阵
+    async with open_bypass_session() as session:
+        counts = await showcase.seed_showcase(
+            session,
+            domains=domains,
+            projects=projects_by_code,
+            users=users,
+        )
+        await session.commit()
+    logger.info(
+        "演示能力覆盖补强完成：分析用例 %s / 审批样例 %s / 任务状态 %s",
+        counts["analysis_cases"],
+        counts["approvals"],
+        counts["tasks"],
+    )
