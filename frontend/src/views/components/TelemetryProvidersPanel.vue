@@ -55,6 +55,7 @@ const form = reactive({
   provider_type: 'GENERIC_HTTP',
   base_url: '',
   sync_timeout_seconds: 3,
+  max_concurrency: 20,
   async_retry_delays: '5,15,45,120',
   auth_config: '',
   collector_config: '',
@@ -102,6 +103,7 @@ function openCreate(): void {
     provider_type: providerTypes.value[0]?.provider_type ?? 'GENERIC_HTTP',
     base_url: '',
     sync_timeout_seconds: 3,
+    max_concurrency: 20,
     async_retry_delays: '5,15,45,120',
     auth_config: '',
     collector_config: '',
@@ -121,6 +123,7 @@ function openEdit(provider: TelemetryProvider): void {
     provider_type: provider.provider_type,
     base_url: provider.base_url,
     sync_timeout_seconds: provider.sync_timeout_seconds,
+    max_concurrency: provider.max_concurrency ?? 20,
     async_retry_delays: (provider.async_retry_delays ?? [5, 15, 45, 120]).join(','),
     auth_config: provider.auth_config ? pretty(provider.auth_config) : '',
     collector_config: pretty(provider.collector_config),
@@ -209,11 +212,17 @@ async function save(): Promise<void> {
     toast.error(errorMessage(exc))
     return
   }
+  const maxConcurrency = Number(form.max_concurrency)
+  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 1000) {
+    toast.error('并发上限需为 1–1000 的整数')
+    return
+  }
   const payload: TelemetryProviderPayload = {
     name: form.name.trim(),
     provider_type: form.provider_type,
     base_url: form.base_url.trim(),
     sync_timeout_seconds: Number(form.sync_timeout_seconds) || 3,
+    max_concurrency: maxConcurrency,
     async_retry_delays: delays.length ? delays : [5, 15, 45, 120],
     collector_config: collectorConfig,
     is_active: form.is_active,
@@ -483,7 +492,10 @@ onMounted(load)
             <td class="td">
               <ScopeBadge :scope="provider.scope_type" />
             </td>
-            <td class="td text-xs text-slate-600">{{ providerTypeName(provider.provider_type) }}</td>
+            <td class="td text-xs text-slate-600">
+              {{ providerTypeName(provider.provider_type) }}
+              <p class="mt-0.5 text-[11px] text-slate-500">并发 {{ provider.max_concurrency }}</p>
+            </td>
             <td class="td max-w-[260px] truncate font-mono text-xs text-slate-600" :title="provider.base_url">
               {{ provider.base_url }}
             </td>
@@ -557,10 +569,17 @@ onMounted(load)
           <label class="label">服务地址</label>
           <input v-model="form.base_url" class="input font-mono" placeholder="https://telemetry.example.com" />
         </div>
-        <div class="grid gap-3 sm:grid-cols-2">
+        <div class="grid gap-3 sm:grid-cols-3">
           <div>
             <label class="label">同步超时（秒）</label>
             <input v-model.number="form.sync_timeout_seconds" type="number" min="0.5" step="0.5" class="input" />
+          </div>
+          <div>
+            <label class="label">并发上限</label>
+            <input v-model.number="form.max_concurrency" type="number" min="1" max="1000" class="input" />
+            <p class="mt-1 text-[11px] text-slate-500">
+              跨环境共享，仅在调用遥测接口期间占用。
+            </p>
           </div>
           <div>
             <label class="label">异步重试退避（秒，逗号分隔）</label>

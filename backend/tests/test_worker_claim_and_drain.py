@@ -1774,12 +1774,11 @@ async def test_p0_03_lease_renew_failure_cancels_inflight_execution(
     monkeypatch.setattr(settings, "inline_worker_enabled", False)
     monkeypatch.setattr(settings, "case_lease_renew_seconds", 1.0)
 
-    async def fake_renew(
-        _execution_id: int, _worker_id: str, _reclaim_count: int = 0
-    ) -> bool:
-        return False
+    async def fake_renew_batch(_worker_id: str, _items: list[tuple[int, int]]) -> set[int]:
+        # ARCH-008：租约续期已上移为 Worker 级批量续租；返回空集合模拟租约已易主。
+        return set()
 
-    monkeypatch.setattr(queue_module, "renew_lease", fake_renew)
+    monkeypatch.setattr(queue_module, "renew_leases_batch", fake_renew_batch)
     try:
         task_id, case_ids = await _create_case_and_task(1)
         original_limit = await _bump_project_concurrency(task_id)

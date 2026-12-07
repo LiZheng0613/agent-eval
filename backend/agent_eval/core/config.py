@@ -193,6 +193,8 @@ class Settings(BaseSettings):
     # 单执行一个 .json.zst 文件；容器内由命名卷 trace_data 挂载并保持只读根文件系统。
     trace_storage_dir: str = "/data/traces"
     trace_zstd_level: int = 3
+    # ARCH-008：Trace 写盘独立线程池并发（2 vCPU 默认 4；4+ vCPU 建议 8~16）。
+    trace_write_concurrency: int = 4
     # 落盘不可用时是否回退到 PostgreSQL 内联列（本地开发/测试容错，生产建议 true）。
     trace_inline_fallback: bool = True
     # R2 FINAL-25：读取解压硬上限（字节），超过即中止并抛 TraceStorageError，防止解压炸弹打爆内存
@@ -209,6 +211,10 @@ class Settings(BaseSettings):
     telemetry_backfill_batch_size: int = 50
     # 单条异步回填的硬超时（插件/底座异常不得拖垮 cron）。
     telemetry_async_timeout_seconds: float = 30.0
+    # ARCH-008：单次遥测客户端内部最大连接数（仅约束单次插件调用内的子请求并发）。
+    telemetry_client_max_connections: int = 20
+    # ARCH-008：阶段 B 异步回填并发度（受 provider_slot 与锁截止时间双重保护）。
+    telemetry_backfill_concurrency: int = 4
     # 默认同步阶段超时（provider 未显式配置时兜底）。
     telemetry_default_sync_timeout_seconds: float = 3.0
     # 手工重拉冷却秒数（同一执行防刷）。
@@ -238,7 +244,21 @@ class Settings(BaseSettings):
     # Worker 身份与池类型：QA / DEV / ALL
     worker_id: str = ""
     worker_stage_filter: str = "ALL"
-    worker_max_concurrency: int = 20
+    # ---- ARCH-008：Worker 容量自动推导（硬上限 + 无 cgroup 安全回退 + 一次性回滚）----
+    # auto：按 cgroup v2/v1 内存与 nofile 推导；fixed：直接使用硬上限，便于应急回滚。
+    worker_capacity_mode: str = "auto"
+    # 绝对硬上限（auto / fixed / fallback 均不可超过）
+    worker_max_concurrency: int = 500
+    # 读不到有效 cgroup 内存上限时的安全默认值（避免无限流误跑 500）
+    worker_fallback_concurrency: int = 20
+    # auto 推导下限（仍受 WORKER_MAX_CONCURRENCY 封顶）
+    worker_min_concurrency: int = 10
+    # 给 Python 运行时/依赖/碎片预留的内存余量（MB）
+    worker_memory_headroom_mb: int = 512
+    # 单用例内存预算（MB），需按压测 RSS 峰值校准
+    worker_per_case_memory_mb: int = 8
+    # 单用例占用的 Socket 数估算（对端 + LLM/遥测）
+    worker_sockets_per_case: int = 2
     worker_heartbeat_ttl_seconds: float = 45.0
     worker_heartbeat_interval_seconds: float = 10.0
     # 用例级租约：抢占后 60s 到期，后台每 15s 续租一次。
@@ -250,7 +270,8 @@ class Settings(BaseSettings):
     case_max_reclaims: int = 2
     # 空闲 Worker 轮询 QUEUED 的间隔（Redis 唤醒缺失时的兜底）。
     worker_poll_interval_seconds: float = 2.0
-    # 环境级并发上限（项目级上限取 project.max_concurrency）。
+    # 环境级并发上限（deprecated）：仅作旧配置兼容与兜底，实际抢占已下沉至
+    # environment.max_concurrency（ARCH-008）。新部署应保持默认值，不再依赖该字段。
     environment_concurrency_limit: int = 10
     # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
     concurrency_slot_ttl_seconds: int = 90
@@ -301,6 +322,8 @@ class Settings(BaseSettings):
     llm_circuit_cooldown_seconds: float = 60.0
     # 单次 LLM 调用传输层重试上限（模型配置 max_retries 超过该值按该值截断），消除三层重试雪崩
     llm_max_retries_cap: int = 3
+    # ARCH-008：单 Worker 裁判 LLM 最大并发（0 表示不限制），削峰防止集中返回击穿网关。
+    llm_judge_max_concurrency: int = 16
     # 发往模型的历史总字符上限：超长对话按「保留 system + 最近消息」裁剪
     llm_max_prompt_chars: int = 120_000
     # OpenCode Serve 允许访问的工作目录白名单（逗号分隔绝对路径）；为空表示不限制目录范围（仍校验规范化）
@@ -382,6 +405,33 @@ class Settings(BaseSettings):
             raise ValueError("LOG_CLEANUP_INTERVAL_SECONDS 必须 >= 1.0")
         return self
 
+    @model_validator(mode="after")
+    def _validate_concurrency_settings(self) -> Settings:
+        """ARCH-008：并发与容量参数边界校验，避免误配置突破安全下限。"""
+        if self.worker_max_concurrency < 1:
+            raise ValueError("WORKER_MAX_CONCURRENCY 必须 >= 1")
+        if self.worker_fallback_concurrency < 1:
+            raise ValueError("WORKER_FALLBACK_CONCURRENCY 必须 >= 1")
+        if self.worker_min_concurrency < 1:
+            raise ValueError("WORKER_MIN_CONCURRENCY 必须 >= 1")
+        if self.worker_memory_headroom_mb < 0:
+            raise ValueError("WORKER_MEMORY_HEADROOM_MB 必须 >= 0")
+        if self.worker_per_case_memory_mb < 1:
+            raise ValueError("WORKER_PER_CASE_MEMORY_MB 必须 >= 1")
+        if self.worker_sockets_per_case < 1:
+            raise ValueError("WORKER_SOCKETS_PER_CASE 必须 >= 1")
+        if self.trace_write_concurrency < 1:
+            raise ValueError("TRACE_WRITE_CONCURRENCY 必须 >= 1")
+        if self.telemetry_client_max_connections < 1:
+            raise ValueError("TELEMETRY_CLIENT_MAX_CONNECTIONS 必须 >= 1")
+        if self.telemetry_backfill_concurrency < 1:
+            raise ValueError("TELEMETRY_BACKFILL_CONCURRENCY 必须 >= 1")
+        if self.llm_judge_max_concurrency < 0:
+            raise ValueError("LLM_JUDGE_MAX_CONCURRENCY 必须 >= 0")
+        if self.environment_concurrency_limit < 1:
+            raise ValueError("ENVIRONMENT_CONCURRENCY_LIMIT 必须 >= 1")
+        return self
+
     @property
     def is_production(self) -> bool:
         return self.app_env.strip().lower() in {"prod", "production"}
@@ -403,6 +453,12 @@ class Settings(BaseSettings):
         """槽位丢失策略：仅 WARN / YIELD，非法值 Fail-Safe 回退 WARN。"""
         value = (self.slot_loss_policy or "WARN").strip().upper()
         return value if value in {"WARN", "YIELD"} else "WARN"
+
+    @property
+    def normalized_worker_capacity_mode(self) -> str:
+        """Worker 容量模式：仅 auto / fixed，非法值 Fail-Safe 回退 auto。"""
+        value = (self.worker_capacity_mode or "auto").strip().lower()
+        return value if value in {"auto", "fixed"} else "auto"
 
     @property
     def is_api_role(self) -> bool:

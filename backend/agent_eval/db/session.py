@@ -89,25 +89,23 @@ def _apply_rls(connection) -> None:
     pid = current_project_id()
     did = current_domain_id()
     uid = current_user_id_var.get()
+    # ARCH-008 §4.4：5 条事务级 GUC 合并为单条 SQL，每次事务少 4 次网络往返。
     connection.execute(
-        text("SELECT set_config('app.bypass_rls', :bypass, true)"),
-        {"bypass": "on" if _bypass() else "off"},
-    )
-    connection.execute(
-        text("SELECT set_config('app.current_project_id', :pid, true)"),
-        {"pid": "" if pid is None else str(pid)},
-    )
-    connection.execute(
-        text("SELECT set_config('app.current_domain_id', :did, true)"),
-        {"did": "" if did is None else str(did)},
-    )
-    connection.execute(
-        text("SELECT set_config('app.current_user_id', :uid, true)"),
-        {"uid": "" if uid is None else str(uid)},
-    )
-    connection.execute(
-        text("SELECT set_config('app.can_write_domain', :cwd, true)"),
-        {"cwd": "on" if _can_write_domain() else "off"},
+        text(
+            "SELECT "
+            "set_config('app.bypass_rls', :bypass, true), "
+            "set_config('app.current_project_id', :pid, true), "
+            "set_config('app.current_domain_id', :did, true), "
+            "set_config('app.current_user_id', :uid, true), "
+            "set_config('app.can_write_domain', :cwd, true)"
+        ),
+        {
+            "bypass": "on" if _bypass() else "off",
+            "pid": "" if pid is None else str(pid),
+            "did": "" if did is None else str(did),
+            "uid": "" if uid is None else str(uid),
+            "cwd": "on" if _can_write_domain() else "off",
+        },
     )
 
 

@@ -20,6 +20,7 @@ class TelemetryProviderBase(BaseModel):
     base_url: str = Field(min_length=1, max_length=512)
     auth_config: dict[str, Any] | None = None
     sync_timeout_seconds: float = Field(default=3.0, gt=0, le=60)
+    max_concurrency: int = Field(default=20, ge=1, le=1000)
     async_retry_delays: list[float] = Field(
         default_factory=lambda: list(DEFAULT_RETRY_DELAYS)
     )
@@ -56,6 +57,7 @@ class TelemetryProviderUpdate(BaseModel):
     base_url: str | None = None
     auth_config: dict[str, Any] | None = None
     sync_timeout_seconds: float | None = Field(default=None, gt=0, le=60)
+    max_concurrency: int | None = Field(default=None, ge=1, le=1000)
     async_retry_delays: list[float] | None = None
     collector_config: dict[str, Any] | None = None
     is_active: bool | None = None
@@ -83,6 +85,7 @@ class TelemetryProviderOut(ORMModel):
     base_url: str
     auth_config: dict[str, Any] | None = None
     sync_timeout_seconds: float = 3.0
+    max_concurrency: int = 20
     async_retry_delays: list[float] | None = None
     collector_config: dict[str, Any] | None = None
     is_active: bool = True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -77,6 +78,7 @@ from agent_eval.services.storage.trace_store import (
 )
 from agent_eval.services.telemetry import runner as telemetry_runner
 from agent_eval.services.telemetry.secret_scope import collect_provider_secret_values
+from agent_eval.services.telemetry.slot import build_holder, provider_slot
 
 logger = get_logger(__name__)
 
@@ -1175,7 +1177,7 @@ class CaseExecutor:
         attempt_no: int,
     ) -> tuple[int, str | None]:
         trace_ref: str | None = None
-        async with SessionLocal() as db:
+        async with trace_store.write_permit(), SessionLocal() as db:
             record = ExecutionRecord(
                 trace_uid=str(uuid.uuid7()),
                 task_id=task_id,
@@ -1267,7 +1269,7 @@ class CaseExecutor:
         遗留的 TurnTrace / JudgeResult / FactResult 与执行汇总列，并重置冷盘
         ``.json.zst`` / ``.journal.json.zst``，避免旧尾部轮次永久残留。
         """
-        async with SessionLocal() as db:
+        async with trace_store.write_permit(), SessionLocal() as db:
             record = await db.scalar(
                 select(ExecutionRecord)
                 .where(ExecutionRecord.id == execution_id)
@@ -1486,7 +1488,8 @@ class CaseExecutor:
         if isinstance(light_data.get("final_answer"), str):
             light_data["final_answer"] = light_data["final_answer"][:1000]
         turn_index = int(data.get("turn_index") or 0)
-        async with SessionLocal() as db:
+        # ARCH-008：先拿写盘许可再进入 DB 事务，排队协程零占用 DB 连接/行锁。
+        async with trace_store.write_permit(), SessionLocal() as db:
             # 围栏校验必须在写 Trace 文件之前：租约已易主时绝不能覆盖新持有方的轨迹。
             fence = progress.fence if progress is not None else None
             record = await self._lock_fenced_record(db, execution_id, fence)
@@ -1686,25 +1689,50 @@ class CaseExecutor:
         # P3：阶段 A 与阶段 B 对齐，底座自身 auth_config / collector_config 凭据
         # 也要进入本段脱敏集合；finally 复位，避免污染后续收口逻辑。
         provider_secret_token = self._merge_provider_secrets(provider_row)
-        try:
-            try:
+        holder = build_holder(
+            f"telemetry:{settings.worker_id or 'executor'}",
+            execution_id,
+            int(progress.reclaim_count or 0) if progress is not None else 0,
+        )
+        # 开启异步回填时绝不阻断主判分 SLA；仅同步（无异步管线）底座允许极短等待。
+        wait_seconds = 0.0 if async_enabled else min(1.0, max(0.0, timeout * 0.5))
+
+        async def _collect_with_slot() -> Any | None:
+            async with provider_slot(
+                int(provider_id),
+                max(1, int(getattr(provider_row, "max_concurrency", 20) or 20)),
+                holder,
+                timeout_seconds=timeout,
+                wait_seconds=wait_seconds,
+            ) as acquired:
+                if not acquired:
+                    return None
                 async with asyncio.timeout(timeout + 1.0):
-                    result = await telemetry_runner.collect_session_sync(
+                    return await telemetry_runner.collect_session_sync(
                         provider_row, _context, timeout_seconds=timeout
                     )
+
+        try:
+            try:
+                result = await _collect_with_slot()
             except TimeoutError:
                 logger.info("同步遥测阶段超时已降级 execution=%s", execution_id)
                 outcome.telemetry_status = "PENDING"
-                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                outcome.telemetry_next_retry_at = now() + timedelta(
+                    seconds=delays[0] + random.uniform(0.0, 2.0)
+                )
+                payload: dict[str, Any] = {
+                    "last_error": "阶段 A 同步采集超时，已降级为异步回填",
+                    "provider_id": provider_id,
+                }
+                if not async_enabled:
+                    payload["pending_sync_fallback"] = True
                 await self._save_telemetry_root(
                     execution_id=execution_id,
                     project_id=project_id,
                     trace_ref=trace_ref,
                     progress=progress,
-                    payload={
-                        "last_error": "阶段 A 同步采集超时，已降级为异步回填",
-                        "provider_id": provider_id,
-                    },
+                    payload=payload,
                 )
                 return
             except Exception as exc:
@@ -1712,16 +1740,43 @@ class CaseExecutor:
                     "同步遥测阶段失败已降级 execution=%s: %s", execution_id, exc
                 )
                 outcome.telemetry_status = "PENDING"
-                outcome.telemetry_next_retry_at = now() + timedelta(seconds=delays[0])
+                outcome.telemetry_next_retry_at = now() + timedelta(
+                    seconds=delays[0] + random.uniform(0.0, 2.0)
+                )
+                payload = {
+                    "last_error": f"{type(exc).__name__}: {exc}"[:2000],
+                    "provider_id": provider_id,
+                }
+                if not async_enabled:
+                    payload["pending_sync_fallback"] = True
                 await self._save_telemetry_root(
                     execution_id=execution_id,
                     project_id=project_id,
                     trace_ref=trace_ref,
                     progress=progress,
-                    payload={
-                        "last_error": f"{type(exc).__name__}: {exc}"[:2000],
-                        "provider_id": provider_id,
-                    },
+                    payload=payload,
+                )
+                return
+            if result is None:
+                # Provider 槽位拥塞：阶段 A 立即降级，绝不阻断判分；无异步管线时
+                # 记录标记，交给阶段 B 补跑 collect_session_sync。
+                logger.info("Provider 槽位拥塞，同步遥测已降级 execution=%s", execution_id)
+                outcome.telemetry_status = "PENDING"
+                outcome.telemetry_next_retry_at = now() + timedelta(
+                    seconds=delays[0] + random.uniform(0.0, 2.0)
+                )
+                payload = {
+                    "last_error": "Provider 并发槽位已满，阶段 A 已降级为异步回填",
+                    "provider_id": provider_id,
+                }
+                if not async_enabled:
+                    payload["pending_sync_fallback"] = True
+                await self._save_telemetry_root(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    trace_ref=trace_ref,
+                    progress=progress,
+                    payload=payload,
                 )
                 return
 
@@ -1786,7 +1841,7 @@ class CaseExecutor:
         # 遥测轨迹合并进新持有方的 .json.zst。锁在整段文件写入期间保持，
         # 保证「校验 → 落盘」之间不会插入 reclaim；写完后回滚释放行锁（只读校验）。
         try:
-            async with SessionLocal() as db:
+            async with trace_store.write_permit(), SessionLocal() as db:
                 record = await self._lock_fenced_record(db, execution_id, fence)
                 if record is None:
                     await db.rollback()
@@ -1869,7 +1924,7 @@ class CaseExecutor:
         redacted_judges = [
             _redact_judge_outcome(judge, secrets) for judge in outcome.judges
         ]
-        async with SessionLocal() as db:
+        async with trace_store.write_permit(), SessionLocal() as db:
             # 行锁内校验围栏：写路径只更新标量/JSON 列，不读 turns/judges；noload 避免
             # selectin 把已写完的大 JSON 报文再拉一遍。
             record = await self._lock_fenced_record(db, execution_id, fence)

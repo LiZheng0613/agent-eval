@@ -84,7 +84,7 @@ class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     stage: str = Field(pattern=r"^(DEV|QA)$")
     description: str | None = None
-    max_concurrency: int = Field(default=5, ge=1, le=200)
+    max_concurrency: int = Field(default=5, ge=1, le=2000)
     trace_retention_days: int = Field(default=14, ge=1, le=3650)
     execution_retention_days: int = Field(default=30, ge=1, le=3650)
     task_retention_days: int = Field(default=30, ge=1, le=3650)
@@ -93,7 +93,7 @@ class ProjectCreate(BaseModel):
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
-    max_concurrency: int | None = Field(default=None, ge=1, le=200)
+    max_concurrency: int | None = Field(default=None, ge=1, le=2000)
     trace_retention_days: int | None = Field(default=None, ge=1, le=3650)
     execution_retention_days: int | None = Field(default=None, ge=1, le=3650)
     task_retention_days: int | None = Field(default=None, ge=1, le=3650)

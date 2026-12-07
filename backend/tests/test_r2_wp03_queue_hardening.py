@@ -560,14 +560,17 @@ async def test_finalize_skips_task_with_no_active_rows_and_completes(monkeypatch
 # ---------------------------------------------------------------------- #
 # FINAL-19：LATERAL 抢占候选
 # ---------------------------------------------------------------------- #
-def test_claim_candidates_stmt_uses_lateral_not_window_partition() -> None:
+def test_claim_candidates_stmt_uses_lateral_and_env_partition() -> None:
     from sqlalchemy.dialects import postgresql
 
     stmt = _claim_candidates_stmt([], [1, 2], per_project_cap=3, scan_limit=8)
     sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
-    assert "LATERAL" in sql.upper()
-    assert "PARTITION BY" not in sql.upper()
-    assert "JOIN" in sql.upper()
+    upper = sql.upper()
+    assert "LATERAL" in upper
+    assert "JOIN" in upper
+    # ARCH-008：按 (project_id, environment_id) 分区，跨环境轮询防队头阻塞。
+    assert "PARTITION BY" in upper
+    assert "ENVIRONMENT_ID" in upper
 
 
 def test_retry_limit_for_matches_policy() -> None:
@@ -610,7 +613,7 @@ async def test_claim_candidates_round_robin_across_projects() -> None:
             )
         # 每个项目最多 2 条，跨项目按 rn 轮询：rn=1 的两条先于 rn=2
         per_project = {fx_a.project_id: 0, fx_b.project_id: 0}
-        for _, pid, _ in candidates:
+        for _, pid, _, _ in candidates:
             per_project[pid] += 1
         assert per_project == {fx_a.project_id: 2, fx_b.project_id: 1}
         assert len(candidates) == 3
@@ -737,7 +740,8 @@ async def test_alembic_single_head_includes_new_migration() -> None:
     # ARCH-001: single linear head extended by e5f7a9c3b1d2 (three-layer RBAC migration)
     # ARCH-006: f6c2a8d4e1b9 (telemetry provider migration)
     # ARCH-007: g1a2b3c4d5e6 (notification subscriptions / inbox / outbox)
-    assert heads == ["g1a2b3c4d5e6"]
+    # ARCH-008: h3c4d5e6f7a8 (environment / telemetry provider concurrency)
+    assert heads == ["h3c4d5e6f7a8"]
     assert script.get_revision("g1a2b3c4d5e6").down_revision == "f6c2a8d4e1b9"
     assert script.get_revision("f6c2a8d4e1b9").down_revision == "e5f7a9c3b1d2"
     assert script.get_revision("e5f7a9c3b1d2").down_revision == "c3f7a9e1d5b2"

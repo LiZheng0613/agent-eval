@@ -200,6 +200,8 @@ class ControlStore:
         self._local_wakes: dict[str, int] = {}
         # 进程内通用短时键值（Redis 不可用时的降级）：key -> (value, 过期 monotonic 秒)
         self._local_transient: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        # ARCH-008：进程内轻量指标 Hash（Redis 不可用时的降级）：key -> {field: value}
+        self._local_metrics: dict[str, dict[str, float]] = {}
         self._connected = False
         self._checked = False
 
@@ -732,6 +734,54 @@ class ControlStore:
             if failures >= user_limit:
                 return False, "ip_user"
         return True, None
+
+    # ------------------------------------------------------------------ #
+    # 轻量集群指标 Hash（ARCH-008：Provider 槽位获取/等待/超时跨进程聚合）
+    # ------------------------------------------------------------------ #
+    def metric_key(self, namespace: str) -> str:
+        return f"{settings.redis_key_prefix}metrics:{namespace}"
+
+    async def incr_metric(
+        self,
+        field: str,
+        amount: float = 1.0,
+        *,
+        namespace: str = "provider_slot",
+        ttl_seconds: int = 3600,
+    ) -> None:
+        """把指标累加到 Valkey Hash（带 TTL）；Redis 不可用时降级进程内。"""
+        key = self.metric_key(namespace)
+        ttl = max(60, int(ttl_seconds))
+        if self._redis is not None:
+            try:
+                await self._redis.hincrbyfloat(key, str(field), float(amount))
+                await self._redis.expire(key, ttl)
+                self._connected = True
+                return
+            except Exception as exc:
+                self._connected = False
+                logger.warning("写入 Redis 指标 Hash 失败，降级进程内: %s", exc)
+        bucket = self._local_metrics.setdefault(key, {})
+        bucket[str(field)] = float(bucket.get(str(field), 0.0)) + float(amount)
+
+    async def read_metrics(self, namespace: str = "provider_slot") -> dict[str, float]:
+        """读取集群指标 Hash；Redis 不可用时返回进程内聚合值。"""
+        key = self.metric_key(namespace)
+        if self._redis is not None:
+            try:
+                data = await self._redis.hgetall(key)
+                self._connected = True
+                result: dict[str, float] = {}
+                for field, value in (data or {}).items():
+                    try:
+                        result[str(field)] = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                return result
+            except Exception as exc:
+                self._connected = False
+                logger.warning("读取 Redis 指标 Hash 失败: %s", exc)
+        return dict(self._local_metrics.get(key, {}))
 
     # ------------------------------------------------------------------ #
     # 通用固定窗口限流（ARCH-001 §6.1：自助注册 / 邀请码兑换）

@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -31,6 +32,10 @@ class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
     __table_args__ = (
         Index("uq_environment_project_code", "project_id", "code", unique=True),
         Index("ix_environment_project_archived", "project_id", "is_archived"),
+        CheckConstraint(
+            "max_concurrency >= 1 AND max_concurrency <= 1000",
+            name="ck_environment_max_concurrency",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -74,6 +79,13 @@ class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
         comment="会话绑定方式：SERVER_RETURNED / CLIENT_GENERATED",
     )
     timeout_seconds: Mapped[float] = mapped_column(Float, default=60.0, comment="接口超时")
+    max_concurrency: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=10,
+        server_default=text("10"),
+        comment="单环境并发上限，保护对端系统",
+    )
     verify_ssl: Mapped[bool] = mapped_column(Boolean, default=True, comment="校验 TLS")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, comment="是否启用")
     # ---- 开发环境防膨胀（Phase 1）----

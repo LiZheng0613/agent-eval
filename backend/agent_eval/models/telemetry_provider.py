@@ -58,6 +58,10 @@ class TelemetryProvider(Base, TimestampMixin, HybridProjectScopedMixin):
         ),
         Index("ix_telemetry_provider_scope", "project_id", "domain_id"),
         CheckConstraint("project_id IS NULL OR domain_id IS NULL", name="scope_exclusive"),
+        CheckConstraint(
+            "max_concurrency >= 1 AND max_concurrency <= 1000",
+            name="ck_telemetry_provider_max_concurrency",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -82,6 +86,13 @@ class TelemetryProvider(Base, TimestampMixin, HybridProjectScopedMixin):
         default=3.0,
         server_default="3.0",
         comment="阶段 A 同步尝试最大等待秒数",
+    )
+    max_concurrency: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=20,
+        server_default=text("20"),
+        comment="单底座遥测调用并发上限，跨环境共享",
     )
     async_retry_delays: Mapped[list | None] = mapped_column(
         JSON, comment="阶段 B 退避延迟秒数序列（决定最大重试次数）"

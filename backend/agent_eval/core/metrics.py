@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from typing import Any
 
@@ -94,28 +95,71 @@ async def _queue_depth_by_stage() -> dict[str, int]:
         return {}
 
 
-async def _worker_metrics() -> tuple[dict[str, int], int]:
-    """返回 (按阶段在途数, 集群抢占回滚累计)。"""
+async def _worker_metrics() -> dict[str, Any]:
+    """聚合 Worker 在途 / 容量 / Trace 写入与抢占回滚指标。"""
     try:
         workers = await control_store.list_workers()
     except Exception:
         logger.warning("聚合 Worker 指标失败", exc_info=True)
-        return {}, 0
+        return {
+            "in_flight": {},
+            "capacity": {},
+            "trace_inflight": {},
+            "trace_wait_sum": {},
+            "trace_wait_count": {},
+            "trace_total": {},
+            "rollback": 0,
+        }
     in_flight: dict[str, int] = {}
+    capacity: dict[str, int] = {}
+    trace_inflight: dict[str, int] = {}
+    trace_wait_sum: dict[str, float] = {}
+    trace_wait_count: dict[str, float] = {}
+    trace_total: dict[str, int] = {}
     rollback = 0
     for worker in workers:
         stage = str(worker.get("stage") or "ALL")
-        try:
+        with contextlib.suppress(TypeError, ValueError):
             in_flight[stage] = in_flight.get(stage, 0) + int(
                 worker.get("in_flight") or 0
             )
-        except (TypeError, ValueError):
-            continue
+        if str(worker.get("status") or "").upper() == "ACTIVE":
+            with contextlib.suppress(TypeError, ValueError):
+                capacity[stage] = capacity.get(stage, 0) + int(
+                    worker.get("effective_capacity") or 0
+                )
+        with contextlib.suppress(TypeError, ValueError):
+            trace_inflight[stage] = trace_inflight.get(stage, 0) + int(
+                worker.get("trace_write_inflight") or 0
+            )
+            trace_total[stage] = trace_total.get(stage, 0) + int(
+                worker.get("trace_write_total") or 0
+            )
+            wait_avg = float(worker.get("trace_write_wait_ms_avg") or 0.0)
+            if wait_avg > 0:
+                trace_wait_sum[stage] = trace_wait_sum.get(stage, 0.0) + wait_avg
+                trace_wait_count[stage] = trace_wait_count.get(stage, 0.0) + 1.0
         try:
             rollback += int(worker.get("claim_rollback_total") or 0)
         except (TypeError, ValueError):
             continue
-    return in_flight, rollback
+    return {
+        "in_flight": in_flight,
+        "capacity": capacity,
+        "trace_inflight": trace_inflight,
+        "trace_wait_sum": trace_wait_sum,
+        "trace_wait_count": trace_wait_count,
+        "trace_total": trace_total,
+        "rollback": rollback,
+    }
+
+
+async def _provider_slot_metrics() -> dict[str, float]:
+    try:
+        return await control_store.read_metrics("provider_slot")
+    except Exception:
+        logger.warning("聚合 Provider 槽位指标失败", exc_info=True)
+        return {}
 
 
 async def render_metrics() -> str:
@@ -127,12 +171,49 @@ async def render_metrics() -> str:
     for stage, depth in sorted((await _queue_depth_by_stage()).items()):
         lines.append(f"agent_eval_queue_depth{_labels(stage=stage)} {depth}")
 
-    in_flight, rollback = await _worker_metrics()
+    metrics = await _worker_metrics()
+    in_flight = metrics["in_flight"]
+    rollback = int(metrics["rollback"])
 
     lines.append("# HELP agent_eval_worker_in_flight Worker 在途用例数（按阶段）。")
     lines.append("# TYPE agent_eval_worker_in_flight gauge")
     for stage, count in sorted(in_flight.items()):
         lines.append(f"agent_eval_worker_in_flight{_labels(stage=stage)} {count}")
+
+    lines.append("# HELP agent_eval_worker_capacity 在线 ACTIVE Worker 有效容量合计（按阶段）。")
+    lines.append("# TYPE agent_eval_worker_capacity gauge")
+    for stage, count in sorted(metrics["capacity"].items()):
+        lines.append(f"agent_eval_worker_capacity{_labels(stage=stage)} {count}")
+
+    lines.append("# HELP agent_eval_trace_write_inflight 当前 Trace 写盘在途协程数（按阶段聚合）。")
+    lines.append("# TYPE agent_eval_trace_write_inflight gauge")
+    for stage, count in sorted(metrics["trace_inflight"].items()):
+        lines.append(f"agent_eval_trace_write_inflight{_labels(stage=stage)} {count}")
+
+    lines.append("# HELP agent_eval_trace_write_wait_ms_avg Trace 写盘许可平均等待毫秒（按阶段聚合）。")
+    lines.append("# TYPE agent_eval_trace_write_wait_ms_avg gauge")
+    for stage, total in sorted(metrics["trace_wait_sum"].items()):
+        count = metrics["trace_wait_count"].get(stage, 0.0)
+        avg = round(float(total) / count, 2) if count > 0 else 0.0
+        lines.append(f"agent_eval_trace_write_wait_ms_avg{_labels(stage=stage)} {avg}")
+
+    lines.append("# HELP agent_eval_trace_write_total Trace 写盘许可累计获取次数（按阶段聚合）。")
+    lines.append("# TYPE agent_eval_trace_write_total counter")
+    for stage, total in sorted(metrics["trace_total"].items()):
+        lines.append(f"agent_eval_trace_write_total{_labels(stage=stage)} {total}")
+
+    provider_metrics = await _provider_slot_metrics()
+    for metric_name, help_text in (
+        ("provider_slot_acquire_total", "Provider 槽位成功获取累计次数。"),
+        ("provider_slot_timeout_total", "Provider 槽位获取超时累计次数。"),
+        ("provider_slot_wait_ms_sum", "Provider 槽位等待毫秒累计值。"),
+        ("provider_slot_wait_ms_count", "Provider 槽位等待采样次数。"),
+    ):
+        lines.append(f"# HELP agent_eval_{metric_name} {help_text}")
+        lines.append(f"# TYPE agent_eval_{metric_name} counter")
+        lines.append(
+            f"agent_eval_{metric_name} {provider_metrics.get(metric_name, 0.0)}"
+        )
 
     lines.append("# HELP agent_eval_claim_rollback_total 软抢占后按围栏回滚为 QUEUED 的累计次数。")
     lines.append("# TYPE agent_eval_claim_rollback_total counter")

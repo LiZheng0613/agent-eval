@@ -6,7 +6,7 @@ import math
 from datetime import datetime, time, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -54,6 +54,7 @@ from agent_eval.schemas.task import (
 )
 from agent_eval.schemas.telemetry import TelemetryRefreshResult
 from agent_eval.services.storage.hydrate import hydrate_execution_detail
+from agent_eval.services.telemetry.slot import build_holder, provider_slot
 
 router = APIRouter(
     prefix="/executions",
@@ -834,7 +835,7 @@ async def refresh_execution_telemetry(
     if env is None or env.telemetry_provider_id is None:
         raise ConflictError("执行所属环境未绑定外部调用链底座，无法重拉")
     provider = await db.scalar(
-        select(TelemetryProvider.id).where(
+        select(TelemetryProvider).where(
             TelemetryProvider.id == int(env.telemetry_provider_id),
             TelemetryProvider.is_active.is_(True),
             TelemetryProvider.deprecated_at.is_(None),
@@ -851,12 +852,27 @@ async def refresh_execution_telemetry(
     )
     if not allowed:
         raise ConflictError("重拉调用链过于频繁，请稍后再试")
-    if str(record.telemetry_status or "").upper() == "FAILED":
-        # P2-3：手工重拉 FAILED 记录时重置退避计数，使其完整重跑退避序列。
-        record.telemetry_attempts = 0
-    record.telemetry_status = "PENDING"
-    record.telemetry_next_retry_at = now()
-    await db.commit()
+    holder = build_holder(
+        f"telemetry:refresh:{current_project_id()}", execution_id, 0
+    )
+    async with provider_slot(
+        int(provider.id),
+        max(1, int(getattr(provider, "max_concurrency", 20) or 20)),
+        holder,
+        timeout_seconds=float(settings.telemetry_async_timeout_seconds),
+        wait_seconds=2.0,
+    ) as acquired:
+        if not acquired:
+            raise HTTPException(
+                status_code=429,
+                detail="外部底座并发已满，请稍后重试手工重拉",
+            )
+        if str(record.telemetry_status or "").upper() == "FAILED":
+            # P2-3：手工重拉 FAILED 记录时重置退避计数，使其完整重跑退避序列。
+            record.telemetry_attempts = 0
+        record.telemetry_status = "PENDING"
+        record.telemetry_next_retry_at = now()
+        await db.commit()
     return TelemetryRefreshResult(
         execution_id=execution_id,
         telemetry_status=record.telemetry_status,

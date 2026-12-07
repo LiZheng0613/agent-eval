@@ -1092,8 +1092,11 @@ onMounted(() => {
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
             <label class="label">并发数</label>
-            <input v-model.number="batchForm.concurrency" class="input" type="number" min="1" max="20" />
+            <input v-model.number="batchForm.concurrency" class="input" type="number" min="1" max="200" />
             <p class="mt-1 text-[10px] text-slate-500">同时执行的用例数上限，建议不超过被测服务承载能力。</p>
+            <p v-if="Number(batchForm.concurrency) > 20" class="mt-1 text-[10px] text-amber-600">
+              已超过 20：实际受目标环境并发与项目并发约束，请确认对端容量。
+            </p>
           </div>
           <div>
             <label class="label">QPS 上限</label>

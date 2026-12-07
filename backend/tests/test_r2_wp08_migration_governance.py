@@ -15,8 +15,9 @@ NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_cla
 # ARCH-001: single linear chain now extends c3f7a9e1d5b2 with e5f7a9c3b1d2
 # ARCH-006: f6c2a8d4e1b9
 # ARCH-007: g1a2b3c4d5e6 notification subscriptions
-HEAD_REVISION = "g1a2b3c4d5e6"
-HEAD_PARENT = "f6c2a8d4e1b9"
+# ARCH-008: h3c4d5e6f7a8 environment / telemetry provider concurrency
+HEAD_REVISION = "h3c4d5e6f7a8"
+HEAD_PARENT = "g1a2b3c4d5e6"
 
 
 def _script() -> ScriptDirectory:

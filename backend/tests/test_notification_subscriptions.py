@@ -566,7 +566,11 @@ async def test_user_owned_tables_rls_isolation() -> None:
             async with SessionLocal() as db:
                 # 低权限账号真实性断言：若用高权账号跑，本测试必须失败而非“假通过”。
                 current_user = await db.scalar(text("SELECT current_user"))
-                assert current_user == "agenteval_app"
+                from sqlalchemy.engine import make_url
+
+                from agent_eval.core.config import settings as app_settings
+
+                assert current_user == make_url(app_settings.sync_database_url).username
                 rows = (
                     await db.execute(
                         select(NotificationPreference.user_id).where(

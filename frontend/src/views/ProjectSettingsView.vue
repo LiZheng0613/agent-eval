@@ -411,7 +411,10 @@ onMounted(load)
     <div v-else class="card p-5">
       <h2 class="panel-title">配额与留存</h2>
       <div class="mt-4 grid max-w-2xl gap-4 sm:grid-cols-2">
-        <label class="text-xs text-slate-600">最大并发<input v-model.number="configForm.max_concurrency" class="input mt-1" type="number" min="1" /></label>
+        <label class="text-xs text-slate-600">最大并发<input v-model.number="configForm.max_concurrency" class="input mt-1" type="number" min="1" max="2000" /></label>
+        <p class="text-[11px] text-slate-500 sm:col-span-2">
+          项目并发是公平性与总冲击上限，不是 Worker 容器容量；若项目并发小于环境并发，实际会在项目层先限流，环境上限不会先触发。
+        </p>
         <label class="text-xs text-slate-600">Trace 留存天数<input v-model.number="configForm.trace_retention_days" class="input mt-1" type="number" min="1" /></label>
         <label class="text-xs text-slate-600">执行记录留存天数<input v-model.number="configForm.execution_retention_days" class="input mt-1" type="number" min="1" /></label>
         <label class="text-xs text-slate-600">任务留存天数<input v-model.number="configForm.task_retention_days" class="input mt-1" type="number" min="1" /></label>

@@ -15,14 +15,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import os
 import re
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import zstandard as zstd
 
@@ -83,6 +89,108 @@ _ALLOWED_STAGES = {"dev", "qa"}
 
 #: P1-3：整份 Trace 写入前保留的安全余量（占解压硬上限的比例）。
 TRACE_WRITE_BUDGET_RATIO = 0.9
+
+# ---------------------------------------------------------------------- #
+# ARCH-008 §4.7：Trace 写盘独立线程池 + 按事件循环懒绑定信号量
+# ---------------------------------------------------------------------- #
+_write_executors: WeakKeyDictionary[Any, ThreadPoolExecutor] = WeakKeyDictionary()
+_write_semaphores: WeakKeyDictionary[Any, asyncio.Semaphore] = WeakKeyDictionary()
+_trace_metrics: dict[str, float] = {
+    "inflight": 0,
+    "total": 0,
+    "wait_ms_sum": 0.0,
+    "wait_ms_count": 0,
+}
+_metrics_lock = threading.Lock()
+
+
+def _write_executor() -> ThreadPoolExecutor:
+    loop = asyncio.get_running_loop()
+    executor = _write_executors.get(loop)
+    if executor is None:
+        executor = ThreadPoolExecutor(
+            max_workers=max(1, int(settings.trace_write_concurrency)),
+            thread_name_prefix="trace-write",
+        )
+        _write_executors[loop] = executor
+    return executor
+
+
+async def _run_write(fn, /, *args):
+    # 独立线程池不会自动复制 ContextVar；手动复制以保留当前执行的运行期密钥
+    # 脱敏集合（否则写盘线程会以空集合脱敏，导致 Token 明文落盘）。
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        _write_executor(), context.run, fn, *args
+    )
+
+
+def _write_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    semaphore = _write_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(
+            max(1, int(settings.trace_write_concurrency))
+        )
+        _write_semaphores[loop] = semaphore
+    return semaphore
+
+
+@asynccontextmanager
+async def write_permit():
+    """Trace 写入许可（进程内、按事件循环隔离）。
+
+    调用方必须在**获取 DB 会话之前**进入该上下文：任意时刻最多
+    ``TRACE_WRITE_CONCURRENCY`` 个协程同时进入 DB 事务，其余协程零占用
+    DB 连接与行锁，彻底避免「锁内等写盘拖死连接池」。
+    """
+    semaphore = _write_semaphore()
+    started = time.perf_counter()
+    await semaphore.acquire()
+    waited_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+    with _metrics_lock:
+        _trace_metrics["inflight"] += 1
+        _trace_metrics["total"] += 1
+        _trace_metrics["wait_ms_sum"] += waited_ms
+        _trace_metrics["wait_ms_count"] += 1
+    try:
+        yield
+    finally:
+        with _metrics_lock:
+            _trace_metrics["inflight"] = max(0, _trace_metrics["inflight"] - 1)
+        semaphore.release()
+
+
+def trace_write_metrics() -> dict[str, float]:
+    """返回当前进程 Trace 写盘观测值（供 Worker 心跳与 /metrics）。"""
+    with _metrics_lock:
+        inflight = float(_trace_metrics["inflight"])
+        total = float(_trace_metrics["total"])
+        count = float(_trace_metrics["wait_ms_count"])
+        wait_sum = float(_trace_metrics["wait_ms_sum"])
+    return {
+        "inflight": inflight,
+        "total": total,
+        "wait_ms_sum": wait_sum,
+        "wait_ms_count": count,
+        "wait_ms_avg": round(wait_sum / count, 2) if count > 0 else 0.0,
+    }
+
+
+def reset_trace_metrics_for_tests() -> None:
+    with _metrics_lock:
+        for key in _trace_metrics:
+            _trace_metrics[key] = 0
+
+
+def shutdown_write_executor() -> None:
+    """进程退出时优雅关闭全部写线程池。"""
+    executors = list(_write_executors.values())
+    _write_executors.clear()
+    _write_semaphores.clear()
+    for executor in executors:
+        with contextlib.suppress(Exception):
+            executor.shutdown(wait=True)
 
 
 def _json_size(value: Any) -> int:
@@ -256,6 +364,11 @@ class TraceFileRef:
 class TraceFileStore:
     """按项目/月份/任务分片的 Zstd 执行轨迹存储。"""
 
+    @staticmethod
+    def write_permit():
+        """获取 Trace 写入许可（详见模块级 :func:`write_permit`）。"""
+        return write_permit()
+
     # ---------------------------------------------------------------- 路径
     @property
     def root(self) -> Path:
@@ -371,7 +484,7 @@ class TraceFileStore:
         path = self._resolve(
             ref, project_id, domain_code=domain_code, stage=stage
         )
-        size = await asyncio.to_thread(
+        size = await _run_write(
             self._save_sync,
             path,
             payload,
@@ -418,7 +531,7 @@ class TraceFileStore:
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "turns": {str(int(turn_index)): payload},
         }
-        size = await asyncio.to_thread(
+        size = await _run_write(
             self._write_turn_sync,
             path,
             patch,

@@ -114,8 +114,11 @@ async function save(): Promise<void> {
       <div class="grid gap-4 sm:grid-cols-2">
         <label class="block">
           <span class="label">并发数</span>
-          <input v-model.number="form.concurrency" class="input" type="number" min="1" max="20" />
-          <span class="mt-1 block text-[11px] text-slate-500">同时执行的用例数，1–20</span>
+          <input v-model.number="form.concurrency" class="input" type="number" min="1" max="200" />
+          <span class="mt-1 block text-[11px] text-slate-500">同时执行的用例数，1–200（实际受环境/项目并发兜底）</span>
+          <span v-if="Number(form.concurrency) > 20" class="mt-1 block text-[11px] text-amber-600">
+            已超过 20：请确认目标环境容量，受环境并发与项目并发约束。
+          </span>
         </label>
         <label class="block">
           <span class="label">QPS 上限</span>
