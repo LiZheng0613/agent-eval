@@ -169,8 +169,9 @@ const isAdminRole = computed(() => selectedRole.value?.code === 'SYSTEM_ADMIN')
 const isLockedRole = computed(
   () => Boolean(selectedRole.value?.locked) || isAdminRole.value || selectedRole.value?.code === 'PLATFORM_MEMBER',
 )
-// 锁定角色（含 PLATFORM_MEMBER 空权限底座）一律只读：不可勾选、不可保存
-const isReadOnly = computed(() => isLockedRole.value || !canWriteRole.value)
+const canManageSelected = computed(() => selectedRole.value?.can_manage !== false)
+// 锁定角色或权限不低于自身的角色一律只读：不可勾选、不可保存、不可删改
+const isReadOnly = computed(() => isLockedRole.value || !canWriteRole.value || !canManageSelected.value)
 const hasUnsavedChanges = computed(() => {
   if (!selectedRole.value) return false
   const orig = [...selectedRole.value.permission_codes].sort()
@@ -197,6 +198,9 @@ const devRoleId = ref<number | null>(null)
 const qaRoleId = ref<number | null>(null)
 const derivedInvalid = computed(() => isDomainRole.value && !devRoleId.value && !qaRoleId.value)
 const projectRoleOptions = computed(() => roles.value.filter((role) => scopeOf(role) === 'PROJECT' && role.status === 'ACTIVE'))
+const grantableProjectRoleOptions = computed(() =>
+  projectRoleOptions.value.filter((role) => role.grantable !== false),
+)
 
 const permissionStatusCounts = computed(() => {
   const total = scopedPermissions.value.length
@@ -263,12 +267,13 @@ const saveStateText = computed(() => {
   if (isLockedRole.value) {
     return isAdminRole.value ? '内置锁定角色：权限固定为全量' : '内置锁定角色：权限固定，不可编辑'
   }
+  if (!canManageSelected.value) return '只读：权限不低于当前账号，不可修改或删除'
   if (derivedInvalid.value) return '至少保留一个 DEV / QA 派生角色后才能保存'
   return hasUnsavedChanges.value ? '有未保存的权限变更' : '已保存 · 关联用户会话保持有效'
 })
 const saveStateDirty = computed(() => hasUnsavedChanges.value || derivedInvalid.value)
 const saveDotClass = computed(() =>
-  !canWriteRole.value || isLockedRole.value ? 'bg-slate-300' : saveStateDirty.value ? 'bg-amber-500' : 'bg-emerald-500',
+  isReadOnly.value ? 'bg-slate-300' : saveStateDirty.value ? 'bg-amber-500' : 'bg-emerald-500',
 )
 
 function roleIcon(code: string): string {
@@ -633,9 +638,9 @@ onMounted(async () => {
           <p v-if="selectedRole.description" class="mt-1 text-[11.5px] text-slate-500">{{ selectedRole.description }}</p>
         </div>
         <div v-if="canWriteRole" class="ml-auto flex flex-none flex-wrap justify-end gap-1.5 max-sm:order-last max-sm:ml-0 max-sm:w-full max-sm:justify-start">
-          <button class="btn btn-xs" :disabled="!selectedRole" @click="copyRole">复制角色</button>
+          <button class="btn btn-xs" :disabled="!selectedRole || selectedRole.grantable === false" @click="copyRole">复制角色</button>
           <button class="btn btn-xs btn-ghost" :disabled="!hasUnsavedChanges || isReadOnly" @click="resetChanges">重置</button>
-          <button v-if="!selectedRole.is_system" class="btn-danger btn-xs" :disabled="saving" @click="deleteOpen = true">删除</button>
+          <button v-if="!selectedRole.is_system && canManageSelected" class="btn-danger btn-xs" :disabled="saving" @click="deleteOpen = true">删除</button>
         </div>
       </header>
 
@@ -652,13 +657,13 @@ onMounted(async () => {
         <label class="flex items-center gap-1.5 text-slate-500">DEV
           <select v-model="devRoleId" class="input !w-40 !py-1 text-[11px]" :disabled="isReadOnly">
             <option :value="null">无访问权限</option>
-            <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option>
+            <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
           </select>
         </label>
         <label class="flex items-center gap-1.5 text-slate-500">QA
           <select v-model="qaRoleId" class="input !w-40 !py-1 text-[11px]" :disabled="isReadOnly">
             <option :value="null">无访问权限</option>
-            <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option>
+            <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
           </select>
         </label>
         <span v-if="derivedInvalid" class="font-medium text-amber-700">至少保留一个 DEV / QA 团队角色后才能保存。</span>
@@ -810,10 +815,10 @@ onMounted(async () => {
       <p class="text-[11px] text-slate-500">作用域：{{ SCOPE_LABEL[createForm.scope] }}（仅可勾选同作用域权限）</p>
       <div v-if="createForm.scope === 'DOMAIN'" class="grid gap-3 sm:grid-cols-2">
         <div><label class="label">派生 DEV 角色</label>
-          <select v-model="createForm.dev_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
+          <select v-model="createForm.dev_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in grantableProjectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
         </div>
         <div><label class="label">派生 QA 角色</label>
-          <select v-model="createForm.qa_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
+          <select v-model="createForm.qa_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in grantableProjectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
         </div>
       </div>
       <div class="max-h-72 overflow-y-auto rounded-xl border border-line p-2">

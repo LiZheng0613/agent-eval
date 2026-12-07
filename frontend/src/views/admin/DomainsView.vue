@@ -163,6 +163,7 @@ function registrationRowActions(item: DomainRegistrationItem): RowActionItem[] {
 }
 
 function memberRowActions(member: DomainMemberItem): RowActionItem[] {
+  if (member.can_manage === false) return []
   return [
     {
       key: 'remove',
@@ -178,6 +179,10 @@ function memberRowActions(member: DomainMemberItem): RowActionItem[] {
 // ---- 领域成员与邀请码抽屉 ----
 const memberDomain = ref<DomainOverview | null>(null)
 const members = ref<DomainMemberItem[]>([])
+const memberModalRoles = ref<WorkspaceRole[]>([])
+const grantableMemberRoles = computed(() =>
+  memberModalRoles.value.filter((role) => role.grantable !== false),
+)
 const candidates = ref<MemberCandidate[]>([])
 const invites = ref<InviteItem[]>([])
 const memberKeyword = ref('')
@@ -188,14 +193,17 @@ async function openMembers(domain: DomainOverview): Promise<void> {
   memberDomain.value = domain
   issuedInvite.value = null
   try {
-    const [m, i] = await Promise.all([
+    const [m, i, r] = await Promise.all([
       onboardingApi.domainMembers.list(domain.domain.id),
       onboardingApi.invites.listForDomain(domain.domain.id),
+      onboardingApi.roles('DOMAIN', { domainId: domain.domain.id }),
     ])
     members.value = m
     invites.value = i
+    memberModalRoles.value = r
     candidates.value = []
-    inviteRoleId.value = domainRoles.value.find((r) => r.code === 'DOMAIN_VIEWER')?.id ?? domainRoles.value[0]?.id ?? null
+    const grantable = r.filter((item) => item.grantable !== false)
+    inviteRoleId.value = grantable.find((item) => item.code === 'DOMAIN_VIEWER')?.id ?? grantable[0]?.id ?? null
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '加载项目成员失败')
   }
@@ -472,7 +480,8 @@ async function submitAddProject(): Promise<void> {
           <div>
             <label class="label">任命角色</label>
             <select v-model="inviteRoleId" class="input !w-40">
-              <option v-for="role in domainRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
+              <option v-if="grantableMemberRoles.length === 0" :value="null" disabled>暂无可选角色</option>
+              <option v-for="role in grantableMemberRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
           </div>
           <button type="button" class="btn" @click="searchCandidates">搜索</button>
@@ -497,9 +506,10 @@ async function submitAddProject(): Promise<void> {
               <tr v-for="m in members" :key="m.id">
                 <td class="td text-xs">{{ m.display_name }} <span class="font-mono text-[11px] text-slate-500">{{ m.username }}{{ m.email_masked ? ` · ${m.email_masked}` : '' }}</span></td>
                 <td class="td">
-                  <select class="input !w-44 !py-1 text-xs" :value="m.role_id" @change="changeMemberRole(m, Number(($event.target as HTMLSelectElement).value))">
-                    <option v-for="role in domainRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
+                  <select v-if="m.can_manage !== false" class="input !w-44 !py-1 text-xs" :value="m.role_id" @change="changeMemberRole(m, Number(($event.target as HTMLSelectElement).value))">
+                    <option v-for="role in grantableMemberRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>
+                  <span v-else class="tag" title="同级或更高权限成员，不可由当前账号调整">{{ m.role_name }}</span>
                 </td>
                 <td class="td whitespace-nowrap text-right"><RowActions :items="memberRowActions(m)" /></td>
               </tr>

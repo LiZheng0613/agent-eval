@@ -34,6 +34,8 @@ class UserOut(BaseModel):
     # ARCH-001 §9.2：领域 / 项目数（直属项目数）
     domain_count: int = 0
     project_count: int = 0
+    # 当前登录操作者是否有权管理该用户（严格上下级判定：目标平台权限严格低于自身）
+    can_manage: bool = True
 
 
 class UserOptionOut(BaseModel):

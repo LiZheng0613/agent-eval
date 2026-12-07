@@ -29,6 +29,7 @@ const tab = ref<Tab>('members')
 const memberList = ref<ProjectMemberList>({ direct_members: [], inherited_members: [] })
 const candidates = ref<MemberCandidate[]>([])
 const roles = ref<WorkspaceRole[]>([])
+const grantableRoles = computed(() => roles.value.filter((role) => role.grantable !== false))
 const joinRequests = ref<JoinRequestItem[]>([])
 const invites = ref<InviteItem[]>([])
 const tokens = ref<ProjectTokenItem[]>([])
@@ -110,7 +111,7 @@ async function load(): Promise<void> {
     configForm.task_retention_days = project.value.task_retention_days
     const [memberRows, roleRows, tokenRows, joins, inv] = await Promise.all([
       workspace.can('project:read') ? onboardingApi.projectMembers.list(id) : Promise.resolve({ direct_members: [], inherited_members: [] }),
-      onboardingApi.roles('PROJECT'),
+      onboardingApi.roles('PROJECT', { projectId: id }),
       canTokensSelf.value ? workspaceApi.tokens(id) : Promise.resolve([]),
       canMembers.value ? onboardingApi.joinRequests.forProject(id) : Promise.resolve([]),
       canMembers.value ? onboardingApi.invites.listForProject(id) : Promise.resolve([]),
@@ -123,8 +124,9 @@ async function load(): Promise<void> {
       item.status === 'PENDING' ? { ...item, approved_role_id: item.approved_role_id ?? item.requested_role_id } : item,
     )
     invites.value = inv
-    addRoleId.value = roleRows.find((r) => r.code === 'PROJECT_RUNNER')?.id ?? roleRows[0]?.id ?? null
-    inviteRoleId.value = roleRows.find((r) => r.code === 'PROJECT_VIEWER')?.id ?? roleRows[0]?.id ?? null
+    const grantable = roleRows.filter((r) => r.grantable !== false)
+    addRoleId.value = grantable.find((r) => r.code === 'PROJECT_RUNNER')?.id ?? grantable[0]?.id ?? null
+    inviteRoleId.value = grantable.find((r) => r.code === 'PROJECT_VIEWER')?.id ?? grantable[0]?.id ?? null
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '项目设置加载失败')
   } finally {
@@ -451,15 +453,15 @@ onMounted(load)
             <label class="block text-xs font-medium text-slate-600">
               团队角色
               <select v-model="addRoleId" class="input mt-1">
-                <option v-if="roles.length === 0" :value="null" disabled>暂无可选角色</option>
-                <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
+                <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
+                <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
               </select>
             </label>
-            <button type="submit" class="btn self-end" :disabled="!memberKeyword.trim() || roles.length === 0">
+            <button type="submit" class="btn self-end" :disabled="!memberKeyword.trim() || grantableRoles.length === 0">
               搜索
             </button>
           </form>
-          <p v-if="canMembers && roles.length === 0" class="mt-2 text-[11px] text-amber-700">
+          <p v-if="canMembers && grantableRoles.length === 0" class="mt-2 text-[11px] text-amber-700">
             暂无可分配的项目角色，请先在「用户与权限 → 角色」中初始化项目角色。
           </p>
         </header>
@@ -500,21 +502,21 @@ onMounted(load)
                 </td>
                 <td class="td">
                   <select
-                    v-if="canMembers"
+                    v-if="canMembers && member.can_manage !== false"
                     class="input !h-9 !py-1.5"
                     :value="member.role_id"
-                    :disabled="memberBusyId === member.id || roles.length === 0"
+                    :disabled="memberBusyId === member.id || grantableRoles.length === 0"
                     :aria-label="`${member.display_name} 的团队角色`"
                     @change="changeRole(member.id, Number(($event.target as HTMLSelectElement).value))"
                   >
-                    <option v-if="roles.length === 0" :value="null" disabled>暂无可选角色</option>
-                    <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
+                    <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
+                    <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>
-                  <span v-else class="tag">{{ member.role_name }}</span>
+                  <span v-else class="tag" :title="canMembers ? '同级或更高权限成员，不可由当前账号调整' : undefined">{{ member.role_name }}</span>
                 </td>
                 <td class="td text-right">
                   <button
-                    v-if="canMembers"
+                    v-if="canMembers && member.can_manage !== false"
                     type="button"
                     class="btn-danger btn-xs"
                     :disabled="memberBusyId === member.id"
@@ -635,8 +637,8 @@ onMounted(load)
                   class="input !h-9 !py-1.5"
                   :aria-label="`${item.display_name ?? item.username} 的审批角色`"
                 >
-                  <option v-if="roles.length === 0" :value="null" disabled>暂无可选角色</option>
-                  <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
+                  <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
+                  <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                 </select>
                 <span v-else class="tag">{{ roleName(item.requested_role_code) }}</span>
               </td>
@@ -680,11 +682,11 @@ onMounted(load)
           <label class="block text-xs font-medium text-slate-600">
             邀请角色
             <select v-model="inviteRoleId" class="input mt-1 block !w-44">
-              <option v-if="roles.length === 0" :value="null" disabled>暂无可选角色</option>
-              <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
+              <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
+              <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
           </label>
-          <button type="submit" class="btn-primary" :disabled="issuingInvite || roles.length === 0">
+          <button type="submit" class="btn-primary" :disabled="issuingInvite || grantableRoles.length === 0">
             {{ issuingInvite ? '签发中…' : '签发邀请码' }}
           </button>
         </form>

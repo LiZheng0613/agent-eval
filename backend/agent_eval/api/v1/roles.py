@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent_eval.core.authz import require_platform_permission
 from agent_eval.core.cache import read_cache
 from agent_eval.core.context import CurrentUser
+from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db
 from agent_eval.models.user import SysRole
 from agent_eval.schemas.role import (
@@ -19,9 +20,11 @@ from agent_eval.schemas.role import (
     RoleUpdate,
 )
 from agent_eval.services.auth.service import (
+    can_actor_manage_role,
     create_role,
     delete_role,
     get_role_detail,
+    is_role_grantable_by_actor,
     list_permissions,
     list_roles,
     set_role_permissions,
@@ -37,7 +40,15 @@ router = APIRouter(
 _LOCKED_ROLE_CODES = frozenset({"SYSTEM_ADMIN", "PLATFORM_MEMBER"})
 
 
-def _role_out(role: SysRole, user_count: int, seat_count: int, permission_count: int) -> RoleOut:
+def _role_out(
+    role: SysRole,
+    user_count: int,
+    seat_count: int,
+    permission_count: int,
+    *,
+    can_manage: bool = True,
+    grantable: bool = True,
+) -> RoleOut:
     return RoleOut(
         id=role.id,
         code=role.code,
@@ -53,28 +64,71 @@ def _role_out(role: SysRole, user_count: int, seat_count: int, permission_count:
         dev_role_id=role.dev_role_id,
         qa_role_id=role.qa_role_id,
         locked=role.code in _LOCKED_ROLE_CODES,
+        can_manage=can_manage,
+        grantable=grantable,
     )
 
 
-def _detail(role: SysRole, user_count: int, seat_count: int, permission_count: int, codes: list[str]) -> RoleDetail:
+def _detail(
+    role: SysRole,
+    user_count: int,
+    seat_count: int,
+    permission_count: int,
+    codes: list[str],
+    *,
+    can_manage: bool = True,
+    grantable: bool = True,
+) -> RoleDetail:
     return RoleDetail(
-        **_role_out(role, user_count, seat_count, permission_count).model_dump(),
+        **_role_out(
+            role,
+            user_count,
+            seat_count,
+            permission_count,
+            can_manage=can_manage,
+            grantable=grantable,
+        ).model_dump(),
         permission_codes=codes,
     )
 
 
 @router.get("", response_model=list[RoleOut], summary="角色列表")
-async def list_roles_api(db: AsyncSession = Depends(get_db)) -> list[RoleOut]:
+async def list_roles_api(
+    actor: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[RoleOut]:
     rows = await list_roles(db)
-    return [_role_out(role, users, seats, permissions) for role, users, seats, permissions in rows]
+    items: list[RoleOut] = []
+    for role, users, seats, permissions in rows:
+        items.append(
+            _role_out(
+                role,
+                users,
+                seats,
+                permissions,
+                can_manage=await can_actor_manage_role(db, actor, role),
+                grantable=await is_role_grantable_by_actor(db, actor, role),
+            )
+        )
+    return items
 
 
 @router.get("/{role_id}", response_model=RoleDetail, summary="角色详情")
 async def get_role_api(
-    role_id: int, db: AsyncSession = Depends(get_db)
+    role_id: int,
+    actor: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> RoleDetail:
     role, user_count, seat_count, permission_count, codes = await get_role_detail(db, role_id)
-    return _detail(role, user_count, seat_count, permission_count, codes)
+    return _detail(
+        role,
+        user_count,
+        seat_count,
+        permission_count,
+        codes,
+        can_manage=await can_actor_manage_role(db, actor, role),
+        grantable=await is_role_grantable_by_actor(db, actor, role),
+    )
 
 
 def _request_meta(request: Request) -> tuple[str | None, str | None]:

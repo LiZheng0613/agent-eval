@@ -28,6 +28,11 @@ from agent_eval.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from agent_eval.core.rbac_hierarchy import (
+    can_manage_domain_member,
+    count_domain_owners,
+    is_domain_role_grantable,
+)
 from agent_eval.db.base import now
 from agent_eval.models.user import SysRole, SysUser
 from agent_eval.models.workspace import (
@@ -435,7 +440,9 @@ async def redeem_invite_code(
 # --------------------------------------------------------------------------- #
 # 业务域成员
 # --------------------------------------------------------------------------- #
-async def list_domain_members(db: AsyncSession, domain_id: int) -> list[dict[str, Any]]:
+async def list_domain_members(
+    db: AsyncSession, domain_id: int, *, actor: CurrentUser | None = None
+) -> list[dict[str, Any]]:
     rows = (
         await db.execute(
             select(DomainMember, SysUser, SysRole)
@@ -449,20 +456,28 @@ async def list_domain_members(db: AsyncSession, domain_id: int) -> list[dict[str
             .order_by(DomainMember.id)
         )
     ).all()
-    return [
-        {
-            "id": member.id,
-            "user_id": account.id,
-            "username": account.username,
-            "display_name": account.display_name,
-            "email_masked": mask_email(account.email),
-            "role_id": role.id,
-            "role_code": role.code,
-            "role_name": role.name,
-            "created_at": member.created_at,
-        }
-        for member, account, role in rows
-    ]
+    items: list[dict[str, Any]] = []
+    for member, account, role in rows:
+        manageable = (
+            await can_manage_domain_member(db, actor, domain_id, int(account.id))
+            if actor is not None
+            else True
+        )
+        items.append(
+            {
+                "id": member.id,
+                "user_id": account.id,
+                "username": account.username,
+                "display_name": account.display_name,
+                "email_masked": mask_email(account.email),
+                "role_id": role.id,
+                "role_code": role.code,
+                "role_name": role.name,
+                "can_manage": manageable,
+                "created_at": member.created_at,
+            }
+        )
+    return items
 
 
 async def search_member_candidates(
@@ -503,43 +518,17 @@ async def search_member_candidates(
 async def _assert_grantable_domain_role(
     db: AsyncSession, actor: CurrentUser, domain_id: int, target_role: SysRole
 ) -> None:
-    """防越权授权：非平台管理员授予的领域角色（含其派生 DEV / QA 项目角色）权限不得超出自身。
+    """防越权授权：非平台管理员授予的项目角色（含其派生 DEV / QA 团队角色）权限不得超出自身。"""
+    if not await is_domain_role_grantable(db, actor, domain_id, target_role):
+        raise ForbiddenError("不能授予权限超出自身范围的项目角色")
 
-    同时校验两层：
-    1. 目标角色的 DOMAIN 作用域权限 ⊆ 操作者在本域的域级治理权限；
-    2. 目标角色派生的 DEV / QA PROJECT 角色权限 ⊆ 操作者在本域对应阶段派生的项目权限。
-    """
-    if is_platform_admin(actor):
-        return
-    from agent_eval.core.permissions import DOMAIN_PERMISSION_CODES
-    from agent_eval.core.project_scope import (
-        _role_permissions,
-        compute_domain_permissions,
-        domain_derived_role_ids,
-    )
 
-    actor_domain_perms = await compute_domain_permissions(db, actor, domain_id)
-    target_domain_perms = frozenset(
-        p for p in await _role_permissions(db, int(target_role.id), str(target_role.code))
-        if p in DOMAIN_PERMISSION_CODES
-    )
-    if not target_domain_perms.issubset(actor_domain_perms):
-        raise ForbiddenError("不能授予超出自身业务域权限范围的角色")
-    for attr, stage in (("dev_role_id", "DEV"), ("qa_role_id", "QA")):
-        derived_id = getattr(target_role, attr, None)
-        if derived_id is None:
-            continue
-        derived = await db.get(SysRole, int(derived_id))
-        if derived is None or derived.status != "ACTIVE" or derived.scope != "PROJECT":
-            continue
-        target_perms = await _role_permissions(db, int(derived.id), str(derived.code))
-        actor_ids = await domain_derived_role_ids(db, actor.id, domain_id, stage)
-        actor_perms: frozenset[str] = frozenset()
-        for role_id in actor_ids:
-            role = await db.get(SysRole, int(role_id))
-            actor_perms = actor_perms | await _role_permissions(db, int(role_id), str(role.code if role else ""))
-        if not target_perms.issubset(actor_perms):
-            raise ForbiddenError("不能授予派生项目权限超出自身范围的业务域角色")
+async def assert_can_manage_domain_member(
+    db: AsyncSession, actor: CurrentUser, domain_id: int, target_user_id: int
+) -> None:
+    """严格上下级管理校验：非平台超管仅可操作权限严格低于自身的项目成员。"""
+    if not await can_manage_domain_member(db, actor, domain_id, target_user_id):
+        raise ForbiddenError("只能操作权限严格低于自身的项目成员")
 
 
 async def upsert_domain_member(
@@ -553,7 +542,6 @@ async def upsert_domain_member(
 ) -> DomainMember:
     domain = await _active_domain(db, domain_id)
     role = await _active_role(db, role_id, scope="DOMAIN")
-    await _assert_grantable_domain_role(db, actor, domain.id, role)
     member = (
         await db.execute(
             select(DomainMember).where(
@@ -561,6 +549,9 @@ async def upsert_domain_member(
             )
         )
     ).scalar_one_or_none()
+    if member is not None:
+        await assert_can_manage_domain_member(db, actor, domain.id, user_id)
+    await _assert_grantable_domain_role(db, actor, domain.id, role)
     before_role: str | None = None
     if member is None:
         member = DomainMember(domain_id=domain.id, user_id=user_id, role_id=role.id)
@@ -569,6 +560,13 @@ async def upsert_domain_member(
         before_role = (
             await db.execute(select(SysRole.code).where(SysRole.id == member.role_id))
         ).scalar_one_or_none()
+        if (
+            before_role == "DOMAIN_OWNER"
+            and role.code != "DOMAIN_OWNER"
+            and not is_platform_admin(actor)
+            and await count_domain_owners(db, domain.id) <= 1
+        ):
+            raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
         member.role_id = role.id
     write_audit(
         db,
@@ -596,6 +594,15 @@ async def remove_domain_member(
     ).scalar_one_or_none()
     if member is None:
         raise NotFoundError("该用户不是本业务域成员")
+    await assert_can_manage_domain_member(db, actor, domain_id, user_id)
+    current_role = await db.get(SysRole, member.role_id)
+    if (
+        current_role is not None
+        and current_role.code == "DOMAIN_OWNER"
+        and not is_platform_admin(actor)
+        and await count_domain_owners(db, domain_id) <= 1
+    ):
+        raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
     await db.delete(member)
     await db.flush()
     # 同事务吊销失效项目 PAT（降权 / 移除秒失效）

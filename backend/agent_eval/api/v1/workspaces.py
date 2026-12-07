@@ -26,6 +26,11 @@ from agent_eval.core.exceptions import (
 )
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.core.project_scope import compute_domain_permissions, compute_project_permissions
+from agent_eval.core.rbac_hierarchy import (
+    can_manage_project_member,
+    is_domain_role_grantable,
+    is_project_role_grantable,
+)
 from agent_eval.core.schedule_time import normalize_local
 from agent_eval.core.security import get_current_user
 from agent_eval.db.base import now
@@ -427,7 +432,14 @@ def _assert_not_builtin_admin(account: SysUser | None, *, action: str) -> None:
         raise ForbiddenError(f"内置管理员账号不可{action}")
 
 
-def _member_out(member_id: int, account: SysUser, role: SysRole, created_at) -> dict:
+def _member_out(
+    member_id: int,
+    account: SysUser,
+    role: SysRole,
+    created_at,
+    *,
+    can_manage: bool = True,
+) -> dict:
     return {
         "id": member_id,
         "user_id": account.id,
@@ -436,6 +448,7 @@ def _member_out(member_id: int, account: SysUser, role: SysRole, created_at) -> 
         "role_id": role.id,
         "role_code": role.code,
         "role_name": role.name,
+        "can_manage": can_manage,
         "created_at": created_at,
     }
 
@@ -463,13 +476,21 @@ async def _assert_grantable_project_role(
     db: AsyncSession, user: CurrentUser, role: SysRole, actor_perms: frozenset[str]
 ) -> None:
     """防越权授权：非平台管理员不能授予超出自身项目权限集合的角色。"""
-    if is_platform_admin(user):
-        return
-    target = await _role_perm_codes(db, int(role.id), str(role.code))
-    if not target.issubset(actor_perms):
+    if not await is_project_role_grantable(db, user, actor_perms, role):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="不能授予超出自身项目权限范围的角色",
+        )
+
+
+async def _assert_can_manage_project_member(
+    db: AsyncSession, user: CurrentUser, project: Project, target_user_id: int
+) -> None:
+    """严格上下级管理校验：非平台超管仅可操作权限严格低于自身的团队成员。"""
+    if not await can_manage_project_member(db, user, project, target_user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只能操作权限严格低于自身的团队成员",
         )
 
 
@@ -480,7 +501,9 @@ async def list_members(
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
     """ARCH-001 §9.3：放宽至 ``project:read``；返回 ``direct_members`` 与 ``inherited_members``。"""
-    await _load_manageable_project(db, project_id, user, "project:read")
+    project = await _load_manageable_project(db, project_id, user, "project:read")
+    actor_perms, _ = await compute_project_permissions(db, user, project)
+    has_manage = is_platform_admin(user) or ("project:members:manage" in actor_perms)
     admin_username_lower = settings.admin_username.strip().lower()
     rows = (
         await db.execute(
@@ -494,7 +517,18 @@ async def list_members(
             .order_by(ProjectMember.id)
         )
     ).all()
-    direct = [_member_out(member.id, account, role, member.created_at) for member, account, role in rows]
+    direct = [
+        _member_out(
+            member.id,
+            account,
+            role,
+            member.created_at,
+            can_manage=(
+                has_manage and await can_manage_project_member(db, user, project, int(account.id))
+            ),
+        )
+        for member, account, role in rows
+    ]
     # 域继承：同域 DomainMember 按 stage 派生的项目角色
     project = await db.get(Project, project_id)
     inherited: list[dict] = []
@@ -650,13 +684,14 @@ async def update_member(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    project = await _load_manageable_project(db, project_id, user, "project:members:manage")
     member = await db.get(ProjectMember, member_id)
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
     _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="调整团队角色")
+    await _assert_can_manage_project_member(db, user, project, int(member.user_id))
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
-    perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
+    perms, _ = await compute_project_permissions(db, user, project)
     await _assert_grantable_project_role(db, user, role, perms)
     current_role = await db.get(SysRole, member.role_id)
     if (
@@ -702,11 +737,12 @@ async def delete_member(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    await _load_manageable_project(db, project_id, user, "project:members:manage")
+    project = await _load_manageable_project(db, project_id, user, "project:members:manage")
     member = await db.get(ProjectMember, member_id)
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
     _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="移出团队")
+    await _assert_can_manage_project_member(db, user, project, int(member.user_id))
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -921,6 +957,8 @@ async def _require_domain_permission(
 @router.get("/roles", summary="活跃角色目录（按作用域）")
 async def workspace_roles(
     scope: str = Query(default="PROJECT", pattern="^(PROJECT|DOMAIN)$"),
+    project_id: int | None = Query(default=None),
+    domain_id: int | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> list[dict]:
@@ -931,9 +969,16 @@ async def workspace_roles(
             .order_by(SysRole.id)
         )
     ).scalars().all()
+    actor_team_perms: frozenset[str] | None = None
+    if scope == "PROJECT" and project_id is not None:
+        proj = await db.get(Project, project_id)
+        if proj is not None:
+            actor_team_perms, _ = await compute_project_permissions(db, user, proj)
+        else:
+            actor_team_perms = frozenset()
     items = []
     for role in rows:
-        item = {
+        item: dict[str, object] = {
             "id": role.id,
             "code": role.code,
             "name": role.name,
@@ -947,6 +992,10 @@ async def workspace_roles(
             item["qa_role_id"] = role.qa_role_id
             item["dev_role_code"] = dev.code if dev else None
             item["qa_role_code"] = qa.code if qa else None
+            if domain_id is not None:
+                item["grantable"] = await is_domain_role_grantable(db, user, domain_id, role)
+        elif actor_team_perms is not None:
+            item["grantable"] = await is_project_role_grantable(db, user, actor_team_perms, role)
         items.append(item)
     return items
 
@@ -1231,7 +1280,7 @@ async def list_domain_members_api(
     user: CurrentUser = Depends(get_current_user),
 ) -> list[dict]:
     await _require_domain_permission(db, user, domain_id, "domain:read")
-    return await list_domain_members(db, domain_id)
+    return await list_domain_members(db, domain_id, actor=user)
 
 
 @router.get("/domains/{domain_id}/member-candidates", summary="域候选成员搜索（脱敏，≤20 条）")

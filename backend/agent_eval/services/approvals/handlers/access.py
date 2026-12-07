@@ -17,6 +17,13 @@ from agent_eval.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from agent_eval.core.project_scope import compute_project_permissions
+from agent_eval.core.rbac_hierarchy import (
+    can_manage_domain_member,
+    can_manage_project_member,
+    is_domain_role_grantable,
+    is_project_role_grantable,
+)
 from agent_eval.models.enums import ApprovalKind, UserStatus
 from agent_eval.models.user import SysRole, SysUser
 from agent_eval.models.workspace import (
@@ -295,6 +302,20 @@ class AccessHandler(ApprovalHandler):
                 raise ValidationError("缺少审批角色")
             # P2-07：审批人调整角色时必须校验目标作用域与 ACTIVE 状态
             role = await _active_role(db, role_id, "PROJECT")
+            if not is_platform_admin(reviewer) and not action.break_glass:
+                project = await db.get(Project, int(approval.target_project_id))
+                if project is None:
+                    raise NotFoundError("团队不存在")
+                actor_perms, _ = await compute_project_permissions(db, reviewer, project)
+                if not await is_project_role_grantable(db, reviewer, actor_perms, role):
+                    raise ForbiddenError("审批授予的角色不能超出自身团队权限范围")
+                if (
+                    kind == ApprovalKind.UPGRADE_PROJECT_ROLE.value
+                    and not await can_manage_project_member(
+                        db, reviewer, project, int(approval.requested_by_id or 0)
+                    )
+                ):
+                    raise ForbiddenError("只能审批升级权限严格低于自身的团队成员")
             member = await db.scalar(
                 select(ProjectMember).where(
                     ProjectMember.project_id == int(approval.target_project_id),
@@ -340,6 +361,17 @@ class AccessHandler(ApprovalHandler):
             if not role_id:
                 raise ValidationError("缺少审批角色")
             role = await _active_role(db, role_id, "DOMAIN")
+            if not is_platform_admin(reviewer) and not action.break_glass:
+                domain_id = int(approval.target_domain_id)
+                if not await is_domain_role_grantable(db, reviewer, domain_id, role):
+                    raise ForbiddenError("审批授予的角色不能超出自身项目权限范围")
+                if (
+                    kind == ApprovalKind.UPGRADE_DOMAIN_ROLE.value
+                    and not await can_manage_domain_member(
+                        db, reviewer, domain_id, int(approval.requested_by_id or 0)
+                    )
+                ):
+                    raise ForbiddenError("只能审批升级权限严格低于自身的项目成员")
             member = await db.scalar(
                 select(DomainMember).where(
                     DomainMember.domain_id == int(approval.target_domain_id),

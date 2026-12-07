@@ -184,7 +184,8 @@ test('P1：OpsView / SettingsView 为 Capabilities、Models 补齐协作入口�
 
 test('P1：RolesView 锁定角色只读、分母使用 scopedPermissions、派生角色变更计入未保存', () => {
   const roles = read('access/RolesView.vue')
-  assert.match(roles, /const isReadOnly = computed\(\(\) => isLockedRole\.value \|\| !canWriteRole\.value\)/)
+  assert.match(roles, /const isReadOnly = computed\(\(\) => isLockedRole\.value \|\| !canWriteRole\.value \|\| !canManageSelected\.value\)/)
+  assert.match(roles, /role\.grantable !== false/)
   // 分母由 rolePermissionProgress 按作用域对齐给出（普通角色 = scopedPermissions.length，超管 = 全量），见下方尾项用例
   assert.match(roles, /rolePermissionProgress\(selectedCodes\.value, permissions\.value, selectedScope\.value, \{ isAdmin: isAdminRole\.value \}\)/)
   assert.match(roles, /\{\{ totalSelected \}\} \/ \{\{ progressTotal \}\}/)
@@ -192,7 +193,7 @@ test('P1：RolesView 锁定角色只读、分母使用 scopedPermissions、派�
   assert.match(roles, /\(qaRoleId\.value \?\? null\) !== \(selectedRole\.value\.qa_role_id \?\? null\)/)
 })
 
-test('P1：UsersView 写操作按 user:write / user:reset_password / role:assign 显隐，域目录按 domain:manage 门控', () => {
+test('P1：UsersView 写操作按 user:write / user:reset_password / role:assign 与 canManageSelected 显隐，域目录按 domain:manage 门控', () => {
   const users = read('access/UsersView.vue')
   assert.match(users, /if \(canPlatform\('domain:manage'\)\) \{\s*const directory = await onboardingApi\.directory\(\)/)
   assert.match(users, /v-if="canPlatform\('user:write'\)" class="btn btn-xs" :disabled="!selectedIds\.length \|\| saving" @click="bulkDisable"/)
@@ -200,8 +201,9 @@ test('P1：UsersView 写操作按 user:write / user:reset_password / role:assign
   assert.match(users, /v-if="canPlatform\('user:reset_password'\)" class="btn btn-xs" :disabled="saving" @click="resetPassword"/)
   assert.match(users, /selected\.status === 'LOCKED' && canPlatform\('user:write'\)"/)
   assert.match(users, /v-else-if="canPlatform\('user:write'\)"/)
-  assert.match(users, /:disabled="!canPlatform\('role:assign'\)"/)
-  assert.match(users, /v-else-if="canPlatform\('role:assign'\)" class="btn btn-xs btn-primary" :disabled="saving \|\| !selected" @click="saveRoles"/)
+  assert.match(users, /:disabled="!canPlatform\('role:assign'\)/)
+  assert.match(users, /v-else-if="canPlatform\('role:assign'\) && canManageSelected" class="btn btn-xs btn-primary" :disabled="saving \|\| !selected" @click="saveRoles"/)
+  assert.match(users, /canManageSelected/)
 })
 
 test('P1：MyMcpTokensModal 处理空有效期、USER 白名单多选、输出完整 /mcp URL、重开按角色重置类型', () => {

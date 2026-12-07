@@ -9,6 +9,7 @@ from agent_eval.core.authz import is_platform_admin, require_platform_permission
 from agent_eval.core.cache import read_cache
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.exceptions import ForbiddenError
+from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db
 from agent_eval.models.user import SysRole, SysUser
 from agent_eval.schemas.common import Page
@@ -25,6 +26,7 @@ from agent_eval.schemas.user import (
     UserUpdate,
 )
 from agent_eval.services.auth.service import (
+    can_actor_manage_user,
     create_user,
     get_user_detail,
     list_users,
@@ -58,6 +60,7 @@ def _user_out(
     project_count: int = 0,
     domains: list[DomainMembership] | None = None,
     projects: list[ProjectMembership] | None = None,
+    can_manage: bool = True,
 ) -> UserOut:
     payload = {
         "id": user.id,
@@ -72,6 +75,7 @@ def _user_out(
         "must_change_password": user.must_change_password,
         "domain_count": domain_count,
         "project_count": project_count,
+        "can_manage": can_manage,
     }
     if detail:
         return UserDetail(
@@ -124,6 +128,7 @@ async def list_users_api(
     keyword: str | None = Query(default=None, max_length=64),
     status: str | None = Query(default=None),
     role_id: int | None = Query(default=None),
+    actor: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Page[UserOut]:
     rows, total = await list_users(
@@ -135,11 +140,20 @@ async def list_users_api(
         role_id=role_id,
     )
     counts = await membership_counts_for_users(db, [user.id for user, _ in rows])
+    items: list[UserOut] = []
+    for user, roles in rows:
+        manageable = await can_actor_manage_user(db, actor, user.id)
+        items.append(
+            _user_out(
+                user,
+                roles,
+                domain_count=counts.get(user.id, (0, 0))[0],
+                project_count=counts.get(user.id, (0, 0))[1],
+                can_manage=manageable,
+            )
+        )
     return Page(
-        items=[
-            _user_out(user, roles, domain_count=counts.get(user.id, (0, 0))[0], project_count=counts.get(user.id, (0, 0))[1])
-            for user, roles in rows
-        ],
+        items=items,
         total=total,
         page=page,
         page_size=page_size,
@@ -178,10 +192,12 @@ async def create_user_api(
 @router.get("/{user_id}", response_model=UserDetail, summary="用户详情（含领域 / 直属项目归属）")
 async def get_user_api(
     user_id: int,
+    actor: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserDetail:
     user, roles = await get_user_detail(db, user_id)
     domains, projects = await _memberships(db, user_id)
+    manageable = await can_actor_manage_user(db, actor, user.id)
     return _user_out(
         user,
         roles,
@@ -190,6 +206,7 @@ async def get_user_api(
         project_count=len(projects),
         domains=domains,
         projects=projects,
+        can_manage=manageable,
     )
 
 

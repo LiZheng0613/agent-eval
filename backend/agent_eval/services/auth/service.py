@@ -37,6 +37,16 @@ from agent_eval.core.permissions import (
     PLATFORM_AUDITOR_CODE,
     SYSTEM_ADMIN_CODE,
 )
+from agent_eval.core.rbac_hierarchy import (
+    actor_platform_vector,
+    count_domain_owners,
+    domain_member_vector,
+    domain_role_vector,
+    is_covered_by,
+    is_strictly_lower_than,
+    role_effective_permissions,
+    user_platform_vector,
+)
 from agent_eval.core.search import keyword_condition
 from agent_eval.core.security import (
     _is_missing_user_table_error,
@@ -759,8 +769,10 @@ async def set_user_domain_roles(
     from agent_eval.services.workspaces.onboarding import sync_tokens_after_membership_change
 
     user = await get_user(db, user_id)
+    await _ensure_can_manage_target_user(db, actor, user.id)
     before = {int(member.domain_id): (member, domain, role) for member, domain, role in await user_domain_assignments(db, user_id)}
     target: dict[int, int] = {}
+    target_roles: dict[int, SysRole] = {}
     for raw_domain_id, raw_role_id in assignments:
         domain_id, role_id = int(raw_domain_id), int(raw_role_id)
         domain = await db.get(AgentDomain, domain_id)
@@ -768,6 +780,28 @@ async def set_user_domain_roles(
             raise ValidationError(f"业务域 #{domain_id} 不存在或已停用")
         role = await _active_domain_role(db, role_id)
         target[domain_id] = role_id
+        target_roles[domain_id] = role
+    if not is_platform_admin(actor):
+        actor_perms = frozenset(actor.permissions)
+        for domain_id, old_tuple in before.items():
+            old_role = old_tuple[2]
+            changed_or_removed = domain_id not in target or int(old_role.id) != target[domain_id]
+            if not changed_or_removed:
+                continue
+            _, target_vec = await domain_member_vector(db, user_id, domain_id)
+            actor_vec = (actor_perms, actor_perms, actor_perms)
+            if not is_strictly_lower_than(target_vec, actor_vec):
+                raise ForbiddenError("不能调整或移出权限不低于自身的项目成员")
+            if (
+                old_role.code == "DOMAIN_OWNER"
+                and (domain_id not in target or target_roles[domain_id].code != "DOMAIN_OWNER")
+                and await count_domain_owners(db, domain_id) <= 1
+            ):
+                raise ConflictError("项目至少保留一位负责人，不能降级或移除最后一位负责人")
+        for _domain_id, role in target_roles.items():
+            vec = await domain_role_vector(db, role)
+            if not is_covered_by(vec, (actor_perms, actor_perms, actor_perms)):
+                raise ForbiddenError("不能授予超出自身权限范围的项目角色")
     before_project_ids = await _accessible_project_ids(db, user_id)
     removed_any = False
     changed_any = False
@@ -978,11 +1012,26 @@ def _ensure_can_grant_permissions(
 async def _ensure_can_manage_target_user(
     db: AsyncSession, actor: CurrentUser | None, target_user_id: int
 ) -> None:
-    """非系统管理员不得修改、停用、重置或篡改系统管理员账号。"""
+    """非平台超管只能操作平台权限严格低于自身的账号（平级与高权限均拒绝）。"""
     if actor is None or is_platform_admin(actor):
         return
-    if await _is_system_admin(db, target_user_id):
+    is_target_admin, target_vec = await user_platform_vector(db, target_user_id)
+    if is_target_admin:
         raise ForbiddenError("非系统管理员不能操作系管账号")
+    if not is_strictly_lower_than(target_vec, actor_platform_vector(actor)):
+        raise ForbiddenError("只能操作平台权限严格低于自身的用户账号")
+
+
+async def can_actor_manage_user(
+    db: AsyncSession, actor: CurrentUser, target_user_id: int
+) -> bool:
+    """判断操作者是否有权管理指定平台账号（供列表/详情展示收敛）。"""
+    if is_platform_admin(actor):
+        return True
+    is_target_admin, target_vec = await user_platform_vector(db, target_user_id)
+    if is_target_admin:
+        return False
+    return is_strictly_lower_than(target_vec, actor_platform_vector(actor))
 
 
 async def create_user(
@@ -1556,17 +1605,78 @@ async def _sync_tokens_for_users(db: AsyncSession, user_ids: list[int], *, reaso
         await sync_tokens_after_membership_change(db, int(uid), reason=reason)
 
 
+def _actor_role_compare_perms(actor: CurrentUser, *, scope: str) -> frozenset[str]:
+    if scope == "PLATFORM":
+        return frozenset(actor.permissions) - PAT_ALLOWED_PLATFORM_PERMISSIONS
+    return frozenset(actor.permissions)
+
+
+async def _role_compare_perms(db: AsyncSession, role: SysRole) -> frozenset[str]:
+    perms = await role_effective_permissions(db, role)
+    if role.scope == "PLATFORM":
+        return perms - PAT_ALLOWED_PLATFORM_PERMISSIONS
+    return perms
+
+
+async def is_role_grantable_by_actor(
+    db: AsyncSession, actor: CurrentUser, role: SysRole
+) -> bool:
+    """操作者是否可将指定角色授予他人（权限 <= 自身，且非超管不得授 SYSTEM_ADMIN）。"""
+    if is_platform_admin(actor):
+        return True
+    if role.code == SYSTEM_ADMIN_CODE:
+        return False
+    target_perms = await _role_compare_perms(db, role)
+    actor_perms = _actor_role_compare_perms(actor, scope=role.scope or "PLATFORM")
+    return target_perms.issubset(actor_perms)
+
+
+async def can_actor_manage_role(
+    db: AsyncSession, actor: CurrentUser, role: SysRole
+) -> bool:
+    """操作者是否可编辑/授权/停用/删除指定角色（锁定角色除外且严格低于自身）。"""
+    if role.code in {SYSTEM_ADMIN_CODE, DEFAULT_PLATFORM_ROLE_CODE}:
+        return False
+    if is_platform_admin(actor):
+        return True
+    target_perms = await _role_compare_perms(db, role)
+    actor_perms = _actor_role_compare_perms(actor, scope=role.scope or "PLATFORM")
+    return is_strictly_lower_than((target_perms,), (actor_perms,))
+
+
 async def _ensure_can_manage_role(
     db: AsyncSession, actor: CurrentUser | None, role: SysRole
 ) -> None:
-    """非系统管理员不得修改/停用/启用/删除系统管理员角色或权限高于自身的角色。"""
+    """非系统管理员不得修改/停用/启用/删除系统管理员角色或权限不低于自身的角色。"""
     if actor is None or is_platform_admin(actor):
         return
     if role.code == SYSTEM_ADMIN_CODE:
         raise ForbiddenError("非系统管理员不能修改系统管理员角色")
-    existing_perms = await _role_permission_codes(db, [role.id])
-    if not existing_perms.issubset(actor.permissions):
-        raise ForbiddenError("不能管理权限范围超过自身的更高权限角色")
+    target_perms = await _role_compare_perms(db, role)
+    actor_perms = _actor_role_compare_perms(actor, scope=role.scope or "PLATFORM")
+    if not is_strictly_lower_than((target_perms,), (actor_perms,)):
+        raise ForbiddenError("只能管理权限严格低于自身的角色")
+
+
+async def _ensure_can_grant_derived_roles(
+    db: AsyncSession,
+    actor: CurrentUser | None,
+    *,
+    dev_role_id: int | None,
+    qa_role_id: int | None,
+) -> None:
+    """非系统管理员创建或调整 DOMAIN 角色时，派生 DEV/QA 角色权限不得超出自身。"""
+    if actor is None or is_platform_admin(actor):
+        return
+    for role_id in (dev_role_id, qa_role_id):
+        if role_id is None:
+            continue
+        derived = await db.get(SysRole, int(role_id))
+        if derived is None:
+            continue
+        derived_perms = await _role_permission_codes(db, [int(derived.id)])
+        if not derived_perms.issubset(actor.permissions):
+            raise ForbiddenError("不能将派生项目权限超出自身范围的角色绑定到项目角色")
 
 
 def _ensure_role_not_locked(role: SysRole, *, action: str) -> None:
@@ -1608,6 +1718,7 @@ async def create_role(
         db, scope=scope_value, dev_role_id=dev_role_id, qa_role_id=qa_role_id
     )
     _ensure_can_grant_permissions(actor, permission_codes)
+    await _ensure_can_grant_derived_roles(db, actor, dev_role_id=dev_id, qa_role_id=qa_id)
     permissions = await _validate_permission_codes(db, permission_codes, scope=scope_value)
     if scope_value == "DOMAIN" and dev_id is None and qa_id is None:
         raise ValidationError("业务域角色至少需要配置一个 DEV 或 QA 派生角色")
@@ -1688,6 +1799,7 @@ async def update_role(
         dev_id, qa_id = await _validate_derived_roles(
             db, scope="DOMAIN", dev_role_id=dev_role_id, qa_role_id=qa_role_id
         )
+        await _ensure_can_grant_derived_roles(db, actor, dev_role_id=dev_id, qa_role_id=qa_id)
         role.dev_role_id = dev_id
         role.qa_role_id = qa_id
         if (dev_id, qa_id) != (old_dev, old_qa):

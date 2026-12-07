@@ -98,6 +98,7 @@ export interface SystemUser {
   // ARCH-001 §9.2：领域数 / 直属项目数
   domain_count?: number
   project_count?: number
+  can_manage?: boolean
 }
 
 export interface SystemUserDetail extends SystemUser {
@@ -124,6 +125,8 @@ export interface Role {
   dev_role_id?: number | null
   qa_role_id?: number | null
   locked?: boolean
+  can_manage?: boolean
+  grantable?: boolean
 }
 
 export interface RoleDetail extends Role {
@@ -2187,6 +2190,7 @@ export interface ProjectMemberItem {
   display_name: string
   role_code: string
   role_name: string
+  can_manage?: boolean
   created_at: string
 }
 
@@ -2279,6 +2283,7 @@ export interface WorkspaceRole {
   qa_role_id?: number | null
   dev_role_code?: string | null
   qa_role_code?: string | null
+  grantable?: boolean
 }
 
 export interface DirectoryEntry {
@@ -2383,6 +2388,7 @@ export interface DomainMemberItem {
   role_id: number
   role_code: string
   role_name: string
+  can_manage?: boolean
   created_at: string
 }
 

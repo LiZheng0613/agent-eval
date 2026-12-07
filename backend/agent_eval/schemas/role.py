@@ -32,6 +32,9 @@ class RoleOut(BaseModel):
     qa_role_id: int | None = None
     # 锁定角色：前端禁用编辑 / 禁用 / 删除入口
     locked: bool = False
+    # 当前登录操作者是否有权编辑/删改该角色（严格低于自身），及是否有权将该角色授予他人（低于或等于自身）
+    can_manage: bool = True
+    grantable: bool = True
 
 
 class RoleDetail(RoleOut):

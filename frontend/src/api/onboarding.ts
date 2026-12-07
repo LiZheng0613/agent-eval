@@ -114,8 +114,15 @@ export const onboardingApi = {
   },
 
   // ---- 工作空间引导 ----
-  roles: (scope: 'PROJECT' | 'DOMAIN') =>
-    http.get<WorkspaceRole[]>('/workspaces/roles', { scope }),
+  roles: (
+    scope: 'PROJECT' | 'DOMAIN',
+    context?: { projectId?: number; domainId?: number },
+  ) =>
+    http.get<WorkspaceRole[]>('/workspaces/roles', {
+      scope,
+      ...(context?.projectId ? { project_id: context.projectId } : {}),
+      ...(context?.domainId ? { domain_id: context.domainId } : {}),
+    }),
   directory: () => http.get<WorkspaceDirectory>('/workspaces/directory'),
   /** 责任人 / 负责人模糊搜索：仅身份展示字段（项目只读成员可用）。 */
   userOptions: (projectId: number, keyword: string) =>

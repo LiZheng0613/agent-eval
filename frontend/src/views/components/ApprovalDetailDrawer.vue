@@ -107,7 +107,11 @@ async function loadRoles(): Promise<void> {
     return
   }
   try {
-    roleOptions.value = await onboardingApi.roles(roleScope.value)
+    const fetched = await onboardingApi.roles(roleScope.value, {
+      projectId: detail.value?.target_project_id ?? undefined,
+      domainId: detail.value?.target_domain_id ?? undefined,
+    })
+    roleOptions.value = fetched.filter((role) => role.grantable !== false)
   } catch {
     roleOptions.value = []
   }
