@@ -1012,6 +1012,7 @@ async def seed_promotions(
             reviewer_id=None,
             reviewed_by=None,
             review_comment=spec["review_comment"],
+            reviewed_at=None,
             lineage_key=source.lineage_key,
             created_at=submitted_at,
             updated_at=submitted_at,
