@@ -62,6 +62,36 @@ usage() {
 EOF
 }
 
+# 读取 KEY=VALUE 形式的环境文件：支持未加引号的空格、成对引号、注释与 CRLF，
+# 且不执行 $()/反引号内容（比 source 更安全）。
+load_env_file() {
+    local file="$1" line key value
+    [[ -f "${file}" ]] || return 0
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ -z "${line}" || "${line}" == \#* ]]; then
+            continue
+        fi
+        line="${line#export }"
+        if [[ "${line}" != *=* ]]; then
+            continue
+        fi
+        key="${line%%=*}"
+        value="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [[ ! "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            continue
+        fi
+        if [[ "${value}" == \"*\" && "${value}" == *\" ]]; then
+            value="${value:1:${#value}-2}"
+        elif [[ "${value}" == \'*\' && "${value}" == *\' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        export "${key}=${value}"
+    done < "${file}"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --env-file) ENV_FILE="$2"; shift 2 ;;
@@ -83,10 +113,7 @@ if [[ ! -f "${ENV_FILE}" ]]; then
     exit 1
 fi
 
-set -a
-# shellcheck disable=SC1090
-source "${ENV_FILE}"
-set +a
+load_env_file "${ENV_FILE}"
 
 # Demo 叠加层显式使用 APP_ENV=dev；蓝绿容器由 docker run 独立启动，不经过
 # compose 的 environment 合并，必须与叠加层保持一致，否则演示环境会误触发
