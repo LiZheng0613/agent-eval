@@ -26,6 +26,9 @@ const info = ref<string | null>(null)
 const regUsername = ref('')
 const regDisplayName = ref('')
 const regPassword = ref('')
+const regPasswordConfirm = ref('')
+const showRegPassword = ref(false)
+const showRegPasswordConfirm = ref(false)
 const regEmail = ref('')
 const inviteCode = ref(typeof route.query.invite === 'string' ? route.query.invite : '')
 const registration = ref<Awaited<ReturnType<typeof onboardingApi.registrationConfig>> | null>(null)
@@ -65,7 +68,7 @@ async function submit(): Promise<void> {
   localError.value = null
   info.value = null
   if (!username.value.trim() || !password.value) {
-    localError.value = '请输入用户名与密码'
+    localError.value = '请输入账号与密码'
     return
   }
   try {
@@ -80,11 +83,15 @@ async function submitRegister(): Promise<void> {
   localError.value = null
   info.value = null
   if (!regUsername.value.trim() || !regDisplayName.value.trim() || !regPassword.value) {
-    localError.value = '请填写用户名、显示名与密码'
+    localError.value = '请填写账号、显示名与密码'
     return
   }
   if (regPassword.value.length < passwordMin.value) {
     localError.value = `密码长度不能少于 ${passwordMin.value} 位`
+    return
+  }
+  if (regPassword.value !== regPasswordConfirm.value) {
+    localError.value = '两次输入的密码不一致'
     return
   }
   if (registerInviteOnly.value && !inviteCode.value.trim()) {
@@ -181,13 +188,13 @@ async function submitRegister(): Promise<void> {
 
           <form class="mt-6 space-y-4" @submit.prevent="submit">
             <div>
-              <label class="label" for="username">用户名</label>
+              <label class="label" for="username">账号</label>
               <input
                 id="username"
                 v-model="username"
                 class="input"
                 autocomplete="username"
-                placeholder="请输入用户名"
+                placeholder="请输入账号"
                 :disabled="auth.loading"
               />
             </div>
@@ -247,7 +254,7 @@ async function submitRegister(): Promise<void> {
           <form v-else class="mt-6 space-y-4" @submit.prevent="submitRegister">
             <div class="grid gap-3 sm:grid-cols-2">
               <div>
-                <label class="label" for="reg-username">用户名</label>
+                <label class="label" for="reg-username">账号</label>
                 <input id="reg-username" v-model="regUsername" class="input" autocomplete="username" placeholder="字母、数字、下划线，3–32 位" />
               </div>
               <div>
@@ -271,9 +278,63 @@ async function submitRegister(): Promise<void> {
                 />
               </div>
             </div>
-            <div>
-              <label class="label" for="reg-password">密码</label>
-              <input id="reg-password" v-model="regPassword" class="input" type="password" autocomplete="new-password" :placeholder="`至少 ${passwordMin} 位`" />
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label class="label" for="reg-password">密码</label>
+                <div class="relative">
+                  <input
+                    id="reg-password"
+                    v-model="regPassword"
+                    class="input pr-10"
+                    :type="showRegPassword ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    :placeholder="`至少 ${passwordMin} 位`"
+                  />
+                  <button
+                    type="button"
+                    class="absolute inset-y-0 right-0 grid w-10 place-items-center text-slate-400 transition hover:text-ink"
+                    :aria-label="showRegPassword ? '隐藏密码' : '显示密码'"
+                    :title="showRegPassword ? '隐藏密码' : '显示密码'"
+                    @click="showRegPassword = !showRegPassword"
+                  >
+                    <svg v-if="showRegPassword" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.4 5.3A9.9 9.9 0 0 1 12 5c5 0 9 4.5 9 7 0 .9-.7 2.1-1.9 3.2M6.3 6.3C4 7.8 3 9.6 3 12c0 2.5 4 7 9 7 1.2 0 2.3-.2 3.3-.6" />
+                    </svg>
+                    <svg v-else class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 12s3.5-7 9-7 9 7 9 7-3.5 7-9 7-9-7-9-7Z" />
+                      <circle cx="12" cy="12" r="2.6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label class="label" for="reg-password-confirm">确认密码</label>
+                <div class="relative">
+                  <input
+                    id="reg-password-confirm"
+                    v-model="regPasswordConfirm"
+                    class="input pr-10"
+                    :type="showRegPasswordConfirm ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    placeholder="请再次输入密码"
+                  />
+                  <button
+                    type="button"
+                    class="absolute inset-y-0 right-0 grid w-10 place-items-center text-slate-400 transition hover:text-ink"
+                    :aria-label="showRegPasswordConfirm ? '隐藏密码' : '显示密码'"
+                    :title="showRegPasswordConfirm ? '隐藏密码' : '显示密码'"
+                    @click="showRegPasswordConfirm = !showRegPasswordConfirm"
+                  >
+                    <svg v-if="showRegPasswordConfirm" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.4 5.3A9.9 9.9 0 0 1 12 5c5 0 9 4.5 9 7 0 .9-.7 2.1-1.9 3.2M6.3 6.3C4 7.8 3 9.6 3 12c0 2.5 4 7 9 7 1.2 0 2.3-.2 3.3-.6" />
+                    </svg>
+                    <svg v-else class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 12s3.5-7 9-7 9 7 9 7-3.5 7-9 7-9-7-9-7Z" />
+                      <circle cx="12" cy="12" r="2.6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
             </div>
             <p
               v-if="localError"

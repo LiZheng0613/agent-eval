@@ -56,6 +56,9 @@ const createForm = reactive({
   password: '',
   role_ids: [] as number[],
 })
+const createPasswordConfirm = ref('')
+const showCreatePassword = ref(false)
+const showCreatePasswordConfirm = ref(false)
 
 const permissionMap = computed(
   () => new Map(permissions.value.map((item) => [item.code, item])),
@@ -226,6 +229,9 @@ function openCreate(): void {
   createForm.email = ''
   createForm.phone = ''
   createForm.password = ''
+  createPasswordConfirm.value = ''
+  showCreatePassword.value = false
+  showCreatePasswordConfirm.value = false
   const defaultRole = canPlatform('role:assign')
     ? roles.value.find((role) => role.code === 'PLATFORM_MEMBER' && role.status === 'ACTIVE')
     : undefined
@@ -337,7 +343,11 @@ async function saveRoles(): Promise<void> {
 
 async function saveCreate(): Promise<void> {
   if (!createForm.username.trim() || !createForm.display_name.trim() || !createForm.password) {
-    toast.error('请填写用户名、展示名和初始密码')
+    toast.error('请填写账号、展示名和初始密码')
+    return
+  }
+  if (createForm.password !== createPasswordConfirm.value) {
+    toast.error('两次输入的密码不一致')
     return
   }
   saving.value = true
@@ -661,7 +671,7 @@ onBeforeUnmount(() => {
           <div v-if="createMode" class="flex-1 overflow-y-auto px-4 py-3">
             <div class="space-y-3">
               <label class="block">
-                <span class="label">用户名</span>
+                <span class="label">账号</span>
                 <input v-model="createForm.username" class="input" placeholder="如 zhangsan" />
               </label>
               <label class="block">
@@ -670,7 +680,55 @@ onBeforeUnmount(() => {
               </label>
               <label class="block">
                 <span class="label">初始密码</span>
-                <input v-model="createForm.password" type="password" class="input" placeholder="请输入初始密码" />
+                <div class="relative">
+                  <input
+                    v-model="createForm.password"
+                    :type="showCreatePassword ? 'text' : 'password'"
+                    class="input pr-10"
+                    placeholder="请输入初始密码"
+                  />
+                  <button
+                    type="button"
+                    class="absolute inset-y-0 right-0 grid w-10 place-items-center text-slate-400 transition hover:text-ink"
+                    :aria-label="showCreatePassword ? '隐藏密码' : '显示密码'"
+                    :title="showCreatePassword ? '隐藏密码' : '显示密码'"
+                    @click="showCreatePassword = !showCreatePassword"
+                  >
+                    <svg v-if="showCreatePassword" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.4 5.3A9.9 9.9 0 0 1 12 5c5 0 9 4.5 9 7 0 .9-.7 2.1-1.9 3.2M6.3 6.3C4 7.8 3 9.6 3 12c0 2.5 4 7 9 7 1.2 0 2.3-.2 3.3-.6" />
+                    </svg>
+                    <svg v-else class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 12s3.5-7 9-7 9 7 9 7-3.5 7-9 7-9-7-9-7Z" />
+                      <circle cx="12" cy="12" r="2.6" />
+                    </svg>
+                  </button>
+                </div>
+              </label>
+              <label class="block">
+                <span class="label">确认密码</span>
+                <div class="relative">
+                  <input
+                    v-model="createPasswordConfirm"
+                    :type="showCreatePasswordConfirm ? 'text' : 'password'"
+                    class="input pr-10"
+                    placeholder="请再次输入初始密码"
+                  />
+                  <button
+                    type="button"
+                    class="absolute inset-y-0 right-0 grid w-10 place-items-center text-slate-400 transition hover:text-ink"
+                    :aria-label="showCreatePasswordConfirm ? '隐藏密码' : '显示密码'"
+                    :title="showCreatePasswordConfirm ? '隐藏密码' : '显示密码'"
+                    @click="showCreatePasswordConfirm = !showCreatePasswordConfirm"
+                  >
+                    <svg v-if="showCreatePasswordConfirm" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.4 5.3A9.9 9.9 0 0 1 12 5c5 0 9 4.5 9 7 0 .9-.7 2.1-1.9 3.2M6.3 6.3C4 7.8 3 9.6 3 12c0 2.5 4 7 9 7 1.2 0 2.3-.2 3.3-.6" />
+                    </svg>
+                    <svg v-else class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 12s3.5-7 9-7 9 7 9 7-3.5 7-9 7-9-7-9-7Z" />
+                      <circle cx="12" cy="12" r="2.6" />
+                    </svg>
+                  </button>
+                </div>
               </label>
               <div class="grid grid-cols-2 gap-2">
                 <label class="block">
