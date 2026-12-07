@@ -177,6 +177,15 @@ async function markRead(item: NotificationDeliveryItem): Promise<void> {
   }
 }
 
+/**
+ * 通知是「信息」：点开即视为已读，与审批/任务是否处理完无关。
+ * 处理状态由审批单自身表达，避免处理完审批后铃铛仍提示未读。
+ */
+async function openItem(item: NotificationDeliveryItem): Promise<void> {
+  if (!item.read_at) await markRead(item)
+  if (router) await router.push(itemLink(item))
+}
+
 async function markAllRead(): Promise<void> {
   try {
     const res = await api.notifications.markAllRead()
@@ -883,8 +892,9 @@ onMounted(async () => {
         <article
           v-for="item in inbox"
           :key="item.id"
-          class="group relative flex gap-3 px-5 py-3.5 transition-colors hover:bg-slate-50/70"
+          class="group relative flex cursor-pointer gap-3 px-5 py-3.5 transition-colors hover:bg-slate-50/70"
           :class="!item.read_at ? 'bg-brand-soft/20' : ''"
+          @click="openItem(item)"
         >
           <span v-if="!item.read_at" class="absolute inset-y-0 left-0 w-0.5 bg-brand" aria-hidden="true" />
           <span class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border" :class="levelTone(item.level)">
@@ -903,8 +913,8 @@ onMounted(async () => {
             <p class="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600">{{ item.message }}</p>
             <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
               <span class="tabular-nums text-slate-500">{{ formatDateTime(item.created_at) }}</span>
-              <button v-if="!item.read_at" type="button" class="font-medium text-brand hover:underline" @click="markRead(item)">标为已读</button>
-              <RouterLink :to="itemLink(item)" class="text-slate-600 transition hover:text-ink">查看资源 →</RouterLink>
+              <button v-if="!item.read_at" type="button" class="font-medium text-brand hover:underline" @click.stop="markRead(item)">标为已读</button>
+              <button type="button" class="text-slate-600 transition hover:text-ink" @click.stop="openItem(item)">查看资源 →</button>
             </div>
           </div>
         </article>

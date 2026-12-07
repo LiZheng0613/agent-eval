@@ -189,8 +189,13 @@ function notificationLink(item: NotificationDeliveryItem): string {
 /**
  * 审批通知可能指向已处理 / 已删除 / 当前无权查看的审批单。
  * 先探测一次目标是否存在，避免把用户带到 /approvals?id=xxx 后弹红色错误。
+ *
+ * 通知是「信息」而不是「任务」：只要用户点开（查看按钮或整行），无论对应审批
+ * 是继续挂起、已通过、已拒绝还是已失效，都应先标记已读消红点。审批任务本身是否
+ * 处理完由审批单状态表达，不应与通知已读状态耦合。
  */
 async function openNotification(item: NotificationDeliveryItem): Promise<void> {
+  if (!item.read_at) await markNotificationRead(item)
   const approvalId = Number(item.payload?.approval_id ?? item.resource_id)
   if (item.event_type.startsWith('approval.') && Number.isFinite(approvalId) && approvalId > 0) {
     try {
@@ -199,12 +204,6 @@ async function openNotification(item: NotificationDeliveryItem): Promise<void> {
       if (exc instanceof ApiError && (exc.status === 404 || exc.status === 403)) {
         dismissNotification(item.id)
         notifications.value = notifications.value.filter((row) => row.id !== item.id)
-        try {
-          const res = await api.notifications.markRead(item.id)
-          unreadCount.value = res.unread_count
-        } catch {
-          // 清理失败不阻塞跳转，下次加载仍由后端通知列表兜底。
-        }
         toast.info('该审批已处理或不存在，已从通知列表隐藏')
         return
       }
@@ -802,7 +801,8 @@ function switchProject(code: string): void {
                     <div
                       v-for="item in notifications.slice(0, 5)"
                       :key="item.id"
-                      class="flex gap-2.5 border-t border-line-soft px-1 py-2.5 first:border-t-0"
+                      class="flex cursor-pointer gap-2.5 border-t border-line-soft px-1 py-2.5 transition-colors first:border-t-0 hover:bg-canvas/60"
+                      @click="openNotification(item)"
                     >
                       <span
                         class="grid h-6 w-6 shrink-0 place-items-center rounded-lg"

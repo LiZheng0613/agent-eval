@@ -208,6 +208,7 @@ describe('ARCH-007 PersonalCenterView', () => {
     mocks.subscriptionRows = []
     vi.mocked(api.notifications.saveMatrix).mockClear()
     vi.mocked(api.notifications.createChannel).mockClear()
+    vi.mocked(api.notifications.markRead).mockClear()
   })
 
   it('渲染 6 个 Tab 与收件箱，并连接 /ws/notifications', async () => {
@@ -244,6 +245,18 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(wrapper.text()).toContain('ci-agent')
     expect(wrapper.text()).toContain('ae_pat_abc')
     expect(wrapper.text()).not.toContain('修改密码')
+  })
+
+  it('点击收件箱「查看资源」即标记已读：通知是信息而非任务', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    vi.mocked(api.notifications.markRead).mockClear()
+    const viewButton = wrapper.findAll('button').find((button) => button.text().includes('查看资源'))
+    expect(viewButton).toBeTruthy()
+    await viewButton!.trigger('click')
+    await flushPromises()
+    // 即使对应任务仍待处理，点开通知也必须消红点。
+    expect(api.notifications.markRead).toHaveBeenCalledWith(11)
   })
 
   it('订阅矩阵按分类分组并支持全选 / 反选', async () => {
