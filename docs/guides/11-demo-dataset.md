@@ -72,10 +72,10 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 | 账号 | 默认口令 | 项目 / 角色 | 说明 |
 | --- | --- | --- | --- |
 | `bill_director` | `Director#12345` | `ask-bill` / `DOMAIN_OWNER` | 问账项目负责人，`/domains` 项目总览与审批 |
-| `bill_qa_lead` | `QaLead#12345` | `ask-bill` / `DOMAIN_QA_LEAD` | QA 团队拥有者 + DEV 团队观察者 |
-| `bill_dev_lead` | `DevLead#12345` | `ask-bill` / `DOMAIN_DEV_LEAD` | DEV 团队拥有者 + QA 团队观察者 |
+| `bill_qa_lead` | `QaLead#12345` | `ask-bill` / `DOMAIN_QA_LEAD` | QA 团队拥有者 + DEV 团队访客 |
+| `bill_dev_lead` | `DevLead#12345` | `ask-bill` / `DOMAIN_DEV_LEAD` | DEV 团队拥有者 + QA 团队访客 |
 | `plan_owner` | `PlanOwner#12345` | `ask-plan` / `DOMAIN_OWNER` | 问计项目负责人 |
-| `cause_viewer` | `CauseViewer#12345` | `ask-cause` / `DOMAIN_VIEWER` | 问因项目观察者 |
+| `cause_viewer` | `CauseViewer#12345` | `ask-cause` / `DOMAIN_VIEWER` | 问因项目访客 |
 
 ### 2.3 团队层（`scope = "PROJECT"`，兼容旧账号名）
 

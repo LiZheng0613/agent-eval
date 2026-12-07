@@ -499,7 +499,7 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="PROJECT_MAINTAINER",
-        name="团队维护者",
+        name="团队专家",
         description="业务与环境管理、晋级审核与黄金用例维护",
         data_scope="ALL",
         is_system=True,
@@ -508,7 +508,7 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="PROJECT_RUNNER",
-        name="团队执行者",
+        name="团队成员",
         description="用例/环境/任务/执行读写运行与晋级提交，仅可签发本人令牌",
         data_scope="ALL",
         is_system=True,
@@ -517,7 +517,7 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="PROJECT_VIEWER",
-        name="团队观察者",
+        name="团队访客",
         description="团队内全量只读",
         data_scope="ALL",
         is_system=True,
@@ -574,7 +574,7 @@ _DOMAIN_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="DOMAIN_VIEWER",
-        name="项目观察者",
+        name="项目访客",
         description="跨关注项目只读看数",
         data_scope="ALL",
         is_system=True,

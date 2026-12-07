@@ -211,7 +211,7 @@ def assert_environment_access(
         and current_project_stage_var.get() == "QA"
         and "env:manage_shared" not in effective_permissions(user)
     ):
-        raise ForbiddenError("QA 共享环境仅允许项目维护者及以上修改")
+        raise ForbiddenError("QA 共享环境仅允许团队专家及以上修改")
 
 
 def _encode_basic_auth(config: BasicAuthIn | None, existing: dict | None) -> dict | None:
@@ -351,7 +351,7 @@ async def create_environment(
     # QA 阶段默认 SHARED 仅对具备 env:manage_shared 的维护者生效；其余成员默认落为本人 PERSONAL
     visibility = payload.visibility or ("SHARED" if stage == "QA" and can_manage_shared else "PERSONAL")
     if stage == "QA" and visibility == "SHARED" and not can_manage_shared:
-        raise ForbiddenError("QA 共享环境仅允许项目维护者及以上创建")
+        raise ForbiddenError("QA 共享环境仅允许团队专家及以上创建")
     data["visibility"] = visibility
     data["owner_user_id"] = user.id if visibility == "PERSONAL" else None
     env = Environment(**data)
@@ -1137,7 +1137,7 @@ def _assert_visibility_transition(env: Environment, data: dict[str, Any], user: 
     if "visibility" in data and data["visibility"] is not None and data["visibility"] != env.visibility:
         if data["visibility"] == "SHARED":
             if stage == "QA" and "env:manage_shared" not in effective_permissions(user):
-                raise ForbiddenError("QA 共享环境仅允许项目维护者及以上创建或切换")
+                raise ForbiddenError("QA 共享环境仅允许团队专家及以上创建或切换")
             data["owner_user_id"] = None
         else:
             data["owner_user_id"] = user.id

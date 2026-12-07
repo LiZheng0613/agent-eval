@@ -97,7 +97,7 @@ function domainRoleLabel(code: string | null | undefined): string {
     DOMAIN_OWNER: '项目负责人',
     DOMAIN_DEV_LEAD: '开发主管',
     DOMAIN_QA_LEAD: '测试主管',
-    DOMAIN_VIEWER: '项目观察者',
+    DOMAIN_VIEWER: '项目访客',
   }
   return fallback[code] ?? code
 }

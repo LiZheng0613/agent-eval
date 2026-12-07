@@ -81,15 +81,15 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | `DOMAIN_OWNER` | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` | `PROJECT_OWNER` | `PROJECT_OWNER` | 项目负责人 |
 | `DOMAIN_QA_LEAD` | `domain:read`, `domain:asset_write` | `PROJECT_VIEWER` | `PROJECT_OWNER` | 测试主管（QA 团队负责人 + 项目共享资产维护 + DEV 团队只读观测） |
 | `DOMAIN_DEV_LEAD` | `domain:read` | `PROJECT_OWNER` | `PROJECT_VIEWER` | 开发主管（DEV 团队负责人 + QA 团队只读观测） |
-| `DOMAIN_VIEWER` | `domain:read` | `PROJECT_VIEWER` | `PROJECT_VIEWER` | 项目观察者（产品 / 架构师跨团队只读） |
+| `DOMAIN_VIEWER` | `domain:read` | `PROJECT_VIEWER` | `PROJECT_VIEWER` | 项目访客（产品 / 架构师跨团队只读） |
 
 #### L2 团队角色（`scope = "PROJECT"`）
 
 | 角色编码 | 核心权限边界 | 典型岗位 |
 | :--- | :--- | :--- |
-| `PROJECT_VIEWER` | 团队全模块在线只读 + `project:read`；无写权、无导出、无密钥、无 PAT | 团队观察者 |
-| `PROJECT_RUNNER` | `VIEWER` + 用例/任务/执行/个人环境/Prompt 日常读写、调试、导出、跨团队流转提交 + `project:tokens:self` | 团队执行者（开发 / 测试） |
-| `PROJECT_MAINTAINER` | `RUNNER` + 审核/冻结/回滚、流转审批、模型/口径/能力维护、团队密钥读取、数据清理；在 QA 团队额外生效 `case:tier_golden`、`env:manage_shared` 与项目共享资产写权 | 团队维护者（开发骨干 / QA 审核人） |
+| `PROJECT_VIEWER` | 团队全模块在线只读 + `project:read`；无写权、无导出、无密钥、无 PAT | 团队访客 |
+| `PROJECT_RUNNER` | `VIEWER` + 用例/任务/执行/个人环境/Prompt 日常读写、调试、导出、跨团队流转提交 + `project:tokens:self` | 团队成员（开发 / 测试） |
+| `PROJECT_MAINTAINER` | `RUNNER` + 审核/冻结/回滚、流转审批、模型/口径/能力维护、团队密钥读取、数据清理；在 QA 团队额外生效 `case:tier_golden`、`env:manage_shared` 与项目共享资产写权 | 团队专家（开发骨干 / QA 审核人） |
 | `PROJECT_OWNER` | `MAINTAINER` + `project:manage` + `project:members:manage` + `project:tokens:manage` | 团队负责人 |
 
 ### 2.3 实时算权、引用保护与会话失效规则

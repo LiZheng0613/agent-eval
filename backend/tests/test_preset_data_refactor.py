@@ -36,11 +36,11 @@ def test_builtin_roles_and_catalog_aligned_with_plan_a() -> None:
     """内置角色名称按 Plan A（DOMAIN=项目、PROJECT=团队）统一，且无未落地的幽灵权限码。"""
     role_map = {spec.code: spec for spec in BUILTIN_ROLES}
     assert role_map["DOMAIN_OWNER"].name == "项目负责人"
-    assert role_map["DOMAIN_VIEWER"].name == "项目观察者"
+    assert role_map["DOMAIN_VIEWER"].name == "项目访客"
     assert role_map["PROJECT_OWNER"].name == "团队负责人"
-    assert role_map["PROJECT_MAINTAINER"].name == "团队维护者"
-    assert role_map["PROJECT_RUNNER"].name == "团队执行者"
-    assert role_map["PROJECT_VIEWER"].name == "团队观察者"
+    assert role_map["PROJECT_MAINTAINER"].name == "团队专家"
+    assert role_map["PROJECT_RUNNER"].name == "团队成员"
+    assert role_map["PROJECT_VIEWER"].name == "团队访客"
 
     assert PermissionCode.NOTIFICATION_SUBSCRIBE_SELF.value in role_map["PLATFORM_AUDITOR"].permissions
     assert PermissionCode.NOTIFICATION_READ.value in role_map["PLATFORM_AUDITOR"].permissions
