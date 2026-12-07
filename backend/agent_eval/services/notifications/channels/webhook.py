@@ -17,7 +17,7 @@ from typing import Any, ClassVar
 from agent_eval.core.net_guard import (
     assert_url_allowed,
     assert_url_syntax,
-    safe_client_kwargs,
+    safe_request_kwargs,
 )
 from agent_eval.services.notifications.channels.base import (
     ChannelSendContext,
@@ -228,7 +228,9 @@ class GenericWebhookChannel:
             headers["X-AgentEval-Signature"] = f"sha256={digest}"
 
         timeout = float(ctx.config.get("timeout_seconds") or ctx.timeout_seconds or 5.0)
-        kwargs = safe_client_kwargs(timeout=timeout)
+        # 共享 http_client 由分发器用 safe_client_kwargs 构造（已含守卫传输）；
+        # 这里只需要请求级参数（transport / trust_env 不能按请求传入）。
+        kwargs = safe_request_kwargs(timeout=timeout)
         try:
             if body is None:
                 response = await ctx.http_client.request(

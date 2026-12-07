@@ -62,6 +62,8 @@ def env_to_out(env: Environment, *, reveal: bool = False) -> EnvironmentOut:
         fields["pre_hook"] = mask_pre_hook(fields.get("pre_hook"))
         fields["pre_hooks"] = mask_pre_hook(fields.get("pre_hooks"))
         fields["cookies_template"] = mask_cookies_template(fields.get("cookies_template"))
+        # AUDIT-018：body_template 中的敏感字面量（app_secret 等）同样必须掩码
+        fields["body_template"] = mask_nested(fields.get("body_template"))
     if fields.get("visibility") is None:
         fields["visibility"] = "SHARED"
     if fields.get("is_archived") is None:

@@ -549,9 +549,18 @@ async def update_environment(
             )
             reused_hook_headers = merge_placeholders(merged_hook.get("headers") or {}, (env.pre_hook or {}).get("headers") or {})
             reused_hook_body = merge_placeholders(merged_hook.get("body"), (env.pre_hook or {}).get("body"))
-            reuses_template_secrets = _has_masked_or_sensitive(merged_headers) or _has_masked_or_sensitive(
-                reused_hook_headers
-            ) or _has_masked_or_sensitive(reused_hook_body)
+            # AUDIT-018：源站变更守卫同步扫描 body_template（app_secret 等字面量会随请求体发往新地址）
+            merged_body_template = (
+                merge_placeholders(data["body_template"], env.body_template)
+                if "body_template" in data
+                else env.body_template
+            )
+            reuses_template_secrets = (
+                _has_masked_or_sensitive(merged_headers)
+                or _has_masked_or_sensitive(reused_hook_headers)
+                or _has_masked_or_sensitive(reused_hook_body)
+                or _has_masked_or_sensitive(merged_body_template)
+            )
             if reuses_basic or reuses_mtls or has_secret_vars or reuses_template_secrets:
                 raise ForbiddenError(
                     "无环境密钥读取权限时修改目标地址须重新填写鉴权凭据或先清除原凭据及加密变量"
@@ -566,6 +575,10 @@ async def update_environment(
         data["headers_template"] = merge_placeholders(
             data["headers_template"], env.headers_template
         )
+    # AUDIT-018：body_template 的 *** 占位符与 headers_template / pre_hooks 同口径还原，
+    # 无密钥权限的成员回传掩码值保存时不得把真实密文覆盖成星号。
+    if "body_template" in data and data["body_template"] is not None:
+        data["body_template"] = merge_placeholders(data["body_template"], env.body_template)
     if "pre_hook" in data and data["pre_hook"] is not None:
         merged_hook = dict(data["pre_hook"])
         existing_hook = env.pre_hook if isinstance(env.pre_hook, dict) else {}

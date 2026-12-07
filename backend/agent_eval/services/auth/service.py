@@ -57,7 +57,7 @@ from agent_eval.core.security import (
 from agent_eval.db.base import now
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
-from agent_eval.models.enums import UserStatus
+from agent_eval.models.enums import ApprovalKind, ApprovalStatus, UserStatus
 from agent_eval.models.user import (
     SysAuditLog,
     SysPermission,
@@ -1150,6 +1150,47 @@ async def _count_active_admins(db: AsyncSession, exclude_user_id: int | None = N
     return len(rows)
 
 
+async def _complete_pending_registration_approvals(
+    db: AsyncSession, *, user: SysUser, previous_status: str, actor: CurrentUser | None
+) -> list[int]:
+    """AUDIT-013：账号由 PENDING 被直接改为 ACTIVE / DISABLED 时，同事务完结在途注册审批单。
+
+    ACTIVE → ``APPROVED``；DISABLED → ``REJECTED``（记录直改原因与操作者）。
+    仅 ``PENDING`` 的单据会被更新，其余状态一律不动。
+    """
+    if previous_status != UserStatus.PENDING.value or user.status not in {
+        UserStatus.ACTIVE.value,
+        UserStatus.DISABLED.value,
+    }:
+        return []
+    final_status = (
+        ApprovalStatus.APPROVED.value
+        if user.status == UserStatus.ACTIVE.value
+        else ApprovalStatus.REJECTED.value
+    )
+    rows = (
+        await db.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.kind == ApprovalKind.USER_REGISTRATION.value,
+                ApprovalRequest.resource_id == user.id,
+                ApprovalRequest.status == ApprovalStatus.PENDING.value,
+            )
+            .with_for_update()
+        )
+    ).scalars().all()
+    for row in rows:
+        row.status = final_status
+        row.reviewer_id = actor.id if actor else None
+        row.reviewer_name = actor.username if actor else "system"
+        row.reviewed_at = _now()
+        row.review_comment = (
+            f"管理员直接将账号状态改为 {user.status}，在途注册审批单自动完结"
+        )
+        row.result_resource_id = user.id
+    return [int(row.id) for row in rows]
+
+
 async def update_user(
     db: AsyncSession,
     *,
@@ -1193,6 +1234,11 @@ async def update_user(
     if status == UserStatus.ACTIVE.value:
         user.locked_until = None
         user.failed_login_count = 0
+    # AUDIT-013：管理员直接变更待审批账号状态时，同事务完结其在途 USER_REGISTRATION 审批单，
+    # 避免另一管理员随后再点「拒绝 / 通过」把已激活账号禁用或把已禁用账号重新激活。
+    completed_registrations = await _complete_pending_registration_approvals(
+        db, user=user, previous_status=str(before["status"]), actor=actor
+    )
 
     add_audit(
         db,
@@ -1209,6 +1255,7 @@ async def update_user(
                 "phone": user.phone,
                 "status": user.status,
             },
+            "completed_registration_approvals": completed_registrations,
         },
         ip=ip,
         user_agent=user_agent,
@@ -1871,6 +1918,16 @@ async def set_role_permissions(
     _ensure_role_not_locked(role, action="permissions")
     if role.code == DEFAULT_PLATFORM_ROLE_CODE and permission_codes:
         raise ConflictError("普通平台成员为内置空权限底座，不能授予业务权限")
+    # AUDIT-007：内置角色（除 PLATFORM_MEMBER 底座）不允许清空全部权限。
+    # 运行时算权已改为严格按 sys_role_permission（fail-closed），清空会让持有者瞬间
+    # 失去全部能力且与界面语义不符；如需最小权限请保留至少一条权限或改用自定义角色。
+    if (
+        role.is_system
+        and role.code != DEFAULT_PLATFORM_ROLE_CODE
+        and role.code != SYSTEM_ADMIN_CODE
+        and not permission_codes
+    ):
+        raise ConflictError("内置角色不允许清空全部权限，请至少保留一项权限或改用自定义角色")
     await _ensure_can_manage_role(db, actor, role)
     _ensure_can_grant_permissions(actor, permission_codes)
     permissions = await _validate_permission_codes(

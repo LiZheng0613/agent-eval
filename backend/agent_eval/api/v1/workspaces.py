@@ -180,6 +180,20 @@ async def _project_role(db: AsyncSession, project_id: int, user_id: int) -> str 
     )
 
 
+def _assert_pat_project_lock(user: CurrentUser, project: Project) -> None:
+    """AUDIT-008：PROJECT 令牌的单项目锁定必须对路径参数 ``/projects/{id}/...`` 同样生效。
+
+    ``_bind_request_project`` 只校验 ``X-Project-Id`` 指向的项目；按路径参数另起炉灶的
+    接口（成员列表 / 候选成员 / 调整配置等）若不复查锁定，持锁定团队 A 令牌的用户
+    仍可读取其同时所属团队 B 的成员信息。
+    """
+    if user.is_pat and user.project_id is not None and int(project.id) != int(user.project_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="项目级令牌已锁定到指定项目，不能访问其他项目",
+        )
+
+
 async def _load_manageable_project(
     db: AsyncSession, project_id: int, user: CurrentUser, permission: str
 ) -> Project:
@@ -187,6 +201,7 @@ async def _load_manageable_project(
     project = await db.get(Project, project_id)
     if project is None:
         raise NotFoundError("项目不存在")
+    _assert_pat_project_lock(user, project)
     if is_platform_admin(user):
         return project
     domain = await db.get(AgentDomain, project.domain_id)
@@ -202,19 +217,23 @@ async def _load_manageable_project(
     return project
 
 
-async def _count_owners(db: AsyncSession, project_id: int) -> int:
-    return int(
-        await db.scalar(
-            select(func.count())
-            .select_from(ProjectMember)
-            .join(SysRole, SysRole.id == ProjectMember.role_id)
-            .where(
-                ProjectMember.project_id == project_id,
-                SysRole.code == "PROJECT_OWNER",
-            )
+async def _count_owners(db: AsyncSession, project_id: int, *, for_update: bool = False) -> int:
+    """项目内活跃 PROJECT_OWNER 数量；``for_update=True`` 时锁定父行与 OWNER 成员行（AUDIT-009）。"""
+    if for_update:
+        await db.execute(select(Project.id).where(Project.id == project_id).with_for_update())
+    stmt = (
+        select(ProjectMember.id, SysRole.code)
+        .join(SysRole, SysRole.id == ProjectMember.role_id)
+        .where(
+            ProjectMember.project_id == project_id,
+            SysRole.code == "PROJECT_OWNER",
+            SysRole.status == "ACTIVE",
         )
-        or 0
+        .order_by(ProjectMember.id.asc())
     )
+    if for_update:
+        stmt = stmt.with_for_update(of=ProjectMember)
+    return len((await db.execute(stmt)).all())
 
 
 @router.get("/my", summary="我的业务域与项目（三层合并）")
@@ -396,6 +415,7 @@ async def update_project(
     project = await db.get(Project, project_id)
     if project is None:
         raise NotFoundError("团队不存在")
+    _assert_pat_project_lock(user, project)
     if not is_platform_admin(user):
         domain = await db.get(AgentDomain, project.domain_id)
         if domain is None or not domain.is_active or not project.is_active:
@@ -699,7 +719,7 @@ async def update_member(
         and current_role.code == "PROJECT_OWNER"
         and role.code != "PROJECT_OWNER"
         and not is_platform_admin(user)
-        and await _count_owners(db, project_id) <= 1
+        and await _count_owners(db, project_id, for_update=True) <= 1
     ):
         raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
     old_role_code = current_role.code if current_role is not None else None
@@ -748,7 +768,7 @@ async def delete_member(
         current_role is not None
         and current_role.code == "PROJECT_OWNER"
         and not is_platform_admin(user)
-        and await _count_owners(db, project_id) <= 1
+        and await _count_owners(db, project_id, for_update=True) <= 1
     ):
         raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
     # 人走失效：同事务吊销该成员在本项目的全部未吊销 PAT，并递增 token_version。
@@ -789,6 +809,7 @@ async def _project_token_mode(db: AsyncSession, project_id: int, user: CurrentUs
     project = await db.get(Project, project_id)
     if project is None or not project.is_active:
         raise NotFoundError("项目不存在或已停用")
+    _assert_pat_project_lock(user, project)
     if is_platform_admin(user):
         return "manage"
     perms, _ = await compute_project_permissions(db, user, project)

@@ -156,6 +156,9 @@ def collect_environment_secret_values(env: Environment) -> set[str]:
             if plain:
                 values.add(plain)
     collect_sensitive_literals(env.headers_template, values)
+    # AUDIT-018：body_template 常见 {"query": "...", "app_secret": "<字面量>"}，其中的敏感字面量
+    # 必须进入脱敏全集（Trace 写盘 / 调试响应 / 预览回显统一脱敏）。
+    collect_sensitive_literals(env.body_template, values)
     collect_sensitive_literals(env.pre_hook, values)
     collect_sensitive_literals(env.pre_hooks, values)
     collect_cookie_literals(env.pre_hook, values)

@@ -92,6 +92,9 @@ class PreHookStep(BaseModel):
     method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "POST"
     # 可独立底座地址（登录中心与 Agent 网关不同域）；为空默认当前 env.base_url
     base_url: str | None = None
+    # AUDIT-017：仅当本步 base_url 与环境 base_url 同源时才自动注入环境级 Basic Auth；
+    # 跨源第三方步骤需要显式声明 use_env_basic=true 才会携带环境 Basic 凭据。
+    use_env_basic: bool = False
     path: str = "/"
     headers: dict[str, str] = Field(default_factory=dict)
     cookies: dict[str, str] = Field(default_factory=dict)

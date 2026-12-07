@@ -1172,7 +1172,13 @@ class ApprovalService:
             )
             handler = handler_for(str(row.kind))
             if await handler.stale(session, row):
-                row.status = ApprovalStatus.STALE.value
+                if row.category == ApprovalCategory.CASE.value:
+                    # AUDIT-014：CASE_* 的 row 是无锁快照，置 STALE 必须用条件更新
+                    # ``WHERE id = :id AND status = 'PENDING'`` 并校验 rowcount，
+                    # 不得覆盖并发事务已写入的 APPROVED / WITHDRAWN / REJECTED 终态。
+                    await self._mark_case_stale_atomically(session, row)
+                else:
+                    row.status = ApprovalStatus.STALE.value
                 await self._audit(
                     session,
                     row,
@@ -1270,6 +1276,30 @@ class ApprovalService:
             await session.refresh(row)
             await self._notify_decided(row, user, "approved")
             return await self._serialize(session, row, user, include_detail=True)
+
+    async def _mark_case_stale_atomically(self, session: AsyncSession, row: ApprovalRequest) -> None:
+        """CASE_* 审批单置 STALE：条件更新 + rowcount 校验（AUDIT-014）。
+
+        ``rowcount == 0`` 说明并发事务已把单据推进到其他状态，重新读取后按冲突返回，
+        绝不覆盖终态。
+        """
+        approval_id = int(row.id)
+        result = await session.execute(
+            update(ApprovalRequest)
+            .where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.status == ApprovalStatus.PENDING.value,
+            )
+            .values(status=ApprovalStatus.STALE.value)
+        )
+        if result.rowcount != 1:
+            await session.rollback()
+            current = await session.get(ApprovalRequest, approval_id)
+            current_status = str(current.status) if current is not None else "MISSING"
+            if current_status == ApprovalStatus.EXPIRED.value:
+                raise ConflictError("审批单已过期")
+            raise ConflictError(f"审批单已被并发处理（当前状态 {current_status}），不能再置为 STALE")
+        await session.refresh(row)
 
     async def _record_execute_failure(
         self, session: AsyncSession, approval_id: int, exc: Exception

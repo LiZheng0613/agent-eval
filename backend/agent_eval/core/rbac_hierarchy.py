@@ -308,8 +308,15 @@ async def is_project_role_grantable(
     return target.issubset(actor_team_perms)
 
 
-async def count_domain_owners(db: AsyncSession, domain_id: int) -> int:
-    """统计项目内活跃 DOMAIN_OWNER 数量（防删/降级最后一位负责人）。"""
+async def count_domain_owners(db: AsyncSession, domain_id: int, *, for_update: bool = False) -> int:
+    """统计项目内活跃 DOMAIN_OWNER 数量（防删/降级最后一位负责人）。
+
+    AUDIT-009：``for_update=True`` 时先锁定业务域父行与全部 OWNER 成员行，使并发的
+    「降级 / 移出最后一名负责人」事务串行化，避免两个事务各读到 2 名 OWNER 后各自
+    移除对方导致负责人归零。
+    """
+    if for_update:
+        await lock_domain_owner_rows(db, domain_id)
     rows = await db.execute(
         select(DomainMember.id)
         .join(SysRole, SysRole.id == DomainMember.role_id)
@@ -320,3 +327,23 @@ async def count_domain_owners(db: AsyncSession, domain_id: int) -> int:
         )
     )
     return len(rows.all())
+
+
+async def lock_domain_owner_rows(db: AsyncSession, domain_id: int) -> None:
+    """``SELECT ... FOR UPDATE`` 锁定业务域父行及其全部 DOMAIN_OWNER 成员行。"""
+    from agent_eval.models.workspace import AgentDomain
+
+    await db.execute(
+        select(AgentDomain.id).where(AgentDomain.id == int(domain_id)).with_for_update()
+    )
+    await db.execute(
+        select(DomainMember.id)
+        .join(SysRole, SysRole.id == DomainMember.role_id)
+        .where(
+            DomainMember.domain_id == int(domain_id),
+            SysRole.code == "DOMAIN_OWNER",
+            SysRole.status == "ACTIVE",
+        )
+        .order_by(DomainMember.id.asc())
+        .with_for_update(of=DomainMember)
+    )

@@ -339,6 +339,8 @@ class AssetHandler(ApprovalHandler):
                 confirm_no_auth=action.confirm_no_auth,
                 complete_pending=False,
                 current_approval_id=int(approval.id),
+                # AUDIT-011：资产写入与审批单终态同事务提交
+                commit=False,
             )
             return int(outcome.get("id") or 0) or None
         target = await publish_asset_to_domain(
@@ -354,6 +356,7 @@ class AssetHandler(ApprovalHandler):
             confirm_no_auth=action.confirm_no_auth,
             complete_pending=False,
             current_approval_id=int(approval.id),
+            commit=False,
         )
         return int(target.id) if target is not None else None
 

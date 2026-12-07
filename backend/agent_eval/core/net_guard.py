@@ -27,8 +27,12 @@ import contextlib
 import ipaddress
 import re
 import socket
+import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
+
+import httpx
 
 from agent_eval.core.config import settings
 from agent_eval.core.exceptions import ValidationError
@@ -191,17 +195,46 @@ def assert_url_syntax(url: str, *, field: str = "URL") -> None:
         raise SSRFBlockedError(f"{field} 不允许指向 localhost")
 
 
-async def assert_url_allowed(url: str, *, field: str = "URL") -> None:
-    """完整校验（含 DNS 解析）：所有解析出的 IP 都必须通过策略，解析失败按拒绝处理。"""
+#: 已校验 IP 的固定缓存时长（秒）：缓存期内同一 (scheme, host, port) 复用已校验 IP 建连，
+#: 不再二次 DNS；缓存过期后必须重新校验。固定 IP 本身不受重绑定影响。
+PIN_TTL_SECONDS = 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedTarget:
+    """通过 SSRF 校验的出站目标：原始 scheme/host/port 与实际用于 TCP 连接的固定 IP。"""
+
+    url: str
+    scheme: str
+    host: str
+    port: int
+    addresses: tuple[str, ...]
+    pinned_ip: str
+    allowlisted: bool = False
+
+
+async def resolve_pinned_target(url: str, *, field: str = "URL") -> PinnedTarget:
+    """完整校验（含 DNS 解析）并返回可用于固定 IP 建连的目标描述。
+
+    所有解析出的 IP 都必须通过策略，解析失败按拒绝处理；返回的 ``pinned_ip``
+    是已通过校验的地址，调用方应把它固定用于实际 TCP 连接，避免校验与建连
+    之间 DNS 重绑定（TOCTOU）。``SSRF_ALLOWLIST_HOSTS`` 命中的主机保持直通（不固定 IP）。
+    """
     scheme, host, port = _parse(url, field=field)
-    if _check_ip_literal(host, field=field):
-        return
+    target_port = _default_port(scheme, port)
     lowered = host.lower()
+    if _check_ip_literal(host, field=field):
+        return PinnedTarget(
+            url=url, scheme=scheme, host=lowered, port=target_port,
+            addresses=(lowered,), pinned_ip=lowered,
+        )
     if lowered in allowlist_hosts():
-        return
+        return PinnedTarget(
+            url=url, scheme=scheme, host=lowered, port=target_port,
+            addresses=(), pinned_ip="", allowlisted=True,
+        )
     if lowered == "localhost" or lowered.endswith(".localhost"):
         raise SSRFBlockedError(f"{field} 不允许指向 localhost")
-    target_port = _default_port(scheme, port)
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(
             host,
@@ -229,6 +262,29 @@ async def assert_url_allowed(url: str, *, field: str = "URL") -> None:
             )
     if not addresses:
         raise SSRFBlockedError(f"{field} 主机 {host} 未解析到可用地址")
+    return PinnedTarget(
+        url=url, scheme=scheme, host=lowered, port=target_port,
+        addresses=tuple(addresses), pinned_ip=addresses[0],
+    )
+
+
+async def assert_url_allowed(url: str, *, field: str = "URL") -> None:
+    """完整校验（含 DNS 解析）：所有解析出的 IP 都必须通过策略，解析失败按拒绝处理。"""
+    await resolve_pinned_target(url, field=field)
+
+
+def url_origin(url: str, *, field: str = "URL") -> tuple[str, str, int]:
+    """规范化 origin：(scheme, 小写主机, 显式或默认端口)。"""
+    scheme, host, port = _parse(url, field=field)
+    return scheme, host.lower(), _default_port(scheme, port)
+
+
+def same_origin(left: str, right: str) -> bool:
+    """两个 URL 是否同源（scheme + host + 规范化端口一致）；任一非法按不同源处理。"""
+    try:
+        return url_origin(left) == url_origin(right)
+    except SSRFBlockedError:
+        return False
 
 
 def assert_relative_path(value: str | None, *, field: str) -> str | None:
@@ -254,8 +310,139 @@ def join_environment_url(base_url: str, path: str | None, *, field: str = "api_p
     return f"{str(base_url or '').rstrip('/')}{raw}"
 
 
+class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """把已校验 IP 固定用于 TCP 连接的 HTTP 传输（AUDIT-010 DNS IP Pinning）。
+
+    请求 URL 的主机被替换为 ``pinned_ip``，同时保留原始 ``Host`` 头，并通过
+    httpcore 的 ``sni_hostname`` 扩展让 TLS 仍以原始主机名做 SNI / 证书校验。
+    传输只允许访问其绑定的主机，其他主机一律拒绝（fail-closed）。
+    """
+
+    def __init__(self, target: PinnedTarget, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._target = target
+
+    @property
+    def target(self) -> PinnedTarget:
+        return self._target
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host.lower() != self._target.host:
+            raise SSRFBlockedError(
+                f"URL 主机 {request.url.host} 不在已校验目标 {self._target.host} 范围内"
+            )
+        if not self._target.pinned_ip or self._target.allowlisted:
+            return await super().handle_async_request(request)
+        headers = request.headers
+        headers.setdefault("Host", request.url.netloc.decode("ascii"))
+        pinned_url = request.url.copy_with(host=self._target.pinned_ip)
+        extensions = dict(request.extensions)
+        if pinned_url.scheme == "https":
+            extensions["sni_hostname"] = self._target.host
+        pinned_request = httpx.Request(
+            request.method,
+            pinned_url,
+            headers=headers,
+            stream=request.stream,
+            extensions=extensions,
+        )
+        return await super().handle_async_request(pinned_request)
+
+
+class GuardedAsyncTransport(httpx.AsyncBaseTransport):
+    """SSRF 守卫传输：每次请求前（按 origin 在 :data:`PIN_TTL_SECONDS` 内缓存）完整校验目标，
+    并把已校验 IP 固定用于实际 TCP 连接。
+
+    * 作为 ``httpx.AsyncClient`` 的 ``transport`` 接入，可用于一个客户端访问多个目标
+      （如 Webhook 分发器共享客户端），每个 origin 独立缓存与连接池；
+    * 调用方显式传入自定义 ``transport=``（测试 MockTransport）时不会被覆盖；
+    * ``trust_env=False``：忽略 ``HTTP(S)_PROXY`` 等环境变量，防止代理解析绕过本地校验。
+    """
+
+    def __init__(
+        self,
+        *,
+        verify: Any = True,
+        cert: Any = None,
+        limits: httpx.Limits | None = None,
+        http1: bool = True,
+        http2: bool = False,
+    ) -> None:
+        self._kwargs: dict[str, Any] = {
+            "verify": verify,
+            "cert": cert,
+            "limits": limits or httpx.Limits(),
+            "http1": http1,
+            "http2": http2,
+            "trust_env": False,
+        }
+        self._transports: dict[tuple[str, str, int, str], httpx.AsyncBaseTransport] = {}
+        self._cache: dict[tuple[str, str, int], tuple[float, PinnedTarget]] = {}
+
+    async def _resolve(self, request: httpx.Request) -> PinnedTarget:
+        url = request.url
+        default_port = 443 if url.scheme == "https" else 80
+        key = (url.scheme, url.host.lower(), int(url.port or default_port))
+        now = time.monotonic()
+        cached = self._cache.get(key)
+        if cached is not None and now - cached[0] <= PIN_TTL_SECONDS:
+            return cached[1]
+        target = await resolve_pinned_target(str(url), field="URL")
+        self._cache[key] = (now, target)
+        return target
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        target = await self._resolve(request)
+        key = (target.scheme, target.host, target.port, target.pinned_ip)
+        transport = self._transports.get(key)
+        if transport is None:
+            if target.pinned_ip and not target.allowlisted:
+                transport = PinnedAsyncHTTPTransport(target, **self._kwargs)
+            else:
+                transport = httpx.AsyncHTTPTransport(**self._kwargs)
+            self._transports[key] = transport
+        return await transport.handle_async_request(request)
+
+    def clear_cache(self) -> None:
+        """清空已校验目标缓存（下一次请求必须重新做 DNS 校验）。"""
+        self._cache.clear()
+
+    async def aclose(self) -> None:
+        transports, self._transports = list(self._transports.values()), {}
+        for transport in transports:
+            await transport.aclose()
+
+
 def safe_client_kwargs(**overrides: Any) -> dict[str, Any]:
-    """构造外发 httpx 客户端的公共安全参数（禁止自动跟随重定向）。"""
+    """构造外发 httpx 客户端的公共安全参数。
+
+    * ``follow_redirects=False``：禁止自动跟随重定向；
+    * ``trust_env=False``（AUDIT-010）：忽略 ``HTTP(S)_PROXY`` 等环境变量，防止经代理解析
+      绕过本地 SSRF 校验；
+    * 未显式传入 ``transport=`` 时默认接入 :class:`GuardedAsyncTransport`，把已校验 IP 固定
+      用于实际 TCP 连接（DNS IP Pinning）；调用方显式传入的自定义 transport（如测试
+      MockTransport）保持不变。``verify`` / ``cert`` / ``limits`` 会同步透传给内置传输。
+    """
+    kwargs: dict[str, Any] = {"follow_redirects": False, "trust_env": False}
+    kwargs.update(overrides)
+    kwargs["follow_redirects"] = False
+    kwargs["trust_env"] = False
+    if kwargs.get("transport") is None:
+        kwargs.pop("transport", None)
+        kwargs["transport"] = GuardedAsyncTransport(
+            verify=kwargs.get("verify", True),
+            cert=kwargs.get("cert"),
+            limits=kwargs.get("limits") or httpx.Limits(),
+        )
+    return kwargs
+
+
+def safe_request_kwargs(**overrides: Any) -> dict[str, Any]:
+    """构造外发 ``client.request(...)`` 的请求级安全参数（禁止自动跟随重定向）。
+
+    与 :func:`safe_client_kwargs`（客户端构造参数，含 ``transport`` / ``trust_env``）区分：
+    ``transport`` / ``trust_env`` 只能在构造 ``httpx.AsyncClient`` 时传入。
+    """
     kwargs: dict[str, Any] = {"follow_redirects": False}
     kwargs.update(overrides)
     kwargs["follow_redirects"] = False
@@ -264,6 +451,10 @@ def safe_client_kwargs(**overrides: Any) -> dict[str, Any]:
 
 __all__: Iterable[str] = (
     "ALLOWED_SCHEMES",
+    "PIN_TTL_SECONDS",
+    "GuardedAsyncTransport",
+    "PinnedAsyncHTTPTransport",
+    "PinnedTarget",
     "SSRFBlockedError",
     "allowlist_hosts",
     "allowlist_networks",
@@ -272,5 +463,9 @@ __all__: Iterable[str] = (
     "assert_url_syntax",
     "is_ip_allowed",
     "join_environment_url",
+    "resolve_pinned_target",
     "safe_client_kwargs",
+    "safe_request_kwargs",
+    "same_origin",
+    "url_origin",
 )

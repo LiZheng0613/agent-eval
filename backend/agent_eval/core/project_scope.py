@@ -25,9 +25,7 @@ from agent_eval.core.context import (
 from agent_eval.core.permissions import (
     ALL_PERMISSION_CODES,
     DOMAIN_PERMISSION_CODES,
-    DOMAIN_ROLE_PERMISSIONS,
     PAT_FORBIDDEN_PERMISSIONS,
-    PROJECT_ROLE_PERMISSIONS,
 )
 from agent_eval.db.session import apply_rls_context
 from agent_eval.models.user import SysPermission, SysRole, sys_role_permission
@@ -72,6 +70,15 @@ def _has_token_eligibility(role_perm_sets: list[frozenset[str]]) -> bool:
 
 
 async def _role_permissions(db: AsyncSession, role_id: int, role_code: str) -> frozenset[str]:
+    """角色权限码（严格以 ``sys_role_permission`` 为准）。
+
+    AUDIT-007：``sys_role_permission`` 为空时**不再回退**到代码默认权限。
+    旧行为在管理员通过 ``PUT /roles/{id}/permissions`` 传 ``[]`` 清空内置角色后，
+    运行时反而把代码里的默认全量权限重新赋回（fail-open）。现在一律 fail-closed
+    返回空集；内置角色的默认权限由 :func:`agent_eval.services.auth.seed.sync_auth_seed`
+    在角色创建 / 重置时写入，并对零权限行的可编辑内置角色自动补种。
+    """
+    del role_code  # 保留签名兼容既有调用方；权限不再依赖角色编码回退
     codes = (
         await db.execute(
             select(SysPermission.code)
@@ -82,14 +89,7 @@ async def _role_permissions(db: AsyncSession, role_id: int, role_code: str) -> f
             .where(sys_role_permission.c.role_id == role_id)
         )
     ).scalars().all()
-    if codes:
-        return frozenset(codes)
-    # sys_role_permission 为空时的兜底：先查项目角色默认权限，再查业务域角色默认权限，
-    # 避免 DOMAIN 作用域内置角色在种子未落库时被解析为空权限集。
-    fallback = PROJECT_ROLE_PERMISSIONS.get(role_code)
-    if fallback:
-        return fallback
-    return DOMAIN_ROLE_PERMISSIONS.get(role_code, frozenset())
+    return frozenset(codes)
 
 
 async def domain_membership(

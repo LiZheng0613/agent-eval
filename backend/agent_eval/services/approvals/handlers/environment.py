@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.exceptions import ForbiddenError, NotFoundError, ValidationError
+from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.models.enums import ApprovalKind
 from agent_eval.models.environment import Environment, EnvironmentVariable
@@ -41,6 +41,9 @@ class EnvironmentHandler(ApprovalHandler):
         ).all()
         return {
             "code": env.code,
+            # AUDIT-015：环境归属纳入指纹——归属易主（A 的 PERSONAL 环境被 B 切回自己的
+            # PERSONAL）后旧申请必须判定漂移，防止误公开他人个人环境凭据。
+            "owner_user_id": env.owner_user_id,
             "base_url": env.base_url,
             "health_path": env.health_path,
             "api_method": env.api_method,
@@ -148,6 +151,12 @@ class EnvironmentHandler(ApprovalHandler):
             return True
         if (env.visibility or "SHARED").upper() != "PERSONAL":
             return True
+        # AUDIT-015：归属已不是申请人 → 漂移
+        if env.owner_user_id is None or (
+            approval.requested_by_id is not None
+            and int(env.owner_user_id) != int(approval.requested_by_id)
+        ):
+            return True
         if approval.source_hash:
             current = canonical_hash(await self._fingerprint(db, env))
             if current != approval.source_hash:
@@ -169,6 +178,12 @@ class EnvironmentHandler(ApprovalHandler):
             raise NotFoundError("环境不存在或已归档")
         if (env.visibility or "SHARED").upper() != "PERSONAL":
             raise ValidationError("环境已不是 PERSONAL，无法转共享")
+        # AUDIT-015：执行前再次断言归属仍是申请人，防止归属易主后误公开他人个人环境
+        if env.owner_user_id is None or (
+            approval.requested_by_id is not None
+            and int(env.owner_user_id) != int(approval.requested_by_id)
+        ):
+            raise ConflictError("环境归属已变更，不能按原申请转为共享")
         env.visibility = "SHARED"
         env.owner_user_id = None
         write_audit(

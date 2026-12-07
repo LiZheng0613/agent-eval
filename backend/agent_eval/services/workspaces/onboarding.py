@@ -564,7 +564,7 @@ async def upsert_domain_member(
             before_role == "DOMAIN_OWNER"
             and role.code != "DOMAIN_OWNER"
             and not is_platform_admin(actor)
-            and await count_domain_owners(db, domain.id) <= 1
+            and await count_domain_owners(db, domain.id, for_update=True) <= 1
         ):
             raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
         member.role_id = role.id
@@ -600,7 +600,7 @@ async def remove_domain_member(
         current_role is not None
         and current_role.code == "DOMAIN_OWNER"
         and not is_platform_admin(actor)
-        and await count_domain_owners(db, domain_id) <= 1
+        and await count_domain_owners(db, domain_id, for_update=True) <= 1
     ):
         raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
     await db.delete(member)

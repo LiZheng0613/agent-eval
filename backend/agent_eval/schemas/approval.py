@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from agent_eval.models.enums import ApprovalKind
+
+#: AUDIT-012：审批补密只允许凭据键（具体资源允许的子集由 asset_collaboration 再校验）
+_CREDENTIAL_PATCH_KEYS = frozenset({"api_key", "serve_password", "auth_config"})
 
 
 class ApprovalSubmitRequest(BaseModel):
@@ -47,8 +50,19 @@ class ApprovalDecisionRequest(BaseModel):
     approved_role_id: int | None = None
     preserve_golden: bool = False
     overwrite_existing: bool = False
+    # AUDIT-012：仅允许凭据键，禁止借补密之名覆写 base_url / code 等任意列
     credential_patch: dict[str, Any] | None = None
     confirm_no_auth: bool = False
+
+    @field_validator("credential_patch")
+    @classmethod
+    def _credential_patch_keys_whitelisted(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        illegal = sorted(str(key) for key in value if str(key) not in _CREDENTIAL_PATCH_KEYS)
+        if illegal:
+            raise ValueError(f"credential_patch 仅允许凭据字段，拒绝字段: {', '.join(illegal)}")
+        return value
 
 
 class ApprovalRejectRequest(BaseModel):

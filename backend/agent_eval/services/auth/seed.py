@@ -23,6 +23,13 @@ from agent_eval.models.user import (
 )
 
 
+async def _role_has_permissions(db: AsyncSession, role_id: int) -> bool:
+    row = await db.scalar(
+        select(sys_role_permission.c.role_id).where(sys_role_permission.c.role_id == role_id).limit(1)
+    )
+    return row is not None
+
+
 async def sync_auth_seed(
     db: AsyncSession,
     *,
@@ -113,6 +120,11 @@ async def sync_auth_seed(
             # 可编辑内置角色（PLATFORM_AUDITOR / PROJECT_* / DOMAIN_*）保留管理员自定义增删，
             # 仅自动补充本次版本新注册进权限目录的权限编码。
             target_codes = set(spec.permissions) & created_perm_codes
+            if not target_codes and spec.permissions and not await _role_has_permissions(db, role.id):
+                # AUDIT-007：运行时算权不再回退代码默认权限（fail-closed）。历史库中可能存在
+                # 从未写入权限行的可编辑内置角色（旧版本依赖回退），这里补种默认权限，
+                # 避免升级后这些角色持有者静默失去全部能力。
+                target_codes = spec.permissions
 
         if not target_codes and not force_reset_builtin_roles:
             continue

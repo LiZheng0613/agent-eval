@@ -33,6 +33,8 @@ from agent_eval.core.net_guard import (
     assert_url_allowed,
     assert_url_syntax,
     join_environment_url,
+    safe_client_kwargs,
+    same_origin,
 )
 from agent_eval.core.secret_masker import is_sensitive_key
 from agent_eval.models.environment import Environment
@@ -346,18 +348,23 @@ class TargetApiAdapter:
             # P1-01：直接传入底层 CookieJar 引用，避免 httpx.Cookies(Cookies) 复制导致
             # Client 与适配器持有不同 Jar 实例。
             cookies=self._cookies.jar,
-            # P0-04：禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址
-            follow_redirects=False,
             limits=httpx.Limits(
                 max_connections=500, max_keepalive_connections=100
             ),
+            # P0-04：禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址；
+            # AUDIT-010：trust_env=False + GuardedAsyncTransport 把已校验 IP 固定到 TCP 连接
+            # （两项均由 safe_client_kwargs 强制，这里显式写出以满足静态门禁扫描）。
+            **safe_client_kwargs(follow_redirects=False, trust_env=False),
         )
 
     async def ensure_target_allowed(self) -> None:
-        """发起任何外发请求前完整校验目标主机（含 DNS 解析出的全部 IP）。"""
-        if self._target_checked:
-            return
+        """发起任何外发请求前完整校验目标主机（含 DNS 解析出的全部 IP）。
+
+        AUDIT-010：不再永久缓存校验结果——每次调用都重新校验，实际 TCP 连接由
+        ``GuardedAsyncTransport`` 绑定到本次已校验的 IP。
+        """
         await assert_url_allowed(self.env.base_url, field="base_url")
+        # 仅作诊断标记（最近一次校验是否通过），不再作为跳过校验的缓存开关。
         self._target_checked = True
 
     @contextlib.asynccontextmanager
@@ -498,7 +505,16 @@ class TargetApiAdapter:
                 f"前置步骤 {step_id} 变量缺失: " + ", ".join(dict.fromkeys(missing))
             )
         final_headers = {str(k): str(v) for k, v in (headers or {}).items()}
-        auth_header = basic_auth_header(self.env.basic_username, self.env.basic_password)
+        # AUDIT-017：环境级 Basic 凭据只发给与环境 base_url 同源的前置步骤（或步骤显式
+        # 声明 use_env_basic=true）；跨源第三方 pre_hooks[].base_url 默认不携带环境密码。
+        inject_env_basic = bool(step.get("use_env_basic")) or same_origin(
+            base_url, self.env.base_url
+        )
+        auth_header = (
+            basic_auth_header(self.env.basic_username, self.env.basic_password)
+            if inject_env_basic
+            else None
+        )
         if auth_header and not any(
             key.lower() == "authorization" for key in final_headers
         ):

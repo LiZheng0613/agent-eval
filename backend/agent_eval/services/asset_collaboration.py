@@ -169,28 +169,58 @@ def _is_model_spec(spec: AssetSpec) -> bool:
     return spec.resource == "model_config"
 
 
+#: credential_patch 允许的字段（AUDIT-012：不再把任意键当「任意列补丁」写入目标资产）
+CREDENTIAL_PATCH_FIELDS: frozenset[str] = frozenset({"api_key", "serve_password", "auth_config"})
+
+
+def _credential_fields_for(spec: AssetSpec) -> frozenset[str]:
+    if _is_model_spec(spec):
+        return frozenset({"api_key", "serve_password"})
+    if spec.resource == "telemetry_provider":
+        return frozenset({"auth_config"})
+    return frozenset()
+
+
 def _apply_credential_patch(
     data: dict[str, Any], spec: AssetSpec, patch: dict[str, Any] | None
-) -> None:
-    """审批人可选补密：明文只在本次请求内存中，立即 Fernet 加密后写入目标资产。"""
-    if not patch:
-        return
-    from agent_eval.core.crypto import encrypt_value
+) -> set[str]:
+    """审批人可选补密：明文只在本次请求内存中，立即 Fernet 加密后写入目标资产。
 
+    AUDIT-012：
+    * 仅允许凭据键（模型：``api_key`` / ``serve_password``；外部底座：``auth_config``），
+      任何其他字段（如 ``base_url`` / ``code`` / ``name``）直接 ``ValidationError``；
+    * ``"***"`` 占位符不覆盖已有密文，也不视为「新提供了有效凭据」。
+    返回实际提供有效凭据的字段集合。
+    """
+    if not patch:
+        return set()
+    from agent_eval.core.crypto import encrypt_value
+    from agent_eval.core.secret_masker import is_placeholder
+
+    if not isinstance(patch, dict):
+        raise ValidationError("credential_patch 必须是对象")
+    allowed = _credential_fields_for(spec)
+    illegal = sorted(str(key) for key in patch if str(key) not in allowed)
+    if illegal:
+        raise ValidationError(
+            f"credential_patch 仅允许凭据字段 {sorted(allowed)}，拒绝字段: {', '.join(illegal)}"
+        )
+    provided: set[str] = set()
     if _is_model_spec(spec):
         for field in ("api_key", "serve_password"):
             raw = patch.get(field)
-            if raw:
-                data[f"{field}_encrypted"] = encrypt_value(str(raw))
+            if raw in (None, "") or is_placeholder(str(raw)):
+                continue
+            data[f"{field}_encrypted"] = encrypt_value(str(raw))
+            provided.add(field)
     if spec.resource == "telemetry_provider":
         auth = patch.get("auth_config")
         if isinstance(auth, dict):
-            data["auth_config"] = _encrypt_auth_tree(auth)
-    for key, value in patch.items():
-        if key in ("api_key", "serve_password", "auth_config"):
-            continue
-        if key in data and not isinstance(value, (dict, list)):
-            data[key] = value
+            encrypted = _encrypt_auth_tree(auth)
+            if encrypted:
+                data["auth_config"] = encrypted
+                provided.add("auth_config")
+    return provided
 
 
 def _encrypt_auth_tree(node: Any) -> Any:
@@ -726,12 +756,16 @@ async def publish_asset_to_domain(
     confirm_no_auth: bool = False,
     complete_pending: bool = True,
     current_approval_id: int | None = None,
+    commit: bool = True,
 ) -> Any:
     """把本阶段私有资产发布为业务域共享标准（版本递增，不覆写历史）。
 
     ARCH-009 SEC-03：覆盖更新已有域共享资产时**必须保留目标既有密文**，
     仅当调用方显式传入 ``credential_patch`` 时才覆盖；首次新建缺密模型 /
     外部底座默认 ``is_active=False``，避免把不可用配置暴露进任务下拉框。
+
+    AUDIT-011：``commit=False`` 时仅 ``flush`` 不提前提交，供审批路径把资产写入与
+    ``approval_request.status = APPROVED`` 放在 ``ApprovalService.approve`` 的同一事务内。
     """
     _bind_specs()
     info = _require_project_context()
@@ -761,7 +795,7 @@ async def publish_asset_to_domain(
             existing_value = getattr(existing, field, None)
             if existing_value not in (None, "", {}, []):
                 data[field] = existing_value
-    _apply_credential_patch(data, spec, credential_patch)
+    provided_credentials = _apply_credential_patch(data, spec, credential_patch)
     if spec.resource == "capability" and not data.get("source_code") and getattr(source, "source_id", None):
         # P0-09：发布入域的 Capability 仅凭 source_code 跨阶段路由，清空私有 STAGE source_id
         bound_code = await _resolve_bound_data_source_code(db, source)
@@ -803,13 +837,16 @@ async def publish_asset_to_domain(
         else:
             target = existing
             # 覆盖更新必须保留目标既有 is_active / 密文；data 已不含 is_active。
-            # 仅审批人显式补密时才允许重新启用。
+            # AUDIT-012：仅审批人实际补入有效凭据（或底座显式 confirm_no_auth）且目标最终
+            # 满足所需凭据时才允许重新启用；占位符 / 无关 patch 不得绕过「缺密强制停用」。
             for key, value in data.items():
                 setattr(target, key, value)
+            no_auth_confirmed = spec.resource == "telemetry_provider" and confirm_no_auth
             if (
-                credential_patch
-                or (spec.resource == "telemetry_provider" and confirm_no_auth)
-            ) and hasattr(target, "is_active"):
+                (provided_credentials or no_auth_confirmed)
+                and _has_required_credentials(spec, data)
+                and hasattr(target, "is_active")
+            ):
                 target.is_active = True
             setattr(target, spec.version_attr, _version_of(target, spec) + 1)
             action = "version_added"
@@ -856,10 +893,14 @@ async def publish_asset_to_domain(
                 exclude_approval_id=current_approval_id,
             )
         await db.flush()
-        await _commit_with_deadlock_guard(db)
+        if commit:
+            await _commit_with_deadlock_guard(db)
         await db.refresh(target)
     await notify_completed_asset_approvals(completed, user)
     _invalidate_model_cache_if_needed(spec)
+    if not commit:
+        # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 统一发通知
+        return target
     try:
         from agent_eval.services.notifications.emitter import emit_notification_event
 
@@ -1014,10 +1055,12 @@ async def promote_to_platform(
     confirm_no_auth: bool = False,
     complete_pending: bool = True,
     current_approval_id: int | None = None,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """DOMAIN → PLATFORM 跨域提升：仅 ``SYSTEM_ADMIN`` 可直办（非管理员 403）。
 
     其他域维护者应通过 ``/api/v1/approvals`` 提交 ``ASSET_PROMOTE_PLATFORM``。
+    AUDIT-011：``commit=False`` 时仅 ``flush``，供审批路径与审批单终态同事务提交。
     """
     _bind_specs()
     asset = await _load_visible(db, spec, asset_id)
@@ -1105,7 +1148,8 @@ async def promote_to_platform(
                 exclude_approval_id=current_approval_id,
             )
         await db.flush()
-        await _commit_with_deadlock_guard(db)
+        if commit:
+            await _commit_with_deadlock_guard(db)
         await db.refresh(target)
     await notify_completed_asset_approvals(completed, user)
     _invalidate_model_cache_if_needed(spec)

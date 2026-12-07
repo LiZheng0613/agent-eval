@@ -419,6 +419,10 @@ class AccessHandler(ApprovalHandler):
             target = await db.get(SysUser, int(approval.resource_id or 0))
             if target is None:
                 raise NotFoundError("待审批账号不存在")
+            # AUDIT-013：账号可能已被管理员通过 update_user 直接改为 ACTIVE / DISABLED，
+            # 此时在途审批单不得再次改写账号状态。
+            if target.status != UserStatus.PENDING.value:
+                raise ConflictError("账号已不在待审批状态，不能再执行注册审批")
             target.status = UserStatus.ACTIVE.value
             target.locked_until = None
             target.failed_login_count = 0
@@ -510,7 +514,10 @@ class AccessHandler(ApprovalHandler):
             return
         target = await db.get(SysUser, int(approval.resource_id or 0))
         if target is None:
-            return
+            raise NotFoundError("待审批账号不存在")
+        # AUDIT-013：账号已非 PENDING（如被直接激活 / 禁用）时，拒绝操作不得再次改写状态。
+        if target.status != UserStatus.PENDING.value:
+            raise ConflictError("账号已不在待审批状态，不能再执行注册审批")
         target.status = UserStatus.DISABLED.value
         target.token_version = int(target.token_version or 1) + 1
         write_audit(

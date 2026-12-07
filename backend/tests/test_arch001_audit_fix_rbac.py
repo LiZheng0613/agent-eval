@@ -153,11 +153,17 @@ def test_fix01_partial_unique_index_predicates_in_migration_source() -> None:
 
 
 def test_fix01_role_permission_fallback_covers_domain_roles() -> None:
-    """sys_role_permission 为空时同时回退 PROJECT_ROLE_PERMISSIONS / DOMAIN_ROLE_PERMISSIONS。"""
+    """AUDIT-007：运行时算权不再按角色编码回退代码默认权限（fail-closed）。
+
+    默认权限常量仅用于种子（``sync_auth_seed``）写入 ``sys_role_permission``；
+    ``project_scope`` / ``asset_scope`` 读取时必须严格以库中权限行为准。
+    """
     assert "domain:asset_write" in DOMAIN_ROLE_PERMISSIONS["DOMAIN_OWNER"]
     assert "case:read" in PROJECT_ROLE_PERMISSIONS["PROJECT_VIEWER"]
     for rel in ("agent_eval/core/project_scope.py", "agent_eval/core/asset_scope.py"):
-        assert "DOMAIN_ROLE_PERMISSIONS.get(role_code" in (BACKEND_ROOT / rel).read_text(encoding="utf-8")
+        source = (BACKEND_ROOT / rel).read_text(encoding="utf-8")
+        assert "DOMAIN_ROLE_PERMISSIONS.get(role_code" not in source, rel
+        assert "PROJECT_ROLE_PERMISSIONS.get(role_code" not in source, rel
 
 
 async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
