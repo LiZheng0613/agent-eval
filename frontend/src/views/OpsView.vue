@@ -1078,7 +1078,13 @@ async function runEvidence(): Promise<void> {
 
 // ---------------------------------------------------------------- Worker 算力池
 const workers = ref<WorkerInfo[]>([])
-const workerPool = reactive({ online: 0, draining: 0, app_version: '' })
+const workerPool = reactive({
+  online: 0,
+  draining: 0,
+  app_version: '',
+  total_capacity: 0,
+  total_in_flight: 0,
+})
 const workerLoading = ref(false)
 const platformHealth = ref<{
   status: string
@@ -1115,11 +1121,16 @@ async function loadTraceStorage(): Promise<void> {
   }
 }
 
+function formatWorkerTraceWait(item: WorkerInfo): string {
+  const value = Number(item.trace_write_wait_ms_avg ?? 0)
+  return Number.isFinite(value) ? value.toFixed(1) : '0.0'
+}
+
 async function loadWorkers(): Promise<void> {
   workerLoading.value = true
   try {
     const [data, health, logs] = await Promise.all([
-      api.ops.workers().catch(() => ({ items: [] as WorkerInfo[], online: 0, draining: 0, app_version: '' })),
+      api.ops.workers().catch(() => ({ items: [] as WorkerInfo[], online: 0, draining: 0, app_version: '', total_capacity: 0, total_in_flight: 0 })),
       auth.isAdmin || canPlatform('ops:platform:read') ? api.ops.health().catch(() => null) : Promise.resolve(null),
       auth.isAdmin || canPlatform('ops:platform:read') ? api.ops.logStats().catch(() => null) : Promise.resolve(null),
     ])
@@ -1127,6 +1138,8 @@ async function loadWorkers(): Promise<void> {
     workerPool.online = data.online
     workerPool.draining = data.draining
     workerPool.app_version = data.app_version
+    workerPool.total_capacity = data.total_capacity ?? 0
+    workerPool.total_in_flight = data.total_in_flight ?? 0
     platformHealth.value = health
     logStats.value = logs
     await loadTraceStorage()
@@ -1280,7 +1293,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 
     <!-- ------------------------------------------------------- 平台运维与算力池 -->
     <div v-if="tab === 'workers'" class="space-y-4">
-      <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
         <div class="card p-4">
           <p class="text-xs text-slate-500">在线 Worker</p>
           <p class="mt-1 text-2xl font-semibold text-ink">{{ workerPool.online }}</p>
@@ -1288,6 +1301,12 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         <div class="card p-4">
           <p class="text-xs text-slate-500">排空中</p>
           <p class="mt-1 text-2xl font-semibold text-amber-600">{{ workerPool.draining }}</p>
+        </div>
+        <div class="card p-4">
+          <p class="text-xs text-slate-500">平台总容量 / 在途</p>
+          <p class="mt-1 text-2xl font-semibold text-ink">
+            {{ workerPool.total_capacity }}<span class="text-sm text-slate-400"> / {{ workerPool.total_in_flight }}</span>
+          </p>
         </div>
         <div class="card p-4">
           <p class="text-xs text-slate-500">当前版本</p>
@@ -1365,7 +1384,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 <th class="th">状态</th>
                 <th class="th">算力池</th>
                 <th class="th">版本</th>
+                <th class="th">容量</th>
                 <th class="th">在途任务</th>
+                <th class="th">利用率</th>
+                <th class="th">来源</th>
+                <th class="th">Trace 写入</th>
                 <th class="th">最后心跳</th>
                 <th class="th text-right">操作</th>
               </tr>
@@ -1383,7 +1406,28 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 </td>
                 <td class="td text-xs">{{ item.stage === 'QA' ? '测试' : item.stage === 'DEV' ? '开发' : '全部' }}</td>
                 <td class="td font-mono text-xs">{{ item.version || '—' }}</td>
+                <td class="td text-xs">{{ item.effective_capacity || 0 }} / {{ item.max_concurrency || 0 }}</td>
                 <td class="td text-xs">{{ item.in_flight }}</td>
+                <td
+                  class="td text-xs"
+                  :class="
+                    (item.effective_capacity || 0) > 0 &&
+                    item.in_flight / (item.effective_capacity || 1) > 0.85
+                      ? 'font-semibold text-amber-600'
+                      : 'text-slate-600'
+                  "
+                >
+                  {{
+                    (item.effective_capacity || 0) > 0
+                      ? `${Math.round((item.in_flight / (item.effective_capacity || 1)) * 100)}%`
+                      : '—'
+                  }}
+                </td>
+                <td class="td text-xs text-slate-600">{{ item.capacity_source || '—' }}</td>
+                <td class="td text-xs text-slate-600">
+                  {{ item.trace_write_inflight ?? 0 }} 在途 ·
+                  {{ formatWorkerTraceWait(item) }}ms
+                </td>
                 <td class="td text-xs text-slate-500">{{ item.heartbeat_at ? formatDateTime(item.heartbeat_at) : '—' }}</td>
                 <td class="td text-right">
                   <button
@@ -1396,7 +1440,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 </td>
               </tr>
               <tr v-if="!workers.length">
-                <td colspan="7" class="py-8 text-center text-xs text-slate-400">
+                <td colspan="11" class="py-8 text-center text-xs text-slate-400">
                   暂无在线 Worker
                 </td>
               </tr>

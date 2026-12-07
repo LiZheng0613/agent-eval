@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,6 +51,7 @@ from agent_eval.services.telemetry.registry import (
     get_provider_class,
     list_provider_schemas,
 )
+from agent_eval.services.telemetry.slot import build_holder, provider_slot
 
 router = APIRouter(
     prefix="/telemetry-providers",
@@ -144,6 +145,7 @@ def _provider_to_out(provider: TelemetryProvider, *, reveal: bool = False) -> Te
         base_url=provider.base_url,
         auth_config=auth,
         sync_timeout_seconds=provider.sync_timeout_seconds,
+        max_concurrency=int(getattr(provider, "max_concurrency", 20) or 20),
         async_retry_delays=provider.async_retry_delays,
         collector_config=(
             provider.collector_config
@@ -425,13 +427,26 @@ async def probe_saved_provider(
     )
     if not reveal:
         raise ForbiddenError("探活需要环境密钥读取权限")
-    return await _run_probe(
-        provider_type=provider.provider_type,
-        base_url=provider.base_url,
-        auth_config=provider.auth_config,
-        collector_config=provider.collector_config,
-        health_path=(payload.health_path if payload else "/") or "/",
-    )
+    holder = build_holder(f"telemetry:probe:{user.id}", provider.id, 0)
+    async with provider_slot(
+        int(provider.id),
+        max(1, int(getattr(provider, "max_concurrency", 20) or 20)),
+        holder,
+        timeout_seconds=10.0,
+        wait_seconds=2.0,
+    ) as acquired:
+        if not acquired:
+            raise HTTPException(
+                status_code=429,
+                detail="外部底座并发已满，请稍后重试探活",
+            )
+        return await _run_probe(
+            provider_type=provider.provider_type,
+            base_url=provider.base_url,
+            auth_config=provider.auth_config,
+            collector_config=provider.collector_config,
+            health_path=(payload.health_path if payload else "/") or "/",
+        )
 
 
 @router.post(

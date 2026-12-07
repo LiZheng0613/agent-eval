@@ -315,6 +315,8 @@ sequenceDiagram
      - 将本次 `FOR UPDATE SKIP LOCKED` 的行数严格收敛至 `min(limit, sum_redis_avail)`（仅留最小冗余 `+1` 防并行争抢空转），而非固定 `limit * 4`；
      - 保留原有锁外槽位申请与围栏回滚 `_release_claims()` 作为并发竞态的最终安全兜底，同时记录 `claim_rollback_count` 观测指标。
 
+> **后续演进引用（`ARCH-008`）**：环境并发上限由全局 `ENVIRONMENT_CONCURRENCY_LIMIT` 下沉为 `environment.max_concurrency`、同项目多环境防队头阻塞抽样、Worker 容器自适配容量（`capacity.py`）、以及 200–500 长阻塞高并发下的控制面减负（`_apply_rls` 单条 `set_config`、按 `task_id` 去重汇总终止轮询与批量续租 `renew_leases_batch`），统一在 [`ARCH-008`](008-concurrency-governance-and-capacity.md) 规范。
+
 #### Fix-4（P1 · 槽位丢失分级治理与幂等声明）：区分网络瞬断与真实槽位丢失
 
 - **根因定位**：[`queue.py` L1324–1386](../../backend/agent_eval/services/engine/queue.py#L1324-L1386) 中并发槽位续期与重新获取均失败时仅打印 `logger.error`，缺乏策略控制；同时故障接管后重跑属于 At-Least-Once 语义，需为有状态被测 Agent 提供标准幂等键。

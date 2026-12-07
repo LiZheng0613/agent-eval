@@ -238,7 +238,8 @@ class EnvironmentBase(BaseModel):
     basic_auth: BasicAuthIn | None = None
     mtls: MtlsAuthIn | None = None
     session_mode: Literal["SERVER_RETURNED", "CLIENT_GENERATED"] = "SERVER_RETURNED"
-    timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
+    max_concurrency: int = Field(default=10, ge=1, le=1000)
     verify_ssl: bool = True
     is_active: bool = True
 
@@ -345,7 +346,8 @@ class EnvironmentUpdate(BaseModel):
     basic_auth: BasicAuthIn | None = None
     mtls: MtlsAuthIn | None = None
     session_mode: Literal["SERVER_RETURNED", "CLIENT_GENERATED"] | None = None
-    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=3600)
+    max_concurrency: int | None = Field(default=None, ge=1, le=1000)
     verify_ssl: bool | None = None
     is_active: bool | None = None
     visibility: Literal["SHARED", "PERSONAL"] | None = None
@@ -376,6 +378,7 @@ class EnvironmentOut(ORMModel):
     mtls: MtlsAuthOut | None = None
     session_mode: str
     timeout_seconds: float
+    max_concurrency: int = 10
     verify_ssl: bool
     is_active: bool
     visibility: str

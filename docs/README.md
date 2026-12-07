@@ -4,7 +4,7 @@ title: 文档导航与编写规范
 status: Accepted
 version: 2.0.0
 created: 2026-12-03
-updated: 2026-12-06
+updated: 2026-12-07
 scope: Documentation / Architecture / Guides / Reference
 ---
 
@@ -27,6 +27,7 @@ scope: Documentation / Architecture / Guides / Reference
 | `ARCH-005` | [`005-stack-modernization-caching-and-worker-resilience.md`](architecture/005-stack-modernization-caching-and-worker-resilience.md) | Proposed | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8/Tailwind v4）、Epoch O(1) 多租户读缓存、多 Worker 接管加固与轻量单机 K8s 快速上云基线（探针/摘流/JSON 日志/极简清单） |
 | `ARCH-006` | [`006-auth-pipeline-and-telemetry-extensibility.md`](architecture/006-auth-pipeline-and-telemetry-extensibility.md) | Proposed | 多步仿真鉴权链（每执行全隔离、不复用 Token）、双向 Cookie 注入与可插拔外部运行底座（`TelemetryProvider` SPI / 声明式采集器）调用链异步回填架构 |
 | `ARCH-007` | [`007-notification-subscriptions-and-agent-loop.md`](architecture/007-notification-subscriptions-and-agent-loop.md) | Proposed | 可插拔通知订阅矩阵（默认 WebSocket + `GENERIC_WEBHOOK` + 三层 SPI 扩展）、个人中心自主开关与勾选控制面、及移动端外部 Agent MCP 闭环补齐架构 |
+| `ARCH-008` | [`008-concurrency-governance-and-capacity.md`](architecture/008-concurrency-governance-and-capacity.md) | Proposed | 多层并发治理与容量规划：环境/外部底座独立并发上限、跨环境防队头阻塞抢占、Worker 容器 cgroup 自适配容量、高并发控制面减负（去重轮询/批量续租）、Trace 写盘与 DB 事务解耦及 LLM 裁判削峰 |
 
 ---
 

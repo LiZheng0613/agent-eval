@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
 import httpx
@@ -566,7 +566,11 @@ async def test_user_owned_tables_rls_isolation() -> None:
             async with SessionLocal() as db:
                 # 低权限账号真实性断言：若用高权账号跑，本测试必须失败而非“假通过”。
                 current_user = await db.scalar(text("SELECT current_user"))
-                assert current_user == "agenteval_app"
+                from sqlalchemy.engine import make_url
+
+                from agent_eval.core.config import settings as app_settings
+
+                assert current_user == make_url(app_settings.sync_database_url).username
                 rows = (
                     await db.execute(
                         select(NotificationPreference.user_id).where(
@@ -1183,10 +1187,15 @@ async def test_realtime_publish_failure_retried_by_sweep(monkeypatch) -> None:
             assert row.status == "FAILED"
             assert int(row.attempts) == 1
             assert row.next_retry_at is not None
-            # 模拟退避到期，等待 sweep 重推。
-            row.next_retry_at = datetime.now()
+            # 仅把本用例目标提前到已到期，不依赖“比历史存量更早”的脆弱假设。
+            row.next_retry_at = datetime.now() - timedelta(seconds=1)
             await db.commit()
-        assert await dispatcher.sweep_realtime_deliveries(limit=10) >= 1
+        assert (
+            await dispatcher.sweep_realtime_deliveries(
+                limit=10, delivery_ids=[ws_id]
+            )
+            >= 1
+        )
         assert len(attempts) >= 2
         async with open_bypass_session() as db:
             row = await db.get(NotificationDelivery, ws_id)

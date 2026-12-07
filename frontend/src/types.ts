@@ -336,6 +336,7 @@ export interface TelemetryProvider extends CollaborationFields {
   base_url: string
   auth_config: Record<string, unknown> | null
   sync_timeout_seconds: number
+  max_concurrency: number
   async_retry_delays: number[] | null
   collector_config: Record<string, unknown> | null
   is_active: boolean
@@ -352,6 +353,7 @@ export interface TelemetryProviderPayload {
   base_url?: string
   auth_config?: Record<string, unknown> | null
   sync_timeout_seconds?: number
+  max_concurrency?: number
   async_retry_delays?: number[] | null
   collector_config?: Record<string, unknown> | null
   is_active?: boolean
@@ -467,6 +469,8 @@ export interface Environment {
   mtls: MtlsAuthOut | null
   session_mode: SessionMode
   timeout_seconds: number
+  /** ARCH-008：单环境并发上限（保护对端系统），默认 10，范围 1–1000 */
+  max_concurrency: number
   verify_ssl: boolean
   is_active: boolean
   visibility: 'SHARED' | 'PERSONAL'
@@ -510,6 +514,7 @@ export interface EnvironmentPayload {
   mtls?: MtlsAuthInput | null
   session_mode?: SessionMode
   timeout_seconds?: number
+  max_concurrency?: number
   verify_ssl?: boolean
   is_active?: boolean
   variables?: EnvVariableInput[]
@@ -2150,6 +2155,17 @@ export interface WorkerInfo {
   in_flight: number
   started_at: string | null
   heartbeat_at: string | null
+  /** ARCH-008：配置硬上限 / 实际生效容量 / 容量来源 */
+  max_concurrency?: number
+  effective_capacity?: number
+  capacity_source?: string
+  memory_limit_mb?: number
+  per_case_memory_mb?: number
+  db_pool_size?: number
+  trace_write_concurrency?: number
+  trace_write_inflight?: number
+  trace_write_wait_ms_avg?: number
+  trace_write_total?: number
 }
 
 export interface WorkerPoolSummary {
@@ -2157,6 +2173,8 @@ export interface WorkerPoolSummary {
   online: number
   draining: number
   app_version: string
+  total_capacity?: number
+  total_in_flight?: number
 }
 
 // ===========================================================================

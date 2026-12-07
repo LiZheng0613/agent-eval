@@ -116,6 +116,18 @@ class ExecutionStatus(StrEnum):
     ABORTED = "ABORTED"
 
 
+#: ARCH-008：仍在执行中的状态集合。只有处于这些状态的执行记录允许被
+#: ``_mark_aborted`` 收口为 ABORTED；已落终态（PASS/FAIL/ERROR/ABORTED 等）
+#: 一律拒绝覆盖，避免取消信号晚到抹掉已提交结果。
+ACTIVE_EXEC_STATUSES: frozenset[str] = frozenset(
+    {
+        ExecutionStatus.PENDING.value,
+        ExecutionStatus.QUEUED.value,
+        ExecutionStatus.RUNNING.value,
+    }
+)
+
+
 class UserStatus(StrEnum):
     ACTIVE = "ACTIVE"
     DISABLED = "DISABLED"

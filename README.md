@@ -193,6 +193,28 @@ cd ../frontend && npm run typecheck && npm run build
 - **容器化蓝绿发布（推荐）**：内置多阶段非 root 镜像、只读根文件系统加固层、外部托管 PG/Redis 叠加层、内网离线镜像打包与 `release.sh` 零停机蓝绿发布/回滚脚本，详见 [`GUIDE-003：容器化发布方案与运维指南`](docs/guides/003-container-release.md)。
 - **单机无 Docker 部署**：提供 Linux `systemd` + Nginx 备选方案，详见 [`GUIDE-004：单机部署指南`](docs/guides/004-standalone-deployment.md)。
 
+### 并发治理与容量参数速查
+
+| 参数 | 默认值 | 作用 |
+| :--- | :--- | :--- |
+| `WORKER_CAPACITY_MODE` | `auto` | `auto` 按容器 cgroup 推导；`fixed` 直接使用硬上限 |
+| `WORKER_MAX_CONCURRENCY` | `500` | 单 Worker 绝对硬上限，任何模式不可突破 |
+| `WORKER_FALLBACK_CONCURRENCY` | `20` | 无 cgroup / 无法识别容器规格时的安全回退 |
+| `WORKER_MIN_CONCURRENCY` | `10` | 容量推导下限（硬上限更小时以硬上限为准） |
+| `WORKER_MEMORY_LIMIT` | `2g` | Compose `mem_limit`，作为 `auto` 模式的 cgroup 输入 |
+| `WORKER_MEMORY_HEADROOM_MB` | `512` | 为解释器 / 线程池 / 缓冲区预留的内存余量 |
+| `WORKER_PER_CASE_MEMORY_MB` | `8` | 单在途用例的估算内存占用 |
+| `TRACE_WRITE_CONCURRENCY` | `4` | 同时进入 Trace 写盘 + DB 事务的协程上限 |
+| `LLM_JUDGE_MAX_CONCURRENCY` | `16` | 进程级 LLM 裁判信号量上限；`0` 表示不限制 |
+| `TELEMETRY_BACKFILL_CONCURRENCY` | `4` | 阶段 B 遥测回填有界并发 |
+| `CASE_LEASE_SECONDS` | `60` | 执行行租约时长，必须显著大于续租周期 |
+| `CASE_LEASE_RENEW_SECONDS` | `15` | Worker 进程级批量续租周期 |
+| `CASE_HARD_TIMEOUT_SECONDS` | `1200` | 单用例硬超时；Compose `stop_grace_period` 必须更大 |
+| `ENVIRONMENT_CONCURRENCY_LIMIT` | `10` | 历史环境行的兜底并发上限（新环境以 `max_concurrency` 为准） |
+| `SLOT_LOSS_POLICY` | `WARN` | 并发槽位连续丢失策略：`WARN` 观察或 `YIELD` 取消并让回 `QUEUED` |
+
+> 容量红线：`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`；完整说明见 [`GUIDE-003`](docs/guides/003-container-release.md)。
+
 ---
 
 ## 技术栈与目录速览
@@ -224,6 +246,11 @@ agent-eval/
 | **架构设计** | [`ARCH-003`](docs/architecture/003-mcp-integration.md) | MCP Streamable HTTP 协议、三类用户绑定令牌鉴权与 35 Tools / 9 Resources / 5 Prompts |
 | **架构设计** | [`ARCH-004`](docs/architecture/004-data-retention-and-cleanup.md) | Trace（14 天）、执行/任务（30 天）与个人环境归档的保留策略与异步清理 |
 | **架构设计** | [`ARCH-005`](docs/architecture/005-stack-modernization-caching-and-worker-resilience.md) | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8）、多租户读缓存、多 Worker 加固与云原生 K8s 高可用（S3 / PgBouncer / KEDA） |
+| **架构设计** | [`ARCH-006`](docs/architecture/006-auth-pipeline-and-telemetry-extensibility.md) | 多步前置鉴权链、双向 Cookie、外部 Telemetry 底座可插拔扩展与两阶段同步/异步回填 |
+| **架构设计** | [`ARCH-007`](docs/architecture/007-notification-subscriptions-and-agent-loop.md) | 通知订阅中心、可插拔消息通道 SPI、实时 WebSocket 补偿与 Agent 闭环 |
+| **架构设计** | [`ARCH-008`](docs/architecture/008-concurrency-governance-and-capacity.md) | 环境/Provider 并发上限、跨项目+跨环境公平抢占、Worker 容量按 cgroup 自动推导、批量续租与 Trace 写盘限流 |
 | **实践指南** | [`GUIDE-001`](docs/guides/001-agent-integration.md) · [`GUIDE-002`](docs/guides/002-answer-contract-operations.md) | 真实 Agent 报文对接指南（Basic / mTLS / 前置钩子）· 答案契约四道闸门操作手册 |
 | **部署演示** | [`GUIDE-003`](docs/guides/003-container-release.md) · [`GUIDE-004`](docs/guides/004-standalone-deployment.md) · [`GUIDE-005`](docs/guides/005-demo-dataset.md) | 容器化蓝绿发布与运维 · 单机部署备选方案 · 电信计费问账演示数据集与 Mock 口径 |
 | **格式契约** | [`REF-001`](docs/reference/001-case-json-format.md) · [`REF-002`](docs/reference/002-response-extraction.md) · [`REF-003`](docs/reference/003-template-expression-syntax.md) · [`REF-004`](docs/reference/004-case-trace-data-contract.md) | 用例 JSON 格式规范 · 条件响应提取规范 · Jinja2 模板语法 · Trace 数据契约 |
+
+> **ARCH-008 并发治理简述**：环境与外部 Telemetry 底座各自持有 `max_concurrency` 上限；Worker 抢占按「项目 → 环境」双层轮询，既保证跨项目公平，也避免单环境队头阻塞。Worker 容量默认按容器 cgroup 内存与文件句柄自动推导并以 `WORKER_MAX_CONCURRENCY` 硬封顶，无 cgroup 时回退 `WORKER_FALLBACK_CONCURRENCY`；在途用例通过进程级批量续租（`CASE_LEASE_RENEW_SECONDS`）与去重控制位轮询收口，Trace 写盘由 `TRACE_WRITE_CONCURRENCY` 限流，避免线程池与低连接池互相拖死。

@@ -29,6 +29,7 @@ from agent_eval.services.notifications.dispatcher import (
     run_outbox_once,
     sweep_realtime_deliveries,
 )
+from agent_eval.services.storage.trace_store import shutdown_write_executor
 from agent_eval.services.telemetry.scheduler import (
     backfill_lock_ttl_seconds,
     run_telemetry_backfill,
@@ -343,6 +344,7 @@ async def _cron_main() -> int:
         await schedule_dispatcher.stop()
         await event_bus.stop()
         await control_store.close()
+        shutdown_write_executor()
         await dispose_engine()
         logger.info("Cron 进程已退出 code=%s", exit_code)
     return exit_code

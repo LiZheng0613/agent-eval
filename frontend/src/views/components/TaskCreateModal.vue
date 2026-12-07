@@ -312,7 +312,10 @@ watch(
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
             <label class="label">并发数</label>
-            <input v-model.number="form.concurrency" class="input" type="number" min="1" max="20" />
+            <input v-model.number="form.concurrency" class="input" type="number" min="1" max="200" />
+            <p v-if="Number(form.concurrency) > 20" class="mt-1 text-[11px] text-amber-600">
+              已超过 20：实际并发仍受目标环境并发与项目并发约束，请确认对端系统容量。
+            </p>
           </div>
           <div>
             <label class="label">QPS 上限</label>

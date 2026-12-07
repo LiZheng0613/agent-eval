@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import current_secret_values_var
@@ -16,6 +17,20 @@ from agent_eval.services.llm.client import LLMClient, LLMError, ModelContext
 from agent_eval.services.llm.retry import chat_json
 
 logger = get_logger(__name__)
+
+#: ARCH-008：按事件循环懒绑定的进程级裁判并发信号量，防止集中返回击穿 LLM 网关。
+_judge_semaphores: WeakKeyDictionary[Any, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _judge_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    semaphore = _judge_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(
+            max(1, int(settings.llm_judge_max_concurrency))
+        )
+        _judge_semaphores[loop] = semaphore
+    return semaphore
 
 DIMENSION_MAX: dict[str, float] = {
     "data_accuracy": 40,
@@ -322,6 +337,32 @@ async def _judge_one(
     )
 
 
+async def _judge_with_limit(
+    model: ModelContext,
+    prompt: str,
+    *,
+    termination_status: str,
+    threshold: float,
+    temperature: float | None,
+) -> JudgeOutcome:
+    if int(settings.llm_judge_max_concurrency) <= 0:
+        return await _judge_one(
+            model,
+            prompt,
+            termination_status=termination_status,
+            threshold=threshold,
+            temperature=temperature,
+        )
+    async with _judge_semaphore():
+        return await _judge_one(
+            model,
+            prompt,
+            termination_status=termination_status,
+            threshold=threshold,
+            temperature=temperature,
+        )
+
+
 async def run_judges(
     *,
     models: list[ModelContext],
@@ -337,7 +378,7 @@ async def run_judges(
         raise LLMError("未配置可用的裁判模型")
     prompt = render_prompt(prompt_template, variables, strict=False)
     tasks = [
-        _judge_one(
+        _judge_with_limit(
             model,
             prompt,
             termination_status=termination_status,

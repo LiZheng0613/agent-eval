@@ -227,7 +227,9 @@ async def test_runtime_role_is_low_privilege_and_no_default_project() -> None:
         await conn.rollback()
     assert row is not None
     user, is_super, bypass_rls = row
-    assert user == "agenteval_app"
+    from sqlalchemy.engine import make_url
+
+    assert user == make_url(settings.sync_database_url).username
     assert is_super is False
     assert bypass_rls is False
 

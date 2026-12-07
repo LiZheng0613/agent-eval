@@ -591,6 +591,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
 
         ``action="fork"`` 必须在 ``payload`` 中提供 ``code`` 与 ``name``
         （后端 clone-template 强制要求），否则工具入口直接返回友好错误。
+
+        ``create`` / ``update`` 的 ``payload`` 支持 ``max_concurrency``（1–1000，
+        默认 10），用于限制单环境对被测系统的并发冲击；``timeout_seconds`` 上限
+        已放宽到 3600 秒，长阻塞任务需确保多轮总耗时小于集群
+        ``CASE_HARD_TIMEOUT_SECONDS``。从协议模板克隆时并发重置为默认 10，
+        ``sync`` 只同步协议结构、不会覆盖目标环境的并发配置。
         """
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
@@ -730,7 +736,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """维护 TelemetryProvider；默认掩码 auth_config 密钥字段。"""
+        """维护 TelemetryProvider；默认掩码 auth_config 密钥字段。
+
+        ``create`` / ``update`` 的 ``payload`` 支持 ``max_concurrency``（1–1000，
+        默认 20），该限制跨环境共享，仅在真正调用遥测接口期间占用 Provider 槽位；
+        探活与手工重拉在槽位拥塞时返回 429 友好提示。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):

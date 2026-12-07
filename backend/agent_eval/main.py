@@ -45,6 +45,7 @@ from agent_eval.mcp import mcp_lifespan, mount_mcp
 from agent_eval.services.engine.schedule import schedule_dispatcher
 from agent_eval.services.engine.scheduler import scheduler
 from agent_eval.services.maintenance.dispatcher import cleanup_dispatcher
+from agent_eval.services.storage.trace_store import shutdown_write_executor
 
 logger = get_logger(__name__)
 
@@ -163,6 +164,7 @@ async def lifespan(app: FastAPI):
         await scheduler.shutdown()
         await event_bus.stop()
         await control_store.close()
+        shutdown_write_executor()
         await dispose_engine()
         logger.info("服务已关闭")
 

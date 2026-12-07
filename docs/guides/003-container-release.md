@@ -2,9 +2,9 @@
 doc_id: GUIDE-003
 title: 容器化发布方案与运维指南
 status: Accepted
-version: 1.2.0
+version: 1.3.0
 created: 2026-12-03
-updated: 2026-12-05
+updated: 2026-12-07
 scope: Deployment / Docker / Compose / Operations
 ---
 
@@ -164,6 +164,28 @@ chmod 0666 logs/frontend/error.log
 
 （后端目录需对 UID `10001` 可写；`frontend/error.log` 需对 Nginx `101` 与 cron `10001` 同时可读写。
 frontend 镜像的 `/docker-entrypoint.d/05-log-perms.sh` 也会在容器启动时兜底创建该文件并设为 `0666`。）
+
+### 3.2 ARCH-008 生产并发与容器容量参数
+
+Worker 默认 `WORKER_CAPACITY_MODE=auto`：读取容器 cgroup 内存上限（Compose 由 `WORKER_MEMORY_LIMIT` 注入 `mem_limit`，K8s 由 `resources.limits.memory` 注入），扣除 `WORKER_MEMORY_HEADROOM_MB` 后按 `WORKER_PER_CASE_MEMORY_MB` 与文件句柄推导有效并发，并始终以 `WORKER_MAX_CONCURRENCY` 硬封顶；无 cgroup 时回退 `WORKER_FALLBACK_CONCURRENCY`。
+
+| 参数 | 默认值 | 作用与联动 |
+| :--- | :--- | :--- |
+| `WORKER_CAPACITY_MODE` | `auto` | `auto` 按容器规格推导；`fixed` 直接使用 `WORKER_MAX_CONCURRENCY` |
+| `WORKER_MEMORY_LIMIT` | `2g` | Compose `worker-qa` / `worker-dev` 的 `mem_limit`，是 `auto` 模式的 cgroup 输入 |
+| `WORKER_MAX_CONCURRENCY` | `500` | 单 Worker 绝对硬上限，任何自动推导结果都不得突破 |
+| `WORKER_FALLBACK_CONCURRENCY` | `20` | 无 cgroup / 无法识别容器规格时的安全回退值 |
+| `WORKER_MIN_CONCURRENCY` | `10` | 容量推导下限（硬上限更小时以硬上限为准） |
+| `WORKER_MEMORY_HEADROOM_MB` | `512` | 为解释器/线程池/缓冲区预留的内存余量 |
+| `WORKER_PER_CASE_MEMORY_MB` | `8` | 单在途用例的估算内存占用 |
+| `MALLOC_ARENA_MAX` | `2` | 限制 glibc malloc arena 数量，压缩多线程内存碎片与 RSS 峰值 |
+| `TRACE_WRITE_CONCURRENCY` | `4` | 同时进入 Trace 写盘 + DB 事务的协程上限，必须小于 Worker 连接池可用连接数 |
+| `LLM_JUDGE_MAX_CONCURRENCY` | `16` | 进程级 LLM 裁判信号量上限；`0` 表示不限制（按环境/网关能力单独评估） |
+| `TELEMETRY_BACKFILL_CONCURRENCY` | `4` | 阶段 B 遥测回填的有界并发；受 Provider 槽位与锁安全窗口双重保护 |
+| `CASE_LEASE_RENEW_SECONDS` | `15` | 进程级批量续租周期；`CASE_LEASE_SECONDS` 必须显著大于该值 |
+| `CASE_HARD_TIMEOUT_SECONDS` | `1200` | 单用例硬超时；Compose `stop_grace_period` 必须大于该值（当前 `1300s`） |
+
+> **容量红线**：`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`，否则 Docker 会在软排空完成前发送 `SIGKILL`，把正在收口的用例直接杀掉；`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），避免写盘许可持有者互相等待 DB 连接。建议按 `WORKER_MEMORY_LIMIT ≈ (WORKER_PER_CASE_MEMORY_MB × 目标并发) + WORKER_MEMORY_HEADROOM_MB` 反推容器规格。
 
 ---
 

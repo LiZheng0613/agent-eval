@@ -145,6 +145,7 @@ const envForm = reactive({
   api_path: '/api/chat',
   is_stream: false,
   timeout_seconds: 60,
+  max_concurrency: 10,
   verify_ssl: true,
   is_active: true,
   /** 编辑中环境的可见性：allow_dev_debug 开关仅对 QA SHARED 环境展示（不再误用列表筛选器 envVisibility） */
@@ -397,6 +398,7 @@ function resetEnvForm(
   envForm.api_path = source?.api_path ?? '/api/chat'
   envForm.is_stream = source?.is_stream ?? false
   envForm.timeout_seconds = source?.timeout_seconds ?? 60
+  envForm.max_concurrency = source?.max_concurrency ?? 10
   envForm.verify_ssl = source?.verify_ssl ?? true
   envForm.is_active = isCopy ? true : (source?.is_active ?? true)
   const defaultVisibility =
@@ -696,6 +698,11 @@ async function submitEnv(): Promise<void> {
     toast.error('超时时间需为正数')
     return
   }
+  const maxConcurrency = Number(envForm.max_concurrency)
+  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 1000) {
+    toast.error('并发上限需为 1–1000 的整数')
+    return
+  }
 
   const payload: EnvironmentPayload = {
     code: envForm.code.trim(),
@@ -707,6 +714,7 @@ async function submitEnv(): Promise<void> {
     api_path: envForm.api_path.trim() || '/api/chat',
     is_stream: envForm.is_stream,
     timeout_seconds: timeout,
+    max_concurrency: maxConcurrency,
     verify_ssl: envForm.verify_ssl,
     is_active: envForm.is_active,
     // ARCH-001 §4.4：QA 共享环境可开启同域 DEV 单条调试代理；个人环境可共享为域协议模板
@@ -1914,6 +1922,7 @@ onMounted(() => {
                 <p class="mt-0.5 truncate font-mono text-slate-500">探活 {{ item.health_path }}</p>
                 <p class="mt-0.5 text-slate-500">
                   超时 {{ item.timeout_seconds }}s · SSL {{ item.verify_ssl ? '校验' : '忽略' }}
+                  <span class="ml-1 text-slate-500">并发 {{ item.max_concurrency }}</span>
                   <span v-if="item.pre_hook?.enabled" class="text-amber-700"> · 前置接口</span>
                   <span v-if="item.basic_auth" class="text-emerald-700"> · Basic 鉴权</span>
                   <span v-if="item.mtls?.enabled" class="text-sky-700"> · mTLS</span>
@@ -2294,7 +2303,7 @@ onMounted(() => {
     <!-- ---------------------------------------------------------- 环境表单 -->
     <BaseModal v-model="envModalOpen" :title="envTitle" width="xl" subtitle="接口模板使用 {{variable}} 占位符，运行时按环境变量替换">
       <div class="space-y-4">
-        <div class="grid gap-3 sm:grid-cols-3">
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label class="label">环境编码</label>
             <input v-model="envForm.code" class="input font-mono" :disabled="Boolean(editingEnv)" placeholder="QA-MOCK" />
@@ -2305,9 +2314,20 @@ onMounted(() => {
           </div>
           <div>
             <label class="label">超时（秒）</label>
-            <input v-model.number="envForm.timeout_seconds" class="input" type="number" min="1" max="600" />
+            <input v-model.number="envForm.timeout_seconds" class="input" type="number" min="1" max="3600" />
+          </div>
+          <div>
+            <label class="label">并发上限</label>
+            <input v-model.number="envForm.max_concurrency" class="input" type="number" min="1" max="1000" />
+            <p class="mt-1 text-[11px] text-slate-500">
+              保护对端系统；实际生效并发同时受项目并发、任务并发、Worker 池总容量约束。
+            </p>
           </div>
         </div>
+        <p class="text-[11px] text-slate-500">
+          长阻塞任务可将超时放宽至 3600 秒；请确保多轮总耗时小于集群
+          <span class="font-mono">CASE_HARD_TIMEOUT_SECONDS</span>。
+        </p>
         <div>
           <label class="label">描述</label>
           <input v-model="envForm.description" class="input" placeholder="用途、负责人、注意事项" />

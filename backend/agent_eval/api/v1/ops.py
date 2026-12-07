@@ -59,6 +59,12 @@ def _worker_out(raw: dict[str, str]) -> dict:
         except (TypeError, ValueError):
             return 0
 
+    def _float(value: object) -> float:
+        try:
+            return float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0.0
+
     return {
         "worker_id": raw.get("worker_id"),
         "status": raw.get("status", "UNKNOWN"),
@@ -73,6 +79,17 @@ def _worker_out(raw: dict[str, str]) -> dict:
         "claim_rollback_total": _int(raw.get("claim_rollback_total")),
         "reclaim_takeover_total": _int(raw.get("reclaim_takeover_total")),
         "slot_loss_events": _int(raw.get("slot_loss_events")),
+        # ARCH-008 §4.6：容量推导来源与 Trace 写入观测。
+        "max_concurrency": _int(raw.get("max_concurrency")),
+        "effective_capacity": _int(raw.get("effective_capacity")),
+        "capacity_source": raw.get("capacity_source") or "unknown",
+        "memory_limit_mb": _int(raw.get("memory_limit_mb")),
+        "per_case_memory_mb": _int(raw.get("per_case_memory_mb")),
+        "db_pool_size": _int(raw.get("db_pool_size")),
+        "trace_write_concurrency": _int(raw.get("trace_write_concurrency")),
+        "trace_write_inflight": _int(raw.get("trace_write_inflight")),
+        "trace_write_wait_ms_avg": _float(raw.get("trace_write_wait_ms_avg")),
+        "trace_write_total": _int(raw.get("trace_write_total")),
     }
 
 
@@ -82,10 +99,14 @@ async def list_workers(
 ) -> dict:
     workers = [_worker_out(item) for item in await control_store.list_workers()]
     workers.sort(key=lambda item: (str(item.get("stage") or ""), item["worker_id"] or ""))
+    active = [item for item in workers if item["status"] == "ACTIVE"]
     return {
         "items": workers,
-        "online": sum(1 for item in workers if item["status"] == "ACTIVE"),
+        "online": len(active),
         "draining": sum(1 for item in workers if item["status"] == "DRAINING"),
+        # ARCH-008：按在线 ACTIVE Worker 统计平台总容量与总在途。
+        "total_capacity": sum(int(item.get("effective_capacity") or 0) for item in active),
+        "total_in_flight": sum(int(item.get("in_flight") or 0) for item in active),
         "app_version": settings.app_version,
     }
 
@@ -333,16 +354,23 @@ async def worker_health(
         ]
     active = [item for item in workers if str(item.get("status")) == "ACTIVE"]
     in_flight = 0
+    total_capacity = 0
     for item in workers:
         try:
             in_flight += int(item.get("in_flight") or 0)
         except (TypeError, ValueError):
             continue
+        if str(item.get("status")) == "ACTIVE":
+            try:
+                total_capacity += int(item.get("effective_capacity") or 0)
+            except (TypeError, ValueError):
+                continue
     return {
         "online": len(active),
         "draining": sum(
             1 for item in workers if str(item.get("status")) == "DRAINING"
         ),
         "in_flight": in_flight,
+        "total_capacity": total_capacity,
         "versions": sorted({str(item.get("version")) for item in workers}),
     }

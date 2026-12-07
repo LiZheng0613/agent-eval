@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -26,6 +28,7 @@ from agent_eval.services.telemetry.secret_scope import (
     collect_environment_secret_values,
     collect_provider_secret_values,
 )
+from agent_eval.services.telemetry.slot import build_holder, provider_slot
 
 logger = get_logger(__name__)
 
@@ -209,7 +212,7 @@ async def _commit_result(
     ``expected_attempts`` 同时参与比对，识别 PENDING→PENDING / PARTIAL→PARTIAL
     的并发重入：两个实例都拿到同一快照时，后到者 attempts 已变化，不得重复递增。
     """
-    async with open_scoped_session(
+    async with trace_store.write_permit(), open_scoped_session(
         project_id, stage=stage, domain_id=domain_id, domain_code=domain_code
     ) as db:
         record = await db.scalar(
@@ -264,7 +267,7 @@ async def _commit_result(
 
         if trace_ref:
             payload = telemetry_runner.patches_to_payload(result.patches)
-            payload["telemetry"] = {
+            telemetry_payload = {
                 "provider_id": provider_id,
                 "telemetry_meta": telemetry_runner.result_meta(result),
                 "last_error": result.reason if result.status != "COMPLETE" else None,
@@ -272,6 +275,11 @@ async def _commit_result(
                 "status": new_status,
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
             }
+            if new_status in {"ENRICHED", "FAILED"}:
+                # R2-P3-3：阶段 B 已收敛，显式清除阶段 A 的补拉标记，
+                # 避免冷盘残留 pending_sync_fallback=True 被后续逻辑误判。
+                telemetry_payload["pending_sync_fallback"] = False
+            payload["telemetry"] = telemetry_payload
             try:
                 await trace_store.save_execution_trace(
                     project_id=project_id,
@@ -361,6 +369,109 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
         current_secret_values_var.reset(secret_token)
 
 
+async def _pending_sync_fallback(
+    snapshot: dict[str, Any],
+    *,
+    domain_code: str | None = None,
+    stage: str | None = None,
+) -> bool:
+    """读取冷盘根键 ``telemetry.pending_sync_fallback``（阶段 A 无异步管线降级标记）。"""
+    trace_ref = snapshot.get("trace_ref")
+    if not trace_ref:
+        return False
+    try:
+        data = await trace_store.read_execution_trace(
+            project_id=int(snapshot["project_id"]),
+            ref=str(trace_ref),
+            domain_code=domain_code,
+            stage=stage,
+        )
+    except Exception:
+        logger.warning("读取 pending_sync_fallback 标记失败", exc_info=True)
+        return False
+    telemetry = (data or {}).get("telemetry")
+    return bool(isinstance(telemetry, dict) and telemetry.get("pending_sync_fallback"))
+
+
+async def _defer_without_attempt(
+    *,
+    execution_id: int,
+    project_id: int,
+    stage: str | None,
+    domain_id: int | None,
+    domain_code: str | None,
+    expected_reclaim_count: int,
+    expected_status: str,
+) -> bool:
+    """Provider 槽位拥塞时顺延本轮调度，**不递增** ``telemetry_attempts``。"""
+    async with open_scoped_session(
+        project_id, stage=stage, domain_id=domain_id, domain_code=domain_code
+    ) as db:
+        record = await db.scalar(
+            select(ExecutionRecord)
+            .where(ExecutionRecord.id == execution_id)
+            .with_for_update(skip_locked=True)
+            .options(noload("*"))
+        )
+        if record is None:
+            return False
+        if (
+            int(record.reclaim_count or 0) != int(expected_reclaim_count)
+            or str(record.status) == "QUEUED"
+            or str(record.telemetry_status) != expected_status
+        ):
+            return False
+        record.telemetry_next_retry_at = now() + timedelta(
+            seconds=random.uniform(5.0, 15.0)
+        )
+        await db.commit()
+        return True
+
+
+async def _collect_sync_with_slot(
+    snapshot: dict[str, Any],
+    provider: Any,
+    *,
+    execution_id: int,
+    stage: str | None,
+) -> Any | None:
+    """阶段 B 补跑 ``collect_session_sync``，受 Provider 槽位保护。
+
+    返回 ``None`` 表示槽位拥塞（调用方必须顺延且不消耗重试次数）。
+    """
+    holder = build_holder(
+        f"telemetry:{settings.worker_id or 'cron'}",
+        execution_id,
+        int(snapshot.get("reclaim_count") or 0),
+    )
+    limit = max(1, int(getattr(provider, "max_concurrency", 20) or 20))
+    async with provider_slot(
+        int(provider.id),
+        limit,
+        holder,
+        timeout_seconds=float(settings.telemetry_async_timeout_seconds),
+        wait_seconds=0.0,
+    ) as acquired:
+        if not acquired:
+            return None
+        try:
+            return await telemetry_runner.collect_session_sync(
+                provider,
+                _context_factory(snapshot),
+                timeout_seconds=float(
+                    getattr(provider, "sync_timeout_seconds", 3.0) or 3.0
+                ),
+            )
+        except TelemetryConfigError as exc:
+            return telemetry_runner.TelemetryCollectResult.permanent_error(
+                f"{type(exc).__name__}: {exc}"[:2000]
+            )
+        except Exception as exc:
+            return telemetry_runner.TelemetryCollectResult.retry_later(
+                f"{type(exc).__name__}: {exc}"[:2000]
+            )
+
+
 async def _process_execution_snapshot(
     candidate: dict[str, Any], snapshot: dict[str, Any]
 ) -> bool:
@@ -401,6 +512,40 @@ async def _process_execution_snapshot(
         )
     )
     if generic_async_disabled or binding.get("async_enabled") is False:
+        # ARCH-008：阶段 A 因 Provider 槽位拥塞而同步降级的记录，阶段 B 必须
+        # 补跑 collect_session_sync，避免未开 async_detail_pipeline 的底座被
+        # 直接误标 ENRICHED 导致同步轨道永久丢失。
+        if await _pending_sync_fallback(
+            snapshot, domain_code=domain_code, stage=stage
+        ):
+            result = await _collect_sync_with_slot(
+                snapshot,
+                provider,
+                execution_id=execution_id,
+                stage=stage,
+            )
+            if result is None:
+                await _defer_without_attempt(
+                    execution_id=execution_id,
+                    project_id=project_id,
+                    stage=stage,
+                    domain_id=domain_id,
+                    domain_code=domain_code,
+                    expected_reclaim_count=int(candidate["reclaim_count"]),
+                    expected_status=str(candidate["status"]),
+                )
+                return True
+            return await _commit_result(
+                execution_id=execution_id,
+                project_id=project_id,
+                stage=stage,
+                domain_id=domain_id,
+                domain_code=domain_code,
+                result=result,
+                provider_id=int(provider.id),
+                trace_ref=snapshot["trace_ref"],
+                **fence_kwargs,
+            )
         if generic_async_disabled and binding.get("async_enabled") is not False:
             # P2-20：GENERIC_HTTP 底座明确关闭异步管线时，环境侧的
             # async_enabled=True 不能反向强行调用 collect_turns_async，
@@ -434,26 +579,51 @@ async def _process_execution_snapshot(
             trace_ref=snapshot["trace_ref"],
             **fence_kwargs,
         )
-    try:
-        result = await telemetry_runner.collect_turns_async(
-            provider,
-            _context_factory(snapshot),
-            timeout_seconds=float(settings.telemetry_async_timeout_seconds),
-        )
-        if not isinstance(result, telemetry_runner.TelemetryCollectResult):
-            # P2-15：插件返回值类型非法直接按永久错误收口，避免无限重试。
-            result = telemetry_runner.TelemetryCollectResult.permanent_error(
-                f"插件返回值类型非法: {type(result).__name__}"
+    holder = build_holder(
+        f"telemetry:{settings.worker_id or 'cron'}",
+        execution_id,
+        int(candidate.get("attempts") or 0),
+    )
+    async with provider_slot(
+        int(provider.id),
+        max(1, int(getattr(provider, "max_concurrency", 20) or 20)),
+        holder,
+        timeout_seconds=float(settings.telemetry_async_timeout_seconds),
+        wait_seconds=0.0,
+    ) as acquired:
+        if not acquired:
+            # 不消耗 telemetry_attempts，带 jitter 顺延，避免单一拥塞底座长期
+            # 占满 LIMIT 50 候选窗口导致其他底座饥饿。
+            await _defer_without_attempt(
+                execution_id=execution_id,
+                project_id=project_id,
+                stage=stage,
+                domain_id=domain_id,
+                domain_code=domain_code,
+                expected_reclaim_count=int(candidate["reclaim_count"]),
+                expected_status=str(candidate["status"]),
             )
-    except TelemetryConfigError as exc:
-        # P2-8：证书/客户端配置类错误是永久性的，直接 FAILED，不再无意义重试。
-        result = telemetry_runner.TelemetryCollectResult.permanent_error(
-            f"{type(exc).__name__}: {exc}"[:2000]
-        )
-    except Exception as exc:
-        result = telemetry_runner.TelemetryCollectResult.retry_later(
-            f"{type(exc).__name__}: {exc}"[:2000]
-        )
+            return True
+        try:
+            result = await telemetry_runner.collect_turns_async(
+                provider,
+                _context_factory(snapshot),
+                timeout_seconds=float(settings.telemetry_async_timeout_seconds),
+            )
+            if not isinstance(result, telemetry_runner.TelemetryCollectResult):
+                # P2-15：插件返回值类型非法直接按永久错误收口，避免无限重试。
+                result = telemetry_runner.TelemetryCollectResult.permanent_error(
+                    f"插件返回值类型非法: {type(result).__name__}"
+                )
+        except TelemetryConfigError as exc:
+            # P2-8：证书/客户端配置类错误是永久性的，直接 FAILED，不再无意义重试。
+            result = telemetry_runner.TelemetryCollectResult.permanent_error(
+                f"{type(exc).__name__}: {exc}"[:2000]
+            )
+        except Exception as exc:
+            result = telemetry_runner.TelemetryCollectResult.retry_later(
+                f"{type(exc).__name__}: {exc}"[:2000]
+            )
     return await _commit_result(
         execution_id=execution_id,
         project_id=project_id,
@@ -470,25 +640,39 @@ async def _process_execution_snapshot(
 async def run_telemetry_backfill(
     limit: int | None = None, deadline: datetime | None = None
 ) -> int:
-    """扫描到期 PENDING/PARTIAL 记录并逐条回填；返回成功处理条数。"""
+    """扫描到期 PENDING/PARTIAL 记录并回填；返回成功处理条数。
+
+    ARCH-008：阶段 B 按 ``TELEMETRY_BACKFILL_CONCURRENCY``（默认 4）有界并发，
+    受 ``provider_slot`` 与锁截止时间双重保护，提升集中降级后的积压消化速度。
+    """
     batch = int(limit or settings.telemetry_backfill_batch_size)
     candidates = await _candidates(batch)
-    processed = 0
-    for candidate in candidates:
+    if not candidates:
+        return 0
+    concurrency = max(1, int(settings.telemetry_backfill_concurrency))
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def _one(candidate: dict[str, Any]) -> bool:
         # P2-1：单批必须在锁 TTL 内收敛，临近截止不再启动新条目，避免锁过期后并发重入。
         if deadline is not None and now() >= deadline:
             logger.warning(
                 "遥测回填达到锁安全窗口，剩余条目下个周期继续 execution=%s",
                 candidate.get("execution_id"),
             )
-            break
-        try:
-            if await process_execution(candidate):
-                processed += 1
-        except Exception:
-            logger.exception(
-                "遥测异步回填失败 execution=%s", candidate.get("execution_id")
-            )
+            return False
+        async with semaphore:
+            if deadline is not None and now() >= deadline:
+                return False
+            try:
+                return await process_execution(candidate)
+            except Exception:
+                logger.exception(
+                    "遥测异步回填失败 execution=%s", candidate.get("execution_id")
+                )
+                return False
+
+    results = await asyncio.gather(*(_one(item) for item in candidates))
+    processed = sum(1 for item in results if item)
     return processed
 
 

@@ -254,6 +254,7 @@ class PreHookStep(BaseModel):
 | `sync_timeout_seconds` | Float（默认 `3.0`） | 阶段 A 同步尝试最大等待秒数（绝不拖慢主执行） |
 | `async_retry_delays` | JSON（默认 `[5, 15, 45, 120]`） | 阶段 B 异步退避延迟秒数序列，决定最大重试次数 |
 | `collector_config` | JSON | `GENERIC_HTTP` 管线声明或定制插件参数字典 |
+| `max_concurrency` | Int（默认 `20`，`1–1000`） | 单底座跨环境共享遥测调用并发上限（演进详见 [`ARCH-008`](008-concurrency-governance-and-capacity.md)） |
 | `is_active` | Boolean | 停用后绑定环境自动跳过回填，不报错阻断评测 |
 
 **`Environment` 绑定关系**：
@@ -302,6 +303,8 @@ class PreHookStep(BaseModel):
    - 合并更新冷盘 `.json.zst`（调用 `trace_store.save_execution_trace(..., merge=True)` 按 `track_key` 整轨原子替换 `turns.{idx}.telemetry_tracks.{track_key}`，并深度合并根键 `telemetry`）必须在 `FOR UPDATE` 行锁下核对：
      1. **严禁覆盖**原 `TurnTrace` 的 `query`、`final_answer`、`tool_calls`、`generated_sql`、`raw_db_data`、`latency_ms`、`ttft_ms` 及 `ExecutionRecord.status`/`pass_flag`/`total_score`；仅按 `track_key` 幂等更新 `.json.zst` 对应轨道；
      2. 若期间该执行被 Worker 回收重跑（`reclaim_count` 递增或 `status == QUEUED`），立即丢弃过期回填结果（同 Worker 围栏思想）。
+5. **调用层并发保护与高并发演进（`ARCH-008`）**：
+   - 阶段 A 同步尝试、阶段 B 后台回填与手工重拉统一在遥测调用层通过 `provider_slot`（Valkey ZSET `slot:provider:{provider_id}`）受 `TelemetryProvider.max_concurrency` 保护，不在 Worker 抢占层持有；阶段 A 拿不到槽位降级 `PENDING`（含仅同步底座补拉闭环），阶段 B 跳过不递增 `telemetry_attempts` 并带抖动顺延重试，详见 [`ARCH-008`](008-concurrency-governance-and-capacity.md#34-provider-调用层槽位与阶段-ab-状态机闭环)。
 
 ### 4.4 前端 Trace 界面展示规范（多套调用链共存 + SQL/Cypher 多次执行与结果直视）
 

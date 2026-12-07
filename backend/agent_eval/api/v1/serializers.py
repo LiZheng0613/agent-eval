@@ -66,6 +66,9 @@ def env_to_out(env: Environment, *, reveal: bool = False) -> EnvironmentOut:
         fields["visibility"] = "SHARED"
     if fields.get("is_archived") is None:
         fields["is_archived"] = False
+    if fields.get("max_concurrency") is None:
+        # 存量行 / 测试桩可能未设置新字段：按服务端默认并发 10 序列化。
+        fields["max_concurrency"] = 10
     basic = env.basic_auth or {}
     basic_out = (
         BasicAuthOut(

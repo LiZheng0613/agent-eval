@@ -16,6 +16,7 @@ import asyncio
 import time
 import uuid
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from agent_eval.models.gold_query import FactResult
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase
 from agent_eval.models.workspace import Project
+from agent_eval.services.engine import executor as executor_module
 from agent_eval.services.engine import queue as queue_module
 from agent_eval.services.engine import scheduler as scheduler_module
 from agent_eval.services.engine.executor import (
@@ -480,16 +482,56 @@ async def test_fix4_slot_loss_yield_cancels_and_requeues_safely(
     monkeypatch.setattr(control_store, "acquire_concurrency_slot", _no_slot)
 
     cancelled = asyncio.Event()
+    started = asyncio.Event()
+    aborted_calls: list[int] = []
 
-    async def _fake_execute(self: Any, **kwargs: Any) -> int:
+    # R2-P2-1：不替换整个 ``CaseExecutor.execute``，而是仅桩掉其外部依赖，
+    # 让真实取消分支（yield_event 保护）参与执行，避免测试假通过。
+    async def _fake_adopt(self: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fake_load_context(_db: Any, _snapshot: Any, **_kwargs: Any):
+        return SimpleNamespace(env=SimpleNamespace(id=1, secret_values=()))
+
+    class _FakeAdapter:
+        def __init__(self, env: Any) -> None:
+            self.env = env
+            self.sensitive_values: frozenset[str] = frozenset()
+
+        async def aclose(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    async def _fake_bind(self: Any, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fake_run_single(
+        self: Any, _adapter: Any, _snapshot: Any, _execution_id: int, _progress: Any
+    ):
+        started.set()
         try:
             await asyncio.sleep(60)
         except asyncio.CancelledError:
             cancelled.set()
             raise
-        return int(kwargs["execution_id"])
+        return SimpleNamespace(records=[])
 
-    monkeypatch.setattr(queue_module.CaseExecutor, "execute", _fake_execute)
+    async def _track_abort(self: Any, **_kwargs: Any) -> None:
+        aborted_calls.append(1)
+        raise AssertionError("slot-loss YIELD 不得写 ABORTED")
+
+    monkeypatch.setattr(queue_module.CaseExecutor, "_adopt_execution", _fake_adopt)
+    monkeypatch.setattr(
+        executor_module, "load_execution_context", _fake_load_context
+    )
+    monkeypatch.setattr(executor_module, "TargetApiAdapter", _FakeAdapter)
+    monkeypatch.setattr(
+        queue_module.CaseExecutor, "_bind_environment", _fake_bind
+    )
+    monkeypatch.setattr(queue_module.CaseExecutor, "_run_single", _fake_run_single)
+    monkeypatch.setattr(queue_module.CaseExecutor, "_mark_aborted", _track_abort)
 
     async def _fake_snapshot(case_id: int) -> tuple[dict[str, Any], int]:
         return ({"case_type": "SINGLE", "query": f"yield-{case_id}"}, 1)
@@ -543,9 +585,11 @@ async def test_fix4_slot_loss_yield_cancels_and_requeues_safely(
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not cancelled.is_set():
             await asyncio.sleep(0.05)
+        assert started.is_set(), "真实执行器未进入执行阶段"
         assert cancelled.is_set(), "连续槽位丢失后未取消在途协程"
         await asyncio.wait_for(runner_task, timeout=5)
 
+        assert not aborted_calls, "slot-loss YIELD 不应调用 _mark_aborted"
         assert stats.get("slot_loss_events", 0) >= 1
         async with open_bypass_session() as db:
             row = await db.get(ExecutionRecord, execution_id)

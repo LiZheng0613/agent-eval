@@ -30,7 +30,12 @@ from agent_eval.core.event_bus import event_bus
 from agent_eval.core.logging import get_logger, setup_logging
 from agent_eval.db.rls import verify_rls_runtime_role
 from agent_eval.db.session import dispose_engine, engine
+from agent_eval.services.engine.capacity import (
+    capacity_pool_warning,
+    resolve_worker_capacity,
+)
 from agent_eval.services.engine.queue import WorkerRunner
+from agent_eval.services.storage.trace_store import shutdown_write_executor
 
 logger = get_logger(__name__)
 
@@ -54,18 +59,41 @@ def default_worker_id() -> str:
 async def main() -> int:
     setup_logging()
     worker_id = default_worker_id()
+    capacity = resolve_worker_capacity()
     runner = WorkerRunner(
         worker_id=worker_id,
         stage_filter=settings.worker_stage_filter,
-        max_concurrency=settings.worker_max_concurrency,
+        max_concurrency=capacity.effective_capacity,
+        effective_capacity=capacity.effective_capacity,
+        capacity_source=capacity.capacity_source,
+        memory_limit_mb=capacity.memory_limit_mb,
+        per_case_memory_mb=capacity.per_case_memory_mb,
+        db_pool_size=capacity.db_pool_size,
     )
     logger.info(
-        "Worker 启动 id=%s stage=%s concurrency=%d version=%s",
+        "Worker 启动 id=%s stage=%s concurrency=%d version=%s "
+        "effective_capacity=%d capacity_source=%s memory_limit_mb=%d "
+        "headroom_mb=%d per_case_memory_mb=%d fd_limit=%d "
+        "db_pool_size=%d db_max_overflow=%d trace_write_concurrency=%d "
+        "llm_judge_max_concurrency=%d",
         worker_id,
         runner.stage_filter,
         runner.max_concurrency,
         settings.app_version,
+        capacity.effective_capacity,
+        capacity.capacity_source,
+        capacity.memory_limit_mb,
+        settings.worker_memory_headroom_mb,
+        capacity.per_case_memory_mb,
+        capacity.fd_limit,
+        capacity.db_pool_size,
+        capacity.db_max_overflow,
+        settings.trace_write_concurrency,
+        settings.llm_judge_max_concurrency,
     )
+    pool_warning = capacity_pool_warning(capacity)
+    if pool_warning:
+        logger.warning(pool_warning)
 
     loop = asyncio.get_running_loop()
 
@@ -102,6 +130,7 @@ async def main() -> int:
     finally:
         await event_bus.stop()
         await control_store.close()
+        shutdown_write_executor()
         await dispose_engine()
 
 

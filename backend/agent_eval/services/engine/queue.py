@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, func, or_, select, true, tuple_, update
+from sqlalchemy import and_, case, exists, func, or_, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.cache import read_cache
@@ -743,28 +743,43 @@ async def _eligible_projects(
 
 
 async def _eligible_environments(
-    db: AsyncSession, project_ids: list[int], limit: int
-) -> set[int]:
-    if limit <= 0:
-        return set()
+    db: AsyncSession, project_ids: list[int]
+) -> dict[int, int]:
+    """返回有可用并发余量的环境：``env_id -> max_concurrency``（ARCH-008）。
+
+    DB 侧 ``RUNNING`` 数已达到环境自身 ``max_concurrency`` 的环境直接排除；
+    Redis 槽位预检在锁外再进行一次精确余量过滤。
+    """
+    if not project_ids:
+        return {}
+    env_rows = (
+        await db.execute(
+            select(Environment.id, Environment.max_concurrency).where(
+                Environment.project_id.in_(project_ids)
+            )
+        )
+    ).all()
+    if not env_rows:
+        return {}
+    env_limits = {
+        int(env_id): max(1, int(max_conc or 1)) for env_id, max_conc in env_rows
+    }
     rows = (
         await db.execute(
             select(ExecutionRecord.environment_id, func.count(ExecutionRecord.id))
             .where(
                 ExecutionRecord.status == ExecutionStatus.RUNNING.value,
-                ExecutionRecord.environment_id.is_not(None),
-                ExecutionRecord.project_id.in_(project_ids),
+                ExecutionRecord.environment_id.in_(list(env_limits)),
             )
             .group_by(ExecutionRecord.environment_id)
         )
     ).all()
     used = {int(env_id): int(count) for env_id, count in rows if env_id is not None}
-    env_ids = (
-        await db.execute(
-            select(Environment.id).where(Environment.project_id.in_(project_ids))
-        )
-    ).scalars().all()
-    return {int(env_id) for env_id in env_ids if used.get(int(env_id), 0) < limit}
+    return {
+        env_id: limit
+        for env_id, limit in env_limits.items()
+        if used.get(env_id, 0) < limit
+    }
 
 
 async def _release_holder_slots(
@@ -785,31 +800,149 @@ def _claim_candidates_stmt(
     *,
     per_project_cap: int,
     scan_limit: int,
+    project_order: dict[int, int] | None = None,
+    env_budget: dict[int, int] | None = None,
 ):
-    """构建 LATERAL 抢占候选查询（独立函数便于单测编译 SQL）。"""
+    """构建 LATERAL 抢占候选查询（独立函数便于单测编译 SQL）。
+
+    ARCH-008：先按 ``(project_id, environment_id)`` 计算环境级轮询序号
+    ``env_rn``，再在项目内按 ``env_rn/env_id/id`` 计算项目级轮询序号
+    ``project_rn``。外层先按 ``project_rn`` 排序，保证每一轮每个项目恰好贡献
+    一条候选（跨项目公平）；再按 ``env_rn`` 排序，保证项目内各环境交错，
+    互不队头阻塞。
+
+    R2-P1-1：当活跃项目数大于 ``scan_limit`` 时，仅靠 ``project_rn`` 仍会让
+    固定的一批低 ``env_id`` 项目长期占据窗口。``project_order`` 给出本批项目
+    轮转顺序（``claim_batch`` / Worker 每批推进游标），外层按 ``project_rn``
+    后立即按 ``proj_order`` 排序，使窗口逐批覆盖不同项目。
+
+    R2-P1-1（env_budget）：在 SQL 层直接按环境剩余额度截断 ``env_rn``，避免
+    Python 侧二次丢弃导致 ``LIMIT scan_limit`` 被低额度环境浪费；``None`` 表示
+    不限制（降级/无环境队列）。
+    """
     projects = (
         select(Project.id.label("pid"))
         .where(Project.id.in_(project_ids))
         .cte("claim_projects")
     )
-    per_project = (
+    ranked = (
         select(
             ExecutionRecord.id.label("id"),
             ExecutionRecord.project_id.label("pid"),
+            ExecutionRecord.environment_id.label("env_id"),
             ExecutionRecord.task_id.label("task_id"),
-            func.row_number().over(order_by=ExecutionRecord.id.asc()).label("rn"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    ExecutionRecord.project_id,
+                    ExecutionRecord.environment_id,
+                ),
+                order_by=ExecutionRecord.id.asc(),
+            )
+            .label("env_rn"),
         )
         .where(*filters, ExecutionRecord.project_id == projects.c.pid)
-        .order_by(ExecutionRecord.id.asc())
+        .correlate(projects)
+        .subquery("ranked_queue")
+    )
+    scoped = ranked
+    if env_budget:
+        budget = case(env_budget, value=ranked.c.env_id, else_=0)
+        scoped = (
+            select(
+                ranked.c.id,
+                ranked.c.pid,
+                ranked.c.env_id,
+                ranked.c.task_id,
+                ranked.c.env_rn,
+            )
+            .where(
+                or_(
+                    ranked.c.env_id.is_(None),
+                    ranked.c.env_rn <= budget,
+                )
+            )
+            .subquery("budgeted_queue")
+        )
+    order_column = None
+    if project_order:
+        order_column = case(
+            project_order,
+            value=scoped.c.pid,
+            else_=len(project_order),
+        ).label("proj_order")
+    per_project_columns: list[Any] = [
+        scoped.c.id,
+        scoped.c.pid,
+        scoped.c.env_id,
+        scoped.c.task_id,
+        scoped.c.env_rn,
+        func.row_number()
+        .over(
+            partition_by=scoped.c.pid,
+            order_by=(
+                scoped.c.env_rn.asc(),
+                scoped.c.env_id.asc().nulls_first(),
+                scoped.c.id.asc(),
+            ),
+        )
+        .label("project_rn"),
+    ]
+    if order_column is not None:
+        per_project_columns.append(order_column)
+    per_project = (
+        select(*per_project_columns)
+        .select_from(scoped)
+        .order_by(
+            scoped.c.env_rn.asc(),
+            scoped.c.env_id.asc().nulls_first(),
+            scoped.c.id.asc(),
+        )
         .limit(per_project_cap)
         .lateral("claim_queue")
     )
+    outer_order: list[Any] = [per_project.c.project_rn.asc()]
+    if order_column is not None:
+        outer_order.append(per_project.c.proj_order.asc())
+    outer_order.extend(
+        [
+            per_project.c.env_rn.asc(),
+            per_project.c.env_id.asc().nulls_first(),
+            per_project.c.id.asc(),
+        ]
+    )
     return (
-        select(per_project.c.id, per_project.c.pid, per_project.c.task_id, per_project.c.rn)
+        select(
+            per_project.c.id,
+            per_project.c.pid,
+            per_project.c.env_id,
+            per_project.c.task_id,
+            per_project.c.env_rn,
+            per_project.c.project_rn,
+        )
         .select_from(projects.join(per_project, true()))
-        .order_by(per_project.c.rn.asc(), per_project.c.id.asc())
+        .order_by(*outer_order)
         .limit(scan_limit)
     )
+
+
+#: R2-P1-1：跨批次项目轮转游标（按 Worker 隔离），保证 ``项目数 > scan_limit``
+#: 时窗口逐批滑动，而不是固定一批低 env_id 项目长期独占。
+_project_rotation_cursor: dict[str, int] = {}
+
+
+def _rotated_project_order(
+    project_ids: list[int], rotation_key: str
+) -> dict[int, int]:
+    """按游标旋转 ``sorted(project_ids)``，返回 ``pid -> 本批排序位次``。"""
+    ordered = sorted({int(pid) for pid in project_ids})
+    if not ordered:
+        return {}
+    cursor = _project_rotation_cursor.get(rotation_key, 0)
+    _project_rotation_cursor[rotation_key] = (cursor + 1) % len(ordered)
+    offset = cursor % len(ordered)
+    rotated = ordered[offset:] + ordered[:offset]
+    return {pid: index for index, pid in enumerate(rotated)}
 
 
 async def _claim_candidates(
@@ -819,14 +952,20 @@ async def _claim_candidates(
     *,
     per_project_cap: int,
     scan_limit: int,
-) -> list[tuple[int, int, int | None]]:
-    """按项目公平取候选：对每个有 QUEUED 用例的项目 LATERAL 取前 N 条（R2 FINAL-19）。
+    env_budget: dict[int, int] | None = None,
+    rotation_key: str = "_global",
+) -> list[tuple[int, int, int | None, int | None]]:
+    """按项目 + 环境公平取候选（ARCH-008）。
 
-    旧实现对全量 QUEUED 行做 ``row_number() over (partition by project_id)``，
-    10,000+ 排队行时每 2s 轮询都要全量排序分区；新查询借助部分索引
-    ``ix_exec_claim_queue_project`` 让每个项目只读 N 行，成本与队列总量无关。
-    返回 ``(execution_id, project_id, task_id)``，按跨项目轮询顺序排列。
+    返回 ``(execution_id, project_id, task_id, environment_id)``。当提供
+    ``env_budget`` 时，每个环境的候选行数不超过其当前可用余量，防止低并发
+    环境造成 ``QUEUED → RUNNING → QUEUED`` 的软抢占写放大；该约束已下推到
+    SQL，``LIMIT scan_limit`` 不再被无效行浪费。
+
+    ``rotation_key`` 用于跨批次项目轮转：同一 Worker 每调用一次推进一次游标，
+    在活跃项目数大于 ``scan_limit`` 时逐批覆盖不同项目子集。
     """
+    project_order = _rotated_project_order(project_ids, rotation_key)
     rows = (
         await db.execute(
             _claim_candidates_stmt(
@@ -834,22 +973,47 @@ async def _claim_candidates(
                 project_ids,
                 per_project_cap=per_project_cap,
                 scan_limit=scan_limit,
+                project_order=project_order,
+                env_budget=env_budget,
             )
         )
     ).all()
-    return [(int(row.id), int(row.pid), int(row.task_id) if row.task_id is not None else None) for row in rows]
+    result: list[tuple[int, int, int | None, int | None]] = []
+    env_counts: dict[int, int] = {}
+    for row in rows:
+        env_id = int(row.env_id) if row.env_id is not None else None
+        if env_id is not None and env_budget is not None:
+            budget = int(env_budget.get(env_id, 0))
+            if budget <= 0 or env_counts.get(env_id, 0) >= budget:
+                continue
+            env_counts[env_id] = env_counts.get(env_id, 0) + 1
+        result.append(
+            (
+                int(row.id),
+                int(row.pid),
+                int(row.task_id) if row.task_id is not None else None,
+                env_id,
+            )
+        )
+        if len(result) >= scan_limit:
+            break
+    return result
 
 
 async def _prefetch_aborting_tasks(task_ids: set[int]) -> set[int]:
-    """锁外批量预检任务控制位：返回已带终止意图（ABORTING/ABORTED）的任务 ID。"""
-    aborting: set[int] = set()
-    for task_id in task_ids:
-        if task_id in aborting:
-            continue
-        state = await control_store.get_state(task_id)
-        if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
-            aborting.add(task_id)
-    return aborting
+    """锁外批量预检任务控制位：返回已带终止意图（ABORTING/ABORTED）的任务 ID。
+
+    ARCH-008 P3-7：使用 ``control_store.get_states`` 一次 ``MGET`` 批量读取，
+    不再按 task_id 串行访问 Valkey。
+    """
+    if not task_ids:
+        return set()
+    states = await control_store.get_states(task_ids)
+    return {
+        task_id
+        for task_id, state in states.items()
+        if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}
+    }
 
 
 async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
@@ -916,13 +1080,13 @@ async def claim_batch(
         projects = await _eligible_projects(db, stage, task_ids)
         if not projects:
             return []
-        env_ids = await _eligible_environments(
-            db,
-            [pid for pid, _, _, _, _ in projects],
-            settings.environment_concurrency_limit,
+        env_limits = await _eligible_environments(
+            db, [pid for pid, _, _, _, _ in projects]
         )
+        env_ids = set(env_limits)
 
         # ---- ARCH-005 Fix-3：锁外只读预检槽位余量（零行锁、零无效 RUNNING 写入）----
+        # ARCH-008：环境槽位使用每个环境自身的 max_concurrency。
         precheck_degraded = False
         project_avail: dict[int, int] = {}
         filtered_projects: list[tuple[int, str, int, int | None, str | None]] = []
@@ -943,17 +1107,20 @@ async def claim_batch(
         project_ids = [pid for pid, _, _, _, _ in projects]
         domain_by_project = {pid: did for pid, _, _, did, _ in projects}
         code_by_project = {pid: code for pid, _, _, _, code in projects}
+        env_avail: dict[int, int] = {}
         if env_ids:
             available_env_ids: set[int] = set()
             for env_id in env_ids:
+                env_limit = int(env_limits.get(env_id, settings.environment_concurrency_limit))
                 avail = await control_store.available_concurrency_slots(
-                    "environment", env_id, settings.environment_concurrency_limit
+                    "environment", env_id, env_limit
                 )
                 if avail is None:
                     precheck_degraded = True
-                    avail = settings.environment_concurrency_limit
+                    avail = env_limit
                 if avail > 0:
                     available_env_ids.add(env_id)
+                    env_avail[env_id] = avail
             env_ids = available_env_ids
 
         filters = [
@@ -991,17 +1158,39 @@ async def claim_batch(
         else:
             filters.append(ExecutionRecord.environment_id.is_(None))
 
-        # 按项目公平抢占：每个活跃项目取前 N 条，跨项目轮询后再截断到 scan_limit。
-        # Fix-3：非降级时把锁定行数收敛到 min(limit, 可用槽位合计)+1 防空转。
-        if precheck_degraded:
-            per_project_cap = max(2, limit)
+        # 按项目 + 环境公平抢占：每个活跃项目的每个环境按行号轮询取候选，
+        # 再按各环境当前可用余量截断，避免低并发环境造成队头阻塞与写放大。
+        if not env_limits:
+            # 纯无环境队列：保持历史公式，避免改变既有单机/调试语义。
+            if precheck_degraded:
+                per_project_cap = max(2, limit)
+                scan_limit = max(limit * 4, 8)
+            else:
+                total_avail = max(1, sum(project_avail.values()))
+                per_project_cap = max(
+                    1, min(limit, max(project_avail.values(), default=1))
+                )
+                scan_limit = min(limit, total_avail) + 1
+            env_budget = None
+        elif precheck_degraded:
+            per_project_cap = max(2, limit * max(1, len(env_limits)))
             scan_limit = max(limit * 4, 8)
+            env_budget = dict(env_limits)
         else:
-            total_avail = max(1, sum(project_avail.values()))
-            per_project_cap = max(1, min(limit, max(project_avail.values(), default=1)))
-            scan_limit = min(limit, total_avail) + 1
+            total_project_avail = max(1, sum(project_avail.values()))
+            total_env_avail = sum(env_avail.values())
+            effective_avail = min(total_project_avail, total_env_avail + limit)
+            per_project_cap = max(1, min(limit * 4, effective_avail + 1))
+            scan_limit = min(limit, effective_avail) + 1
+            env_budget = dict(env_avail)
         candidates = await _claim_candidates(
-            db, filters, project_ids, per_project_cap=per_project_cap, scan_limit=scan_limit
+            db,
+            filters,
+            project_ids,
+            per_project_cap=per_project_cap,
+            scan_limit=scan_limit,
+            env_budget=env_budget,
+            rotation_key=f"worker:{worker_id}",
         )
         if not candidates:
             return []
@@ -1023,7 +1212,9 @@ async def claim_batch(
     # ---- 锁外：批量预检控制位（Redis IO 不进入行锁临界区）----
     aborting_tasks = await _prefetch_aborting_tasks(row_task_ids)
     eligible_ids = [
-        exec_id for exec_id, _, task_id in candidates if task_id not in aborting_tasks
+        exec_id
+        for exec_id, _, task_id, _ in candidates
+        if task_id not in aborting_tasks
     ]
     if not eligible_ids:
         return []
@@ -1071,9 +1262,11 @@ async def claim_batch(
         )
         await db.commit()
 
-    # FOR UPDATE 查询为了稳定加锁使用了 id 顺序；这里按窗口函数的跨项目
-    # 轮询顺序重排，保证单批 limit 不会再次退化为「先到项目吃满」。
-    poll_order = {exec_id: index for index, (exec_id, _, _) in enumerate(candidates)}
+    # FOR UPDATE 查询为了稳定加锁使用了 id 顺序；这里按窗口函数的跨项目/环境
+    # 轮询顺序重排，保证单批 limit 不会再次退化为「先到项目/环境吃满」。
+    poll_order = {
+        exec_id: index for index, (exec_id, _, _, _) in enumerate(candidates)
+    }
     rows.sort(key=lambda row: poll_order.get(int(row.id), len(poll_order)))
 
     # ---- 锁外：申请 Redis 并发槽位；失败或超出 limit 的行回滚为 QUEUED ----
@@ -1095,6 +1288,11 @@ async def claim_batch(
             (max_conc for p, _, max_conc, _, _ in projects if p == pid), 1
         )
         task_limit = int(task_limits.get(task_id, 0)) if task_id is not None else 0
+        env_limit = (
+            int(env_limits.get(env_id, settings.environment_concurrency_limit))
+            if env_id is not None
+            else settings.environment_concurrency_limit
+        )
         holder = f"{worker_id}:{exec_id}"
         if not await control_store.acquire_concurrency_slot(
             "project",
@@ -1109,7 +1307,7 @@ async def claim_batch(
         if env_id is not None and not await control_store.acquire_concurrency_slot(
             "environment",
             env_id,
-            settings.environment_concurrency_limit,
+            env_limit,
             settings.concurrency_slot_ttl_seconds,
             holder,
         ):
@@ -1148,7 +1346,7 @@ async def claim_batch(
                 domain_id=domain_by_project.get(pid),
                 domain_code=code_by_project.get(pid),
                 project_limit=project_limit,
-                environment_limit=settings.environment_concurrency_limit,
+                environment_limit=env_limit,
                 task_limit=task_limit,
                 reclaim_count=int(row.reclaim_count or 0),
                 enable_self_check=task_self_check.get(task_id, False)
@@ -1206,6 +1404,40 @@ async def renew_lease(
         )
         await db.commit()
         return bool(result.rowcount)
+
+
+async def renew_leases_batch(
+    worker_id: str, items: list[tuple[int, int]]
+) -> set[int]:
+    """Worker 级批量续租（ARCH-008 §3.3）。
+
+    单条 SQL 按 ``(id, reclaim_count)`` 围栏批量更新本 Worker 全部在途用例的
+    ``lease_until``，并返回实际续租成功的执行 id 集合。未命中的 id 表示租约
+    已被回收 / 任务已终止 / 代际已变化，调用方必须立即取消对应在途协程，
+    保留与单条 :func:`renew_lease` 100% 一致的 fencing 语义。
+    """
+    if not items:
+        return set()
+    pairs = [(int(exec_id), int(reclaim)) for exec_id, reclaim in items]
+    async with open_bypass_session() as db:
+        result = await db.execute(
+            update(ExecutionRecord)
+            .where(
+                tuple_(
+                    ExecutionRecord.id, ExecutionRecord.reclaim_count
+                ).in_(pairs),
+                ExecutionRecord.status == ExecutionStatus.RUNNING.value,
+                ExecutionRecord.claimed_by_worker_id == worker_id,
+            )
+            .values(
+                lease_until=now()
+                + timedelta(seconds=max(5, settings.case_lease_seconds))
+            )
+            .returning(ExecutionRecord.id)
+        )
+        renewed = {int(row[0]) for row in result.all()}
+        await db.commit()
+        return renewed
 
 
 async def release_slots(claim: ClaimedCase, worker_id: str) -> None:
@@ -1347,7 +1579,12 @@ async def _acquire_task_qps_token(task_id: int | None) -> bool:
 
 
 async def _run_claimed_case(
-    claim: ClaimedCase, worker_id: str, stats: dict[str, int] | None = None
+    claim: ClaimedCase,
+    worker_id: str,
+    stats: dict[str, int] | None = None,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    runner: WorkerRunner | None = None,
 ) -> None:
     """执行单条已抢占用例（绑定 worker/task/execution 日志上下文）。"""
     with log_context(
@@ -1355,11 +1592,22 @@ async def _run_claimed_case(
         task_id=claim.task_id,
         execution_id=claim.id,
     ):
-        await _run_claimed_case_inner(claim, worker_id, stats)
+        await _run_claimed_case_inner(
+            claim,
+            worker_id,
+            stats,
+            cancel_event=cancel_event,
+            runner=runner,
+        )
 
 
 async def _run_claimed_case_inner(
-    claim: ClaimedCase, worker_id: str, stats: dict[str, int] | None = None
+    claim: ClaimedCase,
+    worker_id: str,
+    stats: dict[str, int] | None = None,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    runner: WorkerRunner | None = None,
 ) -> None:
     """执行单条已抢占用例：续租、硬超时、自动重试与终态收口。
 
@@ -1381,18 +1629,25 @@ async def _run_claimed_case_inner(
 
     def _cancel_exec(reason: str) -> None:
         nonlocal cancel_reason
-        if exec_task is not None and not exec_task.done() and cancel_reason is None:
-            cancel_reason = reason
-            logger.warning(
-                "取消在途用例执行 exec=%s worker=%s reason=%s", claim.id, worker_id, reason
-            )
+        if cancel_reason is not None:
+            return
+        if exec_task is not None and exec_task.done():
+            # ARCH-008 P1-2：终态已提交 / 执行协程已收口后不得再注入取消，
+            # 否则执行器会把晚到的 CancelledError 当作人工终止处理。
+            return
+        cancel_reason = reason
+        logger.warning(
+            "取消在途用例执行 exec=%s worker=%s reason=%s", claim.id, worker_id, reason
+        )
+        if exec_task is not None:
             exec_task.cancel()
 
     async def _renew_loop() -> None:
+        # ARCH-008：数据库租约续期与任务终止态轮询已上移到 WorkerRunner 的
+        # 进程级控制面（批量续租 + 去重 task_id 轮询）；这里只保留并发槽位续期，
+        # 让 200+ 在途用例的常驻 DB 开销不再随并发线性增长。
         interval = max(1.0, float(settings.case_lease_renew_seconds))
-        control_interval = min(ABORT_POLL_SECONDS, interval)
         holder = f"{worker_id}:{claim.id}"
-        last_renew = time.monotonic()
         slot_lost_streak = 0
 
         async def _renew_scope(scope: str, key: int, limit: int) -> bool:
@@ -1416,38 +1671,11 @@ async def _run_claimed_case_inner(
 
         while not stop_renew.is_set():
             try:
-                await asyncio.wait_for(stop_renew.wait(), timeout=control_interval)
+                await asyncio.wait_for(stop_renew.wait(), timeout=interval)
                 return
             except TimeoutError:
                 pass
             try:
-                if claim.task_id is not None and not await _task_still_active(
-                    claim.task_id
-                ):
-                    # 任务已终止（控制位 ABORTING/ABORTED 或 DB 状态已非 RUNNING）：
-                    # 立即取消在途执行，不再等待下一次 15s 续租。
-                    logger.warning(
-                        "任务已终止，取消在途用例执行 exec=%s task=%s",
-                        claim.id,
-                        claim.task_id,
-                    )
-                    _cancel_exec("task_aborted")
-                    return
-                if time.monotonic() - last_renew < interval:
-                    continue
-                last_renew = time.monotonic()
-                if not await renew_lease(
-                    claim.id, worker_id, claim.reclaim_count
-                ):
-                    # 续租失败 = 租约已被回收 / 任务已终止：继续执行只会产生脑裂写入，
-                    # 必须立即取消在途执行协程，由围栏丢弃其晚到的结果。
-                    logger.warning(
-                        "用例租约续期失败（可能已被回收），取消在途执行 exec=%s worker=%s",
-                        claim.id,
-                        worker_id,
-                    )
-                    _cancel_exec("lease_renew_failed")
-                    return
                 # 并发槽位与数据库租约同步续期：长耗时用例不会跑过槽位 TTL；
                 # 进程崩溃后成员按 score 过期，由下一次抢占自动剪除。
                 # ARCH-005 Fix-4：ControlStoreError 视为瞬断容忍；仅「可达但连续
@@ -1514,6 +1742,16 @@ async def _run_claimed_case_inner(
 
 
     renew_task = asyncio.create_task(_renew_loop())
+    cancel_event = cancel_event or asyncio.Event()
+
+    async def _cancel_watch() -> None:
+        await cancel_event.wait()
+        reason = (
+            runner.cancel_reason(claim.id) if runner is not None else "task_aborted"
+        )
+        _cancel_exec(reason)
+
+    cancel_task = asyncio.create_task(_cancel_watch())
     with project_context(
         claim.project_id,
         claim.project_stage,
@@ -1544,8 +1782,14 @@ async def _run_claimed_case_inner(
                         expected_reclaim_count=claim.reclaim_count,
                         # P1-03：任务级自检开关在队列路径同样生效
                         enable_self_check=claim.enable_self_check,
+                        # R2-P2-1：区分 slot-loss 让回与真实终止，避免执行器
+                        # 抢先写 ABORTED 导致回滚 QUEUED 失效。
+                        yield_event=yield_for_slot_loss,
                     )
                 )
+                if cancel_reason is not None:
+                    # 抢占到创建执行协程之间已收到终止/续租失败信号：立即取消。
+                    exec_task.cancel()
                 done, _ = await asyncio.wait(
                     {exec_task},
                     timeout=max(1, int(settings.case_hard_timeout_seconds)),
@@ -1609,7 +1853,10 @@ async def _run_claimed_case_inner(
         finally:
             stop_renew.set()
             renew_task.cancel()
-            await asyncio.gather(renew_task, return_exceptions=True)
+            cancel_task.cancel()
+            await asyncio.gather(
+                renew_task, cancel_task, return_exceptions=True
+            )
             await release_slots(claim, worker_id)
             current_project_id_var.reset(token)
 
@@ -2009,6 +2256,11 @@ class WorkerRunner:
         max_concurrency: int | None = None,
         task_ids: list[int] | None = None,
         register: bool = True,
+        effective_capacity: int | None = None,
+        capacity_source: str | None = None,
+        memory_limit_mb: int | None = None,
+        per_case_memory_mb: int | None = None,
+        db_pool_size: int | None = None,
     ) -> None:
         self.worker_id = worker_id or settings.worker_id or (
             f"worker-{uuid.uuid4().hex[:12]}"
@@ -2016,12 +2268,34 @@ class WorkerRunner:
         self.stage_filter = _stage_for_filter(
             stage_filter or settings.worker_stage_filter
         )
-        self.max_concurrency = max(
-            1, int(max_concurrency or settings.worker_max_concurrency)
+        capacity = (
+            effective_capacity
+            or max_concurrency
+            or settings.worker_fallback_concurrency
         )
+        # P3-2：构造器必须再次以配置硬上限封顶，避免公开 API 被传入超大值绕过
+        # 生产入口（worker_main）的封顶逻辑。
+        self.hard_max_concurrency = max(1, int(settings.worker_max_concurrency))
+        self.max_concurrency = max(
+            1, min(int(capacity), self.hard_max_concurrency)
+        )
+        self.capacity_source = capacity_source or "fixed"
+        self.memory_limit_mb = (
+            int(memory_limit_mb)
+            if memory_limit_mb is not None
+            else self._detect_memory_limit_mb()
+        )
+        self.per_case_memory_mb = int(
+            per_case_memory_mb or settings.worker_per_case_memory_mb
+        )
+        self.db_pool_size = int(db_pool_size or settings.postgres_pool_size)
         self.task_ids = list(task_ids) if task_ids else None
         self.register = register
         self._in_flight: dict[int, asyncio.Task[None]] = {}
+        self._claims: dict[int, ClaimedCase] = {}
+        self._cancel_events: dict[int, asyncio.Event] = {}
+        self._cancel_reasons: dict[int, str] = {}
+        self._control_task: asyncio.Task[None] | None = None
         self._drain = asyncio.Event()
         self._drain_reason = "stop"
         self._stopped = False
@@ -2034,6 +2308,17 @@ class WorkerRunner:
             "slot_loss_events": 0,
         }
         self.exit_code: int | None = None
+
+    @staticmethod
+    def _detect_memory_limit_mb() -> int:
+        """尽力读取 cgroup 内存上限（MB）；读不到返回 0（观测用途，不阻断启动）。"""
+        try:
+            from agent_eval.services.engine.capacity import detect_cgroup_memory_limit_mb
+
+            detected = detect_cgroup_memory_limit_mb()
+        except Exception:
+            return 0
+        return int(detected[0] or 0)
 
     # -- 生命周期 ------------------------------------------------------ #
     def request_drain(self, reason: str = "stop") -> None:
@@ -2063,7 +2348,122 @@ class WorkerRunner:
     def in_flight(self) -> int:
         return len(self._in_flight)
 
+    def signal_cancel(self, execution_id: int, reason: str) -> None:
+        """向单条在途用例发出取消信号（控制面批量轮询 / 批量续租失败共用）。"""
+        handle = self._in_flight.get(execution_id)
+        if handle is not None and handle.done():
+            # ARCH-008 P1-2：用例协程已结束（含终态已提交后的收尾窗口）时不再投递
+            # 取消信号，避免取消竞态覆盖已落库终态。
+            return
+        event = self._cancel_events.get(execution_id)
+        if event is None or event.is_set():
+            return
+        self._cancel_reasons[execution_id] = reason
+        event.set()
+
+    def _forget_claim(self, execution_id: int) -> None:
+        self._in_flight.pop(execution_id, None)
+        self._claims.pop(execution_id, None)
+        self._cancel_events.pop(execution_id, None)
+        self._cancel_reasons.pop(execution_id, None)
+
+    def cancel_reason(self, execution_id: int) -> str:
+        return self._cancel_reasons.get(execution_id, "task_aborted")
+
+    async def _poll_task_control(self) -> None:
+        """按去重 ``task_id`` 批量复核任务终止态（ARCH-008 §4.4）。
+
+        先查 Valkey 控制位，再对剩余活跃任务用单条
+        ``SELECT id, status, control_state FROM batch_task WHERE id = ANY(...)``
+        复核；命中终止态时只取消该任务名下的在途协程。
+        """
+        task_ids = {
+            int(claim.task_id)
+            for claim in list(self._claims.values())
+            if claim.task_id is not None
+        }
+        if not task_ids:
+            return
+        inactive = await _prefetch_aborting_tasks(task_ids)
+        remaining = task_ids - inactive
+        if remaining:
+            async with open_bypass_session() as db:
+                rows = (
+                    await db.execute(
+                        select(
+                            BatchTask.id,
+                            BatchTask.status,
+                            BatchTask.control_state,
+                        ).where(BatchTask.id.in_(remaining))
+                    )
+                ).all()
+            for task_id, status, control in rows:
+                if str(status) != TaskStatus.RUNNING.value or str(
+                    control or ""
+                ) in {
+                    ControlState.ABORTING.value,
+                    ControlState.ABORTED.value,
+                }:
+                    inactive.add(int(task_id))
+            # 已消失的任务同样视为终止。
+            inactive |= remaining - {int(row[0]) for row in rows}
+        if not inactive:
+            return
+        for claim in list(self._claims.values()):
+            if claim.task_id in inactive:
+                logger.warning(
+                    "任务已终止，取消在途用例执行 exec=%s task=%s",
+                    claim.id,
+                    claim.task_id,
+                )
+                self.signal_cancel(claim.id, "task_aborted")
+
+    async def _renew_claims_batch(self) -> None:
+        """批量续租本 Worker 全部在途用例；未命中的执行立即取消（围栏语义）。"""
+        claims = list(self._claims.values())
+        if not claims:
+            return
+        items = [(claim.id, int(claim.reclaim_count or 0)) for claim in claims]
+        renewed = await renew_leases_batch(self.worker_id, items)
+        for claim in claims:
+            if claim.id not in renewed:
+                logger.warning(
+                    "用例租约批量续期失败（可能已被回收），取消在途执行 exec=%s worker=%s",
+                    claim.id,
+                    self.worker_id,
+                )
+                self.signal_cancel(claim.id, "lease_renew_failed")
+
+    async def _control_poll_loop(self) -> None:
+        """进程级控制面：2s 去重终止态轮询 + 15s 批量续租。"""
+        poll_interval = max(0.5, float(ABORT_POLL_SECONDS))
+        renew_interval = max(1.0, float(settings.case_lease_renew_seconds))
+        last_renew = time.monotonic()
+        while not self._stopped:
+            try:
+                if self._claims:
+                    await self._poll_task_control()
+                    if time.monotonic() - last_renew >= renew_interval:
+                        last_renew = time.monotonic()
+                        await self._renew_claims_batch()
+            except Exception:
+                logger.exception("Worker 控制面轮询异常 worker=%s", self.worker_id)
+            event = getattr(self, "_stopped_event", None)
+            if event is None:
+                await asyncio.sleep(poll_interval)
+                continue
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(event.wait(), timeout=poll_interval)
+
     def _registry_payload(self, status: str) -> dict[str, Any]:
+        try:
+            from agent_eval.services.storage.trace_store import (
+                trace_write_metrics,
+            )
+
+            trace_metrics = trace_write_metrics()
+        except Exception:
+            trace_metrics = {"inflight": 0, "wait_ms_avg": 0.0, "total": 0}
         return {
             "status": status,
             "stage": self.stage_filter,
@@ -2076,6 +2476,19 @@ class WorkerRunner:
             "claim_rollback_total": self._claim_stats["claim_rollback_total"],
             "reclaim_takeover_total": self._claim_stats["reclaim_takeover_total"],
             "slot_loss_events": self._claim_stats["slot_loss_events"],
+            # ARCH-008：容量推导与 Trace 写入实时观测。
+            "max_concurrency": self.hard_max_concurrency,
+            "effective_capacity": self.max_concurrency,
+            "capacity_source": self.capacity_source,
+            "memory_limit_mb": self.memory_limit_mb,
+            "per_case_memory_mb": self.per_case_memory_mb,
+            "db_pool_size": self.db_pool_size,
+            "trace_write_concurrency": int(settings.trace_write_concurrency),
+            "trace_write_inflight": int(trace_metrics.get("inflight") or 0),
+            "trace_write_wait_ms_avg": float(
+                trace_metrics.get("wait_ms_avg") or 0.0
+            ),
+            "trace_write_total": int(trace_metrics.get("total") or 0),
         }
 
     async def _heartbeat_loop(self) -> None:
@@ -2108,6 +2521,7 @@ class WorkerRunner:
                 settings.worker_heartbeat_ttl_seconds,
             )
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        self._control_task = asyncio.create_task(self._control_poll_loop())
         try:
             while True:
                 if self._stopped or (self._drain.is_set() and not self._in_flight):
@@ -2134,12 +2548,21 @@ class WorkerRunner:
                         stats=self._claim_stats,
                     )
                 for claim in claims:
+                    cancel_event = asyncio.Event()
+                    self._cancel_events[claim.id] = cancel_event
+                    self._claims[claim.id] = claim
                     task = asyncio.create_task(
-                        _run_claimed_case(claim, self.worker_id, self._claim_stats)
+                        _run_claimed_case(
+                            claim,
+                            self.worker_id,
+                            self._claim_stats,
+                            cancel_event=cancel_event,
+                            runner=self,
+                        )
                     )
                     self._in_flight[claim.id] = task
                     task.add_done_callback(
-                        lambda _t, exec_id=claim.id: self._in_flight.pop(exec_id, None)
+                        lambda _t, exec_id=claim.id: self._forget_claim(exec_id)
                     )
                 if claims:
                     await asyncio.sleep(0)
@@ -2168,6 +2591,9 @@ class WorkerRunner:
                 await asyncio.gather(*self._in_flight.values(), return_exceptions=True)
         finally:
             self._stopped = True
+            if self._control_task is not None:
+                self._control_task.cancel()
+                await asyncio.gather(self._control_task, return_exceptions=True)
             if self._heartbeat_task is not None:
                 self._heartbeat_task.cancel()
                 await asyncio.gather(self._heartbeat_task, return_exceptions=True)

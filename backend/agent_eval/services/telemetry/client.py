@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from agent_eval.core.config import settings
 from agent_eval.core.crypto import decrypt_value
 from agent_eval.core.net_guard import assert_url_allowed, assert_url_syntax
 
@@ -134,7 +135,12 @@ async def managed_client(
             timeout=timeout,
             verify=verify,
             follow_redirects=False,
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            limits=httpx.Limits(
+                max_connections=max(1, int(settings.telemetry_client_max_connections)),
+                max_keepalive_connections=min(
+                    10, max(1, int(settings.telemetry_client_max_connections))
+                ),
+            ),
         )
         try:
             yield client
