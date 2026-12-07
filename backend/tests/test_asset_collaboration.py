@@ -382,10 +382,9 @@ async def test_upstream_masking_sync_impact_and_soft_deprecate(world: dict) -> N
             # 恢复以便其他用例复用
             row.deprecated_at = None
             await db.commit()
-        # DOMAIN → PLATFORM：QA 维护者（本域维护者）发起 → 仅申请；超管执行 → 平台副本且密钥剥离
+        # DOMAIN → PLATFORM：非超管直办 403（应走 /approvals）；超管执行 → 平台副本且密钥剥离
         resp = await client.post(f"/models/{world['domain_model']}/promote-platform", headers=qa_maint)
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["status"] == "REQUESTED"
+        assert resp.status_code == 403, resp.text
         admin = await _login(client, settings.admin_username)
         resp = await client.post(f"/models/{world['domain_model']}/promote-platform", headers={**admin, "X-Project-Id": str(world["qa_id"])})
         assert resp.status_code == 200, resp.text

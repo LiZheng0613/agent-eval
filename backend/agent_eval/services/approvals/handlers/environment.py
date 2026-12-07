@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser, ProjectInfo
-from agent_eval.core.exceptions import NotFoundError, ValidationError
+from agent_eval.core.exceptions import ForbiddenError, NotFoundError, ValidationError
+from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.models.enums import ApprovalKind
 from agent_eval.models.environment import Environment, EnvironmentVariable
+from agent_eval.models.workspace import Project
 from agent_eval.services.approvals.handlers.base import (
     ApprovalDraft,
     ApprovalHandler,
@@ -42,10 +44,18 @@ class EnvironmentHandler(ApprovalHandler):
             raise NotFoundError("环境不存在")
         if int(env.project_id) != int(project.id):
             raise ValidationError("仅可申请将本项目环境转为共享")
+        if env.owner_user_id is None or int(env.owner_user_id) != int(user.id):
+            raise ForbiddenError("只能申请将自己的 PERSONAL 环境转为项目共享")
         if (env.visibility or "SHARED").upper() != "PERSONAL":
             raise ValidationError("仅 PERSONAL 个人环境可以申请转为项目共享")
         if env.is_archived:
             raise ValidationError("已归档环境不能转共享")
+        project_row = await db.get(Project, int(project.id))
+        perms, _ = await compute_project_permissions(db, user, project_row)
+        if "environment:write" not in perms:
+            raise ForbiddenError("申请环境转共享需要 environment:write 权限")
+        if "env:manage_shared" in perms:
+            raise ValidationError("你已具备共享环境管理权限，请直接编辑切换可见性")
         variables = (
             await db.execute(
                 select(EnvironmentVariable).where(

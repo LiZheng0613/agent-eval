@@ -35,6 +35,7 @@ const confirm = useConfirm()
 
 const providers = ref<TelemetryProvider[]>([])
 const providerTypes = ref<TelemetryProviderType[]>([])
+const pendingProviderIds = ref<Record<number, boolean>>({})
 const loading = ref(false)
 const saving = ref(false)
 const probingId = ref<number | null>(null)
@@ -77,6 +78,24 @@ function providerTypeName(code: string): string {
   return providerTypes.value.find((item) => item.provider_type === code)?.display_name ?? code
 }
 
+async function loadPendingMap(): Promise<void> {
+  if (!providers.value.length) {
+    pendingProviderIds.value = {}
+    return
+  }
+  try {
+    const data = await api.approvals.pendingMap(
+      'telemetry_provider',
+      providers.value.map((item) => item.id),
+    )
+    const next: Record<number, boolean> = {}
+    for (const key of Object.keys(data.items)) next[Number(key)] = true
+    pendingProviderIds.value = next
+  } catch {
+    pendingProviderIds.value = {}
+  }
+}
+
 async function load(): Promise<void> {
   loading.value = true
   try {
@@ -86,6 +105,7 @@ async function load(): Promise<void> {
     ])
     providers.value = page.items
     providerTypes.value = types
+    await loadPendingMap()
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -302,6 +322,16 @@ async function syncUpstream(provider: TelemetryProvider): Promise<void> {
 }
 
 async function publishDomain(provider: TelemetryProvider): Promise<void> {
+  if (
+    !(await confirm({
+      title: '共享给当前业务域',
+      message: `确认将底座「${provider.name}」直接发布为业务域共享底座？`,
+      detail: '覆盖更新会保留目标既有 auth_config；缺密且未确认免鉴权时默认停用。',
+      confirmText: '确认发布',
+    }))
+  ) {
+    return
+  }
   try {
     await onboardingApi.assets.publish('telemetry-providers', provider.id, false)
     toast.success('已发布为业务域共享底座')
@@ -312,15 +342,36 @@ async function publishDomain(provider: TelemetryProvider): Promise<void> {
 }
 
 async function requestPublish(provider: TelemetryProvider): Promise<void> {
+  if (
+    !(await confirm({
+      title: '申请共享至业务域',
+      message: `确认提交底座「${provider.name}」的业务域共享申请？`,
+      detail: '审批通过前不会改变线上共享底座，可在审批中心撤回。',
+      confirmText: '提交申请',
+    }))
+  ) {
+    return
+  }
   try {
     await onboardingApi.assets.requestPublish('telemetry-providers', provider.id)
     toast.success('已提交发布至业务域的审批申请')
+    await loadPendingMap()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
 }
 
 async function promotePlatform(provider: TelemetryProvider): Promise<void> {
+  if (
+    !(await confirm({
+      title: '提升至全平台共享',
+      message: `确认将底座「${provider.name}」提升为全平台共享底座？`,
+      detail: '仅系统管理员可执行；源鉴权配置会被剥离，缺密时默认停用。',
+      confirmText: '确认提升',
+    }))
+  ) {
+    return
+  }
   try {
     await onboardingApi.assets.promotePlatform('telemetry-providers', provider.id)
     toast.success('已晋升为平台共享底座')
@@ -402,7 +453,14 @@ function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
     })
   }
   if (canWrite.value && provider.scope_type === 'STAGE') {
-    if (canManageDomain.value) {
+    if (pendingProviderIds.value[provider.id]) {
+      items.push({
+        key: 'pending',
+        label: '审批中（不可重复申请）',
+        disabled: true,
+        onSelect: () => undefined,
+      })
+    } else if (canManageDomain.value) {
       shareItems.push({
         key: 'publish',
         label: '共享给当前业务域',
@@ -413,16 +471,16 @@ function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
       shareItems.push({
         key: 'request-publish',
         label: '申请共享至业务域',
-        title: '通知业务域负责人审核并采纳为域共享底座',
+        title: '提交业务域共享审批，由域维护者审核',
         onSelect: () => void requestPublish(provider),
       })
     }
   }
-  if (auth.isAdmin && provider.scope_type !== 'PLATFORM') {
+  if (auth.isAdmin && provider.scope_type === 'DOMAIN') {
     shareItems.push({
       key: 'promote',
       label: '共享给全平台',
-      title: '提升为全平台通用共享底座',
+      title: '仅系统管理员可将 DOMAIN 底座提升为平台共享',
       onSelect: () => void promotePlatform(provider),
     })
   }

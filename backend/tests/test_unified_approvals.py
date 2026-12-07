@@ -8,8 +8,16 @@ from typing import Any
 import httpx
 import pytest
 from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import DBAPIError
 
-from agent_eval.core.context import CurrentUser, ProjectInfo
+from agent_eval.core.context import (
+    CurrentUser,
+    ProjectInfo,
+    can_write_domain_var,
+    current_domain_id_var,
+    current_project_id_var,
+    current_user_id_var,
+)
 from agent_eval.core.crypto import decrypt_value, encrypt_value
 from agent_eval.core.exceptions import ConflictError, ForbiddenError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
@@ -177,6 +185,9 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
             ).ReviewAction(break_glass=True),
         )
         assert result["status"] == "APPROVED"
+        # P2-17：已终态审批单不可重复决策（409），而非静默成功。
+        with pytest.raises(ConflictError):
+            await svc.approve(approval_id, user=admin)
         async with open_bypass_session() as db:
             member = await db.scalar(
                 select(ProjectMember.id).where(
@@ -305,6 +316,125 @@ async def test_asset_publish_stale_and_secret_preserved() -> None:
             await db.commit()
 
 
+async def test_withdraw_notification_inherits_submitted_scope_and_has_recipients() -> None:
+    """P2-05：approval.withdrawn 按 kind 继承提交通知的 PROJECT 作用域，必须有接收人。"""
+    from agent_eval.models.notification import NotificationDelivery, NotificationEvent
+
+    admin = await _admin()
+    dev_info = await _project_info(DEV_CODE)
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        row = ApprovalRequest(
+            kind="JOIN_PROJECT",
+            category="ACCESS",
+            status="PENDING",
+            target_scope="PROJECT",
+            source_project_id=dev_info.id,
+            target_project_id=dev_info.id,
+            resource_type="project_member",
+            requested_by_id=admin.id,
+            requested_by_name=admin.username,
+            title="撤回通知接收人回归",
+            dedupe_key=f"WITHDRAW-NOTIFY:{suffix}",
+        )
+        db.add(row)
+        await db.commit()
+        approval_id = int(row.id)
+    event_id: int | None = None
+    try:
+        await ApprovalService().withdraw(approval_id, user=admin)
+        async with open_bypass_session() as db:
+            event = (
+                await db.execute(
+                    select(NotificationEvent).where(
+                        NotificationEvent.event_type == "approval.withdrawn",
+                        NotificationEvent.resource_id == str(approval_id),
+                    )
+                )
+            ).scalars().first()
+            assert event is not None and event.project_id == dev_info.id
+            event_id = int(event.id)
+            deliveries = (
+                await db.execute(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.event_id == event_id
+                    )
+                )
+            ).scalars().all()
+            assert deliveries, "撤回通知必须有接收人"
+    finally:
+        async with open_bypass_session() as db:
+            if event_id is not None:
+                await db.execute(
+                    delete(NotificationDelivery).where(
+                        NotificationDelivery.event_id == event_id
+                    )
+                )
+                await db.execute(
+                    delete(NotificationEvent).where(NotificationEvent.id == event_id)
+                )
+            await db.execute(
+                delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+            )
+            await db.commit()
+
+
+async def test_asset_resubmit_refreshes_stale_snapshot_and_can_approve() -> None:
+    admin = await _admin()
+    qa_lead = await _qa_lead()
+    dev_info = await _project_info(DEV_CODE)
+    suffix = uuid.uuid4().hex[:8]
+    key = f"ARCH009-RESUBMIT-{suffix}"
+    async with open_bypass_session() as db:
+        source = Caliber(
+            key=key,
+            name="ARCH009 重提口径",
+            definition="v1",
+            project_id=dev_info.id,
+            domain_id=None,
+        )
+        db.add(source)
+        await db.commit()
+        source_id = int(source.id)
+    svc = ApprovalService()
+    try:
+        rows = await svc.submit(
+            kind="ASSET_PUBLISH",
+            payload={"resource_type": "caliber", "resource_id": source_id},
+            user=admin,
+            project=dev_info,
+        )
+        approval_id = int(rows[0].id)
+        old_hash = rows[0].source_hash
+        async with open_bypass_session() as db:
+            row = await db.get(Caliber, source_id)
+            row.definition = "v2-after-stale"
+            await db.commit()
+        with pytest.raises(ConflictError):
+            await svc.approve(approval_id, user=qa_lead)
+        detail = await svc.resubmit(approval_id, user=admin)
+        assert detail["status"] == "PENDING"
+        assert detail["source_version"] == 1
+        async with open_bypass_session() as db:
+            refreshed = await db.get(ApprovalRequest, approval_id)
+            assert refreshed is not None and refreshed.source_hash != old_hash
+            assert refreshed.detail_json["source_preview"]["definition"] == "v2-after-stale"
+        approved = await svc.approve(approval_id, user=qa_lead)
+        assert approved["status"] == "APPROVED"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ApprovalRequest).where(ApprovalRequest.resource_id == source_id)
+            )
+            await db.execute(
+                delete(Caliber).where(
+                    Caliber.key == key, Caliber.project_id.is_(None)
+                )
+            )
+            await db.execute(delete(Caliber).where(Caliber.id == source_id))
+            await db.commit()
+
+
 async def test_env_share_personal_to_project_shared() -> None:
     admin = await _admin()
     dev_info = await _project_info(DEV_CODE)
@@ -332,6 +462,22 @@ async def test_env_share_personal_to_project_shared() -> None:
         permissions=frozenset(),
         is_admin=False,
     )
+    async with open_bypass_session() as db:
+        from agent_eval.models.user import SysRole
+        from agent_eval.models.workspace import ProjectMember
+
+        runner_role_id = await db.scalar(
+            select(SysRole.id).where(SysRole.code == "PROJECT_RUNNER")
+        )
+        assert runner_role_id is not None
+        db.add(
+            ProjectMember(
+                project_id=dev_info.id,
+                user_id=applicant_id,
+                role_id=int(runner_role_id),
+            )
+        )
+        await db.commit()
     svc = ApprovalService()
     try:
         rows = await svc.submit(
@@ -349,6 +495,11 @@ async def test_env_share_personal_to_project_shared() -> None:
             assert env.visibility == "SHARED" and env.owner_user_id is None
     finally:
         async with open_bypass_session() as db:
+            from agent_eval.models.workspace import ProjectMember
+
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == applicant_id)
+            )
             await db.execute(delete(EnvironmentVariable).where(EnvironmentVariable.environment_id == env_id))
             await db.execute(delete(ApprovalRequest).where(ApprovalRequest.resource_id == env_id))
             await db.execute(delete(Environment).where(Environment.id == env_id))
@@ -440,6 +591,238 @@ async def test_approval_request_rls_enabled_and_zero_leak_without_context() -> N
     finally:
         async with open_bypass_session() as db:
             await db.execute(delete(ApprovalRequest).where(ApprovalRequest.id == approval_id))
+            await db.commit()
+
+
+@pytest.mark.postgres_rls
+async def test_approval_request_rls_four_operation_matrix() -> None:
+    """P1-09：低权限 billingqa_app 下的 INSERT/SELECT/UPDATE/DELETE 跨租户矩阵。"""
+    from sqlalchemy import delete, update
+
+    admin_id = await _user_id("admin")
+    other_id = await _user_id("bill_qa_lead")
+    dev_project = await _project(DEV_CODE)
+    qa_project = await _project(QA_CODE)
+    suffix = uuid.uuid4().hex[:10]
+    project_row_id = None
+    domain_row_id = None
+
+    def _set_ctx(
+        uid: int | None,
+        pid: int | None = None,
+        did: int | None = None,
+        cwd: bool = False,
+    ) -> list[object]:
+        return [
+            current_user_id_var.set(uid),
+            current_project_id_var.set(pid),
+            current_domain_id_var.set(did),
+            can_write_domain_var.set(cwd),
+        ]
+
+    def _reset(tokens: list[object]) -> None:
+        current_user_id_var.reset(tokens[0])
+        current_project_id_var.reset(tokens[1])
+        current_domain_id_var.reset(tokens[2])
+        can_write_domain_var.reset(tokens[3])
+
+    try:
+        # INSERT：本人上下文放行；伪造他人 requested_by_id 被 WITH CHECK 拒绝。
+        tokens = _set_ctx(admin_id)
+        try:
+            async with SessionLocal() as db:
+                row = ApprovalRequest(
+                    kind="ASSET_PUBLISH",
+                    category="ASSET",
+                    status="PENDING",
+                    target_scope="PROJECT",
+                    source_project_id=int(dev_project.id),
+                    target_project_id=int(qa_project.id),
+                    resource_type="caliber",
+                    resource_id=1,
+                    requested_by_id=admin_id,
+                    requested_by_name="rls_matrix_admin",
+                    title="RLS matrix project row",
+                    dedupe_key=f"RLS-MATRIX-P:{suffix}",
+                )
+                db.add(row)
+                await db.commit()
+                project_row_id = int(row.id)
+        finally:
+            _reset(tokens)
+
+        tokens = _set_ctx(other_id)
+        try:
+            async with SessionLocal() as db:
+                forged = ApprovalRequest(
+                    kind="ASSET_PUBLISH",
+                    category="ASSET",
+                    status="PENDING",
+                    target_scope="PROJECT",
+                    requested_by_id=admin_id,
+                    requested_by_name="rls_matrix_admin",
+                    title="RLS matrix forged row",
+                    dedupe_key=f"RLS-MATRIX-FORGED:{suffix}",
+                )
+                db.add(forged)
+                with pytest.raises(DBAPIError):
+                    await db.flush()
+                await db.rollback()
+        finally:
+            _reset(tokens)
+
+        # SELECT：无上下文 0；申请人 / 源项目 / 目标项目可见；无关用户 0。
+        tokens = _set_ctx(None)
+        try:
+            async with SessionLocal() as db:
+                count = int(
+                    (await db.execute(
+                        select(func.count()).select_from(ApprovalRequest).where(
+                            ApprovalRequest.id == project_row_id
+                        )
+                    )).scalar_one()
+                )
+                assert count == 0
+        finally:
+            _reset(tokens)
+
+        for uid, pid in (
+            (admin_id, None),
+            (other_id, int(dev_project.id)),
+            (other_id, int(qa_project.id)),
+        ):
+            tokens = _set_ctx(uid, pid)
+            try:
+                async with SessionLocal() as db:
+                    count = int(
+                        (await db.execute(
+                            select(func.count()).select_from(ApprovalRequest).where(
+                                ApprovalRequest.id == project_row_id
+                            )
+                        )).scalar_one()
+                    )
+                    assert count == 1, (uid, pid)
+            finally:
+                _reset(tokens)
+
+        # DOMAIN 分支：target_scope=DOMAIN 仅 can_write_domain='on' 且域匹配时可见。
+        tokens = _set_ctx(admin_id)
+        try:
+            async with SessionLocal() as db:
+                row = ApprovalRequest(
+                    kind="ASSET_PUBLISH",
+                    category="ASSET",
+                    status="PENDING",
+                    target_scope="DOMAIN",
+                    target_domain_id=int(dev_project.domain_id),
+                    resource_type="caliber",
+                    resource_id=2,
+                    requested_by_id=admin_id,
+                    requested_by_name="rls_matrix_admin",
+                    title="RLS matrix domain row",
+                    dedupe_key=f"RLS-MATRIX-D:{suffix}",
+                )
+                db.add(row)
+                await db.commit()
+                domain_row_id = int(row.id)
+        finally:
+            _reset(tokens)
+
+        for cwd, expected in ((True, 1), (False, 0)):
+            tokens = _set_ctx(other_id, None, int(dev_project.domain_id), cwd)
+            try:
+                async with SessionLocal() as db:
+                    count = int(
+                        (await db.execute(
+                            select(func.count()).select_from(ApprovalRequest).where(
+                                ApprovalRequest.id == domain_row_id
+                            )
+                        )).scalar_one()
+                    )
+                    assert count == expected, cwd
+            finally:
+                _reset(tokens)
+
+        # UPDATE：本人可改；无关用户 0 行；跨租户改写 requested_by_id 触发 WITH CHECK。
+        tokens = _set_ctx(admin_id)
+        try:
+            async with SessionLocal() as db:
+                result = await db.execute(
+                    update(ApprovalRequest)
+                    .where(ApprovalRequest.id == project_row_id)
+                    .values(title="RLS matrix updated")
+                )
+                assert result.rowcount == 1
+                await db.commit()
+        finally:
+            _reset(tokens)
+
+        tokens = _set_ctx(other_id)
+        try:
+            async with SessionLocal() as db:
+                result = await db.execute(
+                    update(ApprovalRequest)
+                    .where(ApprovalRequest.id == project_row_id)
+                    .values(title="cross-tenant update")
+                )
+                assert result.rowcount == 0
+                await db.rollback()
+        finally:
+            _reset(tokens)
+        # 通过 source_project_id 可见旧行，但把参与人/项目全部改成不可见 → WITH CHECK 拒绝。
+        tokens = _set_ctx(other_id, int(dev_project.id))
+        try:
+            async with SessionLocal() as db:
+                with pytest.raises(DBAPIError):
+                    await db.execute(
+                        update(ApprovalRequest)
+                        .where(ApprovalRequest.id == project_row_id)
+                        .values(
+                            requested_by_id=admin_id,
+                            source_project_id=None,
+                            target_project_id=None,
+                        )
+                    )
+                await db.rollback()
+        finally:
+            _reset(tokens)
+
+        # DELETE：无关用户 0 行；本人可删。
+        tokens = _set_ctx(other_id)
+        try:
+            async with SessionLocal() as db:
+                result = await db.execute(
+                    delete(ApprovalRequest).where(
+                        ApprovalRequest.id.in_([project_row_id, domain_row_id])
+                    )
+                )
+                assert result.rowcount == 0
+                await db.commit()
+        finally:
+            _reset(tokens)
+
+        tokens = _set_ctx(admin_id)
+        try:
+            async with SessionLocal() as db:
+                result = await db.execute(
+                    delete(ApprovalRequest).where(
+                        ApprovalRequest.id.in_([project_row_id, domain_row_id])
+                    )
+                )
+                assert result.rowcount == 2
+                await db.commit()
+        finally:
+            _reset(tokens)
+    finally:
+        async with open_bypass_session() as db:
+            if project_row_id is not None:
+                await db.execute(
+                    delete(ApprovalRequest).where(ApprovalRequest.id == project_row_id)
+                )
+            if domain_row_id is not None:
+                await db.execute(
+                    delete(ApprovalRequest).where(ApprovalRequest.id == domain_row_id)
+                )
             await db.commit()
 
 

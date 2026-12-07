@@ -31,16 +31,23 @@ def _grant_runtime_role(table: str) -> None:
     bind = op.get_bind()
     if bind.dialect.name != "postgresql":
         return
-    exists = bind.execute(
-        sa.text("SELECT 1 FROM pg_roles WHERE rolname = 'billingqa_app'")
-    ).first()
-    if exists is None:
-        return
-    op.execute(
-        sa.text(
-            f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {table} TO billingqa_app"
+    for role in ("billingqa_app", "agenteval_app"):
+        exists = bind.execute(
+            sa.text("SELECT 1 FROM pg_roles WHERE rolname = :role"), {"role": role}
+        ).first()
+        if exists is None:
+            continue
+        op.execute(
+            sa.text(
+                f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {table} TO {role}"
+            )
         )
-    )
+        # P1-09 / P2-16：显式授予序列权限，避免新环境依赖 default privileges。
+        op.execute(
+            sa.text(
+                f"GRANT USAGE, SELECT ON SEQUENCE {table}_id_seq TO {role}"
+            )
+        )
 
 
 def upgrade() -> None:

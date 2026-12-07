@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { api } from '../../api'
-import type { ApprovalDetail } from '../../types'
+import { onboardingApi } from '../../api/onboarding'
+import type { ApprovalDetail, WorkspaceRole } from '../../types'
 import { errorMessage } from '../../utils/errors'
 import { formatDateTime } from '../../utils/format'
 import { useToastStore } from '../../stores/toast'
@@ -51,17 +52,56 @@ const secretVariableKeys = computed<string[]>(() => {
   const value = detailJson.value.secret_variable_keys
   return Array.isArray(value) ? value.map(String) : []
 })
-const isAssetModel = computed(
+const isAssetKind = computed(
   () =>
-    detail.value?.kind === 'ASSET_PUBLISH' &&
-    detail.value?.resource_type === 'model_config',
+    detail.value?.kind === 'ASSET_PUBLISH' ||
+    detail.value?.kind === 'ASSET_PROMOTE_PLATFORM',
+)
+const isAssetModel = computed(
+  () => isAssetKind.value && detail.value?.resource_type === 'model_config',
 )
 const isTelemetry = computed(
-  () =>
-    detail.value?.kind === 'ASSET_PUBLISH' &&
-    detail.value?.resource_type === 'telemetry_provider',
+  () => isAssetKind.value && detail.value?.resource_type === 'telemetry_provider',
 )
 const canRequestChanges = computed(() => detail.value?.actions.includes('request_changes') ?? false)
+const targetPreview = computed<Record<string, unknown>>(
+  () => (detailJson.value.target_existing_preview as Record<string, unknown>) ?? {},
+)
+const targetDiffRows = computed(() => {
+  const source = (detailJson.value.source_preview as Record<string, unknown>) ?? {}
+  const target = targetPreview.value
+  const keys = Array.from(new Set([...Object.keys(source), ...Object.keys(target)])).sort()
+  return keys
+    .filter((key) => JSON.stringify(source[key]) !== JSON.stringify(target[key]))
+    .map((key) => ({
+      key,
+      source: source[key],
+      target: target[key],
+    }))
+})
+const roleOptions = ref<WorkspaceRole[]>([])
+const isAccessRoleAdjustment = computed(
+  () =>
+    detail.value?.kind === 'JOIN_PROJECT' ||
+    detail.value?.kind === 'UPGRADE_PROJECT_ROLE' ||
+    detail.value?.kind === 'JOIN_DOMAIN' ||
+    detail.value?.kind === 'UPGRADE_DOMAIN_ROLE',
+)
+const roleScope = computed<'PROJECT' | 'DOMAIN'>(() =>
+  detail.value?.target_scope === 'DOMAIN' ? 'DOMAIN' : 'PROJECT',
+)
+
+async function loadRoles(): Promise<void> {
+  if (!isAccessRoleAdjustment.value) {
+    roleOptions.value = []
+    return
+  }
+  try {
+    roleOptions.value = await onboardingApi.roles(roleScope.value)
+  } catch {
+    roleOptions.value = []
+  }
+}
 
 function pretty(value: unknown): string {
   if (value === null || value === undefined) return '—'
@@ -84,6 +124,7 @@ async function load(): Promise<void> {
     const approved = row.detail_json?.approved_role_id
     approvedRoleId.value = typeof approved === 'number' ? approved : null
     preserveGolden.value = Boolean(row.detail_json?.preserve_golden)
+    await loadRoles()
   } catch (exc) {
     detail.value = null
     toast.error(errorMessage(exc, '加载审批详情失败'))
@@ -219,9 +260,30 @@ async function loadTrace(): Promise<void> {
             <div class="card p-3"><div class="text-slate-500">QA 用例</div><div>{{ impact.qa_cases ?? '—' }}</div></div>
             <div class="card p-3"><div class="text-slate-500">QA 黄金集</div><div>{{ impact.qa_golden_cases ?? '—' }}</div></div>
           </div>
-          <div v-if="detail.kind === 'ASSET_PUBLISH'" class="rounded bg-amber-50 p-3 text-sm text-amber-800">
-            覆盖更新将保留目标既有密钥；首次新建缺密模型 / 底座默认停用，可在通过时可选补密。
+          <div v-if="isAssetKind" class="rounded bg-amber-50 p-3 text-sm text-amber-800">
+            覆盖更新将保留目标既有密钥；首次新建 / 平台提升的缺密模型、底座默认停用，可在通过时可选补密。
+            <span v-if="detailJson.single_active_conflict" class="ml-1 font-medium text-rose-700">
+              目标作用域已存在同单活角色的活跃模型，新建项将默认停用。
+            </span>
           </div>
+          <details v-if="targetPreview && Object.keys(targetPreview).length" class="rounded bg-slate-50 p-3 text-sm">
+            <summary class="cursor-pointer text-slate-700">
+              目标现有资产 Diff（{{ targetDiffRows.length }} 处变更）
+            </summary>
+            <div v-if="!targetDiffRows.length" class="mt-2 text-xs text-slate-500">与源资产一致，无字段差异。</div>
+            <table v-else class="mt-2 w-full text-xs">
+              <thead class="text-left text-slate-500">
+                <tr><th class="py-1">字段</th><th class="py-1">源</th><th class="py-1">目标现有</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in targetDiffRows" :key="row.key" class="border-t border-slate-200">
+                  <td class="py-1 font-mono">{{ row.key }}</td>
+                  <td class="max-w-[220px] break-all py-1">{{ pretty(row.source) }}</td>
+                  <td class="max-w-[220px] break-all py-1">{{ pretty(row.target) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
           <div v-if="variableKeys.length" class="rounded bg-slate-50 p-3 text-sm">
             <div class="font-medium text-slate-700">环境变量键名（零明文）</div>
             <div class="mt-1 flex flex-wrap gap-1">
@@ -295,8 +357,13 @@ async function loadTrace(): Promise<void> {
             <div v-if="detailJson.phone_masked"><span class="text-slate-500">手机号</span><div>{{ detailJson.phone_masked }}</div></div>
           </div>
           <label v-if="detail.actions.includes('approve') && (detailJson.requested_role_id || detailJson.approved_role_id)" class="block">
-            <span class="text-slate-500">通过时指定角色 ID（可留空沿用申请角色）</span>
-            <input v-model.number="approvedRoleId" type="number" class="input mt-1" placeholder="role_id" />
+            <span class="text-slate-500">通过时指定角色（默认沿用申请角色）</span>
+            <select v-if="roleOptions.length" v-model.number="approvedRoleId" class="input mt-1">
+              <option v-for="role in roleOptions" :key="role.id" :value="role.id">
+                {{ role.name }}（{{ role.code }}）
+              </option>
+            </select>
+            <input v-else v-model.number="approvedRoleId" type="number" class="input mt-1" placeholder="role_id" />
           </label>
         </section>
 

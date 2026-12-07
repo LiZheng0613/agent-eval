@@ -42,6 +42,28 @@ export interface TokenCreatePayload {
   expires_in_days?: number | null
 }
 
+/**
+ * ARCH-009 P1-05：列表接口刻意 defer(detail_json)。审批相关的角色 / 域注册字段
+ * 放在详情中，这里按需并发补拉，避免列表 mapper 静默读到 0 / undefined。
+ */
+async function hydrateApprovalDetails(items: ApprovalItem[]): Promise<ApprovalItem[]> {
+  const hydrated = await Promise.all(
+    items.map(async (item) => {
+      const existing = (item as ApprovalItem & { detail_json?: Record<string, unknown> }).detail_json
+      if (existing) return item
+      try {
+        const detail = await http.get<ApprovalItem & { detail_json?: Record<string, unknown> }>(
+          `/approvals/${item.id}`,
+        )
+        return { ...item, detail_json: detail.detail_json ?? {} }
+      } catch {
+        return item
+      }
+    }),
+  )
+  return hydrated
+}
+
 function toJoinRequestItem(row: ApprovalItem): JoinRequestItem {
   const detail = (row as unknown as { detail_json?: Record<string, unknown> }).detail_json ?? {}
   return {
@@ -118,11 +140,26 @@ export const onboardingApi = {
   directory: () => http.get<WorkspaceDirectory>('/workspaces/directory'),
   domainsOverview: () => http.get<DomainsOverview>('/workspaces/domains/overview'),
   pendingApprovals: async () => {
-    const summary = await http.get<{ incoming_total: number }>('/approvals/summary')
+    const [summary, incoming] = await Promise.all([
+      http.get<{ incoming_total: number }>('/approvals/summary'),
+      http.get<{ items: ApprovalItem[] }>('/approvals', {
+        box: 'incoming',
+        category: 'ACCESS',
+        status: 'PENDING',
+        page_size: 200,
+      }),
+    ])
+    const rows = await hydrateApprovalDetails(incoming.items ?? [])
     return {
-      projects: [],
-      domains: [],
-      domain_registrations: [],
+      projects: rows
+        .filter((row) => ['JOIN_PROJECT', 'UPGRADE_PROJECT_ROLE'].includes(row.kind))
+        .map(toJoinRequestItem),
+      domains: rows
+        .filter((row) => ['JOIN_DOMAIN', 'UPGRADE_DOMAIN_ROLE'].includes(row.kind))
+        .map(toJoinRequestItem),
+      domain_registrations: rows
+        .filter((row) => row.kind === 'DOMAIN_REGISTRATION')
+        .map(toDomainRegistrationItem),
       total: summary.incoming_total,
     } as PendingApprovals
   },
@@ -155,7 +192,8 @@ export const onboardingApi = {
         requested_role_id: payload.requested_role_id,
         note: payload.reason,
       })
-      return { created: (data.created ?? []).map(toJoinRequestItem), count: data.count }
+      const created = await hydrateApprovalDetails(data.created ?? [])
+      return { created: created.map(toJoinRequestItem), count: data.count }
     },
     mine: async () => {
       const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
@@ -163,7 +201,7 @@ export const onboardingApi = {
         category: 'ACCESS',
         page_size: 200,
       })
-      return data.items.map(toJoinRequestItem)
+      return (await hydrateApprovalDetails(data.items)).map(toJoinRequestItem)
     },
     cancel: async (id: number) => {
       await http.post(`/approvals/${id}/withdraw`, {})
@@ -192,7 +230,7 @@ export const onboardingApi = {
         project_id: projectId,
         page_size: 200,
       })
-      return data.items.map(toJoinRequestItem)
+      return (await hydrateApprovalDetails(data.items)).map(toJoinRequestItem)
     },
     forDomain: async (domainId: number) => {
       const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
@@ -201,7 +239,7 @@ export const onboardingApi = {
         domain_id: domainId,
         page_size: 200,
       })
-      return data.items.map(toJoinRequestItem)
+      return (await hydrateApprovalDetails(data.items)).map(toJoinRequestItem)
     },
   },
 
@@ -257,7 +295,8 @@ export const onboardingApi = {
         stages: payload.stages,
         note: payload.reason,
       })
-      return toDomainRegistrationItem(data.created[0])
+      const [created] = await hydrateApprovalDetails(data.created)
+      return toDomainRegistrationItem(created)
     },
     list: async (status?: string) => {
       const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
@@ -267,7 +306,7 @@ export const onboardingApi = {
         status,
         page_size: 200,
       })
-      return data.items.map(toDomainRegistrationItem)
+      return (await hydrateApprovalDetails(data.items)).map(toDomainRegistrationItem)
     },
     cancel: async (id: number) => {
       await http.post(`/approvals/${id}/withdraw`, {})

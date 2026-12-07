@@ -9,9 +9,11 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from agent_eval.core.asset_scope import can_manage_domain_assets
 from agent_eval.core.audit import write_audit
@@ -43,7 +45,11 @@ from agent_eval.models.enums import (
 from agent_eval.models.user import SysAuditLog
 from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.services.approvals.handlers import handler_for
-from agent_eval.services.approvals.handlers.base import ReviewAction, redact_payload
+from agent_eval.services.approvals.handlers.base import (
+    ReviewAction,
+    canonical_hash,
+    redact_payload,
+)
 
 logger = get_logger(__name__)
 
@@ -138,7 +144,7 @@ class ApprovalService:
             return frozenset()
         try:
             perms, _ = await compute_project_permissions(db, user, project)
-        except AppError:
+        except (AppError, HTTPException):
             return frozenset()
         return perms
 
@@ -281,6 +287,8 @@ class ApprovalService:
         title: str,
         message: str,
         level: str | None = None,
+        delivery_scope: str | None = None,
+        delivery_permission: str | None = None,
     ) -> None:
         from agent_eval.services.notifications.emitter import emit_notification_event
 
@@ -296,6 +304,8 @@ class ApprovalService:
                 title=title,
                 message=message,
                 level=level,
+                delivery_scope=delivery_scope,
+                delivery_permission=delivery_permission,
                 payload={
                     "approval_id": int(approval.id),
                     "kind": approval.kind,
@@ -431,19 +441,20 @@ class ApprovalService:
     # 查询
     # ------------------------------------------------------------------ #
     async def _incoming_rows(
-        self, db: AsyncSession, user: CurrentUser, *, limit: int = 500
+        self, db: AsyncSession, user: CurrentUser, *, limit: int | None = None
     ) -> list[ApprovalRequest]:
-        rows = (
-            await db.execute(
-                select(ApprovalRequest)
-                .where(
-                    ApprovalRequest.status == ApprovalStatus.PENDING.value,
-                    ApprovalRequest.requested_by_id != user.id,
-                )
-                .order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc())
-                .limit(limit)
+        stmt = (
+            select(ApprovalRequest)
+            .options(defer(ApprovalRequest.detail_json))
+            .where(
+                ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                ApprovalRequest.requested_by_id != user.id,
             )
-        ).scalars().all()
+            .order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc())
+        )
+        if limit is not None:
+            stmt = stmt.limit(int(limit))
+        rows = (await db.execute(stmt)).scalars().all()
         result: list[ApprovalRequest] = []
         for row in rows:
             if await self.can_review(db, row, user):
@@ -522,6 +533,7 @@ class ApprovalService:
             rows = (
                 await session.execute(
                     select(ApprovalRequest)
+                    .options(defer(ApprovalRequest.detail_json))
                     .where(*conditions)
                     .order_by(
                         ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc()
@@ -590,16 +602,19 @@ class ApprovalService:
                     )
                 )
             ).scalars().all()
-            return {
-                int(row.resource_id): {
+            visible: dict[int, dict[str, Any]] = {}
+            for row in rows:
+                if row.resource_id is None:
+                    continue
+                if not await self._can_view(session, row, user):
+                    continue
+                visible[int(row.resource_id)] = {
                     "id": int(row.id),
                     "kind": row.kind,
                     "status": row.status,
                     "title": row.title,
                 }
-                for row in rows
-                if row.resource_id is not None
-            }
+            return visible
 
     async def get_detail(
         self,
@@ -706,6 +721,21 @@ class ApprovalService:
             "deep_link": f"/approvals?id={int(row.id)}",
             "actions": actions,
         }
+        if row.category == ApprovalCategory.CASE.value:
+            # 兼容既有用例流转前端 / 测试契约（数据仍只存于 approval_request）。
+            # 列表查询已 defer(detail_json)：未加载时只返回列字段，避免同步 lazy load。
+            detail_loaded = "detail_json" in row.__dict__
+            payload["target_case_id"] = row.result_resource_id
+            payload["direction"] = row.direction if detail_loaded else None
+            payload["action_type"] = row.action_type if detail_loaded else None
+            payload["lineage_key"] = row.lineage_key if detail_loaded else None
+            payload["target_snapshot"] = None
+            payload["target_snapshot_redacted"] = False
+            gate_report = row.gate_report if detail_loaded else None
+            payload["has_diff"] = bool((gate_report or {}).get("has_diff"))
+            payload["has_semantic_diff"] = bool(
+                (gate_report or {}).get("has_semantic_diff")
+            )
         if include_detail:
             payload["detail_json"] = redact_payload(row.detail_json or {})
             if row.category == ApprovalCategory.CASE.value:
@@ -773,29 +803,47 @@ class ApprovalService:
             project = await self._project_for_context(session, row)
             info = _project_info(project) if project is not None else None
             is_case = row.category == ApprovalCategory.CASE.value
-            if not is_case:
-                try:
-                    with _project_scope_ctx(info):
-                        result = await handler.execute(
-                            session, row, reviewer=user, action=action
-                        )
-                except AppError as exc:
-                    await self._record_execute_failure(session, int(row.id), exc)
-                    raise
-                except Exception as exc:
-                    await self._record_execute_failure(session, int(row.id), exc)
-                    raise AppError(
-                        "审批执行失败，审批单保持待处理", code="APPROVAL_EXECUTE_FAILED"
-                    ) from exc
-            else:
-                try:
-                    with _project_scope_ctx(info):
-                        result = await handler.execute(
-                            session, row, reviewer=user, action=action
-                        )
-                except AppError:
-                    raise
+            try:
+                with _project_scope_ctx(info):
+                    result = await handler.execute(
+                        session, row, reviewer=user, action=action
+                    )
+            except AppError as exc:
+                # P2-02：CASE_* 领域服务抛出的 AppError 也必须落 last_error + 审计。
+                await self._record_execute_failure(session, int(row.id), exc)
+                raise
+            except Exception as exc:
+                await self._record_execute_failure(session, int(row.id), exc)
+                raise AppError(
+                    "审批执行失败，审批单保持待处理", code="APPROVAL_EXECUTE_FAILED"
+                ) from exc
             await session.refresh(row)
+            if is_case:
+                # CASE_* 的状态 / reviewer / 审计由 case_flow_service 在同一行上以
+                # FOR UPDATE 完成；外层不再重复写状态，避免并发重复通知与覆盖。
+                if row.status != ApprovalStatus.APPROVED.value:
+                    raise AppError(
+                        "用例流转审批未完成，审批单保持待处理",
+                        code="APPROVAL_EXECUTE_FAILED",
+                    )
+                await self._audit(
+                    session,
+                    row,
+                    user,
+                    "approval.approved",
+                    detail={
+                        "kind": row.kind,
+                        "approval_id": int(row.id),
+                        "break_glass": bool(action.break_glass),
+                        "result_resource_id": row.result_resource_id,
+                    },
+                )
+                await session.commit()
+                await session.refresh(row)
+                await self._notify_decided(row, user, "approved")
+                return await self._serialize(
+                    session, row, user, include_detail=True
+                )
             row.status = ApprovalStatus.APPROVED.value
             row.reviewer_id = user.id
             row.reviewer_name = user.username
@@ -947,6 +995,18 @@ class ApprovalService:
             )
             await session.commit()
             await session.refresh(row)
+            # P2-05：撤回通知继承对应提交通知的投递作用域与审批权限，
+            # 否则 ASSET / DOMAIN / PLATFORM 审批单会因 project_id=None 无接收人。
+            submitted_event = _SUBMITTED_EVENT_BY_KIND.get(str(row.kind))
+            delivery_scope = None
+            delivery_permission = None
+            if submitted_event is not None:
+                from agent_eval.services.notifications.catalog import get_event_def
+
+                submitted_def = get_event_def(submitted_event)
+                if submitted_def is not None:
+                    delivery_scope = submitted_def.scope
+                    delivery_permission = submitted_def.required_permission
             await self._emit(
                 row,
                 "approval.withdrawn",
@@ -954,8 +1014,88 @@ class ApprovalService:
                 title="审批申请已撤回",
                 message=f"{user.username} 撤回了审批单 #{int(row.id)}",
                 level="warning",
+                delivery_scope=delivery_scope,
+                delivery_permission=delivery_permission,
             )
             return await self._serialize(session, row, user, include_detail=True)
+
+    async def _refresh_draft_for_resubmit(
+        self, session: AsyncSession, row: ApprovalRequest, user: CurrentUser
+    ) -> Any:
+        """按 kind 重新执行 Handler 的提交前校验并生成最新快照。"""
+        detail = row.detail_json if isinstance(row.detail_json, dict) else {}
+        kind = str(row.kind)
+        payload: dict[str, Any] | None
+        if kind == ApprovalKind.ASSET_PUBLISH.value:
+            payload = {
+                "resource_type": row.resource_type,
+                "resource_id": row.resource_id,
+                "overwrite_existing": bool(detail.get("overwrite_existing")),
+            }
+        elif kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
+            payload = {
+                "resource_type": row.resource_type,
+                "resource_id": row.resource_id,
+            }
+        elif kind == ApprovalKind.ENV_SHARE_IN_PROJECT.value:
+            payload = {"env_id": row.resource_id}
+        elif kind in (
+            ApprovalKind.JOIN_PROJECT.value,
+            ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+        ):
+            payload = {
+                "project_id": row.target_project_id,
+                "requested_role_id": detail.get("requested_role_id"),
+            }
+        elif kind in (
+            ApprovalKind.JOIN_DOMAIN.value,
+            ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+        ):
+            payload = {
+                "domain_ids": [row.target_domain_id],
+                "requested_role_id": detail.get("requested_role_id"),
+            }
+        elif kind == ApprovalKind.DOMAIN_REGISTRATION.value:
+            payload = {
+                "domain_code": detail.get("domain_code") or row.resource_code,
+                "domain_name": detail.get("domain_name"),
+                "description": detail.get("description"),
+                "stages": detail.get("stages"),
+            }
+        elif kind == ApprovalKind.USER_REGISTRATION.value:
+            payload = {"user_id": row.resource_id}
+        else:
+            payload = None
+
+        if payload is not None:
+            project = await self._project_for_context(session, row)
+            info = _project_info(project) if project is not None else None
+            with _project_scope_ctx(info):
+                drafts = await handler_for(kind).prepare(
+                    session, kind=kind, payload=payload, user=user, project=info
+                )
+            if not drafts:
+                raise ValidationError("源资源已不满足重新提交条件")
+            return drafts[0]
+
+        # CASE_*：刷新源用例快照与版本，四道门禁报告仍由原审批单审计留存。
+        if row.resource_id is not None and kind in (
+            ApprovalKind.CASE_PROMOTION.value,
+            ApprovalKind.CASE_TRANSFER.value,
+        ):
+            from agent_eval.models.test_case import TestCase
+            from agent_eval.services.revision.snapshot import build_snapshot
+
+            case = await session.get(TestCase, int(row.resource_id))
+            if case is None or case.deleted_at is not None:
+                raise ConflictError("源用例已删除，无法重新提交")
+            updated = dict(detail)
+            updated["source_snapshot"] = redact_payload(build_snapshot(case))
+            row.source_version = int(case.current_version)
+            row.source_updated_at = case.updated_at
+            row.source_hash = canonical_hash(updated["source_snapshot"])
+            row.detail_json = redact_payload(updated)
+        return None
 
     async def resubmit(
         self,
@@ -974,18 +1114,38 @@ class ApprovalService:
                 or int(row.requested_by_id) != int(user.id)
             ) and not is_platform_admin(user):
                 raise ForbiddenError("仅申请人可以重新提交")
-            if row.dedupe_key:
+            draft = await self._refresh_draft_for_resubmit(session, row, user)
+            new_dedupe = (getattr(draft, "dedupe_key", None) or row.dedupe_key) if draft is not None else row.dedupe_key
+            if new_dedupe:
                 existing = await session.scalar(
                     select(ApprovalRequest.id).where(
                         ApprovalRequest.id != int(row.id),
                         ApprovalRequest.status == ApprovalStatus.PENDING.value,
-                        ApprovalRequest.dedupe_key == row.dedupe_key,
+                        ApprovalRequest.dedupe_key == new_dedupe,
                     )
                 )
                 if existing is not None:
                     raise ConflictError(
                         f"已有在途审批单 #{int(existing)}，请勿重复提交"
                     )
+            if draft is not None:
+                # P1-04：STALE / CHANGES_REQUESTED 重提必须刷新源快照与展示字段，
+                # 保留同一 id 与审计时间线。
+                row.source_domain_id = draft.source_domain_id
+                row.source_project_id = draft.source_project_id
+                row.target_domain_id = draft.target_domain_id
+                row.target_project_id = draft.target_project_id
+                row.resource_type = draft.resource_type
+                row.resource_id = draft.resource_id
+                row.resource_code = draft.resource_code
+                row.source_version = draft.source_version
+                row.source_updated_at = draft.source_updated_at
+                row.source_hash = draft.source_hash
+                row.title = draft.title[:255]
+                row.summary = (draft.summary or "")[:4000] or None
+                row.submit_note = draft.submit_note or row.submit_note
+                row.detail_json = redact_payload(draft.detail_json or {})
+                row.dedupe_key = draft.dedupe_key
             row.status = ApprovalStatus.PENDING.value
             row.reviewer_id = None
             row.reviewer_name = None

@@ -12,7 +12,6 @@ from agent_eval.core.authz import require_permission
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.security import get_current_user
 from agent_eval.db.session import get_db
-from agent_eval.schemas.common import MessageResponse
 from agent_eval.services.asset_collaboration import (
     AssetSpec,
     asset_impact,
@@ -21,7 +20,6 @@ from agent_eval.services.asset_collaboration import (
     fork_asset,
     promote_to_platform,
     publish_asset_to_domain,
-    request_publish_asset,
     sync_upstream_asset,
     upstream_status,
 )
@@ -103,20 +101,6 @@ def register_collaboration_routes(
     ) -> dict:
         asset = await publish_asset_to_domain(db, spec, asset_id, user, overwrite=bool(payload.overwrite_existing) if payload else False)
         return {**serialize(asset), **collaboration_fields(asset, spec)}
-
-    @router.post(
-        f"{path_prefix}/{{asset_id}}/request-publish",
-        response_model=MessageResponse,
-        summary=f"请求将{spec.label}采纳发布至业务域共享",
-        dependencies=[Depends(require_permission(spec.write_perm))],
-    )
-    async def _request_publish(
-        asset_id: int,
-        db: AsyncSession = Depends(get_db),
-        user: CurrentUser = Depends(get_current_user),
-    ) -> MessageResponse:
-        await request_publish_asset(db, spec, asset_id, user)
-        return MessageResponse(message=f"已提醒同业务域负责人采纳发布{spec.label}")
 
     @router.post(
         f"{path_prefix}/{{asset_id}}/sync-upstream",

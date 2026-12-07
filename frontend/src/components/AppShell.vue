@@ -134,7 +134,18 @@ async function markAllNotificationsRead(): Promise<void> {
   }
 }
 
+function safeDeepLink(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const link = value.trim()
+  // SEC-06：只允许站内相对路径，拒绝 //evil.com、javascript: 等协议注入。
+  if (!link.startsWith('/') || link.startsWith('//') || link.includes('\\')) return null
+  return link
+}
+
 function notificationLink(item: NotificationDeliveryItem): string {
+  // ARCH-009 §8.1：优先使用后端 payload.deep_link，直达全局 /approvals?id={id}。
+  const deepLink = safeDeepLink(item.payload?.deep_link)
+  if (deepLink) return deepLink
   const prefix = item.project_code ? `/p/${item.project_code}` : ''
   if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
   if (item.event_type.startsWith('approval.')) {
@@ -160,6 +171,14 @@ useNotificationStream(
   (frame) => {
     if (frame.type === 'notification.created') {
       void loadNotifications()
+      const eventType = String(frame.data?.event_type ?? '')
+      if (
+        eventType.startsWith('approval.') ||
+        eventType.includes('case_promotion') ||
+        eventType.includes('case_transfer')
+      ) {
+        void loadPendingApprovals()
+      }
     } else if (frame.type === 'notification.read' || frame.type === 'notification.read_all') {
       void loadNotifications()
     }

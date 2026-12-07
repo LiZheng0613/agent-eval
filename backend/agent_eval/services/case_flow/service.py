@@ -52,7 +52,6 @@ from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.gold_query import GoldQuery
 from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.test_case import TestCase, TestCaseRevision
-from agent_eval.models.user import SysUser
 from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.schemas.case_flow import (
     PromotionDetail,
@@ -66,6 +65,7 @@ from agent_eval.schemas.case_flow import (
     UpstreamDiff,
     UpstreamUpdateItem,
 )
+from agent_eval.services.approvals.handlers.base import redact_payload
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
@@ -161,16 +161,18 @@ def _new_flow_approval(
         requested_by_id=requested_by_id,
         requested_by_name=submitted_by,
         dedupe_key=dedupe,
-        detail_json={
-            "direction": direction,
-            "action_type": action_type,
-            "lineage_key": lineage,
-            "source_candidate_id": source_candidate_id,
-            "attached_trace_uid": attached_trace_uid,
-            "source_snapshot": source_snapshot,
-            "gate_report": gate_report,
-            "evidence_snapshot": evidence_snapshot,
-        },
+        detail_json=redact_payload(
+            {
+                "direction": direction,
+                "action_type": action_type,
+                "lineage_key": lineage,
+                "source_candidate_id": source_candidate_id,
+                "attached_trace_uid": attached_trace_uid,
+                "source_snapshot": source_snapshot,
+                "gate_report": gate_report,
+                "evidence_snapshot": evidence_snapshot,
+            }
+        ),
     )
 
 
@@ -1926,7 +1928,6 @@ async def submit_promotion(
     if not ordered:
         raise ValidationError("至少选择一条用例")
     created: list[ApprovalRequest] = []
-    source_codes: dict[int, str] = {}
     async with open_bypass_session() as db:
         source, target, direction = await _load_transfer_pair(db, source_project_id)
         await _require_project_permission(
@@ -2017,7 +2018,6 @@ async def submit_promotion(
                     "该血缘已有在途流转单，请等待审批或先撤回"
                 ) from exc
             created.append(promotion)
-            source_codes[int(case.id)] = case.code
             if report["passed"]:
                 _audit(
                     db,
@@ -2041,45 +2041,8 @@ async def submit_promotion(
                     },
                 )
         await db.commit()
-        try:
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            for item in created:
-                if str(item.status) != "PENDING":
-                    continue
-                event_type = (
-                    "case_promotion.submitted"
-                    if item.direction == "DEV_TO_QA"
-                    else "case_transfer.submitted"
-                )
-                source_code = source_codes.get(int(item.source_case_id or 0), "")
-                await emit_notification_event(
-                    event_type,
-                    project_id=item.target_project_id,
-                    domain_id=item.domain_id,
-                    actor=operator,
-                    resource_type="case_promotion",
-                    resource_id=item.id,
-                    title=(
-                        "收到用例晋级申请"
-                        if item.direction == "DEV_TO_QA"
-                        else "收到测试下发用例"
-                    ),
-                    message=(
-                        f"{operator.username} 提交了用例 {source_code or item.source_case_id} 的"
-                        f"{'晋级申请' if item.direction == 'DEV_TO_QA' else '下发流转'}"
-                    ),
-                    payload={
-                        "promotion_id": item.id,
-                        "direction": item.direction,
-                        "source_project_id": item.source_project_id,
-                        "target_project_id": item.target_project_id,
-                    },
-                )
-        except Exception:
-            logger.exception("用例流转提交通知埋点异常（已忽略）")
+        # ARCH-009：审批提交通知统一由 ApprovalService._notify_submitted 发射，
+        # 不再保留旧 case_promotion.* / case_transfer.* 双轨事件。
         return [PromotionOut.model_validate(item) for item in created]
 
 
@@ -2249,36 +2212,18 @@ async def transfer_candidate_to_dev(
                 },
             )
         await db.commit()
-        try:
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            await emit_notification_event(
-                "case_transfer.candidate_submitted",
-                project_id=target.id,
-                domain_id=source.domain_id,
-                actor=operator,
-                resource_type="case_candidate",
-                resource_id=candidate.id,
-                title="收到测试坏例转交",
-                message=(
-                    f"{operator.username} 将坏例候选 #{candidate.id} 转交 DEV 分析"
-                ),
-                level="warning",
-                payload={
-                    "candidate_id": candidate.id,
-                    "promotion_id": promotion.id,
-                },
-            )
-        except Exception:
-            logger.exception("坏例转交通知埋点异常（已忽略）")
+        # ARCH-009：统一走 ApprovalService 的 approval.case_flow_submitted。
         return PromotionOut.model_validate(promotion)
 
 
-def _forbid_self_review(promotion: ApprovalRequest, reviewer: CurrentUser) -> None:
-    """同一用户不得审批自己发起的流转单（双向都适用）。"""
-    if promotion.submitted_by == reviewer.username:
+def _forbid_self_review(
+    promotion: ApprovalRequest, reviewer: CurrentUser, *, break_glass: bool = False
+) -> None:
+    """同一用户不得审批自己发起的流转单；仅超管显式 break_glass 放行。"""
+    if (
+        promotion.submitted_by == reviewer.username
+        and not (break_glass and is_platform_admin(reviewer))
+    ):
         raise ForbiddenError(
             "禁止审批自己发起的流转单", code="SELF_APPROVAL_FORBIDDEN"
         )
@@ -2522,31 +2467,8 @@ async def _approve_qa_to_dev(
     )
     if source_case is not None:
         source_case.updated_by = reviewer.username
-    submitted_user_id = await db.scalar(
-        select(SysUser.id).where(SysUser.username == promotion.submitted_by)
-    )
     await db.commit()
-    try:
-        from agent_eval.services.notifications.emitter import emit_notification_event
-
-        await emit_notification_event(
-            "case_transfer.approved",
-            project_id=promotion.source_project_id,
-            domain_id=promotion.domain_id,
-            actor=reviewer,
-            owner_user_id=submitted_user_id,
-            resource_type="case_promotion",
-            resource_id=promotion.id,
-            title="测试下发用例已接收",
-            message=f"{reviewer.username} 已接收用例 {target_case.code} 的测试下发",
-            payload={
-                "promotion_id": promotion.id,
-                "direction": promotion.direction,
-                "target_case_id": target_case.id,
-            },
-        )
-    except Exception:
-        logger.exception("用例流转审批通知埋点异常（已忽略）")
+    # ARCH-009：通知统一由 ApprovalService._notify_decided 发射。
     return PromotionOut.model_validate(promotion)
 
 
@@ -2557,6 +2479,7 @@ async def approve_promotion(
     reviewer: CurrentUser,
     comment: str | None = None,
     preserve_golden: bool = False,
+    break_glass: bool = False,
 ) -> PromotionOut:
     """审批合入流转单。
 
@@ -2570,7 +2493,7 @@ async def approve_promotion(
             raise ForbiddenError("只能在流转目标项目内评审该流转单")
         if promotion.status != "PENDING":
             raise ConflictError("仅待评审的流转单可以批准")
-        _forbid_self_review(promotion, reviewer)
+        _forbid_self_review(promotion, reviewer, break_glass=break_glass)
         if preserve_golden and not (
             promotion.direction == "DEV_TO_QA" and promotion.action_type == "UPDATE"
         ):
@@ -2790,32 +2713,7 @@ async def approve_promotion(
             detail=detail,
         )
         await db.commit()
-        submitted_user_id = await db.scalar(
-            select(SysUser.id).where(SysUser.username == promotion.submitted_by)
-        )
-        try:
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            await emit_notification_event(
-                "case_promotion.approved",
-                project_id=promotion.source_project_id,
-                domain_id=promotion.domain_id,
-                actor=reviewer,
-                owner_user_id=submitted_user_id,
-                resource_type="case_promotion",
-                resource_id=promotion.id,
-                title="用例晋级已通过",
-                message=f"{reviewer.username} 已批准用例 {source_case.code} 晋级",
-                payload={
-                    "promotion_id": promotion.id,
-                    "target_case_id": target_case.id,
-                    "source_case_id": source_case.id,
-                },
-            )
-        except Exception:
-            logger.exception("用例晋级审批通知埋点异常（已忽略）")
+        # ARCH-009：通知统一由 ApprovalService._notify_decided 发射。
         return PromotionOut.model_validate(promotion)
 
 
@@ -2865,44 +2763,7 @@ async def _review_decision(
             },
         )
         await db.commit()
-        try:
-            mapping = {
-                "case_promotion:changes_requested": (
-                    "case_promotion.changes_requested",
-                    "用例晋级退回修改",
-                    "warning",
-                ),
-                "case_promotion:rejected": (
-                    "case_promotion.rejected",
-                    "用例晋级被拒绝",
-                    "error",
-                ),
-            }
-            resolved = mapping.get(action)
-            if resolved is not None:
-                from agent_eval.services.notifications.emitter import (
-                    emit_notification_event,
-                )
-
-                event_type, title, level = resolved
-                await emit_notification_event(
-                    event_type,
-                    project_id=promotion.source_project_id,
-                    domain_id=promotion.domain_id,
-                    actor=reviewer,
-                    resource_type="case_promotion",
-                    resource_id=promotion.id,
-                    title=title,
-                    message=f"{reviewer.username} 处理了流转单 #{promotion.id}：{comment or title}",
-                    level=level,
-                    payload={
-                        "promotion_id": promotion.id,
-                        "direction": promotion.direction,
-                        "status": status,
-                    },
-                )
-        except Exception:
-            logger.exception("用例流转评审通知埋点异常（已忽略）")
+        # ARCH-009：统一走 ApprovalService 的 approval.* 通知。
         return PromotionOut.model_validate(promotion)
 
 
@@ -2951,26 +2812,7 @@ async def withdraw_promotion(
             },
         )
         await db.commit()
-        try:
-            from agent_eval.services.notifications.emitter import emit_notification_event
-
-            await emit_notification_event(
-                "case_promotion.withdrawn",
-                project_id=promotion.source_project_id,
-                domain_id=promotion.domain_id,
-                actor=operator,
-                resource_type="case_promotion",
-                resource_id=promotion.id,
-                title="用例流转已撤回",
-                message=f"{operator.username} 撤回了流转单 #{promotion.id}",
-                level="warning",
-                payload={
-                    "promotion_id": promotion.id,
-                    "direction": promotion.direction,
-                },
-            )
-        except Exception:
-            logger.exception("用例流转撤回通知埋点异常（已忽略）")
+        # ARCH-009：统一走 ApprovalService 的 approval.withdrawn 通知。
         return PromotionOut.model_validate(promotion)
 
 

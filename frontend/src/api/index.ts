@@ -498,6 +498,10 @@ export const api = {
       http.post<{ dev_case_id: number; ignored_upstream_version: number }>(
         `/case-flow/cases/${caseId}/ignore-upstream`,
       ),
+    syncUpstream: (caseId: number) =>
+      http.post<Record<string, unknown>>(
+        `/case-flow/cases/${caseId}/sync-upstream`,
+      ),
     submitPromotions: async (payload: {
       source_case_ids: number[]
       note?: string | null

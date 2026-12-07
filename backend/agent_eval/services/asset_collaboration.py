@@ -47,6 +47,8 @@ _EXCLUDED_COPY_FIELDS: frozenset[str] = frozenset(
         "created_at",
         "updated_at",
         "version",
+        # ARCH-009 SEC-03：is_active 必须由目标作用域凭据状态决定，绝不跟随源资产复制
+        "is_active",
         "forked_from_id",
         "forked_from_version",
         "deprecated_at",
@@ -223,6 +225,83 @@ def _has_required_credentials(spec: AssetSpec, data: dict[str, Any]) -> bool:
     return True
 
 
+async def complete_pending_asset_approvals(
+    db: AsyncSession,
+    *,
+    kind: str,
+    resource_type: str,
+    resource_id: int,
+    reviewer: CurrentUser,
+    result_resource_id: int | None,
+    target_domain_id: int | None = None,
+    exclude_approval_id: int | None = None,
+) -> list[Any]:
+    """持权者直办后自动完结同资源在途审批单（ARCH-009 §2.2 / P1-07）。
+
+    必须与直办写入处于同一事务：调用方负责 ``commit``。通知在事务提交后由
+    :func:`notify_completed_asset_approvals` 统一发射，避免脏读。
+    """
+    from agent_eval.models.approval import ApprovalRequest
+    from agent_eval.models.enums import ApprovalStatus
+
+    conditions = [
+        ApprovalRequest.kind == kind,
+        ApprovalRequest.status == ApprovalStatus.PENDING.value,
+        ApprovalRequest.resource_type == resource_type,
+        ApprovalRequest.resource_id == int(resource_id),
+    ]
+    if target_domain_id is not None:
+        conditions.append(ApprovalRequest.target_domain_id == int(target_domain_id))
+    if exclude_approval_id is not None:
+        conditions.append(ApprovalRequest.id != int(exclude_approval_id))
+    rows = (
+        await db.execute(
+            select(ApprovalRequest)
+            .where(*conditions)
+            .order_by(ApprovalRequest.id)
+            .with_for_update()
+        )
+    ).scalars().all()
+    for row in rows:
+        row.status = ApprovalStatus.APPROVED.value
+        row.reviewer_id = reviewer.id
+        row.reviewer_name = reviewer.username
+        row.review_comment = "持权者已直接执行，审批单自动完结"
+        row.reviewed_at = now()
+        row.last_error = None
+        if result_resource_id is not None:
+            row.result_resource_id = int(result_resource_id)
+        write_audit(
+            db,
+            project_id=row.target_project_id or row.source_project_id,
+            domain_id=row.target_domain_id or row.source_domain_id,
+            user=reviewer,
+            action="approval.approved",
+            resource="approval_request",
+            resource_id=int(row.id),
+            detail={
+                "kind": row.kind,
+                "approval_id": int(row.id),
+                "auto_completed_by_direct_action": True,
+                "result_resource_id": result_resource_id,
+            },
+        )
+    return list(rows)
+
+
+async def notify_completed_asset_approvals(
+    rows: list[Any], reviewer: CurrentUser
+) -> None:
+    """直办自动完结审批单后发送统一 ``approval.approved`` 通知（非阻塞）。"""
+    if not rows:
+        return
+    from agent_eval.services.approvals.service import ApprovalService
+
+    service = ApprovalService()
+    for row in rows:
+        await service._notify_decided(row, reviewer, "approved")
+
+
 def _is_loopback_url(value: Any) -> bool:
     if not isinstance(value, str) or not value.strip():
         return False
@@ -286,7 +365,15 @@ async def _materialize_prompt_version(
     )
 
 
-async def _target_has_live_model(db: AsyncSession, spec: AssetSpec, data: dict[str, Any], *, project_id: int | None, domain_id: int | None) -> bool:
+async def _target_has_live_model(
+    db: AsyncSession,
+    spec: AssetSpec,
+    data: dict[str, Any],
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+    exclude_id: int | None = None,
+) -> bool:
     """目标作用域是否已有同「单活角色」（SIMULATOR / CASE_AUTHOR）的活跃模型。
 
     与 ``api/v1/models._ensure_single_active`` 口径一致：同一作用域内同一单活角色仅允许一个启用项，
@@ -302,6 +389,8 @@ async def _target_has_live_model(db: AsyncSession, spec: AssetSpec, data: dict[s
     )
     stmt = stmt.where(spec.model.project_id.is_(None) if project_id is None else spec.model.project_id == project_id)  # type: ignore[attr-defined]
     stmt = stmt.where(spec.model.domain_id.is_(None) if domain_id is None else spec.model.domain_id == domain_id)  # type: ignore[attr-defined]
+    if exclude_id is not None:
+        stmt = stmt.where(spec.model.id != int(exclude_id))  # type: ignore[attr-defined]
     return (await db.execute(stmt)).scalars().first() is not None
 
 
@@ -567,6 +656,8 @@ async def publish_asset_to_domain(
     overwrite: bool = False,
     credential_patch: dict[str, Any] | None = None,
     confirm_no_auth: bool = False,
+    complete_pending: bool = True,
+    current_approval_id: int | None = None,
 ) -> Any:
     """把本阶段私有资产发布为业务域共享标准（版本递增，不覆写历史）。
 
@@ -609,14 +700,19 @@ async def publish_asset_to_domain(
             data["source_id"] = None
     async with scope_write_context(db, target_scope):
         if existing is None:
-            if _is_model_spec(spec) and await _target_has_live_model(db, spec, data, project_id=None, domain_id=info.domain_id):
-                data["is_active"] = False
-            # ARCH-009 §5.1：首次新建缺密模型 / 底座默认停用，待补密后启用
+            # ARCH-009 §5.1：首次新建缺密模型 / 底座默认停用，待补密后启用。
+            # source_active 仅作为“源本身可用”的前提，绝不直接复制源 is_active。
+            source_active = bool(getattr(source, "is_active", True))
             if not _has_required_credentials(spec, data):
-                if spec.resource == "telemetry_provider" and confirm_no_auth:
-                    data["is_active"] = True
-                else:
-                    data["is_active"] = False
+                source_active = bool(
+                    spec.resource == "telemetry_provider" and confirm_no_auth
+                )
+            if _is_model_spec(spec) and await _target_has_live_model(
+                db, spec, data, project_id=None, domain_id=info.domain_id
+            ):
+                source_active = False
+            if hasattr(spec.model, "is_active"):
+                data["is_active"] = source_active
             target = spec.model(**data, project_id=None, domain_id=info.domain_id)  # type: ignore[call-arg]
             setattr(target, spec.version_attr, 1)
             target.forked_from_id = source.forked_from_id or source.id  # type: ignore[attr-defined]
@@ -626,9 +722,10 @@ async def publish_asset_to_domain(
             action = "created"
         else:
             target = existing
+            # 覆盖更新必须保留目标既有 is_active / 密文；data 已不含 is_active。
+            # 仅审批人显式补密时才允许重新启用。
             for key, value in data.items():
                 setattr(target, key, value)
-            # 覆盖更新若显式补密，则允许重新启用
             if credential_patch and hasattr(target, "is_active"):
                 target.is_active = True
             setattr(target, spec.version_attr, _version_of(target, spec) + 1)
@@ -663,9 +760,22 @@ async def publish_asset_to_domain(
             resource_id=target.id,
             detail={"source_id": source.id, "source_code": code, "target_version": _version_of(target, spec), "action": action},
         )
+        completed: list[Any] = []
+        if complete_pending:
+            completed = await complete_pending_asset_approvals(
+                db,
+                kind="ASSET_PUBLISH",
+                resource_type=spec.resource,
+                resource_id=int(source.id),
+                reviewer=user,
+                result_resource_id=int(target.id),
+                target_domain_id=int(info.domain_id),
+                exclude_approval_id=current_approval_id,
+            )
         await db.flush()
         await db.commit()
         await db.refresh(target)
+    await notify_completed_asset_approvals(completed, user)
     _invalidate_model_cache_if_needed(spec)
     try:
         from agent_eval.services.notifications.emitter import emit_notification_event
@@ -701,45 +811,6 @@ async def publish_asset_to_domain(
     except Exception:
         logger.exception("L2 资产发布通知埋点异常（已忽略）")
     return target
-
-
-async def request_publish_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user: CurrentUser) -> None:
-    """非域写权者提申请：仅落审计 + 通知，由域负责人采纳发布。"""
-    _bind_specs()
-    info = _require_project_context()
-    source = await _load_visible(db, spec, asset_id)
-    if source.project_id is None or source.project_id != info.id:
-        raise AppError(f"仅本阶段私有{spec.label}可以发起业务域发布申请", code="INVALID_PUBLISH_REQUEST", status_code=400)
-    write_audit(
-        db,
-        project_id=info.id,
-        domain_id=info.domain_id,
-        user=user,
-        action=f"asset:publish_requested_{spec.resource}",
-        resource=spec.resource,
-        resource_id=source.id,
-        detail={"code": _code_of(source, spec), "name": source.name},
-    )
-    await db.commit()
-    try:
-        if spec.resource == "prompt_template":
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            await emit_notification_event(
-                "prompt.publish_requested",
-                project_id=info.id,
-                domain_id=info.domain_id,
-                actor=user,
-                resource_type=spec.resource,
-                resource_id=source.id,
-                title="开发请求采纳 Prompt",
-                message=f"{user.username} 请求将 Prompt {_code_of(source, spec)} 采纳发布至业务域共享",
-                payload={"code": _code_of(source, spec)},
-            )
-    except Exception:
-        logger.exception("L2 资产发布申请通知埋点异常（已忽略）")
 
 
 async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user: CurrentUser) -> dict[str, Any]:
@@ -850,27 +921,29 @@ async def deprecate_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user
     return asset
 
 
-async def promote_to_platform(db: AsyncSession, spec: AssetSpec, asset_id: int, user: CurrentUser) -> dict[str, Any]:
-    """DOMAIN → PLATFORM 跨域提升：多域主管发起申请，仅 SYSTEM_ADMIN 可执行沉淀（密钥一律剥离）。"""
+async def promote_to_platform(
+    db: AsyncSession,
+    spec: AssetSpec,
+    asset_id: int,
+    user: CurrentUser,
+    *,
+    credential_patch: dict[str, Any] | None = None,
+    confirm_no_auth: bool = False,
+    complete_pending: bool = True,
+    current_approval_id: int | None = None,
+) -> dict[str, Any]:
+    """DOMAIN → PLATFORM 跨域提升：仅 ``SYSTEM_ADMIN`` 可直办（非管理员 403）。
+
+    其他域维护者应通过 ``/api/v1/approvals`` 提交 ``ASSET_PROMOTE_PLATFORM``。
+    """
     _bind_specs()
     asset = await _load_visible(db, spec, asset_id)
     if asset.domain_id is None:
         raise AppError("仅业务域共享资产可以提升为平台共享资产", code="INVALID_PROMOTE_SOURCE", status_code=400)
-    if not await can_manage_domain_assets(db, user, int(asset.domain_id)) and not is_platform_admin(user):
-        raise ForbiddenError("仅本域资产维护者或平台管理员可以发起提升申请")
     if not is_platform_admin(user):
-        write_audit(
-            db,
-            project_id=current_project_var.get().id if current_project_var.get() else None,
-            domain_id=asset.domain_id,
-            user=user,
-            action=f"asset:promote_platform_requested_{spec.resource}",
-            resource=spec.resource,
-            resource_id=asset.id,
-            detail={"code": _code_of(asset, spec)},
+        raise ForbiddenError(
+            "仅系统管理员可以直接提升至平台；域维护者请通过审批中心提交 ASSET_PROMOTE_PLATFORM"
         )
-        await db.commit()
-        return {"status": "REQUESTED", "message": "已向系统管理员提交 DOMAIN → PLATFORM 提升申请"}
     code = _code_of(asset, spec)
     exists = (
         await db.execute(
@@ -885,14 +958,23 @@ async def promote_to_platform(db: AsyncSession, spec: AssetSpec, asset_id: int, 
         raise ConflictError(f"平台已存在同编码共享{spec.label}")
     data = _copy_columns(asset)
     _apply_secret_strip(data, spec)
+    _apply_credential_patch(data, spec, credential_patch)
+    source_active = bool(getattr(asset, "is_active", True))
+    if not _has_required_credentials(spec, data):
+        source_active = bool(
+            spec.resource == "telemetry_provider" and confirm_no_auth
+        )
+    if _is_model_spec(spec) and await _target_has_live_model(
+        db, spec, data, project_id=None, domain_id=None
+    ):
+        source_active = False
+    if hasattr(spec.model, "is_active"):
+        data["is_active"] = source_active
     async with scope_write_context(db, ScopeTarget(scope="PLATFORM", project_id=None, domain_id=None, requires_bypass=True)):
         target = spec.model(**data, project_id=None, domain_id=None)  # type: ignore[call-arg]
         setattr(target, spec.version_attr, 1)
         target.forked_from_id = asset.id  # type: ignore[attr-defined]
         target.forked_from_version = _version_of(asset, spec)  # type: ignore[attr-defined]
-        if _is_model_spec(spec) and await _target_has_live_model(db, spec, data, project_id=None, domain_id=None):
-            data["is_active"] = False
-            target.is_active = False
         db.add(target)
         await db.flush()
         if _is_prompt_spec(spec):
@@ -917,9 +999,21 @@ async def promote_to_platform(db: AsyncSession, spec: AssetSpec, asset_id: int, 
             resource_id=None,
             detail={"source_id": asset.id, "source_code": code, "cleared": sorted(spec.secret_fields)},
         )
+        completed: list[Any] = []
+        if complete_pending:
+            completed = await complete_pending_asset_approvals(
+                db,
+                kind="ASSET_PROMOTE_PLATFORM",
+                resource_type=spec.resource,
+                resource_id=int(asset.id),
+                reviewer=user,
+                result_resource_id=int(target.id),
+                exclude_approval_id=current_approval_id,
+            )
         await db.flush()
         await db.commit()
         await db.refresh(target)
+    await notify_completed_asset_approvals(completed, user)
     _invalidate_model_cache_if_needed(spec)
     return {"status": "PROMOTED", "id": target.id, "code": code}
 

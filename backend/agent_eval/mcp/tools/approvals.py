@@ -72,9 +72,13 @@ async def manage_approvals_impl(
     env_id: int | None = None,
     project_id: int | None = None,
     domain_id: int | None = None,
+    domain_ids: list[int] | None = None,
     requested_role_id: int | None = None,
+    candidate_id: int | None = None,
     domain_code: str | None = None,
     domain_name: str | None = None,
+    description: str | None = None,
+    stages: list[str] | None = None,
     note: str | None = None,
     comment: str | None = None,
     box: str = "incoming",
@@ -133,18 +137,26 @@ async def manage_approvals_impl(
             body["resource_id"] = int(resource_id)
         if case_ids:
             body["case_ids"] = [int(item) for item in case_ids]
+        if candidate_id is not None:
+            body["candidate_id"] = int(candidate_id)
         if env_id is not None:
             body["env_id"] = int(env_id)
         if project_id is not None:
             body["project_id"] = int(project_id)
         if domain_id is not None:
             body["domain_id"] = int(domain_id)
+        if domain_ids:
+            body["domain_ids"] = [int(item) for item in domain_ids]
         if requested_role_id is not None:
             body["requested_role_id"] = int(requested_role_id)
         if domain_code:
             body["domain_code"] = domain_code
         if domain_name:
             body["domain_name"] = domain_name
+        if description:
+            body["description"] = description
+        if stages:
+            body["stages"] = [str(item) for item in stages]
         if overwrite_existing:
             body["overwrite_existing"] = True
         data = await client.request_json("POST", "/approvals", json_body=body)
@@ -237,9 +249,13 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         env_id: int | None = None,
         project_id: int | None = None,
         domain_id: int | None = None,
+        domain_ids: list[int] | None = None,
         requested_role_id: int | None = None,
+        candidate_id: int | None = None,
         domain_code: str | None = None,
         domain_name: str | None = None,
+        description: str | None = None,
+        stages: list[str] | None = None,
         note: str | None = None,
         comment: str | None = None,
         box: str = "incoming",
@@ -271,9 +287,13 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     env_id=env_id,
                     project_id=project_id,
                     domain_id=domain_id,
+                    domain_ids=domain_ids,
                     requested_role_id=requested_role_id,
+                    candidate_id=candidate_id,
                     domain_code=domain_code,
                     domain_name=domain_name,
+                    description=description,
+                    stages=stages,
                     note=note,
                     comment=comment,
                     box=box,

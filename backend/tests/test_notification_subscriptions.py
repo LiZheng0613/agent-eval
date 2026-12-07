@@ -1554,48 +1554,37 @@ async def test_matrix_upsert_invalid_scope_reference_returns_422() -> None:
         await _cleanup([uid], [])
 
 
-@pytest.mark.skip(reason="ARCH-009: /environments/{id}/request-publish 已收口至 /approvals")
 async def test_environment_publish_notification_failure_is_non_blocking(
     monkeypatch,
 ) -> None:
-    """P2：通知埋点异常绝不影响环境发布申请主流程。"""
+    """P2：统一审批提交通知埋点异常绝不影响 ENV_SHARE 主流程。"""
     from types import SimpleNamespace
 
-    import agent_eval.api.v1.environments as environments_api
-
-    class FakeDB:
-        def __init__(self) -> None:
-            self.committed = 0
-
-        def add(self, _row: Any) -> None:
-            return None
-
-        async def get(self, model: Any, _pk: Any) -> Any:
-            if getattr(model, "__name__", "") == "Project":
-                return SimpleNamespace(domain_id=3)
-            return None
-
-        async def commit(self) -> None:
-            self.committed += 1
-
-    env = SimpleNamespace(id=9, code="ENV-9", name="发布环境", project_id=4)
-
-    async def fake_get_env(*_args: Any, **_kwargs: Any) -> Any:
-        return env
+    from agent_eval.services.approvals import ApprovalService
 
     async def boom_emit(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("notification subsystem down")
 
-    monkeypatch.setattr(environments_api, "_get_env", fake_get_env)
     monkeypatch.setattr(
         "agent_eval.services.notifications.emitter.emit_notification_event",
         boom_emit,
     )
+    approval = SimpleNamespace(
+        id=9,
+        kind="ENV_SHARE_IN_PROJECT",
+        status="PENDING",
+        title="环境转共享申请",
+        summary="alice 申请将个人环境转为项目共享",
+        target_project_id=4,
+        source_project_id=4,
+        target_domain_id=3,
+        source_domain_id=3,
+        resource_type="environment",
+        resource_id=9,
+    )
     user = SimpleNamespace(id=1, username="alice", token_id=None)
-    db = FakeDB()
-    result = await environments_api.request_publish_environment(9, db=db, user=user)
-    assert "已提醒" in result.message
-    assert db.committed == 1
+    # 不应向上抛异常（通知失败仅记录日志）。
+    await ApprovalService()._notify_submitted(approval, user)
 
 
 async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:

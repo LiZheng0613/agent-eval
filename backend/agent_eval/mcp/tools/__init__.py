@@ -131,7 +131,8 @@ _GLOBAL_ONLY_TOOLS = frozenset(
 )
 
 #: 写 / 破坏性工具 → 所需写作用域（未申请则从 tools/list 动态隐藏）。
-_WRITE_TOOL_REQUIREMENTS: dict[str, str] = {
+#: 值可为单个 scope，或「任一满足即可」的 scope 元组（统一审批工具跨多个审批域）。
+_WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "create_task": "task:create",
     "control_task": "task:stop",
     "update_task_config": "task:create",
@@ -155,6 +156,17 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str] = {
     "manage_ops_workers": "ops:workers:drain",
     "manage_access_and_audit": "audit:read",
     "manage_maintenance": "maintenance:read",
+    # ARCH-009 P1-08：统一审批工具按任一审批域权限裁剪；只读 dashboard PAT
+    # 不得在 tools/list 看到 / 调用它。
+    "manage_approvals": (
+        "case_flow:promote_approve",
+        "domain:asset_write",
+        "domain:members:manage",
+        "project:members:manage",
+        "env:manage_shared",
+        "user:write",
+        "domain:manage",
+    ),
 }
 
 #: 工具入口的只读 / 写动作权限拆分（P2-01）。
@@ -217,8 +229,10 @@ def filter_tools_for_token(tools: list[Any]) -> list[Any]:
             result.append(tool)
             continue
         required = _WRITE_TOOL_REQUIREMENTS.get(name)
-        if required is not None and scopes is not None and not _scope_allows(scopes, required):
-            continue
+        if required is not None and scopes is not None:
+            accepted = (required,) if isinstance(required, str) else required
+            if not any(_scope_allows(scopes, item) for item in accepted):
+                continue
         result.append(tool)
     return result
 

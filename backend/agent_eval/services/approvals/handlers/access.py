@@ -286,6 +286,8 @@ class AccessHandler(ApprovalHandler):
             role_id = int(action.approved_role_id or detail.get("requested_role_id") or 0)
             if not role_id:
                 raise ValidationError("缺少审批角色")
+            # P2-07：审批人调整角色时必须校验目标作用域与 ACTIVE 状态
+            await _active_role(db, role_id, "PROJECT")
             member = await db.scalar(
                 select(ProjectMember).where(
                     ProjectMember.project_id == int(approval.target_project_id),
@@ -322,6 +324,7 @@ class AccessHandler(ApprovalHandler):
             role_id = int(action.approved_role_id or detail.get("requested_role_id") or 0)
             if not role_id:
                 raise ValidationError("缺少审批角色")
+            await _active_role(db, role_id, "DOMAIN")
             member = await db.scalar(
                 select(DomainMember).where(
                     DomainMember.domain_id == int(approval.target_domain_id),

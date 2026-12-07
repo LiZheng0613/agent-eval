@@ -64,6 +64,9 @@ function logout(): void {
           <RouterLink to="/domains" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'domains-home' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
             多项目总览
           </RouterLink>
+          <RouterLink to="/approvals" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'approvals-global' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
+            审批中心
+          </RouterLink>
           <RouterLink to="/me" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'personal-center' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
             个人中心
           </RouterLink>

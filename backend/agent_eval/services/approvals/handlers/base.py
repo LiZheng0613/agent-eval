@@ -24,6 +24,9 @@ _SECRET_KEY_MARKERS: tuple[str, ...] = (
     "credential",
     "cookie",
     "serve_password",
+    "phone",
+    "mobile",
+    "email",
 )
 #: 允许透传的「是否配置了密钥」布尔标记
 _SECRET_FLAGS: frozenset[str] = frozenset(
@@ -35,6 +38,8 @@ _SECRET_FLAGS: frozenset[str] = frozenset(
         "has_auth_config",
         "credential_required",
         "credential_configured",
+        "email_masked",
+        "phone_masked",
     }
 )
 
@@ -54,7 +59,22 @@ def redact_payload(value: Any) -> Any:
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
-            if is_secret_key(str(key)) and not str(key).lower().endswith("_encrypted"):
+            key_text = str(key)
+            if key_text.lower() in {"request_variables", "variables"}:
+                # ARCH-009 P2-04：用例请求变量可能含手机号 / Token，仅保留键名。
+                if isinstance(item, dict):
+                    cleaned[key_text] = {str(k): "***" for k in item}
+                elif isinstance(item, list):
+                    cleaned[key_text] = [
+                        {str(k): "***" for k in row}
+                        if isinstance(row, dict)
+                        else "***"
+                        for row in item
+                    ]
+                else:
+                    cleaned[key_text] = "***" if item not in (None, "") else item
+                continue
+            if is_secret_key(key_text) and not key_text.lower().endswith("_encrypted"):
                 if isinstance(item, bool):
                     cleaned[key] = item
                 elif item is not None and item != "":

@@ -87,7 +87,6 @@ async def _purge_users(ids: list[int]) -> None:
 # =========================================================================== #
 # FIX-01
 # =========================================================================== #
-@pytest.mark.skip(reason="ARCH-009 Clean-Slate: 旧 /workspaces/join-requests 已收口至 /approvals")
 async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac_world: dict) -> None:  # noqa: F811
     """P0-08b：同一用户可同时向同域 DEV 与 QA 提交 PENDING 入项申请，重复申请同一项目 409。"""
     sfx = uuid.uuid4().hex[:6]
@@ -103,11 +102,11 @@ async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac
         try:
             _, h = await _login(client, f"fix01_joiner_{sfx}")
             resp = await client.post(
-                "/workspaces/join-requests",
+                "/approvals",
                 headers=h,
-                json={"target_type": "PROJECT", "requested_role_id": runner_role.id, "project_id": bill_dev.id, "reason": "加入 DEV"},
+                json={"kind": "JOIN_PROJECT", "requested_role_id": runner_role.id, "project_id": bill_dev.id, "note": "加入 DEV"},
             )
-            assert resp.status_code == 201, resp.text
+            assert resp.status_code == 200, resp.text
             # 目录：仅 ask-bill-dev 标记 pending；ask-bill-qa 与整个 ask-bill 域不得被标记
             directory = (await client.get("/workspaces/directory", headers=h)).json()
             assert next(p for p in directory["projects"] if p["id"] == bill_dev.id)["pending"] is True
@@ -115,22 +114,26 @@ async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac
             assert next(d for d in directory["domains"] if d["id"] == bill_dev.domain_id)["pending"] is False
             # 同域第 2 个项目（QA）仍可提交 —— 旧的部分唯一索引会在此处 500
             resp = await client.post(
-                "/workspaces/join-requests",
+                "/approvals",
                 headers=h,
-                json={"target_type": "PROJECT", "requested_role_id": runner_role.id, "project_id": bill_qa.id, "reason": "加入 QA"},
+                json={"kind": "JOIN_PROJECT", "requested_role_id": runner_role.id, "project_id": bill_qa.id, "note": "加入 QA"},
             )
-            assert resp.status_code == 201, resp.text
-            assert resp.json()["created"][0]["domain_id"] == bill_dev.domain_id
+            assert resp.status_code == 200, resp.text
+            second = resp.json()["created"][0]
+            detail = await client.get(f"/approvals/{second['id']}", headers=h)
+            assert detail.status_code == 200, detail.text
+            assert detail.json()["target_domain_id"] == bill_dev.domain_id
             # 重复申请同一项目 → 409（而非 500）
             resp = await client.post(
-                "/workspaces/join-requests",
+                "/approvals",
                 headers=h,
-                json={"target_type": "PROJECT", "requested_role_id": runner_role.id, "project_id": bill_dev.id},
+                json={"kind": "JOIN_PROJECT", "requested_role_id": runner_role.id, "project_id": bill_dev.id},
             )
             assert resp.status_code == 409, resp.text
-            resp = await client.get("/workspaces/join-requests/my", headers=h)
-            pending = [r for r in resp.json() if r["status"] == "PENDING"]
-            assert {r["project_id"] for r in pending} == {bill_dev.id, bill_qa.id}
+            resp = await client.get("/approvals", headers=h, params={"box": "outgoing", "category": "ACCESS"})
+            assert resp.status_code == 200, resp.text
+            pending = [r for r in resp.json()["items"] if r["status"] == "PENDING"]
+            assert {r["target_project_id"] for r in pending} == {bill_dev.id, bill_qa.id}
         finally:
             async with open_bypass_session() as db:
                 await db.execute(delete(DomainRegistrationRequest).where(DomainRegistrationRequest.requested_by_id == uid))
@@ -157,13 +160,8 @@ def test_fix01_role_permission_fallback_covers_domain_roles() -> None:
         assert "DOMAIN_ROLE_PERMISSIONS.get(role_code" in (BACKEND_ROOT / rel).read_text(encoding="utf-8")
 
 
-@pytest.mark.skip(reason="ARCH-009 Clean-Slate: 旧三张审批表已删除，迁移回滚断言不再适用")
 async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    """P0-08a：临时数据库中真实执行 upgrade → 写入 USER / GLOBAL / PROJECT 令牌 → downgrade → upgrade。
-
-    downgrade 后 ``prompt_template.forked_from_id``（旧迁移创建）必须保留；重新 upgrade 后
-    部分唯一索引谓词为新定义；``sys_api_token.project_id`` 恢复 NOT NULL。
-    """
+    """ARCH-009：真实迁移 upgrade → downgrade → upgrade，校验单表归一与旧表裁撤。"""
     import psycopg
 
     admin_url = os.environ.get("MIGRATION_DATABASE_URL") or ""
@@ -180,7 +178,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
     tmp_db = f"agent_eval_mig_{uuid.uuid4().hex[:8]}"
     admin_db_url = f"{prefix}postgres{suffix}"
     tmp_url = f"{prefix}{tmp_db}{suffix}"
-    psycopg_prefix = prefix.replace('+psycopg', '')
+    psycopg_prefix = prefix.replace("+psycopg", "")
     with psycopg.connect(admin_db_url.replace("+psycopg", ""), autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{tmp_db}"')
     monkeypatch.setattr(settings, "migration_database_url", tmp_url)
@@ -188,63 +186,68 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
         cfg = alembic_config()
         command.upgrade(cfg, "head")
         with psycopg.connect(f"{psycopg_prefix}{tmp_db}{suffix}") as conn:
-            # 迁移链只建结构不灌种子：按最小列集写入内置超管角色 / 业务域 / 项目 / 持有人
-            conn.execute(
-                "INSERT INTO sys_role (code, name, data_scope, is_system, status, scope, created_at, updated_at) "
-                "VALUES ('SYSTEM_ADMIN', '系统管理员', 'ALL', true, 'ACTIVE', 'PLATFORM', now(), now()) RETURNING id"
-            )
-            admin_role = conn.execute("SELECT id FROM sys_role WHERE code = 'SYSTEM_ADMIN'").fetchone()
-            assert admin_role is not None
-            conn.execute(
-                "INSERT INTO agent_domain (code, name, is_active, created_at, updated_at) VALUES ('mig-dom', '迁移域', true, now(), now()) RETURNING id"
-            )
-            dom_id = conn.execute("SELECT id FROM agent_domain WHERE code = 'mig-dom'").fetchone()[0]
-            conn.execute(
-                "INSERT INTO project (domain_id, code, name, stage, is_active, created_at, updated_at) VALUES (%s, 'mig-dom-dev', '迁移开发', 'DEV', true, now(), now()) RETURNING id",
-                (dom_id,),
-            )
-            proj_id = conn.execute("SELECT id FROM project WHERE code = 'mig-dom-dev'").fetchone()[0]
-            conn.execute(
-                "INSERT INTO sys_user (username, username_lower, display_name, password_hash, status, must_change_password, token_version, failed_login_count, created_at, updated_at) "
-                "VALUES ('mig_admin', 'mig_admin', 'mig', 'x', 'ACTIVE', false, 1, 0, now(), now()) RETURNING id"
-            )
-            user_id = conn.execute("SELECT id FROM sys_user WHERE username = 'mig_admin'").fetchone()[0]
-            conn.execute("INSERT INTO sys_user_role (user_id, role_id, created_at) VALUES (%s, %s, now())", (user_id, admin_role[0]))
-            for scope_type, project_value in (("USER", None), ("GLOBAL", None), ("PROJECT", proj_id)):
-                conn.execute(
-                    "INSERT INTO sys_api_token (user_id, project_id, name, token_prefix, token_hash, scopes, scope_type, created_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, now())",
-                    (user_id, project_value, f"mig-{scope_type}", f"ae_xx_{scope_type[:4]}", f"h{scope_type}", '["case:read"]', scope_type),
+            version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+            assert version == "i4d5e6f7a8b9"
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
                 )
-            fk = conn.execute(
-                "SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'fk_prompt_template_forked_from_id_prompt_template'"
+            }
+            assert "approval_request" in tables
+            assert {"case_promotion", "project_join_request", "domain_registration_request"}.isdisjoint(tables)
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT indexname FROM pg_indexes WHERE tablename='approval_request'"
+                )
+            }
+            assert {
+                "ux_approval_pending_dedupe",
+                "ix_approval_target_project",
+                "ix_approval_target_domain",
+                "ix_approval_target_scope",
+                "ix_approval_requester",
+                "ix_approval_resource",
+                "ix_approval_expires",
+            } <= indexes
+            role_exists = conn.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname='billingqa_app'"
             ).fetchone()
-            assert fk is not None
-        command.downgrade(cfg, "c3f7a9e1d5b2")
+            if role_exists:
+                granted = conn.execute(
+                    "SELECT has_sequence_privilege('billingqa_app', 'approval_request_id_seq', 'USAGE')"
+                ).fetchone()[0]
+                assert granted is True
+        command.downgrade(cfg, "h3c4d5e6f7a8")
         with psycopg.connect(f"{psycopg_prefix}{tmp_db}{suffix}") as conn:
-            cols = {row[0] for row in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'prompt_template'")}
-            assert "forked_from_id" in cols, "downgrade 不得删除旧迁移创建的 forked_from_id"
-            assert {"forked_from_version", "deprecated_at"}.isdisjoint(cols)
-            # 存量 USER / GLOBAL 令牌（project_id 为空）在恢复 NOT NULL 前被清理；PROJECT 令牌保留
-            assert conn.execute("SELECT COUNT(*) FROM sys_api_token WHERE project_id IS NULL").fetchone()[0] == 0
-            assert conn.execute("SELECT COUNT(*) FROM sys_api_token").fetchone()[0] == 1
-            nullable = conn.execute(
-                "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'sys_api_token' AND column_name = 'project_id'"
-            ).fetchone()[0]
-            assert nullable == "NO"
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
+                )
+            }
+            assert "approval_request" not in tables
+            assert {
+                "case_promotion",
+                "project_join_request",
+                "domain_registration_request",
+            } <= tables
         command.upgrade(cfg, "head")
         with psycopg.connect(f"{psycopg_prefix}{tmp_db}{suffix}") as conn:
-            preds = dict(
-                conn.execute(
-                    "SELECT indexname, indexdef FROM pg_indexes WHERE indexname IN ('uq_join_request_pending_domain', 'uq_join_request_pending_project', 'ix_domain_registration_applicant', 'ix_join_request_project_status', 'ix_join_request_domain_status')"
-                ).fetchall()
-            )
-            assert "= 'DOMAIN'::text" in preds["uq_join_request_pending_domain"]
-            assert "= 'PROJECT'::text" not in preds["uq_join_request_pending_domain"]
-            assert "= 'PROJECT'::text" in preds["uq_join_request_pending_project"]
-            assert {"ix_domain_registration_applicant", "ix_join_request_project_status", "ix_join_request_domain_status"} <= set(preds)
-            assert conn.execute("SELECT COUNT(*) FROM sys_api_token WHERE project_id IS NOT NULL").fetchone()[0] == 1
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "h3c4d5e6f7a8"
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
+                )
+            }
+            assert "approval_request" in tables
+            assert {
+                "case_promotion",
+                "project_join_request",
+                "domain_registration_request",
+            }.isdisjoint(tables)
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "i4d5e6f7a8b9"
     finally:
         with psycopg.connect(admin_db_url.replace("+psycopg", ""), autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{tmp_db}"')
@@ -375,6 +378,39 @@ async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict)
             assert (await client.get("/auth/tokens", headers=h)).status_code == 403
             assert (await client.delete(f"/auth/tokens/{tok_id}", headers=h)).status_code == 403
             assert (await client.post("/auth/tokens", headers=h, json={"name": "x", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_qa})).status_code == 403
+            # ARCH-009 P2-17：PAT 不得审批 ACCESS 类申请。
+            async with open_bypass_session() as db:
+                approval = DomainRegistrationRequest(
+                    kind="JOIN_PROJECT",
+                    category="ACCESS",
+                    status="PENDING",
+                    target_scope="PROJECT",
+                    target_project_id=int(bill_qa),
+                    resource_type="project_member",
+                    requested_by_id=int(rbac_world["ids"]["runner"]),
+                    requested_by_name=rbac_world["runner"],
+                    title="PAT 审批边界",
+                    dedupe_key=f"PAT-ACCESS:{uuid.uuid4().hex}",
+                )
+                db.add(approval)
+                await db.commit()
+                pat_approval_id = int(approval.id)
+            try:
+                assert (
+                    await client.post(
+                        f"/approvals/{pat_approval_id}/approve",
+                        headers=h,
+                        json={"comment": "pat should fail"},
+                    )
+                ).status_code == 403
+            finally:
+                async with open_bypass_session() as db:
+                    await db.execute(
+                        delete(DomainRegistrationRequest).where(
+                            DomainRegistrationRequest.id == pat_approval_id
+                        )
+                    )
+                    await db.commit()
         finally:
             async with open_bypass_session() as db:
                 await db.execute(delete(SysApiToken).where(SysApiToken.id == tok_id))

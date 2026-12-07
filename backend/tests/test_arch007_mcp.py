@@ -15,7 +15,6 @@ from agent_eval.core.context import (
 )
 from agent_eval.mcp.client import BackendError
 from agent_eval.mcp.tools import filter_tools_for_token, project_scope
-from agent_eval.mcp.tools.case_flow import manage_case_flow_impl
 from agent_eval.mcp.tools.dashboard import manage_notifications_impl
 from agent_eval.mcp.tools.infra import manage_telemetry_provider
 
@@ -90,27 +89,36 @@ def test_tools_list_dynamic_filter_by_scope() -> None:
         mcp_token_scope_type_var.reset(scope_token)
 
 
-@pytest.mark.skip(reason="ARCH-009: 旧 case-flow 审批 / 环境发布端点已收口至 /approvals")
 async def test_manage_case_flow_approve_requires_two_phase_token() -> None:
+    from agent_eval.mcp.tools.approvals import manage_approvals_impl
+
     client = FakeClient(
         {
-            ("GET", "/case-flow/promotions/38"): {"id": 38, "status": "PENDING_REVIEW"},
-            ("POST", "/case-flow/promotions/38/approve"): {"id": 38, "status": "APPROVED"},
+            ("GET", "/approvals/38"): {
+                "id": 38,
+                "status": "PENDING",
+                "kind": "CASE_PROMOTION",
+            },
+            ("POST", "/approvals/38/approve"): {"id": 38, "status": "APPROVED"},
         }
     )
     actor_token = mcp_actor_id_var.set(7)
     try:
-        first = await manage_case_flow_impl(
-            client, action="approve", promotion_id=38, comment="ok"
+        first = await manage_approvals_impl(
+            client, action="approve", approval_id=38, comment="ok"
         )
         assert first.data["confirm_required"] is True
         token = first.data["confirm_token"]
         assert not any("approve" in path for _m, path, _b in client.calls)
 
-        second = await manage_case_flow_impl(
-            client, action="approve", promotion_id=38, comment="ok", confirm_token=token
+        second = await manage_approvals_impl(
+            client,
+            action="approve",
+            approval_id=38,
+            comment="ok",
+            confirm_token=token,
         )
-        assert second.summary.startswith("已批准")
+        assert second.summary.startswith("已审批通过")
         assert any(path.endswith("/approve") for _m, path, _b in client.calls)
     finally:
         mcp_actor_id_var.reset(actor_token)
@@ -194,14 +202,18 @@ async def test_manage_telemetry_provider_mask_and_paths() -> None:
 # --------------------------------------------------------------------------- #
 # ARCH-007 审查缺陷防回归（P0-01 / P1-01 / P2-01 / P2-09 / P2-10）
 # --------------------------------------------------------------------------- #
-@pytest.mark.skip(reason="ARCH-009: 旧 case-flow 审批 / 环境发布端点已收口至 /approvals")
 async def test_confirm_token_binds_project_code_for_approve_and_abort() -> None:
     from agent_eval.mcp.confirm import confirm_fingerprint
+    from agent_eval.mcp.tools.approvals import manage_approvals_impl
     from agent_eval.mcp.tools.tasks import control_task
 
     client = FakeClient(
         {
-            ("GET", "/case-flow/promotions/38"): {"id": 38, "status": "PENDING_REVIEW"},
+            ("GET", "/approvals/38"): {
+                "id": 38,
+                "status": "PENDING",
+                "kind": "CASE_PROMOTION",
+            },
             ("GET", "/tasks/9"): {"id": 9, "status": "RUNNING"},
         }
     )
@@ -209,16 +221,16 @@ async def test_confirm_token_binds_project_code_for_approve_and_abort() -> None:
     actor_token = mcp_actor_id_var.set(7)
     try:
         async with project_scope(project_code="proj-a"):
-            first = await manage_case_flow_impl(
-                client, action="approve", promotion_id=38, comment="ok"
+            first = await manage_approvals_impl(
+                client, action="approve", approval_id=38, comment="ok"
             )
         token = first.data["confirm_token"]
         assert first.data["confirm_required"] is True
         async with project_scope(project_code="proj-b"):
-            replay = await manage_case_flow_impl(
+            replay = await manage_approvals_impl(
                 client,
                 action="approve",
-                promotion_id=38,
+                approval_id=38,
                 comment="ok",
                 confirm_token=token,
             )
@@ -265,6 +277,26 @@ async def test_global_token_tools_list_filtered_by_scopes() -> None:
         mcp_token_scope_type_var.reset(scope_token)
 
 
+def test_manage_approvals_hidden_from_dashboard_only_token() -> None:
+    tools = [SimpleNamespace(name="manage_approvals")]
+    scope_token = mcp_token_scope_type_var.set("USER")
+    read_token = mcp_scopes_var.set(frozenset({"dashboard:read"}))
+    try:
+        assert filter_tools_for_token(tools) == []
+    finally:
+        mcp_scopes_var.reset(read_token)
+    approve_token = mcp_scopes_var.set(
+        frozenset({"case_flow:promote_approve"})
+    )
+    try:
+        assert [item.name for item in filter_tools_for_token(tools)] == [
+            "manage_approvals"
+        ]
+    finally:
+        mcp_scopes_var.reset(approve_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+
 async def test_readonly_notification_scope_can_inbox_and_mark_read() -> None:
     from agent_eval.core.context import mcp_scopes_var
 
@@ -299,14 +331,12 @@ async def test_readonly_notification_scope_can_inbox_and_mark_read() -> None:
         mcp_token_scope_type_var.reset(scope_token)
 
 
-@pytest.mark.skip(reason="ARCH-009: 旧 case-flow 审批 / 环境发布端点已收口至 /approvals")
 async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
     client = FakeClient(
         {
             ("GET", "/environments/5/usage"): {"case_count": 1},
             ("POST", "/environments/clone-template"): {"id": 6, "code": "ENV-6"},
             ("PUT", "/environments/5"): {"id": 5, "code": "ENV-5"},
-            ("POST", "/environments/5/request-publish"): {"message": "ok"},
             ("POST", "/environments/5/sync-protocol"): {"id": 5, "code": "ENV-5"},
         }
     )
@@ -317,7 +347,6 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
         client, action="fork", env_id=5, payload={"code": "ENV-6", "name": "环境 6"}
     )).data["environment"]["id"] == 6
     await manage_environment(client, action="publish_to_domain", env_id=5)
-    await manage_environment(client, action="request_publish", env_id=5)
     await manage_environment(
         client, action="sync", env_id=5, payload={"template_id": 4}
     )
@@ -325,7 +354,6 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
     assert ("GET", "/environments/5/usage") in called
     assert ("POST", "/environments/clone-template") in called
     assert ("PUT", "/environments/5") in called
-    assert ("POST", "/environments/5/request-publish") in called
     assert ("POST", "/environments/5/sync-protocol") in called
 
 

@@ -28,6 +28,7 @@ from agent_eval.services.asset_collaboration import (
     _copy_columns,
     _is_loopback_url,
     _is_model_spec,
+    _target_has_live_model,
     asset_impact,
     promote_to_platform,
     publish_asset_to_domain,
@@ -152,7 +153,7 @@ class AssetHandler(ApprovalHandler):
                 raise ForbiddenError("只能提升本业务域共享资产")
             existing = (
                 await db.execute(
-                    select(spec.model.id).where(  # type: ignore[attr-defined]
+                    select(spec.model).where(  # type: ignore[attr-defined]
                         getattr(spec.model, spec.code_attr)
                         == str(getattr(asset, spec.code_attr)),
                         spec.model.project_id.is_(None),  # type: ignore[attr-defined]
@@ -174,9 +175,24 @@ class AssetHandler(ApprovalHandler):
         overwrite = bool(payload.get("overwrite_existing"))
         version_attr = spec.version_attr
         source_version = int(getattr(asset, version_attr, 1) or 1)
+        target_existing_id = int(existing.id) if existing is not None else None
+        target_domain_id_for_conflict = (
+            int(project.domain_id) if kind == ApprovalKind.ASSET_PUBLISH.value else None
+        )
+        single_active_conflict = bool(
+            _is_model_spec(spec)
+            and await _target_has_live_model(
+                db,
+                spec,
+                _copy_columns(asset),
+                project_id=None,
+                domain_id=target_domain_id_for_conflict,
+                exclude_id=target_existing_id,
+            )
+        )
         detail = {
             "overwrite_existing": overwrite,
-            "target_existing_id": int(existing.id) if existing is not None else None,
+            "target_existing_id": target_existing_id,
             "target_existing_version": (
                 int(getattr(existing, version_attr, 1) or 1)
                 if existing is not None and hasattr(existing, version_attr)
@@ -189,11 +205,12 @@ class AssetHandler(ApprovalHandler):
             ]
             if impact.get("total")
             else [],
-            "single_active_conflict": bool(
-                _is_model_spec(spec) and getattr(asset, "is_active", False)
-            ),
+            "single_active_conflict": single_active_conflict,
             "changelog": str(payload.get("changelog") or "")[:512] or None,
             "source_preview": _preview(asset, spec),
+            "target_existing_preview": (
+                _preview(existing, spec) if existing is not None else None
+            ),
         }
         if kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
             detail["source_scope"] = "DOMAIN"
@@ -253,15 +270,16 @@ class AssetHandler(ApprovalHandler):
             raise AppError("审批单关联资产类型不受支持", code="UNSUPPORTED_ASSET")
         if approval.kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
             outcome = await promote_to_platform(
-                db, spec, int(approval.resource_id), reviewer
+                db,
+                spec,
+                int(approval.resource_id),
+                reviewer,
+                credential_patch=action.credential_patch,
+                confirm_no_auth=action.confirm_no_auth,
+                complete_pending=False,
+                current_approval_id=int(approval.id),
             )
-            target_id = int(outcome.get("id") or 0) or None
-            if target_id is not None and action.credential_patch:
-                target = await db.get(spec.model, target_id)
-                if target is not None:
-                    self._apply_patch(target, spec, action.credential_patch)
-                    await db.flush()
-            return target_id
+            return int(outcome.get("id") or 0) or None
         target = await publish_asset_to_domain(
             db,
             spec,
@@ -273,6 +291,8 @@ class AssetHandler(ApprovalHandler):
             ),
             credential_patch=action.credential_patch,
             confirm_no_auth=action.confirm_no_auth,
+            complete_pending=False,
+            current_approval_id=int(approval.id),
         )
         return int(target.id) if target is not None else None
 

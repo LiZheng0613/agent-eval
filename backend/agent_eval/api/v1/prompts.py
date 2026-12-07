@@ -711,7 +711,22 @@ async def publish_template_to_domain(
             "action": action,
         },
     )
+    from agent_eval.services.asset_collaboration import (
+        complete_pending_asset_approvals,
+        notify_completed_asset_approvals,
+    )
+
+    completed = await complete_pending_asset_approvals(
+        db,
+        kind="ASSET_PUBLISH",
+        resource_type="prompt_template",
+        resource_id=int(source.id),
+        reviewer=user,
+        result_resource_id=int(target.id),
+        target_domain_id=int(project.domain_id),
+    )
     await db.commit()
+    await notify_completed_asset_approvals(completed, user)
     return PromptOut.model_validate(await _reload_template(db, target.id))
 
 

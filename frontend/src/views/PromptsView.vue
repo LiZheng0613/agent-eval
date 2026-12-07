@@ -115,6 +115,7 @@ const candidateOpen = ref(false)
 const candidatesLoading = ref(false)
 const candidates = ref<PromptDomainCandidate[]>([])
 const candidateKeyword = ref('')
+const candidatePendingIds = ref<Record<number, boolean>>({})
 const adoptingId = ref<number | null>(null)
 
 // 与 PromptAssetCenter 的按钮可见性保持一致：基于域级管理能力或平台管理员判定。
@@ -402,9 +403,23 @@ async function syncUpstream(): Promise<void> {
 
 async function promotePlatform(): Promise<void> {
   if (!detail.value) return
+  if (!auth.isAdmin) {
+    toast.error('仅系统管理员可以直接提升至平台')
+    return
+  }
+  if (
+    !(await confirm({
+      title: '提升至全平台共享',
+      message: `确认将 Prompt「${detail.value.name}」提升为平台共享模板？`,
+      detail: '平台共享模板对所有业务域可见；请确认内容不含阶段私有信息。',
+      confirmText: '确认提升',
+    }))
+  ) {
+    return
+  }
   try {
-    const result = (await onboardingApi.assets.promotePlatform('prompts', detail.value.id)) as { status: string }
-    toast.success(result.status === 'PROMOTED' ? '已沉淀为平台共享模板' : '已向系统管理员提交 DOMAIN → PLATFORM 提升申请')
+    await onboardingApi.assets.promotePlatform('prompts', detail.value.id)
+    toast.success('已沉淀为平台共享模板')
     await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -439,6 +454,19 @@ async function loadDomainCandidates(): Promise<void> {
     candidates.value = await api.prompts.domainCandidates({
       keyword: candidateKeyword.value.trim() || undefined,
     })
+    if (candidates.value.length) {
+      try {
+        const pending = await api.approvals.pendingMap(
+          'prompt_template',
+          candidates.value.map((item) => item.id),
+        )
+        const next: Record<number, boolean> = {}
+        for (const key of Object.keys(pending.items)) next[Number(key)] = true
+        candidatePendingIds.value = next
+      } catch {
+        candidatePendingIds.value = {}
+      }
+    }
   } catch (exc) {
     candidates.value = []
     toast.error(errorMessage(exc))
@@ -920,12 +948,15 @@ onMounted(() => {
                 </td>
                 <td class="td text-xs text-slate-600">v{{ item.current_version }}</td>
                 <td class="td">
+                  <span v-if="candidatePendingIds[item.id]" class="mr-1 rounded-full bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">
+                    审批中
+                  </span>
                   <button
                     class="btn-primary btn-xs"
-                    :disabled="adoptingId === item.id"
+                    :disabled="adoptingId === item.id || candidatePendingIds[item.id]"
                     @click="adoptCandidate(item)"
                   >
-                    {{ adoptingId === item.id ? '发布中…' : '采纳发布' }}
+                    {{ adoptingId === item.id ? '发布中…' : candidatePendingIds[item.id] ? '待审批' : '采纳发布' }}
                   </button>
                 </td>
               </tr>

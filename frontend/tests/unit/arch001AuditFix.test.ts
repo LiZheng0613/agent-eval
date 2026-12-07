@@ -148,21 +148,26 @@ test('P1：PromptAssetCenter 补齐影响面 / 软废弃，canPublishDomain 基�
   assert.match(prompts, /impact\.qa_golden_cases/)
 })
 
-test('P1：OpsView / SettingsView 为 DataSources、Capabilities、Models 补齐协作入口并按资源类型刷新', () => {
+test('P1：OpsView / SettingsView 为 Capabilities、Models 补齐协作入口且 DataSource 裁撤伪发布', () => {
   const ops = read('views/OpsView.vue')
-  for (const kind of ['data-sources', 'capabilities']) {
-    for (const action of ['assetFork', 'assetSyncUpstream', 'assetPublish', 'assetRequestPublish', 'assetPromote', 'assetImpact', 'assetDeprecate']) {
+  for (const kind of ['calibers', 'capabilities']) {
+    for (const action of ['assetFork', 'assetSyncUpstream', 'assetPublish', 'assetRequestPublish', 'assetImpact', 'assetDeprecate']) {
       assert.match(ops, new RegExp(`${action}\\('${kind}', item\\)`), `${action} ${kind}`)
     }
+  }
+  // ARCH-009：DataSource 物理库强绑定，发布 / 同步 / 提升按钮必须裁撤，仅保留 Fork / 影响面 / 软废弃。
+  for (const action of ['assetSyncUpstream', 'assetPublish', 'assetRequestPublish', 'assetPromote']) {
+    assert.doesNotMatch(ops, new RegExp(`${action}\\('data-sources', item\\)`), `${action} data-sources`)
   }
   assert.match(ops, /async function reloadAssetKind\(kind: AssetKind\)/)
   assert.match(ops, /if \(kind === 'calibers'\) await loadCalibers\(\)\s*else if \(kind === 'data-sources'\) await loadSources\(\)\s*else await loadCapabilities\(\)/)
   // 协作函数不再硬编码 loadCalibers
   const assetFns = ops.slice(ops.indexOf('async function assetFork'), ops.indexOf('function upstreamBadge'))
   assert.doesNotMatch(assetFns, /await loadCalibers\(\)/)
-  // 申请发布补齐写权限守卫
+  // 申请发布补齐写权限守卫 + 直办/申请互斥
   assert.match(ops, /if \(!canInProject\(ASSET_WRITE_PERM\[kind\]\)\)/)
-  assert.match(ops, /item\.scope_type === 'STAGE' && canInProject\('caliber:write'\)" class="btn-ghost btn-xs" @click="assetRequestPublish/)
+  assert.match(ops, /canManageDomain && !isAssetPending/)
+  assert.match(ops, /!canManageDomain && !isAssetPending/)
 
   const settings = read('views/SettingsView.vue')
   assert.match(settings, /<ActionMenu :items="modelMoreItems\(item\)" \/>/)
