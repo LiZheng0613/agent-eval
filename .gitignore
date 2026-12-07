@@ -34,6 +34,9 @@ uploads/
 # 样例报表（本地生成，可按需重跑 generate_sample_reports.py）
 sample_exports/
 
+# 设计稿（评审中，未进入实现基线）
+design/
+
 # Playwright
 test-results/
 playwright-report/
