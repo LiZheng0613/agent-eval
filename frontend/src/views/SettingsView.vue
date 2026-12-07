@@ -912,6 +912,11 @@ function envMoreItems(item: Environment): ActionMenuItem[] {
   const isChecking = healthCheckingId.value === item.id
   const items: ActionMenuItem[] = [
     {
+      key: 'debug',
+      label: '调试',
+      onSelect: () => openDebug(item),
+    },
+    {
       key: 'edit',
       label: '编辑配置',
       onSelect: () => openEditEnv(item),
@@ -1418,10 +1423,19 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
   const busy = modelAssetBusy.value === item.id
   const items: ActionMenuItem[] = []
 
+  if (canInProject('model:test')) {
+    items.push({
+      key: 'test',
+      label: testingId.value === item.id ? '测试中…' : '测试',
+      disabled: testingId.value === item.id,
+      onSelect: () => void testModel(item),
+    })
+  }
   if (canWrite) {
     items.push({
       key: 'edit',
       label: '编辑配置',
+      dividerBefore: items.length > 0,
       onSelect: () => openEditModel(item),
     })
   }
@@ -2081,12 +2095,6 @@ onMounted(() => {
               </td>
               <td class="td">
                 <div v-if="canInProject('environment:write')" class="flex items-center justify-end gap-1.5">
-                  <button
-                    class="btn-primary btn-xs"
-                    @click="openDebug(item)"
-                  >
-                    调试
-                  </button>
                   <ActionMenu :items="envMoreItems(item)" />
                 </div>
               </td>
@@ -2208,14 +2216,6 @@ onMounted(() => {
               </td>
               <td class="td">
                 <div class="flex items-center justify-end gap-1.5">
-                  <button
-                    v-if="canInProject('model:test')"
-                    class="btn-primary btn-xs"
-                    :disabled="testingId === item.id"
-                    @click="testModel(item)"
-                  >
-                    {{ testingId === item.id ? '测试中…' : '测试' }}
-                  </button>
                   <ActionMenu :items="modelMoreItems(item)" />
                 </div>
               </td>

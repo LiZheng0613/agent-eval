@@ -8,10 +8,34 @@ import ApprovalDetailDrawer from './components/ApprovalDetailDrawer.vue'
 const route = useRoute()
 const router = useRouter()
 
-const category = ref<'ALL' | 'ASSET' | 'CASE' | 'ACCESS'>('ALL')
+type ApprovalCategoryFilter = 'ALL' | 'ASSET' | 'CASE' | 'ACCESS'
+const VALID_CATEGORIES = new Set<ApprovalCategoryFilter>(['ALL', 'ASSET', 'CASE', 'ACCESS'])
+
+function parseCategory(raw: unknown): ApprovalCategoryFilter {
+  const val = String(Array.isArray(raw) ? raw[0] : raw ?? '').toUpperCase() as ApprovalCategoryFilter
+  return VALID_CATEGORIES.has(val) ? val : 'ALL'
+}
+
+const category = ref<ApprovalCategoryFilter>(parseCategory(route.query.category))
 const board = ref<InstanceType<typeof ApprovalBoard> | null>(null)
 const activeId = ref<number | null>(null)
 const drawerOpen = ref(false)
+
+function selectCategory(next: ApprovalCategoryFilter): void {
+  category.value = next
+  const query = { ...route.query }
+  if (next === 'ALL') delete query.category
+  else query.category = next
+  void router.replace({ query })
+}
+
+watch(
+  () => route.query.category,
+  (val) => {
+    const parsed = parseCategory(val)
+    if (parsed !== category.value) category.value = parsed
+  },
+)
 
 function parseId(): number | null {
   const raw = route.query.id
@@ -65,7 +89,7 @@ function changed(): void {
         :key="item.value"
         class="rounded-full px-3 py-1 text-sm"
         :class="category === item.value ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600'"
-        @click="category = item.value as typeof category"
+        @click="selectCategory(item.value as ApprovalCategoryFilter)"
       >
         {{ item.label }}
       </button>

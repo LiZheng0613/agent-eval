@@ -383,7 +383,7 @@ async function submitTransferToDev(): Promise<void> {
   const ok = await confirm({
     title: '下发用例给开发',
     message: `将用例 ${item.value.code} 下发至 DEV，等待开发审批合入。`,
-    detail: '开发可在流转工作台查看字段 Diff、附加失败 Trace 并决定是否合入。',
+    detail: '开发可在审批中心查看字段 Diff、附加失败 Trace 并决定是否合入。',
     confirmText: '提交下发',
   })
   if (!ok) return
@@ -391,7 +391,7 @@ async function submitTransferToDev(): Promise<void> {
   try {
     await api.caseFlow.submitTransfer({ source_case_ids: [item.value.id] })
     toast.success('已提交 QA→DEV 下发单，等待开发审批')
-    await router.push({ name: 'promotions' })
+    await router.push('/approvals?category=CASE')
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -688,7 +688,7 @@ async function exportCase(): Promise<void> {
   const current = item.value
   if (!current) return
   try {
-    await api.cases.export('json', { ids: [current.id] })
+    await api.cases.export({ ids: [current.id] })
     toast.success(`已导出用例 ${current.code}`)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -981,7 +981,7 @@ onBeforeUnmount(() => {
               class="menu-item"
               @click="runMenuAction(exportCase)"
             >
-              导出 JSON
+              导出 Excel
             </button>
             <template v-if="canInProject('case:delete')">
               <div class="my-1 h-px bg-line-soft" />
@@ -1292,18 +1292,22 @@ onBeforeUnmount(() => {
                     <th class="th">来源</th>
                     <th class="th">耗时</th>
                     <th class="th">开始时间</th>
-                    <th class="th text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="run in executions" :key="run.id">
+                  <tr
+                    v-for="run in executions"
+                    :key="run.id"
+                    class="cursor-pointer"
+                    @click="openTrace(run.id)"
+                  >
                     <td class="td">
                       <div class="flex items-center gap-1.5">
                         <button
                           type="button"
                           class="font-mono text-xs text-indigo-600 transition hover:text-indigo-800 hover:underline"
                           title="查看执行详情"
-                          @click="openTrace(run.id)"
+                          @click.stop="openTrace(run.id)"
                         >
                           #{{ run.id }}
                         </button>
@@ -1346,9 +1350,6 @@ onBeforeUnmount(() => {
                     </td>
                     <td class="td text-xs text-slate-600">{{ formatMs(run.latency_ms) }}</td>
                     <td class="td text-xs text-slate-500">{{ formatDateTime(run.started_at) }}</td>
-                    <td class="td text-right">
-                      <button class="btn-ghost btn-xs" @click="openTrace(run.id)">查看</button>
-                    </td>
                   </tr>
                 </tbody>
               </table>

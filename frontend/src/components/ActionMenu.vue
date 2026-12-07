@@ -33,6 +33,13 @@ const panelStyle = ref<Record<string, string>>({})
 
 const visibleItems = computed(() => props.items)
 
+/**
+ * 页面级互斥：同一时刻只允许一个「更多」菜单展开。
+ * 触发按钮普遍带有 `@click.stop`，document 冒泡阶段收不到点击事件，
+ * 因此不能只依赖「点击外部关闭」，必须在打开新菜单时主动收起上一个。
+ */
+let closeActiveMenu: (() => void) | null = null
+
 function updatePosition(): void {
   const trigger = triggerRef.value
   if (!trigger) return
@@ -52,28 +59,34 @@ function updatePosition(): void {
 
 async function toggle(): Promise<void> {
   if (!visibleItems.value.length) return
-  open.value = !open.value
   if (open.value) {
-    await nextTick()
-    updatePosition()
+    close()
+    return
   }
+  closeActiveMenu?.()
+  open.value = true
+  closeActiveMenu = close
+  await nextTick()
+  updatePosition()
 }
 
 function close(): void {
   open.value = false
+  if (closeActiveMenu === close) closeActiveMenu = null
 }
 
 function handleSelect(item: ActionMenuItem): void {
   if (item.disabled) return
-  open.value = false
+  close()
   item.onSelect()
 }
 
 function onDocClick(event: MouseEvent): void {
   if (!open.value) return
   const target = event.target as Node | null
+  // 触发按钮与面板内点击不在此关闭：按钮点击由 toggle 自行切换，面板点击由 handleSelect 处理。
   if (triggerRef.value?.contains(target) || menuRef.value?.contains(target)) return
-  open.value = false
+  close()
 }
 
 function onWindowScrollOrResize(): void {
@@ -87,14 +100,17 @@ function onKeydown(event: KeyboardEvent): void {
 useEscLayer(open)
 
 onMounted(() => {
-  document.addEventListener('click', onDocClick)
+  // 捕获阶段监听：即使点击目标自身调用了 stopPropagation（如行按钮、表格行），
+  // 仍能收起已展开的菜单，避免菜单悬挂在页面上。
+  document.addEventListener('click', onDocClick, true)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onWindowScrollOrResize)
   window.addEventListener('scroll', onWindowScrollOrResize, true)
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocClick)
+  document.removeEventListener('click', onDocClick, true)
+  if (closeActiveMenu === close) closeActiveMenu = null
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onWindowScrollOrResize)
   window.removeEventListener('scroll', onWindowScrollOrResize, true)

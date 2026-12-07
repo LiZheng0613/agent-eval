@@ -29,7 +29,7 @@ const iconMap = {
           <path stroke-linecap="round" stroke-linejoin="round" :d="iconMap[item.type]" />
         </svg>
         <p class="flex-1 whitespace-pre-wrap text-sm leading-relaxed">{{ item.message }}</p>
-        <button class="shrink-0 opacity-60 transition hover:opacity-100" @click="toast.remove(item.id)">
+        <button class="shrink-0 opacity-60 transition hover:opacity-100" title="关闭通知" aria-label="关闭通知" @click="toast.remove(item.id)">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" d="M6 6l12 12M18 6 6 18" />
           </svg>

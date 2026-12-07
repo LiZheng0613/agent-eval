@@ -422,10 +422,18 @@ async function remove(provider: TelemetryProvider): Promise<void> {
 
 function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
   const items: ActionMenuItem[] = []
+  items.push({
+    key: 'probe',
+    label: probingId.value === provider.id ? '探活中…' : '探活',
+    disabled: !canProbeProvider.value || probingId.value === provider.id,
+    title: canProbeProvider.value ? '' : '缺少密钥读取权限，无法探活已保存底座',
+    onSelect: () => void probe(provider),
+  })
   if (canWrite.value) {
     items.push({
       key: 'edit',
       label: '编辑配置',
+      dividerBefore: true,
       onSelect: () => openEdit(provider),
     })
   }
@@ -577,14 +585,6 @@ onMounted(load)
             </td>
             <td class="td text-right">
               <div class="inline-flex items-center justify-end gap-1.5">
-                <button
-                  class="btn-primary btn-xs"
-                  :disabled="!canProbeProvider || probingId === provider.id"
-                  :title="canProbeProvider ? '' : '缺少密钥读取权限，无法探活已保存底座'"
-                  @click="probe(provider)"
-                >
-                  {{ probingId === provider.id ? '探活中…' : '探活' }}
-                </button>
                 <ActionMenu :items="moreItems(provider)" />
               </div>
             </td>

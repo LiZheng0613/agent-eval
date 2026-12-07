@@ -6,15 +6,18 @@ import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
 import AccessTabs from './AccessTabs.vue'
 import PageHeader from '../components/PageHeader.vue'
+import PaginationBar from '../components/PaginationBar.vue'
+import { readPageSize, savePageSize } from '../utils/pagination'
 import type { AuditLog } from '../types'
 
 const toast = useToastStore()
 const auth = useAuthStore()
 
+const PAGE_SIZE_OPTIONS = [20, 50, 100]
 const logs = ref<AuditLog[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = ref(readPageSize('access.audit.pageSize', 20, PAGE_SIZE_OPTIONS))
 const loading = ref(false)
 
 const action = ref('')
@@ -26,7 +29,6 @@ const canReadPlatformAudit = computed(() => auth.canPlatform('audit:read'))
 const dateFrom = ref('')
 const dateTo = ref('')
 
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const expandedId = ref<number | null>(null)
 
 function toggleDetail(id: number): void {
@@ -130,7 +132,7 @@ async function load(): Promise<void> {
   try {
     const pageData = await api.auditLogs.list({
       page: page.value,
-      page_size: pageSize,
+      page_size: pageSize.value,
       action: action.value || undefined,
       resource: resource.value === 'all' ? undefined : resource.value,
       success: result.value === 'all' ? undefined : result.value === 'success',
@@ -138,6 +140,10 @@ async function load(): Promise<void> {
       date_from: dateFrom.value ? `${dateFrom.value}T00:00:00` : undefined,
       date_to: dateTo.value ? `${dateTo.value}T23:59:59` : undefined,
     })
+    if (page.value > 1 && pageData.items.length === 0 && pageData.total > 0) {
+      page.value = Math.max(1, Math.ceil(pageData.total / pageSize.value))
+      return await load()
+    }
     logs.value = pageData.items
     total.value = pageData.total
   } catch (exc) {
@@ -163,8 +169,15 @@ function reset(): void {
   void load()
 }
 
-function go(next: number): void {
-  page.value = Math.min(Math.max(1, next), pageCount.value)
+function goPage(next: number): void {
+  page.value = next
+  void load()
+}
+
+function changePageSize(size: number): void {
+  pageSize.value = size
+  savePageSize('access.audit.pageSize', size)
+  page.value = 1
   void load()
 }
 
@@ -285,13 +298,16 @@ onMounted(() => {
       </table>
     </div>
 
-    <div class="flex items-center justify-between gap-3 border-t border-line-soft px-4 py-3 text-xs text-slate-500">
-      <span>第 {{ page }} / {{ pageCount }} 页（共 {{ total }} 条）</span>
-      <div class="flex items-center gap-1.5">
-        <button class="btn btn-xs" :disabled="page <= 1" @click="go(page - 1)">上一页</button>
-        <button class="btn btn-xs" :disabled="page >= pageCount" @click="go(page + 1)">下一页</button>
-      </div>
-    </div>
+    <PaginationBar
+      :total="total"
+      :page="page"
+      :page-size="pageSize"
+      :page-size-options="PAGE_SIZE_OPTIONS"
+      :loading="loading"
+      unit="条日志"
+      @update:page="goPage"
+      @update:page-size="changePageSize"
+    />
   </div>
 </template>
 

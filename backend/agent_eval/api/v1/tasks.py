@@ -18,6 +18,7 @@ from sqlalchemy import (
     and_,
     case,
     column,
+    delete,
     exists,
     func,
     literal,
@@ -59,9 +60,11 @@ from agent_eval.models.enums import (
     TaskStatus,
 )
 from agent_eval.models.environment import Environment
-from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
 from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.task import BatchTask
+from agent_eval.models.task_retry import CaseRetryRequest as CaseRetryQueue
 from agent_eval.models.test_case import TestCase
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import MessageResponse, Page
@@ -161,6 +164,32 @@ async def _get_task(db: AsyncSession, task_id: int) -> BatchTask:
     if task is None:
         raise NotFoundError("批量任务不存在")
     return task
+
+
+async def _purge_task_executions(
+    db: AsyncSession, task_id: int, *, batch_size: int = 500
+) -> None:
+    """分批删除任务下的执行明细，避免单次无界级联（与数据清理口径保持一致）。"""
+    while True:
+        ids = (
+            (
+                await db.execute(
+                    select(ExecutionRecord.id)
+                    .where(ExecutionRecord.task_id == task_id)
+                    .order_by(ExecutionRecord.id)
+                    .limit(batch_size)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not ids:
+            return
+        await db.execute(delete(TurnTrace).where(TurnTrace.execution_id.in_(ids)))
+        await db.execute(delete(JudgeResult).where(JudgeResult.execution_id.in_(ids)))
+        await db.execute(delete(FactResult).where(FactResult.execution_id.in_(ids)))
+        await db.execute(delete(ExecutionRecord).where(ExecutionRecord.id.in_(ids)))
+        await db.flush()
 
 
 async def _env_name(db: AsyncSession, env_id: int | None) -> str | None:
@@ -882,6 +911,63 @@ async def create_task(
 async def get_task(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
     task = await _get_task(db, task_id)
     return await _task_out(db, task)
+
+
+@router.delete(
+    "/{task_id}",
+    response_model=MessageResponse,
+    summary="删除批量任务",
+    dependencies=[Depends(require_permission("task:delete"))],
+)
+async def delete_task(
+    task_id: int, db: AsyncSession = Depends(get_db)
+) -> MessageResponse:
+    """硬删除任务及其执行明细；执行中/等待启动的任务需先终止。"""
+    # 行锁防止「检查通过后任务又被调度器拉起」的竞态。
+    task = await db.scalar(
+        select(BatchTask).where(BatchTask.id == task_id).with_for_update()
+    )
+    if task is None:
+        raise NotFoundError("批量任务不存在")
+    if task.status in {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}:
+        raise ConflictError("任务等待启动或正在执行，请先终止后再删除")
+    if str(task.control_state) == ControlState.ABORTING.value:
+        raise ConflictError("任务正在终止中，请稍后再删除")
+    has_retry = await db.scalar(
+        select(CaseRetryQueue.id)
+        .where(
+            CaseRetryQueue.task_id == task_id,
+            CaseRetryQueue.status.in_(("QUEUED", "RUNNING")),
+        )
+        .limit(1)
+    )
+    if has_retry is not None:
+        raise ConflictError("任务仍有排队或执行中的单用例重试，请稍后再删除")
+    has_active_derived = await db.scalar(
+        select(BatchTask.id)
+        .where(
+            or_(
+                BatchTask.schedule_source_id == task_id,
+                BatchTask.round_prev_id == task_id,
+            ),
+            BatchTask.status.in_(
+                (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
+            ),
+        )
+        .limit(1)
+    )
+    if has_active_derived is not None:
+        raise ConflictError("该任务仍有派生批次在执行或等待启动，请先停止后再删除")
+    code = task.code
+    # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
+    await _purge_task_executions(db, task_id)
+    await db.execute(
+        delete(CaseRetryQueue).where(CaseRetryQueue.task_id == task_id)
+    )
+    await db.delete(task)
+    await db.commit()
+    await control_store.clear(task_id)
+    return MessageResponse(message=f"任务 {code} 已删除")
 
 
 def _is_plan(task: BatchTask) -> bool:

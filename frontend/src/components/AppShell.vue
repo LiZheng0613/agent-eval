@@ -40,6 +40,27 @@ const brandContext = computed(() =>
 const notifyOpen = ref(false)
 const userMenuOpen = ref(false)
 const notifications = ref<NotificationDeliveryItem[]>([])
+// 审批目标已删除时在前端会话内记住已清理的通知，避免 SSE / 刷新后再次出现死链接
+const DISMISSED_NOTIFICATIONS_KEY = 'agent_eval_dismissed_notifications'
+function readDismissedNotificationIds(): Set<number> {
+  try {
+    const raw = window.sessionStorage.getItem(DISMISSED_NOTIFICATIONS_KEY)
+    const parsed: unknown = raw ? JSON.parse(raw) : []
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((id): id is number => Number.isInteger(id)))
+  } catch {
+    return new Set()
+  }
+}
+const dismissedNotificationIds = readDismissedNotificationIds()
+function dismissNotification(id: number): void {
+  dismissedNotificationIds.add(id)
+  try {
+    window.sessionStorage.setItem(DISMISSED_NOTIFICATIONS_KEY, JSON.stringify([...dismissedNotificationIds]))
+  } catch {
+    // 隐私模式 / 存储满时忽略，仅本页内存生效。
+  }
+}
 const unreadCount = ref(0)
 const badgeCount = computed(() => (unreadCount.value > 9 ? '9+' : unreadCount.value))
 const pendingApprovals = ref(0)
@@ -107,7 +128,7 @@ async function loadNotifications(): Promise<void> {
   if (!auth.isAuthenticated) return
   try {
     const inbox = await api.notifications.inbox({ limit: 8 })
-    notifications.value = inbox.items
+    notifications.value = inbox.items.filter((item) => !dismissedNotificationIds.has(item.id))
     unreadCount.value = inbox.unread_count
   } catch {
     notifications.value = []
@@ -150,12 +171,10 @@ function notificationLink(item: NotificationDeliveryItem): string {
   if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
   if (item.event_type.startsWith('approval.')) {
     const id = Number(item.resource_id)
-    return Number.isFinite(id) && id > 0
-      ? `${prefix}/approvals?id=${id}`
-      : `${prefix}/approvals`
+    return Number.isFinite(id) && id > 0 ? `/approvals?id=${id}` : '/approvals'
   }
   if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
-    return `${prefix}/approvals`
+    return '/approvals?category=CASE'
   }
   if (item.event_type.startsWith('telemetry.')) {
     const execId = Number(item.resource_id)
@@ -165,6 +184,35 @@ function notificationLink(item: NotificationDeliveryItem): string {
     return `${prefix}/settings?tab=telemetry`
   }
   return '/me'
+}
+
+/**
+ * 审批通知可能指向已处理 / 已删除 / 当前无权查看的审批单。
+ * 先探测一次目标是否存在，避免把用户带到 /approvals?id=xxx 后弹红色错误。
+ */
+async function openNotification(item: NotificationDeliveryItem): Promise<void> {
+  const approvalId = Number(item.payload?.approval_id ?? item.resource_id)
+  if (item.event_type.startsWith('approval.') && Number.isFinite(approvalId) && approvalId > 0) {
+    try {
+      await api.approvals.detail(approvalId)
+    } catch (exc) {
+      if (exc instanceof ApiError && (exc.status === 404 || exc.status === 403)) {
+        dismissNotification(item.id)
+        notifications.value = notifications.value.filter((row) => row.id !== item.id)
+        try {
+          const res = await api.notifications.markRead(item.id)
+          unreadCount.value = res.unread_count
+        } catch {
+          // 清理失败不阻塞跳转，下次加载仍由后端通知列表兜底。
+        }
+        toast.info('该审批已处理或不存在，已从通知列表隐藏')
+        return
+      }
+      // 网络抖动等非目标缺失错误：继续按原链接跳转，由审批页展示具体错误。
+    }
+  }
+  notifyOpen.value = false
+  await router.push(notificationLink(item))
 }
 
 useNotificationStream(
@@ -234,11 +282,14 @@ watch(
   { immediate: true, deep: true },
 )
 
+type NavGroupKey = 'workbench' | 'config' | 'platform'
+
 interface NavItem {
   name: string
   label: string
   path: string
   icon: string
+  group: NavGroupKey
   permission?: string
   anyPermissions?: string[]
   adminOnly?: boolean
@@ -247,12 +298,19 @@ interface NavItem {
   scope?: 'platform' | 'project'
 }
 
+const NAV_GROUPS: Array<{ key: NavGroupKey; label: string }> = [
+  { key: 'workbench', label: '工作台' },
+  { key: 'config', label: '项目配置与运营' },
+  { key: 'platform', label: '平台管理' },
+]
+
 const navItems: NavItem[] = [
   {
     name: 'dashboard',
     label: '测试大盘',
     path: '/',
     icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+    group: 'workbench',
     permission: 'dashboard:read',
     scope: 'project',
   },
@@ -260,7 +318,8 @@ const navItems: NavItem[] = [
     name: 'tasks',
     label: '批量任务',
     path: '/tasks',
-    icon: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+    icon: 'M4 6h8M4 12h8M4 18h8M15 9l6 3-6 3V9Z',
+    group: 'workbench',
     permission: 'task:read',
     scope: 'project',
   },
@@ -269,41 +328,39 @@ const navItems: NavItem[] = [
     label: '用例资产',
     path: '/cases',
     icon: 'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2m-6 9 2 2 4-4',
+    group: 'workbench',
     permission: 'case:read',
-    scope: 'project',
-  },
-  {
-    name: 'approvals',
-    label: '审批中心',
-    path: '/approvals',
-    icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
-    scope: 'project',
-  },
-  {
-    name: 'promotions',
-    label: '用例流转',
-    path: '/promotions',
-    icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
-    anyPermissions: [
-      'case_flow:pull',
-      'case_flow:promote_submit',
-      'case_flow:promote_approve',
-    ],
     scope: 'project',
   },
   {
     name: 'prompts',
     label: 'Prompt 资产',
     path: '/prompts',
-    icon: 'm8 9-3 3 3 3m8-6 3 3-3 3M14 5l-4 14',
+    icon: 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM7 9l3 3-3 3M12 15h5',
+    group: 'workbench',
     permission: 'prompt:read',
+    scope: 'project',
+  },
+  {
+    name: 'settings',
+    label: '环境与模型',
+    path: '/settings',
+    icon: 'M4 6h11a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1ZM4 13h11a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1ZM7 8.5h.01M7 15.5h.01M10 8.5h4M10 15.5h4M20 2.8l.8 2.4 2.4.8-2.4.8-.8 2.4-.8-2.4-2.4-.8 2.4-.8.8-2.4Z',
+    group: 'config',
+    anyPermissions: [
+      'environment:read',
+      'model:read',
+      'maintenance:read',
+      'telemetry_provider:read',
+    ],
     scope: 'project',
   },
   {
     name: 'project-settings',
     label: '项目设置',
     path: '/settings/project',
-    icon: 'M12 4v16m8-8H4',
+    icon: 'M4 8h16M15 5.5v5M4 16h16M9 13.5v5',
+    group: 'config',
     permission: 'project:read',
     scope: 'project',
   },
@@ -312,6 +369,7 @@ const navItems: NavItem[] = [
     label: '运营后台',
     path: '/ops',
     icon: 'M4 19V9m5 10V5m5 14v-7m5 7V8M3 21h18',
+    group: 'config',
     anyPermissions: [
       'stats:read',
       'case:read',
@@ -329,19 +387,25 @@ const navItems: NavItem[] = [
     label: '用户与权限',
     path: '/admin/users',
     icon: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
+    group: 'platform',
     anyPermissions: ['user:read', 'role:read', 'audit:read'],
     scope: 'platform',
   },
   {
-    // ARCH-001 §6.3：多项目 / 主管自动解锁「多项目总览」（SYSTEM_ADMIN 始终可见）
+    // ARCH-001 §6.3：多项目 / 主管在平台管理下可见「多项目总览」（SYSTEM_ADMIN 始终可见）
     name: 'domains',
     label: '多项目总览',
     path: '/domains',
-    icon: 'M3 12h18M12 3v18M5 5h14v14H5z',
+    icon: 'M8 3h11a1 1 0 0 1 1 1v11M5 7h10a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Zm3 5h4m-4 4h6',
+    group: 'platform',
     multiProject: true,
     scope: 'platform',
   },
 ]
+
+const showMultiProjectOverview = computed(
+  () => auth.isAdmin || workspace.multiProjectView,
+)
 
 /** 项目内导航显式拼接当前 Tab 的项目前缀，不再依赖 localStorage 记忆做裸路径重定向（防跨 Tab 串台）。 */
 function navPath(item: NavItem): string {
@@ -367,7 +431,8 @@ const visibleNavItems = computed(() =>
         (code) =>
           has(code) ||
           ((code === 'ops:workers:read' || code === 'ops:platform:read') &&
-            auth.canPlatform(code)),
+            auth.canPlatform(code)) ||
+          (code === 'maintenance:read' && auth.canPlatform(code)),
       )
       if (!ok) return false
     }
@@ -376,14 +441,23 @@ const visibleNavItems = computed(() =>
   }),
 )
 
-const canSettings = computed(
-  () =>
-    auth.canPlatform('maintenance:read') ||
-    ['environment:read', 'model:read', 'maintenance:read', 'telemetry_provider:read'].some((code) =>
-      auth.isAdmin || workspace.canInProject(code),
-    ),
+const visibleNavGroups = computed(() =>
+  NAV_GROUPS.map((group) => ({
+    ...group,
+    items: visibleNavItems.value.filter((item) => item.group === group.key),
+  })).filter((group) => group.items.length > 0),
 )
-const settingsPath = computed(() => projectNavPath('/settings', workspace.currentProject?.code))
+
+const isGlobalPage = computed(() =>
+  ['approvals-global', 'domains-home', 'personal-center', 'onboarding-home'].includes(
+    String(route.name ?? ''),
+  ),
+)
+const workbenchReturnPath = computed(() =>
+  workspace.currentProject?.code
+    ? firstProjectEntryPath(workspace.currentProject.code, auth, workspace)
+    : '',
+)
 
 // R2 FINAL-37：跨项目访问同一路由时以「项目上下文 + 路由名」作为组件 key 强制重新挂载
 const viewScopeKey = computed(() =>
@@ -453,9 +527,13 @@ function switchProject(code: string): void {
   const project = workspace.projects.find((item) => item.code === code)
   if (!project || project.code === workspace.currentProject?.code) return
   workspace.selectProjectByCode(code)
+  const fallbackPath = firstProjectEntryPath(code, auth, workspace)
+  if (!route.path.startsWith('/p/')) {
+    window.location.assign(fallbackPath)
+    return
+  }
   const parent = DETAIL_PARENT_PATH[String(route.name ?? '')]
   const currentSuffix = parent ?? route.path.replace(/^\/p\/[^/]+/, '')
-  const fallbackPath = firstProjectEntryPath(code, auth, workspace)
   const target =
     currentSuffix && currentSuffix !== '/' && currentSuffix !== '/dashboard'
       ? `/p/${code}${currentSuffix}`
@@ -588,53 +666,69 @@ function switchProject(code: string): void {
                     </svg>
                   </button>
                 </div>
-                <!-- ARCH-001 §6.2：项目切换器底部引导入口 -->
-                <RouterLink
-                  to="/onboarding"
-                  class="mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed border-line px-2.5 py-1.5 text-[11px] font-medium text-slate-500 transition hover:border-brand-edge hover:text-brand"
-                >
-                  <span class="text-[13px] leading-none">+</span>
-                  <span class="flex-1 truncate">加入 / 晋升 / 注册新项目</span>
-                </RouterLink>
+                <!-- ARCH-001 §6.2 / §6.3：项目切换器底部多项目总览与入驻入口 -->
+                <div class="mt-1 space-y-1 border-t border-line-soft pt-1.5">
+                  <RouterLink
+                    v-if="showMultiProjectOverview"
+                    to="/domains"
+                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-brand transition hover:bg-brand-soft"
+                    @click="projectMenuOpen = false"
+                  >
+                    <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M8 3h11a1 1 0 0 1 1 1v11M5 7h10a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1ZM8 12h4M8 16h6" />
+                    </svg>
+                    <span class="flex-1 truncate">多项目总览</span>
+                  </RouterLink>
+                  <RouterLink
+                    to="/onboarding"
+                    class="flex w-full items-center gap-2 rounded-lg border border-dashed border-line px-2.5 py-1.5 text-[11px] font-medium text-slate-500 transition hover:border-brand-edge hover:text-brand"
+                    @click="projectMenuOpen = false"
+                  >
+                    <span class="text-[13px] leading-none">+</span>
+                    <span class="flex-1 truncate">加入 / 晋升 / 注册新项目</span>
+                  </RouterLink>
+                </div>
               </div>
             </div>
           </div>
 
-          <nav class="flex w-full flex-1 flex-col gap-1 overflow-y-auto max-xl:items-center">
-            <p class="px-2.5 pb-1 pt-2 text-[9px] font-semibold uppercase tracking-[0.12em] text-slate-600 max-xl:hidden">
-              工作台
-            </p>
-            <RouterLink
-              v-for="item in visibleNavItems"
-              :key="item.name"
-              :to="navPath(item)"
-              class="flex h-10 w-full items-center gap-2.5 rounded-[11px] px-2.5 text-[12px] font-medium transition duration-150 max-xl:h-11 max-xl:w-11 max-xl:justify-center max-xl:px-0"
-              :class="
-                activeName === item.name
-                  ? 'bg-brand-soft text-brand'
-                  : 'text-slate-500 hover:bg-canvas hover:text-ink'
-              "
-              :title="item.label"
-              :aria-current="activeName === item.name ? 'page' : undefined"
+          <nav class="flex w-full flex-1 flex-col gap-3 overflow-y-auto max-xl:items-center">
+            <div
+              v-for="(group, groupIdx) in visibleNavGroups"
+              :key="group.key"
+              class="flex w-full flex-col gap-1 max-xl:items-center"
+              :class="groupIdx > 0 ? 'border-t border-line-soft pt-2.5' : ''"
             >
-              <svg
-                class="h-4 w-4 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                aria-hidden="true"
+              <p class="px-2.5 pb-0.5 pt-1 text-[10px] font-semibold tracking-[0.06em] text-slate-400 max-xl:hidden">
+                {{ group.label }}
+              </p>
+              <RouterLink
+                v-for="item in group.items"
+                :key="item.name"
+                :to="navPath(item)"
+                class="flex h-9 w-full items-center gap-2.5 rounded-[11px] px-2.5 text-[12px] font-medium transition duration-150 max-xl:h-11 max-xl:w-11 max-xl:justify-center max-xl:px-0"
+                :class="
+                  activeName === item.name
+                    ? 'bg-brand-soft text-brand'
+                    : 'text-slate-500 hover:bg-canvas hover:text-ink'
+                "
+                :title="item.label"
+                :aria-label="item.label"
+                :aria-current="activeName === item.name ? 'page' : undefined"
               >
-                <path stroke-linecap="round" stroke-linejoin="round" :d="item.icon" />
-              </svg>
-              <span class="truncate max-xl:hidden">{{ item.label }}</span>
-              <span
-                v-if="item.name === 'approvals' && pendingApprovals"
-                class="ml-auto rounded-full bg-rose-50 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-rose-600 max-xl:absolute max-xl:right-1 max-xl:top-1"
-              >
-                {{ pendingApprovals > 99 ? '99+' : pendingApprovals }}
-              </span>
-            </RouterLink>
+                <svg
+                  class="h-4 w-4 shrink-0"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <path stroke-linecap="round" stroke-linejoin="round" :d="item.icon" />
+                </svg>
+                <span class="truncate max-xl:hidden">{{ item.label }}</span>
+              </RouterLink>
+            </div>
           </nav>
 
           <div
@@ -734,7 +828,7 @@ function switchProject(code: string): void {
                           <p class="text-slate-400">{{ notifyTime(item.created_at) }}</p>
                           <div class="flex items-center gap-2">
                             <button v-if="!item.read_at" type="button" class="text-brand hover:underline" @click.stop="markNotificationRead(item)">标为已读</button>
-                            <RouterLink :to="notificationLink(item)" class="text-slate-600 hover:text-ink" @click="notifyOpen = false">查看</RouterLink>
+                            <button type="button" class="text-slate-600 hover:text-ink" @click.stop="openNotification(item)">查看</button>
                           </div>
                         </div>
                       </div>
@@ -749,26 +843,9 @@ function switchProject(code: string): void {
                   </div>
                 </div>
               </div>
-
-              <RouterLink
-                v-if="canSettings"
-                :to="settingsPath"
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition"
-                :class="
-                  activeName === 'settings'
-                    ? 'bg-brand-soft text-brand'
-                    : 'text-slate-500 hover:bg-canvas hover:text-ink'
-                "
-                title="环境、模型与数据治理"
-                aria-label="环境、模型与数据治理"
-              >
-                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3c0-.34-.03-.67-.1-1l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-1.7-1L14.8 3h-4l-.4 2.6a7.5 7.5 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.5 7.5 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.07-.33.1-.66.1-1Z" />
-                </svg>
-              </RouterLink>
             </div>
 
-            <!-- 账号操作弹出菜单：收纳个人中心 / MCP 令牌 / 修改密码 / 退出，彻底消除 252px 底栏拥挤与溢出 -->
+            <!-- 账号操作弹出菜单：收纳个人中心与设置 / MCP 令牌 / 修改密码 / 退出登录 -->
             <div
               v-if="userMenuOpen"
               role="menu"
@@ -790,7 +867,7 @@ function switchProject(code: string): void {
                     <circle cx="12" cy="8" r="3.2" />
                     <path stroke-linecap="round" d="M5 20c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2" />
                   </svg>
-                  个人中心
+                  个人中心与设置
                 </RouterLink>
                 <button
                   type="button"
@@ -839,25 +916,35 @@ function switchProject(code: string): void {
           class="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 bg-canvas/85 px-6 backdrop-blur max-md:px-4"
         >
           <div class="flex min-w-0 items-center gap-2 text-[11px] text-slate-600">
-            <span
-              v-if="workspace.currentProject"
-              class="hidden shrink-0 items-center gap-1.5 rounded-full border border-line-soft bg-white px-2.5 py-1 text-[10.5px] font-medium text-ink-soft shadow-[0_1px_2px_rgba(15,23,42,0.03)] sm:inline-flex"
-              title="当前 Agent 与阶段"
+            <RouterLink
+              v-if="isGlobalPage && workbenchReturnPath"
+              :to="workbenchReturnPath"
+              class="inline-flex shrink-0 items-center gap-1 rounded-full border border-line-soft bg-white px-2.5 py-1 text-[10.5px] font-medium text-ink-soft shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition hover:border-brand-edge hover:text-brand"
+              title="返回当前项目工作台"
             >
-              <span class="h-1.5 w-1.5 rounded-full bg-indigo-500" aria-hidden="true" />
-              {{ currentAgentName }}
-            </span>
-            <span
-              v-if="workspace.currentProject"
-              class="rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-              :class="
-                workspace.currentProject.stage === 'QA'
-                  ? 'border-violet-200 bg-violet-50 text-violet-700'
-                  : 'border-sky-200 bg-sky-50 text-sky-700'
-              "
-            >
-              {{ workspace.currentProject.stage }}
-            </span>
+              ← 返回 {{ currentAgentName }} · {{ workspace.currentProject?.stage }}
+            </RouterLink>
+            <template v-else>
+              <span
+                v-if="workspace.currentProject"
+                class="hidden shrink-0 items-center gap-1.5 rounded-full border border-line-soft bg-white px-2.5 py-1 text-[10.5px] font-medium text-ink-soft shadow-[0_1px_2px_rgba(15,23,42,0.03)] sm:inline-flex"
+                title="当前 Agent 与阶段"
+              >
+                <span class="h-1.5 w-1.5 rounded-full bg-indigo-500" aria-hidden="true" />
+                {{ currentAgentName }}
+              </span>
+              <span
+                v-if="workspace.currentProject"
+                class="rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                :class="
+                  workspace.currentProject.stage === 'QA'
+                    ? 'border-violet-200 bg-violet-50 text-violet-700'
+                    : 'border-sky-200 bg-sky-50 text-sky-700'
+                "
+              >
+                {{ workspace.currentProject.stage }}
+              </span>
+            </template>
             <template v-for="(crumb, index) in breadcrumbs" :key="`${index}-${crumb.label}`">
               <span class="hidden shrink-0 text-slate-300 sm:inline" aria-hidden="true">/</span>
               <RouterLink
@@ -876,7 +963,28 @@ function switchProject(code: string): void {
               </span>
             </template>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex shrink-0 items-center gap-2">
+            <RouterLink
+              to="/approvals"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition"
+              :class="
+                route.name === 'approvals-global'
+                  ? 'border-brand-edge bg-brand-soft text-brand'
+                  : 'border-line bg-white text-ink-soft shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:border-brand-edge hover:text-brand'
+              "
+              title="查看并处理待我审批的事项"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5 2a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" />
+              </svg>
+              <span>待办审批</span>
+              <span
+                v-if="pendingApprovals"
+                class="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+              >
+                {{ pendingApprovals > 99 ? '99+' : pendingApprovals }}
+              </span>
+            </RouterLink>
             <button class="btn-ghost btn-xs lg:hidden" @click="logout">退出</button>
           </div>
         </header>

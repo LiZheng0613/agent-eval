@@ -52,11 +52,11 @@ export function firstProjectEntryPath(
   if (can('dashboard:read')) return `${prefix}/dashboard`
   if (can('task:read')) return `${prefix}/tasks`
   if (can('case:read')) return `${prefix}/cases`
-  if (canAny(PROMOTION_PERMISSIONS)) return `${prefix}/promotions`
   if (can('prompt:read')) return `${prefix}/prompts`
   if (canAny(OPS_PERMISSIONS)) return `${prefix}/ops`
   if (canAny(SETTINGS_PERMISSIONS)) return `${prefix}/settings`
   if (can('project:read')) return `${prefix}/settings/project`
+  if (canAny(PROMOTION_PERMISSIONS)) return '/approvals?category=CASE'
   return '/onboarding'
 }
 
@@ -70,7 +70,6 @@ export function firstAccessiblePath(
   if (can('dashboard:read')) return '/'
   if (can('task:read')) return '/tasks'
   if (can('case:read')) return '/cases'
-  if (canAny(PROMOTION_PERMISSIONS)) return '/promotions'
   if (can('prompt:read')) return '/prompts'
   if (canAny(OPS_PERMISSIONS)) return '/ops'
   if (can('user:read')) return '/admin/users'
@@ -78,6 +77,7 @@ export function firstAccessiblePath(
   if (can('audit:read')) return '/admin/audit'
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'
   if (can('project:read')) return '/settings/project'
+  if (canAny(PROMOTION_PERMISSIONS)) return '/approvals?category=CASE'
   // 既无平台权限也无项目权限：引导至入驻中心，而不是 403。
   return '/onboarding'
 }

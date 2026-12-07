@@ -6,6 +6,7 @@
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { RouterLink } from 'vue-router'
+import AppShell from './AppShell.vue'
 import MyMcpTokensModal from './MyMcpTokensModal.vue'
 import { api } from '../api'
 import { useAuthStore } from '../stores/auth'
@@ -17,6 +18,12 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
+const useWorkbenchShell = computed(
+  () => workspace.projects.length > 0 || auth.isAdmin,
+)
+const showMultiProjectOverview = computed(
+  () => auth.isAdmin || workspace.multiProjectView,
+)
 const tokensOpen = computed({
   get: () => route.query.tokens === '1',
   set: (value: boolean) => {
@@ -43,7 +50,9 @@ function logout(): void {
 </script>
 
 <template>
-  <div class="flex min-h-screen flex-col bg-canvas">
+  <!-- 已有项目或管理员全程留在统一 AppShell 外框，避免切换顶栏布局产生割裂感；仅零项目引导期使用轻量顶栏 -->
+  <AppShell v-if="useWorkbenchShell" />
+  <div v-else class="flex min-h-screen flex-col bg-canvas">
     <header class="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
       <div class="mx-auto flex h-14 w-full max-w-[1460px] items-center gap-4 px-6 max-md:px-4">
         <div class="flex items-center gap-2.5">
@@ -61,7 +70,7 @@ function logout(): void {
           <RouterLink to="/onboarding" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'onboarding-home' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
             项目与领域中心
           </RouterLink>
-          <RouterLink to="/domains" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'domains-home' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
+          <RouterLink v-if="showMultiProjectOverview" to="/domains" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'domains-home' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
             多项目总览
           </RouterLink>
           <RouterLink to="/approvals" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'approvals-global' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">

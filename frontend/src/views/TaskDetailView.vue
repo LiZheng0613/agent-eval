@@ -1484,7 +1484,6 @@ onBeforeUnmount(() => {
                 <th class="th">通过率</th>
                 <th class="th">开始时间</th>
                 <th class="th">结束时间</th>
-                <th class="th text-right">操作</th>
               </tr>
             </thead>
             <TransitionGroup tag="tbody" name="run-list">
@@ -1537,11 +1536,6 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="td text-xs text-slate-500">
                   <SwapText :text="formatDateTime(run.finished_at)" />
-                </td>
-                <td class="td text-right">
-                  <button class="btn-ghost btn-xs" @click.stop="selectRun(run.id)">
-                    {{ run.id === selectedRunId ? '查看中' : '查看结果' }}
-                  </button>
                 </td>
               </tr>
             </TransitionGroup>

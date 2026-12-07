@@ -9,6 +9,8 @@ import { useRouter } from 'vue-router'
 import { workspaceApi } from '../../api'
 import { ApiError } from '../../api/client'
 import { candidateLabel, onboardingApi } from '../../api/onboarding'
+import ActionMenu from '../../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../../components/ActionMenu.vue'
 import BaseModal from '../../components/BaseModal.vue'
 import PageHeader from '../../components/PageHeader.vue'
 import { useAuthStore } from '../../stores/auth'
@@ -121,6 +123,50 @@ async function reviewRegistration(item: DomainRegistrationItem, action: 'approve
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '审批失败')
   }
+}
+
+function joinApprovalMenuItems(item: JoinRequestItem): ActionMenuItem[] {
+  return [
+    {
+      key: 'approve',
+      label: '通过',
+      onSelect: () =>
+        void review(item, 'approve', item.approved_role_id ?? item.requested_role_id),
+    },
+    {
+      key: 'reject',
+      label: '拒绝',
+      danger: true,
+      onSelect: () => void review(item, 'reject'),
+    },
+  ]
+}
+
+function registrationMenuItems(item: DomainRegistrationItem): ActionMenuItem[] {
+  return [
+    {
+      key: 'approve',
+      label: '通过并建域',
+      onSelect: () => void reviewRegistration(item, 'approve'),
+    },
+    {
+      key: 'reject',
+      label: '拒绝',
+      danger: true,
+      onSelect: () => void reviewRegistration(item, 'reject'),
+    },
+  ]
+}
+
+function memberMenuItems(member: DomainMemberItem): ActionMenuItem[] {
+  return [
+    {
+      key: 'remove',
+      label: '移出成员',
+      danger: true,
+      onSelect: () => void removeMember(member),
+    },
+  ]
 }
 
 // ---- 领域成员与邀请码抽屉 ----
@@ -407,8 +453,7 @@ async function submitAddProject(): Promise<void> {
             <option v-for="role in domainRoles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
           <template v-if="item.status === 'PENDING'">
-            <button type="button" class="btn-ghost btn-xs text-emerald-700" @click="review(item, 'approve', item.approved_role_id ?? item.requested_role_id)">通过</button>
-            <button type="button" class="btn-danger btn-xs" @click="review(item, 'reject')">拒绝</button>
+            <ActionMenu :items="joinApprovalMenuItems(item)" />
           </template>
           <span v-else class="text-slate-400">{{ statusLabel[item.status] }}</span>
         </div>
@@ -420,16 +465,14 @@ async function submitAddProject(): Promise<void> {
             <option v-for="role in projectRoles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
           <template v-if="item.status === 'PENDING'">
-            <button type="button" class="btn-ghost btn-xs text-emerald-700" @click="review(item, 'approve', item.approved_role_id ?? item.requested_role_id)">通过</button>
-            <button type="button" class="btn-danger btn-xs" @click="review(item, 'reject')">拒绝</button>
+            <ActionMenu :items="joinApprovalMenuItems(item)" />
           </template>
         </div>
         <div v-for="item in approvals.domain_registrations" :key="`r${item.id}`" class="flex flex-wrap items-center gap-2 py-2.5">
           <span class="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">新域</span>
           <span class="font-mono text-[11px] text-slate-500">{{ item.domain_code }}</span>
           <span class="min-w-0 flex-1">{{ item.applicant_display_name ?? item.applicant_username }} 申请注册「{{ item.domain_name }}」（{{ (item.stages ?? []).join(' / ') }}）</span>
-          <button type="button" class="btn-ghost btn-xs text-emerald-700" @click="reviewRegistration(item, 'approve')">通过并建域</button>
-          <button type="button" class="btn-danger btn-xs" @click="reviewRegistration(item, 'reject')">拒绝</button>
+          <ActionMenu :items="registrationMenuItems(item)" />
         </div>
       </div>
     </section>
@@ -482,7 +525,7 @@ async function submitAddProject(): Promise<void> {
                     <option v-for="role in domainRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>
                 </td>
-                <td class="td text-right"><button type="button" class="btn-danger btn-xs" @click="removeMember(m)">移出</button></td>
+                <td class="td text-right"><ActionMenu :items="memberMenuItems(m)" /></td>
               </tr>
             </tbody>
           </table>

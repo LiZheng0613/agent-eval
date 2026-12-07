@@ -3,9 +3,12 @@
  * ARCH-007 个人中心（/me）：收件箱、总开关与订阅矩阵、外部通道、投递记录、账号与 MCP 令牌。
  * 所有通知能力均为个人主权：不再依赖 audit:read。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
+import ActionMenu from '../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../components/ActionMenu.vue'
 import MyMcpTokensModal from '../components/MyMcpTokensModal.vue'
 import PageHeader from '../components/PageHeader.vue'
 import TemplateVariableTips from '../components/TemplateVariableTips.vue'
@@ -41,6 +44,8 @@ interface MatrixCell {
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
 const toast = useToastStore()
+const route = useRoute()
+const router = useRouter()
 
 const tabs: { key: TabKey; label: string }[] = [
   { key: 'inbox', label: '消息收件箱' },
@@ -49,7 +54,35 @@ const tabs: { key: TabKey; label: string }[] = [
   { key: 'deliveries', label: '投递记录' },
   { key: 'security', label: '账号安全与 MCP 令牌' },
 ]
-const activeTab = ref<TabKey>('inbox')
+function resolveTab(raw: unknown): TabKey {
+  const val = Array.isArray(raw) ? raw[0] : raw
+  return typeof val === 'string' && tabs.some((item) => item.key === val)
+    ? (val as TabKey)
+    : 'inbox'
+}
+const activeTab = ref<TabKey>(
+  resolveTab(route?.query?.tab ?? new URLSearchParams(window.location.search).get('tab')),
+)
+
+function switchTab(next: TabKey): void {
+  activeTab.value = next
+  if (route && router) {
+    const query = { ...route.query }
+    if (next === 'inbox') delete query.tab
+    else query.tab = next
+    void router.replace({ query })
+  }
+  if (next === 'deliveries') void loadDeliveries()
+}
+
+if (route) {
+  watch(
+    () => route.query.tab,
+    (val) => {
+      activeTab.value = resolveTab(val)
+    },
+  )
+}
 
 // ---------------- 收件箱 ----------------
 const inbox = ref<NotificationDeliveryItem[]>([])
@@ -103,7 +136,7 @@ function itemLink(item: NotificationDeliveryItem): string {
   const prefix = item.project_code ? `/p/${item.project_code}` : ''
   if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
   if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
-    return `${prefix}/promotions`
+    return '/approvals?category=CASE'
   }
   if (item.event_type.startsWith('telemetry.')) {
     const execId = Number(item.resource_id)
@@ -487,6 +520,28 @@ async function removeChannel(channel: NotificationChannel): Promise<void> {
   }
 }
 
+function channelMenuItems(channel: NotificationChannel): ActionMenuItem[] {
+  return [
+    {
+      key: 'edit',
+      label: '编辑',
+      onSelect: () => editChannel(channel),
+    },
+    {
+      key: 'test',
+      label: '测试发送',
+      onSelect: () => void testChannel(channel),
+    },
+    {
+      key: 'remove',
+      label: '删除',
+      danger: true,
+      dividerBefore: true,
+      onSelect: () => void removeChannel(channel),
+    },
+  ]
+}
+
 // ---------------- 投递记录 ----------------
 const deliveries = ref<NotificationDeliveryItem[]>([])
 const deliveryTotal = ref(0)
@@ -573,7 +628,7 @@ onMounted(async () => {
         type="button"
         class="tab-btn"
         :class="{ 'tab-btn-active': activeTab === tab.key }"
-        @click="activeTab = tab.key; if (tab.key === 'deliveries') void loadDeliveries()"
+        @click="switchTab(tab.key)"
       >
         {{ tab.label }}
       </button>
@@ -778,7 +833,12 @@ onMounted(async () => {
           <button type="button" class="btn btn-xs" @click="resetChannelForm">新建通道</button>
         </div>
         <div v-if="channelList.length" class="mt-3 space-y-2.5">
-          <div v-for="channel in channelList" :key="channel.id" class="rounded-xl border border-line-soft p-3.5">
+          <div
+            v-for="channel in channelList"
+            :key="channel.id"
+            class="cursor-pointer rounded-xl border border-line-soft p-3.5 transition hover:border-brand-edge/70 hover:bg-[#fafaff]"
+            @click="editChannel(channel)"
+          >
             <div class="flex flex-wrap items-center gap-2">
               <p class="text-[13px] font-semibold text-ink">{{ channel.name }}</p>
               <span class="tag">{{ channel.channel_type }}</span>
@@ -787,10 +847,8 @@ onMounted(async () => {
                 {{ channel.last_test_status === 'SUCCESS' ? '测试成功' : '测试失败' }}
               </span>
             </div>
-            <div class="mt-2 flex gap-2">
-              <button type="button" class="btn-ghost btn-xs" @click="editChannel(channel)">编辑</button>
-              <button type="button" class="btn-ghost btn-xs" @click="testChannel(channel)">测试发送</button>
-              <button type="button" class="btn-danger btn-xs" @click="removeChannel(channel)">删除</button>
+            <div class="mt-2 flex justify-end" @click.stop>
+              <ActionMenu :items="channelMenuItems(channel)" />
             </div>
             <p v-if="channel.last_error" class="mt-1.5 text-[11px] text-rose-500">{{ channel.last_error }}</p>
           </div>

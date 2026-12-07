@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
+from io import BytesIO
 from typing import Any
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 from sqlalchemy import delete, select, text
 
 from agent_eval.db.session import SessionLocal
@@ -220,21 +223,31 @@ async def test_export_and_import_roundtrip_contract_fields(
     assert created.status_code == 200, created.text
     case_id = created.json()["id"]
     try:
-        exported = await client.get("/cases/export", params={"format": "json", "ids": case_id})
+        exported = await client.get("/cases/export", params={"ids": case_id})
         assert exported.status_code == 200, exported.text
-        payload = exported.json()
-        assert payload["schema"] == "agent-eval/cases"
-        assert payload["schema_version"] == 1
-        assert payload["case_count"] == 1
-        row = payload["items"][0]
-        assert row["grading_mode"] == "ANSWER_CONTRACT"
-        assert row["as_of"] == "2026-10"
-        assert row["review_status"] == "NOT_REQUIRED"
-        assert row["answer_envelope"]["must"][0]["id"] == "amount"
+        sheet = load_workbook(BytesIO(exported.content)).active
+        headers = [cell.value for cell in sheet[1]]
+        row = {
+            header: sheet.cell(row=2, column=index + 1).value
+            for index, header in enumerate(headers)
+            if header
+        }
+        assert row["用例编号"] == code
+        assert row["判分方式(LEGACY/ANSWER_CONTRACT)"] == "ANSWER_CONTRACT"
+        assert row["冻结时间(账期/日期)"] == "2026-10"
+        assert row["审核状态"] == "NOT_REQUIRED"
+        envelope = json.loads(row["答案包络(JSON)"])
+        assert envelope["must"][0]["id"] == "amount"
 
         imported = await client.post(
             "/cases/import",
-            files={"file": ("cases.json", exported.content, "application/json")},
+            files={
+                "file": (
+                    "cases.xlsx",
+                    exported.content,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
         )
         assert imported.status_code == 200, imported.text
         result = imported.json()

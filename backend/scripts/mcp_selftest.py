@@ -557,7 +557,7 @@ async def main() -> int:
                 "manage_case_governance.rollback",
             )
 
-            # 导入导出（multipart + 版本化信封）
+            # 导入导出（multipart Excel）
             exported = await expect_ok(
                 client,
                 "import_or_export_cases",

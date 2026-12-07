@@ -448,9 +448,9 @@ export const api = {
       http.post<TestCase>(`/cases/${id}/freeze`, payload),
     setTier: (id: number, tier: CaseTier) =>
       http.patch<TestCase>(`/cases/${id}/tier`, { tier }),
-    export: (format: 'json' | 'xlsx', query: CaseExportQuery = {}) =>
-      downloadFile('/cases/export', `test_cases.${format}`, {
-        format,
+    export: (query: CaseExportQuery = {}) =>
+      downloadFile('/cases/export', 'test_cases.xlsx', {
+        format: 'xlsx',
         ids: query.ids?.length ? query.ids.join(',') : undefined,
         case_type: query.case_type,
         status: query.status,
@@ -608,6 +608,8 @@ export const api = {
       page_size?: number
     }, signal?: AbortSignal) => http.get<Page<BatchTask>>('/tasks', query, signal),
     get: (id: number, signal?: AbortSignal) => http.get<BatchTask>(`/tasks/${id}`, undefined, signal),
+    /** 删除任务及其执行明细（执行中需先终止）。 */
+    remove: (id: number) => http.delete<MessageResponse>(`/tasks/${id}`),
     create: (payload: {
       name: string
       description?: string | null

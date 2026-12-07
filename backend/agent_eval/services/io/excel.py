@@ -1,4 +1,4 @@
-"""测试用例 Excel / JSON 批量导入导出。"""
+"""测试用例 Excel 批量导入导出。"""
 
 from __future__ import annotations
 
@@ -218,16 +218,6 @@ def parse_excel(content: bytes) -> list[dict[str, Any]]:
         return records
     finally:
         workbook.close()
-
-
-def parse_json(content: bytes) -> list[dict[str, Any]]:
-    """兼容旧调用：委托给 ``case_json.parse_case_file``。
-
-    新代码请直接使用 ``case_json``，它支持版本化信封并返回文件级告警。
-    """
-    from agent_eval.services.io.case_json import parse_case_file
-
-    return parse_case_file(content).records
 
 
 def export_cases_xlsx(cases: list[dict[str, Any]]) -> bytes:

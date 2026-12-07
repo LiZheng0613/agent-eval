@@ -71,21 +71,14 @@ const projectRoutes: RouteRecordRaw[] = [
   {
     path: 'approvals',
     name: 'approvals',
-    component: () => import('./views/ApprovalsView.vue'),
-    meta: { title: '审批中心' },
+    redirect: (to) => ({ path: '/approvals', query: to.query }),
+    meta: { title: '待办审批' },
   },
   {
     path: 'promotions',
     name: 'promotions',
-    component: () => import('./views/PromotionsView.vue'),
-    meta: {
-      title: '晋级评审',
-      anyPermissions: [
-        'case_flow:pull',
-        'case_flow:promote_submit',
-        'case_flow:promote_approve',
-      ],
-    },
+    redirect: (to) => ({ path: '/approvals', query: { ...to.query, category: 'CASE' } }),
+    meta: { title: '用例流转审批' },
   },
   {
     path: 'prompts',
@@ -183,7 +176,7 @@ const routes: RouteRecordRaw[] = [
         path: '',
         name: 'domains-home',
         component: () => import('./views/admin/DomainsView.vue'),
-        meta: { title: '多项目总览' },
+        meta: { title: '多项目总览', nav: 'domains' },
       },
     ],
   },
@@ -197,7 +190,7 @@ const routes: RouteRecordRaw[] = [
         path: '',
         name: 'approvals-global',
         component: () => import('./views/ApprovalsView.vue'),
-        meta: { title: '审批中心' },
+        meta: { title: '待办审批' },
       },
     ],
   },

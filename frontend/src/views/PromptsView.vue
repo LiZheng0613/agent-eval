@@ -749,7 +749,6 @@ onMounted(() => {
                   class="mt-1 inline-block rounded-full bg-amber-50 px-2 py-0.5 text-[9.5px] font-semibold text-amber-700"
                   :title="`上游域标准已更新至 v${item.upstream_version}，本地基线 v${item.forked_from_version ?? 1}`"
                 >上游域标准已更新</span>
-                <span v-if="item.scope_type !== 'STAGE'" class="mt-1 inline-block cursor-pointer text-[10px] text-indigo-600 hover:underline" @click.stop="openFork(item)">派生私有副本</span>
             <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
             <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
               <span class="tag">{{ templateTypeLabel(item.template_type) }}</span>

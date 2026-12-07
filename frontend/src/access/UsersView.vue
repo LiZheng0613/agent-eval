@@ -7,6 +7,8 @@ import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import AccessTabs from './AccessTabs.vue'
 import PageHeader from '../components/PageHeader.vue'
+import PaginationBar from '../components/PaginationBar.vue'
+import { readPageSize, savePageSize } from '../utils/pagination'
 import type {
   Permission,
   Role,
@@ -28,9 +30,10 @@ const permissions = ref<Permission[]>([])
 const domainRoles = ref<Role[]>([])
 const domainDirectory = ref<Array<{ id: number; code: string; name: string }>>([])
 const domainAssignments = ref<Array<{ domain_id: number; role_id: number }>>([])
+const PAGE_SIZE_OPTIONS = [20, 50, 100]
 const total = ref(0)
 const page = ref(1)
-const pageSize = 20
+const pageSize = ref(readPageSize('access.users.pageSize', 20, PAGE_SIZE_OPTIONS))
 const keyword = ref('')
 const statusFilter = ref('all')
 const roleFilter = ref<'all' | number>('all')
@@ -64,7 +67,6 @@ const effectiveChips = computed(() =>
     .map((code) => permissionMap.value.get(code)?.name ?? code),
 )
 
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const allChecked = computed(
   () => users.value.length > 0 && users.value.every((user) => selectedIds.value.includes(user.id)),
 )
@@ -151,8 +153,12 @@ async function loadUsers(): Promise<void> {
       status: statusFilter.value === 'all' ? undefined : statusFilter.value,
       role_id: roleFilter.value === 'all' ? undefined : roleFilter.value,
       page: page.value,
-      page_size: pageSize,
+      page_size: pageSize.value,
     })
+    if (page.value > 1 && result.items.length === 0 && result.total > 0) {
+      page.value = Math.max(1, Math.ceil(result.total / pageSize.value))
+      return
+    }
     users.value = result.items
     total.value = result.total
     selectedIds.value = selectedIds.value.filter((id) =>
@@ -443,6 +449,16 @@ function reloadFromFirstPage(): void {
   void loadUsers()
 }
 
+function goPage(next: number): void {
+  page.value = next
+}
+
+function changePageSize(size: number): void {
+  pageSize.value = size
+  savePageSize('access.users.pageSize', size)
+  reloadFromFirstPage()
+}
+
 watch(keyword, () => {
   window.clearTimeout(searchTimer)
   searchTimer = window.setTimeout(reloadFromFirstPage, 300)
@@ -528,7 +544,6 @@ onBeforeUnmount(() => {
             <th class="th">状态</th>
             <th class="th max-lg:hidden">最近登录</th>
             <th class="th max-xl:hidden">创建时间</th>
-            <th class="th w-16">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -584,12 +599,9 @@ onBeforeUnmount(() => {
             </td>
             <td class="td text-xs text-slate-500 max-lg:hidden">{{ dateLabel(user.last_login_at) }}</td>
             <td class="td text-xs text-slate-500 max-xl:hidden">{{ dayLabel(user.created_at) }}</td>
-            <td class="td" @click.stop>
-              <button class="btn btn-xs btn-ghost" @click="openUser(user)">详情</button>
-            </td>
           </tr>
           <tr v-if="!users.length">
-            <td colspan="8" class="px-3 py-12 text-center text-xs text-slate-400">
+            <td colspan="7" class="px-3 py-12 text-center text-xs text-slate-400">
               {{ loading ? '加载中…' : '暂无用户' }}
             </td>
           </tr>
@@ -597,14 +609,24 @@ onBeforeUnmount(() => {
       </table>
     </div>
 
-    <div class="flex items-center justify-between gap-3 border-t border-line-soft px-4 py-3 text-xs text-slate-500">
-      <span>共 {{ total }} 个账号</span>
-      <div class="flex items-center gap-1.5">
-        <button class="btn btn-xs" :disabled="page <= 1" @click="page -= 1">上一页</button>
-        <span class="px-1 text-slate-600">{{ page }} / {{ pageCount }}</span>
-        <button class="btn btn-xs" :disabled="page >= pageCount" @click="page += 1">下一页</button>
-      </div>
-    </div>
+    <PaginationBar
+      :total="total"
+      :page="page"
+      :page-size="pageSize"
+      :page-size-options="PAGE_SIZE_OPTIONS"
+      :loading="loading"
+      unit="个账号"
+      @update:page="goPage"
+      @update:page-size="changePageSize"
+    >
+      <template v-if="selectedIds.length" #extra>
+        <span
+          class="inline-flex items-center rounded-full border border-brand-edge bg-brand-soft px-2 py-0.5 text-[10px] font-medium text-brand-deep"
+        >
+          已选 {{ selectedIds.length }} 个
+        </span>
+      </template>
+    </PaginationBar>
   </div>
 
   <Teleport to="body">
@@ -621,7 +643,7 @@ onBeforeUnmount(() => {
               <p class="text-[11px] font-semibold text-ink">{{ createMode ? '新建用户' : '用户详情' }}</p>
               <p class="mt-0.5 text-[9px] text-slate-400">{{ createMode ? '账号创建后默认要求首次登录改密' : '账号、角色与权限' }}</p>
             </div>
-            <button class="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-canvas hover:text-ink" @click="closeDrawer">
+            <button class="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-canvas hover:text-ink" title="关闭" aria-label="关闭" @click="closeDrawer">
               <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" d="M6 6l12 12M18 6 6 18" />
               </svg>

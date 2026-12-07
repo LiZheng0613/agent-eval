@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+
 import pytest
+from openpyxl import load_workbook
 
 from agent_eval.core.config import settings
 from agent_eval.mcp.formatter import pagination
 from agent_eval.mcp.tools import executions as executions_tool
-from agent_eval.mcp.tools.cases import summarize_case
+from agent_eval.mcp.tools.cases import import_or_export_cases, summarize_case
 from agent_eval.mcp.tools.tasks import (
     collect_task_issues,
     paginate_issues,
     task_failures,
 )
+from agent_eval.services.io.excel import export_cases_xlsx
 
 
 def _record(
@@ -265,3 +269,51 @@ async def test_task_export_info_builds_pruned_download_url(monkeypatch) -> None:
     assert "verdict=fail%2Cerror" in result.web_url
     assert "include=summary%2Cturns" in result.web_url
     assert "ticket=ticket-123" in result.web_url
+
+
+class _CaseIoCli:
+    """模拟用例导入导出：后端只收发 Excel 二进制。"""
+
+    def __init__(self) -> None:
+        self.export_params: dict | None = None
+        self.uploaded: tuple[str, bytes, str] | None = None
+
+    async def request_bytes(self, method, path, *, params=None, timeout=None):
+        assert (method, path) == ("GET", "/cases/export")
+        self.export_params = dict(params or {})
+        return export_cases_xlsx(
+            [{"code": "MCP-EXPORT-1", "name": "导出用例", "case_type": "SINGLE"}]
+        )
+
+    async def request_multipart(self, method, path, *, files, params=None, timeout=None):
+        assert (method, path) == ("POST", "/cases/import")
+        filename, body, mime = files["file"]
+        self.uploaded = (filename, body, mime)
+        return {"created": 1, "updated": 0, "skipped": 0, "failed": 0}
+
+
+@pytest.mark.asyncio
+async def test_import_or_export_cases_roundtrips_through_excel() -> None:
+    client = _CaseIoCli()
+
+    exported = await import_or_export_cases(
+        client, action="export", filters={"keyword": "MCP"}  # type: ignore[arg-type]
+    )
+    assert client.export_params is not None
+    assert client.export_params["format"] == "xlsx"
+    assert exported.data["export"]["case_count"] == 1
+    assert exported.data["export"]["items"][0]["code"] == "MCP-EXPORT-1"
+
+    imported = await import_or_export_cases(
+        client,
+        action="import",
+        cases_payload={
+            "items": [{"code": "MCP-IMPORT-1", "name": "导入用例", "case_type": "SINGLE"}]
+        },
+    )  # type: ignore[arg-type]
+    assert imported.data["import"]["created"] == 1
+    assert client.uploaded is not None
+    filename, body, mime = client.uploaded
+    assert filename == "cases.xlsx"
+    assert mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert load_workbook(BytesIO(body)).active.cell(row=2, column=1).value == "MCP-IMPORT-1"

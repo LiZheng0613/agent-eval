@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from '../composables/useConfirm'
 import { useTaskEventStream } from '../composables/useTaskEventStream'
 import { api } from '../api'
+import ActionMenu from '../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../components/ActionMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -463,6 +465,148 @@ async function resumeTask(task: BatchTask): Promise<void> {
   })
 }
 
+/** 删除前置校验：与后端 409 口径保持一致，避免给出无意义的删除入口。 */
+function deleteBlockedReason(task: BatchTask): string | null {
+  if (task.status === 'RUNNING') return '任务正在执行，请先终止后再删除'
+  if (task.status === 'PENDING') return '任务等待启动，请先终止后再删除'
+  if (task.control_state === 'ABORTING') return '任务正在终止，请稍后再删除'
+  if (task.active_run_id) return '仍有派生批次在执行，请先停止后再删除'
+  return null
+}
+
+async function deleteTask(task: BatchTask): Promise<void> {
+  const blocked = deleteBlockedReason(task)
+  if (blocked) {
+    toast.error(blocked)
+    return
+  }
+  const ok = await confirm({
+    title: '删除批量任务',
+    message: `确定删除任务「${task.name}」吗？`,
+    detail:
+      task.task_role === 'PLAN'
+        ? '删除后计划不再触发；已派生的执行批次会保留在任务列表中。'
+        : '该任务的执行记录、轨迹与裁决结果会一并删除，且不可恢复。',
+    confirmText: '删除',
+    icon: 'trash',
+  })
+  if (!ok) return
+  await withAction(task, async () => {
+    await api.tasks.remove(task.id)
+    toast.success('任务已删除')
+  })
+}
+
+// ------------------------------------------------------------------ 更多操作
+function taskMenuItems(task: BatchTask): ActionMenuItem[] {
+  const items: ActionMenuItem[] = []
+  const busy = isBusy(task.id)
+  const canCreate = canInProject('task:create')
+  const canStop = canInProject('task:stop')
+  const canRetryPerm = canInProject('execution:retry')
+  const canDeletePerm = canInProject('task:delete')
+
+  const canRunNow = task.available_actions
+    ? task.available_actions.includes('run_now')
+    : planWaiting(task) && planActive(task)
+  if (canCreate && canRunNow) {
+    items.push({
+      key: 'run_now',
+      label: '立即执行',
+      disabled: busy,
+      onSelect: () => void runNow(task),
+    })
+  }
+
+  const canStart = task.available_actions
+    ? task.available_actions.includes('start')
+    : task.status === 'PENDING' && !isPlanTask(task)
+  if (canCreate && canStart) {
+    items.push({
+      key: 'start',
+      label: '启动',
+      disabled: busy,
+      onSelect: () => void startTask(task),
+    })
+  }
+
+  if (canRetryPerm && canResume(task)) {
+    items.push({
+      key: 'resume',
+      label: '继续执行',
+      title: '只补跑未完成的用例，已有结果保持不动',
+      disabled: busy,
+      onSelect: () => void resumeTask(task),
+    })
+  }
+
+  if (canRetryPerm && canRetry(task)) {
+    items.push({
+      key: 'retry_failed',
+      label: '失败重跑',
+      disabled: busy,
+      onSelect: () => void retryFailed(task),
+    })
+  }
+
+  const canEnablePlan = task.available_actions
+    ? task.available_actions.includes('enable_plan')
+    : canEnablePlanRow(task)
+  if (canCreate && canEnablePlan) {
+    items.push({
+      key: 'enable_plan',
+      label: '启用计划',
+      dividerBefore: items.length > 0,
+      disabled: busy,
+      onSelect: () => void enablePlan(task),
+    })
+  }
+
+  const canStopPlan = task.available_actions
+    ? task.available_actions.includes('stop_plan')
+    : canStopPlanTask(task) && !isExecutedOneShotSchedule(task)
+  if (canStop && canStopPlan) {
+    items.push({
+      key: 'stop_plan',
+      label: '停止计划',
+      dividerBefore: items.length > 0,
+      disabled: busy,
+      onSelect: () => void stopPlan(task),
+    })
+  }
+
+  const canAbort = task.available_actions
+    ? task.available_actions.includes('abort')
+    : ['RUNNING', 'PENDING'].includes(task.status) &&
+      (!isPlanTask(task) || isExecutedOneShotSchedule(task)) &&
+      !isContinuousPlanTask(task)
+  if (canStop && canAbort) {
+    items.push({
+      key: 'abort',
+      label: '终止',
+      danger: true,
+      dividerBefore: items.length > 0,
+      disabled: busy,
+      onSelect: () => void abortTask(task),
+    })
+  }
+
+  if (canDeletePerm) {
+    const blocked = deleteBlockedReason(task)
+    items.push({
+      key: 'delete',
+      label: '删除',
+      danger: true,
+      dividerBefore: items.length > 0,
+      disabled: busy || Boolean(blocked),
+      title: blocked ?? undefined,
+      onSelect: () => void deleteTask(task),
+    })
+  }
+
+  return items
+}
+
 onMounted(() => {
   void load()
   if (route.query.create === '1') {
@@ -686,100 +830,17 @@ onBeforeUnmount(() => {
               <td class="td text-xs tabular-nums text-slate-500">
                 {{ formatDateTime(item.created_at) }}
               </td>
-              <td class="td whitespace-nowrap text-right">
-                <div class="flex flex-nowrap items-center justify-end gap-1" @click.stop>
-                  <button class="btn-ghost btn-xs" @click="openDetail(item)">详情</button>
+              <td class="td whitespace-nowrap text-right" @click.stop>
+                <div class="flex items-center justify-end gap-1">
                   <button
                     v-if="canInProject('task:create')"
-                    class="btn-ghost btn-xs"
+                    type="button"
+                    class="btn-ghost btn-xs shrink-0 whitespace-nowrap"
                     @click="openCopy(item)"
                   >
                     复制
                   </button>
-                  <button
-                    v-if="
-                      canInProject('task:create') &&
-                      (item.available_actions
-                        ? item.available_actions.includes('run_now')
-                        : planWaiting(item) && planActive(item))
-                    "
-                    class="btn-primary btn-xs"
-                    :disabled="isBusy(item.id)"
-                    @click="runNow(item)"
-                  >
-                    立即执行
-                  </button>
-                  <button
-                    v-if="
-                      canInProject('task:stop') &&
-                      (item.available_actions
-                        ? item.available_actions.includes('stop_plan')
-                        : canStopPlanTask(item) && !isExecutedOneShotSchedule(item))
-                    "
-                    class="btn-ghost btn-xs"
-                    :disabled="isBusy(item.id)"
-                    @click="stopPlan(item)"
-                  >
-                    停止计划
-                  </button>
-                  <button
-                    v-if="
-                      canInProject('task:create') &&
-                      (item.available_actions
-                        ? item.available_actions.includes('enable_plan')
-                        : canEnablePlanRow(item))
-                    "
-                    class="btn-ghost btn-xs"
-                    :disabled="isBusy(item.id)"
-                    @click="enablePlan(item)"
-                  >
-                    启用计划
-                  </button>
-                  <button
-                    v-if="
-                      canInProject('task:create') &&
-                      (item.available_actions
-                        ? item.available_actions.includes('start')
-                        : item.status === 'PENDING' && !isPlanTask(item))
-                    "
-                    class="btn-primary btn-xs"
-                    :disabled="isBusy(item.id)"
-                    @click="startTask(item)"
-                  >
-                    启动
-                  </button>
-                  <button
-                    v-if="
-                      canInProject('task:stop') &&
-                      (item.available_actions
-                        ? item.available_actions.includes('abort')
-                        : ['RUNNING', 'PENDING'].includes(item.status) &&
-                          (!isPlanTask(item) || isExecutedOneShotSchedule(item)) &&
-                          !isContinuousPlanTask(item))
-                    "
-                    class="btn-danger btn-xs"
-                    :disabled="isBusy(item.id)"
-                    @click="abortTask(item)"
-                  >
-                    终止
-                  </button>
-                  <button
-                    v-if="canInProject('execution:retry') && canResume(item)"
-                    class="btn-primary btn-xs"
-                    :disabled="isBusy(item.id)"
-                    title="只补跑未完成的用例，已有结果保持不动"
-                    @click="resumeTask(item)"
-                  >
-                    继续执行
-                  </button>
-                  <button
-                    v-if="canInProject('execution:retry') && canRetry(item)"
-                    class="btn-ghost btn-xs"
-                    :disabled="isBusy(item.id)"
-                    @click="retryFailed(item)"
-                  >
-                    失败重跑
-                  </button>
+                  <ActionMenu :items="taskMenuItems(item)" />
                 </div>
               </td>
             </tr>

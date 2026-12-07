@@ -1595,3 +1595,53 @@ async def test_abort_chain_root_delegates_to_stop_plan(client: httpx.AsyncClient
         async with SessionLocal() as db:
             await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
             await db.commit()
+
+async def test_delete_task_rejects_pending_and_removes_plan(client: httpx.AsyncClient) -> None:
+    """删除任务：执行中/等待启动拒绝删除，计划配置行可直接删除。"""
+    cases = (await client.get("/cases", params={"page_size": 1})).json()
+    if not cases["items"]:
+        pytest.skip("没有可用用例")
+    case_id = cases["items"][0]["id"]
+
+    pending = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest delete pending {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "IMMEDIATE",
+            "auto_start": False,
+        },
+    )
+    assert pending.status_code == 200, pending.text
+    pending_id = pending.json()["id"]
+    try:
+        blocked = await client.delete(f"/tasks/{pending_id}")
+        assert blocked.status_code == 409, blocked.text
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == pending_id))
+            await db.commit()
+
+    moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest delete plan {uuid.uuid4().hex[:6]}",
+            "case_ids": [case_id],
+            "schedule_type": "SCHEDULED",
+            "scheduled_at": moment.isoformat(),
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        deleted = await client.delete(f"/tasks/{task_id}")
+        assert deleted.status_code == 200, deleted.text
+        assert (await client.get(f"/tasks/{task_id}")).status_code == 404
+        again = await client.delete(f"/tasks/{task_id}")
+        assert again.status_code == 404
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()

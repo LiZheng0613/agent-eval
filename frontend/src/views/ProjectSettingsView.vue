@@ -7,6 +7,8 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { workspaceApi } from '../api'
 import { ApiError } from '../api/client'
 import { candidateLabel, onboardingApi } from '../api/onboarding'
+import ActionMenu from '../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../components/ActionMenu.vue'
 import HelpTip from '../components/HelpTip.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { useToastStore } from '../stores/toast'
@@ -181,6 +183,22 @@ async function reviewJoin(item: JoinRequestItem, action: 'approve' | 'reject'): 
   }
 }
 
+function joinMenuItems(item: JoinRequestItem): ActionMenuItem[] {
+  return [
+    {
+      key: 'approve',
+      label: '通过',
+      onSelect: () => void reviewJoin(item, 'approve'),
+    },
+    {
+      key: 'reject',
+      label: '拒绝',
+      danger: true,
+      onSelect: () => void reviewJoin(item, 'reject'),
+    },
+  ]
+}
+
 async function issueInvite(): Promise<void> {
   if (!project.value || !inviteRoleId.value) return
   try {
@@ -341,8 +359,7 @@ onMounted(load)
           <span class="flex-1" />
           <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="item.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : item.status === 'APPROVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'">{{ joinStatusLabel(item.status) }}</span>
           <template v-if="item.status === 'PENDING'">
-            <button class="btn-ghost btn-xs text-emerald-700" @click="reviewJoin(item, 'approve')">通过</button>
-            <button class="btn-danger btn-xs" @click="reviewJoin(item, 'reject')">拒绝</button>
+            <ActionMenu :items="joinMenuItems(item)" />
           </template>
         </li>
       </ul>

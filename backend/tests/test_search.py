@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from io import BytesIO
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects import postgresql
 
@@ -193,10 +195,16 @@ async def test_cases_api_fuzzy_tag_filtering_and_export() -> None:
                 # 7) 导出接口与列表接口共享同一套标签模糊筛选口径
                 export_resp = await http.get(
                     "/cases/export",
-                    params={"format": "json", "tag": f"OFFER 订购-{token}"},
+                    params={"tag": f"OFFER 订购-{token}"},
                 )
                 assert export_resp.status_code == 200
-                exported_codes = {item["code"] for item in export_resp.json()["items"]}
+                sheet = load_workbook(BytesIO(export_resp.content)).active
+                headers = [cell.value for cell in sheet[1]]
+                code_column = headers.index("用例编号") + 1
+                exported_codes = {
+                    sheet.cell(row=index, column=code_column).value
+                    for index in range(2, sheet.max_row + 1)
+                }
                 assert exported_codes == {code_b}
             finally:
                 if created_ids:

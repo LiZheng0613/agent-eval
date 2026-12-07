@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import uuid
 from datetime import datetime, timedelta
 
@@ -37,6 +36,7 @@ from agent_eval.services.capability.placeholders import (
     redact_secrets,
     render_env_placeholders,
 )
+from agent_eval.services.io.excel import export_cases_xlsx
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
 
@@ -578,7 +578,7 @@ async def test_prompt_fork_isolation_and_override() -> None:
 
 
 async def test_l2_priority_resolution_and_case_import() -> None:
-    """STAGE > DOMAIN > PLATFORM：直接解析与用例 JSON 导入均命中就近层级。"""
+    """STAGE > DOMAIN > PLATFORM：直接解析与用例 Excel 导入均命中就近层级。"""
     suffix = uuid.uuid4().hex[:8]
     code = f"SHARED-JUDGE-{suffix}"
     projects = await _projects()
@@ -702,9 +702,9 @@ async def test_l2_priority_resolution_and_case_import() -> None:
                         headers={"X-Project-Id": str(project.id)},
                         files={
                             "file": (
-                                "cases.json",
-                                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                                "application/json",
+                                "cases.xlsx",
+                                export_cases_xlsx(payload),
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             )
                         },
                     )

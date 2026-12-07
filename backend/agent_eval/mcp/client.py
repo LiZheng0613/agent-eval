@@ -439,6 +439,25 @@ class InternalBackendClient:
                 text += f"\n...[已截断：响应体超过 {limit} 字节上限，请缩小导出范围或分页获取]"
             return text
 
+    async def request_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> bytes:
+        """读取二进制导出内容（如 Excel）；非 2xx 统一抛 BackendError。"""
+        response = await self._request(
+            method.upper(),
+            path,
+            params=params,
+            timeout=timeout,
+        )
+        if response.status_code >= 400:
+            raise BackendError.from_response(response)
+        return response.content
+
     async def request_multipart(
         self,
         method: str,
@@ -448,7 +467,7 @@ class InternalBackendClient:
         params: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> Any:
-        """multipart 上传（用例 JSON 导入）；非 2xx 统一抛 BackendError。"""
+        """multipart 上传（如用例 Excel 导入）；非 2xx 统一抛 BackendError。"""
         response = await self._request(
             method.upper(),
             path,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -13,6 +13,7 @@ from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
 from agent_eval.mcp.formatter import pagination, resource_ref, web_url
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, project_scope, require
+from agent_eval.services.io.excel import export_cases_xlsx, parse_excel
 
 _READ = ToolAnnotations(
     readOnlyHint=True,
@@ -376,6 +377,25 @@ async def debug_case_sandbox(
     )
 
 
+def _cases_payload_records(
+    cases_payload: dict[str, Any] | list[Any] | None,
+) -> list[dict[str, Any]]:
+    """把导入载荷（items 信封 / 数组 / 单对象）拍平成 Excel 行。"""
+    if isinstance(cases_payload, dict):
+        items = cases_payload.get("items")
+        if items is None:
+            items = cases_payload.get("cases")
+        if items is None:
+            items = [cases_payload] if "code" in cases_payload else []
+    elif isinstance(cases_payload, list):
+        items = cases_payload
+    else:
+        items = []
+    if not isinstance(items, list):
+        return []
+    return [dict(item) for item in items if isinstance(item, dict)]
+
+
 async def import_or_export_cases(
     client: InternalBackendClient,
     *,
@@ -386,24 +406,40 @@ async def import_or_export_cases(
     on_conflict: str = "upsert",
 ) -> McpToolResult:
     if action == "export":
-        params: dict[str, Any] = {"format": "json"}
+        params: dict[str, Any] = {"format": "xlsx"}
         for key in _CASE_FILTER_KEYS:
             if filters and filters.get(key) is not None:
                 params[key] = filters[key]
-        data = await client.request_json("GET", "/cases/export", params=params)
-        cases = (data or {}).get("items", []) if isinstance(data, dict) else []
+        content = await client.request_bytes("GET", "/cases/export", params=params)
+        records = [
+            {key: value for key, value in record.items() if key != "__row__"}
+            for record in parse_excel(content)
+        ]
         return McpToolResult(
-            summary=f"已导出 {len(cases)} 条用例的版本化 JSON 信封",
-            data={"export": data},
+            summary=f"已导出 {len(records)} 条用例的 Excel 数据",
+            data={
+                "export": {
+                    "format": "xlsx",
+                    "case_count": len(records),
+                    "items": records,
+                }
+            },
             web_url=web_url("/cases"),
         )
     if action == "import":
-        require(cases_payload, "import 需要 cases_payload（用例 JSON 信封或 cases 列表）")
-        body = json.dumps(cases_payload, ensure_ascii=False).encode("utf-8")
+        records = _cases_payload_records(cases_payload)
+        require(records, "import 需要 cases_payload（Excel 行、用例列表或 items 信封）")
+        body = await asyncio.to_thread(export_cases_xlsx, records)
         data = await client.request_multipart(
             "POST",
             "/cases/import",
-            files={"file": ("cases.json", body, "application/json")},
+            files={
+                "file": (
+                    "cases.xlsx",
+                    body,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
             params={"dry_run": dry_run, "on_conflict": on_conflict},
         )
         mode = "预演" if dry_run else "正式"
@@ -597,7 +633,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
 
     @mcp.tool(
         name="import_or_export_cases",
-        title="用例 JSON 批量导入导出",
+        title="用例 Excel 批量导入导出",
         annotations=ToolAnnotations(
             readOnlyHint=False,
             destructiveHint=False,
@@ -612,7 +648,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         dry_run: bool = False,
         on_conflict: Literal["upsert", "skip", "error"] = "upsert",
     ) -> McpToolResult:
-        """支持导出版本化信封与预演/正式批量导入。"""
+        """支持导出 Excel 数据与预演/正式批量导入。"""
         return await guarded(
             lambda: import_or_export_cases(
                 client,

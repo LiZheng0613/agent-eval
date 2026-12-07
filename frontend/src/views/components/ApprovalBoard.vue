@@ -138,12 +138,11 @@ defineExpose({ reload: load })
             <th class="px-4 py-2">申请人</th>
             <th class="px-4 py-2">状态</th>
             <th class="px-4 py-2">提交时间</th>
-            <th class="px-4 py-2"></th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="!rows.length">
-            <td colspan="6" class="px-4 py-10">
+            <td colspan="5" class="px-4 py-10">
               <EmptyState title="暂无审批单" description="当前筛选条件下没有可展示的审批记录。" />
             </td>
           </tr>
@@ -165,9 +164,6 @@ defineExpose({ reload: load })
               </span>
             </td>
             <td class="px-4 py-2 text-slate-500">{{ formatDateTime(row.created_at) }}</td>
-            <td class="px-4 py-2 text-right">
-              <button class="btn-ghost text-xs" @click.stop="emit('open', row.id)">查看</button>
-            </td>
           </tr>
         </tbody>
       </table>

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import tempfile
 from copy import deepcopy
@@ -114,10 +113,8 @@ from agent_eval.services.facts import (
     iter_envelope_facts,
 )
 from agent_eval.services.io.case_history_report import iter_case_history_jsonl
-from agent_eval.services.io.case_json import (
-    build_export_payload,
+from agent_eval.services.io.case_import import (
     normalize_record,
-    parse_case_file,
     resolve_references,
 )
 from agent_eval.services.io.excel import (
@@ -568,7 +565,7 @@ def _build_excel_rows(
     template_map: dict[int, str],
     model_map: dict[int, str],
 ) -> list[dict[str, Any]]:
-    """Excel 行：覆盖与 JSON 导出相同的业务字段，引用统一写编码。"""
+    """Excel 行：覆盖全量业务字段，引用统一写编码。"""
     rows: list[dict[str, Any]] = []
     for case in cases:
         item: dict[str, Any] = {
@@ -591,11 +588,11 @@ def _build_excel_rows(
 
 @router.get(
     "/export",
-    summary="导出用例（JSON 版本化信封）",
+    summary="导出用例（Excel）",
     dependencies=[Depends(require_permission("case:export"))],
 )
 async def export_cases(
-    format: str = Query(default="json", pattern="^(json|xlsx)$"),
+    format: Literal["xlsx"] = Query(default="xlsx", description="导出格式，仅支持 xlsx"),
     case_type: CaseType | None = None,
     status: str | None = None,
     tag: str | None = Query(
@@ -609,7 +606,6 @@ async def export_cases(
     ),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
 ) -> Response:
     conditions = _case_conditions(
         case_type=case_type,
@@ -680,49 +676,19 @@ async def export_cases(
             ).all()
         }
 
-    if format == "xlsx":
-        rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
-        content = await asyncio.to_thread(export_cases_xlsx, rows_for_xlsx)
-        return Response(
-            content=content,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": 'attachment; filename="test_cases.xlsx"'},
-        )
-
-    exported_at = now()
-    payload = build_export_payload(
-        cases,
-        env_map=env_map,
-        template_map=template_map,
-        model_map=model_map,
-        exported_by=operator,
-        exported_at=exported_at.isoformat(timespec="seconds"),
-        filters={
-            "case_type": case_type.value if case_type else None,
-            "status": status,
-            "tag": tag,
-            "environment_id": environment_id,
-            "grading_mode": grading_mode.value if grading_mode else None,
-            "review_status": review_status,
-            "keyword": keyword,
-            "ids": id_list or None,
-        },
-    )
-    body = await asyncio.to_thread(
-        json.dumps, payload, ensure_ascii=False, indent=2, default=str
-    )
-    filename = f"test_cases_{exported_at.strftime('%Y%m%d_%H%M')}.json"
+    rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
+    content = await asyncio.to_thread(export_cases_xlsx, rows_for_xlsx)
     return Response(
-        content=body,
-        media_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="test_cases.xlsx"'},
     )
 
 
 @router.post(
     "/import",
     response_model=ImportResult,
-    summary="批量导入用例（JSON）",
+    summary="批量导入用例（Excel）",
     dependencies=[Depends(require_permission("case:import"))],
 )
 async def import_cases(
@@ -740,18 +706,10 @@ async def import_cases(
         raise ValidationError("导入文件大小不能超过 20MB")
     filename = (file.filename or "").lower()
     warnings: list[str] = []
-    if filename.endswith((".xlsx", ".xlsm")):
-        records = await asyncio.to_thread(parse_excel, raw)
-        warnings.append(
-            "已按 Excel 兼容模式导入；推荐使用 JSON 格式以获得版本化信封与逐条告警"
-        )
-    elif filename.endswith(".json"):
-        parsed = await asyncio.to_thread(parse_case_file, raw)
-        records = parsed.records
-        warnings.extend(parsed.warnings)
-    else:
-        raise ValidationError("仅支持 .json 文件（.xlsx 仅作兼容）")
-    # P2-05：无论 Excel 还是 JSON，单次导入行数封顶
+    if not filename.endswith((".xlsx", ".xlsm")):
+        raise ValidationError("仅支持 .xlsx / .xlsm 文件")
+    records = await asyncio.to_thread(parse_excel, raw)
+    # P2-05：Excel 单次导入行数封顶
     assert_import_row_count(records)
 
     # 只解析文件里实际出现的编码，避免导入时把环境 / 模板 / 模型整表拉进内存。

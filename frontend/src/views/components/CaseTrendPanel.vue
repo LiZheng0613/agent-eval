@@ -202,17 +202,21 @@ watch(
                 <th class="th">时延</th>
                 <th class="th">轮次</th>
                 <th class="th">开始时间</th>
-                <th class="th"></th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="item in executions" :key="item.id">
+              <tr
+                v-for="item in executions"
+                :key="item.id"
+                class="cursor-pointer"
+                @click="emit('select-execution', item.id)"
+              >
                 <td class="td">
                   <button
                     type="button"
                     class="font-mono text-xs text-indigo-600 transition hover:text-indigo-800 hover:underline"
                     title="查看执行详情"
-                    @click="emit('select-execution', item.id)"
+                    @click.stop="emit('select-execution', item.id)"
                   >
                     #{{ item.id }}
                   </button>
@@ -222,9 +226,6 @@ watch(
                 <td class="td tabular-nums">{{ formatSeconds(msToSeconds(item.latency_ms)) }}</td>
                 <td class="td tabular-nums">{{ item.turns_used }}</td>
                 <td class="td text-xs text-slate-500">{{ formatDateTime(item.started_at) }}</td>
-                <td class="td text-right">
-                  <button class="btn-ghost btn-xs" @click="emit('select-execution', item.id)">查看 Trace</button>
-                </td>
               </tr>
             </tbody>
           </table>

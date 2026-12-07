@@ -3,6 +3,8 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
 import type { CaseImportAction, CaseImportConflict, CaseImportResult } from '../api'
+import ActionMenu from '../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../components/ActionMenu.vue'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -161,6 +163,8 @@ const promotionTargetIds = ref<number[]>([])
 const promotionResultOpen = ref(false)
 const promotionResults = ref<CasePromotion[]>([])
 
+const upstreamUpdateList = computed(() => Object.values(upstreamUpdates.value))
+
 function hasUpstreamUpdate(item: TestCase): boolean {
   return !!upstreamUpdates.value[item.id]
 }
@@ -180,17 +184,21 @@ async function openPull(): Promise<void> {
   toast.error('直接拉取已停用，请由 QA 在用例库发起「下发用例给开发」')
 }
 
-async function openUpstreamDiff(item: TestCase): Promise<void> {
+async function openUpstreamDiffById(caseId: number): Promise<void> {
   diffOpen.value = true
   diffLoading.value = true
   diffData.value = null
   try {
-    diffData.value = await api.caseFlow.upstreamDiff(item.id)
+    diffData.value = await api.caseFlow.upstreamDiff(caseId)
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
     diffLoading.value = false
   }
+}
+
+async function openUpstreamDiff(item: TestCase): Promise<void> {
+  await openUpstreamDiffById(item.id)
 }
 
 async function ignoreUpstreamVersion(): Promise<void> {
@@ -247,7 +255,7 @@ async function submitTransferToDev(): Promise<void> {
     })
     toast.success(`已提交 ${results.length} 条 QA→DEV 下发单，等待开发审批`)
     selectedIds.value = []
-    await router.push({ name: 'promotions' })
+    await router.push('/approvals?category=CASE')
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -389,6 +397,12 @@ function filterByTag(value: string): void {
   void loadCases()
 }
 
+function clearTagFilter(): void {
+  tag.value = ''
+  page.value = 1
+  void loadCases()
+}
+
 function resetFilters(): void {
   keyword.value = ''
   tag.value = ''
@@ -437,6 +451,47 @@ function debugCase(item: TestCase): void {
     code: item.code,
     environmentId: item.environment_id,
   })
+}
+
+function caseMenuItems(item: TestCase): ActionMenuItem[] {
+  const items: ActionMenuItem[] = []
+
+  if (isDevProject.value && canPull.value && item.upstream_case_id) {
+    items.push({
+      key: 'upstream_diff',
+      label: '上游 Diff',
+      onSelect: () => void openUpstreamDiff(item),
+    })
+  }
+
+  if (isDevProject.value && canSubmitPromotion.value) {
+    items.push({
+      key: 'promotion',
+      label: '申请晋级',
+      onSelect: () => openPromotion(item),
+    })
+  }
+
+  if (isQaProject.value && canMarkGolden.value) {
+    items.push({
+      key: 'golden',
+      label: item.case_tier === 'QA_GOLDEN' ? '取消黄金' : '标记黄金',
+      onSelect: () => void toggleGolden(item),
+    })
+  }
+
+  if (canInProject('case:debug')) {
+    const running = debugStore.isRunning(item.id)
+    items.push({
+      key: 'debug',
+      label: running ? '调试中…' : '调试',
+      dividerBefore: items.length > 0,
+      disabled: running,
+      onSelect: () => debugCase(item),
+    })
+  }
+
+  return items
 }
 
 function triggerImport(): void {
@@ -513,9 +568,9 @@ async function confirmImport(): Promise<void> {
   }
 }
 
-async function exportCases(format: 'json' | 'xlsx' = 'json'): Promise<void> {
+async function exportCases(): Promise<void> {
   try {
-    await api.cases.export(format, {
+    await api.cases.export({
       case_type: caseType.value || undefined,
       status: status.value || undefined,
       tag: tag.value.trim() || undefined,
@@ -523,7 +578,7 @@ async function exportCases(format: 'json' | 'xlsx' = 'json'): Promise<void> {
       review_status: reviewStatus.value || undefined,
       keyword: keyword.value.trim() || undefined,
     })
-    toast.success(`已导出当前筛选结果（${format.toUpperCase()}）`)
+    toast.success('已导出当前筛选结果（Excel）')
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -696,7 +751,7 @@ onMounted(() => {
       description="单轮 / 静态多轮 / 动态多轮三类用例，支持批量执行、版本快照、字段 Diff、回滚、导入导出与单条调试。"
     >
       <template #actions>
-        <input ref="importInput" type="file" accept=".json" class="hidden" @change="onImport" />
+        <input ref="importInput" type="file" accept=".xlsx,.xlsm" class="hidden" @change="onImport" />
         <button
           v-if="isDevProject && canPull"
           class="btn-ghost"
@@ -724,13 +779,12 @@ onMounted(() => {
         <button
           v-if="isQaProject && canApprovePromotion"
           class="btn-ghost"
-          @click="router.push({ name: 'promotions' })"
+          @click="router.push('/approvals?category=CASE')"
         >
-          晋级评审工作台
+          查看流转审批
         </button>
-        <button v-if="canInProject('case:import')" class="btn-ghost" @click="triggerImport">导入用例</button>
-        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases('json')">导出 JSON</button>
-        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases('xlsx')">导出 Excel</button>
+        <button v-if="canInProject('case:import')" class="btn-ghost" @click="triggerImport">导入 Excel</button>
+        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases">导出 Excel</button>
         <button
           v-if="canInProject('task:create')"
           class="btn-ghost"
@@ -758,15 +812,6 @@ onMounted(() => {
           v-model="keyword"
           class="input"
           placeholder="搜索编号 / 名称 / 描述 / 标签（分号分隔多词）"
-          @keyup.enter="applyFilters"
-        />
-      </div>
-      <div class="w-44 sm:w-52">
-        <label class="label">用例标签</label>
-        <input
-          v-model="tag"
-          class="input"
-          placeholder="模糊匹配标签（分号分隔）"
           @keyup.enter="applyFilters"
         />
       </div>
@@ -814,6 +859,30 @@ onMounted(() => {
       <button class="btn-ghost" @click="resetFilters">重置</button>
     </div>
 
+    <div
+      v-if="isDevProject && canPull && upstreamUpdateList.length"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="h-2 w-2 rounded-full bg-amber-500" aria-hidden="true" />
+        <span class="font-semibold">检测到 {{ upstreamUpdateList.length }} 条 QA 上游基线更新</span>
+        <span class="text-amber-700">点击可直接对比 Diff 并同步：</span>
+        <button
+          v-for="up in upstreamUpdateList.slice(0, 6)"
+          :key="up.dev_case_id"
+          type="button"
+          class="rounded-full border border-amber-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-800 transition hover:border-amber-500 hover:bg-amber-100"
+          @click="openUpstreamDiffById(up.dev_case_id)"
+        >
+          {{ up.dev_case_code }} (v{{ up.upstream_version }})
+        </button>
+        <span v-if="upstreamUpdateList.length > 6" class="text-[11px] text-amber-700">
+          等 {{ upstreamUpdateList.length }} 条
+        </span>
+      </div>
+      <button class="btn-ghost btn-xs" @click="loadUpstreamUpdates">刷新基线</button>
+    </div>
+
     <div class="card overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
         <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
@@ -826,6 +895,16 @@ onMounted(() => {
           <button class="btn-ghost btn-xs" @click="selectAllFiltered">全选筛选结果（跨页）</button>
           <button v-if="selectedIds.length" class="btn-ghost btn-xs" @click="clearSelection">
             清空选择
+          </button>
+          <button
+            v-if="tag"
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:border-indigo-300 hover:bg-indigo-100"
+            title="清除标签筛选"
+            @click="clearTagFilter"
+          >
+            标签：{{ tag }}
+            <span aria-hidden="true">×</span>
           </button>
           <button class="btn-ghost btn-xs" @click="refreshCases">
             刷新
@@ -850,12 +929,17 @@ onMounted(() => {
               <th class="th">用例</th>
               <th class="th">关联配置</th>
               <th class="th">更新时间</th>
-              <th class="th sticky right-0 z-10 border-l border-line-soft bg-white text-right">操作</th>
+              <th class="th sticky right-0 z-10 bg-white text-right">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in cases" :key="item.id" class="group">
-              <td class="td">
+            <tr
+              v-for="item in cases"
+              :key="item.id"
+              class="group cursor-pointer"
+              @click="openDetail(item)"
+            >
+              <td class="td" @click.stop>
                 <input
                   type="checkbox"
                   class="h-4 w-4 rounded-sm border-slate-300 bg-white"
@@ -867,12 +951,9 @@ onMounted(() => {
               </td>
               <td class="td max-w-[380px]">
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <button
-                    class="font-mono text-xs text-indigo-600 transition hover:text-indigo-800 hover:underline"
-                    @click="openDetail(item)"
-                  >
+                  <span class="font-mono text-xs text-indigo-600">
                     {{ item.code }}
-                  </button>
+                  </span>
                   <span class="rounded-sm bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
                     {{ caseTypeLabel(item.case_type) }}
                   </span>
@@ -894,13 +975,12 @@ onMounted(() => {
                     上游有更新
                   </span>
                 </div>
-                <button
-                  class="mt-1 block max-w-full truncate text-left text-sm text-slate-800 transition hover:text-brand"
+                <span
+                  class="mt-1 block max-w-full truncate text-left text-sm text-slate-800"
                   :title="item.name"
-                  @click="openDetail(item)"
                 >
                   {{ item.name }}
-                </button>
+                </span>
                 <p class="mt-0.5 text-[11px] text-slate-500" :title="item.description ?? ''">
                   {{ truncate(item.description, 48) }}
                 </p>
@@ -911,7 +991,7 @@ onMounted(() => {
                     type="button"
                     class="tag cursor-pointer transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                     :title="`按标签「${itemTag}」筛选`"
-                    @click="filterByTag(itemTag)"
+                    @click.stop="filterByTag(itemTag)"
                   >
                     {{ itemTag }}
                   </button>
@@ -943,39 +1023,20 @@ onMounted(() => {
                 <p class="truncate">裁判：{{ item.judge_template_name || '—' }}</p>
               </td>
               <td class="td text-xs text-slate-500">{{ formatDateTime(item.updated_at) }}</td>
-              <td class="td sticky right-0 z-10 border-l border-line-soft bg-white group-hover:bg-slate-50/90">
-                <div class="flex flex-wrap justify-end gap-1">
-                  <button class="btn-ghost btn-xs" @click="openDetail(item)">详情</button>
+              <td
+                class="td sticky right-0 z-10 bg-white group-hover:bg-slate-50/90"
+                @click.stop
+              >
+                <div class="flex items-center justify-end gap-1">
                   <button
-                    v-if="isDevProject && canPull && item.upstream_case_id"
-                    class="btn-ghost btn-xs"
-                    @click="openUpstreamDiff(item)"
+                    v-if="canInProject('case:create')"
+                    type="button"
+                    class="btn-ghost btn-xs shrink-0 whitespace-nowrap"
+                    @click="openCopy(item)"
                   >
-                    上游 Diff
+                    复制
                   </button>
-                  <button
-                    v-if="isDevProject && canSubmitPromotion"
-                    class="btn-ghost btn-xs"
-                    @click="openPromotion(item)"
-                  >
-                    申请晋级
-                  </button>
-                  <button
-                    v-if="isQaProject && canMarkGolden"
-                    class="btn-ghost btn-xs"
-                    @click="toggleGolden(item)"
-                  >
-                    {{ item.case_tier === 'QA_GOLDEN' ? '取消黄金' : '标记黄金' }}
-                  </button>
-                  <button v-if="canInProject('case:create')" class="btn-ghost btn-xs" @click="openCopy(item)">复制</button>
-                  <button
-                    v-if="canInProject('case:debug')"
-                    class="btn-ghost btn-xs"
-                    :disabled="debugStore.isRunning(item.id)"
-                    @click="debugCase(item)"
-                  >
-                    {{ debugStore.isRunning(item.id) ? '调试中…' : '调试' }}
-                  </button>
+                  <ActionMenu :items="caseMenuItems(item)" />
                 </div>
               </td>
             </tr>
@@ -1389,7 +1450,7 @@ onMounted(() => {
             <button
               v-if="item.status === 'PENDING_REVIEW' && canApprovePromotion"
               class="btn-ghost btn-xs ml-auto"
-              @click="router.push({ name: 'promotions' })"
+              @click="router.push('/approvals?category=CASE')"
             >
               去评审
             </button>

@@ -29,7 +29,7 @@ test('P0-11：项目内侧边栏链接显式拼接当前 Tab 的项目前缀，�
   assert.match(shell, /:to="navPath\(item\)"/)
   assert.match(shell, /function navPath\(item: NavItem\): string/)
   assert.match(shell, /projectNavPath\(item\.path, workspace\.currentProject\?\.code\)/)
-  assert.match(shell, /:to="settingsPath"/)
+  assert.match(shell, /path: '\/settings'/)
   // 项目内导航不再出现裸 to="/cases" / to="/tasks" 形式
   assert.doesNotMatch(shell, /to="(\/cases|\/tasks|\/prompts|\/promotions|\/ops|\/settings\/project)"/)
 })
@@ -122,7 +122,7 @@ test('P1：AppShell 平台导航用 canPlatform、项目导航用 canInProject�
   assert.match(shell, /if \(!auth\.isAuthenticated\) return/)
   assert.match(shell, /useNotificationStream\(/)
   assert.doesNotMatch(shell, /auth\.canPlatform\('audit:read'\)/)
-  assert.match(shell, /item\.multiProject && !auth\.isAdmin && !workspace\.multiProjectView/)
+  assert.match(shell, /const showMultiProjectOverview = computed\(\s*\(\) => auth\.isAdmin \|\| workspace\.multiProjectView/)
   assert.doesNotMatch(shell, /const has = \(code: string\) => auth\.can\(code\) \|\| workspace\.can\(code\)/)
   const workspace = read('stores/workspace.ts')
   assert.match(workspace, /function canInProject\(code: string\): boolean/)

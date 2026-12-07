@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import ActionMenu from '../../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../../components/ActionMenu.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import PaginationBar from '../../components/PaginationBar.vue'
@@ -282,6 +284,30 @@ function canRetryCase(item: CaseExecutionItem): boolean {
     !isCaseRetrying(item) &&
     SINGLE_RETRYABLE_STATUSES.has(item.status)
   )
+}
+
+function executionMenuItems(item: CaseExecutionItem): ActionMenuItem[] {
+  if (!canInProject('execution:retry')) return []
+  if (isCaseRetrying(item)) {
+    return [
+      {
+        key: 'retry',
+        label: '重试中',
+        disabled: true,
+        title: '该用例正在重试，完成后可再次提交',
+        onSelect: () => undefined,
+      },
+    ]
+  }
+  if (!canRetryCase(item)) return []
+  return [
+    {
+      key: 'retry',
+      label: '重试',
+      title: '在当前批次内重跑该用例，作为最新一次执行结果',
+      onSelect: () => emit('retry-case', item.case_id as number),
+    },
+  ]
 }
 
 // 批量勾选重试：仅在「用例最新」视图开放，整批执行期间不可选，
@@ -1249,7 +1275,7 @@ onBeforeUnmount(clearFilterTimer)
                 </button>
               </th>
               <th class="th">开始时间</th>
-              <th class="th text-right">结果</th>
+              <th class="th text-right">操作</th>
             </tr>
           </thead>
           <TransitionGroup tag="tbody" name="exec-list">
@@ -1320,28 +1346,8 @@ onBeforeUnmount(clearFilterTimer)
               <td class="td text-xs text-slate-500">
                 <SwapText :text="formatDateTime(item.started_at)" />
               </td>
-              <td class="td text-right">
-                <div class="inline-flex items-center gap-1">
-                  <button
-                    v-if="latestPerCase && canInProject('execution:retry') && isCaseRetrying(item)"
-                    class="btn-ghost btn-xs"
-                    disabled
-                    title="该用例正在重试，完成后可再次提交"
-                  >
-                    重试中
-                  </button>
-                  <button
-                    v-else-if="canInProject('execution:retry') && canRetryCase(item)"
-                    class="btn-ghost btn-xs"
-                    title="在当前批次内重跑该用例，作为最新一次执行结果"
-                    @click.stop="emit('retry-case', item.case_id as number)"
-                  >
-                    重试
-                  </button>
-                  <button class="btn-ghost btn-xs" @click.stop="emit('select-execution', item.id)">
-                    查看结果
-                  </button>
-                </div>
+              <td class="td text-right" @click.stop>
+                <ActionMenu :items="executionMenuItems(item)" />
               </td>
             </tr>
           </TransitionGroup>
