@@ -187,7 +187,11 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
         command.upgrade(cfg, "head")
         with psycopg.connect(f"{psycopg_prefix}{tmp_db}{suffix}") as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-            assert version == "i4d5e6f7a8b9"
+            # AUDIT-037：与迁移脚本目录的唯一线性 head 动态对齐（当前为 j5e6f7a8b9c0）
+            from alembic.script import ScriptDirectory
+
+            heads = ScriptDirectory.from_config(cfg).get_heads()
+            assert heads == ["j5e6f7a8b9c0"] and version == heads[0]
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -328,7 +332,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
                 "WHERE table_name = 'sys_api_token' AND column_name = 'project_id'"
             ).fetchone()[0]
             assert nullable == "YES"
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "i4d5e6f7a8b9"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "j5e6f7a8b9c0"
     finally:
         with psycopg.connect(admin_db_url.replace("+psycopg", ""), autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{tmp_db}"')

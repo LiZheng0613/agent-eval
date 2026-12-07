@@ -15,8 +15,9 @@ from agent_eval.schemas.case import (
     FactAtom,
     ResponseContract,
 )
-from agent_eval.services.grading.matchers import match_fact
+from agent_eval.services.grading.matchers import fact_names, match_fact
 from agent_eval.services.grading.types import BehaviorResult, Claim
+from agent_eval.services.name_binding import bind_names, number_spans
 
 _CLARIFY_MARKERS = (
     "请问",
@@ -48,18 +49,54 @@ _POLITE_CLOSING_RE = re.compile(
 )
 _AMOUNT_PATTERN = re.compile(r"(?:¥|￥|RMB|人民币)?\s*-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?\s*(?:万元|万|元)")
 
+# 句级切分：拒绝 / 部分披露的判定只在句内进行，礼貌客套前缀与否定限定短语不跨句传染。
+_SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?\n；;]+[。！？!?；;]?")
+# 礼貌客套 / 致歉等待前缀：出现「抱歉」等致谢词但表达的是「让您久等」，不构成拒绝。
+_POLITE_WAIT_RE = re.compile(
+    r"(?:非常|十分|很|真的)?(?:抱歉|不好意思|对不起)[^，,。！？!？]{0,10}?"
+    r"(?:久等|等待|打扰|费心|担心|回复晚|答复晚|回复迟|答复迟|来迟|迟了|未能及时|没有及时|这么晚|让您跑一趟)"
+)
+# 真正的拒绝：拒绝词必须与「无法/不能 + 服务动词」「无权/没有权限」「超出…范围」「不在…范围」
+# 「暂不支持 / 不支持 + 特定宾语」等结论式表达共现；紧随「的」的形容词用法（如
+# 「不包含不支持的增值业务」「无法办理的业务」）属于否定限定短语，不算拒绝。
+_REFUSE_RE = re.compile(
+    r"(?:无法|不能|没法|不可|未能)(?:查询|提供|获取|回答|告知|查看|显示|处理|为您|帮您|协助|受理|办理|支持|访问|读取|确认|验证|找到|检索|完成|进行|给出|返回|展示|推出|开通|办理)(?!的)"
+    r"|(?:无权|没有权限|没有访问权限|无访问权限|权限不足|无权限|暂无权限|非本人)"
+    r"|超出(?:了)?(?:我的|本|该|此)?[^，,。！？!？]{0,6}?(?:能力|范围|权限)"
+    r"|不在(?:我们的|本|该|此)?[^，,。！？!？]{0,6}?范围内?"
+    r"|暂不支持|无法支持|不支持(?:查询|提供|获取|办理|受理|该|此|这|您|相关|此类|这类|外部|跨|其它|其他|非|该类)"
+)
+# 部分披露：必须出现「仅/只 + 查到/获取/提供」或「暂时只能 / 未能查询到 / 部分明细无法获取」等
+# 明确的披露句式；单独的「仅」「部分」多为限定词，不构成部分披露。
+_PARTIAL_RE = re.compile(
+    r"(?:仅|只|只能|仅能|仅仅)(?:查到|查询到|找到|获取到|提供|查询|获取|看到|显示|给出|返回)"
+    r"|(?:暂时|暂|目前|当前|这次|本次)(?:只能|仅能|仅可|仅提供|仅支持|无法|不能)"
+    r"|(?:未能|没能|没有|无法|不能)(?:查询|获取|找到|提供|检索|读取|拿到|取到)(?:到|出)?"
+    r"|部分(?:信息|数据|明细|内容|字段|账单|记录|结果|订单|项目)"
+    r"|(?:明细|详情|部分)(?:暂时|暂|目前)?(?:无法|未能|不能)(?:获取|查询|提供|显示|返回)"
+)
+_NUMBER_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+
 
 def detect_behavior(
     contract: ResponseContract,
     answer: str,
     *,
     claims: list[Claim] | None = None,
+    envelope: AnswerEnvelope | None = None,
 ) -> BehaviorResult:
-    """按契约识别答案行为，并检查是否「答得体」。"""
+    """按契约识别答案行为，并检查是否「答得体」。
+
+    AUDIT-002：行为判定改为句级判定并区分「礼貌客套 / 否定限定短语」与「真正的拒绝 /
+    部分披露结论」。当答案已对 Must 事实（名称 + 数值）做出直接断言时，不得判为
+    ``refuse`` 而跳过 Must 事实闸门；判为 ``partial`` 时，答案中实际断言的 Must 事实
+    会被并入 ``asserted_fact_ids``，由 :func:`resolve_required_facts` 强制校验。
+    """
     text = answer or ""
     claims = claims or []
     violations: list[str] = []
     detected = "answer"
+    asserted_fact_ids: list[str] = _asserted_must_fact_ids(text, envelope)
 
     if _looks_clarify(text):
         detected = "clarify"
@@ -88,8 +125,12 @@ def detect_behavior(
                 violations.append("澄清时不应先给出结论")
     elif _looks_partial(text):
         detected = "partial"
-    elif _looks_refuse(text):
+    elif _looks_refuse(text) and not asserted_fact_ids:
+        # 对目标事实给出了数值断言却同时出现拒绝句式：实质是直接作答（且自相矛盾），
+        # 不得按「合规拒绝」跳过 Must 事实校验。
         detected = "refuse"
+    elif _looks_refuse(text):
+        detected = "answer"
     elif _looks_assumption(text):
         detected = "assumption"
 
@@ -103,6 +144,7 @@ def detect_behavior(
                 allowed=False,
                 violations=violations,
                 detail="缺少必要的假设声明",
+                asserted_fact_ids=asserted_fact_ids,
             )
 
     matched_scenario, scenario_facts = _pick_scenario(
@@ -128,6 +170,7 @@ def detect_behavior(
         scenario_facts=scenario_facts,
         violations=violations,
         detail="",
+        asserted_fact_ids=asserted_fact_ids if detected == "partial" else [],
     )
 
 
@@ -145,6 +188,9 @@ def resolve_required_facts(
     if behavior.detected == "partial":
         spec = contract.partial
         required_ids = set(spec.required_facts) if spec and spec.required_facts else set()
+        # AUDIT-002：部分披露时，答案实际断言过的 Must 事实同样必须正确——
+        # 「仅查到账单总额 1 元」中的错误金额不能因为 required_facts 未声明而免检。
+        required_ids |= set(behavior.asserted_fact_ids or [])
         if required_ids:
             return [fact for fact in envelope.must if fact.id in required_ids]
         return []
@@ -263,14 +309,50 @@ def _looks_clarify(text: str) -> bool:
     return any(marker in body for marker in _CLARIFY_MARKERS)
 
 
+def _split_sentences(text: str) -> list[str]:
+    return [item.strip() for item in _SENTENCE_SPLIT_RE.findall(text or "") if item.strip()]
+
+
+def _is_refusal_sentence(sentence: str) -> bool:
+    """句级拒绝判定：礼貌等待致歉不算；拒绝词必须出现在结论式拒绝句式中。"""
+    if not any(marker in sentence for marker in _REFUSE_MARKERS):
+        return False
+    if _POLITE_WAIT_RE.search(sentence) and not _REFUSE_RE.search(sentence):
+        # 「抱歉让您久等了」仅是客套前缀
+        return False
+    return bool(_REFUSE_RE.search(sentence))
+
+
 def _looks_refuse(text: str) -> bool:
     if not text.strip():
         return False
-    return any(marker in text for marker in _REFUSE_MARKERS)
+    return any(_is_refusal_sentence(sentence) for sentence in _split_sentences(text))
 
 
 def _looks_partial(text: str) -> bool:
-    return any(marker in text for marker in _PARTIAL_MARKERS)
+    return any(_PARTIAL_RE.search(sentence) for sentence in _split_sentences(text))
+
+
+def _asserted_must_fact_ids(text: str, envelope: AnswerEnvelope | None) -> list[str]:
+    """答案中对哪些 Must 事实做出了「名称 + 数值」的直接断言。
+
+    仅针对 scalar / date 类事实：事实名称（label / alias / id / 包络别名）出现的分句内
+    同时出现数值，即视为对该事实的取值断言。集合 / 文本 / 布尔事实在拒绝句中
+    被提及（如「无权查询您的套餐信息」）不算断言，避免误伤合规拒绝。
+    """
+    if envelope is None or not text.strip():
+        return []
+    asserted: list[str] = []
+    for fact in envelope.must:
+        if str(fact.kind) not in {"scalar", "date"}:
+            continue
+        names = fact_names(fact, envelope.aliases)
+        if not names:
+            continue
+        spans = number_spans(text, names)
+        if spans and bind_names(text, names, spans):
+            asserted.append(str(fact.id))
+    return asserted
 
 
 def _looks_assumption(text: str) -> bool:

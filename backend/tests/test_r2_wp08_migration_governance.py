@@ -16,16 +16,27 @@ NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_cla
 # ARCH-006: f6c2a8d4e1b9
 # ARCH-007: g1a2b3c4d5e6 notification subscriptions
 # ARCH-008: h3c4d5e6f7a8 environment / telemetry provider concurrency
-HEAD_REVISION = "i4d5e6f7a8b9"
-HEAD_PARENT = "h3c4d5e6f7a8"
+# ARCH-009: i4d5e6f7a8b9 unified approvals
+# AUDIT-037: j5e6f7a8b9c0 preset data refactor（当前唯一线性 head）
+HEAD_REVISION = "j5e6f7a8b9c0"
+HEAD_PARENT = "i4d5e6f7a8b9"
 
 
 def _script() -> ScriptDirectory:
     return ScriptDirectory.from_config(alembic_config())
 
 
+def _single_head() -> str:
+    """与 ``alembic heads`` 动态结果对齐的唯一线性 head。"""
+    heads = _script().get_heads()
+    assert len(heads) == 1, f"迁移链必须只有一个 head，实际: {heads}"
+    return str(heads[0])
+
+
 def test_alembic_has_single_linear_head() -> None:
     script = _script()
+    # 常量必须与脚本目录的真实 head 一致，避免新增迁移后治理常量再次过期
+    assert _single_head() == HEAD_REVISION
     assert script.get_heads() == [HEAD_REVISION]
     # 线性：从头往回走，每个 revision 恰好只有一个子节点
     head = script.get_revision(HEAD_REVISION)

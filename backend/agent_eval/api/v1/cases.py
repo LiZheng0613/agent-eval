@@ -182,13 +182,25 @@ _MAX_IMPORT_BYTES = 20 * 1024 * 1024
 _AUTO_RETURN_FIELDS = set(REVIEW_INVALIDATING_FIELDS)
 
 
+#: ``CaseBase.dataset_version`` 的 schema 默认值：未显式传入时并不代表「冻结」语义。
+_DEFAULT_DATASET_VERSION = "v1"
+
+
 def _enforce_case_workflow_rbac(
     user: CurrentUser,
     data: dict[str, Any],
     *,
     existing: TestCase | None = None,
+    explicit_fields: set[str] | None = None,
 ) -> None:
-    """防止绕过 /review 与 /freeze 接口直接写入评审结论、自审通过或篡改冻结版本。"""
+    """防止绕过 /review 与 /freeze 接口直接写入评审结论、自审通过或篡改冻结版本。
+
+    ``dataset_version`` 是「已冻结进数据集」的治理标记：
+    * 编辑已有用例：只有值真正发生变化才要求 ``case:freeze``；
+    * 新建 / 导入：schema 默认值 ``"v1"``（或未传）不代表冻结，不得因此拦截
+      持有 ``case:create`` / ``case:import`` 的 ``PROJECT_RUNNER``；仅当调用方
+      **显式**传入非空且非默认的版本号（即伪造冻结标记）时才要求 ``case:freeze``。
+    """
     if "review_status" in data and data["review_status"] is not None:
         target_status = str(data["review_status"]).upper()
         current_status = (
@@ -206,13 +218,20 @@ def _enforce_case_workflow_rbac(
                 and (existing is None or existing.created_by == user.username)
             ):
                 raise ForbiddenError("非系统管理员不能自审自己创建的用例")
-    if "dataset_version" in data and data["dataset_version"] is not None:
-        current_version = existing.dataset_version if existing is not None else None
-        if (
-            data["dataset_version"] != current_version
-            and PermissionCode.CASE_FREEZE.value not in user.permissions
-        ):
-            raise ForbiddenError("设置或修改数据集版本需要 case:freeze 权限")
+    if "dataset_version" not in data or data["dataset_version"] is None:
+        return
+    version = data["dataset_version"]
+    if existing is not None:
+        changed = version != existing.dataset_version
+    else:
+        explicit = explicit_fields if explicit_fields is not None else set(data)
+        changed = bool(
+            "dataset_version" in explicit
+            and str(version).strip()
+            and str(version).strip() != _DEFAULT_DATASET_VERSION
+        )
+    if changed and PermissionCode.CASE_FREEZE.value not in user.permissions:
+        raise ForbiddenError("设置或修改数据集版本需要 case:freeze 权限")
 
 
 def _validate_merged_case(
@@ -539,7 +558,7 @@ async def create_case(
     if exists:
         raise ConflictError(f"用例编号 {payload.code} 已存在")
     data = payload.model_dump()
-    _enforce_case_workflow_rbac(user, data)
+    _enforce_case_workflow_rbac(user, data, explicit_fields=payload.model_fields_set)
     await _validate_references(db, data, user=user)
     _validate_strategy(data)
     ensure_review_gate(data)
@@ -887,7 +906,7 @@ async def import_cases(
 
             if existing is None:
                 data = CaseCreate(**cleaned).model_dump()
-                _enforce_case_workflow_rbac(user, data)
+                _enforce_case_workflow_rbac(user, data, explicit_fields=set(cleaned))
                 await _validate_references(
                     db,
                     data,

@@ -104,7 +104,7 @@ async def grade_answer(
     if not answer.strip():
         behavior = BehaviorResult(detected="answer", allowed=False, detail="答案为空")
     elif input_type != "CLEAR" and contract is not None:
-        behavior = detect_behavior(contract, answer, claims=claims)
+        behavior = detect_behavior(contract, answer, claims=claims, envelope=envelope)
         required = resolve_required_facts(contract, envelope, behavior)
 
     # 事实账本中的已验证事实合并入 required（仅直接作答场景），确保其既参与事实闸门、

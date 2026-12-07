@@ -28,7 +28,7 @@ from agent_eval.models.candidate import Caliber
 from agent_eval.models.enums import ApprovalKind, ApprovalStatus
 from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.model_config import ModelConfig
-from agent_eval.models.user import SysUser
+from agent_eval.models.user import SysRole, SysUser
 from agent_eval.models.workspace import AgentDomain, Project, ProjectMember
 from agent_eval.services.approvals import ApprovalService
 from agent_eval.services.approvals.handlers import handler_for
@@ -157,12 +157,21 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
         db.add(project)
         await db.commit()
         project_id, domain_id = int(project.id), int(domain.id)
+        # AUDIT-037：按角色 code 动态解析活跃 PROJECT 角色 id，不硬编码主键
+        runner_role_id = await db.scalar(
+            select(SysRole.id).where(
+                SysRole.code == "PROJECT_RUNNER",
+                SysRole.scope == "PROJECT",
+                SysRole.status == "ACTIVE",
+            )
+        )
+        assert runner_role_id is not None
     info = ProjectInfo(id=project_id, code=f"arch009-{suffix}", stage="DEV", domain_id=domain_id)
     svc = ApprovalService()
     try:
         rows = await svc.submit(
             kind="JOIN_PROJECT",
-            payload={"project_id": project_id, "requested_role_id": 7, "reason": "pytest"},
+            payload={"project_id": project_id, "requested_role_id": int(runner_role_id), "reason": "pytest"},
             user=admin,
             project=info,
         )
@@ -171,7 +180,7 @@ async def test_join_project_dedupe_self_review_and_break_glass() -> None:
         with pytest.raises(ConflictError):
             await svc.submit(
                 kind="JOIN_PROJECT",
-                payload={"project_id": project_id, "requested_role_id": 7},
+                payload={"project_id": project_id, "requested_role_id": int(runner_role_id)},
                 user=admin,
                 project=info,
             )

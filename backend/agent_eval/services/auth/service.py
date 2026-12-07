@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +54,7 @@ from agent_eval.core.security import (
     load_user_auth,
     verify_password_async,
 )
+from agent_eval.db.base import now
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import UserStatus
@@ -71,6 +72,7 @@ from agent_eval.models.workspace import (
     Project,
     ProjectInvite,
     ProjectMember,
+    SysApiToken,
 )
 from agent_eval.services.auth.seed import sync_auth_seed
 
@@ -1308,6 +1310,15 @@ async def reset_password(
     if user.status == UserStatus.LOCKED.value:
         user.status = UserStatus.ACTIVE.value
     user.token_version += 1
+    # AUDIT-004：同事务吊销该账号全部未吊销 PAT / MCP 令牌，与下方「历史令牌已全部吊销」
+    # 安全事件保持一致，避免攻击者此前签发的 ae_pat_ 令牌在密码重置后仍然有效。
+    revoked_tokens = (
+        await db.execute(
+            update(SysApiToken)
+            .where(SysApiToken.user_id == user.id, SysApiToken.revoked_at.is_(None))
+            .values(revoked_at=now())
+        )
+    ).rowcount
     add_audit(
         db,
         actor=actor,
@@ -1315,6 +1326,7 @@ async def reset_password(
         action="user.reset_password",
         resource="user",
         resource_id=user.id,
+        detail={"revoked_tokens": int(revoked_tokens or 0)},
         ip=ip,
         user_agent=user_agent,
         method="POST",

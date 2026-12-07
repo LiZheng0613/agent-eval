@@ -7,6 +7,7 @@ import uuid
 import httpx
 import pytest
 from sqlalchemy import delete, select
+from test_rbac_and_onboarding import _domain, _login, _make_user, _project, _role
 
 from agent_eval.core.permissions import (
     ALL_PERMISSION_CODES,
@@ -23,13 +24,12 @@ from agent_eval.db.seed import (
 )
 from agent_eval.db.session import open_bypass_session
 from agent_eval.main import app
-from agent_eval.models.test_case import TestCase
-from agent_eval.models.enums import CaseType, InputType, TemplateType
+from agent_eval.models.enums import CaseType, InputType
 from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
+from agent_eval.models.test_case import TestCase
 from agent_eval.models.user import SysRole, SysUser, sys_role_permission, sys_user_role
-from agent_eval.models.workspace import DomainMember, Project, ProjectMember
+from agent_eval.models.workspace import DomainMember, ProjectMember
 from agent_eval.services.auth.seed import sync_auth_seed
-from test_rbac_and_onboarding import _domain, _login, _make_user, _project, _role
 
 
 def test_builtin_roles_and_catalog_aligned_with_plan_a() -> None:
@@ -186,7 +186,7 @@ async def test_domain_projects_manage_and_execution_export_enforced() -> None:
     async with open_bypass_session() as db:
         await sync_auth_seed(db)
         viewer_role = await _role(db, "PROJECT_VIEWER")
-        dom = await _domain(db, "ask-bill")
+        await _domain(db, "ask-bill")
         dev_proj = await _project(db, "ask-bill-dev")
         qa_proj = await _project(db, "ask-bill-qa")
 

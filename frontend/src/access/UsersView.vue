@@ -266,12 +266,31 @@ function toggleAll(): void {
 }
 
 // ---- PENDING 自助注册审批 ----
+// AUDIT-005：approve / reject 返回的是审批单（ApprovalItem），不能直接赋给 selected（用户详情），
+// 否则抽屉模板读取 display_name / username 时会抛 TypeError。审批后重新拉取用户详情。
+async function refreshSelectedAfterRegistrationReview(targetId: number): Promise<void> {
+  try {
+    selected.value = await api.users.get(targetId)
+    selectedRoleIds.value = selected.value.roles
+      .filter((role) => role.scope === 'PLATFORM')
+      .map((role) => role.id)
+  } catch (exc) {
+    selected.value = null
+    toast.error(errorMessage(exc))
+  }
+}
+
 async function approveRegistration(): Promise<void> {
   if (!selected.value) return
+  const targetId = selected.value.id
   saving.value = true
   try {
-    selected.value = await onboardingApi.users.approve(selected.value.id)
+    const approval = await onboardingApi.users.approve(targetId)
+    if (approval.status !== 'APPROVED') {
+      throw new ApiError(409, 'APPROVAL_NOT_APPROVED', `审批单未通过（当前状态：${approval.status}）`)
+    }
     toast.success('账号已批准激活')
+    await refreshSelectedAfterRegistrationReview(targetId)
     await loadUsers()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -282,10 +301,15 @@ async function approveRegistration(): Promise<void> {
 
 async function rejectRegistration(): Promise<void> {
   if (!selected.value) return
+  const targetId = selected.value.id
   saving.value = true
   try {
-    selected.value = await onboardingApi.users.reject(selected.value.id)
+    const approval = await onboardingApi.users.reject(targetId)
+    if (approval.status !== 'REJECTED') {
+      throw new ApiError(409, 'APPROVAL_NOT_REJECTED', `审批单未拒绝（当前状态：${approval.status}）`)
+    }
     toast.success('注册申请已拒绝')
+    await refreshSelectedAfterRegistrationReview(targetId)
     await loadUsers()
   } catch (exc) {
     toast.error(errorMessage(exc))

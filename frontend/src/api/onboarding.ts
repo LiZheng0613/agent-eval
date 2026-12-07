@@ -314,13 +314,14 @@ export const onboardingApi = {
 
   // ---- 用户（审批 / 多域角色） ----
   users: {
+    // 审批接口返回的是审批单（ApprovalItem），而非用户详情；调用方需重新拉取用户。
     approve: async (id: number) => {
       const approvalId = await userRegistrationApprovalId(id)
-      return http.post<SystemUserDetail>(`/approvals/${approvalId}/approve`, {})
+      return http.post<ApprovalItem>(`/approvals/${approvalId}/approve`, {})
     },
     reject: async (id: number) => {
       const approvalId = await userRegistrationApprovalId(id)
-      return http.post<SystemUserDetail>(`/approvals/${approvalId}/reject`, {
+      return http.post<ApprovalItem>(`/approvals/${approvalId}/reject`, {
         comment: '管理员拒绝该自助注册申请',
       })
     },

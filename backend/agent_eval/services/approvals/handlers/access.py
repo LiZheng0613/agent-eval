@@ -302,7 +302,8 @@ class AccessHandler(ApprovalHandler):
                 raise ValidationError("缺少审批角色")
             # P2-07：审批人调整角色时必须校验目标作用域与 ACTIVE 状态
             role = await _active_role(db, role_id, "PROJECT")
-            if not is_platform_admin(reviewer) and not action.break_glass:
+            # AUDIT-003：角色层级校验只对平台管理员豁免；break_glass 不是跳过层级校验的开关。
+            if not is_platform_admin(reviewer):
                 project = await db.get(Project, int(approval.target_project_id))
                 if project is None:
                     raise NotFoundError("团队不存在")
@@ -361,7 +362,8 @@ class AccessHandler(ApprovalHandler):
             if not role_id:
                 raise ValidationError("缺少审批角色")
             role = await _active_role(db, role_id, "DOMAIN")
-            if not is_platform_admin(reviewer) and not action.break_glass:
+            # AUDIT-003：同 PROJECT 分支，break_glass 不再豁免层级校验。
+            if not is_platform_admin(reviewer):
                 domain_id = int(approval.target_domain_id)
                 if not await is_domain_role_grantable(db, reviewer, domain_id, role):
                     raise ForbiddenError("审批授予的角色不能超出自身项目权限范围")

@@ -224,6 +224,11 @@ class ApprovalService:
         *,
         break_glass: bool = False,
     ) -> None:
+        # AUDIT-003：break_glass 紧急审批仅限平台管理员，非自审场景同样不得携带。
+        if break_glass and not is_platform_admin(user):
+            raise ForbiddenError(
+                "仅平台管理员可使用 break_glass 紧急审批", code="BREAK_GLASS_FORBIDDEN"
+            )
         is_self = (
             approval.requested_by_id is not None
             and int(approval.requested_by_id) == int(user.id)
@@ -1242,6 +1247,25 @@ class ApprovalService:
                     "result_resource_id": row.result_resource_id,
                 },
             )
+            if action.break_glass:
+                # AUDIT-060：break_glass 紧急审批写入专项审计 action，便于按 action 检索追溯。
+                await self._audit(
+                    session,
+                    row,
+                    user,
+                    "approval.break_glass_approved",
+                    detail={
+                        "kind": row.kind,
+                        "approval_id": int(row.id),
+                        "break_glass": True,
+                        "is_self_approval": bool(
+                            row.requested_by_id is not None
+                            and int(row.requested_by_id) == int(user.id)
+                        ),
+                        "comment": (action.comment or "")[:500],
+                        "result_resource_id": row.result_resource_id,
+                    },
+                )
             await session.commit()
             await session.refresh(row)
             await self._notify_decided(row, user, "approved")

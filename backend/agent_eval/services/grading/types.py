@@ -86,6 +86,8 @@ class BehaviorResult:
     missing_slots: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
     detail: str = ""
+    #: AUDIT-002：答案实际断言过的 Must 事实 id（部分披露时并入必检集合）
+    asserted_fact_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
