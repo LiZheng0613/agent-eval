@@ -5,6 +5,7 @@ import { ApiError } from '../api/client'
 import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
 import AccessTabs from './AccessTabs.vue'
+import PageHeader from '../components/PageHeader.vue'
 import type { AuditLog } from '../types'
 
 const toast = useToastStore()
@@ -88,6 +89,19 @@ function actionLabel(value: string): string {
     'role.update': '更新角色',
     'role.update_permissions': '权限变更',
     'role.delete': '删除角色',
+    'maintenance.cleanup.trigger': '触发数据清理',
+    'maintenance.cleanup.run': '执行数据清理',
+    'notification.channel.create': '新建通知渠道',
+    'notification.channel.update': '更新通知渠道',
+    'notification.channel.delete': '删除通知渠道',
+    'case.promotion.submit': '提交用例晋级',
+    'case.promotion.approve': '批准用例晋级',
+    'case.promotion.reject': '拒绝用例晋级',
+    'case.promotion.changes_requested': '晋级退回修改',
+    'case.promotion.withdraw': '撤回用例晋级',
+    'telemetry.provider.create': '新建外部底座',
+    'telemetry.provider.update': '更新外部底座',
+    'telemetry.provider.delete': '删除外部底座',
   }
   return labels[value] ?? value
 }
@@ -160,38 +174,29 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="flex items-end justify-between gap-5 pb-4 pt-2 max-md:flex-col max-md:items-start">
-    <div>
-      <div class="mb-1 flex items-center gap-2.5">
-        <p class="eyebrow">Access Control</p>
-        <span class="inline-flex h-[18px] items-center gap-1 rounded-full border border-brand-edge bg-brand-soft px-2 text-[8.5px] font-semibold text-brand">
-          <svg class="h-2.5 w-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="5" y="10" width="14" height="10" rx="2" />
-            <path stroke-linecap="round" d="M8 10V7a4 4 0 0 1 8 0v3" />
-          </svg>
-          具备平台审计权限可见
-        </span>
-      </div>
-      <h1 class="text-[23px] font-semibold leading-tight tracking-[-0.035em] text-ink">访问审计</h1>
-      <p class="mt-1.5 max-w-xl text-[11.5px] leading-relaxed text-slate-500">
-        查看登录、授权与关键系统操作审计记录；点击任意记录行可展开查看变更详情。
-      </p>
-    </div>
-    <button class="btn" @click="exportCsv">导出当前页 CSV</button>
-  </section>
+  <PageHeader
+    eyebrow="ACCESS CONTROL · 访问审计"
+    title="访问审计"
+    description="查看登录、授权与关键系统操作记录，点击记录行展开详情。"
+    class="mb-4"
+  >
+    <template #actions>
+      <button class="btn" @click="exportCsv">导出当前页 CSV</button>
+    </template>
+  </PageHeader>
 
   <AccessTabs class="mb-4" />
 
-  <div class="card mb-2.5 flex flex-wrap items-center gap-2 p-2.5">
-    <input v-model="dateFrom" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden" />
-    <span class="text-[9px] text-slate-400">至</span>
-    <input v-model="dateTo" type="date" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden" />
-    <input v-model="action" class="h-[30px] w-36 rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink outline-hidden" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
-    <select v-if="canReadPlatformAudit" v-model="scopeMode" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden">
+  <div class="card mb-3 flex flex-wrap items-center gap-2 p-3">
+    <input v-model="dateFrom" type="date" class="input !h-8 !w-36 !py-1 text-xs" />
+    <span class="text-xs text-slate-400">至</span>
+    <input v-model="dateTo" type="date" class="input !h-8 !w-36 !py-1 text-xs" />
+    <input v-model="action" class="input !h-8 !w-44 !py-1 text-xs" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
+    <select v-if="canReadPlatformAudit" v-model="scopeMode" class="input !h-8 !w-32 !py-1 text-xs">
       <option value="project">当前项目</option>
       <option value="all">全平台</option>
     </select>
-    <select v-model="resource" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden">
+    <select v-model="resource" class="input !h-8 !w-32 !py-1 text-xs">
       <option value="all">全部资源</option>
       <option value="user">用户</option>
       <option value="role">角色</option>
@@ -199,7 +204,7 @@ onMounted(() => {
       <option value="case">用例</option>
       <option value="task">任务</option>
     </select>
-    <select v-model="result" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[10.5px] text-ink-soft outline-hidden">
+    <select v-model="result" class="input !h-8 !w-28 !py-1 text-xs">
       <option value="all">全部结果</option>
       <option value="success">成功</option>
       <option value="failed">失败</option>
@@ -209,45 +214,43 @@ onMounted(() => {
   </div>
 
   <div class="card overflow-hidden">
-    <div class="flex items-center justify-between border-b border-line-soft px-3.5 py-2.5">
-      <div>
-        <p class="text-[12px] font-semibold text-ink">访问审计</p>
-        <p class="mt-0.5 text-[9px] text-slate-400">只追加记录 · 点击行可展开详情 JSON</p>
-      </div>
-      <button class="btn btn-xs" @click="exportCsv">导出 CSV</button>
+    <div class="flex items-center justify-between border-b border-line-soft px-4 py-3">
+      <p class="panel-title">审计记录</p>
+      <span class="text-xs text-slate-500">共 {{ total }} 条 · 保留近 180 天</span>
     </div>
 
     <div class="overflow-x-auto">
-      <table class="min-w-[720px] w-full table-fixed border-collapse">
+      <table class="table-shell min-w-[780px]">
         <thead>
-          <tr class="border-b border-line-soft bg-[#fcfcfd] text-[8.5px] uppercase tracking-[0.1em] text-slate-400">
-            <th class="w-36 px-3 py-2.5 text-left">时间</th>
-            <th class="w-40 px-3 py-2.5 text-left">操作人</th>
-            <th class="w-28 px-3 py-2.5 text-left">动作</th>
-            <th class="px-3 py-2.5 text-left">对象</th>
-            <th class="w-20 px-3 py-2.5 text-left">结果</th>
-            <th class="w-28 px-3 py-2.5 text-left max-lg:hidden">IP</th>
+          <tr>
+            <th class="th w-36">时间</th>
+            <th class="th w-40">操作人</th>
+            <th class="th w-48">动作</th>
+            <th class="th">对象</th>
+            <th class="th w-20">结果</th>
+            <th class="th w-32 max-lg:hidden">IP</th>
           </tr>
         </thead>
         <tbody>
           <template v-for="log in logs" :key="log.id">
             <tr
-              class="cursor-pointer border-b border-line-soft last:border-0 hover:bg-[#fafaff]"
+              class="cursor-pointer"
               @click="toggleDetail(log.id)"
             >
-              <td class="truncate px-3 py-2.5 font-mono text-[9px] text-slate-500">{{ dateLabel(log.created_at) }}</td>
-              <td class="px-3 py-2.5">
+              <td class="td whitespace-nowrap font-mono text-xs text-slate-500">{{ dateLabel(log.created_at) }}</td>
+              <td class="td">
                 <div class="flex items-center gap-2">
-                  <span class="grid h-6 w-6 place-items-center rounded-md bg-indigo-50 text-[9px] font-bold text-indigo-700">{{ log.actor_username.slice(0, 1) }}</span>
-                  <span>
-                    <span class="block text-[10px] font-semibold text-ink-soft">{{ log.actor_username }}</span>
-                    <span class="block text-[8.5px] text-slate-400">用户 #{{ log.actor_id ?? '—' }}</span>
+                  <span class="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-indigo-50 text-[11px] font-bold text-indigo-700">{{ log.actor_username.slice(0, 1) }}</span>
+                  <span class="min-w-0">
+                    <span class="block truncate text-xs font-semibold text-ink-soft">{{ log.actor_username }}</span>
+                    <span class="block text-[11px] text-slate-400">用户 #{{ log.actor_id ?? '—' }}</span>
                   </span>
                 </div>
               </td>
-              <td class="px-3 py-2.5">
+              <td class="td max-w-[200px] overflow-hidden">
                 <span
-                  class="inline-flex rounded-md px-1.5 py-0.5 text-[8.5px] font-semibold"
+                  class="inline-flex max-w-full truncate rounded-md px-2 py-0.5 text-[11px] font-semibold"
+                  :title="log.action"
                   :class="{
                     'bg-indigo-50 text-indigo-700': actionTone(log.action) === 'indigo',
                     'bg-emerald-50 text-emerald-700': actionTone(log.action) === 'green',
@@ -258,36 +261,35 @@ onMounted(() => {
                   {{ actionLabel(log.action) }}
                 </span>
               </td>
-              <td class="truncate px-3 py-2.5 text-[9.5px] text-slate-600">
+              <td class="td max-w-[320px] truncate text-xs text-slate-600" :title="`${log.resource}${log.resource_id ? ` #${log.resource_id}` : ''} ${log.path || ''}`">
                 {{ log.resource }}<span v-if="log.resource_id" class="font-mono text-slate-400"> #{{ log.resource_id }}</span>
-                <span v-if="log.path" class="ml-1 text-[8.5px] text-slate-400">{{ log.path }}</span>
+                <span v-if="log.path" class="ml-1.5 text-[11px] text-slate-400">{{ log.path }}</span>
               </td>
-              <td class="px-3 py-2.5">
-                <span class="inline-flex items-center gap-1 text-[9px] font-semibold" :class="log.success ? 'text-emerald-600' : 'text-rose-600'">
+              <td class="td whitespace-nowrap">
+                <span class="inline-flex items-center gap-1 text-xs font-semibold" :class="log.success ? 'text-emerald-600' : 'text-rose-600'">
                   <span class="h-1.5 w-1.5 rounded-full bg-current" />{{ log.success ? '成功' : '失败' }}
                 </span>
               </td>
-              <td class="truncate px-3 py-2.5 font-mono text-[9px] text-slate-500 max-lg:hidden">{{ log.ip || '—' }}</td>
+              <td class="td whitespace-nowrap font-mono text-xs text-slate-500 max-lg:hidden">{{ log.ip || '—' }}</td>
             </tr>
-            <tr v-if="expandedId === log.id" class="border-b border-line-soft bg-slate-50/70">
-              <td colspan="6" class="px-4 py-2.5">
-                <pre class="max-h-48 overflow-auto rounded-lg border border-line bg-white p-2 font-mono text-[10px] text-slate-600">{{ log.detail ? JSON.stringify(log.detail, null, 2) : '（无附加详情）' }}</pre>
+            <tr v-if="expandedId === log.id" class="bg-slate-50/70">
+              <td colspan="6" class="px-4 py-3">
+                <pre class="max-h-48 overflow-auto rounded-lg border border-line bg-white p-2.5 font-mono text-xs text-slate-700">{{ log.detail ? JSON.stringify(log.detail, null, 2) : '（无附加详情）' }}</pre>
               </td>
             </tr>
           </template>
           <tr v-if="!logs.length">
-            <td colspan="6" class="px-3 py-12 text-center text-[11px] text-slate-400">{{ loading ? '加载中…' : '暂无审计记录' }}</td>
+            <td colspan="6" class="px-3 py-12 text-center text-xs text-slate-400">{{ loading ? '加载中…' : '暂无审计记录' }}</td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <div class="flex items-center justify-between gap-3 border-t border-line-soft px-3 py-2.5 text-[9px] text-slate-400">
-      <span>共 {{ total }} 条 · 仅展示最近 180 天</span>
-      <div class="flex items-center gap-1">
-        <button class="btn btn-xs" :disabled="page <= 1" @click="go(page - 1)">‹</button>
-        <span class="px-1 text-slate-500">{{ page }} / {{ pageCount }}</span>
-        <button class="btn btn-xs" :disabled="page >= pageCount" @click="go(page + 1)">›</button>
+    <div class="flex items-center justify-between gap-3 border-t border-line-soft px-4 py-3 text-xs text-slate-500">
+      <span>第 {{ page }} / {{ pageCount }} 页（共 {{ total }} 条）</span>
+      <div class="flex items-center gap-1.5">
+        <button class="btn btn-xs" :disabled="page <= 1" @click="go(page - 1)">上一页</button>
+        <button class="btn btn-xs" :disabled="page >= pageCount" @click="go(page + 1)">下一页</button>
       </div>
     </div>
   </div>

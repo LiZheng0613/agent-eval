@@ -8,7 +8,12 @@ import PageHeader from '../components/PageHeader.vue'
 import ScopeBadge from '../components/ScopeBadge.vue'
 import ScopeSelect from '../components/ScopeSelect.vue'
 import StatusPill from '../components/StatusPill.vue'
+import TemplateVariableTips from '../components/TemplateVariableTips.vue'
 import PromptAssetCenter from './components/PromptAssetCenter.vue'
+import {
+  buildPromptTemplateGroups,
+  insertTemplateSnippet,
+} from '../utils/templateVariables'
 import type {
   AssetScope,
   ModelConfig,
@@ -33,6 +38,36 @@ import { usePermissions } from '../composables/usePermissions'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToastStore()
+const createContentRef = ref<HTMLTextAreaElement | null>(null)
+const versionContentRef = ref<HTMLTextAreaElement | null>(null)
+const sandboxContentRef = ref<HTMLTextAreaElement | null>(null)
+
+function insertIntoPrompt(
+  target: 'create' | 'version' | 'sandbox',
+  snippet: string,
+): void {
+  const el =
+    target === 'create'
+      ? createContentRef.value
+      : target === 'version'
+        ? versionContentRef.value
+        : sandboxContentRef.value
+  const current =
+    target === 'create'
+      ? createForm.content
+      : target === 'version'
+        ? versionForm.content
+        : sandboxForm.contentOverride
+  const { value, cursor } = insertTemplateSnippet(el, current, snippet)
+  if (target === 'create') createForm.content = value
+  else if (target === 'version') versionForm.content = value
+  else sandboxForm.contentOverride = value
+  requestAnimationFrame(() => {
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(cursor, cursor)
+  })
+}
 const auth = useAuthStore()
 const { canInProject } = usePermissions()
 const workspace = useWorkspaceStore()
@@ -82,18 +117,13 @@ const candidates = ref<PromptDomainCandidate[]>([])
 const candidateKeyword = ref('')
 const adoptingId = ref<number | null>(null)
 
-// 与 PromptAssetCenter 的按钮可见性保持一致：QA 负责人或平台管理员可维护业务域共享层。
-const canManageDomain = computed(() => {
-  if (auth.isAdmin) return true
-  const stage = workspace.currentProject?.stage
-  return (
-    stage === 'QA' &&
-    (canInProject('project:manage') ||
-      workspace.can('project:manage') ||
-      canInProject('case_flow:promote_approve') ||
-      workspace.can('case_flow:promote_approve'))
-  )
-})
+// 与 PromptAssetCenter 的按钮可见性保持一致：基于域级管理能力或平台管理员判定。
+const canManageDomain = computed(
+  () =>
+    auth.isAdmin ||
+    Boolean(workspace.currentProject?.can_manage_domain) ||
+    canInProject('domain:asset_write'),
+)
 
 const sandboxOpen = ref(false)
 const runningSandbox = ref(false)
@@ -754,8 +784,23 @@ onMounted(() => {
           <input v-model="createForm.description" class="input" placeholder="用途与适用场景" />
         </div>
         <div>
-          <label class="label">模板内容</label>
-          <textarea v-model="createForm.content" class="input font-mono text-xs" rows="10" placeholder="支持 {{variable}} 占位符" />
+          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+            <label class="label !mb-0">模板内容</label>
+            <TemplateVariableTips
+              :groups="buildPromptTemplateGroups(createForm.template_type)"
+              :title="`可用变量 · ${templateTypeLabel(createForm.template_type)}`"
+              subtitle="点击变量或函数直接插入到光标位置"
+              insertable
+              @insert="insertIntoPrompt('create', $event)"
+            />
+          </div>
+          <textarea
+            ref="createContentRef"
+            v-model="createForm.content"
+            class="input font-mono text-xs"
+            rows="10"
+            placeholder="支持 {{variable}} 占位符与 Jinja2 函数/过滤器"
+          />
         </div>
         <div>
           <label class="label">变更说明</label>
@@ -901,8 +946,22 @@ onMounted(() => {
     >
       <div class="space-y-3">
         <div>
-          <label class="label">模板内容</label>
-          <textarea v-model="versionForm.content" class="input font-mono text-xs" rows="14" />
+          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+            <label class="label !mb-0">模板内容</label>
+            <TemplateVariableTips
+              :groups="buildPromptTemplateGroups(detail?.template_type)"
+              :title="`可用变量 · ${detail ? templateTypeLabel(detail.template_type) : '模板'}`"
+              subtitle="点击变量或函数直接插入到光标位置"
+              insertable
+              @insert="insertIntoPrompt('version', $event)"
+            />
+          </div>
+          <textarea
+            ref="versionContentRef"
+            v-model="versionForm.content"
+            class="input font-mono text-xs"
+            rows="14"
+          />
         </div>
         <div>
           <label class="label">变更说明</label>
@@ -940,7 +999,7 @@ onMounted(() => {
         <div v-if="usage.delete_blockers.length" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
           <p v-for="blocker in usage.delete_blockers" :key="blocker">{{ blocker }}</p>
         </div>
-        <div class="overflow-hidden rounded-xl border border-slate-200">
+        <div class="overflow-x-auto rounded-xl border border-slate-200">
           <table class="table-shell">
             <thead>
               <tr>
@@ -1044,8 +1103,22 @@ onMounted(() => {
             </p>
           </div>
           <div>
-            <label class="label">模板内容（可临时覆盖）</label>
-            <textarea v-model="sandboxForm.contentOverride" class="input font-mono text-xs" rows="8" />
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label class="label !mb-0">模板内容（可临时覆盖）</label>
+              <TemplateVariableTips
+                :groups="buildPromptTemplateGroups(sandboxForm.mode)"
+                title="沙盒可用变量与表达式"
+                subtitle="点击变量或函数直接插入到光标位置"
+                insertable
+                @insert="insertIntoPrompt('sandbox', $event)"
+              />
+            </div>
+            <textarea
+              ref="sandboxContentRef"
+              v-model="sandboxForm.contentOverride"
+              class="input font-mono text-xs"
+              rows="8"
+            />
           </div>
           <button class="btn-primary w-full" :disabled="runningSandbox" @click="runSandbox">
             {{ runningSandbox ? '执行中…' : '运行沙盒' }}

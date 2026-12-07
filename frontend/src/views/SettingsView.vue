@@ -5,14 +5,25 @@ import { api } from '../api'
 import { ApiError } from '../api/client'
 import { onboardingApi } from '../api/onboarding'
 import type { DomainTemplateItem } from '../types'
+import ActionMenu from '../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../components/ActionMenu.vue'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import ScopeBadge from '../components/ScopeBadge.vue'
 import ScopeSelect from '../components/ScopeSelect.vue'
 import StatusPill from '../components/StatusPill.vue'
+import TemplateVariableTips from '../components/TemplateVariableTips.vue'
 import EnvironmentAuthPipelineEditor from './components/EnvironmentAuthPipelineEditor.vue'
 import TelemetryProvidersPanel from './components/TelemetryProvidersPanel.vue'
+import {
+  ENV_RUNTIME_VARS,
+  EXTRACTOR_SYNTAX_GROUPS,
+  TELEMETRY_BINDING_GROUPS,
+  buildEnvTemplateGroups,
+  extractTemplateVarNames,
+  insertTemplateSnippet,
+} from '../utils/templateVariables'
 import type {
   AssetScope,
   BasicAuthInput,
@@ -118,6 +129,8 @@ const envSaving = ref(false)
 const envCreating = ref(false)
 const envModalOpen = ref(false)
 const editingEnv = ref<Environment | null>(null)
+const copyingEnv = ref<Environment | null>(null)
+const copyEnvVariables = ref(true)
 const healthCheckingId = ref<number | null>(null)
 // 敏感字段默认以密码框展示，勾选后在表单中明文显示明文。
 const showSecrets = ref(false)
@@ -178,14 +191,42 @@ const SESSION_MODE_OPTIONS: Array<{ value: SessionMode; label: string; desc: str
   },
 ]
 
-const RUNTIME_VARIABLES: Array<{ name: string; desc: string }> = [
-  { name: 'query', desc: '当前轮用户提问（动态多轮为模拟器生成）' },
-  { name: 'session_id', desc: '会话值，按会话绑定方式解析' },
-  { name: 'history', desc: '历史消息数组（role/content）' },
-  { name: 'history_text', desc: '历史消息拼接文本' },
-  { name: 'turn', desc: '当前轮次序号，从 1 开始' },
-  { name: 'timestamp_iso', desc: '当前请求时间（ISO 8601 字符串，每轮刷新）' },
-]
+const RUNTIME_VARIABLES = ENV_RUNTIME_VARS
+
+const headersTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const bodyTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const extractorsTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const preHookTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const cookiesTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const telemetryBindingTextareaRef = ref<HTMLTextAreaElement | null>(null)
+
+function insertIntoEnvText(
+  field:
+    | 'headersText'
+    | 'bodyText'
+    | 'extractorsText'
+    | 'preHookText'
+    | 'cookiesTemplateText'
+    | 'telemetryBindingText',
+  el: HTMLTextAreaElement | null,
+  snippet: string,
+): void {
+  if (
+    (field === 'telemetryBindingText' || field === 'extractorsText') &&
+    snippet.trim().startsWith('{') &&
+    !envForm[field].trim()
+  ) {
+    envForm[field] = snippet
+    return
+  }
+  const { value, cursor } = insertTemplateSnippet(el, envForm[field], snippet)
+  envForm[field] = value
+  requestAnimationFrame(() => {
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(cursor, cursor)
+  })
+}
 
 const ORIGIN_META: Record<VariableOrigin, { label: string; cls: string }> = {
   RUNTIME: { label: '运行时', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
@@ -196,22 +237,13 @@ const ORIGIN_META: Record<VariableOrigin, { label: string; cls: string }> = {
   MISSING: { label: '缺失', cls: 'bg-rose-50 text-rose-700 border-rose-100' },
 }
 
-const templatePlaceholders = computed(() => {
-  const names: string[] = []
-  const pattern = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g
-  const scan = (text: string) => {
-    pattern.lastIndex = 0
-    let match: RegExpExecArray | null
-    while ((match = pattern.exec(text))) {
-      if (!names.includes(match[1])) names.push(match[1])
-    }
-  }
-  scan(envForm.headersText)
-  scan(envForm.bodyText)
-  return names
-})
+const headerPlaceholders = computed(() => extractTemplateVarNames(envForm.headersText))
+const bodyPlaceholders = computed(() => extractTemplateVarNames(envForm.bodyText))
+const cookiePlaceholders = computed(() => extractTemplateVarNames(envForm.cookiesTemplateText))
 
-const envVariableKeys = computed(() => (editingEnv.value?.variables ?? []).map((v) => v.key))
+const envVariableKeys = computed(() =>
+  ((editingEnv.value ?? copyingEnv.value)?.variables ?? []).map((v) => v.key),
+)
 
 const prehookVariableKeys = computed(() => {
   const keys = collectPreHookVariableKeys(envForm.preHooks)
@@ -234,6 +266,22 @@ const prehookVariableKeys = computed(() => {
   }
 })
 
+const envRequestTipGroups = computed(() =>
+  buildEnvTemplateGroups({
+    mode: 'request',
+    envVarKeys: envVariableKeys.value,
+    prehookVarKeys: prehookVariableKeys.value,
+  }),
+)
+
+const envPrehookTipGroups = computed(() =>
+  buildEnvTemplateGroups({
+    mode: 'prehook',
+    envVarKeys: envVariableKeys.value,
+    prehookVarKeys: prehookVariableKeys.value,
+  }),
+)
+
 const previewBodyText = computed(() =>
   previewResult.value ? prettyJson(previewResult.value.body) : '',
 )
@@ -251,9 +299,11 @@ const variablesSaving = ref(false)
 const variablesEnv = ref<Environment | null>(null)
 const variableRows = ref<Array<{ key: string; value: string; is_secret: boolean; description: string }>>([])
 
-const envTitle = computed(() =>
-  editingEnv.value ? `编辑环境 · ${editingEnv.value.code}` : '新建执行环境',
-)
+const envTitle = computed(() => {
+  if (editingEnv.value) return `编辑环境 · ${editingEnv.value.code}`
+  if (copyingEnv.value) return `复制环境 · 基于 ${copyingEnv.value.code}`
+  return '新建执行环境'
+})
 
 function prettyJson(value: unknown): string {
   if (value === null || value === undefined) return ''
@@ -321,10 +371,25 @@ async function healthCheckEnv(item: Environment): Promise<void> {
   }
 }
 
-function resetEnvForm(): void {
-  const source = editingEnv.value
-  envForm.code = source?.code ?? ''
-  envForm.name = source?.name ?? ''
+function generateCopyEnvCode(baseCode: string): string {
+  const existing = new Set(environments.value.map((env) => env.code.toLowerCase()))
+  const cleanBase = baseCode.replace(/-COPY(?:-\d+)?$/i, '')
+  let candidate = `${cleanBase}-COPY`
+  let index = 2
+  while (existing.has(candidate.toLowerCase())) {
+    candidate = `${cleanBase}-COPY-${index}`
+    index += 1
+  }
+  return candidate
+}
+
+function resetEnvForm(
+  source: Environment | null = editingEnv.value,
+  options?: { isCopy?: boolean },
+): void {
+  const isCopy = Boolean(options?.isCopy && source)
+  envForm.code = isCopy && source ? generateCopyEnvCode(source.code) : (source?.code ?? '')
+  envForm.name = isCopy && source ? `${source.name}（副本）` : (source?.name ?? '')
   envForm.description = source?.description ?? ''
   envForm.base_url = source?.base_url ?? 'http://127.0.0.1:8002'
   envForm.health_path = source?.health_path ?? '/health'
@@ -333,17 +398,29 @@ function resetEnvForm(): void {
   envForm.is_stream = source?.is_stream ?? false
   envForm.timeout_seconds = source?.timeout_seconds ?? 60
   envForm.verify_ssl = source?.verify_ssl ?? true
-    envForm.is_active = source?.is_active ?? true
-    envForm.visibility = source?.visibility ?? (currentStage.value === 'QA' && canInProject('env:manage_shared') ? 'SHARED' : 'PERSONAL')
-    envForm.allow_dev_debug = Boolean(source?.allow_dev_debug)
-    envForm.share_template_in_domain = Boolean(source?.share_template_in_domain)
+  envForm.is_active = isCopy ? true : (source?.is_active ?? true)
+  const defaultVisibility =
+    currentStage.value === 'QA' && canInProject('env:manage_shared') ? 'SHARED' : 'PERSONAL'
+  const rawVisibility = source?.visibility ?? defaultVisibility
+  envForm.visibility =
+    isCopy && rawVisibility === 'SHARED' && currentStage.value === 'QA' && !canInProject('env:manage_shared')
+      ? 'PERSONAL'
+      : rawVisibility
+  envForm.allow_dev_debug = isCopy
+    ? envForm.visibility === 'SHARED' && currentStage.value === 'QA' && canInProject('env:manage_shared')
+      ? Boolean(source?.allow_dev_debug)
+      : false
+    : Boolean(source?.allow_dev_debug)
+  envForm.share_template_in_domain = isCopy ? false : Boolean(source?.share_template_in_domain)
   syncVisibilityFlags()
-envForm.headersText = prettyJson(source?.headers_template)
+  envForm.headersText = prettyJson(source?.headers_template)
   envForm.bodyText = prettyJson(source?.body_template)
   envForm.extractorsText = prettyJson(source?.extractors)
   envForm.preHookEnabled = Boolean(source?.pre_hook?.enabled)
   envForm.preHookText = source?.pre_hook ? prettyJson(source.pre_hook) : ''
-  envForm.preHooks = (source?.pre_hooks ?? []).map((item) => ({ ...item }))
+  envForm.preHooks = source?.pre_hooks
+    ? (JSON.parse(JSON.stringify(source.pre_hooks)) as PreHookStep[])
+    : []
   envForm.cookiesTemplateText = source?.cookies_template ? prettyJson(source.cookies_template) : ''
   envForm.telemetryProviderId = source?.telemetry_provider_id ?? null
   envForm.telemetryBindingText = source?.telemetry_binding ? prettyJson(source.telemetry_binding) : ''
@@ -355,8 +432,8 @@ envForm.headersText = prettyJson(source?.headers_template)
   envForm.mtlsKeyText = source?.mtls?.client_key_pem ?? ''
   envForm.mtlsKeyPassword = source?.mtls?.key_password ?? ''
   envForm.mtlsCaText = source?.mtls?.ca_cert_pem ?? ''
-  // 编辑已有配置时默认明文展示原值；新建时保持密码框。
-  showSecrets.value = Boolean(source)
+  // 编辑已有配置时默认明文展示原值；新建或复制时保持密码框。
+  showSecrets.value = Boolean(source && !isCopy)
   envForm.session_mode = (source?.session_mode ?? 'SERVER_RETURNED') as SessionMode
   previewCases.value = []
   previewCaseId.value = null
@@ -423,15 +500,27 @@ async function runPreview(): Promise<void> {
 
 function openCreateEnv(): void {
   editingEnv.value = null
+  copyingEnv.value = null
+  copyEnvVariables.value = false
   resetEnvForm()
   envModalOpen.value = true
 }
 
 function openEditEnv(item: Environment): void {
   editingEnv.value = item
+  copyingEnv.value = null
+  copyEnvVariables.value = false
   resetEnvForm()
   envModalOpen.value = true
   void loadPreviewCases(item.id)
+}
+
+function openCopyEnv(item: Environment): void {
+  editingEnv.value = null
+  copyingEnv.value = item
+  copyEnvVariables.value = item.variables.length > 0
+  resetEnvForm(item, { isCopy: true })
+  envModalOpen.value = true
 }
 
 // ---- ARCH-001 §4.4 通道 B：DEV ↔ QA 双向脱敏模板克隆与协议同步 ----
@@ -446,13 +535,16 @@ const cloneBaseUrl = ref('')
 const syncTargetEnvId = ref<number | null>(null)
 const templateBusy = ref(false)
 
-async function openDomainTemplates(mode: TemplateMode): Promise<void> {
-  templateMode.value = mode
+async function openDomainTemplates(
+  mode: TemplateMode = 'clone',
+  targetEnvId?: number,
+): Promise<void> {
+  templateMode.value = mode === 'sync' && !environments.value.length ? 'clone' : mode
   selectedTemplateId.value = null
   cloneCode.value = ''
   cloneName.value = ''
   cloneBaseUrl.value = ''
-  syncTargetEnvId.value = environments.value[0]?.id ?? null
+  syncTargetEnvId.value = targetEnvId ?? environments.value[0]?.id ?? null
   try {
     domainTemplates.value = await onboardingApi.environments.domainTemplates()
     templateModalOpen.value = true
@@ -649,8 +741,34 @@ async function submitEnv(): Promise<void> {
       toast.success(`环境 ${updated.code} 已更新`)
     } else {
       const created = await api.environments.create(payload)
-      toast.success(`环境 ${created.code} 已创建`)
+      const sourceToCopy = copyingEnv.value
+      if (sourceToCopy && copyEnvVariables.value && sourceToCopy.variables.length) {
+        const copiedVars: EnvVariableInput[] = sourceToCopy.variables.map((variable) => ({
+          key: variable.key,
+          value: variable.value_plain ?? null,
+          is_secret: variable.is_secret,
+          description: variable.description ?? null,
+        }))
+        const missingSecretCount = sourceToCopy.variables.filter(
+          (variable) => variable.is_secret && !variable.value_plain,
+        ).length
+        try {
+          await api.environments.replaceVariables(created.id, copiedVars)
+          if (missingSecretCount > 0) {
+            toast.success(
+              `环境 ${created.code} 已复制创建，已同步 ${copiedVars.length} 个变量（${missingSecretCount} 个密钥变量需补填值）`,
+            )
+          } else {
+            toast.success(`环境 ${created.code} 已复制创建，并同步 ${copiedVars.length} 个环境变量`)
+          }
+        } catch (varExc) {
+          toast.error(`环境 ${created.code} 已创建，但环境变量复制失败：${errorMessage(varExc)}`)
+        }
+      } else {
+        toast.success(sourceToCopy ? `环境 ${created.code} 已复制创建` : `环境 ${created.code} 已创建`)
+      }
     }
+    copyingEnv.value = null
     envModalOpen.value = false
     await loadEnvironments()
   } catch (exc) {
@@ -662,10 +780,22 @@ async function submitEnv(): Promise<void> {
 }
 
 async function removeEnv(item: Environment): Promise<void> {
+  let detail = '若仍被用例或任务引用将无法删除。'
+  try {
+    const usage = await api.environments.usage(item.id)
+    const parts: string[] = []
+    if (usage.case_count) parts.push(`${usage.case_count} 条用例`)
+    if (usage.task_count) parts.push(`${usage.task_count} 个任务`)
+    detail = parts.length
+      ? `当前被 ${parts.join('、')} 引用；删除前需先解绑或改用「归档」。`
+      : '当前无用例或任务引用，可安全删除。'
+  } catch {
+    // 忽略引用查询失败，仍走后端删除守卫
+  }
   const ok = await confirm({
     title: '删除环境',
     message: `确定删除环境 ${item.code} 吗？`,
-    detail: '若仍被用例或任务引用将无法删除。',
+    detail,
     confirmText: '删除',
     icon: 'trash',
   })
@@ -677,6 +807,92 @@ async function removeEnv(item: Environment): Promise<void> {
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
+}
+
+async function toggleArchiveEnv(item: Environment): Promise<void> {
+  const archived = Boolean(item.is_archived)
+  const ok = await confirm({
+    title: archived ? '取消归档环境' : '归档环境',
+    message: archived
+      ? `确认恢复环境「${item.name}」为正常可用状态？`
+      : `确认归档环境「${item.name}」？归档后默认列表中将隐藏该环境。`,
+    confirmText: archived ? '取消归档' : '确认归档',
+  })
+  if (!ok) return
+  try {
+    if (archived) {
+      await api.environments.unarchive(item.id)
+      toast.success(`已取消归档环境 ${item.code}`)
+    } else {
+      await api.environments.archive(item.id)
+      toast.success(`已归档环境 ${item.code}`)
+    }
+    await loadEnvironments()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function requestPublishEnv(item: Environment): Promise<void> {
+  try {
+    await api.environments.requestPublish(item.id)
+    toast.success(`已提交环境「${item.name}」发布至业务域的审批申请`)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function envMoreItems(item: Environment): ActionMenuItem[] {
+  const isChecking = healthCheckingId.value === item.id
+  const items: ActionMenuItem[] = [
+    {
+      key: 'edit',
+      label: '编辑配置',
+      onSelect: () => openEditEnv(item),
+    },
+    {
+      key: 'copy',
+      label: '复制环境',
+      onSelect: () => openCopyEnv(item),
+    },
+    {
+      key: 'health',
+      label: isChecking ? '探活中…' : '连通性探活',
+      disabled: isChecking,
+      onSelect: () => void healthCheckEnv(item),
+    },
+    {
+      key: 'variables',
+      label: `环境变量（${item.variables.length}）`,
+      onSelect: () => openVariables(item),
+    },
+    {
+      key: 'sync-template',
+      label: '同步对端协议',
+      dividerBefore: true,
+      onSelect: () => void openDomainTemplates('sync', item.id),
+    },
+    {
+      key: 'archive',
+      label: item.is_archived ? '取消归档' : '归档环境',
+      onSelect: () => void toggleArchiveEnv(item),
+    },
+  ]
+  if (item.visibility === 'PERSONAL') {
+    items.push({
+      key: 'request-publish',
+      label: '申请发布为共享环境',
+      onSelect: () => void requestPublishEnv(item),
+    })
+  }
+  items.push({
+    key: 'remove',
+    label: '删除环境',
+    danger: true,
+    dividerBefore: true,
+    onSelect: () => void removeEnv(item),
+  })
+  return items
 }
 
 // ---- 探活调试：选用例内容直发目标环境，不写执行记录 ----
@@ -1017,7 +1233,9 @@ const modelTitle = computed(() =>
 const modelAssetBusy = ref<number | null>(null)
 
 function modelUpstreamBadge(item: { upstream_updated?: boolean; upstream_version?: number | null; forked_from_version?: number | null }): string {
-  return item.upstream_updated ? `上游域 / 平台标准已更新至 v${item.upstream_version}（本地 v${item.forked_from_version ?? 1}）` : ''
+  return item.upstream_updated
+    ? `源共享模型已更新至 v${item.upstream_version}（当前副本基于 v${item.forked_from_version ?? 1}），可在「更多」中同步更新`
+    : ''
 }
 
 async function runModelAsset(item: { id: number; name: string }, successText: string, action: () => Promise<unknown>): Promise<void> {
@@ -1034,45 +1252,45 @@ async function runModelAsset(item: { id: number; name: string }, successText: st
 }
 
 function modelFork(item: { id: number; name: string }): Promise<void> {
-  // api_key / serve_password / extra_params 中的敏感头绝不随 Fork 复制
-  return runModelAsset(item, '已脱敏派生为本阶段私有副本（API Key 与访问密码不会随 Fork 复制）', () =>
+  // api_key / serve_password / extra_params 中的敏感头绝不随复制带出
+  return runModelAsset(item, '已复制为本阶段独立副本（原 API Key 与访问密码不会随副本复制，请按需补填）', () =>
     onboardingApi.assets.fork('models', item.id, {}),
   )
 }
 
 function modelPublish(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(item, '已发布至业务域共享（版本递增，不覆写历史）', () =>
+  return runModelAsset(item, '已共享给当前业务域（版本已递增，保留历史版本）', () =>
     onboardingApi.assets.publish('models', item.id, true),
   )
 }
 
 async function modelRequestPublish(item: { id: number; name: string }): Promise<void> {
   if (!canInProject('model:write')) {
-    toast.error('申请发布需要 model:write 权限')
+    toast.error('申请共享需要模型写权限')
     return
   }
   try {
     await onboardingApi.assets.requestPublish('models', item.id)
-    toast.success('已提醒同业务域测试 / 开发负责人采纳发布')
+    toast.success('已通知当前业务域负责人审核共享申请')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '操作失败')
   }
 }
 
 function modelSyncUpstream(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(item, '已吸收上游最新内容（本地版本递增）', () => onboardingApi.assets.syncUpstream('models', item.id))
+  return runModelAsset(item, '已同步源模型的最新配置', () => onboardingApi.assets.syncUpstream('models', item.id))
 }
 
 function modelPromote(item: { id: number; name: string }): Promise<void> {
   return runModelAsset(
     item,
-    '已向系统管理员提交 DOMAIN → PLATFORM 提升申请（或已沉淀为平台共享）',
+    '已提交全平台共享申请（拥有平台权限时将直接生效）',
     () => onboardingApi.assets.promotePlatform('models', item.id),
   )
 }
 
 function modelDeprecate(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(item, '已软废弃（存在活跃引用时唯一允许的下线方式）', () =>
+  return runModelAsset(item, '已标记为停用下线（新用例不可再选，既有历史引用不受影响）', () =>
     onboardingApi.assets.deprecate('models', item.id),
   )
 }
@@ -1080,10 +1298,99 @@ function modelDeprecate(item: { id: number; name: string }): Promise<void> {
 async function modelImpact(item: { id: number; name: string }): Promise<void> {
   try {
     const impact = await onboardingApi.assets.impact('models', item.id)
-    toast.info(`跨阶段影响面：DEV ${impact.dev_cases} 条 · QA ${impact.qa_cases} 条（其中 QA_GOLDEN ${impact.qa_golden_cases} 条）`)
+    toast.info(`当前引用统计：DEV 用例 ${impact.dev_cases} 条 · QA 用例 ${impact.qa_cases} 条（其中黄金集 ${impact.qa_golden_cases} 条）`)
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '操作失败')
   }
+}
+
+function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
+  const canWrite = canInProject('model:write')
+  const busy = modelAssetBusy.value === item.id
+  const items: ActionMenuItem[] = []
+
+  if (canWrite) {
+    items.push({
+      key: 'edit',
+      label: '编辑配置',
+      onSelect: () => openEditModel(item),
+    })
+  }
+  items.push({
+    key: 'impact',
+    label: '查看引用用例',
+    title: '查看当前在 DEV / QA 阶段引用该模型的用例数量',
+    onSelect: () => void modelImpact(item),
+  })
+
+  if (canWrite) {
+    const shareItems: ActionMenuItem[] = []
+    if (item.scope_type !== 'STAGE') {
+      shareItems.push({
+        key: 'fork',
+        label: '复制为本阶段副本',
+        title: '从共享模型复制一份到当前阶段独立使用（不含原密钥）',
+        disabled: busy,
+        onSelect: () => void modelFork(item),
+      })
+    }
+    if (item.scope_type === 'STAGE' && item.forked_from_id) {
+      shareItems.push({
+        key: 'sync',
+        label: item.upstream_updated ? '同步源模型更新（有新版）' : '同步源模型更新',
+        title: '拉取源共享模型的最新参数更新到当前副本',
+        disabled: busy,
+        onSelect: () => void modelSyncUpstream(item),
+      })
+    }
+    if (item.scope_type === 'STAGE') {
+      shareItems.push({
+        key: 'publish',
+        label: '共享给当前业务域',
+        title: '发布为业务域共享模型，供同业务域其他阶段复用',
+        disabled: busy,
+        onSelect: () => void modelPublish(item),
+      })
+      shareItems.push({
+        key: 'request-publish',
+        label: '申请共享至业务域',
+        title: '通知业务域负责人审核并采纳为域共享模型',
+        onSelect: () => void modelRequestPublish(item),
+      })
+    }
+    if (item.scope_type === 'DOMAIN') {
+      shareItems.push({
+        key: 'promote',
+        label: '共享给全平台',
+        title: '提交审批或提升为全平台通用共享模型',
+        disabled: busy,
+        onSelect: () => void modelPromote(item),
+      })
+    }
+    if (shareItems.length) {
+      shareItems[0].dividerBefore = true
+      items.push(...shareItems)
+    }
+
+    if (item.scope_type !== 'STAGE') {
+      items.push({
+        key: 'deprecate',
+        label: '停用下线',
+        title: '标记为已停用下线，新用例不可再选，保留历史引用',
+        disabled: busy,
+        dividerBefore: true,
+        onSelect: () => void modelDeprecate(item),
+      })
+    }
+    items.push({
+      key: 'remove',
+      label: '删除模型',
+      danger: true,
+      dividerBefore: item.scope_type === 'STAGE',
+      onSelect: () => void removeModel(item),
+    })
+  }
+  return items
 }
 
 async function loadModels(): Promise<boolean> {
@@ -1154,10 +1461,44 @@ async function executeCleanup(dryRun: boolean): Promise<void> {
   }
   cleanupRunning.value = true
   try {
-    const result = await api.maintenance.runCleanup({ dry_run: dryRun })
-    lastCleanupResult.value = result
-    toast.success(dryRun ? '预演清理完成（未删除数据）' : '数据清理已完成')
+    const raw = (await api.maintenance.runCleanup({ dry_run: dryRun })) as unknown as Record<string, unknown>
+    const submittedId = typeof raw.run_id === 'number' ? raw.run_id : null
+    const initialStatus = typeof raw.status === 'string' ? raw.status : 'PENDING'
+    lastCleanupResult.value = {
+      ...(raw as unknown as MaintenanceCleanupResult),
+      dry_run: typeof raw.dry_run === 'boolean' ? raw.dry_run : dryRun,
+      status: initialStatus,
+      stats: (raw.stats as Record<string, number> | undefined) ?? {},
+      error_message: (raw.error_message as string | null | undefined) ?? null,
+    }
+    if (initialStatus === 'PENDING' || initialStatus === 'RUNNING') {
+      toast.info(dryRun ? '预演清理任务已提交，后台执行中…' : '数据清理任务已提交，后台执行中…')
+    } else {
+      toast.success(dryRun ? '预演清理完成（未删除数据）' : '数据清理已完成')
+    }
     await loadMaintenance()
+    if (submittedId && (initialStatus === 'PENDING' || initialStatus === 'RUNNING')) {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const matched = maintenanceRuns.value.find((item) => item.id === submittedId)
+        if (matched && matched.status !== 'PENDING' && matched.status !== 'RUNNING') {
+          lastCleanupResult.value = {
+            ...lastCleanupResult.value,
+            dry_run: matched.dry_run,
+            status: matched.status,
+            stats: matched.stats ?? {},
+            error_message: matched.error_message ?? null,
+          }
+          if (matched.status === 'COMPLETED') {
+            toast.success(matched.dry_run ? '预演清理已完成' : '数据清理已完成')
+          } else {
+            toast.error(matched.error_message || '数据清理执行失败')
+          }
+          break
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1500))
+        await loadMaintenance()
+      }
+    }
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -1165,11 +1506,43 @@ async function executeCleanup(dryRun: boolean): Promise<void> {
   }
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${bytes} B`
+}
+
+function triggerTypeLabel(trigger: string): string {
+  const labels: Record<string, string> = {
+    SCHEDULE: '定时触发',
+    MANUAL: '手动触发',
+    OPS: '运维触发',
+  }
+  return labels[trigger] ?? trigger
+}
+
 function formatCleanupStats(stats: Record<string, number> | null | undefined): string {
   if (!stats) return '—'
+  const keyLabels: Record<string, string> = {
+    executions: '执行记录',
+    traces: '调用链',
+    tasks: '历史任务',
+    trace_rows: '调用链',
+    execution_rows: '执行记录',
+    task_rows: '历史任务',
+    freed_bytes: '释放空间',
+  }
   const entries = Object.entries(stats)
   if (!entries.length) return '—'
-  return entries.map(([k, v]) => `${k}: ${v}`).join(' · ')
+  return entries
+    .map(([k, v]) => {
+      const label = keyLabels[k] ?? k
+      const val = k.endsWith('_bytes') ? formatBytes(Number(v)) : String(v)
+      return `${label}: ${val}`
+    })
+    .join(' · ')
 }
 
 async function refreshConfig(): Promise<void> {
@@ -1431,10 +1804,13 @@ onMounted(() => {
       description="配置被测系统接入（SSE / 非流式）、环境变量与鉴权钩子，并管理模拟器与裁判模型。"
     >
       <template #actions>
-        <template v-if="activeTab === 'environments'">
-          <button v-if="canInProject('environment:write')" class="btn-ghost" @click="openDomainTemplates('clone')">从对端模板克隆</button>
-          <button v-if="canInProject('environment:write') && environments.length" class="btn-ghost" @click="openDomainTemplates('sync')">同步对端协议</button>
-        </template>
+        <button
+          v-if="activeTab === 'environments' && canInProject('environment:write')"
+          class="btn-ghost"
+          @click="openDomainTemplates('clone')"
+        >
+          对端模板
+        </button>
         <button class="btn-ghost" @click="refreshConfig">刷新</button>
         <button
           v-if="activeTab === 'environments' && canInProject('environment:write')"
@@ -1472,12 +1848,12 @@ onMounted(() => {
 
     <!-- ---------------------------------------------------------- 环境 -->
     <section v-if="activeTab === 'environments'" class="card overflow-hidden">
-      <div class="flex flex-wrap items-center gap-3 border-b border-line-soft px-4 py-3 text-[12px] text-slate-600">
-        <label class="flex items-center gap-2">
-          环境范围
+      <div class="flex flex-wrap items-center gap-3 border-b border-line-soft px-4 py-3 text-xs text-slate-600">
+        <label class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+          <span>环境范围</span>
           <select
             v-model="envVisibility"
-            class="input h-8 py-1"
+            class="input !h-8 !w-32 !py-1 text-xs"
             @change="loadEnvironments"
           >
             <option value="ALL">全部</option>
@@ -1485,7 +1861,7 @@ onMounted(() => {
             <option value="PERSONAL">我的环境</option>
           </select>
         </label>
-        <label class="flex items-center gap-2">
+        <label class="flex shrink-0 items-center gap-2 whitespace-nowrap">
           <input v-model="includeArchived" type="checkbox" @change="loadEnvironments" />
           显示已归档
         </label>
@@ -1563,7 +1939,13 @@ onMounted(() => {
               </td>
               <td class="td">
                 <div class="space-y-1">
-                  <StatusPill v-if="item.last_health_status" :status="item.last_health_status" size="sm" />
+                  <span
+                    v-if="healthCheckingId === item.id"
+                    class="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700"
+                  >
+                    探活中…
+                  </span>
+                  <StatusPill v-else-if="item.last_health_status" :status="item.last_health_status" size="sm" />
                   <span v-else class="text-[11px] text-slate-500">未探活</span>
                   <p v-if="item.last_health_at" class="text-[10px] text-slate-500">
                     {{ formatDateTime(item.last_health_at) }}
@@ -1577,43 +1959,14 @@ onMounted(() => {
                 <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
               </td>
               <td class="td">
-                <div class="flex flex-wrap justify-end gap-1">
+                <div v-if="canInProject('environment:write')" class="flex items-center justify-end gap-1.5">
                   <button
-                    v-if="canInProject('environment:write')"
                     class="btn-primary btn-xs"
                     @click="openDebug(item)"
                   >
                     调试
                   </button>
-                  <button
-                    v-if="canInProject('environment:write')"
-                    class="btn-ghost btn-xs"
-                    :disabled="healthCheckingId === item.id"
-                    @click="healthCheckEnv(item)"
-                  >
-                    {{ healthCheckingId === item.id ? '探活中…' : '探活' }}
-                  </button>
-                  <button
-                    v-if="canInProject('environment:write')"
-                    class="btn-ghost btn-xs"
-                    @click="openVariables(item)"
-                  >
-                    变量
-                  </button>
-                  <button
-                    v-if="canInProject('environment:write')"
-                    class="btn-ghost btn-xs"
-                    @click="openEditEnv(item)"
-                  >
-                    编辑
-                  </button>
-                  <button
-                    v-if="canInProject('environment:write')"
-                    class="btn-danger btn-xs"
-                    @click="removeEnv(item)"
-                  >
-                    删除
-                  </button>
+                  <ActionMenu :items="envMoreItems(item)" />
                 </div>
               </td>
             </tr>
@@ -1655,7 +2008,16 @@ onMounted(() => {
               <td class="td max-w-[220px]">
                 <p class="text-sm font-medium text-slate-900">{{ item.name }}</p>
                 <p class="mt-0.5 font-mono text-[11px] text-indigo-600">{{ item.code }}</p>
-                <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
+                <div class="mt-1 flex flex-wrap items-center gap-1">
+                  <ScopeBadge :scope="item.scope_type" />
+                  <span
+                    v-if="item.upstream_updated"
+                    class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                    :title="modelUpstreamBadge(item)"
+                  >
+                    源模型有更新
+                  </span>
+                </div>
                 <p class="mt-0.5 truncate text-[11px] text-slate-500">{{ item.provider }}</p>
                 <span
                   class="mt-1 inline-flex rounded-md px-1.5 py-0.5 text-[10px]"
@@ -1724,38 +2086,16 @@ onMounted(() => {
                 <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
               </td>
               <td class="td">
-                <div class="flex flex-wrap justify-end gap-1">
+                <div class="flex items-center justify-end gap-1.5">
                   <button
                     v-if="canInProject('model:test')"
-                    class="btn-ghost btn-xs"
+                    class="btn-primary btn-xs"
                     :disabled="testingId === item.id"
                     @click="testModel(item)"
                   >
                     {{ testingId === item.id ? '测试中…' : '测试' }}
                   </button>
-                  <!-- Phase 2 协作入口 -->
-                  <span v-if="item.upstream_updated" class="self-center rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="modelUpstreamBadge(item)">上游已更新</span>
-                  <button v-if="item.scope_type !== 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelFork(item)">派生</button>
-                  <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelSyncUpstream(item)">吸收上游</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" :disabled="modelAssetBusy === item.id" @click="modelPublish(item)">发布至域</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelRequestPublish(item)">申请发布</button>
-                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelPromote(item)">提升至平台</button>
-                  <button class="btn-ghost btn-xs" @click="modelImpact(item)">影响面</button>
-                  <button v-if="item.scope_type !== 'STAGE' && canInProject('model:write')" class="btn-ghost btn-xs" @click="modelDeprecate(item)">软废弃</button>
-                  <button
-                    v-if="canInProject('model:write')"
-                    class="btn-ghost btn-xs"
-                    @click="openEditModel(item)"
-                  >
-                    编辑
-                  </button>
-                  <button
-                    v-if="canInProject('model:write')"
-                    class="btn-danger btn-xs"
-                    @click="removeModel(item)"
-                  >
-                    删除
-                  </button>
+                  <ActionMenu :items="modelMoreItems(item)" />
                 </div>
               </td>
             </tr>
@@ -1777,18 +2117,18 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- ---------------------------------------------------------- 数据治理 -->
-    <section v-else-if="activeTab === 'telemetry'" class="card p-4">
+    <!-- ---------------------------------------------------------- 外部运行底座 -->
+    <section v-else-if="activeTab === 'telemetry'">
       <TelemetryProvidersPanel />
     </section>
 
     <section v-else-if="activeTab === 'maintenance'" class="space-y-4">
-      <div class="card p-4 space-y-3">
+      <div class="card p-5 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 class="text-sm font-semibold text-slate-900">数据保留策略与按批清理</h3>
+            <h3 class="panel-title">数据保留策略与按批清理</h3>
             <p class="mt-0.5 text-xs text-slate-500">
-              分阶段瘦身历史调用链重字段、删除过期执行记录及已结束且未在调度中的历史任务。
+              分阶段清理过期调用链、执行记录与已结束的历史任务。
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -1806,7 +2146,7 @@ onMounted(() => {
               :disabled="cleanupRunning"
               @click="executeCleanup(true)"
             >
-              {{ cleanupRunning ? '运行中…' : '预演清理 (Dry Run)' }}
+              {{ cleanupRunning ? '提交中…' : '预演清理' }}
             </button>
             <button
               v-if="canInProject('maintenance:write')"
@@ -1814,43 +2154,43 @@ onMounted(() => {
               :disabled="cleanupRunning"
               @click="executeCleanup(false)"
             >
-              {{ cleanupRunning ? '清理中…' : '执行清理' }}
+              {{ cleanupRunning ? '提交中…' : '执行清理' }}
             </button>
           </div>
         </div>
 
         <div v-if="retentionPolicy" class="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          <div class="rounded-tile border border-line bg-slate-50 p-3">
+          <div class="rounded-xl border border-line bg-slate-50/80 p-3">
             <p class="text-[11px] text-slate-500">调用链重字段保留</p>
-            <p class="mt-1 text-lg font-semibold text-slate-900">
+            <p class="mt-1 text-lg font-semibold text-ink">
               {{ retentionPolicy.trace_retention_days }} 天
             </p>
           </div>
-          <div class="rounded-tile border border-line bg-slate-50 p-3">
+          <div class="rounded-xl border border-line bg-slate-50/80 p-3">
             <p class="text-[11px] text-slate-500">执行记录保留</p>
-            <p class="mt-1 text-lg font-semibold text-slate-900">
+            <p class="mt-1 text-lg font-semibold text-ink">
               {{ retentionPolicy.execution_retention_days }} 天
             </p>
           </div>
-          <div class="rounded-tile border border-line bg-slate-50 p-3">
+          <div class="rounded-xl border border-line bg-slate-50/80 p-3">
             <p class="text-[11px] text-slate-500">历史任务保留</p>
-            <p class="mt-1 text-lg font-semibold text-slate-900">
+            <p class="mt-1 text-lg font-semibold text-ink">
               {{ retentionPolicy.task_retention_days }} 天
             </p>
           </div>
-          <div class="rounded-tile border border-line bg-slate-50 p-3">
+          <div class="rounded-xl border border-line bg-slate-50/80 p-3">
             <p class="text-[11px] text-slate-500">单批条数</p>
-            <p class="mt-1 text-lg font-semibold text-slate-900">{{ retentionPolicy.batch_size }}</p>
+            <p class="mt-1 text-lg font-semibold text-ink">{{ retentionPolicy.batch_size }}</p>
           </div>
-          <div class="rounded-tile border border-line bg-slate-50 p-3">
+          <div class="rounded-xl border border-line bg-slate-50/80 p-3">
             <p class="text-[11px] text-slate-500">单轮最大批次</p>
-            <p class="mt-1 text-lg font-semibold text-slate-900">
+            <p class="mt-1 text-lg font-semibold text-ink">
               {{ retentionPolicy.max_batches_per_cycle }}
             </p>
           </div>
-          <div class="rounded-tile border border-line bg-slate-50 p-3">
+          <div class="rounded-xl border border-line bg-slate-50/80 p-3">
             <p class="text-[11px] text-slate-500">批间休眠</p>
-            <p class="mt-1 text-lg font-semibold text-slate-900">
+            <p class="mt-1 text-lg font-semibold text-ink">
               {{ retentionPolicy.sleep_ms }} ms
             </p>
           </div>
@@ -1858,7 +2198,7 @@ onMounted(() => {
 
         <div
           v-if="cleanupPreview"
-          class="rounded-tile border border-indigo-100 bg-indigo-50/50 p-3 text-xs text-slate-700"
+          class="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3 text-xs text-slate-700"
         >
           <p class="font-medium text-indigo-800">
             待清理预览（{{ formatDateTime(cleanupPreview.generated_at) }}）
@@ -1872,13 +2212,20 @@ onMounted(() => {
 
         <div
           v-if="lastCleanupResult"
-          class="rounded-tile border border-emerald-100 bg-emerald-50/50 p-3 text-xs text-slate-700"
+          class="rounded-xl border border-emerald-100 bg-emerald-50/50 p-3 text-xs text-slate-700"
         >
-          <p class="font-medium text-emerald-800">
-            最近一次{{ lastCleanupResult.dry_run ? '预演' : '清理' }}结果 · {{ lastCleanupResult.status }}
-          </p>
-          <p class="mt-1 font-mono text-[11px]">
-            {{ formatCleanupStats(lastCleanupResult.stats) }}
+          <div class="flex items-center gap-2">
+            <p class="font-medium text-emerald-800">
+              最近一次{{ lastCleanupResult.dry_run ? '预演' : '清理' }}任务
+            </p>
+            <StatusPill :status="lastCleanupResult.status" size="sm" />
+          </div>
+          <p class="mt-1 text-xs text-slate-700">
+            {{
+              lastCleanupResult.status === 'PENDING' || lastCleanupResult.status === 'RUNNING'
+                ? '后台清理任务执行中，结果将自动更新…'
+                : formatCleanupStats(lastCleanupResult.stats)
+            }}
           </p>
           <p v-if="lastCleanupResult.error_message" class="mt-1 text-rose-700">
             {{ lastCleanupResult.error_message }}
@@ -1907,7 +2254,7 @@ onMounted(() => {
             <tbody>
               <tr v-for="run in maintenanceRuns" :key="run.id">
                 <td class="td font-mono text-xs text-slate-700">#{{ run.id }}</td>
-                <td class="td text-xs text-slate-600">{{ run.trigger_type }}</td>
+                <td class="td text-xs text-slate-600">{{ triggerTypeLabel(run.trigger_type) }}</td>
                 <td class="td text-xs">
                   <span
                     class="rounded-sm px-1.5 py-0.5 text-[10px]"
@@ -2001,37 +2348,95 @@ onMounted(() => {
         </div>
 
         <div>
-          <label class="label">请求头模板（JSON，可选）</label>
-          <textarea v-model="envForm.headersText" class="input font-mono text-xs" rows="3" placeholder='{"Authorization":"Bearer {{auth_token}}"}' />
+          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+            <label class="label !mb-0">请求头模板（JSON，可选）</label>
+            <TemplateVariableTips
+              :groups="envRequestTipGroups"
+              title="请求头可用变量与表达式"
+              subtitle="支持运行时变量、环境变量、前置钩子提取变量及 Jinja2 函数/过滤器，点击直接插入"
+              insertable
+              @insert="insertIntoEnvText('headersText', headersTextareaRef, $event)"
+            />
+          </div>
+          <textarea
+            ref="headersTextareaRef"
+            v-model="envForm.headersText"
+            class="input font-mono text-xs"
+            rows="3"
+            placeholder='{"Authorization":"Bearer {{auth_token}}","X-Request-Id":"{{request_id}}"}'
+          />
+          <div v-if="headerPlaceholders.length" class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span class="text-slate-400">已识别变量</span>
+            <span
+              v-for="name in headerPlaceholders"
+              :key="`h-${name}`"
+              class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px]"
+              :class="ORIGIN_META[placeholderSource(name)].cls"
+            >
+              <code class="font-mono">{{ name }}</code>
+              <span class="opacity-75">· {{ ORIGIN_META[placeholderSource(name)].label }}</span>
+            </span>
+          </div>
         </div>
         <div class="grid gap-3 lg:grid-cols-2">
           <div>
-            <label class="label">请求体模板（JSON，可选）</label>
-            <textarea v-model="envForm.bodyText" class="input font-mono text-xs" rows="6" />
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label class="label !mb-0">请求体模板（JSON，可选）</label>
+              <TemplateVariableTips
+                :groups="envRequestTipGroups"
+                title="请求体可用变量与表达式"
+                subtitle="整值占位如 &quot;{{history}}&quot; 保留原类型；支持函数与管道过滤器"
+                insertable
+                @insert="insertIntoEnvText('bodyText', bodyTextareaRef, $event)"
+              />
+            </div>
+            <textarea
+              ref="bodyTextareaRef"
+              v-model="envForm.bodyText"
+              class="input font-mono text-xs"
+              rows="6"
+            />
+            <div v-if="bodyPlaceholders.length" class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span class="text-slate-400">已识别变量</span>
+              <span
+                v-for="name in bodyPlaceholders"
+                :key="`b-${name}`"
+                class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px]"
+                :class="ORIGIN_META[placeholderSource(name)].cls"
+              >
+                <code class="font-mono">{{ name }}</code>
+                <span class="opacity-75">· {{ ORIGIN_META[placeholderSource(name)].label }}</span>
+              </span>
+            </div>
           </div>
           <div>
-            <label class="label">字段提取器（JSONPath / 条件规则，可选）</label>
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label class="label !mb-0">字段提取器（JSONPath / 条件规则，可选）</label>
+              <TemplateVariableTips
+                :groups="EXTRACTOR_SYNTAX_GROUPS"
+                button-label="语法与示例"
+                title="字段提取器语法与 Demo"
+                subtitle="支持标准 JSONPath 字符串或 rules 条件规则（if/elif/else），可点击直接插入片段或完整 Demo"
+                insertable
+                @insert="insertIntoEnvText('extractorsText', extractorsTextareaRef, $event)"
+              />
+            </div>
             <textarea
+              ref="extractorsTextareaRef"
               v-model="envForm.extractorsText"
               class="input font-mono text-xs"
               rows="6"
               placeholder='{"final_answer": "$.data.answer"}'
             />
-            <p class="mt-1 text-[11px] leading-5 text-slate-500">
-              值支持两种形态：字符串 JSONPath（如 <code>$.data.answer</code>）；或条件规则对象
-              <code>{"rules": [{"path": "$..[?(@.type=='chart')]", "occurrence": "last", "take": ["$.message", "$..message"], "take_parent": ["$.message"]}]}</code>
-              ——规则按序命中，可表达「有 chart 取其 message，否则取最后一次 context」，完整语法见
-              docs/RESPONSE_EXTRACTION.md。
-            </p>
           </div>
         </div>
 
-        <div class="grid gap-3 lg:grid-cols-2">
-          <div class="space-y-2">
-            <div class="flex items-baseline justify-between gap-2">
-              <label class="label !mb-0">多轮会话绑定</label>
-              <span class="text-[11px] text-slate-500">用例可在用例抽屉中覆盖</span>
-            </div>
+        <div class="space-y-2">
+          <div class="flex items-baseline justify-between gap-2">
+            <label class="label !mb-0">多轮会话绑定</label>
+            <span class="text-[11px] text-slate-500">用例可在用例抽屉中覆盖</span>
+          </div>
+          <div class="grid gap-2.5 sm:grid-cols-2">
             <label
               v-for="option in SESSION_MODE_OPTIONS"
               :key="option.value"
@@ -2053,48 +2458,6 @@ onMounted(() => {
                 <span class="block text-[11px] leading-relaxed text-slate-500">{{ option.desc }}</span>
               </span>
             </label>
-          </div>
-          <div class="space-y-2">
-            <div class="flex items-baseline justify-between gap-2">
-              <label class="label !mb-0">可用占位符（{{ templatePlaceholders.length }}）</label>
-              <span class="text-[11px] text-slate-500">从请求头/请求体模板自动识别</span>
-            </div>
-            <div class="max-h-48 space-y-1 overflow-auto rounded-xl border border-slate-200 bg-slate-50/80 p-2">
-              <div
-                v-if="!templatePlaceholders.length"
-                class="px-1 py-2 text-[11px] text-slate-500"
-              >
-                模板中暂无 <code v-pre>{{ }}</code> 占位符
-              </div>
-              <div
-                v-for="name in templatePlaceholders"
-                :key="name"
-                class="flex items-center justify-between gap-2 rounded-lg bg-white px-2 py-1"
-              >
-                <span class="font-mono text-[11px] text-slate-700">{{ name }}</span>
-                <span
-                  class="rounded-full border px-1.5 py-0.5 text-[10px]"
-                  :class="ORIGIN_META[placeholderSource(name)].cls"
-                >
-                  {{ ORIGIN_META[placeholderSource(name)].label }}
-                </span>
-              </div>
-            </div>
-            <details class="rounded-xl border border-slate-200 bg-white p-2">
-              <summary class="cursor-pointer text-[11px] font-medium text-slate-600">
-                运行时可用变量
-              </summary>
-              <ul class="mt-1 space-y-1">
-                <li
-                  v-for="item in RUNTIME_VARIABLES"
-                  :key="item.name"
-                  class="flex gap-2 text-[11px] leading-relaxed"
-                >
-                  <span class="shrink-0 font-mono text-indigo-600">{{ item.name }}</span>
-                  <span class="text-slate-500">{{ item.desc }}</span>
-                </li>
-              </ul>
-            </details>
           </div>
         </div>
 
@@ -2361,9 +2724,18 @@ onMounted(() => {
               />
               启用前置接口钩子
             </label>
-            <span class="text-[11px] text-slate-500">
-              执行一次获取 conversationId / token 等变量，再调用对话接口
-            </span>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-[11px] text-slate-500">
+                执行一次获取 conversationId / token 等变量，再调用对话接口
+              </span>
+              <TemplateVariableTips
+                v-if="envForm.preHookEnabled"
+                :groups="envPrehookTipGroups"
+                title="前置接口可用变量与表达式"
+                insertable
+                @insert="insertIntoEnvText('preHookText', preHookTextareaRef, $event)"
+              />
+            </div>
           </div>
           <p
             v-if="envForm.preHooks.length"
@@ -2373,6 +2745,7 @@ onMounted(() => {
           </p>
           <textarea
             v-if="envForm.preHookEnabled"
+            ref="preHookTextareaRef"
             v-model="envForm.preHookText"
             class="input mt-2 font-mono text-xs"
             rows="6"
@@ -2380,17 +2753,42 @@ onMounted(() => {
           />
         </div>
 
-        <EnvironmentAuthPipelineEditor v-model="envForm.preHooks" :disabled="!canInProject('environment:write')" />
+        <EnvironmentAuthPipelineEditor
+          v-model="envForm.preHooks"
+          :env-var-keys="envVariableKeys"
+          :disabled="!canInProject('environment:write')"
+        />
 
         <div class="grid gap-3 md:grid-cols-2">
           <div>
-            <label class="label">主对话 Cookie 模板（JSON）</label>
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label class="label !mb-0">主对话 Cookie 模板（JSON）</label>
+              <TemplateVariableTips
+                :groups="envRequestTipGroups"
+                title="Cookie 模板可用变量"
+                insertable
+                @insert="insertIntoEnvText('cookiesTemplateText', cookiesTextareaRef, $event)"
+              />
+            </div>
             <textarea
+              ref="cookiesTextareaRef"
               v-model="envForm.cookiesTemplateText"
               class="input font-mono text-xs"
               rows="4"
               placeholder='{"x-auth-token":"{{auth_token}}","x-user-id":"{{username}}"}'
             />
+            <div v-if="cookiePlaceholders.length" class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span class="text-slate-400">已识别变量</span>
+              <span
+                v-for="name in cookiePlaceholders"
+                :key="`c-${name}`"
+                class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px]"
+                :class="ORIGIN_META[placeholderSource(name)].cls"
+              >
+                <code class="font-mono">{{ name }}</code>
+                <span class="opacity-75">· {{ ORIGIN_META[placeholderSource(name)].label }}</span>
+              </span>
+            </div>
             <p class="mt-1 text-[11px] text-slate-500">同名 Cookie 以本模板覆盖前置步骤 Set-Cookie。</p>
           </div>
           <div class="space-y-3">
@@ -2404,8 +2802,19 @@ onMounted(() => {
               </select>
             </div>
             <div>
-              <label class="label">底座绑定参数（JSON）</label>
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label class="label !mb-0">底座绑定参数（JSON）</label>
+                <TemplateVariableTips
+                  :groups="TELEMETRY_BINDING_GROUPS"
+                  button-label="参数说明与示例"
+                  title="底座绑定参数（JSON）说明"
+                  subtitle="控制同步/异步采集开关，并向绑定的观测底座传递业务标识（底座通过 {{ binding.xxx }} 引用）"
+                  insertable
+                  @insert="insertIntoEnvText('telemetryBindingText', telemetryBindingTextareaRef, $event)"
+                />
+              </div>
               <textarea
+                ref="telemetryBindingTextareaRef"
                 v-model="envForm.telemetryBindingText"
                 class="input font-mono text-xs"
                 rows="3"
@@ -2418,30 +2827,37 @@ onMounted(() => {
         <div class="flex flex-wrap items-center gap-6">
           <!-- 可见性基于当前编辑环境本身：QA 共享环境需 env:manage_shared；个人环境归属本人 -->
           <label class="flex items-center gap-2 text-sm text-slate-700">
-            <span>可见性</span>
-            <select v-model="envForm.visibility" class="input sm:max-w-[160px]" :disabled="!canInProject('environment:write')">
+            <span class="shrink-0">可见性</span>
+            <select v-model="envForm.visibility" class="input !w-44" :disabled="!canInProject('environment:write')">
               <option value="PERSONAL">个人环境</option>
-              <option value="SHARED" :disabled="currentStage === 'QA' && !canInProject('env:manage_shared')">共享环境{{ currentStage === 'QA' && !canInProject('env:manage_shared') ? '（需 env:manage_shared）' : '' }}</option>
+              <option value="SHARED" :disabled="currentStage === 'QA' && !canInProject('env:manage_shared')">共享环境{{ currentStage === 'QA' && !canInProject('env:manage_shared') ? '（无权限）' : '' }}</option>
             </select>
           </label>
           <label v-if="currentStage === 'QA' && envForm.visibility === 'SHARED'" class="flex items-center gap-2 text-sm text-slate-700">
             <input v-model="envForm.allow_dev_debug" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" :disabled="!canInProject('env:manage_shared')" />
-            允许同域 DEV 单条调试代理（allow_dev_debug）
+            允许同域 DEV 单条借用调试
           </label>
           <label class="flex items-center gap-2 text-sm text-slate-700">
             <input v-model="envForm.share_template_in_domain" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
-            共享为同域脱敏协议模板（share_template_in_domain）
+            共享为同域脱敏协议模板
           </label>
           <label class="flex items-center gap-2 text-sm text-slate-700">
             <input v-model="envForm.is_active" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
             启用该环境
+          </label>
+          <label
+            v-if="copyingEnv && copyingEnv.variables.length"
+            class="flex items-center gap-2 text-sm text-indigo-700"
+          >
+            <input v-model="copyEnvVariables" type="checkbox" class="h-4 w-4 rounded-sm border-indigo-300 bg-white" />
+            同时复制环境变量（{{ copyingEnv.variables.length }} 个）
           </label>
         </div>
       </div>
       <template #footer>
         <button class="btn-ghost" @click="envModalOpen = false">取消</button>
         <button class="btn-primary" :disabled="envSaving || envCreating" @click="submitEnv">
-          {{ envSaving ? '保存中…' : editingEnv ? '保存修改' : '创建环境' }}
+          {{ envSaving ? '保存中…' : editingEnv ? '保存修改' : copyingEnv ? '创建副本' : '创建环境' }}
         </button>
       </template>
     </BaseModal>
@@ -2607,13 +3023,13 @@ onMounted(() => {
             <div>
               <div class="mb-1 text-[11px] font-medium text-slate-500">请求报文（变量已渲染）</div>
               <pre
-                class="max-h-56 overflow-auto rounded-lg bg-slate-900 p-2 font-mono text-[11px] leading-relaxed text-slate-100"
+                class="max-h-56 overflow-auto rounded-lg border border-line bg-canvas p-2.5 font-mono text-[11px] leading-relaxed text-slate-700"
               >{{ debugRequestText }}</pre>
             </div>
             <div>
               <div class="mb-1 text-[11px] font-medium text-slate-500">响应报文</div>
               <pre
-                class="max-h-56 overflow-auto rounded-lg bg-slate-900 p-2 font-mono text-[11px] leading-relaxed text-slate-100"
+                class="max-h-56 overflow-auto rounded-lg border border-line bg-canvas p-2.5 font-mono text-[11px] leading-relaxed text-slate-700"
               >{{ debugResponseText }}</pre>
             </div>
           </div>
@@ -2901,9 +3317,8 @@ onMounted(() => {
                 />
               </div>
             </div>
-            <p class="mt-3 text-[11px] leading-relaxed text-slate-500">
-              运行时先创建 session，再订阅 GET /api/event SSE，发送 prompt 后按 session.text.delta /
-              session.text.ended 汇总文本，并从 session.usage.* 读取 token 用量。
+            <p class="mt-3 text-xs leading-relaxed text-slate-500">
+              通过 OpenCode Serve 会话接口实时流式获取模型回复与 Token 用量。
             </p>
           </div>
         </template>
@@ -2964,11 +3379,40 @@ onMounted(() => {
   </div>
   <BaseModal
     v-model="templateModalOpen"
-    :title="templateMode === 'clone' ? '从对端脱敏模板克隆新环境' : '同步对端协议字段'"
-    subtitle="模板来自同业务域对端阶段；克隆会强制清空地址与全部密钥，同步则完整保留本环境地址与密钥"
+    title="对端协议模板"
+    subtitle="选择同业务域对端阶段的脱敏协议模板，可克隆为新环境或同步到现有环境"
     width="lg"
   >
     <div class="space-y-3 text-[12px]">
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-tile border border-line bg-slate-100/70 p-1">
+        <div class="flex items-center gap-1">
+          <button
+            type="button"
+            class="tab-btn"
+            :class="templateMode === 'clone' ? 'tab-btn-active' : ''"
+            @click="templateMode = 'clone'"
+          >
+            克隆为新环境
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            :class="templateMode === 'sync' ? 'tab-btn-active' : ''"
+            :disabled="!environments.length"
+            :title="environments.length ? '' : '当前阶段暂无可同步的执行环境'"
+            @click="templateMode = 'sync'"
+          >
+            同步到现有环境
+          </button>
+        </div>
+        <span class="px-2 text-[11px] text-slate-500">
+          {{
+            templateMode === 'clone'
+              ? '自动清空地址与认证密钥'
+              : '仅更新协议字段，保留原地址与密钥'
+          }}
+        </span>
+      </div>
       <div class="grid max-h-64 gap-1.5 overflow-y-auto sm:grid-cols-2">
         <button
           v-for="item in domainTemplates"
@@ -2987,7 +3431,7 @@ onMounted(() => {
       <template v-if="templateMode === 'clone'">
         <div class="grid gap-2 sm:grid-cols-2">
           <div><label class="label">新环境编码</label><input v-model="cloneCode" class="input font-mono" placeholder="如 qa-shared-clone" /></div>
-          <div><label class="label">新环境名称</label><input v-model="cloneName" class="input" /></div>
+          <div><label class="label">新环境名称</label><input v-model="cloneName" class="input" placeholder="如 QA 联调环境" /></div>
         </div>
         <div><label class="label">本阶段 Base URL（可留空稍后填写）</label><input v-model="cloneBaseUrl" class="input" placeholder="http://10.0.0.x:8080" /></div>
       </template>
@@ -2997,12 +3441,12 @@ onMounted(() => {
           <option v-for="env in environments" :key="env.id" :value="env.id">{{ env.name }}（{{ env.code }}）</option>
         </select>
       </div>
-      <div class="flex justify-end gap-2">
-        <button class="btn" @click="templateModalOpen = false">取消</button>
-        <button class="btn-primary" :disabled="!selectedTemplateId || templateBusy" @click="submitTemplateAction">
-          {{ templateMode === 'clone' ? '克隆为新环境' : '同步协议字段' }}
-        </button>
-      </div>
     </div>
+    <template #footer>
+      <button class="btn-ghost" @click="templateModalOpen = false">取消</button>
+      <button class="btn-primary" :disabled="!selectedTemplateId || templateBusy" @click="submitTemplateAction">
+        {{ templateBusy ? '处理中…' : templateMode === 'clone' ? '克隆为新环境' : '同步协议字段' }}
+      </button>
+    </template>
   </BaseModal>
 </template>

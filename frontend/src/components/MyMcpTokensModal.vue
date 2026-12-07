@@ -238,29 +238,29 @@ function statusOf(token: ApiTokenItem): { label: string; cls: string } {
         </div>
       </form>
 
-      <div class="overflow-hidden rounded-xl border border-line bg-white">
-        <table class="w-full text-left text-[11.5px]">
-          <thead class="bg-canvas text-[10px] uppercase tracking-wide text-slate-500">
+      <div class="overflow-x-auto rounded-xl border border-line bg-white">
+        <table class="table-shell min-w-[540px]">
+          <thead>
             <tr>
-              <th class="px-3 py-2">名称</th>
-              <th class="px-3 py-2">类型</th>
-              <th class="px-3 py-2">前缀</th>
-              <th class="px-3 py-2">scopes</th>
-              <th class="px-3 py-2">状态</th>
-              <th class="px-3 py-2 text-right">操作</th>
+              <th class="th">名称</th>
+              <th class="th">类型</th>
+              <th class="th">前缀</th>
+              <th class="th">权限范围</th>
+              <th class="th">状态</th>
+              <th class="th text-right">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-if="loading"><td colspan="6" class="px-3 py-4 text-center text-slate-400">加载中…</td></tr>
-            <tr v-else-if="!tokens.length"><td colspan="6" class="px-3 py-4 text-center text-slate-400">暂无令牌</td></tr>
-            <tr v-for="token in tokens" v-else :key="token.id" class="border-t border-line-soft">
-              <td class="px-3 py-2 font-medium text-ink">{{ token.name }}</td>
-              <td class="px-3 py-2">{{ scopeLabel(token) }}</td>
-              <td class="px-3 py-2 font-mono text-[10px] text-slate-600">{{ token.token_prefix }}…</td>
-              <td class="max-w-[220px] truncate px-3 py-2 font-mono text-[10px] text-slate-600">{{ token.scopes.join(', ') }}</td>
-              <td class="px-3 py-2"><span class="rounded-full px-2 py-0.5 text-[10px] font-semibold" :class="statusOf(token).cls">{{ statusOf(token).label }}</span></td>
-              <td class="px-3 py-2 text-right">
-                <button v-if="!token.revoked_at" type="button" class="text-[11px] font-medium text-rose-600 hover:underline" @click="revoke(token)">吊销</button>
+            <tr v-if="loading"><td colspan="6" class="px-3 py-5 text-center text-xs text-slate-400">加载中…</td></tr>
+            <tr v-else-if="!tokens.length"><td colspan="6" class="px-3 py-5 text-center text-xs text-slate-400">暂无令牌</td></tr>
+            <tr v-for="token in tokens" v-else :key="token.id">
+              <td class="td text-xs font-medium text-ink">{{ token.name }}</td>
+              <td class="td text-xs">{{ scopeLabel(token) }}</td>
+              <td class="td font-mono text-[11px] text-slate-600">{{ token.token_prefix }}…</td>
+              <td class="td max-w-[220px] truncate font-mono text-[11px] text-slate-600" :title="token.scopes.join(', ')">{{ token.scopes.join(', ') }}</td>
+              <td class="td"><span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="statusOf(token).cls">{{ statusOf(token).label }}</span></td>
+              <td class="td text-right">
+                <button v-if="!token.revoked_at" type="button" class="btn-danger btn-xs" @click="revoke(token)">吊销</button>
               </td>
             </tr>
           </tbody>

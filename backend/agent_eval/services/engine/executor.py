@@ -744,6 +744,15 @@ class CaseExecutor:
             # 被测系统，不改变被测会话语义。
             self._merge_runtime_secrets(adapter)
             secrets = current_secret_values_var.get()
+            last_assistant_reply = next(
+                (
+                    str(msg.get("content") or "")
+                    for msg in reversed(history)
+                    if str(msg.get("role") or "").lower() == "assistant"
+                ),
+                "",
+            )
+            case_tags = snapshot.get("tags") or []
             variables = {
                 "persona_description": redact_secrets(
                     snapshot.get("persona_description") or DEFAULT_PERSONA, secrets
@@ -754,9 +763,20 @@ class CaseExecutor:
                 ),
                 "current_turn": turn_no,
                 "max_turns": max_turns,
+                "remaining_turns": max(0, max_turns - turn_no),
+                "is_first_turn": turn_no == 1,
+                "is_last_turn": turn_no >= max_turns,
                 "chat_history": redact_secrets(
                     format_history(history, style="text"), secrets
                 ),
+                "last_assistant_reply": redact_secrets(last_assistant_reply, secrets),
+                "initial_query": redact_secrets(
+                    str(snapshot.get("initial_query") or snapshot.get("query") or ""),
+                    secrets,
+                ),
+                "case_name": str(snapshot.get("name") or ""),
+                "case_code": str(snapshot.get("code") or ""),
+                "case_tags": "、".join(str(tag) for tag in case_tags) if case_tags else "",
             }
             prompt_text = render_prompt(ctx.simulator_prompt, variables, strict=False)
             chat = await chat_json(

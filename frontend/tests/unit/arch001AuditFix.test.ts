@@ -165,8 +165,10 @@ test('P1：OpsView / SettingsView 为 DataSources、Capabilities、Models 补齐
   assert.match(ops, /item\.scope_type === 'STAGE' && canInProject\('caliber:write'\)" class="btn-ghost btn-xs" @click="assetRequestPublish/)
 
   const settings = read('views/SettingsView.vue')
+  assert.match(settings, /<ActionMenu :items="modelMoreItems\(item\)" \/>/)
+  const modelMenu = settings.slice(settings.indexOf('function modelMoreItems'), settings.indexOf('async function loadModels'))
   for (const action of ['modelFork', 'modelSyncUpstream', 'modelPublish', 'modelRequestPublish', 'modelPromote', 'modelImpact', 'modelDeprecate']) {
-    assert.match(settings, new RegExp(`@click="${action}\\(item\\)"`), action)
+    assert.match(modelMenu, new RegExp(`${action}\\(item\\)`), action)
   }
   assert.match(settings, /onboardingApi\.assets\.fork\('models', item\.id, \{\}\)/)
   assert.match(settings, /await loadModels\(\)/)

@@ -213,7 +213,7 @@ watch([runA, runB], () => {
 
         <div>
           <h3 class="panel-title mb-2">关键差异（{{ result.diffs.length }}）</h3>
-          <div class="overflow-hidden rounded-xl border border-slate-200">
+          <div class="overflow-x-auto rounded-xl border border-slate-200">
             <table v-if="result.diffs.length" class="table-shell">
               <thead>
                 <tr>

@@ -14,6 +14,7 @@ import ssl
 import tempfile
 import time
 import urllib.request
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -157,6 +158,8 @@ class EnvContext:
     mtls_client_key: str | None = None
     mtls_key_password: str | None = None
     mtls_ca_cert: str | None = None
+    code: str = ""
+    name: str = ""
 
     @classmethod
     def from_orm(cls, env: Environment) -> EnvContext:
@@ -205,6 +208,8 @@ class EnvContext:
             mtls_client_key=(decrypt_value(mtls.get("client_key_encrypted")) or None),
             mtls_key_password=(decrypt_value(mtls.get("key_password_encrypted")) or None),
             mtls_ca_cert=(decrypt_value(mtls.get("ca_cert_encrypted")) or None),
+            code=env.code or "",
+            name=env.name or "",
         )
 
     @property
@@ -574,8 +579,12 @@ class TargetApiAdapter:
             if not steps:
                 self._token_loaded = True
                 return
-            # 变量优先级：环境变量 < 前置提取（后步覆盖前步） < 用例 request_variables
-            variables: dict[str, Any] = dict(self.env.variables)
+            # 变量优先级：扩展运行时默认 < 环境变量 < 前置提取（后步覆盖前步） < 用例 request_variables
+            variables: dict[str, Any] = {
+                "timestamp_iso": now_iso(),
+                **build_runtime_extra_variables(env=self.env),
+            }
+            variables.update(self.env.variables)
             variables.update(self._hook_variables)
             variables.update(extra_variables or {})
             for index, step in enumerate(steps, start=1):
@@ -956,8 +965,12 @@ class TargetApiAdapter:
         history = history or []
         async with self._reused_client() as client:
             await self._ensure_token(client, extra_variables)
-            # 变量合并优先级：运行时 > 用例级 > 前置钩子提取 > 环境变量池
-            variables: dict[str, Any] = dict(self.env.variables)
+            # 变量合并优先级：核心运行时 > 用例级 > 前置钩子提取 > 环境变量池 > 扩展运行时默认
+            turn_no = len(history) // 2 + 1
+            variables: dict[str, Any] = build_runtime_extra_variables(
+                env=self.env, history=history, turn=turn_no
+            )
+            variables.update(self.env.variables)
             variables.update(self._hook_variables)
             variables.update(extra_variables or {})
             variables.update(
@@ -966,7 +979,7 @@ class TargetApiAdapter:
                     "session_id": session_id or "",
                     "history": format_history(history, style="messages"),
                     "history_text": format_history(history, style="text"),
-                    "turn": len(history) // 2 + 1,
+                    "turn": turn_no,
                     "timestamp_iso": now_iso(),
                 }
             )
@@ -1209,6 +1222,43 @@ def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
     return {
         key: ("***" if key.lower() in sensitive else value)
         for key, value in headers.items()
+    }
+
+
+def build_runtime_extra_variables(
+    *,
+    env: EnvContext,
+    history: list[dict[str, str]] | None = None,
+    turn: int = 1,
+) -> dict[str, Any]:
+    """构造扩展运行时便捷变量（不覆盖用例显式传入的同名自定义变量）。"""
+    current = datetime.now()
+    ts_float = current.timestamp()
+    req_uuid = uuid.uuid4()
+    turns_history = history or []
+    prev_query = ""
+    prev_answer = ""
+    for msg in reversed(turns_history):
+        role = str(msg.get("role") or "").lower()
+        if not prev_answer and role == "assistant":
+            prev_answer = str(msg.get("content") or "")
+        elif not prev_query and role == "user":
+            prev_query = str(msg.get("content") or "")
+        if prev_query and prev_answer:
+            break
+    return {
+        "timestamp_s": int(ts_float),
+        "timestamp_ms": int(ts_float * 1000),
+        "date": current.strftime("%Y-%m-%d"),
+        "datetime": current.strftime("%Y-%m-%d %H:%M:%S"),
+        "request_id": str(req_uuid),
+        "request_id_hex": req_uuid.hex,
+        "env_code": env.code or "",
+        "env_name": env.name or "",
+        "history_count": len(turns_history) // 2,
+        "is_first_turn": turn == 1,
+        "prev_query": prev_query,
+        "prev_answer": prev_answer,
     }
 
 

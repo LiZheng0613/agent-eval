@@ -4,7 +4,10 @@ import { getToken } from './api/client'
 import { useAuthStore } from './stores/auth'
 import { useWorkspaceStore } from './stores/workspace'
 import { APP_NAME, buildDocumentTitle } from './utils/branding'
-import { firstAccessiblePath as resolveFirstAccessiblePath } from './utils/accessibleRoute'
+import {
+  firstAccessiblePath as resolveFirstAccessiblePath,
+  firstProjectEntryPath,
+} from './utils/accessibleRoute'
 
 const projectRoutes: RouteRecordRaw[] = [
   {
@@ -96,14 +99,19 @@ const projectRoutes: RouteRecordRaw[] = [
     component: () => import('./views/SettingsView.vue'),
     meta: {
       title: '环境与模型',
-      anyPermissions: ['environment:read', 'model:read', 'maintenance:read'],
+      anyPermissions: [
+        'environment:read',
+        'model:read',
+        'maintenance:read',
+        'telemetry_provider:read',
+      ],
     },
   },
   {
     path: 'settings/project',
     name: 'project-settings',
     component: () => import('./views/ProjectSettingsView.vue'),
-    meta: { title: '项目设置', nav: 'settings', permission: 'project:read' },
+    meta: { title: '项目设置', nav: 'project-settings', permission: 'project:read' },
   },
   {
     path: 'ops',
@@ -118,6 +126,8 @@ const projectRoutes: RouteRecordRaw[] = [
         'grader:run',
         'caliber:read',
         'capability:read',
+        'ops:workers:read',
+        'ops:platform:read',
       ],
     },
   },
@@ -200,7 +210,7 @@ const routes: RouteRecordRaw[] = [
           nav: 'access',
           permission: 'user:read',
           accessTab: 'users',
-          breadcrumb: [{ label: '用户与权限', to: '/admin/users' }],
+          breadcrumb: [{ label: '用户与权限' }],
         },
       },
       {
@@ -212,7 +222,7 @@ const routes: RouteRecordRaw[] = [
           nav: 'access',
           permission: 'role:read',
           accessTab: 'roles',
-          breadcrumb: [{ label: '用户与权限', to: '/admin/users' }],
+          breadcrumb: [{ label: '用户与权限' }],
         },
       },
       {
@@ -224,7 +234,7 @@ const routes: RouteRecordRaw[] = [
           nav: 'access',
           permission: 'audit:read',
           accessTab: 'audit',
-          breadcrumb: [{ label: '用户与权限', to: '/admin/users' }],
+          breadcrumb: [{ label: '用户与权限' }],
         },
       },
     ],
@@ -317,7 +327,9 @@ router.beforeEach(async (to) => {
   if (to.name === 'root') {
     const code = workspace.currentProject?.code
     // ARCH-001 §6.2：零项目用户自动引导至 /onboarding，不再落入 /403 死循环
-    return code ? { path: `/p/${code}/dashboard`, replace: true } : { name: 'onboarding', replace: true }
+    return code
+      ? { path: firstProjectEntryPath(code, auth, workspace), replace: true }
+      : { name: 'onboarding', replace: true }
   }
 
   if (to.name === 'forbidden' && workspace.projects.length === 0 && !auth.isAdmin) {
@@ -329,10 +341,18 @@ router.beforeEach(async (to) => {
     return { name: 'forbidden' }
   }
 
+  const PLATFORM_HYBRID_PERMS = new Set([
+    'maintenance:read',
+    'ops:workers:read',
+    'ops:platform:read',
+  ])
   const isPlatformRoute = to.path.startsWith('/admin')
   const hasPermission = isPlatformRoute
     ? (code: string) => auth.can(code)
-    : (code: string) => auth.isAdmin || workspace.can(code)
+    : (code: string) =>
+        auth.isAdmin ||
+        workspace.can(code) ||
+        (PLATFORM_HYBRID_PERMS.has(code) && auth.can(code))
   const requiredPermission = to.meta.permission
   if (typeof requiredPermission === 'string' && !hasPermission(requiredPermission)) {
     return { name: 'forbidden' }

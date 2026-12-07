@@ -151,20 +151,36 @@ export const onboardingApi = {
 
   // ---- L2 资产统一协作 ----
   assets: {
-    impact: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts', id: number) =>
-      http.get<AssetImpact>(`/${kind}/${id}/impact`),
-    fork: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities', id: number, payload?: { code?: string | null; name?: string | null }) =>
-      http.post(`/${kind}/${id}/fork`, payload ?? {}),
-    publish: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities', id: number, overwrite = false) =>
-      http.post(`/${kind}/${id}/publish-to-domain`, { overwrite_existing: overwrite }),
-    requestPublish: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities', id: number) =>
-      http.post(`/${kind}/${id}/request-publish`),
-    syncUpstream: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts', id: number) =>
-      http.post(`/${kind}/${id}/sync-upstream`),
-    promotePlatform: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts', id: number) =>
-      http.post(`/${kind}/${id}/promote-platform`),
-    deprecate: (kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts', id: number) =>
-      http.post(`/${kind}/${id}/deprecate`),
+    impact: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
+      id: number,
+    ) => http.get<AssetImpact>(`/${kind}/${id}/impact`),
+    fork: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
+      id: number,
+      payload?: { code?: string | null; name?: string | null },
+    ) => http.post(`/${kind}/${id}/fork`, payload ?? {}),
+    publish: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
+      id: number,
+      overwrite = false,
+    ) => http.post(`/${kind}/${id}/publish-to-domain`, { overwrite_existing: overwrite }),
+    requestPublish: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
+      id: number,
+    ) => http.post(`/${kind}/${id}/request-publish`),
+    syncUpstream: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
+      id: number,
+    ) => http.post(`/${kind}/${id}/sync-upstream`),
+    promotePlatform: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
+      id: number,
+    ) => http.post(`/${kind}/${id}/promote-platform`),
+    deprecate: (
+      kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
+      id: number,
+    ) => http.post(`/${kind}/${id}/deprecate`),
   },
 }
 

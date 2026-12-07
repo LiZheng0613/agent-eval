@@ -1177,6 +1177,13 @@ async def _build_sandbox_variables(
                 history.append({"role": "user", "content": turn["query"] or ""})
                 history.append({"role": "assistant", "content": turn["final_answer"] or ""})
             hidden_items = snapshot.get("hidden_context") or []
+            current_turn = len(turns) + 1
+            max_turns = int(snapshot.get("max_turns") or 5)
+            last_assistant_reply = next(
+                (str(t.get("final_answer") or "") for t in reversed(turns) if t.get("final_answer")),
+                "",
+            )
+            case_tags = snapshot.get("tags") or []
             variables = {
                 "persona_description": snapshot.get("persona_description") or "企业财务人员",
                 "user_goal": snapshot.get("user_goal") or "（未提供目标）",
@@ -1184,13 +1191,29 @@ async def _build_sandbox_variables(
                     f"- {item.get('key')}: {item.get('content')}" for item in hidden_items
                 )
                 or "（无隐藏信息）",
-                "current_turn": len(turns) + 1,
-                "max_turns": snapshot.get("max_turns") or 5,
+                "current_turn": current_turn,
+                "max_turns": max_turns,
+                "remaining_turns": max(0, max_turns - current_turn),
+                "is_first_turn": current_turn == 1,
+                "is_last_turn": current_turn >= max_turns,
                 "chat_history": format_history(history, style="text"),
+                "last_assistant_reply": last_assistant_reply,
+                "initial_query": str(snapshot.get("initial_query") or snapshot.get("query") or ""),
+                "case_name": str(snapshot.get("name") or ""),
+                "case_code": str(snapshot.get("code") or ""),
+                "case_tags": "、".join(str(tag) for tag in case_tags) if case_tags else "",
             }
     elif payload.mode == "JUDGE":
         variables = {
             "case_type": "SINGLE",
+            "case_name": "示例用例",
+            "case_code": "CASE-DEMO-001",
+            "case_tags": "账单核对",
+            "first_query": "帮我查一下本月账单总额",
+            "final_answer": "（暂无回复）",
+            "user_goal": "核对本月账单金额",
+            "persona_description": "企业财务人员",
+            "request_variables": "{}",
             "chat_history": "（暂无对话）",
             "raw_db_data": "（无）",
             "expected_answer": "（未提供）",
@@ -1201,6 +1224,7 @@ async def _build_sandbox_variables(
     elif payload.mode == "SELF_CHECK":
         variables = {
             "case_name": "（未选择历史执行，无法回放真实上下文）",
+            "case_code": "CASE-DEMO-001",
             "case_type": "SINGLE",
             "judge_total_score": 0,
             "pass_threshold": settings.pass_threshold,
@@ -1222,7 +1246,15 @@ async def _build_sandbox_variables(
             "hidden_context": "（无隐藏信息）",
             "current_turn": 1,
             "max_turns": 5,
+            "remaining_turns": 4,
+            "is_first_turn": True,
+            "is_last_turn": False,
             "chat_history": "（暂无对话）",
+            "last_assistant_reply": "",
+            "initial_query": "",
+            "case_name": "示例用例",
+            "case_code": "CASE-DEMO-001",
+            "case_tags": "",
         }
     if payload.variables:
         variables.update(payload.variables)

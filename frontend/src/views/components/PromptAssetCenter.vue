@@ -3,8 +3,10 @@ import { computed } from 'vue'
 import EmptyState from '../../components/EmptyState.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import ScopeBadge from '../../components/ScopeBadge.vue'
+import TemplateVariableTips from '../../components/TemplateVariableTips.vue'
 import type { PromptTemplate } from '../../types'
 import { formatDateTime, statusLabel, templateTypeLabel } from '../../utils/format'
+import { buildPromptTemplateGroups } from '../../utils/templateVariables'
 import { useAuthStore } from '../../stores/auth'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { usePermissions } from '../../composables/usePermissions'
@@ -183,11 +185,14 @@ const versions = computed(() =>
           <EmptyState v-if="versions.length === 0" compact title="暂无版本内容" />
         </div>
 
-        <p class="mt-4 text-[11px] leading-relaxed text-slate-500">
-          模板类型：{{ statusLabel(template.template_type) }}。模拟器模板用于动态多轮的用户代理，
-          裁判模板用于结构化评分与红线判定，编写模板用于生成用例草稿，
-          自检模板用于 LLM 裁决失败后在同一会话追问 Agent 自查原因。
-        </p>
+        <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+          <span>模板类型：{{ statusLabel(template.template_type) }}</span>
+          <TemplateVariableTips
+            :groups="buildPromptTemplateGroups(template.template_type)"
+            :title="`${templateTypeLabel(template.template_type)}可用变量与表达式`"
+            subtitle="该类型模板支持的全部内置占位符、函数与过滤器（点击复制）"
+          />
+        </div>
       </div>
     </template>
   </section>

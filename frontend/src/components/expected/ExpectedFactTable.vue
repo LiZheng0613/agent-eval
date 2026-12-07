@@ -14,7 +14,7 @@ withDefaults(
 <template>
   <div v-if="facts.length">
     <h4 class="text-[11px] font-semibold text-slate-600">{{ title }}</h4>
-    <div class="mt-1.5 overflow-hidden rounded-xl border border-line">
+    <div class="mt-1.5 overflow-x-auto rounded-xl border border-line">
       <table class="table-shell">
         <thead>
           <tr>

@@ -135,8 +135,40 @@ def build_judge_variables(
         effective_max_turns = len(snapshot.get("turns") or []) or len(turn_records) or 1
     else:
         effective_max_turns = 1
+    first_query = next(
+        (
+            redact_secrets(str(item.get("query") or ""), secrets)
+            for item in turn_records
+            if item.get("query")
+        ),
+        "",
+    )
+    final_answer = next(
+        (
+            redact_secrets(str(item.get("final_answer") or ""), secrets)
+            for item in reversed(turn_records)
+            if item.get("final_answer")
+        ),
+        "",
+    )
+    case_tags = snapshot.get("tags") or []
+    req_vars = snapshot.get("request_variables")
     return {
         "case_type": case_type,
+        "case_name": str(snapshot.get("name") or ""),
+        "case_code": str(snapshot.get("code") or ""),
+        "case_tags": "、".join(str(tag) for tag in case_tags) if case_tags else "",
+        "first_query": first_query,
+        "final_answer": final_answer,
+        "user_goal": redact_secrets(str(snapshot.get("user_goal") or ""), secrets),
+        "persona_description": redact_secrets(
+            str(snapshot.get("persona_description") or ""), secrets
+        ),
+        "request_variables": redact_secrets(
+            json.dumps(req_vars, ensure_ascii=False, default=str), secrets
+        )
+        if req_vars
+        else "{}",
         "chat_history": format_history(history, style="text"),
         "raw_db_data": redact_secrets(
             json.dumps(raw_db_data, ensure_ascii=False, default=str), secrets

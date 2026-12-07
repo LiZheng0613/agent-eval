@@ -994,7 +994,7 @@ onBeforeUnmount(clearFilterTimer)
         </div>
       </div>
 
-      <div class="overflow-x-auto">
+      <div>
         <div class="flex flex-wrap items-center justify-between gap-2 px-5 pt-4">
           <div>
             <h3 class="panel-title">用例执行结果</h3>
@@ -1179,7 +1179,8 @@ onBeforeUnmount(clearFilterTimer)
             </button>
           </div>
         </div>
-        <table class="table-shell mt-2">
+        <div class="mt-2 overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th v-if="selectionAvailable" class="th w-8">
@@ -1344,7 +1345,8 @@ onBeforeUnmount(clearFilterTimer)
               </td>
             </tr>
           </TransitionGroup>
-        </table>
+          </table>
+        </div>
         <EmptyState
           v-if="executions.length === 0"
           compact

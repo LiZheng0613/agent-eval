@@ -81,7 +81,13 @@ onBeforeUnmount(() => {
       @pointerdown="onBackdropPointerDown"
       @click="onBackdropClick"
     >
-      <div class="card my-4 w-full animate-fade-up sm:my-8" :class="widthClass">
+      <div
+        role="dialog"
+        aria-modal="true"
+        :aria-label="title"
+        class="card my-4 w-full animate-fade-up sm:my-8"
+        :class="widthClass"
+      >
         <header class="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4">
           <div class="min-w-0">
             <h2 class="truncate text-base font-semibold text-slate-900">{{ title }}</h2>

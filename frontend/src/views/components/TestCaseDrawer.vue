@@ -2,6 +2,11 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from '../../api'
 import ScopeBadge from '../../components/ScopeBadge.vue'
+import TemplateVariableTips from '../../components/TemplateVariableTips.vue'
+import {
+  ENV_RUNTIME_VARS,
+  TEMPLATE_BUILTIN_GLOBALS,
+} from '../../utils/templateVariables'
 import type {
   AnswerEnvelope,
   CaseAIDraft,
@@ -955,7 +960,11 @@ async function removeFact(section: 'must' | 'may', index: number): Promise<void>
 
 // ---- 请求变量与会话提示 ----
 const RESERVED_REQUEST_VARIABLES = ['query', 'history', 'history_text', 'turn', 'timestamp_iso']
-const RUNTIME_PLACEHOLDERS = ['query', 'session_id', 'history', 'history_text', 'turn', 'timestamp_iso']
+const RUNTIME_PLACEHOLDERS = ENV_RUNTIME_VARS.map((item) => item.name)
+const CASE_VAR_TIP_GROUPS = [
+  { id: 'runtime', label: '运行时自动注入变量', items: ENV_RUNTIME_VARS },
+  { id: 'globals', label: '环境模板内置函数', items: TEMPLATE_BUILTIN_GLOBALS },
+]
 
 const selectedEnvironment = computed(
   () => props.environments.find((env) => env.id === form.environment_id) ?? null,
@@ -3905,6 +3914,7 @@ function openDraftResult(): void {
                 ></span>
               </button>
               <button
+                v-if="!embedded"
                 class="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
                 @click="close"
               >
@@ -4453,6 +4463,12 @@ function openDraftResult(): void {
                   <span v-if="collapsible" class="section-chev">{{ isSectionCollapsed('variables') ? '⌄' : '⌃' }}</span>
                 </h3>
                 <div v-if="!isSectionCollapsed('variables')" class="flex items-center gap-1">
+                  <TemplateVariableTips
+                    :groups="CASE_VAR_TIP_GROUPS"
+                    button-label="内置变量参考"
+                    title="运行时自动注入变量与内置函数"
+                    subtitle="以下变量由运行时自动提供，无需在用例中重复填写（非核心扩展变量如 date 仍可按需覆盖）"
+                  />
                   <button
                     v-if="form.requestVariablesMode === 'rows'"
                     class="btn-ghost btn-xs"
@@ -4534,7 +4550,7 @@ function openDraftResult(): void {
               </div>
             </section>
 
-            <section class="space-y-3">
+            <section v-if="!isEdit" class="space-y-3">
               <h3
                 class="text-xs font-semibold uppercase tracking-wider text-indigo-600"
                 :class="collapsible ? 'flex cursor-pointer select-none items-center gap-2' : ''"
@@ -4555,15 +4571,11 @@ function openDraftResult(): void {
                       ? 'border-indigo-500/60 bg-indigo-50 text-indigo-700'
                       : 'border-slate-300 text-slate-600 hover:bg-slate-100'
                   "
-                  :disabled="isEdit"
                   @click="form.case_type = type"
                 >
                   {{ caseTypeLabel(type) }}
                 </button>
               </div>
-              <p class="text-[11px] text-slate-500">
-                用例类型创建后不可修改，如需切换请新建用例。
-              </p>
               </div>
             </section>
 

@@ -284,6 +284,10 @@ export const api = {
     healthCheck: (id: number) =>
       http.post<HealthCheckResult>(`/environments/${id}/health-check`),
     usage: (id: number) => http.get<EnvironmentUsage>(`/environments/${id}/usage`),
+    archive: (id: number) => http.post<Environment>(`/environments/${id}/archive`),
+    unarchive: (id: number) => http.post<Environment>(`/environments/${id}/unarchive`),
+    requestPublish: (id: number) =>
+      http.post<{ id?: number; status?: string; message?: string }>(`/environments/${id}/request-publish`),
     preview: (id: number, caseId: number) =>
       http.post<EnvPreviewResult>(`/environments/${id}/preview`, { case_id: caseId }),
     debugChat: (id: number, payload: EnvDebugChatPayload) =>
@@ -871,6 +875,40 @@ http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment, prese
       http.post(`/ops/workers/${encodeURIComponent(workerId)}/drain`),
     drainOld: (keepVersion: string) =>
       http.post('/ops/workers/drain-old', { keep_version: keepVersion }),
+    health: () =>
+      http.get<{
+        status: string
+        app?: string
+        version?: string
+        env?: string
+        role?: string
+        db: string
+        db_error?: string | null
+        redis: string
+        redis_mode?: string
+        inline_worker?: boolean
+        log_level?: string
+        log_files?: number
+        event_bus?: { remote_enabled?: boolean }
+        cache?: Record<string, unknown>
+      }>('/ops/health'),
+    logStats: () =>
+      http.get<{
+        enabled?: boolean
+        log_dir?: string
+        total_files?: number
+        total_bytes?: number
+        compressed_files?: number
+        active_log_paths?: string[]
+        [key: string]: unknown
+      }>('/ops/logs/stats'),
+    cleanupLogs: (payload?: { dry_run?: boolean }) =>
+      http.post<Record<string, unknown>>('/ops/logs/cleanup', payload ?? {}),
+    runPlatformCleanup: (payload?: { dry_run?: boolean; categories?: string[] | null }) =>
+      http.post<{ run_id: number; status: string; message: string }>(
+        '/ops/maintenance/cleanup/run',
+        payload ?? {},
+      ),
     storageSummary: () =>
       http.get<{
         items: Array<{
@@ -906,6 +944,13 @@ export const workspaceApi = {
   updateDomain: (domainId: number, payload: Record<string, unknown>) =>
     http.patch(`/workspaces/domains/${domainId}`, payload),
   listProjects: () => http.get<import('../types').WorkspaceProject[]>('/workspaces/projects'),
+  createProject: (payload: {
+    domain_id: number
+    code: string
+    name: string
+    stage: 'DEV' | 'QA'
+    description?: string
+  }) => http.post('/workspaces/projects', payload),
   updateProject: (projectId: number, payload: Record<string, unknown>) =>
     http.patch(`/workspaces/projects/${projectId}`, payload),
   members: (projectId: number) =>

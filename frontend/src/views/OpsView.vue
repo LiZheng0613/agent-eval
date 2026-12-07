@@ -47,7 +47,7 @@ type TabKey =
   | 'capabilities'
 
 const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
-  { value: 'workers', label: 'Worker 算力池', permission: '__admin__' },
+  { value: 'workers', label: '平台运维与算力池', permission: '__ops_platform__' },
   { value: 'stats', label: '事实统计', permission: 'stats:read' },
   { value: 'facts', label: '事实验收', permission: 'case:read' },
   { value: 'candidates', label: '候选池', permission: 'candidate:read' },
@@ -60,14 +60,18 @@ const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
 const toast = useToastStore()
 const workspace = useWorkspaceStore()
 const auth = useAuthStore()
-const { canInProject } = usePermissions()
+const { canInProject, canPlatform } = usePermissions()
 const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
 
+const canReadPlatformOps = computed(
+  () => auth.isAdmin || canPlatform('ops:workers:read') || canPlatform('ops:platform:read'),
+)
+
 const TABS = computed(() =>
   ALL_TABS.filter((item) =>
-    item.permission === '__admin__' ? auth.isAdmin : canInProject(item.permission),
+    item.permission === '__ops_platform__' ? canReadPlatformOps.value : canInProject(item.permission),
   ),
 )
 
@@ -483,10 +487,15 @@ async function rejectCandidate(item: CaseCandidate): Promise<void> {
 // ---------------------------------------------------------------- 判分器自检
 const evals = ref<GraderEval[]>([])
 const lastEval = ref<GraderEval | null>(null)
+const graderMutants = ref<Array<Record<string, unknown>>>([])
 
 async function loadEvals(): Promise<void> {
-  const pageData = await api.grader.evals({ page_size: 50 })
+  const [pageData, mutants] = await Promise.all([
+    api.grader.evals({ page_size: 50 }),
+    api.grader.mutants().catch(() => []),
+  ])
   evals.value = pageData.items
+  graderMutants.value = Array.isArray(mutants) ? (mutants as unknown as Array<Record<string, unknown>>) : []
 }
 
 async function runEvals(): Promise<void> {
@@ -849,8 +858,31 @@ async function toggleSource(item: DataSource): Promise<void> {
   }
 }
 
+async function removeSource(item: DataSource): Promise<void> {
+  const ok = await confirm({
+    title: '删除数据源',
+    message: `确定删除数据源 ${item.code} 吗？`,
+    detail: '若仍被取数能力引用将无法删除。',
+    confirmText: '确认删除',
+    icon: 'trash',
+  })
+  if (!ok) return
+  loading.value = true
+  try {
+    await api.dataSources.remove(item.id)
+    toast.success('数据源已删除')
+    if (editingSourceId.value === item.id) resetSourceForm()
+    await loadSources()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    loading.value = false
+  }
+}
+
 // ---------------------------------------------------------------- 取数能力
 const capabilities = ref<Capability[]>([])
+const showInactiveCapabilities = ref(false)
 const editingCapabilityId = ref<number | null>(null)
 const capabilityForm = reactive({
   key: '',
@@ -895,7 +927,10 @@ async function refreshGoldQueries(): Promise<void> {
 }
 
 async function loadCapabilities(): Promise<void> {
-  const pageData = await api.capabilities.list({ page_size: 100, is_active: true })
+  const pageData = await api.capabilities.list({
+    page_size: 100,
+    ...(showInactiveCapabilities.value ? {} : { is_active: true }),
+  })
   capabilities.value = pageData.items
   if (capabilityForm.source_id === null && sources.value.length) {
     capabilityForm.source_id = sources.value[0].id
@@ -1045,6 +1080,20 @@ async function runEvidence(): Promise<void> {
 const workers = ref<WorkerInfo[]>([])
 const workerPool = reactive({ online: 0, draining: 0, app_version: '' })
 const workerLoading = ref(false)
+const platformHealth = ref<{
+  status: string
+  db: string
+  redis: string
+  redis_mode?: string
+  log_files?: number
+  event_bus?: { remote_enabled?: boolean }
+} | null>(null)
+const logStats = ref<{
+  total_files?: number
+  total_bytes?: number
+  compressed_files?: number
+} | null>(null)
+const opsActionBusy = ref(false)
 const traceStorage = ref<
   Array<{
     project_id: number
@@ -1069,14 +1118,62 @@ async function loadTraceStorage(): Promise<void> {
 async function loadWorkers(): Promise<void> {
   workerLoading.value = true
   try {
-    const data = await api.ops.workers()
+    const [data, health, logs] = await Promise.all([
+      api.ops.workers().catch(() => ({ items: [] as WorkerInfo[], online: 0, draining: 0, app_version: '' })),
+      auth.isAdmin || canPlatform('ops:platform:read') ? api.ops.health().catch(() => null) : Promise.resolve(null),
+      auth.isAdmin || canPlatform('ops:platform:read') ? api.ops.logStats().catch(() => null) : Promise.resolve(null),
+    ])
     workers.value = data.items ?? []
     workerPool.online = data.online
     workerPool.draining = data.draining
     workerPool.app_version = data.app_version
+    platformHealth.value = health
+    logStats.value = logs
     await loadTraceStorage()
   } finally {
     workerLoading.value = false
+  }
+}
+
+async function triggerLogCleanup(dryRun: boolean): Promise<void> {
+  if (!dryRun) {
+    const ok = await confirm({
+      title: '清理过期日志',
+      message: '确定按当前保留策略压缩或清理过期日志文件吗？',
+      confirmText: '确认清理',
+    })
+    if (!ok) return
+  }
+  opsActionBusy.value = true
+  try {
+    await api.ops.cleanupLogs({ dry_run: dryRun })
+    toast.success(dryRun ? '日志清理预演完成' : '日志清理完成')
+    await loadWorkers()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    opsActionBusy.value = false
+  }
+}
+
+async function triggerPlatformCleanup(dryRun: boolean): Promise<void> {
+  if (!dryRun) {
+    const ok = await confirm({
+      title: '全平台数据清理',
+      message: '确定提交全平台范围的过期数据清理任务（包含已停用项目）？',
+      confirmText: '确认提交',
+      icon: 'trash',
+    })
+    if (!ok) return
+  }
+  opsActionBusy.value = true
+  try {
+    const res = await api.ops.runPlatformCleanup({ dry_run: dryRun })
+    toast.info(res.message || (dryRun ? '全平台预演清理已提交' : '全平台清理任务已提交'))
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    opsActionBusy.value = false
   }
 }
 
@@ -1161,117 +1258,151 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
     <PageHeader
       eyebrow="Ops · 运营后台"
       title="运营与取数资产"
-      description="事实级统计、候选转正、判分器自检、业务口径、数据源与取数能力。外部执行器地址与鉴权待对接确认。"
+      description="平台算力运维、事实统计、候选转正、判分器自检、业务口径与取数能力。"
     >
       <template #actions>
-        <button class="btn-ghost" :disabled="loading" @click="refreshActive">刷新</button>
+        <button class="btn-ghost" :disabled="loading || workerLoading" @click="refreshActive">刷新</button>
       </template>
     </PageHeader>
 
-    <div class="flex flex-wrap gap-2">
+    <div class="inline-flex flex-wrap items-center gap-1 rounded-tile border border-line bg-white p-1 shadow-tile">
       <button
         v-for="item in TABS"
         :key="item.value"
-        class="btn-ghost btn-xs"
-        :class="tab === item.value ? '!bg-slate-900 !text-white' : ''"
+        class="tab-btn"
+        :class="{ 'tab-btn-active': tab === item.value }"
         @click="tab = item.value"
       >
         {{ item.label }}
       </button>
-      <span v-if="loading" class="text-[11px] text-slate-500">加载中…</span>
+      <span v-if="loading" class="px-2 text-xs text-slate-500">加载中…</span>
     </div>
 
-    <!-- ------------------------------------------------------- Worker 算力池 -->
+    <!-- ------------------------------------------------------- 平台运维与算力池 -->
     <div v-if="tab === 'workers'" class="space-y-4">
-      <div class="flex flex-wrap items-center gap-3">
-        <div class="card flex-1 p-4">
+      <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="card p-4">
           <p class="text-xs text-slate-500">在线 Worker</p>
-          <p class="mt-1 text-2xl font-semibold text-slate-900">{{ workerPool.online }}</p>
+          <p class="mt-1 text-2xl font-semibold text-ink">{{ workerPool.online }}</p>
         </div>
-        <div class="card flex-1 p-4">
+        <div class="card p-4">
           <p class="text-xs text-slate-500">排空中</p>
           <p class="mt-1 text-2xl font-semibold text-amber-600">{{ workerPool.draining }}</p>
         </div>
-        <div class="card flex-1 p-4">
+        <div class="card p-4">
           <p class="text-xs text-slate-500">当前版本</p>
-          <p class="mt-1 text-sm font-medium text-slate-900">{{ workerPool.app_version || '—' }}</p>
+          <p class="mt-1 font-mono text-sm font-medium text-ink">{{ workerPool.app_version || '—' }}</p>
         </div>
-        <button class="btn-ghost btn-xs" :disabled="workerLoading" @click="loadWorkers">刷新</button>
-        <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版本</button>
+        <div class="card flex flex-col justify-between p-4">
+          <p class="text-xs text-slate-500">组件健康状态</p>
+          <div v-if="platformHealth" class="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+            <span class="rounded-full px-2 py-0.5 font-medium" :class="platformHealth.db === 'up' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'">
+              DB {{ platformHealth.db === 'up' ? '正常' : '异常' }}
+            </span>
+            <span class="rounded-full px-2 py-0.5 font-medium" :class="platformHealth.redis === 'up' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'">
+              Redis {{ platformHealth.redis === 'up' ? '正常' : '降级' }}
+            </span>
+          </div>
+          <p v-else class="mt-1 text-xs text-slate-400">—</p>
+        </div>
       </div>
+
+      <div v-if="logStats || auth.isAdmin || canPlatform('ops:cleanup')" class="card flex flex-wrap items-center justify-between gap-3 p-4 text-xs">
+        <div class="flex flex-wrap items-center gap-4 text-slate-600">
+          <span class="font-semibold text-ink">日志与全平台数据清理</span>
+          <span v-if="logStats">日志文件 {{ logStats.total_files ?? 0 }} 个 · 占用 {{ (((logStats.total_bytes ?? 0) / 1024 / 1024)).toFixed(1) }} MB</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版本 Worker</button>
+          <template v-if="auth.isAdmin || canPlatform('ops:cleanup')">
+            <button class="btn-ghost btn-xs" :disabled="opsActionBusy" @click="triggerLogCleanup(true)">预演日志清理</button>
+            <button class="btn-ghost btn-xs" :disabled="opsActionBusy" @click="triggerLogCleanup(false)">清理过期日志</button>
+            <button class="btn-danger btn-xs" :disabled="opsActionBusy" @click="triggerPlatformCleanup(false)">全平台数据清理</button>
+          </template>
+        </div>
+      </div>
+
       <div class="card overflow-hidden">
-        <div class="border-b border-line px-4 py-2 text-sm font-medium text-slate-800">
+        <div class="border-b border-line px-4 py-3 text-sm font-medium text-ink">
           团队级 Trace 磁盘与留存策略
         </div>
-        <table class="table-shell">
-          <thead>
-            <tr>
-              <th class="th">业务域 / 团队</th>
-              <th class="th">阶段</th>
-              <th class="th">留存天数</th>
-              <th class="th">文件数</th>
-              <th class="th">占用</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in traceStorage" :key="item.project_id">
-              <td class="td text-xs">{{ item.domain_code }} / {{ item.project_code }}</td>
-              <td class="td text-xs">{{ item.stage }}</td>
-              <td class="td text-xs">{{ item.trace_retention_days }} 天</td>
-              <td class="td text-xs">{{ item.files }}</td>
-              <td class="td text-xs">{{ (item.size_bytes / 1024 / 1024).toFixed(2) }} MB</td>
-            </tr>
-            <tr v-if="!traceStorage.length">
-              <td class="td text-xs text-slate-500" colspan="5">暂无 Trace 存储数据</td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="overflow-x-auto">
+          <table class="table-shell">
+            <thead>
+              <tr>
+                <th class="th">业务域 / 团队</th>
+                <th class="th">阶段</th>
+                <th class="th">留存天数</th>
+                <th class="th">文件数</th>
+                <th class="th">占用</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in traceStorage" :key="item.project_id">
+                <td class="td text-xs">{{ item.domain_code }} / {{ item.project_code }}</td>
+                <td class="td text-xs">{{ item.stage }}</td>
+                <td class="td text-xs">{{ item.trace_retention_days }} 天</td>
+                <td class="td text-xs">{{ item.files }}</td>
+                <td class="td text-xs">{{ (item.size_bytes / 1024 / 1024).toFixed(2) }} MB</td>
+              </tr>
+              <tr v-if="!traceStorage.length">
+                <td class="td text-xs text-slate-500" colspan="5">暂无 Trace 存储数据</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
+
       <div class="card overflow-hidden">
-        <table class="min-w-full text-left text-sm">
-          <thead>
-            <tr>
-              <th>Worker</th>
-              <th>状态</th>
-              <th>池</th>
-              <th>版本</th>
-              <th>在途</th>
-              <th>最后心跳</th>
-              <th class="text-right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in workers" :key="item.worker_id">
-              <td class="font-mono text-xs">{{ item.worker_id }}</td>
-              <td>
-                <span
-                  class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  :class="item.status === 'DRAINING' ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700'"
-                >
-                  {{ item.status === 'DRAINING' ? '排空中' : '运行中' }}
-                </span>
-              </td>
-              <td>{{ item.stage === 'QA' ? '测试' : item.stage === 'DEV' ? '开发' : '全部' }}</td>
-              <td class="text-xs">{{ item.version || '—' }}</td>
-              <td>{{ item.in_flight }}</td>
-              <td class="text-xs text-slate-500">{{ item.heartbeat_at || '—' }}</td>
-              <td class="text-right">
-                <button
-                  class="btn-ghost btn-xs"
-                  :disabled="item.status === 'DRAINING'"
-                  @click="drainWorker(item.worker_id)"
-                >
-                  手动排空
-                </button>
-              </td>
-            </tr>
-            <tr v-if="!workers.length">
-              <td colspan="7" class="py-8 text-center text-xs text-slate-400">
-                暂无在线 Worker（注册表 TTL 45s，进程退出后自动消失）
-              </td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="border-b border-line px-4 py-3 text-sm font-medium text-ink">
+          在线 Worker 列表
+        </div>
+        <div class="overflow-x-auto">
+          <table class="table-shell">
+            <thead>
+              <tr>
+                <th class="th">Worker</th>
+                <th class="th">状态</th>
+                <th class="th">算力池</th>
+                <th class="th">版本</th>
+                <th class="th">在途任务</th>
+                <th class="th">最后心跳</th>
+                <th class="th text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in workers" :key="item.worker_id">
+                <td class="td font-mono text-xs">{{ item.worker_id }}</td>
+                <td class="td">
+                  <span
+                    class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    :class="item.status === 'DRAINING' ? 'bg-amber-50 text-amber-700' : 'bg-emerald-50 text-emerald-700'"
+                  >
+                    {{ item.status === 'DRAINING' ? '排空中' : '运行中' }}
+                  </span>
+                </td>
+                <td class="td text-xs">{{ item.stage === 'QA' ? '测试' : item.stage === 'DEV' ? '开发' : '全部' }}</td>
+                <td class="td font-mono text-xs">{{ item.version || '—' }}</td>
+                <td class="td text-xs">{{ item.in_flight }}</td>
+                <td class="td text-xs text-slate-500">{{ item.heartbeat_at ? formatDateTime(item.heartbeat_at) : '—' }}</td>
+                <td class="td text-right">
+                  <button
+                    class="btn-ghost btn-xs"
+                    :disabled="item.status === 'DRAINING'"
+                    @click="drainWorker(item.worker_id)"
+                  >
+                    手动排空
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="!workers.length">
+                <td colspan="7" class="py-8 text-center text-xs text-slate-400">
+                  暂无在线 Worker
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1279,18 +1410,17 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
     <div v-if="tab === 'stats'" class="space-y-4">
       <div class="flex flex-wrap items-center gap-2">
         <span class="text-xs text-slate-500">统计时间窗</span>
-        <button
-          v-for="item in STATS_WINDOWS"
-          :key="item.value"
-          class="btn-ghost btn-xs"
-          :class="statsWindow === item.value ? '!bg-slate-900 !text-white' : ''"
-          @click="statsWindow = item.value"
-        >
-          {{ item.label }}
-        </button>
-        <span class="text-[11px] text-slate-400">
-          默认近 30 天，避免全量历史聚合拖慢页面；「全部」可查看完整历史
-        </span>
+        <div class="inline-flex items-center gap-1 rounded-xl border border-line bg-white p-1">
+          <button
+            v-for="item in STATS_WINDOWS"
+            :key="item.value"
+            class="tab-btn !py-1"
+            :class="{ 'tab-btn-active': statsWindow === item.value }"
+            @click="statsWindow = item.value"
+          >
+            {{ item.label }}
+          </button>
+        </div>
       </div>
       <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <div class="card p-4">
@@ -1420,7 +1550,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       </div>
 
       <div class="card overflow-hidden">
-        <table class="table-shell">
+        <div class="overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th class="th">分区</th>
@@ -1467,7 +1598,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               </td>
               <td class="td text-[11px] text-slate-600">
                 <p>{{ item.verified_by || '—' }}</p>
-                <p class="text-slate-500">{{ item.verified_at || '—' }}</p>
+                <p class="text-slate-500">{{ item.verified_at ? formatDateTime(item.verified_at) : '—' }}</p>
               </td>
               <td class="td">
                 <div class="flex justify-end gap-1">
@@ -1504,7 +1635,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               </td>
             </tr>
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1550,7 +1682,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       </div>
 
       <div class="card overflow-hidden">
-        <table class="table-shell">
+        <div class="overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th class="th">候选问题</th>
@@ -1619,7 +1752,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-xs text-slate-500" colspan="5">暂无候选</td>
             </tr>
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1663,8 +1797,23 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         </div>
       </div>
 
+      <div v-if="graderMutants.length" class="card p-4">
+        <p class="panel-title">内置变异样本集（{{ graderMutants.length }} 项）</p>
+        <div class="mt-2.5 flex flex-wrap gap-1.5">
+          <span
+            v-for="(mutant, idx) in graderMutants"
+            :key="String(mutant.id ?? mutant.code ?? idx)"
+            class="tag"
+            :title="String(mutant.description ?? '')"
+          >
+            {{ String(mutant.name ?? mutant.code ?? mutant.id ?? `变异 #${idx + 1}`) }}
+          </span>
+        </div>
+      </div>
+
       <div class="card overflow-hidden">
-        <table class="table-shell">
+        <div class="overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th class="th">运行时间</th>
@@ -1686,7 +1835,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-xs text-slate-500" colspan="4">暂无自检记录</td>
             </tr>
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1741,7 +1891,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       </div>
 
       <div class="card overflow-hidden">
-        <table class="table-shell">
+        <div class="overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th class="th">口径</th>
@@ -1795,7 +1946,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-xs text-slate-500" colspan="4">暂无口径</td>
             </tr>
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1817,20 +1969,26 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             <option value="HTTP_API">业务查询接口</option>
           </select>
           <input v-model="sourceForm.endpoint_url" class="input" placeholder="Endpoint URL" />
-          <input
-            v-model.number="sourceForm.timeout_seconds"
-            class="input"
-            type="number"
-            step="1"
-            placeholder="超时秒数"
-          />
-          <input
-            v-model.number="sourceForm.max_rows"
-            class="input"
-            type="number"
-            step="1"
-            placeholder="最大返回行数"
-          />
+          <div>
+            <label class="label">超时秒数</label>
+            <input
+              v-model.number="sourceForm.timeout_seconds"
+              class="input"
+              type="number"
+              step="1"
+              placeholder="如 10"
+            />
+          </div>
+          <div>
+            <label class="label">最大返回行数</label>
+            <input
+              v-model.number="sourceForm.max_rows"
+              class="input"
+              type="number"
+              step="1"
+              placeholder="如 200"
+            />
+          </div>
           <ScopeSelect v-if="editingSourceId === null" v-model="sourceForm.scope" />
           <div v-else class="flex items-center gap-2">
             <ScopeBadge :scope="sourceForm.scope" />
@@ -1884,7 +2042,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       </div>
 
       <div class="card overflow-hidden">
-        <table class="table-shell">
+        <div class="overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th class="th">数据源</th>
@@ -1960,6 +2119,14 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   >
                     {{ item.is_active ? '停用' : '启用' }}
                   </button>
+                  <button
+                    v-if="canInProject('capability:write')"
+                    class="btn-danger btn-xs"
+                    :disabled="loading"
+                    @click="removeSource(item)"
+                  >
+                    删除
+                  </button>
                 </div>
               </td>
             </tr>
@@ -1967,7 +2134,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-xs text-slate-500" colspan="4">暂无数据源</td>
             </tr>
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -2027,7 +2195,15 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       </div>
 
       <div class="card overflow-hidden">
-        <table class="table-shell">
+        <div class="flex items-center justify-between border-b border-line-soft px-4 py-2.5 text-xs text-slate-600">
+          <span class="font-medium text-ink">取数能力列表（{{ capabilities.length }}）</span>
+          <label class="flex items-center gap-1.5">
+            <input v-model="showInactiveCapabilities" type="checkbox" @change="loadCapabilities" />
+            显示已停用 / 已废弃能力
+          </label>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="table-shell">
           <thead>
             <tr>
               <th class="th">能力</th>
@@ -2101,12 +2277,13 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               <td class="td text-xs text-slate-500" colspan="4">暂无能力</td>
             </tr>
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
 
       <div class="card space-y-3 p-4">
         <p class="text-sm font-medium text-slate-800">执行取证（生成 GoldQuery）</p>
-        <div class="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="grid gap-2 sm:grid-cols-2 xl:grid-cols-[1fr_110px_1fr_1fr_auto]">
           <select v-model.number="evidenceForm.capability_id" class="input">
             <SelectButton />
             <option :value="null">选择能力</option>
@@ -2259,12 +2436,12 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         </div>
       </div>
       <template #footer>
-        <button class="btn-ghost btn-sm" :disabled="loading" @click="factDialogOpen = false">
+        <button class="btn-ghost btn-xs" :disabled="loading" @click="factDialogOpen = false">
           取消
         </button>
         <button
           v-if="canInProject('case:update')"
-          class="btn-primary btn-sm"
+          class="btn-primary btn-xs"
           :disabled="loading"
           @click="submitFactDialog"
         >

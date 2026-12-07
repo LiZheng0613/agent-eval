@@ -294,6 +294,7 @@ def build_self_check_variables(
 
     return {
         "case_name": snapshot.get("name") or snapshot.get("code") or "（未命名用例）",
+        "case_code": str(snapshot.get("code") or ""),
         "case_type": case_type,
         "judge_total_score": total_score,
         "pass_threshold": pass_threshold,

@@ -6,6 +6,7 @@ import { useBackdropDismiss } from '../composables/useBackdropDismiss'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import AccessTabs from './AccessTabs.vue'
+import PageHeader from '../components/PageHeader.vue'
 import type {
   Permission,
   Role,
@@ -463,69 +464,57 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="flex items-end justify-between gap-5 pb-4 pt-2 max-md:flex-col max-md:items-start">
-    <div>
-      <div class="mb-1 flex items-center gap-2.5">
-        <p class="eyebrow">Access Control</p>
-        <span class="inline-flex h-[18px] items-center gap-1 rounded-full border border-brand-edge bg-brand-soft px-2 text-[8.5px] font-semibold text-brand">
-          <svg class="h-2.5 w-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="5" y="10" width="14" height="10" rx="2" />
-            <path stroke-linecap="round" d="M8 10V7a4 4 0 0 1 8 0v3" />
-          </svg>
-          仅系统管理员可见
-        </span>
-      </div>
-      <h1 class="text-[23px] font-semibold leading-tight tracking-[-0.035em] text-ink">用户管理</h1>
-      <p class="mt-1.5 max-w-xl text-[11.5px] leading-relaxed text-slate-500">
-        管理当前系统的全部账号。点击用户行打开右侧详情，支持批量勾选与批量禁用。
-      </p>
-    </div>
-    <div class="flex items-center gap-2 max-md:w-full">
-      <button v-if="canPlatform('user:write')" class="btn-primary max-md:ml-auto" @click="openCreate">
+  <PageHeader
+    eyebrow="ACCESS CONTROL · 用户管理"
+    title="用户管理"
+    description="管理平台账号、角色归属与状态，点击用户行打开详情抽屉。"
+    class="mb-4"
+  >
+    <template v-if="canPlatform('user:write')" #actions>
+      <button class="btn-primary" @click="openCreate">
         <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" d="M12 5v14M5 12h14" />
         </svg>
         新建用户
       </button>
-    </div>
-  </section>
+    </template>
+  </PageHeader>
 
   <AccessTabs class="mb-4" />
 
   <div class="card overflow-hidden">
-    <div class="flex flex-wrap items-center gap-2 border-b border-line-soft px-3 py-2.5">
-      <label class="flex h-[30px] items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-slate-400 focus-within:border-indigo-200">
-        <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    <div class="flex flex-wrap items-center gap-2 border-b border-line-soft px-4 py-3">
+      <label class="flex h-8 items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-slate-400 focus-within:border-indigo-200">
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="11" cy="11" r="7" />
           <path stroke-linecap="round" d="m20 20-3.5-3.5" />
         </svg>
         <input
           v-model="keyword"
-          class="w-40 border-0 bg-transparent text-[11px] text-ink outline-hidden"
-          placeholder="搜索姓名或用户名（分号分隔多词）"
+          class="w-48 border-0 bg-transparent text-xs text-ink outline-hidden"
+          placeholder="搜索姓名或用户名（分号分隔）"
         />
       </label>
-      <select v-model="roleFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-hidden">
+      <select v-model="roleFilter" class="input !h-8 !w-36 !py-1 text-xs">
         <option value="all">全部角色</option>
         <option v-for="role in platformRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
       </select>
-      <select v-model="statusFilter" class="h-[30px] rounded-lg border border-line bg-white px-2 text-[11px] text-ink-soft outline-hidden">
+      <select v-model="statusFilter" class="input !h-8 !w-32 !py-1 text-xs">
         <option value="all">全部状态</option>
-<option value="PENDING">待审批</option>
-            <option value="ACTIVE">启用</option>
+        <option value="PENDING">待审批</option>
+        <option value="ACTIVE">启用</option>
         <option value="DISABLED">已禁用</option>
         <option value="LOCKED">已锁定</option>
       </select>
-      <span class="text-[9px] text-slate-400">点击行查看详情</span>
-      <span class="ml-auto text-[9.5px] text-slate-500">已选 {{ selectedIds.length }} 项</span>
+      <span class="ml-auto text-xs text-slate-500">已选 {{ selectedIds.length }} 项</span>
       <button v-if="canPlatform('user:write')" class="btn btn-xs" :disabled="!selectedIds.length || saving" @click="bulkDisable">批量禁用</button>
     </div>
 
     <div class="overflow-x-auto">
-      <table class="min-w-[760px] w-full border-collapse text-left">
+      <table class="table-shell min-w-[760px]">
         <thead>
-          <tr class="border-b border-line-soft bg-[#fcfcfd] text-[8.5px] uppercase tracking-[0.1em] text-slate-400">
-            <th class="w-8 px-3 py-2.5">
+          <tr>
+            <th class="th w-8">
               <input
                 type="checkbox"
                 class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
@@ -533,24 +522,24 @@ onBeforeUnmount(() => {
                 @change="toggleAll"
               />
             </th>
-            <th class="px-3 py-2.5">用户</th>
-<th class="px-3 py-2.5">角色</th>
-            <th class="px-3 py-2.5 max-xl:hidden">领域 / 项目</th>
-            <th class="px-3 py-2.5">状态</th>
-            <th class="px-3 py-2.5 max-lg:hidden">最近登录</th>
-            <th class="px-3 py-2.5 max-xl:hidden">创建时间</th>
-            <th class="w-14 px-3 py-2.5">操作</th>
+            <th class="th">用户</th>
+            <th class="th">角色</th>
+            <th class="th max-xl:hidden">领域 / 项目</th>
+            <th class="th">状态</th>
+            <th class="th max-lg:hidden">最近登录</th>
+            <th class="th max-xl:hidden">创建时间</th>
+            <th class="th w-16">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr
             v-for="user in users"
             :key="user.id"
-            class="cursor-pointer border-b border-line-soft transition last:border-0 hover:bg-[#fafaff]"
+            class="cursor-pointer"
             :class="selected?.id === user.id ? 'bg-[#f7f7ff] shadow-[inset_2px_0_0_#4f46e5]' : ''"
             @click="openUser(user)"
           >
-            <td class="px-3 py-2.5" @click.stop>
+            <td class="td" @click.stop>
               <input
                 type="checkbox"
                 class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
@@ -558,22 +547,22 @@ onBeforeUnmount(() => {
                 @change="toggleSelect(user.id)"
               />
             </td>
-            <td class="px-3 py-2.5">
-              <div class="flex items-center gap-2">
-                <span class="grid h-7 w-7 place-items-center rounded-lg bg-indigo-50 text-[10px] font-bold text-indigo-700">
+            <td class="td">
+              <div class="flex items-center gap-2.5">
+                <span class="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-indigo-50 text-xs font-bold text-indigo-700">
                   {{ user.display_name.slice(0, 1) }}
                 </span>
-                <span>
-                  <span class="block text-[11px] font-semibold text-ink">{{ user.display_name }}</span>
-                  <span class="block text-[9px] text-slate-400">{{ user.username }}</span>
+                <span class="min-w-0">
+                  <span class="block truncate text-xs font-semibold text-ink">{{ user.display_name }}</span>
+                  <span class="block truncate text-[11px] text-slate-400">{{ user.username }}</span>
                 </span>
               </div>
             </td>
-            <td class="px-3 py-2.5">
+            <td class="td">
               <span
                 v-for="role in user.roles.slice(0, 1)"
                 :key="role.id"
-                class="inline-flex items-center rounded-full border px-2 py-0.5 text-[9px] font-semibold"
+                class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium"
                 :class="{
                   'border-indigo-200 bg-indigo-50 text-indigo-700': roleTone(role.code) === 'indigo',
                   'border-violet-200 bg-violet-50 text-violet-700': roleTone(role.code) === 'violet',
@@ -584,23 +573,23 @@ onBeforeUnmount(() => {
               >
                 {{ role.name }}
               </span>
-              <span v-if="user.roles.length > 1" class="ml-1 text-[9px] text-slate-400">+{{ user.roles.length - 1 }}</span>
+              <span v-if="user.roles.length > 1" class="ml-1 text-[11px] text-slate-400">+{{ user.roles.length - 1 }}</span>
             </td>
-<td class="px-3 py-2.5 text-[9.5px] text-slate-500 max-xl:hidden">{{ user.domain_count ?? 0 }} 域 · {{ user.project_count ?? 0 }} 项目</td>
-            <td class="px-3 py-2.5">
-              <span class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[9px] font-semibold" :class="statusTone(user.status)">
+            <td class="td text-xs text-slate-500 max-xl:hidden">{{ user.domain_count ?? 0 }} 域 · {{ user.project_count ?? 0 }} 项目</td>
+            <td class="td">
+              <span class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="statusTone(user.status)">
                 <span class="h-1.5 w-1.5 rounded-full bg-current" />
                 {{ statusLabel(user.status) }}
               </span>
             </td>
-            <td class="px-3 py-2.5 text-[9.5px] text-slate-500 max-lg:hidden">{{ dateLabel(user.last_login_at) }}</td>
-            <td class="px-3 py-2.5 text-[9.5px] text-slate-500 max-xl:hidden">{{ dayLabel(user.created_at) }}</td>
-            <td class="px-3 py-2.5" @click.stop>
+            <td class="td text-xs text-slate-500 max-lg:hidden">{{ dateLabel(user.last_login_at) }}</td>
+            <td class="td text-xs text-slate-500 max-xl:hidden">{{ dayLabel(user.created_at) }}</td>
+            <td class="td" @click.stop>
               <button class="btn btn-xs btn-ghost" @click="openUser(user)">详情</button>
             </td>
           </tr>
           <tr v-if="!users.length">
-<td colspan="8" class="px-3 py-12 text-center text-[11px] text-slate-400">
+            <td colspan="8" class="px-3 py-12 text-center text-xs text-slate-400">
               {{ loading ? '加载中…' : '暂无用户' }}
             </td>
           </tr>
@@ -608,12 +597,12 @@ onBeforeUnmount(() => {
       </table>
     </div>
 
-    <div class="flex items-center justify-between gap-3 border-t border-line-soft px-3 py-2.5 text-[9px] text-slate-400">
+    <div class="flex items-center justify-between gap-3 border-t border-line-soft px-4 py-3 text-xs text-slate-500">
       <span>共 {{ total }} 个账号</span>
-      <div class="flex items-center gap-1">
-        <button class="btn btn-xs" :disabled="page <= 1" @click="page -= 1">‹</button>
-        <span class="px-1 text-slate-500">{{ page }} / {{ pageCount }}</span>
-        <button class="btn btn-xs" :disabled="page >= pageCount" @click="page += 1">›</button>
+      <div class="flex items-center gap-1.5">
+        <button class="btn btn-xs" :disabled="page <= 1" @click="page -= 1">上一页</button>
+        <span class="px-1 text-slate-600">{{ page }} / {{ pageCount }}</span>
+        <button class="btn btn-xs" :disabled="page >= pageCount" @click="page += 1">下一页</button>
       </div>
     </div>
   </div>

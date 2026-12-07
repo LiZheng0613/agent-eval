@@ -83,8 +83,63 @@ def test_time_and_uuid_globals() -> None:
     assert re.fullmatch(r"\d{4}", year)
     assert missing == []
 
+    today_val, missing = render_text("{{ today('%Y-%m-%d') }}", {})
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", today_val)
+    assert missing == []
+
+    yesterday, missing = render_text("{{ date_offset(-1, '%Y-%m-%d') }}", {})
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", yesterday)
+    assert yesterday != today_val
+    assert missing == []
+
+    prev_month, missing = render_text("{{ month_offset(-1, '%Y%m') }}", {})
+    assert re.fullmatch(r"\d{6}", prev_month)
+    assert missing == []
+
+    ts_s, missing = render_text("{{ timestamp() }}", {})
+    assert ts_s.isdigit() and int(ts_s) > 1_700_000_000
+    assert missing == []
+
+    ts_ms, missing = render_text("{{ timestamp_ms() }}", {})
+    assert ts_ms.isdigit() and int(ts_ms) > 1_700_000_000_000
+    assert missing == []
+
     value, missing = render_text("{{ uuid() }}", {})
     assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value)
+    assert missing == []
+
+    hex_val, missing = render_text("{{ uuid_hex() }}", {})
+    assert re.fullmatch(r"[0-9a-f]{32}", hex_val)
+    assert missing == []
+
+    rand_num, missing = render_text("{{ random_int(10, 20) }}", {})
+    assert 10 <= int(rand_num) <= 20
+    assert missing == []
+
+    rand_text, missing = render_text("{{ random_str(12) }}", {})
+    assert re.fullmatch(r"[A-Za-z0-9]{12}", rand_text)
+    assert missing == []
+
+
+def test_extended_crypto_and_json_filters() -> None:
+    assert render_text("{{ v | sha1 }}", {"v": "abc"}) == (
+        "a9993e364706816aba3e25717850c26c9cd0d89d",
+        [],
+    )
+    sig, missing = render_text("{{ payload | hmac_sha256(secret) }}", {"payload": "hello", "secret": "key"})
+    assert sig == "9307b3b915efb5171ff14d8cb55fbcc798c6c0ef1456d66ded1a6aa723a58b7b"
+    assert missing == []
+
+    sig_b64, missing = render_text("{{ payload | hmac_sha256_b64(secret) }}", {"payload": "hello", "secret": "key"})
+    assert len(sig_b64) == 44 and sig_b64.endswith("=")
+    assert missing == []
+
+    encoded, missing = render_text("{{ obj | json_encode }}", {"obj": {"城市": "北京"}})
+    assert encoded == '{"城市": "北京"}'
+    assert missing == []
+
+    decoded, missing = render_text("{{ (raw | json_decode).city }}", {"raw": '{"city":"SH"}'})
+    assert decoded == "SH"
     assert missing == []
 
 

@@ -73,6 +73,7 @@ from agent_eval.services.adapter.target_api import (
     TargetApiAdapter,
     _sanitize_headers,
     basic_auth_header,
+    build_runtime_extra_variables,
     now_iso,
 )
 from agent_eval.services.capability.placeholders import redact_secrets
@@ -809,7 +810,29 @@ async def request_publish_environment(
 # ---------------------------------------------------------------------- #
 # 请求报文预览（接口配置页使用）
 # ---------------------------------------------------------------------- #
-_RUNTIME_VARIABLES = {"query", "session_id", "history", "history_text", "turn", "timestamp_iso"}
+_CORE_RUNTIME_VARIABLES = {
+    "query",
+    "session_id",
+    "history",
+    "history_text",
+    "turn",
+    "timestamp_iso",
+}
+_EXTENDED_RUNTIME_VARIABLES = {
+    "timestamp_s",
+    "timestamp_ms",
+    "date",
+    "datetime",
+    "request_id",
+    "request_id_hex",
+    "env_code",
+    "env_name",
+    "history_count",
+    "is_first_turn",
+    "prev_query",
+    "prev_answer",
+}
+_RUNTIME_VARIABLES = _CORE_RUNTIME_VARIABLES | _EXTENDED_RUNTIME_VARIABLES
 
 
 def _prehook_variables(ctx: EnvContext) -> list[str]:
@@ -859,7 +882,7 @@ def _variable_origins(
     for name in names:
         if name == "session_id":
             origins[name] = "SESSION"
-        elif name in _RUNTIME_VARIABLES:
+        elif name in _CORE_RUNTIME_VARIABLES:
             origins[name] = "RUNTIME"
         elif name in case_vars:
             origins[name] = "CASE"
@@ -867,6 +890,8 @@ def _variable_origins(
             origins[name] = "PREHOOK"
         elif name in ctx.variables:
             origins[name] = "ENV"
+        elif name in _EXTENDED_RUNTIME_VARIABLES:
+            origins[name] = "RUNTIME"
         else:
             origins[name] = "MISSING"
     return origins
@@ -881,7 +906,8 @@ def _render_preview_request(
     mask_keys: set[str] | None = None,
 ) -> tuple[dict[str, Any], Any, list[str], list[str]]:
     """用环境模板 + 用例变量渲染一次请求（不发起真实前置接口）。"""
-    variables: dict[str, Any] = dict(ctx.variables)
+    variables: dict[str, Any] = build_runtime_extra_variables(env=ctx, history=[], turn=1)
+    variables.update(ctx.variables)
     if mask_keys:
         for key in mask_keys:
             if key in variables and isinstance(variables[key], str):

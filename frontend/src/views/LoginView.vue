@@ -199,7 +199,7 @@ async function submitRegister(): Promise<void> {
                 class="input"
                 type="password"
                 autocomplete="current-password"
-                placeholder="••••••••"
+                placeholder="请输入密码"
                 :disabled="auth.loading"
               />
             </div>

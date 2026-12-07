@@ -513,9 +513,9 @@ async function confirmImport(): Promise<void> {
   }
 }
 
-async function exportCases(): Promise<void> {
+async function exportCases(format: 'json' | 'xlsx' = 'json'): Promise<void> {
   try {
-    await api.cases.export('json', {
+    await api.cases.export(format, {
       case_type: caseType.value || undefined,
       status: status.value || undefined,
       tag: tag.value.trim() || undefined,
@@ -523,7 +523,7 @@ async function exportCases(): Promise<void> {
       review_status: reviewStatus.value || undefined,
       keyword: keyword.value.trim() || undefined,
     })
-    toast.success('已导出当前筛选结果')
+    toast.success(`已导出当前筛选结果（${format.toUpperCase()}）`)
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -728,8 +728,9 @@ onMounted(() => {
         >
           晋级评审工作台
         </button>
-        <button v-if="canInProject('case:import')" class="btn-ghost" @click="triggerImport">导入 JSON</button>
-        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases">导出 JSON</button>
+        <button v-if="canInProject('case:import')" class="btn-ghost" @click="triggerImport">导入用例</button>
+        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases('json')">导出 JSON</button>
+        <button v-if="canInProject('case:export')" class="btn-ghost" @click="exportCases('xlsx')">导出 Excel</button>
         <button
           v-if="canInProject('task:create')"
           class="btn-ghost"
@@ -849,11 +850,11 @@ onMounted(() => {
               <th class="th">用例</th>
               <th class="th">关联配置</th>
               <th class="th">更新时间</th>
-              <th class="th sticky right-0 z-10 bg-white text-right">操作</th>
+              <th class="th sticky right-0 z-10 border-l border-line-soft bg-white text-right">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in cases" :key="item.id">
+            <tr v-for="item in cases" :key="item.id" class="group">
               <td class="td">
                 <input
                   type="checkbox"
@@ -942,7 +943,7 @@ onMounted(() => {
                 <p class="truncate">裁判：{{ item.judge_template_name || '—' }}</p>
               </td>
               <td class="td text-xs text-slate-500">{{ formatDateTime(item.updated_at) }}</td>
-              <td class="td sticky right-0 z-10 bg-white">
+              <td class="td sticky right-0 z-10 border-l border-line-soft bg-white group-hover:bg-slate-50/90">
                 <div class="flex flex-wrap justify-end gap-1">
                   <button class="btn-ghost btn-xs" @click="openDetail(item)">详情</button>
                   <button

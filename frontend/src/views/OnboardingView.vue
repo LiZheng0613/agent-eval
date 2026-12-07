@@ -6,6 +6,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ApiError } from '../api/client'
 import { onboardingApi } from '../api/onboarding'
+import PageHeader from '../components/PageHeader.vue'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import type {
@@ -184,18 +185,17 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="space-y-5">
+    <PageHeader
+      eyebrow="ONBOARDING · 项目与领域中心"
+      :title="zeroProject ? '欢迎加入，选择你的项目或业务域' : '加入 / 晋升 / 注册新项目'"
+      description="凭邀请码一键加入，或从下方目录申请加入、晋升与注册新业务域。"
+    />
+
     <section class="card p-5">
-      <p class="eyebrow">Onboarding</p>
-      <h1 class="mt-1 text-lg font-semibold text-ink">
-        {{ zeroProject ? '欢迎加入，先选择你的项目或业务域' : '加入 / 晋升 / 注册新项目' }}
-      </h1>
-      <p class="mt-1 text-xs leading-relaxed text-slate-500">
-        三条自助路径：凭邀请码一键加入；浏览目录申请加入项目 / 领域或申请角色晋升（多领域主管申请按域拆单，由各域负责人独立审批）；提交新业务域注册申请。
-      </p>
-      <div class="mt-4 flex flex-col gap-2 sm:flex-row">
+      <div class="flex flex-col gap-2.5 sm:flex-row">
         <input v-model="inviteCode" class="input sm:flex-1" placeholder="输入项目或领域邀请码" @keyup.enter="redeem" />
-        <button type="button" class="btn-primary" :disabled="busy || !inviteCode.trim()" @click="redeem">一键兑换</button>
+        <button type="button" class="btn-primary shrink-0" :disabled="busy || !inviteCode.trim()" @click="redeem">一键兑换</button>
       </div>
     </section>
 
@@ -203,46 +203,44 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
 
     <div v-else class="grid gap-6 xl:grid-cols-[1.2fr_1fr]">
       <section class="card p-5">
-        <h2 class="text-[13.5px] font-semibold text-ink">浏览目录并申请</h2>
-        <p class="mt-1 text-[10.5px] text-slate-500">目录仅公开名称 / 编码 / 阶段 / 人数 / 负责人展示名，不含任何个人信息。</p>
+        <h2 class="panel-title">浏览目录并申请</h2>
 
         <div class="mt-4">
-          <p class="label">申请加入 / 晋升项目（可多选；已是成员的项目将提交角色晋升申请）</p>
-          <div class="grid max-h-56 gap-1.5 overflow-y-auto sm:grid-cols-2">
+          <p class="label">申请加入 / 晋升项目</p>
+          <div class="grid max-h-56 gap-2 overflow-y-auto sm:grid-cols-2">
             <label
               v-for="item in projects"
               :key="item.id"
-              class="flex cursor-pointer items-center gap-2 rounded-lg border border-line-soft px-2.5 py-1.5 text-[11.5px] hover:bg-canvas"
+              class="flex min-w-0 cursor-pointer flex-wrap items-center gap-1.5 rounded-lg border border-line-soft px-2.5 py-2 text-xs hover:bg-canvas"
             >
-              <input type="checkbox" :checked="selectedProjects.includes(item.id)" :disabled="item.pending" @change="toggle(selectedProjects, item.id)" />
-              <span class="font-mono text-[9.5px] text-slate-500">{{ item.code }}</span>
-              <span class="flex-1 truncate text-ink-soft">{{ item.name }}</span>
-              <span class="rounded-full px-1.5 py-0.5 text-[9px] font-semibold" :class="item.stage === 'QA' ? 'bg-violet-50 text-violet-700' : 'bg-sky-50 text-sky-700'">{{ item.stage }}</span>
+              <input type="checkbox" class="shrink-0" :checked="selectedProjects.includes(item.id)" :disabled="item.pending" @change="toggle(selectedProjects, item.id)" />
+              <span class="min-w-0 flex-1 truncate font-medium text-ink-soft" :title="`${item.name} (${item.code})`">{{ item.name }}</span>
+              <span class="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold" :class="item.stage === 'QA' ? 'bg-violet-50 text-violet-700' : 'bg-sky-50 text-sky-700'">{{ item.stage }}</span>
               <!-- 已是成员的项目仍可勾选发起 UPGRADE（角色晋升）申请；仅待审批中禁止重复提交 -->
-              <span v-if="item.joined" class="text-[9px] text-emerald-600">已加入 · 可申请晋升</span>
-              <span v-else-if="item.pending" class="text-[9px] text-amber-600">待审批</span>
+              <span v-if="item.joined" class="shrink-0 text-[10.5px] text-emerald-600">已加入 · 可晋升</span>
+              <span v-else-if="item.pending" class="shrink-0 text-[10.5px] text-amber-600">待审批</span>
             </label>
           </div>
-          <div class="mt-2 flex items-center gap-2">
-            <span class="text-[11px] text-slate-500">申请角色</span>
-            <select v-model="selectedProjectRole" class="input sm:max-w-xs">
+          <div class="mt-2.5 flex items-center gap-2">
+            <span class="shrink-0 text-xs text-slate-500">申请角色</span>
+            <select v-model="selectedProjectRole" class="input !w-52 !py-1.5 text-xs">
               <option v-for="role in roles.PROJECT" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
           </div>
         </div>
 
         <div class="mt-4">
-          <p class="label">申请业务域角色（多领域主管申请：按域拆单）</p>
-          <div class="grid gap-1.5 sm:grid-cols-2">
+          <p class="label">申请业务域角色</p>
+          <div class="grid gap-2 sm:grid-cols-2">
             <label
               v-for="item in domains"
               :key="item.id"
-              class="flex cursor-pointer items-center gap-2 rounded-lg border border-line-soft px-2.5 py-1.5 text-[11.5px] hover:bg-canvas"
+              class="flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-line-soft px-2.5 py-2 text-xs hover:bg-canvas"
             >
-              <input type="checkbox" :checked="selectedDomains.includes(item.id)" @change="toggle(selectedDomains, item.id)" />
-              <span class="flex-1 truncate text-ink-soft">{{ item.name }}</span>
-              <span class="font-mono text-[9.5px] text-slate-500">{{ item.code }}</span>
-              <span class="text-[9px] text-slate-400">{{ item.member_count }} 人</span>
+              <input type="checkbox" class="shrink-0" :checked="selectedDomains.includes(item.id)" @change="toggle(selectedDomains, item.id)" />
+              <span class="min-w-0 flex-1 truncate text-ink-soft">{{ item.name }}</span>
+              <span class="shrink-0 font-mono text-[11px] text-slate-500">{{ item.code }}</span>
+              <span class="shrink-0 text-[11px] text-slate-400">{{ item.member_count }} 人</span>
             </label>
           </div>
           <div class="mt-2 flex items-center gap-2">

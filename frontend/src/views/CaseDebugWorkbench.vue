@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import EmptyState from '../components/EmptyState.vue'
@@ -17,6 +17,7 @@ import type {
 import { buildDebugSnapshotOverride } from '../utils/caseDebug'
 import { errorMessage } from '../utils/errors'
 import { formatMs, formatScore, sourceLabel, statusLabel } from '../utils/format'
+import { useBreadcrumbStore } from '../stores/breadcrumb'
 import { useDebugStore } from '../stores/debug'
 import { useToastStore } from '../stores/toast'
 import { usePermissions } from '../composables/usePermissions'
@@ -48,14 +49,27 @@ const SELF_CHECK_STATUS_META: Record<string, { label: string; className: string 
 const route = useRoute()
 const router = useRouter()
 const { canInProject } = usePermissions()
+const breadcrumbStore = useBreadcrumbStore()
 const toast = useToastStore()
 const debugStore = useDebugStore()
 
-// KeepAlive 保活期间若跳转到 /tasks/:id 或 /cases/:id 等其他带 :id 的路由，
-// 必须限定仅在 case-debug 路由下解析参数，防止后台误清空草稿并乱发请求。
 const caseId = computed(() =>
   route.name === 'case-debug' ? Number(route.params.id) : Number.NaN,
 )
+
+function syncWorkbenchBreadcrumb(): void {
+  const targetId = item.value?.id ?? (Number.isFinite(caseId.value) ? caseId.value : null)
+  if (!targetId) return
+  breadcrumbStore.set([
+    { label: '用例资产', to: '/cases' },
+    { label: item.value?.code || `用例 #${targetId}`, to: `/cases/${targetId}` },
+    { label: '调试工作台' },
+  ])
+}
+
+onActivated(syncWorkbenchBreadcrumb)
+onDeactivated(() => breadcrumbStore.clear())
+onBeforeUnmount(() => breadcrumbStore.clear())
 
 const item = ref<TestCase | null>(null)
 const environments = ref<Environment[]>([])
@@ -175,6 +189,7 @@ async function loadAll(): Promise<void> {
     ])
     if (seq !== loadSeq) return
     item.value = caseData
+    syncWorkbenchBreadcrumb()
     environments.value = envPage.items
     templates.value = templatePage.items
     models.value = modelPage.items
@@ -389,6 +404,7 @@ function openTrace(executionId: number, tab?: 'selfcheck'): void {
   // 工作台由 AppShell 的 KeepAlive 缓存，返回后草稿、试运行结果与展开状态都还在。
   void router.push({
     name: 'trace',
+    params: { id: String(executionId) },
     query: { execution: String(executionId), from: 'workbench', ...(tab ? { tab } : {}) },
   })
 }
@@ -484,8 +500,8 @@ watch(
     </div>
 
     <template v-else>
-      <div class="relative min-h-0 flex-1">
-        <div class="h-full overflow-y-auto pr-1 pb-40 xl:pb-28">
+      <div class="flex min-h-0 flex-1 flex-col gap-3">
+        <div class="min-h-0 flex-1 overflow-y-auto pr-1 pb-2">
           <div class="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
             <!-- 编辑区：所有分区常驻展开，不再折叠 -->
             <section class="card overflow-hidden">
@@ -708,7 +724,7 @@ watch(
                         <p class="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
                           事实判定 · {{ factSummary(run.detail) }}
                         </p>
-                        <div class="overflow-hidden rounded-xl border border-line-soft">
+                        <div class="overflow-x-auto rounded-xl border border-line-soft">
                           <table class="table-shell">
                             <thead>
                               <tr>
@@ -770,7 +786,7 @@ watch(
                   <EmptyState
                     compact
                     title="还没有试运行结果"
-                    description="修改左侧内容后点击「试运行（不保存）」，结果会显示在这里，不生成版本、不影响评审状态。"
+                    description="修改左侧表单后点击下方「试运行（不保存）」查看实时判分。"
                   />
                 </div>
               </section>
@@ -820,12 +836,12 @@ watch(
           </div>
         </div>
 
-        <!-- 浮窗操作栏：环境、自检开关、保存与试运行都在这里 -->
+        <!-- 固定底栏：独立占位不再遮挡上方表单与浮窗气泡 -->
         <div
-          class="absolute inset-x-3 bottom-4 z-20 rounded-[20px] border border-line bg-white/95 p-3 shadow-tile-lift backdrop-blur"
+          class="shrink-0 rounded-[20px] border border-line bg-white/95 p-3 shadow-tile backdrop-blur"
         >
           <div class="flex flex-wrap items-center gap-2.5">
-            <div class="flex items-center gap-1.5 text-[11px] text-slate-600">
+            <div class="flex items-center gap-1.5 text-xs text-slate-600">
               <span
                 class="h-1.5 w-1.5 rounded-full"
                 :class="dirtyCount ? 'bg-amber-500' : 'bg-emerald-500'"
@@ -834,11 +850,11 @@ watch(
               {{ dirtyCount ? `${dirtyCount} 处未保存修改` : '与已保存版本一致' }}
             </div>
 
-            <label class="flex items-center gap-1.5 text-[11px] text-slate-500">
+            <label class="flex items-center gap-1.5 text-xs text-slate-500">
               执行环境
               <select
                 v-model="environmentId"
-                class="input !h-8 !w-[180px] !py-0 text-[11px] leading-8"
+                class="input !h-8 !w-[180px] !py-0 text-xs leading-8"
                 :title="selectedEnvironment?.name ?? '未绑定环境'"
               >
                 <option :value="null">未绑定</option>
@@ -854,12 +870,12 @@ watch(
             </label>
 
             <template v-if="qaDebugTargets.length">
-              <label class="flex items-center gap-1.5 text-[11px] text-slate-500">
-                [同域 QA · 仅单条调试]
+              <label class="flex items-center gap-1.5 text-xs text-slate-500">
+                QA 借用调试
                 <select
                   v-model="qaProxyEnvId"
-                  class="input !h-8 !w-[180px] !py-0 text-[11px] leading-8"
-                  :title="selectedQaTarget?.name ?? '选择开启了 allow_dev_debug 的 QA 共享环境'"
+                  class="input !h-8 !w-[180px] !py-0 text-xs leading-8"
+                  :title="selectedQaTarget?.name ?? '选择已开放借用调测的 QA 共享环境'"
                 >
                   <option :value="null">未选择</option>
                   <option v-for="target in qaDebugTargets" :key="target.id" :value="target.id" :title="target.name">
@@ -871,25 +887,25 @@ watch(
                 type="button"
                 class="btn btn-xs"
                 :disabled="!qaProxyEnvId || qaProxyRunning || !item"
-                :title="qaDebugTargets.length ? '由服务端受控代发单条请求，响应脱敏，记录归属 DEV；严禁用于批量任务' : '同域 QA 暂无开启 allow_dev_debug 的共享环境'"
+                title="受控代发单条调试请求并自动脱敏响应"
                 @click="runQaProxyDebug"
               >
                 {{ qaProxyRunning ? '代理调试中…' : '单条代理调试' }}
               </button>
             </template>
-            <div v-else-if="workspace.currentProject?.stage === 'DEV'" class="text-[10px] text-slate-400" title="测试主管在 QA 共享环境开启 allow_dev_debug 后此处可选">
-              同域 QA 调试代理：暂无可用环境
+            <div v-else-if="workspace.currentProject?.stage === 'DEV'" class="text-[11px] text-slate-400" title="QA 共享环境开启「允许开发借用调测」后可选">
+              QA 借用环境：暂无
             </div>
 
             <div class="flex h-8 items-center gap-2 rounded-xl border border-line bg-white px-2.5">
-              <span class="text-[11px] text-slate-700">失败追问自检调试</span>
+              <span class="text-xs text-slate-700">失败追问自检</span>
               <button
                 type="button"
                 role="switch"
                 :aria-checked="selfCheck"
                 class="relative h-4 w-7 rounded-full transition"
                 :class="selfCheck ? 'bg-brand' : 'bg-slate-300'"
-                title="LLM 裁决失败时，在同一会话追问 Agent 自检原因（多一轮 Agent 调用）"
+                title="裁决失败时在同一会话追问 Agent 自检原因"
                 @click="selfCheck = !selfCheck"
               >
                 <span
@@ -923,7 +939,7 @@ watch(
                   running
                     ? '试运行中…'
                     : selfCheck
-                      ? '▶ 失败追问自检调试（不保存）'
+                      ? '▶ 失败追问自检（不保存）'
                       : '▶ 试运行（不保存）'
                 }}
               </button>

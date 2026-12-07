@@ -7,6 +7,8 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { workspaceApi } from '../api'
 import { ApiError } from '../api/client'
 import { candidateLabel, onboardingApi } from '../api/onboarding'
+import HelpTip from '../components/HelpTip.vue'
+import PageHeader from '../components/PageHeader.vue'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { InviteItem, JoinRequestItem, MemberCandidate, ProjectMemberList, ProjectTokenItem, WorkspaceRole } from '../types'
@@ -232,176 +234,189 @@ async function revokeToken(token: ProjectTokenItem): Promise<void> {
   }
 }
 
+function joinStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    PENDING: '待审批',
+    APPROVED: '已通过',
+    REJECTED: '已拒绝',
+    CANCELLED: '已撤销',
+  }
+  return labels[status] ?? status
+}
+
 onMounted(load)
 </script>
 
 <template>
   <section class="space-y-5">
-    <header class="flex flex-wrap items-end justify-between gap-3">
-      <div>
-        <h1 class="text-[22px] font-semibold tracking-[-0.02em] text-ink">项目设置</h1>
-        <p class="mt-1 text-[12px] text-slate-500">{{ project?.name }}（{{ project?.code }}）· {{ project?.stage }}</p>
-      </div>
-      <div class="flex gap-1 rounded-xl bg-canvas p-1 text-[12px] font-medium">
-        <button
-          v-for="item in tabs.filter((t) => t.visible)"
-          :key="item.key"
-          type="button"
-          class="flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition"
-          :class="tab === item.key ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
-          @click="tab = item.key"
-        >
-          {{ item.label }}
-          <span v-if="item.badge" class="rounded-full bg-rose-500 px-1.5 text-[9px] font-bold leading-none text-white">{{ item.badge }}</span>
-        </button>
-      </div>
-    </header>
+    <PageHeader
+      eyebrow="PROJECT · 项目设置"
+      title="项目设置"
+      :description="`${project?.name ?? ''}（${project?.code ?? ''}）· ${project?.stage ?? ''}`"
+    />
+
+    <div class="inline-flex flex-wrap items-center gap-1 rounded-tile border border-line bg-white p-1 shadow-tile">
+      <button
+        v-for="item in tabs.filter((t) => t.visible)"
+        :key="item.key"
+        type="button"
+        class="tab-btn flex items-center gap-1.5"
+        :class="{ 'tab-btn-active': tab === item.key }"
+        @click="tab = item.key"
+      >
+        {{ item.label }}
+        <span v-if="item.badge" class="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">{{ item.badge }}</span>
+      </button>
+    </div>
 
     <!-- 成员：直属 / 域继承分区 + 远程搜索 + 行内改角色 -->
     <div v-if="tab === 'members'" class="grid gap-5 xl:grid-cols-2">
-      <div class="rounded-tile border border-line bg-white p-5 shadow-rail">
-        <h2 class="text-[14px] font-semibold text-ink">直属成员</h2>
+      <div class="card p-5">
+        <h2 class="panel-title">直属成员</h2>
         <div v-if="canMembers" class="mt-3 flex flex-wrap items-end gap-2">
-          <label class="text-[12px] text-slate-600">
-            远程搜索用户（邮箱脱敏）
-            <input v-model="memberKeyword" class="input mt-1 w-56" placeholder="用户名 / 显示名 / 邮箱" @keyup.enter="searchCandidates" />
+          <label class="text-xs text-slate-600">
+            搜索用户
+            <input v-model="memberKeyword" class="input mt-1 !w-56" placeholder="用户名 / 显示名 / 邮箱" @keyup.enter="searchCandidates" />
           </label>
-          <label class="text-[12px] text-slate-600">
+          <label class="text-xs text-slate-600">
             项目角色
-            <select v-model="addRoleId" class="input mt-1 w-40">
+            <select v-model="addRoleId" class="input mt-1 !w-40">
               <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
           </label>
-          <button class="btn btn-sm" @click="searchCandidates">搜索</button>
+          <button class="btn btn-xs h-9 px-3" @click="searchCandidates">搜索</button>
         </div>
-        <div v-if="candidates.length" class="mt-2 grid gap-1 sm:grid-cols-2">
-          <button v-for="c in candidates" :key="c.id" type="button" class="flex items-center justify-between rounded-lg border border-line-soft px-2.5 py-1.5 text-left text-[11.5px] hover:bg-canvas" @click="addMember(c.id)">
-            <span>{{ candidateLabel(c) }}</span><span class="text-brand">加入</span>
+        <div v-if="candidates.length" class="mt-2.5 grid gap-1.5 sm:grid-cols-2">
+          <button v-for="c in candidates" :key="c.id" type="button" class="flex items-center justify-between gap-2 rounded-lg border border-line-soft px-2.5 py-1.5 text-left text-xs hover:bg-canvas" @click="addMember(c.id)">
+            <span class="truncate">{{ candidateLabel(c) }}</span><span class="shrink-0 font-medium text-brand">加入</span>
           </button>
         </div>
-        <ul class="mt-4 divide-y divide-line-soft text-[12px]">
-          <li v-for="member in memberList.direct_members" :key="member.id" class="flex items-center justify-between py-2">
-            <span><strong class="text-ink">{{ member.display_name }}</strong><span class="ml-2 text-slate-500">@{{ member.username }}</span></span>
-            <span class="flex items-center gap-2">
-              <select v-if="canMembers" class="input sm:max-w-[150px]" :value="member.role_id" @change="changeRole(member.id, Number(($event.target as HTMLSelectElement).value))">
-                <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
-              </select>
-              <span v-else class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">{{ member.role_name }}</span>
-              <button v-if="canMembers" class="text-[11px] text-rose-600 hover:underline" @click="removeMember(member.id)">移除</button>
+        <ul class="mt-4 divide-y divide-line-soft text-xs">
+          <li v-for="member in memberList.direct_members" :key="member.id" class="flex items-center justify-between gap-3 py-2.5">
+            <span class="min-w-0 truncate"><strong class="text-ink">{{ member.display_name }}</strong><span class="ml-2 text-slate-500">@{{ member.username }}</span></span>
+            <span class="flex shrink-0 items-center gap-2.5">
+              <div v-if="canMembers" class="w-[150px] shrink-0">
+                <select v-if="canMembers" class="input sm:max-w-[150px]" :value="member.role_id" @change="changeRole(member.id, Number(($event.target as HTMLSelectElement).value))">
+                  <option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option>
+                </select>
+              </div>
+              <span v-else class="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">{{ member.role_name }}</span>
+              <button v-if="canMembers" class="shrink-0 whitespace-nowrap text-xs font-medium text-rose-600 hover:underline" @click="removeMember(member.id)">移除</button>
             </span>
           </li>
-          <li v-if="!loading && memberList.direct_members.length === 0" class="py-3 text-slate-500">暂无直属成员</li>
+          <li v-if="!loading && memberList.direct_members.length === 0" class="py-4 text-slate-500">暂无直属成员</li>
         </ul>
       </div>
 
-      <div class="rounded-tile border border-line bg-white p-5 shadow-rail">
-        <h2 class="text-[14px] font-semibold text-ink">域继承主管</h2>
-        <p class="mt-1 text-[10.5px] text-slate-500">由业务域角色（如测试主管 / 开发主管 / 领域负责人）按 DEV / QA 阶段派生，只读展示，需在「多项目总览 → 领域成员」中调整。</p>
-        <ul class="mt-4 divide-y divide-line-soft text-[12px]">
-          <li v-for="member in memberList.inherited_members" :key="member.id" class="flex items-center justify-between py-2">
-            <span><strong class="text-ink">{{ member.display_name }}</strong><span class="ml-2 text-slate-500">@{{ member.username }}</span></span>
-            <span class="flex items-center gap-2">
-              <span class="rounded-full bg-violet-50 px-2 py-0.5 text-[10px] text-violet-700">{{ member.role_name }}</span>
-              <span class="text-[10px] text-slate-400">来自 {{ member.inherited_from.domain_role_name }}</span>
+      <div class="card p-5">
+        <div class="flex items-center gap-1.5">
+          <h2 class="panel-title">域继承主管</h2>
+          <HelpTip text="由业务域角色（如测试主管 / 开发主管 / 领域负责人）按 DEV / QA 阶段自动派生，只读展示；如需调整请前往「多项目总览 → 领域成员」。" />
+        </div>
+        <ul class="mt-4 divide-y divide-line-soft text-xs">
+          <li v-for="member in memberList.inherited_members" :key="member.id" class="flex items-center justify-between gap-2 py-2.5">
+            <span class="min-w-0 truncate"><strong class="text-ink">{{ member.display_name }}</strong><span class="ml-2 text-slate-500">@{{ member.username }}</span></span>
+            <span class="flex shrink-0 items-center gap-2">
+              <span class="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700">{{ member.role_name }}</span>
+              <span class="text-[11px] text-slate-500">来自 {{ member.inherited_from.domain_role_name }}</span>
             </span>
           </li>
-          <li v-if="memberList.inherited_members.length === 0" class="py-3 text-slate-500">暂无域继承成员</li>
+          <li v-if="memberList.inherited_members.length === 0" class="py-4 text-slate-500">暂无域继承成员</li>
         </ul>
       </div>
     </div>
 
     <!-- 入组与升级审批 -->
-    <div v-else-if="tab === 'approvals'" class="rounded-tile border border-line bg-white p-5 shadow-rail">
-      <h2 class="text-[14px] font-semibold text-ink">入组与升级审批</h2>
-      <div v-if="!joinRequests.length" class="py-6 text-center text-[12px] text-slate-400">暂无申请</div>
-      <ul v-else class="mt-3 divide-y divide-line-soft text-[12px]">
-        <li v-for="item in joinRequests" :key="item.id" class="flex flex-wrap items-center gap-2 py-2">
+    <div v-else-if="tab === 'approvals'" class="card p-5">
+      <h2 class="panel-title">入组与升级审批</h2>
+      <div v-if="!joinRequests.length" class="py-8 text-center text-xs text-slate-400">暂无申请</div>
+      <ul v-else class="mt-3 divide-y divide-line-soft text-xs">
+        <li v-for="item in joinRequests" :key="item.id" class="flex flex-wrap items-center gap-2.5 py-2.5">
           <strong class="text-ink">{{ item.display_name ?? item.username }}</strong>
           <span class="text-slate-500">{{ item.request_kind === 'UPGRADE' ? '申请晋升为' : '申请加入为' }}</span>
-          <select v-if="item.status === 'PENDING'" v-model="item.approved_role_id" class="input sm:max-w-[160px]">
+          <select v-if="item.status === 'PENDING'" v-model="item.approved_role_id" class="input !w-40 !py-1.5 text-xs">
             <option v-for="role in roles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
-          <span v-else>{{ item.requested_role_code }}</span>
+          <span v-else class="tag">{{ item.requested_role_code }}</span>
           <span class="flex-1" />
-          <span class="rounded-full px-2 py-0.5 text-[10px]" :class="item.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : item.status === 'APPROVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'">{{ item.status }}</span>
+          <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="item.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : item.status === 'APPROVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'">{{ joinStatusLabel(item.status) }}</span>
           <template v-if="item.status === 'PENDING'">
-            <button class="text-[11px] text-emerald-600 hover:underline" @click="reviewJoin(item, 'approve')">通过</button>
-            <button class="text-[11px] text-rose-600 hover:underline" @click="reviewJoin(item, 'reject')">拒绝</button>
+            <button class="btn-ghost btn-xs text-emerald-700" @click="reviewJoin(item, 'approve')">通过</button>
+            <button class="btn-danger btn-xs" @click="reviewJoin(item, 'reject')">拒绝</button>
           </template>
         </li>
       </ul>
     </div>
 
     <!-- 邀请码 -->
-    <div v-else-if="tab === 'invites'" class="rounded-tile border border-line bg-white p-5 shadow-rail">
-      <div class="flex flex-wrap items-end justify-between gap-2">
-        <h2 class="text-[14px] font-semibold text-ink">项目邀请码</h2>
-        <div class="flex items-end gap-2">
-          <select v-model="inviteRoleId" class="input w-40"><option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option></select>
-          <button class="btn btn-sm" @click="issueInvite">签发邀请码（10 次 / 7 天）</button>
+    <div v-else-if="tab === 'invites'" class="card p-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="panel-title">项目邀请码</h2>
+        <div class="flex items-center gap-2">
+          <select v-model="inviteRoleId" class="input !w-40 !py-1.5 text-xs"><option v-for="role in roles" :key="role.id" :value="role.id">{{ role.name }}</option></select>
+          <button class="btn-primary btn-xs" @click="issueInvite">签发邀请码（10 次 / 7 天）</button>
         </div>
       </div>
-      <p v-if="issuedInvite" class="mt-3 rounded-lg bg-emerald-50 px-3 py-2 font-mono text-[12px] text-emerald-700">邀请码：{{ issuedInvite.code }}（仅展示一次）</p>
-      <ul class="mt-4 divide-y divide-line-soft text-[12px]">
-        <li v-for="inv in invites" :key="inv.id" class="flex items-center gap-2 py-2">
+      <p v-if="issuedInvite" class="mt-3 rounded-lg bg-emerald-50 px-3 py-2 font-mono text-xs text-emerald-700">邀请码：{{ issuedInvite.code }}（仅展示一次）</p>
+      <ul class="mt-4 divide-y divide-line-soft text-xs">
+        <li v-for="inv in invites" :key="inv.id" class="flex items-center gap-3 py-2.5">
           <span class="font-mono text-slate-600">{{ inv.code_prefix }}…</span>
-          <span>{{ inv.role_code }}</span>
-          <span class="text-slate-500">{{ inv.used_count }} / {{ inv.max_uses }}</span>
+          <span class="tag">{{ inv.role_code }}</span>
+          <span class="text-slate-500">已用 {{ inv.used_count }} / {{ inv.max_uses }}</span>
           <span class="flex-1" />
           <span v-if="inv.revoked_at" class="text-slate-400">已吊销</span>
-          <button v-else class="text-[11px] text-rose-600 hover:underline" @click="revokeInvite(inv)">吊销</button>
+          <button v-else class="btn-danger btn-xs" @click="revokeInvite(inv)">吊销</button>
         </li>
-        <li v-if="invites.length === 0" class="py-3 text-slate-500">暂无邀请码</li>
+        <li v-if="invites.length === 0" class="py-4 text-slate-500">暂无邀请码</li>
       </ul>
     </div>
 
     <!-- 令牌 -->
-    <div v-else-if="tab === 'tokens'" class="rounded-tile border border-line bg-white p-5 shadow-rail">
-      <h2 class="text-[14px] font-semibold text-ink">项目 API Token</h2>
-      <p class="mt-1 text-[10.5px] text-slate-500">
-        {{ canTokensManage ? '你可管理本项目全员令牌。' : '仅可签发与吊销本人令牌（project:tokens:self）。' }}
-        平台 / 域治理 / 项目管理权限不可写入令牌。
-      </p>
+    <div v-else-if="tab === 'tokens'" class="card p-5">
+      <div class="flex items-center gap-1.5">
+        <h2 class="panel-title">项目 API 令牌</h2>
+        <HelpTip :text="`${canTokensManage ? '当前可管理本项目全部成员的令牌。' : '当前仅可签发与吊销本人令牌。'}平台与治理类管理权限不可写入 API 令牌。`" />
+      </div>
       <div v-if="canTokensSelf" class="mt-3 space-y-3">
-        <div class="flex flex-wrap items-end gap-2">
-          <label class="text-[12px] text-slate-600">名称<input v-model="tokenForm.name" class="input mt-1 w-52" placeholder="如 ci-pipeline" /></label>
-          <label class="text-[12px] text-slate-600">权限档位
-            <select v-model="tokenForm.tier" class="input mt-1 w-40" @change="applyTier"><option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">{{ tier.label }}</option></select>
+        <div class="flex flex-wrap items-end gap-2.5">
+          <label class="text-xs text-slate-600">名称<input v-model="tokenForm.name" class="input mt-1 !w-52" placeholder="如 ci-pipeline" /></label>
+          <label class="text-xs text-slate-600">权限档位
+            <select v-model="tokenForm.tier" class="input mt-1 !w-40" @change="applyTier"><option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">{{ tier.label }}</option></select>
           </label>
-          <button class="btn-primary btn-sm" :disabled="tokenForm.scopes.length === 0" @click="createToken">签发令牌</button>
+          <button class="btn-primary btn-xs h-9 px-3.5" :disabled="tokenForm.scopes.length === 0" @click="createToken">签发令牌</button>
         </div>
-        <details class="rounded-lg border border-line-soft px-3 py-2">
-          <summary class="cursor-pointer text-[11px] text-slate-600">细粒度权限（已选 {{ tokenForm.scopes.length }} 项，至少 1 项）</summary>
-          <div class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 md:grid-cols-3">
-            <label v-for="code in SCOPES" :key="code" class="flex items-center gap-2 text-[11px] text-slate-600">
+        <details class="rounded-xl border border-line-soft px-3.5 py-2.5">
+          <summary class="cursor-pointer text-xs text-slate-600">细粒度权限（已选 {{ tokenForm.scopes.length }} 项，至少 1 项）</summary>
+          <div class="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-1.5 md:grid-cols-3">
+            <label v-for="code in SCOPES" :key="code" class="flex items-center gap-2 text-xs text-slate-600">
               <input type="checkbox" :checked="tokenForm.scopes.includes(code)" @change="toggleScope(code)" />
-              <span class="font-mono">{{ code }}</span>
+              <span class="font-mono text-[11px]">{{ code }}</span>
             </label>
           </div>
         </details>
       </div>
-      <div v-if="issuedToken" class="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-900">
+      <div v-if="issuedToken" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
         明文令牌仅显示一次：<code class="break-all font-mono">{{ issuedToken }}</code>
       </div>
-      <ul class="mt-4 divide-y divide-line-soft text-[12px]">
-        <li v-for="token in tokens" :key="token.id" class="flex items-center justify-between py-2">
-          <span><strong class="text-ink">{{ token.name }}</strong><span class="ml-2 font-mono text-[11px] text-slate-500">{{ token.token_prefix }}…</span><span v-if="token.revoked_at" class="ml-2 text-[10px] text-rose-600">已吊销</span></span>
-          <button v-if="canTokensSelf && !token.revoked_at" class="text-[11px] text-rose-600 hover:underline" @click="revokeToken(token)">吊销</button>
+      <ul class="mt-4 divide-y divide-line-soft text-xs">
+        <li v-for="token in tokens" :key="token.id" class="flex items-center justify-between gap-3 py-2.5">
+          <span class="min-w-0 truncate"><strong class="text-ink">{{ token.name }}</strong><span class="ml-2 font-mono text-[11px] text-slate-500">{{ token.token_prefix }}…</span><span v-if="token.revoked_at" class="ml-2 text-[11px] text-rose-600">已吊销</span></span>
+          <button v-if="canTokensSelf && !token.revoked_at" class="btn-danger btn-xs shrink-0" @click="revokeToken(token)">吊销</button>
         </li>
-        <li v-if="!loading && tokens.length === 0" class="py-3 text-slate-500">暂无令牌</li>
+        <li v-if="!loading && tokens.length === 0" class="py-4 text-slate-500">暂无令牌</li>
       </ul>
     </div>
 
     <!-- 配额与留存 -->
-    <div v-else class="rounded-tile border border-line bg-white p-5 shadow-rail">
-      <h2 class="text-[14px] font-semibold text-ink">配额与留存</h2>
-      <div class="mt-4 grid gap-3 sm:grid-cols-2">
-        <label class="text-[12px] text-slate-600">最大并发<input v-model.number="configForm.max_concurrency" class="input mt-1" type="number" min="1" /></label>
-        <label class="text-[12px] text-slate-600">Trace 留存天数<input v-model.number="configForm.trace_retention_days" class="input mt-1" type="number" min="1" /></label>
-        <label class="text-[12px] text-slate-600">执行记录留存天数<input v-model.number="configForm.execution_retention_days" class="input mt-1" type="number" min="1" /></label>
-        <label class="text-[12px] text-slate-600">任务留存天数<input v-model.number="configForm.task_retention_days" class="input mt-1" type="number" min="1" /></label>
+    <div v-else class="card p-5">
+      <h2 class="panel-title">配额与留存</h2>
+      <div class="mt-4 grid max-w-2xl gap-4 sm:grid-cols-2">
+        <label class="text-xs text-slate-600">最大并发<input v-model.number="configForm.max_concurrency" class="input mt-1" type="number" min="1" /></label>
+        <label class="text-xs text-slate-600">Trace 留存天数<input v-model.number="configForm.trace_retention_days" class="input mt-1" type="number" min="1" /></label>
+        <label class="text-xs text-slate-600">执行记录留存天数<input v-model.number="configForm.execution_retention_days" class="input mt-1" type="number" min="1" /></label>
+        <label class="text-xs text-slate-600">任务留存天数<input v-model.number="configForm.task_retention_days" class="input mt-1" type="number" min="1" /></label>
       </div>
-      <button class="btn-primary btn-sm mt-4" :disabled="!canManage || saving" @click="saveConfig">保存配置</button>
+      <button class="btn-primary mt-5" :disabled="!canManage || saving" @click="saveConfig">保存配置</button>
     </div>
   </section>
 </template>

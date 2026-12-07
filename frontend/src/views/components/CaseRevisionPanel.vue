@@ -137,7 +137,7 @@ watch(
         </button>
       </div>
 
-      <div v-if="diff" class="overflow-hidden rounded-xl border border-slate-200">
+      <div v-if="diff" class="overflow-x-auto rounded-xl border border-slate-200">
         <div class="flex items-center justify-between border-b border-slate-200 bg-white px-3 py-2">
           <span class="text-xs text-slate-600">
             v{{ diff.from_version }} → v{{ diff.to_version }}，共 {{ diff.total }} 处变更

@@ -1,9 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api'
+import { onboardingApi } from '../../api/onboarding'
+import ActionMenu from '../../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../../components/ActionMenu.vue'
 import BaseModal from '../../components/BaseModal.vue'
 import EmptyState from '../../components/EmptyState.vue'
+import ScopeBadge from '../../components/ScopeBadge.vue'
+import ScopeSelect from '../../components/ScopeSelect.vue'
+import TemplateVariableTips from '../../components/TemplateVariableTips.vue'
+import {
+  buildTelemetryCollectorGroups,
+  insertTemplateSnippet,
+} from '../../utils/templateVariables'
 import type {
+  AssetImpact,
   AssetScope,
   TelemetryProvider,
   TelemetryProviderPayload,
@@ -11,9 +22,13 @@ import type {
 } from '../../types'
 import { usePermissions } from '../../composables/usePermissions'
 import { useConfirm } from '../../composables/useConfirm'
+import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
+import { useWorkspaceStore } from '../../stores/workspace'
 import { errorMessage } from '../../utils/errors'
 
+const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 const toast = useToastStore()
 const { canInProject } = usePermissions()
 const confirm = useConfirm()
@@ -23,10 +38,15 @@ const providerTypes = ref<TelemetryProviderType[]>([])
 const loading = ref(false)
 const saving = ref(false)
 const probingId = ref<number | null>(null)
+const draftProbing = ref(false)
+const draftProbeResult = ref<{ ok: boolean; message: string } | null>(null)
 const probeResult = ref<Record<number, { ok: boolean; message: string }>>({})
 const modalOpen = ref(false)
 const editing = ref<TelemetryProvider | null>(null)
 const clearAuthOnSave = ref(false)
+const impactOpen = ref(false)
+const impactTarget = ref<TelemetryProvider | null>(null)
+const impactData = ref<AssetImpact | null>(null)
 
 const form = reactive({
   code: '',
@@ -42,18 +62,18 @@ const form = reactive({
 })
 
 const canWrite = computed(() => canInProject('environment:write'))
-// P2-10：已保存底座探活需要读取库内凭据（environment:secret_read），无权限时禁用避免必弹 403。
 const canProbeProvider = computed(() => canInProject('environment:secret_read'))
-
-const scopeLabel: Record<string, string> = {
-  PLATFORM: '平台共享',
-  DOMAIN: '业务域共享',
-  STAGE: '阶段私有',
-}
+const canManageDomain = computed(
+  () => auth.isAdmin || Boolean(workspace.currentProject?.can_manage_domain) || canInProject('domain:asset_write'),
+)
 
 function pretty(value: unknown): string {
   if (value === null || value === undefined) return ''
   return JSON.stringify(value, null, 2)
+}
+
+function providerTypeName(code: string): string {
+  return providerTypes.value.find((item) => item.provider_type === code)?.display_name ?? code
 }
 
 async function load(): Promise<void> {
@@ -74,6 +94,7 @@ async function load(): Promise<void> {
 
 function openCreate(): void {
   editing.value = null
+  draftProbeResult.value = null
   Object.assign(form, {
     code: '',
     name: '',
@@ -92,6 +113,7 @@ function openCreate(): void {
 
 function openEdit(provider: TelemetryProvider): void {
   editing.value = provider
+  draftProbeResult.value = null
   Object.assign(form, {
     code: provider.code,
     name: provider.name,
@@ -122,17 +144,63 @@ function parseJson(text: string, label: string): Record<string, unknown> | null 
   }
 }
 
+async function probeDraft(): Promise<void> {
+  if (!form.base_url.trim()) {
+    toast.error('请先填写服务地址')
+    return
+  }
+  let authConfig: Record<string, unknown> | null = null
+  try {
+    authConfig = parseJson(form.auth_config, '鉴权配置')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+    return
+  }
+  draftProbing.value = true
+  draftProbeResult.value = null
+  try {
+    const result = await api.telemetryProviders.probe({
+      provider_type: form.provider_type,
+      base_url: form.base_url.trim(),
+      auth_config: authConfig,
+    })
+    draftProbeResult.value = result
+    if (result.ok) toast.success(`连通性探活正常：${result.message}`)
+    else toast.error(`连通性探活异常：${result.message}`)
+  } catch (exc) {
+    const msg = errorMessage(exc)
+    draftProbeResult.value = { ok: false, message: msg }
+    toast.error(msg)
+  } finally {
+    draftProbing.value = false
+  }
+}
+
+const telemetryCollectorGroups = buildTelemetryCollectorGroups()
+const collectorTextareaRef = ref<HTMLTextAreaElement | null>(null)
+
+function insertIntoCollectorConfig(snippet: string): void {
+  const el = collectorTextareaRef.value
+  const { value, cursor } = insertTemplateSnippet(el, form.collector_config, snippet)
+  form.collector_config = value
+  requestAnimationFrame(() => {
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(cursor, cursor)
+  })
+}
+
 async function save(): Promise<void> {
   if (!form.code.trim() || !form.name.trim() || !form.base_url.trim()) {
-    toast.error('请填写编码、名称与 base_url')
+    toast.error('请填写编码、名称与服务地址')
     return
   }
   let authConfig: Record<string, unknown> | null = null
   let collectorConfig: Record<string, unknown> | null = null
   let delays: number[] = []
   try {
-    authConfig = parseJson(form.auth_config, 'auth_config')
-    collectorConfig = parseJson(form.collector_config, 'collector_config')
+    authConfig = parseJson(form.auth_config, '鉴权配置')
+    collectorConfig = parseJson(form.collector_config, '采集管线配置')
     delays = form.async_retry_delays
       .split(',')
       .map((item) => Number(item.trim()))
@@ -150,7 +218,6 @@ async function save(): Promise<void> {
     collector_config: collectorConfig,
     is_active: form.is_active,
   }
-  // 编辑时留空 = 保留库中加密凭据；勾选“清空认证凭据”则显式提交 {}（P2-27）。
   if (clearAuthOnSave.value) {
     payload.auth_config = {}
   } else if (authConfig !== null || !editing.value) {
@@ -183,7 +250,8 @@ async function probe(provider: TelemetryProvider): Promise<void> {
   try {
     const result = await api.telemetryProviders.probeSaved(provider.id)
     probeResult.value = { ...probeResult.value, [provider.id]: result }
-    toast.info?.(`${provider.code}：${result.message}`)
+    if (result.ok) toast.success(`${provider.code}：${result.message}`)
+    else toast.error(`${provider.code}：${result.message}`)
   } catch (exc) {
     probeResult.value = {
       ...probeResult.value,
@@ -194,14 +262,95 @@ async function probe(provider: TelemetryProvider): Promise<void> {
   }
 }
 
+async function showImpact(provider: TelemetryProvider): Promise<void> {
+  try {
+    impactTarget.value = provider
+    impactData.value = await onboardingApi.assets.impact('telemetry-providers', provider.id)
+    impactOpen.value = true
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function forkProvider(provider: TelemetryProvider): Promise<void> {
+  try {
+    await onboardingApi.assets.fork('telemetry-providers', provider.id, {})
+    toast.success(`已派生阶段私有副本（源：${provider.code}）`)
+    await load()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function syncUpstream(provider: TelemetryProvider): Promise<void> {
+  try {
+    await onboardingApi.assets.syncUpstream('telemetry-providers', provider.id)
+    toast.success('已从上游同步最新配置')
+    await load()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function publishDomain(provider: TelemetryProvider): Promise<void> {
+  try {
+    await onboardingApi.assets.publish('telemetry-providers', provider.id, false)
+    toast.success('已发布为业务域共享底座')
+    await load()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function requestPublish(provider: TelemetryProvider): Promise<void> {
+  try {
+    await onboardingApi.assets.requestPublish('telemetry-providers', provider.id)
+    toast.success('已提交发布至业务域的审批申请')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function promotePlatform(provider: TelemetryProvider): Promise<void> {
+  try {
+    await onboardingApi.assets.promotePlatform('telemetry-providers', provider.id)
+    toast.success('已晋升为平台共享底座')
+    await load()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function deprecateProvider(provider: TelemetryProvider): Promise<void> {
+  if (
+    !(await confirm({
+      title: '下线外部观测底座',
+      message: `确认下线底座「${provider.name}」？下线后新环境将不可再选择该底座。`,
+      confirmText: '确认下线',
+    }))
+  ) {
+    return
+  }
+  try {
+    await onboardingApi.assets.deprecate('telemetry-providers', provider.id)
+    toast.success('底座已下线')
+    await load()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
 async function remove(provider: TelemetryProvider): Promise<void> {
   if (
     !(await confirm({
-      title: '删除外部运行底座',
+      title: '删除外部观测底座',
       message: `确认删除底座 ${provider.code}？已绑定环境需先解绑。`,
+      confirmText: '确认删除',
+      icon: 'trash',
     }))
-  )
+  ) {
     return
+  }
   try {
     await api.telemetryProviders.remove(provider.id)
     toast.success('底座已删除')
@@ -211,131 +360,270 @@ async function remove(provider: TelemetryProvider): Promise<void> {
   }
 }
 
+function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
+  const items: ActionMenuItem[] = []
+  if (canWrite.value) {
+    items.push({
+      key: 'edit',
+      label: '编辑配置',
+      onSelect: () => openEdit(provider),
+    })
+  }
+  items.push({
+    key: 'impact',
+    label: '查看引用用例',
+    title: '查看当前在 DEV / QA 阶段引用该观测底座的用例数量',
+    onSelect: () => void showImpact(provider),
+  })
+  const shareItems: ActionMenuItem[] = []
+  if (canWrite.value && provider.scope_type !== 'STAGE') {
+    shareItems.push({
+      key: 'fork',
+      label: '复制为本阶段副本',
+      title: '从共享底座复制一份到当前阶段独立使用',
+      onSelect: () => void forkProvider(provider),
+    })
+  }
+  if (canWrite.value && provider.scope_type === 'STAGE') {
+    shareItems.push({
+      key: 'sync',
+      label: '同步源底座更新',
+      title: '拉取源共享底座的最新配置更新到当前副本',
+      onSelect: () => void syncUpstream(provider),
+    })
+  }
+  if (canWrite.value && provider.scope_type === 'STAGE') {
+    if (canManageDomain.value) {
+      shareItems.push({
+        key: 'publish',
+        label: '共享给当前业务域',
+        title: '发布为业务域共享底座，供同域其他阶段复用',
+        onSelect: () => void publishDomain(provider),
+      })
+    } else {
+      shareItems.push({
+        key: 'request-publish',
+        label: '申请共享至业务域',
+        title: '通知业务域负责人审核并采纳为域共享底座',
+        onSelect: () => void requestPublish(provider),
+      })
+    }
+  }
+  if (auth.isAdmin && provider.scope_type !== 'PLATFORM') {
+    shareItems.push({
+      key: 'promote',
+      label: '共享给全平台',
+      title: '提升为全平台通用共享底座',
+      onSelect: () => void promotePlatform(provider),
+    })
+  }
+  if (shareItems.length) {
+    shareItems[0].dividerBefore = true
+    items.push(...shareItems)
+  }
+  if (canWrite.value) {
+    items.push({
+      key: 'deprecate',
+      label: '停用下线',
+      title: '标记为已停用下线，新环境不可再选',
+      dividerBefore: true,
+      onSelect: () => void deprecateProvider(provider),
+    })
+    items.push({
+      key: 'remove',
+      label: '删除底座',
+      danger: true,
+      onSelect: () => void remove(provider),
+    })
+  }
+  return items
+}
+
+defineExpose({ openCreate })
 onMounted(load)
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <div class="card overflow-hidden">
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line-soft px-5 py-3.5">
       <div>
-        <p class="text-sm font-semibold text-slate-800">外部运行底座（TelemetryProvider）</p>
-        <p class="mt-1 text-xs text-slate-500">
-          统一托管外部观测平台地址、独立鉴权与采集配置；环境绑定后由 cron 异步回填调用链轨道。
+        <p class="panel-title">外部观测底座</p>
+        <p class="mt-0.5 text-xs text-slate-500">
+          托管外部观测平台地址、鉴权与采集管线，环境绑定后自动回填深层调用链。
         </p>
       </div>
-      <button v-if="canWrite" class="btn-primary" @click="openCreate">新建底座</button>
+      <button v-if="canWrite" class="btn-primary btn-xs" @click="openCreate">＋ 新建底座</button>
     </div>
 
-    <div v-if="loading" class="card p-6 text-sm text-slate-500">加载中…</div>
-    <EmptyState v-else-if="!providers.length" title="尚未配置外部运行底座" description="点击右上角新建，或先用声明式 GENERIC_HTTP 接入。" />
-    <div v-else class="card overflow-hidden">
-      <table class="w-full text-left text-xs">
-        <thead class="bg-slate-50 text-slate-500">
+    <div v-if="loading" class="p-8 text-center text-xs text-slate-500">加载中…</div>
+    <EmptyState
+      v-else-if="!providers.length"
+      title="尚未配置外部观测底座"
+      description="新建底座后即可在执行环境中绑定，用于采集模型思考与底层查询轨道。"
+    />
+    <div v-else class="overflow-x-auto">
+      <table class="table-shell min-w-[780px]">
+        <thead>
           <tr>
-            <th class="px-3 py-2">编码 / 名称</th>
-            <th class="px-3 py-2">作用域</th>
-            <th class="px-3 py-2">类型</th>
-            <th class="px-3 py-2">base_url</th>
-            <th class="px-3 py-2">状态</th>
-            <th class="px-3 py-2">探活</th>
-            <th class="px-3 py-2 text-right">操作</th>
+            <th class="th">编码 / 名称</th>
+            <th class="th">作用域</th>
+            <th class="th">插件类型</th>
+            <th class="th">服务地址</th>
+            <th class="th">状态</th>
+            <th class="th">探活</th>
+            <th class="th text-right">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="provider in providers" :key="provider.id" class="border-t border-slate-100">
-            <td class="px-3 py-2">
-              <p class="font-mono text-[11px] text-slate-700">{{ provider.code }}</p>
-              <p class="text-slate-500">{{ provider.name }}</p>
+          <tr v-for="provider in providers" :key="provider.id">
+            <td class="td">
+              <p class="text-xs font-semibold text-ink">{{ provider.name }}</p>
+              <p class="font-mono text-[11px] text-slate-500">{{ provider.code }}</p>
             </td>
-            <td class="px-3 py-2">
-              <span class="rounded-full border border-indigo-100 bg-indigo-50 px-2 py-0.5 text-[10px] text-indigo-700">
-                {{ scopeLabel[provider.scope_type] ?? provider.scope_type }}
-              </span>
+            <td class="td">
+              <ScopeBadge :scope="provider.scope_type" />
             </td>
-            <td class="px-3 py-2 font-mono text-[10px] text-slate-600">{{ provider.provider_type }}</td>
-            <td class="max-w-[240px] truncate px-3 py-2 font-mono text-[10px] text-slate-600">{{ provider.base_url }}</td>
-            <td class="px-3 py-2">
-              <span :class="provider.is_active ? 'text-emerald-600' : 'text-slate-400'">
+            <td class="td text-xs text-slate-600">{{ providerTypeName(provider.provider_type) }}</td>
+            <td class="td max-w-[260px] truncate font-mono text-xs text-slate-600" :title="provider.base_url">
+              {{ provider.base_url }}
+            </td>
+            <td class="td">
+              <span
+                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                :class="provider.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'"
+              >
                 {{ provider.is_active ? '启用' : '停用' }}
               </span>
             </td>
-            <td class="px-3 py-2">
-              <span v-if="probeResult[provider.id]" :class="probeResult[provider.id].ok ? 'text-emerald-600' : 'text-rose-600'">
+            <td class="td text-xs">
+              <span
+                v-if="probeResult[provider.id]"
+                :class="probeResult[provider.id].ok ? 'text-emerald-600' : 'text-rose-600'"
+                :title="probeResult[provider.id].message"
+              >
                 {{ probeResult[provider.id].ok ? '正常' : '异常' }}
               </span>
               <span v-else class="text-slate-400">—</span>
             </td>
-            <td class="px-3 py-2 text-right">
-              <button
-                class="mini"
-                :disabled="!canProbeProvider || probingId === provider.id"
-                :title="canProbeProvider ? '' : '缺少环境密钥读取权限，无法探活已保存底座'"
-                @click="probe(provider)"
-              >
-                {{ probingId === provider.id ? '探活中…' : '探活' }}
-              </button>
-              <button v-if="canWrite" class="mini" @click="openEdit(provider)">编辑</button>
-              <button v-if="canWrite" class="mini danger" @click="remove(provider)">删除</button>
+            <td class="td text-right">
+              <div class="inline-flex items-center justify-end gap-1.5">
+                <button
+                  class="btn-primary btn-xs"
+                  :disabled="!canProbeProvider || probingId === provider.id"
+                  :title="canProbeProvider ? '' : '缺少密钥读取权限，无法探活已保存底座'"
+                  @click="probe(provider)"
+                >
+                  {{ probingId === provider.id ? '探活中…' : '探活' }}
+                </button>
+                <ActionMenu :items="moreItems(provider)" />
+              </div>
             </td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <BaseModal v-model="modalOpen" :title="editing ? `编辑底座 · ${editing.code}` : '新建外部运行底座'">
-      <div class="grid gap-3">
-        <label class="fld"><span>编码</span>
-          <input v-model="form.code" class="input" :disabled="Boolean(editing)" placeholder="gde-qa-cluster" />
-        </label>
-        <label class="fld"><span>名称</span><input v-model="form.name" class="input" placeholder="GDE QA 观测底座" /></label>
-        <label class="fld"><span>作用域</span>
-          <select v-model="form.scope" class="input" :disabled="Boolean(editing)">
-            <option value="STAGE">阶段私有</option>
-            <option value="DOMAIN">业务域共享</option>
-            <option value="PLATFORM">平台共享</option>
-          </select>
-        </label>
-        <label class="fld"><span>插件类型</span>
-          <select v-model="form.provider_type" class="input">
-            <option v-for="item in providerTypes" :key="item.provider_type" :value="item.provider_type">
-              {{ item.display_name }}（{{ item.provider_type }}）
-            </option>
-          </select>
-        </label>
-        <label class="fld"><span>base_url</span><input v-model="form.base_url" class="input font-mono" placeholder="https://gde.example.com" /></label>
-        <div class="grid grid-cols-2 gap-3">
-          <label class="fld"><span>同步超时（秒）</span><input v-model.number="form.sync_timeout_seconds" type="number" min="0.5" step="0.5" class="input" /></label>
-          <label class="fld"><span>异步退避（逗号分隔）</span><input v-model="form.async_retry_delays" class="input" placeholder="5,15,45,120" /></label>
+    <BaseModal v-model="modalOpen" :title="editing ? `编辑底座 · ${editing.code}` : '新建外部观测底座'" width="lg">
+      <div class="grid gap-3.5">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="label">底座编码</label>
+            <input v-model="form.code" class="input font-mono" :disabled="Boolean(editing)" placeholder="gde-qa-cluster" />
+          </div>
+          <div>
+            <label class="label">底座名称</label>
+            <input v-model="form.name" class="input" placeholder="QA 观测底座" />
+          </div>
         </div>
-        <label class="fld">
-          <span>auth_config（敏感字段留空 = 保留原密文）</span>
-          <textarea v-model="form.auth_config" class="input mono" rows="4" placeholder='{"type":"bearer","token":"..."} 或 {"type":"basic","username":"...","password":"..."}' />
-        </label>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="label">作用域</label>
+            <ScopeSelect v-if="!editing" v-model="form.scope" />
+            <div v-else class="flex h-10 items-center gap-2">
+              <ScopeBadge :scope="form.scope" />
+              <span class="text-xs text-slate-400">创建后不可更改</span>
+            </div>
+          </div>
+          <div>
+            <label class="label">插件类型</label>
+            <select v-model="form.provider_type" class="input">
+              <option v-for="item in providerTypes" :key="item.provider_type" :value="item.provider_type">
+                {{ item.display_name }}
+              </option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label class="label">服务地址</label>
+          <input v-model="form.base_url" class="input font-mono" placeholder="https://telemetry.example.com" />
+        </div>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="label">同步超时（秒）</label>
+            <input v-model.number="form.sync_timeout_seconds" type="number" min="0.5" step="0.5" class="input" />
+          </div>
+          <div>
+            <label class="label">异步重试退避（秒，逗号分隔）</label>
+            <input v-model="form.async_retry_delays" class="input" placeholder="5,15,45,120" />
+          </div>
+        </div>
+        <div>
+          <label class="label">鉴权配置 JSON（编辑时留空保留原密文）</label>
+          <textarea
+            v-model="form.auth_config"
+            class="input font-mono text-xs"
+            rows="4"
+            placeholder='{"type":"bearer","token":"..."} 或 {"type":"basic","username":"...","password":"..."}'
+          />
+        </div>
         <label v-if="editing" class="flex items-center gap-2 text-xs text-rose-600">
           <input v-model="clearAuthOnSave" type="checkbox" class="h-4 w-4" />
-          清空认证凭据（提交空 auth_config；保存后需重新配置才能探活）
+          清空已保存的认证凭据（保存后需重新配置才能探活）
         </label>
-        <label class="fld">
-          <span>collector_config（GENERIC_HTTP 声明式管线 / 插件参数）</span>
-          <textarea v-model="form.collector_config" class="input mono" rows="8" placeholder='{"sync_session_step": {...}, "async_detail_pipeline": {...}}' />
-        </label>
-        <label class="flex items-center gap-2 text-sm text-slate-700">
-          <input v-model="form.is_active" type="checkbox" class="h-4 w-4" /> 启用
+        <div>
+          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+            <label class="label !mb-0">采集管线配置 JSON</label>
+            <TemplateVariableTips
+              :groups="telemetryCollectorGroups"
+              title="采集管线可用变量与表达式"
+              subtitle="在 sync_session_step / async_detail_pipeline 的 path、query_params、body 中均可使用；环境的底座绑定参数通过 {{ binding.<key> }} 引用"
+              insertable
+              @insert="insertIntoCollectorConfig"
+            />
+          </div>
+          <textarea
+            ref="collectorTextareaRef"
+            v-model="form.collector_config"
+            class="input font-mono text-xs"
+            rows="7"
+            placeholder='{"sync_session_step": {...}, "async_detail_pipeline": {...}}'
+          />
+        </div>
+        <div v-if="draftProbeResult" class="rounded-xl border px-3 py-2 text-xs" :class="draftProbeResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-rose-200 bg-rose-50 text-rose-700'">
+          {{ draftProbeResult.ok ? '连通性正常：' : '连通性异常：' }}{{ draftProbeResult.message }}
+        </div>
+        <label class="flex items-center gap-2 text-xs text-slate-700">
+          <input v-model="form.is_active" type="checkbox" class="h-4 w-4" /> 启用此底座
         </label>
       </div>
       <template #footer>
+        <button type="button" class="btn-ghost mr-auto" :disabled="draftProbing || !form.base_url.trim()" @click="probeDraft">
+          {{ draftProbing ? '探活中…' : '保存前探活' }}
+        </button>
         <button class="btn-ghost" @click="modalOpen = false">取消</button>
         <button class="btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
       </template>
     </BaseModal>
+
+    <BaseModal v-model="impactOpen" title="外部观测底座影响面预检" :subtitle="impactTarget?.name || ''" width="md">
+      <div v-if="impactData" class="space-y-2 text-xs text-slate-700">
+        <p>影响用例总数：<strong class="text-ink">{{ impactData.total ?? 0 }}</strong> 条</p>
+        <p>DEV 阶段关联用例：<strong class="text-ink">{{ impactData.dev_cases ?? 0 }}</strong> 条</p>
+        <p>QA 阶段关联用例：<strong class="text-ink">{{ impactData.qa_cases ?? 0 }}</strong> 条（其中黄金集 <strong class="text-ink">{{ impactData.qa_golden_cases ?? 0 }}</strong> 条）</p>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="impactOpen = false">关闭</button>
+      </template>
+    </BaseModal>
   </div>
 </template>
-
-<style scoped>
-.fld { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: #4b5563; }
-.mono { font-family: Consolas, monospace; font-size: 10.5px; }
-.mini { margin-left: 4px; border: 1px solid #e5e7eb; background: #fff; border-radius: 6px; padding: 1px 7px; font-size: 10px; color: #6b7280; cursor: pointer; }
-.mini:hover { color: #4f46e5; border-color: #c7d2fe; }
-.mini.danger:hover { color: #be123c; border-color: #fecdd3; }
-.mini:disabled { opacity: 0.45; cursor: default; }
-</style>

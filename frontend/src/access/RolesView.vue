@@ -6,6 +6,7 @@ import { useToastStore } from '../stores/toast'
 import { matchesAnyKeyword } from '../utils/search'
 import AccessTabs from './AccessTabs.vue'
 import BaseModal from '../components/BaseModal.vue'
+import PageHeader from '../components/PageHeader.vue'
 import type { Permission, Role, RoleDetail } from '../types'
 import { usePermissions } from '../composables/usePermissions'
 import { filterPermissionCodesByScope, rolePermissionProgress } from '../utils/rolePermissionProgress'
@@ -319,41 +320,30 @@ onMounted(async () => {
 </script>
 
 <template>
-  <section class="flex items-end justify-between gap-5 pb-4 pt-2 max-md:flex-col max-md:items-start">
-    <div>
-      <div class="mb-1 flex items-center gap-2.5">
-        <p class="eyebrow">Access Control</p>
-        <span class="inline-flex h-[18px] items-center gap-1 rounded-full border border-brand-edge bg-brand-soft px-2 text-[8.5px] font-semibold text-brand">
-          <svg class="h-2.5 w-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="5" y="10" width="14" height="10" rx="2" />
-            <path stroke-linecap="round" d="M8 10V7a4 4 0 0 1 8 0v3" />
-          </svg>
-          仅系统管理员可见
-        </span>
-      </div>
-      <h1 class="text-[23px] font-semibold leading-tight tracking-[-0.035em] text-ink">角色与权限</h1>
-      <p class="mt-1.5 max-w-xl text-[11.5px] leading-relaxed text-slate-500">
-        配置内置角色的权限边界。保存后，关联用户的现有会话立即失效。
-      </p>
-    </div>
-    <div v-if="canWriteRole" class="flex items-center gap-2">
+  <PageHeader
+    eyebrow="ACCESS CONTROL · 角色与权限"
+    title="角色与权限"
+    description="配置平台、领域与项目角色的权限边界。保存后关联用户会话立即失效。"
+    class="mb-4"
+  >
+    <template v-if="canWriteRole" #actions>
       <button class="btn" :disabled="!selectedRole" @click="copyRole">复制角色</button>
       <button class="btn-primary" @click="openCreate(selectedScope)">新建{{ SCOPE_LABEL[selectedScope] }}</button>
-    </div>
-  </section>
+    </template>
+  </PageHeader>
 
   <AccessTabs class="mb-4" />
 
-  <div class="card mb-2.5 p-1.5">
+  <div class="card mb-3 p-2">
     <div v-for="section in roleSections" :key="section.scope" class="py-1">
-      <p class="px-1.5 pb-1 text-[9px] font-semibold uppercase tracking-wide text-slate-400">
+      <p class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
         {{ section.label }}
       </p>
-      <div class="flex gap-1.5 overflow-x-auto">
+      <div class="flex gap-1.5 overflow-x-auto pb-1">
         <button
           v-for="role in section.items"
           :key="role.id"
-          class="group flex min-w-[112px] flex-none items-center gap-1.5 rounded-[11px] border p-1.5 text-left transition-colors duration-150"
+          class="group flex min-w-[140px] flex-none items-center gap-2 rounded-xl border p-2 text-left transition-colors duration-150"
           :class="selectedRole?.id === role.id
             ? 'border-brand-edge bg-brand-soft/60 shadow-[0_1px_2px_rgba(79,70,229,0.08)]'
             : 'border-transparent hover:border-brand-edge/70 hover:bg-[#fafaff]'"
@@ -372,93 +362,93 @@ onMounted(async () => {
           </span>
           <span class="min-w-0 flex-1">
             <span
-              class="block truncate text-[10.5px] font-semibold transition-colors"
+              class="block truncate text-xs font-semibold transition-colors"
               :class="selectedRole?.id === role.id ? 'text-brand-deep' : 'text-ink-soft'"
             >{{ role.name }}</span>
             <span
-              class="block text-[8.5px] transition-colors"
-              :class="selectedRole?.id === role.id ? 'text-brand/70' : 'text-slate-400'"
-            >{{ role.user_count }} 人 · {{ role.seat_count ?? role.user_count }} 席 · {{ role.permission_count }} 项</span>
+              class="block text-[11px] transition-colors"
+              :class="selectedRole?.id === role.id ? 'text-brand/80' : 'text-slate-500'"
+            >{{ role.user_count }} 人 · {{ role.permission_count }} 项</span>
           </span>
         </button>
       </div>
     </div>
   </div>
 
-  <div v-if="selectedRole" class="card mb-2.5 flex items-center gap-3 p-3.5">
-    <span class="grid h-9 w-9 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
+  <div v-if="selectedRole" class="card mb-3 flex flex-wrap items-center gap-3 p-4">
+    <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
       <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
         <path stroke-linecap="round" stroke-linejoin="round" :d="roleIcon(selectedRole.code)" />
       </svg>
     </span>
-    <div class="min-w-0">
-      <div class="flex flex-wrap items-center gap-1.5">
-        <p class="text-[14px] font-semibold text-ink">{{ selectedRole.name }}</p>
+    <div class="min-w-0 flex-1">
+      <div class="flex flex-wrap items-center gap-2">
+        <p class="text-[15px] font-semibold text-ink">{{ selectedRole.name }}</p>
         <span
           v-if="selectedRole.is_system"
-          class="rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[8px] font-semibold text-indigo-700"
+          class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700"
         >内置</span>
         <span
           v-else
-          class="rounded-full border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[8px] font-semibold text-slate-600"
+          class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600"
         >自定义</span>
-        <span class="rounded-full border border-line bg-slate-50 px-1.5 py-0.5 text-[8px] text-slate-500">{{ selectedRole.user_count }} 人 · {{ selectedRole.seat_count ?? selectedRole.user_count }} 席</span>
-        <span v-if="isLockedRole" class="rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[8px] font-semibold text-amber-700">内置锁定</span>
+        <span class="rounded-full border border-line bg-slate-50 px-2 py-0.5 text-[11px] text-slate-600">{{ selectedRole.user_count }} 人 · {{ selectedRole.seat_count ?? selectedRole.user_count }} 席</span>
+        <span v-if="isLockedRole" class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">内置锁定</span>
       </div>
-      <p class="mt-0.5 font-mono text-[9px] text-slate-400">{{ selectedRole.code }}</p>
-      <p class="mt-1 text-[9px] text-slate-400">{{ selectedRole.description || '—' }}</p>
+      <p class="mt-0.5 font-mono text-[11px] text-slate-500">{{ selectedRole.code }}</p>
+      <p v-if="selectedRole.description" class="mt-1 text-xs text-slate-500">{{ selectedRole.description }}</p>
     </div>
     <div class="ml-auto flex flex-none items-center gap-3 max-md:hidden">
-      <div class="relative grid h-[46px] w-[46px] place-items-center rounded-full" :style="{ background: `conic-gradient(#4f46e5 ${progress}%, #eef2ff 0)` }">
-        <span class="absolute inset-1 rounded-full bg-white" />
-        <span class="relative text-[8.5px] font-bold text-indigo-700">{{ progress }}%</span>
+      <div class="relative grid h-12 w-12 place-items-center rounded-full" :style="{ background: `conic-gradient(#4f46e5 ${progress.percent}%, #eef2ff 0)` }">
+        <span class="absolute inset-1.5 rounded-full bg-white" />
+        <span class="relative text-[11px] font-bold text-indigo-700">{{ progress.percent }}%</span>
       </div>
       <div class="text-right">
-        <p class="text-[13px] font-semibold text-ink">{{ totalSelected }} / {{ progressTotal }}</p>
-        <p class="text-[8.5px] text-slate-400">已授权 / 全部权限</p>
+        <p class="text-sm font-semibold text-ink">{{ totalSelected }} / {{ progressTotal }}</p>
+        <p class="text-[11px] text-slate-500">已授权 / 全部权限</p>
       </div>
     </div>
-    <div class="flex flex-none items-center gap-1.5">
+    <div class="flex flex-none items-center gap-2">
       <button class="btn btn-xs btn-ghost" @click="selectRole(selectedRole.id)">重置</button>
       <button v-if="canWriteRole" class="btn btn-xs btn-primary" :disabled="saving || isReadOnly" @click="save">保存</button>
       <button
         v-if="canWriteRole && !selectedRole.is_system"
-        class="btn btn-xs btn-ghost text-rose-600"
+        class="btn-danger btn-xs"
         :disabled="saving"
         @click="deleteOpen = true"
       >删除</button>
     </div>
   </div>
 
-  <div v-if="selectedRole && isDomainRole" class="card mb-2.5 flex flex-wrap items-center gap-3 p-3.5 text-[11px]">
+  <div v-if="selectedRole && isDomainRole" class="card mb-3 flex flex-wrap items-center gap-3 p-4 text-xs">
     <span class="font-semibold text-ink">DEV / QA 派生项目角色</span>
-    <label class="flex items-center gap-1.5 text-slate-500">派生 DEV 角色
-      <select v-model="devRoleId" class="input sm:max-w-[180px]" :disabled="isReadOnly">
+    <label class="flex items-center gap-1.5 text-slate-600">派生 DEV 角色
+      <select v-model="devRoleId" class="input !w-44 !py-1.5 text-xs" :disabled="isReadOnly">
         <option :value="null">无访问权限</option>
         <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option>
       </select>
     </label>
-    <label class="flex items-center gap-1.5 text-slate-500">派生 QA 角色
-      <select v-model="qaRoleId" class="input sm:max-w-[180px]" :disabled="isReadOnly">
+    <label class="flex items-center gap-1.5 text-slate-600">派生 QA 角色
+      <select v-model="qaRoleId" class="input !w-44 !py-1.5 text-xs" :disabled="isReadOnly">
         <option :value="null">无访问权限</option>
         <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option>
       </select>
     </label>
     <button v-if="canWriteRole" class="btn btn-xs btn-primary" :disabled="saving || isReadOnly || (!devRoleId && !qaRoleId)" @click="save">保存派生配置</button>
-    <span class="text-[9px] text-slate-400">至少保留一个派生角色；改为「无访问权限」后该阶段立即不可见。</span>
+    <span class="text-[11px] text-slate-500">至少保留一个派生角色；改为「无访问权限」后该阶段立即不可见。</span>
   </div>
 
-  <div class="mb-2.5 flex flex-wrap items-center gap-2">
-    <label class="flex h-[30px] items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-slate-400 focus-within:border-indigo-200">
-      <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path stroke-linecap="round" d="m20 20-3.5-3.5" /></svg>
-      <input v-model="search" class="w-40 border-0 bg-transparent text-[11px] text-ink outline-hidden" placeholder="搜索权限名称或权限码（分号分隔多词）" />
+  <div class="mb-3 flex flex-wrap items-center gap-2.5">
+    <label class="flex h-8 items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-slate-400 focus-within:border-indigo-200">
+      <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path stroke-linecap="round" d="m20 20-3.5-3.5" /></svg>
+      <input v-model="search" class="w-56 border-0 bg-transparent text-xs text-ink outline-hidden" placeholder="搜索权限名称或权限码（分号分隔）" />
     </label>
-    <span class="text-[9px] text-slate-400">{{ SCOPE_LABEL[selectedScope] }} · {{ scopedPermissions.length }} 项权限 · {{ groups.length }} 个模块组</span>
-    <span v-if="isLockedRole" class="ml-auto rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[8.5px] text-amber-800">{{ isAdminRole ? '系统管理员权限固定为全量' : '普通平台成员为内置空权限底座' }}</span>
+    <span class="text-xs text-slate-500">{{ SCOPE_LABEL[selectedScope] }} · {{ scopedPermissions.length }} 项权限 · {{ groups.length }} 个模块组</span>
+    <span v-if="isLockedRole" class="ml-auto rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800">{{ isAdminRole ? '系统管理员权限固定为全量' : '普通平台成员为内置空权限底座' }}</span>
   </div>
 
-  <div class="columns-1 gap-2.5 lg:columns-2">
-    <article v-for="group in groups" :key="group.key" class="card mb-2.5 break-inside-avoid p-3">
+  <div class="columns-1 gap-3 lg:columns-2">
+    <article v-for="group in groups" :key="group.key" class="card mb-3 break-inside-avoid p-3.5">
       <div class="flex items-center gap-2">
         <span class="grid h-7 w-7 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
           <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -466,23 +456,23 @@ onMounted(async () => {
           </svg>
         </span>
         <div class="min-w-0">
-          <p class="text-[11px] font-semibold text-ink">{{ group.label }}</p>
-          <p class="text-[8.5px] text-slate-400">{{ group.selected }} / {{ group.total }} 项</p>
+          <p class="text-xs font-semibold text-ink">{{ group.label }}</p>
+          <p class="text-[11px] text-slate-500">{{ group.selected }} / {{ group.total }} 项</p>
         </div>
-        <button class="ml-auto text-[9px] font-semibold text-slate-400 hover:text-indigo-600" :disabled="isReadOnly" @click="toggleGroup(group.modules)">全选</button>
+        <button class="ml-auto text-[11px] font-semibold text-slate-500 hover:text-indigo-600" :disabled="isReadOnly" @click="toggleGroup(group.modules)">全选</button>
       </div>
       <div class="mt-2 h-[3px] overflow-hidden rounded-full bg-slate-100">
         <div class="h-full rounded-full bg-indigo-400" :style="{ width: group.total ? `${(group.selected / group.total) * 100}%` : '0%' }" />
       </div>
-      <div class="mt-1">
+      <div class="mt-1.5">
         <label
           v-for="item in group.items"
           :key="item.code"
-          class="flex cursor-pointer items-center gap-2 border-t border-line-soft px-1 py-1.5 first:border-t-0 hover:bg-[#fcfcff]"
+          class="flex cursor-pointer items-center gap-2 border-t border-line-soft px-1 py-2 first:border-t-0 hover:bg-[#fcfcff]"
         >
           <span class="min-w-0 flex-1">
-            <span class="block text-[10px] text-ink-soft">{{ item.name }}</span>
-            <span class="block truncate font-mono text-[8px] text-slate-400">{{ item.code }}</span>
+            <span class="block text-xs text-ink-soft">{{ item.name }}</span>
+            <span class="block truncate font-mono text-[11px] text-slate-400">{{ item.code }}</span>
           </span>
           <label class="relative inline-flex h-4 w-7 flex-none cursor-pointer items-center">
             <input
@@ -500,25 +490,25 @@ onMounted(async () => {
     </article>
   </div>
 
-  <div class="mt-2.5 flex items-center justify-between rounded-xl border border-line bg-white px-3 py-2.5 shadow-panel">
-    <div class="flex items-center gap-1.5 text-[9px] text-slate-400">
-      <span class="h-1.5 w-1.5 rounded-full" :class="hasUnsavedChanges ? 'bg-amber-500' : 'bg-emerald-500'" />
+  <div class="mt-3 flex items-center justify-between rounded-xl border border-line bg-white px-4 py-3 shadow-panel">
+    <div class="flex items-center gap-2 text-xs text-slate-500">
+      <span class="h-2 w-2 rounded-full" :class="hasUnsavedChanges ? 'bg-amber-500' : 'bg-emerald-500'" />
       {{ hasUnsavedChanges ? '有未保存的权限变更' : '已保存' }} · 权限变更后关联用户会话立即失效
     </div>
-    <div v-if="canWriteRole" class="flex gap-1.5">
+    <div v-if="canWriteRole" class="flex gap-2">
       <button class="btn btn-xs btn-ghost" :disabled="!hasUnsavedChanges" @click="selectedRole && selectRole(selectedRole.id)">取消</button>
       <button class="btn btn-xs btn-primary" :disabled="saving || !selectedRole || isReadOnly || !hasUnsavedChanges" @click="save">保存权限</button>
     </div>
   </div>
   <BaseModal v-model="createOpen" :title="createMode === 'copy' ? '复制角色' : '新建角色'" width="lg">
-    <div class="space-y-3 text-[12px]">
-      <div class="grid gap-2 sm:grid-cols-2">
+    <div class="space-y-3 text-xs">
+      <div class="grid gap-3 sm:grid-cols-2">
         <div><label class="label">角色编码（大写字母 / 数字 / 下划线）</label><input v-model="createForm.code" class="input font-mono" maxlength="64" /></div>
         <div><label class="label">角色名称</label><input v-model="createForm.name" class="input" maxlength="64" /></div>
       </div>
       <div><label class="label">说明</label><input v-model="createForm.description" class="input" maxlength="255" /></div>
-      <p class="text-[10px] text-slate-500">作用域：{{ SCOPE_LABEL[createForm.scope] }}（仅可勾选同作用域权限）</p>
-      <div v-if="createForm.scope === 'DOMAIN'" class="grid gap-2 sm:grid-cols-2">
+      <p class="text-[11px] text-slate-500">作用域：{{ SCOPE_LABEL[createForm.scope] }}（仅可勾选同作用域权限）</p>
+      <div v-if="createForm.scope === 'DOMAIN'" class="grid gap-3 sm:grid-cols-2">
         <div><label class="label">派生 DEV 角色</label>
           <select v-model="createForm.dev_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
         </div>
@@ -527,28 +517,28 @@ onMounted(async () => {
         </div>
       </div>
       <div class="max-h-72 overflow-y-auto rounded-xl border border-line p-2">
-        <label v-for="item in createScopePermissions" :key="item.code" class="flex cursor-pointer items-center gap-2 border-t border-line-soft px-1 py-1.5 first:border-t-0 hover:bg-canvas">
-          <span class="min-w-0 flex-1"><span class="block text-[10.5px] text-ink-soft">{{ item.name }}</span><span class="block font-mono text-[8.5px] text-slate-400">{{ item.code }}</span></span>
+        <label v-for="item in createScopePermissions" :key="item.code" class="flex cursor-pointer items-center gap-2 border-t border-line-soft px-1.5 py-2 first:border-t-0 hover:bg-canvas">
+          <span class="min-w-0 flex-1"><span class="block text-xs text-ink-soft">{{ item.name }}</span><span class="block font-mono text-[11px] text-slate-400">{{ item.code }}</span></span>
           <input type="checkbox" :checked="createForm.permission_codes.includes(item.code)" @change="toggleCreateCode(item.code)" />
         </label>
         <p v-if="!createScopePermissions.length" class="py-3 text-center text-slate-400">该作用域暂无可配置权限</p>
       </div>
-      <div class="flex justify-end gap-2">
-        <button class="btn" @click="createOpen = false">取消</button>
-        <button class="btn-primary" :disabled="saving" @click="submitCreate">{{ createMode === 'copy' ? '创建副本' : '创建角色' }}</button>
-      </div>
     </div>
+    <template #footer>
+      <button class="btn" @click="createOpen = false">取消</button>
+      <button class="btn-primary" :disabled="saving" @click="submitCreate">{{ createMode === 'copy' ? '创建副本' : '创建角色' }}</button>
+    </template>
   </BaseModal>
 
   <BaseModal v-model="deleteOpen" title="删除角色" width="sm">
-    <div class="space-y-3 text-[12px]">
+    <div class="space-y-3 text-xs">
       <p>确认删除角色 <span class="font-semibold text-ink">{{ selectedRole?.name }}</span>（{{ selectedRole?.code }}）？</p>
-      <p class="text-[10.5px] text-slate-500">仍被用户、领域成员、项目成员、其他域角色的派生配置、未吊销邀请码或待审申请引用时将返回 409，禁止删除。</p>
-      <div class="flex justify-end gap-2">
-        <button class="btn" @click="deleteOpen = false">取消</button>
-        <button class="btn bg-rose-600 text-white hover:bg-rose-700" :disabled="saving" @click="confirmDelete">确认删除</button>
-      </div>
+      <p class="text-[11px] text-slate-500">若该角色仍被用户、成员、派生配置、有效邀请码或待审申请引用，则无法删除。</p>
     </div>
+    <template #footer>
+      <button class="btn" @click="deleteOpen = false">取消</button>
+      <button class="btn-danger" :disabled="saving" @click="confirmDelete">确认删除</button>
+    </template>
   </BaseModal>
 </template>
 

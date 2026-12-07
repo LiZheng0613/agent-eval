@@ -72,6 +72,10 @@ class GenericHttpTelemetryProvider:
                 "binding": dict(ctx.binding_config or {}),
                 "execution_started_ms": int(ctx.started_at.timestamp() * 1000),
                 "execution_finished_ms": int(finished.timestamp() * 1000),
+                "execution_started_s": int(ctx.started_at.timestamp()),
+                "execution_finished_s": int(finished.timestamp()),
+                "execution_started_iso": ctx.started_at.isoformat(),
+                "execution_finished_iso": finished.isoformat(),
             }
         )
         return variables

@@ -15,6 +15,7 @@ import { useNotificationStream } from '../composables/useNotificationStream'
 import { APP_NAME, buildDocumentTitle } from '../utils/branding'
 import { viewScopeKey as buildViewScopeKey } from '../utils/viewScope'
 import { projectCrumbPath, projectNavPath } from '../utils/projectNav'
+import { firstAdminAccessPath, firstProjectEntryPath } from '../utils/accessibleRoute'
 
 const route = useRoute()
 const router = useRouter()
@@ -37,6 +38,7 @@ const brandContext = computed(() =>
 )
 
 const notifyOpen = ref(false)
+const userMenuOpen = ref(false)
 const notifications = ref<NotificationDeliveryItem[]>([])
 const unreadCount = ref(0)
 const badgeCount = computed(() => (unreadCount.value > 9 ? '9+' : unreadCount.value))
@@ -138,7 +140,13 @@ function notificationLink(item: NotificationDeliveryItem): string {
   if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
     return `${prefix}/promotions`
   }
-  if (item.event_type.startsWith('telemetry.')) return `${prefix}/trace`
+  if (item.event_type.startsWith('telemetry.')) {
+    const execId = Number(item.resource_id)
+    if (Number.isFinite(execId) && execId > 0) {
+      return `${prefix}/traces/${execId}?execution=${execId}`
+    }
+    return `${prefix}/settings?tab=telemetry`
+  }
   return '/me'
 }
 
@@ -199,6 +207,7 @@ watch(
   () => {
     projectMenuOpen.value = false
     notifyOpen.value = false
+    userMenuOpen.value = false
     const title =
       typeof route.meta.title === 'string' ? route.meta.title : APP_NAME
     document.title = buildDocumentTitle(
@@ -250,7 +259,7 @@ const navItems: NavItem[] = [
   },
   {
     name: 'promotions',
-    label: '用例流转',
+    label: '晋级评审',
     path: '/promotions',
     icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
     anyPermissions: [
@@ -288,6 +297,8 @@ const navItems: NavItem[] = [
       'grader:run',
       'caliber:read',
       'capability:read',
+      'ops:workers:read',
+      'ops:platform:read',
     ],
     scope: 'project',
   },
@@ -312,6 +323,9 @@ const navItems: NavItem[] = [
 
 /** 项目内导航显式拼接当前 Tab 的项目前缀，不再依赖 localStorage 记忆做裸路径重定向（防跨 Tab 串台）。 */
 function navPath(item: NavItem): string {
+  if (item.name === 'access') {
+    return firstAdminAccessPath(auth) ?? item.path
+  }
   return item.scope === 'project'
     ? projectNavPath(item.path, workspace.currentProject?.code)
     : item.path
@@ -326,7 +340,15 @@ const visibleNavItems = computed(() =>
       item.scope === 'platform'
         ? auth.canPlatform(code)
         : auth.isAdmin || workspace.canInProject(code)
-    if (item.anyPermissions && !item.anyPermissions.some(has)) return false
+    if (item.anyPermissions) {
+      const ok = item.anyPermissions.some(
+        (code) =>
+          has(code) ||
+          ((code === 'ops:workers:read' || code === 'ops:platform:read') &&
+            auth.canPlatform(code)),
+      )
+      if (!ok) return false
+    }
     if (item.permission && !has(item.permission)) return false
     return true
   }),
@@ -335,10 +357,9 @@ const visibleNavItems = computed(() =>
 const canSettings = computed(
   () =>
     auth.canPlatform('maintenance:read') ||
-    ['environment:read', 'model:read', 'maintenance:read'].some((code) =>
+    ['environment:read', 'model:read', 'maintenance:read', 'telemetry_provider:read'].some((code) =>
       auth.isAdmin || workspace.canInProject(code),
-    ) ||
-    workspace.canInProject('project:read'),
+    ),
 )
 const settingsPath = computed(() => projectNavPath('/settings', workspace.currentProject?.code))
 
@@ -411,8 +432,13 @@ function switchProject(code: string): void {
   if (!project || project.code === workspace.currentProject?.code) return
   workspace.selectProjectByCode(code)
   const parent = DETAIL_PARENT_PATH[String(route.name ?? '')]
-  const suffix = parent ?? (route.path.replace(/^\/p\/[^/]+/, '') || '/dashboard')
-  window.location.assign(`/p/${code}${suffix}`)
+  const currentSuffix = parent ?? route.path.replace(/^\/p\/[^/]+/, '')
+  const fallbackPath = firstProjectEntryPath(code, auth, workspace)
+  const target =
+    currentSuffix && currentSuffix !== '/' && currentSuffix !== '/dashboard'
+      ? `/p/${code}${currentSuffix}`
+      : fallbackPath
+  window.location.assign(target)
 }
 </script>
 
@@ -420,10 +446,10 @@ function switchProject(code: string): void {
   <div class="min-h-screen bg-canvas">
     <div class="flex" :class="isWorkbench ? 'h-screen overflow-hidden' : 'min-h-screen'">
       <div
-        v-if="projectMenuOpen"
+        v-if="projectMenuOpen || notifyOpen || userMenuOpen"
         class="fixed inset-0 z-30"
         aria-hidden="true"
-        @click="projectMenuOpen = false"
+        @click="projectMenuOpen = false; notifyOpen = false; userMenuOpen = false"
       />
       <aside
         class="sticky top-0 z-40 h-screen w-[252px] shrink-0 py-4 pl-4 max-xl:w-[96px] max-xl:py-3 max-xl:pl-3 max-md:w-[80px] max-md:pl-2"
@@ -590,166 +616,198 @@ function switchProject(code: string): void {
           </nav>
 
           <div
-            class="flex w-full items-center gap-2 border-t border-line-soft px-1 pt-3 max-xl:flex-col max-xl:gap-2 max-xl:px-0"
+            class="relative flex w-full items-center gap-1.5 border-t border-line-soft pt-3 max-xl:flex-col max-xl:gap-2"
           >
-            <div
-              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-600"
-              :title="auth.displayName"
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 py-1 text-left transition hover:bg-canvas max-xl:flex-none max-xl:justify-center max-xl:px-1"
+              :title="`${auth.displayName} · 账号菜单`"
+              aria-haspopup="menu"
+              :aria-expanded="userMenuOpen"
+              @click.stop="userMenuOpen = !userMenuOpen; notifyOpen = false; projectMenuOpen = false"
             >
-              {{ (auth.displayName || 'A').slice(0, 1).toUpperCase() }}
-            </div>
-            <div class="min-w-0 flex-1 max-xl:hidden">
-              <p class="truncate text-[11.5px] font-medium leading-tight text-ink">
-                {{ auth.displayName }}
-              </p>
-              <p class="truncate text-[9.5px] text-slate-600">{{ roleLabel }}</p>
-            </div>
-            <div class="relative">
-              <button
-                class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
-                title="通知"
-                aria-label="通知"
-                :aria-expanded="notifyOpen"
-                @click="notifyOpen = !notifyOpen"
-              >
-                <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" />
-                </svg>
-                <span
-                  v-if="badgeCount"
-                  class="absolute right-0.5 top-0.5 grid h-3.5 min-w-3.5 place-items-center rounded-full border border-white bg-rose-500 px-1 text-[7px] font-bold leading-none text-white"
-                >
-                  {{ badgeCount }}
-                </span>
-              </button>
-
               <div
-                v-if="notifyOpen"
-                class="absolute bottom-0 left-full z-50 ml-2 w-72 rounded-2xl border border-line bg-white p-3 shadow-2xl max-md:left-auto max-md:right-0"
-                @click.stop
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-700"
               >
-                <div class="flex items-center justify-between gap-2 border-b border-line-soft pb-2">
-                  <div>
-                    <p class="text-[11.5px] font-semibold text-ink">通知</p>
-                    <p class="mt-0.5 text-[9px] text-slate-500">任务终态、用例流转与平台告警</p>
-                  </div>
-                  <span class="rounded-full border border-brand-edge bg-brand-soft px-2 py-0.5 text-[8.5px] font-semibold text-brand">
-                    {{ unreadCount }} 未读
-                  </span>
-                </div>
-                <div v-if="notifications.length" class="mt-1">
-                  <div
-                    v-for="item in notifications.slice(0, 5)"
-                    :key="item.id"
-                    class="flex gap-2 border-t border-line-soft px-1 py-2 first:border-t-0"
+                {{ (auth.displayName || 'A').slice(0, 1).toUpperCase() }}
+              </div>
+              <div class="min-w-0 flex-1 max-xl:hidden">
+                <p class="truncate text-xs font-medium leading-tight text-ink">
+                  {{ auth.displayName }}
+                </p>
+                <p class="truncate text-[11px] leading-tight text-slate-500">{{ roleLabel }}</p>
+              </div>
+            </button>
+
+            <div class="flex shrink-0 items-center gap-0.5 max-xl:flex-col max-xl:gap-1.5">
+              <div class="relative">
+                <button
+                  type="button"
+                  class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
+                  title="通知中心"
+                  aria-label="通知"
+                  :aria-expanded="notifyOpen"
+                  @click.stop="notifyOpen = !notifyOpen; userMenuOpen = false; projectMenuOpen = false"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" />
+                  </svg>
+                  <span
+                    v-if="badgeCount"
+                    class="pointer-events-none absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full border-2 border-white bg-rose-500 px-1 text-[9.5px] font-bold leading-none text-white"
                   >
-                    <span
-                      class="grid h-6 w-6 shrink-0 place-items-center rounded-lg"
-                      :class="{
-                        'bg-emerald-50 text-emerald-600': item.level === 'success',
-                        'bg-amber-50 text-amber-600': item.level === 'warning',
-                        'bg-rose-50 text-rose-600': item.level === 'error',
-                        'bg-indigo-50 text-indigo-600': item.level === 'info',
-                      }"
-                    >
-                      <svg v-if="item.level === 'success'" class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                        <path stroke-linecap="round" d="m5 12 4 4L19 6" />
-                      </svg>
-                      <svg v-else-if="item.level === 'info'" class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                        <circle cx="12" cy="12" r="9" />
-                        <path stroke-linecap="round" d="M12 11v5M12 8h.01" />
-                      </svg>
-                      <svg v-else class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                        <path stroke-linecap="round" d="M12 9v4m0 4h.01" />
-                        <circle cx="12" cy="12" r="9" />
-                      </svg>
+                    {{ badgeCount }}
+                  </span>
+                </button>
+
+                <div
+                  v-if="notifyOpen"
+                  class="absolute bottom-0 left-full z-50 ml-3 w-80 rounded-2xl border border-line bg-white p-3.5 shadow-2xl max-md:fixed max-md:bottom-16 max-md:left-4 max-md:ml-0 max-md:w-[min(320px,calc(100vw-2rem))]"
+                  @click.stop
+                >
+                  <div class="flex items-center justify-between gap-2 border-b border-line-soft pb-2.5">
+                    <div>
+                      <p class="text-xs font-semibold text-ink">站内通知</p>
+                      <p class="mt-0.5 text-[11px] text-slate-500">任务、评审与平台动态</p>
+                    </div>
+                    <span class="rounded-full border border-brand-edge bg-brand-soft px-2 py-0.5 text-[11px] font-semibold text-brand">
+                      {{ unreadCount }} 未读
                     </span>
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-1">
-                        <span v-if="!item.read_at" class="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"></span>
-                        <p class="truncate text-[10px] font-semibold text-ink-soft">{{ item.title }}</p>
-                        <span v-if="item.project_code" class="shrink-0 rounded bg-slate-100 px-1 text-[7.5px] text-slate-500">{{ item.project_code }}</span>
-                      </div>
-                      <p class="mt-0.5 line-clamp-2 text-[9px] leading-relaxed text-slate-500">{{ item.message }}</p>
-                      <div class="mt-0.5 flex items-center justify-between gap-1">
-                        <p class="text-[8px] text-slate-400">{{ notifyTime(item.created_at) }}</p>
-                        <div class="flex items-center gap-1">
-                          <button v-if="!item.read_at" type="button" class="text-[8px] text-brand" @click.stop="markNotificationRead(item)">标为已读</button>
-                          <RouterLink :to="notificationLink(item)" class="text-[8px] text-slate-500" @click="notifyOpen = false">查看</RouterLink>
+                  </div>
+                  <div v-if="notifications.length" class="mt-1 max-h-80 overflow-y-auto">
+                    <div
+                      v-for="item in notifications.slice(0, 5)"
+                      :key="item.id"
+                      class="flex gap-2.5 border-t border-line-soft px-1 py-2.5 first:border-t-0"
+                    >
+                      <span
+                        class="grid h-6 w-6 shrink-0 place-items-center rounded-lg"
+                        :class="{
+                          'bg-emerald-50 text-emerald-600': item.level === 'success',
+                          'bg-amber-50 text-amber-600': item.level === 'warning',
+                          'bg-rose-50 text-rose-600': item.level === 'error',
+                          'bg-indigo-50 text-indigo-600': item.level === 'info',
+                        }"
+                      >
+                        <svg v-if="item.level === 'success'" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                          <path stroke-linecap="round" d="m5 12 4 4L19 6" />
+                        </svg>
+                        <svg v-else-if="item.level === 'info'" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                          <circle cx="12" cy="12" r="9" />
+                          <path stroke-linecap="round" d="M12 11v5M12 8h.01" />
+                        </svg>
+                        <svg v-else class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                          <path stroke-linecap="round" d="M12 9v4m0 4h.01" />
+                          <circle cx="12" cy="12" r="9" />
+                        </svg>
+                      </span>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1.5">
+                          <span v-if="!item.read_at" class="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500"></span>
+                          <p class="truncate text-xs font-semibold text-ink-soft">{{ item.title }}</p>
+                          <span v-if="item.project_code" class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10.5px] text-slate-500">{{ item.project_code }}</span>
+                        </div>
+                        <p class="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-slate-600">{{ item.message }}</p>
+                        <div class="mt-1 flex items-center justify-between gap-2 text-[11px]">
+                          <p class="text-slate-400">{{ notifyTime(item.created_at) }}</p>
+                          <div class="flex items-center gap-2">
+                            <button v-if="!item.read_at" type="button" class="text-brand hover:underline" @click.stop="markNotificationRead(item)">标为已读</button>
+                            <RouterLink :to="notificationLink(item)" class="text-slate-600 hover:text-ink" @click="notifyOpen = false">查看</RouterLink>
+                          </div>
                         </div>
                       </div>
                     </div>
                   </div>
-                </div>
-                <p v-else class="py-5 text-center text-[10px] text-slate-400">暂无通知</p>
-                <div class="mt-1 flex items-center justify-between gap-2 border-t border-line-soft pt-2">
-                  <button type="button" class="text-[9.5px] font-semibold text-slate-500" @click="markAllNotificationsRead">全部已读</button>
-                  <RouterLink to="/me" class="text-[9.5px] font-semibold text-brand" @click="notifyOpen = false">
-                    前往个人中心
-                  </RouterLink>
+                  <p v-else class="py-6 text-center text-xs text-slate-400">暂无通知</p>
+                  <div class="mt-1 flex items-center justify-between gap-2 border-t border-line-soft pt-2.5 text-xs">
+                    <button type="button" class="font-medium text-slate-500 hover:text-ink" @click="markAllNotificationsRead">全部已读</button>
+                    <RouterLink to="/me" class="font-medium text-brand hover:underline" @click="notifyOpen = false">
+                      前往个人中心
+                    </RouterLink>
+                  </div>
                 </div>
               </div>
+
+              <RouterLink
+                v-if="canSettings"
+                :to="settingsPath"
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition"
+                :class="
+                  activeName === 'settings'
+                    ? 'bg-brand-soft text-brand'
+                    : 'text-slate-500 hover:bg-canvas hover:text-ink'
+                "
+                title="环境、模型与数据治理"
+                aria-label="环境、模型与数据治理"
+              >
+                <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3c0-.34-.03-.67-.1-1l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-1.7-1L14.8 3h-4l-.4 2.6a7.5 7.5 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.5 7.5 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.07-.33.1-.66.1-1Z" />
+                </svg>
+              </RouterLink>
             </div>
-            <RouterLink
-              to="/me"
-              class="flex h-7 items-center gap-1 rounded-lg px-1.5 text-slate-500 transition hover:bg-canvas hover:text-ink"
-              title="个人中心"
-              aria-label="个人中心"
+
+            <!-- 账号操作弹出菜单：收纳个人中心 / MCP 令牌 / 修改密码 / 退出，彻底消除 252px 底栏拥挤与溢出 -->
+            <div
+              v-if="userMenuOpen"
+              role="menu"
+              class="absolute bottom-full left-0 z-50 mb-2 w-56 rounded-2xl border border-line bg-white p-1.5 shadow-2xl max-xl:bottom-0 max-xl:left-full max-xl:mb-0 max-xl:ml-3"
+              @click.stop
             >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <circle cx="12" cy="8" r="3.2" />
-                <path stroke-linecap="round" d="M5 20c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2" />
-              </svg>
-              <span class="text-[9.5px] font-medium max-xl:hidden">个人中心</span>
-            </RouterLink>
-            <button
-              type="button"
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-ink"
-              title="我的 MCP 令牌"
-              aria-label="我的 MCP 令牌"
-              @click="tokensOpen = true"
-            >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 0 1 2 2m4 0a6 6 0 0 1-7.7 5.7L9 19H7v2H4v-3l4.3-4.3A6 6 0 1 1 21 9Z" />
-              </svg>
-            </button>
-            <RouterLink
-              v-if="canSettings"
-              :to="settingsPath"
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition"
-              :class="
-                activeName === 'settings'
-                  ? 'bg-brand-soft text-brand'
-                  : 'text-slate-500 hover:bg-canvas hover:text-ink'
-              "
-              title="环境、模型与数据治理"
-              aria-label="环境、模型与数据治理"
-            >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-3c0-.34-.03-.67-.1-1l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-1.7-1L14.8 3h-4l-.4 2.6a7.5 7.5 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.5 7.5 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.07-.33.1-.66.1-1Z" />
-              </svg>
-            </RouterLink>
-            <button
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-brand"
-              title="修改密码"
-              aria-label="修改密码"
-              @click="openChangePassword"
-            >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <rect x="5" y="11" width="14" height="10" rx="2" />
-                <path stroke-linecap="round" d="M8 11V7a4 4 0 1 1 8 0v4" />
-              </svg>
-            </button>
-            <button
-              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-canvas hover:text-rose-500"
-              title="退出登录"
-              aria-label="退出登录"
-              @click="logout"
-            >
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M15 12H4m0 0 3-3m-3 3 3 3M10 4h7a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-7" />
-              </svg>
-            </button>
+              <div class="border-b border-line-soft px-2.5 py-2">
+                <p class="truncate text-xs font-semibold text-ink">{{ auth.displayName }}</p>
+                <p class="truncate text-[11px] text-slate-500">@{{ auth.username }} · {{ roleLabel }}</p>
+              </div>
+              <div class="py-1">
+                <RouterLink
+                  to="/me"
+                  role="menuitem"
+                  class="flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-ink-soft transition hover:bg-canvas hover:text-ink"
+                  @click="userMenuOpen = false"
+                >
+                  <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <circle cx="12" cy="8" r="3.2" />
+                    <path stroke-linecap="round" d="M5 20c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2" />
+                  </svg>
+                  个人中心
+                </RouterLink>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-ink-soft transition hover:bg-canvas hover:text-ink"
+                  @click="userMenuOpen = false; tokensOpen = true"
+                >
+                  <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 0 1 2 2m4 0a6 6 0 0 1-7.7 5.7L9 19H7v2H4v-3l4.3-4.3A6 6 0 1 1 21 9Z" />
+                  </svg>
+                  我的 MCP 令牌
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-ink-soft transition hover:bg-canvas hover:text-ink"
+                  @click="userMenuOpen = false; openChangePassword()"
+                >
+                  <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <rect x="5" y="11" width="14" height="10" rx="2" />
+                    <path stroke-linecap="round" d="M8 11V7a4 4 0 1 1 8 0v4" />
+                  </svg>
+                  修改密码
+                </button>
+              </div>
+              <div class="border-t border-line-soft pt-1">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition hover:bg-rose-50"
+                  @click="userMenuOpen = false; logout()"
+                >
+                  <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M15 12H4m0 0 3-3m-3 3 3 3M10 4h7a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-7" />
+                  </svg>
+                  退出登录
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </aside>
@@ -823,9 +881,9 @@ function switchProject(code: string): void {
 
         <footer
           v-if="!isWorkbench"
-          class="px-6 pb-6 text-center text-[10.5px] text-slate-600 max-md:px-4"
+          class="px-6 pb-6 text-center text-[11px] text-slate-500 max-md:px-4"
         >
-           {{ APP_NAME }} · FastAPI + Vue3 · 本地部署版
+          {{ APP_NAME }}
         </footer>
       </div>
     </div>

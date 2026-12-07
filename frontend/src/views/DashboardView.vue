@@ -1107,6 +1107,7 @@ function openTask(task: BatchTask): void {
 function openExecution(executionId: number): void {
   void router.push({
     name: 'trace',
+    params: { id: String(executionId) },
     query: { execution: String(executionId), from: 'dashboard' },
   })
 }
@@ -1154,7 +1155,7 @@ onBeforeUnmount(() => {
     <PageHeader
       eyebrow="Dashboard · 系统运行总览"
       title="测试大盘"
-      description="先看结论再看过程：近 24 小时质量是否达标、失败聚集在哪，以及有哪些任务正在跑。"
+      description="近 24 小时评测质量概览、失败聚焦与在途批量任务。"
     >
       <template #actions>
         <button class="btn-ghost" @click="refreshData">刷新</button>
@@ -1358,15 +1359,12 @@ onBeforeUnmount(() => {
     <section v-if="canTask" class="card overflow-hidden">
       <div class="flex items-center justify-between gap-3 px-4 py-2.5">
         <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <span class="inline-grid h-[18px] min-w-[18px] place-items-center rounded-md border border-brand-edge bg-brand-soft px-1 text-[9.5px] font-bold text-brand-deep">
-            ③
-          </span>
-          <b class="text-[12px] font-semibold tracking-[-0.01em] text-ink">运行中</b>
-          <span class="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[9.5px] font-semibold text-indigo-700">
+          <b class="text-sm font-semibold tracking-[-0.01em] text-ink">运行中</b>
+          <span class="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
             <span class="h-[5px] w-[5px] animate-pulse rounded-full bg-indigo-600" />
             实时
           </span>
-          <span class="text-[10px] text-ink-faint">{{ bandMeta }}</span>
+          <span class="text-[11px] text-ink-muted">{{ bandMeta }}</span>
         </div>
         <RouterLink
           :to="{ name: 'tasks' }"
@@ -1459,16 +1457,11 @@ onBeforeUnmount(() => {
         <!-- ④ 通过率趋势 -->
         <section class="card">
           <header class="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
-            <div class="flex min-w-0 items-start gap-2">
-              <span class="mt-0.5 inline-grid h-[18px] min-w-[18px] place-items-center rounded-md border border-brand-edge bg-brand-soft px-1 text-[9.5px] font-bold text-brand-deep">
-                ④
-              </span>
-              <div class="min-w-0">
-                <h2 class="panel-title">通过率趋势</h2>
-                <p class="mt-0.5 text-[10.5px] text-ink-muted">
-                  近 {{ trendDays }} 天每日已判定执行通过率与执行量（不含草稿试跑）
-                </p>
-              </div>
+            <div class="min-w-0">
+              <h2 class="panel-title">通过率趋势</h2>
+              <p class="mt-0.5 text-[11px] text-ink-muted">
+                近 {{ trendDays }} 天已判定执行通过率与执行量
+              </p>
             </div>
             <div class="inline-flex flex-none gap-0.5 rounded-lg bg-slate-100 p-[2px]">
               <button
@@ -1504,7 +1497,6 @@ onBeforeUnmount(() => {
                 </span>
                 <span v-else class="text-ink-faint">近 {{ trendDays }} 天日均 {{ avgVolume }} 次</span>
               </div>
-              <span class="text-[9.5px] text-ink-faint">悬停查看每日明细</span>
             </div>
 
             <DashboardTrendChart v-if="trendPoints.length" :points="trendPoints" />
@@ -1529,22 +1521,16 @@ onBeforeUnmount(() => {
         <!-- ⑤ 失败聚焦 -->
         <section class="card flex flex-1 flex-col">
           <header class="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
-            <div class="flex min-w-0 items-start gap-2">
-              <span class="mt-0.5 inline-grid h-[18px] min-w-[18px] place-items-center rounded-md border border-brand-edge bg-brand-soft px-1 text-[9.5px] font-bold text-brand-deep">
-                ⑤
-              </span>
-              <div class="min-w-0">
-                <h2 class="panel-title">
-                  失败聚焦
-                  <span
-                    class="ml-1.5 text-[10px] font-medium"
-                    :class="failureTotal ? 'text-rose-700' : 'text-ink-faint'"
-                  >
-                    近 24 小时{{ failureTotal ? ' · 需关注' : '' }}
-                  </span>
-                </h2>
-                <p class="mt-0.5 text-[10.5px] text-ink-muted">失败原因分布与最需要复盘的用例、事实</p>
-              </div>
+            <div class="min-w-0">
+              <h2 class="panel-title">
+                失败聚焦
+                <span
+                  class="ml-1.5 text-[11px] font-medium"
+                  :class="failureTotal ? 'text-rose-700' : 'text-ink-faint'"
+                >
+                  近 24 小时{{ failureTotal ? ' · 需关注' : '' }}
+                </span>
+              </h2>
             </div>
           </header>
           <div class="flex flex-1 flex-col px-4 py-3.5">
@@ -1653,7 +1639,7 @@ onBeforeUnmount(() => {
             <div class="min-w-0">
               <h2 class="panel-title">执行来源通过率</h2>
               <p class="mt-0.5 text-[10px]" :class="belowTarget ? 'text-rose-700' : 'text-ink-muted'">
-                近 24h · 按 Execution.source，含样本数
+                近 24h · 按执行来源
               </p>
             </div>
           </header>
@@ -1907,16 +1893,8 @@ onBeforeUnmount(() => {
     <!-- ⑥ 已结束任务 -->
       <section v-if="canTask" class="card overflow-hidden">
         <header class="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
-          <div class="flex min-w-0 items-start gap-2">
-            <span class="mt-0.5 inline-grid h-[18px] min-w-[18px] place-items-center rounded-md border border-brand-edge bg-brand-soft px-1 text-[9.5px] font-bold text-brand-deep">
-              ⑥
-            </span>
-            <div class="min-w-0">
-              <h2 class="panel-title">已结束任务</h2>
-              <p class="mt-0.5 text-[10.5px] text-ink-muted">
-                只列终态任务 · 执行中的任务见上方「运行中」，点击行查看逐用例结果
-              </p>
-            </div>
+          <div class="min-w-0">
+            <h2 class="panel-title">已结束任务</h2>
           </div>
           <RouterLink
             :to="{ name: 'tasks' }"
@@ -2391,9 +2369,8 @@ onBeforeUnmount(() => {
           </aside>
         </div>
 
-        <p class="text-[10px] text-ink-faint">
-          环境对比按 started_at 归窗并排除草稿试跑；波动为每日通过率标准差，抖动为窗口内既通过又失败的用例占比。
-          每 20 秒自动刷新。
+        <p class="text-[11px] text-ink-muted">
+          统计范围排除草稿试跑；每 20 秒自动刷新。
         </p>
       </template>
     </template>

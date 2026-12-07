@@ -129,13 +129,8 @@ function toggleStep(index: number): void {
   <div class="clist">
     <div v-if="!steps.length" class="cempty">
       <TraceIcon name="route" :size="14" />
-      <p v-if="recorded === false">
-        执行记录里本轮 <code>tool_calls</code> 未落库（为 null），界面不补造调用步骤。
-      </p>
-      <p v-else-if="recorded">
-        后端记录本轮没有工具调用（<code>tool_calls</code> 为空数组），界面不补造调用步骤。
-      </p>
-      <p v-else>本轮没有可展示的工具调用记录，界面不补造调用步骤。</p>
+      <p v-if="recorded">本轮未调用工具。</p>
+      <p v-else>本轮无工具调用记录。</p>
     </div>
 
     <template v-else>

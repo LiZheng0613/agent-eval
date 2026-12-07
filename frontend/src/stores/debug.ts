@@ -190,6 +190,7 @@ export const useDebugStore = defineStore('debug', () => {
         if (!fromWorkbench) {
           await router.push({
             name: 'trace',
+            params: { id: String(detail.id) },
             query: {
               execution: String(detail.id),
               from: 'case',

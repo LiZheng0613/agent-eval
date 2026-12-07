@@ -429,8 +429,8 @@ onMounted(() => {
               <thead>
                 <tr>
                   <th class="th w-40">字段</th>
-                  <th class="th">QA 当前</th>
-                  <th class="th">Dev 提交</th>
+                  <th class="th">{{ detail.direction === 'QA_TO_DEV' ? 'DEV 当前' : 'QA 当前' }}</th>
+                  <th class="th">{{ detail.direction === 'QA_TO_DEV' ? 'QA 下发' : 'DEV 提交' }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -454,23 +454,33 @@ onMounted(() => {
           评审意见：{{ detail.review_comment }}
         </div>
 
-        <div v-if="canApprove && detail.status === 'PENDING_REVIEW'" class="rounded-xl border border-line p-3">
+        <div
+          v-if="
+            canApprove &&
+            box === 'incoming' &&
+            detail.status === 'PENDING_REVIEW' &&
+            detail.target_project_id === workspace.currentProject?.id
+          "
+          class="rounded-xl border border-line p-3"
+        >
           <label class="label">评审意见</label>
-<label
-                    v-if="detail.direction === 'DEV_TO_QA' && detail.action_type === 'UPDATE' && detail.target_case_tier === 'QA_GOLDEN'"
-                    class="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800"
-                  >
-                    <input v-model="preserveGolden" type="checkbox" class="mt-0.5" :disabled="!canKeepGolden" />
-                    <span>
-                      目标用例为 <strong>QA_GOLDEN</strong> 黄金用例：默认合入后回落为 QA_BASELINE；勾选「保留黄金集」需具备 case:tier_golden 权限，否则服务端返回 403。
-                      <span v-if="!canKeepGolden" class="font-semibold">（你当前无该权限）</span>
-                    </span>
-                  </label>
-                  <textarea v-model="reviewComment" class="input min-h-20" placeholder="批准可留空；退回修改必须填写具体原因" />
+          <label
+            v-if="detail.direction === 'DEV_TO_QA' && detail.action_type === 'UPDATE' && detail.target_case_tier === 'QA_GOLDEN'"
+            class="mb-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+          >
+            <input v-model="preserveGolden" type="checkbox" class="mt-0.5" :disabled="!canKeepGolden" />
+            <span>
+              目标用例属于<strong>黄金盲测集</strong>：默认合入后回落为基线集；勾选「保留黄金集」需要黄金集管理权限。
+              <span v-if="!canKeepGolden" class="font-semibold">（当前无该权限）</span>
+            </span>
+          </label>
+          <textarea v-model="reviewComment" class="input min-h-20" placeholder="批准可留空；退回修改必须填写具体原因" />
           <div class="mt-2 flex flex-wrap justify-end gap-2">
             <button class="btn-ghost" :disabled="reviewSubmitting" @click="decide('reject')">拒绝</button>
             <button class="btn-ghost" :disabled="reviewSubmitting" @click="decide('changes')">退回修改</button>
-            <button class="btn-primary" :disabled="reviewSubmitting" @click="decide('approve')">批准晋级</button>
+            <button class="btn-primary" :disabled="reviewSubmitting" @click="decide('approve')">
+              {{ detail.direction === 'QA_TO_DEV' ? '批准接收' : '批准晋级' }}
+            </button>
           </div>
         </div>
       </div>

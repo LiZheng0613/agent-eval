@@ -53,7 +53,8 @@ let detailLoadSeq = 0
 let unmounted = false
 
 const executionId = computed(() => {
-  const value = Number(route.query.execution)
+  const raw = route.params.id ?? route.query.execution
+  const value = Number(Array.isArray(raw) ? raw[0] : raw)
   return Number.isFinite(value) && value > 0 ? value : null
 })
 

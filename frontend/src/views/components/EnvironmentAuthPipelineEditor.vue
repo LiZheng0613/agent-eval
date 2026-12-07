@@ -1,17 +1,29 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import TemplateVariableTips from '../../components/TemplateVariableTips.vue'
 import type { ExtractRule, PreHookStep } from '../../types'
 import {
   createPreHookStep,
   movePreHookStep,
   normalizePreHookSteps,
+  preHookVariableKeys,
   togglePreHookStep,
 } from '../../utils/authPipeline'
+import { buildEnvTemplateGroups } from '../../utils/templateVariables'
 
 const props = defineProps<{
   modelValue: PreHookStep[]
+  envVarKeys?: string[]
   disabled?: boolean
 }>()
+
+const pipelineTipGroups = computed(() =>
+  buildEnvTemplateGroups({
+    mode: 'prehook',
+    envVarKeys: props.envVarKeys ?? [],
+    prehookVarKeys: preHookVariableKeys(props.modelValue),
+  }),
+)
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: PreHookStep[]): void
@@ -98,16 +110,23 @@ function extractSummary(value: string | ExtractRule): string {
   <div class="pipeline">
     <div class="pipeline-head">
       <div>
-        <p class="pipeline-title">多步前置鉴权链（pre_hooks）</p>
+        <p class="pipeline-title">多步前置鉴权链</p>
         <p class="pipeline-hint">
-          按顺序执行登录 → 建会话 → 主对话；每步 Set-Cookie 仅在本执行内粘性复用，跨主机需开启桥接。
+          按顺序执行登录、建会话与主对话，单次执行内自动复用 Cookie。
         </p>
       </div>
-      <button type="button" class="btn-ghost" :disabled="disabled" @click="addStep">+ 添加步骤</button>
+      <div class="flex items-center gap-2">
+        <TemplateVariableTips
+          :groups="pipelineTipGroups"
+          title="鉴权流水线可用变量与表达式"
+          subtitle="可用于各步骤的 path / headers / cookies / body / skip_if，后续步骤可引用前序步骤 extract 提取的变量"
+        />
+        <button type="button" class="btn-ghost" :disabled="disabled" @click="addStep">+ 添加步骤</button>
+      </div>
     </div>
 
     <div v-if="!modelValue.length" class="pipeline-empty">
-      未配置多步鉴权链。可继续使用下方老的单步前置接口（pre_hook）。
+      尚未配置多步鉴权链；如只需单步换 Token，可使用上方的单步前置接口。
     </div>
 
     <div v-for="(step, index) in modelValue" :key="step.step_id || index" class="pipeline-step">

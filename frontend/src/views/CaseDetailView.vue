@@ -366,6 +366,18 @@ async function openUpstreamDiff(): Promise<void> {
   }
 }
 
+async function ignoreUpstreamChange(): Promise<void> {
+  if (!item.value) return
+  try {
+    await api.caseFlow.ignoreUpstream(item.value.id)
+    toast.success('已标记保留本地调测稿，忽略本次上游版本更新')
+    upstreamDiffOpen.value = false
+    await refresh()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
 async function submitTransferToDev(): Promise<void> {
   if (!item.value) return
   const ok = await confirm({
@@ -788,6 +800,7 @@ function openTrace(executionId: number): void {
   trendOpen.value = false
   void router.push({
     name: 'trace',
+    params: { id: String(executionId) },
     query: { execution: String(executionId), from: 'case' },
   })
 }
@@ -1650,8 +1663,15 @@ onBeforeUnmount(() => {
         </table>
       </div>
       <template #footer>
+        <button
+          v-if="item && upstreamDiff && upstreamDiff.changes.length > 0 && canInProject('case:update')"
+          class="btn-ghost mr-auto"
+          @click="ignoreUpstreamChange"
+        >
+          保留本地调测稿（忽略此版本更新）
+        </button>
         <button class="btn-ghost" @click="upstreamDiffOpen = false">关闭</button>
-        <span class="text-[11px] text-slate-500">直接覆盖已停用，请由 QA 在用例库发起「下发用例给开发」。</span>
+        <span class="text-xs text-slate-500">如需覆盖本地用例，请由 QA 发起「下发用例给开发」。</span>
       </template>
     </BaseModal>
   </div>

@@ -14,13 +14,13 @@ const tabs = computed(() => ALL_TABS.filter((item) => canPlatform(item.permissio
 </script>
 
 <template>
-  <div class="inline-flex items-center gap-0.5 rounded-xl bg-[#ececf1] p-0.5">
+  <div class="inline-flex flex-wrap items-center gap-1 rounded-tile border border-line bg-white p-1 shadow-tile">
     <RouterLink
       v-for="item in tabs"
       :key="item.name"
       :to="{ name: item.name }"
-      class="inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[11.5px] font-semibold transition"
-      :class="route.meta.accessTab === item.tab ? 'bg-white text-ink shadow-xs' : 'text-slate-500 hover:text-ink'"
+      class="tab-btn"
+      :class="{ 'tab-btn-active': route.meta.accessTab === item.tab }"
     >
       {{ item.label }}
     </RouterLink>

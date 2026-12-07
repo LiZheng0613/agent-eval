@@ -463,14 +463,14 @@ const tokenKpi = computed(() => {
  */
 const selfCheckEmptyText = computed(() => {
   if (model.value.selfCheckSkipReason) {
-    return `执行记录：${model.value.selfCheckSkipReason}（self_check = SKIPPED）；页面不补造自检内容。`
+    return `本次未触发追问自检：${model.value.selfCheckSkipReason}。`
   }
   if (props.detail?.status === 'ERROR' || props.detail?.status === 'ABORTED') {
-    return '执行以异常 / 终止结束，未进入追问自检；没有 self_check 记录。'
+    return '本次执行因异常或终止结束，未进入追问自检。'
   }
   const term = terminationLabelOf(props.detail)
-  if (term) return `执行以${term}结束，本次没有 self_check 记录；页面不补造自检内容。`
-  return '本次执行没有 self_check 记录（任务未开启或本次未触发）；页面不补造自检内容。'
+  if (term) return `本次执行以${term}结束，未触发追问自检。`
+  return '本次执行未开启或未触发追问自检。'
 })
 
 const sessionConsistent = computed(() => model.value.session.sessionIds.length <= 1)
@@ -580,12 +580,9 @@ const chainRecordedTurns = computed(() => model.value.turns.filter((turn) => tur
 const chainEmptyText = computed(() => {
   const total = model.value.turns.length
   if (chainRecordedTurns.value === total) {
-    return '所有轮次的 tool_calls 都是空数组，后端记录本轮没有工具调用；页面不补造调用步骤。'
+    return '本次对话各轮均无工具调用。'
   }
-  if (chainRecordedTurns.value === 0) {
-    return '所有轮次的 tool_calls 都未落库（为 null），页面不补造调用步骤。'
-  }
-  return '部分轮次的 tool_calls 未落库、其余为空数组，页面不补造调用步骤。'
+  return '本次执行未记录工具调用步骤。'
 })
 
 const chainAvgSteps = computed(() => {
@@ -1405,8 +1402,8 @@ async function copyTraceUid(): Promise<void> {
           <EmptyState
             v-if="!snapshot"
             compact
-            title="没有执行快照"
-            description="执行记录未保存 case_snapshot；快照页不补造请求变量、期望答案与判分口径。"
+            title="暂无执行快照"
+            description="本次执行未保存用例快照信息。"
           />
           <div v-else class="space-y-3">
             <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
@@ -1469,19 +1466,19 @@ async function copyTraceUid(): Promise<void> {
                 <p v-if="!snapshot?.expected_answer && !snapshotTurnExpects.length" class="mt-2 text-[11px] text-slate-400">
                   {{
                     snapshotHasRuleExpect
-                      ? '快照没有文本期望答案（expected_answer 与 turns[].expected_answer 均为空）；本用例的期望以 expected_rules 规则表达，见下方原始快照 JSON。'
-                      : '快照未保存期望答案（expected_answer 与 turns[].expected_answer 均为空），也没有 expected_rules。'
+                      ? '本用例通过规则定义期望，详见下方原始快照。'
+                      : '未配置文本期望答案或校验规则。'
                   }}
                 </p>
-                <p v-if="snapshotTurnExpects.length" class="mt-2 text-[10px] text-slate-500">
+                <p v-if="snapshotTurnExpects.length" class="mt-2 text-[11px] text-slate-500">
                   {{
                     snapshotTurns.length > snapshotTurnExpects.length
-                      ? `快照共 ${snapshotTurns.length} 轮，其中 ${snapshotTurnExpects.length} 轮有逐轮期望（用例快照 turns[].expected_answer）；其余轮次期望为空。`
-                      : `快照共 ${snapshotTurns.length} 轮，逐轮期望来自用例快照 turns[].expected_answer。`
+                      ? `共 ${snapshotTurns.length} 轮，其中 ${snapshotTurnExpects.length} 轮配置了逐轮期望。`
+                      : `共 ${snapshotTurns.length} 轮，均配置了逐轮期望。`
                   }}
                 </p>
-                <p v-else-if="snapshot?.expected_answer" class="mt-2 text-[10px] text-slate-500">
-                  快照只有执行级期望答案，没有逐轮期望。
+                <p v-else-if="snapshot?.expected_answer" class="mt-2 text-[11px] text-slate-500">
+                  仅配置执行级期望答案。
                 </p>
               </div>
 
@@ -1499,38 +1496,32 @@ async function copyTraceUid(): Promise<void> {
                   >{{ gateChipText }}</span>
                   <span
                     class="rounded-sm border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
-                    :title="detail.grading_mode === 'ANSWER_CONTRACT'
-                      ? `来源：${PASS_LINE_SOURCE_LABEL[model.passLineSource]}；契约模式 pass 由四项闸门与终止状态决定，该阈值随执行落库、不参与判定`
-                      : `来源：${PASS_LINE_SOURCE_LABEL[model.passLineSource]}`"
+                    :title="`来源：${PASS_LINE_SOURCE_LABEL[model.passLineSource]}`"
                   >{{ passLineChipText }}</span>
                 </div>
-                <p class="mt-2 text-[10px] leading-relaxed text-slate-500">
+                <p class="mt-2 text-[11px] leading-relaxed text-slate-500">
                   {{ detail.grading_mode === 'ANSWER_CONTRACT'
-                    ? '契约模式：最终答案正确性优先，pass 由四项契约闸门与终止状态决定，质量分仅作参考；工具调用轨迹仅用于失败诊断。'
+                    ? '答案契约模式：由四道闸门决定最终结论，质量分仅作参考。'
                     : detail.grading_mode === 'RUBRIC'
-                      ? '旧评分模式（RUBRIC）：执行记录只保留执行级综合分与最终结论，逐轮四维与裁判理由未留存；是否同时跑过规则未落库，页面不推断。'
-                      : 'LEGACY 模式：规则 + LLM 裁判四维加权，硬门槛与总分同时满足才通过。' }}
+                      ? '历史评分模式：保留执行级综合分与最终结论。'
+                      : '4 维评分模式：规则硬校验与裁判四维加权同时满足即通过。' }}
                 </p>
               </div>
 
               <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-3">
                 <p class="flex items-center gap-1 text-[11px] font-medium text-slate-700">
-                  与当前用例的差异
-                  <span class="rounded-sm bg-white px-1 font-mono text-[10px] text-slate-400">—</span>
+                  快照说明
                 </p>
-                <p class="mt-2 text-[11px] leading-relaxed text-slate-400">
-                  执行记录只保存本次快照，未保存当前用例版本与最新规则，无法计算差异。
-                </p>
-                <p class="mt-2 text-[10px] leading-relaxed text-slate-500">
-                  快照已固化本次执行的变量与期望答案，后续编辑用例不会改写历史判定。
+                <p class="mt-2 text-[11px] leading-relaxed text-slate-500">
+                  快照在执行时固化了变量、期望与判分口径，后续修改用例不会影响本次历史结果。
                 </p>
               </div>
             </div>
 
             <div class="grid gap-3 lg:grid-cols-2">
               <details class="rounded-xl border border-slate-200 bg-white">
-                <summary class="cursor-pointer px-3 py-2 text-[11px] font-medium text-slate-700">
-                  原始快照 JSON · case_snapshot（只读）
+                <summary class="cursor-pointer px-3 py-2 text-xs font-medium text-slate-700">
+                  原始执行快照（JSON 只读）
                 </summary>
                 <div class="border-t border-slate-100 p-2">
                   <JsonViewer :value="detail.case_snapshot" label="case_snapshot" max-height="360px" />
@@ -1683,24 +1674,26 @@ async function copyTraceUid(): Promise<void> {
                   工具调用统计
                   <span class="rounded-sm bg-white px-1 font-mono text-[10px] text-slate-500">{{ toolStats.length }}</span>
                 </p>
-                <table class="mt-2 w-full text-left text-[10px]">
-                  <thead>
-                    <tr class="text-slate-400">
-                      <th class="py-1 font-medium">工具</th>
-                      <th class="py-1 text-right font-medium">调用</th>
-                      <th class="py-1 text-right font-medium">失败</th>
-                      <th class="py-1 text-right font-medium">平均耗时</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="row in visibleToolStats" :key="row.tool" class="border-t border-slate-200/70">
-                      <td class="max-w-[220px] truncate py-1 font-mono text-slate-600" :title="row.tool">{{ row.tool }}</td>
-                      <td class="py-1 text-right font-mono text-slate-700">{{ row.calls }}</td>
-                      <td class="py-1 text-right font-mono" :class="row.fail ? 'text-rose-600' : 'text-slate-500'">{{ row.fail }}</td>
-                      <td class="py-1 text-right font-mono text-slate-500">{{ row.avg === null ? '—' : `${row.avg}ms` }}</td>
-                    </tr>
-                  </tbody>
-                </table>
+                <div class="mt-2 overflow-x-auto">
+                  <table class="w-full text-left text-[11px]">
+                    <thead>
+                      <tr class="text-slate-400">
+                        <th class="py-1 font-medium">工具</th>
+                        <th class="py-1 text-right font-medium">调用</th>
+                        <th class="py-1 text-right font-medium">失败</th>
+                        <th class="py-1 text-right font-medium">平均耗时</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="row in visibleToolStats" :key="row.tool" class="border-t border-slate-200/70">
+                        <td class="max-w-[220px] truncate py-1 font-mono text-slate-600" :title="row.tool">{{ row.tool }}</td>
+                        <td class="py-1 text-right font-mono text-slate-700">{{ row.calls }}</td>
+                        <td class="py-1 text-right font-mono" :class="row.fail ? 'text-rose-600' : 'text-slate-500'">{{ row.fail }}</td>
+                        <td class="py-1 text-right font-mono text-slate-500">{{ row.avg === null ? '—' : `${row.avg}ms` }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
                 <button
                   v-if="restToolStats.length && !toolStatsOpen"
                   type="button"

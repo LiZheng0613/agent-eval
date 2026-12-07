@@ -5,12 +5,16 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api'
-import { ApiError } from '../api/client'
+import { ApiError, notifyTokenRotated, setToken } from '../api/client'
 import MyMcpTokensModal from '../components/MyMcpTokensModal.vue'
+import PageHeader from '../components/PageHeader.vue'
+import TemplateVariableTips from '../components/TemplateVariableTips.vue'
+import { WEBHOOK_TEMPLATE_GROUPS } from '../utils/templateVariables'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useNotificationStream } from '../composables/useNotificationStream'
+import { formatDateTime } from '../utils/format'
 import type {
   NotificationCatalog,
   NotificationChannel,
@@ -101,8 +105,38 @@ function itemLink(item: NotificationDeliveryItem): string {
   if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
     return `${prefix}/promotions`
   }
-  if (item.event_type.startsWith('telemetry.')) return `${prefix}/trace`
+  if (item.event_type.startsWith('telemetry.')) {
+    const execId = Number(item.resource_id)
+    if (Number.isFinite(execId) && execId > 0) {
+      return `${prefix}/traces/${execId}?execution=${execId}`
+    }
+    return `${prefix}/settings?tab=telemetry`
+  }
   return '/me'
+}
+
+const eventLabelMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const group of catalog.value?.groups ?? []) {
+    for (const ev of group.events) {
+      map[ev.event_type] = ev.display_name
+    }
+  }
+  return map
+})
+
+function eventDisplayName(eventType: string): string {
+  return eventLabelMap.value[eventType] ?? eventType
+}
+
+function deliveryStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    SENT: '已发送',
+    PENDING: '待发送',
+    FAILED: '发送失败',
+    SKIPPED: '已跳过',
+  }
+  return labels[status] ?? status
 }
 
 useNotificationStream(
@@ -226,10 +260,13 @@ async function loadCatalogAndMatrix(): Promise<void> {
   }
 }
 
-function toggleGroup(category: string, target: 'inbox' | 'websocket', enabled: boolean): void {
+function toggleGroup(category: string, target: 'inbox' | 'websocket', mode: true | 'invert'): void {
   const group = catalog.value?.groups.find((item) => item.category === category)
   if (!group) return
-  for (const event of group.events) ensureCell(event.event_type)[target] = enabled
+  for (const event of group.events) {
+    const cell = ensureCell(event.event_type)
+    cell[target] = mode === 'invert' ? !cell[target] : true
+  }
 }
 
 async function savePreferences(): Promise<void> {
@@ -481,11 +518,19 @@ async function changePassword(): Promise<void> {
   }
   pwdSaving.value = true
   try {
-    await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword)
+    const res = await api.changePassword(pwdForm.oldPassword, pwdForm.newPassword)
+    if (res?.access_token) {
+      setToken(res.access_token)
+      auth.token = res.access_token
+    }
+    if (res?.user) {
+      auth.applyProfile(res.user)
+    }
+    notifyTokenRotated()
     pwdForm.oldPassword = ''
     pwdForm.newPassword = ''
     pwdForm.confirmPassword = ''
-    toast.success('密码已修改，请使用新密码重新登录')
+    toast.success('密码修改成功，当前会话已自动刷新')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '修改密码失败')
   } finally {
@@ -498,6 +543,10 @@ const domainOptions = computed(() => workspace.domains.map((group) => group.doma
 const projectOptions = computed(() => workspace.domains.flatMap((group) => group.projects))
 
 onMounted(async () => {
+  const queryTab = new URLSearchParams(window.location.search).get('tab') as TabKey | null
+  if (queryTab && tabs.some((item) => item.key === queryTab)) {
+    activeTab.value = queryTab
+  }
   if (!workspace.loaded) await workspace.loadWorkspaces().catch(() => undefined)
   await Promise.all([loadInbox(), loadCatalogAndMatrix(), loadDeliveries()])
   resetChannelForm()
@@ -506,166 +555,171 @@ onMounted(async () => {
 
 <template>
   <section class="space-y-4">
-    <header class="rounded-2xl border border-line bg-white p-5">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 class="text-lg font-semibold text-ink">个人中心</h1>
-          <p class="mt-1 text-[12px] text-slate-500">自主管理站内通知、WebSocket 实时推送、外部通道与 MCP 令牌</p>
-        </div>
-        <div class="flex items-center gap-2 text-[12px]">
-          <span class="rounded-full bg-brand-soft px-3 py-1 font-semibold text-brand">{{ auth.displayName }}</span>
-          <span class="rounded-full bg-rose-50 px-3 py-1 font-semibold text-rose-600">{{ unreadCount }} 未读</span>
-        </div>
-      </div>
-      <nav class="mt-4 flex flex-wrap gap-1">
-        <button
-          v-for="tab in tabs"
-          :key="tab.key"
-          type="button"
-          class="rounded-lg px-3 py-1.5 text-[12px] font-medium transition"
-          :class="activeTab === tab.key ? 'bg-brand text-white' : 'text-slate-500 hover:bg-canvas hover:text-ink'"
-          @click="activeTab = tab.key; if (tab.key === 'deliveries') void loadDeliveries()"
-        >
-          {{ tab.label }}
-        </button>
-      </nav>
-    </header>
+    <PageHeader
+      eyebrow="PERSONAL · 个人中心"
+      title="个人中心"
+      description="管理消息收件箱、通知订阅、外部接收渠道与账号安全。"
+    >
+      <template #meta>
+        <span class="rounded-full bg-brand-soft px-3 py-1 text-xs font-semibold text-brand">{{ auth.displayName }}</span>
+        <span class="rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-600">{{ unreadCount }} 未读</span>
+      </template>
+    </PageHeader>
+
+    <div class="inline-flex flex-wrap items-center gap-1 rounded-tile border border-line bg-white p-1 shadow-tile">
+      <button
+        v-for="tab in tabs"
+        :key="tab.key"
+        type="button"
+        class="tab-btn"
+        :class="{ 'tab-btn-active': activeTab === tab.key }"
+        @click="activeTab = tab.key; if (tab.key === 'deliveries') void loadDeliveries()"
+      >
+        {{ tab.label }}
+      </button>
+    </div>
 
     <!-- 消息收件箱 -->
-    <div v-if="activeTab === 'inbox'" class="rounded-2xl border border-line bg-white p-4">
-      <div class="flex flex-wrap items-center gap-2">
-        <label class="flex items-center gap-1 text-[12px] text-slate-600">
+    <div v-if="activeTab === 'inbox'" class="card p-5">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <label class="flex shrink-0 items-center gap-1.5 text-xs text-slate-600">
           <input v-model="unreadOnly" type="checkbox" @change="loadInbox" /> 仅未读
         </label>
-        <select v-model="categoryFilter" class="input" @change="loadInbox">
+        <select v-model="categoryFilter" class="input !w-40 !py-1.5 text-xs" @change="loadInbox">
           <option value="">全部分类</option>
           <option v-for="group in categoryOptions" :key="group.category" :value="group.category">{{ group.label }}</option>
         </select>
-        <select v-model="projectFilter" class="input" @change="loadInbox">
+        <select v-model="projectFilter" class="input !w-48 !py-1.5 text-xs" @change="loadInbox">
           <option value="">全部项目</option>
           <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }}</option>
         </select>
-        <button type="button" class="btn ml-auto" @click="markAllRead">全部已读</button>
-        <button type="button" class="btn" @click="loadInbox">刷新</button>
+        <button type="button" class="btn btn-xs ml-auto" @click="markAllRead">全部已读</button>
+        <button type="button" class="btn btn-xs" @click="loadInbox">刷新</button>
       </div>
-      <p v-if="inboxLoading" class="py-6 text-center text-[12px] text-slate-400">加载中…</p>
+      <p v-if="inboxLoading" class="py-8 text-center text-xs text-slate-400">加载中…</p>
       <div v-else-if="inbox.length" class="mt-3 divide-y divide-line-soft">
         <article v-for="item in inbox" :key="item.id" class="py-3">
-          <div class="flex items-start gap-2">
+          <div class="flex items-start gap-2.5">
             <span v-if="!item.read_at" class="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-rose-500"></span>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <p class="text-[13px] font-semibold text-ink">{{ item.title }}</p>
-                <span v-if="item.project_code" class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">{{ item.project_code }}</span>
-                <span class="rounded px-1.5 py-0.5 text-[10px]" :class="{
+                <span v-if="item.project_code" class="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">{{ item.project_code }}</span>
+                <span class="rounded px-1.5 py-0.5 text-[11px] font-medium" :class="{
                   'bg-rose-50 text-rose-600': item.level === 'error',
-                  'bg-amber-50 text-amber-600': item.level === 'warning',
-                  'bg-emerald-50 text-emerald-600': item.level === 'success',
-                  'bg-indigo-50 text-indigo-600': item.level === 'info',
-                }">{{ item.event_type }}</span>
+                  'bg-amber-50 text-amber-700': item.level === 'warning',
+                  'bg-emerald-50 text-emerald-700': item.level === 'success',
+                  'bg-indigo-50 text-indigo-700': item.level === 'info',
+                }">{{ eventDisplayName(item.event_type) }}</span>
               </div>
-              <p class="mt-1 text-[12px] leading-relaxed text-slate-600">{{ item.message }}</p>
-              <div class="mt-1 flex flex-wrap items-center gap-3 text-[11px]">
-                <span class="text-slate-400">{{ item.created_at }}</span>
-                <button v-if="!item.read_at" type="button" class="text-brand" @click="markRead(item)">标为已读</button>
-                <RouterLink :to="itemLink(item)" class="text-slate-500">查看资源</RouterLink>
+              <p class="mt-1 text-xs leading-relaxed text-slate-600">{{ item.message }}</p>
+              <div class="mt-1.5 flex flex-wrap items-center gap-3 text-[11px]">
+                <span class="text-slate-400">{{ formatDateTime(item.created_at) }}</span>
+                <button v-if="!item.read_at" type="button" class="font-medium text-brand hover:underline" @click="markRead(item)">标为已读</button>
+                <RouterLink :to="itemLink(item)" class="text-slate-600 hover:text-ink">查看资源</RouterLink>
               </div>
             </div>
           </div>
         </article>
       </div>
-      <p v-else class="py-8 text-center text-[12px] text-slate-400">暂无通知</p>
+      <p v-else class="py-8 text-center text-xs text-slate-400">暂无通知</p>
     </div>
 
     <!-- 订阅与推送开关 -->
     <div v-else-if="activeTab === 'matrix'" class="space-y-4">
-      <div class="rounded-2xl border border-line bg-white p-4">
-        <h2 class="text-[13px] font-semibold text-ink">全局总开关</h2>
+      <div class="card p-5">
+        <h2 class="panel-title">全局总开关</h2>
         <div class="mt-3 grid gap-3 md:grid-cols-3">
-          <label class="rounded-xl border border-line-soft p-3">
-            <span class="text-[12px] font-semibold text-ink">站内通知</span>
-            <p class="mt-0.5 text-[11px] text-slate-500">默认开启，收件箱持久化未读</p>
-            <input v-model="preferences.inbox_enabled" type="checkbox" class="mt-2" />
+          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 hover:border-line">
+            <div>
+              <span class="text-xs font-semibold text-ink">站内通知</span>
+              <p class="mt-0.5 text-[11px] text-slate-500">在站内收件箱保留消息记录</p>
+            </div>
+            <input v-model="preferences.inbox_enabled" type="checkbox" class="mt-0.5" />
           </label>
-          <label class="rounded-xl border border-line-soft p-3">
-            <span class="text-[12px] font-semibold text-ink">WebSocket 实时推送</span>
-            <p class="mt-0.5 text-[11px] text-slate-500">默认开启，铃铛实时未读</p>
-            <input v-model="preferences.websocket_enabled" type="checkbox" class="mt-2" />
+          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 hover:border-line">
+            <div>
+              <span class="text-xs font-semibold text-ink">实时消息推送</span>
+              <p class="mt-0.5 text-[11px] text-slate-500">侧边栏铃铛实时更新未读提醒</p>
+            </div>
+            <input v-model="preferences.websocket_enabled" type="checkbox" class="mt-0.5" />
           </label>
-          <label class="rounded-xl border border-line-soft p-3">
-            <span class="text-[12px] font-semibold text-ink">外部通道推送</span>
-            <p class="mt-0.5 text-[11px] text-slate-500">默认关闭，启用后写入 Outbox</p>
-            <input v-model="preferences.external_push_enabled" type="checkbox" class="mt-2" />
+          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 hover:border-line">
+            <div>
+              <span class="text-xs font-semibold text-ink">外部通道推送</span>
+              <p class="mt-0.5 text-[11px] text-slate-500">开启后按下方订阅推送至外部 Webhook / 机器人</p>
+            </div>
+            <input v-model="preferences.external_push_enabled" type="checkbox" class="mt-0.5" />
           </label>
         </div>
-        <div class="mt-3 flex flex-wrap items-center gap-2 text-[12px]">
-          <span class="text-slate-500">免打扰时段</span>
-          <input v-model="quietStart" type="time" class="input" />
+        <div class="mt-4 flex flex-wrap items-center gap-2.5 text-xs">
+          <span class="shrink-0 text-slate-600">免打扰时段</span>
+          <input v-model="quietStart" type="time" class="input !w-32 !py-1.5 text-xs" />
           <span class="text-slate-400">至</span>
-          <input v-model="quietEnd" type="time" class="input" />
-          <button type="button" class="btn ml-auto" @click="savePreferences">保存总开关</button>
+          <input v-model="quietEnd" type="time" class="input !w-32 !py-1.5 text-xs" />
+          <button type="button" class="btn-primary btn-xs ml-auto" @click="savePreferences">保存总开关</button>
         </div>
       </div>
 
-      <div class="rounded-2xl border border-line bg-white p-4">
+      <div class="card p-5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-[13px] font-semibold text-ink">消息类型 × 投递目标勾选矩阵</h2>
-          <div class="flex items-center gap-2">
-            <RouterLink to="/me" class="text-[11px] text-slate-500" @click="activeTab = 'channels'">管理外部通道</RouterLink>
-            <button type="button" class="btn" :disabled="matrixSaving || !matrixReady" @click="saveMatrix">{{ matrixSaving ? '保存中…' : '保存矩阵' }}</button>
+          <h2 class="panel-title">消息类型 × 投递目标勾选矩阵</h2>
+          <div class="flex items-center gap-3">
+            <button type="button" class="text-xs text-slate-500 hover:text-ink" @click="activeTab = 'channels'">管理外部通道</button>
+            <button type="button" class="btn-primary btn-xs" :disabled="matrixSaving || !matrixReady" @click="saveMatrix">{{ matrixSaving ? '保存中…' : '保存矩阵' }}</button>
           </div>
         </div>
         <div v-for="group in catalog?.groups ?? []" :key="group.category" class="mt-4">
-          <div class="flex flex-wrap items-center gap-2 border-b border-line-soft pb-1">
-            <p class="text-[12px] font-semibold text-ink">{{ group.label }}</p>
-            <button type="button" class="text-[11px] text-brand" @click="toggleGroup(group.category, 'inbox', true)">全选站内</button>
-            <button type="button" class="text-[11px] text-slate-500" @click="toggleGroup(group.category, 'inbox', false)">反选站内</button>
-            <button type="button" class="text-[11px] text-brand" @click="toggleGroup(group.category, 'websocket', true)">全选 WS</button>
-            <button type="button" class="text-[11px] text-slate-500" @click="toggleGroup(group.category, 'websocket', false)">反选 WS</button>
+          <div class="flex flex-wrap items-center gap-2.5 border-b border-line-soft pb-1.5">
+            <p class="text-xs font-semibold text-ink">{{ group.label }}</p>
+            <button type="button" class="text-[11px] font-medium text-brand hover:underline" @click="toggleGroup(group.category, 'inbox', true)">全选站内</button>
+            <button type="button" class="text-[11px] text-slate-500 hover:text-ink" @click="toggleGroup(group.category, 'inbox', 'invert')">反选站内</button>
+            <button type="button" class="text-[11px] font-medium text-brand hover:underline" @click="toggleGroup(group.category, 'websocket', true)">全选 WS</button>
+            <button type="button" class="text-[11px] text-slate-500 hover:text-ink" @click="toggleGroup(group.category, 'websocket', 'invert')">反选 WS</button>
           </div>
           <div class="mt-2 overflow-x-auto">
-            <table class="min-w-full text-left text-[12px]">
-              <thead class="text-[11px] text-slate-500">
+            <table class="table-shell">
+              <thead>
                 <tr>
-                  <th class="px-2 py-1">消息类型</th>
-                  <th class="px-2 py-1">站内</th>
-                  <th class="px-2 py-1">WebSocket</th>
-                  <th v-for="channel in channelList" :key="channel.id" class="px-2 py-1">{{ channel.name }}</th>
-                  <th class="px-2 py-1">作用域</th>
-                  <th class="px-2 py-1">条件阈值</th>
+                  <th class="th">消息类型</th>
+                  <th class="th w-16">站内</th>
+                  <th class="th w-20">实时</th>
+                  <th v-for="channel in channelList" :key="channel.id" class="th">{{ channel.name }}</th>
+                  <th class="th w-52">作用域</th>
+                  <th class="th w-28">条件阈值</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="event in group.events" :key="event.event_type" class="border-t border-line-soft">
-                  <td class="px-2 py-2">
-                    <p class="font-medium text-ink">{{ event.display_name }}</p>
-                    <p class="text-[10px] text-slate-400">{{ event.event_type }}</p>
+                <tr v-for="event in group.events" :key="event.event_type">
+                  <td class="td">
+                    <p class="text-xs font-medium text-ink">{{ event.display_name }}</p>
+                    <p v-if="event.description" class="mt-0.5 text-[11px] text-slate-500">{{ event.description }}</p>
                   </td>
-                  <td class="px-2 py-2">
+                  <td class="td">
                     <input
                       type="checkbox"
                       :checked="ensureCell(event.event_type).inbox"
                       @change="ensureCell(event.event_type).inbox = ($event.target as HTMLInputElement).checked"
                     />
                   </td>
-                  <td class="px-2 py-2">
+                  <td class="td">
                     <input
                       type="checkbox"
                       :checked="ensureCell(event.event_type).websocket"
                       @change="ensureCell(event.event_type).websocket = ($event.target as HTMLInputElement).checked"
                     />
                   </td>
-                  <td v-for="channel in channelList" :key="channel.id" class="px-2 py-2">
+                  <td v-for="channel in channelList" :key="channel.id" class="td">
                     <input
                       type="checkbox"
                       :checked="Boolean(ensureCell(event.event_type).channels[channel.id])"
                       @change="ensureCell(event.event_type).channels[channel.id] = ($event.target as HTMLInputElement).checked"
                     />
                   </td>
-                  <td class="px-2 py-2">
-                    <div class="flex flex-col gap-1">
+                  <td class="td">
+                    <div class="flex flex-col gap-1.5">
                       <select
-                        class="input"
+                        class="input !w-44 !py-1 text-xs"
                         :value="ensureCell(event.event_type).scope"
                         @change="ensureCell(event.event_type).scope = ($event.target as HTMLSelectElement).value as NotificationScopeType"
                       >
@@ -676,7 +730,7 @@ onMounted(async () => {
                       </select>
                       <select
                         v-if="ensureCell(event.event_type).scope === 'DOMAIN'"
-                        class="input"
+                        class="input !w-44 !py-1 text-xs"
                         :value="ensureCell(event.event_type).domainId ?? ''"
                         @change="ensureCell(event.event_type).domainId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
@@ -685,7 +739,7 @@ onMounted(async () => {
                       </select>
                       <select
                         v-if="ensureCell(event.event_type).scope === 'PROJECT'"
-                        class="input"
+                        class="input !w-44 !py-1 text-xs"
                         :value="ensureCell(event.event_type).projectId ?? ''"
                         @change="ensureCell(event.event_type).projectId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
@@ -694,10 +748,10 @@ onMounted(async () => {
                       </select>
                     </div>
                   </td>
-                  <td class="px-2 py-2">
+                  <td class="td">
                     <input
                       v-if="supportsThreshold(event)"
-                      class="input w-24"
+                      class="input !w-24 !py-1 text-xs"
                       type="number"
                       min="0"
                       max="100"
@@ -712,40 +766,42 @@ onMounted(async () => {
             </table>
           </div>
         </div>
-        <p v-if="!(catalog?.groups ?? []).length" class="py-6 text-center text-[12px] text-slate-400">事件目录加载中…</p>
+        <p v-if="!(catalog?.groups ?? []).length" class="py-6 text-center text-xs text-slate-400">事件目录加载中…</p>
       </div>
     </div>
 
     <!-- 外部接收渠道 -->
     <div v-else-if="activeTab === 'channels'" class="grid gap-4 lg:grid-cols-2">
-      <div class="rounded-2xl border border-line bg-white p-4">
+      <div class="card p-5">
         <div class="flex items-center justify-between">
-          <h2 class="text-[13px] font-semibold text-ink">已配置通道</h2>
-          <button type="button" class="btn" @click="resetChannelForm">新建通道</button>
+          <h2 class="panel-title">已配置通道</h2>
+          <button type="button" class="btn btn-xs" @click="resetChannelForm">新建通道</button>
         </div>
-        <div v-if="channelList.length" class="mt-3 space-y-2">
-          <div v-for="channel in channelList" :key="channel.id" class="rounded-xl border border-line-soft p-3">
+        <div v-if="channelList.length" class="mt-3 space-y-2.5">
+          <div v-for="channel in channelList" :key="channel.id" class="rounded-xl border border-line-soft p-3.5">
             <div class="flex flex-wrap items-center gap-2">
-              <p class="text-[12.5px] font-semibold text-ink">{{ channel.name }}</p>
-              <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">{{ channel.channel_type }}</span>
-              <span class="text-[10px]" :class="channel.is_active ? 'text-emerald-600' : 'text-slate-400'">{{ channel.is_active ? '启用' : '停用' }}</span>
-              <span v-if="channel.last_test_status" class="text-[10px]" :class="channel.last_test_status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">{{ channel.last_test_status }}</span>
+              <p class="text-[13px] font-semibold text-ink">{{ channel.name }}</p>
+              <span class="tag">{{ channel.channel_type }}</span>
+              <span class="text-[11px] font-medium" :class="channel.is_active ? 'text-emerald-600' : 'text-slate-400'">{{ channel.is_active ? '启用' : '停用' }}</span>
+              <span v-if="channel.last_test_status" class="text-[11px]" :class="channel.last_test_status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">
+                {{ channel.last_test_status === 'SUCCESS' ? '测试成功' : '测试失败' }}
+              </span>
             </div>
-            <div class="mt-1 flex gap-2 text-[11px]">
-              <button type="button" class="text-brand" @click="editChannel(channel)">编辑</button>
-              <button type="button" class="text-slate-500" @click="testChannel(channel)">测试发送</button>
-              <button type="button" class="text-rose-600" @click="removeChannel(channel)">删除</button>
+            <div class="mt-2 flex gap-2">
+              <button type="button" class="btn-ghost btn-xs" @click="editChannel(channel)">编辑</button>
+              <button type="button" class="btn-ghost btn-xs" @click="testChannel(channel)">测试发送</button>
+              <button type="button" class="btn-danger btn-xs" @click="removeChannel(channel)">删除</button>
             </div>
-            <p v-if="channel.last_error" class="mt-1 text-[10px] text-rose-500">{{ channel.last_error }}</p>
+            <p v-if="channel.last_error" class="mt-1.5 text-[11px] text-rose-500">{{ channel.last_error }}</p>
           </div>
         </div>
-        <p v-else class="py-6 text-center text-[12px] text-slate-400">尚未配置外部通道</p>
+        <p v-else class="py-8 text-center text-xs text-slate-400">尚未配置外部通道</p>
       </div>
 
-      <div class="rounded-2xl border border-line bg-white p-4">
-        <h2 class="text-[13px] font-semibold text-ink">{{ channelEditingId ? '编辑通道' : '新建通道' }}</h2>
-        <div class="mt-3 space-y-2">
-          <label class="block text-[11px] text-slate-500">
+      <div class="card p-5">
+        <h2 class="panel-title">{{ channelEditingId ? '编辑通道' : '新建通道' }}</h2>
+        <div class="mt-3 space-y-3">
+          <label class="block text-xs text-slate-600">
             通道类型
             <select
               v-model="channelForm.channel_type"
@@ -756,31 +812,55 @@ onMounted(async () => {
               <option v-for="type in channelTypes" :key="type.channel_type" :value="type.channel_type">{{ type.display_name }}</option>
             </select>
           </label>
-          <label class="block text-[11px] text-slate-500">
+          <label class="block text-xs text-slate-600">
             通道名称
             <input v-model="channelForm.name" class="input mt-1 w-full" placeholder="我的小助手" />
           </label>
-          <label class="flex items-center gap-2 text-[11px] text-slate-500">
+          <label class="flex items-center gap-2 text-xs text-slate-600">
             <input v-model="channelForm.is_active" type="checkbox" /> 启用
           </label>
-          <div v-for="(schema, key) in schemaProperties" :key="key" class="block text-[11px] text-slate-500">
-            <span>{{ propertyLabel(key, schema) }}<span v-if="schemaRequired.includes(key)" class="text-rose-500"> *</span></span>
-            <textarea
-              v-if="schema.type === 'object'"
-              class="input mt-1 w-full font-mono"
-              rows="3"
-              :value="channelConfigText[key] ?? (typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2))"
-              @input="channelConfigText[key] = ($event.target as HTMLTextAreaElement).value"
-            ></textarea>
-            <input
-              v-else
-              v-model="channelForm.config[key]"
-              class="input mt-1 w-full"
-              :type="isSecretField(key, schema) ? 'password' : propertyType(schema)"
-              :placeholder="isSecretField(key, schema) ? '留空保持原值，回显 ***' : ''"
-            />
+          <div v-for="(schema, key) in schemaProperties" :key="key" class="block text-xs text-slate-600">
+            <template v-if="schema.type === 'boolean'">
+              <label class="flex items-center gap-2">
+                <input v-model="channelForm.config[key]" type="checkbox" />
+                <span>{{ propertyLabel(key, schema) }}</span>
+              </label>
+            </template>
+            <template v-else>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span>{{ propertyLabel(key, schema) }}<span v-if="schemaRequired.includes(key)" class="text-rose-500"> *</span></span>
+                <TemplateVariableTips
+                  v-if="schema.type === 'object' && channelForm.channel_type === 'WEBHOOK'"
+                  :groups="WEBHOOK_TEMPLATE_GROUPS"
+                  title="Webhook 模板可用变量与表达式"
+                  subtitle="支持 event.*、recipient.*、agent_hint.* 及内置函数/过滤器，点击插入"
+                  insertable
+                  @insert="
+                    channelConfigText[key] =
+                      (channelConfigText[key] ??
+                        (typeof channelForm.config[key] === 'string'
+                          ? (channelForm.config[key] as string)
+                          : JSON.stringify(channelForm.config[key] ?? {}, null, 2))) + $event
+                  "
+                />
+              </div>
+              <textarea
+                v-if="schema.type === 'object'"
+                class="input mt-1 w-full font-mono text-xs"
+                rows="3"
+                :value="channelConfigText[key] ?? (typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2))"
+                @input="channelConfigText[key] = ($event.target as HTMLTextAreaElement).value"
+              ></textarea>
+              <input
+                v-else
+                v-model="channelForm.config[key]"
+                class="input mt-1 w-full"
+                :type="isSecretField(key, schema) ? 'password' : propertyType(schema)"
+                :placeholder="isSecretField(key, schema) ? '留空保持原值，回显 ***' : ''"
+              />
+            </template>
           </div>
-          <button type="button" class="btn w-full" :disabled="channelSaving" @click="saveChannel">
+          <button type="button" class="btn-primary w-full" :disabled="channelSaving" @click="saveChannel">
             {{ channelSaving ? '保存中…' : '保存通道' }}
           </button>
         </div>
@@ -788,53 +868,61 @@ onMounted(async () => {
     </div>
 
     <!-- 投递记录 -->
-    <div v-else-if="activeTab === 'deliveries'" class="rounded-2xl border border-line bg-white p-4">
-      <div class="flex items-center justify-between">
-        <h2 class="text-[13px] font-semibold text-ink">外部推送投递记录（共 {{ deliveryTotal }} 条）</h2>
+    <div v-else-if="activeTab === 'deliveries'" class="card overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-5 py-3.5">
+        <h2 class="panel-title">外部推送投递记录（共 {{ deliveryTotal }} 条）</h2>
         <div class="flex gap-2">
-          <button type="button" class="btn" :disabled="deliveryPage <= 1" @click="deliveryPage -= 1; loadDeliveries()">上一页</button>
-          <button type="button" class="btn" @click="deliveryPage += 1; loadDeliveries()">下一页</button>
+          <button type="button" class="btn btn-xs" :disabled="deliveryPage <= 1" @click="deliveryPage -= 1; loadDeliveries()">上一页</button>
+          <button type="button" class="btn btn-xs" :disabled="deliveryPage * 20 >= deliveryTotal" @click="deliveryPage += 1; loadDeliveries()">下一页</button>
         </div>
       </div>
-      <table v-if="deliveries.length" class="mt-3 min-w-full text-left text-[12px]">
-        <thead class="text-[11px] text-slate-500">
-          <tr><th class="px-2 py-1">事件</th><th class="px-2 py-1">状态</th><th class="px-2 py-1">HTTP</th><th class="px-2 py-1">重试</th><th class="px-2 py-1">错误</th><th class="px-2 py-1">时间</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="item in deliveries" :key="item.id" class="border-t border-line-soft">
-            <td class="px-2 py-2">{{ item.title }}</td>
-            <td class="px-2 py-2">{{ item.status }}</td>
-            <td class="px-2 py-2">{{ item.http_status ?? '-' }}</td>
-            <td class="px-2 py-2">{{ item.attempts }}</td>
-            <td class="px-2 py-2 text-rose-500">{{ item.error_message ?? '-' }}</td>
-            <td class="px-2 py-2 text-slate-400">{{ item.created_at }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else class="py-8 text-center text-[12px] text-slate-400">暂无外部投递记录</p>
+      <div v-if="deliveries.length" class="overflow-x-auto">
+        <table class="table-shell">
+          <thead>
+            <tr>
+              <th class="th">事件</th>
+              <th class="th">状态</th>
+              <th class="th">HTTP</th>
+              <th class="th">重试</th>
+              <th class="th">错误信息</th>
+              <th class="th">时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in deliveries" :key="item.id">
+              <td class="td text-xs font-medium text-ink">{{ item.title }}</td>
+              <td class="td text-xs">{{ deliveryStatusLabel(item.status) }}</td>
+              <td class="td font-mono text-xs">{{ item.http_status ?? '—' }}</td>
+              <td class="td text-xs">{{ item.attempts }}</td>
+              <td class="td max-w-xs truncate text-xs text-rose-500" :title="item.error_message ?? ''">{{ item.error_message ?? '—' }}</td>
+              <td class="td whitespace-nowrap text-xs text-slate-500">{{ formatDateTime(item.created_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="py-10 text-center text-xs text-slate-400">暂无外部投递记录</p>
     </div>
 
     <!-- 账号安全与 MCP 令牌 -->
     <div v-else class="grid gap-4 lg:grid-cols-2">
-      <div class="rounded-2xl border border-line bg-white p-4">
-        <h2 class="text-[13px] font-semibold text-ink">修改密码</h2>
-        <div class="mt-3 space-y-2">
+      <div class="card p-5">
+        <h2 class="panel-title">修改密码</h2>
+        <div class="mt-3 space-y-3">
           <input v-model="pwdForm.oldPassword" type="password" class="input w-full" placeholder="原密码" />
           <input v-model="pwdForm.newPassword" type="password" class="input w-full" placeholder="新密码（至少 8 位）" />
           <input v-model="pwdForm.confirmPassword" type="password" class="input w-full" placeholder="确认新密码" />
-          <button type="button" class="btn w-full" :disabled="pwdSaving" @click="changePassword">{{ pwdSaving ? '提交中…' : '修改密码' }}</button>
+          <button type="button" class="btn-primary w-full" :disabled="pwdSaving" @click="changePassword">{{ pwdSaving ? '提交中…' : '修改密码' }}</button>
         </div>
       </div>
-      <div class="rounded-2xl border border-line bg-white p-4">
-        <h2 class="text-[13px] font-semibold text-ink">个人 MCP 令牌</h2>
-        <p class="mt-1 text-[12px] leading-relaxed text-slate-500">
-          外部小助手使用个人多项目令牌（USER）连接 <code>WS /api/v1/ws/notifications</code> 收取通知，
-          并调用 <code>POST /mcp</code> 按 <code>agent_hint.project_id</code> 动态切换项目闭环处理。
+      <div class="card p-5">
+        <h2 class="panel-title">个人 MCP 令牌</h2>
+        <p class="mt-1 text-xs leading-relaxed text-slate-500">
+          签发个人或项目级安全令牌，供外部 AI 编程助手与自动化脚本接入平台能力。
         </p>
-        <button type="button" class="btn mt-3" @click="tokensOpen = true">管理我的 MCP 令牌</button>
-        <dl class="mt-4 space-y-1 text-[12px]">
+        <button type="button" class="btn-primary btn-xs mt-3" @click="tokensOpen = true">管理我的 MCP 令牌</button>
+        <dl class="mt-5 space-y-2 border-t border-line-soft pt-4 text-xs">
           <div class="flex justify-between"><dt class="text-slate-500">当前账号</dt><dd class="font-medium text-ink">{{ auth.username }}</dd></div>
-          <div class="flex justify-between"><dt class="text-slate-500">角色</dt><dd class="font-medium text-ink">{{ auth.roles.join('、') || '-' }}</dd></div>
+          <div class="flex justify-between"><dt class="text-slate-500">角色</dt><dd class="font-medium text-ink">{{ auth.roles.join('、') || '—' }}</dd></div>
           <div class="flex justify-between"><dt class="text-slate-500">通知权限</dt><dd class="font-medium text-ink">{{ auth.can('notification:read') ? '已授权' : '待授权' }}</dd></div>
         </dl>
       </div>

@@ -16,9 +16,49 @@ const OPS_PERMISSIONS = [
   'grader:run',
   'caliber:read',
   'capability:read',
+  'ops:workers:read',
+  'ops:platform:read',
 ] as const
 
-const SETTINGS_PERMISSIONS = ['environment:read', 'model:read', 'maintenance:read'] as const
+const SETTINGS_PERMISSIONS = [
+  'environment:read',
+  'model:read',
+  'maintenance:read',
+  'telemetry_provider:read',
+] as const
+
+const PROMOTION_PERMISSIONS = [
+  'case_flow:pull',
+  'case_flow:promote_submit',
+  'case_flow:promote_approve',
+] as const
+
+export function firstAdminAccessPath(auth: PermissionReader): string | null {
+  if (auth.can('user:read')) return '/admin/users'
+  if (auth.can('role:read')) return '/admin/roles'
+  if (auth.can('audit:read')) return '/admin/audit'
+  return null
+}
+
+export function firstProjectEntryPath(
+  projectCode: string,
+  auth: PermissionReader & { isAdmin?: boolean },
+  workspace?: PermissionReader | null,
+): string {
+  const prefix = `/p/${encodeURIComponent(projectCode)}`
+  if (auth.isAdmin) return `${prefix}/dashboard`
+  const can = (code: string): boolean => auth.can(code) || Boolean(workspace?.can(code))
+  const canAny = (codes: readonly string[]): boolean => codes.some(can)
+  if (can('dashboard:read')) return `${prefix}/dashboard`
+  if (can('task:read')) return `${prefix}/tasks`
+  if (can('case:read')) return `${prefix}/cases`
+  if (canAny(PROMOTION_PERMISSIONS)) return `${prefix}/promotions`
+  if (can('prompt:read')) return `${prefix}/prompts`
+  if (canAny(OPS_PERMISSIONS)) return `${prefix}/ops`
+  if (canAny(SETTINGS_PERMISSIONS)) return `${prefix}/settings`
+  if (can('project:read')) return `${prefix}/settings/project`
+  return '/onboarding'
+}
 
 export function firstAccessiblePath(
   auth: PermissionReader,
@@ -30,12 +70,14 @@ export function firstAccessiblePath(
   if (can('dashboard:read')) return '/'
   if (can('task:read')) return '/tasks'
   if (can('case:read')) return '/cases'
+  if (canAny(PROMOTION_PERMISSIONS)) return '/promotions'
   if (can('prompt:read')) return '/prompts'
   if (canAny(OPS_PERMISSIONS)) return '/ops'
   if (can('user:read')) return '/admin/users'
   if (can('role:read')) return '/admin/roles'
   if (can('audit:read')) return '/admin/audit'
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'
+  if (can('project:read')) return '/settings/project'
   // 既无平台权限也无项目权限：引导至入驻中心，而不是 403。
   return '/onboarding'
 }

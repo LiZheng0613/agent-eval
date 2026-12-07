@@ -1196,6 +1196,7 @@ async function stopPlan(): Promise<void> {
 function openExecution(executionId: number): void {
   void router.push({
     name: 'trace',
+    params: { id: String(executionId) },
     query: { execution: String(executionId), from: 'task' },
   })
 }
