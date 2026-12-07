@@ -95,23 +95,23 @@ sequenceDiagram
     participant USER as 用户手机端
     participant MCP as FastAPI /mcp (USER PAT)
 
-    SCH->>MAT: emit_notification_event("case_promotion.submitted", project_id=12, resource_id="38")
+    SCH->>MAT: emit_notification_event("approval.case_flow_submitted", project_id=12, resource_id="38")
     MAT->>MAT: 校验审批人实时 RBAC (case_flow:promote_approve) + 勾选矩阵 + 总开关
     alt WebSocket 通道已开启且在线
-        MAT-->>BOT: WS Push (脱敏摘要 + agent_hint: project_id=12, promotion_id=38, suggested_tools)
+        MAT-->>BOT: WS Push (脱敏摘要 + agent_hint: project_id=12, approval_id=38, suggested_tools)
     else 外部推送通道已开启
         MAT->>BOT: POST Webhook (HMAC-SHA256 签名 + 脱敏摘要 + agent_hint)
     end
-    BOT->>USER: 手机推送通知卡片 ("项目QA收到用例晋级申请 #38")
+    BOT->>USER: 手机推送通知卡片 ("项目QA收到用例晋级审批单 #38")
     USER->>BOT: "帮我看看 Diff 和证据，没问题就批准"
-    BOT->>MCP: tools/call manage_case_flow(action="get_promotion_detail", promotion_id=38, project_id=12)
+    BOT->>MCP: tools/call manage_approvals(action="get", approval_id=38)
     MCP-->>BOT: 返回快照 Diff、门禁报告与证据 Trace 摘要
-    BOT->>MCP: tools/call manage_case_flow(action="approve", promotion_id=38, project_id=12)
+    BOT->>MCP: tools/call manage_approvals(action="approve", approval_id=38)
     MCP-->>BOT: 返回预览摘要 + 一次性 confirm_token (120s TTL)
-    BOT->>USER: "门禁全绿，是否确认批准晋级 #38？"
+    BOT->>USER: "门禁全绿，是否确认批准审批单 #38？"
     USER->>BOT: "确认"
-    BOT->>MCP: tools/call manage_case_flow(action="approve", promotion_id=38, project_id=12, confirm_token="...")
-    MCP-->>BOT: 事务合入 QA 成功并落审计 (actor_id=真实用户)
+    BOT->>MCP: tools/call manage_approvals(action="approve", approval_id=38, confirm_token="...")
+    MCP-->>BOT: 事务合入 QA 成功并落审计 (actor_id=真实用户) + 推送 approval.approved 回执给申请人
 ```
 
 ---
@@ -231,23 +231,26 @@ class BaseNotificationChannel(Protocol):
 | :--- | :--- | :--- | :--- | :--- |
 | `TASK` | `task.completed` / `task.failed` / `task.aborted` | `task:read` | `PROJECT` | `get_task_progress`, `get_task_failures`, `control_task` |
 | `QUALITY` | `quality.pass_rate_drop` | `task:read` | `PROJECT` | `get_task_failure_summary`, `compare_environments` |
-| `CASE_FLOW` | `case_promotion.submitted` / `approved` / `changes_requested` / `rejected` | `case:read` | `PROJECT` | `manage_case_flow` |
-| `CASE_FLOW` | `case_transfer.submitted` / `candidate_submitted` | `case:read` | `PROJECT` | `manage_case_flow`, `manage_candidate` |
-| `ASSET` | `prompt.publish_requested` / `prompt.publish_domain` / `asset.domain_created` / `asset.domain_updated` | `prompt:read` / `domain:asset_write` | `PROJECT` / `DOMAIN` | `manage_prompt`, `manage_environment` |
+| `APPROVAL` | `approval.case_flow_submitted` / `approval.env_share_requested` / `approval.project_access_requested` | `case_flow:promote_approve` / `env:manage_shared` / `project:members:manage` | `PROJECT` | `manage_approvals` |
+| `APPROVAL` | `approval.asset_publish_requested` / `approval.domain_access_requested` | `domain:asset_write` / `domain:members:manage` | `DOMAIN`（对齐 `can_manage_domain_assets` 与 `SYSTEM_ADMIN`） | `manage_approvals` |
+| `APPROVAL` | `approval.asset_promote_requested` / `approval.domain_registration_requested` / `approval.user_registration_requested` | `domain:manage` / `user:write` | `PLATFORM` | `manage_approvals` |
+| `APPROVAL` | `approval.approved` / `approval.rejected` / `approval.changes_requested` / `approval.expired` / `approval.withdrawn` | —（`USER` 仅定向 `owner_user_id`；`withdrawn` 跟随目标作用域） | `USER` / 目标作用域 | `manage_approvals` |
+| `ASSET` | `prompt.publish_domain` / `asset.domain_created` / `asset.domain_updated` | `prompt:read` / `domain:asset_write` | `PROJECT` / `DOMAIN` | `manage_prompt`, `manage_model`, `manage_caliber` |
 | `TELEMETRY` | `telemetry.backfill_failed` | `execution:read` | `PROJECT` | `refresh_execution_telemetry`, `manage_telemetry_provider` |
 | `PLATFORM` | `ops.worker_offline` | `ops:platform:read` | `PLATFORM` | `manage_ops_workers` |
 | `PLATFORM` | `admin.user_role_changed` / `admin.security_event` | `audit:read` | `PLATFORM` | `manage_access_and_audit` |
 
-> **兼容审计投影**：原 [`services/notifications.py`](../../backend/agent_eval/services/notifications/) 中的 `user.*` / `role.*` / `case_promotion:*` / `case_transfer:*` / `prompt:*` / `asset:domain_*` 通知由业务操作同步调用 `emit_notification_event` 写入统一事件表；对于尚未改造的历史审计条目，允许在迁移期保留只读兜底或通过统一发射器完全替代，彻底消除两套通知数据源割裂。
+> **作用域与审批事件统一说明（对齐 [`ARCH-009`](009-unified-approval-and-asset-governance.md)）**：
+> 1. 原分散的 `case_promotion.*`、`case_transfer.*` 与 `prompt.publish_requested` 统一收口为 `CATEGORY_APPROVAL`（13 个规范事件），所有审批通知 `payload_json` 均携带 `approval_id` 与 `deep_link: "/approvals?id={id}"`；
+> 2. `matcher.py` 新增 **`scope = "USER"`**（仅校验 `owner_user_id` 且用户 `ACTIVE`，不依赖项目/域权限）承接申请人回执，并修复 `scope = "DOMAIN"` 候选人与权限判定以对齐 `can_manage_domain_assets`（覆盖 `DomainMember`、QA 项目维护者与 `SYSTEM_ADMIN`）。
 
 **事件生产者闭环**（目录内注册事件均有真实发射点）：
 
 | 事件 | 生产者 |
 | :--- | :--- |
 | `task.completed` / `task.failed` / `task.aborted` / `quality.pass_rate_drop` | `services/engine/scheduler.py` 任务终态钩子 |
-| `case_promotion.*` / `case_transfer.submitted` / `case_transfer.approved` / `case_promotion.withdrawn` | `services/case_flow/service.py` 提交、审批、退回、撤回路径 |
-| `case_transfer.candidate_submitted` | `services/case_flow/service.py::transfer_candidate_to_dev` |
-| `prompt.publish_requested` / `prompt.publish_domain` / `asset.domain_created` / `asset.domain_updated` | `services/asset_collaboration.py` 发布 / 采纳申请；新建域资产发 `asset.domain_created` |
+| `approval.*`（8 类提交 + 5 类流转回执） | `services/approvals/service.py` 统一审批引擎（含 `auth/service.py` 自助注册 `PENDING` 联动与 `cron_main.py` 过期扫描） |
+| `prompt.publish_domain` / `asset.domain_created` / `asset.domain_updated` | `services/asset_collaboration.py` 与 `api/v1/prompts.py` 持权直接发布/更新域共享资产路径 |
 | `telemetry.backfill_failed` | `services/telemetry/scheduler.py` 回填终态失败 |
 | `ops.worker_offline` | `services/engine/queue.py::reclaim_orphans` 检测 Worker 租约 / 心跳超时并判定丢失 |
 | `admin.user_role_changed` | 用户创建、状态变更、平台角色调整、解锁、重置密码、角色权限变更 |
@@ -348,10 +351,11 @@ class BaseNotificationChannel(Protocol):
 | :--- | :--- | :--- | :--- |
 | `get_my_context` | `mcp/tools/dashboard.py` | 返回当前用户、`token_scope`、`scopes`、可访问域与项目列表 | 只读；不受单项目上下文限制 |
 | `manage_notifications` | `mcp/tools/dashboard.py` | `inbox` / `mark_read` / `mark_all_read` / `catalog` / `get_preferences` / `update_preferences` / `list_channels` / `get_matrix` / `upsert_matrix` / `test_channel` | 只读动作需 `notification:read`，写动作需 `notification:subscribe_self`；只读 PAT 也能看到并执行 `inbox` / `mark_read`；支持 `compact=True` |
-| `manage_case_flow` | `mcp/tools/case_flow.py` | `list_promotions` / `get_promotion_detail` / `get_promotion_evidence_trace` / `list_upstream_updates` / `get_upstream_diff` / `submit_promotion` / `withdraw` / `approve` / `request_changes` / `reject` / `ignore_upstream` | `approve` 强制接入 [`confirm.py`](../../backend/agent_eval/mcp/confirm.py) 两阶段 `confirm_token`（120s TTL） |
+| `manage_approvals` | `mcp/tools/approvals.py` | 统一审批工具（[`ARCH-009`](009-unified-approval-and-asset-governance.md)）：`list` / `summary` / `get` / `get_evidence_trace` / `submit` / `approve` / `reject` / `request_changes` / `withdraw` / `resubmit`（覆盖 11 类审批） | `approve` 强制接入 [`confirm.py`](../../backend/agent_eval/mcp/confirm.py) 两阶段 `confirm_token`（120s TTL）；`ACCESS` 类禁非全局 PAT 审批 |
+| `manage_case_flow` | `mcp/tools/case_flow.py` | 聚焦上游基线比对与同步：`list_upstream_cases` / `list_upstream_updates` / `get_upstream_diff` / `sync_upstream` / `ignore_upstream`（流转单提交与审批统一收口至 `manage_approvals`） | 遵循 `QA_GOLDEN` 盲测过滤 |
 | `refresh_execution_telemetry` | `mcp/tools/executions.py` | 触发 `POST /executions/{execution_id}/telemetry/refresh` 重拉外部调用链 | 复用现有 `control_store` 冷却限流 |
-| `manage_telemetry_provider` | `mcp/tools/infra.py` | `list_types` / `list` / `get` / `create` / `update` / `delete` / `probe` | 默认掩码 `auth_config` 密钥字段 |
-| L2 资产跨阶段协作扩展 | `mcp/tools/infra.py` & `ops.py` | 为 `manage_prompt` / `manage_environment` / `manage_caliber` / `manage_capability_and_datasource` 补齐 `impact` / `fork` / `publish_to_domain` / `request_publish` / `sync`；`manage_environment` 另支持 `project_id` / `project_code` 切换，`fork` 复用 `/environments/clone-template`、`publish_to_domain` 复用 `PUT /environments/{id}`、`sync` 复用 `POST /environments/{id}/sync-protocol` | 严格遵循 `ARCH-001` L2 域写权校验 |
+| `manage_telemetry_provider` | `mcp/tools/infra.py` | `list_types` / `list` / `get` / `create` / `update` / `delete` / `probe` / `impact` / `fork` / `publish_to_domain` / `sync` / `deprecate` | 默认掩码 `auth_config` 密钥字段；覆盖发布保留目标既有鉴权 |
+| L2 资产跨阶段协作扩展 | `mcp/tools/infra.py` & `ops.py` | 为 `manage_prompt` / `manage_model` / `manage_caliber` / `manage_capability` 补齐 `impact` / `fork` / `publish_to_domain` / `sync` / `deprecate`（申请审批统一走 `manage_approvals(action="submit")`）；`data_source` 裁撤 `publish_to_domain` / `sync` 仅留 `impact` / `fork` / `deprecate`；`manage_environment` 支持 `project_id` / `project_code` 切换、`clone_template` 与 `sync_protocol` | 严格遵循 `ARCH-001` 与 `ARCH-009` 权责边界 |
 | `manage_ops_workers` | `mcp/tools/admin.py` | `list_workers` / `storage_summary` / `drain_worker` / `drain_old` | 仅 `GLOBAL` `ae_adm_*` 可见；`drain_*` 接入两阶段 `confirm_token` |
 
 同时：
@@ -379,7 +383,7 @@ class BaseNotificationChannel(Protocol):
 
 1. **后端基础设施与数据层**：`models/notification.py`、Alembic 迁移 `g1a2b3c4d5e6`（含 PG 用户级 RLS）、`core/context.py` 与 `db/session.py` 用户上下文注入、`core/permissions.py` 新增通知自服务权限。
 2. **可扩展通知核心与传输层**：`services/notifications/`（事件目录、条件 SPI、通道 SPI + `plugins/` + `GENERIC_WEBHOOK`、发射器、匹配器、分发器）、业务埋点（`scheduler.py` / `case_flow` / `asset_collaboration` / `telemetry/scheduler.py` / 审计事件并流）、`core/event_bus.py` 通知广播、`api/v1/ws.py` `/ws/notifications`、`cron_main.py` 异步投递循环、REST API `/api/v1/notifications/*`。
-3. **MCP 闭环能力全量补齐**：`project_id` / `project_code` 动态切换、`get_my_context`、`tools/list` 按 PAT `scopes` 动态过滤、`manage_notifications`、`manage_case_flow`、`refresh_execution_telemetry`、`manage_telemetry_provider`、L2 资产协作扩展、`manage_ops_workers`、移动端 `compact` 摘要与新 Prompt/Resource。
+3. **MCP 闭环能力全量补齐**：`project_id` / `project_code` 动态切换、`get_my_context`、`tools/list` 按 PAT `scopes` 动态过滤、`manage_notifications`、`manage_approvals`（[`ARCH-009`](009-unified-approval-and-asset-governance.md)）、`manage_case_flow`、`refresh_execution_telemetry`、`manage_telemetry_provider`、L2 资产协作扩展、`manage_ops_workers`、移动端 `compact` 摘要与新 Prompt/Resource。
 4. **前端个人中心与实时铃铛**：`useNotificationStream.ts`、全员可用的 `AppShell.vue` 实时铃铛与未读提示、`/me` 个人中心（收件箱、总开关与勾选订阅矩阵、动态通道表单、投递记录、账号安全与 MCP 令牌）。
 5. **配套定制文档**：[`GUIDE-007`](../guides/007-notification-channel-custom-guide.md)。
 
@@ -395,7 +399,7 @@ class BaseNotificationChannel(Protocol):
    - 验证 `USER` 令牌通过工具参数 `project_id` / `project_code` 在多项目间无缝切换，及无权项目 403；
    - 验证 `PROJECT` 令牌传入非绑定项目拒绝（`403 MCP_PROJECT_LOCKED`）；
    - 验证 `tools/list` 按令牌类型与 `scopes` 动态裁剪；
-   - 验证 `manage_case_flow` 审批闭环（含 `approve` 两阶段 `confirm_token`）、`manage_notifications`、`refresh_execution_telemetry`、`manage_telemetry_provider`、`manage_ops_workers`（含 `drain` 两阶段确认）。
+   - 验证 `manage_approvals` 统一审批闭环（含 `approve` 两阶段 `confirm_token`）、`manage_case_flow` 上游比对、`manage_notifications`、`refresh_execution_telemetry`、`manage_telemetry_provider`、`manage_ops_workers`（含 `drain` 两阶段确认）。
 3. **迁移与前端全量检查**：
    - `uv run pytest tests/test_migrations.py`（Alembic 线性升级/降级可逆）；
    - `uv run ruff check` 与低权限 `agenteval_app` 全量 `uv run pytest -q` 通过；

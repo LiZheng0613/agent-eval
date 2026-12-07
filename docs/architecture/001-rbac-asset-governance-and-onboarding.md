@@ -14,6 +14,8 @@ supersedes:
 # ARCH-001：三层权限体系、全资产统一协作流转、自助注册与 MCP 令牌架构设计
 
 > 本文档为本仓库 `docs/architecture/` 架构设计文档的首篇基准规范。后续新增核心技术方案请统一遵循 `docs/architecture/NNN-<kebab-case>.md` 命名规范及本文档的章节结构与表达约定（详见文末附录）。
+>
+> **演进同步说明（[`ARCH-009`](009-unified-approval-and-asset-governance.md)）**：本平台所有审批工单（用例流转、5 类 L2 资产发布/提升、项目内环境转共享、入组/升级、新域注册、自助注册账号）已全面收敛至单一事实表 `approval_request` 与唯一 API `/api/v1/approvals/*`；原 `case_promotion` / `project_join_request` / `domain_registration_request` 表及 `DataSource` 向上发布/同步功能均已由 `ARCH-009` 裁撤替代。
 
 ---
 
@@ -166,7 +168,7 @@ flowchart TD
    - `case_flow` 废除内部重复的 `_project_permissions`，统一收口调用 `compute_project_permissions`。
 3. **准确的人数统计与删除引用保护**：
    - `role_counts` 按作用域分表统计：`PLATFORM` 查 `sys_user_role`，`DOMAIN` 查 `domain_member`（去重人数 + 席位数），`PROJECT` 查 `project_member`（去重人数 + 席位数）；
-   - 删除自定义角色前综合校验 6 处引用（`sys_user_role`、`domain_member`、`project_member`、`sys_role.dev_role_id/qa_role_id`、未吊销 `project_invite`、待审 `project_join_request`），存在引用返回 `409 Conflict`。
+   - 删除自定义角色前综合校验 6 处引用（`sys_user_role`、`domain_member`、`project_member`、`sys_role.dev_role_id/qa_role_id`、未吊销 `project_invite`、待审 `approval_request` 中的入组/升级单），存在引用返回 `409 Conflict`。
 4. **升权零中断、降权秒失效**：
    - 新增领域/项目授权或角色升级：后端每次请求实时算权、前端刷新工作空间即刻生效，不强制踢出当前登录会话；
    - 禁用账号/角色、降权或移出成员：同步递增受影响用户 `token_version` 并同事务吊销失去成员资格项目的 PAT。
@@ -198,16 +200,16 @@ flowchart TD
 
 所有可复用资产统一围绕 **共用态（`PLATFORM`/`DOMAIN`）↔ 独立演进态（`STAGE`）↔ 双向沉淀态（`Publish`/`Request-Publish`）↔ 点对点脱敏复用态（`DEV ↔ QA`）** 运转：
 
-| 资产类型 | 共用态（共享标准） | 独立态（互不干扰） | DEV → QA 分享机制 | QA → DEV 分享机制 | 核心安全与冲突护栏 |
+| 资产类型 | 共用态（共享标准） | 独立态（互不干扰） | DEV → QA / 向上共享机制 | QA → DEV / 直办机制 | 核心安全与冲突护栏 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Prompt 模板** | `PLATFORM` 兜底 + `DOMAIN` 域标准 | 各自 `STAGE` Fork 独立调优 | `Request Publish` → 测试主管/域负责人审批入 `DOMAIN` | 直接 `Publish → DOMAIN`（向 DEV 提示上游更新） | 遮蔽告警 + 回归共用；版本递增不覆写历史；`PINNED`/`LATEST` |
-| **2. 业务口径 (`Caliber`)** | `DOMAIN` 域权威字典 | `STAGE` 迭代期草案 Fork | `Request Publish` → 审批入 `DOMAIN` | 直接 `Publish → DOMAIN` | 同上；跨阶段引用计数防误删 |
-| **3. 取数能力 (`Capability`)** | `DOMAIN` 共享查询逻辑 | `STAGE` 新探针草案 | 认证后申请入 `DOMAIN` | 直接 `Publish → DOMAIN` | 按 `DataSource.code` 分阶段路由；严禁跨阶段硬绑物理库 |
-| **4. 模型配置 (`ModelConfig`)** | `PLATFORM` 算力为主（可选 `DOMAIN`） | `STAGE` 实验模型 | 脱敏克隆参数至目标 `STAGE` | 脱敏克隆参数至目标 `STAGE` | **强制清空 `api_key_encrypted`**；下层永不可解密上级 Key |
-| **5. 数据源 (`DataSource`)** | 仅公共只读库放 `PLATFORM`/`DOMAIN` | **常态按 `STAGE` 同名 `code` 独立配置** | 脱敏克隆连接结构 | 脱敏克隆连接结构 | **强制清空 `endpoint_url` 与 `auth_config`** |
-| **6. 被测环境 (`Environment`)** | 不进 L2（严守 L3） | 各自 `STAGE` (`SHARED` / `PERSONAL`) | 双向脱敏协议模板克隆 / 保留 IP 密钥同步协议 | 双向脱敏协议模板克隆 + `allow_dev_debug` 单条代理调试 | 禁批量任务借用；强制剥离 `base_url` 与全部密钥/证书；封窗期一键关停 |
-| **7. 测试用例 & 候选池** | 不进 L2（严守 L3） | 各自 `STAGE` 独立编辑 | `CasePromotion(DEV_TO_QA)` 四门禁 + 审批合入 | `CasePromotion(QA_TO_DEV)` 附脱敏 Trace + 审批接收 | 同血缘首次 v1 / 后续 `UPDATE`；双向单在途锁；基线乐观锁；`QA_GOLDEN` 盲测过滤 + `preserve_golden` 审批开关 |
-| **8. 批量任务 & 执行 Trace** | 严禁共享 | 严格单阶段私有 | 仅随晋级单附脱敏通过证据快照 | 仅随流转单附脱敏失败 Trace | 全量记录零跨阶段泄露 |
+| **1. Prompt 模板** | `PLATFORM` 兜底 + `DOMAIN` 域标准 | 各自 `STAGE` Fork 独立调优 | 提交 `ASSET_PUBLISH` / `ASSET_PROMOTE_PLATFORM` 审批单（`/api/v1/approvals`） | 持域写权直接 `Publish → DOMAIN`（同步完结对应待审单） | 遮蔽告警 + 回归共用；版本递增不覆写历史；`PINNED`/`LATEST` |
+| **2. 业务口径 (`Caliber`)** | `DOMAIN` 域权威字典 | `STAGE` 迭代期草案 Fork | 提交 `ASSET_PUBLISH` / `ASSET_PROMOTE_PLATFORM` 审批单 | 持域写权直接 `Publish → DOMAIN` | 同上；跨阶段引用计数防误删 |
+| **3. 取数能力 (`Capability`)** | `DOMAIN` 共享查询逻辑 | `STAGE` 新探针草案 | 提交 `ASSET_PUBLISH` / `ASSET_PROMOTE_PLATFORM` 审批单（预检 `source_code` 与认证态） | 持域写权直接 `Publish → DOMAIN` | 按 `DataSource.code` 分阶段路由；严禁跨阶段硬绑物理库 |
+| **4. 模型配置 (`ModelConfig`) & 外部运行底座 (`TelemetryProvider`)** | `PLATFORM` / `DOMAIN` 共享算力与观测底座 | `STAGE` 实验配置 | 提交 `ASSET_PUBLISH` / `ASSET_PROMOTE_PLATFORM` 审批单（拒回环地址） | 持权直接发布或审批通过时可选补密 | **更新已有共享资产强制保留目标原密钥（禁清空）**；新建缺密默认 `is_active=False`；单活角色冲突保护；下层永不可解密上级密钥 |
+| **5. 数据源 (`DataSource`)** | 仅公共只读库由管理员直接建在 `PLATFORM`/`DOMAIN` | **常态按 `STAGE` 同名 `code` 独立配置** | **不支持向上发布/提升/同步**（物理库强隔离，详见 `ARCH-009`） | 仅保留从公共只读源脱敏 `Fork`、`impact`、`deprecate` | **强制清空 `endpoint_url` 与 `auth_config`**，杜绝空壳共享数据源 |
+| **6. 被测环境 (`Environment`)** | 不进 L2（严守 L3） | 各自 `STAGE` (`SHARED` / `PERSONAL`) | 项目内无 `env:manage_shared` 成员可提交 `ENV_SHARE_IN_PROJECT` 审批转本项目 `SHARED`；跨阶段为免审脱敏协议拉取 | 双向免审协议模板克隆/同步 + QA `allow_dev_debug` 主动开关 | 审批页显式列变量键名与敏感变量数防私人凭据误公开；禁批量任务借用代理；剥离 `base_url` 与密钥/证书 |
+| **7. 测试用例 & 候选池** | 不进 L2（严守 L3） | 各自 `STAGE` 独立编辑 | `CASE_PROMOTION`（`approval_request`）四门禁 + 审批合入 | `CASE_TRANSFER`（`approval_request`）附脱敏 Trace + 审批接收 | 同血缘首次 v1 / 后续 `UPDATE`；统一 `dedupe_key` 双向单在途锁；基线乐观锁；`QA_GOLDEN` 盲测过滤 + `preserve_golden` 审批开关 |
+| **8. 批量任务 & 执行 Trace** | 严禁共享 | 严格单阶段私有 | 仅随流转审批单附脱敏通过证据快照 | 仅随流转审批单附脱敏失败 Trace | 全量记录零跨阶段泄露 |
 
 ### 4.3 用例双向反复流转与黄金用例（`QA_GOLDEN`）运转机制
 
@@ -235,7 +237,7 @@ sequenceDiagram
 **反复流转 5 大硬防线**：
 1. **血缘唯一配对（防数据膨胀）**：同业务域内 DEV 与 QA 各最多保留 1 条同 `lineage_key` 活跃用例；仅首次流转 `CREATE (v1)`，后续任意方向往返一律 `UPDATE (vN → vN+1)` 并追加 `TestCaseRevision`。
 2. **基线乐观锁（防双边静默覆盖）**：提单锁定对端版本号 `target_version_at_submit`；合入加行锁复核，若对端版本已变则硬阻断（409 基线冲突）并展示字段级 Diff。
-3. **双向单在途锁 + 零变更拦截（防乒乓打架）**：`case_promotion` 通过部分唯一索引 `(domain_id, lineage_key) WHERE status = 'PENDING_REVIEW'` 确保同血缘同一时刻仅允许 1 张在途流转单（不分方向）；业务语义字段无实质变化直接拒绝重复流转。
+3. **双向单在途锁 + 零变更拦截（防乒乓打架）**：统一审批表 `approval_request` 通过部分唯一索引 `ux_approval_pending_dedupe`（`dedupe_key = "CASE_FLOW:D:{domain_id}:L:{lineage_key}" WHERE status = 'PENDING'`）确保同血缘同一时刻仅允许 1 张在途流转单（不分方向）；业务语义字段无实质变化直接拒绝重复流转。
 4. **语义层与本地层字段分离（防配置污染）**：流转仅同步业务语义（提问、多轮脚本、预期答案、答案契约、规则、标签、变量、取数计划、Prompt `code`）；**`UPDATE` 合入强制保留目标阶段既有 `environment_id`**，DEV 个人/私有环境永不带入 QA。
 5. **黄金用例（`QA_GOLDEN`）盲测保护与闭环**：
    - 打标权严格收口于 QA 侧 `case:tier_golden`；
@@ -279,7 +281,7 @@ sequenceDiagram
 | **L3 业务数据**（用例/任务/执行/Trace/候选/清理） | **400/403 不可见** | 仅已加入项目在线只读；**不可批量导出** | 仅已加入项目读写与导出（导出票据锁单项目 60s） | 仅已加入项目全量读写/审核/导出 | **仅所绑定 1..N 个领域的项目**（未授权领域 403）；主责阶段全权，对端阶段只读 | **不可见业务数据**（403） | 全部项目 |
 | **个人调测环境 (`PERSONAL`)** | 不可见 | 仅本人创建 | 仅本人个人环境 + 共享环境 | 本人全权；`OWNER` 可见他人元数据用于归档，**不可读他人明文密钥** | 主责阶段同 `OWNER`，对端阶段仅见共享环境 | 不可见 | 全部 |
 | **L2 共享资产**（模型/Prompt/口径/数据源/能力） | 不可见 | `PLATFORM` + 当前 `DOMAIN` + 当前 `STAGE` 元数据；**密钥全掩码** | 同左；可改 `STAGE`；**密钥全掩码** | 同左；**仅可解密 `STAGE` 密钥**（QA 维护者可解密同域 `DOMAIN` 密钥，**严禁解密 `PLATFORM` 密钥**） | 可维护所辖域 `DOMAIN` 资产；**严禁解密 `PLATFORM` 密钥** | 不可见 | 全部（含 `PLATFORM` 密钥） |
-| **多领域总览 & 聚合审批** (`/domains/overview`, `/approvals/pending`) | 不可进入 | 仅自己已加入项目（≥2 项目） | 仅自己已加入项目 | 仅自己负责项目 + 本项目待审 | **严格仅聚合所负责 1..N 个领域**的指标与待审（未负责领域零泄露） | 不可见业务指标 | 全平台所有领域 |
+| **多领域总览 & 统一审批中心** (`/domains/overview`, `/approvals`) | 审批中心仅看本人申请 | 仅自己已加入项目（≥2 项目）+ 本人申请 | 仅自己已加入项目 + 本人申请 | 仅自己负责项目 + 本项目待审 | **严格仅聚合所负责 1..N 个领域**的指标与待审（未负责领域零泄露） | 不可见业务指标 | 全平台所有领域与平台级审批 |
 | **人员列表 & PII**（邮箱/手机/IP） | 仅本人 `/auth/me` | 仅本项目成员（姓名/用户名/角色，无邮箱手机 IP） | 同左 | 同左；候选搜索邮箱脱敏 `a***@xx.com`（≤20 条） | 仅所辖域/项目成员与脱敏候选搜索 | 全平台用户/角色只读 | 全平台用户管理 |
 | **MCP / API Token** | 不可签发 | 不可签发 | 仅本人单项目/个人多项目 `ae_pat_` | `MAINTAINER` 仅本人；`OWNER` 可看并吊销本项目全员令牌（仅前缀） | 个人多项目 `ae_pat_` 覆盖所辖多域；主责阶段同 `OWNER` | 不可签发业务令牌 | 专属全局 `ae_adm_` + 全部令牌 |
 | **审计日志 (`/audit-logs`)** | **403** | **403** | **403** | 授权时仅见**当前项目/域**日志（**绝不混入平台全局日志**） | 授权时仅见所辖域日志 | **全平台审计日志只读** | 全平台 + 单项目审计 |
@@ -327,7 +329,7 @@ sequenceDiagram
 
 - **视角自动跃迁**：用户拥有任意 `DomainMember` 或 ≥2 个项目时，侧边栏自动出现「**多项目总览**（`/domains`）」：
   - 通过 `GET /workspaces/domains/overview`（严格按 `WHERE project_id IN (<allowed_ids>)` 硬过滤）一屏横向监控所辖多个领域的用例数、最近任务通过率、运行中任务数与待审晋级数；
-  - 通过 `GET /workspaces/approvals/pending` 在聚合审批箱一屏处理所辖全部领域与项目的入组/晋升审批，无需逐个切项目。
+  - 通过 `GET /api/v1/approvals` 与 `GET /api/v1/approvals/summary` 在全局统一审批中心（`/approvals`，见 [`ARCH-009`](009-unified-approval-and-asset-governance.md)）一屏处理所辖全部领域与项目的入组、晋升、共享资产、环境转共享及用例流转审批，无需逐个切项目。
 
 ---
 
@@ -370,32 +372,28 @@ erDiagram
     SYS_USER ||--o{ SYS_API_TOKEN : "owns MCP tokens"
     PROJECT |o--o{ SYS_API_TOKEN : "optional lock"
 
-    SYS_USER ||--o{ PROJECT_JOIN_REQUEST : "submits join/upgrade"
-    PROJECT |o--o{ PROJECT_JOIN_REQUEST : "target project"
-    AGENT_DOMAIN |o--o{ PROJECT_JOIN_REQUEST : "target domain"
+    SYS_USER ||--o{ APPROVAL_REQUEST : "submits / reviews approvals"
+    PROJECT |o--o{ APPROVAL_REQUEST : "source or target project"
+    AGENT_DOMAIN |o--o{ APPROVAL_REQUEST : "source or target domain"
 
     PROJECT |o--o{ PROJECT_INVITE : "project invite"
     AGENT_DOMAIN |o--o{ PROJECT_INVITE : "domain invite"
-
-    SYS_USER ||--o{ DOMAIN_REGISTRATION_REQUEST : "applies new domain"
-    AGENT_DOMAIN |o--o{ DOMAIN_REGISTRATION_REQUEST : "created domain"
 ```
 
-### 8.2 存量表变更清单（Alembic 单次迁移，基于 head `c3f7a9e1d5b2`）
+### 8.2 存量表变更与统一审批表收口（详见 [`ARCH-009`](009-unified-approval-and-asset-governance.md)）
 
 | 表名 | 变更内容 | 约束与说明 |
 | :--- | :--- | :--- |
 | `sys_permission` | 新增 `scope VARCHAR(16) NOT NULL DEFAULT 'PROJECT'` | 迁移中回填平台专有权限为 `PLATFORM`，新增域权限为 `DOMAIN` |
 | `sys_role` | 新增 `dev_role_id INTEGER NULL`、`qa_role_id INTEGER NULL` | 外键 `sys_role.id (ON DELETE SET NULL)`，仅 `scope='DOMAIN'` 使用 |
 | `sys_api_token` | `project_id` 改为可空；新增 `scope_type VARCHAR(16) NOT NULL DEFAULT 'PROJECT'`、`allowed_project_ids JSON NULL` | 兼容已有单项目 PAT，扩展 `USER` / `GLOBAL` 令牌 |
-| `case_promotion` | 新增 `lineage_key VARCHAR(64) NULL` | 新增部分唯一索引 `uq_case_promotion_domain_lineage_pending (domain_id, lineage_key) WHERE status = 'PENDING_REVIEW' AND lineage_key IS NOT NULL` |
+| `approval_request` | **全平台唯一审批表**（取代原 `case_promotion`、`project_join_request`、`domain_registration_request` 三表） | 通过统一部分唯一索引 `ux_approval_pending_dedupe (dedupe_key) WHERE status = 'PENDING'` 实现用例血缘、资产、环境、入组、域注册与账号注册的统一待审防重锁，完整 DDL 与 RLS 见 [`ARCH-009`](009-unified-approval-and-asset-governance.md#32-唯一审批表-approval_request-结构modelsapprovalpy) |
 
-### 8.3 新增表定义（4 张控制面表）
+### 8.3 新增工作空间控制面表
 
 1. **`domain_member`**：`id`, `domain_id` (FK `agent_domain.id` CASCADE), `user_id` (FK `sys_user.id` CASCADE), `role_id` (FK `sys_role.id` RESTRICT), `created_at`；唯一约束 `(domain_id, user_id)`，索引 `(user_id)`。
-2. **`project_join_request`**：`id`, `target_type` (`PROJECT`/`DOMAIN`), `request_kind` (`JOIN`/`UPGRADE`), `project_id` (nullable FK), `domain_id` (nullable FK), `user_id` (FK), `requested_role_id` (FK), `approved_role_id` (nullable FK), `reason`, `status` (`PENDING`/`APPROVED`/`REJECTED`/`CANCELLED`), `reviewer_id`, `review_comment`, `reviewed_at`, `created_at`, `updated_at`；部分唯一索引分别防止同用户对同项目/同域重复提交 `PENDING` 申请。
-3. **`project_invite`**：`id`, `target_type` (`PROJECT`/`DOMAIN`), `project_id` (nullable FK), `domain_id` (nullable FK), `role_id` (FK), `label`, `code_prefix`, `code_hash` (unique SHA-256), `max_uses`, `used_count`, `expires_at`, `revoked_at`, `created_by`, `created_at`。
-4. **`domain_registration_request`**：`id`, `domain_code`, `domain_name`, `description`, `stages` (JSON), `reason`, `applicant_id` (FK), `status`, `reviewer_id`, `review_comment`, `reviewed_at`, `created_domain_id` (nullable FK), `created_at`, `updated_at`；部分唯一索引 `(domain_code) WHERE status = 'PENDING'`。
+2. **`project_invite`**：`id`, `target_type` (`PROJECT`/`DOMAIN`), `project_id` (nullable FK), `domain_id` (nullable FK), `role_id` (FK), `label`, `code_prefix`, `code_hash` (unique SHA-256), `max_uses`, `used_count`, `expires_at`, `revoked_at`, `created_by`, `created_at`。
+3. **`approval_request`**：全平台唯一审批表（统一承载 11 类审批，详见 [`ARCH-009`](009-unified-approval-and-asset-governance.md)）。
 
 ---
 
@@ -406,7 +404,7 @@ erDiagram
 | 方法与路径 | 鉴权要求 | 说明 |
 | :--- | :--- | :--- |
 | `GET /auth/registration-config` | 公开 | 返回注册模式（`OPEN`/`APPROVAL`/`INVITE_ONLY`/`DISABLED`）与密码策略 |
-| `POST /auth/register` | 公开（IP 限流） | 自助注册（可选带 `invite_code` 原子入组），强绑 `PLATFORM_MEMBER` |
+| `POST /auth/register` | 公开（IP 限流） | 自助注册（可选带 `invite_code` 原子入组），强绑 `PLATFORM_MEMBER`；`APPROVAL` 模式无邀请码时同事务生成 `USER_REGISTRATION` 审批单 |
 | `GET /auth/tokens` | 已登录 | 查询本人全部 MCP / API 令牌（`PROJECT` / `USER` / `GLOBAL`，仅前缀） |
 | `POST /auth/tokens` | 已登录 | 签发个人单项目/多项目 `ae_pat_` 或超管全局 `ae_adm_`（仅一次返回明文） |
 | `DELETE /auth/tokens/{token_id}` | 已登录 | 吊销本人令牌 |
@@ -415,12 +413,13 @@ erDiagram
 
 | 方法与路径 | 鉴权要求 | 说明 |
 | :--- | :--- | :--- |
-| `POST /users/{id}/approve` / `reject` | `PLATFORM: user:write` | 审批/拒绝 `PENDING` 自助注册账号 |
 | `PUT /users/{id}/domain-roles` | `PLATFORM: domain:manage` | 一键批量设置用户的多业务域角色（员工→主管自上而下提拔通道） |
 | `GET /users/{id}` | `PLATFORM: user:read` | 详情新增 `domains`（领域角色列表）与 `projects`（直属项目角色列表） |
 | `POST /roles` / `PATCH /roles/{id}` / `PUT /roles/{id}/permissions` | `PLATFORM: role:write` | 支持 `scope=PLATFORM/DOMAIN/PROJECT` 及 `dev_role_id/qa_role_id`，严格校验作用域隔离 |
 
-### 9.3 工作空间、多领域总览、入驻审批与邀请码（`/api/v1/workspaces`）
+> 自助注册 `PENDING` 账号的批准/拒绝统一收口至 `/api/v1/approvals/{id}/approve|reject`（`kind = USER_REGISTRATION`，权限 `PLATFORM: user:write`），详见 [`ARCH-009`](009-unified-approval-and-asset-governance.md#7-唯一规范-rest-apiapiv1approvals)。
+
+### 9.3 工作空间、多领域总览与邀请码（`/api/v1/workspaces`）
 
 | 方法与路径 | 鉴权要求 | 说明 |
 | :--- | :--- | :--- |
@@ -428,23 +427,19 @@ erDiagram
 | `GET /workspaces/roles?scope=PROJECT\|DOMAIN` | 已登录 | 动态获取活跃的项目或领域角色目录（含自定义角色） |
 | `GET /workspaces/directory` | 已登录 | 公开业务域/项目目录（无 PII，附当前用户加入与待审状态） |
 | `GET /workspaces/domains/overview` | 已登录 | **多领域/多项目总览**（仅聚合当前用户有权访问的领域/项目健康指标） |
-| `GET /workspaces/approvals/pending` | 已登录 | **聚合待我审批箱**（一次拉取所辖全部领域与项目的待审入组/晋升/注册单） |
 | `GET/POST/PATCH/DELETE /workspaces/domains/{id}/members` | `domain:read` / `domain:members:manage` | 业务域成员（负责人/测试主管/开发主管/观察者）全生命周期管理 |
 | `GET /workspaces/domains/{id}/member-candidates` | `domain:members:manage` | 域候选成员远程搜索（邮箱脱敏，≤20 条） |
 | `GET /workspaces/projects/{id}/members` | `project:read` | 返回 `direct_members` 与 `inherited_members`（明确展示领域继承来源） |
 | `GET /workspaces/projects/{id}/member-candidates` | `project:members:manage` | 项目候选成员远程搜索（邮箱脱敏，不需 `user:read`） |
-| `POST /workspaces/join-requests` | 已登录 | 发起项目/领域加入或角色升级申请（支持批量 `domain_ids` 按域拆单） |
-| `GET /workspaces/join-requests/my` / `DELETE /workspaces/join-requests/{id}` | 已登录 | 查询与撤销个人申请 |
-| `GET/POST .../projects/{id}/join-requests[/review]` | `project:members:manage` | 项目入组/升级审批（支持覆写最终授予角色） |
-| `GET/POST .../domains/{id}/join-requests[/review]` | `domain:members:manage` | 业务域入组/主管升级审批 |
 | `GET/POST/DELETE .../projects/{id}/invites` & `.../domains/{id}/invites` | `members:manage` | 签发/查看/吊销项目或领域邀请码（库内仅存 SHA-256 哈希） |
 | `POST /workspaces/invites/redeem` | 已登录（IP 限流） | 原子核销邀请码并加入目标项目/领域 |
-| `POST/GET/DELETE /workspaces/domain-registrations` | 已登录 / `domain:manage` | 提交/追踪/撤销/审批新业务域注册申请（通过后自动建域 + DEV/QA + 设为 `DOMAIN_OWNER`） |
 
-### 9.4 用例流转增强（`/api/v1/case-flow`）
+> 入组/角色升级申请（`JOIN_*` / `UPGRADE_*`）、新业务域注册申请（`DOMAIN_REGISTRATION`）及聚合待审批查询统一收口至 `/api/v1/approvals/*`（见 [`ARCH-009`](009-unified-approval-and-asset-governance.md#7-唯一规范-rest-apiapiv1approvals)）。
 
-- `POST /case-flow/promotions/{id}/review`：新增可选参数 `preserve_golden: bool = False`（仅在 `DEV_TO_QA` 更新既有 `QA_GOLDEN` 且审批人具备 `case:tier_golden` 时生效）。
-- `GET /case-flow/upstream-cases`：对不具备目标 QA 读权的纯 DEV 成员自动过滤 `QA_GOLDEN`。
+### 9.4 用例流转增强（`/api/v1/case-flow` 与 `/api/v1/approvals`）
+
+- 用例晋级（`CASE_PROMOTION`）与下发（`CASE_TRANSFER`）的提交、列表、详情、证据调用链、审批（含 `preserve_golden: bool = False`）、退回、拒绝、撤回统一收口至 `/api/v1/approvals/*`（详见 [`ARCH-009`](009-unified-approval-and-asset-governance.md)）；
+- `/api/v1/case-flow` 聚焦上游基线预览/对比/同步：`GET /case-flow/upstream-cases` 对不具备目标 QA 读权的纯 DEV 成员自动过滤 `QA_GOLDEN`。
 
 ---
 
@@ -452,13 +447,14 @@ erDiagram
 
 | 页面 / 组件 | 路由 / 位置 | 核心交互设计 |
 | :--- | :--- | :--- |
+| **`ApprovalsView.vue`** *(ARCH-009)* | `/approvals` | **全局统一审批中心**：待我审批 / 我发起的 / 已处理三 Tab + 分类/类型/状态/域/项目筛选 + 专属审阅抽屉（资产 Diff 与可选补密、环境变量警示、用例门禁与 Trace、入组角色调整、新域与新用户详情），全站顶栏徽标与通知深链直达 |
 | **`LoginView.vue`** | `/login`, `/register` | 动态读取注册配置，支持「登录 / 注册」双 Tab、支持 `?invite=CODE` 自动回填；移除硬编码预填 `admin / admin123` |
-| **`OnboardingView.vue`** *(NEW)* | `/onboarding` | 零项目欢迎引导卡 + 邀请码一键兑换条 + 「加入项目 / 角色晋升 / 多领域主管申请」目录 + 「注册新业务域」表单 + 「我的申请记录」 |
-| **`DomainsView.vue`** | `/domains`（兼容 `/admin/domains`） | 升级为**多领域/多项目总览与治理中心**：顶部 KPI 汇总 + 跨领域 DEV/QA 健康卡片矩阵 + 聚合待审批面板 + 领域成员与邀请码抽屉 +（超管可见）新域创建与注册审批 |
-| **`AppShell.vue` + `MyMcpTokensModal.vue`** *(NEW)* | 全局侧边栏 | 项目切换器底部增「`+ 加入 / 晋升 / 注册新项目`」；多项目/主管自动解锁「多项目总览」导航；左下角增「我的 MCP 令牌」弹窗（一键复制 `mcpServers` JSON 配置）；修复 `/access/audit` 死链 |
+| **`OnboardingView.vue`** *(NEW)* | `/onboarding` | 零项目欢迎引导卡 + 邀请码一键兑换条 + 「加入项目 / 角色晋升 / 多领域主管申请」目录 + 「注册新业务域」表单 + 「我的申请记录」（统一调用 `/api/v1/approvals`） |
+| **`DomainsView.vue`** | `/domains`（兼容 `/admin/domains`） | 升级为**多领域/多项目总览与治理中心**：顶部 KPI 汇总 + 跨领域 DEV/QA 健康卡片矩阵 + 统一审批中心快捷入口 + 领域成员与邀请码抽屉 +（超管可见）新域直接创建 |
+| **`AppShell.vue` + `MyMcpTokensModal.vue`** *(NEW)* | 全局侧边栏 | 顶栏「审批中心」入口与统一待审批徽标（读 `/api/v1/approvals/summary`）；项目切换器底部增「`+ 加入 / 晋升 / 注册新项目`」；多项目/主管自动解锁「多项目总览」导航；左下角增「我的 MCP 令牌」弹窗（一键复制 `mcpServers` JSON 配置）；修复 `/access/audit` 死链 |
 | **`RolesView.vue`** | `/admin/roles` | 三层角色分组（平台 / 业务域 / 项目）；严格按作用域过滤权限树；领域角色专属 `DEV`/`QA` 派生下拉配置；锁定 `SYSTEM_ADMIN` 与 `PLATFORM_MEMBER`；完整实现新建/复制/删除角色弹窗 |
-| **`ProjectSettingsView.vue`** | `/p/:code/settings/project` | 成员列表区分「直属成员」与「域继承主管」；远程搜索用户加人 + 行内角色切换；新增「入组与升级审批」与「邀请码」子 Tab；令牌区适配 `tokens:self` 与 `tokens:manage` |
-| **`UsersView.vue`** | `/admin/users` | 新增「领域 / 项目数」列与 `PENDING` 待审批筛选；详情抽屉支持一键批准注册账号、**批量编辑用户负责的多业务域角色**、查看直属项目归属 |
+| **`ProjectSettingsView.vue`** | `/p/:code/settings/project` | 成员列表区分「直属成员」与「域继承主管」；远程搜索用户加人 + 行内角色切换；内嵌本项目待审卡片（对接 `/api/v1/approvals`）与「邀请码」子 Tab；令牌区适配 `tokens:self` 与 `tokens:manage` |
+| **`UsersView.vue`** | `/admin/users` | 新增「领域 / 项目数」列与 `PENDING` 待审批筛选；详情抽屉支持跳转到统一审批单完成注册审批、**批量编辑用户负责的多业务域角色**、查看直属项目归属 |
 | **`ForbiddenView.vue`** | `/403` | 增加「前往项目与领域中心（`/onboarding`）」出口，彻底杜绝无项目死循环 |
 
 ---
@@ -485,7 +481,7 @@ erDiagram
 
 ### 12.1 Phase 1（核心权限、入驻、MCP 令牌与数据安全基线）
 
-1. **数据库与核心权限**：完成 Alembic 迁移（`sys_permission.scope`、`sys_role.dev_role_id/qa_role_id`、`sys_api_token` 扩展、`case_promotion.lineage_key` 及 4 张新表）与 `sync_auth_seed` 三层角色初始化。
+1. **数据库与核心权限**：完成 Alembic 迁移（`sys_permission.scope`、`sys_role.dev_role_id/qa_role_id`、`sys_api_token` 扩展、`domain_member`、`project_invite` 及统一审批表 `approval_request`（见 [`ARCH-009`](009-unified-approval-and-asset-governance.md)））与 `sync_auth_seed` 三层角色初始化。
 2. **三层 RBAC 与数据越权修复**：重构 `project_scope` / `authz` / `asset_scope` / `security` / `models` / `capabilities` / `environments` / `ops` / `audit` / `notifications`。
 3. **自助注册、引导中心与晋升通道**：完成 `/auth/register`、`/auth/tokens`、`/workspaces/*` 入驻/审批/邀请码/新域注册/多域总览接口及 `/users/{id}/domain-roles` 一键提拔接口。
 4. **MCP 令牌体系与用例流转加固**：完成 `ae_pat_`（`PROJECT`/`USER`）与 `ae_adm_`（`GLOBAL`）全链路鉴权适配；完成 `case_flow` 三层收口、双向单在途锁、零变更拦截、`UPDATE` 保留环境、`QA_GOLDEN` 盲测过滤与 `preserve_golden` 审批开关。
@@ -493,8 +489,8 @@ erDiagram
 
 ### 12.2 Phase 2（全资产统一流转与环境跨阶段协作拉齐）
 
-1. **环境跨阶段双通道**：`allow_dev_debug` QA 环境单条脱敏调试代理 + `DEV ↔ QA` 双向脱敏协议模板克隆与保留 IP/密钥的协议同步。
-2. **全 L2 资产协作拉齐**：为 `Caliber` / `ModelConfig` / `DataSource` / `Capability` 补齐脱敏 `Fork` / `Publish` / `Request-Publish`、`Capability` 按 `DataSource.code` 分阶段路由、遮蔽告警徽标与上游 Diff 吸收、跨阶段引用影响面预检及 `DOMAIN → PLATFORM` 跨域提升审批流。
+1. **环境跨阶段双通道**：`allow_dev_debug` QA 环境单条脱敏调试代理 + `DEV ↔ QA` 双向脱敏协议模板克隆与保留 IP/密钥的协议同步；项目内 `PERSONAL → SHARED` 审批收口至 [`ARCH-009`](009-unified-approval-and-asset-governance.md)。
+2. **全 L2 资产协作与统一审批拉齐**：为 `Prompt` / `Caliber` / `ModelConfig` / `Capability` / `TelemetryProvider` 统一脱敏 `Fork` / 持权直办 `Publish` / 遮蔽告警与上游 Diff 吸收 / 跨阶段引用影响面预检，并将所有无权申请与 `DOMAIN → PLATFORM` 提升纳入 [`ARCH-009`](009-unified-approval-and-asset-governance.md) 唯一审批表 `approval_request`；`DataSource` 仅保留管理员直接建公共只读源 + 脱敏 `Fork` + `impact` + `deprecate`（裁撤向上发布与同步）。
 
 ### 12.3 验收标准（Automated & Security Verification）
 

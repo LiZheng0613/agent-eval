@@ -257,7 +257,7 @@ get_my_context()
 
 ## 5. 破坏性 / 审批动作的两阶段确认（`confirm_token`）
 
-通过 MCP 执行高风险动作（例如 `manage_case_flow(action="approve")`、`control_task(action="abort")`、`manage_ops_workers(action="drain")`、`manage_maintenance(action="execute_cleanup")`）时，平台内置两阶段保护：
+通过 MCP 执行高风险动作（例如 `manage_approvals(action="approve")`、`control_task(action="abort")`、`manage_ops_workers(action="drain")`、`manage_maintenance(action="execute_cleanup")`）时，平台内置两阶段保护：
 
 1. **第一阶段（预览）**：不传 `confirm_token` 调用工具，返回受影响对象摘要与一枚 120 秒有效的一次性 `confirm_token`（指纹严格绑定操作者、工具、动作、目标项目与参数摘要，**不可跨项目或篡改参数重放**）。
 2. **第二阶段（确认执行）**：Agent 将摘要展示给用户确认后，使用相同目标项目与参数附带 `confirm_token` 再次调用即可生效。
