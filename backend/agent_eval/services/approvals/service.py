@@ -10,7 +10,18 @@ from datetime import timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    and_,
+    cast,
+    false,
+    func,
+    or_,
+    select,
+    true,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -43,11 +54,10 @@ from agent_eval.models.enums import (
     ApprovalStatus,
 )
 from agent_eval.models.user import SysAuditLog
-from agent_eval.models.workspace import AgentDomain, Project
+from agent_eval.models.workspace import AgentDomain, DomainMember, Project, ProjectMember
 from agent_eval.services.approvals.handlers import handler_for
 from agent_eval.services.approvals.handlers.base import (
     ReviewAction,
-    canonical_hash,
     redact_payload,
 )
 
@@ -289,14 +299,21 @@ class ApprovalService:
         level: str | None = None,
         delivery_scope: str | None = None,
         delivery_permission: str | None = None,
+        prefer_source_project: bool = False,
     ) -> None:
         from agent_eval.services.notifications.emitter import emit_notification_event
 
+        if prefer_source_project:
+            project_id = approval.source_project_id or approval.target_project_id
+            domain_id = approval.source_domain_id or approval.target_domain_id
+        else:
+            project_id = approval.target_project_id or approval.source_project_id
+            domain_id = approval.target_domain_id or approval.source_domain_id
         try:
             await emit_notification_event(
                 event_type,
-                project_id=approval.target_project_id or approval.source_project_id,
-                domain_id=approval.target_domain_id or approval.source_domain_id,
+                project_id=project_id,
+                domain_id=domain_id,
                 actor=actor,
                 owner_user_id=owner_user_id,
                 resource_type="approval_request",
@@ -440,26 +457,230 @@ class ApprovalService:
     # ------------------------------------------------------------------ #
     # 查询
     # ------------------------------------------------------------------ #
-    async def _incoming_rows(
-        self, db: AsyncSession, user: CurrentUser, *, limit: int | None = None
-    ) -> list[ApprovalRequest]:
-        stmt = (
-            select(ApprovalRequest)
-            .options(defer(ApprovalRequest.detail_json))
-            .where(
-                ApprovalRequest.status == ApprovalStatus.PENDING.value,
-                ApprovalRequest.requested_by_id != user.id,
+    async def _approvable_scope(
+        self, db: AsyncSession, user: CurrentUser
+    ) -> dict[str, Any] | None:
+        """R2-P2-02：一次性计算当前用户可审批的 kind → project_ids / domain_ids。
+
+        返回 ``None`` 表示平台管理员（可审批全部）。权限集合按用户实际成员关系
+        逐项目 / 逐域计算一次，随后下推为 SQL 条件，彻底消除逐审批单 N+1。
+        """
+        if is_platform_admin(user):
+            return None
+        project_ids: set[int] = set()
+        domain_ids: set[int] = set()
+        member_projects = (
+            await db.execute(
+                select(ProjectMember.project_id).where(
+                    ProjectMember.user_id == int(user.id)
+                )
             )
-            .order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc())
+        ).scalars().all()
+        project_ids.update(int(item) for item in member_projects)
+        member_domains = (
+            await db.execute(
+                select(DomainMember.domain_id).where(
+                    DomainMember.user_id == int(user.id)
+                )
+            )
+        ).scalars().all()
+        domain_ids.update(int(item) for item in member_domains)
+        if user.is_global_admin_token:
+            project_ids.update(
+                int(item)
+                for item in (
+                    await db.execute(
+                        select(Project.id).where(Project.is_active.is_(True))
+                    )
+                ).scalars().all()
+            )
+            domain_ids.update(
+                int(item)
+                for item in (
+                    await db.execute(
+                        select(AgentDomain.id).where(AgentDomain.is_active.is_(True))
+                    )
+                ).scalars().all()
+            )
+        elif user.is_pat and user.allowed_project_ids:
+            project_ids.update(int(item) for item in user.allowed_project_ids)
+        if domain_ids:
+            project_ids.update(
+                int(item)
+                for item in (
+                    await db.execute(
+                        select(Project.id).where(
+                            Project.domain_id.in_(domain_ids),
+                            Project.is_active.is_(True),
+                        )
+                    )
+                ).scalars().all()
+            )
+
+        perms_by_project: dict[int, frozenset[str]] = {}
+        projects_by_id: dict[int, Project] = {}
+        for project_id in project_ids:
+            project = await db.get(Project, int(project_id))
+            if project is None or not project.is_active:
+                continue
+            try:
+                perms, _ = await compute_project_permissions(db, user, project)
+            except (AppError, HTTPException):
+                continue
+            perms_by_project[int(project_id)] = perms
+            projects_by_id[int(project_id)] = project
+
+        perms_by_domain: dict[int, frozenset[str]] = {}
+        for domain_id in domain_ids:
+            try:
+                perms_by_domain[int(domain_id)] = await compute_domain_permissions(
+                    db, user, int(domain_id)
+                )
+            except (AppError, HTTPException):
+                perms_by_domain[int(domain_id)] = frozenset()
+
+        def _projects_with(permission: str) -> set[int]:
+            return {
+                pid for pid, perms in perms_by_project.items() if permission in perms
+            }
+
+        env_projects = _projects_with("env:manage_shared")
+        case_projects = _projects_with("case_flow:promote_approve")
+        member_projects_manage = _projects_with("project:members:manage")
+        domain_members_manage = {
+            did
+            for did, perms in perms_by_domain.items()
+            if "domain:members:manage" in perms
+        }
+        asset_domains: set[int] = set()
+        if not user.is_pat:
+            asset_domains.update(
+                did
+                for did, perms in perms_by_domain.items()
+                if "domain:asset_write" in perms
+            )
+            qa_perms = {
+                "env:manage_shared",
+                "capability:write",
+                "caliber:write",
+            }
+            for project_id, perms in perms_by_project.items():
+                project = projects_by_id.get(project_id)
+                if project is None or str(project.stage or "").upper() != "QA":
+                    continue
+                if qa_perms.issubset(perms):
+                    asset_domains.add(int(project.domain_id))
+        return {
+            "asset_domains": asset_domains,
+            "env_projects": env_projects,
+            "case_projects": case_projects,
+            "member_projects": member_projects_manage,
+            "domain_members": domain_members_manage,
+            "domain_manage": has_platform_permission(user, "domain:manage"),
+            "user_write": has_platform_permission(user, "user:write"),
+        }
+
+    async def _approvable_where_clause(
+        self, db: AsyncSession, user: CurrentUser
+    ) -> ColumnElement[bool]:
+        scope = await self._approvable_scope(db, user)
+        if scope is None:
+            return true()
+        parts: list[ColumnElement[bool]] = []
+        if scope["asset_domains"]:
+            parts.append(
+                and_(
+                    ApprovalRequest.kind == ApprovalKind.ASSET_PUBLISH.value,
+                    ApprovalRequest.target_domain_id.in_(
+                        sorted(scope["asset_domains"])
+                    ),
+                )
+            )
+        if scope["env_projects"]:
+            parts.append(
+                and_(
+                    ApprovalRequest.kind
+                    == ApprovalKind.ENV_SHARE_IN_PROJECT.value,
+                    ApprovalRequest.target_project_id.in_(
+                        sorted(scope["env_projects"])
+                    ),
+                )
+            )
+        for kind in (
+            ApprovalKind.CASE_PROMOTION.value,
+            ApprovalKind.CASE_TRANSFER.value,
+        ):
+            if scope["case_projects"]:
+                parts.append(
+                    and_(
+                        ApprovalRequest.kind == kind,
+                        ApprovalRequest.target_project_id.in_(
+                            sorted(scope["case_projects"])
+                        ),
+                    )
+                )
+        for kind in (
+            ApprovalKind.JOIN_PROJECT.value,
+            ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+        ):
+            if scope["member_projects"]:
+                parts.append(
+                    and_(
+                        ApprovalRequest.kind == kind,
+                        ApprovalRequest.target_project_id.in_(
+                            sorted(scope["member_projects"])
+                        ),
+                    )
+                )
+        for kind in (
+            ApprovalKind.JOIN_DOMAIN.value,
+            ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+        ):
+            if scope["domain_members"]:
+                parts.append(
+                    and_(
+                        ApprovalRequest.kind == kind,
+                        ApprovalRequest.target_domain_id.in_(
+                            sorted(scope["domain_members"])
+                        ),
+                    )
+                )
+        if scope["domain_manage"]:
+            parts.append(
+                ApprovalRequest.kind == ApprovalKind.DOMAIN_REGISTRATION.value
+            )
+        if scope["user_write"]:
+            parts.append(
+                ApprovalRequest.kind == ApprovalKind.USER_REGISTRATION.value
+            )
+        return or_(*parts) if parts else false()
+
+    @staticmethod
+    def _detail_summary_expr() -> ColumnElement[Any]:
+        """R2-P2-03：列表只投影前端 badge / 列表渲染所需的脱敏摘要字段。"""
+        detail = ApprovalRequest.detail_json
+
+        def text(key: str) -> ColumnElement[str]:
+            return detail[key].as_string()
+
+        def integer(key: str) -> ColumnElement[int]:
+            return detail[key].as_integer()
+
+        return func.jsonb_build_object(
+            "requested_role_id", integer("requested_role_id"),
+            "requested_role_code", text("requested_role_code"),
+            "requested_role_name", text("requested_role_name"),
+            "approved_role_id", integer("approved_role_id"),
+            "approved_role_code", text("approved_role_code"),
+            "domain_code", text("domain_code"),
+            "domain_name", text("domain_name"),
+            "description", text("description"),
+            "stages", cast(detail["stages"], JSONB),
+            "direction", text("direction"),
+            "action_type", text("action_type"),
+            "overwrite_existing", detail["overwrite_existing"].as_boolean(),
+            "target_exists", detail["target_exists"].as_boolean(),
         )
-        if limit is not None:
-            stmt = stmt.limit(int(limit))
-        rows = (await db.execute(stmt)).scalars().all()
-        result: list[ApprovalRequest] = []
-        for row in rows:
-            if await self.can_review(db, row, user):
-                result.append(row)
-        return result
 
     async def list_approvals(
         self,
@@ -478,8 +699,11 @@ class ApprovalService:
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             if box == "incoming":
-                candidates = await self._incoming_rows(session, user)
-                conditions = [ApprovalRequest.id.in_([int(item.id) for item in candidates])]
+                conditions = [
+                    ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                    ApprovalRequest.requested_by_id != int(user.id),
+                    await self._approvable_where_clause(session, user),
+                ]
             elif box == "outgoing":
                 conditions = [ApprovalRequest.requested_by_id == user.id]
             else:  # history
@@ -534,6 +758,9 @@ class ApprovalService:
                 await session.execute(
                     select(ApprovalRequest)
                     .options(defer(ApprovalRequest.detail_json))
+                    .add_columns(
+                        self._detail_summary_expr().label("detail_summary")
+                    )
                     .where(*conditions)
                     .order_by(
                         ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc()
@@ -541,9 +768,16 @@ class ApprovalService:
                     .offset((page - 1) * page_size)
                     .limit(page_size)
                 )
-            ).scalars().all()
+            ).all()
             items = [
-                await self._serialize(session, row, user) for row in rows
+                await self._serialize(
+                    session,
+                    row,
+                    user,
+                    detail_summary=detail_summary,
+                    can_review_override=True if box == "incoming" else None,
+                )
+                for row, detail_summary in rows
             ]
             return {
                 "items": items,
@@ -556,7 +790,22 @@ class ApprovalService:
         self, *, user: CurrentUser, db: AsyncSession | None = None
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
-            incoming = await self._incoming_rows(session, user)
+            approvable = await self._approvable_where_clause(session, user)
+            grouped = (
+                await session.execute(
+                    select(
+                        ApprovalRequest.category,
+                        ApprovalRequest.kind,
+                        func.count().label("total"),
+                    )
+                    .where(
+                        ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                        ApprovalRequest.requested_by_id != int(user.id),
+                        approvable,
+                    )
+                    .group_by(ApprovalRequest.category, ApprovalRequest.kind)
+                )
+            ).all()
             outgoing_pending = int(
                 (
                     await session.execute(
@@ -571,11 +820,16 @@ class ApprovalService:
             )
             by_category: dict[str, int] = {}
             by_kind: dict[str, int] = {}
-            for row in incoming:
-                by_category[str(row.category)] = by_category.get(str(row.category), 0) + 1
-                by_kind[str(row.kind)] = by_kind.get(str(row.kind), 0) + 1
+            incoming_total = 0
+            for category, kind, total in grouped:
+                count = int(total or 0)
+                incoming_total += count
+                by_category[str(category)] = (
+                    by_category.get(str(category), 0) + count
+                )
+                by_kind[str(kind)] = by_kind.get(str(kind), 0) + count
             return {
-                "incoming_total": len(incoming),
+                "incoming_total": incoming_total,
                 "outgoing_pending": outgoing_pending,
                 "by_category": by_category,
                 "by_kind": by_kind,
@@ -668,8 +922,14 @@ class ApprovalService:
         user: CurrentUser,
         *,
         include_detail: bool = False,
+        detail_summary: dict[str, Any] | None = None,
+        can_review_override: bool | None = None,
     ) -> dict[str, Any]:
-        can_review = await self.can_review(db, row, user)
+        can_review = (
+            can_review_override
+            if can_review_override is not None
+            else await self.can_review(db, row, user)
+        )
         is_requester = row.requested_by_id is not None and int(row.requested_by_id) == int(user.id)
         actions: list[str] = []
         if row.status == ApprovalStatus.PENDING.value and can_review:
@@ -720,6 +980,7 @@ class ApprovalService:
             "updated_at": row.updated_at,
             "deep_link": f"/approvals?id={int(row.id)}",
             "actions": actions,
+            "detail_summary": detail_summary or {},
         }
         if row.category == ApprovalCategory.CASE.value:
             # 兼容既有用例流转前端 / 测试契约（数据仍只存于 approval_request）。
@@ -730,18 +991,37 @@ class ApprovalService:
             payload["action_type"] = row.action_type if detail_loaded else None
             payload["lineage_key"] = row.lineage_key if detail_loaded else None
             payload["target_snapshot"] = None
-            payload["target_snapshot_redacted"] = False
             gate_report = row.gate_report if detail_loaded else None
-            payload["has_diff"] = bool((gate_report or {}).get("has_diff"))
-            payload["has_semantic_diff"] = bool(
-                (gate_report or {}).get("has_semantic_diff")
+
+            def _gate_flag(key: str) -> bool:
+                for gate in (gate_report or {}).get("gates") or []:
+                    details = gate.get("details") or {}
+                    if key in details:
+                        return bool(details[key])
+                return bool((gate_report or {}).get(key))
+
+            payload["target_snapshot_redacted"] = _gate_flag(
+                "target_snapshot_redacted"
             )
+            payload["has_diff"] = _gate_flag("has_diff")
+            payload["has_semantic_diff"] = _gate_flag("has_semantic_diff")
         if include_detail:
             payload["detail_json"] = redact_payload(row.detail_json or {})
             if row.category == ApprovalCategory.CASE.value:
-                payload["gate_report"] = row.gate_report
-                payload["source_snapshot"] = row.source_snapshot
-                payload["evidence_snapshot"] = row.evidence_snapshot
+                # P3-01：读路径统一二次脱敏，兼容早期未脱敏的存量行。
+                payload["gate_report"] = (
+                    redact_payload(row.gate_report)
+                    if row.gate_report is not None
+                    else None
+                )
+                payload["source_snapshot"] = redact_payload(
+                    row.source_snapshot or {}
+                )
+                payload["evidence_snapshot"] = (
+                    redact_payload(row.evidence_snapshot)
+                    if row.evidence_snapshot is not None
+                    else None
+                )
         return payload
 
     async def get_evidence_trace(
@@ -875,6 +1155,10 @@ class ApprovalService:
         await session.rollback()
         row = await session.get(ApprovalRequest, approval_id)
         if row is None:
+            return
+        # ANTI-P2-04：只有仍处于待处理状态的审批单才记录执行失败；已通过 / 拒绝 /
+        # 撤回 / 过期的单子不能被一次失败补偿覆盖 last_error。
+        if row.status != ApprovalStatus.PENDING.value:
             return
         message = str(getattr(exc, "message", "") or exc)[:500]
         row.last_error = message
@@ -1078,22 +1362,36 @@ class ApprovalService:
                 raise ValidationError("源资源已不满足重新提交条件")
             return drafts[0]
 
-        # CASE_*：刷新源用例快照与版本，四道门禁报告仍由原审批单审计留存。
+        # CASE_*：重新执行四道 / 三道门禁并刷新快照与证据；门禁失败保持原状态。
         if row.resource_id is not None and kind in (
             ApprovalKind.CASE_PROMOTION.value,
             ApprovalKind.CASE_TRANSFER.value,
         ):
-            from agent_eval.models.test_case import TestCase
-            from agent_eval.services.revision.snapshot import build_snapshot
+            from agent_eval.services.case_flow import service as case_flow_service
 
-            case = await session.get(TestCase, int(row.resource_id))
-            if case is None or case.deleted_at is not None:
-                raise ConflictError("源用例已删除，无法重新提交")
+            refreshed = await case_flow_service.refresh_case_flow_for_resubmit(
+                session, row, user
+            )
             updated = dict(detail)
-            updated["source_snapshot"] = redact_payload(build_snapshot(case))
-            row.source_version = int(case.current_version)
-            row.source_updated_at = case.updated_at
-            row.source_hash = canonical_hash(updated["source_snapshot"])
+            updated.update(
+                {
+                    "direction": refreshed["direction"],
+                    "action_type": refreshed["action_type"],
+                    "lineage_key": refreshed["lineage_key"],
+                    "source_candidate_id": refreshed["source_candidate_id"],
+                    "source_snapshot": refreshed["source_snapshot"],
+                    "gate_report": refreshed["gate_report"],
+                    "evidence_snapshot": refreshed["evidence_snapshot"],
+                }
+            )
+            if refreshed.get("source_case_id") is not None:
+                row.resource_type = "test_case"
+                row.resource_id = int(refreshed["source_case_id"])
+            row.resource_code = refreshed.get("resource_code") or row.resource_code
+            row.result_resource_id = refreshed["result_resource_id"]
+            row.source_version = int(refreshed["source_version"])
+            row.source_updated_at = refreshed["source_updated_at"]
+            row.source_hash = refreshed["source_hash"]
             row.detail_json = redact_payload(updated)
         return None
 
@@ -1177,12 +1475,26 @@ class ApprovalService:
                         ApprovalRequest.expires_at.is_not(None),
                         ApprovalRequest.expires_at <= now(),
                     )
-                    .order_by(ApprovalRequest.expires_at.asc())
+                    .order_by(ApprovalRequest.expires_at.asc(), ApprovalRequest.id.asc())
                     .limit(limit)
+                    .with_for_update(skip_locked=True)
                 )
             ).scalars().all()
+            updated: list[ApprovalRequest] = []
             for row in rows:
+                # R2-P2-05：条件更新 + rowcount 校验，避免把并发中刚通过的审批改成过期。
+                result = await session.execute(
+                    update(ApprovalRequest)
+                    .where(
+                        ApprovalRequest.id == int(row.id),
+                        ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                    )
+                    .values(status=ApprovalStatus.EXPIRED.value)
+                )
+                if result.rowcount != 1:
+                    continue
                 row.status = ApprovalStatus.EXPIRED.value
+                updated.append(row)
                 await self._audit(
                     session,
                     row,
@@ -1191,7 +1503,7 @@ class ApprovalService:
                     detail={"kind": row.kind, "approval_id": int(row.id)},
                 )
             await session.commit()
-            for row in rows:
+            for row in updated:
                 owner = int(row.requested_by_id) if row.requested_by_id else None
                 await self._emit(
                     row,
@@ -1201,8 +1513,9 @@ class ApprovalService:
                     title="审批申请已过期",
                     message=f"审批单 #{int(row.id)} 已超时自动过期",
                     level="warning",
+                    prefer_source_project=True,
                 )
-            return len(rows)
+            return len(updated)
 
     async def _notify_decided(
         self, row: ApprovalRequest, reviewer: CurrentUser, outcome: str
@@ -1222,6 +1535,7 @@ class ApprovalService:
             title=title,
             message=f"{reviewer.username} 处理了审批单 #{int(row.id)}：{row.review_comment or title}",
             level=level,
+            prefer_source_project=True,
         )
 
 

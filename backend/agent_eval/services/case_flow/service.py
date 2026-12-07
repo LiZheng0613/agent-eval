@@ -29,7 +29,13 @@ from agent_eval.core.context import (
     current_domain_code_var,
     current_project_stage_var,
 )
-from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from agent_eval.core.exceptions import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from agent_eval.core.logging import get_logger
 from agent_eval.core.permissions import (
     PermissionCode,
@@ -65,7 +71,7 @@ from agent_eval.schemas.case_flow import (
     UpstreamDiff,
     UpstreamUpdateItem,
 )
-from agent_eval.services.approvals.handlers.base import redact_payload
+from agent_eval.services.approvals.handlers.base import canonical_hash, redact_payload
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
@@ -90,18 +96,7 @@ _CASE_FLOW_KINDS: tuple[str, ...] = (
     ApprovalKind.CASE_TRANSFER.value,
 )
 
-#: 旧状态 → 统一 8 状态映射（Clean-Slate 后端不再出现旧状态枚举）。
-_FLOW_STATUS_ALIASES: dict[str, str] = {
-    "PENDING_REVIEW": "PENDING",
-    "GATE_FAILED": "FAILED_PRECONDITION",
-    "CANCELLED": "WITHDRAWN",
-}
-
-
-def _unified_status(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return _FLOW_STATUS_ALIASES.get(value, value)
+#: ARCH-009 Clean-Slate：用例流转直接使用统一 8 状态，不再保留旧状态映射层。
 
 
 def _flow_lineage_expr():
@@ -2472,6 +2467,116 @@ async def _approve_qa_to_dev(
     return PromotionOut.model_validate(promotion)
 
 
+async def refresh_case_flow_for_resubmit(
+    db: AsyncSession,
+    approval: ApprovalRequest,
+    operator: CurrentUser,
+) -> dict[str, Any]:
+    """R2-P1-02 / ANTI-P1-05：CASE 审批单重提时重新执行四道 / 三道门禁。
+
+    门禁不通过时抛出 ``FAILED_PRECONDITION``（409），原审批单保持
+    ``CHANGES_REQUESTED`` / ``STALE``，绝不进入 ``PENDING`` 后绕过门禁合入。
+    """
+    kind = str(approval.kind)
+    if kind not in _CASE_FLOW_KINDS:
+        raise ValidationError("仅用例流转审批单可以刷新门禁")
+    target = (
+        await db.get(Project, int(approval.target_project_id))
+        if approval.target_project_id is not None
+        else None
+    )
+    if target is None:
+        raise ConflictError("目标项目已不存在，无法重新提交")
+    source_case: TestCase | None = None
+    candidate: CaseCandidate | None = None
+    direction = "DEV_TO_QA" if kind == ApprovalKind.CASE_PROMOTION.value else "QA_TO_DEV"
+    if str(approval.resource_type) == "case_candidate":
+        candidate = (
+            await db.get(CaseCandidate, int(approval.resource_id))
+            if approval.resource_id is not None
+            else None
+        )
+        if candidate is None:
+            raise ConflictError("候选用例已不存在，无法重新提交")
+        if candidate.promoted_case_id is not None:
+            source_case = await db.get(TestCase, int(candidate.promoted_case_id))
+        if source_case is not None and source_case.deleted_at is None:
+            snapshot = await _latest_snapshot(db, source_case)
+            probe = source_case
+            source_revision_version = int(source_case.current_version)
+            source_case_id: int | None = int(source_case.id)
+        else:
+            source_case = None
+            draft = candidate.draft if isinstance(candidate.draft, dict) else {}
+            snapshot = dict(draft)
+            snapshot.setdefault("query", candidate.raw_question)
+            snapshot.setdefault("code", f"CANDIDATE-{candidate.id}")
+            snapshot.setdefault("name", str(candidate.raw_question or "")[:80])
+            snapshot.setdefault("case_type", "SINGLE")
+            source_project = (
+                await db.get(Project, int(approval.source_project_id))
+                if approval.source_project_id is not None
+                else None
+            )
+            if source_project is None:
+                raise ConflictError("源项目已不存在，无法重新提交")
+            probe = _probe_case_from_snapshot(snapshot, int(source_project.id))
+            source_revision_version = 0
+            source_case_id = None
+        report, evidence = await _run_transfer_gates(db, probe, target)
+        lineage = (
+            _ensure_lineage(source_case) if source_case is not None else _ensure_lineage(probe)
+        )
+        source_updated_at = candidate.updated_at
+    else:
+        source_case = (
+            await db.get(TestCase, int(approval.resource_id))
+            if approval.resource_id is not None
+            else None
+        )
+        if source_case is None or source_case.deleted_at is not None:
+            raise ConflictError("源用例已删除，无法重新提交")
+        if direction == "DEV_TO_QA":
+            report, evidence = await _run_gates(
+                db,
+                source_case,
+                int(target.id),
+                target_domain_id=int(target.domain_id),
+                operator=operator,
+            )
+        else:
+            report, evidence = await _run_transfer_gates(db, source_case, target)
+        snapshot = await _latest_snapshot(db, source_case)
+        lineage = _ensure_lineage(source_case)
+        source_revision_version = int(source_case.current_version)
+        source_case_id = int(source_case.id)
+        source_updated_at = source_case.updated_at
+
+    if not report.get("passed"):
+        raise AppError(
+            "用例流转门禁未通过，请修正后重新提交",
+            code="FAILED_PRECONDITION",
+            status_code=409,
+        )
+    redacted_snapshot = redact_payload(snapshot)
+    return {
+        "source_snapshot": redacted_snapshot,
+        "gate_report": redact_payload(report),
+        "evidence_snapshot": redact_payload(evidence) if evidence is not None else None,
+        "action_type": str(report.get("action_type") or "CREATE"),
+        "target_case_id": report.get("target_case_id"),
+        "result_resource_id": report.get("target_case_id"),
+        "source_version": source_revision_version,
+        "source_updated_at": source_updated_at,
+        "source_hash": canonical_hash(redacted_snapshot),
+        "direction": direction,
+        "lineage_key": lineage,
+        "source_case_id": source_case_id,
+        "source_candidate_id": int(candidate.id) if candidate is not None else None,
+        "resource_code": str(snapshot.get("code") or "") or None,
+    }
+
+
 async def approve_promotion(
     promotion_id: int,
     *,
@@ -2882,7 +2987,7 @@ async def list_promotions(
         ),
     ]
     if status:
-        conditions.append(ApprovalRequest.status == (_unified_status(status) or status))
+        conditions.append(ApprovalRequest.status == status)
     if box == "incoming":
         conditions.append(ApprovalRequest.target_project_id == project_id)
     elif box == "outgoing":

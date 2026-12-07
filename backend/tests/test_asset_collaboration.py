@@ -392,6 +392,7 @@ async def test_upstream_masking_sync_impact_and_soft_deprecate(world: dict) -> N
         async with open_bypass_session() as db:
             promoted = (await db.execute(select(ModelConfig).where(ModelConfig.code == f"AC-M-DOM-{world['sfx']}", ModelConfig.project_id.is_(None), ModelConfig.domain_id.is_(None)))).scalar_one()
             assert promoted.api_key_encrypted is None
+            assert promoted.is_active is False
             await db.delete(promoted)
             await db.commit()
 

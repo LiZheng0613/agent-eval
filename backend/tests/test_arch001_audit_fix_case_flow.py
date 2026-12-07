@@ -152,7 +152,10 @@ async def test_fix04_qa_golden_blind_test_and_promotion_detail_masking() -> None
             resp = await client.get("/approvals", headers=runner_h, params={"category": "CASE", "box": "outgoing"})
             assert resp.status_code == 200 and any(row["id"] == pending_by_runner[0].id for row in resp.json()["items"])
             resp = await client.get(f"/approvals/{pending_by_runner[0].id}", headers=runner_h)
-            assert resp.status_code == 200 and "source_snapshot" in resp.json()
+            assert resp.status_code == 200
+            detail_body = resp.json()
+            assert detail_body["source_snapshot"]
+            assert detail_body["target_snapshot_redacted"] is True
             resp = await client.get("/case-flow/upstream-updates", headers=runner_h)
             assert resp.status_code == 200 and all(row["upstream_case_id"] != qa_case for row in resp.json())
             assert (await client.get(f"/case-flow/cases/{dev_case}/upstream-diff", headers=runner_h)).status_code == 403

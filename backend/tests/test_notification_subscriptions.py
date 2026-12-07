@@ -1558,8 +1558,9 @@ async def test_environment_publish_notification_failure_is_non_blocking(
     monkeypatch,
 ) -> None:
     """P2：统一审批提交通知埋点异常绝不影响 ENV_SHARE 主流程。"""
-    from types import SimpleNamespace
-
+    from agent_eval.core.context import CurrentUser, ProjectInfo
+    from agent_eval.models.approval import ApprovalRequest
+    from agent_eval.models.environment import Environment
     from agent_eval.services.approvals import ApprovalService
 
     async def boom_emit(*_args: Any, **_kwargs: Any) -> None:
@@ -1569,22 +1570,64 @@ async def test_environment_publish_notification_failure_is_non_blocking(
         "agent_eval.services.notifications.emitter.emit_notification_event",
         boom_emit,
     )
-    approval = SimpleNamespace(
-        id=9,
-        kind="ENV_SHARE_IN_PROJECT",
-        status="PENDING",
-        title="环境转共享申请",
-        summary="alice 申请将个人环境转为项目共享",
-        target_project_id=4,
-        source_project_id=4,
-        target_domain_id=3,
-        source_domain_id=3,
-        resource_type="environment",
-        resource_id=9,
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        project = await _project(db)
+        owner = await _make_user(db, project_role="PROJECT_RUNNER")
+        env = Environment(
+            code=f"NOTIF-ENV-{suffix}",
+            name="通知失败环境",
+            base_url="https://example.com",
+            project_id=project.id,
+            visibility="PERSONAL",
+            owner_user_id=owner.id,
+        )
+        db.add(env)
+        await db.commit()
+        env_id = int(env.id)
+        owner_id = int(owner.id)
+        owner_username = owner.username
+        project_info = ProjectInfo(
+            id=int(project.id),
+            code=project.code,
+            stage=project.stage,
+            domain_id=int(project.domain_id),
+        )
+    user = CurrentUser(
+        id=owner_id,
+        username=owner_username,
+        display_name=owner_username,
+        roles=frozenset({"PROJECT_RUNNER"}),
+        permissions=frozenset(),
+        is_admin=False,
     )
-    user = SimpleNamespace(id=1, username="alice", token_id=None)
-    # 不应向上抛异常（通知失败仅记录日志）。
-    await ApprovalService()._notify_submitted(approval, user)
+    try:
+        # 通知子系统异常时，审批单仍应成功落库并保持 PENDING。
+        rows = await ApprovalService().submit(
+            kind="ENV_SHARE_IN_PROJECT",
+            payload={"env_id": env_id},
+            user=user,
+            project=project_info,
+        )
+        assert rows and rows[0].status == "PENDING"
+        assert rows[0].resource_id == env_id
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ApprovalRequest).where(
+                    ApprovalRequest.resource_id == env_id,
+                    ApprovalRequest.kind == "ENV_SHARE_IN_PROJECT",
+                )
+            )
+            await db.execute(delete(Environment).where(Environment.id == env_id))
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == owner_id)
+            )
+            await db.execute(
+                sys_user_role.delete().where(sys_user_role.c.user_id == owner_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == owner_id))
+            await db.commit()
 
 
 async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:

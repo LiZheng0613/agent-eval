@@ -19,7 +19,7 @@ from agent_eval.core.context import (
     current_user_id_var,
 )
 from agent_eval.core.crypto import decrypt_value, encrypt_value
-from agent_eval.core.exceptions import ConflictError, ForbiddenError
+from agent_eval.core.exceptions import ConflictError, ForbiddenError, ValidationError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.db.session import SessionLocal, open_bypass_session
 from agent_eval.main import app
@@ -550,7 +550,20 @@ async def test_domain_asset_notification_includes_qa_maintainer_and_user_scope()
     )
     async with open_bypass_session() as db:
         assert await user_has_permission(
-            db, qa_lead_id, user_defn, project_id=None, domain_id=None
+            db,
+            qa_lead_id,
+            user_defn,
+            project_id=None,
+            domain_id=None,
+            owner_user_id=qa_lead_id,
+        )
+        assert not await user_has_permission(
+            db,
+            qa_lead_id,
+            user_defn,
+            project_id=None,
+            domain_id=None,
+            owner_user_id=qa_lead_id + 1,
         )
 
 
@@ -890,4 +903,667 @@ async def test_pat_cannot_approve_access_request() -> None:
     finally:
         async with open_bypass_session() as db:
             await db.execute(delete(ApprovalRequest).where(ApprovalRequest.id == approval_id))
+            await db.commit()
+
+
+async def _member_user(project_id: int, role_code: str) -> CurrentUser:
+    from agent_eval.models.user import SysRole
+
+    user_id = await _temp_user()
+    async with open_bypass_session() as db:
+        role_id = await db.scalar(select(SysRole.id).where(SysRole.code == role_code))
+        assert role_id is not None
+        db.add(
+            ProjectMember(
+                project_id=int(project_id),
+                user_id=int(user_id),
+                role_id=int(role_id),
+            )
+        )
+        await db.commit()
+    return CurrentUser(
+        id=int(user_id),
+        username=f"arch009_member_{user_id}",
+        display_name="ARCH009 成员",
+        roles=frozenset({role_code}),
+        permissions=frozenset(),
+        is_admin=False,
+    )
+
+
+async def _create_asset_rows(dev: ProjectInfo, *, domain_scope: bool) -> dict[str, int]:
+    from agent_eval.models.capability import Capability
+    from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
+    from agent_eval.models.telemetry_provider import TelemetryProvider
+
+    suffix = uuid.uuid4().hex[:8]
+    scope = (
+        {"project_id": None, "domain_id": int(dev.domain_id)}
+        if domain_scope
+        else {"project_id": int(dev.id), "domain_id": None}
+    )
+    async with open_bypass_session() as db:
+        caliber = Caliber(
+            key=f"ARCH009-CAL-{suffix}",
+            name="ARCH009 口径",
+            definition="v1",
+            **scope,
+        )
+        capability = Capability(
+            key=f"ARCH009-CAP-{suffix}",
+            name="ARCH009 能力",
+            kind="SQL",
+            query_text="SELECT 1",
+            status="DRAFT",
+            **scope,
+        )
+        model = ModelConfig(
+            code=f"ARCH009-MODEL-{suffix}",
+            name="ARCH009 模型",
+            role="JUDGE",
+            base_url="https://api.example.com/v1",
+            model_name="judge",
+            api_key_encrypted=encrypt_value("secret") if not domain_scope else None,
+            **scope,
+        )
+        telemetry = TelemetryProvider(
+            code=f"ARCH009-TEL-{suffix}",
+            name="ARCH009 底座",
+            base_url="https://telemetry.example.com",
+            **scope,
+        )
+        template = PromptTemplate(
+            code=f"ARCH009-PROMPT-{suffix}",
+            name="ARCH009 Prompt",
+            template_type="LLM_JUDGE",
+            current_version=1,
+            **scope,
+        )
+        db.add_all([caliber, capability, model, telemetry, template])
+        await db.flush()
+        db.add(
+            PromptTemplateVersion(
+                template_id=template.id,
+                version=1,
+                content="hello {{question}}",
+                variables=["question"],
+                changelog="v1",
+                **scope,
+            )
+        )
+        await db.commit()
+        return {
+            "caliber": int(caliber.id),
+            "capability": int(capability.id),
+            "model_config": int(model.id),
+            "telemetry_provider": int(telemetry.id),
+            "prompt_template": int(template.id),
+            "suffix": suffix,
+        }
+
+
+async def _cleanup_assets(dev: ProjectInfo, created: dict[str, int]) -> None:
+    from agent_eval.models.capability import Capability
+    from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
+    from agent_eval.models.telemetry_provider import TelemetryProvider
+
+    ids = [
+        created[key]
+        for key in (
+            "caliber",
+            "capability",
+            "model_config",
+            "telemetry_provider",
+            "prompt_template",
+        )
+    ]
+    async with open_bypass_session() as db:
+        await db.execute(
+            delete(ApprovalRequest).where(
+                ApprovalRequest.resource_type.in_(
+                    [
+                        "caliber",
+                        "capability",
+                        "model_config",
+                        "telemetry_provider",
+                        "prompt_template",
+                    ]
+                ),
+                ApprovalRequest.resource_id.in_(ids),
+            )
+        )
+        await db.execute(
+            delete(PromptTemplateVersion).where(
+                PromptTemplateVersion.template_id == created["prompt_template"]
+            )
+        )
+        await db.execute(delete(PromptTemplate).where(PromptTemplate.id == created["prompt_template"]))
+        await db.execute(delete(TelemetryProvider).where(TelemetryProvider.id == created["telemetry_provider"]))
+        await db.execute(delete(ModelConfig).where(ModelConfig.id == created["model_config"]))
+        await db.execute(delete(Capability).where(Capability.id == created["capability"]))
+        await db.execute(delete(Caliber).where(Caliber.id == created["caliber"]))
+        await db.commit()
+
+
+async def test_asset_submit_requires_module_write_and_scope_permissions() -> None:
+    dev = await _project_info(DEV_CODE)
+    admin = await _admin()
+    viewer = await _member_user(int(dev.id), "PROJECT_VIEWER")
+    svc = ApprovalService()
+    stage_assets = await _create_asset_rows(dev, domain_scope=False)
+    domain_assets = await _create_asset_rows(dev, domain_scope=True)
+    try:
+        for resource_type, resource_id in (
+            (key, value)
+            for key, value in stage_assets.items()
+            if key != "suffix"
+        ):
+            with pytest.raises(ForbiddenError):
+                await svc.submit(
+                    kind="ASSET_PUBLISH",
+                    payload={
+                        "resource_type": resource_type,
+                        "resource_id": resource_id,
+                    },
+                    user=viewer,
+                    project=dev,
+                )
+            rows = await svc.submit(
+                kind="ASSET_PUBLISH",
+                payload={
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                },
+                user=admin,
+                project=dev,
+            )
+            assert rows and rows[0].kind == "ASSET_PUBLISH"
+        for resource_type, resource_id in (
+            (key, value)
+            for key, value in domain_assets.items()
+            if key != "suffix"
+        ):
+            with pytest.raises(ForbiddenError):
+                await svc.submit(
+                    kind="ASSET_PROMOTE_PLATFORM",
+                    payload={
+                        "resource_type": resource_type,
+                        "resource_id": resource_id,
+                    },
+                    user=viewer,
+                    project=dev,
+                )
+            rows = await svc.submit(
+                kind="ASSET_PROMOTE_PLATFORM",
+                payload={
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                },
+                user=admin,
+                project=dev,
+            )
+            assert rows and rows[0].kind == "ASSET_PROMOTE_PLATFORM"
+    finally:
+        await _cleanup_assets(dev, stage_assets)
+        await _cleanup_assets(dev, domain_assets)
+        await _drop_user(viewer.id)
+
+
+async def test_asset_serve_url_loopback_and_prompt_content_stale() -> None:
+    from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
+
+    dev = await _project_info(DEV_CODE)
+    admin = await _admin()
+    svc = ApprovalService()
+    suffix = uuid.uuid4().hex[:8]
+    loopback_id: int | None = None
+    prompt_id: int | None = None
+    approval_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            loopback = ModelConfig(
+                code=f"ARCH009-LOOPBACK-{suffix}",
+                name="回环模型",
+                role="JUDGE",
+                base_url="https://api.example.com/v1",
+                serve_url="http://127.0.0.1:4096",
+                model_name="judge",
+                project_id=int(dev.id),
+            )
+            template = PromptTemplate(
+                code=f"ARCH009-PROMPT2-{suffix}",
+                name="Prompt stale",
+                template_type="LLM_JUDGE",
+                current_version=1,
+                project_id=int(dev.id),
+            )
+            db.add_all([loopback, template])
+            await db.flush()
+            db.add(
+                PromptTemplateVersion(
+                    template_id=template.id,
+                    version=1,
+                    content="original-content",
+                    variables=[],
+                    changelog="v1",
+                    project_id=int(dev.id),
+                )
+            )
+            await db.commit()
+            loopback_id = int(loopback.id)
+            prompt_id = int(template.id)
+        with pytest.raises(ValidationError):
+            await svc.submit(
+                kind="ASSET_PUBLISH",
+                payload={"resource_type": "model_config", "resource_id": loopback_id},
+                user=admin,
+                project=dev,
+            )
+        rows = await svc.submit(
+            kind="ASSET_PUBLISH",
+            payload={"resource_type": "prompt_template", "resource_id": prompt_id},
+            user=admin,
+            project=dev,
+        )
+        approval_id = int(rows[0].id)
+        detail = await svc.get_detail(approval_id, user=admin)
+        assert detail["detail_json"]["source_preview"]["content"] == "original-content"
+        async with open_bypass_session() as db:
+            version_row = (
+                await db.execute(
+                    select(PromptTemplateVersion).where(
+                        PromptTemplateVersion.template_id == prompt_id,
+                        PromptTemplateVersion.version == 1,
+                    )
+                )
+            ).scalar_one()
+            version_row.content = "tampered-content"
+            await db.commit()
+            approval = await db.get(ApprovalRequest, approval_id)
+            assert approval is not None
+            assert await handler_for("ASSET_PUBLISH").stale(db, approval) is True
+    finally:
+        async with open_bypass_session() as db:
+            if approval_id is not None:
+                await db.execute(
+                    delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+                )
+            if prompt_id is not None:
+                await db.execute(
+                    delete(PromptTemplateVersion).where(
+                        PromptTemplateVersion.template_id == prompt_id
+                    )
+                )
+                await db.execute(
+                    delete(PromptTemplate).where(PromptTemplate.id == prompt_id)
+                )
+            if loopback_id is not None:
+                await db.execute(
+                    delete(ModelConfig).where(ModelConfig.id == loopback_id)
+                )
+            await db.commit()
+
+
+async def test_user_registration_submit_requires_platform_admin() -> None:
+    dev = await _project_info(DEV_CODE)
+    admin = await _admin()
+    viewer = await _member_user(int(dev.id), "PROJECT_VIEWER")
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        pending = SysUser(
+            username=f"arch009_pending_{suffix}",
+            username_lower=f"arch009_pending_{suffix}",
+            display_name="待激活账号",
+            password_hash="x",
+            status="PENDING",
+            must_change_password=False,
+            token_version=1,
+        )
+        db.add(pending)
+        await db.commit()
+        pending_id = int(pending.id)
+    svc = ApprovalService()
+    approval_id: int | None = None
+    try:
+        with pytest.raises(ForbiddenError):
+            await svc.submit(
+                kind="USER_REGISTRATION",
+                payload={"user_id": pending_id},
+                user=viewer,
+                project=dev,
+            )
+        rows = await svc.submit(
+            kind="USER_REGISTRATION",
+            payload={"user_id": pending_id},
+            user=admin,
+            project=dev,
+        )
+        approval_id = int(rows[0].id)
+        assert rows[0].status == "PENDING"
+    finally:
+        async with open_bypass_session() as db:
+            if approval_id is not None:
+                await db.execute(
+                    delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+                )
+            await db.execute(delete(SysUser).where(SysUser.id == pending_id))
+            await db.commit()
+        await _drop_user(viewer.id)
+
+
+async def test_env_share_rejections_and_base_url_stale() -> None:
+    dev = await _project_info(DEV_CODE)
+    svc = ApprovalService()
+    viewer = await _member_user(int(dev.id), "PROJECT_VIEWER")
+    runner = await _member_user(int(dev.id), "PROJECT_RUNNER")
+    maintainer = await _member_user(int(dev.id), "PROJECT_MAINTAINER")
+    suffix = uuid.uuid4().hex[:8]
+    env_ids: list[int] = []
+    approval_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            other_env = Environment(
+                code=f"ARCH009-ENV-OTHER-{suffix}",
+                name="他人环境",
+                base_url="https://other.example.com",
+                project_id=int(dev.id),
+                visibility="PERSONAL",
+                owner_user_id=int(runner.id),
+            )
+            viewer_env = Environment(
+                code=f"ARCH009-ENV-VIEWER-{suffix}",
+                name="只读成员环境",
+                base_url="https://viewer.example.com",
+                project_id=int(dev.id),
+                visibility="PERSONAL",
+                owner_user_id=int(viewer.id),
+            )
+            maintainer_env = Environment(
+                code=f"ARCH009-ENV-MAINT-{suffix}",
+                name="维护者环境",
+                base_url="https://maint.example.com",
+                project_id=int(dev.id),
+                visibility="PERSONAL",
+                owner_user_id=int(maintainer.id),
+            )
+            runner_env = Environment(
+                code=f"ARCH009-ENV-RUN-{suffix}",
+                name="可写成员环境",
+                base_url="https://runner.example.com",
+                project_id=int(dev.id),
+                visibility="PERSONAL",
+                owner_user_id=int(runner.id),
+            )
+            db.add_all([other_env, viewer_env, maintainer_env, runner_env])
+            await db.commit()
+            env_ids = [
+                int(other_env.id),
+                int(viewer_env.id),
+                int(maintainer_env.id),
+                int(runner_env.id),
+            ]
+
+        with pytest.raises(ForbiddenError):
+            await svc.submit(
+                kind="ENV_SHARE_IN_PROJECT",
+                payload={"env_id": env_ids[0]},
+                user=viewer,
+                project=dev,
+            )
+        with pytest.raises(ForbiddenError):
+            await svc.submit(
+                kind="ENV_SHARE_IN_PROJECT",
+                payload={"env_id": env_ids[1]},
+                user=viewer,
+                project=dev,
+            )
+        with pytest.raises(ValidationError):
+            await svc.submit(
+                kind="ENV_SHARE_IN_PROJECT",
+                payload={"env_id": env_ids[2]},
+                user=maintainer,
+                project=dev,
+            )
+        rows = await svc.submit(
+            kind="ENV_SHARE_IN_PROJECT",
+            payload={"env_id": env_ids[3]},
+            user=runner,
+            project=dev,
+        )
+        approval_id = int(rows[0].id)
+        async with open_bypass_session() as db:
+            env = await db.get(Environment, env_ids[3])
+            assert env is not None
+            env.base_url = "https://runner-changed.example.com"
+            await db.commit()
+            approval = await db.get(ApprovalRequest, approval_id)
+            assert approval is not None
+            assert await handler_for("ENV_SHARE_IN_PROJECT").stale(db, approval) is True
+    finally:
+        async with open_bypass_session() as db:
+            if approval_id is not None:
+                await db.execute(
+                    delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+                )
+            if env_ids:
+                await db.execute(delete(Environment).where(Environment.id.in_(env_ids)))
+            await db.commit()
+        for user in (viewer, runner, maintainer):
+            await _drop_user(user.id)
+
+
+async def test_approval_list_uses_detail_summary_and_pending_map_is_tenant_scoped() -> None:
+    dev = await _project_info(DEV_CODE)
+    admin = await _admin()
+    requester_id = await _user_id("bill_qa_lead")
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        row = ApprovalRequest(
+            kind="JOIN_PROJECT",
+            category="ACCESS",
+            status="PENDING",
+            target_scope="PROJECT",
+            target_project_id=int(dev.id),
+            target_domain_id=int(dev.domain_id),
+            resource_type="project_member",
+            requested_by_id=requester_id,
+            requested_by_name="qa_lead",
+            title="入项申请",
+            detail_json={
+                "requested_role_id": 7,
+                "requested_role_code": "PROJECT_RUNNER",
+                "requested_role_name": "执行者",
+                "approved_role_id": 7,
+                "approved_role_code": "PROJECT_RUNNER",
+                "secret_token": "should-not-leak",
+            },
+            dedupe_key=f"LIST-SUMMARY:{suffix}",
+        )
+        pending_map_row = ApprovalRequest(
+            kind="ASSET_PUBLISH",
+            category="ASSET",
+            status="PENDING",
+            target_scope="DOMAIN",
+            target_domain_id=int(dev.domain_id),
+            resource_type="caliber",
+            resource_id=987654321,
+            requested_by_id=requester_id,
+            requested_by_name="qa_lead",
+            title="资产发布",
+            dedupe_key=f"PENDING-MAP:{suffix}",
+        )
+        db.add_all([row, pending_map_row])
+        await db.commit()
+        approval_id = int(row.id)
+        pending_map_id = int(pending_map_row.id)
+    svc = ApprovalService()
+    try:
+        listing = await svc.list_approvals(
+            user=admin, box="incoming", category="ACCESS", page_size=50
+        )
+        item = next(entry for entry in listing["items"] if entry["id"] == approval_id)
+        assert "detail_json" not in item
+        assert item["detail_summary"]["requested_role_code"] == "PROJECT_RUNNER"
+        assert item["detail_summary"]["approved_role_code"] == "PROJECT_RUNNER"
+        assert "should-not-leak" not in item["detail_summary"].values()
+        summary = await svc.get_summary(user=admin)
+        assert summary["by_category"]["ACCESS"] >= 1
+        # 跨租户 / 无可见权限的用户拿不到 pending-map 行。
+        outsider = await _member_user(int(dev.id), "PROJECT_VIEWER")
+        try:
+            mapped = await svc.get_pending_map(
+                user=outsider,
+                resource_type="caliber",
+                resource_ids=[987654321],
+            )
+            assert mapped == {}
+        finally:
+            await _drop_user(outsider.id)
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ApprovalRequest).where(
+                    ApprovalRequest.id.in_([approval_id, pending_map_id])
+                )
+            )
+            await db.commit()
+
+
+async def test_expire_overdue_only_updates_pending_rows() -> None:
+    from datetime import timedelta
+
+    from agent_eval.db.base import now
+
+    suffix = uuid.uuid4().hex[:8]
+    requester_id = await _user_id("bill_qa_lead")
+    async with open_bypass_session() as db:
+        expired = ApprovalRequest(
+            kind="ASSET_PUBLISH",
+            category="ASSET",
+            status="PENDING",
+            target_scope="DOMAIN",
+            target_domain_id=1,
+            resource_type="caliber",
+            resource_id=1,
+            requested_by_id=requester_id,
+            requested_by_name="qa_lead",
+            title="过期扫描候选",
+            expires_at=now() - timedelta(days=1),
+            dedupe_key=f"EXPIRE:{suffix}",
+        )
+        approved = ApprovalRequest(
+            kind="ASSET_PUBLISH",
+            category="ASSET",
+            status="APPROVED",
+            target_scope="DOMAIN",
+            target_domain_id=1,
+            resource_type="caliber",
+            resource_id=2,
+            requested_by_id=requester_id,
+            requested_by_name="qa_lead",
+            title="已通过单据",
+            expires_at=now() - timedelta(days=1),
+            dedupe_key=None,
+        )
+        db.add_all([expired, approved])
+        await db.commit()
+        expired_id = int(expired.id)
+        approved_id = int(approved.id)
+    try:
+        await ApprovalService().expire_overdue()
+        async with open_bypass_session() as db:
+            expired_row = await db.get(ApprovalRequest, expired_id)
+            approved_row = await db.get(ApprovalRequest, approved_id)
+            assert expired_row is not None and expired_row.status == "EXPIRED"
+            assert approved_row is not None and approved_row.status == "APPROVED"
+            assert approved_row.last_error is None
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ApprovalRequest).where(
+                    ApprovalRequest.id.in_([expired_id, approved_id])
+                )
+            )
+            await db.commit()
+
+
+async def test_asset_impact_matches_judge_model_ids_and_telemetry_provider() -> None:
+    from agent_eval.models.environment import Environment
+    from agent_eval.models.telemetry_provider import TelemetryProvider
+    from agent_eval.models.test_case import TestCase
+    from agent_eval.services.asset_collaboration import (
+        MODEL_SPEC,
+        TELEMETRY_SPEC,
+        asset_impact,
+    )
+
+    dev = await _project_info(DEV_CODE)
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        model = ModelConfig(
+            code=f"ARCH009-IMPACT-MODEL-{suffix}",
+            name="影响面模型",
+            role="JUDGE",
+            base_url="https://api.example.com/v1",
+            model_name="judge",
+            project_id=None,
+            domain_id=int(dev.domain_id),
+        )
+        telemetry = TelemetryProvider(
+            code=f"ARCH009-IMPACT-TEL-{suffix}",
+            name="影响面底座",
+            base_url="https://telemetry.example.com",
+            project_id=None,
+            domain_id=int(dev.domain_id),
+        )
+        env = Environment(
+            code=f"ARCH009-IMPACT-ENV-{suffix}",
+            name="影响面环境",
+            base_url="https://env.example.com",
+            project_id=int(dev.id),
+            telemetry_provider_id=None,
+        )
+        db.add_all([model, telemetry, env])
+        await db.flush()
+        env.telemetry_provider_id = int(telemetry.id)
+        case = TestCase(
+            project_id=int(dev.id),
+            code=f"ARCH009-IMPACT-CASE-{suffix}",
+            name="影响面用例",
+            case_type="SINGLE",
+            status="ACTIVE",
+            priority="P1",
+            tags=["arch009"],
+            query="q",
+            expected_answer="a",
+            grading_mode="LEGACY",
+            input_type="CLEAR",
+            current_version=1,
+            created_by="arch009",
+            updated_by="arch009",
+            lineage_key=uuid.uuid4().hex,
+            case_tier="DEV_WORKING",
+            origin_type="MANUAL",
+        )
+        db.add(case)
+        await db.flush()
+        case.judge_model_ids = [int(model.id)]
+        case.environment_id = int(env.id)
+        await db.commit()
+        model_id = int(model.id)
+        telemetry_id = int(telemetry.id)
+        case_id = int(case.id)
+        env_id = int(env.id)
+    try:
+        async with open_bypass_session() as db:
+            model_impact = await asset_impact(db, MODEL_SPEC, model_id)
+            telemetry_impact = await asset_impact(db, TELEMETRY_SPEC, telemetry_id)
+        assert model_impact["dev_cases"] >= 1
+        assert telemetry_impact["total"] >= 1
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(TestCase).where(TestCase.id == case_id))
+            await db.execute(delete(Environment).where(Environment.id == env_id))
+            await db.execute(delete(TelemetryProvider).where(TelemetryProvider.id == telemetry_id))
+            await db.execute(delete(ModelConfig).where(ModelConfig.id == model_id))
             await db.commit()

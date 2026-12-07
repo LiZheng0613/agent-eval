@@ -993,7 +993,7 @@ async def seed_notifications(
             "project": "ask-bill-qa",
             "title": "收到新的 DEV→QA 用例晋级申请",
             "message": "问账开发提交「账单费用构成明细」晋级申请，等待 QA 审批。",
-            "payload": {"status": "PENDING_REVIEW"},
+            "payload": {"status": "PENDING"},
             "hint": {"promotion_id": promotion_id, "project_code": "ask-bill-qa"},
             "days_ago": 1,
         },

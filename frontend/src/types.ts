@@ -2590,6 +2590,7 @@ export interface ApprovalItem {
   updated_at: string
   deep_link: string
   actions: string[]
+  detail_summary?: Record<string, unknown>
 }
 
 export interface ApprovalTimelineItem {

@@ -219,7 +219,61 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
                     "SELECT has_sequence_privilege('billingqa_app', 'approval_request_id_seq', 'USAGE')"
                 ).fetchone()[0]
                 assert granted is True
-        command.downgrade(cfg, "h3c4d5e6f7a8")
+            # P2-07：恢复 USER / GLOBAL / PROJECT 令牌迁移往返断言。
+            conn.execute(
+                "INSERT INTO sys_role (code, name, data_scope, is_system, status, scope, created_at, updated_at) "
+                "VALUES ('SYSTEM_ADMIN', '系统管理员', 'ALL', true, 'ACTIVE', 'PLATFORM', now(), now()) RETURNING id"
+            )
+            admin_role = conn.execute(
+                "SELECT id FROM sys_role WHERE code = 'SYSTEM_ADMIN'"
+            ).fetchone()
+            assert admin_role is not None
+            conn.execute(
+                "INSERT INTO agent_domain (code, name, is_active, created_at, updated_at) "
+                "VALUES ('mig-dom', '迁移域', true, now(), now())"
+            )
+            dom_id = conn.execute(
+                "SELECT id FROM agent_domain WHERE code = 'mig-dom'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO project (domain_id, code, name, stage, is_active, created_at, updated_at) "
+                "VALUES (%s, 'mig-dom-dev', '迁移开发', 'DEV', true, now(), now())",
+                (dom_id,),
+            )
+            proj_id = conn.execute(
+                "SELECT id FROM project WHERE code = 'mig-dom-dev'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO sys_user (username, username_lower, display_name, password_hash, status, "
+                "must_change_password, token_version, failed_login_count, created_at, updated_at) "
+                "VALUES ('mig_admin', 'mig_admin', 'mig', 'x', 'ACTIVE', false, 1, 0, now(), now())"
+            )
+            user_id = conn.execute(
+                "SELECT id FROM sys_user WHERE username = 'mig_admin'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO sys_user_role (user_id, role_id, created_at) VALUES (%s, %s, now())",
+                (user_id, admin_role[0]),
+            )
+            for scope_type, project_value in (
+                ("USER", None),
+                ("GLOBAL", None),
+                ("PROJECT", proj_id),
+            ):
+                conn.execute(
+                    "INSERT INTO sys_api_token (user_id, project_id, name, token_prefix, token_hash, "
+                    "scopes, scope_type, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s, now())",
+                    (
+                        user_id,
+                        project_value,
+                        f"mig-{scope_type}",
+                        f"ae_xx_{scope_type[:4]}",
+                        f"h{scope_type}",
+                        '["case:read"]',
+                        scope_type,
+                    ),
+                )
+        command.downgrade(cfg, "c3f7a9e1d5b2")
         with psycopg.connect(f"{psycopg_prefix}{tmp_db}{suffix}") as conn:
             tables = {
                 row[0]
@@ -228,11 +282,26 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
                 )
             }
             assert "approval_request" not in tables
+            assert "case_promotion" in tables
             assert {
-                "case_promotion",
                 "project_join_request",
                 "domain_registration_request",
-            } <= tables
+            }.isdisjoint(tables)
+            # 存量 USER / GLOBAL 令牌（project_id 为空）在恢复 NOT NULL 前被清理；PROJECT 令牌保留。
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM sys_api_token WHERE project_id IS NULL"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                conn.execute("SELECT COUNT(*) FROM sys_api_token").fetchone()[0] == 1
+            )
+            nullable = conn.execute(
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'sys_api_token' AND column_name = 'project_id'"
+            ).fetchone()[0]
+            assert nullable == "NO"
         command.upgrade(cfg, "head")
         with psycopg.connect(f"{psycopg_prefix}{tmp_db}{suffix}") as conn:
             tables = {
@@ -247,6 +316,18 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
                 "project_join_request",
                 "domain_registration_request",
             }.isdisjoint(tables)
+            # PROJECT 令牌在往返后保留，project_id 恢复可空。
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM sys_api_token WHERE project_id IS NOT NULL"
+                ).fetchone()[0]
+                == 1
+            )
+            nullable = conn.execute(
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'sys_api_token' AND column_name = 'project_id'"
+            ).fetchone()[0]
+            assert nullable == "YES"
             assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "i4d5e6f7a8b9"
     finally:
         with psycopg.connect(admin_db_url.replace("+psycopg", ""), autocommit=True) as conn:

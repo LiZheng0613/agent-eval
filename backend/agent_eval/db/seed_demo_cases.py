@@ -707,12 +707,7 @@ def _gate_report(*, passed: bool, failures: list[str] | None = None) -> dict[str
     }
 
 
-def _flow_status_legacy(status: str) -> str:
-    return {
-        "PENDING_REVIEW": "PENDING",
-        "GATE_FAILED": "FAILED_PRECONDITION",
-        "CANCELLED": "WITHDRAWN",
-    }.get(status, status)
+#: ARCH-009 Clean-Slate：演示流转单直接使用统一 8 状态。
 
 
 def _seed_flow_approval(
@@ -752,7 +747,7 @@ def _seed_flow_approval(
     return ApprovalRequest(
         kind=kind,
         category="CASE",
-        status=_flow_status_legacy(status),
+        status=status,
         target_scope="PROJECT",
         source_domain_id=domain_id,
         source_project_id=source_project_id,
@@ -778,11 +773,11 @@ def _seed_flow_approval(
         },
         requested_by_id=reviewer_id,
         requested_by_name=submitted_by,
-        reviewer_id=reviewer_id if _flow_status_legacy(status) == "APPROVED" else None,
+        reviewer_id=reviewer_id if status == "APPROVED" else None,
         reviewer_name=reviewed_by,
         review_comment=review_comment,
         reviewed_at=reviewed_at,
-        dedupe_key=dedupe if _flow_status_legacy(status) == "PENDING" else None,
+        dedupe_key=dedupe if status == "PENDING" else None,
         created_at=created_at,
         updated_at=updated_at,
     )
@@ -828,7 +823,7 @@ async def seed_promotions(
         {
             "code": "DEMO-SINGLE-BILL-DETAIL",
             "target_code": None,
-            "status": "PENDING_REVIEW",
+            "status": "PENDING",
             "action": "CREATE",
             "submit_note": "新增费用构成明细用例，请 QA 复核事实口径。",
             "review_comment": None,
@@ -855,7 +850,7 @@ async def seed_promotions(
         {
             "code": "DEMO-CONTRACT-USAGE",
             "target_code": None,
-            "status": "GATE_FAILED",
+            "status": "FAILED_PRECONDITION",
             "action": "CREATE",
             "submit_note": "超套费契约用例。",
             "review_comment": None,
@@ -873,7 +868,7 @@ async def seed_promotions(
         {
             "code": "PLAN-SINGLE-001",
             "target_code": None,
-            "status": "PENDING_REVIEW",
+            "status": "PENDING",
             "action": "CREATE",
             "submit_note": "问计域首个套餐规划用例，请域负责人审批。",
             "review_comment": None,
@@ -908,7 +903,7 @@ async def seed_promotions(
                     ApprovalRequest.source_project_id == src_project,
                     ApprovalRequest.target_project_id == tgt_project,
                     ApprovalRequest.resource_id == source.id,
-                    ApprovalRequest.status == _flow_status_legacy(spec["status"]),
+                    ApprovalRequest.status == spec["status"],
                 )
             )
         ).scalar_one_or_none()
@@ -933,10 +928,10 @@ async def seed_promotions(
             action_type=spec["action"],
             status=spec["status"],
             gate_report=_gate_report(
-                passed=spec["status"] != "GATE_FAILED",
+                passed=spec["status"] != "FAILED_PRECONDITION",
                 failures=(
                     ["answer_envelope: 缺少 Must 事实取证"]
-                    if spec["status"] == "GATE_FAILED"
+                    if spec["status"] == "FAILED_PRECONDITION"
                     else None
                 ),
             ),
@@ -1009,7 +1004,7 @@ async def seed_promotions(
             source_snapshot=revision_of(source),
             target_case_id=None,
             action_type="UPDATE",
-            status="PENDING_REVIEW",
+            status="PENDING",
             gate_report=_gate_report(passed=True),
             evidence_snapshot={"failed_executions": 2, "snapshot_id": SNAPSHOT_ID},
             submit_note=spec["submit_note"],

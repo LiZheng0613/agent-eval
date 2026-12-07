@@ -9,9 +9,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
+from agent_eval.core.authz import has_platform_permission, is_platform_admin
 from agent_eval.core.context import CurrentUser, ProjectInfo
 from agent_eval.core.exceptions import (
     ConflictError,
+    ForbiddenError,
     NotFoundError,
     ValidationError,
 )
@@ -244,6 +246,10 @@ class AccessHandler(ApprovalHandler):
         payload: dict[str, Any],
         user: CurrentUser,
     ) -> list[ApprovalDraft]:
+        # ANTI-P1-03：自助注册的激活审批单只能由平台管理员 / 持 user:manage 的管理员
+        # 发起；普通用户不能替他人生成 ``USER_REGISTRATION`` 审批单来绕过注册审核。
+        if not (is_platform_admin(user) or has_platform_permission(user, "user:manage")):
+            raise ForbiddenError("仅平台管理员可以发起用户注册审批")
         user_id = payload.get("user_id") or payload.get("resource_id")
         if not isinstance(user_id, int):
             raise ValidationError("user_id 必填")
@@ -287,7 +293,7 @@ class AccessHandler(ApprovalHandler):
             if not role_id:
                 raise ValidationError("缺少审批角色")
             # P2-07：审批人调整角色时必须校验目标作用域与 ACTIVE 状态
-            await _active_role(db, role_id, "PROJECT")
+            role = await _active_role(db, role_id, "PROJECT")
             member = await db.scalar(
                 select(ProjectMember).where(
                     ProjectMember.project_id == int(approval.target_project_id),
@@ -308,6 +314,14 @@ class AccessHandler(ApprovalHandler):
                 if member is None:
                     raise ConflictError("用户已不在该项目，无法升级")
                 member.role_id = role_id
+            detail.update(
+                {
+                    "approved_role_id": role.id,
+                    "approved_role_code": role.code,
+                    "approved_role_name": role.name,
+                }
+            )
+            approval.detail_json = detail
             write_audit(
                 db,
                 project_id=int(approval.target_project_id),
@@ -324,7 +338,7 @@ class AccessHandler(ApprovalHandler):
             role_id = int(action.approved_role_id or detail.get("requested_role_id") or 0)
             if not role_id:
                 raise ValidationError("缺少审批角色")
-            await _active_role(db, role_id, "DOMAIN")
+            role = await _active_role(db, role_id, "DOMAIN")
             member = await db.scalar(
                 select(DomainMember).where(
                     DomainMember.domain_id == int(approval.target_domain_id),
@@ -345,6 +359,14 @@ class AccessHandler(ApprovalHandler):
                 if member is None:
                     raise ConflictError("用户已不在该业务域，无法升级")
                 member.role_id = role_id
+            detail.update(
+                {
+                    "approved_role_id": role.id,
+                    "approved_role_code": role.code,
+                    "approved_role_name": role.name,
+                }
+            )
+            approval.detail_json = detail
             write_audit(
                 db,
                 project_id=None,

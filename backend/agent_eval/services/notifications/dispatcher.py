@@ -222,6 +222,7 @@ async def publish_realtime_deliveries(
                     defn,
                     project_id=event.project_id,
                     domain_id=event.domain_id,
+                    owner_user_id=event.owner_user_id,
                 ):
                     delivery.status = "DEAD"
                     delivery.error_message = "接收人已停用或权限被撤销，WebSocket 推送已阻断"
@@ -443,6 +444,7 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
             defn,
             project_id=event.project_id,
             domain_id=event.domain_id,
+            owner_user_id=event.owner_user_id,
         ):
             delivery.status = "DEAD"
             delivery.error_message = "接收人已停用或权限被撤销，外部推送已阻断"

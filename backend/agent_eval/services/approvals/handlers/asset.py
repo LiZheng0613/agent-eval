@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.asset_scope import can_manage_domain_assets
 from agent_eval.core.context import CurrentUser, ProjectInfo
 from agent_eval.core.exceptions import (
     AppError,
@@ -14,7 +15,9 @@ from agent_eval.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.models.enums import ApprovalKind
+from agent_eval.models.workspace import Project
 from agent_eval.services.approvals.handlers.base import (
     ApprovalDraft,
     ApprovalHandler,
@@ -28,6 +31,7 @@ from agent_eval.services.asset_collaboration import (
     _copy_columns,
     _is_loopback_url,
     _is_model_spec,
+    _latest_prompt_version_row,
     _target_has_live_model,
     asset_impact,
     promote_to_platform,
@@ -60,6 +64,7 @@ def _specs() -> dict[str, Any]:
         code_attr="code",
         write_perm="prompt:write",
         resource="prompt_template",
+        version_attr="current_version",
     )
     return {
         spec.resource: spec
@@ -73,18 +78,54 @@ def _specs() -> dict[str, Any]:
     }
 
 
-def _preview(asset: Any, spec: Any) -> dict[str, Any]:
+async def _preview(db: AsyncSession, asset: Any, spec: Any) -> dict[str, Any]:
     data = _copy_columns(asset)
     _apply_secret_strip(data, spec)
+    if spec.resource == "prompt_template":
+        # ARCH-009 R2-P1-01：Prompt 的正文 / 变量 / 变更说明存于不可变版本行，
+        # 必须纳入预览与 source_hash，否则改正文不升版本时审批人看不到差异。
+        version_row = await _latest_prompt_version_row(db, asset)
+        if version_row is not None:
+            data["content"] = version_row.content
+            data["variables"] = version_row.variables
+            data["changelog"] = version_row.changelog
+            data["version"] = int(version_row.version)
     return redact_payload(data)
 
 
 def _loopback_fields(asset: Any) -> list[str]:
     return [
         field
-        for field in ("base_url", "endpoint_url")
+        for field in ("base_url", "endpoint_url", "serve_url")
         if _is_loopback_url(getattr(asset, field, None))
     ]
+
+
+async def _capability_warnings(db: AsyncSession, asset: Any) -> list[str]:
+    """ANTI-P1-05 / R2-P1-01：Capability 绑定数据源完整性提示（QA 可读）。"""
+    from agent_eval.models.capability import DataSource
+
+    warnings: list[str] = []
+    source_code = str(getattr(asset, "source_code", None) or "").strip() or None
+    source_id = getattr(asset, "source_id", None)
+    if not source_code and source_id is not None:
+        data_source = await db.get(DataSource, int(source_id))
+        if data_source is None:
+            warnings.append("绑定的私有数据源不存在，发布后需在目标域补齐同名数据源")
+        else:
+            source_code = str(data_source.code)
+    if not source_code:
+        warnings.append("未声明逻辑数据源编码（source_code），跨阶段执行将无法就近路由")
+    elif source_id is not None:
+        data_source = await db.get(DataSource, int(source_id))
+        if data_source is not None and str(data_source.code) != source_code:
+            warnings.append(
+                f"物理数据源编码 {data_source.code} 与逻辑编码 {source_code} 不一致"
+            )
+    status = str(getattr(asset, "status", "") or "").upper()
+    if status != "CERTIFIED":
+        warnings.append(f"取数能力当前状态为 {status or 'UNKNOWN'}，尚未认证")
+    return warnings
 
 
 class AssetHandler(ApprovalHandler):
@@ -115,6 +156,8 @@ class AssetHandler(ApprovalHandler):
         asset = await db.get(spec.model, resource_id)
         if asset is None:
             raise NotFoundError("资产不存在")
+        if getattr(asset, "deprecated_at", None) is not None:
+            raise ValidationError("已废弃资产不能申请发布 / 提升")
 
         loopback = _loopback_fields(asset)
         if loopback:
@@ -125,6 +168,14 @@ class AssetHandler(ApprovalHandler):
         if kind == ApprovalKind.ASSET_PUBLISH.value:
             if asset.project_id is None or int(asset.project_id) != int(project.id):
                 raise ValidationError("仅本阶段私有资产可以申请发布至业务域")
+            # ANTI-P1-01：发起前提——申请人必须持有对应模块写权，不能把越权决策
+            # 成本转嫁给审批人。
+            project_row = await db.get(Project, int(project.id))
+            if project_row is None:
+                raise NotFoundError("项目不存在")
+            perms, _ = await compute_project_permissions(db, user, project_row)
+            if spec.write_perm not in perms:
+                raise ForbiddenError(f"申请发布需要 {spec.write_perm} 权限")
             domain_id = int(project.domain_id)
             existing = (
                 await db.execute(
@@ -151,6 +202,9 @@ class AssetHandler(ApprovalHandler):
                 raise ValidationError("仅业务域共享资产可以申请提升至平台")
             if int(asset.domain_id) != int(project.domain_id):
                 raise ForbiddenError("只能提升本业务域共享资产")
+            # ANTI-P1-01：平台提升的发起前提是持源域 domain:asset_write。
+            if not await can_manage_domain_assets(db, user, int(asset.domain_id)):
+                raise ForbiddenError("申请平台提升需要源域 domain:asset_write 权限")
             existing = (
                 await db.execute(
                     select(spec.model).where(  # type: ignore[attr-defined]
@@ -190,9 +244,17 @@ class AssetHandler(ApprovalHandler):
                 exclude_id=target_existing_id,
             )
         )
+        source_preview = await _preview(db, asset, spec)
+        target_existing_preview = (
+            await _preview(db, existing, spec) if existing is not None else None
+        )
+        warnings: list[str] = []
+        if spec.resource == "capability":
+            warnings.extend(await _capability_warnings(db, asset))
         detail = {
             "overwrite_existing": overwrite,
             "target_existing_id": target_existing_id,
+            "target_exists": existing is not None,
             "target_existing_version": (
                 int(getattr(existing, version_attr, 1) or 1)
                 if existing is not None and hasattr(existing, version_attr)
@@ -205,12 +267,11 @@ class AssetHandler(ApprovalHandler):
             ]
             if impact.get("total")
             else [],
+            "warnings": warnings,
             "single_active_conflict": single_active_conflict,
             "changelog": str(payload.get("changelog") or "")[:512] or None,
-            "source_preview": _preview(asset, spec),
-            "target_existing_preview": (
-                _preview(existing, spec) if existing is not None else None
-            ),
+            "source_preview": source_preview,
+            "target_existing_preview": target_existing_preview,
         }
         if kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
             detail["source_scope"] = "DOMAIN"
@@ -230,7 +291,7 @@ class AssetHandler(ApprovalHandler):
                 target_project_id=target_project_id,
                 source_version=source_version,
                 source_updated_at=getattr(asset, "updated_at", None),
-                source_hash=canonical_hash(_preview(asset, spec)),
+                source_hash=canonical_hash(source_preview),
                 dedupe_key=dedupe,
                 detail_json=detail,
                 submit_note=payload.get("note"),
@@ -251,7 +312,7 @@ class AssetHandler(ApprovalHandler):
         ) != int(approval.source_version):
             return True
         if approval.source_hash:
-            current = canonical_hash(_preview(asset, spec))
+            current = canonical_hash(await _preview(db, asset, spec))
             if current != approval.source_hash:
                 return True
         return False

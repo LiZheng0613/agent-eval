@@ -11,7 +11,7 @@ from sqlalchemy import delete, event, func, select
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, project_context
-from agent_eval.core.exceptions import ConflictError, ForbiddenError
+from agent_eval.core.exceptions import AppError, ConflictError, ForbiddenError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.core.security import decode_access_token, hash_password
 from agent_eval.db.base import now
@@ -493,6 +493,79 @@ async def test_request_changes_and_reject_write_source_audit(
             assert audit is not None
 
 
+async def test_case_resubmit_reruns_gates_and_blocks_failed_precondition(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    reviewer: CurrentUser,
+    cleanup,
+) -> None:
+    """R2-P1-02：CHANGES_REQUESTED / STALE 重提必须重跑门禁，失败不得进入 PENDING。"""
+    from agent_eval.services.approvals import ApprovalService
+
+    case_ids, promotion_ids = cleanup
+    dev_id = projects[DEV_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    dev_case_id, _ = await _create_case(
+        dev_id, code=f"P4-RESUBMIT-{stamp}", name="重提门禁用例"
+    )
+    case_ids.add(dev_case_id)
+    await _add_execution(dev_id, dev_case_id, status="PASS")
+    promotions = await service.submit_promotion(
+        dev_id, [dev_case_id], operator=operator, note="首次提交"
+    )
+    promotion_id = promotions[0].id
+    promotion_ids.add(promotion_id)
+    svc = ApprovalService()
+    await svc.request_changes(
+        promotion_id, user=reviewer, comment="请修正后重提"
+    )
+    # 新版本没有 PASS 执行记录：重提阶段必须重新跑门禁并失败。
+    await _bump_case(
+        dev_id,
+        dev_case_id,
+        name="重提门禁用例 v2",
+        query="本期账单总额是多少？请补充明细。",
+    )
+    with pytest.raises(AppError) as exc_info:
+        await svc.resubmit(promotion_id, user=operator)
+    assert exc_info.value.code == "FAILED_PRECONDITION"
+    async with open_bypass_session() as db:
+        row = await db.get(CasePromotion, promotion_id)
+        assert row is not None
+        assert row.status == "CHANGES_REQUESTED"
+        assert row.source_version == 1
+    # 补齐 v2 的 PASS 执行记录后重提成功，并刷新 gate_report。
+    await _add_execution(dev_id, dev_case_id, status="PASS", case_version=2)
+    detail = await svc.resubmit(promotion_id, user=operator)
+    assert detail["status"] == "PENDING"
+    assert detail["gate_report"]["passed"] is True
+    assert detail["source_version"] == 2
+    # STALE 路径：审批人看到源版本漂移后，申请人改源 + 重提也必须重跑门禁。
+    await _bump_case(
+        dev_id,
+        dev_case_id,
+        name="重提门禁用例 v3",
+        query="本期账单总额是多少？请给出明细与时间。",
+    )
+    with pytest.raises(ConflictError):
+        await svc.approve(promotion_id, user=reviewer)
+    async with open_bypass_session() as db:
+        row = await db.get(CasePromotion, promotion_id)
+        assert row is not None and row.status == "STALE"
+        assert (row.gate_report or {}).get("passed") is True
+    with pytest.raises(AppError) as stale_exc:
+        await svc.resubmit(promotion_id, user=operator)
+    assert stale_exc.value.code == "FAILED_PRECONDITION"
+    async with open_bypass_session() as db:
+        row = await db.get(CasePromotion, promotion_id)
+        assert row is not None and row.status == "STALE"
+    await _add_execution(dev_id, dev_case_id, status="PASS", case_version=3)
+    refreshed = await svc.resubmit(promotion_id, user=operator)
+    assert refreshed["status"] == "PENDING"
+    assert refreshed["gate_report"]["passed"] is True
+    assert refreshed["source_version"] == 3
+
+
 async def test_case_promotion_rls_visible_to_both_projects(
     projects: dict[str, int],
     operator: CurrentUser,
@@ -693,6 +766,74 @@ async def test_reviewer_must_be_target_qa_maintainer(
                 promotion = submitted.json()["created"][0]
                 promotion_ids.add(promotion["id"])
                 assert promotion["status"] == "PENDING"
+
+                # P2-07：独立 QA VIEWER / DEV MAINTAINER 账号缺少 case_flow:promote_approve
+                # 或不在目标 QA 项目，必须 403；不能仅靠“禁止自审”命中。
+                from agent_eval.services.approvals import ApprovalService
+
+                svc = ApprovalService()
+                independent: list[tuple[CurrentUser, str]] = []
+                try:
+                    async with open_bypass_session() as db:
+                        for label, project, role_code in (
+                            ("qa_viewer", qa_id, "PROJECT_VIEWER"),
+                            ("dev_maint", dev_id, "PROJECT_MAINTAINER"),
+                        ):
+                            role = await db.scalar(
+                                select(SysRole).where(SysRole.code == role_code)
+                            )
+                            assert role is not None
+                            user = SysUser(
+                                username=f"flow_{label}_{stamp}",
+                                username_lower=f"flow_{label}_{stamp}",
+                                display_name=label,
+                                password_hash=hash_password(password),
+                                status="ACTIVE",
+                                must_change_password=False,
+                                token_version=1,
+                            )
+                            db.add(user)
+                            await db.flush()
+                            db.add(
+                                ProjectMember(
+                                    project_id=project,
+                                    user_id=user.id,
+                                    role_id=role.id,
+                                )
+                            )
+                            await db.flush()
+                            independent.append(
+                                (
+                                    CurrentUser(
+                                        id=int(user.id),
+                                        username=user.username,
+                                        display_name=label,
+                                        roles=frozenset({role_code}),
+                                        permissions=frozenset(),
+                                        is_admin=False,
+                                    ),
+                                    label,
+                                )
+                            )
+                        await db.commit()
+                    for independent_user, _label in independent:
+                        with pytest.raises(ForbiddenError):
+                            await svc.approve(
+                                promotion["id"], user=independent_user
+                            )
+                finally:
+                    async with open_bypass_session() as db:
+                        ids = [user.id for user, _ in independent]
+                        if ids:
+                            await db.execute(
+                                delete(ProjectMember).where(
+                                    ProjectMember.user_id.in_(ids)
+                                )
+                            )
+                            await db.execute(
+                                delete(SysUser).where(SysUser.id.in_(ids))
+                            )
+                            await db.commit()
 
                 for action, payload in (
                     ("approve", {"comment": "试图自批"}),
@@ -1706,7 +1847,7 @@ async def test_promotion_approved_notifies_source_submitter(
     from agent_eval.models.notification import NotificationDelivery, NotificationEvent
 
     case_ids, promotion_ids = cleanup
-    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    dev_id = projects[DEV_CODE]
     stamp = uuid.uuid4().hex[:8]
     dev_case_id, _lineage = await _create_case(
         dev_id, code=f"ARCH007-DEV-{stamp}", name="审批通知回投验证"
@@ -1737,7 +1878,7 @@ async def test_promotion_approved_notifies_source_submitter(
             ).scalars().first()
             assert event is not None
             event_id = int(event.id)
-            assert event.project_id in (dev_id, qa_id)
+            assert event.project_id == dev_id
             assert event.owner_user_id == operator.id
             delivery = (
                 await db.execute(

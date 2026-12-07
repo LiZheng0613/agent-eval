@@ -257,18 +257,22 @@ async def user_has_permission(
     *,
     project_id: int | None,
     domain_id: int | None,
+    owner_user_id: int | None = None,
 ) -> bool:
     """按事件作用域实时校验目标用户是否仍持有 ``required_permission``。
 
     P1-05：账号停用后成员关系 / 订阅关系仍可能残留，因此必须先做
-    ``SysUser.status == ACTIVE`` 硬校验（角色状态在后续查询中同样要求 ACTIVE）。
+    ``SysUser.status == "ACTIVE"`` 硬校验（角色状态在后续查询中同样要求 ACTIVE）。
+
+    ANTI-P1-01：``USER`` 作用域事件（``approval.approved`` 等）只允许投递给事件
+    归属人本人，绝不能因为其他用户订阅了 ``approval.*`` 就扩大接收面。
     """
     status = await db.scalar(select(SysUser.status).where(SysUser.id == int(user_id)))
     if str(status or "").upper() != "ACTIVE":
         return False
     scope = (defn.scope or "PROJECT").upper()
     if scope == "USER":
-        return True
+        return owner_user_id is not None and int(user_id) == int(owner_user_id)
     if scope == "PLATFORM":
         return await _has_platform_permission(db, user_id, defn.required_permission)
     if scope == "DOMAIN":
@@ -477,14 +481,23 @@ async def match_event(
         subs_by_user.setdefault(int(sub.user_id), []).append(sub)
 
     # 默认候选集（按事件作用域内的活跃成员）+ 显式订阅用户 + owner/actor。
-    candidates: set[int] = set(subs_by_user)
-    candidates |= await _default_candidate_ids(
-        db, defn, project_id=event.project_id, domain_id=event.domain_id
-    )
-    if event.owner_user_id is not None:
-        candidates.add(int(event.owner_user_id))
-    if event.category == "PLATFORM" and event.actor_user_id is not None:
-        candidates.add(int(event.actor_user_id))
+    # ANTI-P1-01：USER 作用域事件只投递给事件归属人本人；即使其他用户订阅了
+    # ``approval.*`` 也不能进入候选集。
+    scope = (defn.scope or "PROJECT").upper()
+    if scope == "USER":
+        owner = int(event.owner_user_id) if event.owner_user_id is not None else None
+        candidates: set[int] = ({owner} & set(subs_by_user)) if owner is not None else set()
+        if owner is not None:
+            candidates.add(owner)
+    else:
+        candidates = set(subs_by_user)
+        candidates |= await _default_candidate_ids(
+            db, defn, project_id=event.project_id, domain_id=event.domain_id
+        )
+        if event.owner_user_id is not None:
+            candidates.add(int(event.owner_user_id))
+        if event.category == "PLATFORM" and event.actor_user_id is not None:
+            candidates.add(int(event.actor_user_id))
 
     active_channels = await _load_active_channels(
         db,
@@ -571,6 +584,7 @@ async def match_event(
             defn,
             project_id=event.project_id,
             domain_id=event.domain_id,
+            owner_user_id=event.owner_user_id,
         ):
             continue
         prefs, pref_quiet = await _preferences(db, user_id)

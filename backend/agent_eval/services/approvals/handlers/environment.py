@@ -25,6 +25,45 @@ from agent_eval.services.approvals.handlers.base import (
 class EnvironmentHandler(ApprovalHandler):
     kinds = frozenset({ApprovalKind.ENV_SHARE_IN_PROJECT.value})
 
+    async def _fingerprint(self, db: AsyncSession, env: Environment) -> dict[str, Any]:
+        """ANTI-P1-04：覆盖全部可影响执行语义 / 安全边界的字段。
+
+        只保留变量键名与敏感键名，绝不把变量值写入摘要；``base_url`` /
+        ``headers_template`` 等一旦变化也必须触发 STALE，避免审批人看到的
+        是旧连接配置。
+        """
+        variables = (
+            await db.execute(
+                select(EnvironmentVariable.key, EnvironmentVariable.is_secret).where(
+                    EnvironmentVariable.environment_id == env.id
+                )
+            )
+        ).all()
+        return {
+            "code": env.code,
+            "base_url": env.base_url,
+            "health_path": env.health_path,
+            "api_method": env.api_method,
+            "api_path": env.api_path,
+            "is_stream": bool(env.is_stream),
+            "timeout_seconds": env.timeout_seconds,
+            "max_concurrency": env.max_concurrency,
+            "verify_ssl": bool(env.verify_ssl),
+            "session_mode": env.session_mode,
+            "headers_template": env.headers_template,
+            "body_template": env.body_template,
+            "cookies_template": env.cookies_template,
+            "extractors": env.extractors,
+            "pre_hook": env.pre_hook,
+            "pre_hooks": env.pre_hooks,
+            "variable_keys": sorted(str(row[0]) for row in variables),
+            "secret_variable_keys": sorted(
+                str(row[0]) for row in variables if row[1]
+            ),
+            "has_basic_auth": bool(env.basic_auth),
+            "has_mtls": bool(env.mtls),
+        }
+
     async def prepare(
         self,
         db: AsyncSession,
@@ -56,19 +95,14 @@ class EnvironmentHandler(ApprovalHandler):
             raise ForbiddenError("申请环境转共享需要 environment:write 权限")
         if "env:manage_shared" in perms:
             raise ValidationError("你已具备共享环境管理权限，请直接编辑切换可见性")
-        variables = (
-            await db.execute(
-                select(EnvironmentVariable).where(
-                    EnvironmentVariable.environment_id == env.id
-                )
-            )
-        ).scalars().all()
-        variable_keys = sorted(str(item.key) for item in variables)
-        secret_keys = sorted(str(item.key) for item in variables if item.is_secret)
+        fingerprint = await self._fingerprint(db, env)
+        variable_keys = list(fingerprint["variable_keys"])
+        secret_keys = list(fingerprint["secret_variable_keys"])
         detail = {
             "env_code": env.code,
             "from_visibility": env.visibility,
             "to_visibility": "SHARED",
+            "base_url": env.base_url,
             "api_method": env.api_method,
             "api_path": env.api_path,
             "variable_keys": variable_keys,
@@ -99,16 +133,7 @@ class EnvironmentHandler(ApprovalHandler):
                 target_project_id=int(project.id),
                 source_version=None,
                 source_updated_at=env.updated_at,
-                source_hash=canonical_hash(
-                    {
-                        "code": env.code,
-                        "api_method": env.api_method,
-                        "api_path": env.api_path,
-                        "variable_keys": variable_keys,
-                        "has_basic_auth": bool(env.basic_auth),
-                        "has_mtls": bool(env.mtls),
-                    }
-                ),
+                source_hash=canonical_hash(fingerprint),
                 dedupe_key=f"ENV_SHARE:P:{project.id}:E:{env.id}",
                 detail_json=detail,
                 submit_note=payload.get("note"),
@@ -124,23 +149,7 @@ class EnvironmentHandler(ApprovalHandler):
         if (env.visibility or "SHARED").upper() != "PERSONAL":
             return True
         if approval.source_hash:
-            variables = (
-                await db.execute(
-                    select(EnvironmentVariable.key, EnvironmentVariable.is_secret).where(
-                        EnvironmentVariable.environment_id == env.id
-                    )
-                )
-            ).all()
-            current = canonical_hash(
-                {
-                    "code": env.code,
-                    "api_method": env.api_method,
-                    "api_path": env.api_path,
-                    "variable_keys": sorted(str(row[0]) for row in variables),
-                    "has_basic_auth": bool(env.basic_auth),
-                    "has_mtls": bool(env.mtls),
-                }
-            )
+            current = canonical_hash(await self._fingerprint(db, env))
             if current != approval.source_hash:
                 return True
         return False

@@ -117,6 +117,7 @@ async function load(): Promise<void> {
   loading.value = true
   confirmingApprove.value = false
   traceText.value = ''
+  resetCredentialFields()
   try {
     const row = await api.approvals.detail(props.approvalId)
     detail.value = row
@@ -124,6 +125,7 @@ async function load(): Promise<void> {
     const approved = row.detail_json?.approved_role_id
     approvedRoleId.value = typeof approved === 'number' ? approved : null
     preserveGolden.value = Boolean(row.detail_json?.preserve_golden)
+    overwriteExisting.value = Boolean(row.detail_json?.overwrite_existing)
     await loadRoles()
   } catch (exc) {
     detail.value = null
@@ -133,6 +135,14 @@ async function load(): Promise<void> {
   }
 }
 
+function resetCredentialFields(): void {
+  credentialApiKey.value = ''
+  credentialServePassword.value = ''
+  credentialAuthConfig.value = ''
+  confirmNoAuth.value = false
+  overwriteExisting.value = false
+}
+
 watch(
   () => [props.open, props.approvalId],
   () => void load(),
@@ -140,6 +150,10 @@ watch(
 )
 
 function close(): void {
+  resetCredentialFields()
+  comment.value = ''
+  confirmingApprove.value = false
+  traceText.value = ''
   emit('close')
 }
 
@@ -293,11 +307,11 @@ async function loadTrace(): Promise<void> {
               敏感变量 {{ secretVariableKeys.length }} 个：{{ secretVariableKeys.join('、') }}
             </div>
           </div>
-          <div v-if="isAssetModel || isTelemetry" class="space-y-2 rounded border border-slate-200 p-3">
+          <div v-if="detail.actions.includes('approve') && (isAssetModel || isTelemetry)" class="space-y-2 rounded border border-slate-200 p-3">
             <div class="text-sm font-medium text-slate-700">可选补密（仅审批通过时写入目标资产）</div>
             <template v-if="isAssetModel">
-              <input v-model="credentialApiKey" class="input" placeholder="新的 API Key（可留空）" />
-              <input v-model="credentialServePassword" class="input" placeholder="新的 Serve Password（可留空）" />
+              <input v-model="credentialApiKey" type="password" autocomplete="new-password" class="input" placeholder="新的 API Key（可留空）" />
+              <input v-model="credentialServePassword" type="password" autocomplete="new-password" class="input" placeholder="新的 Serve Password（可留空）" />
             </template>
             <template v-else>
               <textarea v-model="credentialAuthConfig" class="input h-24" placeholder='新的鉴权配置 JSON（可留空）'></textarea>
@@ -306,11 +320,14 @@ async function loadTrace(): Promise<void> {
                 确认该底座免鉴权，允许启用
               </label>
             </template>
-            <label v-if="detail.kind === 'ASSET_PUBLISH'" class="flex items-center gap-2 text-sm">
-              <input v-model="overwriteExisting" type="checkbox" />
-              覆盖更新目标既有共享资产
-            </label>
           </div>
+          <label
+            v-if="detail.actions.includes('approve') && isAssetKind && Boolean(detailJson.target_exists)"
+            class="flex items-center gap-2 text-sm"
+          >
+            <input v-model="overwriteExisting" type="checkbox" />
+            覆盖更新目标既有共享资产
+          </label>
           <details class="rounded bg-slate-50 p-3 text-sm">
             <summary class="cursor-pointer text-slate-700">查看脱敏源快照</summary>
             <pre class="mt-2 max-h-80 overflow-auto whitespace-pre-wrap text-xs">{{ pretty(detailJson.source_preview) }}</pre>
