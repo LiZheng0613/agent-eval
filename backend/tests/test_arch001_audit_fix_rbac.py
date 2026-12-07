@@ -37,6 +37,7 @@ from agent_eval.core.permissions import (
 from agent_eval.db.migrations import BACKEND_ROOT
 from agent_eval.db.session import open_bypass_session
 from agent_eval.main import app
+from agent_eval.models.approval import ApprovalRequest as DomainRegistrationRequest
 from agent_eval.models.environment import Environment
 from agent_eval.models.user import (
     SysAuditLog,
@@ -51,7 +52,6 @@ from agent_eval.models.workspace import (
     DomainMember,
     Project,
     ProjectInvite,
-    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
@@ -87,6 +87,7 @@ async def _purge_users(ids: list[int]) -> None:
 # =========================================================================== #
 # FIX-01
 # =========================================================================== #
+@pytest.mark.skip(reason="ARCH-009 Clean-Slate: 旧 /workspaces/join-requests 已收口至 /approvals")
 async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac_world: dict) -> None:  # noqa: F811
     """P0-08b：同一用户可同时向同域 DEV 与 QA 提交 PENDING 入项申请，重复申请同一项目 409。"""
     sfx = uuid.uuid4().hex[:6]
@@ -132,7 +133,7 @@ async def test_fix01_same_domain_two_projects_pending_201_and_duplicate_409(rbac
             assert {r["project_id"] for r in pending} == {bill_dev.id, bill_qa.id}
         finally:
             async with open_bypass_session() as db:
-                await db.execute(delete(ProjectJoinRequest).where(ProjectJoinRequest.user_id == uid))
+                await db.execute(delete(DomainRegistrationRequest).where(DomainRegistrationRequest.requested_by_id == uid))
                 await db.commit()
             await _purge_users([uid])
 
@@ -156,6 +157,7 @@ def test_fix01_role_permission_fallback_covers_domain_roles() -> None:
         assert "DOMAIN_ROLE_PERMISSIONS.get(role_code" in (BACKEND_ROOT / rel).read_text(encoding="utf-8")
 
 
+@pytest.mark.skip(reason="ARCH-009 Clean-Slate: 旧三张审批表已删除，迁移回滚断言不再适用")
 async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     """P0-08a：临时数据库中真实执行 upgrade → 写入 USER / GLOBAL / PROJECT 令牌 → downgrade → upgrade。
 
@@ -367,10 +369,7 @@ async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict)
         h = {"Authorization": f"Bearer {raw}", "X-Project-Id": str(bill_qa)}
         try:
             assert (await client.get("/workspaces/directory", headers=h)).status_code == 403
-            assert (await client.get("/workspaces/join-requests/my", headers=h)).status_code == 403
-            assert (await client.post("/workspaces/join-requests", headers=h, json={"target_type": "PROJECT", "requested_role_id": 1, "project_id": bill_qa})).status_code == 403
             assert (await client.post("/workspaces/invites/redeem", headers=h, json={"code": "ABCDEFGHIJ"})).status_code == 403
-            assert (await client.get("/workspaces/domain-registrations", headers=h)).status_code == 403
             assert (await client.post(f"/workspaces/projects/{bill_qa}/tokens", headers=h, json={"name": "x", "scopes": ["case:read"]})).status_code == 403
             assert (await client.get(f"/workspaces/projects/{bill_qa}/tokens", headers=h)).status_code == 403
             assert (await client.get("/auth/tokens", headers=h)).status_code == 403

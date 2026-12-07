@@ -139,6 +139,8 @@ async def _has_platform_permission(db: AsyncSession, user_id: int, permission: s
 async def _has_domain_permission(
     db: AsyncSession, user_id: int, domain_id: int, permission: str
 ) -> bool:
+    if not permission:
+        return True
     if await _has_platform_permission(db, user_id, permission):
         return True
     found = await db.scalar(
@@ -155,7 +157,37 @@ async def _has_domain_permission(
         )
         .limit(1)
     )
-    return found is not None
+    if found is not None:
+        return True
+    if permission == "domain:asset_write":
+        # ARCH-009 §6.1：同域 QA 项目的维护者（env:manage_shared + capability:write +
+        # caliber:write）同样具备 domain:asset_write，必须纳入候选人与验权。
+        rows = (
+            await db.execute(
+                select(SysRole.id, SysRole.code)
+                .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+                .join(Project, Project.id == ProjectMember.project_id)
+                .where(
+                    ProjectMember.user_id == user_id,
+                    Project.domain_id == domain_id,
+                    Project.stage == "QA",
+                    Project.is_active.is_(True),
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "PROJECT",
+                )
+            )
+        ).all()
+        from agent_eval.core.asset_scope import _role_permission_codes
+
+        for role_id, role_code in rows:
+            perms = await _role_permission_codes(db, int(role_id), str(role_code))
+            if {
+                "env:manage_shared",
+                "capability:write",
+                "caliber:write",
+            }.issubset(perms):
+                return True
+    return False
 
 
 async def _has_project_permission(
@@ -235,6 +267,8 @@ async def user_has_permission(
     if str(status or "").upper() != "ACTIVE":
         return False
     scope = (defn.scope or "PROJECT").upper()
+    if scope == "USER":
+        return True
     if scope == "PLATFORM":
         return await _has_platform_permission(db, user_id, defn.required_permission)
     if scope == "DOMAIN":
@@ -261,6 +295,8 @@ async def _default_candidate_ids(
     domain_id: int | None,
 ) -> set[int]:
     scope = (defn.scope or "PROJECT").upper()
+    if scope == "USER":
+        return set()
     if scope == "PLATFORM":
         rows = await db.execute(
             select(SysUser.id).where(SysUser.status == "ACTIVE").limit(500)
@@ -269,6 +305,7 @@ async def _default_candidate_ids(
     if scope == "DOMAIN":
         if domain_id is None:
             return set()
+        ids: set[int] = set()
         rows = await db.execute(
             select(DomainMember.user_id)
             .join(SysUser, SysUser.id == DomainMember.user_id)
@@ -277,7 +314,32 @@ async def _default_candidate_ids(
                 SysUser.status == "ACTIVE",
             )
         )
-        return {int(item) for item in rows.scalars().all()}
+        ids.update(int(item) for item in rows.scalars().all())
+        # ARCH-009 §6.1：补齐同域 QA 项目维护者与全平台活跃超管
+        qa_rows = await db.execute(
+            select(ProjectMember.user_id)
+            .join(SysUser, SysUser.id == ProjectMember.user_id)
+            .join(Project, Project.id == ProjectMember.project_id)
+            .where(
+                Project.domain_id == domain_id,
+                Project.stage == "QA",
+                Project.is_active.is_(True),
+                SysUser.status == "ACTIVE",
+            )
+        )
+        ids.update(int(item) for item in qa_rows.scalars().all())
+        admin_rows = await db.execute(
+            select(sys_user_role.c.user_id)
+            .join(SysRole, SysRole.id == sys_user_role.c.role_id)
+            .join(SysUser, SysUser.id == sys_user_role.c.user_id)
+            .where(
+                SysRole.code == "SYSTEM_ADMIN",
+                SysRole.status == "ACTIVE",
+                SysUser.status == "ACTIVE",
+            )
+        )
+        ids.update(int(item) for item in admin_rows.scalars().all())
+        return ids
     if project_id is None:
         return set()
     ids: set[int] = set()

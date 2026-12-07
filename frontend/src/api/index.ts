@@ -1,4 +1,5 @@
 import { downloadFile, http } from './client'
+import { approvalsApi } from './approvals'
 import type {
   AuditLog,
   BatchTask,
@@ -144,6 +145,7 @@ export interface CaseExportQuery {
 }
 
 export const api = {
+  approvals: approvalsApi,
   // ---------------------------------------------------------------- 认证
   login: (username: string, password: string) =>
     http.post<LoginResponse>('/auth/login', { username, password }),
@@ -287,7 +289,10 @@ export const api = {
     archive: (id: number) => http.post<Environment>(`/environments/${id}/archive`),
     unarchive: (id: number) => http.post<Environment>(`/environments/${id}/unarchive`),
     requestPublish: (id: number) =>
-      http.post<{ id?: number; status?: string; message?: string }>(`/environments/${id}/request-publish`),
+      http.post<{ created: unknown[]; count: number }>('/approvals', {
+        kind: 'ENV_SHARE_IN_PROJECT',
+        env_id: id,
+      }),
     preview: (id: number, caseId: number) =>
       http.post<EnvPreviewResult>(`/environments/${id}/preview`, { case_id: caseId }),
     debugChat: (id: number, payload: EnvDebugChatPayload) =>
@@ -367,7 +372,11 @@ export const api = {
     publishToDomain: (id: number, payload?: { overwrite_existing?: boolean; changelog?: string | null }) =>
       http.post<PromptTemplate>(`/prompts/${id}/publish-to-domain`, payload ?? {}),
     requestPublish: (id: number) =>
-      http.post<MessageResponse>(`/prompts/${id}/request-publish`, {}),
+      http.post<{ created: unknown[]; count: number }>('/approvals', {
+        kind: 'ASSET_PUBLISH',
+        resource_type: 'prompt_template',
+        resource_id: id,
+      }),
     domainCandidates: (query?: { keyword?: string }) =>
       http.get<PromptDomainCandidate[]>('/prompts/domain-candidates', query),
     resolveDefault: (templateType: TemplateType) =>
@@ -489,39 +498,98 @@ export const api = {
       http.post<{ dev_case_id: number; ignored_upstream_version: number }>(
         `/case-flow/cases/${caseId}/ignore-upstream`,
       ),
-    submitPromotions: (payload: {
+    submitPromotions: async (payload: {
       source_case_ids: number[]
       note?: string | null
       attached_trace_uid?: string | null
-    }) => http.post<CasePromotion[]>('/case-flow/promotions', payload),
-    submitTransfer: (payload: {
+    }) => {
+      const data = await http.post<{ created: unknown[] }>('/approvals', {
+        kind: 'CASE_PROMOTION',
+        case_ids: payload.source_case_ids,
+        note: payload.note,
+        attached_trace_uid: payload.attached_trace_uid,
+      })
+      return (data.created ?? []) as unknown as CasePromotion[]
+    },
+    submitTransfer: async (payload: {
       source_case_ids: number[]
       note?: string | null
       attached_trace_uid?: string | null
-    }) => http.post<CasePromotion[]>('/case-flow/transfers', payload),
-    transferCandidate: (
+    }) => {
+      const data = await http.post<{ created: unknown[] }>('/approvals', {
+        kind: 'CASE_TRANSFER',
+        case_ids: payload.source_case_ids,
+        note: payload.note,
+        attached_trace_uid: payload.attached_trace_uid,
+      })
+      return (data.created ?? []) as unknown as CasePromotion[]
+    },
+    transferCandidate: async (
       candidateId: number,
       payload?: { note?: string | null; attached_trace_uid?: string | null },
-    ) => http.post<CasePromotion>(`/case-flow/candidates/${candidateId}/transfer-to-dev`, payload ?? {}),
-    promotions: (query?: {
-      status?: string
-      direction?: 'submitted' | 'review' | 'DEV_TO_QA' | 'QA_TO_DEV'
-      box?: 'incoming' | 'outgoing' | 'all'
-      page?: number
-      page_size?: number
-    }, signal?: AbortSignal) => http.get<PromotionList>('/case-flow/promotions', query, signal),
+    ) => {
+      const data = await http.post<{ created: unknown[] }>('/approvals', {
+        kind: 'CASE_TRANSFER',
+        candidate_id: candidateId,
+        note: payload?.note,
+        attached_trace_uid: payload?.attached_trace_uid,
+      })
+      return (data.created?.[0] ?? {}) as unknown as CasePromotion
+    },
+    promotions: async (
+      query?: {
+        status?: string
+        direction?: 'submitted' | 'review' | 'DEV_TO_QA' | 'QA_TO_DEV'
+        box?: 'incoming' | 'outgoing' | 'all'
+        page?: number
+        page_size?: number
+      },
+      signal?: AbortSignal,
+    ) => {
+      const data = await http.get<{
+        items: unknown[]
+        total: number
+        page: number
+        page_size: number
+      }>(
+        '/approvals',
+        {
+          box: query?.box === 'outgoing' ? 'outgoing' : 'incoming',
+          category: 'CASE',
+          status: query?.status,
+          page: query?.page,
+          page_size: query?.page_size,
+        },
+        signal,
+      )
+      return {
+        items: (data.items ?? []) as unknown as CasePromotion[],
+        total: data.total,
+        page: data.page,
+        page_size: data.page_size,
+      } as PromotionList
+    },
     promotion: (id: number) =>
-      http.get<CasePromotionDetail>(`/case-flow/promotions/${id}`),
+      http.get<CasePromotionDetail>(`/approvals/${id}`).then(
+        (row) => row as unknown as CasePromotionDetail,
+      ),
     promotionEvidenceTrace: (id: number) =>
-      http.get<PromotionEvidenceTrace>(`/case-flow/promotions/${id}/evidence-trace`),
+      http.get<PromotionEvidenceTrace>(`/approvals/${id}/evidence-trace`),
     withdraw: (id: number) =>
-      http.post<CasePromotion>(`/case-flow/promotions/${id}/withdraw`, {}),
+      http.post<CasePromotion>(`/approvals/${id}/withdraw`, {}) as unknown as Promise<CasePromotion>,
     approve: (id: number, comment?: string | null, preserve_golden = false) =>
-http.post<CasePromotion>(`/case-flow/promotions/${id}/approve`, { comment, preserve_golden }),
+      http.post<CasePromotion>(`/approvals/${id}/approve`, {
+        comment,
+        preserve_golden,
+      }) as unknown as Promise<CasePromotion>,
     requestChanges: (id: number, comment: string) =>
-      http.post<CasePromotion>(`/case-flow/promotions/${id}/request-changes`, { comment }),
+      http.post<CasePromotion>(`/approvals/${id}/request-changes`, {
+        comment,
+      }) as unknown as Promise<CasePromotion>,
     reject: (id: number, comment?: string | null) =>
-      http.post<CasePromotion>(`/case-flow/promotions/${id}/reject`, { comment }),
+      http.post<CasePromotion>(`/approvals/${id}/reject`, {
+        comment: comment ?? '',
+      }) as unknown as Promise<CasePromotion>,
   },
 
   // ---------------------------------------------------------------- 批量任务

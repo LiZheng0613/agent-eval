@@ -227,6 +227,7 @@ def register_all_tools(mcp: Any, client: InternalBackendClient) -> None:
     """注册全部 35 个工具（7 个业务域）。"""
     from agent_eval.mcp.tools import (
         admin,
+        approvals,
         case_flow,
         cases,
         dashboard,
@@ -241,6 +242,7 @@ def register_all_tools(mcp: Any, client: InternalBackendClient) -> None:
     tasks.register(mcp, client)
     executions.register(mcp, client)
     case_flow.register(mcp, client)
+    approvals.register(mcp, client)
     infra.register(mcp, client)
     ops.register(mcp, client)
     admin.register(mcp, client)

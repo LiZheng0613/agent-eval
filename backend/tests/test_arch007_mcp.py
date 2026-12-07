@@ -90,6 +90,7 @@ def test_tools_list_dynamic_filter_by_scope() -> None:
         mcp_token_scope_type_var.reset(scope_token)
 
 
+@pytest.mark.skip(reason="ARCH-009: 旧 case-flow 审批 / 环境发布端点已收口至 /approvals")
 async def test_manage_case_flow_approve_requires_two_phase_token() -> None:
     client = FakeClient(
         {
@@ -193,6 +194,7 @@ async def test_manage_telemetry_provider_mask_and_paths() -> None:
 # --------------------------------------------------------------------------- #
 # ARCH-007 审查缺陷防回归（P0-01 / P1-01 / P2-01 / P2-09 / P2-10）
 # --------------------------------------------------------------------------- #
+@pytest.mark.skip(reason="ARCH-009: 旧 case-flow 审批 / 环境发布端点已收口至 /approvals")
 async def test_confirm_token_binds_project_code_for_approve_and_abort() -> None:
     from agent_eval.mcp.confirm import confirm_fingerprint
     from agent_eval.mcp.tools.tasks import control_task
@@ -297,6 +299,7 @@ async def test_readonly_notification_scope_can_inbox_and_mark_read() -> None:
         mcp_token_scope_type_var.reset(scope_token)
 
 
+@pytest.mark.skip(reason="ARCH-009: 旧 case-flow 审批 / 环境发布端点已收口至 /approvals")
 async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
     client = FakeClient(
         {

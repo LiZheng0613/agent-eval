@@ -42,6 +42,7 @@ ORPHAN_SCAN_INTERVAL_SECONDS = 30.0
 TELEMETRY_LOCK_NAME = "cron:telemetry-backfill"
 NOTIFICATION_LOCK_NAME = "cron:notification-delivery"
 NOTIFICATION_SCAN_INTERVAL_SECONDS = 5.0
+APPROVAL_EXPIRY_LOCK_NAME = "cron:approval-expiry"
 
 
 async def _orphan_loop(stop_event: asyncio.Event) -> None:
@@ -178,6 +179,35 @@ async def _notification_delivery_loop(stop_event: asyncio.Event) -> None:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
 
 
+async def _approval_expiry_loop(stop_event: asyncio.Event) -> None:
+    """ARCH-009 §4.3：每 5 分钟批量扫描超时 PENDING 审批单并置 EXPIRED。"""
+    from agent_eval.services.approvals import ApprovalService
+
+    interval = max(30.0, float(settings.approval_expiry_interval_seconds))
+    while not stop_event.is_set():
+        token = uuid.uuid4().hex
+        acquired = False
+        with log_context(worker_id="cron", request_id=f"approval-{token[:8]}"):
+            try:
+                acquired = await control_store.acquire_lock(
+                    APPROVAL_EXPIRY_LOCK_NAME, token, max(60.0, interval * 3)
+                )
+                if acquired:
+                    expired = await ApprovalService().expire_overdue(limit=200)
+                    if expired:
+                        logger.info("审批单超时过期完成 count=%d", expired)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("审批单过期扫描失败，下个周期重试")
+            finally:
+                if acquired:
+                    with contextlib.suppress(Exception):
+                        await control_store.release_lock(APPROVAL_EXPIRY_LOCK_NAME, token)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+
+
 async def _log_cleanup_loop(stop_event: asyncio.Event) -> None:
     """按 ``LOG_CLEANUP_INTERVAL_SECONDS`` 持 Redis 锁执行日志压缩/过期淘汰。
 
@@ -257,6 +287,7 @@ async def _cron_main() -> int:
     telemetry_task: asyncio.Task[None] | None = None
     notification_task: asyncio.Task[None] | None = None
     log_cleanup_task: asyncio.Task[None] | None = None
+    approval_task: asyncio.Task[None] | None = None
     exit_code = 0
     _install_signal_handlers(stop_event)
     try:
@@ -269,6 +300,7 @@ async def _cron_main() -> int:
         orphan_task = asyncio.create_task(_orphan_loop(stop_event))
         telemetry_task = asyncio.create_task(_telemetry_backfill_loop(stop_event))
         notification_task = asyncio.create_task(_notification_delivery_loop(stop_event))
+        approval_task = asyncio.create_task(_approval_expiry_loop(stop_event))
         if settings.log_cleanup_enabled:
             log_cleanup_task = asyncio.create_task(_log_cleanup_loop(stop_event))
         # 停机信号、后台任务意外退出都会唤醒主循环
@@ -277,11 +309,13 @@ async def _cron_main() -> int:
         orphan_exit = orphan_task
         telemetry_exit = telemetry_task
         notification_exit = notification_task
+        approval_exit = approval_task
         waiters: set[asyncio.Task[None]] = {
             stop_waiter,
             orphan_exit,
             telemetry_exit,
             notification_exit,
+            approval_exit,
         }
         if log_cleanup_task is not None:
             waiters.add(log_cleanup_task)
@@ -304,6 +338,12 @@ async def _cron_main() -> int:
             not stop_event.is_set()
             and notification_task.done()
             and notification_task.exception()
+        ):
+            exit_code = 1
+        if (
+            not stop_event.is_set()
+            and approval_task.done()
+            and approval_task.exception()
         ):
             exit_code = 1
         if (
@@ -335,6 +375,11 @@ async def _cron_main() -> int:
                 notification_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await notification_task
+        if approval_task is not None:
+            if not approval_task.done():
+                approval_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await approval_task
         if log_cleanup_task is not None:
             if not log_cleanup_task.done():
                 log_cleanup_task.cancel()

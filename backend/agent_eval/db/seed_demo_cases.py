@@ -14,8 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.db import seed_demo_bill as bill
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import CaseCandidate
-from agent_eval.models.case_promotion import CasePromotion
 from agent_eval.models.enums import (
     CaseType,
     InputType,
@@ -707,6 +707,87 @@ def _gate_report(*, passed: bool, failures: list[str] | None = None) -> dict[str
     }
 
 
+def _flow_status_legacy(status: str) -> str:
+    return {
+        "PENDING_REVIEW": "PENDING",
+        "GATE_FAILED": "FAILED_PRECONDITION",
+        "CANCELLED": "WITHDRAWN",
+    }.get(status, status)
+
+
+def _seed_flow_approval(
+    *,
+    domain_id: int,
+    source_project_id: int,
+    target_project_id: int,
+    source_case_id: int | None,
+    source_candidate_id: int | None,
+    direction: str,
+    attached_trace_uid: str | None,
+    source_revision_version: int,
+    source_snapshot: dict[str, Any],
+    target_case_id: int | None,
+    action_type: str,
+    status: str,
+    gate_report: dict[str, Any] | None,
+    evidence_snapshot: dict[str, Any] | None,
+    submit_note: str | None,
+    submitted_by: str,
+    reviewer_id: int | None,
+    reviewed_by: str | None,
+    review_comment: str | None,
+    reviewed_at: datetime | None,
+    lineage_key: str | None,
+    created_at: datetime,
+    updated_at: datetime,
+) -> Any:
+    """ARCH-009：演示流转单直接写入唯一审批表 ``approval_request``。"""
+    kind = "CASE_PROMOTION" if direction == "DEV_TO_QA" else "CASE_TRANSFER"
+    code = str(source_snapshot.get("code") or "") or None
+    dedupe = (
+        f"CASE_FLOW:D:{domain_id}:L:{lineage_key}"
+        if lineage_key
+        else f"CASE_FLOW:CAND:{source_candidate_id}"
+    )
+    return ApprovalRequest(
+        kind=kind,
+        category="CASE",
+        status=_flow_status_legacy(status),
+        target_scope="PROJECT",
+        source_domain_id=domain_id,
+        source_project_id=source_project_id,
+        target_domain_id=domain_id,
+        target_project_id=target_project_id,
+        resource_type="test_case" if source_case_id is not None else "case_candidate",
+        resource_id=source_case_id if source_case_id is not None else source_candidate_id,
+        resource_code=code,
+        result_resource_id=target_case_id,
+        source_version=source_revision_version,
+        title=f"用例流转 · {code or source_case_id or source_candidate_id}"[:255],
+        summary=submit_note,
+        submit_note=submit_note,
+        detail_json={
+            "direction": direction,
+            "action_type": action_type,
+            "lineage_key": lineage_key,
+            "source_candidate_id": source_candidate_id,
+            "attached_trace_uid": attached_trace_uid,
+            "source_snapshot": source_snapshot,
+            "gate_report": gate_report,
+            "evidence_snapshot": evidence_snapshot,
+        },
+        requested_by_id=reviewer_id,
+        requested_by_name=submitted_by,
+        reviewer_id=reviewer_id if _flow_status_legacy(status) == "APPROVED" else None,
+        reviewer_name=reviewed_by,
+        review_comment=review_comment,
+        reviewed_at=reviewed_at,
+        dedupe_key=dedupe if _flow_status_legacy(status) == "PENDING" else None,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
 async def seed_promotions(
     db: AsyncSession,
     *,
@@ -715,12 +796,12 @@ async def seed_promotions(
     case_by_code: dict[str, TestCase],
     candidate_by_question: dict[str, CaseCandidate],
     reviewer_id: int | None,
-) -> list[CasePromotion]:
+) -> list[ApprovalRequest]:
     dev = project_ids["ask-bill-dev"]
     qa = project_ids["ask-bill-qa"]
     plan_dev = project_ids["ask-plan-dev"]
     plan_qa = project_ids["ask-plan-qa"]
-    rows: list[CasePromotion] = []
+    rows: list[ApprovalRequest] = []
 
     def revision_of(case: TestCase) -> dict[str, Any]:
         return build_snapshot(case)
@@ -822,11 +903,12 @@ async def seed_promotions(
         )
         existing = (
             await db.execute(
-                select(CasePromotion).where(
-                    CasePromotion.source_project_id == src_project,
-                    CasePromotion.target_project_id == tgt_project,
-                    CasePromotion.source_case_id == source.id,
-                    CasePromotion.status == spec["status"],
+                select(ApprovalRequest).where(
+                    ApprovalRequest.kind.in_(["CASE_PROMOTION", "CASE_TRANSFER"]),
+                    ApprovalRequest.source_project_id == src_project,
+                    ApprovalRequest.target_project_id == tgt_project,
+                    ApprovalRequest.resource_id == source.id,
+                    ApprovalRequest.status == _flow_status_legacy(spec["status"]),
                 )
             )
         ).scalar_one_or_none()
@@ -837,12 +919,14 @@ async def seed_promotions(
             case_by_code.get(spec["target_code"]) if spec.get("target_code") else None
         )
         submitted_at = datetime(2026, 11, 17, 9, 0, 0) + timedelta(hours=len(rows) * 3)
-        row = CasePromotion(
-            domain_id=domain_row.id,
+        row = _seed_flow_approval(
+            domain_id=int(domain_row.id),
             source_project_id=src_project,
             target_project_id=tgt_project,
             source_case_id=source.id,
+            source_candidate_id=None,
             direction="DEV_TO_QA",
+            attached_trace_uid=None,
             source_revision_version=int(source.current_version),
             source_snapshot=revision_of(source),
             target_case_id=target_case.id if target_case is not None else None,
@@ -901,11 +985,11 @@ async def seed_promotions(
             continue
         existing = (
             await db.execute(
-                select(CasePromotion).where(
-                    CasePromotion.source_project_id == qa,
-                    CasePromotion.target_project_id == dev,
-                    CasePromotion.direction == "QA_TO_DEV",
-                    CasePromotion.source_case_id == source.id,
+                select(ApprovalRequest).where(
+                    ApprovalRequest.kind == "CASE_TRANSFER",
+                    ApprovalRequest.source_project_id == qa,
+                    ApprovalRequest.target_project_id == dev,
+                    ApprovalRequest.resource_id == source.id,
                 )
             )
         ).scalar_one_or_none()
@@ -913,8 +997,8 @@ async def seed_promotions(
             rows.append(existing)
             continue
         submitted_at = datetime(2026, 11, 18, 14, 0, 0) + timedelta(hours=index * 4)
-        row = CasePromotion(
-            domain_id=domains["ask-bill"].id,
+        row = _seed_flow_approval(
+            domain_id=int(domains["ask-bill"].id),
             source_project_id=qa,
             target_project_id=dev,
             source_case_id=source.id,
@@ -923,6 +1007,7 @@ async def seed_promotions(
             attached_trace_uid=spec["trace"],
             source_revision_version=int(source.current_version),
             source_snapshot=revision_of(source),
+            target_case_id=None,
             action_type="UPDATE",
             status="PENDING_REVIEW",
             gate_report=_gate_report(passed=True),
@@ -1011,14 +1096,14 @@ async def upsert_promotion_trace(
         return
     row = (
         await db.execute(
-            select(CasePromotion)
+            select(ApprovalRequest)
             .where(
-                CasePromotion.source_project_id == project_ids["ask-bill-qa"],
-                CasePromotion.target_project_id == project_ids["ask-bill-dev"],
-                CasePromotion.direction == "QA_TO_DEV",
-                CasePromotion.source_candidate_id.is_(None),
+                ApprovalRequest.kind == "CASE_TRANSFER",
+                ApprovalRequest.source_project_id == project_ids["ask-bill-qa"],
+                ApprovalRequest.target_project_id == project_ids["ask-bill-dev"],
+                ApprovalRequest.resource_type == "test_case",
             )
-            .order_by(CasePromotion.id)
+            .order_by(ApprovalRequest.id)
         )
     ).scalars().first()
     if row is not None and not row.attached_trace_uid:

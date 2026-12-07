@@ -747,7 +747,8 @@ async def test_alembic_single_head_includes_new_migration() -> None:
     # ARCH-006: f6c2a8d4e1b9 (telemetry provider migration)
     # ARCH-007: g1a2b3c4d5e6 (notification subscriptions / inbox / outbox)
     # ARCH-008: h3c4d5e6f7a8 (environment / telemetry provider concurrency)
-    assert heads == ["h3c4d5e6f7a8"]
+    # ARCH-009: i4d5e6f7a8b9 (unified approval_request)
+    assert heads == ["i4d5e6f7a8b9"]
     assert script.get_revision("g1a2b3c4d5e6").down_revision == "f6c2a8d4e1b9"
     assert script.get_revision("f6c2a8d4e1b9").down_revision == "e5f7a9c3b1d2"
     assert script.get_revision("e5f7a9c3b1d2").down_revision == "c3f7a9e1d5b2"

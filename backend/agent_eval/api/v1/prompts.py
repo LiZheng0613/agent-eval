@@ -715,49 +715,6 @@ async def publish_template_to_domain(
     return PromptOut.model_validate(await _reload_template(db, target.id))
 
 
-@router.post(
-    "/{template_id}/request-publish",
-    response_model=MessageResponse,
-    summary="DEV 请求 QA 采纳并发布至业务域共享",
-    dependencies=[Depends(require_permission("prompt:write"))],
-)
-async def request_publish_template(
-    template_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> MessageResponse:
-    project = current_project_var.get()
-    if project is None:
-        raise ValidationError("缺少项目上下文，无法发起业务域发布申请")
-    source = await _get_template(db, template_id)
-    if source.project_id is None or source.project_id != project.id:
-        raise AppError(
-            "仅本团队私有 STAGE 模板可以发起业务域发布申请",
-            code="INVALID_PUBLISH_REQUEST",
-            status_code=400,
-        )
-    write_audit(
-        db,
-        project_id=project.id,
-        domain_id=project.domain_id,
-        user=user,
-        action="prompt:publish_requested",
-        resource="prompt_template",
-        resource_id=source.id,
-        method="POST",
-        path=f"/api/v1/prompts/{template_id}/request-publish",
-        detail={
-            "template_id": source.id,
-            "code": source.code,
-            "name": source.name,
-            "template_type": source.template_type,
-            "project_id": project.id,
-        },
-    )
-    await db.commit()
-    return MessageResponse(message="已提醒同业务域测试负责人采纳发布")
-
-
 @router.get("/{template_id}", response_model=PromptOut, summary="模板详情（含全部版本）")
 async def get_template(template_id: int, db: AsyncSession = Depends(get_db)) -> PromptOut:
     return PromptOut.model_validate(await _get_template(db, template_id))

@@ -168,6 +168,70 @@ def _is_model_spec(spec: AssetSpec) -> bool:
     return spec.resource == "model_config"
 
 
+def _apply_credential_patch(
+    data: dict[str, Any], spec: AssetSpec, patch: dict[str, Any] | None
+) -> None:
+    """审批人可选补密：明文只在本次请求内存中，立即 Fernet 加密后写入目标资产。"""
+    if not patch:
+        return
+    from agent_eval.core.crypto import encrypt_value
+
+    if _is_model_spec(spec):
+        for field in ("api_key", "serve_password"):
+            raw = patch.get(field)
+            if raw:
+                data[f"{field}_encrypted"] = encrypt_value(str(raw))
+    if spec.resource == "telemetry_provider":
+        auth = patch.get("auth_config")
+        if isinstance(auth, dict):
+            data["auth_config"] = _encrypt_auth_tree(auth)
+    for key, value in patch.items():
+        if key in ("api_key", "serve_password", "auth_config"):
+            continue
+        if key in data and not isinstance(value, (dict, list)):
+            data[key] = value
+
+
+def _encrypt_auth_tree(node: Any) -> Any:
+    """外部底座鉴权树：敏感字面量统一 Fernet 加密，保留结构。"""
+    from agent_eval.core.crypto import encrypt_value
+    from agent_eval.core.secret_masker import is_sensitive_key
+
+    if isinstance(node, dict):
+        result: dict[str, Any] = {}
+        for key, value in node.items():
+            key_str = str(key)
+            if isinstance(value, (dict, list)):
+                result[key_str] = _encrypt_auth_tree(value)
+            elif is_sensitive_key(key_str) and value not in (None, "", "***"):
+                result[f"{key_str}_encrypted"] = encrypt_value(str(value))
+            else:
+                result[key_str] = value
+        return result
+    if isinstance(node, list):
+        return [_encrypt_auth_tree(item) for item in node]
+    return node
+
+
+def _has_required_credentials(spec: AssetSpec, data: dict[str, Any]) -> bool:
+    if _is_model_spec(spec):
+        return bool(
+            data.get("api_key_encrypted") or data.get("serve_password_encrypted")
+        )
+    if spec.resource == "telemetry_provider":
+        return bool(data.get("auth_config"))
+    return True
+
+
+def _is_loopback_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    from urllib.parse import urlparse
+
+    host = (urlparse(value).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+
+
 def _is_prompt_spec(spec: AssetSpec) -> bool:
     return spec.resource == "prompt_template"
 
@@ -413,7 +477,23 @@ async def asset_impact(db: AsyncSession, spec: AssetSpec, asset_id: int) -> dict
         dev = await _count("DEV")
         qa = await _count("QA")
         golden = await _count("QA", golden_only=True)
-    return {"total": dev + qa, "dev_cases": dev, "qa_cases": qa, "qa_golden_cases": golden}
+        env_count = 0
+        if spec.resource == "telemetry_provider":
+            from agent_eval.models.environment import Environment
+
+            env_stmt = select(func.count()).select_from(Environment).where(
+                Environment.telemetry_provider_id == int(asset.id)
+            )
+            if hasattr(Environment, "is_archived"):
+                env_stmt = env_stmt.where(Environment.is_archived.is_(False))
+            env_count = int((await db.execute(env_stmt)).scalar_one() or 0)
+    return {
+        "total": dev + qa,
+        "dev_cases": dev,
+        "qa_cases": qa,
+        "qa_golden_cases": golden,
+        "env_count": env_count,
+    }
 
 
 def or_text(code: str):
@@ -435,11 +515,8 @@ async def _typed_reference_conditions(db: AsyncSession, spec: AssetSpec, asset: 
     resource = spec.resource
     asset_id = int(asset.id)
     if resource == "model_config":
-        # judge_model_ids 为 JSON 数组：使用 JSON 包含（@>）精确匹配模型 ID
-        try:
-            return [TestCase.judge_model_ids.contains([asset_id])]
-        except Exception:
-            return [cast(TestCase.judge_model_ids, String).like(f"%{asset_id}%")]
+        # judge_model_ids 在 PG 中为 JSON（非 JSONB），@> 不可用；统一以字符串包含精确匹配
+        return [cast(TestCase.judge_model_ids, String).like(f'%"{asset_id}"%')]
     if resource == "prompt_template":
         return [
             or_(
@@ -488,8 +565,15 @@ async def publish_asset_to_domain(
     user: CurrentUser,
     *,
     overwrite: bool = False,
+    credential_patch: dict[str, Any] | None = None,
+    confirm_no_auth: bool = False,
 ) -> Any:
-    """把本阶段私有资产发布为业务域共享标准（版本递增，不覆写历史；含密钥字段一律清空）。"""
+    """把本阶段私有资产发布为业务域共享标准（版本递增，不覆写历史）。
+
+    ARCH-009 SEC-03：覆盖更新已有域共享资产时**必须保留目标既有密文**，
+    仅当调用方显式传入 ``credential_patch`` 时才覆盖；首次新建缺密模型 /
+    外部底座默认 ``is_active=False``，避免把不可用配置暴露进任务下拉框。
+    """
     _bind_specs()
     info = _require_project_context()
     source = await _load_publish_source(db, spec, asset_id, user, int(info.domain_id))
@@ -510,6 +594,13 @@ async def publish_asset_to_domain(
         raise ConflictError(f"业务域已存在同编码共享{spec.label}，请显式 overwrite_existing=true 后发布新版本")
     data = _copy_columns(source)
     _apply_secret_strip(data, spec)
+    # ARCH-009 SEC-03：覆盖更新保留目标既有密文（密文字节级不变）
+    if existing is not None:
+        for field in spec.secret_fields:
+            existing_value = getattr(existing, field, None)
+            if existing_value not in (None, "", {}, []):
+                data[field] = existing_value
+    _apply_credential_patch(data, spec, credential_patch)
     if spec.resource == "capability" and not data.get("source_code") and getattr(source, "source_id", None):
         # P0-09：发布入域的 Capability 仅凭 source_code 跨阶段路由，清空私有 STAGE source_id
         bound_code = await _resolve_bound_data_source_code(db, source)
@@ -520,6 +611,12 @@ async def publish_asset_to_domain(
         if existing is None:
             if _is_model_spec(spec) and await _target_has_live_model(db, spec, data, project_id=None, domain_id=info.domain_id):
                 data["is_active"] = False
+            # ARCH-009 §5.1：首次新建缺密模型 / 底座默认停用，待补密后启用
+            if not _has_required_credentials(spec, data):
+                if spec.resource == "telemetry_provider" and confirm_no_auth:
+                    data["is_active"] = True
+                else:
+                    data["is_active"] = False
             target = spec.model(**data, project_id=None, domain_id=info.domain_id)  # type: ignore[call-arg]
             setattr(target, spec.version_attr, 1)
             target.forked_from_id = source.forked_from_id or source.id  # type: ignore[attr-defined]
@@ -531,6 +628,9 @@ async def publish_asset_to_domain(
             target = existing
             for key, value in data.items():
                 setattr(target, key, value)
+            # 覆盖更新若显式补密，则允许重新启用
+            if credential_patch and hasattr(target, "is_active"):
+                target.is_active = True
             setattr(target, spec.version_attr, _version_of(target, spec) + 1)
             action = "version_added"
         if _is_prompt_spec(spec):

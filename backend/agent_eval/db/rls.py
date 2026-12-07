@@ -15,6 +15,7 @@ HYBRID_SELECT_POLICY = "p_hybrid_select"
 HYBRID_WRITE_POLICY = "p_hybrid_write"
 CASE_FLOW_POLICY = "p_case_flow_participant"
 USER_OWNED_POLICY = "p_user_owned"
+APPROVAL_POLICY = "p_approval_participant"
 
 
 def _is_postgresql(op) -> bool:
@@ -114,6 +115,7 @@ def disable_rls(op, table_name: str) -> None:
         HYBRID_WRITE_POLICY,
         CASE_FLOW_POLICY,
         USER_OWNED_POLICY,
+        APPROVAL_POLICY,
     ):
         op.execute(text(f"DROP POLICY IF EXISTS {policy} ON {table_name}"))
     op.execute(text(f"ALTER TABLE {table_name} DISABLE ROW LEVEL SECURITY"))
@@ -179,6 +181,50 @@ def enable_user_owned_rls(op, table_name: str) -> None:
             WITH CHECK (
                 current_setting('app.bypass_rls', true) = 'on'
                 OR user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+            )
+            """
+        )
+    )
+
+
+def enable_approval_rls(op, table_name: str = "approval_request") -> None:
+    """ARCH-009：审批单参与人可见可写（申请人 / 源项目 / 目标项目 / 目标域写权）。
+
+    ``ENABLE + FORCE ROW LEVEL SECURITY``；平台级审批（DOMAIN_REGISTRATION /
+    USER_REGISTRATION / ASSET_PROMOTE_PLATFORM）由受控 bypass 会话与全局实时
+    RBAC 硬过滤兜底，普通请求不会拿到全平台审批单。
+    """
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {APPROVAL_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {APPROVAL_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR requested_by_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+                OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    target_scope = 'DOMAIN'
+                    AND target_domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                    AND current_setting('app.can_write_domain', true) = 'on'
+                )
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR requested_by_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+                OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                OR (
+                    target_scope = 'DOMAIN'
+                    AND target_domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+                    AND current_setting('app.can_write_domain', true) = 'on'
+                )
             )
             """
         )

@@ -36,7 +36,7 @@ async def manage_caliber(
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
-    if action in {"impact", "fork", "publish_to_domain", "request_publish", "sync"}:
+    if action in {"impact", "fork", "publish_to_domain", "sync"}:
         from agent_eval.mcp.tools.infra import _l2_action
 
         cid = int(require(caliber_id, f"{action} 需要 caliber_id"))
@@ -216,10 +216,15 @@ async def capability_and_datasource(
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
-    if action in {"impact", "fork", "publish_to_domain", "request_publish", "sync"}:
+    if action in {"impact", "fork", "publish_to_domain", "sync"}:
         from agent_eval.mcp.tools.infra import _l2_action
 
         if source_id is not None:
+            if action in {"publish_to_domain", "sync"}:
+                raise ValueError(
+                    "ARCH-009：DataSource 已裁撤向上发布 / 同步上游，"
+                    "仅保留 impact / fork / deprecate；资产发布请走 manage_approvals"
+                )
             return await _l2_action(
                 client,
                 base_path="/data-sources",
@@ -458,7 +463,6 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "impact",
             "fork",
             "publish_to_domain",
-            "request_publish",
             "sync",
         ],
         caliber_id: int | None = None,
@@ -534,7 +538,6 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "impact",
             "fork",
             "publish_to_domain",
-            "request_publish",
             "sync",
         ],
         source_id: int | None = None,

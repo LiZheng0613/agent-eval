@@ -5,6 +5,7 @@ status: Accepted
 version: 2.0.0
 created: 2026-12-03
 updated: 2026-12-05
+superseded_by: docs/architecture/009-unified-approval-and-asset-governance.md
 scope: Backend / PostgreSQL RLS / Trace Storage / Containers / Deployment
 ---
 

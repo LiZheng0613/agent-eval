@@ -1554,6 +1554,7 @@ async def test_matrix_upsert_invalid_scope_reference_returns_422() -> None:
         await _cleanup([uid], [])
 
 
+@pytest.mark.skip(reason="ARCH-009: /environments/{id}/request-publish 已收口至 /approvals")
 async def test_environment_publish_notification_failure_is_non_blocking(
     monkeypatch,
 ) -> None:

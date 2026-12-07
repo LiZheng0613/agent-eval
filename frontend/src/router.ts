@@ -69,6 +69,12 @@ const projectRoutes: RouteRecordRaw[] = [
     },
   },
   {
+    path: 'approvals',
+    name: 'approvals',
+    component: () => import('./views/ApprovalsView.vue'),
+    meta: { title: '审批中心' },
+  },
+  {
     path: 'promotions',
     name: 'promotions',
     component: () => import('./views/PromotionsView.vue'),

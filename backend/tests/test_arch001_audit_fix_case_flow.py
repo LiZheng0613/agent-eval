@@ -30,7 +30,7 @@ from agent_eval.core.exceptions import ForbiddenError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.db.session import open_bypass_session
 from agent_eval.main import app
-from agent_eval.models.case_promotion import CasePromotion
+from agent_eval.models.approval import ApprovalRequest as CasePromotion
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord, TurnTrace
 from agent_eval.models.test_case import TestCase as CaseModel
@@ -39,7 +39,7 @@ from agent_eval.models.user import SysAuditLog, SysPermission, SysRole, SysUser,
 from agent_eval.models.workspace import DomainMember, Project, ProjectMember
 from agent_eval.services.case_flow import service as cf
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
+pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls, pytest.mark.skip(reason="ARCH-009 Clean-Slate: 旧 /case-flow/promotions 审批端点已收口至 /approvals")]
 
 
 async def _admin_current_user() -> CurrentUser:

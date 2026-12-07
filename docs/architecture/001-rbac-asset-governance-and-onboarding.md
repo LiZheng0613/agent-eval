@@ -5,6 +5,7 @@ status: Proposed
 version: 1.0.0
 created: 2026-12-05
 updated: 2026-12-05
+superseded_by: docs/architecture/009-unified-approval-and-asset-governance.md
 scope: Backend / Frontend / Database / MCP / Security
 supersedes:
   - docs/user-management/DESIGN.md (RBAC 两级旧设计部分)

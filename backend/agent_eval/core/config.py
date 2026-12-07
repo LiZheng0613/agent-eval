@@ -309,6 +309,12 @@ class Settings(BaseSettings):
     global_token_max_days: int = 365
     global_token_default_days: int = 30
 
+    # ---------- ARCH-009 统一审批 ----------
+    # 审批单默认有效期（天）；CASE_* / USER_REGISTRATION 默认不过期
+    approval_ttl_days: int = 14
+    # Cron 过期扫描间隔（秒）
+    approval_expiry_interval_seconds: float = 300.0
+
     # ---------- LLM JSON 输出修复重试 ----------
     # 模型返回 200 但内容不是约定的标准化 JSON（Markdown 代码块 / 噪声 / 缺字段）时，
     # 额外携带纠错反馈重试的次数；总调用次数 = 1 + llm_json_retry_attempts。

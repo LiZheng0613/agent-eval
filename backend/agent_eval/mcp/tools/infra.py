@@ -51,14 +51,6 @@ async def _l2_action(
             json_body=dict(payload or {}),
         )
         return McpToolResult(summary=f"已发布资产 #{asset_id} 至业务域共享", data=data)
-    if action == "request_publish":
-        data = await client.request_json(
-            "POST", f"{base_path}/{asset_id}/request-publish", json_body=dict(payload or {})
-        )
-        return McpToolResult(
-            summary=f"已提交资产 #{asset_id} 的业务域发布申请，等待域负责人采纳",
-            data=data if isinstance(data, dict) else {"result": data},
-        )
     if action == "sync":
         data = await client.request_json(
             "POST", f"{base_path}/{asset_id}/sync-upstream"
@@ -190,16 +182,6 @@ async def manage_environment(
         return McpToolResult(
             summary=f"已发布环境 {env_id} 作为业务域共享脱敏协议模板",
             data={"environment": _maybe_mask(data, mask_secrets)},
-            web_url=web_url("/settings"),
-        )
-    if action == "request_publish":
-        require(env_id, "request_publish 需要 env_id")
-        data = await client.request_json(
-            "POST", f"/environments/{env_id}/request-publish"
-        )
-        return McpToolResult(
-            summary=f"已提交环境 {env_id} 的业务域发布申请，等待域负责人采纳",
-            data={"result": data},
             web_url=web_url("/settings"),
         )
     if action == "sync":
@@ -367,7 +349,7 @@ async def manage_prompt(
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
-    if action in {"impact", "fork", "publish_to_domain", "request_publish", "sync"}:
+    if action in {"impact", "fork", "publish_to_domain", "sync"}:
         tid = int(require(template_id, f"{action} 需要 template_id"))
         return await _l2_action(
             client,
@@ -574,7 +556,6 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "impact",
             "fork",
             "publish_to_domain",
-            "request_publish",
             "sync",
         ],
         env_id: int | None = None,
@@ -689,7 +670,6 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
             "impact",
             "fork",
             "publish_to_domain",
-            "request_publish",
             "sync",
         ],
         template_id: int | None = None,

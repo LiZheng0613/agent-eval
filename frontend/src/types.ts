@@ -2545,3 +2545,86 @@ export interface NotificationTestResult {
   last_test_at: string | null
   last_test_status: string | null
 }
+
+// --------------------------------------------------------------------------
+// ARCH-009 统一审批中心
+// --------------------------------------------------------------------------
+export type ApprovalCategory = 'ASSET' | 'CASE' | 'ACCESS'
+export type ApprovalStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'CHANGES_REQUESTED'
+  | 'WITHDRAWN'
+  | 'EXPIRED'
+  | 'STALE'
+  | 'FAILED_PRECONDITION'
+
+export interface ApprovalItem {
+  id: number
+  kind: string
+  category: ApprovalCategory
+  status: ApprovalStatus
+  target_scope: 'PROJECT' | 'DOMAIN' | 'PLATFORM'
+  source_domain_id: number | null
+  source_project_id: number | null
+  target_domain_id: number | null
+  target_project_id: number | null
+  resource_type: string
+  resource_id: number | null
+  resource_code: string | null
+  result_resource_id: number | null
+  source_version: number | null
+  title: string
+  summary: string | null
+  submit_note: string | null
+  requested_by_id: number | null
+  requested_by_name: string
+  reviewer_id: number | null
+  reviewer_name: string | null
+  review_comment: string | null
+  reviewed_at: string | null
+  expires_at: string | null
+  last_error: string | null
+  created_at: string
+  updated_at: string
+  deep_link: string
+  actions: string[]
+}
+
+export interface ApprovalTimelineItem {
+  action: string
+  actor: string
+  detail: Record<string, unknown>
+  created_at: string
+  success: boolean
+}
+
+export interface ApprovalDetail extends ApprovalItem {
+  detail_json: Record<string, unknown>
+  gate_report?: Record<string, unknown> | null
+  source_snapshot?: Record<string, unknown>
+  evidence_snapshot?: Record<string, unknown> | null
+  timeline: ApprovalTimelineItem[]
+}
+
+export interface ApprovalListResponse {
+  items: ApprovalItem[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface ApprovalSummary {
+  incoming_total: number
+  outgoing_pending: number
+  by_category: Record<string, number>
+  by_kind: Record<string, number>
+}
+
+export interface ApprovalPendingMapItem {
+  id: number
+  kind: string
+  status: ApprovalStatus
+  title: string
+}

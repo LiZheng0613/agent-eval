@@ -25,12 +25,10 @@ from agent_eval.schemas.user import (
     UserUpdate,
 )
 from agent_eval.services.auth.service import (
-    approve_registration,
     create_user,
     get_user_detail,
     list_users,
     membership_counts_for_users,
-    reject_registration,
     reset_password,
     set_user_domain_roles,
     set_user_roles,
@@ -244,44 +242,6 @@ async def set_roles_api(
     await read_cache.bump_epoch("roles", "global")
     user, _ = await get_user_detail(db, user_id)
     domains, projects = await _memberships(db, user_id)
-    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
-
-
-@router.post(
-    "/{user_id}/approve",
-    response_model=UserDetail,
-    summary="批准待审批的自助注册账号",
-)
-async def approve_user_api(
-    user_id: int,
-    request: Request,
-    actor: CurrentUser = Depends(require_platform_permission("user:write")),
-    db: AsyncSession = Depends(get_db),
-) -> UserDetail:
-    ip, user_agent, path = _request_meta(request)
-    user = await approve_registration(db, user_id=user_id, actor=actor, ip=ip, user_agent=user_agent, path=path)
-    await read_cache.bump_epoch("u", user.id)
-    roles = await _roles_for_user(db, user.id)
-    domains, projects = await _memberships(db, user.id)
-    return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
-
-
-@router.post(
-    "/{user_id}/reject",
-    response_model=UserDetail,
-    summary="拒绝待审批的自助注册账号",
-)
-async def reject_user_api(
-    user_id: int,
-    request: Request,
-    actor: CurrentUser = Depends(require_platform_permission("user:write")),
-    db: AsyncSession = Depends(get_db),
-) -> UserDetail:
-    ip, user_agent, path = _request_meta(request)
-    user = await reject_registration(db, user_id=user_id, actor=actor, ip=ip, user_agent=user_agent, path=path)
-    await read_cache.bump_epoch("u", user.id)
-    roles = await _roles_for_user(db, user.id)
-    domains, projects = await _memberships(db, user.id)
     return _user_out(user, roles, detail=True, domain_count=len(domains), project_count=len(projects), domains=domains, projects=projects)
 
 

@@ -42,6 +42,7 @@ EXPECTED_TOOLS = {
     "get_case_detail",
     "manage_case",
     "manage_case_governance",
+    "manage_approvals",
     "get_case_revisions",
     "get_case_trend_and_compare",
     "debug_case_sandbox",
@@ -89,6 +90,7 @@ DESTRUCTIVE_TOOLS = {
     "manage_maintenance",
     "manage_access_and_audit",
     "manage_case_flow",
+    "manage_approvals",
     "manage_notifications",
     "manage_ops_workers",
 }
@@ -203,7 +205,7 @@ async def test_tools_list_contract(mcp_client: httpx.AsyncClient) -> None:
     tools = response.json()["result"]["tools"]
     names = {tool["name"] for tool in tools}
     assert names == EXPECTED_TOOLS
-    assert len(tools) == 41
+    assert len(tools) == 42
     for tool in tools:
         assert tool.get("title"), f"{tool['name']} 缺少中文 title"
         assert tool.get("inputSchema", {}).get("type") == "object"

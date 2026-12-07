@@ -321,8 +321,8 @@ async def test_l2_fork_strips_secrets_and_publish_requires_domain_write(world: d
         # DEV 维护者无 domain:asset_write → 发布 403；request-publish 可提申请
         resp = await client.post(f"/models/{forked_model['id']}/publish-to-domain", headers=dev_maint, json={})
         assert resp.status_code == 403
-        resp = await client.post(f"/calibers/{forked_cal['id']}/request-publish", headers=dev_maint)
-        assert resp.status_code == 200
+        resp = await client.post("/approvals", headers=dev_maint, json={"kind": "ASSET_PUBLISH", "resource_type": "caliber", "resource_id": forked_cal["id"]})
+        assert resp.status_code == 200, resp.text
         # QA 维护者（QA 维护权限）编辑并发布口径 → 域版本递增
         resp = await client.put(f"/calibers/{forked_cal['id']}", headers=dev_maint, json={"definition": "口径定义 v2（DEV 调优）"})
         assert resp.status_code == 200, resp.text

@@ -662,10 +662,12 @@ register_collaboration_routes(
     DATASOURCE_SPEC,
     serialize=lambda asset: _source_out(asset, reveal=False).model_dump(),
     path_prefix="/data-sources",
+    include=frozenset({"impact", "fork", "deprecate"}),
 )
 register_collaboration_routes(
     router,
     CAPABILITY_SPEC,
     serialize=lambda asset: CapabilityOut.model_validate(asset).model_dump(),
     path_prefix="/capabilities",
+    include=frozenset({"impact", "fork", "publish", "sync", "promote", "deprecate"}),
 )

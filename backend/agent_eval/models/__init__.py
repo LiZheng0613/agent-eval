@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber, CaseCandidate, GraderEval
 from agent_eval.models.capability import Capability, DataSource
-from agent_eval.models.case_promotion import CasePromotion
 from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from agent_eval.models.gold_query import FactResult, GoldQuery
@@ -33,25 +33,22 @@ from agent_eval.models.user import (
 from agent_eval.models.workspace import (
     AgentDomain,
     DomainMember,
-    DomainRegistrationRequest,
     Project,
     ProjectInvite,
-    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
 
 __all__ = [
     "AgentDomain",
+    "ApprovalRequest",
     "BatchTask",
     "Caliber",
     "Capability",
     "CaseCandidate",
-    "CasePromotion",
     "CaseRetryRequest",
     "DataSource",
     "DomainMember",
-    "DomainRegistrationRequest",
     "Environment",
     "EnvironmentVariable",
     "ExecutionRecord",
@@ -68,7 +65,6 @@ __all__ = [
     "NotificationSubscription",
     "Project",
     "ProjectInvite",
-    "ProjectJoinRequest",
     "ProjectMember",
     "PromptTemplate",
     "PromptTemplateVersion",

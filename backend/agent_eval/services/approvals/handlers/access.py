@@ -1,0 +1,478 @@
+"""ARCH-009 §5.5：成员入组、角色升级、业务域注册与自助注册账号审批 Handler。"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agent_eval.core.audit import write_audit
+from agent_eval.core.context import CurrentUser, ProjectInfo
+from agent_eval.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
+from agent_eval.models.enums import ApprovalKind, UserStatus
+from agent_eval.models.user import SysRole, SysUser
+from agent_eval.models.workspace import (
+    AgentDomain,
+    DomainMember,
+    Project,
+    ProjectMember,
+)
+from agent_eval.services.approvals.handlers.base import (
+    ApprovalDraft,
+    ApprovalHandler,
+    ReviewAction,
+)
+
+_JOIN_PROJECT_KINDS = frozenset(
+    {
+        ApprovalKind.JOIN_PROJECT.value,
+        ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+    }
+)
+_JOIN_DOMAIN_KINDS = frozenset(
+    {
+        ApprovalKind.JOIN_DOMAIN.value,
+        ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+    }
+)
+_DOMAIN_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
+
+
+async def _active_role(db: AsyncSession, role_id: int, scope: str) -> SysRole:
+    role = await db.get(SysRole, int(role_id))
+    if role is None or role.scope != scope or role.status != "ACTIVE":
+        raise ValidationError(f"角色不存在、已禁用或不属于 {scope} 作用域")
+    return role
+
+
+class AccessHandler(ApprovalHandler):
+    kinds = frozenset(
+        set(_JOIN_PROJECT_KINDS)
+        | set(_JOIN_DOMAIN_KINDS)
+        | {ApprovalKind.DOMAIN_REGISTRATION.value, ApprovalKind.USER_REGISTRATION.value}
+    )
+
+    async def prepare(
+        self,
+        db: AsyncSession,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        user: CurrentUser,
+        project: ProjectInfo | None,
+    ) -> list[ApprovalDraft]:
+        if kind in _JOIN_PROJECT_KINDS:
+            return await self._prepare_project(db, kind, payload, user, project)
+        if kind in _JOIN_DOMAIN_KINDS:
+            return await self._prepare_domain(db, kind, payload, user)
+        if kind == ApprovalKind.DOMAIN_REGISTRATION.value:
+            return await self._prepare_domain_registration(db, payload, user, project)
+        if kind == ApprovalKind.USER_REGISTRATION.value:
+            return await self._prepare_user_registration(db, payload, user)
+        raise ValidationError("不支持的 ACCESS 审批类型")
+
+    async def _prepare_project(
+        self,
+        db: AsyncSession,
+        kind: str,
+        payload: dict[str, Any],
+        user: CurrentUser,
+        project: ProjectInfo | None,
+    ) -> list[ApprovalDraft]:
+        project_id = payload.get("project_id") or (project.id if project else None)
+        if not isinstance(project_id, int):
+            raise ValidationError("project_id 必填")
+        target = await db.get(Project, project_id)
+        if target is None or not target.is_active:
+            raise NotFoundError("项目不存在或已停用")
+        role_id = payload.get("requested_role_id") or payload.get("role_id")
+        if not isinstance(role_id, int):
+            raise ValidationError("requested_role_id 必填")
+        role = await _active_role(db, role_id, "PROJECT")
+        exists = await db.scalar(
+            select(ProjectMember.id).where(
+                ProjectMember.project_id == target.id,
+                ProjectMember.user_id == user.id,
+            )
+        )
+        if kind == ApprovalKind.JOIN_PROJECT.value and exists is not None:
+            raise ConflictError("你已是该项目成员，请改用角色升级申请")
+        if kind == ApprovalKind.UPGRADE_PROJECT_ROLE.value and exists is None:
+            raise ValidationError("仅项目现有成员可以申请角色升级")
+        detail = {
+            "requested_role_id": role.id,
+            "requested_role_code": role.code,
+            "requested_role_name": role.name,
+            "approved_role_id": role.id,
+            "approved_role_code": role.code,
+        }
+        return [
+            ApprovalDraft(
+                kind=kind,
+                category="ACCESS",
+                target_scope="PROJECT",
+                title=f"{'项目入组' if kind == ApprovalKind.JOIN_PROJECT.value else '项目角色升级'}申请 · {target.name}",
+                summary=payload.get("reason")
+                or f"{user.username} 申请加入 / 升级项目 {target.code}",
+                resource_type="project_member",
+                resource_id=None,
+                resource_code=target.code,
+                source_domain_id=int(target.domain_id),
+                source_project_id=int(target.id),
+                target_domain_id=int(target.domain_id),
+                target_project_id=int(target.id),
+                dedupe_key=f"ACCESS:P:{target.id}:U:{user.id}",
+                detail_json=detail,
+                submit_note=payload.get("reason"),
+            )
+        ]
+
+    async def _prepare_domain(
+        self,
+        db: AsyncSession,
+        kind: str,
+        payload: dict[str, Any],
+        user: CurrentUser,
+    ) -> list[ApprovalDraft]:
+        raw_domains = payload.get("domain_ids") or []
+        if payload.get("domain_id") is not None:
+            raw_domains = [payload.get("domain_id"), *raw_domains]
+        domain_ids = list(dict.fromkeys(int(item) for item in raw_domains if item is not None))
+        if not domain_ids:
+            raise ValidationError("domain_id 或 domain_ids 必填")
+        role_id = payload.get("requested_role_id") or payload.get("role_id")
+        if not isinstance(role_id, int):
+            raise ValidationError("requested_role_id 必填")
+        role = await _active_role(db, role_id, "DOMAIN")
+        drafts: list[ApprovalDraft] = []
+        for domain_id in domain_ids:
+            domain = await db.get(AgentDomain, domain_id)
+            if domain is None or not domain.is_active:
+                raise NotFoundError(f"业务域 {domain_id} 不存在或已停用")
+            exists = await db.scalar(
+                select(DomainMember.id).where(
+                    DomainMember.domain_id == domain.id,
+                    DomainMember.user_id == user.id,
+                )
+            )
+            if kind == ApprovalKind.JOIN_DOMAIN.value and exists is not None:
+                raise ConflictError(f"你已是业务域 {domain.code} 成员")
+            if kind == ApprovalKind.UPGRADE_DOMAIN_ROLE.value and exists is None:
+                raise ValidationError(f"仅业务域 {domain.code} 现有成员可以申请角色升级")
+            drafts.append(
+                ApprovalDraft(
+                    kind=kind,
+                    category="ACCESS",
+                    target_scope="DOMAIN",
+                    title=(
+                        f"{'业务域加入' if kind == ApprovalKind.JOIN_DOMAIN.value else '业务域角色升级'}申请 · {domain.name}"
+                    ),
+                    summary=payload.get("reason")
+                    or f"{user.username} 申请加入 / 升级业务域 {domain.code}",
+                    resource_type="domain_member",
+                    resource_id=None,
+                    resource_code=domain.code,
+                    source_domain_id=int(domain.id),
+                    target_domain_id=int(domain.id),
+                    dedupe_key=f"ACCESS:D:{domain.id}:U:{user.id}",
+                    detail_json={
+                        "requested_role_id": role.id,
+                        "requested_role_code": role.code,
+                        "requested_role_name": role.name,
+                        "approved_role_id": role.id,
+                        "approved_role_code": role.code,
+                    },
+                    submit_note=payload.get("reason"),
+                )
+            )
+        return drafts
+
+    async def _prepare_domain_registration(
+        self,
+        db: AsyncSession,
+        payload: dict[str, Any],
+        user: CurrentUser,
+        project: ProjectInfo | None,
+    ) -> list[ApprovalDraft]:
+        code = str(payload.get("domain_code") or "").strip().lower()
+        name = str(payload.get("domain_name") or "").strip()
+        if not _DOMAIN_CODE_RE.match(code):
+            raise ValidationError(
+                "domain_code 必须为 3–64 位小写字母 / 数字 / 短横线，且以字母或数字开头结尾"
+            )
+        if not name:
+            raise ValidationError("domain_name 必填")
+        exists = await db.scalar(select(AgentDomain.id).where(AgentDomain.code == code))
+        if exists is not None:
+            raise ConflictError("业务域编码已存在")
+        stages = payload.get("stages") or ["DEV", "QA"]
+        stages = [str(item).upper() for item in stages if str(item).upper() in {"DEV", "QA"}]
+        if not stages:
+            raise ValidationError("stages 至少包含 DEV 或 QA")
+        return [
+            ApprovalDraft(
+                kind=ApprovalKind.DOMAIN_REGISTRATION.value,
+                category="ACCESS",
+                target_scope="PLATFORM",
+                title=f"新业务域注册申请 · {name}",
+                summary=payload.get("reason") or f"{user.username} 申请注册业务域 {code}",
+                resource_type="agent_domain",
+                resource_id=None,
+                resource_code=code,
+                source_domain_id=int(project.domain_id) if project else None,
+                source_project_id=int(project.id) if project else None,
+                dedupe_key=f"DOMAIN_REG:{code}",
+                detail_json={
+                    "domain_code": code,
+                    "domain_name": name,
+                    "description": payload.get("description"),
+                    "stages": stages,
+                },
+                submit_note=payload.get("reason"),
+            )
+        ]
+
+    async def _prepare_user_registration(
+        self,
+        db: AsyncSession,
+        payload: dict[str, Any],
+        user: CurrentUser,
+    ) -> list[ApprovalDraft]:
+        user_id = payload.get("user_id") or payload.get("resource_id")
+        if not isinstance(user_id, int):
+            raise ValidationError("user_id 必填")
+        target = await db.get(SysUser, user_id)
+        if target is None:
+            raise NotFoundError("待审批账号不存在")
+        if target.status != UserStatus.PENDING.value:
+            raise ConflictError("仅待审批账号可以生成注册审批单")
+        return [
+            ApprovalDraft(
+                kind=ApprovalKind.USER_REGISTRATION.value,
+                category="ACCESS",
+                target_scope="PLATFORM",
+                title=f"新用户自助注册待审 · {target.username}",
+                summary=f"{target.display_name} 申请启用账号",
+                resource_type="sys_user",
+                resource_id=int(target.id),
+                resource_code=target.username,
+                dedupe_key=f"USER_REG:{target.id}",
+                detail_json={
+                    "username": target.username,
+                    "display_name": target.display_name,
+                    "email_masked": _mask_contact(target.email),
+                    "phone_masked": _mask_contact(target.phone),
+                },
+            )
+        ]
+
+    async def execute(
+        self,
+        db: AsyncSession,
+        approval: Any,
+        *,
+        reviewer: CurrentUser,
+        action: ReviewAction,
+    ) -> int | None:
+        detail = approval.detail_json if isinstance(approval.detail_json, dict) else {}
+        kind = str(approval.kind)
+        if kind in _JOIN_PROJECT_KINDS:
+            role_id = int(action.approved_role_id or detail.get("requested_role_id") or 0)
+            if not role_id:
+                raise ValidationError("缺少审批角色")
+            member = await db.scalar(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == int(approval.target_project_id),
+                    ProjectMember.user_id == int(approval.requested_by_id or 0),
+                )
+            )
+            if kind == ApprovalKind.JOIN_PROJECT.value:
+                if member is not None:
+                    raise ConflictError("用户已是项目成员")
+                db.add(
+                    ProjectMember(
+                        project_id=int(approval.target_project_id),
+                        user_id=int(approval.requested_by_id or 0),
+                        role_id=role_id,
+                    )
+                )
+            else:
+                if member is None:
+                    raise ConflictError("用户已不在该项目，无法升级")
+                member.role_id = role_id
+            write_audit(
+                db,
+                project_id=int(approval.target_project_id),
+                domain_id=int(approval.target_domain_id or 0) or None,
+                user=reviewer,
+                action="access.project_role_approved",
+                resource="approval_request",
+                resource_id=int(approval.id),
+                detail={"approval_id": int(approval.id), "role_id": role_id},
+            )
+            await db.flush()
+            return None
+        if kind in _JOIN_DOMAIN_KINDS:
+            role_id = int(action.approved_role_id or detail.get("requested_role_id") or 0)
+            if not role_id:
+                raise ValidationError("缺少审批角色")
+            member = await db.scalar(
+                select(DomainMember).where(
+                    DomainMember.domain_id == int(approval.target_domain_id),
+                    DomainMember.user_id == int(approval.requested_by_id or 0),
+                )
+            )
+            if kind == ApprovalKind.JOIN_DOMAIN.value:
+                if member is not None:
+                    raise ConflictError("用户已是业务域成员")
+                db.add(
+                    DomainMember(
+                        domain_id=int(approval.target_domain_id),
+                        user_id=int(approval.requested_by_id or 0),
+                        role_id=role_id,
+                    )
+                )
+            else:
+                if member is None:
+                    raise ConflictError("用户已不在该业务域，无法升级")
+                member.role_id = role_id
+            write_audit(
+                db,
+                project_id=None,
+                domain_id=int(approval.target_domain_id or 0) or None,
+                user=reviewer,
+                action="access.domain_role_approved",
+                resource="approval_request",
+                resource_id=int(approval.id),
+                detail={"approval_id": int(approval.id), "role_id": role_id},
+            )
+            await db.flush()
+            return None
+        if kind == ApprovalKind.DOMAIN_REGISTRATION.value:
+            return await self._create_domain(db, approval, detail, reviewer)
+        if kind == ApprovalKind.USER_REGISTRATION.value:
+            target = await db.get(SysUser, int(approval.resource_id or 0))
+            if target is None:
+                raise NotFoundError("待审批账号不存在")
+            target.status = UserStatus.ACTIVE.value
+            target.locked_until = None
+            target.failed_login_count = 0
+            write_audit(
+                db,
+                project_id=None,
+                user=reviewer,
+                action="user.registration_approved",
+                resource="approval_request",
+                resource_id=int(approval.id),
+                detail={"approval_id": int(approval.id), "user_id": int(target.id)},
+            )
+            await db.flush()
+            return int(target.id)
+        raise ValidationError("不支持的 ACCESS 审批类型")
+
+    async def _create_domain(
+        self,
+        db: AsyncSession,
+        approval: Any,
+        detail: dict[str, Any],
+        reviewer: CurrentUser,
+    ) -> int:
+        code = str(detail.get("domain_code") or "").lower()
+        name = str(detail.get("domain_name") or code)
+        exists = await db.scalar(select(AgentDomain.id).where(AgentDomain.code == code))
+        if exists is not None:
+            raise ConflictError("业务域编码已存在")
+        domain = AgentDomain(
+            code=code,
+            name=name[:128],
+            description=detail.get("description"),
+            is_active=True,
+        )
+        db.add(domain)
+        await db.flush()
+        role = await db.scalar(
+            select(SysRole).where(
+                SysRole.code == "DOMAIN_OWNER",
+                SysRole.scope == "DOMAIN",
+                SysRole.status == "ACTIVE",
+            )
+        )
+        if role is None:
+            raise ValidationError("平台缺少可用的 DOMAIN_OWNER 角色，无法完成建域")
+        applicant_id = int(approval.requested_by_id or 0)
+        if applicant_id:
+            db.add(
+                DomainMember(
+                    domain_id=int(domain.id),
+                    user_id=applicant_id,
+                    role_id=int(role.id),
+                )
+            )
+        stages = detail.get("stages") or ["DEV", "QA"]
+        for stage in (str(item).upper() for item in stages):
+            if stage not in {"DEV", "QA"}:
+                continue
+            db.add(
+                Project(
+                    domain_id=int(domain.id),
+                    code=f"{code}-{stage.lower()}",
+                    name=f"{name[:110]}（{stage}）",
+                    stage=stage,
+                    is_active=True,
+                )
+            )
+        write_audit(
+            db,
+            project_id=None,
+            domain_id=int(domain.id),
+            user=reviewer,
+            action="domain.registration_approved",
+            resource="approval_request",
+            resource_id=int(approval.id),
+            detail={
+                "approval_id": int(approval.id),
+                "domain_code": code,
+                "stages": list(stages),
+            },
+        )
+        await db.flush()
+        return int(domain.id)
+
+    async def on_reject(
+        self, db: AsyncSession, approval: Any, *, reviewer: CurrentUser
+    ) -> None:
+        if approval.kind != ApprovalKind.USER_REGISTRATION.value:
+            return
+        target = await db.get(SysUser, int(approval.resource_id or 0))
+        if target is None:
+            return
+        target.status = UserStatus.DISABLED.value
+        target.token_version = int(target.token_version or 1) + 1
+        write_audit(
+            db,
+            project_id=None,
+            user=reviewer,
+            action="user.registration_rejected",
+            resource="approval_request",
+            resource_id=int(approval.id),
+            detail={"approval_id": int(approval.id), "user_id": int(target.id)},
+        )
+        await db.flush()
+
+
+def _mask_contact(value: str | None) -> str | None:
+    if not value:
+        return None
+    if "@" in value:
+        local, _, domain = value.partition("@")
+        return f"{local[:1]}***@{domain}"
+    return f"{value[:3]}****{value[-2:]}" if len(value) > 5 else "***"
+
+
+__all__ = ["AccessHandler"]

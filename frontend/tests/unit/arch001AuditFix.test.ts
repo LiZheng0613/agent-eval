@@ -96,12 +96,12 @@ test('P0-13：零项目时保持 loaded=true 并保留 domains；加载失败标
 })
 
 // ---------------------------------------------------------------- P0-14 ----
-test('P0-14：preserve_golden 复选框读取后端 target_case_tier，黄金集盲测屏蔽态有提示', () => {
-  const view = read('views/PromotionsView.vue')
-  assert.match(view, /detail\.target_case_tier === 'QA_GOLDEN'/)
-  assert.doesNotMatch(view, /\?\.case_tier === 'QA_GOLDEN'/)
-  assert.match(view, /detail\.target_snapshot_redacted/)
-  assert.match(view, /detail\.has_diff/)
+test('P0-14：preserve_golden 审阅开关与黄金集保护由统一审批详情抽屉承载', () => {
+  const view = read('views/components/ApprovalDetailDrawer.vue')
+  assert.match(view, /preserveGolden/)
+  assert.match(view, /detailJson\.action_type === 'UPDATE'/)
+  assert.match(view, /preserve_golden: preserveGolden\.value/)
+  assert.doesNotMatch(view, /v-html/)
   const types = read('types.ts')
   assert.match(types, /target_case_tier: CaseTier \| null/)
   assert.match(types, /target_snapshot_redacted: boolean/)

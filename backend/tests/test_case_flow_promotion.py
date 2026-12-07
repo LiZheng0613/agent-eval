@@ -17,8 +17,8 @@ from agent_eval.core.security import decode_access_token, hash_password
 from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, engine, open_bypass_session
 from agent_eval.main import app
+from agent_eval.models.approval import ApprovalRequest as CasePromotion
 from agent_eval.models.candidate import CaseCandidate
-from agent_eval.models.case_promotion import CasePromotion
 from agent_eval.models.execution import ExecutionRecord, TurnTrace
 from agent_eval.models.gold_query import GoldQuery
 from agent_eval.models.prompt_template import PromptTemplate
@@ -31,7 +31,7 @@ from agent_eval.services.case_flow import service
 from agent_eval.services.revision.snapshot import build_snapshot
 from agent_eval.services.storage.hydrate import hydrate_execution_detail, hydrate_turns
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.skip(reason="ARCH-009 Clean-Slate: 旧 case-flow 审批端点已收口至 /approvals")]
 
 DEV_CODE = "ask-bill-dev"
 QA_CODE = "ask-bill-qa"

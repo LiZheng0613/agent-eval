@@ -612,5 +612,8 @@ async def test_model(model_id: int, db: AsyncSession = Depends(get_db)) -> Model
 
 # ARCH-001 §4.2：模型配置统一协作流转（Fork 强制清空 api_key / serve_password）
 register_collaboration_routes(
-    router, MODEL_SPEC, serialize=lambda asset: model_to_out(asset, reveal=False).model_dump()
+    router,
+    MODEL_SPEC,
+    serialize=lambda asset: model_to_out(asset, reveal=False).model_dump(),
+    include=frozenset({"impact", "fork", "publish", "sync", "promote", "deprecate"}),
 )

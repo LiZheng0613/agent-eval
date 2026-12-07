@@ -24,36 +24,24 @@ from agent_eval.core.schedule_time import normalize_local
 from agent_eval.core.security import get_current_user
 from agent_eval.db.base import now
 from agent_eval.db.session import get_db
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.user import SysRole, SysUser
 from agent_eval.models.workspace import (
     AgentDomain,
     DomainMember,
     Project,
     ProjectInvite,
-    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
-    cancel_domain_registration,
-    cancel_join_request,
-    create_domain_registration,
     create_invite,
-    create_join_requests,
     invite_out,
-    join_request_out,
     list_domain_members,
-    list_domain_registrations,
     list_invites,
-    list_my_join_requests,
-    list_pending_join_requests,
-    pending_approvals_for_user,
     redeem_invite_code,
-    registration_out,
     remove_domain_member,
-    review_domain_registration,
-    review_join_request,
     revoke_invite,
     search_member_candidates,
     sync_tokens_after_membership_change,
@@ -889,22 +877,31 @@ async def directory(
     joined_domain_ids = {int(row.domain.id) for row in access.rows}
     pending_rows = (
         await db.execute(
-            select(ProjectJoinRequest).where(
-                ProjectJoinRequest.user_id == user.id, ProjectJoinRequest.status == "PENDING"
+            select(ApprovalRequest).where(
+                ApprovalRequest.requested_by_id == user.id,
+                ApprovalRequest.status == "PENDING",
+                ApprovalRequest.kind.in_(
+                    [
+                        "JOIN_PROJECT",
+                        "UPGRADE_PROJECT_ROLE",
+                        "JOIN_DOMAIN",
+                        "UPGRADE_DOMAIN_ROLE",
+                    ]
+                ),
             )
         )
     ).scalars().all()
-    # 仅按对应 target_type 标记待审状态：PROJECT 申请同样携带 domain_id，
+    # 仅按 target_scope 标记待审状态：PROJECT 申请同样携带 source_domain_id，
     # 不能让单个项目的申请把整个业务域标为 pending。
     pending_project_ids = {
-        int(r.project_id)
+        int(r.target_project_id)
         for r in pending_rows
-        if r.target_type == "PROJECT" and r.project_id is not None
+        if r.target_scope == "PROJECT" and r.target_project_id is not None
     }
     pending_domain_ids = {
-        int(r.domain_id)
+        int(r.target_domain_id)
         for r in pending_rows
-        if r.target_type == "DOMAIN" and r.domain_id is not None
+        if r.target_scope == "DOMAIN" and r.target_domain_id is not None
     }
     projects = (await db.execute(select(Project).where(Project.is_active.is_(True)).order_by(Project.id))).scalars().all()
     domains = (await db.execute(select(AgentDomain).where(AgentDomain.is_active.is_(True)).order_by(AgentDomain.id))).scalars().all()
@@ -1012,7 +1009,6 @@ async def _compute_domains_overview(
     user: CurrentUser,
 ) -> dict:
     """仅聚合当前用户有权访问的领域 / 项目：所有统计均带 ``project_id IN (<allowed_ids>)``。"""
-    from agent_eval.models.case_promotion import CasePromotion
     from agent_eval.models.execution import ExecutionRecord
     from agent_eval.models.task import BatchTask
     from agent_eval.models.test_case import TestCase
@@ -1055,9 +1051,13 @@ async def _compute_domains_overview(
     pending_target = dict(
         (
             await db.execute(
-                select(CasePromotion.target_project_id, func.count())
-                .where(CasePromotion.target_project_id.in_(allowed), CasePromotion.status == "PENDING_REVIEW")
-                .group_by(CasePromotion.target_project_id)
+                select(ApprovalRequest.target_project_id, func.count())
+                .where(
+                    ApprovalRequest.target_project_id.in_(allowed),
+                    ApprovalRequest.status == "PENDING",
+                    ApprovalRequest.kind.in_(["CASE_PROMOTION", "CASE_TRANSFER"]),
+                )
+                .group_by(ApprovalRequest.target_project_id)
             )
         ).all()
     )
@@ -1066,13 +1066,13 @@ async def _compute_domains_overview(
         dict(
             (
                 await db.execute(
-                    select(ProjectJoinRequest.domain_id, func.count())
+                    select(ApprovalRequest.target_domain_id, func.count())
                     .where(
-                        ProjectJoinRequest.domain_id.in_(domain_ids),
-                        ProjectJoinRequest.target_type == "DOMAIN",
-                        ProjectJoinRequest.status == "PENDING",
+                        ApprovalRequest.target_domain_id.in_(domain_ids),
+                        ApprovalRequest.target_scope == "DOMAIN",
+                        ApprovalRequest.status == "PENDING",
                     )
-                    .group_by(ProjectJoinRequest.domain_id)
+                    .group_by(ApprovalRequest.target_domain_id)
                 )
             ).all()
         )
@@ -1082,13 +1082,14 @@ async def _compute_domains_overview(
     pending_join_project = dict(
         (
             await db.execute(
-                select(ProjectJoinRequest.project_id, func.count())
+                select(ApprovalRequest.target_project_id, func.count())
                 .where(
-                    ProjectJoinRequest.project_id.in_(allowed),
-                    ProjectJoinRequest.target_type == "PROJECT",
-                    ProjectJoinRequest.status == "PENDING",
+                    ApprovalRequest.target_project_id.in_(allowed),
+                    ApprovalRequest.target_scope == "PROJECT",
+                    ApprovalRequest.status == "PENDING",
+                    ApprovalRequest.category == "ACCESS",
                 )
-                .group_by(ProjectJoinRequest.project_id)
+                .group_by(ApprovalRequest.target_project_id)
             )
         ).all()
     )
@@ -1135,14 +1136,6 @@ async def _compute_domains_overview(
         "pending_requests": sum(d["totals"]["pending_requests"] for d in domains.values()),
     }
     return {"domains": list(domains.values()), "totals": totals}
-
-
-@router.get("/approvals/pending", summary="聚合待我审批箱")
-async def approvals_pending(
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> dict:
-    return await pending_approvals_for_user(db, user)
 
 
 # ------------------------------ 业务域成员 ------------------------------ #
@@ -1248,96 +1241,6 @@ async def remove_domain_member_api(
     await read_cache.bump_epoch("d", domain_id)
     await read_cache.bump_epoch("overview", "global")
     return {"deleted": True}
-
-
-# ------------------------------ 加入 / 晋升申请 ------------------------------ #
-@router.post("/join-requests", status_code=201, summary="发起加入 / 角色晋升申请（支持多域批量拆单）", dependencies=[Depends(reject_non_global_token)])
-async def create_join_requests_api(
-    payload: JoinRequestCreate,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> dict:
-    if payload.target_type == "PROJECT" and payload.project_id is None:
-        raise ValidationError("项目申请必须指定 project_id")
-    if payload.target_type == "DOMAIN" and not (payload.domain_ids or payload.domain_id):
-        raise ValidationError("领域申请必须指定 domain_id 或 domain_ids")
-    created = await create_join_requests(
-        db,
-        user=user,
-        target_type=payload.target_type,
-        requested_role_id=payload.requested_role_id,
-        project_id=payload.project_id,
-        domain_id=payload.domain_id,
-        domain_ids=payload.domain_ids,
-        reason=payload.reason,
-    )
-    return {"created": [join_request_out(row) for row in created], "count": len(created)}
-
-
-@router.get("/join-requests/my", summary="我的申请记录", dependencies=[Depends(reject_non_global_token)])
-async def my_join_requests_api(
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> list[dict]:
-    return await list_my_join_requests(db, user)
-
-
-@router.delete("/join-requests/{request_id}", summary="撤销我的待审申请", dependencies=[Depends(reject_non_global_token)])
-async def cancel_join_request_api(
-    request_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> dict:
-    await cancel_join_request(db, request_id=request_id, user=user)
-    return {"cancelled": True}
-
-
-@router.get("/projects/{project_id}/join-requests", summary="项目待审入组 / 升级申请")
-async def project_join_requests_api(
-    project_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> list[dict]:
-    await _load_manageable_project(db, project_id, user, "project:members:manage")
-    return await list_pending_join_requests(db, target_type="PROJECT", project_id=project_id)
-
-
-@router.post("/join-requests/{request_id}/review", summary="审批入组 / 升级申请（项目或领域）", dependencies=[Depends(reject_non_global_token)])
-async def review_join_request_api(
-    request_id: int,
-    payload: JoinRequestReview,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> dict:
-    row = await review_join_request(
-        db,
-        request_id=request_id,
-        action=payload.action,
-        actor=user,
-        approved_role_id=payload.approved_role_id,
-        comment=payload.comment,
-    )
-    target_user_id = getattr(row, "user_id", None)
-    if target_user_id is not None:
-        await read_cache.bump_epoch("u", target_user_id)
-    target_domain_id = getattr(row, "domain_id", None)
-    if target_domain_id is not None:
-        await read_cache.bump_epoch("d", target_domain_id)
-    target_project_id = getattr(row, "project_id", None)
-    if target_project_id is not None:
-        await read_cache.bump_epoch("p", target_project_id)
-    await read_cache.bump_epoch("overview", "global")
-    return join_request_out(row)
-
-
-@router.get("/domains/{domain_id}/join-requests", summary="领域待审加入 / 晋升申请")
-async def domain_join_requests_api(
-    domain_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> list[dict]:
-    await _require_domain_permission(db, user, domain_id, "domain:members:manage")
-    return await list_pending_join_requests(db, target_type="DOMAIN", domain_id=domain_id)
 
 
 # ------------------------------ 邀请码 ------------------------------ #
@@ -1456,51 +1359,3 @@ async def redeem_invite_api(
         await read_cache.bump_epoch("p", result["project_id"])
     await read_cache.bump_epoch("overview", "global")
     return result
-
-
-# ------------------------------ 新业务域注册申请 ------------------------------ #
-@router.post("/domain-registrations", status_code=201, summary="提交新业务域注册申请", dependencies=[Depends(reject_non_global_token)])
-async def create_domain_registration_api(
-    payload: DomainRegistrationCreate,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> dict:
-    row = await create_domain_registration(
-        db, applicant=user, domain_code=payload.domain_code, domain_name=payload.domain_name,
-        description=payload.description, stages=list(payload.stages), reason=payload.reason,
-    )
-    return registration_out(row, {"applicant_username": user.username, "applicant_display_name": user.display_name})
-
-
-@router.get("/domain-registrations", summary="新业务域注册申请列表（本人；平台 domain:manage 可看全部）", dependencies=[Depends(reject_non_global_token)])
-async def list_domain_registrations_api(
-    status: str | None = Query(default=None),
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> list[dict]:
-    from agent_eval.core.authz import has_platform_permission
-
-    if has_platform_permission(user, "domain:manage"):
-        return await list_domain_registrations(db, status=status)
-    return await list_domain_registrations(db, status=status, applicant_id=user.id)
-
-
-@router.delete("/domain-registrations/{request_id}", summary="撤销我的新域注册申请", dependencies=[Depends(reject_non_global_token)])
-async def cancel_domain_registration_api(
-    request_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> dict:
-    await cancel_domain_registration(db, request_id=request_id, user=user)
-    return {"cancelled": True}
-
-
-@router.post("/domain-registrations/{request_id}/review", summary="审批新业务域注册（通过后原子建域）")
-async def review_domain_registration_api(
-    request_id: int,
-    payload: DomainRegistrationReview,
-    actor: CurrentUser = Depends(require_platform_permission("domain:manage")),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    row = await review_domain_registration(db, request_id=request_id, action=payload.action, actor=actor, comment=payload.comment)
-    return registration_out(row)

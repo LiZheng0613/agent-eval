@@ -45,6 +45,7 @@ from agent_eval.core.security import (
     verify_password_async,
 )
 from agent_eval.db.session import open_bypass_session
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import UserStatus
 from agent_eval.models.user import (
     SysAuditLog,
@@ -59,7 +60,6 @@ from agent_eval.models.workspace import (
     DomainMember,
     Project,
     ProjectInvite,
-    ProjectJoinRequest,
     ProjectMember,
 )
 from agent_eval.services.auth.seed import sync_auth_seed
@@ -463,6 +463,15 @@ async def get_user(db: AsyncSession, user_id: int) -> SysUser:
     return user
 
 
+def _mask_contact(value: str | None) -> str | None:
+    if not value:
+        return None
+    if "@" in value:
+        local, _, domain = value.partition("@")
+        return f"{local[:1]}***@{domain}"
+    return f"{value[:3]}****{value[-2:]}" if len(value) > 5 else "***"
+
+
 def normalized_registration_mode() -> str:
     from agent_eval.models.enums import RegistrationMode
 
@@ -529,6 +538,38 @@ async def register_user(
         await db.rollback()
         raise ConflictError("用户名已存在") from exc
     await db.execute(sys_user_role.insert().values(user_id=user.id, role_id=role.id))
+    approval_id: int | None = None
+    if pending:
+        # ARCH-009 §5.5：APPROVAL 模式无邀请码时同事务创建 USER_REGISTRATION 审批单。
+        # 注册请求无登录态（app.current_user_id 为空），审批单写入必须走短作用域 bypass，
+        # 退出后立即复位，不污染后续业务写入。
+        from agent_eval.db.session import temporary_bypass_rls
+
+        approval = ApprovalRequest(
+            kind="USER_REGISTRATION",
+            category="ACCESS",
+            status="PENDING",
+            target_scope="PLATFORM",
+            resource_type="sys_user",
+            resource_id=int(user.id),
+            resource_code=user.username,
+            title=f"新用户自助注册待审 · {user.username}"[:255],
+            summary=f"{user.display_name} 申请启用账号",
+            detail_json={
+                "username": user.username,
+                "display_name": user.display_name,
+                "email_masked": _mask_contact(user.email),
+                "phone_masked": _mask_contact(user.phone),
+            },
+            requested_by_id=int(user.id),
+            requested_by_name=user.username,
+            dedupe_key=f"USER_REG:{int(user.id)}",
+            expires_at=None,
+        )
+        async with temporary_bypass_rls(db):
+            db.add(approval)
+            await db.flush()
+        approval_id = int(approval.id)
     joined: dict[str, Any] | None = None
     if code:
         # 同事务原子入组：任何核销失败（无效 / 过期 / 吊销 / 超发）都回滚账号创建
@@ -553,6 +594,31 @@ async def register_user(
     )
     await db.commit()
     await read_cache.bump_epoch("u", user.id)
+    if pending and approval_id is not None:
+        try:
+            from agent_eval.services.notifications.emitter import (
+                emit_notification_event,
+            )
+
+            await emit_notification_event(
+                "approval.user_registration_requested",
+                actor_user_id=int(user.id),
+                actor_username=user.username,
+                resource_type="approval_request",
+                resource_id=approval_id,
+                title="新用户自助注册待审",
+                message=f"{user.username} 提交自助注册，等待平台管理员审批",
+                payload={
+                    "approval_id": approval_id,
+                    "kind": "USER_REGISTRATION",
+                    "status": "PENDING",
+                    "resource_type": "sys_user",
+                    "resource_id": int(user.id),
+                    "deep_link": f"/approvals?id={approval_id}",
+                },
+            )
+        except Exception:  # pragma: no cover - 通知永不阻断注册
+            pass
     return user, [role], pending
 
 
@@ -1759,9 +1825,15 @@ async def role_reference_summary(db: AsyncSession, role_id: int) -> dict[str, in
     ).scalar_one()
     pending_requests = (
         await db.execute(
-            select(func.count()).select_from(ProjectJoinRequest).where(
-                ProjectJoinRequest.requested_role_id == role_id,
-                ProjectJoinRequest.status == "PENDING",
+            select(func.count()).select_from(ApprovalRequest).where(
+                ApprovalRequest.status == "PENDING",
+                ApprovalRequest.category == "ACCESS",
+                or_(
+                    ApprovalRequest.detail_json["requested_role_id"].as_integer()
+                    == role_id,
+                    ApprovalRequest.detail_json["approved_role_id"].as_integer()
+                    == role_id,
+                ),
             )
         )
     ).scalar_one()

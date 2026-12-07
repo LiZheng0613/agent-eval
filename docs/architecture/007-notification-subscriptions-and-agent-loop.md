@@ -5,6 +5,7 @@ status: Proposed
 version: 1.0.0
 created: 2026-12-06
 updated: 2026-12-06
+superseded_by: docs/architecture/009-unified-approval-and-asset-governance.md
 scope: Backend / Frontend / Notifications / WebSocket / Webhook & SPI Plugins / Personal Center / MCP Loop Closure / Security
 ---
 
