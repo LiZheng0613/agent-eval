@@ -140,7 +140,7 @@ cp deploy/.env.docker.example .env.docker
 docker compose -f docker-compose.yml -f deploy/compose/docker-compose.demo.yml up -d
 ```
 
-启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大业务域 × 6 个项目**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`GUIDE-005`](docs/guides/005-demo-dataset.md)。
+启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大业务域 × 6 个项目**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`08 · 演示数据集与内置 Mock 走查指南`](docs/08-demo-dataset-and-mock.md)。
 
 ### 方式二：本机源码开发启动（Windows / Linux / macOS）
 
@@ -190,8 +190,7 @@ cd ../frontend && npm run typecheck && npm run build
 
 ## 生产部署
 
-- **容器化蓝绿发布（推荐）**：内置多阶段非 root 镜像、只读根文件系统加固层、外部托管 PG/Redis 叠加层、内网离线镜像打包与 `release.sh` 零停机蓝绿发布/回滚脚本，详见 [`GUIDE-003：容器化发布方案与运维指南`](docs/guides/003-container-release.md)。
-- **单机无 Docker 部署**：提供 Linux `systemd` + Nginx 备选方案，详见 [`GUIDE-004：单机部署指南`](docs/guides/004-standalone-deployment.md)。
+- **容器化蓝绿发布与单机 K8s（推荐）**：内置多阶段非 root 镜像、只读根文件系统加固层、外部托管 PG/Redis 叠加层、内网离线镜像打包、`release.sh` 零停机蓝绿发布/回滚脚本及 `deploy/k8s/base/` 单机 Kustomize 清单；同时提供无 Docker Linux `systemd + Nginx` 备选方案，统一详见 [`07 · 容器化部署、单机 K8s 与生产运维指南`](docs/07-deployment-and-operations.md)。
 
 ### 并发治理与容量参数速查
 
@@ -213,7 +212,7 @@ cd ../frontend && npm run typecheck && npm run build
 | `ENVIRONMENT_CONCURRENCY_LIMIT` | `10` | 历史环境行的兜底并发上限（新环境以 `max_concurrency` 为准） |
 | `SLOT_LOSS_POLICY` | `WARN` | 并发槽位连续丢失策略：`WARN` 观察或 `YIELD` 取消并让回 `QUEUED` |
 
-> 容量红线：`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`；完整说明见 [`GUIDE-003`](docs/guides/003-container-release.md)。
+> 容量红线：`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`；完整说明见 [`05 · 执行引擎、并发治理、多租户读缓存与数据保留`](docs/05-execution-engine-concurrency-and-retention.md) 与 [`07 · 容器化部署、单机 K8s 与生产运维指南`](docs/07-deployment-and-operations.md)。
 
 ---
 
@@ -230,27 +229,22 @@ agent-eval/
 ├── backend/       # FastAPI API、独立 Worker/Cron、执行与判分引擎、PG RLS、MCP 服务端与内置 Mock
 ├── frontend/      # Vue 3 + TS 多租户 SPA、调试工作台、Trace 诊断、流转中心与权限管理
 ├── deploy/        # 生产/外部库/演示 Compose、单机 K8s Kustomize 清单、Nginx TLS/蓝绿配置与发布脚本
-└── docs/          # 规范化文档中心（架构设计 / 实践指南 / 格式契约）
+└── docs/          # 特性功能聚合文档中心（8 篇权威特性文档）
 ```
 
 ---
 
 ## 文档中心
 
-完整导航与文档编写规范见 [`docs/README.md`](docs/README.md)：
+完整导航与文档维护红线见 [`docs/README.md`](docs/README.md)：
 
-| 分类 | 文档 | 核心内容 |
-| :--- | :--- | :--- |
-| **架构设计** | [`ARCH-001`](docs/architecture/001-rbac-asset-governance-and-onboarding.md) | 三层 RBAC、全平台 8 类资产协作流转、数据可见性治理、自助入驻与 MCP 令牌体系 |
-| **架构设计** | [`ARCH-002`](docs/architecture/002-multi-tenant-and-container-architecture.md) | PostgreSQL 事务级 RLS、35 表分层矩阵、Trace 物理分治与五类进程蓝绿发布 |
-| **架构设计** | [`ARCH-003`](docs/architecture/003-mcp-integration.md) | MCP Streamable HTTP 协议、三类用户绑定令牌鉴权与 35 Tools / 9 Resources / 5 Prompts |
-| **架构设计** | [`ARCH-004`](docs/architecture/004-data-retention-and-cleanup.md) | Trace（14 天）、执行/任务（30 天）与个人环境归档的保留策略与异步清理 |
-| **架构设计** | [`ARCH-005`](docs/architecture/005-stack-modernization-caching-and-worker-resilience.md) | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8）、多租户读缓存、多 Worker 加固与云原生 K8s 高可用（S3 / PgBouncer / KEDA） |
-| **架构设计** | [`ARCH-006`](docs/architecture/006-auth-pipeline-and-telemetry-extensibility.md) | 多步前置鉴权链、双向 Cookie、外部 Telemetry 底座可插拔扩展与两阶段同步/异步回填 |
-| **架构设计** | [`ARCH-007`](docs/architecture/007-notification-subscriptions-and-agent-loop.md) | 通知订阅中心、可插拔消息通道 SPI、实时 WebSocket 补偿与 Agent 闭环 |
-| **架构设计** | [`ARCH-008`](docs/architecture/008-concurrency-governance-and-capacity.md) | 环境/Provider 并发上限、跨项目+跨环境公平抢占、Worker 容量按 cgroup 自动推导、批量续租与 Trace 写盘限流 |
-| **实践指南** | [`GUIDE-001`](docs/guides/001-agent-integration.md) · [`GUIDE-002`](docs/guides/002-answer-contract-operations.md) | 真实 Agent 报文对接指南（Basic / mTLS / 前置钩子）· 答案契约四道闸门操作手册 |
-| **部署演示** | [`GUIDE-003`](docs/guides/003-container-release.md) · [`GUIDE-004`](docs/guides/004-standalone-deployment.md) · [`GUIDE-005`](docs/guides/005-demo-dataset.md) | 容器化蓝绿发布与运维 · 单机部署备选方案 · 电信计费问账演示数据集与 Mock 口径 |
-| **格式契约** | [`REF-001`](docs/reference/001-case-json-format.md) · [`REF-002`](docs/reference/002-response-extraction.md) · [`REF-003`](docs/reference/003-template-expression-syntax.md) · [`REF-004`](docs/reference/004-case-trace-data-contract.md) | 用例 JSON 格式规范 · 条件响应提取规范 · Jinja2 模板语法 · Trace 数据契约 |
-
-> **ARCH-008 并发治理简述**：环境与外部 Telemetry 底座各自持有 `max_concurrency` 上限；Worker 抢占按「项目 → 环境」双层轮询，既保证跨项目公平，也避免单环境队头阻塞。Worker 容量默认按容器 cgroup 内存与文件句柄自动推导并以 `WORKER_MAX_CONCURRENCY` 硬封顶，无 cgroup 时回退 `WORKER_FALLBACK_CONCURRENCY`；在途用例通过进程级批量续租（`CASE_LEASE_RENEW_SECONDS`）与去重控制位轮询收口，Trace 写盘由 `TRACE_WRITE_CONCURRENCY` 限流，避免线程池与低连接池互相拖死。
+| 编号 | 特性聚合文档 | 核心内容 |
+| :-: | :--- | :--- |
+| **01** | [`01-rbac-multi-tenant-and-security.md`](docs/01-rbac-multi-tenant-and-security.md) | 39 表五层隔离、70 项权限 × 11 内置角色三层 RBAC、PostgreSQL `FORCE RLS`、自助入驻、三类用户绑定令牌与字段级密钥安全 |
+| **02** | [`02-unified-approval-and-asset-governance.md`](docs/02-unified-approval-and-asset-governance.md) | 8 类资产协作边界（裁撤 `DataSource` 伪发布）、唯一审批表 `approval_request`（11 类 × 8 状态）、`/api/v1/approvals`、`/approvals` 与 `manage_approvals` MCP |
+| **03** | [`03-agent-integration-and-telemetry.md`](docs/03-agent-integration-and-telemetry.md) | 执行环境协议、多步前置鉴权链（`pre_hooks[]`）与执行隔离 `CookieJar`、Jinja2 沙箱模板、条件响应提取器、外部 `TelemetryProvider` 两阶段回填与 SPI |
+| **04** | [`04-case-grading-and-trace-contract.md`](docs/04-case-grading-and-trace-contract.md) | 用例 JSON 导入导出规范（v1）、4 维评分 vs 答案契约四道闸门操作手册、单笔执行详情与多轮 Trace 数据契约 |
+| **05** | [`05-execution-engine-concurrency-and-retention.md`](docs/05-execution-engine-concurrency-and-retention.md) | 四维并发治理与防队头阻塞抢占、Worker cgroup 自适配容量、控制面减负与故障接管、Valkey Epoch 读缓存、Trace 冷热分治与异步保留清理 |
+| **06** | [`06-notifications-and-mcp-integration.md`](docs/06-notifications-and-mcp-integration.md) | 通知订阅中心（24 规范事件、User RLS、WebSocket、`GENERIC_WEBHOOK` 与 SPI）及 MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts、`confirm_token`、客户端配置） |
+| **07** | [`07-deployment-and-operations.md`](docs/07-deployment-and-operations.md) | 生产技术栈基线（PG 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8）、容器化蓝绿发布、单机 K8s、Linux systemd、统一日志与参数速查 |
+| **08** | [`08-demo-dataset-and-mock.md`](docs/08-demo-dataset-and-mock.md) | 三业务域 × 六项目演示数据集、账号矩阵、内置 3 套 Mock、走查路线与一键重置命令 |
