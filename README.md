@@ -140,7 +140,7 @@ cp deploy/.env.docker.example .env.docker
 docker compose -f docker-compose.yml -f deploy/compose/docker-compose.demo.yml up -d
 ```
 
-启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大业务域 × 6 个项目**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`08 · 演示数据集与内置 Mock 走查指南`](docs/08-demo-dataset-and-mock.md)。
+启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大业务域 × 6 个项目**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`11 · 演示数据集与内置 Mock 走查指南`](docs/guides/11-demo-dataset.md)。
 
 ### 方式二：本机源码开发启动（Windows / Linux / macOS）
 
@@ -190,7 +190,8 @@ cd ../frontend && npm run typecheck && npm run build
 
 ## 生产部署
 
-- **容器化蓝绿发布与单机 K8s（推荐）**：内置多阶段非 root 镜像、只读根文件系统加固层、外部托管 PG/Redis 叠加层、内网离线镜像打包、`release.sh` 零停机蓝绿发布/回滚脚本及 `deploy/k8s/base/` 单机 Kustomize 清单；同时提供无 Docker Linux `systemd + Nginx` 备选方案，统一详见 [`07 · 容器化部署、单机 K8s 与生产运维指南`](docs/07-deployment-and-operations.md)。
+- **容器化蓝绿发布与单机 K8s（推荐）**：内置多阶段非 root 镜像、只读根文件系统加固层、外部托管 PG/Redis 叠加层、内网离线镜像打包、`release.sh` 零停机蓝绿发布/回滚脚本及 `deploy/k8s/base/` 单机 Kustomize 清单，详见 [`09 · 容器化发布方案与运维指南`](docs/guides/09-container-release.md)。
+- **单机无 Docker 部署**：提供 Linux `systemd` + Nginx 备选方案，详见 [`10 · 单机部署指南`](docs/guides/10-standalone-deployment.md)；整体架构与运维容量基线见 [`07 · 部署架构与运维基线`](docs/architecture/07-deployment-and-operations.md)。
 
 ### 并发治理与容量参数速查
 
@@ -212,7 +213,7 @@ cd ../frontend && npm run typecheck && npm run build
 | `ENVIRONMENT_CONCURRENCY_LIMIT` | `10` | 历史环境行的兜底并发上限（新环境以 `max_concurrency` 为准） |
 | `SLOT_LOSS_POLICY` | `WARN` | 并发槽位连续丢失策略：`WARN` 观察或 `YIELD` 取消并让回 `QUEUED` |
 
-> 容量红线：`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`；完整说明见 [`05 · 执行引擎、并发治理、多租户读缓存与数据保留`](docs/05-execution-engine-concurrency-and-retention.md) 与 [`07 · 容器化部署、单机 K8s 与生产运维指南`](docs/07-deployment-and-operations.md)。
+> 容量红线：`TRACE_WRITE_CONCURRENCY` 必须小于 Worker 连接池预算（`POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW`），`stop_grace_period` 必须大于 `CASE_HARD_TIMEOUT_SECONDS`；完整说明见 [`05 · 执行引擎、并发治理与数据保留`](docs/architecture/05-execution-engine-concurrency-and-retention.md) 与 [`09 · 容器化发布方案与运维指南`](docs/guides/09-container-release.md)。
 
 ---
 
@@ -229,22 +230,24 @@ agent-eval/
 ├── backend/       # FastAPI API、独立 Worker/Cron、执行与判分引擎、PG RLS、MCP 服务端与内置 Mock
 ├── frontend/      # Vue 3 + TS 多租户 SPA、调试工作台、Trace 诊断、流转中心与权限管理
 ├── deploy/        # 生产/外部库/演示 Compose、单机 K8s Kustomize 清单、Nginx TLS/蓝绿配置与发布脚本
-└── docs/          # 特性功能聚合文档中心（8 篇权威特性文档）
+└── docs/          # 双分类文档中心（系统特性与架构设计 architecture/ + 操作指导与接入参考 guides/）
 ```
 
 ---
 
 ## 文档中心
 
-完整导航与文档维护红线见 [`docs/README.md`](docs/README.md)：
+完整导航见 [`docs/README.md`](docs/README.md)：
 
-| 编号 | 特性聚合文档 | 核心内容 |
-| :-: | :--- | :--- |
-| **01** | [`01-rbac-multi-tenant-and-security.md`](docs/01-rbac-multi-tenant-and-security.md) | 39 表五层隔离、70 项权限 × 11 内置角色三层 RBAC、PostgreSQL `FORCE RLS`、自助入驻、三类用户绑定令牌与字段级密钥安全 |
-| **02** | [`02-unified-approval-and-asset-governance.md`](docs/02-unified-approval-and-asset-governance.md) | 8 类资产协作边界（裁撤 `DataSource` 伪发布）、唯一审批表 `approval_request`（11 类 × 8 状态）、`/api/v1/approvals`、`/approvals` 与 `manage_approvals` MCP |
-| **03** | [`03-agent-integration-and-telemetry.md`](docs/03-agent-integration-and-telemetry.md) | 执行环境协议、多步前置鉴权链（`pre_hooks[]`）与执行隔离 `CookieJar`、Jinja2 沙箱模板、条件响应提取器、外部 `TelemetryProvider` 两阶段回填与 SPI |
-| **04** | [`04-case-grading-and-trace-contract.md`](docs/04-case-grading-and-trace-contract.md) | 用例 JSON 导入导出规范（v1）、4 维评分 vs 答案契约四道闸门操作手册、单笔执行详情与多轮 Trace 数据契约 |
-| **05** | [`05-execution-engine-concurrency-and-retention.md`](docs/05-execution-engine-concurrency-and-retention.md) | 四维并发治理与防队头阻塞抢占、Worker cgroup 自适配容量、控制面减负与故障接管、Valkey Epoch 读缓存、Trace 冷热分治与异步保留清理 |
-| **06** | [`06-notifications-and-mcp-integration.md`](docs/06-notifications-and-mcp-integration.md) | 通知订阅中心（24 规范事件、User RLS、WebSocket、`GENERIC_WEBHOOK` 与 SPI）及 MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts、`confirm_token`、客户端配置） |
-| **07** | [`07-deployment-and-operations.md`](docs/07-deployment-and-operations.md) | 生产技术栈基线（PG 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8）、容器化蓝绿发布、单机 K8s、Linux systemd、统一日志与参数速查 |
-| **08** | [`08-demo-dataset-and-mock.md`](docs/08-demo-dataset-and-mock.md) | 三业务域 × 六项目演示数据集、账号矩阵、内置 3 套 Mock、走查路线与一键重置命令 |
+| 分类 | 文档 | 核心内容 |
+| :--- | :--- | :--- |
+| **系统与架构** | [`01-rbac-multi-tenant-and-security.md`](docs/architecture/01-rbac-multi-tenant-and-security.md) | 39 表五层隔离、70 项权限 × 11 内置角色三层 RBAC、PostgreSQL `FORCE RLS`、自助入驻与三类用户绑定令牌 |
+| **系统与架构** | [`02-unified-approval-and-asset-governance.md`](docs/architecture/02-unified-approval-and-asset-governance.md) | 8 类资产协作边界（裁撤 `DataSource` 伪发布）、唯一审批表 `approval_request`（11 类 × 8 状态）、`/api/v1/approvals` 与 `manage_approvals` |
+| **系统与架构** | [`03-agent-integration-and-telemetry.md`](docs/architecture/03-agent-integration-and-telemetry.md) | 执行环境协议、多步前置鉴权链（`pre_hooks[]`）与 `CookieJar`、Jinja2 模板、提取器与外部 `TelemetryProvider` 异步回填架构 |
+| **系统与架构** | [`04-case-grading-and-trace-contract.md`](docs/architecture/04-case-grading-and-trace-contract.md) | 用例 Excel 导入导出规范、4 维评分 vs 答案契约四道闸门、单笔执行详情与多轮 Trace 架构 |
+| **系统与架构** | [`05-execution-engine-concurrency-and-retention.md`](docs/architecture/05-execution-engine-concurrency-and-retention.md) | 四维并发治理与抢占、Worker cgroup 容量、故障接管与控制面减负、Valkey Epoch 读缓存与保留清理 |
+| **系统与架构** | [`06-notifications-and-mcp-integration.md`](docs/architecture/06-notifications-and-mcp-integration.md) | 通知订阅中心（24 规范事件、User RLS、WS、`GENERIC_WEBHOOK` 与 SPI）与 MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts） |
+| **系统与架构** | [`07-deployment-and-operations.md`](docs/architecture/07-deployment-and-operations.md) | 生产技术栈基线（PG 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8）、容器拓扑、蓝绿发布与运维基线 |
+| **对接与语法** | [`01-agent-integration.md`](docs/guides/01-agent-integration.md) · [`02-telemetry-provider-custom.md`](docs/guides/02-telemetry-provider-custom.md) · [`03-response-extraction.md`](docs/guides/03-response-extraction.md) · [`04-template-expression-syntax.md`](docs/guides/04-template-expression-syntax.md) | Agent 真实报文对接（Basic / mTLS / `pre_hooks[]`）· Telemetry SPI 定制 · 条件响应提取器语法 · Jinja2 沙箱模板语法 |
+| **操作与集成** | [`05-answer-contract-operations.md`](docs/guides/05-answer-contract-operations.md) · [`06-case-trace-data-contract.md`](docs/guides/06-case-trace-data-contract.md) · [`07-notification-channel-custom.md`](docs/guides/07-notification-channel-custom.md) · [`08-mcp-setup-and-subscription.md`](docs/guides/08-mcp-setup-and-subscription.md) | 答案契约判分操作手册 · Trace 数据展示契约 · 通知通道 SPI 定制 · MCP 接入与订阅实战指南 |
+| **部署与演示** | [`09-container-release.md`](docs/guides/09-container-release.md) · [`10-standalone-deployment.md`](docs/guides/10-standalone-deployment.md) · [`11-demo-dataset.md`](docs/guides/11-demo-dataset.md) | 容器化蓝绿发布与单机 K8s · 单机 `systemd` 部署方案 · 演示数据集与内置 Mock 走查指南 |

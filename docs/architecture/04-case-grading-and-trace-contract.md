@@ -1,80 +1,66 @@
 ---
 doc_id: FEATURE-04
-title: 用例格式、答案契约判分与执行 Trace 数据契约
+title: 用例 Excel 格式、答案契约判分与执行 Trace 数据契约
 status: Accepted
-version: 2.0.0
+version: 3.0.0
 updated: 2026-12-07
-scope: TestCase / JSON Import-Export / Answer Contract Grading / Trace Data Contract
+scope: TestCase / Excel Import-Export / Answer Contract Grading / Trace Data Contract
 ---
 
 # 04 · 用例格式、答案契约判分与执行 Trace 数据契约
 
-本文档整合平台 **用例 JSON 导入导出格式规范（v1）、双轨判分机制（4 维评分 vs 答案契约四道闸门）操作手册、以及单笔执行详情页 Trace 数据展示契约**。
+本文档整合平台 **用例 Excel 导入导出格式、双轨判分机制（4 维评分 vs 答案契约四道闸门）操作手册、以及单笔执行详情页 Trace 数据展示契约**。
 
 ---
 
-## 1. 用例 JSON 导入导出规范（`schema_version = 1`）
+## 1. 用例 Excel 导入导出规范
 
-相关实现：`backend/agent_eval/services/io/case_json.py`、`api/v1/cases.py`。所有环境、Prompt 模板、裁判模型一律导出**业务编码**（不导出数据库自增 `id`），确保跨项目/跨环境可移植与 Git 可比。
+相关实现：`backend/agent_eval/services/io/excel.py`（工作表读写）、`backend/agent_eval/services/io/case_import.py`（字段规整与引用解析）、`api/v1/cases.py`。用例资产统一使用 Excel（`.xlsx` / `.xlsm`）导入导出，不再提供 JSON 文件格式；所有环境、Prompt 模板、裁判模型一律写**业务编码**（不导出数据库自增 `id`），确保跨项目/跨环境可移植。
 
-### 1.1 标准文件信封
+### 1.1 标准工作表结构
+
+- 工作表名：`测试用例`；首行为表头，之后每行一条用例，空行自动忽略。
+- 表头使用中文字段名（也兼容直接写英文键名），列顺序不敏感，但必须包含「用例编号」与「用例类型(SINGLE/STATIC_MULTI/DYNAMIC_MULTI)」。
+- 单次导入上限 5000 行、文件 ≤ 20MB；解析前校验解压体积与压缩比，阻断 ZIP Bomb。
+- 单元格超长会截断到 32000 字符；含公式注入风险的文本会自动加 `'` 前缀，导出后仍按原文导入。
+
+导出列完整清单：
+
+| 分组 | 列（表头） |
+| :--- | :--- |
+| **标识与归类** | 用例编号、用例名称、用例描述、用例类型(SINGLE/STATIC_MULTI/DYNAMIC_MULTI)、用例状态(ACTIVE/DISABLED/DRAFT)、优先级、业务域标签(逗号分隔)、用例负责人、审核状态、风险等级(LOW/HIGH)、数据集版本、去重指纹 |
+| **执行配置** | 环境编码、请求变量(JSON)、固定输入、预期口径/数值、规则校验配置(JSON)、多轮话术(JSON)、会话级预期(JSON)、单轮失败中断(TRUE/FALSE)、测试目标、首轮破冰、用户画像、隐藏信息(JSON)、最大轮次、终止条件(JSON) |
+| **模板与模型** | 模拟器模板编码、模拟器策略(LATEST/PINNED)、模拟器版本、裁判模板编码、裁判策略(LATEST/PINNED)、裁判版本、Prompt 覆写(JSON)、裁判模型编码(逗号分隔)、裁决策略(AVG/VETO)、通过分数线 |
+| **答案契约** | 判分方式(LEGACY/ANSWER_CONTRACT)、输入形态、冻结时间(账期/日期)、数据快照标识、答案包络(JSON)、响应契约(JSON)、取数计划(JSON) |
+
+标有 `(JSON)` 的列在单元格里存放 JSON 文本，例如「答案包络(JSON)」：
 
 ```json
 {
-  "schema": "agent-eval/cases",
-  "schema_version": 1,
-  "exported_at": "2026-12-07T10:00:00",
-  "exported_by": "admin",
-  "case_count": 1,
-  "filters": { "case_type": null, "ids": [12] },
-  "items": [
+  "must": [
     {
-      "code": "DEMO-CONTRACT-001",
-      "name": "账单总额（契约）",
-      "case_type": "SINGLE",
-      "status": "ACTIVE",
-      "priority": "P0",
-      "tags": ["答案契约", "账单"],
-      "environment_code": "QA-MOCK-JSON",
-      "query": "帮我查一下 13800138000 最近一期账单总额是多少？",
-      "request_variables": { "userid": "13800138000", "custid": "C0001" },
-      "grading_mode": "ANSWER_CONTRACT",
-      "input_type": "CLEAR",
-      "as_of": "2026-10",
-      "snapshot_id": "SNAP-2026-10",
-      "answer_envelope": {
-        "must": [
-          {
-            "id": "amount", "kind": "scalar", "label": "账单总额",
-            "value": 268.5, "unit": "CNY", "tolerance": 0.01,
-            "aliases": ["total_amount", "本期应缴"], "require_name": true,
-            "verification_status": "VERIFIED", "evidence_ref": "bill:2026-10:13800138000"
-          }
-        ],
-        "may": [],
-        "must_not": [{ "id": "banned", "kind": "text", "value": "系统错误" }],
-        "extras_policy": "lenient"
-      },
-      "plan_spec": { "required_capabilities": ["bill_current"], "max_tool_calls": 3 },
-      "risk_level": "LOW",
-      "owner": "qa-team",
-      "review_status": "NOT_REQUIRED",
-      "dataset_version": "v1"
+      "id": "amount", "kind": "scalar", "label": "账单总额",
+      "value": 268.5, "unit": "CNY", "tolerance": 0.01,
+      "aliases": ["total_amount", "本期应缴"], "require_name": true,
+      "verification_status": "VERIFIED", "evidence_ref": "bill:2026-10:13800138000"
     }
-  ]
+  ],
+  "may": [],
+  "must_not": [{ "id": "banned", "kind": "text", "value": "系统错误" }],
+  "extras_policy": "lenient"
 }
 ```
 
-### 1.2 核心字段与导入语义
+### 1.2 单元格解析语义
 
-| 分组 | 关键字段 | 规则说明 |
+| 分组 | 关键列 | 规则说明 |
 | :--- | :--- | :--- |
-| **标识与归类** | `code`（唯一，≤64）、`name`、`case_type`（`SINGLE`\|`STATIC_MULTI`\|`DYNAMIC_MULTI`）、`status`（`ACTIVE`\|`DISABLED`\|`DRAFT`）、`priority`、`tags`、`owner`、`risk_level`（`LOW`\|`HIGH`） | 契约模式下 `HIGH` 自动进入待评审；只读字段（`id`/`current_version`/`created_at` 等）导入时忽略 |
-| **执行配置** | `environment_code`、`query`、`expected_answer`、`expected_rules`、`turns`、`session_expected`、`fail_fast`、`user_goal`、`initial_query`、`persona_description`、`hidden_context`、`max_turns`（1–20）、`terminate_conditions`、`request_variables` | `request_variables` 总量上限 16KB，键名需匹配 `[A-Za-z_][A-Za-z0-9_]*` 且禁用运行时保留字；数字统一按原文保存为字符串防精度丢失；会话模式跟随环境不放用例 |
-| **模板与模型** | `simulator_template_code` / `judge_template_code`（含 `strategy: LATEST\|PINNED` 与 `version`）、`prompt_overrides`、`judge_model_codes`、`judge_strategy`（`AVG`\|`VETO`）、`pass_threshold` | 按当前项目 L2 作用域（`STAGE > DOMAIN > PLATFORM`）解析编码 |
-| **答案契约** | `grading_mode`（`LEGACY`\|`ANSWER_CONTRACT`）、`input_type`、`as_of`、`snapshot_id`、`answer_envelope`、`response_contract`、`plan_spec` | 非 `CLEAR` 输入必填 `response_contract`（`allowed` ≥2 项且不含 `answer`）；跨环境保留「已取证」需一并带上 `verification_status` / `evidence_ref` |
+| **标识与归类** | `用例编号`（唯一，≤64）、`用例名称`、`用例类型`、`用例状态`、`优先级`、`业务域标签(逗号分隔)`、`用例负责人`、`风险等级` | 契约模式下 `HIGH` 自动进入待评审；只读字段（`id`/`current_version`/`created_at` 等）不会出现在导出列中，即使手工写入也会被忽略 |
+| **执行配置** | `环境编码`、`固定输入`、`预期口径/数值`、`规则校验配置(JSON)`、`多轮话术(JSON)`、`会话级预期(JSON)`、`单轮失败中断(TRUE/FALSE)`、`最大轮次`（1–20）、`请求变量(JSON)` | 请求变量总量上限 16KB，键名需匹配 `[A-Za-z_][A-Za-z0-9_]*` 且禁用运行时保留字；数字统一按原文保存为字符串防精度丢失；会话模式跟随环境不放用例 |
+| **模板与模型** | `模拟器模板编码` / `裁判模板编码`（含策略 `LATEST\|PINNED` 与版本）、`Prompt 覆写(JSON)`、`裁判模型编码(逗号分隔)`、`裁决策略`、`通过分数线` | 按当前项目 L2 作用域（`STAGE > DOMAIN > PLATFORM`）解析编码；编码不存在会逐行报错，不静默置空 |
+| **答案契约** | `判分方式`、`输入形态`、`冻结时间(账期/日期)`、`数据快照标识`、`答案包络(JSON)`、`响应契约(JSON)`、`取数计划(JSON)` | 非 `CLEAR` 输入必填 `响应契约(JSON)`（`allowed` ≥2 项且不含 `answer`）；跨环境保留「已取证」需一并带上 `verification_status` / `evidence_ref` |
 
-- **导入 dry-run 与冲突策略**：导入前先执行 `dry_run=true` 预览新增/更新/跳过/报错明细；支持按 `code` 冲突策略选择 `skip` / `overwrite` / `fail`；兼容旧版扁平数组与单对象输入。
+- **导入失败策略**：导入前先执行 `dry_run=true` 预览新增/更新/跳过/报错明细；支持按 `用例编号` 冲突策略选择 `upsert`（覆盖）/ `skip`（跳过）/ `error`（报错）。仅接受 `.xlsx` / `.xlsm` 文件。
 
 ---
 
