@@ -905,7 +905,12 @@ async def test_registration_open_mode_binds_only_platform_member(trusted_proxy, 
         body = resp.json()
         assert body["status"] == "ACTIVE" and body["access_token"]
         assert [r for r in body["user"]["roles"]] == ["PLATFORM_MEMBER"]
-        assert body["user"]["permissions"] == []
+        # AUDIT-036：注册响应返回 PLATFORM_MEMBER 的真实权限画像（与 /auth/me 同口径），
+        # 前端首会话不再按空权限集运行
+        assert body["user"]["permissions"] == [
+            "notification:read",
+            "notification:subscribe_self",
+        ]
         # 新账号可用返回的 JWT 登录，仅具备通知自服务权限，不具备任何平台管理权限
         headers = {"Authorization": f"Bearer {body['access_token']}"}
         me = await client.get("/auth/me", headers=headers)

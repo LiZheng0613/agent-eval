@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agent_eval.core.context import (
@@ -154,11 +155,44 @@ def confirmation_error(*, summary: str) -> BackendError:
     )
 
 
+async def ensure_confirmed(
+    *,
+    tool_name: str,
+    action: str,
+    params: Any,
+    confirm_token: str | None,
+    preview_factory: Callable[[], Awaitable[Any]],
+    summary: str,
+    hints: list[str] | None = None,
+    web_url: str | None = None,
+) -> McpToolResult | None:
+    """AUDIT-031：两阶段确认的统一入口。
+
+    返回 ``None`` 表示 ``confirm_token`` 有效且指纹一致，调用方可继续执行破坏性动作；
+    否则返回「需要二次确认」的结果（预览 + 新签发的 token），本次绝不落库修改。
+    """
+    if await consume_confirm_token(
+        confirm_token, tool_name=tool_name, action=action, params=params
+    ):
+        return None
+    preview = await preview_factory()
+    return await issue_confirm_token(
+        tool_name=tool_name,
+        action=action,
+        params=params,
+        preview=preview,
+        summary=summary,
+        hints=hints,
+        web_url=web_url,
+    )
+
+
 __all__ = [
     "CONFIRM_TTL_SECONDS",
     "confirm_fingerprint",
     "confirmation_error",
     "consume_confirm_token",
+    "ensure_confirmed",
     "invalid_confirm_result",
     "issue_confirm_token",
 ]

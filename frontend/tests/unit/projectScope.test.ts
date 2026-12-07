@@ -101,3 +101,16 @@ test('平台审计与无项目运维路由：PLATFORM_AUDITOR 与仅持平台运
     assert.doesNotMatch(src, /telemetry_provider:read/)
   }
 })
+
+test('AUDIT-032：零项目平台运维角色即使传入 workspace store 也落到 /admin/ops，有项目才落到 /ops', () => {
+  // 生产调用方（LoginView / ForbiddenView）总是传入 workspace store 对象；
+  // 判定依据必须是「是否存在可进入项目」而不是「是否传入了 store」。
+  const emptyWorkspace = { can: () => false, projects: [] }
+  const withProject = { can: () => false, projects: [{ id: 1 }] }
+  assert.equal(firstAccessiblePath(reader(['ops:workers:read']), emptyWorkspace), '/admin/ops')
+  assert.equal(firstAccessiblePath(reader(['ops:platform:read']), { can: () => false }), '/admin/ops')
+  assert.equal(firstAccessiblePath(reader(['ops:workers:read']), withProject), '/ops')
+  assert.equal(firstAccessiblePath(reader(['grader:run']), withProject), '/ops')
+  // 不传 workspace 的历史单测口径保持不变
+  assert.equal(firstAccessiblePath(reader(['ops:workers:read'])), '/admin/ops')
+})

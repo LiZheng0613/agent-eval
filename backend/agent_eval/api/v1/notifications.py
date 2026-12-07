@@ -68,7 +68,10 @@ from agent_eval.services.notifications.channels.registry import (
     get_notification_channel,
 )
 from agent_eval.services.notifications.conditions import condition_catalog
-from agent_eval.services.notifications.dispatcher import recipient_config
+from agent_eval.services.notifications.dispatcher import (
+    recipient_config,
+    resolve_inbox_delivery,
+)
 
 router = APIRouter(prefix="/notifications", tags=["通知"])
 
@@ -366,16 +369,33 @@ def _delivery_out(
     )
 
 
-async def _unread_count(db: AsyncSession, user_id: int) -> int:
+def _pat_project_filter(user: CurrentUser) -> list[Any]:
+    """AUDIT-058：锁定单项目的 PROJECT PAT 只能读取本项目内的个人通知。
+
+    ``notification:read`` 只约束能力域，不与令牌绑定的 ``project_id`` 比对；
+    对 ``user.is_pat and user.project_id is not None`` 的调用强制追加
+    ``NotificationEvent.project_id == user.project_id``，防止跨项目读取通知标题 / payload。
+    """
+    if user.is_pat and user.project_id is not None:
+        return [NotificationEvent.project_id == int(user.project_id)]
+    return []
+
+
+async def _unread_count(
+    db: AsyncSession, user_id: int, *, project_id: int | None = None
+) -> int:
+    conditions = [
+        NotificationDelivery.user_id == user_id,
+        NotificationDelivery.delivery_kind == "INBOX",
+        NotificationDelivery.read_at.is_(None),
+    ]
+    if project_id is not None:
+        conditions.append(NotificationEvent.project_id == int(project_id))
     return int(
         await db.scalar(
             select(func.count(NotificationDelivery.id))
             .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
-            .where(
-                NotificationDelivery.user_id == user_id,
-                NotificationDelivery.delivery_kind == "INBOX",
-                NotificationDelivery.read_at.is_(None),
-            )
+            .where(*conditions)
         )
         or 0
     )
@@ -395,6 +415,7 @@ async def list_notifications_api(
         NotificationDelivery.user_id == user.id,
         NotificationDelivery.delivery_kind == "INBOX",
         NotificationDelivery.status != "DEAD",
+        *_pat_project_filter(user),
     ]
     if project_id is not None:
         conditions.append(NotificationEvent.project_id == project_id)
@@ -420,7 +441,13 @@ async def list_notifications_api(
     items = [_delivery_out(delivery, event) for delivery, event in rows]
     return NotificationInboxOut(
         items=items,
-        unread_count=await _unread_count(db, user.id),
+        unread_count=await _unread_count(
+            db,
+            user.id,
+            project_id=int(user.project_id)
+            if user.is_pat and user.project_id is not None
+            else None,
+        ),
         since_id=since_id,
     )
 
@@ -431,28 +458,28 @@ async def mark_read(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_notification_read),
 ) -> dict[str, Any]:
-    row = (
-        await db.execute(
-            select(NotificationDelivery).where(
-                NotificationDelivery.id == delivery_id,
-                NotificationDelivery.user_id == user.id,
-            )
-        )
-    ).scalar_one_or_none()
+    # AUDIT-029：传入的可能是 WS 帧里的 WEBSOCKET 投递行 id，按同事件映射到 INBOX 行再标记。
+    row = await resolve_inbox_delivery(db, user.id, delivery_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "通知不存在")
     if row.read_at is None:
         row.read_at = datetime.now()
         await db.commit()
-    count = await _unread_count(db, user.id)
+    count = await _unread_count(
+        db,
+        user.id,
+        project_id=int(user.project_id)
+        if user.is_pat and user.project_id is not None
+        else None,
+    )
     await event_bus.publish_notification(
         user.id,
         {
             "type": "notification.read",
-            "data": {"delivery_id": delivery_id, "unread_count": count},
+            "data": {"delivery_id": row.id, "unread_count": count},
         },
     )
-    return {"ok": True, "delivery_id": delivery_id, "unread_count": count}
+    return {"ok": True, "delivery_id": row.id, "unread_count": count}
 
 
 @router.post("/read-all", summary="全部标记已读")
@@ -532,6 +559,22 @@ async def update_preferences(
             setattr(row, field, bool(data[field]))
     if "quiet_hours" in data:
         row.quiet_hours = data["quiet_hours"]
+    if "external_push_enabled" in data and data["external_push_enabled"] is False:
+        # AUDIT-028：关闭总开关时同事务放弃该用户所有待发 / 待重试的外部投递，
+        # 否则已进入 Outbox 的 FAILED 行仍会按退避节奏继续外发。
+        await db.execute(
+            update(NotificationDelivery)
+            .where(
+                NotificationDelivery.user_id == user.id,
+                NotificationDelivery.delivery_kind == "EXTERNAL",
+                NotificationDelivery.status.in_(("PENDING", "FAILED")),
+            )
+            .values(
+                status="DEAD",
+                next_retry_at=None,
+                error_message="接收人已关闭外部通道推送总开关，外部推送已放弃",
+            )
+        )
     await db.commit()
     await db.refresh(row)
     return NotificationPreferenceOut(

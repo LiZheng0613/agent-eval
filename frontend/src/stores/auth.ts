@@ -4,6 +4,7 @@ import { api } from '../api'
 import { onboardingApi } from '../api/onboarding'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { UserProfile } from '../types'
+import { clearAiDraftsForUser } from '../utils/aiDraftStorage'
 import { useDebugStore } from './debug'
 import { useWorkspaceStore } from './workspace'
 
@@ -82,6 +83,8 @@ export const useAuthStore = defineStore('auth', () => {
       if (result.status === 'ACTIVE' && result.access_token && result.user) {
         setToken(result.access_token)
         token.value = result.access_token
+        // AUDIT-036：后端注册响应已返回 PLATFORM_MEMBER 的真实权限画像（load_user_auth），
+        // 先据此初始化会话，再以 /auth/me 对账一次；对账失败不阻断注册（画像已完整非空）。
         applyProfile({
           id: result.user.id,
           username: result.user.username,
@@ -90,6 +93,11 @@ export const useAuthStore = defineStore('auth', () => {
           permissions: result.user.permissions,
           must_change_password: result.user.must_change_password,
         })
+        try {
+          await fetchProfile()
+        } catch {
+          // 保留注册响应中的完整权限画像，不把 loaded 误标为空权限
+        }
       }
       return result.status === 'ACTIVE' ? 'ACTIVE' : 'PENDING'
     } catch (exc) {
@@ -145,6 +153,8 @@ export const useAuthStore = defineStore('auth', () => {
   function logout(): void {
     sessionGen += 1
     profileInFlight = null
+    // AUDIT-034：登出时清理当前用户的 AI 用例草稿（跨项目）与旧版全局固定键，杜绝换号串台。
+    clearAiDraftsForUser(user.value?.id)
     setToken(null)
     localStorage.removeItem(USER_KEY)
     token.value = null

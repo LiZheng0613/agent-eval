@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.context import CurrentUser, ProjectInfo
+from agent_eval.core.secret_masker import is_template_reference
 
 #: 严禁写入快照 / 哈希 / 通知 / 审计的明文字段名片段
 _SECRET_KEY_MARKERS: tuple[str, ...] = (
@@ -42,11 +43,40 @@ _SECRET_FLAGS: frozenset[str] = frozenset(
         "phone_masked",
     }
 )
+#: AUDIT-039：已知非敏感的业务键——子串匹配会把 ``max_tokens``（含 token）、
+#: ``cookies_template``（含 cookie）等误判为密钥，导致审批快照被脱敏为 ``***``、
+#: ``source_hash`` 不覆盖这两列。这些键按精确名放行（大小写不敏感）。
+_NON_SECRET_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "max_tokens",
+        "min_tokens",
+        "max_completion_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "max_input_tokens",
+        "max_output_tokens",
+        "token_limit",
+        "token_count",
+        "tokens_limit",
+        "cookies_template",
+        "cookie_template",
+        "cookie_jar_mode",
+        "token_version",
+        "timeout_seconds",
+        "token_estimate",
+        "estimated_tokens",
+    }
+)
+
+
+#: ``cookies_template`` 等模板键：键名放行，但其中写死的字面量值仍脱敏（见 redact_payload）
+_COOKIE_TEMPLATE_KEYS: frozenset[str] = frozenset({"cookies_template", "cookie_template"})
 
 
 def is_secret_key(key: str) -> bool:
     lowered = key.lower()
-    if lowered in _SECRET_FLAGS:
+    if lowered in _SECRET_FLAGS or lowered in _NON_SECRET_EXACT_KEYS:
         return False
     # 字段名本身是「键名清单 / 计数 / 布尔标记」时不是敏感值
     if lowered.endswith(("_keys", "_fields", "_count", "_keys_list")):
@@ -73,6 +103,16 @@ def redact_payload(value: Any) -> Any:
                     ]
                 else:
                     cleaned[key_text] = "***" if item not in (None, "") else item
+                continue
+            if key_text.lower() in _COOKIE_TEMPLATE_KEYS and isinstance(item, dict):
+                # AUDIT-039：cookies_template 本身不是密钥（含 ``{{var}}`` 模板引用），
+                # 但其中直接写死的字面量 Cookie 值仍按敏感处理，仅保留键名与模板引用。
+                cleaned[key_text] = {
+                    str(name): value_item
+                    if is_template_reference(value_item)
+                    else ("***" if value_item not in (None, "") else value_item)
+                    for name, value_item in item.items()
+                }
                 continue
             if is_secret_key(key_text) and not key_text.lower().endswith("_encrypted"):
                 if isinstance(item, bool):

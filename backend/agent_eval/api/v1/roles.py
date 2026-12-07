@@ -69,6 +69,24 @@ def _role_out(
     )
 
 
+async def _detail_for_actor(
+    db: AsyncSession,
+    actor: CurrentUser,
+    detail: tuple[SysRole, int, int, int, list[str]],
+) -> RoleDetail:
+    """AUDIT-041：写接口返回前同样真实计算 can_manage / grantable，与列表 / 详情一致。"""
+    role, user_count, seat_count, permission_count, codes = detail
+    return _detail(
+        role,
+        user_count,
+        seat_count,
+        permission_count,
+        codes,
+        can_manage=await can_actor_manage_role(db, actor, role),
+        grantable=await is_role_grantable_by_actor(db, actor, role),
+    )
+
+
 def _detail(
     role: SysRole,
     user_count: int,
@@ -160,8 +178,7 @@ async def create_role_api(
         path=request.url.path,
     )
     await read_cache.bump_epoch("roles", "global")
-    detail = await get_role_detail(db, role.id)
-    return _detail(*detail)
+    return await _detail_for_actor(db, actor, await get_role_detail(db, role.id))
 
 
 @router.patch("/{role_id}", response_model=RoleDetail, summary="更新角色")
@@ -188,8 +205,7 @@ async def update_role_api(
         path=request.url.path,
     )
     await read_cache.bump_epoch("roles", "global")
-    detail = await get_role_detail(db, role_id)
-    return _detail(*detail)
+    return await _detail_for_actor(db, actor, await get_role_detail(db, role_id))
 
 
 @router.put("/{role_id}/permissions", response_model=RoleDetail, summary="设置角色权限")
@@ -228,8 +244,7 @@ async def set_role_permissions_api(
         )
     except Exception:
         pass
-    detail = await get_role_detail(db, role_id)
-    return _detail(*detail)
+    return await _detail_for_actor(db, actor, await get_role_detail(db, role_id))
 
 
 @router.delete("/{role_id}", status_code=204, summary="删除角色")

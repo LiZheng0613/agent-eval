@@ -68,9 +68,13 @@ export function firstProjectEntryPath(
   return '/onboarding'
 }
 
+export interface WorkspaceProjectAware {
+  projects?: readonly unknown[]
+}
+
 export function firstAccessiblePath(
   auth: PermissionReader,
-  workspace?: PermissionReader | null,
+  workspace?: (PermissionReader & WorkspaceProjectAware) | null,
 ): string {
   const can = (code: string): boolean => auth.can(code) || Boolean(workspace?.can(code))
   const canAny = (codes: readonly string[]): boolean => codes.some(can)
@@ -83,7 +87,11 @@ export function firstAccessiblePath(
   if (can('user:read')) return '/admin/users'
   if (can('role:read')) return '/admin/roles'
   if (can('audit:read')) return '/admin/audit'
-  if (canAny(PLATFORM_OPS_PERMISSIONS)) return workspace ? '/ops' : '/admin/ops'
+  // AUDIT-032：判定依据是「是否存在可进入的项目」而非「是否传入了 workspace store」——
+  // 生产调用方总会传入 store 对象，零项目的平台运维角色此前被误导向裸 /ops 再回落 /onboarding。
+  if (canAny(PLATFORM_OPS_PERMISSIONS)) {
+    return workspace?.projects?.length ? '/ops' : '/admin/ops'
+  }
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'
   if (can('project:read')) return '/settings/project'
   if (canAny(PROMOTION_PERMISSIONS)) return '/approvals?category=CASE'

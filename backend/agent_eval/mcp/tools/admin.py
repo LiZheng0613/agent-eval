@@ -9,7 +9,7 @@ from mcp.types import ToolAnnotations
 
 from agent_eval.core.config import settings
 from agent_eval.mcp.client import InternalBackendClient
-from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
+from agent_eval.mcp.confirm import consume_confirm_token, ensure_confirmed, issue_confirm_token
 from agent_eval.mcp.formatter import pagination, web_url
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, require
@@ -136,9 +136,31 @@ async def manage_access_and_audit(
     filters: dict[str, Any] | None = None,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     safe_page, safe_size = page_params(page, page_size, max_page_size=50)
     filters = filters or {}
+    if action == "reset_password":
+        require(user_id, "reset_password 需要 user_id")
+        # AUDIT-031：重置他人密码不可逆（覆盖密码哈希 + 吊销全部会话 / 令牌），必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_access_and_audit",
+            action=action,
+            params={"user_id": int(user_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/users/{user_id}"),
+            summary=f"重置账号 {user_id} 的密码并踢掉其全部会话（不可撤销）",
+            web_url=web_url("/access/users"),
+        )
+        if pending is not None:
+            return pending
+        data = await client.request_json("POST", f"/users/{user_id}/reset-password")
+        return McpToolResult(
+            summary=f"已重置账号 {user_id} 密码，请把临时密码安全转交本人并提示首次登录改密",
+            data={"reset": data},
+            web_url=web_url("/access/users"),
+            hints=["临时密码只在本响应中返回，请勿写入明文日志"],
+        )
     if action == "list_users":
         params = {
             key: filters.get(key) for key in _USER_FILTERS if filters.get(key) is not None
@@ -190,17 +212,6 @@ async def manage_access_and_audit(
             summary=f"已更新账号 {user_id} 的角色",
             data={"user": data},
             web_url=web_url("/access/users"),
-        )
-    if action == "reset_password":
-        require(user_id, "reset_password 需要 user_id")
-        data = await client.request_json(
-            "POST", f"/users/{user_id}/reset-password"
-        )
-        return McpToolResult(
-            summary=f"已重置账号 {user_id} 密码，请把临时密码安全转交本人并提示首次登录改密",
-            data={"reset": data},
-            web_url=web_url("/access/users"),
-            hints=["临时密码只在本响应中返回，请勿写入明文日志"],
         )
     if action == "unlock_user":
         require(user_id, "unlock_user 需要 user_id")
@@ -258,6 +269,18 @@ async def manage_access_and_audit(
         )
     if action == "delete_role":
         require(role_id, "delete_role 需要 role_id")
+        # AUDIT-031：删除角色不可撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_access_and_audit",
+            action=action,
+            params={"role_id": int(role_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/roles/{role_id}"),
+            summary=f"删除角色 {role_id}（不可撤销，仍被引用时后端会拒绝）",
+            web_url=web_url("/access/roles"),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json("DELETE", f"/roles/{role_id}")
         return McpToolResult(
             summary=f"已删除角色 {role_id}",
@@ -346,8 +369,13 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         filters: dict[str, Any] | None = None,
         page: int = 1,
         page_size: int = 20,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """覆盖平台账号、角色、权限目录与操作审计查询。"""
+        """覆盖平台账号、角色、权限目录与操作审计查询。
+
+        ``reset_password`` / ``delete_role`` 为两阶段确认：首次调用只返回目标快照与
+        ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+        """
         return await guarded(
             lambda: manage_access_and_audit(
                 client,
@@ -358,6 +386,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                 filters=filters,
                 page=page,
                 page_size=page_size,
+                confirm_token=confirm_token,
             ),
             summary="访问与审计操作",
         )

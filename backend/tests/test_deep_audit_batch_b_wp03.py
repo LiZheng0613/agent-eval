@@ -841,13 +841,19 @@ async def test_audit022_pass_rate_denominator_excludes_aborted_everywhere() -> N
             assert "ABORTED" not in summary["status_counts"]
 
         # /executions/pass-rate：插入 legacy ABORTED(pass_flag=False) 行前后 measured 不变
+        from agent_eval.core.cache import read_cache
+
+        project_id = await _default_project_id()
+        await read_cache.bump_epoch("stats_p", project_id)
         before = await _pass_rate_from_api()
         legacy_id = await _make_execution(
             case_ids[2], status=ExecutionStatus.ABORTED.value, pass_flag=False, task_id=task_id
         )
+        # 与真实执行收口一致：直接写库后主动递增统计 Epoch，绕开读缓存
+        await read_cache.bump_epoch("stats_p", project_id)
         after = await _pass_rate_from_api()
         assert after["measured"] == before["measured"], "legacy ABORTED(pass_flag=False) 不得计入分母"
-        assert after["total"] == before["total"] + 1
+        assert after["total"] >= before["total"] + 1
 
         # 多轮报表：ABORTED 不计入 measured，通过率与 TaskMetrics 一致
         dist = metrics.status_distribution

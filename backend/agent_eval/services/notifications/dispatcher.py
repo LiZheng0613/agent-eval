@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, select, tuple_, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.crypto import decrypt_value
 from agent_eval.core.event_bus import event_bus
@@ -31,6 +33,8 @@ from agent_eval.services.notifications.channels.registry import (
 from agent_eval.services.notifications.matcher import (
     DEFAULT_BACKOFF_SECONDS,
     MAX_ATTEMPTS,
+    _as_dict,
+    quiet_hours_end,
     user_has_permission,
 )
 
@@ -57,12 +61,25 @@ def snapshot_from_event(event: NotificationEvent) -> NotificationEventSnapshot:
     )
 
 
-def delivery_frame(delivery: NotificationDelivery, event: NotificationEvent) -> dict[str, Any]:
-    """WebSocket 下行帧（``notification.created``）。"""
+def delivery_frame(
+    delivery: NotificationDelivery,
+    event: NotificationEvent,
+    *,
+    inbox_delivery_id: int | None = None,
+) -> dict[str, Any]:
+    """WebSocket 下行帧（``notification.created``）。
+
+    AUDIT-029：被发布的 ``delivery`` 是 WEBSOCKET 投递行，帧内 ``delivery_id`` 保持
+    向后兼容；额外附带同一 ``(event_id, user_id)`` 下 INBOX 行的 ``inbox_delivery_id``，
+    客户端 ack / REST mark_read 据此才能正确标记站内信已读。
+    """
     return {
         "type": "notification.created",
         "data": {
             "delivery_id": int(delivery.id),
+            "inbox_delivery_id": (
+                int(inbox_delivery_id) if inbox_delivery_id is not None else None
+            ),
             "event_id": int(event.id),
             "event_uid": event.event_uid,
             "event_type": event.event_type,
@@ -102,6 +119,69 @@ def _decrypt_node(value: Any) -> Any:
     if isinstance(value, list):
         return [_decrypt_node(item) for item in value]
     return value
+
+
+async def inbox_delivery_ids(
+    db: AsyncSession, deliveries: Iterable[NotificationDelivery]
+) -> dict[int, int]:
+    """AUDIT-029：批量解析 WEBSOCKET 投递行对应的 INBOX 行 id（同 event_id + user_id）。"""
+    keys = {
+        (int(item.event_id), int(item.user_id))
+        for item in deliveries
+        if item.delivery_kind == "WEBSOCKET"
+    }
+    if not keys:
+        return {}
+    rows = await db.execute(
+        select(
+            NotificationDelivery.event_id,
+            NotificationDelivery.user_id,
+            NotificationDelivery.id,
+        ).where(
+            NotificationDelivery.delivery_kind == "INBOX",
+            tuple_(
+                NotificationDelivery.event_id, NotificationDelivery.user_id
+            ).in_(list(keys)),
+        )
+    )
+    resolved = {
+        (int(event_id), int(user_id)): int(delivery_id)
+        for event_id, user_id, delivery_id in rows.all()
+    }
+    return {
+        int(item.id): resolved[(int(item.event_id), int(item.user_id))]
+        for item in deliveries
+        if item.delivery_kind == "WEBSOCKET"
+        and (int(item.event_id), int(item.user_id)) in resolved
+    }
+
+
+async def resolve_inbox_delivery(
+    db: AsyncSession, user_id: int, delivery_id: int
+) -> NotificationDelivery | None:
+    """把 WS ack / REST mark_read 传入的投递 id 映射到本人的 INBOX 行。
+
+    AUDIT-029：传入的可能是 WEBSOCKET 投递行（WS 帧里的 ``delivery_id``），
+    已读语义只认 INBOX 行——按同一 ``(event_id, user_id)`` 解析后再标记，
+    确保 ``unread_count`` 真实递减；传入 INBOX id 时原样返回。
+    """
+    row = await db.scalar(
+        select(NotificationDelivery).where(
+            NotificationDelivery.id == int(delivery_id),
+            NotificationDelivery.user_id == int(user_id),
+        )
+    )
+    if row is None:
+        return None
+    if row.delivery_kind == "INBOX":
+        return row
+    return await db.scalar(
+        select(NotificationDelivery).where(
+            NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.event_id == int(row.event_id),
+            NotificationDelivery.user_id == int(user_id),
+        )
+    )
 
 
 def recipient_config(config_json: dict[str, Any] | None) -> dict[str, Any]:
@@ -196,6 +276,8 @@ async def publish_realtime_deliveries(
                 event = await db.get(NotificationEvent, event_id)
                 if event is not None:
                     events[event_id] = event
+            # AUDIT-029：帧内附带同事件 INBOX 行 id，ack / mark_read 才能映射到站内信
+            inbox_ids = await inbox_delivery_ids(db, deliveries)
             for index, delivery in enumerate(deliveries):
                 if deadline is not None and datetime.now() >= deadline:
                     logger.warning(
@@ -237,7 +319,12 @@ async def publish_realtime_deliveries(
                 delivery.attempts = int(delivery.attempts or 0) + 1
                 try:
                     await event_bus.publish_notification(
-                        int(delivery.user_id), delivery_frame(delivery, event)
+                        int(delivery.user_id),
+                        delivery_frame(
+                            delivery,
+                            event,
+                            inbox_delivery_id=inbox_ids.get(int(delivery.id)),
+                        ),
                     )
                 except Exception as exc:
                     logger.exception(
@@ -451,6 +538,25 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
             delivery.next_retry_at = None
             await db.commit()
             return False
+        # AUDIT-028：发送 / 重试前复验「外部通道推送总开关」与免打扰——这两项只在事件
+        # 展开那一刻判定过，之后进入 Outbox 的 FAILED 重试不再受约束。
+        preference = await db.get(NotificationPreference, int(delivery.user_id))
+        if preference is not None and not bool(preference.external_push_enabled):
+            delivery.status = "DEAD"
+            delivery.error_message = "接收人已关闭外部通道推送总开关，外部推送已放弃"
+            delivery.next_retry_at = None
+            await db.commit()
+            return False
+        quiet_until = quiet_hours_end(
+            _as_dict(preference.quiet_hours) or None if preference is not None else None
+        ) or quiet_hours_end(_as_dict(channel.quiet_hours) or None)
+        if quiet_until is not None:
+            # 免打扰期间不外发：顺延到免打扰结束后重试，且不消耗重试次数
+            delivery.status = "PENDING"
+            delivery.error_message = "免打扰时段，已顺延至结束后重试"
+            delivery.next_retry_at = quiet_until
+            await db.commit()
+            return False
         recipient = await db.get(SysUser, delivery.user_id)
         plugin = get_notification_channel(channel.channel_type)
         if plugin is None:
@@ -652,10 +758,12 @@ __all__ = [
     "SENDING_TIMEOUT_SECONDS",
     "delivery_frame",
     "dispatch_pending_events",
+    "inbox_delivery_ids",
     "notification_lock_ttl_seconds",
     "publish_realtime_deliveries",
     "recipient_config",
     "recover_stale_sending",
+    "resolve_inbox_delivery",
     "run_outbox_once",
     "snapshot_from_event",
     "sweep_realtime_deliveries",

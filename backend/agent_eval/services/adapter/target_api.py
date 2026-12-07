@@ -635,12 +635,27 @@ class TargetApiAdapter:
                 variables.update(self._hook_variables)
             self._token_loaded = True
 
-    def _main_request_cookies(self, variables: dict[str, Any]) -> dict[str, str]:
-        """主对话显式 Cookie（``cookies_template``）；桥接池在合成头时按 URL 过滤。"""
+    def _main_request_cookies(
+        self,
+        variables: dict[str, Any],
+        missing: list[str] | None = None,
+        errors: list[str] | None = None,
+    ) -> dict[str, str]:
+        """主对话显式 Cookie（``cookies_template``）；桥接池在合成头时按 URL 过滤。
+
+        AUDIT-050：与 ``headers_template`` / ``body_template`` 同口径收集 ``missing`` /
+        ``errors``——缺失变量或表达式错误时由调用方严格报错，而不是把原始
+        ``{{var}}`` 当作 Cookie 值静默发出。
+        """
         explicit: dict[str, str] = {}
         if isinstance(self.env.cookies_template, dict):
+            # 注意：必须传入调用方传入的同一个列表（空列表为假值，不能用 ``or`` 兜底），
+            # 否则收集结果会写到临时列表而丢失。
             rendered = render_structure(
-                self.env.cookies_template, variables, [], []
+                self.env.cookies_template,
+                variables,
+                [] if missing is None else missing,
+                [] if errors is None else errors,
             )
             explicit = {
                 str(key): str(value)
@@ -1023,6 +1038,8 @@ class TargetApiAdapter:
             body = render_structure(
                 self.env.body_template or dict(DEFAULT_BODY_TEMPLATE), variables, missing, errors
             )
+            # AUDIT-050：cookies_template 与 headers / body 同口径收集 missing / errors。
+            request_cookies = self._main_request_cookies(variables, missing, errors)
             if errors:
                 unique_errors = list(dict.fromkeys(errors))
                 raise TargetApiError("请求模板表达式错误: " + "; ".join(unique_errors))
@@ -1247,10 +1264,15 @@ async def _read_bounded(response: httpx.Response, max_bytes: int, *, truncate: b
 
 
 def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
-    """记录原始报文时对敏感头做掩码（请求头 / 响应头共用）。"""
+    """记录原始报文时对敏感头做掩码（请求头 / 响应头共用）。
+
+    AUDIT-049：在固定白名单之外复用统一脱敏器的 ``is_sensitive_key``，覆盖
+    ``X-Auth-Token`` / ``Api-Key`` / ``X-Goog-Api-Key`` / ``X-Signature`` 等常见
+    变体，避免目标响应头里新签发的令牌明文写入 ``.json.zst``。
+    """
     sensitive = {"authorization", "cookie", "x-api-key", "token", "x-token", "set-cookie"}
     return {
-        key: ("***" if key.lower() in sensitive else value)
+        key: ("***" if key.lower() in sensitive or is_sensitive_key(key) else value)
         for key, value in headers.items()
     }
 

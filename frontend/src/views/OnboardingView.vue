@@ -17,6 +17,7 @@ import type {
   WorkspaceDirectory,
   WorkspaceRole,
 } from '../types'
+import { applyJoinOutcomeToSelection, submitProjectJoinRequests } from '../utils/joinRequests'
 
 const toast = useToastStore()
 const workspace = useWorkspaceStore()
@@ -96,37 +97,52 @@ async function submitJoinRequests(): Promise<void> {
     return
   }
   busy.value = true
-  let count = 0
+  const requestedRoleId = selectedProjectRole.value as number
   try {
-    if (selectedProjects.value.length) {
-      for (const projectId of selectedProjects.value) {
-        await onboardingApi.joinRequests.create({
-          target_type: 'PROJECT',
-          requested_role_id: selectedProjectRole.value as number,
-          project_id: projectId,
-          reason: reason.value || null,
-        })
-        count += 1
+    // AUDIT-033：按项目逐条容错（Promise.allSettled）——成功项立即移出选中列表，
+    // 失败项保留并逐条提示，不再因单项失败让后续项目被后端 dedupe 409 锁死。
+    if (selectedProjects.value.length && requestedRoleId) {
+      const outcome = await submitProjectJoinRequests(
+        (payload) => onboardingApi.joinRequests.create(payload),
+        selectedProjects.value.map((projectId) => ({ projectId, requestedRoleId, reason: reason.value })),
+      )
+      selectedProjects.value = applyJoinOutcomeToSelection(selectedProjects.value, outcome)
+      if (outcome.succeeded.length) toast.success(`已提交 ${outcome.succeeded.length} 份团队加入申请，等待负责人审批`)
+      for (const failure of outcome.failed) {
+        const name = projects.value.find((item) => item.id === failure.projectId)?.name ?? `项目 #${failure.projectId}`
+        toast.error(`${name}：${failure.message}`)
       }
+      if (!outcome.failed.length) reason.value = ''
     }
     if (selectedDomains.value.length) {
+      // 业务域申请走单次请求（后端单事务），与团队申请部分失败无关，照常提交
       const result = await onboardingApi.joinRequests.create({
         target_type: 'DOMAIN',
         requested_role_id: selectedDomainRole.value as number,
         domain_ids: selectedDomains.value,
         reason: reason.value || null,
       })
-      count += result.count
+      toast.success(`已提交 ${result.count} 份业务域申请，等待负责人审批`)
+      selectedDomains.value = []
+      reason.value = ''
     }
-    toast.success(`已提交 ${count} 份申请，等待对应负责人审批`)
-    selectedProjects.value = []
-    selectedDomains.value = []
-    reason.value = ''
-    myRequests.value = await onboardingApi.joinRequests.mine()
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '提交申请失败')
   } finally {
+    // 无论全部成功还是部分失败都刷新「我的申请」与目录 pending 标记
     busy.value = false
+    await refreshRequestsAndDirectory()
+  }
+}
+
+/** 刷新我的申请与目录（pending 标记）；失败只提示，不影响已完成的提交结果。 */
+async function refreshRequestsAndDirectory(): Promise<void> {
+  try {
+    const [mine, dir] = await Promise.all([onboardingApi.joinRequests.mine(), onboardingApi.directory()])
+    myRequests.value = mine
+    directory.value = dir
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '刷新申请记录失败')
   }
 }
 

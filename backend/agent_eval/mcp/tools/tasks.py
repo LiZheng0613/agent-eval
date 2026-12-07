@@ -22,7 +22,8 @@ from agent_eval.mcp.tools import (
 )
 
 #: 需要服务端两阶段确认的破坏性动作（R2 FINAL-29）
-_CONFIRM_REQUIRED_ACTIONS = frozenset({"abort"})
+#: AUDIT-031：终止任务与停止计划（整链终止）都会取消在途用例且不可撤销，均需两阶段确认
+_CONFIRM_REQUIRED_ACTIONS = frozenset({"abort", "stop_plan"})
 _READ = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
@@ -585,7 +586,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     ) -> McpToolResult:
         """覆盖启动、立即触发、终止、停计划、续做、失败重跑与用例重试。
 
-        ``abort`` 为两阶段确认：首次调用只返回任务快照与 ``confirm_token``，
+        ``abort`` / ``stop_plan`` 为两阶段确认：首次调用只返回任务快照与 ``confirm_token``，
         需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正终止。
         """
         async def _run() -> McpToolResult:

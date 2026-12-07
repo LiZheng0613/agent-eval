@@ -198,6 +198,9 @@ async def register(
             message="账号已创建，等待管理员审批后方可登录",
         )
     role_codes = frozenset(role.code for role in roles)
+    # AUDIT-036：注册响应返回 PLATFORM_MEMBER 的真实权限画像（与 /auth/me 同口径），
+    # 不再把 permissions 硬编码为空集——否则前端首会话会按空权限运行。
+    _, permissions = await load_user_auth(db, user.id)
     token, expires_in = create_access_token(user.id, user.username, user.token_version)
     return RegisterResponse(
         status="ACTIVE",
@@ -205,7 +208,7 @@ async def register(
         expires_in=expires_in,
         username=user.username,
         user=_profile(
-            user.id, user.username, user.display_name, role_codes, frozenset(), False
+            user.id, user.username, user.display_name, role_codes, permissions, False
         ),
         message="注册成功",
     )

@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import mask_payload, pagination, web_url
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, project_scope, require
@@ -75,7 +76,28 @@ async def manage_environment(
     mask_secrets: bool = True,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
+    if action == "delete":
+        require(env_id, "delete 需要 env_id")
+        # AUDIT-031：删除环境不可撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_environment",
+            action=action,
+            params={"env_id": int(env_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/environments/{env_id}/usage"),
+            summary=f"删除环境 {env_id}（不可撤销，仍被用例 / 任务引用时后端会拒绝）",
+            web_url=web_url("/settings"),
+        )
+        if pending is not None:
+            return pending
+        data = await client.request_json("DELETE", f"/environments/{env_id}")
+        return McpToolResult(
+            summary=f"已删除环境 {env_id}",
+            data={"result": data},
+            web_url=web_url("/settings"),
+        )
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
         data = await client.request_json(
@@ -123,14 +145,6 @@ async def manage_environment(
         return McpToolResult(
             summary=f"已更新环境 {env_id}",
             data={"environment": _maybe_mask(data, mask_secrets)},
-            web_url=web_url("/settings"),
-        )
-    if action == "delete":
-        require(env_id, "delete 需要 env_id")
-        data = await client.request_json("DELETE", f"/environments/{env_id}")
-        return McpToolResult(
-            summary=f"已删除环境 {env_id}",
-            data={"result": data},
             web_url=web_url("/settings"),
         )
     if action == "usage":
@@ -265,6 +279,7 @@ async def manage_model(
     mask_secrets: bool = True,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
@@ -317,6 +332,18 @@ async def manage_model(
         )
     if action == "delete":
         require(model_id, "delete 需要 model_id")
+        # AUDIT-031：删除模型不可撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_model",
+            action=action,
+            params={"model_id": int(model_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/models/{model_id}"),
+            summary=f"删除模型 {model_id}（不可撤销）",
+            web_url=web_url("/settings"),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json("DELETE", f"/models/{model_id}")
         return McpToolResult(
             summary=f"已删除模型 {model_id}",
@@ -353,6 +380,7 @@ async def manage_prompt(
     keyword: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     if action in {"impact", "fork", "publish_to_domain", "sync"}:
         tid = int(require(template_id, f"{action} 需要 template_id"))
@@ -412,6 +440,20 @@ async def manage_prompt(
         )
     if action == "delete":
         require(template_id, "delete 需要 template_id")
+        # AUDIT-031：删除 Prompt 模板不可撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_prompt",
+            action=action,
+            params={"template_id": int(template_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json(
+                "GET", f"/prompts/{template_id}/usage"
+            ),
+            summary=f"删除 Prompt 模板 {template_id}（不可撤销，仍被引用时后端会拒绝）",
+            web_url=web_url("/prompts"),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json("DELETE", f"/prompts/{template_id}")
         return McpToolResult(
             summary=f"已删除 Prompt 模板 {template_id}",
@@ -474,6 +516,7 @@ async def manage_telemetry_provider(
     page: int = 1,
     page_size: int = 20,
     mask_secrets: bool = True,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     """TelemetryProvider 管理（默认掩码 auth_config 密钥字段）。"""
     if action in {"impact", "fork", "publish_to_domain", "sync", "deprecate"}:
@@ -538,6 +581,17 @@ async def manage_telemetry_provider(
         )
     if action == "delete":
         pid = int(require(provider_id, "delete 需要 provider_id"))
+        # AUDIT-031：删除 Telemetry 底座不可撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_telemetry_provider",
+            action=action,
+            params={"provider_id": pid},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/telemetry-providers/{pid}"),
+            summary=f"删除 Telemetry Provider #{pid}（不可撤销）",
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json("DELETE", f"/telemetry-providers/{pid}")
         return McpToolResult(summary=f"已删除 Telemetry Provider #{pid}", data=data)
     if action == "probe":
@@ -581,11 +635,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page_size: int = 20,
         project_id: int | None = None,
         project_code: str | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
         """全覆盖环境管理、L2 协作与探活；默认掩码密码字段。
 
         ``action="fork"`` 必须在 ``payload`` 中提供 ``code`` 与 ``name``
         （后端 clone-template 强制要求），否则工具入口直接返回友好错误。
+
+        ``action="delete"`` 为两阶段确认：首次调用只返回引用影响面与 ``confirm_token``，
+        需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正删除。
 
         ``create`` / ``update`` 的 ``payload`` 支持 ``max_concurrency``（1–1000，
         默认 10），用于限制单环境对被测系统的并发冲击；``timeout_seconds`` 上限
@@ -605,6 +663,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     mask_secrets=mask_secrets,
                     page=page,
                     page_size=page_size,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="环境管理操作")
@@ -649,8 +708,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         mask_secrets: bool = True,
         page: int = 1,
         page_size: int = 20,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """管理模拟器/裁判/用例编写模型、连通性测试及 OpenCode 目录。"""
+        """管理模拟器/裁判/用例编写模型、连通性测试及 OpenCode 目录。
+
+        ``action="delete"`` 为两阶段确认：首次调用只返回模型快照与 ``confirm_token``。
+        """
         return await guarded(
             lambda: manage_model(
                 client,
@@ -661,6 +724,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                 mask_secrets=mask_secrets,
                 page=page,
                 page_size=page_size,
+                confirm_token=confirm_token,
             ),
             summary="模型管理操作",
         )
@@ -694,8 +758,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page_size: int = 20,
         project_id: int | None = None,
         project_code: str | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """完整覆盖 Prompt 全生命周期、引用影响面分析与在线沙盒试跑。"""
+        """完整覆盖 Prompt 全生命周期、引用影响面分析与在线沙盒试跑。
+
+        ``action="delete"`` 为两阶段确认：首次调用只返回引用影响面与 ``confirm_token``。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
@@ -708,6 +776,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     keyword=keyword,
                     page=page,
                     page_size=page_size,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="Prompt 管理操作")
@@ -740,12 +809,14 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         mask_secrets: bool = True,
         project_id: int | None = None,
         project_code: str | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
         """维护 TelemetryProvider；默认掩码 auth_config 密钥字段。
 
         ``create`` / ``update`` 的 ``payload`` 支持 ``max_concurrency``（1–1000，
         默认 20），该限制跨环境共享，仅在真正调用遥测接口期间占用 Provider 槽位；
         探活与手工重拉在槽位拥塞时返回 429 友好提示。
+        ``action="delete"`` 为两阶段确认：首次调用只返回底座快照与 ``confirm_token``。
         """
 
         async def _run() -> McpToolResult:
@@ -759,6 +830,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     page=page,
                     page_size=page_size,
                     mask_secrets=mask_secrets,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="Telemetry Provider 管理")

@@ -12,6 +12,7 @@ from sqlalchemy.orm import noload, selectinload
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import current_secret_values_var
+from agent_eval.core.crypto import DecryptionError
 from agent_eval.core.logging import get_logger
 from agent_eval.db.base import now
 from agent_eval.db.session import open_bypass_session, open_scoped_session
@@ -412,9 +413,36 @@ async def process_execution(candidate: dict[str, Any]) -> bool:
     stage = candidate.get("stage")
     domain_id = candidate.get("domain_id")
     domain_code = candidate.get("domain_code")
-    snapshot = await _load_snapshot(
-        execution_id, project_id, stage, domain_id, domain_code=domain_code
-    )
+    try:
+        snapshot = await _load_snapshot(
+            execution_id, project_id, stage, domain_id, domain_code=domain_code
+        )
+    except DecryptionError as exc:
+        # AUDIT-051：底座 / 环境密文无法用当前密钥环解密（如 SECRET_KEY 轮换后未配置
+        # SECRET_KEY_PREVIOUS）。此前异常直接抛出且 attempts 不增，该记录会每轮被重新
+        # 拾取并无限循环报错；现按候选单条跳过并消耗一次重试额度，退避耗尽后收敛 FAILED，
+        # 其余候选不受影响。
+        logger.warning(
+            "TELEMETRY_SECRET_DECRYPT_FAILED execution=%s provider=%s: %s",
+            execution_id,
+            candidate.get("provider_id"),
+            exc,
+        )
+        return await _commit_result(
+            execution_id=execution_id,
+            project_id=project_id,
+            stage=stage,
+            domain_id=domain_id,
+            domain_code=domain_code,
+            expected_reclaim_count=int(candidate["reclaim_count"]),
+            expected_status=str(candidate["status"]),
+            expected_attempts=int(candidate.get("attempts") or 0),
+            result=telemetry_runner.TelemetryCollectResult.retry_later(
+                f"底座密文解密失败: {exc}"[:2000]
+            ),
+            provider_id=candidate.get("provider_id"),
+            trace_ref=None,
+        )
     if snapshot is None:
         return False
     # P1-05：阶段 B cron 没有执行器上下文，必须显式注入「环境/底座静态密钥 ∪

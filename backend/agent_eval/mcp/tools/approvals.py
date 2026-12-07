@@ -8,7 +8,11 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from agent_eval.mcp.client import InternalBackendClient
-from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
+from agent_eval.mcp.confirm import (
+    consume_confirm_token,
+    ensure_confirmed,
+    issue_confirm_token,
+)
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, project_scope, require
 
@@ -209,11 +213,24 @@ async def manage_approvals_impl(
         return McpToolResult(summary=f"已审批通过审批单 #{aid}", data=data)
     if action in {"reject", "request_changes"}:
         aid = int(require(approval_id, "需要 approval_id"))
+        comment_value = require(comment, "需要 comment")
+        # AUDIT-031：拒绝 / 退回同样会终结审批单（不可撤销），必须两阶段确认
+        params = {"approval_id": aid, "comment": comment_value}
+        pending = await ensure_confirmed(
+            tool_name="manage_approvals",
+            action=action,
+            params=params,
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/approvals/{aid}"),
+            summary=f"{'拒绝' if action == 'reject' else '退回修改'}审批单 #{aid}（不可撤销）",
+        )
+        if pending is not None:
+            return pending
         path = "reject" if action == "reject" else "request-changes"
         data = await client.request_json(
             "POST",
             f"/approvals/{aid}/{path}",
-            json_body={"comment": require(comment, "需要 comment")},
+            json_body={"comment": comment_value},
         )
         return McpToolResult(
             summary=f"已{'拒绝' if action == 'reject' else '退回修改'}审批单 #{aid}",
@@ -272,7 +289,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page_size: int = 20,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """统一提交 / 查询 / 审批 / 撤回。approve 强制两阶段 confirm_token。"""
+        """统一提交 / 查询 / 审批 / 撤回。approve / reject / request_changes 强制两阶段 confirm_token。"""
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):

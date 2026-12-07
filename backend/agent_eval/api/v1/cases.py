@@ -922,6 +922,11 @@ async def import_cases(
                 case.current_version = 1
                 case.created_by = operator
                 case.updated_by = operator
+                # AUDIT-046：与 create_case 同口径按当前项目阶段推导 case_tier，
+                # QA 团队导入的基准用例不再被固定标为 DEV_WORKING。
+                case.case_tier = (
+                    "QA_BASELINE" if current_project_stage_var.get() == "QA" else "DEV_WORKING"
+                )
                 if str(case.review_status).upper() == "APPROVED":
                     case.reviewed_by = operator
                 db.add(case)

@@ -127,6 +127,11 @@ def install_origin_guard(app: FastAPI) -> None:
                             "message": "MCP Origin 不在允许列表内",
                         },
                     )
+            if request.method == "OPTIONS":
+                # AUDIT-030：CORS 预检按规范不携带 Authorization，Origin 白名单校验通过
+                # （或无 Origin）后直接交给 CORS 中间件返回 200 + Access-Control-Allow-*，
+                # 不得被下方的鉴权分支拦成 401。
+                return await call_next(request)
             expected_token = (
                 "" if settings.is_production else (settings.mcp_auth_token or "").strip()
             )

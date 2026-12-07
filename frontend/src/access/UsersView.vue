@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
 import { useBackdropDismiss } from '../composables/useBackdropDismiss'
+import { useConfirm } from '../composables/useConfirm'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import AccessTabs from './AccessTabs.vue'
@@ -22,6 +23,7 @@ const auth = useAuthStore()
 
 const { canPlatform } = usePermissions()
 const toast = useToastStore()
+const confirm = useConfirm()
 
 const users = ref<SystemUser[]>([])
 const roles = ref<Role[]>([])
@@ -429,6 +431,17 @@ async function unlock(): Promise<void> {
 
 async function resetPassword(): Promise<void> {
   if (!selected.value) return
+  // AUDIT-035：重置他人密码不可逆（覆盖密码哈希 + 踢掉其全部会话），必须二次确认。
+  const target = selected.value.display_name || selected.value.username
+  const confirmed = await confirm({
+    title: '重置密码',
+    message: `确定重置「${target}」的密码吗？`,
+    detail: '原密码将立即失效，该用户的全部登录会话会被踢掉，且无法恢复。',
+    confirmText: '重置密码',
+    tone: 'danger',
+    icon: 'warning',
+  })
+  if (!confirmed) return
   saving.value = true
   try {
     const result = await api.users.resetPassword(selected.value.id)
@@ -449,6 +462,16 @@ async function bulkDisable(): Promise<void> {
     toast.error('不能禁用当前登录账号')
     return
   }
+  // AUDIT-035：批量禁用会一次性封停多个账号，必须二次确认。
+  const confirmed = await confirm({
+    title: '批量禁用账号',
+    message: `确定禁用已选的 ${ids.length} 个账号吗？`,
+    detail: '被禁用的账号将立即无法登录；可在账号列表中逐一重新启用。',
+    confirmText: '批量禁用',
+    tone: 'danger',
+    icon: 'warning',
+  })
+  if (!confirmed) return
   saving.value = true
   try {
     const results = await Promise.allSettled(

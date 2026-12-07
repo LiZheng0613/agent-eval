@@ -408,7 +408,8 @@ async def test_pass_rate_excludes_sandbox(client: httpx.AsyncClient) -> None:
             case_version=case_version,
             case_snapshot={},
             source="DEBUG",
-            status="COMPLETED",
+            # AUDIT-022：分母只统计 EXECUTION_FINISHED_STATUSES，DEBUG 用真实已判定状态
+            status="PASS",
             pass_flag=True,
             started_at=datetime.now(),
         )

@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import mask_payload, pagination, resource_ref, web_url
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, project_scope, require
@@ -35,6 +36,7 @@ async def manage_caliber(
     keyword: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     if action in {"impact", "fork", "publish_to_domain", "sync"}:
         from agent_eval.mcp.tools.infra import _l2_action
@@ -87,6 +89,18 @@ async def manage_caliber(
         )
     if action == "delete":
         require(caliber_id, "delete 需要 caliber_id")
+        # AUDIT-031：删除口径不可撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_caliber",
+            action=action,
+            params={"caliber_id": int(caliber_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/calibers/{caliber_id}"),
+            summary=f"删除口径 {caliber_id}（不可撤销）",
+            web_url=web_url("/ops"),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json("DELETE", f"/calibers/{caliber_id}")
         return McpToolResult(
             summary=f"已删除口径 {caliber_id}",
@@ -215,6 +229,7 @@ async def capability_and_datasource(
     is_active: bool | None = None,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     if action in {"impact", "fork", "publish_to_domain", "sync"}:
         from agent_eval.mcp.tools.infra import _l2_action
@@ -289,6 +304,18 @@ async def capability_and_datasource(
         )
     if action == "delete_source":
         require(source_id, "delete_source 需要 source_id")
+        # AUDIT-031：停用 / 删除数据源影响取数链路，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_capability_and_datasource",
+            action=action,
+            params={"source_id": int(source_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/data-sources/{source_id}"),
+            summary=f"停用数据源 {source_id}",
+            web_url=web_url("/ops"),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json("DELETE", f"/data-sources/{source_id}")
         return McpToolResult(
             summary=f"已停用数据源 {source_id}",
@@ -356,6 +383,18 @@ async def capability_and_datasource(
         )
     if action == "delete_capability":
         require(capability_id, "delete_capability 需要 capability_id")
+        # AUDIT-031：停用 / 删除取数能力影响取数链路，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_capability_and_datasource",
+            action=action,
+            params={"capability_id": int(capability_id)},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/capabilities/{capability_id}"),
+            summary=f"停用取数能力 {capability_id}",
+            web_url=web_url("/ops"),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json(
             "DELETE", f"/capabilities/{capability_id}"
         )
@@ -472,8 +511,9 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page_size: int = 20,
         project_id: int | None = None,
         project_code: str | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """完整增删改查业务口径字典。"""
+        """完整增删改查业务口径字典；``delete`` 为两阶段确认。"""
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
                 return await manage_caliber(
@@ -484,6 +524,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     keyword=keyword,
                     page=page,
                     page_size=page_size,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="口径管理操作")
@@ -551,8 +592,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page_size: int = 20,
         project_id: int | None = None,
         project_code: str | None = None,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
-        """覆盖数据源探活/管理、取数能力管理、执行取证与查询取证记录。"""
+        """覆盖数据源探活/管理、取数能力管理、执行取证与查询取证记录。
+
+        ``delete_source`` / ``delete_capability`` 为两阶段确认。
+        """
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
                 return await capability_and_datasource(
@@ -568,6 +613,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     is_active=is_active,
                     page=page,
                     page_size=page_size,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="数据源/取数能力操作")

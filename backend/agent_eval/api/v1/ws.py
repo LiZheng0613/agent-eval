@@ -33,7 +33,10 @@ from agent_eval.models.task import BatchTask
 from agent_eval.schemas.task import ExecutionProgressEvent, TaskProgressEvent
 from agent_eval.services.engine.metrics import compute_task_metrics
 from agent_eval.services.engine.scheduler import scheduler
-from agent_eval.services.notifications.dispatcher import delivery_frame
+from agent_eval.services.notifications.dispatcher import (
+    delivery_frame,
+    resolve_inbox_delivery,
+)
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["实时推送"])
@@ -523,16 +526,21 @@ async def _notification_ws_enabled(user_id: int) -> bool:
 
 
 async def _notification_initial_frames(
-    user_id: int, since_id: int | None
+    user_id: int, since_id: int | None, *, project_id: int | None = None
 ) -> tuple[list[dict], int]:
     async with open_bypass_session() as db:
         conditions = [
             NotificationDelivery.user_id == user_id,
             NotificationDelivery.delivery_kind == "INBOX",
         ]
+        # AUDIT-058：锁定单项目的 PROJECT PAT 只能补推 / 统计本项目内的个人通知
+        if project_id is not None:
+            conditions.append(NotificationEvent.project_id == int(project_id))
         unread = int(
             await db.scalar(
-                select(func.count(NotificationDelivery.id)).where(
+                select(func.count(NotificationDelivery.id))
+                .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+                .where(
                     *conditions,
                     NotificationDelivery.read_at.is_(None),
                 )
@@ -554,20 +562,19 @@ async def _notification_initial_frames(
                 .limit(200)
             )
         ).all()
-        frames = [delivery_frame(delivery, event) for delivery, event in rows]
+        # AUDIT-029：补推的是 INBOX 行，帧内同时给出 inbox_delivery_id 以便客户端 ack
+        frames = [
+            delivery_frame(delivery, event, inbox_delivery_id=int(delivery.id))
+            for delivery, event in rows
+        ]
         return frames, unread
 
 
 async def _notification_ack(user_id: int, delivery_id: int) -> int:
     async with open_bypass_session() as db:
-        row = (
-            await db.execute(
-                select(NotificationDelivery).where(
-                    NotificationDelivery.id == int(delivery_id),
-                    NotificationDelivery.user_id == user_id,
-                )
-            )
-        ).scalar_one_or_none()
+        # AUDIT-029：外部 Agent 按 WS 帧上行 ack 时传入的是 WEBSOCKET 投递行 id，
+        # 已读语义只认 INBOX 行——按同 (event_id, user_id) 映射后再标记，unread_count 才会递减。
+        row = await resolve_inbox_delivery(db, user_id, delivery_id)
         if row is not None and row.read_at is None:
             row.read_at = datetime.now()
             await db.commit()
@@ -617,7 +624,15 @@ async def notification_socket(
 
     queue = await event_bus.subscribe_notifications(user.id)
     try:
-        frames, unread = await _notification_initial_frames(user.id, since_id)
+        frames, unread = await _notification_initial_frames(
+            user.id,
+            since_id,
+            project_id=(
+                int(user.project_id)
+                if user.is_pat and user.project_id is not None
+                else None
+            ),
+        )
         await websocket.accept()
         await websocket.send_json(
             {

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, select
@@ -105,6 +105,21 @@ def in_quiet_hours(config: dict[str, Any] | None, *, now: datetime | None = None
     if start_min < end_min:
         return start_min <= minutes < end_min
     return minutes >= start_min or minutes < end_min
+
+
+def quiet_hours_end(config: dict[str, Any] | None, *, now: datetime | None = None) -> datetime | None:
+    """AUDIT-028：当前处于免打扰时段时，返回免打扰结束的时刻；否则返回 ``None``。"""
+    if not in_quiet_hours(config, now=now):
+        return None
+    cfg = _as_dict(config)
+    try:
+        end_h, end_m = (int(item) for item in str(cfg.get("end")).strip().split(":", 1))
+    except (TypeError, ValueError):
+        return None
+    current = now or datetime.now()
+    end_today = current.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
+    # 跨天窗口（如 22:00→08:00）：当前时刻已过今日结束点则结束点在明日
+    return end_today if end_today > current else end_today + timedelta(days=1)
 
 
 async def _has_platform_permission(db: AsyncSession, user_id: int, permission: str) -> bool:
@@ -660,5 +675,6 @@ __all__ = [
     "MAX_ATTEMPTS",
     "in_quiet_hours",
     "match_event",
+    "quiet_hours_end",
     "user_has_permission",
 ]

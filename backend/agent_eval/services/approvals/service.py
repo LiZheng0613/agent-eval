@@ -29,6 +29,7 @@ from sqlalchemy.orm import defer
 from agent_eval.core.asset_scope import can_manage_domain_assets
 from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import has_platform_permission, is_platform_admin
+from agent_eval.core.cache import read_cache
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, ProjectInfo, current_project_var
 from agent_eval.core.exceptions import (
@@ -94,6 +95,15 @@ _SUBMITTED_EVENT_BY_KIND: dict[str, str] = {
 #: 默认不过期的审批类型（ARCH-009 §4.3）
 _NO_EXPIRY_KINDS: frozenset[str] = frozenset(
     {ApprovalKind.CASE_PROMOTION.value, ApprovalKind.CASE_TRANSFER.value, ApprovalKind.USER_REGISTRATION.value}
+)
+#: AUDIT-040：审批通过即改变成员角色 / 归属的类型，通过后需刷新鉴权缓存并同步令牌资格
+_MEMBERSHIP_APPROVAL_KINDS: frozenset[str] = frozenset(
+    {
+        ApprovalKind.JOIN_PROJECT.value,
+        ApprovalKind.UPGRADE_PROJECT_ROLE.value,
+        ApprovalKind.JOIN_DOMAIN.value,
+        ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+    }
 )
 
 
@@ -1274,8 +1284,37 @@ class ApprovalService:
                 )
             await session.commit()
             await session.refresh(row)
+            await self._after_membership_change(session, row)
             await self._notify_decided(row, user, "approved")
             return await self._serialize(session, row, user, include_detail=True)
+
+    async def _after_membership_change(self, session: AsyncSession, row: ApprovalRequest) -> None:
+        """AUDIT-040：成员角色变更审批通过后刷新鉴权缓存并同步令牌资格。
+
+        - ``bump_epoch`` 让新成员 / 新角色立即生效，不再等最长 60s 的缓存 TTL；
+        - ``sync_tokens_after_membership_change`` 复核该用户全部未吊销 PAT：以更低角色
+          「升级」等导致失去项目令牌资格时同步吊销 / 收敛白名单，与直办路径同口径。
+        """
+        if str(row.kind) not in _MEMBERSHIP_APPROVAL_KINDS:
+            return
+        user_id = int(row.requested_by_id or 0)
+        if not user_id:
+            return
+        from agent_eval.services.workspaces.onboarding import (
+            sync_tokens_after_membership_change,
+        )
+
+        revoked = await sync_tokens_after_membership_change(
+            session, user_id, reason=f"approval_{str(row.kind).lower()}"
+        )
+        if revoked:
+            await session.commit()
+        await read_cache.bump_epoch("u", user_id)
+        if row.target_project_id is not None:
+            await read_cache.bump_epoch("p", int(row.target_project_id))
+        if row.target_domain_id is not None:
+            await read_cache.bump_epoch("d", int(row.target_domain_id))
+        await read_cache.bump_epoch("overview", "global")
 
     async def _mark_case_stale_atomically(self, session: AsyncSession, row: ApprovalRequest) -> None:
         """CASE_* 审批单置 STALE：条件更新 + rowcount 校验（AUDIT-014）。

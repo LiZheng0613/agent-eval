@@ -36,11 +36,26 @@ import { caseTypeLabel } from '../../utils/format'
 import { useBackdropDismiss } from '../../composables/useBackdropDismiss'
 import { useConfirm } from '../../composables/useConfirm'
 import { useToastStore } from '../../stores/toast'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '../../stores/auth'
+import { useWorkspaceStore } from '../../stores/workspace'
+import { aiDraftStorageKey } from '../../utils/aiDraftStorage'
 import SelectButton from '../../components/SelectButton.vue'
 
 // AI 草稿只落在浏览器本地，刷新后可以接着改；不写后端、不自动落库。
-const AI_DRAFT_STORAGE_KEY = 'agent-eval:ai-draft:v1'
+// AUDIT-034：存储键按「当前用户 + 当前项目」隔离，不再使用全局固定键，避免换号 / 跨项目串台。
 const AI_DRAFT_TTL_MS = 24 * 60 * 60 * 1000
+
+/** 当前用户在当前项目下的草稿存储键；无 store 上下文（如单测直接挂载）时退化为匿名键。 */
+function aiDraftStorageKeyForCurrentUser(): string {
+  let userId: number | undefined
+  let projectId: number | undefined
+  if (getActivePinia()) {
+    userId = useAuthStore().user?.id
+    projectId = useWorkspaceStore().currentProjectId()
+  }
+  return aiDraftStorageKey(userId, projectId)
+}
 
 interface StoredAiDraft {
   savedAt: number
@@ -2857,13 +2872,13 @@ function aiDraftScope(): string {
 
 function loadStoredDraft(): StoredAiDraft | null {
   try {
-    const raw = localStorage.getItem(AI_DRAFT_STORAGE_KEY)
+    const raw = localStorage.getItem(aiDraftStorageKeyForCurrentUser())
     if (!raw) return null
     const parsed = JSON.parse(raw) as StoredAiDraft
     if (!parsed || parsed.scope !== aiDraftScope()) return null
     if (!Array.isArray(parsed.drafts) || !parsed.drafts.length) return null
     if (Date.now() - Number(parsed.savedAt || 0) > AI_DRAFT_TTL_MS) {
-      localStorage.removeItem(AI_DRAFT_STORAGE_KEY)
+      clearStoredDraft()
       return null
     }
     return parsed
@@ -2893,7 +2908,7 @@ function persistAiDraft(): void {
       // 恢复自「已应用」草稿时保留标记（写 1 即可，仅用于判断是否已应用过）。
       appliedCount: aiApplied.value ? aiAppliedCount.value : aiRestoredApplied.value ? 1 : 0,
     }
-    localStorage.setItem(AI_DRAFT_STORAGE_KEY, JSON.stringify(payload))
+    localStorage.setItem(aiDraftStorageKeyForCurrentUser(), JSON.stringify(payload))
   } catch {
     // 隐私模式或配额不足时静默降级：仅本次会话可用。
   }
@@ -2901,7 +2916,7 @@ function persistAiDraft(): void {
 
 function clearStoredDraft(): void {
   try {
-    localStorage.removeItem(AI_DRAFT_STORAGE_KEY)
+    localStorage.removeItem(aiDraftStorageKeyForCurrentUser())
   } catch {
     // 忽略本地存储不可用
   }

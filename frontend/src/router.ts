@@ -302,9 +302,10 @@ export const router = createRouter({
 
 export function firstAccessiblePath(
   auth: ReturnType<typeof useAuthStore>,
-  workspace?: Pick<ReturnType<typeof useWorkspaceStore>, 'can'> | null,
+  workspace?: Pick<ReturnType<typeof useWorkspaceStore>, 'can' | 'projects'> | null,
 ): string {
   // R2 FINAL-05：纯函数实现见 utils/accessibleRoute.ts（同时参考平台级与项目级权限）
+  // AUDIT-032：workspace.projects 决定平台运维权者落到项目内 /ops 还是平台级 /admin/ops
   return resolveFirstAccessiblePath(auth, workspace)
 }
 
