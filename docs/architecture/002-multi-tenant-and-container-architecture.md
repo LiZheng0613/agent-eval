@@ -5,12 +5,13 @@ status: Accepted
 version: 2.0.0
 created: 2026-12-03
 updated: 2026-12-05
+superseded_by: docs/architecture/009-unified-approval-and-asset-governance.md
 scope: Backend / PostgreSQL RLS / Trace Storage / Containers / Deployment
 ---
 
 # ARCH-002：多租户隔离、Trace 分治与容器化发布架构设计
 
-> **职责边界**：本文档是 **PostgreSQL 事务级 RLS、Trace 冷热物理分治、五类进程容器化与零停机蓝绿发布** 的权威规范；**三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）、全平台 8 类资产统一协作流转、用户自助注册/引导/主管晋升、数据可见性治理与三类 MCP 令牌体系** 统一以 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 为单一真相源，本文不重复定义。
+> **职责边界**：本文档是 **PostgreSQL 事务级 RLS、Trace 冷热物理分治、五类进程容器化与零停机蓝绿发布** 的权威规范；**三层 RBAC（`PLATFORM → DOMAIN → PROJECT`）、全平台 8 类资产协作边界、用户自助注册/引导/主管晋升、数据可见性治理与三类 MCP 令牌体系** 统一以 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 为单一真相源，**统一审批表 `approval_request` 与全平台审批闭环** 统一以 [`ARCH-009`](009-unified-approval-and-asset-governance.md) 为单一真相源，本文不重复定义。
 > **适用对象**：架构评审、研发/测试协作交接、生产部署运维与后续二次开发参考
 > **技术栈基线**：Python 3.12 / FastAPI / SQLAlchemy 2.0（`AsyncSession` + `asyncpg`）/ Alembic / PostgreSQL 16 / Redis 7 / FastMCP 1.x / Nginx 1.27 / Vue 3.5 + TypeScript 5.6 + Pinia + vue-router 4
 
@@ -88,19 +89,19 @@ flowchart TB
 | **`DomainMember`** | `domain_member` | `UNIQUE(domain_id, user_id)`；`role_id` 指向 `scope='DOMAIN'` 角色 | 业务域级主管/架构师/资产管理员绑定，支持一主多域、零成员直管 `DEV`/`QA` 双项目并写 `DOMAIN` 共享资产。 |
 | **`Project`** | `project` | `domain_id` FK(`RESTRICT`)；`code` 唯一；`stage`（`DEV`\|`QA`，创建后不可改）；**`UNIQUE(domain_id, stage)`**；`max_concurrency`；三类留存天数；`is_active` | 严格保证 **`1 域 = 1 DEV + 1 QA`**。默认留存：DEV 14/30/30 天，QA 180/180/180 天。 |
 | **`ProjectMember`** | `project_member` | `UNIQUE(project_id, user_id)`；`role_id` 指向 `scope='PROJECT'` 角色 | 决定普通用户在当前项目内的业务权限来源。 |
-| **`ProjectJoinRequest`** | `project_join_request` | `user_id`、`project_id`、`requested_role_id`、`status`；部分唯一索引 `uq_join_req_pending_user_project` | 用户自助申请加入项目（由项目负责人、域负责人或超管审批）。 |
 | **`ProjectInvite`** | `project_invite` | `code_hash`（SHA-256 唯一）、`project_id`、`role_id`、`max_uses`/`used_count`、`expires_at`、`revoked_at` | 项目/域负责人签发的邀请码，支持注册或登录后自助入项。 |
-| **`DomainRegistrationRequest`** | `domain_registration_request` | `requester_user_id`、`domain_code`、`status`；部分唯一索引防重复待审 | 团队负责人自助申请新建独立业务域（审批通过后自动创建 `DEV`/`QA` 双项目并授予 `DOMAIN_OWNER`）。 |
+| **`ApprovalRequest`** | `approval_request` | `kind`（11 种）、`status`（统一 8 状态）、`target_scope`、`dedupe_key` 部分唯一索引 `ux_approval_pending_dedupe` | **全平台唯一审批事实表**（见 [`ARCH-009`](009-unified-approval-and-asset-governance.md)），统一承载用例流转、5 类 L2 资产发布/提升、项目内环境转共享、入组/升级、新域注册与自助注册账号审批，取代原分散的 3 张旧审批表。 |
 | **`SysApiToken`** | `sys_api_token` | `user_id`、`token_scope`（`PROJECT`\|`USER`\|`GLOBAL`）、可选 `project_id`、`token_hash`（SHA-256 唯一）、非空 `scopes`、naive `expires_at`、`revoked_at` | 用户绑定型三类 API/MCP 令牌（详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 7 节）。 |
 
-### 3.2 四层数据隔离矩阵（33 个 ORM 模型 + 2 张关联表 = 35 张物理表）
+### 3.2 四层数据隔离矩阵
 
 | 层级 | 作用域条件 | RLS 策略 | 包含数据表 |
 | :--- | :--- | :--- | :--- |
-| **L1 平台全局/控制面层（15 张）** | 不启用 RLS（由应用层三层 RBAC 权限码与归属校验控制） | 无 | `agent_domain`、`domain_member`、`project`、`project_member`、`project_join_request`、`project_invite`、`domain_registration_request`、`sys_api_token`、`sys_user`、`sys_role`、`sys_permission`、`sys_user_role`、`sys_role_permission`、`sys_audit_log`（含可选 `project_id`/`domain_id`）、`grader_eval` |
-| **L2 混合共享层（6 张）** | 三态互斥（`ck_*_scope_exclusive`：`project_id IS NULL OR domain_id IS NULL`）<br>• `PLATFORM`: `pid=NULL, did=NULL`<br>• `DOMAIN`: `pid=NULL, did=D`<br>• `STAGE`: `pid=P, did=NULL` | `p_hybrid_select` + `p_hybrid_write`（含 `app.can_write_domain` 硬校验） | `model_config`、`prompt_template`、`prompt_template_version`、`data_source`、`capability`、`caliber`（5 张业务键表配三段部分唯一索引，版本表配 `(template_id, version)` 唯一约束） |
-| **L3 强隔离业务层（13 张）** | `project_id NOT NULL` | `p_tenant_isolation`（严格匹配 `app.current_project_id`） | `environment`（含 `allow_dev_debug` / `cloned_from_id`）、`environment_variable`、`test_case`、`test_case_revision`、`gold_query`、`fact_result`、`case_candidate`、`batch_task`、`case_retry_request`、`execution_record`、`turn_trace`、`judge_result`、`maintenance_run` |
-| **域级双向流转表（1 张）** | 同域跨阶段参与方可见 | `p_case_flow_participant`（强制 `domain_id` + 源/目标项目匹配） | `case_promotion`（含 `uq_case_promotion_pending_case` / `uq_case_promotion_pending_candidate` 部分唯一索引） |
+| **L1 平台全局/控制面层** | 不启用 RLS（由应用层三层 RBAC 权限码与归属校验控制） | 无 | `agent_domain`、`domain_member`、`project`、`project_member`、`project_invite`、`sys_api_token`、`sys_user`、`sys_role`、`sys_permission`、`sys_user_role`、`sys_role_permission`、`sys_audit_log`（含可选 `project_id`/`domain_id`）、`grader_eval`、`notification_event` |
+| **L2 混合共享层（7 张）** | 三态互斥（`ck_*_scope_exclusive`：`project_id IS NULL OR domain_id IS NULL`）<br>• `PLATFORM`: `pid=NULL, did=NULL`<br>• `DOMAIN`: `pid=NULL, did=D`<br>• `STAGE`: `pid=P, did=NULL` | `p_hybrid_select` + `p_hybrid_write`（含 `app.can_write_domain` 硬校验） | `model_config`、`prompt_template`、`prompt_template_version`、`data_source`、`capability`、`caliber`、`telemetry_provider`（6 张业务键表配三段部分唯一索引，版本表配 `(template_id, version)` 唯一约束） |
+| **L3 强隔离业务层（13 张）** | `project_id NOT NULL` | `p_tenant_isolation`（严格匹配 `app.current_project_id`） | `environment`（含 `allow_dev_debug` / `share_template_in_domain`）、`environment_variable`、`test_case`、`test_case_revision`、`gold_query`、`fact_result`、`case_candidate`、`batch_task`、`case_retry_request`、`execution_record`、`turn_trace`、`judge_result`、`maintenance_run` |
+| **统一审批参与方隔离表（1 张）** | 申请人、源/目标项目参与方及目标域资产维护者可见 | `p_approval_participant`（详见 [`ARCH-009`](009-unified-approval-and-asset-governance.md#33-索引与-postgresql-rls-策略)） | `approval_request`（含全平台统一待审防重部分唯一索引 `ux_approval_pending_dedupe`） |
+| **用户私有通知表（4 张）** | `user_id NOT NULL` | `p_user_owned`（严格匹配 `app.current_user_id`，见 [`ARCH-007`](007-notification-subscriptions-and-agent-loop.md)） | `notification_preference`、`notification_channel`、`notification_subscription`、`notification_delivery` |
 
 ---
 
@@ -114,8 +115,9 @@ flowchart TB
 | :--- | :--- | :--- |
 | `app.bypass_rls` | `'on'` / `'off'` | 仅限受控内部运维/流转/`PLATFORM` 短写入块（`temporary_bypass_rls`），默认 `'off'`。 |
 | `app.current_project_id` | 整数字符串 / `''` | 锁定 L3 业务表与 L2 `STAGE` 行读写范围。 |
-| `app.current_domain_id` | 整数字符串 / `''` | 锁定 L2 `DOMAIN` 行与 `case_promotion` 业务域边界。 |
+| `app.current_domain_id` | 整数字符串 / `''` | 锁定 L2 `DOMAIN` 行与 `approval_request` 业务域边界。 |
 | `app.can_write_domain` | `'on'` / `'off'` | 仅当当前主体持有对应业务域 `domain:asset_write`（含域成员及 QA 维护/负责人）或非降权平台管理员时为 `'on'`，PG 内核级阻断无权主体改写 `DOMAIN` 共享标准（详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 3.3、4.4 节）。 |
+| `app.current_user_id` | 整数字符串 / `''` | 锁定用户私有通知表（`p_user_owned`）与统一审批表申请人本人记录（`p_approval_participant`）。 |
 
 ### 4.2 PostgreSQL RLS 策略定义（`agent_eval/db/rls.py`）
 
@@ -160,16 +162,17 @@ WITH CHECK (
   )
 );
 
--- 3. 域级双向流转表 (case_promotion)
-CREATE POLICY p_case_flow_participant ON case_promotion FOR ALL
+-- 3. 统一审批表 (approval_request，详见 ARCH-009)
+CREATE POLICY p_approval_participant ON approval_request FOR ALL
 USING (
   current_setting('app.bypass_rls', true) = 'on'
+  OR requested_by_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+  OR source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+  OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
   OR (
-    domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
-    AND (
-      source_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
-      OR target_project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
-    )
+    target_scope = 'DOMAIN'
+    AND target_domain_id = NULLIF(current_setting('app.current_domain_id', true), '')::integer
+    AND current_setting('app.can_write_domain', true) = 'on'
   )
 )
 WITH CHECK ( ... 同上 ... );
@@ -213,7 +216,7 @@ WITH CHECK ( ... 同上 ... );
 
 > 双向单血缘并发防冲突、5 重重复流转防呆（零变更守卫 / 基线更新保留 `environment_id` / `QA_GOLDEN` 盲测隔离 / `preserve_golden` 冻结保护 / 撤销与拒绝冷却）详见 [`ARCH-001`](001-rbac-asset-governance-and-onboarding.md) 第 4.6 节：
 
-* **数据库与代理防线**：`case_promotion` 由 `p_case_flow_participant` RLS 与部分唯一索引防并发重复提单；强制目标侧审批、严禁自批（`403 SELF_APPROVAL_FORBIDDEN`）；跨阶段证据通过受控只读代理 `GET /case-flow/promotions/{id}/evidence-trace` 查看，不开放跨项目 Trace 裸读。
+* **数据库与代理防线**：统一审批表 `approval_request` 由 `p_approval_participant` RLS 与统一部分唯一索引 `ux_approval_pending_dedupe` 防并发重复提单；强制目标侧审批、严禁自批（`403 SELF_APPROVAL_FORBIDDEN`）；跨阶段证据通过受控只读代理 `GET /api/v1/approvals/{id}/evidence-trace` 查看，不开放跨项目 Trace 裸读。
 * **直写入口收口**：历史直写接口 `/case-flow/pull` 与 `/case-flow/cases/{id}/sync-upstream` 永久停用（返回 `400 DIRECT_PULL_DISABLED` / `400 DIRECT_SYNC_DISABLED`），统一收口至审批流转接口 `/case-flow/promotions` 与 `/case-flow/transfers`。
 
 ### 6.3 项目级数据治理（方案 A）与通知隔离

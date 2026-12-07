@@ -145,23 +145,76 @@ class RegistrationMode(StrEnum):
     DISABLED = "DISABLED"
 
 
+class ApprovalCategory(StrEnum):
+    """ARCH-009：统一审批单的三大业务类别。"""
+
+    ASSET = "ASSET"
+    CASE = "CASE"
+    ACCESS = "ACCESS"
+
+
+class ApprovalKind(StrEnum):
+    """ARCH-009 §2.1：全平台唯一 11 种审批类型。"""
+
+    ASSET_PUBLISH = "ASSET_PUBLISH"
+    ASSET_PROMOTE_PLATFORM = "ASSET_PROMOTE_PLATFORM"
+    ENV_SHARE_IN_PROJECT = "ENV_SHARE_IN_PROJECT"
+    CASE_PROMOTION = "CASE_PROMOTION"
+    CASE_TRANSFER = "CASE_TRANSFER"
+    JOIN_PROJECT = "JOIN_PROJECT"
+    UPGRADE_PROJECT_ROLE = "UPGRADE_PROJECT_ROLE"
+    JOIN_DOMAIN = "JOIN_DOMAIN"
+    UPGRADE_DOMAIN_ROLE = "UPGRADE_DOMAIN_ROLE"
+    DOMAIN_REGISTRATION = "DOMAIN_REGISTRATION"
+    USER_REGISTRATION = "USER_REGISTRATION"
+
+
 class ApprovalStatus(StrEnum):
-    """入驻 / 注册类申请的审批状态。"""
+    """ARCH-009 §4.1：全系统唯一 8 状态机。"""
 
     PENDING = "PENDING"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
-    CANCELLED = "CANCELLED"
+    CHANGES_REQUESTED = "CHANGES_REQUESTED"
+    WITHDRAWN = "WITHDRAWN"
+    EXPIRED = "EXPIRED"
+    STALE = "STALE"
+    FAILED_PRECONDITION = "FAILED_PRECONDITION"
 
 
-class JoinTargetType(StrEnum):
+#: 全部终态（不可再流转）
+APPROVAL_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {
+        ApprovalStatus.APPROVED.value,
+        ApprovalStatus.REJECTED.value,
+        ApprovalStatus.WITHDRAWN.value,
+        ApprovalStatus.EXPIRED.value,
+        ApprovalStatus.FAILED_PRECONDITION.value,
+    }
+)
+
+#: 允许申请人撤回的状态
+APPROVAL_WITHDRAWABLE_STATUSES: frozenset[str] = frozenset(
+    {
+        ApprovalStatus.PENDING.value,
+        ApprovalStatus.CHANGES_REQUESTED.value,
+        ApprovalStatus.STALE.value,
+    }
+)
+
+#: 允许申请人重新提交的状态
+APPROVAL_RESUBMITTABLE_STATUSES: frozenset[str] = frozenset(
+    {
+        ApprovalStatus.CHANGES_REQUESTED.value,
+        ApprovalStatus.STALE.value,
+    }
+)
+
+
+class ApprovalTargetScope(StrEnum):
     PROJECT = "PROJECT"
     DOMAIN = "DOMAIN"
-
-
-class JoinRequestKind(StrEnum):
-    JOIN = "JOIN"
-    UPGRADE = "UPGRADE"
+    PLATFORM = "PLATFORM"
 
 
 class TokenScopeType(StrEnum):

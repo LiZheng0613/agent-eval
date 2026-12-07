@@ -559,7 +559,7 @@ class BaseTelemetryProvider(Protocol):
   - 升级前端环境表单 [`SettingsView.vue`](../../frontend/src/views/SettingsView.vue)（支持可视化编排多步 `pre_hooks[]`、Cookie 注入项及 `debug_variables` 预览）与 [`environment_collab.py`](../../backend/agent_eval/api/v1/environment_collab.py) 脱敏克隆兼容。
 - **Phase 2（`TelemetryProvider` 底座收口 + 异步回填调度引擎 + SPI/配置化实现）**：
   - Alembic 仅新增 `telemetry_provider`（L2 Hybrid）与 `execution_record` 的 3 个极轻调度状态列（`turn_trace` **零新数据列**，多轨内容全入冷盘 `.json.zst` 的 `telemetry_tracks` 并经 `hydrate.py` 注入 `TurnTraceOut`）；
-  - 实现 `TelemetryProvider` CRUD + 探活 API（权限对齐 `ARCH-001` L2 资产治理）及 `Environment` 绑定配置；
+  - 实现 `TelemetryProvider` CRUD + 探活 API（权限对齐 `ARCH-001` L2 资产治理；跨阶段发布入域与提升至平台统一走 [`ARCH-009`](009-unified-approval-and-asset-governance.md) `approval_request` 审批流，覆盖更新强制保留目标既有 `auth_config`，新建未填鉴权默认 `is_active=False`，且 `asset_impact` 统计 `Environment.telemetry_provider_id` 引用）及 `Environment` 绑定配置；
   - 实现阶段 A 低超时同步钩子、阶段 B [`cron_main.py`](../../backend/agent_eval/cron_main.py) 异步退避补全调度器、手工重拉端点、`GenericHttpTelemetryProvider` 声明式采集器、以及 `BaseTelemetryProvider` SPI 与注册表；
   - Trace 详情页（[`TraceView.vue`](../../frontend/src/views/TraceView.vue) / [`TurnBubble.vue`](../../frontend/src/views/components/case-trace/TurnBubble.vue) / [`TurnDrawer.vue`](../../frontend/src/views/components/case-trace/TurnDrawer.vue)）新增回填状态条、手工重拉按钮、多来源轨道切换器（同步 `tool_calls` 与外部两套轨道互不覆盖共存）、`model_thinking` 思考卡片及 **多次 SQL / Cypher 执行语句与结构化查询结果表格卡片**。
 - **Phase 3（定制开发指南文档 & 全栈回归）**：

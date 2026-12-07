@@ -638,6 +638,18 @@ async def publish_template_to_domain(
             "业务域已存在同编码共享模板，请显式 overwrite_existing=true 后发布新版本"
         )
 
+    # R2-P2-04：直办发布与审批执行必须共用同一加锁顺序（approval_request → 目标资产），
+    # 否则“直办自动完结”与“审批人点通过”并发时会形成 PostgreSQL 40P01 死锁窗口。
+    from agent_eval.services.asset_collaboration import _lock_pending_asset_approvals
+
+    await _lock_pending_asset_approvals(
+        db,
+        kind="ASSET_PUBLISH",
+        resource_type="prompt_template",
+        resource_id=int(source.id),
+        target_domain_id=int(project.domain_id),
+    )
+
     source_ver = await _get_publish_version(
         db, source, source.current_version, project, user
     )
@@ -711,51 +723,23 @@ async def publish_template_to_domain(
             "action": action,
         },
     )
-    await db.commit()
-    return PromptOut.model_validate(await _reload_template(db, target.id))
+    from agent_eval.services.asset_collaboration import (
+        complete_pending_asset_approvals,
+        notify_completed_asset_approvals,
+    )
 
-
-@router.post(
-    "/{template_id}/request-publish",
-    response_model=MessageResponse,
-    summary="DEV 请求 QA 采纳并发布至业务域共享",
-    dependencies=[Depends(require_permission("prompt:write"))],
-)
-async def request_publish_template(
-    template_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: CurrentUser = Depends(get_current_user),
-) -> MessageResponse:
-    project = current_project_var.get()
-    if project is None:
-        raise ValidationError("缺少项目上下文，无法发起业务域发布申请")
-    source = await _get_template(db, template_id)
-    if source.project_id is None or source.project_id != project.id:
-        raise AppError(
-            "仅本团队私有 STAGE 模板可以发起业务域发布申请",
-            code="INVALID_PUBLISH_REQUEST",
-            status_code=400,
-        )
-    write_audit(
+    completed = await complete_pending_asset_approvals(
         db,
-        project_id=project.id,
-        domain_id=project.domain_id,
-        user=user,
-        action="prompt:publish_requested",
-        resource="prompt_template",
-        resource_id=source.id,
-        method="POST",
-        path=f"/api/v1/prompts/{template_id}/request-publish",
-        detail={
-            "template_id": source.id,
-            "code": source.code,
-            "name": source.name,
-            "template_type": source.template_type,
-            "project_id": project.id,
-        },
+        kind="ASSET_PUBLISH",
+        resource_type="prompt_template",
+        resource_id=int(source.id),
+        reviewer=user,
+        result_resource_id=int(target.id),
+        target_domain_id=int(project.domain_id),
     )
     await db.commit()
-    return MessageResponse(message="已提醒同业务域测试负责人采纳发布")
+    await notify_completed_asset_approvals(completed, user)
+    return PromptOut.model_validate(await _reload_template(db, target.id))
 
 
 @router.get("/{template_id}", response_model=PromptOut, summary="模板详情（含全部版本）")

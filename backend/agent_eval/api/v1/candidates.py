@@ -22,8 +22,8 @@ from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationE
 from agent_eval.core.search import keyword_condition
 from agent_eval.core.security import get_current_operator, get_current_user
 from agent_eval.db.session import get_db
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import CaseCandidate
-from agent_eval.models.case_promotion import CasePromotion
 from agent_eval.models.enums import RevisionChangeType
 from agent_eval.models.test_case import TestCase
 from agent_eval.schemas.case import CaseCreate
@@ -220,9 +220,11 @@ async def promote_candidate(
     if candidate.status == "REJECTED":
         raise ValidationError("已拒绝的候选不能转正")
     pending_transfer = await db.scalar(
-        select(CasePromotion.id).where(
-            CasePromotion.source_candidate_id == candidate.id,
-            CasePromotion.status == "PENDING_REVIEW",
+        select(ApprovalRequest.id).where(
+            ApprovalRequest.kind.in_(["CASE_PROMOTION", "CASE_TRANSFER"]),
+            ApprovalRequest.resource_type == "case_candidate",
+            ApprovalRequest.resource_id == candidate.id,
+            ApprovalRequest.status == "PENDING",
         )
     )
     if pending_transfer is not None:

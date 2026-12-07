@@ -1,0 +1,171 @@
+"""审批 Handler 公共契约与安全辅助。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agent_eval.core.context import CurrentUser, ProjectInfo
+
+#: 严禁写入快照 / 哈希 / 通知 / 审计的明文字段名片段
+_SECRET_KEY_MARKERS: tuple[str, ...] = (
+    "api_key",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "private_key",
+    "authorization",
+    "auth_config",
+    "credential",
+    "cookie",
+    "serve_password",
+    "phone",
+    "mobile",
+    "email",
+)
+#: 允许透传的「是否配置了密钥」布尔标记
+_SECRET_FLAGS: frozenset[str] = frozenset(
+    {
+        "has_basic_auth",
+        "has_mtls",
+        "has_api_key",
+        "has_serve_password",
+        "has_auth_config",
+        "credential_required",
+        "credential_configured",
+        "email_masked",
+        "phone_masked",
+    }
+)
+
+
+def is_secret_key(key: str) -> bool:
+    lowered = key.lower()
+    if lowered in _SECRET_FLAGS:
+        return False
+    # 字段名本身是「键名清单 / 计数 / 布尔标记」时不是敏感值
+    if lowered.endswith(("_keys", "_fields", "_count", "_keys_list")):
+        return False
+    return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
+
+
+def redact_payload(value: Any) -> Any:
+    """递归剥离明文密钥；保留 ``*_encrypted`` 密文由调用方决定是否展示。"""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if key_text.lower() in {"request_variables", "variables"}:
+                # ARCH-009 P2-04：用例请求变量可能含手机号 / Token，仅保留键名。
+                if isinstance(item, dict):
+                    cleaned[key_text] = {str(k): "***" for k in item}
+                elif isinstance(item, list):
+                    cleaned[key_text] = [
+                        {str(k): "***" for k in row}
+                        if isinstance(row, dict)
+                        else "***"
+                        for row in item
+                    ]
+                else:
+                    cleaned[key_text] = "***" if item not in (None, "") else item
+                continue
+            if is_secret_key(key_text) and not key_text.lower().endswith("_encrypted"):
+                if isinstance(item, bool):
+                    cleaned[key] = item
+                elif item is not None and item != "":
+                    cleaned[key] = "***"
+                continue
+            cleaned[str(key)] = redact_payload(item)
+        return cleaned
+    if isinstance(value, list):
+        return [redact_payload(item) for item in value]
+    return value
+
+
+def canonical_hash(data: Any) -> str:
+    """对非敏感字段做规范化 JSON 摘要（严禁包含明文密钥）。"""
+    cleaned = redact_payload(data)
+    raw = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+@dataclass(slots=True)
+class ApprovalDraft:
+    kind: str
+    category: str
+    target_scope: str
+    title: str
+    summary: str | None
+    resource_type: str
+    resource_id: int | None
+    resource_code: str | None = None
+    source_domain_id: int | None = None
+    source_project_id: int | None = None
+    target_domain_id: int | None = None
+    target_project_id: int | None = None
+    source_version: int | None = None
+    source_updated_at: Any = None
+    source_hash: str | None = None
+    dedupe_key: str | None = None
+    detail_json: dict[str, Any] = field(default_factory=dict)
+    submit_note: str | None = None
+    status: str = "PENDING"
+    expires_in_days: int | None = None
+
+
+@dataclass(slots=True)
+class ReviewAction:
+    """审批通过时的可选动作参数（按 kind 取值，绝不含明文密钥落库）。"""
+
+    comment: str | None = None
+    approved_role_id: int | None = None
+    preserve_golden: bool = False
+    overwrite_existing: bool = False
+    credential_patch: dict[str, Any] | None = None
+    confirm_no_auth: bool = False
+    break_glass: bool = False
+
+
+class ApprovalHandler:
+    """按 kind 路由的业务执行器。"""
+
+    kinds: frozenset[str] = frozenset()
+
+    async def prepare(
+        self,
+        db: AsyncSession,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        user: CurrentUser,
+        project: ProjectInfo | None,
+    ) -> list[ApprovalDraft]:
+        raise NotImplementedError
+
+    async def stale(self, db: AsyncSession, approval: Any) -> bool:
+        return False
+
+    async def execute(
+        self,
+        db: AsyncSession,
+        approval: Any,
+        *,
+        reviewer: CurrentUser,
+        action: ReviewAction,
+    ) -> int | None:
+        raise NotImplementedError
+
+
+__all__ = [
+    "ApprovalDraft",
+    "ApprovalHandler",
+    "ReviewAction",
+    "canonical_hash",
+    "is_secret_key",
+    "redact_payload",
+]

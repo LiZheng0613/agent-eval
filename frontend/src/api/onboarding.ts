@@ -15,6 +15,7 @@ import type {
   JoinRequestItem,
   MemberCandidate,
   PendingApprovals,
+  ApprovalItem,
   ProjectMemberList,
   RegistrationConfig,
   RegisterResult,
@@ -41,6 +42,64 @@ export interface TokenCreatePayload {
   expires_in_days?: number | null
 }
 
+function toJoinRequestItem(row: ApprovalItem): JoinRequestItem {
+  const detail = row.detail_summary ?? {} as Record<string, unknown>
+  return {
+    id: row.id,
+    target_type: row.target_scope === 'DOMAIN' ? 'DOMAIN' : 'PROJECT',
+    request_kind: row.kind.startsWith('UPGRADE') ? 'UPGRADE' : 'JOIN',
+    project_id: row.target_project_id,
+    domain_id: row.target_domain_id,
+    user_id: row.requested_by_id ?? 0,
+    requested_role_id: Number(detail.requested_role_id ?? 0),
+    requested_role_code: detail.requested_role_code ? String(detail.requested_role_code) : undefined,
+    approved_role_id: detail.approved_role_id ? Number(detail.approved_role_id) : null,
+    reason: row.submit_note ?? row.summary,
+    status: row.status === 'CHANGES_REQUESTED' || row.status === 'STALE'
+      ? 'PENDING'
+      : (row.status as JoinRequestItem['status']),
+    reviewer_id: row.reviewer_id,
+    review_comment: row.review_comment,
+    reviewed_at: row.reviewed_at,
+    created_at: row.created_at,
+    display_name: row.requested_by_name,
+  }
+}
+
+function toDomainRegistrationItem(row: ApprovalItem): DomainRegistrationItem {
+  const detail = row.detail_summary ?? ({} as Record<string, unknown>)
+  return {
+    id: row.id,
+    domain_code: String(detail.domain_code ?? row.resource_code ?? ''),
+    domain_name: String(detail.domain_name ?? row.title),
+    description: detail.description ? String(detail.description) : null,
+    stages: Array.isArray(detail.stages) ? (detail.stages as string[]) : ['DEV', 'QA'],
+    reason: row.submit_note,
+    applicant_id: row.requested_by_id ?? 0,
+    status: row.status === 'CHANGES_REQUESTED' || row.status === 'STALE'
+      ? 'PENDING'
+      : (row.status as DomainRegistrationItem['status']),
+    reviewer_id: row.reviewer_id,
+    review_comment: row.review_comment,
+    reviewed_at: row.reviewed_at,
+    created_domain_id: row.result_resource_id,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    applicant_username: row.requested_by_name,
+  } as DomainRegistrationItem
+}
+
+async function userRegistrationApprovalId(userId: number): Promise<number> {
+  const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+    box: 'incoming',
+    kind: 'USER_REGISTRATION',
+    page_size: 200,
+  })
+  const found = data.items.find((item) => item.resource_id === userId)
+  if (!found) throw new Error('该账号没有待审批的注册申请')
+  return found.id
+}
+
 export const onboardingApi = {
   // ---- 自助注册 ----
   registrationConfig: () => http.get<RegistrationConfig>('/auth/registration-config'),
@@ -58,24 +117,108 @@ export const onboardingApi = {
     http.get<WorkspaceRole[]>('/workspaces/roles', { scope }),
   directory: () => http.get<WorkspaceDirectory>('/workspaces/directory'),
   domainsOverview: () => http.get<DomainsOverview>('/workspaces/domains/overview'),
-  pendingApprovals: () => http.get<PendingApprovals>('/workspaces/approvals/pending'),
+  pendingApprovals: async () => {
+    const [summary, incoming] = await Promise.all([
+      http.get<{ incoming_total: number; by_category?: Record<string, number> }>('/approvals/summary'),
+      http.get<{ items: ApprovalItem[]; total: number }>('/approvals', {
+        box: 'incoming',
+        category: 'ACCESS',
+        status: 'PENDING',
+        page_size: 200,
+      }),
+    ])
+    const rows = incoming.items ?? []
+    return {
+      projects: rows
+        .filter((row) => ['JOIN_PROJECT', 'UPGRADE_PROJECT_ROLE'].includes(row.kind))
+        .map(toJoinRequestItem),
+      domains: rows
+        .filter((row) => ['JOIN_DOMAIN', 'UPGRADE_DOMAIN_ROLE'].includes(row.kind))
+        .map(toJoinRequestItem),
+      domain_registrations: rows
+        .filter((row) => row.kind === 'DOMAIN_REGISTRATION')
+        .map(toDomainRegistrationItem),
+      total: summary.by_category?.ACCESS ?? incoming.total ?? summary.incoming_total,
+    } as PendingApprovals
+  },
 
-  // ---- 加入 / 晋升申请 ----
+  // ---- 加入 / 晋升申请（ARCH-009：统一走 /approvals） ----
   joinRequests: {
-    create: (payload: {
+    create: async (payload: {
       target_type: 'PROJECT' | 'DOMAIN'
       requested_role_id: number
       project_id?: number | null
       domain_id?: number | null
       domain_ids?: number[]
       reason?: string | null
-    }) => http.post<{ created: JoinRequestItem[]; count: number }>('/workspaces/join-requests', payload),
-    mine: () => http.get<JoinRequestItem[]>('/workspaces/join-requests/my'),
-    cancel: (id: number) => http.delete<{ cancelled: boolean }>(`/workspaces/join-requests/${id}`),
-    review: (id: number, payload: { action: 'approve' | 'reject'; approved_role_id?: number | null; comment?: string | null }) =>
-      http.post<JoinRequestItem>(`/workspaces/join-requests/${id}/review`, payload),
-    forProject: (projectId: number) => http.get<JoinRequestItem[]>(`/workspaces/projects/${projectId}/join-requests`),
-    forDomain: (domainId: number) => http.get<JoinRequestItem[]>(`/workspaces/domains/${domainId}/join-requests`),
+      request_kind?: 'JOIN' | 'UPGRADE'
+    }) => {
+      const upgrade = payload.request_kind === 'UPGRADE'
+      const kind =
+        payload.target_type === 'PROJECT'
+          ? upgrade
+            ? 'UPGRADE_PROJECT_ROLE'
+            : 'JOIN_PROJECT'
+          : upgrade
+            ? 'UPGRADE_DOMAIN_ROLE'
+            : 'JOIN_DOMAIN'
+      const data = await http.post<{ created: ApprovalItem[]; count: number }>('/approvals', {
+        kind,
+        project_id: payload.project_id ?? undefined,
+        domain_id: payload.domain_id ?? undefined,
+        domain_ids: payload.domain_ids,
+        requested_role_id: payload.requested_role_id,
+        note: payload.reason,
+      })
+      const created = data.created ?? []
+      return { created: created.map(toJoinRequestItem), count: data.count }
+    },
+    mine: async () => {
+      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+        box: 'outgoing',
+        category: 'ACCESS',
+        page_size: 200,
+      })
+      return data.items.map(toJoinRequestItem)
+    },
+    cancel: async (id: number) => {
+      await http.post(`/approvals/${id}/withdraw`, {})
+      return { cancelled: true }
+    },
+    review: async (
+      id: number,
+      payload: { action: 'approve' | 'reject'; approved_role_id?: number | null; comment?: string | null },
+    ) => {
+      if (payload.action === 'approve') {
+        const detail = await http.post<ApprovalItem>(`/approvals/${id}/approve`, {
+          approved_role_id: payload.approved_role_id,
+          comment: payload.comment,
+        })
+        return toJoinRequestItem(detail)
+      }
+      const detail = await http.post<ApprovalItem>(`/approvals/${id}/reject`, {
+        comment: payload.comment || '不同意该申请',
+      })
+      return toJoinRequestItem(detail)
+    },
+    forProject: async (projectId: number) => {
+      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+        box: 'incoming',
+        category: 'ACCESS',
+        project_id: projectId,
+        page_size: 200,
+      })
+      return data.items.map(toJoinRequestItem)
+    },
+    forDomain: async (domainId: number) => {
+      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+        box: 'incoming',
+        category: 'ACCESS',
+        domain_id: domainId,
+        page_size: 200,
+      })
+      return data.items.map(toJoinRequestItem)
+    },
   },
 
   // ---- 业务域成员 ----
@@ -119,20 +262,57 @@ export const onboardingApi = {
     redeem: (code: string) => http.post<{ target_type: string; role_code: string }>('/workspaces/invites/redeem', { code }),
   },
 
-  // ---- 新业务域注册 ----
+  // ---- 新业务域注册（ARCH-009：统一走 /approvals） ----
   domainRegistrations: {
-    create: (payload: { domain_code: string; domain_name: string; description?: string | null; stages?: string[]; reason?: string | null }) =>
-      http.post<DomainRegistrationItem>('/workspaces/domain-registrations', payload),
-    list: (status?: string) => http.get<DomainRegistrationItem[]>('/workspaces/domain-registrations', { status }),
-    cancel: (id: number) => http.delete<{ cancelled: boolean }>(`/workspaces/domain-registrations/${id}`),
-    review: (id: number, payload: { action: 'approve' | 'reject'; comment?: string | null }) =>
-      http.post<DomainRegistrationItem>(`/workspaces/domain-registrations/${id}/review`, payload),
+    create: async (payload: { domain_code: string; domain_name: string; description?: string | null; stages?: string[]; reason?: string | null }) => {
+      const data = await http.post<{ created: ApprovalItem[] }>('/approvals', {
+        kind: 'DOMAIN_REGISTRATION',
+        domain_code: payload.domain_code,
+        domain_name: payload.domain_name,
+        description: payload.description ?? undefined,
+        stages: payload.stages,
+        note: payload.reason,
+      })
+      const [created] = data.created
+      return toDomainRegistrationItem(created)
+    },
+    list: async (status?: string) => {
+      const data = await http.get<{ items: ApprovalItem[] }>('/approvals', {
+        box: 'outgoing',
+        category: 'ACCESS',
+        kind: 'DOMAIN_REGISTRATION',
+        status,
+        page_size: 200,
+      })
+      return data.items.map(toDomainRegistrationItem)
+    },
+    cancel: async (id: number) => {
+      await http.post(`/approvals/${id}/withdraw`, {})
+      return { cancelled: true }
+    },
+    review: async (id: number, payload: { action: 'approve' | 'reject'; comment?: string | null }) => {
+      const detail =
+        payload.action === 'approve'
+          ? await http.post<ApprovalItem>(`/approvals/${id}/approve`, { comment: payload.comment })
+          : await http.post<ApprovalItem>(`/approvals/${id}/reject`, {
+              comment: payload.comment || '不同意该注册申请',
+            })
+      return toDomainRegistrationItem(detail)
+    },
   },
 
   // ---- 用户（审批 / 多域角色） ----
   users: {
-    approve: (id: number) => http.post<SystemUserDetail>(`/users/${id}/approve`),
-    reject: (id: number) => http.post<SystemUserDetail>(`/users/${id}/reject`),
+    approve: async (id: number) => {
+      const approvalId = await userRegistrationApprovalId(id)
+      return http.post<SystemUserDetail>(`/approvals/${approvalId}/approve`, {})
+    },
+    reject: async (id: number) => {
+      const approvalId = await userRegistrationApprovalId(id)
+      return http.post<SystemUserDetail>(`/approvals/${approvalId}/reject`, {
+        comment: '管理员拒绝该自助注册申请',
+      })
+    },
     setDomainRoles: (id: number, assignments: Array<{ domain_id: number; role_id: number }>) =>
       http.put<SystemUserDetail>(`/users/${id}/domain-roles`, { assignments }),
   },
@@ -168,7 +348,22 @@ export const onboardingApi = {
     requestPublish: (
       kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'telemetry-providers',
       id: number,
-    ) => http.post(`/${kind}/${id}/request-publish`),
+    ) => {
+      if (kind === 'data-sources') {
+        throw new Error('ARCH-009：DataSource 已裁撤向上发布 / 同步，仅保留 impact / fork / deprecate')
+      }
+      const resourceType: Record<string, string> = {
+        calibers: 'caliber',
+        models: 'model_config',
+        capabilities: 'capability',
+        'telemetry-providers': 'telemetry_provider',
+      }
+      return http.post('/approvals', {
+        kind: 'ASSET_PUBLISH',
+        resource_type: resourceType[kind],
+        resource_id: id,
+      })
+    },
     syncUpstream: (
       kind: 'calibers' | 'models' | 'data-sources' | 'capabilities' | 'prompts' | 'telemetry-providers',
       id: number,

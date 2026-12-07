@@ -182,4 +182,9 @@ async def delete_caliber(
 
 
 # ARCH-001 §4.2：业务口径统一协作流转（脱敏 Fork / Publish / Request-Publish / impact / sync-upstream / promote-platform / deprecate）
-register_collaboration_routes(router, CALIBER_SPEC, serialize=lambda asset: CaliberOut.model_validate(asset).model_dump())
+register_collaboration_routes(
+    router,
+    CALIBER_SPEC,
+    serialize=lambda asset: CaliberOut.model_validate(asset).model_dump(),
+    include=frozenset({"impact", "fork", "publish", "sync", "promote", "deprecate"}),
+)

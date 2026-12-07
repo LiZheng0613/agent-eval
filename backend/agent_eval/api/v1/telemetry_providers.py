@@ -507,6 +507,6 @@ register_collaboration_routes(
     TELEMETRY_SPEC,
     serialize=lambda row: _provider_to_out(row, reveal=False).model_dump(),
     include=frozenset(
-        {"impact", "fork", "publish", "request_publish", "sync", "promote", "deprecate"}
+        {"impact", "fork", "publish", "sync", "promote", "deprecate"}
     ),
 )

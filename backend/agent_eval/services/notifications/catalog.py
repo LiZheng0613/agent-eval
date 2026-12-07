@@ -15,6 +15,7 @@ CATEGORY_CASE_FLOW = "CASE_FLOW"
 CATEGORY_ASSET = "ASSET"
 CATEGORY_TELEMETRY = "TELEMETRY"
 CATEGORY_PLATFORM = "PLATFORM"
+CATEGORY_APPROVAL = "APPROVAL"
 
 CATEGORY_LABELS: dict[str, str] = {
     CATEGORY_TASK: "批量任务",
@@ -23,6 +24,7 @@ CATEGORY_LABELS: dict[str, str] = {
     CATEGORY_ASSET: "L2 资产协作",
     CATEGORY_TELEMETRY: "Telemetry 回填",
     CATEGORY_PLATFORM: "平台运维与审计",
+    CATEGORY_APPROVAL: "审批与采纳",
 }
 
 LEVELS = ("info", "success", "warning", "error")
@@ -171,83 +173,6 @@ _register(
     suggested_tools=("get_task_failure_summary", "compare_environments"),
 )
 _register(
-    "case_promotion.submitted",
-    CATEGORY_CASE_FLOW,
-    "收到用例晋级申请",
-    "DEV 向 QA 提交用例晋级，等待评审",
-    "case:read",
-    suggested_tools=("manage_case_flow",),
-)
-_register(
-    "case_promotion.approved",
-    CATEGORY_CASE_FLOW,
-    "用例晋级已通过",
-    "晋级单已审核通过并合入",
-    "case:read",
-    default_level="success",
-    suggested_tools=("manage_case_flow",),
-)
-_register(
-    "case_promotion.changes_requested",
-    CATEGORY_CASE_FLOW,
-    "用例晋级退回修改",
-    "晋级单被要求修改后重新提交",
-    "case:read",
-    default_level="warning",
-    suggested_tools=("manage_case_flow",),
-)
-_register(
-    "case_promotion.rejected",
-    CATEGORY_CASE_FLOW,
-    "用例晋级被拒绝",
-    "晋级单被拒绝",
-    "case:read",
-    default_level="error",
-    suggested_tools=("manage_case_flow",),
-)
-_register(
-    "case_transfer.submitted",
-    CATEGORY_CASE_FLOW,
-    "收到测试下发用例",
-    "QA 向 DEV 下发测试用例，等待接收",
-    "case:read",
-    suggested_tools=("manage_case_flow", "manage_candidate"),
-)
-_register(
-    "case_transfer.candidate_submitted",
-    CATEGORY_CASE_FLOW,
-    "收到测试坏例转交",
-    "QA 将坏例候选转交 DEV 分析",
-    "case:read",
-    suggested_tools=("manage_case_flow", "manage_candidate"),
-)
-_register(
-    "case_transfer.approved",
-    CATEGORY_CASE_FLOW,
-    "测试下发用例已接收",
-    "QA 下发的测试用例已被 DEV 接收",
-    "case:read",
-    default_level="success",
-    suggested_tools=("manage_case_flow",),
-)
-_register(
-    "case_promotion.withdrawn",
-    CATEGORY_CASE_FLOW,
-    "用例流转已撤回",
-    "提交人撤回了在途的晋级 / 流转单",
-    "case:read",
-    default_level="warning",
-    suggested_tools=("manage_case_flow",),
-)
-_register(
-    "prompt.publish_requested",
-    CATEGORY_ASSET,
-    "开发请求采纳 Prompt",
-    "DEV 请求将 Prompt 采纳发布至业务域共享",
-    "prompt:read",
-    suggested_tools=("manage_prompt",),
-)
-_register(
     "prompt.publish_domain",
     CATEGORY_ASSET,
     "业务域共享 Prompt 已更新",
@@ -313,7 +238,130 @@ _register(
 )
 
 
+# --------------------------------------------------------------------------- #
+# ARCH-009 统一审批通知目录（13 个规范事件）
+# --------------------------------------------------------------------------- #
+_register(
+    "approval.case_flow_submitted",
+    CATEGORY_APPROVAL,
+    "收到用例流转申请",
+    "收到用例晋级 / 下发 / 坏例转交申请，等待审批",
+    "case_flow:promote_approve",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.asset_publish_requested",
+    CATEGORY_APPROVAL,
+    "收到共享资产发布申请",
+    "收到 Prompt / 口径 / 能力 / 模型 / 外部底座发布至业务域的申请",
+    "domain:asset_write",
+    scope="DOMAIN",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.asset_promote_requested",
+    CATEGORY_APPROVAL,
+    "收到平台共享提升申请",
+    "收到业务域共享资产提升为平台共享的申请",
+    "domain:manage",
+    scope="PLATFORM",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.env_share_requested",
+    CATEGORY_APPROVAL,
+    "收到环境转共享申请",
+    "收到个人环境转为本项目共享环境的申请",
+    "env:manage_shared",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.project_access_requested",
+    CATEGORY_APPROVAL,
+    "收到项目入组申请",
+    "收到项目加入 / 项目角色升级申请",
+    "project:members:manage",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.domain_access_requested",
+    CATEGORY_APPROVAL,
+    "收到业务域加入申请",
+    "收到业务域加入 / 业务域角色升级申请",
+    "domain:members:manage",
+    scope="DOMAIN",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.domain_registration_requested",
+    CATEGORY_APPROVAL,
+    "收到新业务域注册申请",
+    "收到新业务域注册待审申请",
+    "domain:manage",
+    scope="PLATFORM",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.user_registration_requested",
+    CATEGORY_APPROVAL,
+    "收到新用户注册待审",
+    "收到自助注册待激活账号",
+    "user:write",
+    scope="PLATFORM",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.approved",
+    CATEGORY_APPROVAL,
+    "审批已通过",
+    "你提交的审批申请已通过",
+    "",
+    scope="USER",
+    default_level="success",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.rejected",
+    CATEGORY_APPROVAL,
+    "审批被拒绝",
+    "你提交的审批申请已被拒绝",
+    "",
+    scope="USER",
+    default_level="error",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.changes_requested",
+    CATEGORY_APPROVAL,
+    "审批退回修改",
+    "你提交的审批申请被退回修改",
+    "",
+    scope="USER",
+    default_level="warning",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.expired",
+    CATEGORY_APPROVAL,
+    "审批已过期",
+    "你提交的审批申请已超时自动过期",
+    "",
+    scope="USER",
+    default_level="warning",
+    suggested_tools=("manage_approvals",),
+)
+_register(
+    "approval.withdrawn",
+    CATEGORY_APPROVAL,
+    "审批申请已撤回",
+    "申请人撤回了在途审批申请",
+    "",
+    suggested_tools=("manage_approvals",),
+)
+
+
 __all__ = [
+    "CATEGORY_APPROVAL",
     "CATEGORY_ASSET",
     "CATEGORY_CASE_FLOW",
     "CATEGORY_LABELS",

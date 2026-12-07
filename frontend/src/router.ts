@@ -69,6 +69,12 @@ const projectRoutes: RouteRecordRaw[] = [
     },
   },
   {
+    path: 'approvals',
+    name: 'approvals',
+    component: () => import('./views/ApprovalsView.vue'),
+    meta: { title: '审批中心' },
+  },
+  {
     path: 'promotions',
     name: 'promotions',
     component: () => import('./views/PromotionsView.vue'),
@@ -178,6 +184,20 @@ const routes: RouteRecordRaw[] = [
         name: 'domains-home',
         component: () => import('./views/admin/DomainsView.vue'),
         meta: { title: '多项目总览' },
+      },
+    ],
+  },
+  {
+    // ARCH-009 §8.1：全局顶级审批中心，所有活跃登录用户（含零项目用户）可访问。
+    path: '/approvals',
+    name: 'global-approvals',
+    component: () => import('./components/GovernanceShell.vue'),
+    children: [
+      {
+        path: '',
+        name: 'approvals-global',
+        component: () => import('./views/ApprovalsView.vue'),
+        meta: { title: '审批中心' },
       },
     ],
   },

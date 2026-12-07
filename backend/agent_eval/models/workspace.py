@@ -164,68 +164,6 @@ class DomainMember(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
 
 
-class ProjectJoinRequest(Base, TimestampMixin):
-    """项目 / 领域加入或角色升级申请（ARCH-001 §8.3）。"""
-
-    __tablename__ = "project_join_request"
-    __table_args__ = (
-        Index(
-            "uq_join_request_pending_project",
-            "user_id",
-            "project_id",
-            unique=True,
-            postgresql_where=text(
-                "status = 'PENDING' AND target_type = 'PROJECT' AND project_id IS NOT NULL"
-            ),
-        ),
-        Index(
-            "uq_join_request_pending_domain",
-            "user_id",
-            "domain_id",
-            unique=True,
-            # PROJECT 申请同样携带 domain_id，必须限定 target_type 才不会误伤同域多项目申请
-            postgresql_where=text(
-                "status = 'PENDING' AND target_type = 'DOMAIN' AND domain_id IS NOT NULL"
-            ),
-        ),
-        Index("ix_join_request_target_status", "target_type", "status"),
-        Index("ix_join_request_project_status", "project_id", "status"),
-        Index("ix_join_request_domain_status", "domain_id", "status"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    target_type: Mapped[str] = mapped_column(
-        String(16), nullable=False, comment="PROJECT / DOMAIN"
-    )
-    request_kind: Mapped[str] = mapped_column(
-        String(16), nullable=False, comment="JOIN / UPGRADE"
-    )
-    project_id: Mapped[int | None] = mapped_column(
-        ForeignKey("project.id", ondelete="CASCADE"), nullable=True
-    )
-    domain_id: Mapped[int | None] = mapped_column(
-        ForeignKey("agent_domain.id", ondelete="CASCADE"), nullable=True
-    )
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("sys_user.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    requested_role_id: Mapped[int] = mapped_column(
-        ForeignKey("sys_role.id", ondelete="RESTRICT"), nullable=False
-    )
-    approved_role_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sys_role.id", ondelete="SET NULL"), nullable=True
-    )
-    reason: Mapped[str | None] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="PENDING", comment="PENDING / APPROVED / REJECTED / CANCELLED"
-    )
-    reviewer_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sys_user.id", ondelete="SET NULL"), nullable=True
-    )
-    review_comment: Mapped[str | None] = mapped_column(Text)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
 class ProjectInvite(Base):
     """项目 / 领域邀请码（库内仅存 SHA-256 哈希）。"""
 
@@ -261,39 +199,3 @@ class ProjectInvite(Base):
         ForeignKey("sys_user.id", ondelete="SET NULL"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
-
-
-class DomainRegistrationRequest(Base, TimestampMixin):
-    """新业务域注册申请（审批通过后原子建域 + DEV/QA + DOMAIN_OWNER）。"""
-
-    __tablename__ = "domain_registration_request"
-    __table_args__ = (
-        Index(
-            "uq_domain_registration_pending_code",
-            "domain_code",
-            unique=True,
-            postgresql_where=text("status = 'PENDING'"),
-        ),
-        Index("ix_domain_registration_applicant", "applicant_id", "status"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    domain_code: Mapped[str] = mapped_column(String(64), nullable=False)
-    domain_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    description: Mapped[str | None] = mapped_column(Text)
-    stages: Mapped[list | None] = mapped_column(JSON, comment='["DEV","QA"]')
-    reason: Mapped[str | None] = mapped_column(Text)
-    applicant_id: Mapped[int] = mapped_column(
-        ForeignKey("sys_user.id", ondelete="CASCADE"), nullable=False
-    )
-    status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="PENDING", comment="PENDING / APPROVED / REJECTED / CANCELLED"
-    )
-    reviewer_id: Mapped[int | None] = mapped_column(
-        ForeignKey("sys_user.id", ondelete="SET NULL"), nullable=True
-    )
-    review_comment: Mapped[str | None] = mapped_column(Text)
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_domain_id: Mapped[int | None] = mapped_column(
-        ForeignKey("agent_domain.id", ondelete="SET NULL"), nullable=True
-    )

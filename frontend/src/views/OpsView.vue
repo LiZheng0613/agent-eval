@@ -68,6 +68,12 @@ const router = useRouter()
 const canReadPlatformOps = computed(
   () => auth.isAdmin || canPlatform('ops:workers:read') || canPlatform('ops:platform:read'),
 )
+const canManageDomain = computed(
+  () =>
+    auth.isAdmin ||
+    Boolean(workspace.currentProject?.can_manage_domain) ||
+    canInProject('domain:asset_write'),
+)
 
 const TABS = computed(() =>
   ALL_TABS.filter((item) =>
@@ -531,6 +537,7 @@ const caliberForm = reactive({
 async function loadCalibers(): Promise<void> {
   const pageData = await api.calibers.list({ page_size: 100 })
   calibers.value = pageData.items
+  await loadPendingAssetMap('calibers', pageData.items.map((item) => item.id))
 }
 
 function resetCaliberForm(): void {
@@ -596,6 +603,27 @@ async function submitCaliber(): Promise<void> {
 // ---- ARCH-001 §4.2：全 L2 资产统一协作入口（业务口径 / 数据源 / 取数能力）----
 type AssetKind = 'calibers' | 'data-sources' | 'capabilities'
 const assetBusy = ref<number | null>(null)
+const pendingAssetIds = reactive<Record<string, Record<number, boolean>>>({
+  calibers: {},
+  capabilities: {},
+})
+
+async function loadPendingAssetMap(kind: AssetKind, ids: number[]): Promise<void> {
+  if (kind === 'data-sources' || !ids.length) return
+  const resourceType = kind === 'calibers' ? 'caliber' : 'capability'
+  try {
+    const data = await api.approvals.pendingMap(resourceType, ids)
+    const next: Record<number, boolean> = {}
+    for (const key of Object.keys(data.items)) next[Number(key)] = true
+    pendingAssetIds[kind] = next
+  } catch {
+    pendingAssetIds[kind] = {}
+  }
+}
+
+function isAssetPending(kind: AssetKind, id: number): boolean {
+  return Boolean(pendingAssetIds[kind]?.[id])
+}
 
 /** 每类资产的写权限码（申请发布等协作入口必须显式校验写权限） */
 const ASSET_WRITE_PERM: Record<AssetKind, string> = {
@@ -625,6 +653,16 @@ async function assetFork(kind: AssetKind, item: { id: number; name: string }): P
 }
 
 async function assetPublish(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
+  if (
+    !(await confirm({
+      title: '发布至业务域共享',
+      message: `确认将「${item.name}」直接发布为业务域共享资产？`,
+      detail: '覆盖更新会保留目标既有密钥；缺密模型 / 底座默认停用。若存在在途申请，将自动完结并通知申请人。',
+      confirmText: '确认发布',
+    }))
+  ) {
+    return
+  }
   assetBusy.value = item.id
   try {
     await onboardingApi.assets.publish(kind, item.id, true)
@@ -643,9 +681,20 @@ async function assetRequestPublish(kind: AssetKind, item: { id: number; name: st
     toast.error(`申请发布需要 ${ASSET_WRITE_PERM[kind]} 权限`)
     return
   }
+  if (
+    !(await confirm({
+      title: '申请发布至业务域',
+      message: `确认提交「${item.name}」的业务域发布申请？`,
+      detail: '审批通过前不会改变线上共享资产；可在审批中心撤回。',
+      confirmText: '提交申请',
+    }))
+  ) {
+    return
+  }
   try {
     await onboardingApi.assets.requestPublish(kind, item.id)
-    toast.success('已提醒同业务域测试 / 开发负责人采纳发布')
+    toast.success('已提交业务域发布审批申请')
+    await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -674,9 +723,19 @@ async function assetSyncUpstream(kind: AssetKind, item: { id: number; name: stri
 }
 
 async function assetPromote(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
+  if (
+    !(await confirm({
+      title: '提升至全平台共享',
+      message: `确认将「${item.name}」提升为平台共享资产？`,
+      detail: '仅系统管理员可直接执行；源密钥会被剥离，缺密时默认停用。',
+      confirmText: '确认提升',
+    }))
+  ) {
+    return
+  }
   try {
-    const result = (await onboardingApi.assets.promotePlatform(kind, item.id)) as { status: string }
-    toast.success(result.status === 'PROMOTED' ? '已沉淀为平台共享资产' : '已向系统管理员提交 DOMAIN → PLATFORM 提升申请')
+    await onboardingApi.assets.promotePlatform(kind, item.id)
+    toast.success('已沉淀为平台共享资产')
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -932,6 +991,7 @@ async function loadCapabilities(): Promise<void> {
     ...(showInactiveCapabilities.value ? {} : { is_active: true }),
   })
   capabilities.value = pageData.items
+  await loadPendingAssetMap('capabilities', pageData.items.map((item) => item.id))
   if (capabilityForm.source_id === null && sources.value.length) {
     capabilityForm.source_id = sources.value[0].id
   }
@@ -1962,9 +2022,10 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetFork('calibers', item)">派生</button>
                   <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('caliber:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetSyncUpstream('calibers', item)">吸收上游</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('calibers', item)">发布至域</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" @click="assetRequestPublish('calibers', item)">申请发布</button>
-                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('caliber:write')" class="btn-ghost btn-xs" @click="assetPromote('calibers', item)">提升至平台</button>
+                  <span v-if="isAssetPending('calibers', item.id)" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[9px] font-semibold text-sky-700">审批中</span>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('caliber:write') && canManageDomain && !isAssetPending('calibers', item.id)" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('calibers', item)">发布至域</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('caliber:write') && !canManageDomain && !isAssetPending('calibers', item.id)" class="btn-ghost btn-xs" @click="assetRequestPublish('calibers', item)">申请发布</button>
+                  <button v-if="item.scope_type === 'DOMAIN' && auth.isAdmin && !isAssetPending('calibers', item.id)" class="btn-ghost btn-xs" @click="assetPromote('calibers', item)">提升至平台</button>
                   <button class="btn-ghost btn-xs" @click="assetImpact('calibers', item)">影响面</button>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('caliber:write')" class="btn-ghost btn-xs" @click="assetDeprecate('calibers', item)">软废弃</button>
                   <button
@@ -2130,13 +2191,9 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               </td>
               <td class="td">
                 <div class="flex flex-wrap justify-end gap-1">
-                  <!-- Phase 2 协作：影响面 / Fork / 发布至域 / 同步上游 / 软废弃（endpoint_url 与 auth_config 绝不随 Fork 复制） -->
+                  <!-- ARCH-009：DataSource 物理库强绑定，彻底裁撤发布 / 提升 / 同步上游，仅保留 Fork / 影响面 / 软废弃 -->
                   <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetFork('data-sources', item)">派生</button>
-                  <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetSyncUpstream('data-sources', item)">吸收上游</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('data-sources', item)">发布至域</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetRequestPublish('data-sources', item)">申请发布</button>
-                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetPromote('data-sources', item)">提升至平台</button>
                   <button class="btn-ghost btn-xs" @click="assetImpact('data-sources', item)">影响面</button>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetDeprecate('data-sources', item)">软废弃</button>
                   <button
@@ -2285,9 +2342,10 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetFork('capabilities', item)">派生</button>
                   <button v-if="item.scope_type === 'STAGE' && item.forked_from_id && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetSyncUpstream('capabilities', item)">吸收上游</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('capabilities', item)">发布至域</button>
-                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetRequestPublish('capabilities', item)">申请发布</button>
-                  <button v-if="item.scope_type === 'DOMAIN' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetPromote('capabilities', item)">提升至平台</button>
+                  <span v-if="isAssetPending('capabilities', item.id)" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[9px] font-semibold text-sky-700">审批中</span>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write') && canManageDomain && !isAssetPending('capabilities', item.id)" class="btn-ghost btn-xs" :disabled="assetBusy === item.id" @click="assetPublish('capabilities', item)">发布至域</button>
+                  <button v-if="item.scope_type === 'STAGE' && canInProject('capability:write') && !canManageDomain && !isAssetPending('capabilities', item.id)" class="btn-ghost btn-xs" @click="assetRequestPublish('capabilities', item)">申请发布</button>
+                  <button v-if="item.scope_type === 'DOMAIN' && auth.isAdmin && !isAssetPending('capabilities', item.id)" class="btn-ghost btn-xs" @click="assetPromote('capabilities', item)">提升至平台</button>
                   <button class="btn-ghost btn-xs" @click="assetImpact('capabilities', item)">影响面</button>
                   <button v-if="item.scope_type !== 'STAGE' && canInProject('capability:write')" class="btn-ghost btn-xs" @click="assetDeprecate('capabilities', item)">软废弃</button>
                   <button

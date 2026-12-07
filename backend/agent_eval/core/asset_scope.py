@@ -52,6 +52,7 @@ def _asset_kind(model: type) -> str:
         "Caliber": "caliber",
         "Capability": "capability",
         "DataSource": "data_source",
+        "TelemetryProvider": "telemetry_provider",
     }.get(name, name.lower())
 
 

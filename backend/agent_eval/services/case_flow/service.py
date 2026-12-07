@@ -29,7 +29,13 @@ from agent_eval.core.context import (
     current_domain_code_var,
     current_project_stage_var,
 )
-from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from agent_eval.core.exceptions import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from agent_eval.core.logging import get_logger
 from agent_eval.core.permissions import (
     PermissionCode,
@@ -43,16 +49,15 @@ from agent_eval.core.search import (
 from agent_eval.core.secret_masker import mask_nested
 from agent_eval.db.base import now
 from agent_eval.db.session import open_bypass_session
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber, CaseCandidate
 from agent_eval.models.capability import Capability
-from agent_eval.models.case_promotion import CasePromotion
-from agent_eval.models.enums import ExecutionStatus
+from agent_eval.models.enums import ApprovalKind, ExecutionStatus
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.gold_query import GoldQuery
 from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.test_case import TestCase, TestCaseRevision
-from agent_eval.models.user import SysUser
 from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.schemas.case_flow import (
     PromotionDetail,
@@ -66,6 +71,7 @@ from agent_eval.schemas.case_flow import (
     UpstreamDiff,
     UpstreamUpdateItem,
 )
+from agent_eval.services.approvals.handlers.base import canonical_hash, redact_payload
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
@@ -83,6 +89,87 @@ GATE3_WINDOW_DAYS = 14
 _SIMILAR_THRESHOLD = 0.62
 
 logger = get_logger(__name__)
+
+#: ARCH-009：用例流转审批单统一落在 ``approval_request``（唯一审批表）。
+_CASE_FLOW_KINDS: tuple[str, ...] = (
+    ApprovalKind.CASE_PROMOTION.value,
+    ApprovalKind.CASE_TRANSFER.value,
+)
+
+#: ARCH-009 Clean-Slate：用例流转直接使用统一 8 状态，不再保留旧状态映射层。
+
+
+def _flow_lineage_expr():
+    """把 ``detail_json.lineage_key`` 提升为可比较的 SQL 字符串表达式。"""
+    return ApprovalRequest.detail_json["lineage_key"].as_string()
+
+
+def _new_flow_approval(
+    *,
+    source: Project,
+    target: Project,
+    direction: str,
+    source_case_id: int | None,
+    source_candidate_id: int | None,
+    lineage: str | None,
+    attached_trace_uid: str | None,
+    source_revision_version: int,
+    source_snapshot: dict[str, Any],
+    target_case_id: int | None,
+    action_type: str,
+    passed: bool,
+    gate_report: dict[str, Any],
+    evidence_snapshot: dict[str, Any] | None,
+    submit_note: str | None,
+    submitted_by: str,
+    requested_by_id: int | None,
+    title: str,
+    summary: str,
+) -> ApprovalRequest:
+    kind = (
+        ApprovalKind.CASE_PROMOTION.value
+        if direction == "DEV_TO_QA"
+        else ApprovalKind.CASE_TRANSFER.value
+    )
+    dedupe = (
+        f"CASE_FLOW:D:{source.domain_id}:L:{lineage}"
+        if lineage
+        else f"CASE_FLOW:CAND:{source_candidate_id}"
+    )
+    return ApprovalRequest(
+        kind=kind,
+        category="CASE",
+        status="PENDING" if passed else "FAILED_PRECONDITION",
+        target_scope="PROJECT",
+        source_domain_id=source.domain_id,
+        source_project_id=source.id,
+        target_domain_id=target.domain_id,
+        target_project_id=target.id,
+        resource_type="test_case" if source_case_id is not None else "case_candidate",
+        resource_id=source_case_id,
+        resource_code=str(source_snapshot.get("code") or "") or None,
+        result_resource_id=target_case_id,
+        source_version=source_revision_version,
+        title=title[:255],
+        summary=summary[:4000],
+        submit_note=submit_note,
+        requested_by_id=requested_by_id,
+        requested_by_name=submitted_by,
+        dedupe_key=dedupe,
+        detail_json=redact_payload(
+            {
+                "direction": direction,
+                "action_type": action_type,
+                "lineage_key": lineage,
+                "source_candidate_id": source_candidate_id,
+                "attached_trace_uid": attached_trace_uid,
+                "source_snapshot": source_snapshot,
+                "gate_report": gate_report,
+                "evidence_snapshot": evidence_snapshot,
+            }
+        ),
+    )
+
 
 
 # ---------------------------------------------------------------------- #
@@ -1835,8 +1922,7 @@ async def submit_promotion(
     ordered = list(dict.fromkeys(int(cid) for cid in source_case_ids))
     if not ordered:
         raise ValidationError("至少选择一条用例")
-    created: list[CasePromotion] = []
-    source_codes: dict[int, str] = {}
+    created: list[ApprovalRequest] = []
     async with open_bypass_session() as db:
         source, target, direction = await _load_transfer_pair(db, source_project_id)
         await _require_project_permission(
@@ -1846,11 +1932,12 @@ async def submit_promotion(
         pending_case_ids = set(
             (
                 await db.execute(
-                    select(CasePromotion.source_case_id).where(
-                        CasePromotion.source_project_id == source.id,
-                        CasePromotion.target_project_id == target.id,
-                        CasePromotion.status == "PENDING_REVIEW",
-                        CasePromotion.source_case_id.in_(ordered),
+                    select(ApprovalRequest.resource_id).where(
+                        ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                        ApprovalRequest.source_project_id == source.id,
+                        ApprovalRequest.target_project_id == target.id,
+                        ApprovalRequest.status == "PENDING",
+                        ApprovalRequest.resource_id.in_(ordered),
                     )
                 )
             ).scalars().all()
@@ -1872,10 +1959,11 @@ async def submit_promotion(
             # ARCH-001 §4.3 防线 3：同血缘双向单在途锁（不分方向）
             in_flight = (
                 await db.execute(
-                    select(CasePromotion.id).where(
-                        CasePromotion.domain_id == source.domain_id,
-                        CasePromotion.lineage_key == lineage,
-                        CasePromotion.status == "PENDING_REVIEW",
+                    select(ApprovalRequest.id).where(
+                        ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                        ApprovalRequest.source_domain_id == source.domain_id,
+                        _flow_lineage_expr() == lineage,
+                        ApprovalRequest.status == "PENDING",
                     )
                 )
             ).scalars().all()
@@ -1891,23 +1979,30 @@ async def submit_promotion(
                 )
             else:
                 report, evidence = await _run_transfer_gates(db, case, target)
-            promotion = CasePromotion(
-                domain_id=source.domain_id,
-                source_project_id=source.id,
-                target_project_id=target.id,
-                source_case_id=case.id,
-                lineage_key=lineage,
+            promotion = _new_flow_approval(
+                source=source,
+                target=target,
                 direction=direction,
+                source_case_id=case.id,
+                source_candidate_id=None,
+                lineage=lineage,
                 attached_trace_uid=attached_trace_uid,
                 source_revision_version=case.current_version,
                 source_snapshot=snapshot,
                 target_case_id=report.get("target_case_id"),
                 action_type=report["action_type"],
-                status="PENDING_REVIEW" if report["passed"] else "GATE_FAILED",
+                passed=bool(report["passed"]),
                 gate_report=report,
                 evidence_snapshot=evidence,
                 submit_note=note,
                 submitted_by=operator.username,
+                requested_by_id=operator.id,
+                title=(
+                    f"用例晋级申请 · {case.code}"
+                    if direction == "DEV_TO_QA"
+                    else f"用例下发申请 · {case.code}"
+                ),
+                summary=note or f"{operator.username} 提交用例 {case.code} 流转申请",
             )
             db.add(promotion)
             try:
@@ -1918,7 +2013,6 @@ async def submit_promotion(
                     "该血缘已有在途流转单，请等待审批或先撤回"
                 ) from exc
             created.append(promotion)
-            source_codes[int(case.id)] = case.code
             if report["passed"]:
                 _audit(
                     db,
@@ -1942,45 +2036,8 @@ async def submit_promotion(
                     },
                 )
         await db.commit()
-        try:
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            for item in created:
-                if str(item.status) != "PENDING_REVIEW":
-                    continue
-                event_type = (
-                    "case_promotion.submitted"
-                    if item.direction == "DEV_TO_QA"
-                    else "case_transfer.submitted"
-                )
-                source_code = source_codes.get(int(item.source_case_id or 0), "")
-                await emit_notification_event(
-                    event_type,
-                    project_id=item.target_project_id,
-                    domain_id=item.domain_id,
-                    actor=operator,
-                    resource_type="case_promotion",
-                    resource_id=item.id,
-                    title=(
-                        "收到用例晋级申请"
-                        if item.direction == "DEV_TO_QA"
-                        else "收到测试下发用例"
-                    ),
-                    message=(
-                        f"{operator.username} 提交了用例 {source_code or item.source_case_id} 的"
-                        f"{'晋级申请' if item.direction == 'DEV_TO_QA' else '下发流转'}"
-                    ),
-                    payload={
-                        "promotion_id": item.id,
-                        "direction": item.direction,
-                        "source_project_id": item.source_project_id,
-                        "target_project_id": item.target_project_id,
-                    },
-                )
-        except Exception:
-            logger.exception("用例流转提交通知埋点异常（已忽略）")
+        # ARCH-009：审批提交通知统一由 ApprovalService._notify_submitted 发射，
+        # 不再保留旧 case_promotion.* / case_transfer.* 双轨事件。
         return [PromotionOut.model_validate(item) for item in created]
 
 
@@ -2059,9 +2116,11 @@ async def transfer_candidate_to_dev(
                 resolved_trace_uid = None
 
         pending = await db.scalar(
-            select(CasePromotion.id).where(
-                CasePromotion.source_candidate_id == candidate.id,
-                CasePromotion.status == "PENDING_REVIEW",
+            select(ApprovalRequest.id).where(
+                ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                ApprovalRequest.resource_type == "case_candidate",
+                ApprovalRequest.resource_id == candidate.id,
+                ApprovalRequest.status == "PENDING",
             )
         )
         if pending is not None:
@@ -2090,10 +2149,11 @@ async def transfer_candidate_to_dev(
         # ARCH-001 §4.3 防线 3：同血缘双向单在途锁（不分方向）
         in_flight = (
             await db.execute(
-                select(CasePromotion.id).where(
-                    CasePromotion.domain_id == source.domain_id,
-                    CasePromotion.lineage_key == lineage,
-                    CasePromotion.status == "PENDING_REVIEW",
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                    ApprovalRequest.source_domain_id == source.domain_id,
+                    _flow_lineage_expr() == lineage,
+                    ApprovalRequest.status == "PENDING",
                 )
             )
         ).scalars().all()
@@ -2102,24 +2162,26 @@ async def transfer_candidate_to_dev(
                 "该血缘已有在途流转单（DEV→QA 或 QA→DEV），同血缘同一时刻仅允许 1 张在途单："
                 + "、".join(str(item) for item in in_flight)
             )
-        promotion = CasePromotion(
-            domain_id=source.domain_id,
-            source_project_id=source.id,
-            target_project_id=target.id,
+        promotion = _new_flow_approval(
+            source=source,
+            target=target,
+            direction="QA_TO_DEV",
             source_case_id=source_case.id if source_case is not None else None,
             source_candidate_id=candidate.id,
-            lineage_key=lineage,
-            direction="QA_TO_DEV",
+            lineage=lineage,
             attached_trace_uid=resolved_trace_uid,
             source_revision_version=source_revision_version,
             source_snapshot=snapshot,
             target_case_id=report.get("target_case_id"),
             action_type=report["action_type"],
-            status="PENDING_REVIEW" if report["passed"] else "GATE_FAILED",
+            passed=bool(report["passed"]),
             gate_report=report,
             evidence_snapshot=None,
             submit_note=note,
             submitted_by=operator.username,
+            requested_by_id=operator.id,
+            title=f"坏例转交开发 · 候选 #{candidate.id}",
+            summary=note or f"{operator.username} 将候选 #{candidate.id} 转交开发分析",
         )
         db.add(promotion)
         candidate.status = "TRIAGED"
@@ -2145,36 +2207,18 @@ async def transfer_candidate_to_dev(
                 },
             )
         await db.commit()
-        try:
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            await emit_notification_event(
-                "case_transfer.candidate_submitted",
-                project_id=target.id,
-                domain_id=source.domain_id,
-                actor=operator,
-                resource_type="case_candidate",
-                resource_id=candidate.id,
-                title="收到测试坏例转交",
-                message=(
-                    f"{operator.username} 将坏例候选 #{candidate.id} 转交 DEV 分析"
-                ),
-                level="warning",
-                payload={
-                    "candidate_id": candidate.id,
-                    "promotion_id": promotion.id,
-                },
-            )
-        except Exception:
-            logger.exception("坏例转交通知埋点异常（已忽略）")
+        # ARCH-009：统一走 ApprovalService 的 approval.case_flow_submitted。
         return PromotionOut.model_validate(promotion)
 
 
-def _forbid_self_review(promotion: CasePromotion, reviewer: CurrentUser) -> None:
-    """同一用户不得审批自己发起的流转单（双向都适用）。"""
-    if promotion.submitted_by == reviewer.username:
+def _forbid_self_review(
+    promotion: ApprovalRequest, reviewer: CurrentUser, *, break_glass: bool = False
+) -> None:
+    """同一用户不得审批自己发起的流转单；仅超管显式 break_glass 放行。"""
+    if (
+        promotion.submitted_by == reviewer.username
+        and not (break_glass and is_platform_admin(reviewer))
+    ):
         raise ForbiddenError(
             "禁止审批自己发起的流转单", code="SELF_APPROVAL_FORBIDDEN"
         )
@@ -2200,11 +2244,14 @@ async def _validate_attached_trace(
 
 async def _load_promotion_for_update(
     db: AsyncSession, promotion_id: int
-) -> CasePromotion:
+) -> ApprovalRequest:
     promotion = (
         await db.execute(
-            select(CasePromotion)
-            .where(CasePromotion.id == promotion_id)
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.id == promotion_id,
+                ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+            )
             .with_for_update()
         )
     ).scalar_one_or_none()
@@ -2215,7 +2262,7 @@ async def _load_promotion_for_update(
 
 async def _approve_qa_to_dev(
     db: AsyncSession,
-    promotion: CasePromotion,
+    promotion: ApprovalRequest,
     *,
     reviewer: CurrentUser,
     comment: str | None,
@@ -2415,32 +2462,119 @@ async def _approve_qa_to_dev(
     )
     if source_case is not None:
         source_case.updated_by = reviewer.username
-    submitted_user_id = await db.scalar(
-        select(SysUser.id).where(SysUser.username == promotion.submitted_by)
-    )
     await db.commit()
-    try:
-        from agent_eval.services.notifications.emitter import emit_notification_event
-
-        await emit_notification_event(
-            "case_transfer.approved",
-            project_id=promotion.source_project_id,
-            domain_id=promotion.domain_id,
-            actor=reviewer,
-            owner_user_id=submitted_user_id,
-            resource_type="case_promotion",
-            resource_id=promotion.id,
-            title="测试下发用例已接收",
-            message=f"{reviewer.username} 已接收用例 {target_case.code} 的测试下发",
-            payload={
-                "promotion_id": promotion.id,
-                "direction": promotion.direction,
-                "target_case_id": target_case.id,
-            },
-        )
-    except Exception:
-        logger.exception("用例流转审批通知埋点异常（已忽略）")
+    # ARCH-009：通知统一由 ApprovalService._notify_decided 发射。
     return PromotionOut.model_validate(promotion)
+
+
+async def refresh_case_flow_for_resubmit(
+    db: AsyncSession,
+    approval: ApprovalRequest,
+    operator: CurrentUser,
+) -> dict[str, Any]:
+    """R2-P1-02 / ANTI-P1-05：CASE 审批单重提时重新执行四道 / 三道门禁。
+
+    门禁不通过时抛出 ``FAILED_PRECONDITION``（409），原审批单保持
+    ``CHANGES_REQUESTED`` / ``STALE``，绝不进入 ``PENDING`` 后绕过门禁合入。
+    """
+    kind = str(approval.kind)
+    if kind not in _CASE_FLOW_KINDS:
+        raise ValidationError("仅用例流转审批单可以刷新门禁")
+    target = (
+        await db.get(Project, int(approval.target_project_id))
+        if approval.target_project_id is not None
+        else None
+    )
+    if target is None:
+        raise ConflictError("目标项目已不存在，无法重新提交")
+    source_case: TestCase | None = None
+    candidate: CaseCandidate | None = None
+    direction = "DEV_TO_QA" if kind == ApprovalKind.CASE_PROMOTION.value else "QA_TO_DEV"
+    if str(approval.resource_type) == "case_candidate":
+        candidate = (
+            await db.get(CaseCandidate, int(approval.resource_id))
+            if approval.resource_id is not None
+            else None
+        )
+        if candidate is None:
+            raise ConflictError("候选用例已不存在，无法重新提交")
+        if candidate.promoted_case_id is not None:
+            source_case = await db.get(TestCase, int(candidate.promoted_case_id))
+        if source_case is not None and source_case.deleted_at is None:
+            snapshot = await _latest_snapshot(db, source_case)
+            probe = source_case
+            source_revision_version = int(source_case.current_version)
+            source_case_id: int | None = int(source_case.id)
+        else:
+            source_case = None
+            draft = candidate.draft if isinstance(candidate.draft, dict) else {}
+            snapshot = dict(draft)
+            snapshot.setdefault("query", candidate.raw_question)
+            snapshot.setdefault("code", f"CANDIDATE-{candidate.id}")
+            snapshot.setdefault("name", str(candidate.raw_question or "")[:80])
+            snapshot.setdefault("case_type", "SINGLE")
+            source_project = (
+                await db.get(Project, int(approval.source_project_id))
+                if approval.source_project_id is not None
+                else None
+            )
+            if source_project is None:
+                raise ConflictError("源项目已不存在，无法重新提交")
+            probe = _probe_case_from_snapshot(snapshot, int(source_project.id))
+            source_revision_version = 0
+            source_case_id = None
+        report, evidence = await _run_transfer_gates(db, probe, target)
+        lineage = (
+            _ensure_lineage(source_case) if source_case is not None else _ensure_lineage(probe)
+        )
+        source_updated_at = candidate.updated_at
+    else:
+        source_case = (
+            await db.get(TestCase, int(approval.resource_id))
+            if approval.resource_id is not None
+            else None
+        )
+        if source_case is None or source_case.deleted_at is not None:
+            raise ConflictError("源用例已删除，无法重新提交")
+        if direction == "DEV_TO_QA":
+            report, evidence = await _run_gates(
+                db,
+                source_case,
+                int(target.id),
+                target_domain_id=int(target.domain_id),
+                operator=operator,
+            )
+        else:
+            report, evidence = await _run_transfer_gates(db, source_case, target)
+        snapshot = await _latest_snapshot(db, source_case)
+        lineage = _ensure_lineage(source_case)
+        source_revision_version = int(source_case.current_version)
+        source_case_id = int(source_case.id)
+        source_updated_at = source_case.updated_at
+
+    if not report.get("passed"):
+        raise AppError(
+            "用例流转门禁未通过，请修正后重新提交",
+            code="FAILED_PRECONDITION",
+            status_code=409,
+        )
+    redacted_snapshot = redact_payload(snapshot)
+    return {
+        "source_snapshot": redacted_snapshot,
+        "gate_report": redact_payload(report),
+        "evidence_snapshot": redact_payload(evidence) if evidence is not None else None,
+        "action_type": str(report.get("action_type") or "CREATE"),
+        "target_case_id": report.get("target_case_id"),
+        "result_resource_id": report.get("target_case_id"),
+        "source_version": source_revision_version,
+        "source_updated_at": source_updated_at,
+        "source_hash": canonical_hash(redacted_snapshot),
+        "direction": direction,
+        "lineage_key": lineage,
+        "source_case_id": source_case_id,
+        "source_candidate_id": int(candidate.id) if candidate is not None else None,
+        "resource_code": str(snapshot.get("code") or "") or None,
+    }
 
 
 async def approve_promotion(
@@ -2450,6 +2584,7 @@ async def approve_promotion(
     reviewer: CurrentUser,
     comment: str | None = None,
     preserve_golden: bool = False,
+    break_glass: bool = False,
 ) -> PromotionOut:
     """审批合入流转单。
 
@@ -2461,9 +2596,9 @@ async def approve_promotion(
         promotion = await _load_promotion_for_update(db, promotion_id)
         if int(project_id) != promotion.target_project_id:
             raise ForbiddenError("只能在流转目标项目内评审该流转单")
-        if promotion.status != "PENDING_REVIEW":
+        if promotion.status != "PENDING":
             raise ConflictError("仅待评审的流转单可以批准")
-        _forbid_self_review(promotion, reviewer)
+        _forbid_self_review(promotion, reviewer, break_glass=break_glass)
         if preserve_golden and not (
             promotion.direction == "DEV_TO_QA" and promotion.action_type == "UPDATE"
         ):
@@ -2683,32 +2818,7 @@ async def approve_promotion(
             detail=detail,
         )
         await db.commit()
-        submitted_user_id = await db.scalar(
-            select(SysUser.id).where(SysUser.username == promotion.submitted_by)
-        )
-        try:
-            from agent_eval.services.notifications.emitter import (
-                emit_notification_event,
-            )
-
-            await emit_notification_event(
-                "case_promotion.approved",
-                project_id=promotion.source_project_id,
-                domain_id=promotion.domain_id,
-                actor=reviewer,
-                owner_user_id=submitted_user_id,
-                resource_type="case_promotion",
-                resource_id=promotion.id,
-                title="用例晋级已通过",
-                message=f"{reviewer.username} 已批准用例 {source_case.code} 晋级",
-                payload={
-                    "promotion_id": promotion.id,
-                    "target_case_id": target_case.id,
-                    "source_case_id": source_case.id,
-                },
-            )
-        except Exception:
-            logger.exception("用例晋级审批通知埋点异常（已忽略）")
+        # ARCH-009：通知统一由 ApprovalService._notify_decided 发射。
         return PromotionOut.model_validate(promotion)
 
 
@@ -2727,7 +2837,7 @@ async def _review_decision(
         promotion = await _load_promotion_for_update(db, promotion_id)
         if int(project_id) != promotion.target_project_id:
             raise ForbiddenError("只能在流转目标项目内评审该流转单")
-        if promotion.status != "PENDING_REVIEW":
+        if promotion.status != "PENDING":
             raise ConflictError("仅待评审的流转单可以评审")
         _forbid_self_review(promotion, reviewer)
         await _require_target_maintainer(
@@ -2758,44 +2868,7 @@ async def _review_decision(
             },
         )
         await db.commit()
-        try:
-            mapping = {
-                "case_promotion:changes_requested": (
-                    "case_promotion.changes_requested",
-                    "用例晋级退回修改",
-                    "warning",
-                ),
-                "case_promotion:rejected": (
-                    "case_promotion.rejected",
-                    "用例晋级被拒绝",
-                    "error",
-                ),
-            }
-            resolved = mapping.get(action)
-            if resolved is not None:
-                from agent_eval.services.notifications.emitter import (
-                    emit_notification_event,
-                )
-
-                event_type, title, level = resolved
-                await emit_notification_event(
-                    event_type,
-                    project_id=promotion.source_project_id,
-                    domain_id=promotion.domain_id,
-                    actor=reviewer,
-                    resource_type="case_promotion",
-                    resource_id=promotion.id,
-                    title=title,
-                    message=f"{reviewer.username} 处理了流转单 #{promotion.id}：{comment or title}",
-                    level=level,
-                    payload={
-                        "promotion_id": promotion.id,
-                        "direction": promotion.direction,
-                        "status": status,
-                    },
-                )
-        except Exception:
-            logger.exception("用例流转评审通知埋点异常（已忽略）")
+        # ARCH-009：统一走 ApprovalService 的 approval.* 通知。
         return PromotionOut.model_validate(promotion)
 
 
@@ -2807,7 +2880,7 @@ async def withdraw_promotion(
         promotion = await _load_promotion_for_update(db, promotion_id)
         if int(project_id) != promotion.source_project_id:
             raise ForbiddenError("只能在流转发起项目内撤回该流转单")
-        if promotion.status != "PENDING_REVIEW":
+        if promotion.status != "PENDING":
             raise ConflictError("仅待审批的流转单可以撤回")
 
         # 发起方项目负责人 / 维护者（case_flow:promote_approve）或提交本人可撤回；不再硬编码角色名
@@ -2844,26 +2917,7 @@ async def withdraw_promotion(
             },
         )
         await db.commit()
-        try:
-            from agent_eval.services.notifications.emitter import emit_notification_event
-
-            await emit_notification_event(
-                "case_promotion.withdrawn",
-                project_id=promotion.source_project_id,
-                domain_id=promotion.domain_id,
-                actor=operator,
-                resource_type="case_promotion",
-                resource_id=promotion.id,
-                title="用例流转已撤回",
-                message=f"{operator.username} 撤回了流转单 #{promotion.id}",
-                level="warning",
-                payload={
-                    "promotion_id": promotion.id,
-                    "direction": promotion.direction,
-                },
-            )
-        except Exception:
-            logger.exception("用例流转撤回通知埋点异常（已忽略）")
+        # ARCH-009：统一走 ApprovalService 的 approval.withdrawn 通知。
         return PromotionOut.model_validate(promotion)
 
 
@@ -2926,38 +2980,39 @@ async def list_promotions(
     if operator is not None:
         await _require_case_read(db, operator, project_id)
     conditions: list[Any] = [
+        ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
         or_(
-            CasePromotion.source_project_id == project_id,
-            CasePromotion.target_project_id == project_id,
-        )
+            ApprovalRequest.source_project_id == project_id,
+            ApprovalRequest.target_project_id == project_id,
+        ),
     ]
     if status:
-        conditions.append(CasePromotion.status == status)
+        conditions.append(ApprovalRequest.status == status)
     if box == "incoming":
-        conditions.append(CasePromotion.target_project_id == project_id)
+        conditions.append(ApprovalRequest.target_project_id == project_id)
     elif box == "outgoing":
-        conditions.append(CasePromotion.source_project_id == project_id)
+        conditions.append(ApprovalRequest.source_project_id == project_id)
     elif direction in {"submitted", "review"}:
         # 兼容旧前端：submitted=我发起的，review=待我审批
         conditions.append(
-            CasePromotion.source_project_id == project_id
+            ApprovalRequest.source_project_id == project_id
             if direction == "submitted"
-            else CasePromotion.target_project_id == project_id
+            else ApprovalRequest.target_project_id == project_id
         )
     elif direction in {"DEV_TO_QA", "QA_TO_DEV"}:
-        conditions.append(CasePromotion.direction == direction)
+        conditions.append(ApprovalRequest.detail_json["direction"].as_string() == direction)
     total = int(
         (
             await db.execute(
-                select(func.count()).select_from(CasePromotion).where(*conditions)
+                select(func.count()).select_from(ApprovalRequest).where(*conditions)
             )
         ).scalar_one()
     )
     rows = (
         await db.execute(
-            select(CasePromotion)
+            select(ApprovalRequest)
             .where(*conditions)
-            .order_by(CasePromotion.created_at.desc(), CasePromotion.id.desc())
+            .order_by(ApprovalRequest.created_at.desc(), ApprovalRequest.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -2974,8 +3029,8 @@ async def get_promotion_detail(
     promotion_id: int, *, project_id: int, operator: CurrentUser | None = None
 ) -> PromotionDetail:
     async with open_bypass_session() as db:
-        promotion = await db.get(CasePromotion, promotion_id)
-        if promotion is None:
+        promotion = await db.get(ApprovalRequest, promotion_id)
+        if promotion is None or promotion.kind not in _CASE_FLOW_KINDS:
             raise NotFoundError("晋级单不存在")
         if project_id not in (
             promotion.source_project_id,
@@ -3032,8 +3087,8 @@ async def get_promotion_evidence_trace(
     请求 / 响应报文统一经 ``mask_nested`` + ``redact_secrets`` 脱敏，不泄露环境密钥。
     """
     async with open_bypass_session() as db:
-        promotion = await db.get(CasePromotion, promotion_id)
-        if promotion is None:
+        promotion = await db.get(ApprovalRequest, promotion_id)
+        if promotion is None or promotion.kind not in _CASE_FLOW_KINDS:
             raise NotFoundError("晋级单不存在")
         if project_id not in (
             promotion.source_project_id,

@@ -149,12 +149,13 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 8 种 `InputType` 全部落地。版本演进：`DEMO-SINGLE-001` 与 `PLAN-SINGLE-001`
 均具备 `CREATE → UPDATE → ROLLBACK` 完整历史。
 
-流转单（`case_promotion`）覆盖：
+统一审批单（`approval_request`，详见 `ARCH-009`）覆盖：
 
-- `DEV_TO_QA`：`APPROVED` 3 / `PENDING_REVIEW` 2 / `CHANGES_REQUESTED` 1 /
-  `REJECTED` 1 / `GATE_FAILED` 1 / `WITHDRAWN` 1；
-- `QA_TO_DEV`：2 条，其中 1 条携带真实 `FAIL` 执行的 `attached_trace_uid`，
+- `CASE_PROMOTION`（`DEV_TO_QA`）：`APPROVED` 3 / `PENDING` 2 / `CHANGES_REQUESTED` 1 /
+  `REJECTED` 1 / `FAILED_PRECONDITION` 1 / `WITHDRAWN` 1；
+- `CASE_TRANSFER`（`QA_TO_DEV`）：2 条，其中 1 条携带真实 `FAIL` 执行的 `attached_trace_uid`，
   另 1 条由 `case_candidate` 坏例转交 `source_candidate_id`；
+- 资产 / 环境 / 入组 / 新域 / 自助注册审批样例：覆盖 `ASSET_PUBLISH`、`ENV_SHARE_IN_PROJECT`、`JOIN_PROJECT`、`DOMAIN_REGISTRATION`、`USER_REGISTRATION`；
 - `case_candidate` 覆盖 `NEW` / `TRIAGED` / `PROMOTED` / `REJECTED`，跨
   `ask-bill-qa` / `ask-bill-dev` / `ask-plan-qa` / `ask-cause-qa`。
 
@@ -205,7 +206,7 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 ## 8. 推荐演示走查路线
 
 1. `admin` 登录：总览大盘 → 三业务域趋势 / P95 / Run 对比 → 环境对比；
-2. `bill_director`：`/domains` 查看问账域晋级总览，审批 `PENDING_REVIEW` 流转单；
+2. `bill_director`：`/domains` 查看问账域总览，在 `/approvals` 统一审批中心处理 `PENDING` 审批单（用例晋级、资产发布、入组申请）；
 3. `bill_qa_lead`：QA 基线 / 黄金盲测（DEV 不可见）、失败追问自检、人工定责；
 4. `bill_dev_lead`：DEV 个人环境、ARCH-006 多步鉴权环境、草稿生态与本域协作；
 5. `qa_owner`：批量任务、续做、重试、草稿沙箱、通知订阅与外部通道；

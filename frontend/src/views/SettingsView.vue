@@ -65,6 +65,7 @@ import {
   roleLabel,
 } from '../utils/format'
 import { useToastStore } from '../stores/toast'
+import { useAuthStore } from '../stores/auth'
 import { fetchAllPages } from '../utils/pagination'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
@@ -72,9 +73,16 @@ import { useWorkspaceStore } from '../stores/workspace'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const toast = useToastStore()
+const auth = useAuthStore()
 const workspaceStore = useWorkspaceStore()
 const currentStage = computed(() => workspaceStore.currentProject?.stage ?? null)
 const { canInProject } = usePermissions()
+const canManageDomain = computed(
+  () =>
+    auth.isAdmin ||
+    Boolean(workspaceStore.currentProject?.can_manage_domain) ||
+    canInProject('domain:asset_write'),
+)
 const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
@@ -121,6 +129,8 @@ function switchTab(tab: TabKey): void {
 
 // ------------------------------------------------------------------ 环境
 const environments = ref<Environment[]>([])
+const pendingEnvIds = ref<Record<number, boolean>>({})
+const pendingModelIds = ref<Record<number, boolean>>({})
 const telemetryProviders = ref<TelemetryProvider[]>([])
 const envLoading = ref(false)
 const envVisibility = ref<'ALL' | 'SHARED' | 'PERSONAL'>('ALL')
@@ -335,6 +345,42 @@ async function loadTelemetryProviders(): Promise<void> {
   }
 }
 
+async function loadPendingEnvMap(): Promise<void> {
+  if (!environments.value.length) {
+    pendingEnvIds.value = {}
+    return
+  }
+  try {
+    const data = await api.approvals.pendingMap(
+      'environment',
+      environments.value.map((item) => item.id),
+    )
+    const next: Record<number, boolean> = {}
+    for (const key of Object.keys(data.items)) next[Number(key)] = true
+    pendingEnvIds.value = next
+  } catch {
+    pendingEnvIds.value = {}
+  }
+}
+
+async function loadPendingModelMap(): Promise<void> {
+  if (!models.value.length) {
+    pendingModelIds.value = {}
+    return
+  }
+  try {
+    const data = await api.approvals.pendingMap(
+      'model_config',
+      models.value.map((item) => item.id),
+    )
+    const next: Record<number, boolean> = {}
+    for (const key of Object.keys(data.items)) next[Number(key)] = true
+    pendingModelIds.value = next
+  } catch {
+    pendingModelIds.value = {}
+  }
+}
+
 async function loadEnvironments(): Promise<boolean> {
   if (!canInProject('environment:read')) return true
   envLoading.value = true
@@ -345,6 +391,7 @@ async function loadEnvironments(): Promise<boolean> {
       include_archived: includeArchived.value,
     })
     environments.value = page.items
+    await loadPendingEnvMap()
     return true
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -842,9 +889,20 @@ async function toggleArchiveEnv(item: Environment): Promise<void> {
 }
 
 async function requestPublishEnv(item: Environment): Promise<void> {
+  if (
+    !(await confirm({
+      title: '申请转为项目共享环境',
+      message: `确认将个人环境「${item.name}」申请转为项目共享？`,
+      detail: '审批人将看到变量键名与敏感变量数量（零明文）。通过后环境对全项目可见，请确认不含私人账号 / Token。',
+      confirmText: '提交申请',
+    }))
+  ) {
+    return
+  }
   try {
     await api.environments.requestPublish(item.id)
-    toast.success(`已提交环境「${item.name}」发布至业务域的审批申请`)
+    toast.success(`已提交环境「${item.name}」转共享审批申请`)
+    await loadPendingEnvMap()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -886,12 +944,26 @@ function envMoreItems(item: Environment): ActionMenuItem[] {
       onSelect: () => void toggleArchiveEnv(item),
     },
   ]
-  if (item.visibility === 'PERSONAL') {
-    items.push({
-      key: 'request-publish',
-      label: '申请发布为共享环境',
-      onSelect: () => void requestPublishEnv(item),
-    })
+  if (
+    item.visibility === 'PERSONAL' &&
+    item.owner_user_id === auth.user?.id &&
+    !canInProject('env:manage_shared') &&
+    canInProject('environment:write')
+  ) {
+    if (pendingEnvIds.value[item.id]) {
+      items.push({
+        key: 'request-publish',
+        label: '审批中（不可重复申请）',
+        disabled: true,
+        onSelect: () => undefined,
+      })
+    } else {
+      items.push({
+        key: 'request-publish',
+        label: '申请发布为共享环境',
+        onSelect: () => void requestPublishEnv(item),
+      })
+    }
   }
   items.push({
     key: 'remove',
@@ -1266,8 +1338,18 @@ function modelFork(item: { id: number; name: string }): Promise<void> {
   )
 }
 
-function modelPublish(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(item, '已共享给当前业务域（版本已递增，保留历史版本）', () =>
+async function modelPublish(item: { id: number; name: string }): Promise<void> {
+  if (
+    !(await confirm({
+      title: '共享给当前业务域',
+      message: `确认将模型「${item.name}」直接发布为业务域共享模型？`,
+      detail: '覆盖更新会保留目标既有密钥；缺密模型默认停用。',
+      confirmText: '确认发布',
+    }))
+  ) {
+    return
+  }
+  await runModelAsset(item, '已共享给当前业务域（版本已递增，保留历史版本）', () =>
     onboardingApi.assets.publish('models', item.id, true),
   )
 }
@@ -1277,9 +1359,20 @@ async function modelRequestPublish(item: { id: number; name: string }): Promise<
     toast.error('申请共享需要模型写权限')
     return
   }
+  if (
+    !(await confirm({
+      title: '申请共享至业务域',
+      message: `确认提交模型「${item.name}」的业务域共享申请？`,
+      detail: '审批通过前不会改变线上共享模型，可在审批中心撤回。',
+      confirmText: '提交申请',
+    }))
+  ) {
+    return
+  }
   try {
     await onboardingApi.assets.requestPublish('models', item.id)
-    toast.success('已通知当前业务域负责人审核共享申请')
+    toast.success('已提交业务域共享审批申请')
+    await loadPendingModelMap()
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '操作失败')
   }
@@ -1289,11 +1382,19 @@ function modelSyncUpstream(item: { id: number; name: string }): Promise<void> {
   return runModelAsset(item, '已同步源模型的最新配置', () => onboardingApi.assets.syncUpstream('models', item.id))
 }
 
-function modelPromote(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(
-    item,
-    '已提交全平台共享申请（拥有平台权限时将直接生效）',
-    () => onboardingApi.assets.promotePlatform('models', item.id),
+async function modelPromote(item: { id: number; name: string }): Promise<void> {
+  if (
+    !(await confirm({
+      title: '提升至全平台共享',
+      message: `确认将模型「${item.name}」提升为全平台共享模型？`,
+      detail: '仅系统管理员可执行；源密钥会被剥离，缺密时默认停用。',
+      confirmText: '确认提升',
+    }))
+  ) {
+    return
+  }
+  await runModelAsset(item, '已沉淀为全平台共享模型', () =>
+    onboardingApi.assets.promotePlatform('models', item.id),
   )
 }
 
@@ -1352,25 +1453,35 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
       })
     }
     if (item.scope_type === 'STAGE') {
-      shareItems.push({
-        key: 'publish',
-        label: '共享给当前业务域',
-        title: '发布为业务域共享模型，供同业务域其他阶段复用',
-        disabled: busy,
-        onSelect: () => void modelPublish(item),
-      })
-      shareItems.push({
-        key: 'request-publish',
-        label: '申请共享至业务域',
-        title: '通知业务域负责人审核并采纳为域共享模型',
-        onSelect: () => void modelRequestPublish(item),
-      })
+      if (pendingModelIds.value[item.id]) {
+        items.push({
+          key: 'pending',
+          label: '审批中（不可重复申请）',
+          disabled: true,
+          onSelect: () => undefined,
+        })
+      } else if (canManageDomain.value) {
+        shareItems.push({
+          key: 'publish',
+          label: '共享给当前业务域',
+          title: '发布为业务域共享模型，供同业务域其他阶段复用',
+          disabled: busy,
+          onSelect: () => void modelPublish(item),
+        })
+      } else {
+        shareItems.push({
+          key: 'request-publish',
+          label: '申请共享至业务域',
+          title: '提交业务域共享审批，由域维护者审核',
+          onSelect: () => void modelRequestPublish(item),
+        })
+      }
     }
-    if (item.scope_type === 'DOMAIN') {
+    if (item.scope_type === 'DOMAIN' && auth.isAdmin) {
       shareItems.push({
         key: 'promote',
         label: '共享给全平台',
-        title: '提交审批或提升为全平台通用共享模型',
+        title: '仅系统管理员可直接提升为全平台共享模型',
         disabled: busy,
         onSelect: () => void modelPromote(item),
       })
@@ -1407,6 +1518,7 @@ async function loadModels(): Promise<boolean> {
   try {
     const page = await api.models.list({ page_size: 200 })
     models.value = page.items
+    await loadPendingModelMap()
     return true
   } catch (exc) {
     toast.error(errorMessage(exc))

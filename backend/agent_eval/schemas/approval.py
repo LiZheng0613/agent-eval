@@ -1,0 +1,77 @@
+"""ARCH-009 唯一规范审批 API Schema。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from agent_eval.models.enums import ApprovalKind
+
+
+class ApprovalSubmitRequest(BaseModel):
+    """统一提交请求体：``kind`` + 业务字段（可平铺或放在 ``payload``）。"""
+
+    kind: ApprovalKind
+    payload: dict[str, Any] = Field(default_factory=dict)
+    note: str | None = Field(default=None, max_length=4000)
+
+    resource_type: str | None = None
+    resource_id: int | None = None
+    project_id: int | None = None
+    domain_id: int | None = None
+    domain_ids: list[int] | None = None
+    requested_role_id: int | None = None
+    case_ids: list[int] | None = None
+    candidate_id: int | None = None
+    env_id: int | None = None
+    overwrite_existing: bool = False
+    changelog: str | None = Field(default=None, max_length=512)
+    domain_code: str | None = None
+    domain_name: str | None = None
+    description: str | None = None
+    stages: list[str] | None = None
+
+    def merged_payload(self) -> dict[str, Any]:
+        data = dict(self.payload)
+        for key, value in self.model_dump(exclude={"kind", "payload"}).items():
+            if value is not None:
+                data[key] = value
+        return data
+
+
+class ApprovalDecisionRequest(BaseModel):
+    comment: str | None = Field(default=None, max_length=4000)
+    break_glass: bool = False
+    approved_role_id: int | None = None
+    preserve_golden: bool = False
+    overwrite_existing: bool = False
+    credential_patch: dict[str, Any] | None = None
+    confirm_no_auth: bool = False
+
+
+class ApprovalRejectRequest(BaseModel):
+    comment: str = Field(min_length=1, max_length=4000)
+
+
+class ApprovalCommentRequest(BaseModel):
+    comment: str = Field(min_length=1, max_length=4000)
+
+
+class ApprovalResubmitRequest(BaseModel):
+    comment: str | None = Field(default=None, max_length=4000)
+
+
+class ApprovalPendingMapQuery(BaseModel):
+    resource_type: str
+    resource_ids: list[int] = Field(default_factory=list)
+
+
+__all__ = [
+    "ApprovalCommentRequest",
+    "ApprovalDecisionRequest",
+    "ApprovalPendingMapQuery",
+    "ApprovalRejectRequest",
+    "ApprovalResubmitRequest",
+    "ApprovalSubmitRequest",
+]

@@ -293,6 +293,106 @@ async def test_clone_template_strips_and_sync_protocol_preserves(world: dict) ->
 # --------------------------------------------------------------------------- #
 # 全 L2 资产统一协作
 # --------------------------------------------------------------------------- #
+async def test_fork_and_overwrite_publish_preserve_inactive_security_state(
+    world: dict,
+) -> None:
+    """P2-01 / P2-06：停用资产 Fork 后必须保持停用；覆盖发布无补密也不得自动启用。"""
+    from agent_eval.models.telemetry_provider import TelemetryProvider
+
+    sfx = world["sfx"]
+    created_models: list[int] = []
+    created_telemetry: list[int] = []
+    async with open_bypass_session() as db:
+        inactive_model = ModelConfig(
+            code=f"AC-M-OFF-{sfx}",
+            name="停用域模型",
+            role="JUDGE",
+            base_url="http://127.0.0.1:8001/v1",
+            model_name="j",
+            api_key_encrypted=None,
+            is_active=False,
+            project_id=None,
+            domain_id=world["domain_id"],
+            version=1,
+        )
+        inactive_telemetry = TelemetryProvider(
+            code=f"AC-T-OFF-{sfx}",
+            name="停用域底座",
+            base_url="http://127.0.0.1:8003",
+            is_active=False,
+            project_id=None,
+            domain_id=world["domain_id"],
+            version=1,
+        )
+        db.add_all([inactive_model, inactive_telemetry])
+        await db.commit()
+        created_models.append(int(inactive_model.id))
+        created_telemetry.append(int(inactive_telemetry.id))
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            dev_maint = {
+                **await _login(client, world["names"]["dev_maint"]),
+                "X-Project-Id": str(world["dev_id"]),
+            }
+            qa_maint = {
+                **await _login(client, world["names"]["qa_maint"]),
+                "X-Project-Id": str(world["qa_id"]),
+            }
+            # 停用模型 Fork：副本必须保持停用
+            resp = await client.post(
+                f"/models/{created_models[0]}/fork",
+                headers=dev_maint,
+                json={"code": f"AC-M-OFF-FORK-{sfx}"},
+            )
+            assert resp.status_code == 201, resp.text
+            created_models.append(int(resp.json()["id"]))
+            assert resp.json()["is_active"] is False
+            # 停用底座 Fork：副本必须保持停用
+            resp = await client.post(
+                f"/telemetry-providers/{created_telemetry[0]}/fork",
+                headers=dev_maint,
+                json={"code": f"AC-T-OFF-FORK-{sfx}"},
+            )
+            assert resp.status_code == 201, resp.text
+            created_telemetry.append(int(resp.json()["id"]))
+            assert resp.json()["is_active"] is False
+            # 覆盖发布：目标域模型无密文且已停用，审批人未补密 -> 保持停用
+            async with open_bypass_session() as db:
+                stage_source = ModelConfig(
+                    code=f"AC-M-OFF-{sfx}",
+                    name="阶段源模型",
+                    role="JUDGE",
+                    base_url="http://127.0.0.1:8001/v1",
+                    model_name="j",
+                    api_key_encrypted=encrypt_value("sk-stage-secret"),
+                    project_id=world["dev_id"],
+                )
+                db.add(stage_source)
+                await db.commit()
+                created_models.append(int(stage_source.id))
+                stage_source_id = int(stage_source.id)
+            resp = await client.post(
+                f"/models/{stage_source_id}/publish-to-domain",
+                headers=qa_maint,
+                json={"overwrite_existing": True},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["is_active"] is False
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ModelConfig).where(ModelConfig.id.in_(created_models))
+            )
+            await db.execute(
+                delete(TelemetryProvider).where(
+                    TelemetryProvider.id.in_(created_telemetry)
+                )
+            )
+            await db.commit()
+
+
 async def test_l2_fork_strips_secrets_and_publish_requires_domain_write(world: dict) -> None:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
@@ -321,8 +421,8 @@ async def test_l2_fork_strips_secrets_and_publish_requires_domain_write(world: d
         # DEV 维护者无 domain:asset_write → 发布 403；request-publish 可提申请
         resp = await client.post(f"/models/{forked_model['id']}/publish-to-domain", headers=dev_maint, json={})
         assert resp.status_code == 403
-        resp = await client.post(f"/calibers/{forked_cal['id']}/request-publish", headers=dev_maint)
-        assert resp.status_code == 200
+        resp = await client.post("/approvals", headers=dev_maint, json={"kind": "ASSET_PUBLISH", "resource_type": "caliber", "resource_id": forked_cal["id"]})
+        assert resp.status_code == 200, resp.text
         # QA 维护者（QA 维护权限）编辑并发布口径 → 域版本递增
         resp = await client.put(f"/calibers/{forked_cal['id']}", headers=dev_maint, json={"definition": "口径定义 v2（DEV 调优）"})
         assert resp.status_code == 200, resp.text
@@ -382,10 +482,9 @@ async def test_upstream_masking_sync_impact_and_soft_deprecate(world: dict) -> N
             # 恢复以便其他用例复用
             row.deprecated_at = None
             await db.commit()
-        # DOMAIN → PLATFORM：QA 维护者（本域维护者）发起 → 仅申请；超管执行 → 平台副本且密钥剥离
+        # DOMAIN → PLATFORM：非超管直办 403（应走 /approvals）；超管执行 → 平台副本且密钥剥离
         resp = await client.post(f"/models/{world['domain_model']}/promote-platform", headers=qa_maint)
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["status"] == "REQUESTED"
+        assert resp.status_code == 403, resp.text
         admin = await _login(client, settings.admin_username)
         resp = await client.post(f"/models/{world['domain_model']}/promote-platform", headers={**admin, "X-Project-Id": str(world["qa_id"])})
         assert resp.status_code == 200, resp.text
@@ -393,6 +492,7 @@ async def test_upstream_masking_sync_impact_and_soft_deprecate(world: dict) -> N
         async with open_bypass_session() as db:
             promoted = (await db.execute(select(ModelConfig).where(ModelConfig.code == f"AC-M-DOM-{world['sfx']}", ModelConfig.project_id.is_(None), ModelConfig.domain_id.is_(None)))).scalar_one()
             assert promoted.api_key_encrypted is None
+            assert promoted.is_active is False
             await db.delete(promoted)
             await db.commit()
 

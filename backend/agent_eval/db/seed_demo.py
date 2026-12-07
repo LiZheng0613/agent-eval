@@ -31,9 +31,9 @@ from agent_eval.db import seed_demo_governance as governance
 from agent_eval.db import seed_demo_support as support
 from agent_eval.db.seed import seed_workspaces
 from agent_eval.db.session import open_bypass_session
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber, CaseCandidate, GraderEval
 from agent_eval.models.capability import Capability, DataSource
-from agent_eval.models.case_promotion import CasePromotion
 from agent_eval.models.enums import CaseType, TemplateType
 from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
@@ -55,10 +55,8 @@ from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.user import SysAuditLog, SysRole, SysUser
 from agent_eval.models.workspace import (
     AgentDomain,
-    DomainRegistrationRequest,
     Project,
     ProjectInvite,
-    ProjectJoinRequest,
     SysApiToken,
 )
 from agent_eval.services.revision.refs import refresh_template_refs
@@ -90,7 +88,7 @@ async def purge_demo_data(db) -> None:
         ExecutionRecord,
         CaseRetryRequest,
         GoldQuery,
-        CasePromotion,
+        ApprovalRequest,
         CaseCandidate,
         TestCaseRevision,
         TestCase,
@@ -110,10 +108,8 @@ async def purge_demo_data(db) -> None:
         NotificationPreference,
         MaintenanceRun,
         SysApiToken,
-        ProjectJoinRequest,
-        ProjectInvite,
-        DomainRegistrationRequest,
-        SysAuditLog,
+            ProjectInvite,
+            SysAuditLog,
     ):
         await db.execute(delete(model))
 

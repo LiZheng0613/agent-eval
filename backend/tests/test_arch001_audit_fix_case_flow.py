@@ -30,7 +30,7 @@ from agent_eval.core.exceptions import ForbiddenError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.db.session import open_bypass_session
 from agent_eval.main import app
-from agent_eval.models.case_promotion import CasePromotion
+from agent_eval.models.approval import ApprovalRequest as CasePromotion
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord, TurnTrace
 from agent_eval.models.test_case import TestCase as CaseModel
@@ -121,7 +121,7 @@ async def test_fix04_qa_golden_blind_test_and_promotion_detail_masking() -> None
         assert diff.upstream_case_id == qa_case and diff.total >= 1
         # 3. 纯 DEV 提单：门禁报告中的黄金目标快照 / Diff 被屏蔽（仅变更布尔态）
         pending_by_runner = await cf.submit_promotion(bill_dev.id, [dev_case], operator=runner)
-        assert pending_by_runner[0].status == "PENDING_REVIEW", pending_by_runner[0].gate_report
+        assert pending_by_runner[0].status == "PENDING", pending_by_runner[0].gate_report
         lineage_gate = next(g for g in pending_by_runner[0].gate_report["gates"] if g["key"] == "LINEAGE_DEDUPE")
         assert "diff" not in lineage_gate["details"] and "semantic_diff" not in lineage_gate["details"]
         assert lineage_gate["details"]["target_snapshot_redacted"] is True
@@ -144,21 +144,28 @@ async def test_fix04_qa_golden_blind_test_and_promotion_detail_masking() -> None
         async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
             _, nocase = await _login(client, f"f4_nocase_{sfx}")
             nocase = {**nocase, "X-Project-Id": str(bill_dev.id)}
-            assert (await client.get("/case-flow/promotions", headers=nocase)).status_code == 403
-            assert (await client.get(f"/case-flow/promotions/{pending_by_runner[0].id}", headers=nocase)).status_code == 403
-            assert (await client.get(f"/case-flow/promotions/{pending_by_runner[0].id}/evidence-trace", headers=nocase)).status_code == 403
+            assert (await client.get("/approvals", headers=nocase, params={"category": "CASE", "box": "outgoing"})).status_code == 200
+            assert (await client.get(f"/approvals/{pending_by_runner[0].id}", headers=nocase)).status_code == 403
+            assert (await client.get(f"/approvals/{pending_by_runner[0].id}/evidence-trace", headers=nocase)).status_code == 403
             _, runner_h = await _login(client, f"f4_runner_{sfx}")
             runner_h = {**runner_h, "X-Project-Id": str(bill_dev.id)}
-            resp = await client.get("/case-flow/promotions", headers=runner_h)
+            resp = await client.get("/approvals", headers=runner_h, params={"category": "CASE", "box": "outgoing"})
             assert resp.status_code == 200 and any(row["id"] == pending_by_runner[0].id for row in resp.json()["items"])
-            resp = await client.get(f"/case-flow/promotions/{pending_by_runner[0].id}", headers=runner_h)
-            assert resp.status_code == 200 and resp.json()["target_snapshot_redacted"] is True
+            resp = await client.get(f"/approvals/{pending_by_runner[0].id}", headers=runner_h)
+            assert resp.status_code == 200
+            detail_body = resp.json()
+            assert detail_body["source_snapshot"]
+            assert detail_body["target_snapshot_redacted"] is True
             resp = await client.get("/case-flow/upstream-updates", headers=runner_h)
             assert resp.status_code == 200 and all(row["upstream_case_id"] != qa_case for row in resp.json())
             assert (await client.get(f"/case-flow/cases/{dev_case}/upstream-diff", headers=runner_h)).status_code == 403
     finally:
         async with open_bypass_session() as db:
-            await db.execute(delete(CasePromotion).where(CasePromotion.lineage_key == lineage))
+            await db.execute(
+                delete(CasePromotion).where(
+                    CasePromotion.detail_json["lineage_key"].as_string() == lineage
+                )
+            )
             await db.execute(delete(ExecutionRecord).where(ExecutionRecord.case_id.in_(list(case_ids))))
             await db.execute(delete(RevisionModel).where(RevisionModel.case_id.in_(list(case_ids))))
             await db.execute(delete(CaseModel).where(CaseModel.id.in_(list(case_ids))))
@@ -255,9 +262,25 @@ async def test_fix04_evidence_trace_redacts_request_and_response_payloads() -> N
             )
         )
         promotion = CasePromotion(
-            domain_id=qa_domain_id, source_project_id=qa_id, target_project_id=dev_id, source_case_id=case.id,
-            direction="QA_TO_DEV", attached_trace_uid=trace_uid, source_revision_version=1,
-            source_snapshot={"code": case.code, "name": "trace"}, action_type="CREATE", status="PENDING_REVIEW", submitted_by="f4_qa",
+            kind="CASE_TRANSFER",
+            category="CASE",
+            status="PENDING",
+            target_scope="PROJECT",
+            source_domain_id=qa_domain_id,
+            source_project_id=qa_id,
+            target_project_id=dev_id,
+            resource_type="test_case",
+            resource_id=case.id,
+            source_version=1,
+            title="QA→DEV 附证据",
+            summary="QA→DEV 附证据",
+            requested_by_name="f4_qa",
+            detail_json={
+                "direction": "QA_TO_DEV",
+                "action_type": "CREATE",
+                "attached_trace_uid": trace_uid,
+                "source_snapshot": {"code": case.code, "name": "trace"},
+            },
         )
         db.add(promotion)
         await db.flush()

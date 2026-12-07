@@ -476,6 +476,51 @@ async def test_matrix_preferences_conditions_and_rbac() -> None:
         await _cleanup(ids, event_ids)
 
 
+async def test_user_scope_approval_receipts_never_leak_to_other_subscribers() -> None:
+    """ANTI-P1-01：USER 作用域审批回执只能投递给归属人，订阅 approval.* 的他人 0 投递。"""
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        owner = await _make_user(db)
+        other = await _make_user(db)
+        for user in (owner, other):
+            for target_kind in ("INBOX", "WEBSOCKET"):
+                db.add(
+                    NotificationSubscription(
+                        user_id=user.id,
+                        target_kind=target_kind,
+                        event_type="approval.*",
+                        enabled=True,
+                        scope_type="ALL_ACCESSIBLE",
+                    )
+                )
+        await db.commit()
+        owner_id, other_id, pid = int(owner.id), int(other.id), int(project.id)
+
+    event_ids: list[int] = []
+    try:
+        for event_type in (
+            "approval.approved",
+            "approval.rejected",
+            "approval.changes_requested",
+            "approval.expired",
+        ):
+            event_id = await emit_notification_event(
+                event_type,
+                project_id=pid,
+                owner_user_id=owner_id,
+                resource_type="approval_request",
+                resource_id=1,
+            )
+            assert event_id is not None
+            event_ids.append(event_id)
+            assert await _delivery_kinds(owner_id, event_id) == {"INBOX", "WEBSOCKET"}
+            # 其他用户即使显式订阅 approval.* ALL_ACCESSIBLE，也不得收到任何回执。
+            assert await _delivery_kinds(other_id, event_id) == set()
+    finally:
+        await _cleanup([owner_id, other_id], event_ids)
+
+
 async def test_quiet_hours_suppresses_realtime_and_external_but_keeps_inbox() -> None:
     assert in_quiet_hours({"start": "00:00", "end": "23:59"}) is True
     assert in_quiet_hours({"start": "08:00", "end": "09:00"}, now=datetime(2026, 1, 1, 12, 0)) is False
@@ -1557,44 +1602,77 @@ async def test_matrix_upsert_invalid_scope_reference_returns_422() -> None:
 async def test_environment_publish_notification_failure_is_non_blocking(
     monkeypatch,
 ) -> None:
-    """P2：通知埋点异常绝不影响环境发布申请主流程。"""
-    from types import SimpleNamespace
-
-    import agent_eval.api.v1.environments as environments_api
-
-    class FakeDB:
-        def __init__(self) -> None:
-            self.committed = 0
-
-        def add(self, _row: Any) -> None:
-            return None
-
-        async def get(self, model: Any, _pk: Any) -> Any:
-            if getattr(model, "__name__", "") == "Project":
-                return SimpleNamespace(domain_id=3)
-            return None
-
-        async def commit(self) -> None:
-            self.committed += 1
-
-    env = SimpleNamespace(id=9, code="ENV-9", name="发布环境", project_id=4)
-
-    async def fake_get_env(*_args: Any, **_kwargs: Any) -> Any:
-        return env
+    """P2：统一审批提交通知埋点异常绝不影响 ENV_SHARE 主流程。"""
+    from agent_eval.core.context import CurrentUser, ProjectInfo
+    from agent_eval.models.approval import ApprovalRequest
+    from agent_eval.models.environment import Environment
+    from agent_eval.services.approvals import ApprovalService
 
     async def boom_emit(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("notification subsystem down")
 
-    monkeypatch.setattr(environments_api, "_get_env", fake_get_env)
     monkeypatch.setattr(
         "agent_eval.services.notifications.emitter.emit_notification_event",
         boom_emit,
     )
-    user = SimpleNamespace(id=1, username="alice", token_id=None)
-    db = FakeDB()
-    result = await environments_api.request_publish_environment(9, db=db, user=user)
-    assert "已提醒" in result.message
-    assert db.committed == 1
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        project = await _project(db)
+        owner = await _make_user(db, project_role="PROJECT_RUNNER")
+        env = Environment(
+            code=f"NOTIF-ENV-{suffix}",
+            name="通知失败环境",
+            base_url="https://example.com",
+            project_id=project.id,
+            visibility="PERSONAL",
+            owner_user_id=owner.id,
+        )
+        db.add(env)
+        await db.commit()
+        env_id = int(env.id)
+        owner_id = int(owner.id)
+        owner_username = owner.username
+        project_info = ProjectInfo(
+            id=int(project.id),
+            code=project.code,
+            stage=project.stage,
+            domain_id=int(project.domain_id),
+        )
+    user = CurrentUser(
+        id=owner_id,
+        username=owner_username,
+        display_name=owner_username,
+        roles=frozenset({"PROJECT_RUNNER"}),
+        permissions=frozenset(),
+        is_admin=False,
+    )
+    try:
+        # 通知子系统异常时，审批单仍应成功落库并保持 PENDING。
+        rows = await ApprovalService().submit(
+            kind="ENV_SHARE_IN_PROJECT",
+            payload={"env_id": env_id},
+            user=user,
+            project=project_info,
+        )
+        assert rows and rows[0].status == "PENDING"
+        assert rows[0].resource_id == env_id
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ApprovalRequest).where(
+                    ApprovalRequest.resource_id == env_id,
+                    ApprovalRequest.kind == "ENV_SHARE_IN_PROJECT",
+                )
+            )
+            await db.execute(delete(Environment).where(Environment.id == env_id))
+            await db.execute(
+                delete(ProjectMember).where(ProjectMember.user_id == owner_id)
+            )
+            await db.execute(
+                sys_user_role.delete().where(sys_user_role.c.user_id == owner_id)
+            )
+            await db.execute(delete(SysUser).where(SysUser.id == owner_id))
+            await db.commit()
 
 
 async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:

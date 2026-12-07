@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -44,6 +45,8 @@ async def emit_notification_event(
     suggested_tools: Iterable[str] | None = None,
     suggested_prompt: str | None = None,
     event_uid: str | None = None,
+    delivery_scope: str | None = None,
+    delivery_permission: str | None = None,
 ) -> int | None:
     """写入统一事件并展开投递矩阵；返回事件 id（失败返回 None，永不抛出）。"""
     try:
@@ -51,6 +54,17 @@ async def emit_notification_event(
         if defn is None:
             logger.warning("未注册的通知事件类型，已忽略: %s", event_type)
             return None
+        if delivery_scope is not None or delivery_permission is not None:
+            # 允许调用方按具体审批 kind 继承对应提交通知的投递作用域 / 权限。
+            defn = replace(
+                defn,
+                scope=delivery_scope or defn.scope,
+                required_permission=(
+                    defn.required_permission
+                    if delivery_permission is None
+                    else delivery_permission
+                ),
+            )
         resolved_actor_id = actor.id if actor is not None else actor_user_id
         resolved_actor_name = actor.username if actor is not None else actor_username
         resolved_level = (level or defn.default_level or "info").lower()

@@ -139,6 +139,8 @@ async def _has_platform_permission(db: AsyncSession, user_id: int, permission: s
 async def _has_domain_permission(
     db: AsyncSession, user_id: int, domain_id: int, permission: str
 ) -> bool:
+    if not permission:
+        return True
     if await _has_platform_permission(db, user_id, permission):
         return True
     found = await db.scalar(
@@ -155,7 +157,37 @@ async def _has_domain_permission(
         )
         .limit(1)
     )
-    return found is not None
+    if found is not None:
+        return True
+    if permission == "domain:asset_write":
+        # ARCH-009 §6.1：同域 QA 项目的维护者（env:manage_shared + capability:write +
+        # caliber:write）同样具备 domain:asset_write，必须纳入候选人与验权。
+        rows = (
+            await db.execute(
+                select(SysRole.id, SysRole.code)
+                .join(ProjectMember, ProjectMember.role_id == SysRole.id)
+                .join(Project, Project.id == ProjectMember.project_id)
+                .where(
+                    ProjectMember.user_id == user_id,
+                    Project.domain_id == domain_id,
+                    Project.stage == "QA",
+                    Project.is_active.is_(True),
+                    SysRole.status == "ACTIVE",
+                    SysRole.scope == "PROJECT",
+                )
+            )
+        ).all()
+        from agent_eval.core.asset_scope import _role_permission_codes
+
+        for role_id, role_code in rows:
+            perms = await _role_permission_codes(db, int(role_id), str(role_code))
+            if {
+                "env:manage_shared",
+                "capability:write",
+                "caliber:write",
+            }.issubset(perms):
+                return True
+    return False
 
 
 async def _has_project_permission(
@@ -225,16 +257,22 @@ async def user_has_permission(
     *,
     project_id: int | None,
     domain_id: int | None,
+    owner_user_id: int | None = None,
 ) -> bool:
     """按事件作用域实时校验目标用户是否仍持有 ``required_permission``。
 
     P1-05：账号停用后成员关系 / 订阅关系仍可能残留，因此必须先做
-    ``SysUser.status == ACTIVE`` 硬校验（角色状态在后续查询中同样要求 ACTIVE）。
+    ``SysUser.status == "ACTIVE"`` 硬校验（角色状态在后续查询中同样要求 ACTIVE）。
+
+    ANTI-P1-01：``USER`` 作用域事件（``approval.approved`` 等）只允许投递给事件
+    归属人本人，绝不能因为其他用户订阅了 ``approval.*`` 就扩大接收面。
     """
     status = await db.scalar(select(SysUser.status).where(SysUser.id == int(user_id)))
     if str(status or "").upper() != "ACTIVE":
         return False
     scope = (defn.scope or "PROJECT").upper()
+    if scope == "USER":
+        return owner_user_id is not None and int(user_id) == int(owner_user_id)
     if scope == "PLATFORM":
         return await _has_platform_permission(db, user_id, defn.required_permission)
     if scope == "DOMAIN":
@@ -261,6 +299,8 @@ async def _default_candidate_ids(
     domain_id: int | None,
 ) -> set[int]:
     scope = (defn.scope or "PROJECT").upper()
+    if scope == "USER":
+        return set()
     if scope == "PLATFORM":
         rows = await db.execute(
             select(SysUser.id).where(SysUser.status == "ACTIVE").limit(500)
@@ -269,6 +309,7 @@ async def _default_candidate_ids(
     if scope == "DOMAIN":
         if domain_id is None:
             return set()
+        ids: set[int] = set()
         rows = await db.execute(
             select(DomainMember.user_id)
             .join(SysUser, SysUser.id == DomainMember.user_id)
@@ -277,7 +318,32 @@ async def _default_candidate_ids(
                 SysUser.status == "ACTIVE",
             )
         )
-        return {int(item) for item in rows.scalars().all()}
+        ids.update(int(item) for item in rows.scalars().all())
+        # ARCH-009 §6.1：补齐同域 QA 项目维护者与全平台活跃超管
+        qa_rows = await db.execute(
+            select(ProjectMember.user_id)
+            .join(SysUser, SysUser.id == ProjectMember.user_id)
+            .join(Project, Project.id == ProjectMember.project_id)
+            .where(
+                Project.domain_id == domain_id,
+                Project.stage == "QA",
+                Project.is_active.is_(True),
+                SysUser.status == "ACTIVE",
+            )
+        )
+        ids.update(int(item) for item in qa_rows.scalars().all())
+        admin_rows = await db.execute(
+            select(sys_user_role.c.user_id)
+            .join(SysRole, SysRole.id == sys_user_role.c.role_id)
+            .join(SysUser, SysUser.id == sys_user_role.c.user_id)
+            .where(
+                SysRole.code == "SYSTEM_ADMIN",
+                SysRole.status == "ACTIVE",
+                SysUser.status == "ACTIVE",
+            )
+        )
+        ids.update(int(item) for item in admin_rows.scalars().all())
+        return ids
     if project_id is None:
         return set()
     ids: set[int] = set()
@@ -415,14 +481,23 @@ async def match_event(
         subs_by_user.setdefault(int(sub.user_id), []).append(sub)
 
     # 默认候选集（按事件作用域内的活跃成员）+ 显式订阅用户 + owner/actor。
-    candidates: set[int] = set(subs_by_user)
-    candidates |= await _default_candidate_ids(
-        db, defn, project_id=event.project_id, domain_id=event.domain_id
-    )
-    if event.owner_user_id is not None:
-        candidates.add(int(event.owner_user_id))
-    if event.category == "PLATFORM" and event.actor_user_id is not None:
-        candidates.add(int(event.actor_user_id))
+    # ANTI-P1-01：USER 作用域事件只投递给事件归属人本人；即使其他用户订阅了
+    # ``approval.*`` 也不能进入候选集。
+    scope = (defn.scope or "PROJECT").upper()
+    if scope == "USER":
+        owner = int(event.owner_user_id) if event.owner_user_id is not None else None
+        candidates: set[int] = ({owner} & set(subs_by_user)) if owner is not None else set()
+        if owner is not None:
+            candidates.add(owner)
+    else:
+        candidates = set(subs_by_user)
+        candidates |= await _default_candidate_ids(
+            db, defn, project_id=event.project_id, domain_id=event.domain_id
+        )
+        if event.owner_user_id is not None:
+            candidates.add(int(event.owner_user_id))
+        if event.category == "PLATFORM" and event.actor_user_id is not None:
+            candidates.add(int(event.actor_user_id))
 
     active_channels = await _load_active_channels(
         db,
@@ -509,6 +584,7 @@ async def match_event(
             defn,
             project_id=event.project_id,
             domain_id=event.domain_id,
+            owner_user_id=event.owner_user_id,
         ):
             continue
         prefs, pref_quiet = await _preferences(db, user_id)

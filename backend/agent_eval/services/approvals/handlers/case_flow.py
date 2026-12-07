@@ -1,0 +1,102 @@
+"""ARCH-009 §5.4：用例晋级 / 下发审批 Handler（复用既有四道门禁领域服务）。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agent_eval.core.context import CurrentUser, ProjectInfo
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.db.session import open_bypass_session
+from agent_eval.models.approval import ApprovalRequest
+from agent_eval.models.enums import ApprovalKind
+from agent_eval.models.test_case import TestCase
+from agent_eval.services.approvals.handlers.base import ApprovalHandler, ReviewAction
+from agent_eval.services.case_flow import service as case_flow_service
+
+
+class CaseFlowHandler(ApprovalHandler):
+    kinds = frozenset(
+        {ApprovalKind.CASE_PROMOTION.value, ApprovalKind.CASE_TRANSFER.value}
+    )
+
+    async def submit_existing(
+        self,
+        db: AsyncSession,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        user: CurrentUser,
+        project: ProjectInfo | None,
+    ) -> list[Any] | None:
+        if project is None:
+            raise ValidationError("缺少项目上下文，无法提交用例流转申请")
+        candidate_id = payload.get("candidate_id")
+        ids: list[int] = []
+        if isinstance(candidate_id, int):
+            outcome = await case_flow_service.transfer_candidate_to_dev(
+                candidate_id,
+                operator=user,
+                note=payload.get("note"),
+                attached_trace_uid=payload.get("attached_trace_uid"),
+            )
+            ids = [int(outcome.id)]
+        else:
+            raw_ids = payload.get("case_ids") or payload.get("source_case_ids") or []
+            case_ids = [int(item) for item in raw_ids if str(item).isdigit()]
+            if not case_ids:
+                raise ValidationError("case_ids 至少选择一条用例")
+            outcomes = await case_flow_service.submit_promotion(
+                int(project.id),
+                case_ids,
+                operator=user,
+                note=payload.get("note"),
+                attached_trace_uid=payload.get("attached_trace_uid"),
+            )
+            ids = [int(item.id) for item in outcomes]
+        async with open_bypass_session() as bypass:
+            rows = (
+                await bypass.execute(
+                    select(ApprovalRequest)
+                    .where(
+                        ApprovalRequest.id.in_(ids),
+                        ApprovalRequest.kind.in_(self.kinds),
+                    )
+                    .order_by(ApprovalRequest.id)
+                )
+            ).scalars().all()
+        return list(rows)
+
+    async def stale(self, db: AsyncSession, approval: Any) -> bool:
+        if approval.source_case_id is None:
+            return False
+        # 坏例候选（source_version=0）无稳定源用例版本，不做漂移判定
+        if not approval.source_version:
+            return False
+        case = await db.get(TestCase, int(approval.source_case_id))
+        if case is None or case.deleted_at is not None:
+            return True
+        return int(case.current_version) != int(approval.source_version)
+
+    async def execute(
+        self,
+        db: AsyncSession,
+        approval: Any,
+        *,
+        reviewer: CurrentUser,
+        action: ReviewAction,
+    ) -> int | None:
+        outcome = await case_flow_service.approve_promotion(
+            int(approval.id),
+            project_id=int(approval.target_project_id or 0),
+            reviewer=reviewer,
+            comment=action.comment,
+            preserve_golden=bool(action.preserve_golden),
+            break_glass=bool(action.break_glass),
+        )
+        return int(outcome.target_case_id) if outcome.target_case_id else None
+
+
+__all__ = ["CaseFlowHandler"]

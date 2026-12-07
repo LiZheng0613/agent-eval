@@ -95,10 +95,7 @@ const PLATFORM_PATH_PREFIXES = [
   '/workspaces/roles',
   '/workspaces/directory',
   '/workspaces/domains/overview',
-  '/workspaces/approvals',
-  '/workspaces/join-requests',
   '/workspaces/invites',
-  '/workspaces/domain-registrations',
   '/workspaces/domains',
 ]
 

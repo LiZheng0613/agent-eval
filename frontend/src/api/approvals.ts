@@ -1,0 +1,79 @@
+import { http } from './client'
+import type {
+  ApprovalCategory,
+  ApprovalDetail,
+  ApprovalItem,
+  ApprovalListResponse,
+  ApprovalPendingMapItem,
+  ApprovalStatus,
+  ApprovalSummary,
+} from '../types'
+
+export type {
+  ApprovalCategory,
+  ApprovalDetail,
+  ApprovalItem,
+  ApprovalListResponse,
+  ApprovalPendingMapItem,
+  ApprovalStatus,
+  ApprovalSummary,
+}
+
+export interface ApprovalSubmitBody {
+  kind: string
+  note?: string | null
+  resource_type?: string
+  resource_id?: number
+  project_id?: number
+  domain_id?: number
+  domain_ids?: number[]
+  requested_role_id?: number
+  case_ids?: number[]
+  candidate_id?: number
+  env_id?: number
+  overwrite_existing?: boolean
+  changelog?: string
+  domain_code?: string
+  domain_name?: string
+  description?: string
+  stages?: string[]
+  payload?: Record<string, unknown>
+}
+
+export interface ApprovalDecisionBody {
+  comment?: string | null
+  break_glass?: boolean
+  approved_role_id?: number | null
+  preserve_golden?: boolean
+  overwrite_existing?: boolean
+  credential_patch?: Record<string, unknown> | null
+  confirm_no_auth?: boolean
+}
+
+const base = '/approvals'
+
+export const approvalsApi = {
+  list: (query: Record<string, string | number | null | undefined>) =>
+    http.get<ApprovalListResponse>(base, query),
+  summary: () => http.get<ApprovalSummary>(`${base}/summary`),
+  pendingMap: (resourceType: string, resourceIds: number[]) =>
+    http.get<{ items: Record<string, ApprovalPendingMapItem> }>(`${base}/pending-map`, {
+      resource_type: resourceType,
+      resource_ids_csv: resourceIds.join(','),
+    }),
+  detail: (id: number) => http.get<ApprovalDetail>(`${base}/${id}`),
+  evidenceTrace: (id: number) =>
+    http.get<Record<string, unknown>>(`${base}/${id}/evidence-trace`),
+  submit: (body: ApprovalSubmitBody) =>
+    http.post<{ created: ApprovalItem[]; count: number }>(base, body),
+  approve: (id: number, body: ApprovalDecisionBody) =>
+    http.post<ApprovalDetail>(`${base}/${id}/approve`, body),
+  reject: (id: number, comment: string) =>
+    http.post<ApprovalDetail>(`${base}/${id}/reject`, { comment }),
+  requestChanges: (id: number, comment: string) =>
+    http.post<ApprovalDetail>(`${base}/${id}/request-changes`, { comment }),
+  withdraw: (id: number, comment?: string | null) =>
+    http.post<ApprovalDetail>(`${base}/${id}/withdraw`, { comment }),
+  resubmit: (id: number, comment?: string | null) =>
+    http.post<ApprovalDetail>(`${base}/${id}/resubmit`, { comment }),
+}

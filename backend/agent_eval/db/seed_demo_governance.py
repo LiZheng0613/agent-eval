@@ -20,6 +20,7 @@ from agent_eval.core.crypto import encrypt_value
 from agent_eval.core.permissions import BUILTIN_ROLE_CODES
 from agent_eval.core.security import hash_api_token, hash_password
 from agent_eval.db.base import now
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.maintenance import MaintenanceRun
 from agent_eval.models.notification import (
     NotificationChannel,
@@ -38,9 +39,7 @@ from agent_eval.models.user import (
 )
 from agent_eval.models.workspace import (
     DomainMember,
-    DomainRegistrationRequest,
     ProjectInvite,
-    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
@@ -552,30 +551,55 @@ async def seed_join_requests(
             continue
         exists = (
             await db.execute(
-                select(ProjectJoinRequest.id).where(
-                    ProjectJoinRequest.user_id == user.id,
-                    ProjectJoinRequest.target_type == spec["target_type"],
-                    ProjectJoinRequest.status == spec["status"],
-                    ProjectJoinRequest.reason == spec["reason"],
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.requested_by_id == user.id,
+                    ApprovalRequest.category == "ACCESS",
+                    ApprovalRequest.status == spec["status"],
+                    ApprovalRequest.submit_note == spec["reason"],
                 )
             )
         ).scalar_one_or_none()
         if exists is not None:
             continue
         created = base + timedelta(days=index)
+        is_project = spec["target_type"] == "PROJECT"
+        target_project_id = projects[spec["project"]].id if spec["project"] else None
+        target_domain_id = domains[spec["domain"]].id if spec["domain"] else None
+        kind = (
+            ("UPGRADE_PROJECT_ROLE" if spec["request_kind"] == "UPGRADE" else "JOIN_PROJECT")
+            if is_project
+            else ("UPGRADE_DOMAIN_ROLE" if spec["request_kind"] == "UPGRADE" else "JOIN_DOMAIN")
+        )
+        status = spec["status"]
+        dedupe = (
+            f"ACCESS:P:{target_project_id}:U:{user.id}"
+            if is_project
+            else f"ACCESS:D:{target_domain_id}:U:{user.id}"
+        )
         db.add(
-            ProjectJoinRequest(
-                target_type=spec["target_type"],
-                request_kind=spec["request_kind"],
-                project_id=(
-                    projects[spec["project"]].id if spec["project"] else None
-                ),
-                domain_id=domains[spec["domain"]].id if spec["domain"] else None,
-                user_id=user.id,
-                requested_role_id=role.id,
-                approved_role_id=role.id if spec["status"] == "APPROVED" else None,
-                reason=spec["reason"],
-                status=spec["status"],
+            ApprovalRequest(
+                kind=kind,
+                category="ACCESS",
+                status=status,
+                target_scope=spec["target_type"],
+                source_domain_id=target_domain_id if is_project else None,
+                source_project_id=target_project_id,
+                target_domain_id=target_domain_id,
+                target_project_id=target_project_id,
+                resource_type="project_member" if is_project else "domain_member",
+                resource_code=(projects[spec["project"]].code if is_project and spec["project"] else None),
+                title=f"入组 / 角色升级申请 · {spec['role']}",
+                summary=spec["reason"],
+                submit_note=spec["reason"],
+                detail_json={
+                    "requested_role_id": role.id,
+                    "requested_role_code": role.code,
+                    "requested_role_name": role.name,
+                    "approved_role_id": role.id if spec["status"] == "APPROVED" else None,
+                    "approved_role_code": role.code if spec["status"] == "APPROVED" else None,
+                },
+                requested_by_id=user.id,
+                requested_by_name=user.username,
                 reviewer_id=reviewer_id if spec["status"] != "PENDING" else None,
                 review_comment=(
                     "同意加入。"
@@ -587,6 +611,7 @@ async def seed_join_requests(
                 reviewed_at=created + timedelta(days=1)
                 if spec["status"] != "PENDING"
                 else None,
+                dedupe_key=dedupe if status == "PENDING" else None,
                 created_at=created,
                 updated_at=created,
             )
@@ -627,26 +652,38 @@ async def seed_domain_registration_requests(
     for spec in specs:
         exists = (
             await db.execute(
-                select(DomainRegistrationRequest.id).where(
-                    DomainRegistrationRequest.domain_code == spec["code"],
-                    DomainRegistrationRequest.status == spec["status"],
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.kind == "DOMAIN_REGISTRATION",
+                    ApprovalRequest.resource_code == spec["code"],
+                    ApprovalRequest.status == spec["status"],
                 )
             )
         ).scalar_one_or_none()
         if exists is not None:
             continue
         db.add(
-            DomainRegistrationRequest(
-                domain_code=spec["code"],
-                domain_name=spec["name"],
-                description=spec["description"],
-                stages=["DEV", "QA"],
-                reason=spec["reason"],
-                applicant_id=applicant.id,
+            ApprovalRequest(
+                kind="DOMAIN_REGISTRATION",
+                category="ACCESS",
                 status=spec["status"],
+                target_scope="PLATFORM",
+                resource_type="agent_domain",
+                resource_code=spec["code"],
+                title=f"新业务域注册申请 · {spec['name']}",
+                summary=spec["reason"],
+                submit_note=spec["reason"],
+                detail_json={
+                    "domain_code": spec["code"],
+                    "domain_name": spec["name"],
+                    "description": spec["description"],
+                    "stages": ["DEV", "QA"],
+                },
+                requested_by_id=applicant.id,
+                requested_by_name=applicant.username,
                 reviewer_id=reviewer_id if spec["status"] != "PENDING" else None,
                 review_comment=spec["review_comment"],
                 reviewed_at=spec["reviewed_at"],
+                dedupe_key=f"DOMAIN_REG:{spec['code'].lower()}" if spec["status"] == "PENDING" else None,
                 created_at=base,
                 updated_at=base,
             )
@@ -956,7 +993,7 @@ async def seed_notifications(
             "project": "ask-bill-qa",
             "title": "收到新的 DEV→QA 用例晋级申请",
             "message": "问账开发提交「账单费用构成明细」晋级申请，等待 QA 审批。",
-            "payload": {"status": "PENDING_REVIEW"},
+            "payload": {"status": "PENDING"},
             "hint": {"promotion_id": promotion_id, "project_code": "ask-bill-qa"},
             "days_ago": 1,
         },
@@ -1275,8 +1312,7 @@ async def purge_governance(db: AsyncSession) -> None:
         MaintenanceRun,
         SysAuditLog,
         SysApiToken,
-        DomainRegistrationRequest,
-        ProjectJoinRequest,
+        ApprovalRequest,
         ProjectInvite,
     ):
         await db.execute(delete(model))

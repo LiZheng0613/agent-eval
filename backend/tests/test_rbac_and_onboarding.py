@@ -35,6 +35,7 @@ from agent_eval.core.permissions import (
 from agent_eval.core.security import hash_api_token, hash_password
 from agent_eval.db.session import open_bypass_session
 from agent_eval.main import app
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.capability import DataSource
 from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.model_config import ModelConfig
@@ -49,14 +50,16 @@ from agent_eval.models.user import (
 from agent_eval.models.workspace import (
     AgentDomain,
     DomainMember,
-    DomainRegistrationRequest,
     Project,
     ProjectInvite,
-    ProjectJoinRequest,
     ProjectMember,
     SysApiToken,
 )
 from agent_eval.services.auth.seed import sync_auth_seed
+
+# ARCH-009 Clean-Slate：旧分散审批表已删除，测试清理统一指向 approval_request
+DomainRegistrationRequest = ApprovalRequest
+ProjectJoinRequest = ApprovalRequest
 
 PASSWORD = "Str0ng-Passw0rd!"
 pytestmark = [pytest.mark.asyncio, pytest.mark.postgres_rls]
@@ -1003,24 +1006,34 @@ async def test_registration_approval_mode_pending_then_approve(trusted_proxy, mo
             user_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"pend_{sfx}"))).scalar_one()
         try:
             # 批准后激活，不强制改密
-            resp = await client.post(f"/users/{user_id}/approve", headers=admin)
+            # ARCH-009: APPROVAL registration creates USER_REGISTRATION approval atomically
+            from agent_eval.models.approval import ApprovalRequest
+
+            async with open_bypass_session() as db:
+                approval_id = await db.scalar(select(ApprovalRequest.id).where(
+                    ApprovalRequest.kind == "USER_REGISTRATION",
+                    ApprovalRequest.resource_id == int(user_id),
+                    ApprovalRequest.status == "PENDING",
+                ))
+            assert approval_id is not None
+            resp = await client.post(f"/approvals/{approval_id}/approve", headers=admin, json={"comment": "ok"})
             assert resp.status_code == 200, resp.text
-            assert resp.json()["status"] == "ACTIVE"
+            assert resp.json()["status"] == "APPROVED"
             login = await client.post("/auth/login", json={"username": f"pend_{sfx}", "password": PASSWORD})
             assert login.status_code == 200 and login.json()["user"]["must_change_password"] is False
-            # 拒绝路径：另一个 PENDING 账号
             resp = await _register(client, ip, username=f"rej_{sfx}")
             assert resp.status_code == 200 and resp.json()["status"] == "PENDING"
             async with open_bypass_session() as db:
                 rej_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"rej_{sfx}"))).scalar_one()
-            resp = await client.post(f"/users/{rej_id}/reject", headers=admin)
-            assert resp.status_code == 200 and resp.json()["status"] == "DISABLED"
+                rej_approval = await db.scalar(select(ApprovalRequest.id).where(
+                    ApprovalRequest.kind == "USER_REGISTRATION",
+                    ApprovalRequest.resource_id == int(rej_id),
+                    ApprovalRequest.status == "PENDING",
+                ))
+            resp = await client.post(f"/approvals/{rej_approval}/reject", headers=admin, json={"comment": "no"})
+            assert resp.status_code == 200, resp.text
             login = await client.post("/auth/login", json={"username": f"rej_{sfx}", "password": PASSWORD})
             assert login.status_code == 401
-            # 非待审批账号不能重复批准
-            resp = await client.post(f"/users/{user_id}/approve", headers=admin)
-            assert resp.status_code == 409
-            # 用户列表带领域 / 项目数
             resp = await client.get("/users", headers=admin, params={"keyword": f"pend_{sfx}"})
             assert resp.status_code == 200 and resp.json()["items"][0]["project_count"] == 0
             detail = await client.get(f"/users/{user_id}", headers=admin)
@@ -1224,16 +1237,16 @@ async def test_join_requests_batch_split_and_aggregated_approval(rbac_world: dic
             _, joiner = await _login(client, f"joiner_{sfx}")
             # 一次勾选 3 个业务域发起多领域主管申请 → 按域拆单
             resp = await client.post(
-                "/workspaces/join-requests",
+                "/approvals",
                 headers=joiner,
-                json={"target_type": "DOMAIN", "requested_role_id": bill_owner, "domain_ids": [bill.id, plan.id, cause.id], "reason": "晋升申请"},
+                json={"kind": "JOIN_DOMAIN", "requested_role_id": bill_owner, "domain_ids": [bill.id, plan.id, cause.id], "note": "晋升申请"},
             )
-            assert resp.status_code == 201, resp.text
+            assert resp.status_code == 200, resp.text
             assert resp.json()["count"] == 3
             request_ids = [row["id"] for row in resp.json()["created"]]
             # 重复提交被拒
             resp = await client.post(
-                "/workspaces/join-requests", headers=joiner, json={"target_type": "DOMAIN", "requested_role_id": bill_owner, "domain_ids": [bill.id]}
+                "/approvals", headers=joiner, json={"kind": "JOIN_DOMAIN", "requested_role_id": bill_owner, "domain_ids": [bill.id]}
             )
             assert resp.status_code == 409
             # 高危角色严禁免审生效：申请后仍不是成员
@@ -1241,50 +1254,54 @@ async def test_join_requests_batch_split_and_aggregated_approval(rbac_world: dic
             assert resp.json()["domains"] == []
             # 聚合审批箱只展示「我能处理的」：测试主管无 members:manage → 看不到任何域申请
             _, lead = await _login(client, rbac_world["qa_lead"])
-            resp = await client.get("/workspaces/approvals/pending", headers=lead)
+            resp = await client.get("/approvals", headers=lead, params={"box": "incoming", "category": "ACCESS"})
             assert resp.status_code == 200, resp.text
-            assert resp.json()["domains"] == [] and resp.json()["total"] == 0
-            # 领域负责人（domain:members:manage）的聚合审批箱可见并可直接审批 ask-plan 那条
+            assert resp.json()["total"] == 0
+            # 领域负责人（domain:members:manage）的审批箱可见并可直接审批 ask-plan 那条
             async with open_bypass_session() as db:
                 await _make_user(db, f"dom_owner_{sfx}", domain_memberships=((("ask-plan"), "DOMAIN_OWNER"),))
                 dom_owner_id = (await db.execute(select(SysUser.id).where(SysUser.username == f"dom_owner_{sfx}"))).scalar_one()
                 await db.commit()
             _, dom_owner = await _login(client, f"dom_owner_{sfx}")
-            resp = await client.get("/workspaces/approvals/pending", headers=dom_owner)
-            assert resp.status_code == 200 and {row["id"] for row in resp.json()["domains"]} == {request_ids[1]}
-            resp = await client.post(f"/workspaces/join-requests/{request_ids[1]}/review", headers=dom_owner, json={"action": "approve"})
+            resp = await client.get("/approvals", headers=dom_owner, params={"box": "incoming", "category": "ACCESS"})
+            assert resp.status_code == 200 and {row["id"] for row in resp.json()["items"]} == {request_ids[1]}
+            resp = await client.post(f"/approvals/{request_ids[1]}/approve", headers=dom_owner, json={})
             assert resp.status_code == 200, resp.text
             # 测试主管无 domain:members:manage → 即使拿到申请 ID 也审批 403（防 IDOR）
             resp = await client.post(
-                f"/workspaces/join-requests/{request_ids[0]}/review", headers=lead, json={"action": "approve", "approved_role_id": bill_owner}
+                f"/approvals/{request_ids[0]}/approve", headers=lead, json={"approved_role_id": bill_owner}
             )
             assert resp.status_code == 403
             # 申请人不能审批自己的申请
             resp = await client.post(
-                f"/workspaces/join-requests/{request_ids[0]}/review", headers=joiner, json={"action": "approve"}
+                f"/approvals/{request_ids[0]}/approve", headers=joiner, json={}
             )
             assert resp.status_code == 403
             # 平台管理员可覆写最终授予角色（降为 DOMAIN_VIEWER）
             admin = await _admin_headers(client)
             viewer_role = await _get_role_id(client, admin, "DOMAIN_VIEWER")
             resp = await client.post(
-                f"/workspaces/join-requests/{request_ids[0]}/review", headers=admin, json={"action": "approve", "approved_role_id": viewer_role, "comment": "先观察"}
+                f"/approvals/{request_ids[0]}/approve", headers=admin, json={"approved_role_id": viewer_role, "comment": "先观察"}
             )
             assert resp.status_code == 200, resp.text
             assert resp.json()["status"] == "APPROVED"
+            # ANTI-P2-04：审批通过后详情必须回写真实生效角色（而非仅请求角色）。
+            detail_resp = await client.get(f"/approvals/{request_ids[0]}", headers=admin)
+            assert detail_resp.status_code == 200, detail_resp.text
+            assert detail_resp.json()["detail_json"]["approved_role_code"] == "DOMAIN_VIEWER"
             resp = await client.post(
-                f"/workspaces/join-requests/{request_ids[2]}/review", headers=admin, json={"action": "reject", "comment": "暂不需要"}
+                f"/approvals/{request_ids[2]}/reject", headers=admin, json={"comment": "暂不需要"}
             )
             assert resp.status_code == 200 and resp.json()["status"] == "REJECTED"
             # 批准后幂等写入 DomainMember（角色为覆写后的 DOMAIN_VIEWER）
             resp = await client.get("/workspaces/my", headers=joiner)
             domains = {d["domain"]["code"]: d["domain_role"] for d in resp.json()["domains"]}
             assert domains == {"ask-bill": "DOMAIN_VIEWER", "ask-plan": "DOMAIN_OWNER"}
-            resp = await client.get("/workspaces/join-requests/my", headers=joiner)
-            assert {r["status"] for r in resp.json()} == {"APPROVED", "REJECTED"}
+            resp = await client.get("/approvals", headers=joiner, params={"box": "outgoing", "category": "ACCESS"})
+            assert {r["status"] for r in resp.json()["items"]} == {"APPROVED", "REJECTED"}
         finally:
             async with open_bypass_session() as db:
-                await db.execute(delete(ProjectJoinRequest).where(ProjectJoinRequest.user_id == joiner_id))
+                await db.execute(delete(ApprovalRequest).where(ApprovalRequest.requested_by_id == joiner_id))
                 await db.execute(delete(DomainMember).where(DomainMember.user_id.in_([joiner_id, dom_owner_id])))
                 await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id.in_([joiner_id, dom_owner_id])))
                 await db.execute(delete(SysUser).where(SysUser.id.in_([joiner_id, dom_owner_id])))
@@ -1469,20 +1486,20 @@ async def test_domain_registration_full_flow() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
         try:
             _, founder = await _login(client, f"founder_{sfx}")
-            resp = await client.post("/workspaces/domain-registrations", headers=founder, json={"domain_code": code, "domain_name": "注册域", "stages": ["DEV", "QA"], "reason": "新业务"})
-            assert resp.status_code == 201, resp.text
-            req_id = resp.json()["id"]
-            resp = await client.post("/workspaces/domain-registrations", headers=founder, json={"domain_code": code, "domain_name": "注册域"})
+            resp = await client.post("/approvals", headers=founder, json={"kind": "DOMAIN_REGISTRATION", "domain_code": code, "domain_name": "注册域", "stages": ["DEV", "QA"], "note": "新业务"})
+            assert resp.status_code == 200, resp.text
+            req_id = resp.json()["created"][0]["id"]
+            resp = await client.post("/approvals", headers=founder, json={"kind": "DOMAIN_REGISTRATION", "domain_code": code, "domain_name": "注册域"})
             assert resp.status_code == 409, resp.text
-            resp = await client.post(f"/workspaces/domain-registrations/{req_id}/review", headers=founder, json={"action": "approve"})
+            resp = await client.post(f"/approvals/{req_id}/approve", headers=founder, json={})
             assert resp.status_code == 403
             admin = await _admin_headers(client)
-            resp = await client.get("/workspaces/approvals/pending", headers=admin)
-            assert any(r["id"] == req_id for r in resp.json()["domain_registrations"])
-            resp = await client.post(f"/workspaces/domain-registrations/{req_id}/review", headers=admin, json={"action": "approve"})
+            resp = await client.get("/approvals", headers=admin, params={"box": "incoming", "category": "ACCESS", "kind": "DOMAIN_REGISTRATION"})
+            assert any(r["id"] == req_id for r in resp.json()["items"])
+            resp = await client.post(f"/approvals/{req_id}/approve", headers=admin, json={})
             assert resp.status_code == 200, resp.text
             body = resp.json()
-            assert body["status"] == "APPROVED" and body["created_domain_id"]
+            assert body["status"] == "APPROVED" and body["result_resource_id"]
             async with open_bypass_session() as db:
                 domain = (await db.execute(select(AgentDomain).where(AgentDomain.code == code))).scalar_one()
                 projects = (await db.execute(select(Project).where(Project.domain_id == domain.id))).scalars().all()
@@ -1504,7 +1521,7 @@ async def test_domain_registration_full_flow() -> None:
                     await db.execute(delete(DomainMember).where(DomainMember.domain_id == domain.id))
                     await db.execute(delete(Project).where(Project.domain_id == domain.id))
                     await db.execute(delete(AgentDomain).where(AgentDomain.id == domain.id))
-                await db.execute(delete(DomainRegistrationRequest).where(DomainRegistrationRequest.applicant_id == founder_id))
+                await db.execute(delete(ApprovalRequest).where(ApprovalRequest.requested_by_id == founder_id))
                 await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == founder_id))
                 await db.execute(delete(SysUser).where(SysUser.id == founder_id))
                 await db.commit()
@@ -1754,7 +1771,7 @@ async def _bump_case(case_id: int, *, with_pass: bool = False, **fields) -> None
 
 
 async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
-    from agent_eval.models.case_promotion import CasePromotion
+    from agent_eval.models.approval import ApprovalRequest as CasePromotion
     from agent_eval.models.environment import Environment
     from agent_eval.models.execution import ExecutionRecord
     from agent_eval.models.test_case import TestCase as CaseModel
@@ -1797,7 +1814,7 @@ async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
         case_ids.add(dev_case)
         await _add_pass(bill_dev.id, dev_case)
         created = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
-        assert created[0].action_type == "CREATE" and created[0].status == "PENDING_REVIEW"
+        assert created[0].action_type == "CREATE" and created[0].status == "PENDING"
         assert created[0].lineage_key == lineage
         approved = await cf.approve_promotion(created[0].id, project_id=bill_qa.id, reviewer=qalead)
         qa_case = approved.target_case_id
@@ -1839,12 +1856,12 @@ async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
             assert qa_row.case_tier == "QA_BASELINE" and qa_row.environment_id == qa_env_id and qa_row.current_version == 3
             audit = (await db.execute(select(SysAuditLog).where(SysAuditLog.action == "case_promotion:approved", SysAuditLog.resource_id == str(fwd[0].id)))).scalars().first()
             assert audit is not None and "QA_BASELINE" in str((audit.detail or {}).get("tier_note"))
-        # 5. 零语义变更拦截：DEV 与 QA 语义一致时再次提单 → GATE_FAILED
+        # 5. 零语义变更拦截：DEV 与 QA 语义一致时再次提单 → FAILED_PRECONDITION
         same = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
-        assert same[0].status == "GATE_FAILED"
+        assert same[0].status == "FAILED_PRECONDITION"
         lineage_gate = next(g for g in same[0].gate_report["gates"] if g["key"] == "LINEAGE_DEDUPE")
         assert lineage_gate["passed"] is False and any("无实质变化" in issue for issue in lineage_gate["issues"])
-        # GATE_FAILED 流转单不占用在途锁，由夹具按血缘清理
+        # FAILED_PRECONDITION 流转单不占用在途锁，由夹具按血缘清理
         # 6. 再次 DEV→QA（UPDATE，语义已变）：preserve_golden 正反例
         await _bump_case(dev_case, with_pass=True, expected_answer="账单总额为 100.00 元（含退款，口径 v2）")
         async with open_bypass_session() as db:
@@ -1852,7 +1869,7 @@ async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
             qa_row.case_tier = "QA_GOLDEN"
             await db.commit()
         fwd2 = await cf.submit_promotion(bill_dev.id, [dev_case], operator=devlead)
-        assert fwd2[0].status == "PENDING_REVIEW" and fwd2[0].action_type == "UPDATE"
+        assert fwd2[0].status == "PENDING" and fwd2[0].action_type == "UPDATE"
         # 无 case:tier_golden 的审批人传 True → 403；不传则放行但回落
         with pytest.raises(ForbiddenError):
             await cf.approve_promotion(fwd2[0].id, project_id=bill_qa.id, reviewer=approver_user, preserve_golden=True)
@@ -1867,7 +1884,11 @@ async def test_case_flow_closed_loop_with_three_layer_roles() -> None:
             await cf.approve_promotion(approved_back.id, project_id=bill_dev.id, reviewer=devlead, preserve_golden=True)
     finally:
         async with open_bypass_session() as db:
-            await db.execute(delete(CasePromotion).where(CasePromotion.lineage_key == lineage))
+            await db.execute(
+                delete(CasePromotion).where(
+                    CasePromotion.detail_json["lineage_key"].as_string() == lineage
+                )
+            )
             await db.execute(delete(ExecutionRecord).where(ExecutionRecord.case_id.in_(list(case_ids))))
             await db.execute(delete(RevisionModel).where(RevisionModel.case_id.in_(list(case_ids))))
             await db.execute(delete(CaseModel).where(CaseModel.id.in_(list(case_ids))))

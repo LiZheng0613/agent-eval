@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { api } from '../../api'
 import EmptyState from '../../components/EmptyState.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import ScopeBadge from '../../components/ScopeBadge.vue'
@@ -39,6 +40,21 @@ const canPublishDomain = computed(
 const versions = computed(() =>
   [...(props.template?.versions ?? [])].sort((a, b) => b.version - a.version),
 )
+const approvalPending = ref(false)
+watch(
+  () => props.template?.id,
+  async (id) => {
+    approvalPending.value = false
+    if (!id || props.template?.scope_type !== 'STAGE') return
+    try {
+      const data = await api.approvals.pendingMap('prompt_template', [id])
+      approvalPending.value = Boolean(data.items[String(id)])
+    } catch {
+      approvalPending.value = false
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -74,15 +90,16 @@ const versions = computed(() =>
           >
             派生私有副本
           </button>
+          <span v-if="approvalPending" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">审批中</span>
           <button
-            v-if="template.scope_type === 'STAGE' && canPublishDomain"
+            v-if="template.scope_type === 'STAGE' && canPublishDomain && !approvalPending"
             class="btn-ghost btn-xs"
             @click="emit('publish-domain')"
           >
             发布至业务域共享
           </button>
           <button
-            v-else-if="template.scope_type === 'STAGE' && canInProject('prompt:write')"
+            v-else-if="template.scope_type === 'STAGE' && canInProject('prompt:write') && !approvalPending"
             class="btn-ghost btn-xs"
             @click="emit('request-publish')"
           >
@@ -108,7 +125,7 @@ const versions = computed(() =>
         软废弃
       </button>
       <button
-        v-if="template.scope_type === 'DOMAIN' && canInProject('prompt:write')"
+        v-if="template.scope_type === 'DOMAIN' && auth.isAdmin"
         class="btn-ghost btn-xs"
         title="多领域主管向系统管理员申请沉淀为平台共享模板"
         @click="emit('promote-platform')"

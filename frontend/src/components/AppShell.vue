@@ -134,11 +134,28 @@ async function markAllNotificationsRead(): Promise<void> {
   }
 }
 
+function safeDeepLink(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const link = value.trim()
+  // SEC-06：只允许站内相对路径，拒绝 //evil.com、javascript: 等协议注入。
+  if (!link.startsWith('/') || link.startsWith('//') || link.includes('\\')) return null
+  return link
+}
+
 function notificationLink(item: NotificationDeliveryItem): string {
+  // ARCH-009 §8.1：优先使用后端 payload.deep_link，直达全局 /approvals?id={id}。
+  const deepLink = safeDeepLink(item.payload?.deep_link)
+  if (deepLink) return deepLink
   const prefix = item.project_code ? `/p/${item.project_code}` : ''
   if (item.event_type.startsWith('task.')) return `${prefix}/tasks/${item.resource_id ?? ''}`
+  if (item.event_type.startsWith('approval.')) {
+    const id = Number(item.resource_id)
+    return Number.isFinite(id) && id > 0
+      ? `${prefix}/approvals?id=${id}`
+      : `${prefix}/approvals`
+  }
   if (item.event_type.includes('case_promotion') || item.event_type.includes('case_transfer')) {
-    return `${prefix}/promotions`
+    return `${prefix}/approvals`
   }
   if (item.event_type.startsWith('telemetry.')) {
     const execId = Number(item.resource_id)
@@ -154,6 +171,14 @@ useNotificationStream(
   (frame) => {
     if (frame.type === 'notification.created') {
       void loadNotifications()
+      const eventType = String(frame.data?.event_type ?? '')
+      if (
+        eventType.startsWith('approval.') ||
+        eventType.includes('case_promotion') ||
+        eventType.includes('case_transfer')
+      ) {
+        void loadPendingApprovals()
+      }
     } else if (frame.type === 'notification.read' || frame.type === 'notification.read_all') {
       void loadNotifications()
     }
@@ -166,19 +191,9 @@ useNotificationStream(
 )
 
 async function loadPendingApprovals(): Promise<void> {
-  // 待审批数属于项目内数据：仅按当前项目有效权限判断，且必须有项目上下文
-  const canApprove = Boolean(workspace.currentProject) && workspace.canInProject('case_flow:promote_approve')
-  if (!canApprove) {
-    pendingApprovals.value = 0
-    return
-  }
   try {
-    const page = await api.caseFlow.promotions({
-      box: 'incoming',
-      status: 'PENDING_REVIEW',
-      page_size: 1,
-    })
-    pendingApprovals.value = page.total
+    const summary = await api.approvals.summary()
+    pendingApprovals.value = summary.incoming_total
   } catch {
     pendingApprovals.value = 0
   }
@@ -258,8 +273,15 @@ const navItems: NavItem[] = [
     scope: 'project',
   },
   {
+    name: 'approvals',
+    label: '审批中心',
+    path: '/approvals',
+    icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
+    scope: 'project',
+  },
+  {
     name: 'promotions',
-    label: '晋级评审',
+    label: '用例流转',
     path: '/promotions',
     icon: 'M4 4h16v5H4zM4 11h16v9H4zM8 15h8M8 7h5',
     anyPermissions: [
@@ -607,7 +629,7 @@ function switchProject(code: string): void {
               </svg>
               <span class="truncate max-xl:hidden">{{ item.label }}</span>
               <span
-                v-if="item.name === 'promotions' && pendingApprovals"
+                v-if="item.name === 'approvals' && pendingApprovals"
                 class="ml-auto rounded-full bg-rose-50 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-rose-600 max-xl:absolute max-xl:right-1 max-xl:top-1"
               >
                 {{ pendingApprovals > 99 ? '99+' : pendingApprovals }}
