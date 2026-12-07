@@ -1285,6 +1285,10 @@ async def test_join_requests_batch_split_and_aggregated_approval(rbac_world: dic
             )
             assert resp.status_code == 200, resp.text
             assert resp.json()["status"] == "APPROVED"
+            # ANTI-P2-04：审批通过后详情必须回写真实生效角色（而非仅请求角色）。
+            detail_resp = await client.get(f"/approvals/{request_ids[0]}", headers=admin)
+            assert detail_resp.status_code == 200, detail_resp.text
+            assert detail_resp.json()["detail_json"]["approved_role_code"] == "DOMAIN_VIEWER"
             resp = await client.post(
                 f"/approvals/{request_ids[2]}/reject", headers=admin, json={"comment": "暂不需要"}
             )

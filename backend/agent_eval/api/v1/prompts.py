@@ -638,6 +638,18 @@ async def publish_template_to_domain(
             "业务域已存在同编码共享模板，请显式 overwrite_existing=true 后发布新版本"
         )
 
+    # R2-P2-04：直办发布与审批执行必须共用同一加锁顺序（approval_request → 目标资产），
+    # 否则“直办自动完结”与“审批人点通过”并发时会形成 PostgreSQL 40P01 死锁窗口。
+    from agent_eval.services.asset_collaboration import _lock_pending_asset_approvals
+
+    await _lock_pending_asset_approvals(
+        db,
+        kind="ASSET_PUBLISH",
+        resource_type="prompt_template",
+        resource_id=int(source.id),
+        target_domain_id=int(project.domain_id),
+    )
+
     source_ver = await _get_publish_version(
         db, source, source.current_version, project, user
     )

@@ -931,6 +931,32 @@ async def _member_user(project_id: int, role_code: str) -> CurrentUser:
     )
 
 
+async def _domain_member_user(domain_id: int, role_code: str) -> CurrentUser:
+    from agent_eval.models.user import SysRole
+    from agent_eval.models.workspace import DomainMember
+
+    user_id = await _temp_user()
+    async with open_bypass_session() as db:
+        role_id = await db.scalar(select(SysRole.id).where(SysRole.code == role_code))
+        assert role_id is not None
+        db.add(
+            DomainMember(
+                domain_id=int(domain_id),
+                user_id=int(user_id),
+                role_id=int(role_id),
+            )
+        )
+        await db.commit()
+    return CurrentUser(
+        id=int(user_id),
+        username=f"arch009_domain_{user_id}",
+        display_name="ARCH009 域成员",
+        roles=frozenset({role_code}),
+        permissions=frozenset(),
+        is_admin=False,
+    )
+
+
 async def _create_asset_rows(dev: ProjectInfo, *, domain_scope: bool) -> dict[str, int]:
     from agent_eval.models.capability import Capability
     from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
@@ -1047,8 +1073,11 @@ async def _cleanup_assets(dev: ProjectInfo, created: dict[str, int]) -> None:
 
 async def test_asset_submit_requires_module_write_and_scope_permissions() -> None:
     dev = await _project_info(DEV_CODE)
-    admin = await _admin()
     viewer = await _member_user(int(dev.id), "PROJECT_VIEWER")
+    # 正向路径必须使用“真实持写权成员”，而不是平台管理员：否则无法验证
+    # ``spec.write_perm in perms`` 与 ``domain:asset_write`` 两条发起前提。
+    writer = await _member_user(int(dev.id), "PROJECT_MAINTAINER")
+    domain_lead = await _domain_member_user(int(dev.domain_id), "DOMAIN_QA_LEAD")
     svc = ApprovalService()
     stage_assets = await _create_asset_rows(dev, domain_scope=False)
     domain_assets = await _create_asset_rows(dev, domain_scope=True)
@@ -1074,7 +1103,7 @@ async def test_asset_submit_requires_module_write_and_scope_permissions() -> Non
                     "resource_type": resource_type,
                     "resource_id": resource_id,
                 },
-                user=admin,
+                user=writer,
                 project=dev,
             )
             assert rows and rows[0].kind == "ASSET_PUBLISH"
@@ -1099,7 +1128,7 @@ async def test_asset_submit_requires_module_write_and_scope_permissions() -> Non
                     "resource_type": resource_type,
                     "resource_id": resource_id,
                 },
-                user=admin,
+                user=domain_lead,
                 project=dev,
             )
             assert rows and rows[0].kind == "ASSET_PROMOTE_PLATFORM"
@@ -1107,6 +1136,8 @@ async def test_asset_submit_requires_module_write_and_scope_permissions() -> Non
         await _cleanup_assets(dev, stage_assets)
         await _cleanup_assets(dev, domain_assets)
         await _drop_user(viewer.id)
+        await _drop_user(writer.id)
+        await _drop_user(domain_lead.id)
 
 
 async def test_asset_serve_url_loopback_and_prompt_content_stale() -> None:
@@ -1566,4 +1597,115 @@ async def test_asset_impact_matches_judge_model_ids_and_telemetry_provider() -> 
             await db.execute(delete(Environment).where(Environment.id == env_id))
             await db.execute(delete(TelemetryProvider).where(TelemetryProvider.id == telemetry_id))
             await db.execute(delete(ModelConfig).where(ModelConfig.id == model_id))
+            await db.commit()
+
+
+async def test_telemetry_publish_confirm_no_auth_enables_credentialless_target() -> None:
+    """R2-P3-03：审批人显式确认免鉴权时，缺密底座可发布并启用。"""
+    from agent_eval.models.telemetry_provider import TelemetryProvider
+    from agent_eval.services.approvals.handlers.base import ReviewAction
+
+    dev = await _project_info(DEV_CODE)
+    reviewer = await _qa_lead()
+    writer = await _member_user(int(dev.id), "PROJECT_MAINTAINER")
+    suffix = uuid.uuid4().hex[:8]
+    source_id: int | None = None
+    approval_id: int | None = None
+    try:
+        async with open_bypass_session() as db:
+            source = TelemetryProvider(
+                code=f"ARCH009-NOAUTH-{suffix}",
+                name="免鉴权底座",
+                base_url="https://telemetry.example.com",
+                project_id=int(dev.id),
+            )
+            db.add(source)
+            await db.commit()
+            source_id = int(source.id)
+        rows = await ApprovalService().submit(
+            kind="ASSET_PUBLISH",
+            payload={
+                "resource_type": "telemetry_provider",
+                "resource_id": source_id,
+            },
+            user=writer,
+            project=dev,
+        )
+        approval_id = int(rows[0].id)
+        approved = await ApprovalService().approve(
+            approval_id,
+            user=reviewer,
+            action=ReviewAction(confirm_no_auth=True),
+        )
+        assert approved["status"] == "APPROVED"
+        async with open_bypass_session() as db:
+            target = (
+                await db.execute(
+                    select(TelemetryProvider).where(
+                        TelemetryProvider.code == f"ARCH009-NOAUTH-{suffix}",
+                        TelemetryProvider.project_id.is_(None),
+                        TelemetryProvider.domain_id == int(dev.domain_id),
+                    )
+                )
+            ).scalar_one()
+            assert target.is_active is True
+    finally:
+        async with open_bypass_session() as db:
+            if approval_id is not None:
+                await db.execute(
+                    delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+                )
+            await db.execute(
+                delete(TelemetryProvider).where(
+                    TelemetryProvider.code == f"ARCH009-NOAUTH-{suffix}"
+                )
+            )
+            await db.commit()
+        await _drop_user(writer.id)
+
+
+async def test_expire_overdue_skips_rows_locked_by_concurrent_transaction() -> None:
+    """R2-P2-05：并发持锁期间过期扫描必须 SKIP LOCKED，绝不覆写为 EXPIRED。"""
+    from datetime import timedelta
+
+    from agent_eval.db.base import now
+
+    suffix = uuid.uuid4().hex[:8]
+    requester_id = await _user_id("bill_qa_lead")
+    async with open_bypass_session() as db:
+        row = ApprovalRequest(
+            kind="ASSET_PUBLISH",
+            category="ASSET",
+            status="PENDING",
+            target_scope="DOMAIN",
+            target_domain_id=1,
+            resource_type="caliber",
+            resource_id=1,
+            requested_by_id=requester_id,
+            requested_by_name="qa_lead",
+            title="并发锁过期扫描候选",
+            expires_at=now() - timedelta(days=1),
+            dedupe_key=f"EXPIRE-LOCK:{suffix}",
+        )
+        db.add(row)
+        await db.commit()
+        row_id = int(row.id)
+    try:
+        async with open_bypass_session() as holder:
+            locked = await holder.get(ApprovalRequest, row_id, with_for_update=True)
+            assert locked is not None
+            await ApprovalService().expire_overdue()
+            async with open_bypass_session() as check:
+                still_pending = await check.get(ApprovalRequest, row_id)
+                assert still_pending is not None
+                assert still_pending.status == "PENDING"
+            await holder.rollback()
+        # 释放行锁后，下一轮扫描才可以安全过期。
+        await ApprovalService().expire_overdue()
+        async with open_bypass_session() as db:
+            expired = await db.get(ApprovalRequest, row_id)
+            assert expired is not None and expired.status == "EXPIRED"
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(ApprovalRequest).where(ApprovalRequest.id == row_id))
             await db.commit()

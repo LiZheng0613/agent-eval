@@ -476,6 +476,51 @@ async def test_matrix_preferences_conditions_and_rbac() -> None:
         await _cleanup(ids, event_ids)
 
 
+async def test_user_scope_approval_receipts_never_leak_to_other_subscribers() -> None:
+    """ANTI-P1-01：USER 作用域审批回执只能投递给归属人，订阅 approval.* 的他人 0 投递。"""
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        project = await _project(db)
+        owner = await _make_user(db)
+        other = await _make_user(db)
+        for user in (owner, other):
+            for target_kind in ("INBOX", "WEBSOCKET"):
+                db.add(
+                    NotificationSubscription(
+                        user_id=user.id,
+                        target_kind=target_kind,
+                        event_type="approval.*",
+                        enabled=True,
+                        scope_type="ALL_ACCESSIBLE",
+                    )
+                )
+        await db.commit()
+        owner_id, other_id, pid = int(owner.id), int(other.id), int(project.id)
+
+    event_ids: list[int] = []
+    try:
+        for event_type in (
+            "approval.approved",
+            "approval.rejected",
+            "approval.changes_requested",
+            "approval.expired",
+        ):
+            event_id = await emit_notification_event(
+                event_type,
+                project_id=pid,
+                owner_user_id=owner_id,
+                resource_type="approval_request",
+                resource_id=1,
+            )
+            assert event_id is not None
+            event_ids.append(event_id)
+            assert await _delivery_kinds(owner_id, event_id) == {"INBOX", "WEBSOCKET"}
+            # 其他用户即使显式订阅 approval.* ALL_ACCESSIBLE，也不得收到任何回执。
+            assert await _delivery_kinds(other_id, event_id) == set()
+    finally:
+        await _cleanup([owner_id, other_id], event_ids)
+
+
 async def test_quiet_hours_suppresses_realtime_and_external_but_keeps_inbox() -> None:
     assert in_quiet_hours({"start": "00:00", "end": "23:59"}) is True
     assert in_quiet_hours({"start": "08:00", "end": "09:00"}, now=datetime(2026, 1, 1, 12, 0)) is False

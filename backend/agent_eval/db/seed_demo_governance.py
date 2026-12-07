@@ -554,7 +554,7 @@ async def seed_join_requests(
                 select(ApprovalRequest.id).where(
                     ApprovalRequest.requested_by_id == user.id,
                     ApprovalRequest.category == "ACCESS",
-                    ApprovalRequest.status == ("WITHDRAWN" if spec["status"] == "CANCELLED" else spec["status"]),
+                    ApprovalRequest.status == spec["status"],
                     ApprovalRequest.submit_note == spec["reason"],
                 )
             )
@@ -570,7 +570,7 @@ async def seed_join_requests(
             if is_project
             else ("UPGRADE_DOMAIN_ROLE" if spec["request_kind"] == "UPGRADE" else "JOIN_DOMAIN")
         )
-        status = "WITHDRAWN" if spec["status"] == "CANCELLED" else spec["status"]
+        status = spec["status"]
         dedupe = (
             f"ACCESS:P:{target_project_id}:U:{user.id}"
             if is_project

@@ -246,9 +246,10 @@ class AccessHandler(ApprovalHandler):
         payload: dict[str, Any],
         user: CurrentUser,
     ) -> list[ApprovalDraft]:
-        # ANTI-P1-03：自助注册的激活审批单只能由平台管理员 / 持 user:manage 的管理员
+        # ANTI-P1-03：自助注册的激活审批单只能由平台管理员 / 持 user:write 的管理员
         # 发起；普通用户不能替他人生成 ``USER_REGISTRATION`` 审批单来绕过注册审核。
-        if not (is_platform_admin(user) or has_platform_permission(user, "user:manage")):
+        # 口径与 ``can_review(USER_REGISTRATION)`` / 审批通知权限保持一致。
+        if not (is_platform_admin(user) or has_platform_permission(user, "user:write")):
             raise ForbiddenError("仅平台管理员可以发起用户注册审批")
         user_id = payload.get("user_id") or payload.get("resource_id")
         if not isinstance(user_id, int):
@@ -314,14 +315,14 @@ class AccessHandler(ApprovalHandler):
                 if member is None:
                     raise ConflictError("用户已不在该项目，无法升级")
                 member.role_id = role_id
-            detail.update(
-                {
-                    "approved_role_id": role.id,
-                    "approved_role_code": role.code,
-                    "approved_role_name": role.name,
-                }
-            )
-            approval.detail_json = detail
+            # 必须整体替换 dict：就地 update 后再赋同一个对象时，SQLAlchemy 的
+            # committed_state 已被一起改写，JSON 列不会标记 dirty，回写会丢失。
+            approval.detail_json = {
+                **detail,
+                "approved_role_id": role.id,
+                "approved_role_code": role.code,
+                "approved_role_name": role.name,
+            }
             write_audit(
                 db,
                 project_id=int(approval.target_project_id),
@@ -359,14 +360,13 @@ class AccessHandler(ApprovalHandler):
                 if member is None:
                     raise ConflictError("用户已不在该业务域，无法升级")
                 member.role_id = role_id
-            detail.update(
-                {
-                    "approved_role_id": role.id,
-                    "approved_role_code": role.code,
-                    "approved_role_name": role.name,
-                }
-            )
-            approval.detail_json = detail
+            # 同 JOIN_PROJECT：JSON 列必须整体替换才能被 SQLAlchemy 标记为脏数据。
+            approval.detail_json = {
+                **detail,
+                "approved_role_id": role.id,
+                "approved_role_code": role.code,
+                "approved_role_name": role.name,
+            }
             write_audit(
                 db,
                 project_id=None,
