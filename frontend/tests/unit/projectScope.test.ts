@@ -86,3 +86,18 @@ test('业务权限误用清零：仅平台级权限保留 auth.can / auth.canAny
   assert.doesNotMatch(traceInspector, /auth\.canAny\(\['execution:annotate'/)
   assert.match(traceInspector, /canInProjectAny\(\['execution:annotate', 'execution:retry'\]\)/)
 })
+
+test('平台审计与无项目运维路由：PLATFORM_AUDITOR 与仅持平台运维权者不再落入 403，且不存在幽灵权限码', () => {
+  assert.equal(
+    firstAccessiblePath(reader(['audit:read', 'user:read', 'role:read', 'ops:workers:read', 'ops:platform:read'])),
+    '/admin/users',
+  )
+  assert.equal(firstAccessiblePath(reader(['ops:workers:read'])), '/admin/ops')
+  assert.equal(firstAccessiblePath(reader(['grader:run'])), '/admin/ops')
+
+  const root = fileURLToPath(new URL('../../src/', import.meta.url))
+  for (const rel of ['router.ts', 'components/AppShell.vue', 'utils/accessibleRoute.ts']) {
+    const src = readFileSync(`${root}${rel}`, 'utf8')
+    assert.doesNotMatch(src, /telemetry_provider:read/)
+  }
+})

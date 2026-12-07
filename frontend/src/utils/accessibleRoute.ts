@@ -10,20 +10,22 @@ export interface PermissionReader {
   can(code: string): boolean
 }
 
-const OPS_PERMISSIONS = [
+const PROJECT_OPS_PERMISSIONS = [
   'stats:read',
   'candidate:read',
-  'grader:run',
   'caliber:read',
   'capability:read',
-  'ops:workers:read',
-  'ops:platform:read',
 ] as const
 
 const PLATFORM_OPS_PERMISSIONS = [
   'ops:workers:read',
   'ops:platform:read',
   'grader:run',
+] as const
+
+const OPS_PERMISSIONS = [
+  ...PROJECT_OPS_PERMISSIONS,
+  ...PLATFORM_OPS_PERMISSIONS,
 ] as const
 
 const SETTINGS_PERMISSIONS = [
@@ -77,11 +79,11 @@ export function firstAccessiblePath(
   if (can('task:read')) return '/tasks'
   if (can('case:read')) return '/cases'
   if (can('prompt:read')) return '/prompts'
+  if (canAny(PROJECT_OPS_PERMISSIONS)) return '/ops'
   if (can('user:read')) return '/admin/users'
   if (can('role:read')) return '/admin/roles'
   if (can('audit:read')) return '/admin/audit'
-  if (PLATFORM_OPS_PERMISSIONS.some((code) => auth.can(code))) return '/admin/ops'
-  if (workspace && canAny(OPS_PERMISSIONS)) return '/ops'
+  if (canAny(PLATFORM_OPS_PERMISSIONS)) return workspace ? '/ops' : '/admin/ops'
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'
   if (can('project:read')) return '/settings/project'
   if (canAny(PROMOTION_PERMISSIONS)) return '/approvals?category=CASE'
