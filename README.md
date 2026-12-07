@@ -224,6 +224,11 @@ agent-eval/
 | **架构设计** | [`ARCH-003`](docs/architecture/003-mcp-integration.md) | MCP Streamable HTTP 协议、三类用户绑定令牌鉴权与 35 Tools / 9 Resources / 5 Prompts |
 | **架构设计** | [`ARCH-004`](docs/architecture/004-data-retention-and-cleanup.md) | Trace（14 天）、执行/任务（30 天）与个人环境归档的保留策略与异步清理 |
 | **架构设计** | [`ARCH-005`](docs/architecture/005-stack-modernization-caching-and-worker-resilience.md) | 全栈底座升级（PG 18 + Valkey 9 + Python 3.14 + Nginx 1.30 + Vite 8）、多租户读缓存、多 Worker 加固与云原生 K8s 高可用（S3 / PgBouncer / KEDA） |
+| **架构设计** | [`ARCH-006`](docs/architecture/006-auth-pipeline-and-telemetry-extensibility.md) | 多步前置鉴权链、双向 Cookie、外部 Telemetry 底座可插拔扩展与两阶段同步/异步回填 |
+| **架构设计** | [`ARCH-007`](docs/architecture/007-notification-subscriptions-and-agent-loop.md) | 通知订阅中心、可插拔消息通道 SPI、实时 WebSocket 补偿与 Agent 闭环 |
+| **架构设计** | [`ARCH-008`](docs/architecture/008-concurrency-governance-and-capacity.md) | 环境/Provider 并发上限、跨项目+跨环境公平抢占、Worker 容量按 cgroup 自动推导、批量续租与 Trace 写盘限流 |
 | **实践指南** | [`GUIDE-001`](docs/guides/001-agent-integration.md) · [`GUIDE-002`](docs/guides/002-answer-contract-operations.md) | 真实 Agent 报文对接指南（Basic / mTLS / 前置钩子）· 答案契约四道闸门操作手册 |
 | **部署演示** | [`GUIDE-003`](docs/guides/003-container-release.md) · [`GUIDE-004`](docs/guides/004-standalone-deployment.md) · [`GUIDE-005`](docs/guides/005-demo-dataset.md) | 容器化蓝绿发布与运维 · 单机部署备选方案 · 电信计费问账演示数据集与 Mock 口径 |
 | **格式契约** | [`REF-001`](docs/reference/001-case-json-format.md) · [`REF-002`](docs/reference/002-response-extraction.md) · [`REF-003`](docs/reference/003-template-expression-syntax.md) · [`REF-004`](docs/reference/004-case-trace-data-contract.md) | 用例 JSON 格式规范 · 条件响应提取规范 · Jinja2 模板语法 · Trace 数据契约 |
+
+> **ARCH-008 并发治理简述**：环境与外部 Telemetry 底座各自持有 `max_concurrency` 上限；Worker 抢占按「项目 → 环境」双层轮询，既保证跨项目公平，也避免单环境队头阻塞。Worker 容量默认按容器 cgroup 内存与文件句柄自动推导并以 `WORKER_MAX_CONCURRENCY` 硬封顶，无 cgroup 时回退 `WORKER_FALLBACK_CONCURRENCY`；在途用例通过进程级批量续租（`CASE_LEASE_RENEW_SECONDS`）与去重控制位轮询收口，Trace 写盘由 `TRACE_WRITE_CONCURRENCY` 限流，避免线程池与低连接池互相拖死。

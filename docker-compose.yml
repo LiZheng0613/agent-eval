@@ -284,6 +284,9 @@ services:
     <<: *backend-service
     restart: on-failure
     command: ["worker"]
+    # ARCH-008：为 Compose Worker 提供 cgroup 内存上限，使 WORKER_CAPACITY_MODE=auto
+    # 能读取容器规格推导并发；未设置时默认 2g。
+    mem_limit: ${WORKER_MEMORY_LIMIT:-2g}
     environment:
       <<: *backend-env
       WAIT_FOR_DB: "true"
@@ -311,6 +314,8 @@ services:
     <<: *backend-service
     restart: on-failure
     command: ["worker"]
+    # ARCH-008：同 worker-qa，显式 cgroup 内存上限驱动自动容量推导。
+    mem_limit: ${WORKER_MEMORY_LIMIT:-2g}
     environment:
       <<: *backend-env
       WAIT_FOR_DB: "true"

@@ -34,7 +34,7 @@ class Environment(Base, TimestampMixin, StrictProjectScopedMixin):
         Index("ix_environment_project_archived", "project_id", "is_archived"),
         CheckConstraint(
             "max_concurrency >= 1 AND max_concurrency <= 1000",
-            name="ck_environment_max_concurrency",
+            name="max_concurrency",
         ),
     )
 

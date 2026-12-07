@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterable
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -354,6 +355,37 @@ class ControlStore:
                 # Redis 模式下瞬断时回退本地仅作为应急兜底
                 return self._local.get(key)
         return self._local.get(key)
+
+    async def get_states(self, task_ids: Iterable[int]) -> dict[int, str | None]:
+        """批量读取任务控制位（ARCH-008 P3-7）。
+
+        Redis 模式使用单次 ``MGET``，进程内降级直接读本地字典；返回
+        ``task_id -> state``，缺失键为 ``None``。控制面轮询据此避免按
+        task_id 串行往返 Valkey。
+        """
+        ids = list(dict.fromkeys(int(task_id) for task_id in task_ids))
+        if not ids:
+            return {}
+        keys = [self._key(task_id, "control") for task_id in ids]
+        if self._redis is not None:
+            try:
+                values = await self._redis.mget(keys)
+                self._connected = True
+                result: dict[int, str | None] = {}
+                for task_id, key, value in zip(ids, keys, values, strict=False):
+                    if value is not None:
+                        self._bounded_set(self._local, key, value)
+                    else:
+                        value = self._local.get(key)
+                    result[task_id] = value
+                return result
+            except Exception as exc:
+                self._connected = False
+                logger.warning("批量读取 Redis 控制位失败: %s", exc)
+        return {
+            task_id: self._local.get(key)
+            for task_id, key in zip(ids, keys, strict=False)
+        }
 
     async def transition(
         self,

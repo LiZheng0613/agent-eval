@@ -95,6 +95,11 @@ TRACE_WRITE_BUDGET_RATIO = 0.9
 # ---------------------------------------------------------------------- #
 _write_executors: WeakKeyDictionary[Any, ThreadPoolExecutor] = WeakKeyDictionary()
 _write_semaphores: WeakKeyDictionary[Any, asyncio.Semaphore] = WeakKeyDictionary()
+#: P3-1：当前协程持有写盘许可的深度。同协程嵌套调用只递增本地计数，
+#: 不再二次争抢信号量（真正可重入），避免未来嵌套调用自锁。
+_write_permit_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "trace_write_permit_depth", default=0
+)
 _trace_metrics: dict[str, float] = {
     "inflight": 0,
     "total": 0,
@@ -138,12 +143,23 @@ def _write_semaphore() -> asyncio.Semaphore:
 
 @asynccontextmanager
 async def write_permit():
-    """Trace 写入许可（进程内、按事件循环隔离）。
+    """Trace 写入许可（进程内、按事件循环隔离、同协程可重入）。
 
     调用方必须在**获取 DB 会话之前**进入该上下文：任意时刻最多
     ``TRACE_WRITE_CONCURRENCY`` 个协程同时进入 DB 事务，其余协程零占用
     DB 连接与行锁，彻底避免「锁内等写盘拖死连接池」。
+
+    P3-1：同协程嵌套调用 ``async with trace_store.write_permit():`` 时只递增
+    深度计数，不再二次 acquire 信号量；仅最外层负责指标与释放。
     """
+    depth = _write_permit_depth.get()
+    if depth > 0:
+        _write_permit_depth.set(depth + 1)
+        try:
+            yield
+        finally:
+            _write_permit_depth.set(depth)
+        return
     semaphore = _write_semaphore()
     started = time.perf_counter()
     await semaphore.acquire()
@@ -153,9 +169,11 @@ async def write_permit():
         _trace_metrics["total"] += 1
         _trace_metrics["wait_ms_sum"] += waited_ms
         _trace_metrics["wait_ms_count"] += 1
+    _write_permit_depth.set(1)
     try:
         yield
     finally:
+        _write_permit_depth.set(0)
         with _metrics_lock:
             _trace_metrics["inflight"] = max(0, _trace_metrics["inflight"] - 1)
         semaphore.release()

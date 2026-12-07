@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
+from agent_eval.core import control_store as control_store_module
 from agent_eval.core.config import settings
 from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, open_bypass_session
@@ -17,6 +19,11 @@ from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.test_case import TestCase
 from agent_eval.services.engine import judge as judge_module
 from agent_eval.services.engine import queue as queue_module
+from agent_eval.services.engine.executor import (
+    CaseExecutor,
+    _ExecutionFence,
+    _RunProgress,
+)
 
 
 class _FakeDialect:
@@ -107,6 +114,98 @@ async def _cleanup(ids: list[int]) -> None:
             )
         await db.execute(delete(TestCase).where(TestCase.id == case_id))
         await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_mark_aborted_never_overwrites_terminal_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ARCH-008 P1-2：终态提交后的批量续租缺失/取消信号不得改写为 ABORTED。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    worker_id = f"scale-{uuid.uuid4().hex[:8]}"
+    ids = await _create_running_records(1, worker_id)
+    exec_id, case_id = ids[0], ids[1]
+    try:
+        async with open_bypass_session() as db:
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == exec_id)
+                .values(status=ExecutionStatus.PASS.value)
+            )
+            await db.commit()
+
+        runner = queue_module.WorkerRunner(worker_id=worker_id, register=False)
+        runner._claims[exec_id] = queue_module.ClaimedCase(
+            id=exec_id,
+            project_id=1,
+            task_id=None,
+            case_id=case_id,
+            case_version=1,
+            environment_id=None,
+            attempt_no=1,
+            source="DEBUG",
+            project_stage="DEV",
+            reclaim_count=0,
+        )
+        finished = asyncio.create_task(asyncio.sleep(0))
+        await finished
+        runner._in_flight[exec_id] = finished
+
+        async def _missing_renew(*_args, **_kwargs):
+            return set()
+
+        monkeypatch.setattr(
+            queue_module, "renew_leases_batch", _missing_renew
+        )
+        await runner._renew_claims_batch()
+        # 执行句柄已完成：控制面必须跳过取消投递。
+        assert exec_id not in runner._cancel_reasons
+
+        await CaseExecutor()._mark_aborted(
+            exec_id,
+            progress=_RunProgress(
+                fence=_ExecutionFence(
+                    worker_id=worker_id, reclaim_count=0
+                )
+            ),
+        )
+        async with open_bypass_session() as db:
+            status = await db.scalar(
+                select(ExecutionRecord.status).where(
+                    ExecutionRecord.id == exec_id
+                )
+            )
+        assert status == ExecutionStatus.PASS.value
+    finally:
+        await _cleanup(ids)
+
+
+@pytest.mark.asyncio
+async def test_get_states_batches_control_reads_in_single_mget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ARCH-008 P3-7：控制面批量读取只发一次 MGET。"""
+    store = control_store_module.control_store
+    calls: list[list[str]] = []
+
+    class _FakeRedis:
+        async def mget(self, keys):
+            calls.append(list(keys))
+            return ["RUNNING", None]
+
+    fake = _FakeRedis()
+    monkeypatch.setattr(store, "_redis", fake)
+    monkeypatch.setattr(store, "_connected", True)
+    monkeypatch.setattr(store, "_local", OrderedDict())
+
+    states = await store.get_states([1, 2])
+    assert states == {1: "RUNNING", 2: None}
+    assert len(calls) == 1
+    assert calls[0] == [
+        f"{settings.redis_key_prefix}task:1:control",
+        f"{settings.redis_key_prefix}task:2:control",
+    ]
 
 
 @pytest.mark.asyncio

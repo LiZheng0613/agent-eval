@@ -116,6 +116,25 @@ def test_capacity_pool_warning_triggered(monkeypatch: pytest.MonkeyPatch) -> Non
     assert capacity_pool_warning(result) is not None
 
 
+def test_worker_runner_constructor_caps_capacity_at_hard_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P3-2：构造器必须把显式容量再次封顶到 WORKER_MAX_CONCURRENCY。"""
+    monkeypatch.setattr(settings, "worker_max_concurrency", 10)
+    capped = WorkerRunner(
+        worker_id="capacity-capped",
+        register=False,
+        effective_capacity=999,
+    )
+    assert capped.hard_max_concurrency == 10
+    assert capped.max_concurrency == 10
+    # 既有小值调用保持完全兼容。
+    small = WorkerRunner(
+        worker_id="capacity-small", register=False, max_concurrency=2
+    )
+    assert small.max_concurrency == 2
+
+
 def test_worker_registry_payload_exposes_capacity_fields() -> None:
     runner = WorkerRunner(
         worker_id="capacity-worker",

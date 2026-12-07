@@ -102,6 +102,11 @@ async function deleteCase(page: Page, id: number | null): Promise<void> {
   await api(page, `/cases/${id}`, 'DELETE')
 }
 
+async function deleteEnvironment(page: Page, id: number | null): Promise<void> {
+  if (!id) return
+  await api(page, `/environments/${id}`, 'DELETE')
+}
+
 async function findSimulatorTemplate(
   page: Page,
 ): Promise<{ id: number; version: number } | null> {
@@ -618,6 +623,73 @@ test('特殊值复制：数字/对象请求变量、含逗号话术、set 事实
   } finally {
     await deleteCase(page, copyId)
     await deleteCase(page, sourceId)
+  }
+})
+
+test('环境复制：max_concurrency 原样带入副本', async ({ page }) => {
+  await seedAuth(page)
+  const suffix = uniqueSuffix()
+  const code = `E2E-ENVCOPY-${suffix}`
+  let sourceId: number | null = null
+  let copyId: number | null = null
+
+  try {
+    const created = await api(page, '/environments', 'POST', {
+      code,
+      name: 'E2E 环境复制并发校验',
+      base_url: 'https://example.com',
+      health_path: '/health',
+      api_method: 'POST',
+      api_path: '/api/chat',
+      max_concurrency: 37,
+      timeout_seconds: 60,
+      verify_ssl: true,
+      is_active: true,
+      visibility: 'PERSONAL',
+      variables: [],
+    })
+    expect(created.ok(), await created.text()).toBeTruthy()
+    const source = (await created.json()) as Record<string, any>
+    sourceId = Number(source.id)
+    expect(source.max_concurrency).toBe(37)
+
+    await page.goto('/settings?tab=environments')
+    const row = page.getByRole('row').filter({ hasText: code }).first()
+    await expect(row).toBeVisible()
+    await row.getByRole('button', { name: '更多', exact: true }).click()
+    await page.getByRole('menuitem', { name: '复制环境' }).click()
+    await expect(
+      page.getByRole('heading', { name: `复制环境 · 基于 ${code}` }),
+    ).toBeVisible()
+
+    // 复制抽屉应基于源环境回填「并发上限」，而不是回退默认 10。
+    const concurrencyInput = page
+      .locator('label', { hasText: '并发上限' })
+      .locator('xpath=following-sibling::input[1]')
+    await expect(concurrencyInput).toHaveValue('37')
+
+    await page.getByPlaceholder('QA-MOCK').fill(`${code}-COPY`)
+    await page.getByPlaceholder('QA Mock 环境').fill('E2E 环境复制并发校验（副本）')
+    await page.getByRole('button', { name: '创建副本', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: `复制环境 · 基于 ${code}` }),
+    ).toBeHidden({ timeout: 20_000 })
+
+    const listed = await api(
+      page,
+      `/environments?keyword=${encodeURIComponent(`${code}-COPY`)}`,
+    )
+    expect(listed.ok()).toBeTruthy()
+    const body = await listed.json()
+    const copied = (body.items as Array<Record<string, any>>).find(
+      (item) => item.code === `${code}-COPY`,
+    )
+    expect(copied, `应创建环境副本 ${code}-COPY`).toBeTruthy()
+    copyId = Number(copied!.id)
+    expect(copied!.max_concurrency).toBe(37)
+  } finally {
+    await deleteEnvironment(page, copyId)
+    await deleteEnvironment(page, sourceId)
   }
 })
 

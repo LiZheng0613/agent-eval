@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
 import httpx
@@ -1187,8 +1187,9 @@ async def test_realtime_publish_failure_retried_by_sweep(monkeypatch) -> None:
             assert row.status == "FAILED"
             assert int(row.attempts) == 1
             assert row.next_retry_at is not None
-            # 模拟退避到期，等待 sweep 重推。
-            row.next_retry_at = datetime.now()
+            # 模拟退避到期，等待 sweep 重推。显式回拨一年，确保在累积了历史
+            # FAILED WEBSOCKET 记录的实库上，本用例目标 delivery 仍是最近到期的一条。
+            row.next_retry_at = datetime.now() - timedelta(days=365)
             await db.commit()
         assert await dispatcher.sweep_realtime_deliveries(limit=10) >= 1
         assert len(attempts) >= 2

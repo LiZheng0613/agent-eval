@@ -94,6 +94,13 @@ async def _project_id() -> int:
         return int(project_id)
 
 
+async def _project_id_by_code(code: str) -> int:
+    async with open_bypass_session() as db:
+        project_id = await db.scalar(select(Project.id).where(Project.code == code))
+        assert project_id is not None, f"项目 {code} 不存在"
+        return int(project_id)
+
+
 async def _create_env(project_id: int, code: str, max_concurrency: int) -> int:
     async with open_bypass_session() as db:
         env = Environment(
@@ -148,6 +155,21 @@ async def _create_case(project_id: int) -> int:
         db.add(case)
         await db.commit()
         return int(case.id)
+
+
+def _queued_record(project_id: int, case_id: int, environment_id: int) -> ExecutionRecord:
+    return ExecutionRecord(
+        project_id=project_id,
+        project_stage="DEV",
+        trace_uid=str(uuid.uuid4()),
+        case_id=case_id,
+        case_version=1,
+        environment_id=environment_id,
+        source="DEBUG",
+        status=ExecutionStatus.QUEUED.value,
+        attempt_no=1,
+        started_at=now(),
+    )
 
 
 @pytest.mark.asyncio
@@ -288,3 +310,90 @@ async def test_claim_batch_uses_environment_limit_snapshot(
         assert int(running or 0) <= 2
     finally:
         await _cleanup_envs([env_id], case_id)
+
+
+@pytest.mark.asyncio
+async def test_claim_candidates_cross_project_fairness_with_many_envs() -> None:
+    """ARCH-008 P1-1：多环境项目不得在 rn=1 层饿死另一项目。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    project_a = await _project_id()
+    try:
+        project_b = await _project_id_by_code("ask-cause-qa")
+    except AssertionError:
+        pytest.skip("缺少第二个测试项目 ask-cause-qa")
+    if project_a == project_b:
+        pytest.skip("需要两个不同的测试项目")
+    marker = uuid.uuid4().hex[:8]
+    case_a = await _create_case(project_a)
+    case_b = await _create_case(project_b)
+    # 项目 A：10 个环境各排 3 条，环境 ID 均小于项目 B；项目 B：1 个高并发环境。
+    # 若外层仅按 env_rn/env_id 排序，scan_limit 会全部被 A 的低 ID 环境占满。
+    envs_a = [
+        await _create_env(project_a, f"ARCH008-MA-{marker}-{index}", 1)
+        for index in range(10)
+    ]
+    env_b = await _create_env(project_b, f"ARCH008-MB-{marker}", 50)
+    try:
+        async with open_bypass_session() as db:
+            for env_id in envs_a:
+                for _ in range(3):
+                    db.add(_queued_record(project_a, case_a, env_id))
+            db.add(_queued_record(project_b, case_b, env_b))
+            await db.commit()
+
+        async with open_bypass_session() as db:
+            candidates = await queue_module._claim_candidates(
+                db,
+                [
+                    ExecutionRecord.status == ExecutionStatus.QUEUED.value,
+                    ExecutionRecord.project_id.in_([project_a, project_b]),
+                    ExecutionRecord.environment_id.in_([*envs_a, env_b]),
+                ],
+                [project_a, project_b],
+                per_project_cap=12,
+                scan_limit=5,
+            )
+        assert len(candidates) == 5
+        by_project: dict[int, int] = {}
+        for _, pid, _, _ in candidates:
+            by_project[pid] = by_project.get(pid, 0) + 1
+        # 两个项目在同一批次都必须拿到候选，且多环境项目不得独占 scan_limit。
+        assert by_project.get(project_b, 0) >= 1
+        assert by_project.get(project_a, 0) < 5
+    finally:
+        await _cleanup_envs(envs_a, case_a)
+        await _cleanup_envs([env_b], case_b)
+
+
+@pytest.mark.asyncio
+async def test_max_concurrency_check_constraint_exact_names() -> None:
+    """ARCH-008 P2-1：命名规范只加一层前缀，实库约束名与设计名精确一致。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT conrelid::regclass::text AS table_name, conname "
+                    "FROM pg_constraint "
+                    "WHERE conname IN ("
+                    "'ck_environment_max_concurrency', "
+                    "'ck_telemetry_provider_max_concurrency')"
+                )
+            )
+        ).all()
+        double_prefixed = await db.scalar(
+            text(
+                "SELECT count(*) FROM pg_constraint "
+                "WHERE conname LIKE '%ck_environment_max_concurrency' "
+                "OR conname LIKE '%ck_telemetry_provider_max_concurrency'"
+            )
+        )
+    names = {(str(table).strip('"'), str(constraint)) for table, constraint in rows}
+    assert ("environment", "ck_environment_max_concurrency") in names
+    assert (
+        "telemetry_provider",
+        "ck_telemetry_provider_max_concurrency",
+    ) in names
+    assert int(double_prefixed or 0) == 2

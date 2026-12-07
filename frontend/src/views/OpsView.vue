@@ -1440,7 +1440,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 </td>
               </tr>
               <tr v-if="!workers.length">
-                <td colspan="10" class="py-8 text-center text-xs text-slate-400">
+                <td colspan="11" class="py-8 text-center text-xs text-slate-400">
                   暂无在线 Worker
                 </td>
               </tr>

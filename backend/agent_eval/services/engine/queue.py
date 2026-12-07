@@ -803,8 +803,11 @@ def _claim_candidates_stmt(
 ):
     """构建 LATERAL 抢占候选查询（独立函数便于单测编译 SQL）。
 
-    ARCH-008：行号按 ``(project_id, environment_id)`` 分区，并按行号跨环境轮询
-    排序，避免同项目下低并发环境的旧队列吃掉高并发环境的候选窗口。
+    ARCH-008：先按 ``(project_id, environment_id)`` 计算环境级轮询序号
+    ``env_rn``，再在项目内按 ``env_rn/env_id/id`` 计算项目级轮询序号
+    ``project_rn``。外层先按 ``project_rn`` 排序，保证每一轮每个项目恰好贡献
+    一条候选（跨项目公平）；再按 ``env_rn`` 排序，保证项目内各环境交错，
+    互不队头阻塞。
     """
     projects = (
         select(Project.id.label("pid"))
@@ -825,7 +828,7 @@ def _claim_candidates_stmt(
                 ),
                 order_by=ExecutionRecord.id.asc(),
             )
-            .label("rn"),
+            .label("env_rn"),
         )
         .where(*filters, ExecutionRecord.project_id == projects.c.pid)
         .correlate(projects)
@@ -837,11 +840,21 @@ def _claim_candidates_stmt(
             ranked.c.pid,
             ranked.c.env_id,
             ranked.c.task_id,
-            ranked.c.rn,
+            ranked.c.env_rn,
+            func.row_number()
+            .over(
+                partition_by=ranked.c.pid,
+                order_by=(
+                    ranked.c.env_rn.asc(),
+                    ranked.c.env_id.asc().nulls_first(),
+                    ranked.c.id.asc(),
+                ),
+            )
+            .label("project_rn"),
         )
         .select_from(ranked)
         .order_by(
-            ranked.c.rn.asc(),
+            ranked.c.env_rn.asc(),
             ranked.c.env_id.asc().nulls_first(),
             ranked.c.id.asc(),
         )
@@ -854,12 +867,13 @@ def _claim_candidates_stmt(
             per_project.c.pid,
             per_project.c.env_id,
             per_project.c.task_id,
-            per_project.c.rn,
+            per_project.c.env_rn,
+            per_project.c.project_rn,
         )
         .select_from(projects.join(per_project, true()))
         .order_by(
-            per_project.c.rn.asc(),
-            per_project.c.env_id.asc().nulls_first(),
+            per_project.c.project_rn.asc(),
+            per_project.c.env_rn.asc(),
             per_project.c.id.asc(),
         )
         .limit(scan_limit)
@@ -914,15 +928,19 @@ async def _claim_candidates(
 
 
 async def _prefetch_aborting_tasks(task_ids: set[int]) -> set[int]:
-    """锁外批量预检任务控制位：返回已带终止意图（ABORTING/ABORTED）的任务 ID。"""
-    aborting: set[int] = set()
-    for task_id in task_ids:
-        if task_id in aborting:
-            continue
-        state = await control_store.get_state(task_id)
-        if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}:
-            aborting.add(task_id)
-    return aborting
+    """锁外批量预检任务控制位：返回已带终止意图（ABORTING/ABORTED）的任务 ID。
+
+    ARCH-008 P3-7：使用 ``control_store.get_states`` 一次 ``MGET`` 批量读取，
+    不再按 task_id 串行访问 Valkey。
+    """
+    if not task_ids:
+        return set()
+    states = await control_store.get_states(task_ids)
+    return {
+        task_id
+        for task_id, state in states.items()
+        if state in {ControlState.ABORTING.value, ControlState.ABORTED.value}
+    }
 
 
 async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
@@ -1539,11 +1557,15 @@ async def _run_claimed_case_inner(
         nonlocal cancel_reason
         if cancel_reason is not None:
             return
+        if exec_task is not None and exec_task.done():
+            # ARCH-008 P1-2：终态已提交 / 执行协程已收口后不得再注入取消，
+            # 否则执行器会把晚到的 CancelledError 当作人工终止处理。
+            return
         cancel_reason = reason
         logger.warning(
             "取消在途用例执行 exec=%s worker=%s reason=%s", claim.id, worker_id, reason
         )
-        if exec_task is not None and not exec_task.done():
+        if exec_task is not None:
             exec_task.cancel()
 
     async def _renew_loop() -> None:
@@ -2174,9 +2196,12 @@ class WorkerRunner:
             or max_concurrency
             or settings.worker_fallback_concurrency
         )
-        self.max_concurrency = max(1, int(capacity))
-        # 配置硬上限（永远不可被自动推导突破）。
+        # P3-2：构造器必须再次以配置硬上限封顶，避免公开 API 被传入超大值绕过
+        # 生产入口（worker_main）的封顶逻辑。
         self.hard_max_concurrency = max(1, int(settings.worker_max_concurrency))
+        self.max_concurrency = max(
+            1, min(int(capacity), self.hard_max_concurrency)
+        )
         self.capacity_source = capacity_source or "fixed"
         self.memory_limit_mb = (
             int(memory_limit_mb)
@@ -2248,6 +2273,11 @@ class WorkerRunner:
 
     def signal_cancel(self, execution_id: int, reason: str) -> None:
         """向单条在途用例发出取消信号（控制面批量轮询 / 批量续租失败共用）。"""
+        handle = self._in_flight.get(execution_id)
+        if handle is not None and handle.done():
+            # ARCH-008 P1-2：用例协程已结束（含终态已提交后的收尾窗口）时不再投递
+            # 取消信号，避免取消竞态覆盖已落库终态。
+            return
         event = self._cancel_events.get(execution_id)
         if event is None or event.is_set():
             return

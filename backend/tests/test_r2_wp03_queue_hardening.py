@@ -424,17 +424,23 @@ async def _instrument(monkeypatch: pytest.MonkeyPatch, log: _EventLog) -> None:
     monkeypatch.setattr(queue_module, "open_bypass_session", _open)
 
     original_get_state = control_store.get_state
+    original_get_states = control_store.get_states
     original_acquire = control_store.acquire_concurrency_slot
 
     async def _get_state(task_id: int) -> Any:
         log.events.append("REDIS:get_state")
         return await original_get_state(task_id)
 
+    async def _get_states(task_ids: Any) -> Any:
+        log.events.append("REDIS:get_state")
+        return await original_get_states(task_ids)
+
     async def _acquire(*args: Any, **kwargs: Any) -> Any:
         log.events.append("REDIS:acquire_slot")
         return await original_acquire(*args, **kwargs)
 
     monkeypatch.setattr(control_store, "get_state", _get_state)
+    monkeypatch.setattr(control_store, "get_states", _get_states)
     monkeypatch.setattr(control_store, "acquire_concurrency_slot", _acquire)
 
 

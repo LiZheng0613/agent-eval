@@ -37,7 +37,7 @@ def upgrade() -> None:
         ),
     )
     op.create_check_constraint(
-        "ck_environment_max_concurrency",
+        "max_concurrency",
         "environment",
         "max_concurrency >= 1 AND max_concurrency <= 1000",
     )
@@ -53,7 +53,7 @@ def upgrade() -> None:
         ),
     )
     op.create_check_constraint(
-        "ck_telemetry_provider_max_concurrency",
+        "max_concurrency",
         "telemetry_provider",
         "max_concurrency >= 1 AND max_concurrency <= 1000",
     )
@@ -61,14 +61,14 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_constraint(
-        "ck_telemetry_provider_max_concurrency",
+        op.f("ck_telemetry_provider_max_concurrency"),
         "telemetry_provider",
         type_="check",
     )
     op.drop_column("telemetry_provider", "max_concurrency")
 
     op.drop_constraint(
-        "ck_environment_max_concurrency",
+        op.f("ck_environment_max_concurrency"),
         "environment",
         type_="check",
     )

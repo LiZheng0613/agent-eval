@@ -31,6 +31,7 @@ from agent_eval.core.logging import get_logger
 from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, current_project_id
 from agent_eval.models.enums import (
+    ACTIVE_EXEC_STATUSES,
     ControlState,
     ExecutionSource,
     ExecutionStatus,
@@ -2149,6 +2150,16 @@ class CaseExecutor:
                 logger.warning(
                     "STALE_RESULT_DISCARDED execution=%s reason=abort_after_fence_loss",
                     execution_id,
+                )
+                return
+            if str(record.status) not in ACTIVE_EXEC_STATUSES:
+                # ARCH-008 P1-2：终态提交后的取消信号晚到（批量续租缺失 / 控制面
+                # 终止轮询）绝不允许把已收口的 PASS/FAIL/ERROR/ABORTED 覆盖为 ABORTED。
+                await db.rollback()
+                logger.warning(
+                    "STALE_RESULT_DISCARDED execution=%s status=%s reason=abort_after_terminal",
+                    execution_id,
+                    record.status,
                 )
                 return
             record.status = ExecutionStatus.ABORTED

@@ -60,7 +60,7 @@ class TelemetryProvider(Base, TimestampMixin, HybridProjectScopedMixin):
         CheckConstraint("project_id IS NULL OR domain_id IS NULL", name="scope_exclusive"),
         CheckConstraint(
             "max_concurrency >= 1 AND max_concurrency <= 1000",
-            name="ck_telemetry_provider_max_concurrency",
+            name="max_concurrency",
         ),
     )
 
