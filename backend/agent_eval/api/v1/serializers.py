@@ -156,6 +156,7 @@ def execution_to_item(
     task_name: str | None = None,
     case_code: str | None = None,
     case_name: str | None = None,
+    owner: str | None = None,
 ) -> ExecutionListItem:
     """列表/明细条目序列化。
 
@@ -169,6 +170,7 @@ def execution_to_item(
         case_id=record.case_id,
         case_code=case_code,
         case_name=case_name,
+        owner=owner,
         case_version=record.case_version,
         source=record.source,
         status=record.status,
@@ -267,11 +269,12 @@ async def build_execution_detail(
     task_name: str | None = None,
     case_code: str | None = None,
     case_name: str | None = None,
+    owner: str | None = None,
 ) -> ExecutionDetail:
     # 冷热分离透明读取：先还原轮次重型字段与用例快照，再按原结构序列化。
     await hydrate_execution_detail(db, record, record.turns)
     base = execution_to_item(
-        record, task_name=task_name, case_code=case_code, case_name=case_name
+        record, task_name=task_name, case_code=case_code, case_name=case_name, owner=owner
     )
     environment_name: str | None = None
     if record.environment_id:

@@ -111,6 +111,7 @@ async def list_executions(
                 BatchTask.name.label("task_name"),
                 TestCase.code.label("case_code"),
                 TestCase.name.label("case_name"),
+                TestCase.owner.label("owner"),
             )
             .outerjoin(BatchTask, BatchTask.id == ExecutionRecord.task_id)
             .outerjoin(TestCase, TestCase.id == ExecutionRecord.case_id)
@@ -126,6 +127,7 @@ async def list_executions(
             task_name=row.task_name,
             case_code=row.case_code,
             case_name=row.case_name,
+            owner=row.owner,
         )
         for row in rows
     ]
@@ -774,22 +776,25 @@ async def _load_execution_detail(
     task_name = await db.scalar(
         select(BatchTask.name).where(BatchTask.id == record.task_id)
     ) if record.task_id else None
-    # 只需要 code/name；避免整行加载 TestCase 的大列。
-    case_code = case_name = None
+    # 只需要 code/name/owner；避免整行加载 TestCase 的大列。
+    case_code = case_name = owner = None
     if record.case_id:
         case_row = (
             await db.execute(
-                select(TestCase.code, TestCase.name).where(TestCase.id == record.case_id)
+                select(TestCase.code, TestCase.name, TestCase.owner).where(
+                    TestCase.id == record.case_id
+                )
             )
         ).one_or_none()
         if case_row is not None:
-            case_code, case_name = case_row
+            case_code, case_name, owner = case_row
     return await build_execution_detail(
         db,
         record,
         task_name=task_name,
         case_code=case_code,
         case_name=case_name,
+        owner=owner,
     )
 
 
@@ -962,6 +967,7 @@ async def annotate_execution(
             case_id=detail.case_id,
             case_code=detail.case_code,
             case_name=detail.case_name,
+            owner=detail.owner,
             source=detail.source,
             status=detail.status,
             attempt_no=detail.attempt_no,

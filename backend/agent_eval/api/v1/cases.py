@@ -77,6 +77,8 @@ from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.user import SysAuditLog
 from agent_eval.schemas.case import (
+    CaseBatchDeleteRequest,
+    CaseBatchDeleteResult,
     CaseCreate,
     CaseDebugRequest,
     CaseExecutionItem,
@@ -442,6 +444,7 @@ def _case_conditions(
     environment_id: int | None = None,
     grading_mode: GradingMode | None = None,
     review_status: str | None = None,
+    owner: str | None = None,
     keyword: str | None = None,
 ) -> list[Any]:
     """列表与导出共用的筛选条件，避免两处口径漂移。"""
@@ -456,10 +459,16 @@ def _case_conditions(
         conditions.append(TestCase.grading_mode == grading_mode)
     if review_status:
         conditions.append(TestCase.review_status == review_status)
+    owner_filter = keyword_condition((TestCase.owner,), owner)
+    if owner_filter is not None:
+        conditions.append(owner_filter)
     keyword_clauses = [
         clause
         for clause in (
-            keyword_condition((TestCase.name, TestCase.code, TestCase.description), keyword),
+            keyword_condition(
+                (TestCase.name, TestCase.code, TestCase.description, TestCase.owner),
+                keyword,
+            ),
             json_array_keyword_condition(TestCase.tags, keyword),
         )
         if clause is not None
@@ -485,8 +494,11 @@ async def list_cases(
     environment_id: int | None = None,
     grading_mode: GradingMode | None = None,
     review_status: str | None = None,
+    owner: str | None = Query(
+        default=None, description="用例负责人模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
+    ),
     keyword: str | None = Query(
-        default=None, description="搜索编号 / 名称 / 描述 / 标签（支持分号分隔多个关键词）"
+        default=None, description="搜索编号 / 名称 / 描述 / 标签 / 负责人（支持分号分隔多个关键词）"
     ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
@@ -499,6 +511,7 @@ async def list_cases(
         environment_id=environment_id,
         grading_mode=grading_mode,
         review_status=review_status,
+        owner=owner,
         keyword=keyword,
     )
     total = (
@@ -601,8 +614,11 @@ async def export_cases(
     environment_id: int | None = None,
     grading_mode: GradingMode | None = None,
     review_status: str | None = None,
+    owner: str | None = Query(
+        default=None, description="用例负责人模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
+    ),
     keyword: str | None = Query(
-        default=None, description="搜索编号 / 名称 / 描述 / 标签（支持分号分隔多个关键词）"
+        default=None, description="搜索编号 / 名称 / 描述 / 标签 / 负责人（支持分号分隔多个关键词）"
     ),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
     db: AsyncSession = Depends(get_db),
@@ -614,6 +630,7 @@ async def export_cases(
         environment_id=environment_id,
         grading_mode=grading_mode,
         review_status=review_status,
+        owner=owner,
         keyword=keyword,
     )
     id_list: list[int] = []
@@ -1311,6 +1328,56 @@ async def update_case(
     return enriched[0]
 
 
+@router.post(
+    "/batch-delete",
+    response_model=CaseBatchDeleteResult,
+    summary="批量删除用例（软删除）",
+    dependencies=[Depends(require_permission("case:delete"))],
+)
+async def batch_delete_cases(
+    payload: CaseBatchDeleteRequest,
+    db: AsyncSession = Depends(get_db),
+    operator: str = Depends(get_current_operator),
+) -> CaseBatchDeleteResult:
+    case_ids = list(dict.fromkeys(int(case_id) for case_id in payload.ids))
+    project_id = current_project_id()
+    deleted_ids: set[int] = set()
+    # 分块 UPDATE，避免一次性传入过多主键触碰数据库参数上限。
+    for start in range(0, len(case_ids), 500):
+        chunk = case_ids[start : start + 500]
+        conditions: list[Any] = [
+            TestCase.id.in_(chunk),
+            TestCase.deleted_at.is_(None),
+        ]
+        # UPDATE 不走 ORM SELECT 的租户钩子，这里显式补项目条件（PG RLS 之外的双保险）。
+        if project_id is not None:
+            conditions.append(TestCase.project_id == project_id)
+        rows = (
+            await db.execute(
+                update(TestCase)
+                .where(*conditions)
+                .values(
+                    deleted_at=now(),
+                    status="DISABLED",
+                    updated_by=operator,
+                )
+                .returning(TestCase.id)
+            )
+        ).scalars().all()
+        deleted_ids.update(int(row) for row in rows)
+    missing = [case_id for case_id in case_ids if case_id not in deleted_ids]
+    await refresh_template_refs(db)
+    await db.commit()
+    message = f"已删除 {len(deleted_ids)} 条用例"
+    if missing:
+        message += f"，{len(missing)} 条不存在或已删除"
+    return CaseBatchDeleteResult(
+        deleted=len(deleted_ids),
+        missing=missing,
+        message=message,
+    )
+
+
 @router.delete(
     "/{case_id}",
     response_model=MessageResponse,
@@ -1504,8 +1571,10 @@ async def case_executions(
                 *EXECUTION_ITEM_COLUMNS,
                 BatchTask.name.label("task_name"),
                 ExecutionRecord.self_check,
+                TestCase.owner.label("owner"),
             )
             .outerjoin(BatchTask, BatchTask.id == ExecutionRecord.task_id)
+            .outerjoin(TestCase, TestCase.id == ExecutionRecord.case_id)
             .where(*conditions)
             .order_by(ExecutionRecord.started_at.desc(), ExecutionRecord.id.desc())
             .offset((page - 1) * page_size)
@@ -1520,6 +1589,8 @@ async def case_executions(
                 id=row.id,
                 task_id=row.task_id,
                 task_name=row.task_name,
+                case_id=case_id,
+                owner=row.owner,
                 source=row.source,
                 status=row.status,
                 attempt_no=row.attempt_no,

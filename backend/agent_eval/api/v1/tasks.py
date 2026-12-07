@@ -68,6 +68,7 @@ from agent_eval.models.task_retry import CaseRetryRequest as CaseRetryQueue
 from agent_eval.models.test_case import TestCase
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import MessageResponse, Page
+from agent_eval.schemas.dashboard import TaskAnalysisProgress
 from agent_eval.schemas.task import (
     CaseRetryRequest,
     CaseRetryResult,
@@ -82,6 +83,7 @@ from agent_eval.schemas.task import (
     TaskRuntimeUpdate,
     TaskScheduleUpdate,
 )
+from agent_eval.services.analysis_progress import compute_analysis_progress
 from agent_eval.services.engine.chain_state import ChainRound, ChainState, derive_chain_state
 from agent_eval.services.engine.metrics import (
     compute_task_metrics,
@@ -1894,12 +1896,12 @@ async def task_executions(
         ).all()
         attempt_counts = {int(case_id): int(count) for case_id, count in count_rows}
 
-    # 只需要 code/name 两个标量；避免整行加载 TestCase 的大列。
+    # 只需要 code/name/owner 三个标量；避免整行加载 TestCase 的大列。
     case_map = {
-        int(case_id): (code, name)
-        for case_id, code, name in (
+        int(case_id): (code, name, owner)
+        for case_id, code, name, owner in (
             await db.execute(
-                select(TestCase.id, TestCase.code, TestCase.name).where(
+                select(TestCase.id, TestCase.code, TestCase.name, TestCase.owner).where(
                     TestCase.id.in_({record.case_id for record in rows})
                 )
             )
@@ -1910,8 +1912,9 @@ async def task_executions(
             id=record.id,
             task_id=record.task_id,
             case_id=record.case_id,
-            case_code=case_map.get(record.case_id, (None, None))[0],
-            case_name=case_map.get(record.case_id, (None, None))[1],
+            case_code=case_map.get(record.case_id, (None, None, None))[0],
+            case_name=case_map.get(record.case_id, (None, None, None))[1],
+            owner=case_map.get(record.case_id, (None, None, None))[2],
             source=record.source,
             status=record.status,
             attempt_no=record.attempt_no,
@@ -1934,6 +1937,24 @@ async def task_executions(
     return Page[CaseExecutionItem](
         items=items, total=int(total), page=page, page_size=page_size
     )
+
+
+@router.get(
+    "/{task_id}/analysis-progress",
+    response_model=TaskAnalysisProgress,
+    summary="批次责任人分析进度",
+)
+async def task_analysis_progress(
+    task_id: int, db: AsyncSession = Depends(get_db)
+) -> TaskAnalysisProgress:
+    """按用例责任人汇总本批次已执行用例的分析完成情况。
+
+    分母只统计已产生执行结果的用例（同用例取最新一次），未执行用例不参与，
+    避免进度被尚未运行的部分长期拉低。已分析沿用执行人工标记口径。
+    """
+    await _get_task(db, task_id)
+    progress = await compute_analysis_progress(db, task_id=task_id)
+    return TaskAnalysisProgress(task_id=task_id, **progress.to_dict())
 
 
 # ---------------------------------------------------------------- 结果导出

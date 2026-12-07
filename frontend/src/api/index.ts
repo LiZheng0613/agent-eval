@@ -79,6 +79,7 @@ import type {
   PromptTemplate,
   PromptUsage,
   PromptVersion,
+  ProjectOwnerAnalysisProgress,
   RawExecution,
   RevisionDiff,
   Role,
@@ -90,6 +91,7 @@ import type {
   SystemUserDetail,
   TaskMetrics,
   TaskRetryCandidates,
+  TaskAnalysisProgress,
   TelemetryProbePayload,
   TelemetryProbeResult,
   TelemetryProvider,
@@ -133,6 +135,12 @@ export interface CaseImportResult {
   case_ids: number[]
 }
 
+export interface CaseBatchDeleteResult {
+  deleted: number
+  missing: number[]
+  message: string
+}
+
 export interface CaseExportQuery {
   ids?: number[]
   case_type?: string
@@ -141,6 +149,7 @@ export interface CaseExportQuery {
   environment_id?: number
   grading_mode?: string
   review_status?: string
+  owner?: string
   keyword?: string
 }
 
@@ -401,6 +410,7 @@ export const api = {
       environment_id?: number
       grading_mode?: string
       review_status?: string
+      owner?: string
       keyword?: string
       page?: number
       page_size?: number
@@ -412,6 +422,8 @@ export const api = {
     update: (id: number, payload: Partial<CasePayload>) =>
       http.put<TestCase>(`/cases/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/cases/${id}`),
+    batchDelete: (ids: number[]) =>
+      http.post<CaseBatchDeleteResult>('/cases/batch-delete', { ids }),
     revisions: (id: number, includeSnapshot = false) =>
       http.get<CaseRevision[]>(`/cases/${id}/revisions`, { include_snapshot: includeSnapshot }),
     revisionDiff: (id: number, fromVersion: number, toVersion: number) =>
@@ -683,6 +695,8 @@ export const api = {
         page_size?: number
       },
     ) => http.get<Page<CaseExecutionItem>>(`/tasks/${id}/executions`, query),
+    analysisProgress: (id: number) =>
+      http.get<TaskAnalysisProgress>(`/tasks/${id}/analysis-progress`),
     exportResults: (
       id: number,
       latestPerCase: boolean,
@@ -931,6 +945,8 @@ export const api = {
     facts: (query?: { case_id?: number; since?: string; until?: string; all_time?: boolean }) =>
       http.get<FactStatItem[]>('/stats/facts', query),
     datasets: () => http.get<DatasetStatItem[]>('/stats/datasets'),
+    ownerAnalysis: (query?: { days?: number }) =>
+      http.get<ProjectOwnerAnalysisProgress>('/stats/owner-analysis', query),
   },
 
   // ---------------------------------------------------------------- 数据治理

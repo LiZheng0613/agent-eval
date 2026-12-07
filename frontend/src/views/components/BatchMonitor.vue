@@ -9,7 +9,7 @@ import RollingNumber from '../../components/RollingNumber.vue'
 import MetricValue from '../../components/MetricValue.vue'
 import SwapText from '../../components/SwapText.vue'
 import { useProgressTween } from '../../composables/useProgressTween'
-import type { BatchTask, CaseExecutionItem, TaskMetrics, TaskRetryCandidates } from '../../types'
+import type { BatchTask, CaseExecutionItem, TaskAnalysisProgress, TaskMetrics, TaskRetryCandidates } from '../../types'
 import {
   formatDateTime,
   formatMs,
@@ -51,8 +51,9 @@ const props = withDefaults(
     executionSort?: ExecutionSort
     exporting?: boolean
     retryCandidates?: TaskRetryCandidates | null
+    analysisProgress?: TaskAnalysisProgress | null
   }>(),
-  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMinScore: null, executionMaxScore: null, executionSort: '', exporting: false, retryCandidates: null },
+  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMinScore: null, executionMaxScore: null, executionSort: '', exporting: false, retryCandidates: null, analysisProgress: null },
 )
 
 const emit = defineEmits<{
@@ -68,6 +69,8 @@ const emit = defineEmits<{
   (e: 'open-case', caseId: number): void
   (e: 'retry-case', caseId: number): void
   (e: 'retry-cases', caseIds: number[]): void
+  (e: 'mark-analyzed', executionId: number): void
+  (e: 'clear-analyzed', executionId: number): void
   (e: 'page-change', page: number): void
   (e: 'page-size-change', size: number): void
   (e: 'mode-change', latestPerCase: boolean): void
@@ -286,28 +289,53 @@ function canRetryCase(item: CaseExecutionItem): boolean {
   )
 }
 
+function isAnalyzed(item: CaseExecutionItem): boolean {
+  return Boolean(item.manual_issue_type || item.manual_root_cause || item.marked_at)
+}
+
+function analysisBadgeTitle(item: CaseExecutionItem): string {
+  if (!isAnalyzed(item)) return '尚未分析，可快捷标记为已分析'
+  return item.manual_root_cause || item.manual_issue_type || '已完成分析标记'
+}
+
 function executionMenuItems(item: CaseExecutionItem): ActionMenuItem[] {
-  if (!canInProject('execution:retry')) return []
-  if (isCaseRetrying(item)) {
-    return [
-      {
+  const items: ActionMenuItem[] = []
+  if (canInProject('execution:annotate')) {
+    if (isAnalyzed(item)) {
+      items.push({
+        key: 'clear-analyzed',
+        label: '撤销分析标记',
+        title: '清除该执行记录的人工标记，分析进度会同步回退',
+        onSelect: () => emit('clear-analyzed', item.id),
+      })
+    } else {
+      items.push({
+        key: 'mark-analyzed',
+        label: '标记已分析',
+        title: '快捷标记该执行结果已完成分析（写入一条标记说明）',
+        onSelect: () => emit('mark-analyzed', item.id),
+      })
+    }
+  }
+  if (canInProject('execution:retry')) {
+    if (isCaseRetrying(item)) {
+      items.push({
         key: 'retry',
         label: '重试中',
         disabled: true,
         title: '该用例正在重试，完成后可再次提交',
         onSelect: () => undefined,
-      },
-    ]
+      })
+    } else if (canRetryCase(item)) {
+      items.push({
+        key: 'retry',
+        label: '重试',
+        title: '在当前批次内重跑该用例，作为最新一次执行结果',
+        onSelect: () => emit('retry-case', item.case_id as number),
+      })
+    }
   }
-  if (!canRetryCase(item)) return []
-  return [
-    {
-      key: 'retry',
-      label: '重试',
-      title: '在当前批次内重跑该用例，作为最新一次执行结果',
-      onSelect: () => emit('retry-case', item.case_id as number),
-    },
-  ]
+  return items
 }
 
 // 批量勾选重试：仅在「用例最新」视图开放，整批执行期间不可选，
@@ -1020,6 +1048,69 @@ onBeforeUnmount(clearFilterTimer)
         </div>
       </div>
 
+      <div v-if="analysisProgress" class="border-b border-slate-200 px-5 py-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0">
+            <h3 class="panel-title">责任人分析进度</h3>
+            <p class="mt-0.5 text-[11px] text-slate-500">
+              已分析 {{ analysisProgress.analyzed }} / {{ analysisProgress.total }} 条执行用例 ·
+              待分析 {{ analysisProgress.pending }} 条；按用例责任人汇总，同用例只取最新一次执行。
+            </p>
+          </div>
+          <div class="text-right">
+            <p class="text-xl font-semibold tabular-nums text-slate-900">
+              {{ formatPercent(analysisProgress.analyzed_rate, 1) }}
+            </p>
+            <p class="text-[10px] uppercase tracking-wider text-slate-500">分析完成度</p>
+          </div>
+        </div>
+        <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
+          <div
+            class="h-full rounded-full bg-emerald-500 transition-[width] duration-300 ease-out"
+            :style="{
+              width: `${Math.min(100, Math.max(0, analysisProgress.analyzed_rate ?? 0))}%`,
+            }"
+          />
+        </div>
+        <div
+          v-if="analysisProgress.owners.length"
+          class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
+        >
+          <div
+            v-for="bucket in analysisProgress.owners"
+            :key="bucket.owner"
+            class="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="min-w-0 truncate text-xs font-medium text-slate-800" :title="bucket.owner">
+                {{ bucket.owner }}
+              </span>
+              <span class="flex-none text-[11px] tabular-nums text-slate-600">
+                {{ bucket.analyzed }}/{{ bucket.total }}
+              </span>
+            </div>
+            <div class="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-200/80">
+              <div
+                class="h-full rounded-full transition-[width] duration-300 ease-out"
+                :class="bucket.pending ? 'bg-amber-500' : 'bg-emerald-500'"
+                :style="{
+                  width: `${Math.min(100, Math.max(0, bucket.analyzed_rate ?? 0))}%`,
+                }"
+              />
+            </div>
+            <p class="mt-1 text-[10px] text-slate-500">
+              <span :class="bucket.pending ? 'text-amber-700' : 'text-emerald-700'">
+                {{ bucket.pending ? `待分析 ${bucket.pending} 条` : '已全部完成' }}
+              </span>
+              · 完成度 {{ formatPercent(bucket.analyzed_rate, 1) }}
+            </p>
+          </div>
+        </div>
+        <p v-else class="mt-3 text-[11px] text-slate-500">
+          本批次还没有可统计的执行结果。
+        </p>
+      </div>
+
       <div>
         <div class="flex flex-wrap items-center justify-between gap-2 px-5 pt-4">
           <div>
@@ -1222,6 +1313,8 @@ onBeforeUnmount(clearFilterTimer)
               </th>
               <th class="th">执行号</th>
               <th class="th">用例</th>
+              <th class="th">责任人</th>
+              <th class="th">分析</th>
               <th class="th">
                 状态
                 <span
@@ -1321,6 +1414,31 @@ onBeforeUnmount(clearFilterTimer)
                   </span>
                   <span v-if="item.attempt_no > 1" class="flex-none text-amber-700">· 第 <SwapText :text="item.attempt_no" /> 次尝试</span>
                 </p>
+              </td>
+              <td class="td max-w-[120px] text-xs">
+                <span v-if="item.owner" class="block truncate text-slate-700" :title="item.owner">
+                  {{ item.owner }}
+                </span>
+                <span v-else class="text-slate-400">未分配</span>
+              </td>
+              <td class="td">
+                <span
+                  v-if="isAnalyzed(item)"
+                  class="inline-flex rounded-sm border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700"
+                  :title="analysisBadgeTitle(item)"
+                >
+                  已分析
+                </span>
+                <button
+                  v-else-if="canInProject('execution:annotate')"
+                  type="button"
+                  class="inline-flex rounded-sm border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-500 transition hover:border-indigo-200 hover:text-indigo-600"
+                  title="快捷标记该执行结果已完成分析"
+                  @click.stop="emit('mark-analyzed', item.id)"
+                >
+                  待分析
+                </button>
+                <span v-else class="text-[10px] text-slate-400">待分析</span>
               </td>
               <td class="td"><StatusPill :status="item.status" size="sm" /></td>
               <td class="td">

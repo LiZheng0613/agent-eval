@@ -1314,6 +1314,8 @@ export interface CaseExecutionItem {
   case_id?: number | null
   case_code?: string | null
   case_name?: string | null
+  /** 用例责任人（来自用例库，执行时冗余展示） */
+  owner?: string | null
   source: string
   status: string
   attempt_no: number
@@ -1630,6 +1632,7 @@ export interface ExecutionListItem {
   case_id: number
   case_code: string | null
   case_name: string | null
+  owner?: string | null
   case_version: number
   source: string
   status: string
@@ -1735,6 +1738,32 @@ export interface ExecutionSummary {
   by_source: ExecutionSourceSummary[]
   failure_reasons: ExecutionFailureReason[]
   top_failed_cases: ExecutionFailedCase[]
+}
+
+export interface OwnerAnalysisBucket {
+  owner: string
+  total: number
+  analyzed: number
+  pending: number
+  analyzed_rate: number | null
+}
+
+export interface TaskAnalysisProgress {
+  task_id: number
+  total: number
+  analyzed: number
+  pending: number
+  analyzed_rate: number | null
+  owners: OwnerAnalysisBucket[]
+}
+
+export interface ProjectOwnerAnalysisProgress {
+  days: number
+  total: number
+  analyzed: number
+  pending: number
+  analyzed_rate: number | null
+  owners: OwnerAnalysisBucket[]
 }
 
 export interface ExecutionEnvironmentMetric {

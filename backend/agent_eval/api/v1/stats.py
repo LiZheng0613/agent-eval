@@ -20,7 +20,9 @@ from agent_eval.models.enums import ExecutionSource
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.gold_query import FactResult
 from agent_eval.models.test_case import TestCase
+from agent_eval.schemas.dashboard import ProjectOwnerAnalysisProgress
 from agent_eval.schemas.ops import DatasetStatItem, FactStatItem, FactStatsOverview
+from agent_eval.services.analysis_progress import compute_analysis_progress
 
 router = APIRouter(
     prefix="/stats",
@@ -308,3 +310,39 @@ async def dataset_stats(db: AsyncSession = Depends(get_db)) -> list[DatasetStatI
             domain="stats",
         )
     return [DatasetStatItem.model_validate(item) for item in payload]
+
+
+@router.get(
+    "/owner-analysis",
+    response_model=ProjectOwnerAnalysisProgress,
+    summary="责任人分析进度",
+)
+async def owner_analysis_progress(
+    days: int = Query(default=30, ge=1, le=90, description="统计最近 N 天"),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectOwnerAnalysisProgress:
+    """项目大盘：按用例责任人汇总最近 N 天的批量执行分析进度。
+
+    口径与批量任务详情一致：同一任务内同一用例只取最新一次执行，
+    排除沙盒试跑；人工标记任一字段非空即视为已分析。
+    """
+    since = datetime.now() - timedelta(days=days)
+
+    async def _load() -> dict[str, Any]:
+        progress = await compute_analysis_progress(db, since=since)
+        return ProjectOwnerAnalysisProgress(days=days, **progress.to_dict()).model_dump(
+            mode="json"
+        )
+
+    cache_key = await _stats_cache_key("owner_analysis", days=days)
+    if cache_key is None:
+        payload = await _load()
+    else:
+        payload = await read_cache.get_or_load(
+            cache_key,
+            _load,
+            ttl=settings.cache_stats_ttl_seconds,
+            singleflight=True,
+            domain="stats",
+        )
+    return ProjectOwnerAnalysisProgress.model_validate(payload)

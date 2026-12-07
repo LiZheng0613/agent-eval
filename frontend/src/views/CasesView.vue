@@ -41,10 +41,12 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
+import { useConfirm } from '../composables/useConfirm'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
 
 const router = useRouter()
 const toast = useToastStore()
+const confirm = useConfirm()
 const { canInProject } = usePermissions()
 const debugStore = useDebugStore()
 const workspace = useWorkspaceStore()
@@ -69,6 +71,7 @@ const PAGE_SIZE_OPTIONS = [20, 50, 100]
 const pageSize = ref(readPageSize('cases.pageSize', 20, PAGE_SIZE_OPTIONS))
 const keyword = ref('')
 const tag = ref('')
+const owner = ref('')
 const caseType = ref('')
 const status = ref('')
 const gradingMode = ref('')
@@ -254,7 +257,7 @@ async function submitTransferToDev(): Promise<void> {
       source_case_ids: [...selectedIds.value],
     })
     toast.success(`已提交 ${results.length} 条 QA→DEV 下发单，等待开发审批`)
-    selectedIds.value = []
+    clearSelection()
     await router.push('/approvals?category=CASE')
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -285,6 +288,10 @@ function tierClass(tier?: string | null): string {
 }
 
 const selectedIds = ref<number[]>([])
+// 记录已选用例的状态：勾选现在对所有状态开放（方便批量删除），
+// 批量执行只取其中启用（ACTIVE）的用例。
+const selectedStatus = ref<Record<number, string>>({})
+const batchDeleting = ref(false)
 const batchOpen = ref(false)
 const batchCreating = ref(false)
 const allActiveCount = ref(0)
@@ -303,19 +310,25 @@ const batchForm = reactive({
   schedule: defaultSchedule(),
 })
 
-const batchScopeCount = computed(() =>
-  batchForm.scope === 'ALL_ACTIVE' ? allActiveCount.value : selectedIds.value.length,
+const selectedActiveIds = computed(() =>
+  selectedIds.value.filter((id) => (selectedStatus.value[id] ?? 'ACTIVE') === 'ACTIVE'),
 )
 
-const activeOnPage = computed(() => cases.value.filter((item) => item.status === 'ACTIVE'))
+const selectedNonExecutableCount = computed(
+  () => selectedIds.value.length - selectedActiveIds.value.length,
+)
+
+const batchScopeCount = computed(() =>
+  batchForm.scope === 'ALL_ACTIVE' ? allActiveCount.value : selectedActiveIds.value.length,
+)
 
 const pageAllSelected = computed(
   () =>
-    activeOnPage.value.length > 0 &&
-    activeOnPage.value.every((item) => selectedIds.value.includes(item.id)),
+    cases.value.length > 0 &&
+    cases.value.every((item) => selectedIds.value.includes(item.id)),
 )
 
-const pageSelectableCount = computed(() => activeOnPage.value.length)
+const pageSelectableCount = computed(() => cases.value.length)
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
@@ -358,6 +371,7 @@ async function loadCases(): Promise<boolean> {
         page_size: pageSize.value,
         keyword: keyword.value.trim() || undefined,
         tag: tag.value.trim() || undefined,
+        owner: owner.value.trim() || undefined,
         case_type: caseType.value || undefined,
         status: status.value || undefined,
         grading_mode: gradingMode.value || undefined,
@@ -368,6 +382,7 @@ async function loadCases(): Promise<boolean> {
     if (!run.isLatest()) return false
     cases.value = pageData.items
     total.value = pageData.total
+    rememberSelectedStatus(pageData.items)
     if (cases.value.length === 0 && page.value > 1) {
       page.value -= 1
       await loadCases()
@@ -380,6 +395,16 @@ async function loadCases(): Promise<boolean> {
   } finally {
     if (run.isLatest()) loading.value = false
   }
+}
+
+function rememberSelectedStatus(items: TestCase[]): void {
+  if (!selectedIds.value.length) return
+  const selected = new Set(selectedIds.value)
+  const next = { ...selectedStatus.value }
+  for (const item of items) {
+    if (selected.has(item.id)) next[item.id] = item.status
+  }
+  selectedStatus.value = next
 }
 
 async function refreshCases(): Promise<void> {
@@ -397,6 +422,12 @@ function filterByTag(value: string): void {
   void loadCases()
 }
 
+function filterByOwner(value: string): void {
+  owner.value = value
+  page.value = 1
+  void loadCases()
+}
+
 function clearTagFilter(): void {
   tag.value = ''
   page.value = 1
@@ -406,6 +437,7 @@ function clearTagFilter(): void {
 function resetFilters(): void {
   keyword.value = ''
   tag.value = ''
+  owner.value = ''
   caseType.value = ''
   status.value = ''
   gradingMode.value = ''
@@ -576,6 +608,7 @@ async function exportCases(): Promise<void> {
       tag: tag.value.trim() || undefined,
       grading_mode: gradingMode.value || undefined,
       review_status: reviewStatus.value || undefined,
+      owner: owner.value.trim() || undefined,
       keyword: keyword.value.trim() || undefined,
     })
     toast.success('已导出当前筛选结果（Excel）')
@@ -585,23 +618,39 @@ async function exportCases(): Promise<void> {
 }
 
 // ---------------------------------------------------------------- 批量执行
+function setSelectedStatus(ids: number[], status: string | null): void {
+  const next = { ...selectedStatus.value }
+  for (const id of ids) {
+    if (status) next[id] = status
+    else delete next[id]
+  }
+  selectedStatus.value = next
+}
+
 function toggleSelect(item: TestCase): void {
-  if (item.status !== 'ACTIVE') return
   const index = selectedIds.value.indexOf(item.id)
-  if (index >= 0) selectedIds.value.splice(index, 1)
-  else selectedIds.value.push(item.id)
+  if (index >= 0) {
+    selectedIds.value.splice(index, 1)
+    setSelectedStatus([item.id], null)
+    return
+  }
+  selectedIds.value.push(item.id)
+  setSelectedStatus([item.id], item.status)
 }
 
 function togglePageSelection(): void {
   if (pageAllSelected.value) {
-    const pageIds = new Set(cases.value.map((item) => item.id))
-    selectedIds.value = selectedIds.value.filter((id) => !pageIds.has(id))
+    const pageIds = cases.value.map((item) => item.id)
+    const pageIdSet = new Set(pageIds)
+    selectedIds.value = selectedIds.value.filter((id) => !pageIdSet.has(id))
+    setSelectedStatus(pageIds, null)
     return
   }
-  const ids = cases.value
-    .filter((item) => item.status === 'ACTIVE')
-    .map((item) => item.id)
+  const ids = cases.value.map((item) => item.id)
   selectedIds.value = Array.from(new Set([...selectedIds.value, ...ids]))
+  const next = { ...selectedStatus.value }
+  for (const item of cases.value) next[item.id] = item.status
+  selectedStatus.value = next
 }
 
 const selectingAll = ref(false)
@@ -624,11 +673,12 @@ async function selectAllFiltered(): Promise<void> {
       (page) => api.cases.list({ page, page_size: batchSize, ...query }),
       batchSize,
     )
-    const ids = all
-      .filter((item) => item.status === 'ACTIVE')
-      .map((item) => item.id)
+    const ids = all.map((item) => item.id)
     selectedIds.value = Array.from(new Set([...selectedIds.value, ...ids]))
-    toast.success(`已选中 ${ids.length} 条筛选结果（仅启用用例可执行）`)
+    const next = { ...selectedStatus.value }
+    for (const item of all) next[item.id] = item.status
+    selectedStatus.value = next
+    toast.success(`已选中 ${ids.length} 条筛选结果（批量执行仅会执行其中启用用例）`)
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
@@ -638,6 +688,31 @@ async function selectAllFiltered(): Promise<void> {
 
 function clearSelection(): void {
   selectedIds.value = []
+  selectedStatus.value = {}
+}
+
+async function batchDeleteCases(): Promise<void> {
+  const count = selectedIds.value.length
+  if (!count) return
+  const ok = await confirm({
+    title: '批量删除用例',
+    message: `确定删除选中的 ${count} 条用例吗？`,
+    detail: '删除为软删除，历史执行记录会保留；删除后无法在用例列表中恢复。',
+    confirmText: '删除',
+    icon: 'trash',
+  })
+  if (!ok) return
+  batchDeleting.value = true
+  try {
+    const result = await api.cases.batchDelete([...selectedIds.value])
+    toast.success(result.message)
+    clearSelection()
+    await loadCases()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    batchDeleting.value = false
+  }
 }
 
 async function loadAllActiveCount(): Promise<void> {
@@ -653,10 +728,14 @@ async function loadAllActiveCount(): Promise<void> {
 }
 
 function openBatch(): void {
+  if (selectedIds.value.length > 0 && selectedActiveIds.value.length === 0) {
+    toast.error('已选用例均未启用，无法批量执行；请改选启用用例或使用「全部启用用例」')
+    return
+  }
   const stamp = new Date()
   batchForm.name = `批量执行 ${stamp.getMonth() + 1}/${stamp.getDate()} ${String(stamp.getHours()).padStart(2, '0')}:${String(stamp.getMinutes()).padStart(2, '0')}`
   batchForm.environment_id = null
-  batchForm.scope = selectedIds.value.length > 0 ? 'SELECTED' : 'ALL_ACTIVE'
+  batchForm.scope = selectedActiveIds.value.length > 0 ? 'SELECTED' : 'ALL_ACTIVE'
   batchForm.concurrency = 3
   batchForm.qps_limit = 5
   batchForm.retry_on_error = true
@@ -674,8 +753,8 @@ async function submitBatch(): Promise<void> {
     toast.error('请填写任务名称')
     return
   }
-  if (batchForm.scope === 'SELECTED' && selectedIds.value.length === 0) {
-    toast.error('请先勾选用例，或将执行范围切换为「全部启用用例」')
+  if (batchForm.scope === 'SELECTED' && selectedActiveIds.value.length === 0) {
+    toast.error('请先勾选启用用例，或将执行范围切换为「全部启用用例」')
     return
   }
   if (batchForm.scope === 'ALL_ACTIVE' && allActiveCount.value === 0) {
@@ -694,7 +773,7 @@ async function submitBatch(): Promise<void> {
       name: batchForm.name.trim(),
       environment_id: batchForm.environment_id,
       case_scope: batchForm.scope,
-      case_ids: batchForm.scope === 'SELECTED' ? [...selectedIds.value] : [],
+      case_ids: batchForm.scope === 'SELECTED' ? [...selectedActiveIds.value] : [],
       concurrency: batchForm.concurrency,
       qps_limit: batchForm.qps_limit,
       retry_on_env_error: batchForm.retry_on_error,
@@ -714,7 +793,7 @@ async function submitBatch(): Promise<void> {
         : `批量任务 ${created.code} 已创建，共 ${created.total_cases} 条用例`,
     )
     batchOpen.value = false
-    selectedIds.value = []
+    clearSelection()
     await router.push({ name: 'task-detail', params: { id: String(created.id) } })
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -748,7 +827,7 @@ onMounted(() => {
     <PageHeader
       eyebrow="Assets · 用例库"
       title="用例资产"
-      description="单轮 / 静态多轮 / 动态多轮三类用例，支持批量执行、版本快照、字段 Diff、回滚、导入导出与单条调试。"
+      description="单轮 / 静态多轮 / 动态多轮三类用例，支持批量执行与批量删除、版本快照、字段 Diff、回滚、导入导出与单条调试。"
     >
       <template #actions>
         <input ref="importInput" type="file" accept=".xlsx,.xlsm" class="hidden" @change="onImport" />
@@ -794,7 +873,7 @@ onMounted(() => {
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="m5 13 4 4L19 7" />
           </svg>
-          批量执行<span v-if="selectedIds.length">（{{ selectedIds.length }}）</span>
+          批量执行<span v-if="selectedActiveIds.length">（{{ selectedActiveIds.length }}）</span>
         </button>
         <button v-if="canInProject('case:create')" class="btn-primary" @click="openCreate">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -811,7 +890,16 @@ onMounted(() => {
         <input
           v-model="keyword"
           class="input"
-          placeholder="搜索编号 / 名称 / 描述 / 标签（分号分隔多词）"
+          placeholder="搜索编号 / 名称 / 描述 / 标签 / 负责人（分号分隔多词）"
+          @keyup.enter="applyFilters"
+        />
+      </div>
+      <div class="w-40">
+        <label class="label">责任人</label>
+        <input
+          v-model="owner"
+          class="input"
+          placeholder="如 张三"
           @keyup.enter="applyFilters"
         />
       </div>
@@ -891,8 +979,19 @@ onMounted(() => {
         <div class="flex flex-wrap items-center gap-2">
           <span v-if="selectedIds.length" class="text-[11px] text-indigo-600">
             已选 {{ selectedIds.length }} 条
+            <span v-if="selectedNonExecutableCount" class="text-slate-400">
+              （其中 {{ selectedNonExecutableCount }} 条未启用，仅用于删除/流转）
+            </span>
           </span>
           <button class="btn-ghost btn-xs" @click="selectAllFiltered">全选筛选结果（跨页）</button>
+          <button
+            v-if="selectedIds.length && canInProject('case:delete')"
+            class="btn-danger btn-xs"
+            :disabled="batchDeleting"
+            @click="batchDeleteCases"
+          >
+            {{ batchDeleting ? '删除中…' : '批量删除' }}
+          </button>
           <button v-if="selectedIds.length" class="btn-ghost btn-xs" @click="clearSelection">
             清空选择
           </button>
@@ -922,11 +1021,12 @@ onMounted(() => {
                   class="h-4 w-4 rounded-sm border-slate-300 bg-white"
                   :checked="pageAllSelected"
                   :disabled="pageSelectableCount === 0"
-                  title="全选当前页启用用例"
+                  title="全选当前页用例"
                   @change="togglePageSelection"
                 />
               </th>
               <th class="th">用例</th>
+              <th class="th">责任人</th>
               <th class="th">关联配置</th>
               <th class="th">更新时间</th>
               <th class="th sticky right-0 z-10 bg-white text-right">操作</th>
@@ -944,8 +1044,11 @@ onMounted(() => {
                   type="checkbox"
                   class="h-4 w-4 rounded-sm border-slate-300 bg-white"
                   :checked="selectedIds.includes(item.id)"
-                  :disabled="item.status !== 'ACTIVE'"
-                  :title="item.status === 'ACTIVE' ? '选择该用例' : '仅启用用例可批量执行'"
+                  :title="
+                    item.status === 'ACTIVE'
+                      ? '选择该用例'
+                      : '选择该用例（未启用，批量执行会自动忽略）'
+                  "
                   @change="toggleSelect(item)"
                 />
               </td>
@@ -1016,6 +1119,18 @@ onMounted(() => {
                     {{ reviewMeta(item.review_status).label }}
                   </span>
                 </div>
+              </td>
+              <td class="td max-w-[160px] text-xs">
+                <button
+                  v-if="item.owner"
+                  type="button"
+                  class="max-w-[150px] truncate text-left text-slate-700 underline decoration-dotted underline-offset-2 transition hover:text-indigo-600"
+                  :title="`按责任人「${item.owner}」筛选`"
+                  @click.stop="filterByOwner(String(item.owner))"
+                >
+                  {{ item.owner }}
+                </button>
+                <span v-else class="text-slate-400">未分配</span>
               </td>
               <td class="td max-w-[220px] text-[11px] text-slate-500">
                 <p class="truncate text-slate-600">{{ item.environment_name || '未绑定环境' }}</p>
@@ -1102,9 +1217,12 @@ onMounted(() => {
               class="mt-1 h-4 w-4 border-slate-300 bg-white"
             />
             <span class="min-w-0 text-sm text-slate-800">
-              已选用例（{{ selectedIds.length }} 条）
+              已选用例（{{ selectedActiveIds.length }} 条启用）
               <span class="block text-[11px] text-slate-500">
-                当前页勾选，或通过「全选筛选结果（跨页）」选中的用例。
+                当前页勾选，或通过「全选筛选结果（跨页）」选中的启用用例。
+                <template v-if="selectedNonExecutableCount">
+                  另有 {{ selectedNonExecutableCount }} 条未启用用例会被自动忽略。
+                </template>
               </span>
             </span>
           </label>

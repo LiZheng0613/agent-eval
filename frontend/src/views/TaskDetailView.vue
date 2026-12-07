@@ -19,6 +19,7 @@ import TaskRuntimeConfigModal from './components/TaskRuntimeConfigModal.vue'
 import type {
   BatchTask,
   CaseExecutionItem,
+  TaskAnalysisProgress,
   TaskMetrics,
   TaskProgressEvent,
   TaskRetryCandidates,
@@ -60,6 +61,7 @@ const runtimeConfigTarget = computed<BatchTask | null>(() => {
 })
 const metrics = ref<TaskMetrics | null>(null)
 const executions = ref<CaseExecutionItem[]>([])
+const analysisProgress = ref<TaskAnalysisProgress | null>(null)
 const retryCandidates = ref<TaskRetryCandidates | null>(null)
 const executionTotal = ref(0)
 const executionPage = ref(1)
@@ -98,6 +100,7 @@ let socketTaskId: number | null = null
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let candidateRefreshTimer: number | null = null
+let analysisRefreshTimer: number | null = null
 let terminalReloadTimer: number | null = null
 let pageReloadTimer: number | null = null
 let planReloadTimer: number | null = null
@@ -293,19 +296,22 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
 
 async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void> {
   const run = detailLatest.begin()
-  const [detail, taskMetrics, executionPageData, candidates] = await Promise.all([
+  const [detail, taskMetrics, executionPageData, candidates, progress] = await Promise.all([
     // loadRoot 已为普通任务取过详情时直接复用，避免同一 id 请求两次。
     prefetched ?? api.tasks.get(id, run.signal),
     api.tasks.metrics(id),
     api.tasks.executions(id, executionQuery()),
     // 可重试候选仅用于批量勾选；老版本后端没有该接口时不阻塞详情加载。
     api.tasks.retryCandidates(id).catch(() => null),
+    // 分析进度是辅助信息，接口失败不影响任务详情主流程。
+    api.tasks.analysisProgress(id).catch(() => null),
   ])
   if (!run.isLatest()) return
   task.value = detail
   metrics.value = taskMetrics
   executions.value = executionPageData.items
   executionTotal.value = executionPageData.total
+  if (progress) analysisProgress.value = progress
   lastExecutionLoadAt = Date.now()
   retryCandidates.value = candidates
   patchRun(detail)
@@ -406,6 +412,7 @@ function applyEvent(event: TaskProgressEvent): void {
   // 人工标记事件仅更新对应执行记录行，绝不污染任务状态或触发断连/切轮
   if (event.type === 'execution_annotation') {
     if (event.execution) patchExecutionAnnotation(event.execution)
+    scheduleAnalysisRefresh()
     return
   }
   const currentTaskId = task.value.id
@@ -495,6 +502,7 @@ function applyEvent(event: TaskProgressEvent): void {
       trimExecutionPage()
     }
     sortExecutions()
+    scheduleAnalysisRefresh()
   }
 
   if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
@@ -566,6 +574,7 @@ function applyPlanEvent(event: TaskProgressEvent): void {
   if (event.type === 'execution_annotation') {
     if (event.execution && task.value?.id === event.task_id) {
       patchExecutionAnnotation(event.execution)
+      scheduleAnalysisRefresh()
     }
     return
   }
@@ -736,6 +745,10 @@ function disconnectSocket(): void {
     window.clearTimeout(candidateRefreshTimer)
     candidateRefreshTimer = null
   }
+  if (analysisRefreshTimer !== null) {
+    window.clearTimeout(analysisRefreshTimer)
+    analysisRefreshTimer = null
+  }
   if (terminalReloadTimer !== null) {
     window.clearTimeout(terminalReloadTimer)
     terminalReloadTimer = null
@@ -793,6 +806,27 @@ function scheduleCandidateRefresh(): void {
       void refreshRetryCandidates(target.id)
     }
   }, 500)
+}
+
+async function refreshAnalysisProgress(id: number): Promise<void> {
+  try {
+    const data = await api.tasks.analysisProgress(id)
+    if (!unmounted && task.value?.id === id) analysisProgress.value = data
+  } catch {
+    // 分析进度是辅助信息，刷新失败保留上一次结果，不打断主流程。
+  }
+}
+
+function scheduleAnalysisRefresh(): void {
+  if (analysisRefreshTimer !== null) window.clearTimeout(analysisRefreshTimer)
+  const target = task.value
+  if (!target) return
+  analysisRefreshTimer = window.setTimeout(() => {
+    analysisRefreshTimer = null
+    if (!unmounted && task.value?.id === target.id) {
+      void refreshAnalysisProgress(target.id)
+    }
+  }, 300)
 }
 
 // ---------------------------------------------------------- 交互
@@ -859,6 +893,7 @@ async function selectRun(runId: number, resetPage = true, force = false): Promis
   if (!force && selectedRunId.value === runId && task.value?.id === runId) return
   disconnectSocket()
   selectedRunId.value = runId
+  analysisProgress.value = null
   if (resetPage) executionPage.value = 1
   try {
     await loadTaskDetail(runId)
@@ -1078,6 +1113,42 @@ async function retryCase(caseId: number): Promise<void> {
     // 后端已把任务切回 RUNNING，重新拉取后可自动接入 WebSocket 实时进度
     await loadTaskDetail(task.value.id)
     if (isPeriodicPlan.value) void loadRuns()
+  } catch (exc) {
+    reportError(exc)
+  }
+}
+
+async function markExecutionAnalyzed(executionId: number): Promise<void> {
+  try {
+    const detail = await api.executions.annotate(executionId, {
+      manual_note: '已在批量任务中标记分析完成',
+    })
+    patchExecutionAnnotation(detail)
+    scheduleAnalysisRefresh()
+    toast.success('已标记为已分析')
+  } catch (exc) {
+    reportError(exc)
+  }
+}
+
+async function clearExecutionAnalyzed(executionId: number): Promise<void> {
+  const ok = await confirm({
+    title: '撤销分析标记',
+    message: `确定清除执行 #${executionId} 的人工标记吗？`,
+    detail: '清除后该执行会重新计入「待分析」，问题归属、人工根因与标记说明一并删除；判分结果不受影响。',
+    confirmText: '撤销标记',
+    tone: 'warning',
+  })
+  if (!ok) return
+  try {
+    const detail = await api.executions.annotate(executionId, {
+      manual_issue_type: null,
+      manual_root_cause: null,
+      manual_note: null,
+    })
+    patchExecutionAnnotation(detail)
+    scheduleAnalysisRefresh()
+    toast.success('分析标记已撤销')
   } catch (exc) {
     reportError(exc)
   }
@@ -1586,6 +1657,7 @@ onBeforeUnmount(() => {
             :execution-sort="executionSort"
             :exporting="exporting"
             :retry-candidates="retryCandidates"
+            :analysis-progress="analysisProgress"
             @start="startTask"
             @abort="abortTask"
             @resume="resumeTask"
@@ -1598,6 +1670,8 @@ onBeforeUnmount(() => {
             @open-case="openCaseDetail"
             @retry-case="retryCase"
             @retry-cases="retryCases"
+            @mark-analyzed="markExecutionAnalyzed"
+            @clear-analyzed="clearExecutionAnalyzed"
             @page-change="changeExecutionPage"
             @page-size-change="changeExecutionPageSize"
             @mode-change="changeMode"
@@ -1626,6 +1700,7 @@ onBeforeUnmount(() => {
         :execution-sort="executionSort"
         :exporting="exporting"
         :retry-candidates="retryCandidates"
+        :analysis-progress="analysisProgress"
         @start="startTask"
         @abort="abortTask"
         @resume="resumeTask"
@@ -1638,6 +1713,8 @@ onBeforeUnmount(() => {
         @open-case="openCaseDetail"
         @retry-case="retryCase"
         @retry-cases="retryCases"
+        @mark-analyzed="markExecutionAnalyzed"
+        @clear-analyzed="clearExecutionAnalyzed"
         @page-change="changeExecutionPage"
         @page-size-change="changeExecutionPageSize"
         @mode-change="changeMode"

@@ -2940,22 +2940,23 @@ class BatchScheduler:
         ).one_or_none()
         if record is None:
             return None
-        case_code = case_name = None
+        case_code = case_name = owner = None
         case_row = (
             await db.execute(
-                select(TestCase.code, TestCase.name).where(
+                select(TestCase.code, TestCase.name, TestCase.owner).where(
                     TestCase.id == record.case_id
                 )
             )
         ).one_or_none()
         if case_row is not None:
-            case_code, case_name = case_row
+            case_code, case_name, owner = case_row
         return CaseExecutionItem(
             id=record.id,
             task_id=record.task_id,
             case_id=record.case_id,
             case_code=case_code,
             case_name=case_name,
+            owner=owner,
             source=record.source,
             status=record.status,
             attempt_no=record.attempt_no,

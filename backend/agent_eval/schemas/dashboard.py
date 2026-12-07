@@ -71,6 +71,38 @@ class ExecutionSummary(BaseModel):
     top_failed_cases: list[ExecutionFailedCase]
 
 
+class OwnerAnalysisBucket(BaseModel):
+    """单个用例责任人的分析完成情况。"""
+
+    owner: str
+    total: int
+    analyzed: int
+    pending: int
+    analyzed_rate: float | None
+
+
+class TaskAnalysisProgress(BaseModel):
+    """单个批量任务的责任人分析进度（按已执行用例去重）。"""
+
+    task_id: int
+    total: int
+    analyzed: int
+    pending: int
+    analyzed_rate: float | None
+    owners: list[OwnerAnalysisBucket]
+
+
+class ProjectOwnerAnalysisProgress(BaseModel):
+    """项目大盘跨批次的责任人分析进度。"""
+
+    days: int
+    total: int
+    analyzed: int
+    pending: int
+    analyzed_rate: float | None
+    owners: list[OwnerAnalysisBucket]
+
+
 class ExecutionEnvironmentMetric(BaseModel):
     """单个执行环境在对比窗口内的正确率 / 稳定性 / 效率画像。"""
 

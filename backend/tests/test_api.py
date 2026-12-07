@@ -693,6 +693,101 @@ async def test_execution_annotation_roundtrip(client: httpx.AsyncClient) -> None
             await db.commit()
 
 
+async def test_owner_analysis_progress_and_filter(client: httpx.AsyncClient) -> None:
+    """用例责任人可筛选，批量任务与项目大盘可按责任人看到分析完成度。"""
+    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
+    original_owner = target.get("owner")
+    owner = f"pytest-owner-{uuid.uuid4().hex[:6]}"
+    task_id: int | None = None
+    try:
+        updated = await client.put(f"/cases/{target['id']}", json={"owner": owner})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["owner"] == owner
+
+        filtered = (
+            await client.get("/cases", params={"owner": owner, "page_size": 20})
+        ).json()
+        assert any(item["id"] == target["id"] for item in filtered["items"])
+
+        created = await client.post(
+            "/tasks",
+            json={
+                "name": f"pytest 分析进度 {uuid.uuid4().hex[:6]}",
+                "case_ids": [target["id"]],
+                "concurrency": 1,
+                "auto_start": False,
+            },
+        )
+        assert created.status_code == 200, created.text
+        task_id = created.json()["id"]
+        async with SessionLocal() as db:
+            record = ExecutionRecord(
+                trace_uid=str(uuid.uuid4()),
+                task_id=task_id,
+                case_id=target["id"],
+                case_version=target["current_version"],
+                case_snapshot={},
+                status="FAIL",
+                pass_flag=False,
+                turns_used=1,
+                started_at=datetime.now(),
+            )
+            db.add(record)
+            await db.commit()
+            execution_id = record.id
+
+        pending = (await client.get(f"/tasks/{task_id}/analysis-progress")).json()
+        assert pending["total"] == 1
+        assert pending["analyzed"] == 0
+        assert pending["pending"] == 1
+        bucket = next(item for item in pending["owners"] if item["owner"] == owner)
+        assert bucket["analyzed"] == 0 and bucket["pending"] == 1
+
+        marked = await client.patch(
+            f"/executions/{execution_id}/annotation",
+            json={"manual_note": "pytest 已分析"},
+        )
+        assert marked.status_code == 200, marked.text
+
+        done = (await client.get(f"/tasks/{task_id}/analysis-progress")).json()
+        assert done["total"] == 1
+        assert done["analyzed"] == 1
+        assert done["pending"] == 0
+        assert done["analyzed_rate"] == 100.0
+        done_bucket = next(item for item in done["owners"] if item["owner"] == owner)
+        assert done_bucket["analyzed"] == 1
+
+        # 用独立时间窗避开其他测试可能写入的统计缓存。
+        overview = (
+            await client.get("/stats/owner-analysis", params={"days": 29})
+        ).json()
+        assert overview["days"] == 29
+        assert any(item["owner"] == owner for item in overview["owners"])
+
+        listed = (await client.get(f"/tasks/{task_id}/executions")).json()
+        item = next(row for row in listed["items"] if row["id"] == execution_id)
+        assert item["owner"] == owner
+
+        history = (
+            await client.get(f"/cases/{target['id']}/executions", params={"page_size": 50})
+        ).json()
+        history_item = next(row for row in history["items"] if row["id"] == execution_id)
+        assert history_item["owner"] == owner
+    finally:
+        if task_id is not None:
+            async with SessionLocal() as db:
+                await db.execute(
+                    delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id)
+                )
+                await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+                await db.commit()
+        restored = await client.put(
+            f"/cases/{target['id']}", json={"owner": original_owner}
+        )
+        assert restored.status_code == 200, restored.text
+
+
 async def test_execution_pass_rate_window(client: httpx.AsyncClient) -> None:
     """大盘最近执行通过率以时间窗内（默认 24 小时）的已判定执行为基准。"""
     payload = (await client.get("/executions/pass-rate")).json()

@@ -610,6 +610,18 @@ class ImportResult(BaseModel):
     case_ids: list[int]
 
 
+class CaseBatchDeleteRequest(BaseModel):
+    """批量删除用例入参：去重后逐块软删除，避免超大 IN 列表。"""
+
+    ids: list[int] = Field(min_length=1, max_length=10000)
+
+
+class CaseBatchDeleteResult(BaseModel):
+    deleted: int
+    missing: list[int] = Field(default_factory=list)
+    message: str
+
+
 class CaseExecutionItem(BaseModel):
     id: int
     task_id: int | None
@@ -617,6 +629,7 @@ class CaseExecutionItem(BaseModel):
     case_id: int | None = None
     case_code: str | None = None
     case_name: str | None = None
+    owner: str | None = None
     source: str
     status: str
     attempt_no: int = 1

@@ -424,6 +424,7 @@ class ExecutionListItem(BaseModel):
     case_id: int
     case_code: str | None = None
     case_name: str | None = None
+    owner: str | None = None
     case_version: int
     source: str
     status: str

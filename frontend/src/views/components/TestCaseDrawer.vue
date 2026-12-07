@@ -2,11 +2,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from '../../api'
 import ScopeBadge from '../../components/ScopeBadge.vue'
-import TemplateVariableTips from '../../components/TemplateVariableTips.vue'
-import {
-  ENV_RUNTIME_VARS,
-  TEMPLATE_BUILTIN_GLOBALS,
-} from '../../utils/templateVariables'
+import { ENV_RUNTIME_VARS } from '../../utils/templateVariables'
 import type {
   AnswerEnvelope,
   CaseAIDraft,
@@ -401,7 +397,7 @@ function toggleSection(key: string): void {
 
 const basicSummary = computed(() => {
   const environment = props.environments.find((item) => item.id === form.environment_id)
-  return [STATUS_LABELS[form.status] ?? form.status, form.priority, form.tagsText, environment?.name]
+  return [STATUS_LABELS[form.status] ?? form.status, form.priority, form.owner, form.tagsText, environment?.name]
     .filter(Boolean)
     .join(' · ')
 })
@@ -441,6 +437,7 @@ function sectionSignature(key: string): string {
         status: form.status,
         priority: form.priority,
         tags: form.tagsText,
+        owner: form.owner,
         environment_id: form.environment_id,
       }
       break
@@ -961,10 +958,6 @@ async function removeFact(section: 'must' | 'may', index: number): Promise<void>
 // ---- 请求变量与会话提示 ----
 const RESERVED_REQUEST_VARIABLES = ['query', 'history', 'history_text', 'turn', 'timestamp_iso']
 const RUNTIME_PLACEHOLDERS = ENV_RUNTIME_VARS.map((item) => item.name)
-const CASE_VAR_TIP_GROUPS = [
-  { id: 'runtime', label: '运行时自动注入变量', items: ENV_RUNTIME_VARS },
-  { id: 'globals', label: '环境模板内置函数', items: TEMPLATE_BUILTIN_GLOBALS },
-]
 
 const selectedEnvironment = computed(
   () => props.environments.find((env) => env.id === form.environment_id) ?? null,
@@ -4439,6 +4432,16 @@ function openDraftResult(): void {
                   <input v-model="form.tagsText" class="input" :class="{ 'ai-fill': aiHighlight.has('tagsText') }" placeholder="账单核验, 金额" />
                 </div>
               </div>
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label class="label">用例负责人</label>
+                  <input
+                    v-model="form.owner"
+                    class="input"
+                    placeholder="如 张三 / qa / 核心业务组"
+                  />
+                </div>
+              </div>
               <div v-if="!hideEnvironment" class="sm:max-w-[420px]">
                 <label class="label">执行环境</label>
                 <select v-model="form.environment_id" class="input">
@@ -4465,12 +4468,6 @@ function openDraftResult(): void {
                   <span v-if="collapsible" class="section-chev">{{ isSectionCollapsed('variables') ? '⌄' : '⌃' }}</span>
                 </h3>
                 <div v-if="!isSectionCollapsed('variables')" class="flex items-center gap-1">
-                  <TemplateVariableTips
-                    :groups="CASE_VAR_TIP_GROUPS"
-                    button-label="内置变量参考"
-                    title="运行时自动注入变量与内置函数"
-                    subtitle="以下变量由运行时自动提供，无需在用例中重复填写（非核心扩展变量如 date 仍可按需覆盖）"
-                  />
                   <button
                     v-if="form.requestVariablesMode === 'rows'"
                     class="btn-ghost btn-xs"
@@ -4800,10 +4797,6 @@ function openDraftResult(): void {
                       <option value="LOW">低（LOW）</option>
                       <option value="HIGH">高（HIGH，默认进入待评审）</option>
                     </select>
-                  </div>
-                  <div>
-                    <label class="label">用例负责人</label>
-                    <input v-model="form.owner" class="input" placeholder="如 qa / 核心业务组" />
                   </div>
                   <div>
                     <label class="label">数据快照标识</label>
