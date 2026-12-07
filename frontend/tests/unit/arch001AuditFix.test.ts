@@ -132,7 +132,7 @@ test('P1：OnboardingView 允许已加入项目发起晋升申请、PROJECT 申�
   const view = read('views/OnboardingView.vue')
   assert.match(view, /:disabled="item\.pending"/)
   assert.doesNotMatch(view, /:disabled="item\.joined"/)
-  assert.match(view, /item\.target_type === 'DOMAIN' \? `领域 #\$\{item\.domain_id\}` : `项目 #\$\{item\.project_id\}`/)
+  assert.match(view, /item\.target_type === 'DOMAIN' \? `项目 #\$\{item\.domain_id\}` : `团队 #\$\{item\.project_id\}`/)
   assert.match(view, /@click="cancelRegistration\(item\.id\)"/)
   assert.match(view, /onboardingApi\.domainRegistrations\.cancel\(id\)/)
 })
@@ -166,12 +166,12 @@ test('P1：OpsView / SettingsView 为 Capabilities、Models 补齐协作入口�
   assert.doesNotMatch(assetFns, /await loadCalibers\(\)/)
   // 申请发布补齐写权限守卫 + 直办/申请互斥
   assert.match(ops, /if \(!canInProject\(ASSET_WRITE_PERM\[kind\]\)\)/)
-  assert.match(ops, /canManageDomain && !isAssetPending/)
-  assert.match(ops, /!canManageDomain && !isAssetPending/)
+  assert.match(ops, /canManageDomain\.value &&\s*!isAssetPending/)
+  assert.match(ops, /!canManageDomain\.value &&\s*!isAssetPending/)
 
   const settings = read('views/SettingsView.vue')
-  assert.match(settings, /<ActionMenu :items="modelMoreItems\(item\)" \/>/)
-  const modelMenu = settings.slice(settings.indexOf('function modelMoreItems'), settings.indexOf('async function loadModels'))
+  assert.match(settings, /<RowActions :items="modelRowActions\(item\)" \/>/)
+  const modelMenu = settings.slice(settings.indexOf('function modelRowActions'), settings.indexOf('async function loadModels'))
   for (const action of ['modelFork', 'modelSyncUpstream', 'modelPublish', 'modelRequestPublish', 'modelPromote', 'modelImpact', 'modelDeprecate']) {
     assert.match(modelMenu, new RegExp(`${action}\\(item\\)`), action)
   }
@@ -323,5 +323,8 @@ test('尾项 4：ProjectSettingsView 待审申请在 load 时初始化 approved_
   const changeRole = settings.slice(settings.indexOf('async function changeRole'), settings.indexOf('async function removeMember'))
   assert.match(changeRole, /catch \(exc\) \{\s*toast\.error\(exc instanceof ApiError \? exc\.message : '更新角色失败'\)\s*\/\/[^\n]*\n\s*await load\(\)\s*\}/)
   // <select> 仍以 member.role_id 为唯一真值来源（回滚即生效）
-  assert.match(settings, /<select v-if="canMembers" class="input sm:max-w-\[150px\]" :value="member\.role_id" @change="changeRole\(member\.id, Number\(\(\$event\.target as HTMLSelectElement\)\.value\)\)"/)
+  assert.match(
+    settings,
+    /<select[\s\S]*?v-if="canMembers"[\s\S]*?:value="member\.role_id"[\s\S]*?@change="changeRole\(member\.id, Number\(\(\$event\.target as HTMLSelectElement\)\.value\)\)"/,
+  )
 })

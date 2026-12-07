@@ -2,7 +2,7 @@
 
 # 企业级 AI Agent 自动化评测与质量治理平台
 
-**面向多业务域对话式 AI Agent 的自动化批量评测、精密判分与全生命周期质量治理平台**
+**面向多项目对话式 AI Agent 的自动化批量评测、精密判分与全生命周期质量治理平台**
 
 <p>
   <img alt="Python 3.14" src="https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white">
@@ -23,12 +23,12 @@
 
 ## 为什么选择这个平台？
 
-通用 LLM 评测脚本只适合「一问一答」的玩具场景；一旦进入**企业级多业务域 Agent**（如问账、问计、问因、金融/政企专业问答、数据查数助手等）——**精确数值错一位、业务口径偏一句就是事故，多轮追问丢上下文或调错工具更是生产灾难**——传统人工抽检与单轮打分瞬间失灵。
+通用 LLM 评测脚本只适合「一问一答」的玩具场景；一旦进入**企业级多项目 Agent**（如问账、问计、问因、金融/政企专业问答、数据查数助手等）——**精确数值错一位、业务口径偏一句就是事故，多轮追问丢上下文或调错工具更是生产灾难**——传统人工抽检与单轮打分瞬间失灵。
 
-本平台专为**高精度、强口径、多轮复杂交互的问答式 AI Agent**打造，天然支持多条业务线 Agent 独立入驻与并行治理（内置电信计费问账域作为开箱即用的完整演示数据集）：
+本平台专为**高精度、强口径、多轮复杂交互的问答式 AI Agent**打造，天然支持多条业务线 Agent 独立入驻与并行治理（内置电信计费问账项目作为开箱即用的完整演示数据集）：
 
 - **告别主观玄学**：规则硬校验 × 答案契约四道闸门 × 白盒取数取证 × 多裁判 `AVG / VETO` 一票否决，用硬指标回答「这次迭代能不能上线」。
-- **告别孤岛脚本**：一套平台同时支撑任意多个 Agent 业务域、`DEV` / `QA` 双阶段隔离与 8 类资产协同流转。
+- **告别孤岛脚本**：一套平台同时支撑任意多个 Agent 项目、`DEV` / `QA` 双团队隔离与 8 类资产协同流转。
 - **零外部依赖开箱验真**：内置 OpenAI 兼容 Mock LLM、Mock 被测 Agent 与 Mock 取数执行器，**无需真实 Key 与生产接口，本机 5 分钟离线跑通全链路**。
 
 ---
@@ -55,15 +55,15 @@
 
 ### 4. PostgreSQL 内核级多租户隔离 + 三层 RBAC 治理
 面向中大型产研测多团队协作原生设计，而非事后打补丁：
-- **内核级硬隔离**：运行态强制低权限数据库账号 + PostgreSQL 事务级 `FORCE RLS` + 启动期 `NOBYPASSRLS` 熔断校验，不同业务域 Agent 数据物理级零串流。
-- **三层 RBAC（`Platform → Domain → Project`）**：11 个内置角色 + 自定义域/项目角色 + 严格作用域隔离；支持**自助注册、邀请码/申请入项引导中心（`/onboarding`）与多领域主管晋升总览（`/domains`）**。
+- **内核级硬隔离**：运行态强制低权限数据库账号 + PostgreSQL 事务级 `FORCE RLS` + 启动期 `NOBYPASSRLS` 熔断校验，不同项目 Agent 数据物理级零串流。
+- **三层 RBAC（`平台 → 项目 → 团队`；后端标识 `Platform → Domain → Project`）**：11 个内置角色 + 自定义项目/团队角色 + 严格作用域隔离；支持**自助注册、邀请码/申请入组引导中心（`/onboarding`）与项目总览（`/domains`）**。
 - **分级密钥纵深保护**：Fernet 加密落库、全链路脱敏落盘；平台共享密钥仅超管可见、个人调测环境密钥仅本人与超管可见，杜绝越权泄密。
 
 ### 5. 全平台 8 类资产统一协作流转（DEV ↔ QA 工业级闭环）
 把研发调测与测试回归的真实协作摩擦彻底打通：
-- **三级就近共享解析**：模型、Prompt、业务口径、取数能力与数据源按 `STAGE > DOMAIN > PLATFORM` 自动就近生效；取数能力按数据源编码随阶段自动路由，**跨环境迁移零手改**。
-- **跨阶段环境安全协作**：QA 环境可一键授权开发「借用调测」（仅允许试跑，屏蔽密钥与配置明文）；支持 `DEV ↔ QA` **双向协议模板克隆与同步**，自动剥离密钥并保留本地 IP/鉴权。
-- **双向门禁流转 + 盲测防泄露**：`DEV → QA` 晋级与 `QA → DEV` 缺陷下发均走硬门禁与异人审批，内置双向单血缘防冲突、5 重重复流转防呆，以及 **`QA_GOLDEN` 黄金盲测集防泄露保护**。
+- **四级就近归属解析（`个人 < 团队 < 项目 < 平台`）**：模型、Prompt、业务口径、取数能力与数据源按 `STAGE（团队）> DOMAIN（项目）> PLATFORM（平台）` 自动就近生效；取数能力按数据源编码随团队自动路由，**跨环境迁移零手改**。
+- **跨团队环境安全协作**：QA 环境可一键授权开发「借用调测」（仅允许试跑，屏蔽密钥与配置明文）；支持 `DEV ↔ QA` **双向协议模板复用与同步**，自动剥离密钥并保留本地 IP/鉴权。
+- **双向门禁流转 + 盲测防泄露**：`DEV → QA` 提交与 `QA → DEV` 缺陷下发均走硬门禁与异人审批，内置双向单血缘防冲突、5 重重复流转防呆，以及 **`QA_GOLDEN` 黄金盲测集防泄露保护**。
 
 ### 6. 原生 MCP 编排 + 零停机高吞吐企业架构
 专为 AI Native 工作流与大规模回归稳定性而生：
@@ -111,7 +111,7 @@ flowchart TB
 | **三道纵深租户防线** | 突破传统 `WHERE project_id = ?` 脆弱过滤：**PG 事务级 `FORCE RLS`（4-GUC `set_config`）+ SQLAlchemy `after_begin` 重放 + `do_orm_execute`/`before_flush` ORM 拦截**；启动期强检运行时账号必须 `NOSUPERUSER NOBYPASSRLS`，内核级杜绝跨租户数据泄露。 |
 | **零中间件分布式调度** | 无需 Kafka / Celery / RabbitMQ：独立 `worker-qa` / `worker-dev` 算力池通过 **PG 窗口函数跨项目公平抢占 + Redis ZSET 三层并发槽位（项目 / 环境 / 任务）+ 15s 租约续期 + 孤儿任务自愈 + 实例崩溃自动续做**，兼顾极简运维与高吞吐稳定性。 |
 | **零停机蓝绿 + 长用例永不中断** | 遵循 Expand-and-Contract 迁移规范，`release.sh` 通过 Nginx `upstream_api.inc` 热重载实现 **`< 20s` API 蓝绿无感发布**；旧 Worker 切入 `DRAINING` 停止抢占新任务、**绝不强杀在途协程**，持续续租直至长耗时多轮用例全部到达终态后优雅退场。 |
-| **Trace 冷热分治 + 实时通道安全** | PG 仅存检索热字段，10 个重型调用链/原始报文字段经 **Zstd 压缩原子落盘**（`.tmp` + `os.replace`），按业务域与阶段物理分治；WS 长连接每 20s 周期复验成员资格与 `token_version`，`EventBus` 按 `project_id` Fail-Closed 强过滤，杜绝实时事件串流。 |
+| **Trace 冷热分治 + 实时通道安全** | PG 仅存检索热字段，10 个重型调用链/原始报文字段经 **Zstd 压缩原子落盘**（`.tmp` + `os.replace`），按项目与团队物理分治；WS 长连接每 20s 周期复验成员资格与 `token_version`，`EventBus` 按 `project_id` Fail-Closed 强过滤，杜绝实时事件串流。 |
 | **纵深执行安全 + 零开销 MCP** | 模板渲染运行在 `Jinja2 SandboxedEnvironment` 防 SSTI；内置 SSRF 网段防护、多密钥不停机 Fernet 轮换与全链路 `redact_secrets` 脱敏；`/mcp` 通过 **`httpx.ASGITransport` 进程内直调**全量复用现有 REST / 三层 RBAC / PG RLS，零网络开销、零逻辑冗余。 |
 
 ---
@@ -140,14 +140,14 @@ cp deploy/.env.docker.example .env.docker
 docker compose -f docker-compose.yml -f deploy/compose/docker-compose.demo.yml up -d
 ```
 
-启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大业务域 × 6 个项目**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`11 · 演示数据集与内置 Mock 走查指南`](docs/guides/11-demo-dataset.md)。
+启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大项目 × 6 个团队**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`11 · 演示数据集与内置 Mock 走查指南`](docs/guides/11-demo-dataset.md)。
 
 ### 方式二：本机源码开发启动（Windows / Linux / macOS）
 
 > 前置依赖：Python 3.14+、Node.js 26+、PostgreSQL 18+、Valkey 9+
 
 ```bash
-# 1. 初始化后端配置、建库并彻底重建三业务域演示数据
+# 1. 初始化后端配置、建库并彻底重建三大项目演示数据
 cd backend
 python -m venv .venv && source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
@@ -168,7 +168,7 @@ cd ../frontend && npm install && npm run dev
 <summary>可选：生成历史大盘/趋势数据与运行自动化回归测试</summary>
 
 ```bash
-# 生成近 6 天多项目演示历史（批量 / 续做 / 重试 / 在途终止 / 定时计划 / 自检 / Telemetry 四态）
+# 生成近 6 天多团队演示历史（批量 / 续做 / 重试 / 在途终止 / 定时计划 / 自检 / Telemetry 四态）
 cd backend
 python scripts/seed_demo_history.py
 python scripts/seed_environment_runs.py --project-code ask-bill-qa --env-code BILL-QA-SSE

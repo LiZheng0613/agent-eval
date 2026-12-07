@@ -168,6 +168,7 @@
 
   .btn,
   .btn-primary,
+  .btn-soft,
   .btn-ghost,
   .btn-danger {
     @apply inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-sm font-medium transition duration-150 disabled:cursor-not-allowed disabled:opacity-45;
@@ -179,6 +180,10 @@
 
   .btn-primary {
     @apply border border-brand bg-brand text-white shadow-[0_10px_24px_-16px_rgba(79,70,229,0.9)] hover:border-brand-deep hover:bg-brand-deep;
+  }
+
+  .btn-soft {
+    @apply border border-indigo-200 bg-indigo-50/75 text-indigo-700 hover:border-indigo-300 hover:bg-indigo-100/80;
   }
 
   .btn-ghost {

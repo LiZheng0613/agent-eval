@@ -22,6 +22,7 @@ import type {
   WorkspaceDirectory,
   WorkspaceRole,
   SystemUserDetail,
+  UserOption,
 } from '../types'
 
 export interface RegisterPayload {
@@ -116,6 +117,9 @@ export const onboardingApi = {
   roles: (scope: 'PROJECT' | 'DOMAIN') =>
     http.get<WorkspaceRole[]>('/workspaces/roles', { scope }),
   directory: () => http.get<WorkspaceDirectory>('/workspaces/directory'),
+  /** 责任人 / 负责人模糊搜索：仅身份展示字段（项目只读成员可用）。 */
+  userOptions: (projectId: number, keyword: string) =>
+    http.get<UserOption[]>(`/workspaces/projects/${projectId}/user-options`, { keyword }),
   domainsOverview: () => http.get<DomainsOverview>('/workspaces/domains/overview'),
   pendingApprovals: async () => {
     const [summary, incoming] = await Promise.all([

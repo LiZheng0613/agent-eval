@@ -157,7 +157,7 @@ const canReview = computed(() => {
 })
 
 const canFreeze = computed(
-  () => item.value?.grading_mode === 'ANSWER_CONTRACT' && item.value.review_status === 'APPROVED',
+  () => item.value?.review_status === 'APPROVED',
 )
 
 const selectedEnvironment = computed(

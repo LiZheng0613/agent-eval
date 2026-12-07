@@ -7,10 +7,12 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.audit import write_audit
 from agent_eval.core.context import CurrentUser, ProjectInfo
 from agent_eval.core.exceptions import ValidationError
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
+from agent_eval.models.candidate import CaseCandidate
 from agent_eval.models.enums import ApprovalKind
 from agent_eval.models.test_case import TestCase
 from agent_eval.services.approvals.handlers.base import ApprovalHandler, ReviewAction
@@ -97,6 +99,74 @@ class CaseFlowHandler(ApprovalHandler):
             break_glass=bool(action.break_glass),
         )
         return int(outcome.target_case_id) if outcome.target_case_id else None
+
+    async def on_reject(
+        self,
+        db: AsyncSession,
+        approval: Any,
+        *,
+        reviewer: CurrentUser,
+    ) -> None:
+        candidate_id = getattr(approval, "source_candidate_id", None)
+        if candidate_id is None and str(approval.resource_type) == "case_candidate":
+            candidate_id = approval.resource_id
+        if candidate_id is None:
+            return
+        candidate = await db.get(CaseCandidate, int(candidate_id))
+        if candidate is None or candidate.status == "PROMOTED":
+            return
+        candidate.status = "REJECTED"
+        candidate.reviewed_by = reviewer.username
+        write_audit(
+            db,
+            project_id=candidate.project_id,
+            domain_id=approval.source_domain_id,
+            user=reviewer,
+            action="case_candidate:returned",
+            resource="case_candidate",
+            resource_id=int(candidate.id),
+            detail={
+                "approval_id": int(approval.id),
+                "outcome": "REJECTED",
+                "to_status": "REJECTED",
+            },
+        )
+
+    async def on_withdraw(
+        self,
+        db: AsyncSession,
+        approval: Any,
+        *,
+        operator: CurrentUser,
+    ) -> None:
+        candidate_id = getattr(approval, "source_candidate_id", None)
+        if candidate_id is None and str(approval.resource_type) == "case_candidate":
+            candidate_id = approval.resource_id
+        if candidate_id is None:
+            return
+        candidate = await db.get(CaseCandidate, int(candidate_id))
+        if (
+            candidate is None
+            or candidate.status == "PROMOTED"
+            or candidate.promoted_case_id is not None
+        ):
+            return
+        if candidate.status == "TRIAGED":
+            candidate.status = "NEW"
+        write_audit(
+            db,
+            project_id=candidate.project_id,
+            domain_id=approval.source_domain_id,
+            user=operator,
+            action="case_candidate:returned",
+            resource="case_candidate",
+            resource_id=int(candidate.id),
+            detail={
+                "approval_id": int(approval.id),
+                "outcome": "WITHDRAWN",
+                "to_status": candidate.status,
+            },
+        )
 
 
 __all__ = ["CaseFlowHandler"]

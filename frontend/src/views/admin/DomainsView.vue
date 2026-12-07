@@ -9,8 +9,8 @@ import { useRouter } from 'vue-router'
 import { workspaceApi } from '../../api'
 import { ApiError } from '../../api/client'
 import { candidateLabel, onboardingApi } from '../../api/onboarding'
-import ActionMenu from '../../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../../components/ActionMenu.vue'
+import RowActions from '../../components/RowActions.vue'
+import type { RowActionItem } from '../../components/RowActions.vue'
 import BaseModal from '../../components/BaseModal.vue'
 import PageHeader from '../../components/PageHeader.vue'
 import { useAuthStore } from '../../stores/auth'
@@ -70,11 +70,11 @@ onMounted(loadAll)
 
 const totals = computed(() => overview.value?.totals ?? { projects: 0, cases: 0, running_tasks: 0, pending_promotions: 0, pending_requests: 0 })
 const kpis = computed(() => [
-  { label: '可见项目', value: totals.value.projects },
+  { label: '可见团队', value: totals.value.projects },
   { label: '用例总数', value: totals.value.cases },
   { label: '运行中任务', value: totals.value.running_tasks },
-  { label: '待审晋级', value: totals.value.pending_promotions },
-  { label: '待审入组 / 晋升', value: totals.value.pending_requests },
+  { label: '待审提交到 QA', value: totals.value.pending_promotions },
+  { label: '待审加入 / 升权', value: totals.value.pending_requests },
 ])
 
 function rateText(value: number | null): string {
@@ -85,7 +85,7 @@ function openProject(project: { code: string }): void {
   if (workspace.selectProjectByCode(project.code)) {
     void router.push(firstProjectEntryPath(project.code, auth, workspace))
   } else {
-    toast.error('该阶段对你不可访问（当前角色未派生该阶段权限）')
+    toast.error('该团队对你不可访问（当前项目角色未配置该团队权限）')
   }
 }
 
@@ -94,10 +94,10 @@ function domainRoleLabel(code: string | null | undefined): string {
   const matched = domainRoles.value.find((item) => item.code === code)
   if (matched) return matched.name
   const fallback: Record<string, string> = {
-    DOMAIN_OWNER: '领域负责人',
-    DEV_LEAD: '开发主管',
-    QA_LEAD: '测试主管',
-    DOMAIN_VIEWER: '领域只读',
+    DOMAIN_OWNER: '项目负责人',
+    DOMAIN_DEV_LEAD: '开发主管',
+    DOMAIN_QA_LEAD: '测试主管',
+    DOMAIN_VIEWER: '项目观察者',
   }
   return fallback[code] ?? code
 }
@@ -117,7 +117,7 @@ async function review(item: JoinRequestItem, action: 'approve' | 'reject', appro
 async function reviewRegistration(item: DomainRegistrationItem, action: 'approve' | 'reject'): Promise<void> {
   try {
     await onboardingApi.domainRegistrations.review(item.id, { action })
-    toast.success(action === 'approve' ? '已创建业务域与 DEV/QA 项目' : '已拒绝')
+    toast.success(action === 'approve' ? '已创建项目及旗下 DEV/QA 团队' : '已拒绝')
     await loadAll()
     await workspace.loadWorkspaces()
   } catch (exc) {
@@ -125,45 +125,51 @@ async function reviewRegistration(item: DomainRegistrationItem, action: 'approve
   }
 }
 
-function joinApprovalMenuItems(item: JoinRequestItem): ActionMenuItem[] {
+function joinApprovalRowActions(item: JoinRequestItem): RowActionItem[] {
   return [
     {
       key: 'approve',
       label: '通过',
+      tone: 'primary',
       onSelect: () =>
         void review(item, 'approve', item.approved_role_id ?? item.requested_role_id),
     },
     {
       key: 'reject',
       label: '拒绝',
+      tone: 'danger',
       danger: true,
       onSelect: () => void review(item, 'reject'),
     },
   ]
 }
 
-function registrationMenuItems(item: DomainRegistrationItem): ActionMenuItem[] {
+function registrationRowActions(item: DomainRegistrationItem): RowActionItem[] {
   return [
     {
       key: 'approve',
-      label: '通过并建域',
+      label: '通过并创建',
+      tone: 'primary',
       onSelect: () => void reviewRegistration(item, 'approve'),
     },
     {
       key: 'reject',
       label: '拒绝',
+      tone: 'danger',
       danger: true,
       onSelect: () => void reviewRegistration(item, 'reject'),
     },
   ]
 }
 
-function memberMenuItems(member: DomainMemberItem): ActionMenuItem[] {
+function memberRowActions(member: DomainMemberItem): RowActionItem[] {
   return [
     {
       key: 'remove',
-      label: '移出成员',
+      label: '移出',
+      tone: 'danger',
       danger: true,
+      title: '移出项目成员',
       onSelect: () => void removeMember(member),
     },
   ]
@@ -191,7 +197,7 @@ async function openMembers(domain: DomainOverview): Promise<void> {
     candidates.value = []
     inviteRoleId.value = domainRoles.value.find((r) => r.code === 'DOMAIN_VIEWER')?.id ?? domainRoles.value[0]?.id ?? null
   } catch (exc) {
-    toast.error(exc instanceof ApiError ? exc.message : '加载领域成员失败')
+    toast.error(exc instanceof ApiError ? exc.message : '加载项目成员失败')
   }
 }
 
@@ -208,7 +214,7 @@ async function addMember(userId: number): Promise<void> {
   if (!memberDomain.value) return
   try {
     await onboardingApi.domainMembers.upsert(memberDomain.value.domain.id, { user_id: userId, role_id: inviteRoleId.value as number })
-    toast.success('已任命领域角色')
+    toast.success('已任命项目角色')
     candidates.value = []
     memberKeyword.value = ''
     members.value = await onboardingApi.domainMembers.list(memberDomain.value.domain.id)
@@ -233,7 +239,7 @@ async function removeMember(item: DomainMemberItem): Promise<void> {
   try {
     await onboardingApi.domainMembers.remove(memberDomain.value.domain.id, item.id)
     members.value = await onboardingApi.domainMembers.list(memberDomain.value.domain.id)
-    toast.success('已移出领域成员')
+    toast.success('已移出项目成员')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '移出失败')
   }
@@ -260,29 +266,8 @@ async function revokeInvite(item: InviteItem): Promise<void> {
   }
 }
 
-// ---- 超管：新建业务域 ----
-const createForm = reactive({ code: '', name: '', description: '' })
-const creating = ref(false)
-async function createDomain(): Promise<void> {
-  if (!createForm.code.trim() || !createForm.name.trim()) {
-    toast.error('请填写业务域编码与名称')
-    return
-  }
-  creating.value = true
-  try {
-    await workspaceApi.createDomain({ code: createForm.code.trim(), name: createForm.name.trim(), description: createForm.description.trim() || undefined, provision_default_projects: true })
-    createForm.code = ''
-    createForm.name = ''
-    createForm.description = ''
-    await loadAll()
-    await workspace.loadWorkspaces()
-    toast.success('业务域已创建')
-  } catch (exc) {
-    toast.error(exc instanceof ApiError ? exc.message : '创建业务域失败')
-  } finally {
-    creating.value = false
-  }
-}
+// 新建项目统一走右上角「加入或新建」→ /onboarding（申请后在本页「聚合待审批」审批），
+// 本页不再重复提供内嵌新建表单，避免两套入口口径不一致。
 
 const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '已通过', REJECTED: '已拒绝', CANCELLED: '已撤销' }
 
@@ -301,7 +286,7 @@ function openEditDomain(group: DomainOverview): void {
 
 async function saveEditDomain(): Promise<void> {
   if (!editDomainForm.name.trim()) {
-    toast.error('请填写业务域名称')
+    toast.error('请填写项目名称')
     return
   }
   editDomainSaving.value = true
@@ -313,9 +298,9 @@ async function saveEditDomain(): Promise<void> {
     editDomainOpen.value = false
     await loadAll()
     await workspace.loadWorkspaces()
-    toast.success('业务域信息已更新')
+    toast.success('项目信息已更新')
   } catch (exc) {
-    toast.error(exc instanceof ApiError ? exc.message : '更新业务域失败')
+    toast.error(exc instanceof ApiError ? exc.message : '更新项目失败')
   } finally {
     editDomainSaving.value = false
   }
@@ -376,12 +361,12 @@ async function submitAddProject(): Promise<void> {
 <template>
   <div class="space-y-5">
     <PageHeader
-      eyebrow="MULTI-DOMAIN · 多项目总览"
-      title="多项目总览"
-      description="集中查看已加入的业务域与阶段空间，处理跨项目待审事项。"
+      eyebrow="PROJECTS · 项目总览"
+      title="项目总览"
+      description="集中查看已加入的项目与旗下 DEV / QA 团队，处理跨团队待审事项。"
     >
       <template #actions>
-        <button type="button" class="btn-primary" @click="router.push('/onboarding')">加入 / 晋升 / 注册新项目</button>
+        <button type="button" class="btn-primary" @click="router.push('/onboarding')">加入或新建</button>
       </template>
     </PageHeader>
 
@@ -395,8 +380,8 @@ async function submitAddProject(): Promise<void> {
     <div v-if="loading" class="py-10 text-center text-xs text-slate-400">加载中…</div>
 
     <div v-else-if="!overview?.domains.length" class="card p-8 text-center text-xs text-slate-500">
-      你尚未加入任何项目或业务域。
-      <button type="button" class="ml-1 font-semibold text-brand hover:underline" @click="router.push('/onboarding')">前往项目与领域中心</button>
+      你尚未加入任何团队或项目。
+      <button type="button" class="ml-1 font-semibold text-brand hover:underline" @click="router.push('/onboarding')">前往团队与项目中心</button>
     </div>
 
     <section v-for="group in overview?.domains ?? []" v-else :key="group.domain.id" class="card p-5">
@@ -408,10 +393,10 @@ async function submitAddProject(): Promise<void> {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button v-if="auth.isAdmin && missingStage(group)" type="button" class="btn-ghost btn-xs" @click="openAddProject(group)">
-            补建 {{ missingStage(group) }} 阶段
+            补建 {{ missingStage(group) }} 团队
           </button>
-          <button v-if="auth.isAdmin" type="button" class="btn-ghost btn-xs" @click="openEditDomain(group)">编辑领域</button>
-          <button v-if="group.can_manage_members" type="button" class="btn btn-xs" @click="openMembers(group)">领域成员与邀请码</button>
+          <button v-if="auth.isAdmin" type="button" class="btn-ghost btn-xs" @click="openEditDomain(group)">编辑项目</button>
+          <button v-if="group.can_manage_members" type="button" class="btn btn-xs" @click="openMembers(group)">成员与邀请码</button>
         </div>
       </div>
       <div class="mt-3 grid gap-3 md:grid-cols-2">
@@ -427,12 +412,12 @@ async function submitAddProject(): Promise<void> {
             <span class="rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="project.stage === 'QA' ? 'bg-violet-50 text-violet-700' : 'bg-sky-50 text-sky-700'">{{ project.stage }}</span>
           </div>
           <p class="mt-1 text-sm font-semibold text-ink">{{ project.name }}</p>
-          <p class="text-[11px] text-slate-500">{{ project.role_name ?? project.role }}<span v-if="project.role_source === 'DOMAIN'"> · 域继承</span></p>
+          <p class="text-[11px] text-slate-500">{{ project.role_name ?? project.role }}<span v-if="project.role_source === 'DOMAIN'"> · 来自项目角色</span></p>
           <div class="mt-3 grid grid-cols-4 gap-2 text-center">
             <div><p class="text-sm font-semibold text-ink">{{ project.case_count }}</p><p class="text-[11px] text-slate-500">用例</p></div>
             <div><p class="text-sm font-semibold text-ink">{{ rateText(project.recent_pass_rate) }}</p><p class="text-[11px] text-slate-500">近 30 天通过率</p></div>
             <div><p class="text-sm font-semibold text-ink">{{ project.running_tasks }}</p><p class="text-[11px] text-slate-500">运行中任务</p></div>
-            <div><p class="text-sm font-semibold" :class="project.pending_promotions ? 'text-rose-600' : 'text-ink'">{{ project.pending_promotions }}</p><p class="text-[11px] text-slate-500">待审晋级</p></div>
+            <div><p class="text-sm font-semibold" :class="project.pending_promotions ? 'text-rose-600' : 'text-ink'">{{ project.pending_promotions }}</p><p class="text-[11px] text-slate-500">待审提交</p></div>
           </div>
         </button>
       </div>
@@ -446,47 +431,38 @@ async function submitAddProject(): Promise<void> {
       <div v-if="!approvals || approvals.total === 0" class="py-6 text-center text-xs text-slate-400">暂无待你审批的事项</div>
       <div v-else class="mt-3 divide-y divide-line-soft text-xs">
         <div v-for="item in approvals.domains" :key="`d${item.id}`" class="flex flex-wrap items-center gap-2 py-2.5">
-          <span class="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700">领域</span>
+          <span class="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700">项目</span>
           <span class="font-mono text-[11px] text-slate-500">{{ item.domain_code }}</span>
-          <span class="min-w-0 flex-1">{{ item.display_name ?? item.username }} 申请{{ item.request_kind === 'UPGRADE' ? '晋升为' : '加入为' }} {{ item.requested_role_code }}</span>
+          <span class="min-w-0 flex-1">{{ item.display_name ?? item.username }} 申请{{ item.request_kind === 'UPGRADE' ? '升权为' : '加入为' }} {{ item.requested_role_code }}</span>
           <select v-if="item.status === 'PENDING'" v-model="item.approved_role_id" class="input !w-40 !py-1 text-xs">
             <option v-for="role in domainRoles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
           <template v-if="item.status === 'PENDING'">
-            <ActionMenu :items="joinApprovalMenuItems(item)" />
+            <RowActions :items="joinApprovalRowActions(item)" />
           </template>
           <span v-else class="text-slate-400">{{ statusLabel[item.status] }}</span>
         </div>
         <div v-for="item in approvals.projects" :key="`p${item.id}`" class="flex flex-wrap items-center gap-2 py-2.5">
-          <span class="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700">项目</span>
+          <span class="rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700">团队</span>
           <span class="font-mono text-[11px] text-slate-500">{{ item.project_code }}</span>
-          <span class="min-w-0 flex-1">{{ item.display_name ?? item.username }} 申请{{ item.request_kind === 'UPGRADE' ? '晋升为' : '加入为' }} {{ item.requested_role_code }}</span>
+          <span class="min-w-0 flex-1">{{ item.display_name ?? item.username }} 申请{{ item.request_kind === 'UPGRADE' ? '升权为' : '加入为' }} {{ item.requested_role_code }}</span>
           <select v-if="item.status === 'PENDING'" v-model="item.approved_role_id" class="input !w-40 !py-1 text-xs">
             <option v-for="role in projectRoles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
           <template v-if="item.status === 'PENDING'">
-            <ActionMenu :items="joinApprovalMenuItems(item)" />
+            <RowActions :items="joinApprovalRowActions(item)" />
           </template>
         </div>
         <div v-for="item in approvals.domain_registrations" :key="`r${item.id}`" class="flex flex-wrap items-center gap-2 py-2.5">
-          <span class="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">新域</span>
+          <span class="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">新项目</span>
           <span class="font-mono text-[11px] text-slate-500">{{ item.domain_code }}</span>
-          <span class="min-w-0 flex-1">{{ item.applicant_display_name ?? item.applicant_username }} 申请注册「{{ item.domain_name }}」（{{ (item.stages ?? []).join(' / ') }}）</span>
-          <ActionMenu :items="registrationMenuItems(item)" />
+          <span class="min-w-0 flex-1">{{ item.applicant_display_name ?? item.applicant_username }} 申请新建项目「{{ item.domain_name }}」（{{ (item.stages ?? []).join(' / ') }}）</span>
+          <RowActions :items="registrationRowActions(item)" />
         </div>
       </div>
     </section>
 
-    <section v-if="auth.isAdmin" class="card p-5">
-      <h2 class="panel-title">新建业务域</h2>
-      <div class="mt-3 grid gap-2 sm:grid-cols-3">
-        <input v-model="createForm.code" class="input" placeholder="编码，如 ask-risk" />
-        <input v-model="createForm.name" class="input" placeholder="名称" maxlength="128" />
-        <button type="button" class="btn-primary" :disabled="creating" @click="createDomain">创建业务域</button>
-      </div>
-    </section>
-
-    <BaseModal :model-value="memberDomain !== null" title="领域成员与邀请码" :subtitle="memberDomain?.domain.name" width="lg" @update:model-value="memberDomain = null">
+    <BaseModal :model-value="memberDomain !== null" title="项目成员与邀请码" :subtitle="memberDomain?.domain.name" width="lg" @update:model-value="memberDomain = null">
       <div v-if="memberDomain" class="space-y-4">
         <div class="flex flex-wrap items-end gap-2">
           <div class="min-w-[200px] flex-1">
@@ -525,7 +501,7 @@ async function submitAddProject(): Promise<void> {
                     <option v-for="role in domainRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>
                 </td>
-                <td class="td text-right"><ActionMenu :items="memberMenuItems(m)" /></td>
+                <td class="td whitespace-nowrap text-right"><RowActions :items="memberRowActions(m)" /></td>
               </tr>
             </tbody>
           </table>
@@ -533,8 +509,8 @@ async function submitAddProject(): Promise<void> {
 
         <div class="rounded-xl border border-line-soft p-3.5">
           <div class="flex items-center justify-between gap-2">
-            <p class="text-xs font-semibold text-ink">领域邀请码</p>
-            <button type="button" class="btn btn-xs" @click="issueInvite">签发邀请码（10 次 / 7 天）</button>
+            <p class="text-xs font-semibold text-ink">项目邀请码</p>
+            <button type="button" class="btn btn-xs" @click="issueInvite">签发邀请码</button>
           </div>
           <p v-if="issuedInvite" class="mt-2 rounded-lg bg-emerald-50 px-2.5 py-1.5 font-mono text-xs text-emerald-700">邀请码：{{ issuedInvite.code }}（仅展示一次）</p>
           <ul class="mt-2 divide-y divide-line-soft text-xs">
@@ -551,10 +527,10 @@ async function submitAddProject(): Promise<void> {
       </div>
     </BaseModal>
 
-    <BaseModal v-model="editDomainOpen" title="编辑业务域" :subtitle="editDomainForm.code" width="sm">
+    <BaseModal v-model="editDomainOpen" title="编辑项目" :subtitle="editDomainForm.code" width="sm">
       <div class="space-y-3">
         <div>
-          <label class="label">业务域名称</label>
+          <label class="label">项目名称</label>
           <input v-model="editDomainForm.name" class="input" maxlength="128" />
         </div>
         <div>
@@ -570,21 +546,21 @@ async function submitAddProject(): Promise<void> {
       </template>
     </BaseModal>
 
-    <BaseModal v-model="addProjectOpen" title="补建阶段项目" :subtitle="addProjectForm.domain_name" width="sm">
+    <BaseModal v-model="addProjectOpen" title="补建团队" :subtitle="addProjectForm.domain_name" width="sm">
       <div class="space-y-3">
         <div>
-          <label class="label">阶段</label>
+          <label class="label">团队类型</label>
           <select v-model="addProjectForm.stage" class="input">
-            <option value="DEV">DEV（研发调测）</option>
-            <option value="QA">QA（测试回归）</option>
+            <option value="DEV">DEV（开发团队）</option>
+            <option value="QA">QA（测试团队）</option>
           </select>
         </div>
         <div>
-          <label class="label">项目编码</label>
+          <label class="label">团队编码</label>
           <input v-model="addProjectForm.code" class="input font-mono" placeholder="如 ask-bill-qa" />
         </div>
         <div>
-          <label class="label">项目名称</label>
+          <label class="label">团队名称</label>
           <input v-model="addProjectForm.name" class="input" placeholder="如 问账 QA" />
         </div>
       </div>

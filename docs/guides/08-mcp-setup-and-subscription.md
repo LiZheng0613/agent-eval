@@ -26,9 +26,9 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 
 | 令牌类型 | 前缀 | 适用场景 | 项目切换能力 |
 | :--- | :--- | :--- | :--- |
-| **单项目令牌 (`PROJECT`)** | `ae_pat_` | CI 流水线、单项目专属 Agent | 锁定创建时选定的 `project_id`，切项目会被拒绝 |
-| **个人多项目令牌 (`USER`)** | `ae_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的项目 |
-| **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨全平台与管理面 |
+| **单团队令牌 (`PROJECT`)** | `ae_pat_` | CI 流水线、单团队专属 Agent | 锁定创建时选定的 `project_id`，切换团队会被拒绝 |
+| **个人多团队令牌 (`USER`)** | `ae_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的团队 |
+| **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨平台与管理面 |
 
 3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天）与 **`scopes` 权限范围**（逗号分隔）。
 
@@ -45,7 +45,7 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 | **日常质检排障 + 通知闭环** | `notification:read, dashboard:read, task:read, execution:read, case:read` | 收到失败通知后可拉取 `get_task_failures`、`get_execution_trace`、`get_case_detail` 做只读分析 |
 | **含统一审批闭环（`manage_approvals`）** | 在上一行基础上追加 `case_flow:pull, case_flow:promote_submit, case_flow:promote_approve` | 配合两阶段 `confirm_token` 完成人工确认后审批 |
 
-> 个人令牌（`PROJECT` / `USER`）会自动剥离平台用户/角色/运维/全局域治理接口访问权限（触发时返回 `403 MCP_PLATFORM_FORBIDDEN`）。
+> 个人令牌（`PROJECT` / `USER`）会自动剥离平台用户/角色/运维/全局项目治理接口访问权限（触发时返回 `403 MCP_PLATFORM_FORBIDDEN`）。
 
 ---
 
@@ -114,7 +114,7 @@ get_my_context()
 
 访问前端 **`/me`**（个人中心）：
 1. **全局总开关**：独立控制 **站内通知 (`inbox_enabled`)**、**WebSocket 实时推送 (`websocket_enabled`)**、**外部通道推送 (`external_push_enabled`)** 以及免打扰时段（`quiet_hours`）。
-2. **订阅矩阵勾选**：按 6 大事件分类（批量任务 / 质量告警 / 用例流转 / L2 资产协作 / Telemetry 回填 / 平台运维与审计）逐行勾选 `INBOX`、`WEBSOCKET` 及自定义外部通道；可为每行指定作用域（全部有权限项目 `ALL_ACCESSIBLE` / 指定业务域 `DOMAIN` / 指定项目 `PROJECT` / 仅本人发起 `OWN_ONLY`）与条件阈值（如 `pass_rate_below`、`min_fail_count`、`levels`）。
+2. **订阅矩阵勾选**：按 6 大事件分类（批量任务 / 质量告警 / 用例流转 / L2 资产协作 / Telemetry 回填 / 平台运维与审计）逐行勾选 `INBOX`、`WEBSOCKET` 及自定义外部通道；可为每行指定作用域（全部有权限团队 `ALL_ACCESSIBLE` / 指定项目 `DOMAIN` / 指定团队 `PROJECT` / 仅本人发起 `OWN_ONLY`）与条件阈值（如 `pass_rate_below`、`min_fail_count`、`levels`）。
 3. **外部通道管理**：可添加 `GENERIC_WEBHOOK`（或已注册的定制通道插件），填写 URL（保存即做 SSRF 白名单检查）、请求头 / Signing Secret / Bearer Token（Fernet 加密存储与 `***` 脱敏回显），并一键发送测试消息。
 
 ### 3.2 方式二：通过 MCP 工具 `manage_notifications` 订阅与操控

@@ -744,6 +744,23 @@ async def test_owner_analysis_progress_and_filter(client: httpx.AsyncClient) -> 
         bucket = next(item for item in pending["owners"] if item["owner"] == owner)
         assert bucket["analyzed"] == 0 and bucket["pending"] == 1
 
+        # 失败用例改为通过后，应自动移出失败分析分母。
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            record.status = "PASS"
+            record.pass_flag = True
+            await db.commit()
+        passed = (await client.get(f"/tasks/{task_id}/analysis-progress")).json()
+        assert passed["total"] == 0
+        assert passed["analyzed"] == 0
+        assert passed["issues"] == []
+
+        async with SessionLocal() as db:
+            record = await db.get(ExecutionRecord, execution_id)
+            record.status = "FAIL"
+            record.pass_flag = False
+            await db.commit()
+
         marked = await client.patch(
             f"/executions/{execution_id}/annotation",
             json={"manual_note": "pytest 已分析"},
@@ -757,6 +774,9 @@ async def test_owner_analysis_progress_and_filter(client: httpx.AsyncClient) -> 
         assert done["analyzed_rate"] == 100.0
         done_bucket = next(item for item in done["owners"] if item["owner"] == owner)
         assert done_bucket["analyzed"] == 1
+        assert done["issues"] == [
+            {"issue_type": "UNCLASSIFIED", "count": 1, "rate": 100.0}
+        ]
 
         # 用独立时间窗避开其他测试可能写入的统计缓存。
         overview = (

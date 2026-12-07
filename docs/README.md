@@ -36,7 +36,7 @@ scope: Documentation / Architecture / Guides
 
 | 编号 | 文档 | 核心内容 |
 | :-: | :--- | :--- |
-| **01** | [`01-agent-integration.md`](guides/01-agent-integration.md) | **Agent 真实报文对接配置指南**：Basic / mTLS、多步前置鉴权链（`pre_hooks[]`）、双向 `CookieJar`、用例变量、同域 DEV 调试代理、底座绑定与排障验证 |
+| **01** | [`01-agent-integration.md`](guides/01-agent-integration.md) | **Agent 真实报文对接配置指南**：Basic / mTLS、多步前置鉴权链（`pre_hooks[]`）、双向 `CookieJar`、用例变量、同项目 DEV 调试代理、底座绑定与排障验证 |
 | **02** | [`02-telemetry-provider-custom.md`](guides/02-telemetry-provider-custom.md) | **外部运行底座 Trace 回填定制开发指南**：`GENERIC_HTTP` 声明式配置字典、Python SPI 插件模板、`TelemetryProviderContractTest` 离线单测与状态排查 |
 | **03** | [`03-response-extraction.md`](guides/03-response-extraction.md) | **响应提取器配置指南**：JSONPath 与条件规则（`rules` / `occurrence` / `take` / `take_join` / `take_parent`）、SSE 帧提取与 Trace 命中排查 |
 | **04** | [`04-template-expression-syntax.md`](guides/04-template-expression-syntax.md) | **模板变量与 Jinja2 表达式语法指南**：运行时保留变量（含 `idempotency_key`）、内置与扩展过滤器、缺失变量严格语义、`templating` 包扩展方式 |
@@ -56,7 +56,7 @@ scope: Documentation / Architecture / Guides
 | :-: | :--- | :--- |
 | **09** | [`09-container-release.md`](guides/09-container-release.md) | **容器化发布方案与运维指南**：Compose 叠加编排、镜像构建与离线导出、`release.sh` 零停机蓝绿发布/回滚、统一日志与单机 K8s 清单 |
 | **10** | [`10-standalone-deployment.md`](guides/10-standalone-deployment.md) | **单机部署指南（`systemd` + Nginx）**：无 Docker Linux 部署步骤、MySQL 数据迁移说明、备份恢复与巡检 |
-| **11** | [`11-demo-dataset.md`](guides/11-demo-dataset.md) | **演示数据集与内置 Mock 走查指南**：三域六项目全景数据、三层 RBAC 演示账号、L2 资产与审批样例、内置 3 套 Mock 及 10 步走查路线 |
+| **11** | [`11-demo-dataset.md`](guides/11-demo-dataset.md) | **演示数据集与内置 Mock 走查指南**：三项目六团队全景数据、三层 RBAC 演示账号、L2 资产与审批样例、内置 3 套 Mock 及 10 步走查路线 |
 
 ---
 

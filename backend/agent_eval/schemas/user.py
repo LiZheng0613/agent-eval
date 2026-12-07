@@ -36,6 +36,14 @@ class UserOut(BaseModel):
     project_count: int = 0
 
 
+class UserOptionOut(BaseModel):
+    """责任人 / 负责人模糊搜索候选（仅暴露身份展示字段，不含邮箱与手机号）。"""
+
+    id: int
+    username: str
+    display_name: str
+
+
 class DomainMembership(BaseModel):
     domain_id: int
     domain_code: str

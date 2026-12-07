@@ -304,7 +304,7 @@ async function saveDomainRoles(): Promise<void> {
       domainAssignments.value,
     )
     selected.value = { ...selected.value, ...updated }
-    toast.success('多业务域角色已保存：升权即时生效，降权 / 移除会话与相关令牌立即失效')
+    toast.success('项目角色已保存：升权即时生效，降权 / 移除会话与相关令牌立即失效')
     await loadUsers()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -540,7 +540,7 @@ onBeforeUnmount(() => {
             </th>
             <th class="th">用户</th>
             <th class="th">角色</th>
-            <th class="th max-xl:hidden">领域 / 项目</th>
+            <th class="th max-xl:hidden">项目 / 团队</th>
             <th class="th">状态</th>
             <th class="th max-lg:hidden">最近登录</th>
             <th class="th max-xl:hidden">创建时间</th>
@@ -711,8 +711,8 @@ onBeforeUnmount(() => {
 
             <div class="flex gap-1.5 px-4 pt-3">
               <template v-if="selected.status === 'PENDING' && canPlatform('user:write')">
-                <button class="btn btn-xs btn-primary" :disabled="saving" @click="approveRegistration">批准注册</button>
-                <button class="btn btn-xs text-rose-600 border-rose-200" :disabled="saving" @click="rejectRegistration">拒绝注册</button>
+                <button class="btn btn-xs btn-primary" :disabled="saving" @click="approveRegistration">通过</button>
+                <button class="btn btn-xs text-rose-600 border-rose-200" :disabled="saving" @click="rejectRegistration">拒绝</button>
               </template>
               <button v-if="canPlatform('user:reset_password')" class="btn btn-xs" :disabled="saving" @click="resetPassword">重置密码</button>
               <button v-if="selected.status === 'LOCKED' && canPlatform('user:write')" class="btn btn-xs" :disabled="saving" @click="unlock">解锁</button>
@@ -723,7 +723,7 @@ onBeforeUnmount(() => {
                 :disabled="saving"
                 @click="setStatus(selected.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE')"
               >
-                {{ selected.status === 'ACTIVE' ? '禁用账号' : '启用账号' }}
+                {{ selected.status === 'ACTIVE' ? '禁用' : '启用' }}
               </button>
             </div>
 
@@ -761,10 +761,10 @@ onBeforeUnmount(() => {
 
             <div class="border-t border-line-soft px-4 py-3">
               <div class="mb-1.5 flex items-center justify-between">
-                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">负责的业务域（多领域主管一键提拔）</p>
-                <button v-if="canPlatform('domain:manage')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveDomainRoles">保存领域角色</button>
+                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">负责的项目</p>
+                <button v-if="canPlatform('domain:manage')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveDomainRoles">保存项目角色</button>
               </div>
-              <div v-if="!canPlatform('domain:manage')" class="text-[9px] text-slate-400">仅具备「全局领域治理」权限的管理员可批量编辑。</div>
+              <div v-if="!canPlatform('domain:manage')" class="text-[9px] text-slate-400">仅具备「全局项目管理」权限的管理员可批量编辑。</div>
               <div class="space-y-0.5">
                 <div v-for="domain in domainDirectory" :key="domain.id" class="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-canvas">
                   <label class="flex flex-1 cursor-pointer items-center gap-2">
@@ -792,8 +792,8 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="border-t border-line-soft px-4 py-3">
-              <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">直属项目归属</p>
-              <div v-if="!selected.projects?.length" class="text-[9px] text-slate-400">无直属项目（可能通过业务域角色派生访问）</div>
+              <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">直属团队归属</p>
+              <div v-if="!selected.projects?.length" class="text-[9px] text-slate-400">无直属团队（可能通过项目角色自动继承访问）</div>
               <div v-else class="flex flex-wrap gap-1">
                 <span v-for="item in selected.projects" :key="item.project_id" class="rounded-md border border-line bg-slate-50 px-2 py-1 text-[8.5px] text-slate-600">
                   {{ item.project_name }} · {{ item.stage }} · {{ item.role_name }}
@@ -814,14 +814,14 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="mx-4 mb-3 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[9px] leading-relaxed text-amber-800">
-调整平台角色、多业务域角色或禁用账号后，该用户现有登录会话立即失效；降权 / 移除会同步吊销失去资格项目的令牌。
+调整平台角色、项目角色或禁用账号后，该用户现有登录会话立即失效；降权 / 移除会同步吊销失去资格团队的令牌。
             </div>
           </div>
 
           <div class="flex justify-end gap-1.5 border-t border-line-soft bg-[#fcfcfd] px-4 py-2.5">
             <button class="btn btn-xs btn-ghost" @click="closeDrawer">取消</button>
             <button v-if="createMode" class="btn btn-xs btn-primary" :disabled="saving" @click="saveCreate">创建用户</button>
-            <button v-else-if="canPlatform('role:assign')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存变更</button>
+            <button v-else-if="canPlatform('role:assign')" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存平台角色</button>
           </div>
         </aside>
       </div>

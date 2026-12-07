@@ -55,6 +55,46 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "dedupe_hash",
 )
 
+#: 跨阶段流转时的阶段本地字段：CREATE 时重置（environment_id 另走同 code 重映射），UPDATE 时保留目标值
+STAGE_LOCAL_FIELDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "review_status",
+        "reviewed_by",
+        "dataset_version",
+        "owner",
+        "snapshot_id",
+        "dedupe_hash",
+        "environment_id",
+        "code",
+    }
+)
+
+#: 变更后会导致既有 APPROVED 评审结论失效的业务语义 / 契约字段
+REVIEW_INVALIDATING_FIELDS: frozenset[str] = frozenset(
+    {
+        "grading_mode",
+        "input_type",
+        "as_of",
+        "query",
+        "expected_answer",
+        "expected_rules",
+        "turns",
+        "session_expected",
+        "user_goal",
+        "initial_query",
+        "max_turns",
+        "answer_envelope",
+        "response_contract",
+        "plan_spec",
+    }
+)
+
+
+def review_invalidated(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """判断快照在契约/内容层面是否发生实质变更，用于自动退回待评审。"""
+    return any(before.get(field) != after.get(field) for field in REVIEW_INVALIDATING_FIELDS)
+
 FIELD_LABELS: dict[str, str] = {
     "code": "用例编号",
     "name": "用例名称",

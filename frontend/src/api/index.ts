@@ -14,9 +14,8 @@ import type {
   CaseFreezePayload,
   CaseAIDraftRequest,
   CaseAIDraftResponse,
+  CaseFlowSubmitResult,
   CasePayload,
-  CasePromotion,
-  CasePromotionDetail,
   CaseReviewPayload,
   CaseTier,
   CaseRetryResult,
@@ -72,8 +71,6 @@ import type {
   Page,
   Permission,
   ProbeResult,
-  PromotionList,
-  PromotionEvidenceTrace,
   PromptDomainCandidate,
   PromptListItem,
   PromptTemplate,
@@ -135,8 +132,27 @@ export interface CaseImportResult {
   case_ids: number[]
 }
 
+export interface CaseBatchDeleteQuery {
+  ids?: number[]
+  case_type?: string
+  status?: string
+  tag?: string
+  environment_id?: number
+  grading_mode?: string
+  review_status?: string
+  owner?: string
+  keyword?: string
+}
+
 export interface CaseBatchDeleteResult {
   deleted: number
+  missing: number[]
+  message: string
+}
+
+export interface TaskBatchDeleteResult {
+  deleted: number
+  skipped: Array<{ task_id: number; reason: string }>
   missing: number[]
   message: string
 }
@@ -422,8 +438,8 @@ export const api = {
     update: (id: number, payload: Partial<CasePayload>) =>
       http.put<TestCase>(`/cases/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/cases/${id}`),
-    batchDelete: (ids: number[]) =>
-      http.post<CaseBatchDeleteResult>('/cases/batch-delete', { ids }),
+    batchDelete: (payload: CaseBatchDeleteQuery) =>
+      http.post<CaseBatchDeleteResult>('/cases/batch-delete', payload),
     revisions: (id: number, includeSnapshot = false) =>
       http.get<CaseRevision[]>(`/cases/${id}/revisions`, { include_snapshot: includeSnapshot }),
     revisionDiff: (id: number, fromVersion: number, toVersion: number) =>
@@ -506,106 +522,49 @@ export const api = {
       http.get<UpstreamUpdateItem[]>('/case-flow/upstream-updates'),
     upstreamDiff: (caseId: number) =>
       http.get<UpstreamDiffResult>(`/case-flow/cases/${caseId}/upstream-diff`),
-    ignoreUpstream: (caseId: number) =>
+    ignoreUpstream: (caseId: number, reason?: string | null) =>
       http.post<{ dev_case_id: number; ignored_upstream_version: number }>(
         `/case-flow/cases/${caseId}/ignore-upstream`,
-      ),
-    syncUpstream: (caseId: number) =>
-      http.post<Record<string, unknown>>(
-        `/case-flow/cases/${caseId}/sync-upstream`,
+        reason?.trim() ? { reason: reason.trim() } : {},
       ),
     submitPromotions: async (payload: {
       source_case_ids: number[]
       note?: string | null
       attached_trace_uid?: string | null
     }) => {
-      const data = await http.post<{ created: unknown[] }>('/approvals', {
+      const data = await http.post<{ created: CaseFlowSubmitResult[] }>('/approvals', {
         kind: 'CASE_PROMOTION',
         case_ids: payload.source_case_ids,
         note: payload.note,
         attached_trace_uid: payload.attached_trace_uid,
       })
-      return (data.created ?? []) as unknown as CasePromotion[]
+      return data.created ?? []
     },
     submitTransfer: async (payload: {
       source_case_ids: number[]
       note?: string | null
       attached_trace_uid?: string | null
     }) => {
-      const data = await http.post<{ created: unknown[] }>('/approvals', {
+      const data = await http.post<{ created: CaseFlowSubmitResult[] }>('/approvals', {
         kind: 'CASE_TRANSFER',
         case_ids: payload.source_case_ids,
         note: payload.note,
         attached_trace_uid: payload.attached_trace_uid,
       })
-      return (data.created ?? []) as unknown as CasePromotion[]
+      return data.created ?? []
     },
     transferCandidate: async (
       candidateId: number,
       payload?: { note?: string | null; attached_trace_uid?: string | null },
     ) => {
-      const data = await http.post<{ created: unknown[] }>('/approvals', {
+      const data = await http.post<{ created: CaseFlowSubmitResult[] }>('/approvals', {
         kind: 'CASE_TRANSFER',
         candidate_id: candidateId,
         note: payload?.note,
         attached_trace_uid: payload?.attached_trace_uid,
       })
-      return (data.created?.[0] ?? {}) as unknown as CasePromotion
+      return data.created?.[0] ?? null
     },
-    promotions: async (
-      query?: {
-        status?: string
-        direction?: 'submitted' | 'review' | 'DEV_TO_QA' | 'QA_TO_DEV'
-        box?: 'incoming' | 'outgoing' | 'all'
-        page?: number
-        page_size?: number
-      },
-      signal?: AbortSignal,
-    ) => {
-      const data = await http.get<{
-        items: unknown[]
-        total: number
-        page: number
-        page_size: number
-      }>(
-        '/approvals',
-        {
-          box: query?.box === 'outgoing' ? 'outgoing' : 'incoming',
-          category: 'CASE',
-          status: query?.status,
-          page: query?.page,
-          page_size: query?.page_size,
-        },
-        signal,
-      )
-      return {
-        items: (data.items ?? []) as unknown as CasePromotion[],
-        total: data.total,
-        page: data.page,
-        page_size: data.page_size,
-      } as PromotionList
-    },
-    promotion: (id: number) =>
-      http.get<CasePromotionDetail>(`/approvals/${id}`).then(
-        (row) => row as unknown as CasePromotionDetail,
-      ),
-    promotionEvidenceTrace: (id: number) =>
-      http.get<PromotionEvidenceTrace>(`/approvals/${id}/evidence-trace`),
-    withdraw: (id: number) =>
-      http.post<CasePromotion>(`/approvals/${id}/withdraw`, {}) as unknown as Promise<CasePromotion>,
-    approve: (id: number, comment?: string | null, preserve_golden = false) =>
-      http.post<CasePromotion>(`/approvals/${id}/approve`, {
-        comment,
-        preserve_golden,
-      }) as unknown as Promise<CasePromotion>,
-    requestChanges: (id: number, comment: string) =>
-      http.post<CasePromotion>(`/approvals/${id}/request-changes`, {
-        comment,
-      }) as unknown as Promise<CasePromotion>,
-    reject: (id: number, comment?: string | null) =>
-      http.post<CasePromotion>(`/approvals/${id}/reject`, {
-        comment: comment ?? '',
-      }) as unknown as Promise<CasePromotion>,
   },
 
   // ---------------------------------------------------------------- 批量任务
@@ -622,6 +581,9 @@ export const api = {
     get: (id: number, signal?: AbortSignal) => http.get<BatchTask>(`/tasks/${id}`, undefined, signal),
     /** 删除任务及其执行明细（执行中需先终止）。 */
     remove: (id: number) => http.delete<MessageResponse>(`/tasks/${id}`),
+    /** 批量删除任务；执行中/等待启动的任务会跳过并返回原因。 */
+    batchDelete: (ids: number[]) =>
+      http.post<TaskBatchDeleteResult>('/tasks/batch-delete', { ids }),
     create: (payload: {
       name: string
       description?: string | null
@@ -687,6 +649,8 @@ export const api = {
       query?: {
         status?: string
         keyword?: string
+        owner?: string
+        mark_status?: 'MARKED' | 'UNMARKED'
         min_score?: number
         max_score?: number
         sort?: 'score_desc' | 'score_asc' | 'latency_desc' | 'latency_asc'

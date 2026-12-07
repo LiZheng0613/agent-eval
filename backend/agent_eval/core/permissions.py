@@ -207,22 +207,22 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
     _p(PermissionCode.MAINTENANCE_READ, "查看数据治理", "maintenance", "read", "查看库容、保留策略与清理记录", 1500),
     _p(PermissionCode.MAINTENANCE_WRITE, "执行数据清理", "maintenance", "write", "预览或执行数据清理", 1501),
-    _p(PermissionCode.PROJECT_READ, "查看项目", "project", "read", "查看所属项目与项目内资源", 1600),
-    _p(PermissionCode.PROJECT_MANAGE, "管理项目", "project", "manage", "修改项目配额、留存与启停", 1601),
+    _p(PermissionCode.PROJECT_READ, "查看团队", "project", "read", "查看所属团队与团队内资源", 1600),
+    _p(PermissionCode.PROJECT_MANAGE, "管理团队", "project", "manage", "修改团队配额、留存与启停", 1601),
     _p(
         PermissionCode.PROJECT_MEMBERS_MANAGE,
-        "管理项目成员",
+        "管理团队成员",
         "project",
         "members:manage",
-        "增删项目成员与项目角色",
+        "增删团队成员与团队角色",
         1602,
     ),
     _p(
         PermissionCode.PROJECT_TOKENS_MANAGE,
-        "管理项目令牌",
+        "管理团队令牌",
         "project",
         "tokens:manage",
-        "签发与吊销项目全员 API Token",
+        "签发与吊销团队全员 API Token",
         1603,
     ),
     _p(
@@ -230,7 +230,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "签发本人令牌",
         "project",
         "tokens:self",
-        "签发与吊销本人单项目 / 个人多项目 API Token",
+        "签发与吊销本人单团队 / 个人多团队 API Token",
         1604,
     ),
     _p(
@@ -241,13 +241,13 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "创建/修改 QA 共享基准环境",
         1605,
     ),
-    _p(PermissionCode.CASE_FLOW_PULL, "拉取测试用例", "case_flow", "pull", "从同域 QA 拉取用例子集", 1606),
+    _p(PermissionCode.CASE_FLOW_PULL, "拉取测试用例", "case_flow", "pull", "从同项目 QA 团队拉取用例子集", 1606),
     _p(
         PermissionCode.CASE_FLOW_PROMOTE_SUBMIT,
         "提交用例晋级",
         "case_flow",
         "promote_submit",
-        "向同域 QA 提交用例晋级",
+        "向同项目 QA 团队提交用例晋级",
         1607,
     ),
     _p(
@@ -263,7 +263,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         "标记黄金用例",
         "case",
         "tier_golden",
-        "在 QA 空间标记/取消黄金用例",
+        "在 QA 团队空间标记/取消黄金用例",
         1609,
     ),
     _p(
@@ -287,10 +287,10 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     # ---- ARCH-001 §3.1 平台级新增 ----
     _p(
         PermissionCode.DOMAIN_MANAGE,
-        "全局领域治理",
+        "全局项目管理",
         "domain",
         "manage",
-        "全平台业务域管理、审批新业务域注册申请、跨用户一键分配多领域角色",
+        "全平台项目管理、审批新项目注册申请、跨用户一键分配多项目角色",
         1700,
         SCOPE_PLATFORM,
     ),
@@ -315,37 +315,37 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     # ---- ARCH-001 §3.1 业务域级 ----
     _p(
         PermissionCode.DOMAIN_READ,
-        "查看所属业务域",
+        "查看所属项目",
         "domain",
         "read",
-        "查看所负责业务域的元信息、成员与项目",
+        "查看所负责项目的元信息、成员与团队",
         1800,
         SCOPE_DOMAIN,
     ),
     _p(
         PermissionCode.DOMAIN_MEMBERS_MANAGE,
-        "管理域成员",
+        "管理项目成员",
         "domain",
         "members:manage",
-        "管理本域成员、审批入组/晋升申请、签发域邀请码",
+        "管理本项目成员、审批入组/晋升申请、签发项目邀请码",
         1801,
         SCOPE_DOMAIN,
     ),
     _p(
         PermissionCode.DOMAIN_PROJECTS_MANAGE,
-        "管理域项目",
+        "管理项目团队",
         "domain",
         "projects:manage",
-        "调整本域 DEV/QA 项目配置",
+        "调整本项目 DEV/QA 团队配置",
         1802,
         SCOPE_DOMAIN,
     ),
     _p(
         PermissionCode.DOMAIN_ASSET_WRITE,
-        "维护域共享资产",
+        "维护项目共享资产",
         "domain",
         "asset_write",
-        "维护本域 L2 共享资产（Prompt / 口径 / 模型 / 数据源 / 能力）",
+        "维护本项目 L2 共享资产（Prompt / 口径 / 模型 / 数据源 / 能力 / Telemetry）",
         1803,
         SCOPE_DOMAIN,
     ),
@@ -383,7 +383,7 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="PLATFORM_AUDITOR",
         name="平台审计员",
-        description="只读查看全平台审计日志、账号与角色、Worker 池与平台运维观测",
+        description="只读查看全平台审计日志、账号与角色、Worker 池与平台运维观测，并支持个人通知订阅",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(
@@ -394,13 +394,14 @@ _BUILTIN_ROLES: tuple[BuiltinRole, ...] = (
                 PermissionCode.OPS_WORKERS_READ.value,
                 PermissionCode.OPS_PLATFORM_READ.value,
                 PermissionCode.NOTIFICATION_READ.value,
+                PermissionCode.NOTIFICATION_SUBSCRIBE_SELF.value,
             }
         ),
     ),
     BuiltinRole(
         code="PLATFORM_MEMBER",
         name="普通平台成员",
-        description="新建账号默认角色；内置锁定为空权限底座，业务权限完全来源于领域/项目成员角色",
+        description="新建账号默认角色；内置锁定为空权限底座，业务权限完全来源于项目/团队成员角色",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(
@@ -489,8 +490,8 @@ _PROJECT_OWNER_PERMS = _PROJECT_MAINTAINER_PERMS | frozenset(
 _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="PROJECT_OWNER",
-        name="项目负责人",
-        description="项目全部权限，含成员、令牌与项目配置管理",
+        name="团队负责人",
+        description="团队全部权限，含成员、令牌与团队配置管理",
         data_scope="ALL",
         is_system=True,
         permissions=_PROJECT_OWNER_PERMS,
@@ -498,7 +499,7 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="PROJECT_MAINTAINER",
-        name="项目维护者",
+        name="团队维护者",
         description="业务与环境管理、晋级审核与黄金用例维护",
         data_scope="ALL",
         is_system=True,
@@ -507,7 +508,7 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="PROJECT_RUNNER",
-        name="项目执行者",
+        name="团队执行者",
         description="用例/环境/任务/执行读写运行与晋级提交，仅可签发本人令牌",
         data_scope="ALL",
         is_system=True,
@@ -516,8 +517,8 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="PROJECT_VIEWER",
-        name="项目观察者",
-        description="项目内全量只读",
+        name="团队观察者",
+        description="团队内全量只读",
         data_scope="ALL",
         is_system=True,
         permissions=_PROJECT_READ_PERMS,
@@ -528,8 +529,8 @@ _PROJECT_ROLES: tuple[BuiltinRole, ...] = (
 _DOMAIN_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="DOMAIN_OWNER",
-        name="领域负责人",
-        description="所辖业务域治理：成员、项目、共享资产；DEV/QA 均派生为项目负责人",
+        name="项目负责人",
+        description="所辖项目治理：成员、下属团队、共享资产；DEV/QA 均派生为团队负责人",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(
@@ -547,7 +548,7 @@ _DOMAIN_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="DOMAIN_QA_LEAD",
         name="测试主管",
-        description="所辖多域 QA 全权 + 域共享标准维护 + DEV 只读观测",
+        description="所辖项目 QA 团队负责人 + 项目共享资产维护 + DEV 团队只读观测",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset(
@@ -563,7 +564,7 @@ _DOMAIN_ROLES: tuple[BuiltinRole, ...] = (
     BuiltinRole(
         code="DOMAIN_DEV_LEAD",
         name="开发主管",
-        description="所辖多域 DEV 全权 + QA 回归报告只读观测",
+        description="所辖项目 DEV 团队负责人 + QA 团队只读观测",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset({PermissionCode.DOMAIN_READ.value}),
@@ -573,8 +574,8 @@ _DOMAIN_ROLES: tuple[BuiltinRole, ...] = (
     ),
     BuiltinRole(
         code="DOMAIN_VIEWER",
-        name="领域观察者",
-        description="跨关注领域只读看数",
+        name="项目观察者",
+        description="跨关注项目只读看数",
         data_scope="ALL",
         is_system=True,
         permissions=frozenset({PermissionCode.DOMAIN_READ.value}),

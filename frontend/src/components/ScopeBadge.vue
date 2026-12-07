@@ -9,9 +9,9 @@ const meta = computed(() => {
     case 'PLATFORM':
       return { label: '平台共享', cls: 'bg-amber-50 text-amber-700 ring-amber-200' }
     case 'DOMAIN':
-      return { label: '业务域共享', cls: 'bg-indigo-50 text-indigo-700 ring-indigo-200' }
+      return { label: '项目共享', cls: 'bg-indigo-50 text-indigo-700 ring-indigo-200' }
     default:
-      return { label: '仅本阶段', cls: 'bg-slate-100 text-slate-600 ring-slate-200' }
+      return { label: '仅本团队', cls: 'bg-slate-100 text-slate-600 ring-slate-200' }
   }
 })
 </script>

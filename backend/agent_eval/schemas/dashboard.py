@@ -72,7 +72,7 @@ class ExecutionSummary(BaseModel):
 
 
 class OwnerAnalysisBucket(BaseModel):
-    """单个用例责任人的分析完成情况。"""
+    """单个用例责任人的失败用例分析完成情况。"""
 
     owner: str
     total: int
@@ -81,8 +81,16 @@ class OwnerAnalysisBucket(BaseModel):
     analyzed_rate: float | None
 
 
+class IssueDistributionBucket(BaseModel):
+    """已分析失败用例的问题归属分布。"""
+
+    issue_type: str
+    count: int
+    rate: float | None
+
+
 class TaskAnalysisProgress(BaseModel):
-    """单个批量任务的责任人分析进度（按已执行用例去重）。"""
+    """单个批量任务的失败用例分析进度（按最新执行去重）。"""
 
     task_id: int
     total: int
@@ -90,10 +98,11 @@ class TaskAnalysisProgress(BaseModel):
     pending: int
     analyzed_rate: float | None
     owners: list[OwnerAnalysisBucket]
+    issues: list[IssueDistributionBucket]
 
 
 class ProjectOwnerAnalysisProgress(BaseModel):
-    """项目大盘跨批次的责任人分析进度。"""
+    """项目大盘跨批次的失败用例分析进度。"""
 
     days: int
     total: int
@@ -101,6 +110,7 @@ class ProjectOwnerAnalysisProgress(BaseModel):
     pending: int
     analyzed_rate: float | None
     owners: list[OwnerAnalysisBucket]
+    issues: list[IssueDistributionBucket]
 
 
 class ExecutionEnvironmentMetric(BaseModel):

@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import ActionMenu from '../../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../../components/ActionMenu.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import PaginationBar from '../../components/PaginationBar.vue'
+import AnalysisProgressPanel from './AnalysisProgressPanel.vue'
 import RollingNumber from '../../components/RollingNumber.vue'
 import MetricValue from '../../components/MetricValue.vue'
 import SwapText from '../../components/SwapText.vue'
@@ -46,6 +45,7 @@ const props = withDefaults(
     latestPerCase?: boolean
     executionStatus?: string
     executionKeyword?: string
+    executionMarkStatus?: string
     executionMinScore?: number | null
     executionMaxScore?: number | null
     executionSort?: ExecutionSort
@@ -53,7 +53,7 @@ const props = withDefaults(
     retryCandidates?: TaskRetryCandidates | null
     analysisProgress?: TaskAnalysisProgress | null
   }>(),
-  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMinScore: null, executionMaxScore: null, executionSort: '', exporting: false, retryCandidates: null, analysisProgress: null },
+  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', exporting: false, retryCandidates: null, analysisProgress: null },
 )
 
 const emit = defineEmits<{
@@ -69,8 +69,6 @@ const emit = defineEmits<{
   (e: 'open-case', caseId: number): void
   (e: 'retry-case', caseId: number): void
   (e: 'retry-cases', caseIds: number[]): void
-  (e: 'mark-analyzed', executionId: number): void
-  (e: 'clear-analyzed', executionId: number): void
   (e: 'page-change', page: number): void
   (e: 'page-size-change', size: number): void
   (e: 'mode-change', latestPerCase: boolean): void
@@ -79,6 +77,7 @@ const emit = defineEmits<{
     filters: {
       status: string
       keyword: string
+      markStatus: string
       minScore: number | null
       maxScore: number | null
       sort: ExecutionSort
@@ -267,6 +266,12 @@ const SINGLE_RETRYABLE_STATUSES = new Set([
 const taskRunning = computed(
   () => Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
 )
+const ANALYSIS_TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'ABORTED'])
+const showAnalysisProgress = computed(
+  () =>
+    Boolean(props.analysisProgress) &&
+    ANALYSIS_TERMINAL_STATUSES.has(props.task?.status ?? ''),
+)
 // 单用例重试会让任务短暂回到 RUNNING，但此时其他用例仍可继续提交重试；
 // 只有整批执行期间才应隐藏所有重试入口。
 const retryingCaseIds = computed(() => new Set(props.task?.retrying_cases ?? []))
@@ -294,48 +299,8 @@ function isAnalyzed(item: CaseExecutionItem): boolean {
 }
 
 function analysisBadgeTitle(item: CaseExecutionItem): string {
-  if (!isAnalyzed(item)) return '尚未分析，可快捷标记为已分析'
+  if (!isAnalyzed(item)) return '尚未分析'
   return item.manual_root_cause || item.manual_issue_type || '已完成分析标记'
-}
-
-function executionMenuItems(item: CaseExecutionItem): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
-  if (canInProject('execution:annotate')) {
-    if (isAnalyzed(item)) {
-      items.push({
-        key: 'clear-analyzed',
-        label: '撤销分析标记',
-        title: '清除该执行记录的人工标记，分析进度会同步回退',
-        onSelect: () => emit('clear-analyzed', item.id),
-      })
-    } else {
-      items.push({
-        key: 'mark-analyzed',
-        label: '标记已分析',
-        title: '快捷标记该执行结果已完成分析（写入一条标记说明）',
-        onSelect: () => emit('mark-analyzed', item.id),
-      })
-    }
-  }
-  if (canInProject('execution:retry')) {
-    if (isCaseRetrying(item)) {
-      items.push({
-        key: 'retry',
-        label: '重试中',
-        disabled: true,
-        title: '该用例正在重试，完成后可再次提交',
-        onSelect: () => undefined,
-      })
-    } else if (canRetryCase(item)) {
-      items.push({
-        key: 'retry',
-        label: '重试',
-        title: '在当前批次内重跑该用例，作为最新一次执行结果',
-        onSelect: () => emit('retry-case', item.case_id as number),
-      })
-    }
-  }
-  return items
 }
 
 // 批量勾选重试：仅在「用例最新」视图开放，整批执行期间不可选，
@@ -605,6 +570,7 @@ const statusFilterOptions = computed(() =>
 
 const filterStatus = ref(props.executionStatus)
 const filterKeyword = ref(props.executionKeyword)
+const filterMarkStatus = ref(props.executionMarkStatus)
 
 type ScorePreset = '' | 'gte90' | 'gte60' | '80-89' | '60-79' | 'lt60' | 'custom'
 
@@ -640,6 +606,7 @@ const hasFilter = computed(
   () =>
     Boolean(filterStatus.value) ||
     hasKeyword(filterKeyword.value) ||
+    Boolean(filterMarkStatus.value) ||
     hasScoreInput(filterMinScore.value) ||
     hasScoreInput(filterMaxScore.value) ||
     Boolean(filterSort.value),
@@ -658,6 +625,13 @@ watch(
   () => props.executionKeyword,
   (value) => {
     filterKeyword.value = value
+  },
+)
+
+watch(
+  () => props.executionMarkStatus,
+  (value) => {
+    filterMarkStatus.value = value
   },
 )
 
@@ -701,6 +675,7 @@ function emitFilters(): void {
   emit('filter-change', {
     status: filterStatus.value,
     keyword: filterKeyword.value.trim(),
+    markStatus: filterMarkStatus.value,
     minScore: parseScore(filterMinScore.value),
     maxScore: parseScore(filterMaxScore.value),
     sort: filterSort.value,
@@ -763,6 +738,7 @@ function onCustomScoreInput(): void {
 function resetFilters(): void {
   filterStatus.value = ''
   filterKeyword.value = ''
+  filterMarkStatus.value = ''
   filterMinScore.value = ''
   filterMaxScore.value = ''
   filterScorePreset.value = ''
@@ -1048,67 +1024,8 @@ onBeforeUnmount(clearFilterTimer)
         </div>
       </div>
 
-      <div v-if="analysisProgress" class="border-b border-slate-200 px-5 py-4">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="min-w-0">
-            <h3 class="panel-title">责任人分析进度</h3>
-            <p class="mt-0.5 text-[11px] text-slate-500">
-              已分析 {{ analysisProgress.analyzed }} / {{ analysisProgress.total }} 条执行用例 ·
-              待分析 {{ analysisProgress.pending }} 条；按用例责任人汇总，同用例只取最新一次执行。
-            </p>
-          </div>
-          <div class="text-right">
-            <p class="text-xl font-semibold tabular-nums text-slate-900">
-              {{ formatPercent(analysisProgress.analyzed_rate, 1) }}
-            </p>
-            <p class="text-[10px] uppercase tracking-wider text-slate-500">分析完成度</p>
-          </div>
-        </div>
-        <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
-          <div
-            class="h-full rounded-full bg-emerald-500 transition-[width] duration-300 ease-out"
-            :style="{
-              width: `${Math.min(100, Math.max(0, analysisProgress.analyzed_rate ?? 0))}%`,
-            }"
-          />
-        </div>
-        <div
-          v-if="analysisProgress.owners.length"
-          class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
-        >
-          <div
-            v-for="bucket in analysisProgress.owners"
-            :key="bucket.owner"
-            class="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="min-w-0 truncate text-xs font-medium text-slate-800" :title="bucket.owner">
-                {{ bucket.owner }}
-              </span>
-              <span class="flex-none text-[11px] tabular-nums text-slate-600">
-                {{ bucket.analyzed }}/{{ bucket.total }}
-              </span>
-            </div>
-            <div class="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-200/80">
-              <div
-                class="h-full rounded-full transition-[width] duration-300 ease-out"
-                :class="bucket.pending ? 'bg-amber-500' : 'bg-emerald-500'"
-                :style="{
-                  width: `${Math.min(100, Math.max(0, bucket.analyzed_rate ?? 0))}%`,
-                }"
-              />
-            </div>
-            <p class="mt-1 text-[10px] text-slate-500">
-              <span :class="bucket.pending ? 'text-amber-700' : 'text-emerald-700'">
-                {{ bucket.pending ? `待分析 ${bucket.pending} 条` : '已全部完成' }}
-              </span>
-              · 完成度 {{ formatPercent(bucket.analyzed_rate, 1) }}
-            </p>
-          </div>
-        </div>
-        <p v-else class="mt-3 text-[11px] text-slate-500">
-          本批次还没有可统计的执行结果。
-        </p>
+      <div v-if="showAnalysisProgress" class="border-b border-slate-200 px-5 py-3">
+        <AnalysisProgressPanel :progress="analysisProgress" />
       </div>
 
       <div>
@@ -1160,7 +1077,7 @@ onBeforeUnmount(clearFilterTimer)
               </option>
             </select>
           </div>
-          <div class="w-64">
+          <div class="w-72">
             <label class="label">用例搜索</label>
             <div class="relative">
               <svg
@@ -1178,11 +1095,20 @@ onBeforeUnmount(clearFilterTimer)
                 v-model="filterKeyword"
                 class="input !py-1.5 !pl-9 text-xs"
                 type="search"
-                placeholder="搜索用例编号 / 名称，输入即筛（分号分隔多词）"
+                placeholder="搜索编号 / 名称 / 描述 / 标签 / 负责人（分号分隔多词）"
                 @input="scheduleFilters"
                 @keyup.enter="emitFilters"
               />
             </div>
+          </div>
+          <div class="w-32">
+            <label class="label">标记状态</label>
+            <select v-model="filterMarkStatus" class="input !py-1.5 text-xs" @change="emitFilters">
+              <SelectButton />
+              <option value="">全部</option>
+              <option value="MARKED">已标记</option>
+              <option value="UNMARKED">未标记</option>
+            </select>
           </div>
           <div class="flex items-end gap-1.5">
             <div class="w-36">
@@ -1315,16 +1241,7 @@ onBeforeUnmount(clearFilterTimer)
               <th class="th">用例</th>
               <th class="th">责任人</th>
               <th class="th">分析</th>
-              <th class="th">
-                状态
-                <span
-                  v-if="!executionSort"
-                  class="ml-1 rounded-sm bg-indigo-50 px-1 py-0.5 text-[9px] font-medium normal-case tracking-normal text-indigo-600"
-                  title="默认按执行中优先排序：运行中/等待中在前，已完成在后"
-                >
-                  执行中优先
-                </span>
-              </th>
+              <th class="th">状态</th>
               <th class="th">
                 <button
                   class="inline-flex items-center gap-1 transition"
@@ -1429,15 +1346,6 @@ onBeforeUnmount(clearFilterTimer)
                 >
                   已分析
                 </span>
-                <button
-                  v-else-if="canInProject('execution:annotate')"
-                  type="button"
-                  class="inline-flex rounded-sm border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-500 transition hover:border-indigo-200 hover:text-indigo-600"
-                  title="快捷标记该执行结果已完成分析"
-                  @click.stop="emit('mark-analyzed', item.id)"
-                >
-                  待分析
-                </button>
                 <span v-else class="text-[10px] text-slate-400">待分析</span>
               </td>
               <td class="td"><StatusPill :status="item.status" size="sm" /></td>
@@ -1465,7 +1373,23 @@ onBeforeUnmount(clearFilterTimer)
                 <SwapText :text="formatDateTime(item.started_at)" />
               </td>
               <td class="td text-right" @click.stop>
-                <ActionMenu :items="executionMenuItems(item)" />
+                <span
+                  v-if="isCaseRetrying(item)"
+                  class="text-[10px] text-slate-400"
+                  title="该用例正在重试，完成后可再次提交"
+                >
+                  重试中
+                </span>
+                <button
+                  v-else-if="canInProject('execution:retry') && canRetryCase(item)"
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  title="在当前批次内重跑该用例，作为最新一次执行结果"
+                  @click.stop="emit('retry-case', item.case_id as number)"
+                >
+                  重试
+                </button>
+                <span v-else class="text-[10px] text-slate-300">—</span>
               </td>
             </tr>
           </TransitionGroup>
@@ -1477,7 +1401,7 @@ onBeforeUnmount(clearFilterTimer)
           :title="hasFilter ? '没有符合筛选条件的执行记录' : '暂无执行记录'"
           :description="
             hasFilter
-              ? '可调整执行状态、得分区间或搜索关键词后重试。'
+              ? '可调整筛选条件后重试。'
               : '任务启动后，每条用例的结果会实时出现在这里。'
           "
         >

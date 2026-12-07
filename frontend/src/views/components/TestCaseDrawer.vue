@@ -2,6 +2,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from '../../api'
 import ScopeBadge from '../../components/ScopeBadge.vue'
+import UserSearchSelect from '../../components/UserSearchSelect.vue'
 import { ENV_RUNTIME_VARS } from '../../utils/templateVariables'
 import type {
   AnswerEnvelope,
@@ -324,9 +325,9 @@ const judgeTemplates = computed(() =>
 const judgeModels = computed(() => props.models.filter((item) => item.role === 'JUDGE'))
 
 const SIM_SCOPE_LABELS: Record<string, string> = {
-  PLATFORM: '全局',
-  DOMAIN: '域共享',
-  STAGE: '本阶段',
+  PLATFORM: '平台共享',
+  DOMAIN: '项目共享',
+  STAGE: '仅本团队',
 }
 function templateScopeLabel(scope?: string | null): string {
   return SIM_SCOPE_LABELS[scope ?? ''] ?? scope ?? '未知'
@@ -4435,10 +4436,9 @@ function openDraftResult(): void {
               <div class="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label class="label">用例负责人</label>
-                  <input
+                  <UserSearchSelect
                     v-model="form.owner"
-                    class="input"
-                    placeholder="如 张三 / qa / 核心业务组"
+                    placeholder="搜索姓名 / 用户名，或输入自定义名称"
                   />
                 </div>
               </div>

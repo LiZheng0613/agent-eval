@@ -88,7 +88,7 @@ async function submitRegister(): Promise<void> {
     return
   }
   if (registerInviteOnly.value && !inviteCode.value.trim()) {
-    localError.value = '当前仅限邀请码注册，请填写项目或领域邀请码'
+    localError.value = '当前仅限邀请码注册，请填写团队或项目邀请码'
     return
   }
   try {
@@ -148,7 +148,7 @@ async function submitRegister(): Promise<void> {
             <span class="h-1.5 w-1.5 rounded-full bg-sky-500" aria-hidden="true" />WebSocket 实时批量执行大盘
           </li>
           <li class="flex items-center gap-2.5 rounded-xl border border-line bg-white px-3 py-2.5 shadow-tile">
-            <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />三层权限 · 领域协作 · 黄金用例盲测
+            <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />三层权限 · 跨团队协作 · 黄金用例盲测
           </li>
         </ul>
       </div>
@@ -235,9 +235,9 @@ async function submitRegister(): Promise<void> {
           <p class="eyebrow mt-5">Sign up · 自助注册</p>
           <h2 class="mt-2 text-xl font-semibold tracking-[-0.02em] text-ink">创建平台账号</h2>
           <p class="mt-1 text-xs text-slate-500">
-            <template v-if="registration?.mode === 'INVITE_ONLY'">当前仅限邀请码注册：请输入项目负责人分享的邀请码。</template>
-            <template v-else-if="registration?.mode === 'APPROVAL'">无邀请码注册的账号需管理员审批后方可登录；携带邀请码可直接激活入组。</template>
-            <template v-else>注册即激活，仅绑定零权限的普通平台成员；可携带邀请码直接加入项目或领域。</template>
+            <template v-if="registration?.mode === 'INVITE_ONLY'">当前仅限邀请码注册：请输入负责人分享的邀请码。</template>
+            <template v-else-if="registration?.mode === 'APPROVAL'">无邀请码注册的账号需管理员审批后方可登录；携带邀请码可直接激活加入。</template>
+            <template v-else>注册即激活，仅绑定普通平台成员；可携带邀请码直接加入团队或项目。</template>
           </p>
 
           <p v-if="registerClosed" class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
@@ -267,7 +267,7 @@ async function submitRegister(): Promise<void> {
                   v-model="inviteCode"
                   class="input font-mono uppercase"
                   :required="registerInviteOnly"
-                  :placeholder="registerInviteOnly ? '请输入项目 / 领域邀请码' : '项目 / 领域邀请码'"
+                  :placeholder="registerInviteOnly ? '请输入团队 / 项目邀请码' : '团队 / 项目邀请码'"
                 />
               </div>
             </div>

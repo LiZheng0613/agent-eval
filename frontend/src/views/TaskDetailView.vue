@@ -52,6 +52,7 @@ const rootId = computed(() => Number(route.params.id))
 const plan = ref<BatchTask | null>(null)
 const task = ref<BatchTask | null>(null)
 const RUNTIME_EDITABLE_STATUSES = new Set(['RUNNING', 'PENDING', 'SCHEDULED'])
+const TERMINAL_TASK_STATUSES = new Set(['COMPLETED', 'FAILED', 'ABORTED'])
 const runtimeConfigTarget = computed<BatchTask | null>(() => {
   const current = task.value
   if (current && RUNTIME_EDITABLE_STATUSES.has(current.status)) return current
@@ -72,6 +73,7 @@ const executionPageSize = ref(
 const latestPerCase = ref(true)
 const executionStatus = ref('')
 const executionKeyword = ref('')
+const executionMarkStatus = ref('')
 const executionMinScore = ref<number | null>(null)
 const executionMaxScore = ref<number | null>(null)
 type ExecutionSort = '' | 'score_desc' | 'score_asc' | 'latency_desc' | 'latency_asc'
@@ -198,6 +200,10 @@ function executionQuery() {
     latest_per_case: latestPerCase.value,
     status: executionStatus.value || undefined,
     keyword: executionKeyword.value.trim() || undefined,
+    mark_status: (executionMarkStatus.value || undefined) as
+      | 'MARKED'
+      | 'UNMARKED'
+      | undefined,
     min_score: executionMinScore.value ?? undefined,
     max_score: executionMaxScore.value ?? undefined,
     sort: executionSort.value || undefined,
@@ -213,8 +219,17 @@ function matchesExecutionFilters(item: CaseExecutionItem): boolean {
   if (executionMaxScore.value !== null) {
     if (score === null || score === undefined || score > executionMaxScore.value) return false
   }
+  const marked = Boolean(item.manual_issue_type || item.manual_root_cause || item.marked_at)
+  if (executionMarkStatus.value === 'MARKED' && !marked) return false
+  if (executionMarkStatus.value === 'UNMARKED' && marked) return false
   if (!executionKeyword.value.trim()) return true
-  return matchesAnyKeyword(executionKeyword.value, [item.case_code, item.case_name])
+  return matchesAnyKeyword(executionKeyword.value, [
+    item.case_code,
+    item.case_name,
+    item.case_description,
+    item.owner,
+    ...(item.case_tags ?? []),
+  ])
 }
 
 function sortExecutions(): void {
@@ -296,24 +311,28 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
 
 async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void> {
   const run = detailLatest.begin()
-  const [detail, taskMetrics, executionPageData, candidates, progress] = await Promise.all([
+  const [detail, taskMetrics, executionPageData, candidates] = await Promise.all([
     // loadRoot 已为普通任务取过详情时直接复用，避免同一 id 请求两次。
     prefetched ?? api.tasks.get(id, run.signal),
     api.tasks.metrics(id),
     api.tasks.executions(id, executionQuery()),
     // 可重试候选仅用于批量勾选；老版本后端没有该接口时不阻塞详情加载。
     api.tasks.retryCandidates(id).catch(() => null),
-    // 分析进度是辅助信息，接口失败不影响任务详情主流程。
-    api.tasks.analysisProgress(id).catch(() => null),
   ])
   if (!run.isLatest()) return
   task.value = detail
   metrics.value = taskMetrics
   executions.value = executionPageData.items
   executionTotal.value = executionPageData.total
-  if (progress) analysisProgress.value = progress
-  lastExecutionLoadAt = Date.now()
   retryCandidates.value = candidates
+  if (TERMINAL_TASK_STATUSES.has(detail.status)) {
+    // 失败用例分析只在终态展示；执行过程中不请求、不渲染。
+    analysisProgress.value = await api.tasks.analysisProgress(id).catch(() => null)
+  } else {
+    analysisProgress.value = null
+  }
+  if (!run.isLatest()) return
+  lastExecutionLoadAt = Date.now()
   patchRun(detail)
   syncLive(detail)
 }
@@ -809,6 +828,7 @@ function scheduleCandidateRefresh(): void {
 }
 
 async function refreshAnalysisProgress(id: number): Promise<void> {
+  if (!TERMINAL_TASK_STATUSES.has(task.value?.status ?? '')) return
   try {
     const data = await api.tasks.analysisProgress(id)
     if (!unmounted && task.value?.id === id) analysisProgress.value = data
@@ -938,6 +958,7 @@ function changeMode(next: boolean): void {
 function applyExecutionFilters(next: {
   status: string
   keyword: string
+  markStatus: string
   minScore: number | null
   maxScore: number | null
   sort: ExecutionSort
@@ -948,6 +969,7 @@ function applyExecutionFilters(next: {
   }
   executionStatus.value = next.status
   executionKeyword.value = next.keyword
+  executionMarkStatus.value = next.markStatus
   executionMinScore.value = next.minScore
   executionMaxScore.value = next.maxScore
   executionSort.value = next.sort
@@ -1118,42 +1140,6 @@ async function retryCase(caseId: number): Promise<void> {
   }
 }
 
-async function markExecutionAnalyzed(executionId: number): Promise<void> {
-  try {
-    const detail = await api.executions.annotate(executionId, {
-      manual_note: '已在批量任务中标记分析完成',
-    })
-    patchExecutionAnnotation(detail)
-    scheduleAnalysisRefresh()
-    toast.success('已标记为已分析')
-  } catch (exc) {
-    reportError(exc)
-  }
-}
-
-async function clearExecutionAnalyzed(executionId: number): Promise<void> {
-  const ok = await confirm({
-    title: '撤销分析标记',
-    message: `确定清除执行 #${executionId} 的人工标记吗？`,
-    detail: '清除后该执行会重新计入「待分析」，问题归属、人工根因与标记说明一并删除；判分结果不受影响。',
-    confirmText: '撤销标记',
-    tone: 'warning',
-  })
-  if (!ok) return
-  try {
-    const detail = await api.executions.annotate(executionId, {
-      manual_issue_type: null,
-      manual_root_cause: null,
-      manual_note: null,
-    })
-    patchExecutionAnnotation(detail)
-    scheduleAnalysisRefresh()
-    toast.success('分析标记已撤销')
-  } catch (exc) {
-    reportError(exc)
-  }
-}
-
 async function exportResults(format: 'xlsx' | 'jsonl' = 'xlsx'): Promise<void> {
   if (!task.value || exporting.value) return
   exporting.value = true
@@ -1298,6 +1284,7 @@ watch(
     latestPerCase.value = true
     executionStatus.value = ''
     executionKeyword.value = ''
+    executionMarkStatus.value = ''
     executionMinScore.value = null
     executionMaxScore.value = null
     executionSort.value = ''
@@ -1351,7 +1338,7 @@ onBeforeUnmount(() => {
           title="运行中调整并发、QPS、重试次数与自检开关"
           @click="openRuntimeConfig"
         >
-          运行态调整
+          调整参数
         </button>
         <button
           v-if="canInProject('task:create')"
@@ -1652,6 +1639,7 @@ onBeforeUnmount(() => {
             :latest-per-case="latestPerCase"
             :execution-status="executionStatus"
             :execution-keyword="executionKeyword"
+            :execution-mark-status="executionMarkStatus"
             :execution-min-score="executionMinScore"
             :execution-max-score="executionMaxScore"
             :execution-sort="executionSort"
@@ -1670,8 +1658,6 @@ onBeforeUnmount(() => {
             @open-case="openCaseDetail"
             @retry-case="retryCase"
             @retry-cases="retryCases"
-            @mark-analyzed="markExecutionAnalyzed"
-            @clear-analyzed="clearExecutionAnalyzed"
             @page-change="changeExecutionPage"
             @page-size-change="changeExecutionPageSize"
             @mode-change="changeMode"
@@ -1713,8 +1699,6 @@ onBeforeUnmount(() => {
         @open-case="openCaseDetail"
         @retry-case="retryCase"
         @retry-cases="retryCases"
-        @mark-analyzed="markExecutionAnalyzed"
-        @clear-analyzed="clearExecutionAnalyzed"
         @page-change="changeExecutionPage"
         @page-size-change="changeExecutionPageSize"
         @mode-change="changeMode"

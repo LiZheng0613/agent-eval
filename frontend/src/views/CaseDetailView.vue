@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import ActionMenu from '../components/ActionMenu.vue'
+import type { ActionMenuItem } from '../components/ActionMenu.vue'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -12,7 +14,9 @@ import CaseRevisionPanel from './components/CaseRevisionPanel.vue'
 import CaseTrendPanel from './components/CaseTrendPanel.vue'
 import RunComparePanel from './components/RunComparePanel.vue'
 import type {
+  ApprovalPendingMapItem,
   CaseExecutionItem,
+  CaseFlowSubmitResult,
   CasePayload,
   CaseRevision,
   CaseTrend,
@@ -39,6 +43,7 @@ import {
   statusLabel,
   truncate,
 } from '../utils/format'
+import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { usePermissions } from '../composables/usePermissions'
@@ -62,6 +67,7 @@ const router = useRouter()
 const toast = useToastStore()
 const { canInProject } = usePermissions()
 const confirm = useConfirm()
+const auth = useAuthStore()
 const workspace = useWorkspaceStore()
 
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
@@ -82,8 +88,16 @@ const canPullUpstream = computed(
 const upstreamDiffOpen = ref(false)
 const upstreamDiffLoading = ref(false)
 const upstreamDiff = ref<UpstreamDiffResult | null>(null)
-const promotionSubmitting = ref(false)
-const transferSubmitting = ref(false)
+const upstreamIgnoreReason = ref('')
+
+const pendingFlow = ref<ApprovalPendingMapItem | null>(null)
+const flowModalOpen = ref(false)
+const flowDirection = ref<'DEV_TO_QA' | 'QA_TO_DEV'>('DEV_TO_QA')
+const flowNote = ref('')
+const flowTraceUid = ref('')
+const flowSubmitting = ref(false)
+const flowResultOpen = ref(false)
+const flowResult = ref<CaseFlowSubmitResult | null>(null)
 
 const caseId = computed(() => Number(route.params.id))
 
@@ -121,8 +135,6 @@ const reviewSubmitting = ref(false)
 const freezeOpen = ref(false)
 const freezeVersion = ref('v1')
 const freezing = ref(false)
-
-const menuRef = ref<HTMLDetailsElement | null>(null)
 
 // 历史执行导出（趋势报表）
 const historyIncludeSandbox = ref(false)
@@ -190,7 +202,7 @@ function canReview(current: TestCase): boolean {
 }
 
 const canFreeze = computed(
-  () => item.value?.grading_mode === 'ANSWER_CONTRACT' && item.value.review_status === 'APPROVED',
+  () => item.value?.review_status === 'APPROVED',
 )
 
 const mustFacts = computed(() => item.value?.answer_envelope?.must ?? [])
@@ -357,6 +369,7 @@ async function openUpstreamDiff(): Promise<void> {
   upstreamDiffOpen.value = true
   upstreamDiffLoading.value = true
   upstreamDiff.value = null
+  upstreamIgnoreReason.value = ''
   try {
     upstreamDiff.value = await api.caseFlow.upstreamDiff(item.value.id)
   } catch (exc) {
@@ -369,66 +382,100 @@ async function openUpstreamDiff(): Promise<void> {
 async function ignoreUpstreamChange(): Promise<void> {
   if (!item.value) return
   try {
-    await api.caseFlow.ignoreUpstream(item.value.id)
+    await api.caseFlow.ignoreUpstream(item.value.id, upstreamIgnoreReason.value)
     toast.success('已标记保留本地调测稿，忽略本次上游版本更新')
     upstreamDiffOpen.value = false
+    upstreamIgnoreReason.value = ''
     await refresh()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
 }
 
-async function submitTransferToDev(): Promise<void> {
+function isFlowEligible(direction: 'DEV_TO_QA' | 'QA_TO_DEV'): boolean {
+  const current = item.value
+  if (!current || pendingFlow.value) return false
+  const st = String(current.status || 'ACTIVE').toUpperCase()
+  return direction === 'DEV_TO_QA' ? st === 'ACTIVE' : st !== 'DISABLED'
+}
+
+function openFlowModal(direction: 'DEV_TO_QA' | 'QA_TO_DEV'): void {
   if (!item.value) return
-  const ok = await confirm({
-    title: '下发用例给开发',
-    message: `将用例 ${item.value.code} 下发至 DEV，等待开发审批合入。`,
-    detail: '开发可在审批中心查看字段 Diff、附加失败 Trace 并决定是否合入。',
-    confirmText: '提交下发',
-  })
-  if (!ok) return
-  transferSubmitting.value = true
+  if (pendingFlow.value) {
+    toast.info('当前用例已有在途或待处理流转单，请前往审批中心处理')
+    return
+  }
+  if (!isFlowEligible(direction)) {
+    toast.error(
+      direction === 'DEV_TO_QA'
+        ? '仅启用（ACTIVE）状态的 Dev 用例可提交到 QA'
+        : '已停用（DISABLED）状态的 QA 用例不可下发',
+    )
+    return
+  }
+  flowDirection.value = direction
+  flowNote.value = ''
+  flowTraceUid.value = ''
+  flowModalOpen.value = true
+}
+
+async function submitFlow(): Promise<void> {
+  const current = item.value
+  if (!current || flowSubmitting.value) return
+  flowSubmitting.value = true
+  const direction = flowDirection.value
   try {
-    await api.caseFlow.submitTransfer({ source_case_ids: [item.value.id] })
-    toast.success('已提交 QA→DEV 下发单，等待开发审批')
-    await router.push('/approvals?category=CASE')
+    const payload = {
+      source_case_ids: [current.id],
+      note: flowNote.value.trim() || null,
+      attached_trace_uid: flowTraceUid.value.trim() || null,
+    }
+    const results =
+      direction === 'DEV_TO_QA'
+        ? await api.caseFlow.submitPromotions(payload)
+        : await api.caseFlow.submitTransfer(payload)
+    flowModalOpen.value = false
+    flowResult.value = results[0] ?? null
+    if (flowResult.value) flowResultOpen.value = true
+    await refresh()
   } catch (exc) {
     toast.error(errorMessage(exc))
   } finally {
-    transferSubmitting.value = false
+    flowSubmitting.value = false
   }
 }
 
-async function submitPromotion(): Promise<void> {
-  if (!item.value) return
-  const ok = await confirm({
-    title: '申请晋级到 QA',
-    message: `将用例 ${item.value.code} 提交 QA 评审，提交时立即运行四道门禁。`,
-    confirmText: '提交晋级',
-    tone: 'primary',
-    icon: 'warning',
-  })
-  if (!ok) return
-  promotionSubmitting.value = true
-  try {
-    const results = await api.caseFlow.submitPromotions({
-      source_case_ids: [item.value.id],
-      note: `从用例详情发起晋级：${item.value.code}`,
-    })
-    const failed = results.filter((row) => row.status === 'GATE_FAILED')
-    if (failed.length) {
-      const issues = failed[0].gate_report?.gates
-        .filter((gate) => !gate.passed)
-        .flatMap((gate) => gate.issues) ?? []
-      toast.error(`门禁未通过：${issues.slice(0, 2).join('；')}`)
-    } else {
-      toast.success('已提交 QA 评审队列')
-    }
-  } catch (exc) {
-    toast.error(errorMessage(exc))
-  } finally {
-    promotionSubmitting.value = false
+function openPendingFlow(): void {
+  const flow = pendingFlow.value
+  if (!flow) return
+  if (flow.can_open === false) {
+    toast.info(`该用例正由 ${flow.requested_by_name ?? '团队成员'} 发起流转审批，暂不可操作`)
+    return
   }
+  const isMine = !!auth.user?.username && flow.requested_by_name === auth.user.username
+  void router.push({
+    path: '/approvals',
+    query: {
+      category: 'CASE',
+      box: isMine || flow.status !== 'PENDING' ? 'outgoing' : 'incoming',
+      id: String(flow.id),
+    },
+  })
+}
+
+function hasCodeDuplicateIssue(res: CaseFlowSubmitResult | null): boolean {
+  return (res?.gate_report?.gates ?? []).some(
+    (gate) => !gate.passed && Boolean(gate.details?.code_duplicate),
+  )
+}
+
+function pendingFlowLabel(flow: ApprovalPendingMapItem): string {
+  if (flow.status === 'PENDING') {
+    return flow.kind === 'CASE_TRANSFER' ? '下发审批中' : '晋级审批中'
+  }
+  if (flow.status === 'CHANGES_REQUESTED') return '流转退回修改'
+  if (flow.status === 'STALE') return '流转源已漂移'
+  return flow.status
 }
 
 async function loadOptions(): Promise<void> {
@@ -471,7 +518,7 @@ async function refresh(): Promise<void> {
   try {
     // 四路数据都只依赖路由参数，并行发起（原先 get 之后的三个请求
     // 被不必要地串行挡了一跳）。
-    const [detailResult, trendResult, executionResult, revisionResult] =
+    const [detailResult, trendResult, executionResult, revisionResult, pendingResult] =
       await Promise.allSettled([
         api.cases.get(caseId.value, run.signal),
         api.cases.trend(caseId.value),
@@ -480,6 +527,7 @@ async function refresh(): Promise<void> {
           page_size: executionPageSize.value,
         }),
         api.cases.revisions(caseId.value),
+        api.approvals.pendingMap('test_case', [caseId.value], { includeActionable: true }),
       ])
     if (!run.isLatest()) return
     if (detailResult.status === 'rejected') throw detailResult.reason
@@ -493,6 +541,10 @@ async function refresh(): Promise<void> {
       executionTotal.value = 0
     }
     revisions.value = revisionResult.status === 'fulfilled' ? revisionResult.value : []
+    pendingFlow.value =
+      pendingResult.status === 'fulfilled'
+        ? (pendingResult.value.items?.[String(caseId.value)] ?? null)
+        : null
     applyRouteAction()
   } catch (exc) {
     if (!run.isLatest() || isAbortError(exc)) return
@@ -507,19 +559,115 @@ async function refresh(): Promise<void> {
   }
 }
 
-function closeMenu(): void {
-  if (menuRef.value) menuRef.value.open = false
-}
+/**
+ * 页头「更多操作」菜单：只保留刷新 / 编辑 / 调试工作台三个主按钮，
+ * 其余低频操作（流转、复制、版本、评审、导出、删除等）统一收敛到这里。
+ */
+const caseMenuItems = computed<ActionMenuItem[]>(() => {
+  const items: ActionMenuItem[] = []
+  const current = item.value
 
-function runMenuAction(action: () => unknown): void {
-  closeMenu()
-  void action()
-}
+  if (current && isDevProject.value && canPullUpstream.value && current.upstream_case_id) {
+    items.push({
+      key: 'upstream_diff',
+      label: '对比 QA 变更',
+      onSelect: openUpstreamDiff,
+    })
+  }
 
-function onDocumentClick(event: MouseEvent): void {
-  const menu = menuRef.value
-  if (menu?.open && !menu.contains(event.target as Node)) closeMenu()
-}
+  if (current && isDevProject.value && canSubmitPromotion.value) {
+    items.push({
+      key: 'promotion',
+      label: flowSubmitting.value ? '提交到 QA（提交中…）' : '提交到 QA',
+      disabled: flowSubmitting.value || !isFlowEligible('DEV_TO_QA'),
+      title: pendingFlow.value
+        ? '当前用例已有在途或待处理流转单'
+        : !isFlowEligible('DEV_TO_QA')
+          ? '仅启用（ACTIVE）用例可提交到 QA'
+          : '提交至 QA 团队审批（五道门禁）',
+      onSelect: () => openFlowModal('DEV_TO_QA'),
+    })
+  }
+
+  if (current && isQaProject.value && canSubmitTransfer.value) {
+    items.push({
+      key: 'transfer',
+      label: flowSubmitting.value ? '下发到 DEV（提交中…）' : '下发到 DEV',
+      disabled: flowSubmitting.value || !isFlowEligible('QA_TO_DEV'),
+      title: pendingFlow.value
+        ? '当前用例已有在途或待处理流转单'
+        : !isFlowEligible('QA_TO_DEV')
+          ? '已停用（DISABLED）用例不可下发'
+          : '下发至 DEV 团队等待审批合入',
+      onSelect: () => openFlowModal('QA_TO_DEV'),
+    })
+  }
+
+  if (current && isQaProject.value && canMarkGolden.value) {
+    items.push({
+      key: 'golden',
+      label: current.case_tier === 'QA_GOLDEN' ? '取消黄金集' : '设为黄金集',
+      onSelect: () => void toggleGolden(),
+    })
+  }
+
+  if (canInProject('case:create')) {
+    items.push({
+      key: 'copy',
+      label: '复制',
+      disabled: !current,
+      onSelect: openCopy,
+    })
+  }
+
+  items.push({
+    key: 'revision',
+    label: `版本历史（${revisions.value.length} 个）`,
+    dividerBefore: items.length > 0,
+    onSelect: () => (revisionOpen.value = true),
+  })
+
+  items.push(
+    { key: 'trend', label: '历史趋势', onSelect: () => (trendOpen.value = true) },
+    { key: 'compare', label: '运行对比', onSelect: () => (compareOpen.value = true) },
+  )
+
+  if (canInProject('case:review') && current && canReview(current)) {
+    items.push({
+      key: 'review',
+      label: reviewActionLabel.value,
+      onSelect: openReview,
+    })
+  }
+
+  if (canInProject('case:freeze') && canFreeze.value) {
+    items.push({
+      key: 'freeze',
+      label: '冻结进数据集',
+      onSelect: openFreeze,
+    })
+  }
+
+  if (canInProject('case:export')) {
+    items.push({
+      key: 'export',
+      label: '导出 Excel',
+      onSelect: () => void exportCase(),
+    })
+  }
+
+  if (canInProject('case:delete')) {
+    items.push({
+      key: 'delete',
+      label: '删除用例',
+      danger: true,
+      dividerBefore: true,
+      onSelect: () => void removeCase(),
+    })
+  }
+
+  return items
+})
 
 function openEdit(): void {
   if (!item.value) return
@@ -820,11 +968,9 @@ watch(
 
 onMounted(() => {
   void loadOptions()
-  document.addEventListener('mousedown', onDocumentClick)
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onDocumentClick)
   if (liveReloadTimer !== null) {
     window.clearTimeout(liveReloadTimer)
     liveReloadTimer = null
@@ -884,50 +1030,12 @@ onBeforeUnmount(() => {
       <template #actions>
         <button class="btn-ghost" :disabled="!item" @click="refreshFromButton">刷新</button>
         <button
-          v-if="item && isDevProject && canPullUpstream && item.upstream_case_id"
-          class="btn-ghost"
-          @click="openUpstreamDiff"
-        >
-          上游 Diff
-        </button>
-        <button
-          v-if="item && isDevProject && canSubmitPromotion"
-          class="btn-ghost"
-          :disabled="promotionSubmitting"
-          @click="submitPromotion"
-        >
-          {{ promotionSubmitting ? '提交中…' : '申请晋级' }}
-        </button>
-        <button
-          v-if="item && isQaProject && canSubmitTransfer"
-          class="btn-ghost"
-          :disabled="transferSubmitting"
-          @click="submitTransferToDev"
-        >
-          {{ transferSubmitting ? '提交中…' : '下发用例给开发' }}
-        </button>
-        <button
-          v-if="item && isQaProject && canMarkGolden"
-          class="btn-ghost"
-          @click="toggleGolden"
-        >
-          {{ item.case_tier === 'QA_GOLDEN' ? '恢复基准集' : '标记为黄金集' }}
-        </button>
-        <button
           v-if="canInProject('case:update')"
           class="btn-ghost"
           :disabled="!item"
           @click="openEdit"
         >
           编辑
-        </button>
-        <button
-          v-if="canInProject('case:create')"
-          class="btn-ghost"
-          :disabled="!item"
-          @click="openCopy"
-        >
-          复制
         </button>
         <button
           v-if="canInProject('case:debug')"
@@ -937,63 +1045,7 @@ onBeforeUnmount(() => {
         >
           调试工作台
         </button>
-        <details ref="menuRef" class="relative">
-          <summary
-            class="btn-ghost cursor-pointer list-none select-none [&::-webkit-details-marker]:hidden"
-          >
-            更多操作
-            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6" />
-            </svg>
-          </summary>
-          <div
-            class="absolute right-0 z-30 mt-2 w-48 rounded-xl border border-line bg-white p-1 shadow-tile"
-          >
-            <button
-              class="menu-item"
-              @click="runMenuAction(() => (revisionOpen = true))"
-            >
-              版本历史
-              <span class="ml-auto text-[10px] text-slate-400">{{ revisions.length }} 个版本</span>
-            </button>
-            <button class="menu-item" @click="runMenuAction(() => (trendOpen = true))">
-              历史趋势
-            </button>
-            <button class="menu-item" @click="runMenuAction(() => (compareOpen = true))">
-              运行对比
-            </button>
-            <button
-              v-if="canInProject('case:review') && item && canReview(item)"
-              class="menu-item"
-              @click="runMenuAction(openReview)"
-            >
-              {{ reviewActionLabel }}
-            </button>
-            <button
-              v-if="canInProject('case:freeze') && canFreeze"
-              class="menu-item"
-              @click="runMenuAction(openFreeze)"
-            >
-              冻结进数据集
-            </button>
-            <button
-              v-if="canInProject('case:export')"
-              class="menu-item"
-              @click="runMenuAction(exportCase)"
-            >
-              导出 Excel
-            </button>
-            <template v-if="canInProject('case:delete')">
-              <div class="my-1 h-px bg-line-soft" />
-              <button
-                class="menu-item text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                @click="runMenuAction(removeCase)"
-              >
-                删除用例
-              </button>
-            </template>
-          </div>
-        </details>
+        <ActionMenu :items="caseMenuItems" label="更多操作" size="sm" />
       </template>
     </PageHeader>
 
@@ -1013,6 +1065,28 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
+      <div
+        v-if="pendingFlow"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-900"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="rounded-full bg-white px-2 py-0.5 font-medium text-indigo-700">
+            {{ pendingFlowLabel(pendingFlow) }}
+          </span>
+          <span>{{ pendingFlow.title }}</span>
+          <span v-if="pendingFlow.requested_by_name" class="text-indigo-700">
+            （发起人：{{ pendingFlow.requested_by_name }}）
+          </span>
+        </div>
+        <button
+          v-if="pendingFlow.can_open !== false"
+          class="btn-ghost btn-xs"
+          @click="openPendingFlow"
+        >
+          前往审批单 #{{ pendingFlow.id }}
+        </button>
+      </div>
+
       <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <div v-for="stat in statCards" :key="stat.label" class="card px-4 py-3">
           <p class="text-[11px] text-slate-500">{{ stat.label }}</p>
@@ -1261,7 +1335,7 @@ onBeforeUnmount(() => {
                   含草稿试跑
                 </label>
                 <button
-                  v-if="canInProject('case:export')"
+                  v-if="canInProject('execution:export') || canInProject('case:export')"
                   class="btn-ghost btn-xs"
                   :disabled="historyExporting || !executionTotal"
                   title="导出该用例全部历史执行的 Excel 趋势报表（概览 / 明细 / 口径说明）"
@@ -1270,7 +1344,7 @@ onBeforeUnmount(() => {
                   导出趋势 Excel
                 </button>
                 <button
-                  v-if="canInProject('case:export')"
+                  v-if="canInProject('execution:export') || canInProject('case:export')"
                   class="btn-ghost btn-xs"
                   :disabled="historyExporting || !executionTotal"
                   title="导出完整字段（轮次轨迹 / 裁决明细），不做任何截断，供程序消费"
@@ -1669,10 +1743,123 @@ onBeforeUnmount(() => {
           class="btn-ghost mr-auto"
           @click="ignoreUpstreamChange"
         >
-          保留本地调测稿（忽略此版本更新）
+          忽略此版本
         </button>
+        <input
+          v-if="item && upstreamDiff && upstreamDiff.changes.length > 0 && canInProject('case:update')"
+          v-model="upstreamIgnoreReason"
+          class="input max-w-xs text-xs"
+          maxlength="200"
+          placeholder="忽略原因（可选，记入审计）"
+        />
         <button class="btn-ghost" @click="upstreamDiffOpen = false">关闭</button>
-        <span class="text-xs text-slate-500">如需覆盖本地用例，请由 QA 发起「下发用例给开发」。</span>
+        <span class="text-xs text-slate-500">如需覆盖本地用例，请由 QA 发起「下发到 DEV」。</span>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="flowModalOpen"
+      :title="flowDirection === 'DEV_TO_QA' ? '提交用例到 QA 评审' : '下发用例到 DEV 团队'"
+      :subtitle="
+        flowDirection === 'DEV_TO_QA'
+          ? '提交时立即运行五道门禁：契约完整性 / 模板规则 / 执行实证 / 血缘查重 / 跨资产私有依赖'
+          : '提交时运行三道前置体检：契约与项目共享资产 / 目标对齐预检 / 血缘查重'
+      "
+      width="lg"
+    >
+      <div class="space-y-3">
+        <div class="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
+          目标用例：<span class="font-mono font-semibold">{{ item?.code }}</span> · {{ item?.name }}
+        </div>
+        <div>
+          <label class="label">流转说明（可选）</label>
+          <textarea
+            v-model="flowNote"
+            class="input min-h-24"
+            :placeholder="
+              flowDirection === 'DEV_TO_QA'
+                ? '说明本次提交到 QA 的业务背景、口径变更或联调结论'
+                : '说明本次下发到 DEV 的背景、待修复问题或目标对齐要求'
+            "
+          />
+        </div>
+        <div>
+          <label class="label">附带执行 Trace UID（可选）</label>
+          <input
+            v-model="flowTraceUid"
+            class="input font-mono text-xs"
+            maxlength="64"
+            placeholder="填入执行记录的 trace_uid，审批人可受控查看脱敏详情"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="flowModalOpen = false">取消</button>
+        <button class="btn-primary" :disabled="flowSubmitting" @click="submitFlow">
+          {{ flowSubmitting ? '门禁检查中…' : flowDirection === 'DEV_TO_QA' ? '确认提交' : '确认下发' }}
+        </button>
+      </template>
+    </BaseModal>
+
+    <BaseModal
+      v-model="flowResultOpen"
+      :title="flowResult?.direction === 'QA_TO_DEV' ? '三道前置体检结果' : '五道门禁体检结果'"
+      subtitle="查看门禁通过状态与具体拦截原因"
+      width="xl"
+    >
+      <div v-if="flowResult" class="space-y-3">
+        <div
+          class="rounded-xl border p-3"
+          :class="flowResult.status === 'PENDING' ? 'border-emerald-200 bg-emerald-50/40' : 'border-rose-200 bg-rose-50/40'"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-mono text-xs text-indigo-600">流转单 #{{ flowResult.id }}</span>
+            <span
+              class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+              :class="flowResult.status === 'PENDING' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'"
+            >
+              {{ flowResult.status === 'PENDING' ? '已进入评审' : '门禁未通过' }}
+            </span>
+            <span class="text-[11px] text-slate-500">
+              {{ flowResult.action_type === 'UPDATE' ? '更新既有用例' : '新建用例' }}
+            </span>
+            <button
+              v-if="flowResult.status === 'PENDING'"
+              class="btn-ghost btn-xs ml-auto"
+              @click="flowResultOpen = false; router.push(`/approvals?category=CASE&box=outgoing&id=${flowResult.id}`)"
+            >
+              查看审批单
+            </button>
+            <button
+              v-else-if="hasCodeDuplicateIssue(flowResult) && canInProject('case:create')"
+              class="btn-ghost btn-xs ml-auto"
+              @click="flowResultOpen = false; openCopy()"
+            >
+              复制为新用例
+            </button>
+          </div>
+          <div class="mt-2 grid gap-2 sm:grid-cols-2">
+            <div
+              v-for="gate in flowResult.gate_report?.gates ?? []"
+              :key="gate.key"
+              class="rounded-lg border bg-white px-2.5 py-2 text-[11px]"
+              :class="gate.passed ? 'border-emerald-200' : 'border-rose-200'"
+            >
+              <p class="font-medium" :class="gate.passed ? 'text-emerald-700' : 'text-rose-700'">
+                Gate {{ gate.index }} · {{ gate.name }} · {{ gate.passed ? '通过' : '失败' }}
+              </p>
+              <ul v-if="gate.issues.length" class="mt-1 list-disc space-y-0.5 pl-4 text-rose-600">
+                <li v-for="(issue, index) in gate.issues" :key="index">{{ issue }}</li>
+              </ul>
+              <ul v-if="gate.warnings?.length" class="mt-1 list-disc space-y-0.5 pl-4 text-amber-700">
+                <li v-for="(warning, index) in gate.warnings" :key="index">{{ warning }}</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn-primary" @click="flowResultOpen = false">知道了</button>
       </template>
     </BaseModal>
   </div>

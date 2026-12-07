@@ -103,6 +103,35 @@ async def test_batch_delete_soft_deletes_selected_cases(
         await client.delete(f"/cases/{keep_id}")
 
 
-async def test_batch_delete_rejects_empty_ids(client: httpx.AsyncClient) -> None:
+async def test_batch_delete_by_filters_deletes_all_matching_cases(
+    client: httpx.AsyncClient,
+) -> None:
+    marker = f"BATCH-DEL-FILTER-{uuid.uuid4().hex[:8]}"
+    owner = f"owner-{uuid.uuid4().hex[:8]}"
+    active_id = await _create(client, f"{marker}-A", tags=[marker], owner=owner)
+    disabled_id = await _create(
+        client, f"{marker}-D", tags=[marker], owner=owner, status="DISABLED"
+    )
+    keep_id = await _create(client, f"{marker}-KEEP", tags=["other"], owner=owner)
+    try:
+        response = await client.post(
+            "/cases/batch-delete", json={"tag": marker, "owner": owner}
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["deleted"] == 2
+        assert result["missing"] == []
+        assert "符合条件" in result["message"]
+
+        assert (await client.get(f"/cases/{active_id}")).status_code == 404
+        assert (await client.get(f"/cases/{disabled_id}")).status_code == 404
+        assert (await client.get(f"/cases/{keep_id}")).status_code == 200
+    finally:
+        await client.delete(f"/cases/{keep_id}")
+
+
+async def test_batch_delete_rejects_missing_scope(client: httpx.AsyncClient) -> None:
     response = await client.post("/cases/batch-delete", json={"ids": []})
     assert response.status_code == 422
+    no_filters = await client.post("/cases/batch-delete", json={})
+    assert no_filters.status_code == 422

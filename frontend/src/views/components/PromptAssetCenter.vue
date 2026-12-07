@@ -88,7 +88,7 @@ watch(
             class="btn-ghost btn-xs"
             @click="emit('fork')"
           >
-            派生私有副本
+            复制到本团队
           </button>
           <span v-if="approvalPending" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700">审批中</span>
           <button
@@ -96,44 +96,44 @@ watch(
             class="btn-ghost btn-xs"
             @click="emit('publish-domain')"
           >
-            发布至业务域共享
+            共享到项目
           </button>
           <button
             v-else-if="template.scope_type === 'STAGE' && canInProject('prompt:write') && !approvalPending"
             class="btn-ghost btn-xs"
             @click="emit('request-publish')"
           >
-            提醒测试采纳发布
+            申请项目共享
           </button>
 <button
         v-if="template.scope_type === 'STAGE' && template.forked_from_id"
         class="btn-ghost btn-xs"
         :class="template.upstream_updated ? 'text-amber-700' : ''"
-        :title="template.upstream_updated ? `上游域标准已更新至 v${template.upstream_version}，点击吸收最新内容` : '本地已是上游最新版本'"
+        :title="template.upstream_updated ? `共享源已更新至 v${template.upstream_version}，点击同步最新内容` : '本地已是最新版本'"
         @click="emit('sync-upstream')"
       >
-        吸收上游{{ template.upstream_updated ? '（有更新）' : '' }}
+        同步更新{{ template.upstream_updated ? '（有新版）' : '' }}
       </button>
-      <button class="btn-ghost btn-xs" @click="emit('impact')">跨阶段影响面</button>
-      <!-- 软废弃：共享模板存在活跃引用时唯一允许的下线方式（历史引用仍可解析） -->
+      <button class="btn-ghost btn-xs" @click="emit('impact')">跨团队引用</button>
+      <!-- 下线停用：共享模板存在活跃引用时唯一允许的下线方式（历史引用仍可解析） -->
       <button
         v-if="template.scope_type !== 'STAGE' && canInProject('prompt:write')"
         class="btn-ghost btn-xs text-amber-700"
-        title="软废弃：不再参与就近路由与新建引用，历史用例仍可解析"
+        title="下线停用：不再参与自动匹配与新建引用，历史用例仍可解析"
         @click="emit('deprecate')"
       >
-        软废弃
+        下线停用
       </button>
       <button
         v-if="template.scope_type === 'DOMAIN' && auth.isAdmin"
         class="btn-ghost btn-xs"
-        title="多领域主管向系统管理员申请沉淀为平台共享模板"
+        title="系统管理员可直接共享到平台"
         @click="emit('promote-platform')"
       >
-        提升至平台
+        共享到平台
       </button>
-      <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用影响</button>
-          <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑信息</button>
+      <button class="btn-ghost btn-xs" @click="emit('view-usage')">引用明细</button>
+          <button v-if="canInProject('prompt:write')" class="btn-ghost btn-xs" @click="emit('edit-meta')">编辑</button>
           <button
             v-if="canInProject('prompt:write')"
             class="btn-danger btn-xs"

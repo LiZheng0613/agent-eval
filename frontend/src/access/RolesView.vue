@@ -31,11 +31,11 @@ interface PermissionGroupView {
 
 const SCOPE_ORDER: RoleScope[] = ['PLATFORM', 'DOMAIN', 'PROJECT']
 const SCOPE_LABEL: Record<RoleScope, string> = {
-  PLATFORM: '平台级角色',
-  DOMAIN: '业务域级角色',
-  PROJECT: '项目级角色',
+  PLATFORM: '平台角色',
+  DOMAIN: '项目角色',
+  PROJECT: '团队角色',
 }
-const SCOPE_SHORT: Record<RoleScope, string> = { PLATFORM: '平台', DOMAIN: '业务域', PROJECT: '项目' }
+const SCOPE_SHORT: Record<RoleScope, string> = { PLATFORM: '平台', DOMAIN: '项目', PROJECT: '团队' }
 const SCOPE_PILL: Record<RoleScope, string> = {
   PLATFORM: 'border-indigo-200 bg-indigo-50 text-indigo-700',
   DOMAIN: 'border-sky-200 bg-sky-50 text-sky-700',
@@ -74,7 +74,7 @@ const GROUP_DEFS = [
     label: '用户、权限与通知',
     modules: ['user', 'role', 'audit', 'notification'],
   },
-  { key: 'domain', label: '业务域治理', modules: ['domain'] },
+  { key: 'domain', label: '项目治理', modules: ['domain'] },
 ]
 
 const KNOWN_MODULES = new Set(GROUP_DEFS.flatMap((g) => g.modules))
@@ -517,11 +517,10 @@ onMounted(async () => {
   <PageHeader
     eyebrow="ACCESS CONTROL · 角色与权限"
     title="角色与权限"
-    description="配置平台、领域与项目角色的权限边界。保存后关联用户会话立即失效。"
+    description="配置平台、项目与团队角色的权限边界。保存后关联用户会话立即失效。"
     class="mb-3"
   >
     <template v-if="canWriteRole" #actions>
-      <button class="btn" :disabled="!selectedRole" @click="copyRole">复制角色</button>
       <button class="btn-primary" @click="openCreate(selectedScope)">新建{{ SCOPE_LABEL[selectedScope] }}</button>
     </template>
   </PageHeader>
@@ -623,7 +622,7 @@ onMounted(async () => {
             <span
               v-if="isAdminRole"
               class="inline-flex items-center rounded-full border border-line bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600"
-              title="系统管理员同时持有业务域与项目作用域的全部权限"
+              title="系统管理员同时持有项目与团队作用域的全部权限"
             >全量 {{ permissions.length }} 项</span>
           </div>
           <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
@@ -634,7 +633,7 @@ onMounted(async () => {
           <p v-if="selectedRole.description" class="mt-1 text-[11.5px] text-slate-500">{{ selectedRole.description }}</p>
         </div>
         <div v-if="canWriteRole" class="ml-auto flex flex-none flex-wrap justify-end gap-1.5 max-sm:order-last max-sm:ml-0 max-sm:w-full max-sm:justify-start">
-          <button class="btn btn-xs" :disabled="!selectedRole" @click="copyRole">复制</button>
+          <button class="btn btn-xs" :disabled="!selectedRole" @click="copyRole">复制角色</button>
           <button class="btn btn-xs btn-ghost" :disabled="!hasUnsavedChanges || isReadOnly" @click="resetChanges">重置</button>
           <button v-if="!selectedRole.is_system" class="btn-danger btn-xs" :disabled="saving" @click="deleteOpen = true">删除</button>
         </div>
@@ -649,7 +648,7 @@ onMounted(async () => {
       </div>
 
       <div v-if="isDomainRole" class="flex flex-wrap items-center gap-2.5 border-t border-line-soft bg-[#fbfcff] px-4 py-2.5 text-[11px]">
-        <span class="flex items-center gap-1.5 font-semibold text-ink-soft">DEV / QA 派生项目角色</span>
+        <span class="flex items-center gap-1.5 font-semibold text-ink-soft">旗下 DEV / QA 团队默认角色</span>
         <label class="flex items-center gap-1.5 text-slate-500">DEV
           <select v-model="devRoleId" class="input !w-40 !py-1 text-[11px]" :disabled="isReadOnly">
             <option :value="null">无访问权限</option>
@@ -662,8 +661,8 @@ onMounted(async () => {
             <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option>
           </select>
         </label>
-        <span v-if="derivedInvalid" class="font-medium text-amber-700">至少保留一个 DEV / QA 派生角色后才能保存。</span>
-        <span v-else class="text-[10.5px] text-slate-400">{{ isReadOnly ? '内置锁定角色，派生关系固定。' : '至少保留一个派生角色；设为「无访问权限」后该阶段立即不可见。' }}</span>
+        <span v-if="derivedInvalid" class="font-medium text-amber-700">至少保留一个 DEV / QA 团队角色后才能保存。</span>
+        <span v-else class="text-[10.5px] text-slate-400">{{ isReadOnly ? '内置锁定角色，派生关系固定。' : '至少保留一个团队角色；设为「无访问权限」后该团队立即不可见。' }}</span>
       </div>
 
       <div class="flex flex-wrap items-center gap-2 border-y border-line-soft bg-[#fcfcfe] px-4 py-2">
@@ -790,7 +789,7 @@ onMounted(async () => {
         </span>
         <span class="text-[10.5px] text-slate-400 max-sm:hidden">权限变更后关联用户会话立即失效</span>
         <div v-if="canWriteRole" class="ml-auto flex gap-1.5">
-          <button class="btn btn-xs" :disabled="saving || !hasUnsavedChanges || isReadOnly" @click="resetChanges">取消</button>
+          <button class="btn btn-xs" :disabled="saving || !hasUnsavedChanges || isReadOnly" @click="resetChanges">放弃修改</button>
           <button class="btn btn-xs btn-primary" :disabled="saving || !selectedRole || isReadOnly || !hasUnsavedChanges || derivedInvalid" @click="save">保存权限</button>
         </div>
       </footer>

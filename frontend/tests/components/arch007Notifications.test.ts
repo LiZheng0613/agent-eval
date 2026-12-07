@@ -94,6 +94,21 @@ const mocks = vi.hoisted(() => {
       quiet_hours: null,
     },
     subscriptionRows: [] as Array<Record<string, unknown>>,
+    tokens: [
+      {
+        id: 1,
+        name: 'ci-agent',
+        scope_type: 'PROJECT',
+        project_id: 1,
+        allowed_project_ids: null,
+        token_prefix: 'ae_pat_abc',
+        scopes: ['case:read'],
+        expires_at: null,
+        last_used_at: null,
+        revoked_at: null,
+        created_at: '2026-12-06T00:00:00',
+      },
+    ],
   }
 })
 
@@ -116,6 +131,16 @@ vi.mock('../../src/api', () => ({
       deliveries: vi.fn(async () => ({ items: [], total: 0, page: 1, page_size: 20 })),
     },
     changePassword: vi.fn(async () => ({})),
+  },
+}))
+
+vi.mock('../../src/api/onboarding', () => ({
+  onboardingApi: {
+    tokens: {
+      list: vi.fn(async () => mocks.tokens),
+      create: vi.fn(async () => mocks.tokens[0]),
+      revoke: vi.fn(async () => ({ revoked: true })),
+    },
   },
 }))
 
@@ -185,16 +210,40 @@ describe('ARCH-007 PersonalCenterView', () => {
     vi.mocked(api.notifications.createChannel).mockClear()
   })
 
-  it('渲染 5 个 Tab 与收件箱，并连接 /ws/notifications', async () => {
+  it('渲染 6 个 Tab 与收件箱，并连接 /ws/notifications', async () => {
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('消息收件箱')
     expect(wrapper.text()).toContain('订阅与推送开关')
     expect(wrapper.text()).toContain('外部接收渠道')
     expect(wrapper.text()).toContain('投递记录')
-    expect(wrapper.text()).toContain('账号安全与 MCP 令牌')
+    expect(wrapper.text()).toContain('账号安全')
+    expect(wrapper.text()).toContain('MCP 令牌')
     expect(wrapper.text()).toContain('批量任务完成')
     expect(mocks.openWebSocket).toHaveBeenCalledWith('/ws/notifications', expect.anything())
+  })
+
+  it('账号安全与 MCP 令牌拆分为独立页签，MCP 页签展示令牌列表并可发起创建', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const securityTab = wrapper.findAll('button').find((button) => button.text() === '账号安全')
+    expect(securityTab).toBeTruthy()
+    await securityTab!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('修改密码')
+    expect(wrapper.text()).toContain('账号信息')
+    expect(wrapper.text()).not.toContain('创建 MCP')
+
+    const tokensTab = wrapper.findAll('button').find((button) => button.text() === 'MCP 令牌')
+    expect(tokensTab).toBeTruthy()
+    await tokensTab!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('我的 MCP 令牌')
+    expect(wrapper.text()).toContain('创建 MCP')
+    // 列表直接展示已签发令牌，而不是再开一个「管理」弹窗
+    expect(wrapper.text()).toContain('ci-agent')
+    expect(wrapper.text()).toContain('ae_pat_abc')
+    expect(wrapper.text()).not.toContain('修改密码')
   })
 
   it('订阅矩阵按分类分组并支持全选 / 反选', async () => {
@@ -245,8 +294,8 @@ describe('ARCH-007 PersonalCenterView', () => {
     const matrixTab = wrapper.findAll('button').find((button) => button.text() === '订阅与推送开关')
     await matrixTab!.trigger('click')
     await flushPromises()
-    // PROJECT 作用域必须展示具体项目选择器。
-    expect(wrapper.html()).toContain('请选择项目')
+    // PROJECT 作用域必须展示具体团队选择器。
+    expect(wrapper.html()).toContain('请选择团队')
     const save = wrapper.findAll('button').find((button) => button.text() === '保存矩阵')
     await save!.trigger('click')
     await flushPromises()

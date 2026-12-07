@@ -24,6 +24,17 @@ const useWorkbenchShell = computed(
 const showMultiProjectOverview = computed(
   () => auth.isAdmin || workspace.multiProjectView,
 )
+const showPlatformAudit = computed(
+  () => auth.can('audit:read') || auth.can('user:read') || auth.can('role:read'),
+)
+const showPlatformOps = computed(
+  () => auth.can('ops:workers:read') || auth.can('ops:platform:read') || auth.can('grader:run'),
+)
+const platformAuditPath = computed(() => {
+  if (auth.can('user:read')) return '/admin/users'
+  if (auth.can('role:read')) return '/admin/roles'
+  return '/admin/audit'
+})
 const tokensOpen = computed({
   get: () => route.query.tokens === '1',
   set: (value: boolean) => {
@@ -68,16 +79,22 @@ function logout(): void {
         </div>
         <nav class="ml-4 flex items-center gap-1 text-xs font-medium">
           <RouterLink to="/onboarding" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'onboarding-home' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
-            项目与领域中心
+            团队与项目中心
           </RouterLink>
           <RouterLink v-if="showMultiProjectOverview" to="/domains" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'domains-home' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
-            多项目总览
+            项目总览
           </RouterLink>
           <RouterLink to="/approvals" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'approvals-global' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
             审批中心
           </RouterLink>
           <RouterLink to="/me" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'personal-center' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
             个人中心
+          </RouterLink>
+          <RouterLink v-if="showPlatformOps" to="/admin/ops" class="rounded-lg px-3 py-1.5 transition" :class="route.name === 'admin-ops' ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
+            平台运维
+          </RouterLink>
+          <RouterLink v-if="showPlatformAudit" :to="platformAuditPath" class="rounded-lg px-3 py-1.5 transition" :class="String(route.name ?? '').startsWith('access-') ? 'bg-brand-soft text-brand' : 'text-slate-600 hover:bg-canvas hover:text-ink'">
+            平台审计与账号
           </RouterLink>
         </nav>
         <div class="ml-auto flex items-center gap-2">

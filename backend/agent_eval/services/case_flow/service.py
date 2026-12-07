@@ -16,7 +16,7 @@ from datetime import timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -56,6 +56,7 @@ from agent_eval.models.enums import ApprovalKind, ExecutionStatus
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.gold_query import GoldQuery
+from agent_eval.models.model_config import ModelConfig
 from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.workspace import AgentDomain, Project
@@ -75,8 +76,10 @@ from agent_eval.services.approvals.handlers.base import canonical_hash, redact_p
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.revision.snapshot import (
     SNAPSHOT_FIELDS,
+    STAGE_LOCAL_FIELDS,
     build_snapshot,
     diff_snapshots,
+    review_invalidated,
 )
 from agent_eval.services.storage.hydrate import hydrate_execution_detail
 from agent_eval.services.templating.engine import render_text
@@ -590,6 +593,32 @@ async def _remap_references(
             data[version_field] = None
         else:
             data[field] = target_template.id
+
+    raw_model_ids = data.get("judge_model_ids")
+    if isinstance(raw_model_ids, list) and raw_model_ids:
+        remapped_models: list[int] = []
+        for raw_mid in raw_model_ids:
+            try:
+                mid = int(raw_mid)
+            except (TypeError, ValueError):
+                continue
+            model = await db.get(ModelConfig, mid)
+            if model is None:
+                continue
+            if model.project_id is None:
+                remapped_models.append(int(model.id))
+            else:
+                target_model = await resolve_l2_by_code(
+                    db,
+                    ModelConfig,
+                    ModelConfig.code,
+                    model.code,
+                    project_id=target_project_id,
+                    domain_id=target_domain_id,
+                )
+                if target_model is not None:
+                    remapped_models.append(int(target_model.id))
+        data["judge_model_ids"] = remapped_models
     return data
 
 
@@ -972,17 +1001,25 @@ async def _gate_lineage_dedupe(
                 select(TestCase)
                 .where(
                     TestCase.project_id == target_project_id,
-                    TestCase.deleted_at.is_(None),
                     TestCase.code == case.code,
                 )
                 .limit(1)
             )
         ).scalar_one_or_none()
         if code_case is not None:
-            issues.append(
-                f"{target_label} 空间已存在同编号用例 {code_case.code}，请调整编号或先建立血缘配对"
-            )
-            details["code_duplicate"] = {"id": code_case.id, "code": code_case.code}
+            if code_case.deleted_at is not None:
+                issues.append(
+                    f"{target_label} 空间存在同编号已删除用例 {code_case.code}，请复制为新用例并修改编号后重新提交"
+                )
+            else:
+                issues.append(
+                    f"{target_label} 空间已存在同编号用例 {code_case.code}，请复制为新用例并修改编号后重新提交"
+                )
+            details["code_duplicate"] = {
+                "id": code_case.id,
+                "code": code_case.code,
+                "deleted": code_case.deleted_at is not None,
+            }
 
     candidates_stmt = select(TestCase).where(
         TestCase.project_id == target_project_id,
@@ -1178,6 +1215,28 @@ async def _gate_cross_asset_dependencies(
         if visible_in_target is None:
             issues.append(f"业务口径 {key} 仅存在于源阶段私有空间，请先发布入业务域后再流转")
             details.setdefault("caliber_keys", []).append(key)
+
+    for raw_mid in case.judge_model_ids or []:
+        try:
+            mid = int(raw_mid)
+        except (TypeError, ValueError):
+            continue
+        model = await db.get(ModelConfig, mid)
+        if model is None or model.project_id is None:
+            continue
+        visible_in_target = await resolve_l2_by_code(
+            db,
+            ModelConfig,
+            ModelConfig.code,
+            model.code,
+            project_id=target_project.id,
+            domain_id=target_project.domain_id,
+        )
+        if visible_in_target is None:
+            issues.append(
+                f"裁判模型 {model.code}（阶段私有）在目标 QA 空间不可见，请先发布入业务域（publish-to-domain）后再流转"
+            )
+            details.setdefault("judge_model_codes", []).append(model.code)
     return _gate(
         5,
         "CROSS_ASSET_DEPENDENCIES",
@@ -1819,7 +1878,12 @@ async def get_upstream_diff(
         await _assert_can_read_upstream_case(db, operator, qa_case)
         local_snapshot = await _latest_snapshot(db, dev_case)
         upstream_snapshot = await _latest_snapshot(db, qa_case)
-        changes = diff_snapshots(local_snapshot, upstream_snapshot)
+        changes = [
+            item
+            for item in diff_snapshots(local_snapshot, upstream_snapshot)
+            if str(item.get("path") or "").split(".", 1)[0].split("[", 1)[0]
+            not in STAGE_LOCAL_FIELDS
+        ]
         return UpstreamDiff(
             dev_case_id=dev_case.id,
             dev_case_code=dev_case.code,
@@ -1882,7 +1946,7 @@ async def sync_from_upstream(
 
 
 async def ignore_upstream_version(
-    dev_case_id: int, *, operator: CurrentUser
+    dev_case_id: int, *, operator: CurrentUser, reason: str | None = None
 ) -> dict[str, Any]:
     async with open_bypass_session() as db:
         dev_case = await db.get(TestCase, dev_case_id)
@@ -1899,8 +1963,26 @@ async def ignore_upstream_version(
             raise NotFoundError("上游 QA 用例不存在")
         await _require_domain_pair(db, dev.id, qa_case.project_id)
         await _assert_can_read_upstream_case(db, operator, qa_case)
+        clean_reason = (reason or "").strip() or None
         dev_case.upstream_revision_version = qa_case.current_version
         dev_case.updated_by = operator.username
+        _audit(
+            db,
+            project_id=dev.id,
+            domain_id=dev.domain_id,
+            user=operator,
+            action="case_upstream:ignored",
+            resource="test_case",
+            resource_id=dev_case.id,
+            detail={
+                "dev_case_id": dev_case.id,
+                "dev_case_code": dev_case.code,
+                "upstream_case_id": qa_case.id,
+                "upstream_case_code": qa_case.code,
+                "ignored_version": qa_case.current_version,
+                "reason": clean_reason,
+            },
+        )
         await db.commit()
         return {
             "dev_case_id": dev_case.id,
@@ -1955,6 +2037,15 @@ async def submit_promotion(
                 or case.deleted_at is not None
             ):
                 raise NotFoundError(f"用例 {case_id} 不存在或不属于当前项目")
+            case_status = str(case.status or "").upper()
+            if direction == "DEV_TO_QA" and case_status != "ACTIVE":
+                raise ValidationError(
+                    f"用例 {case.code} 当前状态为 {case.status}，仅支持 ACTIVE 状态的用例申请晋级"
+                )
+            if direction == "QA_TO_DEV" and case_status == "DISABLED":
+                raise ValidationError(
+                    f"用例 {case.code} 已停用（DISABLED），不可下发给开发"
+                )
             lineage = _ensure_lineage(case)
             # ARCH-001 §4.3 防线 3：同血缘双向单在途锁（不分方向）
             in_flight = (
@@ -2184,7 +2275,8 @@ async def transfer_candidate_to_dev(
             summary=note or f"{operator.username} 将候选 #{candidate.id} 转交开发分析",
         )
         db.add(promotion)
-        candidate.status = "TRIAGED"
+        if report["passed"]:
+            candidate.status = "TRIAGED"
         try:
             await db.flush()
         except IntegrityError as exc:
@@ -2312,23 +2404,37 @@ async def _approve_qa_to_dev(
             raise ConflictError(
                 f"DEV 空间已存在编号 {desired_code}，请退回测试调整编号后重新提交"
             )
-        fields = {
-            key: value
-            for key, value in snapshot.items()
-            if key in TestCase.__table__.columns
-            and key
-            not in {
+        local_excluded = (
+            {
                 "id",
                 "project_id",
                 "code",
                 "current_version",
                 "deleted_at",
             }
+            | (STAGE_LOCAL_FIELDS - {"environment_id"})
+        )
+        fields = {
+            key: value
+            for key, value in snapshot.items()
+            if key in TestCase.__table__.columns and key not in local_excluded
         }
+        target_review_status = (
+            "PENDING"
+            if str(snapshot.get("risk_level") or "LOW").upper() == "HIGH"
+            else "NOT_REQUIRED"
+        )
         target_case = TestCase(
             **fields,
             project_id=promotion.target_project_id,
             code=desired_code,
+            status="ACTIVE",
+            review_status=target_review_status,
+            reviewed_by=None,
+            dataset_version=None,
+            owner=None,
+            snapshot_id=None,
+            dedupe_hash=None,
             current_version=1,
             lineage_key=lineage_key,
             upstream_case_id=upstream_case_id,
@@ -2345,6 +2451,13 @@ async def _approve_qa_to_dev(
             raise ConflictError(
                 f"DEV 空间已存在编号 {desired_code}，请退回测试调整编号后重新提交"
             ) from exc
+        # TestCase.dataset_version 列定义了 Python default="v1"，必须在 flush 后显式清空
+        await db.execute(
+            update(TestCase)
+            .where(TestCase.id == target_case.id)
+            .values(dataset_version=None)
+        )
+        target_case.dataset_version = None
         db.add(
             TestCaseRevision(
                 case_id=target_case.id,
@@ -2388,9 +2501,20 @@ async def _approve_qa_to_dev(
                 "DEV 用例在审批期间已产生新版本（基线冲突），请退回测试重新提交"
             )
         # 防线 4：UPDATE 合入保留 DEV 既有环境，仅同步业务语义
+        before_snapshot = build_snapshot(target_case)
         kept_environment_id = target_case.environment_id
         _apply_snapshot(target_case, snapshot, include_code=False)
         target_case.environment_id = kept_environment_id
+        after_snapshot = build_snapshot(target_case)
+        invalidated = (
+            review_invalidated(before_snapshot, after_snapshot)
+            and str(target_case.review_status or "").upper() == "APPROVED"
+        )
+        if invalidated:
+            target_case.review_status = "PENDING"
+            target_case.reviewed_by = None
+            target_case.dataset_version = None
+            promotion._set_detail(review_invalidated=True)
         target_case.origin_type = origin_type
         target_case.case_tier = "DEV_WORKING"
         target_case.upstream_case_id = upstream_case_id
@@ -2403,6 +2527,9 @@ async def _approve_qa_to_dev(
         except IntegrityError as exc:
             # 并发合入 / 唯一约束冲突统一收敛为 409（而非 500）
             raise ConflictError("DEV 目标用例合入冲突，请刷新后重试") from exc
+        revision_summary = f"由 QA 用例流转更新 v{promotion.source_revision_version}"
+        if invalidated:
+            revision_summary += "；内容变更，评审结论自动退回待评审"
         db.add(
             TestCaseRevision(
                 case_id=target_case.id,
@@ -2410,10 +2537,26 @@ async def _approve_qa_to_dev(
                 version=target_case.current_version,
                 change_type="UPDATE",
                 operator=reviewer.username,
-                summary=f"由 QA 用例流转更新 v{promotion.source_revision_version}",
+                summary=revision_summary,
                 snapshot=build_snapshot(target_case),
             )
         )
+        if invalidated:
+            _audit(
+                db,
+                project_id=promotion.target_project_id,
+                domain_id=promotion.domain_id,
+                user=reviewer,
+                action="case_promotion:review_invalidated",
+                resource="test_case",
+                resource_id=target_case.id,
+                detail={
+                    "promotion_id": promotion.id,
+                    "direction": "QA_TO_DEV",
+                    "case_id": target_case.id,
+                    "case_code": target_case.code,
+                },
+            )
     await _sync_transferred_gold_queries(db, snapshot, target_case, target_project)
 
     if promotion.source_candidate_id is not None:
@@ -2491,9 +2634,10 @@ async def refresh_case_flow_for_resubmit(
     candidate: CaseCandidate | None = None
     direction = "DEV_TO_QA" if kind == ApprovalKind.CASE_PROMOTION.value else "QA_TO_DEV"
     if str(approval.resource_type) == "case_candidate":
+        candidate_lookup_id = approval.source_candidate_id or approval.resource_id
         candidate = (
-            await db.get(CaseCandidate, int(approval.resource_id))
-            if approval.resource_id is not None
+            await db.get(CaseCandidate, int(candidate_lookup_id))
+            if candidate_lookup_id is not None
             else None
         )
         if candidate is None:
@@ -2536,6 +2680,15 @@ async def refresh_case_flow_for_resubmit(
         )
         if source_case is None or source_case.deleted_at is not None:
             raise ConflictError("源用例已删除，无法重新提交")
+        case_status = str(source_case.status or "").upper()
+        if direction == "DEV_TO_QA" and case_status != "ACTIVE":
+            raise ValidationError(
+                f"用例 {source_case.code} 当前状态为 {source_case.status}，仅支持 ACTIVE 状态的用例申请晋级"
+            )
+        if direction == "QA_TO_DEV" and case_status == "DISABLED":
+            raise ValidationError(
+                f"用例 {source_case.code} 已停用（DISABLED），不可下发给开发"
+            )
         if direction == "DEV_TO_QA":
             report, evidence = await _run_gates(
                 db,
@@ -2553,8 +2706,17 @@ async def refresh_case_flow_for_resubmit(
         source_updated_at = source_case.updated_at
 
     if not report.get("passed"):
+        failed_summary = "；".join(
+            f"Gate {g.get('index')}({g.get('name')}): {'、'.join(g.get('issues') or [])}"
+            for g in (report.get("gates") or [])
+            if isinstance(g, dict) and not g.get("passed")
+        )
         raise AppError(
-            "用例流转门禁未通过，请修正后重新提交",
+            (
+                f"用例流转门禁未通过，请修正后重新提交：{failed_summary}"
+                if failed_summary
+                else "用例流转门禁未通过，请修正后重新提交"
+            ),
             code="FAILED_PRECONDITION",
             status_code=409,
         )
@@ -2643,24 +2805,37 @@ async def approve_promotion(
                 raise ConflictError(
                     f"QA 空间已存在编号 {desired_code}，请退回开发调整编号后重新提交"
                 )
-            case_fields = {
-                key: value
-                for key, value in snapshot.items()
-                if key
-                in TestCase.__table__.columns
-                and key
-                not in {
+            local_excluded = (
+                {
                     "id",
                     "project_id",
                     "code",
                     "current_version",
                     "deleted_at",
                 }
+                | (STAGE_LOCAL_FIELDS - {"environment_id"})
+            )
+            case_fields = {
+                key: value
+                for key, value in snapshot.items()
+                if key in TestCase.__table__.columns and key not in local_excluded
             }
+            target_review_status = (
+                "PENDING"
+                if str(snapshot.get("risk_level") or "LOW").upper() == "HIGH"
+                else "NOT_REQUIRED"
+            )
             target_case = TestCase(
                 **case_fields,
                 project_id=promotion.target_project_id,
                 code=desired_code,
+                status="ACTIVE",
+                review_status=target_review_status,
+                reviewed_by=None,
+                dataset_version=None,
+                owner=None,
+                snapshot_id=None,
+                dedupe_hash=None,
                 current_version=1,
                 lineage_key=source_case.lineage_key,
                 upstream_case_id=None,
@@ -2678,6 +2853,13 @@ async def approve_promotion(
                 raise ConflictError(
                     f"QA 空间已存在编号 {desired_code}，请退回开发调整编号后重新提交"
                 ) from exc
+            # TestCase.dataset_version 列定义了 Python default="v1"，必须在 flush 后显式清空
+            await db.execute(
+                update(TestCase)
+                .where(TestCase.id == target_case.id)
+                .values(dataset_version=None)
+            )
+            target_case.dataset_version = None
             db.add(
                 TestCaseRevision(
                     case_id=target_case.id,
@@ -2738,9 +2920,20 @@ async def approve_promotion(
                     "QA 用例在评审期间已产生新版本（基线冲突），请退回开发重新提交"
                 )
             # 防线 4：UPDATE 合入保留目标阶段既有环境，DEV 个人 / 私有环境永不带入 QA
+            before_snapshot = build_snapshot(target_case)
             kept_environment_id = target_case.environment_id
             _apply_snapshot(target_case, snapshot, include_code=False)
             target_case.environment_id = kept_environment_id
+            after_snapshot = build_snapshot(target_case)
+            invalidated = (
+                review_invalidated(before_snapshot, after_snapshot)
+                and str(target_case.review_status or "").upper() == "APPROVED"
+            )
+            if invalidated:
+                target_case.review_status = "PENDING"
+                target_case.reviewed_by = None
+                target_case.dataset_version = None
+                promotion._set_detail(review_invalidated=True)
             target_case.origin_type = "PROMOTED_FROM_DEV"
             if target_case.case_tier == "QA_GOLDEN":
                 if preserve_golden:
@@ -2761,6 +2954,11 @@ async def approve_promotion(
                 raise ConflictError(
                     "目标 QA 用例正在被其他流转单更新，请稍后重试"
                 ) from exc
+            revision_summary = (
+                f"晋级更新自 Dev 用例 {source_case.code} v{promotion.source_revision_version}"
+            )
+            if invalidated:
+                revision_summary += "；内容变更，评审结论自动退回待评审"
             db.add(
                 TestCaseRevision(
                     case_id=target_case.id,
@@ -2768,10 +2966,26 @@ async def approve_promotion(
                     version=target_case.current_version,
                     change_type="UPDATE",
                     operator=reviewer.username,
-                    summary=f"晋级更新自 Dev 用例 {source_case.code} v{promotion.source_revision_version}",
+                    summary=revision_summary,
                     snapshot=build_snapshot(target_case),
                 )
             )
+            if invalidated:
+                _audit(
+                    db,
+                    project_id=promotion.target_project_id,
+                    domain_id=promotion.domain_id,
+                    user=reviewer,
+                    action="case_promotion:review_invalidated",
+                    resource="test_case",
+                    resource_id=target_case.id,
+                    detail={
+                        "promotion_id": promotion.id,
+                        "direction": "DEV_TO_QA",
+                        "case_id": target_case.id,
+                        "case_code": target_case.code,
+                    },
+                )
             promotion.target_case_id = target_case.id
 
         await _sync_transferred_gold_queries(db, snapshot, target_case, target_project)
@@ -3184,3 +3398,53 @@ async def get_promotion_evidence_trace(
                 else None
             ),
         )
+
+
+async def invalidate_pending_flows_for_deleted_cases(
+    case_ids: list[int],
+    *,
+    operator: CurrentUser | None = None,
+) -> int:
+    """用例软删除后联动将在途 PENDING 的流转审批单置为 STALE，避免僵尸单卡锁或审批时 409。"""
+    cleaned_ids = list({int(cid) for cid in case_ids if cid})
+    if not cleaned_ids:
+        return 0
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(ApprovalRequest)
+                .where(
+                    ApprovalRequest.kind.in_(_CASE_FLOW_KINDS),
+                    ApprovalRequest.status == "PENDING",
+                    or_(
+                        (ApprovalRequest.resource_type == "test_case")
+                        & ApprovalRequest.resource_id.in_(cleaned_ids),
+                        ApprovalRequest.result_resource_id.in_(cleaned_ids),
+                    ),
+                )
+                .order_by(ApprovalRequest.id)
+                .with_for_update()
+            )
+        ).scalars().all()
+        if not rows:
+            return 0
+        for row in rows:
+            row.status = "STALE"
+            row.last_error = "关联用例已被删除，流转单已失效"
+            write_audit(
+                db,
+                project_id=row.target_project_id or row.source_project_id,
+                domain_id=row.target_domain_id or row.source_domain_id,
+                user=operator,
+                action="approval.stale",
+                resource="approval_request",
+                resource_id=int(row.id),
+                detail={
+                    "kind": row.kind,
+                    "approval_id": int(row.id),
+                    "reason": "case_soft_deleted",
+                    "deleted_case_ids": cleaned_ids,
+                },
+            )
+        await db.commit()
+        return len(rows)

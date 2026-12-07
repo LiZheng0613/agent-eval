@@ -17,7 +17,7 @@ from agent_eval.schemas.approval import (
     ApprovalSubmitRequest,
 )
 from agent_eval.services.approvals import ApprovalService
-from agent_eval.services.approvals.handlers.base import ReviewAction
+from agent_eval.services.approvals.handlers.base import ReviewAction, redact_payload
 
 router = APIRouter(prefix="/approvals", tags=["统一审批中心"])
 _service = ApprovalService()
@@ -46,19 +46,28 @@ async def submit_approval(
         user=user,
         project=project,
     )
+    created_items: list[dict] = []
+    for row in rows:
+        entry: dict = {
+            "id": int(row.id),
+            "kind": row.kind,
+            "category": row.category,
+            "status": row.status,
+            "title": row.title,
+            "deep_link": f"/approvals?id={int(row.id)}",
+        }
+        if row.category == "CASE":
+            entry["direction"] = row.direction
+            entry["action_type"] = row.action_type
+            entry["source_case_id"] = row.source_case_id
+            entry["target_case_id"] = row.target_case_id
+            entry["gate_report"] = (
+                redact_payload(row.gate_report) if row.gate_report is not None else None
+            )
+        created_items.append(entry)
     return {
-        "created": [
-            {
-                "id": int(row.id),
-                "kind": row.kind,
-                "category": row.category,
-                "status": row.status,
-                "title": row.title,
-                "deep_link": f"/approvals?id={int(row.id)}",
-            }
-            for row in rows
-        ],
-        "count": len(rows),
+        "created": created_items,
+        "count": len(created_items),
     }
 
 
@@ -101,6 +110,9 @@ async def approval_pending_map(
     resource_type: str = Query(...),
     resource_ids: list[int] | None = Query(default=None),
     resource_ids_csv: str | None = Query(default=None),
+    include_actionable: bool = Query(
+        default=False, description="是否一并返回退回修改 / 源漂移等待处置单据"
+    ),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
     wanted = list(resource_ids or [])
@@ -109,7 +121,10 @@ async def approval_pending_map(
             int(item) for item in resource_ids_csv.split(",") if item.strip().isdigit()
         )
     mapping = await _service.get_pending_map(
-        user=user, resource_type=resource_type, resource_ids=wanted
+        user=user,
+        resource_type=resource_type,
+        resource_ids=wanted,
+        include_actionable=include_actionable,
     )
     return {"items": {str(key): value for key, value in mapping.items()}}
 

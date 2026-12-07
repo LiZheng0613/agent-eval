@@ -1,6 +1,6 @@
 ---
 doc_id: GUIDE-11
-title: 演示数据集说明（三业务域 · 六项目 · 全链路质量治理）
+title: 演示数据集说明（三大项目 · 六个团队 · 全链路质量治理）
 status: Accepted
 version: 2.0.0
 created: 2026-12-03
@@ -8,12 +8,12 @@ updated: 2026-12-06
 scope: Demo / Mock / QA / Telemetry
 ---
 
-# 11 · 演示数据集说明（三业务域 · 六项目 · 全链路质量治理）
+# 11 · 演示数据集说明（三大项目 · 六个团队 · 全链路质量治理）
 
 本演示库围绕「某大型电信运营商 AI Agent 质量治理中心」构建，同时治理 3 条核心对话式
-AI Agent 业务线，完整覆盖平台三层 RBAC、L2 三级共享、统一审批中心（`approval_request`）、多步鉴权与 Telemetry 回填、数据保留清理、通知订阅矩阵与 MCP 安全令牌全部能力。
+AI Agent 业务线，完整覆盖平台三层 RBAC（`平台 → 项目 → 团队`，对应后端 `Platform → AgentDomain → Project`）、L2 三级共享（`平台共享 / 项目共享 / 仅本团队`）、统一审批中心（`approval_request`）、多步鉴权与 Telemetry 回填、数据保留清理、通知订阅矩阵与 MCP 安全令牌全部能力。
 
-| 业务域 | DEV 项目 | QA 项目 | 业务口径 |
+| 项目（`AgentDomain`） | DEV 团队（`Project`） | QA 团队（`Project`） | 业务口径 |
 | --- | --- | --- | --- |
 | `ask-bill` 问账 | `ask-bill-dev` | `ask-bill-qa` | 账单、套餐、offer、余额、欠费、漫游、增值、宽带、发票、积分 |
 | `ask-plan` 问计 | `ask-plan-dev` | `ask-plan-qa` | 近三月用量趋势、套餐升档/降档、超套成本、漫游资费规划 |
@@ -27,7 +27,7 @@ AI Agent 业务线，完整覆盖平台三层 RBAC、L2 三级共享、统一审
 ```powershell
 cd backend
 
-# 1) 彻底清空旧 Demo（含冷盘 Trace / 读缓存）并重建 3 域 6 项目全景数据
+# 1) 彻底清空旧 Demo（含冷盘 Trace / 读缓存）并重建 3 项目 6 团队全景数据
 python -m agent_eval.db.init_db --demo --reset --force-reset
 
 # 2) 启动 3 套内置 Mock（LLM 8001 / 被测 Agent 8002 / 取数执行器 8003）
@@ -64,49 +64,49 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 | 账号 | 默认口令 | 平台角色 | 用途 |
 | --- | --- | --- | --- |
 | `admin` | `admin123` | `SYSTEM_ADMIN` | 平台超级管理员，全功能演示 |
-| `platform_auditor` | `Auditor#12345` | `PLATFORM_AUDITOR` | 全平台只读审计与配置查看 |
-| `newcomer_demo` | `Newcomer#12345` | `PLATFORM_MEMBER` | 无域/项目身份，演示 `/onboarding` 入驻全流程 |
+| `platform_auditor` | `Auditor#12345` | `PLATFORM_AUDITOR` | 平台全量只读审计与配置查看 |
+| `newcomer_demo` | `Newcomer#12345` | `PLATFORM_MEMBER` | 无团队/项目身份，演示 `/onboarding` 入驻全流程 |
 
-### 2.2 业务域层
+### 2.2 项目层（`scope = "DOMAIN"`）
 
-| 账号 | 默认口令 | 域 / 角色 | 说明 |
+| 账号 | 默认口令 | 项目 / 角色 | 说明 |
 | --- | --- | --- | --- |
-| `bill_director` | `Director#12345` | `ask-bill` / `DOMAIN_OWNER` | 问账域负责人，`/domains` 晋级总览与审批 |
-| `bill_qa_lead` | `QaLead#12345` | `ask-bill` / `DOMAIN_QA_LEAD` | QA 拥有者 + DEV 观察者 |
-| `bill_dev_lead` | `DevLead#12345` | `ask-bill` / `DOMAIN_DEV_LEAD` | DEV 拥有者 + QA 观察者 |
-| `plan_owner` | `PlanOwner#12345` | `ask-plan` / `DOMAIN_OWNER` | 问计域负责人 |
-| `cause_viewer` | `CauseViewer#12345` | `ask-cause` / `DOMAIN_VIEWER` | 问因域观察者 |
+| `bill_director` | `Director#12345` | `ask-bill` / `DOMAIN_OWNER` | 问账项目负责人，`/domains` 项目总览与审批 |
+| `bill_qa_lead` | `QaLead#12345` | `ask-bill` / `DOMAIN_QA_LEAD` | QA 团队拥有者 + DEV 团队观察者 |
+| `bill_dev_lead` | `DevLead#12345` | `ask-bill` / `DOMAIN_DEV_LEAD` | DEV 团队拥有者 + QA 团队观察者 |
+| `plan_owner` | `PlanOwner#12345` | `ask-plan` / `DOMAIN_OWNER` | 问计项目负责人 |
+| `cause_viewer` | `CauseViewer#12345` | `ask-cause` / `DOMAIN_VIEWER` | 问因项目观察者 |
 
-### 2.3 项目层（兼容旧账号名）
+### 2.3 团队层（`scope = "PROJECT"`，兼容旧账号名）
 
-| 账号 | 默认口令 | 主要项目角色 | 说明 |
+| 账号 | 默认口令 | 主要团队角色 | 说明 |
 | --- | --- | --- | --- |
-| `qa_owner` | `CaseOwner#12345` | `ask-bill-qa` OWNER / `ask-bill-dev` MAINTAINER | 执行、调试、批量任务、流转发起 |
+| `qa_owner` | `CaseOwner#12345` | `ask-bill-qa` OWNER / `ask-bill-dev` MAINTAINER | 执行、调试、批量任务、跨团队流转提交 |
 | `qa_reviewer` | `Reviewer#12345` | `ask-bill-qa` MAINTAINER / `ask-cause-qa` 自定义 `CUSTOM_TRIAGE_ANALYST` | 审核、冻结、回滚、资产维护 |
 | `qa_runner` | `Runner#12345` | `ask-bill-qa` / `ask-plan-qa` / `ask-cause-dev` RUNNER | 执行任务、查看 Trace、导出结果 |
 | `qa_viewer` | `Viewer#12345` | `ask-bill-qa` / `ask-cause-qa` VIEWER | 只读看板、用例、Trace |
 | `qa_locked` | `Locked#12345` | `ask-bill-dev` VIEWER | `LOCKED`，`locked_until=2027-12-31 09:00` |
 | `qa_disabled` | `Disabled#12345` | `ask-bill-dev` RUNNER | `DISABLED`，演示停用账号无法登录 |
 
-此外还写入 4 条邀请码（有效项目码 `BILLQA2026`、有效域码 `BILLDEV2026`、已用尽
+此外还写入 4 条邀请码（有效团队码 `BILLQA2026`、有效项目码 `BILLDEV2026`、已用尽
 `EXHAUSTED2026`、已吊销 `REVOKED2026`；库内仅存 SHA-256 与 4 位前缀）、5 条
-入域/晋升申请（`PROJECT`/`DOMAIN` × `JOIN`/`UPGRADE`，含 `PENDING`/`APPROVED`/`REJECTED`）
-以及 2 条域注册申请（`ask-ops` 待审批、`ask-data` 已驳回）。
+加入/升权申请（`PROJECT` 团队 / `DOMAIN` 项目 × `JOIN` / `UPGRADE`，含 `PENDING`/`APPROVED`/`REJECTED`）
+以及 2 条新建项目申请（`ask-ops` 待审批、`ask-data` 已驳回）。
 
 ## 3. L2 资产三级共享
 
-| 资产 | PLATFORM | DOMAIN | STAGE |
+| 资产 | `PLATFORM`（平台共享） | `DOMAIN`（项目共享） | `STAGE`（仅本团队） |
 | --- | --- | --- | --- |
-| `model_config` | `MOCK-SIM` / `MOCK-JUDGE` / `MOCK-JUDGE-2` / `MOCK-AUTHOR` | `BILL-JUDGE-STRICT` / `PLAN-ADVISOR` / `CAUSE-ANALYST` | `BILL-DEV-EXP`（已弃用）/ `PLAN-DEV-EXP` |
-| `prompt_template` | 4 套内置（v1 + 关键模板 v2） | 问账/问计/问因域级裁判 Prompt（`forked_from_id`；问计域默认停用待启用） | `BILL_DEV_DRAFT_JUDGE` DEV 私有草稿 |
-| `caliber` | 金额精度 / 日期格式 / 隐私红线 + 问账通用口径 | 各域专属口径（账单、offer、性价比、归因优先级） | `ask-bill-dev` / `ask-bill-qa` / `ask-plan-*` / `ask-cause-*` 私有口径 |
-| `data_source` | `MOCK-CYPHER-TOOL`（启用）/ `MOCK-CYPHER-LEGACY`（停用） | `BILL-CYPHER-DS` / `PLAN-CYPHER-DS` / `CAUSE-CYPHER-DS` | 同编码阶段覆盖（DEV/QA 各一套） |
-| `capability` | 14 条问账能力（含 `DRAFT` / `DEPRECATED`） | 问计 3 条、问因 4 条、问账 2 条 | 14 条阶段能力（同 key 就近路由） |
+| `model_config` | `MOCK-SIM` / `MOCK-JUDGE` / `MOCK-JUDGE-2` / `MOCK-AUTHOR` | `BILL-JUDGE-STRICT` / `PLAN-ADVISOR` / `CAUSE-ANALYST` | `BILL-DEV-EXP`（已停用）/ `PLAN-DEV-EXP` |
+| `prompt_template` | 4 套内置（v1 + 关键模板 v2） | 问账/问计/问因项目级裁判 Prompt（`forked_from_id`；问计项目默认停用待启用） | `BILL_DEV_DRAFT_JUDGE` DEV 团队私有草稿 |
+| `caliber` | 金额精度 / 日期格式 / 隐私红线 + 问账通用口径 | 各项目专属口径（账单、offer、性价比、归因优先级） | `ask-bill-dev` / `ask-bill-qa` / `ask-plan-*` / `ask-cause-*` 本团队口径 |
+| `data_source` | `MOCK-CYPHER-TOOL`（启用）/ `MOCK-CYPHER-LEGACY`（停用） | `BILL-CYPHER-DS` / `PLAN-CYPHER-DS` / `CAUSE-CYPHER-DS` | 同编码团队覆盖（DEV/QA 团队各一套） |
+| `capability` | 14 条问账能力（含 `DRAFT` / `DEPRECATED`） | 问计 3 条、问因 4 条、问账 2 条 | 14 条团队能力（同 key 就近路由） |
 | `telemetry_provider` | `TELEM-PLATFORM` | `TELEM-BILL` / `TELEM-PLAN` / `TELEM-CAUSE` / `TELEM-CAUSE-PARTIAL` / `TELEM-CAUSE-FAILED`（不可达异常样例） | — |
 
 ## 4. 环境与协议
 
-| 项目 | 环境 | 协议 / 说明 |
+| 所属团队 | 环境 | 协议 / 说明 |
 | --- | --- | --- |
 | `ask-bill-dev` | `QA-MOCK` | SSE 流式 |
 | | `QA-MOCK-JSON` | 非流式真实 Agent 报文（Basic + `conversationId` + 首轮空 `sessionid`），68 条 ACTIVE 用例默认绑定 |
@@ -131,7 +131,7 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 
 ## 5. 用例矩阵与流转
 
-| 项目 | 用例数 | 层级 |
+| 所属团队 | 用例数 | 层级 |
 | --- | --- | --- |
 | `ask-bill-dev` | 72 | `DEV_WORKING`（69 ACTIVE + 2 DRAFT + 1 DISABLED） |
 | `ask-bill-qa` | 12 | `QA_BASELINE` 8 + `QA_GOLDEN` 4 |
@@ -153,7 +153,7 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
   `REJECTED` 1 / `FAILED_PRECONDITION` 1 / `WITHDRAWN` 1；
 - `CASE_TRANSFER`（`QA_TO_DEV`）：2 条，其中 1 条携带真实 `FAIL` 执行的 `attached_trace_uid`，
   另 1 条由 `case_candidate` 坏例转交 `source_candidate_id`；
-- 资产 / 环境 / 入组 / 新域 / 自助注册审批样例：覆盖 `ASSET_PUBLISH`、`ENV_SHARE_IN_PROJECT`、`JOIN_PROJECT`、`DOMAIN_REGISTRATION`、`USER_REGISTRATION`；
+- 资产 / 环境 / 加入 / 新建项目 / 自助注册审批样例：覆盖 `ASSET_PUBLISH`（`申请项目共享`）、`ENV_SHARE_IN_PROJECT`（`申请团队共享`）、`JOIN_PROJECT`（`加入团队`）、`DOMAIN_REGISTRATION`（`新建项目`）、`USER_REGISTRATION`；
 - `case_candidate` 覆盖 `NEW` / `TRIAGED` / `PROMOTED` / `REJECTED`，跨
   `ask-bill-qa` / `ask-bill-dev` / `ask-plan-qa` / `ask-cause-qa`。
 
@@ -203,15 +203,15 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 
 ## 8. 推荐演示走查路线
 
-1. `admin` 登录：总览大盘 → 三业务域趋势 / P95 / Run 对比 → 环境对比；
-2. `bill_director`：`/domains` 查看问账域总览，在 `/approvals` 统一审批中心处理 `PENDING` 审批单（用例晋级、资产发布、入组申请）；
+1. `admin` 登录：总览大盘 → 三大项目趋势 / P95 / Run 对比 → 环境对比；
+2. `bill_director`：`/domains` 查看问账项目总览，在 `/approvals` 统一审批中心处理 `PENDING` 审批单（提交到 QA、申请项目共享、加入团队申请）；
 3. `bill_qa_lead`：QA 基线 / 黄金盲测（DEV 不可见）、失败追问自检、人工定责；
-4. `bill_dev_lead`：DEV 个人环境、多步鉴权链环境、草稿生态与本域协作；
+4. `bill_dev_lead`：DEV 个人环境、多步鉴权链环境、草稿生态与同项目协作；
 5. `qa_owner`：批量任务、续做、重试、草稿沙箱、通知订阅与外部通道；
 6. `qa_reviewer`：用例版本 `CREATE → UPDATE → ROLLBACK`、自定义 `CUSTOM_TRIAGE_ANALYST` 角色；
-7. `newcomer_demo`：`/onboarding` 填邀请码 / 提交加入申请 / 申请注册 `ask-ops` 域；
+7. `newcomer_demo`：`/onboarding` 填邀请码 / 提交加入申请 / 申请新建 `ask-ops` 项目；
 8. `platform_auditor`：审计日志、PAT 治理（有效 / 过期 / 吊销）、维护清理记录；
-9. `cause_viewer`：问因域 Trace 页查看 `TelemetryTrackPanel` 双轨调用链；
+9. `cause_viewer`：问因项目 Trace 页查看 `TelemetryTrackPanel` 双轨调用链；
 10. 退出登录，用 `qa_locked` / `qa_disabled` 验证锁定与停用账号拦截。
 
 ## 9. 验证命令

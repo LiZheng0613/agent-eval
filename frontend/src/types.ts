@@ -1227,16 +1227,32 @@ export interface PromotionGate {
   name: string
   passed: boolean
   issues: string[]
+  warnings?: string[]
   details: Record<string, unknown>
 }
 
 export interface PromotionGateReport {
   passed: boolean
+  direction?: 'DEV_TO_QA' | 'QA_TO_DEV'
   action_type: 'CREATE' | 'UPDATE'
   target_case_id: number | null
   target_version_at_submit: number | null
   gates: PromotionGate[]
   warnings: string[]
+}
+
+export interface CaseFlowSubmitResult {
+  id: number
+  kind: 'CASE_PROMOTION' | 'CASE_TRANSFER'
+  category: 'CASE'
+  status: ApprovalStatus
+  title: string
+  deep_link: string
+  direction: 'DEV_TO_QA' | 'QA_TO_DEV'
+  action_type: 'CREATE' | 'UPDATE'
+  source_case_id: number | null
+  target_case_id: number | null
+  gate_report: PromotionGateReport | null
 }
 
 export interface CasePromotion {
@@ -1314,6 +1330,8 @@ export interface CaseExecutionItem {
   case_id?: number | null
   case_code?: string | null
   case_name?: string | null
+  case_description?: string | null
+  case_tags?: string[]
   /** 用例责任人（来自用例库，执行时冗余展示） */
   owner?: string | null
   source: string
@@ -1748,6 +1766,12 @@ export interface OwnerAnalysisBucket {
   analyzed_rate: number | null
 }
 
+export interface IssueDistributionBucket {
+  issue_type: string
+  count: number
+  rate: number | null
+}
+
 export interface TaskAnalysisProgress {
   task_id: number
   total: number
@@ -1755,6 +1779,7 @@ export interface TaskAnalysisProgress {
   pending: number
   analyzed_rate: number | null
   owners: OwnerAnalysisBucket[]
+  issues: IssueDistributionBucket[]
 }
 
 export interface ProjectOwnerAnalysisProgress {
@@ -1764,6 +1789,7 @@ export interface ProjectOwnerAnalysisProgress {
   pending: number
   analyzed_rate: number | null
   owners: OwnerAnalysisBucket[]
+  issues: IssueDistributionBucket[]
 }
 
 export interface ExecutionEnvironmentMetric {
@@ -2367,6 +2393,12 @@ export interface MemberCandidate {
   email_masked: string | null
 }
 
+export interface UserOption {
+  id: number
+  username: string
+  display_name: string
+}
+
 export interface ProjectMemberList {
   direct_members: Array<ProjectMemberItem & { role_id: number }>
   inherited_members: Array<ProjectMemberItem & { role_id: number; inherited_from: { type: string; domain_id: number; domain_role_code: string; domain_role_name: string } }>
@@ -2632,9 +2664,16 @@ export interface ApprovalTimelineItem {
 
 export interface ApprovalDetail extends ApprovalItem {
   detail_json: Record<string, unknown>
-  gate_report?: Record<string, unknown> | null
+  gate_report?: PromotionGateReport | null
   source_snapshot?: Record<string, unknown>
   evidence_snapshot?: Record<string, unknown> | null
+  diff?: DiffChange[]
+  semantic_diff?: Array<{ field: string; before: unknown; after: unknown }> | null
+  target_case_tier?: CaseTier | null
+  target_snapshot_redacted?: boolean
+  can_preserve_golden?: boolean
+  has_diff?: boolean | null
+  has_semantic_diff?: boolean | null
   timeline: ApprovalTimelineItem[]
 }
 
@@ -2657,4 +2696,6 @@ export interface ApprovalPendingMapItem {
   kind: string
   status: ApprovalStatus
   title: string
+  requested_by_name?: string
+  can_open?: boolean
 }

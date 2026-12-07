@@ -133,6 +133,24 @@ class TaskRuntimeUpdate(BaseModel):
     enable_self_check: bool | None = None
 
 
+class TaskBatchDeleteRequest(BaseModel):
+    """批量删除任务入参：去重后逐条校验，不可删除的任务单独返回原因。"""
+
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class TaskBatchDeleteSkipped(BaseModel):
+    task_id: int
+    reason: str
+
+
+class TaskBatchDeleteResult(BaseModel):
+    deleted: int
+    skipped: list[TaskBatchDeleteSkipped] = Field(default_factory=list)
+    missing: list[int] = Field(default_factory=list)
+    message: str
+
+
 class TaskOut(ORMModel):
     id: int
     code: str

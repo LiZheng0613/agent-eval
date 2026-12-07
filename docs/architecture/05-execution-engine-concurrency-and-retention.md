@@ -91,9 +91,9 @@ sequenceDiagram
 
 | 缓存域 | Cache Key 命名空间 | 默认 TTL | Singleflight | 主动失效触发点 |
 | :--- | :--- | :---: | :---: | :--- |
-| **1. 三层 RBAC 权限快照** | `cache:authz:u{uid}:p{pid}:v{eu}.{ep}.{ed}.{er}` | `60s` | 否 | 用户/角色/域/项目成员或启停写操作 `bump_epoch`（不绕过 `token_version`/PAT 吊销与 PG 5-GUC 注入） |
-| **2. L2 资产只读解析** | `cache:l2:{kind}:p{pid}:d{did}:a{active}:v{plat}.{dom}.{prj}:{code}` | `120s` | 否 | L2 资产增改删/Fork/发布/回滚后按作用域 `bump_epoch`；**仅存脱敏/密文标量字段，严禁明文密钥落缓存** |
-| **3. 大盘与多领域聚合** | 项目大盘 `cache:stats:p{pid}:...`；多领域总览 **`cache:domains_overview:u{uid}:...`**（按用户隔离防泄露） | `15–30s` | 是（5s 互斥） | 任务终态、清理完成、用例/审批/域项目变更时 `bump_epoch` |
+| **1. 三层 RBAC 权限快照** | `cache:authz:u{uid}:p{pid}:v{eu}.{ep}.{ed}.{er}` | `60s` | 否 | 用户/角色/项目/团队成员或启停写操作 `bump_epoch`（不绕过 `token_version`/PAT 吊销与 PG 5-GUC 注入） |
+| **2. L2 资产只读解析** | `cache:l2:{kind}:p{pid}:d{did}:a{active}:v{plat}.{dom}.{prj}:{code}` | `120s` | 否 | L2 资产增改删/复制到本团队/共享/下线停用后按作用域 `bump_epoch`；**仅存脱敏/密文标量字段，严禁明文密钥落缓存** |
+| **3. 大盘与项目总览聚合** | 团队大盘 `cache:stats:p{pid}:...`；项目总览 **`cache:domains_overview:u{uid}:...`**（按用户隔离防泄露） | `15–30s` | 是（5s 互斥） | 任务终态、清理完成、用例/审批/项目与团队变更时 `bump_epoch` |
 | **4. Worker 进程微缓存** | 进程内有界 `OrderedDict`（≤512 项） | `5s` | — | 缓存 `BatchTask.qps_limit` 等高频点查只读元数据 |
 
 - **严禁缓存的对象**：`execution_record` 队列/租约状态、`batch_task.control_state`、`approval_request` 审批状态、`gold_query` 取证核验、`sys_api_token` 吊销状态与 JWT 黑名单、任何明文密钥或敏感环境变量值。
@@ -119,4 +119,4 @@ sequenceDiagram
 | `env_archive` | 14 天 | `DEV_ENV_ARCHIVE_DAYS` | 自动归档 DEV 阶段长期闲置的 `PERSONAL` 环境 |
 
 - **安全校验**：强制 `TASK_RETENTION_DAYS >= EXECUTION_RETENTION_DAYS >= TRACE_RETENTION_DAYS >= 1`；永不删除 `gold_query.is_active=true` 与用例版本；默认 `CLEANUP_DRY_RUN=true` 确认后再开启真实清理；
-- **接口与权限**：项目内 `/maintenance/*` 需项目 `maintenance:read` / `maintenance:write`（锁单项目 `lock:maintenance:cleanup:p_{pid}`）；全平台跨项目（含停用项目）清理走 `cron` 或 `POST /ops/maintenance/cleanup/run`（平台级 `ops:cleanup`，仅 `SYSTEM_ADMIN`）；支持命令行 `python scripts/cleanup_data.py --preview | --dry-run | --execute`。
+- **接口与权限**：团队内 `/maintenance/*` 需团队 `maintenance:read` / `maintenance:write`（锁单团队 `lock:maintenance:cleanup:p_{pid}`）；平台跨团队（含停用项目/团队）清理走 `cron` 或 `POST /ops/maintenance/cleanup/run`（平台级 `ops:cleanup`，仅 `SYSTEM_ADMIN`）；支持命令行 `python scripts/cleanup_data.py --preview | --dry-run | --execute`。

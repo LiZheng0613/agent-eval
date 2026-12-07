@@ -43,7 +43,7 @@ from agent_eval.core.control_store import control_store
 from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from agent_eval.core.logging import get_logger
 from agent_eval.core.schedule_time import normalize_local, normalize_weekdays, parse_time_text
-from agent_eval.core.search import keyword_condition
+from agent_eval.core.search import json_array_keyword_condition, keyword_condition
 from agent_eval.core.security import get_current_operator, get_current_user
 from agent_eval.db.base import now
 from agent_eval.db.session import (
@@ -74,6 +74,9 @@ from agent_eval.schemas.task import (
     CaseRetryResult,
     CaseRetrySkipped,
     RetryCandidateGroup,
+    TaskBatchDeleteRequest,
+    TaskBatchDeleteResult,
+    TaskBatchDeleteSkipped,
     TaskCreate,
     TaskMetrics,
     TaskOut,
@@ -915,6 +918,99 @@ async def get_task(task_id: int, db: AsyncSession = Depends(get_db)) -> TaskOut:
     return await _task_out(db, task)
 
 
+async def _task_delete_block_reason(db: AsyncSession, task: BatchTask) -> str | None:
+    """删除前置校验：单删/批删共用，返回不可删除原因（None 表示可删）。"""
+    if task.status in {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}:
+        return "任务等待启动或正在执行，请先终止后再删除"
+    if str(task.control_state) == ControlState.ABORTING.value:
+        return "任务正在终止中，请稍后再删除"
+    has_retry = await db.scalar(
+        select(CaseRetryQueue.id)
+        .where(
+            CaseRetryQueue.task_id == task.id,
+            CaseRetryQueue.status.in_(("QUEUED", "RUNNING")),
+        )
+        .limit(1)
+    )
+    if has_retry is not None:
+        return "任务仍有排队或执行中的单用例重试，请稍后再删除"
+    has_active_derived = await db.scalar(
+        select(BatchTask.id)
+        .where(
+            or_(
+                BatchTask.schedule_source_id == task.id,
+                BatchTask.round_prev_id == task.id,
+            ),
+            BatchTask.status.in_(
+                (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
+            ),
+        )
+        .limit(1)
+    )
+    if has_active_derived is not None:
+        return "该任务仍有派生批次在执行或等待启动，请先停止后再删除"
+    return None
+
+
+@router.post(
+    "/batch-delete",
+    response_model=TaskBatchDeleteResult,
+    summary="批量删除批量任务",
+    dependencies=[Depends(require_permission("task:delete"))],
+)
+async def batch_delete_tasks(
+    payload: TaskBatchDeleteRequest,
+    db: AsyncSession = Depends(get_db),
+) -> TaskBatchDeleteResult:
+    """批量硬删除任务及其执行明细。
+
+    不可删除（执行中/等待启动/仍有在途重试或派生批次）的任务不会中断整批，
+    单独归入 skipped 并说明原因；不存在的 id 归入 missing。
+    """
+    task_ids = list(dict.fromkeys(int(task_id) for task_id in payload.ids))
+    # 一次性锁住本次涉及的已存在任务，避免「检查通过后又被调度器拉起」的竞态。
+    rows = (
+        await db.execute(
+            select(BatchTask)
+            .where(BatchTask.id.in_(task_ids))
+            .with_for_update()
+        )
+    ).scalars().all()
+    tasks_by_id = {int(task.id): task for task in rows}
+    deleted_ids: list[int] = []
+    skipped: list[TaskBatchDeleteSkipped] = []
+    for task_id in task_ids:
+        task = tasks_by_id.get(task_id)
+        if task is None:
+            continue
+        reason = await _task_delete_block_reason(db, task)
+        if reason:
+            skipped.append(TaskBatchDeleteSkipped(task_id=task_id, reason=reason))
+            continue
+        # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
+        await _purge_task_executions(db, task_id)
+        await db.execute(
+            delete(CaseRetryQueue).where(CaseRetryQueue.task_id == task_id)
+        )
+        await db.delete(task)
+        deleted_ids.append(task_id)
+    missing = [task_id for task_id in task_ids if task_id not in tasks_by_id]
+    await db.commit()
+    for task_id in deleted_ids:
+        await control_store.clear(task_id)
+    message = f"已删除 {len(deleted_ids)} 个任务"
+    if skipped:
+        message += f"，{len(skipped)} 个跳过"
+    if missing:
+        message += f"，{len(missing)} 个不存在"
+    return TaskBatchDeleteResult(
+        deleted=len(deleted_ids),
+        skipped=skipped,
+        missing=missing,
+        message=message,
+    )
+
+
 @router.delete(
     "/{task_id}",
     response_model=MessageResponse,
@@ -931,35 +1027,9 @@ async def delete_task(
     )
     if task is None:
         raise NotFoundError("批量任务不存在")
-    if task.status in {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}:
-        raise ConflictError("任务等待启动或正在执行，请先终止后再删除")
-    if str(task.control_state) == ControlState.ABORTING.value:
-        raise ConflictError("任务正在终止中，请稍后再删除")
-    has_retry = await db.scalar(
-        select(CaseRetryQueue.id)
-        .where(
-            CaseRetryQueue.task_id == task_id,
-            CaseRetryQueue.status.in_(("QUEUED", "RUNNING")),
-        )
-        .limit(1)
-    )
-    if has_retry is not None:
-        raise ConflictError("任务仍有排队或执行中的单用例重试，请稍后再删除")
-    has_active_derived = await db.scalar(
-        select(BatchTask.id)
-        .where(
-            or_(
-                BatchTask.schedule_source_id == task_id,
-                BatchTask.round_prev_id == task_id,
-            ),
-            BatchTask.status.in_(
-                (TaskStatus.PENDING.value, TaskStatus.RUNNING.value)
-            ),
-        )
-        .limit(1)
-    )
-    if has_active_derived is not None:
-        raise ConflictError("该任务仍有派生批次在执行或等待启动，请先停止后再删除")
+    reason = await _task_delete_block_reason(db, task)
+    if reason:
+        raise ConflictError(reason)
     code = task.code
     # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
     await _purge_task_executions(db, task_id)
@@ -1813,6 +1883,12 @@ async def task_executions(
     task_id: int,
     status: str | None = None,
     keyword: str | None = None,
+    owner: str | None = None,
+    mark_status: str | None = Query(
+        default=None,
+        pattern="^(MARKED|UNMARKED)$",
+        description="人工标记状态：MARKED 已标记 / UNMARKED 未标记",
+    ),
     min_score: float | None = Query(default=None, ge=0, le=100, description="最低得分"),
     max_score: float | None = Query(default=None, ge=0, le=100, description="最高得分"),
     sort: str | None = Query(
@@ -1847,15 +1923,41 @@ async def task_executions(
         conditions = [ExecutionRecord.task_id == task_id]
     if status:
         conditions.append(ExecutionRecord.status == status)
-    keyword_filter = keyword_condition((TestCase.code, TestCase.name), keyword)
-    if keyword_filter is not None:
+    # 用例筛选与用例库搜索保持同一口径：关键词覆盖编号 / 名称 / 描述 / 负责人 / 标签。
+    case_filters: list[Any] = []
+    keyword_clauses = [
+        clause
+        for clause in (
+            keyword_condition(
+                (TestCase.name, TestCase.code, TestCase.description, TestCase.owner),
+                keyword,
+            ),
+            json_array_keyword_condition(TestCase.tags, keyword),
+        )
+        if clause is not None
+    ]
+    if keyword_clauses:
+        case_filters.append(or_(*keyword_clauses))
+    owner_filter = keyword_condition((TestCase.owner,), owner)
+    if owner_filter is not None:
+        case_filters.append(owner_filter)
+    if case_filters:
         conditions.append(
-            ExecutionRecord.case_id.in_(select(TestCase.id).where(keyword_filter))
+            ExecutionRecord.case_id.in_(select(TestCase.id).where(*case_filters))
         )
     if min_score is not None:
         conditions.append(ExecutionRecord.total_score >= min_score)
     if max_score is not None:
         conditions.append(ExecutionRecord.total_score <= max_score)
+    if mark_status:
+        marked_condition = or_(
+            ExecutionRecord.manual_issue_type.is_not(None),
+            ExecutionRecord.manual_root_cause.is_not(None),
+            ExecutionRecord.marked_at.is_not(None),
+        )
+        conditions.append(
+            marked_condition if mark_status == "MARKED" else not_(marked_condition)
+        )
 
     if sort == "score_desc":
         order_by = [ExecutionRecord.total_score.desc().nulls_last(), ExecutionRecord.id.desc()]
@@ -1896,44 +1998,59 @@ async def task_executions(
         ).all()
         attempt_counts = {int(case_id): int(count) for case_id, count in count_rows}
 
-    # 只需要 code/name/owner 三个标量；避免整行加载 TestCase 的大列。
+    # 只取展示 / 筛选所需的标量列，避免整行加载 TestCase 的大 JSON 列。
     case_map = {
-        int(case_id): (code, name, owner)
-        for case_id, code, name, owner in (
+        int(row.id): {
+            "code": row.code,
+            "name": row.name,
+            "description": row.description,
+            "tags": row.tags,
+            "owner": row.owner,
+        }
+        for row in (
             await db.execute(
-                select(TestCase.id, TestCase.code, TestCase.name, TestCase.owner).where(
-                    TestCase.id.in_({record.case_id for record in rows})
-                )
+                select(
+                    TestCase.id,
+                    TestCase.code,
+                    TestCase.name,
+                    TestCase.description,
+                    TestCase.tags,
+                    TestCase.owner,
+                ).where(TestCase.id.in_({record.case_id for record in rows}))
             )
         ).all()
     }
-    items = [
-        CaseExecutionItem(
-            id=record.id,
-            task_id=record.task_id,
-            case_id=record.case_id,
-            case_code=case_map.get(record.case_id, (None, None, None))[0],
-            case_name=case_map.get(record.case_id, (None, None, None))[1],
-            owner=case_map.get(record.case_id, (None, None, None))[2],
-            source=record.source,
-            status=record.status,
-            attempt_no=record.attempt_no,
-            attempt_count=attempt_counts.get(record.case_id, 1),
-            error_kind=record.error_kind,
-            pass_flag=record.pass_flag,
-            total_score=record.total_score,
-            case_version=record.case_version,
-            turns_used=record.turns_used,
-            latency_ms=record.latency_ms,
-            ttft_ms=record.ttft_ms,
-            started_at=record.started_at,
-            finished_at=record.finished_at,
-            manual_issue_type=record.manual_issue_type,
-            manual_root_cause=record.manual_root_cause,
-            marked_at=record.marked_at,
+    items = []
+    for record in rows:
+        case_info = case_map.get(record.case_id, {})
+        items.append(
+            CaseExecutionItem(
+                id=record.id,
+                task_id=record.task_id,
+                case_id=record.case_id,
+                case_code=case_info.get("code"),
+                case_name=case_info.get("name"),
+                case_description=case_info.get("description"),
+                case_tags=list(case_info.get("tags") or []),
+                owner=case_info.get("owner"),
+                source=record.source,
+                status=record.status,
+                attempt_no=record.attempt_no,
+                attempt_count=attempt_counts.get(record.case_id, 1),
+                error_kind=record.error_kind,
+                pass_flag=record.pass_flag,
+                total_score=record.total_score,
+                case_version=record.case_version,
+                turns_used=record.turns_used,
+                latency_ms=record.latency_ms,
+                ttft_ms=record.ttft_ms,
+                started_at=record.started_at,
+                finished_at=record.finished_at,
+                manual_issue_type=record.manual_issue_type,
+                manual_root_cause=record.manual_root_cause,
+                marked_at=record.marked_at,
+            )
         )
-        for record in rows
-    ]
     return Page[CaseExecutionItem](
         items=items, total=int(total), page=page, page_size=page_size
     )
@@ -1942,15 +2059,15 @@ async def task_executions(
 @router.get(
     "/{task_id}/analysis-progress",
     response_model=TaskAnalysisProgress,
-    summary="批次责任人分析进度",
+    summary="批次失败用例分析进度",
 )
 async def task_analysis_progress(
     task_id: int, db: AsyncSession = Depends(get_db)
 ) -> TaskAnalysisProgress:
-    """按用例责任人汇总本批次已执行用例的分析完成情况。
+    """按用例责任人汇总本批次失败用例的分析完成情况与问题归属分布。
 
-    分母只统计已产生执行结果的用例（同用例取最新一次），未执行用例不参与，
-    避免进度被尚未运行的部分长期拉低。已分析沿用执行人工标记口径。
+    同一用例取最新一次执行：失败后重试通过的不再计入待分析；
+    已分析沿用执行人工标记口径。
     """
     await _get_task(db, task_id)
     progress = await compute_analysis_progress(db, task_id=task_id)

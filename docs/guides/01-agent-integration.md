@@ -11,7 +11,7 @@ scope: Backend / Adapter / Environment / Integration / Auth Pipeline / CookieJar
 # 01 · Agent 真实报文对接配置指南
 
 > 适用场景：被测 Agent 平台「单步前置取 `conversationId` → 多步 ToC 登录/建会话（`pre_hooks[]` + 双向 Cookie 桥接）→ 首轮/多轮对话 → 绑定外部运行底座回填」的完整对接方式。
-> 平台版本：包含 `timestamp_iso` 运行时变量、环境级 Basic 鉴权、mTLS、多步前置鉴权链 `pre_hooks[]`、单执行隔离 `CookieJar`、`cookies_template`、同域 DEV 调试代理与外部 `TelemetryProvider` 绑定（详见 [`03 · 被测 Agent 协议对接与外部底座`](../architecture/03-agent-integration-and-telemetry.md)）。
+> 平台版本：包含 `timestamp_iso` 运行时变量、环境级 Basic 鉴权、mTLS、多步前置鉴权链 `pre_hooks[]`、单执行隔离 `CookieJar`、`cookies_template`、同项目 DEV 调试代理与外部 `TelemetryProvider` 绑定（详见 [`03 · 被测 Agent 协议对接与外部底座`](../architecture/03-agent-integration-and-telemetry.md)）。
 > 本地 Mock 已内置等价接口，可按本文先离线跑通再切换真实环境。
 
 ---
@@ -184,10 +184,10 @@ scope: Backend / Adapter / Environment / Integration / Auth Pipeline / CookieJar
   3. 当前前置步骤 `cookies` / 主对话 `cookies_template`
   4. 请求 `headers` 中显式书写的 `Cookie` 头（不区分大小写合并摘除后重拼为唯一 `Cookie` 头）
 
-#### 2.4.2 绑定外部运行底座与同域 DEV 调试代理
+#### 2.4.2 绑定外部运行底座与同项目 DEV 调试代理
 
 - **绑定外部运行底座**：在环境编辑弹窗底部选择 **「绑定外部运行底座」**（`telemetry_provider_id`），并填写 **「底座绑定参数（JSON）」**（`telemetry_binding`，如 `{"agent_code":"bill-qa-v2","sync_enabled":true,"async_enabled":true}`）。`telemetry_binding` 仅填写非敏感环境参数，外部底座的认证凭据统一维护在 `TelemetryProvider.auth_config`（详见 [`02 · 外部运行底座 Trace 回填定制指南`](02-telemetry-provider-custom.md)）。
-- **同域 DEV 单条调试代理（`allow_dev_debug`）**：仅 **QA 共享环境**（`SHARED`）且拥有 `env:manage_shared` 权限的成员可勾选 **「允许同域 DEV 单条调试代理（allow_dev_debug）」**。开启后，同业务域 DEV 成员可在 DEV 环境安全发起单条代理调试（可用临时 `debug_variables` 覆盖账号密码试跑多步前置链）；代理返回的响应体、请求预览与日志对 `Cookie`、`Authorization` 与所有提取密钥强制脱敏，绝不回传 QA 共享密钥明文。
+- **同项目 DEV 单条调试代理（`allow_dev_debug`）**：仅 **QA 共享环境**（`SHARED`）且拥有 `env:manage_shared` 权限的成员可勾选 **「允许同项目 DEV 单条调试代理（allow_dev_debug）」**。开启后，同项目 DEV 团队成员可在 DEV 团队安全发起单条代理调试（可用临时 `debug_variables` 覆盖账号密码试跑多步前置链）；代理返回的响应体、请求预览与日志对 `Cookie`、`Authorization` 与所有提取密钥强制脱敏，绝不回传 QA 共享密钥明文。
 
 ### 2.5 请求体模板
 

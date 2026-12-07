@@ -315,16 +315,16 @@ async def dataset_stats(db: AsyncSession = Depends(get_db)) -> list[DatasetStatI
 @router.get(
     "/owner-analysis",
     response_model=ProjectOwnerAnalysisProgress,
-    summary="责任人分析进度",
+    summary="失败用例责任人分析进度",
 )
 async def owner_analysis_progress(
     days: int = Query(default=30, ge=1, le=90, description="统计最近 N 天"),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectOwnerAnalysisProgress:
-    """项目大盘：按用例责任人汇总最近 N 天的批量执行分析进度。
+    """项目大盘：按用例责任人汇总最近 N 天的失败用例分析进度。
 
     口径与批量任务详情一致：同一任务内同一用例只取最新一次执行，
-    排除沙盒试跑；人工标记任一字段非空即视为已分析。
+    只统计失败终态，排除沙盒试跑；人工标记任一字段非空即视为已分析。
     """
     since = datetime.now() - timedelta(days=days)
 

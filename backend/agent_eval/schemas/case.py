@@ -611,9 +611,36 @@ class ImportResult(BaseModel):
 
 
 class CaseBatchDeleteRequest(BaseModel):
-    """批量删除用例入参：去重后逐块软删除，避免超大 IN 列表。"""
+    """批量删除用例入参：按 ID 列表或筛选条件删除，二者至少提供一种。"""
 
-    ids: list[int] = Field(min_length=1, max_length=10000)
+    ids: list[int] | None = Field(default=None, max_length=10000)
+    case_type: CaseType | None = None
+    status: str | None = None
+    tag: str | None = None
+    environment_id: int | None = None
+    grading_mode: GradingMode | None = None
+    review_status: str | None = None
+    owner: str | None = None
+    keyword: str | None = None
+
+    @model_validator(mode="after")
+    def _require_delete_scope(self) -> CaseBatchDeleteRequest:
+        has_filters = any(
+            value not in (None, "")
+            for value in (
+                self.case_type,
+                self.status,
+                self.tag,
+                self.environment_id,
+                self.grading_mode,
+                self.review_status,
+                self.owner,
+                self.keyword,
+            )
+        )
+        if not self.ids and not has_filters:
+            raise ValueError("请提供待删除的用例 ID，或至少一个筛选条件")
+        return self
 
 
 class CaseBatchDeleteResult(BaseModel):
@@ -629,6 +656,8 @@ class CaseExecutionItem(BaseModel):
     case_id: int | None = None
     case_code: str | None = None
     case_name: str | None = None
+    case_description: str | None = None
+    case_tags: list[str] = Field(default_factory=list)
     owner: str | None = None
     source: str
     status: str

@@ -15,19 +15,23 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 
 ## 1. 组织工作空间模型与 39 表数据分层
 
-### 1.1 三层组织模型（`models/workspace.py`）
+### 1.1 术语对齐与三层组织模型（`models/workspace.py`）
 
-平台采用 **`Platform → AgentDomain（业务域）→ Project（阶段项目）`** 三层组织结构：
+> **Plan A 术语映射规范（界面与文档统一口径，后端 API/DB 保持兼容）**：
+> - **面向用户统一四级层级**：`个人（PERSONAL） < 团队（Project / STAGE） < 项目（AgentDomain / DOMAIN） < 平台（PLATFORM）`
+> - **内部代码/数据库标识符不变**：`AgentDomain`（表 `agent_domain`、作用域 `DOMAIN`）对应界面中的 **「项目」**；`Project`（表 `project`、`stage = DEV|QA`、作用域 `STAGE`/`PROJECT`）对应界面中的 **「团队」**；`PLATFORM` 对应 **「平台」**。本文在阐述用户概念时统一使用 **团队 / 项目 / 平台**，涉及代码、表名、权限码与枚举值时保留精确标识对照。
 
-| 模型 | 物理表 | 核心约束与语义 |
-| :--- | :--- | :--- |
-| **`AgentDomain`** | `agent_domain` | `code` 唯一且创建后不可改；代表独立业务 Agent（如 `ask-bill`）；停用后其下所有项目访问、令牌、定时任务与 Worker 抢占立即阻断 |
-| **`DomainMember`** | `domain_member` | `UNIQUE(domain_id, user_id)`；绑定 `scope='DOMAIN'` 角色，支持一主多域，按阶段派生 `DEV`/`QA` 项目权限并治理域级共享资产 |
-| **`Project`** | `project` | `domain_id` FK(`RESTRICT`)、`code` 唯一、`stage`（`DEV`\|`QA` 创建后不可改）、**`UNIQUE(domain_id, stage)`**（严格保障 `1 域 = 1 DEV + 1 QA`）；含 `max_concurrency` 与三类留存天数（默认 DEV 14/30/30 天，QA 180/180/180 天） |
-| **`ProjectMember`** | `project_member` | `UNIQUE(project_id, user_id)`；绑定 `scope='PROJECT'` 角色，决定单项目内直属业务权限 |
-| **`ProjectInvite`** | `project_invite` | 仅存 SHA-256 `code_hash` 与前缀；支持项目/域邀请码，`SELECT ... FOR UPDATE` 原子核销防超发 |
-| **`ApprovalRequest`** | `approval_request` | 全平台唯一审批事实表（详见 [`02-unified-approval-and-asset-governance.md`](02-unified-approval-and-asset-governance.md)） |
-| **`SysApiToken`** | `sys_api_token` | 用户绑定型三类 API/MCP 令牌（`PROJECT` / `USER` / `GLOBAL`），仅存 SHA-256 哈希，明文签发仅展示一次 |
+平台采用 **`平台（Platform）→ 项目（AgentDomain）→ 团队（Project，DEV/QA）`** 三层组织结构：
+
+| 模型 | 物理表 | 界面名称 | 核心约束与语义 |
+| :--- | :--- | :--- | :--- |
+| **`AgentDomain`** | `agent_domain` | **项目** | `code` 唯一且创建后不可改；代表独立业务 Agent（如 `ask-bill`）；停用后其下所有团队访问、令牌、定时任务与 Worker 抢占立即阻断 |
+| **`DomainMember`** | `domain_member` | **项目成员** | `UNIQUE(domain_id, user_id)`；绑定 `scope='DOMAIN'` 项目角色，支持一主多项目，按 `DEV`/`QA` 自动继承团队权限并治理项目共享资产 |
+| **`Project`** | `project` | **团队** | `domain_id` FK(`RESTRICT`)、`code` 唯一、`stage`（`DEV`\|`QA` 创建后不可改）、**`UNIQUE(domain_id, stage)`**（严格保障 `1 项目 = 1 DEV 团队 + 1 QA 团队`）；含 `max_concurrency` 与三类留存天数（默认 DEV 14/30/30 天，QA 180/180/180 天） |
+| **`ProjectMember`** | `project_member` | **团队成员** | `UNIQUE(project_id, user_id)`；绑定 `scope='PROJECT'` 团队角色，决定单团队内直属业务权限 |
+| **`ProjectInvite`** | `project_invite` | **团队/项目邀请码** | 仅存 SHA-256 `code_hash` 与前缀；支持团队/项目邀请码，`SELECT ... FOR UPDATE` 原子核销防超发 |
+| **`ApprovalRequest`** | `approval_request` | **审批单** | 全平台唯一审批事实表（详见 [`02-unified-approval-and-asset-governance.md`](02-unified-approval-and-asset-governance.md)） |
+| **`SysApiToken`** | `sys_api_token` | **API / MCP 令牌** | 用户绑定型三类 API/MCP 令牌（`PROJECT` 团队级 / `USER` 个人多团队 / `GLOBAL` 超管全局），仅存 SHA-256 哈希，明文签发仅展示一次 |
 
 ### 1.2 全平台 39 张物理表五层隔离矩阵
 
@@ -35,8 +39,8 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | :--- | :---: | :--- | :--- |
 | **L1 平台控制面层** | 14 | 无 RLS；由应用层平台权限码（`require_platform_permission`）与归属校验控制 | `agent_domain`, `domain_member`, `project`, `project_member`, `project_invite`, `sys_api_token`, `sys_user`, `sys_role`, `sys_permission`, `sys_user_role`, `sys_role_permission`, `sys_audit_log`, `grader_eval`, `notification_event` |
 | **L2 混合共享资产层** | 7 | 三态互斥约束 `ck_*_scope_exclusive`（`project_id IS NULL OR domain_id IS NULL`）；RLS：`p_hybrid_select` + `p_hybrid_write`（校验 `app.can_write_domain`） | `model_config`, `prompt_template`, `prompt_template_version`, `data_source`, `capability`, `caliber`, `telemetry_provider` |
-| **L3 项目强隔离业务层** | 13 | `project_id NOT NULL`；RLS：`p_tenant_isolation`（严格匹配 `app.current_project_id`） | `environment`, `environment_variable`, `test_case`, `test_case_revision`, `gold_query`, `fact_result`, `case_candidate`, `batch_task`, `case_retry_request`, `execution_record`, `turn_trace`, `judge_result`, `maintenance_run` |
-| **统一审批参与方隔离表** | 1 | RLS：`p_approval_participant`（申请人 / 源目标项目 / 目标域维护者） | `approval_request` |
+| **L3 团队强隔离业务层** | 13 | `project_id NOT NULL`；RLS：`p_tenant_isolation`（严格匹配 `app.current_project_id`） | `environment`, `environment_variable`, `test_case`, `test_case_revision`, `gold_query`, `fact_result`, `case_candidate`, `batch_task`, `case_retry_request`, `execution_record`, `turn_trace`, `judge_result`, `maintenance_run` |
+| **统一审批参与方隔离表** | 1 | RLS：`p_approval_participant`（申请人 / 源目标团队 / 目标项目维护者） | `approval_request` |
 | **用户私有通知层** | 4 | `user_id NOT NULL`；RLS：`p_user_owned`（严格匹配 `app.current_user_id`） | `notification_preference`, `notification_channel`, `notification_subscription`, `notification_delivery` |
 
 ---
@@ -50,49 +54,49 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | 作用域 | 分组 | 核心权限码 |
 | :--- | :--- | :--- |
 | **`PLATFORM`** | 账号与角色 | `user:read`, `user:write`, `user:reset_password`, `role:read`, `role:write`, `role:assign` |
-| **`PLATFORM`** | 全局域与运维 | `domain:manage`, `audit:read`, `grader:run`, `ops:workers:read`, `ops:workers:drain`, `ops:platform:read`, `ops:cleanup` |
+| **`PLATFORM`** | 全局项目与运维 | `domain:manage`, `audit:read`, `grader:run`, `ops:workers:read`, `ops:workers:drain`, `ops:platform:read`, `ops:cleanup` |
 | **`PLATFORM`** | 个人自服务通知 | `notification:read`, `notification:subscribe_self`（允许用户 PAT 勾选，服务层强绑 `user_id == current_user.id`） |
-| **`DOMAIN`** | 所属业务域治理 | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` |
-| **`PROJECT`** | 项目治理与令牌 | `project:read`, `project:manage`, `project:members:manage`, `project:tokens:self`, `project:tokens:manage` |
+| **`DOMAIN`** | 所属项目治理 | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` |
+| **`PROJECT`** | 团队治理与令牌 | `project:read`, `project:manage`, `project:members:manage`, `project:tokens:self`, `project:tokens:manage` |
 | **`PROJECT`** | 大盘 / 用例 / 流转 | `dashboard:read`, `stats:read`, `case:read/create/update/delete/import/export/review/freeze/rollback/debug/tier_golden`, `case_flow:pull/promote_submit/promote_approve` |
 | **`PROJECT`** | 任务 / 执行 / 基础设施 | `task:read/create/stop/delete/export`, `execution:read/retry/export/annotate`, `environment:read/write/secret_read`, `env:manage_shared`, `model:read/write/test/secret_read`, `telemetry_provider:read/write` |
 | **`PROJECT`** | 评测资产与清理 | `prompt:read/write/rollback`, `capability:read/write/execute`, `caliber:read/write`, `candidate:read/triage/promote`, `maintenance:read/write` |
 
-### 2.2 11 个内置角色与双阶段派生机制
+### 2.2 11 个内置角色与团队继承机制
 
 #### L0 平台角色（`scope = "PLATFORM"`）
 
 | 角色编码 | 名称 | 权限范围 | 保护规则 |
 | :--- | :--- | :--- | :--- |
-| `SYSTEM_ADMIN` | 系统管理员 | 隐式全量（穿透全部平台、域与项目） | 不可改权/禁用/删除；全平台至少保留 1 名活跃超管 |
+| `SYSTEM_ADMIN` | 系统管理员 | 隐式全量（穿透全部平台、项目与团队） | 不可改权/禁用/删除；全平台至少保留 1 名活跃超管 |
 | `PLATFORM_AUDITOR` | 平台审计员 | `audit:read`, `user:read`, `role:read`, `ops:workers:read`, `ops:platform:read`, `notification:read` | 全平台只读审计与运维观测，无业务数据写权 |
-| `PLATFORM_MEMBER` | 普通平台成员 | `notification:read`, `notification:subscribe_self` | 所有用户默认底座，无任何业务项目越权 |
+| `PLATFORM_MEMBER` | 普通平台成员 | `notification:read`, `notification:subscribe_self` | 所有用户默认底座，无任何业务团队越权 |
 
-#### L1 业务域角色（`scope = "DOMAIN"`）
+#### L1 项目角色（`scope = "DOMAIN"`）
 
-`sys_role` 通过 `dev_role_id` / `qa_role_id` 指向活跃 `PROJECT` 角色（可为 `NULL` 表示无权进入该阶段），原生支持自定义域角色：
+`sys_role` 通过 `dev_role_id` / `qa_role_id` 指向活跃 `PROJECT` 团队角色（可为 `NULL` 表示无权进入对应团队），原生支持自定义项目角色：
 
-| 角色编码 | 域级治理权限 | 派生 **DEV** 角色 | 派生 **QA** 角色 | 典型岗位 |
+| 角色编码 | 项目级治理权限 | 继承 **DEV 团队** 角色 | 继承 **QA 团队** 角色 | 典型岗位 |
 | :--- | :--- | :--- | :--- | :--- |
-| `DOMAIN_OWNER` | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` | `PROJECT_OWNER` | `PROJECT_OWNER` | 业务域总负责人 |
-| `DOMAIN_QA_LEAD` | `domain:read`, `domain:asset_write` | `PROJECT_VIEWER` | `PROJECT_OWNER` | 测试主管（QA 全权 + 域共享标准 + DEV 观测） |
-| `DOMAIN_DEV_LEAD` | `domain:read` | `PROJECT_OWNER` | `PROJECT_VIEWER` | 开发主管（DEV 全权 + QA 回归只读观测） |
-| `DOMAIN_VIEWER` | `domain:read` | `PROJECT_VIEWER` | `PROJECT_VIEWER` | 产品 / 架构师跨阶段只读 |
+| `DOMAIN_OWNER` | `domain:read`, `domain:members:manage`, `domain:projects:manage`, `domain:asset_write` | `PROJECT_OWNER` | `PROJECT_OWNER` | 项目总负责人 |
+| `DOMAIN_QA_LEAD` | `domain:read`, `domain:asset_write` | `PROJECT_VIEWER` | `PROJECT_OWNER` | 测试主管（QA 团队全权 + 项目共享标准 + DEV 观测） |
+| `DOMAIN_DEV_LEAD` | `domain:read` | `PROJECT_OWNER` | `PROJECT_VIEWER` | 开发主管（DEV 团队全权 + QA 回归只读观测） |
+| `DOMAIN_VIEWER` | `domain:read` | `PROJECT_VIEWER` | `PROJECT_VIEWER` | 产品 / 架构师跨团队只读 |
 
-#### L2 项目角色（`scope = "PROJECT"`）
+#### L2 团队角色（`scope = "PROJECT"`）
 
 | 角色编码 | 核心权限边界 | 典型岗位 |
 | :--- | :--- | :--- |
-| `PROJECT_VIEWER` | 项目全模块在线只读 + `project:read`；无写权、无导出、无密钥、无 PAT | 项目观察者 |
-| `PROJECT_RUNNER` | `VIEWER` + 用例/任务/执行/个人环境/Prompt 日常读写、调试、导出、流转提交 + `project:tokens:self` | 普通开发（DEV）/ 普通测试（QA） |
-| `PROJECT_MAINTAINER` | `RUNNER` + 审核/冻结/回滚、流转审批、模型/口径/能力维护、阶段密钥读取、项目清理；在 QA 空间额外具备 `case:tier_golden`、`env:manage_shared` 与同域共享资产写权 | 开发骨干 / QA 审核人 |
-| `PROJECT_OWNER` | `MAINTAINER` + `project:manage` + `project:members:manage` + `project:tokens:manage` | 单项目负责人 |
+| `PROJECT_VIEWER` | 团队全模块在线只读 + `project:read`；无写权、无导出、无密钥、无 PAT | 团队观察者 |
+| `PROJECT_RUNNER` | `VIEWER` + 用例/任务/执行/个人环境/Prompt 日常读写、调试、导出、跨团队流转提交 + `project:tokens:self` | 普通开发（DEV）/ 普通测试（QA） |
+| `PROJECT_MAINTAINER` | `RUNNER` + 审核/冻结/回滚、流转审批、模型/口径/能力维护、团队密钥读取、数据清理；在 QA 团队额外具备 `case:tier_golden`、`env:manage_shared` 与项目共享资产写权 | 开发骨干 / QA 审核人 |
+| `PROJECT_OWNER` | `MAINTAINER` + `project:manage` + `project:members:manage` + `project:tokens:manage` | 单团队负责人 |
 
 ### 2.3 实时算权、引用保护与会话失效规则
 
-1. **项目有效权限唯一真相源**（`core/project_scope.py::compute_project_permissions`）：
+1. **团队有效权限唯一真相源**（`core/project_scope.py::compute_project_permissions`）：
    - 非受限 `SYSTEM_ADMIN` → 全量权限；
-   - 普通用户 → `直属 ProjectMember 权限 ∪ 所属域 DomainMember 按当前 stage 派生权限 ∪ (非 PAT 保留平台 audit:read) ∪ {"project:read"}`；
+   - 普通用户 → `直属 ProjectMember 权限 ∪ 所属项目 DomainMember 按当前 DEV/QA 团队继承权限 ∪ (非 PAT 保留平台 audit:read) ∪ {"project:read"}`；
    - 无任何命中时 **Fail-Closed 直接返回 `403`**。
 2. **自定义角色删除 6 处引用保护**：删除前综合校验 `sys_user_role`、`domain_member`、`project_member`、`sys_role.dev_role_id/qa_role_id`、未吊销 `project_invite`、待审 `approval_request`，任一存在引用返回 `409 Conflict`。
 3. **升权零中断、降权秒失效**：
@@ -125,22 +129,22 @@ flowchart LR
 | GUC 变量 | 作用 |
 | :--- | :--- |
 | `app.bypass_rls` | 默认 `'off'`；仅 `open_bypass_session()` 与 `temporary_bypass_rls()` 短作用域设为 `'on'`，退出后 `finally` 无条件复位 |
-| `app.current_project_id` | 锁定 L3 强隔离表与 L2 `STAGE` 行 |
-| `app.current_domain_id` | 锁定 L2 `DOMAIN` 行与 `approval_request` 业务域边界 |
-| `app.can_write_domain` | 仅当前主体持有对应域 `domain:asset_write`（含域成员及 QA 维护者）或非降权超管时为 `'on'` |
+| `app.current_project_id` | 锁定 L3 团队强隔离表与 L2 `STAGE`（仅本团队）行 |
+| `app.current_domain_id` | 锁定 L2 `DOMAIN`（项目共享）行与 `approval_request` 项目边界 |
+| `app.can_write_domain` | 仅当前主体持有对应项目 `domain:asset_write`（含项目成员及 QA 维护者）或非降权超管时为 `'on'` |
 | `app.current_user_id` | 锁定 4 张用户私有通知表（`p_user_owned`）与审批表申请人本人记录（`p_approval_participant`） |
 
 ### 3.3 实时通道、前端隔离与字段级安全红线
 
 1. **WebSocket 与 EventBus Fail-Closed 隔离**：
-   - `api/v1/ws.py` 建连核验 `ACTIVE` 状态、`token_version` 与目标项目/通知权限，每 20s 周期复验，失效立即断连；
+   - `api/v1/ws.py` 建连核验 `ACTIVE` 状态、`token_version` 与目标团队/通知权限，每 20s 周期复验，失效立即断连；
    - `core/event_bus.py` 内存分发强制校验 `event.get("project_id") == allowed_project`（通知帧按 `user_id` 定向分发），阻断跨租户串流。
 2. **字段级密钥与 PII 隔离**：
-   - **L2 资产密钥**：通过 `can_reveal_asset_secret(user, asset, perm)` 严控——`PLATFORM` 密钥仅 `SYSTEM_ADMIN` 可解密；`DOMAIN` 密钥仅 `SYSTEM_ADMIN` 与持本域 `domain:asset_write` 且持 `perm` 者可解密；`STAGE` 按项目写/密钥权控制；
-   - **个人环境密钥**：`PERSONAL` 环境明文密钥与证书仅 `owner_user_id == user.id` 或 `SYSTEM_ADMIN` 可读；
+   - **L2 资产密钥**：通过 `can_reveal_asset_secret(user, asset, perm)` 严控——`PLATFORM`（平台共享）密钥仅 `SYSTEM_ADMIN` 可解密；`DOMAIN`（项目共享）密钥仅 `SYSTEM_ADMIN` 与持本项目 `domain:asset_write` 且持 `perm` 者可解密；`STAGE`（仅本团队）按团队写/密钥权控制；
+   - **个人环境密钥**：`PERSONAL`（仅个人）环境明文密钥与证书仅 `owner_user_id == user.id` 或 `SYSTEM_ADMIN` 可读；
    - **日志/Trace/快照脱敏**：密码、API Key、Bearer Token、Basic Auth、mTLS 私钥、敏感环境变量在入库、缓存、Trace 落盘、通知载荷与审计中统一脱敏或 Fernet 加密存储；
-   - **平台运维接口**：`/ops/*` 使用 `require_platform_permission()`，严禁通过 `X-Project-Id` 项目权限穿透，PAT 恒拒绝；
-   - **审计日志边界**：项目态审计仅返回当前项目及同域共享事件，绝不混入平台全局日志；`PLATFORM_AUDITOR` 仅凭平台 `audit:read` 访问全平台审计。
+   - **平台运维接口**：`/ops/*` 使用 `require_platform_permission()`，严禁通过 `X-Project-Id` 团队权限穿透，PAT 恒拒绝；
+   - **审计日志边界**：团队态审计仅返回当前团队及同项目共享事件，绝不混入平台全局日志；`PLATFORM_AUDITOR` 仅凭平台 `audit:read` 访问平台级审计。
 3. **前端多标签页上下文隔离**：
    - `frontend/src/api/client.ts` 以 Tab 内独立内存变量 `activeProjectId` 注入 `X-Project-Id`；
    - 路由严格区分 `/p/:projectCode/...`（`canInProject`）、`/domains` & `/onboarding` & `/approvals` & `/me`（独立治理壳）、`/admin/...`（`canPlatform`）。
@@ -153,19 +157,19 @@ flowchart LR
 
 - `OPEN`（默认）：注册即 `ACTIVE`，绑定零业务权限的 `PLATFORM_MEMBER`；
 - `APPROVAL`：无邀请码时初始 `PENDING`，同事务自动生成 `USER_REGISTRATION` 审批单（详见文档 02）；携带有效邀请码则直接激活并原子入组；
-- `INVITE_ONLY`：必须提供有效项目/域邀请码，单事务原子完成注册与入组；
+- `INVITE_ONLY`：必须提供有效团队/项目邀请码，单事务原子完成注册与入组；
 - `DISABLED`：关闭自助注册，仅管理员建号。
 - **防护**：`POST /auth/register` 施加 IP 固定窗口限流（默认 10 次/小时）；`POST /auth/login` 施加 IP + 用户名限频防密码喷洒；严格忽略客户端传入的 `role_ids` / `status` / `is_admin`；密码须 ≥8 字符且 UTF-8 ≤72 字节（bcrypt 异步哈希）。
 
-### 4.2 项目与领域引导中心（`/onboarding`）与多项目总览（`/domains`）
+### 4.2 团队与项目中心（`/onboarding`）与项目总览（`/domains`）
 
-- 零项目用户访问 `/` 自动落入 `/onboarding`：支持 **凭邀请码一键加入**（`POST /workspaces/invites/redeem`，IP 限流 + 行锁核销）、**申请加入或升级项目/业务域角色**（支持多域批量申请，按域拆单）、**申请注册新业务域**（审批通过自动建域 + 创建 DEV/QA 项目 + 任命申请人为 `DOMAIN_OWNER`）；
-- 拥有任意 `DomainMember` 或 ≥2 个项目的用户侧边栏自动展示 **多项目总览（`/domains`）**，仅聚合当前用户有权访问的项目指标。
+- 零团队用户访问 `/` 自动落入 `/onboarding`：支持 **凭邀请码一键加入**（`POST /workspaces/invites/redeem`，IP 限流 + 行锁核销）、**申请加入或升权团队/项目角色**（支持多项目批量申请，按项目拆单）、**申请新建项目**（审批通过自动创建 `AgentDomain` + `DEV/QA` 团队 + 任命申请人为 `DOMAIN_OWNER`）；
+- 拥有任意 `DomainMember` 或 ≥2 个团队的用户侧边栏自动展示 **项目总览（`/domains`）**，仅聚合当前用户有权访问的团队指标。
 
 ### 4.3 三类用户绑定 API / MCP 令牌（`sys_api_token`）
 
 | `scope_type` | 前缀 | 签发资格 | 作用范围与实时校验 |
 | :--- | :--- | :--- | :--- |
-| **`PROJECT`** | `ae_pat_` | 持 `project:tokens:self` 或 `project:tokens:manage` 的成员 | 锁定单一 `project_id`；生效权限 = `实时项目权限 ∩ token.scopes`（剔除 `PAT_FORBIDDEN_PERMISSIONS`）；移出项目即同事务吊销 |
+| **`PROJECT`** | `ae_pat_` | 持 `project:tokens:self` 或 `project:tokens:manage` 的成员 | 锁定单一 `project_id`（单团队）；生效权限 = `实时团队权限 ∩ token.scopes`（剔除 `PAT_FORBIDDEN_PERMISSIONS`）；移出团队即同事务吊销 |
 | **`USER`** | `ae_pat_` | 任意已入组用户 | `project_id=NULL`，可选 `allowed_project_ids` 白名单；调用时经 `X-Project-Id`/`project_code` 动态算权交集；严禁访问平台管理面（`403 MCP_PLATFORM_FORBIDDEN`） |
-| **`GLOBAL`** | `ae_adm_` | **仅 `SYSTEM_ADMIN`**（强制显式非空 `scopes` 与有效期，最长 365 天） | 全平台与全项目；每次请求实时校验签发者仍为活跃 `SYSTEM_ADMIN` |
+| **`GLOBAL`** | `ae_adm_` | **仅 `SYSTEM_ADMIN`**（强制显式非空 `scopes` 与有效期，最长 365 天） | 平台与全团队；每次请求实时校验签发者仍为活跃 `SYSTEM_ADMIN` |

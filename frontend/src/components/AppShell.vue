@@ -300,7 +300,7 @@ interface NavItem {
 
 const NAV_GROUPS: Array<{ key: NavGroupKey; label: string }> = [
   { key: 'workbench', label: '工作台' },
-  { key: 'config', label: '项目配置与运营' },
+  { key: 'config', label: '团队配置与运营' },
   { key: 'platform', label: '平台管理' },
 ]
 
@@ -333,6 +333,16 @@ const navItems: NavItem[] = [
     scope: 'project',
   },
   {
+    // 全局审批中心（资产发布 / 用例流转 / 成员治理）统一挂到「工作台」下，
+    // 让用例流转等入口有固定导航根，不再从用例页临时跳转过去。
+    name: 'approvals',
+    label: '审批中心',
+    path: '/approvals',
+    icon: 'M9 12l2 2 4-4m5 2a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z',
+    group: 'workbench',
+    scope: 'platform',
+  },
+  {
     name: 'prompts',
     label: 'Prompt 资产',
     path: '/prompts',
@@ -351,13 +361,12 @@ const navItems: NavItem[] = [
       'environment:read',
       'model:read',
       'maintenance:read',
-      'telemetry_provider:read',
     ],
     scope: 'project',
   },
   {
     name: 'project-settings',
-    label: '项目设置',
+    label: '团队设置',
     path: '/settings/project',
     icon: 'M4 8h16M15 5.5v5M4 16h16M9 13.5v5',
     group: 'config',
@@ -392,9 +401,18 @@ const navItems: NavItem[] = [
     scope: 'platform',
   },
   {
-    // ARCH-001 §6.3：多项目 / 主管在平台管理下可见「多项目总览」（SYSTEM_ADMIN 始终可见）
+    name: 'admin-ops',
+    label: '平台运维',
+    path: '/admin/ops',
+    icon: 'M4 19V9m5 10V5m5 14v-7m5 7V8M3 21h18',
+    group: 'platform',
+    anyPermissions: ['ops:workers:read', 'ops:platform:read', 'grader:run'],
+    scope: 'platform',
+  },
+  {
+    // ARCH-001 §6.3：多团队 / 项目负责人在平台管理下可见「项目总览」（SYSTEM_ADMIN 始终可见）
     name: 'domains',
-    label: '多项目总览',
+    label: '项目总览',
     path: '/domains',
     icon: 'M8 3h11a1 1 0 0 1 1 1v11M5 7h10a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Zm3 5h4m-4 4h6',
     group: 'platform',
@@ -420,7 +438,8 @@ function navPath(item: NavItem): string {
 const visibleNavItems = computed(() =>
   navItems.filter((item) => {
     if (item.adminOnly && !auth.isAdmin) return false
-    if (item.multiProject && !auth.isAdmin && !workspace.multiProjectView) return false
+    if (item.multiProject && !showMultiProjectOverview.value) return false
+    if (item.scope === 'project' && !workspace.currentProject) return false
     // 平台导航只看平台权限；项目导航只看当前项目的有效权限（系统管理员全量放行）
     const has = (code: string) =>
       item.scope === 'platform'
@@ -484,7 +503,7 @@ const roleLabel = computed(() => {
   return labels[primary] ?? (primary || '成员')
 })
 
-// ARCH-001 §7：左下角「我的 MCP 令牌」弹窗
+// ARCH-001 §7：左下角「MCP 快捷创建」弹窗（只保留签发表单，列表见个人中心 MCP 令牌页签）
 const tokensOpen = ref(false)
 
 const activeName = computed(
@@ -606,7 +625,7 @@ function switchProject(code: string): void {
             >
               <div class="flex items-center justify-between border-b border-line-soft px-2.5 py-2">
                 <div>
-                  <p class="text-[11.5px] font-semibold text-ink">切换 Agent / 阶段</p>
+                  <p class="text-[11.5px] font-semibold text-ink">切换团队</p>
                   <p class="mt-0.5 text-[9px] text-slate-500">{{ brandContext }}</p>
                 </div>
                 <button
@@ -666,26 +685,15 @@ function switchProject(code: string): void {
                     </svg>
                   </button>
                 </div>
-                <!-- ARCH-001 §6.2 / §6.3：项目切换器底部多项目总览与入驻入口 -->
+                <!-- ARCH-001 §6.2：项目切换器底部仅保留入驻入口（多项目总览入口见平台导航） -->
                 <div class="mt-1 space-y-1 border-t border-line-soft pt-1.5">
-                  <RouterLink
-                    v-if="showMultiProjectOverview"
-                    to="/domains"
-                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-brand transition hover:bg-brand-soft"
-                    @click="projectMenuOpen = false"
-                  >
-                    <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M8 3h11a1 1 0 0 1 1 1v11M5 7h10a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1ZM8 12h4M8 16h6" />
-                    </svg>
-                    <span class="flex-1 truncate">多项目总览</span>
-                  </RouterLink>
                   <RouterLink
                     to="/onboarding"
                     class="flex w-full items-center gap-2 rounded-lg border border-dashed border-line px-2.5 py-1.5 text-[11px] font-medium text-slate-500 transition hover:border-brand-edge hover:text-brand"
                     @click="projectMenuOpen = false"
                   >
                     <span class="text-[13px] leading-none">+</span>
-                    <span class="flex-1 truncate">加入 / 晋升 / 注册新项目</span>
+                    <span class="flex-1 truncate">加入或新建</span>
                   </RouterLink>
                 </div>
               </div>
@@ -845,7 +853,7 @@ function switchProject(code: string): void {
               </div>
             </div>
 
-            <!-- 账号操作弹出菜单：收纳个人中心与设置 / MCP 令牌 / 修改密码 / 退出登录 -->
+            <!-- 账号操作弹出菜单：收纳个人中心 / MCP 快捷创建 / 修改密码 / 退出登录 -->
             <div
               v-if="userMenuOpen"
               role="menu"
@@ -867,7 +875,7 @@ function switchProject(code: string): void {
                     <circle cx="12" cy="8" r="3.2" />
                     <path stroke-linecap="round" d="M5 20c0-3.2 3.1-5.2 7-5.2s7 2 7 5.2" />
                   </svg>
-                  个人中心与设置
+                  个人中心
                 </RouterLink>
                 <button
                   type="button"
@@ -878,7 +886,7 @@ function switchProject(code: string): void {
                   <svg class="h-4 w-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 0 1 2 2m4 0a6 6 0 0 1-7.7 5.7L9 19H7v2H4v-3l4.3-4.3A6 6 0 1 1 21 9Z" />
                   </svg>
-                  我的 MCP 令牌
+                  MCP 快捷创建
                 </button>
                 <button
                   type="button"
@@ -1059,5 +1067,5 @@ function switchProject(code: string): void {
       </form>
     </BaseModal>
   </div>
-<MyMcpTokensModal :open="tokensOpen" @close="tokensOpen = false" />
+<MyMcpTokensModal :open="tokensOpen" mode="create" @close="tokensOpen = false" />
   </template>

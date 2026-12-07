@@ -5,8 +5,8 @@ import { api } from '../api'
 import { ApiError } from '../api/client'
 import { onboardingApi } from '../api/onboarding'
 import type { DomainTemplateItem } from '../types'
-import ActionMenu from '../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../components/ActionMenu.vue'
+import RowActions from '../components/RowActions.vue'
+import type { RowActionItem } from '../components/RowActions.vue'
 import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -891,9 +891,9 @@ async function toggleArchiveEnv(item: Environment): Promise<void> {
 async function requestPublishEnv(item: Environment): Promise<void> {
   if (
     !(await confirm({
-      title: '申请转为项目共享环境',
-      message: `确认将个人环境「${item.name}」申请转为项目共享？`,
-      detail: '审批人将看到变量键名与敏感变量数量（零明文）。通过后环境对全项目可见，请确认不含私人账号 / Token。',
+      title: '申请转为团队共享环境',
+      message: `确认将个人环境「${item.name}」申请转为团队共享？`,
+      detail: '审批人将看到变量键名与敏感变量数量（零明文）。通过后环境对当前团队成员可见，请确认不含私人账号 / Token。',
       confirmText: '提交申请',
     }))
   ) {
@@ -901,51 +901,54 @@ async function requestPublishEnv(item: Environment): Promise<void> {
   }
   try {
     await api.environments.requestPublish(item.id)
-    toast.success(`已提交环境「${item.name}」转共享审批申请`)
+    toast.success(`已提交环境「${item.name}」转团队共享审批申请`)
     await loadPendingEnvMap()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
 }
 
-function envMoreItems(item: Environment): ActionMenuItem[] {
+function envRowActions(item: Environment): RowActionItem[] {
   const isChecking = healthCheckingId.value === item.id
-  const items: ActionMenuItem[] = [
+  const items: RowActionItem[] = [
     {
       key: 'debug',
       label: '调试',
+      tone: 'primary',
       onSelect: () => openDebug(item),
     },
     {
       key: 'edit',
-      label: '编辑配置',
+      label: '编辑',
       onSelect: () => openEditEnv(item),
     },
     {
-      key: 'copy',
-      label: '复制环境',
-      onSelect: () => openCopyEnv(item),
-    },
-    {
       key: 'health',
-      label: isChecking ? '探活中…' : '连通性探活',
+      label: isChecking ? '探活中…' : '探活',
+      title: '连通性探活',
       disabled: isChecking,
       onSelect: () => void healthCheckEnv(item),
     },
     {
       key: 'variables',
-      label: `环境变量（${item.variables.length}）`,
+      label: `变量（${item.variables.length}）`,
+      title: '管理环境变量',
       onSelect: () => openVariables(item),
     },
     {
+      key: 'copy',
+      label: '复制',
+      onSelect: () => openCopyEnv(item),
+    },
+    {
       key: 'sync-template',
-      label: '同步对端协议',
+      label: '同步对端配置',
       dividerBefore: true,
       onSelect: () => void openDomainTemplates('sync', item.id),
     },
     {
       key: 'archive',
-      label: item.is_archived ? '取消归档' : '归档环境',
+      label: item.is_archived ? '取消归档' : '归档',
       onSelect: () => void toggleArchiveEnv(item),
     },
   ]
@@ -958,21 +961,22 @@ function envMoreItems(item: Environment): ActionMenuItem[] {
     if (pendingEnvIds.value[item.id]) {
       items.push({
         key: 'request-publish',
-        label: '审批中（不可重复申请）',
+        label: '审批中',
+        title: '团队共享审批中，不可重复申请',
         disabled: true,
         onSelect: () => undefined,
       })
     } else {
       items.push({
         key: 'request-publish',
-        label: '申请发布为共享环境',
+        label: '申请团队共享',
         onSelect: () => void requestPublishEnv(item),
       })
     }
   }
   items.push({
     key: 'remove',
-    label: '删除环境',
+    label: '删除',
     danger: true,
     dividerBefore: true,
     onSelect: () => void removeEnv(item),
@@ -1338,7 +1342,7 @@ async function runModelAsset(item: { id: number; name: string }, successText: st
 
 function modelFork(item: { id: number; name: string }): Promise<void> {
   // api_key / serve_password / extra_params 中的敏感头绝不随复制带出
-  return runModelAsset(item, '已复制为本阶段独立副本（原 API Key 与访问密码不会随副本复制，请按需补填）', () =>
+  return runModelAsset(item, '已复制到本团队独立使用（原 API Key 与访问密码不会随副本带出，请按需补填）', () =>
     onboardingApi.assets.fork('models', item.id, {}),
   )
 }
@@ -1346,15 +1350,15 @@ function modelFork(item: { id: number; name: string }): Promise<void> {
 async function modelPublish(item: { id: number; name: string }): Promise<void> {
   if (
     !(await confirm({
-      title: '共享给当前业务域',
-      message: `确认将模型「${item.name}」直接发布为业务域共享模型？`,
+      title: '共享到项目',
+      message: `确认将模型「${item.name}」共享给当前项目（DEV/QA 团队共用）？`,
       detail: '覆盖更新会保留目标既有密钥；缺密模型默认停用。',
-      confirmText: '确认发布',
+      confirmText: '确认共享',
     }))
   ) {
     return
   }
-  await runModelAsset(item, '已共享给当前业务域（版本已递增，保留历史版本）', () =>
+  await runModelAsset(item, '已共享到项目（版本已递增，保留历史版本）', () =>
     onboardingApi.assets.publish('models', item.id, true),
   )
 }
@@ -1366,8 +1370,8 @@ async function modelRequestPublish(item: { id: number; name: string }): Promise<
   }
   if (
     !(await confirm({
-      title: '申请共享至业务域',
-      message: `确认提交模型「${item.name}」的业务域共享申请？`,
+      title: '申请项目共享',
+      message: `确认提交模型「${item.name}」的项目共享申请？`,
       detail: '审批通过前不会改变线上共享模型，可在审批中心撤回。',
       confirmText: '提交申请',
     }))
@@ -1376,7 +1380,7 @@ async function modelRequestPublish(item: { id: number; name: string }): Promise<
   }
   try {
     await onboardingApi.assets.requestPublish('models', item.id)
-    toast.success('已提交业务域共享审批申请')
+    toast.success('已提交项目共享审批申请')
     await loadPendingModelMap()
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '操作失败')
@@ -1384,27 +1388,27 @@ async function modelRequestPublish(item: { id: number; name: string }): Promise<
 }
 
 function modelSyncUpstream(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(item, '已同步源模型的最新配置', () => onboardingApi.assets.syncUpstream('models', item.id))
+  return runModelAsset(item, '已同步共享源的最新配置', () => onboardingApi.assets.syncUpstream('models', item.id))
 }
 
 async function modelPromote(item: { id: number; name: string }): Promise<void> {
   if (
     !(await confirm({
-      title: '提升至全平台共享',
-      message: `确认将模型「${item.name}」提升为全平台共享模型？`,
+      title: '共享到平台',
+      message: `确认将模型「${item.name}」共享到平台？`,
       detail: '仅系统管理员可执行；源密钥会被剥离，缺密时默认停用。',
-      confirmText: '确认提升',
+      confirmText: '确认共享',
     }))
   ) {
     return
   }
-  await runModelAsset(item, '已沉淀为全平台共享模型', () =>
+  await runModelAsset(item, '已共享到平台', () =>
     onboardingApi.assets.promotePlatform('models', item.id),
   )
 }
 
 function modelDeprecate(item: { id: number; name: string }): Promise<void> {
-  return runModelAsset(item, '已标记为停用下线（新用例不可再选，既有历史引用不受影响）', () =>
+  return runModelAsset(item, '已下线停用（新用例不可再选，既有历史引用不受影响）', () =>
     onboardingApi.assets.deprecate('models', item.id),
   )
 }
@@ -1412,21 +1416,22 @@ function modelDeprecate(item: { id: number; name: string }): Promise<void> {
 async function modelImpact(item: { id: number; name: string }): Promise<void> {
   try {
     const impact = await onboardingApi.assets.impact('models', item.id)
-    toast.info(`当前引用统计：DEV 用例 ${impact.dev_cases} 条 · QA 用例 ${impact.qa_cases} 条（其中黄金集 ${impact.qa_golden_cases} 条）`)
+    toast.info(`当前引用统计：DEV 团队 ${impact.dev_cases} 条 · QA 团队 ${impact.qa_cases} 条（其中黄金集 ${impact.qa_golden_cases} 条）`)
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '操作失败')
   }
 }
 
-function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
+function modelRowActions(item: ModelConfig): RowActionItem[] {
   const canWrite = canInProject('model:write')
   const busy = modelAssetBusy.value === item.id
-  const items: ActionMenuItem[] = []
+  const items: RowActionItem[] = []
 
   if (canInProject('model:test')) {
     items.push({
       key: 'test',
       label: testingId.value === item.id ? '测试中…' : '测试',
+      tone: 'primary',
       disabled: testingId.value === item.id,
       onSelect: () => void testModel(item),
     })
@@ -1434,25 +1439,24 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
   if (canWrite) {
     items.push({
       key: 'edit',
-      label: '编辑配置',
-      dividerBefore: items.length > 0,
+      label: '编辑',
       onSelect: () => openEditModel(item),
     })
   }
   items.push({
     key: 'impact',
-    label: '查看引用用例',
-    title: '查看当前在 DEV / QA 阶段引用该模型的用例数量',
+    label: '引用情况',
+    title: '查看当前在 DEV / QA 团队引用该模型的用例数量',
     onSelect: () => void modelImpact(item),
   })
 
   if (canWrite) {
-    const shareItems: ActionMenuItem[] = []
+    const shareItems: RowActionItem[] = []
     if (item.scope_type !== 'STAGE') {
       shareItems.push({
         key: 'fork',
-        label: '复制为本阶段副本',
-        title: '从共享模型复制一份到当前阶段独立使用（不含原密钥）',
+        label: '复制到本团队',
+        title: '从共享模型复制一份到当前团队独立使用（不含原密钥）',
         disabled: busy,
         onSelect: () => void modelFork(item),
       })
@@ -1460,7 +1464,7 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
     if (item.scope_type === 'STAGE' && item.forked_from_id) {
       shareItems.push({
         key: 'sync',
-        label: item.upstream_updated ? '同步源模型更新（有新版）' : '同步源模型更新',
+        label: item.upstream_updated ? '同步更新（有新版）' : '同步更新',
         title: '拉取源共享模型的最新参数更新到当前副本',
         disabled: busy,
         onSelect: () => void modelSyncUpstream(item),
@@ -1470,23 +1474,24 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
       if (pendingModelIds.value[item.id]) {
         items.push({
           key: 'pending',
-          label: '审批中（不可重复申请）',
+          label: '审批中',
+          title: '审批中，不可重复申请',
           disabled: true,
           onSelect: () => undefined,
         })
       } else if (canManageDomain.value) {
         shareItems.push({
           key: 'publish',
-          label: '共享给当前业务域',
-          title: '发布为业务域共享模型，供同业务域其他阶段复用',
+          label: '共享到项目',
+          title: '发布为项目共享模型，供同项目其他团队复用',
           disabled: busy,
           onSelect: () => void modelPublish(item),
         })
       } else {
         shareItems.push({
           key: 'request-publish',
-          label: '申请共享至业务域',
-          title: '提交业务域共享审批，由域维护者审核',
+          label: '申请项目共享',
+          title: '提交项目共享审批，由项目负责人审核',
           onSelect: () => void modelRequestPublish(item),
         })
       }
@@ -1494,8 +1499,8 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
     if (item.scope_type === 'DOMAIN' && auth.isAdmin) {
       shareItems.push({
         key: 'promote',
-        label: '共享给全平台',
-        title: '仅系统管理员可直接提升为全平台共享模型',
+        label: '共享到平台',
+        title: '仅系统管理员可直接共享到平台',
         disabled: busy,
         onSelect: () => void modelPromote(item),
       })
@@ -1508,8 +1513,8 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
     if (item.scope_type !== 'STAGE') {
       items.push({
         key: 'deprecate',
-        label: '停用下线',
-        title: '标记为已停用下线，新用例不可再选，保留历史引用',
+        label: '下线停用',
+        title: '标记为已下线停用，新用例不可再选，保留历史引用',
         disabled: busy,
         dividerBefore: true,
         onSelect: () => void modelDeprecate(item),
@@ -1517,7 +1522,7 @@ function modelMoreItems(item: ModelConfig): ActionMenuItem[] {
     }
     items.push({
       key: 'remove',
-      label: '删除模型',
+      label: '删除',
       danger: true,
       dividerBefore: item.scope_type === 'STAGE',
       onSelect: () => void removeModel(item),
@@ -1943,7 +1948,7 @@ onMounted(() => {
           class="btn-ghost"
           @click="openDomainTemplates('clone')"
         >
-          对端模板
+          复用对端配置
         </button>
         <button class="btn-ghost" @click="refreshConfig">刷新</button>
         <button
@@ -2030,7 +2035,7 @@ onMounted(() => {
                         : 'border-emerald-100 bg-emerald-50 text-emerald-700'
                     "
                   >
-                    {{ item.visibility === 'PERSONAL' ? '个人调测' : '团队共享' }}
+                    {{ item.visibility === 'PERSONAL' ? '仅个人' : '团队共享' }}
                   </span>
                   <span
                     v-if="item.is_archived"
@@ -2093,10 +2098,8 @@ onMounted(() => {
               <td class="td">
                 <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
               </td>
-              <td class="td">
-                <div v-if="canInProject('environment:write')" class="flex items-center justify-end gap-1.5">
-                  <ActionMenu :items="envMoreItems(item)" />
-                </div>
+              <td class="td whitespace-nowrap text-right">
+                <RowActions v-if="canInProject('environment:write')" :items="envRowActions(item)" />
               </td>
             </tr>
           </tbody>
@@ -2214,10 +2217,8 @@ onMounted(() => {
               <td class="td">
                 <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
               </td>
-              <td class="td">
-                <div class="flex items-center justify-end gap-1.5">
-                  <ActionMenu :items="modelMoreItems(item)" />
-                </div>
+              <td class="td whitespace-nowrap text-right">
+                <RowActions :items="modelRowActions(item)" />
               </td>
             </tr>
           </tbody>
@@ -3256,7 +3257,7 @@ onMounted(() => {
             <div v-else class="flex items-center gap-2">
               <ScopeBadge :scope="modelForm.scope" />
               <span class="text-[11px] text-slate-500">
-                作用域创建后不可更改，请通过派生副本 / 发布至业务域流转
+                共享范围创建后不可更改，可通过复制到本团队 / 共享到项目流转
               </span>
             </div>
           </div>
@@ -3512,7 +3513,7 @@ onMounted(() => {
   <BaseModal
     v-model="templateModalOpen"
     title="对端协议模板"
-    subtitle="选择同业务域对端阶段的脱敏协议模板，可克隆为新环境或同步到现有环境"
+    subtitle="选择同项目对端团队的脱敏配置模板，可克隆为新环境或同步到现有环境"
     width="lg"
   >
     <div class="space-y-3 text-[12px]">

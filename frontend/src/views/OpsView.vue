@@ -2,11 +2,12 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
-import ActionMenu from '../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../components/ActionMenu.vue'
+import RowActions from '../components/RowActions.vue'
+import type { RowActionItem } from '../components/RowActions.vue'
 import BaseModal from '../components/BaseModal.vue'
 import ScopeBadge from '../components/ScopeBadge.vue'
 import ScopeSelect from '../components/ScopeSelect.vue'
+import UserSearchSelect from '../components/UserSearchSelect.vue'
 import { useConfirm } from '../composables/useConfirm'
 import { api } from '../api'
 import { errorMessage } from '../utils/errors'
@@ -78,9 +79,11 @@ const canManageDomain = computed(
 )
 
 const TABS = computed(() =>
-  ALL_TABS.filter((item) =>
-    item.permission === '__ops_platform__' ? canReadPlatformOps.value : canInProject(item.permission),
-  ),
+  ALL_TABS.filter((item) => {
+    if (item.permission === '__ops_platform__') return canReadPlatformOps.value
+    if (item.permission === 'grader:run') return auth.isAdmin || canPlatform('grader:run')
+    return Boolean(workspace.currentProject) && canInProject(item.permission)
+  }),
 )
 
 function resolveTab(value: unknown): TabKey {
@@ -645,7 +648,7 @@ async function assetFork(kind: AssetKind, item: { id: number; name: string }): P
   assetBusy.value = item.id
   try {
     await onboardingApi.assets.fork(kind, item.id, {})
-    toast.success('已脱敏派生为本阶段私有副本（密钥与地址不会随 Fork 复制）')
+    toast.success('已复制到本团队独立使用（密钥与地址不会随副本带出）')
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -657,10 +660,10 @@ async function assetFork(kind: AssetKind, item: { id: number; name: string }): P
 async function assetPublish(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
   if (
     !(await confirm({
-      title: '发布至业务域共享',
-      message: `确认将「${item.name}」直接发布为业务域共享资产？`,
+      title: '共享到项目',
+      message: `确认将「${item.name}」共享给当前项目（DEV/QA 团队共用）？`,
       detail: '覆盖更新会保留目标既有密钥；缺密模型 / 底座默认停用。若存在在途申请，将自动完结并通知申请人。',
-      confirmText: '确认发布',
+      confirmText: '确认共享',
     }))
   ) {
     return
@@ -668,7 +671,7 @@ async function assetPublish(kind: AssetKind, item: { id: number; name: string })
   assetBusy.value = item.id
   try {
     await onboardingApi.assets.publish(kind, item.id, true)
-    toast.success('已发布至业务域共享（版本递增，不覆写历史）')
+    toast.success('已共享到项目（版本递增，不覆写历史）')
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -678,15 +681,15 @@ async function assetPublish(kind: AssetKind, item: { id: number; name: string })
 }
 
 async function assetRequestPublish(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
-  // 申请发布同样属于写操作：无对应资产写权限的成员不得发起
+  // 申请共享同样属于写操作：无对应资产写权限的成员不得发起
   if (!canInProject(ASSET_WRITE_PERM[kind])) {
-    toast.error(`申请发布需要 ${ASSET_WRITE_PERM[kind]} 权限`)
+    toast.error(`申请共享需要 ${ASSET_WRITE_PERM[kind]} 权限`)
     return
   }
   if (
     !(await confirm({
-      title: '申请发布至业务域',
-      message: `确认提交「${item.name}」的业务域发布申请？`,
+      title: '申请项目共享',
+      message: `确认提交「${item.name}」的项目共享申请？`,
       detail: '审批通过前不会改变线上共享资产；可在审批中心撤回。',
       confirmText: '提交申请',
     }))
@@ -695,7 +698,7 @@ async function assetRequestPublish(kind: AssetKind, item: { id: number; name: st
   }
   try {
     await onboardingApi.assets.requestPublish(kind, item.id)
-    toast.success('已提交业务域发布审批申请')
+    toast.success('已提交项目共享审批申请')
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -705,7 +708,7 @@ async function assetRequestPublish(kind: AssetKind, item: { id: number; name: st
 async function assetImpact(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
   try {
     const impact = await onboardingApi.assets.impact(kind, item.id)
-    toast.info(`跨阶段影响面：DEV ${impact.dev_cases} 条 · QA ${impact.qa_cases} 条（其中 QA_GOLDEN ${impact.qa_golden_cases} 条）`)
+    toast.info(`跨团队引用：DEV ${impact.dev_cases} 条 · QA ${impact.qa_cases} 条（其中黄金集 ${impact.qa_golden_cases} 条）`)
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -715,7 +718,7 @@ async function assetSyncUpstream(kind: AssetKind, item: { id: number; name: stri
   assetBusy.value = item.id
   try {
     const result = (await onboardingApi.assets.syncUpstream(kind, item.id)) as { changed_fields?: string[] }
-    toast.success(`已吸收上游域标准：${(result.changed_fields ?? []).length} 个字段更新`)
+    toast.success(`已同步共享源更新：${(result.changed_fields ?? []).length} 个字段变更`)
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -727,17 +730,17 @@ async function assetSyncUpstream(kind: AssetKind, item: { id: number; name: stri
 async function assetPromote(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
   if (
     !(await confirm({
-      title: '提升至全平台共享',
-      message: `确认将「${item.name}」提升为平台共享资产？`,
+      title: '共享到平台',
+      message: `确认将「${item.name}」共享到平台？`,
       detail: '仅系统管理员可直接执行；源密钥会被剥离，缺密时默认停用。',
-      confirmText: '确认提升',
+      confirmText: '确认共享',
     }))
   ) {
     return
   }
   try {
     await onboardingApi.assets.promotePlatform(kind, item.id)
-    toast.success('已沉淀为平台共享资产')
+    toast.success('已共享到平台')
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -747,7 +750,7 @@ async function assetPromote(kind: AssetKind, item: { id: number; name: string })
 async function assetDeprecate(kind: AssetKind, item: { id: number; name: string }): Promise<void> {
   try {
     await onboardingApi.assets.deprecate(kind, item.id)
-    toast.success('已软废弃（存在活跃引用时唯一允许的下线方式）')
+    toast.success('已下线停用（既有历史引用不受影响）')
     await reloadAssetKind(kind)
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -755,7 +758,7 @@ async function assetDeprecate(kind: AssetKind, item: { id: number; name: string 
 }
 
 function upstreamBadge(item: { upstream_updated?: boolean; upstream_version?: number | null; forked_from_version?: number | null }): string {
-  return item.upstream_updated ? `上游域标准已更新至 v${item.upstream_version}（本地 v${item.forked_from_version ?? 1}）` : ''
+  return item.upstream_updated ? `共享源已更新至 v${item.upstream_version}（本地 v${item.forked_from_version ?? 1}）` : ''
 }
 
 async function removeCaliber(item: Caliber): Promise<void> {
@@ -1275,15 +1278,29 @@ async function drainOldWorkers(): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------- 行内更多操作
-function caliberMenuItems(item: Caliber): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
+// ---------------------------------------------------------------- 行内与更多操作
+function caliberRowActions(item: Caliber): RowActionItem[] {
+  const items: RowActionItem[] = []
   const canWrite = canInProject('caliber:write')
 
+  if (canWrite) {
+    items.push({
+      key: 'edit',
+      label: '编辑',
+      tone: 'primary',
+      disabled: loading.value,
+      onSelect: () => startEditCaliber(item),
+    })
+  }
+  items.push({
+    key: 'impact',
+    label: '引用情况',
+    onSelect: () => void assetImpact('calibers', item),
+  })
   if (item.scope_type !== 'STAGE' && canWrite) {
     items.push({
       key: 'fork',
-      label: '派生',
+      label: '复制到本团队',
       disabled: assetBusy.value === item.id,
       onSelect: () => void assetFork('calibers', item),
     })
@@ -1291,7 +1308,7 @@ function caliberMenuItems(item: Caliber): ActionMenuItem[] {
   if (item.scope_type === 'STAGE' && item.forked_from_id && canWrite) {
     items.push({
       key: 'sync',
-      label: '吸收上游',
+      label: '同步更新',
       disabled: assetBusy.value === item.id,
       onSelect: () => void assetSyncUpstream('calibers', item),
     })
@@ -1304,7 +1321,7 @@ function caliberMenuItems(item: Caliber): ActionMenuItem[] {
   ) {
     items.push({
       key: 'publish',
-      label: '发布至域',
+      label: '共享到项目',
       disabled: assetBusy.value === item.id,
       onSelect: () => void assetPublish('calibers', item),
     })
@@ -1317,41 +1334,30 @@ function caliberMenuItems(item: Caliber): ActionMenuItem[] {
   ) {
     items.push({
       key: 'request_publish',
-      label: '申请发布',
+      label: '申请项目共享',
       onSelect: () => void assetRequestPublish('calibers', item),
     })
   }
   if (item.scope_type === 'DOMAIN' && auth.isAdmin && !isAssetPending('calibers', item.id)) {
     items.push({
       key: 'promote',
-      label: '提升至平台',
+      label: '共享到平台',
       onSelect: () => void assetPromote('calibers', item),
     })
   }
-  items.push({
-    key: 'impact',
-    label: '影响面',
-    onSelect: () => void assetImpact('calibers', item),
-  })
   if (item.scope_type !== 'STAGE' && canWrite) {
     items.push({
       key: 'deprecate',
-      label: '软废弃',
+      label: '下线停用',
       onSelect: () => void assetDeprecate('calibers', item),
     })
   }
   if (canWrite) {
     items.push({
-      key: 'edit',
-      label: '编辑',
-      dividerBefore: true,
-      disabled: loading.value,
-      onSelect: () => startEditCaliber(item),
-    })
-    items.push({
       key: 'remove',
       label: '删除',
       danger: true,
+      dividerBefore: true,
       disabled: loading.value,
       onSelect: () => void removeCaliber(item),
     })
@@ -1359,58 +1365,56 @@ function caliberMenuItems(item: Caliber): ActionMenuItem[] {
   return items
 }
 
-function sourceMenuItems(item: DataSource): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
+function sourceRowActions(item: DataSource): RowActionItem[] {
+  const items: RowActionItem[] = []
   const canWrite = canInProject('capability:write')
 
-  if (item.scope_type !== 'STAGE' && canWrite) {
-    items.push({
-      key: 'fork',
-      label: '派生',
-      disabled: assetBusy.value === item.id,
-      onSelect: () => void assetFork('data-sources', item),
-    })
-  }
-  items.push({
-    key: 'impact',
-    label: '影响面',
-    onSelect: () => void assetImpact('data-sources', item),
-  })
-  if (item.scope_type !== 'STAGE' && canWrite) {
-    items.push({
-      key: 'deprecate',
-      label: '软废弃',
-      onSelect: () => void assetDeprecate('data-sources', item),
-    })
-  }
-  if (canWrite) {
-    items.push({
-      key: 'edit',
-      label: '编辑',
-      dividerBefore: true,
-      disabled: loading.value,
-      onSelect: () => startEditSource(item),
-    })
-  }
   if (canInProject('capability:execute')) {
     items.push({
       key: 'probe',
       label: '探活',
+      tone: 'primary',
       disabled: loading.value,
       onSelect: () => void probeSource(item),
     })
   }
   if (canWrite) {
     items.push({
+      key: 'edit',
+      label: '编辑',
+      onSelect: () => startEditSource(item),
+    })
+    items.push({
       key: 'toggle',
       label: item.is_active ? '停用' : '启用',
       disabled: loading.value,
       onSelect: () => void toggleSource(item),
     })
+  }
+  items.push({
+    key: 'impact',
+    label: '引用情况',
+    onSelect: () => void assetImpact('data-sources', item),
+  })
+  if (item.scope_type !== 'STAGE' && canWrite) {
+    items.push({
+      key: 'fork',
+      label: '复制到本团队',
+      disabled: assetBusy.value === item.id,
+      onSelect: () => void assetFork('data-sources', item),
+    })
+    items.push({
+      key: 'deprecate',
+      label: '下线停用',
+      onSelect: () => void assetDeprecate('data-sources', item),
+    })
+  }
+  if (canWrite) {
     items.push({
       key: 'remove',
       label: '删除',
       danger: true,
+      dividerBefore: true,
       disabled: loading.value,
       onSelect: () => void removeSource(item),
     })
@@ -1418,14 +1422,36 @@ function sourceMenuItems(item: DataSource): ActionMenuItem[] {
   return items
 }
 
-function capabilityMenuItems(item: Capability): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
+function capabilityRowActions(item: Capability): RowActionItem[] {
+  const items: RowActionItem[] = []
   const canWrite = canInProject('capability:write')
 
+  if (canWrite) {
+    items.push({
+      key: 'edit',
+      label: '编辑',
+      tone: 'primary',
+      disabled: loading.value,
+      onSelect: () => startEditCapability(item),
+    })
+  }
+  items.push({
+    key: 'impact',
+    label: '引用情况',
+    onSelect: () => void assetImpact('capabilities', item),
+  })
+  if (canWrite) {
+    items.push({
+      key: 'certify',
+      label: '认证',
+      disabled: loading.value || item.status === 'CERTIFIED',
+      onSelect: () => void certifyCapability(item),
+    })
+  }
   if (item.scope_type !== 'STAGE' && canWrite) {
     items.push({
       key: 'fork',
-      label: '派生',
+      label: '复制到本团队',
       disabled: assetBusy.value === item.id,
       onSelect: () => void assetFork('capabilities', item),
     })
@@ -1433,7 +1459,7 @@ function capabilityMenuItems(item: Capability): ActionMenuItem[] {
   if (item.scope_type === 'STAGE' && item.forked_from_id && canWrite) {
     items.push({
       key: 'sync',
-      label: '吸收上游',
+      label: '同步更新',
       disabled: assetBusy.value === item.id,
       onSelect: () => void assetSyncUpstream('capabilities', item),
     })
@@ -1446,7 +1472,7 @@ function capabilityMenuItems(item: Capability): ActionMenuItem[] {
   ) {
     items.push({
       key: 'publish',
-      label: '发布至域',
+      label: '共享到项目',
       disabled: assetBusy.value === item.id,
       onSelect: () => void assetPublish('capabilities', item),
     })
@@ -1459,47 +1485,30 @@ function capabilityMenuItems(item: Capability): ActionMenuItem[] {
   ) {
     items.push({
       key: 'request_publish',
-      label: '申请发布',
+      label: '申请项目共享',
       onSelect: () => void assetRequestPublish('capabilities', item),
     })
   }
   if (item.scope_type === 'DOMAIN' && auth.isAdmin && !isAssetPending('capabilities', item.id)) {
     items.push({
       key: 'promote',
-      label: '提升至平台',
+      label: '共享到平台',
       onSelect: () => void assetPromote('capabilities', item),
     })
   }
-  items.push({
-    key: 'impact',
-    label: '影响面',
-    onSelect: () => void assetImpact('capabilities', item),
-  })
   if (item.scope_type !== 'STAGE' && canWrite) {
     items.push({
       key: 'deprecate',
-      label: '软废弃',
+      label: '下线停用',
       onSelect: () => void assetDeprecate('capabilities', item),
     })
   }
   if (canWrite) {
     items.push({
-      key: 'edit',
-      label: '编辑',
-      dividerBefore: true,
-      disabled: loading.value,
-      onSelect: () => startEditCapability(item),
-    })
-    items.push({
-      key: 'certify',
-      label: '认证',
-      disabled: loading.value || item.status === 'CERTIFIED',
-      onSelect: () => void certifyCapability(item),
-    })
-    items.push({
       key: 'remove',
       label: '删除',
       danger: true,
+      dividerBefore: true,
       disabled: loading.value,
       onSelect: () => void removeCapability(item),
     })
@@ -1507,24 +1516,25 @@ function capabilityMenuItems(item: Capability): ActionMenuItem[] {
   return items
 }
 
-function workerMenuItems(item: WorkerInfo): ActionMenuItem[] {
+function workerRowActions(item: WorkerInfo): RowActionItem[] {
   if (item.status === 'DRAINING') return []
   return [
     {
       key: 'drain',
-      label: '手动排空',
+      label: '停机排空',
       onSelect: () => void drainWorker(item.worker_id),
     },
   ]
 }
 
-function factMenuItems(item: FactAtomView): ActionMenuItem[] {
+function factRowActions(item: FactAtomView): RowActionItem[] {
   if (!canInProject('case:update')) return []
   const status = factStatus(item)
   return [
     {
       key: 'verified',
       label: '通过',
+      tone: 'primary',
       disabled: loading.value || status === 'VERIFIED',
       onSelect: () => openFactDialog(item, 'VERIFIED'),
     },
@@ -1543,42 +1553,87 @@ function factMenuItems(item: FactAtomView): ActionMenuItem[] {
   ]
 }
 
-function candidateMenuItems(item: CaseCandidate): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
+function candidateRowActions(item: CaseCandidate): RowActionItem[] {
+  const items: RowActionItem[] = []
   const terminal = item.status === 'PROMOTED' || item.status === 'REJECTED'
+  const canTriage = canInProject('candidate:triage')
+  const canPromote = canInProject('candidate:promote')
+  const isQa = workspace.currentProject?.stage === 'QA'
 
-  if (canInProject('candidate:triage')) {
-    items.push({
-      key: 'triage',
-      label: '分诊',
-      disabled: loading.value || item.status !== 'NEW',
-      onSelect: () => void triageCandidate(item),
-    })
+  if (item.status === 'NEW') {
+    if (canTriage) {
+      items.push({
+        key: 'triage',
+        label: '确认有效',
+        tone: 'primary',
+        disabled: loading.value,
+        onSelect: () => void triageCandidate(item),
+      })
+    }
+    if (canPromote) {
+      items.push({
+        key: 'promote',
+        label: '转为用例',
+        disabled: loading.value,
+        onSelect: () => void promoteCandidate(item),
+      })
+    }
+    if (isQa && canPromote) {
+      items.push({
+        key: 'transfer',
+        label: '转交 DEV',
+        disabled: loading.value,
+        onSelect: () => void transferCandidateToDev(item),
+      })
+    }
+    if (canTriage) {
+      items.push({
+        key: 'reject',
+        label: '拒绝',
+        tone: 'danger',
+        danger: true,
+        dividerBefore: true,
+        disabled: loading.value,
+        onSelect: () => void rejectCandidate(item),
+      })
+    }
+    return items
   }
-  if (canInProject('candidate:promote')) {
+
+  // 已确认/终态行将「转为用例」「拒绝」优先置前，避免已失活的「确认有效」占住外放槽位
+  if (canPromote) {
     items.push({
       key: 'promote',
-      label: '转正',
+      label: '转为用例',
+      tone: 'primary',
       disabled: loading.value || terminal,
       onSelect: () => void promoteCandidate(item),
     })
   }
-  if (workspace.currentProject?.stage === 'QA' && canInProject('candidate:promote')) {
+  if (canTriage) {
+    items.push({
+      key: 'reject',
+      label: '拒绝',
+      tone: 'danger',
+      danger: true,
+      disabled: loading.value || terminal,
+      onSelect: () => void rejectCandidate(item),
+    })
+  }
+  if (isQa && canPromote) {
     items.push({
       key: 'transfer',
-      label: '转交开发调试',
+      label: '转交 DEV',
       disabled: loading.value || item.status === 'REJECTED',
       onSelect: () => void transferCandidateToDev(item),
     })
   }
-  if (canInProject('candidate:triage')) {
+  if (canTriage) {
     items.push({
-      key: 'reject',
-      label: '拒绝',
-      danger: true,
-      dividerBefore: true,
-      disabled: loading.value || terminal,
-      onSelect: () => void rejectCandidate(item),
+      key: 'triage',
+      label: '确认有效',
+      disabled: true,
+      onSelect: () => void triageCandidate(item),
     })
   }
   return items
@@ -1631,7 +1686,9 @@ watch(
 
 onMounted(() => {
   void loadActive()
-  void loadProbeEnvironments()
+  if (workspace.currentProject) {
+    void loadProbeEnvironments()
+  }
 })
 
 const topFacts = computed(() => factStats.value.filter((item) => item.passed < item.total).slice(0, 8))
@@ -1645,7 +1702,19 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       description="平台算力运维、事实统计、候选转正、判分器自检、业务口径与取数能力。"
     >
       <template #actions>
-        <button class="btn-ghost" :disabled="loading || workerLoading" @click="refreshActive">刷新</button>
+        <button
+          class="btn-ghost min-w-[4.5rem]"
+          :disabled="loading || workerLoading"
+          :aria-busy="loading || workerLoading"
+          @click="refreshActive"
+        >
+          <span
+            v-if="loading || workerLoading"
+            class="h-3 w-3 animate-spin rounded-full border-2 border-brand-edge border-t-brand"
+            aria-hidden="true"
+          />
+          刷新
+        </button>
       </template>
     </PageHeader>
 
@@ -1659,7 +1728,6 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
       >
         {{ item.label }}
       </button>
-      <span v-if="loading" class="px-2 text-xs text-slate-500">加载中…</span>
     </div>
 
     <!-- ------------------------------------------------------- 平台运维与算力池 -->
@@ -1703,11 +1771,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           <span v-if="logStats">日志文件 {{ logStats.total_files ?? 0 }} 个 · 占用 {{ (((logStats.total_bytes ?? 0) / 1024 / 1024)).toFixed(1) }} MB</span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版本 Worker</button>
+          <button class="btn-ghost btn-xs" @click="drainOldWorkers">排空旧版</button>
           <template v-if="auth.isAdmin || canPlatform('ops:cleanup')">
             <button class="btn-ghost btn-xs" :disabled="opsActionBusy" @click="triggerLogCleanup(true)">预演日志清理</button>
             <button class="btn-ghost btn-xs" :disabled="opsActionBusy" @click="triggerLogCleanup(false)">清理过期日志</button>
-            <button class="btn-danger btn-xs" :disabled="opsActionBusy" @click="triggerPlatformCleanup(false)">全平台数据清理</button>
+            <button class="btn-danger btn-xs" :disabled="opsActionBusy" @click="triggerPlatformCleanup(false)">全平台清理</button>
           </template>
         </div>
       </div>
@@ -1720,8 +1788,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           <table class="table-shell">
             <thead>
               <tr>
-                <th class="th">业务域 / 团队</th>
-                <th class="th">阶段</th>
+                <th class="th">项目 / 团队</th>
+                <th class="th">类型</th>
                 <th class="th">留存天数</th>
                 <th class="th">文件数</th>
                 <th class="th">占用</th>
@@ -1800,8 +1868,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   {{ formatWorkerTraceWait(item) }}ms
                 </td>
                 <td class="td text-xs text-slate-500">{{ item.heartbeat_at ? formatDateTime(item.heartbeat_at) : '—' }}</td>
-                <td class="td text-right">
-                  <ActionMenu :items="workerMenuItems(item)" />
+                <td class="td whitespace-nowrap text-right">
+                  <RowActions :items="workerRowActions(item)" empty-text="—" />
                 </td>
               </tr>
               <tr v-if="!workers.length">
@@ -2009,10 +2077,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 <p>{{ item.verified_by || '—' }}</p>
                 <p class="text-slate-500">{{ item.verified_at ? formatDateTime(item.verified_at) : '—' }}</p>
               </td>
-              <td class="td">
-                <div class="flex justify-end">
-                  <ActionMenu :items="factMenuItems(item)" />
-                </div>
+              <td class="td whitespace-nowrap text-right">
+                <RowActions :items="factRowActions(item)" />
               </td>
             </tr>
             <tr v-if="!factRows.length">
@@ -2097,10 +2163,8 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                 </span>
               </td>
               <td class="td text-xs text-slate-600">{{ item.promoted_case_id ?? '—' }}</td>
-              <td class="td">
-                <div class="flex justify-end">
-                  <ActionMenu :items="candidateMenuItems(item)" />
-                </div>
+              <td class="td whitespace-nowrap text-right">
+                <RowActions :items="candidateRowActions(item)" />
               </td>
             </tr>
             <tr v-if="!candidates.length">
@@ -2213,7 +2277,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
             <option value="CRM">CRM</option>
             <option value="DATA_WAREHOUSE">数据仓库</option>
           </select>
-          <input v-model="caliberForm.owner" class="input" placeholder="责任人（可留空）" />
+          <UserSearchSelect v-model="caliberForm.owner" placeholder="搜索姓名 / 用户名，或输入自定义名称" />
           <ScopeSelect v-if="editingCaliberId === null" v-model="caliberForm.scope" />
           <div v-else class="flex items-center gap-2">
             <ScopeBadge :scope="caliberForm.scope" />
@@ -2268,11 +2332,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
               </td>
               <td class="td text-xs text-slate-600">{{ enumLabel(CALIBER_SOURCE_LABELS, item.canonical_source) }}</td>
               <td class="td text-xs text-slate-600">{{ item.owner || '—' }}</td>
-              <td class="td text-right">
-                <div class="flex flex-wrap items-center justify-end gap-1">
+              <td class="td whitespace-nowrap text-right">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
                   <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
                   <span v-if="isAssetPending('calibers', item.id)" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[9px] font-semibold text-sky-700">审批中</span>
-                  <ActionMenu :items="caliberMenuItems(item)" />
+                  <RowActions :items="caliberRowActions(item)" />
                 </div>
               </td>
             </tr>
@@ -2418,11 +2482,11 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   {{ item.last_probe_latency_ms }} ms
                 </p>
               </td>
-              <td class="td">
-                <div class="flex flex-wrap items-center justify-end gap-1">
+              <td class="td whitespace-nowrap text-right">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
                   <!-- ARCH-009：DataSource 物理库强绑定，彻底裁撤发布 / 提升 / 同步上游，仅保留 Fork / 影响面 / 软废弃 -->
                   <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
-                  <ActionMenu :items="sourceMenuItems(item)" />
+                  <RowActions :items="sourceRowActions(item)" />
                 </div>
               </td>
             </tr>
@@ -2531,12 +2595,12 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
                   {{ enumLabel(CAPABILITY_STATUS_LABELS, item.status) }}
                 </span>
               </td>
-              <td class="td text-right">
-                <div class="flex flex-wrap items-center justify-end gap-1">
+              <td class="td whitespace-nowrap text-right">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
                   <!-- Phase 2 协作：影响面 / Fork / 发布至域 / 同步上游 / 软废弃（按 source_code 跨阶段路由，不绑定物理库） -->
                   <span v-if="item.upstream_updated" class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700" :title="upstreamBadge(item)">上游已更新</span>
                   <span v-if="isAssetPending('capabilities', item.id)" class="rounded-full bg-sky-50 px-1.5 py-0.5 text-[9px] font-semibold text-sky-700">审批中</span>
-                  <ActionMenu :items="capabilityMenuItems(item)" />
+                  <RowActions :items="capabilityRowActions(item)" />
                 </div>
               </td>
             </tr>

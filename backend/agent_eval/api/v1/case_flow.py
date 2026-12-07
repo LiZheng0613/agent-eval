@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
+from pydantic import BaseModel, Field
 
 from agent_eval.core.authz import get_current_project
 from agent_eval.core.context import CurrentUser, ProjectInfo
@@ -105,12 +106,19 @@ async def sync_case_upstream(
     )
 
 
+class UpstreamIgnoreRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
 @router.post(
     "/cases/{case_id}/ignore-upstream",
     summary="忽略 QA 上游版本，保留本地调测稿",
 )
 async def ignore_case_upstream(
     case_id: int,
+    payload: UpstreamIgnoreRequest | None = Body(default=None),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    return await service.ignore_upstream_version(case_id, operator=user)
+    return await service.ignore_upstream_version(
+        case_id, operator=user, reason=payload.reason if payload else None
+    )

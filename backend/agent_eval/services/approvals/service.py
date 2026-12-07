@@ -841,32 +841,61 @@ class ApprovalService:
         user: CurrentUser,
         resource_type: str,
         resource_ids: list[int],
+        include_actionable: bool = False,
         db: AsyncSession | None = None,
     ) -> dict[int, dict[str, Any]]:
         wanted = [int(item) for item in resource_ids if isinstance(item, int)]
         if not wanted:
             return {}
+        statuses = (
+            [
+                ApprovalStatus.PENDING.value,
+                ApprovalStatus.CHANGES_REQUESTED.value,
+                ApprovalStatus.STALE.value,
+            ]
+            if include_actionable
+            else [ApprovalStatus.PENDING.value]
+        )
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             rows = (
                 await session.execute(
-                    select(ApprovalRequest).where(
-                        ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                    select(ApprovalRequest)
+                    .where(
+                        ApprovalRequest.status.in_(statuses),
                         ApprovalRequest.resource_type == resource_type,
                         ApprovalRequest.resource_id.in_(wanted),
                     )
+                    .order_by(ApprovalRequest.id.desc())
                 )
             ).scalars().all()
             visible: dict[int, dict[str, Any]] = {}
+            source_perms_cache: dict[int, frozenset[str]] = {}
             for row in rows:
-                if row.resource_id is None:
+                if row.resource_id is None or int(row.resource_id) in visible:
                     continue
-                if not await self._can_view(session, row, user):
+                can_open = await self._can_view(session, row, user)
+                allowed = can_open
+                if (
+                    not allowed
+                    and row.category == ApprovalCategory.CASE.value
+                    and row.resource_type == "test_case"
+                    and row.source_project_id is not None
+                ):
+                    sid = int(row.source_project_id)
+                    if sid not in source_perms_cache:
+                        source_perms_cache[sid] = await self._project_permissions(
+                            session, user, sid
+                        )
+                    allowed = "case:read" in source_perms_cache[sid]
+                if not allowed:
                     continue
                 visible[int(row.resource_id)] = {
                     "id": int(row.id),
                     "kind": row.kind,
                     "status": row.status,
                     "title": row.title,
+                    "requested_by_name": row.requested_by_name,
+                    "can_open": can_open,
                 }
             return visible
 
@@ -882,6 +911,8 @@ class ApprovalService:
             if not await self._can_view(session, row, user):
                 raise ForbiddenError("无权查看该审批单")
             payload = await self._serialize(session, row, user, include_detail=True)
+            if row.category == ApprovalCategory.CASE.value:
+                await self._enrich_case_detail(session, row, user, payload)
             timeline = (
                 await session.execute(
                     select(SysAuditLog)
@@ -903,6 +934,73 @@ class ApprovalService:
                 for item in timeline
             ]
             return payload
+
+    async def _enrich_case_detail(
+        self,
+        db: AsyncSession,
+        row: ApprovalRequest,
+        user: CurrentUser,
+        payload: dict[str, Any],
+    ) -> None:
+        """为 CASE_* 审批详情补充目标对比 Diff、语义变更与 target_case_tier（遵守 QA_GOLDEN 盲测保护）。"""
+        from agent_eval.models.test_case import TestCase
+        from agent_eval.services.case_flow import service as case_flow_service
+        from agent_eval.services.revision.snapshot import diff_snapshots
+
+        target_id = row.target_case_id
+        diff: list[dict[str, Any]] = []
+        semantic_diff: list[dict[str, Any]] = []
+        target_case_tier: str | None = None
+        computed_redacted: bool | None = None
+        had_diff: bool | None = payload.get("has_diff")
+        had_semantic_diff: bool | None = payload.get("has_semantic_diff")
+        if target_id is not None:
+            target_case = await db.get(TestCase, int(target_id))
+            if target_case is not None and target_case.deleted_at is None:
+                target_snapshot = await case_flow_service._latest_snapshot(
+                    db, target_case
+                )
+                source_snapshot = row.source_snapshot or {}
+                raw_diff = diff_snapshots(target_snapshot, source_snapshot)
+                raw_semantic = case_flow_service.semantic_diff_snapshots(
+                    target_snapshot, source_snapshot
+                )
+                had_diff = bool(raw_diff)
+                had_semantic_diff = bool(raw_semantic)
+                target_case_tier = (
+                    str(target_case.case_tier) if target_case.case_tier else None
+                )
+                can_read_target = is_platform_admin(
+                    user
+                ) or "case:read" in await self._project_permissions(
+                    db, user, int(target_case.project_id)
+                )
+                if target_case.case_tier == "QA_GOLDEN" and not can_read_target:
+                    computed_redacted = True
+                else:
+                    computed_redacted = False
+                    diff = redact_payload(raw_diff)
+                    semantic_diff = redact_payload(raw_semantic)
+                can_preserve_golden = False
+                if target_case.case_tier == "QA_GOLDEN":
+                    if is_platform_admin(user):
+                        can_preserve_golden = True
+                    else:
+                        target_perms = await self._project_permissions(
+                            db, user, int(target_case.project_id)
+                        )
+                        can_preserve_golden = "case:tier_golden" in target_perms
+                payload["can_preserve_golden"] = can_preserve_golden
+        payload["diff"] = diff
+        payload["semantic_diff"] = semantic_diff
+        payload["target_case_tier"] = target_case_tier
+        payload["target_snapshot_redacted"] = (
+            computed_redacted
+            if computed_redacted is not None
+            else bool(payload.get("target_snapshot_redacted"))
+        )
+        payload["has_diff"] = had_diff
+        payload["has_semantic_diff"] = had_semantic_diff
 
     async def _can_view(
         self, db: AsyncSession, row: ApprovalRequest, user: CurrentUser
@@ -1268,6 +1366,10 @@ class ApprovalService:
                 or int(row.requested_by_id) != int(user.id)
             ) and not is_platform_admin(user):
                 raise ForbiddenError("仅申请人可以撤回该审批单")
+            handler = handler_for(str(row.kind))
+            on_withdraw = getattr(handler, "on_withdraw", None)
+            if on_withdraw is not None:
+                await on_withdraw(session, row, operator=user)
             row.status = ApprovalStatus.WITHDRAWN.value
             row.review_comment = comment or "申请人撤回"
             await self._audit(
@@ -1362,8 +1464,11 @@ class ApprovalService:
                 raise ValidationError("源资源已不满足重新提交条件")
             return drafts[0]
 
-        # CASE_*：重新执行四道 / 三道门禁并刷新快照与证据；门禁失败保持原状态。
-        if row.resource_id is not None and kind in (
+        # CASE_*：重新执行五道 / 三道门禁并刷新快照与证据；门禁失败保持原状态。
+        if (
+            row.resource_id is not None
+            or str(row.resource_type) == "case_candidate"
+        ) and kind in (
             ApprovalKind.CASE_PROMOTION.value,
             ApprovalKind.CASE_TRANSFER.value,
         ):

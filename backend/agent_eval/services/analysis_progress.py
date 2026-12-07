@@ -1,9 +1,11 @@
-"""按用例责任人聚合批量执行结果的分析进度。
+"""按用例责任人聚合批量失败用例的分析进度。
 
 口径：
-- 只统计批量任务下的执行（``task_id`` 非空），排除沙盒试跑；
-- 同一任务内同一用例按最新一次执行去重，避免重试把样本量刷高；
+- 只统计批量任务下的失败执行（``task_id`` 非空，排除 PASS / ABORTED / 未完成）；
+- 排除沙盒试跑；
+- 同一任务内同一用例按最新一次执行去重：失败后重试通过，则不再计入失败分母；
 - 「已分析」沿用现有执行人工标记：问题归属 / 人工根因 / 标记说明任一非空即为已分析；
+- 问题归属分布只统计已分析且填写了归属的失败用例，未填写归属的标记归入「未分类」；
 - 用例责任人为空时归入「未分配」，保证主管能看到尚未分派的存量。
 """
 
@@ -16,9 +18,17 @@ from typing import Any
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_eval.models.enums import ExecutionSource
+from agent_eval.models.enums import ExecutionSource, ExecutionStatus
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.test_case import TestCase
+
+#: 需要人工分析结论的失败终态；ABORTED 通常是批次被人工终止，不算被测结果失败。
+_FAILURE_STATUSES = (
+    ExecutionStatus.FAIL.value,
+    ExecutionStatus.ERROR.value,
+    ExecutionStatus.MAX_TURNS_EXCEEDED.value,
+    ExecutionStatus.REPETITION_ABORT.value,
+)
 
 
 @dataclass(frozen=True)
@@ -31,12 +41,20 @@ class OwnerAnalysisBucket:
 
 
 @dataclass(frozen=True)
+class IssueDistributionBucket:
+    issue_type: str
+    count: int
+    rate: float | None
+
+
+@dataclass(frozen=True)
 class AnalysisProgress:
     total: int
     analyzed: int
     pending: int
     analyzed_rate: float | None
     owners: list[OwnerAnalysisBucket] = field(default_factory=list)
+    issues: list[IssueDistributionBucket] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,6 +72,14 @@ class AnalysisProgress:
                 }
                 for item in self.owners
             ],
+            "issues": [
+                {
+                    "issue_type": item.issue_type,
+                    "count": item.count,
+                    "rate": item.rate,
+                }
+                for item in self.issues
+            ],
         }
 
 
@@ -66,8 +92,8 @@ def _annotated_condition():
     )
 
 
-def _rate(analyzed: int, total: int) -> float | None:
-    return round(analyzed / total * 100, 2) if total else None
+def _rate(value: int, total: int) -> float | None:
+    return round(value / total * 100, 2) if total else None
 
 
 async def compute_analysis_progress(
@@ -76,23 +102,29 @@ async def compute_analysis_progress(
     task_id: int | None = None,
     since: datetime | None = None,
 ) -> AnalysisProgress:
-    """聚合责任人分析进度；``task_id`` 为空表示跨批次统计。"""
-    conditions = [
+    """聚合失败用例分析进度；``task_id`` 为空表示跨批次统计。"""
+    scope_conditions = [
         ExecutionRecord.task_id.is_not(None),
         ExecutionRecord.source != ExecutionSource.SANDBOX,
     ]
     if task_id is not None:
-        conditions.append(ExecutionRecord.task_id == task_id)
+        scope_conditions.append(ExecutionRecord.task_id == task_id)
     if since is not None:
-        conditions.append(ExecutionRecord.started_at >= since)
+        scope_conditions.append(ExecutionRecord.started_at >= since)
 
-    # 每个 (task, case) 只取最新一次执行：重试不会重复计入分析分母。
+    # 先取每个 (task, case) 的最新一次执行，再筛失败终态：
+    # 失败后重试通过时，最新结果已 PASS，不应继续留在待分析清单里。
     latest_ids = (
         select(func.max(ExecutionRecord.id).label("max_id"))
-        .where(*conditions)
+        .where(*scope_conditions)
         .group_by(ExecutionRecord.task_id, ExecutionRecord.case_id)
         .subquery()
     )
+    failed_conditions = [
+        ExecutionRecord.id.in_(select(latest_ids.c.max_id)),
+        ExecutionRecord.status.in_(_FAILURE_STATUSES),
+    ]
+
     owner_expr = func.coalesce(func.nullif(TestCase.owner, ""), "未分配")
     analyzed_expr = case((_annotated_condition(), 1), else_=0)
     rows = (
@@ -104,7 +136,7 @@ async def compute_analysis_progress(
             )
             .select_from(ExecutionRecord)
             .outerjoin(TestCase, TestCase.id == ExecutionRecord.case_id)
-            .where(ExecutionRecord.id.in_(select(latest_ids.c.max_id)))
+            .where(*failed_conditions)
             .group_by(owner_expr)
         )
     ).all()
@@ -127,10 +159,30 @@ async def compute_analysis_progress(
 
     total = sum(item.total for item in owners)
     analyzed = sum(item.analyzed for item in owners)
+
+    issue_expr = func.coalesce(ExecutionRecord.manual_issue_type, "UNCLASSIFIED")
+    issue_rows = (
+        await db.execute(
+            select(issue_expr.label("issue_type"), func.count().label("count"))
+            .where(*failed_conditions, _annotated_condition())
+            .group_by(issue_expr)
+        )
+    ).all()
+    issues = [
+        IssueDistributionBucket(
+            issue_type=str(row.issue_type or "UNCLASSIFIED"),
+            count=int(row.count or 0),
+            rate=_rate(int(row.count or 0), analyzed),
+        )
+        for row in issue_rows
+    ]
+    issues.sort(key=lambda item: (-item.count, item.issue_type))
+
     return AnalysisProgress(
         total=total,
         analyzed=analyzed,
         pending=max(0, total - analyzed),
         analyzed_rate=_rate(analyzed, total),
         owners=owners,
+        issues=issues,
     )

@@ -15,9 +15,9 @@ const canDomain = computed(
 </script>
 
 <template>
-  <select v-model="model" class="input" title="资产作用域">
-    <option value="STAGE">仅本阶段</option>
-    <option v-if="canDomain" value="DOMAIN">业务域共享</option>
+  <select v-model="model" class="input" title="共享范围">
+    <option value="STAGE">仅本团队</option>
+    <option v-if="canDomain" value="DOMAIN">项目共享</option>
     <option v-if="auth.isAdmin" value="PLATFORM">平台共享</option>
   </select>
 </template>

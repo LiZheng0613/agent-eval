@@ -7,7 +7,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
@@ -34,6 +34,7 @@ from agent_eval.models.workspace import (
     ProjectMember,
     SysApiToken,
 )
+from agent_eval.schemas.user import UserOptionOut
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
     create_invite,
@@ -374,14 +375,29 @@ async def create_project(
     return _project_out(project)
 
 
-@router.patch("/projects/{project_id}", summary="调整项目配置")
+@router.patch("/projects/{project_id}", summary="调整团队配置")
 async def update_project(
     project_id: int,
     payload: ProjectUpdate,
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> dict:
-    project = await _load_manageable_project(db, project_id, user, "project:manage")
+    project = await db.get(Project, project_id)
+    if project is None:
+        raise NotFoundError("团队不存在")
+    if not is_platform_admin(user):
+        domain = await db.get(AgentDomain, project.domain_id)
+        if domain is None or not domain.is_active or not project.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="团队或所属项目已停用"
+            )
+        proj_perms, _ = await compute_project_permissions(db, user, project)
+        if "project:manage" not in proj_perms:
+            dom_perms = await compute_domain_permissions(db, user, project.domain_id)
+            if "domain:projects:manage" not in dom_perms:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN, detail="没有执行该操作的权限"
+                )
     for key, value in payload.model_dump(exclude_none=True).items():
         setattr(project, key, value)
     await db.commit()
@@ -510,6 +526,47 @@ async def project_member_candidates(
         ).scalars().all()
     )
     return await search_member_candidates(db, keyword, exclude_ids={int(x) for x in existing})
+
+
+@router.get(
+    "/projects/{project_id}/user-options",
+    response_model=list[UserOptionOut],
+    summary="责任人 / 负责人候选用户搜索（仅身份展示字段）",
+)
+async def project_user_options(
+    project_id: int,
+    keyword: str = Query(default="", max_length=64),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[UserOptionOut]:
+    """项目内任何只读成员均可搜索的轻量用户目录，用于用例 / 口径责任人下拉。
+
+    只返回启用账号的 ``id / username / display_name``，不回显邮箱或手机号；
+    空关键词返回首批启用账号，便于下拉框聚焦时直接展示可选范围。
+    """
+    await _load_manageable_project(db, project_id, user, "project:read")
+    term = (keyword or "").strip()
+    conditions = [SysUser.status == "ACTIVE"]
+    if term:
+        pattern = f"%{term}%"
+        conditions.append(
+            or_(
+                SysUser.username.ilike(pattern),
+                SysUser.display_name.ilike(pattern),
+            )
+        )
+    rows = (
+        await db.execute(
+            select(SysUser)
+            .where(*conditions)
+            .order_by(SysUser.display_name, SysUser.username)
+            .limit(30)
+        )
+    ).scalars().all()
+    return [
+        UserOptionOut(id=row.id, username=row.username, display_name=row.display_name)
+        for row in rows
+    ]
 
 
 @router.post("/projects/{project_id}/members", status_code=201, summary="添加项目成员")

@@ -33,10 +33,10 @@ const noProject = computed(() => workspace.projects.length === 0 && !auth.isAdmi
         </svg>
       </div>
       <p class="eyebrow mt-4">403 Forbidden</p>
-      <h1 class="mt-2 text-xl font-semibold text-ink">{{ noProject ? '你还没有加入任何项目' : '没有访问权限' }}</h1>
+      <h1 class="mt-2 text-xl font-semibold text-ink">{{ noProject ? '你还没有加入任何团队' : '没有访问权限' }}</h1>
       <p class="mt-2 text-xs leading-relaxed text-slate-500">
         <template v-if="noProject">
-          可以凭邀请码一键加入，或浏览目录申请加入项目 / 业务域、注册新业务域。
+          可以凭邀请码加入，或浏览目录申请加入团队 / 项目、新建项目。
         </template>
         <template v-else>
           当前账号没有进入该页面的权限。如果刚切换过账号，可能是浏览器里还保留着旧登录状态。
@@ -49,7 +49,7 @@ const noProject = computed(() => workspace.projects.length === 0 && !auth.isAdmi
       </div>
       <div class="mt-6 flex flex-wrap justify-center gap-2">
         <button class="btn" @click="router.back()">返回上一页</button>
-        <RouterLink to="/onboarding" class="btn-primary">前往项目与领域中心</RouterLink>
+        <RouterLink to="/onboarding" class="btn-primary">前往团队与项目中心</RouterLink>
         <button v-if="homePath !== '/403' && !noProject" class="btn" @click="router.push(homePath)">回到工作台</button>
         <button class="btn" @click="relogin">退出并重新登录</button>
       </div>

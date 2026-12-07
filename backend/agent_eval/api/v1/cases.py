@@ -36,6 +36,7 @@ from agent_eval.core.asset_scope import resolve_l2_map_by_codes
 from agent_eval.core.authz import (
     get_current_project,
     is_platform_admin,
+    require_any,
     require_module_access,
     require_permission,
 )
@@ -142,6 +143,7 @@ from agent_eval.services.io.execution_excel import (
 from agent_eval.services.io.streaming_excel import write_case_history_workbook
 from agent_eval.services.revision.refs import refresh_template_refs
 from agent_eval.services.revision.snapshot import (
+    REVIEW_INVALIDATING_FIELDS,
     SNAPSHOT_FIELDS,
     build_snapshot,
     diff_snapshots,
@@ -176,23 +178,8 @@ logger = get_logger(__name__)
 # 批量导入单文件体积上限（20 MB），防止超大上传撑爆内存
 _MAX_IMPORT_BYTES = 20 * 1024 * 1024
 
-# 已评审通过后修改这些字段会让旧评审结论失效，需要自动退回待评审
-_AUTO_RETURN_FIELDS = {
-    "grading_mode",
-    "input_type",
-    "as_of",
-    "query",
-    "expected_answer",
-    "expected_rules",
-    "turns",
-    "session_expected",
-    "user_goal",
-    "initial_query",
-    "max_turns",
-    "answer_envelope",
-    "response_contract",
-    "plan_spec",
-}
+# 已评审通过后修改这些字段会让旧评审结论失效，需要自动退回待评审（复用共享常量）
+_AUTO_RETURN_FIELDS = set(REVIEW_INVALIDATING_FIELDS)
 
 
 def _enforce_case_workflow_rbac(
@@ -1337,42 +1324,80 @@ async def update_case(
 async def batch_delete_cases(
     payload: CaseBatchDeleteRequest,
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> CaseBatchDeleteResult:
-    case_ids = list(dict.fromkeys(int(case_id) for case_id in payload.ids))
+    operator = user.username
     project_id = current_project_id()
+    values = {
+        "deleted_at": now(),
+        "status": "DISABLED",
+        "updated_by": operator,
+    }
     deleted_ids: set[int] = set()
-    # 分块 UPDATE，避免一次性传入过多主键触碰数据库参数上限。
-    for start in range(0, len(case_ids), 500):
-        chunk = case_ids[start : start + 500]
-        conditions: list[Any] = [
-            TestCase.id.in_(chunk),
-            TestCase.deleted_at.is_(None),
-        ]
-        # UPDATE 不走 ORM SELECT 的租户钩子，这里显式补项目条件（PG RLS 之外的双保险）。
+
+    if payload.ids:
+        # 按 ID 删除：分块 UPDATE，避免一次性传入过多主键触碰数据库参数上限。
+        case_ids = list(dict.fromkeys(int(case_id) for case_id in payload.ids))
+        for start in range(0, len(case_ids), 500):
+            chunk = case_ids[start : start + 500]
+            conditions: list[Any] = [
+                TestCase.id.in_(chunk),
+                TestCase.deleted_at.is_(None),
+            ]
+            # UPDATE 不走 ORM SELECT 的租户钩子，这里显式补项目条件（PG RLS 之外的双保险）。
+            if project_id is not None:
+                conditions.append(TestCase.project_id == project_id)
+            rows = (
+                await db.execute(
+                    update(TestCase)
+                    .where(*conditions)
+                    .values(**values)
+                    .returning(TestCase.id)
+                )
+            ).scalars().all()
+            deleted_ids.update(int(row) for row in rows)
+        deleted = len(deleted_ids)
+        missing = [case_id for case_id in case_ids if case_id not in deleted_ids]
+        message = f"已删除 {deleted} 条用例"
+        if missing:
+            message += f"，{len(missing)} 条不存在或已删除"
+    else:
+        # 按筛选条件删除：与用例列表 / 导出共用口径，跨分页删除全部匹配项。
+        conditions = _case_conditions(
+            case_type=payload.case_type,
+            status=payload.status,
+            tag=payload.tag,
+            environment_id=payload.environment_id,
+            grading_mode=payload.grading_mode,
+            review_status=payload.review_status,
+            owner=payload.owner,
+            keyword=payload.keyword,
+        )
         if project_id is not None:
             conditions.append(TestCase.project_id == project_id)
         rows = (
             await db.execute(
                 update(TestCase)
                 .where(*conditions)
-                .values(
-                    deleted_at=now(),
-                    status="DISABLED",
-                    updated_by=operator,
-                )
+                .values(**values)
                 .returning(TestCase.id)
             )
         ).scalars().all()
         deleted_ids.update(int(row) for row in rows)
-    missing = [case_id for case_id in case_ids if case_id not in deleted_ids]
+        deleted = len(deleted_ids)
+        missing = []
+        message = f"已删除 {deleted} 条符合条件的用例"
+
     await refresh_template_refs(db)
     await db.commit()
-    message = f"已删除 {len(deleted_ids)} 条用例"
-    if missing:
-        message += f"，{len(missing)} 条不存在或已删除"
+    if deleted_ids:
+        from agent_eval.services.case_flow import service as case_flow_service
+
+        await case_flow_service.invalidate_pending_flows_for_deleted_cases(
+            list(deleted_ids), operator=user
+        )
     return CaseBatchDeleteResult(
-        deleted=len(deleted_ids),
+        deleted=deleted,
         missing=missing,
         message=message,
     )
@@ -1387,14 +1412,21 @@ async def batch_delete_cases(
 async def delete_case(
     case_id: int,
     db: AsyncSession = Depends(get_db),
-    operator: str = Depends(get_current_operator),
+    user: CurrentUser = Depends(get_current_user),
 ) -> MessageResponse:
+    operator = user.username
     case = await _get_case(db, case_id)
+    deleted_id = int(case.id)
     case.deleted_at = now()
     case.status = "DISABLED"
     case.updated_by = operator
     await refresh_template_refs(db)
     await db.commit()
+    from agent_eval.services.case_flow import service as case_flow_service
+
+    await case_flow_service.invalidate_pending_flows_for_deleted_cases(
+        [deleted_id], operator=user
+    )
     return MessageResponse(message=f"用例 {case.code} 已删除")
 
 
@@ -2226,7 +2258,7 @@ async def _count_case_history_rows(
 @router.get(
     "/{case_id}/export/executions",
     summary="导出用例历史执行记录（趋势报表 Excel / 完整 JSONL）",
-    dependencies=[Depends(require_permission("case:export"))],
+    dependencies=[Depends(require_any("execution:export", "case:export"))],
 )
 async def export_case_executions(
     case_id: int,

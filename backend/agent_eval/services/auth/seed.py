@@ -23,12 +23,17 @@ from agent_eval.models.user import (
 )
 
 
-async def sync_auth_seed(db: AsyncSession) -> None:
-    """幂等同步权限目录与内置角色，并在空库时创建引导管理员。"""
+async def sync_auth_seed(
+    db: AsyncSession,
+    *,
+    force_reset_builtin_roles: bool = False,
+) -> None:
+    """幂等同步权限目录与内置角色（保留管理员自定义改配），并在空库时创建引导管理员。"""
     permission_rows = (
         await db.execute(select(SysPermission).order_by(SysPermission.sort))
     ).scalars().all()
     permission_by_code = {row.code: row for row in permission_rows}
+    created_perm_codes: set[str] = set()
 
     for item in PERMISSION_CATALOG:
         row = permission_by_code.get(item.code)
@@ -44,6 +49,7 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             )
             db.add(row)
             permission_by_code[item.code] = row
+            created_perm_codes.add(item.code)
         else:
             row.name = item.name
             row.module = item.module
@@ -56,6 +62,7 @@ async def sync_auth_seed(db: AsyncSession) -> None:
 
     role_rows = (await db.execute(select(SysRole))).scalars().all()
     role_by_code = {row.code: row for row in role_rows}
+    created_role_codes: set[str] = set()
     for spec in BUILTIN_ROLES:
         role = role_by_code.get(spec.code)
         created = role is None
@@ -72,6 +79,7 @@ async def sync_auth_seed(db: AsyncSession) -> None:
             db.add(role)
             await db.flush()
             role_by_code[spec.code] = role
+            created_role_codes.add(spec.code)
         else:
             role.name = spec.name
             role.description = spec.description
@@ -98,24 +106,33 @@ async def sync_auth_seed(db: AsyncSession) -> None:
                 )
             continue
 
-        if (
-            not created
-            and spec.code != SYSTEM_ADMIN_CODE
-            and spec.scope != "PROJECT"
-            and spec.code != "PLATFORM_AUDITOR"
-        ):
+        target_codes: set[str] | frozenset[str]
+        if created or force_reset_builtin_roles or spec.code == SYSTEM_ADMIN_CODE:
+            target_codes = spec.permissions
+        else:
+            # 可编辑内置角色（PLATFORM_AUDITOR / PROJECT_* / DOMAIN_*）保留管理员自定义增删，
+            # 仅自动补充本次版本新注册进权限目录的权限编码。
+            target_codes = set(spec.permissions) & created_perm_codes
+
+        if not target_codes and not force_reset_builtin_roles:
             continue
 
-        existing_permission_ids = set(
-            (
-                await db.execute(
-                    select(sys_role_permission.c.permission_id).where(
-                        sys_role_permission.c.role_id == role.id
+        if force_reset_builtin_roles and not created and spec.code != SYSTEM_ADMIN_CODE:
+            await db.execute(
+                delete(sys_role_permission).where(sys_role_permission.c.role_id == role.id)
+            )
+            existing_permission_ids: set[int] = set()
+        else:
+            existing_permission_ids = set(
+                (
+                    await db.execute(
+                        select(sys_role_permission.c.permission_id).where(
+                            sys_role_permission.c.role_id == role.id
+                        )
                     )
-                )
-            ).scalars().all()
-        )
-        for code in spec.permissions:
+                ).scalars().all()
+            )
+        for code in target_codes:
             permission = permission_by_code.get(code)
             if permission is None or permission.id in existing_permission_ids:
                 continue
@@ -127,9 +144,11 @@ async def sync_auth_seed(db: AsyncSession) -> None:
                 )
             )
 
-    # ARCH-001 §3.2：业务域角色派生 DEV / QA 项目角色（自关联外键，须在全部角色落库后设置）
+    # ARCH-001 §3.2：项目角色派生 DEV / QA 团队角色（仅新建或显式重置时写入，保留界面调整结果）
     for spec in BUILTIN_ROLES:
         if spec.scope != "DOMAIN":
+            continue
+        if spec.code not in created_role_codes and not force_reset_builtin_roles:
             continue
         role = role_by_code.get(spec.code)
         if role is None:

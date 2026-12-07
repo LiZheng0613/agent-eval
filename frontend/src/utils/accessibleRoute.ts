@@ -20,11 +20,16 @@ const OPS_PERMISSIONS = [
   'ops:platform:read',
 ] as const
 
+const PLATFORM_OPS_PERMISSIONS = [
+  'ops:workers:read',
+  'ops:platform:read',
+  'grader:run',
+] as const
+
 const SETTINGS_PERMISSIONS = [
   'environment:read',
   'model:read',
   'maintenance:read',
-  'telemetry_provider:read',
 ] as const
 
 const PROMOTION_PERMISSIONS = [
@@ -37,6 +42,7 @@ export function firstAdminAccessPath(auth: PermissionReader): string | null {
   if (auth.can('user:read')) return '/admin/users'
   if (auth.can('role:read')) return '/admin/roles'
   if (auth.can('audit:read')) return '/admin/audit'
+  if (PLATFORM_OPS_PERMISSIONS.some((code) => auth.can(code))) return '/admin/ops'
   return null
 }
 
@@ -71,10 +77,11 @@ export function firstAccessiblePath(
   if (can('task:read')) return '/tasks'
   if (can('case:read')) return '/cases'
   if (can('prompt:read')) return '/prompts'
-  if (canAny(OPS_PERMISSIONS)) return '/ops'
   if (can('user:read')) return '/admin/users'
   if (can('role:read')) return '/admin/roles'
   if (can('audit:read')) return '/admin/audit'
+  if (PLATFORM_OPS_PERMISSIONS.some((code) => auth.can(code))) return '/admin/ops'
+  if (workspace && canAny(OPS_PERMISSIONS)) return '/ops'
   if (canAny(SETTINGS_PERMISSIONS)) return '/settings'
   if (can('project:read')) return '/settings/project'
   if (canAny(PROMOTION_PERMISSIONS)) return '/approvals?category=CASE'

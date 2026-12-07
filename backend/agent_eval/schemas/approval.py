@@ -24,6 +24,7 @@ class ApprovalSubmitRequest(BaseModel):
     requested_role_id: int | None = None
     case_ids: list[int] | None = None
     candidate_id: int | None = None
+    attached_trace_uid: str | None = Field(default=None, max_length=64)
     env_id: int | None = None
     overwrite_existing: bool = False
     changelog: str | None = Field(default=None, max_length=512)

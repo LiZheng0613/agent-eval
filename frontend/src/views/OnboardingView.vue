@@ -78,7 +78,7 @@ async function redeem(): Promise<void> {
   busy.value = true
   try {
     const result = await onboardingApi.invites.redeem(code)
-    toast.success(`已加入${result.target_type === 'DOMAIN' ? '业务域' : '项目'}，角色：${result.role_code}`)
+    toast.success(`已加入${result.target_type === 'DOMAIN' ? '项目' : '团队'}，角色：${result.role_code}`)
     inviteCode.value = ''
     await workspace.loadWorkspaces()
     await loadAll()
@@ -92,7 +92,7 @@ async function redeem(): Promise<void> {
 async function submitJoinRequests(): Promise<void> {
   if (busy.value) return
   if (!selectedProjects.value.length && !selectedDomains.value.length) {
-    toast.error('请先选择要加入的项目或业务域')
+    toast.error('请先选择要加入的团队或项目')
     return
   }
   busy.value = true
@@ -144,7 +144,7 @@ async function cancelRegistration(id: number): Promise<void> {
   try {
     await onboardingApi.domainRegistrations.cancel(id)
     registrations.value = await onboardingApi.domainRegistrations.list()
-    toast.success('已撤销新业务域注册申请')
+    toast.success('已撤销新建项目申请')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '撤销失败')
   }
@@ -152,7 +152,7 @@ async function cancelRegistration(id: number): Promise<void> {
 
 async function submitRegistration(): Promise<void> {
   if (!regCode.value.trim() || !regName.value.trim()) {
-    toast.error('请填写业务域编码与名称')
+    toast.error('请填写项目编码与名称')
     return
   }
   busy.value = true
@@ -163,7 +163,7 @@ async function submitRegistration(): Promise<void> {
       stages: regStages.value,
       reason: regReason.value || null,
     })
-    toast.success('新业务域注册申请已提交，等待平台管理员审批')
+    toast.success('新建项目申请已提交，等待平台管理员审批')
     regCode.value = ''
     regName.value = ''
     regReason.value = ''
@@ -187,15 +187,15 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
 <template>
   <div class="space-y-5">
     <PageHeader
-      eyebrow="ONBOARDING · 项目与领域中心"
-      :title="zeroProject ? '欢迎加入，选择你的项目或业务域' : '加入 / 晋升 / 注册新项目'"
-      description="凭邀请码一键加入，或从下方目录申请加入、晋升与注册新业务域。"
+      eyebrow="ONBOARDING · 团队与项目中心"
+      :title="zeroProject ? '欢迎加入，选择你的团队或项目' : '加入或新建'"
+      description="凭邀请码加入，或从下方目录申请加入团队、申请项目角色与新建项目。"
     />
 
     <section class="card p-5">
       <div class="flex flex-col gap-2.5 sm:flex-row">
-        <input v-model="inviteCode" class="input sm:flex-1" placeholder="输入项目或领域邀请码" @keyup.enter="redeem" />
-        <button type="button" class="btn-primary shrink-0" :disabled="busy || !inviteCode.trim()" @click="redeem">一键兑换</button>
+        <input v-model="inviteCode" class="input sm:flex-1" placeholder="输入团队或项目邀请码" @keyup.enter="redeem" />
+        <button type="button" class="btn-primary shrink-0" :disabled="busy || !inviteCode.trim()" @click="redeem">兑换邀请码</button>
       </div>
     </section>
 
@@ -206,7 +206,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
         <h2 class="panel-title">浏览目录并申请</h2>
 
         <div class="mt-4">
-          <p class="label">申请加入 / 晋升项目</p>
+          <p class="label">申请加入 / 升权团队</p>
           <div class="grid max-h-56 gap-2 overflow-y-auto sm:grid-cols-2">
             <label
               v-for="item in projects"
@@ -216,13 +216,13 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
               <input type="checkbox" class="shrink-0" :checked="selectedProjects.includes(item.id)" :disabled="item.pending" @change="toggle(selectedProjects, item.id)" />
               <span class="min-w-0 flex-1 truncate font-medium text-ink-soft" :title="`${item.name} (${item.code})`">{{ item.name }}</span>
               <span class="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold" :class="item.stage === 'QA' ? 'bg-violet-50 text-violet-700' : 'bg-sky-50 text-sky-700'">{{ item.stage }}</span>
-              <!-- 已是成员的项目仍可勾选发起 UPGRADE（角色晋升）申请；仅待审批中禁止重复提交 -->
-              <span v-if="item.joined" class="shrink-0 text-[10.5px] text-emerald-600">已加入 · 可晋升</span>
+              <!-- 已是成员的团队仍可勾选发起 UPGRADE（角色升权）申请；仅待审批中禁止重复提交 -->
+              <span v-if="item.joined" class="shrink-0 text-[10.5px] text-emerald-600">已加入 · 可申请升权</span>
               <span v-else-if="item.pending" class="shrink-0 text-[10.5px] text-amber-600">待审批</span>
             </label>
           </div>
           <div class="mt-2.5 flex items-center gap-2">
-            <span class="shrink-0 text-xs text-slate-500">申请角色</span>
+            <span class="shrink-0 text-xs text-slate-500">团队角色</span>
             <select v-model="selectedProjectRole" class="input !w-52 !py-1.5 text-xs">
               <option v-for="role in roles.PROJECT" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
@@ -230,7 +230,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
         </div>
 
         <div class="mt-4">
-          <p class="label">申请业务域角色</p>
+          <p class="label">申请项目角色</p>
           <div class="grid gap-2 sm:grid-cols-2">
             <label
               v-for="item in domains"
@@ -244,7 +244,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
             </label>
           </div>
           <div class="mt-2 flex items-center gap-2">
-            <span class="text-[11px] text-slate-500">申请领域角色</span>
+            <span class="text-[11px] text-slate-500">项目角色</span>
             <select v-model="selectedDomainRole" class="input sm:max-w-xs">
               <option v-for="role in roles.DOMAIN" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
@@ -259,18 +259,18 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
 
       <div class="space-y-6">
         <section class="card p-5">
-          <h2 class="text-[13.5px] font-semibold text-ink">注册新业务域</h2>
-          <p class="mt-1 text-[10.5px] text-slate-500">审批通过后自动创建业务域与 DEV / QA 项目，并将你设为领域负责人。</p>
+          <h2 class="text-[13.5px] font-semibold text-ink">新建项目</h2>
+          <p class="mt-1 text-[10.5px] text-slate-500">审批通过后自动创建项目及 DEV / QA 团队，并将你设为项目负责人。</p>
           <div class="mt-3 grid gap-2">
-            <input v-model="regCode" class="input" placeholder="业务域编码，如 ask-risk" />
-            <p class="text-[10px] text-slate-500">项目预览：<span class="font-mono">{{ codePreview }}</span></p>
-            <input v-model="regName" class="input" placeholder="业务域名称，如 问险" maxlength="128" />
+            <input v-model="regCode" class="input" placeholder="项目编码，如 ask-risk" />
+            <p class="text-[10px] text-slate-500">团队预览：<span class="font-mono">{{ codePreview }}</span></p>
+            <input v-model="regName" class="input" placeholder="项目名称，如 问险" maxlength="128" />
             <div class="flex items-center gap-3 text-[11.5px]">
-              <label class="flex items-center gap-1.5"><input v-model="regStages" type="checkbox" value="DEV" /> 开发空间 DEV</label>
-              <label class="flex items-center gap-1.5"><input v-model="regStages" type="checkbox" value="QA" /> 测试空间 QA</label>
+              <label class="flex items-center gap-1.5"><input v-model="regStages" type="checkbox" value="DEV" /> 开发团队 DEV</label>
+              <label class="flex items-center gap-1.5"><input v-model="regStages" type="checkbox" value="QA" /> 测试团队 QA</label>
             </div>
-            <textarea v-model="regReason" class="input" rows="2" placeholder="注册理由（可选）" />
-            <button type="button" class="btn-primary" :disabled="busy" @click="submitRegistration">提交注册申请</button>
+            <textarea v-model="regReason" class="input" rows="2" placeholder="申请理由（可选）" />
+            <button type="button" class="btn-primary" :disabled="busy" @click="submitRegistration">提交新建项目</button>
           </div>
         </section>
 
@@ -279,20 +279,20 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
           <ul class="mt-2 divide-y divide-line-soft text-[11.5px]">
             <li v-if="!myRequests.length && !registrations.length" class="py-3 text-center text-slate-400">暂无申请</li>
             <li v-for="item in myRequests" :key="`j${item.id}`" class="flex items-center gap-2 py-2">
-              <span class="font-mono text-[9.5px] text-slate-500">{{ item.target_type === 'DOMAIN' ? `领域 #${item.domain_id}` : `项目 #${item.project_id}` }}</span>
-              <span class="flex-1 truncate">{{ item.request_kind === 'UPGRADE' ? '角色晋升' : '加入' }} · {{ item.requested_role_code }}</span>
+              <span class="font-mono text-[9.5px] text-slate-500">{{ item.target_type === 'DOMAIN' ? `项目 #${item.domain_id}` : `团队 #${item.project_id}` }}</span>
+              <span class="flex-1 truncate">{{ item.request_kind === 'UPGRADE' ? '角色升权' : '加入' }} · {{ item.requested_role_code }}</span>
               <span class="rounded-full px-2 py-0.5 text-[9.5px] font-semibold" :class="item.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : item.status === 'APPROVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'">
                 {{ statusLabel[item.status] ?? item.status }}
               </span>
-              <button v-if="item.status === 'PENDING'" type="button" class="text-[10.5px] text-rose-600 hover:underline" @click="cancelRequest(item.id)">撤销</button>
+              <button v-if="item.status === 'PENDING'" type="button" class="btn-danger btn-xs shrink-0" @click="cancelRequest(item.id)">撤销</button>
             </li>
             <li v-for="item in registrations" :key="`r${item.id}`" class="flex items-center gap-2 py-2">
-              <span class="font-mono text-[9.5px] text-slate-500">新域 {{ item.domain_code }}</span>
+              <span class="font-mono text-[9.5px] text-slate-500">新项目 {{ item.domain_code }}</span>
               <span class="flex-1 truncate">{{ item.domain_name }}</span>
               <span class="rounded-full px-2 py-0.5 text-[9.5px] font-semibold" :class="item.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : item.status === 'APPROVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'">
                 {{ statusLabel[item.status] ?? item.status }}
               </span>
-              <button v-if="item.status === 'PENDING'" type="button" class="text-[10.5px] text-rose-600 hover:underline" @click="cancelRegistration(item.id)">撤销</button>
+              <button v-if="item.status === 'PENDING'" type="button" class="btn-danger btn-xs shrink-0" @click="cancelRegistration(item.id)">撤销</button>
             </li>
           </ul>
         </section>

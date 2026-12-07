@@ -2,8 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api'
 import { onboardingApi } from '../../api/onboarding'
-import ActionMenu from '../../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../../components/ActionMenu.vue'
+import RowActions from '../../components/RowActions.vue'
+import type { RowActionItem } from '../../components/RowActions.vue'
 import BaseModal from '../../components/BaseModal.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import ScopeBadge from '../../components/ScopeBadge.vue'
@@ -304,7 +304,7 @@ async function showImpact(provider: TelemetryProvider): Promise<void> {
 async function forkProvider(provider: TelemetryProvider): Promise<void> {
   try {
     await onboardingApi.assets.fork('telemetry-providers', provider.id, {})
-    toast.success(`已派生阶段私有副本（源：${provider.code}）`)
+    toast.success(`已复制到本团队独立使用（源：${provider.code}）`)
     await load()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -314,7 +314,7 @@ async function forkProvider(provider: TelemetryProvider): Promise<void> {
 async function syncUpstream(provider: TelemetryProvider): Promise<void> {
   try {
     await onboardingApi.assets.syncUpstream('telemetry-providers', provider.id)
-    toast.success('已从上游同步最新配置')
+    toast.success('已同步共享源的最新配置')
     await load()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -324,17 +324,17 @@ async function syncUpstream(provider: TelemetryProvider): Promise<void> {
 async function publishDomain(provider: TelemetryProvider): Promise<void> {
   if (
     !(await confirm({
-      title: '共享给当前业务域',
-      message: `确认将底座「${provider.name}」直接发布为业务域共享底座？`,
+      title: '共享到项目',
+      message: `确认将底座「${provider.name}」共享给当前项目（DEV/QA 团队共用）？`,
       detail: '覆盖更新会保留目标既有 auth_config；缺密且未确认免鉴权时默认停用。',
-      confirmText: '确认发布',
+      confirmText: '确认共享',
     }))
   ) {
     return
   }
   try {
     await onboardingApi.assets.publish('telemetry-providers', provider.id, false)
-    toast.success('已发布为业务域共享底座')
+    toast.success('已共享到项目')
     await load()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -344,8 +344,8 @@ async function publishDomain(provider: TelemetryProvider): Promise<void> {
 async function requestPublish(provider: TelemetryProvider): Promise<void> {
   if (
     !(await confirm({
-      title: '申请共享至业务域',
-      message: `确认提交底座「${provider.name}」的业务域共享申请？`,
+      title: '申请项目共享',
+      message: `确认提交底座「${provider.name}」的项目共享申请？`,
       detail: '审批通过前不会改变线上共享底座，可在审批中心撤回。',
       confirmText: '提交申请',
     }))
@@ -354,7 +354,7 @@ async function requestPublish(provider: TelemetryProvider): Promise<void> {
   }
   try {
     await onboardingApi.assets.requestPublish('telemetry-providers', provider.id)
-    toast.success('已提交发布至业务域的审批申请')
+    toast.success('已提交项目共享审批申请')
     await loadPendingMap()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -364,17 +364,17 @@ async function requestPublish(provider: TelemetryProvider): Promise<void> {
 async function promotePlatform(provider: TelemetryProvider): Promise<void> {
   if (
     !(await confirm({
-      title: '提升至全平台共享',
-      message: `确认将底座「${provider.name}」提升为全平台共享底座？`,
+      title: '共享到平台',
+      message: `确认将底座「${provider.name}」共享到平台？`,
       detail: '仅系统管理员可执行；源鉴权配置会被剥离，缺密时默认停用。',
-      confirmText: '确认提升',
+      confirmText: '确认共享',
     }))
   ) {
     return
   }
   try {
     await onboardingApi.assets.promotePlatform('telemetry-providers', provider.id)
-    toast.success('已晋升为平台共享底座')
+    toast.success('已共享到平台')
     await load()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -420,11 +420,12 @@ async function remove(provider: TelemetryProvider): Promise<void> {
   }
 }
 
-function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
+function providerRowActions(provider: TelemetryProvider): RowActionItem[] {
+  const items: RowActionItem[] = []
   items.push({
     key: 'probe',
     label: probingId.value === provider.id ? '探活中…' : '探活',
+    tone: 'primary',
     disabled: !canProbeProvider.value || probingId.value === provider.id,
     title: canProbeProvider.value ? '' : '缺少密钥读取权限，无法探活已保存底座',
     onSelect: () => void probe(provider),
@@ -432,30 +433,29 @@ function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
   if (canWrite.value) {
     items.push({
       key: 'edit',
-      label: '编辑配置',
-      dividerBefore: true,
+      label: '编辑',
       onSelect: () => openEdit(provider),
     })
   }
   items.push({
     key: 'impact',
-    label: '查看引用用例',
-    title: '查看当前在 DEV / QA 阶段引用该观测底座的用例数量',
+    label: '引用情况',
+    title: '查看当前在 DEV / QA 团队引用该观测底座的用例数量',
     onSelect: () => void showImpact(provider),
   })
-  const shareItems: ActionMenuItem[] = []
+  const shareItems: RowActionItem[] = []
   if (canWrite.value && provider.scope_type !== 'STAGE') {
     shareItems.push({
       key: 'fork',
-      label: '复制为本阶段副本',
-      title: '从共享底座复制一份到当前阶段独立使用',
+      label: '复制到本团队',
+      title: '从共享底座复制一份到当前团队独立使用',
       onSelect: () => void forkProvider(provider),
     })
   }
   if (canWrite.value && provider.scope_type === 'STAGE') {
     shareItems.push({
       key: 'sync',
-      label: '同步源底座更新',
+      label: '同步更新',
       title: '拉取源共享底座的最新配置更新到当前副本',
       onSelect: () => void syncUpstream(provider),
     })
@@ -464,22 +464,23 @@ function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
     if (pendingProviderIds.value[provider.id]) {
       items.push({
         key: 'pending',
-        label: '审批中（不可重复申请）',
+        label: '审批中',
+        title: '审批中，不可重复申请',
         disabled: true,
         onSelect: () => undefined,
       })
     } else if (canManageDomain.value) {
       shareItems.push({
         key: 'publish',
-        label: '共享给当前业务域',
-        title: '发布为业务域共享底座，供同域其他阶段复用',
+        label: '共享到项目',
+        title: '发布为项目共享底座，供同项目其他团队复用',
         onSelect: () => void publishDomain(provider),
       })
     } else {
       shareItems.push({
         key: 'request-publish',
-        label: '申请共享至业务域',
-        title: '提交业务域共享审批，由域维护者审核',
+        label: '申请项目共享',
+        title: '提交项目共享审批，由项目负责人审核',
         onSelect: () => void requestPublish(provider),
       })
     }
@@ -487,8 +488,8 @@ function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
   if (auth.isAdmin && provider.scope_type === 'DOMAIN') {
     shareItems.push({
       key: 'promote',
-      label: '共享给全平台',
-      title: '仅系统管理员可将 DOMAIN 底座提升为平台共享',
+      label: '共享到平台',
+      title: '仅系统管理员可将项目底座共享到平台',
       onSelect: () => void promotePlatform(provider),
     })
   }
@@ -499,14 +500,14 @@ function moreItems(provider: TelemetryProvider): ActionMenuItem[] {
   if (canWrite.value) {
     items.push({
       key: 'deprecate',
-      label: '停用下线',
-      title: '标记为已停用下线，新环境不可再选',
+      label: '下线停用',
+      title: '标记为已下线停用，新环境不可再选',
       dividerBefore: true,
       onSelect: () => void deprecateProvider(provider),
     })
     items.push({
       key: 'remove',
-      label: '删除底座',
+      label: '删除',
       danger: true,
       onSelect: () => void remove(provider),
     })
@@ -583,10 +584,8 @@ onMounted(load)
               </span>
               <span v-else class="text-slate-400">—</span>
             </td>
-            <td class="td text-right">
-              <div class="inline-flex items-center justify-end gap-1.5">
-                <ActionMenu :items="moreItems(provider)" />
-              </div>
+            <td class="td whitespace-nowrap text-right">
+              <RowActions :items="providerRowActions(provider)" />
             </td>
           </tr>
         </tbody>

@@ -4,8 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from '../composables/useConfirm'
 import { useTaskEventStream } from '../composables/useTaskEventStream'
 import { api } from '../api'
-import ActionMenu from '../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../components/ActionMenu.vue'
+import RowActions from '../components/RowActions.vue'
+import type { RowActionItem } from '../components/RowActions.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -14,7 +14,7 @@ import TaskCreateModal from './components/TaskCreateModal.vue'
 import type { BatchTask, TaskProgressEvent, TaskScheduleType } from '../types'
 import { errorMessage } from '../utils/errors'
 import { formatDateTime, formatPercent, statusLabel } from '../utils/format'
-import { readPageSize, savePageSize } from '../utils/pagination'
+import { fetchAllPages, readPageSize, savePageSize } from '../utils/pagination'
 import { hasKeyword } from '../utils/search'
 import {
   canStopPlanTask,
@@ -81,6 +81,14 @@ function isBusy(id: number): boolean {
 }
 const showCreate = ref(false)
 const copySource = ref<BatchTask | null>(null)
+
+const selectedIds = ref<number[]>([])
+const batchDeleting = ref(false)
+const pageAllSelected = computed(
+  () =>
+    tasks.value.length > 0 &&
+    tasks.value.every((item) => selectedIds.value.includes(item.id)),
+)
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const hasFilter = computed(() =>
@@ -216,6 +224,7 @@ function applyFilters(): void {
     window.clearTimeout(searchTimer)
     searchTimer = null
   }
+  clearSelection()
   page.value = 1
   syncQuery()
   void load()
@@ -224,6 +233,7 @@ function applyFilters(): void {
 function onKeywordInput(): void {
   if (searchTimer !== null) window.clearTimeout(searchTimer)
   searchTimer = window.setTimeout(() => {
+    clearSelection()
     page.value = 1
     syncQuery()
     void load()
@@ -238,6 +248,7 @@ function resetFilters(): void {
   keyword.value = ''
   statusFilter.value = ''
   scheduleFilter.value = ''
+  clearSelection()
   page.value = 1
   syncQuery()
   void load()
@@ -493,13 +504,109 @@ async function deleteTask(task: BatchTask): Promise<void> {
   if (!ok) return
   await withAction(task, async () => {
     await api.tasks.remove(task.id)
+    selectedIds.value = selectedIds.value.filter((id) => id !== task.id)
     toast.success('任务已删除')
   })
 }
 
-// ------------------------------------------------------------------ 更多操作
-function taskMenuItems(task: BatchTask): ActionMenuItem[] {
-  const items: ActionMenuItem[] = []
+// ------------------------------------------------------------------ 批量选择 / 删除
+function toggleSelect(task: BatchTask): void {
+  const index = selectedIds.value.indexOf(task.id)
+  if (index >= 0) selectedIds.value.splice(index, 1)
+  else selectedIds.value.push(task.id)
+}
+
+const selectingAll = ref(false)
+
+async function selectAllFiltered(): Promise<void> {
+  if (selectingAll.value) return
+  selectingAll.value = true
+  try {
+    const batchSize = 200
+    const query = {
+      keyword: keyword.value.trim() || undefined,
+      status: statusFilter.value || undefined,
+      schedule_type: scheduleFilter.value || undefined,
+    }
+    const all = await fetchAllPages(
+      (page) => api.tasks.list({ page, page_size: batchSize, ...query }),
+      batchSize,
+    )
+    const ids = all.map((item) => item.id)
+    selectedIds.value = Array.from(new Set([...selectedIds.value, ...ids]))
+    toast.success(`已选中 ${ids.length} 个筛选结果`)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    selectingAll.value = false
+  }
+}
+
+async function togglePageSelection(): Promise<void> {
+  // 标题栏复选框代表“当前筛选结果”：勾选即跨分页全选，取消则清空全部选择。
+  if (pageAllSelected.value) {
+    clearSelection()
+    return
+  }
+  await selectAllFiltered()
+}
+
+function clearSelection(): void {
+  selectedIds.value = []
+}
+
+async function batchDeleteTasks(): Promise<void> {
+  const ids = [...selectedIds.value]
+  if (!ids.length) return
+  const ok = await confirm({
+    title: '批量删除任务',
+    message: `确定删除选中的 ${ids.length} 个任务吗？`,
+    detail:
+      '执行记录、轨迹与裁决结果会一并删除且不可恢复；执行中/等待启动的任务会自动跳过并提示原因。',
+    confirmText: '删除',
+    icon: 'trash',
+  })
+  if (!ok) return
+  batchDeleting.value = true
+  try {
+    // 后端单次最多接收 500 个任务，筛选结果更多时按批提交并汇总结果。
+    let deleted = 0
+    const skipped: Array<{ task_id: number; reason: string }> = []
+    const missing: number[] = []
+    for (let start = 0; start < ids.length; start += 500) {
+      const result = await api.tasks.batchDelete(ids.slice(start, start + 500))
+      deleted += result.deleted
+      skipped.push(...result.skipped)
+      missing.push(...result.missing)
+    }
+    let message = `已删除 ${deleted} 个任务`
+    if (skipped.length) message += `，${skipped.length} 个跳过`
+    if (missing.length) message += `，${missing.length} 个不存在`
+    toast.success(message)
+    if (skipped.length) {
+      const detail = skipped
+        .slice(0, 3)
+        .map((item) => `#${item.task_id}：${item.reason}`)
+        .join('；')
+      toast.error(
+        `${skipped.length} 个任务未删除${
+          skipped.length > 3 ? '（仅列前 3 个）' : ''
+        }。${detail}`,
+      )
+    }
+    clearSelection()
+    await load()
+    scheduleFollowUpReload()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    batchDeleting.value = false
+  }
+}
+
+// ------------------------------------------------------------------ 行内与更多操作
+function taskRowActions(task: BatchTask): RowActionItem[] {
+  const items: RowActionItem[] = []
   const busy = isBusy(task.id)
   const canCreate = canInProject('task:create')
   const canStop = canInProject('task:stop')
@@ -509,28 +616,87 @@ function taskMenuItems(task: BatchTask): ActionMenuItem[] {
   const canRunNow = task.available_actions
     ? task.available_actions.includes('run_now')
     : planWaiting(task) && planActive(task)
+  const canStart = task.available_actions
+    ? task.available_actions.includes('start')
+    : task.status === 'PENDING' && !isPlanTask(task)
+  const canEnablePlan = task.available_actions
+    ? task.available_actions.includes('enable_plan')
+    : canEnablePlanRow(task)
+  const canRetryFlag = canRetryPerm && canRetry(task)
+  const canResumeFlag = canRetryPerm && canResume(task)
+  const canStopPlan = task.available_actions
+    ? task.available_actions.includes('stop_plan')
+    : canStopPlanTask(task) && !isExecutedOneShotSchedule(task)
+  const canAbort = task.available_actions
+    ? task.available_actions.includes('abort')
+    : ['RUNNING', 'PENDING'].includes(task.status) &&
+      (!isPlanTask(task) || isExecutedOneShotSchedule(task)) &&
+      !isContinuousPlanTask(task)
+
+  // 1) 最核心主状态动作放首位
   if (canCreate && canRunNow) {
     items.push({
       key: 'run_now',
       label: '立即执行',
+      tone: 'primary',
       disabled: busy,
       onSelect: () => void runNow(task),
     })
-  }
-
-  const canStart = task.available_actions
-    ? task.available_actions.includes('start')
-    : task.status === 'PENDING' && !isPlanTask(task)
-  if (canCreate && canStart) {
+  } else if (canCreate && canStart) {
     items.push({
       key: 'start',
       label: '启动',
+      tone: 'primary',
       disabled: busy,
       onSelect: () => void startTask(task),
     })
+  } else if (canCreate && canEnablePlan) {
+    items.push({
+      key: 'enable_plan',
+      label: '启用计划',
+      tone: 'primary',
+      disabled: busy,
+      onSelect: () => void enablePlan(task),
+    })
+  } else if (canRetryFlag) {
+    items.push({
+      key: 'retry_failed',
+      label: '失败重跑',
+      tone: 'primary',
+      disabled: busy,
+      onSelect: () => void retryFailed(task),
+    })
+  } else if (canResumeFlag) {
+    items.push({
+      key: 'resume',
+      label: '继续执行',
+      tone: 'primary',
+      title: '只补跑未完成的用例，已有结果保持不动',
+      disabled: busy,
+      onSelect: () => void resumeTask(task),
+    })
+  } else if (canStop && canAbort) {
+    items.push({
+      key: 'abort',
+      label: '终止',
+      tone: 'danger',
+      danger: true,
+      disabled: busy,
+      onSelect: () => void abortTask(task),
+    })
   }
 
-  if (canRetryPerm && canResume(task)) {
+  // 2) 高频复制操作
+  if (canCreate) {
+    items.push({
+      key: 'copy',
+      label: '复制',
+      onSelect: () => openCopy(task),
+    })
+  }
+
+  // 3) 次级生命周期操作（如与主动作并存时收纳在更多中）
+  if (canRetryFlag && canResumeFlag) {
     items.push({
       key: 'resume',
       label: '继续执行',
@@ -539,32 +705,6 @@ function taskMenuItems(task: BatchTask): ActionMenuItem[] {
       onSelect: () => void resumeTask(task),
     })
   }
-
-  if (canRetryPerm && canRetry(task)) {
-    items.push({
-      key: 'retry_failed',
-      label: '失败重跑',
-      disabled: busy,
-      onSelect: () => void retryFailed(task),
-    })
-  }
-
-  const canEnablePlan = task.available_actions
-    ? task.available_actions.includes('enable_plan')
-    : canEnablePlanRow(task)
-  if (canCreate && canEnablePlan) {
-    items.push({
-      key: 'enable_plan',
-      label: '启用计划',
-      dividerBefore: items.length > 0,
-      disabled: busy,
-      onSelect: () => void enablePlan(task),
-    })
-  }
-
-  const canStopPlan = task.available_actions
-    ? task.available_actions.includes('stop_plan')
-    : canStopPlanTask(task) && !isExecutedOneShotSchedule(task)
   if (canStop && canStopPlan) {
     items.push({
       key: 'stop_plan',
@@ -574,16 +714,11 @@ function taskMenuItems(task: BatchTask): ActionMenuItem[] {
       onSelect: () => void stopPlan(task),
     })
   }
-
-  const canAbort = task.available_actions
-    ? task.available_actions.includes('abort')
-    : ['RUNNING', 'PENDING'].includes(task.status) &&
-      (!isPlanTask(task) || isExecutedOneShotSchedule(task)) &&
-      !isContinuousPlanTask(task)
-  if (canStop && canAbort) {
+  if (canStop && canAbort && !items.some((i) => i.key === 'abort')) {
     items.push({
       key: 'abort',
       label: '终止',
+      tone: 'danger',
       danger: true,
       dividerBefore: items.length > 0,
       disabled: busy,
@@ -591,11 +726,13 @@ function taskMenuItems(task: BatchTask): ActionMenuItem[] {
     })
   }
 
+  // 4) 删除
   if (canDeletePerm) {
     const blocked = deleteBlockedReason(task)
     items.push({
       key: 'delete',
       label: '删除',
+      tone: 'danger',
       danger: true,
       dividerBefore: items.length > 0,
       disabled: busy || Boolean(blocked),
@@ -697,15 +834,47 @@ onBeforeUnmount(() => {
 
     <section class="card overflow-hidden">
       <header class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-        <span class="panel-title">任务列表</span>
-        <span class="text-[11px] text-slate-500">
-          周期计划只保留一条记录，每次触发的执行在计划详情的「历次执行」中查看
-        </span>
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="panel-title">任务列表</span>
+          <span class="text-[11px] text-slate-500">
+            周期计划只保留一条记录，每次触发的执行在计划详情的「历次执行」中查看
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span v-if="selectedIds.length" class="text-[11px] text-indigo-600">
+            已选 {{ selectedIds.length }} 条
+          </span>
+          <button
+            v-if="selectedIds.length && canInProject('task:delete')"
+            class="btn-danger btn-xs"
+            :disabled="batchDeleting"
+            @click="batchDeleteTasks"
+          >
+            {{ batchDeleting ? '删除中…' : '批量删除' }}
+          </button>
+          <button
+            v-if="selectedIds.length"
+            class="btn-ghost btn-xs"
+            @click="clearSelection"
+          >
+            清空选择
+          </button>
+        </div>
       </header>
       <div class="overflow-x-auto">
         <table class="table-shell">
           <thead>
             <tr>
+              <th class="th w-10">
+                <input
+                  type="checkbox"
+                  class="h-4 w-4 rounded-sm border-slate-300 bg-white"
+                  :checked="pageAllSelected"
+                  :disabled="tasks.length === 0"
+                  title="全选当前筛选结果"
+                  @change="togglePageSelection"
+                />
+              </th>
               <th class="th">任务</th>
               <th class="th">执行方式</th>
               <th class="th">状态</th>
@@ -717,6 +886,15 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-for="item in tasks" :key="item.id" class="cursor-pointer" @click="openDetail(item)">
+              <td class="td" @click.stop>
+                <input
+                  type="checkbox"
+                  class="h-4 w-4 rounded-sm border-slate-300 bg-white"
+                  :checked="selectedIds.includes(item.id)"
+                  title="选择该任务"
+                  @change="toggleSelect(item)"
+                />
+              </td>
               <td class="td">
                 <p class="max-w-[260px] truncate text-sm font-medium text-slate-800">
                   {{ item.name }}
@@ -831,17 +1009,7 @@ onBeforeUnmount(() => {
                 {{ formatDateTime(item.created_at) }}
               </td>
               <td class="td whitespace-nowrap text-right" @click.stop>
-                <div class="flex items-center justify-end gap-1">
-                  <button
-                    v-if="canInProject('task:create')"
-                    type="button"
-                    class="btn-ghost btn-xs shrink-0 whitespace-nowrap"
-                    @click="openCopy(item)"
-                  >
-                    复制
-                  </button>
-                  <ActionMenu :items="taskMenuItems(item)" />
-                </div>
+                <RowActions :items="taskRowActions(item)" />
               </td>
             </tr>
           </tbody>

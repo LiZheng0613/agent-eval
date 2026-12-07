@@ -32,6 +32,7 @@ import { useToastStore } from '../stores/toast'
 import { roundLabel, stripRoundSuffix } from '../utils/schedule'
 import DashboardTrendChart from './components/DashboardTrendChart.vue'
 import DashboardEnvTrendChart from './components/DashboardEnvTrendChart.vue'
+import AnalysisProgressPanel from './components/AnalysisProgressPanel.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
 import { usePermissions } from '../composables/usePermissions'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
@@ -1975,100 +1976,50 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- ⑦ 责任人分析进度 -->
+      <!-- ⑦ 失败用例分析进度 -->
       <section v-if="canStats" class="card overflow-hidden">
         <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3">
-          <div class="min-w-0">
-            <h2 class="panel-title">责任人分析进度</h2>
+          <div class="min-w-0 flex-1">
+            <h2 class="panel-title">失败用例分析进度</h2>
             <p class="mt-0.5 text-[10.5px] text-ink-muted">
-              近 {{ ownerAnalysisDays }} 天批量执行结果，按用例负责人汇总；同用例只取最新一次执行，有任意人工标记即视为已分析。
+              近 {{ ownerAnalysisDays }} 天 · 仅统计失败终态 · 同一用例取最新一次结果
             </p>
           </div>
-          <div class="inline-flex flex-none gap-0.5 rounded-lg bg-slate-100 p-[2px]">
-            <button
-              v-for="days in OWNER_ANALYSIS_DAY_OPTIONS"
-              :key="days"
-              class="rounded-md px-2 py-1 text-[10px] transition"
-              :class="
-                ownerAnalysisDays === days
-                  ? 'bg-white font-semibold text-brand-deep shadow-xs'
-                  : 'text-slate-500'
-              "
-              @click="setOwnerAnalysisDays(days)"
-            >
-              近 {{ days }} 天
-            </button>
-          </div>
-        </header>
-
-        <div v-if="ownerAnalysis" class="px-4 py-3">
-          <div class="flex flex-wrap items-end justify-between gap-3">
-            <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-              <span class="text-xl font-semibold tabular-nums text-ink">
-                {{ formatPercent(ownerAnalysis.analyzed_rate, 1) }}
-              </span>
-              <span class="text-[11px] text-ink-muted">
-                已分析 {{ ownerAnalysis.analyzed }} / {{ ownerAnalysis.total }} 条 ·
-                待分析 {{ ownerAnalysis.pending }} 条
-              </span>
-            </div>
+          <div class="flex flex-none flex-wrap items-center gap-2">
             <RouterLink
               :to="{ name: 'tasks' }"
               class="text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
             >
               查看批量任务 →
             </RouterLink>
-          </div>
-          <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
-            <div
-              class="h-full rounded-full bg-emerald-500 transition-[width] duration-300 ease-out"
-              :style="{
-                width: `${Math.min(100, Math.max(0, ownerAnalysis.analyzed_rate ?? 0))}%`,
-              }"
-            />
-          </div>
-
-          <div
-            v-if="ownerAnalysis.owners.length"
-            class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3"
-          >
-            <div
-              v-for="bucket in ownerAnalysis.owners"
-              :key="bucket.owner"
-              class="rounded-xl border border-line bg-[#fbfcfe] px-3 py-2.5"
-            >
-              <div class="flex items-center justify-between gap-2">
-                <span class="min-w-0 truncate text-xs font-medium text-ink" :title="bucket.owner">
-                  {{ bucket.owner }}
-                </span>
-                <span class="flex-none text-[11px] tabular-nums text-ink-muted">
-                  {{ bucket.analyzed }}/{{ bucket.total }}
-                </span>
-              </div>
-              <div class="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-200/80">
-                <div
-                  class="h-full rounded-full"
-                  :class="bucket.pending ? 'bg-amber-500' : 'bg-emerald-500'"
-                  :style="{
-                    width: `${Math.min(100, Math.max(0, bucket.analyzed_rate ?? 0))}%`,
-                  }"
-                />
-              </div>
-              <p class="mt-1 text-[10px] text-ink-faint">
-                <span :class="bucket.pending ? 'text-amber-700' : 'text-emerald-700'">
-                  {{ bucket.pending ? `待分析 ${bucket.pending} 条` : '已全部完成' }}
-                </span>
-                · 完成度 {{ formatPercent(bucket.analyzed_rate, 1) }}
-              </p>
+            <div class="inline-flex gap-0.5 rounded-lg bg-slate-100 p-[2px]">
+              <button
+                v-for="days in OWNER_ANALYSIS_DAY_OPTIONS"
+                :key="days"
+                class="rounded-md px-2 py-1 text-[10px] transition"
+                :class="
+                  ownerAnalysisDays === days
+                    ? 'bg-white font-semibold text-brand-deep shadow-xs'
+                    : 'text-slate-500'
+                "
+                @click="setOwnerAnalysisDays(days)"
+              >
+                近 {{ days }} 天
+              </button>
             </div>
           </div>
-          <p v-else class="mt-3 text-[11px] text-ink-faint">
-            近 {{ ownerAnalysisDays }} 天还没有可统计的批量执行结果。
+        </header>
+
+        <div class="px-4 py-3">
+          <AnalysisProgressPanel
+            v-if="ownerAnalysis"
+            :progress="ownerAnalysis"
+            :show-title="false"
+          />
+          <p v-else class="py-3 text-center text-[11px] text-ink-faint">
+            {{ ownerAnalysisLoading ? '正在加载失败用例分析进度…' : '暂无失败用例分析进度数据。' }}
           </p>
         </div>
-        <p v-else class="px-4 py-6 text-center text-[11px] text-ink-faint">
-          {{ ownerAnalysisLoading ? '正在加载责任人分析进度…' : '暂无责任人分析进度数据。' }}
-        </p>
       </section>
 
       <!-- ⑧ 最近执行用例 -->

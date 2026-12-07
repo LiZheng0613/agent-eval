@@ -7,6 +7,7 @@ import type {
   ApprovalPendingMapItem,
   ApprovalStatus,
   ApprovalSummary,
+  PromotionEvidenceTrace,
 } from '../types'
 
 export type {
@@ -30,6 +31,7 @@ export interface ApprovalSubmitBody {
   requested_role_id?: number
   case_ids?: number[]
   candidate_id?: number
+  attached_trace_uid?: string | null
   env_id?: number
   overwrite_existing?: boolean
   changelog?: string
@@ -53,17 +55,24 @@ export interface ApprovalDecisionBody {
 const base = '/approvals'
 
 export const approvalsApi = {
-  list: (query: Record<string, string | number | null | undefined>) =>
-    http.get<ApprovalListResponse>(base, query),
+  list: (
+    query: Record<string, string | number | null | undefined>,
+    signal?: AbortSignal,
+  ) => http.get<ApprovalListResponse>(base, query, signal),
   summary: () => http.get<ApprovalSummary>(`${base}/summary`),
-  pendingMap: (resourceType: string, resourceIds: number[]) =>
+  pendingMap: (
+    resourceType: string,
+    resourceIds: number[],
+    options?: { includeActionable?: boolean },
+  ) =>
     http.get<{ items: Record<string, ApprovalPendingMapItem> }>(`${base}/pending-map`, {
       resource_type: resourceType,
       resource_ids_csv: resourceIds.join(','),
+      include_actionable: options?.includeActionable ? true : undefined,
     }),
   detail: (id: number) => http.get<ApprovalDetail>(`${base}/${id}`),
   evidenceTrace: (id: number) =>
-    http.get<Record<string, unknown>>(`${base}/${id}/evidence-trace`),
+    http.get<PromotionEvidenceTrace>(`${base}/${id}/evidence-trace`),
   submit: (body: ApprovalSubmitBody) =>
     http.post<{ created: ApprovalItem[]; count: number }>(base, body),
   approve: (id: number, body: ApprovalDecisionBody) =>

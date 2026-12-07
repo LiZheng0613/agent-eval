@@ -11,7 +11,7 @@ from sqlalchemy import delete, event, func, select
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, project_context
-from agent_eval.core.exceptions import AppError, ConflictError, ForbiddenError
+from agent_eval.core.exceptions import AppError, ConflictError, ForbiddenError, ValidationError
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.core.security import decode_access_token, hash_password
 from agent_eval.db.base import now
@@ -1902,3 +1902,570 @@ async def test_promotion_approved_notifies_source_submitter(
                     delete(NotificationEvent).where(NotificationEvent.id == event_id)
                 )
                 await db.commit()
+
+
+async def test_approval_post_case_flow_returns_gate_report_and_attached_trace(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    cleanup,
+) -> None:
+    """POST /approvals 创建 CASE_PROMOTION 应返回 gate_report 并透传 attached_trace_uid。"""
+    case_ids, promotion_ids = cleanup
+    dev_id = projects[DEV_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    pass_case_id, _ = await _create_case(
+        dev_id, code=f"CLOSURE-PASS-{stamp}", name="POST Approvals 通过门禁"
+    )
+    fail_case_id, _ = await _create_case(
+        dev_id, code=f"CLOSURE-FAIL-{stamp}", name="POST Approvals 缺执行门禁失败"
+    )
+    case_ids.update({pass_case_id, fail_case_id})
+    await _add_execution(dev_id, pass_case_id, status="PASS", trace_uid=f"trace-post-{stamp}")
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1", timeout=60
+        ) as client:
+            login = await client.post(
+                "/auth/login",
+                json={"username": settings.admin_username, "password": settings.admin_password},
+            )
+            assert login.status_code == 200, login.text
+            client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+
+            res_ok = await client.post(
+                "/approvals",
+                headers={"X-Project-Id": str(dev_id)},
+                json={
+                    "kind": "CASE_PROMOTION",
+                    "case_ids": [pass_case_id],
+                    "note": "附带调试轨迹提交",
+                    "attached_trace_uid": f"trace-post-{stamp}",
+                },
+            )
+            assert res_ok.status_code == 200, res_ok.text
+            ok_created = res_ok.json()["created"][0]
+            promotion_ids.add(ok_created["id"])
+            assert ok_created["status"] == "PENDING"
+            assert ok_created["direction"] == "DEV_TO_QA"
+            assert ok_created["action_type"] == "CREATE"
+            assert ok_created["source_case_id"] == pass_case_id
+            assert ok_created["gate_report"] is not None
+            assert ok_created["gate_report"]["passed"] is True
+            assert len(ok_created["gate_report"]["gates"]) == 5
+
+            detail_ok = await client.get(
+                f"/approvals/{ok_created['id']}",
+                headers={"X-Project-Id": str(dev_id)},
+            )
+            assert detail_ok.status_code == 200, detail_ok.text
+            assert detail_ok.json()["detail_json"]["attached_trace_uid"] == f"trace-post-{stamp}"
+
+            res_fail = await client.post(
+                "/approvals",
+                headers={"X-Project-Id": str(dev_id)},
+                json={
+                    "kind": "CASE_PROMOTION",
+                    "case_ids": [fail_case_id],
+                    "note": "无执行记录提交",
+                },
+            )
+            assert res_fail.status_code == 200, res_fail.text
+            fail_created = res_fail.json()["created"][0]
+            promotion_ids.add(fail_created["id"])
+            assert fail_created["status"] == "FAILED_PRECONDITION"
+            assert fail_created["gate_report"]["passed"] is False
+
+
+async def test_cross_stage_create_resets_local_fields_and_update_invalidates_review(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    reviewer: CurrentUser,
+    cleanup,
+) -> None:
+    """CREATE 重置目标阶段本地字段；UPDATE 仅在契约/语义字段变更时使 APPROVED 评审失效。"""
+    case_ids, promotion_ids = cleanup
+    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    dev_case_id, _ = await _create_case(
+        dev_id, code=f"CLOSURE-RST-{stamp}", name="阶段字段隔离验证"
+    )
+    high_dev_id, _ = await _create_case(
+        dev_id, code=f"CLOSURE-HIGH-{stamp}", name="高风险 CREATE 待审"
+    )
+    case_ids.update({dev_case_id, high_dev_id})
+
+    async with open_bypass_session() as db:
+        low_case = await db.get(CaseModel, dev_case_id)
+        assert low_case is not None
+        low_case.risk_level = "LOW"
+        low_case.review_status = "APPROVED"
+        low_case.reviewed_by = "dev-reviewer"
+        low_case.dataset_version = "dev-ds-v1"
+        low_case.owner = "dev-owner"
+        low_case.dedupe_hash = "dev-hash-1"
+
+        high_case = await db.get(CaseModel, high_dev_id)
+        assert high_case is not None
+        high_case.risk_level = "HIGH"
+        high_case.review_status = "APPROVED"
+        high_case.reviewed_by = "dev-reviewer"
+        high_case.dataset_version = "dev-ds-v2"
+        high_case.owner = "dev-owner"
+        high_case.dedupe_hash = "dev-hash-2"
+        high_rev = (
+            await db.execute(
+                select(RevisionModel).where(RevisionModel.case_id == high_dev_id)
+            )
+        ).scalars().first()
+        assert high_rev is not None
+        high_rev.snapshot = build_snapshot(high_case)
+        await db.commit()
+
+    await _add_execution(dev_id, dev_case_id, status="PASS")
+    await _add_execution(dev_id, high_dev_id, status="PASS")
+
+    low_promos = await service.submit_promotion(dev_id, [dev_case_id], operator=operator)
+    high_promos = await service.submit_promotion(dev_id, [high_dev_id], operator=operator)
+    promotion_ids.update({low_promos[0].id, high_promos[0].id})
+
+    low_approved = await service.approve_promotion(
+        low_promos[0].id, project_id=qa_id, reviewer=reviewer
+    )
+    high_approved = await service.approve_promotion(
+        high_promos[0].id, project_id=qa_id, reviewer=reviewer
+    )
+    qa_case_id = int(low_approved.target_case_id or 0)
+    qa_high_id = int(high_approved.target_case_id or 0)
+    case_ids.update({qa_case_id, qa_high_id})
+
+    async with open_bypass_session() as db:
+        qa_low = await db.get(CaseModel, qa_case_id)
+        qa_high = await db.get(CaseModel, qa_high_id)
+        assert qa_low is not None and qa_high is not None
+        assert qa_low.status == "ACTIVE"
+        assert qa_low.review_status == "NOT_REQUIRED"
+        assert qa_low.reviewed_by is None
+        assert qa_low.dataset_version is None
+        assert qa_low.owner is None
+        assert qa_low.dedupe_hash is None
+
+        assert qa_high.status == "ACTIVE"
+        assert qa_high.review_status == "PENDING"
+        assert qa_high.reviewed_by is None
+        assert qa_high.dataset_version is None
+
+        # 模拟 QA 侧已评审 + 冻结 + 设黄金集
+        qa_low.review_status = "APPROVED"
+        qa_low.reviewed_by = "qa-reviewer"
+        qa_low.dataset_version = "qa-frozen-v1"
+        qa_low.case_tier = "QA_GOLDEN"
+        await db.commit()
+
+    # 1) 仅修改 name/tags（非评审失效字段），保留 APPROVED 与 dataset_version
+    async with open_bypass_session() as db:
+        dev_c = await db.get(CaseModel, dev_case_id)
+        assert dev_c is not None
+        dev_c.name = "仅改名称不改契约"
+        dev_c.tags = ["phase4", "rename-only"]
+        dev_c.current_version += 1
+        await db.flush()
+        db.add(
+            RevisionModel(
+                case_id=dev_c.id,
+                project_id=dev_id,
+                version=dev_c.current_version,
+                change_type="UPDATE",
+                operator="pytest-phase4",
+                summary="仅改名",
+                snapshot=build_snapshot(dev_c),
+            )
+        )
+        await db.commit()
+    await _add_execution(dev_id, dev_case_id, status="PASS", case_version=2)
+    promo_meta = await service.submit_promotion(dev_id, [dev_case_id], operator=operator)
+    promotion_ids.add(promo_meta[0].id)
+    await service.approve_promotion(
+        promo_meta[0].id, project_id=qa_id, reviewer=reviewer, preserve_golden=True
+    )
+    async with open_bypass_session() as db:
+        qa_low = await db.get(CaseModel, qa_case_id)
+        assert qa_low is not None
+        assert qa_low.case_tier == "QA_GOLDEN"
+        assert qa_low.review_status == "APPROVED"
+        assert qa_low.reviewed_by == "qa-reviewer"
+        assert qa_low.dataset_version == "qa-frozen-v1"
+
+    # 2) 修改 query（语义字段）且 preserve_golden=True -> 保留 QA_GOLDEN 但重置评审并清冻结版本
+    async with open_bypass_session() as db:
+        dev_c = await db.get(CaseModel, dev_case_id)
+        assert dev_c is not None
+        dev_c.query = "变更后的核心用户问题？"
+        dev_c.current_version += 1
+        await db.flush()
+        db.add(
+            RevisionModel(
+                case_id=dev_c.id,
+                project_id=dev_id,
+                version=dev_c.current_version,
+                change_type="UPDATE",
+                operator="pytest-phase4",
+                summary="变更问题契约",
+                snapshot=build_snapshot(dev_c),
+            )
+        )
+        await db.commit()
+    await _add_execution(dev_id, dev_case_id, status="PASS", case_version=3)
+    promo_sem = await service.submit_promotion(dev_id, [dev_case_id], operator=operator)
+    promotion_ids.add(promo_sem[0].id)
+    await service.approve_promotion(
+        promo_sem[0].id, project_id=qa_id, reviewer=reviewer, preserve_golden=True
+    )
+    async with open_bypass_session() as db:
+        ap_sem = await db.get(CasePromotion, promo_sem[0].id)
+        assert ap_sem is not None
+        assert ap_sem.detail_json.get("review_invalidated") is True
+        qa_low = await db.get(CaseModel, qa_case_id)
+        assert qa_low is not None
+        assert qa_low.case_tier == "QA_GOLDEN"
+        assert qa_low.review_status == "PENDING"
+        assert qa_low.reviewed_by is None
+        assert qa_low.dataset_version is None
+
+
+async def _drop_user(user_id: int) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(delete(ProjectMember).where(ProjectMember.user_id == user_id))
+        await db.execute(delete(SysUser).where(SysUser.id == user_id))
+        await db.commit()
+
+
+async def test_pending_map_diff_redaction_and_delete_stale(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    reviewer: CurrentUser,
+    cleanup,
+) -> None:
+    """pending-map 含可操作在途且向同项目读成员可见；QA_GOLDEN 对纯 DEV 脱敏；软删用例置在途为 STALE。"""
+    case_ids, promotion_ids = cleanup
+    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    dev_reader_id, dev_reader = await _make_member_user(
+        f"dev_reader_{stamp}", dev_id, "PROJECT_VIEWER"
+    )
+    dev_owner_id, dev_owner = await _make_member_user(
+        f"dev_owner_{stamp}", dev_id, "PROJECT_OWNER"
+    )
+    dev_case_id, lineage = await _create_case(
+        dev_id, code=f"CLOSURE-MAP-{stamp}", name="在途与脱敏测试"
+    )
+    qa_case_id, _ = await _create_case(
+        qa_id,
+        code=f"CLOSURE-MAP-QA-{stamp}",
+        name="QA 黄金对标用例",
+        lineage_key=lineage,
+        case_tier="QA_GOLDEN",
+    )
+    case_ids.update({dev_case_id, qa_case_id})
+    await _add_execution(dev_id, dev_case_id, status="PASS")
+
+    try:
+        promos = await service.submit_promotion(dev_id, [dev_case_id], operator=dev_owner)
+        promo = promos[0]
+        promotion_ids.add(promo.id)
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1", timeout=60
+            ) as client:
+                reader_login = await client.post(
+                    "/auth/login",
+                    json={"username": dev_reader.username, "password": "TransferPass123"},
+                )
+                assert reader_login.status_code == 200, reader_login.text
+                reader_headers = {
+                    "Authorization": f"Bearer {reader_login.json()['access_token']}",
+                    "X-Project-Id": str(dev_id),
+                }
+
+                owner_login = await client.post(
+                    "/auth/login",
+                    json={"username": dev_owner.username, "password": "TransferPass123"},
+                )
+                assert owner_login.status_code == 200, owner_login.text
+                owner_headers = {
+                    "Authorization": f"Bearer {owner_login.json()['access_token']}",
+                    "X-Project-Id": str(dev_id),
+                }
+
+                admin_login = await client.post(
+                    "/auth/login",
+                    json={"username": settings.admin_username, "password": settings.admin_password},
+                )
+                assert admin_login.status_code == 200
+                admin_headers = {
+                    "Authorization": f"Bearer {admin_login.json()['access_token']}",
+                    "X-Project-Id": str(dev_id),
+                }
+
+                # 同项目读成员可见他人发起的在途审批（can_open=False）
+                pm_res = await client.get(
+                    "/approvals/pending-map",
+                    headers=reader_headers,
+                    params={
+                        "resource_type": "test_case",
+                        "resource_ids_csv": str(dev_case_id),
+                        "include_actionable": "true",
+                    },
+                )
+                assert pm_res.status_code == 200, pm_res.text
+                items = pm_res.json().get("items", {})
+                assert str(dev_case_id) in items
+                assert items[str(dev_case_id)]["status"] == "PENDING"
+                assert items[str(dev_case_id)]["requested_by_name"]
+                assert items[str(dev_case_id)]["can_open"] is False
+
+                # 纯 DEV 发起人查看 QA_GOLDEN 目标审批时字段级 diff 脱敏
+                detail_dev = await client.get(
+                    f"/approvals/{promo.id}",
+                    headers=owner_headers,
+                )
+                assert detail_dev.status_code == 200, detail_dev.text
+                d_dev = detail_dev.json()
+                assert d_dev["target_case_tier"] == "QA_GOLDEN"
+                assert d_dev["target_snapshot_redacted"] is True
+                assert not d_dev["diff"]
+                assert d_dev["has_diff"] is True
+
+                # QA 管理员查看可见结构化字段 diff 与 preserve_golden 资格
+                detail_qa = await client.get(
+                    f"/approvals/{promo.id}",
+                    headers={
+                        "Authorization": admin_headers["Authorization"],
+                        "X-Project-Id": str(qa_id),
+                    },
+                )
+                assert detail_qa.status_code == 200, detail_qa.text
+                d_qa = detail_qa.json()
+                assert d_qa["target_snapshot_redacted"] is False
+                assert d_qa["can_preserve_golden"] is True
+                assert isinstance(d_qa["diff"], list) and len(d_qa["diff"]) > 0
+
+                # 软删源端用例应自动将在途流转标记为 STALE
+                del_res = await client.delete(
+                    f"/cases/{dev_case_id}", headers=admin_headers
+                )
+                assert del_res.status_code == 200, del_res.text
+
+        async with open_bypass_session() as db:
+            row = await db.get(CasePromotion, promo.id)
+            assert row is not None
+            assert row.status == "STALE"
+    finally:
+        await _drop_user(dev_reader_id)
+        await _drop_user(dev_owner_id)
+
+
+async def test_candidate_lifecycle_reject_withdraw_and_resubmit(
+    projects: dict[str, int],
+    cleanup,
+) -> None:
+    """未转正坏例：门禁失败保持 NEW，驳回->REJECTED，撤回->NEW，退回修改->resubmit 刷新门禁。"""
+    case_ids, promotion_ids = cleanup
+    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    stamp = uuid.uuid4().hex[:8]
+    qa_owner_id, qa_owner = await _make_member_user(
+        f"qa_cand_{stamp}", qa_id, "PROJECT_OWNER"
+    )
+    dev_owner_id, dev_owner = await _make_member_user(
+        f"dev_cand_{stamp}", dev_id, "PROJECT_OWNER"
+    )
+    candidate_ids: set[int] = set()
+    try:
+        from agent_eval.services.approvals import ApprovalService
+
+        # 1) DEV 已存在同名 code 触发 Gate 3 FAILED_PRECONDITION，坏例仍维持 NEW
+        collide_dev_id, _ = await _create_case(
+            dev_id, code=f"CAND-BAD-{stamp}", name="DEV 已存在同名坏例"
+        )
+        case_ids.add(collide_dev_id)
+        async with open_bypass_session() as db:
+            bad_cand = CaseCandidate(
+                project_id=qa_id,
+                source="TRACE",
+                raw_question="冲突编号坏例",
+                draft={"code": f"CAND-BAD-{stamp}", "name": "碰撞坏例"},
+                status="NEW",
+            )
+            db.add(bad_cand)
+            await db.flush()
+            bad_cand_id = int(bad_cand.id)
+            candidate_ids.add(bad_cand_id)
+
+            good_cand = CaseCandidate(
+                project_id=qa_id,
+                source="TRACE",
+                raw_question="为什么套餐资费扣费异常？",
+                draft={
+                    "code": f"CAND-GOOD-{stamp}",
+                    "name": "坏例状态回收验证",
+                    "case_type": "SINGLE",
+                    "query": "为什么套餐资费扣费异常？",
+                    "expected_answer": "应核对上月超套流量明细。",
+                },
+                status="NEW",
+            )
+            db.add(good_cand)
+            await db.flush()
+            good_cand_id = int(good_cand.id)
+            candidate_ids.add(good_cand_id)
+            await db.commit()
+
+        failed_promo = await service.transfer_candidate_to_dev(
+            bad_cand_id, operator=qa_owner, note="缺必填字段"
+        )
+        promotion_ids.add(failed_promo.id)
+        assert failed_promo.status == "FAILED_PRECONDITION"
+        async with open_bypass_session() as db:
+            c_row = await db.get(CaseCandidate, bad_cand_id)
+            assert c_row is not None and c_row.status == "NEW"
+
+        # 2) 转交 -> 退回修改 -> 改 draft 重提 -> 撤回 -> 重提 -> 拒绝
+        promo1 = await service.transfer_candidate_to_dev(
+            good_cand_id, operator=qa_owner, note="首提"
+        )
+        promotion_ids.add(promo1.id)
+        assert promo1.status == "PENDING"
+        async with open_bypass_session() as db:
+            c_row = await db.get(CaseCandidate, good_cand_id)
+            assert c_row is not None and c_row.status == "TRIAGED"
+
+        ap_svc = ApprovalService()
+        await ap_svc.request_changes(promo1.id, user=dev_owner, comment="请补充期望口径")
+        async with open_bypass_session() as db:
+            c_row = await db.get(CaseCandidate, good_cand_id)
+            assert c_row is not None
+            c_row.draft = {**(c_row.draft or {}), "expected_answer": "补充后的清晰预期"}
+            await db.commit()
+        resubmitted = await ap_svc.resubmit(promo1.id, user=qa_owner, comment="已补充")
+        assert resubmitted["status"] == "PENDING"
+
+        await ap_svc.withdraw(promo1.id, user=qa_owner, comment="先撤回调整")
+        async with open_bypass_session() as db:
+            c_row = await db.get(CaseCandidate, good_cand_id)
+            assert c_row is not None and c_row.status == "NEW"
+
+        promo2 = await service.transfer_candidate_to_dev(
+            good_cand_id, operator=qa_owner, note="二提"
+        )
+        promotion_ids.add(promo2.id)
+        await ap_svc.reject(promo2.id, user=dev_owner, comment="属于重复工单")
+        async with open_bypass_session() as db:
+            c_row = await db.get(CaseCandidate, good_cand_id)
+            assert c_row is not None and c_row.status == "REJECTED"
+    finally:
+        if candidate_ids:
+            async with open_bypass_session() as db:
+                await db.execute(
+                    delete(CaseCandidate).where(CaseCandidate.id.in_(candidate_ids))
+                )
+                await db.commit()
+        await _drop_user(qa_owner_id)
+        await _drop_user(dev_owner_id)
+
+
+async def test_status_gate_deleted_code_collision_and_ignore_reason(
+    projects: dict[str, int],
+    operator: CurrentUser,
+    cleanup,
+) -> None:
+    """状态准入、Gate 4 软删编号碰撞提示与忽略上游原因审计。"""
+    case_ids, promotion_ids = cleanup
+    dev_id, qa_id = projects[DEV_CODE], projects[QA_CODE]
+    stamp = uuid.uuid4().hex[:8]
+
+    dev_draft_id, _ = await _create_case(dev_id, code=f"ST-DEV-{stamp}", name="DEV 草稿")
+    qa_draft_id, _ = await _create_case(qa_id, code=f"ST-QA-{stamp}", name="QA 草稿")
+    qa_disabled_id, _ = await _create_case(qa_id, code=f"ST-DIS-{stamp}", name="QA 停用")
+    soft_del_qa_id, _ = await _create_case(qa_id, code=f"COLLIDE-{stamp}", name="QA 已删编号")
+    dev_collide_id, _ = await _create_case(dev_id, code=f"COLLIDE-{stamp}", name="DEV 碰撞编号")
+    case_ids.update({dev_draft_id, qa_draft_id, qa_disabled_id, soft_del_qa_id, dev_collide_id})
+
+    async with open_bypass_session() as db:
+        d1 = await db.get(CaseModel, dev_draft_id)
+        d2 = await db.get(CaseModel, qa_draft_id)
+        d3 = await db.get(CaseModel, qa_disabled_id)
+        d4 = await db.get(CaseModel, soft_del_qa_id)
+        assert d1 and d2 and d3 and d4
+        d1.status = "DRAFT"
+        d2.status = "DRAFT"
+        d3.status = "DISABLED"
+        d4.deleted_at = now()
+        await db.commit()
+
+    await _add_execution(dev_id, dev_draft_id, status="PASS")
+    await _add_execution(dev_id, dev_collide_id, status="PASS")
+
+    # DEV -> QA 仅允许 ACTIVE
+    with pytest.raises(ValidationError):
+        await service.submit_promotion(dev_id, [dev_draft_id], operator=operator)
+
+    # QA -> DEV 允许 DRAFT、拒绝 DISABLED
+    p_qa_draft = (await service.submit_promotion(qa_id, [qa_draft_id], operator=operator))[0]
+    promotion_ids.add(p_qa_draft.id)
+    assert p_qa_draft.status == "PENDING"
+    with pytest.raises(ValidationError):
+        await service.submit_promotion(qa_id, [qa_disabled_id], operator=operator)
+
+    # Gate 4 命中目标空间软删 code 冲突
+    p_collide = (await service.submit_promotion(dev_id, [dev_collide_id], operator=operator))[0]
+    promotion_ids.add(p_collide.id)
+    assert p_collide.status == "FAILED_PRECONDITION"
+    g4 = next(g for g in p_collide.gate_report["gates"] if g["key"] == "LINEAGE_DEDUPE")
+    assert g4["passed"] is False
+    assert any("已删除" in issue for issue in g4["issues"])
+
+    # ignore_upstream_version 记录忽略原因审计
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test/api/v1", timeout=60
+        ) as client:
+            login = await client.post(
+                "/auth/login",
+                json={"username": settings.admin_username, "password": settings.admin_password},
+            )
+            assert login.status_code == 200
+            headers = {
+                "Authorization": f"Bearer {login.json()['access_token']}",
+                "X-Project-Id": str(dev_id),
+            }
+            # 构造伪上游关联
+            async with open_bypass_session() as db:
+                dc = await db.get(CaseModel, dev_collide_id)
+                assert dc is not None
+                dc.upstream_case_id = qa_draft_id
+                dc.upstream_revision_version = 1
+                await db.commit()
+            ign = await client.post(
+                f"/case-flow/cases/{dev_collide_id}/ignore-upstream",
+                headers=headers,
+                json={"reason": "保留本地测试口径"},
+            )
+            assert ign.status_code == 200, ign.text
+
+    async with open_bypass_session() as db:
+        logs = (
+            await db.execute(
+                select(SysAuditLog).where(
+                    SysAuditLog.action == "case_upstream:ignored",
+                    SysAuditLog.resource_id == str(dev_collide_id),
+                )
+            )
+        ).scalars().all()
+        assert logs and any(
+            isinstance(entry.detail, dict) and entry.detail.get("reason") == "保留本地测试口径"
+            for entry in logs
+        )

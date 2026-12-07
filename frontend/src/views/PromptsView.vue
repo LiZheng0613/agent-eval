@@ -343,7 +343,7 @@ async function submitFork(): Promise<void> {
       name: forkForm.name.trim() || undefined,
       version: forkForm.version.trim() ? Number(forkForm.version) : undefined,
     })
-    toast.success('已派生为当前阶段私有模板')
+    toast.success('已复制到本团队独立使用')
     forkOpen.value = false
     await loadTemplates()
     await selectTemplate(created.id)
@@ -357,17 +357,17 @@ async function submitFork(): Promise<void> {
 async function publishToDomain(): Promise<void> {
   if (!detail.value) return
   const ok = await confirm({
-    title: '发布至业务域共享',
-    message: `确认将 ${detail.value.name} 发布为业务域共享模板？`,
-    detail: '若业务域已存在同编码共享模板，将新增一个递增版本；DEV/QA 同域团队均可见。',
-    confirmText: '发布',
+    title: '共享到项目',
+    message: `确认将 ${detail.value.name} 共享到当前项目（DEV/QA 团队共用）？`,
+    detail: '若项目已存在同编码共享模板，将新增一个递增版本；项目内 DEV/QA 团队均可见。',
+    confirmText: '确认共享',
   })
   if (!ok) return
   try {
     const updated = await api.prompts.publishToDomain(detail.value.id, {
       overwrite_existing: true,
     })
-    toast.success('已发布至业务域共享')
+    toast.success('已共享到项目')
     detail.value = updated
     await loadTemplates()
   } catch (exc) {
@@ -375,7 +375,7 @@ async function publishToDomain(): Promise<void> {
   }
 }
 
-// ARCH-001 §4.5 场景 1：上游域标准更新遮蔽 → 对比 Diff / 吸收同步 / 解除独立回归共用
+// ARCH-001 §4.5 场景 1：共享源标准更新遮蔽 → 对比变更 / 同步更新 / 解除独立回归共用
 const impact = ref<{ total: number; dev_cases: number; qa_cases: number; qa_golden_cases: number } | null>(null)
 const impactOpen = ref(false)
 
@@ -393,7 +393,7 @@ async function syncUpstream(): Promise<void> {
   if (!detail.value) return
   try {
     const result = (await onboardingApi.assets.syncUpstream('prompts', detail.value.id)) as { changed_fields?: string[] }
-    toast.success(`已吸收上游域标准：${(result.changed_fields ?? []).length} 个字段更新`)
+    toast.success(`已同步共享源更新：${(result.changed_fields ?? []).length} 个字段变更`)
     await loadDetail(detail.value.id)
     await loadTemplates()
   } catch (exc) {
@@ -404,22 +404,22 @@ async function syncUpstream(): Promise<void> {
 async function promotePlatform(): Promise<void> {
   if (!detail.value) return
   if (!auth.isAdmin) {
-    toast.error('仅系统管理员可以直接提升至平台')
+    toast.error('仅系统管理员可以直接共享到平台')
     return
   }
   if (
     !(await confirm({
-      title: '提升至全平台共享',
-      message: `确认将 Prompt「${detail.value.name}」提升为平台共享模板？`,
-      detail: '平台共享模板对所有业务域可见；请确认内容不含阶段私有信息。',
-      confirmText: '确认提升',
+      title: '共享到平台',
+      message: `确认将 Prompt「${detail.value.name}」共享到平台？`,
+      detail: '平台共享模板对所有项目可见；请确认内容不含团队私有信息。',
+      confirmText: '确认共享',
     }))
   ) {
     return
   }
   try {
     await onboardingApi.assets.promotePlatform('prompts', detail.value.id)
-    toast.success('已沉淀为平台共享模板')
+    toast.success('已共享到平台')
     await loadTemplates()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -430,7 +430,7 @@ async function deprecate(): Promise<void> {
   if (!detail.value) return
   try {
     await onboardingApi.assets.deprecate('prompts', detail.value.id)
-    toast.success('已软废弃（历史引用仍可解析）')
+    toast.success('已下线停用（历史引用仍可解析）')
     await loadTemplates()
     await loadDetail(detail.value.id)
   } catch (exc) {
@@ -442,7 +442,7 @@ async function requestPublish(): Promise<void> {
   if (!detail.value) return
   try {
     await api.prompts.requestPublish(detail.value.id)
-    toast.success('已提醒同域测试负责人采纳发布')
+    toast.success('已提交项目共享申请，等待项目负责人审核')
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -483,16 +483,16 @@ async function openDomainCandidates(): Promise<void> {
 
 async function adoptCandidate(candidate: PromptDomainCandidate): Promise<void> {
   const ok = await confirm({
-    title: '采纳并发布至业务域共享',
-    message: `确认采纳 ${candidate.project_name || candidate.project_code || '对侧阶段'} 的「${candidate.name}」？`,
-    detail: '将把该调优稿作为新的业务域共享版本，DEV/QA 同域团队均可见。',
-    confirmText: '采纳发布',
+    title: '共享到项目',
+    message: `确认将 ${candidate.project_name || candidate.project_code || '对侧团队'} 的「${candidate.name}」共享到项目？`,
+    detail: '将把该模板作为新的项目共享版本，项目内 DEV/QA 团队均可见。',
+    confirmText: '共享到项目',
   })
   if (!ok) return
   adoptingId.value = candidate.id
   try {
     await api.prompts.publishToDomain(candidate.id, { overwrite_existing: true })
-    toast.success('已采纳并发布至业务域共享')
+    toast.success('已共享到项目')
     candidateOpen.value = false
     await loadTemplates()
   } catch (exc) {
@@ -703,7 +703,7 @@ onMounted(() => {
     >
       <template #actions>
         <button v-if="canManageDomain" class="btn-ghost" @click="openDomainCandidates">
-          同域待沉淀
+          待共享候选
         </button>
         <button v-if="canInProject('prompt:write')" class="btn-primary" @click="openCreate">
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -747,8 +747,8 @@ onMounted(() => {
 <span
                   v-if="item.scope_type === 'STAGE' && item.upstream_updated"
                   class="mt-1 inline-block rounded-full bg-amber-50 px-2 py-0.5 text-[9.5px] font-semibold text-amber-700"
-                  :title="`上游域标准已更新至 v${item.upstream_version}，本地基线 v${item.forked_from_version ?? 1}`"
-                >上游域标准已更新</span>
+                  :title="`共享源已更新至 v${item.upstream_version}，本地基线 v${item.forked_from_version ?? 1}`"
+                >共享源已更新</span>
             <div class="mt-1"><ScopeBadge :scope="item.scope_type" /></div>
             <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-600">
               <span class="tag">{{ templateTypeLabel(item.template_type) }}</span>
@@ -844,11 +844,11 @@ onMounted(() => {
       </template>
     </BaseModal>
 
-    <BaseModal v-model="forkOpen" title="派生为当前阶段私有模板" width="md">
+    <BaseModal v-model="forkOpen" title="复制到本团队独立使用" width="md">
       <div class="space-y-3">
         <p class="text-xs leading-relaxed text-slate-500">
-          默认保留同编码 code，将在当前阶段优先覆盖同域 DOMAIN 或 PLATFORM 共享模板；
-          目标阶段以外完全不受影响。留空则沿用源模板编码/名称。
+          默认保留同编码 code，将在当前团队优先覆盖项目或平台共享模板；
+          其他团队完全不受影响。留空则沿用源模板编码/名称。
         </p>
         <div>
           <label class="label">新编码（可选）</label>
@@ -866,7 +866,7 @@ onMounted(() => {
       <template #footer>
         <button class="btn-ghost" @click="forkOpen = false">取消</button>
         <button class="btn-primary" :disabled="forking" @click="submitFork">
-          {{ forking ? '派生中…' : '确认派生' }}
+          {{ forking ? '复制中…' : '确认复制' }}
         </button>
       </template>
     </BaseModal>
@@ -877,7 +877,7 @@ onMounted(() => {
         <p>
           当前模板 <span class="font-mono text-ink">{{ detail?.code }}</span>
           <template v-if="impact.total"> 被 <strong class="text-ink">{{ impact.total }}</strong> 条活跃用例引用：</template>
-          <template v-else> 暂无活跃用例引用，可安全发布或软废弃。</template>
+          <template v-else> 暂无活跃用例引用，可安全共享或下线停用。</template>
         </p>
         <div class="grid grid-cols-3 gap-2">
           <div class="rounded-lg border border-line-soft bg-canvas p-2 text-center">
@@ -904,8 +904,8 @@ onMounted(() => {
 
     <BaseModal
       v-model="candidateOpen"
-      title="同域待沉淀模板"
-      subtitle="同业务域 DEV 阶段的私有调优稿；采纳后写入 DOMAIN 共享层"
+      title="待共享候选模板"
+      subtitle="同项目 DEV 团队的调优模板；确认后将共享到项目层（DEV/QA 共用）"
       width="xl"
     >
       <div class="space-y-3">
@@ -955,7 +955,7 @@ onMounted(() => {
                     :disabled="adoptingId === item.id || candidatePendingIds[item.id]"
                     @click="adoptCandidate(item)"
                   >
-                    {{ adoptingId === item.id ? '发布中…' : candidatePendingIds[item.id] ? '待审批' : '采纳发布' }}
+                    {{ adoptingId === item.id ? '共享中…' : candidatePendingIds[item.id] ? '审批中' : '共享到项目' }}
                   </button>
                 </td>
               </tr>

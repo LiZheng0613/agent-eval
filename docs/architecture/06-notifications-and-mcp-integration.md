@@ -69,7 +69,7 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 #### Tools（42 个）
 
-| 业务域 | 数量 | 工具清单 |
+| 功能模块 | 数量 | 工具清单 |
 | :--- | :---: | :--- |
 | **大盘、上下文与通知** | 6 | `get_dashboard_overview`, `compare_environments`, `get_fact_stats`, `get_my_context`, `manage_notifications`, `list_notifications` |
 | **用例资产** | 8 | `search_cases`, `get_case_detail`, `manage_case`, `manage_case_governance`, `get_case_revisions`, `get_case_trend_and_compare`, `debug_case_sandbox`, `import_or_export_cases` |
