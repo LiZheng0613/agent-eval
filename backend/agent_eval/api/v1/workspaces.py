@@ -17,7 +17,13 @@ from agent_eval.core.client_ip import resolve_client_ip
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.control_store import control_store
-from agent_eval.core.exceptions import AppError, ConflictError, NotFoundError, ValidationError
+from agent_eval.core.exceptions import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from agent_eval.core.permissions import ALL_PERMISSION_CODES
 from agent_eval.core.project_scope import compute_domain_permissions, compute_project_permissions
 from agent_eval.core.schedule_time import normalize_local
@@ -407,6 +413,20 @@ async def update_project(
     return _project_out(project)
 
 
+def _is_builtin_admin_username(username: str | None) -> bool:
+    """内置管理员（``settings.admin_username``，默认 ``admin``）的平台身份。
+
+    该账号是引导用的系统顶层身份，不属于任何团队的普通成员：成员列表必须隐藏，
+    且任何调用方（含平台超管本人）都不得通过团队 / 业务域成员接口改其角色或移除。
+    """
+    return (username or "").strip().lower() == settings.admin_username.strip().lower()
+
+
+def _assert_not_builtin_admin(account: SysUser | None, *, action: str) -> None:
+    if account is not None and _is_builtin_admin_username(account.username):
+        raise ForbiddenError(f"内置管理员账号不可{action}")
+
+
 def _member_out(member_id: int, account: SysUser, role: SysRole, created_at) -> dict:
     return {
         "id": member_id,
@@ -461,12 +481,16 @@ async def list_members(
 ) -> dict:
     """ARCH-001 §9.3：放宽至 ``project:read``；返回 ``direct_members`` 与 ``inherited_members``。"""
     await _load_manageable_project(db, project_id, user, "project:read")
+    admin_username_lower = settings.admin_username.strip().lower()
     rows = (
         await db.execute(
             select(ProjectMember, SysUser, SysRole)
             .join(SysUser, SysUser.id == ProjectMember.user_id)
             .join(SysRole, SysRole.id == ProjectMember.role_id)
-            .where(ProjectMember.project_id == project_id)
+            .where(
+                ProjectMember.project_id == project_id,
+                SysUser.username_lower != admin_username_lower,
+            )
             .order_by(ProjectMember.id)
         )
     ).all()
@@ -484,6 +508,7 @@ async def list_members(
                     DomainMember.domain_id == project.domain_id,
                     SysRole.status == "ACTIVE",
                     SysRole.scope == "DOMAIN",
+                    SysUser.username_lower != admin_username_lower,
                 )
                 .order_by(DomainMember.id)
             )
@@ -580,6 +605,7 @@ async def add_member(
     account = await db.get(SysUser, payload.user_id)
     if account is None or account.status != "ACTIVE":
         raise NotFoundError("用户不存在或不可用")
+    _assert_not_builtin_admin(account, action="加入团队或调整团队角色")
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
     perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
     await _assert_grantable_project_role(db, user, role, perms)
@@ -628,6 +654,7 @@ async def update_member(
     member = await db.get(ProjectMember, member_id)
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
+    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="调整团队角色")
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
     perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
     await _assert_grantable_project_role(db, user, role, perms)
@@ -679,6 +706,7 @@ async def delete_member(
     member = await db.get(ProjectMember, member_id)
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
+    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="移出团队")
     current_role = await db.get(SysRole, member.role_id)
     if (
         current_role is not None
@@ -1231,6 +1259,7 @@ async def upsert_domain_member_api(
     account = await db.get(SysUser, payload.user_id)
     if account is None or account.status != "ACTIVE":
         raise NotFoundError("用户不存在或不可用")
+    _assert_not_builtin_admin(account, action="加入业务域或调整业务域角色")
     before_role = (
         await db.execute(
             select(SysRole.code)
@@ -1267,6 +1296,7 @@ async def update_domain_member_api(
     member = await db.get(DomainMember, member_id)
     if member is None or member.domain_id != domain_id:
         raise NotFoundError("业务域成员不存在")
+    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="调整业务域角色")
     await upsert_domain_member(db, domain_id=domain_id, user_id=member.user_id, role_id=payload.role_id, actor=user, action="domain.member_role_changed")
     await sync_tokens_after_membership_change(db, member.user_id, reason="domain_member_role_changed")
     await db.execute(
@@ -1293,6 +1323,7 @@ async def remove_domain_member_api(
     member = await db.get(DomainMember, member_id)
     if member is None or member.domain_id != domain_id:
         raise NotFoundError("业务域成员不存在")
+    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="移出业务域")
     await remove_domain_member(db, domain_id=domain_id, user_id=member.user_id, actor=user)
     await read_cache.bump_epoch("u", member.user_id)
     await read_cache.bump_epoch("d", domain_id)

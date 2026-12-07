@@ -1378,6 +1378,52 @@ async def test_project_members_dynamic_roles_and_no_escalation(rbac_world: dict)
             assert resp.status_code == 200, resp.text
             body = resp.json()
             assert any(m["user_id"] == owner_id for m in body["direct_members"])
+            # 内置管理员绝对隐藏：直属 / 域继承两段都不能出现 admin。
+            admin_username = settings.admin_username.strip().lower()
+            listed_usernames = {
+                str(m["username"]).strip().lower()
+                for m in body["direct_members"] + body["inherited_members"]
+            }
+            assert admin_username not in listed_usernames
+            async with open_bypass_session() as db:
+                admin_id = (
+                    await db.execute(
+                        select(SysUser.id).where(
+                            SysUser.username_lower == admin_username
+                        )
+                    )
+                ).scalar_one()
+                admin_member_id = (
+                    await db.execute(
+                        select(ProjectMember.id).where(
+                            ProjectMember.project_id == bill_dev.id,
+                            ProjectMember.user_id == admin_id,
+                        )
+                    )
+                ).scalar_one()
+            # 任何调用方都不得修改内置管理员的团队角色或将其移出团队。
+            resp = await client.patch(
+                f"/workspaces/projects/{bill_dev.id}/members/{admin_member_id}",
+                headers=owner,
+                json={"role_code": "PROJECT_RUNNER"},
+            )
+            assert resp.status_code == 403, resp.text
+            resp = await client.delete(
+                f"/workspaces/projects/{bill_dev.id}/members/{admin_member_id}",
+                headers=owner,
+            )
+            assert resp.status_code == 403, resp.text
+            # 候选搜索同样不得把内置管理员暴露给团队管理者。
+            resp = await client.get(
+                f"/workspaces/projects/{bill_dev.id}/member-candidates",
+                headers=owner,
+                params={"keyword": settings.admin_username},
+            )
+            assert resp.status_code == 200, resp.text
+            assert all(
+                str(item["username"]).strip().lower() != admin_username
+                for item in resp.json()
+            )
             inherited = [m for m in body["inherited_members"] if m["user_id"] == rbac_world["ids"]["dev_lead"]]
             assert inherited and inherited[0]["inherited_from"]["type"] == "DOMAIN" and inherited[0]["role_code"] == "PROJECT_OWNER"
             # 候选搜索（脱敏）

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.cache import read_cache
+from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.exceptions import (
     AppError,
@@ -440,7 +441,11 @@ async def list_domain_members(db: AsyncSession, domain_id: int) -> list[dict[str
             select(DomainMember, SysUser, SysRole)
             .join(SysUser, SysUser.id == DomainMember.user_id)
             .join(SysRole, SysRole.id == DomainMember.role_id)
-            .where(DomainMember.domain_id == domain_id)
+            .where(
+                DomainMember.domain_id == domain_id,
+                # 内置管理员是平台顶层身份，不出现在任何团队成员列表中。
+                SysUser.username_lower != settings.admin_username.strip().lower(),
+            )
             .order_by(DomainMember.id)
         )
     ).all()
@@ -476,6 +481,8 @@ async def search_member_candidates(
             SysUser.email.ilike(pattern),
         ),
         SysUser.status == "ACTIVE",
+        # 内置管理员不可被任何团队 / 业务域添加为普通成员。
+        SysUser.username_lower != settings.admin_username.strip().lower(),
     ]
     if exclude_ids:
         conditions.append(SysUser.id.notin_(list(exclude_ids)))
