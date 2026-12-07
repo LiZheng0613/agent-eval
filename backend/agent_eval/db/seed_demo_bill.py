@@ -3247,7 +3247,15 @@ async def _get_or_create_capabilities(
         version = int(payload.pop("version", 1))
         is_active = bool(payload.pop("is_active", True))
         capability = (
-            await db.execute(select(Capability).where(Capability.key == payload["key"]))
+            await db.execute(
+                select(Capability).where(
+                    Capability.key == payload["key"],
+                    # 演示种子维护的是平台级基础能力；项目/业务域可能已有同 key 的
+                    # 覆盖副本，必须限定平台作用域，避免 scalar_one_or_none 命中多行。
+                    Capability.project_id.is_(None),
+                    Capability.domain_id.is_(None),
+                )
+            )
         ).scalar_one_or_none()
         fields = {
             **payload,
