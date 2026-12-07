@@ -3,13 +3,16 @@
  * ARCH-007 个人中心（/me）：收件箱、总开关与订阅矩阵、外部通道、投递记录、账号与 MCP 令牌。
  * 所有通知能力均为个人主权：不再依赖 audit:read。
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
-import ActionMenu from '../components/ActionMenu.vue'
-import type { ActionMenuItem } from '../components/ActionMenu.vue'
+import EmptyState from '../components/EmptyState.vue'
+import PaginationBar from '../components/PaginationBar.vue'
+import RowActions from '../components/RowActions.vue'
+import type { RowActionItem } from '../components/RowActions.vue'
 import MyMcpTokensModal from '../components/MyMcpTokensModal.vue'
+import McpTokenList from '../components/McpTokenList.vue'
 import PageHeader from '../components/PageHeader.vue'
 import TemplateVariableTips from '../components/TemplateVariableTips.vue'
 import { WEBHOOK_TEMPLATE_GROUPS } from '../utils/templateVariables'
@@ -17,6 +20,7 @@ import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useNotificationStream } from '../composables/useNotificationStream'
+import { copyText } from '../utils/clipboard'
 import { formatDateTime } from '../utils/format'
 import type {
   NotificationCatalog,
@@ -28,7 +32,7 @@ import type {
   NotificationSubscriptionCell,
 } from '../types'
 
-type TabKey = 'inbox' | 'matrix' | 'channels' | 'deliveries' | 'security'
+type TabKey = 'inbox' | 'matrix' | 'channels' | 'deliveries' | 'security' | 'tokens'
 
 interface MatrixCell {
   inbox: boolean
@@ -47,12 +51,49 @@ const toast = useToastStore()
 const route = useRoute()
 const router = useRouter()
 
-const tabs: { key: TabKey; label: string }[] = [
-  { key: 'inbox', label: '消息收件箱' },
-  { key: 'matrix', label: '订阅与推送开关' },
-  { key: 'channels', label: '外部接收渠道' },
-  { key: 'deliveries', label: '投递记录' },
-  { key: 'security', label: '账号安全与 MCP 令牌' },
+const tabs: { key: TabKey; label: string; icon: string[] }[] = [
+  {
+    key: 'inbox',
+    label: '消息收件箱',
+    icon: [
+      'M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859M2.25 13.5V18A2.25 2.25 0 0 0 4.5 20.25h15A2.25 2.25 0 0 0 21.75 18v-4.5M2.25 13.5l2.4-7.2A2.25 2.25 0 0 1 6.78 4.75h10.44a2.25 2.25 0 0 1 2.13 1.55l2.4 7.2',
+    ],
+  },
+  {
+    key: 'matrix',
+    label: '订阅与推送开关',
+    icon: [
+      'M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75',
+    ],
+  },
+  {
+    key: 'channels',
+    label: '外部接收渠道',
+    icon: [
+      'M8.288 15.038a5.25 5.25 0 0 1 7.424 0M5.106 11.856c3.807-3.808 9.98-3.808 13.788 0M1.924 8.674c5.565-5.565 14.587-5.565 20.152 0M12.53 18.22l-.53.53-.53-.53a.75.75 0 0 1 1.06 0Z',
+    ],
+  },
+  {
+    key: 'deliveries',
+    label: '投递记录',
+    icon: [
+      'M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5',
+    ],
+  },
+  {
+    key: 'security',
+    label: '账号安全',
+    icon: [
+      'M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z',
+    ],
+  },
+  {
+    key: 'tokens',
+    label: 'MCP 令牌',
+    icon: [
+      'M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z',
+    ],
+  },
 ]
 function resolveTab(raw: unknown): TabKey {
   const val = Array.isArray(raw) ? raw[0] : raw
@@ -73,6 +114,20 @@ function switchTab(next: TabKey): void {
     void router.replace({ query })
   }
   if (next === 'deliveries') void loadDeliveries()
+}
+
+/** 页签键盘导航：左右/上下移动，Home/End 跳到首尾（WAI-ARIA Tabs 模式）。 */
+function onTabKeydown(event: KeyboardEvent, index: number): void {
+  let next = index
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % tabs.length
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + tabs.length) % tabs.length
+  else if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = tabs.length - 1
+  else return
+  event.preventDefault()
+  const target = tabs[next]
+  switchTab(target.key)
+  void nextTick(() => document.getElementById(`tab-${target.key}`)?.focus())
 }
 
 if (route) {
@@ -166,10 +221,50 @@ function deliveryStatusLabel(status: string): string {
   const labels: Record<string, string> = {
     SENT: '已发送',
     PENDING: '待发送',
+    SENDING: '发送中',
     FAILED: '发送失败',
+    SKIPPED_QUIET: '免打扰跳过',
+    DEAD: '重试耗尽',
     SKIPPED: '已跳过',
   }
   return labels[status] ?? status
+}
+
+function deliveryStatusTone(status: string): string {
+  if (status === 'SENT') return 'border-emerald-200 bg-emerald-50 text-emerald-700'
+  if (status === 'FAILED' || status === 'DEAD') return 'border-rose-200 bg-rose-50 text-rose-700'
+  if (status === 'PENDING' || status === 'SENDING') return 'border-amber-200 bg-amber-50 text-amber-700'
+  return 'border-slate-200 bg-slate-100 text-slate-600'
+}
+
+function httpTone(code: number | null): string {
+  if (code === null) return 'text-slate-400'
+  if (code >= 200 && code < 300) return 'text-emerald-600'
+  if (code >= 400 && code < 500) return 'text-amber-600'
+  if (code >= 500) return 'text-rose-600'
+  return 'text-slate-600'
+}
+
+const LEVEL_ICONS: Record<string, string[]> = {
+  error: ['M12 9v3.75m0 3.75h.008v.008H12v-.008ZM21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z'],
+  warning: [
+    'M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z',
+  ],
+  success: ['M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z'],
+  info: [
+    'M11.25 11.25l.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',
+  ],
+}
+
+function levelIcon(level: string): string[] {
+  return LEVEL_ICONS[level] ?? LEVEL_ICONS.info
+}
+
+function levelTone(level: string): string {
+  if (level === 'error') return 'border-rose-200 bg-rose-50 text-rose-600'
+  if (level === 'warning') return 'border-amber-200 bg-amber-50 text-amber-700'
+  if (level === 'success') return 'border-emerald-200 bg-emerald-50 text-emerald-700'
+  return 'border-indigo-200 bg-indigo-50 text-indigo-700'
 }
 
 useNotificationStream(
@@ -200,6 +295,9 @@ const matrixSaving = ref(false)
 // N-02：目录未成功加载（为空 / 请求失败）时禁止保存，避免以空 rows + replace=true
 // 清空用户已有订阅。
 const matrixReady = computed(() => (catalog.value?.groups?.length ?? 0) > 0)
+const matrixEventCount = computed(() =>
+  (catalog.value?.groups ?? []).reduce((sum, group) => sum + group.events.length, 0),
+)
 
 function ensureCell(eventType: string): MatrixCell {
   if (!matrix[eventType]) {
@@ -334,11 +432,11 @@ async function saveMatrix(): Promise<void> {
     for (const event of events) {
       const cell = ensureCell(event.event_type)
       if (cell.scope === 'PROJECT' && cell.projectId === null) {
-        toast.error(`请为「${event.display_name}」选择具体项目`)
+        toast.error(`请为「${event.display_name}」选择具体团队`)
         return
       }
       if (cell.scope === 'DOMAIN' && cell.domainId === null) {
-        toast.error(`请为「${event.display_name}」选择具体业务域`)
+        toast.error(`请为「${event.display_name}」选择具体项目`)
         return
       }
       const base = {
@@ -374,6 +472,7 @@ async function saveMatrix(): Promise<void> {
 const channelList = ref<NotificationChannel[]>([])
 const channelEditingId = ref<number | null>(null)
 const channelSaving = ref(false)
+const activeChannelCount = computed(() => channelList.value.filter((channel) => channel.is_active).length)
 const channelForm = reactive<{
   name: string
   channel_type: string
@@ -513,6 +612,7 @@ async function testChannel(channel: NotificationChannel): Promise<void> {
 async function removeChannel(channel: NotificationChannel): Promise<void> {
   try {
     await api.notifications.deleteChannel(channel.id)
+    if (channelEditingId.value === channel.id) resetChannelForm()
     channelList.value = await api.notifications.channels()
     toast.success('通道已删除')
   } catch (exc) {
@@ -520,23 +620,24 @@ async function removeChannel(channel: NotificationChannel): Promise<void> {
   }
 }
 
-function channelMenuItems(channel: NotificationChannel): ActionMenuItem[] {
+function channelRowActions(channel: NotificationChannel): RowActionItem[] {
   return [
+    {
+      key: 'test',
+      label: '测试发送',
+      tone: 'primary',
+      onSelect: () => void testChannel(channel),
+    },
     {
       key: 'edit',
       label: '编辑',
       onSelect: () => editChannel(channel),
     },
     {
-      key: 'test',
-      label: '测试发送',
-      onSelect: () => void testChannel(channel),
-    },
-    {
       key: 'remove',
       label: '删除',
+      tone: 'danger',
       danger: true,
-      dividerBefore: true,
       onSelect: () => void removeChannel(channel),
     },
   ]
@@ -546,21 +647,58 @@ function channelMenuItems(channel: NotificationChannel): ActionMenuItem[] {
 const deliveries = ref<NotificationDeliveryItem[]>([])
 const deliveryTotal = ref(0)
 const deliveryPage = ref(1)
+const deliveryPageSize = ref(20)
+const deliveryLoading = ref(false)
 
 async function loadDeliveries(): Promise<void> {
+  deliveryLoading.value = true
   try {
-    const res = await api.notifications.deliveries({ page: deliveryPage.value, page_size: 20 })
+    const res = await api.notifications.deliveries({
+      page: deliveryPage.value,
+      page_size: deliveryPageSize.value,
+    })
     deliveries.value = res.items
     deliveryTotal.value = res.total
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '加载投递记录失败')
+  } finally {
+    deliveryLoading.value = false
   }
 }
 
-// ---------------- 账号安全 ----------------
-const tokensOpen = ref(false)
+function onDeliveryPage(next: number): void {
+  deliveryPage.value = next
+  void loadDeliveries()
+}
+
+function onDeliveryPageSize(size: number): void {
+  deliveryPageSize.value = size
+  deliveryPage.value = 1
+  void loadDeliveries()
+}
+
+function channelName(id: number | null): string {
+  if (id === null) return '—'
+  return channelList.value.find((channel) => channel.id === id)?.name ?? `#${id}`
+}
+
+// ---------------- 账号安全 / MCP 令牌 ----------------
+const tokenCreateOpen = ref(false)
+const tokenListRef = ref<{ refresh: () => Promise<void> } | null>(null)
+function closeTokenCreate(): void {
+  tokenCreateOpen.value = false
+  void tokenListRef.value?.refresh()
+}
 const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
 const pwdSaving = ref(false)
+const pwdVisible = ref(false)
+const pwdTooShort = computed(() => pwdForm.newPassword.length > 0 && pwdForm.newPassword.length < 8)
+const pwdMismatch = computed(
+  () => pwdForm.confirmPassword.length > 0 && pwdForm.newPassword !== pwdForm.confirmPassword,
+)
+const mcpEndpoint = computed(() =>
+  typeof window === 'undefined' ? '/mcp' : `${window.location.origin}/mcp`,
+)
 
 async function changePassword(): Promise<void> {
   if (pwdForm.newPassword.length < 8) {
@@ -593,6 +731,12 @@ async function changePassword(): Promise<void> {
   }
 }
 
+async function copyEndpoint(): Promise<void> {
+  const ok = await copyText(mcpEndpoint.value)
+  if (ok) toast.success('MCP 接入地址已复制')
+  else toast.error('复制失败，请手动选择文本复制')
+}
+
 const categoryOptions = computed(() => catalog.value?.groups ?? [])
 const domainOptions = computed(() => workspace.domains.map((group) => group.domain))
 const projectOptions = computed(() => workspace.domains.flatMap((group) => group.projects))
@@ -613,192 +757,349 @@ onMounted(async () => {
     <PageHeader
       eyebrow="PERSONAL · 个人中心"
       title="个人中心"
-      description="管理消息收件箱、通知订阅、外部接收渠道与账号安全。"
+      description="管理消息收件箱、通知订阅、外部接收渠道、账号安全与 MCP 令牌。"
     >
       <template #meta>
         <span class="rounded-full bg-brand-soft px-3 py-1 text-xs font-semibold text-brand">{{ auth.displayName }}</span>
-        <span class="rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-600">{{ unreadCount }} 未读</span>
+        <span class="rounded-full px-3 py-1 text-xs font-semibold" :class="unreadCount ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-500'">
+          {{ unreadCount }} 未读
+        </span>
       </template>
     </PageHeader>
 
-    <div class="inline-flex flex-wrap items-center gap-1 rounded-tile border border-line bg-white p-1 shadow-tile">
-      <button
-        v-for="tab in tabs"
-        :key="tab.key"
-        type="button"
-        class="tab-btn"
-        :class="{ 'tab-btn-active': activeTab === tab.key }"
-        @click="switchTab(tab.key)"
+    <!-- 页签：等宽卡片 + 图标，窄屏 2 列、平板 3 列、宽屏一行 6 列；支持方向键切换 -->
+    <div class="card p-1.5">
+      <div
+        role="tablist"
+        aria-label="个人中心页签"
+        class="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-6"
       >
-        {{ tab.label }}
-      </button>
+        <button
+          v-for="(tab, index) in tabs"
+          :id="`tab-${tab.key}`"
+          :key="tab.key"
+          type="button"
+          role="tab"
+          class="group flex min-w-0 items-center gap-2.5 rounded-2xl px-3 py-2.5 text-left transition duration-150"
+          :class="activeTab === tab.key ? 'bg-brand-soft text-brand ring-1 ring-brand-edge' : 'text-slate-600 hover:bg-canvas hover:text-ink'"
+          :aria-selected="activeTab === tab.key"
+          :aria-controls="`panel-${tab.key}`"
+          :tabindex="activeTab === tab.key ? 0 : -1"
+          @click="switchTab(tab.key)"
+          @keydown="onTabKeydown($event, index)"
+        >
+          <span
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition"
+            :class="activeTab === tab.key ? 'border-brand-edge bg-white text-brand' : 'border-line-soft bg-canvas text-slate-500 group-hover:text-ink'"
+          >
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path v-for="d in tab.icon" :key="d" :d="d" />
+            </svg>
+          </span>
+          <span class="min-w-0 flex-1 truncate text-xs font-semibold leading-5">{{ tab.label }}</span>
+          <span
+            v-if="tab.key === 'inbox' && unreadCount > 0"
+            class="shrink-0 rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+          >
+            {{ unreadCount > 99 ? '99+' : unreadCount }}
+          </span>
+        </button>
+      </div>
     </div>
 
     <!-- 消息收件箱 -->
-    <div v-if="activeTab === 'inbox'" class="card p-5">
-      <div class="flex flex-wrap items-center gap-2.5">
-        <label class="flex shrink-0 items-center gap-1.5 text-xs text-slate-600">
-          <input v-model="unreadOnly" type="checkbox" @change="loadInbox" /> 仅未读
+    <section
+      v-if="activeTab === 'inbox'"
+      id="panel-inbox"
+      role="tabpanel"
+      aria-labelledby="tab-inbox"
+      class="card overflow-hidden"
+    >
+      <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line-soft px-5 py-4">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="panel-title">消息收件箱</h2>
+            <span
+              class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
+              :class="unreadCount ? 'border-rose-200 bg-rose-50 text-rose-600' : 'border-emerald-200 bg-emerald-50 text-emerald-700'"
+            >
+              <span class="h-1.5 w-1.5 rounded-full" :class="unreadCount ? 'bg-rose-500' : 'bg-emerald-500'" aria-hidden="true" />
+              {{ unreadCount ? `${unreadCount} 条未读` : '已全部阅读' }}
+            </span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">任务、审批与用例变更的站内通知，实时同步。</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" class="btn btn-xs" :disabled="inboxLoading" @click="loadInbox">
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2.34 5.66M20 5v6h-6" />
+            </svg>
+            {{ inboxLoading ? '刷新中…' : '刷新' }}
+          </button>
+          <button type="button" class="btn-primary btn-xs" :disabled="unreadCount === 0" @click="markAllRead">全部已读</button>
+        </div>
+      </header>
+
+      <div class="flex flex-wrap items-center gap-2 border-b border-line-soft bg-canvas/50 px-5 py-2.5">
+        <label class="inline-flex cursor-pointer select-none items-center gap-2 rounded-lg border border-line-soft bg-white px-2.5 py-1.5 text-xs text-slate-600 transition hover:border-slate-300">
+          <input v-model="unreadOnly" type="checkbox" class="h-3.5 w-3.5 accent-indigo-600" @change="loadInbox" />
+          仅未读
         </label>
-        <select v-model="categoryFilter" class="input !w-40 !py-1.5 text-xs" @change="loadInbox">
+        <select
+          v-model="categoryFilter"
+          class="input !h-8 !w-auto min-w-[128px] !py-1 text-xs"
+          aria-label="按通知分类筛选"
+          @change="loadInbox"
+        >
           <option value="">全部分类</option>
           <option v-for="group in categoryOptions" :key="group.category" :value="group.category">{{ group.label }}</option>
         </select>
-        <select v-model="projectFilter" class="input !w-48 !py-1.5 text-xs" @change="loadInbox">
-          <option value="">全部项目</option>
+        <select
+          v-model="projectFilter"
+          class="input !h-8 !w-auto min-w-[132px] !py-1 text-xs"
+          aria-label="按团队筛选"
+          @change="loadInbox"
+        >
+          <option value="">全部团队</option>
           <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }}</option>
         </select>
-        <button type="button" class="btn btn-xs ml-auto" @click="markAllRead">全部已读</button>
-        <button type="button" class="btn btn-xs" @click="loadInbox">刷新</button>
+        <span class="ml-auto text-[11px] tabular-nums text-slate-500">共 {{ inbox.length }} 条</span>
       </div>
-      <p v-if="inboxLoading" class="py-8 text-center text-xs text-slate-400">加载中…</p>
-      <div v-else-if="inbox.length" class="mt-3 divide-y divide-line-soft">
-        <article v-for="item in inbox" :key="item.id" class="py-3">
-          <div class="flex items-start gap-2.5">
-            <span v-if="!item.read_at" class="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-rose-500"></span>
-            <div class="min-w-0 flex-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <p class="text-[13px] font-semibold text-ink">{{ item.title }}</p>
-                <span v-if="item.project_code" class="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">{{ item.project_code }}</span>
-                <span class="rounded px-1.5 py-0.5 text-[11px] font-medium" :class="{
-                  'bg-rose-50 text-rose-600': item.level === 'error',
-                  'bg-amber-50 text-amber-700': item.level === 'warning',
-                  'bg-emerald-50 text-emerald-700': item.level === 'success',
-                  'bg-indigo-50 text-indigo-700': item.level === 'info',
-                }">{{ eventDisplayName(item.event_type) }}</span>
-              </div>
-              <p class="mt-1 text-xs leading-relaxed text-slate-600">{{ item.message }}</p>
-              <div class="mt-1.5 flex flex-wrap items-center gap-3 text-[11px]">
-                <span class="text-slate-400">{{ formatDateTime(item.created_at) }}</span>
-                <button v-if="!item.read_at" type="button" class="font-medium text-brand hover:underline" @click="markRead(item)">标为已读</button>
-                <RouterLink :to="itemLink(item)" class="text-slate-600 hover:text-ink">查看资源</RouterLink>
-              </div>
+
+      <div v-if="inboxLoading" class="flex items-center justify-center gap-2 px-5 py-12 text-xs text-slate-500">
+        <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-edge border-t-brand" aria-hidden="true" />
+        加载中…
+      </div>
+      <div v-else-if="inbox.length" class="divide-y divide-line-soft">
+        <article
+          v-for="item in inbox"
+          :key="item.id"
+          class="group relative flex gap-3 px-5 py-3.5 transition-colors hover:bg-slate-50/70"
+          :class="!item.read_at ? 'bg-brand-soft/20' : ''"
+        >
+          <span v-if="!item.read_at" class="absolute inset-y-0 left-0 w-0.5 bg-brand" aria-hidden="true" />
+          <span class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border" :class="levelTone(item.level)">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path v-for="d in levelIcon(item.level)" :key="d" :d="d" />
+            </svg>
+          </span>
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p class="min-w-0 truncate text-[13px] font-semibold text-ink">{{ item.title }}</p>
+              <span v-if="item.project_code" class="tag font-mono">{{ item.project_code }}</span>
+              <span class="rounded-full border px-2 py-0.5 text-[10.5px] font-medium" :class="levelTone(item.level)">
+                {{ eventDisplayName(item.event_type) }}
+              </span>
+            </div>
+            <p class="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600">{{ item.message }}</p>
+            <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+              <span class="tabular-nums text-slate-500">{{ formatDateTime(item.created_at) }}</span>
+              <button v-if="!item.read_at" type="button" class="font-medium text-brand hover:underline" @click="markRead(item)">标为已读</button>
+              <RouterLink :to="itemLink(item)" class="text-slate-600 transition hover:text-ink">查看资源 →</RouterLink>
             </div>
           </div>
         </article>
       </div>
-      <p v-else class="py-8 text-center text-xs text-slate-400">暂无通知</p>
-    </div>
+      <EmptyState v-else title="暂无通知" description="任务完成、审批流转与用例变更会在这里提醒你。" />
+    </section>
 
     <!-- 订阅与推送开关 -->
-    <div v-else-if="activeTab === 'matrix'" class="space-y-4">
-      <div class="card p-5">
-        <h2 class="panel-title">全局总开关</h2>
-        <div class="mt-3 grid gap-3 md:grid-cols-3">
-          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 hover:border-line">
-            <div>
-              <span class="text-xs font-semibold text-ink">站内通知</span>
-              <p class="mt-0.5 text-[11px] text-slate-500">在站内收件箱保留消息记录</p>
+    <div
+      v-else-if="activeTab === 'matrix'"
+      id="panel-matrix"
+      role="tabpanel"
+      aria-labelledby="tab-matrix"
+      class="space-y-4"
+    >
+      <section class="card overflow-hidden">
+        <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line-soft px-5 py-4">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="panel-title">全局总开关</h2>
+              <span class="tag">个人偏好</span>
             </div>
-            <input v-model="preferences.inbox_enabled" type="checkbox" class="mt-0.5" />
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">控制站内、实时与外部推送的默认通道，保存后立即生效。</p>
+          </div>
+          <button type="button" class="btn-primary btn-xs" @click="savePreferences">保存总开关</button>
+        </header>
+        <div class="grid gap-3 px-5 py-4 md:grid-cols-3">
+          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 transition hover:border-line">
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold text-ink">站内通知</span>
+              <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">在站内收件箱保留消息记录</span>
+            </span>
+            <span class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full">
+              <input v-model="preferences.inbox_enabled" type="checkbox" class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" aria-label="站内通知总开关" />
+              <span class="pointer-events-none absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-brand peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40" />
+              <span class="pointer-events-none relative h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition peer-checked:translate-x-[18px]" />
+            </span>
           </label>
-          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 hover:border-line">
-            <div>
-              <span class="text-xs font-semibold text-ink">实时消息推送</span>
-              <p class="mt-0.5 text-[11px] text-slate-500">侧边栏铃铛实时更新未读提醒</p>
-            </div>
-            <input v-model="preferences.websocket_enabled" type="checkbox" class="mt-0.5" />
+          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 transition hover:border-line">
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold text-ink">实时消息推送</span>
+              <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">侧边栏铃铛实时更新未读提醒</span>
+            </span>
+            <span class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full">
+              <input v-model="preferences.websocket_enabled" type="checkbox" class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" aria-label="实时消息推送总开关" />
+              <span class="pointer-events-none absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-brand peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40" />
+              <span class="pointer-events-none relative h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition peer-checked:translate-x-[18px]" />
+            </span>
           </label>
-          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 hover:border-line">
-            <div>
-              <span class="text-xs font-semibold text-ink">外部通道推送</span>
-              <p class="mt-0.5 text-[11px] text-slate-500">开启后按下方订阅推送至外部 Webhook / 机器人</p>
-            </div>
-            <input v-model="preferences.external_push_enabled" type="checkbox" class="mt-0.5" />
+          <label class="flex cursor-pointer items-start justify-between gap-3 rounded-xl border border-line-soft p-3.5 transition hover:border-line">
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold text-ink">外部通道推送</span>
+              <span class="mt-0.5 block text-[11px] leading-relaxed text-slate-500">开启后按下方订阅推送至外部 Webhook / 机器人</span>
+            </span>
+            <span class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full">
+              <input v-model="preferences.external_push_enabled" type="checkbox" class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" aria-label="外部通道推送总开关" />
+              <span class="pointer-events-none absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-brand peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40" />
+              <span class="pointer-events-none relative h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition peer-checked:translate-x-[18px]" />
+            </span>
           </label>
         </div>
-        <div class="mt-4 flex flex-wrap items-center gap-2.5 text-xs">
-          <span class="shrink-0 text-slate-600">免打扰时段</span>
-          <input v-model="quietStart" type="time" class="input !w-32 !py-1.5 text-xs" />
+        <div class="flex flex-wrap items-center gap-2.5 border-t border-line-soft bg-canvas/40 px-5 py-3 text-xs">
+          <span class="shrink-0 font-medium text-slate-600">免打扰时段</span>
+          <input v-model="quietStart" type="time" class="input !h-8 !w-32 !py-1 text-xs" aria-label="免打扰开始时间" />
           <span class="text-slate-400">至</span>
-          <input v-model="quietEnd" type="time" class="input !w-32 !py-1.5 text-xs" />
-          <button type="button" class="btn-primary btn-xs ml-auto" @click="savePreferences">保存总开关</button>
+          <input v-model="quietEnd" type="time" class="input !h-8 !w-32 !py-1 text-xs" aria-label="免打扰结束时间" />
+          <span class="text-[11px] text-slate-500">留空表示不启用免打扰</span>
         </div>
-      </div>
+      </section>
 
-      <div class="card p-5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="panel-title">消息类型 × 投递目标勾选矩阵</h2>
-          <div class="flex items-center gap-3">
-            <button type="button" class="text-xs text-slate-500 hover:text-ink" @click="activeTab = 'channels'">管理外部通道</button>
-            <button type="button" class="btn-primary btn-xs" :disabled="matrixSaving || !matrixReady" @click="saveMatrix">{{ matrixSaving ? '保存中…' : '保存矩阵' }}</button>
+      <section class="card overflow-hidden">
+        <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line-soft px-5 py-4">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="panel-title">消息类型 × 投递目标勾选矩阵</h2>
+              <span class="tag">{{ matrixEventCount }} 个事件</span>
+              <span class="tag">{{ activeChannelCount }} 个外部通道</span>
+            </div>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">逐条选择站内、实时与外部通道；作用域与阈值可按事件单独设置。</p>
           </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" class="btn btn-xs" @click="switchTab('channels')">管理外部通道</button>
+            <button type="button" class="btn-primary btn-xs" :disabled="matrixSaving || !matrixReady" @click="saveMatrix">
+              {{ matrixSaving ? '保存中…' : '保存矩阵' }}
+            </button>
+          </div>
+        </header>
+
+        <div v-if="channelList.length === 0" class="flex flex-wrap items-center gap-2 border-b border-line-soft bg-canvas/40 px-5 py-2.5 text-[11px] text-slate-500">
+          <svg class="h-4 w-4 shrink-0 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 11v5M12 8h.01" />
+          </svg>
+          尚未配置外部通道，矩阵中只会显示站内与实时两列。
+          <button type="button" class="font-medium text-brand hover:underline" @click="switchTab('channels')">去配置</button>
         </div>
-        <div v-for="group in catalog?.groups ?? []" :key="group.category" class="mt-4">
-          <div class="flex flex-wrap items-center gap-2.5 border-b border-line-soft pb-1.5">
-            <p class="text-xs font-semibold text-ink">{{ group.label }}</p>
-            <button type="button" class="text-[11px] font-medium text-brand hover:underline" @click="toggleGroup(group.category, 'inbox', true)">全选站内</button>
-            <button type="button" class="text-[11px] text-slate-500 hover:text-ink" @click="toggleGroup(group.category, 'inbox', 'invert')">反选站内</button>
-            <button type="button" class="text-[11px] font-medium text-brand hover:underline" @click="toggleGroup(group.category, 'websocket', true)">全选 WS</button>
-            <button type="button" class="text-[11px] text-slate-500 hover:text-ink" @click="toggleGroup(group.category, 'websocket', 'invert')">反选 WS</button>
-          </div>
-          <div class="mt-2 overflow-x-auto">
-            <table class="table-shell">
-              <thead>
-                <tr>
-                  <th class="th">消息类型</th>
-                  <th class="th w-16">站内</th>
-                  <th class="th w-20">实时</th>
-                  <th v-for="channel in channelList" :key="channel.id" class="th">{{ channel.name }}</th>
-                  <th class="th w-52">作用域</th>
-                  <th class="th w-28">条件阈值</th>
+
+        <div class="max-h-[62vh] overflow-auto">
+          <table class="table-shell min-w-[800px]">
+            <thead class="sticky top-0 z-20 bg-white shadow-[0_1px_0_#e8e8ed]">
+              <tr>
+                <th class="th sticky left-0 z-30 min-w-[220px] bg-white">消息类型</th>
+                <th class="th w-16 text-center">站内</th>
+                <th class="th w-20 text-center">实时</th>
+                <th v-for="channel in channelList" :key="channel.id" class="th min-w-[92px] text-center">{{ channel.name }}</th>
+                <th class="th w-52">作用域</th>
+                <th class="th w-28">条件阈值</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="group in catalog?.groups ?? []" :key="group.category">
+                <tr class="bg-canvas/70 hover:bg-canvas/70">
+                  <td :colspan="5 + channelList.length" class="bg-canvas/70 px-3 py-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-[11px] font-semibold text-slate-600">{{ group.label }}</span>
+                      <span class="tag">{{ group.events.length }}</span>
+                      <span class="inline-flex flex-wrap items-center gap-1.5 pl-1">
+                        <button type="button" class="text-[11px] font-medium text-brand hover:underline" @click="toggleGroup(group.category, 'inbox', true)">全选站内</button>
+                        <button type="button" class="text-[11px] text-slate-500 hover:text-ink" @click="toggleGroup(group.category, 'inbox', 'invert')">反选站内</button>
+                        <span class="h-3 w-px bg-line" aria-hidden="true" />
+                        <button type="button" class="text-[11px] font-medium text-brand hover:underline" @click="toggleGroup(group.category, 'websocket', true)">全选 WS</button>
+                        <button type="button" class="text-[11px] text-slate-500 hover:text-ink" @click="toggleGroup(group.category, 'websocket', 'invert')">反选 WS</button>
+                      </span>
+                    </div>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
                 <tr v-for="event in group.events" :key="event.event_type">
-                  <td class="td">
+                  <td class="td sticky left-0 z-10 bg-white">
                     <p class="text-xs font-medium text-ink">{{ event.display_name }}</p>
-                    <p v-if="event.description" class="mt-0.5 text-[11px] text-slate-500">{{ event.description }}</p>
+                    <p v-if="event.description" class="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-slate-500">{{ event.description }}</p>
                   </td>
-                  <td class="td">
-                    <input
-                      type="checkbox"
-                      :checked="ensureCell(event.event_type).inbox"
-                      @change="ensureCell(event.event_type).inbox = ($event.target as HTMLInputElement).checked"
-                    />
+                  <td class="td text-center">
+                    <label class="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg transition hover:bg-brand-soft/70">
+                      <input
+                        type="checkbox"
+                        class="h-4 w-4 cursor-pointer accent-indigo-600"
+                        :checked="ensureCell(event.event_type).inbox"
+                        :aria-label="`${event.display_name} 站内通知`"
+                        @change="ensureCell(event.event_type).inbox = ($event.target as HTMLInputElement).checked"
+                      />
+                    </label>
                   </td>
-                  <td class="td">
-                    <input
-                      type="checkbox"
-                      :checked="ensureCell(event.event_type).websocket"
-                      @change="ensureCell(event.event_type).websocket = ($event.target as HTMLInputElement).checked"
-                    />
+                  <td class="td text-center">
+                    <label class="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg transition hover:bg-brand-soft/70">
+                      <input
+                        type="checkbox"
+                        class="h-4 w-4 cursor-pointer accent-indigo-600"
+                        :checked="ensureCell(event.event_type).websocket"
+                        :aria-label="`${event.display_name} 实时推送`"
+                        @change="ensureCell(event.event_type).websocket = ($event.target as HTMLInputElement).checked"
+                      />
+                    </label>
                   </td>
-                  <td v-for="channel in channelList" :key="channel.id" class="td">
-                    <input
-                      type="checkbox"
-                      :checked="Boolean(ensureCell(event.event_type).channels[channel.id])"
-                      @change="ensureCell(event.event_type).channels[channel.id] = ($event.target as HTMLInputElement).checked"
-                    />
+                  <td v-for="channel in channelList" :key="channel.id" class="td text-center">
+                    <label class="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg transition hover:bg-brand-soft/70">
+                      <input
+                        type="checkbox"
+                        class="h-4 w-4 cursor-pointer accent-indigo-600"
+                        :checked="Boolean(ensureCell(event.event_type).channels[channel.id])"
+                        :aria-label="`${event.display_name} 推送至 ${channel.name}`"
+                        @change="ensureCell(event.event_type).channels[channel.id] = ($event.target as HTMLInputElement).checked"
+                      />
+                    </label>
                   </td>
                   <td class="td">
                     <div class="flex flex-col gap-1.5">
                       <select
-                        class="input !w-44 !py-1 text-xs"
+                        class="input !h-8 !w-44 !py-0 text-xs"
                         :value="ensureCell(event.event_type).scope"
+                        :aria-label="`${event.display_name} 作用域`"
                         @change="ensureCell(event.event_type).scope = ($event.target as HTMLSelectElement).value as NotificationScopeType"
                       >
-                        <option value="ALL_ACCESSIBLE">全部有权限项目</option>
-                        <option value="DOMAIN">指定域</option>
-                        <option value="PROJECT">指定项目</option>
+                        <option value="ALL_ACCESSIBLE">全部有权限团队</option>
+                        <option value="DOMAIN">指定项目</option>
+                        <option value="PROJECT">指定团队</option>
                         <option value="OWN_ONLY">仅与我相关</option>
                       </select>
                       <select
                         v-if="ensureCell(event.event_type).scope === 'DOMAIN'"
-                        class="input !w-44 !py-1 text-xs"
+                        class="input !h-8 !w-44 !py-0 text-xs"
                         :value="ensureCell(event.event_type).domainId ?? ''"
+                        :aria-label="`${event.display_name} 指定项目`"
                         @change="ensureCell(event.event_type).domainId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
-                        <option value="">请选择业务域</option>
+                        <option value="">请选择项目</option>
                         <option v-for="domain in domainOptions" :key="domain.id" :value="domain.id">{{ domain.name }}</option>
                       </select>
                       <select
                         v-if="ensureCell(event.event_type).scope === 'PROJECT'"
-                        class="input !w-44 !py-1 text-xs"
+                        class="input !h-8 !w-44 !py-0 text-xs"
                         :value="ensureCell(event.event_type).projectId ?? ''"
+                        :aria-label="`${event.display_name} 指定团队`"
                         @change="ensureCell(event.event_type).projectId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
-                        <option value="">请选择项目</option>
+                        <option value="">请选择团队</option>
                         <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }}</option>
                       </select>
                     </div>
@@ -806,186 +1107,435 @@ onMounted(async () => {
                   <td class="td">
                     <input
                       v-if="supportsThreshold(event)"
-                      class="input !w-24 !py-1 text-xs"
+                      class="input !h-8 !w-24 !py-1 text-xs"
                       type="number"
                       min="0"
                       max="100"
                       placeholder="不限"
                       :value="ensureCell(event.event_type).threshold"
+                      :aria-label="`${event.display_name} 通过率阈值`"
                       @input="ensureCell(event.event_type).threshold = ($event.target as HTMLInputElement).value"
                     />
-                    <span v-else class="text-[11px] text-slate-400">不适用</span>
+                    <span v-else class="text-[11px] text-slate-500">不适用</span>
                   </td>
                 </tr>
-              </tbody>
-            </table>
-          </div>
+              </template>
+            </tbody>
+          </table>
         </div>
-        <p v-if="!(catalog?.groups ?? []).length" class="py-6 text-center text-xs text-slate-400">事件目录加载中…</p>
-      </div>
+        <p v-if="!(catalog?.groups ?? []).length" class="px-5 py-10 text-center text-xs text-slate-500">事件目录加载中…</p>
+      </section>
     </div>
 
     <!-- 外部接收渠道 -->
-    <div v-else-if="activeTab === 'channels'" class="grid gap-4 lg:grid-cols-2">
-      <div class="card p-5">
-        <div class="flex items-center justify-between">
-          <h2 class="panel-title">已配置通道</h2>
-          <button type="button" class="btn btn-xs" @click="resetChannelForm">新建通道</button>
-        </div>
-        <div v-if="channelList.length" class="mt-3 space-y-2.5">
-          <div
+    <div
+      v-else-if="activeTab === 'channels'"
+      id="panel-channels"
+      role="tabpanel"
+      aria-labelledby="tab-channels"
+      class="grid items-start gap-4 min-[900px]:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]"
+    >
+      <section class="card overflow-hidden">
+        <header class="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-5 py-4">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="panel-title">已配置通道</h2>
+              <span class="tag">{{ channelList.length }} 个</span>
+              <span class="tag">{{ activeChannelCount }} 个启用</span>
+            </div>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">外部 Webhook / 机器人通道，点击通道即可载入右侧编辑器。</p>
+          </div>
+          <button type="button" class="btn btn-xs shrink-0" @click="resetChannelForm">新建通道</button>
+        </header>
+        <div v-if="channelList.length" class="space-y-2.5 p-4">
+          <article
             v-for="channel in channelList"
             :key="channel.id"
-            class="cursor-pointer rounded-xl border border-line-soft p-3.5 transition hover:border-brand-edge/70 hover:bg-[#fafaff]"
-            @click="editChannel(channel)"
+            class="rounded-xl border p-3.5 transition"
+            :class="channelEditingId === channel.id ? 'border-brand-edge bg-brand-soft/30' : 'border-line-soft hover:border-line'"
           >
-            <div class="flex flex-wrap items-center gap-2">
-              <p class="text-[13px] font-semibold text-ink">{{ channel.name }}</p>
-              <span class="tag">{{ channel.channel_type }}</span>
-              <span class="text-[11px] font-medium" :class="channel.is_active ? 'text-emerald-600' : 'text-slate-400'">{{ channel.is_active ? '启用' : '停用' }}</span>
-              <span v-if="channel.last_test_status" class="text-[11px]" :class="channel.last_test_status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">
-                {{ channel.last_test_status === 'SUCCESS' ? '测试成功' : '测试失败' }}
-              </span>
+            <div class="flex items-start gap-2">
+              <button type="button" class="min-w-0 flex-1 rounded-lg text-left" @click="editChannel(channel)">
+                <span class="flex flex-wrap items-center gap-2">
+                  <span class="truncate text-[13px] font-semibold text-ink">{{ channel.name }}</span>
+                  <span class="tag">{{ channel.channel_type }}</span>
+                  <span class="inline-flex items-center gap-1 text-[11px] font-medium" :class="channel.is_active ? 'text-emerald-600' : 'text-slate-500'">
+                    <span class="h-1.5 w-1.5 rounded-full" :class="channel.is_active ? 'bg-emerald-500' : 'bg-slate-300'" aria-hidden="true" />
+                    {{ channel.is_active ? '启用' : '停用' }}
+                  </span>
+                  <span v-if="channel.last_test_status" class="text-[11px]" :class="channel.last_test_status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">
+                    {{ channel.last_test_status === 'SUCCESS' ? '测试成功' : '测试失败' }}
+                  </span>
+                </span>
+                <span v-if="channel.last_error" class="mt-1.5 block truncate text-[11px] text-rose-500" :title="channel.last_error">{{ channel.last_error }}</span>
+              </button>
+              <RowActions :items="channelRowActions(channel)" />
             </div>
-            <div class="mt-2 flex justify-end" @click.stop>
-              <ActionMenu :items="channelMenuItems(channel)" />
-            </div>
-            <p v-if="channel.last_error" class="mt-1.5 text-[11px] text-rose-500">{{ channel.last_error }}</p>
-          </div>
+          </article>
         </div>
-        <p v-else class="py-8 text-center text-xs text-slate-400">尚未配置外部通道</p>
-      </div>
+        <EmptyState v-else title="尚未配置外部通道" description="添加 Webhook 或机器人通道后，可在订阅矩阵中为事件开启外部推送。">
+          <button type="button" class="btn-primary btn-xs" @click="resetChannelForm">新建通道</button>
+        </EmptyState>
+      </section>
 
-      <div class="card p-5">
-        <h2 class="panel-title">{{ channelEditingId ? '编辑通道' : '新建通道' }}</h2>
-        <div class="mt-3 space-y-3">
-          <label class="block text-xs text-slate-600">
-            通道类型
-            <select
-              v-model="channelForm.channel_type"
-              class="input mt-1 w-full"
-              :disabled="channelEditingId !== null"
-              @change="channelForm.config = {}"
-            >
-              <option v-for="type in channelTypes" :key="type.channel_type" :value="type.channel_type">{{ type.display_name }}</option>
-            </select>
-          </label>
-          <label class="block text-xs text-slate-600">
-            通道名称
-            <input v-model="channelForm.name" class="input mt-1 w-full" placeholder="我的小助手" />
-          </label>
-          <label class="flex items-center gap-2 text-xs text-slate-600">
-            <input v-model="channelForm.is_active" type="checkbox" /> 启用
-          </label>
-          <div v-for="(schema, key) in schemaProperties" :key="key" class="block text-xs text-slate-600">
-            <template v-if="schema.type === 'boolean'">
-              <label class="flex items-center gap-2">
-                <input v-model="channelForm.config[key]" type="checkbox" />
-                <span>{{ propertyLabel(key, schema) }}</span>
-              </label>
-            </template>
-            <template v-else>
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span>{{ propertyLabel(key, schema) }}<span v-if="schemaRequired.includes(key)" class="text-rose-500"> *</span></span>
-                <TemplateVariableTips
-                  v-if="schema.type === 'object' && channelForm.channel_type === 'WEBHOOK'"
-                  :groups="WEBHOOK_TEMPLATE_GROUPS"
-                  title="Webhook 模板可用变量与表达式"
-                  subtitle="支持 event.*、recipient.*、agent_hint.* 及内置函数/过滤器，点击插入"
-                  insertable
-                  @insert="
-                    channelConfigText[key] =
-                      (channelConfigText[key] ??
-                        (typeof channelForm.config[key] === 'string'
-                          ? (channelForm.config[key] as string)
-                          : JSON.stringify(channelForm.config[key] ?? {}, null, 2))) + $event
-                  "
-                />
-              </div>
-              <textarea
-                v-if="schema.type === 'object'"
-                class="input mt-1 w-full font-mono text-xs"
-                rows="3"
-                :value="channelConfigText[key] ?? (typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2))"
-                @input="channelConfigText[key] = ($event.target as HTMLTextAreaElement).value"
-              ></textarea>
-              <input
-                v-else
-                v-model="channelForm.config[key]"
-                class="input mt-1 w-full"
-                :type="isSecretField(key, schema) ? 'password' : propertyType(schema)"
-                :placeholder="isSecretField(key, schema) ? '留空保持原值，回显 ***' : ''"
-              />
-            </template>
+      <section class="card overflow-hidden">
+        <header class="flex flex-wrap items-start justify-between gap-2 border-b border-line-soft px-5 py-4">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="panel-title">{{ channelEditingId ? '编辑通道' : '新建通道' }}</h2>
+              <span v-if="channelEditingId" class="tag">#{{ channelEditingId }}</span>
+              <span v-else class="tag">配置</span>
+            </div>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">按通道类型填写连接参数，敏感字段留空则保持原值。</p>
           </div>
-          <button type="button" class="btn-primary w-full" :disabled="channelSaving" @click="saveChannel">
-            {{ channelSaving ? '保存中…' : '保存通道' }}
-          </button>
+          <button v-if="channelEditingId" type="button" class="btn btn-xs shrink-0" @click="resetChannelForm">取消编辑</button>
+        </header>
+
+        <div class="space-y-4 px-5 py-4">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="block text-xs font-medium text-slate-600">
+              通道类型
+              <select
+                v-model="channelForm.channel_type"
+                class="input mt-1 w-full"
+                :disabled="channelEditingId !== null"
+                @change="channelForm.config = {}"
+              >
+                <option v-for="type in channelTypes" :key="type.channel_type" :value="type.channel_type">{{ type.display_name }}</option>
+              </select>
+            </label>
+            <label class="block text-xs font-medium text-slate-600">
+              通道名称
+              <input v-model="channelForm.name" class="input mt-1 w-full" placeholder="我的小助手" />
+            </label>
+          </div>
+
+          <label class="flex w-fit cursor-pointer items-center gap-3 rounded-xl border border-line-soft bg-white px-3 py-2 text-xs text-slate-600 transition hover:border-slate-300">
+            <span class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full">
+              <input v-model="channelForm.is_active" type="checkbox" class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" aria-label="启用通道" />
+              <span class="pointer-events-none absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-brand peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40" />
+              <span class="pointer-events-none relative h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition peer-checked:translate-x-[18px]" />
+            </span>
+            启用通道
+          </label>
+
+          <div v-if="Object.keys(schemaProperties).length" class="space-y-3 rounded-xl border border-line-soft bg-canvas/40 p-3.5">
+            <p class="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">连接参数</p>
+            <div v-for="(schema, key) in schemaProperties" :key="key" class="block text-xs text-slate-600">
+              <template v-if="schema.type === 'boolean'">
+                <label class="flex items-center gap-2">
+                  <input v-model="channelForm.config[key]" type="checkbox" class="h-3.5 w-3.5 accent-indigo-600" />
+                  <span>{{ propertyLabel(key, schema) }}</span>
+                </label>
+              </template>
+              <template v-else>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span>{{ propertyLabel(key, schema) }}<span v-if="schemaRequired.includes(key)" class="text-rose-500"> *</span></span>
+                  <TemplateVariableTips
+                    v-if="schema.type === 'object' && channelForm.channel_type === 'WEBHOOK'"
+                    :groups="WEBHOOK_TEMPLATE_GROUPS"
+                    title="Webhook 模板可用变量与表达式"
+                    subtitle="支持 event.*、recipient.*、agent_hint.* 及内置函数/过滤器，点击插入"
+                    insertable
+                    @insert="
+                      channelConfigText[key] =
+                        (channelConfigText[key] ??
+                          (typeof channelForm.config[key] === 'string'
+                            ? (channelForm.config[key] as string)
+                            : JSON.stringify(channelForm.config[key] ?? {}, null, 2))) + $event
+                    "
+                  />
+                </div>
+                <textarea
+                  v-if="schema.type === 'object'"
+                  class="input mt-1 w-full font-mono text-xs"
+                  rows="3"
+                  :value="channelConfigText[key] ?? (typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2))"
+                  @input="channelConfigText[key] = ($event.target as HTMLTextAreaElement).value"
+                ></textarea>
+                <input
+                  v-else
+                  v-model="channelForm.config[key]"
+                  class="input mt-1 w-full"
+                  :type="isSecretField(key, schema) ? 'password' : propertyType(schema)"
+                  :placeholder="isSecretField(key, schema) ? '留空保持原值，回显 ***' : ''"
+                />
+              </template>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-3">
+            <p class="text-[11px] text-slate-500">
+              {{ channelEditingId ? '保存后将立即用于后续投递。' : '保存后可在订阅矩阵中为该通道勾选事件。' }}
+            </p>
+            <button type="button" class="btn-primary" :disabled="channelSaving" @click="saveChannel">
+              {{ channelSaving ? '保存中…' : '保存通道' }}
+            </button>
+          </div>
         </div>
-      </div>
+      </section>
     </div>
 
     <!-- 投递记录 -->
-    <div v-else-if="activeTab === 'deliveries'" class="card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-5 py-3.5">
-        <h2 class="panel-title">外部推送投递记录（共 {{ deliveryTotal }} 条）</h2>
-        <div class="flex gap-2">
-          <button type="button" class="btn btn-xs" :disabled="deliveryPage <= 1" @click="deliveryPage -= 1; loadDeliveries()">上一页</button>
-          <button type="button" class="btn btn-xs" :disabled="deliveryPage * 20 >= deliveryTotal" @click="deliveryPage += 1; loadDeliveries()">下一页</button>
+    <section
+      v-else-if="activeTab === 'deliveries'"
+      id="panel-deliveries"
+      role="tabpanel"
+      aria-labelledby="tab-deliveries"
+      class="card overflow-hidden"
+    >
+      <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line-soft px-5 py-4">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="panel-title">外部推送投递记录</h2>
+            <span class="tag">共 {{ deliveryTotal }} 条</span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">查看外部通道的发送结果、HTTP 状态与重试次数。</p>
         </div>
-      </div>
+        <button type="button" class="btn btn-xs" :disabled="deliveryLoading" @click="loadDeliveries">
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.34 5.66M20 5v6h-6" />
+          </svg>
+          {{ deliveryLoading ? '刷新中…' : '刷新' }}
+        </button>
+      </header>
+
       <div v-if="deliveries.length" class="overflow-x-auto">
-        <table class="table-shell">
+        <table class="table-shell min-w-[820px]">
           <thead>
             <tr>
               <th class="th">事件</th>
-              <th class="th">状态</th>
-              <th class="th">HTTP</th>
-              <th class="th">重试</th>
+              <th class="th w-[92px]">状态</th>
+              <th class="th w-[140px]">通道</th>
+              <th class="th w-[74px]">HTTP</th>
+              <th class="th w-[64px]">重试</th>
               <th class="th">错误信息</th>
-              <th class="th">时间</th>
+              <th class="th w-[150px]">时间</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="item in deliveries" :key="item.id">
-              <td class="td text-xs font-medium text-ink">{{ item.title }}</td>
-              <td class="td text-xs">{{ deliveryStatusLabel(item.status) }}</td>
-              <td class="td font-mono text-xs">{{ item.http_status ?? '—' }}</td>
-              <td class="td text-xs">{{ item.attempts }}</td>
+              <td class="td">
+                <p class="text-xs font-medium text-ink">{{ item.title }}</p>
+                <p class="mt-0.5 text-[11px] text-slate-500">{{ eventDisplayName(item.event_type) }}</p>
+              </td>
+              <td class="td">
+                <span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium" :class="deliveryStatusTone(item.status)">
+                  {{ deliveryStatusLabel(item.status) }}
+                </span>
+              </td>
+              <td class="td max-w-[140px] truncate text-xs text-slate-600" :title="channelName(item.channel_id)">{{ channelName(item.channel_id) }}</td>
+              <td class="td font-mono text-xs" :class="httpTone(item.http_status)">{{ item.http_status ?? '—' }}</td>
+              <td class="td text-xs tabular-nums text-slate-600">{{ item.attempts }}</td>
               <td class="td max-w-xs truncate text-xs text-rose-500" :title="item.error_message ?? ''">{{ item.error_message ?? '—' }}</td>
-              <td class="td whitespace-nowrap text-xs text-slate-500">{{ formatDateTime(item.created_at) }}</td>
+              <td class="td whitespace-nowrap text-xs tabular-nums text-slate-500">{{ formatDateTime(item.created_at) }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p v-else class="py-10 text-center text-xs text-slate-400">暂无外部投递记录</p>
-    </div>
+      <EmptyState v-else title="暂无外部投递记录" description="配置外部通道并开启外部推送后，投递结果会在这里展示。" />
+      <PaginationBar
+        v-if="deliveryTotal > 0"
+        :total="deliveryTotal"
+        :page="deliveryPage"
+        :page-size="deliveryPageSize"
+        unit="次投递"
+        :loading="deliveryLoading"
+        @update:page="onDeliveryPage"
+        @update:page-size="onDeliveryPageSize"
+      />
+    </section>
 
-    <!-- 账号安全与 MCP 令牌 -->
-    <div v-else class="grid gap-4 lg:grid-cols-2">
-      <div class="card p-5">
-        <h2 class="panel-title">修改密码</h2>
-        <div class="mt-3 space-y-3">
-          <input v-model="pwdForm.oldPassword" type="password" class="input w-full" placeholder="原密码" />
-          <input v-model="pwdForm.newPassword" type="password" class="input w-full" placeholder="新密码（至少 8 位）" />
-          <input v-model="pwdForm.confirmPassword" type="password" class="input w-full" placeholder="确认新密码" />
-          <button type="button" class="btn-primary w-full" :disabled="pwdSaving" @click="changePassword">{{ pwdSaving ? '提交中…' : '修改密码' }}</button>
-        </div>
-      </div>
-      <div class="card p-5">
-        <h2 class="panel-title">个人 MCP 令牌</h2>
-        <p class="mt-1 text-xs leading-relaxed text-slate-500">
-          签发个人或项目级安全令牌，供外部 AI 编程助手与自动化脚本接入平台能力。
-        </p>
-        <button type="button" class="btn-primary btn-xs mt-3" @click="tokensOpen = true">管理我的 MCP 令牌</button>
-        <dl class="mt-5 space-y-2 border-t border-line-soft pt-4 text-xs">
-          <div class="flex justify-between"><dt class="text-slate-500">当前账号</dt><dd class="font-medium text-ink">{{ auth.username }}</dd></div>
-          <div class="flex justify-between"><dt class="text-slate-500">角色</dt><dd class="font-medium text-ink">{{ auth.roles.join('、') || '—' }}</dd></div>
-          <div class="flex justify-between"><dt class="text-slate-500">通知权限</dt><dd class="font-medium text-ink">{{ auth.can('notification:read') ? '已授权' : '待授权' }}</dd></div>
+    <!-- 账号安全 -->
+    <div
+      v-else-if="activeTab === 'security'"
+      id="panel-security"
+      role="tabpanel"
+      aria-labelledby="tab-security"
+      class="grid items-start gap-4 min-[900px]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
+    >
+      <section class="card overflow-hidden">
+        <header class="border-b border-line-soft px-5 py-4">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="panel-title">修改密码</h2>
+            <span class="tag">账号安全</span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">
+            修改成功后当前会话会自动刷新，其他已登录会话需要使用新密码重新登录。
+          </p>
+        </header>
+        <form class="space-y-4 px-5 py-4" @submit.prevent="changePassword">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div class="sm:col-span-2">
+              <label for="pwd-current" class="label">原密码</label>
+              <input
+                id="pwd-current"
+                v-model="pwdForm.oldPassword"
+                :type="pwdVisible ? 'text' : 'password'"
+                class="input w-full"
+                autocomplete="current-password"
+                placeholder="请输入当前密码"
+              />
+            </div>
+            <div>
+              <label for="pwd-new" class="label">新密码</label>
+              <input
+                id="pwd-new"
+                v-model="pwdForm.newPassword"
+                :type="pwdVisible ? 'text' : 'password'"
+                class="input w-full"
+                autocomplete="new-password"
+                placeholder="至少 8 位"
+                :aria-invalid="pwdTooShort || undefined"
+                aria-describedby="pwd-rule"
+              />
+            </div>
+            <div>
+              <label for="pwd-confirm" class="label">确认新密码</label>
+              <input
+                id="pwd-confirm"
+                v-model="pwdForm.confirmPassword"
+                :type="pwdVisible ? 'text' : 'password'"
+                class="input w-full"
+                autocomplete="new-password"
+                placeholder="再次输入新密码"
+                :aria-invalid="pwdMismatch || undefined"
+                aria-describedby="pwd-rule"
+              />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button type="button" class="btn btn-xs" :aria-pressed="pwdVisible" @click="pwdVisible = !pwdVisible">
+              {{ pwdVisible ? '隐藏密码' : '显示密码' }}
+            </button>
+            <button type="submit" class="btn-primary" :disabled="pwdSaving">
+              {{ pwdSaving ? '提交中…' : '修改密码' }}
+            </button>
+          </div>
+          <p id="pwd-rule" class="text-[11px] leading-relaxed" :class="pwdTooShort || pwdMismatch ? 'text-rose-600' : 'text-slate-500'">
+            <template v-if="pwdTooShort">新密码长度至少为 8 位；</template>
+            <template v-else-if="pwdMismatch">两次输入的新密码不一致；</template>
+            建议混合大小写字母、数字与符号，且不要与其他平台共用。
+          </p>
+        </form>
+      </section>
+
+      <section class="card overflow-hidden">
+        <header class="border-b border-line-soft px-5 py-4">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="panel-title">账号信息</h2>
+            <span class="tag">只读</span>
+          </div>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">当前登录账号与权限概览。</p>
+        </header>
+        <dl class="divide-y divide-line-soft text-xs">
+          <div class="flex items-center justify-between gap-3 px-5 py-3">
+            <dt class="text-slate-500">当前账号</dt>
+            <dd class="truncate font-mono font-medium text-ink">{{ auth.username }}</dd>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-5 py-3">
+            <dt class="text-slate-500">显示名称</dt>
+            <dd class="truncate font-medium text-ink">{{ auth.displayName }}</dd>
+          </div>
+          <div class="flex items-start justify-between gap-3 px-5 py-3">
+            <dt class="shrink-0 text-slate-500">角色</dt>
+            <dd class="flex flex-wrap justify-end gap-1">
+              <span v-for="role in auth.roles" :key="role" class="tag">{{ role }}</span>
+              <span v-if="!auth.roles.length" class="text-slate-400">—</span>
+            </dd>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-5 py-3">
+            <dt class="text-slate-500">通知权限</dt>
+            <dd>
+              <span
+                class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                :class="auth.can('notification:read') ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-amber-200 bg-amber-50 text-amber-700'"
+              >
+                <span class="h-1.5 w-1.5 rounded-full" :class="auth.can('notification:read') ? 'bg-emerald-500' : 'bg-amber-500'" aria-hidden="true" />
+                {{ auth.can('notification:read') ? '已授权' : '待授权' }}
+              </span>
+            </dd>
+          </div>
         </dl>
+      </section>
+    </div>
+
+    <!-- MCP 令牌 -->
+    <div
+      v-else
+      id="panel-tokens"
+      role="tabpanel"
+      aria-labelledby="tab-tokens"
+      class="grid items-start gap-4 min-[1160px]:grid-cols-[minmax(0,1fr)_340px]"
+    >
+      <section class="card overflow-hidden">
+        <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line-soft px-5 py-4">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="panel-title">我的 MCP 令牌</h2>
+              <span class="tag">个人主权</span>
+            </div>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">
+              已签发令牌仅显示前缀；点击「创建 MCP」签发个人或项目级令牌，供外部 AI 编程助手与自动化脚本接入。
+            </p>
+          </div>
+          <button type="button" class="btn-primary btn-xs shrink-0" @click="tokenCreateOpen = true">
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            创建 MCP
+          </button>
+        </header>
+        <div class="px-5 py-4">
+          <McpTokenList ref="tokenListRef" />
+        </div>
+      </section>
+
+      <div class="grid gap-4 sm:grid-cols-2 min-[1160px]:grid-cols-1">
+        <section class="card overflow-hidden">
+          <header class="border-b border-line-soft px-5 py-4">
+            <h2 class="panel-title">接入地址</h2>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">在 AI 编程助手的 MCP 配置中填入该地址。</p>
+          </header>
+          <div class="px-5 py-4">
+            <code class="block break-all rounded-xl border border-line bg-canvas px-3 py-2.5 font-mono text-[11px] leading-relaxed text-ink">{{ mcpEndpoint }}</code>
+            <button type="button" class="btn btn-xs mt-2.5" @click="copyEndpoint">
+              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2" />
+                <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+              </svg>
+              复制地址
+            </button>
+          </div>
+        </section>
+
+        <section class="card overflow-hidden">
+          <header class="border-b border-line-soft px-5 py-4">
+            <h2 class="panel-title">使用提示</h2>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">降低令牌泄露与越权风险。</p>
+          </header>
+          <ul class="space-y-2.5 px-5 py-4 text-xs leading-relaxed text-slate-600">
+            <li class="flex gap-2">
+              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
+              令牌仅在创建时完整展示一次，请妥善保管。
+            </li>
+            <li class="flex gap-2">
+              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
+              建议按用途拆分为多个令牌，便于随时单独吊销。
+            </li>
+            <li class="flex gap-2">
+              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
+              项目级令牌只能访问被授权项目的接口能力。
+            </li>
+            <li class="flex gap-2">
+              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
+              怀疑泄露时请立即吊销并重新签发。
+            </li>
+          </ul>
+        </section>
       </div>
     </div>
 
-    <MyMcpTokensModal :open="tokensOpen" @close="tokensOpen = false" />
+    <MyMcpTokensModal :open="tokenCreateOpen" mode="create" @close="closeTokenCreate" />
   </section>
 </template>
