@@ -73,7 +73,13 @@ const scopeCount = computed(() =>
 
 const filteredCases = computed(() =>
   cases.value.filter((item) =>
-    matchesAnyKeyword(caseKeyword.value, [item.code, item.name, ...(item.tags ?? [])]),
+    matchesAnyKeyword(caseKeyword.value, [
+      item.code,
+      item.name,
+      item.description,
+      item.owner,
+      ...(item.tags ?? []),
+    ]),
   ),
 )
 
@@ -440,7 +446,7 @@ watch(
             </span>
           </label>
           <template v-if="form.case_scope === 'SELECTED'">
-            <input v-model="caseKeyword" class="input !py-1.5 text-xs" placeholder="搜索编号 / 名称 / 标签（分号分隔多词）" />
+            <input v-model="caseKeyword" class="input !py-1.5 text-xs" placeholder="搜索编号 / 名称 / 描述 / 标签 / 责任人（分号分隔多词）" />
             <div class="flex gap-2">
               <button class="btn-ghost btn-xs" @click="selectAllFiltered">
                 全选筛选结果（{{ filteredActiveCount }}）

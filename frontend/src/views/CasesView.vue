@@ -44,7 +44,6 @@ import { useDebugStore } from '../stores/debug'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import SelectButton from '../components/SelectButton.vue'
-import UserSearchSelect from '../components/UserSearchSelect.vue'
 import { usePermissions } from '../composables/usePermissions'
 import { useConfirm } from '../composables/useConfirm'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
@@ -1080,17 +1079,7 @@ onMounted(() => {
         <input
           v-model="keyword"
           class="input"
-          placeholder="搜索编号 / 名称 / 描述 / 标签 / 负责人（分号分隔多词）"
-          @keyup.enter="applyFilters"
-        />
-      </div>
-      <div class="w-40">
-        <label class="label">责任人</label>
-        <UserSearchSelect
-          v-model="owner"
-          placeholder="搜索姓名 / 用户名"
-          @select="applyFilters"
-          @clear="applyFilters"
+          placeholder="搜索编号 / 名称 / 描述 / 标签 / 责任人（分号分隔多词）"
           @keyup.enter="applyFilters"
         />
       </div>

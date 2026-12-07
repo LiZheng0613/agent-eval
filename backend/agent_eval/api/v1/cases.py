@@ -485,7 +485,7 @@ async def list_cases(
         default=None, description="用例负责人模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
     ),
     keyword: str | None = Query(
-        default=None, description="搜索编号 / 名称 / 描述 / 标签 / 负责人（支持分号分隔多个关键词）"
+        default=None, description="搜索编号 / 名称 / 描述 / 标签 / 责任人（支持分号分隔多个关键词）"
     ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
@@ -605,7 +605,7 @@ async def export_cases(
         default=None, description="用例负责人模糊筛选（大小写不敏感，支持分号分隔多个关键词）"
     ),
     keyword: str | None = Query(
-        default=None, description="搜索编号 / 名称 / 描述 / 标签 / 负责人（支持分号分隔多个关键词）"
+        default=None, description="搜索编号 / 名称 / 描述 / 标签 / 责任人（支持分号分隔多个关键词）"
     ),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
     db: AsyncSession = Depends(get_db),

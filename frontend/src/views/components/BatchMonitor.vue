@@ -1095,7 +1095,7 @@ onBeforeUnmount(clearFilterTimer)
                 v-model="filterKeyword"
                 class="input !py-1.5 !pl-9 text-xs"
                 type="search"
-                placeholder="搜索编号 / 名称 / 描述 / 标签 / 负责人（分号分隔多词）"
+                placeholder="搜索编号 / 名称 / 描述 / 标签 / 责任人（分号分隔多词）"
                 @input="scheduleFilters"
                 @keyup.enter="emitFilters"
               />
