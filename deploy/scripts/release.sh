@@ -88,6 +88,14 @@ set -a
 source "${ENV_FILE}"
 set +a
 
+# Demo 叠加层显式使用 APP_ENV=dev；蓝绿容器由 docker run 独立启动，不经过
+# compose 的 environment 合并，必须与叠加层保持一致，否则演示环境会误触发
+# 生产环境的弱口令/密钥校验而启动失败。
+RUNTIME_APP_ENV="${APP_ENV:-prod}"
+if [[ "${DEMO_MODE}" == "true" ]]; then
+    RUNTIME_APP_ENV="dev"
+fi
+
 if [[ -n "${TARGET_VERSION}" ]]; then
     export APP_VERSION="${TARGET_VERSION}"
 fi
@@ -359,7 +367,7 @@ run_api_container() {
         --restart unless-stopped \
         --network "${network}" \
         --env-file "${ENV_FILE}" \
-        -e APP_ENV="${APP_ENV:-prod}" \
+        -e APP_ENV="${RUNTIME_APP_ENV}" \
         -e APP_ROLE=api \
         -e INLINE_WORKER_ENABLED=false \
         -e APP_VERSION="${tag}" \
@@ -393,7 +401,7 @@ run_worker_container() {
         --restart on-failure \
         --network "${network}" \
         --env-file "${ENV_FILE}" \
-        -e APP_ENV="${APP_ENV:-prod}" \
+        -e APP_ENV="${RUNTIME_APP_ENV}" \
         -e APP_ROLE=worker \
         -e WORKER_ID="${container}" \
         -e WORKER_STAGE_FILTER="${stage}" \
