@@ -108,7 +108,11 @@ def in_quiet_hours(config: dict[str, Any] | None, *, now: datetime | None = None
 
 
 def quiet_hours_end(config: dict[str, Any] | None, *, now: datetime | None = None) -> datetime | None:
-    """AUDIT-028：当前处于免打扰时段时，返回免打扰结束的时刻；否则返回 ``None``。"""
+    """AUDIT-028：当前处于免打扰时段时，返回免打扰结束的时刻；否则返回 ``None``。
+
+    P2 修复：支持 ``end="24:00"``（等价于次日 00:00），避免 ``replace(hour=24)`` 抛
+    ``ValueError`` 让外部推送在免打扰时段后永久卡住；非法结束时间按「不启用」处理。
+    """
     if not in_quiet_hours(config, now=now):
         return None
     cfg = _as_dict(config)
@@ -117,6 +121,11 @@ def quiet_hours_end(config: dict[str, Any] | None, *, now: datetime | None = Non
     except (TypeError, ValueError):
         return None
     current = now or datetime.now()
+    if end_h == 24 and end_m == 0:
+        midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        return midnight + timedelta(days=1)
+    if not (0 <= end_h <= 23 and 0 <= end_m <= 59):
+        return None
     end_today = current.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
     # 跨天窗口（如 22:00→08:00）：当前时刻已过今日结束点则结束点在明日
     return end_today if end_today > current else end_today + timedelta(days=1)

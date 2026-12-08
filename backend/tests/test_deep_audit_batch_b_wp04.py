@@ -258,6 +258,21 @@ def test_audit028_quiet_hours_end_returns_boundary() -> None:
     assert quiet_hours_end(config, now=dt(2026, 12, 8, 12, 0)) is None
 
 
+def test_quiet_hours_end_supports_24h_and_rejects_invalid_end() -> None:
+    """P2 修复：end=24:00 归一化为次日 00:00，非法小时数不得抛 ValueError。"""
+    from datetime import datetime as dt
+
+    assert quiet_hours_end(
+        {"start": "22:00", "end": "24:00"}, now=dt(2026, 12, 8, 23, 0)
+    ) == dt(2026, 12, 9, 0, 0)
+    assert quiet_hours_end(
+        {"start": "00:00", "end": "24:00"}, now=dt(2026, 12, 8, 12, 0)
+    ) == dt(2026, 12, 9, 0, 0)
+    assert quiet_hours_end(
+        {"start": "22:00", "end": "24:30"}, now=dt(2026, 12, 8, 23, 0)
+    ) is None
+
+
 async def test_audit028_update_preferences_kills_pending_external_deliveries(client) -> None:
     """关闭 external_push_enabled 时同事务把 PENDING/FAILED 的 EXTERNAL 投递置 DEAD。"""
     if not await _db_ready():

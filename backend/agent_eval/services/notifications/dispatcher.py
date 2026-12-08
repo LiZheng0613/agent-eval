@@ -554,6 +554,8 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
             return False
         # AUDIT-028：发送 / 重试前复验「外部通道推送总开关」与免打扰——这两项只在事件
         # 展开那一刻判定过，之后进入 Outbox 的 FAILED 重试不再受约束。
+        # P2 修复：用户偏好与渠道配置可能各自配置免打扰，必须取两者中较晚的结束时间，
+        # 否则先用前者 `or` 短路会把仍处于渠道免打扰期的消息提前发出。
         preference = await db.get(NotificationPreference, int(delivery.user_id))
         if preference is not None and not bool(preference.external_push_enabled):
             delivery.status = "DEAD"
@@ -561,9 +563,17 @@ async def _process_external(delivery_id: int, client: httpx.AsyncClient) -> bool
             delivery.next_retry_at = None
             await db.commit()
             return False
-        quiet_until = quiet_hours_end(
-            _as_dict(preference.quiet_hours) or None if preference is not None else None
-        ) or quiet_hours_end(_as_dict(channel.quiet_hours) or None)
+        quiet_candidates = [
+            quiet_hours_end(
+                _as_dict(preference.quiet_hours) or None
+                if preference is not None
+                else None
+            ),
+            quiet_hours_end(_as_dict(channel.quiet_hours) or None),
+        ]
+        quiet_until = max(
+            (item for item in quiet_candidates if item is not None), default=None
+        )
         if quiet_until is not None:
             # 免打扰期间不外发：顺延到免打扰结束后重试，且不消耗重试次数
             delivery.status = "PENDING"
