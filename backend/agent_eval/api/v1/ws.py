@@ -570,24 +570,32 @@ async def _notification_initial_frames(
         return frames, unread
 
 
-async def _notification_ack(user_id: int, delivery_id: int) -> int:
+async def _notification_ack(
+    user_id: int, delivery_id: int, *, project_id: int | None = None
+) -> int:
     async with open_bypass_session() as db:
         # AUDIT-029：外部 Agent 按 WS 帧上行 ack 时传入的是 WEBSOCKET 投递行 id，
         # 已读语义只认 INBOX 行——按同 (event_id, user_id) 映射后再标记，unread_count 才会递减。
-        row = await resolve_inbox_delivery(db, user_id, delivery_id)
+        # AUDIT-058：PROJECT PAT 只能 ack 本项目事件对应的投递行。
+        row = await resolve_inbox_delivery(
+            db, user_id, delivery_id, project_id=project_id
+        )
         if row is not None and row.read_at is None:
             row.read_at = datetime.now()
             await db.commit()
-        return int(
-            await db.scalar(
-                select(func.count(NotificationDelivery.id)).where(
-                    NotificationDelivery.user_id == user_id,
-                    NotificationDelivery.delivery_kind == "INBOX",
-                    NotificationDelivery.read_at.is_(None),
-                )
+        conditions = [
+            NotificationDelivery.user_id == user_id,
+            NotificationDelivery.delivery_kind == "INBOX",
+            NotificationDelivery.read_at.is_(None),
+        ]
+        stmt = select(func.count(NotificationDelivery.id))
+        if project_id is not None:
+            stmt = stmt.join(
+                NotificationEvent,
+                NotificationEvent.id == NotificationDelivery.event_id,
             )
-            or 0
-        )
+            conditions.append(NotificationEvent.project_id == int(project_id))
+        return int(await db.scalar(stmt.where(*conditions)) or 0)
 
 
 async def _revalidate_notification_ws(
@@ -603,6 +611,28 @@ async def _revalidate_notification_ws(
         fresh = await resolve_token_user(payload)
         return _notification_permitted(fresh)
     except Exception:
+        return False
+
+
+def _notification_frame_allowed(event: Any, locked_project_id: int | None) -> bool:
+    """AUDIT-058：PROJECT PAT 只能收到本项目事件的实时帧。
+
+    ``notification.created`` 帧的 ``data.project_id`` 必须与令牌锁定项目一致；
+    非创建类帧（如自身 ack 触发的 ``notification.read``）不含跨项目载荷，直接放行。
+    """
+    if locked_project_id is None:
+        return True
+    if not isinstance(event, dict):
+        return False
+    if str(event.get("type") or "") != "notification.created":
+        return True
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return False
+    project_id = data.get("project_id")
+    try:
+        return project_id is not None and int(project_id) == int(locked_project_id)
+    except (TypeError, ValueError):
         return False
 
 
@@ -623,15 +653,14 @@ async def notification_socket(
         return
 
     queue = await event_bus.subscribe_notifications(user.id)
+    locked_project_id = (
+        int(user.project_id) if user.is_pat and user.project_id is not None else None
+    )
     try:
         frames, unread = await _notification_initial_frames(
             user.id,
             since_id,
-            project_id=(
-                int(user.project_id)
-                if user.is_pat and user.project_id is not None
-                else None
-            ),
+            project_id=locked_project_id,
         )
         await websocket.accept()
         await websocket.send_json(
@@ -689,7 +718,11 @@ async def notification_socket(
                     elif frame_type == "ack":
                         delivery_id = message.get("delivery_id")
                         if isinstance(delivery_id, int):
-                            unread_count = await _notification_ack(user.id, delivery_id)
+                            unread_count = await _notification_ack(
+                                user.id,
+                                delivery_id,
+                                project_id=locked_project_id,
+                            )
                             await event_bus.publish_notification(
                                 user.id,
                                 {
@@ -707,7 +740,9 @@ async def notification_socket(
 
                 if get_event in done:
                     event = get_event.result()
-                    if await _notification_ws_enabled(user.id):
+                    if await _notification_ws_enabled(
+                        user.id
+                    ) and _notification_frame_allowed(event, locked_project_id):
                         await websocket.send_json(event)
                 else:
                     get_event.cancel()

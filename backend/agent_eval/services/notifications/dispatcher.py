@@ -157,31 +157,45 @@ async def inbox_delivery_ids(
 
 
 async def resolve_inbox_delivery(
-    db: AsyncSession, user_id: int, delivery_id: int
+    db: AsyncSession,
+    user_id: int,
+    delivery_id: int,
+    *,
+    project_id: int | None = None,
 ) -> NotificationDelivery | None:
     """把 WS ack / REST mark_read 传入的投递 id 映射到本人的 INBOX 行。
 
     AUDIT-029：传入的可能是 WEBSOCKET 投递行（WS 帧里的 ``delivery_id``），
     已读语义只认 INBOX 行——按同一 ``(event_id, user_id)`` 解析后再标记，
     确保 ``unread_count`` 真实递减；传入 INBOX id 时原样返回。
+
+    AUDIT-058：锁定单项目的 PROJECT PAT 传入 ``project_id`` 时，投递行与
+    INBOX 映射行都必须属于该项目的事件，防止跨项目 ack / 标记已读。
     """
-    row = await db.scalar(
-        select(NotificationDelivery).where(
-            NotificationDelivery.id == int(delivery_id),
-            NotificationDelivery.user_id == int(user_id),
-        )
-    )
+    conditions = [
+        NotificationDelivery.id == int(delivery_id),
+        NotificationDelivery.user_id == int(user_id),
+    ]
+    stmt = select(NotificationDelivery).where(*conditions)
+    if project_id is not None:
+        stmt = stmt.join(
+            NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
+        ).where(NotificationEvent.project_id == int(project_id))
+    row = await db.scalar(stmt)
     if row is None:
         return None
     if row.delivery_kind == "INBOX":
         return row
-    return await db.scalar(
-        select(NotificationDelivery).where(
-            NotificationDelivery.delivery_kind == "INBOX",
-            NotificationDelivery.event_id == int(row.event_id),
-            NotificationDelivery.user_id == int(user_id),
-        )
+    inbox_stmt = select(NotificationDelivery).where(
+        NotificationDelivery.delivery_kind == "INBOX",
+        NotificationDelivery.event_id == int(row.event_id),
+        NotificationDelivery.user_id == int(user_id),
     )
+    if project_id is not None:
+        inbox_stmt = inbox_stmt.join(
+            NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id
+        ).where(NotificationEvent.project_id == int(project_id))
+    return await db.scalar(inbox_stmt)
 
 
 def recipient_config(config_json: dict[str, Any] | None) -> dict[str, Any]:

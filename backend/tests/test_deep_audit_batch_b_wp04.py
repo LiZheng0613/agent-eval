@@ -953,6 +953,99 @@ def test_audit058_pat_project_filter_for_project_locked_tokens() -> None:
     assert _pat_project_filter(human) == []
 
 
+async def test_audit058_project_pat_cannot_mark_or_ack_other_project_notifications() -> None:
+    """P2 修复：PROJECT PAT 的 mark_read / read-all / WS ack 都只能作用于本项目事件。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    from fastapi import HTTPException
+
+    from agent_eval.api.v1.notifications import mark_all_read, mark_read
+    from agent_eval.api.v1.ws import _notification_ack
+    from agent_eval.models.workspace import Project
+
+    async with open_bypass_session() as db:
+        project_a = await _project(db)
+        project_b = (
+            await db.execute(
+                select(Project).where(Project.id != project_a.id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if project_b is None:
+            pytest.skip("需要至少两个项目")
+        user = await _make_user(db)
+        events = []
+        deliveries = {}
+        for label, project in (("a", project_a), ("b", project_b)):
+            event = NotificationEvent(
+                event_uid=f"evt_{uuid.uuid4().hex}",
+                event_type="task.completed",
+                category="TASK",
+                level="success",
+                project_id=project.id,
+                title=label,
+                message=label,
+                agent_hint_json={},
+                dispatch_status="DISPATCHED",
+            )
+            db.add(event)
+            await db.flush()
+            inbox = NotificationDelivery(
+                event_id=event.id,
+                user_id=user.id,
+                delivery_kind="INBOX",
+                status="SENT",
+            )
+            db.add(inbox)
+            await db.flush()
+            events.append(event)
+            deliveries[label] = inbox
+        await db.commit()
+        user_id = int(user.id)
+        project_a_id = int(project_a.id)
+        event_ids = [int(event.id) for event in events]
+        inbox_a = int(deliveries["a"].id)
+        inbox_b = int(deliveries["b"].id)
+
+    pat = CurrentUser(
+        id=user_id,
+        username="project-pat",
+        display_name="project-pat",
+        roles=frozenset(),
+        permissions=frozenset({"notification:read"}),
+        is_admin=False,
+        project_id=project_a_id,
+        is_pat=True,
+    )
+    try:
+        async with open_bypass_session() as db:
+            # 跨项目 mark_read：按 404 处理，且不能把 B 标记为已读
+            with pytest.raises(HTTPException) as exc:
+                await mark_read(inbox_b, db, pat)  # type: ignore[arg-type]
+            assert exc.value.status_code == 404
+            result = await mark_read(inbox_a, db, pat)  # type: ignore[arg-type]
+            assert result["unread_count"] == 0
+
+        # 跨项目 WS ack：不标记 B，且 unread_count 只统计本项目
+        remaining = await _notification_ack(
+            user_id, inbox_b, project_id=project_a_id
+        )
+        assert remaining == 0
+        async with open_bypass_session() as db:
+            row_b = await db.get(NotificationDelivery, inbox_b)
+            assert row_b is not None and row_b.read_at is None
+
+        # read-all 只能清空本项目未读，B 仍保持未读
+        async with open_bypass_session() as db:
+            await mark_all_read(db, pat)  # type: ignore[arg-type]
+        async with open_bypass_session() as db:
+            row_b = await db.get(NotificationDelivery, inbox_b)
+            assert row_b is not None and row_b.read_at is None
+            row_a = await db.get(NotificationDelivery, inbox_a)
+            assert row_a is not None and row_a.read_at is not None
+    finally:
+        await _cleanup_notification_user([user_id], event_ids)
+
+
 # --------------------------------------------------------------------------- #
 # AUDIT-046 / 049 / 050 / 051
 # --------------------------------------------------------------------------- #

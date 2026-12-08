@@ -369,6 +369,13 @@ def _delivery_out(
     )
 
 
+def _pat_locked_project_id(user: CurrentUser) -> int | None:
+    """AUDIT-058：锁定单项目的 PROJECT PAT 的项目 id；其他身份返回 ``None``。"""
+    if user.is_pat and user.project_id is not None:
+        return int(user.project_id)
+    return None
+
+
 def _pat_project_filter(user: CurrentUser) -> list[Any]:
     """AUDIT-058：锁定单项目的 PROJECT PAT 只能读取本项目内的个人通知。
 
@@ -376,8 +383,9 @@ def _pat_project_filter(user: CurrentUser) -> list[Any]:
     对 ``user.is_pat and user.project_id is not None`` 的调用强制追加
     ``NotificationEvent.project_id == user.project_id``，防止跨项目读取通知标题 / payload。
     """
-    if user.is_pat and user.project_id is not None:
-        return [NotificationEvent.project_id == int(user.project_id)]
+    locked = _pat_locked_project_id(user)
+    if locked is not None:
+        return [NotificationEvent.project_id == locked]
     return []
 
 
@@ -459,7 +467,11 @@ async def mark_read(
     user: CurrentUser = Depends(require_notification_read),
 ) -> dict[str, Any]:
     # AUDIT-029：传入的可能是 WS 帧里的 WEBSOCKET 投递行 id，按同事件映射到 INBOX 行再标记。
-    row = await resolve_inbox_delivery(db, user.id, delivery_id)
+    # AUDIT-058：PROJECT PAT 只能标记本项目事件对应的投递行，跨项目 id 一律 404。
+    locked_project_id = _pat_locked_project_id(user)
+    row = await resolve_inbox_delivery(
+        db, user.id, delivery_id, project_id=locked_project_id
+    )
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "通知不存在")
     if row.read_at is None:
@@ -468,9 +480,7 @@ async def mark_read(
     count = await _unread_count(
         db,
         user.id,
-        project_id=int(user.project_id)
-        if user.is_pat and user.project_id is not None
-        else None,
+        project_id=locked_project_id,
     )
     await event_bus.publish_notification(
         user.id,
@@ -487,14 +497,23 @@ async def mark_all_read(
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_notification_read),
 ) -> dict[str, Any]:
-    await db.execute(
-        update(NotificationDelivery)
-        .where(
-            NotificationDelivery.user_id == user.id,
-            NotificationDelivery.delivery_kind == "INBOX",
-            NotificationDelivery.read_at.is_(None),
+    conditions = [
+        NotificationDelivery.user_id == user.id,
+        NotificationDelivery.delivery_kind == "INBOX",
+        NotificationDelivery.read_at.is_(None),
+    ]
+    # AUDIT-058：PROJECT PAT 的 read-all 只能影响本项目事件，不得清空其他项目的未读。
+    locked_project_id = _pat_locked_project_id(user)
+    if locked_project_id is not None:
+        conditions.append(
+            NotificationDelivery.event_id.in_(
+                select(NotificationEvent.id).where(
+                    NotificationEvent.project_id == locked_project_id
+                )
+            )
         )
-        .values(read_at=datetime.now())
+    await db.execute(
+        update(NotificationDelivery).where(*conditions).values(read_at=datetime.now())
     )
     await db.commit()
     await event_bus.publish_notification(
