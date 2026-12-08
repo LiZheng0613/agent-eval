@@ -13,6 +13,7 @@ from agent_eval.api.v1.environments import _encode_mtls
 from agent_eval.api.v1.serializers import env_to_out
 from agent_eval.core.crypto import decrypt_value, encrypt_value
 from agent_eval.core.exceptions import ValidationError as ConfigValidationError
+from agent_eval.core.net_guard import GuardedAsyncTransport
 from agent_eval.models.environment import Environment
 from agent_eval.schemas.environment import MtlsAuthIn
 from agent_eval.services.adapter.target_api import EnvContext, TargetApiAdapter
@@ -201,6 +202,31 @@ def test_adapter_without_mtls_has_no_cert() -> None:
         adapter.close()
 
 
+def test_client_without_mtls_keeps_verify_and_limits_in_transport(monkeypatch) -> None:
+    """P1 修复：verify_ssl=False 与连接上限必须由 GuardedAsyncTransport 持有。"""
+    captured: dict = {}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "agent_eval.services.adapter.target_api.httpx.AsyncClient", FakeAsyncClient
+    )
+    adapter = TargetApiAdapter(_context(verify_ssl=False))
+    try:
+        adapter._client()
+        transport = captured["transport"]
+        assert isinstance(transport, GuardedAsyncTransport)
+        assert "verify" not in captured and "limits" not in captured
+        assert transport._kwargs["verify"] is False
+        assert transport._kwargs["limits"].max_connections == 500
+        assert transport._kwargs["limits"].max_keepalive_connections == 100
+        assert captured["trust_env"] is False
+    finally:
+        adapter.close()
+
+
 def test_client_uses_ssl_context_instead_of_deprecated_cert(monkeypatch) -> None:
     """回归：httpx 0.28 在 verify 为字符串时会忽略 cert，必须走 SSLContext。"""
     captured: dict = {}
@@ -221,7 +247,15 @@ def test_client_uses_ssl_context_instead_of_deprecated_cert(monkeypatch) -> None
     )
     try:
         adapter._client()
+        # P1 修复：AsyncClient 显式 transport 时会忽略 verify / limits，
+        # mTLS SSLContext 与 500 连接上限必须由 GuardedAsyncTransport 持有。
         assert "cert" not in captured
-        assert captured["verify"] is sentinel
+        assert "verify" not in captured
+        assert "limits" not in captured
+        transport = captured["transport"]
+        assert isinstance(transport, GuardedAsyncTransport)
+        assert transport._kwargs["verify"] is sentinel
+        assert transport._kwargs["limits"].max_connections == 500
+        assert transport._kwargs["limits"].max_keepalive_connections == 100
     finally:
         adapter.close()

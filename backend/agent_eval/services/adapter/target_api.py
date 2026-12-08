@@ -344,17 +344,22 @@ class TargetApiAdapter:
             verify = self._build_ssl_context(mtls)
         return httpx.AsyncClient(
             timeout=timeout,
-            verify=verify,
             # P1-01：直接传入底层 CookieJar 引用，避免 httpx.Cookies(Cookies) 复制导致
             # Client 与适配器持有不同 Jar 实例。
             cookies=self._cookies.jar,
-            limits=httpx.Limits(
-                max_connections=500, max_keepalive_connections=100
-            ),
             # P0-04：禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址；
             # AUDIT-010：trust_env=False + GuardedAsyncTransport 把已校验 IP 固定到 TCP 连接
             # （两项均由 safe_client_kwargs 强制，这里显式写出以满足静态门禁扫描）。
-            **safe_client_kwargs(follow_redirects=False, trust_env=False),
+            # P1 修复：verify / limits 必须交给 safe_client_kwargs 内置的传输层，
+            # 否则 AsyncClient 在显式 transport 下会忽略 mTLS SSLContext 与 500 连接上限。
+            **safe_client_kwargs(
+                follow_redirects=False,
+                trust_env=False,
+                verify=verify,
+                limits=httpx.Limits(
+                    max_connections=500, max_keepalive_connections=100
+                ),
+            ),
         )
 
     async def ensure_target_allowed(self) -> None:

@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from agent_eval.core.logging import get_logger
-from agent_eval.core.net_guard import assert_url_allowed
+from agent_eval.core.net_guard import assert_url_allowed, safe_client_kwargs
 from agent_eval.services.capability.executors.base import (
     BaseCapabilityExecutor,
     CapabilityExecutorError,
@@ -448,10 +448,15 @@ class CypherToolExecutor(BaseCapabilityExecutor):
                 base_url=self.base_url,
                 headers=self.headers,
                 timeout=timeout,
-                transport=self.transport,
-                verify=self.verify_ssl,
-                # 禁止自动跟随重定向，避免重定向把请求带到未校验的内网地址
-                follow_redirects=False,
+                # AUDIT-010：注入 transport（ASGI / MockTransport）时保持不变；未注入时
+                # 由 safe_client_kwargs 接入 GuardedAsyncTransport 固定已校验 IP，并强制
+                # trust_env=False 防止代理绕过 SSRF 校验。
+                **safe_client_kwargs(
+                    transport=self.transport,
+                    verify=self.verify_ssl,
+                    follow_redirects=False,
+                    trust_env=False,
+                ),
             ) as client:
                 response = await client.request(method, path, json=json, params=params)
         except httpx.TimeoutException as exc:

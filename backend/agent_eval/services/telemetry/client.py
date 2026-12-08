@@ -14,7 +14,11 @@ import httpx
 
 from agent_eval.core.config import settings
 from agent_eval.core.crypto import decrypt_value
-from agent_eval.core.net_guard import assert_url_allowed, assert_url_syntax
+from agent_eval.core.net_guard import (
+    assert_url_allowed,
+    assert_url_syntax,
+    safe_client_kwargs,
+)
 
 #: 单次底座响应上限（与主适配器同口径，防止恶意/异常载荷拖垮 Worker/Cron）
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
@@ -133,12 +137,20 @@ async def managed_client(
             headers=headers or None,
             auth=basic_auth,
             timeout=timeout,
-            verify=verify,
-            follow_redirects=False,
-            limits=httpx.Limits(
-                max_connections=max(1, int(settings.telemetry_client_max_connections)),
-                max_keepalive_connections=min(
-                    10, max(1, int(settings.telemetry_client_max_connections))
+            # AUDIT-010：与 TargetApiAdapter / Cypher 执行器同口径——禁止跟随重定向、
+            # 忽略代理环境变量，并由 GuardedAsyncTransport 固定已校验 IP。
+            # verify（含 mTLS SSLContext）/ limits 由传输层持有。
+            **safe_client_kwargs(
+                follow_redirects=False,
+                trust_env=False,
+                verify=verify,
+                limits=httpx.Limits(
+                    max_connections=max(
+                        1, int(settings.telemetry_client_max_connections)
+                    ),
+                    max_keepalive_connections=min(
+                        10, max(1, int(settings.telemetry_client_max_connections))
+                    ),
                 ),
             ),
         )

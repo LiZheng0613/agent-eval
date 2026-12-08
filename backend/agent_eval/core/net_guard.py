@@ -421,7 +421,9 @@ def safe_client_kwargs(**overrides: Any) -> dict[str, Any]:
       绕过本地 SSRF 校验；
     * 未显式传入 ``transport=`` 时默认接入 :class:`GuardedAsyncTransport`，把已校验 IP 固定
       用于实际 TCP 连接（DNS IP Pinning）；调用方显式传入的自定义 transport（如测试
-      MockTransport）保持不变。``verify`` / ``cert`` / ``limits`` 会同步透传给内置传输。
+      MockTransport）保持不变。``verify`` / ``cert`` / ``limits`` 会同步透传给内置传输，
+      随后从客户端参数中移除——``httpx.AsyncClient`` 在显式传入 ``transport=`` 时会忽略
+      这些参数（mTLS 的 ``verify`` 上下文与 500 连接上限会被静默丢弃），统一由传输层持有。
     """
     kwargs: dict[str, Any] = {"follow_redirects": False, "trust_env": False}
     kwargs.update(overrides)
@@ -434,6 +436,10 @@ def safe_client_kwargs(**overrides: Any) -> dict[str, Any]:
             cert=kwargs.get("cert"),
             limits=kwargs.get("limits") or httpx.Limits(),
         )
+    # 传输层已持有 verify / cert / limits：客户端再传不会生效，还会掩盖真实配置。
+    kwargs.pop("verify", None)
+    kwargs.pop("cert", None)
+    kwargs.pop("limits", None)
     return kwargs
 
 
