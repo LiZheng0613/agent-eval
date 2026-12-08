@@ -980,6 +980,163 @@ export interface TestCase {
   simulator_template_name: string | null
   judge_template_name: string | null
   environment_name: string | null
+  category_id?: number | null
+  category_path?: string | null
+  custom_fields?: Record<string, unknown>
+  exec_stat?: CaseExecStat | null
+}
+
+export interface CaseExecStat {
+  id?: number | null
+  case_id?: number | null
+  environment_id?: number | null
+  env_scope_key: number
+  last_execution_id?: number | null
+  last_status?: string | null
+  last_pass_flag?: boolean | null
+  last_lucky_pass?: boolean
+  last_finished_at?: string | null
+  last_latency_ms?: number | null
+  last_ttft_ms?: number | null
+  last_operator?: string | null
+  last_task_id?: number | null
+  last_failure_root?: string | null
+  last_gates_json?: Record<string, boolean> | null
+  pass_rate_20?: number | null
+  pass_rate_50?: number | null
+  sample_count_20?: number
+  fail_streak?: number
+  flaky_score?: number | null
+  avg_latency_ms?: number | null
+  coverage_30d?: number
+  trend?: string[] | null
+}
+
+export interface CaseCategory {
+  id: number
+  parent_id: number | null
+  name: string
+  path: string
+  depth: number
+  sort_order: number
+  color: string | null
+  case_count: number
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export type CaseFieldType =
+  | 'TEXT'
+  | 'TEXTAREA'
+  | 'NUMBER'
+  | 'SELECT'
+  | 'MULTI_SELECT'
+  | 'DATE'
+  | 'DATETIME'
+  | 'USER'
+  | 'URL'
+  | 'BOOLEAN'
+
+export interface CaseFieldOption {
+  value: string
+  label: string
+  color?: string | null
+}
+
+export interface CaseFieldDefinition {
+  id: number
+  key: string
+  label: string
+  field_type: CaseFieldType
+  options?: CaseFieldOption[] | null
+  required: boolean
+  default_value?: unknown
+  applies_to: 'ALL' | 'SINGLE' | 'STATIC_MULTI' | 'DYNAMIC_MULTI'
+  show_in_list: boolean
+  sort_order: number
+  is_system: boolean
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface CaseFieldDefinitionPayload {
+  key: string
+  label: string
+  field_type: CaseFieldType
+  options?: CaseFieldOption[] | null
+  required?: boolean
+  default_value?: unknown
+  applies_to?: 'ALL' | 'SINGLE' | 'STATIC_MULTI' | 'DYNAMIC_MULTI'
+  show_in_list?: boolean
+  sort_order?: number | null
+}
+
+export type CaseViewScope = 'PERSONAL' | 'TEAM'
+
+export interface CaseSavedView {
+  id: number
+  owner_user_id: number | null
+  scope: CaseViewScope
+  name: string
+  description: string | null
+  config: Record<string, unknown>
+  created_by: string | null
+  updated_by: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  is_default?: boolean
+}
+
+export interface CaseSavedViewPayload {
+  name: string
+  description?: string | null
+  scope: CaseViewScope
+  config: Record<string, unknown>
+}
+
+export type CaseLayout = 'TABLE' | 'CARD' | 'SPLIT'
+export type CaseDensity = 'COMPACT' | 'COMFORTABLE' | 'LOOSE'
+export type CaseExecStatusFilter = 'PASS' | 'FAIL' | 'FLAKY' | 'NEVER'
+export type CaseSortBy =
+  | 'updated_at'
+  | 'code'
+  | 'priority'
+  | 'exec_status'
+  | 'pass_rate'
+  | 'fail_streak'
+  | 'last_finished_at'
+
+export interface CaseColumnConfig {
+  key: string
+  label: string
+  visible: boolean
+  pinned: boolean
+  system?: boolean
+}
+
+export interface CaseWorkbenchFilters {
+  keyword: string
+  categoryId: number | null
+  includeDescendants: boolean
+  uncategorized: boolean
+  caseTier: string
+  riskLevel: string
+  execEnvId: number | null
+  execStatus: CaseExecStatusFilter | ''
+  luckyPassOnly: boolean
+  customFilters: Record<string, unknown>
+}
+
+export interface CaseWorkbenchConfig {
+  filters: CaseWorkbenchFilters
+  sortBy: CaseSortBy
+  sortDir: 'asc' | 'desc'
+  layout: CaseLayout
+  density: CaseDensity
+  groupBy: string
+  columns: CaseColumnConfig[]
+  sidebarVisible: boolean
+  sidebarWidth: number
 }
 
 export interface CasePayload {
@@ -991,6 +1148,8 @@ export interface CasePayload {
   priority?: string
   tags?: string[]
   environment_id?: number | null
+  category_id?: number | null
+  custom_fields?: Record<string, unknown>
   request_variables?: Record<string, unknown> | null
   query?: string | null
   expected_answer?: string | null

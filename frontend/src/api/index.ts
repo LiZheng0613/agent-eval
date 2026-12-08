@@ -430,6 +430,17 @@ export const api = {
       keyword?: string
       page?: number
       page_size?: number
+      category_id?: number
+      include_descendants?: boolean
+      uncategorized?: boolean
+      case_tier?: string
+      risk_level?: string
+      exec_env_id?: number
+      exec_status?: string
+      lucky_pass_only?: boolean
+      custom_filters?: string
+      sort_by?: string
+      sort_dir?: string
     }, signal?: AbortSignal) => http.get<Page<TestCase>>('/cases', query, signal),
     get: (id: number, signal?: AbortSignal) => http.get<TestCase>(`/cases/${id}`, undefined, signal),
     create: (payload: CasePayload) => http.post<TestCase>('/cases', payload),
