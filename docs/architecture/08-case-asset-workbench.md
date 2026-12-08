@@ -1,7 +1,7 @@
 ---
 doc_id: ARCH-010
 title: 用例资产动态工作台（分类树 / 执行态读模型 / 自定义字段 / 保存视图）
-status: Proposed
+status: Accepted
 version: 1.0.0
 updated: 2026-12-08
 scope: TestCase / CaseCategory / CaseExecutionStat / CaseFieldDefinition / CaseSavedView / MCP / Vue Workbench

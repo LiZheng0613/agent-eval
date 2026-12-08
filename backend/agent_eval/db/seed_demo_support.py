@@ -642,3 +642,169 @@ async def get_or_create_environment(
             )
     await db.flush()
     return env
+
+
+# ---------------------------------------------------------------------- #
+# ARCH-010：用例资产工作台演示数据（分类 / 自定义字段 / 默认视图）
+# ---------------------------------------------------------------------- #
+_WORKBENCH_CATEGORY_MAP: tuple[tuple[str, str, str | None], ...] = (
+    ("账单与费用", "账单", "#4f46e5"),
+    ("账单与费用/契约用例", "契约用例", "#6366f1"),
+    ("套餐与规划", "套餐规划", "#0ea5e9"),
+    ("套餐与规划/契约用例", "契约用例", "#38bdf8"),
+    ("异常与归因", "异常归因", "#f59e0b"),
+    ("异常与归因/契约用例", "契约用例", "#fbbf24"),
+)
+
+
+async def seed_case_workbench_assets(db: AsyncSession, *, project_id: int, operator: str = "system") -> dict[str, int]:
+    """幂等补齐 ARCH-010 演示分类、自定义字段与团队默认视图。"""
+    from agent_eval.models.case_workbench import (
+        CaseCategory,
+        CaseFieldDefinition,
+        CaseSavedView,
+    )
+    from agent_eval.models.test_case import TestCase
+
+    categories: dict[str, CaseCategory] = {}
+    for path, name, color in _WORKBENCH_CATEGORY_MAP:
+        parent_path = path.rsplit("/", 1)[0] if "/" in path else None
+        parent = categories.get(parent_path) if parent_path else None
+        row = (
+            await db.execute(
+                select(CaseCategory).where(
+                    CaseCategory.name == name,
+                    CaseCategory.project_id == int(project_id),
+                    CaseCategory.parent_id.is_(None)
+                    if parent is None
+                    else CaseCategory.parent_id == parent.id,
+                    CaseCategory.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            row = CaseCategory(
+                project_id=int(project_id),
+                parent_id=parent.id if parent is not None else None,
+                name=name,
+                path="",
+                depth=(parent.depth + 1) if parent is not None else 1,
+                sort_order=len(categories) * 10,
+                color=color,
+                created_by=operator,
+                updated_by=operator,
+            )
+            db.add(row)
+            await db.flush()
+            row.path = f"{parent.path if parent is not None else '/'}{row.id}/"
+        categories[path] = row
+
+    fields_spec = (
+        {
+            "key": "business_line",
+            "label": "业务线",
+            "field_type": "SELECT",
+            "options": [
+                {"value": "账单", "label": "账单"},
+                {"value": "套餐规划", "label": "套餐规划"},
+                {"value": "异常归因", "label": "异常归因"},
+            ],
+            "show_in_list": True,
+            "sort_order": 10,
+        },
+        {
+            "key": "launch_batch",
+            "label": "上线批次",
+            "field_type": "TEXT",
+            "options": None,
+            "show_in_list": True,
+            "sort_order": 20,
+        },
+    )
+    for spec in fields_spec:
+        exists = (
+            await db.execute(
+                select(CaseFieldDefinition).where(
+                    CaseFieldDefinition.key == spec["key"],
+                    CaseFieldDefinition.project_id == int(project_id),
+                    CaseFieldDefinition.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if exists is None:
+            db.add(
+                CaseFieldDefinition(
+                    project_id=int(project_id),
+                    **spec,
+                    required=False,
+                    applies_to="ALL",
+                    created_by=operator,
+                    updated_by=operator,
+                )
+            )
+    await db.flush()
+
+    view = (
+        await db.execute(
+            select(CaseSavedView).where(
+                CaseSavedView.scope == "TEAM",
+                CaseSavedView.project_id == int(project_id),
+                CaseSavedView.name == "默认工作台",
+                CaseSavedView.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if view is None:
+        db.add(
+            CaseSavedView(
+                project_id=int(project_id),
+                owner_user_id=None,
+                scope="TEAM",
+                name="默认工作台",
+                description="分类树 + 执行态 + 近 10 次趋势的默认团队视图",
+                config={
+                    "layout": "TABLE",
+                    "density": "COMFORTABLE",
+                    "groupBy": "",
+                    "sortBy": "updated_at",
+                    "sortDir": "desc",
+                    "sidebarVisible": True,
+                    "sidebarWidth": 248,
+                },
+                created_by=operator,
+                updated_by=operator,
+            )
+        )
+
+    cases = list(
+        (
+            await db.execute(select(TestCase).where(TestCase.deleted_at.is_(None), TestCase.project_id == int(project_id)))
+        )
+        .scalars()
+        .all()
+    )
+    updated = 0
+    for case in cases:
+        code = str(case.code or "")
+        if code.startswith("PLAN-"):
+            category = categories.get("套餐与规划")
+            business_line = "套餐规划"
+        elif code.startswith("CAUSE-"):
+            category = categories.get("异常与归因")
+            business_line = "异常归因"
+        else:
+            category = categories.get("账单与费用")
+            business_line = "账单"
+        if category is not None:
+            case.category_id = category.id
+        custom_fields = dict(case.custom_fields or {})
+        custom_fields.setdefault("business_line", business_line)
+        custom_fields.setdefault("launch_batch", "2026-12")
+        case.custom_fields = custom_fields
+        updated += 1
+    await db.flush()
+    return {
+        "categories": len(categories),
+        "fields": len(fields_spec),
+        "cases": updated,
+    }

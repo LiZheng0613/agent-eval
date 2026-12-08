@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent_eval.core.logging import get_logger
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber
+from agent_eval.models.enums import ExecutionSource
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.task import BatchTask
@@ -35,6 +36,9 @@ from agent_eval.models.task_retry import CaseRetryRequest
 from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.user import SysUser
 from agent_eval.models.workspace import AgentDomain, Project
+from agent_eval.services.case_workbench.exec_stats import (
+    refresh_case_execution_stat_scopes,
+)
 
 logger = get_logger(__name__)
 
@@ -765,6 +769,34 @@ async def seed_showcase(
         db, domains=domains, projects=projects, users=users
     )
     tasks = await seed_task_status_matrix(db, projects=projects)
+    # ARCH-010：showcase 可能新增执行记录，末尾幂等回填用例执行态读模型。
+    rows = (
+        await db.execute(
+            select(
+                ExecutionRecord.project_id,
+                ExecutionRecord.case_id,
+                ExecutionRecord.environment_id,
+            )
+            .where(
+                ExecutionRecord.pass_flag.is_not(None),
+                ExecutionRecord.source != ExecutionSource.SANDBOX.value,
+            )
+            .distinct()
+        )
+    ).all()
+    grouped: dict[tuple[int, int], set[int | None]] = {}
+    for project_id, case_id, environment_id in rows:
+        grouped.setdefault((int(project_id), int(case_id)), set()).add(
+            int(environment_id) if environment_id is not None else None
+        )
+    for (project_id, case_id), environment_ids in sorted(grouped.items()):
+        await refresh_case_execution_stat_scopes(
+            db,
+            project_id=project_id,
+            case_id=case_id,
+            environment_ids=environment_ids,
+            commit=False,
+        )
     return {
         "analysis_cases": analysis["cases"],
         "analysis_executions": analysis["executions"],

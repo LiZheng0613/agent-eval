@@ -42,6 +42,9 @@ from agent_eval.models.gold_query import FactResult
 from agent_eval.models.task import BatchTask
 from agent_eval.models.task_retry import CaseRetryRequest
 from agent_eval.models.test_case import TestCase, TestCaseRevision
+from agent_eval.services.case_workbench.exec_stats import (
+    refresh_case_execution_stat_scopes,
+)
 from agent_eval.services.engine.executor import CaseExecutor
 from agent_eval.services.engine.metrics import apply_metrics_to_task, compute_task_metrics
 from agent_eval.services.llm.client import reset_circuit_breakers
@@ -1057,6 +1060,38 @@ async def _update_notification_refs() -> None:
         await db.commit()
 
 
+async def _backfill_case_stats() -> None:
+    """ARCH-010：演示执行历史落库后回填用例执行态读模型。"""
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(
+                    ExecutionRecord.project_id,
+                    ExecutionRecord.case_id,
+                    ExecutionRecord.environment_id,
+                )
+                .where(
+                    ExecutionRecord.pass_flag.is_not(None),
+                    ExecutionRecord.source != ExecutionSource.SANDBOX.value,
+                )
+                .distinct()
+            )
+        ).all()
+        grouped: dict[tuple[int, int], set[int | None]] = {}
+        for project_id, case_id, environment_id in rows:
+            grouped.setdefault((int(project_id), int(case_id)), set()).add(
+                int(environment_id) if environment_id is not None else None
+            )
+        for (project_id, case_id), environment_ids in sorted(grouped.items()):
+            await refresh_case_execution_stat_scopes(
+                db,
+                project_id=project_id,
+                case_id=case_id,
+                environment_ids=environment_ids,
+            )
+        print(f"[case-stat] backfilled cases={len(grouped)}", flush=True)
+
+
 async def main() -> None:
     await _mock_health()
     await _purge_demo_tasks()
@@ -1078,6 +1113,7 @@ async def main() -> None:
             await asyncio.sleep(2)
         print(f"\n[telemetry] backfill processed={processed}", flush=True)
     await _update_notification_refs()
+    await _backfill_case_stats()
     print("演示历史数据写入完成", flush=True)
 
 
