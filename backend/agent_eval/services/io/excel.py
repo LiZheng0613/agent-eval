@@ -239,7 +239,10 @@ def parse_excel(
         first_row = next(row_iter, None)
         if first_row is None:
             raise ValidationError("Excel 内容为空")
-        header = [str(cell).strip() if cell is not None else "" for cell in first_row]
+        header = [
+            _strip_formula_quote(str(cell).strip()) if cell is not None else ""
+            for cell in first_row
+        ]
         label_to_key = {label: key for key, label in columns}
         column_keys = {item[0] for item in columns}
         key_to_index: dict[str, int] = {}

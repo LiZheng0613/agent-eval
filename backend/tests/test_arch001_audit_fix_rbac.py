@@ -200,7 +200,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
             from alembic.script import ScriptDirectory
 
             heads = ScriptDirectory.from_config(cfg).get_heads()
-            assert heads == ["j5e6f7a8b9c0"] and version == heads[0]
+            assert heads == ["l7f8a9b0c1d2"] and version == heads[0]
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -341,7 +341,7 @@ async def test_fix01_real_migration_roundtrip_with_user_and_global_tokens(monkey
                 "WHERE table_name = 'sys_api_token' AND column_name = 'project_id'"
             ).fetchone()[0]
             assert nullable == "YES"
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "j5e6f7a8b9c0"
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "l7f8a9b0c1d2"
     finally:
         with psycopg.connect(admin_db_url.replace("+psycopg", ""), autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{tmp_db}"')

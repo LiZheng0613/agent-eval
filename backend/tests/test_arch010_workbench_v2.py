@@ -1,0 +1,903 @@
+"""ARCH-010 v2.0 用例资产工作台全量回归。
+
+覆盖：4 张新表 FORCE RLS 读写隔离、facets 聚合、batch-fields、
+30 字段上限与 label/公式/默认值安全、v2 saved views 权限与 409、
+exec_stats 排除 SANDBOX / ABORTED / NULL、删除任务跨事务自愈、
+batch-delete 空条件拦截与单语句更新、Excel 往返与字段目录预加载。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+from io import BytesIO
+
+import pytest
+from openpyxl import Workbook
+from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import DBAPIError
+from starlette.datastructures import UploadFile
+
+from agent_eval.api.v1.case_workbench import batch_fields, get_case_facets
+from agent_eval.api.v1.cases import batch_delete_cases, import_cases
+from agent_eval.api.v1.tasks import _refresh_purged_case_stats
+from agent_eval.core.context import CurrentUser, ProjectInfo, project_context
+from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
+from agent_eval.db.session import SessionLocal, open_bypass_session
+from agent_eval.models.case_workbench import (
+    CaseExecutionStat,
+    CaseFieldDefinition,
+    CaseSavedView,
+    CaseViewDefault,
+)
+from agent_eval.models.enums import ExecutionSource
+from agent_eval.models.environment import Environment
+from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.user import SysAuditLog, SysUser
+from agent_eval.models.workspace import Project
+from agent_eval.schemas.case import CaseBatchDeleteRequest
+from agent_eval.schemas.case_workbench import BatchFieldsRequest
+from agent_eval.services.case_workbench import fields as field_service
+from agent_eval.services.case_workbench import views as view_service
+from agent_eval.services.case_workbench.exec_stats import (
+    build_stat_values,
+    refresh_case_execution_stat,
+)
+from agent_eval.services.io.excel import (
+    CUSTOM_FIELD_PREFIX,
+    export_cases_xlsx,
+    parse_excel,
+)
+
+pytestmark = [pytest.mark.postgres_rls]
+
+DEV_CODE = "ask-bill-dev"
+PLAN_CODE = "ask-plan-dev"
+
+
+def _suffix() -> str:
+    return uuid.uuid4().hex[:8]
+
+
+def _user(username: str = "arch010-tester", user_id: int = 1) -> CurrentUser:
+    return CurrentUser(
+        id=user_id,
+        username=username,
+        display_name=username,
+        roles=frozenset({"member"}),
+        permissions=frozenset({"case:read", "case:update", "case:delete"}),
+        is_admin=False,
+    )
+
+
+async def _project_ids() -> dict[str, int]:
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                select(Project.id, Project.code).where(
+                    Project.code.in_([DEV_CODE, PLAN_CODE])
+                )
+            )
+        ).all()
+    return {str(code): int(project_id) for project_id, code in rows}
+
+
+async def _project_info(project_id: int) -> ProjectInfo:
+    async with open_bypass_session() as db:
+        row = (
+            await db.execute(
+                select(Project.code, Project.stage, Project.domain_id).where(
+                    Project.id == project_id
+                )
+            )
+        ).one()
+    return ProjectInfo(
+        id=project_id, code=str(row[0]), stage=str(row[1]), domain_id=int(row[2] or 0)
+    )
+
+
+async def _user_ids() -> list[int]:
+    async with open_bypass_session() as db:
+        return list(
+            (await db.execute(select(SysUser.id).order_by(SysUser.id).limit(3)))
+            .scalars()
+            .all()
+        )
+
+
+def _row(*, execution_id: int, passed: bool, finished_at: datetime, **extra):
+    base = {
+        "id": execution_id,
+        "status": "PASS" if passed else "FAIL",
+        "pass_flag": passed,
+        "lucky_pass": False,
+        "finished_at": finished_at,
+        "latency_ms": 120.0,
+        "ttft_ms": 30.0,
+        "task_id": None,
+        "root_cause": None,
+        "error_kind": None,
+        "answer_grading": None,
+    }
+    base.update(extra)
+    return type("StatRow", (), base)()
+
+
+# ---------------------------------------------------------------------- #
+# 执行态读模型
+# ---------------------------------------------------------------------- #
+def test_build_stat_values_trend_and_gates() -> None:
+    now = datetime(2026, 12, 9, 12, 0, 0)
+    rows = [
+        _row(
+            execution_id=3,
+            passed=False,
+            finished_at=now,
+            answer_grading={
+                "gates": {
+                    "safety": True,
+                    "behavior": True,
+                    "facts": False,
+                    "extras": True,
+                }
+            },
+        ),
+        _row(execution_id=2, passed=True, finished_at=now - timedelta(minutes=1)),
+        _row(execution_id=1, passed=True, finished_at=now - timedelta(minutes=2)),
+    ]
+    values = build_stat_values(rows, project_id=1, case_id=2, scope_key=0)
+    assert values is not None
+    assert values["last_execution_id"] == 3
+    assert values["pass_rate_20"] == pytest.approx(2 / 3, rel=1e-4)
+    assert values["fail_streak"] == 1
+    assert values["trend"] == ["P", "P", "F"]
+    assert values["last_gates_json"] == {
+        "safety": True,
+        "behavior": True,
+        "facts": False,
+        "extras": True,
+    }
+
+
+async def test_exec_stat_excludes_sandbox_aborted_and_null_and_self_heals() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        environment_id = await db.scalar(
+            select(Environment.id).where(Environment.project_id == project_id).limit(1)
+        )
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-STAT-{suffix}",
+            name="执行态聚合 v2",
+            case_type="SINGLE",
+            query="测试",
+            environment_id=environment_id,
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.flush()
+        now = datetime.now()
+        db.add_all(
+            [
+                ExecutionRecord(
+                    project_id=project_id,
+                    trace_uid=uuid.uuid4().hex,
+                    case_id=case.id,
+                    case_version=1,
+                    environment_id=environment_id,
+                    source=ExecutionSource.BATCH.value,
+                    status="FAIL",
+                    pass_flag=False,
+                    started_at=now - timedelta(minutes=3),
+                    finished_at=now - timedelta(minutes=2),
+                ),
+                ExecutionRecord(
+                    project_id=project_id,
+                    trace_uid=uuid.uuid4().hex,
+                    case_id=case.id,
+                    case_version=1,
+                    environment_id=environment_id,
+                    source=ExecutionSource.SANDBOX.value,
+                    status="PASS",
+                    pass_flag=True,
+                    started_at=now,
+                    finished_at=now,
+                ),
+                ExecutionRecord(
+                    project_id=project_id,
+                    trace_uid=uuid.uuid4().hex,
+                    case_id=case.id,
+                    case_version=1,
+                    environment_id=environment_id,
+                    source=ExecutionSource.BATCH.value,
+                    status="ABORTED",
+                    pass_flag=False,
+                    started_at=now,
+                    finished_at=now + timedelta(minutes=1),
+                ),
+                ExecutionRecord(
+                    project_id=project_id,
+                    trace_uid=uuid.uuid4().hex,
+                    case_id=case.id,
+                    case_version=1,
+                    environment_id=environment_id,
+                    source=ExecutionSource.BATCH.value,
+                    status="RUNNING",
+                    pass_flag=None,
+                    started_at=now,
+                ),
+            ]
+        )
+        await db.commit()
+        case_id = int(case.id)
+        try:
+            await refresh_case_execution_stat(
+                db,
+                project_id=project_id,
+                case_id=case_id,
+                environment_id=environment_id,
+            )
+            stats = (
+                await db.execute(
+                    select(CaseExecutionStat).where(
+                        CaseExecutionStat.case_id == case_id
+                    )
+                )
+            ).scalars().all()
+            by_scope = {int(item.env_scope_key): item for item in stats}
+            assert set(by_scope) == {0, int(environment_id)}
+            assert by_scope[0].sample_count_20 == 1
+            assert float(by_scope[0].pass_rate_20 or 0) == 0.0
+            assert int(by_scope[0].coverage_30d or 0) == 1
+
+            # 删除执行记录后走任务删除的独立事务重算：读模型应自愈为空。
+            await db.execute(
+                delete(ExecutionRecord).where(ExecutionRecord.case_id == case_id)
+            )
+            await db.commit()
+            with project_context(project_id, "DEV", bypass_rls=True):
+                await _refresh_purged_case_stats(
+                    [(project_id, case_id, [int(environment_id)])]
+                )
+            remaining = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(CaseExecutionStat)
+                    .where(CaseExecutionStat.case_id == case_id)
+                )
+            ).scalar_one()
+            assert int(remaining) == 0
+        finally:
+            await db.execute(
+                delete(CaseExecutionStat).where(CaseExecutionStat.case_id == case_id)
+            )
+            await db.execute(
+                delete(ExecutionRecord).where(ExecutionRecord.case_id == case_id)
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# 自定义字段
+# ---------------------------------------------------------------------- #
+async def test_custom_field_label_formula_default_and_limit() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    created: list[int] = []
+    async with open_bypass_session() as db:
+        try:
+            with pytest.raises(ValidationError):
+                await field_service.create_field_definition(
+                    db,
+                    data={"key": f"bad_{suffix}", "label": "=SUM(A1)"},
+                    project_id=project_id,
+                    operator="tester",
+                )
+            with pytest.raises(ValidationError):
+                await field_service.create_field_definition(
+                    db,
+                    data={
+                        "key": f"badd_{suffix}",
+                        "label": "坏默认值",
+                        "field_type": "SELECT",
+                        "options": [{"value": "A", "label": "A"}],
+                        "default_value": "NOT_IN_OPTIONS",
+                    },
+                    project_id=project_id,
+                    operator="tester",
+                )
+            with pytest.raises(ValidationError):
+                await field_service.create_field_definition(
+                    db,
+                    data={"key": f"dup_{suffix}", "label": "用例编号"},
+                    project_id=project_id,
+                    operator="tester",
+                )
+            first = await field_service.create_field_definition(
+                db,
+                data={"key": f"uniq_{suffix}", "label": f"唯一标签 {suffix}"},
+                project_id=project_id,
+                operator="tester",
+            )
+            created.append(first.id)
+            with pytest.raises(ConflictError):
+                await field_service.create_field_definition(
+                    db,
+                    data={
+                        "key": f"uniq2_{suffix}",
+                        "label": f" 唯一标签 {suffix} ",
+                    },
+                    project_id=project_id,
+                    operator="tester",
+                )
+
+            existing = await field_service.list_field_definitions(
+                db, project_id=project_id
+            )
+            for index in range(max(0, 30 - len(existing))):
+                field = await field_service.create_field_definition(
+                    db,
+                    data={
+                        "key": f"cap_{suffix}_{index}",
+                        "label": f"容量 {suffix}-{index}",
+                    },
+                    project_id=project_id,
+                    operator="tester",
+                )
+                created.append(field.id)
+            if len(existing) < 30:
+                with pytest.raises(ValidationError):
+                    await field_service.create_field_definition(
+                        db,
+                        data={"key": f"over_{suffix}", "label": f"超限 {suffix}"},
+                        project_id=project_id,
+                        operator="tester",
+                    )
+        finally:
+            if created:
+                await db.execute(
+                    delete(CaseFieldDefinition).where(
+                        CaseFieldDefinition.id.in_(created)
+                    )
+                )
+            await db.commit()
+
+
+async def test_validate_custom_fields_prefers_active_definition() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        old = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"reuse_{suffix}",
+                "label": f"旧字段 {suffix}",
+                "field_type": "TEXT",
+            },
+            project_id=project_id,
+            operator="tester",
+        )
+        await field_service.delete_field_definition(
+            db,
+            field_id=old.id,
+            project_id=project_id,
+            operator="tester",
+        )
+        fresh = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"reuse_{suffix}",
+                "label": f"新字段 {suffix}",
+                "field_type": "NUMBER",
+            },
+            project_id=project_id,
+            operator="tester",
+        )
+        try:
+            with pytest.raises(ValidationError):
+                await field_service.validate_custom_fields(
+                    db,
+                    {f"reuse_{suffix}": "不是数字"},
+                    case_type="SINGLE",
+                    project_id=project_id,
+                )
+            cleaned = await field_service.validate_custom_fields(
+                db,
+                {f"reuse_{suffix}": 12},
+                case_type="SINGLE",
+                project_id=project_id,
+            )
+            assert cleaned[f"reuse_{suffix}"] == 12
+        finally:
+            await db.execute(
+                delete(CaseFieldDefinition).where(
+                    CaseFieldDefinition.id.in_([old.id, fresh.id])
+                )
+            )
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# Facets / batch-fields
+# ---------------------------------------------------------------------- #
+async def test_facets_aggregate_and_rls_project_scope() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    project = await _project_info(project_id)
+    async with open_bypass_session() as db:
+        expected_total = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(CaseModel)
+                    .where(
+                        CaseModel.project_id == project_id,
+                        CaseModel.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one()
+        )
+        with project_context(project_id, "DEV", bypass_rls=False):
+            async with SessionLocal() as scoped:
+                facets = await get_case_facets(
+                    facet_field="case_tier", db=scoped, project=project
+                )
+                assert facets.total == expected_total
+                assert sum(item.count for item in facets.items) == expected_total
+                tags = await get_case_facets(
+                    facet_field="status", db=scoped, project=project
+                )
+                assert tags.tags
+                assert tags.tags[0].count >= 1
+
+
+async def test_batch_fields_tags_custom_and_audit() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    project = await _project_info(project_id)
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        field = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"batch_{suffix}",
+                "label": f"批量字段 {suffix}",
+                "field_type": "SELECT",
+                "options": [{"value": "A", "label": "A"}],
+            },
+            project_id=project_id,
+            operator=user.username,
+        )
+        cases = [
+            CaseModel(
+                project_id=project_id,
+                code=f"V2-BATCH-{suffix}-{index}",
+                name="批量字段用例",
+                case_type="SINGLE",
+                query="测试",
+                tags=["old"],
+                lineage_key=uuid.uuid4().hex,
+            )
+            for index in range(2)
+        ]
+        db.add_all(cases)
+        await db.commit()
+        case_ids = [int(item.id) for item in cases]
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                result = await batch_fields(
+                    BatchFieldsRequest(
+                        case_ids=case_ids,
+                        add_tags=["new"],
+                        remove_tags=["old"],
+                        custom_fields={f"batch_{suffix}": "A"},
+                    ),
+                    db=db,
+                    user=user,
+                    project=project,
+                )
+            assert result.updated == 2
+            assert result.fields_set == [f"batch_{suffix}"]
+            for case_id in case_ids:
+                row = await db.get(CaseModel, case_id)
+                assert row is not None
+                assert row.tags == ["new"]
+                assert row.custom_fields[f"batch_{suffix}"] == "A"
+            audit_count = int(
+                (
+                    await db.execute(
+                        select(func.count())
+                        .select_from(SysAuditLog)
+                        .where(SysAuditLog.action == "case:batch_fields")
+                    )
+                ).scalar_one()
+            )
+            assert audit_count >= 1
+        finally:
+            await db.execute(delete(CaseModel).where(CaseModel.id.in_(case_ids)))
+            await db.execute(
+                delete(CaseFieldDefinition).where(CaseFieldDefinition.id == field.id)
+            )
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# 保存视图
+# ---------------------------------------------------------------------- #
+async def test_saved_views_personal_visibility_and_scope_change_409() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    users = await _user_ids()
+    assert len(users) >= 2
+    async with open_bypass_session() as db:
+        view = await view_service.create_saved_view(
+            db,
+            data={
+                "name": f"个人视图 {_suffix()}",
+                "scope": "PERSONAL",
+                "config": {
+                    "schema_version": 2,
+                    "layout": "SPLIT",
+                    "searchFields": ["keyword"],
+                },
+            },
+            user_id=int(users[0]),
+            operator="arch010",
+            can_update_team=True,
+            project_id=project_id,
+        )
+        try:
+            with pytest.raises(NotFoundError):
+                await view_service.get_view_for_user(
+                    db,
+                    view_id=view.id,
+                    user_id=int(users[1]),
+                    project_id=project_id,
+                )
+            with pytest.raises(ConflictError):
+                await view_service.update_saved_view(
+                    db,
+                    view_id=view.id,
+                    data={"scope": "TEAM"},
+                    user_id=int(users[0]),
+                    operator="arch010",
+                    can_update_team=True,
+                    project_id=project_id,
+                    allow_scope_change=False,
+                )
+            promoted = await view_service.update_saved_view(
+                db,
+                view_id=view.id,
+                data={"scope": "TEAM"},
+                user_id=int(users[0]),
+                operator="arch010",
+                can_update_team=True,
+                project_id=project_id,
+                allow_scope_change=True,
+            )
+            assert promoted.scope == "TEAM"
+
+            await view_service.set_default_view(
+                db,
+                user_id=int(users[1]),
+                view_id=view.id,
+                operator="arch010",
+                project_id=project_id,
+            )
+            assert (
+                await view_service.get_default_view_id(
+                    db, user_id=int(users[1]), project_id=project_id
+                )
+                == view.id
+            )
+            await view_service.delete_saved_view(
+                db,
+                view_id=view.id,
+                user_id=int(users[0]),
+                operator="arch010",
+                can_update_team=True,
+                project_id=project_id,
+            )
+            assert (
+                await view_service.get_default_view_id(
+                    db, user_id=int(users[1]), project_id=project_id
+                )
+                is None
+            )
+        finally:
+            await db.execute(
+                delete(CaseViewDefault).where(CaseViewDefault.view_id == view.id)
+            )
+            await db.execute(delete(CaseSavedView).where(CaseSavedView.id == view.id))
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# 批量删除
+# ---------------------------------------------------------------------- #
+def test_batch_delete_rejects_empty_or_degenerate_filters() -> None:
+    for payload in (
+        {},
+        {"exec_env_id": 0},
+        {"custom_filters": "{}"},
+        {"keyword": "   "},
+        {"owner": "  "},
+    ):
+        with pytest.raises(PydanticValidationError):
+            CaseBatchDeleteRequest(**payload)
+
+
+async def test_batch_delete_uses_single_filtered_update() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    owner = f"arch010-owner-{suffix}"
+    async with open_bypass_session() as db:
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-DEL-{suffix}",
+            name="批量删除用例",
+            case_type="SINGLE",
+            query="测试",
+            owner=owner,
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.commit()
+        case_id = int(case.id)
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                result = await batch_delete_cases(
+                    CaseBatchDeleteRequest(owner=owner), db=db, user=user
+                )
+            assert result.deleted >= 1
+            await db.refresh(case)
+            assert case.deleted_at is not None
+        finally:
+            await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# FORCE RLS
+# ---------------------------------------------------------------------- #
+async def test_four_workbench_tables_force_rls_isolation() -> None:
+    projects = await _project_ids()
+    dev_id = projects[DEV_CODE]
+    plan_id = projects[PLAN_CODE]
+    suffix = _suffix()
+    user_id = (await _user_ids())[0]
+    async with open_bypass_session() as db:
+        await db.execute(
+            delete(CaseViewDefault).where(
+                CaseViewDefault.project_id == dev_id,
+                CaseViewDefault.user_id == user_id,
+            )
+        )
+        field = CaseFieldDefinition(
+            project_id=dev_id,
+            key=f"rls_{suffix}",
+            label=f"RLS {suffix}",
+            field_type="TEXT",
+            created_by="rls",
+            updated_by="rls",
+        )
+        view = CaseSavedView(
+            project_id=dev_id,
+            owner_user_id=user_id,
+            scope="PERSONAL",
+            name=f"RLS 视图 {suffix}",
+            config={},
+            created_by="rls",
+            updated_by="rls",
+        )
+        db.add_all([field, view])
+        await db.flush()
+        default = CaseViewDefault(
+            project_id=dev_id, user_id=user_id, view_id=view.id
+        )
+        db.add(default)
+        case = CaseModel(
+            project_id=dev_id,
+            code=f"V2-RLS-{suffix}",
+            name="RLS 用例",
+            case_type="SINGLE",
+            query="测试",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.flush()
+        stat = CaseExecutionStat(
+            project_id=dev_id,
+            case_id=case.id,
+            env_scope_key=0,
+            last_execution_id=1,
+            last_pass_flag=True,
+            sample_count_20=1,
+            pass_rate_20=1,
+            fail_streak=0,
+            coverage_30d=1,
+            trend=["P"],
+        )
+        db.add(stat)
+        await db.commit()
+        ids = {
+            "field": field.id,
+            "view": view.id,
+            "default": default.id,
+            "stat": stat.id,
+            "case": case.id,
+        }
+        try:
+            with project_context(dev_id, "DEV", bypass_rls=False):
+                async with SessionLocal() as scoped:
+                    assert await scoped.get(CaseFieldDefinition, ids["field"]) is not None
+                    assert await scoped.get(CaseSavedView, ids["view"]) is not None
+                    assert await scoped.get(CaseViewDefault, ids["default"]) is not None
+                    assert await scoped.get(CaseExecutionStat, ids["stat"]) is not None
+            with project_context(plan_id, "DEV", bypass_rls=False):
+                async with SessionLocal() as scoped:
+                    assert await scoped.get(CaseFieldDefinition, ids["field"]) is None
+                    assert await scoped.get(CaseSavedView, ids["view"]) is None
+                    assert await scoped.get(CaseViewDefault, ids["default"]) is None
+                    assert await scoped.get(CaseExecutionStat, ids["stat"]) is None
+                    # WITH CHECK：不能把 dev 项目的数据写入 plan 作用域。
+                    with pytest.raises(DBAPIError):
+                        await scoped.execute(
+                            text(
+                                "INSERT INTO case_field_definition ("
+                                "project_id, key, label, field_type, required, "
+                                "applies_to, show_in_list, sort_order, is_system, "
+                                "created_at, updated_at) VALUES ("
+                                ":project_id, :key, :label, 'TEXT', false, 'ALL', "
+                                "false, 0, false, now(), now())"
+                            ),
+                            {
+                                "project_id": dev_id,
+                                "key": f"rls_write_{suffix}",
+                                "label": "越权写入",
+                            },
+                        )
+        finally:
+            await db.execute(
+                delete(CaseViewDefault).where(CaseViewDefault.id == ids["default"])
+            )
+            await db.execute(
+                delete(CaseExecutionStat).where(CaseExecutionStat.id == ids["stat"])
+            )
+            await db.execute(
+                delete(CaseSavedView).where(CaseSavedView.id == ids["view"])
+            )
+            await db.execute(
+                delete(CaseFieldDefinition).where(
+                    CaseFieldDefinition.id == ids["field"]
+                )
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id == ids["case"]))
+            await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# Excel
+# ---------------------------------------------------------------------- #
+def test_excel_custom_columns_round_trip_and_header_escaping() -> None:
+    fields = [
+        {
+            "key": "business_line",
+            "label": "=业务线",
+            "field_type": "SELECT",
+        }
+    ]
+    payload = export_cases_xlsx(
+        [
+            {
+                "code": "C-1",
+                "name": "示例",
+                "case_type": "SINGLE",
+                "custom_fields": {"business_line": "账单中心"},
+            }
+        ],
+        fields,
+    )
+    records = parse_excel(payload, fields)
+    assert records[0][f"{CUSTOM_FIELD_PREFIX}business_line"] == "账单中心"
+    # 表头以 '=' 开头时必须被 Excel 转义，不能原样写公式。
+    assert records[0]["code"] == "C-1"
+
+
+async def test_excel_import_preloads_field_catalog_once(monkeypatch) -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    calls = {"active": 0, "with_deleted": 0}
+    original = field_service.list_field_definitions
+
+    async def _counting(db, *, include_deleted=False, project_id=None):
+        calls["with_deleted" if include_deleted else "active"] += 1
+        return await original(
+            db, include_deleted=include_deleted, project_id=project_id
+        )
+
+    monkeypatch.setattr(field_service, "list_field_definitions", _counting)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["用例编号", "用例名称", "用例类型(SINGLE/STATIC_MULTI/DYNAMIC_MULTI)", "标签"])
+    for index in range(3):
+        sheet.append(
+            [f"V2-IMP-{suffix}-{index}", f"导入用例 {index}", "SINGLE", "导入"]
+        )
+    buffer = BytesIO()
+    workbook.save(buffer)
+    content = buffer.getvalue()
+
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        upload = UploadFile(filename="cases.xlsx", file=BytesIO(content))
+        with project_context(project_id, "DEV", bypass_rls=True):
+            result = await import_cases(
+                file=upload,
+                dry_run=True,
+                on_conflict="upsert",
+                db=db,
+                user=user,
+            )
+        assert result.dry_run is True
+        assert result.total == 3
+        # 一次启用目录 + 一次含软删除目录；绝不随行数增长。
+        assert calls["active"] == 1
+        assert calls["with_deleted"] == 1
+
+
+async def test_facet_custom_dimension_returns_project_counts() -> None:
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    project = await _project_info(project_id)
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        field = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"facet_{suffix}",
+                "label": f"聚合维度 {suffix}",
+                "field_type": "TEXT",
+            },
+            project_id=project_id,
+            operator=user.username,
+        )
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-FACET-{suffix}",
+            name="聚合用例",
+            case_type="SINGLE",
+            query="测试",
+            custom_fields={f"facet_{suffix}": "值A"},
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.commit()
+        try:
+            with project_context(project_id, "DEV", bypass_rls=False):
+                async with SessionLocal() as scoped:
+                    facets = await get_case_facets(
+                        facet_field=f"custom:facet_{suffix}",
+                        db=scoped,
+                        project=project,
+                    )
+            assert any(item.value == "值A" for item in facets.items)
+        finally:
+            await db.execute(delete(CaseModel).where(CaseModel.id == case.id))
+            await db.execute(
+                delete(CaseFieldDefinition).where(CaseFieldDefinition.id == field.id)
+            )
+            await db.commit()

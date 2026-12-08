@@ -642,3 +642,143 @@ async def get_or_create_environment(
             )
     await db.flush()
     return env
+
+
+# ---------------------------------------------------------------------- #
+# ARCH-010 v2：用例资产工作台演示数据（自定义字段 / 团队默认视图）
+# ---------------------------------------------------------------------- #
+_WORKBENCH_FIELDS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "business_line",
+        "label": "业务线",
+        "field_type": "SELECT",
+        "options": [
+            {"value": "账单", "label": "账单"},
+            {"value": "套餐规划", "label": "套餐规划"},
+            {"value": "异常归因", "label": "异常归因"},
+        ],
+        "show_in_list": True,
+        "sort_order": 10,
+    },
+    {
+        "key": "launch_batch",
+        "label": "上线批次",
+        "field_type": "TEXT",
+        "options": None,
+        "show_in_list": True,
+        "sort_order": 20,
+    },
+)
+
+_WORKBENCH_TEAM_VIEW = {
+    "schema_version": 2,
+    "layout": "TABLE",
+    "density": "COMFORTABLE",
+    "groupBy": "",
+    "sortBy": "updated_at",
+    "sortDir": "desc",
+    "explorer": {"visible": True, "facetField": "business_line", "showTags": True},
+    "searchFields": ["keyword", "exec_env_id", "exec_status"],
+    "presetRules": [],
+    "columns": [
+        {"key": "code", "visible": True, "pinned": True},
+        {"key": "name", "visible": True, "pinned": False},
+        {"key": "exec_status", "visible": True, "pinned": False},
+        {"key": "pass_rate", "visible": True, "pinned": False},
+        {"key": "case_tier", "visible": True, "pinned": False},
+        {"key": "custom:business_line", "visible": True, "pinned": False},
+        {"key": "custom:launch_batch", "visible": False, "pinned": False},
+        {"key": "tags", "visible": False, "pinned": False},
+        {"key": "updated_at", "visible": True, "pinned": False},
+    ],
+}
+
+
+async def seed_case_workbench_assets(
+    db: AsyncSession, *, project_id: int, operator: str = "system"
+) -> dict[str, int]:
+    """幂等补齐 ARCH-010 演示自定义字段与团队默认视图。
+
+    只操作指定项目：不创建分类树，也不污染其他项目。
+    """
+    from agent_eval.models.case_workbench import (
+        CaseFieldDefinition,
+        CaseSavedView,
+    )
+    from agent_eval.models.test_case import TestCase
+
+    for spec in _WORKBENCH_FIELDS:
+        exists = (
+            await db.execute(
+                select(CaseFieldDefinition).where(
+                    CaseFieldDefinition.key == spec["key"],
+                    CaseFieldDefinition.project_id == int(project_id),
+                    CaseFieldDefinition.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if exists is None:
+            db.add(
+                CaseFieldDefinition(
+                    project_id=int(project_id),
+                    **spec,
+                    required=False,
+                    applies_to="ALL",
+                    created_by=operator,
+                    updated_by=operator,
+                )
+            )
+    await db.flush()
+
+    view = (
+        await db.execute(
+            select(CaseSavedView).where(
+                CaseSavedView.scope == "TEAM",
+                CaseSavedView.project_id == int(project_id),
+                CaseSavedView.name == "默认工作台",
+                CaseSavedView.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if view is None:
+        db.add(
+            CaseSavedView(
+                project_id=int(project_id),
+                owner_user_id=None,
+                scope="TEAM",
+                name="默认工作台",
+                description="业务线聚合 + 执行态 + 自定义字段的极简团队视图",
+                config=dict(_WORKBENCH_TEAM_VIEW),
+                created_by=operator,
+                updated_by=operator,
+            )
+        )
+
+    cases = list(
+        (
+            await db.execute(
+                select(TestCase).where(
+                    TestCase.deleted_at.is_(None),
+                    TestCase.project_id == int(project_id),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    updated = 0
+    for case in cases:
+        code = str(case.code or "")
+        if code.startswith("PLAN-"):
+            business_line = "套餐规划"
+        elif code.startswith("CAUSE-"):
+            business_line = "异常归因"
+        else:
+            business_line = "账单"
+        custom_fields = dict(case.custom_fields or {})
+        custom_fields.setdefault("business_line", business_line)
+        custom_fields.setdefault("launch_batch", "2026-12")
+        case.custom_fields = custom_fields
+        updated += 1
+    await db.flush()
+    return {"fields": len(_WORKBENCH_FIELDS), "cases": updated}

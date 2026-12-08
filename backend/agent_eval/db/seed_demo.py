@@ -1660,6 +1660,14 @@ async def seed_demo_data(db, *, reset: bool = False) -> None:
             )
         await db.commit()
 
+    # ARCH-010 v2：用例资产工作台演示数据（自定义字段 / 团队默认视图）
+    async with open_bypass_session() as session:
+        for project in projects_by_code.values():
+            await support.seed_case_workbench_assets(
+                session, project_id=int(project.id), operator="system"
+            )
+        await session.commit()
+
     # 能力覆盖补强：失败分析进度 / 审批全类型 / 任务状态矩阵
     async with open_bypass_session() as session:
         counts = await showcase.seed_showcase(
