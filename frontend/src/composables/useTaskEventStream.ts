@@ -19,6 +19,9 @@ const openHandlers = new Set<OpenHandler>()
 let socket: WebSocket | null = null
 let reconnectTimer: number | null = null
 let connecting = false
+// AUDIT-059：与 useNotificationStream 一致的连接代次；换票 / 卸载期间迟到的
+// 异步握手结果必须立即丢弃并关闭，杜绝孤儿 `/ws/tasks` 连接。
+let connectionGeneration = 0
 // 指数退避重连：1s 起步、每次翻倍、30s 封顶，连接成功后归零。
 // 固定 3s 无限重连会在后端重启/网络抖动时形成重连风暴，
 // 且每次连上都会触发订阅页的全量数据 reload，恰好在服务端最脆弱的时刻加压。
@@ -37,6 +40,7 @@ function scheduleReconnect(): void {
 }
 
 function reconnectWithFreshToken(): void {
+  connectionGeneration += 1
   if (reconnectTimer !== null) {
     window.clearTimeout(reconnectTimer)
     reconnectTimer = null
@@ -65,11 +69,17 @@ function connect(): void {
   const wsToken = getToken()
   if (socket || connecting || handlers.size === 0 || !wsToken) return
   connecting = true
+  const generation = ++connectionGeneration
   // P2-11：先申请一次性票据再握手，JWT 不再出现在 URL 中
   void openWebSocket('/ws/tasks')
     .then((ws) => {
-      if (!connecting && handlers.size === 0) {
-        ws.close()
+      if (generation !== connectionGeneration || handlers.size === 0) {
+        // 握手期间发生换票 / 卸载 / 新连接：丢弃这条迟到的 socket。
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
         return
       }
       socket = ws
@@ -116,6 +126,7 @@ function connect(): void {
       }
     })
     .catch(() => {
+      if (generation !== connectionGeneration) return
       connecting = false
       scheduleReconnect()
     })
@@ -123,6 +134,7 @@ function connect(): void {
 
 function closeIfIdle(): void {
   if (handlers.size > 0) return
+  connectionGeneration += 1
   if (reconnectTimer !== null) {
     window.clearTimeout(reconnectTimer)
     reconnectTimer = null

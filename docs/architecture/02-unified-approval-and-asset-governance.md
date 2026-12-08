@@ -34,7 +34,7 @@ scope: Approvals / L2 Assets / Case Flow / Environment Governance / MCP / Securi
 | **7. `Environment`** | 严守 L3 团队隔离，区分 `SHARED`（团队共享）/ `PERSONAL`（仅个人） | 团队内无 `env:manage_shared` 者提 `ENV_SHARE_IN_PROJECT` 审批（`申请团队共享`）转本团队 `SHARED`；跨团队为免审脱敏协议复用（`复用对端配置` / `同步对端配置`）与 QA `allow_dev_debug` 单条调试代理 | 审批页显式列变量键名、敏感变量键名与数量（零明文），防误公开个人账号凭据；`clone-template` 强制清空 `base_url`/密钥/证书且并发重置为 10；`sync-protocol` 绝不覆盖目标 `base_url`/密钥/`max_concurrency`；`allow_dev_debug` 严禁用于批量任务 |
 | **8. `TestCase` & `CaseCandidate`** | 严守 L3 团队隔离 | `CASE_PROMOTION`（`提交到 QA`，过五道门禁）与 `CASE_TRANSFER`（`下发到 DEV` / `转交 DEV`，附脱敏 Trace 或坏例候选） | 同血缘首次 `CREATE` 后续 `UPDATE`；双向单在途锁（`PENDING`/`CHANGES_REQUESTED`/`STALE`）；基线乐观锁；`CREATE` 统一重置目标 `status=ACTIVE` 与团队本地字段（`review_status`/`reviewed_by`/`dataset_version`/`owner`/`dedupe_hash`）；`UPDATE` 保留目标 `environment_id`，若契约/语义字段变更则使已 `APPROVED` 评审失效；`QA_GOLDEN` 对纯 DEV 成员盲测过滤，更新默认回落 `QA_BASELINE`（持 `case:tier_golden` 可勾 `preserve_golden`，仍触发评审重审）；软删用例自动使在途流转 `STALE`；坏例候选驳回→`REJECTED`、撤回→`NEW` |
 
-> 批量任务与执行记录/Trace 严禁跨团队共享，仅随流转单经受控代理接口 `GET /api/v1/approvals/{id}/evidence-trace` 只读查看单笔脱敏证据。历史直写接口 `/case-flow/pull` 与 `/case-flow/cases/{id}/sync-upstream` 已永久停用；页面通过 `对比 QA 变更` 只读查看差异并可选择 `忽略此版本`。
+> 批量任务与执行记录/Trace 严禁跨团队共享，仅随流转单经受控代理接口 `GET /api/v1/approvals/{id}/evidence-trace` 只读查看单笔脱敏证据。权限按操作者身份选择校验项目：提单人在**源项目**持 `case:read`、或审批人在**目标项目**持 `case:read` 均可查看，解决 DEV 提单人查看自己证据被 403 的问题。历史直写接口 `/case-flow/pull` 与 `/case-flow/cases/{id}/sync-upstream` 已永久停用；页面通过 `对比 QA 变更` 只读查看差异并可选择 `忽略此版本`。
 
 ---
 
@@ -95,7 +95,9 @@ stateDiagram-v2
 | **`ACCESS`** | `DOMAIN_REGISTRATION` | `PLATFORM`（平台） | 任意活跃登录用户 | 平台 `domain:manage` | 创建 `AgentDomain`（项目）+ `DEV/QA` `Project`（团队）+ 绑定申请人为 `DOMAIN_OWNER` |
 | **`ACCESS`** | `USER_REGISTRATION` | `PLATFORM` | `REGISTRATION_MODE=APPROVAL` 自助注册自动生成（手工补建仅限超管或 `user:write`） | 平台 `user:write` | `SysUser.status: PENDING → ACTIVE`（拒绝则置 `DISABLED` 并递增 `token_version`） |
 
-> **`resubmit` 强约束**：`ASSET_*` 与 `ENV_SHARE_IN_PROJECT` 重新执行 `handler.prepare()` 刷新快照与指纹；`CASE_*` 必须重跑四道/三道门禁（`refresh_case_flow_for_resubmit`），门禁未通过直接拦截并保持不可审批状态，杜绝退回/漂移后绕过门禁合入。
+> **`resubmit` 强约束**：`ASSET_*` 与 `ENV_SHARE_IN_PROJECT` 重新执行 `handler.prepare()` 刷新快照与指纹；`ASSET_PUBLISH` 重提保留原 `changelog`，并发撞唯一键时统一返回 `409 Conflict` 而非 500。`CASE_*` 必须重跑四道/三道门禁（`refresh_case_flow_for_resubmit`），门禁未通过直接拦截并保持不可审批状态，杜绝退回/漂移后绕过门禁合入。
+>
+> **直办自动完结**：持权者直接执行后，同事务完结同资源在途审批单；环境直切 `PERSONAL → SHARED` 自动完结 `ENV_SHARE_IN_PROJECT`，管理员直接添加成员自动完结该用户对该项目的 `JOIN_PROJECT`。
 
 ---
 

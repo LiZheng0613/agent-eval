@@ -38,7 +38,8 @@ scope: Worker Engine / Concurrency / Capacity / Read Cache / Trace Storage / Dat
    - **按 `task_id` 去重汇总中止轮询**：`WorkerRunner._control_poll_loop` 每 2s 对全部 `_in_flight` 去重 `task_id` 一次批量复核，发现 `ABORTING`/`ABORTED` 立即取消该任务下所有在途协程；
    - **批量租约续期**：`renew_leases_batch(worker_id, items)` 每 15s 单条 SQL 按 `(id, reclaim_count)` 批量续租，200 并发由 200 次 `UPDATE` 收敛为 1 次。
 3. **Trace 写盘与 DB 事务解耦 + 独立写线程池**：
-   - `TraceFileStore.write_permit()`（支持同协程嵌套防死锁）在进入 `SessionLocal()` **之前**获取许可，配合独立 `ThreadPoolExecutor(max_workers=TRACE_WRITE_CONCURRENCY)`，保证集中返回时排队写盘协程零占用 PG 连接池与行锁。
+   - `TraceFileStore.write_permit()`（支持同协程嵌套防死锁）在进入 `SessionLocal()` **之前**获取许可，配合独立 `ThreadPoolExecutor(max_workers=TRACE_WRITE_CONCURRENCY)`，保证集中返回时排队写盘协程零占用 PG 连接池与行锁；
+   - **行锁临界区禁止 Redis 往返**：终态 / 轮次落库仅在短事务内做 `SELECT ... FOR UPDATE` 围栏复核与 DB 列写入，任务终止意图复核改读同事务 `batch_task.control_state`，Redis 控制位与 epoch 刷新全部移到提交之后，避免 5s socket 超时拖住行锁。
 4. **Provider 调用层槽位（`services/telemetry/slot.py`）**：
    - Valkey ZSET `slot:provider:{provider_id}`，动态 TTL `max(60, call_timeout * 2 + 30)`；阶段 A 槽位满立即降级 `PENDING`（仅同步底座标记 `pending_sync_fallback=True` 交阶段 B 补拉）；阶段 B 拿不到槽位顺延 5–15s 且**不递增 `telemetry_attempts`**；集群级指标通过 Valkey 聚合输出至 `/ops/workers` 与 `/metrics`。
 
@@ -80,7 +81,7 @@ sequenceDiagram
 
 - **接管清场**：`_adopt_execution()` 在持有 `ExecutionRecord` `FOR UPDATE` 行锁且通过 `(claimed_by_worker_id, expected_reclaim_count)` 围栏校验后，若 `reclaim_count > 0`，同事务删除旧 `turn_trace`/`judge_result`/`fact_result`、清零汇总列并调用 `reset_execution_trace()` 重置冷盘文件；
 - **防同 ID 脑裂**：`worker_main.py` 为每个启动实例拼接唯一 `#<6位hex>` 后缀（兼容蓝绿发布 `ops_cli drain-old` 与 `release.sh` 前缀匹配），`renew_lease` 强制校验 `(worker_id, reclaim_count)`；
-- **槽位丢失分级策略（`SLOT_LOSS_POLICY`）**：Valkey 瞬断时仅告警重试不误杀长用例；Valkey 可达但连续 3 次丢槽位时，`WARN`（默认）继续跑完当前用例，`YIELD` 主动取消并让回 `QUEUED`；
+- **槽位丢失分级策略（`SLOT_LOSS_POLICY`）**：Valkey 瞬断时仅告警重试不误杀长用例；Valkey 可达但连续 3 次丢槽位时，`WARN`（默认）继续跑完当前用例，`YIELD` 主动取消并让回 `QUEUED`，同事务删除本次被中止尝试已写入的 `turn_trace` / `judge_result` / `fact_result` 并复位 `turns_used=0`（不递增 `reclaim_count`，不消耗故障重试额度）；
 - **幂等键**：每次执行每轮提供运行时变量 `idempotency_key = exec-{execution_id}-r{reclaim_count}-t{turn_index}`。
 
 ---
@@ -93,7 +94,7 @@ sequenceDiagram
 | :--- | :--- | :---: | :---: | :--- |
 | **1. 三层 RBAC 权限快照** | `cache:authz:u{uid}:p{pid}:v{eu}.{ep}.{ed}.{er}` | `60s` | 否 | 用户/角色/项目/团队成员或启停写操作 `bump_epoch`（不绕过 `token_version`/PAT 吊销与 PG 5-GUC 注入） |
 | **2. L2 资产只读解析** | `cache:l2:{kind}:p{pid}:d{did}:a{active}:v{plat}.{dom}.{prj}:{code}` | `120s` | 否 | L2 资产增改删/复制到本团队/共享/下线停用后按作用域 `bump_epoch`；**仅存脱敏/密文标量字段，严禁明文密钥落缓存** |
-| **3. 大盘与项目总览聚合** | 团队大盘 `cache:stats:p{pid}:...`；项目总览 **`cache:domains_overview:u{uid}:...`**（按用户隔离防泄露） | `15–30s` | 是（5s 互斥） | 任务终态、清理完成、用例/审批/项目与团队变更时 `bump_epoch` |
+| **3. 大盘与项目总览聚合** | 团队大盘 `cache:stats:p{pid}:...`；项目总览 **`cache:domains_overview:u{uid}:...`**（按用户隔离防泄露） | `15–30s` | 是（5s 互斥；等待方指数退避约 2.9s 后回源，与锁 TTL 对齐） | 任务终态、清理完成、用例/审批/项目与团队变更时 `bump_epoch` |
 | **4. Worker 进程微缓存** | 进程内有界 `OrderedDict`（≤512 项） | `5s` | — | 缓存 `BatchTask.qps_limit` 等高频点查只读元数据 |
 
 - **严禁缓存的对象**：`execution_record` 队列/租约状态、`batch_task.control_state`、`approval_request` 审批状态、`gold_query` 取证核验、`sys_api_token` 吊销状态与 JWT 黑名单、任何明文密钥或敏感环境变量值。
@@ -107,6 +108,7 @@ sequenceDiagram
 - **PostgreSQL 热字段**：保留状态、评分、耗时、轻量对话摘要（`turn_trace.final_answer` 截断 1000 字符；`execution_record.case_snapshot` 复用 `test_case_revision`）；
 - **冷盘 Zstd 归档**：10 个重型调用链字段（`request_payload`、`response_raw`、`raw_db_data`、`tool_calls`、`evidence`、`rendered_prompt`、`simulator_thought`、`hidden_context_released`、`generated_sql`、`api_params`）及外部 `telemetry_tracks` 经 Zstd（默认级别 3）原子写入：
   `{TRACE_STORAGE_DIR}/{domain_code}/{stage_lower}/p_{project_id}/{YYYY-MM}/t_{task_id_or_adhoc}/exec_{execution_id}.json.zst`（读取强校验路径前缀防穿越，落盘前统一 `redact_secrets`）。
+- **历史目录兼容清理**：项目晋升 / 换域后，留存清理与存储统计按 `p_{project_id}` 宽松扫描历史 `{domain}/{stage}/p_{project_id}/` 目录，避免旧目录成为既不读也不清的永久孤儿。
 - **流式裁剪导出**：`GET /api/v1/tasks/{task_id}/export` 支持 `verdict` / `include` / `compress=gzip` 流式压缩与 60s 锁定单项目下载票据。
 
 ### 4.2 保留窗口与异步清理（`services/maintenance/`）
@@ -118,5 +120,5 @@ sequenceDiagram
 | `task_delete` | 30 天 | `TASK_RETENTION_DAYS` | 删除历史已终结批量任务；永久跳过启用中的 `DAILY/WEEKLY` 计划、未来 `SCHEDULED` 任务与仍有未完结执行的任务 |
 | `env_archive` | 14 天 | `DEV_ENV_ARCHIVE_DAYS` | 自动归档 DEV 阶段长期闲置的 `PERSONAL` 环境 |
 
-- **安全校验**：强制 `TASK_RETENTION_DAYS >= EXECUTION_RETENTION_DAYS >= TRACE_RETENTION_DAYS >= 1`；永不删除 `gold_query.is_active=true` 与用例版本；默认 `CLEANUP_DRY_RUN=true` 确认后再开启真实清理；
+- **安全校验**：强制 `TASK_RETENTION_DAYS >= EXECUTION_RETENTION_DAYS >= TRACE_RETENTION_DAYS >= 1`，留存跨字段配置在写入与清理前均强制校验；永不删除 `gold_query.is_active=true` 与用例版本；默认 `CLEANUP_DRY_RUN=true` 确认后再开启真实清理；
 - **接口与权限**：团队内 `/maintenance/*` 需团队 `maintenance:read` / `maintenance:write`（锁单团队 `lock:maintenance:cleanup:p_{pid}`）；平台跨团队（含停用项目/团队）清理走 `cron` 或 `POST /ops/maintenance/cleanup/run`（平台级 `ops:cleanup`，仅 `SYSTEM_ADMIN`）；支持命令行 `python scripts/cleanup_data.py --preview | --dry-run | --execute`。

@@ -244,8 +244,11 @@ export async function openWebSocket(
     )
     search.append('ticket', issued.ticket)
   } catch (exc) {
-    // 票据签发失败（如后端未升级）：回退到 query token，保持过渡期兼容
+    // AUDIT-043：仅当明确 404（旧后端没有 ws-ticket 端点）才回退 query token；
+    // 429 / 5xx / 网络抖动等非 404 错误必须直接抛出交由重连退避处理，
+    // 绝不能把明文 JWT 拼进 WS URL 泄露到反向代理访问日志。
     if (exc instanceof ApiError && exc.status === 401) notifyAuthExpired()
+    if (!(exc instanceof ApiError) || exc.status !== 404) throw exc
     const token = getToken()
     if (token) search.append('token', token)
   }

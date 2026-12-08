@@ -86,6 +86,14 @@ async function submitRegister(): Promise<void> {
     localError.value = '请填写账号、显示名与密码'
     return
   }
+  if (regPassword.value !== regPassword.value.trim()) {
+    localError.value = '密码首尾不能包含空白字符'
+    return
+  }
+  if (new TextEncoder().encode(regPassword.value).length > 72) {
+    localError.value = '密码过长：UTF-8 编码后不能超过 72 字节（约 24 个汉字）'
+    return
+  }
   if (regPassword.value.length < passwordMin.value) {
     localError.value = `密码长度不能少于 ${passwordMin.value} 位`
     return

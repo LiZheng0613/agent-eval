@@ -6,10 +6,12 @@
 import { ref } from 'vue'
 import { ApiError } from '../api/client'
 import { onboardingApi } from '../api/onboarding'
+import { useConfirm } from '../composables/useConfirm'
 import { useToastStore } from '../stores/toast'
 import type { ApiTokenItem } from '../types'
 
 const toast = useToastStore()
+const confirm = useConfirm()
 const tokens = ref<ApiTokenItem[]>([])
 const loading = ref(false)
 
@@ -27,6 +29,16 @@ async function load(): Promise<void> {
 void load()
 
 async function revoke(token: ApiTokenItem): Promise<void> {
+  // AUDIT-059：个人令牌吊销不可撤销，必须二次确认；取消时不发任何请求。
+  const confirmed = await confirm({
+    title: '吊销个人令牌',
+    message: `确定吊销令牌「${token.name}」吗？`,
+    detail: '吊销后使用该令牌的 MCP / API 客户端会立即失去访问权限，且无法恢复。',
+    confirmText: '吊销',
+    tone: 'danger',
+    icon: 'warning',
+  })
+  if (!confirmed) return
   try {
     await onboardingApi.tokens.revoke(token.id)
     toast.success('令牌已吊销')
