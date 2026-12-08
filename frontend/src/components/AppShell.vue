@@ -641,7 +641,6 @@ function switchProject(code: string): void {
                     <span class="text-[10px] font-semibold text-slate-700">
                       {{ group.domain.name }}
                     </span>
-                    <span class="font-mono text-[9px] text-slate-400">{{ group.domain.code }}</span>
                   </div>
                   <button
                     v-for="project in group.projects"

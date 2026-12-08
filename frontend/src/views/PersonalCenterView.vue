@@ -879,7 +879,7 @@ onMounted(async () => {
           @change="loadInbox"
         >
           <option value="">全部团队</option>
-          <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }}</option>
+          <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }} · {{ project.stage }}</option>
         </select>
         <span class="ml-auto text-[11px] tabular-nums text-slate-500">共 {{ inbox.length }} 条</span>
       </div>
@@ -1110,7 +1110,7 @@ onMounted(async () => {
                         @change="ensureCell(event.event_type).projectId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
                         <option value="">请选择团队</option>
-                        <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }}</option>
+                        <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }} · {{ project.stage }}</option>
                       </select>
                     </div>
                   </td>

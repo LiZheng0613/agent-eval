@@ -478,6 +478,9 @@ class AccessHandler(ApprovalHandler):
                 )
             )
         stages = detail.get("stages") or ["DEV", "QA"]
+        # 阶段已由 project.stage 单独承载并在 UI 中展示，项目名不再拼接「（DEV）/（QA）」
+        # 后缀，避免侧栏切换器出现「问险（DEV）」这类重复信息。
+        project_name = name[:128]
         for stage in (str(item).upper() for item in stages):
             if stage not in {"DEV", "QA"}:
                 continue
@@ -485,7 +488,7 @@ class AccessHandler(ApprovalHandler):
                 Project(
                     domain_id=int(domain.id),
                     code=f"{code}-{stage.lower()}",
-                    name=f"{name[:110]}（{stage}）",
+                    name=project_name,
                     stage=stage,
                     is_active=True,
                 )

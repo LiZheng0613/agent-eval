@@ -1555,6 +1555,8 @@ async def test_domain_registration_full_flow() -> None:
                 domain = (await db.execute(select(AgentDomain).where(AgentDomain.code == code))).scalar_one()
                 projects = (await db.execute(select(Project).where(Project.domain_id == domain.id))).scalars().all()
                 assert {p.stage for p in projects} == {"DEV", "QA"}
+                # 阶段由独立字段承载，审批建域的项目名不应再拼接「（DEV）/（QA）」后缀
+                assert {p.name for p in projects} == {"注册域"}
                 member = (await db.execute(select(DomainMember).where(DomainMember.domain_id == domain.id, DomainMember.user_id == founder_id))).scalar_one()
                 owner_role = (await db.execute(select(SysRole).where(SysRole.id == member.role_id))).scalar_one()
                 assert owner_role.code == "DOMAIN_OWNER"

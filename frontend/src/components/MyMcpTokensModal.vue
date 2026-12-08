@@ -241,7 +241,7 @@ function close(): void {
           <div v-if="needsProject" class="min-w-0">
             <label class="label" for="mcp-token-project">锁定项目</label>
             <select id="mcp-token-project" v-model="projectId" class="input">
-              <option v-for="p in eligibleProjects" :key="p.id" :value="p.id">{{ p.name }}（{{ p.stage }}）</option>
+              <option v-for="p in eligibleProjects" :key="p.id" :value="p.id">{{ p.name }} · {{ p.stage }}</option>
             </select>
           </div>
           <div v-if="needsExpiry" class="min-w-0">

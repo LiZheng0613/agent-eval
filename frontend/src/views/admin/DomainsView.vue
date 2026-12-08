@@ -337,7 +337,8 @@ function openAddProject(group: DomainOverview): void {
   addProjectForm.domain_name = group.domain.name
   addProjectForm.stage = stage
   addProjectForm.code = `${group.domain.code}-${stage.toLowerCase()}`
-  addProjectForm.name = `${group.domain.name} ${stage}`
+  // 阶段由阶段徽标展示，项目名默认沿用项目名，避免再拼「DEV / QA」造成重复。
+  addProjectForm.name = group.domain.name
   addProjectOpen.value = true
 }
 

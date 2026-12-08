@@ -147,7 +147,7 @@ const summary = computed(() => {
       </span>
       <span class="hint">
         <TraceIcon name="info" :size="10" />
-        左列 Agent 实际回复，右列用例快照中的期望回复；点「详情」看该轮完整档案
+        左列用例快照中的期望回复，右列 Agent 实际回复；点「详情」看该轮完整档案
       </span>
     </div>
 
@@ -188,15 +188,15 @@ const summary = computed(() => {
       </header>
 
       <div class="cmpgrid">
-        <div class="cmpcol">
-          <div class="ch"><TraceIcon name="bot" :size="10" /> Agent 实际回复</div>
-          <div class="cb">{{ turn.answer || '（本轮没有回复内容）' }}</div>
-        </div>
         <div class="cmpcol expect">
           <div class="ch"><TraceIcon name="target" :size="10" /> 期望回复 · {{ turn.expectedSource || '用例快照' }}</div>
           <div class="cb" :class="{ missing: !turn.expected }">
             {{ turn.expected || (turn.rules.length ? '本轮没有维护文本期望答案（expected_answer）；判定依据见下方规则命中。' : '本轮没有维护文本期望答案（expected_answer）。') }}
           </div>
+        </div>
+        <div class="cmpcol">
+          <div class="ch"><TraceIcon name="bot" :size="10" /> Agent 实际回复</div>
+          <div class="cb">{{ turn.answer || '（本轮没有回复内容）' }}</div>
         </div>
       </div>
 
@@ -369,7 +369,7 @@ const summary = computed(() => {
 .cdetail:hover { border-color: #e0e7ff; color: #4f46e5; }
 .cmpgrid { display: grid; grid-template-columns: 1fr 1fr; }
 .cmpcol { padding: 10px 13px; min-width: 0; }
-.cmpcol.expect { background: #fbfbff; border-left: 1px dashed #e8e8ed; }
+.cmpcol.expect { background: #fbfbff; border-right: 1px dashed #e8e8ed; }
 .cmpcol .ch {
   display: flex;
   align-items: center;
@@ -462,7 +462,7 @@ const summary = computed(() => {
 }
 @media (max-width: 760px) {
   .cmpgrid { grid-template-columns: 1fr; }
-  .cmpcol.expect { border-left: 0; border-top: 1px dashed #e8e8ed; }
+  .cmpcol.expect { border-right: 0; border-bottom: 1px dashed #e8e8ed; }
   .cssum .hint { margin-left: 0; }
 }
 </style>
