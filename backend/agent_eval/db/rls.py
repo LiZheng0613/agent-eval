@@ -131,11 +131,16 @@ def enable_saved_view_rls(op, table_name: str = "case_saved_view") -> None:
     - ``TEAM``：同项目成员可读可写（写权限仍由应用层 ``case:update`` 二次校验）；
     - ``PERSONAL``：仅 ``owner_user_id`` 本人可见可写；
     - 受控跨用户运维（清理默认指针）通过 ``app.bypass_rls=on``。
+
+    PostgreSQL 多条 PERMISSIVE 策略以 ``OR`` 组合，因此必须先删除建表阶段
+    （``l7f8a9b0c1d2``）遗留的项目维度 ``p_tenant_isolation``；否则同项目
+    其他成员仍能读到他人的 ``PERSONAL`` 视图，个人隔离被静默放宽。
     """
     if not _is_postgresql(op):
         return
     op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
     op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {STRICT_POLICY} ON {table_name}"))
     op.execute(text(f"DROP POLICY IF EXISTS {SAVED_VIEW_POLICY} ON {table_name}"))
     op.execute(
         text(
@@ -170,11 +175,16 @@ def enable_saved_view_rls(op, table_name: str = "case_saved_view") -> None:
 def enable_strict_user_project_rls(
     op, table_name: str = "case_view_default"
 ) -> None:
-    """ARCH-010 个人默认视图指针：仅当前项目下 ``user_id`` 本人可见可写。"""
+    """ARCH-010 个人默认视图指针：仅当前项目下 ``user_id`` 本人可见可写。
+
+    同样需要删除建表阶段遗留的 ``p_tenant_isolation``，否则 PERMISSIVE
+    ``OR`` 语义会让同项目其他成员读到他人的默认视图指针。
+    """
     if not _is_postgresql(op):
         return
     op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
     op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {STRICT_POLICY} ON {table_name}"))
     op.execute(text(f"DROP POLICY IF EXISTS {VIEW_DEFAULT_POLICY} ON {table_name}"))
     op.execute(
         text(

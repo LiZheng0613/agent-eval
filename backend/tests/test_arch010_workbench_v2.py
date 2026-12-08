@@ -890,6 +890,33 @@ async def test_saved_views_rls_isolates_personal_rows_within_project() -> None:
             await db.commit()
 
 
+async def test_saved_view_rls_policies_replace_legacy_tenant_isolation() -> None:
+    """R3-P3-05：用户维度策略必须替换，而非叠加旧的 ``p_tenant_isolation``。
+
+    PostgreSQL 多条 PERMISSIVE 策略以 ``OR`` 组合；若保留项目维度的
+    ``p_tenant_isolation``，同项目其他用户仍能读到 ``PERSONAL`` 视图与他人
+    默认指针，个人隔离会被静默放宽（P1/P0）。
+    """
+    async with open_bypass_session() as db:
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT tablename, policyname FROM pg_policies "
+                    "WHERE tablename IN ('case_saved_view', 'case_view_default')"
+                )
+            )
+        ).all()
+    policies: dict[str, set[str]] = {}
+    for table_name, policy_name in rows:
+        policies.setdefault(str(table_name), set()).add(str(policy_name))
+    saved_view = policies.get("case_saved_view", set())
+    view_default = policies.get("case_view_default", set())
+    assert "p_case_saved_view_scope" in saved_view
+    assert "p_tenant_isolation" not in saved_view
+    assert "p_case_view_default_owner" in view_default
+    assert "p_tenant_isolation" not in view_default
+
+
 # ---------------------------------------------------------------------- #
 # Excel
 # ---------------------------------------------------------------------- #
