@@ -749,7 +749,9 @@ async def test_alembic_single_head_includes_new_migration() -> None:
     # ARCH-008: h3c4d5e6f7a8 (environment / telemetry provider concurrency)
     # ARCH-009: i4d5e6f7a8b9 (unified approval_request)
     # INFO-01: j5e6f7a8b9c0 (preset role permission backfill)
-    assert heads == ["j5e6f7a8b9c0"]
+    # ARCH-010: k6f7a8b9c0d1 (case asset workbench)
+    assert heads == ["k6f7a8b9c0d1"]
+    assert script.get_revision("k6f7a8b9c0d1").down_revision == "j5e6f7a8b9c0"
     assert script.get_revision("j5e6f7a8b9c0").down_revision == "i4d5e6f7a8b9"
     assert script.get_revision("g1a2b3c4d5e6").down_revision == "f6c2a8d4e1b9"
     assert script.get_revision("f6c2a8d4e1b9").down_revision == "e5f7a9c3b1d2"

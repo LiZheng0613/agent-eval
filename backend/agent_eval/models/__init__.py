@@ -5,6 +5,13 @@ from __future__ import annotations
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber, CaseCandidate, GraderEval
 from agent_eval.models.capability import Capability, DataSource
+from agent_eval.models.case_workbench import (
+    CaseCategory,
+    CaseExecutionStat,
+    CaseFieldDefinition,
+    CaseSavedView,
+    CaseViewDefault,
+)
 from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from agent_eval.models.gold_query import FactResult, GoldQuery
@@ -46,7 +53,12 @@ __all__ = [
     "Caliber",
     "Capability",
     "CaseCandidate",
+    "CaseCategory",
+    "CaseExecutionStat",
+    "CaseFieldDefinition",
     "CaseRetryRequest",
+    "CaseSavedView",
+    "CaseViewDefault",
     "DataSource",
     "DomainMember",
     "Environment",
