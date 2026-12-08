@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from typing import Any
 
@@ -1294,7 +1295,26 @@ class ApprovalService:
         - ``bump_epoch`` 让新成员 / 新角色立即生效，不再等最长 60s 的缓存 TTL；
         - ``sync_tokens_after_membership_change`` 复核该用户全部未吊销 PAT：以更低角色
           「升级」等导致失去项目令牌资格时同步吊销 / 收敛白名单，与直办路径同口径。
+
+        P2 修复：审批状态已在调用前提交，缓存刷新 / 令牌收敛属于「尽力而为」的副作用；
+        这些依赖（Redis / DB）短暂不可用时不得把已成功的审批回报成 500，仅记录告警。
+        ``asyncio.CancelledError`` 必须继续向上传播，避免取消被吞掉。
         """
+        try:
+            await self._refresh_membership_side_effects(session, row)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "审批通过后刷新成员鉴权缓存失败 approval=%s kind=%s",
+                row.id,
+                row.kind,
+                exc_info=True,
+            )
+
+    async def _refresh_membership_side_effects(
+        self, session: AsyncSession, row: ApprovalRequest
+    ) -> None:
         if str(row.kind) not in _MEMBERSHIP_APPROVAL_KINDS:
             return
         user_id = int(row.requested_by_id or 0)
