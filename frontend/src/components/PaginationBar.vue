@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import SelectButton from './SelectButton.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -116,6 +117,7 @@ function onPageSizeChange(event: Event): void {
             aria-label="每页条数"
             @change="onPageSizeChange"
           >
+            <SelectButton />
             <option v-for="size in pageSizeOptions" :key="size" :value="size">
               {{ size }} 条
             </option>

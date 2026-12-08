@@ -10,6 +10,7 @@ import {
   togglePreHookStep,
 } from '../../utils/authPipeline'
 import { buildEnvTemplateGroups } from '../../utils/templateVariables'
+import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{
   modelValue: PreHookStep[]
@@ -177,6 +178,7 @@ function extractSummary(value: string | ExtractRule): string {
             :disabled="disabled"
             @change="update(index, { method: ($event.target as HTMLSelectElement).value as PreHookStep['method'] })"
           >
+            <SelectButton />
             <option v-for="method in ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']" :key="method" :value="method">
               {{ method }}
             </option>
@@ -220,6 +222,7 @@ function extractSummary(value: string | ExtractRule): string {
             :disabled="disabled"
             @change="update(index, { forward_cookies_across_hosts: ($event.target as HTMLSelectElement).value === 'on' })"
           >
+            <SelectButton />
             <option value="on">开启（默认）</option>
             <option value="off">关闭</option>
           </select>

@@ -18,6 +18,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 import type { InviteItem, JoinRequestItem, MemberCandidate, ProjectMemberList, ProjectTokenItem, WorkspaceRole } from '../types'
 import { copyText } from '../utils/clipboard'
 import { formatDateTime } from '../utils/format'
+import SelectButton from '../components/SelectButton.vue'
 
 const workspace = useWorkspaceStore()
 const toast = useToastStore()
@@ -467,6 +468,7 @@ onMounted(load)
             <label class="block text-xs font-medium text-slate-600">
               团队角色
               <select v-model="addRoleId" class="input mt-1">
+                <SelectButton />
                 <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
                 <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
               </select>
@@ -523,6 +525,7 @@ onMounted(load)
                     :aria-label="`${member.display_name} 的团队角色`"
                     @change="changeRole(member.id, Number(($event.target as HTMLSelectElement).value))"
                   >
+                    <SelectButton />
                     <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
                     <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>
@@ -651,6 +654,7 @@ onMounted(load)
                   class="input !h-9 !py-1.5"
                   :aria-label="`${item.display_name ?? item.username} 的审批角色`"
                 >
+                  <SelectButton />
                   <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
                   <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                 </select>
@@ -696,6 +700,7 @@ onMounted(load)
           <label class="block text-xs font-medium text-slate-600">
             邀请角色
             <select v-model="inviteRoleId" class="input mt-1 block !w-44">
+              <SelectButton />
               <option v-if="grantableRoles.length === 0" :value="null" disabled>暂无可选角色</option>
               <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
@@ -807,6 +812,7 @@ onMounted(load)
             <label class="block text-xs font-medium text-slate-600">
               权限档位
               <select v-model="tokenForm.tier" class="input mt-1" @change="applyTier">
+                <SelectButton />
                 <option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">{{ tier.label }}</option>
               </select>
             </label>

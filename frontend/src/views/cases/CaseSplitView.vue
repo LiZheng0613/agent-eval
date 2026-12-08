@@ -155,7 +155,13 @@ function leftSubtitle(item: TestCase): string {
             class="case-gate"
             :class="gate.passed ? 'is-pass' : 'is-fail'"
           >
-            {{ gate.key }} {{ gate.passed ? '✓' : '✕' }}
+            <svg v-if="gate.passed" class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m5 12 4 4L19 6" />
+            </svg>
+            <svg v-else class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+              <path d="M6 6l12 12M18 6 6 18" />
+            </svg>
+            {{ gate.key }}
           </span>
         </div>
         <div v-else class="case-insp-empty">暂无答案契约闸门记录</div>

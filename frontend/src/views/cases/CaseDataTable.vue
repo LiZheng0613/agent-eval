@@ -198,7 +198,11 @@ function allChecked(rows: TestCase[]): boolean {
             :style="pinStyle(column, index)"
           >
             {{ column.label }}
-            <span v-if="column.pinned" class="case-pin-mark" aria-hidden="true">📌</span>
+            <span v-if="column.pinned" class="case-pin-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 17v5M9 3h6l-1 6 3.5 3.5H6.5L10 9 9 3Z" />
+              </svg>
+            </span>
           </th>
           <th v-if="showActions" class="case-col-actions">操作</th>
         </tr>

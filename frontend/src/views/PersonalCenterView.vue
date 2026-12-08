@@ -31,6 +31,7 @@ import type {
   NotificationScopeType,
   NotificationSubscriptionCell,
 } from '../types'
+import SelectButton from '../components/SelectButton.vue'
 
 type TabKey = 'inbox' | 'matrix' | 'channels' | 'deliveries' | 'security' | 'tokens'
 
@@ -869,6 +870,7 @@ onMounted(async () => {
           aria-label="按通知分类筛选"
           @change="loadInbox"
         >
+          <SelectButton />
           <option value="">全部分类</option>
           <option v-for="group in categoryOptions" :key="group.category" :value="group.category">{{ group.label }}</option>
         </select>
@@ -878,6 +880,7 @@ onMounted(async () => {
           aria-label="按团队筛选"
           @change="loadInbox"
         >
+          <SelectButton />
           <option value="">全部团队</option>
           <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }} · {{ project.stage }}</option>
         </select>
@@ -1087,6 +1090,7 @@ onMounted(async () => {
                         :aria-label="`${event.display_name} 作用域`"
                         @change="ensureCell(event.event_type).scope = ($event.target as HTMLSelectElement).value as NotificationScopeType"
                       >
+                        <SelectButton />
                         <option value="ALL_ACCESSIBLE">全部有权限团队</option>
                         <option value="DOMAIN">指定项目</option>
                         <option value="PROJECT">指定团队</option>
@@ -1099,6 +1103,7 @@ onMounted(async () => {
                         :aria-label="`${event.display_name} 指定项目`"
                         @change="ensureCell(event.event_type).domainId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
+                        <SelectButton />
                         <option value="">请选择项目</option>
                         <option v-for="domain in domainOptions" :key="domain.id" :value="domain.id">{{ domain.name }}</option>
                       </select>
@@ -1109,6 +1114,7 @@ onMounted(async () => {
                         :aria-label="`${event.display_name} 指定团队`"
                         @change="ensureCell(event.event_type).projectId = ($event.target as HTMLSelectElement).value ? Number(($event.target as HTMLSelectElement).value) : null"
                       >
+                        <SelectButton />
                         <option value="">请选择团队</option>
                         <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }} · {{ project.stage }}</option>
                       </select>
@@ -1211,6 +1217,7 @@ onMounted(async () => {
                 :disabled="channelEditingId !== null"
                 @change="channelForm.config = {}"
               >
+                <SelectButton />
                 <option v-for="type in channelTypes" :key="type.channel_type" :value="type.channel_type">{{ type.display_name }}</option>
               </select>
             </label>

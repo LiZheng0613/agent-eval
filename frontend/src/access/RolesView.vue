@@ -10,6 +10,7 @@ import PageHeader from '../components/PageHeader.vue'
 import type { Permission, Role, RoleDetail } from '../types'
 import { usePermissions } from '../composables/usePermissions'
 import { filterPermissionCodesByScope, rolePermissionProgress } from '../utils/rolePermissionProgress'
+import SelectButton from '../components/SelectButton.vue'
 
 const toast = useToastStore()
 const { canPlatform } = usePermissions()
@@ -656,12 +657,14 @@ onMounted(async () => {
         <span class="flex items-center gap-1.5 font-semibold text-ink-soft">旗下 DEV / QA 团队默认角色</span>
         <label class="flex items-center gap-1.5 text-slate-500">DEV
           <select v-model="devRoleId" class="input !w-40 !py-1 text-[11px]" :disabled="isReadOnly">
+            <SelectButton />
             <option :value="null">无访问权限</option>
             <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
           </select>
         </label>
         <label class="flex items-center gap-1.5 text-slate-500">QA
           <select v-model="qaRoleId" class="input !w-40 !py-1 text-[11px]" :disabled="isReadOnly">
+            <SelectButton />
             <option :value="null">无访问权限</option>
             <option v-for="role in projectRoleOptions" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
           </select>
@@ -815,10 +818,12 @@ onMounted(async () => {
       <p class="text-[11px] text-slate-500">作用域：{{ SCOPE_LABEL[createForm.scope] }}（仅可勾选同作用域权限）</p>
       <div v-if="createForm.scope === 'DOMAIN'" class="grid gap-3 sm:grid-cols-2">
         <div><label class="label">派生 DEV 角色</label>
-          <select v-model="createForm.dev_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in grantableProjectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
+          <select v-model="createForm.dev_role_id" class="input">
+            <SelectButton /><option :value="null">无访问权限</option><option v-for="role in grantableProjectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
         </div>
         <div><label class="label">派生 QA 角色</label>
-          <select v-model="createForm.qa_role_id" class="input"><option :value="null">无访问权限</option><option v-for="role in grantableProjectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
+          <select v-model="createForm.qa_role_id" class="input">
+            <SelectButton /><option :value="null">无访问权限</option><option v-for="role in grantableProjectRoleOptions" :key="role.id" :value="role.id">{{ role.name }}</option></select>
         </div>
       </div>
       <div class="max-h-72 overflow-y-auto rounded-xl border border-line p-2">

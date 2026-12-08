@@ -9,6 +9,7 @@ import PageHeader from '../components/PageHeader.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import { readPageSize, savePageSize } from '../utils/pagination'
 import type { AuditLog } from '../types'
+import SelectButton from '../components/SelectButton.vue'
 
 const toast = useToastStore()
 const auth = useAuthStore()
@@ -206,10 +207,12 @@ onMounted(() => {
     <input v-model="dateTo" type="date" class="input !h-8 !w-36 !py-1 text-xs" />
     <input v-model="action" class="input !h-8 !w-44 !py-1 text-xs" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
     <select v-if="canReadPlatformAudit" v-model="scopeMode" class="input !h-8 !w-32 !py-1 text-xs">
+      <SelectButton />
       <option value="project">当前项目</option>
       <option value="all">全平台</option>
     </select>
     <select v-model="resource" class="input !h-8 !w-32 !py-1 text-xs">
+      <SelectButton />
       <option value="all">全部资源</option>
       <option value="user">用户</option>
       <option value="role">角色</option>
@@ -218,6 +221,7 @@ onMounted(() => {
       <option value="task">任务</option>
     </select>
     <select v-model="result" class="input !h-8 !w-28 !py-1 text-xs">
+      <SelectButton />
       <option value="all">全部结果</option>
       <option value="success">成功</option>
       <option value="failed">失败</option>

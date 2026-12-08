@@ -3963,7 +3963,7 @@ function openDraftResult(): void {
         :class="
           embedded
             ? 'flex h-full min-h-0 w-full'
-            : 'fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm'
+            : 'fixed inset-0 z-50 bg-slate-950/25 backdrop-blur-[2px]'
         "
         @pointerdown="onBackdropPointerDown"
         @click="onBackdropClick"
@@ -4121,7 +4121,10 @@ function openDraftResult(): void {
                   <span class="text-[9px] text-slate-400">条候选，生成后可切换对比</span>
                 </div>
                 <p class="mt-2 flex items-start gap-1.5 text-[9.5px] leading-relaxed text-slate-400">
-                  <span class="mt-0.5 text-indigo-500">✦</span>
+                  <svg class="mt-px h-3 w-3 shrink-0 text-indigo-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3.5l1.9 4.9 4.9 1.9-4.9 1.9L12 17.1l-1.9-4.9-4.9-1.9 4.9-1.9L12 3.5Z" />
+                    <path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z" />
+                  </svg>
                   <span>
                     <template v-if="aiMeta">
                       会参考
@@ -4202,7 +4205,9 @@ function openDraftResult(): void {
                   :key="warning"
                   class="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-[9.5px] leading-relaxed text-amber-800"
                 >
-                  <span class="mt-px shrink-0">⚠</span>
+                  <svg class="mt-px h-3 w-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 9v4m0 4h.01M10.3 4.2 2.7 17.5A1.8 1.8 0 0 0 4.3 20h15.4a1.8 1.8 0 0 0 1.6-2.5L13.7 4.2a1.8 1.8 0 0 0-3.4 0Z" />
+                  </svg>
                   <span>{{ warning }}</span>
                 </div>
 
@@ -4211,7 +4216,9 @@ function openDraftResult(): void {
                   :key="warning"
                   class="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-[9.5px] leading-relaxed text-amber-800"
                 >
-                  <span class="mt-px shrink-0">⚠</span>
+                  <svg class="mt-px h-3 w-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 9v4m0 4h.01M10.3 4.2 2.7 17.5A1.8 1.8 0 0 0 4.3 20h15.4a1.8 1.8 0 0 0 1.6-2.5L13.7 4.2a1.8 1.8 0 0 0-3.4 0Z" />
+                  </svg>
                   <span>{{ warning }}</span>
                 </div>
 

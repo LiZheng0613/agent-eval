@@ -36,6 +36,7 @@ import SelfCheckBlock from './case-trace/SelfCheckBlock.vue'
 import SelfCheckPanel from './case-trace/SelfCheckPanel.vue'
 import JudgePanel from './case-trace/JudgePanel.vue'
 import { usePermissions } from '../../composables/usePermissions'
+import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{
   detail: ExecutionDetail | null
@@ -1770,6 +1771,7 @@ async function copyTraceUid(): Promise<void> {
           <label class="block space-y-1">
             <span class="text-[11px] text-slate-500">问题归属</span>
             <select v-model="annotationIssueType" class="input">
+              <SelectButton />
               <option value="">未选择</option>
               <option v-for="option in ISSUE_TYPE_OPTIONS" :key="option.value" :value="option.value">
                 {{ option.label }}

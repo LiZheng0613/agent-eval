@@ -585,7 +585,13 @@ function summaryClass(): string {
                     <td>{{ row.releaseHint || '—' }}</td>
                     <td>
                       <span class="release" :class="row.releasedTurn !== null ? 'ok' : 'no'">
-                        {{ row.releasedTurn !== null ? `✓ T${row.releasedTurn} 已释放` : '✕ 未释放' }}
+                        <svg v-if="row.releasedTurn !== null" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m5 12 4 4L19 6" />
+                        </svg>
+                        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+                          <path d="M6 6l12 12M18 6 6 18" />
+                        </svg>
+                        {{ row.releasedTurn !== null ? `T${row.releasedTurn} 已释放` : '未释放' }}
                       </span>
                     </td>
                   </tr>
@@ -1175,11 +1181,16 @@ function summaryClass(): string {
 .release {
   display: inline-flex;
   align-items: center;
+  gap: 3px;
   border-radius: 999px;
   padding: 1px 6px;
   font-size: 9.5px;
   font-weight: 600;
   white-space: nowrap;
+}
+.release svg {
+  width: 10px;
+  height: 10px;
 }
 .release.ok {
   border: 1px solid #a7f3d0;

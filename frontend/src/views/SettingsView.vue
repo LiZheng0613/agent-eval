@@ -2009,6 +2009,7 @@ onMounted(() => {
             class="input !h-8 !w-32 !py-1 text-xs"
             @change="loadEnvironments"
           >
+            <SelectButton />
             <option value="ALL">全部</option>
             <option value="SHARED">团队共享</option>
             <option value="PERSONAL">我的环境</option>
@@ -2623,6 +2624,7 @@ onMounted(() => {
                 class="input h-8 max-w-[240px] text-xs"
                 @change="runPreview"
               >
+                <SelectButton />
                 <option v-for="item in previewCases" :key="item.id" :value="item.id">
                   {{ item.name }} · {{ item.code }}
                 </option>
@@ -2942,6 +2944,7 @@ onMounted(() => {
             <div>
               <label class="label">绑定外部运行底座</label>
               <select v-model.number="envForm.telemetryProviderId" class="input text-sm">
+                <SelectButton />
                 <option :value="null">不绑定（跳过外部回填）</option>
                 <option v-for="provider in telemetryProviders" :key="provider.id" :value="provider.id">
                   [{{ provider.scope_type }}] {{ provider.code }} · {{ provider.name }}
@@ -2976,6 +2979,7 @@ onMounted(() => {
           <label class="flex items-center gap-2 text-sm text-slate-700">
             <span class="shrink-0">可见性</span>
             <select v-model="envForm.visibility" class="input !w-44" :disabled="!canInProject('environment:write')">
+              <SelectButton />
               <option value="PERSONAL">个人环境</option>
               <option value="SHARED" :disabled="currentStage === 'QA' && !canInProject('env:manage_shared')">共享环境{{ currentStage === 'QA' && !canInProject('env:manage_shared') ? '（无权限）' : '' }}</option>
             </select>
@@ -3103,6 +3107,7 @@ onMounted(() => {
             :disabled="debugLoadingCases || !debugCases.length"
             @change="applyDebugCase"
           >
+            <SelectButton />
             <option v-if="debugLoadingCases" :value="null">加载用例中…</option>
             <option v-else-if="!debugCases.length" :value="null">暂无用例</option>
             <option v-for="item in debugCases" :key="item.id" :value="item.id">
@@ -3585,6 +3590,7 @@ onMounted(() => {
       <div v-else>
         <label class="label">要同步的本阶段环境</label>
         <select v-model="syncTargetEnvId" class="input">
+          <SelectButton />
           <option v-for="env in environments" :key="env.id" :value="env.id">{{ env.name }}（{{ env.code }}）</option>
         </select>
       </div>

@@ -4,7 +4,7 @@
  * 由 App.vue 挂载一次，业务侧通过 useConfirm()/confirmAction() 调用。
  *
  * 交互与视觉与 BaseModal 保持一致：
- * - 遮罩 bg-slate-900/40 + backdrop-blur，卡片复用 .card / animate-fade-up
+ * - 遮罩 bg-slate-950/25 + backdrop-blur-[2px]，卡片复用 .card / animate-fade-up
  * - Esc / 点击遮罩 = 取消，焦点默认落在「取消」上，避免误触删除
  * - 打开时锁定页面滚动，关闭后把焦点还给触发元素
  */
@@ -108,7 +108,7 @@ onBeforeUnmount(() => {
     <div
       v-if="state.open"
       :key="state.seq"
-      class="confirm-overlay fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm"
+      class="confirm-overlay fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/25 p-4 backdrop-blur-[2px]"
       @click.self="cancel"
     >
       <div

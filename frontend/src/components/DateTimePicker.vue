@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useEscLayer } from '../composables/useEscLayer'
+import SelectButton from './SelectButton.vue'
 
 /**
  * 自定义日期时间选择器（YYYY-MM-DDTHH:mm）。
@@ -276,18 +277,20 @@ onBeforeUnmount(() => {
         <div class="mt-2.5 flex items-center gap-1.5 border-t border-line-soft pt-2.5">
           <span class="text-[11px] text-slate-500">时间</span>
           <select
-            class="input w-[62px] px-2 py-1 text-xs tabular-nums"
+            class="input w-[74px] px-2 py-1 text-xs tabular-nums"
             :value="pad(draft.getHours())"
             @change="selectHour(($event.target as HTMLSelectElement).value)"
           >
+            <SelectButton />
             <option v-for="item in HOURS" :key="item" :value="item">{{ item }}</option>
           </select>
           <span class="text-xs text-slate-400">:</span>
           <select
-            class="input w-[62px] px-2 py-1 text-xs tabular-nums"
+            class="input w-[74px] px-2 py-1 text-xs tabular-nums"
             :value="pad(draft.getMinutes())"
             @change="selectMinute(($event.target as HTMLSelectElement).value)"
           >
+            <SelectButton />
             <option v-for="item in MINUTES" :key="item" :value="item">{{ item }}</option>
           </select>
           <button

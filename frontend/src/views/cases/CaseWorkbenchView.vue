@@ -1455,7 +1455,12 @@ const caseTypeCount = computed(() => ({
       </template>
       <template #sub>
         <p class="page-sub">
-          布局、展示列、左侧分类/标签栏、界面搜索栏条件及默认过滤均可按视图定制；点击右上 ⚙ 配置或预览。
+          布局、展示列、左侧分类/标签栏、界面搜索栏条件及默认过滤均可按视图定制；点击右上
+          <svg class="inline-block h-3 w-3 -translate-y-px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+          </svg>
+          配置或预览。
         </p>
       </template>
       <template #actions>
@@ -1463,7 +1468,10 @@ const caseTypeCount = computed(() => ({
         <ActionMenu v-if="flowMenuItems.length" :items="flowMenuItems" label="跨团队流转" size="sm" />
         <ActionMenu v-if="ioMenuItems.length" :items="ioMenuItems" label="导入 / 导出" size="sm" />
         <button v-if="canBatchTask" class="btn-ghost" title="选择当前页、跨页筛选结果或全部启用用例执行" @click="openBatch">
-          ✓ 批量执行<span v-if="selectedActiveIds.length">（{{ selectedActiveIds.length }}）</span>
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m5 12 4 4L19 6" />
+          </svg>
+          批量执行<span v-if="selectedActiveIds.length">（{{ selectedActiveIds.length }}）</span>
         </button>
         <button v-if="canCreateCase" class="btn-primary" @click="openCreate">＋ 新建用例</button>
         <button
@@ -1611,7 +1619,8 @@ const caseTypeCount = computed(() => ({
               {{ caseTypeCount.static }} · 动态 {{ caseTypeCount.dynamic }}）
             </span>
             <div class="case-pager">
-              <select :value="pageSize" class="case-slim-select" @change="changePageSize(Number(($event.target as HTMLSelectElement).value))">
+              <select :value="pageSize" class="input case-slim-select" @change="changePageSize(Number(($event.target as HTMLSelectElement).value))">
+                <SelectButton />
                 <option v-for="size in PAGE_SIZE_OPTIONS" :key="size" :value="size">每页 {{ size }} 条</option>
               </select>
               <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" :disabled="page <= 1 || loading" @click="goPage(page - 1)">

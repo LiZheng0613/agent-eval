@@ -26,6 +26,7 @@ import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { errorMessage } from '../../utils/errors'
+import SelectButton from '../../components/SelectButton.vue'
 
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
@@ -616,6 +617,7 @@ onMounted(load)
           <div>
             <label class="label">插件类型</label>
             <select v-model="form.provider_type" class="input">
+              <SelectButton />
               <option v-for="item in providerTypes" :key="item.provider_type" :value="item.provider_type">
                 {{ item.display_name }}
               </option>

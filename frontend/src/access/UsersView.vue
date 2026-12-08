@@ -18,6 +18,7 @@ import type {
 } from '../types'
 import { usePermissions } from '../composables/usePermissions'
 import { onboardingApi } from '../api/onboarding'
+import SelectButton from '../components/SelectButton.vue'
 
 const auth = useAuthStore()
 
@@ -574,10 +575,12 @@ onBeforeUnmount(() => {
         />
       </label>
       <select v-model="roleFilter" class="input !h-8 !w-36 !py-1 text-xs">
+        <SelectButton />
         <option value="all">全部角色</option>
         <option v-for="role in platformRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
       </select>
       <select v-model="statusFilter" class="input !h-8 !w-32 !py-1 text-xs">
+        <SelectButton />
         <option value="all">全部状态</option>
         <option value="PENDING">待审批</option>
         <option value="ACTIVE">启用</option>
@@ -695,15 +698,15 @@ onBeforeUnmount(() => {
     <Transition name="drawer">
       <div v-if="drawerOpen" class="fixed inset-0 z-50 pointer-events-none">
         <div
-          class="absolute inset-0 bg-slate-900/10 pointer-events-auto"
+          class="absolute inset-0 bg-slate-950/25 backdrop-blur-[2px] pointer-events-auto"
           @pointerdown="onBackdropPointerDown"
           @click="onBackdropClick"
         />
         <aside class="pointer-events-auto absolute right-4 top-20 bottom-4 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-line bg-white shadow-2xl max-md:right-2 max-md:top-16">
           <div class="flex items-center justify-between border-b border-line-soft px-4 py-3">
             <div>
-              <p class="text-[11px] font-semibold text-ink">{{ createMode ? '新建用户' : '用户详情' }}</p>
-              <p class="mt-0.5 text-[9px] text-slate-400">{{ createMode ? '账号创建后默认要求首次登录改密' : '账号、角色与权限' }}</p>
+              <p class="text-sm font-semibold text-ink">{{ createMode ? '新建用户' : '用户详情' }}</p>
+              <p class="mt-1 text-xs text-slate-500">{{ createMode ? '账号创建后默认要求首次登录改密' : '账号、角色与权限' }}</p>
             </div>
             <button class="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-canvas hover:text-ink" title="关闭" aria-label="关闭" @click="closeDrawer">
               <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -899,6 +902,7 @@ onBeforeUnmount(() => {
                     :value="domainAssignments.find((item) => item.domain_id === domain.id)?.role_id"
                     @change="setDomainRole(domain.id, Number(($event.target as HTMLSelectElement).value))"
                   >
+                    <SelectButton />
                     <option v-for="role in domainRoles" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
                   </select>
                 </div>

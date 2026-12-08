@@ -15,6 +15,7 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { ApiTokenItem } from '../types'
 import { copyText } from '../utils/clipboard'
+import SelectButton from './SelectButton.vue'
 
 const props = withDefaults(defineProps<{ open: boolean; mode?: 'manage' | 'create' }>(), {
   mode: 'manage',
@@ -241,6 +242,7 @@ function close(): void {
           <div v-if="needsProject" class="min-w-0">
             <label class="label" for="mcp-token-project">锁定项目</label>
             <select id="mcp-token-project" v-model="projectId" class="input">
+              <SelectButton />
               <option v-for="p in eligibleProjects" :key="p.id" :value="p.id">{{ p.name }} · {{ p.stage }}</option>
             </select>
           </div>

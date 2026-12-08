@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { AssetScope } from '../types'
+import SelectButton from './SelectButton.vue'
 
 const model = defineModel<AssetScope>({ required: true })
 const auth = useAuthStore()
@@ -16,6 +17,7 @@ const canDomain = computed(
 
 <template>
   <select v-model="model" class="input" title="共享范围">
+    <SelectButton />
     <option value="STAGE">仅本团队</option>
     <option v-if="canDomain" value="DOMAIN">项目共享</option>
     <option v-if="auth.isAdmin" value="PLATFORM">平台共享</option>

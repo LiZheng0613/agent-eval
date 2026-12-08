@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { CaseFilterDescriptor, CaseRuntimeFilters } from '../../types'
+import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{
   filters: CaseRuntimeFilters
@@ -60,7 +61,10 @@ function onMultiChange(key: string, event: Event): void {
   >
     <template v-for="descriptor in descriptors" :key="descriptor.key">
       <div v-if="descriptor.control === 'text' && descriptor.key === 'keyword'" class="case-search-box">
-        <span aria-hidden="true">🔍</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.2-3.2" />
+        </svg>
         <input
           :value="valueOf(descriptor.key)"
           :placeholder="descriptor.placeholder || '搜索…'"
@@ -69,7 +73,7 @@ function onMultiChange(key: string, event: Event): void {
       </div>
       <input
         v-else-if="descriptor.control === 'text'"
-        class="case-slim-input"
+        class="input case-slim-input"
         :value="valueOf(descriptor.key)"
         :placeholder="descriptor.placeholder || `输入${descriptor.label}…`"
         @input="emit('update-field', descriptor.key, ($event.target as HTMLInputElement).value)"
@@ -77,7 +81,7 @@ function onMultiChange(key: string, event: Event): void {
       <select
         v-else-if="descriptor.control === 'multi'"
         multiple
-        class="case-slim-select"
+        class="input case-slim-select"
         @change="onMultiChange(descriptor.key, $event)"
       >
         <option
@@ -91,10 +95,11 @@ function onMultiChange(key: string, event: Event): void {
       </select>
       <select
         v-else
-        class="case-slim-select"
+        class="input case-slim-select"
         :value="valueOf(descriptor.key)"
         @change="emit('update-field', descriptor.key, ($event.target as HTMLSelectElement).value)"
       >
+        <SelectButton />
         <option
           v-for="option in descriptor.options ?? []"
           :key="option.value"

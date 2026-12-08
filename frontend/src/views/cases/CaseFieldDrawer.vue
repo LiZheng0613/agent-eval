@@ -7,6 +7,7 @@ import type {
   CaseFieldType,
 } from '../../types'
 import { useConfirm } from '../../composables/useConfirm'
+import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{
   fields: CaseFieldDefinition[]
@@ -182,7 +183,11 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
           <h3>自定义字段</h3>
           <p class="case-drawer__sub">字段创建后可立即用于表格列、搜索条件、默认过滤与左侧聚合。</p>
         </div>
-        <button type="button" class="case-icon-btn" aria-label="关闭" @click="emit('close')">×</button>
+        <button type="button" class="case-icon-btn" aria-label="关闭" @click="emit('close')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6 6 18" />
+          </svg>
+        </button>
       </header>
 
       <div class="case-drawer__body">
@@ -203,7 +208,10 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
             title="编辑字段"
             @click="startEdit(field)"
           >
-            ✎
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+              <path d="m14.5 6.5 3 3" />
+            </svg>
           </button>
           <button
             v-if="canUpdate && !field.is_system"
@@ -212,7 +220,9 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
             title="软删除字段"
             @click="requestDelete(field)"
           >
-            🗑
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-9 0 1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
+            </svg>
           </button>
         </div>
         <div v-if="!fields.length" class="case-explorer-hint">暂无自定义字段</div>
@@ -226,18 +236,19 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
               字段 key
               <input
                 v-model="form.key"
-                class="case-field-form__key"
+                class="input case-field-form__key"
                 placeholder="business_line"
                 :disabled="editingId !== null"
               />
             </label>
             <label>
               展示名称
-              <input v-model="form.label" class="case-field-form__label" placeholder="业务线" />
+              <input v-model="form.label" class="input case-field-form__label" placeholder="业务线" />
             </label>
             <label>
               类型
-              <select v-model="form.field_type" class="case-field-form__type">
+              <select v-model="form.field_type" class="input case-field-form__type">
+                <SelectButton />
                 <option v-for="type in (['TEXT', 'TEXTAREA', 'NUMBER', 'SELECT', 'MULTI_SELECT', 'DATE', 'DATETIME', 'USER', 'URL', 'BOOLEAN'] as const)" :key="type" :value="type">
                   {{ type }}
                 </option>
@@ -245,7 +256,8 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
             </label>
             <label>
               适用范围
-              <select v-model="form.applies_to" class="case-field-form__applies-to">
+              <select v-model="form.applies_to" class="input case-field-form__applies-to">
+                <SelectButton />
                 <option value="ALL">全部</option>
                 <option value="SINGLE">单轮</option>
                 <option value="STATIC_MULTI">静态多轮</option>
@@ -254,11 +266,11 @@ async function requestDelete(field: CaseFieldDefinition): Promise<void> {
             </label>
             <label v-if="form.field_type === 'SELECT' || form.field_type === 'MULTI_SELECT'" class="case-form-grid__full">
               选项（每行 value|label）
-              <textarea v-model="form.optionsText" class="case-field-form__options" rows="3" />
+              <textarea v-model="form.optionsText" class="input case-field-form__options" rows="3" />
             </label>
             <label class="case-form-grid__full">
               默认值（留空表示无默认值）
-              <input v-model="form.defaultValueText" class="case-field-form__default" placeholder="可选" />
+              <input v-model="form.defaultValueText" class="input case-field-form__default" placeholder="可选" />
             </label>
             <label class="case-form-grid__full case-field-row__toggle">
               <input v-model="form.required" class="case-field-form__required" type="checkbox" />

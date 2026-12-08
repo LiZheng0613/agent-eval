@@ -8,6 +8,7 @@ import type {
   CaseWorkbenchConfig,
 } from '../../types'
 import { copyConfig, defaultWorkbenchConfig, moveColumn } from '../../utils/caseWorkbench'
+import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -96,10 +97,10 @@ watch(
   { immediate: true, deep: false },
 )
 
-const layoutOptions: Array<{ value: CaseWorkbenchConfig['layout']; label: string; icon: string }> = [
-  { value: 'TABLE', label: '表格视图', icon: '▤' },
-  { value: 'CARD', label: '卡片墙', icon: '▦' },
-  { value: 'SPLIT', label: '列表 + 详情分栏', icon: '◫' },
+const layoutOptions: Array<{ value: CaseWorkbenchConfig['layout']; label: string }> = [
+  { value: 'TABLE', label: '表格视图' },
+  { value: 'CARD', label: '卡片墙' },
+  { value: 'SPLIT', label: '列表 + 详情分栏' },
 ]
 
 const densityOptions = [
@@ -359,7 +360,9 @@ function setAsDefault(): void {
                 title="删除此视图"
                 @click.stop="emit('delete-view', view.id)"
               >
-                🗑
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-9 0 1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
+                </svg>
               </button>
             </div>
           </div>
@@ -393,11 +396,12 @@ function setAsDefault(): void {
         <div class="case-form-grid">
           <label class="case-form-grid__full">
             当前配置视图名称
-            <input :value="name" placeholder="例如：本周待排查失败用例" @input="onNameInput" />
+            <input class="input" :value="name" placeholder="例如：本周待排查失败用例" @input="onNameInput" />
           </label>
           <label>
             共享范围
-            <select :value="scope" @change="onScopeChange(($event.target as HTMLSelectElement).value)">
+            <select class="input" :value="scope" @change="onScopeChange(($event.target as HTMLSelectElement).value)">
+              <SelectButton />
               <option value="PERSONAL">个人视图（仅自己）</option>
               <option value="TEAM" :disabled="!canShareTeam">团队共享视图</option>
             </select>
@@ -405,9 +409,11 @@ function setAsDefault(): void {
           <label>
             默认排序
             <select
+              class="input"
               :value="config.sortBy"
               @change="patch({ sortBy: ($event.target as HTMLSelectElement).value as CaseWorkbenchConfig['sortBy'] })"
             >
+              <SelectButton />
               <option v-for="option in sortOptions" :key="option.value" :value="option.value">
                 {{ option.label }}
               </option>
@@ -416,16 +422,18 @@ function setAsDefault(): void {
           <label>
             排序方向
             <select
+              class="input"
               :value="config.sortDir"
               @change="patch({ sortDir: ($event.target as HTMLSelectElement).value === 'asc' ? 'asc' : 'desc' })"
             >
+              <SelectButton />
               <option value="desc">降序</option>
               <option value="asc">升序</option>
             </select>
           </label>
           <label class="case-form-grid__full">
             视图说明（可选）
-            <input :value="description" placeholder="说明该视图的使用场景" @input="onDescriptionInput" />
+            <input class="input" :value="description" placeholder="说明该视图的使用场景" @input="onDescriptionInput" />
           </label>
         </div>
 
@@ -440,7 +448,20 @@ function setAsDefault(): void {
               :class="{ 'is-active': config.layout === option.value }"
               @click="patch({ layout: option.value })"
             >
-              <span>{{ option.icon }}</span>
+              <svg v-if="option.value === 'TABLE'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+                <path d="M3.5 9.5h17M9.5 9.5v10" />
+              </svg>
+              <svg v-else-if="option.value === 'CARD'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3.5" y="4.5" width="7" height="7" rx="1.6" />
+                <rect x="13.5" y="4.5" width="7" height="7" rx="1.6" />
+                <rect x="3.5" y="14.5" width="7" height="5" rx="1.6" />
+                <rect x="13.5" y="14.5" width="7" height="5" rx="1.6" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+                <path d="M12 4.5v15" />
+              </svg>
               <span>{{ option.label }}</span>
             </button>
           </div>
@@ -457,7 +478,13 @@ function setAsDefault(): void {
               :class="{ 'is-on': config.searchFields.includes(descriptor.key) }"
               @click="toggleSearchField(descriptor.key)"
             >
-              {{ config.searchFields.includes(descriptor.key) ? '✓' : '＋' }} {{ descriptor.label }}
+              <svg v-if="config.searchFields.includes(descriptor.key)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m5 12 4 4L19 6" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              {{ descriptor.label }}
             </button>
           </div>
         </section>
@@ -471,18 +498,22 @@ function setAsDefault(): void {
               class="case-preset-row"
             >
               <select
+                class="input"
                 :value="rule.field"
                 @change="updatePresetRule(index, 'field', ($event.target as HTMLSelectElement).value)"
               >
+                <SelectButton />
                 <option v-for="option in presetFieldOptions" :key="option.key" :value="option.key">
                   {{ option.label }}
                 </option>
               </select>
               <select
                 v-if="presetFieldOptions.find((item) => item.key === rule.field)?.options"
+                class="input"
                 :value="rule.value"
                 @change="updatePresetRule(index, 'value', ($event.target as HTMLSelectElement).value)"
               >
+                <SelectButton />
                 <option
                   v-for="option in presetFieldOptions.find((item) => item.key === rule.field)?.options ?? []"
                   :key="option.value"
@@ -493,6 +524,7 @@ function setAsDefault(): void {
               </select>
               <input
                 v-else
+                class="input"
                 :value="rule.value"
                 placeholder="输入条件值"
                 @input="updatePresetRule(index, 'value', ($event.target as HTMLInputElement).value)"
@@ -524,10 +556,12 @@ function setAsDefault(): void {
             <label class="case-toggle-row" :class="{ 'is-disabled': !config.explorer.visible }">
               <span style="padding-left: 14px">↳ 上半区聚合维度</span>
               <select
+                class="input"
                 :value="config.explorer.facetField"
                 :disabled="!config.explorer.visible"
                 @change="patchExplorer({ facetField: ($event.target as HTMLSelectElement).value })"
               >
+                <SelectButton />
                 <option v-for="option in facetOptions" :key="option.value" :value="option.value">
                   {{ option.label }}
                 </option>
@@ -551,9 +585,11 @@ function setAsDefault(): void {
             <label>
               表格行高密度
               <select
+                class="input"
                 :value="config.density"
                 @change="patch({ density: ($event.target as HTMLSelectElement).value as CaseWorkbenchConfig['density'] })"
               >
+                <SelectButton />
                 <option v-for="option in densityOptions" :key="option.value" :value="option.value">
                   {{ option.label }}
                 </option>
@@ -562,9 +598,11 @@ function setAsDefault(): void {
             <label>
               分组依据
               <select
+                class="input"
                 :value="config.groupBy"
                 @change="patch({ groupBy: ($event.target as HTMLSelectElement).value })"
               >
+                <SelectButton />
                 <option v-for="option in groupOptions" :key="option.value" :value="option.value">
                   {{ option.label }}
                 </option>
@@ -596,7 +634,9 @@ function setAsDefault(): void {
                 title="固定列"
                 @click="pinColumn(column.key)"
               >
-                📌
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 17v5M9 3h6l-1 6 3.5 3.5H6.5L10 9 9 3Z" />
+                </svg>
               </button>
               <button type="button" class="case-icon-btn" title="上移" :disabled="index === 0" @click="reorderColumn(column.key, -1)">
                 ↑

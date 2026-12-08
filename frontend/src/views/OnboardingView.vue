@@ -18,6 +18,7 @@ import type {
   WorkspaceRole,
 } from '../types'
 import { applyJoinOutcomeToSelection, submitProjectJoinRequests } from '../utils/joinRequests'
+import SelectButton from '../components/SelectButton.vue'
 
 const toast = useToastStore()
 const workspace = useWorkspaceStore()
@@ -240,6 +241,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
           <div class="mt-2.5 flex items-center gap-2">
             <span class="shrink-0 text-xs text-slate-500">团队角色</span>
             <select v-model="selectedProjectRole" class="input !w-52 !py-1.5 text-xs">
+              <SelectButton />
               <option v-for="role in roles.PROJECT" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
           </div>
@@ -262,6 +264,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
           <div class="mt-2 flex items-center gap-2">
             <span class="text-[11px] text-slate-500">项目角色</span>
             <select v-model="selectedDomainRole" class="input sm:max-w-xs">
+              <SelectButton />
               <option v-for="role in roles.DOMAIN" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
           </div>

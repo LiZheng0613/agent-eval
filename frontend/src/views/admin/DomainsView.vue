@@ -28,6 +28,7 @@ import type {
   PendingApprovals,
   WorkspaceRole,
 } from '../../types'
+import SelectButton from '../../components/SelectButton.vue'
 
 const auth = useAuthStore()
 const workspace = useWorkspaceStore()
@@ -444,6 +445,7 @@ async function submitAddProject(): Promise<void> {
           <span class="font-mono text-[11px] text-slate-500">{{ item.domain_code }}</span>
           <span class="min-w-0 flex-1">{{ item.display_name ?? item.username }} 申请{{ item.request_kind === 'UPGRADE' ? '升权为' : '加入为' }} {{ item.requested_role_code }}</span>
           <select v-if="item.status === 'PENDING'" v-model="item.approved_role_id" class="input !w-40 !py-1 text-xs">
+            <SelectButton />
             <option v-for="role in domainRoles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
           <template v-if="item.status === 'PENDING'">
@@ -456,6 +458,7 @@ async function submitAddProject(): Promise<void> {
           <span class="font-mono text-[11px] text-slate-500">{{ item.project_code }}</span>
           <span class="min-w-0 flex-1">{{ item.display_name ?? item.username }} 申请{{ item.request_kind === 'UPGRADE' ? '升权为' : '加入为' }} {{ item.requested_role_code }}</span>
           <select v-if="item.status === 'PENDING'" v-model="item.approved_role_id" class="input !w-40 !py-1 text-xs">
+            <SelectButton />
             <option v-for="role in projectRoles" :key="role.id" :value="role.id" :selected="role.id === item.requested_role_id">{{ role.name }}</option>
           </select>
           <template v-if="item.status === 'PENDING'">
@@ -481,6 +484,7 @@ async function submitAddProject(): Promise<void> {
           <div>
             <label class="label">任命角色</label>
             <select v-model="inviteRoleId" class="input !w-40">
+              <SelectButton />
               <option v-if="grantableMemberRoles.length === 0" :value="null" disabled>暂无可选角色</option>
               <option v-for="role in grantableMemberRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
             </select>
@@ -508,6 +512,7 @@ async function submitAddProject(): Promise<void> {
                 <td class="td text-xs">{{ m.display_name }} <span class="font-mono text-[11px] text-slate-500">{{ m.username }}{{ m.email_masked ? ` · ${m.email_masked}` : '' }}</span></td>
                 <td class="td">
                   <select v-if="m.can_manage !== false" class="input !w-44 !py-1 text-xs" :value="m.role_id" @change="changeMemberRole(m, Number(($event.target as HTMLSelectElement).value))">
+                    <SelectButton />
                     <option v-for="role in grantableMemberRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
                   </select>
                   <span v-else class="tag" title="同级或更高权限成员，不可由当前账号调整">{{ m.role_name }}</span>
@@ -562,6 +567,7 @@ async function submitAddProject(): Promise<void> {
         <div>
           <label class="label">团队类型</label>
           <select v-model="addProjectForm.stage" class="input">
+            <SelectButton />
             <option value="DEV">DEV（开发团队）</option>
             <option value="QA">QA（测试团队）</option>
           </select>

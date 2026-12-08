@@ -15,6 +15,7 @@ import { errorMessage } from '../../utils/errors'
 import { formatDateTime } from '../../utils/format'
 import { useToastStore } from '../../stores/toast'
 import ApprovalStatusPill from './ApprovalStatusPill.vue'
+import SelectButton from '../../components/SelectButton.vue'
 
 const props = defineProps<{ approvalId: number | null; open: boolean }>()
 const emit = defineEmits<{ close: []; changed: [id: number] }>()
@@ -325,7 +326,7 @@ const canShowPreserveGolden = computed(
 <template>
   <div
     v-if="open"
-    class="approval-overlay fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm"
+    class="approval-overlay fixed inset-0 z-50 bg-slate-950/25 backdrop-blur-[2px]"
     @pointerdown="onBackdropPointerDown"
     @click="onBackdropClick"
   >
@@ -814,6 +815,7 @@ const canShowPreserveGolden = computed(
             >
               <span class="text-[11px] text-slate-500">通过时指定角色（默认沿用申请角色）</span>
               <select v-if="roleOptions.length" v-model.number="approvedRoleId" class="input mt-1">
+                <SelectButton />
                 <option v-for="role in roleOptions" :key="role.id" :value="role.id">
                   {{ role.name }}（{{ role.code }}）
                 </option>

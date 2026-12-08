@@ -25,6 +25,7 @@ import { useToastStore } from '../stores/toast'
 import { usePermissions } from '../composables/usePermissions'
 import { onboardingApi } from '../api/onboarding'
 import { useWorkspaceStore } from '../stores/workspace'
+import SelectButton from '../components/SelectButton.vue'
 
 // KeepAlive 需要稳定的组件名：从轨迹页返回时保留当前草稿与试运行结果。
 defineOptions({ name: 'CaseDebugWorkbench' })
@@ -815,7 +816,11 @@ watch(
                 class="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-3"
               >
                 <p class="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
-                  <span class="grid h-4 w-4 place-items-center rounded-full bg-emerald-500 text-[9px] text-white">✓</span>
+                  <span class="grid h-4 w-4 place-items-center rounded-full bg-emerald-500 text-white">
+                    <svg class="h-2.5 w-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m5 12 4 4L19 6" />
+                    </svg>
+                  </span>
                   已保存为 v{{ savedVersion }}
                 </p>
                 <p class="mt-1 text-[11px] leading-relaxed text-emerald-900/70">
@@ -863,6 +868,7 @@ watch(
                 class="input !h-8 !w-[180px] !py-0 text-xs leading-8"
                 :title="selectedEnvironment?.name ?? '未绑定环境'"
               >
+                <SelectButton />
                 <option :value="null">未绑定</option>
                 <option
                   v-for="env in environments"
@@ -883,6 +889,7 @@ watch(
                   class="input !h-8 !w-[180px] !py-0 text-xs leading-8"
                   :title="selectedQaTarget?.name ?? '选择已开放借用调测的 QA 共享环境'"
                 >
+                  <SelectButton />
                   <option :value="null">未选择</option>
                   <option v-for="target in qaDebugTargets" :key="target.id" :value="target.id" :title="target.name">
                     {{ target.name }}
