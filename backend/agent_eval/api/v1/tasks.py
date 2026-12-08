@@ -51,6 +51,7 @@ from agent_eval.db.session import (
     current_domain_id,
     current_project_id,
     get_db,
+    open_bypass_session,
     temporary_bypass_rls,
 )
 from agent_eval.models.enums import (
@@ -185,6 +186,9 @@ async def _purge_task_executions(
     删除仍在调用方事务内完成，保证与任务删除原子；执行态读模型重算改由
     ``_refresh_purged_case_stats`` 在提交后用独立事务分批完成，避免长事务内
     堆积大量 ``pg_advisory_xact_lock``，也避免重算失败污染删除事务。
+
+    R2-P2-08：删除前对执行行加 ``FOR UPDATE``，并依赖调用方已持有的任务行锁
+    阻止新执行入队，消除“最后一次空查询到删除任务之间又插入新执行”的窗口。
     """
     affected: dict[tuple[int, int], set[int]] = {}
     while True:
@@ -199,6 +203,7 @@ async def _purge_task_executions(
                 .where(ExecutionRecord.task_id == task_id)
                 .order_by(ExecutionRecord.id)
                 .limit(batch_size)
+                .with_for_update()
             )
         ).all()
         ids = [int(row[0]) for row in rows]
@@ -240,7 +245,9 @@ async def _refresh_purged_case_stats(
     for start in range(0, len(scopes), batch_size):
         chunk = scopes[start : start + batch_size]
         try:
-            async with SessionLocal() as stat_db:
+            # R2-P2-07：执行态读模型在 FORCE RLS 下必须有项目上下文；
+            # 独立事务使用受控 bypass，避免无请求上下文时更新 0 行 / 被策略拒绝。
+            async with open_bypass_session() as stat_db:
                 try:
                     for project_id, case_id, environment_ids in chunk:
                         await refresh_case_execution_stat_scopes(
@@ -1033,8 +1040,9 @@ async def batch_delete_tasks(
 ) -> TaskBatchDeleteResult:
     """批量硬删除任务及其执行明细。
 
-    不可删除（执行中/等待启动/仍有在途重试或派生批次）的任务不会中断整批，
-    单独归入 skipped 并说明原因；不存在的 id 归入 missing。
+    语义：逐任务独立事务提交（partial success）。不可删除（执行中/等待启动/
+    仍有在途重试或派生批次）的任务不会中断整批，单独归入 skipped 并说明原因；
+    不存在或查询后被并发删除的 id 归入 missing。调用方应分别处理三类结果。
     """
     task_ids = list(dict.fromkeys(int(task_id) for task_id in payload.ids))
     existing_ids = set(
@@ -1048,6 +1056,9 @@ async def batch_delete_tasks(
     )
     deleted_ids: list[int] = []
     skipped: list[TaskBatchDeleteSkipped] = []
+    missing: list[int] = [
+        task_id for task_id in task_ids if task_id not in existing_ids
+    ]
     for task_id in task_ids:
         if task_id not in existing_ids:
             continue
@@ -1056,6 +1067,9 @@ async def batch_delete_tasks(
             select(BatchTask).where(BatchTask.id == task_id).with_for_update()
         )
         if task is None:
+            # R2-P2-07：并发删除导致的“查得到但锁不到”必须计入 missing，
+            # 不能静默少删后仍向调用方报告全部成功。
+            missing.append(task_id)
             continue
         reason = await _task_delete_block_reason(db, task)
         if reason:
@@ -1072,14 +1086,13 @@ async def batch_delete_tasks(
         # 删除提交后再用独立事务分批重算统计，避免长事务与锁堆积。
         await _refresh_purged_case_stats(scopes)
         deleted_ids.append(task_id)
-    missing = [task_id for task_id in task_ids if task_id not in existing_ids]
     for task_id in deleted_ids:
         await control_store.clear(task_id)
     message = f"已删除 {len(deleted_ids)} 个任务"
     if skipped:
         message += f"，{len(skipped)} 个跳过"
     if missing:
-        message += f"，{len(missing)} 个不存在"
+        message += f"，{len(missing)} 个不存在或已被并发删除"
     return TaskBatchDeleteResult(
         deleted=len(deleted_ids),
         skipped=skipped,

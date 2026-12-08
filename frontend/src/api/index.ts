@@ -148,11 +148,15 @@ export interface CaseBatchDeleteQuery {
   exec_status?: string
   lucky_pass_only?: boolean
   custom_filters?: string
+  dry_run?: boolean
+  confirm_full_project?: boolean
 }
 
 export interface CaseBatchDeleteResult {
   deleted: number
   missing: number[]
+  matched_count?: number
+  dry_run?: boolean
   message: string
 }
 

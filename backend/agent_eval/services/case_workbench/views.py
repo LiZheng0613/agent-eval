@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from agent_eval.db.base import now
+from agent_eval.db.session import temporary_bypass_rls
 from agent_eval.models.case_workbench import CaseSavedView, CaseViewDefault
 from agent_eval.models.user import SysAuditLog
 
@@ -504,12 +505,16 @@ async def update_saved_view(
             # TEAM -> PERSONAL 后，其他用户指向该视图的默认指针立即失效；
             # 先物理清理，避免 GET /views/default 反复返回空壳记录。
             if next_scope == "PERSONAL":
-                await db.execute(
-                    delete(CaseViewDefault).where(
-                        CaseViewDefault.view_id == view.id,
-                        CaseViewDefault.user_id != user_id,
+                # R2-P2-06：个人视图 RLS 已按 user 收敛，跨用户清理默认指针
+                # 必须走受控 bypass；同时显式限定当前项目，避免越项目误删。
+                async with temporary_bypass_rls(db):
+                    await db.execute(
+                        delete(CaseViewDefault).where(
+                            CaseViewDefault.view_id == view.id,
+                            CaseViewDefault.project_id == int(project_id),
+                            CaseViewDefault.user_id != user_id,
+                        )
                     )
-                )
     view.updated_by = operator
     view.updated_at = now()
     _audit(
@@ -544,9 +549,14 @@ async def delete_saved_view(
     view.deleted_at = now()
     view.updated_by = operator
     # P3-5：软删除视图时同步清理所有用户的默认视图指针，避免悬空 404。
-    await db.execute(
-        delete(CaseViewDefault).where(CaseViewDefault.view_id == view.id)
-    )
+    # R2-P2-06：跨用户清理必须走受控 bypass，并限定当前项目。
+    async with temporary_bypass_rls(db):
+        await db.execute(
+            delete(CaseViewDefault).where(
+                CaseViewDefault.view_id == view.id,
+                CaseViewDefault.project_id == int(project_id),
+            )
+        )
     _audit(
         db,
         project_id=project_id,

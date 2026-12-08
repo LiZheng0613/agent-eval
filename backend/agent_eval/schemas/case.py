@@ -634,9 +634,12 @@ class CaseBatchDeleteRequest(BaseModel):
     case_tier: str | None = None
     risk_level: str | None = None
     exec_env_id: int | None = None
-    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = None
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER", "ERROR"] | None = None
     lucky_pass_only: bool = False
     custom_filters: str | None = None
+    # R2-P2-05：影响面保护；dry_run 只预览，confirm_full_project 用于全项目/大规模删除确认。
+    dry_run: bool = False
+    confirm_full_project: bool = False
 
     @field_validator("tag", "owner", "keyword", mode="before")
     @classmethod
@@ -702,6 +705,8 @@ class CaseBatchDeleteRequest(BaseModel):
 class CaseBatchDeleteResult(BaseModel):
     deleted: int
     missing: list[int] = Field(default_factory=list)
+    matched_count: int = 0
+    dry_run: bool = False
     message: str
 
 

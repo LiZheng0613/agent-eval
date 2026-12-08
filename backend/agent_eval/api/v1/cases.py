@@ -511,9 +511,16 @@ def _case_conditions(
     if priority:
         conditions.extend(_text_filter_conditions(TestCase.priority, priority))
     if owner:
-        owner_filter = keyword_condition((TestCase.owner,), owner)
-        if owner_filter is not None:
-            conditions.append(owner_filter)
+        if owner.strip() == EMPTY_FILTER_SENTINEL:
+            # R2-P2-02：负责人 facet 的“未分配”必须是 NULL/空白语义，
+            # 不能退化成字面量 ILIKE '__EMPTY__'。
+            conditions.extend(
+                _text_filter_conditions(TestCase.owner, EMPTY_FILTER_SENTINEL)
+            )
+        else:
+            owner_filter = keyword_condition((TestCase.owner,), owner)
+            if owner_filter is not None:
+                conditions.append(owner_filter)
     keyword_clauses = [
         clause
         for clause in (
@@ -661,7 +668,7 @@ async def _apply_case_workbench_filters(
     case_tier: str | None,
     risk_level: str | None,
     exec_env_id: int | None,
-    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None,
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER", "ERROR"] | None,
     lucky_pass_only: bool,
     custom_filters: str | None,
 ) -> tuple[Any, Any]:
@@ -698,20 +705,30 @@ async def _apply_case_workbench_filters(
         conditions.append(
             and_(stat.last_execution_id.is_not(None), stat.flaky_score >= 0.3)
         )
+    elif exec_status == "ERROR":
+        # R2-P2-03：facets 的兜底桶；非 PASS/FAIL/FLAKY/NEVER 的终态
+        # （ERROR / MAX_TURNS_EXCEEDED 等）与 last_pass_flag 为空一致。
+        conditions.append(
+            and_(
+                stat.last_execution_id.is_not(None),
+                stat.last_pass_flag.is_(None),
+                stable,
+            )
+        )
     if lucky_pass_only:
         conditions.append(stat.last_lucky_pass.is_(True))
     return stat, join_condition
 
 
 def _exec_status_sort_expression(stat: Any) -> Any:
-    """排序用的执行态派生值，与 facets / 筛选的 PASS/FAIL/FLAKY/NEVER 一致。"""
+    """排序用的执行态派生值，与 facets / 筛选的 PASS/FAIL/FLAKY/NEVER/ERROR 一致。"""
     stable = or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3)
     return sql_case(
         (or_(stat.id.is_(None), stat.last_execution_id.is_(None)), 0),
         (and_(stat.flaky_score >= 0.3), 2),
         (and_(stat.last_pass_flag.is_(True), stable), 3),
         (and_(stat.last_pass_flag.is_(False), stable), 1),
-        else_=0,
+        else_=1,
     )
 
 
@@ -741,7 +758,8 @@ async def list_cases(
     exec_env_id: int | None = Query(
         default=None, ge=0, description="执行环境口径；None 或 0 查全正式环境汇总"
     ),
-    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = Query(default=None),
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER", "ERROR"]
+    | None = Query(default=None),
     lucky_pass_only: bool = Query(default=False, description="仅看幸运通过"),
     custom_filters: str | None = Query(default=None, description="自定义字段筛选 JSON"),
     sort_by: Literal[
@@ -926,7 +944,8 @@ async def export_cases(
     exec_env_id: int | None = Query(
         default=None, ge=0, description="执行环境口径；None 或 0 查全正式环境汇总"
     ),
-    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = Query(default=None),
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER", "ERROR"]
+    | None = Query(default=None),
     lucky_pass_only: bool = Query(default=False, description="仅导出幸运通过"),
     custom_filters: str | None = Query(default=None, description="自定义字段筛选 JSON"),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
@@ -1026,12 +1045,23 @@ async def export_cases(
         }
 
     rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
-    field_definitions = [
-        {"key": field.key, "label": field.label}
-        for field in await field_service.list_field_definitions(
-            db, project_id=current_project_id()
-        )
-    ]
+    # R2-P2-04：导出列以 active 定义为主，但已软删字段若仍有历史值，
+    # 也要追加为“（已停用）”列，避免归档 / 再导入链路丢失历史数据。
+    used_custom_keys: set[str] = set()
+    for case in cases:
+        if isinstance(case.custom_fields, dict):
+            used_custom_keys.update(str(key) for key in case.custom_fields)
+    field_definitions = []
+    for field in await field_service.list_field_definitions(
+        db, include_deleted=True, project_id=current_project_id()
+    ):
+        if field.deleted_at is not None:
+            if field.key not in used_custom_keys:
+                continue
+            label = f"{field.label}（已停用）"
+        else:
+            label = field.label
+        field_definitions.append({"key": field.key, "label": label})
     content = await asyncio.to_thread(
         export_cases_xlsx, rows_for_xlsx, field_definitions
     )
@@ -1756,10 +1786,34 @@ async def batch_delete_cases(
         "updated_by": operator,
     }
     deleted_ids: set[int] = set()
+    matched_count = 0
+    # R2-P2-05：影响面保护阈值；命中达到项目全量或 500 条时必须显式确认。
+    CONFIRM_DELETE_THRESHOLD = 500
+    WARN_DELETE_THRESHOLD = 50
 
     if payload.ids:
         # 按 ID 删除：分块 UPDATE，避免一次性传入过多主键触碰数据库参数上限。
         case_ids = list(dict.fromkeys(int(case_id) for case_id in payload.ids))
+        count_conditions: list[Any] = [
+            TestCase.id.in_(case_ids),
+            TestCase.deleted_at.is_(None),
+        ]
+        if project_id is not None:
+            count_conditions.append(TestCase.project_id == project_id)
+        matched_count = int(
+            await db.scalar(
+                select(func.count()).select_from(TestCase).where(*count_conditions)
+            )
+            or 0
+        )
+        if payload.dry_run:
+            return CaseBatchDeleteResult(
+                deleted=0,
+                missing=[],
+                matched_count=matched_count,
+                dry_run=True,
+                message=f"预演：将删除 {matched_count} 条用例（未执行）",
+            )
         for start in range(0, len(case_ids), 500):
             chunk = case_ids[start : start + 500]
             conditions: list[Any] = [
@@ -1812,6 +1866,52 @@ async def batch_delete_cases(
             raise ValidationError("请提供至少一个有效筛选条件，避免误删全部用例")
         if project_id is not None:
             conditions.append(TestCase.project_id == project_id)
+        # R2-P2-05：删除前先按同一条件 COUNT，评估影响面；100% 全项目或
+        # 超过 500 条必须显式确认，dry_run 则只预览不落库。
+        matched_count = int(
+            await db.scalar(
+                select(func.count())
+                .select_from(TestCase)
+                .outerjoin(stat, join_condition)
+                .where(*conditions)
+            )
+            or 0
+        )
+        project_total = 0
+        if project_id is not None:
+            project_total = int(
+                await db.scalar(
+                    select(func.count())
+                    .select_from(TestCase)
+                    .where(
+                        TestCase.project_id == project_id,
+                        TestCase.deleted_at.is_(None),
+                    )
+                )
+                or 0
+            )
+        full_project = project_total > 0 and matched_count >= project_total
+        if (
+            (full_project or matched_count >= CONFIRM_DELETE_THRESHOLD)
+            and not payload.confirm_full_project
+            and not payload.dry_run
+        ):
+            raise ValidationError(
+                f"本次将软删除 {matched_count}/{project_total} 条用例，"
+                "影响面过大；请传 confirm_full_project=true 确认，"
+                "或传 dry_run=true 先预览"
+            )
+        if payload.dry_run:
+            return CaseBatchDeleteResult(
+                deleted=0,
+                missing=[],
+                matched_count=matched_count,
+                dry_run=True,
+                message=(
+                    f"预演：将删除 {matched_count}/{project_total} 条"
+                    "符合条件的用例（未执行）"
+                ),
+            )
         # 单条 UPDATE + 子查询，避免“先查 ID 再分批更新”的 TOCTOU
         # 与全量 ID 物化；删除条件与筛选条件在同一语句内求值。
         rows = (
@@ -1833,12 +1933,17 @@ async def batch_delete_cases(
         deleted = len(deleted_ids)
         missing = []
         message = f"已删除 {deleted} 条符合条件的用例"
+        if deleted >= WARN_DELETE_THRESHOLD:
+            message += f"（命中 {matched_count}/{project_total}）"
 
     await refresh_template_refs(db)
     if project_id is not None:
         filter_detail: dict[str, Any] = {
             "mode": "ids" if payload.ids else "filters",
             "case_count": deleted,
+            "matched_count": matched_count,
+            "confirm_full_project": payload.confirm_full_project,
+            "dry_run": payload.dry_run,
             "case_ids": sorted(deleted_ids)[:200],
             "truncated": len(deleted_ids) > 200,
         }
@@ -1870,6 +1975,8 @@ async def batch_delete_cases(
     return CaseBatchDeleteResult(
         deleted=deleted,
         missing=missing,
+        matched_count=matched_count,
+        dry_run=payload.dry_run,
         message=message,
     )
 
@@ -2391,6 +2498,9 @@ async def debug_case(
         nonlocal started_execution_id
         started_execution_id = execution_id
 
+    # R2-P1-01：调试硬超时与队列模式对齐——取消前置位 timeout_event，
+    # 执行器据此跳过 ABORTED 收口，记录保持 RUNNING，由下方统一落 ERROR(HARD_TIMEOUT)。
+    timeout_event = asyncio.Event()
     execution_task = asyncio.create_task(
         executor.execute(
             case_id=case.id,
@@ -2401,6 +2511,7 @@ async def debug_case(
             environment_id=effective_env_id,
             enable_self_check=payload.enable_self_check,
             on_started=_on_started,
+            timeout_event=timeout_event,
         )
     )
     disconnect_task = asyncio.create_task(_wait_client_disconnect(request))
@@ -2415,6 +2526,9 @@ async def debug_case(
             cancelled_reason = (
                 "客户端已断开" if disconnect_task in done else "调试执行超过硬超时"
             )
+            # 先置位再 cancel：执行器在 CancelledError 分支看到 timeout_event
+            # 已 set 时不会写 ABORTED，避免记录永久停留在 ABORTED。
+            timeout_event.set()
             execution_task.cancel()
             await asyncio.gather(execution_task, return_exceptions=True)
         else:
@@ -2470,9 +2584,16 @@ async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
             update(ExecutionRecord)
             .where(
                 ExecutionRecord.id == execution_id,
-                # P2-24：主动 ABORTED 的旧记录不能被超时收口改成 ERROR，
-                # 否则会被计入失败率 / 连败（统计口径严格排除 ABORTED）。
-                ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
+                # R2-P1-01：正常取消收口 RUNNING/PENDING/QUEUED；同时兼容
+                # 旧执行器在 timeout_event 未接通时先写 ABORTED 的历史行为。
+                # 真正的主动终止会带非空 error_kind，不会被覆盖为硬超时。
+                or_(
+                    ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
+                    and_(
+                        ExecutionRecord.status == ExecutionStatus.ABORTED.value,
+                        ExecutionRecord.error_kind.is_(None),
+                    ),
+                ),
             )
             .values(
                 status=ExecutionStatus.ERROR,

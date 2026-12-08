@@ -1146,7 +1146,7 @@ export interface CaseFacets {
 
 export type CaseLayout = 'TABLE' | 'CARD' | 'SPLIT'
 export type CaseDensity = 'COMPACT' | 'COMFORTABLE' | 'LOOSE'
-export type CaseExecStatusFilter = 'PASS' | 'FAIL' | 'FLAKY' | 'NEVER'
+export type CaseExecStatusFilter = 'PASS' | 'FAIL' | 'FLAKY' | 'NEVER' | 'ERROR'
 export type CaseSortBy =
   | 'updated_at'
   | 'code'

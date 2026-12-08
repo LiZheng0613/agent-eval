@@ -402,4 +402,29 @@ describe('ARCH-010 v2 工作台组件', () => {
       ['企业', '个人'],
     ])
   })
+
+  it('R2-P2-01 多选筛选已有值时 option 保持 selected', () => {
+    const filters = emptyRuntimeFilters()
+    filters.customFilters.audience = ['企业']
+    const wrapper = mountComponent(CaseRuntimeSearchBar, {
+      filters,
+      descriptors: [
+        {
+          key: 'custom:audience',
+          label: '适用人群',
+          control: 'multi',
+          options: [
+            { value: '企业', label: '企业' },
+            { value: '个人', label: '个人' },
+          ],
+        },
+      ],
+      presetRules: [],
+      activeTag: '',
+      hasRuntimeInput: true,
+    })
+    const options = wrapper.findAll('select').at(0)!.findAll('option')
+    expect((options[0].element as HTMLOptionElement).selected).toBe(true)
+    expect((options[1].element as HTMLOptionElement).selected).toBe(false)
+  })
 })

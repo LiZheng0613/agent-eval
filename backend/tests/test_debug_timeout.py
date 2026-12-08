@@ -67,7 +67,13 @@ async def test_debug_case_hard_timeout_marks_error(monkeypatch: pytest.MonkeyPat
         pytest.skip("演示用例未初始化")
     case, project_id = loaded
 
-    async def slow_execute(self: Any, *, on_started: Any = None, **kwargs: Any) -> int:
+    async def slow_execute(
+        self: Any,
+        *,
+        on_started: Any = None,
+        timeout_event: asyncio.Event | None = None,
+        **kwargs: Any,
+    ) -> int:
         created: list[int] = []
         async with open_bypass_session() as db:
             record = ExecutionRecord(
@@ -89,8 +95,18 @@ async def test_debug_case_hard_timeout_marks_error(monkeypatch: pytest.MonkeyPat
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            # P2-24：主动中止的 ABORTED 记录不应被超时收口覆盖为 ERROR；
-            # 这里不再模拟执行器写 ABORTED，超时收口只负责 RUNNING -> ERROR。
+            # R2-P1-01：调试路由必须传入并置位 timeout_event，执行器才跳过 ABORTED。
+            assert timeout_event is not None and timeout_event.is_set()
+            # 模拟真实 CaseExecutor 取消时先写 ABORTED（pass_flag=None、
+            # error_kind=None），验证超时收口仍能覆盖为 ERROR(HARD_TIMEOUT)。
+            async with open_bypass_session() as aborted_db:
+                record = await aborted_db.get(ExecutionRecord, int(row))
+                if record is not None:
+                    record.status = ExecutionStatus.ABORTED.value
+                    record.pass_flag = None
+                    record.error_kind = None
+                    record.finished_at = now()
+                    await aborted_db.commit()
             raise
         return int(row)
 
@@ -142,7 +158,13 @@ async def test_debug_client_disconnect_cancels_execution(monkeypatch: pytest.Mon
     created: list[int] = []
     cancelled = asyncio.Event()
 
-    async def slow_execute(self: Any, *, on_started: Any = None, **kwargs: Any) -> int:
+    async def slow_execute(
+        self: Any,
+        *,
+        on_started: Any = None,
+        timeout_event: asyncio.Event | None = None,
+        **kwargs: Any,
+    ) -> int:
         async with open_bypass_session() as db:
             record = ExecutionRecord(
                 project_id=project_id,
@@ -162,6 +184,16 @@ async def test_debug_client_disconnect_cancels_execution(monkeypatch: pytest.Mon
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
+            assert timeout_event is not None and timeout_event.is_set()
+            # 与真实执行器一致：取消时先写 ABORTED，断连收口再统一为 ERROR。
+            async with open_bypass_session() as aborted_db:
+                record = await aborted_db.get(ExecutionRecord, created[-1])
+                if record is not None:
+                    record.status = ExecutionStatus.ABORTED.value
+                    record.pass_flag = None
+                    record.error_kind = None
+                    record.finished_at = now()
+                    await aborted_db.commit()
             cancelled.set()
             raise
         return created[-1]

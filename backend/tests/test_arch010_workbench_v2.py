@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from io import BytesIO
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -27,10 +27,16 @@ from agent_eval.api.v1.cases import (
     _mark_debug_execution_timeout,
     _normalize_custom_fields,
     batch_delete_cases,
+    export_cases,
     import_cases,
 )
 from agent_eval.api.v1.tasks import _refresh_purged_case_stats
-from agent_eval.core.context import CurrentUser, ProjectInfo, project_context
+from agent_eval.core.context import (
+    CurrentUser,
+    ProjectInfo,
+    project_context,
+    user_context,
+)
 from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
 from agent_eval.db.session import SessionLocal, open_bypass_session
 from agent_eval.models.case_workbench import (
@@ -760,13 +766,13 @@ async def test_four_workbench_tables_force_rls_isolation() -> None:
             "case": case.id,
         }
         try:
-            with project_context(dev_id, "DEV", bypass_rls=False):
+            with project_context(dev_id, "DEV", bypass_rls=False), user_context(user_id):
                 async with SessionLocal() as scoped:
                     assert await scoped.get(CaseFieldDefinition, ids["field"]) is not None
                     assert await scoped.get(CaseSavedView, ids["view"]) is not None
                     assert await scoped.get(CaseViewDefault, ids["default"]) is not None
                     assert await scoped.get(CaseExecutionStat, ids["stat"]) is not None
-            with project_context(plan_id, "DEV", bypass_rls=False):
+            with project_context(plan_id, "DEV", bypass_rls=False), user_context(user_id):
                 async with SessionLocal() as scoped:
                     assert await scoped.get(CaseFieldDefinition, ids["field"]) is None
                     assert await scoped.get(CaseSavedView, ids["view"]) is None
@@ -805,6 +811,80 @@ async def test_four_workbench_tables_force_rls_isolation() -> None:
                 )
             )
             await db.execute(delete(CaseModel).where(CaseModel.id == ids["case"]))
+            await db.commit()
+
+
+async def test_saved_views_rls_isolates_personal_rows_within_project() -> None:
+    """R2-P2-06：同项目内 personal 视图 / 默认指针按 user 隔离，TEAM 共享。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    users = await _user_ids()
+    assert len(users) >= 2
+    owner_id, other_id = int(users[0]), int(users[1])
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        personal = CaseSavedView(
+            project_id=project_id,
+            owner_user_id=owner_id,
+            scope="PERSONAL",
+            name=f"RLS 个人 {suffix}",
+            config={},
+            created_by="rls",
+            updated_by="rls",
+        )
+        team = CaseSavedView(
+            project_id=project_id,
+            owner_user_id=None,
+            scope="TEAM",
+            name=f"RLS 团队 {suffix}",
+            config={},
+            created_by="rls",
+            updated_by="rls",
+        )
+        db.add_all([personal, team])
+        await db.flush()
+        default = CaseViewDefault(
+            project_id=project_id, user_id=owner_id, view_id=personal.id
+        )
+        db.add(default)
+        await db.commit()
+        ids = (int(personal.id), int(team.id), int(default.id))
+        try:
+            with project_context(
+                project_id, "DEV", bypass_rls=False
+            ), user_context(owner_id):
+                async with SessionLocal() as scoped:
+                    assert await scoped.get(CaseSavedView, ids[0]) is not None
+                    assert await scoped.get(CaseSavedView, ids[1]) is not None
+                    assert await scoped.get(CaseViewDefault, ids[2]) is not None
+                    # WITH CHECK：不能替其他用户写入默认指针。
+                    with pytest.raises(DBAPIError):
+                        await scoped.execute(
+                            text(
+                                "INSERT INTO case_view_default "
+                                "(project_id, user_id, view_id, updated_at) "
+                                "VALUES (:project_id, :user_id, :view_id, now())"
+                            ),
+                            {
+                                "project_id": project_id,
+                                "user_id": other_id,
+                                "view_id": ids[1],
+                            },
+                        )
+            with project_context(
+                project_id, "DEV", bypass_rls=False
+            ), user_context(other_id):
+                async with SessionLocal() as scoped:
+                    assert await scoped.get(CaseSavedView, ids[0]) is None
+                    assert await scoped.get(CaseSavedView, ids[1]) is not None
+                    assert await scoped.get(CaseViewDefault, ids[2]) is None
+        finally:
+            await db.execute(
+                delete(CaseViewDefault).where(CaseViewDefault.id == ids[2])
+            )
+            await db.execute(
+                delete(CaseSavedView).where(CaseSavedView.id.in_([ids[0], ids[1]]))
+            )
             await db.commit()
 
 
@@ -1114,6 +1194,219 @@ async def test_priority_filter_and_exec_status_excludes_flaky() -> None:
             await db.commit()
 
 
+async def test_owner_empty_sentinel_matches_null_and_blank() -> None:
+    """R2-P2-02：owner=__EMPTY__ 在查询 / 批量删除中都命中未分配用例。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        empty = CaseModel(
+            project_id=project_id,
+            code=f"V2-OWNER-{suffix}-EMPTY",
+            name=f"未分配 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            owner=None,
+            lineage_key=uuid.uuid4().hex,
+        )
+        assigned = CaseModel(
+            project_id=project_id,
+            code=f"V2-OWNER-{suffix}-ASSIGNED",
+            name=f"已分配 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            owner=f"owner-{suffix}",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add_all([empty, assigned])
+        await db.commit()
+        empty_id, assigned_id = int(empty.id), int(assigned.id)
+        try:
+            conditions = _case_conditions(owner="__EMPTY__", keyword=suffix)
+            conditions.append(CaseModel.project_id == project_id)
+            hit_ids = set(
+                (
+                    await db.execute(select(CaseModel.id).where(*conditions))
+                ).scalars().all()
+            )
+            assert hit_ids == {empty_id}
+
+            with project_context(project_id, "DEV", bypass_rls=True):
+                result = await batch_delete_cases(
+                    CaseBatchDeleteRequest(
+                        owner="__EMPTY__", keyword=suffix, dry_run=True
+                    ),
+                    db=db,
+                    user=user,
+                )
+            assert result.dry_run is True
+            assert result.deleted == 0
+            assert result.matched_count == 1
+            await db.refresh(empty)
+            await db.refresh(assigned)
+            assert empty.deleted_at is None
+            assert assigned.deleted_at is None
+        finally:
+            await db.execute(
+                delete(CaseModel).where(
+                    CaseModel.id.in_([empty_id, assigned_id])
+                )
+            )
+            await db.commit()
+
+
+async def test_facets_exec_status_error_bucket_is_filterable() -> None:
+    """R2-P2-03：非 PASS/FAIL 终态归并为 ERROR，且能被列表筛选消费。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    project = await _project_info(project_id)
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-ERR-{suffix}",
+            name=f"异常态 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.flush()
+        db.add(
+            CaseExecutionStat(
+                project_id=project_id,
+                case_id=case.id,
+                env_scope_key=0,
+                last_execution_id=1,
+                last_status="MAX_TURNS_EXCEEDED",
+                last_pass_flag=None,
+                sample_count_20=1,
+                fail_streak=0,
+                trend=["E"],
+            )
+        )
+        await db.commit()
+        case_id = int(case.id)
+        try:
+            with project_context(project_id, "DEV", bypass_rls=False):
+                async with SessionLocal() as scoped:
+                    facets = await get_case_facets(
+                        facet_field="exec_status", db=scoped, project=project
+                    )
+            values = {item.value for item in facets.items}
+            assert "ERROR" in values
+            assert "MAX_TURNS_EXCEEDED" not in values
+
+            conditions = [
+                CaseModel.project_id == project_id,
+                CaseModel.deleted_at.is_(None),
+                CaseModel.code == f"V2-ERR-{suffix}",
+            ]
+            stat, join = await _apply_case_workbench_filters(
+                db,
+                conditions,
+                case_tier=None,
+                risk_level=None,
+                exec_env_id=None,
+                exec_status="ERROR",
+                lucky_pass_only=False,
+                custom_filters=None,
+            )
+            hit_ids = set(
+                (
+                    await db.execute(
+                        select(CaseModel.id)
+                        .select_from(CaseModel)
+                        .outerjoin(stat, join)
+                        .where(*conditions)
+                    )
+                ).scalars().all()
+            )
+            assert hit_ids == {case_id}
+        finally:
+            await db.execute(
+                delete(CaseExecutionStat).where(
+                    CaseExecutionStat.case_id == case_id
+                )
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+
+async def test_export_includes_soft_deleted_custom_field_values() -> None:
+    """R2-P2-04：导出保留已软删字段的历史值（列为“已停用”）。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    field_key = f"legacy_{suffix}"
+    async with open_bypass_session() as db:
+        field = CaseFieldDefinition(
+            project_id=project_id,
+            key=field_key,
+            label=f"历史字段 {suffix}",
+            field_type="TEXT",
+            deleted_at=datetime.now(),
+            created_by="test",
+            updated_by="test",
+        )
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-EXPORT-{suffix}",
+            name=f"历史值 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            custom_fields={field_key: "旧值保留"},
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add_all([field, case])
+        await db.commit()
+        case_id, field_id = int(case.id), int(field.id)
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                response = await export_cases(
+                    format="xlsx",
+                    case_type=None,
+                    status=None,
+                    tag=None,
+                    environment_id=None,
+                    grading_mode=None,
+                    review_status=None,
+                    owner=None,
+                    keyword=None,
+                    case_tier=None,
+                    risk_level=None,
+                    priority=None,
+                    exec_env_id=None,
+                    exec_status=None,
+                    lucky_pass_only=False,
+                    custom_filters=None,
+                    ids=str(case_id),
+                    db=db,
+                )
+            workbook = load_workbook(BytesIO(response.body))
+            try:
+                sheet = workbook.active
+                header = [
+                    cell.value for cell in next(sheet.iter_rows(min_row=1, max_row=1))
+                ]
+                target = next(
+                    index
+                    for index, label in enumerate(header)
+                    if isinstance(label, str) and "（已停用）" in label
+                )
+                rows = list(sheet.iter_rows(min_row=2, values_only=True))
+                assert any(row[target] == "旧值保留" for row in rows)
+            finally:
+                workbook.close()
+        finally:
+            await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.execute(
+                delete(CaseFieldDefinition).where(CaseFieldDefinition.id == field_id)
+            )
+            await db.commit()
+
+
 async def test_normalize_custom_fields_uses_target_case_type() -> None:
     """P2-04：自定义字段校验必须使用目标 case_type（更新时可能是新类型）。"""
     projects = await _project_ids()
@@ -1333,7 +1626,7 @@ async def test_fail_streak_is_not_capped_by_sample_limit() -> None:
 
 
 async def test_debug_timeout_does_not_overwrite_aborted() -> None:
-    """P2-24：主动 ABORTED 的记录不被超时收口改成 ERROR。"""
+    """R2-P1-01：只有带显式 error_kind 的主动 ABORTED 不被超时收口覆盖。"""
     projects = await _project_ids()
     project_id = projects[DEV_CODE]
     suffix = _suffix()
@@ -1355,7 +1648,8 @@ async def test_debug_timeout_does_not_overwrite_aborted() -> None:
             case_version=1,
             source=ExecutionSource.DEBUG.value,
             status="ABORTED",
-            pass_flag=False,
+            pass_flag=None,
+            error_kind="USER_ABORT",
             started_at=datetime.now(),
             finished_at=datetime.now(),
         )

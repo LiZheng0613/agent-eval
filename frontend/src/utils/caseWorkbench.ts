@@ -238,6 +238,7 @@ const SYSTEM_FILTERS: CaseFilterDescriptor[] = [
       { value: 'FAIL', label: '最近失败' },
       { value: 'FLAKY', label: '波动' },
       { value: 'NEVER', label: '从未执行' },
+      { value: 'ERROR', label: '执行异常' },
     ],
   },
   {
@@ -406,7 +407,7 @@ const SORT_FIELDS: CaseSortBy[] = [
   'fail_streak',
   'last_finished_at',
 ]
-const EXEC_STATUSES: CaseExecStatusFilter[] = ['PASS', 'FAIL', 'FLAKY', 'NEVER']
+const EXEC_STATUSES: CaseExecStatusFilter[] = ['PASS', 'FAIL', 'FLAKY', 'NEVER', 'ERROR']
 /** 前后端统一的“未设置”哨兵；不能与字面量“未设置/未分配”混用。 */
 export const EMPTY_FILTER_VALUE = '__EMPTY__'
 const EMPTY_LABELS = new Set(['未设置', '未分配', EMPTY_FILTER_VALUE])
@@ -736,6 +737,7 @@ export function formatFacetValue(field: string, value: string): string {
     FAIL: '最近失败',
     FLAKY: '波动',
     NEVER: '从未执行',
+    ERROR: '执行异常',
     QA_GOLDEN: '黄金集',
     QA_BASELINE: '基准集',
     DEV_WORKING: '开发稿',

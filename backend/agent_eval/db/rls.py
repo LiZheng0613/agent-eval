@@ -16,6 +16,8 @@ HYBRID_WRITE_POLICY = "p_hybrid_write"
 CASE_FLOW_POLICY = "p_case_flow_participant"
 USER_OWNED_POLICY = "p_user_owned"
 APPROVAL_POLICY = "p_approval_participant"
+SAVED_VIEW_POLICY = "p_case_saved_view_scope"
+VIEW_DEFAULT_POLICY = "p_case_view_default_owner"
 
 
 def _is_postgresql(op) -> bool:
@@ -116,9 +118,86 @@ def disable_rls(op, table_name: str) -> None:
         CASE_FLOW_POLICY,
         USER_OWNED_POLICY,
         APPROVAL_POLICY,
+        SAVED_VIEW_POLICY,
+        VIEW_DEFAULT_POLICY,
     ):
         op.execute(text(f"DROP POLICY IF EXISTS {policy} ON {table_name}"))
     op.execute(text(f"ALTER TABLE {table_name} DISABLE ROW LEVEL SECURITY"))
+
+
+def enable_saved_view_rls(op, table_name: str = "case_saved_view") -> None:
+    """ARCH-010 个人 / 团队保存视图：项目 + 可见范围双维度 RLS。
+
+    - ``TEAM``：同项目成员可读可写（写权限仍由应用层 ``case:update`` 二次校验）；
+    - ``PERSONAL``：仅 ``owner_user_id`` 本人可见可写；
+    - 受控跨用户运维（清理默认指针）通过 ``app.bypass_rls=on``。
+    """
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {SAVED_VIEW_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {SAVED_VIEW_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR (
+                    project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                    AND (
+                        scope = 'TEAM'
+                        OR owner_user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+                    )
+                )
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR (
+                    project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                    AND (
+                        scope = 'TEAM'
+                        OR owner_user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+                    )
+                )
+            )
+            """
+        )
+    )
+
+
+def enable_strict_user_project_rls(
+    op, table_name: str = "case_view_default"
+) -> None:
+    """ARCH-010 个人默认视图指针：仅当前项目下 ``user_id`` 本人可见可写。"""
+    if not _is_postgresql(op):
+        return
+    op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))
+    op.execute(text(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY"))
+    op.execute(text(f"DROP POLICY IF EXISTS {VIEW_DEFAULT_POLICY} ON {table_name}"))
+    op.execute(
+        text(
+            f"""
+            CREATE POLICY {VIEW_DEFAULT_POLICY} ON {table_name}
+            FOR ALL
+            USING (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR (
+                    project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                    AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+                )
+            )
+            WITH CHECK (
+                current_setting('app.bypass_rls', true) = 'on'
+                OR (
+                    project_id = NULLIF(current_setting('app.current_project_id', true), '')::integer
+                    AND user_id = NULLIF(current_setting('app.current_user_id', true), '')::integer
+                )
+            )
+            """
+        )
+    )
 
 
 def enable_case_promotion_rls(op, table_name: str = "case_promotion") -> None:

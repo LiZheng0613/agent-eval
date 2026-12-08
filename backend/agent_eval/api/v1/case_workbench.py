@@ -151,7 +151,7 @@ def _facet_expression(field: str, stat: Any) -> Any:
                 ),
                 "FAIL",
             ),
-            else_=func.coalesce(stat.last_status, "NEVER"),
+            else_="ERROR",
         )
     if field.startswith("custom:"):
         return TestCase.custom_fields[field[len("custom:") :]].as_string()

@@ -78,13 +78,13 @@ function onMultiChange(key: string, event: Event): void {
         v-else-if="descriptor.control === 'multi'"
         multiple
         class="case-slim-select"
-        :value="valuesOf(descriptor.key)"
         @change="onMultiChange(descriptor.key, $event)"
       >
         <option
           v-for="option in descriptor.options ?? []"
           :key="option.value"
           :value="option.value"
+          :selected="valuesOf(descriptor.key).includes(option.value)"
         >
           {{ option.label }}
         </option>
