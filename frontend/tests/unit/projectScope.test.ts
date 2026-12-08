@@ -114,3 +114,30 @@ test('AUDIT-032：零项目平台运维角色即使传入 workspace store 也落
   // 不传 workspace 的历史单测口径保持不变
   assert.equal(firstAccessiblePath(reader(['ops:workers:read'])), '/admin/ops')
 })
+
+test('运营后台与平台运维按入口拆分 Tab：平台类只在 /admin/ops，项目类只在 /p/:code/ops', () => {
+  const root = fileURLToPath(new URL('../../src/', import.meta.url))
+  const ops = readFileSync(`${root}views/OpsView.vue`, 'utf8')
+  // 以路由名判定平台入口，避免两个入口渲染同一套 Tab
+  assert.match(ops, /const isPlatformOps = computed/)
+  assert.match(ops, /route\.name === 'admin-ops'/)
+  // 平台类 Tab：必须处于平台入口 + 持平台权限
+  assert.match(ops, /if \(item\.scope === 'platform'\) \{/)
+  assert.match(ops, /if \(!isPlatformOps\.value\) return false/)
+  // 项目类 Tab：平台入口不展示
+  assert.match(ops, /if \(isPlatformOps\.value\) return false\s*return Boolean\(workspace\.currentProject\) && canInProject\(item\.permission\)/)
+  // 判分器自检后端为 require_platform_permission('grader:run')，运行按钮不能再按项目权限判定
+  assert.doesNotMatch(ops, /v-if="canInProject\('grader:run'\)"/)
+  assert.match(ops, /v-if="auth\.isAdmin \|\| canPlatform\('grader:run'\)"/)
+  // 两个入口页头文案区分，不再共用「Ops · 运营后台」
+  assert.match(ops, /Ops · 运营后台/)
+  assert.match(ops, /Ops · 平台运维/)
+  // 项目内只持平台权限时回落到平台运维入口，避免空页面
+  assert.match(ops, /if \(!TABS\.value\.length\) \{\s*void router\.replace\(isPlatformOps\.value \? '\/403' : '\/admin\/ops'\)/)
+
+  // 导航可见性同步收敛：「运营后台」不再被平台运维权限点亮
+  const shell = readFileSync(`${root}components/AppShell.vue`, 'utf8')
+  const opsNav = shell.slice(shell.indexOf("name: 'ops'"), shell.indexOf("name: 'access'"))
+  assert.ok(opsNav.includes("label: '运营后台'"))
+  assert.doesNotMatch(opsNav, /ops:workers:read|ops:platform:read|grader:run/)
+})

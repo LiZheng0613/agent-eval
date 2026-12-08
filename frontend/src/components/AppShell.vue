@@ -382,11 +382,8 @@ const navItems: NavItem[] = [
       'stats:read',
       'case:read',
       'candidate:read',
-      'grader:run',
       'caliber:read',
       'capability:read',
-      'ops:workers:read',
-      'ops:platform:read',
     ],
     scope: 'project',
   },
@@ -448,8 +445,6 @@ const visibleNavItems = computed(() =>
       const ok = item.anyPermissions.some(
         (code) =>
           has(code) ||
-          ((code === 'ops:workers:read' || code === 'ops:platform:read') &&
-            auth.canPlatform(code)) ||
           (code === 'maintenance:read' && auth.canPlatform(code)),
       )
       if (!ok) return false

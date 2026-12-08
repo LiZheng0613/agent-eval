@@ -49,15 +49,21 @@ type TabKey =
   | 'sources'
   | 'capabilities'
 
-const ALL_TABS: Array<{ value: TabKey; label: string; permission: string }> = [
-  { value: 'workers', label: '平台运维与算力池', permission: '__ops_platform__' },
-  { value: 'stats', label: '事实统计', permission: 'stats:read' },
-  { value: 'facts', label: '事实验收', permission: 'case:read' },
-  { value: 'candidates', label: '候选池', permission: 'candidate:read' },
-  { value: 'grader', label: '判分器自检', permission: 'grader:run' },
-  { value: 'calibers', label: '业务口径', permission: 'caliber:read' },
-  { value: 'sources', label: '数据源', permission: 'capability:read' },
-  { value: 'capabilities', label: '取数能力', permission: 'capability:read' },
+/**
+ * Tab 按作用域拆分：平台类只在 `/admin/ops`（平台运维）出现，项目类只在
+ * `/p/:code/ops`（运营后台）出现，避免两个入口渲染出完全相同的页面。
+ */
+type TabScope = 'platform' | 'project'
+
+const ALL_TABS: Array<{ value: TabKey; label: string; permission: string; scope: TabScope }> = [
+  { value: 'workers', label: '平台运维与算力池', permission: '__ops_platform__', scope: 'platform' },
+  { value: 'grader', label: '判分器自检', permission: 'grader:run', scope: 'platform' },
+  { value: 'stats', label: '事实统计', permission: 'stats:read', scope: 'project' },
+  { value: 'facts', label: '事实验收', permission: 'case:read', scope: 'project' },
+  { value: 'candidates', label: '候选池', permission: 'candidate:read', scope: 'project' },
+  { value: 'calibers', label: '业务口径', permission: 'caliber:read', scope: 'project' },
+  { value: 'sources', label: '数据源', permission: 'capability:read', scope: 'project' },
+  { value: 'capabilities', label: '取数能力', permission: 'capability:read', scope: 'project' },
 ]
 
 const toast = useToastStore()
@@ -67,6 +73,11 @@ const { canInProject, canPlatform } = usePermissions()
 const confirm = useConfirm()
 const route = useRoute()
 const router = useRouter()
+
+/** `/admin/ops` 是平台级运维入口，只承载平台类 Tab；项目内 `/ops` 只承载项目类 Tab。 */
+const isPlatformOps = computed(
+  () => route.name === 'admin-ops' || route.path.startsWith('/admin/ops'),
+)
 
 const canReadPlatformOps = computed(
   () => auth.isAdmin || canPlatform('ops:workers:read') || canPlatform('ops:platform:read'),
@@ -80,8 +91,14 @@ const canManageDomain = computed(
 
 const TABS = computed(() =>
   ALL_TABS.filter((item) => {
-    if (item.permission === '__ops_platform__') return canReadPlatformOps.value
-    if (item.permission === 'grader:run') return auth.isAdmin || canPlatform('grader:run')
+    if (item.scope === 'platform') {
+      // 平台类 Tab 只在平台运维入口展示，且必须持平台权限（后端 /grader、/ops 均为平台鉴权）
+      if (!isPlatformOps.value) return false
+      if (item.permission === '__ops_platform__') return canReadPlatformOps.value
+      return auth.isAdmin || canPlatform(item.permission)
+    }
+    // 项目类 Tab 只在项目内运营后台展示，且依赖当前项目与项目级权限
+    if (isPlatformOps.value) return false
     return Boolean(workspace.currentProject) && canInProject(item.permission)
   }),
 )
@@ -90,7 +107,7 @@ function resolveTab(value: unknown): TabKey {
   const key = String(value ?? '')
   const visible = TABS.value
   if (visible.some((item) => item.value === key)) return key as TabKey
-  return visible[0]?.value ?? 'stats'
+  return visible[0]?.value ?? (isPlatformOps.value ? 'workers' : 'stats')
 }
 
 const tab = ref<TabKey>(resolveTab(route.query.tab))
@@ -1685,11 +1702,31 @@ watch(
 )
 
 onMounted(() => {
+  // 拆分后可能出现「某入口没有任何可展示 Tab」：项目内只持平台权限的成员回到平台运维，
+  // 其余无权限场景交给 403，避免落到空页面或直接打无权限接口。
+  if (!TABS.value.length) {
+    void router.replace(isPlatformOps.value ? '/403' : '/admin/ops')
+    return
+  }
   void loadActive()
   if (workspace.currentProject) {
     void loadProbeEnvironments()
   }
 })
+
+const headerMeta = computed(() =>
+  isPlatformOps.value
+    ? {
+        eyebrow: 'Ops · 平台运维',
+        title: '平台运维与算力池',
+        description: '平台 Worker 算力池、组件健康与判分器自检。',
+      }
+    : {
+        eyebrow: 'Ops · 运营后台',
+        title: '运营与取数资产',
+        description: '事实统计、候选转正、业务口径与取数能力。',
+      },
+)
 
 const topFacts = computed(() => factStats.value.filter((item) => item.passed < item.total).slice(0, 8))
 </script>
@@ -1697,9 +1734,9 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
 <template>
   <div class="space-y-4">
     <PageHeader
-      eyebrow="Ops · 运营后台"
-      title="运营与取数资产"
-      description="平台算力运维、事实统计、候选转正、判分器自检、业务口径与取数能力。"
+      :eyebrow="headerMeta.eyebrow"
+      :title="headerMeta.title"
+      :description="headerMeta.description"
     >
       <template #actions>
         <button
@@ -2186,7 +2223,7 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
           </p>
         </div>
         <button
-          v-if="canInProject('grader:run')"
+          v-if="auth.isAdmin || canPlatform('grader:run')"
           class="btn-primary btn-xs"
           :disabled="loading"
           @click="runEvals"
