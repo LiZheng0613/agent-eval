@@ -324,3 +324,143 @@ async def test_expired_trace_degrades_without_error() -> None:
     assert record.trace_expired is True
     assert record.status == "PASS"
     assert record.total_score == 88.0
+
+
+async def test_discard_turn_payload_removes_own_first_turn_when_no_concurrent_write() -> None:
+    """P2 修复：无并发写入时，首轮孤儿文件仍应被正常回滚删除。"""
+    ref = trace_store.build_ref(4101, 1)
+    marks = await trace_store.turn_file_marks(
+        project_id=4101, execution_id=1, trace_ref=ref
+    )
+    assert marks.main_size is None and marks.main_ident is None
+    written = await trace_store.write_turn_payload(
+        project_id=4101,
+        execution_id=1,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "A"},
+        trace_ref=ref,
+    )
+    await trace_store.discard_turn_payload(
+        project_id=4101,
+        execution_id=1,
+        trace_ref=ref,
+        marks=marks,
+        written=written,
+    )
+    assert not (trace_store.root / ref).exists()
+    assert await trace_store.read_execution_trace(project_id=4101, ref=ref) is None
+
+
+async def test_discard_turn_payload_preserves_concurrent_first_turn() -> None:
+    """P2 修复：Worker B 在 A 写后追加轮次时，A 的回滚必须跳过，不能删掉 B 的数据。"""
+    ref = trace_store.build_ref(4102, 2)
+    marks = await trace_store.turn_file_marks(
+        project_id=4102, execution_id=2, trace_ref=ref
+    )
+    assert marks.main_size is None
+    written_a = await trace_store.write_turn_payload(
+        project_id=4102,
+        execution_id=2,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "A"},
+        trace_ref=ref,
+    )
+    await trace_store.write_turn_payload(
+        project_id=4102,
+        execution_id=2,
+        task_id=None,
+        turn_index=2,
+        payload={"query": "B"},
+        trace_ref=ref,
+    )
+    await trace_store.discard_turn_payload(
+        project_id=4102,
+        execution_id=2,
+        trace_ref=ref,
+        marks=marks,
+        written=written_a,
+    )
+    data = await trace_store.read_execution_trace(project_id=4102, ref=ref)
+    assert data is not None
+    assert data["turns"]["2"]["query"] == "B"
+
+
+async def test_discard_turn_payload_truncates_own_journal_only() -> None:
+    """P2 修复：追加 journal 的回滚按写后身份判断，正常路径仍截回写前水位。"""
+    ref = trace_store.build_ref(4103, 3)
+    await trace_store.write_turn_payload(
+        project_id=4103,
+        execution_id=3,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "base"},
+        trace_ref=ref,
+    )
+    marks = await trace_store.turn_file_marks(
+        project_id=4103, execution_id=3, trace_ref=ref
+    )
+    assert marks.main_ident is not None and marks.journal_ident is None
+    written = await trace_store.write_turn_payload(
+        project_id=4103,
+        execution_id=3,
+        task_id=None,
+        turn_index=2,
+        payload={"query": "discarded"},
+        trace_ref=ref,
+    )
+    await trace_store.discard_turn_payload(
+        project_id=4103,
+        execution_id=3,
+        trace_ref=ref,
+        marks=marks,
+        written=written,
+    )
+    data = await trace_store.read_execution_trace(project_id=4103, ref=ref)
+    assert data is not None
+    assert set(data["turns"]) == {"1"}
+
+
+async def test_discard_turn_payload_skips_when_concurrent_journal_append() -> None:
+    """P2 修复：A 追加 journal 后 B 又追加，A 的回滚跳过截断，B 的轮次保留。"""
+    ref = trace_store.build_ref(4104, 4)
+    await trace_store.write_turn_payload(
+        project_id=4104,
+        execution_id=4,
+        task_id=None,
+        turn_index=1,
+        payload={"query": "base"},
+        trace_ref=ref,
+    )
+    marks = await trace_store.turn_file_marks(
+        project_id=4104, execution_id=4, trace_ref=ref
+    )
+    written_a = await trace_store.write_turn_payload(
+        project_id=4104,
+        execution_id=4,
+        task_id=None,
+        turn_index=2,
+        payload={"query": "A"},
+        trace_ref=ref,
+    )
+    await trace_store.write_turn_payload(
+        project_id=4104,
+        execution_id=4,
+        task_id=None,
+        turn_index=3,
+        payload={"query": "B"},
+        trace_ref=ref,
+    )
+    await trace_store.discard_turn_payload(
+        project_id=4104,
+        execution_id=4,
+        trace_ref=ref,
+        marks=marks,
+        written=written_a,
+    )
+    data = await trace_store.read_execution_trace(project_id=4104, ref=ref)
+    assert data is not None
+    # 无法只截掉 A 的帧而保留 B 的帧：保守跳过回滚，B 的最后状态必须保留。
+    assert set(data["turns"]) == {"1", "2", "3"}
+    assert data["turns"]["3"]["query"] == "B"

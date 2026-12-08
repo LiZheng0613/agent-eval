@@ -76,6 +76,7 @@ from agent_eval.services.llm.client import LLMClient
 from agent_eval.services.llm.retry import chat_json
 from agent_eval.services.storage.trace_store import (
     HEAVY_TRACE_FIELDS,
+    TraceFileRef,
     TraceFileStore,
     TraceStorageError,
     trace_store,
@@ -1625,6 +1626,7 @@ class CaseExecutor:
             stored = False
             payload_size: int | None = None
             marks: TraceFileStore.TurnFileMarks | None = None
+            written: TraceFileRef | None = None
             if project_id is not None:
                 try:
                     if trace_ref:
@@ -1647,6 +1649,7 @@ class CaseExecutor:
                     )
                     trace_ref = ref.ref
                     payload_size = ref.size_bytes
+                    written = ref
                     stored = True
                     if progress is not None:
                         progress.trace_ref = ref.ref
@@ -1685,6 +1688,7 @@ class CaseExecutor:
                             execution_id=int(execution_id),
                             trace_ref=trace_ref,
                             marks=marks or TraceFileStore.TurnFileMarks(None, None),
+                            written=written,
                             domain_code=current_domain_code_var.get(),
                             stage=current_project_stage_var.get(),
                         )

@@ -386,6 +386,10 @@ class TraceFileRef:
 
     ref: str
     size_bytes: int
+    # P2 修复：写盘完成瞬间的主文件 / journal 身份（st_ino, st_size, st_mtime_ns），
+    # 供围栏失效回滚时判断「写后是否又被并发写入」，避免误删他人轮次。
+    main_ident: tuple[int, int, int] | None = None
+    journal_ident: tuple[int, int, int] | None = None
 
 
 class TraceFileStore:
@@ -558,7 +562,7 @@ class TraceFileStore:
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "turns": {str(int(turn_index)): payload},
         }
-        size = await _run_write(
+        size, main_ident, journal_ident = await _run_write(
             self._write_turn_sync,
             path,
             patch,
@@ -566,14 +570,33 @@ class TraceFileStore:
             int(execution_id),
             task_id,
         )
-        return TraceFileRef(ref=ref, size_bytes=size)
+        return TraceFileRef(
+            ref=ref,
+            size_bytes=size,
+            main_ident=main_ident,
+            journal_ident=journal_ident,
+        )
 
     @dataclass(frozen=True, slots=True)
     class TurnFileMarks:
-        """轮次写盘前的主文件 / journal 水位（字节；``None`` 表示文件不存在）。"""
+        """轮次写盘前的主文件 / journal 水位与身份（``None`` 表示文件不存在）。
+
+        ``*_ident`` 为 ``(st_ino, st_size, st_mtime_ns)``：回滚时据此确认文件
+        仍是写前 / 写后的同一份内容，避免并发 worker 的轮次被误删。
+        """
 
         main_size: int | None
         journal_size: int | None
+        main_ident: tuple[int, int, int] | None = None
+        journal_ident: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def _stat_ident(path: Path) -> tuple[int, int, int] | None:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        return (int(stat.st_ino), int(stat.st_size), int(stat.st_mtime_ns))
 
     def _file_marks_sync(
         self,
@@ -586,9 +609,13 @@ class TraceFileStore:
             ref, project_id, domain_code=domain_code, stage=stage
         )
         journal = self._journal_path(path)
+        main_ident = self._stat_ident(path)
+        journal_ident = self._stat_ident(journal)
         return TraceFileStore.TurnFileMarks(
-            main_size=path.stat().st_size if path.exists() else None,
-            journal_size=journal.stat().st_size if journal.exists() else None,
+            main_size=main_ident[1] if main_ident is not None else None,
+            journal_size=journal_ident[1] if journal_ident is not None else None,
+            main_ident=main_ident,
+            journal_ident=journal_ident,
         )
 
     async def turn_file_marks(
@@ -630,22 +657,60 @@ class TraceFileStore:
         marks: TurnFileMarks,
         domain_code: str | None = None,
         stage: str | None = None,
+        written: TraceFileRef | None = None,
     ) -> None:
         """围栏失效后回滚本轮写盘：journal 截回写前水位；首轮直写主文件时删除主文件。
 
         主文件水位与写前不一致说明期间已有其他写入（压实 / 新租约重建），
         此时放弃回滚以免误伤；任何异常只记日志，绝不向上抛。
+
+        P2 修复：仅比较字节数不足以识别并发写入——另一 worker 写入同样大小的
+        内容时仍会误删。这里改为比较 ``(st_ino, st_size, st_mtime_ns)`` 身份：
+        * 首轮（写前主文件不存在）：只有当前主文件仍等于本次「写后身份」才删除；
+        * 追加 journal：写后 journal 身份必须未变化，且主文件仍是写前身份。
+        身份缺失或已变化时跳过回滚并告警，绝不删除他人的轮次。
         """
         path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
         journal = self._journal_path(path)
-        current_main = path.stat().st_size if path.exists() else None
+        current_main = self._stat_ident(path)
+        current_journal = self._stat_ident(journal)
         if marks.main_size is None:
-            # 首轮：主文件由本次写出，直接删除（journal 若存在一并清理）
-            if current_main is not None:
-                path.unlink(missing_ok=True)
+            # 首轮：主文件由本次写出，直接删除（journal 若存在一并清理）。
+            if current_main is None:
+                journal.unlink(missing_ok=True)
+                return
+            if written is None:
+                logger.warning(
+                    "跳过孤儿轮次回滚：缺少写后主文件身份（可能有并发写入） ref=%s",
+                    ref,
+                )
+                return
+            if current_main != written.main_ident:
+                logger.warning(
+                    "跳过孤儿轮次回滚：主文件写后身份已变化（检测到并发写入） ref=%s",
+                    ref,
+                )
+                return
+            if current_journal != written.journal_ident:
+                logger.warning(
+                    "跳过孤儿轮次回滚：journal 写后身份已变化（检测到并发写入） ref=%s",
+                    ref,
+                )
+                return
+            path.unlink(missing_ok=True)
             journal.unlink(missing_ok=True)
             return
-        if current_main != marks.main_size:
+        if marks.main_ident is not None:
+            if current_main != marks.main_ident:
+                return
+        elif current_main is None or current_main[1] != marks.main_size:
+            return
+        # journal 自写后发生变化，说明另一 worker 已追加轮次，放弃截断。
+        if written is not None and current_journal != written.journal_ident:
+            logger.warning(
+                "跳过孤儿轮次回滚：journal 写后身份已变化（检测到并发写入） ref=%s",
+                ref,
+            )
             return
         if marks.journal_size is None:
             journal.unlink(missing_ok=True)
@@ -661,6 +726,7 @@ class TraceFileStore:
         marks: TurnFileMarks,
         domain_code: str | None = None,
         stage: str | None = None,
+        written: TraceFileRef | None = None,
     ) -> None:
         """AUDIT-006：清理围栏失效后刚写出的孤儿轮次（尽力而为，失败仅告警）。"""
         try:
@@ -671,6 +737,7 @@ class TraceFileStore:
                 marks,
                 domain_code,
                 stage,
+                written,
             )
         except Exception:
             logger.warning(
@@ -732,12 +799,16 @@ class TraceFileStore:
         project_id: int,
         execution_id: int,
         task_id: int | None,
-    ) -> int:
+    ) -> tuple[int, tuple[int, int, int] | None, tuple[int, int, int] | None]:
         try:
             if not path.exists():
                 # 首轮：主文件尚不存在，直接写主文件（保持单文件布局与历史契约）
-                return self._save_sync(path, patch, project_id, execution_id, task_id, False)
-            return self._append_journal_sync(self._journal_path(path), patch)
+                size = self._save_sync(path, patch, project_id, execution_id, task_id, False)
+            else:
+                size = self._append_journal_sync(self._journal_path(path), patch)
+            # 写后身份必须与写动作在同一受许可线程内采样：若期间有并发写入，
+            # 回滚时与 ``written`` 身份不一致即可安全跳过。
+            return size, self._stat_ident(path), self._stat_ident(self._journal_path(path))
         except TraceStorageError:
             raise
         except Exception as exc:  # 统一包装为可回退的存储错误
