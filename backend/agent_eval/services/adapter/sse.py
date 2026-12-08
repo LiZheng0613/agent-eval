@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_eval.core.logging import get_logger
+from agent_eval.services.adapter.extraction import build_sse_collectors
 
 logger = get_logger(__name__)
 MAX_FRAMES = 300
@@ -28,6 +29,10 @@ class SseResult:
     # P1-10：超限截断标记（单行超长 / 元数据超限），供诊断与告警
     line_truncated: bool = False
     metadata_truncated: bool = False
+    total_frames: int = 0
+    pre_aggregated: dict[tuple[str, int], tuple[Any, dict[str, Any] | None]] = field(
+        default_factory=dict
+    )
 
 
 # P1-10：merged_metadata 深合并硬限制（防止异常上游打爆 Worker 内存或触发 RecursionError）
@@ -159,21 +164,29 @@ _MAX_EVENT_BUFFER_CHARS = 4_000_000
 MAX_SSE_LINE_BYTES = 256 * 1024
 
 
-async def consume_sse(response: Any, started_at: float) -> SseResult:
+async def consume_sse(
+    response: Any,
+    started_at: float,
+    *,
+    extractors: dict[str, Any] | None = None,
+) -> SseResult:
     """消费 httpx 流式响应（分块读取 + 缓冲切行，单行字节封顶）。
 
     started_at 为发起请求的 time.perf_counter()，用于计算 TTFT。
+    传入 ``extractors`` 时同步对流式 ``aggregate`` 规则做逐帧无损增量计算。
     """
     result = SseResult()
     data_buffer: list[str] = []
     data_buffer_chars = 0
     content_chars = 0
+    total_frames = 0
     event_name: str | None = None
     content_parts: list[str] = []
     head_frames: list[Any] = []
     tail_frames: deque[Any] = deque(maxlen=MAX_FRAMES - _HEAD_KEEP_FRAMES)
     raw_lines_buf: deque[str] = deque(maxlen=MAX_FRAMES)
     budget = _MetadataBudget()
+    collectors = build_sse_collectors(extractors)
 
     def append_content(text: str) -> None:
         nonlocal content_chars
@@ -185,7 +198,7 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
         _append_content(result, content_parts, piece, started_at)
 
     def dispatch() -> None:
-        nonlocal data_buffer, data_buffer_chars, event_name
+        nonlocal data_buffer, data_buffer_chars, event_name, total_frames
         if not data_buffer:
             event_name = None
             return
@@ -209,6 +222,7 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
                 append_content(text)
             raw_lines_buf.append(trimmed)
             return
+        total_frames += 1
         raw_lines_buf.append(trimmed)
         _merge_frame(
             result, payload, head_frames=head_frames, tail_frames=tail_frames, budget=budget
@@ -216,6 +230,15 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
         delta = _extract_delta_text(payload)
         if delta and current_event not in {"metadata", "meta"}:
             append_content(delta)
+        if collectors and current_event not in {"metadata", "meta"}:
+            for collector in collectors:
+                emitted = collector.feed_frame(payload)
+                if (
+                    emitted
+                    and collector.field_name == "final_answer"
+                    and result.ttft_ms is None
+                ):
+                    result.ttft_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     def handle_line(line: str) -> None:
         nonlocal event_name, data_buffer, data_buffer_chars
@@ -289,6 +312,14 @@ async def consume_sse(response: Any, started_at: float) -> SseResult:
     result.raw_lines = list(raw_lines_buf)
     result.content = "".join(content_parts).strip()
     result.metadata_truncated = budget.truncated
+    result.total_frames = total_frames
+    for collector in collectors:
+        val, trace = collector.build_result()
+        if val not in (None, ""):
+            result.pre_aggregated[(collector.field_name, collector.rule_index)] = (
+                val,
+                trace,
+            )
     return result
 
 

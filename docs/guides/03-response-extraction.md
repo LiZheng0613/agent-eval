@@ -55,7 +55,10 @@ scope: Backend / Adapter / Environment
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `rules` | 数组 | 必填 | **按序求值，首个产出非空值的规则生效**（即 if / elif / else 语义） |
+| `rules` | 数组 | 与 `template` 至少填一 | **按序求值，首个产出非空值的规则生效**（即 if / elif / else 语义） |
+| `parse_json` | 字符串数组 | — | 求值前先将命中节点内嵌的 JSON 字符串解码为对象/数组（如 `["$._frames[*].data", "$.data"]`） |
+| `template` | 字符串 | — | 通用 Jinja2 沙箱提取模板（单独使用，或作为 `rules` 全部未命中时的回退） |
+| `output` | `"text"` \| `"json"` | `"text"` | 仅对 `template` 生效：`json` 会将模板渲染输出解析为结构化对象/数组 |
 | `fallback_content` | bool | `true` | 全部规则未命中时，流式场景回退 SSE 聚合文本 |
 | `legacy_fallback` | bool | `false` | 是否再走平台内置兜底路径（`$.data.answer` 等，仅对 `final_answer` 有意义） |
 
@@ -64,11 +67,13 @@ scope: Backend / Adapter / Environment
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `id` | 字符串 | 取 `path` | 规则标识，用于 Trace 命中定位与报错提示 |
-| `path` | 字符串 | **必填** | 定位表达式，jsonpath-ng 扩展语法：支持 `[?(@.type=='chart')]` 过滤、`$..` 递归、`` `parent` `` 上级操作符、`&&` / `\|\|` / `!=` / 数值比较 |
+| `path` | 字符串 | 规则必填（`template` 分支除外） | 定位表达式，jsonpath-ng 扩展语法：支持 `[?(@.type=='chart')]` 过滤、`$..` 递归、`` `parent` `` 上级操作符、`&&` / `\|\|` / `!=` / 数值比较 |
 | `occurrence` | `first` / `last` / 下标 | `first` | 定位表达式的匹配集中取哪一个；**`last` 即「最后一次出现」** |
 | `take` | 字符串数组 | — | 命中节点上的**相对路径**，按序尝试第一个非空值生效（同级 `$.message` → 下层 `$..message`） |
 | `take_join` | 对象 | — | **拼接取值**：`{"fields": [...], "separator": "\n"}`，多字段非空值按分隔符拼接，支持跨层级（见 2.5） |
 | `take_parent` | 字符串数组 | — | 命中节点的**最近对象祖先**上的相对路径（上级场景），在 `take` / `take_join` 之后尝试 |
+| `aggregate` | 对象 | — | **多帧有状态聚合**：遍历 `path` 全部命中节点，按 `group_by` 做 `snapshot` / `append` 归约并支持 `exclude` / `correlation` 过滤（见 2.6，与 `occurrence` / `take` 互斥） |
+| `template` | 字符串 | — | 单条分支直接用 Jinja2 沙箱模板提取（支持 `output: "text" \| "json"`，与 `path` 等互斥） |
 | （不配 take） | — | — | 直取规则：返回匹配值本身（如 `$..context`） |
 
 **求值顺序（严格）：**
@@ -141,6 +146,16 @@ scope: Backend / Adapter / Environment
 - 值非字符串时先转文本（对象/数组序列化为 JSON）再拼接；
 - 求值顺序在 `take` 之后、`take_parent` 之前：`take` 首个非空命中则直接返回，不会拼接；
 - Trace 里 `take` 记为 `join:$.message+$.payload.detail+parent::$.remark`，可看出拼接来源。
+
+### 2.6 嵌套 JSON 解码与多帧有状态聚合（`parse_json` + `aggregate` + `template`）
+
+1. **嵌套 JSON 字符串解码（`parse_json`）**：当响应帧把 JSON 序列化成字符串（如 `{"data": "{\"event\":\"answer\",\"content\":\"分片\"}"}`）时，在规格顶层配置 `"parse_json": ["$._frames[*].data", "$.data"]`。平台会在工作副本上先将其安全解码为对象，再执行后续 `rules` 或 `aggregate`。
+2. **多帧有状态聚合（`aggregate`）**：
+   - `group_by`：分组键相对路径列表（如 `part_id`），按首次出现保序；省略时全部归入同一组。
+   - `exclude` / `correlation`：过滤行内条件（如 `role == "user"`）及跨帧关联 ID（如 `message.updated` 与 `message.part.delta` 通过 `message_id` 关联，并自动回溯清理和丢弃同 `part_id` 后续增量）。
+   - `modes`：`[{"when": {...}, "op": "snapshot | append | first | last", "value": ["$.text"]}]`，`snapshot` 用新快照覆盖同组内容，`append` 按顺序累加增量分片。
+   - **长流无损保障**：针对 `$._frames` / `$..` 的 `aggregate` 规则会在 SSE 消费流时逐帧实时计算，即使超过 `300` 帧也不会丢失分片，并在首条有效回答到达时精准记录 `ttft_ms`。
+3. **Jinja2 万能模板形态（`template`）**：当遇到非标 XML/Markdown/正则拆解或复杂跨字段计算时，可配置 `"template": "..."`（支持 `safe_json_decode`、`regex_search`、`regex_findall`、`regex_replace` 等过滤器与 `output: "text" | "json"`）。
 
 ---
 

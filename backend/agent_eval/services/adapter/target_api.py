@@ -44,7 +44,11 @@ from agent_eval.services.adapter.extractor import (
     extract_response,
     extract_value,
 )
-from agent_eval.services.adapter.renderer import format_history, render_structure
+from agent_eval.services.adapter.renderer import (
+    format_history,
+    render_body_template,
+    render_structure,
+)
 from agent_eval.services.adapter.sse import consume_sse
 from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.telemetry.secret_scope import collect_environment_secret_values
@@ -137,9 +141,9 @@ class EnvContext:
     api_method: str
     api_path: str
     headers_template: dict[str, str] | None
-    body_template: dict | None
+    body_template: dict | str | None
     is_stream: bool
-    extractors: dict[str, str] | None
+    extractors: dict[str, Any] | None
     pre_hook: dict | None
     timeout_seconds: float
     verify_ssl: bool
@@ -1023,6 +1027,7 @@ class TargetApiAdapter:
             variables.update(self.env.variables)
             variables.update(self._hook_variables)
             variables.update(extra_variables or {})
+            variables.setdefault("request_variables", dict(extra_variables or {}))
             variables.update(
                 {
                     "query": query,
@@ -1040,7 +1045,7 @@ class TargetApiAdapter:
             )
             missing: list[str] = list(header_missing)
             errors: list[str] = list(header_errors)
-            body = render_structure(
+            body = render_body_template(
                 self.env.body_template or dict(DEFAULT_BODY_TEMPLATE), variables, missing, errors
             )
             # AUDIT-050：cookies_template 与 headers / body 同口径收集 missing / errors。
@@ -1110,7 +1115,9 @@ class TargetApiAdapter:
                         )
                         try:
                             async with asyncio.timeout(total_stream_timeout):
-                                sse_result = await consume_sse(response, started)
+                                sse_result = await consume_sse(
+                                    response, started, extractors=self.env.extractors
+                                )
                         except TimeoutError:
                             raise TargetApiError(
                                 f"SSE 流式响应总耗时超过上限 ({int(total_stream_timeout)}s)",
@@ -1126,6 +1133,8 @@ class TargetApiAdapter:
                             payload=sse_result.merged_metadata,
                             frames=sse_result.frames,
                             content=sse_result.content,
+                            pre_aggregated=sse_result.pre_aggregated,
+                            total_frames=sse_result.total_frames,
                         )
                         # R2 FINAL-23：大报文的 JSONPath 提取卸载到线程池，超大报文直接回退聚合文本
                         final_answer, extracted, extraction_trace = await extract_response(

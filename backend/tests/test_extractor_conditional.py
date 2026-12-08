@@ -519,3 +519,199 @@ def test_take_join_direct_rule_regression() -> None:
     rules = [{"path": "$..context", "occurrence": "last"}]
     value, _ = evaluate_spec(_ctx(FRAMES_B), {"rules": rules})
     assert value == "最后一次上下文"
+
+
+def test_parse_json_nested_frames_and_event_filter_aggregate() -> None:
+    """场景 1：data 为内嵌 JSON 字符串，解码后仅过滤 event=answer/json 拼接分片，不篡改原始帧。"""
+    raw_frames = [
+        {"data": '{"event":"meta","session_id":"s-9"}'},
+        {"data": '{"event":"thinking","content":"正在分析..."}'},
+        {"data": '{"event":"answer","content":"账单金额为 "}'},
+        {"data": "{broken json"},
+        {"data": '{"event":"json","content":{"total":100}}'},
+        {"data": '{"event":"done"}'},
+    ]
+    spec = {
+        "parse_json": ["$._frames[*].data", "$.data"],
+        "rules": [
+            {
+                "id": "nested-answer-json",
+                "path": "$._frames[*].data",
+                "aggregate": {
+                    "modes": [
+                        {
+                            "when": {"path": "$.event", "in": ["answer", "json"]},
+                            "op": "append",
+                            "value": ["$.content"],
+                        }
+                    ],
+                    "separator": "",
+                },
+            }
+        ],
+    }
+    ctx = _ctx(raw_frames)
+    value, trace = evaluate_spec(ctx, spec, field_name="final_answer")
+    assert value == '账单金额为 {"total": 100}'
+    assert trace["rule"] == "nested-answer-json"
+    assert trace["take"] == "aggregate"
+    assert trace["source"] == "frame"
+    assert trace["parts_count"] == 1
+    # 原帧不得被就地篡改，保证 Trace 忠实记录与并发安全
+    assert isinstance(ctx.frames[2]["data"], str)
+
+
+def test_parse_json_on_list_elements() -> None:
+    """parse_json 支持直接解码数组元素中的 JSON 字符串（如 $.items[*]）。"""
+    payload = {
+        "items": [
+            '{"event":"thinking","content":"x"}',
+            '{"event":"answer","content":"A"}',
+            '{"event":"json","content":"B"}',
+        ]
+    }
+    spec = {
+        "parse_json": ["$.items[*]"],
+        "rules": [
+            {
+                "path": "$.items[*]",
+                "aggregate": {
+                    "modes": [
+                        {"when": {"path": "$.event", "in": ["answer", "json"]}, "op": "append", "value": ["$.content"]}
+                    ]
+                },
+            }
+        ],
+    }
+    value, _ = evaluate_spec(ExtractionContext(payload=payload), spec)
+    assert value == "AB"
+
+
+def test_aggregate_part_id_snapshot_delta_and_user_echo_filtering() -> None:
+    """场景 2：message.part.update 快照覆盖 + message.part.delta 增量累加 + role=user 行内与跨帧回显过滤。"""
+    frames = [
+        # 1) 跨帧关联：message.updated 声明 m_user 为 user 角色
+        {"payload": {"type": "message.updated", "info": {"id": "m_user", "role": "user"}}},
+        # 2) m_user 下的 part 与后续无 role 孤立 delta 均须被过滤
+        {"payload": {"type": "message.part.update", "part": {"part_id": "p_u1", "message_id": "m_user", "text": "用户提问回显1"}}},
+        {"payload": {"type": "message.part.delta", "part_id": "p_u1", "delta": "补充"}},
+        # 3) 行内 role=user 的回显及同 part_id 后续无 role delta 也须被过滤
+        {"payload": {"type": "message.part.update", "role": "user", "part": {"part_id": "p_u2", "text": "行内user回显"}}},
+        {"payload": {"type": "message.part.delta", "part_id": "p_u2", "delta": "孤立增量"}},
+        # 4) 助手 part p1：先累计快照覆盖，再追加 delta
+        {"payload": {"type": "message.part.update", "role": "assistant", "part": {"part_id": "p1", "text": "正在"}}},
+        {"payload": {"type": "message.part.update", "role": "assistant", "part": {"part_id": "p1", "text": "正在查询"}}},
+        {"payload": {"type": "message.part.delta", "part_id": "p1", "delta": "本月"}},
+        {"payload": {"type": "message.part.delta", "part_id": "p1", "delta": "账单："}},
+        # 5) 助手 part p2：先 delta 累加，后收到完整 snapshot 覆盖（不重复叠加）
+        {"payload": {"type": "message.part.delta", "part_id": "p2", "delta": "100"}},
+        {"payload": {"type": "message.part.update", "part": {"part_id": "p2", "text": "100 元。"}}},
+        # 6) 乱序场景：先到 part p_late，后收到 message.updated 声明其 message_id 为 user -> 回溯清理
+        {"payload": {"type": "message.part.update", "part": {"part_id": "p_late", "message_id": "m_late_user", "text": "乱序回显"}}},
+        {"payload": {"type": "message.updated", "info": {"id": "m_late_user", "role": "user"}}},
+    ]
+    spec = {
+        "rules": [
+            {
+                "id": "part-snapshot-delta",
+                "path": "$._frames[*]",
+                "aggregate": {
+                    "group_by": ["$.payload.part.part_id", "$.payload.part.id", "$.payload.part_id"],
+                    "exclude": [
+                        {"path": "$.payload.role", "equals": "user"},
+                        {"path": "$.payload.part.role", "equals": "user"},
+                    ],
+                    "correlation": {
+                        "id": ["$.payload.info.id", "$.payload.part.message_id", "$.payload.message_id"],
+                        "role": ["$.payload.info.role", "$.payload.role"],
+                        "exclude_roles": ["user"],
+                    },
+                    "modes": [
+                        {
+                            "when": {"path": "$.payload.type", "in": ["message.part.update", "message.part.updated"]},
+                            "op": "snapshot",
+                            "value": ["$.payload.part.text", "$.part.text"],
+                        },
+                        {
+                            "when": {"path": "$.payload.type", "equals": "message.part.delta"},
+                            "op": "append",
+                            "value": ["$.payload.delta", "$.payload.part.delta", "$.delta"],
+                        },
+                    ],
+                    "separator": "",
+                },
+            }
+        ],
+        "fallback_content": False,
+    }
+    value, trace = evaluate_spec(_ctx(frames), spec, field_name="final_answer")
+    assert value == "正在查询本月账单：100 元。"
+    assert trace["parts_count"] == 2
+    assert trace["matched_items"] == len(frames)
+
+
+def test_template_spec_and_rule_fallback() -> None:
+    """通用 Jinja2 沙箱提取形态支持独立使用及 rules 未命中回退。"""
+    spec_fallback = {
+        "rules": [{"path": "$..[?(@.type=='chart')]", "take": ["$.message"]}],
+        "template": "{{ _content | regex_search('答案[:：](.+)', 1) }}",
+        "fallback_content": False,
+    }
+    value, trace = evaluate_spec(_ctx([], content="思考完毕\n答案：总额 88 元"), spec_fallback)
+    assert value == "总额 88 元"
+    assert trace["source"] == "template"
+
+    # 纯 template 规格支持 output="json"
+    spec_json = {
+        "template": '{"total": {{ (_content | regex_search("\\\\d+")) | default(0) }}}',
+        "output": "json",
+    }
+    assert is_extraction_spec(spec_json) is True
+    val_json, _ = evaluate_spec(_ctx([], content="共 42 笔"), spec_json)
+    assert val_json == {"total": 42}
+
+
+def test_validate_extractors_rejects_invalid_aggregate_and_template() -> None:
+    """保存期校验覆盖 parse_json、aggregate、谓词与 template 语法错误。"""
+    bad_specs = [
+        {"final_answer": {"parse_json": ["data"], "rules": [{"path": "$.a"}]}},  # 缺 $
+        {
+            "final_answer": {
+                "rules": [
+                    {
+                        "path": "$._frames[*]",
+                        "occurrence": "last",
+                        "aggregate": {"modes": [{"op": "append", "value": ["$.x"]}]},
+                    }
+                ]
+            }
+        },  # aggregate 与 occurrence 冲突
+        {
+            "final_answer": {
+                "rules": [
+                    {
+                        "path": "$._frames[*]",
+                        "aggregate": {"modes": [{"op": "bad_op", "value": ["$.x"]}]},
+                    }
+                ]
+            }
+        },  # 非法 op
+        {
+            "final_answer": {
+                "rules": [
+                    {
+                        "path": "$._frames[*]",
+                        "aggregate": {
+                            "exclude": {"path": "$.role", "equals": "user", "in": ["user"]},
+                            "modes": [{"op": "append", "value": ["$.x"]}],
+                        },
+                    }
+                ]
+            }
+        },  # 多操作符
+        {"final_answer": {"template": "{% for x in _frames %}", "output": "text"}},  # 未闭合 Jinja
+        {"final_answer": {"template": "{{ _content }}", "output": "xml"}},  # 非法 output
+    ]
+    for bad in bad_specs:
+        with pytest.raises(ValueError):
+            validate_extractors(bad)

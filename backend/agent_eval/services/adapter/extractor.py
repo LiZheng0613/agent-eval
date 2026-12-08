@@ -92,11 +92,11 @@ def _as_context(payload: Any) -> ExtractionContext:
 
 
 def _extract_field(
-    context: ExtractionContext, expression: Any
+    context: ExtractionContext, expression: Any, *, field_name: str | None = None
 ) -> tuple[Any, dict[str, Any] | None]:
     """按单个 extractor 值（字符串或条件规则）求值。"""
     if is_extraction_spec(expression):
-        return evaluate_spec(context, expression)
+        return evaluate_spec(context, expression, field_name=field_name)
     doc = context.document()
     return extract_value(doc, str(expression)), None
 
@@ -116,7 +116,7 @@ def extract_all_traced(
     fields: dict[str, Any] = {}
     traces: dict[str, Any] = {}
     for field, expression in mapping.items():
-        value, trace = _extract_field(context, expression)
+        value, trace = _extract_field(context, expression, field_name=field)
         fields[field] = value
         if trace is not None:
             traces[field] = trace
@@ -134,7 +134,7 @@ def extract_final_answer(payload: Any, mapping: dict[str, Any] | None = None) ->
     context = _as_context(payload)
     spec = mapping.get("final_answer")
     if is_extraction_spec(spec):
-        value, _trace = evaluate_spec(context, spec)
+        value, _trace = evaluate_spec(context, spec, field_name="final_answer")
         if value not in (None, ""):
             return _as_text(value)
         if spec.get("legacy_fallback"):

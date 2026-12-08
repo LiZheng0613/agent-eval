@@ -985,7 +985,7 @@ const envPlaceholders = computed(() => {
   const scan = (value: unknown) => {
     pattern.lastIndex = 0
     let match: RegExpExecArray | null
-    const text = JSON.stringify(value ?? {})
+    const text = typeof value === 'string' ? value : JSON.stringify(value ?? {})
     while ((match = pattern.exec(text))) {
       if (!names.includes(match[1])) names.push(match[1])
     }

@@ -212,3 +212,181 @@ def test_render_structure_collects_missing_and_errors() -> None:
     assert rendered == payload
     assert missing == ["custCode", "goal"]
     assert errors == []
+
+
+def test_render_structure_conditional_helpers_and_native_types() -> None:
+    """var/has_var/omit/when/pick 与单表达式原生类型保留。"""
+    from agent_eval.services.adapter.renderer import render_body_template
+
+    tpl = {
+        "query": "{{query}}",
+        "mode": "{{ var('scene', 'chat') }}",
+        "db_id": "{{ when(var('scene') == 'sql', var('db_id')) }}",
+        "top_k": "{{ when(var('is_vip'), 20, 5) }}",
+        "model": "{{ pick(var('tier'), {'vip': 'pro', 'std': 'flash'}, 'flash') }}",
+        "enable_rag": "{{ var('scene', 'chat') == 'rag' }}",
+        "ts": "{{ timestamp() }}",
+        "tags": ["base", "{{ when(has_var('extra_tag'), var('extra_tag')) }}"],
+    }
+
+    missing: list[str] = []
+    errors: list[str] = []
+    rendered_chat = render_body_template(tpl, {"query": "你好"}, missing, errors)
+    assert missing == []
+    assert errors == []
+    assert "db_id" not in rendered_chat
+    assert rendered_chat["mode"] == "chat"
+    assert rendered_chat["top_k"] == 5
+    assert rendered_chat["model"] == "flash"
+    assert rendered_chat["enable_rag"] is False
+    assert isinstance(rendered_chat["ts"], int)
+    assert rendered_chat["tags"] == ["base"]
+
+    rendered_sql = render_body_template(
+        tpl,
+        {
+            "query": "查表",
+            "scene": "sql",
+            "db_id": "prod_db",
+            "is_vip": True,
+            "tier": "vip",
+            "extra_tag": "sql-v2",
+        },
+        missing,
+        errors,
+    )
+    assert rendered_sql["db_id"] == "prod_db"
+    assert rendered_sql["top_k"] == 20
+    assert rendered_sql["model"] == "pro"
+    assert rendered_sql["tags"] == ["base", "sql-v2"]
+
+
+def test_render_body_template_dynamic_jinja_string_and_validation() -> None:
+    """整段 Jinja2 请求体字符串支持按变量动态构建 JSON 对象与语法预检。"""
+    from agent_eval.services.adapter.renderer import (
+        render_body_template,
+        validate_jinja_template,
+    )
+
+    body_tpl = """{
+  "query": {{ query | json_encode }}
+  {%- if var('scene') == 'sql' -%}
+  , "mode": "text2sql", "db_id": {{ var('db_id', 'default') | json_encode }}
+  {%- else -%}
+  , "mode": "chat", "top_k": 5
+  {%- endif -%}
+}"""
+    assert validate_jinja_template(body_tpl, where="body_template") == body_tpl
+    with pytest.raises(ValueError, match="语法错误"):
+        validate_jinja_template("{% if x %}", where="body_template")
+
+    missing: list[str] = []
+    errors: list[str] = []
+    sql_body = render_body_template(
+        body_tpl, {"query": "统计营收", "scene": "sql", "db_id": "dw_1"}, missing, errors
+    )
+    assert missing == [] and errors == []
+    assert sql_body == {"query": "统计营收", "mode": "text2sql", "db_id": "dw_1"}
+
+    chat_body = render_body_template(body_tpl, {"query": "你好"}, missing, errors)
+    assert chat_body == {"query": "你好", "mode": "chat", "top_k": 5}
+
+    # 未走分支引用可选变量时不得误报缺失；已走分支缺变量时仍须准确报错
+    cond_tpl = """{
+  "query": {{ query | json_encode }}
+  {%- if var('scene') == 'sql' -%}
+  , "db_id": {{ db_id | json_encode }}
+  {%- endif -%}
+}"""
+    miss_chat: list[str] = []
+    err_chat: list[str] = []
+    assert render_body_template(cond_tpl, {"query": "hi"}, miss_chat, err_chat) == {"query": "hi"}
+    assert miss_chat == [] and err_chat == []
+
+    miss_sql: list[str] = []
+    render_body_template(cond_tpl, {"query": "hi", "scene": "sql"}, miss_sql, [])
+    assert miss_sql == ["db_id"]
+
+    # JSON 内条件表达式短路不误报缺失
+    inline_miss: list[str] = []
+    inline_res = render_body_template(
+        {"query": "{{query}}", "db_id": "{{ db_id if has_var('db_id') else omit() }}"},
+        {"query": "hi"},
+        inline_miss,
+        [],
+    )
+    assert inline_res == {"query": "hi"}
+    assert inline_miss == []
+
+    bad_errors: list[str] = []
+    render_body_template("{broken: {{query}}", {"query": "x"}, [], bad_errors)
+    assert bad_errors and "不是合法 JSON" in bad_errors[0]
+
+
+def test_render_extraction_template_filters_and_safety() -> None:
+    """提取模板沙箱支持 safe_json_decode/regex_*，缺失字段安全返回 None 而不泄源码。"""
+    from agent_eval.services.adapter.renderer import render_extraction_template
+
+    tpl = (
+        "{%- for f in _frames -%}"
+        "{%- set d = f.data | safe_json_decode -%}"
+        "{%- if d is mapping and d.event in ['answer', 'json'] -%}"
+        "{{- d.content -}}"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+    )
+    res = render_extraction_template(
+        tpl,
+        {
+            "_frames": [
+                {"data": "not-json"},
+                {"data": '{"event":"thinking","content":"思考"}'},
+                {"data": '{"event":"answer","content":"第一段"}'},
+                {"data": '{"event":"json","content":"第二段"}'},
+            ]
+        },
+    )
+    assert res == "第一段第二段"
+
+    # 缺失嵌套路径不报错、不返回源码
+    assert render_extraction_template("{{ payload.missing.deep }}", {}) is None
+
+    # 正则与 JSON 结构输出
+    xml_res = render_extraction_template(
+        "{{ _content | regex_search('<ans>([\\s\\S]*?)</ans>', 1) }}",
+        {"_content": "前缀<ans>最终结论</ans>后缀"},
+    )
+    assert xml_res == "最终结论"
+    assert render_extraction_template("{{ _content | regex_search('a', none) }}", {"_content": "a"}) is None
+    json_out = render_extraction_template(
+        '{"items": {{ (_content | regex_findall("\\\\d+")) | json_encode }}}',
+        {"_content": "a1 b22 c333"},
+        output="json",
+    )
+    assert json_out == {"items": ["1", "22", "333"]}
+
+
+def test_environment_schema_validates_jinja_body_template() -> None:
+    """EnvironmentCreate/Update 允许合法 Jinja2 body_template 字符串，语法非法抛校验错误。"""
+    from pydantic import ValidationError as PydanticValidationError
+
+    from agent_eval.schemas.environment import EnvironmentCreate, EnvironmentUpdate
+
+    ok_env = EnvironmentCreate(
+        code="ENV-J2",
+        name="Jinja请求体",
+        base_url="http://example.com",
+        body_template='{"query": {{ query | json_encode }}{% if var("x") %}, "x": {{ var("x") | json_encode }}{% endif %}}',
+    )
+    assert isinstance(ok_env.body_template, str)
+
+    with pytest.raises(PydanticValidationError):
+        EnvironmentCreate(
+            code="ENV-BAD",
+            name="坏模板",
+            base_url="http://example.com",
+            body_template="{% if x %}",
+        )
+
+    with pytest.raises(PydanticValidationError):
+        EnvironmentUpdate(body_template="{% for a in %}")

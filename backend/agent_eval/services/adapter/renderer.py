@@ -21,6 +21,12 @@ from agent_eval.services.templating import (
     render_structure,
     render_text,
 )
+from agent_eval.services.templating.engine import (
+    render_body_template,
+    render_extraction_template,
+    render_json_template,
+    validate_jinja_template,
+)
 
 __all__ = [
     "FULL_PLACEHOLDER",
@@ -31,9 +37,13 @@ __all__ = [
     "format_history",
     "register_filter",
     "register_global",
+    "render_body_template",
+    "render_extraction_template",
+    "render_json_template",
     "render_prompt",
     "render_structure",
     "render_text",
+    "validate_jinja_template",
 ]
 
 

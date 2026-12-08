@@ -384,12 +384,49 @@ export interface TelemetryProbeResult {
   latency_ms: number | null
 }
 
+/** 聚合规则过滤谓词 */
+export type ExtractionPredicate =
+  | { all: ExtractionPredicate[] }
+  | { any: ExtractionPredicate[] }
+  | { not: ExtractionPredicate }
+  | {
+      path: string
+      equals?: unknown
+      not_equals?: unknown
+      in?: unknown[]
+      not_in?: unknown[]
+      exists?: boolean
+    }
+
+/** 聚合规则单条事件归约模式 */
+export interface ExtractionAggregateMode {
+  when?: ExtractionPredicate
+  op: 'snapshot' | 'append' | 'first' | 'last'
+  value: string[]
+}
+
+/** 聚合规则跨帧角色关联配置 */
+export interface ExtractionAggregateCorrelation {
+  id: string[]
+  role: string[]
+  exclude_roles: string[]
+}
+
+/** 规则级多帧有状态聚合规格 */
+export interface ExtractionAggregateSpec {
+  group_by?: string[]
+  exclude?: ExtractionPredicate | ExtractionPredicate[]
+  correlation?: ExtractionAggregateCorrelation
+  modes: ExtractionAggregateMode[]
+  separator?: string
+}
+
 /** 条件解析规则：按序求值，首个产出非空值的规则生效（if / elif / else） */
 export interface ExtractionRule {
   /** 规则标识，用于 Trace 命中定位 */
   id?: string
   /** 定位表达式（JSONPath，支持 [?(@.type=='chart')] 过滤与 $.. 递归） */
-  path: string
+  path?: string
   /** first（默认）/ last / 0 起始下标 */
   occurrence?: 'first' | 'last' | number
   /** 命中节点上的相对路径，按序尝试（同级 $.message -> 下层 $..message） */
@@ -402,11 +439,21 @@ export interface ExtractionRule {
   }
   /** 最近 dict 祖先上的相对路径（上级场景） */
   take_parent?: string[]
+  /** 多帧有状态聚合（按 part_id 快照/累加与过滤） */
+  aggregate?: ExtractionAggregateSpec
+  /** 单条分支使用 Jinja2 沙箱模板提取 */
+  template?: string
+  output?: 'text' | 'json'
 }
 
 /** 条件解析规格：作为字段提取器的对象形态（字符串形态仍是 JSONPath） */
 export interface ExtractionSpec {
-  rules: ExtractionRule[]
+  /** 求值前先解码为 JSON 对象的路径列表（如 ["$._frames[*].data", "$.data"]） */
+  parse_json?: string[]
+  rules?: ExtractionRule[]
+  /** 通用 Jinja2 沙箱模板兜底（可单独使用或作为 rules 未命中回退） */
+  template?: string
+  output?: 'text' | 'json'
   /** 全部规则未命中时，流式场景回退聚合文本（默认 true） */
   fallback_content?: boolean
   /** 是否再走平台内置兜底路径（仅 final_answer，默认 false） */
@@ -458,7 +505,7 @@ export interface Environment {
   api_method: string
   api_path: string
   headers_template: Record<string, string> | null
-  body_template: Record<string, unknown> | null
+  body_template: Record<string, unknown> | string | null
   is_stream: boolean
   extractors: Record<string, ExtractorValue> | null
   pre_hook: PreHookConfig | null
@@ -505,7 +552,7 @@ export interface EnvironmentPayload {
   api_method?: string
   api_path?: string
   headers_template?: Record<string, string> | null
-  body_template?: Record<string, unknown> | null
+  body_template?: Record<string, unknown> | string | null
   is_stream?: boolean
   extractors?: Record<string, ExtractorValue> | null
   pre_hook?: PreHookConfig | null
@@ -2441,7 +2488,7 @@ export interface DomainTemplateItem {
   is_stream: boolean
   session_mode: string
   headers_template: Record<string, string> | null
-  body_template: Record<string, unknown> | null
+  body_template: Record<string, unknown> | string | null
   extractors: Record<string, unknown> | null
   pre_hook: Record<string, unknown> | null
   timeout_seconds: number

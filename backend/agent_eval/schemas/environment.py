@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from agent_eval.core.net_guard import assert_relative_path, assert_url_syntax
 from agent_eval.schemas.common import ORMModel
 from agent_eval.services.adapter.extraction import validate_extractors
+from agent_eval.services.templating.engine import validate_jinja_template
 
 
 class EnvVariableIn(BaseModel):
@@ -229,7 +230,7 @@ class EnvironmentBase(BaseModel):
     api_method: str = "POST"
     api_path: str = "/api/chat"
     headers_template: dict[str, str] | None = None
-    body_template: dict | None = Field(default_factory=lambda: dict(DEFAULT_BODY_TEMPLATE))
+    body_template: dict | str | None = Field(default_factory=lambda: dict(DEFAULT_BODY_TEMPLATE))
     is_stream: bool = False
     extractors: dict | None = Field(default_factory=lambda: dict(DEFAULT_EXTRACTORS))
     pre_hook: PreHookConfig | None = None
@@ -268,6 +269,16 @@ class EnvironmentBase(BaseModel):
         """条件规则对象严格校验（非法 422）；字符串表达式保持历史宽松行为。"""
         return validate_extractors(value)
 
+    @field_validator("body_template")
+    @classmethod
+    def _check_body_template(cls, value: dict | str | None) -> dict | str | None:
+        """字符串形态作为整段 Jinja2 模板校验语法（非法 422）；对象形态保持兼容。"""
+        if isinstance(value, str):
+            if not value.strip():
+                return None
+            return validate_jinja_template(value, where="body_template")
+        return value
+
     @field_validator("api_method")
     @classmethod
     def _check_method(cls, value: str) -> str:
@@ -303,7 +314,7 @@ class EnvironmentUpdate(BaseModel):
     api_method: str | None = None
     api_path: str | None = None
     headers_template: dict[str, str] | None = None
-    body_template: dict | None = None
+    body_template: dict | str | None = None
     is_stream: bool | None = None
     extractors: dict | None = None
 
@@ -341,6 +352,16 @@ class EnvironmentUpdate(BaseModel):
         """条件规则对象严格校验（非法 422）；字符串表达式保持历史宽松行为。"""
         return validate_extractors(value)
 
+    @field_validator("body_template")
+    @classmethod
+    def _check_body_template(cls, value: dict | str | None) -> dict | str | None:
+        """字符串形态作为整段 Jinja2 模板校验语法（非法 422）；对象形态保持兼容。"""
+        if isinstance(value, str):
+            if not value.strip():
+                return None
+            return validate_jinja_template(value, where="body_template")
+        return value
+
     pre_hook: PreHookConfig | None = None
     pre_hooks: list[PreHookStep] | None = None
     cookies_template: dict[str, str] | None = None
@@ -369,7 +390,7 @@ class EnvironmentOut(ORMModel):
     api_method: str
     api_path: str
     headers_template: dict | None
-    body_template: dict | None
+    body_template: dict | str | None
     is_stream: bool
     extractors: dict | None
     pre_hook: dict | None

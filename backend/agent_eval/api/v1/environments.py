@@ -63,7 +63,12 @@ from agent_eval.schemas.environment import (
     MtlsAuthIn,
     VariableBatchUpdate,
 )
-from agent_eval.services.adapter.renderer import find_variables, format_history, render_structure
+from agent_eval.services.adapter.renderer import (
+    find_variables,
+    format_history,
+    render_body_template,
+    render_structure,
+)
 from agent_eval.services.adapter.session import (
     init_session_id,
     resolve_session_mode,
@@ -856,6 +861,8 @@ def _preview_query(case: TestCase) -> str:
 
 
 def _template_placeholders(template: Any) -> list[str]:
+    if isinstance(template, str):
+        return find_variables(template)
     return find_variables(json.dumps(template or {}, ensure_ascii=False))
 
 
@@ -903,6 +910,7 @@ def _render_preview_request(
             if key in variables and isinstance(variables[key], str):
                 variables[key] = mask_value(variables[key]) or "***"
     variables.update(case_vars)
+    variables.setdefault("request_variables", dict(case_vars))
     for name in _prehook_variables(ctx):
         # 预览不发起真实前置请求，用占位值让模板可完整渲染
         variables.setdefault(name, f"<前置接口注入:{name}>")
@@ -930,7 +938,7 @@ def _render_preview_request(
             headers["Authorization"] = auth_header
     missing: list[str] = list(header_missing)
     errors: list[str] = list(header_errors)
-    body = render_structure(
+    body = render_body_template(
         ctx.body_template or dict(DEFAULT_BODY_TEMPLATE), variables, missing, errors
     )
     return headers or {}, body, missing, errors

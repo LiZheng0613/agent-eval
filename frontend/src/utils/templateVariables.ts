@@ -46,6 +46,11 @@ export const TEMPLATE_BUILTIN_GLOBALS: TemplateVarItem[] = [
   { name: 'uuid_hex()', insert: '{{ uuid_hex() }}', desc: '32 位无连字符 UUID（常用于 requestId / traceId）', example: '550e8400e29b41d4a716446655440000', badge: '函数' },
   { name: 'random_int(min, max)', insert: '{{ random_int(100000, 999999) }}', desc: '安全随机整数（闭区间）', example: '482913', badge: '函数' },
   { name: 'random_str(len)', insert: '{{ random_str(16) }}', desc: '安全随机字母数字串（nonce / 流水号，上限 256）', example: 'a8K2mP9xQ1zR4tV7', badge: '函数' },
+  { name: "var(name, default)", insert: "{{ var('scene', 'chat') }}", desc: '安全读取请求/环境变量，缺失时返回默认值而不报变量缺失', example: 'chat', badge: '条件' },
+  { name: 'has_var(name)', insert: "{{ has_var('db_id') }}", desc: '判断变量是否存在且非空（布尔值）', example: 'true', badge: '条件' },
+  { name: 'omit()', insert: "{{ var('db_id') if var('scene') == 'sql' else omit() }}", desc: '条件不满足时在 JSON 请求体中直接剔除该键或元素', badge: '条件' },
+  { name: 'when(cond, a, b)', insert: "{{ when(var('is_vip'), 20, 5) }}", desc: '三元条件取值（省略第 3 参时条件为假自动剔除该字段）', example: '20', badge: '条件' },
+  { name: 'pick(key, map, def)', insert: "{{ pick(var('tier'), {'vip': 'pro', 'std': 'flash'}, 'flash') }}", desc: '按请求变量查表映射参数值', example: 'pro', badge: '条件' },
 ]
 
 /** 模板引擎常用过滤器（Jinja2 沙箱内置 + 平台扩展） */
@@ -61,6 +66,8 @@ export const TEMPLATE_BUILTIN_FILTERS: TemplateVarItem[] = [
   { name: '| base64 / base64_decode', insert: '{{ var | base64 }}', desc: 'Base64 编解码（别名 base64_encode）', badge: '编码' },
   { name: '| url_encode / url_decode', insert: '{{ var | url_encode }}', desc: 'URL 百分号编解码（适合拼接查询参数）', badge: '编码' },
   { name: '| json_encode / json_decode', insert: '{{ obj | json_encode }}', desc: 'JSON 序列化（保留中文）/ 反序列化为对象', badge: 'JSON' },
+  { name: '| safe_json_decode', insert: '{{ raw | safe_json_decode }}', desc: '容错 JSON 解析（非 JSON 或畸形返回 null，适合响应提取模板）', badge: 'JSON' },
+  { name: '| regex_search / findall', insert: "{{ text | regex_search('<answer>([\\\\s\\\\S]*?)</answer>', 1) }}", desc: '安全正则提取首个匹配分组 / 全部匹配列表 / regex_replace 替换', badge: '正则' },
   { name: '| length / join', insert: "{{ list_var | join(',') }}", desc: '取集合或字符串长度 / 用分隔符拼接数组', badge: '集合' },
 ]
 
@@ -84,6 +91,7 @@ export const ENV_RUNTIME_VARS: TemplateVarItem[] = [
   { name: 'is_first_turn', insert: '{{is_first_turn}}', desc: '是否首轮请求（布尔值 true / false）', badge: '轮次' },
   { name: 'prev_query', insert: '{{prev_query}}', desc: '上一轮用户提问文本（首轮为空）', badge: '上下文' },
   { name: 'prev_answer', insert: '{{prev_answer}}', desc: '上一轮助手回复文本（首轮为空）', badge: '上下文' },
+  { name: 'request_variables', insert: '{{request_variables}}', desc: '当前用例传入的全部请求变量字典', badge: '上下文' },
 ]
 
 /** 执行环境：前置钩子 / 多步鉴权流水线可用内置变量 */
@@ -306,6 +314,11 @@ export const TEMPLATE_GLOBAL_NAMES = new Set([
   'uuid_hex',
   'random_int',
   'random_str',
+  'var',
+  'has_var',
+  'omit',
+  'when',
+  'pick',
   'range',
 ])
 
@@ -393,6 +406,9 @@ export const EXTRACTOR_SYNTAX_GROUPS: TemplateVarGroup[] = [
       { name: 'take', insert: '"take": ["$.message", "$..message"]', desc: '在命中节点上按序尝试的相对路径，取首个非空值', badge: '取值' },
       { name: 'take_join', insert: '"take_join": {"fields": ["$.title", "$.detail", "parent::$.remark"], "separator": "\\n"}', desc: '多字段拼接取值；带 parent:: 前缀可读取最近父级对象字段', badge: '拼接' },
       { name: 'take_parent', insert: '"take_parent": ["$.message"]', desc: '兜底读取命中节点最近 dict 祖先上的相对路径', badge: '上级' },
+      { name: 'parse_json', insert: '"parse_json": ["$._frames[*].data", "$.data"]', desc: '求值前先把内嵌 JSON 字符串解码为对象，便于继续路径过滤', badge: '解码' },
+      { name: 'aggregate', insert: '"aggregate": {\n  "group_by": ["$.part_id"],\n  "modes": [{"op": "append", "value": ["$.content"]}]\n}', desc: '多帧有状态聚合：支持过滤、按组 snapshot 覆盖或 append 累加', badge: '聚合' },
+      { name: 'template', insert: '"template": "{% for f in _frames %}{{ f.content }}{% endfor %}"', desc: '万能 Jinja2 沙箱提取模板（配合 safe_json_decode / regex_* 应对任意非标结构）', badge: '模板' },
       { name: 'fallback_content', insert: '"fallback_content": true', desc: '全部规则未命中时是否回退到流式聚合文本（默认 true）', badge: '兜底' },
       { name: 'legacy_fallback', insert: '"legacy_fallback": false', desc: '仅对 final_answer 生效：是否继续尝试内置常见路径兜底（默认 false）', badge: '兜底' },
     ],
@@ -401,6 +417,111 @@ export const EXTRACTOR_SYNTAX_GROUPS: TemplateVarGroup[] = [
     id: 'demos',
     label: '完整 Demo',
     items: [
+      {
+        name: '嵌套 JSON 字符串 + 内层 event 过滤拼接 Demo',
+        insert: JSON.stringify(
+          {
+            final_answer: {
+              parse_json: ['$._frames[*].data', '$.data'],
+              rules: [
+                {
+                  id: 'nested-answer-and-json',
+                  path: '$._frames[*].data',
+                  aggregate: {
+                    modes: [
+                      {
+                        when: { path: '$.event', in: ['answer', 'json'] },
+                        op: 'append',
+                        value: ['$.content'],
+                      },
+                    ],
+                    separator: '',
+                  },
+                },
+              ],
+              fallback_content: false,
+            },
+          },
+          null,
+          2,
+        ),
+        desc: '适用于 {"data":"{\\"event\\":\\"answer\\",\\"content\\":\\"分片\\"}"}：先解码 data 再过滤 event=answer/json 拼接分片',
+        badge: '推荐',
+      },
+      {
+        name: 'part_id 快照/增量累加 + 过滤 user 回显 Demo',
+        insert: JSON.stringify(
+          {
+            final_answer: {
+              rules: [
+                {
+                  id: 'part-snapshot-and-delta',
+                  path: '$._frames[*]',
+                  aggregate: {
+                    group_by: [
+                      '$.payload.part.part_id',
+                      '$.payload.part.id',
+                      '$.payload.part_id',
+                    ],
+                    exclude: [
+                      { path: '$.payload.role', equals: 'user' },
+                      { path: '$.payload.part.role', equals: 'user' },
+                      { path: '$.role', equals: 'user' },
+                    ],
+                    correlation: {
+                      id: [
+                        '$.payload.info.id',
+                        '$.payload.part.message_id',
+                        '$.payload.message_id',
+                      ],
+                      role: ['$.payload.info.role', '$.payload.role'],
+                      exclude_roles: ['user'],
+                    },
+                    modes: [
+                      {
+                        when: {
+                          path: '$.payload.type',
+                          in: ['message.part.update', 'message.part.updated'],
+                        },
+                        op: 'snapshot',
+                        value: ['$.payload.part.text', '$.part.text'],
+                      },
+                      {
+                        when: { path: '$.payload.type', equals: 'message.part.delta' },
+                        op: 'append',
+                        value: ['$.payload.delta', '$.payload.part.delta', '$.delta'],
+                      },
+                    ],
+                    separator: '',
+                  },
+                },
+              ],
+              fallback_content: false,
+            },
+          },
+          null,
+          2,
+        ),
+        desc: '支持 message.part.update 按 part_id 累计快照覆盖、message.part.delta 增量累加，并过滤 role=user 回显',
+        badge: '推荐',
+      },
+      {
+        name: 'Jinja2 万能模板提取 Demo（非标结构兜底）',
+        insert: JSON.stringify(
+          {
+            final_answer: {
+              template:
+                "{%- for f in _frames -%}{%- set d = f.data | safe_json_decode -%}{%- if d is mapping and d.event in ['answer', 'json'] -%}{{- d.content -}}{%- endif -%}{%- endfor -%}",
+              output: 'text',
+              fallback_content: true,
+            },
+          },
+          null,
+          2,
+        ),
+        desc: '复用沙箱 Jinja2 逻辑应对任意复杂响应格式（支持 safe_json_decode / regex_search / output=json）',
+        badge: '扩展',
+      },
       {
         name: '标准非流式 JSONPath 完整 Demo',
         insert: JSON.stringify(
@@ -524,6 +645,47 @@ export function buildEnvTemplateGroups(options: {
     { id: 'globals', label: '内置函数', items: TEMPLATE_BUILTIN_GLOBALS },
     { id: 'filters', label: '过滤器', items: TEMPLATE_BUILTIN_FILTERS },
   )
+  if (mode === 'request') {
+    groups.push({
+      id: 'body_demos',
+      label: '条件传参 Demo',
+      items: [
+        {
+          name: 'JSON 内条件增删参数 Demo（when / omit / var）',
+          insert: JSON.stringify(
+            {
+              query: '{{query}}',
+              session_id: '{{session_id}}',
+              mode: "{{ var('scene', 'chat') }}",
+              db_id: "{{ when(var('scene') == 'sql', var('db_id')) }}",
+              top_k: "{{ when(var('is_vip'), 20, 5) }}",
+              enable_rag: "{{ var('scene', 'chat') == 'rag' }}",
+            },
+            null,
+            2,
+          ),
+          desc: '保持标准 JSON 结构：scene=sql 才传 db_id（否则自动剔除），top_k/enable_rag 保留整数与布尔原类型',
+          badge: 'Demo',
+        },
+        {
+          name: '整段 Jinja2 动态请求体 Demo（if / elif / else）',
+          insert: `{
+  "query": {{ query | json_encode }},
+  "session_id": {{ session_id | json_encode }}
+  {%- if var('scene') == 'sql' -%}
+  , "mode": "text2sql", "db_id": {{ var('db_id', 'default') | json_encode }}
+  {%- elif var('is_vip') -%}
+  , "model": "pro", "top_k": 20
+  {%- else -%}
+  , "model": "flash", "top_k": 5
+  {%- endif -%}
+}`,
+          desc: '根据请求变量切换整套不同键集合（保存后按模板语法校验并渲染为 JSON）',
+          badge: 'Demo',
+        },
+      ],
+    })
+  }
   return groups
 }
 

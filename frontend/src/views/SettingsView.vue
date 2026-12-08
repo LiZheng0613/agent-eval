@@ -223,9 +223,9 @@ function insertIntoEnvText(
   snippet: string,
 ): void {
   if (
-    (field === 'telemetryBindingText' || field === 'extractorsText') &&
+    (field === 'telemetryBindingText' || field === 'extractorsText' || field === 'bodyText') &&
     snippet.trim().startsWith('{') &&
-    !envForm[field].trim()
+    (!envForm[field].trim() || (field === 'bodyText' && snippet.includes('\n')))
   ) {
     envForm[field] = snippet
     return
@@ -463,7 +463,10 @@ function resetEnvForm(
   envForm.share_template_in_domain = isCopy ? false : Boolean(source?.share_template_in_domain)
   syncVisibilityFlags()
   envForm.headersText = prettyJson(source?.headers_template)
-  envForm.bodyText = prettyJson(source?.body_template)
+  envForm.bodyText =
+    typeof source?.body_template === 'string'
+      ? source.body_template
+      : prettyJson(source?.body_template)
   envForm.extractorsText = prettyJson(source?.extractors)
   envForm.preHookEnabled = Boolean(source?.pre_hook?.enabled)
   envForm.preHookText = source?.pre_hook ? prettyJson(source.pre_hook) : ''
@@ -650,7 +653,7 @@ async function submitEnv(): Promise<void> {
   }
 
   let headers: Record<string, string> | null = null
-  let body: Record<string, unknown> | null = null
+  let body: Record<string, unknown> | string | null = null
   let extractors: Record<string, ExtractorValue> | null = null
   let preHook: PreHookConfig | null = null
   let preHooks: PreHookStep[] = []
@@ -712,7 +715,18 @@ async function submitEnv(): Promise<void> {
         ]),
       )
     }
-    body = parseOptionalObject(envForm.bodyText, '请求体模板')
+    const rawBodyText = envForm.bodyText.trim()
+    if (rawBodyText) {
+      try {
+        body = parseOptionalObject(rawBodyText, '请求体模板')
+      } catch (jsonErr) {
+        if (rawBodyText.includes('{%') || /[{[:,]\s*\{\{/.test(rawBodyText)) {
+          body = rawBodyText
+        } else {
+          throw jsonErr
+        }
+      }
+    }
     const parsedExtractors = parseOptionalObject(envForm.extractorsText, '字段提取器')
     if (parsedExtractors) {
       // 保留对象形态（条件解析规则），仅校验顶层为对象；字符串值原样透传
@@ -2514,11 +2528,11 @@ onMounted(() => {
         <div class="grid gap-3 lg:grid-cols-2">
           <div>
             <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-              <label class="label !mb-0">请求体模板（JSON，可选）</label>
+              <label class="label !mb-0">请求体模板（JSON / Jinja2 动态模板，可选）</label>
               <TemplateVariableTips
                 :groups="envRequestTipGroups"
                 title="请求体可用变量与表达式"
-                subtitle="整值占位如 &quot;{{history}}&quot; 保留原类型；支持函数与管道过滤器"
+                subtitle="支持 var / when / omit 条件删减参数及整段 {% if %} Jinja2 模板；密钥请存环境变量并用 {{ var }} 引用"
                 insertable
                 @insert="insertIntoEnvText('bodyText', bodyTextareaRef, $event)"
               />
@@ -2549,7 +2563,7 @@ onMounted(() => {
                 :groups="EXTRACTOR_SYNTAX_GROUPS"
                 button-label="语法与示例"
                 title="字段提取器语法与 Demo"
-                subtitle="支持标准 JSONPath 字符串或 rules 条件规则（if/elif/else），可点击直接插入片段或完整 Demo"
+                subtitle="支持 JSONPath、rules 条件与 parse_json / aggregate 分片聚合及 template 万能模板，可一键插入 Demo"
                 insertable
                 @insert="insertIntoEnvText('extractorsText', extractorsTextareaRef, $event)"
               />

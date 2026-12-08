@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -26,11 +27,13 @@ from agent_eval.core.exceptions import ValidationError
 from agent_eval.services.templating.filters import (
     BUILTIN_FILTERS,
     BUILTIN_GLOBALS,
+    OMIT_SENTINEL,
     to_text,
 )
 
 PLACEHOLDER = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
 FULL_PLACEHOLDER = re.compile(r"^\s*\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}\s*$")
+SINGLE_EXPRESSION = re.compile(r"^\s*\{\{(.*?)\}\}\s*$", re.DOTALL)
 # 表达式片段（非贪婪匹配到最近的一组 }}，用于缺失变量时整段保留原文）
 _TEMPLATE_SEGMENT = re.compile(r"\{\{.*?\}\}", re.DOTALL)
 _IDENTIFIER = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
@@ -224,11 +227,11 @@ def _safe_range(*args: Any) -> Any:
     return r
 
 
-def _build_env() -> SandboxedEnvironment:
+def _build_env(*, undefined: type[jinja2.Undefined] = jinja2.StrictUndefined) -> SandboxedEnvironment:
     """构建沙箱渲染环境：禁止属性逃逸，按 JSON 口径输出值，不做 HTML 转义。"""
     env = _BudgetedSandbox(
         autoescape=False,
-        undefined=jinja2.StrictUndefined,
+        undefined=undefined,
         finalize=to_text,
         keep_trailing_newline=False,
     )
@@ -239,6 +242,8 @@ def _build_env() -> SandboxedEnvironment:
 
 
 _ENV = _build_env()
+# 响应提取专用沙箱：访问缺失嵌套键安全退化为空值，不因局部字段缺省返回源码或报错
+_EXTRACT_ENV = _build_env(undefined=jinja2.ChainableUndefined)
 
 
 # ---------------------------------------------------------------------- #
@@ -251,6 +256,7 @@ def register_filter(name: str, func: Callable[..., Any]) -> None:
     if not callable(func):
         raise TypeError(f"过滤器 {name!r} 必须是可调用对象")
     _ENV.filters[name] = func
+    _EXTRACT_ENV.filters[name] = func
 
 
 def register_global(name: str, func: Callable[..., Any]) -> None:
@@ -260,6 +266,7 @@ def register_global(name: str, func: Callable[..., Any]) -> None:
     if not callable(func):
         raise TypeError(f"全局函数 {name!r} 必须是可调用对象")
     _ENV.globals[name] = func
+    _EXTRACT_ENV.globals[name] = func
     # 全局函数名参与“缺失变量”判定，注册后需要让模板解析缓存失效
     _template_names.cache_clear()
 
@@ -427,13 +434,104 @@ def render_text(
     return rendered, missing
 
 
+_UNDEFINED_NAME_RE = re.compile(r"'([A-Za-z_][A-Za-z0-9_]*)' is undefined")
+
+
+def _extract_undefined_name(exc: jinja2.UndefinedError) -> str | None:
+    match = _UNDEFINED_NAME_RE.search(str(exc))
+    return match.group(1) if match else None
+
+
+def _evaluate_single_expression(
+    template: str,
+    variables: dict[str, Any],
+    missing: list[str],
+    errors: list[str] | None = None,
+) -> tuple[bool, Any]:
+    """尝试把纯单表达式 ``{{ expr }}`` 渲染为原生 Python/JSON 类型（保留 int/bool/dict/OMIT）。
+
+    返回 ``(是否接管, 值)``；含多段占位或语句块时返回 ``(False, template)`` 走 ``render_text``。
+    """
+    if "{%" in template:
+        return False, template
+    segments = _TEMPLATE_SEGMENT.findall(template)
+    if len(segments) != 1:
+        return False, template
+    match = SINGLE_EXPRESSION.match(template)
+    if not match:
+        return False, template
+    if len(template) > MAX_TEMPLATE_CHARS:
+        raise ValidationError(f"模板长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
+    try:
+        declared = _template_names(template)
+    except jinja2.TemplateSyntaxError as exc:
+        if errors is not None:
+            errors.append(_syntax_message(exc))
+        return True, template
+
+    expr = match.group(1).strip()
+    if not expr:
+        return True, template
+
+    # 含条件短路（if/else 或 has_var）时交给运行期 StrictUndefined 求值，避免未走分支误报缺失
+    conditional = " if " in f" {expr} " or "has_var(" in expr
+    if not conditional:
+        guarded = set(_GUARDED_VAR_RE.findall(template))
+        absent = {
+            name
+            for name in declared
+            if variables.get(name) is None and name not in guarded
+        }
+        if absent:
+            for name in _ordered_names(template, frozenset(absent)):
+                if name not in missing:
+                    missing.append(name)
+            return True, template
+
+    budget_token = _loop_budget.set([MAX_RENDER_LOOP_STEPS])
+    try:
+        render_vars = {
+            name: value for name, value in variables.items() if value is not None
+        }
+        value = _compile_expression(expr)(**render_vars)
+        if isinstance(value, str) and len(value) > MAX_RENDER_OUTPUT_CHARS:
+            raise _TemplateBudgetError(
+                f"模板渲染输出超过上限 {MAX_RENDER_OUTPUT_CHARS} 字符"
+            )
+        return True, value
+    except jinja2.UndefinedError as exc:
+        name = _extract_undefined_name(exc)
+        if name and name not in missing:
+            missing.append(name)
+        elif errors is not None:
+            errors.append(f"模板变量缺失: {exc}")
+        return True, template
+    except jinja2.TemplateSyntaxError as exc:
+        if errors is not None:
+            errors.append(_syntax_message(exc))
+        return True, template
+    except (
+        jinja2.TemplateError,
+        ArithmeticError,
+        TypeError,
+        ValueError,
+        LookupError,
+        UnicodeError,
+    ) as exc:
+        if errors is not None:
+            errors.append(f"模板表达式渲染失败: {exc}")
+        return True, template
+    finally:
+        _loop_budget.reset(budget_token)
+
+
 def render_structure(
     value: Any,
     variables: dict[str, Any],
     missing: list[str] | None = None,
     errors: list[str] | None = None,
 ) -> Any:
-    """递归渲染 dict/list/str；整值占位符返回原始对象。"""
+    """递归渲染 dict/list/str；纯表达式保留原类型，值为 ``omit()`` 时自动剔除键/元素。"""
     if missing is None:
         missing = []
     if isinstance(value, str):
@@ -445,19 +543,186 @@ def render_structure(
             if name not in missing:
                 missing.append(name)
             return value
+        if "{{" in value:
+            handled, evaluated = _evaluate_single_expression(
+                value, variables, missing, errors
+            )
+            if handled:
+                return evaluated
         rendered, local_missing = render_text(value, variables, errors)
         for name in local_missing:
             if name not in missing:
                 missing.append(name)
         return rendered
     if isinstance(value, dict):
-        return {
-            key: render_structure(item, variables, missing, errors)
-            for key, item in value.items()
-        }
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            rendered_item = render_structure(item, variables, missing, errors)
+            if rendered_item is OMIT_SENTINEL:
+                continue
+            result[key] = rendered_item
+        return result
     if isinstance(value, list):
-        return [render_structure(item, variables, missing, errors) for item in value]
+        items: list[Any] = []
+        for item in value:
+            rendered_item = render_structure(item, variables, missing, errors)
+            if rendered_item is OMIT_SENTINEL:
+                continue
+            items.append(rendered_item)
+        return items
     return value
+
+
+def validate_jinja_template(template: str, *, where: str = "模板") -> str:
+    """保存期校验 Jinja2 模板语法与长度；非法直接抛 ValueError（API 层转为 422）。"""
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError(f"{where} 不能为空")
+    if len(template) > MAX_TEMPLATE_CHARS:
+        raise ValueError(f"{where} 长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
+    try:
+        _ENV.parse(template)
+    except jinja2.TemplateSyntaxError as exc:
+        raise ValueError(f"{where} {_syntax_message(exc)}") from exc
+    return template
+
+
+def render_json_template(
+    template: str,
+    variables: dict[str, Any],
+    missing: list[str] | None = None,
+    errors: list[str] | None = None,
+) -> Any:
+    """把整段 Jinja2 模板字符串渲染后解析为 JSON 对象/数组。
+
+    含 ``{%`` 语句块时在运行期由 ``StrictUndefined`` 按实际执行分支判定缺失变量，
+    避免未进入的条件分支（如 ``{% if has_var('db_id') %}{{ db_id }}{% endif %}``）误报变量缺失。
+    """
+    if missing is None:
+        missing = []
+    if "{%" in template or " if " in template:
+        if len(template) > MAX_TEMPLATE_CHARS:
+            raise ValidationError(f"模板长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
+        budget_token = _loop_budget.set([MAX_RENDER_LOOP_STEPS])
+        try:
+            render_vars = {
+                name: value for name, value in variables.items() if value is not None
+            }
+            rendered = _compile(template).render(render_vars)
+            if len(rendered) > MAX_RENDER_OUTPUT_CHARS:
+                raise _TemplateBudgetError(
+                    f"模板渲染输出超过上限 {MAX_RENDER_OUTPUT_CHARS} 字符"
+                )
+        except jinja2.UndefinedError as exc:
+            name = _extract_undefined_name(exc)
+            if name and name not in missing:
+                missing.append(name)
+            elif errors is not None:
+                errors.append(f"请求体模板变量缺失: {exc}")
+            return {}
+        except jinja2.TemplateSyntaxError as exc:
+            if errors is not None:
+                errors.append(_syntax_message(exc))
+            return {}
+        except (
+            jinja2.TemplateError,
+            ArithmeticError,
+            TypeError,
+            ValueError,
+            LookupError,
+            UnicodeError,
+        ) as exc:
+            if errors is not None:
+                errors.append(f"模板表达式渲染失败: {exc}")
+            return {}
+        finally:
+            _loop_budget.reset(budget_token)
+    else:
+        local_errors: list[str] = []
+        rendered, local_missing = render_text(template, variables, local_errors)
+        for name in local_missing:
+            if name not in missing:
+                missing.append(name)
+        if errors is not None:
+            errors.extend(local_errors)
+        if local_missing or local_errors:
+            return {}
+    stripped = rendered.strip()
+    if not stripped:
+        return {}
+    try:
+        return json.loads(stripped)
+    except ValueError as exc:
+        if errors is not None:
+            errors.append(f"请求体模板渲染结果不是合法 JSON: {exc}")
+        return {}
+
+
+def render_body_template(
+    body_template: Any,
+    variables: dict[str, Any],
+    missing: list[str] | None = None,
+    errors: list[str] | None = None,
+) -> Any:
+    """统一渲染请求体模板：支持 JSON 结构（dict/list）与整段 Jinja2 模板字符串。"""
+    if isinstance(body_template, str):
+        return render_json_template(body_template, variables, missing, errors)
+    return render_structure(body_template, variables, missing, errors)
+
+
+@lru_cache(maxsize=512)
+def _compile_extraction(template: str) -> jinja2.Template:
+    return _EXTRACT_ENV.from_string(template)
+
+
+def render_extraction_template(
+    template: str,
+    context_vars: dict[str, Any],
+    *,
+    output: str = "text",
+    errors: list[str] | None = None,
+) -> Any:
+    """在带资源预算与 ChainableUndefined 的沙箱中求值响应提取模板。
+
+    非空输出时：``output='text'`` 返回去首尾空白字符串；``output='json'`` 解析为 JSON 对象/数组。
+    语法、预算异常或空结果统一安全降级为 ``None``。
+    """
+    if not isinstance(template, str) or not template.strip():
+        return None
+    if len(template) > MAX_TEMPLATE_CHARS:
+        if errors is not None:
+            errors.append(f"提取模板长度超过上限 {MAX_TEMPLATE_CHARS} 字符")
+        return None
+    budget_token = _loop_budget.set([MAX_RENDER_LOOP_STEPS])
+    try:
+        rendered = _compile_extraction(template).render(context_vars)
+        if len(rendered) > MAX_RENDER_OUTPUT_CHARS:
+            raise _TemplateBudgetError(
+                f"模板渲染输出超过上限 {MAX_RENDER_OUTPUT_CHARS} 字符"
+            )
+    except (
+        jinja2.TemplateError,
+        ArithmeticError,
+        TypeError,
+        ValueError,
+        LookupError,
+        UnicodeError,
+    ) as exc:
+        if errors is not None:
+            errors.append(f"提取模板求值失败: {exc}")
+        return None
+    finally:
+        _loop_budget.reset(budget_token)
+    stripped = rendered.strip()
+    if not stripped:
+        return None
+    if output == "json":
+        try:
+            return json.loads(stripped)
+        except ValueError as exc:
+            if errors is not None:
+                errors.append(f"提取模板 JSON 解析失败: {exc}")
+            return None
+    return stripped
 
 
 def render_prompt(template: str, variables: dict[str, Any], *, strict: bool = True) -> str:
