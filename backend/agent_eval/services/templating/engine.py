@@ -150,6 +150,39 @@ def _guarded_binexpr_as_const(self: jinja2.nodes.BinExpr, eval_ctx: jinja2.nodes
 jinja2.nodes.BinExpr.as_const = _guarded_binexpr_as_const  # type: ignore[method-assign]
 
 
+class _BudgetedIterable:
+    """通用 ``{% for %}`` 迭代器：逐项消耗预算，并保留 ``len()`` 供 Jinja 使用。
+
+    返回可迭代对象而不是生成器，确保 ``iter(iterable)`` 的 ``TypeError`` 在
+    ``counted_iter`` 调用点同步抛出（与 Jinja 原生行为一致）；同时实现
+    ``__len__``，让 ``loop.length`` / ``loop.revindex`` 对列表 / 元组 / 字典
+    等 Sized 对象保持正确。
+    """
+
+    __slots__ = ("_iterable", "_iterator")
+
+    def __init__(self, iterable: Any, iterator: Any) -> None:
+        self._iterable = iterable
+        self._iterator = iterator
+
+    def __iter__(self) -> _BudgetedIterable:
+        return self
+
+    def __next__(self) -> Any:
+        item = next(self._iterator)
+        budget = _loop_budget.get()
+        if budget is not None:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _TemplateBudgetError(
+                    f"模板循环总步数超过安全上限 ({MAX_RENDER_LOOP_STEPS})"
+                )
+        return item
+
+    def __len__(self) -> int:
+        return len(self._iterable)
+
+
 class _BudgetedSandbox(SandboxedEnvironment):
     """带资源预算的沙箱：拦截超长乘法 / 大幂运算 / 输出与循环膨胀。"""
 
@@ -159,21 +192,11 @@ class _BudgetedSandbox(SandboxedEnvironment):
         _check_binop_operands(operator, left, right)
         return super().call_binop(context, operator, left, right)
 
-    def counted_iter(self, iterable: Any):
+    def counted_iter(self, iterable: Any) -> _BudgetedIterable:
         """通用 ``{% for %}`` 迭代预算：不再只依赖 ``range()`` 限制。"""
-        budget = _loop_budget.get()
-        try:
-            iterator = iter(iterable)
-        except TypeError:
-            return iterable
-        for item in iterator:
-            if budget is not None:
-                budget[0] -= 1
-                if budget[0] < 0:
-                    raise _TemplateBudgetError(
-                        f"模板循环总步数超过安全上限 ({MAX_RENDER_LOOP_STEPS})"
-                    )
-            yield item
+        # 非可迭代对象必须在这里同步抛 TypeError；生成器函数会把异常延迟到
+        # 迭代阶段，``return iterable`` 只会变成一次静默的 StopIteration。
+        return _BudgetedIterable(iterable, iter(iterable))
 
     def concat(self, seq: Any) -> str:
         """AUDIT-053：边迭代边累计输出长度，超限立即中断，不等全量拼接完成。"""

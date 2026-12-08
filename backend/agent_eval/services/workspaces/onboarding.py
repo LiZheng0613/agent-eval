@@ -500,23 +500,34 @@ async def complete_pending_join_approvals(
     return list(rows)
 
 
+async def _revoke_invite_and_raise_410(
+    db: AsyncSession, invite: ProjectInvite, message: str
+) -> None:
+    """吊销邀请码并返回 410。
+
+    调用方 ``get_db()`` 在异常时会回滚整个事务，因此吊销必须在抛出异常前
+    单独提交；否则 410 响应会把 ``revoked_at`` 一起回滚，失效邀请码仍可被
+    反复尝试兑换。
+    """
+    invite.revoked_at = now()
+    await db.commit()
+    raise AppError(message, code="INVITE_ISSUER_INVALID", status_code=410)
+
+
 async def _assert_invite_issuer_still_authorized(
     db: AsyncSession, invite: ProjectInvite, role: SysRole
 ) -> None:
     """AUDIT-044：核销前实时复核签发者仍活跃且仍可授予该邀请角色。
 
     签发者被禁用 / 移出 / 降权后，即便历史邀请码尚未被吊销，也不得继续兑换；
-    失败时同事务吊销邀请码并返回 410。
+    失败时先持久化吊销邀请码，再返回 410。
     """
     if invite.created_by is None:
         return
     creator = await db.get(SysUser, int(invite.created_by))
     if creator is None or str(creator.status or "").upper() != "ACTIVE":
-        invite.revoked_at = now()
-        raise AppError(
-            "邀请码签发者已失效，邀请码已吊销",
-            code="INVITE_ISSUER_INVALID",
-            status_code=410,
+        await _revoke_invite_and_raise_410(
+            db, invite, "邀请码签发者已失效，邀请码已吊销"
         )
     # 平台管理员拥有全量授权能力，无需逐项复核。
     from agent_eval.core.security import load_user_auth
@@ -550,11 +561,8 @@ async def _assert_invite_issuer_still_authorized(
         # 签发者已不是项目/域成员时按无授权处理，下面统一吊销并返回 410。
         allowed = False
     if not allowed:
-        invite.revoked_at = now()
-        raise AppError(
-            "邀请码签发者已无对应授权，邀请码已吊销",
-            code="INVITE_ISSUER_INVALID",
-            status_code=410,
+        await _revoke_invite_and_raise_410(
+            db, invite, "邀请码签发者已无对应授权，邀请码已吊销"
         )
 
 

@@ -126,6 +126,25 @@ def test_streaming_concat_stops_at_output_limit() -> None:
     assert errors and f"{MAX_RENDER_OUTPUT_CHARS} 字符" in errors[0]
 
 
+def test_for_over_non_iterable_raises_type_error() -> None:
+    """非可迭代对象必须同步报 TypeError，不能被生成器吞成零次循环。"""
+    errors: list[str] = []
+    render_text("{% for x in num %}{{ x }}{% endfor %}", {"num": 123}, errors)
+    assert errors and "'int' object is not iterable" in errors[0]
+
+
+def test_for_loop_length_keeps_sized_iterables() -> None:
+    """包装迭代器后 loop.length / loop.index 仍按原始 Sized 长度计算。"""
+    errors: list[str] = []
+    rendered, _ = render_text(
+        "{% for x in items %}{{ loop.index }}/{{ loop.length }},{% endfor %}",
+        {"items": ["a", "b", "c"]},
+        errors,
+    )
+    assert errors == []
+    assert rendered == "1/3,2/3,3/3,"
+
+
 # --------------------------------------------------------------------------- #
 # AUDIT-056：免打扰时区
 # --------------------------------------------------------------------------- #
@@ -206,6 +225,51 @@ def test_tools_and_resources_filter_align_on_notification_scope() -> None:
         assert "list_notifications" not in names and "manage_notifications" not in names
         resource_names = {item.name for item in filter_resources_for_token(resources)}
         assert resource_names == {"my_projects", "case_detail"}
+    finally:
+        mcp_scopes_var.reset(scopes_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+
+async def test_resource_templates_filter_align_with_resources_list() -> None:
+    """resources/templates/list 必须与 resources/list 同口径裁剪。"""
+    from mcp import types
+    from mcp.server.fastmcp import FastMCP
+
+    from agent_eval.mcp.server import _install_dynamic_tool_filter
+
+    mcp = FastMCP("p3-resource-template-filter")
+
+    @mcp.resource("agent-eval://cases/{case_id}", name="case_detail")
+    async def case_detail(case_id: str) -> str:
+        return ""
+
+    @mcp.resource("agent-eval://tasks/{task_id}", name="task_progress")
+    async def task_progress(task_id: str) -> str:
+        return ""
+
+    _install_dynamic_tool_filter(mcp)
+    handler = mcp._mcp_server.request_handlers[types.ListResourceTemplatesRequest]
+
+    scope_token = mcp_token_scope_type_var.set("USER")
+    scopes_token = mcp_scopes_var.set(frozenset({"task:read"}))
+    try:
+        result = await handler(
+            types.ListResourceTemplatesRequest(method="resources/templates/list")
+        )
+        names = {item.name for item in result.root.resourceTemplates}
+        assert names == {"task_progress"}
+    finally:
+        mcp_scopes_var.reset(scopes_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+    scope_token = mcp_token_scope_type_var.set("USER")
+    scopes_token = mcp_scopes_var.set(frozenset({"case:read"}))
+    try:
+        result = await handler(
+            types.ListResourceTemplatesRequest(method="resources/templates/list")
+        )
+        names = {item.name for item in result.root.resourceTemplates}
+        assert names == {"case_detail"}
     finally:
         mcp_scopes_var.reset(scopes_token)
         mcp_token_scope_type_var.reset(scope_token)

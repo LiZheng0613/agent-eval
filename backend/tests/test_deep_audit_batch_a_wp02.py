@@ -1241,3 +1241,71 @@ async def test_audit044_invite_revoked_when_issuer_removed() -> None:
                 await db.execute(delete(ProjectInvite).where(ProjectInvite.id == invite_id))
             await db.commit()
         await _drop_users([await _user_id(owner_name), await _user_id(newcomer_name)])
+
+
+async def test_audit044_invite_revocation_persists_after_410() -> None:
+    """签发者降权触发 410 时，吊销必须已提交，不能随异常事务回滚。"""
+    sfx = uuid.uuid4().hex[:6]
+    owner_name = f"a44c_owner_{sfx}"
+    newcomer_name = f"a44c_new_{sfx}"
+    invite_id: int | None = None
+    async with open_bypass_session() as db:
+        dev = await _project(db, DEV_CODE)
+        viewer = await _role(db, "PROJECT_VIEWER")
+        owner = await _make_user(
+            db,
+            owner_name,
+            project_memberships=((DEV_CODE, "PROJECT_OWNER"),),
+        )
+        await _make_user(db, newcomer_name)
+        dev_id, viewer_id, owner_id = int(dev.id), int(viewer.id), int(owner.id)
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            _, owner_h = await _login(client, owner_name)
+            created = await client.post(
+                f"/workspaces/projects/{dev_id}/invites",
+                headers=owner_h,
+                json={"role_id": viewer_id, "max_uses": 5, "expires_in_hours": 24},
+            )
+            assert created.status_code == 201, created.text
+            payload = created.json()
+            invite_id = int(payload["id"])
+            code = payload["code"]
+
+            # 仅降权、不移除成员：邀请码不会走 revoke_invites_created_by 提前吊销，
+            # 兑换时才会命中签发者无授权分支。
+            async with open_bypass_session() as db:
+                member = (
+                    await db.execute(
+                        select(ProjectMember).where(
+                            ProjectMember.project_id == dev_id,
+                            ProjectMember.user_id == owner_id,
+                        )
+                    )
+                ).scalar_one()
+                member.role_id = viewer_id
+                await db.commit()
+
+            _, newcomer_h = await _login(client, newcomer_name)
+            redeemed = await client.post(
+                "/workspaces/invites/redeem",
+                headers=newcomer_h,
+                json={"code": code},
+            )
+            assert redeemed.status_code == 410, redeemed.text
+
+        async with open_bypass_session() as db:
+            revoked_at = (
+                await db.execute(
+                    select(ProjectInvite.revoked_at).where(ProjectInvite.id == invite_id)
+                )
+            ).scalar_one()
+            assert revoked_at is not None
+    finally:
+        async with open_bypass_session() as db:
+            if invite_id is not None:
+                await db.execute(delete(ProjectInvite).where(ProjectInvite.id == invite_id))
+            await db.commit()
+        await _drop_users([await _user_id(owner_name), await _user_id(newcomer_name)])

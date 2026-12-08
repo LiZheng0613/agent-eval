@@ -6,10 +6,12 @@ import {
   approvalScopeLabel,
 } from '../../src/utils/approval.ts'
 
-test('审批中心 DOMAIN 统一为「团队」、PROJECT 统一为「项目」', () => {
-  assert.equal(approvalScopeLabel('DOMAIN'), '团队')
-  assert.equal(approvalScopeLabel('PROJECT'), '项目')
-  assert.equal(approvalKindLabel('JOIN_DOMAIN'), '团队加入')
-  assert.equal(approvalKindLabel('DOMAIN_REGISTRATION'), '新团队注册')
-  assert.equal(approvalKindLabel('JOIN_PROJECT'), '项目入组')
+test('审批中心 DOMAIN 统一为「项目」、PROJECT 统一为「团队」', () => {
+  assert.equal(approvalScopeLabel('DOMAIN'), '项目')
+  assert.equal(approvalScopeLabel('PROJECT'), '团队')
+  assert.equal(approvalKindLabel('JOIN_DOMAIN'), '加入项目')
+  assert.equal(approvalKindLabel('UPGRADE_DOMAIN_ROLE'), '项目角色升级')
+  assert.equal(approvalKindLabel('DOMAIN_REGISTRATION'), '新建项目')
+  assert.equal(approvalKindLabel('JOIN_PROJECT'), '加入团队')
+  assert.equal(approvalKindLabel('UPGRADE_PROJECT_ROLE'), '团队角色升级')
 })

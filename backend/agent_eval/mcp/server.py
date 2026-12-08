@@ -130,6 +130,15 @@ def _install_dynamic_tool_filter(mcp: FastMCP) -> None:
 
     mcp._mcp_server.list_resources()(_filtered_list_resources)
 
+    # AUDIT-055：resources/templates/list 也必须与 resources/list 同口径裁剪，
+    # 否则无 case:read 的 PAT 仍可通过模板枚举发现 case_detail 等高权资源。
+    original_templates = mcp.list_resource_templates
+
+    async def _filtered_list_resource_templates():
+        return filter_resources_for_token(await original_templates())
+
+    mcp._mcp_server.list_resource_templates()(_filtered_list_resource_templates)
+
 
 def install_origin_guard(app: FastAPI) -> None:
     """安装 Streamable HTTP 规范要求的 Origin 校验。"""
