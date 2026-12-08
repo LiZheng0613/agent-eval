@@ -42,6 +42,10 @@ _CASE_FILTER_KEYS = (
     "review_status",
     "keyword",
     "ids",
+    "case_tier",
+    "risk_level",
+    "exec_env_id",
+    "exec_status",
 )
 
 # 检索列表只返回摘要字段，避免一次 20~50 条 CaseOut 全字段撑爆上下文。
@@ -60,13 +64,41 @@ _CASE_SUMMARY_FIELDS = (
     "tags",
     "risk_level",
     "owner",
+    "custom_fields",
+    "exec_stat",
     "updated_at",
 )
 
 
 def summarize_case(item: dict[str, Any]) -> dict[str, Any]:
     """把完整 CaseOut 裁剪为 Agent 决策所需的摘要字段。"""
-    return {field: item.get(field) for field in _CASE_SUMMARY_FIELDS if field in item}
+    summary = {
+        field: item.get(field) for field in _CASE_SUMMARY_FIELDS if field in item
+    }
+    custom_fields = item.get("custom_fields")
+    summary["custom_fields"] = (
+        custom_fields if isinstance(custom_fields, dict) else {}
+    )
+    stat = item.get("exec_stat")
+    if isinstance(stat, dict):
+        summary["exec_stat"] = {
+            key: stat.get(key)
+            for key in (
+                "env_scope_key",
+                "last_status",
+                "last_pass_flag",
+                "last_lucky_pass",
+                "last_finished_at",
+                "pass_rate_20",
+                "fail_streak",
+                "flaky_score",
+                "coverage_30d",
+                "trend",
+            )
+        }
+    else:
+        summary.pop("exec_stat", None)
+    return summary
 
 
 async def search_cases(
@@ -79,6 +111,9 @@ async def search_cases(
     review_status: str | None = None,
     tag: str | None = None,
     environment_id: int | None = None,
+    exec_status: str | None = None,
+    case_tier: str | None = None,
+    exec_env_id: int | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> McpToolResult:
@@ -94,6 +129,9 @@ async def search_cases(
             "review_status": review_status,
             "tag": tag,
             "environment_id": environment_id,
+            "exec_status": exec_status,
+            "case_tier": case_tier,
+            "exec_env_id": exec_env_id,
             "page": safe_page,
             "page_size": safe_size,
         },
@@ -141,7 +179,11 @@ async def manage_case(
     action: str,
     case_id: int | None = None,
     payload: dict[str, Any] | None = None,
+    custom_fields: dict[str, Any] | None = None,
 ) -> McpToolResult:
+    payload = dict(payload or {})
+    if custom_fields is not None:
+        payload["custom_fields"] = custom_fields
     if action == "ai_draft":
         require(payload, "ai_draft 需要 payload（至少包含 request 字段）")
         data = await client.request_json(
@@ -411,9 +453,14 @@ async def import_or_export_cases(
             if filters and filters.get(key) is not None:
                 params[key] = filters[key]
         content = await client.request_bytes("GET", "/cases/export", params=params)
+        try:
+            field_defs = await client.request_json("GET", "/cases/fields") or []
+        except Exception:
+            # 兼容未实现字段目录的旧服务端 / 测试桩：忽略自定义列即可。
+            field_defs = []
         records = [
             {key: value for key, value in record.items() if key != "__row__"}
-            for record in parse_excel(content)
+            for record in parse_excel(content, field_defs)
         ]
         return McpToolResult(
             summary=f"已导出 {len(records)} 条用例的 Excel 数据",
@@ -429,7 +476,11 @@ async def import_or_export_cases(
     if action == "import":
         records = _cases_payload_records(cases_payload)
         require(records, "import 需要 cases_payload（Excel 行、用例列表或 items 信封）")
-        body = await asyncio.to_thread(export_cases_xlsx, records)
+        try:
+            field_defs = await client.request_json("GET", "/cases/fields") or []
+        except Exception:
+            field_defs = []
+        body = await asyncio.to_thread(export_cases_xlsx, records, field_defs)
         data = await client.request_multipart(
             "POST",
             "/cases/import",
@@ -468,6 +519,9 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         review_status: str | None = None,
         tag: str | None = None,
         environment_id: int | None = None,
+        exec_status: str | None = None,
+        case_tier: str | None = None,
+        exec_env_id: int | None = None,
         page: int = 1,
         page_size: int = 20,
         project_id: int | None = None,
@@ -485,6 +539,9 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     review_status=review_status,
                     tag=tag,
                     environment_id=environment_id,
+                    exec_status=exec_status,
+                    case_tier=case_tier,
+                    exec_env_id=exec_env_id,
                     page=page,
                     page_size=page_size,
                 )
@@ -512,6 +569,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         action: Literal["ai_draft", "create", "update", "delete"],
         case_id: int | None = None,
         payload: dict[str, Any] | None = None,
+        custom_fields: dict[str, Any] | None = None,
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
@@ -519,7 +577,11 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
                 return await manage_case(
-                    client, action=action, case_id=case_id, payload=payload
+                    client,
+                    action=action,
+                    case_id=case_id,
+                    payload=payload,
+                    custom_fields=custom_fields,
                 )
 
         return await guarded(_run, summary="用例操作")

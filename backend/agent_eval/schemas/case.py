@@ -20,6 +20,7 @@ from agent_eval.models.enums import (
     JudgeStrategy,
     TemplateStrategy,
 )
+from agent_eval.schemas.case_workbench import CaseExecStatOut
 from agent_eval.schemas.common import ORMModel
 
 
@@ -287,6 +288,8 @@ class CaseBase(BaseModel):
     priority: str = "P1"
     tags: list[str] = Field(default_factory=list)
     environment_id: int | None = None
+    # ---- ARCH-010：团队自由定义扩展字段 ----
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
 
     # ---- 请求变量 ----
     request_variables: dict[str, Any] = Field(
@@ -391,6 +394,7 @@ class CaseUpdate(BaseModel):
     priority: str | None = None
     tags: list[str] | None = None
     environment_id: int | None = None
+    custom_fields: dict[str, Any] | None = None
     request_variables: dict[str, Any] | None = None
     query: str | None = None
     expected_answer: str | None = None
@@ -542,6 +546,9 @@ class CaseOut(ORMModel):
     simulator_template_name: str | None = None
     judge_template_name: str | None = None
     environment_name: str | None = None
+    # ---- ARCH-010：自定义字段 / 执行态读模型（向后兼容可选） ----
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
+    exec_stat: CaseExecStatOut | None = None
 
     @field_validator("request_variables")
     @classmethod
@@ -622,12 +629,52 @@ class CaseBatchDeleteRequest(BaseModel):
     review_status: str | None = None
     owner: str | None = None
     keyword: str | None = None
+    # ---- ARCH-010 工作台筛选（与列表 / 导出同口径） ----
+    case_tier: str | None = None
+    risk_level: str | None = None
+    exec_env_id: int | None = None
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = None
+    lucky_pass_only: bool = False
+    custom_filters: str | None = None
+
+    @field_validator("tag", "owner", "keyword", mode="before")
+    @classmethod
+    def _strip_query_text(cls, value: Any) -> Any:
+        """纯空白筛选值视为未提供，避免绕过「至少一个条件」守卫。"""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("exec_env_id")
+    @classmethod
+    def _reject_zero_exec_env(cls, value: int | None) -> int | None:
+        """批量删除不接受 ``0`` 汇总口径：它不会追加任何 SQL 条件。"""
+        if value is not None and int(value) <= 0:
+            raise ValueError("exec_env_id 必须为正整数")
+        return value
+
+    @field_validator("custom_filters")
+    @classmethod
+    def _require_non_empty_custom_filters(cls, value: str | None) -> str | None:
+        """``custom_filters`` 必须是非空 JSON 对象，空对象不能算作筛选条件。"""
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            raise ValueError("custom_filters 不能为空")
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"custom_filters 不是合法 JSON: {exc}") from exc
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError("custom_filters 必须是非空 JSON 对象")
+        return text
 
     @model_validator(mode="after")
     def _require_delete_scope(self) -> CaseBatchDeleteRequest:
         has_filters = any(
-            value not in (None, "")
-            for value in (
+            [
                 self.case_type,
                 self.status,
                 self.tag,
@@ -636,7 +683,13 @@ class CaseBatchDeleteRequest(BaseModel):
                 self.review_status,
                 self.owner,
                 self.keyword,
-            )
+                self.case_tier,
+                self.risk_level,
+                self.exec_env_id is not None,
+                self.exec_status,
+                self.lucky_pass_only,
+                self.custom_filters,
+            ]
         )
         if not self.ids and not has_filters:
             raise ValueError("请提供待删除的用例 ID，或至少一个筛选条件")

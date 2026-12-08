@@ -1,0 +1,563 @@
+"""ARCH-010 v2.0 用例资产工作台 REST API。
+
+静态路由（``/cases/facets``、``/cases/fields*``、``/cases/views*``、
+``/cases/batch-fields``）必须先于 ``/cases/{case_id}`` 注册。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import String, and_, case, cast, func, or_, select, true
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agent_eval.core.authz import (
+    effective_permissions,
+    get_current_project,
+    require_module_access,
+    require_permission,
+)
+from agent_eval.core.context import CurrentUser, ProjectInfo
+from agent_eval.core.exceptions import ValidationError
+from agent_eval.core.security import get_current_user
+from agent_eval.db.base import now
+from agent_eval.db.session import get_db
+from agent_eval.models.case_workbench import CaseExecutionStat
+from agent_eval.models.test_case import TestCase
+from agent_eval.models.user import SysAuditLog
+from agent_eval.schemas.case_workbench import (
+    BatchFieldsRequest,
+    BatchFieldsResult,
+    CaseFacetsOut,
+    FacetItem,
+    FacetTagItem,
+    FieldDefinitionCreate,
+    FieldDefinitionOut,
+    FieldDefinitionUpdate,
+    SavedViewCreate,
+    SavedViewOut,
+    SavedViewUpdate,
+    ViewDefaultUpdate,
+    ViewExportOut,
+    ViewImportRequest,
+)
+from agent_eval.services.case_workbench import fields as field_service
+from agent_eval.services.case_workbench import views as view_service
+
+router = APIRouter(
+    prefix="/cases",
+    tags=["用例资产工作台"],
+    dependencies=[
+        Depends(get_current_project),
+        # 读权限用户也可维护本人 PERSONAL 视图 / 默认视图；
+        # 字段写接口与 TEAM 视图由路由 / service 层继续要求 case:update。
+        Depends(require_module_access("case:read", ("case:update", "case:read"))),
+    ],
+)
+
+_CAN_UPDATE = "case:update"
+_SYSTEM_FACET_FIELDS = {"case_tier", "status", "priority", "exec_status", "owner"}
+
+
+def _can_update_team(user: CurrentUser) -> bool:
+    return _CAN_UPDATE in effective_permissions(user)
+
+
+# ---------------------------------------------------------------------- #
+# 左侧分类与标签聚合（Facets）
+# ---------------------------------------------------------------------- #
+async def _tag_counts(
+    db: AsyncSession, *, project_id: int
+) -> list[FacetTagItem]:
+    dialect = db.bind.dialect.name if db.bind is not None else "postgresql"
+    base_conditions = [
+        TestCase.project_id == int(project_id),
+        TestCase.deleted_at.is_(None),
+    ]
+    if dialect == "postgresql":
+        tag_alias = (
+            func.json_array_elements_text(TestCase.tags)
+            .table_valued("tag")
+            .render_derived()
+        )
+        stmt = (
+            select(tag_alias.c.tag, func.count())
+            .select_from(TestCase)
+            .join(tag_alias, true())
+            .where(*base_conditions, tag_alias.c.tag.is_not(None))
+            .group_by(tag_alias.c.tag)
+            .order_by(func.count().desc(), tag_alias.c.tag.asc())
+            .limit(300)
+        )
+        rows = (await db.execute(stmt)).all()
+        return [
+            FacetTagItem(tag=str(tag), count=int(count))
+            for tag, count in rows
+            if str(tag or "").strip()
+        ]
+    # 非 PostgreSQL（本地 SQLite 单测）退化为 Python 聚合。
+    values = (
+        await db.execute(select(TestCase.tags).where(*base_conditions))
+    ).scalars().all()
+    counts: dict[str, int] = {}
+    for tags in values:
+        if not isinstance(tags, list):
+            continue
+        for tag in tags:
+            text = str(tag or "").strip()
+            if text:
+                counts[text] = counts.get(text, 0) + 1
+    return [
+        FacetTagItem(tag=tag, count=count)
+        for tag, count in sorted(
+            counts.items(), key=lambda item: (-item[1], item[0])
+        )[:300]
+    ]
+
+
+def _facet_expression(field: str, stat: Any) -> Any:
+    if field == "case_tier":
+        return TestCase.case_tier
+    if field == "status":
+        return TestCase.status
+    if field == "priority":
+        return TestCase.priority
+    if field == "owner":
+        return func.coalesce(TestCase.owner, "未分配")
+    if field == "exec_status":
+        return case(
+            (or_(stat.id.is_(None), stat.last_execution_id.is_(None)), "NEVER"),
+            (stat.flaky_score >= 0.3, "FLAKY"),
+            (stat.last_pass_flag.is_(True), "PASS"),
+            (stat.last_pass_flag.is_(False), "FAIL"),
+            else_=func.coalesce(stat.last_status, "NEVER"),
+        )
+    if field.startswith("custom:"):
+        return TestCase.custom_fields[field[len("custom:") :]].as_string()
+    raise ValidationError(f"不支持的 facet_field: {field}")
+
+
+@router.get("/facets", response_model=CaseFacetsOut, summary="左侧维度与标签聚合")
+async def get_case_facets(
+    facet_field: str = Query(default="case_tier", description="聚合维度"),
+    db: AsyncSession = Depends(get_db),
+    project: ProjectInfo = Depends(get_current_project),
+) -> CaseFacetsOut:
+    field = facet_field.strip() or "case_tier"
+    if field not in _SYSTEM_FACET_FIELDS:
+        if not field.startswith("custom:"):
+            raise ValidationError(f"不支持的 facet_field: {facet_field}")
+        key = field[len("custom:") :]
+        allowed = {
+            item.key
+            for item in await field_service.list_field_definitions(
+                db, project_id=project.id
+            )
+        }
+        if key not in allowed:
+            raise ValidationError(f"未定义的自定义字段: {key}")
+
+    stat = CaseExecutionStat
+    join_condition = and_(
+        stat.case_id == TestCase.id,
+        stat.project_id == TestCase.project_id,
+        stat.env_scope_key == 0,
+    )
+    expression = _facet_expression(field, stat)
+    value_expr = func.coalesce(cast(expression, String), "未设置")
+    base_conditions = [
+        TestCase.project_id == int(project.id),
+        TestCase.deleted_at.is_(None),
+    ]
+    stmt = (
+        select(value_expr.label("value"), func.count())
+        .select_from(TestCase)
+        .outerjoin(stat, join_condition)
+        .where(*base_conditions)
+        .group_by(value_expr)
+        .order_by(func.count().desc(), value_expr.asc())
+        .limit(200)
+    )
+    rows = (await db.execute(stmt)).all()
+    items = [
+        FacetItem(value=str(value or "未设置"), count=int(count))
+        for value, count in rows
+    ]
+    total = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(TestCase)
+                .where(*base_conditions)
+            )
+        ).scalar_one()
+        or 0
+    )
+    tags = await _tag_counts(db, project_id=project.id)
+    return CaseFacetsOut(facet_field=field, items=items, tags=tags, total=total)
+
+
+# ---------------------------------------------------------------------- #
+# 自定义字段
+# ---------------------------------------------------------------------- #
+@router.get("/fields", response_model=list[FieldDefinitionOut], summary="自定义字段目录")
+async def list_fields(
+    db: AsyncSession = Depends(get_db),
+    project: ProjectInfo = Depends(get_current_project),
+) -> list[FieldDefinitionOut]:
+    return [
+        FieldDefinitionOut.model_validate(item)
+        for item in await field_service.list_field_definitions(
+            db, project_id=project.id
+        )
+    ]
+
+
+@router.post(
+    "/fields",
+    response_model=FieldDefinitionOut,
+    summary="新建自定义字段",
+    dependencies=[Depends(require_permission(_CAN_UPDATE))],
+)
+async def create_field(
+    payload: FieldDefinitionCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> FieldDefinitionOut:
+    field = await field_service.create_field_definition(
+        db,
+        data=payload.model_dump(),
+        project_id=project.id,
+        operator=user.username,
+        actor_id=user.id,
+    )
+    return FieldDefinitionOut.model_validate(field)
+
+
+@router.put(
+    "/fields/{field_id}",
+    response_model=FieldDefinitionOut,
+    summary="更新自定义字段",
+    dependencies=[Depends(require_permission(_CAN_UPDATE))],
+)
+async def update_field(
+    field_id: int,
+    payload: FieldDefinitionUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> FieldDefinitionOut:
+    field = await field_service.update_field_definition(
+        db,
+        field_id=field_id,
+        data=payload.model_dump(exclude_unset=True),
+        project_id=project.id,
+        operator=user.username,
+        actor_id=user.id,
+    )
+    return FieldDefinitionOut.model_validate(field)
+
+
+@router.delete(
+    "/fields/{field_id}",
+    summary="软删除自定义字段",
+    dependencies=[Depends(require_permission(_CAN_UPDATE))],
+)
+async def delete_field(
+    field_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> dict[str, Any]:
+    await field_service.delete_field_definition(
+        db,
+        field_id=field_id,
+        project_id=project.id,
+        operator=user.username,
+        actor_id=user.id,
+    )
+    return {"id": field_id, "deleted": True}
+
+
+# ---------------------------------------------------------------------- #
+# 保存视图
+# ---------------------------------------------------------------------- #
+def _view_out(view: Any, *, default_view_id: int | None = None) -> SavedViewOut:
+    data = SavedViewOut.model_validate(view)
+    data.is_default = default_view_id is not None and view.id == default_view_id
+    return data
+
+
+@router.get("/views", response_model=list[SavedViewOut], summary="保存视图列表")
+async def list_views(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> list[SavedViewOut]:
+    views = await view_service.list_saved_views(
+        db, user_id=user.id, project_id=project.id
+    )
+    default_id = await view_service.get_default_view_id(
+        db, user_id=user.id, project_id=project.id
+    )
+    return [_view_out(view, default_view_id=default_id) for view in views]
+
+
+@router.get("/views/default", summary="当前用户默认视图")
+async def get_default_view(
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> dict[str, Any]:
+    view_id = await view_service.get_default_view_id(
+        db, user_id=user.id, project_id=project.id
+    )
+    if view_id is None:
+        return {"view_id": None}
+    view = await view_service.get_view_for_user(
+        db, view_id=view_id, user_id=user.id, project_id=project.id
+    )
+    return {"view_id": view_id, "view": _view_out(view, default_view_id=view_id)}
+
+
+@router.put("/views/default", summary="设置个人默认视图")
+async def set_default_view(
+    payload: ViewDefaultUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> dict[str, Any]:
+    view_id = await view_service.set_default_view(
+        db,
+        user_id=user.id,
+        view_id=payload.view_id,
+        operator=user.username,
+        project_id=project.id,
+        actor_id=user.id,
+    )
+    return {"view_id": view_id}
+
+
+@router.post("/views/import", response_model=SavedViewOut, summary="导入保存视图 JSON")
+async def import_view(
+    payload: ViewImportRequest,
+    scope: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> SavedViewOut:
+    data = view_service.parse_view_payload(payload.payload)
+    if scope:
+        data["scope"] = scope.upper()
+    view = await view_service.create_saved_view(
+        db,
+        data=data,
+        user_id=user.id,
+        operator=user.username,
+        can_update_team=_can_update_team(user),
+        project_id=project.id,
+        actor_id=user.id,
+    )
+    return _view_out(view)
+
+
+@router.get(
+    "/views/{view_id}/export", response_model=ViewExportOut, summary="导出保存视图 JSON"
+)
+async def export_view(
+    view_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> ViewExportOut:
+    view = await view_service.get_view_for_user(
+        db, view_id=view_id, user_id=user.id, project_id=project.id
+    )
+    return ViewExportOut(payload=view_service.export_view_payload(view))
+
+
+@router.post("/views/{view_id}/copy", response_model=SavedViewOut, summary="复制保存视图")
+async def copy_view(
+    view_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> SavedViewOut:
+    view = await view_service.copy_saved_view(
+        db,
+        view_id=view_id,
+        user_id=user.id,
+        operator=user.username,
+        can_update_team=_can_update_team(user),
+        project_id=project.id,
+        actor_id=user.id,
+    )
+    return _view_out(view)
+
+
+@router.post("/views", response_model=SavedViewOut, summary="新建保存视图")
+async def create_view(
+    payload: SavedViewCreate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> SavedViewOut:
+    view = await view_service.create_saved_view(
+        db,
+        data=payload.model_dump(),
+        user_id=user.id,
+        operator=user.username,
+        can_update_team=_can_update_team(user),
+        project_id=project.id,
+        actor_id=user.id,
+    )
+    return _view_out(view)
+
+
+@router.put("/views/{view_id}", response_model=SavedViewOut, summary="更新保存视图")
+async def update_view(
+    view_id: int,
+    payload: SavedViewUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> SavedViewOut:
+    view = await view_service.update_saved_view(
+        db,
+        view_id=view_id,
+        data=payload.model_dump(exclude_unset=True),
+        user_id=user.id,
+        operator=user.username,
+        can_update_team=_can_update_team(user),
+        project_id=project.id,
+        actor_id=user.id,
+        allow_scope_change=payload.allow_scope_change,
+    )
+    return _view_out(view)
+
+
+@router.delete("/views/{view_id}", summary="删除保存视图")
+async def delete_view(
+    view_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> dict[str, Any]:
+    await view_service.delete_saved_view(
+        db,
+        view_id=view_id,
+        user_id=user.id,
+        operator=user.username,
+        can_update_team=_can_update_team(user),
+        project_id=project.id,
+        actor_id=user.id,
+    )
+    return {"id": view_id, "deleted": True}
+
+
+# ---------------------------------------------------------------------- #
+# 批量字段 / 标签
+# ---------------------------------------------------------------------- #
+@router.post(
+    "/batch-fields",
+    response_model=BatchFieldsResult,
+    summary="批量打标签 / 设置自定义字段",
+    dependencies=[Depends(require_permission(_CAN_UPDATE))],
+)
+async def batch_fields(
+    payload: BatchFieldsRequest,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+    project: ProjectInfo = Depends(get_current_project),
+) -> BatchFieldsResult:
+    case_ids = list(dict.fromkeys(int(item) for item in payload.case_ids))
+    if not case_ids:
+        raise ValidationError("case_ids 不能为空")
+    if not payload.add_tags and not payload.remove_tags and payload.custom_fields is None:
+        raise ValidationError("请至少提供 add_tags / remove_tags / custom_fields 之一")
+
+    cases = list(
+        (
+            await db.execute(
+                select(TestCase).where(
+                    TestCase.project_id == int(project.id),
+                    TestCase.id.in_(case_ids),
+                    TestCase.deleted_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not cases:
+        return BatchFieldsResult(updated=0)
+
+    field_defs = await field_service.list_field_definitions(
+        db, include_deleted=True, project_id=project.id
+    )
+    add_tags = list(payload.add_tags)
+    remove_tags = set(payload.remove_tags)
+    fields_set = sorted((payload.custom_fields or {}).keys())
+    updated = 0
+    tags_added = 0
+    tags_removed = 0
+    for item in cases:
+        current_tags = [str(tag) for tag in (item.tags or []) if str(tag).strip()]
+        before = list(current_tags)
+        if add_tags:
+            for tag in add_tags:
+                if tag not in current_tags:
+                    current_tags.append(tag)
+                    tags_added += 1
+        if remove_tags:
+            kept = [tag for tag in current_tags if tag not in remove_tags]
+            tags_removed += len(current_tags) - len(kept)
+            current_tags = kept
+        if current_tags != before:
+            item.tags = current_tags or None
+        if payload.custom_fields is not None:
+            merged_custom = dict(item.custom_fields or {})
+            for key, value in payload.custom_fields.items():
+                if value is None:
+                    merged_custom.pop(key, None)
+                else:
+                    merged_custom[key] = value
+            item.custom_fields = await field_service.validate_custom_fields(
+                db,
+                merged_custom,
+                case_type=str(item.case_type),
+                project_id=project.id,
+                field_defs=field_defs,
+            )
+        item.updated_by = user.username
+        item.updated_at = now()
+        updated += 1
+
+    db.add(
+        SysAuditLog(
+            project_id=int(project.id),
+            actor_id=user.id,
+            actor_username=user.username,
+            action="case:batch_fields",
+            resource="test_case",
+            resource_id=",".join(str(item) for item in case_ids[:50]),
+            success=True,
+            detail={
+                "case_count": len(cases),
+                "case_ids": case_ids[:200],
+                "truncated": len(case_ids) > 200,
+                "add_tags": add_tags,
+                "remove_tags": sorted(remove_tags),
+                "fields_set": fields_set,
+            },
+        )
+    )
+    await db.commit()
+    return BatchFieldsResult(
+        updated=updated,
+        tags_added=tags_added,
+        tags_removed=tags_removed,
+        fields_set=fields_set,
+    )

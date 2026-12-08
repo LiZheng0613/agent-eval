@@ -12,6 +12,7 @@ from agent_eval.api.v1 import (
     candidates,
     capabilities,
     case_flow,
+    case_workbench,
     cases,
     environment_collab,
     environments,
@@ -45,6 +46,9 @@ api_router.include_router(environments.router)
 api_router.include_router(models.router)
 api_router.include_router(telemetry_providers.router)
 api_router.include_router(prompts.router)
+# ARCH-010：静态子路由（/cases/facets、/cases/fields、/cases/views）必须先于
+# cases.router 注册，避免被 /cases/{case_id} 误匹配为 422。
+api_router.include_router(case_workbench.router)
 api_router.include_router(cases.router)
 api_router.include_router(capabilities.router)
 api_router.include_router(candidates.router)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import tempfile
 from copy import deepcopy
@@ -12,9 +13,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, cast, func, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import noload
+from sqlalchemy.orm import aliased, noload
 from starlette.background import BackgroundTask
 
 from agent_eval.api.v1.environments import assert_environment_access
@@ -60,6 +62,7 @@ from agent_eval.db.session import (
     get_db,
     open_bypass_session,
 )
+from agent_eval.models.case_workbench import CaseExecutionStat
 from agent_eval.models.enums import (
     CaseType,
     ExecutionSource,
@@ -104,9 +107,11 @@ from agent_eval.schemas.case import (
     normalize_request_variables,
 )
 from agent_eval.schemas.case_ai import CaseAIDraftRequest, CaseAIDraftResponse
+from agent_eval.schemas.case_workbench import CaseExecStatOut
 from agent_eval.schemas.common import MessageResponse, Page
 from agent_eval.schemas.task import ExecutionDetail
 from agent_eval.services.author import generate_case_drafts
+from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.engine.executor import CaseExecutor
 from agent_eval.services.facts import (
     VERIFIED_STATUSES,
@@ -117,6 +122,7 @@ from agent_eval.services.facts import (
 )
 from agent_eval.services.io.case_history_report import iter_case_history_jsonl
 from agent_eval.services.io.case_import import (
+    extract_custom_fields,
     normalize_record,
     resolve_references,
 )
@@ -399,7 +405,12 @@ async def _commit_case_change(
     return enriched[0]
 
 
-async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut]:
+async def _enrich_cases(
+    db: AsyncSession,
+    cases: list[TestCase],
+    *,
+    exec_stats: dict[int, CaseExecStatOut] | None = None,
+) -> list[CaseOut]:
     env_ids = {case.environment_id for case in cases if case.environment_id}
     template_ids: set[int] = set()
     for case in cases:
@@ -423,6 +434,21 @@ async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut
             )
         ).all()
         template_map = {row[0]: (row[1], row[2]) for row in rows}
+    if exec_stats is None:
+        case_ids = [case.id for case in cases]
+        exec_stats = {}
+        if case_ids:
+            stats = (
+                await db.execute(
+                    select(CaseExecutionStat).where(
+                        CaseExecutionStat.case_id.in_(case_ids),
+                        CaseExecutionStat.env_scope_key == 0,
+                    )
+                )
+            ).scalars().all()
+            exec_stats = {
+                int(stat.case_id): CaseExecStatOut.model_validate(stat) for stat in stats
+            }
 
     def _template_info(template_id: int | None) -> tuple[str | None, str | None]:
         return template_map.get(template_id or 0, (None, None))
@@ -439,6 +465,7 @@ async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut
                 judge_code=judge_code,
                 simulator_name=simulator_name,
                 judge_name=judge_name,
+                exec_stat=exec_stats.get(int(case.id)),
             )
         )
     return enriched
@@ -489,6 +516,152 @@ def _case_conditions(
     return conditions
 
 
+async def _normalize_custom_fields(
+    db: AsyncSession,
+    value: dict[str, Any] | None,
+    *,
+    case_type: str,
+    apply_defaults: bool = False,
+    field_defs: list[Any] | None = None,
+) -> dict[str, Any]:
+    project_id = current_project_id()
+    payload = dict(value or {})
+    if apply_defaults:
+        for key, default in (
+            await field_service.default_custom_fields(
+                db,
+                case_type=case_type,
+                project_id=project_id,
+                field_defs=field_defs,
+            )
+        ).items():
+            payload.setdefault(key, default)
+    return await field_service.validate_custom_fields(
+        db,
+        payload,
+        case_type=case_type,
+        project_id=project_id,
+        field_defs=field_defs,
+    )
+
+
+def _custom_field_conditions(
+    custom_filters: dict[str, Any],
+    field_defs: list[Any] | None = None,
+    *,
+    dialect: str = "postgresql",
+) -> list[Any]:
+    """按字段类型生成自定义字段筛选条件。
+
+    - ``MULTI_SELECT``：PostgreSQL 走 JSONB ``@>``（命中 GIN 索引）；
+    - ``NUMBER`` / ``BOOLEAN``：使用 JSON 类型转换，避免字符串误匹配；
+    - ``None``：筛出未填写（键缺失或显式 null）的用例；
+    - 其余标量：文本比较。
+    """
+    by_key = {str(field.key): field for field in (field_defs or [])}
+    conditions: list[Any] = []
+    for key, value in custom_filters.items():
+        column = TestCase.custom_fields[key]
+        field_type = str(getattr(by_key.get(key), "field_type", "") or "").upper()
+        if value is None:
+            conditions.append(
+                or_(column.is_(None), column.as_string().is_(None))
+            )
+            continue
+        if isinstance(value, list):
+            if dialect == "postgresql" and field_type in {"MULTI_SELECT", ""}:
+                clauses = [
+                    TestCase.custom_fields.op("@>")(cast({key: [item]}, JSONB))
+                    for item in value
+                ]
+            else:
+                clauses = [column.as_string() == str(item) for item in value]
+            if clauses:
+                conditions.append(or_(*clauses))
+        elif isinstance(value, bool):
+            conditions.append(column.as_boolean() == value)
+        elif isinstance(value, (int, float)) and field_type not in {
+            "TEXT",
+            "TEXTAREA",
+            "USER",
+            "URL",
+            "DATE",
+            "DATETIME",
+            "SELECT",
+        }:
+            conditions.append(column.as_float() == float(value))
+        else:
+            conditions.append(column.as_string() == str(value))
+    return conditions
+
+
+async def _parse_custom_filters(
+    db: AsyncSession, raw: str | None
+) -> tuple[dict[str, Any], list[Any]]:
+    if not raw or not raw.strip():
+        return {}, []
+    if len(raw) > 8192:
+        raise ValidationError("custom_filters 长度超过 8192 字符")
+    try:
+        parsed_filters = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"custom_filters 不是合法 JSON: {exc}") from exc
+    if not isinstance(parsed_filters, dict):
+        raise ValidationError("custom_filters 必须是 JSON 对象")
+    field_defs = await field_service.list_field_definitions(
+        db, project_id=current_project_id()
+    )
+    allowed_keys = {field.key for field in field_defs}
+    unknown_keys = [key for key in parsed_filters if key not in allowed_keys]
+    if unknown_keys:
+        raise ValidationError(
+            f"custom_filters 包含未定义字段: {', '.join(sorted(unknown_keys))}"
+        )
+    dialect = db.bind.dialect.name if db.bind is not None else "postgresql"
+    return parsed_filters, _custom_field_conditions(
+        parsed_filters, field_defs, dialect=dialect
+    )
+
+
+async def _apply_case_workbench_filters(
+    db: AsyncSession,
+    conditions: list[Any],
+    *,
+    case_tier: str | None,
+    risk_level: str | None,
+    exec_env_id: int | None,
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None,
+    lucky_pass_only: bool,
+    custom_filters: str | None,
+) -> tuple[Any, Any]:
+    """列表 / 导出 / 批量删除共用的 ARCH-010 工作台筛选。"""
+    if case_tier:
+        conditions.append(TestCase.case_tier == case_tier)
+    if risk_level:
+        conditions.append(TestCase.risk_level == risk_level)
+    _, custom_conditions = await _parse_custom_filters(db, custom_filters)
+    conditions.extend(custom_conditions)
+
+    exec_scope = int(exec_env_id) if exec_env_id else 0
+    stat = aliased(CaseExecutionStat)
+    join_condition = and_(
+        stat.case_id == TestCase.id,
+        stat.project_id == TestCase.project_id,
+        stat.env_scope_key == exec_scope,
+    )
+    if exec_status == "NEVER":
+        conditions.append(or_(stat.id.is_(None), stat.last_execution_id.is_(None)))
+    elif exec_status == "PASS":
+        conditions.append(stat.last_pass_flag.is_(True))
+    elif exec_status == "FAIL":
+        conditions.append(stat.last_pass_flag.is_(False))
+    elif exec_status == "FLAKY":
+        conditions.append(stat.flaky_score >= 0.3)
+    if lucky_pass_only:
+        conditions.append(stat.last_lucky_pass.is_(True))
+    return stat, join_condition
+
+
 # ---------------------------------------------------------------------- #
 # CRUD
 # ---------------------------------------------------------------------- #
@@ -508,6 +681,25 @@ async def list_cases(
     keyword: str | None = Query(
         default=None, description="搜索编号 / 名称 / 描述 / 标签 / 责任人（支持分号分隔多个关键词）"
     ),
+    # ---- ARCH-010 工作台增量筛选 / 排序 ----
+    case_tier: str | None = Query(default=None, description="DEV_WORKING / QA_BASELINE / QA_GOLDEN"),
+    risk_level: str | None = Query(default=None, description="LOW / HIGH"),
+    exec_env_id: int | None = Query(
+        default=None, ge=0, description="执行环境口径；None 或 0 查全正式环境汇总"
+    ),
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = Query(default=None),
+    lucky_pass_only: bool = Query(default=False, description="仅看幸运通过"),
+    custom_filters: str | None = Query(default=None, description="自定义字段筛选 JSON"),
+    sort_by: Literal[
+        "updated_at",
+        "code",
+        "priority",
+        "exec_status",
+        "pass_rate",
+        "fail_streak",
+        "last_finished_at",
+    ] = Query(default="updated_at"),
+    sort_dir: Literal["asc", "desc"] = Query(default="desc"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -522,20 +714,58 @@ async def list_cases(
         owner=owner,
         keyword=keyword,
     )
+    stat, join_condition = await _apply_case_workbench_filters(
+        db,
+        conditions,
+        case_tier=case_tier,
+        risk_level=risk_level,
+        exec_env_id=exec_env_id,
+        exec_status=exec_status,
+        lucky_pass_only=lucky_pass_only,
+        custom_filters=custom_filters,
+    )
+
     total = (
-        await db.execute(select(func.count()).select_from(TestCase).where(*conditions))
+        await db.execute(
+            select(func.count()).select_from(
+                select(TestCase.id)
+                .select_from(TestCase)
+                .outerjoin(stat, join_condition)
+                .where(*conditions)
+                .subquery()
+            )
+        )
     ).scalar_one()
+    sort_columns = {
+        "updated_at": TestCase.updated_at,
+        "code": TestCase.code,
+        "priority": TestCase.priority,
+        "exec_status": stat.last_status,
+        "pass_rate": stat.pass_rate_20,
+        "fail_streak": stat.fail_streak,
+        "last_finished_at": stat.last_finished_at,
+    }
+    sort_column = sort_columns.get(sort_by, TestCase.updated_at)
+    ordering = sort_column.asc() if sort_dir == "asc" else sort_column.desc()
     rows = (
         await db.execute(
-            select(TestCase)
+            select(TestCase, stat)
+            .select_from(TestCase)
+            .outerjoin(stat, join_condition)
             .where(*conditions)
-            .order_by(TestCase.updated_at.desc(), TestCase.id.desc())
+            .order_by(ordering.nullslast(), TestCase.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-    ).scalars().all()
+    ).all()
+    cases = [row[0] for row in rows]
+    exec_stats = {
+        int(row[1].case_id): CaseExecStatOut.model_validate(row[1])
+        for row in rows
+        if row[1] is not None
+    }
     return Page[CaseOut](
-        items=await _enrich_cases(db, list(rows)),
+        items=await _enrich_cases(db, cases, exec_stats=exec_stats),
         total=int(total),
         page=page,
         page_size=page_size,
@@ -560,6 +790,12 @@ async def create_case(
     if exists:
         raise ConflictError(f"用例编号 {payload.code} 已存在")
     data = payload.model_dump()
+    data["custom_fields"] = await _normalize_custom_fields(
+        db,
+        payload.custom_fields,
+        case_type=str(payload.case_type),
+        apply_defaults=True,
+    )
     _enforce_case_workflow_rbac(user, data, explicit_fields=payload.model_fields_set)
     await _validate_references(db, data, user=user)
     _validate_strategy(data)
@@ -598,6 +834,7 @@ def _build_excel_rows(
         item["simulator_template_code"] = template_map.get(case.simulator_template_id or 0)
         item["judge_template_code"] = template_map.get(case.judge_template_id or 0)
         item["tags"] = ",".join(case.tags or [])
+        item["custom_fields"] = case.custom_fields or {}
         item["judge_model_codes"] = [
             model_map[int(model_id)]
             for model_id in (case.judge_model_ids or [])
@@ -628,6 +865,14 @@ async def export_cases(
     keyword: str | None = Query(
         default=None, description="搜索编号 / 名称 / 描述 / 标签 / 责任人（支持分号分隔多个关键词）"
     ),
+    case_tier: str | None = Query(default=None),
+    risk_level: str | None = Query(default=None),
+    exec_env_id: int | None = Query(
+        default=None, ge=0, description="执行环境口径；None 或 0 查全正式环境汇总"
+    ),
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = Query(default=None),
+    lucky_pass_only: bool = Query(default=False, description="仅导出幸运通过"),
+    custom_filters: str | None = Query(default=None, description="自定义字段筛选 JSON"),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
@@ -641,6 +886,16 @@ async def export_cases(
         owner=owner,
         keyword=keyword,
     )
+    stat, join_condition = await _apply_case_workbench_filters(
+        db,
+        conditions,
+        case_tier=case_tier,
+        risk_level=risk_level,
+        exec_env_id=exec_env_id,
+        exec_status=exec_status,
+        lucky_pass_only=lucky_pass_only,
+        custom_filters=custom_filters,
+    )
     id_list: list[int] = []
     if ids is not None and ids.strip():
         parts = [item.strip() for item in ids.split(",") if item.strip()]
@@ -650,7 +905,13 @@ async def export_cases(
         id_list = [int(item) for item in parts]
         conditions.append(TestCase.id.in_(id_list))
     cases = (
-        await db.execute(select(TestCase).where(*conditions).order_by(TestCase.id.asc()))
+        await db.execute(
+            select(TestCase)
+            .select_from(TestCase)
+            .outerjoin(stat, join_condition)
+            .where(*conditions)
+            .order_by(TestCase.id.asc())
+        )
     ).scalars().all()
     # AUDIT-048：导出前先做行数上限校验，超限返回 422 并提示增加筛选条件。
     if len(cases) > MAX_CASE_EXPORT_ROWS:
@@ -708,7 +969,15 @@ async def export_cases(
         }
 
     rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
-    content = await asyncio.to_thread(export_cases_xlsx, rows_for_xlsx)
+    field_definitions = [
+        {"key": field.key, "label": field.label}
+        for field in await field_service.list_field_definitions(
+            db, project_id=current_project_id()
+        )
+    ]
+    content = await asyncio.to_thread(
+        export_cases_xlsx, rows_for_xlsx, field_definitions
+    )
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -739,7 +1008,19 @@ async def import_cases(
     warnings: list[str] = []
     if not filename.endswith((".xlsx", ".xlsm")):
         raise ValidationError("仅支持 .xlsx / .xlsm 文件")
-    records = await asyncio.to_thread(parse_excel, raw)
+    field_defs_models = await field_service.list_field_definitions(
+        db, project_id=current_project_id()
+    )
+    field_defs = [
+        {"key": field.key, "label": field.label} for field in field_defs_models
+    ]
+    field_by_key = {field.key: field for field in field_defs_models}
+    # 导入前一次性加载字段目录（含已软删除，保留历史值语义），
+    # 避免逐行调用 validate/default 时重复查询 2N 次。
+    field_defs_for_validation = await field_service.list_field_definitions(
+        db, include_deleted=True, project_id=current_project_id()
+    )
+    records = await asyncio.to_thread(parse_excel, raw, field_defs)
     # P2-05：Excel 单次导入行数封顶
     assert_import_row_count(records)
 
@@ -887,6 +1168,14 @@ async def import_cases(
         try:
             cleaned, row_warnings = normalize_record(record)
             warnings.extend(row_warnings)
+            custom_values = extract_custom_fields(cleaned)
+            if custom_values:
+                cleaned["custom_fields"] = {
+                    key: field_service.coerce_excel_custom_value(field, value)
+                    if (field := field_by_key.get(key)) is not None
+                    else value
+                    for key, value in custom_values.items()
+                }
             code = str(cleaned.get("code") or "").strip() or None
 
             if code and code in seen_codes:
@@ -913,6 +1202,13 @@ async def import_cases(
                 raise ConflictError(f"用例编号 {code} 已被已删除的历史用例占用，请更换编号")
 
             if existing is None:
+                cleaned["custom_fields"] = await _normalize_custom_fields(
+                    db,
+                    cleaned.get("custom_fields"),
+                    case_type=str(cleaned.get("case_type") or "SINGLE"),
+                    apply_defaults=True,
+                    field_defs=field_defs_for_validation,
+                )
                 data = CaseCreate(**cleaned).model_dump()
                 _enforce_case_workflow_rbac(user, data, explicit_fields=set(cleaned))
                 await _validate_references(
@@ -970,6 +1266,20 @@ async def import_cases(
                     )
                     await savepoint.rollback()
                     continue
+                if "custom_fields" in updates:
+                    merged_custom = {
+                        **(existing.custom_fields or {}),
+                        **(updates.get("custom_fields") or {}),
+                    }
+                    updates["custom_fields"] = (
+                        await field_service.validate_custom_fields(
+                            db,
+                            merged_custom,
+                            case_type=str(existing.case_type),
+                            project_id=current_project_id(),
+                            field_defs=field_defs_for_validation,
+                        )
+                    )
                 _enforce_case_workflow_rbac(user, updates, existing=existing)
                 await _validate_references(
                     db,
@@ -1299,6 +1609,24 @@ async def update_case(
         enriched = await _enrich_cases(db, [case])
         return enriched[0]
     _enforce_case_workflow_rbac(user, updates, existing=case)
+    if "custom_fields" in updates:
+        incoming = updates.get("custom_fields")
+        if incoming is None:
+            # 显式 custom_fields: null 表示清空全部自定义字段。
+            merged_custom: dict[str, Any] = {}
+        else:
+            # PATCH 语义：以现有值为底做合并；显式传 None 表示清除该 key。
+            merged_custom = dict(case.custom_fields or {})
+            for key, value in dict(incoming).items():
+                if value is None:
+                    merged_custom.pop(key, None)
+                else:
+                    merged_custom[key] = value
+        updates["custom_fields"] = await _normalize_custom_fields(
+            db,
+            merged_custom,
+            case_type=str(case.case_type),
+        )
     await _validate_references(db, updates, user=user)
     merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
     merged.update(updates)
@@ -1394,7 +1722,7 @@ async def batch_delete_cases(
         if missing:
             message += f"，{len(missing)} 条不存在或已删除"
     else:
-        # 按筛选条件删除：与用例列表 / 导出共用口径，跨分页删除全部匹配项。
+        # 按筛选条件删除：复用 ARCH-010 工作台筛选，与列表 / 导出严格同口径。
         conditions = _case_conditions(
             case_type=payload.case_type,
             status=payload.status,
@@ -1405,12 +1733,35 @@ async def batch_delete_cases(
             owner=payload.owner,
             keyword=payload.keyword,
         )
+        stat, join_condition = await _apply_case_workbench_filters(
+            db,
+            conditions,
+            case_tier=payload.case_tier,
+            risk_level=payload.risk_level,
+            exec_env_id=payload.exec_env_id,
+            exec_status=payload.exec_status,
+            lucky_pass_only=payload.lucky_pass_only,
+            custom_filters=payload.custom_filters,
+        )
+        # 以最终生成的条件数判定：空操作值（exec_env_id=0、
+        # custom_filters="{}"、纯空白 keyword/owner/tag）不能退化为全量删除。
+        if len(conditions) <= 1:
+            raise ValidationError("请提供至少一个有效筛选条件，避免误删全部用例")
         if project_id is not None:
             conditions.append(TestCase.project_id == project_id)
+        # 单条 UPDATE + 子查询，避免“先查 ID 再分批更新”的 TOCTOU
+        # 与全量 ID 物化；删除条件与筛选条件在同一语句内求值。
         rows = (
             await db.execute(
                 update(TestCase)
-                .where(*conditions)
+                .where(
+                    TestCase.id.in_(
+                        select(TestCase.id)
+                        .select_from(TestCase)
+                        .outerjoin(stat, join_condition)
+                        .where(*conditions)
+                    )
+                )
                 .values(**values)
                 .returning(TestCase.id)
             )
@@ -1997,8 +2348,22 @@ async def _wait_client_disconnect(request: Request) -> None:
 
 
 async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
-    """调试执行被取消后，把占位收口为 ERROR(HARD_TIMEOUT)，避免永久 RUNNING。"""
+    """调试执行被取消后收口为 ERROR(HARD_TIMEOUT)，并刷新执行态读模型。"""
     async with open_bypass_session() as db:
+        record = await db.get(ExecutionRecord, execution_id)
+        scope: tuple[int, int, int | None] | None = None
+        if (
+            record is not None
+            and record.project_id is not None
+            and record.case_id is not None
+        ):
+            scope = (
+                int(record.project_id),
+                int(record.case_id),
+                int(record.environment_id)
+                if record.environment_id is not None
+                else None,
+            )
         await db.execute(
             update(ExecutionRecord)
             .where(
@@ -2014,6 +2379,23 @@ async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
             )
         )
         await db.commit()
+        if scope is not None:
+            from agent_eval.services.case_workbench.exec_stats import (
+                refresh_case_execution_stat_scopes,
+            )
+
+            try:
+                await refresh_case_execution_stat_scopes(
+                    db,
+                    project_id=scope[0],
+                    case_id=scope[1],
+                    environment_ids=[scope[2]] if scope[2] else (),
+                    commit=True,
+                )
+            except Exception:
+                logger.warning(
+                    "刷新执行态读模型失败 execution_id=%s", execution_id, exc_info=True
+                )
 
 
 # ---------------------------------------------------------------------- #
