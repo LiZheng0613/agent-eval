@@ -20,6 +20,7 @@ from agent_eval.models.enums import (
     JudgeStrategy,
     TemplateStrategy,
 )
+from agent_eval.schemas.case_workbench import CaseExecStatOut
 from agent_eval.schemas.common import ORMModel
 
 
@@ -287,6 +288,9 @@ class CaseBase(BaseModel):
     priority: str = "P1"
     tags: list[str] = Field(default_factory=list)
     environment_id: int | None = None
+    # ---- ARCH-010 ----
+    category_id: int | None = None
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
 
     # ---- 请求变量 ----
     request_variables: dict[str, Any] = Field(
@@ -391,6 +395,8 @@ class CaseUpdate(BaseModel):
     priority: str | None = None
     tags: list[str] | None = None
     environment_id: int | None = None
+    category_id: int | None = None
+    custom_fields: dict[str, Any] | None = None
     request_variables: dict[str, Any] | None = None
     query: str | None = None
     expected_answer: str | None = None
@@ -448,6 +454,7 @@ class CaseUpdate(BaseModel):
             "simulator_template_strategy",
             "judge_template_strategy",
             "judge_strategy",
+            "custom_fields",
         )
         for field_name in self.model_fields_set:
             if field_name in non_nullable and getattr(self, field_name) is None:
@@ -542,6 +549,11 @@ class CaseOut(ORMModel):
     simulator_template_name: str | None = None
     judge_template_name: str | None = None
     environment_name: str | None = None
+    # ---- ARCH-010：分类 / 自定义字段 / 执行态读模型（向后兼容可选） ----
+    category_id: int | None = None
+    category_path: str | None = None
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
+    exec_stat: CaseExecStatOut | None = None
 
     @field_validator("request_variables")
     @classmethod

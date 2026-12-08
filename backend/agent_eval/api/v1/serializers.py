@@ -142,6 +142,8 @@ def case_to_out(
     judge_code: str | None = None,
     simulator_name: str | None = None,
     judge_name: str | None = None,
+    category_path: str | None = None,
+    exec_stat: Any | None = None,
 ) -> CaseOut:
     data = CaseOut.model_validate(case)
     data.environment_name = env_name
@@ -149,6 +151,9 @@ def case_to_out(
     data.judge_template_code = judge_code
     data.simulator_template_name = simulator_name
     data.judge_template_name = judge_name
+    data.category_path = category_path
+    if exec_stat is not None:
+        data.exec_stat = exec_stat
     return data
 
 

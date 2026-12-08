@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import tempfile
 from copy import deepcopy
@@ -12,9 +13,9 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import noload
+from sqlalchemy.orm import aliased, noload
 from starlette.background import BackgroundTask
 
 from agent_eval.api.v1.environments import assert_environment_access
@@ -60,6 +61,7 @@ from agent_eval.db.session import (
     get_db,
     open_bypass_session,
 )
+from agent_eval.models.case_workbench import CaseCategory, CaseExecutionStat
 from agent_eval.models.enums import (
     CaseType,
     ExecutionSource,
@@ -104,9 +106,12 @@ from agent_eval.schemas.case import (
     normalize_request_variables,
 )
 from agent_eval.schemas.case_ai import CaseAIDraftRequest, CaseAIDraftResponse
+from agent_eval.schemas.case_workbench import CaseExecStatOut
 from agent_eval.schemas.common import MessageResponse, Page
 from agent_eval.schemas.task import ExecutionDetail
 from agent_eval.services.author import generate_case_drafts
+from agent_eval.services.case_workbench import categories as category_service
+from agent_eval.services.case_workbench import fields as field_service
 from agent_eval.services.engine.executor import CaseExecutor
 from agent_eval.services.facts import (
     VERIFIED_STATUSES,
@@ -117,6 +122,7 @@ from agent_eval.services.facts import (
 )
 from agent_eval.services.io.case_history_report import iter_case_history_jsonl
 from agent_eval.services.io.case_import import (
+    extract_custom_fields,
     normalize_record,
     resolve_references,
 )
@@ -399,7 +405,13 @@ async def _commit_case_change(
     return enriched[0]
 
 
-async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut]:
+async def _enrich_cases(
+    db: AsyncSession,
+    cases: list[TestCase],
+    *,
+    exec_stats: dict[int, CaseExecStatOut] | None = None,
+    category_paths: dict[int, str] | None = None,
+) -> list[CaseOut]:
     env_ids = {case.environment_id for case in cases if case.environment_id}
     template_ids: set[int] = set()
     for case in cases:
@@ -423,6 +435,23 @@ async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut
             )
         ).all()
         template_map = {row[0]: (row[1], row[2]) for row in rows}
+    if category_paths is None:
+        category_paths = await category_service.category_path_map(db)
+    if exec_stats is None:
+        case_ids = [case.id for case in cases]
+        exec_stats = {}
+        if case_ids:
+            stats = (
+                await db.execute(
+                    select(CaseExecutionStat).where(
+                        CaseExecutionStat.case_id.in_(case_ids),
+                        CaseExecutionStat.env_scope_key == 0,
+                    )
+                )
+            ).scalars().all()
+            exec_stats = {
+                int(stat.case_id): CaseExecStatOut.model_validate(stat) for stat in stats
+            }
 
     def _template_info(template_id: int | None) -> tuple[str | None, str | None]:
         return template_map.get(template_id or 0, (None, None))
@@ -439,6 +468,12 @@ async def _enrich_cases(db: AsyncSession, cases: list[TestCase]) -> list[CaseOut
                 judge_code=judge_code,
                 simulator_name=simulator_name,
                 judge_name=judge_name,
+                category_path=(
+                    category_paths.get(int(case.category_id))
+                    if case.category_id is not None
+                    else None
+                ),
+                exec_stat=exec_stats.get(int(case.id)),
             )
         )
     return enriched
@@ -489,6 +524,49 @@ def _case_conditions(
     return conditions
 
 
+async def _ensure_category(db: AsyncSession, category_id: int | None) -> CaseCategory | None:
+    """分类不存在 / 已软删除统一返回 422（避免 FK 直接冒泡为 500）。"""
+    if category_id is None:
+        return None
+    category = await db.get(CaseCategory, int(category_id))
+    if category is None or category.deleted_at is not None:
+        raise ValidationError(f"分类 {category_id} 不存在或已删除")
+    return category
+
+
+async def _normalize_custom_fields(
+    db: AsyncSession,
+    value: dict[str, Any] | None,
+    *,
+    case_type: str,
+    apply_defaults: bool = False,
+) -> dict[str, Any]:
+    payload = dict(value or {})
+    if apply_defaults:
+        for key, default in (
+            await field_service.default_custom_fields(db, case_type=case_type)
+        ).items():
+            payload.setdefault(key, default)
+    return await field_service.validate_custom_fields(
+        db, payload, case_type=case_type
+    )
+
+
+def _custom_field_conditions(custom_filters: dict[str, Any]) -> list[Any]:
+    conditions: list[Any] = []
+    for key, value in custom_filters.items():
+        column = TestCase.custom_fields[key]
+        if isinstance(value, list):
+            clauses = [column.as_string() == str(item) for item in value]
+            if clauses:
+                conditions.append(or_(*clauses))
+        elif isinstance(value, bool):
+            conditions.append(column.as_boolean().is_(value))
+        else:
+            conditions.append(column.as_string() == str(value))
+    return conditions
+
+
 # ---------------------------------------------------------------------- #
 # CRUD
 # ---------------------------------------------------------------------- #
@@ -508,6 +586,28 @@ async def list_cases(
     keyword: str | None = Query(
         default=None, description="搜索编号 / 名称 / 描述 / 标签 / 责任人（支持分号分隔多个关键词）"
     ),
+    # ---- ARCH-010 增量筛选 ----
+    category_id: int | None = Query(default=None, description="分类 ID"),
+    include_descendants: bool = Query(default=True, description="是否包含子分类"),
+    uncategorized: bool = Query(default=False, description="仅看未分类"),
+    case_tier: str | None = Query(default=None, description="DEV_WORKING / QA_BASELINE / QA_GOLDEN"),
+    risk_level: str | None = Query(default=None, description="LOW / HIGH"),
+    exec_env_id: int | None = Query(
+        default=None, description="执行环境口径；None 或 0 查全正式环境汇总"
+    ),
+    exec_status: Literal["PASS", "FAIL", "FLAKY", "NEVER"] | None = Query(default=None),
+    lucky_pass_only: bool = Query(default=False, description="仅看幸运通过"),
+    custom_filters: str | None = Query(default=None, description="自定义字段筛选 JSON"),
+    sort_by: Literal[
+        "updated_at",
+        "code",
+        "priority",
+        "exec_status",
+        "pass_rate",
+        "fail_streak",
+        "last_finished_at",
+    ] = Query(default="updated_at"),
+    sort_dir: Literal["asc", "desc"] = Query(default="desc"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
@@ -522,20 +622,101 @@ async def list_cases(
         owner=owner,
         keyword=keyword,
     )
+    if category_id is not None:
+        category = await _ensure_category(db, category_id)
+        if category is not None and include_descendants:
+            subtree_ids = (
+                await db.execute(
+                    select(CaseCategory.id).where(
+                        CaseCategory.deleted_at.is_(None),
+                        CaseCategory.path.like(f"{category.path}%"),
+                    )
+                )
+            ).scalars().all()
+            conditions.append(TestCase.category_id.in_(list(subtree_ids) or [category.id]))
+        elif category is not None:
+            conditions.append(TestCase.category_id == category.id)
+    if uncategorized:
+        conditions.append(TestCase.category_id.is_(None))
+    if case_tier:
+        conditions.append(TestCase.case_tier == case_tier)
+    if risk_level:
+        conditions.append(TestCase.risk_level == risk_level)
+    if custom_filters:
+        try:
+            parsed_filters = json.loads(custom_filters)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"custom_filters 不是合法 JSON: {exc}") from exc
+        if not isinstance(parsed_filters, dict):
+            raise ValidationError("custom_filters 必须是 JSON 对象")
+        field_defs = await field_service.list_field_definitions(db)
+        allowed_keys = {field.key for field in field_defs}
+        unknown_keys = [key for key in parsed_filters if key not in allowed_keys]
+        if unknown_keys:
+            raise ValidationError(
+                f"custom_filters 包含未定义字段: {', '.join(sorted(unknown_keys))}"
+            )
+        conditions.extend(_custom_field_conditions(parsed_filters))
+
+    exec_scope = int(exec_env_id) if exec_env_id else 0
+    stat = aliased(CaseExecutionStat)
+    join_condition = and_(
+        stat.case_id == TestCase.id,
+        stat.project_id == TestCase.project_id,
+        stat.env_scope_key == exec_scope,
+    )
+    if exec_status == "NEVER":
+        conditions.append(or_(stat.id.is_(None), stat.last_execution_id.is_(None)))
+    elif exec_status == "PASS":
+        conditions.append(stat.last_pass_flag.is_(True))
+    elif exec_status == "FAIL":
+        conditions.append(stat.last_pass_flag.is_(False))
+    elif exec_status == "FLAKY":
+        conditions.append(stat.flaky_score >= 0.3)
+    if lucky_pass_only:
+        conditions.append(stat.last_lucky_pass.is_(True))
+
     total = (
-        await db.execute(select(func.count()).select_from(TestCase).where(*conditions))
+        await db.execute(
+            select(func.count()).select_from(
+                select(TestCase.id)
+                .select_from(TestCase)
+                .outerjoin(stat, join_condition)
+                .where(*conditions)
+                .subquery()
+            )
+        )
     ).scalar_one()
+    sort_columns = {
+        "updated_at": TestCase.updated_at,
+        "code": TestCase.code,
+        "priority": TestCase.priority,
+        "exec_status": stat.last_status,
+        "pass_rate": stat.pass_rate_20,
+        "fail_streak": stat.fail_streak,
+        "last_finished_at": stat.last_finished_at,
+    }
+    sort_column = sort_columns.get(sort_by, TestCase.updated_at)
+    ordering = sort_column.asc() if sort_dir == "asc" else sort_column.desc()
     rows = (
         await db.execute(
-            select(TestCase)
+            select(TestCase, stat)
+            .select_from(TestCase)
+            .outerjoin(stat, join_condition)
             .where(*conditions)
-            .order_by(TestCase.updated_at.desc(), TestCase.id.desc())
+            .order_by(ordering.nullslast(), TestCase.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-    ).scalars().all()
+    ).all()
+    cases = [row[0] for row in rows]
+    exec_stats = {
+        int(row[1].case_id): CaseExecStatOut.model_validate(row[1])
+        for row in rows
+        if row[1] is not None
+    }
     return Page[CaseOut](
-        items=await _enrich_cases(db, list(rows)),
+        items=await _enrich_cases(db, cases, exec_stats=exec_stats),
         total=int(total),
         page=page,
         page_size=page_size,
@@ -560,6 +741,13 @@ async def create_case(
     if exists:
         raise ConflictError(f"用例编号 {payload.code} 已存在")
     data = payload.model_dump()
+    await _ensure_category(db, payload.category_id)
+    data["custom_fields"] = await _normalize_custom_fields(
+        db,
+        payload.custom_fields,
+        case_type=str(payload.case_type),
+        apply_defaults=True,
+    )
     _enforce_case_workflow_rbac(user, data, explicit_fields=payload.model_fields_set)
     await _validate_references(db, data, user=user)
     _validate_strategy(data)
@@ -585,8 +773,10 @@ def _build_excel_rows(
     env_map: dict[int, str],
     template_map: dict[int, str],
     model_map: dict[int, str],
+    category_paths: dict[int, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Excel 行：覆盖全量业务字段，引用统一写编码。"""
+    category_paths = category_paths or {}
     rows: list[dict[str, Any]] = []
     for case in cases:
         item: dict[str, Any] = {
@@ -598,6 +788,8 @@ def _build_excel_rows(
         item["simulator_template_code"] = template_map.get(case.simulator_template_id or 0)
         item["judge_template_code"] = template_map.get(case.judge_template_id or 0)
         item["tags"] = ",".join(case.tags or [])
+        item["category_path"] = category_paths.get(int(case.category_id or 0))
+        item["custom_fields"] = case.custom_fields or {}
         item["judge_model_codes"] = [
             model_map[int(model_id)]
             for model_id in (case.judge_model_ids or [])
@@ -628,6 +820,11 @@ async def export_cases(
     keyword: str | None = Query(
         default=None, description="搜索编号 / 名称 / 描述 / 标签 / 责任人（支持分号分隔多个关键词）"
     ),
+    category_id: int | None = Query(default=None, description="分类 ID"),
+    include_descendants: bool = Query(default=True, description="是否包含子分类"),
+    uncategorized: bool = Query(default=False, description="仅导出未分类"),
+    case_tier: str | None = Query(default=None),
+    risk_level: str | None = Query(default=None),
     ids: str | None = Query(default=None, description="逗号分隔的用例 id"),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
@@ -641,6 +838,26 @@ async def export_cases(
         owner=owner,
         keyword=keyword,
     )
+    if category_id is not None:
+        category = await _ensure_category(db, category_id)
+        if category is not None and include_descendants:
+            subtree_ids = (
+                await db.execute(
+                    select(CaseCategory.id).where(
+                        CaseCategory.deleted_at.is_(None),
+                        CaseCategory.path.like(f"{category.path}%"),
+                    )
+                )
+            ).scalars().all()
+            conditions.append(TestCase.category_id.in_(list(subtree_ids) or [category.id]))
+        elif category is not None:
+            conditions.append(TestCase.category_id == category.id)
+    if uncategorized:
+        conditions.append(TestCase.category_id.is_(None))
+    if case_tier:
+        conditions.append(TestCase.case_tier == case_tier)
+    if risk_level:
+        conditions.append(TestCase.risk_level == risk_level)
     id_list: list[int] = []
     if ids is not None and ids.strip():
         parts = [item.strip() for item in ids.split(",") if item.strip()]
@@ -707,8 +924,17 @@ async def export_cases(
             ).all()
         }
 
-    rows_for_xlsx = _build_excel_rows(cases, env_map, template_map, model_map)
-    content = await asyncio.to_thread(export_cases_xlsx, rows_for_xlsx)
+    category_paths = await category_service.category_path_map(db)
+    field_definitions = [
+        {"key": field.key, "label": field.label}
+        for field in await field_service.list_field_definitions(db)
+    ]
+    rows_for_xlsx = _build_excel_rows(
+        cases, env_map, template_map, model_map, category_paths=category_paths
+    )
+    content = await asyncio.to_thread(
+        export_cases_xlsx, rows_for_xlsx, field_definitions
+    )
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -739,9 +965,26 @@ async def import_cases(
     warnings: list[str] = []
     if not filename.endswith((".xlsx", ".xlsm")):
         raise ValidationError("仅支持 .xlsx / .xlsm 文件")
-    records = await asyncio.to_thread(parse_excel, raw)
+    field_defs_models = await field_service.list_field_definitions(db)
+    field_defs = [
+        {"key": field.key, "label": field.label} for field in field_defs_models
+    ]
+    field_by_key = {field.key: field for field in field_defs_models}
+    records = await asyncio.to_thread(parse_excel, raw, field_defs)
     # P2-05：Excel 单次导入行数封顶
     assert_import_row_count(records)
+
+    category_paths = {
+        str(record.get("category_path")).strip()
+        for record in records
+        if str(record.get("category_path") or "").strip()
+    }
+    category_map, created_categories = await category_service.resolve_category_paths(
+        db, category_paths, operator=operator, project_id=current_project_id()
+    )
+    if created_categories:
+        mode = "预览将新建" if dry_run else "已新建"
+        warnings.append(f"{mode}分类: {', '.join(created_categories[:20])}")
 
     # 只解析文件里实际出现的编码，避免导入时把环境 / 模板 / 模型整表拉进内存。
     env_codes = {
@@ -887,6 +1130,19 @@ async def import_cases(
         try:
             cleaned, row_warnings = normalize_record(record)
             warnings.extend(row_warnings)
+            custom_values = extract_custom_fields(cleaned)
+            if custom_values:
+                cleaned["custom_fields"] = {
+                    key: field_service.coerce_excel_custom_value(field, value)
+                    if (field := field_by_key.get(key)) is not None
+                    else value
+                    for key, value in custom_values.items()
+                }
+            category_path = str(cleaned.pop("category_path", None) or "").strip()
+            if category_path:
+                if category_path not in category_map:
+                    raise ValidationError(f"分类路径无法解析: {category_path}")
+                cleaned["category_id"] = category_map[category_path]
             code = str(cleaned.get("code") or "").strip() or None
 
             if code and code in seen_codes:
@@ -913,6 +1169,13 @@ async def import_cases(
                 raise ConflictError(f"用例编号 {code} 已被已删除的历史用例占用，请更换编号")
 
             if existing is None:
+                cleaned["custom_fields"] = await _normalize_custom_fields(
+                    db,
+                    cleaned.get("custom_fields"),
+                    case_type=str(cleaned.get("case_type") or "SINGLE"),
+                    apply_defaults=True,
+                )
+                await _ensure_category(db, cleaned.get("category_id"))
                 data = CaseCreate(**cleaned).model_dump()
                 _enforce_case_workflow_rbac(user, data, explicit_fields=set(cleaned))
                 await _validate_references(
@@ -970,6 +1233,20 @@ async def import_cases(
                     )
                     await savepoint.rollback()
                     continue
+                if "custom_fields" in updates:
+                    merged_custom = {
+                        **(existing.custom_fields or {}),
+                        **(updates.get("custom_fields") or {}),
+                    }
+                    updates["custom_fields"] = (
+                        await field_service.validate_custom_fields(
+                            db,
+                            merged_custom,
+                            case_type=str(existing.case_type),
+                        )
+                    )
+                if "category_id" in updates:
+                    await _ensure_category(db, updates.get("category_id"))
                 _enforce_case_workflow_rbac(user, updates, existing=existing)
                 await _validate_references(
                     db,
@@ -1299,6 +1576,14 @@ async def update_case(
         enriched = await _enrich_cases(db, [case])
         return enriched[0]
     _enforce_case_workflow_rbac(user, updates, existing=case)
+    if "category_id" in updates:
+        await _ensure_category(db, updates["category_id"])
+    if "custom_fields" in updates:
+        updates["custom_fields"] = await _normalize_custom_fields(
+            db,
+            updates["custom_fields"],
+            case_type=str(case.case_type),
+        )
     await _validate_references(db, updates, user=user)
     merged = {field: getattr(case, field) for field in SNAPSHOT_FIELDS}
     merged.update(updates)
