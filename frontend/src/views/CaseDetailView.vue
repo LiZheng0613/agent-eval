@@ -16,6 +16,7 @@ import RunComparePanel from './components/RunComparePanel.vue'
 import type {
   ApprovalPendingMapItem,
   CaseExecutionItem,
+  CaseFieldDefinition,
   CaseFlowSubmitResult,
   CasePayload,
   CaseRevision,
@@ -32,6 +33,7 @@ import { useConfirm } from '../composables/useConfirm'
 import { useTaskEventStream } from '../composables/useTaskEventStream'
 import { errorMessage } from '../utils/errors'
 import { readPageSize, savePageSize } from '../utils/pagination'
+import { caseWorkbenchApi } from '../api/caseWorkbench'
 import {
   caseTypeLabel,
   formatDateTime,
@@ -115,6 +117,7 @@ const revisions = ref<CaseRevision[]>([])
 const environments = ref<Environment[]>([])
 const templates = ref<PromptListItem[]>([])
 const models = ref<ModelConfig[]>([])
+const fieldDefinitions = ref<CaseFieldDefinition[]>([])
 
 const loading = ref(true)
 const loadError = ref('')
@@ -247,17 +250,39 @@ const statCards = computed<StatCard[]>(() => [
 const baseInfo = computed<InfoRow[]>(() => {
   const current = item.value
   if (!current) return []
+  const customRows = fieldDefinitions.value
+    .filter((field) => {
+      const value = current.custom_fields?.[field.key]
+      return (
+        value !== undefined &&
+        value !== null &&
+        value !== '' &&
+        !(Array.isArray(value) && !value.length)
+      )
+    })
+    .map((field) => ({
+      label: field.label,
+      value: customFieldDisplay(current.custom_fields?.[field.key]),
+    }))
   return [
     { label: '用例编号', value: current.code, mono: true },
     { label: '用例类型', value: caseTypeLabel(current.case_type) },
     { label: '状态', value: statusLabel(current.status) },
     { label: '优先级', value: current.priority },
     { label: '负责人', value: current.owner || '—' },
+    ...customRows,
     { label: '当前版本', value: `v${current.current_version}`, mono: true },
     { label: '创建', value: `${current.created_by || '—'} · ${formatDateTime(current.created_at)}` },
     { label: '最近更新', value: `${current.updated_by || '—'} · ${formatDateTime(current.updated_at)}` },
   ]
 })
+
+function customFieldDisplay(value: unknown): string {
+  if (Array.isArray(value)) return value.map(String).join('、') || '—'
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  if (value === null || value === undefined || value === '') return '—'
+  return String(value)
+}
 
 function modelName(id?: number | null): string {
   if (!id) return '—'
@@ -480,7 +505,7 @@ function pendingFlowLabel(flow: ApprovalPendingMapItem): string {
 
 async function loadOptions(): Promise<void> {
   try {
-    const [envPage, templatePage, modelPage] = await Promise.all([
+    const [envPage, templatePage, modelPage, fieldRows] = await Promise.all([
       canInProject('environment:read')
         ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
         : Promise.resolve({ items: [] as Environment[] }),
@@ -490,10 +515,12 @@ async function loadOptions(): Promise<void> {
       canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
+      caseWorkbenchApi.fields().catch(() => [] as CaseFieldDefinition[]),
     ])
     environments.value = envPage.items
     templates.value = templatePage.items
     models.value = modelPage.items
+    fieldDefinitions.value = fieldRows
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -1679,6 +1706,7 @@ onBeforeUnmount(() => {
       :environments="environments"
       :templates="templates"
       :models="models"
+      :fields="fieldDefinitions"
       :saving="saving"
       @submit="submitCase"
     />

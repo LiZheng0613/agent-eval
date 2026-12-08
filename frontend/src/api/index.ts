@@ -142,6 +142,12 @@ export interface CaseBatchDeleteQuery {
   review_status?: string
   owner?: string
   keyword?: string
+  case_tier?: string
+  risk_level?: string
+  exec_env_id?: number
+  exec_status?: string
+  lucky_pass_only?: boolean
+  custom_filters?: string
 }
 
 export interface CaseBatchDeleteResult {
@@ -167,6 +173,12 @@ export interface CaseExportQuery {
   review_status?: string
   owner?: string
   keyword?: string
+  case_tier?: string
+  risk_level?: string
+  exec_env_id?: number
+  exec_status?: string
+  lucky_pass_only?: boolean
+  custom_filters?: string
 }
 
 export const api = {
@@ -428,6 +440,14 @@ export const api = {
       review_status?: string
       owner?: string
       keyword?: string
+      case_tier?: string
+      risk_level?: string
+      exec_env_id?: number
+      exec_status?: string
+      lucky_pass_only?: boolean
+      custom_filters?: string
+      sort_by?: string
+      sort_dir?: string
       page?: number
       page_size?: number
     }, signal?: AbortSignal) => http.get<Page<TestCase>>('/cases', query, signal),
@@ -486,7 +506,14 @@ export const api = {
         environment_id: query.environment_id,
         grading_mode: query.grading_mode,
         review_status: query.review_status,
+        owner: query.owner,
         keyword: query.keyword,
+        case_tier: query.case_tier,
+        risk_level: query.risk_level,
+        exec_env_id: query.exec_env_id,
+        exec_status: query.exec_status,
+        lucky_pass_only: query.lucky_pass_only,
+        custom_filters: query.custom_filters,
       }),
     importFile: (file: File, options: { dryRun?: boolean; onConflict?: CaseImportConflict } = {}) => {
       const formData = new FormData()

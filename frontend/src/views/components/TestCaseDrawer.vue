@@ -4,9 +4,11 @@ import { api } from '../../api'
 import ScopeBadge from '../../components/ScopeBadge.vue'
 import UserSearchSelect from '../../components/UserSearchSelect.vue'
 import { ENV_RUNTIME_VARS } from '../../utils/templateVariables'
+import { clearMissingCustomFields } from '../../utils/caseWorkbench'
 import type {
   AnswerEnvelope,
   CaseAIDraft,
+  CaseFieldDefinition,
   CasePayload,
   CaseType,
   DraftFact,
@@ -202,6 +204,8 @@ const props = defineProps<{
   hideEnvironment?: boolean
   /** 受控执行环境：独立工作台浮窗与表单双向同步 */
   environmentId?: number | null
+  /** 工作台自定义字段目录 */
+  fields?: CaseFieldDefinition[]
 }>()
 
 const emit = defineEmits<{
@@ -229,6 +233,7 @@ const form = reactive({
   priority: 'P1',
   tagsText: '',
   environment_id: null as number | null,
+  custom_fields: {} as Record<string, unknown>,
   query: '',
   expected_answer: '',
   amounts: [] as AmountRule[],
@@ -322,6 +327,70 @@ const isCopy = computed(() => !props.caseData && Boolean(props.copyFrom))
 const copySource = computed<TestCase | null>(() =>
   props.caseData ?? (isCopy.value ? props.copyFrom ?? null : null),
 )
+const availableCustomFields = computed(() =>
+  (props.fields ?? []).filter(
+    (field) => field.applies_to === 'ALL' || field.applies_to === form.case_type,
+  ),
+)
+
+function customFieldRaw(key: string): unknown {
+  return form.custom_fields[key]
+}
+
+function customFieldText(key: string): string {
+  const value = form.custom_fields[key]
+  return value === null || value === undefined ? '' : String(value)
+}
+
+function setCustomField(key: string, value: unknown): void {
+  if (
+    value === null ||
+    value === undefined ||
+    value === '' ||
+    (Array.isArray(value) && value.length === 0)
+  ) {
+    delete form.custom_fields[key]
+    return
+  }
+  form.custom_fields[key] = value
+}
+
+function onCustomText(key: string, event: Event): void {
+  setCustomField(
+    key,
+    (event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value,
+  )
+}
+
+function onCustomNumber(key: string, event: Event): void {
+  const raw = (event.target as HTMLInputElement).value
+  if (!raw.trim()) {
+    delete form.custom_fields[key]
+    return
+  }
+  const value = Number(raw)
+  setCustomField(key, Number.isFinite(value) ? value : raw)
+}
+
+function onCustomBoolean(key: string, event: Event): void {
+  setCustomField(key, (event.target as HTMLInputElement).checked)
+}
+
+function onCustomMulti(key: string, option: string, checked: boolean): void {
+  const current = Array.isArray(form.custom_fields[key])
+    ? [...(form.custom_fields[key] as string[])]
+    : []
+  const next = checked
+    ? Array.from(new Set([...current, option]))
+    : current.filter((item) => item !== option)
+  setCustomField(key, next)
+}
+
+function customMultiChecked(key: string, option: string): boolean {
+  const value = form.custom_fields[key]
+  return Array.isArray(value) && value.map(String).includes(option)
+}
+
 const title = computed(() => {
   if (props.embedded) return '用例草稿'
   return isEdit.value
@@ -455,6 +524,7 @@ function sectionSignature(key: string): string {
         tags: form.tagsText,
         owner: form.owner,
         environment_id: form.environment_id,
+        custom_fields: form.custom_fields,
       }
       break
     case 'variables':
@@ -1234,6 +1304,7 @@ function resetForm(): void {
       : source
         ? source.environment_id ?? null
         : props.environments[0]?.id ?? null
+  form.custom_fields = { ...(source?.custom_fields ?? {}) }
   form.query = source?.query ?? ''
   form.expected_answer = source?.expected_answer ?? ''
   rulesFromCase(source?.expected_rules)
@@ -1596,6 +1667,7 @@ function buildPayload(): CasePayload | null {
     priority: form.priority,
     tags: reuseListIfUnchanged(copySource.value?.tags, form.tagsText),
     environment_id: form.environment_id,
+    custom_fields: { ...form.custom_fields },
     request_variables: requestVariables,
     max_turns: form.maxTurns,
     simulator_template_id: form.simulator_template_id,
@@ -1778,6 +1850,16 @@ function buildPayload(): CasePayload | null {
         .join('；')}`
       payload.description = description ? `${description}\n${note}` : note
     }
+  }
+
+  // 编辑模式以当前可编辑字段为准，缺失值显式写 null，
+  // 让后端按 key 清空，而不是在合并时保留旧值。
+  if (isEdit.value) {
+    payload.custom_fields = clearMissingCustomFields(
+      payload.custom_fields as Record<string, unknown> | undefined,
+      availableCustomFields.value,
+      form.case_type,
+    )
   }
 
   return payload
@@ -4466,6 +4548,80 @@ function openDraftResult(): void {
                     {{ env.name }}（{{ env.code }}）
                   </option>
                 </select>
+              </div>
+              <div
+                v-if="availableCustomFields.length"
+                class="space-y-2 rounded-xl border border-line bg-slate-50/50 p-3 sm:col-span-2"
+              >
+                <p class="text-[11px] font-medium text-slate-600">自定义字段</p>
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div v-for="field in availableCustomFields" :key="field.key">
+                    <label class="label">
+                      {{ field.label }}
+                      <span v-if="field.required" class="text-rose-500">*</span>
+                    </label>
+                    <select
+                      v-if="field.field_type === 'SELECT'"
+                      class="input"
+                      :value="customFieldText(field.key)"
+                      @change="onCustomText(field.key, $event)"
+                    >
+                      <SelectButton />
+                      <option value="">未填写</option>
+                      <option v-for="option in field.options ?? []" :key="option.value" :value="option.value">
+                        {{ option.label }}
+                      </option>
+                    </select>
+                    <div
+                      v-else-if="field.field_type === 'MULTI_SELECT'"
+                      class="flex flex-wrap gap-2 rounded-lg border border-line bg-white px-2 py-1.5"
+                    >
+                      <label
+                        v-for="option in field.options ?? []"
+                        :key="option.value"
+                        class="inline-flex items-center gap-1 text-[12px] text-slate-600"
+                      >
+                        <input
+                          type="checkbox"
+                          :checked="customMultiChecked(field.key, option.value)"
+                          @change="onCustomMulti(field.key, option.value, ($event.target as HTMLInputElement).checked)"
+                        />
+                        {{ option.label }}
+                      </label>
+                    </div>
+                    <label
+                      v-else-if="field.field_type === 'BOOLEAN'"
+                      class="inline-flex items-center gap-2 py-2 text-[12px] text-slate-600"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="customFieldRaw(field.key) === true"
+                        @change="onCustomBoolean(field.key, $event)"
+                      />
+                      是
+                    </label>
+                    <textarea
+                      v-else-if="field.field_type === 'TEXTAREA'"
+                      class="input min-h-16"
+                      :value="customFieldText(field.key)"
+                      @input="onCustomText(field.key, $event)"
+                    />
+                    <input
+                      v-else-if="field.field_type === 'NUMBER'"
+                      class="input"
+                      type="number"
+                      :value="customFieldText(field.key)"
+                      @input="onCustomNumber(field.key, $event)"
+                    />
+                    <input
+                      v-else
+                      class="input"
+                      :type="field.field_type === 'DATE' ? 'date' : field.field_type === 'DATETIME' ? 'datetime-local' : field.field_type === 'URL' ? 'url' : 'text'"
+                      :value="customFieldText(field.key)"
+                      @input="onCustomText(field.key, $event)"
+                    />
+                  </div>
+                </div>
               </div>
               </div>
             </section>

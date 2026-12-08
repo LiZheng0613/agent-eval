@@ -1,0 +1,91 @@
+<script setup lang="ts">
+import type { CaseFilterDescriptor, CaseRuntimeFilters } from '../../types'
+
+const props = defineProps<{
+  filters: CaseRuntimeFilters
+  descriptors: CaseFilterDescriptor[]
+  presetRules: Array<{ label: string; value: string }>
+  activeTag: string
+  hasRuntimeInput: boolean
+}>()
+
+const emit = defineEmits<{
+  (event: 'update-field', key: string, value: string): void
+  (event: 'clear-runtime'): void
+  (event: 'clear-tag'): void
+}>()
+
+function valueOf(key: string): string {
+  if (key === 'keyword') return props.filters.keyword
+  if (key === 'exec_env_id') return props.filters.execEnvId ? String(props.filters.execEnvId) : ''
+  if (key === 'exec_status') return props.filters.execStatus
+  if (key === 'case_tier') return props.filters.caseTier
+  if (key === 'priority') return props.filters.priority
+  if (key === 'status') return props.filters.status
+  if (key === 'owner') return props.filters.owner
+  if (key === 'risk_level') return props.filters.riskLevel
+  if (key === 'tag') return props.filters.tag
+  if (key.startsWith('custom:')) {
+    const value = props.filters.customFilters[key.slice(7)]
+    return value === null || value === undefined ? '' : String(value)
+  }
+  return ''
+}
+</script>
+
+<template>
+  <div
+    v-if="descriptors.length || presetRules.length || activeTag"
+    class="case-runtime-bar"
+  >
+    <template v-for="descriptor in descriptors" :key="descriptor.key">
+      <div v-if="descriptor.control === 'text' && descriptor.key === 'keyword'" class="case-search-box">
+        <span aria-hidden="true">🔍</span>
+        <input
+          :value="valueOf(descriptor.key)"
+          :placeholder="descriptor.placeholder || '搜索…'"
+          @input="emit('update-field', descriptor.key, ($event.target as HTMLInputElement).value)"
+        />
+      </div>
+      <input
+        v-else-if="descriptor.control === 'text'"
+        class="case-slim-input"
+        :value="valueOf(descriptor.key)"
+        :placeholder="descriptor.placeholder || `输入${descriptor.label}…`"
+        @input="emit('update-field', descriptor.key, ($event.target as HTMLInputElement).value)"
+      />
+      <select
+        v-else
+        class="case-slim-select"
+        :value="valueOf(descriptor.key)"
+        @change="emit('update-field', descriptor.key, ($event.target as HTMLSelectElement).value)"
+      >
+        <option
+          v-for="option in descriptor.options ?? []"
+          :key="option.value"
+          :value="option.value"
+        >
+          {{ option.label }}
+        </option>
+      </select>
+    </template>
+
+    <div class="case-runtime-pills">
+      <span v-for="rule in presetRules" :key="rule.label" class="case-filter-pill">
+        视图预置 · {{ rule.label }}: {{ rule.value }}
+      </span>
+      <span v-if="activeTag" class="case-filter-pill">
+        标签: #{{ activeTag }}
+        <button type="button" aria-label="清除标签筛选" @click="emit('clear-tag')">×</button>
+      </span>
+      <button
+        v-if="hasRuntimeInput"
+        type="button"
+        class="case-toolbar-btn case-toolbar-btn--xs"
+        @click="emit('clear-runtime')"
+      >
+        清空搜索
+      </button>
+    </div>
+  </div>
+</template>

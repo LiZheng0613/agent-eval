@@ -1,0 +1,582 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import type {
+  CaseColumnDescriptor,
+  CaseFilterDescriptor,
+  CaseSavedView,
+  CaseViewScope,
+  CaseWorkbenchConfig,
+} from '../../types'
+import { copyConfig, defaultWorkbenchConfig, moveColumn } from '../../utils/caseWorkbench'
+
+const props = defineProps<{
+  modelValue: boolean
+  config: CaseWorkbenchConfig
+  views: CaseSavedView[]
+  activeViewId: number | null
+  defaultViewId: number | null
+  dirty: boolean
+  canUpdate: boolean
+  columnCatalog: CaseColumnDescriptor[]
+  filterCatalog: CaseFilterDescriptor[]
+  saving?: boolean
+}>()
+
+const emit = defineEmits<{
+  (event: 'minimize'): void
+  (event: 'discard'): void
+  (event: 'update', config: CaseWorkbenchConfig): void
+  (event: 'select-view', view: CaseSavedView): void
+  (event: 'select-system'): void
+  (event: 'save', payload: {
+    name: string
+    scope: CaseViewScope
+    description: string | null
+    forceCreate: boolean
+    applyScope: boolean
+    makeDefault: boolean
+  }): void
+  (event: 'set-default', viewId: number | null): void
+  (event: 'delete-view', id: number): void
+  (event: 'copy-view', id: number): void
+  (event: 'export-view', id: number): void
+  (event: 'import-view', payload: Record<string, unknown>, scope: CaseViewScope): void
+  (event: 'open-fields'): void
+}>()
+
+const name = ref('默认视图')
+const description = ref('')
+const scope = ref<CaseViewScope>('PERSONAL')
+const scopeChanged = ref(false)
+const importInput = ref<HTMLInputElement | null>(null)
+
+const activeView = computed(
+  () => props.views.find((view) => view.id === props.activeViewId) ?? null,
+)
+
+watch(
+  () => [props.modelValue, props.activeViewId, props.views] as const,
+  ([open]) => {
+    if (!open) return
+    const view = activeView.value
+    name.value = view?.name ?? '默认视图'
+    description.value = view?.description ?? ''
+    scope.value = view?.scope ?? 'PERSONAL'
+    scopeChanged.value = false
+  },
+  { immediate: true, deep: false },
+)
+
+const layoutOptions: Array<{ value: CaseWorkbenchConfig['layout']; label: string; icon: string }> = [
+  { value: 'TABLE', label: '表格视图', icon: '▤' },
+  { value: 'CARD', label: '卡片墙', icon: '▦' },
+  { value: 'SPLIT', label: '列表 + 详情分栏', icon: '◫' },
+]
+
+const densityOptions = [
+  { value: 'COMPACT', label: '紧凑（高密度）' },
+  { value: 'COMFORTABLE', label: '舒适（默认）' },
+  { value: 'LOOSE', label: '宽松' },
+] as const
+
+const columnItems = computed(() =>
+  props.config.columns.map((column) => {
+    const descriptor = props.columnCatalog.find((item) => item.key === column.key)
+    return {
+      ...column,
+      label: descriptor?.label ?? column.key,
+      system: descriptor?.system ?? false,
+    }
+  }),
+)
+
+const facetOptions = computed(() =>
+  props.columnCatalog
+    .filter((descriptor) => descriptor.supportsFacet)
+    .map((descriptor) => ({ value: descriptor.key, label: descriptor.label })),
+)
+
+const groupOptions = computed(() => [
+  { value: '', label: '不分组' },
+  ...props.columnCatalog
+    .filter((descriptor) => descriptor.supportsGrouping)
+    .map((descriptor) => ({ value: descriptor.key, label: descriptor.label })),
+])
+
+const sortOptions = computed(() =>
+  props.columnCatalog
+    .filter((descriptor) => descriptor.supportsSorting)
+    .map((descriptor) => ({ value: descriptor.key, label: descriptor.label })),
+)
+
+const presetFieldOptions = computed(() =>
+  props.filterCatalog.filter(
+    (descriptor) => descriptor.key !== 'keyword' && descriptor.key !== 'exec_env_id',
+  ),
+)
+
+function patch(partial: Partial<CaseWorkbenchConfig>): void {
+  emit('update', { ...copyConfig(props.config), ...partial })
+}
+
+function patchExplorer(partial: Partial<CaseWorkbenchConfig['explorer']>): void {
+  emit('update', {
+    ...copyConfig(props.config),
+    explorer: { ...props.config.explorer, ...partial },
+  })
+}
+
+function toggleSearchField(key: string): void {
+  const fields = [...props.config.searchFields]
+  const index = fields.indexOf(key)
+  if (index >= 0) fields.splice(index, 1)
+  else fields.push(key)
+  patch({ searchFields: fields })
+}
+
+function addPresetRule(): void {
+  const first = presetFieldOptions.value[0]?.key ?? 'exec_status'
+  patch({ presetRules: [...props.config.presetRules, { field: first, value: '' }] })
+}
+
+function updatePresetRule(index: number, prop: 'field' | 'value', value: string): void {
+  const rules = props.config.presetRules.map((rule) => ({ ...rule }))
+  if (!rules[index]) return
+  rules[index][prop] = value
+  if (prop === 'field') rules[index].value = ''
+  patch({ presetRules: rules })
+}
+
+function removePresetRule(index: number): void {
+  patch({ presetRules: props.config.presetRules.filter((_, cursor) => cursor !== index) })
+}
+
+function toggleColumn(key: string): void {
+  patch({
+    columns: props.config.columns.map((column) =>
+      column.key === key ? { ...column, visible: !column.visible } : column,
+    ),
+  })
+}
+
+function pinColumn(key: string): void {
+  patch({
+    columns: props.config.columns.map((column) =>
+      column.key === key ? { ...column, pinned: !column.pinned } : column,
+    ),
+  })
+}
+
+function reorderColumn(key: string, delta: number): void {
+  patch({ columns: moveColumn(props.config.columns, key, delta) })
+}
+
+function startNewView(): void {
+  const next = defaultWorkbenchConfig()
+  next.columns = props.columnCatalog.map((descriptor) => ({
+    key: descriptor.key,
+    visible: descriptor.defaultVisible,
+    pinned: descriptor.defaultPinned,
+  }))
+  next.searchFields = []
+  name.value = '新建自定义视图'
+  description.value = ''
+  scope.value = 'PERSONAL'
+  scopeChanged.value = false
+  emit('update', next)
+}
+
+function triggerImport(): void {
+  importInput.value?.click()
+}
+
+async function onImportFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const parsed = JSON.parse(await file.text()) as Record<string, unknown>
+    emit('import-view', parsed, scope.value)
+  } catch {
+    emit('import-view', {}, scope.value)
+  }
+}
+
+function save(forceCreate: boolean, makeDefault = false): void {
+  emit('save', {
+    name: name.value.trim() || '自定义视图',
+    scope: scope.value,
+    description: description.value.trim() || null,
+    forceCreate,
+    applyScope: scopeChanged.value,
+    makeDefault,
+  })
+}
+
+function onScopeChange(value: string): void {
+  const next = value === 'TEAM' ? 'TEAM' : 'PERSONAL'
+  if (next !== scope.value) {
+    scope.value = next
+    scopeChanged.value = true
+  }
+}
+
+function resetIdentity(): void {
+  const view = activeView.value
+  name.value = view?.name ?? '默认视图'
+  description.value = view?.description ?? ''
+  scope.value = view?.scope ?? 'PERSONAL'
+  scopeChanged.value = false
+}
+
+function discard(): void {
+  emit('discard')
+  resetIdentity()
+}
+
+function setAsDefault(): void {
+  if (props.dirty || props.activeViewId === null) {
+    save(props.activeViewId === null, true)
+    return
+  }
+  emit('set-default', props.activeViewId)
+}
+</script>
+
+<template>
+  <div v-if="modelValue" class="case-drawer-backdrop" @click.self="emit('minimize')">
+    <aside class="case-settings-drawer" role="dialog" aria-label="视图设置">
+      <header class="case-drawer__head">
+        <div>
+          <h3>
+            视图设置
+            <span v-if="dirty" class="case-pill is-warn">预览中（未保存）</span>
+          </h3>
+          <p class="case-drawer__sub">修改即时预览；收起抽屉可看全屏效果且草稿不丢失，保存后正式生效</p>
+        </div>
+        <button type="button" class="case-toolbar-btn case-toolbar-btn--amber" @click="emit('minimize')">
+          收起看效果
+        </button>
+      </header>
+
+      <div class="case-drawer__body">
+        <div v-if="dirty" class="case-draft-banner">
+          <span>正在预览未保存的视图调整。</span>
+          <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" @click="discard">
+            放弃并还原
+          </button>
+        </div>
+
+        <section>
+          <div class="case-settings-title">
+            <span>切换与管理视图</span>
+            <button type="button" class="case-link-btn" @click="startNewView">＋ 新建视图</button>
+          </div>
+          <div class="case-view-picker">
+            <div
+              class="case-view-picker-row"
+              :class="{ 'is-active': activeViewId === null }"
+            >
+              <button
+                type="button"
+                class="case-view-picker-row__main"
+                @click="emit('select-system'); name = '默认视图'; description = ''; scope = 'PERSONAL'"
+              >
+                <span class="case-view-picker-row__name">默认视图（系统）</span>
+                <span class="case-view-picker-row__meta">表格 · 默认基础列 · 默认搜索栏</span>
+              </button>
+            </div>
+            <div
+              v-for="view in views"
+              :key="view.id"
+              class="case-view-picker-row"
+              :class="{ 'is-active': activeViewId === view.id }"
+            >
+              <button
+                type="button"
+                class="case-view-picker-row__main"
+                @click="emit('select-view', view)"
+              >
+                <span class="case-view-picker-row__name">
+                  {{ view.name }}
+                  <span v-if="view.id === defaultViewId" class="case-pill is-brand">默认</span>
+                  <span v-if="view.scope === 'TEAM'" class="case-pill is-neutral">团队</span>
+                  <span v-else class="case-pill is-neutral">个人</span>
+                </span>
+                <span class="case-view-picker-row__meta">
+                  {{ view.config?.layout === 'CARD' ? '卡片墙' : view.config?.layout === 'SPLIT' ? '分栏' : '表格' }}
+                </span>
+              </button>
+              <button
+                v-if="view.scope === 'PERSONAL' || canUpdate"
+                type="button"
+                class="case-icon-btn"
+                title="删除此视图"
+                @click.stop="emit('delete-view', view.id)"
+              >
+                🗑
+              </button>
+            </div>
+          </div>
+          <div v-if="!views.length" class="case-explorer-hint">可保存布局、列、搜索条件与过滤规则为视图</div>
+          <div class="case-settings-inline">
+            <button
+              v-if="activeViewId !== null"
+              type="button"
+              class="case-toolbar-btn case-toolbar-btn--xs"
+              @click="emit('copy-view', activeViewId)"
+            >
+              复制视图
+            </button>
+            <button
+              v-if="activeViewId !== null"
+              type="button"
+              class="case-toolbar-btn case-toolbar-btn--xs"
+              @click="emit('export-view', activeViewId)"
+            >
+              导出 JSON
+            </button>
+            <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" @click="triggerImport">
+              导入 JSON
+            </button>
+            <input ref="importInput" type="file" accept=".json" class="hidden" @change="onImportFile" />
+          </div>
+        </section>
+
+        <hr class="case-settings-divider" />
+
+        <div class="case-form-grid">
+          <label class="case-form-grid__full">
+            当前配置视图名称
+            <input v-model="name" placeholder="例如：本周待排查失败用例" />
+          </label>
+          <label>
+            共享范围
+            <select :value="scope" @change="onScopeChange(($event.target as HTMLSelectElement).value)">
+              <option value="PERSONAL">个人视图（仅自己）</option>
+              <option value="TEAM" :disabled="!canUpdate">团队共享视图</option>
+            </select>
+          </label>
+          <label>
+            默认排序
+            <select
+              :value="config.sortBy"
+              @change="patch({ sortBy: ($event.target as HTMLSelectElement).value as CaseWorkbenchConfig['sortBy'] })"
+            >
+              <option v-for="option in sortOptions" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </label>
+          <label class="case-form-grid__full">
+            视图说明（可选）
+            <input v-model="description" placeholder="说明该视图的使用场景" />
+          </label>
+        </div>
+
+        <section>
+          <div class="case-settings-title">1. 页面布局形态（即时预览）</div>
+          <div class="case-layout-grid">
+            <button
+              v-for="option in layoutOptions"
+              :key="option.value"
+              type="button"
+              class="case-layout-option"
+              :class="{ 'is-active': config.layout === option.value }"
+              @click="patch({ layout: option.value })"
+            >
+              <span>{{ option.icon }}</span>
+              <span>{{ option.label }}</span>
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <div class="case-settings-title">2. 顶部搜索栏露出哪些条件（未勾选的日常不显示）</div>
+          <div class="case-chip-picker">
+            <button
+              v-for="descriptor in filterCatalog"
+              :key="descriptor.key"
+              type="button"
+              class="case-chip-pick"
+              :class="{ 'is-on': config.searchFields.includes(descriptor.key) }"
+              @click="toggleSearchField(descriptor.key)"
+            >
+              {{ config.searchFields.includes(descriptor.key) ? '✓' : '＋' }} {{ descriptor.label }}
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <div class="case-settings-title">3. 视图默认过滤规则（切到此视图自动筛选）</div>
+          <div class="case-preset-list">
+            <div
+              v-for="(rule, index) in config.presetRules"
+              :key="`${rule.field}-${index}`"
+              class="case-preset-row"
+            >
+              <select
+                :value="rule.field"
+                @change="updatePresetRule(index, 'field', ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="option in presetFieldOptions" :key="option.key" :value="option.key">
+                  {{ option.label }}
+                </option>
+              </select>
+              <select
+                v-if="presetFieldOptions.find((item) => item.key === rule.field)?.options"
+                :value="rule.value"
+                @change="updatePresetRule(index, 'value', ($event.target as HTMLSelectElement).value)"
+              >
+                <option
+                  v-for="option in presetFieldOptions.find((item) => item.key === rule.field)?.options ?? []"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </option>
+              </select>
+              <input
+                v-else
+                :value="rule.value"
+                placeholder="输入条件值"
+                @input="updatePresetRule(index, 'value', ($event.target as HTMLInputElement).value)"
+              />
+              <button type="button" class="case-icon-btn" title="删除该条件" @click="removePresetRule(index)">
+                ×
+              </button>
+            </div>
+            <div v-if="!config.presetRules.length" class="case-explorer-hint">
+              当前无视图绑定默认条件（展示全量资产，可在上方配置日常露出哪些搜索框）
+            </div>
+          </div>
+          <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" style="margin-top: 6px" @click="addPresetRule">
+            ＋ 添加默认过滤条件
+          </button>
+        </section>
+
+        <section>
+          <div class="case-settings-title">4. 左侧「分类与标签」导航栏配置</div>
+          <div class="case-toggle-card">
+            <label class="case-toggle-row">
+              <span>在界面左侧显示分类与标签导航栏</span>
+              <input
+                type="checkbox"
+                :checked="config.explorer.visible"
+                @change="patchExplorer({ visible: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+            <label class="case-toggle-row" :class="{ 'is-disabled': !config.explorer.visible }">
+              <span style="padding-left: 14px">↳ 上半区聚合维度</span>
+              <select
+                :value="config.explorer.facetField"
+                :disabled="!config.explorer.visible"
+                @change="patchExplorer({ facetField: ($event.target as HTMLSelectElement).value })"
+              >
+                <option v-for="option in facetOptions" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
+            <label class="case-toggle-row" :class="{ 'is-disabled': !config.explorer.visible }">
+              <span style="padding-left: 14px">↳ 显示「标签筛选 (Tags)」</span>
+              <input
+                type="checkbox"
+                :checked="config.explorer.showTags"
+                :disabled="!config.explorer.visible"
+                @change="patchExplorer({ showTags: ($event.target as HTMLInputElement).checked })"
+              />
+            </label>
+          </div>
+        </section>
+
+        <section>
+          <div class="case-settings-title">5. 行密度与分组</div>
+          <div class="case-form-grid">
+            <label>
+              表格行高密度
+              <select
+                :value="config.density"
+                @change="patch({ density: ($event.target as HTMLSelectElement).value as CaseWorkbenchConfig['density'] })"
+              >
+                <option v-for="option in densityOptions" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
+            <label>
+              分组依据
+              <select
+                :value="config.groupBy"
+                @change="patch({ groupBy: ($event.target as HTMLSelectElement).value })"
+              >
+                <option v-for="option in groupOptions" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section>
+          <div class="case-settings-title">
+            <span>6. 展示的列字段与顺序</span>
+            <button type="button" class="case-link-btn" @click="emit('open-fields')">＋ 管理字段定义</button>
+          </div>
+          <div class="case-column-list">
+            <div v-for="(column, index) in columnItems" :key="column.key" class="case-column-item">
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="column.visible"
+                  @change="toggleColumn(column.key)"
+                />
+                <span>{{ column.label }}</span>
+                <span v-if="!column.system" class="case-pill is-brand">自定义</span>
+              </label>
+              <button
+                type="button"
+                class="case-icon-btn"
+                :class="{ 'is-on': column.pinned }"
+                title="固定列"
+                @click="pinColumn(column.key)"
+              >
+                📌
+              </button>
+              <button type="button" class="case-icon-btn" title="上移" :disabled="index === 0" @click="reorderColumn(column.key, -1)">
+                ↑
+              </button>
+              <button type="button" class="case-icon-btn" title="下移" :disabled="index === columnItems.length - 1" @click="reorderColumn(column.key, 1)">
+                ↓
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <footer class="case-settings-foot">
+        <div class="case-settings-foot__left">
+          <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" @click="discard">
+            放弃修改
+          </button>
+          <button
+            type="button"
+            class="case-toolbar-btn case-toolbar-btn--xs"
+            @click="setAsDefault"
+          >
+            设为默认
+          </button>
+        </div>
+        <div class="case-settings-foot__right">
+          <button type="button" class="case-toolbar-btn" :disabled="saving" @click="save(true)">
+            另存为新视图
+          </button>
+          <button type="button" class="case-toolbar-btn case-toolbar-btn--primary" :disabled="saving" @click="save(activeViewId === null)">
+            保存并生效
+          </button>
+        </div>
+      </footer>
+    </aside>
+  </div>
+</template>

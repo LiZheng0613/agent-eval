@@ -1,0 +1,237 @@
+<script setup lang="ts">
+import { reactive, ref } from 'vue'
+import type {
+  CaseFieldDefinition,
+  CaseFieldDefinitionPayload,
+  CaseFieldOption,
+  CaseFieldType,
+} from '../../types'
+
+defineProps<{
+  fields: CaseFieldDefinition[]
+  canUpdate: boolean
+}>()
+
+const emit = defineEmits<{
+  (event: 'close'): void
+  (event: 'create-field', payload: CaseFieldDefinitionPayload): void
+  (event: 'update-field', payload: {
+    id: number
+    payload: Partial<CaseFieldDefinitionPayload>
+  }): void
+  (event: 'delete-field', id: number): void
+}>()
+
+const editingId = ref<number | null>(null)
+
+const form = reactive<{
+  key: string
+  label: string
+  field_type: CaseFieldType
+  applies_to: NonNullable<CaseFieldDefinitionPayload['applies_to']>
+  optionsText: string
+  showInList: boolean
+  required: boolean
+  defaultValueText: string
+}>({
+  key: '',
+  label: '',
+  field_type: 'TEXT',
+  applies_to: 'ALL',
+  optionsText: '',
+  showInList: true,
+  required: false,
+  defaultValueText: '',
+})
+
+function parseOptions(): CaseFieldOption[] | null {
+  const options = form.optionsText
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [value, label] = line.split('|').map((item) => item.trim())
+      return { value: value || label, label: label || value }
+    })
+  return options.length ? options : null
+}
+
+function optionsText(field: CaseFieldDefinition): string {
+  return (field.options ?? []).map((option) => `${option.value}|${option.label}`).join('\n')
+}
+
+function defaultValueText(field: CaseFieldDefinition): string {
+  const value = field.default_value
+  if (value === null || value === undefined) return ''
+  return Array.isArray(value) ? value.map(String).join(',') : String(value)
+}
+
+function parseDefaultValue(): unknown {
+  const text = form.defaultValueText.trim()
+  if (!text) return null
+  if (form.field_type === 'NUMBER') {
+    const number = Number(text)
+    return Number.isFinite(number) ? number : text
+  }
+  if (form.field_type === 'BOOLEAN') {
+    return ['true', '1', 'yes', '是'].includes(text.toLowerCase())
+  }
+  if (form.field_type === 'MULTI_SELECT') {
+    return text.replace(/，/g, ',').split(',').map((item) => item.trim()).filter(Boolean)
+  }
+  return text
+}
+
+function resetForm(): void {
+  editingId.value = null
+  form.key = ''
+  form.label = ''
+  form.field_type = 'TEXT'
+  form.applies_to = 'ALL'
+  form.optionsText = ''
+  form.showInList = true
+  form.required = false
+  form.defaultValueText = ''
+}
+
+function startEdit(field: CaseFieldDefinition): void {
+  editingId.value = field.id
+  form.key = field.key
+  form.label = field.label
+  form.field_type = field.field_type
+  form.applies_to = field.applies_to
+  form.optionsText = optionsText(field)
+  form.showInList = field.show_in_list
+  form.required = field.required
+  form.defaultValueText = defaultValueText(field)
+}
+
+function submit(): void {
+  if (!form.label.trim()) return
+  const shared = {
+    label: form.label.trim(),
+    field_type: form.field_type,
+    applies_to: form.applies_to,
+    options: parseOptions(),
+    required: form.required,
+    default_value: parseDefaultValue(),
+    show_in_list: form.showInList,
+  }
+  if (editingId.value !== null) {
+    emit('update-field', { id: editingId.value, payload: shared })
+  } else {
+    if (!form.key.trim()) return
+    emit('create-field', { key: form.key.trim(), ...shared })
+  }
+  resetForm()
+}
+</script>
+
+<template>
+  <div class="case-drawer-overlay" @click.self="emit('close')">
+    <section class="case-drawer case-field-drawer" role="dialog" aria-label="自定义字段管理">
+      <header class="case-drawer__head">
+        <div>
+          <h3>自定义字段</h3>
+          <p class="case-drawer__sub">字段创建后可立即用于表格列、搜索条件、默认过滤与左侧聚合。</p>
+        </div>
+        <button type="button" class="case-icon-btn" aria-label="关闭" @click="emit('close')">×</button>
+      </header>
+
+      <div class="case-drawer__body">
+        <div class="case-drawer__section-title">
+          字段目录（{{ fields.length }} / 30）
+        </div>
+        <div v-for="field in fields" :key="field.id" class="case-field-row">
+          <span class="case-field-row__label">
+            {{ field.label }}
+            <span class="case-code-mono">{{ field.key }}</span>
+          </span>
+          <span class="case-badge-soft">{{ field.field_type }}</span>
+          <span v-if="field.required" class="case-badge-soft is-warn">必填</span>
+          <button
+            v-if="canUpdate && !field.is_system"
+            type="button"
+            class="case-icon-btn"
+            title="编辑字段"
+            @click="startEdit(field)"
+          >
+            ✎
+          </button>
+          <button
+            v-if="canUpdate && !field.is_system"
+            type="button"
+            class="case-icon-btn"
+            title="软删除字段"
+            @click="emit('delete-field', field.id)"
+          >
+            🗑
+          </button>
+        </div>
+        <div v-if="!fields.length" class="case-explorer-hint">暂无自定义字段</div>
+
+        <template v-if="canUpdate">
+          <div class="case-drawer__section-title">
+            {{ editingId === null ? '新建自定义字段' : '编辑自定义字段' }}
+          </div>
+          <div class="case-form-grid">
+            <label>
+              字段 key
+              <input
+                v-model="form.key"
+                class="case-field-form__key"
+                placeholder="business_line"
+                :disabled="editingId !== null"
+              />
+            </label>
+            <label>
+              展示名称
+              <input v-model="form.label" class="case-field-form__label" placeholder="业务线" />
+            </label>
+            <label>
+              类型
+              <select v-model="form.field_type" class="case-field-form__type">
+                <option v-for="type in (['TEXT', 'TEXTAREA', 'NUMBER', 'SELECT', 'MULTI_SELECT', 'DATE', 'DATETIME', 'USER', 'URL', 'BOOLEAN'] as const)" :key="type" :value="type">
+                  {{ type }}
+                </option>
+              </select>
+            </label>
+            <label>
+              适用范围
+              <select v-model="form.applies_to" class="case-field-form__applies-to">
+                <option value="ALL">全部</option>
+                <option value="SINGLE">单轮</option>
+                <option value="STATIC_MULTI">静态多轮</option>
+                <option value="DYNAMIC_MULTI">动态多轮</option>
+              </select>
+            </label>
+            <label v-if="form.field_type === 'SELECT' || form.field_type === 'MULTI_SELECT'" class="case-form-grid__full">
+              选项（每行 value|label）
+              <textarea v-model="form.optionsText" class="case-field-form__options" rows="3" />
+            </label>
+            <label class="case-form-grid__full">
+              默认值（留空表示无默认值）
+              <input v-model="form.defaultValueText" class="case-field-form__default" placeholder="可选" />
+            </label>
+            <label class="case-form-grid__full case-field-row__toggle">
+              <input v-model="form.required" class="case-field-form__required" type="checkbox" />
+              <span>必填字段</span>
+            </label>
+            <label class="case-form-grid__full case-field-row__toggle">
+              <input v-model="form.showInList" class="case-field-form__show-in-list" type="checkbox" />
+              <span>默认加入表格列</span>
+            </label>
+          </div>
+          <div class="case-field-form__actions">
+            <button type="button" class="case-toolbar-btn case-toolbar-btn--primary case-field-form__submit" @click="submit">
+              {{ editingId === null ? '创建字段' : '保存修改' }}
+            </button>
+            <button v-if="editingId !== null" type="button" class="case-toolbar-btn" @click="resetForm">
+              取消
+            </button>
+          </div>
+        </template>
+      </div>
+    </section>
+  </div>
+</template>

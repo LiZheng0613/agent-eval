@@ -1,0 +1,296 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { CaseColumnDescriptor, CaseDensity, TestCase } from '../../types'
+
+const props = withDefaults(
+  defineProps<{
+    cases: TestCase[]
+    columns: CaseColumnDescriptor[]
+    density: CaseDensity
+    groupBy: string
+    selectedIds: number[]
+    allFilteredSelected?: boolean
+    selectingAll?: boolean
+    loading?: boolean
+    skeletonRows?: number
+    showActions?: boolean
+  }>(),
+  {
+    allFilteredSelected: false,
+    selectingAll: false,
+    loading: false,
+    skeletonRows: 8,
+    showActions: true,
+  },
+)
+
+const emit = defineEmits<{
+  (event: 'open', item: TestCase): void
+  (event: 'select-change', ids: number[]): void
+  (event: 'select-all', checked: boolean): void
+  (event: 'filter-tag', tag: string): void
+}>()
+
+defineSlots<{
+  'row-actions'?: (scope: { item: TestCase }) => unknown
+}>()
+
+const CHECK_COLUMN_WIDTH = 36
+
+const orderedColumns = computed(() => [
+  ...props.columns.filter((column) => column.pinned),
+  ...props.columns.filter((column) => !column.pinned),
+])
+
+function pinStyle(column: CaseColumnDescriptor, index: number): Record<string, string> | undefined {
+  if (!column.pinned) return undefined
+  let left = CHECK_COLUMN_WIDTH
+  for (let cursor = 0; cursor < index; cursor += 1) {
+    const previous = orderedColumns.value[cursor]
+    if (previous?.pinned) left += previous.width
+  }
+  return {
+    left: `${left}px`,
+    width: `${column.width}px`,
+    minWidth: `${column.width}px`,
+  }
+}
+
+const groups = computed(() => {
+  if (!props.groupBy) return [{ key: '', label: '', rows: props.cases }]
+  const buckets = new Map<string, TestCase[]>()
+  for (const item of props.cases) {
+    const key = groupKey(item)
+    const bucket = buckets.get(key) ?? []
+    bucket.push(item)
+    buckets.set(key, bucket)
+  }
+  return [...buckets.entries()].map(([key, rows]) => ({
+    key,
+    label: groupLabel(key),
+    rows,
+  }))
+})
+
+function groupKey(item: TestCase): string {
+  if (props.groupBy === 'exec_status') return execStatus(item).label
+  if (props.groupBy === 'case_tier') return tierLabel(item.case_tier)
+  if (props.groupBy.startsWith('custom:')) {
+    const value = item.custom_fields?.[props.groupBy.slice(7)]
+    return Array.isArray(value) ? value.join(', ') : String(value ?? '未设置')
+  }
+  const value = (item as unknown as Record<string, unknown>)[props.groupBy]
+  return String(value ?? '未设置')
+}
+
+function groupLabel(key: string): string {
+  if (!props.groupBy) return ''
+  return key || '未设置'
+}
+
+function execStatus(item: TestCase): { label: string; className: string } {
+  const stat = item.exec_stat
+  if (!stat || !stat.last_execution_id) return { label: '未执行', className: 'is-never' }
+  if (stat.flaky_score !== null && stat.flaky_score !== undefined && stat.flaky_score >= 0.3) {
+    return { label: '波动', className: 'is-flaky' }
+  }
+  if (stat.last_pass_flag === true) return { label: '通过', className: 'is-pass' }
+  if (stat.last_pass_flag === false) return { label: '失败', className: 'is-fail' }
+  return { label: stat.last_status || '未判定', className: 'is-never' }
+}
+
+function tierLabel(tier?: string | null): string {
+  if (tier === 'QA_GOLDEN') return '黄金集'
+  if (tier === 'QA_BASELINE') return '基准集'
+  return '开发稿'
+}
+
+function trend(item: TestCase): string[] {
+  return item.exec_stat?.trend ?? []
+}
+
+function passRate(item: TestCase): string {
+  const value = item.exec_stat?.pass_rate_20
+  return value === null || value === undefined ? '—' : `${Math.round(value * 100)}%`
+}
+
+function dateText(value?: string | null): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString()
+}
+
+function cellText(item: TestCase, key: string): string {
+  if (key.startsWith('custom:')) {
+    const value = item.custom_fields?.[key.slice(7)]
+    if (Array.isArray(value)) return value.join(', ')
+    if (typeof value === 'boolean') return value ? '是' : '否'
+    return value === null || value === undefined || value === '' ? '—' : String(value)
+  }
+  switch (key) {
+    case 'code':
+      return item.code
+    case 'name':
+      return item.name
+    case 'case_tier':
+      return tierLabel(item.case_tier)
+    case 'status':
+      return item.status === 'ACTIVE' ? '启用' : item.status === 'DRAFT' ? '草稿' : item.status
+    case 'priority':
+      return item.priority
+    case 'case_type':
+      return item.case_type
+    case 'risk_level':
+      return item.risk_level === 'HIGH' ? '高风险' : '低风险'
+    case 'pass_rate':
+      return passRate(item)
+    case 'fail_streak':
+      return String(item.exec_stat?.fail_streak ?? 0)
+    case 'last_finished_at':
+      return dateText(item.exec_stat?.last_finished_at)
+    case 'owner':
+      return item.owner || '—'
+    case 'updated_at':
+      return dateText(item.updated_at)
+    default:
+      return '—'
+  }
+}
+
+function isSelected(id: number): boolean {
+  return props.selectedIds.includes(id)
+}
+
+function toggleRow(id: number): void {
+  const next = isSelected(id)
+    ? props.selectedIds.filter((item) => item !== id)
+    : [...props.selectedIds, id]
+  emit('select-change', next)
+}
+
+function allChecked(rows: TestCase[]): boolean {
+  if (props.allFilteredSelected) return true
+  return rows.length > 0 && rows.every((row) => isSelected(row.id))
+}
+</script>
+
+<template>
+  <div class="case-table-wrap" :class="`is-${density.toLowerCase()}`">
+    <table class="case-data-table">
+      <thead>
+        <tr>
+          <th class="case-col-check is-check-pinned">
+            <input
+              type="checkbox"
+              :checked="allChecked(cases)"
+              :disabled="selectingAll || !cases.length"
+              :title="allFilteredSelected ? '取消全选' : '全选当前筛选结果'"
+              aria-label="全选当前筛选结果"
+              @change="emit('select-all', ($event.target as HTMLInputElement).checked)"
+            />
+          </th>
+          <th
+            v-for="(column, index) in orderedColumns"
+            :key="column.key"
+            :class="{ 'is-pinned': column.pinned }"
+            :style="pinStyle(column, index)"
+          >
+            {{ column.label }}
+            <span v-if="column.pinned" class="case-pin-mark" aria-hidden="true">📌</span>
+          </th>
+          <th v-if="showActions" class="case-col-actions">操作</th>
+        </tr>
+      </thead>
+      <tbody v-if="loading && !cases.length">
+        <tr v-for="row in skeletonRows" :key="`skeleton-${row}`" class="case-skeleton-row">
+          <td class="case-col-check is-check-pinned"><span class="case-skeleton-bar" /></td>
+          <td
+            v-for="(column, index) in orderedColumns"
+            :key="column.key"
+            :class="{ 'is-pinned': column.pinned }"
+            :style="pinStyle(column, index)"
+          >
+            <span class="case-skeleton-bar" />
+          </td>
+          <td v-if="showActions" class="case-col-actions"><span class="case-skeleton-bar" /></td>
+        </tr>
+      </tbody>
+      <template v-else>
+        <tbody v-for="group in groups" :key="group.key || 'all'">
+          <tr v-if="group.label" class="case-group-row">
+            <td :colspan="orderedColumns.length + (showActions ? 2 : 1)">
+              {{ group.label }} · {{ group.rows.length }} 条
+            </td>
+          </tr>
+          <tr
+            v-for="item in group.rows"
+            :key="item.id"
+            :class="{ 'is-selected': isSelected(item.id) }"
+            @click="emit('open', item)"
+          >
+            <td class="case-col-check is-check-pinned" @click.stop>
+              <input
+                type="checkbox"
+                :checked="isSelected(item.id)"
+                :aria-label="`选择 ${item.code}`"
+                @change="toggleRow(item.id)"
+              />
+            </td>
+            <td
+              v-for="(column, index) in orderedColumns"
+              :key="column.key"
+              :class="{ 'is-pinned': column.pinned }"
+              :style="pinStyle(column, index)"
+            >
+              <template v-if="column.key === 'exec_status'">
+                <span class="case-exec-pill" :class="execStatus(item).className">
+                  {{ execStatus(item).label }}
+                </span>
+                <span v-if="trend(item).length" class="case-trend-dots">
+                  <i
+                    v-for="(point, index) in trend(item)"
+                    :key="index"
+                    :class="point === 'P' ? 'is-pass' : 'is-fail'"
+                  />
+                </span>
+              </template>
+              <template v-else-if="column.key === 'code'">
+                <span class="case-code-mono">{{ item.code }}</span>
+              </template>
+              <template v-else-if="column.key === 'name'">
+                <span class="case-name-text" :title="item.name">{{ item.name }}</span>
+              </template>
+              <template v-else-if="column.key === 'tags'">
+                <span v-if="!(item.tags ?? []).length">—</span>
+                <span v-else class="case-tag-list">
+                  <button
+                    v-for="tag in item.tags ?? []"
+                    :key="tag"
+                    type="button"
+                    class="case-tag-chip"
+                    :title="`按标签「${tag}」筛选`"
+                    @click.stop="emit('filter-tag', tag)"
+                  >
+                    #{{ tag }}
+                  </button>
+                </span>
+              </template>
+              <template v-else-if="column.key === 'case_tier'">
+                <span class="case-pill" :class="item.case_tier === 'QA_GOLDEN' ? 'is-golden' : item.case_tier === 'QA_BASELINE' ? 'is-baseline' : 'is-neutral'">
+                  {{ tierLabel(item.case_tier) }}
+                </span>
+              </template>
+              <template v-else>{{ cellText(item, column.key) }}</template>
+            </td>
+            <td v-if="showActions" class="case-col-actions" @click.stop>
+              <slot name="row-actions" :item="item" />
+            </td>
+          </tr>
+        </tbody>
+      </template>
+    </table>
+    <div v-if="!loading && !cases.length" class="case-workbench-empty">
+      没有符合当前分类、标签或视图条件的用例
+    </div>
+  </div>
+</template>
