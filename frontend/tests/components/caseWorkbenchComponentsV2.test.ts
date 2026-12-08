@@ -238,7 +238,7 @@ describe('ARCH-010 v2 工作台组件', () => {
     const envChip = wrapper.findAll('button').find((button) => button.text().includes('执行环境口径'))
     await envChip!.trigger('click')
     const updated = wrapper.emitted('update')?.at(-1)?.[0] as CaseWorkbenchConfig
-    expect(updated.searchFields).not.toContain('exec_env_id')
+    expect(updated.searchFields).toContain('exec_env_id')
 
     const cardLayout = wrapper.findAll('button').find((button) => button.text().includes('卡片墙'))
     await cardLayout!.trigger('click')

@@ -73,23 +73,37 @@ beforeEach(() => {
 })
 
 describe('ARCH-010 v2 工作台 Store 三条铁律', () => {
-  it('未配置时使用系统默认配置（TABLE + 默认基础列 + 默认搜索栏）', async () => {
+  it('未配置时使用系统默认配置（TABLE + 编号/名称/负责人等列 + 关键词/负责人搜索 + 左侧栏默认关闭）', async () => {
     const store = useCaseWorkbenchStore()
     store.initScope(1, 1)
     await store.loadMeta({ applyDefault: true })
 
     expect(store.effectiveConfig.layout).toBe('TABLE')
     expect(store.effectiveConfig.density).toBe('COMFORTABLE')
+    expect(store.effectiveConfig.groupBy).toBe('')
+    expect(store.effectiveConfig.presetRules).toEqual([])
     expect(store.effectiveConfig.searchFields).toEqual([
       'keyword',
-      'exec_env_id',
-      'exec_status',
+      'owner',
     ])
     expect(store.effectiveConfig.explorer).toEqual({
-      visible: true,
+      visible: false,
       facetField: 'case_tier',
       showTags: true,
     })
+    expect(
+      store.effectiveConfig.columns
+        .filter((column) => column.visible)
+        .map((column) => column.key),
+    ).toEqual([
+      'code',
+      'name',
+      'owner',
+      'priority',
+      'exec_status',
+      'pass_rate',
+      'updated_at',
+    ])
     expect(store.draftDirty).toBe(false)
   })
 

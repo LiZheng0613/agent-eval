@@ -328,7 +328,7 @@ function setAsDefault(): void {
                 @click="emit('select-system')"
               >
                 <span class="case-view-picker-row__name">默认视图（系统）</span>
-                <span class="case-view-picker-row__meta">表格 · 默认基础列 · 默认搜索栏</span>
+                <span class="case-view-picker-row__meta">表格 · 编号/名称/负责人等 · 关键词+负责人</span>
               </button>
             </div>
             <div

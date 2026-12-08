@@ -2117,11 +2117,11 @@ def test_batch_delete_schema_does_not_treat_exec_env_as_filter() -> None:
     assert CaseBatchDeleteRequest(priority="P0").priority == "P0"
 
 
-def test_seed_team_view_uses_custom_facet_prefix() -> None:
-    """P1-04：演示团队视图 facetField 必须带 custom: 前缀。"""
-    from agent_eval.db.seed_demo_support import _WORKBENCH_TEAM_VIEW
+def test_seed_workbench_has_no_factory_custom_fields() -> None:
+    """出厂约定：演示初始化不预制任何自定义字段。"""
+    from agent_eval.db.seed_demo_support import _WORKBENCH_FIELDS
 
-    assert _WORKBENCH_TEAM_VIEW["explorer"]["facetField"] == "custom:business_line"
+    assert _WORKBENCH_FIELDS == ()
 
 
 def test_excel_formula_quote_round_trip_preserves_leading_spaces() -> None:
