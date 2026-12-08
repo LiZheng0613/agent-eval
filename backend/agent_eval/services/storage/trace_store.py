@@ -445,11 +445,32 @@ class TraceFileStore:
         domain_code: str | None = None,
         stage: str | None = None,
     ) -> list[Path]:
-        roots: list[Path] = []
+        project_part = f"p_{int(project_id)}"
+        candidates: list[Path] = [self.root / project_part]
         team = _validate_team(domain_code, stage)
         if team:
-            roots.append(self.root / team[0] / team[1] / f"p_{int(project_id)}")
-        roots.append(self.root / f"p_{int(project_id)}")
+            candidates.append(self.root / team[0] / team[1] / project_part)
+        # AUDIT-061：项目晋升 / 换域后，历史 {domain}/{stage}/p_{id}/ 目录仍是
+        # 本项目轨迹；按项目目录名宽松发现全部团队目录，避免旧目录成为永久孤儿。
+        try:
+            for domain_dir in self.root.iterdir():
+                if not domain_dir.is_dir():
+                    continue
+                for stage_dir in domain_dir.iterdir():
+                    if not stage_dir.is_dir():
+                        continue
+                    candidate = stage_dir / project_part
+                    if candidate.is_dir():
+                        candidates.append(candidate)
+        except OSError:
+            logger.debug("扫描历史 Trace 团队目录失败 project_id=%s", project_id, exc_info=True)
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            roots.append(candidate)
         return roots
 
     def _resolve(

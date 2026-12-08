@@ -541,20 +541,24 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         status: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """支持登记候选、分诊、拒绝与一键转正为测试用例。"""
-        return await guarded(
-            lambda: manage_candidate(
-                client,
-                action=action,
-                candidate_id=candidate_id,
-                payload=payload,
-                status=status,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="候选池操作",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_candidate(
+                    client,
+                    action=action,
+                    candidate_id=candidate_id,
+                    payload=payload,
+                    status=status,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="候选池操作")
 
     @mcp.tool(
         name="manage_capability_and_datasource",
@@ -626,15 +630,19 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         payload: dict[str, Any] | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """查看内置变异样本、运行判分器自检并查看历史检出/误杀率。"""
-        return await guarded(
-            lambda: manage_grader(
-                client,
-                action=action,
-                payload=payload,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="判分器自检操作",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_grader(
+                    client,
+                    action=action,
+                    payload=payload,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="判分器自检操作")

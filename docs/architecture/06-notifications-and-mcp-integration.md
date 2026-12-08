@@ -19,7 +19,7 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 | 表名 | 隔离模型 | 职责 |
 | :--- | :--- | :--- |
-| `notification_preference` | User RLS (`p_user_owned`) | 用户全局开关（`inbox_enabled` 默认开、`websocket_enabled` 默认开、`external_push_enabled` 默认关）与 `quiet_hours` 免打扰时段 |
+| `notification_preference` | User RLS (`p_user_owned`) | 用户全局开关（`inbox_enabled` 默认开、`websocket_enabled` 默认开、`external_push_enabled` 默认关）与 `quiet_hours` 免打扰时段（支持可选 IANA `timezone`，如 `Asia/Shanghai` / `UTC`；非法时区安全回退本地时钟） |
 | `notification_channel` | User RLS (`p_user_owned`) | 用户自建外部通道（`GENERIC_WEBHOOK` 或 SPI 插件），敏感头 / `signing_secret` / `bearer_token` / 含敏感 query 的 URL 统一 Fernet 加密存储为 `*_encrypted`，回显 `***`；创建后不可改 `channel_type` |
 | `notification_subscription` | User RLS (`p_user_owned`) | 个人中心订阅勾选矩阵（`target_kind: INBOX\|WEBSOCKET\|CHANNEL`、`event_type` 精确或通配、`scope_type: ALL_ACCESSIBLE\|DOMAIN\|PROJECT\|OWN_ONLY`、`condition_config`） |
 | `notification_delivery` | User RLS (`p_user_owned`) | 个人收件箱与外部 Outbox 投递表（`PENDING/SENDING/SENT/FAILED/SKIPPED_QUIET/DEAD`）；免打扰仅抑制 WS 与外部通道，`INBOX` 始终落库 |
@@ -33,14 +33,14 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 | :--- | :---: | :--- | :--- |
 | **`APPROVAL`** | 13 | 提交（8）：`approval.case_flow_submitted` / `approval.env_share_requested` / `approval.project_access_requested`（`PROJECT`）；`approval.asset_publish_requested` / `approval.domain_access_requested`（`DOMAIN`，对齐 `can_manage_domain_assets` ∪ 超管）；`approval.asset_promote_requested` / `approval.domain_registration_requested` / `approval.user_registration_requested`（`PLATFORM`）<br>回执（5）：`approval.approved` / `approval.rejected` / `approval.changes_requested` / `approval.expired`（**`USER`**）；`approval.withdrawn`（继承对应提交作用域） | 全部携带 `approval_id` 与 `deep_link: "/approvals?id={id}"`；**`USER` 作用域事件严格限定仅投递 `owner_user_id` 本人**，即使他人订阅 `approval.*` 也零泄露 |
 | **`TASK`** | 3 | `task.completed`, `task.failed`, `task.aborted` | `PROJECT`（`task:read`） |
-| **`QUALITY`** | 1 | `quality.pass_rate_drop` | `PROJECT`（`task:read`） |
+| **`QUALITY`** | 1 | `quality.pass_rate_drop` | `PROJECT`（`task:read`）；发射端不设硬编码阈值，是否投递完全由订阅行 `pass_rate_below` / `min_fail_count` 等条件决定，未显式订阅不套用默认开箱即用策略 |
 | **`ASSET`** | 3 | `prompt.publish_domain`（`PROJECT`）, `asset.domain_created` / `asset.domain_updated`（`DOMAIN`） | `prompt:read` / `domain:asset_write` |
 | **`TELEMETRY`** | 1 | `telemetry.backfill_failed` | `PROJECT`（`execution:read`） |
 | **`PLATFORM`** | 3 | `ops.worker_offline`（`ops:platform:read`）, `admin.user_role_changed` / `admin.security_event`（`audit:read`） | `PLATFORM` |
 
 ### 1.3 WebSocket 实时推送与 `agent_hint` 协议
 
-- **端点**：`WS /api/v1/ws/notifications`（支持 `?since_id=<delivery_id>` 断线补推）；
+- **端点**：`WS /api/v1/ws/notifications`（支持 `?since_id=<delivery_id>` 断线补推；补推前复核 `websocket_enabled` 与免打扰，关闭或免打扰时只发 `ready` 帧含 `unread_count`，不补推打扰帧；生产环境拒绝 `?token=` 明文 JWT，仅接受一次性 `?ticket=` 或标准 Authorization 头）；
 - **双模鉴权**：Web UI 使用 `POST /auth/ws-ticket`（60s 一次性票据）；外部 Agent / 手机端小助手携带 `Authorization: Bearer ae_pat_...`（需含 `notification:read` scope），每 20s 周期复验 fail-closed；
 - **帧协议**：下行 `notification.created`（含 `agent_hint`：`project_id`、`project_code`、`resource_type`、`resource_id`、`metrics`、`suggested_tools`、`suggested_prompt`）、`notification.read`、`notification.read_all`、`pong`；上行 `{"type": "ping"}` 与 `{"type": "ack", "delivery_id": 123}`。
 
@@ -62,8 +62,8 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 ### 2.1 传输架构与安全边界
 
 - **协议端点**：`POST /mcp`（FastMCP `stateless_http=True, json_response=True`，通过 `httpx.ASGITransport` 进程内直调 `/api/v1`，零额外端口、完全复用三层 RBAC / PG `FORCE RLS` / 审计溯源）；
-- **生产强鉴权**：强制使用用户绑定令牌（`PROJECT` / `USER` `ae_pat_*` 或超管专属 `GLOBAL` `ae_adm_*`），每次请求按 **`实时三层权限 ∩ token.scopes`** 裁剪 `tools/list` 并校验执行；浏览器 `Origin` 须在 `CORS_ORIGINS` 白名单内；`MCP_ALLOW_DEV_BYPASS=false`（生产启动强制校验）；
-- **两阶段确认门禁（`mcp/confirm.py`）**：破坏性/不可逆操作（如 `manage_approvals(action="approve")`、`control_task(action="abort")`、删除/清理等）首次调用不带 `confirm_token` 仅返回预览与 120s 一次性 `confirm_token`（Valkey 仅存 `actor + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。
+- **生产强鉴权**：强制使用用户绑定令牌（`PROJECT` / `USER` `ae_pat_*` 或超管专属 `GLOBAL` `ae_adm_*`），每次请求按 **`实时三层权限 ∩ token.scopes`** 同时裁剪 `tools/list` 与 `resources/list`；`tools/call` 对隐藏/无权工具在入口 fail-closed 拒绝，口径与 `tools/list` 100% 一致；所有操作项目内资源的工具均支持可选 `project_id` / `project_code` 单次切换项目；浏览器 `Origin` 须在 `CORS_ORIGINS` 白名单内；`MCP_ALLOW_DEV_BYPASS=false`（生产启动强制校验）；
+- **两阶段确认门禁（`mcp/confirm.py`）**：破坏性/不可逆操作（如 `manage_approvals(action="approve")`、`control_task(action="abort")`、删除/清理等）首次调用不带 `confirm_token` 仅返回预览与 120s 一次性 `confirm_token`（Valkey 仅存 `actor + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。`manage_notifications` 已补齐 `create_channel` / `update_channel` / `delete_channel`，其中 `delete_channel` 同样接入两阶段确认。
 
 ### 2.2 全量 MCP 能力清单（42 Tools / 11 Resources / 6 Prompts）
 

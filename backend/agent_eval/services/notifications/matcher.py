@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -78,11 +78,37 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _quiet_clock(
+    config: dict[str, Any] | None, now: datetime | None
+) -> tuple[datetime, Any | None]:
+    """AUDIT-056：按可选 IANA ``timezone`` 解析用户免打扰时钟。
+
+    非法时区安全回退到进程本地时钟；``now`` 为 naive 时按系统本地时间理解，
+    为 aware 时统一换算到目标时区。
+    """
+    tz_name = str(_as_dict(config).get("timezone") or "").strip()
+    tz = None
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = None
+    if now is None:
+        return (datetime.now(tz) if tz is not None else datetime.now()), tz
+    if tz is None:
+        return now, None
+    aware = now if now.tzinfo is not None else now.astimezone()
+    return aware.astimezone(tz), tz
+
+
 def in_quiet_hours(config: dict[str, Any] | None, *, now: datetime | None = None) -> bool:
     """判断当前时间是否落入免打扰时段。
 
-    支持 ``{"start": "22:00", "end": "08:00"}``（可跨天）与可选的
-    ``{"enabled": false}`` 关闭开关；非法配置按不启用处理。
+    支持 ``{"start": "22:00", "end": "08:00"}``（可跨天）、可选的
+    ``{"enabled": false}`` 关闭开关与 ``{"timezone": "Asia/Shanghai"}``（IANA
+    时区，非法时区回退本地时钟）；非法配置按不启用处理。
     """
     cfg = _as_dict(config)
     if not cfg or cfg.get("enabled") is False:
@@ -96,7 +122,7 @@ def in_quiet_hours(config: dict[str, Any] | None, *, now: datetime | None = None
         end_h, end_m = (int(item) for item in end.split(":", 1))
     except (TypeError, ValueError):
         return False
-    current = now or datetime.now()
+    current, _tz = _quiet_clock(cfg, now)
     minutes = current.hour * 60 + current.minute
     start_min = start_h * 60 + start_m
     end_min = end_h * 60 + end_m
@@ -120,15 +146,20 @@ def quiet_hours_end(config: dict[str, Any] | None, *, now: datetime | None = Non
         end_h, end_m = (int(item) for item in str(cfg.get("end")).strip().split(":", 1))
     except (TypeError, ValueError):
         return None
-    current = now or datetime.now()
+    current, tz = _quiet_clock(cfg, now)
     if end_h == 24 and end_m == 0:
         midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
-        return midnight + timedelta(days=1)
-    if not (0 <= end_h <= 23 and 0 <= end_m <= 59):
+        result = midnight + timedelta(days=1)
+    elif not (0 <= end_h <= 23 and 0 <= end_m <= 59):
         return None
-    end_today = current.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
-    # 跨天窗口（如 22:00→08:00）：当前时刻已过今日结束点则结束点在明日
-    return end_today if end_today > current else end_today + timedelta(days=1)
+    else:
+        end_today = current.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
+        # 跨天窗口（如 22:00→08:00）：当前时刻已过今日结束点则结束点在明日
+        result = end_today if end_today > current else end_today + timedelta(days=1)
+    if tz is not None and now is None:
+        # 调度器按 naive DB 时间落库：带时区计算后折算回系统本地时间。
+        return result.astimezone().replace(tzinfo=None)
+    return result
 
 
 async def _has_platform_permission(db: AsyncSession, user_id: int, permission: str) -> bool:
@@ -326,9 +357,36 @@ async def _default_candidate_ids(
     if scope == "USER":
         return set()
     if scope == "PLATFORM":
-        rows = await db.execute(
-            select(SysUser.id).where(SysUser.status == "ACTIVE").limit(500)
+        # AUDIT-056：不再截断前 500 个活跃账号，改为按事件所需平台权限精准反查：
+        # 内置 SYSTEM_ADMIN + 持有该平台权限的活跃用户（显式订阅用户由调用方并集补齐）。
+        required = str(defn.required_permission or "").strip()
+        conditions = [SysUser.status == "ACTIVE", SysRole.status == "ACTIVE"]
+        if required:
+            conditions.append(
+                or_(
+                    SysRole.code == "SYSTEM_ADMIN",
+                    and_(
+                        SysRole.scope == "PLATFORM",
+                        SysPermission.code == required,
+                    ),
+                )
+            )
+        else:
+            conditions.append(SysRole.code == "SYSTEM_ADMIN")
+        stmt = (
+            select(sys_user_role.c.user_id)
+            .join(SysRole, SysRole.id == sys_user_role.c.role_id)
+            .join(SysUser, SysUser.id == sys_user_role.c.user_id)
         )
+        if required:
+            stmt = stmt.outerjoin(
+                sys_role_permission,
+                sys_role_permission.c.role_id == SysRole.id,
+            ).outerjoin(
+                SysPermission,
+                SysPermission.id == sys_role_permission.c.permission_id,
+            )
+        rows = await db.execute(stmt.where(*conditions).distinct())
         return {int(item) for item in rows.scalars().all()}
     if scope == "DOMAIN":
         if domain_id is None:
@@ -633,6 +691,10 @@ async def match_event(
                     _add_delivery(user_id, "INBOX", None, quiet=quiet)
                 elif kind == "WEBSOCKET" and prefs.websocket_enabled:
                     _add_delivery(user_id, "WEBSOCKET", None, quiet=quiet)
+                continue
+            # AUDIT-057：quality.pass_rate_drop 属于条件型告警，未显式订阅阈值时
+            # 不套用默认开箱即用策略，避免每次任务完成都打扰全部成员。
+            if event.event_type == "quality.pass_rate_drop":
                 continue
             # 无任何显式订阅行：套用默认开箱即用策略。
             if kind == "INBOX" and prefs.inbox_enabled:

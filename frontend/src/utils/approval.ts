@@ -100,11 +100,13 @@ const KIND_LABELS: Record<string, string> = {
   ENV_SHARE_IN_PROJECT: '环境转共享',
   CASE_PROMOTION: '用例晋级',
   CASE_TRANSFER: '用例下发',
-  JOIN_PROJECT: '项目入组',
-  UPGRADE_PROJECT_ROLE: '项目角色升级',
-  JOIN_DOMAIN: '业务域加入',
-  UPGRADE_DOMAIN_ROLE: '业务域角色升级',
-  DOMAIN_REGISTRATION: '新业务域注册',
+  // AUDIT-062：统一 Plan A 口径——DOMAIN 展示为「项目」，PROJECT 展示为「团队」，
+  // 与 OnboardingView、permissions.py 及 a0be27a 保持一致，避免同一抽屉两种叫法。
+  JOIN_PROJECT: '加入团队',
+  UPGRADE_PROJECT_ROLE: '团队角色升级',
+  JOIN_DOMAIN: '加入项目',
+  UPGRADE_DOMAIN_ROLE: '项目角色升级',
+  DOMAIN_REGISTRATION: '新建项目',
   USER_REGISTRATION: '用户注册',
 }
 
@@ -148,8 +150,8 @@ export function approvalCategoryLabel(category?: string | null): string {
 }
 
 export function approvalScopeLabel(scope?: string | null): string {
-  if (scope === 'PROJECT') return '项目'
-  if (scope === 'DOMAIN') return '业务域'
+  if (scope === 'PROJECT') return '团队'
+  if (scope === 'DOMAIN') return '项目'
   if (scope === 'PLATFORM') return '平台'
   return scope || '—'
 }

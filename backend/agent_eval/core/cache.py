@@ -28,8 +28,11 @@ T = TypeVar("T")
 
 _EPOCH_TTL_SECONDS = 30 * 24 * 3600
 _SINGLEFLIGHT_LOCK_MS = 5000
-_SINGLEFLIGHT_WAIT_ROUNDS = 4
-_SINGLEFLIGHT_WAIT_SECONDS = 0.05
+#: AUDIT-061：等待方退避总时长与 5s 锁 TTL 对齐（约 2.9s），避免 200ms 就放弃
+#: 并发回源；最后一轮仍留出锁持有方回填缓存的时间。
+_SINGLEFLIGHT_BACKOFF_SECONDS = (0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.75)
+_SINGLEFLIGHT_WAIT_ROUNDS = len(_SINGLEFLIGHT_BACKOFF_SECONDS)
+_SINGLEFLIGHT_WAIT_SECONDS = _SINGLEFLIGHT_BACKOFF_SECONDS[-1]
 
 
 class ReadCache:
@@ -132,8 +135,8 @@ class ReadCache:
                 self._record(domain, "error")
                 acquired = False
             if not acquired:
-                for _ in range(_SINGLEFLIGHT_WAIT_ROUNDS):
-                    await asyncio.sleep(_SINGLEFLIGHT_WAIT_SECONDS)
+                for delay in _SINGLEFLIGHT_BACKOFF_SECONDS:
+                    await asyncio.sleep(delay)
                     cached = await self.get_json(key, domain=domain)
                     if cached is not None:
                         return cached  # type: ignore[return-value]

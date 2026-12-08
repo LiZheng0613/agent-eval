@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, model_validator
@@ -32,6 +31,7 @@ from agent_eval.core.rbac_hierarchy import (
     is_project_role_grantable,
 )
 from agent_eval.core.schedule_time import normalize_local
+from agent_eval.core.search import keyword_condition
 from agent_eval.core.security import get_current_user
 from agent_eval.db.base import now
 from agent_eval.db.session import get_db
@@ -49,6 +49,7 @@ from agent_eval.schemas.user import UserOptionOut
 from agent_eval.services.maintenance.retention import RetentionPolicy
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
+    complete_pending_join_approvals,
     create_invite,
     invite_out,
     list_domain_members,
@@ -56,6 +57,7 @@ from agent_eval.services.workspaces.onboarding import (
     redeem_invite_code,
     remove_domain_member,
     revoke_invite,
+    revoke_invites_created_by,
     search_member_candidates,
     sync_tokens_after_membership_change,
     upsert_domain_member,
@@ -674,19 +676,46 @@ async def project_user_options(
 ) -> list[UserOptionOut]:
     """项目内任何只读成员均可搜索的轻量用户目录，用于用例 / 口径责任人下拉。
 
-    只返回启用账号的 ``id / username / display_name``，不回显邮箱或手机号；
-    空关键词返回首批启用账号，便于下拉框聚焦时直接展示可选范围。
+    只返回启用账号的 ``id / username / display_name``，不回显邮箱或手机号。
+    AUDIT-042：普通 ``project:read`` 成员只能看到本项目直属成员 + 所属业务域
+    派生成员，杜绝枚举全平台账号（含内置 admin）；具备 ``project:members:manage``
+    的负责人拉新成员时才允许搜索全部活跃非内置管理员账号。
     """
-    await _load_manageable_project(db, project_id, user, "project:read")
+    project = await _load_manageable_project(db, project_id, user, "project:read")
+    actor_perms, _ = await compute_project_permissions(db, user, project)
+    has_manage = is_platform_admin(user) or ("project:members:manage" in actor_perms)
     term = (keyword or "").strip()
-    conditions = [SysUser.status == "ACTIVE"]
-    if term:
-        pattern = f"%{term}%"
-        conditions.append(
-            or_(
-                SysUser.username.ilike(pattern),
-                SysUser.display_name.ilike(pattern),
+    conditions = [
+        SysUser.status == "ACTIVE",
+        SysUser.username_lower != settings.admin_username.strip().lower(),
+    ]
+    keyword_filter = keyword_condition(
+        [SysUser.username, SysUser.display_name], term
+    )
+    if keyword_filter is not None:
+        conditions.append(keyword_filter)
+    if not has_manage:
+        direct_ids = select(ProjectMember.user_id).where(
+            ProjectMember.project_id == project_id
+        )
+        derived_attr = (
+            SysRole.qa_role_id
+            if (project.stage or "").upper() == "QA"
+            else SysRole.dev_role_id
+        )
+        domain_ids = (
+            select(DomainMember.user_id)
+            .join(SysRole, SysRole.id == DomainMember.role_id)
+            .where(
+                DomainMember.domain_id == project.domain_id,
+                SysRole.status == "ACTIVE",
+                SysRole.scope == "DOMAIN",
+                # 仅返回当前阶段确实派生到该项目的业务域成员。
+                derived_attr.isnot(None),
             )
+        )
+        conditions.append(
+            or_(SysUser.id.in_(direct_ids), SysUser.id.in_(domain_ids))
         )
     rows = (
         await db.execute(
@@ -738,7 +767,20 @@ async def add_member(
         resource_id=member.user_id,
         detail={"role": role.code},
     )
+    # AUDIT-060：管理员直加成员时同事务完结该用户对该项目的在途 JOIN_PROJECT 审批单。
+    completed_approvals = await complete_pending_join_approvals(
+        db,
+        project_id=project_id,
+        user_id=int(payload.user_id),
+        reviewer=user,
+    )
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, user)
     await read_cache.bump_epoch("u", payload.user_id)
     await read_cache.bump_epoch("p", project_id)
     await read_cache.bump_epoch("overview", "global")
@@ -788,6 +830,13 @@ async def update_member(
             .values(token_version=SysUser.token_version + 1)
         )
         await sync_tokens_after_membership_change(db, member.user_id, reason="project_member_downgraded")
+        # AUDIT-044：成员降权后，其在该项目历史签发的邀请码立即失效。
+        await revoke_invites_created_by(
+            db,
+            user_id=int(member.user_id),
+            project_id=project_id,
+            reason="project_member_downgraded",
+        )
     write_audit(
         db,
         project_id=project_id,
@@ -837,6 +886,13 @@ async def delete_member(
     )
     await db.delete(member)
     await db.flush()
+    # AUDIT-044：成员被移出项目后，其在该项目历史签发的邀请码立即失效。
+    await revoke_invites_created_by(
+        db,
+        user_id=int(member.user_id),
+        project_id=project_id,
+        reason="project_member_removed",
+    )
     await sync_tokens_after_membership_change(db, member.user_id, reason="project_member_removed")
     await db.execute(
         SysUser.__table__.update()
@@ -979,34 +1035,6 @@ class InviteCreate(BaseModel):
 
 class InviteRedeem(BaseModel):
     code: str = Field(min_length=4, max_length=32)
-
-
-class JoinRequestCreate(BaseModel):
-    target_type: Literal["PROJECT", "DOMAIN"]
-    requested_role_id: int
-    project_id: int | None = None
-    domain_id: int | None = None
-    domain_ids: list[int] | None = None
-    reason: str | None = Field(default=None, max_length=1000)
-
-
-class JoinRequestReview(BaseModel):
-    action: Literal["approve", "reject"]
-    approved_role_id: int | None = None
-    comment: str | None = Field(default=None, max_length=1000)
-
-
-class DomainRegistrationCreate(BaseModel):
-    domain_code: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,62}$")
-    domain_name: str = Field(min_length=1, max_length=128)
-    description: str | None = None
-    stages: list[Literal["DEV", "QA"]] = Field(default_factory=lambda: ["DEV", "QA"])
-    reason: str | None = Field(default=None, max_length=1000)
-
-
-class DomainRegistrationReview(BaseModel):
-    action: Literal["approve", "reject"]
-    comment: str | None = Field(default=None, max_length=1000)
 
 
 async def _load_domain(db: AsyncSession, domain_id: int) -> AgentDomain:

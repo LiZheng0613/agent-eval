@@ -1877,6 +1877,12 @@ async def update_role(
         if status == "DISABLED":
             affected = await _bump_token_version_for_role_users(db, role.id)
             await _sync_tokens_for_users(db, affected, reason="role_disabled")
+            # AUDIT-044：角色禁用后，指向该角色的邀请码不得继续兑换。
+            from agent_eval.services.workspaces.onboarding import (
+                revoke_invites_for_role,
+            )
+
+            await revoke_invites_for_role(db, role_id=int(role.id), reason="role_disabled")
     add_audit(
         db,
         actor=actor,

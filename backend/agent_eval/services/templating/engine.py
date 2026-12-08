@@ -82,8 +82,31 @@ def _check_binop_operands(operator: str, left: Any, right: Any) -> None:
         raise _TemplateBudgetError(f"模板乘法倍数超过安全上限 ({MAX_MULTIPLIER})")
 
 
+def _counted_iter_call(iter_node: Any) -> jinja2.nodes.Call:
+    """AUDIT-053：构造 ``environment.counted_iter(<iterable>)`` 表达式节点。
+
+    Jinja 生成代码的作用域内始终存在 ``environment`` 形参（本项目自定义
+    ``call_binop`` 已依赖该约定），可直接用 Name 引用，不会污染模板变量。
+    """
+    return jinja2.nodes.Call(
+        jinja2.nodes.EnvironmentAttribute("counted_iter"),
+        [iter_node],
+        [],
+        None,
+        None,
+    )
+
+
 class _BudgetedCodeGen(jinja2.compiler.CodeGenerator):
     """乘法 / 幂运算一律经 environment.call_binop 执行（禁用编译期常量折叠）。"""
+
+    def visit_For(self, node: jinja2.nodes.For, frame: Any) -> None:
+        original = node.iter
+        node.iter = _counted_iter_call(original)
+        try:
+            super().visit_For(node, frame)
+        finally:
+            node.iter = original
 
     def _guarded_binop(self, node: Any, frame: Any, op: str) -> None:
         self.write(f"environment.call_binop(context, {op!r}, ")
@@ -127,8 +150,41 @@ def _guarded_binexpr_as_const(self: jinja2.nodes.BinExpr, eval_ctx: jinja2.nodes
 jinja2.nodes.BinExpr.as_const = _guarded_binexpr_as_const  # type: ignore[method-assign]
 
 
+class _BudgetedIterable:
+    """通用 ``{% for %}`` 迭代器：逐项消耗预算，并保留 ``len()`` 供 Jinja 使用。
+
+    返回可迭代对象而不是生成器，确保 ``iter(iterable)`` 的 ``TypeError`` 在
+    ``counted_iter`` 调用点同步抛出（与 Jinja 原生行为一致）；同时实现
+    ``__len__``，让 ``loop.length`` / ``loop.revindex`` 对列表 / 元组 / 字典
+    等 Sized 对象保持正确。
+    """
+
+    __slots__ = ("_iterable", "_iterator")
+
+    def __init__(self, iterable: Any, iterator: Any) -> None:
+        self._iterable = iterable
+        self._iterator = iterator
+
+    def __iter__(self) -> _BudgetedIterable:
+        return self
+
+    def __next__(self) -> Any:
+        item = next(self._iterator)
+        budget = _loop_budget.get()
+        if budget is not None:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _TemplateBudgetError(
+                    f"模板循环总步数超过安全上限 ({MAX_RENDER_LOOP_STEPS})"
+                )
+        return item
+
+    def __len__(self) -> int:
+        return len(self._iterable)
+
+
 class _BudgetedSandbox(SandboxedEnvironment):
-    """带资源预算的沙箱：拦截超长乘法 / 大幂运算。"""
+    """带资源预算的沙箱：拦截超长乘法 / 大幂运算 / 输出与循环膨胀。"""
 
     code_generator_class = _BudgetedCodeGen
 
@@ -136,27 +192,36 @@ class _BudgetedSandbox(SandboxedEnvironment):
         _check_binop_operands(operator, left, right)
         return super().call_binop(context, operator, left, right)
 
+    def counted_iter(self, iterable: Any) -> _BudgetedIterable:
+        """通用 ``{% for %}`` 迭代预算：不再只依赖 ``range()`` 限制。"""
+        # 非可迭代对象必须在这里同步抛 TypeError；生成器函数会把异常延迟到
+        # 迭代阶段，``return iterable`` 只会变成一次静默的 StopIteration。
+        return _BudgetedIterable(iterable, iter(iterable))
 
-def _counted_range(r: range):
-    """带全局步数计数的 range 迭代器：嵌套循环累计超过上限立即中止。
-
-    预算用可变持有对象共享（Python 3.14 起生成器拥有独立上下文，直接 set 不会跨生成器传递）。
-    """
-    budget = _loop_budget.get()
-    for item in r:
-        if budget is not None:
-            budget[0] -= 1
-            if budget[0] < 0:
-                raise _TemplateBudgetError(f"模板循环总步数超过安全上限 ({MAX_RENDER_LOOP_STEPS})")
-        yield item
+    def concat(self, seq: Any) -> str:
+        """AUDIT-053：边迭代边累计输出长度，超限立即中断，不等全量拼接完成。"""
+        parts: list[str] = []
+        total = 0
+        for item in seq:
+            text = str(item)
+            total += len(text)
+            if total > MAX_RENDER_OUTPUT_CHARS:
+                raise _TemplateBudgetError(
+                    f"模板渲染输出超过上限 {MAX_RENDER_OUTPUT_CHARS} 字符"
+                )
+            parts.append(text)
+        return "".join(parts)
 
 
 def _safe_range(*args: Any) -> Any:
-    """限制模板内 range 上界，防止恶意大循环阻塞异步事件循环。"""
+    """限制模板内 range 上界，防止单次 range 预分配超大序列。
+
+    嵌套 / 通用循环的累计步数由 ``_BudgetedSandbox.counted_iter`` 统一计数。
+    """
     r = range(*args)
     if len(r) > _MAX_SAFE_RANGE:
         raise ValueError(f"模板 range 迭代次数超过安全上限 ({_MAX_SAFE_RANGE})")
-    return _counted_range(r)
+    return r
 
 
 def _build_env() -> SandboxedEnvironment:

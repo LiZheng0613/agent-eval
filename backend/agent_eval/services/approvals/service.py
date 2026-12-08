@@ -45,6 +45,7 @@ from agent_eval.core.project_scope import (
     compute_domain_permissions,
     compute_project_permissions,
 )
+from agent_eval.core.search import keyword_condition
 from agent_eval.db.base import now
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
@@ -753,14 +754,17 @@ class ApprovalService:
                     )
                 )
             if keyword:
-                like = f"%{keyword.strip()}%"
-                conditions.append(
-                    or_(
-                        ApprovalRequest.title.ilike(like),
-                        ApprovalRequest.resource_code.ilike(like),
-                        ApprovalRequest.requested_by_name.ilike(like),
-                    )
+                # AUDIT-042：复用统一关键词条件，转义 % / _ 通配符，防止全表匹配。
+                keyword_filter = keyword_condition(
+                    [
+                        ApprovalRequest.title,
+                        ApprovalRequest.resource_code,
+                        ApprovalRequest.requested_by_name,
+                    ],
+                    keyword,
                 )
+                if keyword_filter is not None:
+                    conditions.append(keyword_filter)
             total = int(
                 (
                     await session.execute(
@@ -1153,7 +1157,19 @@ class ApprovalService:
                 raise ValidationError("仅用例流转审批单附带执行证据")
             if not await self._can_view(session, row, user):
                 raise ForbiddenError("无权查看该审批单")
-        project_id = int(row.target_project_id or row.source_project_id or 0)
+            # AUDIT-060：DEV 提单人只在源项目具备 case:read，审批人只在目标项目具备
+            # case:read；按操作者实际可读的项目选择校验上下文，而不是固定目标项目。
+            project_id = 0
+            for candidate in (row.source_project_id, row.target_project_id):
+                if candidate is None:
+                    continue
+                if await case_flow_service._can_read_project_cases(
+                    session, user, int(candidate)
+                ):
+                    project_id = int(candidate)
+                    break
+            if not project_id:
+                raise ForbiddenError("缺少源项目或目标项目的 case:read 权限")
         trace = await case_flow_service.get_promotion_evidence_trace(
             int(row.id), project_id=project_id, operator=user
         )
@@ -1530,6 +1546,8 @@ class ApprovalService:
                 "resource_type": row.resource_type,
                 "resource_id": row.resource_id,
                 "overwrite_existing": bool(detail.get("overwrite_existing")),
+                # AUDIT-060：重提必须保留变更说明，不能把原 changelog 丢掉。
+                "changelog": detail.get("changelog"),
             }
         elif kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value:
             payload = {
@@ -1677,7 +1695,12 @@ class ApprovalService:
                 "approval.resubmitted",
                 detail={"kind": row.kind, "approval_id": int(row.id), "comment": comment},
             )
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                # AUDIT-060：并发重提撞唯一键时返回 409，而不是 500。
+                await session.rollback()
+                raise ConflictError("审批单已被并发修改，请刷新后重试") from exc
             await session.refresh(row)
             await self._notify_submitted(row, user)
             return await self._serialize(session, row, user, include_detail=True)

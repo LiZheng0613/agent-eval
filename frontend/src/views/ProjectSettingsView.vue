@@ -3,7 +3,7 @@
  * 项目设置（ARCH-001 §10）：成员列表区分「直属成员」与「域继承主管」；远程搜索加人 + 行内角色切换；
  * 「入组与升级审批」与「邀请码」子 Tab；令牌区适配 project:tokens:self 与 project:tokens:manage。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { workspaceApi } from '../api'
 import { ApiError } from '../api/client'
 import { candidateLabel, onboardingApi } from '../api/onboarding'
@@ -37,6 +37,20 @@ const loading = ref(false)
 const saving = ref(false)
 const issuedToken = ref('')
 const issuedInvite = ref<InviteItem | null>(null)
+
+// AUDIT-059：签发明文只应短暂驻留内存，提供「我已保存」入口并在卸载时强制清空。
+function clearIssuedToken(): void {
+  issuedToken.value = ''
+}
+
+function clearIssuedInvite(): void {
+  issuedInvite.value = null
+}
+
+onBeforeUnmount(() => {
+  issuedToken.value = ''
+  issuedInvite.value = null
+})
 
 // 交互忙碌态：防止重复提交，并让按钮/行内操作有明确反馈
 const addingMemberId = ref<number | null>(null)
@@ -696,6 +710,7 @@ onMounted(load)
         <span class="shrink-0 font-medium">邀请码（仅展示一次）：</span>
         <code class="min-w-0 flex-1 break-all font-mono text-[12px]">{{ issuedInvite.code }}</code>
         <button type="button" class="btn btn-xs shrink-0" @click="copyValue(issuedInvite.code, '邀请码')">复制</button>
+        <button type="button" class="btn btn-xs shrink-0" @click="clearIssuedInvite">我已保存，清除明文</button>
       </div>
 
       <div class="mt-4 overflow-x-auto">
@@ -826,6 +841,7 @@ onMounted(load)
             <span class="shrink-0 font-medium">明文令牌仅显示一次：</span>
             <code class="min-w-0 flex-1 break-all font-mono">{{ issuedToken }}</code>
             <button type="button" class="btn btn-xs shrink-0" @click="copyValue(issuedToken, '令牌')">复制</button>
+            <button type="button" class="btn btn-xs shrink-0" @click="clearIssuedToken">我已保存，清除明文</button>
           </div>
         </div>
       </div>

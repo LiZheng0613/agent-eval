@@ -29,7 +29,7 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | **`DomainMember`** | `domain_member` | **项目成员** | `UNIQUE(domain_id, user_id)`；绑定 `scope='DOMAIN'` 项目角色，支持一主多项目，按 `DEV`/`QA` 自动继承团队权限并治理项目共享资产 |
 | **`Project`** | `project` | **团队** | `domain_id` FK(`RESTRICT`)、`code` 唯一、`stage`（`DEV`\|`QA` 创建后不可改）、**`UNIQUE(domain_id, stage)`**（严格保障 `1 项目 = 1 DEV 团队 + 1 QA 团队`）；含 `max_concurrency` 与三类留存天数（默认 DEV 14/30/30 天，QA 180/180/180 天） |
 | **`ProjectMember`** | `project_member` | **团队成员** | `UNIQUE(project_id, user_id)`；绑定 `scope='PROJECT'` 团队角色，决定单团队内直属业务权限 |
-| **`ProjectInvite`** | `project_invite` | **团队/项目邀请码** | 仅存 SHA-256 `code_hash` 与前缀；支持团队/项目邀请码，`SELECT ... FOR UPDATE` 原子核销防超发 |
+| **`ProjectInvite`** | `project_invite` | **团队/项目邀请码** | 仅存 SHA-256 `code_hash` 与前缀；支持团队/项目邀请码，`SELECT ... FOR UPDATE` 原子核销防超发。签发者被移出团队/项目、降级或角色被禁用时，同事务吊销其签发的未失效邀请码；核销时再次复核签发者仍活跃且仍具备授予该角色的权限 |
 | **`ApprovalRequest`** | `approval_request` | **审批单** | 全平台唯一审批事实表（详见 [`02-unified-approval-and-asset-governance.md`](02-unified-approval-and-asset-governance.md)） |
 | **`SysApiToken`** | `sys_api_token` | **API / MCP 令牌** | 用户绑定型三类 API/MCP 令牌（`PROJECT` 团队级 / `USER` 个人多团队 / `GLOBAL` 超管全局），仅存 SHA-256 哈希，明文签发仅展示一次 |
 
@@ -141,7 +141,7 @@ flowchart LR
    - `core/event_bus.py` 内存分发强制校验 `event.get("project_id") == allowed_project`（通知帧按 `user_id` 定向分发），阻断跨租户串流。
 2. **字段级密钥与 PII 隔离**：
    - **L2 资产密钥**：通过 `can_reveal_asset_secret(user, asset, perm)` 严控——`PLATFORM`（平台共享）密钥仅 `SYSTEM_ADMIN` 可解密；`DOMAIN`（项目共享）密钥仅 `SYSTEM_ADMIN` 与持本项目 `domain:asset_write` 且持 `perm` 者可解密；`STAGE`（仅本团队）按团队写/密钥权控制；
-   - **个人环境密钥**：`PERSONAL`（仅个人）环境明文密钥与证书仅 `owner_user_id == user.id` 或 `SYSTEM_ADMIN` 可读；
+   - **个人环境密钥**：`PERSONAL`（仅个人）环境明文密钥与证书仅 `owner_user_id == user.id` 或 `SYSTEM_ADMIN` 可读；DEV 阶段将 `PERSONAL` 翻转为 `SHARED` 仅允许环境归属人、平台管理员或具备 `env:manage_shared` / `project:manage` 的成员，且同事务自动完结在途 `ENV_SHARE_IN_PROJECT` 审批单；
    - **日志/Trace/快照脱敏**：密码、API Key、Bearer Token、Basic Auth、mTLS 私钥、敏感环境变量在入库、缓存、Trace 落盘、通知载荷与审计中统一脱敏或 Fernet 加密存储；
    - **平台运维接口**：`/ops/*` 使用 `require_platform_permission()`，严禁通过 `X-Project-Id` 团队权限穿透，PAT 恒拒绝；
    - **审计日志边界**：团队态审计仅返回当前团队及同项目共享事件，绝不混入平台全局日志；`PLATFORM_AUDITOR` 仅凭平台 `audit:read` 访问平台级审计。
@@ -159,7 +159,7 @@ flowchart LR
 - `APPROVAL`：无邀请码时初始 `PENDING`，同事务自动生成 `USER_REGISTRATION` 审批单（详见文档 02）；携带有效邀请码则直接激活并原子入组；
 - `INVITE_ONLY`：必须提供有效团队/项目邀请码，单事务原子完成注册与入组；
 - `DISABLED`：关闭自助注册，仅管理员建号。
-- **防护**：`POST /auth/register` 施加 IP 固定窗口限流（默认 10 次/小时）；`POST /auth/login` 施加 IP + 用户名限频防密码喷洒；严格忽略客户端传入的 `role_ids` / `status` / `is_admin`；密码须 ≥8 字符且 UTF-8 ≤72 字节（bcrypt 异步哈希）。
+- **防护**：`POST /auth/register` 施加 IP 固定窗口限流（默认 10 次/小时）；`POST /auth/login` 施加 IP + 用户名限频防密码喷洒；严格忽略客户端传入的 `role_ids` / `status` / `is_admin`；密码须 ≥8 字符且 UTF-8 ≤72 字节（bcrypt 异步哈希）；**密码首尾不得包含空白字符**（后端校验直接 422，前端注册表单同步提示，登录按原文比对，避免注册成功但再次登录失败）。
 
 ### 4.2 团队与项目中心（`/onboarding`）与项目总览（`/domains`）
 

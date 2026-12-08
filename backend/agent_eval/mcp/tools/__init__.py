@@ -153,6 +153,8 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "manage_grader": "grader:run",
     "manage_telemetry_provider": "environment:write",
     "manage_notifications": "notification:subscribe_self",
+    # AUDIT-055：只读通知工具同样按 notification:read 裁剪，与 tools/call 保持一致。
+    "list_notifications": "notification:read",
     "manage_ops_workers": "ops:workers:drain",
     "manage_access_and_audit": "audit:read",
     "manage_maintenance": "maintenance:read",
@@ -199,6 +201,38 @@ def _scope_allows(scopes: frozenset[str], permission: str) -> bool:
     return any(
         scope.endswith(":*") and permission.startswith(scope[:-1]) for scope in scopes
     )
+
+
+_RESOURCE_REQUIREMENTS: dict[str, str | None] = {
+    "my_projects": None,
+    "my_inbox": "notification:read",
+    "dashboard_overview": "dashboard:read",
+    "environments": "environment:read",
+    "models": "model:read",
+    "prompts": "prompt:read",
+    "calibers": "caliber:read",
+    "capabilities": "capability:read",
+    "case_detail": "case:read",
+    "task_progress": "task:read",
+    "execution_trace": "execution:read",
+}
+
+
+def filter_resources_for_token(resources: list[Any]) -> list[Any]:
+    """AUDIT-055：``resources/list`` 按当前 PAT scopes 裁剪，避免隐藏资源仍可枚举。"""
+    scope_type = (mcp_token_scope_type_var.get() or "").upper()
+    if scope_type == "":
+        return resources
+    scopes = mcp_scopes_var.get()
+    if scopes is None:
+        return resources
+    result: list[Any] = []
+    for resource in resources:
+        name = str(getattr(resource, "name", "") or "")
+        required = _RESOURCE_REQUIREMENTS.get(name)
+        if required is None or _scope_allows(scopes, required):
+            result.append(resource)
+    return result
 
 
 def filter_tools_for_token(tools: list[Any]) -> list[Any]:

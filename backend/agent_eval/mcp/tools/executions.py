@@ -601,20 +601,24 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         offset: int = 0,
         max_bytes: int = 16384,
         mask_secrets: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """默认掩码敏感头，UTF-8 安全截断并标注 truncated。"""
-        return await guarded(
-            lambda: raw_excerpt(
-                client,
-                execution_id=execution_id,
-                turn_index=turn_index,
-                section=section,
-                offset=offset,
-                max_bytes=max_bytes,
-                mask_secrets=mask_secrets,
-            ),
-            summary="读取原始报文",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await raw_excerpt(
+                    client,
+                    execution_id=execution_id,
+                    turn_index=turn_index,
+                    section=section,
+                    offset=offset,
+                    max_bytes=max_bytes,
+                    mask_secrets=mask_secrets,
+                )
+
+        return await guarded(_run, summary="读取原始报文")
 
     @mcp.tool(
         name="annotate_execution", title="标注或清除失败根因", annotations=_ANNOTATE
@@ -627,18 +631,22 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         | None = None,
         manual_root_cause: str | None = None,
         manual_note: str | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """登记问题归属/根因/说明，三项全空清除标注。"""
-        return await guarded(
-            lambda: annotate_execution(
-                client,
-                execution_id=execution_id,
-                manual_issue_type=manual_issue_type,
-                manual_root_cause=manual_root_cause,
-                manual_note=manual_note,
-            ),
-            summary="标注执行结果",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await annotate_execution(
+                    client,
+                    execution_id=execution_id,
+                    manual_issue_type=manual_issue_type,
+                    manual_root_cause=manual_root_cause,
+                    manual_note=manual_note,
+                )
+
+        return await guarded(_run, summary="标注执行结果")
 
     @mcp.tool(name="export_results", title="导出任务或用例执行报表", annotations=_EXPORT)
     async def export_results_tool(
@@ -651,23 +659,27 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         verdict: str | None = None,
         include: str | None = None,
         max_bytes: int = 16384,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """jsonl 直接返回截断内容；xlsx 返回 60 秒可直点下载链接。"""
-        return await guarded(
-            lambda: export_results(
-                client,
-                target=target,
-                target_id=target_id,
-                format=format,
-                latest_per_case=latest_per_case,
-                include_raw=include_raw,
-                compress=compress,
-                verdict=verdict,
-                include=include,
-                max_bytes=max_bytes,
-            ),
-            summary="导出报表",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await export_results(
+                    client,
+                    target=target,
+                    target_id=target_id,
+                    format=format,
+                    latest_per_case=latest_per_case,
+                    include_raw=include_raw,
+                    compress=compress,
+                    verdict=verdict,
+                    include=include,
+                    max_bytes=max_bytes,
+                )
+
+        return await guarded(_run, summary="导出报表")
 
     @mcp.tool(
         name="get_task_failure_summary",
@@ -677,16 +689,20 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     async def get_task_failure_summary_tool(
         task_id: int,
         latest_per_case: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """只返回状态/根因计数与 Top 失败用例，不加载 Trace 原文。"""
-        return await guarded(
-            lambda: task_failure_summary(
-                client,
-                task_id=task_id,
-                latest_per_case=latest_per_case,
-            ),
-            summary="获取批次失败聚合",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await task_failure_summary(
+                    client,
+                    task_id=task_id,
+                    latest_per_case=latest_per_case,
+                )
+
+        return await guarded(_run, summary="获取批次失败聚合")
 
     @mcp.tool(
         name="get_task_export_info",
@@ -700,17 +716,21 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         verdict: str | None = None,
         include: str | None = None,
         latest_per_case: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """返回带 verdict/include/compress 的 60 秒下载链接，不拉取正文。"""
-        return await guarded(
-            lambda: task_export_info(
-                client,
-                task_id=task_id,
-                format=format,
-                compress=compress,
-                verdict=verdict,
-                include=include,
-                latest_per_case=latest_per_case,
-            ),
-            summary="获取导出下载信息",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await task_export_info(
+                    client,
+                    task_id=task_id,
+                    format=format,
+                    compress=compress,
+                    verdict=verdict,
+                    include=include,
+                    latest_per_case=latest_per_case,
+                )
+
+        return await guarded(_run, summary="获取导出下载信息")

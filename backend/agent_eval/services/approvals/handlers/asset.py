@@ -360,25 +360,5 @@ class AssetHandler(ApprovalHandler):
         )
         return int(target.id) if target is not None else None
 
-    @staticmethod
-    def _apply_patch(asset: Any, spec: Any, patch: dict[str, Any]) -> None:
-        from agent_eval.core.crypto import encrypt_value
-
-        if _is_model_spec(spec):
-            for field in ("api_key", "serve_password"):
-                raw = patch.get(field)
-                if raw:
-                    setattr(asset, f"{field}_encrypted", encrypt_value(str(raw)))
-                    if hasattr(asset, "is_active"):
-                        asset.is_active = True
-        if spec.resource == "telemetry_provider" and isinstance(
-            patch.get("auth_config"), dict
-        ):
-            from agent_eval.services.asset_collaboration import _encrypt_auth_tree
-
-            asset.auth_config = _encrypt_auth_tree(patch["auth_config"])
-            if hasattr(asset, "is_active"):
-                asset.is_active = True
-
 
 __all__ = ["AssetHandler"]

@@ -564,18 +564,22 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         from_version: int | None = None,
         to_version: int | None = None,
         include_snapshot: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """传两版本号时返回字段级 Diff，否则返回修改记录。"""
-        return await guarded(
-            lambda: case_revisions(
-                client,
-                case_id=case_id,
-                from_version=from_version,
-                to_version=to_version,
-                include_snapshot=include_snapshot,
-            ),
-            summary="获取用例版本历史",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await case_revisions(
+                    client,
+                    case_id=case_id,
+                    from_version=from_version,
+                    to_version=to_version,
+                    include_snapshot=include_snapshot,
+                )
+
+        return await guarded(_run, summary="获取用例版本历史")
 
     @mcp.tool(
         name="get_case_trend_and_compare",
@@ -590,21 +594,25 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         status: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """覆盖近 20 次趋势、分页执行历史与任意两次 Run 对比。"""
-        return await guarded(
-            lambda: case_trend_and_compare(
-                client,
-                mode=mode,
-                case_id=case_id,
-                run_a=run_a,
-                run_b=run_b,
-                status=status,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="获取用例趋势/对比",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await case_trend_and_compare(
+                    client,
+                    mode=mode,
+                    case_id=case_id,
+                    run_a=run_a,
+                    run_b=run_b,
+                    status=status,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="获取用例趋势/对比")
 
     @mcp.tool(
         name="debug_case_sandbox",
@@ -617,19 +625,23 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         case_snapshot_override: dict[str, Any] | None = None,
         draft: bool = True,
         enable_self_check: bool = False,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """支持覆盖字段试跑；默认 draft=True（SANDBOX）不污染统计。"""
-        return await guarded(
-            lambda: debug_case_sandbox(
-                client,
-                case_id=case_id,
-                environment_id=environment_id,
-                case_snapshot_override=case_snapshot_override,
-                draft=draft,
-                enable_self_check=enable_self_check,
-            ),
-            summary="用例试跑",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await debug_case_sandbox(
+                    client,
+                    case_id=case_id,
+                    environment_id=environment_id,
+                    case_snapshot_override=case_snapshot_override,
+                    draft=draft,
+                    enable_self_check=enable_self_check,
+                )
+
+        return await guarded(_run, summary="用例试跑")
 
     @mcp.tool(
         name="import_or_export_cases",
@@ -647,16 +659,20 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         cases_payload: dict[str, Any] | list[Any] | None = None,
         dry_run: bool = False,
         on_conflict: Literal["upsert", "skip", "error"] = "upsert",
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """支持导出 Excel 数据与预演/正式批量导入。"""
-        return await guarded(
-            lambda: import_or_export_cases(
-                client,
-                action=action,
-                filters=filters,
-                cases_payload=cases_payload,
-                dry_run=dry_run,
-                on_conflict=on_conflict,
-            ),
-            summary="用例导入导出",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await import_or_export_cases(
+                    client,
+                    action=action,
+                    filters=filters,
+                    cases_payload=cases_payload,
+                    dry_run=dry_run,
+                    on_conflict=on_conflict,
+                )
+
+        return await guarded(_run, summary="用例导入导出")

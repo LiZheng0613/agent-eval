@@ -416,20 +416,24 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         include_runs: bool = False,
         page: int = 1,
         page_size: int = 20,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """返回任务状态、chain_status、进度与通过率。"""
-        return await guarded(
-            lambda: list_tasks(
-                client,
-                status=status,
-                schedule_type=schedule_type,
-                keyword=keyword,
-                include_runs=include_runs,
-                page=page,
-                page_size=page_size,
-            ),
-            summary="获取任务列表",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await list_tasks(
+                    client,
+                    status=status,
+                    schedule_type=schedule_type,
+                    keyword=keyword,
+                    include_runs=include_runs,
+                    page=page,
+                    page_size=page_size,
+                )
+
+        return await guarded(_run, summary="获取任务列表")
 
     @mcp.tool(
         name="create_task", title="创建批量任务或定时计划", annotations=_WRITE
@@ -609,11 +613,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         task_id: int,
         target: Literal["schedule", "runtime_config"],
         payload: dict[str, Any],
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """动态调整运行中任务的并发/QPS/重试策略/自检开关或修改周期计划。"""
-        return await guarded(
-            lambda: update_task_config(
-                client, task_id=task_id, target=target, payload=payload
-            ),
-            summary="调整任务配置",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await update_task_config(
+                    client, task_id=task_id, target=target, payload=payload
+                )
+
+        return await guarded(_run, summary="调整任务配置")

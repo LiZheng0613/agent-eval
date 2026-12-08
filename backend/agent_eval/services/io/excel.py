@@ -8,6 +8,7 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -77,6 +78,20 @@ BOOL_FIELDS = {"fail_fast"}
 INT_FIELDS = {"max_turns", "simulator_template_version", "judge_template_version"}
 FLOAT_FIELDS = {"pass_threshold"}
 MAX_CELL_LENGTH = 32000
+#: 单次用例导出行数上限（AUDIT-048）：防止大项目一次性构建导致 OOM。
+MAX_CASE_EXPORT_ROWS = 10000
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _strip_formula_quote(value: str) -> str:
+    """AUDIT-045：导入时仅剥离导出为防公式注入而加的 ``'`` 前缀。
+
+    只在 ``'`` 后紧跟 ``= + - @ \\t \\r`` 时剥离；``普通'引号`` 等真实内容
+    中的单引号必须原样保留，保证「导出 → 再导入」往返一致。
+    """
+    if len(value) >= 2 and value[0] == "'" and value[1] in _FORMULA_PREFIXES:
+        return value[1:]
+    return value
 
 
 def _safe_excel_value(value: Any) -> Any:
@@ -96,6 +111,8 @@ def _safe_excel_value(value: Any) -> Any:
 
 
 def _parse_cell(key: str, value: Any) -> Any:
+    if isinstance(value, str):
+        value = _strip_formula_quote(value)
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     if key in JSON_FIELDS:
@@ -221,26 +238,40 @@ def parse_excel(content: bytes) -> list[dict[str, Any]]:
 
 
 def export_cases_xlsx(cases: list[dict[str, Any]]) -> bytes:
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "测试用例"
+    """AUDIT-048：write-only 流式导出，避免大项目把所有单元格驻留内存。
+
+    导出入口先做行数上限校验；超限返回明确 ``ValidationError``，提示增加筛选条件。
+    """
+    if len(cases) > MAX_CASE_EXPORT_ROWS:
+        raise ValidationError(
+            f"导出用例数 {len(cases)} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
+            "请增加筛选条件后分批导出"
+        )
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet("测试用例")
     header_fill = PatternFill("solid", fgColor="1F2937")
     header_font = Font(color="FFFFFF", bold=True)
+    header_alignment = Alignment(horizontal="center", vertical="center")
 
+    header_row: list[Any] = []
     for column_index, (_key, label) in enumerate(EXCEL_COLUMNS, start=1):
-        cell = sheet.cell(row=1, column=column_index, value=label)
+        cell = WriteOnlyCell(sheet, value=label)
         cell.fill = header_fill
         cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.alignment = header_alignment
         sheet.column_dimensions[get_column_letter(column_index)].width = max(
             14, min(40, len(label) * 2)
         )
+        header_row.append(cell)
+    sheet.append(header_row)
 
-    for row_index, item in enumerate(cases, start=2):
-        for column_index, (key, _) in enumerate(EXCEL_COLUMNS, start=1):
-            value = _safe_excel_value(item.get(key))
-            sheet.cell(row=row_index, column=column_index, value=value)
-    sheet.freeze_panes = "A2"
+    for item in cases:
+        sheet.append(
+            [
+                _safe_excel_value(item.get(key))
+                for key, _label in EXCEL_COLUMNS
+            ]
+        )
 
     buffer = BytesIO()
     workbook.save(buffer)
