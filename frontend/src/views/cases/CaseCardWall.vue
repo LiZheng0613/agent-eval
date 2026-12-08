@@ -70,6 +70,7 @@ function summaryFields(item: TestCase): Array<{ label: string; value: string }> 
     <button
       v-for="item in cases"
       :key="item.id"
+      type="button"
       class="case-card"
       @click="emit('open', item)"
     >

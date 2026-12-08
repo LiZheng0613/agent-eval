@@ -86,12 +86,12 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _strip_formula_quote(value: str) -> str:
-    """AUDIT-045：导入时仅剥离导出为防公式注入而加的 ``'`` 前缀。
+    """AUDIT-045 / P3-18：导入时剥离导出为防公式注入而加的 ``'`` 前缀。
 
-    只在 ``'`` 后紧跟 ``= + - @ \\t \\r`` 时剥离；``普通'引号`` 等真实内容
-    中的单引号必须原样保留，保证「导出 → 再导入」往返一致。
+    导出会把 ``"  =SUM"`` 写成 ``"'  =SUM"``，因此不能只看 ``value[1]``；
+    需要对 ``value[1:]`` 先做前导空白剥离再判断公式前缀，同时保留原值内容。
     """
-    if len(value) >= 2 and value[0] == "'" and value[1] in _FORMULA_PREFIXES:
+    if value[:1] == "'" and value[1:].lstrip(" \t\r\n")[:1] in _FORMULA_PREFIXES:
         return value[1:]
     return value
 

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import String, and_, case, cast, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.audit import fit_audit_value
 from agent_eval.core.authz import (
     effective_permissions,
     get_current_project,
@@ -85,7 +86,13 @@ async def _tag_counts(
             select(tag_alias.c.tag, func.count())
             .select_from(TestCase)
             .join(tag_alias, true())
-            .where(*base_conditions, tag_alias.c.tag.is_not(None))
+            .where(
+                *base_conditions,
+                # tags 可能是 NULL / JSON null / 非数组脏值；直接展开会让
+                # json_array_elements_text 抛 ``cannot extract elements`` 导致 500。
+                func.json_typeof(TestCase.tags) == "array",
+                tag_alias.c.tag.is_not(None),
+            )
             .group_by(tag_alias.c.tag)
             .order_by(func.count().desc(), tag_alias.c.tag.asc())
             .limit(300)
@@ -126,11 +133,24 @@ def _facet_expression(field: str, stat: Any) -> Any:
     if field == "owner":
         return func.coalesce(TestCase.owner, "未分配")
     if field == "exec_status":
+        # 与列表筛选共用同一口径：波动用例不再计入 PASS/FAIL。
         return case(
             (or_(stat.id.is_(None), stat.last_execution_id.is_(None)), "NEVER"),
             (stat.flaky_score >= 0.3, "FLAKY"),
-            (stat.last_pass_flag.is_(True), "PASS"),
-            (stat.last_pass_flag.is_(False), "FAIL"),
+            (
+                and_(
+                    stat.last_pass_flag.is_(True),
+                    or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3),
+                ),
+                "PASS",
+            ),
+            (
+                and_(
+                    stat.last_pass_flag.is_(False),
+                    or_(stat.flaky_score.is_(None), stat.flaky_score < 0.3),
+                ),
+                "FAIL",
+            ),
             else_=func.coalesce(stat.last_status, "NEVER"),
         )
     if field.startswith("custom:"):
@@ -240,6 +260,12 @@ async def create_field(
     "/fields/{field_id}",
     response_model=FieldDefinitionOut,
     summary="更新自定义字段",
+    dependencies=[Depends(require_permission(_CAN_UPDATE))],
+)
+@router.patch(
+    "/fields/{field_id}",
+    response_model=FieldDefinitionOut,
+    summary="增量更新自定义字段",
     dependencies=[Depends(require_permission(_CAN_UPDATE))],
 )
 async def update_field(
@@ -475,17 +501,23 @@ async def batch_fields(
     case_ids = list(dict.fromkeys(int(item) for item in payload.case_ids))
     if not case_ids:
         raise ValidationError("case_ids 不能为空")
-    if not payload.add_tags and not payload.remove_tags and payload.custom_fields is None:
+    add_tags = list(payload.add_tags)
+    remove_tags = set(payload.remove_tags)
+    custom_fields = payload.custom_fields or None
+    if not add_tags and not remove_tags and custom_fields is None:
         raise ValidationError("请至少提供 add_tags / remove_tags / custom_fields 之一")
 
     cases = list(
         (
             await db.execute(
-                select(TestCase).where(
+                select(TestCase)
+                .where(
                     TestCase.project_id == int(project.id),
                     TestCase.id.in_(case_ids),
                     TestCase.deleted_at.is_(None),
                 )
+                # 行锁避免并发批量打标互相覆盖 tags / custom_fields。
+                .with_for_update()
             )
         )
         .scalars()
@@ -497,9 +529,8 @@ async def batch_fields(
     field_defs = await field_service.list_field_definitions(
         db, include_deleted=True, project_id=project.id
     )
-    add_tags = list(payload.add_tags)
-    remove_tags = set(payload.remove_tags)
-    fields_set = sorted((payload.custom_fields or {}).keys())
+    fields_set = sorted(custom_fields.keys()) if custom_fields else []
+    incoming_keys = set(fields_set)
     updated = 0
     tags_added = 0
     tags_removed = 0
@@ -517,9 +548,9 @@ async def batch_fields(
             current_tags = kept
         if current_tags != before:
             item.tags = current_tags or None
-        if payload.custom_fields is not None:
+        if custom_fields is not None:
             merged_custom = dict(item.custom_fields or {})
-            for key, value in payload.custom_fields.items():
+            for key, value in custom_fields.items():
                 if value is None:
                     merged_custom.pop(key, None)
                 else:
@@ -530,6 +561,7 @@ async def batch_fields(
                 case_type=str(item.case_type),
                 project_id=project.id,
                 field_defs=field_defs,
+                incoming_keys=incoming_keys,
             )
         item.updated_by = user.username
         item.updated_at = now()
@@ -542,7 +574,11 @@ async def batch_fields(
             actor_username=user.username,
             action="case:batch_fields",
             resource="test_case",
-            resource_id=",".join(str(item) for item in case_ids[:50]),
+            # 完整 ID 列表已写入 detail；resource_id 只保留摘要并被裁剪到列宽内。
+            resource_id=fit_audit_value(
+                "resource_id",
+                f"{case_ids[0]}+{len(case_ids)}",
+            ),
             success=True,
             detail={
                 "case_count": len(cases),

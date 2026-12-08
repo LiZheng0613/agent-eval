@@ -1018,10 +1018,21 @@ async def test_task_result_export_missing_task(client: httpx.AsyncClient) -> Non
 
 async def test_task_create_with_all_active_scope(client: httpx.AsyncClient) -> None:
     """ALL_ACTIVE 由后端跨分页解析全部启用用例，避免前端只看当前页漏选。"""
-    cases = (
-        await client.get("/cases", params={"status": "ACTIVE", "page_size": 200})
-    ).json()
-    expected = sorted(item["id"] for item in cases["items"])
+    active_items: list[dict[str, object]] = []
+    page = 1
+    while page <= 100:
+        cases = (
+            await client.get(
+                "/cases",
+                params={"status": "ACTIVE", "page": page, "page_size": 200},
+            )
+        ).json()
+        page_items = cases["items"]
+        active_items.extend(page_items)
+        if not page_items or len(active_items) >= int(cases["total"]):
+            break
+        page += 1
+    expected = sorted(item["id"] for item in active_items)
     assert expected, "演示数据应包含启用用例"
 
     response = await client.post(

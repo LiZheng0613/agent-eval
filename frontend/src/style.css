@@ -739,7 +739,7 @@
 .case-card__tags { display: flex; flex-wrap: wrap; gap: 4px; }
 
 .case-split-layout {
-  flex: 1 1 auto; min-height: 0; height: 100%; display: grid;
+  flex: 1 1 auto; min-height: clamp(460px, calc(100vh - 19rem), 820px); height: 100%; display: grid;
   grid-template-columns: minmax(320px, 1.15fr) minmax(340px, 1fr); overflow: hidden;
 }
 .case-split-list { border-right: 1px solid #e8e8ed; overflow: auto; display: flex; flex-direction: column; }

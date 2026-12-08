@@ -345,7 +345,8 @@ function customFieldValueType(field: CaseFieldDefinition): CaseColumnDescriptor[
 }
 
 function customFieldControl(field: CaseFieldDefinition): CaseFilterDescriptor['control'] {
-  return field.field_type === 'SELECT' || field.field_type === 'MULTI_SELECT' ? 'select' : 'text'
+  if (field.field_type === 'MULTI_SELECT') return 'multi'
+  return field.field_type === 'SELECT' ? 'select' : 'text'
 }
 
 /** 系统列 + 后端字段定义合并为统一列注册表。 */
@@ -406,7 +407,15 @@ const SORT_FIELDS: CaseSortBy[] = [
   'last_finished_at',
 ]
 const EXEC_STATUSES: CaseExecStatusFilter[] = ['PASS', 'FAIL', 'FLAKY', 'NEVER']
-const GROUP_FIELDS = new Set([
+/** 前后端统一的“未设置”哨兵；不能与字面量“未设置/未分配”混用。 */
+export const EMPTY_FILTER_VALUE = '__EMPTY__'
+const EMPTY_LABELS = new Set(['未设置', '未分配', EMPTY_FILTER_VALUE])
+
+function isCustomFieldKey(value: string): boolean {
+  return /^custom:[a-z][a-z0-9_]{1,39}$/.test(value)
+}
+
+const SYSTEM_GROUP_FIELDS = new Set([
   '',
   'case_tier',
   'status',
@@ -416,6 +425,21 @@ const GROUP_FIELDS = new Set([
   'case_type',
   'risk_level',
 ])
+const SYSTEM_FACET_FIELDS = new Set([
+  'case_tier',
+  'status',
+  'priority',
+  'exec_status',
+  'owner',
+])
+
+function isAllowedGroupField(value: string): boolean {
+  return SYSTEM_GROUP_FIELDS.has(value) || isCustomFieldKey(value)
+}
+
+function isAllowedFacetField(value: string): boolean {
+  return SYSTEM_FACET_FIELDS.has(value) || isCustomFieldKey(value)
+}
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : ''
@@ -478,12 +502,14 @@ export function sanitizeWorkbenchConfig(
     schema_version: 2,
     layout: LAYOUTS.includes(layout) ? layout : base.layout,
     density: DENSITIES.includes(density) ? density : base.density,
-    groupBy: GROUP_FIELDS.has(groupBy) ? groupBy : '',
+    groupBy: isAllowedGroupField(groupBy) ? groupBy : '',
     sortBy: SORT_FIELDS.includes(sortBy) ? sortBy : base.sortBy,
     sortDir: text(input.sortDir) === 'asc' ? 'asc' : 'desc',
     explorer: {
       visible: boolean(explorer.visible, base.explorer.visible),
-      facetField: text(explorer.facetField).trim() || base.explorer.facetField,
+      facetField: isAllowedFacetField(text(explorer.facetField).trim())
+        ? text(explorer.facetField).trim()
+        : base.explorer.facetField,
       showTags: boolean(explorer.showTags, base.explorer.showTags),
     },
     searchFields,
@@ -609,8 +635,28 @@ export function mergeFilters(
   config: CaseWorkbenchConfig,
   runtime: CaseRuntimeFilters,
 ): CaseRuntimeFilters {
-  const merged = copyConfig({ ...runtime, customFilters: { ...runtime.customFilters } })
+  const merged = emptyRuntimeFilters()
   for (const rule of config.presetRules) setFilterValue(merged, rule.field, rule.value)
+  const runtimeCopy = copyConfig({
+    ...runtime,
+    customFilters: { ...runtime.customFilters },
+  })
+  if (runtimeCopy.keyword.trim()) merged.keyword = runtimeCopy.keyword
+  if (runtimeCopy.execEnvId !== null) merged.execEnvId = runtimeCopy.execEnvId
+  if (runtimeCopy.execStatus) merged.execStatus = runtimeCopy.execStatus
+  if (runtimeCopy.caseTier) merged.caseTier = runtimeCopy.caseTier
+  if (runtimeCopy.priority) merged.priority = runtimeCopy.priority
+  if (runtimeCopy.status) merged.status = runtimeCopy.status
+  if (runtimeCopy.owner.trim()) merged.owner = runtimeCopy.owner
+  if (runtimeCopy.riskLevel) merged.riskLevel = runtimeCopy.riskLevel
+  if (runtimeCopy.tag.trim()) merged.tag = runtimeCopy.tag
+  for (const [key, value] of Object.entries(runtimeCopy.customFilters)) {
+    if (value === '' || value === null || value === undefined) {
+      delete merged.customFilters[key]
+    } else {
+      merged.customFilters[key] = value
+    }
+  }
   return merged
 }
 
@@ -626,18 +672,22 @@ export function applyFacetSelection(
     else if (field === 'priority') next.priority = ''
     else if (field === 'exec_status') next.execStatus = ''
     else if (field === 'owner') next.owner = ''
+    else if (field === 'case_type') delete next.customFilters.case_type
     else if (field.startsWith('custom:')) delete next.customFilters[field.slice(7)]
     return next
   }
-  if (field === 'case_tier') next.caseTier = value
-  else if (field === 'status') next.status = value
-  else if (field === 'priority') next.priority = value
+  // 空值哨兵必须走 NULL/空白语义，不能退化成字面量“未设置”。
+  const sentinel = EMPTY_LABELS.has(value) ? EMPTY_FILTER_VALUE : value
+  if (field === 'case_tier') next.caseTier = sentinel
+  else if (field === 'status') next.status = sentinel
+  else if (field === 'priority') next.priority = sentinel
   else if (field === 'exec_status') {
     next.execStatus = EXEC_STATUSES.includes(value as CaseExecStatusFilter)
       ? (value as CaseExecStatusFilter)
       : ''
-  } else if (field === 'owner') next.owner = value === '未分配' ? '' : value
-  else if (field.startsWith('custom:')) next.customFilters[field.slice(7)] = value
+  } else if (field === 'owner') next.owner = sentinel
+  else if (field === 'case_type') next.customFilters.case_type = value
+  else if (field.startsWith('custom:')) next.customFilters[field.slice(7)] = sentinel
   return next
 }
 
@@ -680,6 +730,7 @@ export function facetFieldLabel(key: string, catalog: CaseFilterDescriptor[]): s
 }
 
 export function formatFacetValue(field: string, value: string): string {
+  if (value === EMPTY_FILTER_VALUE) return field === 'owner' ? '未分配' : '未设置'
   const labels: Record<string, string> = {
     PASS: '最近通过',
     FAIL: '最近失败',

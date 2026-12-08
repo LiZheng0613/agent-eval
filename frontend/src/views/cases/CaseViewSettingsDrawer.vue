@@ -19,6 +19,12 @@ const props = defineProps<{
   canUpdate: boolean
   columnCatalog: CaseColumnDescriptor[]
   filterCatalog: CaseFilterDescriptor[]
+  identity?: {
+    name: string
+    description: string | null
+    scope: CaseViewScope
+  }
+  creatingNewView?: boolean
   saving?: boolean
 }>()
 
@@ -26,6 +32,12 @@ const emit = defineEmits<{
   (event: 'minimize'): void
   (event: 'discard'): void
   (event: 'update', config: CaseWorkbenchConfig): void
+  (event: 'new-view', config: CaseWorkbenchConfig): void
+  (event: 'update-identity', patch: {
+    name?: string
+    description?: string | null
+    scope?: CaseViewScope
+  }): void
   (event: 'select-view', view: CaseSavedView): void
   (event: 'select-system'): void
   (event: 'save', payload: {
@@ -50,19 +62,36 @@ const scope = ref<CaseViewScope>('PERSONAL')
 const scopeChanged = ref(false)
 const importInput = ref<HTMLInputElement | null>(null)
 
+const canShareTeam = computed(() => props.canUpdate)
+const isCreatingNew = computed(() => props.creatingNewView === true)
+
 const activeView = computed(
   () => props.views.find((view) => view.id === props.activeViewId) ?? null,
 )
+
+function syncIdentity(): void {
+  const baseScope = activeView.value?.scope ?? 'PERSONAL'
+  if (props.identity) {
+    name.value = props.identity.name
+    description.value = props.identity.description ?? ''
+    scope.value = canShareTeam.value ? props.identity.scope : 'PERSONAL'
+    scopeChanged.value = props.creatingNewView === true
+      ? false
+      : scope.value !== baseScope
+    return
+  }
+  const view = activeView.value
+  name.value = view?.name ?? '默认视图'
+  description.value = view?.description ?? ''
+  scope.value = canShareTeam.value ? (view?.scope ?? 'PERSONAL') : 'PERSONAL'
+  scopeChanged.value = false
+}
 
 watch(
   () => [props.modelValue, props.activeViewId, props.views] as const,
   ([open]) => {
     if (!open) return
-    const view = activeView.value
-    name.value = view?.name ?? '默认视图'
-    description.value = view?.description ?? ''
-    scope.value = view?.scope ?? 'PERSONAL'
-    scopeChanged.value = false
+    syncIdentity()
   },
   { immediate: true, deep: false },
 )
@@ -183,7 +212,17 @@ function startNewView(): void {
   description.value = ''
   scope.value = 'PERSONAL'
   scopeChanged.value = false
-  emit('update', next)
+  emit('new-view', next)
+}
+
+function onNameInput(event: Event): void {
+  name.value = (event.target as HTMLInputElement).value
+  emit('update-identity', { name: name.value })
+}
+
+function onDescriptionInput(event: Event): void {
+  description.value = (event.target as HTMLInputElement).value
+  emit('update-identity', { description: description.value.trim() || null })
 }
 
 function triggerImport(): void {
@@ -204,21 +243,26 @@ async function onImportFile(event: Event): Promise<void> {
 }
 
 function save(forceCreate: boolean, makeDefault = false): void {
+  // 无 case:update 权限的用户不能创建/更新团队视图；另存为时强制个人视图。
+  const nextScope: CaseViewScope = canShareTeam.value ? scope.value : 'PERSONAL'
+  const mustCreate =
+    !canShareTeam.value && activeView.value?.scope === 'TEAM'
   emit('save', {
     name: name.value.trim() || '自定义视图',
-    scope: scope.value,
+    scope: nextScope,
     description: description.value.trim() || null,
-    forceCreate,
+    forceCreate: forceCreate || isCreatingNew.value || mustCreate,
     applyScope: scopeChanged.value,
     makeDefault,
   })
 }
 
 function onScopeChange(value: string): void {
-  const next = value === 'TEAM' ? 'TEAM' : 'PERSONAL'
+  const next = value === 'TEAM' && canShareTeam.value ? 'TEAM' : 'PERSONAL'
   if (next !== scope.value) {
     scope.value = next
     scopeChanged.value = true
+    emit('update-identity', { scope: next })
   }
 }
 
@@ -226,7 +270,7 @@ function resetIdentity(): void {
   const view = activeView.value
   name.value = view?.name ?? '默认视图'
   description.value = view?.description ?? ''
-  scope.value = view?.scope ?? 'PERSONAL'
+  scope.value = canShareTeam.value ? (view?.scope ?? 'PERSONAL') : 'PERSONAL'
   scopeChanged.value = false
 }
 
@@ -236,8 +280,8 @@ function discard(): void {
 }
 
 function setAsDefault(): void {
-  if (props.dirty || props.activeViewId === null) {
-    save(props.activeViewId === null, true)
+  if (props.dirty || props.activeViewId === null || isCreatingNew.value) {
+    save(props.activeViewId === null || isCreatingNew.value, true)
     return
   }
   emit('set-default', props.activeViewId)
@@ -281,7 +325,7 @@ function setAsDefault(): void {
               <button
                 type="button"
                 class="case-view-picker-row__main"
-                @click="emit('select-system'); name = '默认视图'; description = ''; scope = 'PERSONAL'"
+                @click="emit('select-system')"
               >
                 <span class="case-view-picker-row__name">默认视图（系统）</span>
                 <span class="case-view-picker-row__meta">表格 · 默认基础列 · 默认搜索栏</span>
@@ -349,13 +393,13 @@ function setAsDefault(): void {
         <div class="case-form-grid">
           <label class="case-form-grid__full">
             当前配置视图名称
-            <input v-model="name" placeholder="例如：本周待排查失败用例" />
+            <input :value="name" placeholder="例如：本周待排查失败用例" @input="onNameInput" />
           </label>
           <label>
             共享范围
             <select :value="scope" @change="onScopeChange(($event.target as HTMLSelectElement).value)">
               <option value="PERSONAL">个人视图（仅自己）</option>
-              <option value="TEAM" :disabled="!canUpdate">团队共享视图</option>
+              <option value="TEAM" :disabled="!canShareTeam">团队共享视图</option>
             </select>
           </label>
           <label>
@@ -369,9 +413,19 @@ function setAsDefault(): void {
               </option>
             </select>
           </label>
+          <label>
+            排序方向
+            <select
+              :value="config.sortDir"
+              @change="patch({ sortDir: ($event.target as HTMLSelectElement).value === 'asc' ? 'asc' : 'desc' })"
+            >
+              <option value="desc">降序</option>
+              <option value="asc">升序</option>
+            </select>
+          </label>
           <label class="case-form-grid__full">
             视图说明（可选）
-            <input v-model="description" placeholder="说明该视图的使用场景" />
+            <input :value="description" placeholder="说明该视图的使用场景" @input="onDescriptionInput" />
           </label>
         </div>
 
@@ -572,7 +626,7 @@ function setAsDefault(): void {
           <button type="button" class="case-toolbar-btn" :disabled="saving" @click="save(true)">
             另存为新视图
           </button>
-          <button type="button" class="case-toolbar-btn case-toolbar-btn--primary" :disabled="saving" @click="save(activeViewId === null)">
+          <button type="button" class="case-toolbar-btn case-toolbar-btn--primary" :disabled="saving" @click="save(activeViewId === null || isCreatingNew)">
             保存并生效
           </button>
         </div>

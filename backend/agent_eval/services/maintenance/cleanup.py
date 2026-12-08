@@ -713,25 +713,33 @@ class CleanupService:
         await db.execute(_DELETE_EXECUTIONS_SQL, {"ids": ids})
         await db.commit()
         from agent_eval.services.case_workbench.exec_stats import (
-            refresh_case_execution_stat_scopes,
+            refresh_case_execution_stat_batch,
         )
 
+        grouped: dict[int, list[tuple[int, set[int]]]] = {}
         for (project_id, case_id), envs in affected.items():
-            try:
-                await refresh_case_execution_stat_scopes(
-                    db,
-                    project_id=project_id,
-                    case_id=case_id,
-                    environment_ids=sorted(envs),
-                    commit=True,
-                )
-            except Exception:
-                logger.warning(
-                    "重算执行态读模型失败 project_id=%s case_id=%s",
-                    project_id,
-                    case_id,
-                    exc_info=True,
-                )
+            grouped.setdefault(project_id, []).append((case_id, envs))
+        for project_id, targets in grouped.items():
+            ordered = sorted(targets, key=lambda item: item[0])
+            for start in range(0, len(ordered), 100):
+                chunk = ordered[start : start + 100]
+                try:
+                    await refresh_case_execution_stat_batch(
+                        db,
+                        project_id=project_id,
+                        targets=[(case_id, sorted(envs)) for case_id, envs in chunk],
+                        commit=True,
+                    )
+                except Exception:
+                    # PG 事务在异常后已 aborted；必须先回滚，否则同批次后续
+                    # 重算会全部 InFailedSqlTransaction。
+                    await db.rollback()
+                    logger.warning(
+                        "重算执行态读模型失败 project_id=%s cases=%s",
+                        project_id,
+                        [case_id for case_id, _ in chunk],
+                        exc_info=True,
+                    )
         return len(ids)
 
     # ------------------------------------------------------------------ #

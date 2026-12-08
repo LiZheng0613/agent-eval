@@ -10,7 +10,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (event: 'update-field', key: string, value: string): void
+  (event: 'update-field', key: string, value: string | string[]): void
   (event: 'clear-runtime'): void
   (event: 'clear-tag'): void
 }>()
@@ -25,11 +25,31 @@ function valueOf(key: string): string {
   if (key === 'owner') return props.filters.owner
   if (key === 'risk_level') return props.filters.riskLevel
   if (key === 'tag') return props.filters.tag
+  if (key === 'case_type') {
+    const value = props.filters.customFilters.case_type
+    return typeof value === 'string' ? value : ''
+  }
   if (key.startsWith('custom:')) {
     const value = props.filters.customFilters[key.slice(7)]
-    return value === null || value === undefined ? '' : String(value)
+    return value === null || value === undefined || Array.isArray(value)
+      ? ''
+      : String(value)
   }
   return ''
+}
+
+function valuesOf(key: string): string[] {
+  const value = props.filters.customFilters[key.slice(7)]
+  if (Array.isArray(value)) return value.map((item) => String(item))
+  return value === null || value === undefined || value === '' ? [] : [String(value)]
+}
+
+function onMultiChange(key: string, event: Event): void {
+  const selected = Array.from(
+    (event.target as HTMLSelectElement).selectedOptions,
+    (option) => option.value,
+  ).filter((value) => value !== '')
+  emit('update-field', key, selected)
 }
 </script>
 
@@ -54,6 +74,21 @@ function valueOf(key: string): string {
         :placeholder="descriptor.placeholder || `输入${descriptor.label}…`"
         @input="emit('update-field', descriptor.key, ($event.target as HTMLInputElement).value)"
       />
+      <select
+        v-else-if="descriptor.control === 'multi'"
+        multiple
+        class="case-slim-select"
+        :value="valuesOf(descriptor.key)"
+        @change="onMultiChange(descriptor.key, $event)"
+      >
+        <option
+          v-for="option in descriptor.options ?? []"
+          :key="option.value"
+          :value="option.value"
+        >
+          {{ option.label }}
+        </option>
+      </select>
       <select
         v-else
         class="case-slim-select"

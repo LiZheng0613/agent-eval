@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from sqlalchemy import and_, delete, or_, select
@@ -18,6 +19,79 @@ VIEW_SCOPES = {"PERSONAL", "TEAM"}
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_VIEW_NAME_LENGTH = 120
 MAX_VIEW_DESCRIPTION_LENGTH = 512
+
+#: v2 视图配置白名单；与前端 utils/caseWorkbench.ts 的注册表保持同步。
+LAYOUTS = frozenset({"TABLE", "CARD", "SPLIT"})
+DENSITIES = frozenset({"COMPACT", "COMFORTABLE", "LOOSE"})
+SORT_FIELDS = frozenset(
+    {
+        "updated_at",
+        "code",
+        "priority",
+        "exec_status",
+        "pass_rate",
+        "fail_streak",
+        "last_finished_at",
+    }
+)
+SYSTEM_COLUMN_KEYS = frozenset(
+    {
+        "code",
+        "name",
+        "exec_status",
+        "pass_rate",
+        "fail_streak",
+        "last_finished_at",
+        "case_tier",
+        "status",
+        "priority",
+        "tags",
+        "owner",
+        "case_type",
+        "risk_level",
+        "updated_at",
+    }
+)
+SYSTEM_FILTER_KEYS = frozenset(
+    {
+        "keyword",
+        "exec_env_id",
+        "exec_status",
+        "case_tier",
+        "priority",
+        "status",
+        "owner",
+        "risk_level",
+        "tag",
+        "case_type",
+    }
+)
+SYSTEM_FACET_KEYS = frozenset(
+    {"case_tier", "status", "priority", "exec_status", "owner"}
+)
+SYSTEM_GROUP_KEYS = frozenset(
+    {
+        "case_tier",
+        "status",
+        "priority",
+        "exec_status",
+        "owner",
+        "case_type",
+        "risk_level",
+    }
+)
+MAX_COLUMNS = 200
+MAX_SEARCH_FIELDS = 30
+MAX_PRESET_RULES = 30
+_CUSTOM_KEY_RE = re.compile(r"^custom:[a-z][a-z0-9_]{1,39}$")
+
+
+def _custom_key_allowed(key: str, custom_keys: set[str] | None) -> bool:
+    if not _CUSTOM_KEY_RE.match(key):
+        return False
+    if custom_keys is None:
+        return True
+    return key[len("custom:") :] in custom_keys
 
 
 def _validate_view_name(name: Any) -> str:
@@ -66,13 +140,160 @@ def _audit(
     )
 
 
-def validate_view_config(config: Any) -> dict[str, Any]:
+def _require_choice(value: Any, allowed: frozenset[str], label: str) -> str:
+    text = str(value or "")
+    if text not in allowed:
+        raise ValidationError(f"{label} 非法: {value}")
+    return text
+
+
+def _bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def validate_view_config(
+    config: Any, *, custom_keys: set[str] | None = None
+) -> dict[str, Any]:
+    """校验并归一化 v2 视图配置，阻止脏配置入库（P2-08 / P1-04）。"""
     if not isinstance(config, dict):
         raise ValidationError("视图 config 必须是 JSON 对象")
     raw = json.dumps(config, ensure_ascii=False, default=str).encode("utf-8")
     if len(raw) > MAX_CONFIG_BYTES:
         raise ValidationError("视图配置超过 64KB，请精简列 / 筛选配置")
-    return config
+
+    schema_version = config.get("schema_version", 2)
+    if schema_version not in {2, "2", None}:
+        raise ValidationError(f"不支持的视图 schema_version: {schema_version}")
+    layout = _require_choice(
+        config.get("layout", "TABLE"), LAYOUTS, "视图 layout"
+    )
+    density = _require_choice(
+        config.get("density", "COMFORTABLE"), DENSITIES, "视图 density"
+    )
+    sort_by = _require_choice(
+        config.get("sortBy", "updated_at"), SORT_FIELDS, "视图 sortBy"
+    )
+    sort_dir = str(config.get("sortDir") or "desc")
+    if sort_dir not in {"asc", "desc"}:
+        raise ValidationError(f"视图 sortDir 非法: {sort_dir}")
+
+    group_by = str(config.get("groupBy") or "")
+    if group_by and group_by not in SYSTEM_GROUP_KEYS and not _custom_key_allowed(
+        group_by, custom_keys
+    ):
+        raise ValidationError(f"视图 groupBy 非法: {group_by}")
+
+    explorer_raw = config.get("explorer") or {}
+    if not isinstance(explorer_raw, dict):
+        raise ValidationError("视图 explorer 必须是 JSON 对象")
+    facet_field = str(explorer_raw.get("facetField") or "case_tier")
+    if (
+        facet_field not in SYSTEM_FACET_KEYS
+        and not _custom_key_allowed(facet_field, custom_keys)
+    ):
+        raise ValidationError(f"视图 explorer.facetField 非法: {facet_field}")
+
+    search_raw = config.get("searchFields")
+    if search_raw is None:
+        search_fields = ["keyword", "exec_env_id", "exec_status"]
+    else:
+        if not isinstance(search_raw, list):
+            raise ValidationError("视图 searchFields 必须是数组")
+        search_fields = []
+        for item in search_raw:
+            key = str(item or "")
+            if key not in SYSTEM_FILTER_KEYS and not _custom_key_allowed(
+                key, custom_keys
+            ):
+                raise ValidationError(f"视图 searchFields 包含非法字段: {key}")
+            if key not in search_fields:
+                search_fields.append(key)
+        if len(search_fields) > MAX_SEARCH_FIELDS:
+            raise ValidationError(
+                f"视图 searchFields 最多 {MAX_SEARCH_FIELDS} 个"
+            )
+
+    preset_raw = config.get("presetRules")
+    if preset_raw is None:
+        preset_rules: list[dict[str, str]] = []
+    else:
+        if not isinstance(preset_raw, list):
+            raise ValidationError("视图 presetRules 必须是数组")
+        preset_rules = []
+        seen_preset: set[str] = set()
+        for item in preset_raw:
+            if not isinstance(item, dict):
+                raise ValidationError("视图 presetRules 每项必须是对象")
+            key = str(item.get("field") or "")
+            if key not in SYSTEM_FILTER_KEYS and not _custom_key_allowed(
+                key, custom_keys
+            ):
+                raise ValidationError(f"视图 presetRules.field 非法: {key}")
+            if key in seen_preset:
+                raise ValidationError(f"视图 presetRules.field 重复: {key}")
+            seen_preset.add(key)
+            preset_rules.append({"field": key, "value": str(item.get("value") or "")})
+        if len(preset_rules) > MAX_PRESET_RULES:
+            raise ValidationError(
+                f"视图 presetRules 最多 {MAX_PRESET_RULES} 条"
+            )
+
+    columns_raw = config.get("columns")
+    if columns_raw is None:
+        columns: list[dict[str, Any]] = []
+    else:
+        if not isinstance(columns_raw, list):
+            raise ValidationError("视图 columns 必须是数组")
+        columns = []
+        seen_columns: set[str] = set()
+        for item in columns_raw:
+            if not isinstance(item, dict):
+                raise ValidationError("视图 columns 每项必须是对象")
+            key = str(item.get("key") or "")
+            if key not in SYSTEM_COLUMN_KEYS and not _custom_key_allowed(
+                key, custom_keys
+            ):
+                raise ValidationError(f"视图 columns 包含未知字段: {key}")
+            if key in seen_columns:
+                raise ValidationError(f"视图 columns 字段重复: {key}")
+            seen_columns.add(key)
+            columns.append(
+                {
+                    "key": key,
+                    "visible": _bool(item.get("visible"), True),
+                    "pinned": _bool(item.get("pinned"), False),
+                }
+            )
+        if len(columns) > MAX_COLUMNS:
+            raise ValidationError(f"视图 columns 最多 {MAX_COLUMNS} 列")
+
+    return {
+        "schema_version": 2,
+        "layout": layout,
+        "density": density,
+        "groupBy": group_by,
+        "sortBy": sort_by,
+        "sortDir": sort_dir,
+        "explorer": {
+            "visible": _bool(explorer_raw.get("visible"), True),
+            "facetField": facet_field,
+            "showTags": _bool(explorer_raw.get("showTags"), True),
+        },
+        "searchFields": search_fields,
+        "presetRules": preset_rules,
+        "columns": columns,
+    }
+
+
+async def _custom_field_keys(db: AsyncSession, project_id: int) -> set[str]:
+    from agent_eval.services.case_workbench import fields as field_service
+
+    return {
+        field.key
+        for field in await field_service.list_field_definitions(
+            db, project_id=project_id
+        )
+    }
 
 
 def _ensure_scope(scope: str) -> str:
@@ -182,7 +403,10 @@ async def create_saved_view(
         raise ForbiddenError("创建团队视图需要 case:update 权限")
     name = _validate_view_name(data.get("name"))
     description = _validate_view_description(data.get("description"))
-    config = validate_view_config(data.get("config") or {})
+    config = validate_view_config(
+        data.get("config") or {},
+        custom_keys=await _custom_field_keys(db, project_id),
+    )
     owner_user_id = user_id if scope == "PERSONAL" else None
     if await _duplicate_name(
         db,
@@ -254,7 +478,10 @@ async def update_saved_view(
     if "description" in data:
         view.description = _validate_view_description(data.get("description"))
     if "config" in data:
-        view.config = validate_view_config(data.get("config") or {})
+        view.config = validate_view_config(
+            data.get("config") or {},
+            custom_keys=await _custom_field_keys(db, project_id),
+        )
     if "scope" in data:
         next_scope = _ensure_scope(str(data.get("scope")))
         if next_scope != view.scope:
@@ -363,7 +590,10 @@ async def copy_saved_view(
         scope=scope,
         name=name,
         description=source.description,
-        config=dict(source.config or {}),
+        config=validate_view_config(
+            dict(source.config or {}),
+            custom_keys=await _custom_field_keys(db, project_id),
+        ),
         created_by=operator,
         updated_by=operator,
     )

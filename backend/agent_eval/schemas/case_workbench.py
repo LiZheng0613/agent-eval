@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from typing import Any, Literal
 
@@ -178,17 +177,3 @@ class BatchFieldsResult(BaseModel):
     tags_added: int = 0
     tags_removed: int = 0
     fields_set: list[str] = Field(default_factory=list)
-
-
-class CustomFiltersPayload(BaseModel):
-    """占位类型，便于 OpenAPI 描述 ``custom_filters`` JSON 字符串。"""
-
-    filters: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("filters")
-    @classmethod
-    def _non_empty(cls, value: dict[str, Any]) -> dict[str, Any]:
-        if not value:
-            raise ValueError("custom_filters 不能为空对象")
-        json.dumps(value)
-        return value

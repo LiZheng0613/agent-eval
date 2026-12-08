@@ -677,7 +677,7 @@ _WORKBENCH_TEAM_VIEW = {
     "groupBy": "",
     "sortBy": "updated_at",
     "sortDir": "desc",
-    "explorer": {"visible": True, "facetField": "business_line", "showTags": True},
+    "explorer": {"visible": True, "facetField": "custom:business_line", "showTags": True},
     "searchFields": ["keyword", "exec_env_id", "exec_status"],
     "presetRules": [],
     "columns": [

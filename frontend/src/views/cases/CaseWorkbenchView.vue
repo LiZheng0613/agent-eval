@@ -109,7 +109,12 @@ const activeView = computed(
 )
 const effective = computed<CaseWorkbenchConfig>(() => workbench.effectiveConfig)
 const previewing = computed(() => workbench.draftDirty)
-const activeViewName = computed(() => activeView.value?.name ?? '默认视图')
+const activeViewName = computed(
+  () =>
+    (workbench.draftDirty ? workbench.effectiveIdentity.name : activeView.value?.name) ??
+    workbench.effectiveIdentity.name ??
+    '默认视图',
+)
 const layoutLabel = computed(() =>
   effective.value.layout === 'CARD' ? '卡片墙' : effective.value.layout === 'SPLIT' ? '分栏' : '表格',
 )
@@ -266,29 +271,48 @@ function clearSelection(): void {
   selectedStatus.value = {}
 }
 
-function onRuntimeField(key: string, value: string): void {
+function onRuntimeField(key: string, value: string | string[]): void {
   clearSelection()
   page.value = 1
   if (key === 'keyword') {
-    runtimeFilters.keyword = value
+    runtimeFilters.keyword = String(value)
     scheduleKeywordLoad()
     return
   }
   if (key === 'exec_env_id') {
     const parsed = Number(value)
     runtimeFilters.execEnvId = Number.isFinite(parsed) && parsed > 0 ? parsed : null
-  } else if (key === 'exec_status') runtimeFilters.execStatus = value as typeof runtimeFilters.execStatus
-  else if (key === 'case_tier') runtimeFilters.caseTier = value
-  else if (key === 'priority') runtimeFilters.priority = value
-  else if (key === 'status') runtimeFilters.status = value
-  else if (key === 'owner') runtimeFilters.owner = value
-  else if (key === 'risk_level') runtimeFilters.riskLevel = value
-  else if (key === 'tag') runtimeFilters.tag = value
-  else if (key.startsWith('custom:')) {
-    if (value) runtimeFilters.customFilters[key.slice(7)] = value
-    else delete runtimeFilters.customFilters[key.slice(7)]
+  } else if (key === 'exec_status') {
+    runtimeFilters.execStatus = String(value) as typeof runtimeFilters.execStatus
+  } else if (key === 'case_tier') runtimeFilters.caseTier = String(value)
+  else if (key === 'priority') runtimeFilters.priority = String(value)
+  else if (key === 'status') runtimeFilters.status = String(value)
+  else if (key === 'owner') runtimeFilters.owner = String(value)
+  else if (key === 'risk_level') runtimeFilters.riskLevel = String(value)
+  else if (key === 'tag') runtimeFilters.tag = String(value)
+  else if (key === 'case_type') {
+    if (value) runtimeFilters.customFilters.case_type = value
+    else delete runtimeFilters.customFilters.case_type
+  } else if (key.startsWith('custom:')) {
+    const customKey = key.slice(7)
+    if (Array.isArray(value)) {
+      if (value.length) runtimeFilters.customFilters[customKey] = value
+      else delete runtimeFilters.customFilters[customKey]
+    } else if (value) {
+      runtimeFilters.customFilters[customKey] = value
+    } else {
+      delete runtimeFilters.customFilters[customKey]
+    }
   }
-  void loadCases()
+  // 文本型条件（含自定义 TEXT）复用 keyword 防抖，避免逐字符请求风暴。
+  if (isDebouncedTextField(key)) scheduleKeywordLoad()
+  else void loadCases()
+}
+
+function isDebouncedTextField(key: string): boolean {
+  if (key === 'keyword') return true
+  const descriptor = workbench.filterCatalog.find((item) => item.key === key)
+  return descriptor?.control === 'text'
 }
 
 function clearRuntimeFilters(): void {
@@ -348,20 +372,45 @@ function onDrawerUpdate(next: CaseWorkbenchConfig): void {
   workbench.setDraft(next)
 }
 
+function onDrawerIdentity(patch: {
+  name?: string
+  description?: string | null
+  scope?: 'PERSONAL' | 'TEAM'
+}): void {
+  workbench.setDraftIdentity(patch)
+}
+
 function onDrawerDiscard(): void {
   workbench.discardDraft()
   clearSelection()
   reloadAll()
 }
 
-function onSelectView(view: CaseSavedView): void {
+function onDrawerNewView(next: CaseWorkbenchConfig): void {
+  workbench.startNewView(next)
+}
+
+async function confirmDiscardDraft(target: string): Promise<boolean> {
+  if (!workbench.draftDirty) return true
+  return confirm({
+    title: '放弃未保存的视图草稿？',
+    message: `切换到「${target}」会丢弃当前未保存的布局 / 列 / 筛选调整。`,
+    detail: '可先点击「保存并生效」或「另存为新视图」，再切换。',
+    confirmText: '放弃草稿并切换',
+    cancelText: '继续编辑',
+  })
+}
+
+async function onSelectView(view: CaseSavedView): Promise<void> {
+  if (!(await confirmDiscardDraft(view.name))) return
   workbench.applyView(view)
   clearSelection()
   page.value = 1
   reloadAll()
 }
 
-function onSelectSystem(): void {
+async function onSelectSystem(): Promise<void> {
+  if (!(await confirmDiscardDraft('默认视图（系统）'))) return
   workbench.applySystemDefault()
   clearSelection()
   page.value = 1
@@ -530,13 +579,17 @@ function debugCase(item: TestCase): void {
 
 const upstreamUpdates = ref<Record<number, UpstreamUpdateItem>>({})
 const pendingMap = ref<Record<number, ApprovalPendingMapItem>>({})
+let pendingSeq = 0
 const upstreamUpdateList = computed(() => Object.values(upstreamUpdates.value))
 
 async function loadPendingMap(items: TestCase[]): Promise<void> {
   const ids = items.map((item) => item.id)
   if (!ids.length) return
+  const token = ++pendingSeq
   try {
     const data = await api.approvals.pendingMap('test_case', ids, { includeActionable: true })
+    // 快速切项目时，旧请求不得写入新列表的 pending 状态。
+    if (token !== pendingSeq) return
     const next = { ...pendingMap.value }
     for (const id of ids) delete next[id]
     for (const [key, value] of Object.entries(data.items ?? {})) next[Number(key)] = value
@@ -590,8 +643,9 @@ async function openUpstreamDiff(item: TestCase): Promise<void> {
 }
 
 async function openUpstreamDiffById(caseId: number): Promise<void> {
-  const item = cases.value.find((row) => row.id === caseId)
-  if (item) await openUpstreamDiff(item)
+  const item =
+    cases.value.find((row) => row.id === caseId) ?? (await api.cases.get(caseId))
+  await openUpstreamDiff(item)
 }
 
 async function ignoreUpstreamVersion(): Promise<void> {
@@ -1248,6 +1302,7 @@ async function loadOptions(): Promise<void> {
 }
 
 let currentScopeKey = ''
+const scopeReady = ref(false)
 
 async function syncScope(): Promise<void> {
   const projectId = workspace.currentProject?.id ?? null
@@ -1261,8 +1316,22 @@ async function syncScope(): Promise<void> {
     clearSelection()
     page.value = 1
     splitSelectedId.value = null
+    pendingMap.value = {}
+    upstreamUpdates.value = {}
   }
-  await workbench.loadMeta({ applyDefault: true }).catch(() => undefined)
+  scopeReady.value = false
+  try {
+    await workbench.loadMeta({ applyDefault: true })
+  } catch (exc) {
+    // 元数据失败时回滚作用域标记，下一次项目 / 用户 watch 仍可重试；
+    // 且绝不以旧字段目录继续加载列表。
+    currentScopeKey = ''
+    scopeReady.value = false
+    toast.error(`工作台元数据加载失败：${errorMessage(exc)}`)
+    return
+  }
+  await loadOptions()
+  scopeReady.value = true
   await Promise.all([loadCases(), loadFacets()])
   void loadUpstreamUpdates()
 }
@@ -1282,21 +1351,28 @@ watch(
     effective.value.sortDir,
   ] as const,
   () => {
-    if (!cases.value.length && !total.value) return
+    // 首屏加载完成前不重复请求；但不能用“当前无数据”判断，
+    // 否则筛选结果为空时后续条件变化将永远不刷新。
+    if (!scopeReady.value) return
     clearSelection()
     page.value = 1
     void Promise.all([loadCases(), loadFacets()])
   },
 )
 
-/** 左侧聚合维度切换后重新拉取 facets。 */
+/** 左侧聚合维度或可见性切换后重新拉取 facets。 */
 watch(
-  () => effective.value.explorer.facetField,
-  () => void loadFacets(),
+  () => [effective.value.explorer.facetField, effective.value.explorer.visible] as const,
+  ([, visible]) => {
+    if (!visible) {
+      facets.value = null
+      return
+    }
+    void loadFacets()
+  },
 )
 
 onMounted(async () => {
-  await loadOptions()
   await syncScope()
 })
 
@@ -1357,6 +1433,17 @@ const caseTypeCount = computed(() => ({
         </button>
       </template>
     </PageHeader>
+
+    <div
+      v-if="workbench.restoredDraft && previewing"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-800"
+    >
+      <span class="font-semibold">已恢复上次未保存的视图草稿</span>
+      <span class="flex items-center gap-2 text-indigo-700">
+        继续调整并保存，或放弃草稿回到已保存视图。
+        <button type="button" class="btn-ghost btn-xs" @click="onDrawerDiscard">放弃草稿</button>
+      </span>
+    </div>
 
     <div
       v-if="isDevProject && canPull && upstreamUpdateList.length"
@@ -1787,10 +1874,14 @@ const caseTypeCount = computed(() => ({
       :can-update="canUpdateCase"
       :column-catalog="workbench.columnCatalog"
       :filter-catalog="workbench.filterCatalog"
+      :identity="workbench.effectiveIdentity"
+      :creating-new-view="workbench.creatingNewView"
       :saving="saving"
       @minimize="onDrawerMinimize"
       @discard="onDrawerDiscard"
       @update="onDrawerUpdate"
+      @new-view="onDrawerNewView"
+      @update-identity="onDrawerIdentity"
       @select-view="onSelectView"
       @select-system="onSelectSystem"
       @save="onSaveView"
@@ -1803,4 +1894,3 @@ const caseTypeCount = computed(() => ({
     />
   </div>
 </template>
-

@@ -629,6 +629,7 @@ class CaseBatchDeleteRequest(BaseModel):
     review_status: str | None = None
     owner: str | None = None
     keyword: str | None = None
+    priority: str | None = None
     # ---- ARCH-010 工作台筛选（与列表 / 导出同口径） ----
     case_tier: str | None = None
     risk_level: str | None = None
@@ -673,6 +674,8 @@ class CaseBatchDeleteRequest(BaseModel):
 
     @model_validator(mode="after")
     def _require_delete_scope(self) -> CaseBatchDeleteRequest:
+        # P2-27：exec_env_id 只改变统计口径（join scope），不是删除过滤条件，
+        # 不能单独放行删除请求。
         has_filters = any(
             [
                 self.case_type,
@@ -683,9 +686,9 @@ class CaseBatchDeleteRequest(BaseModel):
                 self.review_status,
                 self.owner,
                 self.keyword,
+                self.priority,
                 self.case_tier,
                 self.risk_level,
-                self.exec_env_id is not None,
                 self.exec_status,
                 self.lucky_pass_only,
                 self.custom_filters,

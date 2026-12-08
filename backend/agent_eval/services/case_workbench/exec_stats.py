@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -175,6 +175,65 @@ async def _operator_for_task(
     )
 
 
+async def _fail_streak(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    case_id: int,
+    scope_key: int,
+) -> int:
+    """统计“最近一次通过之后的连续失败数”，不受 50 条样本上限影响（P2-01）。"""
+    base = [
+        ExecutionRecord.project_id == int(project_id),
+        ExecutionRecord.case_id == int(case_id),
+        ExecutionRecord.source != ExecutionSource.SANDBOX.value,
+        ExecutionRecord.pass_flag.is_not(None),
+        ExecutionRecord.status != ExecutionStatus.ABORTED.value,
+    ]
+    if scope_key:
+        base.append(ExecutionRecord.environment_id == int(scope_key))
+    last_pass = (
+        await db.execute(
+            select(ExecutionRecord.id, ExecutionRecord.finished_at)
+            .where(*base, ExecutionRecord.pass_flag.is_(True))
+            .order_by(
+                ExecutionRecord.finished_at.desc().nullslast(),
+                ExecutionRecord.id.desc(),
+            )
+            .limit(1)
+        )
+    ).first()
+    conditions = [*base, ExecutionRecord.pass_flag.is_(False)]
+    if last_pass is not None:
+        last_id, last_finished_at = last_pass
+        if last_finished_at is None:
+            conditions.append(ExecutionRecord.id > int(last_id))
+        else:
+            conditions.append(
+                or_(
+                    ExecutionRecord.finished_at > last_finished_at,
+                    and_(
+                        ExecutionRecord.finished_at.is_(None),
+                        ExecutionRecord.id > int(last_id),
+                    ),
+                    and_(
+                        ExecutionRecord.finished_at == last_finished_at,
+                        ExecutionRecord.id > int(last_id),
+                    ),
+                )
+            )
+    return int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(ExecutionRecord)
+                .where(*conditions)
+            )
+        ).scalar_one()
+        or 0
+    )
+
+
 async def _refresh_scope(
     db: AsyncSession,
     *,
@@ -204,6 +263,9 @@ async def _refresh_scope(
         rows, project_id=project_id, case_id=case_id, scope_key=scope_key
     )
     assert values is not None
+    values["fail_streak"] = await _fail_streak(
+        db, project_id=project_id, case_id=case_id, scope_key=scope_key
+    )
     values["last_operator"] = await _operator_for_task(
         db, values["last_task_id"], last=rows[0]
     )
@@ -288,8 +350,34 @@ async def refresh_case_execution_stat_scopes(
         await db.commit()
 
 
+async def refresh_case_execution_stat_batch(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    targets: Iterable[tuple[int, Iterable[int | None]]],
+    commit: bool = True,
+) -> int:
+    """批量重算同一项目内多个用例的读模型，调用方按 100/批控制事务时长。"""
+    count = 0
+    for case_id, environment_ids in targets:
+        scopes = {0}
+        scopes.update(int(item) for item in environment_ids if item)
+        for scope_key in sorted(scopes):
+            await _refresh_scope(
+                db,
+                project_id=int(project_id),
+                case_id=int(case_id),
+                scope_key=int(scope_key),
+            )
+        count += 1
+    if commit:
+        await db.commit()
+    return count
+
+
 __all__ = [
     "build_stat_values",
     "refresh_case_execution_stat",
+    "refresh_case_execution_stat_batch",
     "refresh_case_execution_stat_scopes",
 ]

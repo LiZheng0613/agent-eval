@@ -45,7 +45,6 @@ from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.task import ExecutionProgressEvent, TaskProgressEvent
 from agent_eval.services.capability.placeholders import redact_secrets
-from agent_eval.services.case_workbench.exec_stats import refresh_case_execution_stat
 from agent_eval.services.engine.error_policy import (
     ERROR_KIND_ENV,
     RETRYABLE_ERROR_KINDS,
@@ -3269,24 +3268,41 @@ class BatchScheduler:
                         apply_metrics_to_task(task_obj, metrics)
             if ids:
                 await db.commit()
-                # ARCH-010：收口后重算执行态读模型；失败只告警，不影响任务收口。
-                for project_id, case_id, environment_id in sorted(
-                    affected, key=lambda item: (item[0], item[1], item[2] or 0)
-                ):
-                    try:
-                        await refresh_case_execution_stat(
-                            db,
-                            project_id=project_id,
-                            case_id=case_id,
-                            environment_id=environment_id,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "ARCH-010 孤儿执行收口后刷新读模型失败 case=%s",
-                            case_id,
-                            exc_info=True,
-                        )
-                        await db.rollback()
+                # ARCH-010：收口后重算执行态读模型；按项目 100 用例/批提交，
+                # 失败先回滚再告警，避免 aborted 事务影响后续 case。
+                from agent_eval.services.case_workbench.exec_stats import (
+                    refresh_case_execution_stat_batch,
+                )
+
+                grouped: dict[int, dict[int, set[int]]] = {}
+                for project_id, case_id, environment_id in affected:
+                    envs = grouped.setdefault(int(project_id), {}).setdefault(
+                        int(case_id), set()
+                    )
+                    if environment_id is not None:
+                        envs.add(int(environment_id))
+                for project_id, case_map in grouped.items():
+                    ordered = sorted(case_map.items(), key=lambda item: item[0])
+                    for start in range(0, len(ordered), 100):
+                        chunk = ordered[start : start + 100]
+                        try:
+                            await refresh_case_execution_stat_batch(
+                                db,
+                                project_id=project_id,
+                                targets=[
+                                    (case_id, sorted(envs))
+                                    for case_id, envs in chunk
+                                ],
+                                commit=True,
+                            )
+                        except Exception:
+                            await db.rollback()
+                            logger.warning(
+                                "ARCH-010 孤儿执行收口后刷新读模型失败 project=%s cases=%s",
+                                project_id,
+                                [case_id for case_id, _ in chunk],
+                                exc_info=True,
+                            )
         if ids:
             await self._publish_aborted_executions(
                 ids,

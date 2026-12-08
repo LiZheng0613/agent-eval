@@ -32,6 +32,10 @@ FIELD_TYPES: tuple[str, ...] = (
 APPLIES_TO: tuple[str, ...] = ("ALL", "SINGLE", "STATIC_MULTI", "DYNAMIC_MULTI")
 CHOICE_TYPES = {"SELECT", "MULTI_SELECT"}
 MAX_ENABLED_FIELDS = 30
+#: P3-11：字段选项数量与单值长度上限，避免超大 JSON 绕过 64KB config 限制。
+MAX_OPTIONS = 50
+MAX_OPTION_VALUE_LENGTH = 64
+MAX_OPTION_LABEL_LENGTH = 80
 FIELD_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 _ADVISORY_MOD = 2_147_483_647
 _FIELD_CATALOG_LOCK_KEY = 811_733
@@ -158,6 +162,8 @@ def _normalize_options(options: Any) -> list[dict[str, Any]] | None:
         return None
     if not isinstance(options, list):
         raise ValidationError("字段选项必须是数组")
+    if len(options) > MAX_OPTIONS:
+        raise ValidationError(f"字段选项最多 {MAX_OPTIONS} 个")
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in options:
@@ -166,13 +172,22 @@ def _normalize_options(options: Any) -> list[dict[str, Any]] | None:
         value = str(item.get("value") or "").strip()
         if not value:
             raise ValidationError("字段选项 value 不能为空")
+        if len(value) > MAX_OPTION_VALUE_LENGTH:
+            raise ValidationError(
+                f"字段选项 value 不能超过 {MAX_OPTION_VALUE_LENGTH} 个字符"
+            )
         if value in seen:
             raise ValidationError(f"字段选项 value 重复: {value}")
         seen.add(value)
+        label = str(item.get("label") or value)
+        if len(label) > MAX_OPTION_LABEL_LENGTH:
+            raise ValidationError(
+                f"字段选项 label 不能超过 {MAX_OPTION_LABEL_LENGTH} 个字符"
+            )
         normalized.append(
             {
                 "value": value,
-                "label": str(item.get("label") or value),
+                "label": label,
                 "color": item.get("color"),
             }
         )
@@ -525,12 +540,17 @@ async def validate_custom_fields(
     enforce_required: bool = True,
     project_id: int | None = None,
     field_defs: list[CaseFieldDefinition] | None = None,
+    incoming_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """校验并归一化 ``TestCase.custom_fields``。
 
     - 未知 key（含历史已软删除之外的 key）返回 422；
     - 已软删除字段保留历史值，但不再参与必填与类型校验；
-    - 按 ``applies_to`` 决定字段是否适用于当前用例类型。
+    - 按 ``applies_to`` 决定字段是否适用于当前用例类型；
+    - ``incoming_keys`` 限定“本次请求显式写入”的 key：只有这些 key 必须
+      命中启用且适用的字段定义，历史合并值原样保留。这样既阻止客户端向
+      停用/不适用字段写入，又不会因字段目录变更（删选项、改类型）阻塞
+      存量用例的其它编辑。
     """
     if values is None:
         values = {}
@@ -555,15 +575,23 @@ async def validate_custom_fields(
     cleaned: dict[str, Any] = {}
     for key, value in values.items():
         field = active_by_key.get(key)
+        is_incoming = incoming_keys is None or key in incoming_keys
         if field is None:
+            if is_incoming:
+                raise ValidationError(f"字段 {key} 已停用，不能写入")
             # 已软删除字段保留历史值，但不再参与必填与类型校验。
             cleaned[key] = value
             continue
         applies = str(field.applies_to or "ALL").upper()
         if case_type and applies != "ALL" and applies != str(case_type).upper():
+            if is_incoming:
+                raise ValidationError(
+                    f"字段 {field.label} 不适用于当前用例类型 {case_type}"
+                )
             cleaned[key] = value
             continue
-        cleaned[key] = _validate_value(field, value)
+        # 未在本次请求中修改的历史值原样保留，避免字段目录变更制造 422。
+        cleaned[key] = _validate_value(field, value) if is_incoming else value
     if enforce_required and case_type:
         missing = [
             field.label

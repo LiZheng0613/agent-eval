@@ -157,16 +157,22 @@ async def test_platform_user_and_role_strict_hierarchy() -> None:
             # 1. /users 与 /roles 返回准确的 can_manage / grantable 标志
             # 用户表可能已累积超过单页上限，跨页收集后再断言，避免数量增长导致误报。
             listed_users: list[dict[str, object]] = []
-            for user_page in (1, 2):
-                listed_users.extend(
-                    (
-                        await client.get(
-                            "/users",
-                            headers=mgr1_h,
-                            params={"page": user_page, "page_size": 100},
-                        )
-                    ).json()["items"]
-                )
+            user_page = 1
+            while user_page <= 100:
+                page_body = (
+                    await client.get(
+                        "/users",
+                        headers=mgr1_h,
+                        params={"page": user_page, "page_size": 100},
+                    )
+                ).json()
+                page_items = page_body.get("items") or []
+                listed_users.extend(page_items)
+                if not page_items or len(listed_users) >= int(
+                    page_body.get("total") or 0
+                ):
+                    break
+                user_page += 1
             by_id = {item["id"]: item for item in listed_users}
             assert by_id[normal.id]["can_manage"] is True
             assert by_id[mgr2.id]["can_manage"] is False

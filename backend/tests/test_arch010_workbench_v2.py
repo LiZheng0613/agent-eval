@@ -20,7 +20,15 @@ from sqlalchemy.exc import DBAPIError
 from starlette.datastructures import UploadFile
 
 from agent_eval.api.v1.case_workbench import batch_fields, get_case_facets
-from agent_eval.api.v1.cases import batch_delete_cases, import_cases
+from agent_eval.api.v1.case_workbench import router as workbench_router
+from agent_eval.api.v1.cases import (
+    _apply_case_workbench_filters,
+    _case_conditions,
+    _mark_debug_execution_timeout,
+    _normalize_custom_fields,
+    batch_delete_cases,
+    import_cases,
+)
 from agent_eval.api.v1.tasks import _refresh_purged_case_stats
 from agent_eval.core.context import CurrentUser, ProjectInfo, project_context
 from agent_eval.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -360,12 +368,13 @@ async def test_custom_field_label_formula_default_and_limit() -> None:
                         operator="tester",
                     )
         finally:
-            if created:
-                await db.execute(
-                    delete(CaseFieldDefinition).where(
-                        CaseFieldDefinition.id.in_(created)
-                    )
+            # 按本次测试的 suffix 兜底清理，避免中途失败把演示项目字段数顶到 30。
+            await db.execute(
+                delete(CaseFieldDefinition).where(
+                    CaseFieldDefinition.project_id == project_id,
+                    CaseFieldDefinition.key.like(f"%{suffix}%"),
                 )
+            )
             await db.commit()
 
 
@@ -660,6 +669,19 @@ async def test_batch_delete_uses_single_filtered_update() -> None:
                     CaseBatchDeleteRequest(owner=owner), db=db, user=user
                 )
             assert result.deleted >= 1
+            audit_count = int(
+                (
+                    await db.execute(
+                        select(func.count())
+                        .select_from(SysAuditLog)
+                        .where(
+                            SysAuditLog.project_id == project_id,
+                            SysAuditLog.action == "case:batch_delete",
+                        )
+                    )
+                ).scalar_one()
+            )
+            assert audit_count >= 1
             await db.refresh(case)
             assert case.deleted_at is not None
         finally:
@@ -901,3 +923,538 @@ async def test_facet_custom_dimension_returns_project_counts() -> None:
                 delete(CaseFieldDefinition).where(CaseFieldDefinition.id == field.id)
             )
             await db.commit()
+
+
+# ---------------------------------------------------------------------- #
+# Round 1 审计回归
+# ---------------------------------------------------------------------- #
+async def test_batch_fields_20_ids_audit_resource_id_fits_varchar64() -> None:
+    """P1-01：20+ case_ids 批量打标不再因审计 resource_id 超长 500。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    project = await _project_info(project_id)
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        cases = [
+            CaseModel(
+                project_id=project_id,
+                code=f"V2-BULK-{suffix}-{index}",
+                name="批量审计用例",
+                case_type="SINGLE",
+                query="测试",
+                lineage_key=uuid.uuid4().hex,
+            )
+            for index in range(20)
+        ]
+        db.add_all(cases)
+        await db.commit()
+        case_ids = [int(item.id) for item in cases]
+        audit_id: int | None = None
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                result = await batch_fields(
+                    BatchFieldsRequest(case_ids=case_ids, add_tags=["bulk"]),
+                    db=db,
+                    user=user,
+                    project=project,
+                )
+            assert result.updated == 20
+            audit = (
+                await db.execute(
+                    select(SysAuditLog)
+                    .where(
+                        SysAuditLog.project_id == project_id,
+                        SysAuditLog.action == "case:batch_fields",
+                    )
+                    .order_by(SysAuditLog.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one()
+            audit_id = audit.id
+            assert audit.resource_id is not None
+            assert len(audit.resource_id) <= 64
+            assert audit.detail["case_count"] == 20
+        finally:
+            await db.execute(delete(CaseModel).where(CaseModel.id.in_(case_ids)))
+            if audit_id is not None:
+                await db.execute(
+                    delete(SysAuditLog).where(SysAuditLog.id == audit_id)
+                )
+            await db.commit()
+
+
+async def test_priority_filter_and_exec_status_excludes_flaky() -> None:
+    """P1-07 / P2-03：priority 进入 SQL；PASS/FAIL 与 facets 统一排除波动。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        p0 = CaseModel(
+            project_id=project_id,
+            code=f"V2-PRI-{suffix}-P0",
+            name="优先级 P0",
+            case_type="SINGLE",
+            query="测试",
+            priority="P0",
+            lineage_key=uuid.uuid4().hex,
+        )
+        p1 = CaseModel(
+            project_id=project_id,
+            code=f"V2-PRI-{suffix}-P1",
+            name="优先级 P1",
+            case_type="SINGLE",
+            query="测试",
+            priority="P1",
+            lineage_key=uuid.uuid4().hex,
+        )
+        flaky = CaseModel(
+            project_id=project_id,
+            code=f"V2-FLAKY-{suffix}",
+            name="波动用例",
+            case_type="SINGLE",
+            query="测试",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add_all([p0, p1, flaky])
+        await db.flush()
+        db.add(
+            CaseExecutionStat(
+                project_id=project_id,
+                case_id=flaky.id,
+                env_scope_key=0,
+                last_execution_id=1,
+                last_status="PASS",
+                last_pass_flag=True,
+                sample_count_20=10,
+                pass_rate_20=0.5,
+                fail_streak=0,
+                flaky_score=0.6,
+                trend=["P", "F"],
+            )
+        )
+        await db.commit()
+        try:
+            priority_conditions = _case_conditions(priority="P0", keyword=suffix)
+            priority_conditions.append(CaseModel.project_id == project_id)
+            ids = set(
+                (
+                    await db.execute(
+                        select(CaseModel.id).where(*priority_conditions)
+                    )
+                ).scalars().all()
+            )
+            assert ids == {int(p0.id)}
+
+            def _conditions() -> list:
+                return [
+                    CaseModel.project_id == project_id,
+                    CaseModel.deleted_at.is_(None),
+                    CaseModel.code.like(f"%{suffix}%"),
+                ]
+
+            pass_conditions = _conditions()
+            stat, join = await _apply_case_workbench_filters(
+                db,
+                pass_conditions,
+                case_tier=None,
+                risk_level=None,
+                exec_env_id=None,
+                exec_status="PASS",
+                lucky_pass_only=False,
+                custom_filters=None,
+            )
+            pass_ids = set(
+                (
+                    await db.execute(
+                        select(CaseModel.id)
+                        .select_from(CaseModel)
+                        .outerjoin(stat, join)
+                        .where(*pass_conditions)
+                    )
+                ).scalars().all()
+            )
+            assert int(flaky.id) not in pass_ids
+
+            flaky_conditions = _conditions()
+            stat2, join2 = await _apply_case_workbench_filters(
+                db,
+                flaky_conditions,
+                case_tier=None,
+                risk_level=None,
+                exec_env_id=None,
+                exec_status="FLAKY",
+                lucky_pass_only=False,
+                custom_filters=None,
+            )
+            flaky_ids = set(
+                (
+                    await db.execute(
+                        select(CaseModel.id)
+                        .select_from(CaseModel)
+                        .outerjoin(stat2, join2)
+                        .where(*flaky_conditions)
+                    )
+                ).scalars().all()
+            )
+            assert flaky_ids == {int(flaky.id)}
+        finally:
+            await db.execute(
+                delete(CaseExecutionStat).where(
+                    CaseExecutionStat.case_id.in_(
+                        [int(p0.id), int(p1.id), int(flaky.id)]
+                    )
+                )
+            )
+            await db.execute(
+                delete(CaseModel).where(
+                    CaseModel.id.in_([int(p0.id), int(p1.id), int(flaky.id)])
+                )
+            )
+            await db.commit()
+
+
+async def test_normalize_custom_fields_uses_target_case_type() -> None:
+    """P2-04：自定义字段校验必须使用目标 case_type（更新时可能是新类型）。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        field = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"dyn_{suffix}",
+                "label": f"动态多轮字段 {suffix}",
+                "field_type": "TEXT",
+                "applies_to": "DYNAMIC_MULTI",
+            },
+            project_id=project_id,
+            operator=user.username,
+        )
+        field_id = int(field.id)
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                cleaned = await _normalize_custom_fields(
+                    db,
+                    {f"dyn_{suffix}": "值"},
+                    case_type="DYNAMIC_MULTI",
+                    incoming_keys={f"dyn_{suffix}"},
+                )
+                assert cleaned[f"dyn_{suffix}"] == "值"
+                with pytest.raises(ValidationError):
+                    await _normalize_custom_fields(
+                        db,
+                        {f"dyn_{suffix}": "值"},
+                        case_type="SINGLE",
+                        incoming_keys={f"dyn_{suffix}"},
+                    )
+        finally:
+            await db.rollback()
+            await db.execute(
+                delete(CaseFieldDefinition).where(CaseFieldDefinition.id == field_id)
+            )
+            await db.commit()
+
+
+def test_field_update_route_supports_put_and_patch() -> None:
+    """P2-06：字段更新契约同时支持 PUT / PATCH。"""
+    methods: set[str] = set()
+    for route in workbench_router.routes:
+        if getattr(route, "path", "") == "/cases/fields/{field_id}":
+            methods.update(getattr(route, "methods", set()) or set())
+    assert {"PUT", "PATCH"} <= methods
+
+
+def test_validate_view_config_rejects_dirty_v2_fields() -> None:
+    """P2-08 / P1-04：非法 facet / 列 / 搜索字段直接 422，合法 custom 保留。"""
+    with pytest.raises(ValidationError):
+        view_service.validate_view_config(
+            {"explorer": {"visible": True, "facetField": "business_line"}},
+            custom_keys=set(),
+        )
+    valid = view_service.validate_view_config(
+        {
+            "schema_version": 2,
+            "layout": "SPLIT",
+            "explorer": {"facetField": "custom:business_line"},
+            "searchFields": ["keyword", "custom:business_line"],
+            "columns": [{"key": "custom:business_line", "visible": True}],
+        },
+        custom_keys={"business_line"},
+    )
+    assert valid["explorer"]["facetField"] == "custom:business_line"
+    assert valid["layout"] == "SPLIT"
+    with pytest.raises(ValidationError):
+        view_service.validate_view_config(
+            {"columns": [{"key": "unknown_field"}]}, custom_keys=set()
+        )
+
+
+async def test_validate_custom_fields_rejects_incoming_deleted_or_mismatched() -> None:
+    """P2-28：新写入不允许命中软删 / 不适用字段，历史值仍可保留。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        deleted = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"gone_{suffix}",
+                "label": f"已删字段 {suffix}",
+                "field_type": "TEXT",
+            },
+            project_id=project_id,
+            operator="tester",
+        )
+        await field_service.delete_field_definition(
+            db,
+            field_id=deleted.id,
+            project_id=project_id,
+            operator="tester",
+        )
+        scoped = await field_service.create_field_definition(
+            db,
+            data={
+                "key": f"only_single_{suffix}",
+                "label": f"仅单轮 {suffix}",
+                "field_type": "TEXT",
+                "applies_to": "SINGLE",
+            },
+            project_id=project_id,
+            operator="tester",
+        )
+        try:
+            with pytest.raises(ValidationError):
+                await field_service.validate_custom_fields(
+                    db,
+                    {f"gone_{suffix}": "新值"},
+                    case_type="SINGLE",
+                    project_id=project_id,
+                    incoming_keys={f"gone_{suffix}"},
+                )
+            kept = await field_service.validate_custom_fields(
+                db,
+                {f"gone_{suffix}": "历史值"},
+                case_type="SINGLE",
+                project_id=project_id,
+                incoming_keys=set(),
+            )
+            assert kept[f"gone_{suffix}"] == "历史值"
+
+            with pytest.raises(ValidationError):
+                await field_service.validate_custom_fields(
+                    db,
+                    {f"only_single_{suffix}": "新值"},
+                    case_type="DYNAMIC_MULTI",
+                    project_id=project_id,
+                    incoming_keys={f"only_single_{suffix}"},
+                )
+        finally:
+            await db.execute(
+                delete(CaseFieldDefinition).where(
+                    CaseFieldDefinition.id.in_([deleted.id, scoped.id])
+                )
+            )
+            await db.commit()
+
+
+async def test_fail_streak_is_not_capped_by_sample_limit() -> None:
+    """P2-01：连续失败 60 次时 fail_streak 必须为 60，而不是 50。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-STREAK-{suffix}",
+            name="连败用例",
+            case_type="SINGLE",
+            query="测试",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.flush()
+        base = datetime.now() - timedelta(hours=2)
+        rows = [
+            ExecutionRecord(
+                project_id=project_id,
+                trace_uid=uuid.uuid4().hex,
+                case_id=case.id,
+                case_version=1,
+                source=ExecutionSource.BATCH.value,
+                status="PASS",
+                pass_flag=True,
+                started_at=base,
+                finished_at=base,
+            )
+        ]
+        for index in range(60):
+            finished = base + timedelta(minutes=index + 1)
+            rows.append(
+                ExecutionRecord(
+                    project_id=project_id,
+                    trace_uid=uuid.uuid4().hex,
+                    case_id=case.id,
+                    case_version=1,
+                    source=ExecutionSource.BATCH.value,
+                    status="FAIL",
+                    pass_flag=False,
+                    started_at=finished,
+                    finished_at=finished,
+                )
+            )
+        db.add_all(rows)
+        await db.commit()
+        try:
+            await refresh_case_execution_stat(
+                db, project_id=project_id, case_id=int(case.id)
+            )
+            stat = (
+                await db.execute(
+                    select(CaseExecutionStat).where(
+                        CaseExecutionStat.case_id == case.id,
+                        CaseExecutionStat.env_scope_key == 0,
+                    )
+                )
+            ).scalar_one()
+            assert int(stat.fail_streak) == 60
+        finally:
+            await db.execute(
+                delete(CaseExecutionStat).where(
+                    CaseExecutionStat.case_id == case.id
+                )
+            )
+            await db.execute(
+                delete(ExecutionRecord).where(ExecutionRecord.case_id == case.id)
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id == case.id))
+            await db.commit()
+
+
+async def test_debug_timeout_does_not_overwrite_aborted() -> None:
+    """P2-24：主动 ABORTED 的记录不被超时收口改成 ERROR。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-ABORT-{suffix}",
+            name="中止用例",
+            case_type="SINGLE",
+            query="测试",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add(case)
+        await db.flush()
+        aborted = ExecutionRecord(
+            project_id=project_id,
+            trace_uid=uuid.uuid4().hex,
+            case_id=case.id,
+            case_version=1,
+            source=ExecutionSource.DEBUG.value,
+            status="ABORTED",
+            pass_flag=False,
+            started_at=datetime.now(),
+            finished_at=datetime.now(),
+        )
+        running = ExecutionRecord(
+            project_id=project_id,
+            trace_uid=uuid.uuid4().hex,
+            case_id=case.id,
+            case_version=1,
+            source=ExecutionSource.DEBUG.value,
+            status="RUNNING",
+            pass_flag=None,
+            started_at=datetime.now(),
+        )
+        db.add_all([aborted, running])
+        await db.commit()
+        aborted_id, running_id, case_id = int(aborted.id), int(running.id), int(case.id)
+        try:
+            await _mark_debug_execution_timeout(aborted_id, "调试超时")
+            await _mark_debug_execution_timeout(running_id, "调试超时")
+            await db.rollback()
+            assert (
+                await db.scalar(
+                    select(ExecutionRecord.status).where(
+                        ExecutionRecord.id == aborted_id
+                    )
+                )
+            ) == "ABORTED"
+            assert (
+                await db.scalar(
+                    select(ExecutionRecord.status).where(
+                        ExecutionRecord.id == running_id
+                    )
+                )
+            ) == "ERROR"
+        finally:
+            await db.execute(
+                delete(CaseExecutionStat).where(CaseExecutionStat.case_id == case_id)
+            )
+            await db.execute(
+                delete(ExecutionRecord).where(
+                    ExecutionRecord.id.in_([aborted_id, running_id])
+                )
+            )
+            await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+
+def test_batch_delete_schema_does_not_treat_exec_env_as_filter() -> None:
+    """P2-27：exec_env_id 只是统计口径，不能单独放行删除；priority 是有效条件。"""
+    with pytest.raises(PydanticValidationError):
+        CaseBatchDeleteRequest(exec_env_id=5)
+    assert CaseBatchDeleteRequest(priority="P0").priority == "P0"
+
+
+def test_seed_team_view_uses_custom_facet_prefix() -> None:
+    """P1-04：演示团队视图 facetField 必须带 custom: 前缀。"""
+    from agent_eval.db.seed_demo_support import _WORKBENCH_TEAM_VIEW
+
+    assert _WORKBENCH_TEAM_VIEW["explorer"]["facetField"] == "custom:business_line"
+
+
+def test_excel_formula_quote_round_trip_preserves_leading_spaces() -> None:
+    """P3-18：导出的 '  =SUM 再次导入后不再残留防注入单引号。"""
+    payload = export_cases_xlsx(
+        [
+            {
+                "code": "C-FORMULA",
+                "name": "  =SUM(A1)",
+                "case_type": "SINGLE",
+            }
+        ],
+        [],
+    )
+    records = parse_excel(payload, [])
+    assert not records[0]["name"].startswith("'")
+    assert records[0]["name"] == "=SUM(A1)"
+
+
+async def test_mcp_search_cases_forwards_priority_custom_and_lucky() -> None:
+    """P3-19：MCP search_cases 与 REST 列表筛选能力对齐。"""
+    from agent_eval.mcp.tools.cases import _CASE_FILTER_KEYS, search_cases
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.params: dict[str, object] = {}
+
+        async def request_json(self, method, path, params=None):
+            self.params = dict(params or {})
+            return {"items": [], "total": 0}
+
+    client = FakeClient()
+    await search_cases(
+        client,  # type: ignore[arg-type]
+        priority="P0",
+        lucky_pass_only=True,
+        custom_filters='{"business_line":"账单"}',
+    )
+    assert client.params["priority"] == "P0"
+    assert client.params["lucky_pass_only"] is True
+    assert client.params["custom_filters"] == '{"business_line":"账单"}'
+    for key in ("priority", "custom_filters", "lucky_pass_only"):
+        assert key in _CASE_FILTER_KEYS

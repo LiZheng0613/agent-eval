@@ -305,4 +305,101 @@ describe('ARCH-010 v2 工作台组件', () => {
     expect(payload.applyScope).toBe(false)
     expect(payload.forceCreate).toBe(false)
   })
+
+  it('P0-01 新建视图走独立事件，主保存按钮显式传 forceCreate', async () => {
+    const config = defaultWorkbenchConfig()
+    const wrapper = mountComponent(CaseViewSettingsDrawer, {
+      modelValue: true,
+      config,
+      views: [],
+      activeViewId: 11,
+      defaultViewId: null,
+      dirty: false,
+      canUpdate: true,
+      columnCatalog: [descriptor({ key: 'code' })],
+      filterCatalog: [{ key: 'keyword', label: '关键词搜索', control: 'text' }],
+      identity: { name: '既有视图', description: null, scope: 'PERSONAL' },
+      creatingNewView: true,
+      saving: false,
+    })
+    const save = wrapper.findAll('button').find((button) => button.text().includes('保存并生效'))
+    await save!.trigger('click')
+    const payload = wrapper.emitted('save')?.[0]?.[0] as { forceCreate: boolean }
+    expect(payload.forceCreate).toBe(true)
+
+    const newView = wrapper.findAll('button').find((button) => button.text().includes('新建视图'))
+    await newView!.trigger('click')
+    const next = wrapper.emitted('new-view')?.[0]?.[0] as CaseWorkbenchConfig
+    expect(next.layout).toBe('TABLE')
+    expect(next.searchFields).toEqual([])
+  })
+
+  it('P1-05 抽屉重新打开时从草稿身份字段恢复名称 / 说明', () => {
+    const wrapper = mountComponent(CaseViewSettingsDrawer, {
+      modelValue: true,
+      config: defaultWorkbenchConfig(),
+      views: [],
+      activeViewId: 11,
+      defaultViewId: null,
+      dirty: true,
+      canUpdate: true,
+      columnCatalog: [descriptor({ key: 'code' })],
+      filterCatalog: [{ key: 'keyword', label: '关键词搜索', control: 'text' }],
+      identity: {
+        name: '本周失败排查',
+        description: '只看 P0 失败',
+        scope: 'PERSONAL',
+      },
+      saving: false,
+    })
+    const nameInput = wrapper.find('.case-form-grid input')
+    expect((nameInput.element as HTMLInputElement).value).toBe('本周失败排查')
+    const inputs = wrapper.findAll('.case-form-grid input')
+    expect((inputs.at(-1)!.element as HTMLInputElement).value).toBe('只看 P0 失败')
+  })
+
+  it('P1-06 / P2-11 运行态 case_type 与自定义多选筛选发出正确值', async () => {
+    const filters = emptyRuntimeFilters()
+    const wrapper = mountComponent(CaseRuntimeSearchBar, {
+      filters,
+      descriptors: [
+        {
+          key: 'case_type',
+          label: '用例类型',
+          control: 'select',
+          options: [
+            { value: '', label: '全部类型' },
+            { value: 'SINGLE', label: '单轮' },
+          ],
+        },
+        {
+          key: 'custom:audience',
+          label: '适用人群',
+          control: 'multi',
+          options: [
+            { value: '企业', label: '企业' },
+            { value: '个人', label: '个人' },
+          ],
+        },
+      ],
+      presetRules: [],
+      activeTag: '',
+      hasRuntimeInput: false,
+    })
+    await wrapper.findAll('select').at(0)!.setValue('SINGLE')
+    expect(wrapper.emitted('update-field')?.at(-1)).toEqual([
+      'case_type',
+      'SINGLE',
+    ])
+
+    const multi = wrapper.findAll('select').at(1)!
+    const options = multi.findAll('option')
+    ;(options[0].element as HTMLOptionElement).selected = true
+    ;(options[1].element as HTMLOptionElement).selected = true
+    await multi.trigger('change')
+    expect(wrapper.emitted('update-field')?.at(-1)).toEqual([
+      'custom:audience',
+      ['企业', '个人'],
+    ])
+  })
 })

@@ -89,13 +89,8 @@ async def test_debug_case_hard_timeout_marks_error(monkeypatch: pytest.MonkeyPat
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            # 模拟执行器取消时写 ABORTED 的行为，验证超时收口能覆盖为 ERROR
-            async with open_bypass_session() as db:
-                record = await db.get(ExecutionRecord, int(row))
-                if record is not None:
-                    record.status = ExecutionStatus.ABORTED.value
-                    record.finished_at = now()
-                    await db.commit()
+            # P2-24：主动中止的 ABORTED 记录不应被超时收口覆盖为 ERROR；
+            # 这里不再模拟执行器写 ABORTED，超时收口只负责 RUNNING -> ERROR。
             raise
         return int(row)
 

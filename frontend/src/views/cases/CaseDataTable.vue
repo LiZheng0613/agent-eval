@@ -157,8 +157,10 @@ function cellText(item: TestCase, key: string): string {
   }
 }
 
+const selectedSet = computed(() => new Set(props.selectedIds))
+
 function isSelected(id: number): boolean {
-  return props.selectedIds.includes(id)
+  return selectedSet.value.has(id)
 }
 
 function toggleRow(id: number): void {

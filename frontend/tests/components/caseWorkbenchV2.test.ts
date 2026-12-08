@@ -24,12 +24,14 @@ vi.mock('../../src/api/caseWorkbench', () => ({ caseWorkbenchApi: api }))
 import { useCaseWorkbenchStore } from '../../src/stores/caseWorkbench'
 import type { CaseSavedView } from '../../src/types'
 import {
+  applyFacetSelection,
   clearMissingCustomFields,
   defaultWorkbenchConfig,
+  emptyRuntimeFilters,
+  mergeFilters,
   sanitizeWorkbenchConfig,
   serializeWorkbenchConfig,
   toCaseListQuery,
-  emptyRuntimeFilters,
 } from '../../src/utils/caseWorkbench'
 
 function savedView(overrides: Partial<CaseSavedView> = {}): CaseSavedView {
@@ -94,6 +96,21 @@ describe('ARCH-010 v2 工作台 Store 三条铁律', () => {
   it('存在用户默认视图时进入即按保存配置生效（SPLIT / 定制搜索栏 / 预置失败条件）', async () => {
     api.views.mockResolvedValue([savedView()])
     api.defaultView.mockResolvedValue({ view_id: 11 })
+    api.fields.mockResolvedValue([
+      {
+        id: 2,
+        key: 'business_line',
+        label: '业务线',
+        field_type: 'TEXT',
+        options: null,
+        required: false,
+        default_value: null,
+        applies_to: 'ALL',
+        show_in_list: true,
+        sort_order: 1,
+        is_system: false,
+      },
+    ])
 
     const store = useCaseWorkbenchStore()
     store.initScope(1, 1)
@@ -181,6 +198,99 @@ describe('ARCH-010 v2 工作台 Store 三条铁律', () => {
 
     expect(store.fields.map((field) => field.key)).toEqual(['launch_batch'])
   })
+
+  it('P0-01 新建视图后保存必须 createView，绝不覆盖当前激活视图', async () => {
+    api.views.mockResolvedValue([savedView()])
+    api.defaultView.mockResolvedValue({ view_id: 11 })
+
+    const store = useCaseWorkbenchStore()
+    store.initScope(1, 1)
+    await store.loadMeta({ applyDefault: true })
+    expect(store.activeViewId).toBe(11)
+
+    store.startNewView(defaultWorkbenchConfig())
+    expect(store.creatingNewView).toBe(true)
+    expect(store.draftDirty).toBe(true)
+
+    api.createView.mockResolvedValue(savedView({ id: 12, name: '新建自定义视图' }))
+    await store.saveDraft({ name: '新建自定义视图', scope: 'PERSONAL' })
+
+    expect(api.createView).toHaveBeenCalledTimes(1)
+    expect(api.updateView).not.toHaveBeenCalled()
+    expect(store.activeViewId).toBe(12)
+    expect(store.creatingNewView).toBe(false)
+  })
+
+  it('P1-05 名称 / 说明 / 范围纳入草稿，仅改名称也算 dirty 且刷新后保留', async () => {
+    api.views.mockResolvedValue([savedView()])
+    api.defaultView.mockResolvedValue({ view_id: 11 })
+
+    const store = useCaseWorkbenchStore()
+    store.initScope(1, 1)
+    await store.loadMeta({ applyDefault: true })
+    store.beginDraft()
+    store.setDraftIdentity({ name: '本周失败排查' })
+
+    expect(store.draftDirty).toBe(true)
+    expect(store.effectiveIdentity.name).toBe('本周失败排查')
+
+    setActivePinia(createPinia())
+    const restored = useCaseWorkbenchStore()
+    api.views.mockResolvedValue([savedView()])
+    restored.initScope(1, 1)
+    await restored.loadMeta({ applyDefault: true })
+    expect(restored.effectiveIdentity.name).toBe('本周失败排查')
+    expect(restored.draftDirty).toBe(true)
+  })
+
+  it('P1-09 刷新恢复草稿时保留 custom 列的显隐 / 顺序，字段目录就绪后再 reconcile', async () => {
+    const draftConfig = defaultWorkbenchConfig()
+    draftConfig.columns = [
+      { key: 'code', visible: true, pinned: true },
+      { key: 'custom:business_line', visible: false, pinned: true },
+    ]
+    localStorage.setItem(
+      'agent_eval_case_workbench_v2:1:1',
+      JSON.stringify({
+        config: draftConfig,
+        activeViewId: 11,
+        savedAt: Date.now(),
+      }),
+    )
+    api.fields.mockResolvedValue([
+      {
+        id: 2,
+        key: 'business_line',
+        label: '业务线',
+        field_type: 'TEXT',
+        options: null,
+        required: false,
+        default_value: null,
+        applies_to: 'ALL',
+        show_in_list: true,
+        sort_order: 1,
+        is_system: false,
+      },
+    ])
+    api.views.mockResolvedValue([savedView()])
+
+    const store = useCaseWorkbenchStore()
+    store.initScope(1, 1)
+    // 字段目录尚未加载：草稿中的 custom 列此时不能被删除。
+    expect(
+      store.draftConfig?.columns.some((column) => column.key === 'custom:business_line'),
+    ).toBe(true)
+    await store.loadMeta({ applyDefault: true })
+
+    const custom = store.effectiveConfig.columns.find(
+      (column) => column.key === 'custom:business_line',
+    )
+    expect(custom).toEqual({
+      key: 'custom:business_line',
+      visible: false,
+      pinned: true,
+    })
+  })
 })
 
 describe('ARCH-010 v2 查询与字段清理口径', () => {
@@ -219,5 +329,57 @@ describe('ARCH-010 v2 查询与字段清理口径', () => {
     expect(fallback.layout).toBe('TABLE')
     const config = defaultWorkbenchConfig()
     expect(serializeWorkbenchConfig(config)).toBe(serializeWorkbenchConfig(fallback))
+  })
+
+  it('P1-02 运行态筛选覆盖视图预置规则，而不是被预置覆盖', () => {
+    const config = defaultWorkbenchConfig()
+    config.presetRules = [{ field: 'exec_status', value: 'FAIL' }]
+    const runtime = { ...emptyRuntimeFilters(), execStatus: 'PASS' as const }
+    const query = toCaseListQuery(config, runtime, 1, 20)
+    expect(query.exec_status).toBe('PASS')
+    expect(mergeFilters(config, runtime).execStatus).toBe('PASS')
+
+    const fallback = toCaseListQuery(config, emptyRuntimeFilters(), 1, 20)
+    expect(fallback.exec_status).toBe('FAIL')
+  })
+
+  it('P1-06 case_type 运行态筛选进入 customFilters 并出现在查询参数', () => {
+    const config = defaultWorkbenchConfig()
+    const runtime = emptyRuntimeFilters()
+    runtime.customFilters.case_type = 'SINGLE'
+    const query = toCaseListQuery(config, runtime, 1, 20)
+    expect(query.case_type).toBe('SINGLE')
+    expect(query.custom_filters).toBeUndefined()
+  })
+
+  it('P2-11 MULTI_SELECT 自定义筛选以数组发送 JSONB 条件', () => {
+    const config = defaultWorkbenchConfig()
+    const runtime = emptyRuntimeFilters()
+    runtime.customFilters.audience = ['企业', '个人']
+    const query = toCaseListQuery(config, runtime, 1, 20)
+    expect(query.custom_filters).toBe('{"audience":["企业","个人"]}')
+  })
+
+  it('P2-10 未设置/未分配统一映射 __EMPTY__ 哨兵', () => {
+    const owner = applyFacetSelection(emptyRuntimeFilters(), 'owner', '未分配')
+    expect(owner.owner).toBe('__EMPTY__')
+    const priority = applyFacetSelection(emptyRuntimeFilters(), 'priority', '未设置')
+    expect(priority.priority).toBe('__EMPTY__')
+    const custom = applyFacetSelection(emptyRuntimeFilters(), 'custom:business_line', '未设置')
+    expect(custom.customFilters.business_line).toBe('__EMPTY__')
+  })
+
+  it('P2-09 custom:<key> 分组与 facet 能通过白名单，非法 key 回退默认', () => {
+    const config = sanitizeWorkbenchConfig({
+      groupBy: 'custom:business_line',
+      explorer: { visible: true, facetField: 'custom:business_line', showTags: true },
+    })
+    expect(config.groupBy).toBe('custom:business_line')
+    expect(config.explorer.facetField).toBe('custom:business_line')
+
+    const fallback = sanitizeWorkbenchConfig({
+      explorer: { visible: true, facetField: 'business_line', showTags: true },
+    })
+    expect(fallback.explorer.facetField).toBe('case_tier')
   })
 })

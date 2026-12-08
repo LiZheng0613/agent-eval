@@ -1184,7 +1184,7 @@ export interface CaseColumnDescriptor {
 export interface CaseFilterDescriptor {
   key: string
   label: string
-  control: 'text' | 'select'
+  control: 'text' | 'select' | 'multi'
   placeholder?: string
   options?: CaseFieldOption[]
   facetField?: string

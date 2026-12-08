@@ -2,11 +2,13 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import { caseWorkbenchApi } from '../api/caseWorkbench'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusPill from '../components/StatusPill.vue'
 import TestCaseDrawer from './components/TestCaseDrawer.vue'
 import type {
+  CaseFieldDefinition,
   CasePayload,
   Environment,
   ExecutionDetail,
@@ -75,6 +77,7 @@ const item = ref<TestCase | null>(null)
 const environments = ref<Environment[]>([])
 const templates = ref<PromptListItem[]>([])
 const models = ref<ModelConfig[]>([])
+const fields = ref<CaseFieldDefinition[]>([])
 
 const loading = ref(true)
 const loadError = ref('')
@@ -175,7 +178,7 @@ async function loadAll(): Promise<void> {
   loading.value = true
   loadError.value = ''
   try {
-    const [caseData, envPage, templatePage, modelPage] = await Promise.all([
+    const [caseData, envPage, templatePage, modelPage, fieldRows] = await Promise.all([
       api.cases.get(id),
       canInProject('environment:read')
         ? api.environments.list({ page_size: 200 }).catch(() => ({ items: [] as Environment[] }))
@@ -186,6 +189,7 @@ async function loadAll(): Promise<void> {
       canInProject('model:read')
         ? api.models.list({ page_size: 200 }).catch(() => ({ items: [] as ModelConfig[] }))
         : Promise.resolve({ items: [] as ModelConfig[] }),
+      caseWorkbenchApi.fields().catch(() => [] as CaseFieldDefinition[]),
     ])
     if (seq !== loadSeq) return
     item.value = caseData
@@ -193,6 +197,7 @@ async function loadAll(): Promise<void> {
     environments.value = envPage.items
     templates.value = templatePage.items
     models.value = modelPage.items
+    fields.value = fieldRows
   environmentId.value = caseData.environment_id ?? null
   void loadQaDebugTargets()
 } catch (exc) {
@@ -518,6 +523,7 @@ watch(
                 :environments="environments"
                 :templates="templates"
                 :models="models"
+                :fields="fields"
                 :saving="saving"
                 :running="running"
                 v-model:environment-id="environmentId"

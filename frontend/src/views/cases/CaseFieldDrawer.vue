@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import type {
   CaseFieldDefinition,
   CaseFieldDefinitionPayload,
   CaseFieldOption,
   CaseFieldType,
 } from '../../types'
+import { useConfirm } from '../../composables/useConfirm'
 
-defineProps<{
+const props = defineProps<{
   fields: CaseFieldDefinition[]
   canUpdate: boolean
 }>()
@@ -22,7 +23,34 @@ const emit = defineEmits<{
   (event: 'delete-field', id: number): void
 }>()
 
+const confirm = useConfirm()
 const editingId = ref<number | null>(null)
+const pending = ref<{
+  mode: 'create' | 'update'
+  key?: string
+  id?: number
+  label: string
+} | null>(null)
+
+// 只有父级字段目录真正出现新增/更新后才清空表单；API 失败时保留用户输入。
+watch(
+  () => props.fields,
+  () => {
+    const action = pending.value
+    if (!action) return
+    const hit =
+      action.mode === 'create'
+        ? props.fields.some((field) => field.key === action.key)
+        : props.fields.some(
+            (field) => field.id === action.id && field.label === action.label,
+          )
+    if (hit) {
+      pending.value = null
+      resetForm()
+    }
+  },
+  { deep: true },
+)
 
 const form = reactive<{
   key: string
@@ -118,12 +146,31 @@ function submit(): void {
     show_in_list: form.showInList,
   }
   if (editingId.value !== null) {
+    pending.value = {
+      mode: 'update',
+      id: editingId.value,
+      label: shared.label,
+    }
     emit('update-field', { id: editingId.value, payload: shared })
   } else {
     if (!form.key.trim()) return
+    pending.value = { mode: 'create', key: form.key.trim(), label: shared.label }
     emit('create-field', { key: form.key.trim(), ...shared })
   }
-  resetForm()
+}
+
+async function requestDelete(field: CaseFieldDefinition): Promise<void> {
+  const ok = await confirm({
+    title: '软删除自定义字段',
+    message: `确定停用字段「${field.label}」吗？`,
+    detail: '已有用例中的历史值会保留，但该字段不再出现在新建 / 编辑入口。',
+    confirmText: '停用字段',
+    cancelText: '取消',
+    tone: 'warning',
+    icon: 'warning',
+  })
+  if (!ok) return
+  emit('delete-field', field.id)
 }
 </script>
 
@@ -163,7 +210,7 @@ function submit(): void {
             type="button"
             class="case-icon-btn"
             title="软删除字段"
-            @click="emit('delete-field', field.id)"
+            @click="requestDelete(field)"
           >
             🗑
           </button>
