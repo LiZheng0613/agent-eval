@@ -80,6 +80,8 @@ FLOAT_FIELDS = {"pass_threshold"}
 MAX_CELL_LENGTH = 32000
 #: ARCH-010：自定义字段动态列前缀（导出 / 导入共用）。
 CUSTOM_FIELD_PREFIX = "custom:"
+#: R3-P3-01：导出时为已软删字段追加的列名后缀；导入侧需能识别并回填历史值。
+CUSTOM_FIELD_DISABLED_SUFFIX = "（已停用）"
 #: 单次用例导出行数上限（AUDIT-048）：防止大项目一次性构建导致 OOM。
 MAX_CASE_EXPORT_ROWS = 10000
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -248,6 +250,16 @@ def parse_excel(
         key_to_index: dict[str, int] = {}
         for index, label in enumerate(header):
             key = label_to_key.get(label)
+            if key is None and label.endswith(CUSTOM_FIELD_DISABLED_SUFFIX):
+                # R3-P3-01：兼容导出文件里的“（已停用）”列，即使调用方只传入
+                # 启用字段定义，也能按去掉后缀的 label / key 回填历史值。
+                base_label = label[: -len(CUSTOM_FIELD_DISABLED_SUFFIX)].strip()
+                if base_label:
+                    key = label_to_key.get(base_label)
+                    if key is None and (
+                        f"{CUSTOM_FIELD_PREFIX}{base_label}" in column_keys
+                    ):
+                        key = f"{CUSTOM_FIELD_PREFIX}{base_label}"
             if key is None:
                 # 允许直接使用英文字段名 / 自定义字段 key
                 if label in column_keys:

@@ -750,7 +750,9 @@ async def test_alembic_single_head_includes_new_migration() -> None:
     # ARCH-009: i4d5e6f7a8b9 (unified approval_request)
     # INFO-01: j5e6f7a8b9c0 (preset role permission backfill)
     # ARCH-010 v2: l7f8a9b0c1d2 (case asset workbench v2)
-    assert heads == ["l7f8a9b0c1d2"]
+    # ARCH-010 v2: m8g9h0i1j2k3 (RLS policy repair for stale revisions)
+    assert heads == ["m8g9h0i1j2k3"]
+    assert script.get_revision("m8g9h0i1j2k3").down_revision == "l7f8a9b0c1d2"
     assert script.get_revision("l7f8a9b0c1d2").down_revision == "j5e6f7a8b9c0"
     assert script.get_revision("g1a2b3c4d5e6").down_revision == "f6c2a8d4e1b9"
     assert script.get_revision("f6c2a8d4e1b9").down_revision == "e5f7a9c3b1d2"

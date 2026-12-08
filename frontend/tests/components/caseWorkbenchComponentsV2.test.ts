@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
 
+import CaseExplorerSidebar from '../../src/views/cases/CaseExplorerSidebar.vue'
 import CaseDataTable from '../../src/views/cases/CaseDataTable.vue'
 import CaseCardWall from '../../src/views/cases/CaseCardWall.vue'
 import CaseSplitView from '../../src/views/cases/CaseSplitView.vue'
@@ -426,5 +427,26 @@ describe('ARCH-010 v2 工作台组件', () => {
     const options = wrapper.findAll('select').at(0)!.findAll('option')
     expect((options[0].element as HTMLOptionElement).selected).toBe(true)
     expect((options[1].element as HTMLOptionElement).selected).toBe(false)
+  })
+
+  it('R3-P3-02 侧栏 facets 复用 formatFacetValue，执行异常显示中文文案', () => {
+    const wrapper = mountComponent(CaseExplorerSidebar, {
+      visible: true,
+      facetField: 'exec_status',
+      facetLabel: '执行状态',
+      items: [
+        { value: 'ERROR', count: 3 },
+        { value: 'NEVER', count: 1 },
+      ],
+      tags: [],
+      activeFacetValue: '',
+      activeTag: '',
+      total: 4,
+      showTags: false,
+    })
+    const text = wrapper.text()
+    expect(text).toContain('执行异常')
+    expect(text).toContain('从未执行')
+    expect(text).not.toContain('ERROR')
   })
 })

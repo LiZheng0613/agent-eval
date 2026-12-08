@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { CaseFacetItem, CaseFacetTagItem } from '../../types'
+import { formatFacetValue } from '../../utils/caseWorkbench'
 
 withDefaults(
   defineProps<{
@@ -21,27 +22,6 @@ const emit = defineEmits<{
   (event: 'select-facet', value: string): void
   (event: 'select-tag', tag: string): void
 }>()
-
-function formatValue(value: string): string {
-  const labels: Record<string, string> = {
-    PASS: '最近通过',
-    FAIL: '最近失败',
-    FLAKY: '波动',
-    NEVER: '从未执行',
-    QA_GOLDEN: '黄金集',
-    QA_BASELINE: '基准集',
-    DEV_WORKING: '开发稿',
-    ACTIVE: '启用',
-    DRAFT: '草稿',
-    DISABLED: '停用',
-    LOW: '低风险',
-    HIGH: '高风险',
-    SINGLE: '单轮',
-    STATIC_MULTI: '静态多轮',
-    DYNAMIC_MULTI: '动态多轮',
-  }
-  return labels[value] ?? value
-}
 </script>
 
 <template>
@@ -71,7 +51,7 @@ function formatValue(value: string): string {
           @click="emit('select-facet', item.value)"
         >
           <span class="case-explorer-dot" style="background: #6366f1" />
-          <span class="case-explorer-row__name" :title="item.value">{{ formatValue(item.value) }}</span>
+          <span class="case-explorer-row__name" :title="item.value">{{ formatFacetValue(facetField, item.value) }}</span>
           <span class="case-explorer-row__count">{{ item.count }}</span>
         </button>
         <div v-if="loading && !items.length" class="case-explorer-hint">聚合统计中…</div>

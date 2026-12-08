@@ -129,6 +129,7 @@ from agent_eval.services.io.case_import import (
     resolve_references,
 )
 from agent_eval.services.io.excel import (
+    CUSTOM_FIELD_DISABLED_SUFFIX,
     EXCEL_COLUMNS,
     MAX_CASE_EXPORT_ROWS,
     assert_import_row_count,
@@ -1052,16 +1053,30 @@ async def export_cases(
         if isinstance(case.custom_fields, dict):
             used_custom_keys.update(str(key) for key in case.custom_fields)
     field_definitions = []
-    for field in await field_service.list_field_definitions(
+    # R3-P3-07：同一 key 可能同时存在“已软删定义 + 重建的启用定义”。
+    # 导出按 key 去重且 active 优先，避免生成两个 custom:<key> 列。
+    seen_field_keys: set[str] = set()
+    all_field_definitions = await field_service.list_field_definitions(
         db, include_deleted=True, project_id=current_project_id()
-    ):
-        if field.deleted_at is not None:
-            if field.key not in used_custom_keys:
-                continue
-            label = f"{field.label}（已停用）"
-        else:
-            label = field.label
-        field_definitions.append({"key": field.key, "label": label})
+    )
+    active_field_definitions = [
+        field for field in all_field_definitions if field.deleted_at is None
+    ]
+    deleted_field_definitions = [
+        field for field in all_field_definitions if field.deleted_at is not None
+    ]
+    for field in active_field_definitions:
+        if field.key in seen_field_keys:
+            continue
+        seen_field_keys.add(field.key)
+        field_definitions.append({"key": field.key, "label": field.label})
+    for field in deleted_field_definitions:
+        if field.key in seen_field_keys or field.key not in used_custom_keys:
+            continue
+        seen_field_keys.add(field.key)
+        field_definitions.append(
+            {"key": field.key, "label": f"{field.label}（已停用）"}
+        )
     content = await asyncio.to_thread(
         export_cases_xlsx, rows_for_xlsx, field_definitions
     )
@@ -1098,6 +1113,7 @@ async def import_cases(
     field_defs_models = await field_service.list_field_definitions(
         db, project_id=current_project_id()
     )
+    active_field_keys = {field.key for field in field_defs_models}
     field_defs = [
         {"key": field.key, "label": field.label} for field in field_defs_models
     ]
@@ -1106,6 +1122,17 @@ async def import_cases(
     # 避免逐行调用 validate/default 时重复查询 2N 次。
     field_defs_for_validation = await field_service.list_field_definitions(
         db, include_deleted=True, project_id=current_project_id()
+    )
+    # R3-P3-01：导出把软删字段列命名为“label（已停用）”，导入必须能识别，
+    # 否则“导出 → 归档 → 再导入”会静默丢历史值。已重建同 key 的启用字段
+    # 优先，软删定义不再追加重复列。
+    field_defs.extend(
+        {
+            "key": field.key,
+            "label": f"{field.label}{CUSTOM_FIELD_DISABLED_SUFFIX}",
+        }
+        for field in field_defs_for_validation
+        if field.deleted_at is not None and field.key not in active_field_keys
     )
     records = await asyncio.to_thread(parse_excel, raw, field_defs)
     # P2-05：Excel 单次导入行数封顶
@@ -1256,6 +1283,11 @@ async def import_cases(
             cleaned, row_warnings = normalize_record(record)
             warnings.extend(row_warnings)
             custom_values = extract_custom_fields(cleaned)
+            # R3-P3-01：只有启用字段算“本次显式写入”；软删字段的历史值
+            # 允许随归档文件回填，但不参与类型 / 必填校验。
+            incoming_custom_keys = {
+                key for key in custom_values if key in active_field_keys
+            }
             if custom_values:
                 cleaned["custom_fields"] = {
                     key: field_service.coerce_excel_custom_value(field, value)
@@ -1295,6 +1327,7 @@ async def import_cases(
                     case_type=str(cleaned.get("case_type") or "SINGLE"),
                     apply_defaults=True,
                     field_defs=field_defs_for_validation,
+                    incoming_keys=incoming_custom_keys if custom_values else None,
                 )
                 data = CaseCreate(**cleaned).model_dump()
                 _enforce_case_workflow_rbac(user, data, explicit_fields=set(cleaned))
@@ -1366,7 +1399,7 @@ async def import_cases(
                             case_type=str(existing.case_type),
                             project_id=current_project_id(),
                             field_defs=field_defs_for_validation,
-                            incoming_keys=set(incoming_custom.keys()),
+                            incoming_keys=incoming_custom_keys,
                         )
                     )
                 _enforce_case_workflow_rbac(user, updates, existing=existing)
@@ -1800,19 +1833,52 @@ async def batch_delete_cases(
         ]
         if project_id is not None:
             count_conditions.append(TestCase.project_id == project_id)
-        matched_count = int(
-            await db.scalar(
-                select(func.count()).select_from(TestCase).where(*count_conditions)
-            )
-            or 0
+        existing_ids = set(
+            (
+                await db.execute(select(TestCase.id).where(*count_conditions))
+            ).scalars().all()
         )
+        matched_count = len(existing_ids)
+        missing = [case_id for case_id in case_ids if case_id not in existing_ids]
+        project_total = 0
+        if project_id is not None:
+            project_total = int(
+                await db.scalar(
+                    select(func.count())
+                    .select_from(TestCase)
+                    .where(
+                        TestCase.project_id == project_id,
+                        TestCase.deleted_at.is_(None),
+                    )
+                )
+                or 0
+            )
+        # R3-P3-03：ids 模式同样受影响面守卫约束，避免“先全选筛选结果再按
+        # ids 删除”绕过 filters 模式的阈值。
+        full_project = project_total > 0 and matched_count >= project_total
+        if (
+            not payload.confirm_full_project
+            and not payload.dry_run
+            and (
+                (full_project and matched_count >= WARN_DELETE_THRESHOLD)
+                or matched_count >= CONFIRM_DELETE_THRESHOLD
+            )
+        ):
+            raise ValidationError(
+                f"本次将软删除 {matched_count}/{project_total} 条用例，"
+                "影响面过大；请传 confirm_full_project=true 确认，"
+                "或传 dry_run=true 先预览"
+            )
         if payload.dry_run:
+            message = f"预演：将删除 {matched_count} 条用例（未执行）"
+            if missing:
+                message += f"，{len(missing)} 条不存在或已删除"
             return CaseBatchDeleteResult(
                 deleted=0,
-                missing=[],
+                missing=missing,
                 matched_count=matched_count,
                 dry_run=True,
-                message=f"预演：将删除 {matched_count} 条用例（未执行）",
+                message=message,
             )
         for start in range(0, len(case_ids), 500):
             chunk = case_ids[start : start + 500]
@@ -2584,16 +2650,11 @@ async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
             update(ExecutionRecord)
             .where(
                 ExecutionRecord.id == execution_id,
-                # R2-P1-01：正常取消收口 RUNNING/PENDING/QUEUED；同时兼容
-                # 旧执行器在 timeout_event 未接通时先写 ABORTED 的历史行为。
-                # 真正的主动终止会带非空 error_kind，不会被覆盖为硬超时。
-                or_(
-                    ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
-                    and_(
-                        ExecutionRecord.status == ExecutionStatus.ABORTED.value,
-                        ExecutionRecord.error_kind.is_(None),
-                    ),
-                ),
+                # R3-P2-01：debug_case 在取消前必置 timeout_event，执行器据此跳过
+                # ABORTED 收口，正常调试取消只会看到 RUNNING/PENDING/QUEUED。
+                # 真正的主动终止（ABORTED）必须原样保留，不能被硬超时覆盖，
+                # 因此这里不再兼容旧执行器先写 ABORTED 的历史行为。
+                ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
             )
             .values(
                 status=ExecutionStatus.ERROR,

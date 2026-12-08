@@ -29,6 +29,7 @@ from agent_eval.api.v1.cases import (
     batch_delete_cases,
     export_cases,
     import_cases,
+    list_cases,
 )
 from agent_eval.api.v1.tasks import _refresh_purged_case_stats
 from agent_eval.core.context import (
@@ -49,8 +50,9 @@ from agent_eval.models.enums import ExecutionSource
 from agent_eval.models.environment import Environment
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.test_case import TestCase as CaseModel
+from agent_eval.models.test_case import TestCaseRevision as CaseRevisionModel
 from agent_eval.models.user import SysAuditLog, SysUser
-from agent_eval.models.workspace import Project
+from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.schemas.case import CaseBatchDeleteRequest
 from agent_eval.schemas.case_workbench import BatchFieldsRequest
 from agent_eval.services.case_workbench import fields as field_service
@@ -1626,7 +1628,7 @@ async def test_fail_streak_is_not_capped_by_sample_limit() -> None:
 
 
 async def test_debug_timeout_does_not_overwrite_aborted() -> None:
-    """R2-P1-01：只有带显式 error_kind 的主动 ABORTED 不被超时收口覆盖。"""
+    """R3-P2-01：真实主动终止（ABORTED/error_kind=NULL）不被超时收口覆盖。"""
     projects = await _project_ids()
     project_id = projects[DEV_CODE]
     suffix = _suffix()
@@ -1641,6 +1643,10 @@ async def test_debug_timeout_does_not_overwrite_aborted() -> None:
         )
         db.add(case)
         await db.flush()
+        # 复刻 executor._mark_aborted 的真实终态：status=ABORTED、
+        # pass_flag=NULL、error_kind=NULL、error_message='任务被终止'。
+        # 该形态与“旧执行器超时先写 ABORTED”完全一致，因此收口必须只更新
+        # RUNNING/PENDING/QUEUED，不能再覆盖任何 ABORTED。
         aborted = ExecutionRecord(
             project_id=project_id,
             trace_uid=uuid.uuid4().hex,
@@ -1649,7 +1655,8 @@ async def test_debug_timeout_does_not_overwrite_aborted() -> None:
             source=ExecutionSource.DEBUG.value,
             status="ABORTED",
             pass_flag=None,
-            error_kind="USER_ABORT",
+            error_kind=None,
+            error_message="任务被终止",
             started_at=datetime.now(),
             finished_at=datetime.now(),
         )
@@ -1670,20 +1677,32 @@ async def test_debug_timeout_does_not_overwrite_aborted() -> None:
             await _mark_debug_execution_timeout(aborted_id, "调试超时")
             await _mark_debug_execution_timeout(running_id, "调试超时")
             await db.rollback()
-            assert (
-                await db.scalar(
-                    select(ExecutionRecord.status).where(
-                        ExecutionRecord.id == aborted_id
-                    )
+            aborted_row = (
+                await db.execute(
+                    select(
+                        ExecutionRecord.status,
+                        ExecutionRecord.pass_flag,
+                        ExecutionRecord.error_kind,
+                        ExecutionRecord.error_message,
+                    ).where(ExecutionRecord.id == aborted_id)
                 )
-            ) == "ABORTED"
-            assert (
-                await db.scalar(
-                    select(ExecutionRecord.status).where(
-                        ExecutionRecord.id == running_id
-                    )
+            ).one()
+            running_row = (
+                await db.execute(
+                    select(
+                        ExecutionRecord.status,
+                        ExecutionRecord.error_kind,
+                        ExecutionRecord.pass_flag,
+                    ).where(ExecutionRecord.id == running_id)
                 )
-            ) == "ERROR"
+            ).one()
+            assert aborted_row.status == "ABORTED"
+            assert aborted_row.pass_flag is None
+            assert aborted_row.error_kind is None
+            assert aborted_row.error_message == "任务被终止"
+            assert running_row.status == "ERROR"
+            assert running_row.error_kind == "HARD_TIMEOUT"
+            assert running_row.pass_flag is False
         finally:
             await db.execute(
                 delete(CaseExecutionStat).where(CaseExecutionStat.case_id == case_id)
@@ -1694,6 +1713,373 @@ async def test_debug_timeout_does_not_overwrite_aborted() -> None:
                 )
             )
             await db.execute(delete(CaseModel).where(CaseModel.id == case_id))
+            await db.commit()
+
+
+async def test_facets_exec_status_values_are_consumable_by_list() -> None:
+    """R3-P3-06：facets 返回的每个 exec_status 值都能被列表筛选消费且计数一致。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    project = await _project_info(project_id)
+    async with SessionLocal() as db:
+        with project_context(project_id, "DEV", bypass_rls=False):
+            facets = await get_case_facets(
+                facet_field="exec_status", db=db, project=project
+            )
+            assert facets.total > 0
+            assert {item.value for item in facets.items} <= {
+                "PASS",
+                "FAIL",
+                "FLAKY",
+                "NEVER",
+                "ERROR",
+            }
+            for item in facets.items:
+                page = await list_cases(
+                    case_type=None,
+                    status=None,
+                    tag=None,
+                    environment_id=None,
+                    grading_mode=None,
+                    review_status=None,
+                    owner=None,
+                    keyword=None,
+                    priority=None,
+                    case_tier=None,
+                    risk_level=None,
+                    exec_env_id=None,
+                    exec_status=item.value,
+                    lucky_pass_only=False,
+                    custom_filters=None,
+                    sort_by="updated_at",
+                    sort_dir="desc",
+                    page=1,
+                    page_size=1,
+                    db=db,
+                )
+                assert page.total == item.count, (
+                    f"exec_status={item.value} facet={item.count} list={page.total}"
+                )
+
+
+async def test_owner_empty_sentinel_list_and_export_parity() -> None:
+    """R3-P3-06：owner=__EMPTY__ 在列表 / 导出服务端入口命中同一批未分配用例。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    async with open_bypass_session() as db:
+        empty = CaseModel(
+            project_id=project_id,
+            code=f"V2-OWNER-HTTP-{suffix}-EMPTY",
+            name=f"未分配 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            owner=None,
+            lineage_key=uuid.uuid4().hex,
+        )
+        assigned = CaseModel(
+            project_id=project_id,
+            code=f"V2-OWNER-HTTP-{suffix}-ASSIGNED",
+            name=f"已分配 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            owner=f"owner-{suffix}",
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add_all([empty, assigned])
+        await db.commit()
+        empty_id, assigned_id = int(empty.id), int(assigned.id)
+        try:
+            with project_context(project_id, "DEV", bypass_rls=False):
+                async with SessionLocal() as scoped:
+                    page = await list_cases(
+                        case_type=None,
+                        status=None,
+                        tag=None,
+                        environment_id=None,
+                        grading_mode=None,
+                        review_status=None,
+                        owner="__EMPTY__",
+                        keyword=suffix,
+                        priority=None,
+                        case_tier=None,
+                        risk_level=None,
+                        exec_env_id=None,
+                        exec_status=None,
+                        lucky_pass_only=False,
+                        custom_filters=None,
+                        sort_by="updated_at",
+                        sort_dir="desc",
+                        page=1,
+                        page_size=20,
+                        db=scoped,
+                    )
+            assert [item.id for item in page.items] == [empty_id]
+            assert page.total == 1
+
+            with project_context(project_id, "DEV", bypass_rls=True):
+                response = await export_cases(
+                    format="xlsx",
+                    case_type=None,
+                    status=None,
+                    tag=None,
+                    environment_id=None,
+                    grading_mode=None,
+                    review_status=None,
+                    owner="__EMPTY__",
+                    keyword=suffix,
+                    priority=None,
+                    case_tier=None,
+                    risk_level=None,
+                    exec_env_id=None,
+                    exec_status=None,
+                    lucky_pass_only=False,
+                    custom_filters=None,
+                    ids=None,
+                    db=db,
+                )
+            workbook = load_workbook(BytesIO(response.body))
+            try:
+                sheet = workbook.active
+                header = [
+                    cell.value for cell in next(sheet.iter_rows(min_row=1, max_row=1))
+                ]
+                code_index = header.index("用例编号")
+                codes = {
+                    row[code_index]
+                    for row in sheet.iter_rows(min_row=2, values_only=True)
+                    if row[code_index]
+                }
+            finally:
+                workbook.close()
+            assert codes == {f"V2-OWNER-HTTP-{suffix}-EMPTY"}
+        finally:
+            await db.execute(
+                delete(CaseModel).where(CaseModel.id.in_([empty_id, assigned_id]))
+            )
+            await db.commit()
+
+
+async def test_export_import_roundtrip_preserves_deleted_values_and_dedupes_keys() -> None:
+    """R3-P3-01 / R3-P3-07：软删字段可导出再导入，且重建同 key 不产生重复列。"""
+    projects = await _project_ids()
+    project_id = projects[DEV_CODE]
+    suffix = _suffix()
+    active_key = f"round_{suffix}"
+    archived_key = f"archived_{suffix}"
+    user = _user(user_id=(await _user_ids())[0])
+    imported_code = f"V2-RT-IMP-{suffix}"
+    imported_id: int | None = None
+    async with open_bypass_session() as db:
+        active_field = CaseFieldDefinition(
+            project_id=project_id,
+            key=active_key,
+            label=f"重建字段 {suffix}",
+            field_type="TEXT",
+            created_by="test",
+            updated_by="test",
+        )
+        stale_field = CaseFieldDefinition(
+            project_id=project_id,
+            key=active_key,
+            label=f"旧字段 {suffix}",
+            field_type="TEXT",
+            deleted_at=datetime.now(),
+            created_by="test",
+            updated_by="test",
+        )
+        archived_field = CaseFieldDefinition(
+            project_id=project_id,
+            key=archived_key,
+            label=f"归档字段 {suffix}",
+            field_type="TEXT",
+            deleted_at=datetime.now(),
+            created_by="test",
+            updated_by="test",
+        )
+        case = CaseModel(
+            project_id=project_id,
+            code=f"V2-RT-{suffix}",
+            name=f"往返用例 {suffix}",
+            case_type="SINGLE",
+            query="测试",
+            custom_fields={active_key: "新值", archived_key: "归档值"},
+            lineage_key=uuid.uuid4().hex,
+        )
+        db.add_all([active_field, stale_field, archived_field, case])
+        await db.commit()
+        case_id = int(case.id)
+        field_ids = [
+            int(active_field.id),
+            int(stale_field.id),
+            int(archived_field.id),
+        ]
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                response = await export_cases(
+                    format="xlsx",
+                    case_type=None,
+                    status=None,
+                    tag=None,
+                    environment_id=None,
+                    grading_mode=None,
+                    review_status=None,
+                    owner=None,
+                    keyword=None,
+                    priority=None,
+                    case_tier=None,
+                    risk_level=None,
+                    exec_env_id=None,
+                    exec_status=None,
+                    lucky_pass_only=False,
+                    custom_filters=None,
+                    ids=str(case_id),
+                    db=db,
+                )
+            workbook = load_workbook(BytesIO(response.body))
+            try:
+                sheet = workbook.active
+                data = [list(row) for row in sheet.iter_rows(values_only=True)]
+            finally:
+                workbook.close()
+            header = data[0]
+            # 同 key 的软删旧定义被 active 定义去重。
+            assert header.count(f"重建字段 {suffix}") == 1
+            assert f"旧字段 {suffix}（已停用）" not in header
+            # 仅软删的字段仍然保留“已停用”列。
+            assert f"归档字段 {suffix}（已停用）" in header
+
+            code_index = header.index("用例编号")
+            data[1][code_index] = imported_code
+            roundtrip = Workbook()
+            roundtrip_sheet = roundtrip.active
+            for row in data:
+                roundtrip_sheet.append(list(row))
+            buffer = BytesIO()
+            roundtrip.save(buffer)
+            roundtrip.close()
+            upload = UploadFile(
+                filename="roundtrip.xlsx", file=BytesIO(buffer.getvalue())
+            )
+            # 模拟真实导入入口：使用非 bypass 的项目会话，让 StrictProjectScopedMixin
+            # 在 before_flush 中自动补 project_id。
+            with project_context(project_id, "DEV", bypass_rls=False):
+                async with SessionLocal() as import_db:
+                    result = await import_cases(
+                        file=upload,
+                        dry_run=False,
+                        on_conflict="upsert",
+                        db=import_db,
+                        user=user,
+                    )
+            assert result.failed == 0, result.errors
+            assert result.created == 1
+            imported = (
+                await db.execute(
+                    select(CaseModel).where(CaseModel.code == imported_code)
+                )
+            ).scalar_one()
+            imported_id = int(imported.id)
+            assert imported.custom_fields.get(archived_key) == "归档值"
+            assert imported.custom_fields.get(active_key) == "新值"
+        finally:
+            cleanup_ids = [case_id] + ([imported_id] if imported_id else [])
+            await db.execute(
+                delete(CaseRevisionModel).where(
+                    CaseRevisionModel.case_id.in_(cleanup_ids)
+                )
+            )
+            await db.execute(
+                delete(CaseModel).where(CaseModel.id.in_(cleanup_ids))
+            )
+            await db.execute(
+                delete(CaseFieldDefinition).where(
+                    CaseFieldDefinition.id.in_(field_ids)
+                )
+            )
+            await db.commit()
+
+
+async def test_batch_delete_ids_guard_dry_run_and_missing() -> None:
+    """R3-P3-03：ids 模式全项目/大批量删除需确认，dry_run 返回 matched/missing。"""
+    suffix = _suffix()
+    user = _user(user_id=(await _user_ids())[0])
+    async with open_bypass_session() as db:
+        domain = AgentDomain(
+            code=f"arch010-del-{suffix}", name="批量删除测试域", is_active=True
+        )
+        db.add(domain)
+        await db.flush()
+        project = Project(
+            domain_id=int(domain.id),
+            code=f"arch010-del-{suffix}",
+            name="批量删除测试项目",
+            stage="DEV",
+            is_active=True,
+        )
+        db.add(project)
+        await db.flush()
+        cases = [
+            CaseModel(
+                project_id=int(project.id),
+                code=f"V2-DELIDS-{suffix}-{index}",
+                name=f"批量删除 {index}",
+                case_type="SINGLE",
+                query="测试",
+                lineage_key=uuid.uuid4().hex,
+            )
+            for index in range(55)
+        ]
+        db.add_all(cases)
+        await db.commit()
+        project_id, domain_id = int(project.id), int(domain.id)
+        ids = [int(item.id) for item in cases]
+        max_id = int(
+            await db.scalar(select(func.max(CaseModel.id))) or 0
+        )
+        ghost_id = max_id + 1000
+        try:
+            with project_context(project_id, "DEV", bypass_rls=True):
+                preview = await batch_delete_cases(
+                    CaseBatchDeleteRequest(ids=[*ids, ghost_id], dry_run=True),
+                    db=db,
+                    user=user,
+                )
+            assert preview.dry_run is True
+            assert preview.deleted == 0
+            assert preview.matched_count == 55
+            assert preview.missing == [ghost_id]
+
+            with (
+                pytest.raises(ValidationError) as exc_info,
+                project_context(project_id, "DEV", bypass_rls=True),
+            ):
+                await batch_delete_cases(
+                    CaseBatchDeleteRequest(ids=[*ids, ghost_id]),
+                    db=db,
+                    user=user,
+                )
+            assert "confirm_full_project" in str(exc_info.value)
+
+            with project_context(project_id, "DEV", bypass_rls=True):
+                result = await batch_delete_cases(
+                    CaseBatchDeleteRequest(
+                        ids=[*ids, ghost_id], confirm_full_project=True
+                    ),
+                    db=db,
+                    user=user,
+                )
+            assert result.deleted == 55
+            assert result.missing == [ghost_id]
+        finally:
+            await db.execute(
+                delete(SysAuditLog).where(SysAuditLog.project_id == project_id)
+            )
+            await db.execute(
+                delete(CaseModel).where(CaseModel.project_id == project_id)
+            )
+            await db.execute(delete(Project).where(Project.id == project_id))
+            await db.execute(delete(AgentDomain).where(AgentDomain.id == domain_id))
             await db.commit()
 
 

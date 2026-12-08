@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../../api'
+import { ApiError } from '../../api/client'
 import type { CaseImportAction, CaseImportConflict, CaseImportResult } from '../../api'
 import ActionMenu from '../../components/ActionMenu.vue'
 import type { ActionMenuItem } from '../../components/ActionMenu.vue'
@@ -1052,20 +1053,68 @@ function onTableSelectAll(checked: boolean): void {
 }
 
 const batchDeleting = ref(false)
+
+function isDeleteScopeConfirmError(exc: unknown): boolean {
+  return (
+    exc instanceof ApiError &&
+    exc.status === 422 &&
+    exc.message.includes('confirm_full_project')
+  )
+}
+
 async function batchDeleteCases(): Promise<void> {
   const count = selectedIds.value.length
   if (!count) return
-  const ok = await confirm({
-    title: '批量删除用例',
-    message: `确定删除选中的 ${count} 条用例吗？`,
-    detail: '删除为软删除，历史执行记录会保留；删除后无法在用例列表中恢复。',
-    confirmText: '删除',
-    icon: 'trash',
-  })
-  if (!ok) return
   batchDeleting.value = true
   try {
-    const result = await api.cases.batchDelete({ ids: [...selectedIds.value] })
+    // R3-P3-03：两段式删除。先 dry_run 预览真实影响面（含不存在 / 已删除的 id），
+    // 再根据预览结果决定是否携带 confirm_full_project 提交；若后端仍按阈值
+    // 返回 422，则补充一次“影响面确认”后重试，避免 UI 直接吞掉错误。
+    const preview = await api.cases.batchDelete({
+      ids: [...selectedIds.value],
+      dry_run: true,
+    })
+    const matched = preview.matched_count ?? count
+    const missing = preview.missing ?? []
+    const bulk = matched >= 500 || allFilteredSelected.value
+    const ok = await confirm({
+      title: '批量删除用例',
+      message: `确定删除选中的 ${count} 条用例吗？`,
+      detail: [
+        matched !== count ? `服务端预演命中 ${matched} 条。` : '',
+        missing.length ? `其中 ${missing.length} 条不存在或已删除，将被跳过。` : '',
+        '删除为软删除，历史执行记录会保留；删除后无法在用例列表中恢复。',
+        bulk ? '本次删除范围较大（接近项目全量或超过 500 条），请确认后提交。' : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      confirmText: '删除',
+      tone: 'danger',
+      icon: 'trash',
+    })
+    if (!ok) return
+    let result
+    try {
+      result = await api.cases.batchDelete({
+        ids: [...selectedIds.value],
+        confirm_full_project: bulk || undefined,
+      })
+    } catch (exc) {
+      if (!isDeleteScopeConfirmError(exc)) throw exc
+      const confirmed = await confirm({
+        title: '确认删除影响面',
+        message: `本次删除命中 ${matched} 条用例，已达到全项目或大批量阈值。`,
+        detail: '该操作会软删除项目内大部分用例，请确认这是预期操作。',
+        confirmText: '仍然删除',
+        tone: 'warning',
+        icon: 'warning',
+      })
+      if (!confirmed) return
+      result = await api.cases.batchDelete({
+        ids: [...selectedIds.value],
+        confirm_full_project: true,
+      })
+    }
     toast.success(result.message)
     clearSelection()
     await Promise.all([loadCases(), loadFacets()])

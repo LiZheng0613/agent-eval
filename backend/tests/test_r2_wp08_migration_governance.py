@@ -17,9 +17,10 @@ NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_cla
 # ARCH-007: g1a2b3c4d5e6 notification subscriptions
 # ARCH-008: h3c4d5e6f7a8 environment / telemetry provider concurrency
 # ARCH-009: i4d5e6f7a8b9 unified approvals
-# AUDIT-037: j5e6f7a8b9c0 preset data refactor（当前唯一线性 head）
-HEAD_REVISION = "l7f8a9b0c1d2"
-HEAD_PARENT = "j5e6f7a8b9c0"
+# AUDIT-037: j5e6f7a8b9c0 preset data refactor
+# ARCH-010 v2: l7f8a9b0c1d2 case asset workbench v2（当前唯一线性 head）
+HEAD_REVISION = "m8g9h0i1j2k3"
+HEAD_PARENT = "l7f8a9b0c1d2"
 
 
 def _script() -> ScriptDirectory:

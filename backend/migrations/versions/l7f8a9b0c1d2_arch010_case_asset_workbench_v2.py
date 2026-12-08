@@ -15,9 +15,7 @@ from sqlalchemy.dialects import postgresql
 
 from agent_eval.db.rls import (
     disable_rls,
-    enable_saved_view_rls,
     enable_strict_rls,
-    enable_strict_user_project_rls,
 )
 
 revision: str = "l7f8a9b0c1d2"
@@ -261,12 +259,10 @@ def upgrade() -> None:
     )
 
     # ---------------- FORCE RLS ----------------
-    for table in ("case_execution_stat", "case_field_definition"):
+    for table in _RLS_TABLES:
         enable_strict_rls(op, table)
-    # R2-P2-06：个人视图 / 默认指针再加“项目 + 用户”维度，避免同项目低权限
-    # 账号在 DB 层读写他人的个人偏好。
-    enable_saved_view_rls(op, "case_saved_view")
-    enable_strict_user_project_rls(op, "case_view_default")
+    # R2-P2-06 的个人视图 / 默认指针“项目 + 用户”维度策略由后续 revision
+    # m8g9h0i1j2k3 幂等补丁交付，避免原地修改已 stamp 的 revision。
 
 
 def downgrade() -> None:

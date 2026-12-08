@@ -2441,6 +2441,10 @@ class CaseExecutor:
             # AUDIT-022：ABORTED 属人工终止而非被测 Agent 失败，pass_flag 必须为 NULL，
             # 否则所有按 pass_flag 聚合的通过率接口会把被终止用例计入失败分母。
             record.pass_flag = None
+            # R3-P2-01：显式清空 error_kind，确保“主动终止”的终态稳定为
+            # ABORTED / pass_flag=NULL / error_kind=NULL / error_message='任务被终止'，
+            # 不会因复用的会话对象残留旧 error_kind 而与硬超时收口混淆。
+            record.error_kind = None
             record.turns_used = turns_used
             if latency_ms is not None:
                 record.latency_ms = latency_ms

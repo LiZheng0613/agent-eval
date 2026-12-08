@@ -95,23 +95,29 @@ async def test_debug_case_hard_timeout_marks_error(monkeypatch: pytest.MonkeyPat
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            # R2-P1-01：调试路由必须传入并置位 timeout_event，执行器才跳过 ABORTED。
-            assert timeout_event is not None and timeout_event.is_set()
-            # 模拟真实 CaseExecutor 取消时先写 ABORTED（pass_flag=None、
-            # error_kind=None），验证超时收口仍能覆盖为 ERROR(HARD_TIMEOUT)。
-            async with open_bypass_session() as aborted_db:
-                record = await aborted_db.get(ExecutionRecord, int(row))
-                if record is not None:
-                    record.status = ExecutionStatus.ABORTED.value
-                    record.pass_flag = None
-                    record.error_kind = None
-                    record.finished_at = now()
-                    await aborted_db.commit()
+            # R3-P3-04：断言不能写在取消分支里（会被 gather(return_exceptions=True)
+            # 吞掉），改为写外部标志，debug_case 返回后再断言。
+            observed = timeout_event is not None and timeout_event.is_set()
+            timeout_checks.append(observed)
+            # R3-P2-01：真实执行器看到 timeout_event 已置位会跳过 _mark_aborted，
+            # 记录保持 RUNNING 由收口统一落 ERROR(HARD_TIMEOUT)；仅当路由漏传 /
+            # 未置位时才模拟旧执行器先写 ABORTED。
+            if not observed:
+                async with open_bypass_session() as aborted_db:
+                    record = await aborted_db.get(ExecutionRecord, int(row))
+                    if record is not None:
+                        record.status = ExecutionStatus.ABORTED.value
+                        record.pass_flag = None
+                        record.error_kind = None
+                        record.error_message = "任务被终止"
+                        record.finished_at = now()
+                        await aborted_db.commit()
             raise
         return int(row)
 
     monkeypatch.setattr(cases_api.CaseExecutor, "execute", slow_execute)
     monkeypatch.setattr(settings, "case_hard_timeout_seconds", 1)
+    timeout_checks: list[bool] = []
     async with SessionLocal() as db:
         request = _Request()
         started = time.monotonic()
@@ -131,6 +137,7 @@ async def test_debug_case_hard_timeout_marks_error(monkeypatch: pytest.MonkeyPat
         )
         elapsed = time.monotonic() - started
         assert elapsed < 10
+        assert timeout_checks == [True]
         assert detail.status == ExecutionStatus.ERROR.value
         assert detail.error_kind == "HARD_TIMEOUT"
         assert detail.finished_at is not None
@@ -157,6 +164,7 @@ async def test_debug_client_disconnect_cancels_execution(monkeypatch: pytest.Mon
     case, project_id = loaded
     created: list[int] = []
     cancelled = asyncio.Event()
+    timeout_checks: list[bool] = []
 
     async def slow_execute(
         self: Any,
@@ -184,16 +192,20 @@ async def test_debug_client_disconnect_cancels_execution(monkeypatch: pytest.Mon
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            assert timeout_event is not None and timeout_event.is_set()
-            # 与真实执行器一致：取消时先写 ABORTED，断连收口再统一为 ERROR。
-            async with open_bypass_session() as aborted_db:
-                record = await aborted_db.get(ExecutionRecord, created[-1])
-                if record is not None:
-                    record.status = ExecutionStatus.ABORTED.value
-                    record.pass_flag = None
-                    record.error_kind = None
-                    record.finished_at = now()
-                    await aborted_db.commit()
+            observed = timeout_event is not None and timeout_event.is_set()
+            timeout_checks.append(observed)
+            # 断连取消同样必须先置位 timeout_event；只有漏传时才模拟旧执行器
+            # 先写 ABORTED，正常路径由收口统一落 ERROR(HARD_TIMEOUT)。
+            if not observed:
+                async with open_bypass_session() as aborted_db:
+                    record = await aborted_db.get(ExecutionRecord, created[-1])
+                    if record is not None:
+                        record.status = ExecutionStatus.ABORTED.value
+                        record.pass_flag = None
+                        record.error_kind = None
+                        record.error_message = "任务被终止"
+                        record.finished_at = now()
+                        await aborted_db.commit()
             cancelled.set()
             raise
         return created[-1]
@@ -223,6 +235,7 @@ async def test_debug_client_disconnect_cancels_execution(monkeypatch: pytest.Mon
                 ),
             )
         assert cancelled.is_set()
+        assert timeout_checks == [True]
         assert detail.status == ExecutionStatus.ERROR.value
         assert detail.error_kind == "HARD_TIMEOUT"
         assert "断开" in (detail.error_message or "")
