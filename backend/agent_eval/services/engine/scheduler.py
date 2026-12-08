@@ -45,6 +45,7 @@ from agent_eval.models.workspace import AgentDomain, Project
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.task import ExecutionProgressEvent, TaskProgressEvent
 from agent_eval.services.capability.placeholders import redact_secrets
+from agent_eval.services.case_workbench.exec_stats import refresh_case_execution_stat
 from agent_eval.services.engine.error_policy import (
     ERROR_KIND_ENV,
     RETRYABLE_ERROR_KINDS,
@@ -3154,7 +3155,13 @@ class BatchScheduler:
         async with SessionLocal() as db:
             rows = (
                 await db.execute(
-                    select(ExecutionRecord.id, ExecutionRecord.task_id)
+                    select(
+                        ExecutionRecord.id,
+                        ExecutionRecord.task_id,
+                        ExecutionRecord.case_id,
+                        ExecutionRecord.project_id,
+                        ExecutionRecord.environment_id,
+                    )
                     .join(
                         BatchTask,
                         ExecutionRecord.task_id == BatchTask.id,
@@ -3176,6 +3183,14 @@ class BatchScheduler:
             task_bound_ids = [int(row.id) for row in rows]
             ids = list(task_bound_ids)
             task_ids = {int(row.task_id) for row in rows if row.task_id is not None}
+            affected: set[tuple[int, int, int | None]] = {
+                (
+                    int(row.project_id),
+                    int(row.case_id),
+                    int(row.environment_id) if row.environment_id is not None else None,
+                )
+                for row in rows
+            }
             # M-01：全仓统一加锁顺序 BatchTask（按 id 升序）→ ExecutionRecord，
             # 避免本路径的 Exec→Task 与 finalize_task 的 Task→Exec 构成 AB-BA 死锁。
             if task_ids:
@@ -3189,7 +3204,12 @@ class BatchScheduler:
             # 超过 1 小时仍 RUNNING/PENDING/QUEUED 的，收口为 ERROR(HARD_TIMEOUT)。
             orphan_rows = (
                 await db.execute(
-                    select(ExecutionRecord.id)
+                    select(
+                        ExecutionRecord.id,
+                        ExecutionRecord.case_id,
+                        ExecutionRecord.project_id,
+                        ExecutionRecord.environment_id,
+                    )
                     .where(
                         ExecutionRecord.task_id.is_(None),
                         ExecutionRecord.status.in_(["RUNNING", "PENDING", "QUEUED"]),
@@ -3198,8 +3218,20 @@ class BatchScheduler:
                     .order_by(ExecutionRecord.id)
                     .limit(limit)
                 )
-            ).scalars().all()
-            orphan_ids = [int(value) for value in orphan_rows]
+            ).all()
+            orphan_ids = [int(row.id) for row in orphan_rows]
+            affected.update(
+                {
+                    (
+                        int(row.project_id),
+                        int(row.case_id),
+                        int(row.environment_id)
+                        if row.environment_id is not None
+                        else None,
+                    )
+                    for row in orphan_rows
+                }
+            )
             if orphan_ids:
                 await db.execute(
                     update(ExecutionRecord)
@@ -3235,6 +3267,24 @@ class BatchScheduler:
                         apply_metrics_to_task(task_obj, metrics)
             if ids:
                 await db.commit()
+                # ARCH-010：收口后重算执行态读模型；失败只告警，不影响任务收口。
+                for project_id, case_id, environment_id in sorted(
+                    affected, key=lambda item: (item[0], item[1], item[2] or 0)
+                ):
+                    try:
+                        await refresh_case_execution_stat(
+                            db,
+                            project_id=project_id,
+                            case_id=case_id,
+                            environment_id=environment_id,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "ARCH-010 孤儿执行收口后刷新读模型失败 case=%s",
+                            case_id,
+                            exc_info=True,
+                        )
+                        await db.rollback()
         if ids:
             await self._publish_aborted_executions(
                 ids,

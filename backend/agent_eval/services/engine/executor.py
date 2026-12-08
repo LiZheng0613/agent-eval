@@ -52,6 +52,7 @@ from agent_eval.services.adapter.session import (
 )
 from agent_eval.services.adapter.target_api import TargetApiAdapter, TargetResponse
 from agent_eval.services.capability.placeholders import redact_secrets
+from agent_eval.services.case_workbench.exec_stats import refresh_case_execution_stat
 from agent_eval.services.engine.context import ExecutionContext, load_execution_context
 from agent_eval.services.engine.error_policy import (
     ERROR_KIND_GRADING_UNVERIFIED,
@@ -86,6 +87,53 @@ from agent_eval.services.telemetry.secret_scope import collect_provider_secret_v
 from agent_eval.services.telemetry.slot import build_holder, provider_slot
 
 logger = get_logger(__name__)
+
+
+async def _refresh_exec_stat_quietly(
+    db: AsyncSession,
+    *,
+    project_id: int | None,
+    case_id: int,
+    environment_id: int | None,
+    commit: bool = True,
+) -> None:
+    """ARCH-010：执行终态后重算读模型，任何统计异常都不得阻塞主链路。
+
+    ``asyncio.CancelledError`` 继承 ``BaseException``，不应被这里吞掉，
+    以便 Worker 正常响应取消信号。``commit=False`` 时用 savepoint 隔离，
+    保证统计失败不会回滚已经写好的执行终态。
+    """
+    if project_id is None:
+        return
+    try:
+        if commit:
+            await refresh_case_execution_stat(
+                db,
+                project_id=int(project_id),
+                case_id=int(case_id),
+                environment_id=environment_id,
+            )
+        else:
+            async with db.begin_nested():
+                await refresh_case_execution_stat(
+                    db,
+                    project_id=int(project_id),
+                    case_id=int(case_id),
+                    environment_id=environment_id,
+                    commit=False,
+                )
+    except Exception:
+        logger.warning(
+            "ARCH-010 执行态读模型刷新失败 case=%s project=%s",
+            case_id,
+            project_id,
+            exc_info=True,
+        )
+        if commit:
+            try:
+                await db.rollback()
+            except Exception:
+                logger.warning("ARCH-010 读模型刷新失败后回滚也失败", exc_info=True)
 
 DEFAULT_PERSONA = "你是一名真实的企业财务人员，说话口语化，关注金额、笔数与账期明细。"
 
@@ -2197,6 +2245,30 @@ class CaseExecutor:
                     if getattr(record, "project_id", None) is not None
                     else None
                 )
+                record_case_id = (
+                    int(record.case_id)
+                    if getattr(record, "case_id", None) is not None
+                    else None
+                )
+                record_environment_id = (
+                    int(record.environment_id)
+                    if getattr(record, "environment_id", None) is not None
+                    else None
+                )
+                # ARCH-010：与终态同一事务内更新执行态读模型（SANDBOX / 未判定不进入统计），
+                # 避免提交后再开事务与用例删除清理互相争锁。
+                if (
+                    record_source != ExecutionSource.SANDBOX.value
+                    and outcome.pass_flag is not None
+                    and record_case_id is not None
+                ):
+                    await _refresh_exec_stat_quietly(
+                        db,
+                        project_id=record_project_id,
+                        case_id=record_case_id,
+                        environment_id=record_environment_id,
+                        commit=False,
+                    )
                 await db.commit()
             # 行锁已释放：执行轨迹收口（状态 / meta 合并压实）在锁外完成。
             if trace_ref:
@@ -2298,6 +2370,33 @@ class CaseExecutor:
             record.error_kind = classify_exception(exc)
             record.error_message = message[:4000]
             record.finished_at = now()
+            error_source = str(getattr(record, "source", "") or "")
+            error_project_id = (
+                int(record.project_id)
+                if getattr(record, "project_id", None) is not None
+                else None
+            )
+            error_case_id = (
+                int(record.case_id)
+                if getattr(record, "case_id", None) is not None
+                else None
+            )
+            error_environment_id = (
+                int(record.environment_id)
+                if getattr(record, "environment_id", None) is not None
+                else None
+            )
+            if (
+                error_source != ExecutionSource.SANDBOX.value
+                and error_case_id is not None
+            ):
+                await _refresh_exec_stat_quietly(
+                    db,
+                    project_id=error_project_id,
+                    case_id=error_case_id,
+                    environment_id=error_environment_id,
+                    commit=False,
+                )
             await db.commit()
         await _publish_execution_event(
             execution_id,
