@@ -46,6 +46,7 @@ from agent_eval.models.workspace import (
     SysApiToken,
 )
 from agent_eval.schemas.user import UserOptionOut
+from agent_eval.services.maintenance.retention import RetentionPolicy
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
     create_invite,
@@ -465,10 +466,22 @@ async def update_project(
                 )
     updates = payload.model_dump(exclude_none=True)
     # AUDIT-026：PATCH 部分更新时与项目当前值合并后再做跨字段校验，非法返回 422。
+    # P2 修复：历史项目可能残留 NULL 留存列，不能再 `or 0`（会把缺失值当成 0，
+    # 导致仅更新 trace 也被误判为 0 < trace 的非法组合）；统一回退到全局保留策略。
+    defaults = RetentionPolicy.from_settings()
+    trace_days = updates.get("trace_retention_days", project.trace_retention_days)
+    execution_days = updates.get(
+        "execution_retention_days", project.execution_retention_days
+    )
+    task_days = updates.get("task_retention_days", project.task_retention_days)
     validate_retention_order(
-        int(updates.get("trace_retention_days", project.trace_retention_days or 0)),
-        int(updates.get("execution_retention_days", project.execution_retention_days or 0)),
-        int(updates.get("task_retention_days", project.task_retention_days or 0)),
+        int(defaults.trace_retention_days if trace_days is None else trace_days),
+        int(
+            defaults.execution_retention_days
+            if execution_days is None
+            else execution_days
+        ),
+        int(defaults.task_retention_days if task_days is None else task_days),
     )
     for key, value in updates.items():
         setattr(project, key, value)
