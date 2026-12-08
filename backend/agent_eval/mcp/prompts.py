@@ -1,4 +1,4 @@
-"""5 个标准 QA 工作流 Prompt（User-controlled SOP 模板）。"""
+"""6 个标准 QA 工作流 Prompt（User-controlled SOP 模板）。"""
 
 from __future__ import annotations
 

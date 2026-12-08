@@ -167,7 +167,7 @@ scope: Backend / Adapter / Environment / Integration / Auth Pipeline / CookieJar
 #### 2.4.1 双向 `CookieJar` 与主对话 Cookie 模板（`cookies_template`）
 
 - **单执行隔离 `CookieJar`**：每次执行新建独立的 `httpx.Cookies()` 并将底层 `CookieJar` 直接共享给当次执行的 `AsyncClient`；前置步骤与多轮主对话在同域/同执行内粘性复用登录态 `Set-Cookie`（自动遵循 RFC 6265 的 `Domain` domain-match、`Path` 前缀匹配、`Secure` 与 `Expires`/`Max-Age<=0` 清除语义）。
-- **跨主机 Cookie 桥接**：当登录中心（如 `sso.internal.example`）与 Agent 网关不同域且步骤开启 `forward_cookies_across_hosts=true` 时，响应中的 `Set-Cookie` 会进入该执行独占的内存桥接池，在校验 `Domain`/`Path`/`Secure`/过期时间后自动附加到后续请求；主对话响应若下发新 `Set-Cookie` 也会同步刷新桥接池。
+- **跨主机 Cookie 桥接（严格 RFC 6265）**：当登录中心（如 `sso.internal.example`）与 Agent 网关不同域且步骤开启 `forward_cookies_across_hosts=true` 时，响应中的 `Set-Cookie` 会进入该执行独占的内存桥接池，并在校验 `Domain`/`Path`/`Secure`/过期时间后附加到后续请求；主对话响应若下发新 `Set-Cookie` 也会同步刷新桥接池。注意桥接不会突破浏览器同源语义：`Domain=.corp.com` 等带 Domain 属性的 Cookie 可跨同域子域；**host-only Cookie（无 Domain）只回发原主机**。跨主机传递 host-only 票据须通过 `extract`（`source: "cookie"`）提取，再经 `cookies_template` 显式注入。
 - **主对话 Cookie 模板（`cookies_template`）**：在界面 **「主对话 Cookie 模板（JSON）」** 配置键值对模板，例如：
 
 ```json

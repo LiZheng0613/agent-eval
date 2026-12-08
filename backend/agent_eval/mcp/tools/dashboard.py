@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from agent_eval.mcp.client import BackendError, InternalBackendClient
+from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import (
     pagination,
     resource_ref,
@@ -267,6 +268,7 @@ async def manage_notifications_impl(
     since_id: int | None = None,
     limit: int = 20,
     compact: bool = False,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     safe_limit = max(1, min(int(limit), 50))
     _require_notification_scope(action)
@@ -338,6 +340,53 @@ async def manage_notifications_impl(
             summary="已保存本人订阅矩阵",
             data={"items": data if isinstance(data, list) else []},
         )
+    if action == "create_channel":
+        body = dict(require(payload, "create_channel 需要 payload（name/channel_type/config）"))
+        data = await client.request_json(
+            "POST", "/notifications/channels", json_body=body
+        )
+        return McpToolResult(
+            summary=f"已创建外部通道：{body.get('name') or data.get('name')}",
+            data=data,
+            web_url=web_url("/me"),
+        )
+    if action == "update_channel":
+        cid = int(require(channel_id, "需要 channel_id"))
+        body = dict(require(payload, "update_channel 需要 payload"))
+        data = await client.request_json(
+            "PATCH", f"/notifications/channels/{cid}", json_body=body
+        )
+        return McpToolResult(summary=f"已更新外部通道 #{cid}", data=data)
+    if action == "delete_channel":
+        cid = int(require(channel_id, "delete_channel 需要 channel_id"))
+
+        async def _channel_preview() -> Any:
+            rows = await client.request_json("GET", "/notifications/channels")
+            items = rows if isinstance(rows, list) else []
+            found = next(
+                (
+                    item
+                    for item in items
+                    if isinstance(item, dict) and int(item.get("id") or 0) == cid
+                ),
+                None,
+            )
+            return {"channel_id": cid, "channel": found}
+
+        # AUDIT-057：删除通道不可撤销，必须两阶段确认。
+        pending = await ensure_confirmed(
+            tool_name="manage_notifications",
+            action=action,
+            params={"channel_id": cid},
+            confirm_token=confirm_token,
+            preview_factory=_channel_preview,
+            summary=f"删除外部接收通道 #{cid}（不可撤销）",
+            web_url=web_url("/me"),
+        )
+        if pending is not None:
+            return pending
+        await client.request_json("DELETE", f"/notifications/channels/{cid}")
+        return McpToolResult(summary=f"已删除外部通道 #{cid}", data={"deleted": True})
     if action == "test_channel":
         cid = int(require(channel_id, "需要 channel_id"))
         data = await client.request_json(
@@ -379,6 +428,9 @@ NotificationsAction = Literal[
     "list_channels",
     "get_matrix",
     "upsert_matrix",
+    "create_channel",
+    "update_channel",
+    "delete_channel",
     "test_channel",
 ]
 
@@ -470,29 +522,34 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         channel_id: int | None = None,
         payload: dict[str, Any] | None = None,
         project_id: int | None = None,
+        project_code: str | None = None,
         category: str | None = None,
         unread_only: bool = False,
         since_id: int | None = None,
         limit: int = 20,
         compact: bool = False,
+        confirm_token: str | None = None,
     ) -> McpToolResult:
         """收件箱、已读回执、目录、总开关、外部通道与订阅矩阵。"""
-        return await guarded(
-            lambda: manage_notifications_impl(
-                client,
-                action=action,
-                delivery_id=delivery_id,
-                channel_id=channel_id,
-                payload=payload,
-                project_id=project_id,
-                category=category,
-                unread_only=unread_only,
-                since_id=since_id,
-                limit=limit,
-                compact=compact,
-            ),
-            summary="个人通知管理",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_notifications_impl(
+                    client,
+                    action=action,
+                    delivery_id=delivery_id,
+                    channel_id=channel_id,
+                    payload=payload,
+                    project_id=project_id,
+                    category=category,
+                    unread_only=unread_only,
+                    since_id=since_id,
+                    limit=limit,
+                    compact=compact,
+                    confirm_token=confirm_token,
+                )
+
+        return await guarded(_run, summary="个人通知管理")
 
     @mcp.tool(
         name="list_notifications",
@@ -502,24 +559,27 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     async def list_notifications(
         limit: int = 20,
         project_id: int | None = None,
+        project_code: str | None = None,
         category: str | None = None,
         unread_only: bool = False,
         since_id: int | None = None,
         compact: bool = False,
     ) -> McpToolResult:
         """查看平台统一告警、任务终态与流转通知。"""
-        return await guarded(
-            lambda: notifications(
-                client,
-                limit=limit,
-                project_id=project_id,
-                category=category,
-                unread_only=unread_only,
-                since_id=since_id,
-                compact=compact,
-            ),
-            summary="获取系统通知",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await notifications(
+                    client,
+                    limit=limit,
+                    project_id=project_id,
+                    category=category,
+                    unread_only=unread_only,
+                    since_id=since_id,
+                    compact=compact,
+                )
+
+        return await guarded(_run, summary="获取系统通知")
 
 
 __all__ = [

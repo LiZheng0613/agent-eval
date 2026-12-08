@@ -1673,10 +1673,11 @@ class CaseExecutor:
                 stale_reason = ""
                 if record is None:
                     stale_reason = "fence_mismatch"
-                elif fence is not None and (
-                    await self._task_abort_intended_db(db, task_id)
-                    or await self._task_abort_intended(task_id)
+                elif fence is not None and await self._task_abort_intended_db(
+                    db, task_id
                 ):
+                    # AUDIT-061：持有执行行锁期间只读 DB control_state，
+                    # 绝不再做可能挂起 5s 的 Redis 往返（Redis 复核已在锁外预检完成）。
                     stale_reason = "task_aborted"
                 if stale_reason:
                     await db.rollback()
@@ -2105,10 +2106,10 @@ class CaseExecutor:
                     stale_reason = "fence_mismatch"
                 elif str(record.status) not in ACTIVE_EXEC_STATUSES:
                     stale_reason = "terminal_status"
-                elif fence is not None and (
-                    await self._task_abort_intended_db(db, task_id)
-                    or await self._task_abort_intended(task_id)
+                elif fence is not None and await self._task_abort_intended_db(
+                    db, task_id
                 ):
+                    # AUDIT-061：终态行锁临界区只读 DB 控制位，Redis 往返移到锁外。
                     stale_reason = "task_aborted"
                 if stale_reason:
                     await db.rollback()

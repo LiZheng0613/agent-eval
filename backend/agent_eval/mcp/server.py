@@ -40,10 +40,14 @@ from agent_eval.core.context import (
     mcp_token_var,
 )
 from agent_eval.core.logging import get_logger
-from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.client import BackendError, InternalBackendClient
 from agent_eval.mcp.prompts import register_prompts
 from agent_eval.mcp.resources import register_resources
-from agent_eval.mcp.tools import filter_tools_for_token, register_all_tools
+from agent_eval.mcp.tools import (
+    filter_resources_for_token,
+    filter_tools_for_token,
+    register_all_tools,
+)
 
 logger = get_logger(__name__)
 
@@ -71,7 +75,7 @@ def get_state() -> _McpState | None:
 
 
 def create_mcp_server(app: FastAPI) -> _McpState:
-    """构建 FastMCP 实例并注册 33 Tools / 8 Resources / 5 Prompts。"""
+    """构建 FastMCP 实例并注册 42 Tools / 11 Resources / 6 Prompts。"""
     client = InternalBackendClient(app)
     mcp = FastMCP(
         name=f"{settings.app_name} MCP",
@@ -93,7 +97,7 @@ def create_mcp_server(app: FastAPI) -> _McpState:
 
 
 def _install_dynamic_tool_filter(mcp: FastMCP) -> None:
-    """ARCH-007 §6.2：``tools/list`` 按令牌类型与 PAT scopes 动态裁剪。"""
+    """ARCH-007 §6.2：``tools/list`` / ``resources/list`` 按令牌裁剪，``tools/call`` 同步 fail-closed。"""
     original = mcp.list_tools
 
     async def _filtered_list_tools():
@@ -101,6 +105,30 @@ def _install_dynamic_tool_filter(mcp: FastMCP) -> None:
 
     # FastMCP 在 __init__ 中已用 bound method 注册 handler；这里替换为过滤版本。
     mcp._mcp_server.list_tools()(_filtered_list_tools)
+
+    # AUDIT-055：隐藏/无权工具在 tools/call 入口直接拒绝，与 tools/list 口径 100% 一致。
+    original_call = mcp.call_tool
+
+    async def _guarded_call_tool(name: str, arguments: dict[str, Any]):
+        allowed = {str(tool.name) for tool in filter_tools_for_token(await original())}
+        if name not in allowed:
+            raise BackendError(
+                403,
+                "MCP_TOOL_FORBIDDEN",
+                f"当前令牌无权调用工具 {name}",
+                hint="请使用具备对应 scope 的个人访问令牌，或从 tools/list 选择可见工具",
+            )
+        return await original_call(name, arguments)
+
+    mcp._mcp_server.call_tool(validate_input=False)(_guarded_call_tool)
+
+    # AUDIT-055：resources/list 同样按当前身份权限裁剪。
+    original_resources = mcp.list_resources
+
+    async def _filtered_list_resources():
+        return filter_resources_for_token(await original_resources())
+
+    mcp._mcp_server.list_resources()(_filtered_list_resources)
 
 
 def install_origin_guard(app: FastAPI) -> None:

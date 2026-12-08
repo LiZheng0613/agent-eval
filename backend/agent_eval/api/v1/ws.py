@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy import func, select
 
+from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser
 from agent_eval.core.control_store import control_store
 from agent_eval.core.event_bus import event_bus
@@ -51,12 +52,19 @@ _EXECUTION_WS_PERMS = (
 
 
 async def _resolve_ws_token(token: str | None, ticket: str | None) -> str | None:
-    """P2-11：优先用一次性票据兑换 JWT（票据消费即失效），过渡期仍兼容直接传 token。"""
+    """P2-11：优先用一次性票据兑换 JWT（票据消费即失效）。
+
+    AUDIT-043：生产环境拒绝 ``?token=`` 明文 JWT（会进入反向代理访问日志），
+    必须使用一次性 ``?ticket=`` 或标准 Authorization 头；开发环境保留兼容。
+    """
     if ticket:
         exchanged = await control_store.consume_ws_ticket(ticket)
         if exchanged:
             return exchanged
         # 提供了票据但无效：按无效凭证处理，不回退到 query token（避免降级绕过）
+        return None
+    if token and settings.is_production:
+        logger.warning("生产环境拒绝 WS query 明文 token，请改用一次性 ws-ticket")
         return None
     return token
 
@@ -525,6 +533,19 @@ async def _notification_ws_enabled(user_id: int) -> bool:
         return True if row is None else bool(row.websocket_enabled)
 
 
+async def _notification_quiet_now(user_id: int) -> bool:
+    """AUDIT-054：since_id 补推前复核用户当前是否处于免打扰时段。"""
+    from agent_eval.services.notifications.matcher import in_quiet_hours
+
+    async with open_bypass_session() as db:
+        row = await db.get(NotificationPreference, user_id)
+        if row is None or not row.quiet_hours:
+            return False
+        return in_quiet_hours(
+            row.quiet_hours if isinstance(row.quiet_hours, dict) else None
+        )
+
+
 async def _notification_initial_frames(
     user_id: int, since_id: int | None, *, project_id: int | None = None
 ) -> tuple[list[dict], int]:
@@ -662,6 +683,12 @@ async def notification_socket(
             since_id,
             project_id=locked_project_id,
         )
+        # AUDIT-054：WS 关闭或处于免打扰时段时只发 ready（含未读数），不补推打扰帧。
+        if frames and (
+            not await _notification_ws_enabled(user.id)
+            or await _notification_quiet_now(user.id)
+        ):
+            frames = []
         await websocket.accept()
         await websocket.send_json(
             {

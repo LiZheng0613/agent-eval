@@ -27,7 +27,8 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
 
     __tablename__ = "test_case"
     __table_args__ = (
-        Index("ix_test_case_code", "code", unique=True),
+        # AUDIT-047：与迁移 b7d1f4a2c9e8 对齐——用例编号只在项目内唯一。
+        Index("uq_test_case_project_code", "project_id", "code", unique=True),
         Index("ix_test_case_type_status", "case_type", "status"),
         Index("ix_test_case_env", "environment_id"),
         Index("ix_test_case_grading", "grading_mode", "input_type", "review_status"),

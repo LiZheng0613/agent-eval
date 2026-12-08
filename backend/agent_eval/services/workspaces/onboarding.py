@@ -13,6 +13,7 @@ import string
 from datetime import datetime
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,12 +29,17 @@ from agent_eval.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.core.rbac_hierarchy import (
     can_manage_domain_member,
     count_domain_owners,
     is_domain_role_grantable,
+    is_project_role_grantable,
 )
+from agent_eval.core.search import keyword_condition
 from agent_eval.db.base import now
+from agent_eval.models.approval import ApprovalRequest
+from agent_eval.models.enums import ApprovalKind, ApprovalStatus
 from agent_eval.models.user import SysRole, SysUser
 from agent_eval.models.workspace import (
     AgentDomain,
@@ -365,6 +371,193 @@ async def revoke_invite(
     await db.commit()
 
 
+async def revoke_invites_created_by(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    project_id: int | None = None,
+    domain_id: int | None = None,
+    reason: str = "membership_changed",
+) -> int:
+    """AUDIT-044：成员被移出 / 降级时，同事务吊销其在该项目 / 域签发的未失效邀请码。
+
+    邀请码是「免审批授权」，签发者失去权限后邀请码必须立即失效，不能继续按旧
+    权限授予 OWNER 等角色。返回本次吊销数量。
+    """
+    if project_id is None and domain_id is None:
+        return 0
+    conditions = [
+        ProjectInvite.created_by == int(user_id),
+        ProjectInvite.revoked_at.is_(None),
+    ]
+    if project_id is not None:
+        conditions.extend(
+            [
+                ProjectInvite.target_type == "PROJECT",
+                ProjectInvite.project_id == int(project_id),
+            ]
+        )
+    else:
+        conditions.extend(
+            [
+                ProjectInvite.target_type == "DOMAIN",
+                ProjectInvite.domain_id == int(domain_id),
+            ]
+        )
+    rows = (
+        await db.execute(
+            select(ProjectInvite).where(*conditions).with_for_update()
+        )
+    ).scalars().all()
+    revoked = 0
+    for invite in rows:
+        invite.revoked_at = now()
+        revoked += 1
+    if revoked:
+        write_audit(
+            db,
+            project_id=project_id,
+            domain_id=domain_id,
+            user=None,
+            action="invite.revoke_by_membership_change",
+            resource="project_invite",
+            resource_id=None,
+            detail={"created_by": int(user_id), "count": revoked, "reason": reason},
+        )
+    return revoked
+
+
+async def revoke_invites_for_role(
+    db: AsyncSession, *, role_id: int, reason: str = "role_disabled"
+) -> int:
+    """AUDIT-044：角色被禁用时吊销仍指向该角色的未失效邀请码。"""
+    rows = (
+        await db.execute(
+            select(ProjectInvite)
+            .where(
+                ProjectInvite.role_id == int(role_id),
+                ProjectInvite.revoked_at.is_(None),
+            )
+            .with_for_update()
+        )
+    ).scalars().all()
+    for invite in rows:
+        invite.revoked_at = now()
+    if rows:
+        write_audit(
+            db,
+            project_id=None,
+            user=None,
+            action="invite.revoke_by_role_disable",
+            resource="project_invite",
+            resource_id=None,
+            detail={"role_id": int(role_id), "count": len(rows), "reason": reason},
+        )
+    return len(rows)
+
+
+async def complete_pending_join_approvals(
+    db: AsyncSession,
+    *,
+    project_id: int,
+    user_id: int,
+    reviewer: CurrentUser,
+) -> list[ApprovalRequest]:
+    """AUDIT-060：管理员直加成员时，同事务完结该用户对该项目的在途 JOIN_PROJECT 审批单。"""
+    rows = (
+        await db.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.kind == ApprovalKind.JOIN_PROJECT.value,
+                ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                ApprovalRequest.target_project_id == int(project_id),
+                ApprovalRequest.requested_by_id == int(user_id),
+            )
+            .order_by(ApprovalRequest.id)
+            .with_for_update()
+        )
+    ).scalars().all()
+    for row in rows:
+        row.status = ApprovalStatus.APPROVED.value
+        row.reviewer_id = reviewer.id
+        row.reviewer_name = reviewer.username
+        row.review_comment = "管理员已直接添加成员，审批单自动完结"
+        row.reviewed_at = now()
+        row.last_error = None
+        write_audit(
+            db,
+            project_id=int(project_id),
+            user=reviewer,
+            action="approval.approved",
+            resource="approval_request",
+            resource_id=int(row.id),
+            detail={
+                "kind": row.kind,
+                "approval_id": int(row.id),
+                "auto_completed_by_direct_action": True,
+            },
+        )
+    return list(rows)
+
+
+async def _assert_invite_issuer_still_authorized(
+    db: AsyncSession, invite: ProjectInvite, role: SysRole
+) -> None:
+    """AUDIT-044：核销前实时复核签发者仍活跃且仍可授予该邀请角色。
+
+    签发者被禁用 / 移出 / 降权后，即便历史邀请码尚未被吊销，也不得继续兑换；
+    失败时同事务吊销邀请码并返回 410。
+    """
+    if invite.created_by is None:
+        return
+    creator = await db.get(SysUser, int(invite.created_by))
+    if creator is None or str(creator.status or "").upper() != "ACTIVE":
+        invite.revoked_at = now()
+        raise AppError(
+            "邀请码签发者已失效，邀请码已吊销",
+            code="INVITE_ISSUER_INVALID",
+            status_code=410,
+        )
+    # 平台管理员拥有全量授权能力，无需逐项复核。
+    from agent_eval.core.security import load_user_auth
+
+    creator_roles, creator_perms = await load_user_auth(db, int(creator.id))
+    if "SYSTEM_ADMIN" in creator_roles:
+        return
+    actor = CurrentUser(
+        id=int(creator.id),
+        username=creator.username,
+        display_name=creator.display_name,
+        roles=creator_roles,
+        permissions=creator_perms,
+        is_admin=False,
+    )
+    allowed = False
+    try:
+        if invite.target_type == "PROJECT" and invite.project_id is not None:
+            project = await db.get(Project, int(invite.project_id))
+            if project is not None:
+                perms, _ = await compute_project_permissions(db, actor, project)
+                allowed = (
+                    "project:members:manage" in perms
+                    and await is_project_role_grantable(db, actor, perms, role)
+                )
+        elif invite.domain_id is not None:
+            allowed = await is_domain_role_grantable(
+                db, actor, int(invite.domain_id), role
+            )
+    except (HTTPException, AppError):
+        # 签发者已不是项目/域成员时按无授权处理，下面统一吊销并返回 410。
+        allowed = False
+    if not allowed:
+        invite.revoked_at = now()
+        raise AppError(
+            "邀请码签发者已无对应授权，邀请码已吊销",
+            code="INVITE_ISSUER_INVALID",
+            status_code=410,
+        )
+
+
 async def redeem_invite_code(
     db: AsyncSession,
     *,
@@ -394,6 +587,7 @@ async def redeem_invite_code(
     if invite.target_type == "PROJECT":
         project = await _active_project(db, int(invite.project_id))
         role = await _active_role(db, invite.role_id, scope="PROJECT")
+        await _assert_invite_issuer_still_authorized(db, invite, role)
         exists = (
             await db.execute(
                 select(ProjectMember.id).where(
@@ -409,6 +603,7 @@ async def redeem_invite_code(
     else:
         domain = await _active_domain(db, int(invite.domain_id))
         role = await _active_role(db, invite.role_id, scope="DOMAIN")
+        await _assert_invite_issuer_still_authorized(db, invite, role)
         exists = (
             await db.execute(
                 select(DomainMember.id).where(
@@ -488,17 +683,16 @@ async def search_member_candidates(
     term = (keyword or "").strip()
     if not term:
         return []
-    pattern = f"%{term}%"
+    keyword_filter = keyword_condition(
+        [SysUser.username, SysUser.display_name, SysUser.email], term
+    )
     conditions = [
-        or_(
-            SysUser.username.ilike(pattern),
-            SysUser.display_name.ilike(pattern),
-            SysUser.email.ilike(pattern),
-        ),
         SysUser.status == "ACTIVE",
         # 内置管理员不可被任何团队 / 业务域添加为普通成员。
         SysUser.username_lower != settings.admin_username.strip().lower(),
     ]
+    if keyword_filter is not None:
+        conditions.append(keyword_filter)
     if exclude_ids:
         conditions.append(SysUser.id.notin_(list(exclude_ids)))
     rows = (
@@ -568,6 +762,14 @@ async def upsert_domain_member(
         ):
             raise ConflictError("项目至少保留一位负责人，不能降级最后一位负责人")
         member.role_id = role.id
+    if before_role is not None and before_role != role.code:
+        # AUDIT-044：域成员降级 / 角色变化后，其历史签发的邀请码立即失效。
+        await revoke_invites_created_by(
+            db,
+            user_id=user_id,
+            domain_id=domain.id,
+            reason="domain_role_changed",
+        )
     write_audit(
         db,
         project_id=None,
@@ -605,6 +807,13 @@ async def remove_domain_member(
         raise ConflictError("项目至少保留一位负责人，不能移除最后一位负责人")
     await db.delete(member)
     await db.flush()
+    # AUDIT-044：成员被移出业务域后，其签发的邀请码同事务失效。
+    await revoke_invites_created_by(
+        db,
+        user_id=user_id,
+        domain_id=domain_id,
+        reason="domain_member_removed",
+    )
     # 同事务吊销失效项目 PAT（降权 / 移除秒失效）
     await sync_tokens_after_membership_change(db, user_id, reason="domain_member_removed")
     await db.execute(

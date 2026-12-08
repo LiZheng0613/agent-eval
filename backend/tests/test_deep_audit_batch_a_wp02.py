@@ -63,7 +63,13 @@ from agent_eval.models.user import (
     sys_role_permission,
     sys_user_role,
 )
-from agent_eval.models.workspace import AgentDomain, DomainMember, Project, ProjectMember
+from agent_eval.models.workspace import (
+    AgentDomain,
+    DomainMember,
+    Project,
+    ProjectInvite,
+    ProjectMember,
+)
 from agent_eval.schemas.approval import ApprovalDecisionRequest
 from agent_eval.schemas.case import AnswerEnvelope, ResponseContract
 from agent_eval.services.approvals import ApprovalService
@@ -1113,3 +1119,125 @@ async def test_audit002_partial_with_wrong_asserted_fact_still_fails() -> None:
     assert grading.behavior.detected == "partial"
     assert grading.gates["facts"] is False
     assert contract.partial is not None and envelope.must[0].value == 268.5
+
+
+# --------------------------------------------------------------------------- #
+# AUDIT-042：普通只读成员不得枚举全平台账号；LIKE 通配符必须转义
+# --------------------------------------------------------------------------- #
+async def test_audit042_user_options_scope_and_like_escape() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    member_name = f"a42_member_{sfx}"
+    outsider_name = f"a42_outsider_{sfx}"
+    async with open_bypass_session() as db:
+        dev = await _project(db, DEV_CODE)
+        await _make_user(db, member_name, project_memberships=((DEV_CODE, "PROJECT_VIEWER"),))
+        outsider = await _make_user(db, outsider_name)
+        admin_id = int(
+            (
+                await db.execute(
+                    select(SysUser.id).where(
+                        SysUser.username == settings_admin_username()
+                    )
+                )
+            ).scalar_one()
+        )
+        dev_id = int(dev.id)
+        outsider_id = int(outsider.id)
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            _, member_h = await _login(client, member_name)
+            rows = (
+                await client.get(
+                    f"/workspaces/projects/{dev_id}/user-options", headers=member_h
+                )
+            ).json()
+            ids = {int(item["id"]) for item in rows}
+            assert outsider_id not in ids
+            assert admin_id not in ids
+            # keyword="%" 是字面量，不得变成全表 LIKE 通配
+            wildcard = await client.get(
+                f"/workspaces/projects/{dev_id}/user-options",
+                headers=member_h,
+                params={"keyword": "%"},
+            )
+            assert wildcard.status_code == 200
+            assert outsider_id not in {int(item["id"]) for item in wildcard.json()}
+
+            admin_h = await _admin_headers(client)
+            expanded = (
+                await client.get(
+                    f"/workspaces/projects/{dev_id}/user-options",
+                    headers=admin_h,
+                    params={"keyword": outsider_name},
+                )
+            ).json()
+            assert outsider_id in {int(item["id"]) for item in expanded}
+    finally:
+        await _drop_users([await _user_id(member_name), outsider_id])
+
+
+def settings_admin_username() -> str:
+    from agent_eval.core.config import settings
+
+    return settings.admin_username
+
+
+# --------------------------------------------------------------------------- #
+# AUDIT-044：签发者被移出项目后邀请码立即失效
+# --------------------------------------------------------------------------- #
+async def test_audit044_invite_revoked_when_issuer_removed() -> None:
+    sfx = uuid.uuid4().hex[:6]
+    owner_name = f"a44_owner_{sfx}"
+    newcomer_name = f"a44_new_{sfx}"
+    invite_id: int | None = None
+    async with open_bypass_session() as db:
+        dev = await _project(db, DEV_CODE)
+        viewer = await _role(db, "PROJECT_VIEWER")
+        await _make_user(db, owner_name, project_memberships=((DEV_CODE, "PROJECT_OWNER"),))
+        await _make_user(db, newcomer_name)
+        dev_id, viewer_id = int(dev.id), int(viewer.id)
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
+            _, owner_h = await _login(client, owner_name)
+            created = await client.post(
+                f"/workspaces/projects/{dev_id}/invites",
+                headers=owner_h,
+                json={"role_id": viewer_id, "max_uses": 5, "expires_in_hours": 24},
+            )
+            assert created.status_code == 201, created.text
+            payload = created.json()
+            invite_id = int(payload["id"])
+            code = payload["code"]
+
+            admin_h = await _admin_headers(client)
+            members = (
+                await client.get(
+                    f"/workspaces/projects/{dev_id}/members", headers=admin_h
+                )
+            ).json()["direct_members"]
+            owner_member = next(
+                item for item in members if item["username"] == owner_name
+            )
+            removed = await client.delete(
+                f"/workspaces/projects/{dev_id}/members/{owner_member['id']}",
+                headers=admin_h,
+            )
+            assert removed.status_code == 200, removed.text
+
+            _, newcomer_h = await _login(client, newcomer_name)
+            redeemed = await client.post(
+                "/workspaces/invites/redeem",
+                headers=newcomer_h,
+                json={"code": code},
+            )
+            assert redeemed.status_code in {403, 410}, redeemed.text
+    finally:
+        async with open_bypass_session() as db:
+            if invite_id is not None:
+                await db.execute(delete(ProjectInvite).where(ProjectInvite.id == invite_id))
+            await db.commit()
+        await _drop_users([await _user_id(owner_name), await _user_id(newcomer_name)])

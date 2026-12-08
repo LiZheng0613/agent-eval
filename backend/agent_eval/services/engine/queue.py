@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, or_, select, true, tuple_, update
+from sqlalchemy import and_, case, delete, exists, func, or_, select, true, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.cache import read_cache
@@ -46,7 +46,8 @@ from agent_eval.models.enums import (
     TaskStatus,
 )
 from agent_eval.models.environment import Environment
-from agent_eval.models.execution import ExecutionRecord
+from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
+from agent_eval.models.gold_query import FactResult
 from agent_eval.models.task import BatchTask
 from agent_eval.models.task_retry import CaseRetryRequest
 from agent_eval.models.test_case import TestCase
@@ -1061,11 +1062,14 @@ async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
         # 若期间被 reclaim_orphans 回收重排，reclaim_count 已变化，本次释放不会误伤新租约。
         rows = (
             await db.execute(
-                select(ExecutionRecord.id, ExecutionRecord.reclaim_count).where(
+                select(ExecutionRecord.id, ExecutionRecord.reclaim_count)
+                .where(
                     ExecutionRecord.id.in_(execution_ids),
                     ExecutionRecord.status == ExecutionStatus.RUNNING.value,
                     ExecutionRecord.claimed_by_worker_id == worker_id,
                 )
+                .order_by(ExecutionRecord.id.asc())
+                .with_for_update()
             )
         ).all()
         if not rows:
@@ -1073,6 +1077,19 @@ async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
         fenced_pairs = [
             (int(row.id), int(row.reclaim_count or 0)) for row in rows
         ]
+        cleared_ids = [pair[0] for pair in fenced_pairs]
+        # AUDIT-061：SLOT_LOSS_POLICY=YIELD 让回 QUEUED 时，本次被中止尝试写入的
+        # 轮次 / 裁判 / 事实结果必须同事务清理，避免下一持有方接管时残留旧轮次。
+        # 不递增 reclaim_count：YIELD 不是故障重试，不得消耗故障重试额度。
+        await db.execute(
+            delete(TurnTrace).where(TurnTrace.execution_id.in_(cleared_ids))
+        )
+        await db.execute(
+            delete(JudgeResult).where(JudgeResult.execution_id.in_(cleared_ids))
+        )
+        await db.execute(
+            delete(FactResult).where(FactResult.execution_id.in_(cleared_ids))
+        )
         await db.execute(
             update(ExecutionRecord)
             .where(
@@ -1086,6 +1103,7 @@ async def _release_claims(execution_ids: list[int], worker_id: str) -> None:
                 status=ExecutionStatus.QUEUED.value,
                 claimed_by_worker_id=None,
                 lease_until=None,
+                turns_used=0,
             )
         )
         await db.commit()

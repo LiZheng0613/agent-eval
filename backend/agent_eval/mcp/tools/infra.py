@@ -680,18 +680,22 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         env_id: int,
         payload: dict[str, Any] | None = None,
         mask_secrets: bool = True,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """管理环境变量池、预览 Jinja2 报文与不落库直发调试。"""
-        return await guarded(
-            lambda: environment_variables_and_debug(
-                client,
-                action=action,
-                env_id=env_id,
-                payload=payload,
-                mask_secrets=mask_secrets,
-            ),
-            summary="环境变量/调试操作",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await environment_variables_and_debug(
+                    client,
+                    action=action,
+                    env_id=env_id,
+                    payload=payload,
+                    mask_secrets=mask_secrets,
+                )
+
+        return await guarded(_run, summary="环境变量/调试操作")
 
     @mcp.tool(
         name="manage_model",

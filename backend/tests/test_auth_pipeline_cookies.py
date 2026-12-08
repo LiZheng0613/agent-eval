@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from agent_eval.core.config import settings
 from agent_eval.core.context import current_secret_values_var
 from agent_eval.core.net_guard import SSRFBlockedError
 from agent_eval.core.secret_masker import mask_cookies_template, mask_pre_hook
@@ -220,27 +221,119 @@ async def mock_apis():
 
 
 @pytest.mark.asyncio
-async def test_three_step_chain_with_cross_host_cookies(mock_apis) -> None:
-    env = _env(agent_url=mock_apis["agent_url"], sso_url=mock_apis["sso_url"])
+async def test_three_step_chain_with_cross_host_cookies(monkeypatch) -> None:
+    """AUDIT-052：使用真实不同主机名（login.example.com / agent.example.com）验证跨主机桥接。
+
+    两台同 IP 不同端口属于同一 host，会掩盖 host-only Cookie 不回发其它主机的
+    RFC 6265 语义；这里用 MockTransport 保留不同主机名且无需真实 DNS。
+    """
+    monkeypatch.setattr(
+        settings,
+        "ssrf_allowlist_hosts",
+        "login.example.com,agent.example.com",
+    )
+    env = _env(
+        agent_url="http://agent.example.com",
+        sso_url="http://login.example.com",
+    )
+    state = _State()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cookies = _parse_cookies(request.headers.get("cookie"))
+        state.records.append(
+            {
+                "host": request.url.host,
+                "path": request.url.path,
+                "headers": dict(request.headers),
+                "cookies": cookies,
+                "body": json.loads(request.content or b"{}"),
+            }
+        )
+        if request.url.path == "/login":
+            state.login_count += 1
+            return httpx.Response(
+                200,
+                json={"data": {"token": "tok-1"}},
+                # 显式 Domain 才允许跨主机（同父域）桥接。
+                headers={"set-cookie": "SSO_TICKET=sso-1; Domain=.example.com; Path=/"},
+            )
+        if request.url.path == "/conversation":
+            state.conversation_count += 1
+            if not request.headers.get("authorization", "").startswith("Bearer tok-"):
+                return httpx.Response(401, json={"error": "missing token"})
+            if not cookies.get("SSO_TICKET"):
+                return httpx.Response(401, json={"error": "missing sso cookie"})
+            return httpx.Response(
+                200,
+                json={"data": {"conversationId": "conv-1"}},
+                headers={"set-cookie": "GW_SID=gw-1; Domain=.example.com; Path=/"},
+            )
+        state.chat_count += 1
+        if not all(
+            cookies.get(name)
+            for name in ("SSO_TICKET", "GW_SID", "x-auth-token", "x-user-id")
+        ):
+            return httpx.Response(400, json={"error": "missing cookies"})
+        return httpx.Response(200, json={"answer": "ok:" + str(cookies.get("GW_SID"))})
+
     adapter = TargetApiAdapter(env)
+    _attach_mock_client(adapter, handler)
     try:
         response = await adapter.chat(
             "查一下本月账单",
             extra_variables={"username": "u_alice", "password": "pw-alice"},
         )
-        assert response.final_answer.startswith("ok:conv-")
+        assert response.final_answer.startswith("ok:gw-")
     finally:
         await adapter.aclose()
         adapter.close()
-    state: _State = mock_apis["state"]
     assert (state.login_count, state.conversation_count, state.chat_count) == (1, 1, 1)
+    hosts = {item["host"] for item in state.records}
+    assert hosts == {"login.example.com", "agent.example.com"}
     chat = [item for item in state.records if item["path"] == "/chat"][-1]
-    # 跨主机 Set-Cookie 桥接 + 显式 cookies_template 合成
-    assert chat["cookies"]["SSO_TICKET"].startswith("sso-")
-    assert chat["cookies"]["GW_SID"].startswith("gw-")
-    assert chat["cookies"]["x-auth-token"].startswith("tok-")
+    assert chat["cookies"]["SSO_TICKET"] == "sso-1"
+    assert chat["cookies"]["GW_SID"] == "gw-1"
+    assert chat["cookies"]["x-auth-token"] == "tok-1"
     assert chat["cookies"]["x-user-id"] == "u_alice"
-    assert chat["body"]["conversationId"].startswith("conv-")
+
+
+def test_host_only_cookie_is_not_bridged_to_other_host(monkeypatch) -> None:
+    """AUDIT-052：host-only Cookie 只回发原主机，跨主机必须显式 Domain 或 cookies_template。"""
+    monkeypatch.setattr(
+        settings,
+        "ssrf_allowlist_hosts",
+        "login.example.com,agent.example.com",
+    )
+    adapter = TargetApiAdapter(
+        _env(
+            agent_url="http://agent.example.com",
+            sso_url="http://login.example.com",
+        )
+    )
+    try:
+        host_only = httpx.Response(
+            200,
+            headers=[("set-cookie", "HOST_ONLY=1; Path=/")],
+            request=httpx.Request("GET", "https://login.example.com/auth"),
+        )
+        adapter._sync_bridge_cookies(host_only)
+        assert adapter._bridge_values_for("https://login.example.com/any")["HOST_ONLY"] == "1"
+        assert "HOST_ONLY" not in adapter._bridge_values_for(
+            "https://agent.example.com/chat"
+        )
+
+        domain_wide = httpx.Response(
+            200,
+            headers=[("set-cookie", "DOMAIN_WIDE=2; Domain=.example.com; Path=/")],
+            request=httpx.Request("GET", "https://login.example.com/auth"),
+        )
+        adapter._sync_bridge_cookies(domain_wide)
+        assert (
+            adapter._bridge_values_for("https://agent.example.com/chat")["DOMAIN_WIDE"]
+            == "2"
+        )
+    finally:
+        adapter.close()
 
 
 @pytest.mark.asyncio

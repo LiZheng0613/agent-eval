@@ -141,7 +141,9 @@ async def emit_task_terminal_notification(task, metrics=None) -> None:
             payload=payload,
             event_uid=f"task-terminal:{int(task.id)}:{status}",
         )
-        if status == "COMPLETED" and total > 0 and pass_rate < 95.0:
+        if status == "COMPLETED" and total > 0:
+            # AUDIT-057：发射端不再硬编码 95% 门槛；是否投递完全由订阅行的
+            # pass_rate_below / min_fail_count 等条件决定（未订阅者不会收到）。
             await emit_notification_event(
                 "quality.pass_rate_drop",
                 project_id=getattr(task, "project_id", None),

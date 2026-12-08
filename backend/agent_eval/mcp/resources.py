@@ -1,4 +1,4 @@
-"""8 个只读 ``agent-eval://`` Resource / Resource Template。
+"""11 个只读 ``agent-eval://`` Resource / Resource Template。
 
 Resource 由客户端 / 用户挂载为上下文，复用工具层同一套取数逻辑，
 默认对密钥做掩码，避免模型在无感知情况下读取明文凭据。

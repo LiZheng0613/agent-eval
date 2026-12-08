@@ -40,6 +40,7 @@ from agent_eval.core.secret_masker import (
 from agent_eval.core.security import get_current_operator, get_current_user
 from agent_eval.db.base import now
 from agent_eval.db.session import get_db
+from agent_eval.models.enums import ApprovalKind
 from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.task import BatchTask
 from agent_eval.models.telemetry_provider import TelemetryProvider
@@ -597,9 +598,34 @@ async def update_environment(
         data["cookies_template"] = merge_placeholders(
             data["cookies_template"], env.cookies_template
         )
+    # AUDIT-060：持权者直接把 PERSONAL 环境切为 SHARED 时，同事务完结在途
+    # ENV_SHARE_IN_PROJECT 审批单，避免审批箱残留永远无人处理的旧申请。
+    completed_approvals: list[Any] = []
+    if (
+        data.get("visibility") == "SHARED"
+        and (env.visibility or "").upper() == "PERSONAL"
+    ):
+        from agent_eval.services.asset_collaboration import (
+            complete_pending_asset_approvals,
+        )
+
+        completed_approvals = await complete_pending_asset_approvals(
+            db,
+            kind=ApprovalKind.ENV_SHARE_IN_PROJECT.value,
+            resource_type="environment",
+            resource_id=int(env.id),
+            reviewer=user,
+            result_resource_id=int(env.id),
+        )
     for key, value in data.items():
         setattr(env, key, value)
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, user)
     env = await _get_env(db, env_id, user)
     return env_to_out(env, reveal=_can_reveal_env_secret(user, env))
 
@@ -1147,10 +1173,23 @@ def _assert_visibility_transition(env: Environment, data: dict[str, Any], user: 
     """
     stage = current_project_stage_var.get()
     target_visibility = data.get("visibility", env.visibility) or env.visibility
+    perms = effective_permissions(user)
     if "visibility" in data and data["visibility"] is not None and data["visibility"] != env.visibility:
         if data["visibility"] == "SHARED":
-            if stage == "QA" and "env:manage_shared" not in effective_permissions(user):
-                raise ForbiddenError("QA 共享环境仅允许团队专家及以上创建或切换")
+            if stage == "QA":
+                if "env:manage_shared" not in perms:
+                    raise ForbiddenError("QA 共享环境仅允许团队专家及以上创建或切换")
+            elif (
+                env.visibility == "PERSONAL"
+                and env.owner_user_id != user.id
+                # AUDIT-060：DEV 阶段禁止任意写权成员把他人 PERSONAL 环境私自公开为 SHARED。
+                and not (
+                    is_platform_admin(user)
+                    or "env:manage_shared" in perms
+                    or "project:manage" in perms
+                )
+            ):
+                raise ForbiddenError("仅环境归属人或项目管理员可将个人环境转为共享")
             data["owner_user_id"] = None
         else:
             data["owner_user_id"] = user.id

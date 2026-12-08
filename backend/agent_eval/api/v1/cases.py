@@ -122,6 +122,7 @@ from agent_eval.services.io.case_import import (
 )
 from agent_eval.services.io.excel import (
     EXCEL_COLUMNS,
+    MAX_CASE_EXPORT_ROWS,
     assert_import_row_count,
     export_cases_xlsx,
     parse_excel,
@@ -651,6 +652,12 @@ async def export_cases(
     cases = (
         await db.execute(select(TestCase).where(*conditions).order_by(TestCase.id.asc()))
     ).scalars().all()
+    # AUDIT-048：导出前先做行数上限校验，超限返回 422 并提示增加筛选条件。
+    if len(cases) > MAX_CASE_EXPORT_ROWS:
+        raise ValidationError(
+            f"导出用例数 {len(cases)} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
+            "请增加筛选条件后分批导出"
+        )
 
     # 导出只要解析本次选中用例实际引用的编码，不再整表加载环境 / 模板 / 模型。
     env_ids = {case.environment_id for case in cases if case.environment_id}

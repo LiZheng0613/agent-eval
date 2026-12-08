@@ -122,7 +122,11 @@ def disable_rls(op, table_name: str) -> None:
 
 
 def enable_case_promotion_rls(op, table_name: str = "case_promotion") -> None:
-    """域级晋级单：源项目与目标项目双方都可读写同一条流转记录。"""
+    """域级晋级单：源项目与目标项目双方都可读写同一条流转记录。
+
+    ``case_promotion`` 表已在 ``i4d5e6f7a8b9`` 删除；本函数仅供历史迁移的
+    ``downgrade()`` 还原旧表结构时使用，运行时代码不得再调用。
+    """
     if not _is_postgresql(op):
         return
     op.execute(text(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY"))

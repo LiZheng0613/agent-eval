@@ -36,7 +36,7 @@ scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / Telem
 | `skip_if` | string | Jinja2 沙箱布尔表达式（如 `auth_token is defined and auth_token`），求值为真跳过该步 |
 | `method` / `base_url` / `path` | string | 支持独立认证主机 `base_url`（留空复用环境 `base_url`；保存与运行期均经 `net_guard` SSRF 校验）；`GET`/`DELETE` 下 `body` 自动转 query params |
 | `headers` / `cookies` / `body` | object / any | 全量支持模板渲染 |
-| `forward_cookies_across_hosts` | bool | 默认 `true`：将该步服务端返回的 `Set-Cookie` 同步写入本执行跨主机桥接池，自动注入后续不同域名的前置步与主对话请求 |
+| `forward_cookies_across_hosts` | bool | 默认 `true`：将该步服务端返回的 `Set-Cookie` 同步写入本执行桥接池。桥接严格按 RFC 6265 域匹配：`Domain=.corp.com` 等带 Domain 属性的 Cookie 可带到同域 / 子域；host-only Cookie（无 Domain）只回发原主机。跨主机传递 host-only 票据须显式使用 `extract` 提取后经 `cookies_template` 注入 |
 | `extract` | object | 支持简写 `"$.data.token"` 或三元提取 `{"source": "body\|header\|cookie", "expr": "...", "required": true}` |
 
 此外，环境提供 `cookies_template` 字段，可结合 `CookieJar` 与模板变量向主对话请求显式注入 Cookie。

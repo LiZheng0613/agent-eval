@@ -101,8 +101,14 @@ PASSWORD_MAX_BYTES = 72
 
 
 def validate_password_strength(password: str) -> str:
-    """校验密码策略：长度 ≥ 8 且 UTF-8 字节数 ≤ 72；不满足抛 ValueError（Schema 层转 422）。"""
-    value = (password or "").strip()
+    """校验密码策略：长度 ≥ 8 且 UTF-8 字节数 ≤ 72；不满足抛 ValueError（Schema 层转 422）。
+
+    AUDIT-062：不再静默 ``strip()`` 后入库——首尾空白会让注册 / 改密时保存的密码
+    与登录侧原样比对不一致；检测到首尾空白直接拒绝，保证两端完全对称。
+    """
+    value = password or ""
+    if value != value.strip():
+        raise ValueError("密码首尾不能包含空白字符")
     if len(value) < PASSWORD_MIN_LENGTH:
         raise ValueError(f"密码长度不能少于 {PASSWORD_MIN_LENGTH} 位")
     if len(value.encode("utf-8")) > PASSWORD_MAX_BYTES:
