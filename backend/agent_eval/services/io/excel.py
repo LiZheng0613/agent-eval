@@ -78,6 +78,8 @@ BOOL_FIELDS = {"fail_fast"}
 INT_FIELDS = {"max_turns", "simulator_template_version", "judge_template_version"}
 FLOAT_FIELDS = {"pass_threshold"}
 MAX_CELL_LENGTH = 32000
+#: ARCH-010：自定义字段动态列前缀（导出 / 导入共用）。
+CUSTOM_FIELD_PREFIX = "custom:"
 #: 单次用例导出行数上限（AUDIT-048）：防止大项目一次性构建导致 OOM。
 MAX_CASE_EXPORT_ROWS = 10000
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -190,8 +192,43 @@ def assert_xlsx_safe(content: bytes) -> None:
         )
 
 
-def parse_excel(content: bytes) -> list[dict[str, Any]]:
+def _excel_columns(
+    field_definitions: list[dict[str, Any]] | None,
+) -> list[tuple[str, str]]:
+    columns = list(EXCEL_COLUMNS)
+    for field in field_definitions or []:
+        key = str(field.get("key") or "").strip()
+        label = str(field.get("label") or key).strip()
+        if key:
+            columns.append((f"{CUSTOM_FIELD_PREFIX}{key}", label))
+    seen: dict[str, str] = {}
+    key_set = {key.casefold() for key, _ in columns}
+    for key, label in columns:
+        normalized = label.strip().casefold()
+        if normalized in seen:
+            raise ValidationError(
+                f"Excel 表头重复: {label}（内置列或自定义字段 label 冲突）"
+            )
+        seen[normalized] = key
+        if normalized in key_set and normalized != key.casefold():
+            # 允许自定义字段 label 与自身 key 相同；其它与列 key 同名的 label
+            # 会在导入时把值映射到错误列，必须显式拒绝。
+            if key.startswith(CUSTOM_FIELD_PREFIX) and normalized == key[
+                len(CUSTOM_FIELD_PREFIX) :
+            ].casefold():
+                continue
+            raise ValidationError(
+                f"Excel 表头 {label} 与列 key {normalized} 冲突，请修改字段 label"
+            )
+    return columns
+
+
+def parse_excel(
+    content: bytes,
+    field_definitions: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     assert_xlsx_safe(content)
+    columns = _excel_columns(field_definitions)
     try:
         workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
     except Exception as exc:
@@ -203,13 +240,17 @@ def parse_excel(content: bytes) -> list[dict[str, Any]]:
         if first_row is None:
             raise ValidationError("Excel 内容为空")
         header = [str(cell).strip() if cell is not None else "" for cell in first_row]
-        label_to_key = {label: key for key, label in EXCEL_COLUMNS}
+        label_to_key = {label: key for key, label in columns}
+        column_keys = {item[0] for item in columns}
         key_to_index: dict[str, int] = {}
         for index, label in enumerate(header):
             key = label_to_key.get(label)
             if key is None:
-                # 允许直接使用英文字段名
-                key = label if label in {item[0] for item in EXCEL_COLUMNS} else None
+                # 允许直接使用英文字段名 / 自定义字段 key
+                if label in column_keys:
+                    key = label
+                elif f"{CUSTOM_FIELD_PREFIX}{label}" in column_keys:
+                    key = f"{CUSTOM_FIELD_PREFIX}{label}"
             if key:
                 key_to_index[key] = index
         if "code" not in key_to_index or "case_type" not in key_to_index:
@@ -237,16 +278,21 @@ def parse_excel(content: bytes) -> list[dict[str, Any]]:
         workbook.close()
 
 
-def export_cases_xlsx(cases: list[dict[str, Any]]) -> bytes:
+def export_cases_xlsx(
+    cases: list[dict[str, Any]],
+    field_definitions: list[dict[str, Any]] | None = None,
+) -> bytes:
     """AUDIT-048：write-only 流式导出，避免大项目把所有单元格驻留内存。
 
     导出入口先做行数上限校验；超限返回明确 ``ValidationError``，提示增加筛选条件。
+    ARCH-010：额外输出项目自定义字段动态列（表头统一转义防公式注入）。
     """
     if len(cases) > MAX_CASE_EXPORT_ROWS:
         raise ValidationError(
             f"导出用例数 {len(cases)} 超过上限 {MAX_CASE_EXPORT_ROWS}，"
             "请增加筛选条件后分批导出"
         )
+    columns = _excel_columns(field_definitions)
     workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet("测试用例")
     header_fill = PatternFill("solid", fgColor="1F2937")
@@ -254,8 +300,8 @@ def export_cases_xlsx(cases: list[dict[str, Any]]) -> bytes:
     header_alignment = Alignment(horizontal="center", vertical="center")
 
     header_row: list[Any] = []
-    for column_index, (_key, label) in enumerate(EXCEL_COLUMNS, start=1):
-        cell = WriteOnlyCell(sheet, value=label)
+    for column_index, (_key, label) in enumerate(columns, start=1):
+        cell = WriteOnlyCell(sheet, value=_safe_excel_value(label))
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = header_alignment
@@ -266,12 +312,18 @@ def export_cases_xlsx(cases: list[dict[str, Any]]) -> bytes:
     sheet.append(header_row)
 
     for item in cases:
-        sheet.append(
-            [
-                _safe_excel_value(item.get(key))
-                for key, _label in EXCEL_COLUMNS
-            ]
-        )
+        custom_fields = item.get("custom_fields")
+        if not isinstance(custom_fields, dict):
+            custom_fields = {}
+        values: list[Any] = []
+        for key, _label in columns:
+            if key.startswith(CUSTOM_FIELD_PREFIX):
+                values.append(
+                    _safe_excel_value(custom_fields.get(key[len(CUSTOM_FIELD_PREFIX):]))
+                )
+            else:
+                values.append(_safe_excel_value(item.get(key)))
+        sheet.append(values)
 
     buffer = BytesIO()
     workbook.save(buffer)

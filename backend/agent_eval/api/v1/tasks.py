@@ -174,30 +174,96 @@ async def _get_task(db: AsyncSession, task_id: int) -> BatchTask:
     return task
 
 
+ExecutionStatScope = tuple[int, int, list[int]]
+
+
 async def _purge_task_executions(
     db: AsyncSession, task_id: int, *, batch_size: int = 500
-) -> None:
-    """分批删除任务下的执行明细，避免单次无界级联（与数据清理口径保持一致）。"""
+) -> list[ExecutionStatScope]:
+    """删除任务下的执行明细，返回受影响用例的执行态重算范围。
+
+    删除仍在调用方事务内完成，保证与任务删除原子；执行态读模型重算改由
+    ``_refresh_purged_case_stats`` 在提交后用独立事务分批完成，避免长事务内
+    堆积大量 ``pg_advisory_xact_lock``，也避免重算失败污染删除事务。
+    """
+    affected: dict[tuple[int, int], set[int]] = {}
     while True:
-        ids = (
-            (
-                await db.execute(
-                    select(ExecutionRecord.id)
-                    .where(ExecutionRecord.task_id == task_id)
-                    .order_by(ExecutionRecord.id)
-                    .limit(batch_size)
+        rows = (
+            await db.execute(
+                select(
+                    ExecutionRecord.id,
+                    ExecutionRecord.project_id,
+                    ExecutionRecord.case_id,
+                    ExecutionRecord.environment_id,
                 )
+                .where(ExecutionRecord.task_id == task_id)
+                .order_by(ExecutionRecord.id)
+                .limit(batch_size)
             )
-            .scalars()
-            .all()
-        )
+        ).all()
+        ids = [int(row[0]) for row in rows]
         if not ids:
-            return
+            return [
+                (project_id, case_id, sorted(envs))
+                for (project_id, case_id), envs in affected.items()
+            ]
+        for row in rows:
+            project_id = int(row[1]) if row[1] is not None else None
+            case_id = int(row[2]) if row[2] is not None else None
+            if project_id is None or case_id is None:
+                continue
+            envs = affected.setdefault((project_id, case_id), set())
+            if row[3] is not None:
+                envs.add(int(row[3]))
         await db.execute(delete(TurnTrace).where(TurnTrace.execution_id.in_(ids)))
         await db.execute(delete(JudgeResult).where(JudgeResult.execution_id.in_(ids)))
         await db.execute(delete(FactResult).where(FactResult.execution_id.in_(ids)))
         await db.execute(delete(ExecutionRecord).where(ExecutionRecord.id.in_(ids)))
         await db.flush()
+
+
+async def _refresh_purged_case_stats(
+    scopes: list[ExecutionStatScope], *, batch_size: int = 100
+) -> None:
+    """在独立事务内分批重算删除执行记录后的用例执行态读模型。
+
+    统计是派生读模型：单批失败只回滚该批并记录日志，不影响已提交的任务删除，
+    也不会让主请求事务进入 ``InFailedSqlTransaction``。``CancelledError`` 必须
+    继续抛出，不能被吞掉。
+    """
+    if not scopes:
+        return
+    from agent_eval.services.case_workbench.exec_stats import (
+        refresh_case_execution_stat_scopes,
+    )
+
+    for start in range(0, len(scopes), batch_size):
+        chunk = scopes[start : start + batch_size]
+        try:
+            async with SessionLocal() as stat_db:
+                try:
+                    for project_id, case_id, environment_ids in chunk:
+                        await refresh_case_execution_stat_scopes(
+                            stat_db,
+                            project_id=project_id,
+                            case_id=case_id,
+                            environment_ids=environment_ids,
+                            commit=False,
+                        )
+                    await stat_db.commit()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    await stat_db.rollback()
+                    raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "重算执行态读模型失败 scopes=%s",
+                [(project_id, case_id) for project_id, case_id, _ in chunk],
+                exc_info=True,
+            )
 
 
 async def _env_name(db: AsyncSession, env_id: int | None) -> str | None:
@@ -971,34 +1037,42 @@ async def batch_delete_tasks(
     单独归入 skipped 并说明原因；不存在的 id 归入 missing。
     """
     task_ids = list(dict.fromkeys(int(task_id) for task_id in payload.ids))
-    # 一次性锁住本次涉及的已存在任务，避免「检查通过后又被调度器拉起」的竞态。
-    rows = (
-        await db.execute(
-            select(BatchTask)
-            .where(BatchTask.id.in_(task_ids))
-            .with_for_update()
+    existing_ids = set(
+        (
+            await db.execute(
+                select(BatchTask.id).where(BatchTask.id.in_(task_ids))
+            )
         )
-    ).scalars().all()
-    tasks_by_id = {int(task.id): task for task in rows}
+        .scalars()
+        .all()
+    )
     deleted_ids: list[int] = []
     skipped: list[TaskBatchDeleteSkipped] = []
     for task_id in task_ids:
-        task = tasks_by_id.get(task_id)
+        if task_id not in existing_ids:
+            continue
+        # 逐任务加行锁，避免批量请求长时间持有全部任务锁。
+        task = await db.scalar(
+            select(BatchTask).where(BatchTask.id == task_id).with_for_update()
+        )
         if task is None:
             continue
         reason = await _task_delete_block_reason(db, task)
         if reason:
             skipped.append(TaskBatchDeleteSkipped(task_id=task_id, reason=reason))
+            await db.rollback()
             continue
         # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
-        await _purge_task_executions(db, task_id)
+        scopes = await _purge_task_executions(db, task_id)
         await db.execute(
             delete(CaseRetryQueue).where(CaseRetryQueue.task_id == task_id)
         )
         await db.delete(task)
+        await db.commit()
+        # 删除提交后再用独立事务分批重算统计，避免长事务与锁堆积。
+        await _refresh_purged_case_stats(scopes)
         deleted_ids.append(task_id)
-    missing = [task_id for task_id in task_ids if task_id not in tasks_by_id]
-    await db.commit()
+    missing = [task_id for task_id in task_ids if task_id not in existing_ids]
     for task_id in deleted_ids:
         await control_store.clear(task_id)
     message = f"已删除 {len(deleted_ids)} 个任务"
@@ -1035,12 +1109,14 @@ async def delete_task(
         raise ConflictError(reason)
     code = task.code
     # 先分批清理执行明细，再删任务；派生批次仅解除关联（FK SET NULL），历史保留。
-    await _purge_task_executions(db, task_id)
+    scopes = await _purge_task_executions(db, task_id)
     await db.execute(
         delete(CaseRetryQueue).where(CaseRetryQueue.task_id == task_id)
     )
     await db.delete(task)
     await db.commit()
+    # 删除提交后再用独立事务分批重算统计，避免长事务与锁堆积。
+    await _refresh_purged_case_stats(scopes)
     await control_store.clear(task_id)
     return MessageResponse(message=f"任务 {code} 已删除")
 

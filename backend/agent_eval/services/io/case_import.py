@@ -15,6 +15,7 @@ import json
 from typing import Any
 
 from agent_eval.core.exceptions import ValidationError
+from agent_eval.services.io.excel import CUSTOM_FIELD_PREFIX
 from agent_eval.services.revision.snapshot import SNAPSHOT_FIELDS
 
 # 引用型字段：导入时由编码解析成 id
@@ -70,6 +71,15 @@ _UPPER_FIELDS = {
 ALLOWED_FIELDS = (set(SNAPSHOT_FIELDS) | set(REFERENCE_CODES) | {"judge_model_ids"}) - READONLY_FIELDS
 
 
+def extract_custom_fields(record: dict[str, Any]) -> dict[str, Any]:
+    """从 Excel 行中剥离 ``custom:<key>`` 动态列，返回自定义字段字典。"""
+    custom: dict[str, Any] = {}
+    for key in list(record):
+        if key.startswith(CUSTOM_FIELD_PREFIX):
+            custom[key[len(CUSTOM_FIELD_PREFIX):]] = record.pop(key)
+    return custom
+
+
 def normalize_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """把单条导入记录规整成可交给 Pydantic 校验的 dict。
 
@@ -80,11 +90,18 @@ def normalize_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]
     warnings: list[str] = []
     cleaned: dict[str, Any] = {}
 
-    unknown = sorted(set(record) - ALLOWED_FIELDS - READONLY_FIELDS)
+    unknown = sorted(
+        key
+        for key in set(record) - ALLOWED_FIELDS - READONLY_FIELDS
+        if not key.startswith(CUSTOM_FIELD_PREFIX)
+    )
     if unknown:
         warnings.append(f"第 {row} 条：忽略未知字段 {', '.join(unknown)}")
 
     for key, value in record.items():
+        if key.startswith(CUSTOM_FIELD_PREFIX):
+            cleaned[key] = value.strip() if isinstance(value, str) else value
+            continue
         if key in READONLY_FIELDS or key not in ALLOWED_FIELDS:
             continue
         if key in _STRUCTURED_FIELDS:

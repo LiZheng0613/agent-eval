@@ -134,7 +134,7 @@ _EXECUTION_COUNT_SQL = text(
 
 _EXECUTION_VICTIM_SQL = text(
     f"""
-    SELECT e.id
+    SELECT e.id, e.project_id, e.case_id, e.environment_id
     FROM execution_record e
     WHERE {_EXECUTION_VICTIM_WHERE}
     ORDER BY e.id
@@ -697,12 +697,41 @@ class CleanupService:
         if not ids:
             await db.rollback()
             return 0
+        affected: dict[tuple[int, int], set[int]] = {}
+        for row in rows:
+            project_id = int(row[1]) if row[1] is not None else None
+            case_id = int(row[2]) if row[2] is not None else None
+            if project_id is None or case_id is None:
+                continue
+            envs = affected.setdefault((project_id, case_id), set())
+            if row[3] is not None:
+                envs.add(int(row[3]))
         # 显式删子表，避免依赖 CASCADE 时无法分批控制。
         await db.execute(_DELETE_TURNS_SQL, {"ids": ids})
         await db.execute(_DELETE_JUDGES_SQL, {"ids": ids})
         await db.execute(_DELETE_FACTS_SQL, {"ids": ids})
         await db.execute(_DELETE_EXECUTIONS_SQL, {"ids": ids})
         await db.commit()
+        from agent_eval.services.case_workbench.exec_stats import (
+            refresh_case_execution_stat_scopes,
+        )
+
+        for (project_id, case_id), envs in affected.items():
+            try:
+                await refresh_case_execution_stat_scopes(
+                    db,
+                    project_id=project_id,
+                    case_id=case_id,
+                    environment_ids=sorted(envs),
+                    commit=True,
+                )
+            except Exception:
+                logger.warning(
+                    "重算执行态读模型失败 project_id=%s case_id=%s",
+                    project_id,
+                    case_id,
+                    exc_info=True,
+                )
         return len(ids)
 
     # ------------------------------------------------------------------ #
