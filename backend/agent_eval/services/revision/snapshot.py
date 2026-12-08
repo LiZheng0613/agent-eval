@@ -17,6 +17,7 @@ SNAPSHOT_FIELDS: tuple[str, ...] = (
     "status",
     "priority",
     "tags",
+    "custom_fields",
     "environment_id",
     "request_variables",
     "query",
@@ -96,6 +97,7 @@ REVIEW_INVALIDATING_FIELDS: frozenset[str] = frozenset(
         "prompt_overrides",
         "hidden_context",
         "persona_description",
+        "custom_fields",
     }
 )
 
@@ -112,6 +114,7 @@ FIELD_LABELS: dict[str, str] = {
     "status": "状态",
     "priority": "优先级",
     "tags": "业务域标签",
+    "custom_fields": "自定义字段",
     "environment_id": "执行环境",
     "request_variables": "请求变量",
     "query": "固定输入",

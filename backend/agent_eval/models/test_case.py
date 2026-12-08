@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from agent_eval.db.base import Base, StrictProjectScopedMixin, TimestampMixin, now
@@ -37,6 +38,13 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
         Index("ix_test_case_judge_tpl", "judge_template_id"),
         # Phase 4：同域 Dev/QA 配对锚点；按项目内唯一性检索。
         Index("ix_test_case_project_lineage", "project_id", "lineage_key"),
+        # ARCH-010：自定义字段 JSONB 检索（多选 @> 命中 GIN）。
+        Index(
+            "ix_test_case_custom_fields_gin",
+            "custom_fields",
+            postgresql_using="gin",
+            postgresql_ops={"custom_fields": "jsonb_path_ops"},
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -50,6 +58,14 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
 
     environment_id: Mapped[int | None] = mapped_column(
         ForeignKey("environment.id", ondelete="SET NULL"), nullable=True
+    )
+    # ---- ARCH-010：团队自由定义扩展字段字典 ----
+    custom_fields: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=False,
+        default=dict,
+        server_default="{}",
+        comment="自定义字段值字典（key 来自 case_field_definition）",
     )
 
     # ---- 请求变量 ----
