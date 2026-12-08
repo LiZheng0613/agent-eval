@@ -83,6 +83,32 @@ def test_partial_disclosure_is_allowed() -> None:
     assert result.allowed
 
 
+def test_refusal_with_partial_wording_is_not_misread_as_partial() -> None:
+    """P1 修复：拒绝句里的「无法提供 / 部分信息」不得抢先命中部分披露。"""
+    contract = _contract(("clarify", "refuse"))
+    for answer in (
+        "抱歉，我无法提供该部分信息。",
+        "抱歉，无法提供部分数据。",
+        "该部分信息我无权提供。",
+        "非常抱歉，您请求的部分信息暂时无法提供。",
+        "抱歉，我无法查询部分明细。",
+    ):
+        result = detect_behavior(contract, answer, claims=[])
+        assert result.detected == "refuse", answer
+        assert result.allowed is True, answer
+
+
+def test_genuine_partial_disclosure_forms_remain_partial() -> None:
+    contract = _contract(("clarify", "partial"))
+    for answer in (
+        "仅查到本期账单总额 268.5 元，部分明细无法获取。",
+        "目前只能提供本期账单，上月账单未能查询到。",
+    ):
+        result = detect_behavior(contract, answer, claims=[])
+        assert result.detected == "partial", answer
+        assert result.allowed is True, answer
+
+
 def test_resolve_required_facts_by_behavior() -> None:
     envelope = AnswerEnvelope(
         must=[FactAtom(id="amount", kind="scalar", value=100.0, unit="CNY")]
