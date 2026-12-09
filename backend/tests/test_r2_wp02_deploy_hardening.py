@@ -288,6 +288,432 @@ def test_env_example_pool_budget_consistent_with_compose() -> None:
 
 
 # ---------------------------------------------------------------------- #
+# 标准化发布脚本加固：并发锁 / 标签隔离 / 事务自动回滚 / --dry-run / --previous
+# ---------------------------------------------------------------------- #
+def test_release_sh_standardized_safeguards_contract() -> None:
+    source = RELEASE_SH.read_text(encoding="utf-8")
+    # 1. 并发互斥锁（flock + mkdir 兜底）
+    assert "acquire_release_lock()" in source
+    assert "release_lock()" in source
+    assert "flock -n 9" in source
+    assert "exec 9>>" in source  # 打开锁文件前不能用 > 截断覆盖持锁者信息
+
+    # 2. 多项目容器标签隔离与 Compose 参数对齐
+    assert '--label "com.docker.compose.project=${COMPOSE_PROJECT}"' in source
+    assert '--label "agent-eval.managed-by=release.sh"' in source
+    assert '--label "agent-eval.role=api"' in source
+    assert '--label "agent-eval.role=worker"' in source
+    assert "list_managed_containers()" in source
+    assert "--stop-timeout 60" in source
+    assert "--stop-timeout 1300" in source
+    assert "-e MALLOC_ARENA_MAX=2" in source
+
+    # 3. 事务型蓝绿切换与失败自动回滚（先切流 + 端到端 wait_healthy，最后才排空旧 Worker 与停旧 API）
+    assert "on_release_exit()" in source
+    assert "trap 'on_release_exit' EXIT" in source
+    case_block = source[source.index("deploy|rollback)") :]
+    assert (
+        case_block.index("acquire_release_lock")
+        < case_block.index("stage_api_blue_green")
+        < case_block.index("wait_healthy")
+        < case_block.index("stage_new_workers")
+        < case_block.index("drain_old_workers")
+        < case_block.index("finalize_old_api_containers")
+        < case_block.index('RELEASE_COMMITTED="true"')
+    )
+
+    # 4. frontend 智能热切：仅在 inode 失效时强制重建
+    sync_fn = source[source.index("sync_frontend_upstream() {") : source.index("run_api_container() {")]
+    assert "up -d --no-deps frontend" in sync_fn
+    assert "grep -q" in sync_fn
+    assert "--force-recreate frontend" in sync_fn
+    assert "reload_frontend" in sync_fn
+
+
+def _make_stub_bin(tmp_path: Path, docker_body: str, curl_body: str = "exit 0\n") -> Path:
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir(exist_ok=True)
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text("#!/usr/bin/env bash\n" + docker_body, encoding="utf-8", newline="\n")
+    docker_stub.chmod(0o755)
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text("#!/usr/bin/env bash\n" + curl_body, encoding="utf-8", newline="\n")
+    curl_stub.chmod(0o755)
+    return bin_dir
+
+
+def _make_valid_env_file(tmp_path: Path) -> Path:
+    env_file = tmp_path / ".env.test"
+    env_file.write_text(
+        "\n".join(
+            [
+                "APP_ENV=prod",
+                "SECRET_KEY=super-secret-random-key-for-unit-test-only",
+                "ADMIN_PASSWORD=StrongPass!2026",
+                "POSTGRES_PASSWORD=StrongPgPass!2026",
+                "DB_APP_PASSWORD=StrongAppPass!2026",
+                "REDIS_PASSWORD=StrongRedisPass!2026",
+                "POSTGRES_POOL_SIZE=8",
+                "POSTGRES_MAX_OVERFLOW=8",
+                "POSTGRES_MAX_CONNECTIONS=300",
+                f"LOG_HOST_DIR={_to_posix(tmp_path / 'logs')}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return env_file
+
+
+def _bash_env(stub_bin: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    import os
+
+    env = os.environ.copy()
+    # 剥离 pytest/conftest 注入的测试环境变量，避免污染生产 preflight 校验
+    for key in (
+        "DEFAULT_PROJECT_CODE",
+        "MCP_ALLOW_DEV_BYPASS",
+        "APP_ENV",
+        "APP_VERSION",
+        "SECRET_KEY",
+        "ADMIN_PASSWORD",
+        "DATABASE_URL",
+        "MIGRATION_DATABASE_URL",
+        "REDIS_URL",
+    ):
+        env.pop(key, None)
+    # 使用平台原生路径分隔符将 stub_bin 放到 PATH 最前，确保 Git Bash 与 Linux 均优先命中桩命令
+    env["PATH"] = f"{str(stub_bin)}{os.pathsep}{env.get('PATH', '')}"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _to_posix(path: Path) -> str:
+    p = path.as_posix()
+    if len(p) >= 2 and p[1] == ":":
+        return "/" + p[0].lower() + p[2:]
+    return p
+
+
+def test_release_sh_cli_dry_run_and_validation(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("本机无 bash")
+
+    stub_bin = _make_stub_bin(
+        tmp_path,
+        docker_body="""
+if [[ "$1" == "compose" && "$2" == "version" ]]; then
+    echo "Docker Compose version v2.29.0"
+    exit 0
+fi
+if [[ "$1" == "compose" ]]; then
+    exit 0
+fi
+exit 0
+""",
+    )
+    env_file = _make_valid_env_file(tmp_path)
+    history_file = tmp_path / ".release-history"
+    lock_file = tmp_path / ".release.lock"
+
+    # 1. --help 作为首个参数正常退出 0
+    res = subprocess.run(
+        [bash, _to_posix(RELEASE_SH), "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res.returncode == 0
+    assert "--dry-run" in res.stdout
+    assert "--previous" in res.stdout
+
+    # 2. 非法版本号被拒绝
+    bad_ver = subprocess.run(
+        [
+            bash,
+            _to_posix(RELEASE_SH),
+            "deploy",
+            "--env-file",
+            _to_posix(env_file),
+            "--version",
+            "v1.0;rm -rf /",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_bash_env(stub_bin),
+    )
+    assert bad_ver.returncode != 0
+    assert "非法版本号" in bad_ver.stderr
+
+    # 3. 选项缺失参数值被拒绝
+    missing_arg = subprocess.run(
+        [bash, _to_posix(RELEASE_SH), "deploy", "--version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_bash_env(stub_bin),
+    )
+    assert missing_arg.returncode != 0
+    assert "缺少参数值" in missing_arg.stderr
+
+    # 4. --dry-run 通过预检且不写入历史或锁文件
+    dry = subprocess.run(
+        [
+            bash,
+            _to_posix(RELEASE_SH),
+            "deploy",
+            "--env-file",
+            _to_posix(env_file),
+            "--version",
+            "v2.1.0",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_bash_env(
+            stub_bin,
+            {
+                "RELEASE_HISTORY_FILE": _to_posix(history_file),
+                "RELEASE_LOCK_FILE": _to_posix(lock_file),
+            },
+        ),
+    )
+    assert dry.returncode == 0, dry.stderr
+    assert "[DRY-RUN]" in dry.stdout
+    assert "v2.1.0" in dry.stdout
+    assert not history_file.exists()
+    assert not lock_file.exists()
+
+
+def test_release_sh_rollback_previous_skips_failed_entries(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("本机无 bash")
+
+    stub_bin = _make_stub_bin(
+        tmp_path,
+        docker_body="""
+if [[ "$1" == "compose" && "$2" == "version" ]]; then
+    echo "Docker Compose version v2.29.0"
+    exit 0
+fi
+if [[ "$1" == "compose" ]]; then
+    exit 0
+fi
+if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+    exit 1
+fi
+exit 0
+""",
+    )
+    env_file = _make_valid_env_file(tmp_path)
+    history_file = tmp_path / ".release-history"
+    # 混合旧 3 列格式、新 4 列 success 与 failed 记录
+    history_file.write_text(
+        "\n".join(
+            [
+                "2026-12-01T10:00:00+08:00\tdeploy\tv1.0.0",
+                "2026-12-02T10:00:00+08:00\tdeploy\tv1.1.0\tsuccess",
+                "2026-12-03T10:00:00+08:00\tdeploy\tv1.2.0\tfailed",
+                "2026-12-04T10:00:00+08:00\tdeploy\tv1.3.0\tsuccess",
+                "2026-12-05T10:00:00+08:00\tdeploy\tv1.3.0\tsuccess",
+                "2026-12-06T10:00:00+08:00\tdeploy\tv1.4.0\tfailed",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    res = subprocess.run(
+        [
+            bash,
+            _to_posix(RELEASE_SH),
+            "rollback",
+            "--previous",
+            "--env-file",
+            _to_posix(env_file),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_bash_env(
+            stub_bin,
+            {"RELEASE_HISTORY_FILE": _to_posix(history_file)},
+        ),
+    )
+    assert res.returncode == 0, res.stderr
+    # 最新成功版本是 v1.3.0，跳过失败的 v1.4.0 与 v1.2.0，应自动回滚到 v1.1.0
+    assert "自动解析上一可回滚版本: v1.1.0" in res.stdout
+    assert "目标版本: v1.1.0" in res.stdout
+
+
+def test_release_sh_auto_rolls_back_on_healthcheck_failure(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("本机无 bash")
+
+    docker_calls = tmp_path / "docker_calls.log"
+    stub_bin = _make_stub_bin(
+        tmp_path,
+        docker_body=f"""
+printf '%s\\n' "$*" >> "{_to_posix(docker_calls)}"
+case "$1" in
+    compose)
+        if [[ "$*" == *"ps -q frontend"* ]]; then
+            echo "fake-frontend-id"
+        fi
+        exit 0
+        ;;
+    network)
+        echo "agent-eval_internal"
+        exit 0
+        ;;
+    run)
+        echo "fake-container-id"
+        exit 0
+        ;;
+    exec)
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+""",
+        # 让最终端到端 wait_healthy 失败，触发 EXIT trap 事务自动回滚
+        curl_body="exit 22\n",
+    )
+    env_file = _make_valid_env_file(tmp_path)
+    upstream_file = tmp_path / "upstream_api.inc"
+    old_upstream = "upstream api_upstream {\n    server ae-api-v1.0.0-old:8000;\n    keepalive 64;\n}\n"
+    upstream_file.write_text(old_upstream, encoding="utf-8", newline="\n")
+    history_file = tmp_path / ".release-history"
+    lock_file = tmp_path / ".release.lock"
+
+    res = subprocess.run(
+        [
+            bash,
+            _to_posix(RELEASE_SH),
+            "deploy",
+            "--env-file",
+            _to_posix(env_file),
+            "--version",
+            "v2.0.0",
+            "--skip-backup",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_bash_env(
+            stub_bin,
+            {
+                "RELEASE_HISTORY_FILE": _to_posix(history_file),
+                "RELEASE_LOCK_FILE": _to_posix(lock_file),
+                "RELEASE_UPSTREAM_FILE": _to_posix(upstream_file),
+                "RELEASE_SUFFIX": "20261209000001",
+                "HEALTH_TIMEOUT": "1",
+                "API_HEALTH_TIMEOUT": "2",
+                "WEB_PORT": "59999",
+            },
+        ),
+    )
+    assert res.returncode != 0
+    assert "自动回滚未提交变更" in res.stderr
+    # 1. upstream_api.inc 已恢复为旧容器
+    assert upstream_file.read_text(encoding="utf-8") == old_upstream
+    # 2. 新建失败 API 容器被清理，且旧 API 从未被停止
+    calls = docker_calls.read_text(encoding="utf-8")
+    assert "rm -f ae-api-v2.0.0-20261209000001" in calls
+    assert "nginx -s reload" in calls
+    assert "ae-api-v1.0.0-old" not in calls
+    # 3. 历史记录写入 failed
+    assert "\tdeploy\tv2.0.0\tfailed" in history_file.read_text(encoding="utf-8")
+
+
+def test_release_sh_blocks_concurrent_execution_with_lock(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("本机无 bash")
+
+    stub_bin = _make_stub_bin(
+        tmp_path,
+        docker_body="""
+if [[ "$1" == "compose" && "$2" == "version" ]]; then
+    echo "Docker Compose version v2.29.0"
+    exit 0
+fi
+exit 0
+""",
+    )
+    env_file = _make_valid_env_file(tmp_path)
+    lock_file = tmp_path / ".release.lock"
+
+    # 用子进程模拟正在持锁的并发发布（优先用 flock；若无 flock 则创建活进程 PID 的 mkdir 锁）
+    holder = subprocess.Popen(
+        [
+            bash,
+            "-c",
+            f"""
+if command -v flock >/dev/null 2>&1; then
+    exec 9>>"{_to_posix(lock_file)}"
+    flock -n 9 || exit 2
+    echo READY
+    sleep 15
+else
+    mkdir -p "{_to_posix(lock_file)}.d"
+    echo "$$" > "{_to_posix(lock_file)}.d/pid"
+    echo READY
+    sleep 15
+fi
+""",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "READY"
+
+        res = subprocess.run(
+            [
+                bash,
+                _to_posix(RELEASE_SH),
+                "deploy",
+                "--env-file",
+                _to_posix(env_file),
+                "--version",
+                "v2.0.1",
+                "--skip-backup",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_bash_env(
+                stub_bin,
+                {"RELEASE_LOCK_FILE": _to_posix(lock_file)},
+            ),
+        )
+        assert res.returncode != 0
+        assert "无法获取发布互斥锁" in res.stderr
+    finally:
+        holder.terminate()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+        shutil.rmtree(Path(f"{lock_file}.d"), ignore_errors=True)
+
+
+# ---------------------------------------------------------------------- #
 # Shell 语法校验（bash 可用时）
 # ---------------------------------------------------------------------- #
 @pytest.mark.parametrize("script", [RELEASE_SH, BACKUP_SH, ENTRYPOINT_SH])

@@ -22,6 +22,8 @@ dist/
 
 # Container release artifacts & local backups
 deploy/.release-history
+deploy/.release.lock
+deploy/.release.lock.d/
 deploy/backups/
 deploy/dist/
 
