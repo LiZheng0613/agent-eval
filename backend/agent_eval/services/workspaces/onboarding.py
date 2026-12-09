@@ -180,7 +180,20 @@ async def token_eligible_project_ids_for_user(
     return eligible
 
 
-async def _is_active_system_admin(db: AsyncSession, user_id: int) -> bool:
+def active_system_admin_user_ids_subquery():
+    """活跃 SYSTEM_ADMIN 账号 user_id 子查询，用于成员列表与候选搜索统一隐藏平台超管。"""
+    return (
+        select(sys_user_role.c.user_id)
+        .join(SysRole, SysRole.id == sys_user_role.c.role_id)
+        .where(
+            SysRole.code == SYSTEM_ADMIN_CODE,
+            SysRole.scope == "PLATFORM",
+            SysRole.status == "ACTIVE",
+        )
+    )
+
+
+async def is_active_system_admin(db: AsyncSession, user_id: int) -> bool:
     """判断用户当前是否持有活跃 SYSTEM_ADMIN 平台角色。"""
     return bool(
         (
@@ -205,7 +218,7 @@ async def sync_tokens_after_membership_change(
 
     返回本次吊销的令牌 ID 列表；升权场景（可访问集合扩大）不会有任何吊销。
     """
-    if await _is_active_system_admin(db, user_id):
+    if await is_active_system_admin(db, user_id):
         # 活跃平台超管对全部活跃业务域下的活跃项目天然具备访问与令牌资格，
         # 避免成员关系调整时误吊销其无需显式成员关系即可签发的 PROJECT / USER PAT。
         active_projects = set(
@@ -629,6 +642,8 @@ async def redeem_invite_code(
         raise AppError("邀请码已过期", code="INVITE_EXPIRED", status_code=403)
     if invite.used_count >= invite.max_uses:
         raise AppError("邀请码使用次数已达上限", code="INVITE_EXHAUSTED", status_code=403)
+    if await is_active_system_admin(db, user_id):
+        raise ConflictError("系统管理员已拥有全平台项目与团队权限，无需兑换邀请码")
     if invite.target_type == "PROJECT":
         project = await _active_project(db, int(invite.project_id))
         role = await _active_role(db, invite.role_id, scope="PROJECT")
@@ -642,6 +657,21 @@ async def redeem_invite_code(
         ).scalar_one_or_none()
         if exists is not None:
             raise ConflictError("该用户已是项目成员")
+        # 防权限冗余与角色遮蔽：若用户已通过所属项目域角色派生了不低于该邀请码的团队权限，不再写入低权直属行
+        from agent_eval.core.project_scope import _role_permissions, domain_derived_role_ids
+
+        derived_ids = await domain_derived_role_ids(db, user_id, project.domain_id, project.stage)
+        if derived_ids:
+            invite_perms = await _role_permissions(db, int(role.id), str(role.code))
+            derived_perms: set[str] = set()
+            for rid in derived_ids:
+                derived_role = await db.get(SysRole, int(rid))
+                if derived_role is not None and derived_role.status == "ACTIVE":
+                    derived_perms.update(
+                        await _role_permissions(db, int(derived_role.id), str(derived_role.code))
+                    )
+            if invite_perms <= derived_perms:
+                raise ConflictError("你已通过项目角色拥有不低于该邀请码的团队权限，无需重复加入")
         db.add(ProjectMember(project_id=project.id, user_id=user_id, role_id=role.id))
         result: dict[str, Any] = {"target_type": "PROJECT", "project_id": project.id, "role_code": role.code}
         audit_project_id, audit_domain_id = project.id, project.domain_id
@@ -690,8 +720,9 @@ async def list_domain_members(
             .join(SysRole, SysRole.id == DomainMember.role_id)
             .where(
                 DomainMember.domain_id == domain_id,
-                # 内置管理员是平台顶层身份，不出现在任何团队成员列表中。
+                # 平台超管（含内置管理员与其他活跃 SYSTEM_ADMIN）属于顶层身份，不出现在项目成员列表中。
                 SysUser.username_lower != settings.admin_username.strip().lower(),
+                SysUser.id.notin_(active_system_admin_user_ids_subquery()),
             )
             .order_by(DomainMember.id)
         )
@@ -733,8 +764,9 @@ async def search_member_candidates(
     )
     conditions = [
         SysUser.status == "ACTIVE",
-        # 内置管理员不可被任何团队 / 业务域添加为普通成员。
+        # 平台超管（含内置管理员与其他活跃 SYSTEM_ADMIN）不可被任何团队 / 业务域添加为普通成员。
         SysUser.username_lower != settings.admin_username.strip().lower(),
+        SysUser.id.notin_(active_system_admin_user_ids_subquery()),
     ]
     if keyword_filter is not None:
         conditions.append(keyword_filter)
@@ -778,6 +810,7 @@ async def upsert_domain_member(
     role_id: int,
     actor: CurrentUser,
     action: str = "domain.member_upsert",
+    allow_update: bool = True,
 ) -> DomainMember:
     domain = await _active_domain(db, domain_id)
     role = await _active_role(db, role_id, scope="DOMAIN")
@@ -791,6 +824,8 @@ async def upsert_domain_member(
     if member is not None:
         await assert_can_manage_domain_member(db, actor, domain.id, user_id)
     await _assert_grantable_domain_role(db, actor, domain.id, role)
+    if member is not None and not allow_update:
+        raise ConflictError("该用户已是业务域成员，请通过修改角色接口调整")
     before_role: str | None = None
     if member is None:
         member = DomainMember(domain_id=domain.id, user_id=user_id, role_id=role.id)

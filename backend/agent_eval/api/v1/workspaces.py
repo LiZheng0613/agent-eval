@@ -49,9 +49,11 @@ from agent_eval.schemas.user import UserOptionOut
 from agent_eval.services.maintenance.retention import RetentionPolicy
 from agent_eval.services.workspaces.access import resolve_workspace_access
 from agent_eval.services.workspaces.onboarding import (
+    active_system_admin_user_ids_subquery,
     complete_pending_join_approvals,
     create_invite,
     invite_out,
+    is_active_system_admin,
     list_domain_members,
     list_invites,
     redeem_invite_code,
@@ -503,9 +505,16 @@ def _is_builtin_admin_username(username: str | None) -> bool:
     return (username or "").strip().lower() == settings.admin_username.strip().lower()
 
 
-def _assert_not_builtin_admin(account: SysUser | None, *, action: str) -> None:
-    if account is not None and _is_builtin_admin_username(account.username):
+async def _assert_not_platform_admin_account(
+    db: AsyncSession, account: SysUser | None, *, action: str
+) -> None:
+    """保护平台超管账号（内置管理员及全部活跃 SYSTEM_ADMIN）不被当普通项目/团队成员操作或踢下线。"""
+    if account is None:
+        return
+    if _is_builtin_admin_username(account.username):
         raise ForbiddenError(f"内置管理员账号不可{action}")
+    if await is_active_system_admin(db, int(account.id)):
+        raise ForbiddenError(f"系统管理员账号不可{action}")
 
 
 def _member_out(
@@ -581,6 +590,7 @@ async def list_members(
     actor_perms, _ = await compute_project_permissions(db, user, project)
     has_manage = is_platform_admin(user) or ("project:members:manage" in actor_perms)
     admin_username_lower = settings.admin_username.strip().lower()
+    admin_user_ids_sq = active_system_admin_user_ids_subquery()
     rows = (
         await db.execute(
             select(ProjectMember, SysUser, SysRole)
@@ -589,6 +599,7 @@ async def list_members(
             .where(
                 ProjectMember.project_id == project_id,
                 SysUser.username_lower != admin_username_lower,
+                SysUser.id.notin_(admin_user_ids_sq),
             )
             .order_by(ProjectMember.id)
         )
@@ -605,6 +616,12 @@ async def list_members(
         )
         for member, account, role in rows
     ]
+    direct_perms_by_uid: dict[int, frozenset[str]] = {}
+    for _member, account, role in rows:
+        if role.status == "ACTIVE":
+            direct_perms_by_uid[int(account.id)] = await _role_perm_codes(
+                db, int(role.id), str(role.code)
+            )
     # 域继承：同域 DomainMember 按 stage 派生的项目角色
     project = await db.get(Project, project_id)
     inherited: list[dict] = []
@@ -619,21 +636,26 @@ async def list_members(
                     SysRole.status == "ACTIVE",
                     SysRole.scope == "DOMAIN",
                     SysUser.username_lower != admin_username_lower,
+                    SysUser.id.notin_(admin_user_ids_sq),
                 )
                 .order_by(DomainMember.id)
             )
         ).all()
-        direct_ids = {item["user_id"] for item in direct}
         derived_attr = "qa_role_id" if (project.stage or "").upper() == "QA" else "dev_role_id"
         for member, account, domain_role in domain_rows:
-            if account.id in direct_ids:
-                continue
             derived_id = getattr(domain_role, derived_attr)
             if derived_id is None:
                 continue
             derived = await db.get(SysRole, derived_id)
             if derived is None or derived.status != "ACTIVE":
                 continue
+            uid = int(account.id)
+            if uid in direct_perms_by_uid:
+                derived_perms = await _role_perm_codes(db, int(derived.id), str(derived.code))
+                # 仅当直属角色权限已完整覆盖域派生权限时省略继承行；
+                # 若域派生带来更高权限，必须保留展示避免低权直属行遮蔽真实权限。
+                if derived_perms <= direct_perms_by_uid[uid]:
+                    continue
             item = _member_out(member.id, account, derived, member.created_at)
             item["inherited_from"] = {
                 "type": "DOMAIN",
@@ -742,7 +764,7 @@ async def add_member(
     account = await db.get(SysUser, payload.user_id)
     if account is None or account.status != "ACTIVE":
         raise NotFoundError("用户不存在或不可用")
-    _assert_not_builtin_admin(account, action="加入团队或调整团队角色")
+    await _assert_not_platform_admin_account(db, account, action="加入团队或调整团队角色")
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
     perms, _ = await compute_project_permissions(db, user, await db.get(Project, project_id))
     await _assert_grantable_project_role(db, user, role, perms)
@@ -804,7 +826,7 @@ async def update_member(
     member = await db.get(ProjectMember, member_id)
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
-    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="调整团队角色")
+    await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="调整团队角色")
     await _assert_can_manage_project_member(db, user, project, int(member.user_id))
     role = await _resolve_project_role(db, role_code=payload.role_code, role_id=payload.role_id)
     perms, _ = await compute_project_permissions(db, user, project)
@@ -864,7 +886,7 @@ async def delete_member(
     member = await db.get(ProjectMember, member_id)
     if member is None or member.project_id != project_id:
         raise NotFoundError("项目成员不存在")
-    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="移出团队")
+    await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="移出团队")
     await _assert_can_manage_project_member(db, user, project, int(member.user_id))
     current_role = await db.get(SysRole, member.role_id)
     if (
@@ -1400,7 +1422,7 @@ async def domain_member_candidates(
     return await search_member_candidates(db, keyword, exclude_ids={int(x) for x in existing})
 
 
-@router.post("/domains/{domain_id}/members", status_code=201, summary="新增 / 调整业务域成员角色")
+@router.post("/domains/{domain_id}/members", status_code=201, summary="新增业务域成员")
 async def upsert_domain_member_api(
     domain_id: int,
     payload: DomainMemberCreate,
@@ -1411,24 +1433,17 @@ async def upsert_domain_member_api(
     account = await db.get(SysUser, payload.user_id)
     if account is None or account.status != "ACTIVE":
         raise NotFoundError("用户不存在或不可用")
-    _assert_not_builtin_admin(account, action="加入业务域或调整业务域角色")
-    before_role = (
-        await db.execute(
-            select(SysRole.code)
-            .join(DomainMember, DomainMember.role_id == SysRole.id)
-            .where(DomainMember.domain_id == domain_id, DomainMember.user_id == payload.user_id)
-        )
-    ).scalar_one_or_none()
-    member = await upsert_domain_member(db, domain_id=domain_id, user_id=payload.user_id, role_id=payload.role_id, actor=user)
+    await _assert_not_platform_admin_account(db, account, action="加入业务域或调整业务域角色")
+    member = await upsert_domain_member(
+        db,
+        domain_id=domain_id,
+        user_id=payload.user_id,
+        role_id=payload.role_id,
+        actor=user,
+        allow_update=False,
+    )
     role = await db.get(SysRole, member.role_id)
     after_code = role.code if role else None
-    if before_role is not None and before_role != after_code:
-        await sync_tokens_after_membership_change(db, payload.user_id, reason="domain_member_role_changed")
-        await db.execute(
-            SysUser.__table__.update()
-            .where(SysUser.id == payload.user_id)
-            .values(token_version=SysUser.token_version + 1)
-        )
     await db.commit()
     await read_cache.bump_epoch("u", payload.user_id)
     await read_cache.bump_epoch("d", domain_id)
@@ -1448,7 +1463,7 @@ async def update_domain_member_api(
     member = await db.get(DomainMember, member_id)
     if member is None or member.domain_id != domain_id:
         raise NotFoundError("业务域成员不存在")
-    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="调整业务域角色")
+    await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="调整业务域角色")
     await upsert_domain_member(db, domain_id=domain_id, user_id=member.user_id, role_id=payload.role_id, actor=user, action="domain.member_role_changed")
     await sync_tokens_after_membership_change(db, member.user_id, reason="domain_member_role_changed")
     await db.execute(
@@ -1475,7 +1490,7 @@ async def remove_domain_member_api(
     member = await db.get(DomainMember, member_id)
     if member is None or member.domain_id != domain_id:
         raise NotFoundError("业务域成员不存在")
-    _assert_not_builtin_admin(await db.get(SysUser, member.user_id), action="移出业务域")
+    await _assert_not_platform_admin_account(db, await db.get(SysUser, member.user_id), action="移出业务域")
     await remove_domain_member(db, domain_id=domain_id, user_id=member.user_id, actor=user)
     await read_cache.bump_epoch("u", member.user_id)
     await read_cache.bump_epoch("d", domain_id)
