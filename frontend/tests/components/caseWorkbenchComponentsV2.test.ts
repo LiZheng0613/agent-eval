@@ -393,18 +393,26 @@ describe('ARCH-010 v2 工作台组件', () => {
       'SINGLE',
     ])
 
-    const multi = wrapper.findAll('select').at(1)!
-    const options = multi.findAll('option')
-    ;(options[0].element as HTMLOptionElement).selected = true
-    ;(options[1].element as HTMLOptionElement).selected = true
-    await multi.trigger('change')
+    await wrapper.find('.case-multi-trigger').trigger('click')
+    const options = wrapper.findAll('.case-multi-option')
+    expect(options).toHaveLength(2)
+    await options[0].trigger('click')
+    expect(wrapper.emitted('update-field')?.at(-1)).toEqual([
+      'custom:audience',
+      ['企业'],
+    ])
+
+    const updatedFilters = emptyRuntimeFilters()
+    updatedFilters.customFilters.audience = ['企业']
+    await wrapper.setProps({ filters: updatedFilters })
+    await wrapper.findAll('.case-multi-option')[1].trigger('click')
     expect(wrapper.emitted('update-field')?.at(-1)).toEqual([
       'custom:audience',
       ['企业', '个人'],
     ])
   })
 
-  it('R2-P2-01 多选筛选已有值时 option 保持 selected', () => {
+  it('R2-P2-01 多选筛选已有值时下拉选项保持选中态', async () => {
     const filters = emptyRuntimeFilters()
     filters.customFilters.audience = ['企业']
     const wrapper = mountComponent(CaseRuntimeSearchBar, {
@@ -424,9 +432,11 @@ describe('ARCH-010 v2 工作台组件', () => {
       activeTag: '',
       hasRuntimeInput: true,
     })
-    const options = wrapper.findAll('select').at(0)!.findAll('option')
-    expect((options[0].element as HTMLOptionElement).selected).toBe(true)
-    expect((options[1].element as HTMLOptionElement).selected).toBe(false)
+    expect(wrapper.find('.case-multi-trigger').text()).toContain('企业')
+    await wrapper.find('.case-multi-trigger').trigger('click')
+    const options = wrapper.findAll('.case-multi-option')
+    expect(options[0].attributes('aria-selected')).toBe('true')
+    expect(options[1].attributes('aria-selected')).toBe('false')
   })
 
   it('R3-P3-02 侧栏 facets 复用 formatFacetValue，执行异常显示中文文案', () => {
