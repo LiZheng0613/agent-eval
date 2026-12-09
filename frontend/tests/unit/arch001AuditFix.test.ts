@@ -202,7 +202,10 @@ test('P1：UsersView 写操作按 user:write / user:reset_password / role:assign
   assert.match(users, /selected\.status === 'LOCKED' && canPlatform\('user:write'\)"/)
   assert.match(users, /v-else-if="canPlatform\('user:write'\)"/)
   assert.match(users, /:disabled="!canPlatform\('role:assign'\)/)
-  assert.match(users, /v-else-if="canPlatform\('role:assign'\) && canManageSelected" class="btn btn-xs btn-primary" :disabled="saving \|\| !selected" @click="saveRoles"/)
+  assert.match(users, /\(canPlatform\('role:assign'\) \|\| canPlatform\('domain:manage'\)\) && canManageSelected/)
+  assert.match(users, /@click="saveChanges"/)
+  // 抽屉不再在「负责的项目」内放置独立主按钮，避免修改平台角色后误点导致角色未保存
+  assert.doesNotMatch(users, />保存项目角色<\/button>/)
   assert.match(users, /canManageSelected/)
 })
 

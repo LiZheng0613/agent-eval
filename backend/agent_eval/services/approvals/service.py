@@ -105,6 +105,7 @@ _MEMBERSHIP_APPROVAL_KINDS: frozenset[str] = frozenset(
         ApprovalKind.UPGRADE_PROJECT_ROLE.value,
         ApprovalKind.JOIN_DOMAIN.value,
         ApprovalKind.UPGRADE_DOMAIN_ROLE.value,
+        ApprovalKind.DOMAIN_REGISTRATION.value,
     }
 )
 
@@ -1348,8 +1349,11 @@ class ApprovalService:
         await read_cache.bump_epoch("u", user_id)
         if row.target_project_id is not None:
             await read_cache.bump_epoch("p", int(row.target_project_id))
-        if row.target_domain_id is not None:
-            await read_cache.bump_epoch("d", int(row.target_domain_id))
+        domain_id = row.target_domain_id
+        if domain_id is None and str(row.kind) == ApprovalKind.DOMAIN_REGISTRATION.value:
+            domain_id = row.result_resource_id
+        if domain_id is not None:
+            await read_cache.bump_epoch("d", int(domain_id))
         await read_cache.bump_epoch("overview", "global")
 
     async def _mark_case_stale_atomically(self, session: AsyncSession, row: ApprovalRequest) -> None:

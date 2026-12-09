@@ -495,7 +495,7 @@ const roleLabel = computed(() => {
     PLATFORM_AUDITOR: '平台审计员',
     PLATFORM_MEMBER: '平台成员',
   }
-  const primary = auth.roles[0] ?? ''
+  const primary = auth.roles.find((code) => code !== 'PLATFORM_MEMBER') ?? auth.roles[0] ?? ''
   return labels[primary] ?? (primary || '成员')
 })
 

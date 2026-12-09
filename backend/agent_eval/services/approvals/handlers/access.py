@@ -17,12 +17,14 @@ from agent_eval.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from agent_eval.core.project_scope import compute_project_permissions
+from agent_eval.core.project_scope import _role_permissions, compute_project_permissions
 from agent_eval.core.rbac_hierarchy import (
     can_manage_domain_member,
     can_manage_project_member,
+    domain_role_vector,
     is_domain_role_grantable,
     is_project_role_grantable,
+    is_strictly_lower_than,
 )
 from agent_eval.models.enums import ApprovalKind, UserStatus
 from agent_eval.models.user import SysRole, SysUser
@@ -58,6 +60,32 @@ async def _active_role(db: AsyncSession, role_id: int, scope: str) -> SysRole:
     if role is None or role.scope != scope or role.status != "ACTIVE":
         raise ValidationError(f"角色不存在、已禁用或不属于 {scope} 作用域")
     return role
+
+
+async def _assert_project_role_upgrade(
+    db: AsyncSession, current_role_id: int, target_role: SysRole
+) -> None:
+    """防权限回缩：团队角色升级审批必须严格高于当前角色，禁止借升级审批反向降权或平级覆盖。"""
+    current_role = await db.get(SysRole, int(current_role_id))
+    if current_role is None or current_role.status != "ACTIVE":
+        return
+    current_perms = await _role_permissions(db, int(current_role.id), str(current_role.code))
+    target_perms = await _role_permissions(db, int(target_role.id), str(target_role.code))
+    if not (current_perms < target_perms):
+        raise ValidationError("角色升级目标必须严格高于当前团队角色，降级或平级调整请通过成员管理操作")
+
+
+async def _assert_domain_role_upgrade(
+    db: AsyncSession, current_role_id: int, target_role: SysRole
+) -> None:
+    """防权限回缩：项目角色升级审批必须严格高于当前项目角色（含 DEV/QA 派生权限向量）。"""
+    current_role = await db.get(SysRole, int(current_role_id))
+    if current_role is None or current_role.status != "ACTIVE":
+        return
+    current_vec = await domain_role_vector(db, current_role)
+    target_vec = await domain_role_vector(db, target_role)
+    if not is_strictly_lower_than(current_vec, target_vec):
+        raise ValidationError("角色升级目标必须严格高于当前项目角色，降级或平级调整请通过成员管理操作")
 
 
 class AccessHandler(ApprovalHandler):
@@ -104,16 +132,18 @@ class AccessHandler(ApprovalHandler):
         if not isinstance(role_id, int):
             raise ValidationError("requested_role_id 必填")
         role = await _active_role(db, role_id, "PROJECT")
-        exists = await db.scalar(
-            select(ProjectMember.id).where(
+        existing_member = await db.scalar(
+            select(ProjectMember).where(
                 ProjectMember.project_id == target.id,
                 ProjectMember.user_id == user.id,
             )
         )
-        if kind == ApprovalKind.JOIN_PROJECT.value and exists is not None:
+        if kind == ApprovalKind.JOIN_PROJECT.value and existing_member is not None:
             raise ConflictError("你已是该项目成员，请改用角色升级申请")
-        if kind == ApprovalKind.UPGRADE_PROJECT_ROLE.value and exists is None:
-            raise ValidationError("仅项目现有成员可以申请角色升级")
+        if kind == ApprovalKind.UPGRADE_PROJECT_ROLE.value:
+            if existing_member is None:
+                raise ValidationError("仅项目现有成员可以申请角色升级")
+            await _assert_project_role_upgrade(db, int(existing_member.role_id), role)
         detail = {
             "requested_role_id": role.id,
             "requested_role_code": role.code,
@@ -164,16 +194,18 @@ class AccessHandler(ApprovalHandler):
             domain = await db.get(AgentDomain, domain_id)
             if domain is None or not domain.is_active:
                 raise NotFoundError(f"业务域 {domain_id} 不存在或已停用")
-            exists = await db.scalar(
-                select(DomainMember.id).where(
+            existing_member = await db.scalar(
+                select(DomainMember).where(
                     DomainMember.domain_id == domain.id,
                     DomainMember.user_id == user.id,
                 )
             )
-            if kind == ApprovalKind.JOIN_DOMAIN.value and exists is not None:
+            if kind == ApprovalKind.JOIN_DOMAIN.value and existing_member is not None:
                 raise ConflictError(f"你已是业务域 {domain.code} 成员")
-            if kind == ApprovalKind.UPGRADE_DOMAIN_ROLE.value and exists is None:
-                raise ValidationError(f"仅业务域 {domain.code} 现有成员可以申请角色升级")
+            if kind == ApprovalKind.UPGRADE_DOMAIN_ROLE.value:
+                if existing_member is None:
+                    raise ValidationError(f"仅业务域 {domain.code} 现有成员可以申请角色升级")
+                await _assert_domain_role_upgrade(db, int(existing_member.role_id), role)
             drafts.append(
                 ApprovalDraft(
                     kind=kind,
@@ -345,6 +377,7 @@ class AccessHandler(ApprovalHandler):
             else:
                 if member is None:
                     raise ConflictError("用户已不在该项目，无法升级")
+                await _assert_project_role_upgrade(db, int(member.role_id), role)
                 member.role_id = role_id
             # 必须整体替换 dict：就地 update 后再赋同一个对象时，SQLAlchemy 的
             # committed_state 已被一起改写，JSON 列不会标记 dirty，回写会丢失。
@@ -402,6 +435,7 @@ class AccessHandler(ApprovalHandler):
             else:
                 if member is None:
                     raise ConflictError("用户已不在该业务域，无法升级")
+                await _assert_domain_role_upgrade(db, int(member.role_id), role)
                 member.role_id = role_id
             # 同 JOIN_PROJECT：JSON 列必须整体替换才能被 SQLAlchemy 标记为脏数据。
             approval.detail_json = {

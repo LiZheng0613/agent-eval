@@ -45,6 +45,7 @@ const loading = ref(false)
 const selectedIds = ref<number[]>([])
 const drawerOpen = ref(false)
 const createMode = ref(false)
+const drawerTab = ref<'platform' | 'workspaces'>('platform')
 const selected = ref<SystemUserDetail | null>(null)
 const selectedRoleIds = ref<number[]>([])
 const effectiveCodes = ref<string[]>([])
@@ -93,8 +94,78 @@ function roleTone(code: string): string {
   return map[code] ?? 'slate'
 }
 
+function roleDisplayRank(code: string): number {
+  if (code === 'SYSTEM_ADMIN') return 0
+  if (code === 'PLATFORM_MEMBER') return 2
+  return 1
+}
+
+function orderedRoles<T extends { id: number; code: string }>(items: T[]): T[] {
+  return [...items].sort((a, b) => roleDisplayRank(a.code) - roleDisplayRank(b.code) || a.id - b.id)
+}
+
 const platformRoles = computed(() =>
-  roles.value.filter((role) => role.scope === 'PLATFORM'),
+  orderedRoles(roles.value.filter((role) => role.scope === 'PLATFORM')),
+)
+
+const savedPlatformRoleIds = computed(() =>
+  (selected.value?.roles ?? [])
+    .filter((role) => role.scope === 'PLATFORM')
+    .map((role) => role.id)
+    .sort((a, b) => a - b),
+)
+
+const platformRolesDirty = computed(() => {
+  if (!selected.value) return false
+  const current = [...selectedRoleIds.value].sort((a, b) => a - b)
+  const saved = savedPlatformRoleIds.value
+  return current.length !== saved.length || current.some((id, index) => id !== saved[index])
+})
+
+const savedDomainAssignments = computed(() =>
+  (selected.value?.domains ?? [])
+    .map((item) => ({ domain_id: item.domain_id, role_id: item.role_id }))
+    .sort((a, b) => a.domain_id - b.domain_id),
+)
+
+const domainRolesDirty = computed(() => {
+  if (!selected.value) return false
+  const current = [...domainAssignments.value].sort((a, b) => a.domain_id - b.domain_id)
+  const saved = savedDomainAssignments.value
+  return (
+    current.length !== saved.length ||
+    current.some(
+      (item, index) =>
+        item.domain_id !== saved[index]?.domain_id || item.role_id !== saved[index]?.role_id,
+    )
+  )
+})
+
+const canSavePlatformRoles = computed(
+  () => canPlatform('role:assign') && canManageSelected.value && platformRolesDirty.value,
+)
+const canSaveDomainRoles = computed(
+  () => canPlatform('domain:manage') && canManageSelected.value && domainRolesDirty.value,
+)
+const hasUnsavedChanges = computed(
+  () => !createMode.value && (canSavePlatformRoles.value || canSaveDomainRoles.value),
+)
+const unsavedSections = computed<string[]>(() => {
+  const parts: string[] = []
+  if (canSavePlatformRoles.value) parts.push('平台角色')
+  if (canSaveDomainRoles.value) parts.push('项目角色')
+  return parts
+})
+const hasPendingRoleError = computed(
+  () => canSavePlatformRoles.value && selectedRoleIds.value.length === 0,
+)
+const isSelectedSystemAdmin = computed(() => {
+  const adminRole = platformRoles.value.find((role) => role.code === 'SYSTEM_ADMIN')
+  if (adminRole && selectedRoleIds.value.includes(adminRole.id)) return true
+  return Boolean(selected.value?.roles.some((role) => role.code === 'SYSTEM_ADMIN'))
+})
+const workspaceMembershipCount = computed(
+  () => domainAssignments.value.length + (selected.value?.projects?.length ?? 0),
 )
 
 function statusTone(status: string): string {
@@ -203,20 +274,46 @@ async function loadEffectivePermissions(): Promise<void> {
 }
 
 async function openUser(user: SystemUser): Promise<void> {
+  if (drawerOpen.value && !createMode.value && selected.value?.id !== user.id && hasUnsavedChanges.value) {
+    const confirmed = await confirm({
+      title: '放弃未保存变更',
+      message: `当前用户的「${unsavedSections.value.join('、')}」尚未保存，确定切换用户吗？`,
+      confirmText: '放弃并切换',
+      tone: 'warning',
+    })
+    if (!confirmed) return
+  }
   createMode.value = false
+  drawerTab.value = 'platform'
   drawerOpen.value = true
   selected.value = null
   selectedRoleIds.value = user.roles
     .filter((role) => role.scope === 'PLATFORM')
     .map((role) => role.id)
+  domainAssignments.value = []
   tempPassword.value = null
   try {
-    const detail = await api.users.get(user.id)
+    const [detail, directory] = await Promise.all([
+      api.users.get(user.id),
+      canPlatform('domain:manage')
+        ? onboardingApi.directory().catch(() => null)
+        : Promise.resolve(null),
+    ])
+    if (directory) {
+      domainDirectory.value = directory.domains.map((item) => ({
+        id: item.id,
+        code: item.code,
+        name: item.name,
+      }))
+    }
     selected.value = detail
     selectedRoleIds.value = detail.roles
       .filter((role) => role.scope === 'PLATFORM')
       .map((role) => role.id)
-    domainAssignments.value = (detail.domains ?? []).map((item) => ({ domain_id: item.domain_id, role_id: item.role_id }))
+    domainAssignments.value = (detail.domains ?? []).map((item) => ({
+      domain_id: item.domain_id,
+      role_id: item.role_id,
+    }))
     await loadEffectivePermissions()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -225,9 +322,11 @@ async function openUser(user: SystemUser): Promise<void> {
 
 function openCreate(): void {
   createMode.value = true
+  drawerTab.value = 'platform'
   drawerOpen.value = true
   selected.value = null
   selectedRoleIds.value = []
+  domainAssignments.value = []
   effectiveCodes.value = []
   tempPassword.value = null
   createForm.username = ''
@@ -244,16 +343,27 @@ function openCreate(): void {
   createForm.role_ids = defaultRole ? [defaultRole.id] : []
 }
 
-function closeDrawer(): void {
+async function closeDrawer(force = false): Promise<void> {
+  if (force !== true && hasUnsavedChanges.value) {
+    const confirmed = await confirm({
+      title: '放弃未保存变更',
+      message: `当前用户的「${unsavedSections.value.join('、')}」尚未保存，关闭后修改将丢失。`,
+      confirmText: '放弃并关闭',
+      tone: 'warning',
+    })
+    if (!confirmed) return
+  }
   drawerOpen.value = false
   createMode.value = false
   tempPassword.value = null
 }
 
-const { onBackdropPointerDown, onBackdropClick } = useBackdropDismiss(closeDrawer)
+const { onBackdropPointerDown, onBackdropClick } = useBackdropDismiss(() => {
+  void closeDrawer()
+})
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && drawerOpen.value) closeDrawer()
+  if (event.key === 'Escape' && drawerOpen.value) void closeDrawer()
 }
 
 function toggleSelect(userId: number): void {
@@ -271,15 +381,34 @@ function toggleAll(): void {
 // ---- PENDING 自助注册审批 ----
 // AUDIT-005：approve / reject 返回的是审批单（ApprovalItem），不能直接赋给 selected（用户详情），
 // 否则抽屉模板读取 display_name / username 时会抛 TypeError。审批后重新拉取用户详情。
-async function refreshSelectedAfterRegistrationReview(targetId: number): Promise<void> {
+async function refreshSelectedAfterRegistrationReview(
+  targetId: number,
+  options: { preserveUnsaved?: boolean } = {},
+): Promise<boolean> {
+  const keepPlatformRoles = Boolean(options.preserveUnsaved && platformRolesDirty.value)
+  const keepDomainRoles = Boolean(options.preserveUnsaved && domainRolesDirty.value)
+  const prevRoleIds = [...selectedRoleIds.value]
+  const prevDomains = domainAssignments.value.map((item) => ({ ...item }))
   try {
-    selected.value = await api.users.get(targetId)
-    selectedRoleIds.value = selected.value.roles
-      .filter((role) => role.scope === 'PLATFORM')
-      .map((role) => role.id)
+    const detail = await api.users.get(targetId)
+    selected.value = detail
+    selectedRoleIds.value = keepPlatformRoles
+      ? prevRoleIds
+      : detail.roles
+          .filter((role) => role.scope === 'PLATFORM')
+          .map((role) => role.id)
+    domainAssignments.value = keepDomainRoles
+      ? prevDomains
+      : (detail.domains ?? []).map((item) => ({
+          domain_id: item.domain_id,
+          role_id: item.role_id,
+        }))
+    await loadEffectivePermissions()
+    return keepPlatformRoles || keepDomainRoles
   } catch (exc) {
     selected.value = null
     toast.error(errorMessage(exc))
+    return false
   }
 }
 
@@ -292,8 +421,14 @@ async function approveRegistration(): Promise<void> {
     if (approval.status !== 'APPROVED') {
       throw new ApiError(409, 'APPROVAL_NOT_APPROVED', `审批单未通过（当前状态：${approval.status}）`)
     }
-    toast.success('账号已批准激活')
-    await refreshSelectedAfterRegistrationReview(targetId)
+    const keptUnsaved = await refreshSelectedAfterRegistrationReview(targetId, {
+      preserveUnsaved: true,
+    })
+    toast.success(
+      keptUnsaved
+        ? '账号已批准激活；您已勾选的角色尚未保存，请点击底部「保存更改」'
+        : '账号已批准激活',
+    )
     await loadUsers()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -333,41 +468,75 @@ function setDomainRole(domainId: number, roleId: number): void {
   domainAssignments.value = domainAssignments.value.map((item) => (item.domain_id === domainId ? { ...item, role_id: roleId } : item))
 }
 
-async function saveDomainRoles(): Promise<void> {
-  if (!selected.value || !canPlatform('domain:manage')) return
-  saving.value = true
-  try {
-    const updated = await onboardingApi.users.setDomainRoles(
-      selected.value.id,
-      domainAssignments.value,
-    )
-    selected.value = { ...selected.value, ...updated }
-    toast.success('项目角色已保存：升权即时生效，降权 / 移除会话与相关令牌立即失效')
-    await loadUsers()
-  } catch (exc) {
-    toast.error(errorMessage(exc))
-  } finally {
-    saving.value = false
-  }
-}
-
 async function toggleRole(roleId: number): Promise<void> {
-  selectedRoleIds.value = selectedRoleIds.value.includes(roleId)
-    ? selectedRoleIds.value.filter((id) => id !== roleId)
-    : [...selectedRoleIds.value, roleId]
+  const clicked = platformRoles.value.find((role) => role.id === roleId)
+  const memberRole = platformRoles.value.find((role) => role.code === 'PLATFORM_MEMBER')
+  const adminRole = platformRoles.value.find((role) => role.code === 'SYSTEM_ADMIN')
+  const isChecking = !selectedRoleIds.value.includes(roleId)
+  let next = isChecking
+    ? [...selectedRoleIds.value, roleId]
+    : selectedRoleIds.value.filter((id) => id !== roleId)
+  if (isChecking && clicked?.code === 'SYSTEM_ADMIN' && memberRole) {
+    // 授予系统管理员时自动去掉冗余的默认空底座 PLATFORM_MEMBER，避免多角色角标错位
+    next = next.filter((id) => id !== memberRole.id)
+  } else if (isChecking && clicked?.code === 'PLATFORM_MEMBER' && adminRole) {
+    // 切换回普通平台成员时同步取消系统管理员，避免权限未真正收回或产生歧义
+    next = next.filter((id) => id !== adminRole.id)
+  }
+  selectedRoleIds.value = next
   await loadEffectivePermissions()
 }
 
-async function saveRoles(): Promise<void> {
-  if (!selected.value) return
+async function saveChanges(): Promise<void> {
+  if (!selected.value || !hasUnsavedChanges.value) return
+  if (canSavePlatformRoles.value && selectedRoleIds.value.length === 0) {
+    toast.error('请至少保留一个平台角色')
+    return
+  }
+  const targetId = selected.value.id
+  const savePlatform = canSavePlatformRoles.value
+  const saveDomain = canSaveDomainRoles.value
   saving.value = true
+  let platformSaved = false
+  let domainSaved = false
   try {
-    const updated = await api.users.setRoles(selected.value.id, selectedRoleIds.value)
-    selected.value = { ...selected.value, ...updated }
-    toast.success('角色已保存，关联用户会话已失效')
+    if (savePlatform) {
+      const updated = await api.users.setRoles(targetId, selectedRoleIds.value)
+      selected.value = { ...selected.value, ...updated }
+      platformSaved = true
+    }
+    if (saveDomain) {
+      const updated = await onboardingApi.users.setDomainRoles(
+        targetId,
+        domainAssignments.value,
+      )
+      selected.value = { ...selected.value, ...updated }
+      domainSaved = true
+    }
+    selectedRoleIds.value = (selected.value.roles ?? [])
+      .filter((role) => role.scope === 'PLATFORM')
+      .map((role) => role.id)
+    domainAssignments.value = (selected.value.domains ?? []).map((item) => ({
+      domain_id: item.domain_id,
+      role_id: item.role_id,
+    }))
+    await loadEffectivePermissions()
+    if (platformSaved && domainSaved) {
+      toast.success('平台角色与项目角色已保存，关联用户会话已失效')
+    } else if (platformSaved) {
+      toast.success('平台角色已保存，关联用户会话已失效')
+    } else if (domainSaved) {
+      toast.success('项目角色已保存：升权即时生效，降权 / 移除会话与相关令牌立即失效')
+    }
     await loadUsers()
   } catch (exc) {
-    toast.error(errorMessage(exc))
+    if (platformSaved && !domainSaved) {
+      // 平台角色已落库、项目角色失败：先同步已成功的平台角色，避免用户误以为都没保存
+      await loadUsers()
+      toast.error(`平台角色已保存，但项目角色保存失败：${errorMessage(exc)}`)
+    } else {
+      toast.error(errorMessage(exc))
+    }
   } finally {
     saving.value = false
   }
@@ -393,7 +562,7 @@ async function saveCreate(): Promise<void> {
       role_ids: createForm.role_ids,
     })
     toast.success('用户已创建')
-    closeDrawer()
+    await closeDrawer(true)
     await loadUsers()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -640,7 +809,7 @@ onBeforeUnmount(() => {
             </td>
             <td class="td">
               <span
-                v-for="role in user.roles.slice(0, 1)"
+                v-for="role in orderedRoles(user.roles).slice(0, 1)"
                 :key="role.id"
                 class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium"
                 :class="{
@@ -708,7 +877,7 @@ onBeforeUnmount(() => {
               <p class="text-sm font-semibold text-ink">{{ createMode ? '新建用户' : '用户详情' }}</p>
               <p class="mt-1 text-xs text-slate-500">{{ createMode ? '账号创建后默认要求首次登录改密' : '账号、角色与权限' }}</p>
             </div>
-            <button class="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-canvas hover:text-ink" title="关闭" aria-label="关闭" @click="closeDrawer">
+            <button class="grid h-7 w-7 place-items-center rounded-lg text-slate-400 hover:bg-canvas hover:text-ink" title="关闭" aria-label="关闭" @click="closeDrawer()">
               <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" d="M6 6l12 12M18 6 6 18" />
               </svg>
@@ -813,7 +982,7 @@ onBeforeUnmount(() => {
               <div class="min-w-0">
                 <div class="flex items-center gap-1.5">
                   <p class="text-[13px] font-semibold text-ink">{{ selected.display_name }}</p>
-                  <span v-if="selected.roles[0]" class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[8.5px] font-semibold text-indigo-700">{{ selected.roles[0].name }}</span>
+                  <span v-if="orderedRoles(selected.roles)[0]" class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[8.5px] font-semibold text-indigo-700">{{ orderedRoles(selected.roles)[0].name }}</span>
                 </div>
                 <p class="mt-0.5 text-[9.5px] text-slate-400">{{ selected.username }}</p>
                 <span class="mt-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[8.5px] font-semibold" :class="statusTone(selected.status)">
@@ -822,7 +991,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="canManageSelected" class="flex gap-1.5 px-4 pt-3">
+            <div v-if="canManageSelected" class="flex flex-wrap gap-1.5 px-4 pt-3">
               <template v-if="selected.status === 'PENDING' && canPlatform('user:write')">
                 <button class="btn btn-xs btn-primary" :disabled="saving" @click="approveRegistration">通过</button>
                 <button class="btn btn-xs text-rose-600 border-rose-200" :disabled="saving" @click="rejectRegistration">拒绝</button>
@@ -843,103 +1012,194 @@ onBeforeUnmount(() => {
               该账号平台权限不低于当前账号，仅支持只读查看。
             </div>
 
-            <div class="px-4 py-3">
-              <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">基础信息</p>
-              <div class="grid grid-cols-2 gap-2.5">
-                <div><p class="text-[8.5px] text-slate-400">邮箱</p><p class="mt-0.5 truncate text-[10px] text-ink-soft">{{ selected.email || '—' }}</p></div>
-                <div><p class="text-[8.5px] text-slate-400">手机</p><p class="mt-0.5 text-[10px] text-ink-soft">{{ selected.phone || '—' }}</p></div>
-                <div><p class="text-[8.5px] text-slate-400">最近登录</p><p class="mt-0.5 text-[10px] text-ink-soft">{{ dateLabel(selected.last_login_at) }}</p></div>
-                <div><p class="text-[8.5px] text-slate-400">创建时间</p><p class="mt-0.5 text-[10px] text-ink-soft">{{ dayLabel(selected.created_at) }}</p></div>
-                <div><p class="text-[8.5px] text-slate-400">登录 IP</p><p class="mt-0.5 text-[9.5px] font-mono text-ink-soft">{{ selected.last_login_ip || '—' }}</p></div>
-                <div><p class="text-[8.5px] text-slate-400">用户 ID</p><p class="mt-0.5 text-[9.5px] font-mono text-ink-soft">usr_{{ String(selected.id).padStart(3, '0') }}</p></div>
-              </div>
+            <!-- 抽屉分页：将「平台身份」与「项目/团队归属」清晰隔离，避免双保存按钮误点 -->
+            <div class="mt-3 flex border-b border-line-soft px-4" role="tablist" aria-label="用户权限配置分类">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="drawerTab === 'platform'"
+                class="relative -mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-[11px] font-semibold transition"
+                :class="
+                  drawerTab === 'platform'
+                    ? 'border-indigo-600 text-indigo-700'
+                    : 'border-transparent text-slate-500 hover:text-ink'
+                "
+                @click="drawerTab = 'platform'"
+              >
+                <span>基础与平台角色</span>
+                <span
+                  v-if="canSavePlatformRoles"
+                  class="h-1.5 w-1.5 rounded-full bg-amber-500"
+                  title="平台角色有未保存更改"
+                />
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="drawerTab === 'workspaces'"
+                class="relative -mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-[11px] font-semibold transition"
+                :class="
+                  drawerTab === 'workspaces'
+                    ? 'border-indigo-600 text-indigo-700'
+                    : 'border-transparent text-slate-500 hover:text-ink'
+                "
+                @click="drawerTab = 'workspaces'"
+              >
+                <span>项目与团队归属</span>
+                <span class="rounded-full bg-slate-100 px-1.5 py-0.5 text-[9px] font-medium text-slate-600">
+                  {{ workspaceMembershipCount }}
+                </span>
+                <span
+                  v-if="canSaveDomainRoles"
+                  class="h-1.5 w-1.5 rounded-full bg-amber-500"
+                  title="项目角色有未保存更改"
+                />
+              </button>
             </div>
 
-            <div class="border-t border-line-soft px-4 py-3">
-              <div class="mb-1.5 flex items-center justify-between">
-                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">角色</p>
-                <span class="text-[8.5px] text-slate-400">已选 {{ selectedRoleIds.length }} 个</span>
-              </div>
-              <div class="space-y-0.5">
-                <label v-for="role in platformRoles" :key="role.id" class="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-indigo-100 hover:bg-indigo-50/40" :class="!canManageSelected || role.grantable === false ? 'opacity-60' : ''">
-                  <input
-                    type="checkbox"
-                    class="mt-0.5 h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
-                    :checked="selectedRoleIds.includes(role.id)"
-                    :disabled="!canPlatform('role:assign') || !canManageSelected || role.grantable === false"
-                    @change="toggleRole(role.id)"
-                  />
-                  <span class="flex-1"><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[8.5px] text-slate-400">{{ role.description || role.code }}</span></span>
-                  <span class="text-[8.5px] text-slate-400">{{ role.user_count }} 人</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="border-t border-line-soft px-4 py-3">
-              <div class="mb-1.5 flex items-center justify-between">
-                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">负责的项目</p>
-                <button v-if="canPlatform('domain:manage') && canManageSelected" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveDomainRoles">保存项目角色</button>
-              </div>
-              <div v-if="!canPlatform('domain:manage')" class="text-[9px] text-slate-400">仅具备「全局项目管理」权限的管理员可批量编辑。</div>
-              <div class="space-y-0.5">
-                <div v-for="domain in domainDirectory" :key="domain.id" class="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-canvas">
-                  <label class="flex flex-1 cursor-pointer items-center gap-2">
-                    <input
-                      v-if="canPlatform('domain:manage')"
-                      type="checkbox"
-                      class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
-                      :disabled="!canManageSelected"
-                      :checked="domainAssignments.some((item) => item.domain_id === domain.id)"
-                      @change="toggleDomain(domain.id)"
-                    />
-                    <span class="text-[10px] font-semibold text-ink-soft">{{ domain.name }}</span>
-                    <span class="font-mono text-[8.5px] text-slate-400">{{ domain.code }}</span>
-                  </label>
-                  <select
-                    v-if="domainAssignments.some((item) => item.domain_id === domain.id)"
-                    class="input sm:max-w-[150px]"
-                    :disabled="!canPlatform('domain:manage') || !canManageSelected"
-                    :value="domainAssignments.find((item) => item.domain_id === domain.id)?.role_id"
-                    @change="setDomainRole(domain.id, Number(($event.target as HTMLSelectElement).value))"
-                  >
-                    <SelectButton />
-                    <option v-for="role in domainRoles" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
-                  </select>
+            <template v-if="drawerTab === 'platform'">
+              <div class="px-4 py-3">
+                <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">基础信息</p>
+                <div class="grid grid-cols-2 gap-2.5">
+                  <div><p class="text-[8.5px] text-slate-400">邮箱</p><p class="mt-0.5 truncate text-[10px] text-ink-soft">{{ selected.email || '—' }}</p></div>
+                  <div><p class="text-[8.5px] text-slate-400">手机</p><p class="mt-0.5 text-[10px] text-ink-soft">{{ selected.phone || '—' }}</p></div>
+                  <div><p class="text-[8.5px] text-slate-400">最近登录</p><p class="mt-0.5 text-[10px] text-ink-soft">{{ dateLabel(selected.last_login_at) }}</p></div>
+                  <div><p class="text-[8.5px] text-slate-400">创建时间</p><p class="mt-0.5 text-[10px] text-ink-soft">{{ dayLabel(selected.created_at) }}</p></div>
+                  <div><p class="text-[8.5px] text-slate-400">登录 IP</p><p class="mt-0.5 text-[9.5px] font-mono text-ink-soft">{{ selected.last_login_ip || '—' }}</p></div>
+                  <div><p class="text-[8.5px] text-slate-400">用户 ID</p><p class="mt-0.5 text-[9.5px] font-mono text-ink-soft">usr_{{ String(selected.id).padStart(3, '0') }}</p></div>
                 </div>
               </div>
-            </div>
 
-            <div class="border-t border-line-soft px-4 py-3">
-              <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">直属团队归属</p>
-              <div v-if="!selected.projects?.length" class="text-[9px] text-slate-400">无直属团队（可能通过项目角色自动继承访问）</div>
-              <div v-else class="flex flex-wrap gap-1">
-                <span v-for="item in selected.projects" :key="item.project_id" class="rounded-md border border-line bg-slate-50 px-2 py-1 text-[8.5px] text-slate-600">
-                  {{ item.project_name }} · {{ item.stage }} · {{ item.role_name }}
-                </span>
+              <div class="border-t border-line-soft px-4 py-3">
+                <div class="mb-1 flex items-center justify-between">
+                  <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">平台角色（全局身份）</p>
+                  <span class="text-[8.5px]" :class="canSavePlatformRoles ? 'font-semibold text-amber-600' : 'text-slate-400'">
+                    {{ canSavePlatformRoles ? `待保存 · 已选 ${selectedRoleIds.length} 个` : `已选 ${selectedRoleIds.length} 个` }}
+                  </span>
+                </div>
+                <p class="mb-2 text-[9px] leading-relaxed text-slate-400">
+                  控制该账号的平台级管理能力；修改后点击抽屉底部「保存更改」生效。
+                </p>
+                <div class="space-y-0.5">
+                  <label
+                    v-for="role in platformRoles"
+                    :key="role.id"
+                    class="flex cursor-pointer items-start gap-2 rounded-lg border px-2 py-1.5 transition"
+                    :class="[
+                      selectedRoleIds.includes(role.id)
+                        ? 'border-indigo-200 bg-indigo-50/40'
+                        : 'border-transparent hover:border-indigo-100 hover:bg-indigo-50/30',
+                      !canManageSelected || role.grantable === false ? 'opacity-60' : '',
+                    ]"
+                  >
+                    <input
+                      type="checkbox"
+                      class="mt-0.5 h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
+                      :checked="selectedRoleIds.includes(role.id)"
+                      :disabled="!canPlatform('role:assign') || !canManageSelected || role.grantable === false"
+                      @change="toggleRole(role.id)"
+                    />
+                    <span class="flex-1"><span class="block text-[10px] font-semibold text-ink-soft">{{ role.name }}</span><span class="block text-[8.5px] text-slate-400">{{ role.description || role.code }}</span></span>
+                    <span class="text-[8.5px] text-slate-400">{{ role.user_count }} 人</span>
+                  </label>
+                </div>
+                <p v-if="hasPendingRoleError" class="mt-2 text-[9.5px] font-medium text-rose-600">
+                  请至少保留一个平台角色后再保存。
+                </p>
               </div>
-            </div>
 
-            <div class="border-t border-line-soft px-4 py-3">
-              <div class="mb-1.5 flex items-center justify-between">
-                <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">平台角色生效权限</p>
-                <span class="text-[9px] font-semibold text-indigo-600">{{ effectiveCodes.length }} 项</span>
+              <div class="border-t border-line-soft px-4 py-3">
+                <div class="mb-1.5 flex items-center justify-between">
+                  <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">平台角色生效权限</p>
+                  <span class="text-[9px] font-semibold text-indigo-600">{{ effectiveCodes.length }} 项</span>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <span v-for="chip in effectiveChips" :key="chip" class="rounded-md border border-line bg-slate-50 px-2 py-1 text-[8.5px] text-slate-600">{{ chip }}</span>
+                  <span v-if="effectiveCodes.length > 5" class="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-[8.5px] font-semibold text-indigo-700">+{{ effectiveCodes.length - 5 }} 项</span>
+                  <span v-if="!effectiveCodes.length" class="text-[9px] text-slate-400">未分配角色</span>
+                </div>
               </div>
-              <div class="flex flex-wrap gap-1">
-                <span v-for="chip in effectiveChips" :key="chip" class="rounded-md border border-line bg-slate-50 px-2 py-1 text-[8.5px] text-slate-600">{{ chip }}</span>
-                <span v-if="effectiveCodes.length > 5" class="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-[8.5px] font-semibold text-indigo-700">+{{ effectiveCodes.length - 5 }} 项</span>
-                <span v-if="!effectiveCodes.length" class="text-[9px] text-slate-400">未分配角色</span>
+            </template>
+
+            <template v-else>
+              <div v-if="isSelectedSystemAdmin" class="mx-4 mt-3 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-[9.5px] leading-relaxed text-indigo-800">
+                该账号具备「系统管理员」平台身份，默认拥有全平台所有项目的完全管理权，无需额外逐个分配项目角色。
               </div>
-            </div>
+
+              <div class="px-4 py-3">
+                <div class="mb-1.5 flex items-center justify-between">
+                  <p class="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">负责的项目</p>
+                  <span class="text-[8.5px]" :class="canSaveDomainRoles ? 'font-semibold text-amber-600' : 'text-slate-400'">
+                    {{ canSaveDomainRoles ? `待保存 · 已选 ${domainAssignments.length} 个` : `已分配 ${domainAssignments.length} 个` }}
+                  </span>
+                </div>
+                <div v-if="!canPlatform('domain:manage')" class="mb-1.5 text-[9px] text-slate-400">仅具备「全局项目管理」权限的管理员可批量编辑。</div>
+                <div v-if="!domainDirectory.length" class="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[10px] text-slate-400">
+                  当前平台尚未创建任何项目，创建项目后可在此批量分配项目角色。
+                </div>
+                <div v-else class="space-y-0.5">
+                  <div v-for="domain in domainDirectory" :key="domain.id" class="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-canvas">
+                    <label class="flex flex-1 cursor-pointer items-center gap-2">
+                      <input
+                        v-if="canPlatform('domain:manage')"
+                        type="checkbox"
+                        class="h-3.5 w-3.5 rounded-sm border-slate-300 accent-indigo-600"
+                        :disabled="!canManageSelected"
+                        :checked="domainAssignments.some((item) => item.domain_id === domain.id)"
+                        @change="toggleDomain(domain.id)"
+                      />
+                      <span class="text-[10px] font-semibold text-ink-soft">{{ domain.name }}</span>
+                      <span class="font-mono text-[8.5px] text-slate-400">{{ domain.code }}</span>
+                    </label>
+                    <select
+                      v-if="domainAssignments.some((item) => item.domain_id === domain.id)"
+                      class="input sm:max-w-[150px]"
+                      :disabled="!canPlatform('domain:manage') || !canManageSelected"
+                      :value="domainAssignments.find((item) => item.domain_id === domain.id)?.role_id"
+                      @change="setDomainRole(domain.id, Number(($event.target as HTMLSelectElement).value))"
+                    >
+                      <SelectButton />
+                      <option v-for="role in domainRoles" :key="role.id" :value="role.id" :disabled="role.grantable === false">{{ role.name }}</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div class="border-t border-line-soft px-4 py-3">
+                <p class="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.1em] text-slate-400">直属团队归属</p>
+                <div v-if="!selected.projects?.length" class="text-[9px] text-slate-400">无直属团队（可能通过项目角色自动继承访问）</div>
+                <div v-else class="flex flex-wrap gap-1">
+                  <span v-for="item in selected.projects" :key="item.project_id" class="rounded-md border border-line bg-slate-50 px-2 py-1 text-[8.5px] text-slate-600">
+                    {{ item.project_name }} · {{ item.stage }} · {{ item.role_name }}
+                  </span>
+                </div>
+              </div>
+            </template>
 
             <div class="mx-4 mb-3 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[9px] leading-relaxed text-amber-800">
-调整平台角色、项目角色或禁用账号后，该用户现有登录会话立即失效；降权 / 移除会同步吊销失去资格团队的令牌。
+              调整平台角色、项目角色或禁用账号后，该用户现有登录会话立即失效；降权 / 移除会同步吊销失去资格团队的令牌。
             </div>
           </div>
 
-          <div class="flex justify-end gap-1.5 border-t border-line-soft bg-[#fcfcfd] px-4 py-2.5">
-            <button class="btn btn-xs btn-ghost" @click="closeDrawer">取消</button>
-            <button v-if="createMode" class="btn btn-xs btn-primary" :disabled="saving" @click="saveCreate">创建用户</button>
-            <button v-else-if="canPlatform('role:assign') && canManageSelected" class="btn btn-xs btn-primary" :disabled="saving || !selected" @click="saveRoles">保存平台角色</button>
+          <div class="flex items-center justify-between gap-2 border-t border-line-soft bg-[#fcfcfd] px-4 py-2.5">
+            <span v-if="!createMode && hasUnsavedChanges" class="truncate text-[10px] font-medium text-amber-700">
+              待保存：{{ unsavedSections.join('、') }}
+            </span>
+            <span v-else class="text-[10px] text-slate-400">
+              {{ createMode ? '填写基础信息并选择初始平台角色' : '所有变更由下方统一保存' }}
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button class="btn btn-xs btn-ghost" @click="closeDrawer()">取消</button>
+              <button v-if="createMode" class="btn btn-xs btn-primary" :disabled="saving" @click="saveCreate">创建用户</button>
+              <button
+                v-else-if="(canPlatform('role:assign') || canPlatform('domain:manage')) && canManageSelected"
+                class="btn btn-xs btn-primary"
+                :disabled="saving || !selected || !hasUnsavedChanges || hasPendingRoleError"
+                @click="saveChanges"
+              >
+                {{ hasUnsavedChanges ? `保存更改（${unsavedSections.join('、')}）` : '保存更改' }}
+              </button>
+            </div>
           </div>
         </aside>
       </div>

@@ -29,6 +29,7 @@ from agent_eval.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from agent_eval.core.permissions import SYSTEM_ADMIN_CODE
 from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.core.rbac_hierarchy import (
     can_manage_domain_member,
@@ -40,7 +41,7 @@ from agent_eval.core.search import keyword_condition
 from agent_eval.db.base import now
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import ApprovalKind, ApprovalStatus
-from agent_eval.models.user import SysRole, SysUser
+from agent_eval.models.user import SysRole, SysUser, sys_user_role
 from agent_eval.models.workspace import (
     AgentDomain,
     DomainMember,
@@ -179,6 +180,24 @@ async def token_eligible_project_ids_for_user(
     return eligible
 
 
+async def _is_active_system_admin(db: AsyncSession, user_id: int) -> bool:
+    """判断用户当前是否持有活跃 SYSTEM_ADMIN 平台角色。"""
+    return bool(
+        (
+            await db.execute(
+                select(SysRole.id)
+                .join(sys_user_role, sys_user_role.c.role_id == SysRole.id)
+                .where(
+                    sys_user_role.c.user_id == user_id,
+                    SysRole.code == SYSTEM_ADMIN_CODE,
+                    SysRole.scope == "PLATFORM",
+                    SysRole.status == "ACTIVE",
+                )
+            )
+        ).first()
+    )
+
+
 async def sync_tokens_after_membership_change(
     db: AsyncSession, user_id: int, *, reason: str
 ) -> list[int]:
@@ -186,8 +205,26 @@ async def sync_tokens_after_membership_change(
 
     返回本次吊销的令牌 ID 列表；升权场景（可访问集合扩大）不会有任何吊销。
     """
-    accessible = await accessible_project_ids_for_user(db, user_id)
-    eligible = await token_eligible_project_ids_for_user(db, user_id, set(accessible))
+    if await _is_active_system_admin(db, user_id):
+        # 活跃平台超管对全部活跃业务域下的活跃项目天然具备访问与令牌资格，
+        # 避免成员关系调整时误吊销其无需显式成员关系即可签发的 PROJECT / USER PAT。
+        active_projects = set(
+            int(pid)
+            for pid in (
+                await db.execute(
+                    select(Project.id)
+                    .join(AgentDomain, AgentDomain.id == Project.domain_id)
+                    .where(AgentDomain.is_active.is_(True), Project.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        accessible = active_projects
+        eligible = active_projects
+    else:
+        accessible = await accessible_project_ids_for_user(db, user_id)
+        eligible = await token_eligible_project_ids_for_user(db, user_id, set(accessible))
     tokens = (
         await db.execute(
             select(SysApiToken).where(

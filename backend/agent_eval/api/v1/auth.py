@@ -14,7 +14,7 @@ from agent_eval.core.context import CurrentUser, current_project_id_var
 from agent_eval.core.control_store import control_store
 from agent_eval.core.exceptions import AppError, NotFoundError
 from agent_eval.core.logging import get_logger
-from agent_eval.core.permissions import SYSTEM_ADMIN_CODE
+from agent_eval.core.permissions import DEFAULT_PLATFORM_ROLE_CODE, SYSTEM_ADMIN_CODE
 from agent_eval.core.security import (
     create_access_token,
     create_download_ticket,
@@ -271,6 +271,12 @@ async def me(
     # 前端一直不弹改密提醒。
     row = await db.get(SysUser, user.id)
     must_change = bool(row.must_change_password) if row is not None else False
+    non_default_roles = sorted(r for r in user.roles if r != DEFAULT_PLATFORM_ROLE_CODE)
+    primary_role = (
+        SYSTEM_ADMIN_CODE
+        if is_platform_admin(user)
+        else (non_default_roles[0] if non_default_roles else (min(user.roles) if user.roles else ""))
+    )
     return UserInfo(
         id=user.id,
         username=user.username,
@@ -279,7 +285,7 @@ async def me(
         permissions=sorted(user.permissions),
         must_change_password=must_change,
         # 仅真实超管（非令牌）回显 SYSTEM_ADMIN；受限 ae_adm_ 不得被识别为管理员身份
-        role=SYSTEM_ADMIN_CODE if is_platform_admin(user) else (min(user.roles) if user.roles else ""),
+        role=primary_role,
     )
 
 

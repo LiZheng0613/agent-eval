@@ -169,18 +169,41 @@ async def resolve_workspace_access(
         allowed = list(user.allowed_project_ids)
         stmt = stmt.where(Project.id.in_(allowed)) if allowed else stmt.where(False)  # type: ignore[arg-type]
 
+    from agent_eval.core.project_scope import _role_permissions
+
+    role_perms_cache: dict[int, frozenset[str]] = {}
+
+    async def _cached_perms(role: SysRole) -> frozenset[str]:
+        rid = int(role.id)
+        cached = role_perms_cache.get(rid)
+        if cached is None:
+            cached = await _role_permissions(db, rid, str(role.code))
+            role_perms_cache[rid] = cached
+        return cached
+
     for project, domain in (await db.execute(stmt.order_by(AgentDomain.id, Project.id))).all():
         pid, did = int(project.id), int(domain.id)
-        if pid in direct_roles:
-            role = direct_roles[pid]
-            role_code, role_name, source = str(role.code), str(role.name), "PROJECT"
-        elif did in domain_members:
-            derived = derived_by_domain.get(did, {}).get(str(project.stage or "").upper())
-            if derived is None:
-                continue  # 域角色未派生该阶段 → 无访问权限，不可见
+        direct_role = direct_roles.get(pid)
+        derived = (
+            derived_by_domain.get(did, {}).get(str(project.stage or "").upper())
+            if did in domain_members
+            else None
+        )
+        if direct_role is not None and derived is not None:
+            # 防角色遮蔽回缩：同时存在直属团队角色与更高权限的域派生角色时，
+            # 以更高权限角色展示来源，避免历史低权限直属角色覆盖域负责人/主管视角。
+            direct_perms = await _cached_perms(direct_role)
+            derived_perms = await _cached_perms(derived)
+            if direct_perms < derived_perms:
+                role_code, role_name, source = str(derived.code), str(derived.name), "DOMAIN"
+            else:
+                role_code, role_name, source = str(direct_role.code), str(direct_role.name), "PROJECT"
+        elif direct_role is not None:
+            role_code, role_name, source = str(direct_role.code), str(direct_role.name), "PROJECT"
+        elif derived is not None:
             role_code, role_name, source = str(derived.code), str(derived.name), "DOMAIN"
         else:
-            continue
+            continue  # 域角色未派生该阶段 → 无访问权限，不可见
         domain_role, domain_perms = domain_members.get(
             did, (None, frozenset())  # type: ignore[arg-type]
         )

@@ -883,6 +883,15 @@ async def _accessible_project_ids(db: AsyncSession, user_id: int) -> set[int]:
     return await accessible_project_ids_for_user(db, user_id)
 
 
+def _role_display_sort_key(role: SysRole) -> tuple[int, int]:
+    """平台多角色展示排序：SYSTEM_ADMIN 置顶、PLATFORM_MEMBER 置底，避免默认空底座遮蔽高权角色。"""
+    if role.code == SYSTEM_ADMIN_CODE:
+        return (0, int(role.id))
+    if role.code == DEFAULT_PLATFORM_ROLE_CODE:
+        return (2, int(role.id))
+    return (1, int(role.id))
+
+
 async def roles_for_users(
     db: AsyncSession, user_ids: list[int]
 ) -> dict[int, list[SysRole]]:
@@ -897,6 +906,8 @@ async def roles_for_users(
     mapping: dict[int, list[SysRole]] = defaultdict(list)
     for user_id, role in rows.all():
         mapping[user_id].append(role)
+    for roles in mapping.values():
+        roles.sort(key=_role_display_sort_key)
     return mapping
 
 
