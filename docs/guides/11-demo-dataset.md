@@ -30,6 +30,10 @@ cd backend
 # 1) 彻底清空旧 Demo（含冷盘 Trace / 读缓存）并重建 3 项目 6 团队全景数据
 python -m agent_eval.db.init_db --demo --reset --force-reset
 
+# 出厂初始化（不带 --demo）：只建库 + 内置 Prompt(V1) + 权限/角色 + 引导管理员，
+# 不预制任何业务域、团队或演示数据；默认视图由前端按系统配置渲染。
+python -m agent_eval.db.init_db
+
 # 2) 启动 3 套内置 Mock（LLM 8001 / 被测 Agent 8002 / 取数执行器 8003）
 python -m uvicorn mock_servers.llm_api:app --host 127.0.0.1 --port 8001
 python -m uvicorn mock_servers.target_api:app --host 127.0.0.1 --port 8002
@@ -52,7 +56,7 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 - 同时清理 `trace_storage_dir` 下全部 `.json.zst` / `.journal.json.zst` 冷盘文件
   （保留目录与权限），Redis/Valkey 可用时清理 `agenteval:*` 读缓存前缀；
 - 保留系统基座：`alembic_version`、70 条 `sys_permission`、11 个内置 `sys_role`、
-  4 套内置平台 `prompt_template`（v1，回放后会补 v2）、`admin`（`admin123`，
+  4 套内置平台 `prompt_template`（固定 V1，演示不再补 v2）、`admin`（`admin123`，
   `must_change_password=False`）。
 
 ## 2. 三层 RBAC 演示账号
@@ -98,7 +102,7 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 | 资产 | `PLATFORM`（平台共享） | `DOMAIN`（项目共享） | `STAGE`（仅本团队） |
 | --- | --- | --- | --- |
 | `model_config` | `MOCK-SIM` / `MOCK-JUDGE` / `MOCK-JUDGE-2` / `MOCK-AUTHOR` | `BILL-JUDGE-STRICT` / `PLAN-ADVISOR` / `CAUSE-ANALYST` | `BILL-DEV-EXP`（已停用）/ `PLAN-DEV-EXP` |
-| `prompt_template` | 4 套内置（v1 + 关键模板 v2） | 问账/问计/问因项目级裁判 Prompt（`forked_from_id`；问计项目默认停用待启用） | `BILL_DEV_DRAFT_JUDGE` DEV 团队私有草稿 |
+| `prompt_template` | 4 套内置（固定 V1） | 问账/问计/问因项目级裁判 Prompt（`forked_from_id`；问计项目默认停用待启用） | `BILL_DEV_DRAFT_JUDGE` DEV 团队私有草稿 |
 | `caliber` | 金额精度 / 日期格式 / 隐私红线 + 问账通用口径 | 各项目专属口径（账单、offer、性价比、归因优先级） | `ask-bill-dev` / `ask-bill-qa` / `ask-plan-*` / `ask-cause-*` 本团队口径 |
 | `data_source` | `MOCK-CYPHER-TOOL`（启用）/ `MOCK-CYPHER-LEGACY`（停用） | `BILL-CYPHER-DS` / `PLAN-CYPHER-DS` / `CAUSE-CYPHER-DS` | 同编码团队覆盖（DEV/QA 团队各一套） |
 | `capability` | 14 条问账能力（含 `DRAFT` / `DEPRECATED`） | 问计 3 条、问因 4 条、问账 2 条 | 14 条团队能力（同 key 就近路由） |

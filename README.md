@@ -140,14 +140,16 @@ cp deploy/.env.docker.example .env.docker
 docker compose -f docker-compose.yml -f deploy/compose/docker-compose.demo.yml up -d
 ```
 
-启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。演示库开箱即用：**3 大项目 × 6 个团队**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`11 · 演示数据集与内置 Mock 走查指南`](docs/guides/11-demo-dataset.md)。
+启动后访问 `http://127.0.0.1:8080`，默认管理员账号 `admin` / `admin123`。**Demo 叠加层**会写入：**3 大项目 × 6 个团队**（问账 / 问计 / 问因 × DEV / QA）、118 条多形态用例、21 个环境、6 类 L2 资产三级共享、统一审批样例、真实历史任务与 Telemetry 四态回填，全部可在页面直接走查。完整账号矩阵与走查路线见 [`11 · 演示数据集与内置 Mock 走查指南`](docs/guides/11-demo-dataset.md)。
+
+> 出厂初始化（不带 `--demo`）是干净环境：仅保留 4 套内置 Prompt（固定 V1）、权限目录、内置角色与引导管理员，不预制任何业务域、团队或演示数据；默认视图由前端按系统配置渲染。
 
 ### 方式二：本机源码开发启动（Windows / Linux / macOS）
 
 > 前置依赖：Python 3.14+、Node.js 26+、PostgreSQL 18+、Valkey 9+
 
 ```bash
-# 1. 初始化后端配置、建库并彻底重建三大项目演示数据
+# 1. 初始化后端配置、建库（--demo 会重建三大项目演示数据；去掉 --demo 即干净出厂环境）
 cd backend
 python -m venv .venv && source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"

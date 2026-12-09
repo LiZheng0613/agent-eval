@@ -284,8 +284,12 @@ async def seed_builtin_prompts(db: AsyncSession) -> list[str]:
     return created
 
 
-async def seed_workspaces(db: AsyncSession) -> None:
-    """幂等初始化 3 个业务域、6 个项目，并把引导管理员绑定为项目负责人。"""
+async def seed_demo_workspaces(db: AsyncSession) -> None:
+    """幂等初始化演示用 3 个业务域、6 个团队，并把引导管理员绑定为项目负责人。
+
+    仅用于 ``init_db --demo``。出厂初始化（不带 ``--demo``）保持零业务域 / 零团队，
+    由管理员在「团队与项目中心」按需新建，避免开箱即带演示项目。
+    """
     from agent_eval.core.config import settings
     from agent_eval.models.user import SysRole, SysUser
     from agent_eval.models.workspace import AgentDomain, Project, ProjectMember

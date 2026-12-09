@@ -30,7 +30,7 @@ from agent_eval.db import seed_demo_cases as cases_ext
 from agent_eval.db import seed_demo_governance as governance
 from agent_eval.db import seed_demo_showcase as showcase
 from agent_eval.db import seed_demo_support as support
-from agent_eval.db.seed import seed_workspaces
+from agent_eval.db.seed import seed_demo_workspaces
 from agent_eval.db.session import open_bypass_session
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber, CaseCandidate, GraderEval
@@ -1363,7 +1363,7 @@ async def seed_demo_data(db, *, reset: bool = False) -> None:
         logger.info("旧演示数据已清理：Trace 文件 %s 个，读缓存 %s 个键", removed, cache_keys)
 
     async with open_bypass_session() as session:
-        await seed_workspaces(session)
+        await seed_demo_workspaces(session)
     domains, projects = await _load_workspaces()
     if not all(code in domains for code in DEFAULT_DOMAIN_CODES):
         raise RuntimeError("默认 3 个业务域缺失，无法构建演示数据")

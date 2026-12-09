@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from test_rbac_and_onboarding import _domain, _login, _make_user, _project, _role
 
 from agent_eval.core.permissions import (
@@ -28,7 +29,7 @@ from agent_eval.models.enums import CaseType, InputType
 from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
 from agent_eval.models.test_case import TestCase
 from agent_eval.models.user import SysRole, SysUser, sys_role_permission, sys_user_role
-from agent_eval.models.workspace import DomainMember, ProjectMember
+from agent_eval.models.workspace import AgentDomain, DomainMember, Project, ProjectMember
 from agent_eval.services.auth.seed import sync_auth_seed
 
 
@@ -383,3 +384,53 @@ async def test_seed_builtin_prompts_upgrades_unmodified_v1_and_preserves_custom_
             judge_v1.content = orig_content
             judge_v1.created_by = orig_creator
             await db.commit()
+
+
+def test_workspace_migration_has_no_factory_domain_or_project_seed() -> None:
+    """出厂建库迁移不得写入 ask-bill / ask-plan / ask-cause 等预制项目。"""
+    migration = (
+        Path(__file__).resolve().parents[1]
+        / "migrations"
+        / "versions"
+        / "b7d1f4a2c9e8_multitenant_workspace_rls.py"
+    )
+    source = migration.read_text(encoding="utf-8")
+    assert "INSERT INTO agent_domain" not in source
+    assert "INSERT INTO project" not in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_rls
+async def test_factory_init_does_not_seed_business_workspaces() -> None:
+    """出厂初始化只写 Prompt/权限/角色，绝不预制业务域、团队或演示数据。"""
+    from agent_eval.db.init_db import init_database
+
+    async def counts() -> tuple[int, int]:
+        async with open_bypass_session() as db:
+            domains = (await db.execute(select(func.count(AgentDomain.id)))).scalar_one()
+            projects = (await db.execute(select(func.count(Project.id)))).scalar_one()
+            return int(domains), int(projects)
+
+    before = await counts()
+    await init_database(with_demo=False)
+    after = await counts()
+
+    assert after == before, "init_db（不带 --demo）不应创建业务域或团队"
+    async with open_bypass_session() as db:
+        codes = set(
+            (
+                await db.execute(
+                    select(PromptTemplate.code).where(
+                        PromptTemplate.project_id.is_(None),
+                        PromptTemplate.domain_id.is_(None),
+                        PromptTemplate.is_builtin.is_(True),
+                    )
+                )
+            ).scalars().all()
+        )
+    assert {
+        "SIM_DEFAULT_USER",
+        "JUDGE_DEFAULT_ZERO_TOLERANCE",
+        "CASE_AUTHOR_DEFAULT",
+        "SELF_CHECK_DEFAULT",
+    } <= codes

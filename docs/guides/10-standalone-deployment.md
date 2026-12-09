@@ -80,7 +80,7 @@ PY
 ### 3.3 初始化与迁移
 
 ```bash
-# 首次：创建数据库 + 升级表结构 + 内置模板（生产不建议带 --demo）
+# 首次：创建数据库 + 升级表结构 + 出厂基线（内置 Prompt V1 / 权限 / 内置角色；不预制项目，生产不建议带 --demo）
 sudo -u agenteval .venv/bin/python -m agent_eval.db.init_db
 
 # 结构有变更时（开发阶段生成，部署时升级）

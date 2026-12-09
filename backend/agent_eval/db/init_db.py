@@ -4,9 +4,12 @@
 不再使用 ``create_all`` 与 ``alembic stamp``，保证全项目只有一条建表链路。
 
 用法（在 backend 目录下）：
-    python -m agent_eval.db.init_db            # 建库 + 升级表结构 + 内置模板
-    python -m agent_eval.db.init_db --demo     # 额外写入演示环境/模型/用例
+    python -m agent_eval.db.init_db            # 建库 + 升级表结构 + 出厂基线（Prompt/权限/角色）
+    python -m agent_eval.db.init_db --demo     # 额外写入演示业务域/团队/环境/模型/用例
     python -m agent_eval.db.init_db --demo --reset  # 清空全部用例后重建演示数据
+
+出厂基线不预制任何业务域、团队或演示数据；仅保留内置 Prompt（V1）、权限目录、
+内置角色与引导管理员。默认视图由前端在未保存自定义视图时按系统配置渲染。
 """
 
 from __future__ import annotations
@@ -199,18 +202,17 @@ async def init_database(
             logger.info("内置 Prompt 模板已存在，跳过")
         await sync_auth_seed(db)
         logger.info("权限目录、内置角色与引导管理员已同步")
-        from agent_eval.db.seed import seed_workspaces
-
-        await seed_workspaces(db)
-        logger.info("默认业务域、项目与项目成员已同步")
 
     if with_demo:
         from sqlalchemy import select
 
+        from agent_eval.db.seed import seed_demo_workspaces
         from agent_eval.db.seed_demo import seed_demo_data
         from agent_eval.models.workspace import Project
 
         async with open_bypass_session() as db:
+            # 演示业务域 / 团队只在 --demo 下创建；出厂初始化保持干净空库。
+            await seed_demo_workspaces(db)
             dev_project_id = await db.scalar(
                 select(Project.id).where(Project.code == "ask-bill-dev")
             )

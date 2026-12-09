@@ -34,7 +34,6 @@ from agent_eval.core.crypto import encrypt_value
 from agent_eval.core.logging import get_logger
 from agent_eval.core.security import hash_password
 from agent_eval.db.base import now
-from agent_eval.db.seed import extract_variables
 from agent_eval.models.candidate import Caliber, CaseCandidate, GraderEval
 from agent_eval.models.capability import Capability, DataSource
 from agent_eval.models.enums import (
@@ -50,7 +49,7 @@ from agent_eval.models.environment import Environment, EnvironmentVariable
 from agent_eval.models.execution import ExecutionRecord, JudgeResult, TurnTrace
 from agent_eval.models.gold_query import FactResult, GoldQuery
 from agent_eval.models.model_config import ModelConfig
-from agent_eval.models.prompt_template import PromptTemplate, PromptTemplateVersion
+from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.user import SysAuditLog, SysRole, SysUser, sys_user_role
@@ -3135,7 +3134,7 @@ async def _seed_audit_logs(
             "resource": "prompt",
             "resource_id": str(prompt.id) if prompt is not None else None,
             "path": "/api/v1/prompts",
-            "detail": {"code": "SIM_DEFAULT_USER", "version": 2},
+            "detail": {"code": "SIM_DEFAULT_USER", "version": 1},
         },
     ]
     for index, spec in enumerate(specs):
@@ -3481,94 +3480,6 @@ async def _seed_grader_eval(db: AsyncSession) -> None:
     await db.flush()
 
 
-async def _ensure_prompt_version(
-    db: AsyncSession,
-    template: PromptTemplate,
-    *,
-    version: int,
-    appendix: str,
-    changelog: str,
-) -> None:
-    existing = (
-        await db.execute(
-            select(PromptTemplateVersion).where(
-                PromptTemplateVersion.template_id == template.id,
-                PromptTemplateVersion.version == version,
-            )
-        )
-    ).scalar_one_or_none()
-    if existing is None:
-        latest = (
-            await db.execute(
-                select(PromptTemplateVersion).where(
-                    PromptTemplateVersion.template_id == template.id,
-                    PromptTemplateVersion.version == template.current_version,
-                )
-            )
-        ).scalar_one_or_none()
-        base_content = latest.content if latest is not None else ""
-        content = f"{base_content}\n\n{appendix}".strip()
-        db.add(
-            PromptTemplateVersion(
-                template_id=template.id,
-                version=version,
-                content=content,
-                variables=extract_variables(content),
-                changelog=changelog,
-                created_by="system",
-            )
-        )
-    if template.current_version < version:
-        template.current_version = version
-    await db.flush()
-
-
-async def _seed_prompt_versions(db: AsyncSession) -> None:
-    """为内置模板补充 v2，演示版本历史、Diff、引用影响面与 LATEST 解析。"""
-    templates = {
-        template.code: template
-        for template in (await db.execute(select(PromptTemplate))).scalars().all()
-    }
-    simulator = templates.get("SIM_DEFAULT_USER")
-    judge = templates.get("JUDGE_DEFAULT_ZERO_TOLERANCE")
-    self_check = templates.get("SELF_CHECK_DEFAULT")
-    if simulator is not None:
-        await _ensure_prompt_version(
-            db,
-            simulator,
-            version=2,
-            appendix=(
-                "# Demo Calibration v2\n"
-                "- 金额、日期、套餐名称必须与系统返回逐项对齐；保留原始数字格式，不四舍五入。\n"
-                "- 信息不足时优先追问账期或号码，不要自行编造。"
-            ),
-            changelog="演示版本：补充金额/日期口径校验与追问约束",
-        )
-    if judge is not None:
-        await _ensure_prompt_version(
-            db,
-            judge,
-            version=2,
-            appendix=(
-                "# Demo Calibration v2\n"
-                "- 输出必须为合法 JSON；金额比较使用 tolerance，日期比较使用同一口径。\n"
-                "- 事实缺失时在 missing 中说明，不得用推测值替代。"
-            ),
-            changelog="演示版本：强化 JSON 合法性与事实缺失说明",
-        )
-    if self_check is not None:
-        await _ensure_prompt_version(
-            db,
-            self_check,
-            version=2,
-            appendix=(
-                "# Demo Calibration v2\n"
-                "- 归因必须区分「取数错误 / 话术错误 / 上下文丢失 / 越权回答」，并给出修正动作。"
-            ),
-            changelog="演示版本：补充失败归因分类与修正动作",
-        )
-
-
 async def _seed_demo_users(db: AsyncSession) -> None:
     """内置平台成员 + 项目角色各配一个演示账号，完整展示两级 RBAC 与审计。
 
@@ -3712,7 +3623,6 @@ async def seed_demo_data(db: AsyncSession, *, reset: bool = False) -> None:
     )
 
     await _seed_demo_users(db)
-    await _seed_prompt_versions(db)
 
     sources = await _get_or_create_data_sources(db)
     capabilities = await _get_or_create_capabilities(db, sources)

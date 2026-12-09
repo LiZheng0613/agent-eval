@@ -48,29 +48,12 @@ L3_TABLES = (
     "maintenance_run",
 )
 
-DEFAULT_DOMAIN = ("ask-bill", "问账")
-DEFAULT_DOMAINS = (
-    ("ask-bill", "问账"),
-    ("ask-plan", "问计"),
-    ("ask-cause", "问因"),
-)
-
-DEFAULT_PROJECTS = (
-    ("ask-bill-dev", "ask-bill", "DEV", "问账开发"),
-    ("ask-bill-qa", "ask-bill", "QA", "问账测试"),
-    ("ask-plan-dev", "ask-plan", "DEV", "问计开发"),
-    ("ask-plan-qa", "ask-plan", "QA", "问计测试"),
-    ("ask-cause-dev", "ask-cause", "DEV", "问因开发"),
-    ("ask-cause-qa", "ask-cause", "QA", "问因测试"),
-)
-
-
-def _dev_project_id(bind) -> int:
-    return int(
-        bind.execute(
-            sa.text("SELECT id FROM project WHERE code = 'ask-bill-dev'")
-        ).scalar_one()
-    )
+def _dev_project_id(bind) -> int | None:
+    """存量库升级时用于回填历史数据；全新出厂库没有项目时返回 None。"""
+    value = bind.execute(
+        sa.text("SELECT id FROM project WHERE code = 'ask-bill-dev'")
+    ).scalar_one_or_none()
+    return int(value) if value is not None else None
 
 
 def _enable_strict_rls(table: str) -> None:
@@ -221,45 +204,9 @@ def upgrade() -> None:
     op.create_index("ix_sys_api_token_project_id", "sys_api_token", ["project_id"])
     op.create_index("ix_sys_api_token_token_hash", "sys_api_token", ["token_hash"], unique=True)
 
-    # ---------- 2. 默认域 / 项目 ----------
-    for code, name in DEFAULT_DOMAINS:
-        bind.execute(
-            sa.text(
-                "INSERT INTO agent_domain (code, name, description, is_active, created_at, updated_at) "
-                "VALUES (:code, :name, NULL, true, now(), now()) ON CONFLICT (code) DO NOTHING"
-            ),
-            {"code": code, "name": name},
-        )
-    for code, domain_code, stage, name in DEFAULT_PROJECTS:
-        trace_days = 180 if stage == "QA" else 14
-        execution_days = 180 if stage == "QA" else 30
-        task_days = 180 if stage == "QA" else 30
-        bind.execute(
-            sa.text(
-                """
-                INSERT INTO project (
-                    domain_id, code, name, stage, description, max_concurrency,
-                    trace_retention_days, execution_retention_days, task_retention_days,
-                    is_active, created_at, updated_at
-                )
-                SELECT d.id, :code, :name, :stage, NULL, :max_concurrency,
-                       :trace_days, :execution_days, :task_days, true, now(), now()
-                FROM agent_domain d WHERE d.code = :domain_code
-                ON CONFLICT (code) DO NOTHING
-                """
-            ),
-            {
-                "code": code,
-                "name": name,
-                "stage": stage,
-                "domain_code": domain_code,
-                "max_concurrency": 5,
-                "trace_days": trace_days,
-                "execution_days": execution_days,
-                "task_days": task_days,
-            },
-        )
-
+    # ---------- 2. 存量默认域 / 项目 ----------
+    # 出厂初始化保持干净：这里不再预制任何业务域或团队。
+    # 仅对历史升级库回填：若存在旧版 ask-bill-dev 项目，则继续使用它。
     dev_pid = _dev_project_id(bind)
 
     # ---------- 3. 存量表加列 ----------
@@ -309,7 +256,11 @@ def upgrade() -> None:
 
     # ---------- 4. 回填并收紧 NOT NULL ----------
     for table in L3_TABLES:
-        bind.execute(sa.text(f"UPDATE {table} SET project_id = :pid WHERE project_id IS NULL"), {"pid": dev_pid})
+        if dev_pid is not None:
+            bind.execute(
+                sa.text(f"UPDATE {table} SET project_id = :pid WHERE project_id IS NULL"),
+                {"pid": dev_pid},
+            )
         op.alter_column(table, "project_id", existing_type=sa.Integer(), nullable=False)
         op.create_index(f"ix_{table}_project_id", table, ["project_id"])
 
