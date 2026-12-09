@@ -73,7 +73,7 @@ beforeEach(() => {
 })
 
 describe('ARCH-010 v2 工作台 Store 三条铁律', () => {
-  it('未配置时使用系统默认配置（TABLE + 编号/名称/负责人等列 + 关键词/负责人搜索 + 左侧栏默认关闭）', async () => {
+  it('未配置时使用系统默认配置（TABLE + 编号/名称/负责人等列 + 仅关键词搜索 + 左侧栏默认关闭）', async () => {
     const store = useCaseWorkbenchStore()
     store.initScope(1, 1)
     await store.loadMeta({ applyDefault: true })
@@ -82,10 +82,8 @@ describe('ARCH-010 v2 工作台 Store 三条铁律', () => {
     expect(store.effectiveConfig.density).toBe('COMFORTABLE')
     expect(store.effectiveConfig.groupBy).toBe('')
     expect(store.effectiveConfig.presetRules).toEqual([])
-    expect(store.effectiveConfig.searchFields).toEqual([
-      'keyword',
-      'owner',
-    ])
+    // 系统默认视图顶部只露出一个关键词搜索框（关键词本身支持多字段模糊 + 分号分隔多词）。
+    expect(store.effectiveConfig.searchFields).toEqual(['keyword'])
     expect(store.effectiveConfig.explorer).toEqual({
       visible: false,
       facetField: 'case_tier',

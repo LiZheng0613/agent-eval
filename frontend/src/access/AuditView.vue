@@ -7,6 +7,7 @@ import { useAuthStore } from '../stores/auth'
 import AccessTabs from './AccessTabs.vue'
 import PageHeader from '../components/PageHeader.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import DateTimePicker from '../components/DateTimePicker.vue'
 import { readPageSize, savePageSize } from '../utils/pagination'
 import type { AuditLog } from '../types'
 import SelectButton from '../components/SelectButton.vue'
@@ -202,9 +203,21 @@ onMounted(() => {
   <AccessTabs class="mb-4" />
 
   <div class="card mb-3 flex flex-wrap items-center gap-2 p-3">
-    <input v-model="dateFrom" type="date" class="input !h-8 !w-36 !py-1 text-xs" />
+    <DateTimePicker
+      v-model="dateFrom"
+      mode="date"
+      compact
+      class="!w-36"
+      placeholder="开始日期"
+    />
     <span class="text-xs text-slate-400">至</span>
-    <input v-model="dateTo" type="date" class="input !h-8 !w-36 !py-1 text-xs" />
+    <DateTimePicker
+      v-model="dateTo"
+      mode="date"
+      compact
+      class="!w-36"
+      placeholder="结束日期"
+    />
     <input v-model="action" class="input !h-8 !w-44 !py-1 text-xs" placeholder="动作，如 user.create" title="支持分号分隔多个动作" />
     <select v-if="canReadPlatformAudit" v-model="scopeMode" class="input !h-8 !w-32 !py-1 text-xs">
       <SelectButton />

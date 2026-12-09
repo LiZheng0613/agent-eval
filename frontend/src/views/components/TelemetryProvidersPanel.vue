@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api'
 import { onboardingApi } from '../../api/onboarding'
 import RowActions from '../../components/RowActions.vue'
+import PaginationBar from '../../components/PaginationBar.vue'
 import type { RowActionItem } from '../../components/RowActions.vue'
 import BaseModal from '../../components/BaseModal.vue'
 import EmptyState from '../../components/EmptyState.vue'
@@ -26,6 +27,7 @@ import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { errorMessage } from '../../utils/errors'
+import { readPageSize, savePageSize } from '../../utils/pagination'
 import SelectButton from '../../components/SelectButton.vue'
 
 const auth = useAuthStore()
@@ -37,6 +39,11 @@ const confirm = useConfirm()
 const providers = ref<TelemetryProvider[]>([])
 const providerTypes = ref<TelemetryProviderType[]>([])
 const pendingProviderIds = ref<Record<number, boolean>>({})
+/** 底座列表服务端分页。 */
+const PAGE_SIZE_OPTIONS = [20, 50, 100]
+const page = ref(1)
+const pageSize = ref(readPageSize('settings.telemetry.pageSize', 20, PAGE_SIZE_OPTIONS))
+const total = ref(0)
 const loading = ref(false)
 const saving = ref(false)
 const probingId = ref<number | null>(null)
@@ -100,11 +107,17 @@ async function loadPendingMap(): Promise<void> {
 async function load(): Promise<void> {
   loading.value = true
   try {
-    const [page, types] = await Promise.all([
-      api.telemetryProviders.list({ page_size: 200 }),
+    const [pageData, types] = await Promise.all([
+      api.telemetryProviders.list({ page: page.value, page_size: pageSize.value }),
       api.telemetryProviders.types().catch(() => [] as TelemetryProviderType[]),
     ])
-    providers.value = page.items
+    providers.value = pageData.items
+    total.value = pageData.total
+    // 删除 / 下线后当前页可能越界，回退到最后一页再取一次。
+    if (pageData.items.length === 0 && page.value > 1) {
+      page.value -= 1
+      return await load()
+    }
     providerTypes.value = types
     await loadPendingMap()
   } catch (exc) {
@@ -112,6 +125,21 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false
   }
+}
+
+function goPage(next: number): void {
+  const pageCount = Math.max(1, Math.ceil(total.value / pageSize.value))
+  if (next < 1 || next > pageCount || next === page.value) return
+  page.value = next
+  void load()
+}
+
+function changePageSize(next: number): void {
+  if (next === pageSize.value) return
+  pageSize.value = next
+  savePageSize('settings.telemetry.pageSize', next)
+  page.value = 1
+  void load()
 }
 
 function openCreate(): void {
@@ -267,6 +295,8 @@ async function save(): Promise<void> {
       toast.success('底座已创建')
     }
     modalOpen.value = false
+    // 新建底座后回到第一页，确保新记录可见（编辑保存则停留在当前页）。
+    if (!editing.value) page.value = 1
     await load()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -592,6 +622,17 @@ onMounted(load)
         </tbody>
       </table>
     </div>
+
+    <PaginationBar
+      :total="total"
+      :page="page"
+      :page-size="pageSize"
+      :page-size-options="PAGE_SIZE_OPTIONS"
+      :loading="loading"
+      unit="个底座"
+      @update:page="goPage"
+      @update:page-size="changePageSize"
+    />
 
     <BaseModal v-model="modalOpen" :title="editing ? `编辑底座 · ${editing.code}` : '新建外部观测底座'" width="lg">
       <div class="grid gap-3.5">

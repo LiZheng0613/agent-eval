@@ -12,6 +12,8 @@ import type { RowActionItem } from '../components/RowActions.vue'
 import HelpTip from '../components/HelpTip.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
+import PaginationBar from '../components/PaginationBar.vue'
+import { useClientPaging } from '../composables/useClientPaging'
 import { useConfirm } from '../composables/useConfirm'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -63,8 +65,95 @@ const creatingToken = ref(false)
 const tokenBusyId = ref<number | null>(null)
 
 const memberKeyword = ref('')
+const memberSearching = ref(false)
+const memberSearched = ref(false)
 const addRoleId = ref<number | null>(null)
 const inviteRoleId = ref<number | null>(null)
+
+/** 团队设置各页签列表均为一次性加载，分页在前端切片并复用统一分页条。 */
+const PAGE_SIZE_OPTIONS = [10, 20, 50]
+
+/** 搜索框兼作成员筛选：输入即按显示名 / 用户名过滤下方直属成员列表。 */
+const filteredDirectMembers = computed(() => {
+  const term = memberKeyword.value.trim().toLowerCase()
+  if (!term) return memberList.value.direct_members
+  return memberList.value.direct_members.filter((member) =>
+    `${member.display_name} ${member.username}`.toLowerCase().includes(term),
+  )
+})
+
+const {
+  items: directMemberRows,
+  page: directMemberPage,
+  pageSize: directMemberPageSize,
+  total: directMemberTotal,
+  goPage: goDirectMemberPage,
+  changePageSize: changeDirectMemberPageSize,
+} = useClientPaging(() => filteredDirectMembers.value, {
+  storageKey: 'projectSettings.members.pageSize',
+  pageSizeOptions: PAGE_SIZE_OPTIONS,
+})
+
+const {
+  items: inheritedMemberRows,
+  page: inheritedMemberPage,
+  pageSize: inheritedMemberPageSize,
+  total: inheritedMemberTotal,
+  goPage: goInheritedMemberPage,
+} = useClientPaging(() => memberList.value.inherited_members, {
+  // 继承主管通常很少，用独立键收紧每页数量，避免历史大分页偏好把窄栏卡片撑高。
+  storageKey: 'projectSettings.inherited.cards.pageSize',
+  defaultSize: 6,
+  pageSizeOptions: [6, 12, 24],
+})
+
+const {
+  items: candidateRows,
+  page: candidatePage,
+  pageSize: candidatePageSize,
+  total: candidateTotal,
+  goPage: goCandidatePage,
+  reset: resetCandidatePage,
+} = useClientPaging(() => candidates.value, {
+  storageKey: 'projectSettings.candidates.pageSize',
+  pageSizeOptions: PAGE_SIZE_OPTIONS,
+})
+
+const {
+  items: approvalRows,
+  page: approvalPage,
+  pageSize: approvalPageSize,
+  total: approvalTotal,
+  goPage: goApprovalPage,
+  changePageSize: changeApprovalPageSize,
+} = useClientPaging(() => joinRequests.value, {
+  storageKey: 'projectSettings.approvals.pageSize',
+  pageSizeOptions: PAGE_SIZE_OPTIONS,
+})
+
+const {
+  items: inviteRows,
+  page: invitePage,
+  pageSize: invitePageSize,
+  total: inviteTotal,
+  goPage: goInvitePage,
+  changePageSize: changeInvitePageSize,
+} = useClientPaging(() => invites.value, {
+  storageKey: 'projectSettings.invites.pageSize',
+  pageSizeOptions: PAGE_SIZE_OPTIONS,
+})
+
+const {
+  items: tokenRows,
+  page: tokenPage,
+  pageSize: tokenPageSize,
+  total: tokenTotal,
+  goPage: goTokenPage,
+  changePageSize: changeTokenPageSize,
+} = useClientPaging(() => tokens.value, {
+  storageKey: 'projectSettings.tokens.pageSize',
+  pageSizeOptions: PAGE_SIZE_OPTIONS,
+})
 
 const tokenForm = reactive({ name: '', tier: 'viewer', scopes: ['project:read'] })
 const configForm = reactive({
@@ -164,12 +253,39 @@ async function saveConfig(): Promise<void> {
 }
 
 async function searchCandidates(): Promise<void> {
-  if (!project.value || !memberKeyword.value.trim()) return
+  if (!project.value) return
+  const term = memberKeyword.value.trim()
+  if (!term) {
+    toast.info('请输入用户名、显示名或邮箱后再搜索')
+    return
+  }
+  if (memberSearching.value) return
+  memberSearching.value = true
   try {
-    candidates.value = await onboardingApi.projectMembers.candidates(project.value.id, memberKeyword.value.trim())
+    candidates.value = await onboardingApi.projectMembers.candidates(project.value.id, term)
+    memberSearched.value = true
+    resetCandidatePage()
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '搜索失败')
+  } finally {
+    memberSearching.value = false
   }
+}
+
+function clearMemberSearch(): void {
+  memberKeyword.value = ''
+  candidates.value = []
+  memberSearched.value = false
+  resetCandidatePage()
+}
+
+/** 关键词变化时收起上一轮远程搜索结果，避免结果面板与当前输入不一致。 */
+function onMemberKeywordInput(): void {
+  if (candidates.value.length || memberSearched.value) {
+    candidates.value = []
+    memberSearched.value = false
+  }
+  resetCandidatePage()
 }
 
 async function addMember(userId: number): Promise<void> {
@@ -180,6 +296,8 @@ async function addMember(userId: number): Promise<void> {
     await onboardingApi.projectMembers.add(project.value.id, { user_id: userId, role_id: addRoleId.value, role_code: role?.code ?? null })
     candidates.value = []
     memberKeyword.value = ''
+    memberSearched.value = false
+    resetCandidatePage()
     await load()
     toast.success('成员已添加')
   } catch (exc) {
@@ -441,16 +559,31 @@ onMounted(load)
       id="panel-members"
       role="tabpanel"
       aria-labelledby="tab-members"
-      class="grid gap-4 xl:grid-cols-2"
+      class="grid items-start gap-4 xl:grid-cols-3"
     >
-      <section class="card overflow-hidden">
+      <section class="card overflow-hidden xl:col-span-2">
         <header class="border-b border-line-soft px-5 py-4">
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="min-w-0">
               <h2 class="panel-title">直属成员</h2>
               <p class="mt-1 text-xs text-slate-500">直接授予团队角色的成员，可在此调整角色或移出团队。</p>
             </div>
-            <span class="tag shrink-0">{{ memberList.direct_members.length }} 人</span>
+            <span class="flex shrink-0 items-center gap-1.5">
+              <span class="tag">
+                <template v-if="memberKeyword.trim()">
+                  {{ filteredDirectMembers.length }} / {{ memberList.direct_members.length }} 人
+                </template>
+                <template v-else>{{ memberList.direct_members.length }} 人</template>
+              </span>
+              <button
+                v-if="memberKeyword.trim()"
+                type="button"
+                class="btn-ghost btn-xs"
+                @click="clearMemberSearch"
+              >
+                清空
+              </button>
+            </span>
           </div>
           <form
             v-if="canMembers"
@@ -463,6 +596,7 @@ onMounted(load)
                 v-model="memberKeyword"
                 class="input mt-1"
                 placeholder="用户名 / 显示名 / 邮箱"
+                @input="onMemberKeywordInput"
               />
             </label>
             <label class="block text-xs font-medium text-slate-600">
@@ -473,22 +607,31 @@ onMounted(load)
                 <option v-for="role in grantableRoles" :key="role.id" :value="role.id">{{ role.name }}</option>
               </select>
             </label>
-            <button type="submit" class="btn self-end" :disabled="!memberKeyword.trim() || grantableRoles.length === 0">
-              搜索
+            <button type="submit" class="btn self-end" :disabled="memberSearching || grantableRoles.length === 0">
+              {{ memberSearching ? '查找中…' : '查找用户' }}
             </button>
           </form>
+          <p v-if="canMembers" class="mt-2 text-[11px] leading-relaxed text-slate-500">
+            输入关键词会实时筛选下方直属成员；点击「查找用户」可在全平台检索可添加的账号。
+          </p>
           <p v-if="canMembers && grantableRoles.length === 0" class="mt-2 text-[11px] text-amber-700">
             暂无可分配的项目角色，请先在「用户与权限 → 角色」中初始化项目角色。
           </p>
         </header>
 
-        <div v-if="candidates.length" class="border-b border-line-soft bg-canvas/60 px-5 py-3">
-          <p class="text-[11px] font-medium text-slate-500">
-            搜索结果 · 点击后以「{{ addRoleLabel }}」加入团队
-          </p>
-          <div class="mt-2 grid gap-1.5 sm:grid-cols-2">
+        <div v-if="candidates.length || memberSearched" class="border-b border-line-soft bg-canvas/60 px-5 py-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="text-[11px] font-medium text-slate-500">
+              <template v-if="candidates.length">
+                搜索结果 · 共 {{ candidateTotal }} 个匹配用户 · 点击后以「{{ addRoleLabel }}」加入团队
+              </template>
+              <template v-else>未找到匹配用户，请调整关键词后重新搜索。</template>
+            </p>
+            <button type="button" class="btn-ghost btn-xs" @click="clearMemberSearch">清空搜索</button>
+          </div>
+          <div v-if="candidates.length" class="mt-2 grid gap-1.5 sm:grid-cols-2">
             <button
-              v-for="c in candidates"
+              v-for="c in candidateRows"
               :key="c.id"
               type="button"
               class="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-line-soft bg-white px-3 py-2 text-left text-xs transition hover:border-brand-edge hover:bg-brand-soft/40 disabled:cursor-not-allowed disabled:opacity-60"
@@ -499,6 +642,17 @@ onMounted(load)
               <span class="shrink-0 font-medium text-brand">{{ addingMemberId === c.id ? '加入中…' : '加入' }}</span>
             </button>
           </div>
+          <PaginationBar
+            v-if="candidateTotal > candidatePageSize"
+            class="mt-2"
+            :total="candidateTotal"
+            :page="candidatePage"
+            :page-size="candidatePageSize"
+            unit="个用户"
+            :show-page-size="false"
+            :show-jump="false"
+            @update:page="goCandidatePage"
+          />
         </div>
 
         <div class="overflow-x-auto">
@@ -511,7 +665,7 @@ onMounted(load)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="member in memberList.direct_members" :key="member.id">
+              <tr v-for="member in directMemberRows" :key="member.id">
                 <td class="td">
                   <p class="truncate text-sm font-medium text-ink">{{ member.display_name }}</p>
                   <p class="mt-0.5 truncate text-[11px] text-slate-500">@{{ member.username }}</p>
@@ -548,60 +702,74 @@ onMounted(load)
               <tr v-if="loading && memberList.direct_members.length === 0" class="hover:bg-transparent">
                 <td colspan="3" class="px-3 py-8 text-center text-xs text-slate-500">加载中…</td>
               </tr>
-              <tr v-else-if="memberList.direct_members.length === 0" class="hover:bg-transparent">
+              <tr v-else-if="filteredDirectMembers.length === 0" class="hover:bg-transparent">
                 <td colspan="3" class="px-3 py-2">
-                  <EmptyState compact title="暂无直属成员" description="通过上方搜索添加团队成员。" />
+                  <EmptyState
+                    v-if="memberList.direct_members.length === 0"
+                    compact
+                    title="暂无直属成员"
+                    description="通过上方搜索添加团队成员。"
+                  />
+                  <EmptyState
+                    v-else
+                    compact
+                    title="没有匹配的直属成员"
+                    description="调整搜索关键词，或点击右上角「清空」恢复完整列表。"
+                  />
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          :total="directMemberTotal"
+          :page="directMemberPage"
+          :page-size="directMemberPageSize"
+          :page-size-options="PAGE_SIZE_OPTIONS"
+          :loading="loading"
+          unit="位成员"
+          @update:page="goDirectMemberPage"
+          @update:page-size="changeDirectMemberPageSize"
+        />
       </section>
 
-      <section class="card overflow-hidden">
-        <header class="border-b border-line-soft px-5 py-4">
-          <div class="flex flex-wrap items-start justify-between gap-2">
-            <div class="flex min-w-0 items-start gap-1.5">
-              <div class="min-w-0">
-                <div class="flex items-center gap-1.5">
-                  <h2 class="panel-title">项目继承主管</h2>
-                  <HelpTip text="由项目角色（如测试主管 / 开发主管 / 项目负责人）按 DEV / QA 团队自动继承，只读展示；如需调整请前往「项目总览 → 成员与邀请码」。" />
-                </div>
-                <p class="mt-1 text-xs text-slate-500">由项目角色按 DEV / QA 团队自动继承，只读展示。</p>
-              </div>
-            </div>
-            <span class="tag shrink-0">{{ memberList.inherited_members.length }} 人</span>
+      <section class="card self-start overflow-hidden">
+        <header class="flex items-center justify-between gap-2 border-b border-line-soft px-4 py-3">
+          <div class="flex min-w-0 items-center gap-1.5">
+            <h2 class="panel-title">项目继承主管</h2>
+            <HelpTip text="由项目角色（如测试主管 / 开发主管 / 项目负责人）按 DEV / QA 团队自动继承，只读展示；如需调整请前往「项目总览 → 成员与邀请码」。" />
           </div>
+          <span class="tag shrink-0">{{ memberList.inherited_members.length }} 人</span>
         </header>
 
-        <div class="overflow-x-auto">
-          <table class="table-shell">
-            <thead>
-              <tr>
-                <th class="th">成员</th>
-                <th class="th w-[150px]">继承角色</th>
-                <th class="th">来源</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="member in memberList.inherited_members" :key="member.id">
-                <td class="td">
-                  <p class="truncate text-sm font-medium text-ink">{{ member.display_name }}</p>
-                  <p class="mt-0.5 truncate text-[11px] text-slate-500">@{{ member.username }}</p>
-                </td>
-                <td class="td">
-                  <span class="inline-flex items-center rounded-md bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700">{{ member.role_name }}</span>
-                </td>
-                <td class="td text-xs text-slate-500">来自 {{ member.inherited_from.domain_role_name }}</td>
-              </tr>
-              <tr v-if="memberList.inherited_members.length === 0" class="hover:bg-transparent">
-                <td colspan="3" class="px-3 py-2">
-                  <EmptyState compact title="暂无项目继承成员" description="项目角色会自动继承为团队主管。" />
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="inheritedMemberRows.length" class="grid gap-1.5 p-3">
+          <div
+            v-for="member in inheritedMemberRows"
+            :key="member.id"
+            class="min-w-0 rounded-xl border border-line-soft bg-canvas/50 px-3 py-2"
+          >
+            <div class="flex items-baseline justify-between gap-2">
+              <p class="min-w-0 truncate text-xs font-medium text-ink">{{ member.display_name }}</p>
+              <span class="shrink-0 rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700">{{ member.role_name }}</span>
+            </div>
+            <p class="mt-0.5 truncate text-[11px] text-slate-500">@{{ member.username }}</p>
+            <p class="mt-1 truncate text-[11px] text-slate-400">来自 {{ member.inherited_from.domain_role_name }}</p>
+          </div>
         </div>
+        <div v-else class="px-3 py-4">
+          <EmptyState compact title="暂无项目继承成员" description="项目角色会自动继承为团队主管。" />
+        </div>
+        <PaginationBar
+          v-if="inheritedMemberTotal > inheritedMemberPageSize"
+          :total="inheritedMemberTotal"
+          :page="inheritedMemberPage"
+          :page-size="inheritedMemberPageSize"
+          :loading="loading"
+          unit="位成员"
+          :show-page-size="false"
+          :show-jump="false"
+          @update:page="goInheritedMemberPage"
+        />
       </section>
     </div>
 
@@ -636,7 +804,7 @@ onMounted(load)
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in joinRequests" :key="item.id">
+            <tr v-for="item in approvalRows" :key="item.id">
               <td class="td">
                 <p class="truncate text-sm font-medium text-ink">{{ item.display_name ?? item.username }}</p>
                 <p class="mt-0.5 truncate text-[11px] text-slate-500">
@@ -681,6 +849,16 @@ onMounted(load)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        :total="approvalTotal"
+        :page="approvalPage"
+        :page-size="approvalPageSize"
+        :page-size-options="PAGE_SIZE_OPTIONS"
+        :loading="loading"
+        unit="条申请"
+        @update:page="goApprovalPage"
+        @update:page-size="changeApprovalPageSize"
+      />
     </section>
 
     <!-- 邀请码 -->
@@ -731,7 +909,7 @@ onMounted(load)
             </tr>
           </thead>
           <tbody>
-            <tr v-for="inv in invites" :key="inv.id">
+            <tr v-for="inv in inviteRows" :key="inv.id">
               <td class="td">
                 <p class="font-mono text-sm text-ink-soft">{{ inv.code_prefix }}…</p>
                 <p class="mt-0.5 text-[11px] text-slate-500">创建于 {{ formatDateTime(inv.created_at) }}</p>
@@ -778,6 +956,16 @@ onMounted(load)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        :total="inviteTotal"
+        :page="invitePage"
+        :page-size="invitePageSize"
+        :page-size-options="PAGE_SIZE_OPTIONS"
+        :loading="loading"
+        unit="个邀请码"
+        @update:page="goInvitePage"
+        @update:page-size="changeInvitePageSize"
+      />
     </section>
 
     <!-- 令牌 -->
@@ -865,7 +1053,7 @@ onMounted(load)
             </tr>
           </thead>
           <tbody>
-            <tr v-for="token in tokens" :key="token.id">
+            <tr v-for="token in tokenRows" :key="token.id">
               <td class="td">
                 <p class="truncate text-sm font-medium text-ink">{{ token.name }}</p>
                 <p class="mt-0.5 truncate font-mono text-[11px] text-slate-500">{{ token.token_prefix }}…</p>
@@ -906,6 +1094,16 @@ onMounted(load)
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        :total="tokenTotal"
+        :page="tokenPage"
+        :page-size="tokenPageSize"
+        :page-size-options="PAGE_SIZE_OPTIONS"
+        :loading="loading"
+        unit="个令牌"
+        @update:page="goTokenPage"
+        @update:page-size="changeTokenPageSize"
+      />
     </section>
 
     <!-- 配额与留存 -->

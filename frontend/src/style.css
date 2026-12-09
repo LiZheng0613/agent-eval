@@ -735,13 +735,6 @@
   display: flex; flex-direction: column; overflow: hidden;
 }
 .case-content-card__body { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
-.case-content-card__foot {
-  flex: 0 0 auto; border-top: 1px solid var(--color-line); padding: 8px 14px;
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--color-ink-muted); background: #fcfcfd;
-  flex-wrap: wrap; row-gap: 6px;
-}
-.case-pager { display: flex; align-items: center; gap: 8px; white-space: nowrap; flex: 0 0 auto; }
-.case-pager > span { white-space: nowrap; }
 
 .case-table-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; background: #fff; font-variant-numeric: tabular-nums; }
 .case-data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
@@ -764,8 +757,14 @@
 }
 .case-data-table th.is-pinned { z-index: 8; background: #fafafc; }
 .case-data-table tbody tr:hover td.is-pinned { background: #f8f9fc; }
-.case-col-actions { position: sticky; right: 0; z-index: 4; background: #fff; text-align: right; box-shadow: inset 1px 0 0 var(--color-line-soft); }
-.case-data-table th.case-col-actions { z-index: 8; background: #fafafc; }
+.case-col-actions {
+  position: sticky; right: 0; z-index: 4;
+  /* 收缩到按钮实际宽度（含内边距）：避免 100% 宽表格把剩余空间摊给操作列，出现大片空档 */
+  width: 1px;
+  white-space: nowrap;
+  background: #fff; text-align: right; box-shadow: inset 1px 0 0 var(--color-line-soft);
+}
+.case-data-table th.case-col-actions { z-index: 8; background: #fafafc; text-align: right; }
 .case-group-row td { background: #f8fafc; color: var(--color-ink); font-weight: 600; font-size: 12px; padding: 7px 12px; }
 .case-skeleton-row td { background: #fff; }
 .case-skeleton-bar { display: block; height: 10px; width: 72%; border-radius: 999px; background: var(--color-line); animation: case-pulse 1.4s ease-in-out infinite; }
@@ -967,9 +966,8 @@
   .case-workbench-workspace { flex-direction: column; }
   .case-explorer { width: 100%; flex-basis: auto; max-height: 260px; }
   .case-split-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(220px, 40%) minmax(0, 1fr); }
-  /* 窄屏收敛行操作热区，避免粘性操作列把「提交到 QA」裁切出横向溢出 */
+  /* 窄屏收敛行操作热区；行内已只保留「调试」，无需再换行。 */
   .case-data-table th, .case-data-table td { padding-left: 9px; padding-right: 9px; }
-  .case-col-actions { white-space: normal; }
   .case-col-actions > * { justify-content: flex-end; }
   .case-toolbar-btn--xs { padding: 0 7px; font-size: 11px; }
 }

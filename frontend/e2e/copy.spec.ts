@@ -182,7 +182,9 @@ async function copyCaseViaDrawer(
 
   const row = page.getByRole('row').filter({ hasText: source.code }).first()
   await expect(row).toBeVisible()
-  await row.getByRole('button', { name: '复制', exact: true }).click()
+  // 行内只保留「调试」，「复制」等动作收敛在「更多」菜单里。
+  await row.getByRole('button', { name: '更多', exact: true }).click()
+  await page.getByRole('menuitem', { name: '复制', exact: true }).click()
 
   await expect(
     page.getByRole('heading', { name: `复制用例 · 源 ${source.code}` }),

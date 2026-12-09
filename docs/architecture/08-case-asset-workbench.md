@@ -93,7 +93,7 @@ erDiagram
       "facetField": "case_tier",
       "showTags": true
     },
-    "searchFields": ["keyword", "owner"],
+    "searchFields": ["keyword"],
     "presetRules": [],
     "columns": [
       { "key": "code", "visible": true, "pinned": true },
@@ -155,7 +155,9 @@ erDiagram
 2. **`CaseWorkbenchView.vue`**：
    - 单层 `PageHeader`（含轻量当前视图与 `预览中` 徽标 + 右上唯一 `⚙` 设置按钮 + 业务动作菜单）；
    - 按 `effectiveView.explorer.visible` 条件渲染 `CaseExplorerSidebar`；
-   - 按 `effectiveView.searchFields` 与 `presetRules` 动态渲染极简 `CaseRuntimeSearchBar`；
+   - 按 `effectiveView.searchFields` 与 `presetRules` 动态渲染极简 `CaseRuntimeSearchBar`；**系统默认视图只露出关键词搜索**，关键词走后端 `ILIKE` 模糊匹配编号/名称/描述/负责人/标签，支持 `;` / `；` 分隔多个关键词（命中任一即匹配），placeholder 同步提示可检索字段与分隔符；
+   - 列表底部分页统一复用 `PaginationBar`（页码滑窗、每页条数、跳页），与任务/用户/审计等页面保持同一视觉规范；
+   - 行内只保留「调试」主按钮，「更多」仅保留编辑、复制、删除三项；流转、黄金集、评审、冻结、导出等其余动作统一由 `CaseDetailView` 的「更多操作」承载，避免列表行菜单冗长；
    - 仅在勾选行时浮出批量操作栏（批量打标/设字段、批量执行、批量删除）；
    - 按 `effectiveView.layout` 切换 `CaseDataTable`（单行极简摘要 + 行点击跳转 `CaseDetailView`）、`CaseCardWall`（卡片点击跳转 `CaseDetailView`）或 `CaseSplitView`（左右等高并排 + 内嵌快捷画像）。
 3. **`CaseViewSettingsDrawer.vue`**：

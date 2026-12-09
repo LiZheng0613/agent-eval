@@ -1009,7 +1009,7 @@ onBeforeUnmount(() => {
                 {{ formatDateTime(item.created_at) }}
               </td>
               <td class="td whitespace-nowrap text-right" @click.stop>
-                <RowActions :items="taskRowActions(item)" />
+                <RowActions :items="taskRowActions(item)" :inline-keys="['copy']" />
               </td>
             </tr>
           </tbody>

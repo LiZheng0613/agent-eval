@@ -81,6 +81,32 @@ describe('RowActions 列表行内操作栏', () => {
     expect(callbacks[3]).toHaveBeenCalledTimes(1)
   })
 
+  it('inlineKeys 指定时只保留该动作行内展示，其余全部收纳进「更多」', async () => {
+    const callbacks = [vi.fn(), vi.fn(), vi.fn()]
+    const items: RowActionItem[] = [
+      { key: 'run_now', label: '立即执行', tone: 'primary', onSelect: callbacks[0] },
+      { key: 'copy', label: '复制', onSelect: callbacks[1] },
+      { key: 'delete', label: '删除', danger: true, onSelect: callbacks[2] },
+    ]
+    // 3 项时默认会全部平铺；显式 inlineKeys 后应强制「复制」行内 + 其余进「更多」。
+    const wrapper = mountActions(items, { inlineKeys: ['copy'] })
+    const buttons = wrapper.findAll('button')
+
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0].text()).toBe('复制')
+    expect(buttons[1].attributes('aria-haspopup')).toBe('menu')
+    expect(buttons[1].text()).toContain('更多')
+
+    await buttons[1].trigger('click')
+    const menu = document.body.querySelector('[role="menu"]')
+    expect(menu).not.toBeNull()
+    const menuItems = menu!.querySelectorAll('[role="menuitem"]')
+    expect(Array.from(menuItems).map((item) => item.textContent?.trim())).toEqual([
+      '立即执行',
+      '删除',
+    ])
+  })
+
   it('禁用按钮不会触发回调且点击不向外冒泡', async () => {
     const onParentClick = vi.fn()
     const onDisabledClick = vi.fn()

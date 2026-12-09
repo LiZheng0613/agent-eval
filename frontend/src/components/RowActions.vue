@@ -11,6 +11,11 @@ const props = withDefaults(
   defineProps<{
     items: RowActionItem[]
     maxSlots?: number
+    /**
+     * 固定行内展示的动作 key（按 items 原顺序）。设置后 `maxSlots` 不再生效，
+     * 未列出的动作全部收进「更多」，用于「只保留主按钮 + 更多」的列表行。
+     */
+    inlineKeys?: string[]
     moreLabel?: string
     size?: 'xs' | 'sm'
     align?: 'left' | 'right'
@@ -25,14 +30,25 @@ const props = withDefaults(
   },
 )
 
+const inlineKeySet = computed(() => (props.inlineKeys ? new Set(props.inlineKeys) : null))
+
 const inlineItems = computed(() => {
+  const keys = inlineKeySet.value
+  if (keys) return props.items.filter((item) => keys.has(item.key))
   if (props.items.length <= props.maxSlots) return props.items
   return props.items.slice(0, Math.max(0, props.maxSlots - 1))
 })
 
 const overflowItems = computed<ActionMenuItem[]>(() => {
-  if (props.items.length <= props.maxSlots) return []
-  const rest = props.items.slice(Math.max(0, props.maxSlots - 1))
+  const keys = inlineKeySet.value
+  let rest: RowActionItem[]
+  if (keys) {
+    rest = props.items.filter((item) => !keys.has(item.key))
+  } else if (props.items.length <= props.maxSlots) {
+    rest = []
+  } else {
+    rest = props.items.slice(Math.max(0, props.maxSlots - 1))
+  }
   // 首项若带分组分割线，升级为菜单首项时去掉顶部多余横线
   return rest.map((item, index) =>
     index === 0 && item.dividerBefore ? { ...item, dividerBefore: false } : item,

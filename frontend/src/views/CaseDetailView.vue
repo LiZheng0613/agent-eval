@@ -707,9 +707,17 @@ function openWorkbench(): void {
   void router.push({ name: 'case-debug', params: { id: String(item.value.id) } })
 }
 
+const DETAIL_PANEL_ACTIONS = ['review', 'freeze'] as const
+type DetailPanelAction = (typeof DETAIL_PANEL_ACTIONS)[number]
+
+/**
+ * 列表行「更多」通过 `?action=` 跳转到本页并直接打开对应面板，
+ * 保证列表与详情页的低频动作入口一致。
+ */
 function applyRouteAction(): void {
-  const action = route.query.action
-  if (action !== 'review' && action !== 'freeze') return
+  const raw = route.query.action
+  const action = typeof raw === 'string' ? raw : ''
+  if (!DETAIL_PANEL_ACTIONS.includes(action as DetailPanelAction)) return
   if (!item.value) return
   const nextQuery = { ...route.query }
   delete nextQuery.action

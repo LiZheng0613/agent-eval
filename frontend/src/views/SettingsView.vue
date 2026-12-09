@@ -66,7 +66,9 @@ import {
 } from '../utils/format'
 import { useToastStore } from '../stores/toast'
 import { useAuthStore } from '../stores/auth'
-import { fetchAllPages } from '../utils/pagination'
+import { fetchAllPages, readPageSize, savePageSize } from '../utils/pagination'
+import PaginationBar from '../components/PaginationBar.vue'
+import { useClientPaging } from '../composables/useClientPaging'
 import SelectButton from '../components/SelectButton.vue'
 import { usePermissions } from '../composables/usePermissions'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -102,9 +104,9 @@ function permittedTabKeys(): TabKey[] {
 
 const availableTabs = computed<Array<{ key: TabKey; label: string }>>(() =>
   permittedTabKeys().map((key) => {
-    if (key === 'environments') return { key, label: `执行环境（${environments.value.length}）` }
-    if (key === 'models') return { key, label: `模型注册（${models.value.length}）` }
-    if (key === 'telemetry') return { key, label: `外部底座（${telemetryProviders.value.length}）` }
+    if (key === 'environments') return { key, label: `执行环境（${envTotal.value}）` }
+    if (key === 'models') return { key, label: `模型注册（${modelTotal.value}）` }
+    if (key === 'telemetry') return { key, label: `外部底座（${telemetryProviderTotal.value}）` }
     return { key, label: '数据治理' }
   }),
 )
@@ -132,9 +134,16 @@ const environments = ref<Environment[]>([])
 const pendingEnvIds = ref<Record<number, boolean>>({})
 const pendingModelIds = ref<Record<number, boolean>>({})
 const telemetryProviders = ref<TelemetryProvider[]>([])
+/** 底座全量列表仅用于环境表单下拉与页签计数；面板自身是分页列表。 */
+const telemetryProviderTotal = ref(0)
 const envLoading = ref(false)
 const envVisibility = ref<'ALL' | 'SHARED' | 'PERSONAL'>('ALL')
 const includeArchived = ref(false)
+/** 执行环境列表服务端分页（与任务 / 用户列表一致的每页条数记忆与分页条）。 */
+const ENV_PAGE_SIZE_OPTIONS = [20, 50, 100]
+const envPage = ref(1)
+const envPageSize = ref(readPageSize('settings.environments.pageSize', 20, ENV_PAGE_SIZE_OPTIONS))
+const envTotal = ref(0)
 const envSaving = ref(false)
 const envCreating = ref(false)
 const envModalOpen = ref(false)
@@ -340,8 +349,10 @@ async function loadTelemetryProviders(): Promise<void> {
   try {
     const page = await api.telemetryProviders.list({ page_size: 200 })
     telemetryProviders.value = page.items
+    telemetryProviderTotal.value = page.total
   } catch {
     telemetryProviders.value = []
+    telemetryProviderTotal.value = 0
   }
 }
 
@@ -386,11 +397,18 @@ async function loadEnvironments(): Promise<boolean> {
   envLoading.value = true
   try {
     const page = await api.environments.list({
-      page_size: 200,
+      page: envPage.value,
+      page_size: envPageSize.value,
       visibility: envVisibility.value,
       include_archived: includeArchived.value,
     })
     environments.value = page.items
+    envTotal.value = page.total
+    // 删除 / 归档后当前页可能越界，回退到最后一页再取一次。
+    if (page.items.length === 0 && envPage.value > 1) {
+      envPage.value -= 1
+      return await loadEnvironments()
+    }
     await loadPendingEnvMap()
     return true
   } catch (exc) {
@@ -399,6 +417,26 @@ async function loadEnvironments(): Promise<boolean> {
   } finally {
     envLoading.value = false
   }
+}
+
+function onEnvFilterChange(): void {
+  envPage.value = 1
+  void loadEnvironments()
+}
+
+function goEnvPage(next: number): void {
+  const pageCount = Math.max(1, Math.ceil(envTotal.value / envPageSize.value))
+  if (next < 1 || next > pageCount || next === envPage.value) return
+  envPage.value = next
+  void loadEnvironments()
+}
+
+function changeEnvPageSize(size: number): void {
+  if (size === envPageSize.value) return
+  envPageSize.value = size
+  savePageSize('settings.environments.pageSize', size)
+  envPage.value = 1
+  void loadEnvironments()
 }
 
 async function healthCheckEnv(item: Environment): Promise<void> {
@@ -585,20 +623,30 @@ const cloneCode = ref('')
 const cloneName = ref('')
 const cloneBaseUrl = ref('')
 const syncTargetEnvId = ref<number | null>(null)
+/** 同步目标下拉需要全量环境；列表本身已分页，这里单独按页大小上限拉取一次。 */
+const syncEnvOptions = ref<Environment[]>([])
 const templateBusy = ref(false)
 
 async function openDomainTemplates(
   mode: TemplateMode = 'clone',
   targetEnvId?: number,
 ): Promise<void> {
-  templateMode.value = mode === 'sync' && !environments.value.length ? 'clone' : mode
-  selectedTemplateId.value = null
-  cloneCode.value = ''
-  cloneName.value = ''
-  cloneBaseUrl.value = ''
-  syncTargetEnvId.value = targetEnvId ?? environments.value[0]?.id ?? null
   try {
-    domainTemplates.value = await onboardingApi.environments.domainTemplates()
+    const [templates, allEnvs] = await Promise.all([
+      onboardingApi.environments.domainTemplates(),
+      api.environments
+        .list({ page_size: 200, visibility: 'ALL', include_archived: false })
+        .catch(() => null),
+    ])
+    domainTemplates.value = templates
+    syncEnvOptions.value = allEnvs?.items ?? environments.value
+    templateMode.value =
+      mode === 'sync' && !syncEnvOptions.value.length ? 'clone' : mode
+    selectedTemplateId.value = null
+    cloneCode.value = ''
+    cloneName.value = ''
+    cloneBaseUrl.value = ''
+    syncTargetEnvId.value = targetEnvId ?? syncEnvOptions.value[0]?.id ?? null
     templateModalOpen.value = true
   } catch (exc) {
     toast.error(errorMessage(exc, '加载对端模板失败'))
@@ -839,6 +887,8 @@ async function submitEnv(): Promise<void> {
     }
     copyingEnv.value = null
     envModalOpen.value = false
+    // 新建环境后回到第一页，确保新记录可见（编辑保存则停留在当前页）。
+    if (!editingEnv.value) envPage.value = 1
     await loadEnvironments()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -1199,6 +1249,11 @@ async function submitVariables(): Promise<void> {
 // ------------------------------------------------------------------ 模型
 const models = ref<ModelConfig[]>([])
 const modelLoading = ref(false)
+/** 模型注册列表服务端分页。 */
+const MODEL_PAGE_SIZE_OPTIONS = [20, 50, 100]
+const modelPage = ref(1)
+const modelPageSize = ref(readPageSize('settings.models.pageSize', 20, MODEL_PAGE_SIZE_OPTIONS))
+const modelTotal = ref(0)
 const modelSaving = ref(false)
 const modelModalOpen = ref(false)
 const editingModel = ref<ModelConfig | null>(null)
@@ -1549,8 +1604,17 @@ async function loadModels(): Promise<boolean> {
   if (!canInProject('model:read')) return true
   modelLoading.value = true
   try {
-    const page = await api.models.list({ page_size: 200 })
+    const page = await api.models.list({
+      page: modelPage.value,
+      page_size: modelPageSize.value,
+    })
     models.value = page.items
+    modelTotal.value = page.total
+    // 删除 / 下线后当前页可能越界，回退到最后一页再取一次。
+    if (page.items.length === 0 && modelPage.value > 1) {
+      modelPage.value -= 1
+      return await loadModels()
+    }
     await loadPendingModelMap()
     return true
   } catch (exc) {
@@ -1559,6 +1623,21 @@ async function loadModels(): Promise<boolean> {
   } finally {
     modelLoading.value = false
   }
+}
+
+function goModelPage(next: number): void {
+  const pageCount = Math.max(1, Math.ceil(modelTotal.value / modelPageSize.value))
+  if (next < 1 || next > pageCount || next === modelPage.value) return
+  modelPage.value = next
+  void loadModels()
+}
+
+function changeModelPageSize(size: number): void {
+  if (size === modelPageSize.value) return
+  modelPageSize.value = size
+  savePageSize('settings.models.pageSize', size)
+  modelPage.value = 1
+  void loadModels()
 }
 
 // ------------------------------------------------------------------ 数据治理
@@ -1570,13 +1649,29 @@ const maintenanceLoading = ref(false)
 const previewCleanupLoading = ref(false)
 const cleanupRunning = ref(false)
 
+/** 清理运行记录接口只返回最近 N 条列表，前端切片分页。 */
+const {
+  items: maintenanceRunRows,
+  page: maintenanceRunPage,
+  pageSize: maintenanceRunPageSize,
+  total: maintenanceRunTotal,
+  pageSizeOptions: maintenanceRunPageSizeOptions,
+  goPage: goMaintenanceRunPage,
+  changePageSize: changeMaintenanceRunPageSize,
+} = useClientPaging(() => maintenanceRuns.value, {
+  storageKey: 'settings.maintenanceRuns.pageSize',
+  defaultSize: 10,
+  pageSizeOptions: [10, 20, 50],
+})
+
 async function loadMaintenance(): Promise<boolean> {
   if (!canInProject('maintenance:read')) return true
   maintenanceLoading.value = true
   try {
     const [policy, runs] = await Promise.all([
       api.maintenance.retention(),
-      api.maintenance.runs(20),
+      // 后端 limit 上限 100；取满后再由分页条切片。
+      api.maintenance.runs(100),
     ])
     retentionPolicy.value = policy
     maintenanceRuns.value = runs
@@ -1629,6 +1724,8 @@ async function executeCleanup(dryRun: boolean): Promise<void> {
     } else {
       toast.success(dryRun ? '预演清理完成（未删除数据）' : '数据清理已完成')
     }
+    // 新提交的运行记录排在最前，回到第一页便于用户直接看到。
+    maintenanceRunPage.value = 1
     await loadMaintenance()
     if (submittedId && (initialStatus === 'PENDING' || initialStatus === 'RUNNING')) {
       for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -1887,6 +1984,8 @@ async function submitModel(): Promise<void> {
       toast.success(`模型 ${created.code} 已注册`)
     }
     modelModalOpen.value = false
+    // 新建模型后回到第一页，确保新记录可见（编辑保存则停留在当前页）。
+    if (!editingModel.value) modelPage.value = 1
     await loadModels()
   } catch (exc) {
     toast.error(errorMessage(exc))
@@ -2007,7 +2106,7 @@ onMounted(() => {
           <select
             v-model="envVisibility"
             class="input !h-8 !w-32 !py-1 text-xs"
-            @change="loadEnvironments"
+            @change="onEnvFilterChange"
           >
             <SelectButton />
             <option value="ALL">全部</option>
@@ -2016,7 +2115,7 @@ onMounted(() => {
           </select>
         </label>
         <label class="flex shrink-0 items-center gap-2 whitespace-nowrap">
-          <input v-model="includeArchived" type="checkbox" @change="loadEnvironments" />
+          <input v-model="includeArchived" type="checkbox" @change="onEnvFilterChange" />
           显示已归档
         </label>
       </div>
@@ -2133,6 +2232,16 @@ onMounted(() => {
           </button>
         </EmptyState>
       </div>
+      <PaginationBar
+        :total="envTotal"
+        :page="envPage"
+        :page-size="envPageSize"
+        :page-size-options="ENV_PAGE_SIZE_OPTIONS"
+        :loading="envLoading"
+        unit="个环境"
+        @update:page="goEnvPage"
+        @update:page-size="changeEnvPageSize"
+      />
     </section>
 
     <!-- ---------------------------------------------------------- 模型 -->
@@ -2252,6 +2361,16 @@ onMounted(() => {
           </button>
         </EmptyState>
       </div>
+      <PaginationBar
+        :total="modelTotal"
+        :page="modelPage"
+        :page-size="modelPageSize"
+        :page-size-options="MODEL_PAGE_SIZE_OPTIONS"
+        :loading="modelLoading"
+        unit="个模型"
+        @update:page="goModelPage"
+        @update:page-size="changeModelPageSize"
+      />
     </section>
 
     <!-- ---------------------------------------------------------- 外部运行底座 -->
@@ -2373,7 +2492,7 @@ onMounted(() => {
       <div class="card overflow-hidden">
         <div class="border-b border-line px-4 py-2.5 flex items-center justify-between">
           <h3 class="text-xs font-semibold text-slate-700">最近清理运行记录</h3>
-          <span class="text-[11px] text-slate-500">共 {{ maintenanceRuns.length }} 条</span>
+          <span class="text-[11px] text-slate-500">共 {{ maintenanceRunTotal }} 条</span>
         </div>
         <div class="overflow-x-auto">
           <table class="table-shell">
@@ -2389,7 +2508,7 @@ onMounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="run in maintenanceRuns" :key="run.id">
+              <tr v-for="run in maintenanceRunRows" :key="run.id">
                 <td class="td font-mono text-xs text-slate-700">#{{ run.id }}</td>
                 <td class="td text-xs text-slate-600">{{ triggerTypeLabel(run.trigger_type) }}</td>
                 <td class="td text-xs">
@@ -2425,6 +2544,16 @@ onMounted(() => {
             description="点击上方「预演清理」或「执行清理」后将在此展示运行历史。"
           />
         </div>
+        <PaginationBar
+          :total="maintenanceRunTotal"
+          :page="maintenanceRunPage"
+          :page-size="maintenanceRunPageSize"
+          :page-size-options="maintenanceRunPageSizeOptions"
+          :loading="maintenanceLoading"
+          unit="条运行记录"
+          @update:page="goMaintenanceRunPage"
+          @update:page-size="changeMaintenanceRunPageSize"
+        />
       </div>
     </section>
 
@@ -3550,8 +3679,8 @@ onMounted(() => {
             type="button"
             class="tab-btn"
             :class="templateMode === 'sync' ? 'tab-btn-active' : ''"
-            :disabled="!environments.length"
-            :title="environments.length ? '' : '当前阶段暂无可同步的执行环境'"
+            :disabled="!syncEnvOptions.length"
+            :title="syncEnvOptions.length ? '' : '当前阶段暂无可同步的执行环境'"
             @click="templateMode = 'sync'"
           >
             同步到现有环境
@@ -3591,7 +3720,7 @@ onMounted(() => {
         <label class="label">要同步的本阶段环境</label>
         <select v-model="syncTargetEnvId" class="input">
           <SelectButton />
-          <option v-for="env in environments" :key="env.id" :value="env.id">{{ env.name }}（{{ env.code }}）</option>
+          <option v-for="env in syncEnvOptions" :key="env.id" :value="env.id">{{ env.name }}（{{ env.code }}）</option>
         </select>
       </div>
     </div>

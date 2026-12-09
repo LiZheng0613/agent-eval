@@ -221,7 +221,14 @@ const SYSTEM_COLUMNS: CaseColumnDescriptor[] = [
 ]
 
 const SYSTEM_FILTERS: CaseFilterDescriptor[] = [
-  { key: 'keyword', label: '关键词搜索', control: 'text', placeholder: '搜索编号、名称或负责人…' },
+  {
+    key: 'keyword',
+    label: '关键词搜索',
+    control: 'text',
+    // 与后端 /cases?keyword 的匹配口径一致：编号 / 名称 / 描述 / 负责人 / 标签，
+    // 多个关键词用分号（; 或 ；）分隔，命中任意一个即视为匹配。
+    placeholder: '搜索编号 / 名称 / 描述 / 负责人 / 标签，多个关键词用分号分隔',
+  },
   {
     key: 'exec_env_id',
     label: '执行环境口径',
@@ -328,7 +335,8 @@ export function defaultWorkbenchConfig(): CaseWorkbenchConfig {
     sortBy: 'updated_at',
     sortDir: 'desc',
     explorer: { visible: false, facetField: 'case_tier', showTags: true },
-    searchFields: ['keyword', 'owner'],
+    // 系统默认视图只露出一个关键词搜索框；其余条件仍可通过视图设置按需添加。
+    searchFields: ['keyword'],
     presetRules: [],
     columns: SYSTEM_COLUMNS.map((column) => ({
       key: column.key,

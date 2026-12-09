@@ -462,7 +462,9 @@ const visibleNavGroups = computed(() =>
 )
 
 const isGlobalPage = computed(() =>
-  ['approvals-global', 'domains-home', 'personal-center', 'onboarding-home'].includes(
+  // 审批中心与 Prompt 资产等业务页保持同一套顶栏面包屑（Agent · 阶段 / 页面标题），
+  // 不再用「返回工作台」胶囊替换；仍保留真正的全局页（项目总览 / 个人中心 / 引导页）。
+  ['domains-home', 'personal-center', 'onboarding-home'].includes(
     String(route.name ?? ''),
   ),
 )

@@ -8,11 +8,24 @@ import SelectButton from './SelectButton.vue'
  *
  * 原生 <input type="datetime-local"> 的日历弹层由浏览器绘制，无法跟随项目设计；
  * 这里用与 .input / .card 一致的样式实现「月历 + 时刻」面板。
+ * `mode="date"` 时只选日期（YYYY-MM-DD），供审计筛选等只需要日期的场景复用同一套视觉。
  */
-const props = defineProps<{
-  modelValue: string
-  disabled?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    modelValue: string
+    disabled?: boolean
+    mode?: 'datetime' | 'date'
+    /** 搜索栏等紧凑场景使用更矮的触发器。 */
+    compact?: boolean
+    placeholder?: string
+  }>(),
+  {
+    disabled: false,
+    mode: 'datetime',
+    compact: false,
+    placeholder: '',
+  },
+)
 
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>()
 
@@ -35,18 +48,35 @@ function pad(value: number): string {
 
 const current = computed<Date | null>(() => {
   if (!props.modelValue) return null
+  // 纯日期值按本地年月日解析，避免 `new Date('YYYY-MM-DD')` 走 UTC 导致跨时区偏移一天。
+  if (props.mode === 'date') {
+    const matched = /^(\d{4})-(\d{2})-(\d{2})$/.exec(props.modelValue)
+    if (matched) {
+      const date = new Date(Number(matched[1]), Number(matched[2]) - 1, Number(matched[3]))
+      return Number.isNaN(date.getTime()) ? null : date
+    }
+  }
   const date = new Date(props.modelValue)
   return Number.isNaN(date.getTime()) ? null : date
 })
 
 const label = computed(() => {
   const date = current.value
-  if (!date) return '选择时间'
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (!date) {
+    if (props.placeholder) return props.placeholder
+    return props.mode === 'date' ? '选择日期' : '选择时间'
+  }
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return props.mode === 'date'
+    ? day
+    : `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 })
 
 /** 面板内以选中值（无值时以「一小时后」）作为初始视图与默认时刻。 */
-const draft = computed<Date>(() => current.value ?? new Date(Date.now() + 60 * 60 * 1000))
+const draft = computed<Date>(() => {
+  if (current.value) return current.value
+  return props.mode === 'date' ? new Date() : new Date(Date.now() + 60 * 60 * 1000)
+})
 
 const selectedKey = computed(() => {
   const date = current.value
@@ -63,6 +93,8 @@ const days = computed(() => {
   const offset = (first.getDay() + 6) % 7
   const startOfToday = new Date()
   startOfToday.setHours(0, 0, 0, 0)
+  // 仅「按时间排期」场景禁用过去日期；审计等纯日期筛选必须能回看历史。
+  const limitPast = props.mode === 'datetime'
   const cells: Array<{
     key: string
     day: number
@@ -80,7 +112,7 @@ const days = computed(() => {
       year: date.getFullYear(),
       month: date.getMonth(),
       inMonth: date.getMonth() === viewMonth.value,
-      past: date.getTime() < startOfToday.getTime(),
+      past: limitPast && date.getTime() < startOfToday.getTime(),
       time: date.getTime(),
     })
   }
@@ -88,18 +120,23 @@ const days = computed(() => {
 })
 
 function emitValue(date: Date): void {
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
   emit(
     'update:modelValue',
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`,
+    props.mode === 'date' ? day : `${day}T${pad(date.getHours())}:${pad(date.getMinutes())}`,
   )
 }
 
 function selectDay(year: number, month: number, day: number): void {
   const base = draft.value
-  const next = new Date(year, month, day, base.getHours(), base.getMinutes())
+  const next =
+    props.mode === 'date'
+      ? new Date(year, month, day)
+      : new Date(year, month, day, base.getHours(), base.getMinutes())
   emitValue(next)
   viewYear.value = year
   viewMonth.value = month
+  if (props.mode === 'date') close()
 }
 
 function selectHour(value: string): void {
@@ -186,7 +223,10 @@ onBeforeUnmount(() => {
       ref="triggerRef"
       type="button"
       class="input flex items-center justify-between gap-2 text-left tabular-nums"
-      :class="{ 'border-brand ring-2 ring-brand/15': open }"
+      :class="[
+        compact ? '!h-8 !py-1 text-xs' : '',
+        open ? 'border-brand ring-2 ring-brand/15' : '',
+      ]"
       :disabled="disabled"
       :aria-expanded="open"
       aria-haspopup="dialog"
@@ -216,7 +256,7 @@ onBeforeUnmount(() => {
         class="absolute left-0 z-30 w-[272px] rounded-xl border border-line bg-white p-3 shadow-[0_1px_2px_rgba(17,24,39,0.04),0_18px_40px_-20px_rgba(17,24,39,0.28)]"
         :class="dropUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'"
         role="dialog"
-        aria-label="选择执行时间"
+        :aria-label="mode === 'date' ? '选择日期' : '选择执行时间'"
       >
         <div class="mb-2 flex items-center justify-between">
           <button
@@ -274,7 +314,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="mt-2.5 flex items-center gap-1.5 border-t border-line-soft pt-2.5">
+        <div v-if="mode !== 'date'" class="mt-2.5 flex items-center gap-1.5 border-t border-line-soft pt-2.5">
           <span class="text-[11px] text-slate-500">时间</span>
           <select
             class="input w-[74px] px-2 py-1 text-xs tabular-nums"

@@ -11,6 +11,7 @@ import type { RowActionItem } from '../../components/RowActions.vue'
 import BaseModal from '../../components/BaseModal.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import PageHeader from '../../components/PageHeader.vue'
+import PaginationBar from '../../components/PaginationBar.vue'
 import ScheduleField from '../../components/ScheduleField.vue'
 import SelectButton from '../../components/SelectButton.vue'
 import TestCaseDrawer from '../components/TestCaseDrawer.vue'
@@ -81,9 +82,7 @@ const canPull = computed(() => canInProject('case_flow:pull') || workspace.can('
 const canSubmitPromotion = computed(
   () => canInProject('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
 )
-const canMarkGolden = computed(
-  () => canInProject('case:tier_golden') || workspace.can('case:tier_golden'),
-)
+const canDeleteCase = computed(() => canInProject('case:delete') || workspace.can('case:delete'))
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
 const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
 
@@ -548,20 +547,47 @@ async function removeCustomField(id: number): Promise<void> {
 // ------------------------------------------------------------------ //
 const drawerOpenCase = ref(false)
 const copySource = ref<TestCase | null>(null)
+const editTarget = ref<TestCase | null>(null)
 
 function openCreate(): void {
+  editTarget.value = null
   copySource.value = null
   drawerOpenCase.value = true
 }
 
 function openCopy(item: TestCase): void {
+  editTarget.value = null
   copySource.value = item
   drawerOpenCase.value = true
 }
 
+function openEdit(item: TestCase): void {
+  copySource.value = null
+  editTarget.value = item
+  drawerOpenCase.value = true
+}
+
+watch(drawerOpenCase, (open) => {
+  if (open) return
+  copySource.value = null
+  editTarget.value = null
+})
+
 async function submitCase(payload: CasePayload): Promise<void> {
   saving.value = true
   try {
+    const target = editTarget.value
+    if (target) {
+      // 编辑模式：编号与用例类型创建后不可改，避免与后端唯一约束 / 结构校验冲突。
+      const body: Partial<CasePayload> = { ...payload }
+      body.code = undefined
+      body.case_type = undefined
+      const updated = await api.cases.update(target.id, body)
+      toast.success(`用例 ${updated.code} 已更新至 v${updated.current_version}`)
+      drawerOpenCase.value = false
+      await Promise.all([loadCases(), loadFacets()])
+      return
+    }
     const created = await api.cases.create(payload)
     toast.success(`用例 ${created.code} 已创建`)
     drawerOpenCase.value = false
@@ -598,18 +624,6 @@ async function loadPendingMap(items: TestCase[]): Promise<void> {
   } catch {
     // 在途状态获取失败不阻断列表展示
   }
-}
-
-function openFlowApproval(flow: ApprovalPendingMapItem): void {
-  const isMine = !!auth.user?.username && flow.requested_by_name === auth.user.username
-  void router.push({
-    path: '/approvals',
-    query: {
-      category: 'CASE',
-      box: isMine || flow.status !== 'PENDING' ? 'outgoing' : 'incoming',
-      id: String(flow.id),
-    },
-  })
 }
 
 async function loadUpstreamUpdates(): Promise<void> {
@@ -657,17 +671,6 @@ async function ignoreUpstreamVersion(): Promise<void> {
     toast.success('已忽略该上游版本，本地调测稿保持不变')
     diffOpen.value = false
     await loadUpstreamUpdates()
-  } catch (exc) {
-    toast.error(errorMessage(exc))
-  }
-}
-
-async function toggleGolden(item: TestCase): Promise<void> {
-  const target = item.case_tier === 'QA_GOLDEN' ? 'QA_BASELINE' : 'QA_GOLDEN'
-  try {
-    await api.cases.setTier(item.id, target)
-    toast.success(target === 'QA_GOLDEN' ? '已标记为黄金集' : '已恢复为基准集')
-    await loadCases()
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -774,7 +777,7 @@ async function copyFromFlowResult(res: CaseFlowSubmitResult): Promise<void> {
 
 function caseRowActions(item: TestCase): RowActionItem[] {
   const items: RowActionItem[] = []
-  const flow = pendingMap.value[item.id]
+  // 行内只保留「调试」主按钮，「更多」仅保留编辑 / 复制 / 删除三项。
   if (canDebugCase.value) {
     const running = debugStore.isRunning(item.id)
     items.push({
@@ -785,49 +788,41 @@ function caseRowActions(item: TestCase): RowActionItem[] {
       onSelect: () => debugCase(item),
     })
   }
+  if (canUpdateCase.value) {
+    items.push({ key: 'edit', label: '编辑', onSelect: () => openEdit(item) })
+  }
   if (canCreateCase.value) {
     items.push({ key: 'copy', label: '复制', onSelect: () => openCopy(item) })
   }
-  if (isQaProject.value && canMarkGolden.value) {
+  if (canDeleteCase.value) {
     items.push({
-      key: 'golden',
-      label: item.case_tier === 'QA_GOLDEN' ? '取消黄金集' : '设为黄金集',
-      onSelect: () => void toggleGolden(item),
-    })
-  }
-  if (isDevProject.value && canPull.value && item.upstream_case_id) {
-    items.push({
-      key: 'upstream_diff',
-      label: '对比 QA 变更',
-      onSelect: () => void openUpstreamDiff(item),
-    })
-  }
-  if (flow) {
-    items.push({
-      key: 'view_flow',
-      label: flow.status === 'PENDING' ? '查看流转单' : '查看退回/漂移单',
-      disabled: flow.can_open === false,
-      title: flow.can_open === false ? `由 ${flow.requested_by_name ?? '团队成员'} 发起审批中` : flow.title,
-      onSelect: () => openFlowApproval(flow),
-    })
-  }
-  if (isDevProject.value && canSubmitPromotion.value) {
-    items.push({
-      key: 'promotion',
-      label: '提交到 QA',
-      disabled: Boolean(flow) || !isFlowStatusEligible('DEV_TO_QA', item.status),
-      onSelect: () => openFlowModal('DEV_TO_QA', item),
-    })
-  }
-  if (isQaProject.value && canSubmitPromotion.value) {
-    items.push({
-      key: 'transfer_to_dev',
-      label: '下发到 DEV',
-      disabled: Boolean(flow) || !isFlowStatusEligible('QA_TO_DEV', item.status),
-      onSelect: () => openFlowModal('QA_TO_DEV', item),
+      key: 'delete',
+      label: '删除',
+      danger: true,
+      dividerBefore: true,
+      onSelect: () => void deleteCaseRow(item),
     })
   }
   return items
+}
+
+async function deleteCaseRow(item: TestCase): Promise<void> {
+  const ok = await confirm({
+    title: '删除用例',
+    message: `确定删除用例 ${item.code} 吗？`,
+    detail: '删除为软删除，历史执行记录会保留。',
+    confirmText: '删除',
+    icon: 'trash',
+  })
+  if (!ok) return
+  try {
+    const result = await api.cases.remove(item.id)
+    toast.success(result.message)
+    if (selectedIds.value.includes(item.id)) clearSelection()
+    await loadCases()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
 }
 
 const flowMenuItems = computed<ActionMenuItem[]>(() => {
@@ -1428,12 +1423,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (keywordTimer !== null) clearTimeout(keywordTimer)
 })
-
-const caseTypeCount = computed(() => ({
-  single: cases.value.filter((item) => item.case_type === 'SINGLE').length,
-  static: cases.value.filter((item) => item.case_type === 'STATIC_MULTI').length,
-  dynamic: cases.value.filter((item) => item.case_type === 'DYNAMIC_MULTI').length,
-}))
 </script>
 
 <template>
@@ -1594,7 +1583,7 @@ const caseTypeCount = computed(() => ({
               @filter-tag="filterByTag"
             >
               <template #row-actions="{ item }">
-                <RowActions :items="caseRowActions(item)" />
+                <RowActions :items="caseRowActions(item)" :inline-keys="['debug']" />
               </template>
             </CaseDataTable>
             <CaseCardWall
@@ -1613,25 +1602,17 @@ const caseTypeCount = computed(() => ({
               @open="openDetail"
             />
           </div>
-          <div class="case-content-card__foot">
-            <span>
-              共匹配 {{ total }} 条用例（当前页 {{ cases.length }} 条：单轮 {{ caseTypeCount.single }} · 静态
-              {{ caseTypeCount.static }} · 动态 {{ caseTypeCount.dynamic }}）
-            </span>
-            <div class="case-pager">
-              <select :value="pageSize" class="input case-slim-select" @change="changePageSize(Number(($event.target as HTMLSelectElement).value))">
-                <SelectButton />
-                <option v-for="size in PAGE_SIZE_OPTIONS" :key="size" :value="size">每页 {{ size }} 条</option>
-              </select>
-              <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" :disabled="page <= 1 || loading" @click="goPage(page - 1)">
-                上一页
-              </button>
-              <span>第 {{ page }} / {{ pageCount }} 页</span>
-              <button type="button" class="case-toolbar-btn case-toolbar-btn--xs" :disabled="page >= pageCount || loading" @click="goPage(page + 1)">
-                下一页
-              </button>
-            </div>
-          </div>
+          <PaginationBar
+            class="shrink-0"
+            :total="total"
+            :page="page"
+            :page-size="pageSize"
+            :page-size-options="PAGE_SIZE_OPTIONS"
+            :loading="loading"
+            unit="条用例"
+            @update:page="goPage"
+            @update:page-size="changePageSize"
+          />
         </div>
       </section>
     </div>
@@ -1902,7 +1883,7 @@ const caseTypeCount = computed(() => ({
 
     <TestCaseDrawer
       v-model="drawerOpenCase"
-      :case-data="null"
+      :case-data="editTarget"
       :copy-from="copySource"
       :environments="environments"
       :templates="templates"
