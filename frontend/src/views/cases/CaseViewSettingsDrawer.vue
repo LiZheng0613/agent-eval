@@ -281,7 +281,9 @@ function discard(): void {
 }
 
 function setAsDefault(): void {
-  if (props.dirty || props.activeViewId === null || isCreatingNew.value) {
+  // 勾选了具体视图（或正在改草稿）时，保存/设为默认该视图；
+  // 停留在系统默认且无改动时，清空个人默认指针，让进入页面即使用系统预设。
+  if (isCreatingNew.value || props.dirty) {
     save(props.activeViewId === null || isCreatingNew.value, true)
     return
   }
@@ -328,8 +330,11 @@ function setAsDefault(): void {
                 class="case-view-picker-row__main"
                 @click="emit('select-system')"
               >
-                <span class="case-view-picker-row__name">默认视图（系统）</span>
-                <span class="case-view-picker-row__meta">表格 · 编号/名称/负责人等 · 关键词+负责人</span>
+                <span class="case-view-picker-row__name">
+                  默认视图（系统）
+                  <span v-if="defaultViewId === null" class="case-pill is-brand">默认</span>
+                </span>
+                <span class="case-view-picker-row__meta">表格 · 编号/名称/负责人等 · 关键词搜索（分号分隔多词）</span>
               </button>
             </div>
             <div
@@ -657,9 +662,11 @@ function setAsDefault(): void {
           <button
             type="button"
             class="case-toolbar-btn case-toolbar-btn--xs"
+            :disabled="activeViewId === null && !dirty && defaultViewId === null"
+            :title="activeViewId === null && !dirty && defaultViewId === null ? '当前已是系统默认视图' : ''"
             @click="setAsDefault"
           >
-            设为默认
+            {{ activeViewId === null && !dirty ? '恢复系统默认' : '设为默认' }}
           </button>
         </div>
         <div class="case-settings-foot__right">

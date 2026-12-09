@@ -86,8 +86,8 @@ erDiagram
     "layout": "TABLE",
     "density": "COMFORTABLE",
     "groupBy": "",
-    "sortBy": "updated_at",
-    "sortDir": "desc",
+    "sortBy": "code",
+    "sortDir": "asc",
     "explorer": {
       "visible": false,
       "facetField": "case_tier",

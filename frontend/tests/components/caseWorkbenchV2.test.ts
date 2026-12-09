@@ -100,8 +100,10 @@ describe('ARCH-010 v2 工作台 Store 三条铁律', () => {
       'priority',
       'exec_status',
       'pass_rate',
-      'updated_at',
     ])
+    // 系统默认按用例编号升序，便于按 CASE-XXXX 顺序浏览。
+    expect(store.effectiveConfig.sortBy).toBe('code')
+    expect(store.effectiveConfig.sortDir).toBe('asc')
     expect(store.draftDirty).toBe(false)
   })
 
@@ -318,7 +320,8 @@ describe('ARCH-010 v2 查询与字段清理口径', () => {
     expect(query.keyword).toBe('退款')
     expect(query.exec_status).toBe('FAIL')
     expect(query.custom_filters).toBe('{"business_line":"账单中心"}')
-    expect(query.sort_by).toBe('updated_at')
+    expect(query.sort_by).toBe('code')
+    expect(query.sort_dir).toBe('asc')
   })
 
   it('TestCaseDrawer 清空自定义字段时按 key 显式传 null', () => {

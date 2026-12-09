@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CaseFilterDescriptor, CaseRuntimeFilters } from '../../types'
 import SelectButton from '../../components/SelectButton.vue'
 
@@ -15,6 +16,22 @@ const emit = defineEmits<{
   (event: 'clear-runtime'): void
   (event: 'clear-tag'): void
 }>()
+
+// 多选扩展字段用紧凑下拉面板，避免原生 multiple select 撑成多行列表框。
+const openMulti = ref<string | null>(null)
+
+function toggleMulti(key: string): void {
+  openMulti.value = openMulti.value === key ? null : key
+}
+
+function onDocPointerDown(event: Event): void {
+  const target = event.target as Element | null
+  if (target && target.closest('.case-multi-select')) return
+  openMulti.value = null
+}
+
+onMounted(() => document.addEventListener('pointerdown', onDocPointerDown, true))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointerDown, true))
 
 function valueOf(key: string): string {
   if (key === 'keyword') return props.filters.keyword
@@ -45,12 +62,34 @@ function valuesOf(key: string): string[] {
   return value === null || value === undefined || value === '' ? [] : [String(value)]
 }
 
-function onMultiChange(key: string, event: Event): void {
-  const selected = Array.from(
-    (event.target as HTMLSelectElement).selectedOptions,
-    (option) => option.value,
-  ).filter((value) => value !== '')
-  emit('update-field', key, selected)
+function multiOptions(key: string) {
+  return (props.descriptors.find((item) => item.key === key)?.options ?? []).filter(
+    (option) => option.value !== '',
+  )
+}
+
+function multiSummary(key: string): string {
+  const selected = valuesOf(key)
+  const options = multiOptions(key)
+  if (!selected.length) {
+    return props.descriptors.find((item) => item.key === key)?.options?.[0]?.label ?? '全部'
+  }
+  if (selected.length === 1) {
+    return options.find((option) => option.value === selected[0])?.label ?? selected[0]
+  }
+  return `已选 ${selected.length} 项`
+}
+
+function toggleMultiValue(key: string, value: string): void {
+  const current = valuesOf(key)
+  const next = current.includes(value)
+    ? current.filter((item) => item !== value)
+    : [...current, value]
+  emit('update-field', key, next)
+}
+
+function clearMulti(key: string): void {
+  emit('update-field', key, [])
 }
 </script>
 
@@ -78,21 +117,53 @@ function onMultiChange(key: string, event: Event): void {
         :placeholder="descriptor.placeholder || `输入${descriptor.label}…`"
         @input="emit('update-field', descriptor.key, ($event.target as HTMLInputElement).value)"
       />
-      <select
-        v-else-if="descriptor.control === 'multi'"
-        multiple
-        class="input case-slim-select"
-        @change="onMultiChange(descriptor.key, $event)"
-      >
-        <option
-          v-for="option in descriptor.options ?? []"
-          :key="option.value"
-          :value="option.value"
-          :selected="valuesOf(descriptor.key).includes(option.value)"
+      <div v-else-if="descriptor.control === 'multi'" class="case-multi-select">
+        <button
+          type="button"
+          class="input case-multi-trigger"
+          :class="{ 'is-open': openMulti === descriptor.key }"
+          :aria-expanded="openMulti === descriptor.key"
+          aria-haspopup="listbox"
+          @click="toggleMulti(descriptor.key)"
         >
-          {{ option.label }}
-        </option>
-      </select>
+          <span class="case-multi-trigger__label">{{ multiSummary(descriptor.key) }}</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+        <div
+          v-if="openMulti === descriptor.key"
+          class="case-multi-panel"
+          role="listbox"
+          aria-multiselectable="true"
+        >
+          <button
+            v-for="option in multiOptions(descriptor.key)"
+            :key="option.value"
+            type="button"
+            class="case-multi-option"
+            :class="{ 'is-on': valuesOf(descriptor.key).includes(option.value) }"
+            role="option"
+            :aria-selected="valuesOf(descriptor.key).includes(option.value)"
+            @click="toggleMultiValue(descriptor.key, option.value)"
+          >
+            <span class="case-multi-box" :class="{ 'is-checked': valuesOf(descriptor.key).includes(option.value) }">
+              <svg v-if="valuesOf(descriptor.key).includes(option.value)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m5 12 4 4L19 6" />
+              </svg>
+            </span>
+            <span class="case-multi-option__label">{{ option.label }}</span>
+          </button>
+          <button
+            v-if="valuesOf(descriptor.key).length"
+            type="button"
+            class="case-multi-clear"
+            @click="clearMulti(descriptor.key)"
+          >
+            清空选择
+          </button>
+        </div>
+      </div>
       <select
         v-else
         class="input case-slim-select"

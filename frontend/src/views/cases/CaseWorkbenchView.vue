@@ -444,7 +444,7 @@ async function onSaveView(payload: {
 async function onSetDefault(viewId: number | null): Promise<void> {
   try {
     await workbench.setDefaultView(viewId)
-    toast.success(viewId ? '已设为默认视图' : '已清除默认视图')
+    toast.success(viewId ? '已设为默认视图' : '已恢复系统默认视图')
   } catch (exc) {
     toast.error(errorMessage(exc))
   }
@@ -955,8 +955,18 @@ async function confirmImport(): Promise<void> {
   }
 }
 
+/**
+ * 导出用例：有勾选行时只导出勾选项（含跨页全选结果），没有勾选时按当前筛选条件导出。
+ * 不再额外增加导出按钮或切换按钮文案，保持入口单一。
+ */
 async function exportCases(): Promise<void> {
   try {
+    if (selectedIds.value.length) {
+      const ids = [...selectedIds.value]
+      await api.cases.export({ ids })
+      toast.success(`已导出选中的 ${ids.length} 条用例（Excel）`)
+      return
+    }
     const query: Record<string, unknown> = {
       ...toCaseListQuery(effective.value, runtimeFilters, 1, pageSize.value),
     }

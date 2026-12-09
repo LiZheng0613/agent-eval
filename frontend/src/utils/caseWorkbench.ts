@@ -117,7 +117,7 @@ const SYSTEM_COLUMNS: CaseColumnDescriptor[] = [
     supportsColumn: true,
     system: true,
     width: 158,
-    defaultVisible: true,
+    defaultVisible: false,
     defaultPinned: false,
   },
   {
@@ -332,8 +332,9 @@ export function defaultWorkbenchConfig(): CaseWorkbenchConfig {
     layout: 'TABLE',
     density: 'COMFORTABLE',
     groupBy: '',
-    sortBy: 'updated_at',
-    sortDir: 'desc',
+    // 系统默认按用例编号升序，便于按 CASE-XXXX 顺序浏览资产。
+    sortBy: 'code',
+    sortDir: 'asc',
     explorer: { visible: false, facetField: 'case_tier', showTags: true },
     // 系统默认视图只露出一个关键词搜索框；其余条件仍可通过视图设置按需添加。
     searchFields: ['keyword'],
@@ -513,7 +514,13 @@ export function sanitizeWorkbenchConfig(
     density: DENSITIES.includes(density) ? density : base.density,
     groupBy: isAllowedGroupField(groupBy) ? groupBy : '',
     sortBy: SORT_FIELDS.includes(sortBy) ? sortBy : base.sortBy,
-    sortDir: text(input.sortDir) === 'asc' ? 'asc' : 'desc',
+    // 未显式给出方向时跟随系统默认（当前为用例编号升序），避免回退成 desc 与默认排序不一致。
+    sortDir:
+      text(input.sortDir) === 'asc'
+        ? 'asc'
+        : text(input.sortDir) === 'desc'
+          ? 'desc'
+          : base.sortDir,
     explorer: {
       visible: boolean(explorer.visible, base.explorer.visible),
       facetField: isAllowedFacetField(text(explorer.facetField).trim())
