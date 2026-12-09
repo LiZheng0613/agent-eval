@@ -220,10 +220,19 @@ class AccessHandler(ApprovalHandler):
         exists = await db.scalar(select(AgentDomain.id).where(AgentDomain.code == code))
         if exists is not None:
             raise ConflictError("业务域编码已存在")
-        stages = payload.get("stages") or ["DEV", "QA"]
-        stages = [str(item).upper() for item in stages if str(item).upper() in {"DEV", "QA"}]
-        if not stages:
-            raise ValidationError("stages 至少包含 DEV 或 QA")
+        raw_stages = payload.get("stages")
+        if raw_stages is None:
+            # API / MCP 未传 stages 时保持向后兼容：默认创建 DEV + QA 两个团队。
+            stages = ["DEV", "QA"]
+        else:
+            # UI 显式传空数组表示“一个团队都没选”，必须拒绝，不能静默补成两个团队。
+            stages = []
+            for item in raw_stages:
+                stage = str(item).upper()
+                if stage in {"DEV", "QA"} and stage not in stages:
+                    stages.append(stage)
+            if not stages:
+                raise ValidationError("stages 至少包含 DEV 或 QA")
         return [
             ApprovalDraft(
                 kind=ApprovalKind.DOMAIN_REGISTRATION.value,

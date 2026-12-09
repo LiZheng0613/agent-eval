@@ -163,7 +163,7 @@ flowchart LR
 
 ### 4.2 团队与项目中心（`/onboarding`）与项目总览（`/domains`）
 
-- 零团队用户访问 `/` 自动落入 `/onboarding`：支持 **凭邀请码一键加入**（`POST /workspaces/invites/redeem`，IP 限流 + 行锁核销）、**申请加入或升权团队/项目角色**（支持多项目批量申请，按项目拆单）、**申请新建项目**（审批通过自动创建 `AgentDomain` + `DEV/QA` 团队 + 任命申请人为 `DOMAIN_OWNER`）；
+- 零团队用户访问 `/` 自动落入 `/onboarding`：支持 **凭邀请码一键加入**（`POST /workspaces/invites/redeem`，IP 限流 + 行锁核销）、**申请加入或升权团队/项目角色**（支持多项目批量申请，按项目拆单）、**申请新建项目**（至少选择一个团队；审批通过自动创建 `AgentDomain` + 所选 `DEV/QA` 团队 + 任命申请人为 `DOMAIN_OWNER`）；
 - 拥有任意 `DomainMember` 或 ≥2 个团队的用户侧边栏自动展示 **项目总览（`/domains`）**，仅聚合当前用户有权访问的团队指标。
 
 ### 4.3 三类用户绑定 API / MCP 令牌（`sys_api_token`）

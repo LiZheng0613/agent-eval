@@ -42,7 +42,13 @@ const regCode = ref('')
 const regName = ref('')
 const regStages = ref<string[]>(['DEV', 'QA'])
 const regReason = ref('')
-const codePreview = computed(() => (regCode.value.trim() ? `${regCode.value.trim().toLowerCase()}-dev / ${regCode.value.trim().toLowerCase()}-qa` : '—'))
+const codePreview = computed(() => {
+  const code = regCode.value.trim().toLowerCase()
+  if (!code) return '—'
+  const selected = ['DEV', 'QA'].filter((stage) => regStages.value.includes(stage))
+  if (!selected.length) return '请选择团队'
+  return selected.map((stage) => `${code}-${stage.toLowerCase()}`).join(' / ')
+})
 
 const zeroProject = computed(() => workspace.projects.length === 0)
 const projects = computed<DirectoryProject[]>(() => directory.value?.projects ?? [])
@@ -172,6 +178,10 @@ async function submitRegistration(): Promise<void> {
     toast.error('请填写项目编码与名称')
     return
   }
+  if (!regStages.value.length) {
+    toast.error('请至少选择一个团队（DEV / QA）')
+    return
+  }
   busy.value = true
   try {
     await onboardingApi.domainRegistrations.create({
@@ -183,6 +193,7 @@ async function submitRegistration(): Promise<void> {
     toast.success('新建项目申请已提交，等待平台管理员审批')
     regCode.value = ''
     regName.value = ''
+    regStages.value = ['DEV', 'QA']
     regReason.value = ''
     registrations.value = await onboardingApi.domainRegistrations.list()
   } catch (exc) {
@@ -279,7 +290,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
       <div class="space-y-6">
         <section class="card p-5">
           <h2 class="text-[13.5px] font-semibold text-ink">新建项目</h2>
-          <p class="mt-1 text-[10.5px] text-slate-500">审批通过后自动创建项目及 DEV / QA 团队，并将你设为项目负责人。</p>
+          <p class="mt-1 text-[10.5px] text-slate-500">审批通过后自动创建项目及所选 DEV / QA 团队，并将你设为项目负责人。</p>
           <div class="mt-3 grid gap-2">
             <input v-model="regCode" class="input" placeholder="项目编码，如 ask-risk" />
             <p class="text-[10px] text-slate-500">团队预览：<span class="font-mono">{{ codePreview }}</span></p>
@@ -288,6 +299,7 @@ const statusLabel: Record<string, string> = { PENDING: '待审批', APPROVED: '�
               <label class="flex items-center gap-1.5"><input v-model="regStages" type="checkbox" value="DEV" /> 开发团队 DEV</label>
               <label class="flex items-center gap-1.5"><input v-model="regStages" type="checkbox" value="QA" /> 测试团队 QA</label>
             </div>
+            <p class="text-[10px] text-slate-500">至少选择一个团队；两个都不选将无法提交。</p>
             <textarea v-model="regReason" class="input" rows="2" placeholder="申请理由（可选）" />
             <button type="button" class="btn-primary" :disabled="busy" @click="submitRegistration">提交新建项目</button>
           </div>

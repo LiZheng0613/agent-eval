@@ -1537,6 +1537,18 @@ async def test_domain_registration_full_flow() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
         try:
             _, founder = await _login(client, f"founder_{sfx}")
+            resp = await client.post(
+                "/approvals",
+                headers=founder,
+                json={
+                    "kind": "DOMAIN_REGISTRATION",
+                    "domain_code": f"empty-{sfx}",
+                    "domain_name": "空团队域",
+                    "stages": [],
+                },
+            )
+            assert resp.status_code == 422, resp.text
+            assert "stages" in resp.text
             resp = await client.post("/approvals", headers=founder, json={"kind": "DOMAIN_REGISTRATION", "domain_code": code, "domain_name": "注册域", "stages": ["DEV", "QA"], "note": "新业务"})
             assert resp.status_code == 200, resp.text
             req_id = resp.json()["created"][0]["id"]
