@@ -1167,6 +1167,11 @@ class TargetApiAdapter:
                         )
                     text = await _read_bounded(response, _MAX_RESPONSE_BYTES)
                     latency = round((time.perf_counter() - started) * 1000, 2)
+                    if not text.strip():
+                        raise TargetApiError(
+                            f"被测接口返回空响应：status={response.status_code}，响应体为空",
+                            retryable=True,
+                        )
                     try:
                         payload = json.loads(text)
                     except ValueError:

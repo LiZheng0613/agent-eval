@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NoReturn
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,7 +26,7 @@ from agent_eval.core.context import (
 )
 from agent_eval.core.control_store import control_store
 from agent_eval.core.event_bus import event_bus
-from agent_eval.core.exceptions import ValidationError
+from agent_eval.core.exceptions import TargetApiError, ValidationError
 from agent_eval.core.logging import get_logger
 from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, current_project_id
@@ -44,6 +44,7 @@ from agent_eval.models.task import BatchTask
 from agent_eval.models.telemetry_provider import TelemetryProvider
 from agent_eval.schemas.case import normalize_request_variables
 from agent_eval.schemas.task import ExecutionProgressEvent, TurnTraceOut
+from agent_eval.services.adapter.extractor import LARGE_EXTRACT_ERROR
 from agent_eval.services.adapter.renderer import format_history, render_prompt
 from agent_eval.services.adapter.session import (
     init_session_id,
@@ -55,6 +56,7 @@ from agent_eval.services.capability.placeholders import redact_secrets
 from agent_eval.services.case_workbench.exec_stats import refresh_case_execution_stat
 from agent_eval.services.engine.context import ExecutionContext, load_execution_context
 from agent_eval.services.engine.error_policy import (
+    ERROR_KIND_ENV,
     ERROR_KIND_GRADING_UNVERIFIED,
     ERROR_KIND_JUDGE_UNAVAILABLE,
     classify_exception,
@@ -275,7 +277,7 @@ class ConversationResult:
 class RunOutcome:
     status: str
     pass_flag: bool
-    total_score: float
+    total_score: float | None
     termination_status: str
     turns_used: int
     latency_ms: float
@@ -471,7 +473,7 @@ class CaseExecutor:
                         judges=outcome.judges,
                         fact_results=outcome.fact_results,
                         rule_result=outcome.rule_result,
-                        total_score=outcome.total_score,
+                        total_score=outcome.total_score or 0.0,
                         pass_threshold=ctx.pass_threshold,
                         status=outcome.status,
                         termination_status=outcome.termination_status,
@@ -666,6 +668,80 @@ class CaseExecutor:
     # ------------------------------------------------------------------ #
     # 三种用例形态
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _raise_empty_answer_error(
+        response: TargetResponse, *, turn_index: int
+    ) -> NoReturn:
+        """被测接口未返回有效模型回答时中止执行并标记为可重试环境异常。"""
+        extraction = (
+            (response.response_payload or {}).get("extraction")
+            if isinstance(response.response_payload, dict)
+            else None
+        )
+        answer_trace = (
+            extraction.get("final_answer") if isinstance(extraction, dict) else None
+        )
+        if (
+            isinstance(answer_trace, dict)
+            and answer_trace.get("error") == LARGE_EXTRACT_ERROR
+        ):
+            raise TargetApiError(
+                f"第 {turn_index} 轮响应过大，final_answer 提取规则被安全策略拒绝",
+                retryable=False,
+            )
+        status_hint = (
+            f"（HTTP {response.status_code}）"
+            if response.status_code is not None
+            else ""
+        )
+        raise TargetApiError(
+            f"第 {turn_index} 轮被测接口未返回模型结果{status_hint}，已跳过裁判并按环境异常重试",
+            retryable=True,
+        )
+
+    @staticmethod
+    def _has_any_answer(records: list[dict[str, Any]]) -> bool:
+        """检查对话记录中是否存在至少一条非空模型回答。"""
+        return any(str(item.get("final_answer") or "").strip() for item in records)
+
+    async def _persist_turn_or_raise(
+        self,
+        *,
+        adapter: TargetApiAdapter,
+        execution_id: int,
+        progress: _RunProgress | None,
+        turn_index: int,
+        query: str,
+        input_source: str,
+        response: TargetResponse,
+        session_id: str | None,
+        rules_enabled: bool,
+        expected_rules: Any,
+        extra_fields: dict[str, Any] | None = None,
+        turns_used_override: int | None = None,
+    ) -> tuple[dict[str, Any], RuleResult | None]:
+        """落盘单轮轨迹并校验模型是否返回有效结果；为空时保留轨迹并抛环境异常。"""
+        has_answer = bool((response.final_answer or "").strip())
+        rule = (
+            evaluate_rules(response.final_answer, expected_rules)
+            if has_answer and rules_enabled
+            else None
+        )
+        record = self._build_record(
+            turn_index, query, input_source, response, rule, session_id=session_id
+        )
+        if extra_fields:
+            record.update(extra_fields)
+        self._merge_runtime_secrets(adapter)
+        await self._save_turn(execution_id, record, progress=progress)
+        if progress is not None:
+            progress.turns_used = (
+                turns_used_override if turns_used_override is not None else turn_index
+            )
+        if not has_answer:
+            self._raise_empty_answer_error(response, turn_index=turn_index)
+        return record, rule
+
     async def _run_single(
         self,
         adapter: TargetApiAdapter,
@@ -694,18 +770,19 @@ class CaseExecutor:
         effective_session = session_updates_from_response(
             mode, session_id, response.session_id
         )
-        rule = (
-            evaluate_rules(response.final_answer, snapshot.get("expected_rules"))
-            if _legacy_rules_enabled(snapshot)
-            else None
+        record, rule = await self._persist_turn_or_raise(
+            adapter=adapter,
+            execution_id=execution_id,
+            progress=progress,
+            turn_index=1,
+            query=query,
+            input_source="STATIC",
+            response=response,
+            session_id=effective_session,
+            rules_enabled=_legacy_rules_enabled(snapshot),
+            expected_rules=snapshot.get("expected_rules"),
+            turns_used_override=1,
         )
-        record = self._build_record(
-            1, query, "STATIC", response, rule, session_id=effective_session
-        )
-        self._merge_runtime_secrets(adapter)
-        await self._save_turn(execution_id, record, progress=progress)
-        if progress is not None:
-            progress.turns_used = 1
         return ConversationResult(
             records=[record],
             termination=TerminationStatus.COMPLETED,
@@ -754,19 +831,20 @@ class CaseExecutor:
             session_id = session_updates_from_response(
                 session_mode, session_id, response.session_id
             )
-            rule = (
-                evaluate_rules(response.final_answer, turn.get("expected_rules"))
-                if rules_enabled
-                else None
+            record, rule = await self._persist_turn_or_raise(
+                adapter=adapter,
+                execution_id=execution_id,
+                progress=progress,
+                turn_index=index,
+                query=query,
+                input_source="STATIC",
+                response=response,
+                session_id=session_id,
+                rules_enabled=rules_enabled,
+                expected_rules=turn.get("expected_rules"),
+                turns_used_override=len(records) + 1,
             )
-            record = self._build_record(
-                index, query, "STATIC", response, rule, session_id=session_id
-            )
-            self._merge_runtime_secrets(adapter)
-            await self._save_turn(execution_id, record, progress=progress)
             records.append(record)
-            if progress is not None:
-                progress.turns_used = len(records)
             if rule is not None:
                 rules.append(rule)
             history.append({"role": "user", "content": query})
@@ -948,29 +1026,28 @@ class CaseExecutor:
                 session_id = session_updates_from_response(
                     session_mode, session_id, response.session_id
                 )
-                rule = (
-                    evaluate_rules(response.final_answer, snapshot.get("expected_rules"))
-                    if rules_enabled
-                    else None
-                )
-                record = self._build_record(
-                    turn_index, query, input_source, response, rule, session_id=session_id
-                )
-                record.update(
-                    {
+                record, rule = await self._persist_turn_or_raise(
+                    adapter=adapter,
+                    execution_id=execution_id,
+                    progress=progress,
+                    turn_index=turn_index,
+                    query=query,
+                    input_source=input_source,
+                    response=response,
+                    session_id=session_id,
+                    rules_enabled=rules_enabled,
+                    expected_rules=snapshot.get("expected_rules"),
+                    extra_fields={
                         "simulator_thought": thought,
                         "simulator_status": sim_status,
                         "hidden_context_released": released_this_turn or None,
                         "rendered_prompt": rendered_prompt,
                         "simulator_prompt_tokens": sim_prompt_tokens,
                         "simulator_completion_tokens": sim_completion_tokens,
-                    }
+                    },
+                    turns_used_override=len(records) + 1,
                 )
-                self._merge_runtime_secrets(adapter)
-                await self._save_turn(execution_id, record, progress=progress)
                 records.append(record)
-                if progress is not None:
-                    progress.turns_used = len(records)
                 if rule is not None:
                     rules.append(rule)
                 history.append({"role": "user", "content": query})
@@ -1023,6 +1100,18 @@ class CaseExecutor:
     # ------------------------------------------------------------------ #
     # 混合裁决
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _mark_empty_answer_outcome(base: RunOutcome) -> RunOutcome:
+        """兜底：所有轮次均无有效模型回答时跳过裁判，标为可重试环境异常。"""
+        base.status = ExecutionStatus.ERROR
+        base.pass_flag = False
+        base.total_score = None
+        base.error_kind = ERROR_KIND_ENV
+        base.error_message = (
+            "被测接口未返回有效模型结果（final_answer 为空），已跳过裁判并按环境异常重试"
+        )
+        return base
+
     async def _complete(
         self,
         ctx: ExecutionContext,
@@ -1061,6 +1150,8 @@ class CaseExecutor:
         if not conversation.records:
             base.error_message = "未产生任何有效对话轮次：" + "; ".join(conversation.notes)
             return base
+        if not self._has_any_answer(conversation.records):
+            return self._mark_empty_answer_outcome(base)
 
         variables = build_judge_variables(
             snapshot, conversation.records, conversation.termination
@@ -1140,6 +1231,8 @@ class CaseExecutor:
                 "notes": conversation.notes,
             }
             return base
+        if not self._has_any_answer(conversation.records):
+            return self._mark_empty_answer_outcome(base)
 
         grading = await grade_answer(
             snapshot=snapshot,

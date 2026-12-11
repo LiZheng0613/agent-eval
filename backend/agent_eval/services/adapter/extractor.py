@@ -123,6 +123,19 @@ def extract_all_traced(
     return fields, traces
 
 
+def _has_value(value: Any) -> bool:
+    """判断提取结果是否包含实际模型返回值（排除 None、纯空白、空容器及全空列表）。"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return bool(value)
+    if isinstance(value, list):
+        return any(_has_value(item) for item in value)
+    return True
+
+
 def extract_final_answer(payload: Any, mapping: dict[str, Any] | None = None) -> str | None:
     """优先用配置的 final_answer 表达式/规则，再走兜底路径。
 
@@ -135,28 +148,28 @@ def extract_final_answer(payload: Any, mapping: dict[str, Any] | None = None) ->
     spec = mapping.get("final_answer")
     if is_extraction_spec(spec):
         value, _trace = evaluate_spec(context, spec, field_name="final_answer")
-        if value not in (None, ""):
+        if _has_value(value):
             return _as_text(value)
         if spec.get("legacy_fallback"):
             for path in FALLBACK_ANSWER_PATHS:
                 value = extract_value(context.document(), path)
-                if value not in (None, ""):
+                if _has_value(value):
                     return _as_text(value)
-        if spec.get("fallback_content", True) and context.content:
+        if spec.get("fallback_content", True) and _has_value(context.content):
             return _as_text(context.content)
         return None
     doc = context.document()
     expr = spec
     if expr:
         value = extract_value(doc, str(expr))
-        if value not in (None, ""):
+        if _has_value(value):
             return _as_text(value)
     for path in FALLBACK_ANSWER_PATHS:
         value = extract_value(doc, path)
-        if value not in (None, ""):
+        if _has_value(value):
             return _as_text(value)
     # 流式聚合文本兜底（历史行为由调用方兜底，这里统一收口，语义一致）
-    if context.content:
+    if _has_value(context.content):
         return _as_text(context.content)
     return None
 
@@ -281,15 +294,15 @@ def _extract_large_response(
             # 配置的表达式被拒绝时不得再走兜底路径“猜”一个答案，显式标记错误
             traces.setdefault("final_answer", _large_rejected(spec))
             rejected_answer = True
-        elif value not in (None, ""):
+        elif _has_value(value):
             final_answer = _as_text(value)
     if final_answer is None and not rejected_answer:
         for path in FALLBACK_ANSWER_PATHS:
             supported, value = _walk_simple_path(payload, path)
-            if supported and value not in (None, ""):
+            if supported and _has_value(value):
                 final_answer = _as_text(value)
                 break
-    if final_answer is None and not rejected_answer and context.content:
+    if final_answer is None and not rejected_answer and _has_value(context.content):
         # 简单路径确无命中时仍可回退聚合文本；表达式被策略拒绝时不再用原文凑数
         final_answer = _as_text(context.content)
     return final_answer, fields, traces

@@ -217,7 +217,12 @@ async def consume_sse(
             # 纯文本流保留前导/内部空格，避免 token 拼接丢失词间空白
             payload = raw_joined
         if not isinstance(payload, dict):
-            text = payload if isinstance(payload, str) else str(payload)
+            if payload is None or payload == []:
+                text = ""
+            elif isinstance(payload, str):
+                text = payload
+            else:
+                text = str(payload)
             if text and current_event not in {"metadata", "meta"}:
                 append_content(text)
             raw_lines_buf.append(trimmed)
