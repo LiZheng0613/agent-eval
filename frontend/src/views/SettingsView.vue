@@ -1867,6 +1867,13 @@ function formatContextLimit(value: number | null): string {
   return String(value)
 }
 
+function modelNeedsSecret(item: ModelConfig): boolean {
+  if (item.scope_type === 'STAGE' || item.is_active || item.deprecated_at) return false
+  return item.connection_type === 'OPENCODE_SERVE'
+    ? !item.serve_password_masked
+    : !item.api_key_masked
+}
+
 async function submitModel(): Promise<void> {
   if (!modelForm.code.trim()) {
     toast.error('请填写模型编码')
@@ -2339,7 +2346,23 @@ onMounted(() => {
                 <span v-else class="text-slate-500">未测试</span>
               </td>
               <td class="td">
-                <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
+                <div class="flex flex-wrap items-center gap-1">
+                  <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
+                  <span
+                    v-if="item.deprecated_at"
+                    class="rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                    title="已下线停用，不参与新用例解析；在编辑弹窗勾选「启用模型」并保存可恢复"
+                  >
+                    已下线
+                  </span>
+                  <span
+                    v-else-if="modelNeedsSecret(item)"
+                    class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                    title="共享模型未携带原密钥，请编辑补充密钥并勾选「启用模型」"
+                  >
+                    待补密钥
+                  </span>
+                </div>
               </td>
               <td class="td whitespace-nowrap text-right">
                 <RowActions :items="modelRowActions(item)" />
@@ -3428,7 +3451,7 @@ onMounted(() => {
             </div>
             <div>
               <label class="label flex items-center justify-between gap-2">
-                <span>API Key{{ editingModel ? (modelForm.api_key ? '（已回显原值）' : '（留空不修改）') : '' }}</span>
+                <span>API Key{{ editingModel ? (modelForm.api_key ? '（已回显原值）' : editingModel.api_key_masked ? '（留空不修改）' : '（当前未设置，请补充）') : '' }}</span>
                 <span class="flex items-center gap-1 text-[11px] font-normal text-slate-500">
                   <input
                     v-model="showSecrets"
@@ -3588,7 +3611,7 @@ onMounted(() => {
                 />
               </div>
               <div>
-                <label class="label">Basic Auth 密码{{ editingModel ? (modelForm.serve_password ? '（已回显原值）' : '（留空不修改）') : '' }}</label>
+                <label class="label">Basic Auth 密码{{ editingModel ? (modelForm.serve_password ? '（已回显原值）' : editingModel.serve_password_masked ? '（留空不修改）' : '（当前未设置）') : '' }}</label>
                 <input
                   v-model="modelForm.serve_password"
                   class="input font-mono"
@@ -3641,7 +3664,8 @@ onMounted(() => {
           </label>
           <label class="mt-6 flex items-center gap-2 text-sm text-slate-700">
             <input v-model="modelForm.is_active" type="checkbox" class="h-4 w-4 rounded-sm border-slate-300 bg-white" />
-            启用模型
+            <span>启用模型</span>
+            <span v-if="editingModel?.deprecated_at" class="text-xs text-rose-600">（曾已下线，勾选保存将恢复）</span>
           </label>
         </div>
 

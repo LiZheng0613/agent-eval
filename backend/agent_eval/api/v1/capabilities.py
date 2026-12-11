@@ -16,6 +16,7 @@ from agent_eval.api.v1.asset_collaboration_routes import (
 from agent_eval.api.v1.environments import assert_environment_access
 from agent_eval.core.asset_scope import (
     can_reveal_asset_secret_async,
+    clear_deprecated_if_reactivated,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -261,6 +262,7 @@ async def update_data_source(
             updates["auth_config"] = _encode_auth(updates["auth_config"])
         for key, value in updates.items():
             setattr(source, key, value)
+        clear_deprecated_if_reactivated(source, is_active=updates.get("is_active"))
         # 内容更新版本递增（共享资产升级不覆写历史，供派生副本做上游遮蔽告警）
         if updates:
             source.version = int(source.version or 1) + 1
@@ -508,6 +510,8 @@ async def update_capability(
             capability.certified_by = operator
         for key, value in updates.items():
             setattr(capability, key, value)
+        if updates.get("status") != "DEPRECATED":
+            clear_deprecated_if_reactivated(capability, is_active=updates.get("is_active"))
         _audit_domain_asset(
             db,
             target,

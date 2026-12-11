@@ -108,7 +108,11 @@ async function load(): Promise<void> {
   loading.value = true
   try {
     const [pageData, types] = await Promise.all([
-      api.telemetryProviders.list({ page: page.value, page_size: pageSize.value }),
+      api.telemetryProviders.list({
+        page: page.value,
+        page_size: pageSize.value,
+        include_deprecated: true,
+      }),
       api.telemetryProviders.types().catch(() => [] as TelemetryProviderType[]),
     ])
     providers.value = pageData.items
@@ -598,12 +602,32 @@ onMounted(load)
               {{ provider.base_url }}
             </td>
             <td class="td">
-              <span
-                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                :class="provider.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'"
-              >
-                {{ provider.is_active ? '启用' : '停用' }}
-              </span>
+              <div class="flex flex-wrap items-center gap-1">
+                <span
+                  class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  :class="provider.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'"
+                >
+                  {{ provider.is_active ? '启用' : '停用' }}
+                </span>
+                <span
+                  v-if="provider.deprecated_at"
+                  class="rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                  title="已下线停用；在编辑弹窗勾选「启用此底座」并保存可恢复"
+                >
+                  已下线
+                </span>
+                <span
+                  v-else-if="
+                    provider.scope_type !== 'STAGE' &&
+                    !provider.is_active &&
+                    (!provider.auth_config || Object.keys(provider.auth_config).length === 0)
+                  "
+                  class="rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                  title="共享底座未携带原鉴权凭据，请编辑补充鉴权并勾选启用"
+                >
+                  待补鉴权
+                </span>
+              </div>
             </td>
             <td class="td text-xs">
               <span

@@ -35,7 +35,7 @@ from agent_eval.api.v1.tasks import (
     _snapshot_value,
     _turn_payload,
 )
-from agent_eval.core.asset_scope import resolve_l2_map_by_codes
+from agent_eval.core.asset_scope import diagnose_missing_l2_codes, resolve_l2_map_by_codes
 from agent_eval.core.audit import fit_audit_value
 from agent_eval.core.authz import (
     get_current_project,
@@ -63,6 +63,7 @@ from agent_eval.db.session import (
     current_project_id,
     get_db,
     open_bypass_session,
+    temporary_bypass_rls,
 )
 from agent_eval.models.case_workbench import CaseExecutionStat
 from agent_eval.models.enums import (
@@ -82,6 +83,7 @@ from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase, TestCaseRevision
 from agent_eval.models.user import SysAuditLog
+from agent_eval.models.workspace import Project
 from agent_eval.schemas.case import (
     CaseBatchDeleteRequest,
     CaseBatchDeleteResult,
@@ -129,6 +131,7 @@ from agent_eval.services.io.case_import import (
     extract_custom_fields,
     normalize_record,
     resolve_references,
+    split_model_codes,
 )
 from agent_eval.services.io.excel import (
     CUSTOM_FIELD_DISABLED_SUFFIX,
@@ -1141,6 +1144,53 @@ async def export_cases(
     )
 
 
+async def _diagnose_missing_env_codes(
+    db: AsyncSession,
+    missing_codes: set[str],
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+) -> dict[str, str]:
+    """针对当前项目未命中的环境编码，给出大小写或同域对端阶段提示。"""
+    if not missing_codes:
+        return {}
+    reasons: dict[str, str] = {}
+    lowered = {code.casefold() for code in missing_codes}
+    local_rows = (
+        await db.execute(
+            select(Environment.code).where(func.lower(Environment.code).in_(lowered))
+        )
+    ).scalars().all()
+    by_lower = {str(actual).casefold(): str(actual) for actual in local_rows}
+    for code in missing_codes:
+        actual = by_lower.get(code.casefold())
+        if actual and actual != code:
+            reasons[code] = f"环境编码 {code} 大小写不匹配（当前项目可用编码为 {actual}）"
+
+    unresolved = {code for code in missing_codes if code not in reasons}
+    if unresolved and domain_id is not None:
+        sib_stmt = (
+            select(Environment.code, Project.name, Project.stage)
+            .join(Project, Project.id == Environment.project_id)
+            .where(
+                Environment.code.in_(unresolved),
+                Project.domain_id == domain_id,
+            )
+        )
+        if project_id is not None:
+            sib_stmt = sib_stmt.where(Environment.project_id != project_id)
+        async with temporary_bypass_rls(db):
+            sib_rows = (await db.execute(sib_stmt)).all()
+        for sib_code, proj_name, proj_stage in sib_rows:
+            code_str = str(sib_code)
+            if code_str not in reasons:
+                reasons[code_str] = (
+                    f"环境 {code_str} 仅存在于同业务域「{proj_name}（{proj_stage}）」空间，"
+                    "请在当前空间新建或通过「对端协议模板」克隆后再导入"
+                )
+    return reasons
+
+
 @router.post(
     "/import",
     response_model=ImportResult,
@@ -1206,15 +1256,7 @@ async def import_cases(
     }
     model_codes: set[str] = set()
     for record in records:
-        codes = record.get("judge_model_codes")
-        if isinstance(codes, str):
-            model_codes.update(
-                part.strip()
-                for part in codes.replace("，", ",").split(",")
-                if part.strip()
-            )
-        elif isinstance(codes, (list, tuple, set)):
-            model_codes.update(str(item).strip() for item in codes if str(item).strip())
+        model_codes.update(split_model_codes(record.get("judge_model_codes")))
 
     env_map: dict[str, int] = {}
     valid_env_ids: set[int] = set()
@@ -1244,6 +1286,18 @@ async def import_cases(
             ).scalars().all()
         )
 
+    missing_env_codes = env_codes - set(env_map)
+    env_error_reasons = (
+        await _diagnose_missing_env_codes(
+            db,
+            missing_env_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+        )
+        if missing_env_codes
+        else {}
+    )
+
     template_map: dict[str, int] = {}
     template_types: dict[int, str] = {}
     if template_codes:
@@ -1259,6 +1313,21 @@ async def import_cases(
             tid = int(template.id)
             template_map[str(code)] = tid
             template_types[tid] = str(template.template_type)
+    missing_tpl_codes = template_codes - set(template_map)
+    template_error_reasons = (
+        await diagnose_missing_l2_codes(
+            db,
+            PromptTemplate,
+            PromptTemplate.code,
+            missing_tpl_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+            label="Prompt 模板",
+            action_hint="Prompt 资产中心",
+        )
+        if missing_tpl_codes
+        else {}
+    )
     explicit_tpl_ids = {
         int(rec[field])
         for rec in records
@@ -1290,6 +1359,25 @@ async def import_cases(
             mid = int(model.id)
             model_map[str(code)] = mid
             model_roles[mid] = str(model.role)
+    missing_model_codes = model_codes - set(model_map)
+    model_error_reasons = (
+        await diagnose_missing_l2_codes(
+            db,
+            ModelConfig,
+            ModelConfig.code,
+            missing_model_codes,
+            project_id=current_project_id(),
+            domain_id=current_domain_id(),
+            label="裁判模型",
+            action_hint="设置 → 模型配置",
+            has_secret_fn=lambda item: bool(
+                getattr(item, "api_key_encrypted", None)
+                or getattr(item, "serve_password_encrypted", None)
+            ),
+        )
+        if missing_model_codes
+        else {}
+    )
     explicit_model_ids = {
         int(mid)
         for rec in records
@@ -1363,6 +1451,9 @@ async def import_cases(
                 env_map=env_map,
                 template_map=template_map,
                 model_map=model_map,
+                env_error_reasons=env_error_reasons,
+                template_error_reasons=template_error_reasons,
+                model_error_reasons=model_error_reasons,
             )
             cleaned.setdefault("status", "ACTIVE")
             cleaned.setdefault("priority", "P1")
@@ -3045,6 +3136,7 @@ async def _collect_case_history_rows(
             template_codes,
             project_id=current_project_id(),
             domain_id=current_domain_id(),
+            active_only=False,
         )
         template_names = {
             str(code): str(template.name)

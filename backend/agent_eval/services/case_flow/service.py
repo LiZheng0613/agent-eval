@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from agent_eval.core.asset_scope import resolve_l2_by_code
+from agent_eval.core.asset_scope import diagnose_missing_l2_codes, resolve_l2_by_code
 from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.context import (
@@ -1155,9 +1155,21 @@ async def _gate_cross_asset_dependencies(
             domain_id=target_project.domain_id,
         )
         if visible_in_target is None:
+            diag = await diagnose_missing_l2_codes(
+                db,
+                PromptTemplate,
+                PromptTemplate.code,
+                {template.code},
+                project_id=target_project.id,
+                domain_id=target_project.domain_id,
+                label=label,
+                action_hint="Prompt 资产中心",
+                sibling_hint=False,
+            )
             scope_label = "阶段私有" if template.project_id is not None else "业务域共享"
             issues.append(
-                f"{label} {template.code}（{scope_label}）在目标 QA 空间不可见，请先发布入业务域（publish-to-domain）后再流转"
+                diag.get(template.code)
+                or f"{label} {template.code}（{scope_label}）在目标 QA 空间不可见，请先发布入业务域（publish-to-domain）后再流转"
             )
             details.setdefault("prompt_codes", []).append(template.code)
 
@@ -1187,8 +1199,20 @@ async def _gate_cross_asset_dependencies(
                 domain_id=target_project.domain_id,
             )
             if visible_in_target is None:
+                diag = await diagnose_missing_l2_codes(
+                    db,
+                    Capability,
+                    Capability.key,
+                    {text},
+                    project_id=target_project.id,
+                    domain_id=target_project.domain_id,
+                    label="取数能力",
+                    action_hint="运维管理 → 取数能力",
+                    sibling_hint=False,
+                )
                 issues.append(
-                    f"取数能力 {text} 仅存在于源阶段私有空间，请先发布入业务域后再流转"
+                    diag.get(text)
+                    or f"取数能力 {text} 仅存在于源阶段私有空间，请先发布入业务域后再流转"
                 )
                 details.setdefault("capability_keys", []).append(text)
 
@@ -1213,7 +1237,21 @@ async def _gate_cross_asset_dependencies(
             domain_id=target_project.domain_id,
         )
         if visible_in_target is None:
-            issues.append(f"业务口径 {key} 仅存在于源阶段私有空间，请先发布入业务域后再流转")
+            diag = await diagnose_missing_l2_codes(
+                db,
+                Caliber,
+                Caliber.key,
+                {key},
+                project_id=target_project.id,
+                domain_id=target_project.domain_id,
+                label="业务口径",
+                action_hint="业务口径管理",
+                sibling_hint=False,
+            )
+            issues.append(
+                diag.get(key)
+                or f"业务口径 {key} 仅存在于源阶段私有空间，请先发布入业务域后再流转"
+            )
             details.setdefault("caliber_keys", []).append(key)
 
     for raw_mid in case.judge_model_ids or []:
@@ -1222,7 +1260,7 @@ async def _gate_cross_asset_dependencies(
         except (TypeError, ValueError):
             continue
         model = await db.get(ModelConfig, mid)
-        if model is None or model.project_id is None:
+        if model is None:
             continue
         visible_in_target = await resolve_l2_by_code(
             db,
@@ -1233,8 +1271,25 @@ async def _gate_cross_asset_dependencies(
             domain_id=target_project.domain_id,
         )
         if visible_in_target is None:
+            diag = await diagnose_missing_l2_codes(
+                db,
+                ModelConfig,
+                ModelConfig.code,
+                {model.code},
+                project_id=target_project.id,
+                domain_id=target_project.domain_id,
+                label="裁判模型",
+                action_hint="设置 → 模型配置",
+                has_secret_fn=lambda item: bool(
+                    getattr(item, "api_key_encrypted", None)
+                    or getattr(item, "serve_password_encrypted", None)
+                ),
+                sibling_hint=False,
+            )
+            scope_label = "阶段私有" if model.project_id is not None else "业务域共享"
             issues.append(
-                f"裁判模型 {model.code}（阶段私有）在目标 QA 空间不可见，请先发布入业务域（publish-to-domain）后再流转"
+                diag.get(model.code)
+                or f"裁判模型 {model.code}（{scope_label}）在目标 QA 空间不可见，请先发布入业务域（publish-to-domain）后再流转"
             )
             details.setdefault("judge_model_codes", []).append(model.code)
     return _gate(

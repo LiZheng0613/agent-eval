@@ -75,6 +75,13 @@ watch(
             </span>
             <span v-if="template.is_builtin" class="tag border border-indigo-200 bg-indigo-50 text-indigo-600">内置</span>
             <StatusPill :status="template.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
+            <span
+              v-if="template.deprecated_at"
+              class="rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+              title="已下线停用；在「编辑」弹窗重新勾选启用并保存可恢复"
+            >
+              已下线
+            </span>
           </div>
           <p class="mt-1 font-mono text-[11px] text-slate-500">{{ template.code }}</p>
           <div class="mt-1"><ScopeBadge :scope="template.scope_type" /></div>

@@ -120,7 +120,11 @@ async def select_author_model(db: AsyncSession) -> ModelConfig:
 # 资产召回
 # ---------------------------------------------------------------------- #
 async def _load_calibers(db: AsyncSession, limit: int = 40) -> list[Caliber]:
-    rows = await db.execute(select(Caliber).order_by(Caliber.id.asc()))
+    rows = await db.execute(
+        select(Caliber)
+        .where(Caliber.deprecated_at.is_(None))
+        .order_by(Caliber.id.asc())
+    )
     best: dict[str, tuple[int, Caliber]] = {}
     pid = current_project_id()
     did = current_domain_id()
@@ -153,7 +157,12 @@ async def _load_capabilities(db: AsyncSession) -> list[tuple[str, str]]:
     保证 plan_spec.required_capabilities 只能落在真实存在的编码上。
     """
     rows = await db.execute(
-        select(Capability).where(Capability.is_active.is_(True)).order_by(Capability.id.asc())
+        select(Capability)
+        .where(
+            Capability.is_active.is_(True),
+            Capability.deprecated_at.is_(None),
+        )
+        .order_by(Capability.id.asc())
     )
     best: dict[str, tuple[int, Capability]] = {}
     pid = current_project_id()

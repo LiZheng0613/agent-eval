@@ -16,14 +16,14 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from datetime import time as dt_time
 from typing import Any, Literal
 
-from sqlalchemy import ColumnElement, Date, DateTime, Time, and_, case, false, or_, select
+from sqlalchemy import ColumnElement, Date, DateTime, Time, and_, case, false, func, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -554,6 +554,116 @@ async def resolve_l2_by_code[T](
     return asset
 
 
+def clear_deprecated_if_reactivated(asset: Any, *, is_active: Any = None) -> bool:
+    """当资产被显式重新启用时清除 ``deprecated_at``，避免页面显示已启用但 L2 解析仍被过滤。"""
+    if is_active is True and getattr(asset, "deprecated_at", None) is not None:
+        asset.deprecated_at = None  # type: ignore[attr-defined]
+        return True
+    return False
+
+
+async def diagnose_missing_l2_codes[T](
+    db: AsyncSession,
+    model: type[T],
+    code_column: Any,
+    missing_codes: set[str] | list[str] | tuple[str, ...],
+    *,
+    project_id: int | None,
+    domain_id: int | None,
+    label: str,
+    action_hint: str,
+    has_secret_fn: Callable[[T], bool] | None = None,
+    sibling_hint: bool = True,
+) -> dict[str, str]:
+    """针对活跃可见解析未命中的编码，排查真实原因并返回可执行提示。"""
+    unresolved = {str(code).strip() for code in missing_codes if str(code).strip()}
+    if not unresolved:
+        return {}
+    reasons: dict[str, str] = {}
+
+    # 1) 同作用域内存在但被停用或软废弃
+    inactive_map = await resolve_l2_map_by_codes(
+        db,
+        model,
+        code_column,
+        unresolved,
+        project_id=project_id,
+        domain_id=domain_id,
+        active_only=False,
+    )
+    for code, row in inactive_map.items():
+        if getattr(row, "deprecated_at", None) is not None:
+            reasons[code] = (
+                f"{label} {code} 已下线停用（deprecated），不能被新用例引用"
+                f"（如需恢复请在当前项目的「{action_hint}」中编辑并重新启用）"
+            )
+        elif hasattr(row, "is_active") and not bool(getattr(row, "is_active", True)):
+            if (
+                has_secret_fn is not None
+                and not has_secret_fn(row)
+                and getattr(row, "project_id", None) is None
+            ):
+                reasons[code] = (
+                    f"{label} {code} 已共享但尚未补充密钥且处于停用状态，"
+                    f"请在当前项目的「{action_hint}」中补充密钥并勾选启用后重试"
+                )
+            else:
+                reasons[code] = (
+                    f"{label} {code} 当前处于停用状态，请在当前项目的「{action_hint}」中启用后重试"
+                )
+
+    # 2) 当前可见活跃资产里仅编码大小写不一致
+    still_missing = {code for code in unresolved if code not in reasons}
+    if still_missing:
+        lowered = {code.casefold() for code in still_missing}
+        stmt = select(model).where(
+            func.lower(code_column).in_(lowered),
+            _l2_visibility_condition(model, project_id, domain_id),
+        )
+        if hasattr(model, "is_active"):
+            stmt = stmt.where(model.is_active.is_(True))
+        if hasattr(model, "deprecated_at"):
+            stmt = stmt.where(model.deprecated_at.is_(None))
+        case_rows = (await db.execute(stmt)).scalars().all()
+        by_lower: dict[str, tuple[int, int, str]] = {}
+        attr = code_column.key
+        for row in case_rows:
+            actual = str(getattr(row, attr))
+            key_lower = actual.casefold()
+            rank = _l2_priority_value(row, project_id, domain_id)
+            prev = by_lower.get(key_lower)
+            if prev is None or rank < prev[0] or (rank == prev[0] and int(row.id) > prev[1]):
+                by_lower[key_lower] = (rank, int(row.id), actual)
+        for code in still_missing:
+            matched = by_lower.get(code.casefold())
+            if matched and matched[2] != code:
+                reasons[code] = f"{label}编码 {code} 大小写不匹配（当前可用编码为 {matched[2]}）"
+
+    # 3) 仅存在于同业务域的对端阶段私有空间（尚未共享入域）
+    still_missing = {code for code in unresolved if code not in reasons}
+    if still_missing and sibling_hint and domain_id is not None:
+        sibling_stmt = (
+            select(code_column, Project.name, Project.stage)
+            .join(Project, Project.id == model.project_id)
+            .where(
+                code_column.in_(still_missing),
+                Project.domain_id == domain_id,
+            )
+        )
+        if project_id is not None:
+            sibling_stmt = sibling_stmt.where(model.project_id != project_id)
+        async with temporary_bypass_rls(db):
+            sibling_rows = (await db.execute(sibling_stmt)).all()
+        for sib_code, proj_name, proj_stage in sibling_rows:
+            code_str = str(sib_code)
+            if code_str not in reasons:
+                reasons[code_str] = (
+                    f"{label} {code_str} 仅存在于同业务域「{proj_name}（{proj_stage}）」的阶段私有空间，"
+                    "尚未发布至业务域共享，请先在来源阶段执行「共享到项目」并在当前空间启用后再导入"
+                )
+    return reasons
+
+
 async def resolve_l2_map_by_codes[T](
     db: AsyncSession,
     model: type[T],
@@ -669,7 +779,10 @@ async def resolve_default_prompt_by_type(
         _l2_visibility_condition(PromptTemplate, project_id, domain_id),
     )
     if active_only:
-        stmt = stmt.where(PromptTemplate.is_active.is_(True))
+        stmt = stmt.where(
+            PromptTemplate.is_active.is_(True),
+            PromptTemplate.deprecated_at.is_(None),
+        )
     stmt = (
         stmt.order_by(
             _l2_priority_expr(PromptTemplate, project_id, domain_id).asc(),

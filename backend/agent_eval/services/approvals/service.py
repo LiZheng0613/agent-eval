@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from agent_eval.core.asset_scope import can_manage_domain_assets
+from agent_eval.core.asset_scope import bump_l2_cache_epochs, can_manage_domain_assets
 from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import has_platform_permission, is_platform_admin
 from agent_eval.core.cache import read_cache
@@ -1303,8 +1303,39 @@ class ApprovalService:
             await session.commit()
             await session.refresh(row)
             await self._after_membership_change(session, row)
+            await self._after_asset_change(row)
             await self._notify_decided(row, user, "approved")
             return await self._serialize(session, row, user, include_detail=True)
+
+    async def _after_asset_change(self, row: ApprovalRequest) -> None:
+        """L2 共享资产发布 / 平台提升审批通过后，按目标租户与平台精准失效 L2 缓存。"""
+        kind = str(row.kind)
+        if kind not in (
+            ApprovalKind.ASSET_PUBLISH.value,
+            ApprovalKind.ASSET_PROMOTE_PLATFORM.value,
+        ):
+            return
+        try:
+            await bump_l2_cache_epochs(
+                project_id=int(row.source_project_id) if row.source_project_id is not None else None,
+                domain_id=int(row.target_domain_id or row.source_domain_id)
+                if (row.target_domain_id or row.source_domain_id) is not None
+                else None,
+                platform=(kind == ApprovalKind.ASSET_PROMOTE_PLATFORM.value),
+            )
+            if str(row.resource_type) == "model_config":
+                from agent_eval.services.llm.registry import invalidate_model_cache
+
+                invalidate_model_cache()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "审批通过后刷新 L2 资产缓存失败 approval=%s kind=%s",
+                row.id,
+                row.kind,
+                exc_info=True,
+            )
 
     async def _after_membership_change(self, session: AsyncSession, row: ApprovalRequest) -> None:
         """AUDIT-040：成员角色变更审批通过后刷新鉴权缓存并同步令牌资格。

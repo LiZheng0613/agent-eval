@@ -261,6 +261,7 @@ async def _self_check_with_template_name(
         str(code),
         project_id=current_project_id(),
         domain_id=current_domain_id(),
+        active_only=False,
     )
     if template is not None:
         data["template_name"] = template.name

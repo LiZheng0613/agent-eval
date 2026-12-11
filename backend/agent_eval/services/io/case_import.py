@@ -12,6 +12,7 @@ Excel 解析只负责把单元格还原成 Python 值；本模块负责：
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from agent_eval.core.exceptions import ValidationError
@@ -125,33 +126,70 @@ def resolve_references(
     env_map: dict[str, int],
     template_map: dict[str, int],
     model_map: dict[str, int],
+    env_error_reasons: dict[str, str] | None = None,
+    template_error_reasons: dict[str, str] | None = None,
+    model_error_reasons: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """把 *_code 引用解析成数据库 id；解析失败直接报错，不静默置空。"""
     resolved = dict(record)
     if resolved.get("environment_code"):
         code = str(resolved.pop("environment_code"))
         if code not in env_map:
-            raise ValidationError(f"环境编码不存在: {code}")
+            raise ValidationError((env_error_reasons or {}).get(code) or f"环境编码不存在: {code}")
         resolved["environment_id"] = env_map[code]
     if resolved.get("simulator_template_code"):
         code = str(resolved.pop("simulator_template_code"))
         if code not in template_map:
-            raise ValidationError(f"模拟器模板编码不存在: {code}")
+            raise ValidationError(
+                (template_error_reasons or {}).get(code) or f"模拟器模板编码不存在: {code}"
+            )
         resolved["simulator_template_id"] = template_map[code]
     if resolved.get("judge_template_code"):
         code = str(resolved.pop("judge_template_code"))
         if code not in template_map:
-            raise ValidationError(f"裁判模板编码不存在: {code}")
+            raise ValidationError(
+                (template_error_reasons or {}).get(code) or f"裁判模板编码不存在: {code}"
+            )
         resolved["judge_template_id"] = template_map[code]
     codes = resolved.pop("judge_model_codes", None)
     if codes is not None:
         id_list: list[int] = []
         for code in codes:
-            if str(code) not in model_map:
-                raise ValidationError(f"裁判模型编码不存在: {code}")
-            id_list.append(model_map[str(code)])
+            code_str = str(code)
+            if code_str not in model_map:
+                raise ValidationError(
+                    (model_error_reasons or {}).get(code_str) or f"裁判模型编码不存在: {code}"
+                )
+            id_list.append(model_map[code_str])
         resolved["judge_model_ids"] = id_list
     return resolved
+
+
+_MODEL_CODE_SPLIT_RE = re.compile(r"[,，;；、\r\n]+")
+
+
+def split_model_codes(value: Any) -> list[str]:
+    """统一拆分裁判模型编码列表（兼容英文/中文逗号、分号、顿号与换行）。"""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if text:
+                out.extend(split_model_codes(text))
+        return out
+    text = str(value).strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [str(item).strip() for item in parsed if str(item).strip()]
+    return [part.strip() for part in _MODEL_CODE_SPLIT_RE.split(text) if part.strip()]
 
 
 # ---------------------------------------------------------------------- #
@@ -172,6 +210,12 @@ def _coerce_json(key: str, value: Any) -> Any:
 
 
 def _coerce_list(key: str, value: Any) -> list[str] | None:
+    if key == "judge_model_codes":
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return split_model_codes(value)
     if value is None:
         return None
     if isinstance(value, list):

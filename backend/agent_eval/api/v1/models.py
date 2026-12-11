@@ -19,6 +19,7 @@ from agent_eval.api.v1.asset_collaboration_routes import (
 from agent_eval.api.v1.serializers import model_to_out
 from agent_eval.core.asset_scope import (
     can_reveal_asset_secret_async,
+    clear_deprecated_if_reactivated,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -458,6 +459,7 @@ async def update_model(
         old_extra_params = copy.deepcopy(model.extra_params)
         for key, value in data.items():
             setattr(model, key, value)
+        clear_deprecated_if_reactivated(model, is_active=data.get("is_active"))
         _apply_connection_defaults(model)
         _assert_model_targets_allowed(model)
         # P2-12：extra_params 中的 *** 占位符保留库中原值

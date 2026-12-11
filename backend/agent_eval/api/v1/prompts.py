@@ -15,7 +15,9 @@ from agent_eval.api.v1.asset_collaboration_routes import (
     register_collaboration_routes,
 )
 from agent_eval.core.asset_scope import (
+    bump_l2_cache_epochs,
     can_manage_domain_assets,
+    clear_deprecated_if_reactivated,
     resolve_default_prompt_by_type,
     resolve_scope_target,
     scope_unique_conditions,
@@ -303,6 +305,7 @@ async def list_domain_candidates(
         conditions = [
             PromptTemplate.project_id.in_(list(project_map)),
             PromptTemplate.is_active.is_(True),
+            PromptTemplate.deprecated_at.is_(None),
         ]
         keyword_filter = keyword_condition(
             (PromptTemplate.name, PromptTemplate.code), keyword
@@ -467,6 +470,7 @@ async def resolve_default_prompt(
             .where(
                 PromptTemplate.template_type == template_type,
                 PromptTemplate.is_active.is_(True),
+                PromptTemplate.deprecated_at.is_(None),
             )
         )
     ).scalars().all()
@@ -677,6 +681,8 @@ async def publish_template_to_domain(
         next_version = int(target.current_version) + 1
         target.current_version = next_version
         target.updated_by = user.username
+        if getattr(source, "deprecated_at", None) is None:
+            clear_deprecated_if_reactivated(target, is_active=True)
         action = "version_added"
     # 本地派生基线对齐到最新域版本（消除「上游已更新」遮蔽）；源副本可能位于对端阶段项目，
     # 需在受控 bypass 中修改，避免触发当前项目的租户一致性校验。
@@ -739,6 +745,11 @@ async def publish_template_to_domain(
     )
     await db.commit()
     await notify_completed_asset_approvals(completed, user)
+    await bump_l2_cache_epochs(
+        project_id=int(project.id),
+        domain_id=int(project.domain_id),
+        platform=False,
+    )
     return PromptOut.model_validate(await _reload_template(db, target.id))
 
 
@@ -767,11 +778,12 @@ async def update_template(
         user,
         existing_scope=template.scope_type,
     )
+    target.apply(template)
+    updates = payload.model_dump(exclude_unset=True, exclude={"scope"})
     async with scope_write_context(db, target):
-        for key, value in payload.model_dump(
-            exclude_unset=True, exclude={"scope"}
-        ).items():
+        for key, value in updates.items():
             setattr(template, key, value)
+        clear_deprecated_if_reactivated(template, is_active=updates.get("is_active"))
         template.updated_by = operator
         if target.scope == "DOMAIN":
             write_audit(

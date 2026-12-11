@@ -741,7 +741,15 @@ onMounted(() => {
           >
             <div class="flex items-center justify-between gap-2">
               <span class="truncate text-sm font-medium text-slate-800">{{ item.name }}</span>
-              <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
+              <div class="flex shrink-0 items-center gap-1">
+                <StatusPill :status="item.is_active ? 'ACTIVE' : 'DISABLED'" size="sm" />
+                <span
+                  v-if="item.deprecated_at"
+                  class="rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                >
+                  已下线
+                </span>
+              </div>
             </div>
             <p class="mt-1 font-mono text-[10px] text-slate-600">{{ item.code }}</p>
 <span

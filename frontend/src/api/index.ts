@@ -352,6 +352,7 @@ export const api = {
       keyword?: string
       is_active?: boolean
       provider_type?: string
+      include_deprecated?: boolean
       page?: number
       page_size?: number
     }) => http.get<Page<TelemetryProvider>>('/telemetry-providers', query),

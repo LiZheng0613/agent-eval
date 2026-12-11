@@ -15,6 +15,7 @@ from agent_eval.api.v1.asset_collaboration_routes import (
 )
 from agent_eval.core.asset_scope import (
     can_reveal_asset_secret_async,
+    clear_deprecated_if_reactivated,
     resolve_scope_target,
     scope_unique_conditions,
     scope_write_context,
@@ -206,12 +207,13 @@ async def list_providers(
     keyword: str | None = None,
     is_active: bool | None = None,
     provider_type: str | None = None,
+    include_deprecated: bool = Query(default=False, description="是否包含已下线停用的底座"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> Page[TelemetryProviderOut]:
-    conditions = [TelemetryProvider.deprecated_at.is_(None)]
+    conditions = [] if include_deprecated else [TelemetryProvider.deprecated_at.is_(None)]
     if is_active is not None:
         conditions.append(TelemetryProvider.is_active.is_(is_active))
     if provider_type:
@@ -356,6 +358,7 @@ async def update_provider(
     async with scope_write_context(db, target):
         for key, value in data.items():
             setattr(provider, key, value)
+        clear_deprecated_if_reactivated(provider, is_active=data.get("is_active"))
         _audit_provider(db, user, "asset:domain_updated", provider, target)
         await db.commit()
     # P0-1：更新响应与详情/列表同一门禁——仅 environment:secret_read（且非 PAT、

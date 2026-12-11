@@ -2046,6 +2046,15 @@ onBeforeUnmount(() => {
           去回收站恢复编号
         </button>
         <button class="btn-ghost" :disabled="importRunning" @click="importOpen = false">取消</button>
+        <button
+          v-if="importFile"
+          class="btn-ghost"
+          :disabled="importBusy"
+          title="在设置页补充模型密钥或启用模板后，可不关弹窗直接重新校验当前 Excel"
+          @click="previewImport"
+        >
+          {{ importPreviewing ? '校验中…' : '重新校验' }}
+        </button>
         <button class="btn-primary" :disabled="importBusy || !importHasWrites" @click="confirmImport">
           {{ importRunning ? '导入中…' : `确认导入（${importPreview?.created ?? 0} 新增 / ${importPreview?.updated ?? 0} 更新）` }}
         </button>

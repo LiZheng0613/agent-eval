@@ -124,7 +124,11 @@ async def resolve_model(
         model = (
             await db.execute(
                 select(ModelConfig)
-                .where(ModelConfig.role == role, ModelConfig.is_active.is_(True))
+                .where(
+                    ModelConfig.role == role,
+                    ModelConfig.is_active.is_(True),
+                    ModelConfig.deprecated_at.is_(None),
+                )
                 .order_by(_scope_rank(), ModelConfig.id.asc())
                 .limit(1)
             )
@@ -166,7 +170,11 @@ async def resolve_unique_active(db: AsyncSession, role: ModelRole | str) -> Mode
     rows = (
         await db.execute(
             select(ModelConfig)
-            .where(ModelConfig.role == role_value, ModelConfig.is_active.is_(True))
+            .where(
+                ModelConfig.role == role_value,
+                ModelConfig.is_active.is_(True),
+                ModelConfig.deprecated_at.is_(None),
+            )
             .order_by(_scope_rank(), ModelConfig.id.asc())
         )
     ).scalars().all()

@@ -2421,6 +2421,7 @@ async def _collect_task_results(
             template_codes,
             project_id=current_project_id(),
             domain_id=current_domain_id(),
+            active_only=False,
         )
         template_names = {
             str(code): str(template.name)

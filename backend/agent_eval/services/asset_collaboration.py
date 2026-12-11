@@ -17,7 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.asset_scope import (
     ScopeTarget,
+    bump_l2_cache_epochs,
     can_manage_domain_assets,
+    clear_deprecated_if_reactivated,
     resolve_scope_target,
     scope_write_context,
 )
@@ -479,6 +481,32 @@ def _invalidate_model_cache_if_needed(spec: AssetSpec) -> None:
         invalidate_model_cache()
 
 
+async def _invalidate_asset_cache(
+    spec: AssetSpec,
+    *,
+    project_id: int | None = None,
+    domain_id: int | None = None,
+    platform: bool = False,
+) -> None:
+    """协作变更落库后同步清理模型内存快照与 Redis L2 资产缓存。"""
+    _invalidate_model_cache_if_needed(spec)
+    try:
+        await bump_l2_cache_epochs(
+            project_id=project_id,
+            domain_id=domain_id,
+            platform=platform,
+        )
+    except Exception:
+        logger.warning(
+            "协作变更后刷新 L2 缓存失败 resource=%s project=%s domain=%s platform=%s",
+            spec.resource,
+            project_id,
+            domain_id,
+            platform,
+            exc_info=True,
+        )
+
+
 async def _load_visible(db: AsyncSession, spec: AssetSpec, asset_id: int) -> Any:
     assert spec.model is not None
     asset = await db.get(spec.model, asset_id)
@@ -594,7 +622,7 @@ async def fork_asset(
     await db.flush()
     await db.commit()
     await db.refresh(forked)
-    _invalidate_model_cache_if_needed(spec)
+    await _invalidate_asset_cache(spec, project_id=info.id, platform=False)
     return forked
 
 
@@ -848,6 +876,9 @@ async def publish_asset_to_domain(
                 and hasattr(target, "is_active")
             ):
                 target.is_active = True
+            if getattr(source, "deprecated_at", None) is None:
+                # 覆盖发布未废弃的新版本时解除目标原有的下线停用标记，避免后续补密启用后仍无法解析
+                clear_deprecated_if_reactivated(target, is_active=True)
             setattr(target, spec.version_attr, _version_of(target, spec) + 1)
             action = "version_added"
         if _is_prompt_spec(spec):
@@ -897,10 +928,11 @@ async def publish_asset_to_domain(
             await _commit_with_deadlock_guard(db)
         await db.refresh(target)
     await notify_completed_asset_approvals(completed, user)
-    _invalidate_model_cache_if_needed(spec)
     if not commit:
-        # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 统一发通知
+        # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 统一发通知并刷新缓存
+        _invalidate_model_cache_if_needed(spec)
         return target
+    await _invalidate_asset_cache(spec, domain_id=int(info.domain_id), platform=False)
     try:
         from agent_eval.services.notifications.emitter import emit_notification_event
 
@@ -985,7 +1017,7 @@ async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, 
     )
     await db.commit()
     await db.refresh(asset)
-    _invalidate_model_cache_if_needed(spec)
+    await _invalidate_asset_cache(spec, project_id=info.id, platform=False)
     return {"asset": asset, "changed_fields": changed, "upstream_version": _version_of(upstream, spec)}
 
 
@@ -1042,6 +1074,12 @@ async def deprecate_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user
             resource_id=asset.id,
         )
         await db.commit()
+    await _invalidate_asset_cache(
+        spec,
+        project_id=getattr(asset, "project_id", None),
+        domain_id=getattr(asset, "domain_id", None),
+        platform=(getattr(asset, "project_id", None) is None and getattr(asset, "domain_id", None) is None),
+    )
     return asset
 
 
@@ -1152,7 +1190,10 @@ async def promote_to_platform(
             await _commit_with_deadlock_guard(db)
         await db.refresh(target)
     await notify_completed_asset_approvals(completed, user)
-    _invalidate_model_cache_if_needed(spec)
+    if commit:
+        await _invalidate_asset_cache(spec, platform=True)
+    else:
+        _invalidate_model_cache_if_needed(spec)
     return {"status": "PROMOTED", "id": target.id, "code": code}
 
 
