@@ -66,17 +66,19 @@ async def _start_raw_http_server(
     return server, port
 
 
+@pytest.mark.parametrize("raw_body", [b"", b"   \n\t  "])
 async def test_target_api_empty_http_body_raises_retryable_env_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, raw_body: bytes
 ) -> None:
-    """非流式 HTTP 200 返回空响应体时，直接抛出可重试的 TargetApiError(ENV)。"""
+    """非流式 HTTP 200 返回空或纯空白响应体时，直接抛出可重试的 TargetApiError(ENV)。"""
     monkeypatch.setattr(
         "agent_eval.services.adapter.target_api.assert_url_allowed",
         lambda *args, **kwargs: asyncio.sleep(0),
     )
     server, port = await _start_raw_http_server(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        + f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n".encode()
+        + raw_body
     )
     adapter = TargetApiAdapter(_env(port, is_stream=False))
     try:
@@ -519,4 +521,186 @@ def test_extract_final_answer_treats_empty_containers_and_blank_lists_as_none() 
         is None
     )
     assert extract_final_answer({"data": {"answer": 0}}) == "0"
+
+
+async def test_extract_response_large_and_rules_treat_empty_values_as_none() -> None:
+    """条件规则与超大报文简单路径遇到空容器/纯空白时，均视为无实际取值返回。"""
+    from agent_eval.services.adapter.extraction import ExtractionContext
+    from agent_eval.services.adapter.extractor import (
+        EXTRACT_MAX_DOCUMENT_BYTES,
+        extract_final_answer,
+        extract_response,
+    )
+
+    spec = {
+        "rules": [{"path": "$._frames[*].data.answer"}],
+        "fallback_content": False,
+    }
+    ctx = ExtractionContext(
+        payload={},
+        frames=[{"data": {"answer": {}}}, {"data": {"answer": "   "}}],
+        content="",
+    )
+    assert extract_final_answer(ctx, {"final_answer": spec}) is None
+
+    huge_payload = {
+        "data": {"answer": "   "},
+        "padding": "x" * (EXTRACT_MAX_DOCUMENT_BYTES + 1024),
+    }
+    final_answer, _fields, _trace = await extract_response(
+        huge_payload, {"final_answer": "$.data.answer"}
+    )
+    assert final_answer is None
+
+
+async def test_empty_response_attempt_one_retries_and_passes_on_attempt_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """端到端重试演练：第 1 次空返回落 ERROR(ENV) 且不跑裁判，第 2 次恢复正常则跑裁判通过。"""
+    from agent_eval.services.engine.error_policy import RETRYABLE_ERROR_KINDS
+
+    attempts_seen: list[dict[str, Any]] = []
+    judge_calls = 0
+
+    async def fake_create_execution(self: CaseExecutor, **kwargs: Any) -> tuple[int, str | None]:
+        return int(kwargs["attempt_no"]), None
+
+    async def fake_load_ctx(*args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            env=SimpleNamespace(
+                id=1,
+                secret_values=set(),
+                session_mode="SERVER_RETURNED",
+                telemetry_provider_id=None,
+            ),
+            judge_models=[SimpleNamespace(id=1, name="j", model_name="m")],
+            judge_prompt="评分",
+            judge_strategy="VETO",
+            pass_threshold=60.0,
+            simulator_model=None,
+            simulator_prompt="",
+            simulator_prompt_version=1,
+            judge_prompt_version=1,
+            self_check_prompt="",
+            self_check_template_code=None,
+            self_check_template_name=None,
+            self_check_prompt_version=None,
+        )
+
+    class _Session:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+    call_index = 0
+
+    class _FlakyAdapter:
+        def __init__(self, env: Any) -> None:
+            self.env = env
+            self.sensitive_values: set[str] = set()
+
+        async def chat(self, *args: Any, **kwargs: Any) -> TargetResponse:
+            nonlocal call_index
+            call_index += 1
+            if call_index == 1:
+                return TargetResponse(final_answer="", latency_ms=5.0, status_code=200)
+            return TargetResponse(final_answer="本月账单合计 100 元。", latency_ms=8.0, status_code=200)
+
+        async def aclose(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    async def fake_complete(
+        self: CaseExecutor, ctx: Any, snapshot: Any, conv: Any, wall_ms: float
+    ) -> RunOutcome:
+        nonlocal judge_calls
+        judge_calls += 1
+        return RunOutcome(
+            status=ExecutionStatus.PASS,
+            pass_flag=True,
+            total_score=95.0,
+            termination_status=TerminationStatus.COMPLETED,
+            turns_used=len(conv.records),
+            latency_ms=wall_ms,
+            ttft_ms=5.0,
+            simulator_tokens=0,
+            judge_tokens=10,
+            rule_result=None,
+            judge_result={"pass": True, "total_score": 95.0},
+            judges=[],
+        )
+
+    async def fake_mark_error(
+        self: CaseExecutor, execution_id: int, exc: Exception, **kwargs: Any
+    ) -> None:
+        attempts_seen.append(
+            {
+                "execution_id": execution_id,
+                "status": ExecutionStatus.ERROR,
+                "error_kind": classify_exception(exc),
+                "total_score": None,
+            }
+        )
+
+    async def fake_finalize(
+        self: CaseExecutor, execution_id: int, outcome: RunOutcome, ctx: Any, **kwargs: Any
+    ) -> bool:
+        attempts_seen.append(
+            {
+                "execution_id": execution_id,
+                "status": outcome.status,
+                "error_kind": outcome.error_kind,
+                "total_score": outcome.total_score,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(CaseExecutor, "_create_execution", fake_create_execution)
+    monkeypatch.setattr(executor_module, "SessionLocal", lambda: _Session())
+    monkeypatch.setattr(executor_module, "load_execution_context", fake_load_ctx)
+    monkeypatch.setattr(
+        CaseExecutor, "_bind_environment", lambda self, *args, **kwargs: asyncio.sleep(0)
+    )
+    monkeypatch.setattr(
+        CaseExecutor, "_save_turn", lambda self, *args, **kwargs: asyncio.sleep(0)
+    )
+    monkeypatch.setattr(executor_module, "TargetApiAdapter", _FlakyAdapter)
+    monkeypatch.setattr(CaseExecutor, "_complete", fake_complete)
+    monkeypatch.setattr(CaseExecutor, "_finalize", fake_finalize)
+    monkeypatch.setattr(CaseExecutor, "_mark_error", fake_mark_error)
+
+    task_cfg = SimpleNamespace(
+        retry_on_error=False,
+        max_error_retries=0,
+        retry_on_env_error=True,
+        max_env_retries=2,
+    )
+    attempt = 0
+    while True:
+        attempt += 1
+        exec_id = await CaseExecutor().execute(
+            case_id=10,
+            case_version=1,
+            snapshot={"case_type": "SINGLE", "query": "本月账单多少？"},
+            attempt_no=attempt,
+        )
+        last = attempts_seen[-1]
+        assert last["execution_id"] == exec_id
+        kind = last["error_kind"]
+        if not kind or kind not in RETRYABLE_ERROR_KINDS:
+            break
+        limit = _retry_limit_for(task_cfg, kind)  # type: ignore[arg-type]
+        if attempt > limit:
+            break
+
+    assert judge_calls == 1
+    assert attempts_seen == [
+        {"execution_id": 1, "status": ExecutionStatus.ERROR, "error_kind": ERROR_KIND_ENV, "total_score": None},
+        {"execution_id": 2, "status": ExecutionStatus.PASS, "error_kind": None, "total_score": 95.0},
+    ]
+
 
