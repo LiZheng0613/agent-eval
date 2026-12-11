@@ -131,7 +131,8 @@ python scripts/seed_environment_runs.py --project-code ask-plan-qa --env-code PL
 | | `CAUSE-QA-OFFLINE` | 已停用 |
 
 所有环境密码、变量密文、模型 API Key、Telemetry 鉴权密文、通知通道密钥均经 Fernet
-`encrypt_value` 加密落库；PAT / 邀请码仅存 SHA-256 哈希与脱敏前缀。
+`encrypt_value` 加密落库；PAT / 邀请码鉴权使用 SHA-256 哈希与脱敏前缀。PAT 另存 Fernet
+加密明文，仅用于令牌持有人本人再次查看（`GET /auth/tokens/{id}/secret`，写审计日志）。
 
 ## 5. 用例矩阵与流转
 

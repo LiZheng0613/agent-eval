@@ -247,7 +247,38 @@ async def create_my_token(
         expires_in_days=payload.expires_in_days,
     )
     logger.info("签发 MCP 令牌 user_id=%s scope_type=%s ip=%s path=%s", user.id, token.scope_type, ip, path)
-    return {**token_out(token), "token": raw, "note": "明文令牌仅本次响应返回，请立即保存"}
+    return {**token_out(token), "token": raw, "note": "令牌明文可随时在令牌列表中再次查看，请妥善保管"}
+
+
+@router.get("/tokens/{token_id}/secret", summary="再次查看本人令牌明文")
+async def reveal_my_token(
+    token_id: int,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """仅令牌持有人本人可再次查看完整令牌；每次查看写入审计日志（不含明文）。"""
+    from agent_eval.services.auth.tokens import reveal_token
+
+    raw = await reveal_token(db, token_id=token_id, user=user)
+    return {"token": raw, "note": "请勿在公共场合展示令牌；怀疑泄露请立即吊销并重新签发"}
+
+
+@router.get("/tokens/scopes", summary="令牌可签发权限目录")
+async def token_scope_catalog_api(
+    scope_type: str = "PROJECT",
+    project_id: int | None = None,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """签发 MCP / API 令牌时渲染权限勾选框：按类型与项目实时裁剪可授予范围。"""
+    from agent_eval.services.auth.tokens import token_scope_catalog
+
+    return await token_scope_catalog(
+        db,
+        user=user,
+        scope_type=scope_type,
+        project_id=project_id,
+    )
 
 
 @router.delete("/tokens/{token_id}", summary="吊销本人令牌")

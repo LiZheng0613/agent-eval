@@ -16,6 +16,7 @@ from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser
+from agent_eval.core.crypto import DecryptionError, decrypt_value, encrypt_value
 from agent_eval.core.exceptions import (
     AppError,
     ConflictError,
@@ -27,6 +28,7 @@ from agent_eval.core.permissions import (
     ALL_PERMISSION_CODES,
     PAT_ALLOWED_PLATFORM_PERMISSIONS,
     PAT_FORBIDDEN_PERMISSIONS,
+    PERMISSION_CATALOG,
 )
 from agent_eval.core.project_scope import compute_project_permissions
 from agent_eval.core.security import ADMIN_TOKEN_PREFIX, PAT_PREFIX, hash_api_token
@@ -75,6 +77,60 @@ def validate_scopes(scopes: list[str], *, scope_type: str) -> list[str]:
                 + ", ".join(forbidden)
             )
     return requested
+
+
+async def token_scope_catalog(
+    db: AsyncSession,
+    *,
+    user: CurrentUser,
+    scope_type: str,
+    project_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """令牌签发表单的权限目录：返回完整目录 + ``allowed`` 标记。
+
+    - ``GLOBAL``：仅超管可查看，全部权限可选（显式 scopes 仍由 ``validate_scopes`` 收敛）；
+    - ``PROJECT``：需指定 ``project_id``，按签发者在该项目的真实权限裁剪；
+    - ``USER``：剔除 ``PAT_FORBIDDEN_PERMISSIONS`` 中的平台 / 域治理 / 项目管理特权。
+
+    令牌本身（``is_pat``）不可查询该目录，避免令牌自举探测。
+    """
+    if user.is_pat:
+        raise ForbiddenError("令牌不能查询令牌权限目录")
+    scope_type = (scope_type or "PROJECT").upper()
+    if scope_type not in TOKEN_SCOPE_TYPES:
+        raise ValidationError("scope_type 仅支持 PROJECT / USER / GLOBAL")
+
+    allowed: set[str]
+    if scope_type == "GLOBAL":
+        if not is_platform_admin(user):
+            raise ForbiddenError("仅系统管理员可签发全局令牌")
+        allowed = set(ALL_PERMISSION_CODES)
+    elif scope_type == "USER":
+        allowed = set(ALL_PERMISSION_CODES) - PAT_FORBIDDEN_PERMISSIONS
+    else:
+        if project_id is None:
+            raise ValidationError("项目令牌权限目录必须指定 project_id")
+        project = await db.get(Project, int(project_id))
+        if project is None or not project.is_active:
+            raise NotFoundError("项目不存在或已停用")
+        perms, _ = await compute_project_permissions(db, user, project)
+        if "project:tokens:self" not in perms and "project:tokens:manage" not in perms:
+            raise ForbiddenError("需要 project:tokens:self 或 project:tokens:manage 权限才能签发项目令牌")
+        allowed = (set(perms) | PAT_ALLOWED_PLATFORM_PERMISSIONS) - PAT_FORBIDDEN_PERMISSIONS
+
+    return [
+        {
+            "code": item.code,
+            "name": item.name,
+            "module": item.module,
+            "action": item.action,
+            "description": item.description,
+            "scope": item.scope,
+            "sort": item.sort,
+            "allowed": item.code in allowed,
+        }
+        for item in PERMISSION_CATALOG
+    ]
 
 
 def _scope_matches(scopes: list[str], permission: str) -> bool:
@@ -146,6 +202,7 @@ async def issue_token(
         name=name,
         token_prefix=raw[:16],
         token_hash=hash_api_token(raw),
+        token_ciphertext=encrypt_value(raw),
         scopes=requested,
         scope_type=scope_type,
         expires_at=resolved_expires_at,
@@ -229,7 +286,39 @@ def token_out(token: SysApiToken) -> dict[str, Any]:
         "last_used_at": token.last_used_at,
         "revoked_at": token.revoked_at,
         "created_at": token.created_at,
+        # 历史令牌未保存密文，前端据此禁用「再次查看」
+        "can_reveal": bool(token.token_ciphertext),
     }
+
+
+async def reveal_token(db: AsyncSession, *, token_id: int, user: CurrentUser) -> str:
+    """再次查看本人令牌明文：仅持有人本人可读，且每次查看写入审计日志（不含明文）。"""
+    if user.is_pat:
+        raise ForbiddenError("令牌不能再次查看令牌明文")
+    token = await db.get(SysApiToken, int(token_id))
+    # 不区分「不存在」与「非本人」，避免横向枚举
+    if token is None or token.user_id != user.id:
+        raise NotFoundError("令牌不存在")
+    if not token.token_ciphertext:
+        raise ConflictError("该令牌为历史版本，无法再次查看明文，请吊销后重新签发")
+    try:
+        raw = decrypt_value(token.token_ciphertext)
+    except DecryptionError as exc:
+        raise ConflictError("令牌明文解密失败，请吊销后重新签发") from exc
+    write_audit(
+        db,
+        project_id=token.project_id,
+        user=user,
+        action="token.reveal",
+        resource="sys_api_token",
+        resource_id=token.id,
+        detail={
+            "scope_type": token.scope_type or "PROJECT",
+            "token_prefix": token.token_prefix,
+        },
+    )
+    await db.commit()
+    return raw or ""
 
 
 async def list_tokens_for_user(db: AsyncSession, user: CurrentUser, *, user_id: int | None = None) -> list[dict[str, Any]]:

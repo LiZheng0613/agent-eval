@@ -123,6 +123,10 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
     created_by: Mapped[str | None] = mapped_column(String(64))
     updated_by: Mapped[str | None] = mapped_column(String(64))
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # R-02：软删除前的原状态，恢复时还原；历史数据为空时按 ACTIVE 兜底。
+    deleted_from_status: Mapped[str | None] = mapped_column(
+        String(16), comment="软删除前的原状态（DRAFT/ACTIVE/DISABLED）"
+    )
 
     # ---- 答案契约判分（P0）----
     grading_mode: Mapped[str] = mapped_column(

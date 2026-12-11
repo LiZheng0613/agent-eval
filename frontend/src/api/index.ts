@@ -160,6 +160,12 @@ export interface CaseBatchDeleteResult {
   message: string
 }
 
+export interface CaseBatchRestoreResult {
+  restored: number
+  missing: number[]
+  message: string
+}
+
 export interface TaskBatchDeleteResult {
   deleted: number
   skipped: Array<{ task_id: number; reason: string }>
@@ -462,6 +468,18 @@ export const api = {
     update: (id: number, payload: Partial<CasePayload>) =>
       http.put<TestCase>(`/cases/${id}`, payload),
     remove: (id: number) => http.delete<MessageResponse>(`/cases/${id}`),
+    restore: (id: number) => http.post<TestCase>(`/cases/${id}/restore`),
+    restoreBatch: (payload: {
+      ids?: number[]
+      select_all?: boolean
+      keyword?: string
+      expected_count?: number
+      confirm_all?: boolean
+    }) => http.post<CaseBatchRestoreResult>('/cases/batch-restore', payload),
+    trash: (
+      query?: { keyword?: string; page?: number; page_size?: number },
+      signal?: AbortSignal,
+    ) => http.get<Page<TestCase>>('/cases/trash', query, signal),
     batchDelete: (payload: CaseBatchDeleteQuery) =>
       http.post<CaseBatchDeleteResult>('/cases/batch-delete', payload),
     revisions: (id: number, includeSnapshot = false) =>

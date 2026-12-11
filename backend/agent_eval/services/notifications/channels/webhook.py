@@ -70,7 +70,7 @@ class GenericWebhookChannel:
             },
             "body_template": {
                 "title": "请求体模板",
-                "description": "留空发送标准 JSON 信封；填写时经 Jinja2 沙箱渲染",
+                "description": "留空发送标准 JSON 信封；填写时经 Jinja2 沙箱渲染，可引用 event.* / recipient.* / agent_hint.*",
                 "anyOf": [{"type": "object"}, {"type": "string"}],
             },
             "timeout_seconds": {

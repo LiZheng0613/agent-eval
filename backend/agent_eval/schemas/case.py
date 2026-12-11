@@ -523,6 +523,10 @@ class CaseOut(ORMModel):
     updated_by: str | None
     created_at: datetime
     updated_at: datetime
+    # 软删除时间；仅回收站列表会返回非空值，普通列表/详情恒为 None。
+    deleted_at: datetime | None = None
+    # 软删除前原状态；仅回收站列表/恢复响应会返回非空值。
+    deleted_from_status: str | None = None
     grading_mode: str | None = None
     input_type: str | None = None
     as_of: str | None = None
@@ -707,6 +711,38 @@ class CaseBatchDeleteResult(BaseModel):
     missing: list[int] = Field(default_factory=list)
     matched_count: int = 0
     dry_run: bool = False
+    message: str
+
+
+class CaseBatchRestoreRequest(BaseModel):
+    """批量恢复软删除用例：按 ID 列表或“全部筛选结果”恢复。"""
+
+    ids: list[int] | None = Field(default=None, max_length=1000)
+    select_all: bool = False
+    keyword: str | None = None
+    # R-03：全选恢复时用于校验确认数量与筛选结果一致，防止 TOCTOU。
+    expected_count: int | None = Field(default=None, ge=0)
+    # R-03：超过服务端阈值时必须显式确认。
+    confirm_all: bool = False
+
+    @field_validator("keyword", mode="before")
+    @classmethod
+    def _strip_keyword(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @model_validator(mode="after")
+    def _require_restore_scope(self) -> CaseBatchRestoreRequest:
+        if not self.ids and not self.select_all:
+            raise ValueError("请提供待恢复的用例 ID，或选择恢复全部筛选结果")
+        return self
+
+
+class CaseBatchRestoreResult(BaseModel):
+    restored: int
+    missing: list[int] = Field(default_factory=list)
     message: str
 
 

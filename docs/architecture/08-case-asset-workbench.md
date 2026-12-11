@@ -139,6 +139,11 @@ erDiagram
 - `GET /api/v1/cases` & `GET /api/v1/cases/export` & `POST /api/v1/cases/batch-delete` 共用 `_apply_case_workbench_filters()`：
   - 支持 `keyword`, `case_type`, `status`, `tag`, `owner`, `environment_id`, `grading_mode`, `review_status`, `case_tier`, `risk_level`, `exec_env_id`, `exec_status`, `lucky_pass_only`, `custom_filters`（含 JSONB `@>` 多选过滤）及空值筛选（如特定字段未填写）。
   - `batch-delete` 强制检验至少有一条有效 SQL 过滤条件（阻止 `exec_env_id=0` / `custom_filters="{}"` / 纯空白参数退化为全库删除）并使用单条 `UPDATE ... WHERE id IN (SELECT ...)` 原子执行。
+- `GET /api/v1/cases/trash`（`case:delete`）分页列出软删除用例；`POST /api/v1/cases/{id}/restore`（`case:delete`）与 `POST /api/v1/cases/batch-restore`（`case:delete`，按 ID 最多 1000 条，或 `select_all=true` + `keyword` 恢复全部筛选结果）清除 `deleted_at` 并还原删除前状态；历史数据没有 `deleted_from_status` 时按 `ACTIVE` 兜底。
+  - 用例编号在软删期间仍被 `uq_test_case_project_code` 占用，恢复不会与现有用例冲突；导入遇到“编号被已删除用例占用”时引导到回收站恢复。
+  - 批量恢复逐条写入 `case:restore` 审计，并写一条 `case:batch_restore` 汇总审计；不存在、未删除或跨项目的 ID 进入 `missing`，不会被静默恢复。
+  - `select_all` 必须带项目上下文；前端传 `expected_count`，后端匹配数量不一致返回 `409`；超过 500 条需 `confirm_all=true`。
+  - 回收站前端提供「全选」：勾选即选中当前筛选下的全部软删除用例（跨分页），也支持逐条勾选；输入框未应用筛选时禁止全选/批量恢复；分页复用工作台同一 `PaginationBar`（含每页条数、跳页与统计口径）。
 
 ### 4.4 MCP 工具对齐（`mcp/tools/cases.py`）
 - `search_cases` 透传筛选参数并返回精简 `custom_fields` 摘要与轻量化 `exec_stat`。
@@ -159,6 +164,7 @@ erDiagram
    - 列表底部分页统一复用 `PaginationBar`（页码滑窗、每页条数、跳页），与任务/用户/审计等页面保持同一视觉规范；
    - 行内只保留「调试」主按钮，「更多」仅保留编辑、复制、删除三项；流转、黄金集、评审、冻结、导出等其余动作统一由 `CaseDetailView` 的「更多操作」承载，避免列表行菜单冗长；
    - 仅在勾选行时浮出批量操作栏（批量打标/设字段、批量执行、批量删除）；
+   - 顶部提供「回收站」入口（`case:delete`），支持按编号/名称/负责人搜索、分页查看软删除用例，支持单条恢复与「全选」跨分页批量恢复；导入预览命中“编号被已删除用例占用”时提供直达回收站的按钮；
    - 按 `effectiveView.layout` 切换 `CaseDataTable`（单行极简摘要 + 行点击跳转 `CaseDetailView`）、`CaseCardWall`（卡片点击跳转 `CaseDetailView`）或 `CaseSplitView`（左右等高并排 + 内嵌快捷画像）。
 3. **`CaseViewSettingsDrawer.vue`**：
    - 收纳**全部**视图切换与自定义配置能力（视图切换/新建/删除/设默认 + 布局 + 顶部搜索条件勾选 + 视图默认过滤规则 + 左侧分类与标签显隐及聚合维度 + 行密度/分组/排序 + 列显隐/固定/排序 + 管理自定义字段入口）；

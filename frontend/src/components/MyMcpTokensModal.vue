@@ -2,7 +2,7 @@
 /**
  * 我的 MCP 令牌弹窗（ARCH-001 §7 / §10）：
  * 全员管理本人 PROJECT / USER 令牌，超管可签发 GLOBAL ae_adm_；签发后一键复制 mcpServers JSON。
- * 明文令牌仅签发时展示一次，列表只显示前缀。
+ * 明文令牌可随时在列表中再次查看；列表默认只显示前缀，点击「查看」按需解密。
  * mode="create" 时只保留签发表单（供左下角「MCP 快捷创建」与个人中心创建入口复用）。
  */
 import { computed, ref, watch } from 'vue'
@@ -13,8 +13,9 @@ import McpTokenList from './McpTokenList.vue'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
-import type { ApiTokenItem } from '../types'
+import type { ApiTokenItem, TokenScopeOption } from '../types'
 import { copyText } from '../utils/clipboard'
+import { mcpServersJson } from '../utils/mcpToken'
 import SelectButton from './SelectButton.vue'
 
 const props = withDefaults(defineProps<{ open: boolean; mode?: 'manage' | 'create' }>(), {
@@ -31,8 +32,8 @@ const createOnly = computed(() => props.mode === 'create')
 const title = computed(() => (createOnly.value ? 'MCP 快捷创建' : '我的 MCP 令牌'))
 const subtitle = computed(() =>
   createOnly.value
-    ? '填写名称、类型与权限范围即可签发；明文令牌仅展示一次'
-    : '明文令牌仅签发时返回一次；列表仅显示前缀',
+    ? '填写名称、类型与权限范围即可签发；明文令牌可随时在列表中再次查看'
+    : '令牌明文可随时点击「查看」再次复制；吊销后立即失效',
 )
 const listRef = ref<{ refresh: () => Promise<void> } | null>(null)
 const issued = ref<ApiTokenItem | null>(null)
@@ -40,7 +41,15 @@ const copying = ref(false)
 
 const scopeType = ref<'PROJECT' | 'USER' | 'GLOBAL'>('PROJECT')
 const name = ref('')
-const scopesText = ref('case:read')
+const selectedScopes = ref<string[]>(['case:read'])
+/** 高级自定义 scopes（支持 module:* 通配符），与勾选项合并提交 */
+const customScopesText = ref('')
+/** 后端权限目录：allowed 标记当前令牌类型 / 项目下是否可授予 */
+const scopeCatalog = ref<TokenScopeOption[]>([])
+const scopeLoading = ref(false)
+const scopeLoadError = ref('')
+const scopeSearch = ref('')
+const collapsedScopeGroups = ref<string[]>([])
 const projectId = ref<number | null>(null)
 const allowedProjectIds = ref<number[]>([])
 /** 有效期输入框原文：清空时为 ""，统一解析为 null，避免把空字符串提交给后端触发 422 */
@@ -82,24 +91,84 @@ const needsExpiry = computed(() => scopeType.value === 'GLOBAL')
 const expiryValid = computed(
   () => !needsExpiry.value || (expiresDays.value !== null && expiresDays.value >= 1 && expiresDays.value <= 365),
 )
-const canIssue = computed(
-  () =>
-    name.value.trim().length > 0 &&
-    scopesText.value.trim().length > 0 &&
-    expiryValid.value &&
-    (!needsProject.value || projectId.value !== null),
-)
 const selectedScope = computed(
   () => scopeOptions.value.find((option) => option.value === scopeType.value) ?? scopeOptions.value[0],
 )
+
+const SCOPE_GROUP_DEFS = [
+  { key: 'case', label: '用例与流转', modules: ['case', 'case_flow'] },
+  { key: 'task', label: '任务与执行', modules: ['task', 'execution'] },
+  { key: 'asset', label: '资产与环境', modules: ['prompt', 'environment', 'model', 'capability', 'caliber'] },
+  { key: 'data', label: '数据与运营', modules: ['dashboard', 'stats', 'candidate', 'maintenance'] },
+  { key: 'team', label: '团队与通知', modules: ['project', 'notification'] },
+  { key: 'platform', label: '平台治理', modules: ['user', 'role', 'audit', 'ops', 'grader', 'domain'] },
+]
+
+const availableScopes = computed(() => scopeCatalog.value.filter((item) => item.allowed))
+const customScopeTokens = computed(() =>
+  Array.from(new Set(customScopesText.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))),
+)
+/** 高级输入框里当前类型 / 项目下不可授予的条目（含越界通配符），非空时禁止提交 */
+const invalidCustomScopes = computed(() =>
+  customScopeTokens.value.filter((token) => {
+    const direct = scopeCatalog.value.find((item) => item.code === token)
+    if (direct) return !direct.allowed
+    if (!token.endsWith(':*')) return true
+    const prefix = token.slice(0, -1)
+    const expanded = scopeCatalog.value.filter((item) => item.code.startsWith(prefix))
+    return expanded.length === 0 || !expanded.every((item) => item.allowed)
+  }),
+)
 const parsedScopes = computed(() =>
-  Array.from(new Set(scopesText.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))),
+  Array.from(
+    new Set([
+      ...selectedScopes.value.filter((code) => availableScopes.value.some((item) => item.code === code)),
+      ...customScopeTokens.value.filter((token) => !invalidCustomScopes.value.includes(token)),
+    ]),
+  ),
+)
+const canIssue = computed(
+  () =>
+    name.value.trim().length > 0 &&
+    !scopeLoading.value &&
+    parsedScopes.value.length > 0 &&
+    invalidCustomScopes.value.length === 0 &&
+    expiryValid.value &&
+    (!needsProject.value || projectId.value !== null),
 )
 
-/** MCP 服务完整地址：按当前站点 origin 拼接，复制即可直接使用 */
-function buildMcpUrl(): string {
-  return `${window.location.origin}/mcp`
+function scopeMatches(item: TokenScopeOption): boolean {
+  const keyword = scopeSearch.value.trim().toLowerCase()
+  if (!keyword) return true
+  return [item.name, item.code, item.description ?? ''].some((value) => value.toLowerCase().includes(keyword))
 }
+
+const scopeGroups = computed(() => {
+  const groups: Array<{ key: string; label: string; items: TokenScopeOption[]; allSelected: boolean }> = []
+  const knownModules = new Set<string>()
+  for (const def of SCOPE_GROUP_DEFS) {
+    def.modules.forEach((module) => knownModules.add(module))
+    const items = availableScopes.value.filter((item) => def.modules.includes(item.module) && scopeMatches(item))
+    if (items.length > 0) {
+      groups.push({
+        key: def.key,
+        label: def.label,
+        items,
+        allSelected: items.every((item) => selectedScopes.value.includes(item.code)),
+      })
+    }
+  }
+  const others = availableScopes.value.filter((item) => !knownModules.has(item.module) && scopeMatches(item))
+  if (others.length > 0) {
+    groups.push({
+      key: 'other',
+      label: '其他权限',
+      items: others,
+      allSelected: others.every((item) => selectedScopes.value.includes(item.code)),
+    })
+  }
+  return groups
+})
 
 watch(
   () => props.open,
@@ -114,6 +183,7 @@ watch(
     }
     if (!needsExpiry.value && (expiresDaysText.value === '' || expiresDaysText.value == null)) expiresDaysText.value = '30'
     if (!createOnly.value) listRef.value?.refresh()
+    void loadScopeCatalog()
   },
 )
 
@@ -127,8 +197,83 @@ watch(scopeType, (value) => {
   }
 })
 
-function parseScopes(): string[] {
-  return Array.from(new Set(scopesText.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)))
+// 类型或项目变化都会改变可授予范围，需重新拉取权限目录
+watch([scopeType, projectId], () => {
+  if (props.open) void loadScopeCatalog()
+})
+
+let scopeRequestSeq = 0
+
+async function loadScopeCatalog(): Promise<void> {
+  if (!props.open) return
+  if (needsProject.value && projectId.value === null) {
+    scopeCatalog.value = []
+    scopeLoadError.value = ''
+    scopeLoading.value = false
+    return
+  }
+  const seq = ++scopeRequestSeq
+  scopeLoading.value = true
+  scopeLoadError.value = ''
+  try {
+    const rows = await onboardingApi.tokens.scopes({
+      scope_type: scopeType.value,
+      project_id: needsProject.value ? projectId.value : null,
+    })
+    if (seq !== scopeRequestSeq) return
+    scopeCatalog.value = rows
+    const allowed = new Set(rows.filter((row) => row.allowed).map((row) => row.code))
+    selectedScopes.value = selectedScopes.value.filter((code) => allowed.has(code))
+  } catch (exc) {
+    if (seq !== scopeRequestSeq) return
+    scopeCatalog.value = []
+    scopeLoadError.value = exc instanceof ApiError ? exc.message : '权限目录加载失败'
+  } finally {
+    if (seq === scopeRequestSeq) scopeLoading.value = false
+  }
+}
+
+function isScopeSelected(code: string): boolean {
+  return selectedScopes.value.includes(code)
+}
+
+function toggleScope(code: string): void {
+  selectedScopes.value = isScopeSelected(code)
+    ? selectedScopes.value.filter((item) => item !== code)
+    : [...selectedScopes.value, code]
+}
+
+function toggleScopeGroup(group: { items: TokenScopeOption[]; allSelected: boolean }): void {
+  const codes = group.items.map((item) => item.code)
+  selectedScopes.value = group.allSelected
+    ? selectedScopes.value.filter((code) => !codes.includes(code))
+    : Array.from(new Set([...selectedScopes.value, ...codes]))
+}
+
+function selectAllScopes(): void {
+  selectedScopes.value = availableScopes.value.map((item) => item.code)
+}
+
+function clearScopes(): void {
+  selectedScopes.value = []
+  customScopesText.value = ''
+}
+
+function removeScope(code: string): void {
+  selectedScopes.value = selectedScopes.value.filter((item) => item !== code)
+  if (customScopeTokens.value.includes(code)) {
+    customScopesText.value = customScopeTokens.value.filter((item) => item !== code).join(', ')
+  }
+}
+
+function isScopeGroupCollapsed(key: string): boolean {
+  return collapsedScopeGroups.value.includes(key)
+}
+
+function toggleScopeGroupCollapsed(key: string): void {
+  collapsedScopeGroups.value = isScopeGroupCollapsed(key)
+    ? collapsedScopeGroups.value.filter((item) => item !== key)
+    : [...collapsedScopeGroups.value, key]
 }
 
 function toggleAllowed(id: number): void {
@@ -143,7 +288,7 @@ async function createToken(): Promise<void> {
   try {
     const created = await onboardingApi.tokens.create({
       name: name.value.trim(),
-      scopes: parseScopes(),
+      scopes: [...parsedScopes.value],
       scope_type: scopeType.value,
       project_id: needsProject.value ? projectId.value : null,
       allowed_project_ids: scopeType.value === 'USER' && allowedProjectIds.value.length ? allowedProjectIds.value : null,
@@ -158,12 +303,6 @@ async function createToken(): Promise<void> {
   } finally {
     creating.value = false
   }
-}
-
-function mcpServersJson(token: ApiTokenItem): string {
-  const header: Record<string, string> = { Authorization: `Bearer ${token.token ?? '<TOKEN>'}` }
-  if (token.scope_type === 'PROJECT' && token.project_id) header['X-Project-Id'] = String(token.project_id)
-  return JSON.stringify({ mcpServers: { 'agent-eval': { url: buildMcpUrl(), type: 'http', headers: header } } }, null, 2)
 }
 
 async function copyJson(token: ApiTokenItem): Promise<void> {
@@ -196,8 +335,8 @@ function close(): void {
             </svg>
           </span>
           <div class="min-w-0">
-            <p class="text-sm font-semibold text-emerald-800">令牌已签发，请立即保存</p>
-            <p class="mt-0.5 text-[11px] leading-relaxed text-emerald-700">出于安全考虑，明文令牌仅在此处展示一次，关闭后无法再次查看。</p>
+            <p class="text-sm font-semibold text-emerald-800">令牌已签发</p>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-emerald-700">可在「我的 MCP 令牌」列表中点击「查看」再次复制完整令牌，无需重新签发。</p>
           </div>
         </div>
         <div class="mt-3 rounded-xl border border-emerald-200 bg-white p-3">
@@ -279,20 +418,129 @@ function close(): void {
         </div>
 
         <div class="min-w-0">
-          <label class="label" for="mcp-token-scopes">权限范围 <span class="text-rose-500">*</span></label>
-          <input id="mcp-token-scopes" v-model="scopesText" class="input font-mono" placeholder="case:read, task:read" />
-          <div class="mt-1 flex flex-wrap items-center gap-1.5">
-            <span class="text-[10.5px] text-slate-500">已解析 {{ parsedScopes.length }} 项 · 逗号或空格分隔</span>
-            <button
-              v-for="preset in ['case:read', 'task:read', 'execution:read']"
-              :key="preset"
-              type="button"
-              class="rounded-md border border-line-soft bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500 transition hover:border-brand-edge hover:text-brand"
-              @click="scopesText = parsedScopes.includes(preset) ? scopesText : [scopesText.trim(), preset].filter(Boolean).join(', ')"
-            >
-              + {{ preset }}
-            </button>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="label !mb-0">权限范围 <span class="text-rose-500">*</span></label>
+            <div class="flex items-center gap-2 text-[10.5px] text-slate-500">
+              <span>已选 <b class="font-semibold text-ink-soft">{{ parsedScopes.length }}</b> 项</span>
+              <button
+                type="button"
+                class="font-medium text-brand transition hover:text-brand-deep disabled:cursor-not-allowed disabled:opacity-40"
+                :disabled="!availableScopes.length"
+                @click="selectAllScopes"
+              >全选</button>
+              <button type="button" class="font-medium text-slate-500 transition hover:text-ink" @click="clearScopes">清空</button>
+            </div>
           </div>
+
+          <!-- 已选权限：勾选项 + 高级自定义共用同一组 chips -->
+          <div v-if="parsedScopes.length" class="mt-1.5 flex flex-wrap gap-1.5">
+            <span
+              v-for="code in parsedScopes"
+              :key="code"
+              class="inline-flex items-center gap-1 rounded-md border border-brand-edge bg-brand-soft/40 px-1.5 py-0.5 font-mono text-[10px] text-brand-deep"
+            >
+              {{ code }}
+              <button
+                type="button"
+                class="leading-none text-brand/70 transition hover:text-rose-600"
+                :aria-label="`移除权限 ${code}`"
+                @click="removeScope(code)"
+              >×</button>
+            </span>
+          </div>
+
+          <!-- 权限目录搜索 / 加载状态 -->
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <label class="flex h-8 min-w-[180px] flex-1 items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 text-slate-400 transition focus-within:border-brand-edge focus-within:ring-2 focus-within:ring-brand/10">
+              <svg class="h-3.5 w-3.5 flex-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path stroke-linecap="round" d="m20 20-3.5-3.5" />
+              </svg>
+              <input
+                v-model="scopeSearch"
+                type="search"
+                class="w-full border-0 bg-transparent text-[11px] text-ink outline-hidden placeholder:text-slate-400"
+                placeholder="搜索权限名称或权限码"
+                autocomplete="off"
+              />
+            </label>
+            <span v-if="scopeLoading" class="text-[10.5px] text-slate-500">权限目录加载中…</span>
+            <button
+              v-else-if="scopeLoadError"
+              type="button"
+              class="text-[10.5px] font-medium text-rose-600 transition hover:underline"
+              @click="loadScopeCatalog"
+            >{{ scopeLoadError }} · 重试</button>
+          </div>
+
+          <!-- 按模块分组勾选 -->
+          <div class="mt-2 max-h-[248px] overflow-y-auto rounded-xl border border-line-soft bg-canvas/40 p-2">
+            <section
+              v-for="group in scopeGroups"
+              :key="group.key"
+              class="border-b border-line-soft/70 py-1 last:border-b-0"
+            >
+              <div class="flex items-center gap-2 px-1 py-1">
+                <button
+                  type="button"
+                  class="grid h-4 w-4 shrink-0 place-items-center rounded text-slate-400 transition hover:bg-white hover:text-slate-600"
+                  :aria-expanded="!isScopeGroupCollapsed(group.key)"
+                  :aria-label="`${isScopeGroupCollapsed(group.key) ? '展开' : '收起'}${group.label}`"
+                  @click="toggleScopeGroupCollapsed(group.key)"
+                >
+                  <svg class="h-3 w-3 transition-transform duration-150" :class="isScopeGroupCollapsed(group.key) ? '-rotate-90' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+                <span class="text-[11px] font-semibold text-ink">{{ group.label }}</span>
+                <span class="text-[10px] text-slate-400">{{ group.items.filter((item) => isScopeSelected(item.code)).length }} / {{ group.items.length }}</span>
+                <button
+                  type="button"
+                  class="ml-auto rounded px-1 py-0.5 text-[10px] font-medium text-slate-500 transition hover:bg-white hover:text-brand-deep"
+                  @click="toggleScopeGroup(group)"
+                >{{ group.allSelected ? '清空本组' : '全选本组' }}</button>
+              </div>
+              <div v-show="!isScopeGroupCollapsed(group.key)" class="grid gap-1 pb-1 sm:grid-cols-2">
+                <label
+                  v-for="item in group.items"
+                  :key="item.code"
+                  class="flex min-w-0 cursor-pointer items-start gap-1.5 rounded-lg border px-1.5 py-1 transition"
+                  :class="isScopeSelected(item.code) ? 'border-brand-edge bg-white' : 'border-transparent hover:bg-white/70'"
+                >
+                  <input
+                    type="checkbox"
+                    class="mt-0.5 h-3 w-3 shrink-0 accent-indigo-600"
+                    :checked="isScopeSelected(item.code)"
+                    @change="toggleScope(item.code)"
+                  />
+                  <span class="min-w-0">
+                    <span class="block truncate text-[11px] leading-tight text-ink-soft" :title="item.description ?? item.name">{{ item.name }}</span>
+                    <code class="block truncate font-mono text-[9.5px] leading-tight text-slate-400" :title="item.code">{{ item.code }}</code>
+                  </span>
+                </label>
+              </div>
+            </section>
+            <p v-if="!scopeGroups.length && !scopeLoading" class="px-2 py-3 text-center text-[10.5px] text-slate-500">
+              {{ scopeLoadError ? '权限目录暂不可用' : scopeSearch ? '没有匹配的权限' : needsProject ? '请先选择项目' : '暂无可授予的权限' }}
+            </p>
+          </div>
+
+          <!-- 高级自定义：保留自由输入能力，同时校验越权 / 越界通配符 -->
+          <details class="mt-1.5 rounded-lg border border-line-soft bg-canvas/40 px-2.5 py-1.5">
+            <summary class="cursor-pointer select-none text-[10.5px] text-slate-500">高级：手动补充权限码（支持 case:* 通配符）</summary>
+            <input
+              v-model="customScopesText"
+              class="input mt-1.5 font-mono !py-1 text-[11px]"
+              placeholder="case:*, task:read"
+              aria-label="手动补充权限码"
+            />
+            <p v-if="invalidCustomScopes.length" class="mt-1 text-[10px] leading-relaxed text-rose-600">
+              当前类型 / 项目下不可授予：{{ invalidCustomScopes.join(', ') }}
+            </p>
+            <p v-else class="mt-1 text-[10px] leading-relaxed text-slate-500">
+              仅在勾选项之外确有需要时使用；通配符展开后命中的权限必须全部可授予。
+            </p>
+          </details>
         </div>
 
         <div class="flex items-start gap-2 rounded-xl border border-line-soft bg-canvas/60 px-3 py-2.5 text-[10.5px] leading-relaxed text-slate-500">
@@ -322,7 +570,7 @@ function close(): void {
     </div>
 
     <template #footer>
-      <span class="mr-auto hidden text-[11px] text-slate-500 sm:block">{{ createOnly ? '签发后请立即复制保存明文令牌。' : '明文令牌仅展示一次。' }}</span>
+      <span class="mr-auto hidden text-[11px] text-slate-500 sm:block">{{ createOnly ? '签发后可在令牌列表中随时查看与复制。' : '令牌明文可再次查看，请妥善保管。' }}</span>
       <button type="button" class="btn-ghost" @click="close">取消</button>
       <button type="submit" form="mcp-token-form" class="btn-primary" :disabled="!canIssue || creating">
         {{ creating ? '签发中…' : '签发令牌' }}

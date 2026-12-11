@@ -32,6 +32,7 @@ import type {
   UpstreamUpdateItem,
 } from '../../types'
 import { errorMessage } from '../../utils/errors'
+import { formatDateTime } from '../../utils/format'
 import { fetchAllPages, readPageSize, savePageSize } from '../../utils/pagination'
 import {
   applyFacetSelection,
@@ -83,6 +84,7 @@ const canSubmitPromotion = computed(
   () => canInProject('case_flow:promote_submit') || workspace.can('case_flow:promote_submit'),
 )
 const canDeleteCase = computed(() => canInProject('case:delete') || workspace.can('case:delete'))
+const canRestoreCase = computed(() => canDeleteCase.value)
 const isDevProject = computed(() => workspace.currentProject?.stage === 'DEV')
 const isQaProject = computed(() => workspace.currentProject?.stage === 'QA')
 
@@ -810,7 +812,7 @@ async function deleteCaseRow(item: TestCase): Promise<void> {
   const ok = await confirm({
     title: '删除用例',
     message: `确定删除用例 ${item.code} 吗？`,
-    detail: '删除为软删除，历史执行记录会保留。',
+    detail: '删除为软删除，历史执行记录会保留；可在用例回收站中恢复。',
     confirmText: '删除',
     icon: 'trash',
   })
@@ -882,6 +884,13 @@ const importStats = computed(() => {
 })
 const importHasWrites = computed(
   () => !!importPreview.value && importPreview.value.created + importPreview.value.updated > 0,
+)
+// 回收站上线后，把“编号被已删除用例占用”的失败直接引导到恢复入口。
+const importHasDeletedCodeConflict = computed(() =>
+  (importPreview.value?.items ?? []).some(
+    (item) =>
+      item.action === 'failed' && (item.message || '').includes('已删除的历史用例占用'),
+  ),
 )
 
 const ioMenuItems = computed<ActionMenuItem[]>(() => {
@@ -1088,7 +1097,7 @@ async function batchDeleteCases(): Promise<void> {
       detail: [
         matched !== count ? `服务端预演命中 ${matched} 条。` : '',
         missing.length ? `其中 ${missing.length} 条不存在或已删除，将被跳过。` : '',
-        '删除为软删除，历史执行记录会保留；删除后无法在用例列表中恢复。',
+        '删除为软删除，历史执行记录会保留；删除后可在用例回收站中恢复。',
         bulk ? '本次删除范围较大（接近项目全量或超过 500 条），请确认后提交。' : '',
       ]
         .filter(Boolean)
@@ -1127,6 +1136,217 @@ async function batchDeleteCases(): Promise<void> {
     toast.error(errorMessage(exc))
   } finally {
     batchDeleting.value = false
+  }
+}
+
+// ------------------------------------------------------------------ //
+// 回收站：软删除用例恢复
+// ------------------------------------------------------------------ //
+const trashOpen = ref(false)
+const trashItems = ref<TestCase[]>([])
+const trashTotal = ref(0)
+const trashPage = ref(1)
+const trashPageSize = ref(readPageSize('cases.trashPageSize', 20, PAGE_SIZE_OPTIONS))
+const trashKeyword = ref('')
+// R-01：列表实际生效的关键词必须与输入框解耦，避免“全选基于旧筛选、恢复按新输入”错位。
+const trashAppliedKeyword = ref('')
+const trashKeywordDirty = computed(
+  () => trashKeyword.value.trim() !== trashAppliedKeyword.value,
+)
+const trashLoading = ref(false)
+const restoringId = ref<number | null>(null)
+const trashSelectedIds = ref<number[]>([])
+const trashSelectAll = ref(false)
+const trashBatchRestoring = ref(false)
+const trashLatest = useLatestRequest()
+const trashSelectedCount = computed(() =>
+  trashSelectAll.value ? trashTotal.value : trashSelectedIds.value.length,
+)
+const allTrashSelected = computed(
+  () =>
+    trashSelectAll.value ||
+    (trashTotal.value > 0 && trashSelectedIds.value.length === trashTotal.value),
+)
+
+async function loadTrash(keywordOverride?: string): Promise<void> {
+  const run = trashLatest.begin()
+  const keyword = (keywordOverride ?? trashAppliedKeyword.value).trim()
+  trashLoading.value = true
+  try {
+    const data = await api.cases.trash(
+      {
+        keyword: keyword || undefined,
+        page: trashPage.value,
+        page_size: trashPageSize.value,
+      },
+      run.signal,
+    )
+    if (!run.isLatest()) return
+    trashAppliedKeyword.value = keyword
+    trashItems.value = data.items
+    trashTotal.value = data.total
+    if (data.total === 0) trashSelectAll.value = false
+    const visibleIds = new Set(data.items.map((item) => item.id))
+    trashSelectedIds.value = trashSelectedIds.value.filter((id) => visibleIds.has(id))
+    if (trashItems.value.length === 0 && trashPage.value > 1) {
+      trashPage.value -= 1
+      await loadTrash()
+    }
+  } catch (exc) {
+    if (!run.isLatest() || isAbortError(exc)) return
+    toast.error(errorMessage(exc))
+  } finally {
+    if (run.isLatest()) trashLoading.value = false
+  }
+}
+
+function openTrash(): void {
+  trashOpen.value = true
+  trashPage.value = 1
+  trashKeyword.value = ''
+  trashAppliedKeyword.value = ''
+  trashSelectedIds.value = []
+  trashSelectAll.value = false
+  void loadTrash()
+}
+
+function searchTrash(): void {
+  trashPage.value = 1
+  trashAppliedKeyword.value = trashKeyword.value.trim()
+  trashSelectedIds.value = []
+  trashSelectAll.value = false
+  void loadTrash()
+}
+
+function onTrashKeywordInput(): void {
+  if (!trashKeywordDirty.value) return
+  // 输入变化即退出选择，避免旧筛选下的选择被误用于新关键词。
+  trashSelectAll.value = false
+  trashSelectedIds.value = []
+}
+
+function changeTrashPage(next: number): void {
+  trashPage.value = next
+  trashSelectedIds.value = []
+  void loadTrash()
+}
+
+function changeTrashPageSize(next: number): void {
+  trashPageSize.value = next
+  savePageSize('cases.trashPageSize', next)
+  trashPage.value = 1
+  trashSelectedIds.value = []
+  void loadTrash()
+}
+
+function isTrashSelected(id: number): boolean {
+  return trashSelectAll.value || trashSelectedIds.value.includes(id)
+}
+
+function toggleTrashItem(id: number, checked: boolean): void {
+  if (trashSelectAll.value) {
+    // 从“全部筛选结果”退回本页显式选择：取消的那条不再选中。
+    if (checked) return
+    trashSelectAll.value = false
+    trashSelectedIds.value = trashItems.value
+      .map((item) => item.id)
+      .filter((itemId) => itemId !== id)
+    return
+  }
+  const next = new Set(trashSelectedIds.value)
+  if (checked) next.add(id)
+  else next.delete(id)
+  trashSelectedIds.value = [...next]
+}
+
+function toggleAllTrash(checked: boolean): void {
+  if (checked) {
+    // 勾选即全选当前筛选下的全部结果（跨分页）。
+    trashSelectAll.value = true
+    trashSelectedIds.value = []
+    return
+  }
+  clearTrashSelection()
+}
+
+function clearTrashSelection(): void {
+  trashSelectAll.value = false
+  trashSelectedIds.value = []
+}
+
+async function batchRestoreCases(): Promise<void> {
+  const selectAll = trashSelectAll.value
+  if (selectAll && trashKeywordDirty.value) {
+    toast.info('筛选条件尚未应用，请先按回车或点击搜索')
+    return
+  }
+  const ids = selectAll ? [] : [...trashSelectedIds.value]
+  const count = selectAll ? trashTotal.value : ids.length
+  if (!count) return
+  const appliedKeyword = trashAppliedKeyword.value
+  const ok = await confirm({
+    title: '批量恢复用例',
+    message: selectAll
+      ? `确定恢复${appliedKeyword ? `关键词「${appliedKeyword}」` : '当前'}筛选下的全部 ${count} 条用例吗？`
+      : `确定恢复选中的 ${count} 条用例吗？`,
+    detail: [
+      '恢复后会还原删除前状态；历史执行记录与版本保持不变。',
+      selectAll && count > 500
+        ? '本次超过 500 条，服务端将按大批量恢复处理；若筛选结果已变化会拒绝执行。'
+        : selectAll
+          ? '服务端会校验实际匹配数量，若与当前确认数量不一致会拒绝执行。'
+          : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    confirmText: '恢复',
+    tone: 'primary',
+  })
+  if (!ok) return
+  trashBatchRestoring.value = true
+  try {
+    const result = await api.cases.restoreBatch(
+      selectAll
+        ? {
+            select_all: true,
+            keyword: appliedKeyword || undefined,
+            expected_count: count,
+            confirm_all: count > 500,
+          }
+        : { ids },
+    )
+    toast.success(result.message)
+    trashSelectAll.value = false
+    trashSelectedIds.value = []
+    await Promise.all([loadCases(), loadFacets(), loadTrash()])
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    trashBatchRestoring.value = false
+  }
+}
+
+async function restoreCaseRow(item: TestCase): Promise<void> {
+  const ok = await confirm({
+    title: '恢复用例',
+    message: `确定恢复用例 ${item.code} 吗？`,
+    detail:
+      '恢复后会还原删除前状态；历史执行记录与版本保持不变。',
+    confirmText: '恢复',
+    tone: 'primary',
+  })
+  if (!ok) return
+  restoringId.value = item.id
+  try {
+    const restored = await api.cases.restore(item.id)
+    toast.success(`用例 ${restored.code} 已恢复`)
+    trashSelectAll.value = false
+    trashSelectedIds.value = trashSelectedIds.value.filter((id) => id !== item.id)
+    await Promise.all([loadCases(), loadFacets(), loadTrash()])
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    restoringId.value = null
   }
 }
 
@@ -1466,6 +1686,18 @@ onBeforeUnmount(() => {
         <input ref="importInput" type="file" accept=".xlsx,.xlsm" class="hidden" @change="onImport" />
         <ActionMenu v-if="flowMenuItems.length" :items="flowMenuItems" label="跨团队流转" size="sm" />
         <ActionMenu v-if="ioMenuItems.length" :items="ioMenuItems" label="导入 / 导出" size="sm" />
+        <button
+          v-if="canRestoreCase"
+          class="btn-ghost"
+          title="查看并恢复已删除用例"
+          @click="openTrash"
+        >
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7" />
+            <path d="M3 4v5h5" />
+          </svg>
+          回收站
+        </button>
         <button v-if="canBatchTask" class="btn-ghost" title="选择当前页、跨页筛选结果或全部启用用例执行" @click="openBatch">
           <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m5 12 4 4L19 6" />
@@ -1806,6 +2038,13 @@ onBeforeUnmount(() => {
         <div v-else class="rounded-xl border border-dashed border-line px-4 py-6 text-center text-xs text-slate-500">没有可预览的内容，请重新选择文件。</div>
       </div>
       <template #footer>
+        <button
+          v-if="importHasDeletedCodeConflict"
+          class="btn-ghost mr-auto"
+          @click="importOpen = false; openTrash()"
+        >
+          去回收站恢复编号
+        </button>
         <button class="btn-ghost" :disabled="importRunning" @click="importOpen = false">取消</button>
         <button class="btn-primary" :disabled="importBusy || !importHasWrites" @click="confirmImport">
           {{ importRunning ? '导入中…' : `确认导入（${importPreview?.created ?? 0} 新增 / ${importPreview?.updated ?? 0} 更新）` }}
@@ -1888,6 +2127,124 @@ onBeforeUnmount(() => {
       <template #footer>
         <button v-if="flowResults.some((item) => item.status === 'PENDING')" class="btn-ghost mr-auto" @click="flowResultOpen = false; router.push('/approvals?category=CASE&box=outgoing')">前往「我发起的」审批列表</button>
         <button class="btn-primary" @click="flowResultOpen = false">知道了</button>
+      </template>
+    </BaseModal>
+
+    <!-- 用例回收站 -->
+    <BaseModal
+      v-model="trashOpen"
+      title="用例回收站"
+      subtitle="软删除的用例会保留历史执行记录、版本与血缘关系，可随时恢复"
+      width="lg"
+    >
+      <div class="space-y-3">
+        <div class="flex items-center gap-2">
+          <input
+            v-model="trashKeyword"
+            class="input flex-1"
+            placeholder="搜索编号 / 名称 / 负责人"
+            @input="onTrashKeywordInput"
+            @keyup.enter="searchTrash"
+          />
+          <button class="btn-ghost" :disabled="trashLoading" @click="searchTrash">搜索</button>
+          <button class="btn-ghost" :disabled="trashLoading" @click="loadTrash()">刷新</button>
+        </div>
+        <p v-if="trashKeywordDirty" class="-mt-1 text-[11px] text-amber-600">
+          筛选条件尚未应用，请按回车或点击「搜索」后再全选/批量恢复。
+        </p>
+
+        <div
+          v-if="trashItems.length"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+        >
+          <label
+            class="flex cursor-pointer items-center gap-2 font-medium text-slate-600"
+            :class="{ 'cursor-not-allowed opacity-60': trashKeywordDirty }"
+            :title="
+              trashKeywordDirty
+                ? '请先搜索应用筛选条件'
+                : `全选当前筛选下的全部 ${trashTotal} 条已删除用例`
+            "
+          >
+            <input
+              type="checkbox"
+              class="h-4 w-4 rounded border-slate-300"
+              :checked="allTrashSelected"
+              :disabled="trashKeywordDirty"
+              @change="toggleAllTrash(($event.target as HTMLInputElement).checked)"
+            />
+            全选
+            <span v-if="trashSelectedCount" class="font-normal text-slate-500">
+              已选 {{ trashSelectedCount }} 条
+            </span>
+          </label>
+          <button
+            type="button"
+            class="btn-primary btn-xs"
+            :disabled="!trashSelectedCount || trashBatchRestoring"
+            @click="batchRestoreCases"
+          >
+            {{ trashBatchRestoring ? '恢复中…' : `恢复选中（${trashSelectedCount}）` }}
+          </button>
+        </div>
+
+        <div v-if="trashLoading && !trashItems.length" class="py-10 text-center text-sm text-slate-500">
+          加载中…
+        </div>
+        <EmptyState
+          v-else-if="!trashItems.length"
+          title="回收站为空"
+          description="被软删除的用例会出现在这里，恢复后可继续编辑与执行。"
+        />
+        <ul v-else class="divide-y divide-slate-100 rounded-xl border border-slate-200">
+          <li
+            v-for="item in trashItems"
+            :key="item.id"
+            class="flex flex-wrap items-center gap-3 px-4 py-3"
+          >
+            <input
+              type="checkbox"
+              class="h-4 w-4 shrink-0 rounded border-slate-300"
+              :checked="isTrashSelected(item.id)"
+              :aria-label="`选择 ${item.code}`"
+              @change="toggleTrashItem(item.id, ($event.target as HTMLInputElement).checked)"
+            />
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="font-mono text-xs text-slate-500">{{ item.code }}</span>
+                <span class="truncate text-sm font-medium text-slate-800">{{ item.name }}</span>
+              </div>
+              <div class="mt-0.5 text-[11px] text-slate-500">
+                删除于 {{ formatDateTime(item.deleted_at) }} · 原状态
+                {{ item.deleted_from_status || '—' }} · 用例类型 {{ item.case_type }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              :disabled="restoringId === item.id"
+              @click="restoreCaseRow(item)"
+            >
+              {{ restoringId === item.id ? '恢复中…' : '恢复' }}
+            </button>
+          </li>
+        </ul>
+
+        <PaginationBar
+          v-if="trashTotal > 0"
+          class="shrink-0"
+          :total="trashTotal"
+          :page="trashPage"
+          :page-size="trashPageSize"
+          :page-size-options="PAGE_SIZE_OPTIONS"
+          :loading="trashLoading"
+          unit="条已删除用例"
+          @update:page="changeTrashPage"
+          @update:page-size="changeTrashPageSize"
+        />
+      </div>
+      <template #footer>
+        <button class="btn-ghost" @click="trashOpen = false">关闭</button>
       </template>
     </BaseModal>
 

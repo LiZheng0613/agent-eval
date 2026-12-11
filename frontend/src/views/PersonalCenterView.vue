@@ -7,6 +7,8 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
+import { onboardingApi } from '../api/onboarding'
+import BaseModal from '../components/BaseModal.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import RowActions from '../components/RowActions.vue'
@@ -15,14 +17,20 @@ import MyMcpTokensModal from '../components/MyMcpTokensModal.vue'
 import McpTokenList from '../components/McpTokenList.vue'
 import PageHeader from '../components/PageHeader.vue'
 import TemplateVariableTips from '../components/TemplateVariableTips.vue'
-import { WEBHOOK_TEMPLATE_GROUPS } from '../utils/templateVariables'
+import {
+  insertTemplateSnippet,
+  TEMPLATE_GLOBAL_NAMES,
+  WEBHOOK_TEMPLATE_GROUPS,
+  type TemplateVarGroup,
+  type TemplateVarItem,
+} from '../utils/templateVariables'
 import { useAuthStore } from '../stores/auth'
 import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useNotificationStream } from '../composables/useNotificationStream'
-import { copyText } from '../utils/clipboard'
 import { formatDateTime } from '../utils/format'
 import type {
+  ApiTokenItem,
   NotificationCatalog,
   NotificationChannel,
   NotificationChannelType,
@@ -482,6 +490,7 @@ async function saveMatrix(): Promise<void> {
 const channelList = ref<NotificationChannel[]>([])
 const channelEditingId = ref<number | null>(null)
 const channelSaving = ref(false)
+const channelModalOpen = ref(false)
 const activeChannelCount = computed(() => channelList.value.filter((channel) => channel.is_active).length)
 const channelForm = reactive<{
   name: string
@@ -494,7 +503,14 @@ const channelForm = reactive<{
   is_active: true,
   config: {},
 })
+/** JSON / 模板类字段的编辑文本：对象值不再直接绑到 input，避免回显成 [object Object]。 */
 const channelConfigText = reactive<Record<string, string>>({})
+const channelFieldRefs = reactive<Record<string, HTMLTextAreaElement | null>>({})
+
+/** 请求体模板提示里的示例片段常量，避免模板内嵌套花括号被误解析。 */
+const TIP_EVENT_TITLE = '{{event.title}}'
+const TIP_EVENT_PAYLOAD = '{{event.payload | json_encode}}'
+const TIP_EVENT_BRANCH = "{% if event.event_type == 'task.completed' %}"
 
 const channelTypes = computed<NotificationChannelType[]>(() => catalog.value?.channels ?? [])
 const activeSchema = computed<Record<string, unknown>>(() => {
@@ -510,13 +526,146 @@ const schemaRequired = computed<string[]>(() => {
   return Array.isArray(required) ? required.map(String) : []
 })
 
-function resetChannelForm(): void {
+/** 读取 schema 声明的类型，兼容 anyOf / oneOf 联合类型（如 body_template: object | string）。 */
+function schemaTypes(schema: Record<string, unknown>): string[] {
+  const types: string[] = []
+  const push = (raw: unknown): void => {
+    if (typeof raw === 'string') {
+      if (!types.includes(raw)) types.push(raw)
+      return
+    }
+    if (Array.isArray(raw)) raw.forEach(push)
+  }
+  push(schema.type)
+  for (const combiner of ['anyOf', 'oneOf'] as const) {
+    const variants = schema[combiner]
+    if (!Array.isArray(variants)) continue
+    for (const variant of variants) {
+      if (variant && typeof variant === 'object') push((variant as Record<string, unknown>).type)
+    }
+  }
+  return types
+}
+
+/** 对象 / 数组型字段按 JSON 文本编辑（headers、body_template 等）。 */
+function isJsonField(schema: Record<string, unknown>): boolean {
+  const types = schemaTypes(schema)
+  return types.includes('object') || types.includes('array')
+}
+
+/** 是否允许直接提交非 JSON 文本（body_template 支持整段 Jinja2 文本模板）。 */
+function fieldAcceptsText(schema: Record<string, unknown>): boolean {
+  return schemaTypes(schema).includes('string')
+}
+
+/** 可订阅事件：让用户在写模板前就知道有哪些 event_type 可用。 */
+const subscribableEventItems = computed<TemplateVarItem[]>(() =>
+  (catalog.value?.groups ?? []).flatMap((group) =>
+    group.events.map((event) => ({
+      name: event.event_type,
+      insert: `'${event.event_type}'`,
+      desc: `${event.category_label} · ${event.display_name}${event.description ? `：${event.description}` : ''}`,
+      badge: event.default_level,
+    })),
+  ),
+)
+
+const channelTemplateGroups = computed<TemplateVarGroup[]>(() => {
+  const groups: TemplateVarGroup[] = [...WEBHOOK_TEMPLATE_GROUPS]
+  if (subscribableEventItems.value.length) {
+    groups.splice(1, 0, {
+      id: 'subscribable_events',
+      label: `可订阅事件 (${subscribableEventItems.value.length})`,
+      items: subscribableEventItems.value,
+    })
+  }
+  groups.push({
+    id: 'body_demo',
+    label: '请求体模板示例',
+    items: [
+      {
+        name: 'IM 卡片请求体示例',
+        insert: JSON.stringify(
+          {
+            msgtype: 'markdown',
+            markdown: {
+              content:
+                '### {{event.title}}\n> {{event.message}}\n\n- 事件：`{{event.event_type}}`\n- 级别：{{event.level}}\n- 项目：{{event.project_code}}',
+            },
+          },
+          null,
+          2,
+        ),
+        desc: '把通知标题 / 正文 / 事件类型渲染为 IM 机器人 markdown 卡片（点击一键填充）',
+        badge: '模板',
+      },
+    ],
+  })
+  return groups
+})
+
+const channelTemplateVarNames = computed(() => extractDottedPlaceholders(channelConfigText.body_template ?? ''))
+
+/** 提取模板中引用的事件变量路径（保留 event.payload.foo 这类点号层级）。 */
+function extractDottedPlaceholders(text: string): string[] {
+  const names: string[] = []
+  const blocked = new Set(['true', 'false', 'none', 'null', 'and', 'or', 'not', 'in', 'is', 'if', 'else', 'elif'])
+  const blockPattern = /\{\{([\s\S]*?)\}\}/g
+  let blockMatch: RegExpExecArray | null
+  while ((blockMatch = blockPattern.exec(text))) {
+    const expr = (blockMatch[1].replace(/'[^']*'|"[^"]*"/g, ' ').split('|')[0] ?? '')
+    const identPattern = /\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\b/g
+    let identMatch: RegExpExecArray | null
+    while ((identMatch = identPattern.exec(expr))) {
+      const name = identMatch[1]
+      const after = expr[identMatch.index + name.length]
+      const root = name.split('.')[0]
+      if (after === '(' || blocked.has(name.toLowerCase()) || TEMPLATE_GLOBAL_NAMES.has(root)) continue
+      if (!names.includes(name)) names.push(name)
+    }
+  }
+  return names
+}
+
+function applySchemaDefaults(): void {
+  const next: Record<string, unknown> = { ...channelForm.config }
+  for (const [key, schema] of Object.entries(schemaProperties.value)) {
+    if (next[key] === undefined && schema && typeof schema === 'object' && 'default' in schema) {
+      next[key] = (schema as Record<string, unknown>).default
+    }
+  }
+  channelForm.config = next
+}
+
+function resetChannelFormState(): void {
   channelEditingId.value = null
   channelForm.name = ''
   channelForm.channel_type = channelTypes.value[0]?.channel_type ?? 'GENERIC_WEBHOOK'
   channelForm.is_active = true
   channelForm.config = {}
   for (const key of Object.keys(channelConfigText)) delete channelConfigText[key]
+  for (const key of Object.keys(channelFieldRefs)) delete channelFieldRefs[key]
+}
+
+function openCreateChannel(): void {
+  resetChannelFormState()
+  applySchemaDefaults()
+  channelModalOpen.value = true
+}
+
+function resetChannelForm(): void {
+  resetChannelFormState()
+  channelModalOpen.value = false
+}
+
+function onChannelTypeChange(): void {
+  channelForm.config = {}
+  for (const key of Object.keys(channelConfigText)) delete channelConfigText[key]
+  applySchemaDefaults()
+}
+
+function onChannelModalVisibility(open: boolean): void {
+  if (!open) resetChannelFormState()
 }
 
 function editChannel(channel: NotificationChannel): void {
@@ -525,14 +674,40 @@ function editChannel(channel: NotificationChannel): void {
   channelForm.channel_type = channel.channel_type
   channelForm.is_active = channel.is_active
   channelForm.config = { ...channel.config }
+  // 历史通道 / MCP 创建的通道可能缺省 method、timeout 等字段，用 schema 默认值补齐展示。
+  applySchemaDefaults()
   for (const key of Object.keys(channelConfigText)) delete channelConfigText[key]
   const plugin = channelTypes.value.find((item) => item.channel_type === channel.channel_type)
   const props = (plugin?.config_schema?.properties ?? {}) as Record<string, Record<string, unknown>>
   for (const [key, schema] of Object.entries(props)) {
-    if (schema.type === 'object') {
-      channelConfigText[key] = JSON.stringify(channelForm.config[key] ?? {}, null, 2)
-    }
+    if (!isJsonField(schema)) continue
+    const value = channelForm.config[key]
+    // 对象回显为格式化 JSON；字符串型 body_template 原样展示；空值保持空文本。
+    channelConfigText[key] =
+      typeof value === 'string' ? value : value === undefined || value === null ? '' : JSON.stringify(value, null, 2)
   }
+  channelModalOpen.value = true
+}
+
+function setChannelFieldRef(key: string, el: unknown): void {
+  channelFieldRefs[key] = (el as HTMLTextAreaElement | null) ?? null
+}
+
+function insertChannelSnippet(key: string, snippet: string): void {
+  const current = channelConfigText[key] ?? ''
+  const el = channelFieldRefs[key] ?? null
+  // 完整模板 Demo 直接填充空编辑器，避免拼在已有内容后面。
+  if (!current.trim() && snippet.trim().startsWith('{')) {
+    channelConfigText[key] = snippet
+    return
+  }
+  const { value, cursor } = insertTemplateSnippet(el, current, snippet)
+  channelConfigText[key] = value
+  requestAnimationFrame(() => {
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(cursor, cursor)
+  })
 }
 
 function propertyLabel(key: string, schema: Record<string, unknown>): string {
@@ -546,27 +721,41 @@ function isSecretField(key: string, schema: Record<string, unknown>): boolean {
 function propertyType(schema: Record<string, unknown>): string {
   const raw = schema.type
   if (raw === 'number' || raw === 'integer') return 'number'
-  if (raw === 'boolean') return 'checkbox'
   return 'text'
+}
+
+function propertyPlaceholder(key: string, schema: Record<string, unknown>): string {
+  if (isSecretField(key, schema)) return '留空保持原值，回显 ***'
+  if (key === 'url') return 'https://example.com/webhook'
+  if (key === 'headers') return '{"Authorization": "Bearer {{event.payload.token}}"}'
+  if (key === 'body_template') return '{\n  "msgtype": "markdown",\n  "markdown": { "content": "{{event.title}}" }\n}'
+  return ''
 }
 
 function buildChannelConfig(): Record<string, unknown> | null {
   const config: Record<string, unknown> = { ...channelForm.config }
   for (const [key, schema] of Object.entries(schemaProperties.value)) {
-    if (schema.type !== 'object') continue
-    const raw = channelConfigText[key]
-    if (raw === undefined || raw.trim() === '') {
-      config[key] = {}
+    if (!isJsonField(schema)) continue
+    const raw = (channelConfigText[key] ?? '').trim()
+    delete config[key]
+    if (!raw) {
+      // 显式提交空值，保存时才能清掉旧模板 / 旧请求头。
+      config[key] = null
       continue
     }
     try {
       const parsed = JSON.parse(raw)
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        toast.error(`「${propertyLabel(key, schema)}」必须是 JSON 对象`)
+      if (!parsed || typeof parsed !== 'object') {
+        toast.error(`「${propertyLabel(key, schema)}」必须是 JSON 对象或数组`)
         return null
       }
       config[key] = parsed
     } catch {
+      if (fieldAcceptsText(schema)) {
+        // body_template 等 object | string 字段允许整段 Jinja2 文本模板。
+        config[key] = raw
+        continue
+      }
       toast.error(`「${propertyLabel(key, schema)}」不是合法 JSON，请修正后再保存`)
       return null
     }
@@ -619,6 +808,15 @@ async function testChannel(channel: NotificationChannel): Promise<void> {
   }
 }
 
+async function testEditingChannel(): Promise<void> {
+  const target = channelList.value.find((channel) => channel.id === channelEditingId.value)
+  if (!target) {
+    toast.error('请先保存通道，再发送测试消息')
+    return
+  }
+  await testChannel(target)
+}
+
 async function removeChannel(channel: NotificationChannel): Promise<void> {
   try {
     await api.notifications.deleteChannel(channel.id)
@@ -628,6 +826,10 @@ async function removeChannel(channel: NotificationChannel): Promise<void> {
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '删除通道失败')
   }
+}
+
+function channelTypeLabel(type: string): string {
+  return channelTypes.value.find((item) => item.channel_type === type)?.display_name ?? type
 }
 
 function channelRowActions(channel: NotificationChannel): RowActionItem[] {
@@ -694,10 +896,29 @@ function channelName(id: number | null): string {
 
 // ---------------- 账号安全 / MCP 令牌 ----------------
 const tokenCreateOpen = ref(false)
-const tokenListRef = ref<{ refresh: () => Promise<void> } | null>(null)
+const tokenList = ref<ApiTokenItem[]>([])
+const tokenLoading = ref(false)
+const tokenActiveCount = computed(
+  () =>
+    tokenList.value.filter(
+      (token) => !token.revoked_at && (!token.expires_at || new Date(token.expires_at).getTime() >= Date.now()),
+    ).length,
+)
+
+async function loadTokens(): Promise<void> {
+  tokenLoading.value = true
+  try {
+    tokenList.value = await onboardingApi.tokens.list()
+  } catch (exc) {
+    toast.error(exc instanceof ApiError ? exc.message : '加载 MCP 令牌失败')
+  } finally {
+    tokenLoading.value = false
+  }
+}
+
 function closeTokenCreate(): void {
   tokenCreateOpen.value = false
-  void tokenListRef.value?.refresh()
+  void loadTokens()
 }
 const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
 const pwdSaving = ref(false)
@@ -705,9 +926,6 @@ const pwdVisible = ref(false)
 const pwdTooShort = computed(() => pwdForm.newPassword.length > 0 && pwdForm.newPassword.length < 8)
 const pwdMismatch = computed(
   () => pwdForm.confirmPassword.length > 0 && pwdForm.newPassword !== pwdForm.confirmPassword,
-)
-const mcpEndpoint = computed(() =>
-  typeof window === 'undefined' ? '/mcp' : `${window.location.origin}/mcp`,
 )
 
 async function changePassword(): Promise<void> {
@@ -741,12 +959,6 @@ async function changePassword(): Promise<void> {
   }
 }
 
-async function copyEndpoint(): Promise<void> {
-  const ok = await copyText(mcpEndpoint.value)
-  if (ok) toast.success('MCP 接入地址已复制')
-  else toast.error('复制失败，请手动选择文本复制')
-}
-
 const categoryOptions = computed(() => catalog.value?.groups ?? [])
 const domainOptions = computed(() => workspace.domains.map((group) => group.domain))
 const projectOptions = computed(() => workspace.domains.flatMap((group) => group.projects))
@@ -757,8 +969,8 @@ onMounted(async () => {
     activeTab.value = queryTab
   }
   if (!workspace.loaded) await workspace.loadWorkspaces().catch(() => undefined)
-  await Promise.all([loadInbox(), loadCatalogAndMatrix(), loadDeliveries()])
-  resetChannelForm()
+  await Promise.all([loadInbox(), loadCatalogAndMatrix(), loadDeliveries(), loadTokens()])
+  resetChannelFormState()
 })
 </script>
 
@@ -1149,32 +1361,34 @@ onMounted(async () => {
       id="panel-channels"
       role="tabpanel"
       aria-labelledby="tab-channels"
-      class="grid items-start gap-4 min-[900px]:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]"
+      class="space-y-4"
     >
       <section class="card overflow-hidden">
-        <header class="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft px-5 py-4">
+        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line-soft px-5 py-4">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
               <h2 class="panel-title">已配置通道</h2>
               <span class="tag">{{ channelList.length }} 个</span>
               <span class="tag">{{ activeChannelCount }} 个启用</span>
             </div>
-            <p class="mt-1 text-xs leading-relaxed text-slate-500">外部 Webhook / 机器人通道，点击通道即可载入右侧编辑器。</p>
+            <p class="mt-1 text-xs leading-relaxed text-slate-500">
+              外部 Webhook / 机器人通道；点击通道卡片打开弹窗，编辑地址、请求头与请求体模板。
+            </p>
           </div>
-          <button type="button" class="btn btn-xs shrink-0" @click="resetChannelForm">新建通道</button>
+          <button type="button" class="btn-primary btn-xs shrink-0" @click="openCreateChannel">新建通道</button>
         </header>
-        <div v-if="channelList.length" class="space-y-2.5 p-4">
+        <div v-if="channelList.length" class="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
           <article
             v-for="channel in channelList"
             :key="channel.id"
             class="rounded-xl border p-3.5 transition"
-            :class="channelEditingId === channel.id ? 'border-brand-edge bg-brand-soft/30' : 'border-line-soft hover:border-line'"
+            :class="channelEditingId === channel.id && channelModalOpen ? 'border-brand-edge bg-brand-soft/30' : 'border-line-soft hover:border-line'"
           >
             <div class="flex items-start gap-2">
               <button type="button" class="min-w-0 flex-1 rounded-lg text-left" @click="editChannel(channel)">
                 <span class="flex flex-wrap items-center gap-2">
                   <span class="truncate text-[13px] font-semibold text-ink">{{ channel.name }}</span>
-                  <span class="tag">{{ channel.channel_type }}</span>
+                  <span class="tag">{{ channelTypeLabel(channel.channel_type) }}</span>
                   <span class="inline-flex items-center gap-1 text-[11px] font-medium" :class="channel.is_active ? 'text-emerald-600' : 'text-slate-500'">
                     <span class="h-1.5 w-1.5 rounded-full" :class="channel.is_active ? 'bg-emerald-500' : 'bg-slate-300'" aria-hidden="true" />
                     {{ channel.is_active ? '启用' : '停用' }}
@@ -1183,6 +1397,9 @@ onMounted(async () => {
                     {{ channel.last_test_status === 'SUCCESS' ? '测试成功' : '测试失败' }}
                   </span>
                 </span>
+                <span class="mt-1 block truncate font-mono text-[11px] text-slate-500" :title="String(channel.config.url ?? '')">
+                  {{ channel.config.url || '未设置目标地址' }}
+                </span>
                 <span v-if="channel.last_error" class="mt-1.5 block truncate text-[11px] text-rose-500" :title="channel.last_error">{{ channel.last_error }}</span>
               </button>
               <RowActions :items="channelRowActions(channel)" />
@@ -1190,24 +1407,18 @@ onMounted(async () => {
           </article>
         </div>
         <EmptyState v-else title="尚未配置外部通道" description="添加 Webhook 或机器人通道后，可在订阅矩阵中为事件开启外部推送。">
-          <button type="button" class="btn-primary btn-xs" @click="resetChannelForm">新建通道</button>
+          <button type="button" class="btn-primary btn-xs" @click="openCreateChannel">新建通道</button>
         </EmptyState>
       </section>
 
-      <section class="card overflow-hidden">
-        <header class="flex flex-wrap items-start justify-between gap-2 border-b border-line-soft px-5 py-4">
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <h2 class="panel-title">{{ channelEditingId ? '编辑通道' : '新建通道' }}</h2>
-              <span v-if="channelEditingId" class="tag">#{{ channelEditingId }}</span>
-              <span v-else class="tag">配置</span>
-            </div>
-            <p class="mt-1 text-xs leading-relaxed text-slate-500">按通道类型填写连接参数，敏感字段留空则保持原值。</p>
-          </div>
-          <button v-if="channelEditingId" type="button" class="btn btn-xs shrink-0" @click="resetChannelForm">取消编辑</button>
-        </header>
-
-        <div class="space-y-4 px-5 py-4">
+      <BaseModal
+        v-model="channelModalOpen"
+        :title="channelEditingId ? '编辑外部通道' : '新建外部通道'"
+        :subtitle="channelEditingId ? `#${channelEditingId} · ${channelForm.name || '未命名通道'}` : '填写连接参数并保存后，即可在订阅矩阵中为该通道勾选事件'"
+        width="xl"
+        @update:model-value="onChannelModalVisibility"
+      >
+        <div class="space-y-5">
           <div class="grid gap-3 sm:grid-cols-2">
             <label class="block text-xs font-medium text-slate-600">
               通道类型
@@ -1215,11 +1426,12 @@ onMounted(async () => {
                 v-model="channelForm.channel_type"
                 class="input mt-1 w-full"
                 :disabled="channelEditingId !== null"
-                @change="channelForm.config = {}"
+                @change="onChannelTypeChange"
               >
                 <SelectButton />
                 <option v-for="type in channelTypes" :key="type.channel_type" :value="type.channel_type">{{ type.display_name }}</option>
               </select>
+              <span class="mt-1 block text-[11px] font-normal text-slate-500">通道创建后不可变更类型。</span>
             </label>
             <label class="block text-xs font-medium text-slate-600">
               通道名称
@@ -1227,70 +1439,124 @@ onMounted(async () => {
             </label>
           </div>
 
-          <label class="flex w-fit cursor-pointer items-center gap-3 rounded-xl border border-line-soft bg-white px-3 py-2 text-xs text-slate-600 transition hover:border-slate-300">
-            <span class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full">
-              <input v-model="channelForm.is_active" type="checkbox" class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" aria-label="启用通道" />
-              <span class="pointer-events-none absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-brand peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40" />
-              <span class="pointer-events-none relative h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition peer-checked:translate-x-[18px]" />
-            </span>
-            启用通道
-          </label>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line-soft bg-white px-3.5 py-2.5">
+            <label class="flex cursor-pointer items-center gap-3 text-xs text-slate-600">
+              <span class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full">
+                <input v-model="channelForm.is_active" type="checkbox" class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0" aria-label="启用通道" />
+                <span class="pointer-events-none absolute inset-0 rounded-full bg-slate-200 transition peer-checked:bg-brand peer-focus-visible:ring-2 peer-focus-visible:ring-brand/40" />
+                <span class="pointer-events-none relative h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition peer-checked:translate-x-[18px]" />
+              </span>
+              启用通道
+            </label>
+            <p class="text-[11px] leading-relaxed text-slate-500">
+              令牌 / 签名密钥 / 鉴权头加密存储，回显为 <code class="font-mono">***</code>；留空即保持原值。
+            </p>
+          </div>
 
-          <div v-if="Object.keys(schemaProperties).length" class="space-y-3 rounded-xl border border-line-soft bg-canvas/40 p-3.5">
-            <p class="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">连接参数</p>
-            <div v-for="(schema, key) in schemaProperties" :key="key" class="block text-xs text-slate-600">
-              <template v-if="schema.type === 'boolean'">
-                <label class="flex items-center gap-2">
-                  <input v-model="channelForm.config[key]" type="checkbox" class="h-3.5 w-3.5 accent-indigo-600" />
-                  <span>{{ propertyLabel(key, schema) }}</span>
-                </label>
-              </template>
-              <template v-else>
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span>{{ propertyLabel(key, schema) }}<span v-if="schemaRequired.includes(key)" class="text-rose-500"> *</span></span>
+          <div v-if="Object.keys(schemaProperties).length" class="space-y-4">
+            <template v-for="(schema, key) in schemaProperties" :key="key">
+              <label v-if="schema.type === 'boolean'" class="flex items-center gap-2 text-xs text-slate-600">
+                <input v-model="channelForm.config[String(key)]" type="checkbox" class="h-3.5 w-3.5 accent-indigo-600" />
+                <span>{{ propertyLabel(String(key), schema) }}</span>
+              </label>
+
+              <div v-else-if="isJsonField(schema)" class="rounded-xl border border-line-soft bg-canvas/40 p-3.5">
+                <div class="flex flex-wrap items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <p class="text-xs font-semibold text-slate-700">
+                      {{ propertyLabel(String(key), schema) }}<span v-if="schemaRequired.includes(String(key))" class="text-rose-500"> *</span>
+                    </p>
+                    <p v-if="schema.description" class="mt-0.5 text-[11px] leading-relaxed text-slate-500">{{ schema.description }}</p>
+                  </div>
                   <TemplateVariableTips
-                    v-if="schema.type === 'object' && channelForm.channel_type === 'WEBHOOK'"
-                    :groups="WEBHOOK_TEMPLATE_GROUPS"
-                    title="Webhook 模板可用变量与表达式"
-                    subtitle="支持 event.*、recipient.*、agent_hint.* 及内置函数/过滤器，点击插入"
+                    v-if="String(key) === 'body_template'"
+                    :groups="channelTemplateGroups"
+                    title="请求体模板可用事件变量与可订阅事件"
+                    subtitle="支持 event.* / recipient.* / agent_hint.* 及内置函数、过滤器；「可订阅事件」列出全部 event_type，点击插入"
                     insertable
-                    @insert="
-                      channelConfigText[key] =
-                        (channelConfigText[key] ??
-                          (typeof channelForm.config[key] === 'string'
-                            ? (channelForm.config[key] as string)
-                            : JSON.stringify(channelForm.config[key] ?? {}, null, 2))) + $event
-                    "
+                    @insert="insertChannelSnippet(String(key), $event)"
+                  />
+                  <TemplateVariableTips
+                    v-else
+                    :groups="WEBHOOK_TEMPLATE_GROUPS"
+                    title="该字段可用事件变量与表达式"
+                    subtitle="支持 event.* / recipient.* 变量及内置函数、过滤器，点击插入"
+                    insertable
+                    @insert="insertChannelSnippet(String(key), $event)"
                   />
                 </div>
                 <textarea
-                  v-if="schema.type === 'object'"
-                  class="input mt-1 w-full font-mono text-xs"
-                  rows="3"
-                  :value="channelConfigText[key] ?? (typeof channelForm.config[key] === 'string' ? channelForm.config[key] : JSON.stringify(channelForm.config[key] ?? {}, null, 2))"
-                  @input="channelConfigText[key] = ($event.target as HTMLTextAreaElement).value"
+                  :ref="(el) => setChannelFieldRef(String(key), el)"
+                  v-model="channelConfigText[String(key)]"
+                  class="input mt-2 w-full font-mono text-xs leading-relaxed"
+                  :rows="String(key) === 'body_template' ? 14 : 5"
+                  spellcheck="false"
+                  :placeholder="propertyPlaceholder(String(key), schema)"
                 ></textarea>
+                <div v-if="String(key) === 'body_template'" class="mt-2 space-y-2">
+                  <ul class="space-y-1 rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-[11px] leading-relaxed text-indigo-800">
+                    <li>留空：发送平台标准 JSON 信封（event_type / title / message / project / agent_hint）。</li>
+                    <li>
+                      变量：<code class="font-mono">{{ TIP_EVENT_TITLE }}</code>、<code class="font-mono">{{ TIP_EVENT_PAYLOAD }}</code>
+                      等；点右上角「可用变量」查看全部事件字段。
+                    </li>
+                    <li>
+                      条件：<code class="font-mono">{{ TIP_EVENT_BRANCH }}</code> 可按事件类型输出不同内容；
+                      不确定能订阅哪些事件时，展开「可订阅事件」分组查看全部 event_type。
+                    </li>
+                  </ul>
+                  <div v-if="channelTemplateVarNames.length" class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="text-slate-400">已识别变量</span>
+                    <span
+                      v-for="name in channelTemplateVarNames"
+                      :key="`ch-${name}`"
+                      class="inline-flex items-center rounded-full border border-indigo-100 bg-indigo-50 px-2 py-0.5 text-[10.5px] text-indigo-700"
+                    >
+                      <code class="font-mono">{{ name }}</code>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-else class="block text-xs text-slate-600">
+                <span>
+                  {{ propertyLabel(String(key), schema) }}<span v-if="schemaRequired.includes(String(key))" class="text-rose-500"> *</span>
+                </span>
+                <select
+                  v-if="Array.isArray(schema.enum)"
+                  v-model="channelForm.config[String(key)]"
+                  class="input mt-1 w-full"
+                >
+                  <SelectButton />
+                  <option v-for="option in schema.enum" :key="String(option)" :value="option">{{ option }}</option>
+                </select>
                 <input
                   v-else
-                  v-model="channelForm.config[key]"
+                  v-model="channelForm.config[String(key)]"
                   class="input mt-1 w-full"
-                  :type="isSecretField(key, schema) ? 'password' : propertyType(schema)"
-                  :placeholder="isSecretField(key, schema) ? '留空保持原值，回显 ***' : ''"
+                  :type="isSecretField(String(key), schema) ? 'password' : propertyType(schema)"
+                  :placeholder="propertyPlaceholder(String(key), schema)"
                 />
-              </template>
-            </div>
+                <p v-if="schema.description" class="mt-1 text-[11px] leading-relaxed text-slate-500">{{ schema.description }}</p>
+              </div>
+            </template>
           </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-3">
-            <p class="text-[11px] text-slate-500">
-              {{ channelEditingId ? '保存后将立即用于后续投递。' : '保存后可在订阅矩阵中为该通道勾选事件。' }}
-            </p>
-            <button type="button" class="btn-primary" :disabled="channelSaving" @click="saveChannel">
-              {{ channelSaving ? '保存中…' : '保存通道' }}
-            </button>
-          </div>
+          <p v-else class="rounded-xl border border-dashed border-line px-4 py-6 text-center text-xs text-slate-500">
+            该通道类型暂无可配置参数。
+          </p>
         </div>
-      </section>
+
+        <template #footer>
+          <p class="mr-auto text-[11px] text-slate-500">
+            {{ channelEditingId ? '保存后将立即用于后续投递。' : '保存后可在订阅矩阵中为该通道勾选事件。' }}
+          </p>
+          <button v-if="channelEditingId" type="button" class="btn btn-xs" @click="testEditingChannel">测试发送</button>
+          <button type="button" class="btn btn-xs" @click="resetChannelForm">取消</button>
+          <button type="button" class="btn-primary btn-xs" :disabled="channelSaving" @click="saveChannel">
+            {{ channelSaving ? '保存中…' : '保存通道' }}
+          </button>
+        </template>
+      </BaseModal>
     </div>
 
     <!-- 投递记录 -->
@@ -1483,17 +1749,18 @@ onMounted(async () => {
       id="panel-tokens"
       role="tabpanel"
       aria-labelledby="tab-tokens"
-      class="grid items-start gap-4 min-[1160px]:grid-cols-[minmax(0,1fr)_340px]"
+      class="space-y-4"
     >
       <section class="card overflow-hidden">
-        <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line-soft px-5 py-4">
+        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line-soft px-5 py-4">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
               <h2 class="panel-title">我的 MCP 令牌</h2>
-              <span class="tag">个人主权</span>
+              <span class="tag">{{ tokenList.length }} 个</span>
+              <span class="tag">{{ tokenActiveCount }} 个有效</span>
             </div>
             <p class="mt-1 text-xs leading-relaxed text-slate-500">
-              已签发令牌仅显示前缀；点击「创建 MCP」签发个人或项目级令牌，供外部 AI 编程助手与自动化脚本接入。
+              点击令牌卡片可再次查看完整令牌并复制 mcpServers 配置，供外部 AI 编程助手与自动化脚本接入。
             </p>
           </div>
           <button type="button" class="btn-primary btn-xs shrink-0" @click="tokenCreateOpen = true">
@@ -1503,54 +1770,12 @@ onMounted(async () => {
             创建 MCP
           </button>
         </header>
-        <div class="px-5 py-4">
-          <McpTokenList ref="tokenListRef" />
-        </div>
+        <McpTokenList :tokens="tokenList" :loading="tokenLoading" @revoked="loadTokens">
+          <template #empty-action>
+            <button type="button" class="btn-primary btn-xs" @click="tokenCreateOpen = true">创建 MCP</button>
+          </template>
+        </McpTokenList>
       </section>
-
-      <div class="grid gap-4 sm:grid-cols-2 min-[1160px]:grid-cols-1">
-        <section class="card overflow-hidden">
-          <header class="border-b border-line-soft px-5 py-4">
-            <h2 class="panel-title">接入地址</h2>
-            <p class="mt-1 text-xs leading-relaxed text-slate-500">在 AI 编程助手的 MCP 配置中填入该地址。</p>
-          </header>
-          <div class="px-5 py-4">
-            <code class="block break-all rounded-xl border border-line bg-canvas px-3 py-2.5 font-mono text-[11px] leading-relaxed text-ink">{{ mcpEndpoint }}</code>
-            <button type="button" class="btn btn-xs mt-2.5" @click="copyEndpoint">
-              <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="9" width="11" height="11" rx="2" />
-                <path d="M5 15V5a2 2 0 0 1 2-2h10" />
-              </svg>
-              复制地址
-            </button>
-          </div>
-        </section>
-
-        <section class="card overflow-hidden">
-          <header class="border-b border-line-soft px-5 py-4">
-            <h2 class="panel-title">使用提示</h2>
-            <p class="mt-1 text-xs leading-relaxed text-slate-500">降低令牌泄露与越权风险。</p>
-          </header>
-          <ul class="space-y-2.5 px-5 py-4 text-xs leading-relaxed text-slate-600">
-            <li class="flex gap-2">
-              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
-              令牌仅在创建时完整展示一次，请妥善保管。
-            </li>
-            <li class="flex gap-2">
-              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
-              建议按用途拆分为多个令牌，便于随时单独吊销。
-            </li>
-            <li class="flex gap-2">
-              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
-              项目级令牌只能访问被授权项目的接口能力。
-            </li>
-            <li class="flex gap-2">
-              <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-brand" aria-hidden="true" />
-              怀疑泄露时请立即吊销并重新签发。
-            </li>
-          </ul>
-        </section>
-      </div>
     </div>
 
     <MyMcpTokensModal :open="tokenCreateOpen" mode="create" @close="closeTokenCreate" />

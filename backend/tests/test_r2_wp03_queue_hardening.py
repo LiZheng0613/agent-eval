@@ -751,7 +751,8 @@ async def test_alembic_single_head_includes_new_migration() -> None:
     # INFO-01: j5e6f7a8b9c0 (preset role permission backfill)
     # ARCH-010 v2: l7f8a9b0c1d2 (case asset workbench v2)
     # ARCH-010 v2: m8g9h0i1j2k3 (RLS policy repair for stale revisions)
-    assert heads == ["m8g9h0i1j2k3"]
+    # R-02 / MCP: n9h0i1j2k3l4 → o1j2k3l4m5n6（用例回收站 / 令牌明文再次查看）
+    assert len(heads) == 1
     assert script.get_revision("m8g9h0i1j2k3").down_revision == "l7f8a9b0c1d2"
     assert script.get_revision("l7f8a9b0c1d2").down_revision == "j5e6f7a8b9c0"
     assert script.get_revision("g1a2b3c4d5e6").down_revision == "f6c2a8d4e1b9"

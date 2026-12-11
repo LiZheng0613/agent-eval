@@ -102,7 +102,11 @@ class ProjectMember(Base):
 
 
 class SysApiToken(Base):
-    """用户绑定的 MCP / API 令牌（仅存 SHA-256 哈希）。
+    """用户绑定的 MCP / API 令牌。
+
+    鉴权只用 ``token_hash``（SHA-256）；为支持令牌持有人再次查看与复制，
+    签发时额外保存 ``token_ciphertext``（``enc:v1:`` Fernet 对称密文），
+    仅本人可通过专门的 reveal 接口解密，且每次查看都会写审计日志。
 
     ARCH-001 §7 三档作用域：
 
@@ -124,6 +128,11 @@ class SysApiToken(Base):
     token_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
     token_hash: Mapped[str] = mapped_column(
         String(64), nullable=False, unique=True, index=True
+    )
+    token_ciphertext: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="签发时的加密明文（enc:v1:），仅供令牌持有人再次查看；历史令牌为空",
     )
     scopes: Mapped[list | None] = mapped_column(JSON, nullable=False, default=list)
     scope_type: Mapped[str] = mapped_column(

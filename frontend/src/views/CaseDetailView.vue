@@ -853,7 +853,7 @@ async function removeCase(): Promise<void> {
   const ok = await confirm({
     title: '删除用例',
     message: `确定删除用例 ${current.code} 吗？`,
-    detail: '删除为软删除，历史执行记录会保留。',
+    detail: '删除为软删除，历史执行记录会保留；可在用例回收站中恢复。',
     confirmText: '删除',
     icon: 'trash',
   })

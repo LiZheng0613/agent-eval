@@ -214,7 +214,10 @@ test('P1：MyMcpTokensModal 处理空有效期、USER 白名单多选、输出�
   assert.match(modal, /v-model="expiresDaysText"/)
   assert.doesNotMatch(modal, /v-model\.number="expiresDays"/)
   assert.match(modal, /expires_in_days: needsExpiry\.value && expiresDays\.value !== null \? expiresDays\.value : null/)
-  assert.match(modal, /return `\$\{window\.location\.origin\}\/mcp`/)
+  // 完整 /mcp URL 已抽到 utils/mcpToken.ts，由创建结果与令牌详情共用
+  const mcpToken = read('utils/mcpToken.ts')
+  assert.match(mcpToken, /window\.location\.origin\}\/mcp/)
+  assert.match(modal, /import \{ mcpServersJson \} from '\.\.\/utils\/mcpToken'/)
   assert.match(modal, /toggleAllowed\(p\.id\)/)
   assert.match(modal, /allowed_project_ids: scopeType\.value === 'USER' && allowedProjectIds\.value\.length/)
   assert.match(modal, /if \(!auth\.isAdmin && scopeType\.value === 'GLOBAL'\) scopeType\.value = 'PROJECT'/)

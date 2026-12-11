@@ -73,8 +73,14 @@ const mocks = vi.hoisted(() => {
             required: ['url'],
             properties: {
               url: { type: 'string', title: '目标地址' },
+              method: { type: 'string', title: '请求方法', enum: ['POST', 'PUT'], default: 'POST' },
               headers: { type: 'object', title: '自定义请求头' },
               signing_secret: { type: 'string', title: 'HMAC 签名密钥', 'x-secret': true },
+              body_template: {
+                title: '请求体模板',
+                description: '留空发送标准 JSON 信封；填写时经 Jinja2 沙箱渲染',
+                anyOf: [{ type: 'object' }, { type: 'string' }],
+              },
             },
           },
         },
@@ -201,6 +207,36 @@ function mountView() {
   })
 }
 
+/** 通道表单通过 BaseModal 渲染到 body，需在 document.body 上查询。 */
+function modalElement(): HTMLElement | null {
+  return document.body.querySelector('[role="dialog"]')
+}
+
+function modalButton(label: string): HTMLButtonElement | null {
+  return (
+    Array.from(document.body.querySelectorAll('button')).find(
+      (button) => (button.textContent ?? '').trim() === label,
+    ) ?? null
+  )
+}
+
+function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  el.value = value
+  el.dispatchEvent(new Event('input'))
+}
+
+async function openChannelTab(wrapper: ReturnType<typeof mountView>): Promise<void> {
+  const channelTab = wrapper.findAll('button').find((button) => button.text() === '外部接收渠道')
+  await channelTab!.trigger('click')
+  await flushPromises()
+}
+
+async function openCreateChannelModal(wrapper: ReturnType<typeof mountView>): Promise<void> {
+  const create = wrapper.findAll('button').find((button) => button.text() === '新建通道')
+  await create!.trigger('click')
+  await flushPromises()
+}
+
 describe('ARCH-007 PersonalCenterView', () => {
   beforeEach(() => {
     mocks.openWebSocket.mockReset()
@@ -209,6 +245,7 @@ describe('ARCH-007 PersonalCenterView', () => {
     vi.mocked(api.notifications.saveMatrix).mockClear()
     vi.mocked(api.notifications.createChannel).mockClear()
     vi.mocked(api.notifications.markRead).mockClear()
+    document.body.innerHTML = ''
   })
 
   it('渲染 6 个 Tab 与收件箱，并连接 /ws/notifications', async () => {
@@ -277,16 +314,50 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(after.length).toBeGreaterThan(0)
   })
 
-  it('外部通道表单按 config_schema 动态渲染并掩码 x-secret', async () => {
+  it('外部通道表单在弹窗中按 config_schema 动态渲染并掩码 x-secret', async () => {
     const wrapper = mountView()
     await flushPromises()
-    const channelTab = wrapper.findAll('button').find((button) => button.text() === '外部接收渠道')
-    expect(channelTab).toBeTruthy()
-    await channelTab!.trigger('click')
+    await openChannelTab(wrapper)
+    expect(wrapper.text()).toContain('尚未配置外部通道')
+    await openCreateChannelModal(wrapper)
+    const dialog = modalElement()
+    expect(dialog).toBeTruthy()
+    expect(dialog!.textContent).toContain('目标地址')
+    expect(dialog!.textContent).toContain('HMAC 签名密钥')
+    expect(dialog!.textContent).toContain('请求体模板')
+    expect(dialog!.innerHTML).toContain('留空保持原值，回显 ***')
+  })
+
+  it('请求体模板提供可订阅事件 tips 并支持一键插入', async () => {
+    const wrapper = mountView()
     await flushPromises()
-    expect(wrapper.text()).toContain('目标地址')
-    expect(wrapper.text()).toContain('HMAC 签名密钥')
-    expect(wrapper.html()).toContain('留空保持原值，回显 ***')
+    await openChannelTab(wrapper)
+    await openCreateChannelModal(wrapper)
+    const dialog = modalElement()!
+    // 模板提示区常驻可见，明确告诉用户能订阅哪些事件、可用哪些变量。
+    expect(dialog.textContent).toContain('可订阅事件')
+    expect(dialog.textContent).toContain('{{event.title}}')
+    expect(dialog.textContent).toContain('task.completed')
+    const bodyTextarea = Array.from(dialog.querySelectorAll('textarea')).find((el) =>
+      el.placeholder.includes('msgtype'),
+    ) as HTMLTextAreaElement
+    expect(bodyTextarea).toBeTruthy()
+    // 请求体模板字段内的 tips 入口可打开变量面板，包含可订阅事件分组并可一键插入。
+    const field = bodyTextarea.closest('div.rounded-xl')!
+    const tips = Array.from(field.querySelectorAll('button')).find((button) =>
+      (button.textContent ?? '').includes('可用变量'),
+    )
+    expect(tips).toBeTruthy()
+    tips!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('可订阅事件 (1)')
+    const eventItem = Array.from(document.body.querySelectorAll('button')).find((button) =>
+      (button.textContent ?? '').includes('批量任务完成'),
+    )
+    expect(eventItem).toBeTruthy()
+    eventItem!.click()
+    await flushPromises()
+    expect(bodyTextarea.value).toBe("'task.completed'")
   })
 
   it('保存矩阵完整提交显式退订行并保留未编辑条件键', async () => {
@@ -330,24 +401,62 @@ describe('ARCH-007 PersonalCenterView', () => {
   it('对象型 headers 配置先解析 JSON 对象再提交', async () => {
     const wrapper = mountView()
     await flushPromises()
-    const channelTab = wrapper.findAll('button').find((button) => button.text() === '外部接收渠道')
-    await channelTab!.trigger('click')
+    await openChannelTab(wrapper)
+    await openCreateChannelModal(wrapper)
+    const nameInput = modalElement()!.querySelector('input[placeholder="我的小助手"]') as HTMLInputElement
+    setNativeValue(nameInput, '测试通道')
+    const textarea = Array.from(modalElement()!.querySelectorAll('textarea')).find((el) =>
+      el.placeholder.includes('Authorization'),
+    ) as HTMLTextAreaElement
+    expect(textarea).toBeTruthy()
+    setNativeValue(textarea, '{bad json')
     await flushPromises()
-    await wrapper.find('input[placeholder="我的小助手"]').setValue('测试通道')
-    const textarea = wrapper.find('textarea')
-    expect(textarea.exists()).toBe(true)
-    await textarea.setValue('{bad json')
-    const save = wrapper.findAll('button').find((button) => button.text() === '保存通道')
-    await save!.trigger('click')
+    modalButton('保存通道')!.click()
     await flushPromises()
     expect(api.notifications.createChannel).not.toHaveBeenCalled()
 
-    await textarea.setValue('{"X-Api-Key":"secret"}')
-    await save!.trigger('click')
+    setNativeValue(textarea, '{"X-Api-Key":"secret"}')
+    await flushPromises()
+    modalButton('保存通道')!.click()
     await flushPromises()
     expect(api.notifications.createChannel).toHaveBeenCalledTimes(1)
     const payload = vi.mocked(api.notifications.createChannel).mock.calls[0][0] as Record<string, unknown>
     expect(payload.config).toMatchObject({ headers: { 'X-Api-Key': 'secret' } })
+  })
+
+  it('对象型请求体模板回显为格式化 JSON 而非 [object Object]', async () => {
+    vi.mocked(api.notifications.channels).mockResolvedValueOnce([
+      {
+        id: 7,
+        name: '企微机器人',
+        channel_type: 'GENERIC_WEBHOOK',
+        is_active: true,
+        config: {
+          url: 'https://example.com/hook',
+          body_template: { msgtype: 'text', text: { content: '{{event.title}}' } },
+        },
+        quiet_hours: null,
+        last_test_at: null,
+        last_test_status: null,
+        last_error: null,
+        created_at: '2026-12-06T00:00:00',
+        updated_at: '2026-12-06T00:00:00',
+      },
+    ])
+    const wrapper = mountView()
+    await flushPromises()
+    await openChannelTab(wrapper)
+    const card = Array.from(wrapper.findAll('button')).find((button) => button.text().includes('企微机器人'))
+    expect(card).toBeTruthy()
+    await card!.trigger('click')
+    await flushPromises()
+    const dialog = modalElement()!
+    const bodyTextarea = Array.from(dialog.querySelectorAll('textarea')).find((el) =>
+      el.value.includes('msgtype'),
+    ) as HTMLTextAreaElement
+    expect(bodyTextarea).toBeTruthy()
+    expect(bodyTextarea.value).toBe(JSON.stringify({ msgtype: 'text', text: { content: '{{event.title}}' } }, null, 2))
+    expect(dialog.innerHTML).not.toContain('[object Object]')
   })
 
   it('connect 显式复位 manualClose，登出后重登仍可自动重连', async () => {

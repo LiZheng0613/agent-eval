@@ -85,6 +85,8 @@ from agent_eval.models.user import SysAuditLog
 from agent_eval.schemas.case import (
     CaseBatchDeleteRequest,
     CaseBatchDeleteResult,
+    CaseBatchRestoreRequest,
+    CaseBatchRestoreResult,
     CaseCreate,
     CaseDebugRequest,
     CaseExecutionItem,
@@ -846,6 +848,58 @@ async def list_cases(
     )
 
 
+@router.get(
+    "/trash",
+    response_model=Page[CaseOut],
+    summary="已删除用例（回收站）",
+    dependencies=[Depends(require_permission("case:delete"))],
+)
+async def list_deleted_cases(
+    keyword: str | None = Query(
+        default=None, description="搜索编号 / 名称 / 负责人（支持分号分隔多个关键词）"
+    ),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+) -> Page[CaseOut]:
+    """回收站：仅列出软删除用例，供误删恢复。
+
+    与普通列表使用同一套租户隔离（PG RLS），不额外暴露跨项目数据。
+    """
+    conditions: list[Any] = [TestCase.deleted_at.is_not(None)]
+    keyword_clause = keyword_condition(
+        (TestCase.code, TestCase.name, TestCase.owner), keyword
+    )
+    if keyword_clause is not None:
+        conditions.append(keyword_clause)
+
+    total = int(
+        await db.scalar(
+            select(func.count()).select_from(TestCase).where(*conditions)
+        )
+        or 0
+    )
+    cases = (
+        (
+            await db.execute(
+                select(TestCase)
+                .where(*conditions)
+                .order_by(TestCase.deleted_at.desc(), TestCase.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return Page[CaseOut](
+        items=await _enrich_cases(db, list(cases)),
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
 @router.post(
     "",
     response_model=CaseOut,
@@ -1318,7 +1372,10 @@ async def import_cases(
                     await db.execute(select(TestCase).where(TestCase.code == code))
                 ).scalar_one_or_none()
             if existing is not None and existing.deleted_at is not None:
-                raise ConflictError(f"用例编号 {code} 已被已删除的历史用例占用，请更换编号")
+                raise ConflictError(
+                    f"用例编号 {code} 已被已删除的历史用例占用，"
+                    "请在用例回收站恢复该用例后复用，或更换编号"
+                )
 
             if existing is None:
                 cleaned["custom_fields"] = await _normalize_custom_fields(
@@ -1801,6 +1858,162 @@ async def update_case(
 
 
 @router.post(
+    "/batch-restore",
+    response_model=CaseBatchRestoreResult,
+    summary="批量恢复已删除用例",
+    dependencies=[Depends(require_permission("case:delete"))],
+)
+async def batch_restore_cases(
+    payload: CaseBatchRestoreRequest,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> CaseBatchRestoreResult:
+    """从回收站批量恢复软删除用例。
+
+    支持两种口径：显式 ID 列表，或 ``select_all=True`` 恢复当前筛选
+    （``keyword``）下的全部软删除用例。与单条恢复保持一致：清除
+    ``deleted_at``、还原删除前状态、逐条写入 ``case:restore`` 审计；
+    不存在、未删除或跨项目的 ID 进入 ``missing``，不会被静默恢复。
+    """
+    operator = user.username
+    project_id = current_project_id()
+    requested_ids = list(dict.fromkeys(int(case_id) for case_id in (payload.ids or [])))
+    restored: list[tuple[int, str]] = []
+    values = {
+        "deleted_at": None,
+        "status": func.coalesce(TestCase.deleted_from_status, "ACTIVE"),
+        "deleted_from_status": None,
+        "updated_by": operator,
+    }
+
+    if payload.select_all and project_id is None:
+        raise ValidationError("恢复全部筛选结果必须在项目上下文中执行")
+
+    base_conditions: list[Any] = [TestCase.deleted_at.is_not(None)]
+    # 显式补项目条件：UPDATE 不走 ORM SELECT 的租户钩子（PG RLS 之外的双保险）。
+    if project_id is not None:
+        base_conditions.append(TestCase.project_id == project_id)
+
+    if payload.select_all:
+        keyword_clause = keyword_condition(
+            (TestCase.code, TestCase.name, TestCase.owner), payload.keyword
+        )
+        if keyword_clause is not None:
+            base_conditions.append(keyword_clause)
+        target_rows = (
+            await db.execute(
+                select(TestCase.id, TestCase.code).where(*base_conditions)
+            )
+        ).all()
+    else:
+        target_rows = (
+            await db.execute(
+                select(TestCase.id, TestCase.code).where(
+                    *base_conditions, TestCase.id.in_(requested_ids)
+                )
+            )
+        ).all()
+    target_ids = [int(row[0]) for row in target_rows]
+    matched_count = len(target_ids)
+
+    # R-03：全选恢复的确认数量必须与服务端当前匹配数量一致，防止
+    # “确认 5 条、实际 1482 条”的 TOCTOU；超过阈值还需显式 confirm_all。
+    if (
+        payload.select_all
+        and payload.expected_count is not None
+        and matched_count != payload.expected_count
+    ):
+        raise ConflictError(
+            f"筛选结果已变化（确认 {payload.expected_count} 条，"
+            f"实际匹配 {matched_count} 条），请刷新后重试"
+        )
+    if payload.select_all and matched_count > 500 and not payload.confirm_all:
+        raise ValidationError(
+            f"本次将恢复 {matched_count} 条用例，影响面过大；"
+            "请传 confirm_all=true 显式确认"
+        )
+
+    for start in range(0, len(target_ids), 500):
+        chunk = target_ids[start : start + 500]
+        conditions: list[Any] = [
+            TestCase.id.in_(chunk),
+            TestCase.deleted_at.is_not(None),
+        ]
+        if project_id is not None:
+            conditions.append(TestCase.project_id == project_id)
+        rows = (
+            await db.execute(
+                update(TestCase)
+                .where(*conditions)
+                .values(**values)
+                .returning(TestCase.id, TestCase.code)
+            )
+        ).all()
+        restored.extend((int(row[0]), str(row[1])) for row in rows)
+
+    restored_ids = {case_id for case_id, _ in restored}
+    missing = (
+        []
+        if payload.select_all
+        else [case_id for case_id in requested_ids if case_id not in restored_ids]
+    )
+
+    if project_id is not None:
+        db.add(
+            SysAuditLog(
+                project_id=int(project_id),
+                actor_id=user.id,
+                actor_username=operator,
+                action="case:batch_restore",
+                resource="test_case",
+                resource_id=fit_audit_value(
+                    "resource_id", f"batch:{len(restored)}:{matched_count}"
+                ),
+                success=True,
+                detail={
+                    "mode": "select_all" if payload.select_all else "ids",
+                    "keyword": payload.keyword if payload.select_all else None,
+                    "restored": len(restored),
+                    "matched_count": matched_count,
+                    "missing_count": len(missing),
+                    "confirm_all": payload.confirm_all,
+                    "ids": None if payload.select_all else requested_ids[:200],
+                    "truncated": (
+                        False if payload.select_all else len(requested_ids) > 200
+                    ),
+                },
+            )
+        )
+    if project_id is not None and restored:
+        db.add_all(
+            [
+                SysAuditLog(
+                    project_id=int(project_id),
+                    actor_id=user.id,
+                    actor_username=operator,
+                    action="case:restore",
+                    resource="test_case",
+                    resource_id=fit_audit_value("resource_id", str(case_id)),
+                    success=True,
+                    detail={"case_id": case_id, "case_code": case_code, "batch": True},
+                )
+                for case_id, case_code in restored
+            ]
+        )
+    await refresh_template_refs(db)
+    await db.commit()
+
+    message = f"已恢复 {len(restored)} 条用例"
+    if missing:
+        message += f"，{len(missing)} 条不存在或未删除"
+    return CaseBatchRestoreResult(
+        restored=len(restored),
+        missing=missing,
+        message=message,
+    )
+
+
+@router.post(
     "/batch-delete",
     response_model=CaseBatchDeleteResult,
     summary="批量删除用例（软删除）",
@@ -1814,6 +2027,7 @@ async def batch_delete_cases(
     operator = user.username
     project_id = current_project_id()
     values = {
+        "deleted_from_status": TestCase.status,
         "deleted_at": now(),
         "status": "DISABLED",
         "updated_by": operator,
@@ -2061,6 +2275,7 @@ async def delete_case(
     operator = user.username
     case = await _get_case(db, case_id)
     deleted_id = int(case.id)
+    case.deleted_from_status = case.status
     case.deleted_at = now()
     case.status = "DISABLED"
     case.updated_by = operator
@@ -2086,6 +2301,52 @@ async def delete_case(
         [deleted_id], operator=user
     )
     return MessageResponse(message=f"用例 {case.code} 已删除")
+
+
+@router.post(
+    "/{case_id}/restore",
+    response_model=CaseOut,
+    summary="恢复已删除用例",
+    dependencies=[Depends(require_permission("case:delete"))],
+)
+async def restore_case(
+    case_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> CaseOut:
+    """从回收站恢复软删除用例。
+
+    恢复即清除 ``deleted_at`` 并还原删除前状态（历史数据无原状态时按
+    ``ACTIVE`` 兜底）；用例编号在删除期间始终被唯一索引占用，因此同项目
+    内不会与新建用例冲突。历史执行记录、版本快照与血缘关系均保持不变。
+    """
+    case = await _get_case(db, case_id, include_deleted=True)
+    if case.deleted_at is None:
+        raise ConflictError("用例未删除，无需恢复")
+
+    operator = user.username
+    case.deleted_at = None
+    case.status = case.deleted_from_status or "ACTIVE"
+    case.deleted_from_status = None
+    case.updated_by = operator
+    project_id = current_project_id()
+    if project_id is not None:
+        db.add(
+            SysAuditLog(
+                project_id=int(project_id),
+                actor_id=user.id,
+                actor_username=operator,
+                action="case:restore",
+                resource="test_case",
+                resource_id=fit_audit_value("resource_id", str(case.id)),
+                success=True,
+                detail={"case_id": int(case.id), "case_code": case.code},
+            )
+        )
+    await refresh_template_refs(db)
+    await db.commit()
+    enriched = await _enrich_cases(db, [case])
+    return enriched[0]
 
 
 # ---------------------------------------------------------------------- #

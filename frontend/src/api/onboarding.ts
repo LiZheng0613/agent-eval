@@ -19,6 +19,8 @@ import type {
   ProjectMemberList,
   RegistrationConfig,
   RegisterResult,
+  TokenScopeOption,
+  TokenScopeType,
   WorkspaceDirectory,
   WorkspaceRole,
   SystemUserDetail,
@@ -111,6 +113,10 @@ export const onboardingApi = {
     list: () => http.get<ApiTokenItem[]>('/auth/tokens'),
     create: (payload: TokenCreatePayload) => http.post<ApiTokenItem & { token: string }>('/auth/tokens', payload),
     revoke: (id: number) => http.delete<{ revoked: boolean }>(`/auth/tokens/${id}`),
+    /** 再次查看本人令牌明文（仅持有人；后端写审计日志） */
+    reveal: (id: number) => http.get<{ token: string; note: string }>(`/auth/tokens/${id}/secret`),
+    scopes: (params: { scope_type: TokenScopeType; project_id?: number | null }) =>
+      http.get<TokenScopeOption[]>('/auth/tokens/scopes', params),
   },
 
   // ---- 工作空间引导 ----

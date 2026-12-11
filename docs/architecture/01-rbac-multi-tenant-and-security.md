@@ -31,7 +31,7 @@ scope: RBAC / Multi-Tenant / PostgreSQL RLS / Onboarding / Auth / Audit / Securi
 | **`ProjectMember`** | `project_member` | **团队成员** | `UNIQUE(project_id, user_id)`；绑定 `scope='PROJECT'` 团队角色，决定单团队内直属业务权限 |
 | **`ProjectInvite`** | `project_invite` | **团队/项目邀请码** | 仅存 SHA-256 `code_hash` 与前缀；支持团队/项目邀请码，`SELECT ... FOR UPDATE` 原子核销防超发。签发者被移出团队/项目、降级或角色被禁用时，同事务吊销其签发的未失效邀请码；核销时再次复核签发者仍活跃且仍具备授予该角色的权限 |
 | **`ApprovalRequest`** | `approval_request` | **审批单** | 全平台唯一审批事实表（详见 [`02-unified-approval-and-asset-governance.md`](02-unified-approval-and-asset-governance.md)） |
-| **`SysApiToken`** | `sys_api_token` | **API / MCP 令牌** | 用户绑定型三类 API/MCP 令牌（`PROJECT` 团队级 / `USER` 个人多团队 / `GLOBAL` 超管全局），仅存 SHA-256 哈希，明文签发仅展示一次 |
+| **`SysApiToken`** | `sys_api_token` | **API / MCP 令牌** | 用户绑定型三类 API/MCP 令牌（`PROJECT` 团队级 / `USER` 个人多团队 / `GLOBAL` 超管全局）；鉴权仅用 SHA-256 `token_hash`，另存 `enc:v1:` 加密明文供持有人通过 reveal 接口再次查看（本人专属，查看写审计日志，历史令牌无密文需重签） |
 
 ### 1.2 全平台 39 张物理表五层隔离矩阵
 

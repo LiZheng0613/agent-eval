@@ -436,7 +436,7 @@ async function createToken(): Promise<void> {
     tokenForm.tier = 'viewer'
     applyTier()
     await load()
-    toast.success('令牌已签发，请立即保存明文')
+    toast.success('令牌已签发，可在「个人中心 → MCP 令牌」再次查看并复制')
   } catch (exc) {
     toast.error(exc instanceof ApiError ? exc.message : '签发令牌失败')
   } finally {

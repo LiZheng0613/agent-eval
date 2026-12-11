@@ -30,9 +30,9 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 | **个人多团队令牌 (`USER`)** | `ae_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的团队 |
 | **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨平台与管理面 |
 
-3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天）与 **`scopes` 权限范围**（逗号分隔）。
+3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天）与 **`scopes` 权限范围**：弹窗会从后端权限目录按模块列出 **当前令牌类型 / 项目下可授予的权限**，直接勾选即可；也支持分组“全选本组”与按名称 / 权限码搜索。仅在确有需要时展开 **「高级：手动补充权限码」** 自由输入（逗号或空格分隔，支持 `case:*` 通配符，越权或越界通配符会即时标红并禁止提交）。
 
-> 明文令牌仅在签发弹窗返回一次；签发后可直接点击 **「一键复制 `mcpServers` JSON」**，并妥善保存。
+> 签发后可直接点击 **「一键复制 `mcpServers` JSON」**；也可随时在「我的 MCP 令牌」列表点击 **「查看」** 再次查看完整令牌并复制（仅令牌持有人本人可见，查看行为写入审计日志）。怀疑泄露时请立即吊销。
 
 ### 1.2 推荐 `scopes` 组合
 
@@ -115,7 +115,7 @@ get_my_context()
 访问前端 **`/me`**（个人中心）：
 1. **全局总开关**：独立控制 **站内通知 (`inbox_enabled`)**、**WebSocket 实时推送 (`websocket_enabled`)**、**外部通道推送 (`external_push_enabled`)** 以及免打扰时段（`quiet_hours`）。
 2. **订阅矩阵勾选**：按 6 大事件分类（批量任务 / 质量告警 / 用例流转 / L2 资产协作 / Telemetry 回填 / 平台运维与审计）逐行勾选 `INBOX`、`WEBSOCKET` 及自定义外部通道；可为每行指定作用域（全部有权限团队 `ALL_ACCESSIBLE` / 指定项目 `DOMAIN` / 指定团队 `PROJECT` / 仅本人发起 `OWN_ONLY`）与条件阈值（如 `pass_rate_below`、`min_fail_count`、`levels`）。
-3. **外部通道管理**：可添加 `GENERIC_WEBHOOK`（或已注册的定制通道插件），填写 URL（保存即做 SSRF 白名单检查）、请求头 / Signing Secret / Bearer Token（Fernet 加密存储与 `***` 脱敏回显），并一键发送测试消息。
+3. **外部通道管理**：在「外部接收渠道」页签点击通道卡片（或「新建通道」）打开配置弹窗，可添加 `GENERIC_WEBHOOK`（或已注册的定制通道插件），填写 URL（保存即做 SSRF 白名单检查）、请求头 / Signing Secret / Bearer Token（Fernet 加密存储与 `***` 脱敏回显），并一键发送测试消息。请求体模板为宽松大编辑器：留空发送标准 JSON 信封；填写后按 Jinja2 沙箱渲染，右上角「可用变量」汇总 `event.*` / `recipient.*` / `agent_hint.*` 与内置函数/过滤器，并列出**全部可订阅事件**（`event_type`）方便按事件类型写条件分支。
 
 ### 3.2 方式二：通过 MCP 工具 `manage_notifications` 订阅与操控
 

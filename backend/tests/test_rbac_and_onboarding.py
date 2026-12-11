@@ -1634,6 +1634,139 @@ async def test_token_issue_list_rejects_forbidden_scopes(rbac_world: dict) -> No
         assert next(r for r in resp.json() if r["id"] == token_id)["revoked_at"]
 
 
+async def test_token_scope_catalog_filters_by_type_and_project(rbac_world: dict) -> None:
+    """签发表单权限目录：PROJECT 按项目权限裁剪，USER 剔除治理特权，GLOBAL 仅超管可读。"""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        async with open_bypass_session() as db:
+            bill_dev = (await _project(db, "ask-bill-dev")).id
+            plan_dev = (await _project(db, "ask-plan-dev")).id
+        _, runner = await _login(client, rbac_world["runner"])
+
+        resp = await client.get(
+            "/auth/tokens/scopes",
+            headers=runner,
+            params={"scope_type": "PROJECT", "project_id": bill_dev},
+        )
+        assert resp.status_code == 200, resp.text
+        rows = {row["code"]: row for row in resp.json()}
+        assert rows["case:read"]["allowed"] is True
+        # runner 无审核权：项目内不可授予
+        assert rows["case:review"]["allowed"] is False
+        # 平台 / 域治理 / 令牌管理永远不可写入个人令牌
+        assert rows["user:read"]["allowed"] is False
+        assert rows["domain:asset_write"]["allowed"] is False
+        assert rows["project:tokens:self"]["allowed"] is False
+        # 目录保留完整清单，仅用 allowed 标记是否可授予
+        assert set(rows) >= {"case:read", "case:review", "user:read"}
+
+        resp = await client.get("/auth/tokens/scopes", headers=runner, params={"scope_type": "USER"})
+        assert resp.status_code == 200, resp.text
+        user_rows = {row["code"]: row for row in resp.json()}
+        assert user_rows["case:review"]["allowed"] is True
+        assert user_rows["user:read"]["allowed"] is False
+        assert user_rows["notification:read"]["allowed"] is True
+
+        # 缺 project_id / 无权项目 / 非超管查看 GLOBAL 一律拒绝
+        assert (
+            await client.get("/auth/tokens/scopes", headers=runner, params={"scope_type": "PROJECT"})
+        ).status_code in {400, 422}
+        assert (
+            await client.get(
+                "/auth/tokens/scopes",
+                headers=runner,
+                params={"scope_type": "PROJECT", "project_id": plan_dev},
+            )
+        ).status_code == 403
+        assert (
+            await client.get("/auth/tokens/scopes", headers=runner, params={"scope_type": "GLOBAL"})
+        ).status_code == 403
+
+        admin = await _admin_headers(client)
+        resp = await client.get("/auth/tokens/scopes", headers=admin, params={"scope_type": "GLOBAL"})
+        assert resp.status_code == 200, resp.text
+        admin_rows = {row["code"]: row for row in resp.json()}
+        assert admin_rows["user:read"]["allowed"] is True
+        assert admin_rows["domain:asset_write"]["allowed"] is True
+
+        # 令牌（PAT）不得查询权限目录，避免令牌自举探测
+        resp = await client.post(
+            "/auth/tokens",
+            headers=runner,
+            json={"name": "probe", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+        )
+        assert resp.status_code == 201, resp.text
+        pat_id = int(resp.json()["id"])
+        pat_headers = {"Authorization": f"Bearer {resp.json()['token']}"}
+        try:
+            assert (
+                await client.get("/auth/tokens/scopes", headers=pat_headers, params={"scope_type": "USER"})
+            ).status_code == 403
+        finally:
+            async with open_bypass_session() as db:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id == pat_id))
+                await db.commit()
+
+
+async def test_token_plaintext_reveal_owner_only(rbac_world: dict) -> None:
+    """令牌持有人可再次查看明文；他人 / 令牌自身 / 历史无密文令牌均拒绝。"""
+    transport = httpx.ASGITransport(app=app)
+    created_ids: list[int] = []
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+        async with open_bypass_session() as db:
+            bill_dev = (await _project(db, "ask-bill-dev")).id
+            runner_id = int(rbac_world["ids"]["runner"])
+        _, runner = await _login(client, rbac_world["runner"])
+        resp = await client.post(
+            "/auth/tokens",
+            headers=runner,
+            json={"name": "reveal", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+        )
+        assert resp.status_code == 201, resp.text
+        created_ids.append(int(resp.json()["id"]))
+        raw = resp.json()["token"]
+
+        resp = await client.get(f"/auth/tokens/{created_ids[0]}/secret", headers=runner)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["token"] == raw
+
+        # 他人不可查看（返回 404，避免横向枚举）
+        _, lead = await _login(client, rbac_world["qa_lead"])
+        assert (await client.get(f"/auth/tokens/{created_ids[0]}/secret", headers=lead)).status_code == 404
+
+        # 令牌自身不可再次查看
+        assert (
+            await client.get(
+                f"/auth/tokens/{created_ids[0]}/secret",
+                headers={"Authorization": f"Bearer {raw}"},
+            )
+        ).status_code == 403
+
+        # 历史令牌未保存密文：明确提示重新签发
+        legacy_raw = f"ae_pat_{uuid.uuid4().hex}"
+        async with open_bypass_session() as db:
+            legacy = SysApiToken(
+                user_id=runner_id,
+                project_id=bill_dev,
+                name="legacy-token",
+                token_prefix=legacy_raw[:16],
+                token_hash=hash_api_token(legacy_raw),
+                scopes=["case:read"],
+                scope_type="PROJECT",
+            )
+            db.add(legacy)
+            await db.commit()
+            legacy_id = int(legacy.id)
+        created_ids.append(legacy_id)
+        assert legacy_id > 0
+        resp = await client.get(f"/auth/tokens/{legacy_id}/secret", headers=runner)
+        assert resp.status_code == 409, resp.text
+
+    async with open_bypass_session() as db:
+        await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(created_ids)))
+        await db.commit()
+
+
 async def test_user_token_cross_domain_403_and_whitelist(rbac_world: dict) -> None:
     sfx = uuid.uuid4().hex[:6]
     transport = httpx.ASGITransport(app=app)

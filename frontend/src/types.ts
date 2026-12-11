@@ -1022,6 +1022,10 @@ export interface TestCase {
   updated_by: string | null
   created_at: string
   updated_at: string
+  /** 软删除时间；仅回收站接口返回非空值。 */
+  deleted_at?: string | null
+  /** 软删除前原状态；仅回收站接口返回非空值。 */
+  deleted_from_status?: string | null
   simulator_template_code: string | null
   judge_template_code: string | null
   simulator_template_name: string | null
@@ -2517,6 +2521,18 @@ export interface RegisterResult {
 
 export type TokenScopeType = 'PROJECT' | 'USER' | 'GLOBAL'
 
+/** 令牌签发权限目录项：allowed=false 表示当前令牌类型 / 项目下不可授予。 */
+export interface TokenScopeOption {
+  code: string
+  name: string
+  module: string
+  action: string
+  description: string | null
+  scope: string
+  sort: number
+  allowed: boolean
+}
+
 export interface ApiTokenItem {
   id: number
   name: string
@@ -2531,6 +2547,8 @@ export interface ApiTokenItem {
   created_at: string
   token?: string
   note?: string
+  /** 后端是否保存了可再次解密的明文；历史令牌为 false */
+  can_reveal?: boolean
 }
 
 export interface WorkspaceRole {

@@ -1007,7 +1007,7 @@ async def create_token(
         project_id=project_id,
         expires_at=expires_at,
     )
-    return {**token_out(token), "token": raw, "note": "明文令牌仅本次响应返回，请立即保存"}
+    return {**token_out(token), "token": raw, "note": "令牌明文可随时在令牌列表中再次查看，请妥善保管"}
 
 
 @router.delete("/projects/{project_id}/tokens/{token_id}", summary="吊销项目令牌（manage 全员 / self 仅本人）", dependencies=[Depends(reject_non_global_token)])
