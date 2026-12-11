@@ -159,7 +159,10 @@ async def test_export_roundtrip_full_fields(client: httpx.AsyncClient) -> None:
     try:
         exported = await _export(client, ids=case_id)
         headers, row = _sheet_rows(exported)
-        assert headers == [label for _key, label in EXCEL_COLUMNS]
+        # ARCH-010 v2：固定列在前，项目自定义字段列按 field definitions 动态追加
+        builtin_labels = [label for _key, label in EXCEL_COLUMNS]
+        assert headers[: len(builtin_labels)] == builtin_labels
+        assert len(headers) >= len(builtin_labels)
         # 引用型字段导出为编码，不导出数据库自增 id
         assert row["用例编号"] == code
         assert row["业务域标签(逗号分隔)"] == "答案契约,导入导出"

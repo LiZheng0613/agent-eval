@@ -317,7 +317,7 @@ async def test_case_returns_template_names(client: httpx.AsyncClient) -> None:
 async def test_task_lifecycle_with_metrics(client: httpx.AsyncClient) -> None:
     if not await _mock_target_ready():
         pytest.skip("Mock 被测系统未启动")
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     task = await client.post(
         "/tasks",
@@ -562,7 +562,7 @@ async def test_task_lifecycle_with_metrics(client: httpx.AsyncClient) -> None:
 
 async def test_task_execution_latency_sort(client: httpx.AsyncClient) -> None:
     """任务执行明细支持按时延排序，空时延无论升降序都排在最后。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     created = await client.post(
         "/tasks",
@@ -622,7 +622,7 @@ async def test_task_execution_latency_sort(client: httpx.AsyncClient) -> None:
 
 async def test_execution_annotation_roundtrip(client: httpx.AsyncClient) -> None:
     """执行详情人工标记可保存、在任务执行列表可见，并可整体清除。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     created = await client.post(
         "/tasks",
@@ -695,7 +695,7 @@ async def test_execution_annotation_roundtrip(client: httpx.AsyncClient) -> None
 
 async def test_owner_analysis_progress_and_filter(client: httpx.AsyncClient) -> None:
     """用例责任人可筛选，批量任务与项目大盘可按责任人看到分析完成度。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     original_owner = target.get("owner")
     owner = f"pytest-owner-{uuid.uuid4().hex[:6]}"
@@ -1054,7 +1054,7 @@ async def test_task_create_with_all_active_scope(client: httpx.AsyncClient) -> N
 
 async def test_task_list_keyword_and_schedule_filters(client: httpx.AsyncClient) -> None:
     """任务管理页依赖关键词、状态与执行方式组合筛选。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     keyword = f"搜索验证 {uuid.uuid4().hex[:6]}"
     moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
@@ -1121,7 +1121,7 @@ async def test_task_create_requires_case_selection(client: httpx.AsyncClient) ->
 
 async def test_task_repeat_rounds_create_and_validation(client: httpx.AsyncClient) -> None:
     """连续多轮：所有执行方式都支持设置轮次。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
     created = await client.post(
@@ -1196,7 +1196,7 @@ async def test_task_repeat_rounds_create_and_validation(client: httpx.AsyncClien
 
 async def test_stop_plan_for_all_schedule_modes(client: httpx.AsyncClient) -> None:
     """指定时间、连续多轮、每天定时都支持停止计划。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     moment = (datetime.now() + timedelta(hours=2)).replace(microsecond=0)
     created_ids: list[int] = []
@@ -1243,7 +1243,7 @@ async def test_stop_plan_for_all_schedule_modes(client: httpx.AsyncClient) -> No
 
 
 async def test_stop_plan_rejects_plain_task(client: httpx.AsyncClient) -> None:
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     created = await client.post(
         "/tasks",
@@ -1267,7 +1267,7 @@ async def test_stop_plan_rejects_plain_task(client: httpx.AsyncClient) -> None:
 
 async def test_stop_plan_terminates_inflight_round(client: httpx.AsyncClient) -> None:
     """连续多轮计划执行中停止：根任务标记停止，在跑/待跑轮次被终止。"""
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     created = await client.post(
         "/tasks",
@@ -1336,7 +1336,7 @@ async def test_task_rounds_export_xlsx_and_jsonl(client: httpx.AsyncClient) -> N
     """多轮报表端点：计划根与子批次入口、跨轮聚合页与 JSONL 结构。"""
     if not await _db_ready():
         pytest.skip("PostgreSQL 不可用")
-    cases = (await client.get("/cases", params={"page_size": 200})).json()
+    cases = (await client.get("/cases", params={"keyword": "DEMO-SINGLE-001", "page_size": 200})).json()
     target = next(item for item in cases["items"] if item["code"] == "DEMO-SINGLE-001")
     case_id = target["id"]
     marker = uuid.uuid4().hex[:6]

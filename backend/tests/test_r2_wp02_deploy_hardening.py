@@ -384,7 +384,7 @@ def _bash_env(stub_bin: Path, extra: dict[str, str] | None = None) -> dict[str, 
     ):
         env.pop(key, None)
     # 使用平台原生路径分隔符将 stub_bin 放到 PATH 最前，确保 Git Bash 与 Linux 均优先命中桩命令
-    env["PATH"] = f"{str(stub_bin)}{os.pathsep}{env.get('PATH', '')}"
+    env["PATH"] = f"{stub_bin!s}{os.pathsep}{env.get('PATH', '')}"
     if extra:
         env.update(extra)
     return env
