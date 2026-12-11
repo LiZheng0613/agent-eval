@@ -59,7 +59,7 @@ const executionId = computed(() => {
 })
 
 /** 执行中的记录才需要持续接收最新轮次与判分结果。 */
-const ACTIVE_EXECUTION_STATUSES = new Set(['PENDING', 'RUNNING'])
+const ACTIVE_EXECUTION_STATUSES = new Set(['QUEUED', 'PENDING', 'RUNNING'])
 const executionActive = computed(
   () => Boolean(detail.value && ACTIVE_EXECUTION_STATUSES.has(detail.value.status)),
 )

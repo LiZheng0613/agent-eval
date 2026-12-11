@@ -416,8 +416,8 @@ function patchExecutionAnnotation(next: CaseExecutionItem): void {
 function trimExecutionPage(): void {
   if (executions.value.length <= executionPageSize.value) return
   if (!executionSort.value) {
-    const active = executions.value.filter((item) => ['RUNNING', 'PENDING'].includes(item.status))
-    const settled = executions.value.filter((item) => !['RUNNING', 'PENDING'].includes(item.status))
+    const active = executions.value.filter((item) => ['RUNNING', 'PENDING', 'QUEUED'].includes(item.status))
+    const settled = executions.value.filter((item) => !['RUNNING', 'PENDING', 'QUEUED'].includes(item.status))
     executions.value = [...active, ...settled].slice(0, executionPageSize.value)
     return
   }
@@ -455,7 +455,7 @@ function applyEvent(event: TaskProgressEvent): void {
 
   if (event.execution) {
     const next = event.execution
-    const executionFinished = !['RUNNING', 'PENDING'].includes(next.status)
+    const executionFinished = !['RUNNING', 'PENDING', 'QUEUED'].includes(next.status)
     // 单用例重试完成时后端会推送该用例的最新执行结果，同步移除「重试中」
     // 标记；开始执行的 RUNNING 事件不能提前移除，否则按钮会误判为可再次重试。
     if (next.source === 'RETRY' && executionFinished && task.value?.retrying_cases?.length) {

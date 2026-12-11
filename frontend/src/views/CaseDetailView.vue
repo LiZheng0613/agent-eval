@@ -360,7 +360,7 @@ const recentRevisions = computed(() => revisions.value.slice(0, 6))
 const executionPageCount = computed(() =>
   Math.max(1, Math.ceil(executionTotal.value / executionPageSize.value)),
 )
-const ACTIVE_EXECUTION_STATUSES = new Set(['PENDING', 'RUNNING'])
+const ACTIVE_EXECUTION_STATUSES = new Set(['QUEUED', 'PENDING', 'RUNNING'])
 /** 当前页存在执行中的记录时，展示实时更新标识（列表由 WS 事件驱动刷新）。 */
 const hasActiveExecution = computed(() =>
   executions.value.some((run) => ACTIVE_EXECUTION_STATUSES.has(run.status)),
@@ -942,7 +942,7 @@ function applyExecutionEvent(event: TaskProgressEvent): void {
   const execution = event.execution
   if (!execution || execution.case_id !== item.value?.id) return
   // 开始 / 完成都刷新历史列表；人工标记不影响趋势，只有终态执行才刷新趋势与通过率。
-  if (event.type !== 'execution_annotation' && !['RUNNING', 'PENDING'].includes(execution.status)) {
+  if (event.type !== 'execution_annotation' && !['RUNNING', 'PENDING', 'QUEUED'].includes(execution.status)) {
     scheduleTrendReload()
   }
   if (liveReloadTimer !== null) return

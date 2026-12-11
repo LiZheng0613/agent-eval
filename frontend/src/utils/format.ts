@@ -84,6 +84,7 @@ const STATUS_LABELS: Record<string, string> = {
   ABORTED: '已终止',
   RUNNING: '执行中',
   PENDING: '等待中',
+  QUEUED: '排队中',
   COMPLETED: '已完成',
   FAILED: '执行失败',
   SCHEDULED: '计划中',

@@ -99,7 +99,7 @@ const layoutTimers = new Map<number, number>()
 function statusPriority(status?: string | null): number {
   const value = (status ?? '').toUpperCase()
   if (value === 'RUNNING' || value === 'SANDBOX') return 0
-  if (value === 'PENDING') return 1
+  if (value === 'PENDING' || value === 'QUEUED') return 1
   return 2
 }
 

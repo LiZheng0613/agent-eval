@@ -1951,6 +1951,15 @@ async def _run_claimed_case_inner(
             else:
                 if not await _acquire_task_qps_token(claim.task_id):
                     raise _ExecutionSkipped("任务已终止，跳过本次执行")
+                # 与进程内调度路径对齐：抢占成功后立即广播「用例开始执行」，
+                # 批量任务详情页才能先行插入一条 RUNNING 记录并播放执行中动效。
+                if claim.task_id is not None:
+                    try:
+                        await scheduler._publish_case_started(claim.task_id, claim.id)
+                    except Exception:
+                        logger.debug(
+                            "队列执行开始事件推送失败 exec=%s", claim.id, exc_info=True
+                        )
                 executor = CaseExecutor()
                 exec_task = asyncio.create_task(
                     executor.execute(
@@ -2059,6 +2068,19 @@ async def _run_claimed_case_inner(
                 renew_task, cancel_task, return_exceptions=True
             )
             await release_slots(claim, worker_id)
+            # 队列模式下每个用例收口后主动广播一次进度：此前只有整批 finalize 时
+            # 才推送任务快照，导致运行期用例状态/进度条长时间不更新（无「执行中」
+            # 动效），只能等批次结束一次性刷新。放在 retry 入队与 finalize 之前，
+            # 指标按当前终态计算，避免重试占位行把已完成为数拉低。
+            if claim.task_id is not None:
+                try:
+                    await scheduler._publish_progress(
+                        claim.task_id, claim.id, claim.case_id, claim.case_version
+                    )
+                except Exception:
+                    logger.debug(
+                        "队列执行进度事件推送失败 exec=%s", claim.id, exc_info=True
+                    )
             current_project_id_var.reset(token)
 
     try:

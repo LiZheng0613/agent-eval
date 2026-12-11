@@ -3054,7 +3054,11 @@ class BatchScheduler:
     ) -> None:
         # 按任务串行化进度回写与推送，避免高并发下进度回退或终态后推送陈旧 RUNNING。
         async with self._progress_lock(task_id), SessionLocal() as db:
-            task = await db.get(BatchTask, task_id)
+            # 队列模式下多个 Worker 进程可能同时收口同一任务的用例：进程内锁不够，
+            # 再用任务行锁把「重算指标 → 回写 → 推送」串起来，保证进度单调不回退。
+            task = await db.scalar(
+                select(BatchTask).where(BatchTask.id == task_id).with_for_update()
+            )
             if task is None:
                 return
             # 任务若已进入终态，跳过进度事件以免覆盖终态快照

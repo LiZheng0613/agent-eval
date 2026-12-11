@@ -16,6 +16,7 @@ export type TaskStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'ABORTED' | 'FAIL
 
 export type ExecutionStatus =
   | 'PENDING'
+  | 'QUEUED'
   | 'RUNNING'
   | 'PASS'
   | 'FAIL'
