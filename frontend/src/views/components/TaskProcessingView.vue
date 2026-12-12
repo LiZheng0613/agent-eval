@@ -849,8 +849,15 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       <button v-if="clusterTag || clusterTagUnset" class="tag border-indigo-200 bg-indigo-50 text-indigo-700" :aria-label="`清除标签筛选 ${clusterTag || '未打标签'}`" @click="clearTagFilter">
         {{ clusterTag ? `#${clusterTag}` : '未打标签' }} ✕
       </button>
-      <button class="btn-ghost btn-xs" :aria-pressed="mine" :class="{ 'text-brand': mine }" @click="toggleMine">只看我的</button>
-      <button class="btn-ghost btn-xs" @click="resetFilters">重置</button>
+      <button
+        class="px-3 py-2 text-sm"
+        :class="mine ? 'btn-soft' : 'btn-ghost'"
+        :aria-pressed="mine"
+        @click="toggleMine"
+      >
+        只看我的
+      </button>
+      <button class="btn-ghost px-3 py-2 text-sm" @click="resetFilters">重置</button>
       <span class="flex-1" />
       <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="视图切换">
         <button class="rounded-md px-2.5 py-1" :aria-pressed="view === 'board'" :class="view === 'board' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeView('board')">看板</button>
