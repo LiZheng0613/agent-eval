@@ -88,7 +88,6 @@ import type {
   SystemUserDetail,
   TaskMetrics,
   TaskRetryCandidates,
-  TaskAnalysisProgress,
   TriageAssignee,
   TriageBulkPayload,
   TriageBulkResult,
@@ -717,8 +716,6 @@ export const api = {
         page_size?: number
       },
     ) => http.get<Page<CaseExecutionItem>>(`/tasks/${id}/executions`, query),
-    analysisProgress: (id: number) =>
-      http.get<TaskAnalysisProgress>(`/tasks/${id}/analysis-progress`),
     triageSummary: (id: number) => http.get<TriageSummary>(`/tasks/${id}/triage/summary`),
     triageItems: (
       id: number,

@@ -20,7 +20,6 @@ import TaskRuntimeConfigModal from './components/TaskRuntimeConfigModal.vue'
 import type {
   BatchTask,
   CaseExecutionItem,
-  TaskAnalysisProgress,
   TaskMetrics,
   TaskProgressEvent,
   TaskRetryCandidates,
@@ -86,7 +85,6 @@ watch(
 const plan = ref<BatchTask | null>(null)
 const task = ref<BatchTask | null>(null)
 const RUNTIME_EDITABLE_STATUSES = new Set(['RUNNING', 'PENDING', 'SCHEDULED'])
-const TERMINAL_TASK_STATUSES = new Set(['COMPLETED', 'FAILED', 'ABORTED'])
 const runtimeConfigTarget = computed<BatchTask | null>(() => {
   const current = task.value
   if (current && RUNTIME_EDITABLE_STATUSES.has(current.status)) return current
@@ -96,7 +94,6 @@ const runtimeConfigTarget = computed<BatchTask | null>(() => {
 })
 const metrics = ref<TaskMetrics | null>(null)
 const executions = ref<CaseExecutionItem[]>([])
-const analysisProgress = ref<TaskAnalysisProgress | null>(null)
 const retryCandidates = ref<TaskRetryCandidates | null>(null)
 const executionTotal = ref(0)
 const EXECUTION_PAGE_SIZE_OPTIONS = [10, 20, 30, 50]
@@ -143,7 +140,6 @@ let socketTaskId: number | null = null
 let reconnectTimer: number | null = null
 let reconnectAttempts = 0
 let candidateRefreshTimer: number | null = null
-let analysisRefreshTimer: number | null = null
 let terminalReloadTimer: number | null = null
 let pageReloadTimer: number | null = null
 let planReloadTimer: number | null = null
@@ -453,12 +449,6 @@ async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void>
   executions.value = executionPageData.items
   executionTotal.value = executionPageData.total
   retryCandidates.value = candidates
-  if (TERMINAL_TASK_STATUSES.has(detail.status)) {
-    // 失败用例分析只在终态展示；执行过程中不请求、不渲染。
-    analysisProgress.value = await api.tasks.analysisProgress(id).catch(() => null)
-  } else {
-    analysisProgress.value = null
-  }
   if (!run.isLatest()) return
   lastExecutionLoadAt = Date.now()
   patchRun(detail)
@@ -560,7 +550,6 @@ function applyEvent(event: TaskProgressEvent): void {
   // 人工标记事件仅更新对应执行记录行，绝不污染任务状态或触发断连/切轮
   if (event.type === 'execution_annotation') {
     if (event.execution) patchExecutionAnnotation(event.execution)
-    scheduleAnalysisRefresh()
     return
   }
   const currentTaskId = task.value.id
@@ -650,7 +639,6 @@ function applyEvent(event: TaskProgressEvent): void {
       trimExecutionPage()
     }
     sortExecutions()
-    scheduleAnalysisRefresh()
   }
 
   if (event.status && ['COMPLETED', 'ABORTED', 'FAILED'].includes(event.status)) {
@@ -722,7 +710,6 @@ function applyPlanEvent(event: TaskProgressEvent): void {
   if (event.type === 'execution_annotation') {
     if (event.execution && task.value?.id === event.task_id) {
       patchExecutionAnnotation(event.execution)
-      scheduleAnalysisRefresh()
     }
     return
   }
@@ -893,10 +880,6 @@ function disconnectSocket(): void {
     window.clearTimeout(candidateRefreshTimer)
     candidateRefreshTimer = null
   }
-  if (analysisRefreshTimer !== null) {
-    window.clearTimeout(analysisRefreshTimer)
-    analysisRefreshTimer = null
-  }
   if (terminalReloadTimer !== null) {
     window.clearTimeout(terminalReloadTimer)
     terminalReloadTimer = null
@@ -956,28 +939,6 @@ function scheduleCandidateRefresh(): void {
       void refreshRetryCandidates(target.id)
     }
   }, 500)
-}
-
-async function refreshAnalysisProgress(id: number): Promise<void> {
-  if (!TERMINAL_TASK_STATUSES.has(task.value?.status ?? '')) return
-  try {
-    const data = await api.tasks.analysisProgress(id)
-    if (!unmounted && task.value?.id === id) analysisProgress.value = data
-  } catch {
-    // 分析进度是辅助信息，刷新失败保留上一次结果，不打断主流程。
-  }
-}
-
-function scheduleAnalysisRefresh(): void {
-  if (analysisRefreshTimer !== null) window.clearTimeout(analysisRefreshTimer)
-  const target = task.value
-  if (!target) return
-  analysisRefreshTimer = window.setTimeout(() => {
-    analysisRefreshTimer = null
-    if (!unmounted && task.value?.id === target.id) {
-      void refreshAnalysisProgress(target.id)
-    }
-  }, 300)
 }
 
 // ---------------------------------------------------------- 交互
@@ -1044,7 +1005,6 @@ async function selectRun(runId: number, resetPage = true, force = false): Promis
   if (!force && selectedRunId.value === runId && task.value?.id === runId) return
   disconnectSocket()
   selectedRunId.value = runId
-  analysisProgress.value = null
   const keepFocusedRun =
     focusRunTaskId !== null && focusRunTaskId === runId && focusExecutionId.value !== null
   if (!keepFocusedRun) clearFocusedExecution()
@@ -1829,7 +1789,6 @@ onBeforeUnmount(() => {
             :execution-sort="executionSort"
             :exporting="exporting"
             :retry-candidates="retryCandidates"
-            :analysis-progress="analysisProgress"
             @start="startTask"
             @abort="abortTask"
             @resume="resumeTask"
@@ -1871,7 +1830,6 @@ onBeforeUnmount(() => {
         :execution-sort="executionSort"
         :exporting="exporting"
         :retry-candidates="retryCandidates"
-        :analysis-progress="analysisProgress"
         @start="startTask"
         @abort="abortTask"
         @resume="resumeTask"

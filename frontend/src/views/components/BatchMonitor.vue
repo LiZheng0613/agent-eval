@@ -3,12 +3,11 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import StatusPill from '../../components/StatusPill.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import PaginationBar from '../../components/PaginationBar.vue'
-import AnalysisProgressPanel from './AnalysisProgressPanel.vue'
 import RollingNumber from '../../components/RollingNumber.vue'
 import MetricValue from '../../components/MetricValue.vue'
 import SwapText from '../../components/SwapText.vue'
 import { useProgressTween } from '../../composables/useProgressTween'
-import type { BatchTask, CaseExecutionItem, TaskAnalysisProgress, TaskMetrics, TaskRetryCandidates } from '../../types'
+import type { BatchTask, CaseExecutionItem, TaskMetrics, TaskRetryCandidates } from '../../types'
 import {
   formatDateTime,
   formatMs,
@@ -52,9 +51,8 @@ const props = withDefaults(
     focusExecutionId?: number | null
     exporting?: boolean
     retryCandidates?: TaskRetryCandidates | null
-    analysisProgress?: TaskAnalysisProgress | null
   }>(),
-  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', focusExecutionId: null, exporting: false, retryCandidates: null, analysisProgress: null },
+  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', focusExecutionId: null, exporting: false, retryCandidates: null },
 )
 
 const emit = defineEmits<{
@@ -266,12 +264,6 @@ const SINGLE_RETRYABLE_STATUSES = new Set([
 ])
 const taskRunning = computed(
   () => Boolean(props.task && ['RUNNING', 'PENDING'].includes(props.task.status)),
-)
-const ANALYSIS_TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'ABORTED'])
-const showAnalysisProgress = computed(
-  () =>
-    Boolean(props.analysisProgress) &&
-    ANALYSIS_TERMINAL_STATUSES.has(props.task?.status ?? ''),
 )
 // 单用例重试会让任务短暂回到 RUNNING，但此时其他用例仍可继续提交重试；
 // 只有整批执行期间才应隐藏所有重试入口。
@@ -1023,10 +1015,6 @@ onBeforeUnmount(clearFilterTimer)
             <SwapText :text="item.hint" />
           </p>
         </div>
-      </div>
-
-      <div v-if="showAnalysisProgress" class="border-b border-slate-200 px-5 py-3">
-        <AnalysisProgressPanel :progress="analysisProgress" />
       </div>
 
       <div>
