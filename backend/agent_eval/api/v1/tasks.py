@@ -2227,6 +2227,8 @@ def _turn_payload(turn: Any) -> dict[str, Any]:
         "simulator_prompt_tokens": turn.simulator_prompt_tokens,
         "simulator_completion_tokens": turn.simulator_completion_tokens,
         "created_at": format_datetime(turn.created_at),
+        # ARCH-006：外部底座多轨调用链仅存冷盘，hydrate 后与单笔执行详情对齐导出。
+        "telemetry_tracks": getattr(turn, "telemetry_tracks", None),
     }
 
 
@@ -2262,6 +2264,8 @@ _HEAVY_RESULT_KEYS = (
     "self_check_prompt",
     "self_check_request",
     "self_check_response",
+    # 冷盘根键 telemetry 同样属于重字段，多轮聚合阶段无需保留。
+    "telemetry",
 )
 
 _VERDICT_STATUSES = {
@@ -2571,6 +2575,9 @@ async def _collect_task_results(
                 "judges": [_judge_payload(judge) for judge in record.judges],
                 "turns": [_turn_payload(turn) for turn in record.turns],
                 "case_snapshot": snapshot,
+                # ARCH-006：冷盘根键 telemetry（错误摘要 / 轨道元数据）hydrate 后原样导出，
+                # 与单笔执行详情 / 用例历史导出保持字段一致。
+                "telemetry": getattr(record, "telemetry", None),
             }
         )
     # 追加人读派生字段（裁判结论 / 事实命中 / 诊断摘要 / 建议排查方向等），

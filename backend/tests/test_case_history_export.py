@@ -89,8 +89,17 @@ def _row(**overrides: object) -> dict[str, object]:
         "fact_results": [{"fact": "amount", "passed": True}],
         "diagnostics": {"tool_calls": 2},
         "judges": [{"model_name": "judge-a", "pass_flag": True}],
-        "turns": [{"turn": 1, "query": "本月账单多少"}],
+        "turns": [
+            {
+                "turn": 1,
+                "query": "本月账单多少",
+                "telemetry_tracks": {
+                    "session_sync": {"track_key": "session_sync", "status": "OK"}
+                },
+            }
+        ],
         "case_snapshot": {"code": "DEMO-HIST-001", "expected_answer": "合计 100 元"},
+        "telemetry": {"last_error": None, "telemetry_meta": {"tracks": 1}},
         # enrich_result_rows 的派生字段（收集阶段已补充）
         "judge_conclusion": "答案与事实一致",
         "error_tags": None,
@@ -313,6 +322,10 @@ def test_build_case_history_jsonl() -> None:
         record = json.loads(line)
         assert record["kind"] == "row"
         assert record["seq"] == index
+    first = json.loads(lines[1])
+    # 冷盘遥测字段与单笔执行详情导出口径一致。
+    assert first["telemetry"]["telemetry_meta"]["tracks"] == 1
+    assert first["turns"][0]["telemetry_tracks"]["session_sync"]["status"] == "OK"
     last = json.loads(lines[-1])
     # JSONL 永不截断：超长答案与轮次轨迹完整保留。
     assert len(last["final_answer"]) == 40000

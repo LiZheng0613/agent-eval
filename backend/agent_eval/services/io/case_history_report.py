@@ -45,7 +45,8 @@ from agent_eval.services.io.execution_excel import (
 )
 
 CASE_HISTORY_JSONL_SCHEMA_NAME = "agent-eval/case-history"
-CASE_HISTORY_JSONL_SCHEMA_VERSION = 1
+# v2：行数据补齐冷盘遥测字段（根键 telemetry / turns[*].telemetry_tracks）。
+CASE_HISTORY_JSONL_SCHEMA_VERSION = 2
 
 # 近 N 次趋势窗口（与 /cases/{id}/trend 的「近 20 次」口径一致）。
 NEAR_WINDOW = 20

@@ -743,6 +743,12 @@ async def test_audit021_case_history_export_hydrates_cold_trace() -> None:
                         "response_raw": {"answer": long_answer},
                         "tool_calls": [{"name": "query_bill"}],
                         "final_answer": long_answer,
+                        "telemetry_tracks": {
+                            "session_sync": {
+                                "track_key": "session_sync",
+                                "status": "OK",
+                            }
+                        },
                     },
                 )
                 db.add(
@@ -757,6 +763,14 @@ async def test_audit021_case_history_export_hydrates_cold_trace() -> None:
                 )
                 record.trace_blob_ref = ref.ref
                 await db.commit()
+                await trace_store.save_execution_trace(
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    task_id=None,
+                    payload={"telemetry": {"last_error": None}},
+                    trace_ref=ref.ref,
+                    merge=True,
+                )
         with project_context(project_id, "DEV", False):
             # 用独立会话读取，模拟真实请求（每请求新 session，关系随 selectin 重新加载）
             async with SessionLocal() as db:
@@ -767,10 +781,124 @@ async def test_audit021_case_history_export_hydrates_cold_trace() -> None:
         assert turn["request_payload"] == {"message": "q"}
         assert turn["response_raw"] == {"answer": long_answer}
         assert turn["tool_calls"] == [{"name": "query_bill"}]
+        assert turn["telemetry_tracks"]["session_sync"]["status"] == "OK"
+        assert rows[0]["telemetry"] == {"last_error": None}
         assert rows[0]["final_answer"] == long_answer
         assert len(rows[0]["final_answer"]) > 1000, "长 final_answer 不得被 1000 字摘要截断"
     finally:
         await _drop_executions([execution_id])
+        await _drop_cases([case_id])
+
+
+async def test_audit021_task_result_export_keeps_cold_telemetry() -> None:
+    """批量任务导出行与单笔执行详情一致：保留冷盘根键 telemetry 与轮次 telemetry_tracks。"""
+    if not await _db_ready():
+        pytest.skip("PostgreSQL 不可用")
+    from agent_eval.api.v1.tasks import _collect_task_results
+
+    project_id = await _default_project_id()
+    case_id = await _make_case("AUDIT-B-T21T")
+    execution_id = await _make_execution(
+        case_id, status=ExecutionStatus.PASS.value, pass_flag=True
+    )
+    task_id: int | None = None
+    try:
+        async with SessionLocal() as db:
+            task = BatchTask(
+                code=f"AUDIT-B-T21T-{uuid.uuid4().hex[:6]}",
+                name="telemetry 导出回归",
+                status="COMPLETED",
+                control_state="FINISHED",
+                case_ids=[case_id],
+                total_cases=1,
+                concurrency=1,
+                qps_limit=50,
+                retry_on_env_error=False,
+                max_env_retries=0,
+                retry_on_error=False,
+                max_error_retries=0,
+                schedule_type="IMMEDIATE",
+                created_by="pytest",
+                started_at=now(),
+                finished_at=now(),
+            )
+            db.add(task)
+            await db.flush()
+            task_id = int(task.id)
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == execution_id)
+                .values(task_id=task_id)
+            )
+            await db.commit()
+
+        with project_context(project_id, "DEV", False):
+            async with SessionLocal() as db:
+                record = await db.get(ExecutionRecord, execution_id)
+                ref = await trace_store.write_turn_payload(
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    task_id=task_id,
+                    turn_index=0,
+                    payload={
+                        "query": "本月账单",
+                        "final_answer": "合计 268.50 元",
+                        "telemetry_tracks": {
+                            "session_sync": {
+                                "track_key": "session_sync",
+                                "track_label": "同步调用链",
+                                "status": "OK",
+                                "data_queries": [{"engine": "SQL"}],
+                            }
+                        },
+                    },
+                )
+                db.add(
+                    TurnTrace(
+                        execution_id=execution_id,
+                        turn_index=0,
+                        query="本月账单",
+                        input_source="USER",
+                        final_answer="合计 268.50 元",
+                        trace_blob_ref=ref.ref,
+                    )
+                )
+                record.trace_blob_ref = ref.ref
+                await db.commit()
+                # 根键 telemetry 与轮次一起落同一份冷盘文件。
+                await trace_store.save_execution_trace(
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    task_id=task_id,
+                    payload={
+                        "telemetry": {
+                            "last_error": None,
+                            "telemetry_meta": {"tracks": 1},
+                        }
+                    },
+                    trace_ref=ref.ref,
+                    merge=True,
+                )
+
+        with project_context(project_id, "DEV", False):
+            async with SessionLocal() as db:
+                task = await db.get(BatchTask, task_id)
+                assert task is not None
+                rows = await _collect_task_results(db, task, latest_per_case=True)
+        assert len(rows) == 1
+        assert rows[0]["telemetry"] == {
+            "last_error": None,
+            "telemetry_meta": {"tracks": 1},
+        }
+        track = rows[0]["turns"][0]["telemetry_tracks"]["session_sync"]
+        assert track["status"] == "OK"
+        assert track["data_queries"][0]["engine"] == "SQL"
+    finally:
+        await _drop_executions([execution_id])
+        if task_id is not None:
+            async with open_bypass_session() as db:
+                await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+                await db.commit()
         await _drop_cases([case_id])
 
 

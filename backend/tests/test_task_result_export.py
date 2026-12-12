@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 from io import BytesIO
+from types import SimpleNamespace
 
 from openpyxl import load_workbook
 
@@ -17,6 +18,7 @@ from agent_eval.services.io.execution_excel import (
     build_task_results_xlsx,
 )
 from agent_eval.services.io.execution_jsonl import (
+    DEFAULT_EXPORT_MODULES,
     JSONL_SCHEMA_NAME,
     JSONL_SCHEMA_VERSION,
     build_task_results_jsonl,
@@ -149,8 +151,18 @@ def _row(**overrides: object) -> dict[str, object]:
         "fact_results": [{"fact": "amount", "passed": True}],
         "diagnostics": {"tool_calls": 2},
         "judges": [{"model_name": "judge-a", "pass_flag": True}],
-        "turns": [{"turn": 1, "query": "我这个月账单多少"}],
+        "turns": [
+            {
+                "turn": 1,
+                "query": "我这个月账单多少",
+                "telemetry_tracks": {
+                    "session_sync": {"track_key": "session_sync", "status": "OK"}
+                },
+            }
+        ],
         "case_snapshot": {"code": "DEMO-001", "expected_answer": "合计 100 元"},
+        # 冷盘根键 telemetry（错误摘要 / 轨道元数据）
+        "telemetry": {"last_error": None, "telemetry_meta": {"tracks": 1}},
     }
     row.update(overrides)
     return row
@@ -483,7 +495,9 @@ def test_build_task_results_jsonl_meta_and_rows() -> None:
     column_keys = {key for key, _label, _width in TASK_RESULT_COLUMNS}
     assert column_keys <= set(rows[0].keys())
     # dict/list 保持原生嵌套结构，不序列化成字符串。
-    assert rows[0]["turns"] == [{"turn": 1, "query": "我这个月账单多少"}]
+    assert rows[0]["turns"] == _row()["turns"]
+    assert rows[0]["turns"][0]["telemetry_tracks"]["session_sync"]["status"] == "OK"
+    assert rows[0]["telemetry"]["telemetry_meta"]["tracks"] == 1
     assert rows[0]["judge_result"]["pass"] is True
     assert rows[0]["case_snapshot"]["code"] == "DEMO-001"
 
@@ -494,6 +508,48 @@ def test_build_task_results_jsonl_keeps_extra_row_fields() -> None:
     records = _parse_jsonl(content)
     # 不在 Excel 列清单内的字段也完整保留。
     assert records[1]["self_check_status_code"] == "DONE"
+
+
+def test_prune_result_row_keeps_cold_telemetry_by_default() -> None:
+    """默认裁剪（summary,turns,tools,judge）必须保留冷盘遥测字段。"""
+    record = {"kind": "row", "seq": 1, **_row()}
+    pruned = prune_result_row(record, DEFAULT_EXPORT_MODULES)
+    assert pruned["telemetry"]["telemetry_meta"]["tracks"] == 1
+    assert pruned["turns"][0]["telemetry_tracks"]["session_sync"]["status"] == "OK"
+
+
+def test_turn_payload_keeps_cold_telemetry_tracks() -> None:
+    """ARCH-006：单笔执行详情有的轮次遥测轨道，批量任务导出行不得丢失。"""
+    turn = SimpleNamespace(
+        turn_index=1,
+        input_source="USER",
+        query="我这个月账单多少",
+        simulator_thought=None,
+        simulator_status=None,
+        hidden_context_released=None,
+        rendered_prompt=None,
+        request_payload=None,
+        response_raw=None,
+        final_answer=None,
+        session_id=None,
+        intent=None,
+        generated_sql=None,
+        api_params=None,
+        raw_db_data=None,
+        tool_calls=None,
+        evidence=None,
+        ttft_ms=None,
+        latency_ms=None,
+        rule_check=None,
+        simulator_prompt_tokens=0,
+        simulator_completion_tokens=0,
+        created_at=None,
+        telemetry_tracks={
+            "session_sync": {"track_key": "session_sync", "status": "OK"}
+        },
+    )
+    payload = tasks_api._turn_payload(turn)
+    assert payload["telemetry_tracks"]["session_sync"]["status"] == "OK"
 
 
 def test_build_task_results_jsonl_not_truncated() -> None:

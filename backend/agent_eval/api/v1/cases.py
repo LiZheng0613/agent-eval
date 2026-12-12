@@ -3273,6 +3273,9 @@ async def _collect_case_history_rows(
                 "judges": [_judge_payload(judge) for judge in record.judges],
                 "turns": [_turn_payload(turn) for turn in record.turns],
                 "case_snapshot": snapshot,
+                # ARCH-006：冷盘根键 telemetry（错误摘要 / 轨道元数据）hydrate 后原样导出，
+                # 与单笔执行详情 / 批量任务导出行结构保持一致。
+                "telemetry": getattr(record, "telemetry", None),
             }
         )
     # 追加人读派生字段（裁判结论 / 事实命中 / 诊断摘要 / 建议排查方向等）。
