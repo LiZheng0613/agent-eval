@@ -2,6 +2,7 @@ import { downloadFile, http } from './client'
 import { approvalsApi } from './approvals'
 import type {
   AuditLog,
+  BatchFailureAnalytics,
   BatchTask,
   Caliber,
   CandidatePromoteResult,
@@ -993,6 +994,15 @@ export const api = {
     datasets: () => http.get<DatasetStatItem[]>('/stats/datasets'),
     ownerAnalysis: (query?: { days?: number }) =>
       http.get<ProjectOwnerAnalysisProgress>('/stats/owner-analysis', query),
+    batchFailures: (
+      query?: {
+        range?: '24h' | '7d' | '30d'
+        environment_id?: number
+        issue_type?: string
+        keyword?: string
+      },
+      signal?: AbortSignal,
+    ) => http.get<BatchFailureAnalytics>('/stats/batch-failures', query, signal),
   },
 
   // ---------------------------------------------------------------- 数据治理

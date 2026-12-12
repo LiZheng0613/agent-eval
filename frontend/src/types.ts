@@ -2102,6 +2102,121 @@ export interface ExecutionEnvironmentSummary {
   environments: ExecutionEnvironmentMetric[]
 }
 
+// ------------------------------------------------------------------ 批量任务失败聚合
+export interface BatchFailureDeltas {
+  failures: number
+  cases: number
+  tasks: number
+  failure_rate: number
+  pending: number
+  recurring: number
+}
+
+export interface BatchFailureSummary {
+  failures: number
+  cases: number
+  tasks: number
+  failure_rate: number
+  pending: number
+  unassigned: number
+  recurring: number
+  mttr_hours: number | null
+  deltas: BatchFailureDeltas
+}
+
+export interface BatchFailureNewVsRecurring {
+  new: number
+  recurring: number
+}
+
+export interface BatchFailureTrendPoint {
+  label: string
+  bucket: string
+  failures: number
+  executions: number
+  failure_rate: number
+  by_issue: Record<string, number>
+}
+
+export interface BatchFailureCompositionItem {
+  issue_type: string
+  count: number
+  ratio: number
+}
+
+export interface BatchFailureCaseSample {
+  execution_id: number
+  case_id: number
+  case_code: string | null
+  case_name: string | null
+  task_id: number | null
+  task_code: string | null
+  task_name: string | null
+  owner: string | null
+  failures: number
+  last_failed_at: string | null
+  stage: string
+}
+
+export interface BatchFailureCluster {
+  id: string
+  issue_type: string
+  tag: string | null
+  title: string
+  signature: string
+  error_code: string | null
+  failures: number
+  cases: number
+  tasks: number
+  open: number
+  unassigned: number
+  owners: string[]
+  trend: number[]
+  trend_pct: number
+  first_seen: string | null
+  last_seen: string | null
+  samples: BatchFailureCaseSample[]
+}
+
+export interface BatchFailureTaskItem {
+  id: number
+  code: string
+  name: string
+  status: string
+  environment_id: number | null
+  environment_name: string | null
+  failures: number
+  executions: number
+  failure_rate: number
+  top_issue_type: string
+  owner: string | null
+  last_failed_at: string | null
+}
+
+export interface BatchFailureOwner {
+  username: string
+  display_name: string
+  open: number
+  pending_verify: number
+  done: number
+  overdue: number
+  total: number
+}
+
+export interface BatchFailureAnalytics {
+  generated_at: string
+  range: '24h' | '7d' | '30d'
+  environment_id: number | null
+  issue_types: string[]
+  summary: BatchFailureSummary
+  new_vs_recurring: BatchFailureNewVsRecurring
+  trend: BatchFailureTrendPoint[]
+  composition: BatchFailureCompositionItem[]
+  clusters: BatchFailureCluster[]
+  tasks: BatchFailureTaskItem[]
+  owners: BatchFailureOwner[]
+}
+
 export interface ExecutionEnvironmentTrendSeries {
   key: string
   name: string

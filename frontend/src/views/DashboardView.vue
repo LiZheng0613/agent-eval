@@ -31,6 +31,7 @@ import { useToastStore } from '../stores/toast'
 import { roundLabel, stripRoundSuffix } from '../utils/schedule'
 import DashboardTrendChart from './components/DashboardTrendChart.vue'
 import DashboardEnvTrendChart from './components/DashboardEnvTrendChart.vue'
+import BatchFailureAnalytics from './components/BatchFailureAnalytics.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
 import { usePermissions } from '../composables/usePermissions'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
@@ -49,8 +50,9 @@ const failedExecutions = ref<ExecutionListItem[]>([])
 const executionTotal = ref(0)
 const summary = ref<ExecutionSummary | null>(null)
 const summaryError = ref(false)
-type DashboardViewMode = 'overview' | 'environments'
+type DashboardViewMode = 'overview' | 'environments' | 'failures'
 const viewMode = ref<DashboardViewMode>('overview')
+const failureRefreshToken = ref(0)
 const envDays = ref<7 | 30>(7)
 const envSummary = ref<ExecutionEnvironmentSummary | null>(null)
 const envLoading = ref(false)
@@ -1084,6 +1086,7 @@ async function loadEnvironmentSummary(force = false): Promise<boolean> {
 function switchView(mode: DashboardViewMode): void {
   viewMode.value = mode
   if (mode === 'environments') void loadEnvironmentSummary()
+  if (mode === 'failures' && !canStats.value) viewMode.value = 'overview'
 }
 
 function setEnvDays(days: 7 | 30): void {
@@ -1093,6 +1096,10 @@ function setEnvDays(days: 7 | 30): void {
 }
 
 async function refreshData(): Promise<void> {
+  if (viewMode.value === 'failures') {
+    failureRefreshToken.value += 1
+    return
+  }
   const results = await Promise.all([
     load(),
     viewMode.value === 'environments' ? loadEnvironmentSummary(true) : Promise.resolve(true),
@@ -1125,12 +1132,13 @@ function onVisibilityChange(): void {
   // 回到前台：时间戳立即校正，并补一次全量刷新（含字典类板块）。
   if (document.visibilityState === 'visible') {
     nowMs.value = Date.now()
-    void load(true)
+    if (viewMode.value !== 'failures') void load(true)
     if (viewMode.value === 'environments') void loadEnvironmentSummary(true)
   }
 }
 
 onMounted(() => {
+  if (!canExecution.value && canStats.value) viewMode.value = 'failures'
   void load()
   document.addEventListener('visibilitychange', onVisibilityChange)
   autoTimer = window.setInterval(() => {
@@ -1138,8 +1146,10 @@ onMounted(() => {
     // 避免挂机用户在不可见状态下持续产生每 20s 十几个请求。
     if (document.visibilityState !== 'visible') return
     nowMs.value = Date.now()
-    void load(true, true)
-    if (viewMode.value === 'environments') void loadEnvironmentSummary(true)
+    if (viewMode.value !== 'failures') {
+      void load(true, true)
+      if (viewMode.value === 'environments') void loadEnvironmentSummary(true)
+    }
   }, 20_000)
 })
 
@@ -1155,7 +1165,7 @@ onBeforeUnmount(() => {
     <PageHeader
       eyebrow="Dashboard · 系统运行总览"
       title="测试大盘"
-      description="近 24 小时评测质量概览、失败聚焦与在途批量任务。"
+      :description="viewMode === 'failures' ? '跨批量任务汇总失败趋势、问题归属、错误聚类与处理闭环。' : '近 24 小时评测质量概览、失败聚焦与在途批量任务。'"
     >
       <template #actions>
         <button class="btn-ghost" @click="refreshData">刷新</button>
@@ -1163,12 +1173,13 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
-    <!-- 视图切换：质量总览 / 按执行环境对比 -->
+    <!-- 视图切换：质量总览 / 按执行环境对比 / 失败聚合 -->
     <div
-      v-if="canExecution"
+      v-if="canExecution || canStats"
       class="flex flex-wrap items-center gap-1 rounded-tile border border-line bg-slate-100/70 p-1"
     >
       <button
+        v-if="canExecution"
         class="tab-btn"
         :class="viewMode === 'overview' ? 'tab-btn-active' : ''"
         @click="switchView('overview')"
@@ -1176,17 +1187,28 @@ onBeforeUnmount(() => {
         质量总览
       </button>
       <button
+        v-if="canExecution"
         class="tab-btn"
         :class="viewMode === 'environments' ? 'tab-btn-active' : ''"
         @click="switchView('environments')"
       >
         环境对比
       </button>
+      <button
+        v-if="canStats"
+        class="tab-btn"
+        :class="viewMode === 'failures' ? 'tab-btn-active' : ''"
+        @click="switchView('failures')"
+      >
+        失败聚合
+      </button>
       <span class="ml-auto px-2 text-[11px] text-slate-600">
         {{
           viewMode === 'environments'
             ? `近 ${envDays} 天 · ${envWithData.length}/${envMetrics.length} 个环境有数据`
-            : '近 24 小时 · 先结论后证据'
+            : viewMode === 'failures'
+              ? '跨批量任务 · 系统级失败聚合'
+              : '近 24 小时 · 先结论后证据'
         }}
       </span>
     </div>
@@ -2028,7 +2050,7 @@ onBeforeUnmount(() => {
     </p>
     </template>
 
-    <template v-else>
+    <template v-else-if="viewMode === 'environments'">
       <!-- 环境对比：先给横向结论 -->
       <section
         class="flex flex-wrap items-center gap-3 rounded-2xl border px-4 py-3"
@@ -2374,6 +2396,11 @@ onBeforeUnmount(() => {
         </p>
       </template>
     </template>
+
+    <BatchFailureAnalytics
+      v-else-if="viewMode === 'failures' && canStats"
+      :refresh-token="failureRefreshToken"
+    />
 
     <TaskCreateModal v-model="showCreate" @created="onTaskCreated" />
   </div>

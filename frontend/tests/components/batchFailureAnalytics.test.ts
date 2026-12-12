@@ -1,0 +1,145 @@
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+const analytics = {
+  generated_at: '2026-12-12T15:00:00',
+  range: '30d',
+  environment_id: null,
+  issue_types: [],
+  summary: {
+    failures: 75,
+    cases: 75,
+    tasks: 5,
+    failure_rate: 40.3,
+    pending: 72,
+    unassigned: 26,
+    recurring: 0,
+    mttr_hours: 41.5,
+    deltas: {
+      failures: 8.2,
+      cases: 5.1,
+      tasks: -2,
+      failure_rate: 1.3,
+      pending: 4.2,
+      recurring: 0,
+    },
+  },
+  new_vs_recurring: { new: 75, recurring: 0 },
+  trend: [
+    {
+      label: '12-10',
+      bucket: '2026-12-10T00:00:00',
+      failures: 48,
+      executions: 50,
+      failure_rate: 96,
+      by_issue: { SYSTEM: 6, UNKNOWN: 42 },
+    },
+  ],
+  composition: [
+    { issue_type: 'SYSTEM', count: 6, ratio: 0.08 },
+    { issue_type: 'UNKNOWN', count: 69, ratio: 0.92 },
+  ],
+  clusters: [
+    {
+      id: 'SYSTEM|支付|HTTP504',
+      issue_type: 'SYSTEM',
+      tag: '支付',
+      title: '系统问题 · 支付',
+      signature: 'HTTP 504',
+      error_code: 'HTTP 504',
+      failures: 6,
+      cases: 6,
+      tasks: 1,
+      open: 6,
+      unassigned: 2,
+      owners: ['王强'],
+      trend: [1, 2, 3],
+      trend_pct: 100,
+      first_seen: '2026-12-10T09:00:00',
+      last_seen: '2026-12-12T14:00:00',
+      samples: [
+        {
+          execution_id: 1,
+          case_id: 11,
+          case_code: 'CASE-11',
+          case_name: '支付用例',
+          task_id: 101,
+          task_code: 'TASK-101',
+          task_name: '支付回归',
+          owner: '王强',
+          failures: 2,
+          last_failed_at: '2026-12-12T14:00:00',
+          stage: 'UNASSIGNED',
+        },
+      ],
+    },
+  ],
+  tasks: [
+    {
+      id: 101,
+      code: 'TASK-101',
+      name: '支付回归',
+      status: 'FAILED',
+      environment_id: 1,
+      environment_name: 'QA-Finance-02',
+      failures: 6,
+      executions: 50,
+      failure_rate: 12,
+      top_issue_type: 'SYSTEM',
+      owner: '王强',
+      last_failed_at: '2026-12-12T14:00:00',
+    },
+  ],
+  owners: [
+    {
+      username: '王强',
+      display_name: '王强',
+      open: 6,
+      pending_verify: 0,
+      done: 2,
+      overdue: 1,
+      total: 8,
+    },
+  ],
+}
+
+vi.mock('../../src/api', () => ({
+  api: {
+    stats: {
+      batchFailures: vi.fn(async () => analytics),
+    },
+  },
+}))
+
+describe('BatchFailureAnalytics', () => {
+  it('渲染失败聚合指标、聚类与任务排行', async () => {
+    const BatchFailureAnalytics = (
+      await import('../../src/views/components/BatchFailureAnalytics.vue')
+    ).default
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+    })
+    await router.push('/p/demo/dashboard')
+    await router.isReady()
+    const wrapper = mount(BatchFailureAnalytics, {
+      global: {
+        plugins: [createPinia(), router],
+        stubs: { teleport: true },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('失败趋势')
+    expect(wrapper.text()).toContain('75')
+    expect(wrapper.text()).toContain('系统问题 · 支付')
+    expect(wrapper.text()).toContain('支付回归')
+    expect(wrapper.text()).toContain('王强')
+
+    await wrapper.find('tbody tr').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('受影响用例')
+    expect(wrapper.text()).toContain('CASE-11')
+  })
+})

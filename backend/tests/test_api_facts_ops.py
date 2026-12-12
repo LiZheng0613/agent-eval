@@ -472,6 +472,24 @@ async def test_stats_endpoints_return_shapes(client: httpx.AsyncClient) -> None:
     assert datasets.status_code == 200, datasets.text
     assert isinstance(datasets.json(), list)
 
+    failures = await client.get("/stats/batch-failures", params={"range": "30d"})
+    assert failures.status_code == 200, failures.text
+    failure_body = failures.json()
+    for key in ("summary", "trend", "composition", "clusters", "tasks", "owners", "new_vs_recurring"):
+        assert key in failure_body
+    for key in ("failures", "cases", "tasks", "failure_rate", "pending", "unassigned", "recurring", "deltas"):
+        assert key in failure_body["summary"]
+
+    filtered = await client.get(
+        "/stats/batch-failures",
+        params={"range": "30d", "issue_type": "SYSTEM"},
+    )
+    assert filtered.status_code == 200, filtered.text
+    filtered_body = filtered.json()
+    assert filtered_body["summary"]["failures"] <= failure_body["summary"]["failures"]
+    # 图例需要保留全部问题归属，便于用户切换筛选。
+    assert len(filtered_body["composition"]) == len(failure_body["composition"])
+
 
 async def test_stats_accept_timezone_aware_window(client: httpx.AsyncClient) -> None:
     """前端 toISOString() 传入的 UTC 时间（带 Z）不能触发 naive/aware 比较错误。"""

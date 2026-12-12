@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import case, func, select
@@ -20,9 +20,11 @@ from agent_eval.models.enums import ExecutionSource
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.gold_query import FactResult
 from agent_eval.models.test_case import TestCase
+from agent_eval.schemas.batch_failure import BatchFailureAnalyticsOut
 from agent_eval.schemas.dashboard import ProjectOwnerAnalysisProgress
 from agent_eval.schemas.ops import DatasetStatItem, FactStatItem, FactStatsOverview
 from agent_eval.services.analysis_progress import compute_analysis_progress
+from agent_eval.services.batch_failure import compute_batch_failure_analytics
 
 router = APIRouter(
     prefix="/stats",
@@ -266,6 +268,57 @@ async def stats_overview(
             ttl=settings.cache_stats_ttl_seconds,
         )
     return result
+
+
+@router.get(
+    "/batch-failures",
+    response_model=BatchFailureAnalyticsOut,
+    summary="跨批量任务失败聚合分析",
+)
+async def batch_failure_analytics(
+    range: Literal["24h", "7d", "30d"] = Query(
+        default="24h", description="统计时间范围"
+    ),
+    environment_id: int | None = Query(default=None, description="按执行环境筛选"),
+    issue_type: str | None = Query(
+        default=None, description="按问题归属筛选，多个用逗号分隔"
+    ),
+    keyword: str | None = Query(default=None, description="失败特征/用例/任务关键词"),
+    db: AsyncSession = Depends(get_db),
+) -> BatchFailureAnalyticsOut:
+    issue_types = [
+        item.strip() for item in (issue_type or "").split(",") if item.strip()
+    ]
+    keyword_value = (keyword or "").strip() or None
+
+    async def _load() -> dict[str, Any]:
+        result = await compute_batch_failure_analytics(
+            db,
+            range_key=range,
+            environment_id=environment_id,
+            issue_types=issue_types,
+            keyword=keyword_value,
+        )
+        return result.model_dump(mode="json")
+
+    cache_key = await _stats_cache_key(
+        "batch_failures",
+        range=range,
+        environment_id=environment_id,
+        issue_types=sorted(issue_types),
+        keyword=keyword_value,
+    )
+    if cache_key is None:
+        payload = await _load()
+    else:
+        payload = await read_cache.get_or_load(
+            cache_key,
+            _load,
+            ttl=settings.cache_stats_ttl_seconds,
+            singleflight=True,
+            domain="stats",
+        )
+    return BatchFailureAnalyticsOut.model_validate(payload)
 
 
 @router.get("/datasets", response_model=list[DatasetStatItem], summary="数据集分布")
