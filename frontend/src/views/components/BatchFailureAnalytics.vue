@@ -418,12 +418,11 @@ onBeforeUnmount(() => {
         </select>
         <input
           v-model="keyword"
-          class="input w-[460px]"
+          class="input min-w-[320px] flex-1"
           placeholder="请输入错误类型/信息、用例编号/名称、标签、任务编号/名称、负责人"
           title="支持搜索：失败特征（错误类型、错误信息）、用例编号、用例名称、标签、任务编号、任务名称、负责人"
           aria-label="搜索失败特征、用例编号或名称、标签、任务编号或名称、负责人"
         />
-        <span class="flex-1" />
         <span class="text-[10px] text-slate-500">
           {{ analytics ? `数据截止 ${formatDateTime(analytics.generated_at)}` : '加载中…' }}
         </span>
