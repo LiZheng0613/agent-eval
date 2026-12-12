@@ -224,6 +224,7 @@ const routes: RouteRecordRaw[] = [
           permission: 'user:read',
           accessTab: 'users',
           breadcrumb: [{ label: '用户与权限' }],
+          breadcrumbFixed: true,
         },
       },
       {
@@ -236,6 +237,7 @@ const routes: RouteRecordRaw[] = [
           permission: 'role:read',
           accessTab: 'roles',
           breadcrumb: [{ label: '用户与权限' }],
+          breadcrumbFixed: true,
         },
       },
       {
@@ -248,6 +250,7 @@ const routes: RouteRecordRaw[] = [
           permission: 'audit:read',
           accessTab: 'audit',
           breadcrumb: [{ label: '用户与权限' }],
+          breadcrumbFixed: true,
         },
       },
       {

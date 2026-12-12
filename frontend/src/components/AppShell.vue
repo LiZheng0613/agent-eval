@@ -510,11 +510,17 @@ const pageTitle = computed(() =>
 const isWorkbench = computed(() => route.name === 'case-debug')
 
 // 面包屑：优先使用页面按数据注册的完整路径，否则用路由 meta 的父级 + 当前页标题。
+// breadcrumbFixed: true 表示整条面包屑由 meta.breadcrumb 固定（如「用户与权限」下各 Tab 共用同一段），不再追加页标题。
 const breadcrumbs = computed<BreadcrumbItem[]>(() => {
   const parents = Array.isArray(route.meta.breadcrumb)
     ? (route.meta.breadcrumb as BreadcrumbItem[])
     : []
-  const trail = breadcrumbStore.trail.length > 0 ? breadcrumbStore.trail : [...parents, { label: pageTitle.value }]
+  const trail =
+    breadcrumbStore.trail.length > 0
+      ? breadcrumbStore.trail
+      : route.meta.breadcrumbFixed === true
+        ? [...parents]
+        : [...parents, { label: pageTitle.value }]
   // 所有项目内面包屑链接显式携带当前 Tab 的 /p/:projectCode 前缀（禁止裸路径经 localStorage 重定向跨 Tab 串项目）
   return trail.map((crumb) =>
     crumb.to ? { ...crumb, to: projectCrumbPath(crumb.to, workspace.currentProject?.code) } : crumb,

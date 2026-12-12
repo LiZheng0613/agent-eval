@@ -345,14 +345,17 @@ test('尾项 2：面包屑链接显式拼接当前 Tab 项目前缀，不再经 
 
   const shell = read('components/AppShell.vue')
   assert.match(shell, /import \{ projectCrumbPath, projectNavPath \} from '\.\.\/utils\/projectNav'/)
-  // 两种来源（breadcrumbStore.trail 与 route.meta.breadcrumb）都经过同一处前缀拼接
+  // 两种来源（breadcrumbStore.trail 与 route.meta.breadcrumb）都经过同一处前缀拼接；
+  // breadcrumbFixed 只决定是否追加页标题，不绕过统一前缀拼接
   assert.match(
     shell,
-    /const trail = breadcrumbStore\.trail\.length > 0 \? breadcrumbStore\.trail : \[\.\.\.parents, \{ label: pageTitle\.value \}\][\s\S]*?to: projectCrumbPath\(crumb\.to, workspace\.currentProject\?\.code\)/,
+    /const trail =[\s\S]*?breadcrumbStore\.trail\.length > 0[\s\S]*?breadcrumbStore\.trail[\s\S]*?route\.meta\.breadcrumbFixed === true[\s\S]*?\[\.\.\.parents\][\s\S]*?\[\.\.\.parents, \{ label: pageTitle\.value \}\][\s\S]*?to: projectCrumbPath\(crumb\.to, workspace\.currentProject\?\.code\)/,
   )
   assert.doesNotMatch(shell, /if \(breadcrumbStore\.trail\.length > 0\) return breadcrumbStore\.trail/)
   // 路由表中的面包屑父级仍是作用域内相对路径；AppShell 模板不得再出现裸 to="/cases" 等链接
   assert.match(read('router.ts'), /breadcrumb: \[\{ label: '批量任务', to: '\/tasks' \}\]/)
+  // 用户与权限模块三个 Tab 固定同一段面包屑，切换 Tab 只换内容不换标题
+  assert.equal((read('router.ts').match(/breadcrumbFixed: true/g) ?? []).length, 3)
   assert.doesNotMatch(shell, /to="(\/cases|\/tasks|\/prompts|\/promotions|\/ops|\/settings\/project)"/)
   // 兜底重定向仍只对「无项目上下文」的裸路径生效，且不会落到 /admin
   const router = read('router.ts')
