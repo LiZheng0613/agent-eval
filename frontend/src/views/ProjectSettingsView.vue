@@ -155,7 +155,25 @@ const {
   pageSizeOptions: PAGE_SIZE_OPTIONS,
 })
 
-const tokenForm = reactive({ name: '', tier: 'viewer', scopes: ['project:read'] })
+/** 有效期输入框原文：清空时为 ""，提交前统一解析为整数，避免把空字符串提交给后端触发 422 */
+const TOKEN_EXPIRY_MIN_DAYS = 1
+const TOKEN_EXPIRY_MAX_DAYS = 365
+const TOKEN_EXPIRY_DEFAULT_DAYS = '30'
+const tokenForm = reactive({
+  name: '',
+  tier: 'viewer',
+  scopes: ['project:read'],
+  expiresDays: TOKEN_EXPIRY_DEFAULT_DAYS,
+})
+
+/** 解析有效期（天）；非法或超出范围返回 null */
+const tokenExpiresDays = computed<number | null>(() => {
+  const raw = String(tokenForm.expiresDays ?? '').trim()
+  if (!raw) return null
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return null
+  return Math.floor(value)
+})
 const configForm = reactive({
   max_concurrency: 5,
   trace_retention_days: 14,
@@ -428,12 +446,23 @@ async function createToken(): Promise<void> {
     toast.error('请至少选择一项令牌权限（禁止空 scopes）')
     return
   }
+  const expiresDays = tokenExpiresDays.value
+  if (expiresDays === null || expiresDays < TOKEN_EXPIRY_MIN_DAYS || expiresDays > TOKEN_EXPIRY_MAX_DAYS) {
+    toast.error(`请填写 ${TOKEN_EXPIRY_MIN_DAYS}–${TOKEN_EXPIRY_MAX_DAYS} 天的有效期`)
+    return
+  }
   creatingToken.value = true
   try {
-    const result = await workspaceApi.createToken(project.value.id, { name: tokenForm.name.trim(), scopes: [...tokenForm.scopes] })
+    // 所有项目令牌都必须设置有效期（后端强制校验），默认 30 天
+    const result = await workspaceApi.createToken(project.value.id, {
+      name: tokenForm.name.trim(),
+      scopes: [...tokenForm.scopes],
+      expires_in_days: expiresDays,
+    })
     issuedToken.value = String((result as { token?: string }).token ?? '')
     tokenForm.name = ''
     tokenForm.tier = 'viewer'
+    tokenForm.expiresDays = TOKEN_EXPIRY_DEFAULT_DAYS
     applyTier()
     await load()
     toast.success('令牌已签发，可在「个人中心 → MCP 令牌」再次查看并复制')
@@ -992,7 +1021,7 @@ onMounted(load)
       <div class="border-b border-line-soft bg-canvas/40 px-5 py-4">
         <div v-if="canTokensSelf" class="space-y-3">
           <p class="text-xs font-semibold text-ink">签发新令牌</p>
-          <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_180px_auto] md:items-end">
+          <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_170px_120px_auto] md:items-end">
             <label class="block min-w-0 text-xs font-medium text-slate-600">
               令牌名称
               <input v-model="tokenForm.name" class="input mt-1" placeholder="如 ci-pipeline" />
@@ -1004,6 +1033,18 @@ onMounted(load)
                 <option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">{{ tier.label }}</option>
               </select>
             </label>
+            <label class="block text-xs font-medium text-slate-600">
+              有效期（天）<span class="text-rose-500">*</span>
+              <input
+                v-model="tokenForm.expiresDays"
+                type="number"
+                :min="TOKEN_EXPIRY_MIN_DAYS"
+                :max="TOKEN_EXPIRY_MAX_DAYS"
+                class="input mt-1"
+                placeholder="30"
+                aria-label="令牌有效期（天）"
+              />
+            </label>
             <button
               type="button"
               class="btn-primary w-full md:w-auto"
@@ -1013,7 +1054,9 @@ onMounted(load)
               {{ creatingToken ? '签发中…' : '签发令牌' }}
             </button>
           </div>
-          <p class="text-[11px] leading-relaxed text-slate-500">{{ TIER_HINTS[tokenForm.tier] }}</p>
+          <p class="text-[11px] leading-relaxed text-slate-500">
+            {{ TIER_HINTS[tokenForm.tier] }} 所有项目令牌都必须设置 {{ TOKEN_EXPIRY_MIN_DAYS }}–{{ TOKEN_EXPIRY_MAX_DAYS }} 天有效期，默认 30 天。
+          </p>
           <details class="group rounded-xl border border-line-soft bg-white">
             <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-xs text-slate-600 [&::-webkit-details-marker]:hidden">
               <span class="flex items-center gap-2">细粒度权限 <span class="tag">已选 {{ tokenForm.scopes.length }} 项</span></span>

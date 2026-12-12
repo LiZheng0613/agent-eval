@@ -1111,7 +1111,7 @@ export const workspaceApi = {
     http.delete(`/workspaces/projects/${projectId}/members/${memberId}`),
   tokens: (projectId: number) =>
     http.get<import('../types').ProjectTokenItem[]>(`/workspaces/projects/${projectId}/tokens`),
-  createToken: (projectId: number, payload: { name: string; scopes: string[] }) =>
+  createToken: (projectId: number, payload: { name: string; scopes: string[]; expires_in_days?: number }) =>
     http.post(`/workspaces/projects/${projectId}/tokens`, payload),
   revokeToken: (projectId: number, tokenId: number) =>
     http.delete(`/workspaces/projects/${projectId}/tokens/${tokenId}`),

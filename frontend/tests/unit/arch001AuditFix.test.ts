@@ -251,6 +251,17 @@ test('P1：MyMcpTokensModal 处理空有效期、USER 白名单多选、输出�
   assert.match(modal, /project:tokens:self' \|\| code === 'project:tokens:manage'/)
 })
 
+test('MCP-09：团队设置的令牌签发表单必须填写有效期并随请求提交', () => {
+  const view = read('views/ProjectSettingsView.vue')
+  assert.match(view, /v-model="tokenForm\.expiresDays"/)
+  assert.match(view, /expires_in_days: expiresDays/)
+  assert.match(view, /const TOKEN_EXPIRY_MAX_DAYS = 365/)
+  // 有效期非法（为空、非数字、超出 1–365）时禁止提交
+  assert.match(view, /expiresDays < TOKEN_EXPIRY_MIN_DAYS \|\| expiresDays > TOKEN_EXPIRY_MAX_DAYS/)
+  const api = read('api/index.ts')
+  assert.match(api, /createToken: \(projectId: number, payload: \{ name: string; scopes: string\[\]; expires_in_days\?: number \}\)/)
+})
+
 test('P1：DomainsView / ProjectSettingsView 待审批角色下拉默认选中申请角色，内联改角色失败自动回滚', () => {
   const domains = read('views/admin/DomainsView.vue')
   assert.match(domains, /approved_role_id: item\.approved_role_id \?\? item\.requested_role_id/)
