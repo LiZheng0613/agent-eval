@@ -511,9 +511,19 @@ async def test_abort_task_requires_confirmation_then_executes() -> None:
     assert ("POST", "/tasks/5/abort") in [(m, p) for m, p, _ in backend.calls]
     assert "confirm_token" not in str(backend.calls[-1][2])
 
-    # 非破坏性动作不需要确认
+    # MCP-03：续做会向被测环境发起真实调用，同样需要两阶段确认
     backend.calls.clear()
-    await control_task(backend, task_id=5, action="resume")  # type: ignore[arg-type]
+    resume_preview = await control_task(backend, task_id=5, action="resume")  # type: ignore[arg-type]
+    assert resume_preview.data["confirm_required"] is True
+    assert [p for _, p, _ in backend.calls] == ["/tasks/5"]
+    backend.calls.clear()
+    resumed = await control_task(
+        backend,  # type: ignore[arg-type]
+        task_id=5,
+        action="resume",
+        confirm_token=resume_preview.data["confirm_token"],
+    )
+    assert resumed.ok is True
     assert [p for _, p, _ in backend.calls] == ["/tasks/5/resume"]
 
 
@@ -568,6 +578,49 @@ async def test_confirm_token_is_bound_to_actor() -> None:
         )
     finally:
         mcp_actor_id_var.reset(token_owner_again)
+
+
+async def test_confirm_token_is_bound_to_token_id() -> None:
+    """T16（MCP-06）：确认票据绑定签发它的令牌，同一用户的其他令牌不能复用。"""
+    from agent_eval.core.context import mcp_actor_id_var, mcp_token_id_var
+    from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
+
+    actor = mcp_actor_id_var.set(303)
+    issuing_token = mcp_token_id_var.set(1)
+    try:
+        issued = await issue_confirm_token(
+            tool_name="control_task", action="abort", params={"task_id": 5}, preview={}, summary="s"
+        )
+        confirm_token = issued.data["confirm_token"]
+    finally:
+        mcp_token_id_var.reset(issuing_token)
+
+    other_token = mcp_token_id_var.set(2)
+    try:
+        assert (
+            await consume_confirm_token(
+                confirm_token, tool_name="control_task", action="abort", params={"task_id": 5}
+            )
+            is False
+        ), "同一用户的另一枚令牌不得复用确认票据"
+    finally:
+        mcp_token_id_var.reset(other_token)
+
+    same_token = mcp_token_id_var.set(1)
+    try:
+        # 票据已被上一步消费（一次性）；用签发令牌重新签发后可正常消费
+        reissued = await issue_confirm_token(
+            tool_name="control_task", action="abort", params={"task_id": 5}, preview={}, summary="s"
+        )
+        assert await consume_confirm_token(
+            reissued.data["confirm_token"],
+            tool_name="control_task",
+            action="abort",
+            params={"task_id": 5},
+        )
+    finally:
+        mcp_token_id_var.reset(same_token)
+        mcp_actor_id_var.reset(actor)
 
 
 async def test_rollback_case_requires_confirmation() -> None:

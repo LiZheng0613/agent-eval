@@ -304,12 +304,22 @@ async def test_import_or_export_cases_roundtrips_through_excel() -> None:
     assert exported.data["export"]["case_count"] == 1
     assert exported.data["export"]["items"][0]["code"] == "MCP-EXPORT-1"
 
+    cases_payload = {
+        "items": [{"code": "MCP-IMPORT-1", "name": "导入用例", "case_type": "SINGLE"}]
+    }
+    # MCP-03：正式导入必须两阶段确认——首次调用只返回预览，不上传文件
+    preview = await import_or_export_cases(
+        client, action="import", cases_payload=cases_payload
+    )  # type: ignore[arg-type]
+    assert preview.data["confirm_required"] is True
+    assert preview.data["preview"]["record_count"] == 1
+    assert client.uploaded is None
+
     imported = await import_or_export_cases(
         client,
         action="import",
-        cases_payload={
-            "items": [{"code": "MCP-IMPORT-1", "name": "导入用例", "case_type": "SINGLE"}]
-        },
+        cases_payload=cases_payload,
+        confirm_token=preview.data["confirm_token"],
     )  # type: ignore[arg-type]
     assert imported.data["import"]["created"] == 1
     assert client.uploaded is not None

@@ -26,6 +26,7 @@ import httpx
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import (
+    mcp_connection_project_var,
     mcp_project_code_override_var,
     mcp_project_id_var,
     mcp_project_override_var,
@@ -246,6 +247,11 @@ class InternalBackendClient:
         override_id = mcp_project_override_var.get()
         override_code = mcp_project_code_override_var.get()
         project_id = mcp_project_id_var.get()
+        # MCP-02：PROJECT / USER 令牌只要连接头已绑定项目，就在请求头拼装处再次禁止参数切换
+        # （与 tools.project_scope 构成双重闸门）。连接绑定项目取自整个请求期间不变的
+        # mcp_connection_project_var；mcp_project_id_var 在单次调用内会被改写为显式指定的项目。
+        connection_bound = mcp_connection_project_var.get()
+        connection_locked = scope_type in ("PROJECT", "USER") and connection_bound is not None
         if override_id is not None:
             if scope_type == "PROJECT" and int(override_id) != int(project_id or -1):
                 raise BackendError(
@@ -253,7 +259,19 @@ class InternalBackendClient:
                     "MCP_PROJECT_LOCKED",
                     "PROJECT 级令牌已锁定绑定项目，禁止通过 project_id 切换项目",
                 )
+            if connection_locked and int(override_id) != int(connection_bound):
+                raise BackendError(
+                    403,
+                    "MCP_PROJECT_LOCKED",
+                    "当前连接已绑定项目，禁止通过 project_id 切换项目",
+                )
             project_id = int(override_id)
+        if connection_locked and override_code:
+            raise BackendError(
+                403,
+                "MCP_PROJECT_LOCKED",
+                "当前连接已绑定项目，禁止通过 project_code 切换项目",
+            )
         if pat:
             is_global = pat.startswith("ae_adm_")
             # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。

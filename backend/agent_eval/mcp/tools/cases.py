@@ -9,7 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from agent_eval.mcp.client import InternalBackendClient
-from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
+from agent_eval.mcp.confirm import consume_confirm_token, ensure_confirmed, issue_confirm_token
 from agent_eval.mcp.formatter import pagination, resource_ref, web_url
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, project_scope, require
@@ -189,6 +189,7 @@ async def manage_case(
     case_id: int | None = None,
     payload: dict[str, Any] | None = None,
     custom_fields: dict[str, Any] | None = None,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     payload = dict(payload or {})
     if custom_fields is not None:
@@ -231,7 +232,21 @@ async def manage_case(
         )
     if action == "delete":
         require(case_id, "delete 需要 case_id")
-        data = await client.request_json("DELETE", f"/cases/{case_id}")
+        cid = int(case_id)
+        # MCP-03：删除用例不可在界面撤销，必须两阶段确认
+        pending = await ensure_confirmed(
+            tool_name="manage_case",
+            action="delete",
+            params={"case_id": cid},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/cases/{cid}"),
+            summary=f"删除用例 {cid}（软删除）",
+            web_url=web_url(f"/cases/{cid}"),
+            hints=["预览为待删除用例的当前内容；确认后再携带 confirm_token 执行"],
+        )
+        if pending is not None:
+            return pending
+        data = await client.request_json("DELETE", f"/cases/{cid}")
         return McpToolResult(
             summary=f"已软删除用例 {case_id}",
             data={"result": data},
@@ -455,6 +470,7 @@ async def import_or_export_cases(
     cases_payload: dict[str, Any] | list[Any] | None = None,
     dry_run: bool = False,
     on_conflict: str = "upsert",
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     if action == "export":
         params: dict[str, Any] = {"format": "xlsx"}
@@ -485,6 +501,38 @@ async def import_or_export_cases(
     if action == "import":
         records = _cases_payload_records(cases_payload)
         require(records, "import 需要 cases_payload（Excel 行、用例列表或 items 信封）")
+        if not dry_run:
+            # MCP-03：正式导入会批量新增 / 覆盖用例，必须两阶段确认（dry_run 预演不需要）
+            record_count = len(records)
+
+            async def _import_preview() -> Any:
+                return {
+                    "record_count": record_count,
+                    "on_conflict": on_conflict,
+                    "sample_codes": [
+                        str(item.get("code") or "") for item in records[:20]
+                    ],
+                }
+
+            pending = await ensure_confirmed(
+                tool_name="import_or_export_cases",
+                action="import",
+                params={
+                    "record_count": record_count,
+                    "on_conflict": on_conflict,
+                    "records": records,
+                },
+                confirm_token=confirm_token,
+                preview_factory=_import_preview,
+                summary=(
+                    f"正式导入 {record_count} 条用例"
+                    f"（冲突策略 {on_conflict}，会写入当前项目）"
+                ),
+                web_url=web_url("/cases"),
+                hints=["可先以 dry_run=True 预演；确认预览无误后再携带 confirm_token 正式导入"],
+            )
+            if pending is not None:
+                return pending
         try:
             field_defs = await client.request_json("GET", "/cases/fields") or []
         except Exception:
@@ -585,10 +633,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         case_id: int | None = None,
         payload: dict[str, Any] | None = None,
         custom_fields: dict[str, Any] | None = None,
+        confirm_token: str | None = None,
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """覆盖 AI 草稿（不落库）、新建、编辑（自动版本快照）与软删除。"""
+        """覆盖 AI 草稿（不落库）、新建、编辑（自动版本快照）与软删除。
+
+        ``action="delete"`` 为两阶段确认：首次调用只返回用例快照与 ``confirm_token``，
+        需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正删除。
+        """
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
                 return await manage_case(
@@ -597,6 +650,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     case_id=case_id,
                     payload=payload,
                     custom_fields=custom_fields,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="用例操作")
@@ -736,10 +790,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         cases_payload: dict[str, Any] | list[Any] | None = None,
         dry_run: bool = False,
         on_conflict: Literal["upsert", "skip", "error"] = "upsert",
+        confirm_token: str | None = None,
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """支持导出 Excel 数据与预演/正式批量导入。"""
+        """支持导出 Excel 数据与预演/正式批量导入。
+
+        ``action="import"`` 且 ``dry_run=False`` 的正式导入为两阶段确认：首次调用只返回
+        导入规模预览与 ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
@@ -750,6 +809,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     cases_payload=cases_payload,
                     dry_run=dry_run,
                     on_conflict=on_conflict,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="用例导入导出")

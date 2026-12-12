@@ -61,6 +61,35 @@ def _scope_allows(scopes: frozenset[str], permission: str) -> bool:
     return False
 
 
+def is_token_project_allowed(user: CurrentUser, project_id: int | None) -> bool:
+    """令牌项目锁与 ``allowed_project_ids`` 白名单的纯布尔判定（MCP 多项目防越权）。
+
+    * 非令牌身份恒为 ``True``；
+    * ``PROJECT`` 令牌：仅绑定项目放行；
+    * ``USER`` 令牌：声明了白名单时仅白名单内项目放行，未声明则跟随本人全部有权项目；
+    * ``project_id`` 为 ``None``（平台级对象）不构成越界，交由后续权限校验兜底。
+
+    本函数**绝不抛异常**，供列表 / 范围计算等批量场景做交集裁剪。
+    """
+    if not user.is_pat or project_id is None:
+        return True
+    pid = int(project_id)
+    if user.project_id is not None and pid != int(user.project_id):
+        return False
+    allowed = user.allowed_project_ids
+    return allowed is None or pid in allowed
+
+
+def assert_token_project_access(user: CurrentUser, project_id: int | None) -> None:
+    """单资源读写前的令牌项目强校验：不满足时抛 ``403``，错误口径与项目解析入口一致。"""
+    if is_token_project_allowed(user, project_id):
+        return
+    assert project_id is not None
+    if user.project_id is not None and int(project_id) != int(user.project_id):
+        raise _forbidden("API Token 已锁定其他项目，禁止跨项目访问")
+    raise _forbidden("目标项目不在该令牌的项目白名单内")
+
+
 #: 令牌可用资格：目标项目角色必须持有任一令牌权限（签发 / 使用同一口径）
 _TOKEN_ELIGIBILITY_PERMS: frozenset[str] = frozenset({"project:tokens:self", "project:tokens:manage"})
 
@@ -166,6 +195,12 @@ async def compute_project_permissions(
     直属与域派生均无命中时 Fail-Closed 返回 403。
     """
     from agent_eval.core.authz import is_platform_admin
+
+    # MCP-01：令牌项目锁 / 白名单之外的项目一律不授予权限。这里返回空集而非抛异常，
+    # 使审批范围计算、成员权威向量等批量调用方可以安全地把它当作「无权项目」裁剪掉；
+    # 需要显式 403 的单资源场景由调用方使用 assert_token_project_access()。
+    if not is_token_project_allowed(user, project.id):
+        return frozenset(), False
 
     platform_admin = is_platform_admin(user)
     role_perm_sets: list[frozenset[str]] = []
@@ -293,14 +328,7 @@ async def resolve_project_for_user(
             raise _context_required()
         raise _forbidden("项目不存在或无权访问")
 
-    if user.is_pat and user.project_id is not None and project.id != user.project_id:
-        raise _forbidden("API Token 已锁定其他项目，禁止跨项目访问")
-    if (
-        user.is_pat
-        and user.allowed_project_ids is not None
-        and project.id not in user.allowed_project_ids
-    ):
-        raise _forbidden("目标项目不在该令牌的项目白名单内")
+    assert_token_project_access(user, project.id)
 
     domain = await db.get(AgentDomain, project.domain_id)
     if domain is None or not domain.is_active:

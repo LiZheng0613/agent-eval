@@ -599,6 +599,109 @@ async def test_fix02_project_token_wildcard_overreach_and_expires_at(rbac_world:
             await db.commit()
 
 
+async def test_change_password_revokes_personal_tokens() -> None:
+    """T34（MCP-16）：用户自行改密后，此前签发的 PROJECT / USER 令牌全部立即失效。"""
+    sfx = uuid.uuid4().hex[:6]
+    username = f"fix16_user_{sfx}"
+    new_password = "Another-Str0ng-Passw0rd!"
+    async with open_bypass_session() as db:
+        user = await _make_user(db, username, project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),))
+        user_id = int(user.id)
+        bill_dev = (await _project(db, "ask-bill-dev")).id
+        await db.commit()
+    token_ids: list[int] = []
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+            _, headers = await _login(client, username)
+            minted_project = await client.post(
+                "/auth/tokens",
+                headers=headers,
+                json={"name": "p", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+            )
+            minted_user = await client.post(
+                "/auth/tokens",
+                headers=headers,
+                json={
+                    "name": "u",
+                    "scopes": ["case:read"],
+                    "scope_type": "USER",
+                    "allowed_project_ids": [bill_dev],
+                },
+            )
+            assert minted_project.status_code == 201, minted_project.text
+            assert minted_user.status_code == 201, minted_user.text
+            raw_tokens = [minted_project.json()["token"], minted_user.json()["token"]]
+            token_ids = [int(minted_project.json()["id"]), int(minted_user.json()["id"])]
+            # 改密前两枚令牌均可用
+            for raw in raw_tokens:
+                usable = await client.get("/auth/me", headers={"Authorization": f"Bearer {raw}"})
+                assert usable.status_code == 200, usable.text
+
+            changed = await client.post(
+                "/auth/change-password",
+                headers=headers,
+                json={"old_password": PASSWORD, "new_password": new_password},
+            )
+            assert changed.status_code == 200, changed.text
+
+            # 改密后：REST 与 /mcp 均立即 401
+            for raw in raw_tokens:
+                rejected = await client.get("/auth/me", headers={"Authorization": f"Bearer {raw}"})
+                assert rejected.status_code == 401, rejected.text
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=transport, base_url="http://t") as mcp_client,
+            ):
+                for raw in raw_tokens:
+                    mcp = await mcp_client.post(
+                        "/mcp",
+                        headers={
+                            "Accept": "application/json, text/event-stream",
+                            "Content-Type": "application/json",
+                            "MCP-Protocol-Version": "2025-06-18",
+                            "Authorization": f"Bearer {raw}",
+                        },
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {},
+                                "clientInfo": {"name": "pytest", "version": "1.0"},
+                            },
+                        },
+                    )
+                    assert mcp.status_code == 401, mcp.text
+                    assert mcp.json()["code"] == "MCP_PAT_INVALID"
+
+            # 登录态本身不受影响：新密码可登录，旧密码失效
+            relogin = await client.post(
+                "/auth/login", json={"username": username, "password": new_password}
+            )
+            assert relogin.status_code == 200, relogin.text
+            stale = await client.post(
+                "/auth/login", json={"username": username, "password": PASSWORD}
+            )
+            assert stale.status_code in {400, 401, 403}, stale.text
+
+        async with open_bypass_session() as db:
+            revoked_at = (
+                await db.execute(
+                    select(SysApiToken.revoked_at).where(SysApiToken.id.in_(token_ids))
+                )
+            ).scalars().all()
+            assert len(revoked_at) == 2
+            assert all(revoked_at), revoked_at
+    finally:
+        async with open_bypass_session() as db:
+            if token_ids:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(token_ids)))
+            await db.commit()
+        await _purge_users([user_id])
+
+
 async def test_fix02_domain_manage_role_and_auditor_without_platform_admin() -> None:
     """P1-6 / P1-7：带 domain:manage 的自定义平台角色可建域改域；PLATFORM_AUDITOR 无需 X-Project-Id 查审计。"""
     sfx = uuid.uuid4().hex[:6]

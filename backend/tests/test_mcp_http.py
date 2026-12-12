@@ -17,10 +17,12 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import text
+from sqlalchemy import delete, select, text
 
-from agent_eval.db.session import SessionLocal
+from agent_eval.db.session import SessionLocal, open_bypass_session
 from agent_eval.main import app
+from agent_eval.models.user import SysUser, sys_user_role
+from agent_eval.models.workspace import Project, ProjectMember, SysApiToken
 
 pytestmark = pytest.mark.asyncio
 
@@ -416,3 +418,240 @@ async def test_search_cases_returns_compact_summary(mcp_client: httpx.AsyncClien
         "query",
     ):
         assert heavy not in sample
+
+
+# --------------------------------------------------------------------------- #
+# MCP-02 / MCP-04 / MCP-05：USER 令牌连接级项目绑定与返回值回显
+# --------------------------------------------------------------------------- #
+
+
+async def _mint_user_pat(allowed_codes: list[str]) -> dict:
+    """签发一枚 USER 令牌：持有人是 ask-bill-dev / ask-bill-qa 的 PROJECT_RUNNER。"""
+    from test_rbac_and_onboarding import _login, _make_user
+
+    suffix = uuid.uuid4().hex[:8]
+    username = f"mcp_user_pat_{suffix}"
+    async with open_bypass_session() as db:
+        user = await _make_user(
+            db,
+            username,
+            project_memberships=(
+                ("ask-bill-dev", "PROJECT_RUNNER"),
+                ("ask-bill-qa", "PROJECT_RUNNER"),
+            ),
+        )
+        user_id = int(user.id)
+        project_ids = {
+            code: int(
+                await db.scalar(select(Project.id).where(Project.code == code))
+            )
+            for code in ("ask-bill-dev", "ask-bill-qa")
+        }
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as api:
+        _, headers = await _login(api, username)
+        minted = await api.post(
+            "/auth/tokens",
+            headers=headers,
+            json={
+                "name": "mcp-user-pat",
+                "scopes": ["case:read"],
+                "scope_type": "USER",
+                "allowed_project_ids": [project_ids[code] for code in allowed_codes],
+            },
+        )
+        assert minted.status_code == 201, minted.text
+        body = minted.json()
+    return {
+        "username": username,
+        "user_id": user_id,
+        "token_id": int(body["id"]),
+        "raw": body["token"],
+        "dev_id": project_ids["ask-bill-dev"],
+        "qa_id": project_ids["ask-bill-qa"],
+    }
+
+
+async def _revoke_user_pat(world: dict) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(delete(SysApiToken).where(SysApiToken.id == world["token_id"]))
+        await db.execute(delete(ProjectMember).where(ProjectMember.user_id == world["user_id"]))
+        await db.execute(
+            delete(sys_user_role).where(sys_user_role.c.user_id == world["user_id"])
+        )
+        await db.execute(delete(SysUser).where(SysUser.id == world["user_id"]))
+        await db.commit()
+
+
+def _pat_headers(world: dict, **extra: str) -> dict[str, str]:
+    return {**HEADERS, "Authorization": f"Bearer {world['raw']}", **extra}
+
+
+async def test_user_token_requires_explicit_project_and_never_falls_back(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """T03 / T08（MCP-02 / MCP-04）：USER 令牌未绑定连接项目时，不传项目参数必须返回
+    ``MCP_PROJECT_REQUIRED``，绝不静默回退到 ``DEFAULT_PROJECT_CODE``。"""
+    world = await _mint_user_pat(["ask-bill-dev"])
+    try:
+        headers = _pat_headers(world)
+        init = await rpc(mcp_client, "initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "1.0"},
+        }, request_id=90, headers=headers)
+        assert init.status_code == 200, init.text
+        # 连接未绑定项目 + 未显式传参：400 MCP_PROJECT_REQUIRED（而不是落到默认项目）
+        for request_id, name, arguments in (
+            (91, "search_cases", {}),
+            (92, "list_tasks", {"page_size": 1}),
+        ):
+            response = await rpc(
+                mcp_client,
+                "tools/call",
+                {"name": name, "arguments": arguments},
+                request_id=request_id,
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            result = response.json()["result"]
+            assert result["isError"] is True, result
+            assert result["structuredContent"]["error"]["code"] == "MCP_PROJECT_REQUIRED"
+            assert result["structuredContent"]["error"]["status_code"] == 400
+        # 显式传入白名单内项目：正常执行
+        explicit = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "search_cases", "arguments": {"page_size": 1, "project_id": world["dev_id"]}},
+            request_id=93,
+            headers=headers,
+        )
+        assert explicit.status_code == 200, explicit.text
+        explicit_result = explicit.json()["result"]
+        assert explicit_result["structuredContent"]["ok"] is True, explicit_result
+        assert explicit_result["structuredContent"]["project"]["id"] == world["dev_id"]
+        # 白名单外项目：拒绝
+        denied = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "search_cases", "arguments": {"project_id": world["qa_id"]}},
+            request_id=94,
+            headers=headers,
+        )
+        denied_result = denied.json()["result"]
+        assert denied_result["isError"] is True
+        assert denied_result["structuredContent"]["error"]["code"] == "MCP_PROJECT_LOCKED"
+    finally:
+        await _revoke_user_pat(world)
+
+
+async def test_user_token_connection_project_must_be_in_whitelist(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """T04（MCP-02）：USER 令牌连接头指定的项目不在白名单内时，握手即 403。"""
+    world = await _mint_user_pat(["ask-bill-dev"])
+    try:
+        for request_id, extra in (
+            (95, {"X-Project-Id": str(world["qa_id"])}),
+            (96, {"X-Project-Code": "ask-bill-qa"}),
+        ):
+            response = await rpc(
+                mcp_client,
+                "initialize",
+                {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+                request_id=request_id,
+                headers=_pat_headers(world, **extra),
+            )
+            assert response.status_code == 403, response.text
+            assert response.json()["code"] == "MCP_PROJECT_LOCKED"
+        # 白名单内的项目头：允许握手
+        allowed = await rpc(
+            mcp_client,
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1.0"},
+            },
+            request_id=97,
+            headers=_pat_headers(world, **{"X-Project-Id": str(world["dev_id"])}),
+        )
+        assert allowed.status_code == 200, allowed.text
+    finally:
+        await _revoke_user_pat(world)
+
+
+async def test_bound_user_token_cannot_switch_project_by_argument(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """T05（MCP-02）：连接头绑定项目后，工具参数不能切换到其他项目（即使该项目在白名单内）。"""
+    world = await _mint_user_pat(["ask-bill-dev", "ask-bill-qa"])
+    try:
+        headers = _pat_headers(world, **{"X-Project-Id": str(world["dev_id"])})
+        switched = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "search_cases", "arguments": {"project_id": world["qa_id"]}},
+            request_id=98,
+            headers=headers,
+        )
+        switched_result = switched.json()["result"]
+        assert switched_result["isError"] is True, switched_result
+        assert switched_result["structuredContent"]["error"]["code"] == "MCP_PROJECT_LOCKED"
+        # 与绑定项目一致：放行
+        same = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "search_cases", "arguments": {"page_size": 1, "project_id": world["dev_id"]}},
+            request_id=99,
+            headers=headers,
+        )
+        same_result = same.json()["result"]
+        assert same_result["structuredContent"]["ok"] is True, same_result
+    finally:
+        await _revoke_user_pat(world)
+
+
+async def test_tool_result_echoes_effective_project(mcp_client: httpx.AsyncClient) -> None:
+    """T28（MCP-05）：工具返回值统一回显本次调用实际生效的项目。"""
+    world = await _mint_user_pat(["ask-bill-dev"])
+    try:
+        for request_id, extra, arguments in (
+            (100, {"X-Project-Id": str(world["dev_id"])}, {"page_size": 1}),
+            (101, {}, {"page_size": 1, "project_code": "ask-bill-dev"}),
+        ):
+            response = await rpc(
+                mcp_client,
+                "tools/call",
+                {"name": "search_cases", "arguments": arguments},
+                request_id=request_id,
+                headers=_pat_headers(world, **extra),
+            )
+            assert response.status_code == 200, response.text
+            content = response.json()["result"]["structuredContent"]
+            assert content["ok"] is True, content
+            assert content["project"] == {
+                "id": world["dev_id"],
+                "code": "ask-bill-dev",
+                "name": content["project"]["name"],
+            }
+            assert content["project"]["name"]
+        # get_my_context 区分连接绑定项目与生效项目，并提示「已绑定不可切换」
+        context = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "get_my_context", "arguments": {}},
+            request_id=103,
+            headers=_pat_headers(world, **{"X-Project-Id": str(world["dev_id"])}),
+        )
+        token_info = context.json()["result"]["structuredContent"]["data"]["token"]
+        assert token_info["connection_locked"] is True
+        assert token_info["connection_bound_project_id"] == world["dev_id"]
+        assert token_info["allowed_project_ids"] == [world["dev_id"]]
+    finally:
+        await _revoke_user_pat(world)

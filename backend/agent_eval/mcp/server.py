@@ -34,8 +34,11 @@ from sqlalchemy import select
 from agent_eval.core.config import settings
 from agent_eval.core.context import (
     mcp_actor_id_var,
+    mcp_allowed_projects_var,
+    mcp_connection_project_var,
     mcp_project_id_var,
     mcp_scopes_var,
+    mcp_token_id_var,
     mcp_token_scope_type_var,
     mcp_token_var,
 )
@@ -189,7 +192,7 @@ def install_origin_guard(app: FastAPI) -> None:
                             "message": "令牌无效、已过期、已吊销或持有人已失效",
                         },
                     )
-                _user_id, project_id, scopes, scope_type = info
+                _user_id, project_id, scopes, scope_type, token_id, allowed_projects = info
                 if project_id is None:
                     # USER / GLOBAL 令牌：目标项目由调用方通过 X-Project-Id / X-Project-Code 指定，
                     # 后端按实时三层 RBAC 校验（未授权领域 403）。
@@ -205,6 +208,20 @@ def install_origin_guard(app: FastAPI) -> None:
                             project_id = await _db.scalar(
                                 select(_Project.id).where(_Project.code == raw_code)
                             )
+                    if (
+                        scope_type == "USER"
+                        and project_id is not None
+                        and allowed_projects is not None
+                        and int(project_id) not in allowed_projects
+                    ):
+                        # MCP-02：USER 令牌连接头指定的项目必须落在令牌白名单内，冲突即拒绝
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "code": "MCP_PROJECT_LOCKED",
+                                "message": "连接指定的项目不在该令牌的项目白名单内",
+                            },
+                        )
                 else:
                     # PROJECT 令牌锁死单项目：任何跨项目 Header 立即拒绝（SEC-05）。
                     raw_pid = (request.headers.get("x-project-id") or "").strip()
@@ -239,10 +256,16 @@ def install_origin_guard(app: FastAPI) -> None:
                     mcp_scopes_var.set(scopes),
                     mcp_actor_id_var.set(int(_user_id)),
                     mcp_token_scope_type_var.set(scope_type),
+                    mcp_token_id_var.set(token_id),
+                    mcp_allowed_projects_var.set(allowed_projects),
+                    mcp_connection_project_var.set(project_id),
                 )
                 try:
                     return await call_next(request)
                 finally:
+                    mcp_connection_project_var.reset(tokens[7])
+                    mcp_allowed_projects_var.reset(tokens[6])
+                    mcp_token_id_var.reset(tokens[5])
                     mcp_token_scope_type_var.reset(tokens[4])
                     mcp_actor_id_var.reset(tokens[3])
                     mcp_scopes_var.reset(tokens[2])
@@ -269,16 +292,23 @@ def install_origin_guard(app: FastAPI) -> None:
         return await call_next(request)
 
 
-async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str], str] | None:
-    """校验 PROJECT / USER / GLOBAL 令牌，返回 (user_id, project_id|None, scopes, scope_type)。
+async def _resolve_pat(raw_token: str) -> tuple[
+    int, int | None, frozenset[str], str, int | None, frozenset[int] | None
+] | None:
+    """校验 PROJECT / USER / GLOBAL 令牌。
+
+    返回 ``(user_id, project_id|None, scopes, scope_type, token_id|None, allowed_project_ids|None)``。
 
     ARCH-001 §7：``ae_pat_`` 为项目锁定 / 个人多项目令牌；``ae_adm_`` 为超管全局令牌
     （仅当持有人仍是活跃 ``SYSTEM_ADMIN`` 时生效，降权 / 禁用立即 401）。
+    ``token_id`` 用于二次确认票据按令牌绑定；``allowed_project_ids`` 为 USER 令牌白名单
+    （``None`` 表示未声明，跟随本人全部有权项目）。
     """
     from agent_eval.core.security import (
         ADMIN_TOKEN_PREFIX,
         PAT_PREFIX,
         hash_api_token,
+        normalize_allowed_project_ids,
         pat_last_used_due,
     )
     from agent_eval.db.base import now
@@ -328,7 +358,7 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str],
             if pat_last_used_due(token.last_used_at):
                 token.last_used_at = now()
                 await db.commit()
-            return user.id, None, scopes, "GLOBAL"
+            return user.id, None, scopes, "GLOBAL", int(token.id), None
         if not raw_token.startswith(PAT_PREFIX) or not scopes:
             return None
         if scope_type == "USER":
@@ -336,7 +366,14 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str],
             if pat_last_used_due(token.last_used_at):
                 token.last_used_at = now()
                 await db.commit()
-            return user.id, None, scopes, "USER"
+            return (
+                user.id,
+                None,
+                scopes,
+                "USER",
+                int(token.id),
+                normalize_allowed_project_ids(token.allowed_project_ids),
+            )
         project = await db.get(Project, token.project_id) if token.project_id is not None else None
         if project is None or not project.is_active:
             return None
@@ -365,7 +402,7 @@ async def _resolve_pat(raw_token: str) -> tuple[int, int | None, frozenset[str],
         if pat_last_used_due(token.last_used_at):
             token.last_used_at = now()
             await db.commit()
-        return user.id, token.project_id, scopes, "PROJECT"
+        return user.id, token.project_id, scopes, "PROJECT", int(token.id), None
 
 
 def mount_mcp(app: FastAPI) -> _McpState | None:

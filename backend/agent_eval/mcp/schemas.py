@@ -50,6 +50,10 @@ class McpToolResult(BaseModel):
     data: dict[str, Any] | list[Any] | None = Field(
         default=None, description="结构化核心数据"
     )
+    project: dict[str, Any] | None = Field(
+        default=None,
+        description="本次调用实际生效的项目（id / code / name）；平台级调用为 null",
+    )
     pagination: McpPagination | None = None
     truncated: bool = Field(default=False, description="是否因上下文预算触发截断")
     web_url: str | None = Field(default=None, description="平台 Web 端直达或下载链接")

@@ -81,6 +81,26 @@ mcp_project_override_var: ContextVar[int | None] = ContextVar(
 mcp_project_code_override_var: ContextVar[str | None] = ContextVar(
     "mcp_project_code_override", default=None
 )
+# MCP-01 / MCP-06：签发本次 MCP 请求的令牌 ID（二次确认票据按令牌绑定）与 USER 令牌项目白名单
+mcp_token_id_var: ContextVar[int | None] = ContextVar("mcp_token_id", default=None)
+mcp_allowed_projects_var: ContextVar[frozenset[int] | None] = ContextVar(
+    "mcp_allowed_projects", default=None
+)
+# MCP-05：本次工具调用实际生效的项目（连接绑定项目或单次调用显式指定的项目），用于返回值回显。
+# ``mcp_effective_project_var`` 只在 project_scope 作用域内有效（退出即复位）；
+# ``mcp_last_effective_project_var`` 由 guarded() 在每次工具调用开始时置为连接绑定项目、结束时复位，
+# project_scope 在解析出生效项目后同步写入，供 guarded() 在工具逻辑返回后回显。
+mcp_effective_project_var: ContextVar[int | None] = ContextVar(
+    "mcp_effective_project", default=None
+)
+mcp_last_effective_project_var: ContextVar[int | None] = ContextVar(
+    "mcp_last_effective_project", default=None
+)
+# MCP-02：连接头解析出的绑定项目（整个请求期间不变），供请求头拼装处判断「连接是否已绑定项目」。
+# mcp_project_id_var 在单次调用内会被 project_scope 临时改写为显式指定的项目，不能用于该判断。
+mcp_connection_project_var: ContextVar[int | None] = ContextVar(
+    "mcp_connection_project", default=None
+)
 
 # 日志全链路上下文：由统一 Formatter / ContextInjectionFilter 自动注入。
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)

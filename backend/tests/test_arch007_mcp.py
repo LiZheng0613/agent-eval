@@ -9,6 +9,8 @@ import pytest
 
 from agent_eval.core.context import (
     mcp_actor_id_var,
+    mcp_allowed_projects_var,
+    mcp_effective_project_var,
     mcp_project_id_var,
     mcp_scopes_var,
     mcp_token_scope_type_var,
@@ -55,13 +57,58 @@ async def test_project_scope_blocks_project_token_cross_project() -> None:
 
 
 async def test_project_scope_allows_user_token_switch_and_resets() -> None:
+    """T05/T06：USER 令牌「有头即强锁」——连接头绑定项目后禁止参数切换，一致时放行。"""
     scope_token = mcp_token_scope_type_var.set("USER")
     project_token = mcp_project_id_var.set(1)
     try:
+        with pytest.raises(BackendError) as exc:
+            async with project_scope(2):
+                pass
+        assert exc.value.status_code == 403
+        assert exc.value.code == "MCP_PROJECT_LOCKED"
+        with pytest.raises(BackendError) as exc_code:
+            async with project_scope(project_code="ask-bill-qa"):
+                pass
+        assert exc_code.value.code == "MCP_PROJECT_LOCKED"
+        # 与连接绑定项目一致：放行，且生效项目即绑定项目
+        async with project_scope(1):
+            assert mcp_project_id_var.get() == 1
+            assert mcp_effective_project_var.get() == 1
+        # 未传参数：沿用连接绑定项目
+        async with project_scope():
+            assert mcp_effective_project_var.get() == 1
+        assert mcp_project_id_var.get() == 1
+        assert mcp_effective_project_var.get() is None
+    finally:
+        mcp_project_id_var.reset(project_token)
+        mcp_token_scope_type_var.reset(scope_token)
+
+
+async def test_project_scope_user_token_without_connection_project_requires_explicit_param() -> None:
+    """USER 令牌「无头禁回退且必填项目」——未绑定连接项目时必须显式传参，且不得越出白名单。"""
+    scope_token = mcp_token_scope_type_var.set("USER")
+    project_token = mcp_project_id_var.set(None)
+    allowed_token = mcp_allowed_projects_var.set(frozenset({1, 2}))
+    try:
+        with pytest.raises(BackendError) as exc:
+            async with project_scope():
+                pass
+        assert exc.value.status_code == 400
+        assert exc.value.code == "MCP_PROJECT_REQUIRED"
+        # 显式传入白名单内项目：单次调用生效，退出即复位
         async with project_scope(2):
             assert mcp_project_id_var.get() == 2
-        assert mcp_project_id_var.get() == 1
+            assert mcp_effective_project_var.get() == 2
+        assert mcp_project_id_var.get() is None
+        assert mcp_effective_project_var.get() is None
+        # 白名单外项目：拒绝
+        with pytest.raises(BackendError) as exc_denied:
+            async with project_scope(99):
+                pass
+        assert exc_denied.value.status_code == 403
+        assert exc_denied.value.code == "MCP_PROJECT_LOCKED"
     finally:
+        mcp_allowed_projects_var.reset(allowed_token)
         mcp_project_id_var.reset(project_token)
         mcp_token_scope_type_var.reset(scope_token)
 
@@ -346,7 +393,18 @@ async def test_manage_environment_l2_actions_route_to_real_endpoints() -> None:
     assert (await manage_environment(
         client, action="fork", env_id=5, payload={"code": "ENV-6", "name": "环境 6"}
     )).data["environment"]["id"] == 6
-    await manage_environment(client, action="publish_to_domain", env_id=5)
+    # MCP-03：发布为业务域共享模板必须两阶段确认——首次只返回引用影响面预览
+    publish_preview = await manage_environment(client, action="publish_to_domain", env_id=5)
+    assert publish_preview.data["confirm_required"] is True
+    assert "PUT" not in {method for method, _path, _body in client.calls}
+    assert (
+        await manage_environment(
+            client,
+            action="publish_to_domain",
+            env_id=5,
+            confirm_token=publish_preview.data["confirm_token"],
+        )
+    ).ok is True
     await manage_environment(
         client, action="sync", env_id=5, payload={"template_id": 4}
     )
@@ -520,4 +578,313 @@ async def test_get_my_context_unpacks_nested_domain_wrapper_and_flat_fallback() 
     assert projects[12]["domain_code"] == "flat-dom"
     assert projects[13]["domain_id"] == 9
     assert projects[13]["domain_code"] == "no-id"
+
+
+# --------------------------------------------------------------------------- #
+# MCP-01 / MCP-03 / MCP-06：Wave 1 回归（审计报告 T13 / T17 / T19-T22）
+# --------------------------------------------------------------------------- #
+
+
+async def test_approvable_scope_intersects_token_project_scope(monkeypatch) -> None:
+    """T13（MCP-01）：_approvable_scope 只返回令牌范围（白名单 / 请求级绑定项目）内的项目。"""
+    from types import SimpleNamespace
+
+    import agent_eval.services.approvals.service as approvals_service
+    from agent_eval.core.context import CurrentUser
+
+    project_a, project_b, project_c = 101, 202, 303
+
+    class _Rows:
+        def __init__(self, rows: list[int]) -> None:
+            self._rows = rows
+
+        def scalars(self) -> _Rows:
+            return self
+
+        def all(self) -> list[int]:
+            return list(self._rows)
+
+    class _MembershipDb:
+        """用户同时直属 A / B / C 三个项目，且在任何项目都持有审批权限。"""
+
+        async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> _Rows:
+            compiled = str(stmt)
+            if "project_member" in compiled:
+                return _Rows([project_a, project_b, project_c])
+            return _Rows([])
+
+        async def get(self, model: Any, primary_key: int) -> Any:
+            return SimpleNamespace(id=primary_key, is_active=True)
+
+    async def _every_project_can_review(
+        db: Any, user: Any, project: Any, **kwargs: Any
+    ) -> tuple[frozenset[str], bool]:
+        return (
+            frozenset({"case_flow:promote_approve", "env:manage_shared", "project:members:manage"}),
+            False,
+        )
+
+    monkeypatch.setattr(
+        approvals_service, "compute_project_permissions", _every_project_can_review
+    )
+    base: dict[str, Any] = dict(
+        id=7,
+        username="scope-user",
+        display_name="scope-user",
+        roles=frozenset(),
+        permissions=frozenset(),
+        is_admin=False,
+        token_scopes=frozenset({"case_flow:promote_approve"}),
+        is_pat=True,
+    )
+    service = approvals_service.ApprovalService()
+
+    whitelisted = CurrentUser(
+        project_id=None, allowed_project_ids=frozenset({project_a, project_c}), **base
+    )
+    scope = await service._approvable_scope(_MembershipDb(), whitelisted)
+    for key in ("case_projects", "env_projects", "member_projects"):
+        assert scope[key] == {project_a, project_c}, key
+
+    # 请求已绑定项目 A 的 USER 令牌（白名单含 A / C）：只剩绑定项目
+    bound = CurrentUser(
+        project_id=project_a, allowed_project_ids=frozenset({project_a, project_c}), **base
+    )
+    scope_bound = await service._approvable_scope(_MembershipDb(), bound)
+    assert scope_bound["case_projects"] == {project_a}
+    assert scope_bound["env_projects"] == {project_a}
+    assert scope_bound["member_projects"] == {project_a}
+
+    # 锁定项目 A 的 PROJECT 令牌
+    locked = CurrentUser(project_id=project_a, **base)
+    scope_locked = await service._approvable_scope(_MembershipDb(), locked)
+    assert scope_locked["case_projects"] == {project_a}
+
+
+async def test_confirm_result_carries_target_project() -> None:
+    """T17（MCP-06）：二次确认返回的 summary 与 data.target_project 包含本次调用的目标项目。"""
+    from sqlalchemy import select
+
+    from agent_eval.core.context import mcp_last_effective_project_var
+    from agent_eval.db.session import open_bypass_session
+    from agent_eval.mcp.confirm import issue_confirm_token
+    from agent_eval.models.workspace import Project
+
+    async with open_bypass_session() as db:
+        project_id, project_code = (
+            await db.execute(select(Project.id, Project.code).where(Project.code == "ask-bill-dev"))
+        ).first()
+    effective = mcp_last_effective_project_var.set(int(project_id))
+    try:
+        issued = await issue_confirm_token(
+            tool_name="control_task",
+            action="abort",
+            params={"task_id": 5},
+            preview={"id": 5},
+            summary="终止任务 5（在途用例将被取消，不可撤销）",
+        )
+    finally:
+        mcp_last_effective_project_var.reset(effective)
+    assert issued.data["confirm_required"] is True
+    assert issued.data["target_project"]["id"] == int(project_id)
+    assert issued.data["target_project"]["code"] == project_code
+    assert issued.project == issued.data["target_project"]
+    assert issued.summary.startswith("[项目: ")
+    assert f"({project_code})" in issued.summary
+    assert "终止任务 5" in issued.summary
+
+    # 未解析出生效项目（平台级调用）：不添加项目前缀，target_project 为空
+    none_effective = mcp_last_effective_project_var.set(None)
+    try:
+        platform_call = await issue_confirm_token(
+            tool_name="manage_ops_workers",
+            action="drain_old",
+            params={"action": "drain_old"},
+            preview={},
+            summary="软排空所有旧版本 Worker",
+        )
+    finally:
+        mcp_last_effective_project_var.reset(none_effective)
+    assert not platform_call.summary.startswith("[项目: ")
+    assert platform_call.data["target_project"] is None
+
+
+async def test_manage_case_delete_requires_confirmation() -> None:
+    """T19（MCP-03）：删除用例首次调用不发出 DELETE，携带 confirm_token 后才执行。"""
+    from agent_eval.mcp.tools.cases import manage_case
+
+    client = FakeClient({("GET", "/cases/77"): {"id": 77, "code": "C-77"}})
+    first = await manage_case(client, action="delete", case_id=77)
+    assert first.data["confirm_required"] is True
+    assert not any(method == "DELETE" for method, _path, _body in client.calls)
+
+    second = await manage_case(
+        client, action="delete", case_id=77, confirm_token=first.data["confirm_token"]
+    )
+    assert second.ok is True
+    assert ("DELETE", "/cases/77") in {(m, p) for m, p, _b in client.calls}
+
+    # 普通单条编辑保持免确认
+    client.calls.clear()
+    await manage_case(client, action="update", case_id=77, payload={"name": "改名"})
+    assert [(m, p) for m, p, _b in client.calls] == [("PUT", "/cases/77")]
+
+
+async def test_formal_import_requires_confirmation_but_dry_run_does_not() -> None:
+    """T20（MCP-03）：正式导入必须两阶段确认，dry_run 预演不需要。"""
+    from agent_eval.mcp.tools.cases import import_or_export_cases
+
+    class _ImportClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.uploads = 0
+
+        async def request_json(self, method, path, **kwargs):
+            # 字段目录必须是列表；其余请求返回通用成功体
+            return [] if path == "/cases/fields" else {"ok": True}
+
+        async def request_multipart(self, method, path, *, files, params=None, timeout=None):
+            self.uploads += 1
+            self.calls.append((method.upper(), path, {"params": params}))
+            return {"created": 1, "updated": 0, "skipped": 0, "failed": 0}
+
+    client = _ImportClient()
+    payload = {"items": [{"code": "IMP-1", "name": "导入", "case_type": "SINGLE"}]}
+
+    dry_run = await import_or_export_cases(
+        client, action="import", cases_payload=payload, dry_run=True
+    )
+    assert dry_run.ok is True and "confirm_required" not in (dry_run.data or {})
+    assert client.uploads == 1
+
+    preview = await import_or_export_cases(client, action="import", cases_payload=payload)
+    assert preview.data["confirm_required"] is True
+    assert preview.data["preview"]["record_count"] == 1
+    assert client.uploads == 1, "正式导入未确认前不得上传"
+
+    confirmed = await import_or_export_cases(
+        client,
+        action="import",
+        cases_payload=payload,
+        confirm_token=preview.data["confirm_token"],
+    )
+    assert confirmed.ok is True
+    assert client.uploads == 2
+
+
+async def test_create_immediate_task_requires_confirmation() -> None:
+    """T21（MCP-03）：立即执行的任务首次调用不创建，携带 confirm_token 后才创建。"""
+    from agent_eval.mcp.tools.tasks import create_task
+
+    client = FakeClient({("POST", "/tasks"): {"id": 9, "total_cases": 0}})
+    first = await create_task(client, name="立即回归", case_ids=[1])
+    assert first.data["confirm_required"] is True
+    assert first.data["preview"]["auto_start"] is True
+    assert client.calls == []
+
+    second = await create_task(
+        client, name="立即回归", case_ids=[1], confirm_token=first.data["confirm_token"]
+    )
+    assert second.ok is True
+    assert [path for _m, path, _b in client.calls] == ["/tasks"]
+
+    # 不立即执行的创建保持免确认
+    client.calls.clear()
+    scheduled = await create_task(
+        client, name="定时回归", case_ids=[1], schedule_type="SCHEDULED", scheduled_at="2030-01-01 00:00"
+    )
+    assert scheduled.ok is True
+    assert [path for _m, path, _b in client.calls] == ["/tasks"]
+
+
+async def test_cross_project_releases_require_confirmation() -> None:
+    """T22（MCP-03）：发布到业务域、发布 Prompt 新版本、候选转正 / 转交等跨项目传播动作必须确认。"""
+    from agent_eval.mcp.tools.infra import manage_environment, manage_prompt
+    from agent_eval.mcp.tools.ops import manage_candidate
+
+    writes: dict[str, tuple[str, str]] = {
+        "env_publish": ("PUT", "/environments/5"),
+        "prompt_version": ("POST", "/prompts/3/versions"),
+        "prompt_publish": ("POST", "/prompts/3/publish-to-domain"),
+        "candidate_promote": ("POST", "/candidates/8/promote"),
+        "candidate_transfer": ("POST", "/case-flow/candidates/8/transfer-to-dev"),
+    }
+    client = FakeClient(
+        {
+            ("GET", "/environments/5/usage"): {"case_count": 1},
+            ("GET", "/prompts/3/usage"): {"ref_count": 4},
+            ("GET", "/prompts/3/impact"): {"projects": [1, 2]},
+            ("GET", "/candidates/8"): {"id": 8},
+            ("POST", "/prompts/3/versions"): {"version": 2},
+            ("POST", "/prompts/3/publish-to-domain"): {"ok": True},
+            ("POST", "/candidates/8/promote"): {"case_id": 90},
+            ("POST", "/case-flow/candidates/8/transfer-to-dev"): {"ok": True},
+        }
+    )
+
+    async def first_calls() -> list[Any]:
+        return [
+            await manage_environment(client, action="publish_to_domain", env_id=5),
+            await manage_prompt(
+                client, action="create_version", template_id=3, payload={"content": "v2"}
+            ),
+            await manage_prompt(client, action="publish_to_domain", template_id=3),
+            await manage_candidate(client, action="promote", candidate_id=8),
+            await manage_candidate(client, action="transfer_to_dev", candidate_id=8),
+        ]
+
+    previews = await first_calls()
+    for preview in previews:
+        assert preview.data["confirm_required"] is True, preview.summary
+    for name, (method, path) in writes.items():
+        assert (method, path) not in {(m, p) for m, p, _b in client.calls}, name
+
+    confirmed = [
+        await manage_environment(
+            client,
+            action="publish_to_domain",
+            env_id=5,
+            confirm_token=previews[0].data["confirm_token"],
+        ),
+        await manage_prompt(
+            client,
+            action="create_version",
+            template_id=3,
+            payload={"content": "v2"},
+            confirm_token=previews[1].data["confirm_token"],
+        ),
+        await manage_prompt(
+            client,
+            action="publish_to_domain",
+            template_id=3,
+            confirm_token=previews[2].data["confirm_token"],
+        ),
+        await manage_candidate(
+            client,
+            action="promote",
+            candidate_id=8,
+            confirm_token=previews[3].data["confirm_token"],
+        ),
+        await manage_candidate(
+            client,
+            action="transfer_to_dev",
+            candidate_id=8,
+            confirm_token=previews[4].data["confirm_token"],
+        ),
+    ]
+    assert all(item.ok is True for item in confirmed), [item.summary for item in confirmed]
+    called = {(m, p) for m, p, _b in client.calls}
+    for name, request in writes.items():
+        assert request in called, name
+
+    # 参数变化后原 confirm_token 失效：必须重新预览确认
+    client.calls.clear()
+    tampered = await manage_environment(
+        client,
+        action="publish_to_domain",
+        env_id=5,
+        confirm_token=previews[0].data["confirm_token"],
+    )
+    assert tampered.data["confirm_required"] is True
+    assert ("PUT", "/environments/5") not in {(m, p) for m, p, _b in client.calls}
 

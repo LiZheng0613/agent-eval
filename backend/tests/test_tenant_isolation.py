@@ -16,6 +16,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,7 @@ from agent_eval.core.permissions import PermissionCode
 from agent_eval.core.security import create_access_token, hash_password
 from agent_eval.db.session import SessionLocal, engine
 from agent_eval.main import app
+from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import UserStatus
 from agent_eval.models.environment import Environment
 from agent_eval.models.notification import (
@@ -858,3 +860,311 @@ async def test_notifications_hide_platform_admin_events(
                 delete(NotificationEvent).where(NotificationEvent.id.in_(event_ids))
             )
             await db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# MCP-01：统一审批链路的令牌项目约束（审计报告 T01 / T02 / T12 / T14）
+# --------------------------------------------------------------------------- #
+
+
+async def _approval_token_world(suffix: str, tenant_fixture: dict) -> dict:
+    """用户同时是 A / B 两项目的 PROJECT_OWNER，并持有「锁定 A 的 PROJECT 令牌」与
+    「白名单仅含 A 的 USER 令牌」；另建一张由他人发起、目标为 B 的待审批单。"""
+    project_a, project_b = await _project_ids()
+    raw_project = f"ae_pat_{secrets.token_urlsafe(32)}"
+    raw_user = f"ae_pat_{secrets.token_urlsafe(32)}"
+    async with _bypass_db() as db:
+        owner_role = (
+            await db.execute(select(SysRole).where(SysRole.code == "PROJECT_OWNER"))
+        ).scalar_one()
+        runner_role = (
+            await db.execute(select(SysRole).where(SysRole.code == "PROJECT_RUNNER"))
+        ).scalar_one()
+        owner = SysUser(
+            username=f"tenant_appr_owner_{suffix}",
+            username_lower=f"tenant_appr_owner_{suffix}",
+            display_name="双项目负责人",
+            password_hash=hash_password("TenantPass123"),
+            status=UserStatus.ACTIVE.value,
+            must_change_password=False,
+            token_version=1,
+        )
+        requester = SysUser(
+            username=f"tenant_appr_req_{suffix}",
+            username_lower=f"tenant_appr_req_{suffix}",
+            display_name="审批申请人",
+            password_hash=hash_password("TenantPass123"),
+            status=UserStatus.ACTIVE.value,
+            must_change_password=False,
+            token_version=1,
+        )
+        db.add_all([owner, requester])
+        await db.flush()
+        db.add_all(
+            [
+                ProjectMember(project_id=project_a, user_id=owner.id, role_id=owner_role.id),
+                ProjectMember(project_id=project_b, user_id=owner.id, role_id=owner_role.id),
+                ProjectMember(project_id=project_b, user_id=requester.id, role_id=runner_role.id),
+            ]
+        )
+        db.add_all(
+            [
+                SysApiToken(
+                    user_id=owner.id,
+                    project_id=project_a,
+                    name="locked-a",
+                    token_prefix=raw_project[:16],
+                    token_hash=hashlib.sha256(raw_project.encode()).hexdigest(),
+                    scopes=["case_flow:promote_approve"],
+                ),
+                SysApiToken(
+                    user_id=owner.id,
+                    project_id=None,
+                    name="user-a",
+                    token_prefix=raw_user[:16],
+                    token_hash=hashlib.sha256(raw_user.encode()).hexdigest(),
+                    scopes=["case_flow:promote_approve"],
+                    scope_type="USER",
+                    allowed_project_ids=[project_a],
+                ),
+            ]
+        )
+        approval_other = ApprovalRequest(
+            kind="CASE_PROMOTION",
+            category="CASE",
+            status="PENDING",
+            target_scope="PROJECT",
+            source_project_id=project_a,
+            target_project_id=project_b,
+            resource_type="test_case",
+            resource_id=tenant_fixture["case_a"],
+            resource_code="TENANT-A",
+            title="A → B 用例晋级（他人发起）",
+            requested_by_id=requester.id,
+            requested_by_name=requester.username,
+            detail_json={},
+        )
+        approval_own = ApprovalRequest(
+            kind="CASE_PROMOTION",
+            category="CASE",
+            status="PENDING",
+            target_scope="PROJECT",
+            source_project_id=project_a,
+            target_project_id=project_b,
+            resource_type="test_case",
+            resource_id=tenant_fixture["case_a"],
+            resource_code="TENANT-A",
+            title="A → B 用例晋级（本人发起）",
+            requested_by_id=owner.id,
+            requested_by_name=owner.username,
+            detail_json={},
+        )
+        db.add_all([approval_other, approval_own])
+        await db.commit()
+        return {
+            "project_a": project_a,
+            "project_b": project_b,
+            "user_id": owner.id,
+            "requester_id": requester.id,
+            "project_pat": raw_project,
+            "user_pat": raw_user,
+            "approval_other": approval_other.id,
+            "approval_own": approval_own.id,
+        }
+
+
+async def _purge_approval_token_world(world: dict) -> None:
+    async with _bypass_db() as db:
+        await db.execute(
+            delete(ApprovalRequest).where(
+                ApprovalRequest.id.in_([world["approval_other"], world["approval_own"]])
+            )
+        )
+        await db.execute(
+            delete(SysApiToken).where(SysApiToken.user_id == world["user_id"])
+        )
+        await db.execute(
+            delete(ProjectMember).where(
+                ProjectMember.user_id.in_([world["user_id"], world["requester_id"]])
+            )
+        )
+        await db.execute(
+            delete(SysUser).where(
+                SysUser.id.in_([world["user_id"], world["requester_id"]])
+            )
+        )
+        await db.commit()
+
+
+async def _approval_status(approval_id: int) -> str:
+    async with _bypass_db() as db:
+        return str(
+            await db.scalar(select(ApprovalRequest.status).where(ApprovalRequest.id == approval_id))
+        )
+
+
+async def test_project_token_cannot_approve_other_project_approval(tenant_fixture: dict) -> None:
+    """T01（MCP-01）：锁定项目 A 的 PROJECT 令牌经 /mcp 审批「目标为项目 B」的审批单必须被拒。"""
+    world = await _approval_token_world(uuid.uuid4().hex[:8], tenant_fixture)
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+        "Authorization": f"Bearer {world['project_pat']}",
+    }
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                init = await client.post(
+                    "/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "pytest", "version": "1.0"},
+                        },
+                    },
+                )
+                assert init.status_code == 200, init.text
+                attempts = (
+                    {"action": "approve", "approval_id": world["approval_other"], "project_id": world["project_a"]},
+                    {
+                        "action": "approve",
+                        "approval_id": world["approval_other"],
+                        "project_id": world["project_a"],
+                        "confirm_token": "forged",
+                    },
+                )
+                for request_id, arguments in enumerate(attempts, start=2):
+                    response = await client.post(
+                        "/mcp",
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "method": "tools/call",
+                            "params": {"name": "manage_approvals", "arguments": arguments},
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+                    result = response.json()["result"]
+                    assert result.get("isError") is True, result
+                    assert result["structuredContent"]["error"]["code"] == "APPROVAL_PROJECT_LOCKED"
+        assert await _approval_status(world["approval_other"]) == "PENDING"
+    finally:
+        await _purge_approval_token_world(world)
+
+
+async def test_user_token_whitelist_filters_approvals_and_blocks_other_project(
+    tenant_fixture: dict,
+) -> None:
+    """T02（MCP-01）：白名单仅含 A 的 USER 令牌看不到、也审批不了目标为 B 的审批单。"""
+    world = await _approval_token_world(uuid.uuid4().hex[:8], tenant_fixture)
+    auth = {"Authorization": f"Bearer {world['user_pat']}"}
+    bound = {**auth, "X-Project-Id": str(world["project_a"])}
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                incoming = await client.get("/approvals", params={"box": "incoming"}, headers=bound)
+                assert incoming.status_code == 200, incoming.text
+                assert world["approval_other"] not in {item["id"] for item in incoming.json()["items"]}
+
+                outgoing = await client.get("/approvals", params={"box": "outgoing"}, headers=bound)
+                assert outgoing.status_code == 200, outgoing.text
+                assert world["approval_own"] not in {item["id"] for item in outgoing.json()["items"]}
+
+                detail = await client.get(f"/approvals/{world['approval_other']}", headers=bound)
+                assert detail.status_code == 403, detail.text
+
+                for headers in (bound, auth):
+                    denied = await client.post(
+                        f"/approvals/{world['approval_other']}/approve",
+                        headers=headers,
+                        json={"comment": "越权审批"},
+                    )
+                    assert denied.status_code == 403, denied.text
+        assert await _approval_status(world["approval_other"]) == "PENDING"
+    finally:
+        await _purge_approval_token_world(world)
+
+
+async def test_project_token_cannot_withdraw_approval_of_other_project(tenant_fixture: dict) -> None:
+    """T14（MCP-01）：锁定项目 A 的令牌不能撤回「本人发起、目标为项目 B」的审批单。"""
+    world = await _approval_token_world(uuid.uuid4().hex[:8], tenant_fixture)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                denied = await client.post(
+                    f"/approvals/{world['approval_own']}/withdraw",
+                    headers={"Authorization": f"Bearer {world['project_pat']}"},
+                )
+                assert denied.status_code == 403, denied.text
+        assert await _approval_status(world["approval_own"]) == "PENDING"
+    finally:
+        await _purge_approval_token_world(world)
+
+
+async def test_compute_project_permissions_respects_token_project_scope(
+    tenant_fixture: dict,
+) -> None:
+    """T12（MCP-01）：绕过 resolve_project_for_user 直接算权时，令牌范围外的项目不获得任何权限。"""
+    from agent_eval.core.context import CurrentUser
+    from agent_eval.core.project_scope import (
+        assert_token_project_access,
+        compute_project_permissions,
+        is_token_project_allowed,
+    )
+
+    world = await _approval_token_world(uuid.uuid4().hex[:8], tenant_fixture)
+    project_a, project_b = world["project_a"], world["project_b"]
+    base = dict(
+        id=world["user_id"],
+        username="token-scope-user",
+        display_name="token-scope-user",
+        roles=frozenset(),
+        permissions=frozenset(),
+        is_admin=False,
+        token_scopes=frozenset({"case_flow:promote_approve"}),
+        is_pat=True,
+    )
+    locked = CurrentUser(project_id=project_a, **base)
+    whitelisted = CurrentUser(
+        project_id=None, allowed_project_ids=frozenset({project_a}), **base
+    )
+    try:
+        async with _bypass_db() as db:
+            row_a = await db.get(Project, project_a)
+            row_b = await db.get(Project, project_b)
+            perms_a, _ = await compute_project_permissions(db, locked, row_a)
+            perms_b, can_write_b = await compute_project_permissions(db, locked, row_b)
+            # 未加约束前，持有人在项目 B 同样持有审批权限；约束后必须为空集
+            perms_whitelisted_b, _ = await compute_project_permissions(db, whitelisted, row_b)
+    finally:
+        await _purge_approval_token_world(world)
+    assert "case_flow:promote_approve" in perms_a
+    assert perms_b == frozenset()
+    assert can_write_b is False
+    assert perms_whitelisted_b == frozenset()
+
+    assert is_token_project_allowed(locked, project_a)
+    assert not is_token_project_allowed(locked, project_b)
+    assert is_token_project_allowed(whitelisted, project_a)
+    assert not is_token_project_allowed(whitelisted, project_b)
+    # 平台级对象（project_id=None）不构成越界
+    assert is_token_project_allowed(whitelisted, None)
+    with pytest.raises(HTTPException) as exc:
+        assert_token_project_access(whitelisted, project_b)
+    assert exc.value.status_code == 403
+    assert_token_project_access(whitelisted, project_a)
+    assert_token_project_access(whitelisted, None)
