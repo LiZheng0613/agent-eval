@@ -25,6 +25,7 @@ const canTask = computed(() => canInProject('task:read'))
 const canTriage = computed(
   () => canInProject('task:triage') || canInProject('execution:annotate'),
 )
+const canEnvironment = computed(() => canInProject('environment:read'))
 
 const RANGE_OPTIONS = [
   ['24h', '近 24h'],
@@ -187,6 +188,19 @@ function deltaText(value: number, suffix = '%'): string {
   if (!value) return '持平'
   const digits = suffix === '个' ? 0 : 1
   return `${value > 0 ? '+' : ''}${value.toFixed(digits)}${suffix}`
+}
+
+async function loadEnvironmentOptions(): Promise<void> {
+  if (!canEnvironment.value) return
+  try {
+    const page = await api.environments.list({ page_size: 200 })
+    const options = page.items
+      .map((item) => ({ id: item.id, name: item.name }))
+      .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'))
+    if (options.length) knownEnvs.value = options
+  } catch {
+    // 环境列表是辅助筛选器；失败不影响聚合主数据。
+  }
 }
 
 async function load(): Promise<void> {
@@ -352,6 +366,7 @@ watch(
 )
 
 onMounted(() => {
+  void loadEnvironmentOptions()
   void load()
   document.addEventListener('keydown', onKeydown)
   refreshTimer = window.setInterval(() => {
