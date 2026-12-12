@@ -103,6 +103,7 @@ const analytics = {
       total: 8,
     },
   ],
+  environments: [{ id: 1, name: 'QA-Finance-02' }],
 }
 
 vi.mock('../../src/api', () => ({

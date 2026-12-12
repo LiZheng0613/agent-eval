@@ -2203,6 +2203,11 @@ export interface BatchFailureOwner {
   total: number
 }
 
+export interface BatchFailureEnvironmentOption {
+  id: number
+  name: string
+}
+
 export interface BatchFailureAnalytics {
   generated_at: string
   range: '24h' | '7d' | '30d'
@@ -2215,6 +2220,7 @@ export interface BatchFailureAnalytics {
   clusters: BatchFailureCluster[]
   tasks: BatchFailureTaskItem[]
   owners: BatchFailureOwner[]
+  environments: BatchFailureEnvironmentOption[]
 }
 
 export interface ExecutionEnvironmentTrendSeries {
@@ -3100,7 +3106,7 @@ export interface ApprovalPendingMapItem {
   can_open?: boolean
 }
 
-// ------------------------------------------------------------------ 批量任务处理视图
+// ------------------------------------------------------------------ 任务视图（triage）
 export type TriageStage = 'UNASSIGNED' | 'IN_PROGRESS' | 'PENDING_VERIFY' | 'DONE' | 'IGNORED'
 export type TriagePriority = 'P0' | 'P1' | 'P2'
 

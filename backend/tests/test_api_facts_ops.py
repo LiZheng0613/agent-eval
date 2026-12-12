@@ -475,7 +475,7 @@ async def test_stats_endpoints_return_shapes(client: httpx.AsyncClient) -> None:
     failures = await client.get("/stats/batch-failures", params={"range": "30d"})
     assert failures.status_code == 200, failures.text
     failure_body = failures.json()
-    for key in ("summary", "trend", "composition", "clusters", "tasks", "owners", "new_vs_recurring"):
+    for key in ("summary", "trend", "composition", "clusters", "tasks", "owners", "environments", "new_vs_recurring"):
         assert key in failure_body
     for key in ("failures", "cases", "tasks", "failure_rate", "pending", "unassigned", "recurring", "deltas"):
         assert key in failure_body["summary"]

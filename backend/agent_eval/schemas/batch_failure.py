@@ -107,6 +107,11 @@ class BatchFailureOwner(BaseModel):
     total: int = 0
 
 
+class BatchFailureEnvironmentOption(BaseModel):
+    id: int
+    name: str
+
+
 class BatchFailureAnalyticsOut(BaseModel):
     generated_at: datetime
     range: str
@@ -119,3 +124,4 @@ class BatchFailureAnalyticsOut(BaseModel):
     clusters: list[BatchFailureCluster]
     tasks: list[BatchFailureTask]
     owners: list[BatchFailureOwner]
+    environments: list[BatchFailureEnvironmentOption] = Field(default_factory=list)

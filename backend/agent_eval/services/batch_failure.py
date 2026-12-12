@@ -31,6 +31,7 @@ from agent_eval.schemas.batch_failure import (
     BatchFailureCluster,
     BatchFailureCompositionItem,
     BatchFailureDeltas,
+    BatchFailureEnvironmentOption,
     BatchFailureNewVsRecurring,
     BatchFailureOwner,
     BatchFailureSummary,
@@ -374,6 +375,35 @@ async def compute_batch_failure_analytics(
         for row in composition_rows
     ]
 
+    env_base = _terminal_cte(
+        since=since,
+        until=until,
+        environment_id=None,
+        issue_types=issue_types,
+        keyword=keyword,
+    )
+    environment_rows = (
+        await db.execute(
+            select(
+                env_base.c.environment_id,
+                env_base.c.environment_name,
+            )
+            .where(
+                env_base.c.is_failure.is_(True),
+                env_base.c.environment_id.is_not(None),
+            )
+            .group_by(env_base.c.environment_id, env_base.c.environment_name)
+            .order_by(env_base.c.environment_name.asc().nulls_last())
+        )
+    ).all()
+    environments = [
+        BatchFailureEnvironmentOption(
+            id=int(row.environment_id),
+            name=str(row.environment_name or f"环境 #{row.environment_id}"),
+        )
+        for row in environment_rows
+    ]
+
     buckets = _bucket_starts(since, until, unit, size)
     bucket_expr = func.date_trunc(unit, base.c.finished_at)
     trend_failure_rows = (
@@ -715,4 +745,5 @@ async def compute_batch_failure_analytics(
         clusters=clusters,
         tasks=tasks,
         owners=owners,
+        environments=environments,
     )
