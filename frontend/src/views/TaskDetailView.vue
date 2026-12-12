@@ -1489,7 +1489,7 @@ onBeforeUnmount(() => {
         :title="!task ? '请先在执行总览选择一次执行' : '查看失败/异常用例的处理进度'"
         @click="switchDetailTab('processing')"
       >
-        处理视图
+        任务视图
         <span v-if="processingCount" class="tag border-indigo-200 bg-indigo-50 text-indigo-700">{{ processingCount }}</span>
       </button>
     </nav>
@@ -1854,7 +1854,7 @@ onBeforeUnmount(() => {
     <div v-else-if="detailTab === 'processing'" class="card">
       <EmptyState
         title="请选择一次执行"
-        description="处理视图按单次执行管理失败用例；请先在执行总览选择一轮执行。"
+        description="任务视图按单次执行管理失败用例；请先在执行总览选择一轮执行。"
       >
         <button class="btn-primary btn-xs mt-2" @click="switchDetailTab('monitor')">返回执行总览</button>
       </EmptyState>

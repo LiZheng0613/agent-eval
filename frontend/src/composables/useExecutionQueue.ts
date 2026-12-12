@@ -7,7 +7,9 @@ import { computed, ref } from 'vue'
 import { api } from '../api'
 import {
   DEFAULT_EXECUTION_QUEUE_QUERY,
+  DEFAULT_TRIAGE_QUEUE_QUERY,
   buildExecutionQueueRouteQuery,
+  buildTriageProcessingQuery,
   createExecutionQueueSnapshot,
   executionQueueApiQuery,
   executionQueuePageCount,
@@ -22,6 +24,8 @@ import {
   saveExecutionQueueSnapshot,
   scopedExecutionQueuePlacements,
   setExecutionQueueFocus,
+  triageItemToExecutionQueueRow,
+  triageQueueApiQuery,
   FAILED_EXECUTION_STATUSES,
 } from '../utils/executionQueue'
 import type {
@@ -30,12 +34,16 @@ import type {
   ExecutionQueueRowSource,
   ExecutionQueueScope,
   ExecutionQueueSnapshot,
+  ExecutionQueueSource,
+  TriageQueueQuery,
+  TriageQueueView,
 } from '../utils/executionQueue'
 
 /** 队列预载上限：避免大任务打开详情时瞬间打满请求；抽屉可继续「加载更多」。 */
 const MAX_PRELOAD_PAGES = 10
 
 export interface AttachExecutionQueueOptions {
+  source?: ExecutionQueueSource
   projectId: number
   taskId: number
   taskCode?: string
@@ -43,6 +51,8 @@ export interface AttachExecutionQueueOptions {
   pageHint: number
   pageSize: number
   query?: ExecutionQueueQuery
+  triageQuery?: TriageQueueQuery | null
+  triageView?: TriageQueueView | null
   scope?: ExecutionQueueScope
   failedTotal?: number | null
 }
@@ -59,11 +69,14 @@ export function useExecutionQueue() {
   const revision = ref(0)
 
   let context: {
+    source: ExecutionQueueSource
     projectId: number
     taskId: number
     taskCode: string
     pageSize: number
     query: ExecutionQueueQuery
+    triageQuery: TriageQueueQuery | null
+    triageView: TriageQueueView | null
   } | null = null
   let attachToken = 0
   let failedTotalRequest: Promise<void> | null = null
@@ -91,6 +104,19 @@ export function useExecutionQueue() {
   async function loadPage(page: number): Promise<ExecutionQueueSnapshot | null> {
     if (!context || !snapshot.value) return null
     const token = attachToken
+    if (context.source === 'triage') {
+      const data = await api.tasks.triageItems(context.taskId, {
+        ...triageQueueApiQuery(context.triageQuery ?? DEFAULT_TRIAGE_QUEUE_QUERY),
+        page,
+        page_size: context.pageSize,
+      })
+      if (token !== attachToken) return null
+      if (!snapshot.value) return null
+      const rows = data.items.map(triageItemToExecutionQueueRow)
+      const next = mergeExecutionQueuePage(snapshot.value, page, rows, data.total)
+      applySnapshot(next)
+      return next
+    }
     const data = await api.tasks.executions(context.taskId, {
       ...executionQueueApiQuery(context.query),
       page,
@@ -138,17 +164,39 @@ export function useExecutionQueue() {
     return Boolean(snapshot.value && findExecutionQueuePlacement(snapshot.value, focusId))
   }
 
+  function isCompleteTriageSnapshot(snapshot: ExecutionQueueSnapshot): boolean {
+    if (snapshot.source !== 'triage') return true
+    const totalPages = executionQueuePageCount(snapshot)
+    for (const key of Object.keys(snapshot.pages)) {
+      const page = Number(key)
+      if (!Number.isFinite(page) || page > totalPages) continue
+      const expected =
+        page < totalPages
+          ? snapshot.pageSize
+          : Math.max(0, snapshot.total - (totalPages - 1) * snapshot.pageSize)
+      if ((snapshot.pages[key] ?? []).length !== expected) return false
+    }
+    return true
+  }
+
   async function attach(options: AttachExecutionQueueOptions): Promise<void> {
     attachToken += 1
     const token = attachToken
+    const source: ExecutionQueueSource = options.source === 'triage' ? 'triage' : 'executions'
     context = {
+      source,
       projectId: Math.max(0, Number(options.projectId || 0)),
       taskId: Number(options.taskId),
       taskCode: options.taskCode ?? '',
       pageSize: Math.max(1, Number(options.pageSize || 30)),
       query: options.query ?? { ...DEFAULT_EXECUTION_QUEUE_QUERY },
+      triageQuery:
+        source === 'triage'
+          ? { ...DEFAULT_TRIAGE_QUEUE_QUERY, ...(options.triageQuery ?? {}) }
+          : null,
+      triageView: source === 'triage' ? options.triageView ?? null : null,
     }
-    scope.value = options.scope === 'failed' ? 'failed' : 'all'
+    scope.value = source === 'triage' || options.scope !== 'failed' ? 'all' : 'failed'
     failedTotal.value = options.failedTotal ?? null
     failedTotalRequest = null
     unlocated.value = false
@@ -156,21 +204,36 @@ export function useExecutionQueue() {
     locating.value = true
     applySnapshot(null)
 
-    let cached = readExecutionQueueSnapshot(context.projectId, context.taskId, context.query)
+    let cached = readExecutionQueueSnapshot(
+      context.projectId,
+      context.taskId,
+      context.query,
+      context.source,
+      context.triageQuery,
+    )
     if (cached && cached.pageSize !== context.pageSize) cached = null
+    if (cached && context.source === 'triage' && !isCompleteTriageSnapshot(cached)) cached = null
     if (cached && !findExecutionQueuePlacement(cached, options.focusId)) cached = null
     if (cached) {
-      applySnapshot(setExecutionQueueFocus(cached, options.focusId))
+      const focused = setExecutionQueueFocus(cached, options.focusId)
+      applySnapshot(
+        options.source === 'triage'
+          ? { ...focused, triageView: options.triageView ?? focused.triageView }
+          : focused,
+      )
       locating.value = false
       bump()
       return
     }
 
     const empty = createExecutionQueueSnapshot({
+      source: context.source,
       projectId: context.projectId,
       taskId: context.taskId,
       taskCode: context.taskCode,
       query: context.query,
+      triageQuery: context.triageQuery,
+      triageView: context.triageView,
       page: Math.max(1, options.pageHint || 1),
       pageSize: context.pageSize,
       total: 0,
@@ -200,7 +263,7 @@ export function useExecutionQueue() {
   }
 
   async function ensureFailedTotal(): Promise<void> {
-    if (!context) return
+    if (!context || context.source === 'triage') return
     if (failedTotal.value !== null) return
     if (failedTotalRequest) {
       await failedTotalRequest
@@ -336,6 +399,11 @@ export function useExecutionQueue() {
   }
 
   async function activateScope(next: ExecutionQueueScope): Promise<number | null> {
+    if (context?.source === 'triage') {
+      scope.value = 'all'
+      bump()
+      return null
+    }
     scope.value = next
     if (next === 'failed') {
       if (!snapshot.value) return null
@@ -361,7 +429,7 @@ export function useExecutionQueue() {
   }
 
   async function ensureScopeTarget(): Promise<number | null> {
-    if (scope.value !== 'failed') return null
+    if (context?.source === 'triage' || scope.value !== 'failed') return null
     const currentSnapshot = snapshot.value
     if (!currentSnapshot) return null
     await ensureAllLoaded()
@@ -438,6 +506,15 @@ export function useExecutionQueue() {
   const allTotal = computed(() => snapshot.value?.total ?? 0)
 
   function backQuery(): Record<string, string> {
+    if (snapshot.value?.source === 'triage' && snapshot.value.triageQuery) {
+      return buildTriageProcessingQuery({
+        page: snapshot.value.focusPage,
+        pageSize: snapshot.value.pageSize,
+        view: snapshot.value.triageView ?? 'table',
+        query: snapshot.value.triageQuery,
+        focusId: snapshot.value.focusId,
+      })
+    }
     if (snapshot.value) {
       return buildExecutionQueueRouteQuery({
         taskId: snapshot.value.taskId,
@@ -449,6 +526,14 @@ export function useExecutionQueue() {
       })
     }
     if (context) {
+      if (context.source === 'triage') {
+        return buildTriageProcessingQuery({
+          page: 1,
+          pageSize: context.pageSize,
+          view: context.triageView ?? 'table',
+          query: context.triageQuery ?? DEFAULT_TRIAGE_QUEUE_QUERY,
+        })
+      }
       return buildExecutionQueueRouteQuery({
         taskId: context.taskId,
         page: 1,

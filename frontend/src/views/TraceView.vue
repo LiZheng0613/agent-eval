@@ -25,7 +25,9 @@ import { useWorkspaceStore } from '../stores/workspace'
 import { useExecutionQueue } from '../composables/useExecutionQueue'
 import {
   DEFAULT_EXECUTION_QUEUE_QUERY,
+  DEFAULT_TRIAGE_QUEUE_QUERY,
   buildExecutionQueueRouteQuery,
+  buildTriageQueueRouteQuery,
   parseExecutionQueueRoute,
 } from '../utils/executionQueue'
 import { canRefreshTelemetry, telemetryStatusLabel } from './components/case-trace/telemetry'
@@ -118,10 +120,11 @@ const headerModel = computed(() => headerAgentModel.value || headerJudgeModel.va
 const headerModelLabel = computed(() => (headerAgentModel.value ? '模型' : '裁判模型'))
 const headerSession = computed(() => detail.value?.turns[0]?.session_id ?? '')
 
-// 从用例详情 / 调试工作台进入时优先展示用例路径，否则按批量任务路径展示。
-const origin = computed<'task' | 'case' | 'workbench'>(() => {
+// 从任务视图 / 用例详情 / 调试工作台进入时优先展示对应来源，否则按批量任务路径展示。
+const origin = computed<'task' | 'processing' | 'case' | 'workbench'>(() => {
   if (route.query.from === 'workbench') return 'workbench'
   if (route.query.from === 'case') return 'case'
+  if (route.query.from === 'processing' || route.query.eq_source === 'triage') return 'processing'
   return 'task'
 })
 
@@ -132,21 +135,59 @@ const initialTab = computed(() => {
 })
 
 // ---------------------------------------------------------- 执行级翻看队列
-const queueEnabled = computed(() => origin.value === 'task')
+const queueEnabled = computed(() => origin.value === 'task' || origin.value === 'processing')
 const queueOpen = ref(false)
 const queueVisible = computed(
   () => queueEnabled.value && (queue.attached.value || queue.locating.value || queue.unlocated.value),
 )
 const navInfo = computed(() => queue.positionInfo.value)
+const queueSource = computed(() =>
+  origin.value === 'processing' || queue.snapshot.value?.source === 'triage'
+    ? 'triage'
+    : 'executions',
+)
+const queueButtonLabel = computed(() => (queueSource.value === 'triage' ? '任务队列' : '结果队列'))
+const queueBadge = computed(() =>
+  queueSource.value === 'triage'
+    ? queue.snapshot.value?.total ?? 0
+    : queue.failedTotal.value ?? '—',
+)
 
 let queueAttachStarted = false
 
 function buildTraceQueueQuery(execution: number): Record<string, string> {
+  const parsed = parseExecutionQueueRoute(route.query)
+  const snapshot = queue.snapshot.value
+  const source = snapshot?.source ?? parsed.source
   let context: Record<string, string>
-  if (queue.attached.value) {
-    context = queue.backQuery()
+  if (snapshot?.source === 'triage' && snapshot.triageQuery) {
+    context = buildTriageQueueRouteQuery({
+      taskId: snapshot.taskId,
+      page: snapshot.focusPage,
+      pageSize: snapshot.pageSize,
+      view: snapshot.triageView ?? 'table',
+      query: snapshot.triageQuery,
+      focusId: execution,
+    })
+  } else if (snapshot) {
+    context = buildExecutionQueueRouteQuery({
+      taskId: snapshot.taskId,
+      page: snapshot.focusPage,
+      pageSize: snapshot.pageSize,
+      scope: queue.scope.value,
+      focusId: execution,
+      query: snapshot.query,
+    })
+  } else if (source === 'triage') {
+    context = buildTriageQueueRouteQuery({
+      taskId: parsed.taskId ?? detail.value?.task_id ?? 0,
+      page: parsed.page,
+      pageSize: parsed.pageSize ?? 50,
+      view: parsed.triageView ?? 'table',
+      query: parsed.triageQuery ?? DEFAULT_TRIAGE_QUEUE_QUERY,
+      focusId: execution,
+    })
   } else {
-    const parsed = parseExecutionQueueRoute(route.query)
     context = buildExecutionQueueRouteQuery({
       taskId: parsed.taskId ?? detail.value?.task_id ?? 0,
       page: parsed.page,
@@ -158,7 +199,7 @@ function buildTraceQueueQuery(execution: number): Record<string, string> {
   }
   const next: Record<string, string> = {
     execution: String(execution),
-    from: 'task',
+    from: origin.value === 'processing' || source === 'triage' ? 'processing' : 'task',
     ...context,
   }
   // Trace 自身的页签状态保留；聊天检索 / 轮次抽屉属于单条执行，切换时清空。
@@ -257,15 +298,19 @@ async function retryQueueLocate(): Promise<void> {
   if (!executionId.value || !queueEnabled.value) return
   const taskId = detail.value?.task_id ?? Number(route.query.eq_task) ?? 0
   if (!taskId) return
+  const parsed = parseExecutionQueueRoute(route.query)
   queueAttachStarted = false
   await queue.attach({
+    source: parsed.source,
     projectId: workspace.currentProject?.id ?? 0,
     taskId,
     taskCode: relationTask.value?.code ?? '',
     focusId: executionId.value,
     pageHint: 1,
-    pageSize: 30,
+    pageSize: parsed.pageSize ?? (parsed.source === 'triage' ? 50 : 30),
     query: { ...DEFAULT_EXECUTION_QUEUE_QUERY },
+    triageQuery: parsed.triageQuery ?? DEFAULT_TRIAGE_QUEUE_QUERY,
+    triageView: parsed.triageView,
     scope: 'all',
     failedTotal: null,
   })
@@ -280,13 +325,16 @@ async function attachExecutionQueue(): Promise<void> {
   queueAttachStarted = true
   const parsed = parseExecutionQueueRoute(route.query)
   await queue.attach({
+    source: parsed.source,
     projectId: workspace.currentProject?.id ?? 0,
     taskId,
     taskCode: relationTask.value?.code ?? '',
     focusId: executionId.value,
     pageHint: parsed.page,
-    pageSize: parsed.pageSize ?? 30,
+    pageSize: parsed.pageSize ?? (parsed.source === 'triage' ? 50 : 30),
     query: parsed.query,
+    triageQuery: parsed.triageQuery,
+    triageView: parsed.triageView,
     scope: parsed.scope,
     failedTotal: null,
   })
@@ -312,8 +360,10 @@ async function attachExecutionQueue(): Promise<void> {
 function taskBackQuery(): Record<string, string> {
   if (queue.attached.value) return queue.backQuery()
   const fallback: Record<string, string> = {}
+  const processing = origin.value === 'processing'
   Object.entries(route.query).forEach(([key, value]) => {
-    if (typeof value === 'string' && (key.startsWith('eq_') || key === 'focus')) {
+    if (typeof value !== 'string') return
+    if (key === 'focus' || (processing ? key.startsWith('triage_') : key.startsWith('eq_'))) {
       fallback[key] = value
     }
   })
@@ -322,6 +372,7 @@ function taskBackQuery(): Record<string, string> {
 
 function taskDetailPath(taskId: number): string {
   const params = new URLSearchParams(taskBackQuery())
+  if (origin.value === 'processing') params.set('tab', 'processing')
   const suffix = params.toString()
   return `/tasks/${taskId}${suffix ? `?${suffix}` : ''}`
 }
@@ -377,6 +428,9 @@ function syncBreadcrumb(data: ExecutionDetail | null): void {
     if (origin.value === 'workbench') {
       trail.push({ label: '调试工作台', to: `/cases/${data.case_id}/debug` })
     }
+  } else if (data.task_id && origin.value === 'processing') {
+    trail.push({ label: '批量任务', to: '/tasks' })
+    trail.push({ label: '任务视图', to: taskDetailPath(data.task_id) })
   } else if (data.task_id) {
     trail.push({ label: '批量任务', to: '/tasks' })
     trail.push({ label: '任务详情', to: taskDetailPath(data.task_id) })
@@ -427,15 +481,27 @@ async function loadDetail(id: number, options: { silent?: boolean } = {}): Promi
 }
 
 function openTask(): void {
-  if (detail.value?.task_id) {
-    const navigation = {
-      name: 'task-detail',
-      params: { id: String(detail.value.task_id) },
-      query: queueEnabled.value ? taskBackQuery() : undefined,
-    }
-    if (queueEnabled.value) void router.replace(navigation)
-    else void router.push(navigation)
+  if (!detail.value?.task_id) return
+  if (origin.value === 'processing') {
+    openProcessing()
+    return
   }
+  const navigation = {
+    name: 'task-detail',
+    params: { id: String(detail.value.task_id) },
+    query: queueEnabled.value ? taskBackQuery() : undefined,
+  }
+  if (queueEnabled.value) void router.replace(navigation)
+  else void router.push(navigation)
+}
+
+function openProcessing(): void {
+  if (!detail.value?.task_id) return
+  void router.replace({
+    name: 'task-detail',
+    params: { id: String(detail.value.task_id) },
+    query: { ...taskBackQuery(), tab: 'processing' },
+  })
 }
 
 function openCase(): void {
@@ -459,6 +525,7 @@ function back(): void {
 const backLabel = computed(() => {
   if (origin.value === 'workbench') return '返回调试工作台'
   if (origin.value === 'case') return '返回用例详情'
+  if (origin.value === 'processing') return '返回任务视图'
   if (detail.value?.task_id) return '返回批量任务详情'
   if (detail.value?.case_id) return '返回用例详情'
   return '返回'
@@ -833,7 +900,7 @@ watch(executionActive, (active) => {
 watch(
   [() => detail.value?.task_id, executionId, origin],
   () => {
-    if (origin.value !== 'task') {
+    if (!queueEnabled.value) {
       queueOpen.value = false
       return
     }
@@ -926,9 +993,9 @@ onBeforeUnmount(() => {
               <path d="M4 7h16M4 12h10M4 17h13" />
               <path d="m16 10 3 2-3 2" />
             </svg>
-            结果队列
+            {{ queueButtonLabel }}
             <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-slate-100 px-1 text-[8.5px] font-semibold tabular-nums text-slate-600">
-              {{ queue.failedTotal.value ?? '—' }}
+              {{ queueBadge }}
             </span>
           </button>
         </div>
@@ -1104,6 +1171,8 @@ onBeforeUnmount(() => {
         :open="queueOpen"
         :rows="queue.drawerRows.value"
         :scope="queue.scope.value"
+        :source="queue.snapshot.value?.source ?? 'executions'"
+        :triage-query="queue.snapshot.value?.triageQuery ?? null"
         :current-id="queue.snapshot.value?.focusId ?? detail?.id ?? executionId"
         :all-total="queue.allTotal.value"
         :failed-total="queue.failedTotal.value"

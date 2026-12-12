@@ -13,7 +13,40 @@ export type ExecutionSort =
   | 'latency_desc'
   | 'latency_asc'
 
+export type ExecutionQueueSource = 'executions' | 'triage'
 export type ExecutionQueueScope = 'all' | 'failed'
+export type TriageQueueView = 'board' | 'table'
+export type TriageProcessingView = TriageQueueView | 'people' | 'clusters'
+export type TriageQueueScope = 'queue' | 'actionable'
+
+export interface TriageQueueQuery {
+  scope: TriageQueueScope
+  stage: string
+  assignee: string
+  issue_type: string
+  issue_type_unset: boolean
+  tag: string
+  tag_unset: boolean
+  priority: string
+  keyword: string
+  mine: boolean
+}
+
+export const DEFAULT_TRIAGE_QUEUE_QUERY: TriageQueueQuery = {
+  scope: 'queue',
+  stage: '',
+  assignee: '',
+  issue_type: '',
+  issue_type_unset: false,
+  tag: '',
+  tag_unset: false,
+  priority: '',
+  keyword: '',
+  mine: false,
+}
+
+const TRIAGE_STAGES = new Set(['UNASSIGNED', 'IN_PROGRESS', 'PENDING_VERIFY', 'DONE', 'IGNORED'])
+const TRIAGE_PRIORITIES = new Set(['P0', 'P1', 'P2'])
 
 export const EXECUTION_QUEUE_STATUS_FILTERS = [
   'PASS',
@@ -36,7 +69,7 @@ export const FAILED_EXECUTION_STATUSES = [
 
 const FAILED_STATUS_SET = new Set<string>(FAILED_EXECUTION_STATUSES)
 const SORT_VALUES = new Set<string>(['score_desc', 'score_asc', 'latency_desc', 'latency_asc'])
-const SNAPSHOT_VERSION = 1
+const SNAPSHOT_VERSION = 2
 const SNAPSHOT_TTL_MS = 12 * 60 * 60 * 1000
 const STORAGE_PREFIX = 'execNav:v1'
 
@@ -71,6 +104,10 @@ export interface ExecutionQueueRow {
   manual_issue_type: string | null
   manual_root_cause: string | null
   marked_at: string | null
+  /** 任务视图来源时携带的处理阶段 / 优先级 / 处理人。 */
+  triage_stage?: string | null
+  triage_priority?: string | null
+  triage_assignee?: string | null
 }
 
 /** CaseExecutionItem / ExecutionDetail 都能安全传给 toExecutionQueueRow。 */
@@ -95,14 +132,20 @@ export interface ExecutionQueueRowSource {
   manual_issue_type?: string | null
   manual_root_cause?: string | null
   marked_at?: string | null
+  triage_stage?: string | null
+  triage_priority?: string | null
+  triage_assignee?: string | null
 }
 
 export interface ExecutionQueueSnapshot {
-  version: 1
+  version: 2
+  source: ExecutionQueueSource
   projectId: number
   taskId: number
   taskCode: string
   query: ExecutionQueueQuery
+  triageQuery: TriageQueueQuery | null
+  triageView: TriageQueueView | null
   pageSize: number
   total: number
   /** page -> 按服务端顺序排列的行；key 使用字符串便于 JSON 往返。 */
@@ -115,12 +158,15 @@ export interface ExecutionQueueSnapshot {
 }
 
 export interface ExecutionQueueRouteState {
+  source: ExecutionQueueSource
   taskId: number | null
   page: number
   pageSize: number | null
   focusId: number | null
   scope: ExecutionQueueScope
   query: ExecutionQueueQuery
+  triageQuery: TriageQueueQuery | null
+  triageView: TriageQueueView | null
 }
 
 export interface ExecutionQueuePlacement {
@@ -222,16 +268,69 @@ export function normalizeExecutionQueueQuery(
   }
 }
 
+export function normalizeTriageQueueQuery(
+  input: Partial<TriageQueueQuery> = {},
+  raw?: Record<string, unknown>,
+): TriageQueueQuery {
+  const rawQuery = raw ?? {}
+  const scopeRaw = first(rawQuery.triage_scope) || input.scope || 'queue'
+  const stageRaw = first(rawQuery.triage_stage) || input.stage || ''
+  const priorityRaw = first(rawQuery.triage_priority) || input.priority || ''
+  return {
+    scope: scopeRaw === 'actionable' ? 'actionable' : 'queue',
+    stage: TRIAGE_STAGES.has(stageRaw) ? stageRaw : '',
+    assignee: (first(rawQuery.triage_assignee) || input.assignee || '').trim().slice(0, 100),
+    issue_type: (first(rawQuery.triage_issue_type) || input.issue_type || '').trim().slice(0, 50),
+    issue_type_unset:
+      rawQuery.triage_issue_type_unset !== undefined
+        ? ['1', 'true'].includes(first(rawQuery.triage_issue_type_unset).toLowerCase())
+        : Boolean(input.issue_type_unset),
+    tag: (first(rawQuery.triage_tag) || input.tag || '').trim().slice(0, 100),
+    tag_unset:
+      rawQuery.triage_tag_unset !== undefined
+        ? ['1', 'true'].includes(first(rawQuery.triage_tag_unset).toLowerCase())
+        : Boolean(input.tag_unset),
+    priority: TRIAGE_PRIORITIES.has(priorityRaw) ? priorityRaw : '',
+    keyword: (first(rawQuery.triage_keyword) || input.keyword || '').trim().slice(0, 200),
+    mine:
+      rawQuery.triage_mine !== undefined
+        ? ['1', 'true'].includes(first(rawQuery.triage_mine).toLowerCase())
+        : Boolean(input.mine),
+  }
+}
+
+export function triageQueueQuerySignature(query: TriageQueueQuery): string {
+  const normalized = normalizeTriageQueueQuery(query)
+  return JSON.stringify([
+    normalized.scope,
+    normalized.stage,
+    normalized.assignee,
+    normalized.issue_type,
+    normalized.issue_type_unset,
+    normalized.tag,
+    normalized.tag_unset,
+    normalized.priority,
+    normalized.keyword,
+    normalized.mine,
+  ])
+}
+
 export function parseExecutionQueueRoute(
   raw: Record<string, unknown>,
   defaults: ExecutionQueueQuery = DEFAULT_EXECUTION_QUEUE_QUERY,
 ): ExecutionQueueRouteState {
   const taskId = Number(first(raw.eq_task))
   const focusId = Number(first(raw.focus))
-  const pageSizeRaw = Number(first(raw.eq_size))
+  const pageSizeRaw = Number(first(raw.eq_size) || first(raw.triage_size))
+  const source: ExecutionQueueSource =
+    first(raw.eq_source) === 'triage' || first(raw.from) === 'processing'
+      ? 'triage'
+      : 'executions'
+  const viewRaw = first(raw.triage_view)
   return {
+    source,
     taskId: Number.isFinite(taskId) && taskId > 0 ? taskId : null,
-    page: positiveInt(raw.eq_page, 1),
+    page: positiveInt(first(raw.eq_page) || first(raw.triage_page), 1),
     pageSize:
       Number.isFinite(pageSizeRaw) && pageSizeRaw > 0 && pageSizeRaw <= 200
         ? Math.floor(pageSizeRaw)
@@ -239,6 +338,32 @@ export function parseExecutionQueueRoute(
     focusId: Number.isFinite(focusId) && focusId > 0 ? focusId : null,
     scope: first(raw.eq_scope) === 'failed' ? 'failed' : 'all',
     query: normalizeExecutionQueueQuery({}, defaults, raw),
+    triageQuery: source === 'triage' ? normalizeTriageQueueQuery({}, raw) : null,
+    triageView: viewRaw === 'board' || viewRaw === 'table' ? viewRaw : null,
+  }
+}
+
+export interface TriageProcessingRouteState {
+  view: TriageProcessingView
+  page: number
+  pageSize: number
+  focusId: number | null
+  query: TriageQueueQuery
+}
+
+/** 任务视图自身的 URL 上下文（不使用执行列表的 eq_* 分页）。 */
+export function parseTriageProcessingRoute(raw: Record<string, unknown>): TriageProcessingRouteState {
+  const viewRaw = first(raw.triage_view)
+  const view: TriageProcessingView =
+    viewRaw === 'table' || viewRaw === 'people' || viewRaw === 'clusters' ? viewRaw : 'board'
+  const pageSize = positiveInt(raw.triage_size, 50)
+  const focusId = Number(first(raw.focus))
+  return {
+    view,
+    page: positiveInt(raw.triage_page, 1),
+    pageSize: pageSize <= 200 ? pageSize : 50,
+    focusId: Number.isFinite(focusId) && focusId > 0 ? focusId : null,
+    query: normalizeTriageQueueQuery({}, raw),
   }
 }
 
@@ -273,6 +398,53 @@ export function buildExecutionQueueRouteQuery(
   return result
 }
 
+export interface BuildTriageQueueRouteInput {
+  taskId?: number | null
+  page: number
+  pageSize: number
+  view: TriageQueueView
+  query: TriageQueueQuery
+  focusId?: number | null
+}
+
+/** 任务视图返回上下文：只写 triage_* 与 focus，避免污染执行列表的 eq_*。 */
+export function buildTriageProcessingQuery(
+  input: Omit<BuildTriageQueueRouteInput, 'taskId' | 'view'> & { view: TriageProcessingView },
+): Record<string, string> {
+  const query = normalizeTriageQueueQuery(input.query)
+  const result: Record<string, string> = {
+    triage_view: input.view,
+    triage_page: String(Math.max(1, Math.floor(input.page || 1))),
+    triage_size: String(Math.max(1, Math.floor(input.pageSize || 50))),
+  }
+  if (input.focusId && input.focusId > 0) result.focus = String(input.focusId)
+  if (query.scope === 'actionable') result.triage_scope = 'actionable'
+  if (query.stage) result.triage_stage = query.stage
+  if (query.assignee) result.triage_assignee = query.assignee
+  if (query.issue_type) result.triage_issue_type = query.issue_type
+  if (query.issue_type_unset) result.triage_issue_type_unset = '1'
+  if (query.tag) result.triage_tag = query.tag
+  if (query.tag_unset) result.triage_tag_unset = '1'
+  if (query.priority) result.triage_priority = query.priority
+  if (query.keyword) result.triage_keyword = query.keyword
+  if (query.mine) result.triage_mine = '1'
+  return result
+}
+
+/** 从任务视图进入单笔详情时的完整队列上下文。 */
+export function buildTriageQueueRouteQuery(
+  input: BuildTriageQueueRouteInput,
+): Record<string, string> {
+  const result: Record<string, string> = {
+    eq_source: 'triage',
+    eq_page: String(Math.max(1, Math.floor(input.page || 1))),
+    eq_size: String(Math.max(1, Math.floor(input.pageSize || 50))),
+    ...buildTriageProcessingQuery(input),
+  }
+  if (input.taskId && input.taskId > 0) result.eq_task = String(input.taskId)
+  return result
+}
+
 export function executionQueueQuerySignature(query: ExecutionQueueQuery): string {
   const normalized = normalizeExecutionQueueQuery(query)
   return JSON.stringify([
@@ -295,12 +467,28 @@ function hashSignature(value: string): string {
   return (hash >>> 0).toString(36)
 }
 
+function executionQueueContextSignature(
+  source: ExecutionQueueSource,
+  query: ExecutionQueueQuery,
+  triageQuery: TriageQueueQuery | null,
+): string {
+  return [
+    source,
+    executionQueueQuerySignature(query),
+    triageQuery ? triageQueueQuerySignature(triageQuery) : '',
+  ].join('|')
+}
+
 export function executionQueueStorageKey(
   projectId: number,
   taskId: number,
   query: ExecutionQueueQuery,
+  source: ExecutionQueueSource = 'executions',
+  triageQuery: TriageQueueQuery | null = null,
 ): string {
-  return `${STORAGE_PREFIX}:${projectId}:${taskId}:${hashSignature(executionQueueQuerySignature(query))}`
+  return `${STORAGE_PREFIX}:${projectId}:${taskId}:${hashSignature(
+    executionQueueContextSignature(source, query, triageQuery),
+  )}`
 }
 
 export function executionQueueApiQuery(query: ExecutionQueueQuery): {
@@ -321,6 +509,33 @@ export function executionQueueApiQuery(query: ExecutionQueueQuery): {
     min_score: normalized.min_score ?? undefined,
     max_score: normalized.max_score ?? undefined,
     sort: normalized.sort ? (normalized.sort as Exclude<ExecutionSort, ''>) : undefined,
+  }
+}
+
+export function triageQueueApiQuery(query: TriageQueueQuery): {
+  scope: TriageQueueScope
+  stage: string | undefined
+  assignee: string | undefined
+  issue_type: string | undefined
+  issue_type_unset: boolean | undefined
+  tag: string | undefined
+  tag_unset: boolean | undefined
+  priority: string | undefined
+  keyword: string | undefined
+  mine: boolean
+} {
+  const normalized = normalizeTriageQueueQuery(query)
+  return {
+    scope: normalized.scope,
+    stage: normalized.stage || undefined,
+    assignee: normalized.assignee || undefined,
+    issue_type: normalized.issue_type || undefined,
+    issue_type_unset: normalized.issue_type_unset || undefined,
+    tag: normalized.tag || undefined,
+    tag_unset: normalized.tag_unset || undefined,
+    priority: normalized.priority || undefined,
+    keyword: normalized.keyword || undefined,
+    mine: normalized.mine,
   }
 }
 
@@ -346,14 +561,37 @@ export function toExecutionQueueRow(item: ExecutionQueueRowSource): ExecutionQue
     manual_issue_type: item.manual_issue_type ?? null,
     manual_root_cause: item.manual_root_cause ?? null,
     marked_at: item.marked_at ?? null,
+    triage_stage: item.triage_stage ?? null,
+    triage_priority: item.triage_priority ?? null,
+    triage_assignee: item.triage_assignee ?? null,
+  }
+}
+
+/** 任务视图条目 → 通用队列行，保留处理阶段 / 优先级 / 处理人。 */
+export function triageItemToExecutionQueueRow(item: {
+  execution: ExecutionQueueRowSource
+  triage?: {
+    stage?: string | null
+    priority?: string | null
+    assignee?: string | null
+  } | null
+}): ExecutionQueueRowSource {
+  return {
+    ...item.execution,
+    triage_stage: item.triage?.stage ?? null,
+    triage_priority: item.triage?.priority ?? null,
+    triage_assignee: item.triage?.assignee ?? null,
   }
 }
 
 export interface CreateExecutionQueueSnapshotInput {
+  source?: ExecutionQueueSource
   projectId: number
   taskId: number
   taskCode?: string
   query: ExecutionQueueQuery
+  triageQuery?: TriageQueueQuery | null
+  triageView?: TriageQueueView | null
   page: number
   pageSize: number
   total: number
@@ -367,20 +605,25 @@ export function createExecutionQueueSnapshot(
 ): ExecutionQueueSnapshot {
   const page = Math.max(1, Math.floor(input.page || 1))
   const pageSize = Math.max(1, Math.floor(input.pageSize || 30))
-  const rows = sortExecutionQueueRows(
-    input.rows.map(toExecutionQueueRow),
-    normalizeExecutionQueueQuery(input.query).sort,
-  )
+  const source: ExecutionQueueSource = input.source === 'triage' ? 'triage' : 'executions'
+  const triageQuery =
+    source === 'triage' ? normalizeTriageQueueQuery(input.triageQuery ?? {}) : null
+  const normalizedQuery = normalizeExecutionQueueQuery(input.query)
+  const mappedRows = input.rows.map(toExecutionQueueRow)
+  const rows = source === 'executions' ? sortExecutionQueueRows(mappedRows, normalizedQuery.sort) : mappedRows
   const focusIndex = Math.max(
     0,
     rows.findIndex((row) => row.id === input.focusId),
   )
   return {
     version: SNAPSHOT_VERSION,
+    source,
     projectId: Number(input.projectId || 0),
     taskId: Number(input.taskId),
     taskCode: input.taskCode ?? '',
-    query: normalizeExecutionQueueQuery(input.query),
+    query: normalizedQuery,
+    triageQuery,
+    triageView: source === 'triage' ? input.triageView ?? null : null,
     pageSize,
     total: Math.max(0, Number(input.total || 0)),
     // 空页不写入 pages，否则“按 URL 定位”会把空格子误判为已加载页而跳过。
@@ -400,10 +643,11 @@ export function mergeExecutionQueuePage(
   total?: number,
 ): ExecutionQueueSnapshot {
   const normalizedPage = Math.max(1, Math.floor(page || 1))
-  const nextRows = sortExecutionQueueRows(
-    rows.map(toExecutionQueueRow),
-    snapshot.query.sort,
-  )
+  const mappedRows = rows.map(toExecutionQueueRow)
+  const nextRows =
+    snapshot.source === 'executions'
+      ? sortExecutionQueueRows(mappedRows, snapshot.query.sort)
+      : mappedRows
   const pages = { ...snapshot.pages, [String(normalizedPage)]: nextRows }
   const nextTotal = total === undefined ? snapshot.total : Math.max(0, Number(total))
   const focusInPage = nextRows.findIndex((row) => row.id === snapshot.focusId)
@@ -434,9 +678,14 @@ export function replaceExecutionQueueRow(
   snapshot: ExecutionQueueSnapshot,
   row: ExecutionQueueRowSource,
 ): ExecutionQueueSnapshot {
-  const nextRow = toExecutionQueueRow(row)
-  const placement = findExecutionQueuePlacement(snapshot, nextRow.id)
+  const placement = findExecutionQueuePlacement(snapshot, Number(row.id))
   if (!placement) return snapshot
+  const nextRow = {
+    ...toExecutionQueueRow(row),
+    triage_stage: row.triage_stage ?? placement.row.triage_stage ?? null,
+    triage_priority: row.triage_priority ?? placement.row.triage_priority ?? null,
+    triage_assignee: row.triage_assignee ?? placement.row.triage_assignee ?? null,
+  }
   const rows = [...(snapshot.pages[String(placement.page)] ?? [])]
   rows.splice(placement.index, 1, nextRow)
   return {
@@ -474,6 +723,7 @@ export function scopedExecutionQueuePlacements(
   scope: ExecutionQueueScope,
 ): ExecutionQueuePlacement[] {
   const rows = loadedExecutionQueuePlacements(snapshot)
+  if (snapshot.source === 'triage') return rows
   return scope === 'failed' ? rows.filter((item) => isFailedExecution(item.row.status)) : rows
 }
 
@@ -546,7 +796,13 @@ export function saveExecutionQueueSnapshot(snapshot: ExecutionQueueSnapshot): vo
   if (typeof window === 'undefined' || !window.sessionStorage) return
   try {
     window.sessionStorage.setItem(
-      executionQueueStorageKey(snapshot.projectId, snapshot.taskId, snapshot.query),
+      executionQueueStorageKey(
+        snapshot.projectId,
+        snapshot.taskId,
+        snapshot.query,
+        snapshot.source,
+        snapshot.triageQuery,
+      ),
       JSON.stringify(snapshot),
     )
   } catch {
@@ -558,15 +814,27 @@ export function readExecutionQueueSnapshot(
   projectId: number,
   taskId: number,
   query: ExecutionQueueQuery,
+  source: ExecutionQueueSource = 'executions',
+  triageQuery: TriageQueueQuery | null = null,
 ): ExecutionQueueSnapshot | null {
   if (typeof window === 'undefined' || !window.sessionStorage) return null
   try {
-    const raw = window.sessionStorage.getItem(executionQueueStorageKey(projectId, taskId, query))
+    const raw = window.sessionStorage.getItem(
+      executionQueueStorageKey(projectId, taskId, query, source, triageQuery),
+    )
     if (!raw) return null
     const parsed = JSON.parse(raw) as ExecutionQueueSnapshot
     if (!parsed || parsed.version !== SNAPSHOT_VERSION) return null
     if (parsed.projectId !== projectId || parsed.taskId !== taskId) return null
+    const parsedSource: ExecutionQueueSource = parsed.source === 'triage' ? 'triage' : 'executions'
+    if (parsedSource !== source) return null
     if (executionQueueQuerySignature(parsed.query) !== executionQueueQuerySignature(query)) return null
+    if (
+      triageQueueQuerySignature(parsed.triageQuery ?? DEFAULT_TRIAGE_QUEUE_QUERY) !==
+      triageQueueQuerySignature(triageQuery ?? DEFAULT_TRIAGE_QUEUE_QUERY)
+    ) {
+      return null
+    }
     if (!parsed.capturedAt || Date.now() - parsed.capturedAt > SNAPSHOT_TTL_MS) return null
     if (!parsed.pages || typeof parsed.pages !== 'object') return null
     if (!Number.isFinite(parsed.pageSize) || parsed.pageSize <= 0) return null
@@ -580,10 +848,14 @@ export function clearExecutionQueueSnapshot(
   projectId: number,
   taskId: number,
   query: ExecutionQueueQuery,
+  source: ExecutionQueueSource = 'executions',
+  triageQuery: TriageQueueQuery | null = null,
 ): void {
   if (typeof window === 'undefined' || !window.sessionStorage) return
   try {
-    window.sessionStorage.removeItem(executionQueueStorageKey(projectId, taskId, query))
+    window.sessionStorage.removeItem(
+      executionQueueStorageKey(projectId, taskId, query, source, triageQuery),
+    )
   } catch {
     // ignore
   }

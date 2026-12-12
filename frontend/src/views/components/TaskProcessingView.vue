@@ -20,16 +20,28 @@ import PaginationBar from '../../components/PaginationBar.vue'
 import StatusPill from '../../components/StatusPill.vue'
 import { useAuthStore } from '../../stores/auth'
 import { useToastStore } from '../../stores/toast'
+import { useWorkspaceStore } from '../../stores/workspace'
 import { usePermissions } from '../../composables/usePermissions'
 import { useConfirm } from '../../composables/useConfirm'
 import { errorMessage } from '../../utils/errors'
 import { formatDateTime } from '../../utils/format'
+import {
+  DEFAULT_EXECUTION_QUEUE_QUERY,
+  buildTriageProcessingQuery,
+  buildTriageQueueRouteQuery,
+  createExecutionQueueSnapshot,
+  parseTriageProcessingRoute,
+  saveExecutionQueueSnapshot,
+  triageItemToExecutionQueueRow,
+} from '../../utils/executionQueue'
+import type { TriageQueueQuery, TriageQueueView } from '../../utils/executionQueue'
 
 const props = defineProps<{ task: BatchTask }>()
 const router = useRouter()
 const route = useRoute()
 const toast = useToastStore()
 const auth = useAuthStore()
+const workspace = useWorkspaceStore()
 const { canInProject } = usePermissions()
 const confirm = useConfirm()
 
@@ -45,20 +57,30 @@ const total = ref(0)
 const loading = ref(false)
 const clustersLoading = ref(false)
 
-const scope = ref<'queue' | 'actionable'>('queue')
-const view = ref<'board' | 'table' | 'people' | 'clusters'>('board')
-const stage = ref('')
-const assignee = ref('')
-const issueType = ref('')
-const clusterTag = ref('')
-const clusterTagUnset = ref(false)
-const clusterIssueUnset = ref(false)
-const priority = ref('')
-const keyword = ref('')
-const mine = ref(false)
-const page = ref(1)
-const pageSize = ref(50)
+const INITIAL_TRIAGE_ROUTE = parseTriageProcessingRoute(route.query)
 const pageSizeOptions = [20, 50, 100, 200]
+const scope = ref<'queue' | 'actionable'>(INITIAL_TRIAGE_ROUTE.query.scope)
+const view = ref<'board' | 'table' | 'people' | 'clusters'>(
+  INITIAL_TRIAGE_ROUTE.view,
+)
+const stage = ref(INITIAL_TRIAGE_ROUTE.query.stage)
+const assignee = ref(INITIAL_TRIAGE_ROUTE.query.assignee)
+const issueType = ref(INITIAL_TRIAGE_ROUTE.query.issue_type)
+const clusterTag = ref(INITIAL_TRIAGE_ROUTE.query.tag)
+const clusterTagUnset = ref(INITIAL_TRIAGE_ROUTE.query.tag_unset)
+const clusterIssueUnset = ref(INITIAL_TRIAGE_ROUTE.query.issue_type_unset)
+const priority = ref(INITIAL_TRIAGE_ROUTE.query.priority)
+const keyword = ref(INITIAL_TRIAGE_ROUTE.query.keyword)
+const mine = ref(INITIAL_TRIAGE_ROUTE.query.mine)
+const page = ref(INITIAL_TRIAGE_ROUTE.page)
+const pageSize = ref(
+  pageSizeOptions.includes(INITIAL_TRIAGE_ROUTE.pageSize)
+    ? INITIAL_TRIAGE_ROUTE.pageSize
+    : 50,
+)
+const focusExecutionId = ref<number | null>(INITIAL_TRIAGE_ROUTE.focusId)
+let focusScrollPending = Boolean(INITIAL_TRIAGE_ROUTE.focusId)
+let focusFallbackAttempted = false
 
 const selected = ref<Set<number>>(new Set())
 const drawerItem = ref<TriageItem | null>(null)
@@ -128,6 +150,20 @@ const teamAssignees = computed(() => assignees.value.filter((item) => item.total
 const unassigned = computed(() => summary.value?.unassigned ?? 0)
 const selectedCount = computed(() => selected.value.size)
 const boardLimit = 20
+const boardPages = ref<Record<string, number>>({})
+const boardLoading = ref<Record<string, boolean>>({})
+// 滚动中的列：滚动条只在悬停或滚动期间浮现，平时保持隐形
+const scrollingBoard = ref<TriageStage | null>(null)
+let boardScrollTimer: ReturnType<typeof setTimeout> | null = null
+
+function markBoardScrolling(stageKey: TriageStage): void {
+  scrollingBoard.value = stageKey
+  if (boardScrollTimer) clearTimeout(boardScrollTimer)
+  boardScrollTimer = setTimeout(() => {
+    scrollingBoard.value = null
+    boardScrollTimer = null
+  }, 800)
+}
 const selectableItems = computed(() =>
   items.value.filter((item) => !['DONE', 'IGNORED'].includes(item.triage.stage)),
 )
@@ -196,11 +232,108 @@ async function loadAssignees(): Promise<void> {
   }
 }
 
-async function loadItems(): Promise<void> {
-  if (!props.task.id) return
-  const seq = ++requestSeq
-  loading.value = true
-  const baseQuery = {
+function currentTriageQuery(): TriageQueueQuery {
+  return {
+    scope: scope.value,
+    stage: stage.value,
+    assignee: assignee.value,
+    issue_type: issueType.value,
+    issue_type_unset: clusterIssueUnset.value,
+    tag: clusterTag.value,
+    tag_unset: clusterTagUnset.value,
+    priority: priority.value,
+    keyword: keyword.value.trim(),
+    mine: mine.value,
+  }
+}
+
+function clearFocusedExecution(): void {
+  focusExecutionId.value = null
+  focusScrollPending = false
+  focusFallbackAttempted = false
+}
+
+function applyTriageRoute(): void {
+  const parsed = parseTriageProcessingRoute(route.query)
+  scope.value = parsed.query.scope
+  view.value = parsed.view
+  stage.value = parsed.query.stage
+  assignee.value = parsed.query.assignee
+  issueType.value = parsed.query.issue_type
+  clusterIssueUnset.value = parsed.query.issue_type_unset
+  clusterTag.value = parsed.query.tag
+  clusterTagUnset.value = parsed.query.tag_unset
+  priority.value = parsed.query.priority
+  keyword.value = parsed.query.keyword
+  mine.value = parsed.query.mine
+  page.value = parsed.page
+  pageSize.value = pageSizeOptions.includes(parsed.pageSize) ? parsed.pageSize : 50
+  focusExecutionId.value = parsed.focusId
+  focusScrollPending = Boolean(parsed.focusId)
+  focusFallbackAttempted = false
+}
+
+async function syncTriageRoute(focusId: number | null = null): Promise<void> {
+  const next: Record<string, string> = {}
+  Object.entries(route.query).forEach(([key, value]) => {
+    if (key.startsWith('triage_') || key === 'focus') return
+    if (typeof value === 'string') next[key] = value
+  })
+  Object.assign(
+    next,
+    buildTriageProcessingQuery({
+      page: page.value,
+      pageSize: pageSize.value,
+      view: view.value,
+      query: currentTriageQuery(),
+      focusId,
+    }),
+  )
+  const currentKeys = Object.keys(route.query)
+  const same =
+    Object.keys(next).length === currentKeys.length &&
+    currentKeys.every((key) => route.query[key] === next[key])
+  if (same) return
+  await router.replace({ query: next }).catch(() => undefined)
+}
+
+async function scrollToFocusedExecution(): Promise<void> {
+  if (!focusExecutionId.value || !focusScrollPending) return
+  await nextTick()
+  const target = document.querySelector<HTMLElement>(
+    `#task-processing-panel [data-execution-id="${focusExecutionId.value}"]`,
+  )
+  if (target) {
+    focusScrollPending = false
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    return
+  }
+  // 看板每列只渲染前 20 张，目标可能不在当前预览区；回退到台账定位。
+  if (view.value === 'board' && !focusFallbackAttempted) {
+    focusFallbackAttempted = true
+    view.value = 'table'
+    focusScrollPending = true
+    resetSelection()
+    void syncTriageRoute(focusExecutionId.value)
+    await loadItems()
+    return
+  }
+  focusScrollPending = false
+  toast.info('当前用例已不在任务视图的当前筛选结果中')
+}
+
+function triageBaseQuery(): {
+  scope: 'queue' | 'actionable'
+  assignee: string | undefined
+  issue_type: string | undefined
+  issue_type_unset: boolean | undefined
+  tag: string | undefined
+  tag_unset: boolean | undefined
+  priority: string | undefined
+  keyword: string | undefined
+  mine: boolean
+} {
+  return {
     scope: scope.value,
     assignee: assignee.value || undefined,
     issue_type: issueType.value || undefined,
@@ -211,6 +344,52 @@ async function loadItems(): Promise<void> {
     keyword: keyword.value.trim() || undefined,
     mine: mine.value,
   }
+}
+
+function boardHasMore(stageKey: TriageStage): boolean {
+  return (boardTotals.value[stageKey] ?? 0) > itemsForStage(stageKey).length
+}
+
+async function loadMoreBoard(stageKey: TriageStage): Promise<void> {
+  if (view.value !== 'board' || boardLoading.value[stageKey] || !props.task.id) return
+  if (!boardHasMore(stageKey)) return
+  const seq = requestSeq
+  boardLoading.value = { ...boardLoading.value, [stageKey]: true }
+  const page = (boardPages.value[stageKey] ?? 1) + 1
+  try {
+    const result = await api.tasks.triageItems(props.task.id, {
+      ...triageBaseQuery(),
+      stage: stageKey,
+      page,
+      page_size: boardLimit,
+    })
+    if (seq !== requestSeq || view.value !== 'board') return
+    const known = new Set(items.value.map((item) => item.execution.id))
+    const next = result.items.filter((item) => !known.has(item.execution.id))
+    items.value = [...items.value, ...next]
+    boardPages.value = { ...boardPages.value, [stageKey]: page }
+    boardTotals.value = { ...boardTotals.value, [stageKey]: result.total }
+    total.value = Object.values(boardTotals.value).reduce((sum, count) => sum + count, 0)
+  } catch (exc) {
+    if (seq === requestSeq) toast.error(errorMessage(exc))
+  } finally {
+    boardLoading.value = { ...boardLoading.value, [stageKey]: false }
+  }
+}
+
+function onBoardScroll(stageKey: TriageStage, event: Event): void {
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement)) return
+  markBoardScrolling(stageKey)
+  if (target.scrollTop + target.clientHeight < target.scrollHeight - 120) return
+  void loadMoreBoard(stageKey)
+}
+
+async function loadItems(): Promise<void> {
+  if (!props.task.id) return
+  const seq = ++requestSeq
+  loading.value = true
+  const baseQuery = triageBaseQuery()
   try {
     if (view.value === 'board') {
       const stages = visibleBoardStages.value
@@ -226,11 +405,15 @@ async function loadItems(): Promise<void> {
       )
       if (seq !== requestSeq) return
       const totals: Record<string, number> = {}
+      const pages: Record<string, number> = {}
       items.value = results.flatMap((result, index) => {
         totals[stages[index]] = result.total
+        pages[stages[index]] = 1
         return result.items
       })
       boardTotals.value = totals
+      boardPages.value = pages
+      boardLoading.value = {}
       total.value = results.reduce((sum, result) => sum + result.total, 0)
       return
     }
@@ -246,7 +429,10 @@ async function loadItems(): Promise<void> {
   } catch (exc) {
     if (seq === requestSeq) toast.error(errorMessage(exc))
   } finally {
-    if (seq === requestSeq) loading.value = false
+    if (seq === requestSeq) {
+      loading.value = false
+      void scrollToFocusedExecution()
+    }
   }
 }
 
@@ -276,8 +462,10 @@ async function reloadAll(): Promise<void> {
 }
 
 function applyFilters(): void {
+  clearFocusedExecution()
   page.value = 1
   resetSelection()
+  void syncTriageRoute()
   if (view.value === 'clusters') void loadClusters()
   else void loadItems()
 }
@@ -285,10 +473,12 @@ function applyFilters(): void {
 function changeView(next: 'board' | 'table' | 'people' | 'clusters'): void {
   if (view.value === next) return
   view.value = next
+  clearFocusedExecution()
   resetSelection()
+  page.value = 1
+  void syncTriageRoute()
   if (next === 'clusters') void loadClusters()
   else if (next !== 'people') {
-    page.value = 1
     void loadItems()
   }
 }
@@ -296,8 +486,10 @@ function changeView(next: 'board' | 'table' | 'people' | 'clusters'): void {
 function changeScope(next: 'queue' | 'actionable'): void {
   scope.value = next
   stage.value = ''
+  clearFocusedExecution()
   page.value = 1
   resetSelection()
+  void syncTriageRoute()
   if (view.value === 'clusters') void loadClusters()
   else void loadItems()
 }
@@ -312,8 +504,10 @@ function resetFilters(): void {
   priority.value = ''
   keyword.value = ''
   mine.value = false
+  clearFocusedExecution()
   page.value = 1
   resetSelection()
+  void syncTriageRoute()
   if (view.value === 'clusters') void loadClusters()
   else void loadItems()
 }
@@ -330,15 +524,19 @@ function onKeywordInput(): void {
 }
 
 function goPage(next: number): void {
+  clearFocusedExecution()
   page.value = next
   resetSelection()
+  void syncTriageRoute()
   void loadItems()
 }
 
 function changePageSize(size: number): void {
   pageSize.value = size
+  clearFocusedExecution()
   page.value = 1
   resetSelection()
+  void syncTriageRoute()
   void loadItems()
 }
 
@@ -618,7 +816,7 @@ async function bulkAction(action: 'progress' | 'verify' | 'skip'): Promise<void>
   if (action === 'skip') {
     const ok = await confirm({
       title: '批量标记无需处理',
-      message: `确认将 ${selectedCount.value} 条用例移出处理队列？`,
+      message: `确认将 ${selectedCount.value} 条用例移出任务队列？`,
       detail: '标记后仍可在台账中重新打开。',
       tone: 'warning',
       confirmText: '确认标记',
@@ -649,9 +847,11 @@ function filterByAssignee(username: string): void {
   assignee.value = username
   mine.value = false
   scope.value = 'actionable'
+  clearFocusedExecution()
   page.value = 1
   resetSelection()
   view.value = 'table'
+  void syncTriageRoute()
   void loadItems()
 }
 
@@ -672,16 +872,77 @@ function openCluster(cluster: TriageCluster): void {
   mine.value = false
   stage.value = ''
   scope.value = 'actionable'
+  clearFocusedExecution()
   page.value = 1
   resetSelection()
   view.value = 'table'
+  void syncTriageRoute()
   void loadItems()
 }
 
-function openTrace(item: TriageItem): void {
+function queueShape(): {
+  view: TriageQueueView
+  page: number
+  pageSize: number
+  rows: TriageItem[]
+} {
+  const queueView: TriageQueueView = view.value === 'table' ? 'table' : 'board'
+  const queuePage = queueView === 'table' ? page.value : 1
+  const queueSize = pageSize.value
+  return {
+    view: queueView,
+    page: queuePage,
+    pageSize: queueSize,
+    rows: items.value.slice(0, queueSize),
+  }
+}
+
+function captureTriageQueue(item: TriageItem): {
+  view: TriageQueueView
+  page: number
+  pageSize: number
+} {
+  const shape = queueShape()
+  const snapshot = createExecutionQueueSnapshot({
+    source: 'triage',
+    projectId: workspace.currentProject?.id ?? 0,
+    taskId: props.task.id,
+    taskCode: props.task.code,
+    query: { ...DEFAULT_EXECUTION_QUEUE_QUERY },
+    triageQuery: currentTriageQuery(),
+    triageView: shape.view,
+    page: shape.page,
+    pageSize: shape.pageSize,
+    total: total.value,
+    rows: shape.rows.map(triageItemToExecutionQueueRow),
+    focusId: item.execution.id,
+  })
+  // 看板每列只加载前 20 张；若总共还有更多数据，快照不是完整页，交给 Trace 端重新按页加载。
+  if (shape.view === 'table' || shape.rows.length >= total.value) {
+    saveExecutionQueueSnapshot(snapshot)
+  }
+  return shape
+}
+
+async function openTrace(item: TriageItem): Promise<void> {
+  const shape = captureTriageQueue(item)
+  await syncTriageRoute(item.execution.id)
+  const queueQuery = buildTriageQueueRouteQuery({
+    taskId: props.task.id,
+    page: shape.page,
+    pageSize: shape.pageSize,
+    view: shape.view,
+    query: currentTriageQuery(),
+    focusId: item.execution.id,
+  })
   void router.push({
     name: 'trace',
     params: { projectCode: route.params.projectCode, id: item.execution.id },
+    query: {
+      execution: String(item.execution.id),
+      from: 'processing',
+      ...queueQuery,
+    },
   })
 }
 
@@ -724,7 +985,7 @@ function formatScore(value: number | null): string {
 watch(
   () => props.task.id,
   () => {
-    page.value = 1
+    applyTriageRoute()
     resetSelection()
     void reloadAll()
   },
@@ -733,6 +994,7 @@ watch(
 
 onBeforeUnmount(() => {
   if (keywordTimer) window.clearTimeout(keywordTimer)
+  if (boardScrollTimer) clearTimeout(boardScrollTimer)
   window.removeEventListener('keydown', handleKeydown)
   requestSeq += 1
 })
@@ -757,12 +1019,9 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div>
           <div class="flex flex-wrap items-center gap-2">
-            <h2 class="panel-title">处理视图</h2>
+            <h2 class="panel-title">任务视图</h2>
             <span class="tag border-indigo-200 bg-indigo-50 text-indigo-700">
               {{ summary?.total ?? 0 }} 条需处理
-            </span>
-            <span v-if="summary" class="text-[11px] text-slate-500">
-              闭环率 {{ Math.round(summary.closure_rate * 100) }}%
             </span>
           </div>
           <p class="mt-1 text-xs text-slate-600">
@@ -777,7 +1036,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
         </div>
       </header>
 
-      <div class="grid grid-cols-2 gap-3 px-5 py-4 xl:grid-cols-4">
+      <div class="grid grid-cols-2 gap-3 px-5 py-4 md:grid-cols-3 xl:grid-cols-5">
         <MetricCard
           label="需处理"
           :value="summary?.total ?? 0"
@@ -802,17 +1061,26 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
           :hint="`超期 ${summary?.overdue ?? 0} 条`"
           accent="emerald"
         />
+        <div class="col-span-2 xl:col-span-1">
+          <MetricCard
+            class="h-full"
+            label="闭环率"
+            :value="`${Math.round((summary?.closure_rate ?? 0) * 100)}%`"
+            :hint="`占 ${summary?.total ?? 0} 条需处理`"
+            accent="sky"
+          />
+        </div>
       </div>
 
-      <div class="border-t border-line-soft px-5 py-3">
+      <div class="border-t border-line-soft px-5 py-2.5">
         <div class="flex items-center gap-3">
-          <div class="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
+          <div class="h-1 flex-1 overflow-hidden rounded-full bg-slate-100/80">
             <div
-              class="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
+              class="h-full rounded-full bg-emerald-400/75 transition-[width] duration-500 ease-out"
               :style="{ width: `${Math.round((summary?.closure_rate ?? 0) * 100)}%` }"
             />
           </div>
-          <span class="text-[11px] tabular-nums text-slate-500">
+          <span class="text-[10px] tabular-nums text-slate-400">
             {{ summary?.closed ?? 0 }} / {{ summary?.total ?? 0 }} 已闭环
           </span>
         </div>
@@ -871,21 +1139,28 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
       正在加载处理数据…
     </div>
 
-    <div v-else-if="view === 'board'" class="grid gap-3 md:grid-cols-2" :class="visibleBoardStages.length >= 5 ? 'xl:grid-cols-5' : visibleBoardStages.length === 4 ? 'xl:grid-cols-4' : 'xl:grid-cols-3'">
-      <section v-for="column in visibleBoardStages" :key="column" class="card flex min-h-[360px] flex-col overflow-hidden" :data-stage="column">
+    <div v-else-if="view === 'board'" class="grid gap-3 md:grid-cols-2 h-[calc(100vh-320px)] min-h-[380px]" :class="visibleBoardStages.length >= 5 ? 'xl:grid-cols-5' : visibleBoardStages.length === 4 ? 'xl:grid-cols-4' : 'xl:grid-cols-3'">
+      <section v-for="column in visibleBoardStages" :key="column" class="card flex min-h-0 flex-col overflow-hidden" :data-stage="column">
         <header class="flex items-center gap-2 border-b border-line-soft px-3 py-2.5">
           <span class="h-2 w-2 rounded-full" :class="stageMeta[column].dot" />
           <b class="text-xs text-slate-700">{{ stageMeta[column].label }}</b>
           <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-500">{{ boardTotals[column] ?? 0 }}</span>
           <button v-if="column === 'UNASSIGNED' && unassigned && canTriage" class="ml-auto text-[10px] text-brand" @click="openAssignUnassigned">分配</button>
         </header>
-        <div class="flex-1 space-y-2 overflow-y-auto p-2" :data-board-drop="column" @dragover.prevent @drop="onDropStage(column, $event)">
+        <div
+          class="board-scroll flex-1 space-y-2 overflow-y-auto p-2"
+          :class="{ 'is-scrolling': scrollingBoard === column }"
+          :data-board-drop="column"
+          @dragover.prevent
+          @drop="onDropStage(column, $event)"
+          @scroll="onBoardScroll(column, $event)"
+        >
           <article
-            v-for="item in itemsForStage(column).slice(0, boardLimit)"
+            v-for="item in itemsForStage(column)"
             :key="item.execution.id"
             :data-execution-id="item.execution.id"
             class="cursor-pointer rounded-tile border border-line bg-white p-3 shadow-sm transition hover:-translate-y-px hover:border-slate-300"
-            :class="{ 'border-l-2 border-l-rose-300': isOverdue(item) }"
+            :class="{ 'border-l-2 border-l-rose-300': isOverdue(item), 'ring-2 ring-brand/25': focusExecutionId === item.execution.id }"
             :draggable="canTriage"
             @dragstart="onDragStart(item, $event)"
             @click="openDrawer(item)"
@@ -931,14 +1206,28 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
             </div>
           </article>
           <div v-if="!itemsForStage(column).length" class="py-10 text-center text-[11px] text-slate-500">当前没有用例</div>
-          <button
-            v-if="(boardTotals[column] ?? 0) > itemsForStage(column).length"
-            class="w-full rounded-lg border border-dashed border-line px-2 py-2 text-[10px] text-slate-500 hover:border-brand-edge hover:text-brand"
-            @click="scope = 'actionable'; stage = column; view = 'table'; page = 1; loadItems()"
+          <div
+            v-if="boardLoading[column]"
+            class="flex w-full items-center justify-center gap-2 py-3 text-[10px] text-slate-400"
+            role="status"
+            aria-live="polite"
           >
-            还有 {{ (boardTotals[column] ?? 0) - itemsForStage(column).length }} 条 · 在台账中查看
-          </button>
+            <span class="h-3 w-3 animate-spin rounded-full border-2 border-brand-edge border-t-brand" />
+            正在加载更多…
+          </div>
         </div>
+        <button
+          v-if="boardHasMore(column)"
+          type="button"
+          class="flex shrink-0 items-center justify-center gap-1 border-t border-line-soft py-1.5 text-[10px] text-slate-400 transition hover:bg-slate-50 hover:text-brand disabled:cursor-default disabled:hover:bg-transparent"
+          :disabled="boardLoading[column]"
+          @click="loadMoreBoard(column)"
+        >
+          <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path d="M10 14.5a1 1 0 0 1-.7-.3l-4.5-4.5a1 1 0 0 1 1.4-1.4L10 12.08l3.8-3.78a1 1 0 1 1 1.4 1.4l-4.5 4.5a1 1 0 0 1-.7.3Z" />
+          </svg>
+          {{ itemsForStage(column).length }} / {{ boardTotals[column] ?? 0 }}
+        </button>
       </section>
     </div>
 
@@ -957,7 +1246,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
                 />
               </th>
               <th class="th">用例</th>
-              <th class="th">执行结果</th>
+              <th class="th">得分</th>
               <th class="th">处理阶段</th>
               <th class="th">问题归属</th>
               <th class="th">处理人</th>
@@ -967,7 +1256,7 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in items" :key="item.execution.id" class="cursor-pointer" @click="openDrawer(item)">
+            <tr v-for="item in items" :key="item.execution.id" class="cursor-pointer" :data-execution-id="item.execution.id" :class="{ 'bg-brand-soft/60': focusExecutionId === item.execution.id }" @click="openDrawer(item)">
               <td class="td" @click.stop>
                 <input
                   v-if="!['DONE', 'IGNORED'].includes(item.triage.stage)"
@@ -989,11 +1278,8 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
                   </span>
                 </div>
               </td>
-              <td class="td">
-                <div class="flex items-center gap-1.5">
-                  <StatusPill :status="item.execution.status" size="sm" />
-                  <span class="text-[10px] tabular-nums text-slate-500">{{ formatScore(item.execution.total_score) }}</span>
-                </div>
+              <td class="td whitespace-nowrap">
+                <span class="text-xs font-semibold tabular-nums text-slate-700">{{ formatScore(item.execution.total_score) }}</span>
               </td>
               <td class="td">
                 <span class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]" :class="stageClass(item.triage.stage)">
@@ -1048,8 +1334,26 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
               <p class="text-[9px] text-slate-500">在办</p>
             </div>
           </div>
-          <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-100">
-            <div class="h-full rounded-full bg-indigo-500" :style="{ width: `${item.total ? Math.round((item.done / item.total) * 100) : 0}%` }" />
+          <div class="mt-3 flex items-center gap-2">
+            <div
+              class="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100"
+              role="progressbar"
+              :aria-valuenow="item.total ? Math.round((item.done / item.total) * 100) : 0"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              :aria-label="`${item.display_name} 闭环率`"
+            >
+              <div
+                class="h-full rounded-full bg-indigo-500 transition-[width] duration-500"
+                :style="{ width: `${item.total ? Math.round((item.done / item.total) * 100) : 0}%` }"
+              />
+            </div>
+            <span class="shrink-0 text-[10px] text-slate-500">
+              闭环 <b
+                class="text-[11px] font-semibold tabular-nums"
+                :class="item.total && item.done >= item.total ? 'text-emerald-600' : 'text-slate-700'"
+              >{{ item.total ? Math.round((item.done / item.total) * 100) : 0 }}%</b>
+            </span>
           </div>
           <div class="mt-2 flex flex-wrap gap-1 text-[9px]">
             <span class="tag border-amber-200 bg-amber-50 text-amber-700">处理中 {{ item.in_progress }}</span>

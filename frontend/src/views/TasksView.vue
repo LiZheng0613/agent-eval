@@ -906,7 +906,7 @@ onBeforeUnmount(() => {
               </td>
               <td class="td">
                 <span
-                  class="inline-flex rounded-full border px-2 py-0.5 text-[10px]"
+                  class="inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px]"
                   :class="
                     !isPlanTask(item)
                       ? 'border-slate-200 bg-slate-50 text-slate-600'

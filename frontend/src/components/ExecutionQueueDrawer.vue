@@ -9,7 +9,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useBackdropDismiss } from '../composables/useBackdropDismiss'
 import { isConfirmOpen } from '../composables/useConfirm'
-import type { ExecutionQueueRow } from '../utils/executionQueue'
+import type { ExecutionQueueRow, TriageQueueQuery } from '../utils/executionQueue'
 import { statusLabel } from '../utils/format'
 import StatusPill from './StatusPill.vue'
 
@@ -24,10 +24,14 @@ const props = withDefaults(
     loadedPages: number
     pageCount: number
     loadingMore?: boolean
+    source?: 'executions' | 'triage'
+    triageQuery?: TriageQueueQuery | null
   }>(),
   {
     failedTotal: null,
     loadingMore: false,
+    source: 'executions',
+    triageQuery: null,
   },
 )
 
@@ -59,6 +63,60 @@ const visibleRows = computed(() => {
 })
 
 const allLoaded = computed(() => props.loadedPages >= props.pageCount)
+const isTriage = computed(() => props.source === 'triage')
+
+const TRIAGE_STAGE_LABELS: Record<string, string> = {
+  UNASSIGNED: '待分派',
+  IN_PROGRESS: '处理中',
+  PENDING_VERIFY: '待复核',
+  DONE: '已关闭',
+  IGNORED: '无需处理',
+}
+
+const triageFilterChips = computed<Array<{ label: string; tone: string }>>(() => {
+  const query = props.triageQuery
+  if (!query) return []
+  const chips: Array<{ label: string; tone: string }> = []
+  chips.push({
+    label: query.scope === 'actionable' ? '全部处理记录' : '未关闭任务队列',
+    tone: 'border-brand-edge bg-brand-soft text-brand-deep',
+  })
+  if (query.stage) {
+    chips.push({
+      label: TRIAGE_STAGE_LABELS[query.stage] ?? query.stage,
+      tone: 'border-sky-200 bg-sky-50 text-sky-700',
+    })
+  }
+  if (query.priority) {
+    chips.push({
+      label: `优先级 ${query.priority}`,
+      tone: 'border-amber-200 bg-amber-50 text-amber-700',
+    })
+  }
+  if (query.assignee) {
+    chips.push({
+      label: `处理人 ${query.assignee}`,
+      tone: 'border-slate-200 bg-slate-50 text-slate-600',
+    })
+  } else if (query.mine) {
+    chips.push({ label: '只看我的', tone: 'border-slate-200 bg-slate-50 text-slate-600' })
+  }
+  if (query.issue_type) {
+    chips.push({
+      label: `归属 ${query.issue_type}`,
+      tone: 'border-slate-200 bg-slate-50 text-slate-600',
+    })
+  } else if (query.issue_type_unset) {
+    chips.push({ label: '归属未填', tone: 'border-slate-200 bg-slate-50 text-slate-600' })
+  }
+  if (query.tag) {
+    chips.push({ label: `#${query.tag}`, tone: 'border-slate-200 bg-slate-50 text-slate-600' })
+  }
+  if (query.keyword) {
+    chips.push({ label: `搜索 ${query.keyword}`, tone: 'border-slate-200 bg-slate-50 text-slate-600' })
+  }
+  return chips
+})
 
 function isCurrent(row: ExecutionQueueRow): boolean {
   return row.id === props.currentId
@@ -202,16 +260,18 @@ onBeforeUnmount(() => {
           tabindex="-1"
           role="dialog"
           aria-modal="true"
-          aria-label="本批次结果队列"
+          :aria-label="isTriage ? '任务队列' : '本批次结果队列'"
           class="exec-queue-panel absolute right-0 top-0 flex h-full w-full max-w-[430px] flex-col overflow-hidden rounded-l-tile border-l border-line bg-canvas shadow-tile-lift outline-none"
           @keydown="onPanelKeydown"
         >
           <header class="flex-none border-b border-line bg-white px-5 pb-4 pt-4">
             <div class="flex items-start justify-between gap-3">
               <div class="min-w-0">
-                <p class="exec-queue-eyebrow">Execution queue</p>
-                <h2 class="mt-1 text-lg font-semibold tracking-[-0.02em] text-ink">本批次结果</h2>
-                <p class="mt-1 text-xs text-slate-500">按进入详情时的筛选与顺序 · 队列已冻结</p>
+                <p class="exec-queue-eyebrow">{{ isTriage ? 'Triage queue' : 'Execution queue' }}</p>
+                <h2 class="mt-1 text-lg font-semibold tracking-[-0.02em] text-ink">{{ isTriage ? '任务队列' : '本批次结果' }}</h2>
+                <p class="mt-1 text-xs text-slate-500">
+                  {{ isTriage ? '按任务视图当前筛选与顺序 · 队列已冻结' : '按进入详情时的筛选与顺序 · 队列已冻结' }}
+                </p>
               </div>
               <button
                 type="button"
@@ -228,7 +288,7 @@ onBeforeUnmount(() => {
           </header>
 
           <div class="flex-none space-y-2.5 border-b border-line bg-white px-4 py-3">
-            <div class="grid grid-cols-2 gap-2" role="group" aria-label="队列范围">
+            <div v-if="!isTriage" class="grid grid-cols-2 gap-2" role="group" aria-label="队列范围">
               <button
                 type="button"
                 class="group rounded-xl border px-3 py-2 text-left transition"
@@ -273,6 +333,26 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="text-[9.5px] text-slate-400">失败 · 异常 · 轮次超限</span>
               </button>
+            </div>
+
+            <div v-else class="rounded-xl border border-line bg-white p-3">
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <p class="text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-500">当前任务队列</p>
+                  <p class="mt-1 text-[10px] leading-4 text-slate-500">筛选继承任务视图，翻页按当前队列顺序</p>
+                </div>
+                <span class="text-2xl font-semibold tabular-nums text-ink">{{ allTotal }}</span>
+              </div>
+              <div v-if="triageFilterChips.length" class="mt-2 flex flex-wrap gap-1.5">
+                <span
+                  v-for="chip in triageFilterChips"
+                  :key="chip.label"
+                  class="rounded-md border px-1.5 py-0.5 text-[9px] font-medium"
+                  :class="chip.tone"
+                >
+                  {{ chip.label }}
+                </span>
+              </div>
             </div>
 
             <label class="relative block">
@@ -322,6 +402,18 @@ onBeforeUnmount(() => {
                   <span class="flex min-w-0 flex-wrap items-center gap-1.5">
                     <span class="font-mono text-[10px] font-medium text-slate-500">{{ row.case_code ?? `#${row.id}` }}</span>
                     <StatusPill :status="row.status" size="sm" />
+                    <span
+                      v-if="isTriage && row.triage_stage"
+                      class="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[8.5px] font-medium text-slate-600"
+                    >
+                      {{ TRIAGE_STAGE_LABELS[row.triage_stage] ?? row.triage_stage }}
+                    </span>
+                    <span
+                      v-if="isTriage && row.triage_priority"
+                      class="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[8.5px] font-semibold text-amber-700"
+                    >
+                      {{ row.triage_priority }}
+                    </span>
                     <span v-if="row.attempt_no > 1" class="rounded-md bg-amber-50 px-1.5 py-0.5 text-[9px] font-medium text-amber-700">
                       第 {{ row.attempt_no }} 次
                     </span>
@@ -336,7 +428,9 @@ onBeforeUnmount(() => {
                   </span>
                   <span class="mt-1 block truncate text-xs font-medium text-slate-800">{{ row.case_name ?? '—' }}</span>
                   <span class="mt-0.5 block truncate text-[10px] text-slate-400">
-                    {{ row.owner ?? '未指定负责人' }}<template v-if="row.case_id"> · 用例 #{{ row.case_id }}</template>
+                    <template v-if="isTriage && row.triage_assignee">处理人 {{ row.triage_assignee }}</template>
+                    <template v-else>{{ row.owner ?? '未指定负责人' }}</template>
+                    <template v-if="row.case_id"> · 用例 #{{ row.case_id }}</template>
                   </span>
                 </span>
 
@@ -378,7 +472,7 @@ onBeforeUnmount(() => {
                 <circle cx="12" cy="12" r="8.5" />
                 <path d="M12 11v5M12 7.8v.4" />
               </svg>
-              搜索只过滤当前列表，不改写上一条 / 下一条
+              {{ isTriage ? '跳转后返回任务视图并保留筛选' : '搜索只过滤当前列表，不改写上一条 / 下一条' }}
             </p>
             <span class="flex-none text-[10px] tabular-nums text-slate-400">
               已加载 {{ loadedPages }} / {{ pageCount }} 页

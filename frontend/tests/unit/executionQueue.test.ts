@@ -3,7 +3,10 @@ import { test } from 'node:test'
 
 import {
   DEFAULT_EXECUTION_QUEUE_QUERY,
+  DEFAULT_TRIAGE_QUEUE_QUERY,
   buildExecutionQueueRouteQuery,
+  buildTriageProcessingQuery,
+  buildTriageQueueRouteQuery,
   createExecutionQueueSnapshot,
   executionQueueApiQuery,
   executionQueuePosition,
@@ -12,10 +15,13 @@ import {
   isFailedExecution,
   mergeExecutionQueuePage,
   parseExecutionQueueRoute,
+  parseTriageProcessingRoute,
   replaceExecutionQueueRow,
   scopedExecutionQueuePlacements,
   setExecutionQueueFocus,
   toExecutionQueueRow,
+  triageItemToExecutionQueueRow,
+  triageQueueApiQuery,
 } from '../../src/utils/executionQueue.ts'
 import type { ExecutionQueueRowSource } from '../../src/utils/executionQueue.ts'
 
@@ -298,4 +304,165 @@ test('行字段裁剪：只保留抽屉展示所需字段', () => {
   assert.equal(compact.status, 'FAIL')
   assert.equal('case_description' in compact, false)
   assert.equal('answer' in compact, false)
+})
+
+test('处理视图 URL 上下文：来源、视图、筛选与分页独立解析', () => {
+  const parsed = parseExecutionQueueRoute({
+    from: 'processing',
+    eq_source: 'triage',
+    eq_task: '9',
+    eq_page: '2',
+    eq_size: '50',
+    focus: '9001',
+    triage_view: 'table',
+    triage_scope: 'actionable',
+    triage_stage: 'IN_PROGRESS',
+    triage_assignee: 'alice',
+    triage_issue_type: 'DATA',
+    triage_tag: '合同',
+    triage_priority: 'P0',
+    triage_keyword: '金额',
+    triage_mine: '1',
+  })
+  assert.equal(parsed.source, 'triage')
+  assert.equal(parsed.triageView, 'table')
+  assert.equal(parsed.page, 2)
+  assert.equal(parsed.pageSize, 50)
+  assert.deepEqual(parsed.triageQuery, {
+    scope: 'actionable',
+    stage: 'IN_PROGRESS',
+    assignee: 'alice',
+    issue_type: 'DATA',
+    issue_type_unset: false,
+    tag: '合同',
+    tag_unset: false,
+    priority: 'P0',
+    keyword: '金额',
+    mine: true,
+  })
+})
+
+test('处理视图返回参数与 Trace 队列参数分离', () => {
+  const query = {
+    ...DEFAULT_TRIAGE_QUEUE_QUERY,
+    scope: 'actionable' as const,
+    stage: 'PENDING_VERIFY',
+    priority: 'P1',
+    keyword: '超时',
+    mine: true,
+  }
+  const processing = buildTriageProcessingQuery({
+    page: 3,
+    pageSize: 50,
+    view: 'table',
+    query,
+    focusId: 88,
+  })
+  assert.equal(processing.triage_view, 'table')
+  assert.equal(processing.triage_page, '3')
+  assert.equal(processing.triage_stage, 'PENDING_VERIFY')
+  assert.equal(processing.triage_mine, '1')
+  assert.equal(processing.focus, '88')
+  assert.equal('eq_source' in processing, false)
+
+  const trace = buildTriageQueueRouteQuery({
+    taskId: 9,
+    page: 3,
+    pageSize: 50,
+    view: 'table',
+    query,
+    focusId: 88,
+  })
+  assert.equal(trace.eq_source, 'triage')
+  assert.equal(trace.eq_task, '9')
+  assert.equal(trace.eq_page, '3')
+  assert.equal(trace.triage_page, '3')
+  assert.equal(trace.triage_scope, 'actionable')
+  assert.equal(trace.focus, '88')
+})
+
+test('处理队列快照：保持服务端处理顺序，并保留阶段/优先级/处理人', () => {
+  const items = [
+    triageItemToExecutionQueueRow({
+      execution: row(20, 'FAIL'),
+      triage: { stage: 'UNASSIGNED', priority: 'P0', assignee: null },
+    }),
+    triageItemToExecutionQueueRow({
+      execution: row(30, 'ERROR'),
+      triage: { stage: 'UNASSIGNED', priority: 'P1', assignee: 'alice' },
+    }),
+    triageItemToExecutionQueueRow({
+      execution: row(10, 'FAIL'),
+      triage: { stage: 'IN_PROGRESS', priority: 'P0', assignee: 'bob' },
+    }),
+  ]
+  const snapshot = createExecutionQueueSnapshot({
+    source: 'triage',
+    projectId: 1,
+    taskId: 7,
+    query: DEFAULT_EXECUTION_QUEUE_QUERY,
+    triageQuery: { ...DEFAULT_TRIAGE_QUEUE_QUERY, stage: 'UNASSIGNED' },
+    triageView: 'board',
+    page: 1,
+    pageSize: 50,
+    total: 3,
+    rows: items,
+    focusId: 30,
+  })
+  assert.equal(snapshot.version, 2)
+  assert.equal(snapshot.source, 'triage')
+  assert.equal(snapshot.triageView, 'board')
+  assert.deepEqual(snapshot.pages['1'].map((item) => item.id), [20, 30, 10])
+  assert.equal(snapshot.pages['1'][1].triage_priority, 'P1')
+  assert.equal(snapshot.pages['1'][2].triage_assignee, 'bob')
+  assert.equal(snapshot.focusIndex, 1)
+
+  const storageTriage = executionQueueStorageKey(
+    1,
+    7,
+    DEFAULT_EXECUTION_QUEUE_QUERY,
+    'triage',
+    snapshot.triageQuery,
+  )
+  const storageExecution = executionQueueStorageKey(1, 7, DEFAULT_EXECUTION_QUEUE_QUERY)
+  assert.notEqual(storageTriage, storageExecution)
+})
+
+test('处理视图自身路由：支持看板/台账/人员/聚合视图分页恢复', () => {
+  const board = parseTriageProcessingRoute({ triage_view: 'board', triage_page: '2', triage_size: '100' })
+  assert.equal(board.view, 'board')
+  assert.equal(board.page, 2)
+  assert.equal(board.pageSize, 100)
+
+  const people = parseTriageProcessingRoute({ triage_view: 'people', triage_size: '50' })
+  assert.equal(people.view, 'people')
+  assert.equal(people.query.scope, 'queue')
+})
+
+test('处理视图 API 参数：只下发非默认筛选', () => {
+  assert.deepEqual(triageQueueApiQuery(DEFAULT_TRIAGE_QUEUE_QUERY), {
+    scope: 'queue',
+    stage: undefined,
+    assignee: undefined,
+    issue_type: undefined,
+    issue_type_unset: undefined,
+    tag: undefined,
+    tag_unset: undefined,
+    priority: undefined,
+    keyword: undefined,
+    mine: false,
+  })
+  const api = triageQueueApiQuery({
+    ...DEFAULT_TRIAGE_QUEUE_QUERY,
+    scope: 'actionable',
+    stage: 'IN_PROGRESS',
+    priority: 'P0',
+    keyword: '超时',
+    mine: true,
+  })
+  assert.equal(api.scope, 'actionable')
+  assert.equal(api.stage, 'IN_PROGRESS')
+  assert.equal(api.priority, 'P0')
+  assert.equal(api.keyword, '超时')
+  assert.equal(api.mine, true)
 })

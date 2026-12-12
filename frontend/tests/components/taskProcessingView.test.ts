@@ -186,7 +186,7 @@ describe('TaskProcessingView', () => {
       },
     })
     await flushPromises()
-    expect(wrapper.text()).toContain('处理视图')
+    expect(wrapper.text()).toContain('任务视图')
     expect(wrapper.text()).toContain('CASE-101')
     expect(wrapper.text()).toContain('待分派')
     expect(wrapper.text()).toContain('管理员')

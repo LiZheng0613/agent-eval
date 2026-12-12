@@ -1009,6 +1009,68 @@
   .case-toolbar-btn--xs { padding: 0 7px; font-size: 11px; }
 }
 
+/*
+ * 看板列滚动条：4px 细条，默认隐形，鼠标悬停或正在滚动时才浮现。
+ * 平时列内干净，需要快速回顶部时又能直接拖拽滚动条。
+ */
+.board-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.board-scroll:hover,
+.board-scroll.is-scrolling {
+  scrollbar-color: rgba(148, 163, 184, 0.55) transparent;
+}
+
+/*
+ * Chromium / Edge：用 ::-webkit-scrollbar 精确控制轨道与滑块，
+ * 同时关掉上下箭头按钮（经典滚动条会多露出两个小块）。
+ * 用 -moz-appearance 判定而不是 selector(::-webkit-scrollbar)，
+ * 后者在部分 Chromium 版本返回 false，会导致整块规则失效。
+ */
+@supports not (-moz-appearance: none) {
+  .board-scroll {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+
+  .board-scroll::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+    background: transparent;
+  }
+
+  .board-scroll::-webkit-scrollbar-track,
+  .board-scroll::-webkit-scrollbar-track-piece,
+  .board-scroll::-webkit-scrollbar-corner {
+    background: transparent;
+    border: 0;
+  }
+
+  .board-scroll::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+    background: transparent;
+  }
+
+  .board-scroll::-webkit-scrollbar-thumb {
+    border: 0;
+    border-radius: 9999px;
+    background-color: transparent;
+  }
+
+  .board-scroll:hover::-webkit-scrollbar-thumb,
+  .board-scroll.is-scrolling::-webkit-scrollbar-thumb {
+    background-color: rgba(148, 163, 184, 0.55);
+  }
+
+  .board-scroll:hover::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(100, 116, 139, 0.7);
+  }
+}
+
 /* 从单笔执行详情返回批量任务详情时高亮刚刚查看的行 */
 tr.execution-row-focus td {
   background-color: #eef2ff !important;
