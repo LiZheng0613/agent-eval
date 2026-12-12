@@ -21,8 +21,8 @@ NEW_MIGRATION = BACKEND_ROOT / "migrations" / "versions" / "c3f7a9e1d5b2_add_cla
 # ARCH-010 v2: l7f8a9b0c1d2 case asset workbench v2
 # R-02: n9h0i1j2k3l4 case recycle bin
 # MCP reveal: o1j2k3l4m5n6 token ciphertext（当前唯一线性 head）
-HEAD_REVISION = "q3l4m5n6o7p8"
-HEAD_PARENT = "o1j2k3l4m5n6"
+HEAD_REVISION = "r4m5n6o7p8q9"
+HEAD_PARENT = "q3l4m5n6o7p8"
 
 
 def _script() -> ScriptDirectory:

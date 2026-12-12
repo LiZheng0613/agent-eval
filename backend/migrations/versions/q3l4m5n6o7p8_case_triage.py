@@ -84,13 +84,8 @@ def upgrade() -> None:
     op.create_index(
         "ix_case_triage_due",
         "case_triage",
-        ["project_id", "task_id", "stage", "due_at"],
+        ["project_id", "task_id", "due_at"],
         postgresql_where=sa.text("closed_at IS NULL"),
-    )
-    op.create_index(
-        "ix_execution_triage_latest",
-        "execution_record",
-        ["task_id", "status", "case_id", "id"],
     )
 
     op.create_table(
@@ -124,7 +119,6 @@ def downgrade() -> None:
     op.drop_index("ix_case_triage_event_project_id", table_name="case_triage_event")
     op.drop_table("case_triage_event")
     op.drop_index("ix_case_triage_due", table_name="case_triage")
-    op.drop_index("ix_execution_triage_latest", table_name="execution_record")
     op.drop_index("ix_case_triage_task_assignee", table_name="case_triage")
     op.drop_index("ix_case_triage_task_stage", table_name="case_triage")
     op.drop_index("ix_case_triage_project_id", table_name="case_triage")
