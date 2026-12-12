@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { CaseColumnDescriptor, CaseDensity, TestCase } from '../../types'
+import { formatCustomFieldValue } from '../../utils/caseWorkbench'
 
 const props = withDefaults(
   defineProps<{
@@ -59,9 +60,8 @@ function finished(item?: TestCase | null): string {
 
 function customValue(item: TestCase, key: string): string {
   const value = item.custom_fields?.[key]
-  if (Array.isArray(value)) return value.join('、') || '—'
-  if (typeof value === 'boolean') return value ? '是' : '否'
-  return value === null || value === undefined || value === '' ? '—' : String(value)
+  const column = props.columns.find((entry) => entry.key === `custom:${key}`)
+  return formatCustomFieldValue(value, column?.options)
 }
 
 const customColumns = computed(() =>

@@ -128,11 +128,13 @@ const showExplorer = computed(
 const facetOptions = computed(() =>
   workbench.columnCatalog.filter((descriptor) => descriptor.supportsFacet),
 )
-const facetLabel = computed(
+const facetDescriptor = computed(
   () =>
-    facetOptions.value.find((descriptor) => descriptor.key === effective.value.explorer.facetField)
-      ?.label ?? '分类维度',
+    facetOptions.value.find(
+      (descriptor) => descriptor.key === effective.value.explorer.facetField,
+    ) ?? null,
 )
+const facetLabel = computed(() => facetDescriptor.value?.label ?? '分类维度')
 const orderedColumns = computed(() => {
   const byKey = new Map(workbench.columnCatalog.map((descriptor) => [descriptor.key, descriptor]))
   return effective.value.columns
@@ -159,12 +161,13 @@ const searchDescriptors = computed(() => {
 const presetPills = computed(() =>
   effective.value.presetRules
     .filter((rule) => rule.value !== '')
-    .map((rule) => ({
-      label:
-        workbench.filterCatalog.find((descriptor) => descriptor.key === rule.field)?.label ??
-        rule.field,
-      value: formatFacetValue(rule.field, rule.value),
-    })),
+    .map((rule) => {
+      const descriptor = workbench.filterCatalog.find((item) => item.key === rule.field)
+      return {
+        label: descriptor?.label ?? rule.field,
+        value: formatFacetValue(rule.field, rule.value, descriptor?.options),
+      }
+    }),
 )
 const activeFacetValue = computed(() => {
   const field = effective.value.explorer.facetField
@@ -1758,6 +1761,7 @@ onBeforeUnmount(() => {
         :visible="showExplorer"
         :facet-field="effective.explorer.facetField"
         :facet-label="facetLabel"
+        :facet-options="facetDescriptor?.options ?? null"
         :items="facets?.items ?? []"
         :tags="facets?.tags ?? []"
         :active-facet-value="activeFacetValue"

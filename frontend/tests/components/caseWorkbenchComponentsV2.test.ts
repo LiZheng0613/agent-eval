@@ -459,4 +459,50 @@ describe('ARCH-010 v2 工作台组件', () => {
     expect(text).toContain('从未执行')
     expect(text).not.toContain('ERROR')
   })
+
+  it('自定义字段作为左侧归类维度时展示 label 而不是存储值', () => {
+    const wrapper = mountComponent(CaseExplorerSidebar, {
+      visible: true,
+      facetField: 'custom:audience',
+      facetLabel: '适用人群',
+      facetOptions: [
+        { value: 'ENT', label: '企业' },
+        { value: 'IND', label: '个人' },
+      ],
+      items: [
+        { value: 'ENT', count: 3 },
+        { value: 'IND', count: 1 },
+      ],
+      tags: [],
+      activeFacetValue: '',
+      activeTag: '',
+      total: 4,
+      showTags: false,
+    })
+    const text = wrapper.text()
+    expect(text).toContain('企业')
+    expect(text).toContain('个人')
+    expect(text).not.toContain('ENT')
+    expect(text).not.toContain('IND')
+  })
+
+  it('自定义字段分组时，分组标题与单元格都展示选项 label', () => {
+    const wrapper = mountComponent(CaseDataTable, {
+      cases: cases().map((item) => ({ ...item, custom_fields: { bill: 'bill' } })),
+      columns: [
+        descriptor({
+          key: 'custom:bill',
+          label: '账单类型',
+          supportsGrouping: true,
+          options: [{ value: 'bill', label: '账单' }],
+        }),
+      ],
+      density: 'COMFORTABLE',
+      groupBy: 'custom:bill',
+      selectedIds: [],
+    })
+    const text = wrapper.text()
+    expect(text).toContain('账单')
+    expect(text).not.toContain('bill')
+  })
 })

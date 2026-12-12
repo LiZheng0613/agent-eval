@@ -28,6 +28,8 @@ import {
   clearMissingCustomFields,
   defaultWorkbenchConfig,
   emptyRuntimeFilters,
+  formatCustomFieldValue,
+  formatFacetValue,
   mergeFilters,
   sanitizeWorkbenchConfig,
   serializeWorkbenchConfig,
@@ -396,5 +398,27 @@ describe('ARCH-010 v2 查询与字段清理口径', () => {
       explorer: { visible: true, facetField: 'business_line', showTags: true },
     })
     expect(fallback.explorer.facetField).toBe('case_tier')
+  })
+
+  it('自定义字段归类展示 label，单选/多选都按 options 映射', () => {
+    const options = [
+      { value: 'ENT', label: '企业' },
+      { value: 'IND', label: '个人' },
+    ]
+    expect(formatFacetValue('custom:audience', 'ENT', options)).toBe('企业')
+    expect(formatFacetValue('custom:audience', '["ENT", "IND"]', options)).toBe('企业、个人')
+    expect(formatFacetValue('custom:audience', 'UNKNOWN', options)).toBe('UNKNOWN')
+    // 未提供 options（例如字段定义尚未加载）时保持原值，避免空标签。
+    expect(formatFacetValue('custom:audience', 'ENT')).toBe('ENT')
+  })
+
+  it('formatCustomFieldValue 覆盖单元格 / 卡片 / 详情的选项 label 映射', () => {
+    const options = [{ value: 'bill', label: '账单' }]
+    expect(formatCustomFieldValue('bill', options)).toBe('账单')
+    expect(formatCustomFieldValue(['bill'], options)).toBe('账单')
+    expect(formatCustomFieldValue(['bill', 'other'], options)).toBe('账单、other')
+    expect(formatCustomFieldValue(['bill'], options, { separator: ', ' })).toBe('账单')
+    expect(formatCustomFieldValue(true, options)).toBe('是')
+    expect(formatCustomFieldValue(null, options)).toBe('—')
   })
 })

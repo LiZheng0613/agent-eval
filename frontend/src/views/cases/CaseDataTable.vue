@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { CaseColumnDescriptor, CaseDensity, TestCase } from '../../types'
+import { formatCustomFieldValue } from '../../utils/caseWorkbench'
 
 const props = withDefaults(
   defineProps<{
@@ -85,7 +86,11 @@ function groupKey(item: TestCase): string {
 
 function groupLabel(key: string): string {
   if (!props.groupBy) return ''
-  return key || '未设置'
+  if (!key || key === '未设置') return '未设置'
+  if (!props.groupBy.startsWith('custom:')) return key
+  // 自定义单选/多选字段按字段定义的 options 展示 label；分组键本身保持原始值。
+  const column = props.columns.find((item) => item.key === props.groupBy)
+  return formatCustomFieldValue(key.split(', '), column?.options, { separator: ', ' })
 }
 
 function execStatus(item: TestCase): { label: string; className: string } {
@@ -123,9 +128,8 @@ function dateText(value?: string | null): string {
 function cellText(item: TestCase, key: string): string {
   if (key.startsWith('custom:')) {
     const value = item.custom_fields?.[key.slice(7)]
-    if (Array.isArray(value)) return value.join(', ')
-    if (typeof value === 'boolean') return value ? '是' : '否'
-    return value === null || value === undefined || value === '' ? '—' : String(value)
+    const column = props.columns.find((entry) => entry.key === key)
+    return formatCustomFieldValue(value, column?.options, { separator: ', ' })
   }
   switch (key) {
     case 'code':

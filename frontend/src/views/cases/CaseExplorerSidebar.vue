@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import type { CaseFacetItem, CaseFacetTagItem } from '../../types'
+import type { CaseFacetItem, CaseFacetTagItem, CaseFieldOption } from '../../types'
 import { formatFacetValue } from '../../utils/caseWorkbench'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     visible: boolean
     facetField: string
@@ -13,10 +13,16 @@ withDefaults(
     activeTag: string
     total: number
     showTags: boolean
+    facetOptions?: CaseFieldOption[] | null
     loading?: boolean
   }>(),
-  { loading: false },
+  { loading: false, facetOptions: null },
 )
+
+/** 左侧归类展示字段 label，而不是底层存储值。 */
+function facetValueLabel(value: string): string {
+  return formatFacetValue(props.facetField, value, props.facetOptions)
+}
 
 const emit = defineEmits<{
   (event: 'select-facet', value: string): void
@@ -51,7 +57,9 @@ const emit = defineEmits<{
           @click="emit('select-facet', item.value)"
         >
           <span class="case-explorer-dot" style="background: #6366f1" />
-          <span class="case-explorer-row__name" :title="item.value">{{ formatFacetValue(facetField, item.value) }}</span>
+          <span class="case-explorer-row__name" :title="facetValueLabel(item.value)">
+            {{ facetValueLabel(item.value) }}
+          </span>
           <span class="case-explorer-row__count">{{ item.count }}</span>
         </button>
         <div v-if="loading && !items.length" class="case-explorer-hint">聚合统计中…</div>

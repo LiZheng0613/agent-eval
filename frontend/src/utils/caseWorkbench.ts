@@ -4,6 +4,7 @@ import type {
   CaseDensity,
   CaseExecStatusFilter,
   CaseFieldDefinition,
+  CaseFieldOption,
   CaseFilterDescriptor,
   CaseLayout,
   CasePresetRule,
@@ -745,7 +746,53 @@ export function facetFieldLabel(key: string, catalog: CaseFilterDescriptor[]): s
   return catalog.find((item) => item.facetField === key || item.key === key)?.label ?? key
 }
 
-export function formatFacetValue(field: string, value: string): string {
+/** 多选自定义字段的聚合值可能是 JSON 数组文本，先还原为原始取值列表。 */
+function facetValueParts(value: string): string[] | null {
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    return Array.isArray(parsed) ? parsed.map((item) => String(item)) : null
+  } catch {
+    return null
+  }
+}
+
+/** 选项值 → 展示 label，找不到时回退原值。 */
+function optionLabel(value: string, options?: CaseFieldOption[] | null): string {
+  return options?.find((option) => option.value === value)?.label ?? value
+}
+
+/**
+ * 自定义字段取值统一转展示文案：多选数组、布尔与 SELECT/MULTI_SELECT 的 label。
+ * 表格 / 卡片墙 / 分栏 / 详情页共用，避免界面上直接暴露存储值。
+ */
+export function formatCustomFieldValue(
+  value: unknown,
+  options?: CaseFieldOption[] | null,
+  config: { separator?: string; empty?: string } = {},
+): string {
+  const separator = config.separator ?? '、'
+  const empty = config.empty ?? '—'
+  if (value === null || value === undefined || value === '') return empty
+  if (Array.isArray(value)) {
+    if (!value.length) return empty
+    return value.map((item) => optionLabel(String(item), options)).join(separator)
+  }
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  return optionLabel(String(value), options)
+}
+
+/**
+ * 把聚合/分组的原始取值翻译为界面文案。
+ * 自定义字段传入字段定义里的 options 后，单选/多选都按 label 展示，
+ * 避免左侧归类直接暴露存储值（例如 `P0`、`"[\"企业\"]"`）。
+ */
+export function formatFacetValue(
+  field: string,
+  value: string,
+  options?: CaseFieldOption[] | null,
+): string {
   if (value === EMPTY_FILTER_VALUE) return field === 'owner' ? '未分配' : '未设置'
   const labels: Record<string, string> = {
     PASS: '最近通过',
@@ -767,6 +814,14 @@ export function formatFacetValue(field: string, value: string): string {
   }
   if (field === 'exec_status' || field === 'case_tier' || field === 'status' || field === 'risk_level' || field === 'case_type') {
     return labels[value] ?? value
+  }
+  if (options?.length) {
+    const parts = facetValueParts(value)
+    if (parts) {
+      if (!parts.length) return '未设置'
+      return parts.map((part) => optionLabel(part, options)).join('、')
+    }
+    return optionLabel(value, options)
   }
   return value
 }

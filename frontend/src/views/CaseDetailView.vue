@@ -33,6 +33,7 @@ import { useConfirm } from '../composables/useConfirm'
 import { useTaskEventStream } from '../composables/useTaskEventStream'
 import { errorMessage } from '../utils/errors'
 import { readPageSize, savePageSize } from '../utils/pagination'
+import { formatCustomFieldValue } from '../utils/caseWorkbench'
 import { caseWorkbenchApi } from '../api/caseWorkbench'
 import {
   caseTypeLabel,
@@ -262,7 +263,7 @@ const baseInfo = computed<InfoRow[]>(() => {
     })
     .map((field) => ({
       label: field.label,
-      value: customFieldDisplay(current.custom_fields?.[field.key]),
+      value: customFieldDisplay(current.custom_fields?.[field.key], field.options),
     }))
   return [
     { label: '用例编号', value: current.code, mono: true },
@@ -277,11 +278,11 @@ const baseInfo = computed<InfoRow[]>(() => {
   ]
 })
 
-function customFieldDisplay(value: unknown): string {
-  if (Array.isArray(value)) return value.map(String).join('、') || '—'
-  if (typeof value === 'boolean') return value ? '是' : '否'
-  if (value === null || value === undefined || value === '') return '—'
-  return String(value)
+function customFieldDisplay(
+  value: unknown,
+  options?: CaseFieldDefinition['options'],
+): string {
+  return formatCustomFieldValue(value, options)
 }
 
 function modelName(id?: number | null): string {

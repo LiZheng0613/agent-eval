@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { CaseColumnDescriptor, TestCase } from '../../types'
+import { formatCustomFieldValue } from '../../utils/caseWorkbench'
 
 const props = defineProps<{
   cases: TestCase[]
@@ -34,9 +35,8 @@ function passRate(item: TestCase): string {
 
 function customText(item: TestCase, key: string): string {
   const value = item.custom_fields?.[key.slice(7)]
-  if (Array.isArray(value)) return value.join(', ')
-  if (typeof value === 'boolean') return value ? '是' : '否'
-  return value === null || value === undefined || value === '' ? '—' : String(value)
+  const column = props.columns.find((entry) => entry.key === key)
+  return formatCustomFieldValue(value, column?.options, { separator: ', ' })
 }
 
 /** 只展示当前视图启用列中的前 4 个摘要字段，避免卡片堆叠长段落。 */
