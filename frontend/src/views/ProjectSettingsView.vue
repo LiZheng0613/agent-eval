@@ -206,6 +206,18 @@ function toggleScope(code: string): void {
   tokenForm.scopes = tokenForm.scopes.includes(code) ? tokenForm.scopes.filter((item) => item !== code) : [...tokenForm.scopes, code]
 }
 
+function selectAllTokenScopes(): void {
+  tokenForm.scopes = [...SCOPES]
+}
+
+function clearTokenScopes(): void {
+  tokenForm.scopes = []
+}
+
+/** 密钥明文读取权限：选中时在细粒度权限区域给出风险提示（令牌持有人可读取环境密码 / 模型 Key 明文） */
+const SECRET_READ_SCOPES = ['environment:secret_read', 'model:secret_read']
+const tokenHasSecretRead = computed(() => tokenForm.scopes.some((code) => SECRET_READ_SCOPES.includes(code)))
+
 const project = computed(() => workspace.currentProject)
 const canManage = computed(() => workspace.can('project:manage'))
 const canMembers = computed(() => workspace.can('project:members:manage'))
@@ -1060,9 +1072,23 @@ onMounted(load)
           <details class="group rounded-xl border border-line-soft bg-white">
             <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-xs text-slate-600 [&::-webkit-details-marker]:hidden">
               <span class="flex items-center gap-2">细粒度权限 <span class="tag">已选 {{ tokenForm.scopes.length }} 项</span></span>
-              <svg class="h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 group-open:rotate-180 motion-reduce:transition-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
+              <span class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 transition hover:bg-canvas/60 hover:text-brand-deep"
+                  :aria-label="`全选全部 ${SCOPES.length} 项权限`"
+                  @click.stop.prevent="selectAllTokenScopes"
+                >全选</button>
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 transition hover:bg-canvas/60 hover:text-rose-600"
+                  aria-label="清空已选权限"
+                  @click.stop.prevent="clearTokenScopes"
+                >清空</button>
+                <svg class="h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 group-open:rotate-180 motion-reduce:transition-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </span>
             </summary>
             <div class="grid max-h-64 grid-cols-1 gap-x-4 gap-y-1.5 overflow-y-auto border-t border-line-soft px-3.5 py-3 sm:grid-cols-2 xl:grid-cols-3">
               <label v-for="code in SCOPES" :key="code" class="flex min-w-0 items-center gap-2 text-xs text-slate-600">
@@ -1070,6 +1096,9 @@ onMounted(load)
                 <span class="break-all font-mono text-[11px] leading-5">{{ code }}</span>
               </label>
             </div>
+            <p v-if="tokenHasSecretRead" class="border-t border-amber-200 bg-amber-50 px-3.5 py-2 text-[11px] leading-relaxed text-amber-800" role="status">
+              已选中密钥明文读取权限（{{ SECRET_READ_SCOPES.join(' / ') }}）：持有该令牌的调用方可以读取环境密码与模型 API Key 明文，请确认是否确实需要。
+            </p>
           </details>
         </div>
 

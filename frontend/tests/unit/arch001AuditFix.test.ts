@@ -260,6 +260,12 @@ test('MCP-09：团队设置的令牌签发表单必须填写有效期并随请�
   assert.match(view, /expiresDays < TOKEN_EXPIRY_MIN_DAYS \|\| expiresDays > TOKEN_EXPIRY_MAX_DAYS/)
   const api = read('api/index.ts')
   assert.match(api, /createToken: \(projectId: number, payload: \{ name: string; scopes: string\[\]; expires_in_days\?: number \}\)/)
+  // 细粒度权限区域提供全选 / 清空，点击按钮不触发展开折叠；选中密钥明文读取权限时给出风险提示
+  assert.match(view, /@click\.stop\.prevent="selectAllTokenScopes"/)
+  assert.match(view, /@click\.stop\.prevent="clearTokenScopes"/)
+  assert.match(view, /function selectAllTokenScopes\(\): void \{\s*tokenForm\.scopes = \[\.\.\.SCOPES\]/)
+  assert.match(view, /function clearTokenScopes\(\): void \{\s*tokenForm\.scopes = \[\]/)
+  assert.match(view, /v-if="tokenHasSecretRead"/)
 })
 
 test('P1：DomainsView / ProjectSettingsView 待审批角色下拉默认选中申请角色，内联改角色失败自动回滚', () => {
