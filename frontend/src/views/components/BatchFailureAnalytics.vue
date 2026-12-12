@@ -418,9 +418,10 @@ onBeforeUnmount(() => {
         </select>
         <input
           v-model="keyword"
-          class="input w-[260px]"
-          placeholder="搜索失败特征 / 用例 / 任务"
-          aria-label="搜索失败特征、用例或任务"
+          class="input w-[460px]"
+          placeholder="搜索错误类型/信息、用例编号/名称、标签、任务编号/名称、负责人"
+          title="支持搜索：失败特征（错误类型、错误信息）、用例编号、用例名称、标签、任务编号、任务名称、负责人"
+          aria-label="搜索失败特征、用例编号或名称、标签、任务编号或名称、负责人"
         />
         <span class="flex-1" />
         <span class="text-[10px] text-slate-500">
@@ -662,7 +663,7 @@ onBeforeUnmount(() => {
         <header class="flex items-start justify-between gap-2 border-b border-line-soft px-4 py-2.5">
           <div>
             <h2 class="panel-title">失败任务排行</h2>
-            <p class="mt-0.5 text-[10px] text-slate-500">按失败执行数排序 · 点击查看任务处理视图</p>
+            <p class="mt-0.5 text-[10px] text-slate-500">按失败执行数排序 · 点击查看任务视图</p>
           </div>
           <span class="tag">{{ taskTotal }} 个任务</span>
         </header>
@@ -799,7 +800,7 @@ onBeforeUnmount(() => {
             <ol class="list-decimal space-y-1 pl-4 text-[10.5px] leading-relaxed text-slate-500">
               <li>先确认该聚类是否由同一环境/模型版本引入，避免逐条排查。</li>
               <li>对未分派用例批量指定负责人，或按负载均衡分配。</li>
-              <li>修复后从处理视图重新打开并提交复核，观察趋势是否回落。</li>
+              <li>修复后从任务视图重新打开并提交复核，观察趋势是否回落。</li>
             </ol>
           </div>
         </div>
@@ -807,7 +808,7 @@ onBeforeUnmount(() => {
           <button class="btn-ghost btn-xs" @click="copySignature">复制签名</button>
           <span class="flex-1" />
           <button class="btn-ghost btn-xs" @click="closeDrawer">关闭</button>
-          <button v-if="canTriage" class="btn-primary btn-xs" @click="goTriage(drawerCluster)">去处理视图</button>
+          <button v-if="canTriage" class="btn-primary btn-xs" @click="goTriage(drawerCluster)">去任务视图</button>
           <span v-else class="text-[10px] text-slate-500">只读：没有处理权限</span>
         </footer>
       </aside>
