@@ -341,34 +341,6 @@ function goTriage(cluster: BatchFailureCluster | null): void {
   })
 }
 
-function exportCsv(): void {
-  const rows = [
-    ['聚类', '问题归属', '标签', '错误码', '失败执行', '影响用例', '涉及任务', '未闭环', '负责人'],
-    ...filteredClusters.value.map((item) => [
-      item.title,
-      failureIssueMeta(item.issue_type).label,
-      item.tag || '',
-      item.error_code || '',
-      String(item.failures),
-      String(item.cases),
-      String(item.tasks),
-      String(item.open),
-      item.owners.join(' / '),
-    ]),
-  ]
-  const csv = rows
-    .map((row) => row.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(','))
-    .join('\n')
-  const blob = new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `批量任务失败聚合-${range.value}-${new Date().toISOString().slice(0, 10)}.csv`
-  link.click()
-  URL.revokeObjectURL(url)
-  toast.success('失败聚类已导出')
-}
-
 watch(keyword, scheduleLoad)
 watch(environmentId, () => {
   ownerFilter.value = null
@@ -426,8 +398,6 @@ onBeforeUnmount(() => {
         <span class="text-[10px] text-slate-500">
           {{ analytics ? `数据截止 ${formatDateTime(analytics.generated_at)}` : '加载中…' }}
         </span>
-        <button class="btn-ghost btn-xs" @click="exportCsv">导出</button>
-        <button class="btn-primary btn-xs" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
       </div>
     </section>
 
