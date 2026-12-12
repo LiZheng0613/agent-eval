@@ -3,7 +3,7 @@
  * ARCH-007 个人中心（/me）：收件箱、总开关与订阅矩阵、外部通道、投递记录、账号与 MCP 令牌。
  * 所有通知能力均为个人主权：不再依赖 audit:read。
  */
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
@@ -149,32 +149,119 @@ if (route) {
 }
 
 // ---------------- 收件箱 ----------------
+const INBOX_PAGE_SIZE = 20
 const inbox = ref<NotificationDeliveryItem[]>([])
+const inboxTotal = ref(0)
+const inboxPage = ref(1)
 const unreadCount = ref(0)
 const inboxLoading = ref(false)
+const inboxLoadingMore = ref(false)
+const inboxHasMore = computed(() => inbox.value.length < inboxTotal.value)
+const inboxSentinel = ref<HTMLElement | null>(null)
 const unreadOnly = ref(false)
 const categoryFilter = ref('')
 const projectFilter = ref<number | ''>('')
-const sinceId = ref<number | null>(null)
+let inboxObserver: IntersectionObserver | null = null
+let inboxRequestSeq = 0
 
-async function loadInbox(): Promise<void> {
-  inboxLoading.value = true
-  try {
-    const res = await api.notifications.inbox({
-      unread_only: unreadOnly.value,
-      category: categoryFilter.value || undefined,
-      project_id: projectFilter.value === '' ? undefined : Number(projectFilter.value),
-      limit: 50,
-    })
-    inbox.value = res.items
-    unreadCount.value = res.unread_count
-    sinceId.value = res.items.length ? res.items[0].id : sinceId.value
-  } catch (exc) {
-    toast.error(exc instanceof ApiError ? exc.message : '加载收件箱失败')
-  } finally {
-    inboxLoading.value = false
+function inboxQuery(page: number) {
+  return {
+    unread_only: unreadOnly.value,
+    category: categoryFilter.value || undefined,
+    project_id: projectFilter.value === '' ? undefined : Number(projectFilter.value),
+    page,
+    page_size: INBOX_PAGE_SIZE,
   }
 }
+
+/** 首屏 / 筛选 / 刷新：重置到第一页。 */
+async function loadInbox(): Promise<void> {
+  const seq = ++inboxRequestSeq
+  inboxLoading.value = true
+  inboxLoadingMore.value = false
+  try {
+    const res = await api.notifications.inbox(inboxQuery(1))
+    if (seq !== inboxRequestSeq) return
+    inbox.value = res.items
+    inboxTotal.value = res.total
+    inboxPage.value = 1
+    unreadCount.value = res.unread_count
+  } catch (exc) {
+    if (seq === inboxRequestSeq) {
+      toast.error(exc instanceof ApiError ? exc.message : '加载收件箱失败')
+    }
+  } finally {
+    if (seq === inboxRequestSeq) inboxLoading.value = false
+  }
+}
+
+/** 滚动到底部时追加下一页。 */
+async function loadMoreInbox(): Promise<void> {
+  if (inboxLoading.value || inboxLoadingMore.value || !inboxHasMore.value) return
+  const seq = inboxRequestSeq
+  const nextPage = inboxPage.value + 1
+  inboxLoadingMore.value = true
+  try {
+    const res = await api.notifications.inbox(inboxQuery(nextPage))
+    if (seq !== inboxRequestSeq) return
+    if (!res.items.length) {
+      // total 与实际数据瞬时不一致时停止继续加载，避免空页死循环。
+      inboxTotal.value = inbox.value.length
+      return
+    }
+    const known = new Set(inbox.value.map((item) => item.id))
+    inbox.value = [...inbox.value, ...res.items.filter((item) => !known.has(item.id))]
+    inboxPage.value = nextPage
+    inboxTotal.value = res.total
+    unreadCount.value = res.unread_count
+  } catch (exc) {
+    if (seq === inboxRequestSeq) {
+      toast.error(exc instanceof ApiError ? exc.message : '加载更多通知失败')
+    }
+  } finally {
+    if (seq === inboxRequestSeq) inboxLoadingMore.value = false
+  }
+}
+
+/** 实时新通知只刷新头部并合并，避免把已滚动加载的列表重置回第一页。 */
+async function refreshInboxHead(): Promise<void> {
+  const seq = inboxRequestSeq
+  try {
+    const res = await api.notifications.inbox(inboxQuery(1))
+    if (seq !== inboxRequestSeq) return
+    const known = new Set(inbox.value.map((item) => item.id))
+    const fresh = res.items.filter((item) => !known.has(item.id))
+    if (fresh.length) inbox.value = [...fresh, ...inbox.value]
+    inboxTotal.value = Math.max(res.total, inbox.value.length)
+    unreadCount.value = res.unread_count
+  } catch {
+    // 实时刷新失败不打断阅读，下一次手动刷新仍会校准。
+  }
+}
+
+function onInboxFilterChange(): void {
+  void loadInbox()
+}
+
+// 列表底部哨兵进入视口即加载下一页；观察器随哨兵出现 / 消失自动重建。
+watch(
+  inboxSentinel,
+  (el) => {
+    inboxObserver?.disconnect()
+    inboxObserver = null
+    if (!el || typeof IntersectionObserver === 'undefined') return
+    inboxObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void loadMoreInbox()
+      },
+      { rootMargin: '240px 0px' },
+    )
+    inboxObserver.observe(el)
+  },
+  { flush: 'post' },
+)
+
+onBeforeUnmount(() => inboxObserver?.disconnect())
 
 async function markRead(item: NotificationDeliveryItem): Promise<void> {
   try {
@@ -287,13 +374,8 @@ function levelTone(level: string): string {
 
 useNotificationStream(
   (frame) => {
-    if (
-      frame.type === 'notification.created' ||
-      frame.type === 'notification.read' ||
-      frame.type === 'notification.read_all'
-    ) {
-      void loadInbox()
-    }
+    // 新通知只合并头部；已读状态由本地操作即时更新，跨端未读数交给 onUnread。
+    if (frame.type === 'notification.created') void refreshInboxHead()
   },
   { onUnread: (count) => { unreadCount.value = count } },
 )
@@ -1073,14 +1155,14 @@ onMounted(async () => {
 
       <div class="flex flex-wrap items-center gap-2 border-b border-line-soft bg-canvas/50 px-5 py-2.5">
         <label class="inline-flex cursor-pointer select-none items-center gap-2 rounded-lg border border-line-soft bg-white px-2.5 py-1.5 text-xs text-slate-600 transition hover:border-slate-300">
-          <input v-model="unreadOnly" type="checkbox" class="h-3.5 w-3.5 accent-indigo-600" @change="loadInbox" />
+          <input v-model="unreadOnly" type="checkbox" class="h-3.5 w-3.5 accent-indigo-600" @change="onInboxFilterChange" />
           仅未读
         </label>
         <select
           v-model="categoryFilter"
           class="input !h-8 !w-auto min-w-[128px] !py-1 text-xs"
           aria-label="按通知分类筛选"
-          @change="loadInbox"
+          @change="onInboxFilterChange"
         >
           <SelectButton />
           <option value="">全部分类</option>
@@ -1090,13 +1172,13 @@ onMounted(async () => {
           v-model="projectFilter"
           class="input !h-8 !w-auto min-w-[132px] !py-1 text-xs"
           aria-label="按团队筛选"
-          @change="loadInbox"
+          @change="onInboxFilterChange"
         >
           <SelectButton />
           <option value="">全部团队</option>
           <option v-for="project in projectOptions" :key="project.id" :value="project.id">{{ project.name }} · {{ project.stage }}</option>
         </select>
-        <span class="ml-auto text-[11px] tabular-nums text-slate-500">共 {{ inbox.length }} 条</span>
+        <span class="ml-auto text-[11px] tabular-nums text-slate-500">共 {{ inboxTotal }} 条</span>
       </div>
 
       <div v-if="inboxLoading" class="flex items-center justify-center gap-2 px-5 py-12 text-xs text-slate-500">
@@ -1135,6 +1217,28 @@ onMounted(async () => {
         </article>
       </div>
       <EmptyState v-else title="暂无通知" description="任务完成、审批流转与用例变更会在这里提醒你。" />
+      <div
+        v-if="inbox.length && !inboxLoading"
+        ref="inboxSentinel"
+        class="flex items-center justify-center border-t border-line-soft px-5 py-3 text-[11px] text-slate-500"
+      >
+        <span v-if="inboxLoadingMore" class="inline-flex items-center gap-1.5">
+          <span
+            class="h-3 w-3 animate-spin rounded-full border-2 border-brand-edge border-t-brand"
+            aria-hidden="true"
+          />
+          正在加载更多…
+        </span>
+        <button
+          v-else-if="inboxHasMore"
+          type="button"
+          class="font-medium text-brand hover:underline"
+          @click="loadMoreInbox"
+        >
+          加载更多
+        </button>
+        <span v-else>已加载全部 {{ inboxTotal }} 条通知</span>
+      </div>
     </section>
 
     <!-- 订阅与推送开关 -->

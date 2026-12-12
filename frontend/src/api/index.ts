@@ -293,6 +293,8 @@ export const api = {
       category?: string
       unread_only?: boolean
       since_id?: number
+      page?: number
+      page_size?: number
       limit?: number
     }) => http.get<NotificationInboxResponse>('/notifications', query),
     markRead: (deliveryId: number) =>

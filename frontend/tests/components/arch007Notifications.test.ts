@@ -42,6 +42,9 @@ const mocks = vi.hoisted(() => {
       ],
       unread_count: 1,
       since_id: null,
+      total: 1,
+      page: 1,
+      page_size: 20,
     },
     catalog: {
       groups: [
@@ -242,6 +245,8 @@ describe('ARCH-007 PersonalCenterView', () => {
     mocks.openWebSocket.mockReset()
     mocks.openWebSocket.mockImplementation(async () => fakeSocket() as never)
     mocks.subscriptionRows = []
+    vi.mocked(api.notifications.inbox).mockClear()
+    vi.mocked(api.notifications.inbox).mockImplementation(async () => mocks.inbox)
     vi.mocked(api.notifications.saveMatrix).mockClear()
     vi.mocked(api.notifications.createChannel).mockClear()
     vi.mocked(api.notifications.markRead).mockClear()
@@ -259,6 +264,68 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(wrapper.text()).toContain('MCP 令牌')
     expect(wrapper.text()).toContain('批量任务完成')
     expect(mocks.openWebSocket).toHaveBeenCalledWith('/ws/notifications', expect.anything())
+  })
+
+  it('收件箱改为滚动加载：加载更多追加下一页且不重置已读列表', async () => {
+    vi.mocked(api.notifications.inbox)
+      .mockResolvedValueOnce({ ...mocks.inbox, total: 45 })
+      .mockResolvedValueOnce({
+        ...mocks.inbox,
+        items: [{ ...mocks.inbox.items[0], id: 12, title: '第二页通知' }],
+        total: 45,
+      })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('共 45 条')
+
+    const more = wrapper.findAll('button').find((button) => button.text() === '加载更多')
+    expect(more).toBeTruthy()
+    await more!.trigger('click')
+    await flushPromises()
+    expect(api.notifications.inbox).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 2, page_size: 20 }),
+    )
+    expect(wrapper.text()).toContain('第二页通知')
+    expect(wrapper.text()).toContain('批量任务完成')
+  })
+
+  it('收件箱底部哨兵进入视口时自动加载下一页', async () => {
+    let trigger: (() => void) | null = null
+    class FakeObserver {
+      root = null
+      rootMargin = ''
+      thresholds = []
+      constructor(handler: IntersectionObserverCallback) {
+        trigger = () => handler([{ isIntersecting: true } as IntersectionObserverEntry], this as never)
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return []
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', FakeObserver)
+    try {
+      vi.mocked(api.notifications.inbox)
+        .mockResolvedValueOnce({ ...mocks.inbox, total: 45 })
+        .mockResolvedValueOnce({
+          ...mocks.inbox,
+          items: [{ ...mocks.inbox.items[0], id: 13, title: '滚动加载通知' }],
+          total: 45,
+        })
+      const wrapper = mountView()
+      await flushPromises()
+      expect(trigger).toBeTruthy()
+      trigger!()
+      await flushPromises()
+      expect(api.notifications.inbox).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 2, page_size: 20 }),
+      )
+      expect(wrapper.text()).toContain('滚动加载通知')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('账号安全与 MCP 令牌拆分为独立页签，MCP 页签展示令牌列表并可发起创建', async () => {

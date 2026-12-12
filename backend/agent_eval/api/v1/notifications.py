@@ -415,10 +415,15 @@ async def list_notifications_api(
     category: str | None = Query(default=None),
     unread_only: bool = Query(default=False),
     since_id: int | None = Query(default=None, ge=0),
-    limit: int = Query(default=20, ge=1, le=_MAX_LIMIT),
+    page: int = Query(default=1, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=_MAX_LIMIT),
+    limit: int | None = Query(default=None, ge=1, le=_MAX_LIMIT),
     db: AsyncSession = Depends(get_db),
     user: CurrentUser = Depends(require_notification_read),
 ) -> NotificationInboxOut:
+    # 收件箱列表走页码分页；since_id 仍保留为增量补推语义（升序、仅未读）。
+    size = page_size or limit or 20
+    increment = since_id is not None
     conditions = [
         NotificationDelivery.user_id == user.id,
         NotificationDelivery.delivery_kind == "INBOX",
@@ -429,21 +434,29 @@ async def list_notifications_api(
         conditions.append(NotificationEvent.project_id == project_id)
     if category:
         conditions.append(NotificationEvent.category == str(category).upper())
-    if unread_only or since_id is not None:
+    if unread_only or increment:
         conditions.append(NotificationDelivery.read_at.is_(None))
-    if since_id is not None:
-        conditions.append(NotificationDelivery.id > int(since_id))
+    if increment:
+        assert since_id is not None
+        conditions.append(NotificationDelivery.id > since_id)
 
-    order = (
-        NotificationDelivery.id.asc() if since_id is not None else NotificationDelivery.id.desc()
+    total = int(
+        await db.scalar(
+            select(func.count(NotificationDelivery.id))
+            .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
+            .where(*conditions)
+        )
+        or 0
     )
+    order = NotificationDelivery.id.asc() if increment else NotificationDelivery.id.desc()
     rows = (
         await db.execute(
             select(NotificationDelivery, NotificationEvent)
             .join(NotificationEvent, NotificationEvent.id == NotificationDelivery.event_id)
             .where(*conditions)
             .order_by(order)
-            .limit(limit)
+            .offset(0 if increment else (page - 1) * size)
+            .limit(size)
         )
     ).all()
     items = [_delivery_out(delivery, event) for delivery, event in rows]
@@ -457,6 +470,9 @@ async def list_notifications_api(
             else None,
         ),
         since_id=since_id,
+        total=total,
+        page=1 if increment else page,
+        page_size=size,
     )
 
 
