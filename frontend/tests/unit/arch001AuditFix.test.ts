@@ -34,9 +34,22 @@ test('P0-11：项目内侧边栏链接显式拼接当前 Tab 的项目前缀，�
   assert.doesNotMatch(shell, /to="(\/cases|\/tasks|\/prompts|\/promotions|\/ops|\/settings\/project)"/)
 })
 
-test('P0-11：登出 reset 显式清除跨 Tab 共享的「上次项目」记忆', () => {
+test('P0-11：登出 reset 只清当前项目上下文，保留按账号隔离的「上次项目」记忆', () => {
   const store = read('stores/workspace.ts')
-  assert.match(store, /function reset\(\): void \{[\s\S]*?localStorage\.removeItem\(LAST_PROJECT_KEY\)/)
+  const resetStart = store.indexOf('function reset(): void {')
+  assert.ok(resetStart >= 0)
+  const resetBody = store.slice(resetStart, store.indexOf('return {', resetStart))
+  assert.match(resetBody, /currentProject\.value = null/)
+  // 记忆按账号隔离后，登出不再删除，确保重新登录回到上次的项目/阶段（DEV/QA）
+  assert.doesNotMatch(resetBody, /localStorage\.removeItem/)
+  assert.match(store, /writeLastWorkspace\(project\.code\)/)
+  assert.match(store, /readLastWorkspace\(\)/)
+
+  const lastWorkspace = read('utils/lastWorkspace.ts')
+  assert.match(lastWorkspace, /agent_eval_last_project:/)
+  assert.match(lastWorkspace, /export function readLastWorkspace/)
+  assert.match(lastWorkspace, /export function writeLastWorkspace/)
+  assert.match(lastWorkspace, /export function resolveRestoredProject/)
 })
 
 // ---------------------------------------------------------------- P0-12 ----
@@ -307,7 +320,7 @@ test('尾项 2：面包屑链接显式拼接当前 Tab 项目前缀，不再经 
   assert.doesNotMatch(shell, /to="(\/cases|\/tasks|\/prompts|\/promotions|\/ops|\/settings\/project)"/)
   // 兜底重定向仍只对「无项目上下文」的裸路径生效，且不会落到 /admin
   const router = read('router.ts')
-  assert.match(router, /const code = localStorage\.getItem\('agent_eval_last_project'\)/)
+  assert.match(router, /const code = readLastWorkspace\(\)\?\.code/)
 })
 
 test('尾项 3：SettingsView 可见性切为 PERSONAL 时同步关闭 allow_dev_debug，且个人环境提交恒为 false', () => {

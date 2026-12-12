@@ -5,15 +5,14 @@ import { onboardingApi } from '../api/onboarding'
 import { ApiError, getToken, setToken } from '../api/client'
 import type { UserProfile } from '../types'
 import { clearAiDraftsForUser } from '../utils/aiDraftStorage'
+import { CURRENT_USER_KEY } from '../utils/lastWorkspace'
 import { useDebugStore } from './debug'
 import { useWorkspaceStore } from './workspace'
-
-const USER_KEY = 'agent_eval_user'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(getToken())
   const user = ref<UserProfile | null>(null)
-  const username = ref<string>(localStorage.getItem(USER_KEY) ?? '')
+  const username = ref<string>(localStorage.getItem(CURRENT_USER_KEY) ?? '')
   const loading = ref(false)
   const loaded = ref(false)
   const error = ref<string | null>(null)
@@ -55,7 +54,7 @@ export const useAuthStore = defineStore('auth', () => {
       user.value = result.user
       username.value = result.user.username
       loaded.value = true
-      localStorage.setItem(USER_KEY, result.user.username)
+      localStorage.setItem(CURRENT_USER_KEY, result.user.username)
     } catch (exc) {
       error.value = exc instanceof ApiError ? exc.message : '登录失败'
       throw exc
@@ -130,7 +129,7 @@ export const useAuthStore = defineStore('auth', () => {
           must_change_password: profile.must_change_password,
         }
         username.value = profile.username
-        localStorage.setItem(USER_KEY, profile.username)
+        localStorage.setItem(CURRENT_USER_KEY, profile.username)
         loaded.value = true
       } catch (exc) {
         if (gen === sessionGen && exc instanceof ApiError && exc.status === 401) logout()
@@ -147,7 +146,7 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = profile
     username.value = profile.username
     loaded.value = true
-    localStorage.setItem(USER_KEY, profile.username)
+    localStorage.setItem(CURRENT_USER_KEY, profile.username)
   }
 
   function logout(): void {
@@ -156,7 +155,7 @@ export const useAuthStore = defineStore('auth', () => {
     // AUDIT-034：登出时清理当前用户的 AI 用例草稿（跨项目）与旧版全局固定键，杜绝换号串台。
     clearAiDraftsForUser(user.value?.id)
     setToken(null)
-    localStorage.removeItem(USER_KEY)
+    localStorage.removeItem(CURRENT_USER_KEY)
     token.value = null
     user.value = null
     username.value = ''

@@ -8,6 +8,7 @@ import {
   firstAccessiblePath as resolveFirstAccessiblePath,
   firstProjectEntryPath,
 } from './utils/accessibleRoute'
+import { readLastWorkspace } from './utils/lastWorkspace'
 
 const projectRoutes: RouteRecordRaw[] = [
   {
@@ -282,7 +283,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/:pathMatch(.*)*',
     redirect: (to) => {
-      const code = localStorage.getItem('agent_eval_last_project')
+      // 按当前登录账号读取「上次项目」，旧全局键由 lastWorkspace 兼容迁移。
+      const code = readLastWorkspace()?.code
       if (!code) return '/'
       if (to.path.startsWith('/p/') || to.path.startsWith('/admin')) return '/'
       return `/p/${code}${to.path === '/' ? '/dashboard' : to.path}`

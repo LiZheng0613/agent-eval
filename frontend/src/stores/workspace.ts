@@ -2,8 +2,11 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { http, setActiveProjectId } from '../api/client'
 import type { WorkspaceDomainGroup, WorkspaceProject, WorkspaceTree } from '../types'
-
-const LAST_PROJECT_KEY = 'agent_eval_last_project'
+import {
+  readLastWorkspace,
+  resolveRestoredProject,
+  writeLastWorkspace,
+} from '../utils/lastWorkspace'
 
 export const useWorkspaceStore = defineStore('workspace', () => {
   const domains = ref<WorkspaceTree['domains']>([])
@@ -49,13 +52,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return currentDomainPermissions.value.has(code)
   }
 
-  function restoreLastProjectCode(): string {
-    return localStorage.getItem(LAST_PROJECT_KEY) ?? ''
-  }
-
   function applyProject(project: WorkspaceProject): void {
     currentProject.value = project
-    localStorage.setItem(LAST_PROJECT_KEY, project.code)
+    // 按当前登录账号记忆上次项目/阶段（退出登录、Token 过期、关闭浏览器后仍可恢复）。
+    writeLastWorkspace(project.code)
     setActiveProjectId(project.id)
     window.dispatchEvent(new CustomEvent('workspace:changed', { detail: project.id }))
   }
@@ -63,8 +63,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function clearCurrentProject(): void {
     // 零项目：保持 loaded=true 且保留 domains / hasDomainRole（域主管可能仅持域角色），
     // 仅清空当前项目上下文，避免路由守卫反复触发加载形成 /403 死循环。
+    // 不清除「上次项目」记忆：临时无项目/无权限不应抹掉账号偏好，下次加载会自动回退。
     currentProject.value = null
-    localStorage.removeItem(LAST_PROJECT_KEY)
     setActiveProjectId(null)
     window.dispatchEvent(new CustomEvent('workspace:changed', { detail: null }))
   }
@@ -79,13 +79,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       domains.value = data.domains
       hasDomainRole.value = Boolean(data.has_domain_role)
       loaded.value = true
-      const last = restoreLastProjectCode()
-      const currentId = data.current_project_id
-      const target =
-        projects.value.find((item) => item.code === last) ??
-        projects.value.find((item) => item.id === currentId) ??
-        projects.value[0] ??
-        null
+      // 恢复优先级：当前账号上次项目 → 后端 current_project_id → 第一个可访问项目。
+      const last = readLastWorkspace()
+      const target = resolveRestoredProject(
+        projects.value,
+        last?.code,
+        data.current_project_id,
+      )
       if (target) applyProject(target)
       else clearCurrentProject()
     } catch (exc) {
@@ -114,8 +114,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     loaded.value = false
     loading.value = false
     loadError.value = null
-    // 登出必须显式清除跨 Tab 共享的「上次项目」记忆，避免换号后串台
-    localStorage.removeItem(LAST_PROJECT_KEY)
+    // 登出只清当前会话的项目上下文，不删除「上次项目」记忆：
+    // 记忆已按账号隔离（agent_eval_last_project:<username>），换号不会串台；
+    // 同账号退出/关闭浏览器后重新登录应回到上次的项目/阶段（DEV/QA）。
     setActiveProjectId(null)
     window.dispatchEvent(new CustomEvent('workspace:changed', { detail: null }))
   }
