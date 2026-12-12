@@ -109,7 +109,7 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | `POST` | `/approvals` | 统一提交审批（按 `kind` 路由至对应 Handler，支持多域/多用例批量拆单；`CASE` 类型 `created[]` 同步返回 `direction`、`action_type`、`source_case_id`、`target_case_id`、`gate_report`） |
 | `GET` | `/approvals` | 统一列表（`box=incoming\|outgoing\|history`，SQL 级权限下推 + `COUNT(*)` 分页，返回轻量脱敏 `detail_summary`） |
-| `GET` | `/approvals/summary` | 角标与分类计数（SQL `GROUP BY category, kind` 聚合） |
+| `GET` | `/approvals/summary` | 角标与分类计数（SQL `GROUP BY category, kind` 聚合），并返回历史箱归档总条数 `history_total`（与 `box=history` 同口径） |
 | `GET` | `/approvals/pending-map` | 批量查询资产列表的待审徽标映射（按逐行可见性过滤，跨租户零泄露；`include_actionable=true` 时同步包含 `CHANGES_REQUESTED` / `STALE`，`test_case` 对同源项目 `case:read` 成员可见） |
 | `GET` | `/approvals/{id}` | 审批详情（含脱敏 `detail_json`、`source_preview`、`target_existing_preview` Diff、影响面、门禁报告、`CASE` 字段级 `diff`/`target_case_tier`/`can_preserve_golden`、审计时间线与当前可执行 `actions`） |
 | `GET` | `/approvals/{id}/evidence-trace` | `CASE_*` 审批附带执行证据的受控只读代理 |

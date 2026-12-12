@@ -1469,6 +1469,41 @@ async def test_approval_list_uses_detail_summary_and_pending_map_is_tenant_scope
             await db.commit()
 
 
+async def test_summary_history_total_matches_history_box() -> None:
+    """概览里的历史条数必须与历史箱列表 total 一致（同一口径，避免两处漂移）。"""
+    admin = await _admin()
+    svc = ApprovalService()
+    baseline = (await svc.get_summary(user=admin))["history_total"]
+    suffix = uuid.uuid4().hex[:8]
+    async with open_bypass_session() as db:
+        row = ApprovalRequest(
+            kind="ASSET_PUBLISH",
+            category="ASSET",
+            status=ApprovalStatus.APPROVED.value,
+            target_scope="DOMAIN",
+            resource_type="caliber",
+            resource_id=987600000 + int(suffix, 16) % 1000,
+            requested_by_id=int(admin.id),
+            requested_by_name="admin",
+            title="历史条数口径校验",
+            dedupe_key=f"HISTORY-TOTAL:{suffix}",
+        )
+        db.add(row)
+        await db.commit()
+        approval_id = int(row.id)
+    try:
+        summary = await svc.get_summary(user=admin)
+        history = await svc.list_approvals(user=admin, box="history", page_size=1)
+        assert summary["history_total"] == baseline + 1
+        assert summary["history_total"] == history["total"]
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                delete(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+            )
+            await db.commit()
+
+
 async def test_expire_overdue_only_updates_pending_rows() -> None:
     from datetime import timedelta
 

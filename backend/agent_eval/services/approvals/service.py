@@ -820,6 +820,24 @@ class ApprovalService:
             "target_exists", detail["target_exists"].as_boolean(),
         )
 
+    def _history_base_conditions(
+        self, user: CurrentUser
+    ) -> list[ColumnElement[bool]]:
+        """历史箱口径：我发起或我审批过、且已结束（非在途 / 非过期）。
+
+        列表（``box='history'``）与概览计数共用，避免两处口径漂移；
+        令牌项目过滤由调用方追加。
+        """
+        return [
+            or_(
+                ApprovalRequest.requested_by_id == int(user.id),
+                ApprovalRequest.reviewer_id == int(user.id),
+            ),
+            ~ApprovalRequest.status.in_(
+                [ApprovalStatus.PENDING.value, ApprovalStatus.STALE.value]
+            ),
+        ]
+
     async def list_approvals(
         self,
         *,
@@ -845,15 +863,7 @@ class ApprovalService:
             elif box == "outgoing":
                 conditions = [ApprovalRequest.requested_by_id == user.id]
             else:  # history
-                conditions = [
-                    or_(
-                        ApprovalRequest.requested_by_id == user.id,
-                        ApprovalRequest.reviewer_id == user.id,
-                    ),
-                    ~ApprovalRequest.status.in_(
-                        [ApprovalStatus.PENDING.value, ApprovalStatus.STALE.value]
-                    ),
-                ]
+                conditions = self._history_base_conditions(user)
             # MCP-01：个人令牌只能看到令牌范围（项目锁 / 白名单 / 请求级绑定项目）内的审批单
             token_scope_sql = self._token_scope_condition(user)
             if token_scope_sql is not None:
@@ -973,9 +983,24 @@ class ApprovalService:
                     by_category.get(str(category), 0) + count
                 )
                 by_kind[str(kind)] = by_kind.get(str(kind), 0) + count
+            # 历史箱无「待办」语义，卡片显示归档总条数，口径与列表保持一致。
+            history_conditions = self._history_base_conditions(user)
+            token_scope_sql = self._token_scope_condition(user)
+            if token_scope_sql is not None:
+                history_conditions.append(token_scope_sql)
+            history_total = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(ApprovalRequest)
+                        .where(*history_conditions)
+                    )
+                ).scalar_one()
+            )
             return {
                 "incoming_total": incoming_total,
                 "outgoing_pending": outgoing_pending,
+                "history_total": history_total,
                 "by_category": by_category,
                 "by_kind": by_kind,
             }

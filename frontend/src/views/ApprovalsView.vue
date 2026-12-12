@@ -224,13 +224,10 @@ onMounted(loadSummary)
         <div class="flex items-start justify-between gap-2">
           <span class="eyebrow">历史记录</span>
           <span
-            class="flex h-6 w-6 items-center justify-center rounded-full border"
-            :class="box === 'history' ? 'border-brand/30 bg-white text-brand' : 'border-line bg-white text-slate-400'"
-            aria-hidden="true"
+            class="text-[24px] font-semibold leading-none tracking-[-0.02em] tabular-nums"
+            :class="box === 'history' ? 'text-brand' : hasSummary ? 'text-ink' : 'text-slate-400'"
           >
-            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="m9 6 6 6-6 6" />
-            </svg>
+            {{ summary ? summary.history_total : '—' }}
           </span>
         </div>
         <p class="mt-2 text-[11px] leading-relaxed text-slate-500">

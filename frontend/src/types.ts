@@ -3096,6 +3096,8 @@ export interface ApprovalListResponse {
 export interface ApprovalSummary {
   incoming_total: number
   outgoing_pending: number
+  /** 历史箱（我发起或我审批过、且已结束）的归档总条数 */
+  history_total: number
   by_category: Record<string, number>
   by_kind: Record<string, number>
 }
