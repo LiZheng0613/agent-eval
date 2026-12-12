@@ -1176,6 +1176,27 @@ const platformHealth = ref<{
   log_files?: number
   event_bus?: { remote_enabled?: boolean }
 } | null>(null)
+// 健康卡不放大字号：5 等分 KPI 卡里用「状态点 + 组件名」，颜色即结论，
+// 不再重复写“正常”，与 24px 数值保持同一顶部对齐和 32px 行盒。
+const healthItems = computed(() => {
+  const data = platformHealth.value
+  if (!data) return []
+  const redisUp = data.redis === 'up'
+  return [
+    {
+      name: 'DB',
+      label: data.db === 'up' ? '正常' : '异常',
+      tone: data.db === 'up' ? 'text-emerald-600' : 'text-rose-600',
+      dot: data.db === 'up' ? 'bg-emerald-500' : 'bg-rose-500',
+    },
+    {
+      name: 'Redis',
+      label: redisUp ? '正常' : '降级',
+      tone: redisUp ? 'text-emerald-600' : 'text-amber-600',
+      dot: redisUp ? 'bg-emerald-500' : 'bg-amber-500',
+    },
+  ]
+})
 const logStats = ref<{
   total_files?: number
   total_bytes?: number
@@ -1786,19 +1807,31 @@ const topFacts = computed(() => factStats.value.filter((item) => item.passed < i
         </div>
         <div class="card p-4">
           <p class="text-xs text-slate-500">当前版本</p>
-          <p class="mt-1 font-mono text-sm font-medium text-ink">{{ workerPool.app_version || '—' }}</p>
+          <p
+            class="mt-1 truncate text-2xl font-semibold text-ink"
+            :title="workerPool.app_version || '—'"
+          >
+            {{ workerPool.app_version || '—' }}
+          </p>
         </div>
-        <div class="card flex flex-col justify-between p-4">
+        <div class="card p-4">
           <p class="text-xs text-slate-500">组件健康状态</p>
-          <div v-if="platformHealth" class="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
-            <span class="rounded-full px-2 py-0.5 font-medium" :class="platformHealth.db === 'up' ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'">
-              DB {{ platformHealth.db === 'up' ? '正常' : '异常' }}
-            </span>
-            <span class="rounded-full px-2 py-0.5 font-medium" :class="platformHealth.redis === 'up' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'">
-              Redis {{ platformHealth.redis === 'up' ? '正常' : '降级' }}
+          <div
+            v-if="healthItems.length"
+            class="mt-1 flex min-h-8 flex-wrap items-center gap-x-2.5 gap-y-1 text-base font-semibold"
+          >
+            <span
+              v-for="item in healthItems"
+              :key="item.name"
+              class="inline-flex items-center gap-1 whitespace-nowrap"
+              :title="`${item.name} ${item.label}`"
+              :aria-label="`${item.name} ${item.label}`"
+            >
+              <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="item.dot" aria-hidden="true" />
+              <span :class="item.tone">{{ item.name }}</span>
             </span>
           </div>
-          <p v-else class="mt-1 text-xs text-slate-400">—</p>
+          <p v-else class="mt-1 flex min-h-8 items-center text-base font-semibold text-slate-300">—</p>
         </div>
       </div>
 
