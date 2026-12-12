@@ -350,11 +350,49 @@ export const executionFixtures: Record<number, Record<string, unknown>> = {
   10233: dynamicDetail,
 }
 
+/** 演示项目：前端守卫会把裸路径补成 /p/:code/...，需要「上次项目」记忆。 */
+const PROJECT_CODE = process.env.E2E_PROJECT_CODE ?? 'ask-bill-dev'
+
+const workspacesPayload = {
+  domains: [
+    {
+      domain: { id: 1, code: 'ask-bill', name: '问账', description: null, is_active: true },
+      projects: [
+        {
+          id: 1,
+          domain_id: 1,
+          code: PROJECT_CODE,
+          name: '问账开发',
+          stage: 'DEV',
+          description: '',
+          max_concurrency: 20,
+          trace_retention_days: 14,
+          execution_retention_days: 30,
+          task_retention_days: 30,
+          is_active: true,
+          role: 'SYSTEM_ADMIN',
+          role_name: '系统管理员',
+          role_source: 'PLATFORM',
+          permissions: profile.permissions,
+          can_manage_domain: true,
+        },
+      ],
+      domain_role: 'DOMAIN_OWNER',
+      domain_role_name: '域管理员',
+      domain_permissions: ['domain:read'],
+    },
+  ],
+  current_project_id: 1,
+  has_domain_role: true,
+}
+
 /** 拦截 API 并注入登录态；只依赖 Vite dev server，不依赖后端。 */
 export async function installExpectedAnswerMock(page: Page): Promise<void> {
-  await page.addInitScript(() => {
+  await page.addInitScript((projectCode: string) => {
     localStorage.setItem('agent_eval_token', 'expected-answer-e2e-token')
-  })
+    localStorage.setItem('agent_eval_user', 'admin')
+    localStorage.setItem('agent_eval_last_project:admin', projectCode)
+  }, PROJECT_CODE)
 
   await page.route('**/api/v1/**', async (route) => {
     const url = new URL(route.request().url())
@@ -363,6 +401,9 @@ export async function installExpectedAnswerMock(page: Page): Promise<void> {
       route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
 
     if (path.endsWith('/auth/me')) return reply(profile)
+    if (path.endsWith('/workspaces/my')) return reply(workspacesPayload)
+    // WS 票据不可用：前端会退回轮询，避免真实 WebSocket 用假 token 握后被 4401 清号。
+    if (path.endsWith('/auth/ws-ticket')) return reply({ code: 'UNAVAILABLE' }, 503)
     if (path.endsWith('/notifications')) return reply([])
 
     const executionMatch = path.match(/\/executions\/(\d+)$/)

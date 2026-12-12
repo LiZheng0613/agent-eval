@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 
 const AI_DRAFT_STORAGE_KEY = 'agent-eval:ai-draft:v1'
+/** 演示项目编码：接口在 P0-12 之后必须显式携带项目上下文。 */
+const PROJECT_CODE = process.env.E2E_PROJECT_CODE ?? 'ask-bill-dev'
 
 async function seedAuth(page: Page): Promise<void> {
   const response = await page.request.post('/api/v1/auth/login', {
@@ -8,16 +10,21 @@ async function seedAuth(page: Page): Promise<void> {
   })
   expect(response.ok()).toBeTruthy()
   const { access_token: token } = await response.json()
-  await page.addInitScript((value: string) => {
-    localStorage.setItem('agent_eval_token', value)
-  }, token)
+  await page.addInitScript(
+    (value: { token: string; projectCode: string }) => {
+      localStorage.setItem('agent_eval_token', value.token)
+      localStorage.setItem('agent_eval_user', 'admin')
+      localStorage.setItem('agent_eval_last_project:admin', value.projectCode)
+    },
+    { token, projectCode: PROJECT_CODE },
+  )
 }
 
 async function api(page: Page, path: string, method = 'GET') {
   const token = await page.evaluate(() => localStorage.getItem('agent_eval_token'))
   return page.request.fetch(`/api/v1${path}`, {
     method,
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}`, 'X-Project-Code': PROJECT_CODE },
   })
 }
 
@@ -47,14 +54,17 @@ async function generateDraft(page: Page, prompt: string): Promise<void> {
   await expect(page.getByText('将回填').first()).toBeVisible({ timeout: 30_000 })
 }
 
-test('未登录访问会跳转登录页，登录后进入用例资产', async ({ page }) => {
+test('未登录访问会跳转登录页，登录后进入项目态大盘', async ({ page }) => {
   await page.goto('/cases')
   await expect(page).toHaveURL(/\/login/)
   await page.locator('#username').fill('admin')
   await page.locator('#password').fill('admin123')
   await page.getByRole('button', { name: '进入控制台' }).click()
+  // P0-12 之后默认落地项目态大盘（/p/:code/dashboard），不再是裸 /cases。
+  await expect(page).toHaveURL(/\/p\/[^/]+\/dashboard/)
+  await page.goto('/cases')
   await expect(page.getByText('用例资产', { exact: true }).first()).toBeVisible()
-  await expect(page).toHaveURL(/\/cases/)
+  await expect(page).toHaveURL(/\/p\/[^/]+\/cases/)
 })
 
 async function deleteCaseByCode(page: Page, code: string): Promise<void> {

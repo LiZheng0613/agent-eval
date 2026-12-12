@@ -6,15 +6,23 @@ import { expect, test, type Page } from '@playwright/test'
  * - 用例 A 修改并保存后，切到用例 B 不会带出 A 的值，保存 B 也不会反向覆盖 A。
  */
 
+/** 演示项目编码：接口在 P0-12 之后必须显式携带项目上下文。 */
+const PROJECT_CODE = process.env.E2E_PROJECT_CODE ?? 'ask-bill-dev'
+
 async function seedAuth(page: Page): Promise<void> {
   const response = await page.request.post('/api/v1/auth/login', {
     data: { username: 'admin', password: 'admin123' },
   })
   expect(response.ok()).toBeTruthy()
   const { access_token: token } = await response.json()
-  await page.addInitScript((value: string) => {
-    localStorage.setItem('agent_eval_token', value)
-  }, token)
+  await page.addInitScript(
+    (value: { token: string; projectCode: string }) => {
+      localStorage.setItem('agent_eval_token', value.token)
+      localStorage.setItem('agent_eval_user', 'admin')
+      localStorage.setItem('agent_eval_last_project:admin', value.projectCode)
+    },
+    { token, projectCode: PROJECT_CODE },
+  )
   await page.goto('/cases')
 }
 
@@ -24,6 +32,7 @@ async function api(page: Page, path: string, method = 'GET', data?: unknown) {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
+      'X-Project-Code': PROJECT_CODE,
       ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     ...(data === undefined ? {} : { data }),

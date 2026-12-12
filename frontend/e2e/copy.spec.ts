@@ -28,6 +28,7 @@ const CASE_RESET_FIELDS = new Set([
   'reviewed_by',
   'dataset_version',
   'dedupe_hash',
+  'lineage_key',
   'environment_name',
   'simulator_template_code',
   'judge_template_code',
@@ -62,15 +63,23 @@ const TASK_RESET_FIELDS = new Set([
   'available_actions',
 ])
 
+/** 演示项目编码：接口在 P0-12 之后必须显式携带项目上下文。 */
+const PROJECT_CODE = process.env.E2E_PROJECT_CODE ?? 'ask-bill-dev'
+
 async function seedAuth(page: Page): Promise<void> {
   const response = await page.request.post('/api/v1/auth/login', {
     data: { username: 'admin', password: 'admin123' },
   })
   expect(response.ok()).toBeTruthy()
   const { access_token: token } = await response.json()
-  await page.addInitScript((value: string) => {
-    localStorage.setItem('agent_eval_token', value)
-  }, token)
+  await page.addInitScript(
+    (value: { token: string; projectCode: string }) => {
+      localStorage.setItem('agent_eval_token', value.token)
+      localStorage.setItem('agent_eval_user', 'admin')
+      localStorage.setItem('agent_eval_last_project:admin', value.projectCode)
+    },
+    { token, projectCode: PROJECT_CODE },
+  )
   // 先打开应用，保证后续 api() 能读到 localStorage 中的 token。
   await page.goto('/cases')
 }
@@ -87,7 +96,9 @@ async function api(
     method,
     headers: {
       Authorization: `Bearer ${token}`,
-      ...(projectId === undefined ? {} : { 'X-Project-Id': String(projectId) }),
+      ...(projectId === undefined
+        ? { 'X-Project-Code': PROJECT_CODE }
+        : { 'X-Project-Id': String(projectId) }),
       ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     ...(data === undefined ? {} : { data }),
@@ -147,6 +158,22 @@ async function requestVariableValueInput(page: Page, key: string) {
   throw new Error(`未找到请求变量 ${key}`)
 }
 
+/** 后端在建/复制时会把事实项里的 null 容差归一为 0，比较前先对齐。 */
+function normalizeCaseValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeCaseValue)
+  if (!value || typeof value !== 'object') return value
+  const source = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(source)) {
+    if (key === 'tolerance' && item === null) {
+      out[key] = 0
+      continue
+    }
+    out[key] = normalizeCaseValue(item)
+  }
+  return out
+}
+
 /** 遍历源用例 API 返回的所有字段，断言副本没有缺失或串值。 */
 function expectCaseCopied(
   source: Record<string, any>,
@@ -156,7 +183,10 @@ function expectCaseCopied(
   for (const key of Object.keys(source)) {
     if (CASE_RESET_FIELDS.has(key)) continue
     const expected = key in overrides ? overrides[key] : source[key]
-    expect(copied[key], `复制后字段 ${key} 缺失或与源用例不一致`).toEqual(expected)
+    expect(
+      normalizeCaseValue(copied[key]),
+      `复制后字段 ${key} 缺失或与源用例不一致`,
+    ).toEqual(normalizeCaseValue(expected))
   }
   expect(copied.code).toBe(`${source.code}-COPY`)
   expect(copied.name).toBe(`${source.name}（副本）`)
@@ -374,9 +404,13 @@ test('单轮答案契约复制：事实包络 / 响应契约 / 取数计划完�
 
     expectCaseCopied(source, copied)
     // 额外显式断言最易丢失的嵌套结构
-    expect(copied.answer_envelope).toEqual(source.answer_envelope)
-    expect(copied.response_contract).toEqual(source.response_contract)
-    expect(copied.plan_spec).toEqual(source.plan_spec)
+    expect(normalizeCaseValue(copied.answer_envelope)).toEqual(
+      normalizeCaseValue(source.answer_envelope),
+    )
+    expect(normalizeCaseValue(copied.response_contract)).toEqual(
+      normalizeCaseValue(source.response_contract),
+    )
+    expect(normalizeCaseValue(copied.plan_spec)).toEqual(normalizeCaseValue(source.plan_spec))
     // 事实取证结论应随内容保留
     expect(copied.answer_envelope.must[0].verification_status).toBe('VERIFIED')
     expect(copied.answer_envelope.must[0].evidence_ref).toBe('EVID-E2E-001')
@@ -670,7 +704,7 @@ test('环境复制：max_concurrency 原样带入副本', async ({ page }) => {
     const row = page.getByRole('row').filter({ hasText: code }).first()
     await expect(row).toBeVisible()
     await row.getByRole('button', { name: '更多', exact: true }).click()
-    await page.getByRole('menuitem', { name: '复制环境' }).click()
+    await page.getByRole('menuitem', { name: '复制', exact: true }).click()
     await expect(
       page.getByRole('heading', { name: `复制环境 · 基于 ${code}` }),
     ).toBeVisible()
@@ -713,8 +747,9 @@ test('环境协议模板：clone-template 默认 10，sync-protocol 不覆盖目
   const projectsRes = await api(page, '/workspaces/projects')
   expect(projectsRes.ok()).toBeTruthy()
   const projects = (await projectsRes.json()) as Array<{ id: number; code: string }>
+  // 协议模板共享要求同域对端：ask-bill-dev / ask-bill-qa 同属「问账」域。
   const targetProject = projects.find((item) => item.code === 'ask-bill-qa')
-  const sourceProject = projects.find((item) => item.code === 'ask-cause-qa')
+  const sourceProject = projects.find((item) => item.code === 'ask-bill-dev')
   if (!targetProject || !sourceProject || targetProject.id === sourceProject.id) {
     test.skip()
     return
@@ -893,7 +928,7 @@ test('批量任务复制：复用新建界面，完整带入用例范围与执�
     // 不自动启动，避免 e2e 触发真实执行
     await page.getByRole('checkbox', { name: '创建后立即启动' }).uncheck()
 
-    await page.getByRole('button', { name: /创建并执行（2 条）/ }).click()
+    await page.getByRole('button', { name: /创建任务（2 条）/ }).click()
     await page.waitForURL(/\/tasks\/\d+$/)
     await expect(page.getByRole('heading', { name: '复制批量任务' })).toBeHidden()
     copiedTaskId = Number(new URL(page.url()).pathname.split('/').pop())

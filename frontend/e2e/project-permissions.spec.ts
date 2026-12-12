@@ -13,7 +13,7 @@ async function loginAs(page: Page, credentials: { username: string; password: st
   await page.goto('/login')
   await page.locator('#username').fill(credentials.username)
   await page.locator('#password').fill(credentials.password)
-  await page.getByRole('button', { name: /登录/ }).click()
+  await page.getByRole('button', { name: '进入控制台' }).click()
   await expect(page).not.toHaveURL(/\/login/)
 }
 
@@ -32,7 +32,8 @@ test('项目执行者（平台权限为空）可见用例 / 任务 / 设置页�
   await page.goto('/settings')
   await expect(page.getByRole('button', { name: /环境/ }).first()).toBeVisible()
 
-  // 平台级管理入口（用户 / 角色）对项目执行者不可见
+  // 平台级管理入口（用户 / 角色）对项目执行者不可见：
+  // 账号只保留通知类自助权限，任何平台管理权限都不应出现。
   const me = await page.evaluate(async () => {
     const token = localStorage.getItem('agent_eval_token')
     const response = await fetch('/api/v1/auth/me', {
@@ -40,5 +41,8 @@ test('项目执行者（平台权限为空）可见用例 / 任务 / 设置页�
     })
     return response.json()
   })
-  expect(me.permissions ?? []).toEqual([])
+  const managementPermissions = (me.permissions ?? []).filter(
+    (code: string) => !code.startsWith('notification:'),
+  )
+  expect(managementPermissions).toEqual([])
 })

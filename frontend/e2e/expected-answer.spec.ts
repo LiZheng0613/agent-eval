@@ -12,7 +12,7 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('默认进入对话流，切换对照模式后展示单轮期望答案与差异', async ({ page }) => {
-  await page.goto('/trace?execution=10231')
+  await page.goto('/traces/10231')
 
   await expect(page.getByRole('button', { name: '对话', exact: true })).toHaveAttribute(
     'aria-pressed',
@@ -37,7 +37,7 @@ test('默认进入对话流，切换对照模式后展示单轮期望答案与�
 })
 
 test('静态多轮：逐轮对照与规则命中、数值差异', async ({ page }) => {
-  await page.goto('/trace?execution=10232')
+  await page.goto('/traces/10232')
   await page.getByRole('button', { name: '对照', exact: true }).click()
 
   await expect(page.locator('.cmpcard')).toHaveCount(2)
@@ -57,7 +57,7 @@ test('静态多轮：逐轮对照与规则命中、数值差异', async ({ page 
 })
 
 test('动态多轮：三轮对照、隐藏信息释放与实体级最终答案差异', async ({ page }) => {
-  await page.goto('/trace?execution=10233')
+  await page.goto('/traces/10233')
   await page.getByRole('button', { name: '对照', exact: true }).click()
 
   await expect(page.locator('.cmpcard')).toHaveCount(3)
