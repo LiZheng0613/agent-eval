@@ -560,10 +560,13 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         参数语义（MCP-10）：``project_id`` / ``project_code`` 是**作用域参数**，决定本次
         请求的项目上下文；其中 ``project_id`` 在 ``inbox`` 动作下同时作为**过滤条件**
         （只返回该项目的通知）。连接已绑定项目时，``project_id`` 必须与绑定项目一致。
+
+        本工具属于用户级自服务（按用户隔离，不依赖项目上下文）：未绑定连接项目的多项目令牌
+        **无需传项目**即可调用，此时收件箱返回本人全部有权项目的通知。
         """
 
         async def _run() -> McpToolResult:
-            async with project_scope(project_id, project_code):
+            async with project_scope(project_id, project_code, project_required=False):
                 return await manage_notifications_impl(
                     client,
                     action=action,
@@ -598,11 +601,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         """查看平台统一告警、任务终态与流转通知。
 
         ``project_id`` / ``project_code`` 是作用域参数；``project_id`` 同时作为收件箱过滤条件。
-        连接已绑定项目时，``project_id`` 必须与绑定项目一致。
+        连接已绑定项目时，``project_id`` 必须与绑定项目一致。本工具属于用户级自服务：
+        未绑定连接项目的多项目令牌无需传项目即可调用。
         """
 
         async def _run() -> McpToolResult:
-            async with project_scope(project_id, project_code):
+            async with project_scope(project_id, project_code, project_required=False):
                 return await notifications(
                     client,
                     limit=limit,

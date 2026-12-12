@@ -344,7 +344,7 @@ class Settings(BaseSettings):
     # OpenCode Serve 允许访问的工作目录白名单（逗号分隔绝对路径）；为空表示不限制目录范围（仍校验规范化）
     opencode_allowed_directories: str = ""
 
-    # ---------- MCP（个人自用 Streamable HTTP 接入）----------
+    # ---------- MCP（Streamable HTTP；生产强制用户绑定令牌）----------
     # 是否启用并挂载 /mcp 端点
     mcp_enabled: bool = True
     # Streamable HTTP 端点路径（无尾斜杠，避免 POST /mcp 被 307 重定向）

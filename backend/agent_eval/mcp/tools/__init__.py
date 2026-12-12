@@ -130,7 +130,10 @@ def _set_effective_project(project_id: int | None) -> Any:
 
 @asynccontextmanager
 async def project_scope(
-    project_id: int | None = None, project_code: str | None = None
+    project_id: int | None = None,
+    project_code: str | None = None,
+    *,
+    project_required: bool = True,
 ):
     """单次工具调用级项目解析（ARCH-007 §6.1；MCP-02 / MCP-04 连接级强锁定）。
 
@@ -142,6 +145,10 @@ async def project_scope(
       显式指定的项目必须落在令牌白名单内；
     * ``GLOBAL`` 超管令牌与开发兼容模式：保持原有的单次覆盖语义。
 
+    ``project_required=False`` 仅用于**用户级自服务工具**（通知收件箱 / 订阅管理）：这类工具的
+    后端接口按用户隔离而不依赖项目上下文，未指定项目时不需要项目参数，``project_id`` 仅作为
+    可选的过滤条件。
+
     传 ``project_code`` 时会尽力解析真实 ``project.id`` 写入 ``mcp_project_id_var``，
     使两阶段确认指纹中的项目身份与请求头完全一致（P0-01）。
     """
@@ -149,7 +156,7 @@ async def project_scope(
     bound_project_id = mcp_project_id_var.get()
     connection_locked = scope_type in ("PROJECT", "USER") and bound_project_id is not None
     if project_id is None and project_code is None:
-        if scope_type == "USER" and bound_project_id is None:
+        if scope_type == "USER" and bound_project_id is None and project_required:
             raise BackendError(
                 400,
                 "MCP_PROJECT_REQUIRED",
@@ -405,7 +412,7 @@ def filter_tools_for_token(tools: list[Any]) -> list[Any]:
 
 
 def register_all_tools(mcp: Any, client: InternalBackendClient) -> None:
-    """注册全部 35 个工具（7 个业务域）。"""
+    """注册全部 42 个工具（7 个业务域、9 个工具模块）。"""
     from agent_eval.mcp.tools import (
         admin,
         approvals,

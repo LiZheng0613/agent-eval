@@ -170,6 +170,14 @@ flowchart LR
 
 | `scope_type` | 前缀 | 签发资格 | 作用范围与实时校验 |
 | :--- | :--- | :--- | :--- |
-| **`PROJECT`** | `ae_pat_` | 持 `project:tokens:self` 或 `project:tokens:manage` 的成员 | 锁定单一 `project_id`（单团队）；生效权限 = `实时团队权限 ∩ token.scopes`（剔除 `PAT_FORBIDDEN_PERMISSIONS`）；移出团队即同事务吊销 |
-| **`USER`** | `ae_pat_` | 任意已入组用户 | `project_id=NULL`，可选 `allowed_project_ids` 白名单；调用时经 `X-Project-Id`/`project_code` 动态算权交集；严禁访问平台管理面（`403 MCP_PLATFORM_FORBIDDEN`） |
+| **`PROJECT`** | `ae_pat_` | 持 `project:tokens:self` 或 `project:tokens:manage` 的成员 | 锁定单一 `project_id`（单团队）；生效权限 = `实时团队权限 ∩ token.scopes`（剔除 `PAT_FORBIDDEN_PERMISSIONS`）；移出团队即同事务吊销。**MCP 默认推荐**：连接配置自带 `X-Project-Id`，任何跨项目请求头或工具参数都会被拒绝 |
+| **`USER`** | `ae_pat_` | 任意已入组用户（至少在 1 个可访问项目持令牌签发资格） | `project_id=NULL`，**新签发时必须声明非空 `allowed_project_ids` 白名单**（存量未声明的令牌保持兼容，跟随本人全部有权项目）；调用时经 `X-Project-Id` / `project_code` 解析目标项目并校验白名单；严禁访问平台管理面（`403 MCP_PLATFORM_FORBIDDEN`） |
 | **`GLOBAL`** | `ae_adm_` | **仅 `SYSTEM_ADMIN`**（强制显式非空 `scopes` 与有效期，最长 365 天） | 平台与全团队；每次请求实时校验签发者仍为活跃 `SYSTEM_ADMIN` |
+
+令牌的签发与失效规则（`services/auth/tokens.py`、`services/auth/service.py`）：
+
+- **有效期必填**：新签发的 `PROJECT` / `USER` 令牌必须设置有效期（`expires_in_days` 或 `expires_at`，上限 365 天）；存量无有效期的令牌保持可用。
+- **改密即吊销**：管理员重置密码与用户自行修改密码都会在同一事务内吊销该账号全部未吊销令牌，并在审计 `detail` 中记录 `revoked_tokens`。
+- **令牌不能自举**：任何令牌都不能签发、枚举、吊销令牌或再次查看明文；身份敏感的工作空间接口对个人令牌一律拒绝。
+- **个人令牌的项目约束是纵深防御**：除项目解析入口外，统一审批服务与权限计算函数同样按令牌的项目锁 / 白名单裁剪，令牌只能查看、处置其项目范围内的审批单。
+- **不回退默认项目**：未锁定项目的个人令牌在请求未携带项目头时保持未绑定（项目级接口返回 403），不会落到 `DEFAULT_PROJECT_CODE`。

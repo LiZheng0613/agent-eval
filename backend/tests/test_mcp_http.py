@@ -3,7 +3,7 @@
 覆盖：
 
 * ``POST /mcp``（无尾斜杠）直接 200，无 307；
-* 33 Tools / 8 Resources / 5 Prompts 的注册契约、outputSchema 与 annotations；
+* 42 Tools / 11 Resources / 6 Prompts 的注册契约、outputSchema 与 annotations；
 * ``tools/call`` 返回 ``structuredContent`` + 兼容文本 + ResourceLink；
 * Origin 防护：非法 Origin 403，白名单 / 无 Origin 放行；
 * 用例域读写闭环（create → detail → revisions → update → delete）。
@@ -426,7 +426,9 @@ async def test_search_cases_returns_compact_summary(mcp_client: httpx.AsyncClien
 # --------------------------------------------------------------------------- #
 
 
-async def _mint_user_pat(allowed_codes: list[str]) -> dict:
+async def _mint_user_pat(
+    allowed_codes: list[str], *, scopes: list[str] | None = None
+) -> dict:
     """签发一枚 USER 令牌：持有人是 ask-bill-dev / ask-bill-qa 的 PROJECT_RUNNER。"""
     from test_rbac_and_onboarding import _login, _make_user
 
@@ -457,7 +459,7 @@ async def _mint_user_pat(allowed_codes: list[str]) -> dict:
             headers=headers,
             json={
                 "name": "mcp-user-pat",
-                "scopes": ["case:read"],
+                "scopes": scopes or ["case:read"],
                 "scope_type": "USER",
                 "allowed_project_ids": [project_ids[code] for code in allowed_codes],
                 "expires_in_days": 30,
@@ -664,6 +666,45 @@ async def test_tool_result_echoes_effective_project(mcp_client: httpx.AsyncClien
 # --------------------------------------------------------------------------- #
 
 MCP_AUDIT_SECRET_MARKER = "SUPER-SECRET-ARG-VALUE-7f3a"
+
+
+async def test_user_token_reads_cross_project_inbox_without_project(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """通知收件箱是用户级自服务，不属于项目级工具：未绑定连接项目的 USER 令牌无需传项目即可读取，
+    且不会被过滤到某个项目或回退到默认项目。"""
+    world = await _mint_user_pat(
+        ["ask-bill-dev"], scopes=["case:read", "notification:read"]
+    )
+    try:
+        headers = _pat_headers(world)
+        for request_id, name, arguments in (
+            (104, "list_notifications", {"limit": 5, "compact": True}),
+            (105, "manage_notifications", {"action": "inbox", "limit": 5, "compact": True}),
+        ):
+            response = await rpc(
+                mcp_client,
+                "tools/call",
+                {"name": name, "arguments": arguments},
+                request_id=request_id,
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            content = response.json()["result"]["structuredContent"]
+            assert content["ok"] is True, content
+            assert content.get("error") is None
+        # 项目级工具仍然必须显式传项目
+        blocked = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "search_cases", "arguments": {}},
+            request_id=106,
+            headers=headers,
+        )
+        blocked_content = blocked.json()["result"]["structuredContent"]
+        assert blocked_content["error"]["code"] == "MCP_PROJECT_REQUIRED"
+    finally:
+        await _revoke_user_pat(world)
 
 
 async def _mcp_audit_rows(**filters: Any) -> list[SysAuditLog]:

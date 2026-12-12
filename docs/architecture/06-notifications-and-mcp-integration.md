@@ -62,8 +62,10 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 ### 2.1 传输架构与安全边界
 
 - **协议端点**：`POST /mcp`（FastMCP `stateless_http=True, json_response=True`，通过 `httpx.ASGITransport` 进程内直调 `/api/v1`，零额外端口、完全复用三层 RBAC / PG `FORCE RLS` / 审计溯源）；
-- **生产强鉴权**：强制使用用户绑定令牌（`PROJECT` / `USER` `ae_pat_*` 或超管专属 `GLOBAL` `ae_adm_*`），每次请求按 **`实时三层权限 ∩ token.scopes`** 同时裁剪 `tools/list` 与 `resources/list`；`tools/call` 对隐藏/无权工具在入口 fail-closed 拒绝，口径与 `tools/list` 100% 一致；所有操作项目内资源的工具均支持可选 `project_id` / `project_code` 单次切换项目；浏览器 `Origin` 须在 `CORS_ORIGINS` 白名单内；`MCP_ALLOW_DEV_BYPASS=false`（生产启动强制校验）；
-- **两阶段确认门禁（`mcp/confirm.py`）**：破坏性/不可逆操作（如 `manage_approvals(action="approve")`、`control_task(action="abort")`、删除/清理等）首次调用不带 `confirm_token` 仅返回预览与 120s 一次性 `confirm_token`（Valkey 仅存 `actor + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。`manage_notifications` 已补齐 `create_channel` / `update_channel` / `delete_channel`，其中 `delete_channel` 同样接入两阶段确认。
+- **生产强鉴权**：强制使用用户绑定令牌（`PROJECT` / `USER` `ae_pat_*` 或超管专属 `GLOBAL` `ae_adm_*`），每次请求按 **`实时三层权限 ∩ token.scopes`** 同时裁剪 `tools/list` 与 `resources/list`；`tools/call` 对隐藏/无权工具在入口 fail-closed 拒绝，口径与 `tools/list` 100% 一致；浏览器 `Origin` 须在 `CORS_ORIGINS` 白名单内；`MCP_ALLOW_DEV_BYPASS=false`（生产启动强制校验）；
+- **连接级项目绑定（防误操作其他项目）**：`PROJECT` 令牌锁定单一项目；`USER` 令牌受 `allowed_project_ids` 白名单约束。连接头携带 `X-Project-Id` / `X-Project-Code` 时整个连接锁定到该项目，工具参数再传其他项目返回 `403 MCP_PROJECT_LOCKED`；连接头未携带项目时，调用项目级工具必须显式传入白名单内的 `project_id` / `project_code`，否则返回 `400 MCP_PROJECT_REQUIRED`，**绝不回退默认项目**。通知收件箱 / 订阅管理属于用户级自服务，不受该约束；审批单只能查看、处置令牌范围（项目锁 / 白名单 / 连接绑定项目）内的记录；所有工具返回值统一回显本次生效的 `project`（`id` / `code` / `name`）。
+- **两阶段确认门禁（`mcp/confirm.py`）**：删除、批量导入、立即执行或启动 / 重跑任务、发布到业务域、发布 Prompt 新版本、候选转正 / 转交、覆盖环境变量池、关闭密钥脱敏（`mask_secrets=false`）以及审批通过 / 驳回 / 退回等高危或不可逆动作，首次调用不带 `confirm_token` 仅返回预览（文案以 `[项目: 名称 (code)]` 开头）与 120s 一次性 `confirm_token`（Valkey 仅存 `用户 + 令牌 + tool + action + project + params` 的 SHA-256 指纹，不存明文密钥），确认后携相同参数与 `confirm_token` 再次调用才原子消费并执行。普通单条用例增改与执行标注不需要确认。
+- **审计与大响应保护**：每次 `tools/call` 落一条 `mcp.tool.call` 审计（工具名、参数名、生效项目、令牌 ID、结果；**不记录参数值**），并与 Web / 直接调用 REST 的写操作审计区分调用通道；原始报文、导出记录、版本快照、事实取证与任务失败聚合均有字节或条数上限（`MCP_RAW_MAX_BYTES`），超限时标记 `truncated=true`。
 
 ### 2.2 全量 MCP 能力清单（42 Tools / 11 Resources / 6 Prompts）
 
@@ -91,10 +93,10 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
 
 ### 2.3 客户端快速接入（OpenCode / Cursor / Claude Desktop）
 
-在 Web 界面右上角「MCP 令牌」或个人中心 `/me` 签发 `USER` 级 `ae_pat_*` 令牌（推荐 scopes：只读排障用 `notification:read, dashboard:read, task:read, execution:read, case:read`；审批闭环再加 `case_flow:promote_approve` / 对应写权与 `notification:subscribe_self`）：
+在 Web 界面右上角「MCP 令牌」或个人中心 `/me` 签发令牌。**推荐 `PROJECT` 单项目令牌**：锁定单个项目，生成的连接配置自带 `X-Project-Id`，Agent 无法切换到其他项目；仅在确实需要跨项目巡检时使用 `USER` 多项目令牌（必须声明项目白名单）。推荐 scopes：只读排障用 `notification:read, dashboard:read, task:read, execution:read, case:read`；审批闭环再加 `case_flow:promote_approve` / 对应写权与 `notification:subscribe_self`。
 
 ```json
-// OpenCode (opencode.json)
+// OpenCode (opencode.json) —— 单项目令牌：X-Project-Id 由「一键复制 mcpServers JSON」自动生成
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
@@ -102,7 +104,10 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
       "type": "remote",
       "url": "https://<平台域名>/mcp",
       "enabled": true,
-      "headers": { "Authorization": "Bearer ae_pat_替换为你的令牌" }
+      "headers": {
+        "Authorization": "Bearer ae_pat_替换为你的令牌",
+        "X-Project-Id": "替换为项目 ID"
+      }
     }
   }
 }
@@ -115,10 +120,16 @@ scope: Notifications / WebSocket / Webhook & SPI / MCP Streamable HTTP / PAT / C
     "agent-eval": {
       "url": "https://<平台域名>/mcp",
       "type": "http",
-      "headers": { "Authorization": "Bearer ae_pat_替换为你的令牌" }
+      "headers": {
+        "Authorization": "Bearer ae_pat_替换为你的令牌",
+        "X-Project-Id": "替换为项目 ID"
+      }
     }
   }
 }
 ```
 
-首连后先调用 `get_my_context()` 获取有权访问的项目列表，多项目令牌通过工具参数 `project_id` 或 `project_code` 动态切换目标项目。
+首连后先调用 `get_my_context()` 查看令牌类型、连接绑定项目（`connection_bound_project_id`）与可访问的项目清单。目标项目的确定规则：
+
+- **连接头带 `X-Project-Id` / `X-Project-Code`**（或使用 `PROJECT` 令牌）：连接锁定该项目，工具参数再传其他项目会被拒绝；
+- **`USER` 令牌不带连接头**：每次调用项目级工具都必须传入白名单内的 `project_id` 或 `project_code`，不传返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）；通知收件箱等用户级自服务工具除外。

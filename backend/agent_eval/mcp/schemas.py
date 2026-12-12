@@ -5,8 +5,9 @@
 1. 官方 Python MCP SDK 依据返回类型注解自动生成 ``outputSchema``；
 2. 工具实际返回的 ``structuredContent`` 必须与 ``outputSchema`` 完全一致。
 
-因此所有 33 个工具都返回 :class:`McpToolResult`，业务失败通过
+因此所有 42 个工具都返回 :class:`McpToolResult`，业务失败通过
 ``ok=False`` + :class:`McpErrorDetail` 表达，而不是抛出裸异常。
+每次结果的 ``project`` 字段回显本次调用实际生效的项目（平台级调用为 ``None``）。
 """
 
 from __future__ import annotations
