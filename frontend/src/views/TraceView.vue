@@ -6,6 +6,8 @@ import { getToken, notifyAuthExpired, openWebSocket } from '../api/client'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusPill from '../components/StatusPill.vue'
+import ExecutionNav from '../components/ExecutionNav.vue'
+import ExecutionQueueDrawer from '../components/ExecutionQueueDrawer.vue'
 import CaseTraceInspector from './components/CaseTraceInspector.vue'
 import type {
   BatchTask,
@@ -19,12 +21,21 @@ import { formatDateTime, formatMs } from '../utils/format'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import type { BreadcrumbItem } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
+import { useWorkspaceStore } from '../stores/workspace'
+import { useExecutionQueue } from '../composables/useExecutionQueue'
+import {
+  DEFAULT_EXECUTION_QUEUE_QUERY,
+  buildExecutionQueueRouteQuery,
+  parseExecutionQueueRoute,
+} from '../utils/executionQueue'
 import { canRefreshTelemetry, telemetryStatusLabel } from './components/case-trace/telemetry'
 
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
 const breadcrumb = useBreadcrumbStore()
+const workspace = useWorkspaceStore()
+const queue = useExecutionQueue()
 
 const detail = ref<ExecutionDetail | null>(null)
 const loadingDetail = ref(false)
@@ -120,6 +131,240 @@ const initialTab = computed(() => {
   return typeof value === 'string' && value ? value : null
 })
 
+// ---------------------------------------------------------- 执行级翻看队列
+const queueEnabled = computed(() => origin.value === 'task')
+const queueOpen = ref(false)
+const queueVisible = computed(
+  () => queueEnabled.value && (queue.attached.value || queue.locating.value || queue.unlocated.value),
+)
+const navInfo = computed(() => queue.positionInfo.value)
+
+let queueAttachStarted = false
+
+function buildTraceQueueQuery(execution: number): Record<string, string> {
+  let context: Record<string, string>
+  if (queue.attached.value) {
+    context = queue.backQuery()
+  } else {
+    const parsed = parseExecutionQueueRoute(route.query)
+    context = buildExecutionQueueRouteQuery({
+      taskId: parsed.taskId ?? detail.value?.task_id ?? 0,
+      page: parsed.page,
+      pageSize: parsed.pageSize ?? 30,
+      scope: parsed.scope,
+      focusId: execution,
+      query: parsed.query,
+    })
+  }
+  const next: Record<string, string> = {
+    execution: String(execution),
+    from: 'task',
+    ...context,
+  }
+  // Trace 自身的页签状态保留；聊天检索 / 轮次抽屉属于单条执行，切换时清空。
+  const tab = typeof route.query.tab === 'string' ? route.query.tab : ''
+  if (tab) next.tab = tab
+  if (route.query.cmp === '1') next.cmp = '1'
+  return next
+}
+
+function syncQueueContextUrl(): void {
+  const id = executionId.value
+  if (!id) return
+  void router.replace({
+    name: 'trace',
+    params: { id: String(id) },
+    query: buildTraceQueueQuery(id),
+  })
+}
+
+function switchExecution(id: number): void {
+  if (!Number.isFinite(id) || id === executionId.value) return
+  // 切换前立即断开旧连接并让在途详情请求失效，避免旧执行数据覆盖新页面。
+  disconnectSocket()
+  detailLoadSeq += 1
+  livePhase.value = { phase: null, turnIndex: null }
+  queue.selectById(id)
+  if (detail.value) syncBreadcrumb(detail.value)
+  void router.replace({
+    name: 'trace',
+    params: { id: String(id) },
+    query: buildTraceQueueQuery(id),
+  })
+  window.scrollTo({ top: 0, behavior: 'auto' })
+}
+
+async function moveExecution(direction: -1 | 1): Promise<void> {
+  if (!queue.attached.value || queue.locating.value || queue.unlocated.value || queue.loadingDir.value) return
+  try {
+    const target = await queue.move(direction)
+    if (!target) {
+      const scopeLabel = queue.scope.value === 'failed' ? '未通过范围' : '当前筛选'
+      toast.info(
+        direction > 0
+          ? `已经是${scopeLabel}下的最后一条`
+          : `已经是${scopeLabel}下的第一条`,
+      )
+      return
+    }
+    if (target !== executionId.value) switchExecution(target)
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function toggleQueue(): void {
+  if (!queueVisible.value) return
+  queueOpen.value = !queueOpen.value
+  if (queueOpen.value) {
+    void queue.preload().catch((exc) => toast.error(errorMessage(exc)))
+    void queue.ensureFailedTotal()
+  }
+}
+
+async function changeQueueScope(next: 'all' | 'failed'): Promise<void> {
+  if (queue.scope.value === next) return
+  try {
+    const target = await queue.activateScope(next)
+    if (target && target !== executionId.value) {
+      switchExecution(target)
+    } else {
+      syncQueueContextUrl()
+    }
+    if (next === 'failed' && queue.positionInfo.value.total === 0) {
+      toast.info('当前筛选下没有未通过的执行记录')
+    }
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+async function loadMoreQueue(): Promise<void> {
+  try {
+    await queue.loadMore()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function selectFromQueue(id: number): void {
+  // 点击用例即完成一次跳转，抽屉不再保持展开；需要继续翻看时用右下角气泡。
+  queueOpen.value = false
+  if (id !== executionId.value) switchExecution(id)
+}
+
+async function retryQueueLocate(): Promise<void> {
+  if (!executionId.value || !queueEnabled.value) return
+  const taskId = detail.value?.task_id ?? Number(route.query.eq_task) ?? 0
+  if (!taskId) return
+  queueAttachStarted = false
+  await queue.attach({
+    projectId: workspace.currentProject?.id ?? 0,
+    taskId,
+    taskCode: relationTask.value?.code ?? '',
+    focusId: executionId.value,
+    pageHint: 1,
+    pageSize: 30,
+    query: { ...DEFAULT_EXECUTION_QUEUE_QUERY },
+    scope: 'all',
+    failedTotal: null,
+  })
+  queueAttachStarted = true
+  if (queue.attached.value) syncQueueContextUrl()
+}
+
+async function attachExecutionQueue(): Promise<void> {
+  if (!queueEnabled.value || !executionId.value || queueAttachStarted) return
+  const taskId = detail.value?.task_id ?? Number(route.query.eq_task) ?? 0
+  if (!taskId) return
+  queueAttachStarted = true
+  const parsed = parseExecutionQueueRoute(route.query)
+  await queue.attach({
+    projectId: workspace.currentProject?.id ?? 0,
+    taskId,
+    taskCode: relationTask.value?.code ?? '',
+    focusId: executionId.value,
+    pageHint: parsed.page,
+    pageSize: parsed.pageSize ?? 30,
+    query: parsed.query,
+    scope: parsed.scope,
+    failedTotal: null,
+  })
+  if (!queueEnabled.value) {
+    queueOpen.value = false
+    return
+  }
+  if (detail.value) queue.updateRow(detail.value)
+  void queue.ensureFailedTotal()
+  if (queue.attached.value) syncQueueContextUrl()
+  try {
+    const target = await queue.ensureScopeTarget()
+    if (target && target !== executionId.value) {
+      switchExecution(target)
+    } else if (detail.value) {
+      syncBreadcrumb(detail.value)
+    }
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function taskBackQuery(): Record<string, string> {
+  if (queue.attached.value) return queue.backQuery()
+  const fallback: Record<string, string> = {}
+  Object.entries(route.query).forEach(([key, value]) => {
+    if (typeof value === 'string' && (key.startsWith('eq_') || key === 'focus')) {
+      fallback[key] = value
+    }
+  })
+  return fallback
+}
+
+function taskDetailPath(taskId: number): string {
+  const params = new URLSearchParams(taskBackQuery())
+  const suffix = params.toString()
+  return `/tasks/${taskId}${suffix ? `?${suffix}` : ''}`
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return (
+    target.tagName === 'INPUT' ||
+    target.tagName === 'TEXTAREA' ||
+    target.tagName === 'SELECT' ||
+    target.isContentEditable
+  )
+}
+
+function hasOpenDialog(): boolean {
+  return [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].some(
+    (element) =>
+      element.getAttribute('aria-hidden') !== 'true' &&
+      getComputedStyle(element).display !== 'none' &&
+      element.getBoundingClientRect().width > 0,
+  )
+}
+
+function onQueueKeydown(event: KeyboardEvent): void {
+  if (!queueEnabled.value || !queue.attached.value) return
+  if (event.key === 'Escape') {
+    if (hasOpenDialog()) return
+    if (queueOpen.value) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      queueOpen.value = false
+    }
+    return
+  }
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+  if (event.repeat || event.isComposing) return
+  const key = event.key.toLowerCase()
+  if (key !== 'j' && key !== 'k') return
+  if (isEditableTarget(event.target) || hasOpenDialog()) return
+  event.preventDefault()
+  void moveExecution(key === 'j' ? -1 : 1)
+}
+
 function syncBreadcrumb(data: ExecutionDetail | null): void {
   if (!data) {
     breadcrumb.clear()
@@ -134,7 +379,7 @@ function syncBreadcrumb(data: ExecutionDetail | null): void {
     }
   } else if (data.task_id) {
     trail.push({ label: '批量任务', to: '/tasks' })
-    trail.push({ label: '任务详情', to: `/tasks/${data.task_id}` })
+    trail.push({ label: '任务详情', to: taskDetailPath(data.task_id) })
   } else if (data.case_id) {
     trail.push({ label: '用例资产', to: '/cases' })
     trail.push({ label: '用例详情', to: `/cases/${data.case_id}` })
@@ -183,7 +428,13 @@ async function loadDetail(id: number, options: { silent?: boolean } = {}): Promi
 
 function openTask(): void {
   if (detail.value?.task_id) {
-    void router.push({ name: 'task-detail', params: { id: String(detail.value.task_id) } })
+    const navigation = {
+      name: 'task-detail',
+      params: { id: String(detail.value.task_id) },
+      query: queueEnabled.value ? taskBackQuery() : undefined,
+    }
+    if (queueEnabled.value) void router.replace(navigation)
+    else void router.push(navigation)
   }
 }
 
@@ -578,13 +829,57 @@ watch(executionActive, (active) => {
   }
 })
 
+// 进入批量任务来源的单笔详情时，读取 URL 上下文并建立冻结队列。
+watch(
+  [() => detail.value?.task_id, executionId, origin],
+  () => {
+    if (origin.value !== 'task') {
+      queueOpen.value = false
+      return
+    }
+    void attachExecutionQueue()
+  },
+  { immediate: true },
+)
+
+// 当前执行标记 / 状态 / 得分更新时，只原地刷新队列行，不重排冻结队列。
+watch(
+  detail,
+  (next) => {
+    if (!next) return
+    if (queue.attached.value && next.task_id && queue.snapshot.value?.taskId !== next.task_id) {
+      queueAttachStarted = false
+      queue.reset()
+      void attachExecutionQueue()
+      return
+    }
+    if (queue.snapshot.value?.focusId === next.id) queue.updateRow(next)
+  },
+  { flush: 'post' },
+)
+
+// 浏览器前进 / 后退或外部深链切换 execution 时，让队列焦点跟随路由。
+watch(executionId, (id) => {
+  if (!id || !queueEnabled.value || !queue.attached.value) return
+  if (queue.snapshot.value?.focusId === id) return
+  if (queue.selectById(id)) {
+    if (detail.value) syncBreadcrumb(detail.value)
+    return
+  }
+  queueAttachStarted = false
+  void attachExecutionQueue()
+})
+
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('keydown', onQueueKeydown, true)
 })
 
 onBeforeUnmount(() => {
   unmounted = true
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('keydown', onQueueKeydown, true)
+  queueOpen.value = false
   // 让在途请求的响应失效，避免组件卸载后再写回状态。
   detailLoadSeq += 1
   disconnectSocket()
@@ -603,15 +898,41 @@ onBeforeUnmount(() => {
 <template>
   <div class="space-y-4">
     <template v-if="executionId">
-      <button
-        class="inline-flex items-center gap-1 text-xs text-slate-500 transition hover:text-ink"
-        @click="goBack"
-      >
-        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="m15 18-6-6 6-6" />
-        </svg>
-        {{ backLabel }}
-      </button>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <button
+          class="inline-flex items-center gap-1 text-xs text-slate-500 transition hover:text-ink"
+          @click="goBack"
+        >
+          <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="m15 18-6-6 6-6" />
+          </svg>
+          {{ backLabel }}
+        </button>
+
+        <div v-if="queueVisible" class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition"
+            :class="
+              queueOpen
+                ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
+                : 'border-line bg-white text-slate-600 hover:border-slate-300 hover:text-slate-800'
+            "
+            :aria-expanded="queueOpen"
+            aria-controls="execution-queue"
+            @click="toggleQueue"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7h16M4 12h10M4 17h13" />
+              <path d="m16 10 3 2-3 2" />
+            </svg>
+            结果队列
+            <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-slate-100 px-1 text-[8.5px] font-semibold tabular-nums text-slate-600">
+              {{ queue.failedTotal.value ?? '—' }}
+            </span>
+          </button>
+        </div>
+      </div>
 
       <PageHeader eyebrow="Case execution · 单笔执行结果">
         <template #title>
@@ -734,19 +1055,65 @@ onBeforeUnmount(() => {
 
       <div v-if="loadError && !detail" class="card">
         <EmptyState title="执行记录不存在或已删除" :description="loadError">
-          <button class="btn-primary btn-xs mt-2" @click="router.push({ name: 'dashboard' })">
-            返回测试大盘
-          </button>
+          <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
+            <button class="btn-ghost btn-xs" @click="router.push({ name: 'dashboard' })">
+              返回测试大盘
+            </button>
+            <button
+              v-if="queueVisible"
+              class="btn-primary btn-xs"
+              :disabled="!queue.attached.value || navInfo.atEnd"
+              @click="moveExecution(1)"
+            >
+              继续下一条
+            </button>
+          </div>
         </EmptyState>
       </div>
 
       <CaseTraceInspector
         v-else
+        :key="detail?.id ?? 'loading'"
         :detail="detail"
         :loading="loadingDetail"
         :running="executionActive"
         :initial-tab="initialTab"
         @updated="onDetailUpdated"
+      />
+
+      <div
+        v-if="queueVisible && !queueOpen"
+        class="fixed bottom-6 right-6 z-30 rounded-full bg-white shadow-[0_16px_40px_-18px_rgba(15,23,42,0.5)]"
+      >
+        <ExecutionNav
+          compact
+          :position="navInfo.position"
+          :total="navInfo.total"
+          :at-start="navInfo.atStart"
+          :at-end="navInfo.atEnd"
+          :loading="queue.loadingDir.value"
+          :locating="queue.locating.value"
+          :unlocated="queue.unlocated.value"
+          @prev="moveExecution(-1)"
+          @next="moveExecution(1)"
+          @retry="retryQueueLocate"
+        />
+      </div>
+
+      <ExecutionQueueDrawer
+        :open="queueOpen"
+        :rows="queue.drawerRows.value"
+        :scope="queue.scope.value"
+        :current-id="queue.snapshot.value?.focusId ?? detail?.id ?? executionId"
+        :all-total="queue.allTotal.value"
+        :failed-total="queue.failedTotal.value"
+        :loaded-pages="queue.loadedPages.value"
+        :page-count="queue.pageCount.value"
+        :loading-more="queue.loadingMore.value"
+        @close="queueOpen = false"
+        @select="selectFromQueue"
+        @scope="changeQueueScope"
+        @load-more="loadMoreQueue"
       />
     </template>
 

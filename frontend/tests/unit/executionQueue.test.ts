@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import {
+  DEFAULT_EXECUTION_QUEUE_QUERY,
+  buildExecutionQueueRouteQuery,
+  createExecutionQueueSnapshot,
+  executionQueueApiQuery,
+  executionQueuePosition,
+  executionQueueQuerySignature,
+  executionQueueStorageKey,
+  isFailedExecution,
+  mergeExecutionQueuePage,
+  parseExecutionQueueRoute,
+  replaceExecutionQueueRow,
+  scopedExecutionQueuePlacements,
+  setExecutionQueueFocus,
+  toExecutionQueueRow,
+} from '../../src/utils/executionQueue.ts'
+import type { ExecutionQueueRowSource } from '../../src/utils/executionQueue.ts'
+
+function row(
+  id: number,
+  status = 'PASS',
+  overrides: Partial<ExecutionQueueRowSource> = {},
+): ExecutionQueueRowSource {
+  return {
+    id,
+    task_id: 7,
+    case_id: 1000 + id,
+    case_code: `CASE-${id}`,
+    case_name: `用例 ${id}`,
+    status,
+    attempt_no: 1,
+    pass_flag: status === 'PASS',
+    total_score: status === 'PASS' ? 96 : 42,
+    latency_ms: 2000,
+    ...overrides,
+  }
+}
+
+test('解析 URL 上下文：eq_ 参数、默认最新尝试与非法值收敛', () => {
+  const parsed = parseExecutionQueueRoute(
+    {
+      eq_task: '12',
+      eq_page: '3',
+      eq_size: '20',
+      eq_status: 'FAIL',
+      eq_keyword: '  合同金额 ',
+      eq_mark: 'MARKED',
+      eq_min: '40',
+      eq_max: '59.99',
+      eq_sort: 'score_desc',
+      eq_scope: 'failed',
+      focus: '9102',
+    },
+    DEFAULT_EXECUTION_QUEUE_QUERY,
+  )
+  assert.equal(parsed.taskId, 12)
+  assert.equal(parsed.page, 3)
+  assert.equal(parsed.pageSize, 20)
+  assert.equal(parsed.focusId, 9102)
+  assert.equal(parsed.scope, 'failed')
+  assert.deepEqual(parsed.query, {
+    latest_per_case: true,
+    status: 'FAIL',
+    keyword: '合同金额',
+    mark_status: 'MARKED',
+    min_score: 40,
+    max_score: 59.99,
+    sort: 'score_desc',
+  })
+
+  const fallback = parseExecutionQueueRoute({ eq_page: '-1', eq_size: '9999', eq_sort: 'nope' })
+  assert.equal(fallback.page, 1)
+  assert.equal(fallback.pageSize, null)
+  assert.equal(fallback.query.sort, '')
+})
+
+test('URL 序列化只写非默认筛选，并保留 focus / scope', () => {
+  const route = buildExecutionQueueRouteQuery({
+    taskId: 12,
+    page: 2,
+    pageSize: 30,
+    scope: 'failed',
+    focusId: 9102,
+    query: {
+      latest_per_case: false,
+      status: 'FAIL',
+      keyword: '金额',
+      mark_status: 'UNMARKED',
+      min_score: 0,
+      max_score: 60,
+      sort: 'latency_desc',
+    },
+  })
+  assert.deepEqual(route, {
+    eq_page: '2',
+    eq_size: '30',
+    eq_latest: '0',
+    eq_task: '12',
+    focus: '9102',
+    eq_status: 'FAIL',
+    eq_keyword: '金额',
+    eq_mark: 'UNMARKED',
+    eq_min: '0',
+    eq_max: '60',
+    eq_sort: 'latency_desc',
+    eq_scope: 'failed',
+  })
+})
+
+test('队列快照：跨页合并、focus 重定位与全量位置计数', () => {
+  const page1 = Array.from({ length: 10 }, (_, index) => row(30 - index))
+  const snapshot = createExecutionQueueSnapshot({
+    projectId: 1,
+    taskId: 7,
+    query: DEFAULT_EXECUTION_QUEUE_QUERY,
+    page: 1,
+    pageSize: 10,
+    total: 25,
+    rows: page1,
+    focusId: 28,
+    failedTotal: null,
+  })
+  const start = executionQueuePosition(snapshot, 'all')
+  assert.deepEqual(start, {
+    position: 3,
+    total: 25,
+    inScope: true,
+    atStart: false,
+    atEnd: false,
+  })
+
+  const page2 = Array.from({ length: 10 }, (_, index) => row(20 - index))
+  const merged = mergeExecutionQueuePage(snapshot, 2, page2, 25)
+  assert.ok(merged.pages['2'])
+  assert.equal(merged.focusPage, 1)
+  assert.equal(merged.focusIndex, 2)
+
+  const moved = setExecutionQueueFocus(merged, 20)
+  const lastPagePosition = executionQueuePosition(moved, 'all')
+  assert.equal(moved.focusPage, 2)
+  assert.equal(moved.focusIndex, 0)
+  assert.equal(lastPagePosition.position, 11)
+  assert.equal(lastPagePosition.atEnd, false)
+
+  const page3 = Array.from({ length: 5 }, (_, index) => row(5 - index))
+  const complete = setExecutionQueueFocus(mergeExecutionQueuePage(merged, 3, page3, 25), 1)
+  const endPosition = executionQueuePosition(complete, 'all')
+  assert.equal(endPosition.position, 25)
+  assert.equal(endPosition.atEnd, true)
+})
+
+test('队列顺序与列表一致：运行中优先，其余按 id 倒序', () => {
+  const rows = createExecutionQueueSnapshot({
+    projectId: 1,
+    taskId: 7,
+    query: DEFAULT_EXECUTION_QUEUE_QUERY,
+    page: 1,
+    pageSize: 10,
+    total: 4,
+    rows: [
+      row(1, 'FAIL'),
+      row(2, 'RUNNING'),
+      row(3, 'PENDING'),
+      row(4, 'PASS'),
+    ],
+    focusId: 2,
+  })
+  assert.deepEqual(
+    rows.pages['1'].map((item) => item.id),
+    [2, 3, 4, 1],
+  )
+  const manual = createExecutionQueueSnapshot({
+    projectId: 1,
+    taskId: 7,
+    query: { ...DEFAULT_EXECUTION_QUEUE_QUERY, sort: 'score_desc' },
+    page: 1,
+    pageSize: 10,
+    total: 4,
+    rows: [
+      row(1, 'FAIL'),
+      row(2, 'RUNNING'),
+      row(3, 'PENDING'),
+      row(4, 'PASS'),
+    ],
+    focusId: 2,
+  })
+  assert.deepEqual(
+    manual.pages['1'].map((item) => item.id),
+    [1, 2, 3, 4],
+  )
+})
+
+test('未通过范围：失败状态口径、位置与总数', () => {
+  const rows = [
+    row(10, 'PASS'),
+    row(9, 'FAIL'),
+    row(8, 'ERROR'),
+    row(7, 'ABORTED'),
+    row(6, 'MAX_TURNS_EXCEEDED'),
+    row(5, 'REPETITION_ABORT'),
+  ]
+  const snapshot = createExecutionQueueSnapshot({
+    projectId: 1,
+    taskId: 7,
+    query: DEFAULT_EXECUTION_QUEUE_QUERY,
+    page: 1,
+    pageSize: 10,
+    total: 6,
+    rows,
+    focusId: 8,
+    failedTotal: 4,
+  })
+  const failed = scopedExecutionQueuePlacements(snapshot, 'failed')
+  assert.deepEqual(
+    failed.map((item) => item.row.id),
+    [9, 8, 6, 5],
+  )
+  assert.equal(isFailedExecution('REPETITION_ABORT'), true)
+  assert.equal(isFailedExecution('ABORTED'), false)
+
+  const position = executionQueuePosition(snapshot, 'failed')
+  assert.deepEqual(position, {
+    position: 2,
+    total: 4,
+    inScope: true,
+    atStart: false,
+    atEnd: false,
+  })
+})
+
+test('队列行更新：状态与得分原地替换，不改变队列位置', () => {
+  const snapshot = createExecutionQueueSnapshot({
+    projectId: 1,
+    taskId: 7,
+    query: DEFAULT_EXECUTION_QUEUE_QUERY,
+    page: 1,
+    pageSize: 10,
+    total: 2,
+    rows: [row(2, 'PASS'), row(1, 'FAIL')],
+    focusId: 2,
+    failedTotal: 1,
+  })
+  const updated = replaceExecutionQueueRow(snapshot, {
+    ...row(2, 'FAIL'),
+    total_score: 12,
+  })
+  const placement = updated.pages['1'][0]
+  assert.equal(placement.status, 'FAIL')
+  assert.equal(placement.total_score, 12)
+  assert.equal(updated.focusId, 2)
+  assert.equal(updated.focusIndex, 0)
+})
+
+test('筛选签名与存储 key 对同一口径稳定、对不同口径隔离', () => {
+  const base = { ...DEFAULT_EXECUTION_QUEUE_QUERY }
+  const same = { ...base, keyword: '金额' }
+  const different = { ...base, status: 'FAIL' }
+  assert.equal(executionQueueQuerySignature(base), executionQueueQuerySignature({ ...base }))
+  assert.notEqual(executionQueueQuerySignature(same), executionQueueQuerySignature(different))
+  assert.equal(executionQueueStorageKey(1, 7, base), executionQueueStorageKey(1, 7, { ...base }))
+  assert.notEqual(executionQueueStorageKey(1, 7, base), executionQueueStorageKey(2, 7, base))
+})
+
+test('API 查询参数与默认筛选保持一致，空值不下发', () => {
+  assert.deepEqual(executionQueueApiQuery(DEFAULT_EXECUTION_QUEUE_QUERY), {
+    latest_per_case: true,
+    status: undefined,
+    keyword: undefined,
+    mark_status: undefined,
+    min_score: undefined,
+    max_score: undefined,
+    sort: undefined,
+  })
+  const api = executionQueueApiQuery({
+    ...DEFAULT_EXECUTION_QUEUE_QUERY,
+    status: 'FAIL',
+    keyword: '金额',
+    sort: 'score_asc',
+    min_score: 0,
+  })
+  assert.equal(api.status, 'FAIL')
+  assert.equal(api.keyword, '金额')
+  assert.equal(api.sort, 'score_asc')
+  assert.equal(api.min_score, 0)
+  assert.equal(api.max_score, undefined)
+})
+
+test('行字段裁剪：只保留抽屉展示所需字段', () => {
+  const compact = toExecutionQueueRow({
+    ...row(3, 'FAIL'),
+    case_description: '不会进入快照',
+    answer: '不会进入快照',
+  } as ExecutionQueueRowSource & Record<string, unknown>)
+  assert.equal(compact.case_code, 'CASE-3')
+  assert.equal(compact.status, 'FAIL')
+  assert.equal('case_description' in compact, false)
+  assert.equal('answer' in compact, false)
+})

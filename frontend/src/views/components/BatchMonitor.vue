@@ -49,11 +49,12 @@ const props = withDefaults(
     executionMinScore?: number | null
     executionMaxScore?: number | null
     executionSort?: ExecutionSort
+    focusExecutionId?: number | null
     exporting?: boolean
     retryCandidates?: TaskRetryCandidates | null
     analysisProgress?: TaskAnalysisProgress | null
   }>(),
-  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', exporting: false, retryCandidates: null, analysisProgress: null },
+  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', focusExecutionId: null, exporting: false, retryCandidates: null, analysisProgress: null },
 )
 
 const emit = defineEmits<{
@@ -1293,6 +1294,9 @@ onBeforeUnmount(clearFilterTimer)
               v-for="item in sortedExecutions"
               :key="item.id"
               class="cursor-pointer"
+              :class="{ 'execution-row-focus': focusExecutionId === item.id }"
+              :data-execution-id="item.id"
+              :aria-current="focusExecutionId === item.id ? 'true' : undefined"
               @click="emit('select-execution', item.id)"
             >
               <td v-if="selectionAvailable" class="td">

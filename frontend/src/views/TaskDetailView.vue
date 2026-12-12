@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useConfirm } from '../composables/useConfirm'
@@ -39,10 +39,21 @@ import {
 import { useToastStore } from '../stores/toast'
 import { usePermissions } from '../composables/usePermissions'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
+import { useWorkspaceStore } from '../stores/workspace'
+import {
+  buildExecutionQueueRouteQuery,
+  createExecutionQueueSnapshot,
+  failedTotalFromTask,
+  isDefaultExecutionQueueQuery,
+  parseExecutionQueueRoute,
+  saveExecutionQueueSnapshot,
+} from '../utils/executionQueue'
+import type { ExecutionQueueQuery } from '../utils/executionQueue'
 
 const route = useRoute()
 const router = useRouter()
 const toast = useToastStore()
+const workspace = useWorkspaceStore()
 const { canInProject } = usePermissions()
 const confirm = useConfirm()
 
@@ -65,19 +76,26 @@ const executions = ref<CaseExecutionItem[]>([])
 const analysisProgress = ref<TaskAnalysisProgress | null>(null)
 const retryCandidates = ref<TaskRetryCandidates | null>(null)
 const executionTotal = ref(0)
-const executionPage = ref(1)
 const EXECUTION_PAGE_SIZE_OPTIONS = [10, 20, 30, 50]
+const INITIAL_EXECUTION_QUEUE_ROUTE = parseExecutionQueueRoute(route.query)
+const executionPage = ref(INITIAL_EXECUTION_QUEUE_ROUTE.page)
 const executionPageSize = ref(
-  readPageSize('taskExecutions.pageSize', 30, EXECUTION_PAGE_SIZE_OPTIONS),
+  INITIAL_EXECUTION_QUEUE_ROUTE.pageSize &&
+    EXECUTION_PAGE_SIZE_OPTIONS.includes(INITIAL_EXECUTION_QUEUE_ROUTE.pageSize)
+    ? INITIAL_EXECUTION_QUEUE_ROUTE.pageSize
+    : readPageSize('taskExecutions.pageSize', 30, EXECUTION_PAGE_SIZE_OPTIONS),
 )
-const latestPerCase = ref(true)
-const executionStatus = ref('')
-const executionKeyword = ref('')
-const executionMarkStatus = ref('')
-const executionMinScore = ref<number | null>(null)
-const executionMaxScore = ref<number | null>(null)
+const latestPerCase = ref(INITIAL_EXECUTION_QUEUE_ROUTE.query.latest_per_case)
+const executionStatus = ref(INITIAL_EXECUTION_QUEUE_ROUTE.query.status)
+const executionKeyword = ref(INITIAL_EXECUTION_QUEUE_ROUTE.query.keyword)
+const executionMarkStatus = ref<string>(INITIAL_EXECUTION_QUEUE_ROUTE.query.mark_status)
+const executionMinScore = ref<number | null>(INITIAL_EXECUTION_QUEUE_ROUTE.query.min_score)
+const executionMaxScore = ref<number | null>(INITIAL_EXECUTION_QUEUE_ROUTE.query.max_score)
 type ExecutionSort = '' | 'score_desc' | 'score_asc' | 'latency_desc' | 'latency_asc'
-const executionSort = ref<ExecutionSort>('')
+const executionSort = ref<ExecutionSort>(INITIAL_EXECUTION_QUEUE_ROUTE.query.sort as ExecutionSort)
+const focusExecutionId = ref<number | null>(INITIAL_EXECUTION_QUEUE_ROUTE.focusId)
+let focusScrollPending = Boolean(INITIAL_EXECUTION_QUEUE_ROUTE.focusId)
+let focusRunTaskId: number | null = INITIAL_EXECUTION_QUEUE_ROUTE.taskId
 const live = ref(false)
 const showCopy = ref(false)
 const showRuntimeConfig = ref(false)
@@ -210,6 +228,93 @@ function executionQuery() {
   }
 }
 
+function currentExecutionQueueQuery(): ExecutionQueueQuery {
+  return {
+    latest_per_case: latestPerCase.value,
+    status: executionStatus.value,
+    keyword: executionKeyword.value.trim(),
+    mark_status: (executionMarkStatus.value || '') as ExecutionQueueQuery['mark_status'],
+    min_score: executionMinScore.value,
+    max_score: executionMaxScore.value,
+    sort: executionSort.value,
+  }
+}
+
+/** 从执行详情返回时按 URL 恢复页码、筛选与待高亮的执行行。 */
+function hydrateExecutionQueueFromRoute(): void {
+  const parsed = parseExecutionQueueRoute(route.query)
+  executionPage.value = parsed.page
+  if (parsed.pageSize && EXECUTION_PAGE_SIZE_OPTIONS.includes(parsed.pageSize)) {
+    executionPageSize.value = parsed.pageSize
+  }
+  latestPerCase.value = parsed.query.latest_per_case
+  executionStatus.value = parsed.query.status
+  executionKeyword.value = parsed.query.keyword
+  executionMarkStatus.value = parsed.query.mark_status
+  executionMinScore.value = parsed.query.min_score
+  executionMaxScore.value = parsed.query.max_score
+  executionSort.value = parsed.query.sort as ExecutionSort
+  focusExecutionId.value = parsed.focusId
+  focusScrollPending = Boolean(parsed.focusId)
+  focusRunTaskId = parsed.taskId
+}
+
+/** 把当前执行列表上下文同步到 URL；其余非 eq_ 参数保持不变。 */
+async function syncExecutionQueryUrl(focusId: number | null = null): Promise<void> {
+  const next: Record<string, string> = {}
+  Object.entries(route.query).forEach(([key, value]) => {
+    if (key.startsWith('eq_') || key === 'focus') return
+    if (typeof value === 'string') next[key] = value
+  })
+  Object.assign(
+    next,
+    buildExecutionQueueRouteQuery({
+      taskId: task.value?.id ?? null,
+      page: executionPage.value,
+      pageSize: executionPageSize.value,
+      query: currentExecutionQueueQuery(),
+      focusId,
+    }),
+  )
+  const currentKeys = Object.keys(route.query)
+  const same =
+    Object.keys(next).length === currentKeys.length &&
+    currentKeys.every((key) => route.query[key] === next[key])
+  if (same) return
+  await router.replace({ query: next }).catch(() => undefined)
+}
+
+function captureExecutionQueue(executionId: number): void {
+  if (!task.value) return
+  const index = executions.value.findIndex((item) => item.id === executionId)
+  if (index < 0) return
+  const query = currentExecutionQueueQuery()
+  const snapshot = createExecutionQueueSnapshot({
+    projectId: workspace.currentProject?.id ?? 0,
+    taskId: task.value.id,
+    taskCode: task.value.code,
+    query,
+    page: executionPage.value,
+    pageSize: executionPageSize.value,
+    total: executionTotal.value,
+    rows: executions.value,
+    focusId: executionId,
+    failedTotal: isDefaultExecutionQueueQuery(query) ? failedTotalFromTask(task.value) : null,
+  })
+  saveExecutionQueueSnapshot(snapshot)
+}
+
+async function scrollToFocusedExecution(): Promise<void> {
+  if (!focusExecutionId.value || !focusScrollPending) return
+  await nextTick()
+  const row = document.querySelector<HTMLElement>(
+    `tr[data-execution-id="${focusExecutionId.value}"]`,
+  )
+  if (!row) return
+  focusScrollPending = false
+  row.scrollIntoView({ block: 'center', behavior: 'smooth' })
+}
+
 function matchesExecutionFilters(item: CaseExecutionItem): boolean {
   if (executionStatus.value && item.status !== executionStatus.value) return false
   const score = item.total_score
@@ -335,6 +440,7 @@ async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void>
   lastExecutionLoadAt = Date.now()
   patchRun(detail)
   syncLive(detail)
+  void scrollToFocusedExecution()
 }
 
 async function loadRoot(): Promise<void> {
@@ -795,12 +901,14 @@ async function loadExecutions(id: number): Promise<void> {
     if (!run.isLatest() || task.value?.id !== id) return
     if (executionPage.value > 1 && pageData.items.length === 0 && pageData.total > 0) {
       executionPage.value = Math.max(1, Math.ceil(pageData.total / executionPageSize.value))
+      void syncExecutionQueryUrl()
       await loadExecutions(id)
       return
     }
     executions.value = pageData.items
     executionTotal.value = pageData.total
     lastExecutionLoadAt = Date.now()
+    void scrollToFocusedExecution()
   } catch (exc) {
     if (run.isLatest() && !isAbortError(exc)) reportError(exc)
   }
@@ -914,9 +1022,13 @@ async function selectRun(runId: number, resetPage = true, force = false): Promis
   disconnectSocket()
   selectedRunId.value = runId
   analysisProgress.value = null
+  const keepFocusedRun =
+    focusRunTaskId !== null && focusRunTaskId === runId && focusExecutionId.value !== null
+  if (!keepFocusedRun) clearFocusedExecution()
   if (resetPage) executionPage.value = 1
   try {
     await loadTaskDetail(runId)
+    void syncExecutionQueryUrl(keepFocusedRun ? focusExecutionId.value : null)
   } catch (exc) {
     reportError(exc)
   }
@@ -935,23 +1047,34 @@ function changeRunsPageSize(size: number): void {
   void loadRuns()
 }
 
+function clearFocusedExecution(): void {
+  focusExecutionId.value = null
+  focusScrollPending = false
+}
+
 function changeExecutionPage(next: number): void {
   if (!task.value) return
+  clearFocusedExecution()
   executionPage.value = next
+  void syncExecutionQueryUrl()
   void loadExecutions(task.value.id)
 }
 
 function changeExecutionPageSize(size: number): void {
   executionPageSize.value = size
   savePageSize('taskExecutions.pageSize', size)
+  clearFocusedExecution()
   executionPage.value = 1
+  void syncExecutionQueryUrl()
   if (task.value) void loadExecutions(task.value.id)
 }
 
 function changeMode(next: boolean): void {
   if (latestPerCase.value === next) return
   latestPerCase.value = next
+  clearFocusedExecution()
   executionPage.value = 1
+  void syncExecutionQueryUrl()
   if (task.value) void loadExecutions(task.value.id)
 }
 
@@ -973,7 +1096,9 @@ function applyExecutionFilters(next: {
   executionMinScore.value = next.minScore
   executionMaxScore.value = next.maxScore
   executionSort.value = next.sort
+  clearFocusedExecution()
   executionPage.value = 1
+  void syncExecutionQueryUrl()
   if (task.value) void loadExecutions(task.value.id)
 }
 
@@ -1250,11 +1375,25 @@ async function stopPlan(): Promise<void> {
   }
 }
 
-function openExecution(executionId: number): void {
+async function openExecution(executionId: number): Promise<void> {
+  if (!task.value) return
+  captureExecutionQueue(executionId)
+  const queueQuery = buildExecutionQueueRouteQuery({
+    taskId: task.value.id,
+    page: executionPage.value,
+    pageSize: executionPageSize.value,
+    query: currentExecutionQueueQuery(),
+    focusId: executionId,
+  })
+  await syncExecutionQueryUrl(executionId)
   void router.push({
     name: 'trace',
     params: { id: String(executionId) },
-    query: { execution: String(executionId), from: 'task' },
+    query: {
+      execution: String(executionId),
+      from: 'task',
+      ...queueQuery,
+    },
   })
 }
 
@@ -1280,14 +1419,7 @@ watch(
     notFound.value = false
     runsPage.value = 1
     selectedRunId.value = null
-    executionPage.value = 1
-    latestPerCase.value = true
-    executionStatus.value = ''
-    executionKeyword.value = ''
-    executionMarkStatus.value = ''
-    executionMinScore.value = null
-    executionMaxScore.value = null
-    executionSort.value = ''
+    hydrateExecutionQueueFromRoute()
     void loadRoot()
   },
   { immediate: true },
@@ -1637,6 +1769,7 @@ onBeforeUnmount(() => {
             :execution-page-size="executionPageSize"
             :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
             :latest-per-case="latestPerCase"
+            :focus-execution-id="focusExecutionId"
             :execution-status="executionStatus"
             :execution-keyword="executionKeyword"
             :execution-mark-status="executionMarkStatus"
@@ -1679,6 +1812,7 @@ onBeforeUnmount(() => {
         :execution-page-size="executionPageSize"
         :execution-page-size-options="EXECUTION_PAGE_SIZE_OPTIONS"
         :latest-per-case="latestPerCase"
+        :focus-execution-id="focusExecutionId"
         :execution-status="executionStatus"
         :execution-keyword="executionKeyword"
         :execution-min-score="executionMinScore"

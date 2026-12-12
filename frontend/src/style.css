@@ -1008,3 +1008,11 @@
   .case-col-actions > * { justify-content: flex-end; }
   .case-toolbar-btn--xs { padding: 0 7px; font-size: 11px; }
 }
+
+/* 从单笔执行详情返回批量任务详情时高亮刚刚查看的行 */
+tr.execution-row-focus td {
+  background-color: #eef2ff !important;
+}
+tr.execution-row-focus td:first-child {
+  box-shadow: inset 3px 0 0 #4f46e5;
+}
