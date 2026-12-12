@@ -17,7 +17,6 @@ import type {
   ExecutionSummary,
   FactStatsOverview,
   GraderEval,
-  ProjectOwnerAnalysisProgress,
   TaskProgressEvent,
 } from '../types'
 import { errorMessage } from '../utils/errors'
@@ -32,7 +31,6 @@ import { useToastStore } from '../stores/toast'
 import { roundLabel, stripRoundSuffix } from '../utils/schedule'
 import DashboardTrendChart from './components/DashboardTrendChart.vue'
 import DashboardEnvTrendChart from './components/DashboardEnvTrendChart.vue'
-import AnalysisProgressPanel from './components/AnalysisProgressPanel.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
 import { usePermissions } from '../composables/usePermissions'
 import { isAbortError, useLatestRequest } from '../composables/useLatestRequest'
@@ -77,10 +75,6 @@ const sourceActive = ref(0)
 const sourceProbeFailed = ref(0)
 const capabilityTotal = ref(0)
 const latestEval = ref<GraderEval | null>(null)
-const ownerAnalysis = ref<ProjectOwnerAnalysisProgress | null>(null)
-const ownerAnalysisDays = ref<7 | 30>(30)
-const ownerAnalysisLoading = ref(false)
-const OWNER_ANALYSIS_DAY_OPTIONS = [7, 30] as const
 
 let refreshTimer: number | null = null
 let autoTimer: number | null = null
@@ -1013,11 +1007,6 @@ async function load(silent = false, dynamicOnly = false): Promise<boolean> {
       if (!run.isLatest()) return
       opsOverview.value = overviewData
     })
-    guard('stats:read', async () => {
-      const progress = await api.stats.ownerAnalysis({ days: ownerAnalysisDays.value })
-      if (!run.isLatest()) return
-      ownerAnalysis.value = progress
-    })
     guard('candidate:read', async () => {
       candidatePending.value = (
         await api.candidates.list({ status: 'NEW', page: 1, page_size: 1 })
@@ -1101,20 +1090,6 @@ function setEnvDays(days: 7 | 30): void {
   if (envDays.value === days) return
   envDays.value = days
   void loadEnvironmentSummary(true)
-}
-
-async function setOwnerAnalysisDays(days: 7 | 30): Promise<void> {
-  if (ownerAnalysisDays.value === days) return
-  ownerAnalysisDays.value = days
-  if (!canStats.value) return
-  ownerAnalysisLoading.value = true
-  try {
-    ownerAnalysis.value = await api.stats.ownerAnalysis({ days })
-  } catch {
-    // 责任人分析进度是辅助板块，失败保留上一次数据，不打断大盘主流程。
-  } finally {
-    ownerAnalysisLoading.value = false
-  }
 }
 
 async function refreshData(): Promise<void> {
@@ -1972,52 +1947,6 @@ onBeforeUnmount(() => {
           </table>
           <p v-if="!loading && !endedTasks.length" class="px-4 py-6 text-center text-[11px] text-ink-faint">
             还没有已结束的任务，运行一次回归后这里会显示终态结果。
-          </p>
-        </div>
-      </section>
-
-      <!-- ⑦ 失败用例分析进度 -->
-      <section v-if="canStats" class="card overflow-hidden">
-        <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3">
-          <div class="min-w-0 flex-1">
-            <h2 class="panel-title">失败用例分析进度</h2>
-            <p class="mt-0.5 text-[10.5px] text-ink-muted">
-              近 {{ ownerAnalysisDays }} 天 · 仅统计失败终态 · 同一用例取最新一次结果
-            </p>
-          </div>
-          <div class="flex flex-none flex-wrap items-center gap-2">
-            <RouterLink
-              :to="{ name: 'tasks' }"
-              class="text-[10.5px] font-medium text-brand transition hover:text-brand-deep"
-            >
-              查看批量任务 →
-            </RouterLink>
-            <div class="inline-flex gap-0.5 rounded-lg bg-slate-100 p-[2px]">
-              <button
-                v-for="days in OWNER_ANALYSIS_DAY_OPTIONS"
-                :key="days"
-                class="rounded-md px-2 py-1 text-[10px] transition"
-                :class="
-                  ownerAnalysisDays === days
-                    ? 'bg-white font-semibold text-brand-deep shadow-xs'
-                    : 'text-slate-500'
-                "
-                @click="setOwnerAnalysisDays(days)"
-              >
-                近 {{ days }} 天
-              </button>
-            </div>
-          </div>
-        </header>
-
-        <div class="px-4 py-3">
-          <AnalysisProgressPanel
-            v-if="ownerAnalysis"
-            :progress="ownerAnalysis"
-            :show-title="false"
-          />
-          <p v-else class="py-3 text-center text-[11px] text-ink-faint">
-            {{ ownerAnalysisLoading ? '正在加载失败用例分析进度…' : '暂无失败用例分析进度数据。' }}
           </p>
         </div>
       </section>
