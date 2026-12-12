@@ -589,7 +589,7 @@ async def test_pat_scope_validation_and_timezone(tenant_fixture: dict) -> None:
                 json={
                     "name": "带时区过期",
                     "scopes": ["case:read"],
-                    "expires_at": "2030-01-01T00:00:00Z",
+                    "expires_at": "2027-06-01T00:00:00Z",
                 },
             )
             assert created.status_code == 201, created.text
@@ -695,7 +695,7 @@ async def test_member_removal_revokes_pat(tenant_fixture: dict) -> None:
                 minted = await client.post(
                     f"/workspaces/projects/{project_a}/tokens",
                     headers={**owner_headers, "X-Project-Id": str(project_a)},
-                    json={"name": "人走失效", "scopes": ["case:read"]},
+                    json={"name": "人走失效", "scopes": ["case:read"], "expires_in_days": 30},
                 )
                 assert minted.status_code == 201, minted.text
                 raw = minted.json()["token"]

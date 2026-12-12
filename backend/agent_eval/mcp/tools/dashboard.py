@@ -555,7 +555,12 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         compact: bool = False,
         confirm_token: str | None = None,
     ) -> McpToolResult:
-        """收件箱、已读回执、目录、总开关、外部通道与订阅矩阵。"""
+        """收件箱、已读回执、目录、总开关、外部通道与订阅矩阵。
+
+        参数语义（MCP-10）：``project_id`` / ``project_code`` 是**作用域参数**，决定本次
+        请求的项目上下文；其中 ``project_id`` 在 ``inbox`` 动作下同时作为**过滤条件**
+        （只返回该项目的通知）。连接已绑定项目时，``project_id`` 必须与绑定项目一致。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
@@ -590,7 +595,11 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         since_id: int | None = None,
         compact: bool = False,
     ) -> McpToolResult:
-        """查看平台统一告警、任务终态与流转通知。"""
+        """查看平台统一告警、任务终态与流转通知。
+
+        ``project_id`` / ``project_code`` 是作用域参数；``project_id`` 同时作为收件箱过滤条件。
+        连接已绑定项目时，``project_id`` 必须与绑定项目一致。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):

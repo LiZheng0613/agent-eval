@@ -11,7 +11,13 @@ from agent_eval.mcp.client import InternalBackendClient
 from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import mask_payload, pagination, web_url
 from agent_eval.mcp.schemas import McpToolResult
-from agent_eval.mcp.tools import guarded, page_params, project_scope, require
+from agent_eval.mcp.tools import (
+    guarded,
+    page_params,
+    project_scope,
+    require,
+    unmask_confirmation,
+)
 
 _MANAGE = ToolAnnotations(
     readOnlyHint=False,
@@ -100,6 +106,16 @@ async def manage_environment(
     page_size: int = 20,
     confirm_token: str | None = None,
 ) -> McpToolResult:
+    if mask_secrets is False:
+        # MCP-08：关闭脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
+        pending = await unmask_confirmation(
+            tool_name="manage_environment",
+            confirm_token=confirm_token,
+            target={"action": action, "env_id": env_id},
+            subject="被测环境",
+        )
+        if pending is not None:
+            return pending
     if action == "delete":
         require(env_id, "delete 需要 env_id")
         # AUDIT-031：删除环境不可撤销，必须两阶段确认
@@ -265,6 +281,16 @@ async def environment_variables_and_debug(
     mask_secrets: bool = True,
     confirm_token: str | None = None,
 ) -> McpToolResult:
+    if mask_secrets is False:
+        # MCP-08：关闭脱敏必须两阶段确认
+        pending = await unmask_confirmation(
+            tool_name="manage_environment_variables_and_debug",
+            confirm_token=confirm_token,
+            target={"action": action, "env_id": env_id},
+            subject="环境变量池",
+        )
+        if pending is not None:
+            return pending
     if action == "list_variables":
         data = await client.request_json("GET", f"/environments/{env_id}/variables")
         return McpToolResult(
@@ -336,6 +362,16 @@ async def manage_model(
     page_size: int = 20,
     confirm_token: str | None = None,
 ) -> McpToolResult:
+    if mask_secrets is False:
+        # MCP-08：关闭 API Key 脱敏必须两阶段确认
+        pending = await unmask_confirmation(
+            tool_name="manage_model",
+            confirm_token=confirm_token,
+            target={"action": action, "model_id": model_id},
+            subject="模型注册",
+        )
+        if pending is not None:
+            return pending
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
         params: dict[str, Any] = {
@@ -590,6 +626,16 @@ async def manage_telemetry_provider(
     confirm_token: str | None = None,
 ) -> McpToolResult:
     """TelemetryProvider 管理（默认掩码 auth_config 密钥字段）。"""
+    if mask_secrets is False:
+        # MCP-08：关闭脱敏必须两阶段确认
+        pending = await unmask_confirmation(
+            tool_name="manage_telemetry_provider",
+            confirm_token=confirm_token,
+            target={"action": action, "provider_id": provider_id},
+            subject="外部 Telemetry 底座",
+        )
+        if pending is not None:
+            return pending
     if action in {"impact", "fork", "publish_to_domain", "sync", "deprecate"}:
         pid = int(require(provider_id, f"{action} 需要 provider_id"))
         return await _l2_action(
@@ -792,25 +838,30 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page: int = 1,
         page_size: int = 20,
         confirm_token: str | None = None,
+        project_id: int | None = None,
+        project_code: str | None = None,
     ) -> McpToolResult:
         """管理模拟器/裁判/用例编写模型、连通性测试及 OpenCode 目录。
 
-        ``action="delete"`` 为两阶段确认：首次调用只返回模型快照与 ``confirm_token``。
+        ``action="delete"`` 与 ``mask_secrets=False``（关闭 API Key 脱敏）均为两阶段确认：
+        首次调用只返回模型快照 / 风险提示与 ``confirm_token``。
         """
-        return await guarded(
-            lambda: manage_model(
-                client,
-                action=action,
-                model_id=model_id,
-                payload=payload,
-                keyword=keyword,
-                mask_secrets=mask_secrets,
-                page=page,
-                page_size=page_size,
-                confirm_token=confirm_token,
-            ),
-            summary="模型管理操作",
-        )
+
+        async def _run() -> McpToolResult:
+            async with project_scope(project_id, project_code):
+                return await manage_model(
+                    client,
+                    action=action,
+                    model_id=model_id,
+                    payload=payload,
+                    keyword=keyword,
+                    mask_secrets=mask_secrets,
+                    page=page,
+                    page_size=page_size,
+                    confirm_token=confirm_token,
+                )
+
+        return await guarded(_run, summary="模型管理操作")
 
     @mcp.tool(
         name="manage_prompt",

@@ -5,14 +5,16 @@
 import { computed, ref } from 'vue'
 import { copyText } from '../utils/clipboard'
 import { formatDateTime } from '../utils/format'
-import { mcpServersJson } from '../utils/mcpToken'
+import { mcpConfigScopeHint, mcpServersJson } from '../utils/mcpToken'
 import BaseModal from './BaseModal.vue'
 import { useToastStore } from '../stores/toast'
+import { useWorkspaceStore } from '../stores/workspace'
 import type { ApiTokenItem } from '../types'
 
 const props = defineProps<{ open: boolean; token: ApiTokenItem | null; secret: string }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 const toast = useToastStore()
+const workspace = useWorkspaceStore()
 
 const show = computed({
   get: () => props.open,
@@ -39,6 +41,16 @@ const status = computed(() => {
     return { label: '已过期', cls: 'bg-rose-50 text-rose-600' }
   }
   return { label: '有效', cls: 'bg-emerald-50 text-emerald-600' }
+})
+
+/** 该令牌生成的连接配置可访问哪些项目；多项目配置用警示色提示误操作风险 */
+const scopeHint = computed(() => {
+  const token = props.token
+  if (!token) return { text: '', multi: false }
+  const text = mcpConfigScopeHint(token, (id) =>
+    workspace.projects.find((project) => project.id === id)?.name ?? String(id),
+  )
+  return { text, multi: text.includes('多个项目') }
 })
 
 async function copyToken(): Promise<void> {
@@ -103,6 +115,12 @@ async function copyJson(): Promise<void> {
             {{ copyingJson ? '复制中…' : '一键复制 mcpServers JSON' }}
           </button>
         </div>
+        <p
+          class="mt-2 rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
+          :class="scopeHint.multi ? 'bg-amber-50 text-amber-800' : 'bg-emerald-50 text-emerald-800'"
+        >
+          {{ scopeHint.text }}
+        </p>
       </div>
 
       <p class="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[10.5px] leading-relaxed text-amber-800">

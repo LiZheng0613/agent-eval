@@ -8,6 +8,7 @@ P1-1 ~ P1-10（PAT 鉴权边界、通配符展开、域角色授予防线、toke
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import uuid
@@ -418,7 +419,7 @@ async def test_fix02_token_write_audit_records_real_actor_and_token_id(rbac_worl
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
         _, runner = await _login(client, rbac_world["runner"])
-        resp = await client.post("/auth/tokens", headers=runner, json={"name": "audit-probe", "scopes": ["environment:write", "environment:read"], "scope_type": "PROJECT", "project_id": bill_dev})
+        resp = await client.post("/auth/tokens", headers=runner, json={"name": "audit-probe", "scopes": ["environment:write", "environment:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_in_days": 30})
         assert resp.status_code == 201, resp.text
         tok_id, raw = int(resp.json()["id"]), resp.json()["token"]
         h = {"Authorization": f"Bearer {raw}", "X-Project-Id": str(bill_dev)}
@@ -462,7 +463,7 @@ async def test_fix02_pat_rejected_from_identity_sensitive_apis(rbac_world: dict)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
         _, lead = await _login(client, rbac_world["qa_lead"])
-        resp = await client.post("/auth/tokens", headers=lead, json={"name": "pat-probe", "scopes": ["case:read"], "scope_type": "USER"})
+        resp = await client.post("/auth/tokens", headers=lead, json={"name": "pat-probe", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [bill_qa], "expires_in_days": 30})
         assert resp.status_code == 201, resp.text
         tok_id, raw = int(resp.json()["id"]), resp.json()["token"]
         h = {"Authorization": f"Bearer {raw}", "X-Project-Id": str(bill_qa)}
@@ -551,11 +552,11 @@ async def test_fix02_project_viewer_cannot_issue_or_use_user_pat(rbac_world: dic
             resp = await client.post("/auth/tokens", headers=viewer, json={"name": "v", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": plan_dev})
             assert resp.status_code == 403, resp.text
             _, mixed = await _login(client, f"fix02_mixed_{sfx}")
-            resp = await client.post("/auth/tokens", headers=mixed, json={"name": "m", "scopes": ["case:read"], "scope_type": "USER"})
+            dev_id = await _project_in(client, mixed, "ask-bill-dev")
+            resp = await client.post("/auth/tokens", headers=mixed, json={"name": "m", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [dev_id], "expires_in_days": 30})
             assert resp.status_code == 201, resp.text
             tok_id, raw = int(resp.json()["id"]), resp.json()["token"]
             h = {"Authorization": f"Bearer {raw}"}
-            dev_id = await _project_in(client, mixed, "ask-bill-dev")
             qa_id = await _project_in(client, mixed, "ask-bill-qa")
             assert (await client.get("/cases", headers={**h, "X-Project-Id": str(dev_id)})).status_code == 200
             assert (await client.get("/cases", headers={**h, "X-Project-Id": str(qa_id)})).status_code == 403
@@ -617,7 +618,7 @@ async def test_change_password_revokes_personal_tokens() -> None:
             minted_project = await client.post(
                 "/auth/tokens",
                 headers=headers,
-                json={"name": "p", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+                json={"name": "p", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_in_days": 30},
             )
             minted_user = await client.post(
                 "/auth/tokens",
@@ -627,6 +628,7 @@ async def test_change_password_revokes_personal_tokens() -> None:
                     "scopes": ["case:read"],
                     "scope_type": "USER",
                     "allowed_project_ids": [bill_dev],
+                    "expires_in_days": 30,
                 },
             )
             assert minted_project.status_code == 201, minted_project.text
@@ -698,6 +700,117 @@ async def test_change_password_revokes_personal_tokens() -> None:
         async with open_bypass_session() as db:
             if token_ids:
                 await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(token_ids)))
+            await db.commit()
+        await _purge_users([user_id])
+
+
+async def test_personal_token_requires_expiry_and_user_token_requires_whitelist() -> None:
+    """T10（MCP-09）：新签发的 PROJECT / USER 令牌必须带有效期；USER 令牌必须带非空白名单。"""
+    sfx = uuid.uuid4().hex[:6]
+    username = f"fix09_runner_{sfx}"
+    token_ids: list[int] = []
+    async with open_bypass_session() as db:
+        await _make_user(db, username, project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),))
+        user_id = int(
+            (await db.execute(select(SysUser.id).where(SysUser.username == username))).scalar_one()
+        )
+        bill_dev = (await _project(db, "ask-bill-dev")).id
+        await db.commit()
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+            _, runner = await _login(client, username)
+            rejected = [
+                # 个人令牌不带有效期
+                {"name": "no-expiry-project", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+                # 多项目令牌不带白名单（空列表 = 全部项目，不再允许）
+                {"name": "empty-whitelist", "scopes": ["case:read"], "scope_type": "USER", "expires_in_days": 30, "allowed_project_ids": []},
+                # 多项目令牌不带有效期
+                {"name": "no-expiry-user", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [bill_dev]},
+                # 有效期超过上限
+                {"name": "too-long", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_at": (datetime.now() + timedelta(days=400)).isoformat()},
+            ]
+            for body in rejected:
+                resp = await client.post("/auth/tokens", headers=runner, json=body)
+                assert resp.status_code == 422, (body["name"], resp.text)
+
+            minted = await client.post(
+                "/auth/tokens",
+                headers=runner,
+                json={
+                    "name": "valid-project",
+                    "scopes": ["case:read"],
+                    "scope_type": "PROJECT",
+                    "project_id": bill_dev,
+                    "expires_in_days": 30,
+                },
+            )
+            assert minted.status_code == 201, minted.text
+            assert minted.json()["expires_at"] is not None
+            token_ids.append(int(minted.json()["id"]))
+
+            # 项目令牌签发端点同样必须带有效期（支持按天数声明）
+            missing = await client.post(
+                f"/workspaces/projects/{bill_dev}/tokens", headers=runner, json={"name": "x", "scopes": ["case:read"]}
+            )
+            assert missing.status_code == 422, missing.text
+            project_minted = await client.post(
+                f"/workspaces/projects/{bill_dev}/tokens",
+                headers=runner,
+                json={"name": "with-expiry", "scopes": ["case:read"], "expires_in_days": 7},
+            )
+            assert project_minted.status_code == 201, project_minted.text
+            assert project_minted.json()["expires_at"] is not None
+            token_ids.append(int(project_minted.json()["id"]))
+    finally:
+        async with open_bypass_session() as db:
+            if token_ids:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id.in_(token_ids)))
+            await db.commit()
+        await _purge_users([user_id])
+
+
+async def test_legacy_user_token_without_whitelist_or_expiry_still_resolves() -> None:
+    """T11（MCP-09）：存量「空白名单 + 无有效期」的 USER 令牌保持解析兼容，不断服。"""
+    sfx = uuid.uuid4().hex[:6]
+    username = f"fix09_legacy_{sfx}"
+    raw = f"ae_pat_{uuid.uuid4().hex}{uuid.uuid4().hex[:32]}"
+    async with open_bypass_session() as db:
+        await _make_user(
+            db,
+            username,
+            project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"), ("ask-bill-qa", "PROJECT_RUNNER")),
+        )
+        user_id = int(
+            (await db.execute(select(SysUser.id).where(SysUser.username == username))).scalar_one()
+        )
+        bill_dev = (await _project(db, "ask-bill-dev")).id
+        bill_qa = (await _project(db, "ask-bill-qa")).id
+        token = SysApiToken(
+            user_id=user_id,
+            project_id=None,
+            name="legacy-user-token",
+            token_prefix=raw[:16],
+            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            scopes=["case:read"],
+            scope_type="USER",
+            allowed_project_ids=None,
+            expires_at=None,
+        )
+        db.add(token)
+        await db.commit()
+        token_id = int(token.id)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as client:
+            headers = {"Authorization": f"Bearer {raw}"}
+            # 存量令牌未声明白名单：仍跟随本人全部有权项目
+            for project_id in (bill_dev, bill_qa):
+                resp = await client.get("/cases", headers={**headers, "X-Project-Id": str(project_id)})
+                assert resp.status_code == 200, resp.text
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(delete(SysApiToken).where(SysApiToken.id == token_id))
             await db.commit()
         await _purge_users([user_id])
 
@@ -813,7 +926,7 @@ async def test_fix02_domain_role_change_bumps_token_version_and_tokens() -> None
         try:
             _, member = await _login(client, f"fix02_dmember_{sfx}")
             bill_dev = await _project_in(client, member, "ask-bill-dev")
-            resp = await client.post("/auth/tokens", headers=member, json={"name": "p", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev})
+            resp = await client.post("/auth/tokens", headers=member, json={"name": "p", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_in_days": 30})
             assert resp.status_code == 201, resp.text
             tok_id = int(resp.json()["id"])
             # 修改派生关系：PROJECT_OWNER → PROJECT_VIEWER（失去 tokens:self）→ token_version 递增 + PAT 吊销

@@ -254,6 +254,21 @@ async def issue_token(
                 raise ForbiddenError(
                     "签发个人多项目令牌需要至少在 1 个可访问项目持有 project:tokens:self 或 project:tokens:manage 权限"
                 )
+    # MCP-09：个人令牌默认值收紧（仅约束新签发；存量 expires_at=NULL / 无白名单令牌保持解析兼容）。
+    # 校验放在资格校验之后，保证「无签发资格 → 403」的既有语义与错误码不变。
+    if scope_type != "GLOBAL":
+        max_days = int(settings.global_token_max_days)
+        if resolved_expires_at is None:
+            raise ValidationError(
+                "个人令牌必须设置有效期（expires_in_days 或 expires_at）"
+            )
+        if resolved_expires_at > now() + timedelta(days=max_days):
+            raise ValidationError(f"个人令牌有效期不能超过 {max_days} 天")
+    if scope_type == "USER" and not token.allowed_project_ids:
+        raise ValidationError(
+            "个人多项目令牌必须指定至少一个项目作为白名单（allowed_project_ids），"
+            "不再允许签发「空白名单 = 全部有权项目」的通配令牌"
+        )
     db.add(token)
     write_audit(
         db,

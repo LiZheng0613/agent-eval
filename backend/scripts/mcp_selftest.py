@@ -35,10 +35,11 @@ os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
 os.environ.setdefault("DEFAULT_PROJECT_CODE", "ask-bill-dev")
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from agent_eval.db.base import now
 from agent_eval.db.session import SessionLocal, open_bypass_session, set_test_default_project_id
 from agent_eval.main import app
 from agent_eval.models.environment import Environment
@@ -61,12 +62,14 @@ def record(name: str, ok: bool, detail: str = "") -> None:
     print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail}")
 
 
-async def call(client: httpx.AsyncClient, name: str, args: dict) -> dict:
+async def call(
+    client: httpx.AsyncClient, name: str, args: dict, headers: dict | None = None
+) -> dict:
     global _id
     _id += 1
     response = await client.post(
         "/mcp",
-        headers=HEADERS,
+        headers=headers or HEADERS,
         json={
             "jsonrpc": "2.0",
             "id": _id,
@@ -81,10 +84,37 @@ async def call(client: httpx.AsyncClient, name: str, args: dict) -> dict:
     return body["result"]
 
 
+async def call_confirmed(
+    client: httpx.AsyncClient, name: str, args: dict, headers: dict | None = None
+) -> dict:
+    """两阶段确认工具：首次返回 confirm_required 时，自动携带 confirm_token 用相同参数重试。
+
+    高危 / 不可逆动作（删除、正式导入、立即执行、跨项目发布等）第一次调用只返回预览；
+    自检流程需要真正执行这些动作，因此这里自动完成第二次确认调用。
+    """
+    result = await call(client, name, args, headers)
+    structured = result.get("structuredContent") or {}
+    data = structured.get("data")
+    confirm_token = data.get("confirm_token") if isinstance(data, dict) else None
+    if (
+        structured.get("ok") is True
+        and isinstance(data, dict)
+        and data.get("confirm_required") is True
+        and confirm_token
+    ):
+        record(
+            f"{name} 两阶段确认预览",
+            True,
+            f"summary={str(structured.get('summary'))[:70]}",
+        )
+        result = await call(client, name, {**args, "confirm_token": confirm_token}, headers)
+    return result
+
+
 async def expect_ok(
     client: httpx.AsyncClient, name: str, args: dict, label: str | None = None
 ) -> dict:
-    result = await call(client, name, args)
+    result = await call_confirmed(client, name, args)
     structured = result["structuredContent"]
     ok = structured.get("ok") is True
     record(
@@ -127,6 +157,146 @@ async def wait_task(client: httpx.AsyncClient, task_id: int, timeout: float = 18
     raise AssertionError(f"任务 {task_id} 未在 {timeout}s 内结束: {last}")
 
 
+async def pat_selftest(client: httpx.AsyncClient, project_id: int) -> None:
+    """T33：使用 PROJECT 令牌、不依赖 MCP_ALLOW_DEV_BYPASS 的接入自检。
+
+    覆盖：握手、tools/list 裁剪、只读工具回显绑定项目、参数与请求头两种跨项目方式均被拒绝，
+    以及关闭开发兼容放行后无令牌请求返回 401。自检令牌在结束时吊销。
+    """
+    from agent_eval.core.config import settings as app_settings
+    from agent_eval.core.security import hash_api_token
+    from agent_eval.models.user import SysUser
+    from agent_eval.models.workspace import SysApiToken
+
+    raw_pat = f"ae_pat_{uuid.uuid4().hex}{uuid.uuid4().hex[:32]}"
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 9001,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "selftest-pat", "version": "1.0"},
+        },
+    }
+    async with open_bypass_session() as db:
+        admin_id = (
+            await db.execute(
+                select(SysUser.id).where(
+                    SysUser.username_lower == app_settings.admin_username.lower()
+                )
+            )
+        ).scalar_one_or_none()
+        other_project_id = (
+            await db.execute(select(Project.id).where(Project.code == "ask-bill-qa"))
+        ).scalar_one_or_none()
+        if admin_id is None:
+            record("PROJECT 令牌自检（缺少管理员账号，跳过）", True, "skipped")
+            return
+        token_row = SysApiToken(
+            user_id=int(admin_id),
+            project_id=int(project_id),
+            name="mcp-selftest-project-pat",
+            token_prefix=raw_pat[:16],
+            token_hash=hash_api_token(raw_pat),
+            scopes=["case:read", "dashboard:read"],
+        )
+        db.add(token_row)
+        await db.flush()
+        token_id = int(token_row.id)
+        await db.commit()
+    pat_headers = {**HEADERS, "Authorization": f"Bearer {raw_pat}"}
+    try:
+        init = await client.post("/mcp", headers=pat_headers, json=initialize, follow_redirects=False)
+        record("PAT initialize /mcp 200", init.status_code == 200, f"status={init.status_code}")
+
+        listed = await client.post(
+            "/mcp",
+            headers=pat_headers,
+            json={"jsonrpc": "2.0", "id": 9002, "method": "tools/list", "params": {}},
+            follow_redirects=False,
+        )
+        names = {
+            str(tool.get("name"))
+            for tool in (listed.json().get("result") or {}).get("tools") or []
+        }
+        record(
+            "PAT tools/list 按 scopes 裁剪",
+            "search_cases" in names
+            and "get_dashboard_overview" in names
+            and "manage_access_and_audit" not in names
+            and "create_task" not in names,
+            f"visible={len(names)}",
+        )
+
+        own = await call(
+            client,
+            "search_cases",
+            {"page_size": 1},
+            pat_headers,
+        )
+        own_content = own.get("structuredContent") or {}
+        record(
+            "PAT 只读工具回显绑定项目",
+            own_content.get("ok") is True
+            and (own_content.get("project") or {}).get("id") == int(project_id),
+            f"project={own_content.get('project')}",
+        )
+
+        if other_project_id is not None:
+            cross_arg = await call(
+                client,
+                "search_cases",
+                {"project_id": int(other_project_id)},
+                pat_headers,
+            )
+            cross_content = cross_arg.get("structuredContent") or {}
+            record(
+                "PAT 参数切换项目被拒绝",
+                cross_arg.get("isError") is True
+                and (cross_content.get("error") or {}).get("code") == "MCP_PROJECT_LOCKED",
+                f"error={cross_content.get('error')}",
+            )
+            cross_header = await client.post(
+                "/mcp",
+                headers={**pat_headers, "X-Project-Id": str(other_project_id)},
+                json={**initialize, "id": 9003},
+                follow_redirects=False,
+            )
+            record(
+                "PAT 请求头切换项目被拒绝",
+                cross_header.status_code == 403
+                and cross_header.json().get("code") == "MCP_PROJECT_LOCKED",
+                f"status={cross_header.status_code}",
+            )
+
+        previous_bypass = app_settings.mcp_allow_dev_bypass
+        app_settings.mcp_allow_dev_bypass = False
+        try:
+            anonymous = await client.post(
+                "/mcp",
+                headers=HEADERS,
+                json={**initialize, "id": 9004},
+                follow_redirects=False,
+            )
+            record(
+                "关闭开发兼容放行后无令牌请求 401",
+                anonymous.status_code == 401
+                and anonymous.json().get("code") == "MCP_PAT_REQUIRED",
+                f"status={anonymous.status_code}",
+            )
+        finally:
+            app_settings.mcp_allow_dev_bypass = previous_bypass
+    finally:
+        async with open_bypass_session() as db:
+            await db.execute(
+                update(SysApiToken)
+                .where(SysApiToken.id == token_id)
+                .values(revoked_at=now())
+            )
+            await db.commit()
+
+
 async def main() -> int:
     suffix = uuid.uuid4().hex[:8]
     created: dict[str, int] = {}
@@ -162,6 +332,10 @@ async def main() -> int:
                 follow_redirects=False,
             )
             record("initialize /mcp 200 无重定向", init.status_code == 200, f"status={init.status_code}")
+
+            # ---------------- T33：PROJECT 令牌接入（不依赖开发兼容放行）----------------
+            if project_id is not None:
+                await pat_selftest(client, int(project_id))
 
             async with SessionLocal() as db:
                 env_id = (

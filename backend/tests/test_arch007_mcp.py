@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,6 +21,24 @@ from agent_eval.mcp.client import BackendError
 from agent_eval.mcp.tools import filter_tools_for_token, project_scope
 from agent_eval.mcp.tools.dashboard import manage_notifications_impl
 from agent_eval.mcp.tools.infra import manage_telemetry_provider
+from agent_eval.models.user import sys_user_role
+from agent_eval.models.workspace import Project, ProjectMember
+
+#: 与 mcp/server.py 注册的全部 42 个工具名保持一致（可见性回归用）
+ALL_TOOL_NAMES = frozenset(
+    {
+        "get_dashboard_overview", "compare_environments", "get_fact_stats", "get_my_context",
+        "manage_notifications", "list_notifications", "search_cases", "get_case_detail", "manage_case",
+        "manage_case_governance", "manage_approvals", "get_case_revisions", "get_case_trend_and_compare",
+        "debug_case_sandbox", "import_or_export_cases", "list_tasks", "create_task", "get_task_progress",
+        "get_task_failures", "control_task", "update_task_config", "manage_case_flow",
+        "refresh_execution_telemetry", "list_executions", "get_execution_trace", "get_execution_raw_excerpt",
+        "annotate_execution", "export_results", "get_task_failure_summary", "get_task_export_info",
+        "manage_environment", "manage_environment_variables_and_debug", "manage_model", "manage_prompt",
+        "manage_telemetry_provider", "manage_caliber", "manage_candidate", "manage_capability_and_datasource",
+        "manage_grader", "manage_maintenance", "manage_access_and_audit", "manage_ops_workers",
+    }
+)
 
 
 class FakeClient:
@@ -456,6 +476,18 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
             )
             assert login.status_code == 200, login.text
             headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            from sqlalchemy import select
+
+            from agent_eval.db.session import open_bypass_session
+            from agent_eval.models.workspace import Project
+
+            async with open_bypass_session() as db:
+                # MCP-09：新签发的 USER 令牌必须声明非空白名单与有效期
+                first_project = int(
+                    await db.scalar(
+                        select(Project.id).where(Project.code == "ask-bill-dev")
+                    )
+                )
             created = await http.post(
                 "/auth/tokens",
                 headers=headers,
@@ -463,6 +495,8 @@ async def test_user_pat_get_my_context_allows_workspaces_my_and_blocks_domains()
                     "name": "arch007-self-service",
                     "scopes": ["notification:read", "case:read"],
                     "scope_type": "USER",
+                    "allowed_project_ids": [first_project],
+                    "expires_in_days": 30,
                 },
             )
             assert created.status_code == 201, created.text
@@ -887,4 +921,297 @@ async def test_cross_project_releases_require_confirmation() -> None:
     )
     assert tampered.data["confirm_required"] is True
     assert ("PUT", "/environments/5") not in {(m, p) for m, p, _b in client.calls}
+
+
+# --------------------------------------------------------------------------- #
+# MCP-08 / MCP-11 / MCP-14：密钥明文门禁、工具可见性、大响应上限（T29-T32）
+# --------------------------------------------------------------------------- #
+
+
+async def test_disabling_secret_mask_requires_confirmation() -> None:
+    """T29（MCP-08）：mask_secrets=False 首次调用只返回确认预览，不读取任何数据。"""
+    from agent_eval.mcp.tools.executions import raw_excerpt
+    from agent_eval.mcp.tools.infra import (
+        environment_variables_and_debug as env_variables_tool,
+    )
+    from agent_eval.mcp.tools.infra import (
+        manage_environment,
+        manage_model,
+    )
+
+    client = FakeClient(
+        {
+            ("GET", "/environments/5"): {"id": 5, "password": "******"},
+            ("GET", "/models/3"): {"id": 3, "api_key": "******"},
+            ("GET", "/executions/9/raw"): {
+                "turns": [{"turn": 1, "request": {"q": "x"}, "response": {"a": "y"}}]
+            },
+            ("GET", "/environments/5/variables"): [{"key": "K"}],
+        }
+    )
+    first_calls = [
+        await manage_environment(client, action="get", env_id=5, mask_secrets=False),
+        await env_variables_tool(client, action="list_variables", env_id=5, mask_secrets=False),
+        await manage_model(client, action="get", model_id=3, mask_secrets=False),
+        await raw_excerpt(client, execution_id=9, mask_secrets=False),
+    ]
+    for pending in first_calls:
+        assert pending.data["confirm_required"] is True, pending.summary
+        assert "明文" in pending.summary
+        assert pending.data["preview"]["mask_secrets"] is False
+    # 未确认前不得读取任何数据
+    assert client.calls == []
+
+    confirmed = [
+        await manage_environment(
+            client,
+            action="get",
+            env_id=5,
+            mask_secrets=False,
+            confirm_token=first_calls[0].data["confirm_token"],
+        ),
+        await env_variables_tool(
+            client,
+            action="list_variables",
+            env_id=5,
+            mask_secrets=False,
+            confirm_token=first_calls[1].data["confirm_token"],
+        ),
+        await manage_model(
+            client,
+            action="get",
+            model_id=3,
+            mask_secrets=False,
+            confirm_token=first_calls[2].data["confirm_token"],
+        ),
+        await raw_excerpt(
+            client,
+            execution_id=9,
+            mask_secrets=False,
+            confirm_token=first_calls[3].data["confirm_token"],
+        ),
+    ]
+    assert all(item.ok is True for item in confirmed), [item.summary for item in confirmed]
+    assert len(client.calls) == 4
+    # 默认（mask_secrets=True）不需要确认
+    client.calls.clear()
+    await manage_environment(client, action="get", env_id=5)
+    assert len(client.calls) == 1
+
+
+async def test_unmask_without_secret_scope_never_returns_plaintext() -> None:
+    """T30（MCP-08）：令牌没有密钥明文读取权限时，即便关闭脱敏并完成确认，后端也不返回明文。"""
+    import httpx
+    from sqlalchemy import delete, select
+    from test_rbac_and_onboarding import _login, _make_user
+
+    from agent_eval.db.session import open_bypass_session
+    from agent_eval.main import app
+    from agent_eval.models.user import SysUser
+    from agent_eval.models.workspace import SysApiToken
+
+    suffix = uuid.uuid4().hex[:8]
+    username = f"mcp_unmask_{suffix}"
+    secret = f"SECRET-TOKEN-{suffix}"
+    async with open_bypass_session() as db:
+        user = await _make_user(db, username, project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),))
+        user_id = int(user.id)
+        dev_id = int(
+            (await db.execute(select(Project.id).where(Project.code == "ask-bill-dev"))).scalar_one()
+        )
+        await db.commit()
+    provider_id = token_id = None
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as api:
+            _, headers = await _login(api, username)
+            scoped = {**headers, "X-Project-Id": str(dev_id)}
+            created = await api.post(
+                "/telemetry-providers",
+                headers=scoped,
+                json={
+                    "code": f"MCP-UNMASK-{suffix.upper()}",
+                    "name": "MCP 脱敏门禁",
+                    "provider_type": "GENERIC_HTTP",
+                    "scope": "STAGE",
+                    "base_url": "http://127.0.0.1:9",
+                    "auth_config": {"token": secret, "headers": {"X-Env": "qa"}},
+                },
+            )
+            assert created.status_code == 201, created.text
+            provider_id = int(created.json()["id"])
+            minted = await api.post(
+                "/auth/tokens",
+                headers=headers,
+                json={
+                    "name": "mcp-unmask-pat",
+                    # 只有 environment:read / environment:write，没有 environment:secret_read / model:secret_read
+                    "scopes": ["environment:read", "environment:write"],
+                    "scope_type": "PROJECT",
+                    "project_id": dev_id,
+                    "expires_in_days": 30,
+                },
+            )
+            assert minted.status_code == 201, minted.text
+            token_id = int(minted.json()["id"])
+            raw = minted.json()["token"]
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=transport, base_url="http://t") as mcp,
+            ):
+                mcp_headers = {
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "MCP-Protocol-Version": "2025-06-18",
+                    "Authorization": f"Bearer {raw}",
+                }
+
+                async def call_unmask(confirm_token: str | None) -> dict[str, Any]:
+                    arguments: dict[str, Any] = {
+                        "action": "get",
+                        "provider_id": provider_id,
+                        "mask_secrets": False,
+                    }
+                    if confirm_token:
+                        arguments["confirm_token"] = confirm_token
+                    response = await mcp.post(
+                        "/mcp",
+                        headers=mcp_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "manage_telemetry_provider", "arguments": arguments},
+                        },
+                    )
+                    return response.json()["result"]["structuredContent"]
+
+                preview = await call_unmask(None)
+                assert preview["data"]["confirm_required"] is True
+                unmasked = await call_unmask(preview["data"]["confirm_token"])
+                assert unmasked["ok"] is True, unmasked
+                assert secret not in json.dumps(unmasked, ensure_ascii=False)
+
+            direct = await api.get(
+                f"/telemetry-providers/{provider_id}",
+                headers={"Authorization": f"Bearer {raw}", "X-Project-Id": str(dev_id)},
+            )
+            assert direct.status_code == 200, direct.text
+            assert secret not in direct.text
+    finally:
+        async with open_bypass_session() as db:
+            if token_id is not None:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id == token_id))
+            if provider_id is not None:
+                from agent_eval.models.telemetry_provider import TelemetryProvider
+
+                await db.execute(delete(TelemetryProvider).where(TelemetryProvider.id == provider_id))
+            await db.execute(delete(ProjectMember).where(ProjectMember.user_id == user_id))
+            await db.execute(delete(sys_user_role).where(sys_user_role.c.user_id == user_id))
+            await db.execute(delete(SysUser).where(SysUser.id == user_id))
+            await db.commit()
+
+
+def test_tool_visibility_matches_backend_action_permissions() -> None:
+    """T31（MCP-11）：工具可见性所需 scope 与后端各动作的真实权限对齐。"""
+
+    def visible(scopes: set[str]) -> set[str]:
+        tools = [SimpleNamespace(name=name) for name in ALL_TOOL_NAMES]
+        scopes_token = mcp_scopes_var.set(frozenset(scopes))
+        type_token = mcp_token_scope_type_var.set("USER")
+        try:
+            return {str(tool.name) for tool in filter_tools_for_token(tools)}
+        finally:
+            mcp_token_scope_type_var.reset(type_token)
+            mcp_scopes_var.reset(scopes_token)
+
+    # 只读令牌看不到任何写工具
+    assert not (visible({"case:read"}) & {"control_task", "manage_case_flow", "manage_candidate", "import_or_export_cases", "update_task_config"})
+    # control_task：task:stop / task:create / execution:retry 任一即可见
+    for scope in ("task:stop", "task:create", "execution:retry"):
+        assert "control_task" in visible({scope}), scope
+    # manage_case_flow 的全部动作在后端都要求 case_flow:pull
+    assert "manage_case_flow" not in visible({"case:read"})
+    assert "manage_case_flow" in visible({"case_flow:pull"})
+    # manage_candidate：candidate:triage / candidate:promote 任一即可见
+    assert "manage_candidate" in visible({"candidate:triage"})
+    assert "manage_candidate" in visible({"candidate:promote"})
+    assert "manage_candidate" not in visible({"candidate:read"})
+    # import_or_export_cases：导入需要 case:import，导出需要 case:export
+    assert "import_or_export_cases" in visible({"case:export"})
+    assert "import_or_export_cases" in visible({"case:import"})
+
+
+async def test_large_responses_are_bounded(monkeypatch) -> None:
+    """T32（MCP-14）：导出、版本快照、事实取证与任务失败聚合都有字节 / 条数硬上限。"""
+    from agent_eval.core.config import settings
+    from agent_eval.mcp.tools.cases import (
+        case_detail,
+        case_revisions,
+        import_or_export_cases,
+    )
+    from agent_eval.mcp.tools.tasks import task_failures
+    from agent_eval.services.io.excel import export_cases_xlsx
+
+    monkeypatch.setattr(settings, "mcp_raw_max_bytes", 512)
+    heavy = "x" * 2000
+
+    class _IoClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.uploads = 0
+
+        async def request_bytes(self, method, path, *, params=None, timeout=None):
+            return export_cases_xlsx(
+                [
+                    {"code": f"EXP-{index}", "name": heavy, "case_type": "SINGLE"}
+                    for index in range(20)
+                ],
+                [],
+            )
+
+        async def request_json(self, method, path, *, params=None, json_body=None, timeout=None):
+            if path == "/cases/fields":
+                return []
+            return {"ok": True}
+
+    exported = await import_or_export_cases(_IoClient(), action="export")
+    assert exported.truncated is True
+    assert exported.data["export"]["case_count"] == 20
+    assert exported.data["export"]["truncated"] is True
+    assert "excerpt" in exported.data["export"]["items"]
+
+    revisions = await case_revisions(
+        FakeClient({("GET", "/cases/1/revisions"): [{"version": index, "snapshot": heavy} for index in range(20)]}),
+        case_id=1,
+        include_snapshot=True,
+    )
+    assert revisions.truncated is True
+    assert "excerpt" in revisions.data["items"]
+
+    detail = await case_detail(
+        FakeClient({("GET", "/cases/1"): {"id": 1, "code": "C-1"}, ("GET", "/cases/1/facts"): {"facts": [heavy] * 20}}),
+        case_id=1,
+        include_facts=True,
+    )
+    assert detail.truncated is True
+    assert "excerpt" in detail.data["facts"]
+
+    class _HugeTaskClient(FakeClient):
+        async def request_json(self, method, path, *, params=None, json_body=None, timeout=None):
+            if path.endswith("/executions"):
+                return {
+                    "items": [
+                        {"id": index, "pass_flag": True, "status": "COMPLETED"}
+                        for index in range(200)
+                    ],
+                    "total": 100000,
+                }
+            return {"ok": True}
+
+    failures = await task_failures(_HugeTaskClient(), task_id=1, include_retry_candidates=False)
+    assert failures.data["scan_truncated"] is True
+    assert failures.truncated is True
+    assert failures.data["counts"]["scanned_cases"] == 4000
 

@@ -8,9 +8,15 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from agent_eval.core.config import settings
 from agent_eval.mcp.client import InternalBackendClient
 from agent_eval.mcp.confirm import consume_confirm_token, ensure_confirmed, issue_confirm_token
-from agent_eval.mcp.formatter import pagination, resource_ref, web_url
+from agent_eval.mcp.formatter import (
+    bounded_payload,
+    pagination,
+    resource_ref,
+    web_url,
+)
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import guarded, page_params, project_scope, require
 from agent_eval.services.io.excel import export_cases_xlsx, parse_excel
@@ -167,18 +173,26 @@ async def case_detail(
 ) -> McpToolResult:
     detail = await client.request_json("GET", f"/cases/{case_id}")
     facts: Any = None
+    truncated = False
     if include_facts:
         facts = await client.request_json("GET", f"/cases/{case_id}/facts")
+        # MCP-14：事实取证记录可能很大，按字节上限裁剪并显式标记截断
+        facts, truncated = bounded_payload(facts, max_bytes=settings.mcp_raw_max_bytes * 4)
     return McpToolResult(
         summary=f"用例 {detail.get('code')} 当前版本 v{detail.get('current_version')}",
         data={"case": detail, "facts": facts},
+        truncated=truncated,
         web_url=web_url(f"/cases/{case_id}"),
         resource_links=[
             resource_ref(f"agent-eval://cases/{case_id}", f"用例 {case_id}")
         ],
-        hints=[
-            "可用 get_case_revisions 查看历史版本，或 get_case_trend_and_compare 查看趋势",
-        ],
+        hints=(
+            ["事实取证记录过大已被截断，可通过资源链接分页读取"]
+            if truncated
+            else [
+                "可用 get_case_revisions 查看历史版本，或 get_case_trend_and_compare 查看趋势",
+            ]
+        ),
     )
 
 
@@ -340,11 +354,20 @@ async def case_revisions(
         params={"include_snapshot": include_snapshot},
     )
     revisions = data if isinstance(data, list) else (data or {}).get("items", [])
+    # MCP-14：含版本快照的历史记录可能很大，按字节上限裁剪并显式标记截断
+    revisions, truncated = bounded_payload(
+        revisions, max_bytes=settings.mcp_raw_max_bytes * 4
+    )
     return McpToolResult(
-        summary=f"用例 {case_id} 共 {len(revisions)} 条修改记录",
+        summary=f"用例 {case_id} 共 {len(data) if isinstance(data, list) else len((data or {}).get('items', []))} 条修改记录",
         data={"items": revisions},
+        truncated=truncated,
         web_url=web_url(f"/cases/{case_id}"),
-        hints=["同时传入 from_version 与 to_version 可查看字段级 Diff"],
+        hints=(
+            ["版本历史（含快照）内容过大已被截断，可改用 include_snapshot=False 或分版本读取 Diff"]
+            if truncated
+            else ["同时传入 from_version 与 to_version 可查看字段级 Diff"]
+        ),
     )
 
 
@@ -487,16 +510,27 @@ async def import_or_export_cases(
             {key: value for key, value in record.items() if key != "__row__"}
             for record in parse_excel(content, field_defs)
         ]
+        # MCP-14：导出记录全部进入返回值，必须有字节上限，避免撑爆 Agent 上下文
+        items, truncated = bounded_payload(
+            records, max_bytes=settings.mcp_raw_max_bytes * 4
+        )
+        export: dict[str, Any] = {
+            "format": "xlsx",
+            "case_count": len(records),
+            "items": items,
+        }
+        if truncated:
+            export["truncated"] = True
         return McpToolResult(
-            summary=f"已导出 {len(records)} 条用例的 Excel 数据",
-            data={
-                "export": {
-                    "format": "xlsx",
-                    "case_count": len(records),
-                    "items": records,
-                }
-            },
+            summary=f"已导出 {len(records)} 条用例的 Excel 数据" + ("（内容过大已截断）" if truncated else ""),
+            data={"export": export},
+            truncated=truncated,
             web_url=web_url("/cases"),
+            hints=(
+                ["导出内容超过返回上限已被截断，请通过 filters 缩小范围或分批导出"]
+                if truncated
+                else []
+            ),
         )
     if action == "import":
         records = _cases_payload_records(cases_payload)

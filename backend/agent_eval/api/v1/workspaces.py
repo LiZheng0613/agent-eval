@@ -154,6 +154,8 @@ class TokenCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     scopes: list[str] = Field(min_length=1)
     expires_at: datetime | None = None
+    # MCP-09：项目令牌同样必须设置有效期，支持按天数声明
+    expires_in_days: float | None = Field(default=None, gt=0, le=365)
 
 
 async def reject_non_global_token(
@@ -998,6 +1000,9 @@ async def create_token(
         expires_at = normalize_local(payload.expires_at)
         if expires_at is None or expires_at <= now():
             raise ValidationError("令牌过期时间必须晚于当前时间")
+    elif payload.expires_in_days is not None:
+        # MCP-09：项目令牌同样必须设置有效期，支持按天数声明
+        expires_at = now() + timedelta(days=float(payload.expires_in_days))
     token, raw = await issue_token(
         db,
         user=user,

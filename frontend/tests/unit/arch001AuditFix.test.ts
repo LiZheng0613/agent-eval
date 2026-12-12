@@ -226,13 +226,26 @@ test('P1：MyMcpTokensModal 处理空有效期、USER 白名单多选、输出�
   const modal = read('components/MyMcpTokensModal.vue')
   assert.match(modal, /v-model="expiresDaysText"/)
   assert.doesNotMatch(modal, /v-model\.number="expiresDays"/)
-  assert.match(modal, /expires_in_days: needsExpiry\.value && expiresDays\.value !== null \? expiresDays\.value : null/)
+  // MCP-09：所有类型的令牌都提交界面上实际填写的有效期，不再对个人令牌固定提交 null
+  assert.match(modal, /expires_in_days: expiresDays\.value/)
+  assert.doesNotMatch(modal, /expires_in_days: needsExpiry\.value && expiresDays\.value !== null \? expiresDays\.value : null/)
   // 完整 /mcp URL 已抽到 utils/mcpToken.ts，由创建结果与令牌详情共用
   const mcpToken = read('utils/mcpToken.ts')
   assert.match(mcpToken, /window\.location\.origin\}\/mcp/)
-  assert.match(modal, /import \{ mcpServersJson \} from '\.\.\/utils\/mcpToken'/)
+  assert.match(modal, /import \{[^}]*mcpServersJson[^}]*\} from '\.\.\/utils\/mcpToken'/)
   assert.match(modal, /toggleAllowed\(p\.id\)/)
-  assert.match(modal, /allowed_project_ids: scopeType\.value === 'USER' && allowedProjectIds\.value\.length/)
+  // 多项目令牌必须提交非空白名单：未选项目时禁止提交
+  assert.match(modal, /allowed_project_ids:\s*scopeType\.value === 'USER' \? \[\.\.\.allowedProjectIds\.value\] : null/)
+  assert.match(modal, /const needsAllowedProjects = computed\(\(\) => scopeType\.value === 'USER' && allowedProjectIds\.value\.length === 0\)/)
+  assert.match(modal, /!needsAllowedProjects\.value &&/)
+  assert.doesNotMatch(modal, /allowed_project_ids: scopeType\.value === 'USER' && allowedProjectIds\.value\.length/)
+  // 默认最小权限：只勾选基础只读权限（常量定义在 utils/mcpToken.ts）
+  assert.match(modal, /selectedScopes = ref<string\[\]>\(\[\.\.\.DEFAULT_READONLY_SCOPES\]\)/)
+  assert.match(modal, /import \{[^}]*DEFAULT_READONLY_SCOPES[^}]*\} from '\.\.\/utils\/mcpToken'/)
+  assert.match(mcpToken, /const DEFAULT_READONLY_SCOPES = \[/)
+  assert.match(mcpToken, /const SECRET_READ_SCOPES = \[/)
+  // 单项目令牌置顶并标注为默认推荐
+  assert.match(modal, /label: '单项目令牌（默认推荐）'/)
   assert.match(modal, /if \(!auth\.isAdmin && scopeType\.value === 'GLOBAL'\) scopeType\.value = 'PROJECT'/)
   // 仅具备令牌签发资格的项目可被选为 PROJECT 令牌目标
   assert.match(modal, /project:tokens:self' \|\| code === 'project:tokens:manage'/)

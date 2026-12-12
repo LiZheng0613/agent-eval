@@ -289,7 +289,14 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         page_size: int = 20,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """统一提交 / 查询 / 审批 / 撤回。approve / reject / request_changes 强制两阶段 confirm_token。"""
+        """统一提交 / 查询 / 审批 / 撤回。approve / reject / request_changes 强制两阶段 confirm_token。
+
+        参数语义（MCP-10）：``project_id`` 在本工具中有两重含义——
+        ① **作用域参数**：与其他工具一致，经 ``project_scope`` 决定本次请求的项目上下文；
+           连接已绑定项目时必须与绑定项目一致，否则返回 ``MCP_PROJECT_LOCKED``；
+        ② **业务字段**：仅 ``submit`` 动作把它写入请求体，表示审批单的目标项目。
+        个人令牌只能查看 / 处置令牌范围（项目锁 / 白名单 / 连接绑定项目）内的审批单。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):

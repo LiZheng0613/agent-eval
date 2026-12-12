@@ -18,6 +18,7 @@ from agent_eval.core.context import (
     mcp_token_scope_type_var,
 )
 from agent_eval.mcp.client import BackendError, InternalBackendClient
+from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import (
     as_call_result,
     error_result,
@@ -79,6 +80,41 @@ def page_params(
     safe_page = max(1, int(page))
     safe_size = max(1, min(int(page_size), max_page_size))
     return safe_page, safe_size
+
+
+async def unmask_confirmation(
+    *,
+    tool_name: str,
+    confirm_token: str | None,
+    target: dict[str, Any],
+    subject: str,
+) -> McpToolResult | None:
+    """MCP-08：调用方传入 ``mask_secrets=False`` 时强制两阶段确认。
+
+    关闭脱敏意味着环境密码 / API Key / 原始报文中的凭据会以明文进入外部模型上下文，
+    因此在读取任何数据之前先返回确认预览；返回 ``None`` 表示已确认，可以继续读取。
+    后端是否真的返回明文仍由 ``environment:secret_read`` / ``model:secret_read`` 等权限决定。
+    """
+
+    async def _preview() -> Any:
+        return {
+            "mask_secrets": False,
+            "target": target,
+            "warning": "确认后返回的密钥 / 凭据为明文，将直接进入外部模型上下文",
+        }
+
+    return await ensure_confirmed(
+        tool_name=tool_name,
+        action="unmask_secrets",
+        params={"target": target, "mask_secrets": False},
+        confirm_token=confirm_token,
+        preview_factory=_preview,
+        summary=f"关闭敏感信息掩码：{subject}的密钥 / 凭据将以明文返回给外部模型",
+        hints=[
+            "如只需核对配置结构，请保持 mask_secrets=True（默认掩码）",
+            "后端仅在令牌持有 environment:secret_read / model:secret_read 等权限时才返回明文",
+        ],
+    )
 
 
 def _set_effective_project(project_id: int | None) -> Any:
@@ -221,17 +257,24 @@ _GLOBAL_ONLY_TOOLS = frozenset(
 )
 
 #: 写 / 破坏性工具 → 所需写作用域（未申请则从 tools/list 动态隐藏）。
-#: 值可为单个 scope，或「任一满足即可」的 scope 元组（统一审批工具跨多个审批域）。
+#: 值可为单个 scope，或「任一满足即可」的 scope 元组。元组口径与后端各端点的
+#: ``require_permission`` 对齐（MCP-11）：令牌只要能执行该工具的至少一个动作即可见，
+#: 具体动作是否放行仍以后端为准。
 _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "create_task": "task:create",
-    "control_task": "task:stop",
-    "update_task_config": "task:create",
+    # start / resume 需要 task:create；abort / stop_plan / schedule 需要 task:stop；重跑类需要 execution:retry
+    "control_task": ("task:stop", "task:create", "execution:retry"),
+    # runtime-config 需要 task:create；schedule 需要 task:stop
+    "update_task_config": ("task:create", "task:stop"),
     "manage_case": "case:update",
     "manage_case_governance": "case:review",
-    "manage_case_flow": "case:read",
-    "manage_candidate": "candidate:triage",
+    # 列表 / Diff / 忽略上游在后端均要求（DEV 项目的）case_flow:pull
+    "manage_case_flow": "case_flow:pull",
+    # 登记与分诊需要 candidate:triage；转正需要 candidate:promote
+    "manage_candidate": ("candidate:triage", "candidate:promote"),
     "debug_case_sandbox": "case:debug",
-    "import_or_export_cases": "case:import",
+    # export 需要 case:export；正式导入需要 case:import
+    "import_or_export_cases": ("case:import", "case:export"),
     "annotate_execution": "execution:annotate",
     "refresh_execution_telemetry": "execution:retry",
     "manage_environment": "environment:write",

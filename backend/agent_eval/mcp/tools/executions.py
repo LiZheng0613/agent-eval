@@ -23,7 +23,13 @@ from agent_eval.mcp.formatter import (
     web_url,
 )
 from agent_eval.mcp.schemas import McpToolResult
-from agent_eval.mcp.tools import guarded, page_params, project_scope, require
+from agent_eval.mcp.tools import (
+    guarded,
+    page_params,
+    project_scope,
+    require,
+    unmask_confirmation,
+)
 
 _READ = ToolAnnotations(
     readOnlyHint=True,
@@ -177,7 +183,18 @@ async def raw_excerpt(
     offset: int = 0,
     max_bytes: int = 16384,
     mask_secrets: bool = True,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
+    if mask_secrets is False:
+        # MCP-08：关闭原始报文脱敏必须两阶段确认（门禁放在实现函数内，任何调用路径都无法绕过）
+        pending = await unmask_confirmation(
+            tool_name="get_execution_raw_excerpt",
+            confirm_token=confirm_token,
+            target={"execution_id": execution_id, "turn_index": turn_index},
+            subject="执行原始报文",
+        )
+        if pending is not None:
+            return pending
     raw = await client.request_json("GET", f"/executions/{execution_id}/raw")
     if not isinstance(raw, dict):
         raise BackendError(500, "INVALID_RESPONSE", "原始报文响应格式异常")
@@ -601,10 +618,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         offset: int = 0,
         max_bytes: int = 16384,
         mask_secrets: bool = True,
+        confirm_token: str | None = None,
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """默认掩码敏感头，UTF-8 安全截断并标注 truncated。"""
+        """默认掩码敏感头，UTF-8 安全截断并标注 truncated。
+
+        ``mask_secrets=False``（关闭脱敏）为两阶段确认：首次调用只返回风险提示与
+        ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才返回明文。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
@@ -616,6 +638,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     offset=offset,
                     max_bytes=max_bytes,
                     mask_secrets=mask_secrets,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="读取原始报文")

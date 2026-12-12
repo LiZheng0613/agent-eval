@@ -314,8 +314,11 @@ async def task_failures(
     records: list[dict[str, Any]] = []
     scan_page = 1
     scan_page_size = 200
+    # MCP-14：最多扫描 20 页（4000 条），避免超大任务把全部执行记录读入内存
+    max_scan_pages = 20
+    scan_truncated = False
     total_records = 0
-    while scan_page <= 100:
+    while scan_page <= max_scan_pages:
         data = await client.request_json(
             "GET",
             f"/tasks/{task_id}/executions",
@@ -335,6 +338,8 @@ async def task_failures(
         if not batch or len(records) >= total_records:
             break
         scan_page += 1
+    else:
+        scan_truncated = len(records) < total_records
 
     failed, borderline, status_distribution = collect_task_issues(
         records, include_borderline=include_borderline
@@ -374,11 +379,17 @@ async def task_failures(
                 "scanned_cases": len(records),
             },
             "status_distribution": status_distribution,
+            "scan_truncated": scan_truncated,
         },
         pagination=pagination(safe_page, safe_size, issue_total),
+        truncated=scan_truncated,
         web_url=web_url(f"/tasks/{task_id}"),
         resource_links=links,
-        hints=["可对失败用例调用 control_task(action=\"retry_failed\") 重跑"],
+        hints=(
+            ["任务执行记录过多，本次仅聚合前 4000 条最新执行；失败/压线计数可能不完整"]
+            if scan_truncated
+            else ["可对失败用例调用 control_task(action=\"retry_failed\") 重跑"]
+        ),
     )
 
 

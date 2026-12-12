@@ -101,6 +101,11 @@ mcp_last_effective_project_var: ContextVar[int | None] = ContextVar(
 mcp_connection_project_var: ContextVar[int | None] = ContextVar(
     "mcp_connection_project", default=None
 )
+# MCP-07：进程内 MCP 客户端发起 REST 请求时置为 "mcp"，供审计区分调用通道（MCP / Web / 直接调用 REST）。
+# 仅能由服务端代码在当前请求上下文内设置，外部请求头无法伪造。
+mcp_internal_channel_var: ContextVar[str | None] = ContextVar(
+    "mcp_internal_channel", default=None
+)
 
 # 日志全链路上下文：由统一 Formatter / ContextInjectionFilter 自动注入。
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)

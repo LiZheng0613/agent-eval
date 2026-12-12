@@ -521,14 +521,14 @@ async def test_audit004_reset_password_revokes_project_and_user_pats() -> None:
             resp = await client.post(
                 "/auth/tokens",
                 headers=user_h,
-                json={"name": "ci-project", "scopes": ["case:read", "task:read"], "scope_type": "PROJECT", "project_id": dev_id},
+                json={"name": "ci-project", "scopes": ["case:read", "task:read"], "scope_type": "PROJECT", "project_id": dev_id, "expires_in_days": 30},
             )
             assert resp.status_code == 201, resp.text
             project_pat = resp.json()["token"]
             resp = await client.post(
                 "/auth/tokens",
                 headers=user_h,
-                json={"name": "ci-user", "scopes": ["case:read", "task:read"], "scope_type": "USER"},
+                json={"name": "ci-user", "scopes": ["case:read", "task:read"], "scope_type": "USER", "allowed_project_ids": [dev_id], "expires_in_days": 30},
             )
             assert resp.status_code == 201, resp.text
             user_pat = resp.json()["token"]

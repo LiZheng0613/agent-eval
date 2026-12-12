@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -21,7 +22,7 @@ from sqlalchemy import delete, select, text
 
 from agent_eval.db.session import SessionLocal, open_bypass_session
 from agent_eval.main import app
-from agent_eval.models.user import SysUser, sys_user_role
+from agent_eval.models.user import SysAuditLog, SysUser, sys_user_role
 from agent_eval.models.workspace import Project, ProjectMember, SysApiToken
 
 pytestmark = pytest.mark.asyncio
@@ -459,6 +460,7 @@ async def _mint_user_pat(allowed_codes: list[str]) -> dict:
                 "scopes": ["case:read"],
                 "scope_type": "USER",
                 "allowed_project_ids": [project_ids[code] for code in allowed_codes],
+                "expires_in_days": 30,
             },
         )
         assert minted.status_code == 201, minted.text
@@ -655,3 +657,239 @@ async def test_tool_result_echoes_effective_project(mcp_client: httpx.AsyncClien
         assert token_info["allowed_project_ids"] == [world["dev_id"]]
     finally:
         await _revoke_user_pat(world)
+
+
+# --------------------------------------------------------------------------- #
+# MCP-07：工具调用审计与调用通道区分（审计报告 T24-T27）
+# --------------------------------------------------------------------------- #
+
+MCP_AUDIT_SECRET_MARKER = "SUPER-SECRET-ARG-VALUE-7f3a"
+
+
+async def _mcp_audit_rows(**filters: Any) -> list[SysAuditLog]:
+    async with open_bypass_session() as db:
+        stmt = select(SysAuditLog).where(SysAuditLog.action == "mcp.tool.call")
+        for column, value in filters.items():
+            stmt = stmt.where(getattr(SysAuditLog, column) == value)
+        rows = (await db.execute(stmt.order_by(SysAuditLog.id.desc()).limit(20))).scalars().all()
+        return list(rows)
+
+
+async def _purge_mcp_audit_rows(marker: str) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(
+            delete(SysAuditLog).where(SysAuditLog.path.like(f"%{marker}%"))
+        )
+        await db.commit()
+
+
+async def test_every_tool_call_is_audited_without_argument_values(mcp_client: httpx.AsyncClient) -> None:
+    """T24 / T26（MCP-07）：每次工具调用落一条审计，记录工具名 / 参数名 / 调用通道，但不记录参数值。"""
+    marker = f"audit-{uuid.uuid4().hex[:8]}"
+    try:
+        await call_tool(mcp_client, "search_cases", {"page_size": 1, "keyword": marker}, request_id=110)
+        await call_tool(mcp_client, "search_cases", {"page_size": 1, "keyword": MCP_AUDIT_SECRET_MARKER}, request_id=111)
+        rows = await _mcp_audit_rows(resource="mcp_tool")
+        assert rows, "工具调用必须落审计"
+        latest = rows[0]
+        assert latest.action == "mcp.tool.call"
+        assert latest.resource_id == "search_cases"
+        assert latest.path == "tools/call/search_cases"
+        detail = latest.detail if isinstance(latest.detail, dict) else {}
+        assert detail["tool_name"] == "search_cases"
+        assert detail["arg_keys"] == ["keyword", "page_size"]
+        assert detail["channel"] == "mcp"
+        assert detail["ok"] is True
+        # 开发兼容模式（未携带令牌）没有连接绑定项目；个人令牌场景下由 T28 / T25 覆盖项目回显
+        assert "project_id" in detail
+        assert detail["secret_unmasked"] is False
+        # 参数值（包括形似密钥的内容）绝不落库
+        for row in rows[:2]:
+            assert MCP_AUDIT_SECRET_MARKER not in json.dumps(row.detail, ensure_ascii=False, default=str)
+    finally:
+        await _purge_mcp_audit_rows(marker)
+
+
+async def test_failed_tool_call_is_audited_with_error_code(mcp_client: httpx.AsyncClient) -> None:
+    """T24（MCP-07）：失败的工具调用同样落审计，并记录错误码。"""
+    try:
+        await call_tool(mcp_client, "get_case_detail", {"case_id": 999999999}, request_id=112)
+        rows = await _mcp_audit_rows(resource="mcp_tool")
+        assert rows
+        detail = rows[0].detail if isinstance(rows[0].detail, dict) else {}
+        assert detail["tool_name"] == "get_case_detail"
+        assert detail["ok"] is False
+        assert detail["error_code"] == "NOT_FOUND"
+        assert rows[0].success is False
+    finally:
+        await _purge_mcp_audit_rows("tools/call/get_case_detail")
+
+
+async def test_mcp_case_delete_writes_rest_audit_with_token_and_channel(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """T25（MCP-07）：经 MCP 删除用例后，REST 层写操作审计记录项目、令牌与 mcp 调用通道。"""
+    from test_rbac_and_onboarding import _login, _make_user
+
+    suffix = uuid.uuid4().hex[:8]
+    username = f"mcp_audit_user_{suffix}"
+    code = f"MCP-AUDIT-{suffix.upper()}"
+    async with open_bypass_session() as db:
+        user = await _make_user(db, username, project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),))
+        user_id = int(user.id)
+        dev_id = int(await db.scalar(select(Project.id).where(Project.code == "ask-bill-dev")))
+        await db.commit()
+    transport = httpx.ASGITransport(app=app)
+    case_id = token_id = None
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as api:
+            _, headers = await _login(api, username)
+            created_case = await api.post(
+                "/cases",
+                headers={**headers, "X-Project-Id": str(dev_id)},
+                json={
+                    "code": code,
+                    "name": "MCP 审计用例",
+                    "case_type": "SINGLE",
+                    "priority": "P2",
+                    "query": "订单 A2024001 的含税金额是多少？",
+                    "expected_answer": "¥12,345.67",
+                },
+            )
+            assert created_case.status_code in {200, 201}, created_case.text
+            case_id = int(created_case.json()["id"])
+            minted = await api.post(
+                "/auth/tokens",
+                headers=headers,
+                json={
+                    "name": "mcp-audit-pat",
+                    "scopes": ["case:read", "case:update", "case:delete"],
+                    "scope_type": "PROJECT",
+                    "project_id": dev_id,
+                    "expires_in_days": 30,
+                },
+            )
+            assert minted.status_code == 201, minted.text
+            token_id = int(minted.json()["id"])
+            raw = minted.json()["token"]
+
+            pat_headers = {**HEADERS, "Authorization": f"Bearer {raw}"}
+            preview = await rpc(
+                mcp_client,
+                "tools/call",
+                {"name": "manage_case", "arguments": {"action": "delete", "case_id": case_id}},
+                request_id=113,
+                headers=pat_headers,
+            )
+            preview_content = preview.json()["result"]["structuredContent"]
+            assert preview_content["data"]["confirm_required"] is True
+            confirmed = await rpc(
+                mcp_client,
+                "tools/call",
+                {
+                    "name": "manage_case",
+                    "arguments": {
+                        "action": "delete",
+                        "case_id": case_id,
+                        "confirm_token": preview_content["data"]["confirm_token"],
+                    },
+                },
+                request_id=114,
+                headers=pat_headers,
+            )
+            assert confirmed.json()["result"]["structuredContent"]["ok"] is True, confirmed.text
+
+            async with open_bypass_session() as db:
+                rows = (
+                    await db.execute(
+                        select(SysAuditLog)
+                        .where(
+                            SysAuditLog.resource == "case",
+                            SysAuditLog.resource_id == str(case_id),
+                        )
+                        .order_by(SysAuditLog.id.desc())
+                    )
+                ).scalars().all()
+            assert rows, "经 MCP 删除用例必须落 REST 层审计"
+            delete_audit = rows[0]
+            assert delete_audit.action == "case.write"
+            assert delete_audit.method == "DELETE"
+            assert int(delete_audit.project_id) == dev_id
+            assert int(delete_audit.actor_id) == user_id
+            detail = delete_audit.detail if isinstance(delete_audit.detail, dict) else {}
+            assert detail["channel"] == "mcp"
+            assert detail["token_id"] == token_id
+    finally:
+        async with open_bypass_session() as db:
+            if case_id is not None:
+                await db.execute(delete(SysAuditLog).where(SysAuditLog.resource_id == str(case_id)))
+            await db.commit()
+        await _revoke_user_pat({"token_id": token_id, "user_id": user_id})
+
+
+async def _purge_test_user(user_id: int) -> None:
+    """清理测试过程中创建的账号及其令牌、成员关系与审计行。"""
+    async with open_bypass_session() as db:
+        await db.execute(delete(SysApiToken).where(SysApiToken.user_id == user_id))
+        await db.execute(delete(ProjectMember).where(ProjectMember.user_id == user_id))
+        await db.execute(delete(sys_user_role).where(sys_user_role.c.user_id == user_id))
+        await db.execute(delete(SysAuditLog).where(SysAuditLog.actor_id == user_id))
+        await db.execute(delete(SysUser).where(SysUser.id == user_id))
+        await db.commit()
+
+
+async def test_external_channel_header_cannot_forge_mcp_channel() -> None:
+    """T27（MCP-07）：外部请求伪造内部调用通道头无效，审计中的通道仍为 rest。"""
+    from test_rbac_and_onboarding import _login, _make_user
+
+    suffix = uuid.uuid4().hex[:8]
+    username = f"mcp_channel_{suffix}"
+    async with open_bypass_session() as db:
+        user = await _make_user(db, username, project_memberships=(("ask-bill-dev", "PROJECT_RUNNER"),))
+        user_id = int(user.id)
+        dev_id = int(await db.scalar(select(Project.id).where(Project.code == "ask-bill-dev")))
+        await db.commit()
+    token_id = None
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as api:
+            _, headers = await _login(api, username)
+            minted = await api.post(
+                "/auth/tokens",
+                # 伪造「来自 MCP」的内部通道头
+                headers={**headers, "X-Agent-Eval-Channel": "mcp"},
+                json={
+                    "name": "forged-channel",
+                    "scopes": ["case:read"],
+                    "scope_type": "PROJECT",
+                    "project_id": dev_id,
+                    "expires_in_days": 30,
+                },
+            )
+            assert minted.status_code == 201, minted.text
+            token_id = int(minted.json()["id"])
+            async with open_bypass_session() as db:
+                rows = (
+                    await db.execute(
+                        select(SysAuditLog)
+                        .where(
+                            SysAuditLog.action == "token.create",
+                            SysAuditLog.actor_id == user_id,
+                        )
+                        .order_by(SysAuditLog.id.desc())
+                    )
+                ).scalars().all()
+            channels = [
+                (row.detail or {}).get("channel")
+                for row in rows
+                if isinstance(row.detail, dict) and "channel" in row.detail
+            ]
+            assert channels, "签发令牌必须落带调用通道的写操作审计"
+            assert "mcp" not in channels, channels
+            assert "rest" in channels, channels
+    finally:
+        async with open_bypass_session() as db:
+            if token_id is not None:
+                await db.execute(delete(SysApiToken).where(SysApiToken.id == token_id))
+            await db.commit()
+        await _purge_test_user(user_id)
