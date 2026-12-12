@@ -27,6 +27,7 @@ from agent_eval.api.v1 import (
     stats,
     tasks,
     telemetry_providers,
+    triage,
     users,
     workspaces,
     ws,
@@ -59,5 +60,6 @@ api_router.include_router(maintenance.router)
 api_router.include_router(ops.router)
 api_router.include_router(stats.router)
 api_router.include_router(tasks.router)
+api_router.include_router(triage.router)
 api_router.include_router(executions.router)
 api_router.include_router(ws.router)

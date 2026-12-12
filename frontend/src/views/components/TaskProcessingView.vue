@@ -1,0 +1,1275 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { api } from '../../api'
+import { ApiError } from '../../api/client'
+import type {
+  BatchTask,
+  TriageAssignee,
+  TriageBulkPayload,
+  TriageCluster,
+  TriageEvent,
+  TriageItem,
+  TriageStage,
+  TriageSummary,
+  TriageUpdatePayload,
+} from '../../types'
+import EmptyState from '../../components/EmptyState.vue'
+import MetricCard from '../../components/MetricCard.vue'
+import PaginationBar from '../../components/PaginationBar.vue'
+import StatusPill from '../../components/StatusPill.vue'
+import { useAuthStore } from '../../stores/auth'
+import { useToastStore } from '../../stores/toast'
+import { usePermissions } from '../../composables/usePermissions'
+import { useConfirm } from '../../composables/useConfirm'
+import { errorMessage } from '../../utils/errors'
+import { formatDateTime } from '../../utils/format'
+
+const props = defineProps<{ task: BatchTask }>()
+const router = useRouter()
+const route = useRoute()
+const toast = useToastStore()
+const auth = useAuthStore()
+const { canInProject } = usePermissions()
+const confirm = useConfirm()
+
+const canTriage = computed(
+  () => canInProject('task:triage') || canInProject('execution:annotate'),
+)
+
+const summary = ref<TriageSummary | null>(null)
+const items = ref<TriageItem[]>([])
+const assignees = ref<TriageAssignee[]>([])
+const clusters = ref<TriageCluster[]>([])
+const total = ref(0)
+const loading = ref(false)
+const clustersLoading = ref(false)
+
+const scope = ref<'queue' | 'actionable'>('queue')
+const view = ref<'board' | 'table' | 'people' | 'clusters'>('board')
+const stage = ref('')
+const assignee = ref('')
+const issueType = ref('')
+const clusterTag = ref('')
+const clusterTagUnset = ref(false)
+const clusterIssueUnset = ref(false)
+const priority = ref('')
+const keyword = ref('')
+const mine = ref(false)
+const page = ref(1)
+const pageSize = ref(50)
+const pageSizeOptions = [20, 50, 100, 200]
+
+const selected = ref<Set<number>>(new Set())
+const drawerItem = ref<TriageItem | null>(null)
+const drawerEvents = ref<TriageEvent[]>([])
+const drawerLoading = ref(false)
+const drawerSaving = ref(false)
+const drawerForm = ref({
+  stage: 'UNASSIGNED' as TriageStage,
+  assignee: '',
+  priority: 'P1',
+  issueType: '',
+  rootCause: '',
+  note: '',
+})
+const drawerIssueHint = ref(false)
+
+const showAssign = ref(false)
+const assignIds = ref<number[]>([])
+const assignStrategy = ref<'SPECIFIC' | 'BALANCE'>('SPECIFIC')
+const assignUser = ref('')
+const assignSearch = ref('')
+const assigning = ref(false)
+const bulking = ref(false)
+const boardTotals = ref<Record<string, number>>({})
+const drawerRef = ref<HTMLElement | null>(null)
+const drawerCloseRef = ref<HTMLButtonElement | null>(null)
+const assignRef = ref<HTMLElement | null>(null)
+const assignCloseRef = ref<HTMLButtonElement | null>(null)
+let lastFocused: HTMLElement | null = null
+
+let requestSeq = 0
+let summarySeq = 0
+let assigneeSeq = 0
+let eventSeq = 0
+let keywordTimer: number | null = null
+
+const stageMeta: Record<string, { label: string; tone: string; dot: string }> = {
+  UNASSIGNED: { label: '待分派', tone: 'bg-rose-50 text-rose-700 border-rose-200', dot: 'bg-rose-400' },
+  IN_PROGRESS: { label: '处理中', tone: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-400' },
+  PENDING_VERIFY: { label: '待复核', tone: 'bg-sky-50 text-sky-700 border-sky-200', dot: 'bg-sky-400' },
+  DONE: { label: '已关闭', tone: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-400' },
+  IGNORED: { label: '无需处理', tone: 'bg-slate-50 text-slate-600 border-slate-200', dot: 'bg-slate-400' },
+}
+const stageOrder: TriageStage[] = ['UNASSIGNED', 'IN_PROGRESS', 'PENDING_VERIFY', 'DONE']
+const boardStages = computed<TriageStage[]>(() =>
+  scope.value === 'queue' ? ['UNASSIGNED', 'IN_PROGRESS', 'PENDING_VERIFY'] : [...stageOrder, 'IGNORED'],
+)
+const visibleBoardStages = computed<TriageStage[]>(() =>
+  stage.value
+    ? boardStages.value.filter((item) => item === stage.value)
+    : boardStages.value,
+)
+const canReadExecution = computed(() => canInProject('execution:read'))
+const stageFilterOptions = computed<TriageStage[]>(() =>
+  scope.value === 'queue' ? ['UNASSIGNED', 'IN_PROGRESS', 'PENDING_VERIFY'] : [...stageOrder, 'IGNORED'],
+)
+const issueOptions = [
+  { key: 'CASE', label: '用例问题', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  { key: 'SYSTEM', label: '系统问题', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  { key: 'ENVIRONMENT', label: '环境问题', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+  { key: 'DATA', label: '数据问题', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  { key: 'PROMPT', label: 'Prompt 问题', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+  { key: 'UNKNOWN', label: '待定位', cls: 'bg-slate-50 text-slate-600 border-slate-200' },
+]
+const priorityOptions = ['P0', 'P1', 'P2']
+const teamAssignees = computed(() => assignees.value.filter((item) => item.total > 0))
+const unassigned = computed(() => summary.value?.unassigned ?? 0)
+const selectedCount = computed(() => selected.value.size)
+const boardLimit = 20
+const selectableItems = computed(() =>
+  items.value.filter((item) => !['DONE', 'IGNORED'].includes(item.triage.stage)),
+)
+const allLoadedSelected = computed(
+  () =>
+    selectableItems.value.length > 0 &&
+    selectableItems.value.every((item) => selected.value.has(item.execution.id)),
+)
+
+const itemsForStage = (key: TriageStage) => items.value.filter((item) => item.triage.stage === key)
+
+const activeAssigneeName = (username: string | null): string => {
+  if (!username) return '未分派'
+  return assignees.value.find((item) => item.username === username)?.display_name || username
+}
+
+const issueMeta = (key: string | null) => issueOptions.find((item) => item.key === key) || null
+
+const waitText = (item: TriageItem): string => {
+  const info = item.triage
+  if (!info.due_at) return '—'
+  const due = new Date(info.due_at).getTime()
+  const diff = due - Date.now()
+  const abs = Math.abs(diff)
+  const hours = abs / 3600000
+  const text = hours < 24 ? `${hours.toFixed(1)}h` : `${(hours / 24).toFixed(1)}d`
+  return diff < 0 ? `超期 ${text}` : `剩余 ${text}`
+}
+
+const isOverdue = (item: TriageItem): boolean => {
+  return Boolean(item.triage.due_at && new Date(item.triage.due_at).getTime() < Date.now() && ['UNASSIGNED', 'IN_PROGRESS', 'PENDING_VERIFY'].includes(item.triage.stage))
+}
+
+function resetSelection(): void {
+  selected.value = new Set()
+}
+
+function toggleSelect(id: number): void {
+  const next = new Set(selected.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selected.value = next
+}
+
+function selectionIds(): number[] {
+  return Array.from(selected.value)
+}
+
+async function loadSummary(): Promise<void> {
+  const seq = ++summarySeq
+  try {
+    const result = await api.tasks.triageSummary(props.task.id)
+    if (seq === summarySeq) summary.value = result
+  } catch (exc) {
+    if (seq === summarySeq) toast.error(errorMessage(exc))
+  }
+}
+
+async function loadAssignees(): Promise<void> {
+  const seq = ++assigneeSeq
+  try {
+    const result = await api.tasks.triageAssignees(props.task.id)
+    if (seq === assigneeSeq) assignees.value = result
+  } catch (exc) {
+    if (seq === assigneeSeq) toast.error(errorMessage(exc))
+  }
+}
+
+async function loadItems(): Promise<void> {
+  if (!props.task.id) return
+  const seq = ++requestSeq
+  loading.value = true
+  const baseQuery = {
+    scope: scope.value,
+    assignee: assignee.value || undefined,
+    issue_type: issueType.value || undefined,
+    issue_type_unset: clusterIssueUnset.value || undefined,
+    tag: clusterTag.value || undefined,
+    tag_unset: clusterTagUnset.value || undefined,
+    priority: priority.value || undefined,
+    keyword: keyword.value.trim() || undefined,
+    mine: mine.value,
+  }
+  try {
+    if (view.value === 'board') {
+      const stages = visibleBoardStages.value
+      const results = await Promise.all(
+        stages.map((stageKey) =>
+          api.tasks.triageItems(props.task.id, {
+            ...baseQuery,
+            stage: stageKey,
+            page: 1,
+            page_size: boardLimit,
+          }),
+        ),
+      )
+      if (seq !== requestSeq) return
+      const totals: Record<string, number> = {}
+      items.value = results.flatMap((result, index) => {
+        totals[stages[index]] = result.total
+        return result.items
+      })
+      boardTotals.value = totals
+      total.value = results.reduce((sum, result) => sum + result.total, 0)
+      return
+    }
+    const result = await api.tasks.triageItems(props.task.id, {
+      ...baseQuery,
+      stage: stage.value || undefined,
+      page: page.value,
+      page_size: pageSize.value,
+    })
+    if (seq !== requestSeq) return
+    items.value = result.items
+    total.value = result.total
+  } catch (exc) {
+    if (seq === requestSeq) toast.error(errorMessage(exc))
+  } finally {
+    if (seq === requestSeq) loading.value = false
+  }
+}
+
+async function loadClusters(): Promise<void> {
+  const seq = ++requestSeq
+  clustersLoading.value = true
+  try {
+    clusters.value = await api.tasks.triageClusters(props.task.id)
+  } catch (exc) {
+    if (seq === requestSeq) toast.error(errorMessage(exc))
+  } finally {
+    if (seq === requestSeq) clustersLoading.value = false
+  }
+}
+
+async function reloadAll(): Promise<void> {
+  loading.value = true
+  try {
+    await Promise.allSettled([loadSummary(), loadAssignees()])
+    if (view.value === 'clusters') await loadClusters()
+    else await loadItems()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    loading.value = false
+  }
+}
+
+function applyFilters(): void {
+  page.value = 1
+  resetSelection()
+  if (view.value === 'clusters') void loadClusters()
+  else void loadItems()
+}
+
+function changeView(next: 'board' | 'table' | 'people' | 'clusters'): void {
+  if (view.value === next) return
+  view.value = next
+  resetSelection()
+  if (next === 'clusters') void loadClusters()
+  else if (next !== 'people') {
+    page.value = 1
+    void loadItems()
+  }
+}
+
+function changeScope(next: 'queue' | 'actionable'): void {
+  scope.value = next
+  stage.value = ''
+  page.value = 1
+  resetSelection()
+  if (view.value === 'clusters') void loadClusters()
+  else void loadItems()
+}
+
+function resetFilters(): void {
+  stage.value = ''
+  assignee.value = ''
+  issueType.value = ''
+  clusterTag.value = ''
+  clusterTagUnset.value = false
+  clusterIssueUnset.value = false
+  priority.value = ''
+  keyword.value = ''
+  mine.value = false
+  page.value = 1
+  resetSelection()
+  if (view.value === 'clusters') void loadClusters()
+  else void loadItems()
+}
+
+function toggleMine(): void {
+  mine.value = !mine.value
+  if (mine.value) assignee.value = ''
+  applyFilters()
+}
+
+function onKeywordInput(): void {
+  if (keywordTimer) window.clearTimeout(keywordTimer)
+  keywordTimer = window.setTimeout(applyFilters, 300)
+}
+
+function goPage(next: number): void {
+  page.value = next
+  resetSelection()
+  void loadItems()
+}
+
+function changePageSize(size: number): void {
+  pageSize.value = size
+  page.value = 1
+  resetSelection()
+  void loadItems()
+}
+
+function syncDrawerForm(item: TriageItem): void {
+  drawerForm.value = {
+    stage: item.triage.stage,
+    assignee: item.triage.assignee || '',
+    priority: item.triage.priority,
+    issueType: item.triage.issue_type || '',
+    rootCause: item.triage.root_cause || '',
+    note: item.triage.note || '',
+  }
+}
+
+function openDrawer(item: TriageItem): void {
+  lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  drawerItem.value = item
+  drawerEvents.value = []
+  drawerIssueHint.value = false
+  syncDrawerForm(item)
+  void loadEvents(item.execution.id)
+  void nextTick(() => drawerCloseRef.value?.focus())
+}
+
+async function loadEvents(executionId: number): Promise<void> {
+  const seq = ++eventSeq
+  drawerLoading.value = true
+  try {
+    const result = await api.tasks.triageEvents(props.task.id, executionId)
+    if (seq !== eventSeq || drawerItem.value?.execution.id !== executionId) return
+    drawerEvents.value = result
+  } catch (exc) {
+    if (seq === eventSeq) toast.error(errorMessage(exc))
+  } finally {
+    if (seq === eventSeq) drawerLoading.value = false
+  }
+}
+
+function closeDrawer(): void {
+  eventSeq += 1
+  drawerItem.value = null
+  drawerEvents.value = []
+  void nextTick(() => lastFocused?.focus())
+}
+
+function trapFocus(event: KeyboardEvent, container: HTMLElement | null): void {
+  if (event.key !== 'Tab' || !container) return
+  const nodes = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => el.offsetParent !== null)
+  if (!nodes.length) return
+  const first = nodes[0]
+  const last = nodes[nodes.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function onDrawerKeydown(event: KeyboardEvent): void {
+  trapFocus(event, drawerRef.value)
+}
+
+function onAssignKeydown(event: KeyboardEvent): void {
+  trapFocus(event, assignRef.value)
+}
+
+async function patchItem(item: TriageItem, payload: TriageUpdatePayload): Promise<boolean> {
+  if (!canTriage.value) {
+    toast.error('没有处理权限')
+    return false
+  }
+  try {
+    const updated = await api.tasks.triageUpdate(props.task.id, item.execution.id, {
+      ...payload,
+      version: item.triage.version,
+    })
+    const index = items.value.findIndex((row) => row.execution.id === item.execution.id)
+    if (index >= 0) items.value[index] = updated
+    if (drawerItem.value?.execution.id === item.execution.id) {
+      drawerItem.value = updated
+      syncDrawerForm(updated)
+      void loadEvents(updated.execution.id)
+    }
+    await Promise.allSettled([loadSummary(), loadAssignees()])
+    if (view.value === 'clusters') await loadClusters()
+    else if (view.value !== 'people') await loadItems()
+    toast.success('处理状态已更新')
+    return true
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+    if (exc instanceof ApiError && exc.status === 409) {
+      await Promise.allSettled([loadSummary(), loadAssignees(), loadItems()])
+      const fresh = items.value.find((row) => row.execution.id === item.execution.id)
+      if (fresh) {
+        drawerItem.value = fresh
+        syncDrawerForm(fresh)
+        void loadEvents(fresh.execution.id)
+      } else {
+        closeDrawer()
+      }
+    }
+    return false
+  }
+}
+
+async function moveStage(item: TriageItem, nextStage: TriageStage): Promise<void> {
+  if (item.triage.stage === nextStage) return
+  if (nextStage === 'UNASSIGNED' && item.triage.assignee) {
+    toast.error('已分派用例不能直接移回待分派，请先转派或清空处理人')
+    return
+  }
+  if (nextStage === 'DONE' && !item.triage.issue_type) {
+    openDrawer(item)
+    drawerIssueHint.value = true
+    toast.error('关闭前请先填写问题归属')
+    return
+  }
+  await patchItem(item, { stage: nextStage })
+}
+
+async function quickAction(action: 'claim' | 'verify' | 'close' | 'reopen' | 'skip'): Promise<void> {
+  const item = drawerItem.value
+  if (!item) return
+  const payload: TriageUpdatePayload = {}
+  if (action === 'claim') {
+    payload.stage = 'IN_PROGRESS'
+    payload.assignee = item.triage.assignee || auth.username
+  } else if (action === 'verify') payload.stage = 'PENDING_VERIFY'
+  else if (action === 'close') {
+    if (!item.triage.issue_type && !drawerForm.value.issueType) {
+      drawerIssueHint.value = true
+      toast.error('关闭前请先填写问题归属')
+      return
+    }
+    payload.stage = 'DONE'
+    payload.issue_type = drawerForm.value.issueType || item.triage.issue_type
+  } else if (action === 'reopen') payload.stage = 'IN_PROGRESS'
+  else if (action === 'skip') payload.stage = 'IGNORED'
+  await patchItem(item, payload)
+}
+
+async function saveDrawer(): Promise<void> {
+  const item = drawerItem.value
+  if (!item) return
+  if (drawerForm.value.stage === 'DONE' && !drawerForm.value.issueType) {
+    drawerIssueHint.value = true
+    toast.error('关闭前请先填写问题归属')
+    return
+  }
+  drawerSaving.value = true
+  const ok = await patchItem(item, {
+    stage: drawerForm.value.stage,
+    assignee: drawerForm.value.assignee || null,
+    priority: drawerForm.value.priority as TriageUpdatePayload['priority'],
+    issue_type: drawerForm.value.issueType || null,
+    root_cause: drawerForm.value.rootCause || null,
+    note: drawerForm.value.note || null,
+  })
+  if (ok) closeDrawer()
+  drawerSaving.value = false
+}
+
+async function onDropStage(nextStage: TriageStage, event: DragEvent): Promise<void> {
+  event.preventDefault()
+  const id = Number(event.dataTransfer?.getData('text/triage-id') || '')
+  const item = items.value.find((row) => row.execution.id === id)
+  if (item) await moveStage(item, nextStage)
+}
+
+function onDragStart(item: TriageItem, event: DragEvent): void {
+  event.dataTransfer?.setData('text/triage-id', String(item.execution.id))
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+async function openAssign(ids: number[], strategy: 'SPECIFIC' | 'BALANCE' = 'SPECIFIC'): Promise<void> {
+  if (!canTriage.value) {
+    toast.error('没有处理权限')
+    return
+  }
+  if (!ids.length) {
+    toast.info('没有可分配的用例')
+    return
+  }
+  assignIds.value = ids
+  assignStrategy.value = strategy
+  assignUser.value = assignees.value.find((item) => item.username === auth.username)?.username || assignees.value[0]?.username || ''
+  assignSearch.value = ''
+  lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  showAssign.value = true
+  void nextTick(() => assignCloseRef.value?.focus())
+}
+
+function closeAssign(): void {
+  showAssign.value = false
+  void nextTick(() => lastFocused?.focus())
+}
+
+async function openAssignUnassigned(): Promise<void> {
+  try {
+    const ids: number[] = []
+    let nextPage = 1
+    let expected = 1
+    while (ids.length < expected && nextPage <= 25) {
+      const result = await api.tasks.triageItems(props.task.id, {
+        scope: 'actionable',
+        stage: 'UNASSIGNED',
+        assignee: 'unassigned',
+        page: nextPage,
+        page_size: 200,
+      })
+      expected = result.total
+      ids.push(...result.items.map((item) => item.execution.id))
+      if (!result.items.length) break
+      nextPage += 1
+    }
+    await openAssign(ids.slice(0, 5000), 'BALANCE')
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  }
+}
+
+function openAssignSelected(): void {
+  void openAssign(selectionIds(), 'SPECIFIC')
+}
+
+const assigneeChoices = computed(() => {
+  const query = assignSearch.value.trim().toLowerCase()
+  return assignees.value
+    .filter((item) => !query || `${item.username} ${item.display_name} ${item.role_name || ''}`.toLowerCase().includes(query))
+    .slice()
+    .sort((a, b) => a.open - b.open || a.username.localeCompare(b.username))
+})
+
+async function confirmAssign(): Promise<void> {
+  if (!canTriage.value) {
+    toast.error('没有处理权限')
+    return
+  }
+  if (assigning.value) return
+  if (!assignIds.value.length) return
+  if (assignStrategy.value === 'SPECIFIC' && !assignUser.value) {
+    toast.error('请选择处理人')
+    return
+  }
+  assigning.value = true
+  try {
+    const payload: TriageBulkPayload = {
+      execution_ids: assignIds.value,
+      action: 'assign',
+      strategy: assignStrategy.value,
+      assignee: assignStrategy.value === 'SPECIFIC' ? assignUser.value : null,
+    }
+    const result = await api.tasks.triageBulk(props.task.id, payload)
+    toast.success(result.message)
+    closeAssign()
+    resetSelection()
+    await reloadAll()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    assigning.value = false
+  }
+}
+
+async function bulkAction(action: 'progress' | 'verify' | 'skip'): Promise<void> {
+  if (!canTriage.value) {
+    toast.error('没有处理权限')
+    return
+  }
+  if (bulking.value || !selectedCount.value) return
+  if (action === 'skip') {
+    const ok = await confirm({
+      title: '批量标记无需处理',
+      message: `确认将 ${selectedCount.value} 条用例移出处理队列？`,
+      detail: '标记后仍可在台账中重新打开。',
+      tone: 'warning',
+      confirmText: '确认标记',
+    })
+    if (!ok) return
+  }
+  bulking.value = true
+  try {
+    const result = await api.tasks.triageBulk(props.task.id, {
+      execution_ids: selectionIds(),
+      action,
+    })
+    toast.success(result.message)
+    resetSelection()
+    await reloadAll()
+  } catch (exc) {
+    toast.error(errorMessage(exc))
+  } finally {
+    bulking.value = false
+  }
+}
+
+function selectAllLoaded(): void {
+  selected.value = new Set(selectableItems.value.map((item) => item.execution.id))
+}
+
+function filterByAssignee(username: string): void {
+  assignee.value = username
+  mine.value = false
+  scope.value = 'actionable'
+  page.value = 1
+  resetSelection()
+  view.value = 'table'
+  void loadItems()
+}
+
+function clearTagFilter(): void {
+  clusterTag.value = ''
+  clusterTagUnset.value = false
+  applyFilters()
+}
+
+function openCluster(cluster: TriageCluster): void {
+  issueType.value = cluster.issue_type || ''
+  clusterIssueUnset.value = !cluster.issue_type
+  clusterTag.value = cluster.tag || ''
+  clusterTagUnset.value = !cluster.tag
+  keyword.value = ''
+  assignee.value = ''
+  priority.value = ''
+  mine.value = false
+  stage.value = ''
+  scope.value = 'actionable'
+  page.value = 1
+  resetSelection()
+  view.value = 'table'
+  void loadItems()
+}
+
+function openTrace(item: TriageItem): void {
+  void router.push({
+    name: 'trace',
+    params: { projectCode: route.params.projectCode, id: item.execution.id },
+  })
+}
+
+function stageClass(value: string): string {
+  return stageMeta[value]?.tone || 'bg-slate-50 text-slate-600 border-slate-200'
+}
+
+function stageLabel(value: string): string {
+  return stageMeta[value]?.label || value
+}
+
+function eventActionLabel(action: string): string {
+  return (
+    {
+      CREATE: '进入队列',
+      UPDATE: '更新处理信息',
+      START: '认领 / 开始处理',
+      SUBMIT: '提交复核',
+      CLOSE: '复核通过并关闭',
+      REOPEN: '重新打开',
+      IGNORE: '标记无需处理',
+      ASSIGN: '分派处理人',
+      PROGRESS: '开始处理',
+      VERIFY: '提交复核',
+      SKIP: '标记无需处理',
+      TRANSFER: '转派',
+      NOTE: '添加备注',
+    }[action] || action
+  )
+}
+
+function resultLabel(item: TriageItem): string {
+  return item.execution.status === 'ERROR' ? '执行异常' : item.execution.pass_flag === false ? '未通过' : item.execution.status
+}
+
+function formatScore(value: number | null): string {
+  return value == null ? '—' : value.toFixed(1)
+}
+
+watch(
+  () => props.task.id,
+  () => {
+    page.value = 1
+    resetSelection()
+    void reloadAll()
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (keywordTimer) window.clearTimeout(keywordTimer)
+  window.removeEventListener('keydown', handleKeydown)
+  requestSeq += 1
+})
+
+function handleKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  const target = event.target as HTMLElement | null
+  if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+  if (showAssign.value) {
+    closeAssign()
+    return
+  }
+  if (drawerItem.value) closeDrawer()
+}
+
+onMounted(() => window.addEventListener('keydown', handleKeydown))
+</script>
+
+<template>
+  <div id="task-processing-panel" class="space-y-4" role="tabpanel" aria-labelledby="task-processing-tab">
+    <section class="card overflow-hidden">
+      <header class="flex flex-wrap items-start justify-between gap-3 border-b border-line px-5 py-4">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="panel-title">处理视图</h2>
+            <span class="tag border-indigo-200 bg-indigo-50 text-indigo-700">
+              {{ summary?.total ?? 0 }} 条需处理
+            </span>
+            <span v-if="summary" class="text-[11px] text-slate-500">
+              闭环率 {{ Math.round(summary.closure_rate * 100) }}%
+            </span>
+          </div>
+          <p class="mt-1 text-xs text-slate-600">
+            失败与异常用例默认由用例负责人承接；负责人不可用时进入待分派。
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button v-if="canTriage && unassigned" class="btn-primary btn-xs" @click="openAssignUnassigned">
+            分配未处理 {{ unassigned }}
+          </button>
+          <button class="btn-ghost btn-xs" @click="reloadAll">刷新</button>
+        </div>
+      </header>
+
+      <div class="grid grid-cols-2 gap-3 px-5 py-4 xl:grid-cols-4">
+        <MetricCard
+          label="需处理"
+          :value="summary?.total ?? 0"
+          hint="失败 / 异常"
+          accent="indigo"
+        />
+        <MetricCard
+          label="待分派"
+          :value="summary?.counts.unassigned ?? 0"
+          hint="负责人不可用"
+          accent="rose"
+        />
+        <MetricCard
+          label="在办"
+          :value="(summary?.counts.in_progress ?? 0) + (summary?.counts.pending_verify ?? 0)"
+          :hint="`处理中 ${summary?.counts.in_progress ?? 0} · 待复核 ${summary?.counts.pending_verify ?? 0}`"
+          accent="amber"
+        />
+        <MetricCard
+          label="已关闭"
+          :value="summary?.closed ?? 0"
+          :hint="`超期 ${summary?.overdue ?? 0} 条`"
+          accent="emerald"
+        />
+      </div>
+
+      <div class="border-t border-line-soft px-5 py-3">
+        <div class="flex items-center gap-3">
+          <div class="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
+            <div
+              class="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
+              :style="{ width: `${Math.round((summary?.closure_rate ?? 0) * 100)}%` }"
+            />
+          </div>
+          <span class="text-[11px] tabular-nums text-slate-500">
+            {{ summary?.closed ?? 0 }} / {{ summary?.total ?? 0 }} 已闭环
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="数据范围">
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'queue'" :class="scope === 'queue' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeScope('queue')">
+          工作队列
+        </button>
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'actionable'" :class="scope === 'actionable' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeScope('actionable')">
+          全部需处理 {{ summary?.total ?? 0 }}
+        </button>
+      </div>
+      <input v-model="keyword" class="input max-w-[220px]" aria-label="搜索用例编号、名称或标签" placeholder="搜索编号 / 名称 / 标签" @input="onKeywordInput" />
+      <select v-model="stage" class="input w-[120px]" aria-label="按处理阶段筛选" @change="applyFilters">
+        <option value="">全部阶段</option>
+        <option v-for="key in stageFilterOptions" :key="key" :value="key">{{ stageMeta[key].label }}</option>
+      </select>
+      <select v-model="assignee" class="input w-[132px]" aria-label="按处理人筛选" @change="applyFilters">
+        <option value="">全部处理人</option>
+        <option value="unassigned">未分派</option>
+        <option v-for="item in assignees" :key="item.username" :value="item.username">{{ item.display_name }}</option>
+      </select>
+      <select v-model="issueType" class="input w-[132px]" aria-label="按问题归属筛选" @change="clusterIssueUnset = false; clusterTag = ''; clusterTagUnset = false; applyFilters()">
+        <option value="">全部问题归属</option>
+        <option v-for="item in issueOptions" :key="item.key" :value="item.key">{{ item.label }}</option>
+      </select>
+      <select v-model="priority" class="input w-[100px]" aria-label="按优先级筛选" @change="applyFilters">
+        <option value="">优先级</option>
+        <option v-for="item in priorityOptions" :key="item" :value="item">{{ item }}</option>
+      </select>
+      <button v-if="clusterTag || clusterTagUnset" class="tag border-indigo-200 bg-indigo-50 text-indigo-700" :aria-label="`清除标签筛选 ${clusterTag || '未打标签'}`" @click="clearTagFilter">
+        {{ clusterTag ? `#${clusterTag}` : '未打标签' }} ✕
+      </button>
+      <button class="btn-ghost btn-xs" :aria-pressed="mine" :class="{ 'text-brand': mine }" @click="toggleMine">只看我的</button>
+      <button class="btn-ghost btn-xs" @click="resetFilters">重置</button>
+      <span class="flex-1" />
+      <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="视图切换">
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="view === 'board'" :class="view === 'board' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeView('board')">看板</button>
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="view === 'table'" :class="view === 'table' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeView('table')">台账</button>
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="view === 'clusters'" :class="view === 'clusters' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeView('clusters')">聚类</button>
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="view === 'people'" :class="view === 'people' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeView('people')">人员负载</button>
+      </div>
+    </div>
+
+    <div v-if="loading && !items.length" class="card px-6 py-16 text-center text-sm text-slate-500" role="status" aria-live="polite" aria-busy="true">
+      正在加载处理数据…
+    </div>
+
+    <div v-else-if="view === 'board'" class="grid gap-3 md:grid-cols-2" :class="visibleBoardStages.length >= 5 ? 'xl:grid-cols-5' : visibleBoardStages.length === 4 ? 'xl:grid-cols-4' : 'xl:grid-cols-3'">
+      <section v-for="column in visibleBoardStages" :key="column" class="card flex min-h-[360px] flex-col overflow-hidden" :data-stage="column">
+        <header class="flex items-center gap-2 border-b border-line-soft px-3 py-2.5">
+          <span class="h-2 w-2 rounded-full" :class="stageMeta[column].dot" />
+          <b class="text-xs text-slate-700">{{ stageMeta[column].label }}</b>
+          <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-500">{{ boardTotals[column] ?? 0 }}</span>
+          <button v-if="column === 'UNASSIGNED' && unassigned && canTriage" class="ml-auto text-[10px] text-brand" @click="openAssignUnassigned">分配</button>
+        </header>
+        <div class="flex-1 space-y-2 overflow-y-auto p-2" :data-board-drop="column" @dragover.prevent @drop="onDropStage(column, $event)">
+          <article
+            v-for="item in itemsForStage(column).slice(0, boardLimit)"
+            :key="item.execution.id"
+            :data-execution-id="item.execution.id"
+            class="cursor-pointer rounded-tile border border-line bg-white p-3 shadow-sm transition hover:-translate-y-px hover:border-slate-300"
+            :class="{ 'border-l-2 border-l-rose-300': isOverdue(item) }"
+            :draggable="canTriage"
+            @dragstart="onDragStart(item, $event)"
+            @click="openDrawer(item)"
+          >
+            <div class="flex items-center gap-1.5">
+              <input
+                v-if="!['DONE', 'IGNORED'].includes(item.triage.stage)"
+                type="checkbox"
+                class="h-3 w-3 accent-indigo-600"
+                :checked="selected.has(item.execution.id)"
+                :aria-label="`选择 ${item.execution.case_code}`"
+                @click.stop
+                @change="toggleSelect(item.execution.id)"
+              />
+              <span class="rounded border px-1 py-0.5 text-[9px] font-semibold" :class="item.triage.priority === 'P0' ? 'border-rose-200 bg-rose-50 text-rose-700' : item.triage.priority === 'P1' ? 'border-amber-200 bg-amber-50 text-amber-700' : 'border-slate-200 bg-slate-50 text-slate-600'">
+                {{ item.triage.priority }}
+              </span>
+              <span class="font-mono text-[10px] text-slate-500">{{ item.execution.case_code }}</span>
+              <span class="ml-auto text-[9px]" :class="isOverdue(item) ? 'font-semibold text-rose-600' : 'text-slate-500'">
+                {{ waitText(item) }}
+              </span>
+            </div>
+            <button type="button" class="mt-2 block w-full text-left" @click.stop="openDrawer(item)">
+              <span class="line-clamp-2 min-h-8 text-xs font-semibold leading-4 text-slate-800">
+                {{ item.execution.case_name || item.execution.case_code }}
+              </span>
+            </button>
+            <div class="mt-2 flex items-center gap-1.5">
+              <span class="rounded border px-1 py-0.5 text-[9px]" :class="resultLabel(item) === '执行异常' ? 'border-amber-200 bg-amber-50 text-amber-700' : 'border-rose-200 bg-rose-50 text-rose-700'">
+                {{ resultLabel(item) }}
+              </span>
+              <span v-if="issueMeta(item.triage.issue_type)" class="rounded border px-1 py-0.5 text-[9px]" :class="issueMeta(item.triage.issue_type)?.cls">
+                {{ issueMeta(item.triage.issue_type)?.label }}
+              </span>
+            </div>
+            <div class="mt-2 flex items-center gap-1.5 border-t border-dashed border-line-soft pt-2 text-[10px] text-slate-500">
+              <span class="grid h-4 w-4 place-items-center rounded-full bg-indigo-50 text-[7px] font-bold text-indigo-600">
+                {{ (activeAssigneeName(item.triage.assignee) || '?').slice(0, 1) }}
+              </span>
+              <span>{{ activeAssigneeName(item.triage.assignee) }}</span>
+              <span v-if="item.triage.auto_assigned" class="rounded border border-emerald-200 bg-emerald-50 px-1 text-[8px] text-emerald-700">负责人</span>
+              <span class="ml-auto text-slate-500">{{ formatScore(item.execution.total_score) }} 分</span>
+            </div>
+          </article>
+          <div v-if="!itemsForStage(column).length" class="py-10 text-center text-[11px] text-slate-500">当前没有用例</div>
+          <button
+            v-if="(boardTotals[column] ?? 0) > itemsForStage(column).length"
+            class="w-full rounded-lg border border-dashed border-line px-2 py-2 text-[10px] text-slate-500 hover:border-brand-edge hover:text-brand"
+            @click="scope = 'actionable'; stage = column; view = 'table'; page = 1; loadItems()"
+          >
+            还有 {{ (boardTotals[column] ?? 0) - itemsForStage(column).length }} 条 · 在台账中查看
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <section v-else-if="view === 'table'" class="card overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="table-shell">
+          <thead>
+            <tr>
+              <th class="th w-9">
+                <input
+                  type="checkbox"
+                  class="h-3 w-3 accent-indigo-600"
+                  :checked="allLoadedSelected"
+                  aria-label="选择当前页可处理用例"
+                  @change="allLoadedSelected ? resetSelection() : selectAllLoaded()"
+                />
+              </th>
+              <th class="th">用例</th>
+              <th class="th">执行结果</th>
+              <th class="th">处理阶段</th>
+              <th class="th">问题归属</th>
+              <th class="th">处理人</th>
+              <th class="th">优先级</th>
+              <th class="th">SLA</th>
+              <th class="th" />
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in items" :key="item.execution.id" class="cursor-pointer" @click="openDrawer(item)">
+              <td class="td" @click.stop>
+                <input
+                  v-if="!['DONE', 'IGNORED'].includes(item.triage.stage)"
+                  type="checkbox"
+                  class="h-3 w-3 accent-indigo-600"
+                  :checked="selected.has(item.execution.id)"
+                  :aria-label="`选择 ${item.execution.case_code}`"
+                  @change="toggleSelect(item.execution.id)"
+                />
+              </td>
+              <td class="td">
+                <div class="flex flex-col gap-0.5">
+                  <span class="font-mono text-[10px] text-slate-500">{{ item.execution.case_code }}</span>
+                  <button type="button" class="max-w-[260px] truncate text-left text-xs font-semibold text-slate-800 hover:text-brand" @click.stop="openDrawer(item)">
+                    {{ item.execution.case_name }}
+                  </button>
+                  <span class="flex gap-1">
+                    <span v-for="tag in (item.execution.case_tags || []).slice(0, 2)" :key="tag" class="tag">#{{ tag }}</span>
+                  </span>
+                </div>
+              </td>
+              <td class="td">
+                <div class="flex items-center gap-1.5">
+                  <StatusPill :status="item.execution.status" size="sm" />
+                  <span class="text-[10px] tabular-nums text-slate-500">{{ formatScore(item.execution.total_score) }}</span>
+                </div>
+              </td>
+              <td class="td">
+                <span class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]" :class="stageClass(item.triage.stage)">
+                  <span class="h-1.5 w-1.5 rounded-full" :class="stageMeta[item.triage.stage].dot" />
+                  {{ stageLabel(item.triage.stage) }}
+                </span>
+              </td>
+              <td class="td">
+                <span v-if="issueMeta(item.triage.issue_type)" class="rounded border px-1.5 py-0.5 text-[10px]" :class="issueMeta(item.triage.issue_type)?.cls">
+                  {{ issueMeta(item.triage.issue_type)?.label }}
+                </span>
+                <span v-else class="text-[10px] text-slate-500">待定位</span>
+              </td>
+              <td class="td text-[11px] text-slate-600">{{ activeAssigneeName(item.triage.assignee) }}</td>
+              <td class="td">
+                <span class="rounded border px-1.5 py-0.5 text-[10px]" :class="item.triage.priority === 'P0' ? 'border-rose-200 bg-rose-50 text-rose-700' : item.triage.priority === 'P1' ? 'border-amber-200 bg-amber-50 text-amber-700' : 'border-slate-200 bg-slate-50 text-slate-600'">
+                  {{ item.triage.priority }}
+                </span>
+              </td>
+              <td class="td text-[10px]" :class="isOverdue(item) ? 'font-semibold text-rose-600' : 'text-slate-500'">{{ waitText(item) }}</td>
+              <td class="td text-right">
+                <button v-if="canReadExecution" class="btn-ghost btn-xs" @click.stop="openTrace(item)">Trace</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <EmptyState v-if="!loading && !items.length" compact title="当前没有需处理用例" description="调整筛选条件或切换到工作队列。" />
+      <PaginationBar
+        v-if="total > 0"
+        :total="total"
+        :page="page"
+        :page-size="pageSize"
+        :page-size-options="pageSizeOptions"
+        :loading="loading"
+        @update:page="goPage"
+        @update:page-size="changePageSize"
+      />
+    </section>
+
+    <div v-else-if="view === 'people'" class="space-y-3">
+      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <button v-for="item in teamAssignees" :key="item.username" class="card p-4 text-left transition hover:-translate-y-px hover:border-slate-300" @click="filterByAssignee(item.username)">
+          <div class="flex items-center gap-2">
+            <span class="grid h-9 w-9 place-items-center rounded-full bg-indigo-50 text-xs font-bold text-indigo-600">{{ item.display_name.slice(0, 1) }}</span>
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-xs font-semibold text-slate-800">{{ item.display_name }}</p>
+              <p class="truncate text-[10px] text-slate-500">{{ item.role_name || item.username }}</p>
+            </div>
+            <div class="text-right">
+              <p class="text-xl font-bold tabular-nums text-slate-800">{{ item.open }}</p>
+              <p class="text-[9px] text-slate-500">在办</p>
+            </div>
+          </div>
+          <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-100">
+            <div class="h-full rounded-full bg-indigo-500" :style="{ width: `${item.total ? Math.round((item.done / item.total) * 100) : 0}%` }" />
+          </div>
+          <div class="mt-2 flex flex-wrap gap-1 text-[9px]">
+            <span class="tag border-amber-200 bg-amber-50 text-amber-700">处理中 {{ item.in_progress }}</span>
+            <span class="tag border-sky-200 bg-sky-50 text-sky-700">待复核 {{ item.pending_verify }}</span>
+            <span class="tag border-emerald-200 bg-emerald-50 text-emerald-700">已关闭 {{ item.done }}</span>
+            <span v-if="item.overdue" class="tag border-rose-200 bg-rose-50 text-rose-700">超期 {{ item.overdue }}</span>
+          </div>
+        </button>
+        <button class="card border-rose-200 bg-gradient-to-br from-white to-rose-50 p-4 text-left" @click="canTriage && openAssignUnassigned()">
+          <div class="flex items-center gap-2">
+            <span class="grid h-9 w-9 place-items-center rounded-full bg-rose-50 text-xs font-bold text-rose-600">?</span>
+            <div class="flex-1">
+              <p class="text-xs font-semibold text-slate-800">未分派</p>
+              <p class="text-[10px] text-slate-500">负责人缺失，等待手动分派</p>
+            </div>
+            <div class="text-right">
+              <p class="text-xl font-bold tabular-nums text-rose-600">{{ unassigned }}</p>
+              <p class="text-[9px] text-slate-500">在办</p>
+            </div>
+          </div>
+          <p class="mt-4 text-[10px] text-slate-500">点击打开分派弹窗，可指定成员或按负载均衡。</p>
+        </button>
+      </div>
+    </div>
+
+    <div v-else class="space-y-3">
+      <div class="card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+        <div>
+          <h3 class="panel-title">问题聚类</h3>
+          <p class="mt-0.5 text-[10px] text-slate-500">按问题归属 + 首个标签聚合，可下钻到台账。</p>
+        </div>
+        <span class="text-[10px] text-slate-500">共 {{ clusters.length }} 组</span>
+      </div>
+      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <button v-for="cluster in clusters.slice(0, 30)" :key="cluster.key" class="card p-3 text-left transition hover:-translate-y-px hover:border-slate-300" @click="openCluster(cluster)">
+          <div class="flex items-center gap-1.5">
+            <span v-if="issueMeta(cluster.issue_type)" class="rounded border px-1.5 py-0.5 text-[9px]" :class="issueMeta(cluster.issue_type)?.cls">{{ issueMeta(cluster.issue_type)?.label }}</span>
+            <span v-else class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[9px] text-slate-600">待定位</span>
+            <span class="tag">#{{ cluster.tag }}</span>
+            <span class="ml-auto text-xs font-bold tabular-nums text-slate-800">{{ cluster.total }}</span>
+          </div>
+          <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
+            <div class="h-full rounded-full bg-emerald-500" :style="{ width: `${cluster.total ? Math.round((cluster.closed / cluster.total) * 100) : 0}%` }" />
+          </div>
+          <div class="mt-2 flex flex-wrap gap-2 text-[9px] text-slate-500">
+            <span>未关闭 {{ cluster.open }}</span>
+            <span>已关闭 {{ cluster.closed }}</span>
+            <span v-if="cluster.unassigned" class="text-rose-600">未分派 {{ cluster.unassigned }}</span>
+            <span v-if="cluster.overdue" class="text-rose-600">超期 {{ cluster.overdue }}</span>
+          </div>
+        </button>
+      </div>
+      <EmptyState v-if="!clustersLoading && !clusters.length" compact title="暂无聚类数据" description="当前筛选下没有需处理用例。" />
+    </div>
+
+    <div v-if="selectedCount && canTriage" class="sticky bottom-3 z-20 mx-auto flex w-fit flex-wrap items-center gap-2 rounded-xl bg-slate-900 px-3 py-2 text-white shadow-xl" role="status" aria-live="polite">
+      <span class="px-1 text-xs"><b>{{ selectedCount }}</b> 条已选</span>
+      <button class="rounded-md bg-white/10 px-2 py-1 text-[10px] hover:bg-white/20" :disabled="bulking" @click="openAssignSelected">分派给…</button>
+      <button class="rounded-md px-2 py-1 text-[10px] hover:bg-white/10" :disabled="bulking" @click="bulkAction('progress')">开始处理</button>
+      <button class="rounded-md px-2 py-1 text-[10px] hover:bg-white/10" :disabled="bulking" @click="bulkAction('verify')">提交复核</button>
+      <button class="rounded-md px-2 py-1 text-[10px] text-rose-200 hover:bg-rose-500/20" :disabled="bulking" @click="bulkAction('skip')">无需处理</button>
+      <button class="px-2 py-1 text-[10px] text-slate-300 hover:text-white" @click="resetSelection">取消</button>
+    </div>
+  </div>
+
+  <Teleport to="body">
+    <div v-if="drawerItem" class="fixed inset-0 z-40 bg-slate-900/30" @click="closeDrawer" />
+    <aside v-if="drawerItem" ref="drawerRef" class="fixed inset-y-0 right-0 z-50 flex w-full max-w-[560px] flex-col bg-white shadow-2xl" role="dialog" aria-modal="true" aria-label="处理详情" @keydown="onDrawerKeydown">
+      <header class="flex items-start gap-3 border-b border-line px-5 py-4">
+        <div class="min-w-0 flex-1">
+          <p class="font-mono text-[10px] text-slate-500">{{ drawerItem.execution.case_code }}</p>
+          <h2 class="mt-1 text-base font-semibold text-slate-900">{{ drawerItem.execution.case_name }}</h2>
+          <div class="mt-2 flex flex-wrap items-center gap-1.5">
+            <StatusPill :status="drawerItem.execution.status" size="sm" />
+            <span class="tag">{{ drawerItem.triage.priority }}</span>
+            <span v-if="issueMeta(drawerItem.triage.issue_type)" class="tag" :class="issueMeta(drawerItem.triage.issue_type)?.cls">{{ issueMeta(drawerItem.triage.issue_type)?.label }}</span>
+            <span v-for="tag in drawerItem.execution.case_tags || []" :key="tag" class="tag">#{{ tag }}</span>
+          </div>
+        </div>
+        <button ref="drawerCloseRef" class="btn-ghost btn-xs" @click="closeDrawer">关闭</button>
+      </header>
+      <div class="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <div class="grid grid-cols-4 gap-2">
+          <div class="rounded-lg bg-slate-50 p-2"><p class="text-[9px] text-slate-500">得分</p><p class="text-sm font-semibold">{{ formatScore(drawerItem.execution.total_score) }}</p></div>
+          <div class="rounded-lg bg-slate-50 p-2"><p class="text-[9px] text-slate-500">轮次</p><p class="text-sm font-semibold">{{ drawerItem.execution.turns_used }}</p></div>
+          <div class="rounded-lg bg-slate-50 p-2"><p class="text-[9px] text-slate-500">耗时</p><p class="text-sm font-semibold">{{ drawerItem.execution.latency_ms ? `${(drawerItem.execution.latency_ms / 1000).toFixed(1)}s` : '—' }}</p></div>
+          <div class="rounded-lg bg-slate-50 p-2"><p class="text-[9px] text-slate-500">执行时间</p><p class="text-[10px] font-medium">{{ formatDateTime(drawerItem.execution.started_at) }}</p></div>
+        </div>
+
+        <div v-if="drawerItem.execution.error_kind" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[10px] text-amber-800">
+          {{ drawerItem.execution.error_kind }}
+        </div>
+
+        <div class="space-y-3">
+          <div class="flex items-center justify-between">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">处理阶段</p>
+            <span class="text-[10px]" :class="stageClass(drawerForm.stage)">{{ stageLabel(drawerForm.stage) }}</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="label">处理人
+              <select v-model="drawerForm.assignee" class="input mt-1">
+                <option value="">未分派</option>
+                <option v-for="item in assignees" :key="item.username" :value="item.username" :disabled="!item.available">
+                  {{ item.display_name }}{{ item.available ? '' : '（已离开项目）' }}
+                </option>
+              </select>
+            </label>
+            <label class="label">优先级
+              <select v-model="drawerForm.priority" class="input mt-1">
+                <option v-for="item in priorityOptions" :key="item" :value="item">{{ item }}</option>
+              </select>
+            </label>
+          </div>
+          <label class="label">阶段
+            <select v-model="drawerForm.stage" class="input mt-1">
+              <option v-for="(meta, key) in stageMeta" :key="key" :value="key">{{ meta.label }}</option>
+            </select>
+          </label>
+          <div class="rounded-lg border p-2.5" :class="drawerIssueHint ? 'border-rose-300 bg-rose-50' : 'border-line bg-slate-50'">
+            <div class="mb-2 flex items-center justify-between">
+              <p class="text-[10px] font-semibold text-slate-500">问题归属</p>
+              <span v-if="drawerIssueHint" class="text-[9px] text-rose-600">关闭前必须选择</span>
+            </div>
+            <div class="grid grid-cols-3 gap-1.5">
+              <button
+                v-for="item in issueOptions"
+                :key="item.key"
+                class="rounded-md border px-1.5 py-1 text-[10px]"
+                :aria-pressed="drawerForm.issueType === item.key"
+                :class="drawerForm.issueType === item.key ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-700' : 'border-line bg-white text-slate-500 hover:border-indigo-200'"
+                @click="drawerForm.issueType = item.key; drawerIssueHint = false"
+              >
+                {{ item.label }}
+              </button>
+            </div>
+          </div>
+          <label class="label">根因
+            <input v-model="drawerForm.rootCause" class="input mt-1" placeholder="一句话说明根因" />
+          </label>
+          <label class="label">处理备注
+            <textarea v-model="drawerForm.note" class="input mt-1 min-h-[70px]" placeholder="记录定位过程、修复方案或复核结论…" />
+          </label>
+        </div>
+
+        <div>
+          <p class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">处理记录</p>
+          <p v-if="drawerLoading" class="text-[10px] text-slate-500">加载中…</p>
+          <div v-else class="space-y-3 border-l border-line pl-3">
+            <div v-for="event in drawerEvents" :key="event.id" class="relative">
+              <span class="absolute -left-[17px] top-1 h-2 w-2 rounded-full border-2 border-indigo-300 bg-white" />
+              <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <b class="text-slate-700">{{ event.actor }}</b>
+                <span class="text-slate-500">{{ eventActionLabel(event.action) }}</span>
+                <span class="ml-auto text-[9px] text-slate-500">{{ formatDateTime(event.created_at) }}</span>
+              </div>
+              <p v-if="event.note" class="mt-0.5 text-[10px] text-slate-500">{{ event.note }}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <footer class="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
+        <button v-if="canReadExecution" class="btn-ghost btn-xs" @click="openTrace(drawerItem)">Trace</button>
+        <span class="flex-1" />
+        <template v-if="canTriage">
+          <button v-if="drawerItem.triage.stage === 'UNASSIGNED'" class="btn-soft btn-xs" @click="quickAction('claim')">认领并开始</button>
+          <button v-if="drawerItem.triage.stage === 'IN_PROGRESS'" class="btn-soft btn-xs" @click="quickAction('verify')">提交复核</button>
+          <button v-if="drawerItem.triage.stage === 'PENDING_VERIFY'" class="btn-soft btn-xs" @click="quickAction('reopen')">打回处理</button>
+          <button v-if="drawerItem.triage.stage === 'DONE' || drawerItem.triage.stage === 'IGNORED'" class="btn-soft btn-xs" @click="quickAction('reopen')">重新打开</button>
+          <button v-if="!['DONE', 'IGNORED'].includes(drawerItem.triage.stage)" class="btn-ghost btn-xs text-rose-600" @click="quickAction('skip')">无需处理</button>
+          <button class="btn-primary btn-xs" :disabled="drawerSaving" @click="saveDrawer">{{ drawerSaving ? '保存中…' : '保存处理' }}</button>
+        </template>
+        <span v-else class="text-[10px] text-slate-500">只读：没有处理权限</span>
+      </footer>
+    </aside>
+  </Teleport>
+
+  <Teleport to="body">
+    <div v-if="showAssign" class="fixed inset-0 z-50 grid place-items-center bg-slate-900/40 p-4">
+      <div ref="assignRef" class="flex max-h-[86vh] w-full max-w-[560px] flex-col overflow-hidden rounded-tile bg-white shadow-2xl" role="dialog" aria-modal="true" aria-label="分配处理人" @keydown="onAssignKeydown">
+        <header class="flex items-start justify-between border-b border-line px-5 py-4">
+          <div>
+            <h2 class="text-base font-semibold text-slate-900">分配处理人</h2>
+            <p class="mt-1 text-[10px] text-slate-500">共 {{ assignIds.length }} 条用例；选择指定成员或按当前负载均衡。</p>
+          </div>
+          <button ref="assignCloseRef" class="btn-ghost btn-xs" @click="closeAssign">关闭</button>
+        </header>
+        <div class="flex-1 space-y-3 overflow-y-auto p-5">
+          <div class="grid grid-cols-2 gap-2">
+            <button class="rounded-lg border p-2 text-left text-xs" :aria-pressed="assignStrategy === 'SPECIFIC'" :class="assignStrategy === 'SPECIFIC' ? 'border-indigo-300 bg-indigo-50' : 'border-line'" @click="assignStrategy = 'SPECIFIC'">
+              <b>指定处理人</b>
+              <span class="mt-0.5 block text-[9px] text-slate-500">全部交给同一位成员</span>
+            </button>
+            <button class="rounded-lg border p-2 text-left text-xs" :aria-pressed="assignStrategy === 'BALANCE'" :class="assignStrategy === 'BALANCE' ? 'border-indigo-300 bg-indigo-50' : 'border-line'" @click="assignStrategy = 'BALANCE'">
+              <b>按负载均衡</b>
+              <span class="mt-0.5 block text-[9px] text-slate-500">在办最少者优先轮转</span>
+            </button>
+          </div>
+          <input v-model="assignSearch" class="input" aria-label="搜索处理人姓名或角色" placeholder="搜索姓名 / 角色" />
+          <div class="max-h-[280px] overflow-y-auto rounded-lg border border-line">
+            <button
+              v-for="item in assigneeChoices"
+              :key="item.username"
+              class="flex w-full items-center gap-2 border-b border-line-soft px-3 py-2 text-left last:border-b-0"
+              :aria-pressed="assignStrategy === 'SPECIFIC' && assignUser === item.username"
+              :class="assignStrategy === 'SPECIFIC' && assignUser === item.username ? 'bg-indigo-50' : 'hover:bg-slate-50'"
+              :disabled="!item.available"
+              @click="assignStrategy = 'SPECIFIC'; assignUser = item.username"
+            >
+              <span class="grid h-7 w-7 place-items-center rounded-full bg-indigo-50 text-[9px] font-bold text-indigo-600">{{ item.display_name.slice(0, 1) }}</span>
+              <span class="min-w-0 flex-1">
+                <b class="block truncate text-[11px] text-slate-800">{{ item.display_name }}</b>
+                <span class="block truncate text-[9px] text-slate-500">{{ item.role_name || item.username }}</span>
+              </span>
+              <span class="text-[9px] text-slate-500">在办 <b class="text-slate-700">{{ item.open }}</b><span v-if="item.overdue" class="text-rose-600"> · 超期 {{ item.overdue }}</span></span>
+            </button>
+          </div>
+        </div>
+        <footer class="flex items-center gap-2 border-t border-line px-5 py-3">
+          <span class="text-[10px] text-slate-500">
+            <template v-if="assignStrategy === 'BALANCE'">将在 {{ assigneeChoices.length }} 位可用成员间均衡分配</template>
+            <template v-else>已选 {{ assigneeChoices.find((item) => item.username === assignUser)?.display_name || '—' }}</template>
+          </span>
+          <span class="flex-1" />
+          <button class="btn-ghost btn-xs" @click="closeAssign">取消</button>
+          <button class="btn-primary btn-xs" :disabled="assigning" @click="confirmAssign">{{ assigning ? '分配中…' : `确认分配 ${assignIds.length} 条` }}</button>
+        </footer>
+      </div>
+    </div>
+  </Teleport>
+</template>

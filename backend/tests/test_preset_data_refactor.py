@@ -47,7 +47,8 @@ def test_builtin_roles_and_catalog_aligned_with_plan_a() -> None:
     assert PermissionCode.NOTIFICATION_READ.value in role_map["PLATFORM_AUDITOR"].permissions
 
     assert all(not code.startswith("telemetry_provider:") for code in ALL_PERMISSION_CODES)
-    assert len(ALL_PERMISSION_CODES) == 70
+    assert len(ALL_PERMISSION_CODES) == 71
+    assert PermissionCode.TASK_TRIAGE.value in role_map["PROJECT_RUNNER"].permissions
 
 
 def test_builtin_prompt_variables_and_author_contract() -> None:

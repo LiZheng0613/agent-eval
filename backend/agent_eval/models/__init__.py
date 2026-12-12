@@ -5,6 +5,7 @@ from __future__ import annotations
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.candidate import Caliber, CaseCandidate, GraderEval
 from agent_eval.models.capability import Capability, DataSource
+from agent_eval.models.case_triage import CaseTriage, CaseTriageEvent
 from agent_eval.models.case_workbench import (
     CaseExecutionStat,
     CaseFieldDefinition,
@@ -56,6 +57,8 @@ __all__ = [
     "CaseFieldDefinition",
     "CaseRetryRequest",
     "CaseSavedView",
+    "CaseTriage",
+    "CaseTriageEvent",
     "CaseViewDefault",
     "DataSource",
     "DomainMember",

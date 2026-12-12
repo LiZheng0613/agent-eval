@@ -89,6 +89,14 @@ import type {
   TaskMetrics,
   TaskRetryCandidates,
   TaskAnalysisProgress,
+  TriageAssignee,
+  TriageBulkPayload,
+  TriageBulkResult,
+  TriageCluster,
+  TriageEvent,
+  TriageItem,
+  TriageSummary,
+  TriageUpdatePayload,
   TelemetryProbePayload,
   TelemetryProbeResult,
   TelemetryProvider,
@@ -711,6 +719,33 @@ export const api = {
     ) => http.get<Page<CaseExecutionItem>>(`/tasks/${id}/executions`, query),
     analysisProgress: (id: number) =>
       http.get<TaskAnalysisProgress>(`/tasks/${id}/analysis-progress`),
+    triageSummary: (id: number) => http.get<TriageSummary>(`/tasks/${id}/triage/summary`),
+    triageItems: (
+      id: number,
+      query?: {
+        scope?: 'queue' | 'actionable'
+        stage?: string
+        assignee?: string
+        issue_type?: string
+        issue_type_unset?: boolean
+        tag?: string
+        tag_unset?: boolean
+        priority?: string
+        keyword?: string
+        mine?: boolean
+        page?: number
+        page_size?: number
+      },
+    ) => http.get<Page<TriageItem>>(`/tasks/${id}/triage/items`, query),
+    triageUpdate: (id: number, executionId: number, payload: TriageUpdatePayload) =>
+      http.patch<TriageItem>(`/tasks/${id}/triage/items/${executionId}`, payload),
+    triageBulk: (id: number, payload: TriageBulkPayload) =>
+      http.post<TriageBulkResult>(`/tasks/${id}/triage/bulk`, payload),
+    triageAssignees: (id: number) =>
+      http.get<TriageAssignee[]>(`/tasks/${id}/triage/assignees`),
+    triageEvents: (id: number, executionId: number) =>
+      http.get<TriageEvent[]>(`/tasks/${id}/triage/items/${executionId}/events`),
+    triageClusters: (id: number) => http.get<TriageCluster[]>(`/tasks/${id}/triage/clusters`),
     exportResults: (
       id: number,
       latestPerCase: boolean,

@@ -29,6 +29,7 @@ class PermissionCode(StrEnum):
     TASK_STOP = "task:stop"
     TASK_DELETE = "task:delete"
     TASK_EXPORT = "task:export"
+    TASK_TRIAGE = "task:triage"
 
     EXECUTION_READ = "execution:read"
     EXECUTION_RETRY = "execution:retry"
@@ -149,6 +150,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     _p(PermissionCode.TASK_STOP, "停止任务", "task", "stop", "中止或停止计划", 202),
     _p(PermissionCode.TASK_DELETE, "删除任务", "task", "delete", "删除任务及其记录", 203),
     _p(PermissionCode.TASK_EXPORT, "导出任务", "task", "export", "导出任务执行结果", 204),
+    _p(PermissionCode.TASK_TRIAGE, "处理失败用例", "task", "triage", "对失败/异常执行做分派、推进与关闭", 205),
     _p(PermissionCode.EXECUTION_READ, "查看执行结果", "execution", "read", "查看执行追踪与 Trace", 300),
     _p(PermissionCode.EXECUTION_RETRY, "重试执行", "execution", "retry", "重试失败用例", 301),
     _p(PermissionCode.EXECUTION_EXPORT, "导出执行结果", "execution", "export", "导出执行明细", 302),
@@ -442,6 +444,7 @@ _PROJECT_RUNNER_PERMS = _PROJECT_READ_PERMS | frozenset(
         PermissionCode.TASK_CREATE.value,
         PermissionCode.TASK_STOP.value,
         PermissionCode.TASK_EXPORT.value,
+        PermissionCode.TASK_TRIAGE.value,
         PermissionCode.EXECUTION_RETRY.value,
         PermissionCode.EXECUTION_EXPORT.value,
         PermissionCode.EXECUTION_ANNOTATE.value,

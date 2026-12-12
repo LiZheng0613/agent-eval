@@ -33,6 +33,8 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
         # 「每用例最新一次」（max(id) GROUP BY case_id）与单用例 top-1 的
         # 覆盖索引：尾列 id 让聚合与 ORDER BY id DESC 走 index-only scan
         Index("ix_execution_task_case", "task_id", "case_id", "id"),
+        # 处理视图按“任务 + 状态 + 用例”取每个用例的最新一次失败执行
+        Index("ix_execution_triage_latest", "task_id", "status", "case_id", "id"),
         # 大盘通过率 / 时延 / 趋势等全窗口聚合按时间窗过滤
         Index("ix_execution_started", "started_at"),
         # 数据清理按完成时间筛选过期执行

@@ -2984,3 +2984,110 @@ export interface ApprovalPendingMapItem {
   requested_by_name?: string
   can_open?: boolean
 }
+
+// ------------------------------------------------------------------ 批量任务处理视图
+export type TriageStage = 'UNASSIGNED' | 'IN_PROGRESS' | 'PENDING_VERIFY' | 'DONE' | 'IGNORED'
+export type TriagePriority = 'P0' | 'P1' | 'P2'
+
+export interface TriageInfo {
+  id: number
+  stage: TriageStage
+  assignee: string | null
+  case_owner: string | null
+  assign_source: 'OWNER' | 'MANUAL' | 'BALANCE' | 'NONE'
+  auto_assigned: boolean
+  priority: TriagePriority
+  issue_type: string | null
+  root_cause: string | null
+  note: string | null
+  due_at: string | null
+  closed_at: string | null
+  version: number
+  updated_at: string
+}
+
+export interface TriageItem {
+  execution: CaseExecutionItem
+  triage: TriageInfo
+}
+
+export interface TriageStageCounts {
+  unassigned: number
+  in_progress: number
+  pending_verify: number
+  done: number
+  ignored: number
+}
+
+export interface TriageSummary {
+  task_id: number
+  total: number
+  counts: TriageStageCounts
+  closed: number
+  closure_rate: number
+  overdue: number
+  auto_assigned: number
+  unassigned: number
+}
+
+export interface TriageAssignee {
+  username: string
+  display_name: string
+  role_code: string | null
+  role_name: string | null
+  available: boolean
+  open: number
+  in_progress: number
+  pending_verify: number
+  done: number
+  ignored: number
+  overdue: number
+  total: number
+}
+
+export interface TriageEvent {
+  id: number
+  from_stage: TriageStage | null
+  to_stage: TriageStage | null
+  action: string
+  actor: string
+  note: string | null
+  created_at: string
+}
+
+export interface TriageUpdatePayload {
+  stage?: TriageStage
+  assignee?: string | null
+  priority?: TriagePriority
+  issue_type?: string | null
+  root_cause?: string | null
+  note?: string | null
+  version?: number
+}
+
+export interface TriageBulkPayload {
+  execution_ids: number[]
+  action: 'assign' | 'progress' | 'verify' | 'close' | 'skip'
+  assignee?: string | null
+  strategy?: 'SPECIFIC' | 'BALANCE'
+  issue_type?: string | null
+  note?: string | null
+}
+
+export interface TriageBulkResult {
+  updated: number
+  skipped: number
+  message: string
+}
+
+export interface TriageCluster {
+  key: string
+  issue_type: string | null
+  tag: string | null
+  total: number
+  open: number
+  closed: number
+  unassigned: number
+  overdue: number
+  owners: string[]
+}

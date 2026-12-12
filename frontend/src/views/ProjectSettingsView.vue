@@ -164,7 +164,7 @@ const configForm = reactive({
 })
 
 const READ_SCOPES = ['project:read', 'dashboard:read', 'case:read', 'task:read', 'execution:read', 'prompt:read', 'environment:read', 'model:read', 'capability:read', 'caliber:read', 'candidate:read', 'stats:read', 'maintenance:read']
-const RUNNER_SCOPES = [...READ_SCOPES, 'case:create', 'case:update', 'case:delete', 'case:import', 'case:export', 'case:debug', 'task:create', 'task:stop', 'task:export', 'execution:retry', 'execution:export', 'execution:annotate', 'prompt:write', 'environment:write', 'capability:execute', 'candidate:triage', 'candidate:promote', 'case_flow:pull', 'case_flow:promote_submit']
+const RUNNER_SCOPES = [...READ_SCOPES, 'case:create', 'case:update', 'case:delete', 'case:import', 'case:export', 'case:debug', 'task:create', 'task:stop', 'task:export', 'task:triage', 'execution:retry', 'execution:export', 'execution:annotate', 'prompt:write', 'environment:write', 'capability:execute', 'candidate:triage', 'candidate:promote', 'case_flow:pull', 'case_flow:promote_submit']
 const MAINTAINER_SCOPES = [...RUNNER_SCOPES, 'case:review', 'case:freeze', 'case:rollback', 'case:tier_golden', 'task:delete', 'prompt:rollback', 'environment:secret_read', 'model:secret_read', 'model:write', 'model:test', 'env:manage_shared', 'capability:write', 'caliber:write', 'maintenance:write', 'case_flow:promote_approve']
 const TIER_SCOPES: Record<string, string[]> = { viewer: READ_SCOPES, runner: RUNNER_SCOPES, maintainer: MAINTAINER_SCOPES }
 const TIER_OPTIONS = [

@@ -13,6 +13,7 @@ import PaginationBar from '../components/PaginationBar.vue'
 import StatusPill from '../components/StatusPill.vue'
 import SwapText from '../components/SwapText.vue'
 import BatchMonitor from './components/BatchMonitor.vue'
+import TaskProcessingView from './components/TaskProcessingView.vue'
 import MultiRoundExportModal from './components/MultiRoundExportModal.vue'
 import TaskCreateModal from './components/TaskCreateModal.vue'
 import TaskRuntimeConfigModal from './components/TaskRuntimeConfigModal.vue'
@@ -58,6 +59,28 @@ const { canInProject } = usePermissions()
 const confirm = useConfirm()
 
 const rootId = computed(() => Number(route.params.id))
+const detailTab = ref<'monitor' | 'processing'>(route.query.tab === 'processing' ? 'processing' : 'monitor')
+const processingCount = computed(() => {
+  const current = task.value
+  if (!current) return 0
+  return (current.fail_count || 0) + (current.error_count || 0) + (current.max_turns_count || 0)
+})
+
+function switchDetailTab(next: 'monitor' | 'processing'): void {
+  if (next === 'processing' && !task.value) return
+  detailTab.value = next
+  const query = { ...route.query }
+  if (next === 'processing') query.tab = 'processing'
+  else delete query.tab
+  void router.replace({ query }).catch(() => undefined)
+}
+
+watch(
+  () => route.query.tab,
+  (value) => {
+    detailTab.value = value === 'processing' ? 'processing' : 'monitor'
+  },
+)
 
 // 周期计划本身，以及当前展示的执行任务（普通任务就是自身，周期计划是选中的一次派生执行）
 const plan = ref<BatchTask | null>(null)
@@ -1483,6 +1506,34 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
+    <nav class="flex items-center gap-1 border-b border-line pb-0" role="tablist" aria-label="批量任务详情视图">
+      <button
+        id="task-monitor-tab"
+        class="tab-btn"
+        :class="{ 'tab-btn-active': detailTab === 'monitor' }"
+        role="tab"
+        :aria-selected="detailTab === 'monitor'"
+        aria-controls="task-monitor-panel"
+        @click="switchDetailTab('monitor')"
+      >
+        执行总览
+      </button>
+      <button
+        id="task-processing-tab"
+        class="tab-btn"
+        :class="{ 'tab-btn-active': detailTab === 'processing' }"
+        role="tab"
+        :aria-selected="detailTab === 'processing'"
+        aria-controls="task-processing-panel"
+        :disabled="!task"
+        :title="!task ? '请先在执行总览选择一次执行' : '查看失败/异常用例的处理进度'"
+        @click="switchDetailTab('processing')"
+      >
+        处理视图
+        <span v-if="processingCount" class="tag border-indigo-200 bg-indigo-50 text-indigo-700">{{ processingCount }}</span>
+      </button>
+    </nav>
+
     <div v-if="loading && !plan && !task" class="card px-6 py-16 text-center text-sm text-slate-500">
       正在加载批量任务…
     </div>
@@ -1496,7 +1547,7 @@ onBeforeUnmount(() => {
       </EmptyState>
     </div>
 
-    <template v-else-if="plan">
+    <template v-else-if="detailTab === 'monitor' && plan">
       <!-- 周期计划配置与操作 -->
       <section class="card overflow-hidden">
         <header class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
@@ -1801,7 +1852,7 @@ onBeforeUnmount(() => {
       </Transition>
     </template>
 
-    <template v-else-if="task">
+    <template v-else-if="detailTab === 'monitor' && task">
       <BatchMonitor
         :task="task"
         :metrics="metrics"
@@ -1840,6 +1891,16 @@ onBeforeUnmount(() => {
         @export="exportResults"
       />
     </template>
+
+    <TaskProcessingView v-else-if="detailTab === 'processing' && task" :task="task" />
+    <div v-else-if="detailTab === 'processing'" class="card">
+      <EmptyState
+        title="请选择一次执行"
+        description="处理视图按单次执行管理失败用例；请先在执行总览选择一轮执行。"
+      >
+        <button class="btn-primary btn-xs mt-2" @click="switchDetailTab('monitor')">返回执行总览</button>
+      </EmptyState>
+    </div>
   </div>
 
   <TaskCreateModal v-model="showCopy" :copy-from="plan ?? task" @created="onCopied" />
