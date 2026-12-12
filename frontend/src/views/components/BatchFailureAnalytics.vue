@@ -35,15 +35,19 @@ const RANGE_OPTIONS = [
 const range = ref<'24h' | '7d' | '30d'>('24h')
 const metric = ref<'count' | 'rate'>('count')
 const visibleIssues = ref<Set<string>>(new Set(FAILURE_ISSUES.map((item) => item.key)))
+const environmentId = ref<number | null>(null)
+const keyword = ref('')
 const ownerFilter = ref<string | null>(null)
 const analytics = ref<BatchFailureAnalytics | null>(null)
 const loading = ref(false)
 const error = ref(false)
 const drawerCluster = ref<BatchFailureCluster | null>(null)
+const knownEnvs = ref<Array<{ id: number; name: string }>>([])
 const drawerRef = ref<HTMLElement | null>(null)
 const drawerCloseRef = ref<HTMLButtonElement | null>(null)
 let lastFocused: HTMLElement | null = null
 let requestSeq = 0
+let keywordTimer: number | null = null
 let refreshTimer: number | null = null
 
 const num = (value: number | null | undefined) => Number(value || 0).toLocaleString('zh-CN')
@@ -192,13 +196,22 @@ async function load(): Promise<void> {
   try {
     const result = await api.stats.batchFailures({
       range: range.value,
+      environment_id: environmentId.value ?? undefined,
       issue_type:
         visibleIssues.value.size === FAILURE_ISSUES.length
           ? undefined
           : [...visibleIssues.value].join(','),
+      keyword: keyword.value.trim() || undefined,
     })
     if (seq !== requestSeq) return
     analytics.value = result
+    const envs = new Map(knownEnvs.value.map((item) => [item.id, item]))
+    for (const task of result.tasks) {
+      if (task.environment_id && task.environment_name) {
+        envs.set(task.environment_id, { id: task.environment_id, name: task.environment_name })
+      }
+    }
+    knownEnvs.value = [...envs.values()]
   } catch (exc) {
     if (seq !== requestSeq) return
     error.value = true
@@ -206,6 +219,14 @@ async function load(): Promise<void> {
   } finally {
     if (seq === requestSeq) loading.value = false
   }
+}
+
+function scheduleLoad(): void {
+  if (keywordTimer) window.clearTimeout(keywordTimer)
+  keywordTimer = window.setTimeout(() => {
+    keywordTimer = null
+    void load()
+  }, 280)
 }
 
 function onRange(next: '24h' | '7d' | '30d'): void {
@@ -348,6 +369,11 @@ function exportCsv(): void {
   toast.success('失败聚类已导出')
 }
 
+watch(keyword, scheduleLoad)
+watch(environmentId, () => {
+  ownerFilter.value = null
+  void load()
+})
 watch(
   () => props.refreshToken,
   () => void load(),
@@ -363,6 +389,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKeydown)
+  if (keywordTimer) window.clearTimeout(keywordTimer)
   if (refreshTimer) window.clearInterval(refreshTimer)
   requestSeq += 1
 })
@@ -385,6 +412,16 @@ onBeforeUnmount(() => {
             {{ item[1] }}
           </button>
         </div>
+        <select v-model="environmentId" class="input w-[150px]" aria-label="按执行环境筛选">
+          <option :value="null">全部环境</option>
+          <option v-for="env in knownEnvs" :key="env.id" :value="env.id">{{ env.name }}</option>
+        </select>
+        <input
+          v-model="keyword"
+          class="input w-[260px]"
+          placeholder="搜索失败特征 / 用例 / 任务"
+          aria-label="搜索失败特征、用例或任务"
+        />
         <span class="flex-1" />
         <span class="text-[10px] text-slate-500">
           {{ analytics ? `数据截止 ${formatDateTime(analytics.generated_at)}` : '加载中…' }}
