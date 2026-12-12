@@ -266,6 +266,12 @@ test('MCP-09：团队设置的令牌签发表单必须填写有效期并随请�
   assert.match(view, /function selectAllTokenScopes\(\): void \{\s*tokenForm\.scopes = \[\.\.\.SCOPES\]/)
   assert.match(view, /function clearTokenScopes\(\): void \{\s*tokenForm\.scopes = \[\]/)
   assert.match(view, /v-if="tokenHasSecretRead"/)
+  // 进入页面时细粒度权限必须与默认档位一致；手动勾选后档位反向同步（一致显示档位，否则显示自定义）
+  assert.match(view, /function applyTier\(\): void \{\s*tokenForm\.scopes = \[\.\.\.\(TIER_SCOPES\[tokenForm\.tier\] \?\? READ_SCOPES\)\]\s*\}\s*\/\*\*[^\n]*\*\/\s*applyTier\(\)/)
+  assert.match(view, /function toggleScope[\s\S]*?syncTierWithScopes\(\)/)
+  assert.match(view, /function selectAllTokenScopes[\s\S]*?syncTierWithScopes\(\)/)
+  assert.match(view, /function clearTokenScopes[\s\S]*?syncTierWithScopes\(\)/)
+  assert.match(view, /<option v-if="tokenForm\.tier === CUSTOM_TIER" :value="CUSTOM_TIER">自定义（已手动调整）<\/option>/)
 })
 
 test('P1：DomainsView / ProjectSettingsView 待审批角色下拉默认选中申请角色，内联改角色失败自动回滚', () => {

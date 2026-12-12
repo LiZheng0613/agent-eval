@@ -190,10 +190,13 @@ const TIER_OPTIONS = [
   { value: 'runner', label: '运行与调试' },
   { value: 'maintainer', label: '维护管理' },
 ]
+/** 手动勾选导致权限与任何档位都不一致时的占位档位（仅展示，不可主动选择） */
+const CUSTOM_TIER = 'custom'
 const TIER_HINTS: Record<string, string> = {
   viewer: '可读取项目、用例、任务、执行记录与统计，不可写入。',
   runner: '在只读基础上可创建用例、启动任务、重试执行并提交发布申请。',
   maintainer: '在运行权限基础上可审核用例、回滚资产与维护共享配置。',
+  [CUSTOM_TIER]: '已手动调整权限范围，签发时以下方实际勾选的权限为准。',
 }
 const SCOPES = MAINTAINER_SCOPES
 // 平台 / 域治理 / 项目管理特权永远不能写入个人令牌（与后端 PAT_FORBIDDEN_PERMISSIONS 一致）
@@ -202,16 +205,34 @@ function applyTier(): void {
   tokenForm.scopes = [...(TIER_SCOPES[tokenForm.tier] ?? READ_SCOPES)]
 }
 
+/** 进入页面时让细粒度权限与默认档位保持一致，避免「档位显示只读、实际只勾选一项」 */
+applyTier()
+
+function sameScopes(left: string[], right: string[]): boolean {
+  const a = [...left].sort()
+  const b = [...right].sort()
+  return a.length === b.length && a.every((code, index) => code === b[index])
+}
+
+/** 手动勾选后反向同步档位：与某个档位完全一致则显示该档位，否则显示「自定义」 */
+function syncTierWithScopes(): void {
+  const matched = TIER_OPTIONS.find((tier) => sameScopes(tokenForm.scopes, TIER_SCOPES[tier.value] ?? []))
+  tokenForm.tier = matched ? matched.value : CUSTOM_TIER
+}
+
 function toggleScope(code: string): void {
   tokenForm.scopes = tokenForm.scopes.includes(code) ? tokenForm.scopes.filter((item) => item !== code) : [...tokenForm.scopes, code]
+  syncTierWithScopes()
 }
 
 function selectAllTokenScopes(): void {
   tokenForm.scopes = [...SCOPES]
+  syncTierWithScopes()
 }
 
 function clearTokenScopes(): void {
   tokenForm.scopes = []
+  syncTierWithScopes()
 }
 
 /** 密钥明文读取权限：选中时在细粒度权限区域给出风险提示（令牌持有人可读取环境密码 / 模型 Key 明文） */
@@ -1042,6 +1063,7 @@ onMounted(load)
               权限档位
               <select v-model="tokenForm.tier" class="input mt-1" @change="applyTier">
                 <SelectButton />
+                <option v-if="tokenForm.tier === CUSTOM_TIER" :value="CUSTOM_TIER">自定义（已手动调整）</option>
                 <option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">{{ tier.label }}</option>
               </select>
             </label>
