@@ -61,11 +61,6 @@ const rootId = computed(() => Number(route.params.id))
 const detailTab = ref<'monitor' | 'processing'>(route.query.tab === 'processing' ? 'processing' : 'monitor')
 // 页面级「刷新」同时驱动任务视图重拉分诊数据。
 const processingRefreshKey = ref(0)
-const processingCount = computed(() => {
-  const current = task.value
-  if (!current) return 0
-  return (current.fail_count || 0) + (current.error_count || 0) + (current.max_turns_count || 0)
-})
 
 function switchDetailTab(next: 'monitor' | 'processing'): void {
   if (next === 'processing' && !task.value) return
@@ -1502,7 +1497,6 @@ onBeforeUnmount(() => {
         @click="switchDetailTab('processing')"
       >
         任务视图
-        <span v-if="processingCount" class="tag border-indigo-200 bg-indigo-50 text-indigo-700">{{ processingCount }}</span>
       </button>
     </nav>
 
