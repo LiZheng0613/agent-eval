@@ -35,21 +35,15 @@ const RANGE_OPTIONS = [
 const range = ref<'24h' | '7d' | '30d'>('24h')
 const metric = ref<'count' | 'rate'>('count')
 const visibleIssues = ref<Set<string>>(new Set(FAILURE_ISSUES.map((item) => item.key)))
-const keyword = ref('')
-const environmentId = ref<number | null>(null)
-const onlyOpen = ref(false)
 const ownerFilter = ref<string | null>(null)
-const taskFilter = ref<'all' | 'failed'>('all')
 const analytics = ref<BatchFailureAnalytics | null>(null)
 const loading = ref(false)
 const error = ref(false)
 const drawerCluster = ref<BatchFailureCluster | null>(null)
-const knownEnvs = ref<Array<{ id: number; name: string }>>([])
 const drawerRef = ref<HTMLElement | null>(null)
 const drawerCloseRef = ref<HTMLButtonElement | null>(null)
 let lastFocused: HTMLElement | null = null
 let requestSeq = 0
-let keywordTimer: number | null = null
 let refreshTimer: number | null = null
 
 const num = (value: number | null | undefined) => Number(value || 0).toLocaleString('zh-CN')
@@ -86,16 +80,14 @@ const donutStyle = computed(() => {
 
 const filteredClusters = computed(() => {
   const rows = analytics.value?.clusters ?? []
-  return rows
-    .filter((item) => (onlyOpen.value ? item.open > 0 : true))
-    .filter((item) => (ownerFilter.value ? item.owners.includes(ownerFilter.value) : true))
+  return rows.filter((item) =>
+    ownerFilter.value ? item.owners.includes(ownerFilter.value) : true,
+  )
 })
 
 const filteredTasks = computed(() => {
   const rows = analytics.value?.tasks ?? []
-  return rows
-    .filter((item) => (taskFilter.value === 'failed' ? item.status === 'FAILED' : true))
-    .filter((item) => (ownerFilter.value ? item.owner === ownerFilter.value : true))
+  return rows.filter((item) => (ownerFilter.value ? item.owner === ownerFilter.value : true))
 })
 
 const owners = computed<BatchFailureOwner[]>(() => analytics.value?.owners ?? [])
@@ -109,7 +101,6 @@ interface KpiCard {
   tone: string
   color: string
   deltaSuffix?: '%' | 'pp' | '个'
-  action?: string
 }
 
 const kpis = computed<KpiCard[]>(() => {
@@ -159,7 +150,6 @@ const kpis = computed<KpiCard[]>(() => {
       sub: `未分派 ${num(summary.unassigned)}`,
       tone: 'text-amber-600',
       color: failureIssueMeta('PROMPT').color,
-      action: 'openOnly',
     },
     {
       label: '复发用例',
@@ -202,22 +192,13 @@ async function load(): Promise<void> {
   try {
     const result = await api.stats.batchFailures({
       range: range.value,
-      environment_id: environmentId.value ?? undefined,
       issue_type:
         visibleIssues.value.size === FAILURE_ISSUES.length
           ? undefined
           : [...visibleIssues.value].join(','),
-      keyword: keyword.value.trim() || undefined,
     })
     if (seq !== requestSeq) return
     analytics.value = result
-    const envs = new Map(knownEnvs.value.map((item) => [item.id, item]))
-    for (const task of result.tasks) {
-      if (task.environment_id && task.environment_name) {
-        envs.set(task.environment_id, { id: task.environment_id, name: task.environment_name })
-      }
-    }
-    knownEnvs.value = [...envs.values()]
   } catch (exc) {
     if (seq !== requestSeq) return
     error.value = true
@@ -225,14 +206,6 @@ async function load(): Promise<void> {
   } finally {
     if (seq === requestSeq) loading.value = false
   }
-}
-
-function scheduleLoad(): void {
-  if (keywordTimer) window.clearTimeout(keywordTimer)
-  keywordTimer = window.setTimeout(() => {
-    keywordTimer = null
-    void load()
-  }, 280)
 }
 
 function onRange(next: '24h' | '7d' | '30d'): void {
@@ -262,11 +235,7 @@ function toggleIssue(key: string): void {
 
 function resetFilters(): void {
   visibleIssues.value = new Set(FAILURE_ISSUES.map((item) => item.key))
-  keyword.value = ''
-  environmentId.value = null
-  onlyOpen.value = false
   ownerFilter.value = null
-  taskFilter.value = 'all'
   void load()
 }
 
@@ -379,11 +348,6 @@ function exportCsv(): void {
   toast.success('失败聚类已导出')
 }
 
-watch(keyword, scheduleLoad)
-watch(environmentId, () => {
-  ownerFilter.value = null
-  void load()
-})
 watch(
   () => props.refreshToken,
   () => void load(),
@@ -399,7 +363,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKeydown)
-  if (keywordTimer) window.clearTimeout(keywordTimer)
   if (refreshTimer) window.clearInterval(refreshTimer)
   requestSeq += 1
 })
@@ -409,6 +372,7 @@ onBeforeUnmount(() => {
   <div class="space-y-3">
     <section class="rounded-tile border border-line bg-white px-4 py-3 shadow-tile">
       <div class="flex flex-wrap items-center gap-2">
+        <span class="text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">统计范围</span>
         <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="失败聚合时间范围">
           <button
             v-for="item in RANGE_OPTIONS"
@@ -421,48 +385,12 @@ onBeforeUnmount(() => {
             {{ item[1] }}
           </button>
         </div>
-        <select v-model="environmentId" class="input w-[150px]" aria-label="按环境筛选">
-          <option :value="null">全部环境</option>
-          <option v-for="env in knownEnvs" :key="env.id" :value="env.id">{{ env.name }}</option>
-        </select>
-        <select v-model="taskFilter" class="input w-[120px]" aria-label="按任务状态筛选">
-          <option value="all">全部任务</option>
-          <option value="failed">仅失败任务</option>
-        </select>
-        <input v-model="keyword" class="input max-w-[240px]" placeholder="搜索失败特征 / 用例 / 任务" aria-label="搜索失败特征、用例或任务" />
-        <button
-          class="btn-ghost px-3 py-2 text-sm"
-          :class="{ 'border-amber-200 bg-amber-50 text-amber-700': onlyOpen }"
-          :aria-pressed="onlyOpen"
-          @click="onlyOpen = !onlyOpen"
-        >
-          只看未闭环
-        </button>
-        <button class="btn-ghost px-3 py-2 text-sm" @click="resetFilters">重置</button>
         <span class="flex-1" />
         <span class="text-[10px] text-slate-500">
           {{ analytics ? `数据截止 ${formatDateTime(analytics.generated_at)}` : '加载中…' }}
         </span>
         <button class="btn-ghost btn-xs" @click="exportCsv">导出</button>
         <button class="btn-primary btn-xs" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
-      </div>
-      <div class="mt-2 flex flex-wrap items-center gap-1.5" aria-label="问题归属筛选">
-        <button
-          v-for="item in FAILURE_ISSUES"
-          :key="item.key"
-          class="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] transition"
-          :class="
-            visibleIssues.has(item.key)
-              ? `${item.badge} font-semibold`
-              : 'border-line bg-white text-slate-500'
-          "
-          :aria-pressed="visibleIssues.has(item.key)"
-          @click="toggleIssue(item.key)"
-        >
-          <span class="h-1.5 w-1.5 rounded-full" :style="{ background: item.color }" />
-          {{ item.label }}
-          <b class="tabular-nums">{{ num(analytics?.composition.find((row) => row.issue_type === item.key)?.count ?? 0) }}</b>
-        </button>
       </div>
     </section>
 
@@ -481,13 +409,6 @@ onBeforeUnmount(() => {
           v-for="card in kpis"
           :key="card.label"
           class="rounded-2xl border border-line bg-white px-4 py-3 shadow-tile"
-          :class="card.action ? 'cursor-pointer' : ''"
-          :tabindex="card.action ? 0 : undefined"
-          :role="card.action ? 'button' : undefined"
-          :aria-pressed="card.action === 'openOnly' ? onlyOpen : undefined"
-          @click="card.action === 'openOnly' && (onlyOpen = !onlyOpen)"
-          @keydown.enter="card.action === 'openOnly' && (onlyOpen = !onlyOpen)"
-          @keydown.space.prevent="card.action === 'openOnly' && (onlyOpen = !onlyOpen)"
         >
           <div class="flex items-center gap-1.5 text-[9.5px] uppercase tracking-[0.07em] text-ink-muted">
             <span class="h-1.5 w-1.5 rounded-sm" :style="{ background: card.color }" />
