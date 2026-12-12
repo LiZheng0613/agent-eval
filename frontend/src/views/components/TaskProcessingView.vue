@@ -36,7 +36,7 @@ import {
 } from '../../utils/executionQueue'
 import type { TriageQueueQuery, TriageQueueView } from '../../utils/executionQueue'
 
-const props = defineProps<{ task: BatchTask }>()
+const props = defineProps<{ task: BatchTask; refreshKey?: number }>()
 const router = useRouter()
 const route = useRoute()
 const toast = useToastStore()
@@ -992,6 +992,15 @@ watch(
   { immediate: true },
 )
 
+// 页面级「刷新」按钮：父组件自增 refreshKey 时同步重拉处理视图数据。
+watch(
+  () => props.refreshKey,
+  (next, previous) => {
+    if (next === undefined || previous === undefined || next === previous) return
+    void reloadAll()
+  },
+)
+
 onBeforeUnmount(() => {
   if (keywordTimer) window.clearTimeout(keywordTimer)
   if (boardScrollTimer) clearTimeout(boardScrollTimer)
@@ -1028,11 +1037,10 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
             失败与异常用例默认由用例负责人承接；负责人不可用时进入待分派。
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button v-if="canTriage && unassigned" class="btn-primary btn-xs" @click="openAssignUnassigned">
+        <div v-if="canTriage && unassigned" class="flex flex-wrap items-center gap-2">
+          <button class="btn-primary btn-xs" @click="openAssignUnassigned">
             分配未处理 {{ unassigned }}
           </button>
-          <button class="btn-ghost btn-xs" @click="reloadAll">刷新</button>
         </div>
       </header>
 

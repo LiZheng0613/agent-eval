@@ -11,7 +11,7 @@ from mcp.types import ToolAnnotations
 
 from agent_eval.core.config import settings
 from agent_eval.mcp.client import InternalBackendClient
-from agent_eval.mcp.confirm import consume_confirm_token, issue_confirm_token
+from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import pagination, resource_ref, web_url
 from agent_eval.mcp.schemas import McpToolResult
 from agent_eval.mcp.tools import (
@@ -21,9 +21,33 @@ from agent_eval.mcp.tools import (
     require,
 )
 
-#: 需要服务端两阶段确认的破坏性动作（R2 FINAL-29）
-#: AUDIT-031：终止任务与停止计划（整链终止）都会取消在途用例且不可撤销，均需两阶段确认
-_CONFIRM_REQUIRED_ACTIONS = frozenset({"abort", "stop_plan"})
+#: 需要服务端两阶段确认的动作（R2 FINAL-29 / AUDIT-031 / MCP-03）
+#: * 终止任务与停止计划（整链终止）会取消在途用例且不可撤销；
+#: * 启动 / 立即触发 / 续做 / 失败重跑 / 续轮 / 用例重试会向被测环境发起真实调用并产生费用。
+_CONFIRM_REQUIRED_ACTIONS = frozenset(
+    {
+        "abort",
+        "stop_plan",
+        "start",
+        "run_now",
+        "resume",
+        "retry_failed",
+        "continue_rounds",
+        "retry_cases",
+        "retry_case",
+    }
+)
+_CONFIRM_SUMMARIES: dict[str, str] = {
+    "abort": "终止任务 {task_id}（在途用例将被取消，不可撤销）",
+    "stop_plan": "停止任务 {task_id} 的定时计划（整链终止，不可撤销）",
+    "start": "启动任务 {task_id}（将向被测环境发起真实调用）",
+    "run_now": "立即触发任务 {task_id}（将向被测环境发起真实调用）",
+    "resume": "续做任务 {task_id}（将向被测环境发起真实调用）",
+    "retry_failed": "重跑任务 {task_id} 的失败用例（将向被测环境发起真实调用）",
+    "continue_rounds": "为任务 {task_id} 续加执行轮次（将向被测环境发起真实调用）",
+    "retry_cases": "重试任务 {task_id} 的指定用例（将向被测环境发起真实调用）",
+    "retry_case": "重试用例 {case_id}（将向被测环境发起真实调用）",
+}
 _READ = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
@@ -113,6 +137,7 @@ async def create_task(
     schedule_weekdays: list[int] | None = None,
     repeat_rounds: int = 1,
     auto_start: bool = True,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
     payload: dict[str, Any] = {
         "name": name,
@@ -132,6 +157,36 @@ async def create_task(
         "repeat_rounds": repeat_rounds,
         "auto_start": auto_start,
     }
+    if schedule_type == "IMMEDIATE" and auto_start:
+        # MCP-03：立即执行的任务会马上向被测环境发起真实调用，必须两阶段确认
+        immediate_params = {
+            "name": name,
+            "schedule_type": schedule_type,
+            "auto_start": auto_start,
+            "case_scope": case_scope,
+            "case_ids": case_ids or [],
+            "environment_id": environment_id,
+            "repeat_rounds": repeat_rounds,
+        }
+
+        async def _immediate_preview() -> Any:
+            return dict(immediate_params)
+
+        pending = await ensure_confirmed(
+            tool_name="create_task",
+            action="create_immediate",
+            params=immediate_params,
+            confirm_token=confirm_token,
+            preview_factory=_immediate_preview,
+            summary=f"创建并立即执行任务「{name}」（将向被测环境发起真实调用）",
+            web_url=web_url("/tasks"),
+            hints=[
+                "如不希望立即执行，可改用 schedule_type=SCHEDULED 或传 auto_start=False 后再手动启动",
+                "确认任务名称、用例范围与环境无误后，携带 confirm_token 重新调用",
+            ],
+        )
+        if pending is not None:
+            return pending
     data = await client.request_json("POST", "/tasks", json_body=payload)
     task_id = data.get("id") if isinstance(data, dict) else None
     return McpToolResult(
@@ -259,8 +314,11 @@ async def task_failures(
     records: list[dict[str, Any]] = []
     scan_page = 1
     scan_page_size = 200
+    # MCP-14：最多扫描 20 页（4000 条），避免超大任务把全部执行记录读入内存
+    max_scan_pages = 20
+    scan_truncated = False
     total_records = 0
-    while scan_page <= 100:
+    while scan_page <= max_scan_pages:
         data = await client.request_json(
             "GET",
             f"/tasks/{task_id}/executions",
@@ -280,6 +338,8 @@ async def task_failures(
         if not batch or len(records) >= total_records:
             break
         scan_page += 1
+    else:
+        scan_truncated = len(records) < total_records
 
     failed, borderline, status_distribution = collect_task_issues(
         records, include_borderline=include_borderline
@@ -319,11 +379,39 @@ async def task_failures(
                 "scanned_cases": len(records),
             },
             "status_distribution": status_distribution,
+            "scan_truncated": scan_truncated,
         },
         pagination=pagination(safe_page, safe_size, issue_total),
+        truncated=scan_truncated,
         web_url=web_url(f"/tasks/{task_id}"),
         resource_links=links,
-        hints=["可对失败用例调用 control_task(action=\"retry_failed\") 重跑"],
+        hints=(
+            ["任务执行记录过多，本次仅聚合前 4000 条最新执行；失败/压线计数可能不完整"]
+            if scan_truncated
+            else ["可对失败用例调用 control_task(action=\"retry_failed\") 重跑"]
+        ),
+    )
+
+
+async def _require_task_confirmation(
+    client: InternalBackendClient,
+    *,
+    task_id: int,
+    action: str,
+    params: dict[str, Any],
+    confirm_token: str | None,
+    summary: str,
+) -> McpToolResult | None:
+    """启动 / 终止 / 重跑类动作的统一两阶段确认；返回 ``None`` 表示已确认可继续执行。"""
+    return await ensure_confirmed(
+        tool_name="control_task",
+        action=action,
+        params=params,
+        confirm_token=confirm_token,
+        preview_factory=lambda: client.request_json("GET", f"/tasks/{task_id}"),
+        summary=summary,
+        web_url=web_url(f"/tasks/{task_id}"),
+        hints=["可用 get_task_progress 查看任务当前进度后再确认"],
     )
 
 
@@ -338,11 +426,31 @@ async def control_task(
 ) -> McpToolResult:
     if action == "retry_cases":
         require(case_ids, "retry_cases 需要 case_ids")
+        pending = await _require_task_confirmation(
+            client,
+            task_id=task_id,
+            action=action,
+            params={"task_id": task_id, "action": action, "case_ids": case_ids},
+            confirm_token=confirm_token,
+            summary=_CONFIRM_SUMMARIES[action].format(task_id=task_id),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json(
             "POST", f"/tasks/{task_id}/cases/retry", json_body={"case_ids": case_ids}
         )
     elif action == "retry_case":
         require(case_id, "retry_case 需要 case_id")
+        pending = await _require_task_confirmation(
+            client,
+            task_id=task_id,
+            action=action,
+            params={"task_id": task_id, "action": action, "case_id": case_id},
+            confirm_token=confirm_token,
+            summary=_CONFIRM_SUMMARIES[action].format(task_id=task_id, case_id=case_id),
+        )
+        if pending is not None:
+            return pending
         data = await client.request_json(
             "POST", f"/tasks/{task_id}/cases/{case_id}/retry"
         )
@@ -360,24 +468,18 @@ async def control_task(
         if suffix is None:
             raise ValueError(f"未知 action: {action}")
         if action in _CONFIRM_REQUIRED_ACTIONS:
-            # R2 FINAL-29：终止任务会取消全部在途用例且不可撤销，必须两阶段确认
+            # R2 FINAL-29 / MCP-03：终止会取消全部在途用例；启动与重跑会发起真实调用，均须两阶段确认
             params = {"task_id": task_id, "action": action}
-            if not await consume_confirm_token(
-                confirm_token,
-                tool_name="control_task",
+            pending = await _require_task_confirmation(
+                client,
+                task_id=task_id,
                 action=action,
                 params=params,
-            ):
-                preview = await client.request_json("GET", f"/tasks/{task_id}")
-                return await issue_confirm_token(
-                    tool_name="control_task",
-                    action=action,
-                    params=params,
-                    preview=preview,
-                    summary=f"终止任务 {task_id}（在途用例将被取消，不可撤销）",
-                    web_url=web_url(f"/tasks/{task_id}"),
-                    hints=["可用 get_task_progress 查看任务当前进度后再确认"],
-                )
+                confirm_token=confirm_token,
+                summary=_CONFIRM_SUMMARIES[action].format(task_id=task_id),
+            )
+            if pending is not None:
+                return pending
         data = await client.request_json("POST", f"/tasks/{task_id}/{suffix}")
     return McpToolResult(
         summary=f"任务 {task_id} 已执行 {action} 操作",
@@ -457,10 +559,16 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         schedule_weekdays: list[int] | None = None,
         repeat_rounds: int = 1,
         auto_start: bool = True,
+        confirm_token: str | None = None,
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """支持立即批量回归、连续多轮、定时/每日/每周计划。"""
+        """支持立即批量回归、连续多轮、定时/每日/每周计划。
+
+        ``schedule_type="IMMEDIATE"`` 且 ``auto_start=True`` 时任务会立即真实执行，
+        为两阶段确认：首次调用只返回任务参数预览与 ``confirm_token``，需在 120 秒内携带
+        相同参数与 ``confirm_token`` 再次调用才真正创建。
+        """
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
                 return await create_task(
@@ -481,6 +589,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     schedule_weekdays=schedule_weekdays,
                     repeat_rounds=repeat_rounds,
                     auto_start=auto_start,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="创建任务")
@@ -590,8 +699,10 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     ) -> McpToolResult:
         """覆盖启动、立即触发、终止、停计划、续做、失败重跑与用例重试。
 
-        ``abort`` / ``stop_plan`` 为两阶段确认：首次调用只返回任务快照与 ``confirm_token``，
-        需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才真正终止。
+        ``abort`` / ``stop_plan`` 以及启动、重跑类动作（``start`` / ``run_now`` / ``resume`` /
+        ``retry_failed`` / ``continue_rounds`` / ``retry_cases`` / ``retry_case``）均为两阶段确认：
+        首次调用只返回任务快照与 ``confirm_token``，需在 120 秒内携带相同参数与
+        ``confirm_token`` 再次调用才真正执行。
         """
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):

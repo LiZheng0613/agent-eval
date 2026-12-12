@@ -208,12 +208,12 @@ class MinP95MsCondition:
 
 对于部署在个人设备/内网边缘、**没有固定公网 Webhook 回调地址**的小助手进程，推荐直接走平台默认提供的双长连接/HTTP 组合：
 
-1. **订阅收消息**：用个人多项目令牌（`USER` `ae_pat_*`）连接 `WS /api/v1/ws/notifications`（Header 携带 `Authorization: Bearer ae_pat_...`，断线重连可带 `?since_id=<last_delivery_id>` 补推）；
+1. **订阅收消息**：用个人多项目令牌（`USER` `ae_pat_*`，需声明项目白名单并含 `notification:read`）连接 `WS /api/v1/ws/notifications`（Header 携带 `Authorization: Bearer ae_pat_...`，断线重连可带 `?since_id=<last_delivery_id>` 补推）；
 2. **解析上下文**：收到 `notification.created` 帧后读取 `data.agent_hint` 中的 `project_id`、`resource_type`、`resource_id` 与 `suggested_tools`；
 3. **调 MCP 闭环操控**：携带同一枚 `ae_pat_*` 调用 `POST /mcp`：
    - 查询当前权限与项目清单：`get_my_context`；
-   - 按 `agent_hint.project_id` 切入目标项目执行诊断或审批，例如 `get_task_failures(task_id=..., project_id=..., compact=True)` 或 `manage_approvals(action="get", approval_id=...)`；
-   - 遇到破坏性/审批操作（如 `manage_approvals(action="approve")`、`control_task(action="abort")`），先展示首阶段返回的预览与影响范围给手机端用户，用户确认后再携带 120 秒有效的 `confirm_token` 提交执行；
+   - 按 `agent_hint.project_id` 在**令牌白名单范围内**处理目标项目的诊断或审批，例如 `get_task_failures(task_id=..., project_id=..., compact=True)` 或 `manage_approvals(action="get", approval_id=...)`；如果小助手只负责单个项目，建议改用 `PROJECT` 单项目令牌并在连接头固定 `X-Project-Id`，这样不会误操作其他项目。未绑定连接项目的多项目令牌调用项目级工具时必须显式传入 `project_id`，通知收件箱类工具除外；
+   - 遇到高危或审批操作（如 `manage_approvals(action="approve")`、`control_task(action="abort")`），先展示首阶段返回的预览（含目标项目）给手机端用户，用户确认后再携带 120 秒有效的 `confirm_token` 提交执行；
 4. **回执消红点**：处理完成后通过 WS 上行 `{"type": "ack", "delivery_id": ...}` 或 MCP `manage_notifications(action="mark_read")` 同步已读状态。
 
 > 只读通知令牌（仅 `notification:read`）同样可见并执行 `manage_notifications` 的 `inbox` / `mark_read` / `mark_all_read` / `catalog` / `get_preferences` / `list_channels` / `get_matrix`；写动作（`update_preferences` / `upsert_matrix` / `test_channel` 等）需额外持有 `notification:subscribe_self`，由 MCP 工具入口与后端双重校验。

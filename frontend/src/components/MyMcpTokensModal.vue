@@ -15,7 +15,7 @@ import { useToastStore } from '../stores/toast'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { ApiTokenItem, TokenScopeOption } from '../types'
 import { copyText } from '../utils/clipboard'
-import { mcpServersJson } from '../utils/mcpToken'
+import { DEFAULT_READONLY_SCOPES, mcpConfigScopeHint, mcpServersJson } from '../utils/mcpToken'
 import SelectButton from './SelectButton.vue'
 
 const props = withDefaults(defineProps<{ open: boolean; mode?: 'manage' | 'create' }>(), {
@@ -41,7 +41,8 @@ const copying = ref(false)
 
 const scopeType = ref<'PROJECT' | 'USER' | 'GLOBAL'>('PROJECT')
 const name = ref('')
-const selectedScopes = ref<string[]>(['case:read'])
+/** 默认只勾选基础只读权限；写权限与密钥明文读取权限需要用户主动勾选 */
+const selectedScopes = ref<string[]>([...DEFAULT_READONLY_SCOPES])
 /** 高级自定义 scopes（支持 module:* 通配符），与勾选项合并提交 */
 const customScopesText = ref('')
 /** 后端权限目录：allowed 标记当前令牌类型 / 项目下是否可授予 */
@@ -65,8 +66,8 @@ const expiresDays = computed<number | null>(() => {
 
 const scopeOptions = computed(() => {
   const options: Array<{ value: 'PROJECT' | 'USER' | 'GLOBAL'; label: string; hint: string; prefix: string }> = [
-    { value: 'PROJECT', label: '单项目令牌', hint: '锁定单个项目，适合 CI 与单仓自动化', prefix: 'ae_pat_' },
-    { value: 'USER', label: '个人多项目令牌', hint: '覆盖本人有权访问的多个项目', prefix: 'ae_pat_' },
+    { value: 'PROJECT', label: '单项目令牌（默认推荐）', hint: '锁定单个项目，连接配置自带项目，Agent 无法切换到其他项目', prefix: 'ae_pat_' },
+    { value: 'USER', label: '个人多项目令牌', hint: '可访问多个项目，存在误操作其他项目的风险，请仅在确需跨项目时使用', prefix: 'ae_pat_' },
   ]
   if (auth.isAdmin) {
     options.push({
@@ -87,7 +88,8 @@ const eligibleProjects = computed(() =>
   ),
 )
 const needsProject = computed(() => scopeType.value === 'PROJECT')
-const needsExpiry = computed(() => scopeType.value === 'GLOBAL')
+/** 个人令牌与超管全局令牌都必须设置有效期（1–365 天），不再允许签发永不过期的令牌 */
+const needsExpiry = computed(() => true)
 const expiryValid = computed(
   () => !needsExpiry.value || (expiresDays.value !== null && expiresDays.value >= 1 && expiresDays.value <= 365),
 )
@@ -127,6 +129,8 @@ const parsedScopes = computed(() =>
     ]),
   ),
 )
+/** 个人多项目令牌必须限定至少 1 个项目，不再允许「留空 = 全部有权项目」 */
+const needsAllowedProjects = computed(() => scopeType.value === 'USER' && allowedProjectIds.value.length === 0)
 const canIssue = computed(
   () =>
     name.value.trim().length > 0 &&
@@ -134,8 +138,19 @@ const canIssue = computed(
     parsedScopes.value.length > 0 &&
     invalidCustomScopes.value.length === 0 &&
     expiryValid.value &&
+    !needsAllowedProjects.value &&
     (!needsProject.value || projectId.value !== null),
 )
+
+function projectName(id: number): string {
+  return workspace.projects.find((project) => project.id === id)?.name ?? String(id)
+}
+
+/** 签发结果的配置范围提示：明确告知该配置能访问哪些项目 */
+const issuedScopeHint = computed(() =>
+  issued.value ? mcpConfigScopeHint(issued.value, projectName) : '',
+)
+const issuedIsMultiProject = computed(() => (issuedScopeHint.value || '').includes('多个项目'))
 
 function scopeMatches(item: TokenScopeOption): boolean {
   const keyword = scopeSearch.value.trim().toLowerCase()
@@ -175,13 +190,20 @@ watch(
   async (open) => {
     if (!open) return
     issued.value = null
+    // 每次打开都回到最小权限默认值：仅基础只读权限，有效期默认 30 天
+    selectedScopes.value = [...DEFAULT_READONLY_SCOPES]
+    customScopesText.value = ''
+    expiresDaysText.value = '30'
     // 按当前角色重置令牌类型：非超管不能停留在 GLOBAL；无任何可签发项目时回退个人多项目
     if (!auth.isAdmin && scopeType.value === 'GLOBAL') scopeType.value = 'PROJECT'
     if (scopeType.value === 'PROJECT' && !eligibleProjects.value.length) scopeType.value = 'USER'
     if (needsProject.value && (projectId.value === null || !eligibleProjects.value.some((p) => p.id === projectId.value))) {
       projectId.value = eligibleProjects.value[0]?.id ?? null
     }
-    if (!needsExpiry.value && (expiresDaysText.value === '' || expiresDaysText.value == null)) expiresDaysText.value = '30'
+    if (scopeType.value === 'USER' && !allowedProjectIds.value.length) {
+      // 多项目令牌必须限定项目：默认勾选第一个有签发资格的项目
+      allowedProjectIds.value = eligibleProjects.value.length ? [eligibleProjects.value[0].id] : []
+    }
     if (!createOnly.value) listRef.value?.refresh()
     void loadScopeCatalog()
   },
@@ -191,6 +213,10 @@ watch(
 watch(scopeType, (value) => {
   if (value === 'PROJECT' && (projectId.value === null || !eligibleProjects.value.some((p) => p.id === projectId.value))) {
     projectId.value = eligibleProjects.value[0]?.id ?? null
+  }
+  if (value === 'USER' && !allowedProjectIds.value.length) {
+    // 多项目令牌必须限定项目：切换类型时默认勾选第一个有签发资格的项目
+    allowedProjectIds.value = eligibleProjects.value.length ? [eligibleProjects.value[0].id] : []
   }
   if (value === 'GLOBAL' && (expiresDaysText.value === '' || expiresDaysText.value == null)) {
     expiresDaysText.value = '30'
@@ -286,13 +312,16 @@ async function createToken(): Promise<void> {
   if (!canIssue.value || creating.value) return
   creating.value = true
   try {
+    // MCP-09：所有类型的令牌都提交界面上实际填写的有效期（默认 30 天）；
+    // 多项目令牌必须提交非空的项目白名单。
     const created = await onboardingApi.tokens.create({
       name: name.value.trim(),
       scopes: [...parsedScopes.value],
       scope_type: scopeType.value,
       project_id: needsProject.value ? projectId.value : null,
-      allowed_project_ids: scopeType.value === 'USER' && allowedProjectIds.value.length ? allowedProjectIds.value : null,
-      expires_in_days: needsExpiry.value && expiresDays.value !== null ? expiresDays.value : null,
+      allowed_project_ids:
+        scopeType.value === 'USER' ? [...allowedProjectIds.value] : null,
+      expires_in_days: expiresDays.value,
     })
     issued.value = created
     name.value = ''
@@ -350,6 +379,14 @@ function close(): void {
               {{ copying ? '复制中…' : '一键复制 mcpServers JSON' }}
             </button>
           </div>
+          <!-- 配置可访问范围：复制前明确告知该配置能操作哪些项目 -->
+          <p
+            class="mt-2 rounded-lg px-2.5 py-1.5 text-[11px] leading-relaxed"
+            :class="issuedIsMultiProject ? 'bg-amber-50 text-amber-800' : 'bg-emerald-50 text-emerald-800'"
+            role="status"
+          >
+            {{ issuedScopeHint }}
+          </p>
         </div>
       </section>
 
@@ -388,20 +425,22 @@ function close(): void {
           <div v-if="needsExpiry" class="min-w-0">
             <label class="label" for="mcp-token-expiry">有效期（天） <span class="text-rose-500">*</span></label>
             <input id="mcp-token-expiry" v-model="expiresDaysText" type="number" min="1" max="365" class="input" placeholder="30" />
-            <p class="hint" :class="expiryValid ? '' : 'text-rose-600'">超管全局令牌必须设置 1–365 天有效期。</p>
+            <p class="hint" :class="expiryValid ? '' : 'text-rose-600'">所有令牌都必须设置 1–365 天有效期，不再支持永不过期的令牌。</p>
           </div>
-          <p v-if="!needsProject && !needsExpiry" class="text-[11px] leading-relaxed text-slate-500">
-            个人多项目令牌不锁定单个项目，可在下方按需限定项目范围。
-          </p>
         </div>
 
-        <!-- USER 白名单项目多选：留空跟随本人全部有权项目 -->
+        <!-- USER 白名单项目多选：必须至少选择 1 个项目 -->
         <div v-if="scopeType === 'USER'" class="rounded-xl border border-line-soft bg-canvas/40 p-3">
           <div class="flex items-center justify-between gap-2">
-            <p class="label !mb-0">限定项目（可选）</p>
+            <p class="label !mb-0">限定项目 <span class="text-rose-500">*</span></p>
             <span class="text-[10px] text-slate-500">已选 {{ allowedProjectIds.length }} 个</span>
           </div>
-          <p class="mt-0.5 text-[10.5px] leading-relaxed text-slate-500">留空则覆盖本人全部有权项目。</p>
+          <p class="mt-0.5 text-[10.5px] leading-relaxed" :class="needsAllowedProjects ? 'text-rose-600' : 'text-slate-500'">
+            {{ needsAllowedProjects ? '多项目令牌必须至少选择 1 个项目，不再允许签发可访问全部项目的通配令牌。' : '仅可访问已选项目；只选 1 个项目时，生成的连接配置会自动绑定该项目。' }}
+          </p>
+          <p v-if="allowedProjectIds.length > 1" class="mt-1.5 rounded-lg bg-amber-50 px-2 py-1.5 text-[10.5px] leading-relaxed text-amber-800">
+            当前配置可访问 {{ allowedProjectIds.length }} 个项目，Agent 可能误操作非目标项目；如只需操作单个项目，建议改用单项目令牌。
+          </p>
           <div class="mt-2 flex flex-wrap gap-1.5">
             <label
               v-for="p in eligibleProjects"
@@ -549,7 +588,7 @@ function close(): void {
             <path d="M12 11v5M12 8h.01" />
           </svg>
           <p>
-            当前类型：<span class="font-medium text-slate-700">{{ selectedScope.label }}</span>。个人令牌自动剔除平台 / 域治理 / 项目管理权限；超管全局令牌必须声明显式 scopes 并设置有效期。
+            当前类型：<span class="font-medium text-slate-700">{{ selectedScope.label }}</span>。个人令牌自动剔除平台 / 域治理 / 项目管理权限，并且都必须设置有效期；默认仅勾选基础只读权限，写权限与密钥明文读取权限需要自行勾选。
           </p>
         </div>
 

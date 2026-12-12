@@ -58,7 +58,7 @@
 
 ### 6. 原生 MCP 编排（AI Native）
 - **Streamable HTTP 端点（`POST /mcp`）**：内置 **42 Tools / 11 Resources / 6 Prompts**，支持 OpenCode、Claude 等 AI Agent 直接驱动用例起草、回归执行、Trace 根因定位、审批流转与质量报告生成。
-- **安全治理对齐**：进程内复用完整 REST / 三层 RBAC / PG RLS 鉴权与审计链路；支持 `PROJECT` / `USER` / `GLOBAL` 三类用户绑定安全令牌，破坏性操作强制执行两阶段 `confirm_token` 确认。
+- **安全治理对齐**：进程内复用完整 REST / 三层 RBAC / PG RLS 鉴权与审计链路；支持 `PROJECT` / `USER` / `GLOBAL` 三类用户绑定安全令牌。连接可锁定单个项目（Agent 无法切换到其他项目），工具返回值回显生效项目，删除、批量导入、真实执行、跨项目发布、关闭密钥脱敏等高危操作强制两阶段 `confirm_token` 确认，每次工具调用均落审计。
 
 ---
 

@@ -226,16 +226,52 @@ test('P1：MyMcpTokensModal 处理空有效期、USER 白名单多选、输出�
   const modal = read('components/MyMcpTokensModal.vue')
   assert.match(modal, /v-model="expiresDaysText"/)
   assert.doesNotMatch(modal, /v-model\.number="expiresDays"/)
-  assert.match(modal, /expires_in_days: needsExpiry\.value && expiresDays\.value !== null \? expiresDays\.value : null/)
+  // MCP-09：所有类型的令牌都提交界面上实际填写的有效期，不再对个人令牌固定提交 null
+  assert.match(modal, /expires_in_days: expiresDays\.value/)
+  assert.doesNotMatch(modal, /expires_in_days: needsExpiry\.value && expiresDays\.value !== null \? expiresDays\.value : null/)
   // 完整 /mcp URL 已抽到 utils/mcpToken.ts，由创建结果与令牌详情共用
   const mcpToken = read('utils/mcpToken.ts')
   assert.match(mcpToken, /window\.location\.origin\}\/mcp/)
-  assert.match(modal, /import \{ mcpServersJson \} from '\.\.\/utils\/mcpToken'/)
+  assert.match(modal, /import \{[^}]*mcpServersJson[^}]*\} from '\.\.\/utils\/mcpToken'/)
   assert.match(modal, /toggleAllowed\(p\.id\)/)
-  assert.match(modal, /allowed_project_ids: scopeType\.value === 'USER' && allowedProjectIds\.value\.length/)
+  // 多项目令牌必须提交非空白名单：未选项目时禁止提交
+  assert.match(modal, /allowed_project_ids:\s*scopeType\.value === 'USER' \? \[\.\.\.allowedProjectIds\.value\] : null/)
+  assert.match(modal, /const needsAllowedProjects = computed\(\(\) => scopeType\.value === 'USER' && allowedProjectIds\.value\.length === 0\)/)
+  assert.match(modal, /!needsAllowedProjects\.value &&/)
+  assert.doesNotMatch(modal, /allowed_project_ids: scopeType\.value === 'USER' && allowedProjectIds\.value\.length/)
+  // 默认最小权限：只勾选基础只读权限（常量定义在 utils/mcpToken.ts）
+  assert.match(modal, /selectedScopes = ref<string\[\]>\(\[\.\.\.DEFAULT_READONLY_SCOPES\]\)/)
+  assert.match(modal, /import \{[^}]*DEFAULT_READONLY_SCOPES[^}]*\} from '\.\.\/utils\/mcpToken'/)
+  assert.match(mcpToken, /const DEFAULT_READONLY_SCOPES = \[/)
+  assert.match(mcpToken, /const SECRET_READ_SCOPES = \[/)
+  // 单项目令牌置顶并标注为默认推荐
+  assert.match(modal, /label: '单项目令牌（默认推荐）'/)
   assert.match(modal, /if \(!auth\.isAdmin && scopeType\.value === 'GLOBAL'\) scopeType\.value = 'PROJECT'/)
   // 仅具备令牌签发资格的项目可被选为 PROJECT 令牌目标
   assert.match(modal, /project:tokens:self' \|\| code === 'project:tokens:manage'/)
+})
+
+test('MCP-09：团队设置的令牌签发表单必须填写有效期并随请求提交', () => {
+  const view = read('views/ProjectSettingsView.vue')
+  assert.match(view, /v-model="tokenForm\.expiresDays"/)
+  assert.match(view, /expires_in_days: expiresDays/)
+  assert.match(view, /const TOKEN_EXPIRY_MAX_DAYS = 365/)
+  // 有效期非法（为空、非数字、超出 1–365）时禁止提交
+  assert.match(view, /expiresDays < TOKEN_EXPIRY_MIN_DAYS \|\| expiresDays > TOKEN_EXPIRY_MAX_DAYS/)
+  const api = read('api/index.ts')
+  assert.match(api, /createToken: \(projectId: number, payload: \{ name: string; scopes: string\[\]; expires_in_days\?: number \}\)/)
+  // 细粒度权限区域提供全选 / 清空，点击按钮不触发展开折叠；选中密钥明文读取权限时给出风险提示
+  assert.match(view, /@click\.stop\.prevent="selectAllTokenScopes"/)
+  assert.match(view, /@click\.stop\.prevent="clearTokenScopes"/)
+  assert.match(view, /function selectAllTokenScopes\(\): void \{\s*tokenForm\.scopes = \[\.\.\.SCOPES\]/)
+  assert.match(view, /function clearTokenScopes\(\): void \{\s*tokenForm\.scopes = \[\]/)
+  assert.match(view, /v-if="tokenHasSecretRead"/)
+  // 进入页面时细粒度权限必须与默认档位一致；手动勾选后档位反向同步（一致显示档位，否则显示自定义）
+  assert.match(view, /function applyTier\(\): void \{\s*tokenForm\.scopes = \[\.\.\.\(TIER_SCOPES\[tokenForm\.tier\] \?\? READ_SCOPES\)\]\s*\}\s*\/\*\*[^\n]*\*\/\s*applyTier\(\)/)
+  assert.match(view, /function toggleScope[\s\S]*?syncTierWithScopes\(\)/)
+  assert.match(view, /function selectAllTokenScopes[\s\S]*?syncTierWithScopes\(\)/)
+  assert.match(view, /function clearTokenScopes[\s\S]*?syncTierWithScopes\(\)/)
+  assert.match(view, /<option v-if="tokenForm\.tier === CUSTOM_TIER" :value="CUSTOM_TIER">自定义（已手动调整）<\/option>/)
 })
 
 test('P1：DomainsView / ProjectSettingsView 待审批角色下拉默认选中申请角色，内联改角色失败自动回滚', () => {

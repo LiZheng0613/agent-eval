@@ -7,6 +7,10 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from agent_eval.core.context import (
+    mcp_allowed_projects_var,
+    mcp_connection_project_var,
+    mcp_effective_project_var,
+    mcp_last_effective_project_var,
     mcp_project_code_override_var,
     mcp_project_id_var,
     mcp_project_override_var,
@@ -14,25 +18,47 @@ from agent_eval.core.context import (
     mcp_token_scope_type_var,
 )
 from agent_eval.mcp.client import BackendError, InternalBackendClient
+from agent_eval.mcp.confirm import ensure_confirmed
 from agent_eval.mcp.formatter import (
     as_call_result,
     error_result,
     unexpected_error,
 )
+from agent_eval.mcp.project_echo import project_echo
 from agent_eval.mcp.schemas import McpToolResult
 
 ToolFactory = Callable[[], Awaitable[McpToolResult]]
 
 
 async def guarded(factory: ToolFactory, *, summary: str) -> Any:
-    """执行工具逻辑并统一包装错误，返回 ``CallToolResult``。"""
+    """执行工具逻辑并统一包装错误，返回 ``CallToolResult``。
+
+    结果中的 ``project`` 字段由本包装器统一回显本次调用实际生效的项目（MCP-05）：
+    ``project_scope`` 在调用期间把生效项目写入 ``mcp_effective_project_var``，这里在
+    工具逻辑返回后读取；不经 ``project_scope`` 的工具回显连接绑定项目。
+    """
+    default_token = mcp_last_effective_project_var.set(mcp_connection_project_var.get())
     try:
         result = await factory()
+        if result.project is None:
+            result.project = await project_echo()
     except BackendError as exc:
         result = error_result(exc, summary=f"{summary}失败：{exc.message}")
+        result.project = await _echo_safely()
     except Exception as exc:
         result = unexpected_error(exc, summary=f"{summary}失败")
+        result.project = await _echo_safely()
+    finally:
+        mcp_last_effective_project_var.reset(default_token)
     return as_call_result(result)
+
+
+async def _echo_safely() -> dict[str, Any] | None:
+    """失败结果同样回显生效项目；回显自身出错时忽略。"""
+    try:
+        return await project_echo()
+    except Exception:  # pragma: no cover - project_echo 内部已兜底
+        return None
 
 
 def require(value: Any, message: str) -> Any:
@@ -56,23 +82,114 @@ def page_params(
     return safe_page, safe_size
 
 
+async def unmask_confirmation(
+    *,
+    tool_name: str,
+    confirm_token: str | None,
+    target: dict[str, Any],
+    subject: str,
+) -> McpToolResult | None:
+    """MCP-08：调用方传入 ``mask_secrets=False`` 时强制两阶段确认。
+
+    关闭脱敏意味着环境密码 / API Key / 原始报文中的凭据会以明文进入外部模型上下文，
+    因此在读取任何数据之前先返回确认预览；返回 ``None`` 表示已确认，可以继续读取。
+    后端是否真的返回明文仍由 ``environment:secret_read`` / ``model:secret_read`` 等权限决定。
+    """
+
+    async def _preview() -> Any:
+        return {
+            "mask_secrets": False,
+            "target": target,
+            "warning": "确认后返回的密钥 / 凭据为明文，将直接进入外部模型上下文",
+        }
+
+    return await ensure_confirmed(
+        tool_name=tool_name,
+        action="unmask_secrets",
+        params={"target": target, "mask_secrets": False},
+        confirm_token=confirm_token,
+        preview_factory=_preview,
+        summary=f"关闭敏感信息掩码：{subject}的密钥 / 凭据将以明文返回给外部模型",
+        hints=[
+            "如只需核对配置结构，请保持 mask_secrets=True（默认掩码）",
+            "后端仅在令牌持有 environment:secret_read / model:secret_read 等权限时才返回明文",
+        ],
+    )
+
+
+def _set_effective_project(project_id: int | None) -> Any:
+    """记录本次工具调用的生效项目。
+
+    ``mcp_effective_project_var`` 仅在 ``project_scope`` 作用域内有效（退出即复位），
+    供作用域内的二次确认文案使用；``mcp_last_effective_project_var`` 由 ``guarded()``
+    在每次工具调用结束时复位，供工具逻辑返回后统一回显。
+    """
+    mcp_last_effective_project_var.set(project_id)
+    return mcp_effective_project_var.set(project_id)
+
+
 @asynccontextmanager
 async def project_scope(
-    project_id: int | None = None, project_code: str | None = None
+    project_id: int | None = None,
+    project_code: str | None = None,
+    *,
+    project_required: bool = True,
 ):
-    """单次工具调用级项目切换（ARCH-007 §6.1）。
+    """单次工具调用级项目解析（ARCH-007 §6.1；MCP-02 / MCP-04 连接级强锁定）。
 
-    ``PROJECT`` 令牌越权切换立即抛 ``403 MCP_PROJECT_LOCKED``；``USER`` / ``GLOBAL``
-    令牌临时覆盖 ``X-Project-Id`` / ``X-Project-Code``，退出即 reset 防协程串号。
+    * **连接头已绑定项目**（``PROJECT`` 令牌恒绑定；``USER`` 令牌携带 ``X-Project-Id`` /
+      ``X-Project-Code`` 时绑定）：强锁定，禁止通过 ``project_id`` / ``project_code`` 参数
+      切换到其他项目，冲突抛 ``403 MCP_PROJECT_LOCKED``；
+    * **``USER`` 令牌连接头未绑定项目**：调用项目级工具必须显式传入 ``project_id`` 或
+      ``project_code``，否则抛 ``400 MCP_PROJECT_REQUIRED``，绝不回退 ``DEFAULT_PROJECT_CODE``；
+      显式指定的项目必须落在令牌白名单内；
+    * ``GLOBAL`` 超管令牌与开发兼容模式：保持原有的单次覆盖语义。
+
+    ``project_required=False`` 仅用于**用户级自服务工具**（通知收件箱 / 订阅管理）：这类工具的
+    后端接口按用户隔离而不依赖项目上下文，未指定项目时不需要项目参数，``project_id`` 仅作为
+    可选的过滤条件。
 
     传 ``project_code`` 时会尽力解析真实 ``project.id`` 写入 ``mcp_project_id_var``，
     使两阶段确认指纹中的项目身份与请求头完全一致（P0-01）。
     """
-    if project_id is None and project_code is None:
-        yield
-        return
     scope_type = (mcp_token_scope_type_var.get() or "").upper()
     bound_project_id = mcp_project_id_var.get()
+    connection_locked = scope_type in ("PROJECT", "USER") and bound_project_id is not None
+    if project_id is None and project_code is None:
+        if scope_type == "USER" and bound_project_id is None and project_required:
+            raise BackendError(
+                400,
+                "MCP_PROJECT_REQUIRED",
+                "个人多项目令牌的当前连接未绑定项目，调用项目级工具必须显式传入 project_id 或 project_code",
+                hint="请在工具参数中传入目标项目，或在 MCP 连接头中配置 X-Project-Id / X-Project-Code",
+            )
+        effective_token = _set_effective_project(bound_project_id)
+        try:
+            yield
+        finally:
+            mcp_effective_project_var.reset(effective_token)
+        return
+    if connection_locked:
+        if project_id is not None and int(project_id) != int(bound_project_id):
+            raise BackendError(
+                403,
+                "MCP_PROJECT_LOCKED",
+                "当前连接已绑定项目，禁止通过 project_id 切换项目",
+            )
+        if project_code is not None:
+            resolved_code_id = await _resolve_project_id_by_code(project_code)
+            if resolved_code_id is None or int(resolved_code_id) != int(bound_project_id):
+                raise BackendError(
+                    403,
+                    "MCP_PROJECT_LOCKED",
+                    "当前连接已绑定项目，禁止通过 project_code 切换项目",
+                )
+        effective_token = _set_effective_project(int(bound_project_id))
+        try:
+            yield
+        finally:
+            mcp_effective_project_var.reset(effective_token)
+        return
     if scope_type == "PROJECT":
         if project_id is not None and int(project_id) != int(bound_project_id or -1):
             raise BackendError(
@@ -86,21 +203,37 @@ async def project_scope(
                 "MCP_PROJECT_LOCKED",
                 "PROJECT 级令牌已锁定绑定项目，禁止通过 project_code 切换项目",
             )
+    resolved_id = int(project_id) if project_id is not None else None
+    if resolved_id is None and project_code:
+        resolved_id = await _resolve_project_id_by_code(project_code)
+    allowed_projects = mcp_allowed_projects_var.get()
+    if (
+        scope_type == "USER"
+        and allowed_projects is not None
+        and resolved_id is not None
+        and int(resolved_id) not in allowed_projects
+    ):
+        raise BackendError(
+            403,
+            "MCP_PROJECT_LOCKED",
+            "目标项目不在该令牌的项目白名单内",
+        )
     id_token = mcp_project_override_var.set(
         int(project_id) if project_id is not None else None
     )
     code_token = mcp_project_code_override_var.set(project_code)
     pid_token = None
+    effective_token = None
     if scope_type != "PROJECT":
-        resolved_id = int(project_id) if project_id is not None else None
-        if resolved_id is None and project_code:
-            resolved_id = await _resolve_project_id_by_code(project_code)
         if resolved_id is not None:
             # USER / GLOBAL：本次调用期间视作绑定到目标项目，confirm_token 指纹与请求头一致。
             pid_token = mcp_project_id_var.set(resolved_id)
+        effective_token = _set_effective_project(resolved_id)
     try:
         yield
     finally:
+        if effective_token is not None:
+            mcp_effective_project_var.reset(effective_token)
         if pid_token is not None:
             mcp_project_id_var.reset(pid_token)
         mcp_project_code_override_var.reset(code_token)
@@ -131,17 +264,24 @@ _GLOBAL_ONLY_TOOLS = frozenset(
 )
 
 #: 写 / 破坏性工具 → 所需写作用域（未申请则从 tools/list 动态隐藏）。
-#: 值可为单个 scope，或「任一满足即可」的 scope 元组（统一审批工具跨多个审批域）。
+#: 值可为单个 scope，或「任一满足即可」的 scope 元组。元组口径与后端各端点的
+#: ``require_permission`` 对齐（MCP-11）：令牌只要能执行该工具的至少一个动作即可见，
+#: 具体动作是否放行仍以后端为准。
 _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "create_task": "task:create",
-    "control_task": "task:stop",
-    "update_task_config": "task:create",
+    # start / resume 需要 task:create；abort / stop_plan / schedule 需要 task:stop；重跑类需要 execution:retry
+    "control_task": ("task:stop", "task:create", "execution:retry"),
+    # runtime-config 需要 task:create；schedule 需要 task:stop
+    "update_task_config": ("task:create", "task:stop"),
     "manage_case": "case:update",
     "manage_case_governance": "case:review",
-    "manage_case_flow": "case:read",
-    "manage_candidate": "candidate:triage",
+    # 列表 / Diff / 忽略上游在后端均要求（DEV 项目的）case_flow:pull
+    "manage_case_flow": "case_flow:pull",
+    # 登记与分诊需要 candidate:triage；转正需要 candidate:promote
+    "manage_candidate": ("candidate:triage", "candidate:promote"),
     "debug_case_sandbox": "case:debug",
-    "import_or_export_cases": "case:import",
+    # export 需要 case:export；正式导入需要 case:import
+    "import_or_export_cases": ("case:import", "case:export"),
     "annotate_execution": "execution:annotate",
     "refresh_execution_telemetry": "execution:retry",
     "manage_environment": "environment:write",
@@ -272,7 +412,7 @@ def filter_tools_for_token(tools: list[Any]) -> list[Any]:
 
 
 def register_all_tools(mcp: Any, client: InternalBackendClient) -> None:
-    """注册全部 35 个工具（7 个业务域）。"""
+    """注册全部 42 个工具（7 个业务域、9 个工具模块）。"""
     from agent_eval.mcp.tools import (
         admin,
         approvals,

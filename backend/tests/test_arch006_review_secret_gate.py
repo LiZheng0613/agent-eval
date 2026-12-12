@@ -139,6 +139,7 @@ async def test_p0_1_create_and_update_never_echo_secrets_without_secret_read(
                     "scopes": ["environment:read", "environment:write"],
                     "scope_type": "PROJECT",
                     "project_id": bill_dev_id,
+                    "expires_in_days": 30,
                 },
             )
             assert tok.status_code == 201, tok.text

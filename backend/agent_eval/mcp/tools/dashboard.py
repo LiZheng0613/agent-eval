@@ -168,10 +168,13 @@ async def fact_stats(
 async def get_my_context(client: InternalBackendClient) -> McpToolResult:
     """当前身份、令牌作用域与可切换项目清单（外部 Agent 连接后的第一步）。"""
     from agent_eval.core.context import (
-        mcp_project_id_var,
+        mcp_allowed_projects_var,
+        mcp_connection_project_var,
         mcp_scopes_var,
+        mcp_token_id_var,
         mcp_token_scope_type_var,
     )
+    from agent_eval.mcp.project_echo import project_echo
 
     me, workspaces = await asyncio.gather(
         client.request_json("GET", "/auth/me"),
@@ -206,6 +209,22 @@ async def get_my_context(client: InternalBackendClient) -> McpToolResult:
                         "role": project.get("role"),
                     }
                 )
+    scope_type = (mcp_token_scope_type_var.get() or "").upper()
+    connection_bound = mcp_connection_project_var.get()
+    connection_locked = scope_type in ("PROJECT", "USER") and connection_bound is not None
+    allowed_projects = mcp_allowed_projects_var.get()
+    if connection_locked:
+        project_hint = (
+            "当前连接已绑定单个项目，所有项目级工具均在该项目内执行，"
+            "不能通过 project_id / project_code 参数切换到其他项目"
+        )
+    elif scope_type == "USER":
+        project_hint = (
+            "当前连接未绑定项目：调用项目级工具必须显式传入 project_id / project_code，"
+            "且仅限令牌白名单内的项目；建议改用单项目令牌或在连接头配置 X-Project-Id"
+        )
+    else:
+        project_hint = "调用项目级工具时可传 project_id / project_code 指定目标项目"
     return McpToolResult(
         summary=(
             f"当前身份 {me.get('username') if isinstance(me, dict) else ''}，"
@@ -215,18 +234,24 @@ async def get_my_context(client: InternalBackendClient) -> McpToolResult:
             "user": me,
             "token": {
                 "scope_type": mcp_token_scope_type_var.get(),
+                "token_id": mcp_token_id_var.get(),
                 "scopes": sorted(mcp_scopes_var.get() or []),
-                "bound_project_id": mcp_project_id_var.get(),
+                # 兼容字段：等价于 connection_bound_project_id
+                "bound_project_id": connection_bound,
+                "connection_bound_project_id": connection_bound,
+                "connection_locked": connection_locked,
+                "allowed_project_ids": (
+                    sorted(allowed_projects) if allowed_projects is not None else None
+                ),
             },
+            "effective_project": await project_echo(connection_bound),
             "projects": projects,
         },
         resource_links=[
             resource_ref("agent-eval://me/projects", "我的项目清单"),
             resource_ref("agent-eval://me/inbox", "我的通知收件箱"),
         ],
-        hints=[
-            "调用项目级工具时可传 project_id / project_code 单次切换；PROJECT 令牌不可跨项目",
-        ],
+        hints=[project_hint],
     )
 
 
@@ -530,10 +555,18 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         compact: bool = False,
         confirm_token: str | None = None,
     ) -> McpToolResult:
-        """收件箱、已读回执、目录、总开关、外部通道与订阅矩阵。"""
+        """收件箱、已读回执、目录、总开关、外部通道与订阅矩阵。
+
+        参数语义（MCP-10）：``project_id`` / ``project_code`` 是**作用域参数**，决定本次
+        请求的项目上下文；其中 ``project_id`` 在 ``inbox`` 动作下同时作为**过滤条件**
+        （只返回该项目的通知）。连接已绑定项目时，``project_id`` 必须与绑定项目一致。
+
+        本工具属于用户级自服务（按用户隔离，不依赖项目上下文）：未绑定连接项目的多项目令牌
+        **无需传项目**即可调用，此时收件箱返回本人全部有权项目的通知。
+        """
 
         async def _run() -> McpToolResult:
-            async with project_scope(project_id, project_code):
+            async with project_scope(project_id, project_code, project_required=False):
                 return await manage_notifications_impl(
                     client,
                     action=action,
@@ -565,10 +598,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         since_id: int | None = None,
         compact: bool = False,
     ) -> McpToolResult:
-        """查看平台统一告警、任务终态与流转通知。"""
+        """查看平台统一告警、任务终态与流转通知。
+
+        ``project_id`` / ``project_code`` 是作用域参数；``project_id`` 同时作为收件箱过滤条件。
+        连接已绑定项目时，``project_id`` 必须与绑定项目一致。本工具属于用户级自服务：
+        未绑定连接项目的多项目令牌无需传项目即可调用。
+        """
 
         async def _run() -> McpToolResult:
-            async with project_scope(project_id, project_code):
+            async with project_scope(project_id, project_code, project_required=False):
                 return await notifications(
                     client,
                     limit=limit,

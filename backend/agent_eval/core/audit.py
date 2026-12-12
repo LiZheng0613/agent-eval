@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.config import settings
-from agent_eval.core.context import CurrentUser
+from agent_eval.core.context import CurrentUser, mcp_internal_channel_var
 from agent_eval.core.logging import get_logger
 from agent_eval.db.session import current_project_id, open_bypass_session
 from agent_eval.models.user import SysAuditLog
@@ -141,9 +141,121 @@ AUDITED_MUTATION_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
     # （与 api/v1/ops.py 实际路由 ``/ops/maintenance/cleanup/run`` 严格一致）
     (re.compile(r"^/maintenance/cleanup/run$"), "maintenance_run", "maintenance.cleanup"),
     (re.compile(r"^/ops/maintenance/cleanup/run$"), "maintenance_run", "ops.cleanup"),
+    # MCP-07：用例 / 执行标注 / 统一审批 / 用例流转 / 候选池的写操作同样必须落审计
+    (re.compile(r"^/cases/import$"), "case", "case.import"),
+    (re.compile(r"^/cases/(\d+)/rollback$"), "case", "case.rollback"),
+    (re.compile(r"^/cases/(\d+)/?$"), "case", "case.write"),
+    (re.compile(r"^/cases/?$"), "case", "case.create"),
+    (re.compile(r"^/executions/(\d+)/annotation$"), "execution", "execution.annotate"),
+    (re.compile(r"^/approvals/(\d+)/approve$"), "approval_request", "approval.approve"),
+    (re.compile(r"^/approvals/(\d+)/reject$"), "approval_request", "approval.reject"),
+    (
+        re.compile(r"^/approvals/(\d+)/request-changes$"),
+        "approval_request",
+        "approval.request_changes",
+    ),
+    (re.compile(r"^/approvals/(\d+)/withdraw$"), "approval_request", "approval.withdraw"),
+    (re.compile(r"^/approvals/(\d+)/resubmit$"), "approval_request", "approval.resubmit"),
+    (re.compile(r"^/approvals/?$"), "approval_request", "approval.submit"),
+    (
+        re.compile(r"^/case-flow/cases/(\d+)/(sync-upstream|ignore-upstream)$"),
+        "case_flow",
+        "case_flow.write",
+    ),
+    (
+        re.compile(r"^/case-flow/candidates/(\d+)/transfer-to-dev$"),
+        "case_candidate",
+        "candidate.transfer",
+    ),
+    (re.compile(r"^/candidates/(\d+)/promote$"), "case_candidate", "candidate.promote"),
+    (re.compile(r"^/candidates/(\d+)/reject$"), "case_candidate", "candidate.reject"),
+    (re.compile(r"^/candidates/(\d+)/?$"), "case_candidate", "candidate.write"),
+    (re.compile(r"^/candidates/?$"), "case_candidate", "candidate.create"),
 )
 
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+#: 调用通道：MCP 工具经进程内客户端发起的请求记为 ``mcp``，其余（Web / 直接调用 REST）为 ``rest``
+CHANNEL_MCP = "mcp"
+CHANNEL_REST = "rest"
+#: 预留的内部通道请求头名。当前实现以进程内 ContextVar 作为唯一可信来源；
+#: 该请求头由最外层中间件无条件剥离，外部客户端无法伪造调用通道。
+CHANNEL_HEADER = "x-agent-eval-channel"
+
+
+def request_channel() -> str:
+    """当前请求的调用通道：仅进程内 MCP 客户端设置的 ContextVar 可信。"""
+    return mcp_internal_channel_var.get() or CHANNEL_REST
+
+
+def strip_channel_header(request: Any) -> None:
+    """剥离外部请求携带的内部通道头（防伪造）；仅供最外层中间件调用。"""
+    headers = request.scope.get("headers") or []
+    if any(key.lower() == CHANNEL_HEADER.encode() for key, _value in headers):
+        request.scope["headers"] = [
+            (key, value)
+            for key, value in headers
+            if key.lower() != CHANNEL_HEADER.encode()
+        ]
+
+
+async def record_mcp_tool_audit(
+    *,
+    actor_id: int | None,
+    token_id: int | None,
+    project_id: int | None,
+    tool_name: str,
+    arg_keys: list[str],
+    ok: bool,
+    error_code: str | None,
+    secret_unmasked: bool = False,
+    elapsed_ms: float | None = None,
+) -> None:
+    """MCP ``tools/call`` 审计（MCP-07）：每次工具调用记录工具名、参数名、生效项目、令牌与结果。
+
+    ``detail`` **只记录参数名列表，绝不记录参数值**，防止密钥 / 敏感内容落库。
+    独立事务写入；审计失败只记日志，绝不影响工具调用本身。
+    """
+    try:
+        async with open_bypass_session() as db:
+            actor_username = None
+            if actor_id is not None:
+                from agent_eval.models.user import SysUser
+
+                row = await db.get(SysUser, int(actor_id))
+                actor_username = row.username if row is not None else None
+            detail: dict[str, Any] = {
+                "tool_name": tool_name,
+                "arg_keys": sorted(str(key) for key in arg_keys),
+                "project_id": project_id,
+                "token_id": token_id,
+                "channel": CHANNEL_MCP,
+                "ok": bool(ok),
+                "error_code": error_code,
+                "secret_unmasked": bool(secret_unmasked),
+            }
+            if elapsed_ms is not None:
+                detail["elapsed_ms"] = round(float(elapsed_ms), 2)
+            write_audit(
+                db,
+                project_id=project_id,
+                user=None,
+                actor_id=actor_id,
+                actor_username=actor_username or "anonymous",
+                token_id=token_id,
+                action="mcp.tool.call",
+                resource="mcp_tool",
+                resource_id=tool_name,
+                detail=detail,
+                method="MCP",
+                path=f"tools/call/{tool_name}",
+                success=bool(ok),
+            )
+            await db.commit()
+    except Exception:
+        logger.exception(
+            "MCP 工具调用审计落库失败 tool=%s project=%s", tool_name, project_id
+        )
 
 
 def match_mutation_rule(method: str, path: str) -> tuple[str, str, str] | None:
@@ -172,6 +284,7 @@ async def record_mutation_audit(
     path: str,
     status_code: int,
     token_id: int | None = None,
+    channel: str = CHANNEL_REST,
 ) -> None:
     """独立事务写入审计；审计失败只记日志，绝不影响业务请求。"""
     try:
@@ -186,7 +299,11 @@ async def record_mutation_audit(
                 action=action,
                 resource=resource,
                 resource_id=resource_id,
-                detail={"method": method, "status_code": status_code},
+                detail={
+                    "method": method,
+                    "status_code": status_code,
+                    "channel": channel,
+                },
                 method=method,
                 path=path,
                 success=200 <= status_code < 400,
@@ -316,5 +433,6 @@ async def audit_mutation_middleware(request: Any, call_next: Any) -> Any:
         path=relative,
         status_code=status_code,
         token_id=token_id,
+        channel=request_channel(),
     )
     return response

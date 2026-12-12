@@ -43,7 +43,8 @@ async def manage_caliber(
 
         cid = int(require(caliber_id, f"{action} 需要 caliber_id"))
         return await _l2_action(
-            client, base_path="/calibers", asset_id=cid, action=action, payload=payload
+            client, base_path="/calibers", asset_id=cid, action=action, payload=payload,
+            confirm_token=confirm_token, tool_name="manage_caliber",
         )
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
@@ -119,7 +120,27 @@ async def manage_candidate(
     status: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    confirm_token: str | None = None,
 ) -> McpToolResult:
+    if action in {"reject", "transfer_to_dev", "promote"}:
+        # MCP-03：拒绝、转正、跨空间转交都会改变候选池与下游用例，必须两阶段确认
+        cid = int(require(candidate_id, f"{action} 需要 candidate_id"))
+        summary_by_action = {
+            "reject": f"拒绝候选用例 {cid}（不可撤销）",
+            "transfer_to_dev": f"将候选用例 {cid} 转交开发审批（跨空间流转）",
+            "promote": f"将候选用例 {cid} 转正为测试用例（写入当前项目）",
+        }
+        pending = await ensure_confirmed(
+            tool_name="manage_candidate",
+            action=action,
+            params={"candidate_id": cid, "payload": payload or {}},
+            confirm_token=confirm_token,
+            preview_factory=lambda: client.request_json("GET", f"/candidates/{cid}"),
+            summary=summary_by_action[action],
+            web_url=web_url("/cases"),
+        )
+        if pending is not None:
+            return pending
     if action == "list":
         safe_page, safe_size = page_params(page, page_size, max_page_size=50)
         data = await client.request_json(
@@ -246,6 +267,8 @@ async def capability_and_datasource(
                 asset_id=int(source_id),
                 action=action,
                 payload=payload,
+                confirm_token=confirm_token,
+                tool_name="manage_capability_and_datasource",
             )
         cid = int(require(capability_id, "需要 source_id 或 capability_id"))
         return await _l2_action(
@@ -254,6 +277,8 @@ async def capability_and_datasource(
             asset_id=cid,
             action=action,
             payload=payload,
+            confirm_token=confirm_token,
+            tool_name="manage_capability_and_datasource",
         )
     safe_page, safe_size = page_params(page, page_size, max_page_size=50)
     if action == "list_sources":
@@ -541,10 +566,15 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
         status: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        confirm_token: str | None = None,
         project_id: int | None = None,
         project_code: str | None = None,
     ) -> McpToolResult:
-        """支持登记候选、分诊、拒绝与一键转正为测试用例。"""
+        """支持登记候选、分诊、拒绝与一键转正为测试用例。
+
+        ``reject`` / ``transfer_to_dev`` / ``promote`` 为两阶段确认：首次调用只返回候选快照与
+        ``confirm_token``，需在 120 秒内携带相同参数与 ``confirm_token`` 再次调用才执行。
+        """
 
         async def _run() -> McpToolResult:
             async with project_scope(project_id, project_code):
@@ -556,6 +586,7 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
                     status=status,
                     page=page,
                     page_size=page_size,
+                    confirm_token=confirm_token,
                 )
 
         return await guarded(_run, summary="候选池操作")

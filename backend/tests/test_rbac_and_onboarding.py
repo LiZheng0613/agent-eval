@@ -1613,7 +1613,7 @@ async def test_token_issue_list_rejects_forbidden_scopes(rbac_world: dict) -> No
         async with open_bypass_session() as db:
             bill_dev = (await _project(db, "ask-bill-dev")).id
         _, runner = await _login(client, rbac_world["runner"])
-        resp = await client.post("/auth/tokens", headers=runner, json={"name": "ci", "scopes": ["case:read", "task:read"], "scope_type": "PROJECT", "project_id": bill_dev})
+        resp = await client.post("/auth/tokens", headers=runner, json={"name": "ci", "scopes": ["case:read", "task:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_in_days": 30})
         assert resp.status_code == 201, resp.text
         body = resp.json()
         assert body["token"].startswith("ae_pat_") and body["scope_type"] == "PROJECT"
@@ -1693,7 +1693,7 @@ async def test_token_scope_catalog_filters_by_type_and_project(rbac_world: dict)
         resp = await client.post(
             "/auth/tokens",
             headers=runner,
-            json={"name": "probe", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+            json={"name": "probe", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_in_days": 30},
         )
         assert resp.status_code == 201, resp.text
         pat_id = int(resp.json()["id"])
@@ -1720,7 +1720,7 @@ async def test_token_plaintext_reveal_owner_only(rbac_world: dict) -> None:
         resp = await client.post(
             "/auth/tokens",
             headers=runner,
-            json={"name": "reveal", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev},
+            json={"name": "reveal", "scopes": ["case:read"], "scope_type": "PROJECT", "project_id": bill_dev, "expires_in_days": 30},
         )
         assert resp.status_code == 201, resp.text
         created_ids.append(int(resp.json()["id"]))
@@ -1780,7 +1780,7 @@ async def test_user_token_cross_domain_403_and_whitelist(rbac_world: dict) -> No
             await db.commit()
         try:
             _, lead = await _login(client, rbac_world["qa_lead"])
-            resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-all", "scopes": ["case:read", "case:create", "case_flow:promote_approve"], "scope_type": "USER"})
+            resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-all", "scopes": ["case:read", "case:create", "case_flow:promote_approve"], "scope_type": "USER", "allowed_project_ids": [bill_qa, plan_qa], "expires_in_days": 30})
             assert resp.status_code == 201, resp.text
             raw = resp.json()["token"]
             assert raw.startswith("ae_pat_") and resp.json()["project_id"] is None
@@ -1790,7 +1790,7 @@ async def test_user_token_cross_domain_403_and_whitelist(rbac_world: dict) -> No
             assert (await client.get("/cases", headers={**h, "X-Project-Id": str(cause_dev)})).status_code == 403
             assert (await client.get("/cases", headers=h)).status_code in {400, 403}
             assert (await client.get("/users", headers=h)).status_code == 403
-            resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-one", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [bill_qa]})
+            resp = await client.post("/auth/tokens", headers=lead, json={"name": "lead-one", "scopes": ["case:read"], "scope_type": "USER", "allowed_project_ids": [bill_qa], "expires_in_days": 30})
             assert resp.status_code == 201, resp.text
             h2 = {"Authorization": f"Bearer {resp.json()['token']}"}
             assert (await client.get("/cases", headers={**h2, "X-Project-Id": str(bill_qa)})).status_code == 200
@@ -1861,13 +1861,15 @@ async def test_mcp_http_with_user_and_global_tokens(rbac_world: dict) -> None:
                     bill_qa = (await _project(db, "ask-bill-qa")).id
                     cause_dev = (await _project(db, "ask-cause-dev")).id
                 _, lead = await _login(api, rbac_world["qa_lead"])
-                resp = await api.post("/auth/tokens", headers=lead, json={"name": "mcp", "scopes": ["case:read", "task:read", "dashboard:read"], "scope_type": "USER"})
+                resp = await api.post("/auth/tokens", headers=lead, json={"name": "mcp", "scopes": ["case:read", "task:read", "dashboard:read"], "scope_type": "USER", "allowed_project_ids": [bill_qa], "expires_in_days": 30})
                 user_tok = resp.json()["token"]
                 resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 5}, {"Authorization": f"Bearer {user_tok}", "X-Project-Id": str(bill_qa)})
                 assert resp.status_code == 200, resp.text
                 assert "result" in resp.json()
+                # MCP-02：连接头指定的项目不在令牌白名单内 → 握手阶段即 403（不再进入工具调用）
                 resp = await _mcp_call(client, "search_cases", {"page": 1, "page_size": 5}, {"Authorization": f"Bearer {user_tok}", "X-Project-Id": str(cause_dev)})
-                assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+                assert resp.status_code == 403, resp.text
+                assert resp.json()["code"] == "MCP_PROJECT_LOCKED"
                 resp = await _mcp_call(client, "manage_access_and_audit", {"action": "list_users"}, {"Authorization": f"Bearer {user_tok}", "X-Project-Id": str(bill_qa)})
                 assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
                 admin = await _admin_headers(api)

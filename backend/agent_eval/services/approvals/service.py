@@ -42,8 +42,10 @@ from agent_eval.core.exceptions import (
 )
 from agent_eval.core.logging import get_logger
 from agent_eval.core.project_scope import (
+    assert_token_project_access,
     compute_domain_permissions,
     compute_project_permissions,
+    is_token_project_allowed,
 )
 from agent_eval.core.search import keyword_condition
 from agent_eval.db.base import now
@@ -171,6 +173,97 @@ class ApprovalService:
             return frozenset()
         return perms
 
+    # ------------------------------------------------------------------ #
+    # 个人令牌的项目约束（MCP-01）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _is_scoped_token(user: CurrentUser) -> bool:
+        """受项目锁 / 白名单约束的个人令牌；超管全局令牌与登录态不受限。"""
+        return bool(user.is_pat and not user.is_global_admin_token)
+
+    @staticmethod
+    def _row_project_id(approval: ApprovalRequest) -> int | None:
+        """审批单归属项目：优先目标项目，平台级单据回退到源项目。"""
+        if approval.target_project_id is not None:
+            return int(approval.target_project_id)
+        if approval.source_project_id is not None:
+            return int(approval.source_project_id)
+        return None
+
+    @staticmethod
+    def _project_audit_detail(approval: ApprovalRequest, user: CurrentUser) -> dict[str, Any]:
+        """决策审计补充项目维度：请求级绑定项目 + 审批单目标 / 源项目，便于跨项目处置追溯。"""
+        return {
+            "request_project_id": getattr(user, "project_id", None),
+            "target_project_id": approval.target_project_id,
+            "source_project_id": approval.source_project_id,
+        }
+
+    def _assert_token_project_scope(
+        self, approval: ApprovalRequest, user: CurrentUser
+    ) -> None:
+        """令牌处置 / 查看单张审批单前的强校验。
+
+        审批服务运行在 bypass 会话内，PG RLS 不提供项目隔离，因此必须在这里补上：
+        1. 审批单归属项目必须落在令牌的项目锁 / 白名单内；
+        2. 请求已绑定项目时（``X-Project-Id`` 解析结果），审批单归属项目必须与之一致，
+           防止「锁定项目 A 的会话审批项目 B」。
+        """
+        if not self._is_scoped_token(user):
+            return
+        target = self._row_project_id(approval)
+        try:
+            assert_token_project_access(user, target)
+        except HTTPException as exc:
+            # 与审批服务其余错误保持同一响应结构（code / message）
+            raise ForbiddenError(
+                str(exc.detail), code="APPROVAL_PROJECT_LOCKED"
+            ) from exc
+        bound = user.project_id
+        if (
+            bound is not None
+            and target is not None
+            and int(target) != int(bound)
+        ):
+            raise ForbiddenError(
+                "当前请求已绑定其他项目，不能处置该项目的审批单",
+                code="APPROVAL_PROJECT_LOCKED",
+            )
+
+    def _can_token_access(self, approval: ApprovalRequest, user: CurrentUser) -> bool:
+        """_assert_token_project_scope 的布尔版本，供列表 / 可见性判断使用（绝不抛异常）。"""
+        if not self._is_scoped_token(user):
+            return True
+        target = self._row_project_id(approval)
+        if not is_token_project_allowed(user, target):
+            return False
+        bound = user.project_id
+        return bound is None or target is None or int(target) == int(bound)
+
+    def _token_scope_condition(
+        self, user: CurrentUser
+    ) -> ColumnElement[bool] | None:
+        """审批列表的令牌项目过滤条件；登录态与超管全局令牌返回 ``None``（不过滤）。"""
+        if not self._is_scoped_token(user):
+            return None
+        bound = user.project_id
+        if bound is not None:
+            project_ids = [int(bound)] if is_token_project_allowed(user, bound) else []
+        elif user.allowed_project_ids is not None:
+            project_ids = sorted(int(item) for item in user.allowed_project_ids)
+        else:
+            # 存量未声明白名单的 USER 令牌：跟随本人全部有权项目
+            return None
+        if not project_ids:
+            return false()
+        return or_(
+            ApprovalRequest.target_project_id.in_(project_ids),
+            and_(
+                ApprovalRequest.target_project_id.is_(None),
+                ApprovalRequest.source_project_id.in_(project_ids),
+            ),
+        )
+
     async def _domain_permissions(
         self, db: AsyncSession, user: CurrentUser, domain_id: int | None
     ) -> frozenset[str]:
@@ -242,6 +335,8 @@ class ApprovalService:
             raise ForbiddenError(
                 "仅平台管理员可使用 break_glass 紧急审批", code="BREAK_GLASS_FORBIDDEN"
             )
+        # MCP-01：审批服务运行在 bypass 会话内，必须在此补上令牌的项目锁 / 白名单 / 请求级绑定校验
+        self._assert_token_project_scope(approval, user)
         is_self = (
             approval.requested_by_id is not None
             and int(approval.requested_by_id) == int(user.id)
@@ -380,6 +475,11 @@ class ApprovalService:
             drafts = await handler.prepare(
                 session, kind=kind, payload=payload, user=user, project=project
             )
+            # MCP-01：个人令牌提交审批时，源 / 目标项目都必须落在令牌的项目锁 / 白名单内
+            if self._is_scoped_token(user):
+                for draft in drafts:
+                    assert_token_project_access(user, draft.target_project_id)
+                    assert_token_project_access(user, draft.source_project_id)
             created: list[ApprovalRequest] = []
             for draft in drafts:
                 existing_id = None
@@ -487,6 +587,9 @@ class ApprovalService:
             return None
         project_ids: set[int] = set()
         domain_ids: set[int] = set()
+        # MCP-01：个人令牌只在其项目锁 / 白名单内、且与请求级绑定项目一致的范围内持有审批资格
+        scoped_token = self._is_scoped_token(user)
+        token_bound = user.project_id if scoped_token else None
         member_projects = (
             await db.execute(
                 select(ProjectMember.project_id).where(
@@ -538,6 +641,12 @@ class ApprovalService:
         perms_by_project: dict[int, frozenset[str]] = {}
         projects_by_id: dict[int, Project] = {}
         for project_id in project_ids:
+            # MCP-01：白名单外 / 非请求绑定项目不参与审批资格计算（等价于与令牌范围取交集）
+            if scoped_token and not (
+                is_token_project_allowed(user, int(project_id))
+                and (token_bound is None or int(project_id) == int(token_bound))
+            ):
+                continue
             project = await db.get(Project, int(project_id))
             if project is None or not project.is_active:
                 continue
@@ -565,6 +674,17 @@ class ApprovalService:
         env_projects = _projects_with("env:manage_shared")
         case_projects = _projects_with("case_flow:promote_approve")
         member_projects_manage = _projects_with("project:members:manage")
+        if scoped_token:
+            # 显式与令牌范围取交集，保证 incoming 列表绝不混入白名单外 / 非绑定项目的待办
+            token_scope = {
+                pid
+                for pid in perms_by_project
+                if is_token_project_allowed(user, pid)
+                and (token_bound is None or pid == int(token_bound))
+            }
+            env_projects &= token_scope
+            case_projects &= token_scope
+            member_projects_manage &= token_scope
         domain_members_manage = {
             did
             for did, perms in perms_by_domain.items()
@@ -734,6 +854,10 @@ class ApprovalService:
                         [ApprovalStatus.PENDING.value, ApprovalStatus.STALE.value]
                     ),
                 ]
+            # MCP-01：个人令牌只能看到令牌范围（项目锁 / 白名单 / 请求级绑定项目）内的审批单
+            token_scope_sql = self._token_scope_condition(user)
+            if token_scope_sql is not None:
+                conditions.append(token_scope_sql)
             if category:
                 conditions.append(ApprovalRequest.category == category)
             if kind:
@@ -930,6 +1054,9 @@ class ApprovalService:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id)
             if not await self._can_view(session, row, user):
+                if not self._can_token_access(row, user):
+                    # MCP-01：因令牌项目范围被拦截时给出精确错误码，而不是笼统的「无权查看」
+                    self._assert_token_project_scope(row, user)
                 raise ForbiddenError("无权查看该审批单")
             payload = await self._serialize(session, row, user, include_detail=True)
             if row.category == ApprovalCategory.CASE.value:
@@ -1028,6 +1155,9 @@ class ApprovalService:
     ) -> bool:
         if is_platform_admin(user):
             return True
+        # MCP-01：个人令牌（含申请人本人）只能在令牌范围内查看审批单
+        if not self._can_token_access(row, user):
+            return False
         if row.requested_by_id is not None and int(row.requested_by_id) == int(user.id):
             return True
         if row.reviewer_id is not None and int(row.reviewer_id) == int(user.id):
@@ -1157,6 +1287,8 @@ class ApprovalService:
             if row.category != ApprovalCategory.CASE.value:
                 raise ValidationError("仅用例流转审批单附带执行证据")
             if not await self._can_view(session, row, user):
+                if not self._can_token_access(row, user):
+                    self._assert_token_project_scope(row, user)
                 raise ForbiddenError("无权查看该审批单")
             # AUDIT-060：DEV 提单人只在源项目具备 case:read，审批人只在目标项目具备
             # case:read；按操作者实际可读的项目选择校验上下文，而不是固定目标项目。
@@ -1253,6 +1385,7 @@ class ApprovalService:
                         "approval_id": int(row.id),
                         "break_glass": bool(action.break_glass),
                         "result_resource_id": row.result_resource_id,
+                        **self._project_audit_detail(row, user),
                     },
                 )
                 await session.commit()
@@ -1279,6 +1412,7 @@ class ApprovalService:
                     "approval_id": int(row.id),
                     "break_glass": bool(action.break_glass),
                     "result_resource_id": row.result_resource_id,
+                    **self._project_audit_detail(row, user),
                 },
             )
             if action.break_glass:
@@ -1469,7 +1603,12 @@ class ApprovalService:
                 row,
                 user,
                 "approval.rejected",
-                detail={"kind": row.kind, "approval_id": int(row.id), "comment": comment},
+                detail={
+                    "kind": row.kind,
+                    "approval_id": int(row.id),
+                    "comment": comment,
+                    **self._project_audit_detail(row, user),
+                },
             )
             await session.commit()
             await session.refresh(row)
@@ -1506,7 +1645,12 @@ class ApprovalService:
                 row,
                 user,
                 "approval.changes_requested",
-                detail={"kind": row.kind, "approval_id": int(row.id), "comment": comment},
+                detail={
+                    "kind": row.kind,
+                    "approval_id": int(row.id),
+                    "comment": comment,
+                    **self._project_audit_detail(row, user),
+                },
             )
             await session.commit()
             await session.refresh(row)
@@ -1525,6 +1669,7 @@ class ApprovalService:
             row = await self._load(session, approval_id, for_update=True)
             if row.status not in APPROVAL_WITHDRAWABLE_STATUSES:
                 raise ConflictError("当前状态不允许撤回")
+            self._assert_token_project_scope(row, user)
             if (
                 row.requested_by_id is None
                 or int(row.requested_by_id) != int(user.id)
@@ -1678,6 +1823,7 @@ class ApprovalService:
             row = await self._load(session, approval_id, for_update=True)
             if row.status not in APPROVAL_RESUBMITTABLE_STATUSES:
                 raise ConflictError("仅退回修改或 STALE 的审批单可以重新提交")
+            self._assert_token_project_scope(row, user)
             if (
                 row.requested_by_id is None
                 or int(row.requested_by_id) != int(user.id)

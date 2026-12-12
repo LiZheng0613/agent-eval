@@ -1801,3 +1801,91 @@ async def test_notification_rest_api_personal_center_flow(monkeypatch) -> None:
                 )
                 await db.commit()
         await _cleanup([uid], [])
+
+
+async def test_notification_inbox_page_pagination() -> None:
+    """收件箱按页码分页：total 稳定、页间不重叠、since_id 增量语义保持升序。"""
+    from agent_eval.main import app
+
+    async with open_bypass_session() as db:
+        await sync_auth_seed(db)
+        user = await _make_user(db)
+        project = await _project(db)
+        event_ids: list[int] = []
+        for index in range(5):
+            event = NotificationEvent(
+                event_uid=f"evt_{uuid.uuid4().hex}",
+                event_type="task.completed",
+                category="TASK",
+                level="info",
+                project_id=project.id,
+                title=f"分页通知 {index}",
+                message="分页测试",
+                resource_type="batch_task",
+                resource_id=str(index),
+                dispatch_status="DISPATCHED",
+            )
+            db.add(event)
+            await db.flush()
+            db.add(
+                NotificationDelivery(
+                    event_id=event.id,
+                    user_id=user.id,
+                    delivery_kind="INBOX",
+                    status="SENT",
+                )
+            )
+            event_ids.append(event.id)
+        await db.commit()
+        uid, username = user.id, user.username
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test/api/v1"
+            ) as client:
+                login = await client.post(
+                    "/auth/login", json={"username": username, "password": PASSWORD}
+                )
+                assert login.status_code == 200, login.text
+                headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+                first = await client.get(
+                    "/notifications", headers=headers, params={"page": 1, "page_size": 2}
+                )
+                assert first.status_code == 200, first.text
+                body = first.json()
+                assert body["total"] == 5
+                assert body["page"] == 1
+                assert body["page_size"] == 2
+                first_ids = [item["id"] for item in body["items"]]
+                assert len(first_ids) == 2
+
+                second = await client.get(
+                    "/notifications", headers=headers, params={"page": 2, "page_size": 2}
+                )
+                assert second.status_code == 200, second.text
+                second_ids = [item["id"] for item in second.json()["items"]]
+                assert len(second_ids) == 2
+                assert set(first_ids).isdisjoint(second_ids)
+
+                third = await client.get(
+                    "/notifications", headers=headers, params={"page": 3, "page_size": 2}
+                )
+                assert third.status_code == 200, third.text
+                assert len(third.json()["items"]) == 1
+
+                # since_id 仍为增量补推：忽略 page，按 id 升序返回未读。
+                incremental = await client.get(
+                    "/notifications",
+                    headers=headers,
+                    params={"since_id": 0, "page": 2, "limit": 3},
+                )
+                assert incremental.status_code == 200, incremental.text
+                incremental_body = incremental.json()
+                assert incremental_body["page"] == 1
+                assert incremental_body["page_size"] == 3
+                incremental_ids = [item["id"] for item in incremental_body["items"]]
+                assert incremental_ids == sorted(incremental_ids)
+    finally:
+        await _cleanup([uid], event_ids)

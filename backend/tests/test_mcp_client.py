@@ -142,3 +142,55 @@ async def test_download_ticket_forwards_bound_project_header():
         await client.aclose()
     assert ticket == {"ticket": "ticket-abc", "expires_in": 60}
     assert state["ticket_project_header"] == "42"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_project_overrides_do_not_bleed():
+    """T09（MCP-02）：并发携带不同 project_id 的调用各自拼装自己的 X-Project-Id，互不串号；
+    连接已绑定项目时，请求头拼装处（第二道闸门）拒绝参数切换，且不污染外层上下文。"""
+    import asyncio
+
+    from agent_eval.core.context import (
+        mcp_connection_project_var,
+        mcp_project_override_var,
+        mcp_token_scope_type_var,
+        mcp_token_var,
+    )
+
+    cases_url = f"{settings.api_prefix}/cases"
+    client = InternalBackendClient(build_fake_app({"logins": 0, "valid_token": None, "flaky": False}))
+
+    async def header_for(project_id: int) -> str:
+        # 每个 asyncio Task 持有独立的 ContextVar 副本，模拟一次并发的工具调用
+        mcp_token_var.set("ae_pat_concurrent")
+        mcp_token_scope_type_var.set("USER")
+        mcp_connection_project_var.set(None)
+        mcp_project_id_var.set(None)
+        mcp_project_override_var.set(project_id)
+        headers, _pat, _jwt = await client._auth_headers(cases_url)
+        return headers["X-Project-Id"]
+
+    try:
+        assert await asyncio.gather(*(header_for(pid) for pid in (11, 22, 33, 44))) == [
+            "11",
+            "22",
+            "33",
+            "44",
+        ]
+
+        async def locked_switch_code() -> str:
+            mcp_token_var.set("ae_pat_concurrent")
+            mcp_token_scope_type_var.set("USER")
+            mcp_connection_project_var.set(11)
+            mcp_project_id_var.set(11)
+            mcp_project_override_var.set(22)
+            with pytest.raises(BackendError) as excinfo:
+                await client._auth_headers(cases_url)
+            return str(excinfo.value.code)
+
+        assert await asyncio.ensure_future(locked_switch_code()) == "MCP_PROJECT_LOCKED"
+        # 子任务内的设置不会泄漏到外层上下文
+        assert mcp_project_override_var.get() is None
+        assert mcp_connection_project_var.get() is None
+    finally:
+        await client.aclose()

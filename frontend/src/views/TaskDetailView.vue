@@ -59,11 +59,8 @@ const confirm = useConfirm()
 
 const rootId = computed(() => Number(route.params.id))
 const detailTab = ref<'monitor' | 'processing'>(route.query.tab === 'processing' ? 'processing' : 'monitor')
-const processingCount = computed(() => {
-  const current = task.value
-  if (!current) return 0
-  return (current.fail_count || 0) + (current.error_count || 0) + (current.max_turns_count || 0)
-})
+// 页面级「刷新」同时驱动任务视图重拉分诊数据。
+const processingRefreshKey = ref(0)
 
 function switchDetailTab(next: 'monitor' | 'processing'): void {
   if (next === 'processing' && !task.value) return
@@ -227,6 +224,8 @@ function planTypeLabel(type: BatchTask['schedule_type']): string {
 }
 
 function reportError(exc: unknown): void {
+  // 主动取消 / 被新请求打断不是业务错误，静默忽略。
+  if (isAbortError(exc)) return
   toast.error(errorMessage(exc))
 }
 
@@ -435,25 +434,31 @@ async function loadRuns(preferLatest = false): Promise<boolean> {
 
 async function loadTaskDetail(id: number, prefetched?: BatchTask): Promise<void> {
   const run = detailLatest.begin()
-  const [detail, taskMetrics, executionPageData, candidates] = await Promise.all([
-    // loadRoot 已为普通任务取过详情时直接复用，避免同一 id 请求两次。
-    prefetched ?? api.tasks.get(id, run.signal),
-    api.tasks.metrics(id),
-    api.tasks.executions(id, executionQuery()),
-    // 可重试候选仅用于批量勾选；老版本后端没有该接口时不阻塞详情加载。
-    api.tasks.retryCandidates(id).catch(() => null),
-  ])
-  if (!run.isLatest()) return
-  task.value = detail
-  metrics.value = taskMetrics
-  executions.value = executionPageData.items
-  executionTotal.value = executionPageData.total
-  retryCandidates.value = candidates
-  if (!run.isLatest()) return
-  lastExecutionLoadAt = Date.now()
-  patchRun(detail)
-  syncLive(detail)
-  void scrollToFocusedExecution()
+  try {
+    const [detail, taskMetrics, executionPageData, candidates] = await Promise.all([
+      // loadRoot 已为普通任务取过详情时直接复用，避免同一 id 请求两次。
+      prefetched ?? api.tasks.get(id, run.signal),
+      api.tasks.metrics(id),
+      api.tasks.executions(id, executionQuery()),
+      // 可重试候选仅用于批量勾选；老版本后端没有该接口时不阻塞详情加载。
+      api.tasks.retryCandidates(id).catch(() => null),
+    ])
+    if (!run.isLatest()) return
+    task.value = detail
+    metrics.value = taskMetrics
+    executions.value = executionPageData.items
+    executionTotal.value = executionPageData.total
+    retryCandidates.value = candidates
+    if (!run.isLatest()) return
+    lastExecutionLoadAt = Date.now()
+    patchRun(detail)
+    syncLive(detail)
+    void scrollToFocusedExecution()
+  } catch (exc) {
+    // 被更新的请求打断属于正常竞态，不弹错误；其余异常继续交给调用方处理。
+    if (isAbortError(exc) || !run.isLatest()) return
+    throw exc
+  }
 }
 
 async function loadRoot(): Promise<void> {
@@ -988,6 +993,7 @@ async function refresh(): Promise<void> {
       if (selectedRunId.value && selectedRunId.value === prevSelected) {
         await loadTaskDetail(selectedRunId.value).catch(reportError)
       }
+      processingRefreshKey.value += 1
       toast.success('刷新成功')
     }
     return
@@ -995,6 +1001,7 @@ async function refresh(): Promise<void> {
   if (!task.value) return
   try {
     await loadTaskDetail(task.value.id)
+    processingRefreshKey.value += 1
     toast.success('刷新成功')
   } catch (exc) {
     reportError(exc)
@@ -1490,7 +1497,6 @@ onBeforeUnmount(() => {
         @click="switchDetailTab('processing')"
       >
         任务视图
-        <span v-if="processingCount" class="tag border-indigo-200 bg-indigo-50 text-indigo-700">{{ processingCount }}</span>
       </button>
     </nav>
 
@@ -1850,7 +1856,11 @@ onBeforeUnmount(() => {
       />
     </template>
 
-    <TaskProcessingView v-else-if="detailTab === 'processing' && task" :task="task" />
+    <TaskProcessingView
+      v-else-if="detailTab === 'processing' && task"
+      :task="task"
+      :refresh-key="processingRefreshKey"
+    />
     <div v-else-if="detailTab === 'processing'" class="card">
       <EmptyState
         title="请选择一次执行"

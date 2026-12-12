@@ -24,10 +24,12 @@ from agent_eval.core.context import (
     mcp_actor_id_var,
     mcp_project_code_override_var,
     mcp_project_id_var,
+    mcp_token_id_var,
     mcp_token_var,
 )
 from agent_eval.core.control_store import control_store
 from agent_eval.mcp.client import BackendError
+from agent_eval.mcp.project_echo import project_echo, project_prefix
 from agent_eval.mcp.schemas import McpToolResult
 
 #: 确认 token 有效期（秒）
@@ -42,9 +44,15 @@ def _canonical(value: Any) -> str:
 
 
 def _actor_identity() -> str:
-    """当前操作者标识：PAT 所属用户优先，其次令牌本身（开发兼容模式），最后匿名。"""
+    """当前操作者标识：PAT 所属用户 + 令牌 ID 优先，其次令牌本身（开发兼容模式），最后匿名。
+
+    MCP-06：同一用户的两枚令牌不可互用确认票据，因此身份中必须带上 ``token_id``。
+    """
     actor_id = mcp_actor_id_var.get()
     if actor_id is not None:
+        token_id = mcp_token_id_var.get()
+        if token_id is not None:
+            return f"user:{int(actor_id)}:token:{int(token_id)}"
         return f"user:{int(actor_id)}"
     token = mcp_token_var.get()
     if token:
@@ -84,7 +92,11 @@ async def issue_confirm_token(
     hints: list[str] | None = None,
     web_url: str | None = None,
 ) -> McpToolResult:
-    """签发一次性确认 token 并返回「需要二次确认」结果（绝不执行破坏性操作）。"""
+    """签发一次性确认 token 并返回「需要二次确认」结果（绝不执行破坏性操作）。
+
+    MCP-06：返回值的 ``summary`` 以 ``[项目: 名称 (code)]`` 前缀显式标注目标项目，
+    ``data.target_project`` 回显本次调用的生效项目，便于用户在确认前核对「改的是哪个项目」。
+    """
     token = secrets.token_urlsafe(24)
     fingerprint = confirm_fingerprint(tool_name=tool_name, action=action, params=params)
     await control_store.set_transient(
@@ -93,14 +105,17 @@ async def issue_confirm_token(
         json.dumps({"fingerprint": fingerprint}, ensure_ascii=False),
         CONFIRM_TTL_SECONDS,
     )
+    target_project = await project_echo()
     return McpToolResult(
         ok=True,
-        summary=f"{summary}：需要二次确认，本次未执行任何破坏性操作",
+        summary=f"{project_prefix(target_project)}{summary}：需要二次确认，本次未执行任何破坏性操作",
+        project=target_project,
         data={
             "confirm_required": True,
             "confirm_token": token,
             "expires_in": CONFIRM_TTL_SECONDS,
             "preview": _preview_summary(preview),
+            "target_project": target_project,
             "confirm_with": {
                 "confirm_token": token,
                 "note": f"请在 {CONFIRM_TTL_SECONDS} 秒内携带相同参数与 confirm_token 重新调用；参数变化需重新预览",

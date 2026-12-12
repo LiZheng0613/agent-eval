@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from agent_eval.api.v1.router import api_router
 from agent_eval.core.asset_scope import invalidate_current_l2_cache
-from agent_eval.core.audit import audit_mutation_middleware
+from agent_eval.core.audit import audit_mutation_middleware, strip_channel_header
 from agent_eval.core.cache import read_cache
 from agent_eval.core.config import settings
 from agent_eval.core.context import (
@@ -315,6 +315,17 @@ async def request_id_middleware(request: Request, call_next):
                 elapsed,
             )
         return response
+
+
+@app.middleware("http")
+async def strip_internal_headers_middleware(request: Request, call_next):
+    """MCP-07：无条件剥离外部请求携带的内部调用通道头。
+
+    审计中的调用通道（mcp / rest）只信任服务端进程内设置的 ContextVar；
+    该请求头在此被剥离，外部客户端无法把自己伪装成 MCP 调用。
+    """
+    strip_channel_header(request)
+    return await call_next(request)
 
 
 @app.exception_handler(AppError)

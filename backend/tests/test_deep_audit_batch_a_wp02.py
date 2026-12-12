@@ -323,7 +323,7 @@ async def test_audit008_project_pat_lock_applies_to_path_project_endpoints() -> 
             resp = await client.post(
                 "/auth/tokens",
                 headers=user_h,
-                json={"name": "locked-a", "scopes": ["project:read"], "scope_type": "PROJECT", "project_id": dev_id},
+                json={"name": "locked-a", "scopes": ["project:read"], "scope_type": "PROJECT", "project_id": dev_id, "expires_in_days": 30},
             )
             assert resp.status_code == 201, resp.text
             pat = {"Authorization": f"Bearer {resp.json()['token']}"}

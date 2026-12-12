@@ -2910,6 +2910,9 @@ export interface NotificationInboxResponse {
   items: NotificationDeliveryItem[]
   unread_count: number
   since_id: number | null
+  total: number
+  page: number
+  page_size: number
 }
 
 export interface NotificationPreference {

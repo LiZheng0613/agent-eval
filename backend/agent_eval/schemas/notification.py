@@ -52,6 +52,10 @@ class NotificationInboxOut(BaseModel):
     items: list[NotificationDeliveryOut]
     unread_count: int
     since_id: int | None = None
+    # 页码分页（since_id 增量补推模式下列表按 id 升序，page 固定为 1）。
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
 
 
 class QuietHoursConfig(BaseModel):

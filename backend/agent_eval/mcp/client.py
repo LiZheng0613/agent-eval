@@ -9,10 +9,13 @@
 * 统一把后端错误归一为 :class:`BackendError`，由工具层包装成
   ``ok=False`` 的结构化结果，绝不把 traceback / SQL 暴露给模型。
 
-TODO(security) — 当前按「个人自用、全能力开放、无 MCP 侧鉴权」模式实现，
-仅适用于个人内网 / 受控网络环境。禁止把无鉴权的 ``/mcp`` 暴露到公网；
-若未来扩展为团队共享或公网访问，需补齐 HTTPS、MCP OAuth 2.1
-(RFC 9728 + RFC 8707) / 最小权限 PAT、按角色裁剪 ``tools/list`` 与独立限流。
+鉴权：工具调用统一透传调用方的用户绑定令牌（``ae_pat_`` / ``ae_adm_``），
+项目上下文由连接头与 ``project_scope`` 共同决定；``MCP_USERNAME`` / ``MCP_PASSWORD``
+登录缓存仅在未携带令牌的本地开发兼容模式（``MCP_ALLOW_DEV_BYPASS``）下使用，
+生产环境启动时会拒绝该模式。
+
+调用通道：由本客户端发起的请求会在审计中标记为 ``mcp``（进程内 ContextVar），
+用于区分 Web 人工操作与 Agent 操作。
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ import httpx
 
 from agent_eval.core.config import settings
 from agent_eval.core.context import (
+    mcp_connection_project_var,
+    mcp_internal_channel_var,
     mcp_project_code_override_var,
     mcp_project_id_var,
     mcp_project_override_var,
@@ -97,7 +102,11 @@ class BackendError(Exception):
             hint = "内部账号登录已失效，请检查 MCP_USERNAME / MCP_PASSWORD 配置"
         elif response.status_code == 404:
             code = "NOT_FOUND"
-            hint = "请确认资源 ID 是否存在或已被删除"
+            # MCP-15：资源可能属于其他项目而被项目隔离隐藏；不得诱导 Agent 改用其他项目重试
+            hint = (
+                "请确认资源 ID 是否存在、已被删除，或不属于当前绑定的项目；"
+                "跨项目访问会被拒绝，请勿尝试切换到其他项目重试"
+            )
         elif response.status_code in (409, 422):
             hint = "请检查入参约束或当前资源状态是否允许该操作"
         return cls(response.status_code, code, message, hint)
@@ -246,6 +255,11 @@ class InternalBackendClient:
         override_id = mcp_project_override_var.get()
         override_code = mcp_project_code_override_var.get()
         project_id = mcp_project_id_var.get()
+        # MCP-02：PROJECT / USER 令牌只要连接头已绑定项目，就在请求头拼装处再次禁止参数切换
+        # （与 tools.project_scope 构成双重闸门）。连接绑定项目取自整个请求期间不变的
+        # mcp_connection_project_var；mcp_project_id_var 在单次调用内会被改写为显式指定的项目。
+        connection_bound = mcp_connection_project_var.get()
+        connection_locked = scope_type in ("PROJECT", "USER") and connection_bound is not None
         if override_id is not None:
             if scope_type == "PROJECT" and int(override_id) != int(project_id or -1):
                 raise BackendError(
@@ -253,7 +267,19 @@ class InternalBackendClient:
                     "MCP_PROJECT_LOCKED",
                     "PROJECT 级令牌已锁定绑定项目，禁止通过 project_id 切换项目",
                 )
+            if connection_locked and int(override_id) != int(connection_bound):
+                raise BackendError(
+                    403,
+                    "MCP_PROJECT_LOCKED",
+                    "当前连接已绑定项目，禁止通过 project_id 切换项目",
+                )
             project_id = int(override_id)
+        if connection_locked and override_code:
+            raise BackendError(
+                403,
+                "MCP_PROJECT_LOCKED",
+                "当前连接已绑定项目，禁止通过 project_code 切换项目",
+            )
         if pat:
             is_global = pat.startswith("ae_adm_")
             # 使用补全过 api_prefix 的完整 url 匹配，避免永久失效的黑名单 Bug。
@@ -294,6 +320,34 @@ class InternalBackendClient:
         return headers, None, token
 
     async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        files: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        authenticated: bool = True,
+        retry_on_401: bool = True,
+    ) -> httpx.Response:
+        # MCP-07：标记本次 REST 请求来自进程内 MCP 客户端，供审计区分调用通道
+        channel_token = mcp_internal_channel_var.set("mcp")
+        try:
+            return await self._request_inner(
+                method,
+                path,
+                params=params,
+                json_body=json_body,
+                files=files,
+                timeout=timeout,
+                authenticated=authenticated,
+                retry_on_401=retry_on_401,
+            )
+        finally:
+            mcp_internal_channel_var.reset(channel_token)
+
+    async def _request_inner(
         self,
         method: str,
         path: str,
@@ -399,6 +453,27 @@ class InternalBackendClient:
         } or None
         headers, pat, token = await self._auth_headers(url)
         attempts = 0
+        # MCP-07：流式导出同样标记为 MCP 调用通道
+        channel_token = mcp_internal_channel_var.set("mcp")
+        try:
+            return await self._stream_text(
+                method, url, clean_params, headers, pat, token, attempts, limit, timeout
+            )
+        finally:
+            mcp_internal_channel_var.reset(channel_token)
+
+    async def _stream_text(
+        self,
+        method: str,
+        url: str,
+        clean_params: dict[str, Any] | None,
+        headers: dict[str, str],
+        pat: str | None,
+        token: str,
+        attempts: int,
+        limit: int,
+        timeout: float | None,
+    ) -> str:
         while True:
             attempts += 1
             truncated = False

@@ -155,7 +155,25 @@ const {
   pageSizeOptions: PAGE_SIZE_OPTIONS,
 })
 
-const tokenForm = reactive({ name: '', tier: 'viewer', scopes: ['project:read'] })
+/** 有效期输入框原文：清空时为 ""，提交前统一解析为整数，避免把空字符串提交给后端触发 422 */
+const TOKEN_EXPIRY_MIN_DAYS = 1
+const TOKEN_EXPIRY_MAX_DAYS = 365
+const TOKEN_EXPIRY_DEFAULT_DAYS = '30'
+const tokenForm = reactive({
+  name: '',
+  tier: 'viewer',
+  scopes: ['project:read'],
+  expiresDays: TOKEN_EXPIRY_DEFAULT_DAYS,
+})
+
+/** 解析有效期（天）；非法或超出范围返回 null */
+const tokenExpiresDays = computed<number | null>(() => {
+  const raw = String(tokenForm.expiresDays ?? '').trim()
+  if (!raw) return null
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return null
+  return Math.floor(value)
+})
 const configForm = reactive({
   max_concurrency: 5,
   trace_retention_days: 14,
@@ -172,10 +190,13 @@ const TIER_OPTIONS = [
   { value: 'runner', label: '运行与调试' },
   { value: 'maintainer', label: '维护管理' },
 ]
+/** 手动勾选导致权限与任何档位都不一致时的占位档位（仅展示，不可主动选择） */
+const CUSTOM_TIER = 'custom'
 const TIER_HINTS: Record<string, string> = {
   viewer: '可读取项目、用例、任务、执行记录与统计，不可写入。',
   runner: '在只读基础上可创建用例、启动任务、重试执行并提交发布申请。',
   maintainer: '在运行权限基础上可审核用例、回滚资产与维护共享配置。',
+  [CUSTOM_TIER]: '已手动调整权限范围，签发时以下方实际勾选的权限为准。',
 }
 const SCOPES = MAINTAINER_SCOPES
 // 平台 / 域治理 / 项目管理特权永远不能写入个人令牌（与后端 PAT_FORBIDDEN_PERMISSIONS 一致）
@@ -184,9 +205,39 @@ function applyTier(): void {
   tokenForm.scopes = [...(TIER_SCOPES[tokenForm.tier] ?? READ_SCOPES)]
 }
 
+/** 进入页面时让细粒度权限与默认档位保持一致，避免「档位显示只读、实际只勾选一项」 */
+applyTier()
+
+function sameScopes(left: string[], right: string[]): boolean {
+  const a = [...left].sort()
+  const b = [...right].sort()
+  return a.length === b.length && a.every((code, index) => code === b[index])
+}
+
+/** 手动勾选后反向同步档位：与某个档位完全一致则显示该档位，否则显示「自定义」 */
+function syncTierWithScopes(): void {
+  const matched = TIER_OPTIONS.find((tier) => sameScopes(tokenForm.scopes, TIER_SCOPES[tier.value] ?? []))
+  tokenForm.tier = matched ? matched.value : CUSTOM_TIER
+}
+
 function toggleScope(code: string): void {
   tokenForm.scopes = tokenForm.scopes.includes(code) ? tokenForm.scopes.filter((item) => item !== code) : [...tokenForm.scopes, code]
+  syncTierWithScopes()
 }
+
+function selectAllTokenScopes(): void {
+  tokenForm.scopes = [...SCOPES]
+  syncTierWithScopes()
+}
+
+function clearTokenScopes(): void {
+  tokenForm.scopes = []
+  syncTierWithScopes()
+}
+
+/** 密钥明文读取权限：选中时在细粒度权限区域给出风险提示（令牌持有人可读取环境密码 / 模型 Key 明文） */
+const SECRET_READ_SCOPES = ['environment:secret_read', 'model:secret_read']
+const tokenHasSecretRead = computed(() => tokenForm.scopes.some((code) => SECRET_READ_SCOPES.includes(code)))
 
 const project = computed(() => workspace.currentProject)
 const canManage = computed(() => workspace.can('project:manage'))
@@ -428,12 +479,23 @@ async function createToken(): Promise<void> {
     toast.error('请至少选择一项令牌权限（禁止空 scopes）')
     return
   }
+  const expiresDays = tokenExpiresDays.value
+  if (expiresDays === null || expiresDays < TOKEN_EXPIRY_MIN_DAYS || expiresDays > TOKEN_EXPIRY_MAX_DAYS) {
+    toast.error(`请填写 ${TOKEN_EXPIRY_MIN_DAYS}–${TOKEN_EXPIRY_MAX_DAYS} 天的有效期`)
+    return
+  }
   creatingToken.value = true
   try {
-    const result = await workspaceApi.createToken(project.value.id, { name: tokenForm.name.trim(), scopes: [...tokenForm.scopes] })
+    // 所有项目令牌都必须设置有效期（后端强制校验），默认 30 天
+    const result = await workspaceApi.createToken(project.value.id, {
+      name: tokenForm.name.trim(),
+      scopes: [...tokenForm.scopes],
+      expires_in_days: expiresDays,
+    })
     issuedToken.value = String((result as { token?: string }).token ?? '')
     tokenForm.name = ''
     tokenForm.tier = 'viewer'
+    tokenForm.expiresDays = TOKEN_EXPIRY_DEFAULT_DAYS
     applyTier()
     await load()
     toast.success('令牌已签发，可在「个人中心 → MCP 令牌」再次查看并复制')
@@ -992,7 +1054,7 @@ onMounted(load)
       <div class="border-b border-line-soft bg-canvas/40 px-5 py-4">
         <div v-if="canTokensSelf" class="space-y-3">
           <p class="text-xs font-semibold text-ink">签发新令牌</p>
-          <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_180px_auto] md:items-end">
+          <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_170px_120px_auto] md:items-end">
             <label class="block min-w-0 text-xs font-medium text-slate-600">
               令牌名称
               <input v-model="tokenForm.name" class="input mt-1" placeholder="如 ci-pipeline" />
@@ -1001,8 +1063,21 @@ onMounted(load)
               权限档位
               <select v-model="tokenForm.tier" class="input mt-1" @change="applyTier">
                 <SelectButton />
+                <option v-if="tokenForm.tier === CUSTOM_TIER" :value="CUSTOM_TIER">自定义（已手动调整）</option>
                 <option v-for="tier in TIER_OPTIONS" :key="tier.value" :value="tier.value">{{ tier.label }}</option>
               </select>
+            </label>
+            <label class="block text-xs font-medium text-slate-600">
+              有效期（天）<span class="text-rose-500">*</span>
+              <input
+                v-model="tokenForm.expiresDays"
+                type="number"
+                :min="TOKEN_EXPIRY_MIN_DAYS"
+                :max="TOKEN_EXPIRY_MAX_DAYS"
+                class="input mt-1"
+                placeholder="30"
+                aria-label="令牌有效期（天）"
+              />
             </label>
             <button
               type="button"
@@ -1013,13 +1088,29 @@ onMounted(load)
               {{ creatingToken ? '签发中…' : '签发令牌' }}
             </button>
           </div>
-          <p class="text-[11px] leading-relaxed text-slate-500">{{ TIER_HINTS[tokenForm.tier] }}</p>
+          <p class="text-[11px] leading-relaxed text-slate-500">
+            {{ TIER_HINTS[tokenForm.tier] }} 所有项目令牌都必须设置 {{ TOKEN_EXPIRY_MIN_DAYS }}–{{ TOKEN_EXPIRY_MAX_DAYS }} 天有效期，默认 30 天。
+          </p>
           <details class="group rounded-xl border border-line-soft bg-white">
             <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-xs text-slate-600 [&::-webkit-details-marker]:hidden">
               <span class="flex items-center gap-2">细粒度权限 <span class="tag">已选 {{ tokenForm.scopes.length }} 项</span></span>
-              <svg class="h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 group-open:rotate-180 motion-reduce:transition-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m6 9 6 6 6-6" />
-              </svg>
+              <span class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 transition hover:bg-canvas/60 hover:text-brand-deep"
+                  :aria-label="`全选全部 ${SCOPES.length} 项权限`"
+                  @click.stop.prevent="selectAllTokenScopes"
+                >全选</button>
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 transition hover:bg-canvas/60 hover:text-rose-600"
+                  aria-label="清空已选权限"
+                  @click.stop.prevent="clearTokenScopes"
+                >清空</button>
+                <svg class="h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 group-open:rotate-180 motion-reduce:transition-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </span>
             </summary>
             <div class="grid max-h-64 grid-cols-1 gap-x-4 gap-y-1.5 overflow-y-auto border-t border-line-soft px-3.5 py-3 sm:grid-cols-2 xl:grid-cols-3">
               <label v-for="code in SCOPES" :key="code" class="flex min-w-0 items-center gap-2 text-xs text-slate-600">
@@ -1027,6 +1118,9 @@ onMounted(load)
                 <span class="break-all font-mono text-[11px] leading-5">{{ code }}</span>
               </label>
             </div>
+            <p v-if="tokenHasSecretRead" class="border-t border-amber-200 bg-amber-50 px-3.5 py-2 text-[11px] leading-relaxed text-amber-800" role="status">
+              已选中密钥明文读取权限（{{ SECRET_READ_SCOPES.join(' / ') }}）：持有该令牌的调用方可以读取环境密码与模型 API Key 明文，请确认是否确实需要。
+            </p>
           </details>
         </div>
 

@@ -76,9 +76,12 @@ class TokenCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     scopes: list[str] = Field(min_length=1)
     scope_type: str = Field(default="PROJECT", pattern="^(PROJECT|USER|GLOBAL)$")
-    project_id: int | None = None
-    allowed_project_ids: list[int] | None = None
-    expires_in_days: float | None = Field(default=None, gt=0, le=365)
+    project_id: int | None = Field(default=None, description="PROJECT 令牌绑定的项目")
+    allowed_project_ids: list[int] | None = Field(
+        default=None,
+        description="USER 令牌的项目白名单；新签发时必填且至少包含 1 个项目",
+    )
+    expires_in_days: float | None = Field(default=None, gt=0, le=365, description="有效期（天）；PROJECT / USER 令牌必填")
 
 
 class RegisterResponse(BaseModel):

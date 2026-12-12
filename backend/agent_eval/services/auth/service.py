@@ -1478,6 +1478,16 @@ async def change_password(
     user.password_hash = await hash_password_async(new_password)
     user.must_change_password = False
     user.token_version += 1
+    # MCP-16：与 reset_password 同口径——用户自行改密（常见于怀疑凭据泄露）时，必须在
+    # 同一事务内吊销该账号全部未吊销的 PAT / MCP 令牌。令牌校验不依赖 token_version，
+    # 仅递增 token_version 只会让登录会话失效，已签发的 ae_pat_ 令牌仍可继续调用 /mcp 与 REST。
+    revoked_tokens = (
+        await db.execute(
+            update(SysApiToken)
+            .where(SysApiToken.user_id == user.id, SysApiToken.revoked_at.is_(None))
+            .values(revoked_at=now())
+        )
+    ).rowcount
     add_audit(
         db,
         actor=actor,
@@ -1485,6 +1495,7 @@ async def change_password(
         action="auth.change_password",
         resource="auth",
         resource_id=user.id,
+        detail={"revoked_tokens": int(revoked_tokens or 0)},
         ip=ip,
         user_agent=user_agent,
         method="POST",

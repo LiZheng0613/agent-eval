@@ -26,11 +26,15 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 
 | 令牌类型 | 前缀 | 适用场景 | 项目切换能力 |
 | :--- | :--- | :--- | :--- |
-| **单团队令牌 (`PROJECT`)** | `ae_pat_` | CI 流水线、单团队专属 Agent | 锁定创建时选定的 `project_id`，切换团队会被拒绝 |
-| **个人多团队令牌 (`USER`)** | `ae_pat_` | 个人开发/测试助手、手机端消息管家（**推荐**） | 可通过参数 `project_id` / `project_code` 动态切换有权限的团队 |
+| **单团队令牌 (`PROJECT`)** | `ae_pat_` | CI 流水线、单团队专属 Agent（**默认推荐**） | 锁定创建时选定的 `project_id`；连接头自带 `X-Project-Id`，任何跨项目请求头或工具参数都会被拒绝 |
+| **个人多团队令牌 (`USER`)** | `ae_pat_` | 确实需要跨项目巡检的个人助手 | 必须声明项目白名单 `allowed_project_ids`。连接头带 `X-Project-Id` 时锁定该项目；不带时每次调用项目级工具都必须显式传入白名单内的 `project_id` / `project_code` |
 | **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨平台与管理面 |
 
-3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天）与 **`scopes` 权限范围**：弹窗会从后端权限目录按模块列出 **当前令牌类型 / 项目下可授予的权限**，直接勾选即可；也支持分组“全选本组”与按名称 / 权限码搜索。仅在确有需要时展开 **「高级：手动补充权限码」** 自由输入（逗号或空格分隔，支持 `case:*` 通配符，越权或越界通配符会即时标红并禁止提交）。
+> **防误操作建议**：把 MCP 交给「负责某个项目」的 Agent 时，请优先使用 `PROJECT` 单项目令牌。个人令牌的有效期与 `USER` 令牌的项目白名单为必填项；修改密码会自动吊销名下全部令牌。
+
+> 除个人中心外，也可以在 **团队设置 → 「令牌」页签** 签发锁定当前团队的 `PROJECT` 令牌（按只读 / 运行与调试 / 维护管理三档权限快速勾选），同样必须填写 1–365 天有效期；签发结果可在个人中心「MCP 令牌」列表中再次查看并复制。
+
+3. 填写名称（如 `opencode-local`）、有效期（`1–365` 天，**必填**）与 **`scopes` 权限范围**：弹窗默认只勾选基础只读权限，按需再展开写权限；权限目录按模块列出 **当前令牌类型 / 项目下可授予的权限**，直接勾选即可；也支持分组“全选本组”与按名称 / 权限码搜索。仅在确有需要时展开 **「高级：手动补充权限码」** 自由输入（逗号或空格分隔，支持 `case:*` 通配符，越权或越界通配符会即时标红并禁止提交）。选择 `USER` 类型时必须至少勾选一个项目。
 
 > 签发后可直接点击 **「一键复制 `mcpServers` JSON」**；也可随时在「我的 MCP 令牌」列表点击 **「查看」** 再次查看完整令牌并复制（仅令牌持有人本人可见，查看行为写入审计日志）。怀疑泄露时请立即吊销。
 
@@ -64,14 +68,15 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
       "url": "https://<你的平台地址>/mcp",
       "enabled": true,
       "headers": {
-        "Authorization": "Bearer ae_pat_替换为你的令牌"
+        "Authorization": "Bearer ae_pat_替换为你的令牌",
+        "X-Project-Id": "替换为项目 ID（单项目令牌由弹窗自动生成）"
       }
     }
   }
 }
 ```
 
-> 本地开发若服务端显式开启 `MCP_ALLOW_DEV_BYPASS=true`（仅限非生产环境），可省略 `headers`。
+> 推荐使用 `PROJECT` 单项目令牌：复制出的配置自带 `X-Project-Id`，服务端会把连接锁定到该项目。本地开发若服务端显式开启 `MCP_ALLOW_DEV_BYPASS=true`（仅限非生产环境），可省略 `headers`。
 
 ### 2.2 Claude Desktop / Cursor / 通用 `mcpServers` 客户端
 
@@ -84,12 +89,15 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
       "url": "https://<你的平台地址>/mcp",
       "type": "http",
       "headers": {
-        "Authorization": "Bearer ae_pat_替换为你的令牌"
+        "Authorization": "Bearer ae_pat_替换为你的令牌",
+        "X-Project-Id": "替换为项目 ID（单项目令牌由弹窗自动生成）"
       }
     }
   }
 }
 ```
+
+> 白名单包含多个项目的 `USER` 令牌不会写入 `X-Project-Id`，调用项目级工具时需要逐次传入项目参数；这类配置可以访问多个项目，建议按项目拆分为单项目令牌。
 
 ### 2.3 首连自检与切换项目
 
@@ -101,8 +109,11 @@ get_my_context()
 
 返回结果包含当前用户基本信息、`token_scope`、`scopes` 以及可切换的项目列表 `projects`（每项含 `id`、`code`、`name`、`stage`、`domain_id`、`domain_code`、`role`）。后续调用业务工具时：
 
-- **使用 `USER` / `GLOBAL` 令牌**：在工具参数传入 `project_id=<id>` 或 `project_code="<code>"`（如 `get_dashboard_overview(project_code="ask-bill-dev")`）；
-- **使用 `PROJECT` 令牌**：默认锁定签发项目；若传入其他项目会触发 `MCP_PROJECT_LOCKED`。
+- **使用 `PROJECT` 令牌（推荐）**：复制出的 `mcpServers` JSON 已自带 `X-Project-Id`，所有工具调用固定在该项目内执行；传入其他项目的 `project_id` / `project_code` 会触发 `MCP_PROJECT_LOCKED`。
+- **使用 `USER` 令牌**：必须显式指定项目，二选一——① 在连接头配置 `X-Project-Id` / `X-Project-Code`（须在令牌白名单内），之后与 `PROJECT` 令牌一样锁定该项目；② 不配置连接头，每次调用项目级工具时传入白名单内的 `project_id=<id>` 或 `project_code="<code>"`，不传会返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）。
+- **使用 `GLOBAL` 令牌**：可通过参数 `project_id` / `project_code` 指定目标项目。
+
+每次工具返回都会带 `project`（`id` / `code` / `name`），表示本次调用实际生效的项目；二次确认结果的文案以 `[项目: 名称 (code)]` 开头，请在确认前核对目标项目。
 
 ---
 
@@ -245,7 +256,7 @@ get_my_context()
      "data": { "user_id": 7, "unread_count": 3, "since_id": 1085 }
    }
    ```
-3. **事件推送帧（`notification.created`）**：消息体内包含 `agent_hint`（含 `project_id`、`project_code`、`resource_type`、`resource_id`、`suggested_tools`、`suggested_prompt`），Agent 可据此直接切换项目并调用对应 MCP 工具排查。
+3. **事件推送帧（`notification.created`）**：消息体内包含 `agent_hint`（含 `project_id`、`project_code`、`resource_type`、`resource_id`、`suggested_tools`、`suggested_prompt`），Agent 可据此调用对应 MCP 工具排查。后续工具调用只能落在令牌可访问的项目内：使用带 `X-Project-Id` 的单项目配置时固定在该项目；使用多项目令牌且未绑定连接时，需显式传入白名单内的 `project_id`。
 4. **心跳与上行回执**：
    - 服务端在 20 秒无事件时发送 `{"type": "ping", "timestamp": "..."}`；客户端可发送 `{"type": "ping"}` 获取 `pong`。
    - 客户端处理完成后发送 `{"type": "ack", "delivery_id": 1088}` 即可标记已读，服务端会向该用户所有在线连接同步广播 `notification.read` 帧更新未读数。
@@ -255,12 +266,24 @@ get_my_context()
 
 ---
 
-## 5. 破坏性 / 审批动作的两阶段确认（`confirm_token`）
+## 5. 高危动作的两阶段确认（`confirm_token`）
 
-通过 MCP 执行高风险动作（例如 `manage_approvals(action="approve")`、`control_task(action="abort")`、`manage_ops_workers(action="drain")`、`manage_maintenance(action="execute_cleanup")`）时，平台内置两阶段保护：
+通过 MCP 执行高危或不可逆动作时，平台内置两阶段保护。**需要确认的动作**：
 
-1. **第一阶段（预览）**：不传 `confirm_token` 调用工具，返回受影响对象摘要与一枚 120 秒有效的一次性 `confirm_token`（指纹严格绑定操作者、工具、动作、目标项目与参数摘要，**不可跨项目或篡改参数重放**）。
+| 类别 | 动作 |
+| :--- | : --- |
+| 删除 | `manage_case(action="delete")`、各资产的 `delete` / `delete_source` / `delete_capability` / `delete_role`、`manage_notifications(action="delete_channel")`、`manage_ops_workers` 的排空 |
+| 批量与真实执行 | `import_or_export_cases(action="import")` 的正式导入（`dry_run=false`）、`create_task` 立即执行（`schedule_type="IMMEDIATE"` 且 `auto_start=true`）、`control_task` 的 `start` / `run_now` / `resume` / `retry_failed` / `continue_rounds` / `retry_cases` / `retry_case` / `abort` / `stop_plan`、真实数据清理 |
+| 跨项目传播 | `publish_to_domain`（环境 / Prompt / 口径 / 取数能力 / 外部底座）、Prompt `create_version`、L2 资产 `deprecate`、候选 `promote` / `reject` / `transfer_to_dev`、环境变量池 `replace_variables` |
+| 审批与权限 | `manage_approvals` 的 `approve` / `reject` / `request_changes`、用例 `rollback`、重置账号密码 |
+| 密钥明文 | 任何工具传入 `mask_secrets=false`（关闭密钥 / 原始报文脱敏） |
+
+普通单条用例的新建与编辑、执行标注等日常动作不需要确认。
+
+1. **第一阶段（预览）**：不传 `confirm_token` 调用工具，返回受影响对象摘要与一枚 120 秒有效的一次性 `confirm_token`。摘要以 `[项目: 名称 (code)]` 开头，`data.target_project` 标明目标项目；指纹严格绑定用户、**签发本次请求的令牌**、工具、动作、目标项目与参数摘要，**不可跨项目、跨令牌或篡改参数重放**。
 2. **第二阶段（确认执行）**：Agent 将摘要展示给用户确认后，使用相同目标项目与参数附带 `confirm_token` 再次调用即可生效。
+
+> 关闭脱敏后，后端仍只在令牌持有 `environment:secret_read` / `model:secret_read` 等权限时才返回明文；这类调用会在审计中标记 `secret_unmasked=true`。
 
 ---
 
@@ -268,9 +291,13 @@ get_my_context()
 
 | 错误码 / 现象 | 原因 | 处理方式 |
 | :--- | :--- | :--- |
-| `401 Unauthorized` | 令牌不存在、已过期或已吊销；或用户已停用 | 在个人中心「MCP 令牌」重新签发并更新客户端请求头 |
+| `401 Unauthorized` | 令牌不存在、已过期或已吊销（包括修改密码后名下令牌被统一吊销）；或用户已停用 | 在个人中心「MCP 令牌」重新签发并更新客户端请求头 |
+| `401 MCP_PAT_REQUIRED` | 生产环境（或未开启 `MCP_ALLOW_DEV_BYPASS`）下请求未携带用户绑定令牌 | 在连接配置的 `headers` 中补充 `Authorization: Bearer ae_pat_...` |
 | `403 MCP_PLATFORM_FORBIDDEN` | 使用 `PROJECT` / `USER` 令牌访问平台治理面 | 个人 PAT 仅允许项目内与本人自服务调用；管理面需超管签发 `GLOBAL`（`ae_adm_`）令牌 |
 | `403 MCP_SCOPE_FORBIDDEN` | 令牌缺少当前工具或 action 所需 `scope` | 按 §1.2 检查是否缺少 `notification:read` / `notification:subscribe_self` 等 scope |
-| `MCP_PROJECT_LOCKED` | 使用 `PROJECT` 令牌却尝试传其他 `project_id` / `project_code` | 改用 `USER` 多项目令牌，或移除冲突的项目参数 |
+| `403 MCP_TOOL_FORBIDDEN` | 调用了 `tools/list` 中不可见（令牌无对应写权限）的工具 | 按 §1.2 为令牌补充对应 scope，或改用 `tools/list` 返回的工具 |
+| `CONFIRM_REQUIRED`（`status_code=428`） | 高危动作缺少有效 `confirm_token`（未确认、已过期、参数或目标项目发生变化，或由另一枚令牌签发） | 先不带 `confirm_token` 调用获取新的预览与 `confirm_token`，核对文案中的目标项目后在 120 秒内携带相同参数重新调用 |
+| `MCP_PROJECT_LOCKED` | 连接已绑定项目（`PROJECT` 令牌，或带 `X-Project-Id` 的 `USER` 令牌）却尝试通过请求头或参数切换到其他项目；或目标项目不在 `USER` 令牌白名单内 | 移除冲突的项目参数，使其与连接绑定项目 / 令牌白名单保持一致；确需操作其他项目请另行签发对应项目的令牌 |
+| `400 MCP_PROJECT_REQUIRED` | `USER` 令牌的连接未绑定项目，调用项目级工具时也没有传入 `project_id` / `project_code` | 在工具参数中传入白名单内的项目，或在连接头配置 `X-Project-Id` |
 | `422`（保存矩阵时） | `rows` 引用了不存在或不属于本人的 `channel_id`、`domain_id`、`project_id` | 先用 `list_channels` / `get_my_context` 核对真实 ID 后重试 |
 | `WS close 4401 / 4403` | PAT 吊销或缺少 `notification:read` | 检查 PAT 有效期与 scope，勿对 `4401`/`4403` 死循环重试 |

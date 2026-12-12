@@ -464,6 +464,15 @@ async def _bind_request_project(
     ):
         # USER / GLOBAL 令牌未指定目标项目：不做项目绑定（平台接口按 platform_permissions 校验）
         return user
+    if (
+        user.is_pat
+        and user.project_id is None
+        and not project_id_header
+        and not project_code_header
+    ):
+        # MCP-04：未锁定项目的个人令牌不回退 DEFAULT_PROJECT_CODE，保持未绑定（项目级接口 403），
+        # 避免缺省请求静默落到默认项目。
+        return user
     resolution = await resolve_project_for_user(
         db,
         user,
