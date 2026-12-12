@@ -20,6 +20,8 @@ class MaintenanceRun(Base, StrictProjectScopedMixin):
     __table_args__ = (
         Index("ix_maintenance_run_started", "started_at"),
         Index("ix_maintenance_run_status", "status", "started_at"),
+        # 多租户阶段空间：运维记录按「项目 + 开始时间」分页（迁移 b7d1f4a2c9e8）
+        Index("ix_maintenance_run_project_started", "project_id", "started_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

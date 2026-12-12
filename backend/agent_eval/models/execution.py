@@ -66,6 +66,21 @@ class ExecutionRecord(Base, StrictProjectScopedMixin):
             "telemetry_next_retry_at",
             postgresql_where=text("telemetry_status IN ('PENDING', 'PARTIAL')"),
         ),
+        # 多租户阶段空间：项目维度执行列表 / 任务看板 / 用例时间线
+        # （迁移 b7d1f4a2c9e8 引入，ORM 必须同步声明，否则 autogenerate 会误生成 drop_index）
+        Index(
+            "ix_execution_project_task_status",
+            "project_id",
+            "task_id",
+            "status",
+        ),
+        Index(
+            "ix_execution_project_case_started",
+            "project_id",
+            "case_id",
+            "started_at",
+        ),
+        Index("ix_execution_project_finished", "project_id", "finished_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -197,6 +212,13 @@ class TurnTrace(Base, StrictProjectScopedMixin):
     __tablename__ = "turn_trace"
     __table_args__ = (
         Index("ix_turn_trace_exec_turn", "execution_id", "turn_index"),
+        # 多租户阶段空间：按「项目 + 执行 + 轮次」回放轨迹（迁移 b7d1f4a2c9e8）
+        Index(
+            "ix_turn_trace_project_execution",
+            "project_id",
+            "execution_id",
+            "turn_index",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -257,6 +279,8 @@ class JudgeResult(Base, StrictProjectScopedMixin):
     __tablename__ = "judge_result"
     __table_args__ = (
         Index("ix_judge_result_execution", "execution_id"),
+        # 多租户阶段空间：按「项目 + 执行」加载裁判明细（迁移 b7d1f4a2c9e8）
+        Index("ix_judge_result_project_execution", "project_id", "execution_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

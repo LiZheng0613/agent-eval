@@ -38,6 +38,17 @@ class TestCase(Base, TimestampMixin, StrictProjectScopedMixin):
         Index("ix_test_case_judge_tpl", "judge_template_id"),
         # Phase 4：同域 Dev/QA 配对锚点；按项目内唯一性检索。
         Index("ix_test_case_project_lineage", "project_id", "lineage_key"),
+        # 多租户阶段空间：用例列表按「项目 + 未删除 + 更新时间 + id」翻页
+        # （迁移 b7d1f4a2c9e8 引入，ORM 必须同步声明，否则 autogenerate 会误生成 drop_index）
+        Index(
+            "ix_test_case_project_active_updated",
+            "project_id",
+            "deleted_at",
+            "updated_at",
+            "id",
+        ),
+        # 多租户阶段空间：导入去重按「项目 + 去重指纹」
+        Index("ix_test_case_project_dedupe", "project_id", "dedupe_hash"),
         # ARCH-010：自定义字段 JSONB 检索（多选 @> 命中 GIN）。
         Index(
             "ix_test_case_custom_fields_gin",
@@ -197,6 +208,13 @@ class TestCaseRevision(Base, StrictProjectScopedMixin):
     __table_args__ = (
         UniqueConstraint("case_id", "version", name="uq_test_case_revision_version"),
         Index("ix_revision_case_created", "case_id", "created_at"),
+        # 多租户阶段空间：版本回查按「项目 + 用例 + 创建时间」（迁移 b7d1f4a2c9e8）
+        Index(
+            "ix_test_case_revision_project_case",
+            "project_id",
+            "case_id",
+            "created_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

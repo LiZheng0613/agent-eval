@@ -23,6 +23,14 @@ class CaseRetryRequest(Base, TimestampMixin, StrictProjectScopedMixin):
     __tablename__ = "case_retry_request"
     __table_args__ = (
         Index("ix_case_retry_task_status", "task_id", "status", "id"),
+        # 多租户阶段空间：重试队列按「项目 + 任务 + 状态 + id」扫描（迁移 b7d1f4a2c9e8）
+        Index(
+            "ix_case_retry_project_task_status",
+            "project_id",
+            "task_id",
+            "status",
+            "id",
+        ),
         # 同一任务同一用例同时只允许一个活跃请求，防并发重复入队。
         Index(
             "ux_case_retry_active",

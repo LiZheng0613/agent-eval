@@ -38,6 +38,15 @@ class BatchTask(Base, TimestampMixin, StrictProjectScopedMixin):
         # 周期计划的历次执行、派生统计与调度器派发前检查都按此列过滤
         Index("ix_batch_task_schedule_source", "schedule_source_id"),
         Index("ix_batch_task_env", "environment_id"),
+        # 多租户 1 级/2 级空间：项目内编号唯一 + 「项目 + 状态 + 创建时间」列表扫描
+        # （迁移 b7d1f4a2c9e8 引入，ORM 必须同步声明，否则 autogenerate 会误生成 drop_index）
+        Index("uq_batch_task_project_code", "project_id", "code", unique=True),
+        Index(
+            "ix_batch_task_project_status_created",
+            "project_id",
+            "status",
+            "created_at",
+        ),
         # 同一轮的上一轮只能派生一个下一轮，保证自愈/重试幂等
         Index(
             "ux_batch_task_round_prev",

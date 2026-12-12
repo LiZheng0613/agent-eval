@@ -137,6 +137,8 @@ class EnvironmentVariable(Base, TimestampMixin, StrictProjectScopedMixin):
     __tablename__ = "environment_variable"
     __table_args__ = (
         UniqueConstraint("environment_id", "key", name="uq_env_variable_key"),
+        # 多租户阶段空间：环境变量按「项目 + 环境」批量加载（迁移 b7d1f4a2c9e8）
+        Index("ix_environment_variable_project_env", "project_id", "environment_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

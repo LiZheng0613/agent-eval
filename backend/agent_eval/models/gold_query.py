@@ -17,6 +17,13 @@ class GoldQuery(Base, StrictProjectScopedMixin):
     __table_args__ = (
         Index("ix_gold_query_case", "case_id", "is_active"),
         Index("ix_gold_query_capability", "capability_id"),
+        # 多租户阶段空间：按「项目 + 用例 + 生效标记」取金标准（迁移 b7d1f4a2c9e8）
+        Index(
+            "ix_gold_query_project_case",
+            "project_id",
+            "case_id",
+            "is_active",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -50,6 +57,8 @@ class FactResult(Base, StrictProjectScopedMixin):
         Index("ix_fact_result_execution", "execution_id"),
         Index("ix_fact_result_fact", "fact_id", "passed"),
         Index("ix_fact_result_created", "created_at"),
+        # 多租户阶段空间：按「项目 + 执行」加载事实明细（迁移 b7d1f4a2c9e8）
+        Index("ix_fact_result_project_execution", "project_id", "execution_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

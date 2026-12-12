@@ -36,6 +36,13 @@ class CaseCandidate(Base, TimestampMixin, StrictProjectScopedMixin):
     __table_args__ = (
         Index("ix_case_candidate_status", "status", "created_at"),
         Index("ix_case_candidate_dedupe", "dedupe_hash"),
+        # 多租户阶段空间：候选箱按「项目 + 状态 + 创建时间」分页（迁移 b7d1f4a2c9e8）
+        Index(
+            "ix_case_candidate_project_status",
+            "project_id",
+            "status",
+            "created_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -162,6 +162,8 @@ class SysAuditLog(Base):
         Index("ix_sys_audit_action", "action", "created_at"),
         Index("ix_sys_audit_resource", "resource", "resource_id"),
         Index("ix_sys_audit_project_created", "project_id", "created_at"),
+        # 业务域级共享审计事件按「域 + 创建时间」分页（迁移 e7ae475 引入）
+        Index("ix_sys_audit_domain_created", "domain_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
