@@ -47,7 +47,7 @@ export function mcpConfigScopeHint(
   projectName: (id: number) => string = (id) => String(id),
 ): string {
   if (token.scope_type === 'GLOBAL') {
-    return '超管全局令牌：该配置可访问全平台，请妥善保管。'
+    return '超管全局令牌：可访问全平台；调用项目级工具需在参数中传 project_id / project_code（或在连接头绑定项目），请妥善保管。'
   }
   const ids = mcpConfigProjectIds(token)
   if (ids.length === 1) {

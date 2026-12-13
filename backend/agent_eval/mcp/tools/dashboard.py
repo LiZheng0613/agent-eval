@@ -224,7 +224,10 @@ async def get_my_context(client: InternalBackendClient) -> McpToolResult:
             "且仅限令牌白名单内的项目；建议改用单项目令牌或在连接头配置 X-Project-Id"
         )
     else:
-        project_hint = "调用项目级工具时可传 project_id / project_code 指定目标项目"
+        project_hint = (
+            "调用项目级工具必须显式传入 project_id / project_code（或在连接头绑定项目）；"
+            "可先用本工具返回的项目清单选择目标项目"
+        )
     return McpToolResult(
         summary=(
             f"当前身份 {me.get('username') if isinstance(me, dict) else ''}，"

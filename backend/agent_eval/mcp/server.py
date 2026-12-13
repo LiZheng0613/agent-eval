@@ -17,7 +17,9 @@
 * ``USER``（``ae_pat_``）：多项目令牌，受 ``allowed_project_ids`` 白名单约束。连接头带项目
   时同样强锁定；不带项目时每次调用项目级工具必须显式传入 ``project_id`` / ``project_code``，
   否则返回 ``MCP_PROJECT_REQUIRED``，绝不回退默认项目；
-* ``GLOBAL``（``ae_adm_``）：仅 ``SYSTEM_ADMIN`` 可签发，按 ``scopes`` 收敛权限。
+* ``GLOBAL``（``ae_adm_``）：仅 ``SYSTEM_ADMIN`` 可签发，按 ``scopes`` 收敛权限；连接未
+  绑定项目时同样必须显式传入 ``project_id`` / ``project_code``，否则 ``MCP_PROJECT_REQUIRED``，
+  避免静默落到默认项目。
 
 个人令牌会剥离平台 / 域治理 / 项目管理权限；破坏性或高影响操作走两阶段 ``confirm_token``；
 每次 ``tools/call`` 均落审计（不记录参数值）。``MCP_ALLOW_DEV_BYPASS`` 仅用于本地开发，
@@ -67,6 +69,8 @@ _INSTRUCTIONS = (
     "企业级 AI Agent 自动化评测平台的 MCP 接入。可查询质量大盘、管理测试用例、"
     "创建并跟踪批量任务、读取全链路 Trace、导出报表，以及维护环境/模型/"
     "Prompt/口径/数据源/判分器/账号角色等平台资产。"
+    "项目级工具需显式传入 project_id / project_code（或在 MCP 连接头绑定 X-Project-Id / "
+    "X-Project-Code）；不确定目标项目时先调用 get_my_context 获取可访问项目清单。"
     "所有读取类工具默认对密钥做掩码；删除、清理、终止、回滚、重置密码等"
     "破坏性操作请先与用户确认。"
 )

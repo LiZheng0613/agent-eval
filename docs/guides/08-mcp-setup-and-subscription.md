@@ -28,7 +28,7 @@ scope: MCP / Client Setup / PAT / Notification Subscription / WebSocket
 | :--- | :--- | :--- | :--- |
 | **单团队令牌 (`PROJECT`)** | `ae_pat_` | CI 流水线、单团队专属 Agent（**默认推荐**） | 锁定创建时选定的 `project_id`；连接头自带 `X-Project-Id`，任何跨项目请求头或工具参数都会被拒绝 |
 | **个人多团队令牌 (`USER`)** | `ae_pat_` | 确实需要跨项目巡检的个人助手 | 必须声明项目白名单 `allowed_project_ids`。连接头带 `X-Project-Id` 时锁定该项目；不带时每次调用项目级工具都必须显式传入白名单内的 `project_id` / `project_code` |
-| **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨平台与管理面 |
+| **超管全局令牌 (`GLOBAL`)** | `ae_adm_` | 仅限 `SYSTEM_ADMIN` 执行全平台运维/审计巡检 | 跨平台与管理面；调用项目级工具需显式传 `project_id` / `project_code`（或连接头绑定项目），否则 `400 MCP_PROJECT_REQUIRED` |
 
 > **防误操作建议**：把 MCP 交给「负责某个项目」的 Agent 时，请优先使用 `PROJECT` 单项目令牌。个人令牌的有效期与 `USER` 令牌的项目白名单为必填项；修改密码会自动吊销名下全部令牌。
 
@@ -111,7 +111,7 @@ get_my_context()
 
 - **使用 `PROJECT` 令牌（推荐）**：复制出的 `mcpServers` JSON 已自带 `X-Project-Id`，所有工具调用固定在该项目内执行；传入其他项目的 `project_id` / `project_code` 会触发 `MCP_PROJECT_LOCKED`。
 - **使用 `USER` 令牌**：必须显式指定项目，二选一——① 在连接头配置 `X-Project-Id` / `X-Project-Code`（须在令牌白名单内），之后与 `PROJECT` 令牌一样锁定该项目；② 不配置连接头，每次调用项目级工具时传入白名单内的 `project_id=<id>` 或 `project_code="<code>"`，不传会返回 `400 MCP_PROJECT_REQUIRED`（不会回退到默认项目）。
-- **使用 `GLOBAL` 令牌**：可通过参数 `project_id` / `project_code` 指定目标项目。
+- **使用 `GLOBAL` 令牌**：可通过参数 `project_id` / `project_code` 指定目标项目；连接头未绑定项目时必须显式指定，否则项目级工具返回 `400 MCP_PROJECT_REQUIRED`（不会回退默认项目）。可先调用 `get_my_context` 获取可访问项目清单。
 
 每次工具返回都会带 `project`（`id` / `code` / `name`），表示本次调用实际生效的项目；二次确认结果的文案以 `[项目: 名称 (code)]` 开头，请在确认前核对目标项目。
 
@@ -298,6 +298,6 @@ get_my_context()
 | `403 MCP_TOOL_FORBIDDEN` | 调用了 `tools/list` 中不可见（令牌无对应写权限）的工具 | 按 §1.2 为令牌补充对应 scope，或改用 `tools/list` 返回的工具 |
 | `CONFIRM_REQUIRED`（`status_code=428`） | 高危动作缺少有效 `confirm_token`（未确认、已过期、参数或目标项目发生变化，或由另一枚令牌签发） | 先不带 `confirm_token` 调用获取新的预览与 `confirm_token`，核对文案中的目标项目后在 120 秒内携带相同参数重新调用 |
 | `MCP_PROJECT_LOCKED` | 连接已绑定项目（`PROJECT` 令牌，或带 `X-Project-Id` 的 `USER` 令牌）却尝试通过请求头或参数切换到其他项目；或目标项目不在 `USER` 令牌白名单内 | 移除冲突的项目参数，使其与连接绑定项目 / 令牌白名单保持一致；确需操作其他项目请另行签发对应项目的令牌 |
-| `400 MCP_PROJECT_REQUIRED` | `USER` 令牌的连接未绑定项目，调用项目级工具时也没有传入 `project_id` / `project_code` | 在工具参数中传入白名单内的项目，或在连接头配置 `X-Project-Id` |
+| `400 MCP_PROJECT_REQUIRED` | `USER` / `GLOBAL` 令牌的连接未绑定项目，调用项目级工具时也没有传入 `project_id` / `project_code`（不会回退默认项目） | 在工具参数中传入目标项目（`USER` 须在白名单内），或在连接头配置 `X-Project-Id` / `X-Project-Code`；可先调用 `get_my_context` 获取项目清单 |
 | `422`（保存矩阵时） | `rows` 引用了不存在或不属于本人的 `channel_id`、`domain_id`、`project_id` | 先用 `list_channels` / `get_my_context` 核对真实 ID 后重试 |
 | `WS close 4401 / 4403` | PAT 吊销或缺少 `notification:read` | 检查 PAT 有效期与 scope，勿对 `4401`/`4403` 死循环重试 |

@@ -137,13 +137,15 @@ async def project_scope(
 ):
     """单次工具调用级项目解析（ARCH-007 §6.1；MCP-02 / MCP-04 连接级强锁定）。
 
-    * **连接头已绑定项目**（``PROJECT`` 令牌恒绑定；``USER`` 令牌携带 ``X-Project-Id`` /
-      ``X-Project-Code`` 时绑定）：强锁定，禁止通过 ``project_id`` / ``project_code`` 参数
-      切换到其他项目，冲突抛 ``403 MCP_PROJECT_LOCKED``；
-    * **``USER`` 令牌连接头未绑定项目**：调用项目级工具必须显式传入 ``project_id`` 或
-      ``project_code``，否则抛 ``400 MCP_PROJECT_REQUIRED``，绝不回退 ``DEFAULT_PROJECT_CODE``；
-      显式指定的项目必须落在令牌白名单内；
-    * ``GLOBAL`` 超管令牌与开发兼容模式：保持原有的单次覆盖语义。
+    * **连接头已绑定项目**（``PROJECT`` 令牌恒绑定；``USER`` / ``GLOBAL`` 令牌携带
+      ``X-Project-Id`` / ``X-Project-Code`` 时绑定，``USER`` 强锁定）：``PROJECT`` /
+      ``USER`` 禁止通过 ``project_id`` / ``project_code`` 参数切换到其他项目，冲突抛
+      ``403 MCP_PROJECT_LOCKED``；``GLOBAL`` 仍可按参数切换目标项目；
+    * **``USER`` / ``GLOBAL`` 令牌连接头未绑定项目**：调用项目级工具必须显式传入
+      ``project_id`` 或 ``project_code``，否则抛 ``400 MCP_PROJECT_REQUIRED``，绝不回退
+      ``DEFAULT_PROJECT_CODE``；``USER`` 显式指定的项目还必须落在令牌白名单内；
+    * ``GLOBAL`` 超管令牌按显式项目（或连接头绑定项目）执行，未指定时同样
+      ``MCP_PROJECT_REQUIRED``；开发兼容模式保持原有的单次覆盖语义。
 
     ``project_required=False`` 仅用于**用户级自服务工具**（通知收件箱 / 订阅管理）：这类工具的
     后端接口按用户隔离而不依赖项目上下文，未指定项目时不需要项目参数，``project_id`` 仅作为
@@ -156,12 +158,16 @@ async def project_scope(
     bound_project_id = mcp_project_id_var.get()
     connection_locked = scope_type in ("PROJECT", "USER") and bound_project_id is not None
     if project_id is None and project_code is None:
-        if scope_type == "USER" and bound_project_id is None and project_required:
+        if scope_type in ("USER", "GLOBAL") and bound_project_id is None and project_required:
+            label = "个人多项目令牌" if scope_type == "USER" else "超管全局令牌"
             raise BackendError(
                 400,
                 "MCP_PROJECT_REQUIRED",
-                "个人多项目令牌的当前连接未绑定项目，调用项目级工具必须显式传入 project_id 或 project_code",
-                hint="请在工具参数中传入目标项目，或在 MCP 连接头中配置 X-Project-Id / X-Project-Code",
+                f"{label}的当前连接未绑定项目，调用项目级工具必须显式传入 project_id 或 project_code",
+                hint=(
+                    "请先调用 get_my_context 查看可访问项目，再在工具参数中传入目标项目；"
+                    "或在 MCP 连接头配置 X-Project-Id / X-Project-Code"
+                ),
             )
         effective_token = _set_effective_project(bound_project_id)
         try:

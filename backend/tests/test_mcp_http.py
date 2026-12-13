@@ -488,6 +488,50 @@ async def _revoke_user_pat(world: dict) -> None:
         await db.commit()
 
 
+async def _mint_global_pat(*, scopes: list[str] | None = None) -> dict:
+    """由系统管理员签发一枚 GLOBAL 令牌（持有默认项目上下文不参与断言）。"""
+    from agent_eval.core.config import settings
+
+    async with open_bypass_session() as db:
+        project_ids = {
+            code: int(await db.scalar(select(Project.id).where(Project.code == code)))
+            for code in ("ask-bill-dev", "ask-bill-qa")
+        }
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as api:
+        login = await api.post(
+            "/auth/login",
+            json={"username": settings.admin_username, "password": settings.admin_password},
+        )
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        minted = await api.post(
+            "/auth/tokens",
+            headers=headers,
+            json={
+                "name": "mcp-global",
+                "scopes": scopes
+                or ["case:read", "task:read", "stats:read", "execution:read", "dashboard:read"],
+                "scope_type": "GLOBAL",
+                "expires_in_days": 1,
+            },
+        )
+        assert minted.status_code == 201, minted.text
+        body = minted.json()
+    return {
+        "token_id": int(body["id"]),
+        "raw": body["token"],
+        "dev_id": project_ids["ask-bill-dev"],
+        "qa_id": project_ids["ask-bill-qa"],
+    }
+
+
+async def _revoke_global_pat(world: dict) -> None:
+    async with open_bypass_session() as db:
+        await db.execute(delete(SysApiToken).where(SysApiToken.id == world["token_id"]))
+        await db.commit()
+
+
 def _pat_headers(world: dict, **extra: str) -> dict[str, str]:
     return {**HEADERS, "Authorization": f"Bearer {world['raw']}", **extra}
 
@@ -548,6 +592,57 @@ async def test_user_token_requires_explicit_project_and_never_falls_back(
         assert denied_result["structuredContent"]["error"]["code"] == "MCP_PROJECT_LOCKED"
     finally:
         await _revoke_user_pat(world)
+
+
+async def test_global_token_requires_explicit_project_and_can_cross_project(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """GLOBAL 令牌未绑定连接项目时：项目级工具必须显式传项目（不回退默认项目），
+    并可在同一次连接内访问不同项目。"""
+    world = await _mint_global_pat()
+    try:
+        headers = {**HEADERS, "Authorization": f"Bearer {world['raw']}"}
+        for request_id, name, arguments in (
+            (107, "search_cases", {}),
+            (108, "get_dashboard_overview", {}),
+        ):
+            response = await rpc(
+                mcp_client,
+                "tools/call",
+                {"name": name, "arguments": arguments},
+                request_id=request_id,
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+            result = response.json()["result"]
+            assert result["isError"] is True, result
+            error = result["structuredContent"]["error"]
+            assert error["code"] == "MCP_PROJECT_REQUIRED"
+            assert error["status_code"] == 400
+        for request_id, code in ((109, "ask-bill-dev"), (110, "ask-bill-qa")):
+            response = await rpc(
+                mcp_client,
+                "tools/call",
+                {"name": "search_cases", "arguments": {"page_size": 1, "project_code": code}},
+                request_id=request_id,
+                headers=headers,
+            )
+            content = response.json()["result"]["structuredContent"]
+            assert content["ok"] is True, content
+            assert content["project"]["code"] == code
+        # 连接头显式绑定项目后，不传参数也可按绑定项目执行
+        bound = await rpc(
+            mcp_client,
+            "tools/call",
+            {"name": "search_cases", "arguments": {"page_size": 1}},
+            request_id=111,
+            headers={**headers, "X-Project-Id": str(world["dev_id"])},
+        )
+        bound_content = bound.json()["result"]["structuredContent"]
+        assert bound_content["ok"] is True, bound_content
+        assert bound_content["project"]["id"] == world["dev_id"]
+    finally:
+        await _revoke_global_pat(world)
 
 
 async def test_user_token_connection_project_must_be_in_whitelist(

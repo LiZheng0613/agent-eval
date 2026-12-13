@@ -31,6 +31,13 @@ const MULTI_USER_TOKEN = {
   allowed_project_ids: [7, 8],
 }
 
+const GLOBAL_TOKEN = {
+  token: 'ae_adm_global',
+  scope_type: 'GLOBAL' as const,
+  project_id: null,
+  allowed_project_ids: null,
+}
+
 function headersOf(token: Parameters<typeof mcpServersJson>[0]): Record<string, string> {
   const parsed = JSON.parse(mcpServersJson(token)) as {
     mcpServers: { 'agent-eval': { url: string; type: string; headers: Record<string, string> } }
@@ -57,6 +64,15 @@ test('mcpConfigScopeHint: 单项目配置明确提示仅可访问该项目', () 
   assert.equal(mcpConfigProjectIds(SINGLE_USER_TOKEN).length, 1)
   assert.equal(mcpConfigScopeHint(SINGLE_USER_TOKEN, () => '问账开发'), '该配置已绑定项目，仅可访问项目「问账开发」。')
   assert.equal(mcpConfigScopeHint(PROJECT_TOKEN, () => '问账开发'), '该配置已绑定项目，仅可访问项目「问账开发」。')
+})
+
+test('mcpServersJson: 超管全局令牌不写入 X-Project-Id，并提示按调用传项目', () => {
+  assert.equal('X-Project-Id' in headersOf(GLOBAL_TOKEN), false)
+  assert.equal(mcpConfigBoundProjectId(GLOBAL_TOKEN), null)
+  assert.match(
+    mcpConfigScopeHint(GLOBAL_TOKEN),
+    /可访问全平台.*project_id \/ project_code/,
+  )
 })
 
 test('默认权限只含基础只读项，且不含密钥明文读取权限', () => {

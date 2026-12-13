@@ -315,7 +315,15 @@ async def resolve_project_for_user(
 
     if project is None and user.is_pat and user.project_id is not None:
         project = await db.get(Project, user.project_id)
-    if project is None and allow_default and settings.default_project_code:
+    # MCP-04：任何 PAT（PROJECT / USER / GLOBAL）都不得回退 DEFAULT_PROJECT_CODE——
+    # 未绑定项目的 USER / GLOBAL 令牌未显式指定项目时保持未绑定，由调用方拿到 403 /
+    # MCP_PROJECT_REQUIRED，避免静默落到默认项目（超管全局令牌表现为「只能访问一个项目」）。
+    if (
+        project is None
+        and allow_default
+        and not user.is_pat
+        and settings.default_project_code
+    ):
         project = (
             await db.execute(
                 select(Project).where(Project.code == settings.default_project_code)
