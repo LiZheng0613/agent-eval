@@ -1097,10 +1097,10 @@ onMounted(() => window.addEventListener('keydown', handleKeydown))
 
     <div class="flex flex-wrap items-center gap-2">
       <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="数据范围">
-        <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'queue'" :class="scope === 'queue' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeScope('queue')">
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'queue'" :class="scope === 'queue' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" title="全部未关闭的需处理项（待分派 / 处理中 / 待复核），可用「只看我的」过滤到本人" @click="changeScope('queue')">
           工作队列
         </button>
-        <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'actionable'" :class="scope === 'actionable' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" @click="changeScope('actionable')">
+        <button class="rounded-md px-2.5 py-1" :aria-pressed="scope === 'actionable'" :class="scope === 'actionable' ? 'bg-white text-brand shadow-sm font-semibold' : 'text-slate-500 hover:text-slate-700'" title="包含已关闭 / 无需处理在内的全部处理记录" @click="changeScope('actionable')">
           全部需处理 {{ summary?.total ?? 0 }}
         </button>
       </div>

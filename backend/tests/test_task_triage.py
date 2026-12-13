@@ -13,6 +13,7 @@ from sqlalchemy import delete, text
 
 from agent_eval.db.session import SessionLocal
 from agent_eval.main import app
+from agent_eval.models.case_triage import CaseTriage
 from agent_eval.models.execution import ExecutionRecord
 from agent_eval.models.task import BatchTask
 from agent_eval.models.test_case import TestCase
@@ -44,6 +45,121 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
             assert response.status_code == 200, response.text
             http.headers["Authorization"] = f"Bearer {response.json()['access_token']}"
             yield http
+
+
+async def test_triage_queue_includes_in_progress_assigned_to_others(
+    client: httpx.AsyncClient,
+) -> None:
+    """工作队列 = 全部未关闭需处理项：他人负责且未超期的「处理中」也必须可见，
+    「全部需处理」额外包含已关闭记录。"""
+    marker = uuid.uuid4().hex[:8]
+    now = datetime.now()
+    task_id: int = 0
+    case_ids: list[int] = []
+    try:
+        async with SessionLocal() as db:
+            cases: list[TestCase] = []
+            for suffix, owner in (("open", "other-owner"), ("done", "other-owner")):
+                case = TestCase(
+                    code=f"TRIAGE-QUEUE-{suffix.upper()}-{marker}",
+                    name=f"pytest 队列 {suffix} {marker}",
+                    case_type="SINGLE",
+                    status="ACTIVE",
+                    priority="P1",
+                    tags=["triage", "pytest"],
+                    owner=owner,
+                    current_version=1,
+                    dedupe_hash=f"triage-queue-{suffix}-{marker}",
+                    expected_answer="ok",
+                )
+                db.add(case)
+                cases.append(case)
+            await db.flush()
+            case_ids = [int(case.id) for case in cases]
+
+            task = BatchTask(
+                code=f"TRIAGE-QUEUE-TASK-{marker}",
+                name=f"pytest 队列任务 {marker}",
+                status="COMPLETED",
+                control_state="FINISHED",
+                case_ids=case_ids,
+                total_cases=2,
+                finished_cases=2,
+                fail_count=2,
+                concurrency=1,
+                qps_limit=5.0,
+                schedule_type="IMMEDIATE",
+                schedule_active=False,
+                created_by="admin",
+                started_at=now - timedelta(minutes=3),
+                finished_at=now - timedelta(minutes=2),
+            )
+            db.add(task)
+            await db.flush()
+            task_id = int(task.id)
+            stages = (
+                ("IN_PROGRESS", "someone-else", now + timedelta(days=1)),
+                ("DONE", None, None),
+            )
+            for index, case_id in enumerate(case_ids):
+                execution = ExecutionRecord(
+                    trace_uid=f"trace-triage-queue-{marker}-{index}",
+                    task_id=task_id,
+                    case_id=case_id,
+                    case_version=1,
+                    source="BATCH",
+                    status="FAIL",
+                    pass_flag=False,
+                    total_score=42.0,
+                    turns_used=2,
+                    max_turns=5,
+                    latency_ms=1200.0,
+                    started_at=now - timedelta(minutes=3),
+                    finished_at=now - timedelta(minutes=2),
+                )
+                db.add(execution)
+                await db.flush()
+                stage, assignee, due_at = stages[index]
+                db.add(
+                    CaseTriage(
+                        project_id=int(task.project_id),
+                        task_id=task_id,
+                        execution_id=int(execution.id),
+                        case_id=case_id,
+                        stage=stage,
+                        assignee=assignee,
+                        due_at=due_at,
+                        issue_type="SYSTEM" if stage == "DONE" else None,
+                        version=1,
+                        created_by="admin",
+                        updated_by="admin",
+                    )
+                )
+            await db.commit()
+
+        queue = await client.get(
+            f"/tasks/{task_id}/triage/items",
+            params={"scope": "queue", "page_size": 50},
+        )
+        assert queue.status_code == 200, queue.text
+        queue_payload = queue.json()
+        assert queue_payload["total"] == 1, queue_payload
+        assert queue_payload["items"][0]["triage"]["stage"] == "IN_PROGRESS"
+        assert queue_payload["items"][0]["triage"]["assignee"] == "someone-else"
+
+        all_items = await client.get(
+            f"/tasks/{task_id}/triage/items",
+            params={"scope": "actionable", "page_size": 50},
+        )
+        assert all_items.status_code == 200, all_items.text
+        assert all_items.json()["total"] == 2, all_items.json()
+    finally:
+        async with SessionLocal() as db:
+            if task_id:
+                await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            if case_ids:
+                await db.execute(delete(TestCase).where(TestCase.id.in_(case_ids)))
+            await db.commit()
 
 
 async def test_task_triage_auto_assign_and_close_guard(

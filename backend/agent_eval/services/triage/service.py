@@ -445,19 +445,10 @@ async def triage_items(
         ExecutionRecord.status.in_(TRIAGE_STATUSES),
         CaseTriage.execution_id.in_(latest),
     ]
-    timestamp = now()
-    if scope == "queue":
-        conditions.append(
-            and_(
-                CaseTriage.stage.in_(OPEN_STAGES),
-                or_(
-                    CaseTriage.assignee.is_(None),
-                    CaseTriage.due_at < timestamp,
-                    CaseTriage.assignee == actor_username,
-                ),
-            )
-        )
-    elif scope != "actionable":
+    if scope != "actionable":
+        # 工作队列（默认）= 全部未关闭的需处理项（待分派 / 处理中 / 待复核）。
+        # 不再按处理人 / 是否超期收敛：否则他人负责且未超期的在办项会被隐藏，
+        # 与看板列、顶部「在办」统计不一致；个人视角由 ``mine``（只看我的）单独过滤。
         conditions.append(CaseTriage.stage.in_(OPEN_STAGES))
     if stage:
         conditions.append(CaseTriage.stage == stage)
