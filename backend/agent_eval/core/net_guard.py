@@ -9,6 +9,8 @@
   link-local（含云元数据 ``169.254.169.254``）/ multicast / reserved / unspecified；
 * 可通过 ``SSRF_ALLOWLIST_CIDRS`` / ``SSRF_ALLOWLIST_HOSTS`` 显式放行合法内网被测
   环境（开发/测试环境配置，生产默认空 = 全部禁止）；
+* ``SSRF_GUARD_ENABLED`` 是全局总开关：``false``（默认）完全关闭 loopback / private /
+  link-local / reserved 拦截；``true`` 恢复全部网段校验（生产环境建议显式开启）。
 * 路径类字段（``api_path`` / ``health_path`` / ``pre_hook.path``）只能是相对路径，
   禁止借绝对 URL 覆盖域名；
 * 外发 ``httpx.AsyncClient`` 一律 ``follow_redirects=False``，避免重定向绕过校验。
@@ -75,6 +77,16 @@ def _split_list(raw: str) -> list[str]:
     return [item.strip() for item in (raw or "").split(",") if item.strip()]
 
 
+def guard_enabled() -> bool:
+    """SSRF 防护总开关（``SSRF_GUARD_ENABLED``）。
+
+    ``False``（默认）= 完全关闭 loopback / private / link-local / reserved 地址拦截
+    （仍保留 scheme / 嵌入凭据等 URL 语法校验）；
+    ``True`` = 按策略拦截上述地址，生产环境建议显式开启。
+    """
+    return bool(getattr(settings, "ssrf_guard_enabled", False))
+
+
 def allowlist_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for item in _split_list(getattr(settings, "ssrf_allowlist_cidrs", "")):
@@ -101,7 +113,9 @@ def _embedded_ipv4(address: ipaddress.IPv6Address) -> ipaddress.IPv4Address | No
 
 
 def is_ip_allowed(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """判断单个 IP 是否通过策略（先看显式放行网段，再看内建禁用集合）。"""
+    """判断单个 IP 是否通过策略（先看总开关，再看显式放行网段，最后看内建禁用集合）。"""
+    if not guard_enabled():
+        return True
     networks = allowlist_networks()
     if any(address in network for network in networks):
         return True
@@ -186,6 +200,8 @@ def assert_url_syntax(url: str, *, field: str = "URL") -> None:
     """同步快速校验：scheme / 嵌入凭据 / IP 字面量 / localhost 命中禁网段。"""
     scheme, host, _port = _parse(url, field=field)
     del scheme
+    if not guard_enabled():
+        return
     if _check_ip_literal(host, field=field):
         return
     lowered = host.lower()
@@ -223,6 +239,12 @@ async def resolve_pinned_target(url: str, *, field: str = "URL") -> PinnedTarget
     scheme, host, port = _parse(url, field=field)
     target_port = _default_port(scheme, port)
     lowered = host.lower()
+    if not guard_enabled():
+        # 总开关关闭：不做 DNS 级拦截，也不固定 IP（allowlisted=True 表示直通解析）。
+        return PinnedTarget(
+            url=url, scheme=scheme, host=lowered, port=target_port,
+            addresses=(), pinned_ip="", allowlisted=True,
+        )
     if _check_ip_literal(host, field=field):
         return PinnedTarget(
             url=url, scheme=scheme, host=lowered, port=target_port,
@@ -467,6 +489,7 @@ __all__: Iterable[str] = (
     "assert_relative_path",
     "assert_url_allowed",
     "assert_url_syntax",
+    "guard_enabled",
     "is_ip_allowed",
     "join_environment_url",
     "resolve_pinned_target",

@@ -38,6 +38,9 @@ x-backend-env: &backend-env
   # Uvicorn 优雅停机等待秒数（需 < api 服务 stop_grace_period）
   UVICORN_GRACEFUL_SHUTDOWN: ${UVICORN_GRACEFUL_SHUTDOWN:-45}
   # ---------- 安全加固新增（R2 FINAL-08 / FINAL-13）----------
+  # SSRF 防护总开关：默认 false = 完全关闭 loopback/private/link-local 拦截（可访问 7.x/10.x
+  # 等内网地址）；生产环境建议显式设为 true 恢复拦截。放行列表 SSRF_ALLOWLIST_* 仍然生效。
+  SSRF_GUARD_ENABLED: ${SSRF_GUARD_ENABLED:-false}
   # SSRF 防护显式放行网段/主机（逗号分隔）；生产保持为空 = 禁止 loopback/private/link-local
   SSRF_ALLOWLIST_CIDRS: ${SSRF_ALLOWLIST_CIDRS:-}
   SSRF_ALLOWLIST_HOSTS: ${SSRF_ALLOWLIST_HOSTS:-}

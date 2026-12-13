@@ -257,6 +257,7 @@ def test_release_sh_rollback_has_schema_preflight() -> None:
     [
         "SSRF_ALLOWLIST_CIDRS",
         "SSRF_ALLOWLIST_HOSTS",
+        "SSRF_GUARD_ENABLED",
         "SECRET_KEY_PREVIOUS",
         "POSTGRES_MAX_CONNECTIONS",
         "POSTGRES_MAX_OVERFLOW",
@@ -277,6 +278,15 @@ def test_env_example_documents_new_variables(key: str) -> None:
     compose_text = COMPOSE_FILE.read_text(encoding="utf-8")
     if key != "UVICORN_GRACEFUL_SHUTDOWN":
         assert f"{key}: ${{{key}" in compose_text, key
+
+
+def test_ssrf_guard_defaults_off_for_upgraded_deployments() -> None:
+    """升级已有部署：远端旧 ``.env.docker`` 不含该键时，compose 默认必须是 false（放行内网）。"""
+    compose_text = COMPOSE_FILE.read_text(encoding="utf-8")
+    assert "SSRF_GUARD_ENABLED: ${SSRF_GUARD_ENABLED:-false}" in compose_text
+    env_text = ENV_EXAMPLE.read_text(encoding="utf-8")
+    assert re.search(r"^SSRF_GUARD_ENABLED=false$", env_text, flags=re.MULTILINE)
+    assert Settings.model_fields["ssrf_guard_enabled"].default is False
 
 
 def test_env_example_pool_budget_consistent_with_compose() -> None:

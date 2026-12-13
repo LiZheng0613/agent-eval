@@ -40,6 +40,21 @@ scope: Notifications / Generic Webhook / Python SPI / Event Catalog / Subscripti
 | `body_template` | string \| object | 否 | 否 | 留空发送标准信封 JSON；填写时经 [`services/templating/engine.py`](../../backend/agent_eval/services/templating/engine.py) Jinja2 沙箱渲染 |
 | `timeout_seconds` | float | 否 | 否 | 单次请求超时（1~15 秒，默认 5.0 秒） |
 
+#### 内网 / 私网目标放行
+
+平台提供 SSRF 出网防护，可拦截 loopback / private（`10.x`、`172.16/12`、`192.168/16`）/
+link-local / 保留网段目标，避免 Webhook 被用于 SSRF。该防护由总开关
+`SSRF_GUARD_ENABLED` 控制，**默认 `false`（关闭）**，因此默认即可直接配置 `7.x` /
+`10.x` 内网接收渠道；如需恢复拦截，可启用总开关或按最小范围放行：
+
+- **总开关（默认关闭）**：`SSRF_GUARD_ENABLED=true` 恢复全部网段拦截；总开关影响
+  平台**所有**出站目标（环境底座、LLM、遥测、Webhook），关闭期间仅保留 http/https、
+  禁止 URL 嵌入凭据、禁止跟随重定向；
+- **最小范围放行（开启总开关时使用）**：`SSRF_ALLOWLIST_CIDRS=10.20.0.0/16`（配合
+  `SSRF_ALLOWLIST_HOSTS=gateway.internal.example`），只放行指定网段 / 主机名。
+
+开关为进程启动时读取，修改后需重启后端进程生效。
+
 ### 2.2 模板可用上下文变量
 
 渲染 `body_template` 与 `headers` 时可直接使用以下变量：

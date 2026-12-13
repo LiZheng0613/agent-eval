@@ -22,6 +22,7 @@ from agent_eval.core.net_guard import (
     assert_url_syntax,
     is_ip_allowed,
     join_environment_url,
+    resolve_pinned_target,
 )
 from agent_eval.schemas.environment import EnvironmentCreate, EnvironmentUpdate, PreHookConfig
 from agent_eval.services.adapter.target_api import EnvContext, TargetApiAdapter
@@ -88,6 +89,45 @@ def test_allowlist_cidr_overrides_private_block(monkeypatch: pytest.MonkeyPatch)
     # 未放行的其他私网段仍然拦截
     assert is_ip_allowed(ipaddress.ip_address("192.168.1.1")) is False
     assert is_ip_allowed(ipaddress.ip_address("169.254.169.254")) is False
+
+
+def test_guard_switch_default_is_off() -> None:
+    """产品默认关闭 SSRF 总开关（SSRF_GUARD_ENABLED=false）。"""
+    from agent_eval.core.config import Settings
+
+    assert Settings.model_fields["ssrf_guard_enabled"].default is False
+
+
+def test_guard_switch_off_allows_private_loopback_and_special(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SSRF_GUARD_ENABLED=false：完全关闭网段拦截（含 7.x / 10.x / 元数据 / 回环）。"""
+    monkeypatch.setattr(settings, "ssrf_guard_enabled", False)
+    monkeypatch.setattr(settings, "ssrf_allowlist_cidrs", "")
+    monkeypatch.setattr(settings, "ssrf_allowlist_hosts", "")
+    for address in ("7.1.2.3", "10.1.2.3", "192.168.1.1", "127.0.0.1", "169.254.169.254", "fd00::1"):
+        assert is_ip_allowed(ipaddress.ip_address(address)) is True
+    # 语法层不再拦截 IP 字面量与 localhost
+    assert_url_syntax("http://10.1.2.3:8080/hooks", field="url")
+    assert_url_syntax("http://7.1.2.3/webhook", field="url")
+    assert_url_syntax("http://localhost:8001/v1", field="url")
+    # scheme 与嵌入凭据等 URL 语法约束仍然保留（httpx 本身也不接受这类目标）
+    with pytest.raises(SSRFBlockedError):
+        assert_url_syntax("ftp://10.1.2.3/x", field="url")
+    with pytest.raises(SSRFBlockedError):
+        assert_url_syntax("http://user:pw@10.1.2.3/", field="url")
+
+
+@pytest.mark.asyncio
+async def test_guard_switch_off_skips_dns_check_and_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "ssrf_guard_enabled", False)
+    monkeypatch.setattr(settings, "ssrf_allowlist_cidrs", "")
+    monkeypatch.setattr(settings, "ssrf_allowlist_hosts", "")
+    _fake_getaddrinfo(monkeypatch, ["10.1.2.3"])
+    await assert_url_allowed("http://channel.internal.example/hooks")
+    target = await resolve_pinned_target("http://channel.internal.example/hooks")
+    # 总开关关闭时直通解析：不固定 IP，由 httpx 自行解析（含内网 DNS / 多地址场景）
+    assert target.allowlisted is True
+    assert target.pinned_ip == ""
+    assert target.addresses == ()
 
 
 # ---------------------------------------------------------------------- #

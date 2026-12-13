@@ -22,6 +22,9 @@ os.environ.setdefault("MCP_ALLOW_DEV_BYPASS", "true")
 os.environ.setdefault("WORKER_ALLOW_LOCAL_CONTROL_STORE", "true")
 # P0-04 SSRF 防护：测试基座大量依赖本机回环 mock server（LLM 8001 / 被测 8002 / 取数 8003），
 # 这里仅在测试进程显式放行回环网段与 localhost；SSRF 专项测试会显式清空放行并验证拦截。
+# 产品默认 SSRF_GUARD_ENABLED=false（关闭网段拦截），但测试基座必须保持拦截逻辑生效，
+# 因此这里显式开启总开关；关闭态由 test_ssrf_guard.py 的开关用例单独覆盖。
+os.environ.setdefault("SSRF_GUARD_ENABLED", "true")
 os.environ.setdefault("SSRF_ALLOWLIST_CIDRS", "127.0.0.0/8,::1/128")
 os.environ.setdefault("SSRF_ALLOWLIST_HOSTS", "localhost")
 # 测试默认仅输出 stdout，避免在仓库内产生 logs/；日志落盘专用测试会显式 reconfigure。

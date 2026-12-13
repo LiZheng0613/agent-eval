@@ -289,6 +289,10 @@ class Settings(BaseSettings):
     slot_loss_policy: str = "WARN"
 
     # ---------- SSRF 防护（P0-04）----------
+    # 总开关：false（默认）= 完全关闭 loopback / private / link-local / reserved 网段拦截
+    # （仍保留 http/https 与嵌入凭据等 URL 语法校验）；true = 按策略拦截。
+    # 关闭后平台可访问 7.x / 10.x 等内网地址；生产环境应按需显式设置为 true。
+    ssrf_guard_enabled: bool = False
     # 显式放行的内网网段 / 主机名（逗号分隔）。生产默认空 = 禁止一切 loopback/private/
     # link-local 目标；开发/测试环境用于放行本地 mock server 或合法内网被测环境。
     ssrf_allowlist_cidrs: str = ""
