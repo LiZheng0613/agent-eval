@@ -1556,8 +1556,8 @@ onBeforeUnmount(() => {
             </div>
           </header>
           <div class="flex flex-1 flex-col px-4 py-3.5">
-            <div class="grid grid-cols-1 gap-5 lg:grid-cols-[1fr_1.05fr]">
-              <div>
+            <div class="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
+              <div class="min-w-0">
                 <div class="mb-2 flex items-center justify-between text-[10.5px] font-semibold text-ink-soft">
                   失败原因分布
                   <span class="text-[9.5px] font-normal text-ink-faint">共 {{ failureTotal }} 次</span>
@@ -1594,7 +1594,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div>
+              <div class="min-w-0">
                 <div class="mb-2 flex items-center justify-between text-[10.5px] font-semibold text-ink-soft">
                   Top 失败用例
                   <span class="text-[9.5px] font-normal text-ink-faint">按失败次数排序</span>
@@ -1603,8 +1603,8 @@ onBeforeUnmount(() => {
                   v-for="(item, index) in topFailedCases"
                   :key="item.case_id"
                   type="button"
-                  class="flex w-full items-center gap-2.5 border-b border-dashed border-line-soft py-1.5 text-left transition hover:bg-[#fafbff] last:border-b-0"
-                  :title="`查看用例 ${item.case_code || item.case_id} 的详情与历史执行`"
+                  class="flex w-full min-w-0 items-center gap-2.5 border-b border-dashed border-line-soft py-1.5 text-left transition hover:bg-[#fafbff] last:border-b-0"
+                  :title="`查看用例 ${item.case_code || item.case_id} 的详情与历史执行：${item.case_name || '未命名用例'}`"
                   @click="openCase(item.case_id)"
                 >
                   <span class="grid h-4 w-4 flex-none place-items-center rounded-[5px] bg-slate-100 text-[9px] font-bold text-slate-500">
@@ -1656,7 +1656,11 @@ onBeforeUnmount(() => {
         class="flex min-w-0 flex-col gap-4 max-[1240px]:grid max-[1240px]:grid-cols-2 max-[900px]:!grid-cols-1"
         :class="canExecution ? 'xl:col-start-2' : ''"
       >
-        <section v-if="canExecution" class="card flex flex-col">
+        <section
+          v-if="canExecution"
+          class="card flex flex-col"
+          :class="{ 'flex-1': !canEnvironment && !canCapability && !canOpsCard }"
+        >
           <header class="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
             <div class="min-w-0">
               <h2 class="panel-title">执行来源通过率</h2>
@@ -1697,7 +1701,11 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section v-if="canEnvironment || canCapability" class="card flex flex-col">
+        <section
+          v-if="canEnvironment || canCapability"
+          class="card flex flex-col"
+          :class="{ 'flex-1': !canOpsCard }"
+        >
           <header class="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
             <div class="min-w-0">
               <h2 class="panel-title">环境与数据源</h2>
@@ -1763,7 +1771,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section v-if="canOpsCard" class="card flex flex-col">
+        <section v-if="canOpsCard" class="card flex flex-1 flex-col">
           <header class="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
             <div class="min-w-0">
               <h2 class="panel-title">运营待办</h2>
@@ -1905,7 +1913,6 @@ onBeforeUnmount(() => {
                 </RouterLink>
                 <span v-else>取数 {{ capabilityTotal }}</span>
               </span>
-              <span class="ml-auto">20s 刷新</span>
             </div>
           </div>
         </section>
