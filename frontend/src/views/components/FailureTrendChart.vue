@@ -201,6 +201,7 @@ function rateLabel(value: number): string {
         :key="`label-${point.bucket}`"
         :x="LEFT + step * index"
         :y="BOTTOM + 17"
+        :text-anchor="index === 0 ? 'start' : index === points.length - 1 ? 'end' : 'middle'"
       >
         {{ point.label }}
       </text>
