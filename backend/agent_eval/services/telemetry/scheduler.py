@@ -787,7 +787,7 @@ async def run_telemetry_backfill(
 ) -> int:
     """扫描到期 PENDING/PARTIAL 记录并回填；返回成功处理条数。
 
-    ARCH-008：阶段 B 按 ``TELEMETRY_BACKFILL_CONCURRENCY``（默认 4）有界并发，
+    ARCH-008：阶段 B 按 ``TELEMETRY_BACKFILL_CONCURRENCY``（默认 8，可配置）有界并发，
     受 ``provider_slot`` 与锁截止时间双重保护，提升集中降级后的积压消化速度。
     """
     batch = int(limit or settings.telemetry_backfill_batch_size)

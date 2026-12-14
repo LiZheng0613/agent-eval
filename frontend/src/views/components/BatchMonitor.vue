@@ -51,8 +51,10 @@ const props = withDefaults(
     focusExecutionId?: number | null
     exporting?: boolean
     retryCandidates?: TaskRetryCandidates | null
+    /** 批量重拉调用链请求进行中（按钮禁用并显示「重拉中…」） */
+    refreshingTelemetry?: boolean
   }>(),
-  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', focusExecutionId: null, exporting: false, retryCandidates: null },
+  { live: false, executionTotal: 0, executionPage: 1, executionPageSize: 30, executionPageSizeOptions: () => [10, 20, 30, 50], latestPerCase: true, executionStatus: '', executionKeyword: '', executionMarkStatus: '', executionMinScore: null, executionMaxScore: null, executionSort: '', focusExecutionId: null, exporting: false, retryCandidates: null, refreshingTelemetry: false },
 )
 
 const emit = defineEmits<{
@@ -64,6 +66,7 @@ const emit = defineEmits<{
   (e: 'run-now'): void
   (e: 'stop-plan'): void
   (e: 'toggle-plan', active: boolean): void
+  (e: 'refresh-telemetry'): void
   (e: 'select-execution', executionId: number): void
   (e: 'open-case', caseId: number): void
   (e: 'retry-case', caseId: number): void
@@ -252,6 +255,16 @@ const canResume = computed(
 )
 const canRetryFailed = computed(() => hasAction('retry_failed', false))
 const canContinueRounds = computed(() => hasAction('continue_rounds', false))
+// 批量重拉调用链：具体批次（非计划配置行 / 非等待触发的计划）且已有执行记录；
+// 任务执行中也允许，后端只跳过在途执行。
+const canRefreshTelemetry = computed(
+  () =>
+    Boolean(props.task) &&
+    !isPlan.value &&
+    !planWaiting.value &&
+    props.task?.status !== 'PENDING' &&
+    (props.task?.total_cases ?? 0) > 0,
+)
 
 // 单用例重试：仅「用例最新」视图下展示，避免对历史尝试行误操作；
 // 整批执行期间禁止单用例重试，避免与批次执行并发写入同一用例结果。
@@ -895,6 +908,15 @@ onBeforeUnmount(clearFilterTimer)
           @click="emit('continue-rounds')"
         >
           继续剩余轮次
+        </button>
+        <button
+          v-if="canInProject('execution:retry') && canRefreshTelemetry"
+          class="btn-ghost btn-xs"
+          title="重新拉取本批次所有用例执行的外部调用链，并以最新数据覆盖已有调用链；执行中的用例会跳过"
+          :disabled="refreshingTelemetry"
+          @click="emit('refresh-telemetry')"
+        >
+          {{ refreshingTelemetry ? '重拉中…' : '重拉调用链' }}
         </button>
       </div>
     </header>

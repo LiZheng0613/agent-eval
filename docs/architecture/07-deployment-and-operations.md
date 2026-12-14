@@ -125,7 +125,7 @@ docker compose exec -T api python -m agent_eval.ops_cli cleanup-logs --dry-run -
 | `WORKER_CAPACITY_MODE` | `auto` | `auto` 按 cgroup 推导；`fixed` 直接取 `WORKER_MAX_CONCURRENCY` |
 | `WORKER_MAX_CONCURRENCY` / `WORKER_FALLBACK_CONCURRENCY` / `WORKER_MIN_CONCURRENCY` | `500` / `20` / `10` | 硬上限 / 无 cgroup 回退 / 推导下限 |
 | `WORKER_MEMORY_LIMIT` / `WORKER_MEMORY_HEADROOM_MB` / `WORKER_PER_CASE_MEMORY_MB` | `2g` / `512` / `8` | 容器内存规格与单在途用例估算 |
-| `TRACE_WRITE_CONCURRENCY` / `LLM_JUDGE_MAX_CONCURRENCY` / `TELEMETRY_BACKFILL_CONCURRENCY` | `4` / `16` / `4` | Trace 写盘 / 裁判削峰 / 遥测阶段 B 并发上限 |
+| `TRACE_WRITE_CONCURRENCY` / `LLM_JUDGE_MAX_CONCURRENCY` / `TELEMETRY_BACKFILL_CONCURRENCY` | `4` / `16` / `8` | Trace 写盘 / 裁判削峰 / 遥测阶段 B 并发上限 |
 | `CASE_LEASE_SECONDS` / `CASE_LEASE_RENEW_SECONDS` / `CASE_HARD_TIMEOUT_SECONDS` | `60` / `15` / `1200` | 租约、批量续租周期与单用例硬超时 |
 | `APPROVAL_TTL_DAYS` | `14` | 审批单自动过期天数（`USER_REGISTRATION` 不过期） |
 | `CACHE_ENABLED` / `CACHE_AUTHZ_TTL_SECONDS` / `CACHE_ASSET_TTL_SECONDS` / `CACHE_STATS_TTL_SECONDS` | `true` / `60` / `120` / `30` | Valkey 多租户只读缓存开关与 TTL |

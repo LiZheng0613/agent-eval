@@ -120,7 +120,7 @@ scope: Environment / Auth Pipeline / CookieJar / Templating / Extractors / Telem
 ### 4.1 两阶段采集与状态流转
 
 1. **阶段 A（同步采集 `collect_session_sync`）**：主对话结束后尝试拉取会话级实时轨迹，受 `sync_timeout_seconds`（默认 3s）硬限制，超时或 Provider 并发槽位满立即降级为 `PENDING`，**绝不阻塞主对话与判分 SLA**。若底座仅配置了同步轨道而无异步管线，会在冷盘标记 `pending_sync_fallback=True` 交由阶段 B 补拉。
-2. **阶段 B（异步回填 `collect_turns_async`）**：由 `cron` 周期调度（`TELEMETRY_BACKFILL_CONCURRENCY` 默认 4），按 `async_retry_delays`（默认 `[5, 15, 45, 120]` 秒）退避重试，支持受控 Provider 槽位限流（槽位满顺延不消耗重试次数）；合并落盘前在 `FOR UPDATE` 行锁内校验 `reclaim_count` 围栏，且绝不覆写同步主回答与判分字段。
+2. **阶段 B（异步回填 `collect_turns_async`）**：由 `cron` 周期调度（`TELEMETRY_BACKFILL_CONCURRENCY` 默认 8，可按部署规格通过环境变量调整），按 `async_retry_delays`（默认 `[5, 15, 45, 120]` 秒）退避重试，支持受控 Provider 槽位限流（槽位满顺延不消耗重试次数）；合并落盘前在 `FOR UPDATE` 行锁内校验 `reclaim_count` 围栏，且绝不覆写同步主回答与判分字段。
 3. **四态展示**：`NONE` / `PENDING` / `PARTIAL` / `ENRICHED` / `FAILED`；前端 `TelemetryTrackPanel` 按 `track_key` 动态渲染多轨道与 SQL/Cypher 结果二维表，支持手工重拉（`POST /executions/{id}/telemetry/refresh` 或 MCP `refresh_execution_telemetry`）。
 
 ### 4.2 模式 A：`GENERIC_HTTP` 声明式配置字典（零代码）

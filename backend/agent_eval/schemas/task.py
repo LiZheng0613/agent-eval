@@ -151,6 +151,21 @@ class TaskBatchDeleteResult(BaseModel):
     message: str
 
 
+class TaskTelemetryRefreshResult(BaseModel):
+    """批量任务级「重拉调用链」受理结果。
+
+    ``queued`` 为已重新排入阶段 B 回填队列的执行数；``skipped_inflight`` 为仍在
+    执行中（QUEUED / RUNNING）而被跳过的执行数；``background`` 表示仅同步轨道
+    底座的冷盘标记仍在后台协程写入，记录会分批翻转为 PENDING。
+    """
+
+    task_id: int
+    queued: int
+    skipped_inflight: int = 0
+    background: bool = False
+    message: str
+
+
 class TaskOut(ORMModel):
     id: int
     code: str

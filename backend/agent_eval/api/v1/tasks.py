@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import re
 import tempfile
@@ -36,9 +37,18 @@ from starlette.background import BackgroundTask
 from agent_eval.api.v1.environments import assert_environment_access
 from agent_eval.api.v1.serializers import EXECUTION_ITEM_COLUMNS, task_to_out
 from agent_eval.core.asset_scope import resolve_l2_map_by_codes
-from agent_eval.core.authz import get_current_project, require_module_access, require_permission
+from agent_eval.core.authz import (
+    get_current_project,
+    require_module_access,
+    require_permission,
+)
 from agent_eval.core.config import settings
-from agent_eval.core.context import CurrentUser, current_project_id_var
+from agent_eval.core.context import (
+    CurrentUser,
+    current_domain_code_var,
+    current_project_id_var,
+    current_project_stage_var,
+)
 from agent_eval.core.control_store import control_store
 from agent_eval.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from agent_eval.core.logging import get_logger
@@ -66,6 +76,7 @@ from agent_eval.models.gold_query import FactResult
 from agent_eval.models.prompt_template import PromptTemplate
 from agent_eval.models.task import BatchTask
 from agent_eval.models.task_retry import CaseRetryRequest as CaseRetryQueue
+from agent_eval.models.telemetry_provider import TelemetryProvider
 from agent_eval.models.test_case import TestCase
 from agent_eval.schemas.case import CaseExecutionItem
 from agent_eval.schemas.common import MessageResponse, Page
@@ -86,6 +97,7 @@ from agent_eval.schemas.task import (
     TaskRunSummary,
     TaskRuntimeUpdate,
     TaskScheduleUpdate,
+    TaskTelemetryRefreshResult,
 )
 from agent_eval.services.analysis_progress import compute_analysis_progress
 from agent_eval.services.engine.chain_state import ChainRound, ChainState, derive_chain_state
@@ -141,6 +153,12 @@ from agent_eval.services.io.multi_round_report import (
 )
 from agent_eval.services.io.streaming_excel import write_task_results_workbook
 from agent_eval.services.storage.hydrate import hydrate_execution_records
+from agent_eval.services.telemetry.batch_refresh import (
+    enqueue_task_telemetry_refresh,
+    select_task_telemetry_targets,
+    spawn_task_telemetry_refresh,
+)
+from agent_eval.services.telemetry.scheduler import is_sync_only_track
 
 logger = get_logger(__name__)
 
@@ -1836,6 +1854,106 @@ async def retry_case(
     if not await scheduler.retry_case(task_id, case_id, requested_by=operator):
         raise ConflictError("任务正在运行或已终止，无法发起单用例重试")
     return MessageResponse(message="已提交单用例重试，结果将实时更新")
+
+
+#: 批量重拉冷却：与单笔重拉一致，按 ``项目:任务`` 固定窗口限流（多实例一致）。
+_TASK_TELEMETRY_REFRESH_LIMIT = 1
+
+
+@router.post(
+    "/{task_id}/telemetry/refresh",
+    response_model=TaskTelemetryRefreshResult,
+    summary="批量重拉外部调用链",
+    # 任务路由的模块级写权限不含 execution:annotate，这里与其他任务级写操作对齐，
+    # 统一要求 execution:retry。
+    dependencies=[Depends(require_permission("execution:retry"))],
+)
+async def refresh_task_telemetry(
+    task_id: int, db: AsyncSession = Depends(get_db)
+) -> TaskTelemetryRefreshResult:
+    """把批次内所有已结束执行的外部调用链无条件重新拉取并覆盖。
+
+    用于底座延迟上报调用链、阶段 B 有限退避已收敛（ENRICHED / FAILED）之后的
+    手工补救：不论此前状态一律重置为 PENDING、attempts=0 重新走完整退避序列；
+    仍在执行中的用例跳过。任务未结束也允许操作，只会跳过在途执行。
+    """
+    task = await _get_task(db, task_id)
+    if _is_plan(task):
+        raise ConflictError("计划配置行没有执行记录，请在其历次执行中选择具体批次重拉调用链")
+    # 与单笔重拉同口径：校验任务环境仍绑定可用底座，避免整批空转收敛 FAILED。
+    env = (
+        await db.get(Environment, task.environment_id) if task.environment_id else None
+    )
+    if env is None or env.telemetry_provider_id is None:
+        raise ConflictError("任务所属环境未绑定外部调用链底座，无法重拉")
+    provider = await db.scalar(
+        select(TelemetryProvider).where(
+            TelemetryProvider.id == int(env.telemetry_provider_id),
+            TelemetryProvider.is_active.is_(True),
+            TelemetryProvider.deprecated_at.is_(None),
+        )
+    )
+    if provider is None:
+        raise ConflictError("任务所属环境绑定的底座已停用或弃用，无法重拉")
+
+    targets, skipped_inflight = await select_task_telemetry_targets(
+        db, task_id=task_id, environment_id=int(env.id)
+    )
+    if not targets:
+        detail = f"（{skipped_inflight} 条用例仍在执行中）" if skipped_inflight else ""
+        raise ConflictError(f"该任务下没有可重拉的执行记录{detail}")
+
+    cooldown = max(1, math.ceil(float(settings.telemetry_refresh_cooldown_seconds)))
+    allowed = await control_store.consume_rate_limit(
+        "task:telemetry_refresh",
+        f"{current_project_id()}:{task_id}",
+        limit=_TASK_TELEMETRY_REFRESH_LIMIT,
+        window_seconds=cooldown,
+    )
+    if not allowed:
+        raise ConflictError("重拉调用链过于频繁，请稍后再试")
+
+    project_id = int(current_project_id() or 0)
+    stage = current_project_stage_var.get()
+    domain_code = current_domain_code_var.get()
+    skip_note = f"，跳过 {skipped_inflight} 条执行中的用例" if skipped_inflight else ""
+    if is_sync_only_track(provider, dict(getattr(env, "telemetry_binding", None) or {})):
+        # AUDIT-019：仅同步轨道的底座要先写冷盘 pending_sync_fallback 标记，阶段 B
+        # 才会真正再次请求底座；逐文件 I/O 交由后台协程分批完成，请求立即返回。
+        spawn_task_telemetry_refresh(
+            targets,
+            task_id=task_id,
+            project_id=project_id,
+            stage=stage,
+            domain_code=domain_code,
+        )
+        return TaskTelemetryRefreshResult(
+            task_id=task_id,
+            queued=len(targets),
+            skipped_inflight=skipped_inflight,
+            background=True,
+            message=(
+                f"已提交 {len(targets)} 条执行的调用链重拉，正在后台排入回填队列{skip_note}"
+            ),
+        )
+    queued = await enqueue_task_telemetry_refresh(
+        targets,
+        task_id=task_id,
+        sync_only=False,
+        project_id=project_id,
+        stage=stage,
+        domain_code=domain_code,
+    )
+    return TaskTelemetryRefreshResult(
+        task_id=task_id,
+        queued=queued,
+        skipped_inflight=skipped_inflight,
+        background=False,
+        message=(
+            f"已将 {queued} 条执行重新排入调用链回填队列，"
+            f"完成后将以最新调用链覆盖原有数据{skip_note}"
+        ),
+    )
 
 
 @router.get(

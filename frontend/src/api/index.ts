@@ -89,6 +89,7 @@ import type {
   SystemUserDetail,
   TaskMetrics,
   TaskRetryCandidates,
+  TaskTelemetryRefreshResult,
   TriageAssignee,
   TriageBulkPayload,
   TriageBulkResult,
@@ -695,6 +696,9 @@ export const api = {
     retryFailed: (id: number) => http.post<MessageResponse>(`/tasks/${id}/retry-failed`),
     continueRounds: (id: number) => http.post<BatchTask>(`/tasks/${id}/continue-rounds`),
     resume: (id: number) => http.post<MessageResponse>(`/tasks/${id}/resume`),
+    /** 批量重拉整个任务所有已结束执行的外部调用链（覆盖旧数据） */
+    refreshTelemetry: (id: number) =>
+      http.post<TaskTelemetryRefreshResult>(`/tasks/${id}/telemetry/refresh`),
     retryCase: (taskId: number, caseId: number) =>
       http.post<MessageResponse>(`/tasks/${taskId}/cases/${caseId}/retry`),
     retryCases: (taskId: number, caseIds: number[]) =>

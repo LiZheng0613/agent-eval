@@ -1255,6 +1255,30 @@ async function retryCase(caseId: number): Promise<void> {
   }
 }
 
+const refreshingTelemetry = ref(false)
+
+/** 批量重拉：把批次内所有已结束执行的外部调用链重新拉取并覆盖，由后端异步回填。 */
+async function refreshTaskTelemetry(): Promise<void> {
+  if (!task.value || refreshingTelemetry.value) return
+  const ok = await confirm({
+    title: '重拉调用链',
+    message: `确定重新拉取「${task.value.code}」中所有用例执行的调用链吗？`,
+    detail:
+      '无论此前是否已拉取，都会重新向底座请求并以最新数据覆盖；仍在执行中的用例会跳过。拉取在后台进行，完成后各用例详情页可查看最新调用链。',
+    confirmText: '开始重拉',
+  })
+  if (!ok) return
+  refreshingTelemetry.value = true
+  try {
+    const result = await api.tasks.refreshTelemetry(task.value.id)
+    toast.success(result.message)
+  } catch (exc) {
+    reportError(exc)
+  } finally {
+    refreshingTelemetry.value = false
+  }
+}
+
 async function exportResults(format: 'xlsx' | 'jsonl' = 'xlsx'): Promise<void> {
   if (!task.value || exporting.value) return
   exporting.value = true
@@ -1795,11 +1819,13 @@ onBeforeUnmount(() => {
             :execution-sort="executionSort"
             :exporting="exporting"
             :retry-candidates="retryCandidates"
+            :refreshing-telemetry="refreshingTelemetry"
             @start="startTask"
             @abort="abortTask"
             @resume="resumeTask"
             @retry-failed="retryFailedTask"
             @continue-rounds="continueRoundsTask"
+            @refresh-telemetry="refreshTaskTelemetry"
             @run-now="runPlanNow"
             @stop-plan="stopPlan"
             @toggle-plan="togglePlan"
@@ -1836,11 +1862,13 @@ onBeforeUnmount(() => {
         :execution-sort="executionSort"
         :exporting="exporting"
         :retry-candidates="retryCandidates"
+        :refreshing-telemetry="refreshingTelemetry"
         @start="startTask"
         @abort="abortTask"
         @resume="resumeTask"
         @retry-failed="retryFailedTask"
         @continue-rounds="continueRoundsTask"
+        @refresh-telemetry="refreshTaskTelemetry"
         @run-now="runPlanNow"
         @stop-plan="stopPlan"
         @toggle-plan="togglePlan"

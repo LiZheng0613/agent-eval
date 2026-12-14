@@ -317,8 +317,9 @@ class TestGdeCustomProvider(TelemetryProviderContractTest):
 
 1. Trace 页头状态胶囊：`PENDING` → `PARTIAL` → `ENRICHED` / `FAILED`。
 2. 「重拉调用链」按钮在 `PENDING` / `PARTIAL` / `FAILED` / `ENRICHED` 均可见：`PENDING`/`PARTIAL` 会同时轻量自动刷新；`FAILED` 手工重拉会把 `telemetry_attempts` 重置为 0，重新走完整退避序列；`ENRICHED` 也可再次重拉。冷却默认 10s（由 `control_store` 固定窗口限流，多实例一致）。
-3. `execution_record.telemetry_attempts` 查看重试次数；`.json.zst` 根键 `telemetry.last_error` 查看错因。
-4. 抽屉「执行」Tab 顶部轨道切换器可对照同步调用链与外部多轨，确认是否互不覆盖。
+3. **批量任务级重拉**（`POST /tasks/{task_id}/telemetry/refresh`，任务详情页「重拉调用链」按钮）：底座因网络 / 阻塞延迟一两个小时才上报调用链、阶段 B 有限退避已收敛（`ENRICHED` / `FAILED`）时使用。一次把批次内所有已结束执行（不论此前 `NONE` / `ENRICHED` / `FAILED` / `PARTIAL`）重置为 `PENDING`、`telemetry_attempts=0`，由阶段 B 按 `track_key` 整轨覆盖旧数据；`QUEUED` / `RUNNING` 的在途执行跳过并在返回中计数。仅同步轨道的底座需先写冷盘 `pending_sync_fallback` 标记（逐文件 I/O），由后台协程分批完成，接口立即返回 `background=true`。冷却同样 10s（按 `项目:任务` 限流）。
+4. `execution_record.telemetry_attempts` 查看重试次数；`.json.zst` 根键 `telemetry.last_error` 查看错因。
+5. 抽屉「执行」Tab 顶部轨道切换器可对照同步调用链与外部多轨，确认是否互不覆盖。
 
 ---
 

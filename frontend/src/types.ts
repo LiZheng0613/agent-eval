@@ -1753,6 +1753,18 @@ export interface CaseRetryResult {
   message: string
 }
 
+/** 批量任务级「重拉调用链」受理结果 */
+export interface TaskTelemetryRefreshResult {
+  task_id: number
+  /** 已重新排入回填队列的执行数 */
+  queued: number
+  /** 仍在执行中被跳过的执行数 */
+  skipped_inflight: number
+  /** 仅同步轨道底座：冷盘标记仍在后台写入，记录会分批翻转为 PENDING */
+  background: boolean
+  message: string
+}
+
 export interface StatusDistribution {
   PASS: number
   FAIL: number

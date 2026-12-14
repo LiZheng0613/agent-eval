@@ -223,7 +223,9 @@ class Settings(BaseSettings):
     # ARCH-008：单次遥测客户端内部最大连接数（仅约束单次插件调用内的子请求并发）。
     telemetry_client_max_connections: int = 20
     # ARCH-008：阶段 B 异步回填并发度（受 provider_slot 与锁截止时间双重保护）。
-    telemetry_backfill_concurrency: int = 4
+    # 真正的底座保护是各 Provider 自身的 max_concurrency（默认 20）；这里是跨底座的
+    # 进程级上限。批量重拉一个上千条的批次时 4 会把回填拖到十几分钟，默认放宽到 8。
+    telemetry_backfill_concurrency: int = 8
     # 默认同步阶段超时（provider 未显式配置时兜底）。
     telemetry_default_sync_timeout_seconds: float = 3.0
     # 手工重拉冷却秒数（同一执行防刷）。
