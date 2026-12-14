@@ -3,7 +3,7 @@ doc_id: FEATURE-05
 title: 执行引擎、并发治理、多租户读缓存与数据保留
 status: Accepted
 version: 2.0.0
-updated: 2026-12-07
+updated: 2026-12-14
 scope: Worker Engine / Concurrency / Capacity / Read Cache / Trace Storage / Data Retention
 ---
 
@@ -19,9 +19,9 @@ scope: Worker Engine / Concurrency / Capacity / Read Cache / Trace Storage / Dat
 
 | 治理维度 | 限制项 | 保护对象 | 配置位置 | 默认值 / 范围 | 持有生命周期 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **业务公平配额** | 项目最大并发 | 跨项目公平性 | `project.max_concurrency` | 5（1–2000） | 抢占至执行终态 |
+| **业务公平配额** | 项目最大并发 | 跨项目公平性 | `project.max_concurrency` | 5（1–2000） | 抢占至执行终态；**调试入口同样借用** |
 | **业务公平配额** | 任务并发 | 单任务准入速率 | `batch_task.concurrency` | 3（1–200） | 抢占至执行终态 |
-| **下游容量保护** | 环境并发 | 被测 Agent 承载力 | `environment.max_concurrency` | 10（1–1000） | 抢占至执行终态（长阻塞期间不释放） |
+| **下游容量保护** | 环境并发 | 被测 Agent 承载力 | `environment.max_concurrency` | 10（1–1000） | 抢占至执行终态（长阻塞期间不释放）；**调试入口同样借用** |
 | **下游容量保护** | 外部底座并发 | 共享遥测平台（跨环境） | `telemetry_provider.max_concurrency` | 20（1–1000） | **仅在遥测 API 调用期间持有** |
 | **容器物理承载** | Worker 有效容量 | 容器内存与 FD 上限 | `WORKER_CAPACITY_MODE` + `WORKER_MAX_CONCURRENCY` / `WORKER_FALLBACK_CONCURRENCY` | 硬上限 500；回退 20 | Worker 进程 `_in_flight` 槽位 |
 | **集中返回削峰** | Trace 写盘并发 | CPU / 内存与磁盘 I/O | `TRACE_WRITE_CONCURRENCY` | 4（2 vCPU）/ 8（4+ vCPU） | 写盘序列/压缩/落盘期间（**不持 DB 锁排队**） |
@@ -42,6 +42,10 @@ scope: Worker Engine / Concurrency / Capacity / Read Cache / Trace Storage / Dat
    - **行锁临界区禁止 Redis 往返**：终态 / 轮次落库仅在短事务内做 `SELECT ... FOR UPDATE` 围栏复核与 DB 列写入，任务终止意图复核改读同事务 `batch_task.control_state`，Redis 控制位与 epoch 刷新全部移到提交之后，避免 5s socket 超时拖住行锁。
 4. **Provider 调用层槽位（`services/telemetry/slot.py`）**：
    - Valkey ZSET `slot:provider:{provider_id}`，动态 TTL `max(60, call_timeout * 2 + 30)`；阶段 A 槽位满立即降级 `PENDING`（仅同步底座标记 `pending_sync_fallback=True` 交阶段 B 补拉）；阶段 B 拿不到槽位顺延 5–15s 且**不递增 `telemetry_attempts`**；集群级指标通过 Valkey 聚合输出至 `/ops/workers` 与 `/metrics`。
+5. **调试入口借用同一治理槽位（`services/engine/debug_slot.py`）**：
+   - 单条用例调试 `POST /cases/{id}/debug`、调试发送消息 `POST /environments/{id}/debug-chat` 与同域代理调试 `domain-debug/{id}/debug-chat` 在 API 进程内执行、不经 Worker 认领，此前完全绕过四维治理；现统一借出与批量任务**完全相同**的 `slot:project:{project_id}` + `slot:environment:{env_id}`（上限取 `project.max_concurrency` / `environment.max_concurrency`），与批量任务共享被测 Agent 承载力，防止大量操作人员同时调试击穿下游；
+   - 满额时在 `DEBUG_SLOT_WAIT_SECONDS`（默认 5s，0 = 立即拒绝）内带抖动短轮询，仍失败返回 `429 DEBUG_CONCURRENCY_LIMIT`；槽位持有至本次调试结束（单条调试 TTL = `CASE_HARD_TIMEOUT_SECONDS + 60`，调试发送消息 TTL = `environment.timeout_seconds + 30`），`finally` 无条件归还；
+   - **fail-open**：Valkey 瞬断时记录 `DEBUG_SLOT_DEGRADED` 后放行，但仍以 DB 侧 `RUNNING` 计数封顶（与 `claim_batch` 的 AUDIT-024 兜底一致，Valkey 重启窗口内不会按满额放行）；指标 `debug_slot_acquire_total` / `debug_slot_timeout_total` 写入 Valkey `metrics:debug_slot`。
 
 ### 1.2 Worker 容器自适配容量（`services/engine/capacity.py`）
 

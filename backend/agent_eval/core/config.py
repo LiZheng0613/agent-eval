@@ -282,6 +282,9 @@ class Settings(BaseSettings):
     # 环境级并发上限（deprecated）：仅作旧配置兼容与兜底，实际抢占已下沉至
     # environment.max_concurrency（ARCH-008）。新部署应保持默认值，不再依赖该字段。
     environment_concurrency_limit: int = 10
+    # 调试入口（单条用例调试 / 调试发送消息 / 同域代理调试）借用项目 + 环境槽位时的
+    # 最长等待秒数；超时返回 429。0 表示不等待、满额立即拒绝。
+    debug_slot_wait_seconds: float = 5.0
     # Redis 并发槽位 TTL：Worker 每 15s 同步续期；进程崩溃后最多 90s 自动释放。
     concurrency_slot_ttl_seconds: int = 90
     # ARCH-005 Fix-4：Valkey 可达但连续 >=3 次槽位丢失时的分级策略。
@@ -449,6 +452,8 @@ class Settings(BaseSettings):
             raise ValueError("LLM_JUDGE_MAX_CONCURRENCY 必须 >= 0")
         if self.environment_concurrency_limit < 1:
             raise ValueError("ENVIRONMENT_CONCURRENCY_LIMIT 必须 >= 1")
+        if self.debug_slot_wait_seconds < 0:
+            raise ValueError("DEBUG_SLOT_WAIT_SECONDS 必须 >= 0")
         return self
 
     @property

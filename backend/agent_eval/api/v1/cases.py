@@ -47,6 +47,7 @@ from agent_eval.core.authz import (
 from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, ProjectInfo, current_project_stage_var
 from agent_eval.core.exceptions import (
+    AppError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -118,6 +119,7 @@ from agent_eval.schemas.common import MessageResponse, Page
 from agent_eval.schemas.task import ExecutionDetail
 from agent_eval.services.author import generate_case_drafts
 from agent_eval.services.case_workbench import fields as field_service
+from agent_eval.services.engine.debug_slot import build_debug_holder, debug_concurrency_slots
 from agent_eval.services.engine.executor import CaseExecutor
 from agent_eval.services.facts import (
     VERIFIED_STATUSES,
@@ -2903,12 +2905,54 @@ async def debug_case(
     await db.commit()
     # 环境来源优先级：payload > 用例绑定 > 草稿覆盖；三者统一经过下方归属校验。
     effective_env_id = payload.environment_id or case.environment_id or override_env_id
+    env_max_concurrency = 0
     if effective_env_id:
         env = await db.get(Environment, effective_env_id)
         if env is None or not env.is_active:
             raise ValidationError("指定环境不存在或已停用")
         assert_environment_access(env, user)
+        env_max_concurrency = int(env.max_concurrency or 0)
 
+    # 调试执行与批量任务共用项目 / 环境并发槽位：满额时短暂等待后 429，
+    # 避免大量操作人员同时调试击穿被测 Agent；槽位持有至执行终态（含取消收口）。
+    async with debug_concurrency_slots(
+        project_id=current_project_id(),
+        environment_id=effective_env_id,
+        environment_limit=env_max_concurrency,
+        holder=build_debug_holder("debug", case.id),
+        ttl_seconds=float(settings.case_hard_timeout_seconds) + 60.0,
+        wait_seconds=float(settings.debug_slot_wait_seconds),
+    ) as acquired:
+        if not acquired:
+            raise AppError(
+                "当前项目 / 环境并发已满（含批量任务与其他调试），请稍后再试",
+                code="DEBUG_CONCURRENCY_LIMIT",
+                status_code=429,
+            )
+        return await _run_debug_execution(
+            request,
+            db,
+            executor,
+            case=case,
+            snapshot=snapshot,
+            draft=payload.draft,
+            effective_env_id=effective_env_id,
+            enable_self_check=payload.enable_self_check,
+        )
+
+
+async def _run_debug_execution(
+    request: Request,
+    db: AsyncSession,
+    executor: CaseExecutor,
+    *,
+    case: TestCase,
+    snapshot: dict[str, Any],
+    draft: bool,
+    effective_env_id: int | None,
+    enable_self_check: bool,
+) -> ExecutionDetail:
+    """在已持有调试并发槽位的前提下执行单条调试（硬超时 / 断连取消）。"""
     # P2-06：调试执行加硬超时，并监听客户端断开；超时 / 断连后取消执行并落 ERROR(HARD_TIMEOUT)
     started_execution_id: int | None = None
 
@@ -2925,9 +2969,9 @@ async def debug_case(
             case_version=case.current_version,
             snapshot=snapshot,
             # 草稿试跑标记为 SANDBOX：保留执行轨迹，但排除在趋势 / 通过率统计之外
-            source=ExecutionSource.SANDBOX if payload.draft else ExecutionSource.DEBUG,
+            source=ExecutionSource.SANDBOX if draft else ExecutionSource.DEBUG,
             environment_id=effective_env_id,
-            enable_self_check=payload.enable_self_check,
+            enable_self_check=enable_self_check,
             on_started=_on_started,
             timeout_event=timeout_event,
         )

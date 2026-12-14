@@ -20,9 +20,11 @@ from agent_eval.core.authz import (
     require_module_access,
     require_permission,
 )
+from agent_eval.core.config import settings
 from agent_eval.core.context import CurrentUser, current_project_stage_var
 from agent_eval.core.crypto import decrypt_value, encrypt_value, mask_value
 from agent_eval.core.exceptions import (
+    AppError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
@@ -83,6 +85,7 @@ from agent_eval.services.adapter.target_api import (
     now_iso,
 )
 from agent_eval.services.capability.placeholders import redact_secrets
+from agent_eval.services.engine.debug_slot import build_debug_holder, debug_concurrency_slots
 from agent_eval.services.telemetry.secret_scope import (
     collect_environment_secret_values,
     collect_sensitive_literals,
@@ -1020,6 +1023,11 @@ async def debug_chat(
         raise NotFoundError("调试用例不存在或已删除")
 
     ctx = EnvContext.from_orm(env)
+    # 事务释放（下方 rollback）后 ORM 属性不可再懒加载，提前快照并发治理所需字段
+    env_project_id = int(env.project_id) if env.project_id is not None else None
+    env_max_concurrency = int(env.max_concurrency or 0)
+    env_timeout_seconds = float(env.timeout_seconds or 60.0)
+    env_id_value = int(env.id)
     secret_keys = (
         {item.key for item in env.variables if item.is_secret}
         if not _can_reveal_env_secret(user, env)
@@ -1061,15 +1069,33 @@ async def debug_chat(
     result: Any = None
     ok = True
     message = "调试消息发送成功"
+    # 调试发送消息与批量任务共用项目 / 环境并发槽位，持有至本次目标请求结束；
+    # TTL 按环境接口超时推导，调用未结束时槽位不会提前过期。
     try:
-        result = await adapter.chat(
-            query=query,
-            session_id=session_id,
-            extra_variables=case_vars,
-        )
+        async with debug_concurrency_slots(
+            project_id=env_project_id,
+            environment_id=env_id_value,
+            environment_limit=env_max_concurrency,
+            holder=build_debug_holder("debug-chat", env_id_value),
+            ttl_seconds=env_timeout_seconds + 30.0,
+            wait_seconds=float(settings.debug_slot_wait_seconds),
+        ) as acquired:
+            if not acquired:
+                raise AppError(
+                    "当前项目 / 环境并发已满（含批量任务与其他调试），请稍后再试",
+                    code="DEBUG_CONCURRENCY_LIMIT",
+                    status_code=429,
+                )
+            result = await adapter.chat(
+                query=query,
+                session_id=session_id,
+                extra_variables=case_vars,
+            )
     except TargetApiError as exc:
         ok = False
         message = str(exc)
+    except AppError:
+        raise
     except Exception as exc:
         ok = False
         message = f"{type(exc).__name__}: {exc}"
