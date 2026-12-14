@@ -434,7 +434,9 @@ onBeforeUnmount(() => {
           <header class="flex items-start justify-between gap-3 border-b border-line-soft px-4 py-3">
             <div>
               <h2 class="panel-title">失败趋势</h2>
-              <p class="mt-0.5 text-[10px] text-slate-500">按问题归属堆叠 · {{ range === '24h' ? '每 2 小时' : '每日' }}</p>
+              <p class="mt-0.5 text-[10px] text-slate-500">
+                按问题归属堆叠 · {{ range === '24h' ? '每 2 小时' : '每日' }} · 右端为当前
+              </p>
             </div>
             <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[10px]" role="group" aria-label="趋势指标">
               <button class="rounded-md px-2 py-1" :class="metric === 'count' ? 'bg-white font-semibold text-brand shadow-sm' : 'text-slate-500'" :aria-pressed="metric === 'count'" @click="metric = 'count'">失败次数</button>
@@ -485,19 +487,6 @@ onBeforeUnmount(() => {
           <div class="mt-1 flex items-center gap-3 border-t border-line-soft px-3 py-2 text-[9.5px] text-slate-500">
             <span>新增 <b class="text-slate-700">{{ num(analytics.new_vs_recurring.new) }}</b></span>
             <span>复发 <b class="text-slate-700">{{ num(analytics.new_vs_recurring.recurring) }}</b></span>
-            <span class="ml-auto h-1 w-[76px] overflow-hidden rounded-full bg-indigo-500">
-              <i
-                class="block h-full bg-amber-400"
-                :style="{
-                  width: `${Math.round(
-                    (analytics.new_vs_recurring.recurring /
-                      Math.max(1, analytics.new_vs_recurring.new + analytics.new_vs_recurring.recurring)) *
-                      100,
-                  )}%`,
-                  marginLeft: 'auto',
-                }"
-              />
-            </span>
           </div>
         </section>
       </div>

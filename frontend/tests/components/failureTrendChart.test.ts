@@ -47,4 +47,25 @@ describe('FailureTrendChart 横轴标签', () => {
     expect(xLabels[1].attributes('text-anchor')).toBe('middle')
     expect(xLabels[xLabels.length - 1].attributes('text-anchor')).toBe('end')
   })
+
+  it('失败率高于 25% 时按数据动态缩放，纵轴覆盖 100% 且折线不冲出绘图区', () => {
+    const wrapper = mount(FailureTrendChart, {
+      props: {
+        points: [
+          { ...POINTS[0], label: '18:00', failure_rate: 100, failures: 2, executions: 2 },
+        ],
+        visibleIssues: ['SYSTEM'],
+        metric: 'rate' as const,
+      },
+    })
+    const texts = wrapper.findAll('text').map((node) => node.text())
+    expect(texts).toContain('100%')
+    const polyline = wrapper.find('polyline')
+    expect(polyline.exists()).toBe(true)
+    for (const point of polyline.attributes('points')!.trim().split(' ')) {
+      const y = Number(point.split(',')[1])
+      expect(y).toBeGreaterThanOrEqual(12)
+      expect(y).toBeLessThanOrEqual(164)
+    }
+  })
 })

@@ -19,23 +19,29 @@ const BOTTOM = 164
 const hovered = ref<number | null>(null)
 
 const countScale = computed(() => {
-  const max = Math.max(
-    1,
-    ...props.points.map((point) =>
-      props.visibleIssues.reduce((sum, key) => sum + (point.by_issue[key] || 0), 0),
-    ),
+  const totals = props.points.map((point) =>
+    props.visibleIssues.reduce((sum, key) => sum + (point.by_issue[key] || 0), 0),
   )
-  const rough = max / 4
-  const magnitude = 10 ** Math.floor(Math.log10(rough))
-  const normalized = rough / magnitude
-  const nice = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 2.5 ? 2.5 : normalized <= 5 ? 5 : 10
-  const step = nice * magnitude
-  return { max: step * 4, step }
+  return niceScale(Math.max(1, ...totals), 1)
 })
 
-const scale = computed(() =>
-  props.metric === 'count' ? countScale.value : { max: 25, step: 6.25 },
-)
+const rateScale = computed(() => {
+  const rates = props.points.map((point) => point.failure_rate)
+  return niceScale(Math.max(1, ...rates), 1)
+})
+
+/** 生成 4 等分刻度：放大到能覆盖峰值，并把刻度收敛到 1 / 2 / 2.5 / 5 × 10^n。 */
+function niceScale(peak: number, minStep: number): { max: number; step: number } {
+  const rough = Math.max(peak, minStep * 4) / 4
+  const magnitude = 10 ** Math.floor(Math.log10(rough))
+  const normalized = rough / magnitude
+  const nice =
+    normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 2.5 ? 2.5 : normalized <= 5 ? 5 : 10
+  const step = Math.max(minStep, nice * magnitude)
+  return { max: step * 4, step }
+}
+
+const scale = computed(() => (props.metric === 'count' ? countScale.value : rateScale.value))
 
 const step = computed(() =>
   props.points.length > 1 ? (RIGHT - LEFT) / (props.points.length - 1) : 0,
@@ -45,19 +51,30 @@ const labelStep = computed(() => Math.max(1, Math.ceil(props.points.length / 10)
 
 const barWidth = computed(() => Math.min(26, Math.max(6, step.value * 0.52)))
 
-const gridValues = computed(() => {
-  if (props.metric === 'rate') return [0, 6, 13, 19, 25]
-  return [0, 1, 2, 3, 4].map((index) => Math.round(scale.value.step * index))
-})
+const gridValues = computed(() =>
+  [0, 1, 2, 3, 4].map((index) => Number((scale.value.step * index).toFixed(2))),
+)
+
+function axisText(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1)
+}
 
 function yForRate(rate: number): number {
   return BOTTOM - (rate / scale.value.max) * (BOTTOM - TOP)
 }
 
+/** 首尾数据点向绘图区内收约半个横轴标签宽度，避免与端部标签的视觉中心错位 / 被裁切。 */
+const EDGE_INSET = 13
+
+function pointX(index: number): number {
+  const center = LEFT + step.value * index
+  return Math.min(RIGHT - EDGE_INSET, Math.max(LEFT + EDGE_INSET, center))
+}
+
 const linePoints = computed(() =>
   props.points
     .map((point, index) => {
-      const x = LEFT + step.value * index
+      const x = pointX(index)
       const y = yForRate(point.failure_rate)
       return `${x.toFixed(1)},${y.toFixed(1)}`
     })
@@ -66,16 +83,16 @@ const linePoints = computed(() =>
 
 const areaPath = computed(() => {
   if (!props.points.length) return ''
-  const firstX = LEFT
-  const lastX = LEFT + step.value * (props.points.length - 1)
-  return `M${LEFT},${BOTTOM} L${linePoints.value.replaceAll(' ', ' L')} L${lastX.toFixed(1)},${BOTTOM} L${firstX.toFixed(1)},${BOTTOM} Z`
+  const firstX = pointX(0)
+  const lastX = pointX(props.points.length - 1)
+  return `M${firstX.toFixed(1)},${BOTTOM} L${linePoints.value.replaceAll(' ', ' L')} L${lastX.toFixed(1)},${BOTTOM} L${firstX.toFixed(1)},${BOTTOM} Z`
 })
 
 const active = computed(() => {
   if (hovered.value === null) return null
   const point = props.points[hovered.value]
   if (!point) return null
-  return { point, x: LEFT + step.value * hovered.value }
+  return { point, x: pointX(hovered.value) }
 })
 
 const tooltipX = computed(() => {
@@ -117,7 +134,7 @@ function rateLabel(value: number): string {
         font-size="9"
         fill="#64748b"
       >
-        {{ label }}{{ metric === 'rate' ? '%' : '' }}
+        {{ axisText(label) }}{{ metric === 'rate' ? '%' : '' }}
       </text>
     </g>
 
@@ -126,7 +143,7 @@ function rateLabel(value: number): string {
         <g v-for="key in visibleIssues" :key="`${point.bucket}-${key}`">
           <rect
             v-if="(point.by_issue[key] || 0) > 0"
-            :x="LEFT + step * index - barWidth / 2"
+            :x="pointX(index) - barWidth / 2"
             :y="
               BOTTOM -
               ((visibleIssues.slice(0, visibleIssues.indexOf(key)).reduce((sum, item) => sum + (point.by_issue[item] || 0), 0) +
@@ -141,7 +158,7 @@ function rateLabel(value: number): string {
           />
         </g>
         <rect
-          :x="LEFT + step * index - step / 2"
+          :x="pointX(index) - step / 2"
           :y="TOP"
           :width="Math.max(step, 1)"
           :height="BOTTOM - TOP"
@@ -166,7 +183,7 @@ function rateLabel(value: number): string {
         <circle
           v-for="(point, index) in points"
           :key="`dot-${point.bucket}`"
-          :cx="LEFT + step * index"
+          :cx="pointX(index)"
           :cy="yForRate(point.failure_rate)"
           r="3"
         />
@@ -174,7 +191,7 @@ function rateLabel(value: number): string {
       <rect
         v-for="(point, index) in points"
         :key="`rate-hit-${point.bucket}`"
-        :x="LEFT + step * index - step / 2"
+        :x="pointX(index) - step / 2"
         :y="TOP"
         :width="Math.max(step, 1)"
         :height="BOTTOM - TOP"
