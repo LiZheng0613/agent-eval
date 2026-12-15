@@ -241,17 +241,35 @@ def test_build_case_history_workbook() -> None:
 
 
 async def test_case_history_rows_uses_cursor_pagination(monkeypatch) -> None:
+    """流式行生成器按 after_id + limit 分批取数，不会一次取全量。"""
+    from types import SimpleNamespace
+
     calls: list[tuple[int, int | None]] = []
 
-    async def fake_collect(db, case, *, include_sandbox, after_id=0, limit=None):
+    def _record(execution_id: int) -> SimpleNamespace:
+        return SimpleNamespace(id=execution_id, turns=[])
+
+    async def fake_load(db, case, *, include_sandbox, after_id=0, limit=None):
         calls.append((after_id, limit))
         if after_id == 0:
-            return [{"execution_id": 11}, {"execution_id": 12}]
+            return [_record(11), _record(12)]
         if after_id == 12:
-            return [{"execution_id": 13}]
+            return [_record(13)]
         return []
 
-    monkeypatch.setattr(cases_api, "_collect_case_history_rows", fake_collect)
+    async def fake_context(db, case, recs, *, include_sandbox=False):
+        return cases_api._CaseHistoryContext({}, {}, {}, {})
+
+    async def fake_hydrate(db, recs) -> None:
+        return None
+
+    def fake_rows(case, recs, context):
+        return [{"execution_id": record.id} for record in recs]
+
+    monkeypatch.setattr(cases_api, "_load_case_history_records", fake_load)
+    monkeypatch.setattr(cases_api, "_build_case_history_context", fake_context)
+    monkeypatch.setattr(cases_api, "hydrate_execution_records", fake_hydrate)
+    monkeypatch.setattr(cases_api, "_build_case_history_rows", fake_rows)
     rows = [
         row
         async for row in cases_api.iter_case_history_rows(
@@ -260,6 +278,61 @@ async def test_case_history_rows_uses_cursor_pagination(monkeypatch) -> None:
     ]
     assert [row["execution_id"] for row in rows] == [11, 12, 13]
     assert calls == [(0, 2), (12, 2)]
+
+
+async def test_case_history_rows_hydrates_in_byte_budget_chunks(monkeypatch) -> None:
+    """与任务导出同口径：单批内按冷盘解压体积切 hydrate 子批，回填值在子批产出后释放。"""
+    from types import SimpleNamespace
+
+    from agent_eval.core.config import settings
+    from agent_eval.services.storage import hydrate as hydrate_module
+
+    records = [
+        SimpleNamespace(
+            id=index,
+            trace_blob_ref=f"p7/exec_{index}.json.zst",
+            project_id=7,
+            turns=[SimpleNamespace(turn_index=0, request_payload=None)],
+        )
+        for index in range(1, 6)
+    ]
+    hydrated_batches: list[list[int]] = []
+
+    async def fake_load(db, case, *, include_sandbox, after_id=0, limit=None):
+        return records if after_id == 0 else []
+
+    async def fake_context(db, case, recs, *, include_sandbox=False):
+        return cases_api._CaseHistoryContext({}, {}, {}, {})
+
+    async def fake_estimate(*, project_id, ref, domain_code=None, stage=None):
+        return 30 * 1024 * 1024
+
+    async def tracking_hydrate(db, recs) -> None:
+        hydrated_batches.append([record.id for record in recs])
+        for record in recs:
+            record.turns[0].request_payload = {"execution_id": record.id}
+
+    def fake_rows(case, recs, context):
+        return [{"execution_id": record.id} for record in recs]
+
+    monkeypatch.setattr(settings, "export_hydrate_budget_bytes", 100 * 1024 * 1024)
+    monkeypatch.setattr(hydrate_module.trace_store, "estimate_decompressed_size", fake_estimate)
+    monkeypatch.setattr(cases_api, "_load_case_history_records", fake_load)
+    monkeypatch.setattr(cases_api, "_build_case_history_context", fake_context)
+    monkeypatch.setattr(cases_api, "hydrate_execution_records", tracking_hydrate)
+    monkeypatch.setattr(cases_api, "_build_case_history_rows", fake_rows)
+
+    rows = [
+        row
+        async for row in cases_api.iter_case_history_rows(
+            None, _case(), include_sandbox=False, batch_size=500
+        )
+    ]
+    assert [row["execution_id"] for row in rows] == [1, 2, 3, 4, 5]
+    assert hydrated_batches == [[1, 2, 3], [4, 5]]
+    assert all(
+        turn.request_payload is None for record in records for turn in record.turns
+    )
 
 
 async def test_streaming_case_history_workbook(tmp_path) -> None:

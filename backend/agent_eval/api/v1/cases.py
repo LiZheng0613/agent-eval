@@ -7,8 +7,10 @@ import contextlib
 import json
 import os
 import tempfile
+from collections import deque
+from collections.abc import AsyncIterator
 from copy import deepcopy
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -166,7 +168,12 @@ from agent_eval.services.revision.snapshot import (
     diff_snapshots,
     summarize_changes,
 )
-from agent_eval.services.storage.hydrate import hydrate_execution_records, hydrate_slot
+from agent_eval.services.storage.hydrate import (
+    hydrate_execution_records,
+    hydrate_slot,
+    plan_hydrate_chunks,
+    release_hydrated_records,
+)
 
 router = APIRouter(
     prefix="/cases",
@@ -3083,20 +3090,15 @@ async def _mark_debug_execution_timeout(execution_id: int, reason: str) -> None:
 # ---------------------------------------------------------------------- #
 # 单用例历史执行导出（趋势报表）
 # ---------------------------------------------------------------------- #
-async def _collect_case_history_rows(
+async def _load_case_history_records(
     db: AsyncSession,
     case: TestCase,
     *,
     include_sandbox: bool,
     after_id: int = 0,
     limit: int | None = None,
-) -> list[dict[str, Any]]:
-    """收集单用例历史执行，行结构与批次导出对齐。
-
-    通过 ``after_id`` / ``limit`` 游标分页，支持流式导出时逐批加载；
-    行经 ``enrich_result_rows`` 补充派生字段，Excel 与 JSONL 共用。
-    用例维度字段优先取各次执行绑定的快照（能看到改版前后的差异）。
-    """
+) -> list[ExecutionRecord]:
+    """按 id 游标分页拉取单用例历史执行（仅 PG 窄表 + 轻量轮次，不含冷盘重字段）。"""
     conditions = [ExecutionRecord.case_id == case.id]
     if not include_sandbox:
         conditions.append(ExecutionRecord.source != ExecutionSource.SANDBOX)
@@ -3109,16 +3111,26 @@ async def _collect_case_history_rows(
     )
     if limit:
         query = query.limit(limit)
-    records = list((await db.execute(query)).scalars().all())
-    if not records:
-        return []
-    # AUDIT-021：冷热分离后 request_payload / response_raw / tool_calls / final_answer 全文
-    # 只在 .json.zst，PG 列为 NULL 且 final_answer 仅 1000 字摘要；导出前与任务导出
-    # （tasks.py）同口径批量回填冷盘 Trace，JSONL / XLSX 才能完整保留轮次轨迹。
-    # 多用户并发下载时与其他导出共用进程级 hydrate 名额，避免解压峰值叠加。
-    async with hydrate_slot():
-        await hydrate_execution_records(db, records)
+    return list((await db.execute(query)).scalars().all())
 
+
+class _CaseHistoryContext(NamedTuple):
+    """一批历史执行共用的只读 lookup（任务名 / 尝试次数 / 环境名 / 模板名）。"""
+
+    task_names: dict[int, str]
+    attempts_by_task: dict[int, int]
+    env_names: dict[int, str]
+    template_names: dict[str, str]
+
+
+async def _build_case_history_context(
+    db: AsyncSession,
+    case: TestCase,
+    records: list[ExecutionRecord],
+    *,
+    include_sandbox: bool,
+) -> _CaseHistoryContext:
+    """为一批历史执行预先加载行渲染所需的轻量 lookup（与冷盘 Trace 无关）。"""
     task_ids = {record.task_id for record in records if record.task_id}
     task_names: dict[int, str] = {}
     if task_ids:
@@ -3188,7 +3200,22 @@ async def _collect_case_history_rows(
             str(code): str(template.name)
             for code, template in resolved_templates.items()
         }
+    return _CaseHistoryContext(task_names, attempts_by_task, env_names, template_names)
 
+
+def _build_case_history_rows(
+    case: TestCase, records: list[ExecutionRecord], context: _CaseHistoryContext
+) -> list[dict[str, Any]]:
+    """把已完成冷盘 hydrate 的历史执行整理成导出行（纯内存渲染）。
+
+    行结构与批次导出对齐，经 ``enrich_result_rows`` 补充派生字段，Excel 与 JSONL 共用。
+    用例维度字段优先取各次执行绑定的快照（能看到改版前后的差异）。
+    ``records`` 应为一个 hydrate 子批：调用方逐子批调用并在产出后释放。
+    """
+    task_names = context.task_names
+    attempts_by_task = context.attempts_by_task
+    env_names = context.env_names
+    template_names = context.template_names
     rows: list[dict[str, Any]] = []
     for record in records:
         snapshot = record.case_snapshot or {}
@@ -3330,6 +3357,68 @@ async def _collect_case_history_rows(
     )
 
 
+async def _iter_case_history_row_chunks(
+    db: AsyncSession | None,
+    case: TestCase,
+    records: list[ExecutionRecord],
+    context: _CaseHistoryContext,
+) -> AsyncIterator[list[dict[str, Any]]]:
+    """按冷盘解压体积把一批历史执行切成 hydrate 子批，逐子批回填 → 建行 → 产出。
+
+    与任务导出（tasks.py）同口径：AUDIT-021 冷热分离后 request_payload /
+    response_raw / tool_calls / final_answer 全文只在 ``.json.zst``，导出前按
+    ``plan_hydrate_chunks`` 的字节预算分批回填，内存峰值由预算而非条数决定。
+    ``db is None`` 时每个子批使用短生命周期 Session（仅版本快照回查需要）。
+    """
+    pending = deque(records)
+    # 解除对整批列表的本地引用：回填值挂在 ORM 对象上，列表活着已产出子批就无法回收。
+    records = []  # type: ignore[assignment]
+    for size in await plan_hydrate_chunks(pending):
+        chunk = [pending.popleft() for _ in range(size)]
+        # 多用户并发下载：解压回填 + 建行受进程级闸门限制；yield 放在闸门外。
+        async with hydrate_slot():
+            if db is None:
+                async with SessionLocal() as chunk_db:
+                    await hydrate_execution_records(chunk_db, chunk)
+            else:
+                await hydrate_execution_records(db, chunk)
+            rows = _build_case_history_rows(case, chunk, context)
+            # 行数据只引用字段值：立即释放子批 ORM 上的重型回填。
+            release_hydrated_records(db, chunk)
+        chunk = None
+        yield rows
+        rows = None
+
+
+async def _collect_case_history_rows(
+    db: AsyncSession,
+    case: TestCase,
+    *,
+    include_sandbox: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """收集一批单用例历史执行并整理成导出行（整批行同时驻留内存）。
+
+    供小数据量 / 单元测试使用；流式导出请走 ``iter_case_history_rows``。
+    """
+    records = await _load_case_history_records(
+        db, case, include_sandbox=include_sandbox, after_id=after_id, limit=limit
+    )
+    if not records:
+        return []
+    context = await _build_case_history_context(
+        db, case, records, include_sandbox=include_sandbox
+    )
+    chunks = _iter_case_history_row_chunks(db, case, records, context)
+    records = []
+    rows: list[dict[str, Any]] = []
+    async for chunk_rows in chunks:
+        rows.extend(chunk_rows)
+        chunk_rows = None
+    return rows
+
+
 async def iter_case_history_rows(
     db: AsyncSession | None,
     case: TestCase,
@@ -3337,35 +3426,54 @@ async def iter_case_history_rows(
     include_sandbox: bool,
     batch_size: int = 500,
 ):
-    """按 id 游标分批产出单用例历史执行行，供 JSONL 流式导出使用。
+    """按 id 游标分批产出单用例历史执行行，供 JSONL / Excel 流式导出使用。
 
-    ``db is None`` 时每批使用短生命周期 ``SessionLocal``，避免慢下载长时间占用连接池。
+    两级分批：外层按 ``batch_size`` 条游标分页，内层按冷盘解压体积切 hydrate 子批，
+    单条 Trace 十几 MB 时内存峰值也不会随条数线性增长。
+    ``db is None`` 时每批 / 每子批使用短生命周期 ``SessionLocal``，避免慢下载长时间占用连接池。
     """
     after_id = 0
     while True:
         if db is None:
             async with SessionLocal() as batch_db:
-                rows = await _collect_case_history_rows(
+                records = await _load_case_history_records(
                     batch_db,
                     case,
                     include_sandbox=include_sandbox,
                     after_id=after_id,
                     limit=batch_size,
                 )
+                if not records:
+                    return
+                context = await _build_case_history_context(
+                    batch_db, case, records, include_sandbox=include_sandbox
+                )
+                # 剥离 ORM 会话：后续子批 hydrate / 建行不再依赖该连接。
+                batch_db.expunge_all()
         else:
-            rows = await _collect_case_history_rows(
+            records = await _load_case_history_records(
                 db,
                 case,
                 include_sandbox=include_sandbox,
                 after_id=after_id,
                 limit=batch_size,
             )
-        if not rows:
-            return
-        for row in rows:
-            yield row
-        after_id = int(rows[-1]["execution_id"])
-        if len(rows) < batch_size:
+            if not records:
+                return
+            context = await _build_case_history_context(
+                db, case, records, include_sandbox=include_sandbox
+            )
+        after_id = int(records[-1].id)
+        is_last_batch = len(records) < batch_size
+        chunks = _iter_case_history_row_chunks(db, case, records, context)
+        # 整批 ORM 对象只允许待处理队列持有，子批产出后才能逐个回收。
+        records = []  # type: ignore[assignment]
+        async for rows in chunks:
+            for row in rows:
+                yield row
+            # 消费方同样要放手：否则下一子批 hydrate 期间上一子批的行仍在内存。
+            rows = None
+        if is_last_batch:
             return
 
 
