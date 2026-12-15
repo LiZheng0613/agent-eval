@@ -17,13 +17,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_eval.core.config import settings
 from agent_eval.core.context import current_domain_code_var, current_project_stage_var
 from agent_eval.core.logging import get_logger
 from agent_eval.models.execution import ExecutionRecord, TurnTrace
@@ -219,6 +223,47 @@ def _collect_record_refs(record: ExecutionRecord) -> list[tuple[int, str]]:
 #: 批量导出时并发读取 / 解压不同轨迹文件的上限（R2 FINAL-26）
 HYDRATE_CONCURRENCY = 8
 
+#: 进程内同时处于「解压回填 → 建行」阶段的导出流闸门（按事件循环懒绑定）。
+#: 单个导出的峰值由 ``export_hydrate_budget_bytes`` 约束，但多用户并发下载时
+#: 峰值会按并发数线性叠加；超出的导出在子批之间排队，各自仍能交错推进。
+_hydrate_semaphores: WeakKeyDictionary[Any, asyncio.Semaphore] = WeakKeyDictionary()
+
+#: 排队超过该时长即告警，提示运维调大并发或内存。
+HYDRATE_SLOT_WARN_SECONDS = 5.0
+
+
+def _hydrate_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    semaphore = _hydrate_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(max(1, int(settings.export_hydrate_concurrency)))
+        _hydrate_semaphores[loop] = semaphore
+    return semaphore
+
+
+@asynccontextmanager
+async def hydrate_slot():
+    """导出 hydrate 内存名额：限制同时解压回填的导出流数量。
+
+    按「子批」获取而非按整次导出获取：排队的导出在下一个子批即可插进来，
+    多个下载都能持续推进。``json.loads`` 持有 GIL，并发解压几乎不提速，
+    因此默认 1 既压住峰值又基本不损失总吞吐。
+    """
+    semaphore = _hydrate_semaphore()
+    started = time.monotonic()
+    await semaphore.acquire()
+    try:
+        waited = time.monotonic() - started
+        if waited >= HYDRATE_SLOT_WARN_SECONDS:
+            logger.warning(
+                "导出 hydrate 排队 %.1fs 超出并发上限 %s，建议调大 EXPORT_HYDRATE_CONCURRENCY 或内存",
+                waited,
+                settings.export_hydrate_concurrency,
+            )
+        yield
+    finally:
+        semaphore.release()
+
 
 async def hydrate_execution_records(
     db: AsyncSession,
@@ -251,3 +296,87 @@ async def hydrate_execution_records(
             await hydrate_execution_detail(db, record, record.turns)
     finally:
         _blob_cache.reset(token)
+
+
+async def estimate_trace_sizes(
+    records: Iterable[Any],
+) -> dict[tuple[int, str], int | None]:
+    """估算一批记录涉及的每个冷盘 Trace 解压后的字节数（只读 zstd 帧头，不解压）。
+
+    返回 ``(project_id, ref) -> bytes``；文件不存在 / 引用非法为 ``None``。
+    """
+    unique_refs: dict[tuple[int, str], None] = {}
+    for record in records:
+        for key in _collect_record_refs(record):
+            unique_refs.setdefault(key)
+    if not unique_refs:
+        return {}
+    semaphore = asyncio.Semaphore(HYDRATE_CONCURRENCY)
+
+    async def _measure(key: tuple[int, str]) -> tuple[tuple[int, str], int | None]:
+        async with semaphore:
+            size = await trace_store.estimate_decompressed_size(
+                project_id=key[0],
+                ref=key[1],
+                domain_code=current_domain_code_var.get(),
+                stage=current_project_stage_var.get(),
+            )
+        return key, size
+
+    return dict(await asyncio.gather(*(_measure(key) for key in unique_refs)))
+
+
+async def plan_hydrate_chunks(
+    records: Iterable[Any], *, budget_bytes: int | None = None
+) -> list[int]:
+    """按冷盘解压后体积把记录序列切成 hydrate 子批，返回各子批的记录数。
+
+    顺序与输入一致，总和等于输入条数；每个子批的解压体积估算不超过
+    ``budget_bytes``（默认 ``settings.export_hydrate_budget_bytes``），但至少 1 条，
+    因此内存峰值由字节预算而非固定条数决定。共享同一 Trace 文件的记录不会被拆开，
+    以保持「同一文件只解压一次」。
+
+    调用方应逐子批 ``hydrate_execution_records`` → 消费 → 释放，再处理下一子批。
+    """
+    record_list = list(records)
+    if not record_list:
+        return []
+    budget = int(budget_bytes or settings.export_hydrate_budget_bytes)
+    sizes = await estimate_trace_sizes(record_list)
+
+    chunk_sizes: list[int] = []
+    count = 0
+    seen_refs: set[tuple[int, str]] = set()
+    used = 0
+    for record in record_list:
+        refs = set(_collect_record_refs(record))
+        added = sum(sizes.get(ref) or 0 for ref in refs - seen_refs)
+        if count and not (refs & seen_refs) and used + added > budget:
+            chunk_sizes.append(count)
+            count, seen_refs, used = 0, set(), 0
+            added = sum(sizes.get(ref) or 0 for ref in refs)
+        count += 1
+        seen_refs |= refs
+        used += added
+    if count:
+        chunk_sizes.append(count)
+    return chunk_sizes
+
+
+def release_hydrated_records(db: AsyncSession | None, records: Iterable[Any]) -> None:
+    """释放一批已消费的 hydrate 结果：清空 ORM 对象上的重型回填字段并从会话剥离。
+
+    回填值挂在 ``TurnTrace`` / ``ExecutionRecord`` 的属性上，只要对象仍被会话
+    identity map 或调用方列表引用，即使行数据已产出，内存也无法回收。导出逐子批
+    建行完成后调用本函数，才能真正做到「产出即释放」。剥离后的对象不再受会话跟踪，
+    后续属性修改不会在 commit 时写回 PostgreSQL。
+    """
+    for record in records:
+        if db is not None and record in db:
+            db.expunge(record)
+        for turn in getattr(record, "turns", None) or []:
+            for field in HEAVY_TRACE_FIELDS:
+                if hasattr(turn, field):
+                    setattr(turn, field, None)
+            turn.telemetry_tracks = None
+        record.telemetry = None

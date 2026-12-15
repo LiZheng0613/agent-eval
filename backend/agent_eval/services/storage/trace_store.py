@@ -1021,6 +1021,62 @@ class TraceFileStore:
                 f"Trace 读取失败: {type(exc).__name__}: {exc}"
             ) from exc
 
+    #: 帧头未记录解压大小时的保守估算倍数（zstd-3 压缩 JSON 文本常见 4~10 倍）。
+    _UNKNOWN_SIZE_RATIO = 10
+    #: 估算体积时每帧最多读取的字节数：zstd 帧头最大 18 字节，略多读以兼容带字典 ID 的帧。
+    _FRAME_HEAD_BYTES = 32
+
+    async def estimate_decompressed_size(
+        self,
+        *,
+        project_id: int,
+        ref: str,
+        domain_code: str | None = None,
+        stage: str | None = None,
+    ) -> int | None:
+        """估算执行轨迹解压后的字节数（主文件 + journal），只读 zstd 帧头、不解压。
+
+        供批量导出按体积切批：避免固定条数分批在重型 Trace 下把整批解压结果
+        同时留在内存。文件不存在或引用非法返回 ``None``。
+        """
+        try:
+            path = self._resolve(ref, project_id, domain_code=domain_code, stage=stage)
+        except TraceStorageError:
+            return None
+        return await asyncio.to_thread(self._estimate_sync, path)
+
+    @classmethod
+    def _estimate_sync(cls, path: Path) -> int | None:
+        if not path.exists():
+            return None
+        with path.open("rb") as fh:
+            head = fh.read(cls._FRAME_HEAD_BYTES)
+        total = cls._frame_size_or_fallback(head, path.stat().st_size)
+        journal = cls._journal_path(path)
+        if journal.exists():
+            with journal.open("rb") as fh:
+                while True:
+                    header = fh.read(cls._JOURNAL_HEADER)
+                    if len(header) < cls._JOURNAL_HEADER:
+                        break
+                    length = int.from_bytes(header, "big")
+                    if length <= 0:
+                        break
+                    head = fh.read(min(length, cls._FRAME_HEAD_BYTES))
+                    total += cls._frame_size_or_fallback(head, length)
+                    fh.seek(max(0, length - len(head)), os.SEEK_CUR)
+        return total
+
+    @staticmethod
+    def _frame_size_or_fallback(head: bytes, compressed_size: int) -> int:
+        try:
+            size = int(zstd.frame_content_size(head))
+        except Exception:
+            size = int(zstd.ZSTD_CONTENTSIZE_UNKNOWN)
+        if size < 0:
+            return max(1, compressed_size) * TraceFileStore._UNKNOWN_SIZE_RATIO
+        return size
+
     @classmethod
     def _read_sync(cls, path: Path) -> dict[str, Any]:
         """读取主文件（分块流式解压 + 字节上限）并合并 journal 中的追加轮次。"""

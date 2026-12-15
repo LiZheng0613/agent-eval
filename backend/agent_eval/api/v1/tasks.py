@@ -9,6 +9,8 @@ import os
 import re
 import tempfile
 import uuid
+from collections import deque
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any, Literal, NamedTuple
 
@@ -153,7 +155,12 @@ from agent_eval.services.io.multi_round_report import (
     round_aggregates,
 )
 from agent_eval.services.io.streaming_excel import write_task_results_workbook
-from agent_eval.services.storage.hydrate import hydrate_execution_records
+from agent_eval.services.storage.hydrate import (
+    hydrate_execution_records,
+    hydrate_slot,
+    plan_hydrate_chunks,
+    release_hydrated_records,
+)
 from agent_eval.services.telemetry.batch_refresh import (
     enqueue_task_telemetry_refresh,
     select_task_telemetry_targets,
@@ -2496,35 +2503,19 @@ async def _load_task_records(
     return list((await db.execute(query)).scalars().all())
 
 
-async def _collect_task_results(
-    db: AsyncSession,
-    task: BatchTask,
-    *,
-    latest_per_case: bool,
-    after_id: int = 0,
-    limit: int | None = None,
-    compact: bool = False,
-    verdict: str | None = None,
-) -> list[dict[str, Any]]:
-    """收集批次执行结果，并整理成 Excel / JSONL 行数据。
+class _ResultContext(NamedTuple):
+    """一批执行记录共用的只读 lookup（用例 / 尝试次数 / 环境名 / 模板名）。"""
 
-    ``after_id`` + ``limit`` 用于游标分页：调用方按 id 递增逐批拉取，
-    避免一次把整批执行记录（含轮次 / 裁判大 JSON）加载进内存。
-    ``verdict`` 先在 PG 窄表过滤目标执行，再回捞 .json.zst 冷数据。
-    """
-    verdict_condition = parse_verdict_filter(verdict)
-    records = await _load_task_records(
-        db,
-        task,
-        latest_per_case=latest_per_case,
-        after_id=after_id,
-        limit=limit,
-        verdict_condition=verdict_condition,
-    )
-    if not records:
-        return []
-    # 冷热分离透明读取：新执行的重字段在 .json.zst，旧执行回退内联列。
-    await hydrate_execution_records(db, records)
+    case_map: dict[int, Any]
+    attempt_counts: dict[int, int]
+    env_names: dict[int, str]
+    template_names: dict[str, str]
+
+
+async def _build_result_context(
+    db: AsyncSession, task: BatchTask, records: list[ExecutionRecord]
+) -> _ResultContext:
+    """为一批执行记录预先加载行渲染所需的轻量 lookup（与冷盘 Trace 无关）。"""
     case_ids = {record.case_id for record in records}
     case_map = {
         case.id: case
@@ -2583,7 +2574,25 @@ async def _collect_task_results(
             str(code): str(template.name)
             for code, template in resolved_templates.items()
         }
+    return _ResultContext(case_map, attempt_counts, env_names, template_names)
 
+
+def _build_result_rows(
+    task: BatchTask,
+    records: list[ExecutionRecord],
+    context: _ResultContext,
+    *,
+    compact: bool = False,
+) -> list[dict[str, Any]]:
+    """把已完成冷盘 hydrate 的执行记录整理成 Excel / JSONL 行数据（纯内存渲染）。
+
+    ``records`` 应为一个 hydrate 子批：调用方逐子批调用并在产出后释放，
+    避免整批重型字段同时驻留内存。
+    """
+    case_map = context.case_map
+    attempt_counts = context.attempt_counts
+    env_names = context.env_names
+    template_names = context.template_names
     rows: list[dict[str, Any]] = []
     for record in records:
         snapshot = record.case_snapshot or {}
@@ -2744,6 +2753,78 @@ async def _collect_task_results(
     return rows
 
 
+async def _iter_result_row_chunks(
+    db: AsyncSession | None,
+    task: BatchTask,
+    records: list[ExecutionRecord],
+    context: _ResultContext,
+    *,
+    compact: bool,
+) -> AsyncIterator[list[dict[str, Any]]]:
+    """按冷盘解压体积把一批记录切成 hydrate 子批，逐子批回填 → 建行 → 产出。
+
+    固定条数分批在单条 Trace 十几 MB 时会把数 GB 解压结果同时留在内存；
+    这里由 ``plan_hydrate_chunks`` 按 ``export_hydrate_budget_bytes`` 切子批，
+    每个子批在产出前即离开待处理队列，调用方消费后内存即可回收。
+    ``db is None`` 时每个子批使用短生命周期 Session（仅版本快照回查需要），
+    不在流式下载期间长期占用连接。
+    """
+    pending = deque(records)
+    # 解除对整批列表的本地引用：回填值挂在 ORM 对象上，列表活着已产出子批就无法回收。
+    records = None  # type: ignore[assignment]
+    for size in await plan_hydrate_chunks(pending):
+        chunk = [pending.popleft() for _ in range(size)]
+        # 多用户并发下载：解压回填 + 建行这段峰值受进程级闸门限制；yield 放在闸门外，
+        # 慢客户端的反压不会占住名额。名额覆盖到 release 为止，与内存实际驻留区间一致。
+        async with hydrate_slot():
+            if db is None:
+                async with SessionLocal() as chunk_db:
+                    await hydrate_execution_records(chunk_db, chunk)
+            else:
+                await hydrate_execution_records(db, chunk)
+            rows = _build_result_rows(task, chunk, context, compact=compact)
+            # 行数据只引用字段值，不再引用 ORM 对象：立即释放子批 ORM 上的重型回填。
+            release_hydrated_records(db, chunk)
+        chunk = None
+        yield rows
+        rows = None
+
+
+async def _collect_task_results(
+    db: AsyncSession,
+    task: BatchTask,
+    *,
+    latest_per_case: bool,
+    after_id: int = 0,
+    limit: int | None = None,
+    compact: bool = False,
+    verdict: str | None = None,
+) -> list[dict[str, Any]]:
+    """收集一批执行结果并整理成 Excel / JSONL 行数据（整批行同时驻留内存）。
+
+    供小数据量 / 单元测试使用；大任务流式导出请走 ``iter_task_result_rows``。
+    ``verdict`` 先在 PG 窄表过滤目标执行，再回捞 .json.zst 冷数据。
+    """
+    records = await _load_task_records(
+        db,
+        task,
+        latest_per_case=latest_per_case,
+        after_id=after_id,
+        limit=limit,
+        verdict_condition=parse_verdict_filter(verdict),
+    )
+    if not records:
+        return []
+    context = await _build_result_context(db, task, records)
+    chunks = _iter_result_row_chunks(db, task, records, context, compact=compact)
+    records = []
+    rows: list[dict[str, Any]] = []
+    async for chunk_rows in chunks:
+        rows.extend(chunk_rows)
+        chunk_rows = None
+    return rows
+
+
 async def iter_task_result_rows(
     db: AsyncSession | None,
     task: BatchTask,
@@ -2755,38 +2836,54 @@ async def iter_task_result_rows(
 ):
     """按 id 游标分批产出任务结果行，供 JSONL / Excel 流式导出使用。
 
-    ``db is None`` 时每批使用独立的短生命周期 ``SessionLocal``，避免 HTTP 流式下载
-    期间长时间占用请求级数据库连接与事务。
+    两级分批：外层按 ``batch_size`` 条游标分页（控制 PG 侧 ORM 对象数量），
+    内层按冷盘解压体积切 hydrate 子批（控制同时解压驻留的 Trace 字节），
+    因此单条 Trace 十几 MB 的任务导出，内存峰值也不会随条数线性增长。
+
+    ``db is None`` 时每批 / 每子批使用独立的短生命周期 ``SessionLocal``，避免
+    HTTP 流式下载期间长时间占用请求级数据库连接与事务。
     """
     after_id = 0
     while True:
         if db is None:
             async with SessionLocal() as batch_db:
-                rows = await _collect_task_results(
+                records = await _load_task_records(
                     batch_db,
                     task,
                     latest_per_case=latest_per_case,
                     after_id=after_id,
                     limit=batch_size,
-                    compact=compact,
-                    verdict=verdict,
+                    verdict_condition=parse_verdict_filter(verdict),
                 )
+                if not records:
+                    return
+                context = await _build_result_context(batch_db, task, records)
+                # 剥离 ORM 会话：后续子批 hydrate / 建行不再依赖该连接。
+                batch_db.expunge_all()
         else:
-            rows = await _collect_task_results(
+            records = await _load_task_records(
                 db,
                 task,
                 latest_per_case=latest_per_case,
                 after_id=after_id,
                 limit=batch_size,
-                compact=compact,
-                verdict=verdict,
+                verdict_condition=parse_verdict_filter(verdict),
             )
-        if not rows:
-            return
-        for row in rows:
-            yield row
-        after_id = int(rows[-1]["execution_id"])
-        if len(rows) < batch_size:
+            if not records:
+                return
+            context = await _build_result_context(db, task, records)
+        after_id = int(records[-1].id)
+        is_last_batch = len(records) < batch_size
+        chunks = _iter_result_row_chunks(db, task, records, context, compact=compact)
+        # 整批 ORM 对象只允许待处理队列持有，子批产出后才能逐个回收。
+        records = None  # type: ignore[assignment]
+        async for rows in chunks:
+            for row in rows:
+                yield row
+            # 消费方同样要放手：否则下一子批 hydrate 期间上一子批的行仍在内存。
+            rows = None
+        # 释放本批 ORM 对象（含已回填的重型字段）后再拉取下一批。
+        if is_last_batch:
             return
 
 

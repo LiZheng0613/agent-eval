@@ -114,6 +114,8 @@ sequenceDiagram
   `{TRACE_STORAGE_DIR}/{domain_code}/{stage_lower}/p_{project_id}/{YYYY-MM}/t_{task_id_or_adhoc}/exec_{execution_id}.json.zst`（读取强校验路径前缀防穿越，落盘前统一 `redact_secrets`）。
 - **历史目录兼容清理**：项目晋升 / 换域后，留存清理与存储统计按 `p_{project_id}` 宽松扫描历史 `{domain}/{stage}/p_{project_id}/` 目录，避免旧目录成为既不读也不清的永久孤儿。
 - **流式裁剪导出**：`GET /api/v1/tasks/{task_id}/export` 支持 `verdict` / `include` / `compress=gzip` 流式压缩与 60s 锁定单项目下载票据。
+- **导出内存按字节预算约束**：结果导出（JSONL / XLSX / 多轮报表）两级分批——外层按 500 条游标分页控制 PG 侧 ORM 数量，内层由 `plan_hydrate_chunks` 只读 zstd 帧头估算每条 Trace 解压体积，按 `EXPORT_HYDRATE_BUDGET_BYTES`（默认 32MB，按 JSON 字节数计）切 hydrate 子批，逐子批「解压回填 → 建行 → 产出 → 释放 ORM 上的回填值」。内存峰值由字节预算而非条数决定：单条 Trace 十几 MB、整批数 GB 的任务也不会整批解压驻留导致 OOM。
+- **并发导出限流**：多用户同时下载时峰值会按并发数叠加，导出在「解压回填 → 建行 → 释放」阶段持有进程级名额 `hydrate_slot`（`EXPORT_HYDRATE_CONCURRENCY`，默认 1，多 worker 时为该值 × worker 数），超出的导出在子批之间排队、交错推进；名额不覆盖向客户端发送阶段，慢客户端不占名额。`json.loads` 持 GIL，并发解压几乎不提速，实测默认 1 不损失总吞吐。
 
 ### 4.2 保留窗口与异步清理（`services/maintenance/`）
 

@@ -340,17 +340,30 @@ async def test_task_result_rows_uses_cursor_pagination(monkeypatch) -> None:
     """流式行生成器按 after_id + limit 分批取数，不会一次取全量。"""
     calls: list[tuple[int, int | None]] = []
 
-    async def fake_collect(
-        db, task, *, latest_per_case, after_id=0, limit=None, compact=False, verdict=None
-    ):
+    def _record(execution_id: int) -> SimpleNamespace:
+        return SimpleNamespace(id=execution_id, turns=[])
+
+    async def fake_load(db, task, *, latest_per_case, after_id=0, limit=None, verdict_condition=None):
         calls.append((after_id, limit))
         if after_id == 0:
-            return [{"execution_id": 1}, {"execution_id": 2}]
+            return [_record(1), _record(2)]
         if after_id == 2:
-            return [{"execution_id": 3}]
+            return [_record(3)]
         return []
 
-    monkeypatch.setattr(tasks_api, "_collect_task_results", fake_collect)
+    async def fake_context(db, task, records):
+        return tasks_api._ResultContext({}, {}, {}, {})
+
+    async def fake_hydrate(db, records) -> None:
+        return None
+
+    def fake_rows(task, records, context, *, compact=False):
+        return [{"execution_id": record.id} for record in records]
+
+    monkeypatch.setattr(tasks_api, "_load_task_records", fake_load)
+    monkeypatch.setattr(tasks_api, "_build_result_context", fake_context)
+    monkeypatch.setattr(tasks_api, "hydrate_execution_records", fake_hydrate)
+    monkeypatch.setattr(tasks_api, "_build_result_rows", fake_rows)
     rows = [
         row
         async for row in tasks_api.iter_task_result_rows(
@@ -360,6 +373,72 @@ async def test_task_result_rows_uses_cursor_pagination(monkeypatch) -> None:
     assert [row["execution_id"] for row in rows] == [1, 2, 3]
     # 第二批已不足 batch_size，生成器停止，不再发出空查询。
     assert calls == [(0, 2), (2, 2)]
+
+
+async def test_task_result_rows_hydrates_in_byte_budget_chunks(monkeypatch) -> None:
+    """单批内按冷盘解压体积切 hydrate 子批：重型 Trace 不再整批同时解压驻留。
+
+    模拟 5 条执行、每条 Trace 解压 30MB、预算 100MB：应切成 3 + 2 两个子批，
+    hydrate 每子批调用一次，行顺序与游标分页结果一致。
+    """
+    from agent_eval.core.config import settings
+    from agent_eval.services.storage import hydrate as hydrate_module
+
+    records = [
+        SimpleNamespace(
+            id=index,
+            trace_blob_ref=f"p7/exec_{index}.json.zst",
+            project_id=7,
+            turns=[
+                SimpleNamespace(turn_index=0, request_payload=None, response_raw=None)
+            ],
+        )
+        for index in range(1, 6)
+    ]
+    hydrated_batches: list[list[int]] = []
+
+    async def fake_load(db, task, *, latest_per_case, after_id=0, limit=None, verdict_condition=None):
+        return records if after_id == 0 else []
+
+    async def fake_context(db, task, recs):
+        return tasks_api._ResultContext({}, {}, {}, {})
+
+    async def fake_estimate(*, project_id, ref, domain_code=None, stage=None):
+        assert project_id == 7
+        return 30 * 1024 * 1024
+
+    async def tracking_hydrate(db, recs) -> None:
+        hydrated_batches.append([record.id for record in recs])
+        for record in recs:
+            for turn in record.turns:
+                turn.request_payload = {"execution_id": record.id}
+
+    def fake_rows(task, recs, context, *, compact=False):
+        return [
+            {"execution_id": record.id, "payload": record.turns[0].request_payload}
+            for record in recs
+        ]
+
+    monkeypatch.setattr(settings, "export_hydrate_budget_bytes", 100 * 1024 * 1024)
+    monkeypatch.setattr(hydrate_module.trace_store, "estimate_decompressed_size", fake_estimate)
+    monkeypatch.setattr(tasks_api, "_load_task_records", fake_load)
+    monkeypatch.setattr(tasks_api, "_build_result_context", fake_context)
+    monkeypatch.setattr(tasks_api, "hydrate_execution_records", tracking_hydrate)
+    monkeypatch.setattr(tasks_api, "_build_result_rows", fake_rows)
+
+    rows = [
+        row
+        async for row in tasks_api.iter_task_result_rows(
+            None, _task(), latest_per_case=True, batch_size=500
+        )
+    ]
+    assert [row["execution_id"] for row in rows] == [1, 2, 3, 4, 5]
+    # 30×3=90MB ≤ 100MB，第 4 条会超预算 → 切批；子批按顺序各 hydrate 一次。
+    assert hydrated_batches == [[1, 2, 3], [4, 5]]
+    # 回归：回填值挂在 ORM 对象上，子批建行后必须被清掉，否则整批列表/会话仍引用着已产出子批的内存。
+    assert all(
+        turn.request_payload is None for record in records for turn in record.turns
+    )
 
 
 async def test_streaming_task_results_workbook(tmp_path) -> None:

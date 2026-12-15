@@ -166,7 +166,7 @@ from agent_eval.services.revision.snapshot import (
     diff_snapshots,
     summarize_changes,
 )
-from agent_eval.services.storage.hydrate import hydrate_execution_records
+from agent_eval.services.storage.hydrate import hydrate_execution_records, hydrate_slot
 
 router = APIRouter(
     prefix="/cases",
@@ -3115,7 +3115,9 @@ async def _collect_case_history_rows(
     # AUDIT-021：冷热分离后 request_payload / response_raw / tool_calls / final_answer 全文
     # 只在 .json.zst，PG 列为 NULL 且 final_answer 仅 1000 字摘要；导出前与任务导出
     # （tasks.py）同口径批量回填冷盘 Trace，JSONL / XLSX 才能完整保留轮次轨迹。
-    await hydrate_execution_records(db, records)
+    # 多用户并发下载时与其他导出共用进程级 hydrate 名额，避免解压峰值叠加。
+    async with hydrate_slot():
+        await hydrate_execution_records(db, records)
 
     task_ids = {record.task_id for record in records if record.task_id}
     task_names: dict[int, str] = {}

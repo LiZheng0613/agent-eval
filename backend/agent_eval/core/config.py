@@ -208,6 +208,15 @@ class Settings(BaseSettings):
     trace_inline_fallback: bool = True
     # R2 FINAL-25：读取解压硬上限（字节），超过即中止并抛 TraceStorageError，防止解压炸弹打爆内存
     trace_max_decompressed_bytes: int = 64 * 1024 * 1024
+    # 批量导出（任务结果 JSONL / XLSX、多轮报表）按冷盘解压体积切 hydrate 子批的单批预算（字节，
+    # 按 JSON 字节数计；驻留内存的 Python 对象通常再膨胀 3~4 倍）。固定 500 条一批在单条 Trace
+    # 十几 MB 时会把数 GB 解压结果同时留在内存导致 OOM；估算只读 zstd 帧头，超过预算即切到
+    # 下一子批，内存峰值由该值而非条数决定。实测单条 12MB × 200 条：32MB 预算峰值约 360MB。
+    export_hydrate_budget_bytes: int = 32 * 1024 * 1024
+    # 进程内同时处于「解压回填 → 建行」阶段的导出流上限：多用户并发下载时峰值按并发数叠加，
+    # 超出的导出在子批之间排队。json.loads 持有 GIL，并发解压几乎不提速，默认 1 即可；
+    # 注意 API 多 worker（--workers N）时实际上限为该值 × N。
+    export_hydrate_concurrency: int = 1
     # ARCH-006 P1-3：遥测补丁允许占用的解压预算比例（其余留给主 Trace 重型字段）。
     trace_telemetry_budget_ratio: float = 0.5
     # ARCH-006 P1-3：单轨 raw_payload 序列化体积上限（超出替换为截断摘要）。
