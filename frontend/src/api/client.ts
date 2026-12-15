@@ -33,6 +33,44 @@ export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY)
 }
 
+/** 令牌过期时前端本地直接判定登录失效所用的统一错误信息（toast 层据此静默，不再弹红色提示）。 */
+export const AUTH_EXPIRED_MESSAGE = '登录已过期，请重新登录'
+
+/** 无需登录即可访问的接口：即使本地令牌已过期也照常发出（如登录页拉取注册配置）。 */
+const PUBLIC_PATH_PREFIXES = ['/auth/login', '/auth/registration-config', '/auth/register']
+
+/** 解析 JWT 的过期时间（秒）；非 JWT 或缺失时返回 null（交由服务端判定）。 */
+function tokenExpiresAt(token: string | null): number | null {
+  if (!token) return null
+  const segments = token.split('.')
+  if (segments.length !== 3) return null
+  try {
+    const payload = JSON.parse(atob(segments[1].replace(/-/g, '+').replace(/_/g, '/'))) as Record<string, unknown>
+    const exp = Number(payload.exp)
+    return Number.isFinite(exp) ? exp : null
+  } catch {
+    return null
+  }
+}
+
+function isPublicPath(path: string): boolean {
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  return PUBLIC_PATH_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+}
+
+/**
+ * 本地令牌已过期：不再发送注定 401 的请求（避免界面与控制台出现 401），
+ * 直接清理令牌并派发登录失效事件，由 App 统一跳转登录页。
+ */
+function rejectExpiredToken(token: string | null, path: string): void {
+  if (!token || isPublicPath(path)) return
+  const exp = tokenExpiresAt(token)
+  if (exp !== null && exp <= Date.now() / 1000) {
+    notifyAuthExpired(token)
+    throw new ApiError(401, 'AUTH_EXPIRED', AUTH_EXPIRED_MESSAGE)
+  }
+}
+
 export function setToken(token: string | null): void {
   if (token) {
     localStorage.setItem(TOKEN_KEY, token)
@@ -160,6 +198,7 @@ export async function request<T>(
     ...projectHeader(path, options.query),
   }
   const token = getToken()
+  rejectExpiredToken(token, path)
   if (token) headers.Authorization = `Bearer ${token}`
 
   let body: BodyInit | undefined
@@ -236,6 +275,10 @@ export async function openWebSocket(
       search.append(key, String(value))
     }
   }
+  // 未登录直接拒绝，不再发起注定 401 的票据申请（否则登出后会按重连退避持续打接口）
+  if (!getToken()) {
+    throw new ApiError(401, 'UNAUTHORIZED', AUTH_EXPIRED_MESSAGE)
+  }
   try {
     const issued = await request<{ ticket: string; expires_in: number }>(
       'POST',
@@ -265,6 +308,7 @@ export async function downloadFile(path: string, filename: string, query?: Recor
   // P2-17：快照发起请求时的令牌；401 时仅在令牌未轮换的情况下才判定登录失效，
   // 与常规 request() 对齐，避免修改密码后在途的旧下载 401 误登出。
   const requestToken = getToken()
+  rejectExpiredToken(requestToken, path)
   if (requestToken) headers.Authorization = `Bearer ${requestToken}`
 
   let response: Response

@@ -7,7 +7,7 @@
  * - 上行 `{"type":"ack","delivery_id":...}` 标记已读并跨端同步。
  */
 import { onBeforeUnmount, onMounted } from 'vue'
-import { openWebSocket, notifyAuthExpired } from '../api/client'
+import { getToken, notifyAuthExpired, openWebSocket } from '../api/client'
 
 export interface NotificationStreamFrame {
   type: string
@@ -61,7 +61,8 @@ function clearReconnect(): void {
 }
 
 function scheduleReconnect(): void {
-  if (manualClose || handlers.size === 0 || reconnectTimer !== null) return
+  // 未登录（令牌已过期被清理 / 已登出）时不再重连：否则会按 30s 上限无限申请票据并持续产生 401
+  if (manualClose || !getToken() || handlers.size === 0 || reconnectTimer !== null) return
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     void connect()
@@ -73,6 +74,7 @@ export async function connect(): Promise<void> {
   // P2-08：任何一次显式 connect 都必须清除上一轮卸载 / 登出留下的 manualClose，
   // 否则重连建立后 close 事件会被永久拦截。
   manualClose = false
+  if (!getToken()) return
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return
   }

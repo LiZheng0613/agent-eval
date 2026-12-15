@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => {
   }))
   return {
     openWebSocket,
+    token: 'test-token' as string | null,
     inbox: {
       items: [
         {
@@ -155,7 +156,7 @@ vi.mock('../../src/api/onboarding', () => ({
 
 vi.mock('../../src/api/client', () => ({
   ApiError: class ApiError extends Error {},
-  getToken: () => 'test-token',
+  getToken: () => mocks.token,
   setToken: vi.fn(),
   openWebSocket: mocks.openWebSocket,
   notifyAuthExpired: vi.fn(),
@@ -244,6 +245,7 @@ describe('ARCH-007 PersonalCenterView', () => {
   beforeEach(() => {
     mocks.openWebSocket.mockReset()
     mocks.openWebSocket.mockImplementation(async () => fakeSocket() as never)
+    mocks.token = 'test-token'
     mocks.subscriptionRows = []
     vi.mocked(api.notifications.inbox).mockClear()
     vi.mocked(api.notifications.inbox).mockImplementation(async () => mocks.inbox)
@@ -591,6 +593,31 @@ describe('ARCH-007 PersonalCenterView', () => {
     expect(sockets[1].send).toHaveBeenCalledWith(
       JSON.stringify({ type: 'ack', delivery_id: 2 }),
     )
+    disconnect()
+  })
+
+  it('登出后本地无令牌：不再申请票据、不安排重连（杜绝 30s 一次的 401 循环）', async () => {
+    mocks.token = null
+    disconnect()
+    await connect()
+    await flushPromises()
+    expect(mocks.openWebSocket).not.toHaveBeenCalled()
+
+    mocks.token = 'test-token'
+    const sockets: FakeSocket[] = []
+    mocks.openWebSocket.mockImplementation(async () => {
+      const socket = fakeSocket()
+      sockets.push(socket)
+      return socket as never
+    })
+    await connect()
+    expect(sockets).toHaveLength(1)
+    // 连接关闭时令牌已被清除：不得退避重连
+    mocks.token = null
+    sockets[0].listeners.close?.({ code: 1006 })
+    await flushPromises()
+    expect(mocks.openWebSocket).toHaveBeenCalledTimes(1)
+    mocks.token = 'test-token'
     disconnect()
   })
 })
