@@ -5,6 +5,7 @@ import { api } from '../api'
 import { ApiError, notifyTokenRotated, setToken } from '../api/client'
 import BaseModal from './BaseModal.vue'
 import MyMcpTokensModal from './MyMcpTokensModal.vue'
+import AgentEvalMark from './AgentEvalMark.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBreadcrumbStore } from '../stores/breadcrumb'
 import { useToastStore } from '../stores/toast'
@@ -585,10 +586,8 @@ function switchProject(code: string): void {
               :aria-expanded="projectMenuOpen"
               @click.stop="projectMenuOpen = !projectMenuOpen"
             >
-              <div
-                class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-[13px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(79,70,229,0.9)]"
-              >
-                A
+              <div class="relative shrink-0">
+                <AgentEvalMark :size="32" />
                 <span
                   v-if="workspace.currentProject"
                   class="absolute -bottom-1 -right-1 rounded-full border border-white bg-white px-1 text-[7px] font-bold leading-[11px] text-slate-600 shadow-xs"

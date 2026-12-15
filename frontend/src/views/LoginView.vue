@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import { onboardingApi } from '../api/onboarding'
 import { firstAccessiblePath } from '../router'
+import AgentEvalMark from '../components/AgentEvalMark.vue'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
 import { APP_DESCRIPTION, APP_NAME, APP_SUBTITLE } from '../utils/branding'
@@ -135,11 +136,7 @@ async function submitRegister(): Promise<void> {
     <div class="relative grid w-full max-w-5xl gap-8 lg:grid-cols-[1.05fr_1fr] lg:items-center">
       <div class="hidden lg:block">
         <div class="flex items-center gap-3">
-          <div
-            class="flex h-11 w-11 items-center justify-center rounded-[13px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-lg font-bold text-white shadow-[0_12px_28px_-16px_rgba(79,70,229,0.9)]"
-          >
-            A
-          </div>
+          <AgentEvalMark :size="44" class="shrink-0" />
           <div>
             <p class="text-sm font-semibold leading-tight text-ink">{{ APP_NAME }}</p>
             <p class="text-[9.5px] font-medium uppercase tracking-[0.14em] text-slate-600">

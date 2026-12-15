@@ -8,6 +8,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { RouterLink } from 'vue-router'
 import AppShell from './AppShell.vue'
 import MyMcpTokensModal from './MyMcpTokensModal.vue'
+import AgentEvalMark from './AgentEvalMark.vue'
 import { api } from '../api'
 import { useAuthStore } from '../stores/auth'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -67,11 +68,7 @@ function logout(): void {
     <header class="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
       <div class="mx-auto flex h-14 w-full max-w-[1460px] items-center gap-4 px-6 max-md:px-4">
         <div class="flex items-center gap-2.5">
-          <div
-            class="flex h-8 w-8 items-center justify-center rounded-[9px] bg-gradient-to-br from-indigo-500 to-indigo-600 text-[13px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(79,70,229,0.9)]"
-          >
-            A
-          </div>
+          <AgentEvalMark :size="32" class="shrink-0" />
           <div class="leading-tight">
             <p class="text-[13px] font-semibold text-ink">{{ APP_NAME }}</p>
             <p class="text-[11px] text-slate-500">{{ pageTitle }}</p>

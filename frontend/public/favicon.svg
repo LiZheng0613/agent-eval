@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="32" height="32" fill="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="aeBg" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7C7CF8" />
+      <stop offset=".5" stop-color="#5347EE" />
+      <stop offset="1" stop-color="#3A2CC4" />
+    </linearGradient>
+    <linearGradient id="aeWl" x1="14" y1="14" x2="46" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" />
+      <stop offset="1" stop-color="#E2E7FF" />
+    </linearGradient>
+    <linearGradient id="aeWg" x1="28" y1="14" x2="50" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".86" />
+      <stop offset="1" stop-color="#C7D2FE" stop-opacity=".58" />
+    </linearGradient>
+    <linearGradient id="aeAc" x1="22" y1="26" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" />
+      <stop offset=".48" stop-color="#A5B4FC" />
+      <stop offset="1" stop-color="#4338CA" />
+    </linearGradient>
+  </defs>
+
+  <rect x="3" y="3" width="58" height="58" rx="16" fill="url(#aeBg)" />
+
+  <path
+    d="M32.4 13.6C35.8 13.6 38.6 15.8 40.3 19.4L49.4 39.2C51.4 43.5 48.2 48.4 43.4 48.4C40.1 48.4 37.3 46.5 36.1 43.4L30.8 29.8C29.4 26.2 29.8 13.6 32.4 13.6Z"
+    fill="url(#aeWg)"
+    stroke="#FFFFFF"
+    stroke-opacity=".22"
+    stroke-width=".7"
+  />
+  <path
+    d="M26.2 38.8C29.5 35.6 34.4 35.4 38.5 38.0C41.0 39.6 42.9 42.1 43.8 44.8C40.4 47.0 36.2 47.8 32.0 46.9C28.8 46.2 26.2 44.3 24.8 41.8C24.5 40.8 25.2 39.7 26.2 38.8Z"
+    fill="url(#aeAc)"
+  />
+  <path
+    d="M16.2 48.4C13.6 48.4 12.1 45.6 13.4 43.1L27.2 17.0C29.3 13.0 34.7 13.0 36.8 17.0C34.2 16.0 31.3 17.4 29.9 20.2L23.8 33.4C22.4 36.4 23.6 40.0 26.5 41.6C28.5 42.7 31.0 43.1 33.6 42.7C29.8 46.4 23.4 48.4 16.2 48.4Z"
+    fill="url(#aeWl)"
+    stroke="#FFFFFF"
+    stroke-width=".9"
+  />
+</svg>
