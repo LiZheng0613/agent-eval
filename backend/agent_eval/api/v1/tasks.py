@@ -67,6 +67,7 @@ from agent_eval.db.session import (
 from agent_eval.models.enums import (
     ControlState,
     ExecutionSource,
+    ExecutionStatus,
     TaskScheduleType,
     TaskStatus,
 )
@@ -2084,6 +2085,38 @@ async def task_metrics(task_id: int, db: AsyncSession = Depends(get_db)) -> Task
     return await compute_task_metrics(db, task)
 
 
+def _task_execution_default_order(task: BatchTask) -> list[Any]:
+    """任务执行明细的默认排序（用户未显式选择得分 / 时延排序时生效）。
+
+    - 任务进行中：执行中优先（RUNNING → 队列中 → 终态），组内 id 倒序。
+      执行记录在入队时按用例顺序预创建为 QUEUED，Worker 领取后只把同一条记录
+      改成 RUNNING，所以执行中的记录 id 往往更小；若仍按 id 倒序分页，重新进入
+      详情页时第一页全是排队行，执行中的那条会被挤到后面的页。
+    - 任务已结束：保持 id 倒序。终态（PASS / FAIL / ERROR / ABORTED …）不参与
+      分组，与历史展示完全一致。
+    - 筛选条件（状态 / 关键词 / 得分 / 人工标记）始终在 WHERE 中先应用，排序只
+      作用于筛选后的结果集，不会挤掉用户筛选出的行。
+    """
+    if str(task.status) in {TaskStatus.PENDING.value, TaskStatus.RUNNING.value}:
+        return [
+            case(
+                (ExecutionRecord.status == ExecutionStatus.RUNNING.value, 0),
+                (
+                    ExecutionRecord.status.in_(
+                        [
+                            ExecutionStatus.QUEUED.value,
+                            ExecutionStatus.PENDING.value,
+                        ]
+                    ),
+                    1,
+                ),
+                else_=2,
+            ),
+            ExecutionRecord.id.desc(),
+        ]
+    return [ExecutionRecord.id.desc()]
+
+
 @router.get(
     "/{task_id}/executions",
     response_model=Page[CaseExecutionItem],
@@ -2116,7 +2149,7 @@ async def task_executions(
     page_size: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ) -> Page[CaseExecutionItem]:
-    await _get_task(db, task_id)
+    task = await _get_task(db, task_id)
     if min_score is not None and max_score is not None and min_score > max_score:
         raise ValidationError("最低得分不能大于最高得分")
     attempt_counts: dict[int, int] = {}
@@ -2178,7 +2211,8 @@ async def task_executions(
     elif sort == "latency_asc":
         order_by = [ExecutionRecord.latency_ms.asc().nulls_last(), ExecutionRecord.id.desc()]
     else:
-        order_by = [ExecutionRecord.id.desc()]
+        # 默认排序按任务阶段切换：进行中「执行中优先」，已结束保持 id 倒序。
+        order_by = _task_execution_default_order(task)
 
     total = (
         await db.execute(select(func.count()).select_from(ExecutionRecord).where(*conditions))

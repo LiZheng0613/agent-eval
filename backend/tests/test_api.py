@@ -16,7 +16,7 @@ from io import BytesIO
 import httpx
 import pytest
 from openpyxl import load_workbook
-from sqlalchemy import delete, text
+from sqlalchemy import delete, text, update
 
 from agent_eval.db.session import SessionLocal
 from agent_eval.main import app
@@ -613,6 +613,122 @@ async def test_task_execution_latency_sort(client: httpx.AsyncClient) -> None:
             f"/tasks/{task_id}/executions", params={"sort": "latency_bad"}
         )
         assert invalid.status_code == 422
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id))
+            await db.execute(delete(BatchTask).where(BatchTask.id == task_id))
+            await db.commit()
+
+
+async def test_task_executions_active_first_order(client: httpx.AsyncClient) -> None:
+    """进行中任务的执行明细「执行中优先」，筛选先于排序生效，任务结束后回到 id 倒序。
+
+    背景：执行记录在入队时按用例顺序预创建为 QUEUED，Worker 领取后只把同一条记录
+    改成 RUNNING，所以执行中的记录 id 往往更小。默认排序若只看 id 倒序，重新进入
+    详情页时第一页全是排队行，执行中的那条会被挤到后面的页。
+    """
+    cases = (await client.get("/cases", params={"keyword": "DEMO", "page_size": 200})).json()
+    case_ids = [item["id"] for item in cases["items"][:6]]
+    assert len(case_ids) == 6
+    created = await client.post(
+        "/tasks",
+        json={
+            "name": f"pytest 执行中优先 {uuid.uuid4().hex[:6]}",
+            "case_ids": case_ids,
+            "concurrency": 1,
+            "auto_start": False,
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    try:
+        # 复用用例：顺序即 id 升序，statuses 与之一一对应。
+        statuses = ["PASS", "FAIL", "QUEUED", "PASS", "QUEUED", "FAIL"]
+        async with SessionLocal() as db:
+            records = [
+                ExecutionRecord(
+                    trace_uid=str(uuid.uuid4()),
+                    task_id=task_id,
+                    case_id=case_id,
+                    case_version=1,
+                    case_snapshot={},
+                    status=status,
+                    pass_flag=True if status == "PASS" else False if status == "FAIL" else None,
+                    turns_used=1,
+                    started_at=datetime.now(),
+                )
+                for case_id, status in zip(case_ids, statuses, strict=True)
+            ]
+            db.add_all(records)
+            await db.flush()
+            # 最小 id（最先入队）的那条改为执行中：模拟 Worker 领取队首用例。
+            ordered_ids = sorted(record.id for record in records)
+            running_id = ordered_ids[0]
+            await db.execute(
+                update(ExecutionRecord)
+                .where(ExecutionRecord.id == running_id)
+                .values(status="RUNNING", pass_flag=None)
+            )
+            await db.commit()
+
+        first, second, third, fourth, fifth, sixth = ordered_ids
+        # 任务进行中：RUNNING → QUEUED → 终态，组内 id 倒序。
+        in_progress = (await client.get(f"/tasks/{task_id}/executions")).json()
+        assert [item["id"] for item in in_progress["items"]] == [
+            running_id,
+            fifth,
+            third,
+            sixth,
+            fourth,
+            second,
+        ]
+        # 分页也按同一口径：执行中的行必须落在第一页。
+        first_page = (
+            await client.get(f"/tasks/{task_id}/executions", params={"page_size": 2})
+        ).json()
+        assert [item["id"] for item in first_page["items"]] == [running_id, fifth]
+        assert first_page["total"] == 6
+
+        # 用户筛选即目标态：结果只含 FAIL，顺序退回 id 倒序。
+        failed = (
+            await client.get(f"/tasks/{task_id}/executions", params={"status": "FAIL"})
+        ).json()
+        assert [item["status"] for item in failed["items"]] == ["FAIL", "FAIL"]
+        assert [item["id"] for item in failed["items"]] == [sixth, second]
+        # 只筛执行中：RUNNING 之外的行一条都不出现。
+        running_only = (
+            await client.get(f"/tasks/{task_id}/executions", params={"status": "RUNNING"})
+        ).json()
+        assert [item["id"] for item in running_only["items"]] == [running_id]
+
+        # 手动排序优先于「执行中优先」：全空时延仍按 id 倒序。
+        manual = (
+            await client.get(f"/tasks/{task_id}/executions", params={"sort": "latency_asc"})
+        ).json()
+        assert [item["id"] for item in manual["items"]] == [
+            sixth,
+            fifth,
+            fourth,
+            third,
+            second,
+            first,
+        ]
+
+        # 任务结束后不再做状态分组，恢复纯 id 倒序（与历史展示一致）。
+        async with SessionLocal() as db:
+            await db.execute(
+                update(BatchTask).where(BatchTask.id == task_id).values(status="COMPLETED")
+            )
+            await db.commit()
+        finished = (await client.get(f"/tasks/{task_id}/executions")).json()
+        assert [item["id"] for item in finished["items"]] == [
+            sixth,
+            fifth,
+            fourth,
+            third,
+            second,
+            first,
+        ]
     finally:
         async with SessionLocal() as db:
             await db.execute(delete(ExecutionRecord).where(ExecutionRecord.task_id == task_id))
