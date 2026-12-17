@@ -216,10 +216,11 @@ async def consume_sse(
         payloads: list[Any] = []
         try:
             payloads = [json.loads(trimmed)]
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
             if _is_json_like_text(trimmed):
-                # R2-A24：同一事件多条 data 行容错——逐行解析合法 JSON；
-                # 任一行是畸形的 JSON-like 帧则整事件标记 malformed，不污染答案。
+                # R2-A24 / R3-A10：同一事件多条 data 行容错——逐行解析合法 JSON；
+                # 任一行是畸形的 JSON-like 帧（含超大整数 ValueError / 深嵌套 RecursionError）
+                # 则整事件标记 malformed，不污染答案，由 chat() 转为可重试错误。
                 if len(buffered_lines) > 1:
                     malformed_any = False
                     for item in buffered_lines:
@@ -228,7 +229,7 @@ async def consume_sse(
                             continue
                         try:
                             payloads.append(json.loads(piece))
-                        except json.JSONDecodeError:
+                        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
                             malformed_any = True
                     if malformed_any or not payloads:
                         result.malformed_frames += 1

@@ -55,6 +55,17 @@ SENSITIVE_KEY_TOKENS: frozenset[str] = frozenset(
     }
 )
 
+#: R3-A12：路径查询 / 矩阵参数常见简写凭据键（精确匹配，避免误杀 monkey / signal 等）。
+SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "key",
+        "sig",
+        "signature",
+        "accesstoken",
+        "access_token",
+    }
+)
+
 #: 与敏感词同名片段、但业务上明确不是凭据的键（P1-05 要求绝不误杀）。
 NON_SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
     {
@@ -109,6 +120,8 @@ def is_sensitive_key(key: Any) -> bool:
         return False
     if normalized in NON_SENSITIVE_KEY_EXACT:
         return False
+    if normalized in SENSITIVE_KEY_EXACT:
+        return True
     if any(marker in normalized for marker in SENSITIVE_KEY_MARKERS):
         return True
     return normalized in SENSITIVE_KEY_TOKENS or any(

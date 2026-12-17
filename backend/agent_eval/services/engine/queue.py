@@ -295,6 +295,13 @@ async def request_task_start(
         ):
             return False
         state = await control_store.get_state(task_id)
+        # R3-A13：控制面 ABORTING（以及 DB control_state=ABORTING）表示终止正在进行，
+        # 恢复 / 失败重跑必须拒绝（API 返回 409），不能与终止收口并发互相覆盖。
+        if (
+            state == ControlState.ABORTING.value
+            or str(task.control_state or "") == ControlState.ABORTING.value
+        ):
+            return False
         # 与内联 ``scheduler.start`` 同口径：普通启动不接受已终止的控制位；
         # 续做 / 失败重跑正是用户在终止后的显式动作，允许从 ABORTED 拉起。
         if state == ControlState.ABORTED.value and not (retry_failed or resume):
@@ -307,17 +314,31 @@ async def request_task_start(
         stage = await db.scalar(
             select(Project.stage).where(Project.id == task.project_id)
         )
-        await db.commit()
-
-    if queued:
-        if retry_failed or resume:
+        transitioned = False
+        if queued and (retry_failed or resume):
             # 控制位同步翻转为 RUNNING，否则 Worker 的 promote / finalize 会把
-            # 残留的 ABORTED 当成终止意图直接收口。
-            await control_store.transition(
+            # 残留的 ABORTED 当成终止意图直接收口。R3-A13：必须在行锁内、
+            # DB 提交前完成条件切换；失败则回滚已写入的 QUEUED/任务状态。
+            transitioned = await control_store.transition(
                 task_id,
                 ControlState.RUNNING.value,
                 expected={None, "RUNNING", "FINISHED", "FAILED", "ABORTED"},
             )
+            if not transitioned:
+                await db.rollback()
+                return False
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            if transitioned:
+                if state is None:
+                    await control_store.clear(task_id)
+                else:
+                    await control_store.set_state(task_id, state)
+            raise
+
+    if queued:
         await control_store.wake_stage(stage or "ALL", count=queued)
         # 本地开发/测试没有独立 Worker 进程时，允许 API 进程内联消费；
         # 生产 compose 将 INLINE_WORKER_ENABLED=false，仅由 worker-qa/dev 消费。
@@ -2410,13 +2431,15 @@ async def finalize_task(task_id: int) -> str | None:
         task.finished_at = now()
         metrics = await compute_task_metrics(db, task)
         apply_metrics_to_task(task, metrics)
+        # R3-A13：在任务行锁内、DB 提交前同步控制面终态，关闭「DB 已终态但控制面
+        # 仍停留在旧状态」窗口，避免并发 resume/retry 在通知等待期间丢失或误判。
+        await control_store.set_state(task_id, str(task.control_state))
         await db.commit()
         from agent_eval.services.engine.scheduler import (
             emit_task_terminal_notification,
         )
 
         await emit_task_terminal_notification(task, metrics)
-        await control_store.set_state(task_id, str(task.control_state))
         if aborted:
             await abort_retry_requests(task_id)
         await _publish_task_status(db, task)

@@ -184,47 +184,60 @@ def _contains_placeholder(node: Any, *, depth: int = 0) -> bool:
 _PATH_TEMPLATE_REF_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
 
 
-def _has_path_credentials(raw: Any) -> bool:
-    """R2-A23：路径字段查询串/片段是否携带凭据、占位符或模板引用。
+def _path_param_has_credential(pair: str) -> bool:
+    key, _, val = pair.partition("=")
+    key_decoded = unquote_plus(key).strip()
+    val_decoded = unquote_plus(val).strip()
+    if key_decoded and (
+        is_sensitive_key(key_decoded)
+        or is_placeholder(key_decoded)
+        or "***" in key_decoded
+        or _PATH_TEMPLATE_REF_RE.search(key_decoded)
+    ):
+        return True
+    return bool(
+        val_decoded
+        and (
+            is_placeholder(val_decoded)
+            or "***" in val_decoded
+            or _PATH_TEMPLATE_REF_RE.search(val_decoded)
+        )
+    )
 
-    扫描 ``api_path`` / ``health_path`` / ``pre_hook.path`` / ``pre_hooks[].path``
-    随请求实际发出的 query / fragment：敏感参数名（``api_key`` / ``access_token``
-    等）、``***`` 掩码占位符、``{{...}}`` 模板引用均视为凭据风险。
+
+def _has_path_credentials(raw: Any) -> bool:
+    """R2-A23 / R3-A12：路径字段是否携带凭据、占位符或模板引用。
+
+    扫描 ``api_path`` / ``health_path`` / ``pre_hook.path`` / ``pre_hooks[].path``：
+    query / fragment / ``;`` 矩阵参数中的敏感键（含 key / sig / signature /
+    access_token 等简写）、``***`` 掩码、``{{...}}`` 模板引用，以及会被 Jinja2
+    渲染的前置步骤路径全路径（含路径段）。
     """
     if not isinstance(raw, str):
         return False
     value = raw.strip()
     if not value:
         return False
+    if (
+        is_placeholder(value)
+        or "***" in value
+        or bool(_PATH_TEMPLATE_REF_RE.search(value))
+    ):
+        return True
     try:
         parsed = urlsplit(value)
     except ValueError:
-        return is_placeholder(value) or "***" in value or bool(_PATH_TEMPLATE_REF_RE.search(value))
+        return True
     for section in (parsed.query, parsed.fragment):
-        if not section:
-            continue
-        if is_placeholder(section) or "***" in section:
-            return True
-        if _PATH_TEMPLATE_REF_RE.search(section):
-            return True
-        for pair in re.split(r"[&;]", section):
-            if not pair:
-                continue
-            key, _, val = pair.partition("=")
-            key_decoded = unquote_plus(key).strip()
-            val_decoded = unquote_plus(val).strip()
-            if key_decoded and (
-                is_sensitive_key(key_decoded)
-                or is_placeholder(key_decoded)
-                or "***" in key_decoded
-                or _PATH_TEMPLATE_REF_RE.search(key_decoded)
-            ):
+        for pair in re.split(r"[&;]", section or ""):
+            if pair and _path_param_has_credential(pair):
                 return True
-            if val_decoded and (
-                is_placeholder(val_decoded)
-                or "***" in val_decoded
-                or _PATH_TEMPLATE_REF_RE.search(val_decoded)
-            ):
+    # R3-A12：矩阵参数位于 path 段（/chat;api_key=SECRET），需单独扫描分号分段。
+    for segment in (parsed.path or "").split(";")[1:]:
+        if not segment:
+            continue
+        for pair in re.split(r"[&]", segment):
+            if pair and _path_param_has_credential(pair):
                 return True
     return False
 

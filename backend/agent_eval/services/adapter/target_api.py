@@ -1184,6 +1184,7 @@ class TargetApiAdapter:
                             content=sse_result.content,
                             pre_aggregated=sse_result.pre_aggregated,
                             total_frames=sse_result.total_frames,
+                            streaming=True,
                         )
                         # R2 FINAL-23：大报文的 JSONPath 提取卸载到线程池，超大报文直接回退聚合文本
                         final_answer, extracted, extraction_trace = await extract_response(

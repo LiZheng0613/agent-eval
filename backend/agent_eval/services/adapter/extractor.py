@@ -291,6 +291,12 @@ def _extract_large_spec(
                     hit = context.pre_aggregated.get((field_name, position))
                     if hit is not None and _has_value(hit[0]):
                         return hit[0], hit[1], False
+                    if not context.streaming:
+                        # R3-A11：非流式大报文没有流式收集器，aggregate 规则无法求值，
+                        # 必须显式拒绝并写 EXTRACT_DOCUMENT_TOO_LARGE 错误 Trace。
+                        return None, None, True
+                elif not context.streaming:
+                    return None, None, True
                 # 流式收集器存在但该聚合规则最终为空：继续下一条规则（无需回退全量求值）
                 continue
             # 普通 JSONPath 规则需要扫描全量文档，超大报文下拒绝
@@ -298,6 +304,8 @@ def _extract_large_spec(
         # 规则全部为安全的流式聚合且均未产出值时，仍可能配置了整段模板兜底
         template = spec.get("template")
         if isinstance(template, str) and template.strip():
+            return None, None, True
+        if not context.streaming:
             return None, None, True
         return None, None, False
     template = spec.get("template")

@@ -153,6 +153,9 @@ class ExtractionContext:
         default_factory=dict
     )
     total_frames: int | None = None
+    # R3-A11：是否由流式 SSE 收集器构建（允许 pre_aggregated 缺失解释为流式无产出）；
+    # 非流式大报文（普通大 JSON / 文档）无 collector，缺失必须拒绝并写大报文错误 Trace。
+    streaming: bool = False
 
     def document(self) -> Any:
         """构造提取文档；``_frames`` / ``_content`` 置前保证文档序 = 流序。"""

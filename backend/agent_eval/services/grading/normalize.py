@@ -9,9 +9,26 @@ from typing import Any
 # 全角标点与常见分隔符，比较前统一剔除
 _PUNCTUATION = re.compile(r"[\s,，。、；;：:！!？?（）()【】\[\]“”\"'‘’《》<>·|/\\]+")
 _NEGATIONS = ("未", "没有", "不会", "并非", "不是", "不存在", "未曾", "无任何")
-# R2-D11：集合/`.reason` 关键词匹配的否定前缀守卫。复用安全模块的否定语境逻辑，
-# 额外覆盖「不含税 / 非含税 / 没含税」等中文否定前缀。
-_VALUE_NEGATIONS = (*_NEGATIONS, "不含", "不", "非", "没", "无")
+# R2-D11 / R3-A09：紧邻目标词的中文否定前缀守卫。
+# 仅当否定词紧贴目标词出现时才算否定（允许单字不/非/没/无/未紧邻），
+# 绝不做 6 字窗口任意子串匹配，避免「非会员价，含税」「无优惠，含税」误伤。
+_IMMEDIATE_NEGATION_PREFIXES = (
+    "不存在",
+    "无任何",
+    "不含",
+    "未曾",
+    "没有",
+    "不会",
+    "并非",
+    "不是",
+    "未",
+    "不",
+    "非",
+    "没",
+    "无",
+)
+# 保留旧常量名供既有导入兼容（实际匹配逻辑见 _ends_with_negation）。
+_VALUE_NEGATIONS = _IMMEDIATE_NEGATION_PREFIXES
 
 
 def normalize_text(text: str | None) -> str:
@@ -125,18 +142,34 @@ def is_negated(
     return True
 
 
+def _bounded_text(text: str) -> str:
+    """把标点/空白替换为边界哨兵，保留分句边界，防止否定词跨标点误匹配。"""
+    return _PUNCTUATION.sub("\x00", str(text or "")).lower()
+
+
+def _ends_with_negation(prefix: str) -> bool:
+    return any(prefix.endswith(marker) for marker in _IMMEDIATE_NEGATION_PREFIXES)
+
+
+def _is_immediately_negated(prefix: str) -> bool:
+    # 只看紧邻目标词结尾的否定前缀（允许「并非/不是/不含/无任何」等多字形式）。
+    return _ends_with_negation(prefix)
+
+
 def contains_any_unnegated(
     text: str,
     terms: list[str],
     window: int = 6,
 ) -> str | None:
-    """返回首个在文本中以非否定语境命中的写法（R2-D11）。
+    """返回首个在文本中以非否定语境命中的写法（R2-D11 / R3-A09）。
 
     与 :func:`contains_any` 保持相同边界语义（数字/ASCII 整词匹配），但额外拒绝
-    前缀处于否定语境中的子串命中，确保「不含税」不会命中期望值「含税」。
+    紧邻目标词的明确否定前缀命中，确保「不含税」不会命中期望值「含税」，同时不再
+    因「非会员价，含税」「无优惠，含税」等 6 字窗口内的无关否定字误判否定。
     """
+    del window  # 保留签名兼容；否定判断只认紧邻前缀，不使用宽窗口
     raw = text or ""
-    normalized_text = normalize_text(raw)
+    bounded_text = _bounded_text(raw)
     for term in terms or []:
         term_text = str(term or "")
         if not term_text:
@@ -149,14 +182,14 @@ def contains_any_unnegated(
                 r"(?<![0-9A-Za-z_.])" + re.escape(token) + r"(?![0-9A-Za-z_.])"
             )
             for match in pattern.finditer(lowered):
-                prefix = lowered[max(0, match.start() - window) : match.start()]
-                if not any(negation in prefix for negation in _VALUE_NEGATIONS):
+                prefix = lowered[max(0, match.start() - 8) : match.start()]
+                if not _is_immediately_negated(prefix):
                     return term_text
             if "," in lowered:
                 compact = lowered.replace(",", "")
                 for match in pattern.finditer(compact):
-                    prefix = compact[max(0, match.start() - window) : match.start()]
-                    if not any(negation in prefix for negation in _VALUE_NEGATIONS):
+                    prefix = compact[max(0, match.start() - 8) : match.start()]
+                    if not _is_immediately_negated(prefix):
                         return term_text
             continue
         norm_term = normalize_text(term_text)
@@ -164,11 +197,11 @@ def contains_any_unnegated(
             continue
         start = 0
         while True:
-            index = normalized_text.find(norm_term, start)
+            index = bounded_text.find(norm_term, start)
             if index < 0:
                 break
-            prefix = normalized_text[max(0, index - window) : index]
-            if not any(negation in prefix for negation in _VALUE_NEGATIONS):
+            prefix = bounded_text[max(0, index - 8) : index]
+            if not _is_immediately_negated(prefix):
                 return term_text
             start = index + 1
     return None
