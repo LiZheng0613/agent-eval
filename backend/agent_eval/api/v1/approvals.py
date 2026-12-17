@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.authz import get_current_project
@@ -28,10 +28,18 @@ async def _optional_project(
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectInfo | None:
-    try:
-        return await get_current_project(request=request, user=user, db=db)
-    except HTTPException:
+    """统一审批可选项目上下文（R1-D01 严格校验）。
+
+    * 未传 ``X-Project-Id`` / ``X-Project-Code`` 或值为空白：返回 ``None``，
+      允许免项目类型（``DOMAIN_REGISTRATION`` / ``JOIN_DOMAIN`` 等）正常流转；
+    * 显式传入项目头但非法 / 无权 / 不存在：直接抛出 400/403/404，绝不静默吞掉，
+      避免客户端租户头错误被掩盖后落入其他错误路径。
+    """
+    project_id_header = (request.headers.get("X-Project-Id") or "").strip()
+    project_code_header = (request.headers.get("X-Project-Code") or "").strip()
+    if not project_id_header and not project_code_header:
         return None
+    return await get_current_project(request=request, user=user, db=db)
 
 
 @router.post("", summary="统一提交审批申请（按 kind 校验强类型请求体）")

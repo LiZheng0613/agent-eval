@@ -659,7 +659,11 @@ async def list_members(
                 # 若域派生带来更高权限，必须保留展示避免低权直属行遮蔽真实权限。
                 if derived_perms <= direct_perms_by_uid[uid]:
                     continue
-            item = _member_out(member.id, account, derived, member.created_at)
+            # R1-A07：项目成员接口无法操作无 ProjectMember 行的域继承成员，
+            # 不得沿用 _member_out 默认 can_manage=True（普通 viewer 会误见可管理标记）。
+            item = _member_out(
+                member.id, account, derived, member.created_at, can_manage=False
+            )
             item["inherited_from"] = {
                 "type": "DOMAIN",
                 "domain_id": project.domain_id,

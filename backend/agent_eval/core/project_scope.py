@@ -313,7 +313,8 @@ async def resolve_project_for_user(
             await db.execute(select(Project).where(Project.code == code))
         ).scalar_one_or_none()
 
-    if project is None and user.is_pat and user.project_id is not None:
+    # 显式传入的项目头非法 / 不存在时不得静默回退到令牌锁定项目（R1-D01 严格校验）。
+    if project is None and user.is_pat and user.project_id is not None and not raw and not code:
         project = await db.get(Project, user.project_id)
     # MCP-04：任何 PAT（PROJECT / USER / GLOBAL）都不得回退 DEFAULT_PROJECT_CODE——
     # 未绑定项目的 USER / GLOBAL 令牌未显式指定项目时保持未绑定，由调用方拿到 403 /
@@ -321,6 +322,8 @@ async def resolve_project_for_user(
     if (
         project is None
         and allow_default
+        and not raw
+        and not code
         and not user.is_pat
         and settings.default_project_code
     ):

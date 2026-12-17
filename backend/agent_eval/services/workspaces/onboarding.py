@@ -14,14 +14,14 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_eval.core.audit import write_audit
 from agent_eval.core.authz import is_platform_admin
 from agent_eval.core.cache import read_cache
 from agent_eval.core.config import settings
-from agent_eval.core.context import CurrentUser
+from agent_eval.core.context import CurrentUser, project_context
 from agent_eval.core.exceptions import (
     AppError,
     ConflictError,
@@ -39,6 +39,7 @@ from agent_eval.core.rbac_hierarchy import (
 )
 from agent_eval.core.search import keyword_condition
 from agent_eval.db.base import now
+from agent_eval.db.session import SessionLocal
 from agent_eval.models.approval import ApprovalRequest
 from agent_eval.models.enums import ApprovalKind, ApprovalStatus
 from agent_eval.models.user import SysRole, SysUser, sys_user_role
@@ -639,14 +640,27 @@ async def complete_pending_access_approvals(
 async def _revoke_invite_and_raise_410(
     db: AsyncSession, invite: ProjectInvite, message: str
 ) -> None:
-    """吊销邀请码并返回 410。
+    """吊销邀请码并返回 410（R1-A01）。
 
-    调用方 ``get_db()`` 在异常时会回滚整个事务，因此吊销必须在抛出异常前
-    单独提交；否则 410 响应会把 ``revoked_at`` 一起回滚，失效邀请码仍可被
-    反复尝试兑换。
+    不得在调用方主事务内 commit（例如 ``register_user`` 已 flush 新用户与角色，
+    中途提交会把本应随 410 回滚的账号一并落库）。正确顺序：
+    1. 回滚调用方主事务，释放邀请码行锁并撤销账号 / 角色等未提交写入；
+    2. 用独立连接 / 独立事务（受控 bypass）持久化 ``revoked_at`` 并提交；
+    3. 抛出 410。失败路径不再向主事务写入 ``auth.register`` 审计。
     """
-    invite.revoked_at = now()
-    await db.commit()
+    invite_id = int(invite.id)
+    await db.rollback()
+    with project_context(None, None, bypass_rls=True):
+        async with SessionLocal() as revoke_db:
+            await revoke_db.execute(
+                update(ProjectInvite)
+                .where(
+                    ProjectInvite.id == invite_id,
+                    ProjectInvite.revoked_at.is_(None),
+                )
+                .values(revoked_at=now())
+            )
+            await revoke_db.commit()
     raise AppError(message, code="INVITE_ISSUER_INVALID", status_code=410)
 
 

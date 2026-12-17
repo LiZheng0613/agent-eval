@@ -153,7 +153,9 @@ class ApprovalService:
     ) -> ApprovalRequest:
         stmt = select(ApprovalRequest).where(ApprovalRequest.id == int(approval_id))
         if for_update:
-            stmt = stmt.with_for_update()
+            # R1-A02：加锁加载必须刷新 identity map 中已缓存的旧属性，否则并发事务
+            # 已提交的新状态不会覆盖 ORM 对象，会重复执行 Handler / 覆盖终态。
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         row = (await db.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFoundError("审批单不存在")
@@ -229,6 +231,16 @@ class ApprovalService:
                 "当前请求已绑定其他项目，不能处置该项目的审批单",
                 code="APPROVAL_PROJECT_LOCKED",
             )
+
+    async def _assert_visible(
+        self, db: AsyncSession, row: ApprovalRequest, user: CurrentUser
+    ) -> None:
+        """R1-A05：单张审批单入口主体可见性 / 令牌项目锁校验（先于状态 / 类型检查）。"""
+        if await self._can_view(db, row, user):
+            return
+        if not self._can_token_access(row, user):
+            self._assert_token_project_scope(row, user)
+        raise ForbiddenError("无权查看该审批单")
 
     def _can_token_access(self, approval: ApprovalRequest, user: CurrentUser) -> bool:
         """_assert_token_project_scope 的布尔版本，供列表 / 可见性判断使用（绝不抛异常）。"""
@@ -969,15 +981,21 @@ class ApprovalService:
                     .group_by(ApprovalRequest.category, ApprovalRequest.kind)
                 )
             ).all()
+            token_scope_sql = self._token_scope_condition(user)
+            # R1-A06：outgoing_pending 与 list_approvals(box='outgoing') 共用同一令牌范围条件，
+            # 避免锁定项目的 PROJECT 令牌在 summary 中看到范围外出站待办。
+            outgoing_conditions: list[ColumnElement[bool]] = [
+                ApprovalRequest.requested_by_id == user.id,
+                ApprovalRequest.status == ApprovalStatus.PENDING.value,
+            ]
+            if token_scope_sql is not None:
+                outgoing_conditions.append(token_scope_sql)
             outgoing_pending = int(
                 (
                     await session.execute(
                         select(func.count())
                         .select_from(ApprovalRequest)
-                        .where(
-                            ApprovalRequest.requested_by_id == user.id,
-                            ApprovalRequest.status == ApprovalStatus.PENDING.value,
-                        )
+                        .where(*outgoing_conditions)
                     )
                 ).scalar_one()
             )
@@ -993,7 +1011,6 @@ class ApprovalService:
                 by_kind[str(kind)] = by_kind.get(str(kind), 0) + count
             # 历史箱无「待办」语义，卡片显示归档总条数，口径与列表保持一致。
             history_conditions = self._history_base_conditions(user)
-            token_scope_sql = self._token_scope_condition(user)
             if token_scope_sql is not None:
                 history_conditions.append(token_scope_sql)
             history_total = int(
@@ -1317,12 +1334,14 @@ class ApprovalService:
 
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id)
-            if row.category != ApprovalCategory.CASE.value:
-                raise ValidationError("仅用例流转审批单附带执行证据")
+            # R1-A05：先做主体可见性 / 令牌项目范围校验，再校验审批单类型，
+            # 避免跨项目探测审批单类型（422 vs 403）或状态（409 vs 403）的 oracle。
             if not await self._can_view(session, row, user):
                 if not self._can_token_access(row, user):
                     self._assert_token_project_scope(row, user)
                 raise ForbiddenError("无权查看该审批单")
+            if row.category != ApprovalCategory.CASE.value:
+                raise ValidationError("仅用例流转审批单附带执行证据")
             # AUDIT-060：DEV 提单人只在源项目具备 case:read，审批人只在目标项目具备
             # case:read；按操作者实际可读的项目选择校验上下文，而不是固定目标项目。
             project_id = 0
@@ -1359,6 +1378,9 @@ class ApprovalService:
             # 否则同一条审批记录会在两个连接上互相等待。
             if row.category != ApprovalCategory.CASE.value:
                 row = await self._load(session, approval_id, for_update=True)
+            # R1-A05：先做主体可见性 / 令牌项目锁校验，再校验状态与审批资格，
+            # 防止跨项目通过 409/422 探测审批单状态或类型。
+            await self._assert_visible(session, row, user)
             self._assert_pending(row)
             await self._assert_reviewer(
                 session, row, user, break_glass=bool(action.break_glass)
@@ -1371,7 +1393,12 @@ class ApprovalService:
                     # 不得覆盖并发事务已写入的 APPROVED / WITHDRAWN / REJECTED 终态。
                     await self._mark_case_stale_atomically(session, row)
                 else:
-                    row.status = ApprovalStatus.STALE.value
+                    await self._transition_status(
+                        session,
+                        row,
+                        from_statuses=(ApprovalStatus.PENDING.value,),
+                        new_status=ApprovalStatus.STALE.value,
+                    )
                 await self._audit(
                     session,
                     row,
@@ -1429,7 +1456,14 @@ class ApprovalService:
                 return await self._serialize(
                     session, row, user, include_detail=True
                 )
-            row.status = ApprovalStatus.APPROVED.value
+            # R1-A02：条件更新 WHERE status='PENDING' 并校验 rowcount，绝不覆盖并发终态。
+            await self._transition_status(
+                session,
+                row,
+                from_statuses=(ApprovalStatus.PENDING.value,),
+                new_status=ApprovalStatus.APPROVED.value,
+                conflict_message="审批单已处理，不能重复决策",
+            )
             row.reviewer_id = user.id
             row.reviewer_name = user.username
             row.review_comment = action.comment
@@ -1603,6 +1637,39 @@ class ApprovalService:
         )
         await session.commit()
 
+    async def _transition_status(
+        self,
+        session: AsyncSession,
+        row: ApprovalRequest,
+        *,
+        from_statuses: tuple[str, ...] | frozenset[str],
+        new_status: str,
+        conflict_message: str = "审批单已被并发处理，请刷新后重试",
+    ) -> None:
+        """R1-A02：条件状态迁移 ``WHERE id=? AND status IN (?)`` + rowcount 校验。
+
+        ``rowcount != 1`` 说明并发事务已把单据推进到其他状态：回滚当前事务
+        （不保留 Handler 副作用 / 审计），按最新状态返回 409。
+        """
+        approval_id = int(row.id)
+        result = await session.execute(
+            update(ApprovalRequest)
+            .where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.status.in_(list(from_statuses)),
+            )
+            .values(status=new_status)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            await session.rollback()
+            current = await session.get(ApprovalRequest, approval_id)
+            current_status = str(current.status) if current is not None else "MISSING"
+            if current_status == ApprovalStatus.EXPIRED.value:
+                raise ConflictError("审批单已过期")
+            raise ConflictError(f"{conflict_message}（当前状态 {current_status}）")
+        row.status = new_status
+
     def _assert_pending(self, row: ApprovalRequest) -> None:
         if row.status == ApprovalStatus.PENDING.value:
             return
@@ -1622,13 +1689,21 @@ class ApprovalService:
             raise ValidationError("拒绝必须填写原因")
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id, for_update=True)
+            # R1-A05：先校验主体可见性 / 令牌项目锁，再校验状态与处置资格。
+            await self._assert_visible(session, row, user)
             self._assert_pending(row)
             await self._assert_reviewer(session, row, user)
             handler = handler_for(str(row.kind))
             on_reject = getattr(handler, "on_reject", None)
             if on_reject is not None:
                 await on_reject(session, row, reviewer=user)
-            row.status = ApprovalStatus.REJECTED.value
+            await self._transition_status(
+                session,
+                row,
+                from_statuses=(ApprovalStatus.PENDING.value,),
+                new_status=ApprovalStatus.REJECTED.value,
+                conflict_message="审批单已处理，不能重复决策",
+            )
             row.reviewer_id = user.id
             row.reviewer_name = user.username
             row.review_comment = comment
@@ -1662,6 +1737,8 @@ class ApprovalService:
             raise ValidationError("退回修改必须填写意见")
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id, for_update=True)
+            # R1-A05：可见性 / 项目锁校验优先于类型与状态校验。
+            await self._assert_visible(session, row, user)
             self._assert_pending(row)
             if row.kind not in (
                 ApprovalKind.CASE_PROMOTION.value,
@@ -1670,7 +1747,13 @@ class ApprovalService:
             ):
                 raise ValidationError("该审批类型不支持退回修改")
             await self._assert_reviewer(session, row, user)
-            row.status = ApprovalStatus.CHANGES_REQUESTED.value
+            await self._transition_status(
+                session,
+                row,
+                from_statuses=(ApprovalStatus.PENDING.value,),
+                new_status=ApprovalStatus.CHANGES_REQUESTED.value,
+                conflict_message="审批单已处理，不能重复决策",
+            )
             row.reviewer_id = user.id
             row.reviewer_name = user.username
             row.review_comment = comment
@@ -1702,19 +1785,25 @@ class ApprovalService:
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id, for_update=True)
+            # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
+            self._assert_token_project_scope(row, user)
+            # R1-D02：撤回语义仅限申请人本人（requested_by_id == user.id），
+            # 管理员处理他人申请统一走 reject（原因必填），与 _serialize actions / 前端 UI 一致。
+            if row.requested_by_id is None or int(row.requested_by_id) != int(user.id):
+                raise ForbiddenError("仅申请人可以撤回该审批单")
             if row.status not in APPROVAL_WITHDRAWABLE_STATUSES:
                 raise ConflictError("当前状态不允许撤回")
-            self._assert_token_project_scope(row, user)
-            if (
-                row.requested_by_id is None
-                or int(row.requested_by_id) != int(user.id)
-            ) and not is_platform_admin(user):
-                raise ForbiddenError("仅申请人可以撤回该审批单")
             handler = handler_for(str(row.kind))
             on_withdraw = getattr(handler, "on_withdraw", None)
             if on_withdraw is not None:
                 await on_withdraw(session, row, operator=user)
-            row.status = ApprovalStatus.WITHDRAWN.value
+            await self._transition_status(
+                session,
+                row,
+                from_statuses=APPROVAL_WITHDRAWABLE_STATUSES,
+                new_status=ApprovalStatus.WITHDRAWN.value,
+                conflict_message="当前状态不允许撤回",
+            )
             row.review_comment = comment or "申请人撤回"
             await self._audit(
                 session,
@@ -1856,14 +1945,15 @@ class ApprovalService:
     ) -> dict[str, Any]:
         async with (open_bypass_session() if db is None else _null_ctx(db)) as session:
             row = await self._load(session, approval_id, for_update=True)
-            if row.status not in APPROVAL_RESUBMITTABLE_STATUSES:
-                raise ConflictError("仅退回修改或 STALE 的审批单可以重新提交")
+            # R1-A05：先做令牌项目范围与申请人资格校验，再校验状态。
             self._assert_token_project_scope(row, user)
             if (
                 row.requested_by_id is None
                 or int(row.requested_by_id) != int(user.id)
             ) and not is_platform_admin(user):
                 raise ForbiddenError("仅申请人可以重新提交")
+            if row.status not in APPROVAL_RESUBMITTABLE_STATUSES:
+                raise ConflictError("仅退回修改或 STALE 的审批单可以重新提交")
             draft = await self._refresh_draft_for_resubmit(session, row, user)
             new_dedupe = (getattr(draft, "dedupe_key", None) or row.dedupe_key) if draft is not None else row.dedupe_key
             if new_dedupe:
@@ -1896,7 +1986,13 @@ class ApprovalService:
                 row.submit_note = draft.submit_note or row.submit_note
                 row.detail_json = redact_payload(draft.detail_json or {})
                 row.dedupe_key = draft.dedupe_key
-            row.status = ApprovalStatus.PENDING.value
+            await self._transition_status(
+                session,
+                row,
+                from_statuses=APPROVAL_RESUBMITTABLE_STATUSES,
+                new_status=ApprovalStatus.PENDING.value,
+                conflict_message="审批单状态已变更，无法重新提交",
+            )
             row.reviewer_id = None
             row.reviewer_name = None
             row.review_comment = None

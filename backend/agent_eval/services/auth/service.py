@@ -768,7 +768,11 @@ async def set_user_domain_roles(
     ``assignments`` 为 (domain_id, role_id) 全量列表；不在列表中的既有领域成员关系将被移除。
     升权零中断；降权 / 移除递增 ``token_version`` 并吊销失去资格项目的 PAT。
     """
-    from agent_eval.services.workspaces.onboarding import sync_tokens_after_membership_change
+    from agent_eval.services.workspaces.onboarding import (
+        complete_pending_access_approvals,
+        revoke_invites_created_by,
+        sync_tokens_after_membership_change,
+    )
 
     user = await get_user(db, user_id)
     await _ensure_can_manage_target_user(db, actor, user.id)
@@ -807,19 +811,54 @@ async def set_user_domain_roles(
     before_project_ids = await _accessible_project_ids(db, user_id)
     removed_any = False
     changed_any = False
+    completed_approvals: list[ApprovalRequest] = []
     for domain_id in list(before):
         if domain_id not in target:
             await db.delete(before[domain_id][0])
+            # R1-A03：移除域成员时同事务吊销其在该域历史签发的邀请码，并收口在途 ACCESS 审批。
+            await revoke_invites_created_by(
+                db,
+                user_id=user_id,
+                domain_id=domain_id,
+                reason="domain_member_removed",
+            )
+            completed_approvals.extend(
+                await complete_pending_access_approvals(
+                    db,
+                    domain_id=domain_id,
+                    user_id=user_id,
+                    reviewer=actor,
+                    removed=True,
+                )
+            )
             removed_any = True
             changed_any = True
     result: list[tuple[DomainMember, AgentDomain, SysRole]] = []
     for domain_id, role_id in target.items():
-        if domain_id in before and int(before[domain_id][2].id) != role_id:
+        role_changed = domain_id in before and int(before[domain_id][2].id) != role_id
+        if role_changed:
+            # R1-A03：域角色变更后同事务吊销该成员在该域历史签发的邀请码。
+            await revoke_invites_created_by(
+                db,
+                user_id=user_id,
+                domain_id=domain_id,
+                reason="domain_role_changed",
+            )
             changed_any = True
         member = await upsert_domain_member_internal(db, domain_id=domain_id, user_id=user_id, role_id=role_id)
         domain = await db.get(AgentDomain, domain_id)
         role = await db.get(SysRole, role_id)
         result.append((member, domain, role))  # type: ignore[arg-type]
+        # R1-A03：批量直改域角色同样收口该域在途 ACCESS 审批（JOIN 自动 APPROVED / UPGRADE 覆盖或 STALE）。
+        completed_approvals.extend(
+            await complete_pending_access_approvals(
+                db,
+                domain_id=domain_id,
+                user_id=user_id,
+                reviewer=actor,
+                role_id=role_id,
+            )
+        )
     await db.flush()
     after_project_ids = await _accessible_project_ids(db, user_id)
     downgraded = removed_any or bool(before_project_ids - after_project_ids)
@@ -847,6 +886,12 @@ async def set_user_domain_roles(
         status_code=200,
     )
     await db.commit()
+    if completed_approvals:
+        from agent_eval.services.asset_collaboration import (
+            notify_completed_asset_approvals,
+        )
+
+        await notify_completed_asset_approvals(completed_approvals, actor)
     await read_cache.bump_epoch("u", user_id)
     for domain_id in target:
         await read_cache.bump_epoch("d", domain_id)

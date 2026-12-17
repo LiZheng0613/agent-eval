@@ -303,11 +303,16 @@ async def me(
     row = await db.get(SysUser, user.id)
     must_change = bool(row.must_change_password) if row is not None else False
     non_default_roles = sorted(r for r in user.roles if r != DEFAULT_PLATFORM_ROLE_CODE)
-    primary_role = (
-        SYSTEM_ADMIN_CODE
-        if is_platform_admin(user)
-        else (non_default_roles[0] if non_default_roles else (min(user.roles) if user.roles else ""))
-    )
+    if user.is_pat:
+        # R1-A04：所有个人令牌（含 PROJECT / USER / ae_adm_）不回显真实平台角色，
+        # 仅返回受限令牌标识，前端不得据此判定为系统管理员。
+        primary_role = "PAT"
+    else:
+        primary_role = (
+            SYSTEM_ADMIN_CODE
+            if is_platform_admin(user)
+            else (non_default_roles[0] if non_default_roles else (min(user.roles) if user.roles else ""))
+        )
     return UserInfo(
         id=user.id,
         username=user.username,

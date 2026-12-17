@@ -383,7 +383,9 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
             id=user.id,
             username=user.username,
             display_name=user.display_name,
-            roles=roles,
+            # R1-A04：所有 is_pat 令牌均不回显持有人真实平台角色（避免 /auth/me 泄漏 SYSTEM_ADMIN
+            # 并被前端误判为全权超管）；项目权限由 compute_project_permissions 按 scopes 实时收敛。
+            roles=frozenset(),
             # 未绑定项目前不给任何平台 / 项目权限，避免 /auth/me 泄漏持有人真实权限集
             permissions=frozenset(),
             platform_permissions=frozenset(),
@@ -425,7 +427,8 @@ async def _load_pat_user(db: AsyncSession, raw_token: str) -> CurrentUser:
         id=user.id,
         username=user.username,
         display_name=user.display_name,
-        roles=roles,
+        # R1-A04：受限 PAT 同样不得回显真实平台角色集（含 SYSTEM_ADMIN）。
+        roles=frozenset(),
         # 未绑定项目前不给任何平台 / 项目权限（绑定项目时由 compute_project_permissions 实时收敛）
         permissions=frozenset(),
         # 彻底剥离管理员身份：PAT 永远不能触碰任何平台管理接口或 L1/L2 写权。
