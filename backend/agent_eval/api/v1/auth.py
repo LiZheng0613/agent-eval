@@ -430,6 +430,16 @@ async def ws_ticket(
     if not auth_header.lower().startswith("bearer "):
         raise AppError("缺少访问令牌", code="UNAUTHORIZED", status_code=401)
     raw_token = auth_header[7:].strip()
+    # R1-A39：PAT（ae_pat_ / ae_adm_）无法通过 JWT 解码兑换 WS 票据，明确拒绝并
+    # 引导客户端直接使用 Authorization 请求头连接 WebSocket。
+    if raw_token.startswith(("ae_pat_", "ae_adm_")) or bool(
+        getattr(user, "is_pat", False)
+    ):
+        raise AppError(
+            "个人访问令牌（PAT）不支持签发 WebSocket 临时票据，请直接在 WebSocket 连接请求头使用 Authorization: Bearer <令牌> 鉴权",
+            code="PAT_WS_TICKET_UNSUPPORTED",
+            status_code=403,
+        )
     ttl = 60
     ticket = await control_store.issue_ws_ticket(raw_token, ttl_seconds=ttl)
     return {"ticket": ticket, "expires_in": ttl, "user_id": user.id}

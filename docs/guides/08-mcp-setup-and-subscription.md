@@ -211,6 +211,8 @@ get_my_context()
 ```
 
 > 若引用了不存在的 `channel_id`、`domain_id` 或 `project_id`，接口会明确返回 `422`。
+>
+> **默认策略与显式接管（R1-A37 / R1-D08）**：event catalog 的 `default_inbox` / `default_websocket` 按事件声明（`quality.pass_rate_drop` 默认均为 `false`，其它事件默认均为 `true`）。某用户只要对某事件保存过**任意**显式订阅行（任意作用域 / 目标），即视为已接管该事件配置，只按匹配当前作用域的显式行投递，不再对未覆盖作用域回退默认开启；只有完全没有该事件显式行时才按事件默认开关投递。前端订阅矩阵按 catalog 默认初始化，保存时显式行原样入库（含 `enabled=false`）。
 
 #### Step 5：拉取未读与回执已读
 
@@ -249,6 +251,7 @@ get_my_context()
 1. **连接地址与鉴权**：
    - `wss://<你的平台地址>/api/v1/ws/notifications?since_id=<上次收到的最大delivery_id>`
    - 请求头携带：`Authorization: Bearer ae_pat_...`
+   - PAT（`ae_pat_*` / `ae_adm_*`）不支持调用 `POST /auth/ws-ticket`（返回 `403 PAT_WS_TICKET_UNSUPPORTED`）；ws-ticket 仅用于浏览器 JWT 会话，外部 Agent 直接使用 Authorization 头连接。
 2. **建连初始帧**：连接成功后先收到一条就绪帧，随后按 `since_id` 自动补推最多 200 条未读站内消息：
    ```json
    {
@@ -274,9 +277,11 @@ get_my_context()
 | :--- | : --- |
 | 删除 | `manage_case(action="delete")`、各资产的 `delete` / `delete_source` / `delete_capability` / `delete_role`、`manage_notifications(action="delete_channel")`、`manage_ops_workers` 的排空 |
 | 批量与真实执行 | `import_or_export_cases(action="import")` 的正式导入（`dry_run=false`）、`create_task` 立即执行（`schedule_type="IMMEDIATE"` 且 `auto_start=true`）、`control_task` 的 `start` / `run_now` / `resume` / `retry_failed` / `continue_rounds` / `retry_cases` / `retry_case` / `abort` / `stop_plan`、真实数据清理 |
-| 跨项目传播 | `publish_to_domain`（环境 / Prompt / 口径 / 取数能力 / 外部底座）、Prompt `create_version`、L2 资产 `deprecate`、候选 `promote` / `reject` / `transfer_to_dev`、环境变量池 `replace_variables` |
+| 跨项目传播 | `publish_to_domain`（环境 / Prompt / 口径 / 取数能力 / 外部底座）、Prompt `create_version`、L2 资产 `deprecate`、候选 `promote` / `reject` / `transfer_to_dev`、环境变量池 `replace_variables`、`manage_case_flow(action="ignore_upstream")`（需 `case:update`，预览目标用例与上游 Diff） |
 | 审批与权限 | `manage_approvals` 的 `approve` / `reject` / `request_changes`、用例 `rollback`、重置账号密码 |
 | 密钥明文 | 任何工具传入 `mask_secrets=false`（关闭密钥 / 原始报文脱敏） |
+
+> `manage_ops_workers(action="drain_old")` 必须提供 `keep_version`（要保留的 Worker 版本号），缺失时在第一阶段前返回 `422`；`keep_version` 纳入确认指纹并在二次确认后作为 `POST /ops/workers/drain-old` 请求体发送。
 
 普通单条用例的新建与编辑、执行标注等日常动作不需要确认。
 

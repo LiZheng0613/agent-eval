@@ -289,36 +289,65 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
     "create_task": "task:create",
     # start / resume 需要 task:create；abort / stop_plan / schedule 需要 task:stop；重跑类需要 execution:retry
     "control_task": ("task:stop", "task:create", "execution:retry"),
-    # runtime-config 需要 task:create；schedule 需要 task:stop
+    # schedule 需要 task:create；runtime-config 需要 task:stop
     "update_task_config": ("task:create", "task:stop"),
-    "manage_case": "case:update",
-    "manage_case_governance": "case:review",
-    # 列表 / Diff / 忽略上游在后端均要求（DEV 项目的）case_flow:pull
-    "manage_case_flow": "case_flow:pull",
-    # 登记与分诊需要 candidate:triage；转正需要 candidate:promote
-    "manage_candidate": ("candidate:triage", "candidate:promote"),
+    # R1-A38：ai_draft/create 需要 case:create；update 需要 case:update；delete 需要 case:delete
+    "manage_case": ("case:create", "case:update", "case:delete"),
+    # verify_fact 需要 case:update；review 需要 case:review；freeze 需要 case:freeze；rollback 需要 case:rollback
+    "manage_case_governance": (
+        "case:update",
+        "case:review",
+        "case:freeze",
+        "case:rollback",
+    ),
+    # list / diff 需要 case_flow:pull；ignore_upstream（R1-D09）需要 case:update 写权限
+    "manage_case_flow": ("case_flow:pull", "case:update"),
+    # 登记与分诊需要 candidate:triage；转正需要 candidate:promote；转交需提交流转单 case_flow:promote_submit
+    "manage_candidate": (
+        "candidate:triage",
+        "candidate:promote",
+        "case_flow:promote_submit",
+    ),
     "debug_case_sandbox": "case:debug",
     # export 需要 case:export；正式导入需要 case:import
     "import_or_export_cases": ("case:import", "case:export"),
-    "annotate_execution": "execution:annotate",
+    # 标注接口允许 execution:annotate 或 execution:retry（R1-A38 口径与后端 require_any 对齐）
+    "annotate_execution": ("execution:annotate", "execution:retry"),
     "refresh_execution_telemetry": "execution:retry",
     "manage_environment": "environment:write",
     "manage_environment_variables_and_debug": "environment:write",
-    "manage_model": "model:write",
+    # test action 需要 model:test，其余写动作需要 model:write
+    "manage_model": ("model:write", "model:test"),
     "manage_prompt": "prompt:write",
     "manage_caliber": "caliber:write",
-    "manage_capability_and_datasource": "capability:write",
+    # 写/差量动作需要 capability:write；probe / execute_evidence 需要 capability:execute
+    "manage_capability_and_datasource": ("capability:write", "capability:execute"),
     "manage_grader": "grader:run",
     "manage_telemetry_provider": "environment:write",
     "manage_notifications": "notification:subscribe_self",
     # AUDIT-055：只读通知工具同样按 notification:read 裁剪，与 tools/call 保持一致。
     "list_notifications": "notification:read",
-    "manage_ops_workers": "ops:workers:drain",
-    "manage_access_and_audit": "audit:read",
-    "manage_maintenance": "maintenance:read",
+    # drain_worker/drain_old 需要 ops:workers:drain；list_workers 需要 ops:workers:read；
+    # storage_summary 需要 ops:platform:read
+    "manage_ops_workers": (
+        "ops:workers:drain",
+        "ops:workers:read",
+        "ops:platform:read",
+    ),
+    # 用户写/重置密码、角色写/分配与审计日志读取的并集
+    "manage_access_and_audit": (
+        "audit:read",
+        "user:write",
+        "user:reset_password",
+        "role:write",
+        "role:assign",
+    ),
+    # get_retention/preview_cleanup/list_runs 需要 maintenance:read；run_cleanup 需要 maintenance:write
+    "manage_maintenance": ("maintenance:read", "maintenance:write"),
     # ARCH-009 P1-08：统一审批工具按任一审批域权限裁剪；只读 dashboard PAT
-    # 不得在 tools/list 看到 / 调用它。
+    # 不得在 tools/list 看到 / 调用它。含提交类与审批类动作权限并集。
     "manage_approvals": (
+        "case_flow:promote_submit",
         "case_flow:promote_approve",
         "domain:asset_write",
         "domain:members:manage",
@@ -326,6 +355,11 @@ _WRITE_TOOL_REQUIREMENTS: dict[str, str | tuple[str, ...]] = {
         "env:manage_shared",
         "user:write",
         "domain:manage",
+        "prompt:write",
+        "caliber:write",
+        "capability:write",
+        "model:write",
+        "environment:write",
     ),
 }
 

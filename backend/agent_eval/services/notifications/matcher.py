@@ -568,11 +568,13 @@ async def match_event(
     调用方必须是 ``open_bypass_session()`` 的跨用户上下文；本函数内部会做
     实时权限复核，不依赖 RLS 放行结果。
 
-    默认策略按 **用户** 独立判定（P1-02/P1-03）：
+    默认策略按 **用户** 独立判定（P1-02/P1-03 + R1-D08 显式订阅接管）：
     * 默认候选集与显式订阅用户取并集；
-    * 某用户对某投递目标存在命中当前事件的显式订阅行时，严格按该行
-      ``enabled`` / 条件 / 作用域决定，绝不回退默认开启；
-    * 仅当没有任何显式订阅行时才套用默认 INBOX + WebSocket。
+    * 只要某用户对当前事件存在**任意**显式订阅行（精确或通配、任意作用域 /
+      投递目标），即视为该用户已接管该事件配置——仅按与当前作用域匹配的显式行
+      投递，不再对未覆盖的作用域 / 目标回退默认开启；
+    * 仅当该用户对当前事件完全没有显式订阅行，且事件定义允许默认开启
+      （``default_inbox`` / ``default_websocket``，R1-A37）时才套用默认开箱策略。
     """
     current = now or datetime.now()
     view = _EventView(
@@ -726,14 +728,19 @@ async def match_event(
                 elif kind == "WEBSOCKET" and prefs.websocket_enabled:
                     _add_delivery(user_id, "WEBSOCKET", None, quiet=quiet)
                 continue
-            # AUDIT-057：quality.pass_rate_drop 属于条件型告警，未显式订阅阈值时
-            # 不套用默认开箱即用策略，避免每次任务完成都打扰全部成员。
-            if event.event_type == "quality.pass_rate_drop":
+            # R1-D08：用户对当前事件存在任意显式订阅行即视为已接管配置，未覆盖的
+            # 作用域 / 投递目标不得回退默认 INBOX+WS；即使行作用域匹配但目标未配置，
+            # 也只按显式行投递。
+            if user_subs:
                 continue
-            # 无任何显式订阅行：套用默认开箱即用策略。
-            if kind == "INBOX" and prefs.inbox_enabled:
+            # R1-A37：完全没有显式订阅行时，按事件定义的事件级默认开关决定是否投递。
+            if kind == "INBOX" and prefs.inbox_enabled and defn.default_inbox:
                 _add_delivery(user_id, "INBOX", None, quiet=quiet)
-            elif kind == "WEBSOCKET" and prefs.websocket_enabled:
+            elif (
+                kind == "WEBSOCKET"
+                and prefs.websocket_enabled
+                and defn.default_websocket
+            ):
                 _add_delivery(user_id, "WEBSOCKET", None, quiet=quiet)
 
         # 外部通道默认关闭：只有显式行才可能产生外部投递（enabled=False 严格抑制）。

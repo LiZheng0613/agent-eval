@@ -1503,21 +1503,47 @@ class ApprovalService:
                         "result_resource_id": row.result_resource_id,
                     },
                 )
+            publish_event_info = getattr(row, "_domain_publish_event_info", None)
             await session.commit()
             await session.refresh(row)
             await self._after_membership_change(session, row)
-            await self._after_asset_change(row)
+            await self._after_asset_change(
+                row, reviewer=user, publish_event_info=publish_event_info
+            )
             await self._notify_decided(row, user, "approved")
             return await self._serialize(session, row, user, include_detail=True)
 
-    async def _after_asset_change(self, row: ApprovalRequest) -> None:
-        """L2 共享资产发布 / 平台提升审批通过后，按目标租户与平台精准失效 L2 缓存。"""
+    async def _after_asset_change(
+        self,
+        row: ApprovalRequest,
+        *,
+        reviewer: CurrentUser | None = None,
+        publish_event_info: dict[str, Any] | None = None,
+    ) -> None:
+        """L2 共享资产发布 / 平台提升审批通过后，按目标租户与平台精准失效 L2 缓存，
+        并为统一审批通过的 L2 资产发布补发领域通知事件（R1-A36）。"""
         kind = str(row.kind)
         if kind not in (
             ApprovalKind.ASSET_PUBLISH.value,
             ApprovalKind.ASSET_PROMOTE_PLATFORM.value,
         ):
             return
+        if kind == ApprovalKind.ASSET_PUBLISH.value and publish_event_info:
+            try:
+                from agent_eval.services.asset_collaboration import (
+                    emit_domain_publish_event,
+                )
+
+                await emit_domain_publish_event(publish_event_info, actor=reviewer)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "审批通过后补发 L2 资产发布通知失败 approval=%s kind=%s",
+                    row.id,
+                    row.kind,
+                    exc_info=True,
+                )
         try:
             await bump_l2_cache_epochs(
                 project_id=int(row.source_project_id) if row.source_project_id is not None else None,

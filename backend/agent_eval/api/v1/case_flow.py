@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
 
-from agent_eval.core.authz import get_current_project
+from agent_eval.core.authz import get_current_project, require_permission
 from agent_eval.core.context import CurrentUser, ProjectInfo
 from agent_eval.core.exceptions import AppError
 from agent_eval.core.security import get_current_user
@@ -113,6 +113,7 @@ class UpstreamIgnoreRequest(BaseModel):
 @router.post(
     "/cases/{case_id}/ignore-upstream",
     summary="忽略 QA 上游版本，保留本地调测稿",
+    dependencies=[Depends(require_permission("case:update"))],
 )
 async def ignore_case_upstream(
     case_id: int,

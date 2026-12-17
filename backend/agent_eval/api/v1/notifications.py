@@ -335,6 +335,85 @@ def _merge_plain_config(
     return _deep_merge(dict(recipient_config(existing)), incoming)
 
 
+_MASKED_URL_PARTIAL_EDIT_MESSAGE = (
+    "含脱敏占位符的 URL 不支持局部修改，请重新输入完整 URL 或保持原值不变"
+)
+
+
+def _merge_dict_replacing(existing: Any, incoming: dict[str, Any]) -> dict[str, Any]:
+    """R1-D10：字典配置按提交集合重建——缺失 key 真实删除，``***`` 保留原值。"""
+    base = existing if isinstance(existing, dict) else {}
+    merged: dict[str, Any] = {}
+    for key, value in incoming.items():
+        key_text = str(key)
+        if value == "***":
+            if key_text in base:
+                merged[key_text] = base[key_text]
+            continue
+        if isinstance(value, dict):
+            current = base.get(key_text)
+            merged[key_text] = _merge_dict_replacing(current, value)
+        else:
+            merged[key_text] = value
+    return merged
+
+
+def _merge_channel_config(
+    existing: dict[str, Any] | None,
+    incoming: dict[str, Any],
+    secret_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    """R1-D10：PATCH 通知通道配置的透明合并契约。
+
+    - URL 与当前脱敏回显完全一致：保留原存储 URL；
+    - URL 含 ``***`` 但不同于当前脱敏回显：拒绝并明确报错（绝不静默 200）；
+    - 字典配置（如 ``headers``）：提交中缺失的 key 真实删除，值为 ``***`` 的 key
+      保留原值，新增 / 修改的非 ``***`` 值正常覆盖。
+    """
+    plain_existing = dict(recipient_config(existing))
+    masked_url = _mask_config(existing, secret_keys or set()).get("url")
+    merged = dict(plain_existing)
+    for key, value in incoming.items():
+        key_text = str(key)
+        if key_text == "url" and isinstance(value, str):
+            if isinstance(masked_url, str) and value == masked_url:
+                # 与当前脱敏回显完全一致：保留原存储 URL。
+                continue
+            if "***" in value or "%2A%2A%2A" in value.upper():
+                raise ValueError(_MASKED_URL_PARTIAL_EDIT_MESSAGE)
+            merged["url"] = value
+            continue
+        if value == "***":
+            continue
+        if isinstance(value, dict):
+            merged[key_text] = _merge_dict_replacing(merged.get(key_text), value)
+        else:
+            merged[key_text] = value
+    return merged
+
+
+def _preserve_masked_ciphertexts(
+    old: Any, new: Any, incoming: Any
+) -> None:
+    """把入参中仍为 ``***`` 的节点回填为既有密文，避免无意义重加密。"""
+    if not isinstance(incoming, dict) or not isinstance(new, dict):
+        return
+    old_dict = old if isinstance(old, dict) else {}
+    for key, value in incoming.items():
+        key_text = str(key)
+        if value == "***":
+            encrypted_key = f"{key_text}_encrypted"
+            if encrypted_key in old_dict:
+                new[encrypted_key] = old_dict[encrypted_key]
+                new.pop(key_text, None)
+            elif key_text in old_dict:
+                new[key_text] = old_dict[key_text]
+        elif isinstance(value, dict) and key_text in old_dict and key_text in new:
+            _preserve_masked_ciphertexts(
+                old_dict.get(key_text), new.get(key_text), value
+            )
+
+
 # --------------------------------------------------------------------------- #
 # 收件箱
 # --------------------------------------------------------------------------- #
@@ -738,14 +817,41 @@ async def update_channel(
     if data.get("quiet_hours") is not None:
         channel.quiet_hours = data["quiet_hours"]
     if data.get("config") is not None:
-        plain = _merge_plain_config(channel.config_json, data["config"])
+        secret_keys = _secret_keys(plugin.config_schema)
+        try:
+            plain = _merge_channel_config(
+                channel.config_json, data["config"], secret_keys=secret_keys
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)
+            ) from exc
         try:
             await _validate_channel_config(plugin, plain)
         except HTTPException:
             raise
         except Exception as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-        channel.config_json = _encrypt_config(plain, _secret_keys(plugin.config_schema))
+        old_config = dict(channel.config_json or {})
+        incoming_config = dict(data["config"])
+        encrypted = _encrypt_config(plain, secret_keys)
+        _preserve_masked_ciphertexts(old_config, encrypted, incoming_config)
+        if "url" in incoming_config and isinstance(incoming_config["url"], str):
+            old_stored_url = (
+                old_config.get("url_encrypted")
+                if "url_encrypted" in old_config
+                else old_config.get("url")
+            )
+            if old_stored_url is not None:
+                current_masked_url = _mask_config(old_config, secret_keys).get("url")
+                if incoming_config["url"] == current_masked_url:
+                    encrypted.pop("url", None)
+                    encrypted.pop("url_encrypted", None)
+                    if "url_encrypted" in old_config:
+                        encrypted["url_encrypted"] = old_config["url_encrypted"]
+                    else:
+                        encrypted["url"] = old_config["url"]
+        channel.config_json = encrypted
     await db.commit()
     await db.refresh(channel)
     return _channel_out(channel)
@@ -853,6 +959,7 @@ async def test_channel(
 # 订阅矩阵
 # --------------------------------------------------------------------------- #
 def _subscription_out(row: NotificationSubscription) -> NotificationSubscriptionOut:
+    defn = get_event_def(str(row.event_type))
     return NotificationSubscriptionOut(
         id=row.id,
         target_kind=row.target_kind,  # type: ignore[arg-type]
@@ -863,8 +970,8 @@ def _subscription_out(row: NotificationSubscription) -> NotificationSubscription
         domain_id=row.domain_id,
         project_id=row.project_id,
         condition_config=dict(row.condition_config or {}) or None,
-        default_inbox=True,
-        default_websocket=True,
+        default_inbox=bool(defn.default_inbox) if defn is not None else True,
+        default_websocket=bool(defn.default_websocket) if defn is not None else True,
     )
 
 

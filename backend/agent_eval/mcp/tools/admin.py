@@ -8,7 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from agent_eval.core.config import settings
-from agent_eval.mcp.client import InternalBackendClient
+from agent_eval.mcp.client import BackendError, InternalBackendClient
 from agent_eval.mcp.confirm import consume_confirm_token, ensure_confirmed, issue_confirm_token
 from agent_eval.mcp.formatter import pagination, web_url
 from agent_eval.mcp.schemas import McpToolResult
@@ -314,6 +314,79 @@ async def manage_access_and_audit(
     raise ValueError(f"未知 action: {action}")
 
 
+async def manage_ops_workers_impl(
+    client: InternalBackendClient,
+    *,
+    action: str,
+    worker_id: str | None = None,
+    keep_version: str | None = None,
+    confirm_token: str | None = None,
+) -> McpToolResult:
+    if action == "list_workers":
+        data = await client.request_json("GET", "/ops/workers")
+        return McpToolResult(summary="已返回 Worker 池状态", data=data)
+    if action == "storage_summary":
+        data = await client.request_json("GET", "/ops/storage-summary")
+        return McpToolResult(summary="已返回存储总览", data=data)
+    if action == "drain_worker":
+        wid = str(require(worker_id, "drain_worker 需要 worker_id"))
+        params = {"action": action, "worker_id": wid}
+        if not await consume_confirm_token(
+            confirm_token,
+            tool_name="manage_ops_workers",
+            action=action,
+            params=params,
+        ):
+            preview = await client.request_json("GET", "/ops/workers")
+            return await issue_confirm_token(
+                tool_name="manage_ops_workers",
+                action=action,
+                params=params,
+                preview=preview,
+                summary=f"软排空 Worker {wid}（不再接新任务，等待在途任务收敛）",
+            )
+        data = await client.request_json("POST", f"/ops/workers/{wid}/drain")
+        return McpToolResult(summary=f"已触发 Worker {wid} 软排空", data=data)
+    if action == "drain_old":
+        # R1-A34：keep_version 为后端必填参数；缺失必须在 stage1 之前校验并返回明确错误。
+        raw_keep_version = require(
+            keep_version, "drain_old 需要 keep_version（要保留的 Worker 版本）"
+        )
+        keep = str(raw_keep_version).strip()
+        if not keep:
+            raise BackendError(
+                422,
+                "VALIDATION_ERROR",
+                "drain_old 需要 keep_version（要保留的 Worker 版本）",
+                hint="请补充必填参数后重试",
+            )
+        params = {"action": action, "keep_version": keep}
+        if not await consume_confirm_token(
+            confirm_token,
+            tool_name="manage_ops_workers",
+            action=action,
+            params=params,
+        ):
+            preview = await client.request_json("GET", "/ops/workers")
+            return await issue_confirm_token(
+                tool_name="manage_ops_workers",
+                action=action,
+                params=params,
+                preview=preview,
+                summary=f"软排空所有非 {keep} 版本 Worker（不可撤销）",
+                hints=[f"将保留版本 {keep} 的 Worker，其余旧版本进入 DRAINING"],
+            )
+        data = await client.request_json(
+            "POST",
+            "/ops/workers/drain-old",
+            json_body={"keep_version": keep},
+        )
+        return McpToolResult(
+            summary=f"已触发旧版本 Worker 软排空（保留版本 {keep}）", data=data
+        )
+    raise ValueError(f"未知的 manage_ops_workers action: {action}")
+
+
 def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     @mcp.tool(
         name="manage_maintenance",
@@ -406,56 +479,22 @@ def register(mcp: FastMCP, client: InternalBackendClient) -> None:
     async def manage_ops_workers(
         action: Literal["list_workers", "storage_summary", "drain_worker", "drain_old"],
         worker_id: str | None = None,
+        keep_version: str | None = None,
         confirm_token: str | None = None,
     ) -> McpToolResult:
-        """仅 GLOBAL 超管令牌可见；drain_worker / drain_old 需两阶段确认。"""
+        """仅 GLOBAL 超管令牌可见；drain_worker / drain_old 需两阶段确认。
+
+        ``drain_old`` 必须提供 ``keep_version``（要保留的 Worker 版本号），首阶段仅
+        返回 Worker 池预览与确认令牌，确认后携带相同 ``keep_version`` 再次调用才执行。
+        """
 
         async def _run() -> McpToolResult:
-            if action == "list_workers":
-                data = await client.request_json("GET", "/ops/workers")
-                return McpToolResult(summary="已返回 Worker 池状态", data=data)
-            if action == "storage_summary":
-                data = await client.request_json("GET", "/ops/storage-summary")
-                return McpToolResult(summary="已返回存储总览", data=data)
-            if action == "drain_worker":
-                wid = str(require(worker_id, "drain_worker 需要 worker_id"))
-                params = {"action": action, "worker_id": wid}
-                if not await consume_confirm_token(
-                    confirm_token,
-                    tool_name="manage_ops_workers",
-                    action=action,
-                    params=params,
-                ):
-                    preview = await client.request_json("GET", "/ops/workers")
-                    return await issue_confirm_token(
-                        tool_name="manage_ops_workers",
-                        action=action,
-                        params=params,
-                        preview=preview,
-                        summary=f"软排空 Worker {wid}（不再接新任务，等待在途任务收敛）",
-                    )
-                data = await client.request_json(
-                    "POST", f"/ops/workers/{wid}/drain"
-                )
-                return McpToolResult(summary=f"已触发 Worker {wid} 软排空", data=data)
-            if action == "drain_old":
-                params = {"action": action}
-                if not await consume_confirm_token(
-                    confirm_token,
-                    tool_name="manage_ops_workers",
-                    action=action,
-                    params=params,
-                ):
-                    preview = await client.request_json("GET", "/ops/workers")
-                    return await issue_confirm_token(
-                        tool_name="manage_ops_workers",
-                        action=action,
-                        params=params,
-                        preview=preview,
-                        summary="软排空所有旧版本 Worker（不可撤销）",
-                    )
-                data = await client.request_json("POST", "/ops/workers/drain-old")
-                return McpToolResult(summary="已触发旧版本 Worker 软排空", data=data)
-            raise ValueError(f"未知的 manage_ops_workers action: {action}")
+            return await manage_ops_workers_impl(
+                client,
+                action=action,
+                worker_id=worker_id,
+                keep_version=keep_version,
+                confirm_token=confirm_token,
+            )
 
         return await guarded(_run, summary="Worker 运维")

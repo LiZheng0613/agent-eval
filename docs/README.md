@@ -25,7 +25,7 @@ scope: Documentation / Architecture / Guides
 | **03** | [`03-agent-integration-and-telemetry.md`](architecture/03-agent-integration-and-telemetry.md) | 被测环境协议（HTTP/SSE、Basic/mTLS、会话模式）、多步前置鉴权链（`pre_hooks[]`）与执行隔离 `CookieJar`、Jinja2 沙箱模板、条件规则响应提取器、外部运行底座 `TelemetryProvider` 与两阶段 Trace 回填架构 |
 | **04** | [`04-case-grading-and-trace-contract.md`](architecture/04-case-grading-and-trace-contract.md) | 用例 Excel 导入导出规范（dry-run 冲突策略）、双轨判分机制（4 维评分 vs 答案契约四道闸门与行为白名单）、单笔执行详情与多轮 Trace 架构 |
 | **05** | [`05-execution-engine-concurrency-and-retention.md`](architecture/05-execution-engine-concurrency-and-retention.md) | 四维并发治理与防队头阻塞抢占、Worker 容器 cgroup 自适配容量、控制面减负与故障接管、Valkey Epoch 多租户读缓存、Trace 冷热 Zstd 分治与 14/30 天保留清理 |
-| **06** | [`06-notifications-and-mcp-integration.md`](architecture/06-notifications-and-mcp-integration.md) | 统一通知订阅中心（5 表 User RLS、24 规范事件与 `USER` 回执严格隔离、WS 推送、`GENERIC_WEBHOOK` 与 SPI）、MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts、两阶段 `confirm_token`） |
+| **06** | [`06-notifications-and-mcp-integration.md`](architecture/06-notifications-and-mcp-integration.md) | 统一通知订阅中心（5 表 User RLS、25 规范事件与 `USER` 回执严格隔离、WS 推送、`GENERIC_WEBHOOK` 与 SPI）、MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts、两阶段 `confirm_token`） |
 | **07** | [`07-deployment-and-operations.md`](architecture/07-deployment-and-operations.md) | 生产技术栈基线（PG 18 / Valkey 9 / Python 3.14 / Nginx 1.30 / Vite 8）、五类进程容器拓扑、蓝绿发布与单机 K8s 基线、统一日志与核心参数速查 |
 | **08** | [`08-case-asset-workbench.md`](architecture/08-case-asset-workbench.md) | 用例资产极简高自由度自定义工作台（v2 视图状态机与预览闭环、可定制搜索栏与列注册表、`case_execution_stat` 按环境执行态读模型、`case_field_definition` + `custom_fields`、`case_saved_view` + `FORCE RLS`） |
 

@@ -41,6 +41,9 @@ class NotificationEventDef:
     required_permission: str
     scope: str = "PROJECT"
     default_level: str = "info"
+    # R1-A37：按事件粒度声明未显式订阅时的开箱默认投递目标。
+    default_inbox: bool = True
+    default_websocket: bool = True
     suggested_tools: tuple[str, ...] = field(default_factory=tuple)
     suggested_prompt: str | None = None
 
@@ -54,9 +57,9 @@ class NotificationEventDef:
             "required_permission": self.required_permission,
             "scope": self.scope,
             "default_level": self.default_level,
-            # 未保存订阅时前端据此初始化矩阵：站内 / WebSocket 默认开启。
-            "default_inbox": True,
-            "default_websocket": True,
+            # 未保存订阅时前端据此初始化矩阵：由事件定义决定站内 / WebSocket 默认开启。
+            "default_inbox": bool(self.default_inbox),
+            "default_websocket": bool(self.default_websocket),
             "suggested_tools": list(self.suggested_tools),
             "suggested_prompt": self.suggested_prompt,
         }
@@ -115,6 +118,8 @@ def _register(
     *,
     scope: str = "PROJECT",
     default_level: str = "info",
+    default_inbox: bool = True,
+    default_websocket: bool = True,
     suggested_tools: tuple[str, ...] = (),
     suggested_prompt: str | None = "triage_notification_alert",
 ) -> None:
@@ -127,6 +132,8 @@ def _register(
             required_permission=required_permission,
             scope=scope,
             default_level=default_level,
+            default_inbox=default_inbox,
+            default_websocket=default_websocket,
             suggested_tools=suggested_tools,
             suggested_prompt=suggested_prompt,
         )
@@ -170,6 +177,8 @@ _register(
     "任务完成时通过率低于订阅条件阈值",
     "task:read",
     default_level="warning",
+    default_inbox=False,
+    default_websocket=False,
     suggested_tools=("get_task_failure_summary", "compare_environments"),
 )
 _register(
@@ -239,7 +248,7 @@ _register(
 
 
 # --------------------------------------------------------------------------- #
-# ARCH-009 统一审批通知目录（13 个规范事件）
+# ARCH-009 统一审批通知目录（14 个规范事件）
 # --------------------------------------------------------------------------- #
 _register(
     "approval.case_flow_submitted",

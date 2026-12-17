@@ -240,7 +240,7 @@ class MinP95MsCondition:
 1. **禁止自建 `httpx.AsyncClient`**：所有外部请求必须使用 `ctx.http_client`，确保出站域名受 [`net_guard.py`](../../backend/agent_eval/core/net_guard.py) SSRF 白名单监管、禁用重定向（`follow_redirects=False`）并限制超时与响应体上限。
 2. **禁止在插件内直连数据库或绕过 RBAC**：插件只负责接收已经过平台 `matcher.py` 验权的 `ChannelSendContext` 并发送消息；不得在插件内跨用户查询或广播。
 3. **禁止在外部推送体中夹带敏感原文**：不要把 `TurnTrace` 原始请求/响应、环境登录密码/Cookie 或用例完整账单数据塞进通知体，一律只推脱敏指标摘要与 ID，引导 Agent 通过受控的 `/mcp` 拉取。
-4. **必须保留脱敏占位符语义**：修改通道配置时若收到 `"***"`，由框架自动保留原有密文，自定义 `validate_config` 不得把 `"***"` 当作真实密钥覆盖或判空。
+4. **必须保留脱敏占位符语义**：修改通道配置时若收到 `"***"`，由框架自动保留原有密文，自定义 `validate_config` 不得把 `"***"` 当作真实密钥覆盖或判空。`PATCH /notifications/channels/{id}` 中与当前脱敏回显完全一致的 URL 保留原值；含 `***` 但试图局部修改主机的 URL 会明确返回 `422`（需重新输入完整 URL 或保持原值不变）；字典配置（如 `headers`）提交中缺失的 key 真实删除，值为 `"***"` 的 key 保留原密文，新增 / 修改的非 `"***"` 值正常覆盖。
 
 ---
 

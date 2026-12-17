@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -927,49 +928,106 @@ async def publish_asset_to_domain(
                 exclude_approval_id=current_approval_id,
             )
         await db.flush()
+        event_info = _domain_publish_event_info(
+            spec,
+            action=action,
+            target=target,
+            source=source,
+            info=info,
+            code=code,
+        )
         if commit:
             await _commit_with_deadlock_guard(db)
-        await db.refresh(target)
+            await db.refresh(target)
     await notify_completed_asset_approvals(completed, user)
     if not commit:
-        # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 统一发通知并刷新缓存
+        # 审批路径：资产变更随审批单终态在同一事务提交，由 ApprovalService 在提交后
+        # 统一发通知并刷新缓存；把事件元信息挂到目标对象交给 Handler 转交。
+        target._domain_publish_event_info = event_info  # type: ignore[attr-defined]
         _invalidate_model_cache_if_needed(spec)
         return target
     await _invalidate_asset_cache(spec, domain_id=int(info.domain_id), platform=False)
     try:
-        from agent_eval.services.notifications.emitter import emit_notification_event
-
-        event_type = (
-            "prompt.publish_domain"
-            if spec.resource == "prompt_template"
-            else ("asset.domain_created" if action == "created" else "asset.domain_updated")
-        )
-        await emit_notification_event(
-            event_type,
-            project_id=info.id,
-            domain_id=info.domain_id,
-            actor=user,
-            resource_type=spec.resource,
-            resource_id=target.id,
-            title=(
-                "业务域共享 Prompt 已更新"
-                if spec.resource == "prompt_template"
-                else (
-                    "业务域共享资产新建"
-                    if action == "created"
-                    else "业务域共享资产变更"
-                )
-            ),
-            message=f"{user.username} 发布了业务域共享 {spec.label} {code}",
-            payload={
-                "action": action,
-                "source_id": source.id,
-                "target_version": _version_of(target, spec),
-            },
-        )
+        await emit_domain_publish_event(event_info, actor=user)
     except Exception:
         logger.exception("L2 资产发布通知埋点异常（已忽略）")
     return target
+
+
+def _domain_publish_event_info(
+    spec: AssetSpec,
+    *,
+    action: str,
+    target: Any,
+    source: Any,
+    info: Any,
+    code: str,
+) -> dict[str, Any]:
+    """构造 L2 共享资产发布通知的幂等元信息（直发与审批路径共用）。"""
+    event_type = (
+        "prompt.publish_domain"
+        if spec.resource == "prompt_template"
+        else (
+            "asset.domain_created"
+            if action == "created"
+            else "asset.domain_updated"
+        )
+    )
+    target_version = _version_of(target, spec)
+    domain_id = int(info.domain_id)
+    uid_seed = (
+        f"{event_type}:{domain_id}:{spec.resource}:{int(target.id)}:v{target_version}"
+    )
+    event_uid = "evt_ap_" + hashlib.sha256(uid_seed.encode("utf-8")).hexdigest()[:48]
+    return {
+        "event_type": event_type,
+        "action": action,
+        "resource_type": spec.resource,
+        "label": spec.label,
+        "project_id": int(info.id),
+        "domain_id": domain_id,
+        "target_id": int(target.id),
+        "target_version": target_version,
+        "source_id": int(source.id),
+        "code": code,
+        "event_uid": event_uid,
+    }
+
+
+async def emit_domain_publish_event(
+    event_info: dict[str, Any], *, actor: Any | None = None
+) -> int | None:
+    """发射 L2 共享资产发布通知（确定性 event_uid 幂等，直发 / 审批不重复）。"""
+    from agent_eval.services.notifications.emitter import emit_notification_event
+
+    event_type = str(event_info.get("event_type") or "")
+    action = str(event_info.get("action") or "")
+    if event_type == "prompt.publish_domain":
+        title = "业务域共享 Prompt 已更新"
+    elif action == "created":
+        title = "业务域共享资产新建"
+    else:
+        title = "业务域共享资产变更"
+    actor_name = getattr(actor, "username", None) or "system"
+    return await emit_notification_event(
+        event_type,
+        project_id=event_info.get("project_id"),
+        domain_id=event_info.get("domain_id"),
+        actor=actor,
+        resource_type=event_info.get("resource_type"),
+        resource_id=event_info.get("target_id"),
+        title=title,
+        message=(
+            f"{actor_name} 发布了业务域共享 {event_info.get('label')} "
+            f"{event_info.get('code')}"
+        ),
+        payload={
+            "action": action,
+            "source_id": event_info.get("source_id"),
+            "target_version": event_info.get("target_version"),
+        },
+        event_uid=str(event_info.get("event_uid") or "") or None,
+    )
 
 
 async def sync_upstream_asset(db: AsyncSession, spec: AssetSpec, asset_id: int, user: CurrentUser) -> dict[str, Any]:

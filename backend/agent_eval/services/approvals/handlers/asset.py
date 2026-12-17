@@ -358,6 +358,9 @@ class AssetHandler(ApprovalHandler):
             current_approval_id=int(approval.id),
             commit=False,
         )
+        publish_event_info = getattr(target, "_domain_publish_event_info", None)
+        if publish_event_info:
+            approval._domain_publish_event_info = publish_event_info  # type: ignore[attr-defined]
         return int(target.id) if target is not None else None
 
 

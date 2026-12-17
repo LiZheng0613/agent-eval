@@ -2011,7 +2011,9 @@ async def ignore_upstream_version(
         dev = await db.get(Project, dev_case.project_id)
         if dev is None or dev.stage != "DEV":
             raise ValidationError("仅 DEV 用例支持忽略上游版本")
-        await _require_project_permission(db, operator, dev.id, CASE_FLOW_PULL)
+        # R1-D09：忽略上游会持久化本地基线版本（写操作），必须具备用例写权限，
+        # 不再仅凭只读拉取权限 case_flow:pull 放行。
+        await _require_project_permission(db, operator, dev.id, "case:update")
         if dev_case.upstream_case_id is None:
             raise ValidationError("该用例尚未绑定 QA 上游")
         qa_case = await db.get(TestCase, dev_case.upstream_case_id)

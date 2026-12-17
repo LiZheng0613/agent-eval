@@ -219,7 +219,7 @@ agent-eval/
 | **系统与架构** | [`03-agent-integration-and-telemetry.md`](docs/architecture/03-agent-integration-and-telemetry.md) | 被测环境协议、多步前置鉴权链（`pre_hooks[]`）与 `CookieJar`、Jinja2 模板、提取器与外部 `TelemetryProvider` 回填架构 |
 | **系统与架构** | [`04-case-grading-and-trace-contract.md`](docs/architecture/04-case-grading-and-trace-contract.md) | 用例 Excel 导入导出、双轨判分（4 维评分 vs 答案契约四道闸门）、单笔执行详情与多轮 Trace 架构 |
 | **系统与架构** | [`05-execution-engine-concurrency-and-retention.md`](docs/architecture/05-execution-engine-concurrency-and-retention.md) | 四维并发治理与抢占、Worker cgroup 自适配容量、故障接管、Valkey 读缓存与数据保留清理 |
-| **系统与架构** | [`06-notifications-and-mcp-integration.md`](docs/architecture/06-notifications-and-mcp-integration.md) | 通知订阅中心（24 规范事件、User RLS、WS、`GENERIC_WEBHOOK` 与 SPI）与 MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts） |
+| **系统与架构** | [`06-notifications-and-mcp-integration.md`](docs/architecture/06-notifications-and-mcp-integration.md) | 通知订阅中心（25 规范事件、User RLS、WS、`GENERIC_WEBHOOK` 与 SPI）与 MCP Streamable HTTP（42 Tools / 11 Resources / 6 Prompts） |
 | **系统与架构** | [`07-deployment-and-operations.md`](docs/architecture/07-deployment-and-operations.md) | 生产技术栈基线、五类进程容器拓扑、蓝绿发布、单机 K8s、日志与运维基线 |
 | **系统与架构** | [`08-case-asset-workbench.md`](docs/architecture/08-case-asset-workbench.md) | 用例资产自定义工作台（三态布局与无损草稿预览、按环境执行态读模型、自定义字段与保存视图） |
 | **对接与语法** | [`01-agent-integration.md`](docs/guides/01-agent-integration.md) · [`02-telemetry-provider-custom.md`](docs/guides/02-telemetry-provider-custom.md) · [`03-response-extraction.md`](docs/guides/03-response-extraction.md) · [`04-template-expression-syntax.md`](docs/guides/04-template-expression-syntax.md) | Agent 真实报文对接 · Telemetry SPI 定制 · 条件响应提取器语法 · Jinja2 沙箱模板语法 |
